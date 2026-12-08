@@ -5,6 +5,9 @@ All notable changes to **FormFrame** are documented in this file.
 ## [Unreleased] - 2026-12-08
 
 ### Added — Core Engine Feature Upgrades
+- **Reach IK, Prop Locking & Grip Poses (`clip-edit`)**:
+  - Added `reach_ik[]`: analytical two-bone arm IK (rotation-only, zero bone stretch) with humanoid `arm` auto-chain, torso-frame auto elbow pole, soft-reach damping, optional clavicle assist, `hand_offset` + `target_rotation`/`rel_rotation` wrist alignment, `palm_clearance_cm` surface-normal offset, and `unreachable_deficit_cm` reporting.
+  - Added `mode: "prop_to_hand"` per-frame prop re-attachment (`grab_frame`/`release_frame`, `attach_blend_frames`, `after_release`), smoothstep `reach_start..release_end` layering over existing clips, `grip_pose` finger presets (shared with `hand_poses`), and `verify_with_gate` (score gate on the written clip). Legacy `ik_targets` now run through the same solver.
 - **Temporal Continuity & World Interaction (`shot`, `clip-edit`)**:
   - Added multi-GLB `beats[].model` (bone-name pose transfer) and `beats[].chain_root` (continue from the previous beat's final hips position/yaw with crossfaded root and full-body blending).
   - Added cut-to-cut world snapshots: `state_out` (actors, lights, materials, trigger states at `end_frame`) and `initial_state` + `actors[].inherit_state` (unspecified light intensity/color, unkeyed emission, trigger state and actor root continuity).

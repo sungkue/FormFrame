@@ -267,6 +267,32 @@ impl Cache {
         }
     }
 
+    fn peek(&self, p: &Path) -> Option<Arc<model::Model>> {
+        let p = p.canonicalize().ok()?;
+        let meta = p.metadata().ok()?;
+        let time = meta.modified().ok()?;
+        let now = std::time::Instant::now();
+        let hit = {
+            let mut entries = self.entries.lock().unwrap();
+            entries
+                .iter()
+                .position(|e| e.path == p && e.modified == time && e.len == meta.len())
+                .map(|i| {
+                    let mut entry = entries.remove(i).unwrap();
+                    entry.last_used = now;
+                    let model = entry.model.clone();
+                    entries.push_back(entry);
+                    model
+                })
+        };
+        hit.filter(|model| {
+            model.deps.iter().all(|(dp, dt, dn)| {
+                dp.metadata()
+                    .is_ok_and(|s| s.len() == *dn && s.modified().ok() == Some(*dt))
+            })
+        })
+    }
+
     fn get(&self, p: &Path) -> R<Arc<model::Model>> {
         self.get_with(p, model::Model::load)
     }
@@ -374,7 +400,7 @@ impl Drop for Permit {
     }
 }
 #[derive(Clone)]
-pub(crate) struct Runtime {
+pub struct Runtime {
     cache: Arc<Cache>,
     compute: Arc<Slots>,
     batches: Arc<Slots>,
@@ -443,6 +469,33 @@ impl Runtime {
             self.evaluate(j, false)
         }
     }
+    fn execute_inspect(&self, job: &J) -> R<J> {
+        let src_path = Path::new(job["model"].s()?);
+        let compact = job["compact"] == J::Bool(true);
+        let deep = match &job["deep"] {
+            J::Bool(b) => Some(*b),
+            _ => None,
+        };
+        if let Some(m) = self.cache.peek(src_path) {
+            return if deep == Some(false) {
+                m.inspect_lightweight(compact)
+            } else if compact {
+                m.compact()
+            } else {
+                m.inspect()
+            };
+        }
+        let use_fast = match deep {
+            Some(false) => true,
+            Some(true) => false,
+            None => model::Model::inspect_should_fast_path(src_path)?,
+        };
+        if use_fast {
+            return model::Model::inspect_fast(src_path, compact);
+        }
+        let m = self.cache.get(src_path)?;
+        if compact { m.compact() } else { m.inspect() }
+    }
     pub fn evaluate(&self, job: &J, in_batch: bool) -> R<J> {
         system::check_canceled()?;
         crate::validate(job)?;
@@ -478,12 +531,20 @@ impl Runtime {
                 "sync-check" => Some(crate::stages::sync(job)?),
                 "triangulate" => Some(crate::multiview::triangulate(job)?),
                 "contact-detect" | "mirror-fix" => Some(crate::stages::clean(job)?),
-                "inspect" | "mesh-qa" | "sample" | "score" | "diff" | "root-motion" | "rig"
+                "inspect" => {
+                    Some(self.execute_inspect(job)?)
+                }
+                "mesh-qa" | "sample" | "diff" | "root-motion" | "rig"
                     if (kind != "root-motion" || job["mode"].s().ok() == Some("extract"))
                         && (kind != "rig" || job["mode"].s().ok() == Some("qa_only")) =>
                 {
                     let m = self.cache.get(Path::new(job["model"].s()?))?;
                     Some(run(job, &m)?)
+                }
+                "score" => {
+                    let m = self.cache.get(Path::new(job["model"].s()?))?;
+                    let load_fn = |p: &Path| self.cache.get(p);
+                    Some(crate::quality::score_with_loader(&m, job, &load_fn)?)
                 }
                 _ => None,
             };
@@ -493,7 +554,20 @@ impl Runtime {
 
             return Ok(plan);
         }
-        let standalone_score = !in_batch && crate::ops::metrics_sidecar(kind, job, &J::Null);
+    if let Some(reg) = crate::ext::current()
+        && let Some(handler) = reg.find_op(kind)
+    {
+        if job["dry_run"] == J::Bool(true) {
+            crate::validate::inputs(job, &Default::default())?;
+            return Ok(obj([
+                ("status", st("planned")),
+                ("op", st(kind)),
+                ("preview", obj([("extension", st(handler.spec().op))])),
+            ]));
+        }
+        return handler.execute(job);
+    }
+    let standalone_score = !in_batch && crate::ops::metrics_sidecar(kind, job, &J::Null);
         let score_path = if standalone_score {
             let p = Path::new(job["output"].s()?).with_extension("metrics.json");
             if p.exists() {
@@ -516,6 +590,12 @@ impl Runtime {
             "triangulate" => crate::multiview::triangulate(job)?,
             "contact-detect" | "mirror-fix" => crate::stages::clean(job)?,
             "game-timing" => crate::stages::timing(job)?,
+            "inspect" => self.execute_inspect(job)?,
+            "score" => {
+                let m = self.cache.get(Path::new(job["model"].s()?))?;
+                let load_fn = |p: &Path| self.cache.get(p);
+                crate::quality::score_with_loader(&m, job, &load_fn)?
+            }
             "undo" => {
                 let m = self.cache.get(Path::new(job["model"].s()?))?;
                 let (res, invalidated) = crate::tx::execute_undo(job, m, &self.tx)?;
@@ -590,7 +670,8 @@ impl Runtime {
                 if spec["fps"] == J::Null {
                     spec["fps"] = job["fps"].clone()
                 }
-                let quality = crate::quality::score(&saved, &spec)?;
+                let load_fn = |p: &Path| self.cache.get(p);
+                let quality = crate::quality::score_with_loader(&saved, &spec, &load_fn)?;
                 crate::batch::save(&p, &quality)?;
                 result["quality_file"] = st(&p.to_string_lossy());
                 Ok(())

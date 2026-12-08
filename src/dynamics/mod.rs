@@ -1,6 +1,7 @@
 pub mod arc;
 pub mod kinetics;
 pub mod mass;
+pub mod solver6dof;
 
 use crate::{
     R, fail,
@@ -14,6 +15,7 @@ pub struct DynamicsOutput {
     pub arc_metrics_json: J,
     pub dynamics_json: J,
     pub suggested_patches: Vec<J>,
+    pub kinetics: kinetics::KineticsReport,
 }
 
 pub fn parse_options(m: &Model, j: &J) -> R<(mass::MassPreset, BTreeMap<usize, f64>)> {
@@ -567,5 +569,6 @@ pub fn analyze(
         arc_metrics_json,
         dynamics_json,
         suggested_patches: patches,
+        kinetics: kin,
     })
 }

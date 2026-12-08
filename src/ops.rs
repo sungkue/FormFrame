@@ -86,7 +86,7 @@ pub fn meta(op: &str) -> Option<OpMeta> {
             batch_product: Some(("sheets", "png")),
             ..Default::default()
         },
-        "sheet" | "motion-sheet" => OpMeta {
+        "sheet" | "motion-sheet" | "shell" => OpMeta {
             uses_render_slot: true,
             batch_product: Some(("sheets", "png")),
             ..Default::default()
@@ -102,7 +102,19 @@ pub fn meta(op: &str) -> Option<OpMeta> {
             needs_ffmpeg_hash: true,
             ..Default::default()
         },
-        _ => return None,
+        _ => {
+            if let Some(reg) = crate::ext::current()
+                && let Some(h) = reg.find_op(op)
+            {
+                let spec = h.spec();
+                return Some(OpMeta {
+                    uses_render_slot: spec.uses_render_slot,
+                    batch_product: spec.batch_product,
+                    ..Default::default()
+                });
+            }
+            return None;
+        }
     })
 }
 
@@ -155,10 +167,12 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         "views2d",
         "config",
         "thresholds",
+        "humanoid_rig",
         "contacts",
         "timing",
         "root_dir",
         "audio",
+        "export",
         "initial_state",
         "state_out",
         "events_out",
@@ -231,6 +245,22 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
             }
         }
     }
+    if let Some(reg) = crate::ext::current() {
+        if let Ok(op_name) = j["op"].s().map(str::to_owned)
+            && let Some(h) = reg.find_op(&op_name)
+        {
+            h.resolve(j, dir)?;
+        }
+        for hook in reg.physics_hooks() {
+            hook.resolve_fields(j, dir)?;
+        }
+        for hook in reg.render_hooks() {
+            hook.resolve_fields(j, dir)?;
+        }
+    }
+    let J::Obj(fields) = j else {
+        return crate::fail("expected job object");
+    };
     for key in ["vfx_trails", "vfx_particles", "material_overrides"] {
         if let Some(J::Arr(configs)) = fields.get_mut(key) {
             for c in configs {

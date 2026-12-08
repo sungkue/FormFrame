@@ -29,6 +29,13 @@ impl Texture {
 }
 impl Texture {
     fn decode(bytes: &[u8], limit: usize) -> R<Self> {
+        if let Some(img) = crate::img_decode::decode_image_rgba(bytes, limit)? {
+            return Ok(Self {
+                w: img.w,
+                h: img.h,
+                rgba: img.rgba,
+            });
+        }
         let mut child = Command::new("ffmpeg")
             .args([
                 "-nostdin",
@@ -1334,6 +1341,11 @@ impl Materials {
         let mut next_extra_id = m.doc["images"].list()?.len();
         let mut paints = vec![];
         let mut custom_shaders: Vec<CustomShaderSpec> = Vec::new();
+        let override_material = if j["override_material"] == J::Null {
+            None
+        } else {
+            Some(j["override_material"].flag()?)
+        };
         let rules = Rule::parse(j)?;
         for mesh in &m.meshes {
             let mat = if let Some(id) = mesh.material {
@@ -1346,6 +1358,12 @@ impl Materials {
             };
             let pbr = &mat["pbrMetallicRoughness"];
             let factor = pbr["baseColorFactor"].numbers::<4>().unwrap_or([1.; 4]);
+            let has_gltf_material = mesh.material.is_some()
+                && (pbr["baseColorTexture"] != J::Null
+                    || factor != [1.0; 4]
+                    || mat["emissiveTexture"] != J::Null
+                    || mat["normalTexture"] != J::Null
+                    || pbr["metallicRoughnessTexture"] != J::Null);
             let mut legacy = factor;
             for v in &mut legacy[..3] {
                 *v = if *v <= 0.0031308 {
@@ -1372,13 +1390,15 @@ impl Materials {
                     .and_then(|i| m.doc["meshes"].items().ok()?.get(i))
                     .and_then(|m| m["name"].s().ok())
                     .unwrap_or("");
-                Finish::matched(
+                Finish::matched_with_priority(
                     &rules,
                     [
                         mat["name"].s().unwrap_or(""),
                         &m.names[mesh.node],
                         mesh_name,
                     ],
+                    has_gltf_material,
+                    override_material,
                 )?
             };
             let wants_uv0 = need_uv0

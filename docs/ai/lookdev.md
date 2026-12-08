@@ -1,15 +1,16 @@
-# FormFrame Domain Guide: `lookdev` (6 ops)
+# FormFrame Domain Guide: `lookdev` (7 ops)
 
 > **CLI 드릴다운**: `formframe tool domain lookdev --json` | `formframe tool describe --op <op> --fields look_preset,camera,terrain --json` | `formframe tool template cinematic_shot --json`
 > **선택적 VFX 연출 가이드(비강제)**: 고퀄리티 이펙트 설계·수치 기준·물/파도 7단 셰이더·증상 처방이 필요할 때만 [vfx/GUIDE.md](vfx/GUIDE.md) ([recipes.md](vfx/recipes.md) · [diagnosis.md](vfx/diagnosis.md)) 및 `tool template vfx_slash|vfx_water_wave|vfx_explosion|vfx_beam|vfx_aura` 참고.
 
-## 소속 명령 (6개)
+## 소속 명령 (7개)
 - **`shot`**: 단일 스틸 PNG / MP4 / `png_seq` 핵심 렌더러 (CPU 결정론 & `--renderer gpu|auto` OpenGL 가속, 6종 AOV, 시네마틱 `look_preset`/`lens`/`atmosphere`/`terrain`/`instances`, NPR 수묵·셀, 120Hz 물리, 범용 VFX).
 - **`start`**: AI 영상 생성기(I2V)용 정사영 3면(`side`/`q45`/`front`) 이미지 + `cameras.json` 생성 (`passes: ["rgb","zebra","curvature"]` 지원).
 - **`sheet`**: 6fps + 구간별 키포즈 접촉 시트 PNG.
 - **`motion-sheet`**: 경량 CPU 2×2 다각도 모션 궤적 시트 PNG (`[FRONT|RIGHT / TOP|ISO]`, 어니언 스키닝·CoM·경고 마커).
 - **`compare`**: 다중 클립/원본 영상 나란히 비교 MP4 + 3D 재투영 오버레이 + 실루엣 차분 히트맵(`diff_silhouette`).
 - **`trails`**: 장노출 모션 궤적 + 부위별 정확도·미분기하(`arc_metrics`)·물리 역학(`dynamics`)·`suggested_patches`·오차 히트맵.
+- **`shell`**: 단일 호출 Shell Texturing 마스킹 + 2×2 진단 그리드(`shell_diagnostic_grid.png`, OpenGL `0..layers` 인스턴싱/CPU 폴백) + Advisory Metrics + GLB 내보내기(`engine-ready` / `baked-submesh`).
 
 ---
 
@@ -68,3 +69,10 @@
 
 ### 레시피 13 — 범용 VFX (`bolt`·`decal`·커스텀 PNG 텍스처)
 - 푸른 코어 + 어두운 `edge_color` + `noise: 0.75`로 어둠 번개 리본, `bolt`에 `jitter=0, branches=0, flicker_hz=0`이면 직선 레이저, `decal` + `noise: 0` + PNG `texture` + `spin_deg_s`로 회전 마법진을 만든다.
+
+### 레시피 14 — 단일 명령 `shell` (프리셋·파라미터·그리드 해석)
+- **실행**: `formframe shell <glb> --preset fur|rug|moss [--fast|--hero] [--exclude-materials eye] [--export out.glb --export-mode engine-ready|baked-submesh] --standalone --json`
+- **물리 파라미터**: `layers`(층수)·`length`(길이)·`density`(밀도)·`clump`(뭉침 `0..1`)·`taper`(끝 뾰족함)·`curl`(비틀림)·`flow`/`gravity`(결/처짐)·`ao`(뿌리 암전) + `up_min`/`curvature_weight`(`crevice|edge|both`)/`exclude_*`.
+- **2×2 그리드 해석**: **① 3/4** 실루엣 팽창(`length`) → **② Top** 밀도·뭉침(`density`/`clump`) → **③ Grazing** 층간 단면 갈라짐(`layer_step_px_est >= 1.5` 시 `layers`↑/`length`↓) → **④ Mask & Flow** 제외 부위(`eye`) 보호 및 결 확인.
+- **내보내기**: `engine-ready`(기본, 리깅/애니메이션 보존 + `_SHELL_MASK` `VEC4` + `extras`/`.shell.json`), `baked-submesh`(활성 삼각형만 분리·스택 + 절차적 `MASK` 머티리얼 + `--max-baked-triangles` 안전 상한).
+- **동적 흔들림(`shot --renderer gpu`)**: `engine-ready` `.glb`를 `shot`에 넣으면 120Hz 스프링 관성(이동·회전 휩) + 바람 파동으로 털이 자동 움직임 (`shell_dynamics`: `wind`, `wind_gust`, `stiffness_hz`, `damping`, `inertia_scale`, `material_tint`).

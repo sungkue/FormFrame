@@ -5,6 +5,10 @@
 ## 소속 명령 (7개)
 - **`batch`**: DAG 병렬 다단계 파이프라인 (`@step_id` 참조, `only_if_pass: "@qa"`, `async: true`, `max_parallel: 1..=256`, SHA-256 캐시).
 - **`score`**: 물리·기하·실루엣 통합 QA (`arc_metrics`, `dynamics`, 8부위 실루엣, `suggested_patches`, `hitstops`/`impact_frames` 면제).
+  - `output_mode: "gate"` → ≤1800 B `{status, frames_checked, failures[{code, metric, target|pair, frames:"12-18,24", peak_frame, max_val, focus_pos, fix?}], omitted_count}` (`max_issues` 기본 8). `fix`는 비파괴 힌트: 관통 `{move, escape_vector_cm}`, 그립 `{snap_vector_cm}` 또는 `{palm_clearance_cm_delta}`.
+  - 연출 예외: `allow_fall: true`(의도된 쓰러짐은 FAIL 아님), `allow_bone_stretch: ["LeftForeArm"|"*"]`(세그먼트 양끝 중 하나가 목록에 있으면 뼈 길이 검사 제외), `allow_penetration: true`(메시 관통은 목록에만 남고 FAIL·패치 없음). `config` 안에 넣어도 된다(`clip-edit` `verify_with_gate`·자동 score는 `config`로 전달, `batch`는 action 레벨 키도 전달).
+  - 메시 관통(`mesh_penetration`): 열린 한 겹 셸(복면·망토)은 표면 뒤 깊이, 표면 교차 0건인 완전 매몰은 3축 레이 패리티 다수결로 닫힌 소품 내부를 판정해 가장 가까운 외벽까지 탈출 거리를 `depth_cm`로 보고. 쌍 예외 `exclude_pairs: [["Sword","Armor"] | {"pair":[a,b],"frames":[s,e]}]`, 단일 메시 부위 예외 `allow_self_penetration: [["LeftHand","Head"]]`. 결과·`suggested_patches`의 `escape_vector_cm`/`snap_vector_cm`/`palm_clearance_cm_delta`는 제안일 뿐 씬을 바꾸지 않는다.
+  - `humanoid_rig`: `{"pelvis":"Root_Hips","head":"Skull",...}`(인라인 또는 JSON 경로) → Mixamo/Unity·VRM/Unreal 자동 매핑보다 우선.
 - **`diff`**: 기준 클립 대비 최대 15개 클립의 본 회전·마커 궤적·타이밍 차이 비교.
 - **`job-status` / `job-wait` / `job-cancel` / `job-list`**: 데몬 비동기 잡 상태 조회, 무폴링 대기(`any: true`, `job_ids`, `timeout_ms`), 즉시 취소, 목록 필터링.
 

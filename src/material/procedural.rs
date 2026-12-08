@@ -201,6 +201,7 @@ pub(super) struct Finish {
 pub(super) struct Rule<'a> {
     pattern: String,
     fields: &'a J,
+    preset_default: bool,
 }
 impl<'a> Rule<'a> {
     pub(super) fn parse(j: &'a J) -> R<Vec<Self>> {
@@ -213,7 +214,12 @@ impl<'a> Rule<'a> {
                     return fail("empty material match");
                 }
                 Finish::default().update(fields)?;
-                Ok(Self { pattern, fields })
+                let preset_default = fields["_preset_default"] == J::Bool(true);
+                Ok(Self {
+                    pattern,
+                    fields,
+                    preset_default,
+                })
             })
             .collect()
     }
@@ -320,10 +326,25 @@ impl Finish {
     pub(super) fn set_rough(&mut self, r: f64) {
         self.rough = Some(r.clamp(0., 1.));
     }
+    #[allow(dead_code)]
     pub(super) fn matched(rules: &[Rule], names: [&str; 3]) -> R<Option<Self>> {
+        Self::matched_with_priority(rules, names, false, None)
+    }
+    pub(super) fn matched_with_priority(
+        rules: &[Rule],
+        names: [&str; 3],
+        has_gltf_material: bool,
+        override_material: Option<bool>,
+    ) -> R<Option<Self>> {
+        if override_material == Some(false) && has_gltf_material {
+            return Ok(None);
+        }
         let mut finish = None;
         let names = names.map(str::to_lowercase);
         for r in rules {
+            if r.preset_default && has_gltf_material && override_material != Some(true) {
+                continue;
+            }
             if names.iter().any(|n| matches(&r.pattern, n)) {
                 finish.get_or_insert_with(Self::default).update(r.fields)?;
             }

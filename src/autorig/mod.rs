@@ -228,6 +228,41 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
 
     if resolved_mode == "qa_only" {
         let mut qa_j = qa::run_rig_qa(m, j)?;
+        if crate::gate::is_gate(j) {
+            let rest_world = m.world(&m.rest);
+            let mut issues = Vec::new();
+            if let Ok(items) = qa_j["problem_joints"].items() {
+                for p in items {
+                    let bname = p["bone"].s().unwrap_or("bone");
+                    let collapse = p["volume_collapse_pct"].f().unwrap_or(0.0);
+                    let pull = p["opposite_limb_pull_verts"].u().unwrap_or(0) as f64;
+                    let spikes = p["weight_spike_verts"].u().unwrap_or(0) as f64;
+                    let (metric, val, sev) = if pull > 0.0 {
+                        ("opposite_limb_pull_verts", pull, 100.0 + pull)
+                    } else if collapse > 12.0 {
+                        ("volume_collapse_pct", collapse, collapse)
+                    } else {
+                        ("weight_spike_verts", spikes, spikes.max(1.0))
+                    };
+                    let pos = m.id(bname).ok().map(|id| rest_world[id].1.a());
+                    issues.push(crate::gate::GateIssue::target(
+                        metric,
+                        bname,
+                        sev,
+                        val,
+                        0,
+                        vec![0],
+                        pos,
+                    ));
+                }
+            }
+            return Ok(crate::gate::build_gate_report(
+                qa_j["status"].s().unwrap_or("pass"),
+                [0, 0],
+                issues,
+                crate::gate::max_issues(j),
+            ));
+        }
         let mut res = obj([("mode", st("qa_only"))]);
         if qa_j["suggested_patches"] != J::Null {
             res["suggested_patches"] = qa_j["suggested_patches"].clone();

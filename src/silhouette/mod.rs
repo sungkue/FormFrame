@@ -66,6 +66,7 @@ mod tests {
             targets: vec![],
             normals: vec![],
             colors: vec![],
+            shell_mask: vec![],
             uv: vec![],
             material: None,
             double_sided: false,

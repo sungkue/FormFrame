@@ -1009,6 +1009,7 @@ mod tests {
                 verts: verts.clone(),
                 normals: vec![],
                 colors: vec![],
+                shell_mask: vec![],
                 triangles: vec![],
                 weights: vec![],
                 binds: vec![],

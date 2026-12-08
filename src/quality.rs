@@ -512,7 +512,110 @@ impl Fidelity {
         Ok(())
     }
 }
+#[derive(Default)]
+struct GateAccum {
+    issues: BTreeMap<(String, String), crate::gate::GateIssue>,
+}
+
+impl GateAccum {
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        metric: &str,
+        target: &str,
+        is_pair: bool,
+        warn_thresh: f64,
+        val: f64,
+        frame: usize,
+        focus_pos: Option<[f64; 3]>,
+    ) {
+        if !val.is_finite() || val <= warn_thresh {
+            return;
+        }
+        let sev = if warn_thresh > 0.0 {
+            val / warn_thresh
+        } else {
+            val
+        };
+        let key = (metric.to_string(), target.to_string());
+        let entry = self.issues.entry(key).or_insert_with(|| {
+            if is_pair {
+                crate::gate::GateIssue::pair(
+                    metric,
+                    target,
+                    sev,
+                    val,
+                    frame,
+                    Vec::new(),
+                    focus_pos,
+                )
+            } else {
+                crate::gate::GateIssue::target(
+                    metric,
+                    target,
+                    sev,
+                    val,
+                    frame,
+                    Vec::new(),
+                    focus_pos,
+                )
+            }
+        });
+        if entry.frames.last().copied() != Some(frame) {
+            entry.frames.push(frame);
+        }
+        if val > entry.max_val {
+            entry.max_val = val;
+            entry.peak_frame = frame;
+            entry.severity = sev;
+            if focus_pos.is_some() {
+                entry.focus_pos = focus_pos;
+            }
+        }
+    }
+}
+
+fn load_thresholds(j: &J) -> R<J> {
+    if let Ok(p) = j["thresholds"].s() {
+        crate::read_json(Path::new(p))
+    } else if j["thresholds"] != J::Null {
+        Ok(j["thresholds"].clone())
+    } else {
+        parse(include_bytes!("../profiles/thresholds.json"))
+    }
+}
+
 pub fn score(m: &Model, j: &J) -> R<J> {
+    let load = |p: &Path| -> R<std::sync::Arc<Model>> {
+        Ok(std::sync::Arc::new(Model::load(p)?))
+    };
+    score_with_loader(m, j, &load)
+}
+
+pub fn score_with_loader(
+    m: &Model,
+    j: &J,
+    load: &dyn Fn(&Path) -> R<std::sync::Arc<Model>>,
+) -> R<J> {
+    if let Some(reg) = crate::ext::current() {
+        for hook in reg.physics_hooks() {
+            hook.validate_score(j)?;
+        }
+    }
+    let gate_mode = crate::gate::is_gate(j);
+    let thresholds = load_thresholds(j)?;
+    let warn_of = |metric: &str, def: f64| {
+        thresholds[metric]["warn"].opt_f(def).unwrap_or(def)
+    };
+    let jt_warn = warn_of("jitter_m_s2", 150.0);
+    let fs_warn = warn_of("foot_slide_cm", 1.0);
+    let bl_warn = warn_of("bone_length_change_pct", 1.5);
+    let jl_warn = warn_of("joint_limit_excess_deg", 0.0);
+    let fp_warn = warn_of("floor_penetration_cm", 1.0);
+    let ap_warn = warn_of("apparel_penetration_cm", 0.5);
+    let rp_warn = warn_of("reproj_error_px", 12.0);
+    let bd_warn = warn_of("bone_dir_error_deg", 12.0);
+    let mut gate_acc = GateAccum::default();
     let clip = m.clip(j["clip"].s()?)?;
     let mut cfg = clip.qa.clone();
     if cfg == J::Null {
@@ -523,6 +626,23 @@ pub fn score(m: &Model, j: &J) -> R<J> {
             cfg[k.as_str()] = v
         }
     }
+    // Directorial overrides: job-level value wins over `config`.
+    let qa_opt = |k: &str| if j[k] != J::Null { j[k].clone() } else { cfg[k].clone() };
+    let allow_fall = match qa_opt("allow_fall") {
+        J::Null => false,
+        v => v.flag()?,
+    };
+    let allow_bone_stretch = qa_opt("allow_bone_stretch")
+        .list()?
+        .iter()
+        .map(|v| v.s().map(str::to_owned))
+        .collect::<R<Vec<_>>>()?;
+    // A segment parent->child is exempt when either endpoint is listed (or "*").
+    let stretch_allowed = |name: &str| {
+        allow_bone_stretch
+            .iter()
+            .any(|a| a == "*" || a.eq_ignore_ascii_case(name))
+    };
     let fps = rate(&j["fps"], 30.)?;
     let n = (clip.duration * fps).round() as usize + 1;
     if n > 36001 {
@@ -567,8 +687,44 @@ pub fn score(m: &Model, j: &J) -> R<J> {
     let mut peak_bones = BTreeMap::new();
     let mut worst = vec![];
     let mut detail = obj([]);
+    let rig = crate::rig::HumanoidRigMap::resolve_for_job(m, j, &cfg)?;
+    let skin_set: BTreeSet<usize> = ids.iter().copied().collect();
+    let pelvis_subtree: BTreeSet<usize> = if let Some(pelvis) = rig.pelvis {
+        m.order
+            .iter()
+            .copied()
+            .filter(|&id| {
+                std::iter::successors(m.parent[id], |&p| m.parent[p]).any(|p| p == pelvis)
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let up_axis = crate::rig::HumanoidRigMap::detect_up_axis(m, &rest, &rig);
+    let unit_scale_to_cm = j["unit_scale_to_cm"].opt_f(100.0 * units)?;
+    if unit_scale_to_cm <= 0.0 || !unit_scale_to_cm.is_finite() {
+        return fail("positive unit_scale_to_cm required");
+    }
     let mut feet = vec![];
     let mut warnings = vec![];
+    if j["unit_scale_to_cm"] == J::Null && cfg["meters_per_unit"] == J::Null && !m.meshes.is_empty()
+    {
+        let mut r_lo = f64::INFINITY;
+        let mut r_hi = f64::NEG_INFINITY;
+        for mesh in &m.meshes {
+            for v in mesh.skin(&rest) {
+                let h = v.dot(up_axis);
+                r_lo = r_lo.min(h);
+                r_hi = r_hi.max(h);
+            }
+        }
+        let span = r_hi - r_lo;
+        if span.is_finite() && (span > 25.0 || (span > 1e-6 && span < 0.05)) {
+            warnings.push(st(&format!(
+                "Model bind height ({span:.4}) looks non-meter; consider setting unit_scale_to_cm (default 100.0)"
+            )));
+        }
+    }
     for foot in cfg["feet"].list()? {
         let id = m.id(foot["bone"].s()?)?;
         let mut mask = vec![];
@@ -600,6 +756,11 @@ pub fn score(m: &Model, j: &J) -> R<J> {
             }
         }
         feet.push((id, mask, spans, None::<V>, Peak::default(), 0usize))
+    }
+    if feet.is_empty() && cfg["feet"].list()?.is_empty() {
+        for id in rig.foot_nodes() {
+            feet.push((id, vec![], vec![], None::<V>, Peak::default(), 0usize));
+        }
     }
     let mut limits = vec![];
     for l in cfg["limits"].list()? {
@@ -638,7 +799,22 @@ pub fn score(m: &Model, j: &J) -> R<J> {
     } else if let Some(mk) = event {
         dyn_markers.push((m.names[mk.0].clone(), mk.0, mk.1));
     }
-    let floor = cfg["floor_y"].opt_f(0.)?;
+    let floor = if cfg["floor_y"] != J::Null {
+        cfg["floor_y"].f()?
+    } else {
+        // Floor = lowest of the frame-0 mesh and the initial foot/toe contact joints, so a
+        // mesh that does not reach the feet (torso-only skin) cannot lift the floor plane.
+        let mut min_h = f64::INFINITY;
+        for mesh in &m.meshes {
+            for v in mesh.skin(&base) {
+                min_h = min_h.min(v.dot(up_axis));
+            }
+        }
+        for id in rig.contact_nodes() {
+            min_h = min_h.min(base[id].1.dot(up_axis));
+        }
+        if min_h.is_finite() { min_h } else { 0.0 }
+    };
     let expected = cfg["hit_frame"].u().ok();
     let game = cfg["game_duration_s"].f().ok();
     let mut prev = base.clone();
@@ -670,6 +846,7 @@ pub fn score(m: &Model, j: &J) -> R<J> {
         };
         if let Some(reference) = &fidelity {
             measure_fidelity(
+                m,
                 reference,
                 &w,
                 f,
@@ -677,36 +854,71 @@ pub fn score(m: &Model, j: &J) -> R<J> {
                 &mut peak_bones,
                 &mut worst,
                 &mut see,
+                gate_mode.then_some((&mut gate_acc, rp_warn, bd_warn)),
             )?;
         }
         for &i in &ids {
             let vel = (w[i].1 - prev[i].1) * (fps * units);
             if f >= 2 {
-                see("jitter_m_s2", (vel - lastvel[i]).len() * fps)
+                let jv = (vel - lastvel[i]).len() * fps;
+                if gate_mode {
+                    gate_acc.record(
+                        "jitter_m_s2",
+                        &m.names[i],
+                        false,
+                        jt_warn,
+                        jv,
+                        f,
+                        Some(w[i].1.a()),
+                    );
+                }
+                see("jitter_m_s2", jv)
             }
             lastvel[i] = vel;
             if let Some(p) = m.parent[i] {
-                let len = (rest[i].1 - rest[p].1).len();
-                if len > 1e-6 {
-                    let d = w[i].1 - w[p].1;
-                    let change = (d.len() / len - 1.).abs() * 100.;
-                    if change > worst_length.0 {
-                        let dir = if d.len() > 1e-10 {
-                            d.unit()
-                        } else {
-                            (rest[i].1 - rest[p].1).unit()
-                        };
-                        worst_length = (change, i, w[p].inv_dir(dir * len - d));
+                let is_pelvis = rig.pelvis == Some(i);
+                let parent_is_skin = skin_set.contains(&p);
+                let detached = crate::rig::is_detached_or_control_bone(&m.names[i])
+                    || crate::rig::is_detached_or_control_bone(&m.names[p]);
+                let in_anatomy = rig.pelvis.is_none() || pelvis_subtree.contains(&i);
+                let allowed = stretch_allowed(&m.names[i]) || stretch_allowed(&m.names[p]);
+                if !is_pelvis && parent_is_skin && !detached && in_anatomy && !allowed {
+                    let len = (rest[i].1 - rest[p].1).len();
+                    if len > 1e-6 {
+                        let d = w[i].1 - w[p].1;
+                        let change = (d.len() / len - 1.).abs() * 100.;
+                        if change > worst_length.0 {
+                            let dir = if d.len() > 1e-10 {
+                                d.unit()
+                            } else {
+                                (rest[i].1 - rest[p].1).unit()
+                            };
+                            worst_length = (change, i, w[p].inv_dir(dir * len - d));
+                        }
+                        if gate_mode {
+                            let pair_name = format!("{}->{}", m.names[p], m.names[i]);
+                            let mid = ((w[p].1 + w[i].1) * 0.5).a();
+                            gate_acc.record(
+                                "bone_length_change_pct",
+                                &pair_name,
+                                true,
+                                bl_warn,
+                                change,
+                                f,
+                                Some(mid),
+                            );
+                        }
+                        see("bone_length_change_pct", change)
                     }
-                    see("bone_length_change_pct", change)
                 }
             }
         }
         for (i, mask, spans, anchor, peak, count) in &mut feet {
             let p = w[*i].1;
             let contact = if mask.is_empty() {
-                (p.1 - base[*i].1.1) * units <= cfg["contact_height_m"].opt_f(0.035)?
-                    && (p.1 - prev[*i].1.1).abs() * fps * units
+                (p.dot(up_axis) - base[*i].1.dot(up_axis)) * units
+                    <= cfg["contact_height_m"].opt_f(0.035)?
+                    && (p.dot(up_axis) - prev[*i].1.dot(up_axis)).abs() * fps * units
                         <= cfg["contact_vertical_speed_m_s"].opt_f(0.25)?
             } else {
                 mask[f]
@@ -718,8 +930,20 @@ pub fn score(m: &Model, j: &J) -> R<J> {
                 *count += 1;
                 let initial = *anchor.get_or_insert(p);
                 let delta = p - initial;
-                let cm = V(delta.0, 0., delta.2).len() * 100. * units;
+                let horiz = delta - up_axis * delta.dot(up_axis);
+                let cm = horiz.len() * 100. * units;
                 peak.see(cm, f);
+                if gate_mode {
+                    gate_acc.record(
+                        "foot_slide_cm",
+                        &m.names[*i],
+                        false,
+                        fs_warn,
+                        cm,
+                        f,
+                        Some(p.a()),
+                    );
+                }
                 see("foot_slide_cm", cm)
             } else {
                 *anchor = None
@@ -735,19 +959,19 @@ pub fn score(m: &Model, j: &J) -> R<J> {
                 lim_count += 1;
                 maxbone[&format!("#{i}")[..]] = num(f)
             }
+            if gate_mode {
+                gate_acc.record(
+                    "joint_limit_excess_deg",
+                    &m.names[i],
+                    false,
+                    jl_warn,
+                    excess,
+                    f,
+                    Some(w[i].1.a()),
+                );
+            }
             see("joint_limit_excess_deg", excess)
         }
-        measure_geometry(
-            m,
-            &w,
-            &collisions,
-            &surfaces,
-            units,
-            floor,
-            f,
-            &mut mesh_peak,
-            &mut see,
-        );
         if let Some(mk) = event {
             let speed = (mark(&w, mk) - mark(&prev, mk)).len() * fps * units;
             event_speed.push(speed);
@@ -759,6 +983,347 @@ pub fn score(m: &Model, j: &J) -> R<J> {
         prev = w;
         crate::tick()?
     }
+
+    // Single-pass skinned-mesh geometry + BVH penetration + hand-prop grip evaluation
+    let grip_set =
+        crate::grip_qa::GripConstraintSet::parse(m, j, &rig, &worlds, unit_scale_to_cm)?;
+    let col_cfg = crate::mesh_bvh::MeshCollisionConfig::from_job(j, unit_scale_to_cm);
+    let baseline_world = col_cfg
+        .baseline_frame
+        .and_then(|bf| worlds.get(bf))
+        .unwrap_or(&rest);
+    let col_asset = if (col_cfg.enabled || !grip_set.specs.is_empty()) && !m.meshes.is_empty() {
+        Some(crate::mesh_bvh::MeshCollisionAsset::build(
+            m,
+            &rig,
+            baseline_world,
+            &grip_set.prop_names,
+            &col_cfg,
+        ))
+    } else {
+        None
+    };
+
+    struct FrameGeoOut {
+        floor_pen_cm: f64,
+        floor_worst: Option<(f64, [f64; 3], usize)>,
+        apparel_max_cm: Option<f64>,
+        apparel_worst: Vec<(usize, f64, [f64; 3])>,
+        pen_hits: Vec<(usize, crate::mesh_bvh::PairHit)>,
+        grip_row: Vec<Option<crate::grip_qa::GripFrameSample>>,
+    }
+
+    let eval_frame_geo = |f: usize,
+                          verts_buf: &mut Vec<Vec<V>>,
+                          bvh_buf: &mut Vec<crate::mesh_bvh::FlatBvh>,
+                          part_bvh_buf: &mut Vec<Vec<crate::mesh_bvh::FlatBvh>>,
+                          stack: &mut Vec<(u32, u32)>,
+                          cand: &mut Vec<(u32, u32)>|
+     -> FrameGeoOut {
+        for (k, mesh) in m.meshes.iter().enumerate() {
+            mesh.skin_into(&worlds[f], &mut verts_buf[k]);
+        }
+        let (floor_pen_cm, floor_worst, apparel_max_cm, apparel_worst) = measure_geometry_from_verts(
+            m,
+            &worlds[f],
+            verts_buf,
+            &collisions,
+            &surfaces,
+            unit_scale_to_cm,
+            floor,
+            up_axis,
+            gate_mode,
+        );
+        let mut pen_hits = Vec::new();
+        if let Some(asset) = &col_asset {
+            for (k, mesh) in m.meshes.iter().enumerate() {
+                if !bvh_buf[k].is_empty() {
+                    bvh_buf[k].refit(&verts_buf[k], &mesh.triangles);
+                }
+                if col_cfg.enabled {
+                    for p in &mut part_bvh_buf[k] {
+                        p.refit(&verts_buf[k], &mesh.triangles);
+                    }
+                }
+            }
+            if col_cfg.enabled {
+                for (pi, pair) in asset.pairs.iter().enumerate() {
+                    if pair.allowed_at(f) {
+                        continue;
+                    }
+                    let hit = match pair.kind {
+                        crate::mesh_bvh::PairKind::MeshPair { a, b, .. } => {
+                            crate::mesh_bvh::measure_pair_penetration(
+                                pair,
+                                &asset.meshes[a],
+                                &asset.meshes[b],
+                                &verts_buf[a],
+                                &verts_buf[b],
+                                &bvh_buf[a],
+                                &bvh_buf[b],
+                                &m.meshes[a].triangles,
+                                &m.meshes[b].triangles,
+                                false,
+                                &col_cfg,
+                                stack,
+                                cand,
+                            )
+                        }
+                        crate::mesh_bvh::PairKind::SelfPartPair { mesh, pa, pb } => {
+                            crate::mesh_bvh::measure_pair_penetration(
+                                pair,
+                                &asset.meshes[mesh],
+                                &asset.meshes[mesh],
+                                &verts_buf[mesh],
+                                &verts_buf[mesh],
+                                &part_bvh_buf[mesh][pa],
+                                &part_bvh_buf[mesh][pb],
+                                &m.meshes[mesh].triangles,
+                                &m.meshes[mesh].triangles,
+                                true,
+                                &col_cfg,
+                                stack,
+                                cand,
+                            )
+                        }
+                    };
+                    if let Some(h) = hit {
+                        pen_hits.push((pi, h));
+                    }
+                }
+            }
+        }
+        let grip_row = if let Some(asset) = &col_asset
+            && !grip_set.specs.is_empty()
+        {
+            grip_set.evaluate_frame(m, f, &worlds[f], verts_buf, bvh_buf, asset)
+        } else if !grip_set.specs.is_empty() {
+            let empty_bvhs: Vec<crate::mesh_bvh::FlatBvh> = Vec::new();
+            let dummy_asset = crate::mesh_bvh::MeshCollisionAsset {
+                meshes: Vec::new(),
+                pairs: Vec::new(),
+            };
+            grip_set.evaluate_frame(m, f, &worlds[f], verts_buf, &empty_bvhs, &dummy_asset)
+        } else {
+            Vec::new()
+        };
+        FrameGeoOut {
+            floor_pen_cm,
+            floor_worst,
+            apparel_max_cm,
+            apparel_worst,
+            pen_hits,
+            grip_row,
+        }
+    };
+
+    let total_verts: usize = m.meshes.iter().map(|mesh| mesh.verts.len()).sum();
+    let frame_geo: Vec<FrameGeoOut> = if n <= 4 || (total_verts < 48 && col_asset.is_none()) {
+        let mut verts_buf: Vec<Vec<V>> = m
+            .meshes
+            .iter()
+            .map(|mesh| Vec::with_capacity(mesh.verts.len()))
+            .collect();
+        let mut bvh_buf: Vec<crate::mesh_bvh::FlatBvh> = col_asset
+            .as_ref()
+            .map_or_else(Vec::new, |ca| ca.meshes.iter().map(|ma| ma.rest_bvh.clone()).collect());
+        let mut part_bvh_buf: Vec<Vec<crate::mesh_bvh::FlatBvh>> = col_asset
+            .as_ref()
+            .map_or_else(Vec::new, |ca| {
+                ca.meshes
+                    .iter()
+                    .map(|ma| ma.parts.iter().map(|p| p.rest_bvh.clone()).collect())
+                    .collect()
+            });
+        let mut stack = Vec::with_capacity(64);
+        let mut cand = Vec::with_capacity(128);
+        (0..n)
+            .map(|f| {
+                eval_frame_geo(
+                    f,
+                    &mut verts_buf,
+                    &mut bvh_buf,
+                    &mut part_bvh_buf,
+                    &mut stack,
+                    &mut cand,
+                )
+            })
+            .collect()
+    } else {
+        let desired = crate::system::threads().min(n).max(1);
+        let permits = crate::parallel::take_extra_permits(desired.saturating_sub(1));
+        let workers_n = (permits.len() + 1).min(n);
+        let next_f = std::sync::atomic::AtomicUsize::new(0);
+        let mut slots: Vec<Option<FrameGeoOut>> = (0..n).map(|_| None).collect();
+        let chunk_results: Vec<Vec<(usize, FrameGeoOut)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers_n);
+            for wi in 0..workers_n {
+                let next_f = &next_f;
+                let col_asset_ref = &col_asset;
+                let ctx = crate::system::worker_context();
+                handles.push(scope.spawn(move || {
+                    ctx.run(|| {
+                        let mut verts_buf: Vec<Vec<V>> = m
+                            .meshes
+                            .iter()
+                            .map(|mesh| Vec::with_capacity(mesh.verts.len()))
+                            .collect();
+                        let mut bvh_buf: Vec<crate::mesh_bvh::FlatBvh> = col_asset_ref
+                            .as_ref()
+                            .map_or_else(Vec::new, |ca| {
+                                ca.meshes.iter().map(|ma| ma.rest_bvh.clone()).collect()
+                            });
+                        let mut part_bvh_buf: Vec<Vec<crate::mesh_bvh::FlatBvh>> = col_asset_ref
+                            .as_ref()
+                            .map_or_else(Vec::new, |ca| {
+                                ca.meshes
+                                    .iter()
+                                    .map(|ma| ma.parts.iter().map(|p| p.rest_bvh.clone()).collect())
+                                    .collect()
+                            });
+                        let mut stack = Vec::with_capacity(64);
+                        let mut cand = Vec::with_capacity(128);
+                        let mut local = Vec::new();
+                        loop {
+                            if wi > 0 && crate::parallel::should_yield_worker(wi - 1) {
+                                break;
+                            }
+                            let f = next_f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if f >= n {
+                                break;
+                            }
+                            local.push((
+                                f,
+                                eval_frame_geo(
+                                    f,
+                                    &mut verts_buf,
+                                    &mut bvh_buf,
+                                    &mut part_bvh_buf,
+                                    &mut stack,
+                                    &mut cand,
+                                ),
+                            ));
+                        }
+                        local
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        drop(permits);
+        for chunk in chunk_results {
+            for (f, res) in chunk {
+                slots[f] = Some(res);
+            }
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(f, item)| {
+                item.unwrap_or_else(|| {
+                    let mut verts_buf: Vec<Vec<V>> = m
+                        .meshes
+                        .iter()
+                        .map(|mesh| Vec::with_capacity(mesh.verts.len()))
+                        .collect();
+                    let mut bvh_buf: Vec<crate::mesh_bvh::FlatBvh> = col_asset
+                        .as_ref()
+                        .map_or_else(Vec::new, |ca| {
+                            ca.meshes.iter().map(|ma| ma.rest_bvh.clone()).collect()
+                        });
+                    let mut part_bvh_buf: Vec<Vec<crate::mesh_bvh::FlatBvh>> = col_asset
+                        .as_ref()
+                        .map_or_else(Vec::new, |ca| {
+                            ca.meshes
+                                .iter()
+                                .map(|ma| ma.parts.iter().map(|p| p.rest_bvh.clone()).collect())
+                                .collect()
+                        });
+                    let mut stack = Vec::with_capacity(64);
+                    let mut cand = Vec::with_capacity(128);
+                    eval_frame_geo(
+                        f,
+                        &mut verts_buf,
+                        &mut bvh_buf,
+                        &mut part_bvh_buf,
+                        &mut stack,
+                        &mut cand,
+                    )
+                })
+            })
+            .collect()
+    };
+
+    let mut mesh_pen_map: BTreeMap<usize, crate::mesh_bvh::PairAggregate> = BTreeMap::new();
+    let mut grip_per_frame = Vec::with_capacity(n);
+    for (f, fg) in frame_geo.into_iter().enumerate() {
+        mesh_peak.see(fg.floor_pen_cm, f);
+        if let Some(ap_cm) = fg.apparel_max_cm {
+            known.insert("apparel_penetration_cm");
+            peaks
+                .entry("apparel_penetration_cm")
+                .or_insert_with(Peak::default)
+                .see(ap_cm, f);
+        }
+        if gate_mode {
+            if let Some((fpen, pos, k)) = fg.floor_worst {
+                let target = m
+                    .names
+                    .get(m.meshes[k].node)
+                    .map(String::as_str)
+                    .unwrap_or("body");
+                gate_acc.record("floor_penetration_cm", target, false, fp_warn, fpen, f, Some(pos));
+            }
+            for (k, apen, pos) in fg.apparel_worst {
+                let target = m
+                    .names
+                    .get(m.meshes[k].node)
+                    .map(String::as_str)
+                    .unwrap_or("apparel");
+                gate_acc.record(
+                    "apparel_penetration_cm",
+                    target,
+                    false,
+                    ap_warn,
+                    apen,
+                    f,
+                    Some(pos),
+                );
+            }
+        }
+        if let Some(asset) = &col_asset {
+            for (pi, hit) in fg.pen_hits {
+                match mesh_pen_map.entry(pi) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(crate::mesh_bvh::PairAggregate::new(asset, &asset.pairs[pi], f, hit));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        let entry = o.get_mut();
+                        entry.frames.push(f);
+                        if hit.depth_cm > entry.max_depth_cm {
+                            *entry = crate::mesh_bvh::PairAggregate {
+                                frames: std::mem::take(&mut entry.frames),
+                                ..crate::mesh_bvh::PairAggregate::new(asset, &asset.pairs[pi], f, hit)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        grip_per_frame.push(fg.grip_row);
+    }
+
+    let mut mesh_pen_aggs: Vec<crate::mesh_bvh::PairAggregate> =
+        mesh_pen_map.into_values().collect();
+    mesh_pen_aggs.sort_by(|a, b| {
+        b.max_depth_cm
+            .total_cmp(&a.max_depth_cm)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    let grip_summaries = grip_set.aggregate(&grip_per_frame);
     known.insert("floor_penetration_cm");
     peaks.insert("floor_penetration_cm", mesh_peak);
     detail["feet"] = arr(feet.iter().map(|(i, _, _, _, p, n)| {
@@ -927,6 +1492,7 @@ pub fn score(m: &Model, j: &J) -> R<J> {
     let (overall, results, mut patches) = rate_metrics(
         j,
         &cfg,
+        &thresholds,
         fps,
         clip.duration,
         &known,
@@ -1006,9 +1572,429 @@ pub fn score(m: &Model, j: &J) -> R<J> {
         patches.insert(0,obj([("op",st("calibrate-camera")),("patch",patch),("reason",st(&format!("f0 silhouette centroid shifted by {drift:.2} px; calibrate cameras before pose fitting")))]));
     }
     let dyn_out = crate::dynamics::analyze(m, j, &cfg, &worlds, fps, &dyn_markers)?;
-    patches.extend(dyn_out.suggested_patches);
+    // allow_penetration: interpenetration is the intended performance (stab, face buried in hands);
+    // pairs stay listed in `mesh_penetrations` but never fail, gate, or get patches.
+    let allow_penetration = match qa_opt("allow_penetration") {
+        J::Null => false,
+        v => v.flag()?,
+    };
+    let has_mesh_pen_fail = !allow_penetration && !mesh_pen_aggs.is_empty();
+    let has_grip_fail = grip_summaries.iter().any(|g| g.status == "FAIL");
+    let mesh_pen_strict = gate_mode || j["mesh_penetration"] != J::Null;
+    let effective_overall = if (mesh_pen_strict && has_mesh_pen_fail) || has_grip_fail {
+        "fail"
+    } else {
+        overall
+    };
+
+    // Build unified QA issues list (shared by VLM crop assist & Gate mode)
+    let mut gate_issues: Vec<crate::gate::GateIssue> = gate_acc.issues.into_values().collect();
+    for p in mesh_pen_aggs.iter().filter(|_| !allow_penetration) {
+        let mut issue = crate::gate::GateIssue::pair(
+            "mesh_penetration_cm",
+            &p.label,
+            100.0 + p.max_depth_cm * 10.0,
+            p.max_depth_cm,
+            p.peak_frame,
+            p.frames.clone(),
+            Some(p.focus_pos),
+        );
+        issue.fix = Some(obj([
+            ("move", st(&p.mover)),
+            ("escape_vector_cm", nums(crate::gate::round1_pos(p.escape_cm))),
+        ]));
+        gate_issues.push(issue);
+        patches.push(obj([
+            ("op", st("clip-edit")),
+            ("issue", st("mesh_penetration")),
+            ("pair", st(&p.label)),
+            ("move", st(&p.mover)),
+            ("frames", st(&crate::gate::merge_frames(&p.frames))),
+            ("peak_frame", num(p.peak_frame)),
+            ("escape_vector_cm", nums(crate::gate::round1_pos(p.escape_cm))),
+            ("reason", st(&format!(
+                "{} penetrates {:.1} cm at f{}; translating it by escape_vector_cm clears the peak (advisory, scene untouched)",
+                p.mover, p.max_depth_cm, p.peak_frame
+            ))),
+        ]));
+    }
+    for g in &grip_summaries {
+        if g.status != "FAIL" {
+            continue;
+        }
+        let (metric, val) = if g.failed_pen && (!g.failed_dist || g.max_penetration_cm >= g.max_drift_cm) {
+            ("grip_penetration_cm", g.max_penetration_cm)
+        } else if g.failed_dist {
+            ("grip_drift_cm", g.max_drift_cm)
+        } else {
+            ("grip_angle_deg", g.max_angle_deg)
+        };
+        let mut issue = crate::gate::GateIssue::target(
+            metric,
+            &g.id,
+            100.0 + val * 10.0,
+            val,
+            g.peak_frame,
+            g.failed_frames.clone(),
+            Some(g.focus_pos),
+        );
+        // + lifts a buried palm out of the surface, - closes an air gap; pure rotation errors get no vector hint.
+        let hint = match (g.fix, metric) {
+            (crate::grip_qa::GripFix::Snap(v), _) => Some(("snap_vector_cm", nums(crate::gate::round1_pos(v)))),
+            (crate::grip_qa::GripFix::PalmClearance, "grip_penetration_cm") => {
+                Some(("palm_clearance_cm_delta", J::Num(crate::gate::round1(val))))
+            }
+            (crate::grip_qa::GripFix::PalmClearance, "grip_drift_cm") => {
+                Some(("palm_clearance_cm_delta", J::Num(crate::gate::round1(-val))))
+            }
+            _ => None,
+        };
+        if let Some((key, value)) = hint {
+            issue.fix = Some(obj([(key, value.clone())]));
+            patches.push(obj([
+                ("op", st("clip-edit")),
+                ("issue", st(metric.trim_end_matches("_cm").trim_end_matches("_deg"))),
+                ("grip", st(&g.id)),
+                ("frames", st(&g.frame_ranges)),
+                ("peak_frame", num(g.peak_frame)),
+                (key, value),
+                ("reason", st(&format!(
+                    "grip '{}' off by {:.1} at f{}; apply {key} (e.g. via reach_ik) to restore contact (advisory, scene untouched)",
+                    g.id, val, g.peak_frame
+                ))),
+            ]));
+        }
+        gate_issues.push(issue);
+    }
+
+    let pelvis_idx = rig.pelvis.or_else(|| m.order.first().copied()).unwrap_or(0);
+    let pelvis_name = m
+        .names
+        .get(pelvis_idx)
+        .map(String::as_str)
+        .unwrap_or("root");
+    let pos_at = |frame: usize, bone_idx: usize| -> Option<[f64; 3]> {
+        worlds
+            .get(frame)
+            .and_then(|w| w.get(bone_idx))
+            .map(|t| t.1.a())
+    };
+    let bone_idx_by_name = |name: &str| -> usize { m.id(name).unwrap_or(pelvis_idx) };
+
+    let kin = &dyn_out.kinetics;
+    let mut has_fall = false;
+    if !kin.fall_frames.is_empty() && !allow_fall {
+        has_fall = true;
+        let mut frames = Vec::with_capacity(kin.fall_frames.len());
+        let mut peak_f = kin.fall_frames[0].0;
+        let mut max_tilt = kin.fall_frames[0].1;
+        for &(ff, tilt, _) in &kin.fall_frames {
+            frames.push(ff);
+            if tilt > max_tilt {
+                max_tilt = tilt;
+                peak_f = ff;
+            }
+        }
+        gate_issues.push(crate::gate::GateIssue::target(
+            "fall",
+            pelvis_name,
+            100.0 + max_tilt,
+            max_tilt,
+            peak_f,
+            frames,
+            pos_at(peak_f, pelvis_idx),
+        ));
+    }
+    if gate_mode {
+        for metric in [
+            "silhouette_iou_pct",
+            "silhouette_shift_px",
+            "hit_error_f",
+            "tell_hold_frames",
+            "duration_error_pct",
+        ] {
+            let status = results[metric]["status"].s().unwrap_or("pass");
+            if matches!(status, "warn" | "fail")
+                && let Some(pk) = peaks.get(metric)
+            {
+                let thr = thresholds[metric]["warn"].opt_f(1.0).unwrap_or(1.0).abs().max(1e-6);
+                let sev = if status == "fail" {
+                    10.0 + (pk.value / thr)
+                } else {
+                    (pk.value / thr).max(1.0)
+                };
+                gate_issues.push(crate::gate::GateIssue::target(
+                    metric,
+                    pelvis_name,
+                    sev,
+                    pk.value,
+                    pk.frame,
+                    vec![pk.frame],
+                    pos_at(pk.frame, pelvis_idx),
+                ));
+            }
+        }
+        if !kin.floating_frames.is_empty() && kin.min_floating_clearance_m > 0.01 {
+            let pf = kin.floating_frames[0];
+            gate_issues.push(crate::gate::GateIssue::target(
+                "floating",
+                pelvis_name,
+                (kin.min_floating_clearance_m / 0.03).max(1.0),
+                kin.min_floating_clearance_m * 100.0,
+                pf,
+                kin.floating_frames.clone(),
+                pos_at(pf, pelvis_idx),
+            ));
+        }
+        // allow_fall: losing balance (CoM outside support) is the intended performance.
+        for sp in kin.drift_spans.iter().filter(|_| !allow_fall) {
+            let bi = bone_idx_by_name(&sp.balance_bone);
+            gate_issues.push(crate::gate::GateIssue::target(
+                "com_drift",
+                &sp.balance_bone,
+                (sp.max_margin_m / 0.05).max(1.0),
+                sp.max_margin_m * 100.0,
+                sp.peak_frame,
+                (sp.from_frame..=sp.to_frame).collect(),
+                pos_at(sp.peak_frame, bi),
+            ));
+        }
+        for sp in &kin.popping_spans {
+            let bi = bone_idx_by_name(&sp.bone);
+            gate_issues.push(crate::gate::GateIssue::target(
+                "popping",
+                &sp.bone,
+                (sp.peak_delta_deg / 30.0).max(1.0),
+                sp.peak_delta_deg,
+                sp.peak_frame,
+                (sp.from_frame..=sp.to_frame).collect(),
+                pos_at(sp.peak_frame, bi),
+            ));
+        }
+    }
+
+    let mut rendered_crops: Vec<J> = Vec::new();
+    if j["render_anomaly_crops"] == J::Bool(true)
+        && j["model"] != J::Null
+        && !gate_issues.is_empty()
+    {
+        let crop_limit = j["anomaly_crop_limit"].opt_u(3).unwrap_or(3).clamp(1, 8);
+        let crop_size = j["anomaly_crop_size"].opt_u(384).unwrap_or(384).clamp(128, 1024);
+        let base_dir = if let Ok(cd) = j["anomaly_crop_dir"].s() {
+            std::path::PathBuf::from(cd)
+        } else {
+            Path::new(j["model"].s()?)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("anomaly_crops")
+        };
+        std::fs::create_dir_all(&base_dir)?;
+
+        let mut order: Vec<usize> = (0..gate_issues.len())
+            .filter(|&i| gate_issues[i].focus_pos.is_some())
+            .collect();
+        order.sort_by(|&ia, &ib| {
+            gate_issues[ib]
+                .severity
+                .total_cmp(&gate_issues[ia].severity)
+                .then_with(|| gate_issues[ib].max_val.abs().total_cmp(&gate_issues[ia].max_val.abs()))
+        });
+        for (slot_idx, &gi) in order.iter().take(crop_limit).enumerate() {
+            let pf = gate_issues[gi].peak_frame.min(worlds.len().saturating_sub(1));
+            let focus = gate_issues[gi].focus_pos.unwrap();
+            let front = facing(m, &worlds[pf], j).unwrap_or(V(0.0, 0.0, 1.0));
+            let right = up_axis.cross(front);
+            let right_u = if right.len() > 1e-6 {
+                right.unit()
+            } else {
+                V(1.0, 0.0, 0.0)
+            };
+            let cam_dir = (front * 0.82 + right_u * 0.45 + up_axis * 0.30).unit();
+            let span_m = ((gate_issues[gi].max_val.abs() / unit_scale_to_cm) * 6.0).clamp(0.42, 1.35);
+            let eye = V::from(focus) + cam_dir * span_m;
+
+            let mut crop_path = base_dir.join(format!("crop_{slot_idx}_f{pf}.png"));
+            if crop_path.exists() {
+                let mut rev = 1usize;
+                loop {
+                    let cand_p = base_dir.join(format!("crop_{slot_idx}_f{pf}_{rev}.png"));
+                    if !cand_p.exists() {
+                        crop_path = cand_p;
+                        break;
+                    }
+                    rev += 1;
+                }
+            }
+            let crop_path_s = crop_path.to_string_lossy().replace('\\', "/");
+            let mut crop_job = obj([
+                ("op", st("shot")),
+                ("model", j["model"].clone()),
+                ("fps", J::Num(fps)),
+                ("frame", num(pf)),
+                ("width", num(crop_size)),
+                ("height", num(crop_size)),
+                ("quality", st("fast")),
+                ("appearance", st("material")),
+                ("floor", J::Bool(false)),
+                ("output", st(&crop_path_s)),
+                (
+                    "camera",
+                    obj([
+                        ("pos", nums(eye.a())),
+                        ("target", nums(focus)),
+                        ("up", nums(up_axis.a())),
+                        ("fov_deg", J::Num(32.0)),
+                    ]),
+                ),
+            ]);
+            if j["clip"] != J::Null {
+                crop_job["clip"] = j["clip"].clone();
+            }
+            crate::shot::execute(&crop_job, load)?;
+            let short_name = crop_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| crop_path_s.clone());
+            gate_issues[gi].crop = Some(crop_path_s.clone());
+            rendered_crops.push(obj([
+                ("metric", st(&gate_issues[gi].metric)),
+                ("target", st(&gate_issues[gi].target)),
+                ("frame", num(pf)),
+                ("focus_pos", nums(crate::gate::round1_pos(focus))),
+                ("file", st(&crop_path_s)),
+                ("name", st(&short_name)),
+            ]));
+        }
+    }
+
+    if gate_mode {
+        let mut issues = gate_issues;
+        let has_measured_warn_or_fail = results.obj().ok().is_some_and(|map| {
+            map.values()
+                .any(|entry| matches!(entry["status"].s().ok(), Some("warn" | "fail")))
+        });
+        let mut gate_overall = if effective_overall == "fail" || has_fall {
+            "fail"
+        } else if has_measured_warn_or_fail || !issues.is_empty() {
+            "warn"
+        } else {
+            "pass"
+        };
+
+        if j["framing_qa"] == J::Bool(true) || j["camera"] != J::Null || j["camera_keys"] != J::Null
+        {
+            let mut fj = j.clone();
+            if let J::Obj(map) = &mut fj {
+                if !map.contains_key("start_frame") {
+                    map.insert("start_frame".into(), num(0));
+                }
+                if !map.contains_key("end_frame") {
+                    map.insert("end_frame".into(), num(n.saturating_sub(1)));
+                }
+            }
+            let clock = crate::vfx::Clock::from_job(&fj)?;
+            let (w_f, h_f) = crate::shot::dimensions(&fj)?;
+            let tl = crate::shot_beats::Timeline::new(&fj, m)?;
+            let actor_ref: [(&Model, &crate::shot_beats::Timeline); 1] = [(m, &tl)];
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for mesh in &m.meshes {
+                for p in mesh.skin(&rest) {
+                    tl.bounds(p, &mut lo, &mut hi);
+                }
+            }
+            let (lo_v, hi_v) = (V::from(lo), V::from(hi));
+            let mut samples = Vec::with_capacity(n);
+            for f in 0..n {
+                let sim_t = clock.at(f as f64 / fps);
+                let (ws, ps) = tl.at(m, sim_t);
+                let subj = crate::shot::SubjectFrame::from_actor(m, &ws, ps, lo_v, hi_v, None);
+                let view = crate::shot::evaluate_camera(
+                    &fj,
+                    f as f64,
+                    fps,
+                    &subj,
+                    V::default(),
+                    w_f,
+                    h_f,
+                )?;
+                samples.push(crate::framing::FrameCameraSample {
+                    frame: f,
+                    view,
+                    cut_before: false,
+                });
+            }
+            let floor_y = if fj["floor"] == J::Bool(true) || fj["floor_y"] != J::Null {
+                Some(fj["floor_y"].opt_f(lo[1])?)
+            } else {
+                None
+            };
+            let fqa = crate::framing::analyze_shot(&actor_ref, &samples, fps, &clock, floor_y, &fj)?;
+            let f_status = fqa["status"].s().unwrap_or("PASS");
+            if f_status.eq_ignore_ascii_case("fail") {
+                gate_overall = "fail";
+            } else if f_status.eq_ignore_ascii_case("warn") && gate_overall == "pass" {
+                gate_overall = "warn";
+            }
+            if let Ok(items) = fqa["failures"].items() {
+                for item in items {
+                    let metric = item["metric"].s().unwrap_or("framing");
+                    let target = item["target"].s().unwrap_or("camera");
+                    let pk_f = item["peak_frame"].u().unwrap_or(0);
+                    let max_val = item["max_val"].f().unwrap_or(0.0);
+                    let focus = item["focus_pos"].numbers::<3>().ok();
+                    issues.push(crate::gate::GateIssue::target(
+                        metric,
+                        target,
+                        if f_status.eq_ignore_ascii_case("fail") {
+                            50.0 + max_val
+                        } else {
+                            10.0 + max_val
+                        },
+                        max_val,
+                        pk_f,
+                        vec![pk_f],
+                        focus,
+                    ));
+                }
+            }
+        }
+
+        if let Some(reg) = crate::ext::current() {
+            for hook in reg.gate_hooks() {
+                for ev in hook.evaluate(m, j, fps, n)? {
+                    if let Some(issue) = ev.issue {
+                        if !matches!(gate_overall, "fail")
+                            && matches!(issue.metric.as_str(), "fsi_instability" | "cosmos_error")
+                        {
+                            gate_overall = "fail";
+                        }
+                        issues.push(issue);
+                    }
+                }
+            }
+        }
+
+        if !issues.is_empty() && gate_overall == "pass" {
+            gate_overall = "warn";
+        }
+        return Ok(crate::gate::build_gate_report(
+            gate_overall,
+            [0, n.saturating_sub(1)],
+            issues,
+            crate::gate::max_issues(j),
+        ));
+    }
+    // allow_fall: never suggest "fixing" the intended loss of balance.
+    patches.extend(
+        dyn_out
+            .suggested_patches
+            .into_iter()
+            .filter(|p| !(allow_fall && p["issue"] == J::Str("com_support_drift".into()))),
+    );
     let mut out = obj([
-        ("status", st(overall)),
+        ("status", st(effective_overall)),
         ("suggested_patches", arr(patches)),
         ("warnings", arr(warnings)),
         ("measured_metrics", num(known.len())),
@@ -1104,6 +2090,49 @@ pub fn score(m: &Model, j: &J) -> R<J> {
         out["framing_qa"] =
             crate::framing::analyze_shot(&actor_ref, &samples, fps, &clock, floor_y, &fj)?;
     }
+    if col_cfg.enabled || !mesh_pen_aggs.is_empty() {
+        out["mesh_penetrations"] = arr(mesh_pen_aggs.iter().map(|p| {
+            obj([
+                ("pair", st(&p.label)),
+                ("frame_ranges", st(&crate::gate::merge_frames(&p.frames))),
+                ("max_depth_cm", J::Num(crate::gate::round1(p.max_depth_cm))),
+                ("peak_frame", num(p.peak_frame)),
+                (
+                    "focus_pos",
+                    nums(crate::gate::round1_pos(p.focus_pos)),
+                ),
+                ("move", st(&p.mover)),
+                ("escape_vector_cm", nums(crate::gate::round1_pos(p.escape_cm))),
+            ])
+        }));
+    }
+    if !grip_summaries.is_empty() {
+        out["grip_checks"] = arr(grip_summaries
+            .iter()
+            .map(crate::grip_qa::GripConstraintSummary::to_json));
+    }
+    if let Some(reg) = crate::ext::current() {
+        let mut events = Vec::new();
+        for hook in reg.gate_hooks() {
+            for ev in hook.evaluate(m, j, fps, n)? {
+                if let Some(s) = ev.summary {
+                    events.push(s);
+                }
+                if let Some(issue) = ev.issue
+                    && out["status"].s().ok() == Some("pass")
+                {
+                    out["status"] = st("warn");
+                    let _ = issue;
+                }
+            }
+        }
+        if !events.is_empty() {
+            out["physics_events"] = arr(events);
+        }
+    }
+    if !rendered_crops.is_empty() {
+        out["anomaly_crops"] = arr(rendered_crops);
+    }
     Ok(out)
 }
 pub fn diff(m: &Model, j: &J) -> R<J> {
@@ -1144,6 +2173,15 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     let mut highest = [Peak::default(), Peak::default()];
     let mut prev = [None, None];
     let unit = j["meters_per_unit"].opt_f(1.)?;
+    let gate_mode = crate::gate::is_gate(j);
+    let mut gate_bones: Vec<(usize, Vec<usize>, Peak, [f64; 3])> = ids
+        .iter()
+        .map(|&id| (id, Vec::new(), Peak::default(), [0.0; 3]))
+        .collect();
+    let mut gate_marks: Vec<((usize, V), Vec<usize>, Peak, [f64; 3])> = marks
+        .iter()
+        .map(|&mk| (mk, Vec::new(), Peak::default(), [0.0; 3]))
+        .collect();
     for i in 0..=end {
         let t = i as f64 / fps;
         let x = a.world(m, t);
@@ -1151,12 +2189,29 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
         for (k, &id) in ids.iter().enumerate() {
             let angle = angle(local(m, &x, id), local(m, &y, id));
             bones[k].0 += angle;
-            bones[k].1.see(angle, i)
+            bones[k].1.see(angle, i);
+            if gate_mode && angle > 5.0 {
+                gate_bones[k].1.push(i);
+                if angle > gate_bones[k].2.value {
+                    gate_bones[k].2 = Peak {
+                        value: angle,
+                        frame: i,
+                    };
+                    gate_bones[k].3 = x[id].1.a();
+                }
+            }
         }
         for (k, &mk) in marks.iter().enumerate() {
             let d = (mark(&x, mk) - mark(&y, mk)).len() * 100. * unit;
             paths[k].0 += d * d;
-            paths[k].1.see(d, i)
+            paths[k].1.see(d, i);
+            if gate_mode && d > 5.0 {
+                gate_marks[k].1.push(i);
+                if d > gate_marks[k].2.value {
+                    gate_marks[k].2 = Peak { value: d, frame: i };
+                    gate_marks[k].3 = mark(&x, mk).a();
+                }
+            }
         }
         if let Some(&mk) = marks.first() {
             for (k, w) in [&x, &y].into_iter().enumerate() {
@@ -1168,6 +2223,52 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
             }
         }
         crate::tick()?
+    }
+    if gate_mode {
+        let mut issues = Vec::new();
+        let mut status = "pass";
+        for (id, frames, pk, pos) in gate_bones {
+            if !frames.is_empty() {
+                if pk.value > 25.0 {
+                    status = "fail";
+                } else if status == "pass" {
+                    status = "warn";
+                }
+                issues.push(crate::gate::GateIssue::target(
+                    "pose_diff_deg",
+                    &m.names[id],
+                    pk.value / 5.0,
+                    pk.value,
+                    pk.frame,
+                    frames,
+                    Some(pos),
+                ));
+            }
+        }
+        for (mk, frames, pk, pos) in gate_marks {
+            if !frames.is_empty() {
+                if pk.value > 15.0 {
+                    status = "fail";
+                } else if status == "pass" {
+                    status = "warn";
+                }
+                issues.push(crate::gate::GateIssue::target(
+                    "marker_diff_cm",
+                    &m.names[mk.0],
+                    pk.value / 5.0,
+                    pk.value,
+                    pk.frame,
+                    frames,
+                    Some(pos),
+                ));
+            }
+        }
+        return Ok(crate::gate::build_gate_report(
+            status,
+            [0, end],
+            issues,
+            crate::gate::max_issues(j),
+        ));
     }
     Ok(obj([
         (
@@ -1210,30 +2311,46 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     ]))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn measure_geometry(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn measure_geometry_from_verts(
     m: &Model,
     w: &World,
+    geometry: &[Vec<V>],
     collisions: &Capsules,
     surfaces: &Bodies,
-    units: f64,
+    unit_scale_to_cm: f64,
     floor: f64,
-    f: usize,
-    mesh_peak: &mut Peak,
-    mut see: impl FnMut(&'static str, f64),
-) {
-    let geometry = m.meshes.iter().map(|mesh| mesh.skin(w)).collect::<Vec<_>>();
+    up_axis: V,
+    collect_worst: bool,
+) -> (f64, Option<(f64, [f64; 3], usize)>, Option<f64>, Vec<(usize, f64, [f64; 3])>) {
+    let mut floor_pen_cm = 0.0f64;
+    let mut worst_floor: Option<(f64, [f64; 3], usize)> = None;
+    let mut apparel_max: Option<f64> = None;
+    let mut worst_apparel: BTreeMap<usize, (f64, [f64; 3])> = BTreeMap::new();
     for (k, verts) in geometry.iter().enumerate() {
         for v in verts {
-            mesh_peak.see((floor - v.1).max(0.) * 100. * units, f)
+            let fpen = (floor - v.dot(up_axis)).max(0.0) * unit_scale_to_cm;
+            if fpen > floor_pen_cm {
+                floor_pen_cm = fpen;
+            }
+            if collect_worst
+                && fpen > 0.0
+                && worst_floor.is_none_or(|(best, _, _)| fpen > best)
+            {
+                worst_floor = Some((fpen, v.a(), k));
+            }
         }
         for (targets, a, b, r) in collisions {
             if targets.contains(&k) {
                 for &v in verts {
-                    see(
-                        "apparel_penetration_cm",
-                        capsule(v, w[*a].1, w[*b].1, *r) * 100. * units,
-                    )
+                    let apen = capsule(v, w[*a].1, w[*b].1, *r) * unit_scale_to_cm;
+                    apparel_max = Some(apparel_max.map_or(apen, |m| m.max(apen)));
+                    if collect_worst
+                        && apen > 0.0
+                        && worst_apparel.get(&k).is_none_or(|(best, _)| apen > *best)
+                    {
+                        worst_apparel.insert(k, (apen, v.a()));
+                    }
                 }
             }
         }
@@ -1251,13 +2368,27 @@ fn measure_geometry(
         let bvh = crate::surface::Surface::build(triangles);
         for &id in target {
             for &v in &geometry[id] {
-                see("apparel_penetration_cm", bvh.penetration(v) * 100. * units)
+                let apen = bvh.penetration(v) * unit_scale_to_cm;
+                apparel_max = Some(apparel_max.map_or(apen, |m| m.max(apen)));
+                if collect_worst
+                    && apen > 0.0
+                    && worst_apparel.get(&id).is_none_or(|(best, _)| apen > *best)
+                {
+                    worst_apparel.insert(id, (apen, v.a()));
+                }
             }
         }
     }
+    let app_vec = worst_apparel
+        .into_iter()
+        .map(|(k, (v, p))| (k, v, p))
+        .collect();
+    (floor_pen_cm, worst_floor, apparel_max, app_vec)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_fidelity(
+    m: &Model,
     reference: &Fidelity,
     w: &World,
     f: usize,
@@ -1265,6 +2396,7 @@ fn measure_fidelity(
     peak_bones: &mut BTreeMap<&'static str, (f64, usize)>,
     worst: &mut Vec<(f64, J)>,
     mut see: impl FnMut(&'static str, f64),
+    mut gate_fid: Option<(&mut GateAccum, f64, f64)>,
 ) -> R<()> {
     let mut frame_peak = None;
     reference.measure(f, w, |name, joint, bone, _, error| {
@@ -1273,6 +2405,16 @@ fn measure_fidelity(
         }
         if peak_bones.get(name).is_none_or(|(e, _)| error > *e) {
             peak_bones.insert(name, (error, bone));
+        }
+        if let Some((ref mut acc, rp_warn, bd_warn)) = gate_fid {
+            let thr = if name == "reproj_error_px" {
+                rp_warn
+            } else {
+                bd_warn
+            };
+            let target = m.names.get(bone).map(String::as_str).unwrap_or(joint);
+            let pos = w.get(bone).map(|t| t.1.a());
+            acc.record(name, target, false, thr, error, f, pos);
         }
         see(name, error);
         let (sum, count) = sums.entry(name).or_insert((0., 0usize));
@@ -1305,6 +2447,7 @@ fn measure_fidelity(
 fn rate_metrics(
     j: &J,
     cfg: &J,
+    thresholds: &J,
     fps: f64,
     duration: f64,
     known: &BTreeSet<&str>,
@@ -1319,13 +2462,6 @@ fn rate_metrics(
     let mut patches = vec![];
     let mut results = obj([]);
     let mut overall = "pass";
-    let thresholds = if let Ok(p) = j["thresholds"].s() {
-        crate::read_json(Path::new(p))?
-    } else if j["thresholds"] != J::Null {
-        j["thresholds"].clone()
-    } else {
-        parse(include_bytes!("../profiles/thresholds.json"))?
-    };
     for name in [
         "jitter_m_s2",
         "foot_slide_cm",

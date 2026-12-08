@@ -729,7 +729,7 @@ fn bake_maps_curvature_cavity_edge_wear_deterministic_sha256() {
 fn schema_has_40_ops_and_master_modeling_workflow() {
     let desc = run_formframe(&["tool", "describe", "--json"], None, None);
     let one_of = desc.get("oneOf").as_arr();
-    assert_eq!(one_of.len(), 40, "expected 40 operations in schema oneOf");
+    assert_eq!(one_of.len(), 41, "expected 41 operations in schema oneOf");
     assert_ne!(
         desc.get("$defs").get("op_mesh-polish"),
         &Val::Null,

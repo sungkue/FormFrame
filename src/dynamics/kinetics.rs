@@ -71,6 +71,9 @@ pub struct KineticsReport {
     pub floating_frames: Vec<usize>,
     pub min_floating_clearance_m: f64,
     pub tipping_frames: Vec<(usize, f64)>,
+    pub fall_frames: Vec<(usize, f64, f64)>,
+    pub up_axis: [f64; 3],
+    pub calibrated_floor: f64,
     pub contact_source: &'static str,
     pub drift_spans: Vec<ComDriftSpan>,
     pub dash_lean_active_frames: usize,
@@ -883,56 +886,120 @@ pub fn analyze_kinetics(
         }
     }
 
+    let rig = crate::rig::HumanoidRigMap::resolve_for_job(m, j, cfg)?;
+    let rest_w = m.world(&m.rest);
+    let up_axis = crate::rig::HumanoidRigMap::detect_up_axis(m, &rest_w, &rig);
+    let (hu, hv) = if up_axis.1.abs() > 0.9 {
+        (V(1.0, 0.0, 0.0), V(0.0, 0.0, 1.0))
+    } else {
+        let ref_v = if up_axis.0.abs() < 0.9 {
+            V(1.0, 0.0, 0.0)
+        } else {
+            V::Y
+        };
+        let u = up_axis.cross(ref_v).unit();
+        let v = up_axis.cross(u).unit();
+        (u, v)
+    };
+
     let mut y_lo = f64::INFINITY;
     let mut y_hi = f64::NEG_INFINITY;
     for w in worlds {
         for &b in &tracked {
-            y_lo = y_lo.min(w[b].1.1);
-            y_hi = y_hi.max(w[b].1.1);
+            let h = w[b].1.dot(up_axis);
+            y_lo = y_lo.min(h);
+            y_hi = y_hi.max(h);
         }
     }
     let height = (y_hi - y_lo).max(0.5);
-    let floor_y = cfg["floor_y"].opt_f(y_lo)?;
 
     // Collect explicit contact masks from j["contacts"] or cfg["feet"], else auto-detect foot bones
     let (foot_masks, contact_source) = parse_explicit_contacts(m, j, cfg, n, &tracked)?;
     let foot_candidates: Vec<usize> = if foot_masks.is_empty() {
-        tracked
-            .iter()
-            .copied()
-            .filter(|&id| {
-                let s = m.names[id].to_ascii_lowercase();
-                ["foot", "ankle", "toe", "paw"]
-                    .iter()
-                    .any(|t| s.contains(t))
-            })
-            .collect()
+        let mut fc = rig.contact_nodes();
+        if fc.is_empty() {
+            fc = tracked
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let s = m.names[id].to_ascii_lowercase();
+                    ["foot", "ankle", "toe", "paw"]
+                        .iter()
+                        .any(|t| s.contains(t))
+                })
+                .collect();
+        }
+        fc
     } else {
         vec![]
     };
 
-    let pelvis_node = tracked
-        .iter()
-        .copied()
-        .find(|&b| {
-            let s = m.names[b].to_ascii_lowercase();
-            s.contains("pelvis") || s.contains("hips")
-        })
-        .or_else(|| tracked.first().copied());
-    let upper_node = tracked
-        .iter()
-        .copied()
-        .find(|&b| {
-            let s = m.names[b].to_ascii_lowercase();
-            s.contains("chest") || s.contains("head") || s.contains("spine2")
-        })
-        .or_else(|| tracked.last().copied());
+    let pelvis_node = rig.pelvis.or_else(|| {
+        tracked
+            .iter()
+            .copied()
+            .find(|&b| {
+                let s = m.names[b].to_ascii_lowercase();
+                s.contains("pelvis") || s.contains("hips")
+            })
+            .or_else(|| tracked.first().copied())
+    });
+    let upper_node = rig
+        .chest
+        .or(rig.spine2)
+        .or(rig.neck)
+        .or(rig.spine1)
+        .or(rig.spine)
+        .or_else(|| {
+            tracked
+                .iter()
+                .copied()
+                .find(|&b| {
+                    let s = m.names[b].to_ascii_lowercase();
+                    s.contains("chest") || s.contains("head") || s.contains("spine2")
+                })
+                .or_else(|| tracked.last().copied())
+        });
 
     let all_feet: Vec<usize> = foot_masks
         .iter()
         .map(|(id, _)| *id)
         .chain(foot_candidates.iter().copied())
         .collect();
+    let floor_y = if cfg["floor_y"] != J::Null {
+        cfg["floor_y"].f()?
+    } else {
+        let foot_ref: Vec<usize> = if !all_feet.is_empty() {
+            all_feet.clone()
+        } else {
+            rig.contact_nodes()
+        };
+        let mut init_foot_h = f64::INFINITY;
+        if !foot_ref.is_empty() {
+            if let Some(w0) = worlds.first() {
+                for &id in &foot_ref {
+                    init_foot_h = init_foot_h.min(w0[id].1.dot(up_axis));
+                }
+            }
+            for &id in &foot_ref {
+                init_foot_h = init_foot_h.min(rest_w[id].1.dot(up_axis));
+            }
+        }
+        if init_foot_h.is_finite() {
+            init_foot_h
+        } else {
+            y_lo
+        }
+    };
+    let pelvis_stand_h = pelvis_node
+        .map(|p| {
+            let r_h = rest_w[p].1.dot(up_axis) - floor_y;
+            let f0_h = worlds
+                .first()
+                .map_or(r_h, |w0| w0[p].1.dot(up_axis) - floor_y);
+            r_h.max(f0_h).max(0.25 * height)
+        })
+        .unwrap_or(0.5 * height);
     let (balance_node, balance_bone_name, mass_shift_gain) =
         pick_balance_target(m, mass_model, &tracked, &all_feet);
 
@@ -948,6 +1015,7 @@ pub fn analyze_kinetics(
     let mut floating_frames = Vec::new();
     let mut min_floating_clearance_m = f64::INFINITY;
     let mut tipping_frames = Vec::new();
+    let mut fall_frames = Vec::new();
     let mut drift_points: Vec<RawDriftPoint> = Vec::new();
     let mut dash_lean_active_frames = 0usize;
     let mut sum_expected_lean = 0.0;
@@ -959,12 +1027,12 @@ pub fn analyze_kinetics(
         let mut contact_names: BTreeSet<String> = BTreeSet::new();
         let mut lowest_y = f64::INFINITY;
         for &b in &tracked {
-            lowest_y = lowest_y.min(w[b].1.1);
+            lowest_y = lowest_y.min(w[b].1.dot(up_axis));
         }
         if !foot_masks.is_empty() {
             for (id, mask) in &foot_masks {
                 if mask[f] {
-                    contacts.push((w[*id].1.0, w[*id].1.2));
+                    contacts.push((w[*id].1.dot(hu), w[*id].1.dot(hv)));
                     contact_names.insert(m.names[*id].clone());
                 }
             }
@@ -972,14 +1040,36 @@ pub fn analyze_kinetics(
             for &id in &foot_candidates {
                 let p = w[id].1;
                 let sp = vel.get(&id).map_or(0.0, |v| v[f].len());
-                if (p.1 - floor_y) <= 0.08 * height && sp <= 0.55 {
-                    contacts.push((p.0, p.2));
+                if (p.dot(up_axis) - floor_y) <= 0.08 * height && sp <= 0.55 {
+                    contacts.push((p.dot(hu), p.dot(hv)));
                     contact_names.insert(m.names[id].clone());
                 }
             }
         }
 
-        let a_horiz = V(com_acc[f].0, 0.0, com_acc[f].2);
+        let spine_tilt_deg = match (pelvis_node, upper_node) {
+            (Some(p), Some(u)) if p != u => {
+                let sv = w[u].1 - w[p].1;
+                if sv.len() > 1e-6 {
+                    sv.unit().dot(up_axis).clamp(-1.0, 1.0).acos().to_degrees()
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        let pelvis_drop_ratio = pelvis_node
+            .map(|p| {
+                let ph = w[p].1.dot(up_axis) - floor_y;
+                ((pelvis_stand_h - ph) / pelvis_stand_h.max(0.1)).clamp(0.0, 1.0)
+            })
+            .unwrap_or(0.0);
+
+        if !exempt.contains(&f) && spine_tilt_deg > 60.0 && pelvis_drop_ratio > 0.35 {
+            fall_frames.push((f, spine_tilt_deg, pelvis_drop_ratio));
+        }
+
+        let a_horiz = com_acc[f] - up_axis * com_acc[f].dot(up_axis);
         let a_horiz_mag = a_horiz.len();
         let com_speed = com_vel[f].len();
         let is_slow = com_speed < 0.35 && a_horiz_mag < 1.5;
@@ -996,27 +1086,34 @@ pub fn analyze_kinetics(
                 }
             } else if is_grounded_eval {
                 let hull = convex_hull_xz(contacts.clone());
-                let (cx, cz, raw_dist) = nearest_point_on_hull_xz((coms[f].0, coms[f].2), &hull);
+                let (cx, cz, raw_dist) =
+                    nearest_point_on_hull_xz((coms[f].dot(hu), coms[f].dot(hv)), &hull);
                 let pad = if hull.len() == 1 {
                     0.08 * height
                 } else {
                     0.04 * height
                 };
                 let margin = (raw_dist - pad).max(0.0);
-                if is_slow && margin > 0.12 * height {
+                if is_slow
+                    && margin > 0.12 * height
+                    && (spine_tilt_deg > 35.0 || margin > 0.25 * height)
+                {
                     tipping_frames.push((f, margin));
                 }
                 if margin > 0.10 * height {
                     let hx_avg = hull.iter().map(|c| c.0).sum::<f64>() / hull.len() as f64;
                     let hz_avg = hull.iter().map(|c| c.1).sum::<f64>() / hull.len() as f64;
-                    let inward = V(hx_avg - coms[f].0, 0.0, hz_avg - coms[f].2);
+                    let du = hx_avg - coms[f].dot(hu);
+                    let dv = hz_avg - coms[f].dot(hv);
+                    let inward = hu * du + hv * dv;
                     let nudge = if inward.len() > 1e-6 {
                         inward.unit() * 0.02
                     } else {
                         V::default()
                     };
                     let shift_w =
-                        (V(cx - coms[f].0, 0.0, cz - coms[f].2) + nudge) * mass_shift_gain;
+                        (hu * (cx - coms[f].dot(hu)) + hv * (cz - coms[f].dot(hv)) + nudge)
+                            * mass_shift_gain;
                     let shift_local = m
                         .parent
                         .get(balance_node)
@@ -1025,7 +1122,7 @@ pub fn analyze_kinetics(
                     drift_points.push(RawDriftPoint {
                         frame: f,
                         margin_m: margin,
-                        drift_xz: [coms[f].0 - cx, coms[f].2 - cz],
+                        drift_xz: [coms[f].dot(hu) - cx, coms[f].dot(hv) - cz],
                         balance_trans: shift_local.a(),
                         support_bones: contact_names.into_iter().collect(),
                         is_static: is_slow,
@@ -1042,14 +1139,16 @@ pub fn analyze_kinetics(
                     if !contacts.is_empty() {
                         let cx = contacts.iter().map(|c| c.0).sum::<f64>() / contacts.len() as f64;
                         let cz = contacts.iter().map(|c| c.1).sum::<f64>() / contacts.len() as f64;
-                        coms[f] - V(cx, floor_y, cz)
+                        coms[f] - (hu * cx + hv * cz + up_axis * floor_y)
                     } else {
-                        V::Y
+                        up_axis
                     }
                 }
             };
-            let forward_comp = V(lean_vec.0, 0.0, lean_vec.2).dot(a_horiz.unit());
-            let actual_lean = forward_comp.atan2(lean_vec.1.max(0.05)).to_degrees();
+            let forward_comp = (lean_vec - up_axis * lean_vec.dot(up_axis)).dot(a_horiz.unit());
+            let actual_lean = forward_comp
+                .atan2(lean_vec.dot(up_axis).max(0.05))
+                .to_degrees();
             dash_lean_active_frames += 1;
             sum_expected_lean += expected_lean;
             sum_actual_lean += actual_lean;
@@ -1273,6 +1372,9 @@ pub fn analyze_kinetics(
         floating_frames,
         min_floating_clearance_m,
         tipping_frames,
+        fall_frames,
+        up_axis: up_axis.a(),
+        calibrated_floor: floor_y,
         contact_source,
         drift_spans,
         dash_lean_active_frames,
@@ -1360,6 +1462,9 @@ impl KineticsReport {
         let mut com = obj([
             ("floating_count", num(self.floating_frames.len())),
             ("tipping_count", num(self.tipping_frames.len())),
+            ("fall_count", num(self.fall_frames.len())),
+            ("up_axis", nums(self.up_axis)),
+            ("calibrated_floor", J::Num(self.calibrated_floor)),
             ("contact_source", st(self.contact_source)),
             ("drift_span_count", num(self.drift_spans.len())),
         ]);
@@ -1371,6 +1476,15 @@ impl KineticsReport {
                 .tipping_frames
                 .iter()
                 .map(|&(f, d)| obj([("frame", num(f)), ("support_margin_m", J::Num(d))])));
+        }
+        if !self.fall_frames.is_empty() {
+            com["fall_frames"] = arr(self.fall_frames.iter().map(|&(f, tilt, drop)| {
+                obj([
+                    ("frame", num(f)),
+                    ("spine_tilt_deg", J::Num(tilt)),
+                    ("pelvis_drop_ratio", J::Num(drop)),
+                ])
+            }));
         }
         if !self.drift_spans.is_empty() {
             com["drift_spans"] = arr(self.drift_spans.iter().map(|d| {
@@ -1542,6 +1656,7 @@ mod tests {
                 verts,
                 normals: vec![],
                 colors: vec![],
+                shell_mask: vec![],
                 triangles: tris,
                 weights: vec![],
                 binds: vec![],

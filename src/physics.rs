@@ -26,12 +26,12 @@ fn opt(j: &J, k: &str, default: f64, min: f64, max: f64) -> R<f64> {
     Ok(value)
 }
 #[derive(Clone, Copy, Default)]
-struct Spring {
-    u: V,
-    du: V,
+pub struct Spring {
+    pub u: V,
+    pub du: V,
 }
 impl Spring {
-    fn drive(&mut self, target: V, dv: V, hz: f64, zeta: f64, inertia: f64) {
+    pub fn drive(&mut self, target: V, dv: V, hz: f64, zeta: f64, inertia: f64) {
         let w = TAU * hz;
         self.du = (self.du - dv * inertia + (target - self.u) * (w * w * DT))
             * (1. / (1. + 2. * zeta * w * DT + (w * DT).powi(2)));

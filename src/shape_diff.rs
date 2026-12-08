@@ -726,6 +726,69 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         max_slice.map_or(0.0, |s| s.width_err_pct)
     );
 
+    if crate::gate::is_gate(j) {
+        let mut issues = Vec::new();
+        let axis_center = [
+            (lo.0 + hi.0) * 0.5,
+            (lo.1 + hi.1) * 0.5,
+            (lo.2 + hi.2) * 0.5,
+        ];
+        if avg_iou < 0.90 {
+            issues.push(crate::gate::GateIssue::target(
+                "silhouette_iou_pct",
+                "mesh",
+                (1.0 - avg_iou) * 100.0,
+                avg_iou * 100.0,
+                0,
+                vec![0],
+                Some(axis_center),
+            ));
+        }
+        if avg_chamfer > 4.0 {
+            issues.push(crate::gate::GateIssue::target(
+                "contour_chamfer_px",
+                "mesh",
+                avg_chamfer * 5.0,
+                avg_chamfer,
+                0,
+                vec![0],
+                Some(axis_center),
+            ));
+        }
+        if worst_aspect_err.abs() > 5.0 {
+            issues.push(crate::gate::GateIssue::target(
+                "aspect_ratio_err_pct",
+                "mesh",
+                worst_aspect_err.abs(),
+                worst_aspect_err,
+                0,
+                vec![0],
+                Some(axis_center),
+            ));
+        }
+        for s in all_slices.iter() {
+            if s.width_err_pct.abs() > 8.0 {
+                let mut pos = axis_center;
+                pos[axis_idx] = (s.span[0] + s.span[1]) * 0.5;
+                issues.push(crate::gate::GateIssue::target(
+                    "slice_width_err_pct",
+                    &s.view,
+                    s.width_err_pct.abs(),
+                    s.width_err_pct,
+                    0,
+                    vec![0],
+                    Some(pos),
+                ));
+            }
+        }
+        return Ok(crate::gate::build_gate_report(
+            if passed { "PASS" } else { "FAIL" },
+            [0, 0],
+            issues,
+            crate::gate::max_issues(j),
+        ));
+    }
+
     if compact {
         let mut out = obj([
             ("ok", J::Bool(true)),

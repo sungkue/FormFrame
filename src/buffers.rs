@@ -9,12 +9,15 @@ const LIMIT: usize = 128 << 20;
 fn uri(parent: &Path, s: &str, deps: &mut Vec<Dependency>) -> R<Vec<u8>> {
     if let Some(data) = s.strip_prefix("data:") {
         let (media, enc) = data.split_once(',').ok_or("invalid data URI")?;
-        if !media.ends_with(";base64") {
+        if !media.to_ascii_lowercase().ends_with(";base64") {
             return fail("expected base64 data URI");
         }
         let mut out = Vec::with_capacity(enc.len() * 3 / 4);
         let (mut bits, mut carry) = (0, 0u32);
         for c in enc.bytes() {
+            if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+                continue;
+            }
             let n = match c {
                 b'A'..=b'Z' => c - b'A',
                 b'a'..=b'z' => c - b'a' + 26,

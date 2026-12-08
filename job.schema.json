@@ -122,6 +122,9 @@
     },
     {
       "$ref": "#/$defs/op_mesh-polish"
+    },
+    {
+      "$ref": "#/$defs/op_shell"
     }
   ],
   "$defs": {
@@ -601,6 +604,11 @@
         "op": {
           "const": "inspect"
         },
+        "deep": {
+          "type": "boolean",
+          "default": false,
+          "description": "Force full vertex/mesh_health decode instead of lightweight fast-path inspect."
+        },
         "model": {
           "type": "string"
         },
@@ -908,6 +916,11 @@
         "op": {
           "const": "start"
         },
+        "override_material": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow look_preset clay/material rules to overwrite imported glTF PBR materials and textures."
+        },
         "model": {
           "type": "string"
         },
@@ -980,7 +993,7 @@
         "texture_max": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 2048
+          "maximum": 8192
         },
         "async": {
           "type": "boolean"
@@ -1469,6 +1482,24 @@
             "$ref": "#/$defs/ik_target"
           }
         },
+        "reach_ik": {
+          "type": "array",
+          "description": "Stage 3 arm reach / prop lock layered over the clip (applied after loop_blend_frames). See $defs/reach_ik; result.reach_report.",
+          "items": {
+            "$ref": "#/$defs/reach_ik"
+          }
+        },
+        "bake_to_clip": { "type": "boolean", "default": false, "description": "Also write <output stem>.reach_keys.json: per-frame local TRS of every node reach_ik wrote (chain, fingers, carried prop) + per-entry weights, for 1-frame post-edits. result.baked_keys." },
+        "auto_apply_safe": { "type": "boolean", "default": false, "description": "Needs verify_with_gate. false: residual penetration only yields result.suggested_patches. true: up to 3 micro steps raise palm_clearance_cm (0.2-1.5 cm each) and try elbow_swivel_deg +/-5, re-gating each; result.auto_corrections." },
+        "verify_with_gate": {
+          "type": "boolean",
+          "description": "After writing output, run the score gate (bone_length_change_pct, mesh_penetration_cm, auto grip_checks for each reach_ik hold window) and return result.gate."
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
         "op": {
           "const": "clip-edit"
         },
@@ -1583,8 +1614,19 @@
                   "fist",
                   "grip",
                   "open",
-                  "point"
+                  "point",
+                  "relax",
+                  "cylinder_grip",
+                  "box_support",
+                  "flat_palm",
+                  "pinch"
                 ]
+              },
+              "curl_strength": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.8
               },
               "strength": {
                 "type": "number",
@@ -2075,6 +2117,9 @@
           },
           "additionalProperties": false
         },
+        "solve_6dof": {
+          "$ref": "#/$defs/solver_6dof"
+        },
         "bake_physics": {
           "type": "object",
           "properties": {
@@ -2278,6 +2323,11 @@
           "required": [
             "keyposes"
           ]
+        },
+        {
+          "required": [
+            "solve_6dof"
+          ]
         }
       ],
       "additionalProperties": false
@@ -2285,6 +2335,13 @@
     "result_clip-edit": {
       "type": "object",
       "properties": {
+        "baked_keys": { "type": "object" },
+        "auto_corrections": { "type": "array" },
+        "suggested_patches": { "type": "array" },
+        "total_ms": { "type": "number" },
+        "solve_6dof_report": {
+          "type": "object"
+        },
         "ik_report": {
           "$ref": "#/$defs/ik_report"
         },
@@ -2771,6 +2828,11 @@
         "op": {
           "const": "compare"
         },
+        "override_material": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow look_preset clay/material rules to overwrite imported glTF PBR materials and textures."
+        },
         "model": {
           "type": "string"
         },
@@ -3048,7 +3110,7 @@
         "texture_max": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 2048
+          "maximum": 8192
         },
         "codec": {
           "enum": [
@@ -3330,6 +3392,11 @@
         "dry_run": {
           "type": "boolean"
         },
+        "override_material": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow look_preset clay/material rules to overwrite imported glTF PBR materials and textures."
+        },
         "appearance": {
           "enum": [
             "clay",
@@ -3354,7 +3421,7 @@
         "texture_max": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 2048
+          "maximum": 8192
         },
         "async": {
           "type": "boolean"
@@ -3415,6 +3482,18 @@
       "properties": {
         "op": {
           "const": "trails"
+        },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ]
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
         },
         "model": {
           "type": "string"
@@ -3950,6 +4029,76 @@
         "marker_kinematics"
       ]
     },
+    "grip_check": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "local_anchor",
+            "socket",
+            "surface_contact"
+          ]
+        },
+        "hand_bone": {
+          "type": "string"
+        },
+        "hand_offset": {
+          "$ref": "#/$defs/shot_vector"
+        },
+        "prop": {
+          "type": "string"
+        },
+        "prop_anchor": {
+          "$ref": "#/$defs/shot_vector"
+        },
+        "prop_socket": {
+          "type": "string"
+        },
+        "active_frames": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "max_distance_cm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_gap_cm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_penetration_cm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "lock_initial_grip_rotation": {
+          "type": "boolean"
+        },
+        "expected_rel_rot": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "max_angle_deg": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "hand_bone"
+      ],
+      "additionalProperties": false
+    },
     "op_score": {
       "type": "object",
       "properties": {
@@ -3968,6 +4117,50 @@
         },
         "op": {
           "const": "score"
+        },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ],
+          "description": "gate: <=1800 B {status PASS|FAIL|WARN, frames_checked, failures[{code, metric, target|pair, frames \"12-18,24\", peak_frame, max_val, focus_pos, fix?}], omitted_count}. fix is an advisory hint: mesh_penetration_cm {move, escape_vector_cm:[dx,dy,dz]}; grip {snap_vector_cm:[dx,dy,dz]} or {palm_clearance_cm_delta}."
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "allow_fall": {
+          "type": "boolean",
+          "default": false,
+          "description": "Intentional fall/collapse acting: detected falls do not fail QA (also accepted inside config)."
+        },
+        "allow_penetration": {
+          "type": "boolean",
+          "default": false,
+          "description": "Intentional interpenetration (stab, buried face): mesh_penetrations stay listed but never fail, gate, or get patches (also accepted inside config). Use mesh_penetration.exclude_pairs to whitelist specific pairs/frames."
+        },
+        "allow_bone_stretch": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Bone names (or \"*\") exempt from bone_length_change_pct; a segment is skipped when either end is listed (cartoon smear)."
+        },
+        "humanoid_rig": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Role->bone map (inline or JSON path), e.g. {\"pelvis\":\"Root_Hips\"}; overrides the Mixamo/Unity/VRM/Unreal auto-rig resolver."
         },
         "model": {
           "type": "string"
@@ -4193,6 +4386,158 @@
           },
           "minItems": 2,
           "maxItems": 2
+        },
+        "unit_scale_to_cm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 100
+        },
+        "mesh_penetration": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "min_depth_cm": {
+                  "type": "number",
+                  "minimum": 0.01
+                },
+                "baseline_frame": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "self_collision": {
+                  "type": "boolean"
+                },
+                "mesh_pairs": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  }
+                },
+                "exclude_pairs": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 2,
+                        "maxItems": 2
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "pair": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 2,
+                            "maxItems": 2
+                          },
+                          "frames": {
+                            "type": "array",
+                            "items": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "minItems": 2,
+                            "maxItems": 2
+                          }
+                        },
+                        "required": [
+                          "pair"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "description": "Directorial whitelist of mesh pairs (name substrings, \"*\" wildcard) allowed to interpenetrate: [\"Sword\",\"Armor\"] for the whole clip or {\"pair\":[\"Sword\",\"Armor\"],\"frames\":[s,e]} for an inclusive frame span."
+                },
+                "allow_self_penetration": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 2,
+                        "maxItems": 2
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "pair": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "minItems": 2,
+                            "maxItems": 2
+                          },
+                          "frames": {
+                            "type": "array",
+                            "items": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "minItems": 2,
+                            "maxItems": 2
+                          }
+                        },
+                        "required": [
+                          "pair"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "description": "Single-mesh anatomical part pairs allowed to touch/interpenetrate, e.g. [[\"LeftHand\",\"Head\"]] (face buried in hands); same item forms as exclude_pairs."
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "grip_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/grip_check"
+          }
+        },
+        "render_anomaly_crops": {
+          "type": "boolean",
+          "default": false
+        },
+        "anomaly_crop_dir": {
+          "type": "string"
+        },
+        "anomaly_crop_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 3
+        },
+        "anomaly_crop_size": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 1024,
+          "default": 384
         }
       },
       "required": [
@@ -4504,8 +4849,37 @@
               "op": {
                 "type": "string"
               },
+              "issue": {
+                "type": "string"
+              },
               "patch": {
                 "type": "object"
+              },
+              "move": {
+                "type": "string",
+                "description": "Mesh or body part the escape vector translates."
+              },
+              "escape_vector_cm": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Outward translation (cm) along the penetrated surface normal that clears the peak-frame mesh penetration or containment."
+              },
+              "snap_vector_cm": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Hand point -> prop anchor/socket offset (cm) at the grip's peak frame."
+              },
+              "palm_clearance_cm_delta": {
+                "type": "number",
+                "description": "surface_contact grip: add to reach_ik palm_clearance_cm (+ lifts a buried palm, - closes an air gap)."
               },
               "reason": {
                 "type": "string"
@@ -4513,9 +4887,45 @@
             },
             "required": [
               "op",
-              "patch",
               "reason"
             ]
+          },
+          "description": "Advisory only: QA never mutates the scene, keyframes or files."
+        },
+        "mesh_penetrations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pair": {
+                "type": "string"
+              },
+              "frame_ranges": {
+                "type": "string"
+              },
+              "max_depth_cm": {
+                "type": "number",
+                "description": "Surface-crossing depth (closed or open-shell partner) or, with zero surface crossings, full-containment escape distance to the nearest exterior wall."
+              },
+              "peak_frame": {
+                "type": "integer"
+              },
+              "focus_pos": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "move": {
+                "type": "string"
+              },
+              "escape_vector_cm": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              }
+            }
           }
         },
         "arc_metrics": {
@@ -4541,6 +4951,18 @@
       "properties": {
         "op": {
           "const": "diff"
+        },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ]
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
         },
         "model": {
           "type": "string"
@@ -5268,6 +5690,18 @@
         "op": {
           "const": "batch"
         },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ]
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
         "root_dir": {
           "type": "string"
         },
@@ -5370,6 +5804,18 @@
                     "type": "object"
                   }
                 ]
+              },
+              "output_mode": {
+                "type": "string",
+                "enum": [
+                  "advisory",
+                  "gate"
+                ]
+              },
+              "max_issues": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32
               }
             },
             "required": [
@@ -5413,6 +5859,18 @@
       "properties": {
         "op": {
           "const": "rig"
+        },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ]
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
         },
         "model": {
           "type": "string"
@@ -6075,6 +6533,23 @@
         "material_keys": {
           "$ref": "#/$defs/material_keys"
         },
+        "override_material": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow look_preset clay/material rules to overwrite imported glTF PBR materials and textures."
+        },
+        "camera_mode": {
+          "enum": [
+            "third_person",
+            "first_person"
+          ],
+          "description": "Switch camera tracking between third-person framing and first-person character head/eye POV."
+        },
+        "show_fp_camera": {
+          "type": "boolean",
+          "default": false,
+          "description": "Overlay a wireframe first-person camera frustum and gaze ray gizmo anchored at the character Head/Eye."
+        },
         "proximity_triggers": {
           "type": "array",
           "items": {
@@ -6111,6 +6586,9 @@
         "inherit_state": {
           "type": "boolean",
           "description": "Start where initial_state left this actor (matched by label, else index)."
+        },
+        "motion_6dof": {
+          "$ref": "#/$defs/solver_6dof"
         },
         "look_preset": {
           "$ref": "#/$defs/look_preset"
@@ -6283,6 +6761,9 @@
               "inherit_state": {
                 "type": "boolean",
                 "description": "Start where initial_state left this actor (matched by label, else index)."
+              },
+              "motion_6dof": {
+                "$ref": "#/$defs/solver_6dof"
               },
               "model": {
                 "type": "string"
@@ -6599,6 +7080,9 @@
               },
               "mesh_sequence": {
                 "$ref": "#/$defs/mesh_sequence"
+              },
+              "shell_dynamics": {
+                "$ref": "#/$defs/shell_dynamics"
               }
             },
             "anyOf": [
@@ -6702,6 +7186,49 @@
             },
             "handheld_drift": {
               "$ref": "#/$defs/camera_handheld_drift"
+            },
+            "mode": {
+              "enum": [
+                "third_person",
+                "first_person"
+              ]
+            },
+            "attach_bone": {
+              "type": "string"
+            },
+            "local_offset": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "forward_axis": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "near_clip": {
+              "type": "number",
+              "minimum": 0.005,
+              "maximum": 1
+            },
+            "cull_self_head": {
+              "type": "boolean",
+              "default": true
+            },
+            "hide_meshes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "show_fp_camera": {
+              "type": "boolean"
             }
           },
           "required": [],
@@ -6914,7 +7441,7 @@
         "texture_max": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 2048
+          "maximum": 8192
         },
         "async": {
           "type": "boolean"
@@ -7366,6 +7893,9 @@
           "minItems": 3,
           "maxItems": 3
         },
+        "shell_dynamics": {
+          "$ref": "#/$defs/shell_dynamics"
+        },
         "follow_actor": {
           "oneOf": [
             {
@@ -7401,6 +7931,44 @@
                   },
                   "minItems": 3,
                   "maxItems": 3
+                },
+                "chase_offset": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "look_offset": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "chase_frame": {
+                  "enum": [
+                    "world",
+                    "heading",
+                    "body"
+                  ]
+                },
+                "spring_hz": {
+                  "type": "number",
+                  "minimum": 0.1,
+                  "maximum": 30
+                },
+                "spring_zeta": {
+                  "type": "number",
+                  "minimum": 0.1,
+                  "maximum": 3
+                },
+                "fov_deg": {
+                  "type": "number",
+                  "exclusiveMinimum": 1,
+                  "exclusiveMaximum": 179
                 }
               },
               "additionalProperties": false
@@ -11212,7 +11780,8 @@
         "full",
         "wide",
         "low_angle_hero",
-        "over_shoulder"
+        "over_shoulder",
+        "first_person"
       ]
     },
     "camera_orbit_arc": {
@@ -11400,6 +11969,49 @@
         },
         "handheld_drift": {
           "$ref": "#/$defs/camera_handheld_drift"
+        },
+        "mode": {
+          "enum": [
+            "third_person",
+            "first_person"
+          ]
+        },
+        "attach_bone": {
+          "type": "string"
+        },
+        "local_offset": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "forward_axis": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "near_clip": {
+          "type": "number",
+          "minimum": 0.005,
+          "maximum": 1
+        },
+        "cull_self_head": {
+          "type": "boolean",
+          "default": true
+        },
+        "hide_meshes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "show_fp_camera": {
+          "type": "boolean"
         }
       },
       "required": [],
@@ -11515,6 +12127,27 @@
       "properties": {
         "op": {
           "const": "framing-qa"
+        },
+        "camera_mode": {
+          "enum": [
+            "third_person",
+            "first_person"
+          ]
+        },
+        "show_fp_camera": {
+          "type": "boolean"
+        },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ]
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
         },
         "model": {
           "type": "string"
@@ -12931,6 +13564,199 @@
       ],
       "additionalProperties": false
     },
+    "reach_ik": {
+      "type": "object",
+      "description": "Analytical two-bone arm IK (rotation only, bone lengths fixed). hand_to_prop: hand_offset lands on target_pos | prop+prop_anchor | prop_socket; weight eases 0->ik_weight over reach_start..contact_start, holds to contact_end, eases out to release_end (or durations: contact_start = reach_start+blend_in_frames, contact_end = +hold_frames, release_end = +blend_out_frames; do not mix the two forms). Per-bone local slerp(original, IK, ik_weight). prop_to_hand: prop follows hand+hand_offset (+rel_rotation, default locked at grab_frame) on grab_frame..release_frame, blended in over attach_blend_frames before grab. Soft reach above soft_reach*arm length; out-of-reach targets clamp and report unreachable_deficit_cm. finger_overrides always win over grip_pose.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "arm": {
+          "enum": [
+            "left_arm",
+            "right_arm"
+          ],
+          "description": "Auto chain from the humanoid map: clavicle (optional) -> upper arm -> forearm -> hand."
+        },
+        "bones": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 3,
+          "maxItems": 4,
+          "description": "Explicit [clavicle?, upper, fore, hand] instead of arm."
+        },
+        "mode": {
+          "enum": [
+            "hand_to_prop",
+            "prop_to_hand"
+          ],
+          "default": "hand_to_prop"
+        },
+        "target_pos": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "prop": {
+          "type": "string",
+          "description": "Prop node; goal = prop.pt(prop_anchor) every frame (hand_to_prop), or the node rewritten to follow the hand (prop_to_hand)."
+        },
+        "prop_anchor": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "prop_socket": {
+          "type": "string"
+        },
+        "hand_offset": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "target_rotation": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "rel_rotation": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "pole_target": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "clavicle_assist": {
+          "type": "boolean",
+          "default": false
+        },
+        "max_clavicle_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 15,
+          "default": 12
+        },
+        "soft_reach": {
+          "type": "number",
+          "minimum": 0.8,
+          "maximum": 1,
+          "default": 0.98
+        },
+        "palm_clearance_cm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 20,
+          "default": 0,
+          "description": "Push the goal out along the prop surface outward normal (typ. 1.2-1.8)."
+        },
+        "surface_normal": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "ik_weight": { "type": "number", "minimum": 0, "maximum": 1, "default": 1, "description": "Hold-window blend: 0.5 = exact per-bone slerp midpoint of original and IK pose. Below 1 the auto grip check is skipped." },
+        "elbow_swivel_deg": { "type": "number", "minimum": -180, "maximum": 180, "default": 0, "description": "Rotate the elbow about the shoulder->wrist goal axis (right-hand rule), on top of pole_target or the torso auto-pole. Grip point unchanged." },
+        "blend_in_frames": { "type": "integer", "minimum": 0, "description": "Frame steps reach_start->contact_start (default 0)." },
+        "hold_frames": { "type": "integer", "minimum": 0, "description": "Frame steps contact_start->contact_end (default: to last frame - blend_out_frames)." },
+        "blend_out_frames": { "type": "integer", "minimum": 0, "description": "Frame steps contact_end->release_end (default 0)." },
+        "finger_overrides": {
+          "type": "array",
+          "description": "Absolute local rotation [x,y,z,w] per hand-descendant bone; replaces the grip_pose target for that bone (exact at full weight).",
+          "items": { "type": "object", "properties": {
+            "bone": { "type": "string" },
+            "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+          }, "required": ["bone", "rotation"], "additionalProperties": false }
+        },
+        "reach_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contact_start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contact_end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "release_end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "grab_frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "release_frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "attach_blend_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 2
+        },
+        "after_release": {
+          "enum": [
+            "hold",
+            "return"
+          ],
+          "default": "hold"
+        },
+        "grip_pose": {
+          "type": "object",
+          "properties": {
+            "preset": {
+              "enum": [
+                "relax",
+                "cylinder_grip",
+                "box_support",
+                "flat_palm",
+                "pinch"
+              ]
+            },
+            "curl_strength": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.8
+            }
+          },
+          "required": [
+            "preset"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "ik_target": {
       "type": "object",
       "description": "World/clip-space two-bone IK: bones [upper, lower, end] reach target_pos, or target_actor (shot only) + target_bone (+ bone-local target_offset). Frames are timeline frames; ease_in_f/ease_out_f fade the weight.",
@@ -13399,6 +14225,18 @@
         "op": {
           "const": "mesh-qa"
         },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ]
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
         "model": {
           "type": "string"
         },
@@ -13503,6 +14341,18 @@
       "properties": {
         "op": {
           "const": "shape-diff"
+        },
+        "output_mode": {
+          "type": "string",
+          "enum": [
+            "advisory",
+            "gate"
+          ]
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
         },
         "model": {
           "type": "string"
@@ -14018,6 +14868,279 @@
         "frame"
       ],
       "additionalProperties": false
+    },
+    "shell_dynamics": {
+      "type": "object",
+      "description": "Dynamic GPU shell motion inertia (120Hz spring-damper) and wind response for engine-ready .glb shell assets in shot.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "stiffness_hz": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 30
+        },
+        "damping": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 2
+        },
+        "inertia_scale": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "ang_inertia_scale": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "max_bend": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "wind": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "wind_gust": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "wind_freq": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 15
+        },
+        "material_tint": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "layers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        }
+      },
+      "additionalProperties": false
+    },
+    "op_shell": {
+      "type": "object",
+      "description": "Stage 1 Shell Texturing core & 2x2 visual diagnostic sheet (3/4, Top Density, Grazing Layer Inspection, Mask & Flow) with advisory metrics and single-draw GPU instancing (CPU fallback).",
+      "properties": {
+        "op": {
+          "const": "shell"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "output": {
+          "type": "string",
+          "minLength": 1
+        },
+        "preset": {
+          "enum": [
+            "fur",
+            "rug",
+            "moss",
+            "custom"
+          ]
+        },
+        "fast": {
+          "type": "boolean"
+        },
+        "hero": {
+          "type": "boolean"
+        },
+        "layers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "length": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "density": {
+          "type": "number",
+          "minimum": 2,
+          "maximum": 512
+        },
+        "clump": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "taper": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.99
+        },
+        "curl": {
+          "type": "number",
+          "minimum": -4,
+          "maximum": 4
+        },
+        "flow": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "gravity": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "ao": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.98
+        },
+        "base_color": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "tip_color": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "up_min": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "up_softness": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 1
+        },
+        "curvature_weight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "curvature_mode": {
+          "enum": [
+            "crevice",
+            "edge",
+            "both"
+          ]
+        },
+        "exclude_materials": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "exclude_groups": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "exclude_boxes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "min": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "max": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 768
+        },
+        "renderer": {
+          "enum": [
+            "cpu",
+            "gpu",
+            "auto"
+          ]
+        },
+        "export": {
+          "type": "string",
+          "minLength": 1
+        },
+        "export_mode": {
+          "enum": [
+            "engine-ready",
+            "baked-submesh"
+          ]
+        },
+        "max_baked_triangles": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 5000000
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "only_if_pass": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "op",
+        "model"
+      ],
+      "additionalProperties": false
     }
   },
   "x-workflows": {
@@ -14127,6 +15250,277 @@
         "Break raw part clipping intersections with procedural parting/collar grooves (plane_ring, collar_groove, line_groove).",
         "Respect the 70:20:10 detail balance (rest_pct >= 45%) and validate surface continuity via zebra + curvature passes before final AgX/NPR shots."
       ]
+    },
+    "solver_6dof": {
+      "type": "object",
+      "description": "Omnidirectional 120Hz RK4 6-DOF rigid-body, aerodynamic, orbital, and runway physics solver.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "free_6dof",
+            "orbital",
+            "runway_takeoff",
+            "glideslope_landing",
+            "reentry"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "replace",
+            "compose"
+          ]
+        },
+        "bone": {
+          "type": "string"
+        },
+        "duration_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 600
+        },
+        "forward_axis": {
+          "enum": [
+            "-z",
+            "+z",
+            "z",
+            "+x",
+            "x",
+            "-x",
+            "+y",
+            "y",
+            "-y"
+          ]
+        },
+        "mass": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "dry_mass": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "burn_rate": {
+          "type": "number",
+          "minimum": 0
+        },
+        "inertia": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "twr": {
+          "type": "number"
+        },
+        "max_thrust_n": {
+          "type": "number"
+        },
+        "kp_att": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "kd_att": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "max_torque": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "pos": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "vel": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "rot_deg": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "omega_deg_s": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "gravity": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "gravity_bodies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pos": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "mu": { "type": "number", "minimum": 0 },
+              "radius": { "type": "number", "exclusiveMinimum": 0 },
+              "atmo_height": { "type": "number", "minimum": 0 },
+              "rho0": { "type": "number", "minimum": 0 },
+              "scale_height": { "type": "number", "exclusiveMinimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "aero": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "wing_area": { "type": "number", "minimum": 0 },
+            "cl0": { "type": "number" },
+            "cl_alpha": { "type": "number" },
+            "cd0": { "type": "number", "minimum": 0 },
+            "k_ind": { "type": "number", "minimum": 0 },
+            "cy_beta": { "type": "number" },
+            "stall_deg": { "type": "number", "minimum": 1, "maximum": 90 },
+            "cm_alpha": { "type": "number" },
+            "cn_beta": { "type": "number" },
+            "damp_rate": {
+              "type": "array",
+              "items": { "type": "number" },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "rho0": { "type": "number", "minimum": 0 },
+            "scale_height": { "type": "number", "exclusiveMinimum": 0 },
+            "wind": {
+              "type": "array",
+              "items": { "type": "number" },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          },
+          "additionalProperties": false
+        },
+        "ground_y": { "type": "number" },
+        "gear_height": { "type": "number", "minimum": 0 },
+        "k_gear": { "type": "number", "minimum": 0 },
+        "c_gear": { "type": "number", "minimum": 0 },
+        "mu_roll": { "type": "number", "minimum": 0 },
+        "mu_brake": { "type": "number", "minimum": 0 },
+        "mu_lat": { "type": "number", "minimum": 0 },
+        "body_pos": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "body_radius": { "type": "number", "exclusiveMinimum": 0 },
+        "orbit_radius": { "type": "number", "exclusiveMinimum": 0 },
+        "orbit_period_s": { "type": "number", "exclusiveMinimum": 0 },
+        "mu": { "type": "number", "minimum": 0 },
+        "eccentricity": { "type": "number", "minimum": 0, "maximum": 0.95 },
+        "inclination_deg": { "type": "number" },
+        "start_angle_deg": { "type": "number" },
+        "retrograde": { "type": "boolean" },
+        "attitude_mode": {
+          "enum": [
+            "free",
+            "prograde",
+            "retrograde",
+            "velocity_alpha",
+            "horizon",
+            "target_dir"
+          ]
+        },
+        "yaw_deg": { "type": "number" },
+        "bank_deg": { "type": "number" },
+        "alpha_deg": { "type": "number" },
+        "vr_m_s": { "type": "number", "minimum": 0 },
+        "climb_alpha_deg": { "type": "number" },
+        "glideslope_deg": { "type": "number" },
+        "approach_speed_m_s": { "type": "number", "exclusiveMinimum": 0 },
+        "flare_height_m": { "type": "number", "minimum": 0 },
+        "touchdown_pos": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "approach_alpha_deg": { "type": "number" },
+        "flare_alpha_deg": { "type": "number" },
+        "entry_speed_m_s": { "type": "number", "exclusiveMinimum": 0 },
+        "entry_angle_deg": { "type": "number" },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "t": { "type": "number", "minimum": 0 },
+              "throttle": { "type": "number", "minimum": -1, "maximum": 2 },
+              "brake": { "type": "number", "minimum": 0, "maximum": 1 },
+              "force_local": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "force_world": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "torque_local": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "attitude_mode": {
+                "enum": [
+                  "free",
+                  "prograde",
+                  "retrograde",
+                  "velocity_alpha",
+                  "horizon",
+                  "target_dir"
+                ]
+              },
+              "pitch_deg": { "type": "number" },
+              "bank_deg": { "type": "number" },
+              "yaw_deg": { "type": "number" },
+              "alpha_deg": { "type": "number" },
+              "target_dir": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "on_ground_align": { "type": "boolean" }
+            },
+            "required": [
+              "t"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
     }
   },
   "x-cli": {

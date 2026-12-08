@@ -597,6 +597,7 @@ mod tests {
             uv: vec![],
             normals: vec![],
             colors: vec![],
+            shell_mask: vec![],
             targets: vec![],
             defaults: vec![],
             material: None,

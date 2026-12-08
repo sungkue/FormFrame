@@ -10,9 +10,10 @@ mod backend;
 #[path = "wgl.rs"]
 mod backend;
 
-mod gl;
+pub mod gl;
 mod pipeline;
 mod shaders;
+pub(crate) mod shell;
 
 pub(crate) use pipeline::{
     GpuAerialFogConfig, GpuFilmConfig, GpuFluidDraw, GpuFrameInput, GpuFrameOutput, GpuGhostFrame,

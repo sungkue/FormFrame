@@ -660,6 +660,7 @@ mod tests {
                 verts,
                 normals: vec![],
                 colors: vec![],
+                shell_mask: vec![],
                 triangles: tris,
                 weights,
                 binds,

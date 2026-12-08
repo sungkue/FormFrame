@@ -201,11 +201,13 @@ pub struct Timeline {
     base: M,
     sources: Vec<Source>,
     beats: Vec<Beat>,
+    motion_6dof: Option<crate::dynamics::solver6dof::Trajectory6Dof>,
     travel: [[f64; 3]; 2],
     quant: Option<f64>,
     root: Option<usize>,
     rest_wq: Vec<Q>,
     pub post: Post,
+    anchor: Option<crate::ext::WorldTransformFn>,
 }
 fn interpolate(a: Tr, b: Tr, t: f64) -> Tr {
     Tr {
@@ -347,17 +349,29 @@ impl Timeline {
             }
             Some(s)
         };
+        let motion_6dof = if j["motion_6dof"] != J::Null {
+            let fallback_dur = j["motion_6dof"]["duration_s"].opt_f(10.0)?;
+            Some(crate::dynamics::solver6dof::solve(
+                &j["motion_6dof"],
+                24.0,
+                fallback_dur,
+            )?)
+        } else {
+            None
+        };
         let root = root_bone(m);
         let rest = m.world(&m.rest);
         let mut tl = Self {
             base,
             sources,
             beats,
+            motion_6dof,
             travel: [[0.; 3]; 2],
             quant,
             root,
             rest_wq: rest.iter().map(|w| w.decomp().q).collect(),
             post: Post::default(),
+            anchor: None,
         };
         tl.resolve_chains(m);
         let mut travel = [[0.0_f64; 3]; 2];
@@ -424,14 +438,27 @@ impl Timeline {
         }
         .mat();
     }
+    pub(crate) fn anchor_to(&mut self, anchor: crate::ext::WorldTransformFn) {
+        self.anchor = Some(anchor);
+    }
+    fn anchored(&self, t: f64, place: M) -> M {
+        self.anchor.as_ref().map_or(place, |anchor| anchor(t).mul(place))
+    }
     pub fn bounds(&self, p: V, lo: &mut [f64; 3], hi: &mut [f64; 3]) {
+        // shot.rs skips anchored actors unless every actor is anchored; then their frame-0 pose frames the shot
+        let base = self.anchored(0., self.base);
         let mut include = |p: V| {
-            for (i, x) in self.base.pt(p).a().into_iter().enumerate() {
+            for (i, x) in base.pt(p).a().into_iter().enumerate() {
                 lo[i] = lo[i].min(x);
                 hi[i] = hi[i].max(x);
             }
         };
         include(p);
+        if let Some(ref m6) = self.motion_6dof {
+            let r = p.len();
+            include(m6.bounds_min - V(r, r, r));
+            include(m6.bounds_max + V(r, r, r));
+        }
         // The swept horizontal circle bounds every intermediate yaw, including crossfades.
         if self.beats.is_empty() {
             return;
@@ -447,9 +474,13 @@ impl Timeline {
         }
     }
     pub fn duration(&self) -> f64 {
-        self.beats
+        let base_dur = self
+            .beats
             .last()
-            .map_or(self.sources[0].clip.duration, |b| b.end)
+            .map_or(self.sources[0].clip.duration, |b| b.end);
+        self.motion_6dof
+            .as_ref()
+            .map_or(base_dur, |m6| m6.duration_s.max(base_dur))
     }
     pub fn quantize(&self, t: f64) -> f64 {
         match self.quant {
@@ -526,7 +557,12 @@ impl Timeline {
             morph
         };
         if self.beats.is_empty() {
-            return (self.source_pose(m, 0, t), morph_of(0, t), self.base);
+            let place = if let Some(ref m6) = self.motion_6dof {
+                self.base.mul(m6.sample(t).mat())
+            } else {
+                self.base
+            };
+            return (self.source_pose(m, 0, t), morph_of(0, t), place);
         }
         let i = self.beats.partition_point(|b| b.start <= t);
         let mut first = i;
@@ -564,7 +600,12 @@ impl Timeline {
                 }
             }
         }
-        (pose, morph, self.base.mul(place.mat()))
+        let place_m = if let Some(ref m6) = self.motion_6dof {
+            self.base.mul(m6.sample(t).mat()).mul(place.mat())
+        } else {
+            self.base.mul(place.mat())
+        };
+        (pose, morph, place_m)
     }
     /// Pose without IK / gaze post-processing (still honours `sample_fps`).
     pub fn at_raw(&self, m: &Model, t: f64) -> (World, M) {
@@ -572,11 +613,12 @@ impl Timeline {
         let (pose, morph, place) = self.local_pose(m, t);
         let mut world = m.world(&pose);
         world.morph = morph;
-        (world, place)
+        (world, self.anchored(t, place))
     }
     pub fn at(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
         let (mut pose, morph, place) = self.local_pose(m, t);
+        let place = self.anchored(t, place);
         if !self.post.iks.is_empty() || self.post.look.is_some() {
             self.apply_post(m, t, &mut pose, place);
         }

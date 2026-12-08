@@ -217,7 +217,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         out_idx.len()
     );
     let idx = parse_json(&out_idx);
-    assert_eq!(idx.get("total_ops").as_f64(), 40.0);
+    assert_eq!(idx.get("total_ops").as_f64(), 41.0);
     assert_eq!(idx.get("domains").as_arr().len(), 6);
 
     let (c_dom, out_dom) = run_cli(&["tool", "domain", "modeling", "--json"], None);
@@ -318,7 +318,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     let (c_full, out_full) = run_cli(&["tool", "describe", "--json"], None);
     assert_eq!(c_full, 0);
     let full = parse_json(&out_full);
-    assert_eq!(full.get("oneOf").as_arr().len(), 40);
+    assert_eq!(full.get("oneOf").as_arr().len(), 41);
     assert_eq!(
         full.get("x-workflows")
             .get("master_modeling")
