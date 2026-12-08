@@ -58,7 +58,7 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 
 `shot`은 기본적으로 CPU 소프트웨어 렌더러(`renderer: "cpu"`, GPU VRAM 0B · 비트 결정론)를 사용하며, `--renderer gpu` / `--renderer auto` CLI 플래그, `FORMFRAME_RENDERER` 환경변수, 또는 요청 JSON의 `"renderer": "gpu" | "auto"`로 **외부 크레이트 0개 OpenGL 4.3/3.3+ GPU 렌더러**(Windows `WGL` / Linux `EGL`, macOS·노GPU 환경은 자동 CPU 폴백)와 하드웨어 H.264 우선순위(`h264_nvenc` → `h264_mf` → `h264_videotoolbox` → `libx264` → `mpeg4`)를 켤 수 있다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
 
-`appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max` 기본값은 512이며 한 변당 최대 2048이다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
+`appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max` 기본값은 512이며 한 변당 최대 8192이다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
 
 ```json
 {"op":"shot","model":"hero.glb","clip":"Idle","frame":12,"output":"hero.png","width":1920,"height":1080,"quality":"high","background":{"top":[37,48,68],"bottom":[108,111,118]},"floor":true,"exposure":1.1,"fog":{"color":[105,113,128],"start":5,"end":12},"bloom":{"threshold":0.85,"intensity":0.35,"radius":6},"dof":{"aperture":2}}
@@ -365,7 +365,7 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 
 `vfx_trails[]`와 `vfx_particles[]`에서 `noise`(0~1)는 가장자리와 투명도를 흐트러뜨린다. 트레일에서는 진행 방향으로 가는 결이 이어지고 오래된 부분부터 끊어진다. `edge_color`는 0~1 RGB로 지정하며, 코어의 `intensity`와 별개로 알파 합성한다. 푸른 가산 코어에 어두운 윤곽을 더하면 어둠 번개(다크 라이트닝), 주황 코어에 붉은 윤곽과 노이즈를 더하면 불꽃 꼬리가 된다.
 
-`texture`에는 작업 JSON 기준 상대 경로나 절대 PNG 경로를 쓴다. RGB는 색과 휘도 마스크, RGBA는 색과 알파 마스크로 사용하며 이중선형으로 샘플링한다. 트레일은 남아 있는 궤적 전체에 이미지 한 장을 펼친다. 디코딩 해상도는 샷의 `texture_max`를 따른다(기본 512, 최대 2048픽셀). PNG 내용이 바뀌면 배치에는 새 `version`을 지정한다.
+`texture`에는 작업 JSON 기준 상대 경로나 절대 PNG 경로를 쓴다. RGB는 색과 휘도 마스크, RGBA는 색과 알파 마스크로 사용하며 이중선형으로 샘플링한다. 트레일은 남아 있는 궤적 전체에 이미지 한 장을 펼친다. 디코딩 해상도는 샷의 `texture_max`를 따른다(기본 512, 최대 8192픽셀). PNG 내용이 바뀌면 배치에는 새 `version`을 지정한다.
 
 ```json
 {

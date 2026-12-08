@@ -272,7 +272,23 @@ fn unique_actions(j: &J) -> R<&[J]> {
     j["actions"].items()
 }
 pub fn preflight(j: &J) -> R<()> {
-    let actions = unique_actions(j)?;
+    let actions_raw = unique_actions(j)?;
+    let actions: Vec<J> = if j["output_mode"] != J::Null || j["max_issues"] != J::Null {
+        actions_raw
+            .iter()
+            .cloned()
+            .map(|mut a| {
+                for k in ["output_mode", "max_issues"] {
+                    if a[k] == J::Null && j[k] != J::Null {
+                        a[k] = j[k].clone();
+                    }
+                }
+                a
+            })
+            .collect()
+    } else {
+        actions_raw.to_vec()
+    };
     for action in actions {
         let steps = action["steps"].items()?;
         graph(steps)?;
@@ -349,7 +365,23 @@ impl Drop for StepPermit<'_> {
 pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
     let root = Path::new(j["root_dir"].s()?);
     let dry = j["dry_run"] == J::Bool(true);
-    let actions = unique_actions(j)?;
+    let actions_raw = unique_actions(j)?;
+    let actions: Vec<J> = if j["output_mode"] != J::Null || j["max_issues"] != J::Null {
+        actions_raw
+            .iter()
+            .cloned()
+            .map(|mut a| {
+                for k in ["output_mode", "max_issues"] {
+                    if a[k] == J::Null && j[k] != J::Null {
+                        a[k] = j[k].clone();
+                    }
+                }
+                a
+            })
+            .collect()
+    } else {
+        actions_raw.to_vec()
+    };
     let max = j["max_parallel"].opt_u(crate::system::threads().min(256))?;
     if !(1..=256).contains(&max) {
         return fail("max_parallel must be 1..=256");
@@ -436,6 +468,17 @@ fn run_action(
                 }
                 if action["thresholds"] != J::Null {
                     score["thresholds"] = action["thresholds"].clone()
+                }
+                for k in [
+                    "output_mode",
+                    "max_issues",
+                    "allow_fall",
+                    "allow_bone_stretch",
+                    "humanoid_rig",
+                ] {
+                    if action[k] != J::Null {
+                        score[k] = action[k].clone();
+                    }
                 }
                 if s["async"] == J::Bool(true) {
                     score["async"] = J::Bool(true);
@@ -564,8 +607,11 @@ fn step_run(
         let dep_res = &done
             .get(&reference[1..])
             .ok_or("unknown conditional step")?["result"];
-        let passed =
-            dep_res["status"].s().ok() == Some("pass") || dep_res["passed"] == J::Bool(true);
+        let passed = dep_res["status"]
+            .s()
+            .ok()
+            .is_some_and(|s| s.eq_ignore_ascii_case("pass"))
+            || dep_res["passed"] == J::Bool(true);
         if !passed {
             let status = dep_res["status"]
                 .s()
@@ -601,6 +647,16 @@ fn step_run(
         for k in ["config", "thresholds"] {
             if step[k] == J::Null && action[k] != J::Null {
                 step[k] = action[k].clone()
+            }
+        }
+    }
+    if matches!(
+        op.as_str(),
+        "score" | "diff" | "mesh-qa" | "framing-qa" | "rig" | "trails" | "shape-diff"
+    ) {
+        for k in ["output_mode", "max_issues"] {
+            if step[k] == J::Null && action[k] != J::Null {
+                step[k] = action[k].clone();
             }
         }
     }
@@ -682,8 +738,15 @@ fn step_run(
             crate::validate::async_inputs(&step, planned)?;
         }
         let folder = folder.to_owned();
-        let action =
-            obj(["name", "version", "config", "thresholds"].map(|k| (k, action[k].clone())));
+        let action = obj([
+            "name",
+            "version",
+            "config",
+            "thresholds",
+            "output_mode",
+            "max_issues",
+        ]
+        .map(|k| (k, action[k].clone())));
         let rt = runtime.clone();
         let dep_ids = done
             .values()

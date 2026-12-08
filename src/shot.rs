@@ -111,6 +111,10 @@ struct Actor {
     mat_keys: crate::material::MaterialKeys,
     sequence: Option<MeshSequenceData>,
     skeleton: Vec<(usize, Option<usize>)>,
+    shell_meta: Option<crate::shell::ShellAssetMeta>,
+    shell_states: Vec<crate::shell::ShellFrameState>,
+    fp_hide_mesh: Vec<bool>,
+    fp_filtered_tris: Vec<Option<Vec<[usize; 3]>>>,
 }
 fn interp_vcol(mesh: &crate::model::Mesh, tri: [usize; 3], bar: V) -> [f32; 4] {
     if mesh.colors.len() != mesh.verts.len() {
@@ -588,8 +592,9 @@ impl Frame {
             if triangles.len() > 1 && k % 256 == 0 && crate::tick().is_err() {
                 return;
             }
+            let near = view.near.max(NEAR);
             let [a, b, c] = tri.map(|i| camera[i]);
-            if [a, b, c].iter().all(|p| p.2 < NEAR) {
+            if [a, b, c].iter().all(|p| p.2 < near) {
                 continue;
             }
             let face = view
@@ -613,15 +618,15 @@ impl Frame {
             for i in 0..3 {
                 let l = input[(i + 2) % 3];
                 let r = input[i];
-                if (l.p.2 < NEAR) != (r.p.2 < NEAR) {
-                    let t = (NEAR - l.p.2) / (r.p.2 - l.p.2);
+                if (l.p.2 < near) != (r.p.2 < near) {
+                    let t = (near - l.p.2) / (r.p.2 - l.p.2);
                     poly[n] = Vertex {
                         p: l.p.lerp(r.p, t),
                         bary: l.bary.lerp(r.bary, t),
                     };
                     n += 1
                 }
-                if r.p.2 >= NEAR {
+                if r.p.2 >= near {
                     poly[n] = r;
                     n += 1
                 }
@@ -2092,12 +2097,13 @@ impl Frame {
             let id = (1 + g.offset + g.mesh.node).wrapping_mul(0x9e3779);
             let mask = [0, 8, 16].map(|s| (id >> s) as u8);
 
-            for (tri_idx, &tri) in g.mesh.triangles.iter().enumerate() {
-                if g.mesh.triangles.len() > 1 && tri_idx % 256 == 0 && crate::tick().is_err() {
+            let near = view.near.max(NEAR);
+            for (tri_idx, &tri) in g.tris().iter().enumerate() {
+                if g.tris().len() > 1 && tri_idx % 256 == 0 && crate::tick().is_err() {
                     return;
                 }
                 let [a, b, c] = tri.map(|i| camera[i]);
-                if [a, b, c].iter().all(|p| p.2 < NEAR) {
+                if [a, b, c].iter().all(|p| p.2 < near) {
                     continue;
                 }
                 let input = [
@@ -2116,15 +2122,15 @@ impl Frame {
                 for i in 0..3 {
                     let l = input[(i + 2) % 3];
                     let r = input[i];
-                    if (l.p.2 < NEAR) != (r.p.2 < NEAR) {
-                        let t = (NEAR - l.p.2) / (r.p.2 - l.p.2);
+                    if (l.p.2 < near) != (r.p.2 < near) {
+                        let t = (near - l.p.2) / (r.p.2 - l.p.2);
                         poly[n] = Vertex {
                             p: l.p.lerp(r.p, t),
                             bary: l.bary.lerp(r.bary, t),
                         };
                         n += 1;
                     }
-                    if r.p.2 >= NEAR {
+                    if r.p.2 >= near {
                         poly[n] = r;
                         n += 1;
                     }
@@ -2156,7 +2162,7 @@ impl Frame {
                         * g.winding;
                     let basis = paint.and_then(|m| m.basis(mid, tri, tri.map(|i| verts[i])));
                     let slot = clipped.len() as u32;
-                    let clipped_near = n != 3 || a.2 < NEAR || b.2 < NEAR || c.2 < NEAR;
+                    let clipped_near = n != 3 || a.2 < near || b.2 < near || c.2 < near;
                     clipped.push(ClippedTri {
                         geom_idx,
                         tri_idx,
@@ -2340,7 +2346,7 @@ impl Frame {
             for &slot in sw.slots {
                 let ct = &clipped_ref[slot as usize];
                 let g = &geometry[ct.geom_idx];
-                let tri = g.mesh.triangles[ct.tri_idx];
+                let tri = g.tris()[ct.tri_idx];
                 let depth_bias_m = g.paint.map_or(0.0, |m| m.depth_bias_m(g.mid));
                 let [a, b, c] = ct.proj;
                 let area = edge(b - a, c - a);
@@ -2416,7 +2422,7 @@ impl Frame {
                 let mid = g.mid;
                 let verts = &g.positions;
                 let ns = &g.normals;
-                let tri = g.mesh.triangles[ct.tri_idx];
+                let tri = g.tris()[ct.tri_idx];
                 let bar = V(1. - hit.bar1 - hit.bar2, hit.bar1, hit.bar2);
 
                 let mut normal = if style.shading == "flat" {
@@ -2752,6 +2758,7 @@ impl Frame {
 }
 struct Geometry<'a> {
     mesh: &'a crate::model::Mesh,
+    filtered_tris: Option<&'a [[usize; 3]]>,
     paint: Option<&'a Materials>,
     mat_mod: crate::material::FrameMatMod,
     tint: Option<[f32; 3]>,
@@ -2763,6 +2770,11 @@ struct Geometry<'a> {
     offset: usize,
     winding: f64,
     is_env: bool,
+}
+impl<'a> Geometry<'a> {
+    fn tris(&self) -> &[[usize; 3]] {
+        self.filtered_tris.unwrap_or(&self.mesh.triangles)
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn draw(
@@ -2818,7 +2830,7 @@ fn draw(
                     if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
                         continue;
                     }
-                    map.caster(&g.positions, &g.mesh.triangles, g.paint, g.mid);
+                    map.caster(&g.positions, g.tris(), g.paint, g.mid);
                 }
             }
             ShadowTask::Local(face) => {
@@ -2828,7 +2840,7 @@ fn draw(
                     {
                         continue;
                     }
-                    face.caster(&g.positions, &g.mesh.triangles, g.paint, g.mid);
+                    face.caster(&g.positions, g.tris(), g.paint, g.mid);
                 }
             }
         };
@@ -2907,7 +2919,7 @@ fn draw(
                     c
                 })
                 .collect();
-            for (k, tri) in g.mesh.triangles.iter().enumerate() {
+            for (k, tri) in g.tris().iter().enumerate() {
                 let depth = tri.iter().map(|&i| cam_verts[i].2).sum::<f64>();
                 blended.push((depth, index, k));
             }
@@ -2936,7 +2948,7 @@ fn draw(
         let cam_verts = blended_camera[index].as_deref().unwrap();
         frame.mesh_with_camera(
             g.mesh,
-            &g.mesh.triangles[k..=k],
+            &g.tris()[k..=k],
             g.paint,
             &g.mat_mod,
             &g.positions,
@@ -2987,6 +2999,7 @@ pub(crate) fn panel_pass(
         range: [focus - radius, focus + radius],
         focus,
         ortho: true,
+        near: NEAR,
     };
     let mut frame = Frame::new(&[pass.to_owned()], view.w, view.h, film);
     if pass == "rgb" {
@@ -3000,6 +3013,7 @@ pub(crate) fn panel_pass(
         .enumerate()
         .map(|(mid, mesh)| Geometry {
             mesh,
+            filtered_tris: None,
             paint: if pass == "rgb" { paint } else { None },
             mat_mod: crate::material::FrameMatMod::default(),
             tint: None,
@@ -3095,6 +3109,7 @@ pub(crate) fn render_diagnostic_buffers(
         .enumerate()
         .map(|(mid, mesh)| Geometry {
             mesh,
+            filtered_tris: None,
             paint: None,
             mat_mod: crate::material::FrameMatMod::default(),
             tint: None,
@@ -3265,6 +3280,26 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
     crate::render_types::dimensions(w, h)?;
     Ok((w, h))
 }
+fn prepare_ext_anchors(
+    j: &J,
+    specs: &[&J],
+    labels: &[String],
+    fps: f64,
+) -> R<Vec<Option<crate::ext::WorldTransformFn>>> {
+    let mut anchored: Vec<Option<crate::ext::WorldTransformFn>> = vec![None; labels.len()];
+    if let Some(reg) = crate::ext::current() {
+        for hook in reg.physics_hooks() {
+            let hook_anchors = hook.prepare_actor_anchors(j, specs, labels, fps)?;
+            for (dst, src) in anchored.iter_mut().zip(hook_anchors) {
+                if src.is_some() {
+                    *dst = src;
+                }
+            }
+        }
+    }
+    Ok(anchored)
+}
+
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let j = crate::film::apply_look_preset(j)?;
     let j = j.as_ref();
@@ -3307,7 +3342,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         || j["camera"]["orbit_arc"] != J::Null
         || j["camera"]["dolly_zoom"] != J::Null
         || camera_keys.iter().any(|k| k["shot_size"] != J::Null);
-    let explicit_camera = !has_rig
+    let fp_cfg = camera::FirstPersonConfig::parse(j)?;
+    let explicit_camera = !fp_cfg.active
+        && !has_rig
         && j["framing_qa"] != J::Bool(true)
         && (complete(&j["camera"])
             || (!camera_keys.is_empty() && camera_keys.iter().all(complete)))
@@ -3340,6 +3377,17 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .map(|j| crate::text::Chapter::new(j, &mut glyph_budget))
         .collect::<R<Vec<_>>>()?;
     let mut actors = vec![];
+    let mut actor_shell_cfgs: Vec<Option<crate::shell::ShellDynamicsConfig>> = vec![];
+    let parse_wind3 = |v: &J, d: [f32; 3]| -> R<[f32; 3]> {
+        if *v == J::Null {
+            Ok(d)
+        } else {
+            let n = v.numbers::<3>()?;
+            Ok([n[0] as f32, n[1] as f32, n[2] as f32])
+        }
+    };
+    let shot_wind = parse_wind3(&j["wind"], [0.0; 3])?;
+    let shot_shell_dyn = crate::shell::parse_shell_dynamics(&j["shell_dynamics"], None, shot_wind)?;
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut texture_budget = (mem_limit / 4).max(64 << 20);
@@ -3358,6 +3406,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .enumerate()
         .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
         .collect();
+    let mut anchored = prepare_ext_anchors(j, &specs, &labels, fps)?;
+    let all_anchored = anchored.iter().all(Option::is_some);
     for (ai, a) in specs.iter().copied().enumerate() {
         let sequence = if a["mesh_sequence"] != J::Null {
             let ms = &a["mesh_sequence"];
@@ -3433,6 +3483,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         };
         let mut timeline =
             crate::shot_beats::Timeline::with_loader(a, &model, &mut |p: &Path| load(p))?;
+        let is_anchored = anchored[ai].is_some();
+        if let Some(anchor) = anchored[ai].take() {
+            timeline.anchor_to(anchor);
+        }
         if a["inherit_state"] == J::Bool(true) {
             let state = state_in.ok_or("actors[].inherit_state requires initial_state")?;
             let (root, yaw, ground) = crate::shot_world::inherit_actor(state, &labels[ai], ai)?;
@@ -3468,7 +3522,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if budget > mem_limit {
             return fail("shot textures exceed working memory estimate");
         }
-        if !(zero && explicit_camera) {
+        if !(zero && explicit_camera) && (!is_anchored || all_anchored) {
             if let Some(ref seq) = sequence {
                 for (sm, _) in &seq.frames {
                     let world = sm.world(&sm.rest);
@@ -3486,7 +3540,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     }
                 }
             }
-        } else {
+        } else if zero && explicit_camera {
             lo = [0.; 3];
             hi = [0.; 3];
         }
@@ -3512,6 +3566,19 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 )
             })
             .collect();
+        let actor_wind = parse_wind3(&a["wind"], shot_wind)?;
+        let actor_shell_dyn = crate::shell::parse_shell_dynamics(
+            &a["shell_dynamics"],
+            Some(shot_shell_dyn),
+            actor_wind,
+        )?;
+        let raw_shell_meta = crate::shell::parse_shell_asset_meta(&model);
+        let shell_meta = if actor_shell_dyn.enabled {
+            raw_shell_meta
+        } else {
+            None
+        };
+        actor_shell_cfgs.push(shell_meta.map(|_| actor_shell_dyn));
         actors.push(Actor {
             skeleton,
             model,
@@ -3521,6 +3588,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             paint,
             mat_keys,
             sequence,
+            shell_meta,
+            shell_states: vec![],
+            fp_hide_mesh: vec![],
+            fp_filtered_tris: vec![],
         });
     }
     if !lo[0].is_finite() {
@@ -3704,6 +3775,13 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         }
     };
     let use_gpu = gpu_caps.is_some();
+    if !zero && !use_gpu && actors.iter().any(|a| a.shell_meta.is_some()) {
+        let msg = "dynamic shell rendering requires GPU renderer (--renderer gpu|auto)";
+        renderer_fallback = Some(match renderer_fallback {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg.into(),
+        });
+    }
     let needs_gpu_custom_shader = actors.iter().any(|a| {
         a.paint.as_ref().is_some_and(|p| p.has_custom_shaders())
             || a.sequence.as_ref().is_some_and(|s| {
@@ -3766,6 +3844,30 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     } else {
         tracking["offset"].numbers::<3>()?.into()
     };
+    let has_chase = tracking["chase_offset"] != J::Null;
+    let chase_offset: V = if has_chase {
+        tracking["chase_offset"].numbers::<3>()?.into()
+    } else {
+        V::default()
+    };
+    let chase_look_offset: V = if tracking["look_offset"] != J::Null {
+        tracking["look_offset"].numbers::<3>()?.into()
+    } else {
+        V::default()
+    };
+    let chase_frame = tracking["chase_frame"].s().unwrap_or("heading");
+    if has_chase && !matches!(chase_frame, "world" | "heading" | "body") {
+        return fail("follow_actor.chase_frame must be 'world', 'heading', or 'body'");
+    }
+    let spring_hz = tracking["spring_hz"].opt_f(3.5)?;
+    let spring_zeta = tracking["spring_zeta"].opt_f(0.95)?;
+    let chase_fov = tracking["fov_deg"].opt_f(32.0)?;
+    if !(0.1..=30.0).contains(&spring_hz)
+        || !(0.1..=3.0).contains(&spring_zeta)
+        || !(1.0..179.0).contains(&chase_fov)
+    {
+        return fail("invalid follow_actor spring_hz, spring_zeta, or fov_deg");
+    }
     let resolve_bone = |actor: usize, name: Option<&str>| -> R<Option<usize>> {
         let a = actors.get(actor).ok_or("attachment actor out of range")?;
         name.map(|n| a.model.id(n)).transpose()
@@ -3900,6 +4002,29 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             }
         }
     }
+    if !zero && actors.iter().any(|a| a.shell_meta.is_some()) {
+        let frame_times: Vec<f64> = (start..=end).map(|f| f as f64 / fps).collect();
+        for (a, dyn_cfg_opt) in actors.iter_mut().zip(actor_shell_cfgs.iter()) {
+            let (Some(meta), Some(dyn_cfg)) = (a.shell_meta, dyn_cfg_opt) else {
+                continue;
+            };
+            let clock_ref = &clock;
+            a.shell_states = crate::shell::simulate_shell_dynamics(
+                &a.model,
+                &meta,
+                dyn_cfg,
+                |t| {
+                    let (world, place) = a.timeline.at(&a.model, clock_ref.at(t));
+                    if let Some(fm) = a.model.meshes.first() {
+                        place.mul(world[fm.node])
+                    } else {
+                        place
+                    }
+                },
+                &frame_times,
+            );
+        }
+    }
     effects.simulate(start, end, fps, &clock)?;
     let keys = j["light_keys"].list()?;
     for field in ["camera_keys", "light_keys"] {
@@ -3933,6 +4058,27 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             tracks.push((name, file));
         }
     }
+    let subj_idx = j["camera"]["subject_actor"].opt_u(0)?;
+    if subj_idx >= actors.len() {
+        return fail("camera.subject_actor out of range");
+    }
+    let fp_rig_info = if fp_cfg.active || fp_cfg.show_gizmo || !fp_cfg.hide_meshes.is_empty() {
+        let (fp_bone, fp_is_eye) = camera::resolve_fp_bone(&actors[subj_idx].model, &fp_cfg)?;
+        let (def_fwd, def_up) = camera::fp_default_local_axes(&actors[subj_idx].model, fp_bone);
+        if fp_cfg.active || !fp_cfg.hide_meshes.is_empty() {
+            let (hide_m, filt_t) = camera::compute_fp_cull_masks(
+                &actors[subj_idx].model,
+                fp_bone,
+                fp_cfg.cull_self_head,
+                &fp_cfg.hide_meshes,
+            );
+            actors[subj_idx].fp_hide_mesh = hide_m;
+            actors[subj_idx].fp_filtered_tris = filt_t;
+        }
+        Some((fp_bone, fp_is_eye, def_fwd, def_up))
+    } else {
+        None
+    };
     let style = Style::from(j, true);
     let local = LocalLights::parse(j)?;
     let resolved_lights = |f: usize| {
@@ -3983,14 +4129,11 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         world_outputs.push(file.into_sealed());
     }
     let mut views = Vec::with_capacity(end - start + 1);
+    let mut fp_views: Vec<Option<View>> = Vec::with_capacity(end - start + 1);
     let mut qa_samples = Vec::with_capacity(end - start + 1);
     let mut prev_dir: Option<V> = None;
     let lo_v = V::from(lo);
     let hi_v = V::from(hi);
-    let subj_idx = j["camera"]["subject_actor"].opt_u(0)?;
-    if subj_idx >= actors.len() {
-        return fail("camera.subject_actor out of range");
-    }
     let sh_idx_opt = if j["camera"]["shoulder_actor"] != J::Null {
         let idx = j["camera"]["shoulder_actor"].u()?;
         if idx >= actors.len() {
@@ -4019,6 +4162,47 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         origin
     };
     let mut damped = origin;
+    let chase_desired = |f: usize| -> (V, V) {
+        let (world, place) = tracked
+            .timeline
+            .at(&tracked.model, clock.at(f as f64 / fps));
+        let anchor = place.pt(bone.map_or(V::default(), |id| world[id].1));
+        let q_actor = bone.map_or_else(|| place.decomp().q, |id| place.mul(world[id]).decomp().q);
+        let rot_vec = |v: V| -> V {
+            match chase_frame {
+                "world" => v,
+                "body" => q_actor.rot(v),
+                _ => {
+                    let f_w = q_actor.rot(V(0.0, 0.0, -1.0));
+                    let f_xz = V(f_w.0, 0.0, f_w.2);
+                    let fwd = if f_xz.len() > 1e-4 {
+                        f_xz.unit()
+                    } else {
+                        V(0.0, 0.0, -1.0)
+                    };
+                    let right = fwd.cross(V::Y).unit();
+                    right * v.0 + V::Y * v.1 + (-fwd) * v.2
+                }
+            }
+        };
+        (
+            anchor + rot_vec(chase_offset),
+            anchor + rot_vec(chase_look_offset),
+        )
+    };
+    let (init_eye, init_tgt) = if has_chase {
+        chase_desired(0)
+    } else {
+        (V::default(), V::default())
+    };
+    let mut eye_spring = crate::physics::Spring {
+        u: init_eye,
+        du: V::default(),
+    };
+    let mut tgt_spring = crate::physics::Spring {
+        u: init_tgt,
+        du: V::default(),
+    };
     for f in (if following && !legacy { 0 } else { start })..=end {
         crate::system::check_canceled()?;
         let eval_f = if has_ramp {
@@ -4036,7 +4220,22 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         } else {
             alpha
         };
-        let follow = if legacy {
+        let follow = if has_chase {
+            if f > 0 {
+                let (d_eye, d_tgt) = chase_desired(f);
+                let dt_sim = if has_ramp {
+                    (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0)
+                } else {
+                    1.0 / fps
+                };
+                let steps = (dt_sim / crate::physics::DT).ceil().max(1.0) as usize;
+                for _ in 0..steps {
+                    eye_spring.drive(d_eye, V::default(), spring_hz, spring_zeta, 0.0);
+                    tgt_spring.drive(d_tgt, V::default(), spring_hz * 1.15, spring_zeta, 0.0);
+                }
+            }
+            V::default()
+        } else if legacy {
             (position(f.saturating_sub(1)) + position(f) * 2. + position(f.saturating_add(1)))
                 * 0.25
                 - origin
@@ -4050,8 +4249,34 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if f < start {
             continue;
         }
-        let mut view = if !explicit_camera {
-            let sim_t = clock.at(f as f64 / fps);
+        let sim_t_fp = clock.at(f as f64 / fps);
+        let fp_view_opt = if let Some((fp_bone, fp_is_eye, def_fwd, def_up)) = fp_rig_info {
+            let a_subj = &actors[subj_idx];
+            let (mut ws_fp, ps_fp) = a_subj.timeline.at(&a_subj.model, sim_t_fp);
+            if let Some(state) = a_subj.snapshots.get(f - start) {
+                a_subj.physics.pose(state, &mut ws_fp, ps_fp);
+            }
+            Some(camera::evaluate_first_person(
+                &ws_fp,
+                ps_fp,
+                fp_bone,
+                fp_is_eye,
+                &fp_cfg,
+                def_fwd,
+                def_up,
+                radius,
+                sw,
+                sh,
+            )?)
+        } else {
+            None
+        };
+        let mut view = if fp_cfg.active {
+            fp_view_opt.unwrap()
+        } else if has_chase {
+            camera::look_at(eye_spring.u, tgt_spring.u, V::Y, chase_fov, radius, sw, sh)?
+        } else if !explicit_camera {
+            let sim_t = sim_t_fp;
             let (ws, ps) = actors[subj_idx].timeline.at(&actors[subj_idx].model, sim_t);
             let sec = if let Some(s_idx) = sh_idx_opt {
                 let (w_sh, p_sh) = actors[s_idx].timeline.at(&actors[s_idx].model, sim_t);
@@ -4139,6 +4364,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             view.range[1] = view.range[1].max(env_far);
         }
         views.push(view);
+        fp_views.push(fp_view_opt);
     }
     let mut track_result = obj([]);
     let mut staged_tracks = vec![];
@@ -4172,6 +4398,21 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut publish_s = 0.;
     let png_write_us = std::sync::atomic::AtomicU64::new(0);
     let mut readabilities = Vec::new();
+    let mut ext_passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>> = Vec::new();
+    let mut ext_physics_hooks = Vec::new();
+    if let Some(reg) = crate::ext::current() {
+        for hook in reg.render_hooks() {
+            if let Some(prepared) = hook.prepare_shot(j)? {
+                if hook.requires_gpu(j) && !use_gpu && !zero {
+                    return fail(&hook.gpu_required_error());
+                }
+                ext_passes.push(Arc::from(prepared));
+            }
+        }
+        for hook in reg.physics_hooks() {
+            ext_physics_hooks.push(hook.clone());
+        }
+    }
     let render = (|| -> R<()> {
         let mut pending = Vec::new();
         let count = end - start + 1;
@@ -4193,6 +4434,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 center,
                 radius,
                 lo[1],
+                &ext_passes,
             );
             let dynamic_meshes: Vec<Vec<bool>> =
                 (0..actors.len()).map(|ai| world_fx.dynamic(ai)).collect();
@@ -4232,6 +4474,30 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     .iter()
                     .filter_map(|n| map.remove(n).map(|im| (n.clone(), im)))
                     .collect();
+                if fp_cfg.show_gizmo
+                    && let Some(idx) = out_frame.checked_sub(start)
+                    && let Some(Some(fp_v)) = fp_views.get(idx)
+                    && let Some(third_v) = views.get(idx)
+                {
+                    let ss_inv = 1.0 / film.ss.max(1) as f64;
+                    let out_third = View {
+                        focal: third_v.focal * ss_inv,
+                        w,
+                        h,
+                        ..*third_v
+                    };
+                    for (name, image) in &mut ordered_imgs {
+                        if name == "rgb" {
+                            camera::draw_fp_camera_gizmo(
+                                image,
+                                out_third,
+                                *fp_v,
+                                fp_cfg.gizmo_frustum_len,
+                                fp_cfg.gizmo_gaze_len,
+                            );
+                        }
+                    }
+                }
                 if !chapters.is_empty() {
                     for (name, image) in &mut ordered_imgs {
                         if name == "rgb" || (film.transparent && name == "alpha") {
@@ -4336,6 +4602,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         need_pose2d,
                         &world_fx,
                         &dynamic_meshes,
+                        &ext_passes,
                     )
                 },
                 |_index, (gpu_in, pose2d)| {
@@ -4360,6 +4627,45 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 let mut frame = Frame::new(&render_names, sw, sh, &film);
                 frame.prepare_environment(view, style, &film, time as f32);
                 frame.local = resolved_lights(f)?;
+                let run_cpu_ext = |stage: crate::ext::RenderStage, frame: &mut Frame| -> R<()> {
+                    if ext_passes.is_empty() || frame.hdr.is_empty() {
+                        return Ok(());
+                    }
+                    let rig = view
+                        .lights
+                        .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), film.pbr));
+                    let ext_view = crate::ext::RenderViewUniforms {
+                        time: time as f32,
+                        frame: f,
+                        width: sw,
+                        height: sh,
+                        focal: view.focal as f32,
+                        near: view.near.max(NEAR) as f32,
+                        far: view.range[1] as f32,
+                        eye: view.eye.a(),
+                        view_right: view.right.a().map(|v| v as f32),
+                        view_up: view.up.a().map(|v| v as f32),
+                        view_back: view.back.a().map(|v| v as f32),
+                        key_dir: rig.dir[0].a().map(|v| v as f32),
+                        key_color: rig.color[0].a().map(|v| v as f32),
+                        key_intensity: rig.intensity[0] as f32,
+                        exposure: rig.exposure as f32,
+                    };
+                    for p in &ext_passes {
+                        if p.stage() == stage {
+                            let mut ctx = crate::ext::CpuRenderContext {
+                                view: &ext_view,
+                                width: sw,
+                                height: sh,
+                                rgb_linear: &mut frame.hdr,
+                                depth: &mut frame.z,
+                            };
+                            p.render_cpu(f, &mut ctx)?;
+                        }
+                    }
+                    Ok(())
+                };
+                run_cpu_ext(crate::ext::RenderStage::PreOpaque, &mut frame)?;
                 let mut geometry = vec![];
                 let mut node_offset = 0;
                 let eval_frame = if has_ramp {
@@ -4403,6 +4709,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                         .collect::<Vec<_>>();
                                     geometry.push(Geometry {
                                         mesh,
+                                        filtered_tris: None,
                                         paint: sp.as_ref(),
                                         mat_mod,
                                         tint: None,
@@ -4426,6 +4733,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                 crate::mesh_qa::vertex_curvature_markers(&a.model, &world, 35.0)
                             });
                             for (mid, mesh) in a.model.meshes.iter().enumerate() {
+                                if a.fp_hide_mesh.get(mid).copied() == Some(true) {
+                                    continue;
+                                }
                                 let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
                                 if !mat_mod.visible {
                                     continue;
@@ -4443,8 +4753,13 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                     .into_iter()
                                     .map(|n| view.normal(place.normal(n)))
                                     .collect::<Vec<_>>();
+                                let filtered_tris = a
+                                    .fp_filtered_tris
+                                    .get(mid)
+                                    .and_then(|o| o.as_deref());
                                 geometry.push(Geometry {
                                     mesh,
+                                    filtered_tris,
                                     paint: frame_paints[ai].as_ref().or(a.paint.as_ref()),
                                     mat_mod,
                                     tint: None,
@@ -4466,6 +4781,27 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     }
                     frame.pose(a, &world, place, view);
                     node_offset += a.model.names.len()
+                }
+                if !ext_physics_hooks.is_empty() {
+                    let sample = crate::ext::PhysicsFrameSample {
+                        frame: f,
+                        time_s: time,
+                        dt_s: 1.0 / fps.max(1e-6),
+                        substep_hz: fps,
+                    };
+                    let mut p_actors = Vec::new();
+                    let empty_verts: Vec<V> = Vec::new();
+                    for (ai, a) in actors.iter().enumerate() {
+                        p_actors.push(crate::ext::PhysicsActorState {
+                            label: labels.get(ai).map_or("", String::as_str),
+                            world_verts: &empty_verts,
+                            rest_verts: &empty_verts,
+                            root_transform: a.timeline.at(&a.model, clock.at(time)).1,
+                        });
+                    }
+                    for hook in &ext_physics_hooks {
+                        let _ = hook.step(j, &sample, &p_actors)?;
+                    }
                 }
                 if names.iter().any(|n| n != "pose2d") {
                     let p_node_offset = node_offset.max(1);
@@ -4492,6 +4828,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                 .collect::<Vec<_>>();
                             geometry.push(Geometry {
                                 mesh,
+                                filtered_tris: None,
                                 paint: pp.as_ref(),
                                 mat_mod: mat_mod.clone(),
                                 tint: None,
@@ -4512,6 +4849,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     let normals = tm.normals.iter().map(|&n| view.normal(n)).collect();
                     geometry.push(Geometry {
                         mesh: tm,
+                        filtered_tris: None,
                         paint: Some(&tb.paint),
                         mat_mod: crate::material::FrameMatMod::default(),
                         tint: None,
@@ -4611,6 +4949,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                     .collect();
                                 geometry.push(Geometry {
                                     mesh,
+                                    filtered_tris: None,
                                     paint: ig.paint.as_ref(),
                                     mat_mod: crate::material::FrameMatMod::default(),
                                     tint: has_tint.then_some([tint[0], tint[1], tint[2]]),
@@ -4652,6 +4991,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 );
                 let prev_view = (i > 0 && !is_camera_cut(&views[i - 1], &views[i], radius))
                     .then(|| views[i - 1]);
+                run_cpu_ext(crate::ext::RenderStage::PostVfx, &mut frame)?;
                 frame.resolve(
                     &film,
                     view,
@@ -4662,6 +5002,28 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     style,
                     &effects.impacts,
                 );
+                if fp_cfg.show_gizmo
+                    && let Some(Some(fp_v)) = fp_views.get(i)
+                {
+                    let ss_inv = 1.0 / film.ss.max(1) as f64;
+                    let out_third = View {
+                        focal: view.focal * ss_inv,
+                        w,
+                        h,
+                        ..view
+                    };
+                    for (name, image) in &mut frame.images {
+                        if name == "rgb" {
+                            camera::draw_fp_camera_gizmo(
+                                image,
+                                out_third,
+                                *fp_v,
+                                fp_cfg.gizmo_frustum_len,
+                                fp_cfg.gizmo_gaze_len,
+                            );
+                        }
+                    }
+                }
                 if !chapters.is_empty() {
                     for (name, image) in &mut frame.images {
                         if name == "rgb" || (film.transparent && name == "alpha") {
@@ -4886,6 +5248,7 @@ fn build_gpu_shot_setup(
     center: V,
     radius: f64,
     default_floor_y: f64,
+    ext_passes: &[Arc<dyn crate::ext::PreparedRenderShot>],
 ) -> (crate::gpu::GpuShotSetup, ShotStaticMap) {
     let passes: Vec<String> = render_names
         .iter()
@@ -4919,7 +5282,10 @@ fn build_gpu_shot_setup(
     let mut next_owner = 0usize;
     let mut build_static_meshes = |model: &Model,
                                    paint: Option<&Materials>,
-                                   with_rest_pn: bool|
+                                   with_rest_pn: bool,
+                                   shell_meta: Option<crate::shell::ShellAssetMeta>,
+                                   hide_mesh: &[bool],
+                                   filtered_tris: &[Option<Vec<[usize; 3]>>]|
      -> Vec<crate::gpu::GpuMeshStatic> {
         let owner_idx = next_owner;
         next_owner += 1;
@@ -4936,19 +5302,33 @@ fn build_gpu_shot_setup(
         let mut built = Vec::with_capacity(model.meshes.len());
         for (mid, m) in model.meshes.iter().enumerate() {
             let paint_desc = paint.map(|p| p.paint_desc(mid));
-            let uv0 = paint
+            let mut uv0: Vec<[f32; 2]> = paint
                 .and_then(|p| p.uv_set(mid, 0))
                 .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
                 .unwrap_or_default();
+            if uv0.is_empty() && shell_meta.is_some_and(|sm| sm.has_uv) {
+                uv0 =
+                    m.uv.iter()
+                        .find(|&&(set, _)| set == 0)
+                        .and_then(|&(_, acc_id)| model.uv(acc_id, m.verts.len()).ok())
+                        .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
+                        .unwrap_or_default();
+            }
             let uv1 = paint
                 .and_then(|p| p.uv_set(mid, 1))
                 .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
                 .unwrap_or_default();
-            let indices: Vec<u32> = m
-                .triangles
-                .iter()
-                .flat_map(|tri| tri.iter().map(|&i| i as u32))
-                .collect();
+            let indices: Vec<u32> = if hide_mesh.get(mid).copied() == Some(true) {
+                Vec::new()
+            } else {
+                let tris = filtered_tris
+                    .get(mid)
+                    .and_then(|o| o.as_deref())
+                    .unwrap_or(&m.triangles);
+                tris.iter()
+                    .flat_map(|tri| tri.iter().map(|&i| i as u32))
+                    .collect()
+            };
             let colors = if m.colors.len() == m.verts.len() {
                 m.colors.clone()
             } else {
@@ -4965,6 +5345,17 @@ fn build_gpu_shot_setup(
                     })
                     .collect()
             });
+            let (shell_mask, rest_pos) = if shell_meta.is_some() && !m.shell_mask.is_empty() {
+                (
+                    m.shell_mask.clone(),
+                    m.verts
+                        .iter()
+                        .map(|v| [v.0 as f32, v.1 as f32, v.2 as f32])
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             built.push(crate::gpu::GpuMeshStatic {
                 actor_idx: owner_idx,
                 paint: paint_desc,
@@ -4975,13 +5366,25 @@ fn build_gpu_shot_setup(
                 uv0,
                 uv1,
                 colors,
+                shell_mask,
+                rest_pos,
+                shell_meta: if m.shell_mask.is_empty() {
+                    None
+                } else {
+                    shell_meta
+                },
                 static_pos_norms,
             });
         }
         built
     };
-    let mut register_model = |model: &Model, paint: Option<&Materials>| -> Vec<usize> {
-        let built = build_static_meshes(model, paint, false);
+    let mut register_model = |model: &Model,
+                              paint: Option<&Materials>,
+                              shell_meta: Option<crate::shell::ShellAssetMeta>,
+                              hide_mesh: &[bool],
+                              filtered_tris: &[Option<Vec<[usize; 3]>>]|
+     -> Vec<usize> {
+        let built = build_static_meshes(model, paint, false, shell_meta, hide_mesh, filtered_tris);
         let mut ids = Vec::with_capacity(built.len());
         for gm in built {
             ids.push(meshes.len());
@@ -4993,12 +5396,18 @@ fn build_gpu_shot_setup(
     let mut actor_ids = Vec::with_capacity(actors.len());
     let mut seq_ids = Vec::with_capacity(actors.len());
     for a in actors {
-        actor_ids.push(register_model(&a.model, a.paint.as_ref()));
+        actor_ids.push(register_model(
+            &a.model,
+            a.paint.as_ref(),
+            a.shell_meta,
+            &a.fp_hide_mesh,
+            &a.fp_filtered_tris,
+        ));
         if let Some(ref s) = a.sequence {
             seq_ids.push(
                 s.frames
                     .iter()
-                    .map(|(sm, sp)| register_model(sm, sp.as_ref()))
+                    .map(|(sm, sp)| register_model(sm, sp.as_ref(), None, &[], &[]))
                     .collect(),
             );
         } else {
@@ -5008,10 +5417,10 @@ fn build_gpu_shot_setup(
     let particle_ids = effects
         .particle_models()
         .iter()
-        .map(|(pm, pp)| register_model(pm, pp.as_ref()))
+        .map(|(pm, pp)| register_model(pm, pp.as_ref(), None, &[], &[]))
         .collect();
     let terrain_mesh_ids = if let Some(tb) = terrain_built {
-        let built = build_static_meshes(&tb.model, Some(&tb.paint), true);
+        let built = build_static_meshes(&tb.model, Some(&tb.paint), true, None, &[], &[]);
         let mut ids = Vec::with_capacity(built.len());
         for gm in built {
             ids.push(meshes.len());
@@ -5024,7 +5433,7 @@ fn build_gpu_shot_setup(
     let instance_groups: Vec<crate::gpu::GpuInstanceGroupStatic> = instance_groups_built
         .iter()
         .map(|ig| {
-            let proto = build_static_meshes(&ig.model, ig.paint.as_ref(), true);
+            let proto = build_static_meshes(&ig.model, ig.paint.as_ref(), true, None, &[], &[]);
             let instances = ig
                 .items
                 .iter()
@@ -5157,6 +5566,7 @@ fn build_gpu_shot_setup(
             gltf_textures,
             vfx_textures,
             custom_shaders,
+            ext_passes: ext_passes.to_vec(),
         },
         ShotStaticMap {
             actors: actor_ids,
@@ -5208,6 +5618,7 @@ fn prepare_gpu_frame(
     need_pose2d: bool,
     world_fx: &crate::shot_world::WorldFx,
     dynamic_meshes: &[Vec<bool>],
+    ext_passes: &[Arc<dyn crate::ext::PreparedRenderShot>],
 ) -> R<(crate::gpu::GpuFrameInput, Option<Image>)> {
     let time = f as f64 / fps;
     let rig = view
@@ -5257,71 +5668,75 @@ fn prepare_gpu_frame(
     } else {
         f as f64
     };
-    let push_gpu_mesh = |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
-                         static_id: usize,
-                         mid: usize,
-                         mesh: &crate::model::Mesh,
-                         paint: Option<&Materials>,
-                         positions: &[V],
-                         normals: &[V],
-                         winding: f64,
-                         node_offset: usize,
-                         mat_mod: crate::material::FrameMatMod| {
-        let pos_norms: Vec<[f32; 6]> = positions
-            .iter()
-            .zip(normals)
-            .map(|(p, n)| {
-                [
-                    p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
-                ]
-            })
-            .collect();
-        let is_blend = paint.is_some_and(|p| p.is_blend(mid)) || mat_mod.opacity < 1.0;
-        let depth_bias_m = paint.map_or(0.0, |p| p.depth_bias_m(mid));
-        let (blended_indices, sort_depth) = if is_blend {
-            let cam_verts: Vec<V> = positions
+    let push_gpu_mesh =
+        |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
+         static_id: usize,
+         mid: usize,
+         mesh: &crate::model::Mesh,
+         filtered_tris: Option<&[[usize; 3]]>,
+         paint: Option<&Materials>,
+         positions: &[V],
+         normals: &[V],
+         winding: f64,
+         node_offset: usize,
+         mat_mod: crate::material::FrameMatMod,
+         shell_state: Option<crate::shell::ShellFrameState>| {
+            let pos_norms: Vec<[f32; 6]> = positions
                 .iter()
-                .map(|&p| {
-                    let mut c = view.space(p);
-                    c.2 = (c.2 - depth_bias_m).max(NEAR);
-                    c
+                .zip(normals)
+                .map(|(p, n)| {
+                    [
+                        p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
+                    ]
                 })
                 .collect();
-            let mut sorted: Vec<(f64, usize)> = mesh
-                .triangles
-                .iter()
-                .enumerate()
-                .map(|(k, tri)| (tri.iter().map(|&vi| cam_verts[vi].2).sum::<f64>(), k))
-                .collect();
-            let avg = if sorted.is_empty() {
-                0.0
+            let is_blend = paint.is_some_and(|p| p.is_blend(mid)) || mat_mod.opacity < 1.0;
+            let depth_bias_m = paint.map_or(0.0, |p| p.depth_bias_m(mid));
+            let tris = filtered_tris.unwrap_or(&mesh.triangles);
+            let (blended_indices, sort_depth) = if is_blend {
+                let cam_verts: Vec<V> = positions
+                    .iter()
+                    .map(|&p| {
+                        let mut c = view.space(p);
+                        c.2 = (c.2 - depth_bias_m).max(view.near.max(NEAR));
+                        c
+                    })
+                    .collect();
+                let mut sorted: Vec<(f64, usize)> = tris
+                    .iter()
+                    .enumerate()
+                    .map(|(k, tri)| (tri.iter().map(|&vi| cam_verts[vi].2).sum::<f64>(), k))
+                    .collect();
+                let avg = if sorted.is_empty() {
+                    0.0
+                } else {
+                    sorted.iter().map(|&(d, _)| d).sum::<f64>() / (3.0 * sorted.len() as f64)
+                };
+                sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                (
+                    Some(
+                        sorted
+                            .into_iter()
+                            .flat_map(|(_, k)| tris[k].into_iter().map(|vi| vi as u32))
+                            .collect(),
+                    ),
+                    avg as f32,
+                )
             } else {
-                sorted.iter().map(|&(d, _)| d).sum::<f64>() / (3.0 * sorted.len() as f64)
+                (None, 0.0)
             };
-            sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            (
-                Some(
-                    sorted
-                        .into_iter()
-                        .flat_map(|(_, k)| mesh.triangles[k].into_iter().map(|vi| vi as u32))
-                        .collect(),
-                ),
-                avg as f32,
-            )
-        } else {
-            (None, 0.0)
+            meshes_out.push(crate::gpu::GpuMeshFrame {
+                static_id,
+                pos_norms,
+                winding,
+                blended_indices,
+                sort_depth,
+                node_offset,
+                mat_mod: mat_mod.into(),
+                paint_override: None,
+                shell_state,
+            });
         };
-        meshes_out.push(crate::gpu::GpuMeshFrame {
-            static_id,
-            pos_norms,
-            winding,
-            blended_indices,
-            sort_depth,
-            node_offset,
-            mat_mod: mat_mod.into(),
-            paint_override: None,
-        });
-    };
     let mut node_offset = 0usize;
     for (actor_idx, a) in actors.iter().enumerate() {
         let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
@@ -5354,17 +5769,22 @@ fn prepare_gpu_frame(
                         static_map.sequences[actor_idx][sf][mid],
                         mid,
                         mesh,
+                        None,
                         sp.as_ref(),
                         &positions,
                         &normals,
                         place.winding() * mesh.winding(&sworld),
                         node_offset,
                         mat_mod,
+                        None,
                     );
                 }
             }
         } else {
             for (mid, mesh) in a.model.meshes.iter().enumerate() {
+                if a.fp_hide_mesh.get(mid).copied() == Some(true) {
+                    continue;
+                }
                 let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
                 if !mat_mod.visible {
                     continue;
@@ -5380,17 +5800,24 @@ fn prepare_gpu_frame(
                     .map(|n| place.normal(n).unit())
                     .collect();
                 let effective_paint = frame_paint.as_ref().or(a.paint.as_ref());
+                let mesh_shell_state = if a.shell_meta.is_some() && !mesh.shell_mask.is_empty() {
+                    a.shell_states.get(i).copied()
+                } else {
+                    None
+                };
                 push_gpu_mesh(
                     &mut meshes,
                     static_map.actors[actor_idx][mid],
                     mid,
                     mesh,
+                    a.fp_filtered_tris.get(mid).and_then(|o| o.as_deref()),
                     effective_paint,
                     &positions,
                     &normals,
                     place.winding() * mesh.winding(&world),
                     node_offset,
                     mat_mod,
+                    mesh_shell_state,
                 );
                 if dynamic_meshes
                     .get(actor_idx)
@@ -5461,12 +5888,14 @@ fn prepare_gpu_frame(
                 static_map.particles[inst.model_idx][mid],
                 mid,
                 mesh,
+                None,
                 pp.as_ref(),
                 &positions,
                 &normals,
                 inst.transform.winding() * mesh.winding(&pworld),
                 p_node_offset,
                 mat_mod.clone(),
+                None,
             );
         }
     }
@@ -5707,6 +6136,10 @@ fn prepare_gpu_frame(
             vfx_quads,
             impact_flash,
             impact_shock,
+            ext_frames: ext_passes
+                .iter()
+                .map(|p| p.prepare_frame(f, view.eye))
+                .collect(),
         },
         pose2d_img,
     ))
@@ -5833,12 +6266,14 @@ mod tests {
                 V(0., 0., 1.),
             ],
             colors: vec![],
+            shell_mask: vec![],
             triangles: vec![[0, 1, 2], [0, 2, 3], [4, 5, 6]],
             weights: vec![],
             binds: vec![],
         };
         let geom = [Geometry {
             mesh: &mesh,
+            filtered_tris: None,
             paint: None,
             mat_mod: crate::material::FrameMatMod::default(),
             tint: None,

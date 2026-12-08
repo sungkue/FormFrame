@@ -388,6 +388,7 @@ pub fn apply_look_preset(j: &J) -> R<Cow<'_, J>> {
                         ("metallic", J::Num(0.62)),
                         ("roughness", J::Num(0.19)),
                         ("color", nums([0.22, 0.24, 0.28])),
+                        ("_preset_default", J::Bool(true)),
                     ])]),
                 );
             }

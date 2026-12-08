@@ -192,6 +192,22 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/`, `results/ma
 - **High-to-Low Curvature/Cavity & Deterministic `edge_wear` (`bake-maps`)**: Bakes signed high-poly `"curvature"` (`128` neutral, `> 128` convex bevel, `< 128` concave crevice) and short-range raycast `"cavity"` alongside `base_color`, `normal`, and `ao` (`1-thread` vs `N-thread` bit-identical SHA-256), and optionally composites convex highlights + crevice darkening + glTF `metallicRoughnessTexture` directly into the baked low-poly GLB.
 - **Built-In 5-Stage Closed-Loop Workflow (`x-workflows.master_modeling`)**: Served in `formframe tool describe --json` and demonstrated end-to-end in [`examples/master-modeling-polish-batch.json`](examples/master-modeling-polish-batch.json) (`forma --scene` → `mesh-polish` → `mesh-qa` Stage 3 → `retopo` → `bake-maps` → `mesh-qa` Stage 4 → `modeling_catchlight`/`zebra`/`curvature` + `cinematic_agx`/`ink_wash_drama` shots).
 
+### 11. Single-Command Shell Texturing & Visual Diagnostics (`shell`)
+Single CLI/JSON call computing vertex growth masks, rendering a 2×2 diagnostic grid (`shell_diagnostic_grid.png`) via one instanced OpenGL draw call per view (`0..layers`, deterministic CPU fallback), reporting Advisory Metrics (no Pass/Fail gate), and optionally exporting `.glb`:
+
+```powershell
+# Fast explore + exclude eye material + export engine-ready GLB (default, preserves rigging & animations)
+.\bin\formframe.exe shell creature.glb --preset fur --fast --exclude-materials eye --export creature_shell.glb --standalone --cpu-pct 100 --json
+
+# Hero preview + static baked submesh GLB for standalone viewers
+.\bin\formframe.exe shell prop.glb --preset moss --hero --taper 0.5 --export prop_moss.glb --export-mode baked-submesh --max-baked-triangles 150000 --renderer gpu --standalone --cpu-pct 100 --json
+```
+
+- **Physical Parameters (`--preset fur|rug|moss` sets soft defaults; all overridable)**: `layers` (shell slices; `fast=12`, `hero=48`), `length` (world extrusion), `density` (strands per unit), `clump` (`0..1` macro-tuft gathering), `taper` (`0..0.99` root-to-tip narrowing), `curl` (helical strand twist), `flow` / `gravity` (`[x,y,z]` directional comb & droop), `ao` (`0..0.98` root darkening). Masking: `up_min` (`-1..1`), `curvature_weight` (`0..1`, `crevice|edge|both`), `exclude_materials`, `exclude_groups`, `exclude_boxes`.
+- **2×2 `shell_diagnostic_grid.png` Reading Guide**: **1) `3/4 OVERVIEW`** → check silhouette bloat & `silhouette_expansion_ratio` (tune `length` / `gravity`); **2) `TOP / DENSITY`** → check bald spots & tufts (tune `density` / `clump` / `taper`); **3) `GRAZING / LAYERS`** → check layer stepping/"시루떡" (`layer_step_px_est >= 1.5`, raise `layers` or reduce `length`); **4) `MASK & FLOW`** → verify excluded zones (`eye`, `claw`) stay dark slate and active heatmap follows flow stripes.
+- **Export Modes (`--export`)**: `engine-ready` (default; keeps topology, skeleton, weights & animations intact, appends `VEC4 _SHELL_MASK` + `asset.extras.formframe_shell` + `<stem>.shell.json`), `baked-submesh` (extracts active triangles only, stacks shells with embedded procedural RGBA `MASK` material, enforces `--max-baked-triangles` cap/warning).
+- **Dynamic Moving Fur in `shot` (`--renderer gpu`)**: Passing an `engine-ready` `.glb` directly into `shot` automatically runs GPU-instanced shells with a 120Hz 2nd-order spring-damper motion inertia solver + spatially coherent wind gusts (tunable via `shell_dynamics`: `wind`, `wind_gust`, `wind_freq`, `stiffness_hz`, `damping`, `inertia_scale`, `ang_inertia_scale`, `material_tint`).
+
 ---
 
 ## Build & Test

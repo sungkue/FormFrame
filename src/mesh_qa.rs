@@ -1227,6 +1227,159 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         micro_pct
     );
 
+    if crate::gate::is_gate(j) {
+        let mut issues = Vec::new();
+        let center_of = |lo: [f64; 3], hi: [f64; 3]| {
+            [
+                (lo[0] + hi[0]) * 0.5,
+                (lo[1] + hi[1]) * 0.5,
+                (lo[2] + hi[2]) * 0.5,
+            ]
+        };
+        let main_center = comps
+            .first()
+            .map(|c| center_of(c.lo, c.hi));
+        if health.non_manifold_edges > 0 {
+            issues.push(crate::gate::GateIssue::target(
+                "non_manifold_edges",
+                "mesh",
+                100.0 + health.non_manifold_edges as f64,
+                health.non_manifold_edges as f64,
+                0,
+                vec![0],
+                main_center,
+            ));
+        }
+        if health.degenerate_triangles > 0 {
+            issues.push(crate::gate::GateIssue::target(
+                "degenerate_faces",
+                "mesh",
+                90.0 + health.degenerate_triangles as f64,
+                health.degenerate_triangles as f64,
+                0,
+                vec![0],
+                main_center,
+            ));
+        }
+        if floating_count > 0 {
+            for c in comps.iter().skip(1) {
+                if let Some(main) = comps.first()
+                    && c.diag < 0.08 * main.diag.max(1e-6)
+                    && c.area < 0.015 * total_area.max(1e-12)
+                    && aabb_dist(c.lo, c.hi, main.lo, main.hi) > 0.005 * wa.diag
+                {
+                    issues.push(crate::gate::GateIssue::target(
+                        "floating_islands",
+                        "debris",
+                        80.0,
+                        floating_count as f64,
+                        0,
+                        vec![0],
+                        Some(center_of(c.lo, c.hi)),
+                    ));
+                }
+            }
+        }
+        if (stage_eff == 0 || stage_eff >= 2) && sliver_face_ratio > 0.03 {
+            issues.push(crate::gate::GateIssue::target(
+                "sliver_face_pct",
+                m.names.first().map(|s| s.as_str()).unwrap_or("root"),
+                sliver_face_ratio * 100.0 / 3.0,
+                sliver_face_ratio * 100.0,
+                0,
+                vec![0],
+                main_center,
+            ));
+        }
+        if (stage_eff == 0 || stage_eff >= 2) && curvature_spikes.len() > spike_limit {
+            for sp in &curvature_spikes {
+                issues.push(crate::gate::GateIssue::target(
+                    "curvature_spike",
+                    &sp.part,
+                    50.0 + sp.magnitude,
+                    sp.magnitude,
+                    0,
+                    vec![0],
+                    Some(center_of(sp.lo, sp.hi)),
+                ));
+            }
+        }
+        if (stage_eff == 0 || stage_eff >= 3) && razor_edge_ratio > razor_limit {
+            for sp in &razor_spans {
+                issues.push(crate::gate::GateIssue::target(
+                    "razor_edges",
+                    &sp.part,
+                    razor_edge_ratio * 100.0,
+                    sp.mean_dihedral_deg,
+                    0,
+                    vec![0],
+                    Some(center_of(sp.lo, sp.hi)),
+                ));
+            }
+        }
+        if (stage_eff == 0 || stage_eff >= 3) && shading_pinch_count > pinch_limit {
+            for pr in &pinch_regions {
+                issues.push(crate::gate::GateIssue::target(
+                    "shading_pinch_deg",
+                    &pr.part,
+                    pr.max_dev,
+                    pr.max_dev,
+                    0,
+                    vec![0],
+                    Some(center_of(pr.lo, pr.hi)),
+                ));
+            }
+        }
+        if stage_eff >= 4 && !health.watertight {
+            issues.push(crate::gate::GateIssue::target(
+                "boundary_edges",
+                m.names.first().map(|s| s.as_str()).unwrap_or("root"),
+                40.0,
+                health.boundary_edges as f64,
+                0,
+                vec![0],
+                main_center,
+            ));
+        }
+        if let Some((ov_ratio, td_cv)) = uv_qa {
+            if stage_eff >= 4 && ov_ratio > 0.02 {
+                issues.push(crate::gate::GateIssue::target(
+                    "uv_overlap_pct",
+                    "uv0",
+                    ov_ratio * 100.0,
+                    ov_ratio * 100.0,
+                    0,
+                    vec![0],
+                    main_center,
+                ));
+            }
+            if stage_eff >= 4 && td_cv > 0.35 {
+                issues.push(crate::gate::GateIssue::target(
+                    "texel_density_cv",
+                    "uv0",
+                    td_cv * 10.0,
+                    td_cv,
+                    0,
+                    vec![0],
+                    main_center,
+                ));
+            }
+        }
+        let g_status = if passed {
+            "PASS"
+        } else if stage.is_some() {
+            "FAIL"
+        } else {
+            "WARN"
+        };
+        return Ok(crate::gate::build_gate_report(
+            g_status,
+            [0, 0],
+            issues,
+            crate::gate::max_issues(j),
+        ));
+    }
+
     if compact {
         let mut out = obj([
             ("ok", J::Bool(true)),

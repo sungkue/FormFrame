@@ -735,6 +735,7 @@ fn analyze_geometry_core(
 
     let mut non_manifold_verts = vec![false; w_count];
     let mut boundary_adj = BTreeMap::<usize, Vec<usize>>::new();
+    let mut vert_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); w_count];
     for (&(u, v), faces) in &edge_faces {
         if faces.len() > 2 {
             h.non_manifold_edges += 1;
@@ -744,6 +745,9 @@ fn analyze_geometry_core(
             h.boundary_edges += 1;
             boundary_adj.entry(u).or_default().push(v);
             boundary_adj.entry(v).or_default().push(u);
+        } else if faces.len() == 2 {
+            vert_edges[u].push((faces[0], faces[1]));
+            vert_edges[v].push((faces[0], faces[1]));
         }
     }
 
@@ -756,11 +760,8 @@ fn analyze_geometry_core(
             inc_set.insert(fi, local_idx);
         }
         let mut adj = vec![Vec::<usize>::new(); inc.len()];
-        for (&(ea, eb), faces) in &edge_faces {
-            if (ea == v || eb == v)
-                && faces.len() == 2
-                && let (Some(&la), Some(&lb)) = (inc_set.get(&faces[0]), inc_set.get(&faces[1]))
-            {
+        for &(f0, f1) in &vert_edges[v] {
+            if let (Some(&la), Some(&lb)) = (inc_set.get(&f0), inc_set.get(&f1)) {
                 adj[la].push(lb);
                 adj[lb].push(la);
             }

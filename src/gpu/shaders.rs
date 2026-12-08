@@ -762,6 +762,7 @@ uniform float u_view_focal;
 uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
+uniform float u_view_near;
 uniform float u_depth_bias_m;
 
 out vec3 v_world_pos;
@@ -798,7 +799,7 @@ void main() {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float far_d = max(u_view_range.y, 1.0);
-        float near_d = far_d > 200.0 ? 0.05 : 0.001;
+        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
         float clip_z;
         if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
             float cz_d = cz - u_depth_bias_m;
@@ -832,6 +833,7 @@ uniform float u_view_focal;
 uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
+uniform float u_view_near;
 uniform float u_depth_bias_m;
 uniform vec4 u_wind_params; // strength, time, gust_speed, height_scale
 uniform vec4 u_crown_ext;   // cx, cy, cz, radius (>0 enables crown self-shadowing)
@@ -893,7 +895,7 @@ void main() {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float far_d = max(u_view_range.y, 1.0);
-        float near_d = far_d > 200.0 ? 0.05 : 0.001;
+        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
         float clip_z;
         if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
             float cz_d = cz - u_depth_bias_m;
@@ -985,6 +987,14 @@ uniform vec3 u_npr_sss_col;
 
 vec2 sel_uv(int idx) {{
     return (idx == 1 ? v_uv1 : v_uv0) * u_uv_scale + u_uv_offset;
+}}
+
+float srgb_dec1(float x) {{
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}}
+
+vec3 srgb_dec(vec3 c) {{
+    return vec3(srgb_dec1(c.r), srgb_dec1(c.g), srgb_dec1(c.b));
 }}
 
 vec4 eval_proc(
@@ -1404,10 +1414,10 @@ void main() {{
     vec4 base = u_base_factor;
     if (!gl_FrontFacing && u_has_back_tex != 0) {{
         vec4 s = texture(u_back_tex, sel_uv(0));
-        base *= vec4(pow(s.rgb, vec3(2.2)), s.a);
+        base *= vec4(srgb_dec(s.rgb), s.a);
     }} else if (u_has_tex[0] != 0) {{
         vec4 s = texture(u_tex[0], sel_uv(u_tex_uv[0]));
-        base *= vec4(pow(s.rgb, vec3(2.2)), s.a);
+        base *= vec4(srgb_dec(s.rgb), s.a);
     }}
     float alpha = base.a * v_color.a * u_mat_opacity;
     float eb = 0.0;
@@ -1456,7 +1466,7 @@ void main() {{
     }}
     vec3 emit = u_emission;
     if (u_has_tex[4] != 0) {{
-        vec3 es = pow(texture(u_tex[4], sel_uv(u_tex_uv[4])).rgb, vec3(2.2));
+        vec3 es = srgb_dec(texture(u_tex[4], sel_uv(u_tex_uv[4])).rgb);
         emit *= es;
     }}
     if (u_has_tex[1] != 0) {{
@@ -3469,6 +3479,7 @@ uniform float u_view_focal;
 uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
+uniform float u_view_near;
 uniform float u_depth_bias_m;
 uniform float u_glint_cap;
 
@@ -3523,4 +3534,270 @@ void main() {
 "#,
     );
     (src, user_start_line)
+}
+
+pub(crate) const SHELL_SCENE_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+layout(location = 2) in vec2 a_uv0;
+layout(location = 10) in vec4 a_shell_mask;
+layout(location = 11) in vec3 a_rest_pos;
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+uniform vec2 u_view_range;
+uniform float u_view_near;
+
+uniform int u_layers;
+uniform float u_length;
+uniform float u_curl;
+uniform vec3 u_flow;
+uniform vec3 u_gravity;
+
+uniform vec3 u_pivot;
+uniform vec3 u_rot_x;
+uniform vec3 u_rot_y;
+uniform vec3 u_rot_z;
+uniform vec3 u_inertia_lin;
+uniform vec3 u_inertia_ang;
+uniform vec3 u_wind;
+uniform float u_wind_gust;
+uniform float u_wind_freq;
+uniform float u_time;
+
+out vec3 v_world_pos;
+out vec3 v_world_norm;
+out vec3 v_view_norm;
+out vec3 v_rest_pos;
+out vec2 v_uv0;
+out float v_h;
+out float v_mask;
+out float v_cam_z;
+
+void main() {
+    float mask = clamp(a_shell_mask.x, 0.0, 1.0);
+    if (mask <= 0.005) {
+        v_world_pos = a_pos;
+        v_world_norm = vec3(0.0, 1.0, 0.0);
+        v_view_norm = vec3(0.0, 0.0, 1.0);
+        v_rest_pos = a_rest_pos;
+        v_uv0 = a_uv0;
+        v_h = 0.0;
+        v_mask = 0.0;
+        v_cam_z = -1.0;
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
+    float h = float(gl_InstanceID + 1) / float(max(u_layers, 1));
+    vec3 N = normalize(length(a_norm) > 1e-6 ? a_norm : vec3(0.0, 1.0, 0.0));
+    mat3 rot_m = mat3(u_rot_x, u_rot_y, u_rot_z);
+
+    vec3 raw_t = rot_m * a_shell_mask.yzw;
+    vec3 T = raw_t - N * dot(raw_t, N);
+    if (length(T) < 1e-5) {
+        vec3 ref_v = abs(N.y) < 0.8 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        T = cross(ref_v, N);
+    }
+    T = normalize(T);
+    vec3 B = normalize(cross(N, T));
+
+    float eff_len = u_length * mask;
+    vec3 flow_w = rot_m * u_flow;
+    vec3 flow_t = flow_w - N * dot(flow_w, N);
+
+    float ang = u_curl * h * 6.2831853;
+    vec3 curl_dir = (T * cos(ang) + B * sin(ang)) * (abs(u_curl) * 0.22 * h * eff_len);
+
+    vec3 whip = cross(u_inertia_ang, a_pos - u_pivot);
+    vec3 wind_f = vec3(0.0);
+    float wmag = length(u_wind);
+    if (wmag > 1e-4) {
+        vec3 wdir = u_wind / wmag;
+        float spatial_phase = dot(a_pos, wdir) * 5.2 + a_rest_pos.y * 3.1;
+        float omega_t = u_time * u_wind_freq * 6.2831853;
+        float gust = 1.0 + u_wind_gust * sin(omega_t * 0.45 - spatial_phase);
+        float flutter = 0.24 * u_wind_gust * sin(omega_t * 1.35 + dot(a_rest_pos, vec3(19.3, 27.1, 13.7)));
+        vec3 side_d = normalize(cross(wdir, vec3(0.0, 1.0, 0.0)) + vec3(0.001, 0.35, 0.0));
+        wind_f = u_wind * max(gust, 0.15) + side_d * (wmag * flutter);
+    }
+
+    vec3 bend = u_gravity + u_inertia_lin + whip + wind_f;
+    float bl = length(bend);
+    if (bl > 1.65) bend *= 1.65 / bl;
+
+    vec3 wp = a_pos
+        + N * (h * eff_len)
+        + flow_t * (h * eff_len)
+        + bend * (h * h * eff_len)
+        + curl_dir;
+
+    vec3 wn = normalize(N + bend * (0.28 * h));
+    v_world_pos = wp;
+    v_world_norm = wn;
+    v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    v_rest_pos = a_rest_pos;
+    v_uv0 = a_uv0;
+    v_h = h;
+    v_mask = mask;
+
+    vec3 d = wp - u_view_eye;
+    float cx = dot(d, u_view_right);
+    float cy = dot(d, u_view_up);
+    float cz = -dot(d, u_view_back);
+    v_cam_z = cz;
+
+    if (u_view_ortho != 0) {
+        float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
+        float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
+        float span = max(u_view_range.y * 2.0, 100.0);
+        float nz = (cz - 0.001) / span;
+        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+    } else {
+        float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
+        float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
+        float far_d = max(u_view_range.y, 1.0);
+        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
+        float clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+        gl_Position = vec4(nx, ny, clip_z, cz);
+    }
+}
+"#;
+
+pub(crate) fn shell_scene_fs() -> String {
+    r#"#version 330 core
+in vec3 v_world_pos;
+in vec3 v_world_norm;
+in vec3 v_view_norm;
+in vec3 v_rest_pos;
+in vec2 v_uv0;
+in float v_h;
+in float v_mask;
+in float v_cam_z;
+
+layout(location = 0) out vec4 out_rt0;
+layout(location = 1) out vec4 out_rt1;
+layout(location = 2) out vec4 out_rt2;
+layout(location = 3) out vec4 out_rt3;
+layout(location = 4) out vec4 out_rt4;
+layout(location = 5) out vec4 out_rt5;
+
+uniform vec3 u_view_eye;
+uniform float u_density;
+uniform float u_clump;
+uniform float u_taper;
+uniform float u_curl;
+uniform float u_ao;
+uniform vec3 u_base_color;
+uniform vec3 u_tip_color;
+uniform vec3 u_mat_base_rgb;
+uniform float u_material_tint;
+uniform float u_coord_scale;
+uniform float u_seed;
+uniform int u_has_uv;
+
+uniform int u_pbr;
+uniform float u_exposure;
+uniform vec3 u_lights_dir[3];
+uniform vec3 u_lights_color[3];
+uniform float u_lights_intensity[3];
+uniform vec3 u_lights_ambient;
+uniform vec3 u_mask_rgb;
+uniform float u_mask_id;
+uniform float u_hero_mask;
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx + u_seed * 0.137) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx + u_seed * 0.071) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 surface_coord() {
+    if (u_has_uv != 0) {
+        return v_uv0;
+    }
+    vec3 rp = v_rest_pos * u_coord_scale;
+    vec3 gn = cross(dFdx(v_rest_pos), dFdy(v_rest_pos));
+    vec3 an = length(gn) > 1e-12 ? abs(normalize(gn)) : abs(v_world_norm);
+    if (an.y >= an.x && an.y >= an.z) {
+        return rp.xz;
+    } else if (an.x >= an.z) {
+        return rp.yz;
+    }
+    return rp.xy;
+}
+
+void main() {
+    if (v_cam_z < 0.001 || v_mask <= 0.005) discard;
+
+    vec2 p = surface_coord() * max(u_density, 2.0);
+    float rot = u_curl * v_h * 2.4;
+    mat2 rm = mat2(cos(rot), -sin(rot), sin(rot), cos(rot));
+    p += rm * vec2(0.35 * v_h, -0.25 * v_h) * abs(u_curl);
+
+    vec2 ip = floor(p);
+    vec2 fp = fract(p);
+    vec2 jitter = hash22(ip);
+
+    float clump = clamp(u_clump, 0.0, 1.0);
+    float clump_scale = mix(0.65, 0.18, clump);
+    vec2 cp = p * clump_scale;
+    vec2 cip = floor(cp);
+    vec2 clump_center = (cip + 0.2 + 0.6 * hash22(cip)) / clump_scale;
+    vec2 fiber_pos = mix(ip + 0.18 + 0.64 * jitter, clump_center, clump * 0.72);
+
+    float dist = length((ip + fp) - fiber_pos);
+    float rand_h = hash12(ip + vec2(3.1, 7.7));
+    float max_h = (0.28 + 0.72 * rand_h) * (0.25 + 0.75 * v_mask);
+    if (v_h > max_h) discard;
+
+    float base_r = 0.46 * mix(1.0, 1.32, clump);
+    float radius = max(base_r * (1.0 - clamp(u_taper, 0.0, 0.98) * pow(v_h, 0.75)), 0.035);
+    if (dist > radius) discard;
+
+    float tone = 0.80 + 0.20 * hash12(ip + vec2(9.2, 4.7));
+    float ao = mix(1.0 - clamp(u_ao, 0.0, 0.95), 1.0, pow(v_h, 0.62));
+    vec3 shell_base = pow(max(u_base_color, vec3(0.0)), vec3(2.2));
+    vec3 shell_tip = pow(max(u_tip_color, vec3(0.0)), vec3(2.2));
+    vec3 grad = mix(shell_base, shell_tip, pow(v_h, 0.85));
+    vec3 mat_grad = u_mat_base_rgb * mix(0.45, 1.15, v_h);
+    vec3 surf_base = mix(grad, mat_grad, clamp(u_material_tint, 0.0, 1.0)) * tone;
+
+    vec3 wn = normalize(v_world_norm);
+    vec3 view_dir = normalize(u_view_eye - v_world_pos);
+    if (dot(wn, view_dir) < 0.0) wn = -wn;
+
+    vec3 irrad = u_lights_ambient * 0.45;
+    for (int i = 0; i < 3; i++) {
+        float w_ndl = clamp((dot(wn, u_lights_dir[i]) + 0.55) / 1.55, 0.0, 1.0);
+        irrad += u_lights_color[i] * (w_ndl * u_lights_intensity[i] * 0.72);
+    }
+    float rim = pow(1.0 - max(dot(wn, view_dir), 0.0), 2.5) * v_h * 0.28;
+    vec3 lit = surf_base * ao * irrad * u_exposure + surf_base * (rim * u_exposure);
+    vec3 rgb = u_pbr != 0 ? max(lit, vec3(0.0)) : pow(clamp(lit, 0.0, 1.0), vec3(1.0 / 2.2));
+
+    vec3 final_vn = normalize(v_view_norm);
+    if (final_vn.z < 0.0) final_vn = -final_vn;
+    float inv_z = 1.0 / max(v_cam_z, 0.001);
+
+    out_rt0 = vec4(rgb, 1.0);
+    out_rt1 = vec4(final_vn, inv_z);
+    out_rt2 = vec4(0.85, 0.04, u_hero_mask, 0.0);
+    out_rt3 = vec4(clamp(surf_base * ao, 0.0, 1.0), 0.0);
+    out_rt4 = vec4(u_mask_rgb, u_mask_id);
+    out_rt5 = vec4(0.0, 0.0, 0.0, 1.0);
+}
+"#
+    .to_string()
 }

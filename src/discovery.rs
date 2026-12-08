@@ -100,6 +100,7 @@ const DOMAINS: &[DomainSpec] = &[
             "motion-sheet",
             "compare",
             "trails",
+            "shell",
         ],
         invariants: &[
             "Start with look_preset (studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight) and override only needed fields.",
@@ -167,12 +168,50 @@ pub fn schema() -> &'static J {
     })
 }
 
+pub fn full_schema_json() -> String {
+    let base = include_str!(concat!(env!("OUT_DIR"), "/job.schema.json"));
+    let Some(reg) = crate::ext::current() else {
+        return base.to_owned();
+    };
+    if reg.ops().is_empty() {
+        return base.to_owned();
+    }
+    let mut merged = schema().clone();
+    if let J::Obj(root) = &mut merged {
+        for h in reg.ops() {
+            let spec = h.spec();
+            let op_key = format!("op_{}", spec.op);
+            if let Some(J::Obj(defs)) = root.get_mut("$defs") {
+                defs.insert(op_key.clone(), spec.schema);
+                if let Some(rs) = spec.result_schema {
+                    defs.insert(format!("result_{}", spec.op), rs);
+                }
+            }
+            if let Some(J::Arr(one_of)) = root.get_mut("oneOf") {
+                let ref_str = format!("#/$defs/{op_key}");
+                if !one_of.iter().any(|item| item["$ref"].s().ok() == Some(ref_str.as_str())) {
+                    one_of.push(obj([("$ref", st(&ref_str))]));
+                }
+            }
+        }
+    }
+    merged.dump()
+}
+
 fn find_domain(id: &str) -> Option<&'static DomainSpec> {
     DOMAINS.iter().find(|d| d.id == id)
 }
 
 fn domain_of_op(op: &str) -> Option<&'static DomainSpec> {
-    DOMAINS.iter().find(|d| d.ops.contains(&op))
+    if let Some(d) = DOMAINS.iter().find(|d| d.ops.contains(&op)) {
+        return Some(d);
+    }
+    if let Some(reg) = crate::ext::current()
+        && let Some(h) = reg.find_op(op)
+    {
+        return find_domain(h.spec().domain);
+    }
+    None
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -217,14 +256,26 @@ pub fn suggest_closest<'a>(
 /// L1 discovery: compact overview of all 6 domains, 40 ops, and 3-tier commands.
 pub fn index() -> R<J> {
     let s = schema();
-    let total_ops = DOMAINS.iter().map(|d| d.ops.len()).sum::<usize>();
+    let reg = crate::ext::current();
+    let ext_ops: Vec<crate::ext::CustomOpSpec> = reg
+        .as_ref()
+        .map(|r| r.ops().iter().map(|h| h.spec()).collect())
+        .unwrap_or_default();
+    let total_ops = DOMAINS.iter().map(|d| d.ops.len()).sum::<usize>() + ext_ops.len();
     let domains = DOMAINS.iter().map(|d| {
+        let mut ops: Vec<J> = d.ops.iter().map(|op| st(op)).collect();
+        for eo in &ext_ops {
+            if eo.domain == d.id && !d.ops.contains(&eo.op) {
+                ops.push(st(eo.op));
+            }
+        }
+        let op_count = ops.len();
         obj([
             ("id", st(d.id)),
             ("title", st(d.title)),
             ("summary", st(d.summary)),
-            ("op_count", num(d.ops.len())),
-            ("ops", arr(d.ops.iter().map(|op| st(op)))),
+            ("op_count", num(op_count)),
+            ("ops", arr(ops)),
             ("doc", st(d.doc)),
             ("workflows", arr(d.workflows.iter().map(|w| st(w)))),
             (
@@ -320,7 +371,7 @@ pub fn domain(id: &str) -> R<J> {
     };
     let s = schema();
     let defs = &s["$defs"];
-    let ops_arr = spec.ops.iter().map(|&op| {
+    let mut ops_arr: Vec<J> = spec.ops.iter().map(|&op| {
         let op_def = &defs[format!("op_{op}").as_str()];
         let res_def = &defs[format!("result_{op}").as_str()];
         let desc = op_def["description"].s().unwrap_or("");
@@ -349,7 +400,37 @@ pub fn domain(id: &str) -> R<J> {
                 st(&format!("formframe tool template {op} --minimal --json")),
             ),
         ])
-    });
+    }).collect();
+    if let Some(reg) = crate::ext::current() {
+        for h in reg.ops() {
+            let cs = h.spec();
+            if cs.domain != id || spec.ops.contains(&cs.op) {
+                continue;
+            }
+            let op_def = &cs.schema;
+            let desc = op_def["description"].s().unwrap_or(cs.summary);
+            let required = op_def["required"].list().unwrap_or(&[]);
+            let key_fields: Vec<J> = op_def["properties"]
+                .obj()
+                .map(|m| m.keys().filter(|k| k.as_str() != "op").map(|k| st(k)).collect())
+                .unwrap_or_default();
+            ops_arr.push(obj([
+                ("op", st(cs.op)),
+                ("description", st(desc)),
+                ("required", arr(required.iter().cloned())),
+                ("key_fields", arr(key_fields)),
+                ("has_result_schema", J::Bool(cs.result_schema.is_some())),
+                (
+                    "describe_cmd",
+                    st(&format!("formframe tool describe --op {} --json", cs.op)),
+                ),
+                (
+                    "template_cmd",
+                    st(&format!("formframe tool template {} --minimal --json", cs.op)),
+                ),
+            ]));
+        }
+    }
     Ok(obj([
         ("id", st(spec.id)),
         ("title", st(spec.title)),
@@ -434,27 +515,44 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
 
 /// L3 discovery: tree-shaken minimal schema for a single op (optionally pruned to --fields).
 pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<J> {
+    if crate::ext::current().is_none() && crate::ext::is_reserved_pro_op(op) {
+        return crate::ext::pro_required_error();
+    }
     let s = schema();
     let all_defs = s["$defs"].obj()?;
+    let reg = crate::ext::current();
+    let custom_spec = reg.as_ref().and_then(|r| r.find_op(op)).map(|h| h.spec());
     let op_key = format!("op_{op}");
-    let Some(raw_op) = all_defs.get(&op_key) else {
-        let all_ops: Vec<&str> = all_defs
-            .keys()
-            .filter_map(|k| k.strip_prefix("op_"))
-            .collect();
-        let mut msg = format!("unknown op '{op}'; run: formframe tool index");
-        if let Some(sugg) = suggest_closest(op, all_ops) {
-            msg.push_str(&format!("; did you mean '{sugg}'?"));
+    let raw_op = match (all_defs.get(&op_key), custom_spec.as_ref()) {
+        (Some(v), _) => v.clone(),
+        (None, Some(cs)) => cs.schema.clone(),
+        (None, None) => {
+            let mut all_ops: Vec<String> = all_defs
+                .keys()
+                .filter_map(|k| k.strip_prefix("op_").map(str::to_owned))
+                .collect();
+            if let Some(r) = reg.as_ref() {
+                for h in r.ops() {
+                    all_ops.push(h.spec().op.to_owned());
+                }
+            }
+            let mut msg = format!("unknown op '{op}'; run: formframe tool index");
+            if let Some(sugg) = suggest_closest(op, all_ops.iter().map(String::as_str)) {
+                msg.push_str(&format!("; did you mean '{sugg}'?"));
+            }
+            return fail(&msg);
         }
-        return fail(&msg);
     };
     let op_spec = match fields {
-        Some(list) if !list.is_empty() => prune_op_fields(raw_op, op, list)?,
-        _ => raw_op.clone(),
+        Some(list) if !list.is_empty() => prune_op_fields(&raw_op, op, list)?,
+        _ => raw_op,
     };
     let res_key = format!("result_{op}");
     let res_spec = if with_result {
-        all_defs.get(&res_key).cloned()
+        all_defs
+            .get(&res_key)
+            .cloned()
+            .or_else(|| custom_spec.and_then(|cs| cs.result_schema))
     } else {
         None
     };
@@ -517,6 +615,19 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
     if let J::Obj(sub) = shaken {
         for (k, v) in sub {
             merged.insert(k, v);
+        }
+    }
+    if let Some(reg) = crate::ext::current() {
+        for h in reg.ops() {
+            let cs = h.spec();
+            if cs.domain == spec.id && !spec.ops.contains(&cs.op) {
+                let ok = format!("op_{}", cs.op);
+                op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
+                merged.insert(ok, cs.schema);
+                if with_result && let Some(rs) = cs.result_schema {
+                    merged.insert(format!("result_{}", cs.op), rs);
+                }
+            }
         }
     }
     Ok(obj([
@@ -808,6 +919,14 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
                 .or_insert_with(|| st("sheet.png"));
             if !minimal {
                 map.insert("columns".into(), num(4));
+            }
+        }
+        "shell" => {
+            map.entry("model".into()).or_insert_with(|| st("actor.glb"));
+            if !minimal {
+                map.insert("preset".into(), st("fur"));
+                map.insert("fast".into(), J::Bool(true));
+                map.insert("output".into(), st("shell_diagnostic_grid.png"));
             }
         }
         "motion-sheet" => {
@@ -2050,7 +2169,7 @@ mod tests {
             .keys()
             .filter_map(|k| k.strip_prefix("op_"))
             .collect();
-        assert_eq!(schema_ops.len(), 40);
+        assert_eq!(schema_ops.len(), 41);
 
         let mut domain_ops = BTreeSet::new();
         for d in DOMAINS {
@@ -2063,7 +2182,7 @@ mod tests {
         }
         assert_eq!(
             domain_ops, schema_ops,
-            "DOMAINS must partition the exact 40 schema operations"
+            "DOMAINS must partition the exact 41 schema operations"
         );
     }
 

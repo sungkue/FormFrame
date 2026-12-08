@@ -4,124 +4,124 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::null;
 
-pub(crate) type GLuint = u32;
-pub(crate) type GLint = i32;
-pub(crate) type GLsizei = i32;
-pub(crate) type GLenum = u32;
-pub(crate) type GLfloat = f32;
-pub(crate) type GLdouble = f64;
-pub(crate) type GLbitfield = u32;
-pub(crate) type GLboolean = u8;
-pub(crate) type GLsizeiptr = isize;
-pub(crate) type GLintptr = isize;
-pub(crate) type GLubyte = u8;
+pub type GLuint = u32;
+pub type GLint = i32;
+pub type GLsizei = i32;
+pub type GLenum = u32;
+pub type GLfloat = f32;
+pub type GLdouble = f64;
+pub type GLbitfield = u32;
+pub type GLboolean = u8;
+pub type GLsizeiptr = isize;
+pub type GLintptr = isize;
+pub type GLubyte = u8;
 
-pub(crate) const GL_FALSE: GLboolean = 0;
-pub(crate) const GL_TRUE: GLboolean = 1;
-pub(crate) const GL_NONE: GLenum = 0;
-pub(crate) const GL_NO_ERROR: GLenum = 0;
+pub const GL_FALSE: GLboolean = 0;
+pub const GL_TRUE: GLboolean = 1;
+pub const GL_NONE: GLenum = 0;
+pub const GL_NO_ERROR: GLenum = 0;
 
-pub(crate) const GL_DEPTH_BUFFER_BIT: GLbitfield = 0x0000_0100;
-pub(crate) const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
+pub const GL_DEPTH_BUFFER_BIT: GLbitfield = 0x0000_0100;
+pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
 
-pub(crate) const GL_TRIANGLES: GLenum = 0x0004;
-pub(crate) const GL_UNSIGNED_BYTE: GLenum = 0x1401;
-pub(crate) const GL_INT: GLenum = 0x1404;
-pub(crate) const GL_UNSIGNED_INT: GLenum = 0x1405;
-pub(crate) const GL_FLOAT: GLenum = 0x1406;
+pub const GL_TRIANGLES: GLenum = 0x0004;
+pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub const GL_INT: GLenum = 0x1404;
+pub const GL_UNSIGNED_INT: GLenum = 0x1405;
+pub const GL_FLOAT: GLenum = 0x1406;
 
-pub(crate) const GL_LESS: GLenum = 0x0201;
-pub(crate) const GL_LEQUAL: GLenum = 0x0203;
-pub(crate) const GL_GREATER: GLenum = 0x0204;
-pub(crate) const GL_ALWAYS: GLenum = 0x0207;
+pub const GL_LESS: GLenum = 0x0201;
+pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_GREATER: GLenum = 0x0204;
+pub const GL_ALWAYS: GLenum = 0x0207;
 
-pub(crate) const GL_ZERO: GLenum = 0;
-pub(crate) const GL_ONE: GLenum = 1;
-pub(crate) const GL_SRC_ALPHA: GLenum = 0x0302;
-pub(crate) const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
-pub(crate) const GL_ONE_MINUS_SRC_COLOR: GLenum = 0x0301;
-pub(crate) const GL_FUNC_ADD: GLenum = 0x8006;
+pub const GL_ZERO: GLenum = 0;
+pub const GL_ONE: GLenum = 1;
+pub const GL_SRC_ALPHA: GLenum = 0x0302;
+pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
+pub const GL_ONE_MINUS_SRC_COLOR: GLenum = 0x0301;
+pub const GL_FUNC_ADD: GLenum = 0x8006;
 
-pub(crate) const GL_FRONT: GLenum = 0x0404;
-pub(crate) const GL_BACK: GLenum = 0x0405;
-pub(crate) const GL_CW: GLenum = 0x0900;
-pub(crate) const GL_CCW: GLenum = 0x0901;
+pub const GL_FRONT: GLenum = 0x0404;
+pub const GL_BACK: GLenum = 0x0405;
+pub const GL_CW: GLenum = 0x0900;
+pub const GL_CCW: GLenum = 0x0901;
 
-pub(crate) const GL_CULL_FACE: GLenum = 0x0B44;
-pub(crate) const GL_DEPTH_TEST: GLenum = 0x0B71;
-pub(crate) const GL_BLEND: GLenum = 0x0BE2;
-pub(crate) const GL_SCISSOR_TEST: GLenum = 0x0C11;
+pub const GL_CULL_FACE: GLenum = 0x0B44;
+pub const GL_DEPTH_TEST: GLenum = 0x0B71;
+pub const GL_BLEND: GLenum = 0x0BE2;
+pub const GL_SCISSOR_TEST: GLenum = 0x0C11;
 
-pub(crate) const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
-pub(crate) const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
-pub(crate) const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
-pub(crate) const GL_MAX_COLOR_ATTACHMENTS: GLenum = 0x8CDF;
+pub const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
+pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
+pub const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
+pub const GL_MAX_COLOR_ATTACHMENTS: GLenum = 0x8CDF;
 
-pub(crate) const GL_VENDOR: GLenum = 0x1F00;
-pub(crate) const GL_RENDERER: GLenum = 0x1F01;
-pub(crate) const GL_VERSION: GLenum = 0x1F02;
+pub const GL_VENDOR: GLenum = 0x1F00;
+pub const GL_RENDERER: GLenum = 0x1F01;
+pub const GL_VERSION: GLenum = 0x1F02;
 
-pub(crate) const GL_TEXTURE_2D: GLenum = 0x0DE1;
-pub(crate) const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
-pub(crate) const GL_TEXTURE_3D: GLenum = 0x806F;
-pub(crate) const GL_TEXTURE0: GLenum = 0x84C0;
-pub(crate) const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
-pub(crate) const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
-pub(crate) const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
-pub(crate) const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
-pub(crate) const GL_TEXTURE_WRAP_R: GLenum = 0x8072;
-pub(crate) const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
-pub(crate) const GL_NEAREST: GLenum = 0x2600;
-pub(crate) const GL_LINEAR: GLenum = 0x2601;
-pub(crate) const GL_LINEAR_MIPMAP_LINEAR: GLenum = 0x2703;
-pub(crate) const GL_REPEAT: GLenum = 0x2901;
-pub(crate) const GL_CLAMP_TO_EDGE: GLenum = 0x812F;
-pub(crate) const GL_CLAMP_TO_BORDER: GLenum = 0x812D;
-pub(crate) const GL_MIRRORED_REPEAT: GLenum = 0x8370;
+pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
+pub const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
+pub const GL_TEXTURE_3D: GLenum = 0x806F;
+pub const GL_TEXTURE0: GLenum = 0x84C0;
+pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
+pub const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
+pub const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
+pub const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
+pub const GL_TEXTURE_WRAP_R: GLenum = 0x8072;
+pub const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
+pub const GL_NEAREST: GLenum = 0x2600;
+pub const GL_LINEAR: GLenum = 0x2601;
+pub const GL_LINEAR_MIPMAP_LINEAR: GLenum = 0x2703;
+pub const GL_REPEAT: GLenum = 0x2901;
+pub const GL_CLAMP_TO_EDGE: GLenum = 0x812F;
+pub const GL_CLAMP_TO_BORDER: GLenum = 0x812D;
+pub const GL_MIRRORED_REPEAT: GLenum = 0x8370;
 
-pub(crate) const GL_DEPTH_COMPONENT: GLenum = 0x1902;
-pub(crate) const GL_RED: GLenum = 0x1903;
-pub(crate) const GL_RG: GLenum = 0x8227;
-pub(crate) const GL_RGB: GLenum = 0x1907;
-pub(crate) const GL_RGBA: GLenum = 0x1908;
-pub(crate) const GL_R8: GLenum = 0x8229;
-pub(crate) const GL_R32F: GLenum = 0x822E;
-pub(crate) const GL_RG32F: GLenum = 0x8230;
-pub(crate) const GL_RGB8: GLenum = 0x8051;
-pub(crate) const GL_RGBA8: GLenum = 0x8058;
-pub(crate) const GL_RGBA16F: GLenum = 0x881A;
-pub(crate) const GL_RGB32F: GLenum = 0x8815;
-pub(crate) const GL_RGBA32F: GLenum = 0x8814;
-pub(crate) const GL_DEPTH_COMPONENT24: GLenum = 0x81A6;
-pub(crate) const GL_DEPTH_COMPONENT32F: GLenum = 0x8CAC;
+pub const GL_DEPTH_COMPONENT: GLenum = 0x1902;
+pub const GL_RED: GLenum = 0x1903;
+pub const GL_RG: GLenum = 0x8227;
+pub const GL_RGB: GLenum = 0x1907;
+pub const GL_RGBA: GLenum = 0x1908;
+pub const GL_R8: GLenum = 0x8229;
+pub const GL_R32F: GLenum = 0x822E;
+pub const GL_RG32F: GLenum = 0x8230;
+pub const GL_RGB8: GLenum = 0x8051;
+pub const GL_RGBA8: GLenum = 0x8058;
+pub const GL_RGBA16F: GLenum = 0x881A;
+pub const GL_RGB32F: GLenum = 0x8815;
+pub const GL_RGBA32F: GLenum = 0x8814;
+pub const GL_DEPTH_COMPONENT24: GLenum = 0x81A6;
+pub const GL_DEPTH_COMPONENT32F: GLenum = 0x8CAC;
 
-pub(crate) const GL_ARRAY_BUFFER: GLenum = 0x8892;
-pub(crate) const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
-pub(crate) const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
-pub(crate) const GL_STATIC_DRAW: GLenum = 0x88E4;
-pub(crate) const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
-pub(crate) const GL_STREAM_DRAW: GLenum = 0x88E0;
-pub(crate) const GL_STREAM_READ: GLenum = 0x88E1;
-pub(crate) const GL_READ_ONLY: GLenum = 0x88B8;
+pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
+pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
+pub const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
+pub const GL_STATIC_DRAW: GLenum = 0x88E4;
+pub const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
+pub const GL_STREAM_DRAW: GLenum = 0x88E0;
+pub const GL_STREAM_READ: GLenum = 0x88E1;
+pub const GL_READ_ONLY: GLenum = 0x88B8;
 
-pub(crate) const GL_VERTEX_SHADER: GLenum = 0x8B31;
-pub(crate) const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
-pub(crate) const GL_COMPILE_STATUS: GLenum = 0x8B81;
-pub(crate) const GL_LINK_STATUS: GLenum = 0x8B82;
-pub(crate) const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
+pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
+pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
+pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
+pub const GL_LINK_STATUS: GLenum = 0x8B82;
+pub const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
 
-pub(crate) const GL_FRAMEBUFFER: GLenum = 0x8D40;
-pub(crate) const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
-pub(crate) const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
-pub(crate) const GL_COLOR_ATTACHMENT1: GLenum = 0x8CE1;
-pub(crate) const GL_COLOR_ATTACHMENT2: GLenum = 0x8CE2;
-pub(crate) const GL_COLOR_ATTACHMENT3: GLenum = 0x8CE3;
-pub(crate) const GL_COLOR_ATTACHMENT4: GLenum = 0x8CE4;
-pub(crate) const GL_COLOR_ATTACHMENT5: GLenum = 0x8CE5;
-pub(crate) const GL_DEPTH_ATTACHMENT: GLenum = 0x8D00;
-pub(crate) const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
+pub const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
+pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+pub const GL_COLOR_ATTACHMENT1: GLenum = 0x8CE1;
+pub const GL_COLOR_ATTACHMENT2: GLenum = 0x8CE2;
+pub const GL_COLOR_ATTACHMENT3: GLenum = 0x8CE3;
+pub const GL_COLOR_ATTACHMENT4: GLenum = 0x8CE4;
+pub const GL_COLOR_ATTACHMENT5: GLenum = 0x8CE5;
+pub const GL_DEPTH_ATTACHMENT: GLenum = 0x8D00;
+pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 
-pub(crate) struct Gl {
+pub struct Gl {
     get_error: unsafe extern "system" fn() -> GLenum,
     get_integerv: unsafe extern "system" fn(GLenum, *mut GLint),
     get_string: unsafe extern "system" fn(GLenum) -> *const GLubyte,
@@ -256,7 +256,7 @@ pub(crate) struct Gl {
 }
 
 impl Gl {
-    pub(crate) fn load(mut get_proc: impl FnMut(&str) -> *const c_void) -> Result<Self, String> {
+    pub fn load(mut get_proc: impl FnMut(&str) -> *const c_void) -> Result<Self, String> {
         unsafe fn sym<T: Copy>(
             get_proc: &mut impl FnMut(&str) -> *const c_void,
             name: &str,
@@ -357,15 +357,15 @@ impl Gl {
         }
     }
 
-    pub(crate) fn get_error(&self) -> GLenum {
+    pub fn get_error(&self) -> GLenum {
         unsafe { (self.get_error)() }
     }
-    pub(crate) fn get_integer(&self, pname: GLenum) -> GLint {
+    pub fn get_integer(&self, pname: GLenum) -> GLint {
         let mut val = 0;
         unsafe { (self.get_integerv)(pname, &mut val) };
         val
     }
-    pub(crate) fn get_string(&self, pname: GLenum) -> String {
+    pub fn get_string(&self, pname: GLenum) -> String {
         unsafe {
             let p = (self.get_string)(pname);
             if p.is_null() {
@@ -375,61 +375,61 @@ impl Gl {
             }
         }
     }
-    pub(crate) fn flush(&self) {
+    pub fn flush(&self) {
         unsafe { (self.flush)() };
     }
-    pub(crate) fn finish(&self) {
+    pub fn finish(&self) {
         unsafe { (self.finish)() };
     }
-    pub(crate) fn viewport(&self, x: i32, y: i32, w: i32, h: i32) {
+    pub fn viewport(&self, x: i32, y: i32, w: i32, h: i32) {
         unsafe { (self.viewport)(x, y, w, h) };
     }
-    pub(crate) fn enable(&self, cap: GLenum) {
+    pub fn enable(&self, cap: GLenum) {
         unsafe { (self.enable)(cap) };
     }
-    pub(crate) fn disable(&self, cap: GLenum) {
+    pub fn disable(&self, cap: GLenum) {
         unsafe { (self.disable)(cap) };
     }
-    pub(crate) fn depth_func(&self, func: GLenum) {
+    pub fn depth_func(&self, func: GLenum) {
         unsafe { (self.depth_func)(func) };
     }
-    pub(crate) fn depth_mask(&self, write: bool) {
+    pub fn depth_mask(&self, write: bool) {
         unsafe { (self.depth_mask)(u8::from(write)) };
     }
-    pub(crate) fn blend_func_separate(&self, srgb: GLenum, drgb: GLenum, sa: GLenum, da: GLenum) {
+    pub fn blend_func_separate(&self, srgb: GLenum, drgb: GLenum, sa: GLenum, da: GLenum) {
         unsafe { (self.blend_func_separate)(srgb, drgb, sa, da) };
     }
-    pub(crate) fn blend_equation(&self, mode: GLenum) {
+    pub fn blend_equation(&self, mode: GLenum) {
         unsafe { (self.blend_equation)(mode) };
     }
-    pub(crate) fn cull_face(&self, mode: GLenum) {
+    pub fn cull_face(&self, mode: GLenum) {
         unsafe { (self.cull_face)(mode) };
     }
-    pub(crate) fn front_face(&self, mode: GLenum) {
+    pub fn front_face(&self, mode: GLenum) {
         unsafe { (self.front_face)(mode) };
     }
-    pub(crate) fn color_mask(&self, r: bool, g: bool, b: bool, a: bool) {
+    pub fn color_mask(&self, r: bool, g: bool, b: bool, a: bool) {
         unsafe { (self.color_mask)(u8::from(r), u8::from(g), u8::from(b), u8::from(a)) };
     }
-    pub(crate) fn pixel_store_i(&self, pname: GLenum, param: GLint) {
+    pub fn pixel_store_i(&self, pname: GLenum, param: GLint) {
         unsafe { (self.pixel_store_i)(pname, param) };
     }
-    pub(crate) fn clear_color(&self, r: f32, g: f32, b: f32, a: f32) {
+    pub fn clear_color(&self, r: f32, g: f32, b: f32, a: f32) {
         unsafe { (self.clear_color)(r, g, b, a) };
     }
-    pub(crate) fn clear_depth(&self, depth: f64) {
+    pub fn clear_depth(&self, depth: f64) {
         unsafe { (self.clear_depth)(depth) };
     }
-    pub(crate) fn clear(&self, mask: GLbitfield) {
+    pub fn clear(&self, mask: GLbitfield) {
         unsafe { (self.clear)(mask) };
     }
-    pub(crate) fn draw_arrays(&self, mode: GLenum, first: GLint, count: GLsizei) {
+    pub fn draw_arrays(&self, mode: GLenum, first: GLint, count: GLsizei) {
         unsafe { (self.draw_arrays)(mode, first, count) };
     }
-    pub(crate) fn draw_elements_u32(&self, mode: GLenum, count: GLsizei) {
+    pub fn draw_elements_u32(&self, mode: GLenum, count: GLsizei) {
         unsafe { (self.draw_elements)(mode, count, GL_UNSIGNED_INT, null()) };
     }
-    pub(crate) fn draw_elements_instanced_u32(
+    pub fn draw_elements_instanced_u32(
         &self,
         mode: GLenum,
         count: GLsizei,
@@ -439,31 +439,31 @@ impl Gl {
             (self.draw_elements_instanced)(mode, count, GL_UNSIGNED_INT, null(), instance_count)
         };
     }
-    pub(crate) fn draw_buffers(&self, bufs: &[GLenum]) {
+    pub fn draw_buffers(&self, bufs: &[GLenum]) {
         unsafe { (self.draw_buffers)(bufs.len() as GLsizei, bufs.as_ptr()) };
     }
 
-    pub(crate) fn gen_buffer(&self) -> GLuint {
+    pub fn gen_buffer(&self) -> GLuint {
         let mut id = 0;
         unsafe { (self.gen_buffers)(1, &mut id) };
         id
     }
-    pub(crate) fn delete_buffer(&self, id: GLuint) {
+    pub fn delete_buffer(&self, id: GLuint) {
         if id != 0 {
             unsafe { (self.delete_buffers)(1, &id) };
         }
     }
-    pub(crate) fn bind_buffer(&self, target: GLenum, id: GLuint) {
+    pub fn bind_buffer(&self, target: GLenum, id: GLuint) {
         unsafe { (self.bind_buffer)(target, id) };
     }
-    pub(crate) fn buffer_data_empty(&self, target: GLenum, size: usize, usage: GLenum) {
+    pub fn buffer_data_empty(&self, target: GLenum, size: usize, usage: GLenum) {
         unsafe { (self.buffer_data)(target, size as GLsizeiptr, null(), usage) };
     }
-    pub(crate) fn buffer_data_slice<T>(&self, target: GLenum, data: &[T], usage: GLenum) {
+    pub fn buffer_data_slice<T>(&self, target: GLenum, data: &[T], usage: GLenum) {
         let bytes = std::mem::size_of_val(data);
         unsafe { (self.buffer_data)(target, bytes as GLsizeiptr, data.as_ptr().cast(), usage) };
     }
-    pub(crate) fn buffer_sub_data_slice<T>(&self, target: GLenum, offset: usize, data: &[T]) {
+    pub fn buffer_sub_data_slice<T>(&self, target: GLenum, offset: usize, data: &[T]) {
         let bytes = std::mem::size_of_val(data);
         unsafe {
             (self.buffer_sub_data)(
@@ -474,7 +474,7 @@ impl Gl {
             )
         };
     }
-    pub(crate) fn get_buffer_sub_data(&self, target: GLenum, offset: usize, dst: &mut [u8]) {
+    pub fn get_buffer_sub_data(&self, target: GLenum, offset: usize, dst: &mut [u8]) {
         unsafe {
             (self.get_buffer_sub_data)(
                 target,
@@ -485,20 +485,20 @@ impl Gl {
         };
     }
 
-    pub(crate) fn gen_vao(&self) -> GLuint {
+    pub fn gen_vao(&self) -> GLuint {
         let mut id = 0;
         unsafe { (self.gen_vertex_arrays)(1, &mut id) };
         id
     }
-    pub(crate) fn delete_vao(&self, id: GLuint) {
+    pub fn delete_vao(&self, id: GLuint) {
         if id != 0 {
             unsafe { (self.delete_vertex_arrays)(1, &id) };
         }
     }
-    pub(crate) fn bind_vao(&self, id: GLuint) {
+    pub fn bind_vao(&self, id: GLuint) {
         unsafe { (self.bind_vertex_array)(id) };
     }
-    pub(crate) fn vertex_attrib_f32(
+    pub fn vertex_attrib_f32(
         &self,
         idx: GLuint,
         size: GLint,
@@ -517,7 +517,7 @@ impl Gl {
             );
         }
     }
-    pub(crate) fn vertex_attrib_i32(
+    pub fn vertex_attrib_i32(
         &self,
         idx: GLuint,
         size: GLint,
@@ -529,14 +529,14 @@ impl Gl {
             (self.vertex_attrib_i_pointer)(idx, size, GL_INT, stride, offset as *const c_void);
         }
     }
-    pub(crate) fn vertex_attrib_4f(&self, idx: GLuint, v: [GLfloat; 4]) {
+    pub fn vertex_attrib_4f(&self, idx: GLuint, v: [GLfloat; 4]) {
         unsafe { (self.vertex_attrib_4f)(idx, v[0], v[1], v[2], v[3]) };
     }
-    pub(crate) fn vertex_attrib_divisor(&self, idx: GLuint, divisor: GLuint) {
+    pub fn vertex_attrib_divisor(&self, idx: GLuint, divisor: GLuint) {
         unsafe { (self.vertex_attrib_divisor)(idx, divisor) };
     }
 
-    pub(crate) fn compile_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
+    pub fn compile_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
         let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
         let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
             Ok(id) => id,
@@ -591,7 +591,7 @@ impl Gl {
             Ok(sh)
         }
     }
-    pub(crate) fn delete_program(&self, id: GLuint) {
+    pub fn delete_program(&self, id: GLuint) {
         if id != 0 {
             self.uniform_cache.borrow_mut().retain(|&(p, _), _| p != id);
             self.dyn_uniform_cache
@@ -600,10 +600,10 @@ impl Gl {
             unsafe { (self.delete_program)(id) };
         }
     }
-    pub(crate) fn use_program(&self, id: GLuint) {
+    pub fn use_program(&self, id: GLuint) {
         unsafe { (self.use_program)(id) };
     }
-    pub(crate) fn uniform_loc(&self, prog: GLuint, name: &'static str) -> GLint {
+    pub fn uniform_loc(&self, prog: GLuint, name: &'static str) -> GLint {
         if let Some(&loc) = self.uniform_cache.borrow().get(&(prog, name)) {
             return loc;
         }
@@ -613,79 +613,79 @@ impl Gl {
         self.uniform_cache.borrow_mut().insert((prog, name), loc);
         loc
     }
-    pub(crate) fn u1i(&self, prog: GLuint, name: &'static str, v: GLint) {
+    pub fn u1i(&self, prog: GLuint, name: &'static str, v: GLint) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_1i)(loc, v) };
         }
     }
-    pub(crate) fn u1ui(&self, prog: GLuint, name: &'static str, v: GLuint) {
+    pub fn u1ui(&self, prog: GLuint, name: &'static str, v: GLuint) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_1ui)(loc, v) };
         }
     }
-    pub(crate) fn u4i(&self, prog: GLuint, name: &'static str, v: [GLint; 4]) {
+    pub fn u4i(&self, prog: GLuint, name: &'static str, v: [GLint; 4]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_4i)(loc, v[0], v[1], v[2], v[3]) };
         }
     }
-    pub(crate) fn u1iv(&self, prog: GLuint, name: &'static str, v: &[GLint]) {
+    pub fn u1iv(&self, prog: GLuint, name: &'static str, v: &[GLint]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
             unsafe { (self.uniform_1iv)(loc, v.len() as GLsizei, v.as_ptr()) };
         }
     }
-    pub(crate) fn u1f(&self, prog: GLuint, name: &'static str, v: f32) {
+    pub fn u1f(&self, prog: GLuint, name: &'static str, v: f32) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_1f)(loc, v) };
         }
     }
-    pub(crate) fn u2f(&self, prog: GLuint, name: &'static str, v: [f32; 2]) {
+    pub fn u2f(&self, prog: GLuint, name: &'static str, v: [f32; 2]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_2f)(loc, v[0], v[1]) };
         }
     }
-    pub(crate) fn u3f(&self, prog: GLuint, name: &'static str, v: [f32; 3]) {
+    pub fn u3f(&self, prog: GLuint, name: &'static str, v: [f32; 3]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_3f)(loc, v[0], v[1], v[2]) };
         }
     }
-    pub(crate) fn u4f(&self, prog: GLuint, name: &'static str, v: [f32; 4]) {
+    pub fn u4f(&self, prog: GLuint, name: &'static str, v: [f32; 4]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_4f)(loc, v[0], v[1], v[2], v[3]) };
         }
     }
-    pub(crate) fn u1fv(&self, prog: GLuint, name: &'static str, v: &[f32]) {
+    pub fn u1fv(&self, prog: GLuint, name: &'static str, v: &[f32]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
             unsafe { (self.uniform_1fv)(loc, v.len() as GLsizei, v.as_ptr()) };
         }
     }
-    pub(crate) fn u3fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 3]]) {
+    pub fn u3fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 3]]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
             unsafe { (self.uniform_3fv)(loc, v.len() as GLsizei, v.as_ptr().cast()) };
         }
     }
-    pub(crate) fn u4fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 4]]) {
+    pub fn u4fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 4]]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
             unsafe { (self.uniform_4fv)(loc, v.len() as GLsizei, v.as_ptr().cast()) };
         }
     }
-    pub(crate) fn umat4(&self, prog: GLuint, name: &'static str, m: &[f32; 16]) {
+    pub fn umat4(&self, prog: GLuint, name: &'static str, m: &[f32; 16]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_matrix_4fv)(loc, 1, GL_FALSE, m.as_ptr()) };
         }
     }
-    pub(crate) fn set_custom_uniform(&self, prog: GLuint, name: &str, vals: &[f32]) {
+    pub fn set_custom_uniform(&self, prog: GLuint, name: &str, vals: &[f32]) {
         let loc = {
             let cache = self.dyn_uniform_cache.borrow();
             cache
@@ -719,23 +719,23 @@ impl Gl {
         }
     }
 
-    pub(crate) fn gen_texture(&self) -> GLuint {
+    pub fn gen_texture(&self) -> GLuint {
         let mut id = 0;
         unsafe { (self.gen_textures)(1, &mut id) };
         id
     }
-    pub(crate) fn delete_texture(&self, id: GLuint) {
+    pub fn delete_texture(&self, id: GLuint) {
         if id != 0 {
             unsafe { (self.delete_textures)(1, &id) };
         }
     }
-    pub(crate) fn active_texture(&self, unit: u32) {
+    pub fn active_texture(&self, unit: u32) {
         unsafe { (self.active_texture)(GL_TEXTURE0 + unit) };
     }
-    pub(crate) fn bind_texture(&self, target: GLenum, id: GLuint) {
+    pub fn bind_texture(&self, target: GLenum, id: GLuint) {
         unsafe { (self.bind_texture)(target, id) };
     }
-    pub(crate) fn tex_image_2d(
+    pub fn tex_image_2d(
         &self,
         target: GLenum,
         level: i32,
@@ -760,7 +760,7 @@ impl Gl {
             )
         };
     }
-    pub(crate) fn tex_sub_image_2d(
+    pub fn tex_sub_image_2d(
         &self,
         target: GLenum,
         level: i32,
@@ -786,7 +786,7 @@ impl Gl {
             )
         };
     }
-    pub(crate) fn tex_image_3d(
+    pub fn tex_image_3d(
         &self,
         target: GLenum,
         level: i32,
@@ -813,33 +813,36 @@ impl Gl {
             )
         };
     }
-    pub(crate) fn tex_param_i(&self, target: GLenum, pname: GLenum, param: GLenum) {
+    pub fn tex_param_i(&self, target: GLenum, pname: GLenum, param: GLenum) {
         unsafe { (self.tex_parameter_i)(target, pname, param as GLint) };
     }
-    pub(crate) fn generate_mipmap(&self, target: GLenum) {
+    pub fn tex_param_f(&self, target: GLenum, pname: GLenum, param: GLfloat) {
+        unsafe { (self.tex_parameter_f)(target, pname, param) };
+    }
+    pub fn generate_mipmap(&self, target: GLenum) {
         unsafe { (self.generate_mipmap)(target) };
     }
 
-    pub(crate) fn gen_framebuffer(&self) -> GLuint {
+    pub fn gen_framebuffer(&self) -> GLuint {
         let mut id = 0;
         unsafe { (self.gen_framebuffers)(1, &mut id) };
         id
     }
-    pub(crate) fn delete_framebuffer(&self, id: GLuint) {
+    pub fn delete_framebuffer(&self, id: GLuint) {
         if id != 0 {
             unsafe { (self.delete_framebuffers)(1, &id) };
         }
     }
-    pub(crate) fn bind_framebuffer(&self, id: GLuint) {
+    pub fn bind_framebuffer(&self, id: GLuint) {
         unsafe { (self.bind_framebuffer)(GL_FRAMEBUFFER, id) };
     }
-    pub(crate) fn fbo_tex_2d(&self, att: GLenum, tex: GLuint) {
+    pub fn fbo_tex_2d(&self, att: GLenum, tex: GLuint) {
         unsafe { (self.framebuffer_texture_2d)(GL_FRAMEBUFFER, att, GL_TEXTURE_2D, tex, 0) };
     }
-    pub(crate) fn fbo_tex_layer(&self, att: GLenum, tex: GLuint, layer: i32) {
+    pub fn fbo_tex_layer(&self, att: GLenum, tex: GLuint, layer: i32) {
         unsafe { (self.framebuffer_texture_layer)(GL_FRAMEBUFFER, att, tex, 0, layer) };
     }
-    pub(crate) fn check_framebuffer(&self) -> Result<(), String> {
+    pub fn check_framebuffer(&self) -> Result<(), String> {
         let status = unsafe { (self.check_framebuffer_status)(GL_FRAMEBUFFER) };
         if status == GL_FRAMEBUFFER_COMPLETE {
             Ok(())
@@ -847,10 +850,10 @@ impl Gl {
             Err(format!("incomplete OpenGL framebuffer: 0x{status:04x}"))
         }
     }
-    pub(crate) fn read_buffer(&self, att: GLenum) {
+    pub fn read_buffer(&self, att: GLenum) {
         unsafe { (self.read_buffer)(att) };
     }
-    pub(crate) fn read_pixels_offset(
+    pub fn read_pixels_offset(
         &self,
         w: usize,
         h: usize,
@@ -870,7 +873,7 @@ impl Gl {
             )
         };
     }
-    pub(crate) fn read_pixels_slice(
+    pub fn read_pixels_slice(
         &self,
         w: usize,
         h: usize,

@@ -778,6 +778,7 @@ mod tests {
                 verts: vec![V(0., 0., 0.); 5000],
                 normals: vec![],
                 colors: vec![],
+                shell_mask: vec![],
                 triangles: vec![[0, 1, 2]; 8000],
                 weights: vec![],
                 binds: vec![],

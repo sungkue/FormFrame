@@ -77,7 +77,35 @@
   "compress_tol_deg": 0.2
 }
 ```
-- **편집 적용 순서**: `source_clip`/`keyposes` → `layer` → `deltas` → `hand_poses` → `breathing`/`idle_sway`/`look_at` → `mirror` → `loop_blend_frames` → `bake_physics` → `morph_keys` → `compress_tol_deg`.
+- **편집 적용 순서**: `source_clip`/`keyposes` → `layer` → `deltas` → `hand_poses` → `breathing`/`idle_sway`/`look_at` → `smooth_spans` → `mirror` → `ik_targets` → `loop_blend_frames` → `reach_ik` → `bake_physics` → `morph_keys` → `compress_tol_deg`.
+
+### 레시피 4b — `clip-edit.reach_ik` 손 도달 IK · 소품 고정 · 그립 포즈 (+ 즉시 Gate)
+```json
+{
+  "op": "clip-edit", "model": "hero.glb", "source_clip": "Idle", "clip": "PickCup", "output": "pick_cup.glb", "fps": 30,
+  "reach_ik": [
+    { "id": "reach", "arm": "right_arm", "prop": "Cup", "prop_anchor": [0, 0.04, 0], "hand_offset": [0, 0.08, 0.02],
+      "reach_start": 10, "blend_in_frames": 10, "hold_frames": 20, "blend_out_frames": 8,
+      "ik_weight": 1, "elbow_swivel_deg": 5, "finger_overrides": [{ "bone": "RightHandIndex1", "rotation": [0, 0, 0, 1] }],
+      "clavicle_assist": true, "grip_pose": { "preset": "cylinder_grip", "curl_strength": 0.8 } },
+    { "id": "carry", "arm": "right_arm", "mode": "prop_to_hand", "prop": "Cup", "prop_anchor": [0, 0.04, 0], "hand_offset": [0, 0.08, 0.02],
+      "grab_frame": 20, "release_frame": 40, "attach_blend_frames": 2, "after_release": "hold" }
+  ],
+  "verify_with_gate": true, "bake_to_clip": true, "auto_apply_safe": true
+}
+```
+- 해석적 Two-Bone IK(회전만 변경 → 뼈 길이 불변). `arm`은 휴머노이드 자동 매핑, 또는 `bones: [clavicle?, upper, fore, hand]`.
+- 목표: `target_pos` | `prop`+`prop_anchor` | `prop_socket` 중 하나. `hand_offset`(손 로컬 그립점)이 목표에 정확히 닿도록 손목을 역산하고, `target_rotation`(월드) 또는 `rel_rotation`(소품 기준)을 손 회전에 반영한다.
+- 팔꿈치: `pole_target` 미지정 시 몸통(골반→목, 좌우 상완) 기준 아래·바깥·약간 뒤로 자동. 팔 길이 `soft_reach`(0.98) 이상에서 지수 감쇠, `clavicle_assist`는 90% 이상에서 쇄골을 최대 `max_clavicle_deg`(≤15°) 보조 회전. 닿지 않으면 클램프 후 `reach_report[].unreachable_deficit_cm` 경고.
+- `palm_clearance_cm`(권장 1.2~1.8): 소품 표면(가장 가까운 삼각형 또는 `surface_normal`) 바깥 법선 방향으로 목표를 띄워 BVH 관통을 막는다.
+- `prop_to_hand`: `grab_frame..release_frame` 매 프레임 소품 노드 로컬 트랜스폼을 손 기준으로 다시 계산(`rel_rotation` 미지정 시 grab 시점 상대 회전 고정), grab 이전 `attach_blend_frames` 동안 블렌드, 이후 `after_release: hold|return`.
+- `verify_with_gate: true` → 출력 GLB에 `score` gate(뼈 길이·메쉬 관통·자동 `grip_checks`)를 돌려 `result.gate`(≤1800 bytes) 반환. `compress_tol_deg`와 함께 쓰면 접촉 정확도 경고.
+- **타이밍 두 형식(혼용 금지)**: 절대 프레임 `reach_start`/`contact_start`/`contact_end`/`release_end` 또는 길이 `reach_start`(기본 0) + `blend_in_frames` → `hold_frames` → `blend_out_frames`(프레임 간격 수). 예: 51프레임에서 `5 + 10 / 25 / 8` → 5·15·40·48. 블렌드는 Cubic Smoothstep + 본별 쿼터니언 slerp.
+- **`ik_weight`**(0..1, 기본 1): 홀드 구간에서 원본 포즈와 IK 포즈를 본별 로컬 slerp로 섞는다(0.5 = 정확한 중간). 1 미만이면 의도적으로 목표에서 떨어지므로 자동 `grip_checks`를 생략하고 경고를 남긴다.
+- **`elbow_swivel_deg`**: 어깨→손목 목표 축 기준으로 팔꿈치 평면을 회전(오른손 법칙). `pole_target`/자동 폴 위에 더해지며 그립점은 그대로다.
+- **`finger_overrides`** `[{bone, rotation:[x,y,z,w]}]`: 손 하위 본의 절대 로컬 회전. 같은 본의 `grip_pose` 프리셋 값을 항상 대체한다(`grip_pose` 없이도 동작).
+- **`bake_to_clip: true`**: 출력 GLB(표준 키프레임) 외에 `<output 이름>.reach_keys.json`에 reach가 쓴 모든 노드(체인·손가락·운반 소품)의 프레임별 로컬 TRS와 엔트리별 가중치를 남긴다(`result.baked_keys`). 1프레임 단위 후수정은 이 값을 보고 `deltas`로 한다.
+- **`auto_apply_safe`**(기본 `false`, `verify_with_gate` 필요): 관통이 남으면 기본값은 `result.suggested_patches`(`palm_clearance_cm_delta`)만 돌려주고 씬을 고치지 않는다. `true`면 최대 3단계로 `palm_clearance_cm`(+0.2~1.5 cm)와 `elbow_swivel_deg`(±5°)를 조정해 매번 Gate로 재검증하고 `result.auto_corrections`에 기록한다(임시 파일 → 최종 출력 게시, 기존 파일 덮어쓰기 없음).
 
 ### 레시피 9 & 10 — 실루엣 피팅 (`calibrate-camera` → `silhouette-fit`)
 - **기존 클립 보정**: `calibrate-camera` (`@cal.cameras`) → `silhouette-fit(source_clip, views2d, keypoint_weight: 0.15, root_first: true, pyramid: [96, 256, 512], part_weights, fit_ik, warm_start, robust_panels, fit_tail, keep_static_bones: true)`.

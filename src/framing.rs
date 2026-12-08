@@ -709,6 +709,72 @@ pub fn analyze_shot(
         "ok"
     };
 
+    if crate::gate::is_gate(j) {
+        let mut issues = Vec::new();
+        let view_pos = |frame: usize| -> Option<[f64; 3]> {
+            views
+                .iter()
+                .find(|v| v.frame == frame)
+                .map(|v| v.view.target.a())
+        };
+        let eye_pos = |frame: usize| -> Option<[f64; 3]> {
+            views
+                .iter()
+                .find(|v| v.frame == frame)
+                .map(|v| v.view.eye.a())
+        };
+        for s in &oob_spans {
+            issues.push(crate::gate::GateIssue::target(
+                "out_of_frame_pct",
+                &s.bone,
+                20.0 + s.max_overshoot * 100.0,
+                s.max_overshoot * 100.0,
+                s.start,
+                (s.start..=s.end).collect(),
+                view_pos(s.start),
+            ));
+        }
+        for s in &pen_spans {
+            issues.push(crate::gate::GateIssue::target(
+                "camera_penetration_cm",
+                &s.target,
+                100.0 - s.min_clearance * 100.0,
+                s.min_clearance * 100.0,
+                s.start,
+                (s.start..=s.end).collect(),
+                eye_pos(s.start),
+            ));
+        }
+        for &(pf, cf, _, _, a, b) in &loa_violations {
+            let y = views
+                .iter()
+                .find(|v| v.frame == cf)
+                .map_or(0.9, |v| v.view.target.1);
+            issues.push(crate::gate::GateIssue::target(
+                "line_of_action_180",
+                format!("cut_{pf}_{cf}"),
+                90.0,
+                180.0,
+                cf,
+                vec![cf],
+                Some([(a[0] + b[0]) * 0.5, y, (a[1] + b[1]) * 0.5]),
+            ));
+        }
+        let g_status = match status {
+            "fail" => "FAIL",
+            "warn" => "WARN",
+            _ => "PASS",
+        };
+        let start_f = views.first().map_or(0, |s| s.frame);
+        let end_f = views.last().map_or(start_f, |s| s.frame);
+        return Ok(crate::gate::build_gate_report(
+            g_status,
+            [start_f, end_f],
+            issues,
+            crate::gate::max_issues(j),
+        ));
+    }
+
     let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     Ok(obj([
         ("status", st(status)),
@@ -898,6 +964,11 @@ pub(crate) fn compute_views_for_spec(
 }
 
 pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
+    if let Some(reg) = crate::ext::current() {
+        for hook in reg.physics_hooks() {
+            hook.validate_framing(j)?;
+        }
+    }
     let (w, h) = crate::shot::dimensions(j)?;
     let fps = crate::tracks::rate(&j["fps"], 30.)?;
     let mut actors = Vec::new();

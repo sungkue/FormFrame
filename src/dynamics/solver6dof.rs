@@ -1,0 +1,1385 @@
+use crate::{
+    R,
+    dynamics::arc::analyze_trajectory,
+    fail,
+    json::*,
+    math::{M, Q, Tr, V},
+    physics::DT,
+};
+use std::{collections::BTreeSet, f64::consts::TAU};
+
+#[derive(Clone, Debug)]
+pub struct Trajectory6Dof {
+    pub duration_s: f64,
+    pub samples: Vec<(f64, Tr)>,
+    pub bounds_min: V,
+    pub bounds_max: V,
+    pub report: J,
+}
+
+impl Trajectory6Dof {
+    pub fn sample(&self, t: f64) -> Tr {
+        if self.samples.is_empty() {
+            return Tr::default();
+        }
+        let tc = t.clamp(0.0, self.duration_s.max(0.0));
+        let i = self.samples.partition_point(|(st, _)| *st <= tc);
+        if i == 0 {
+            return self.samples[0].1;
+        }
+        if i >= self.samples.len() {
+            return self.samples[self.samples.len() - 1].1;
+        }
+        let (t0, a) = self.samples[i - 1];
+        let (t1, b) = self.samples[i];
+        let span = (t1 - t0).max(1e-12);
+        let u = ((tc - t0) / span).clamp(0.0, 1.0);
+        Tr {
+            t: a.t.lerp(b.t, u),
+            q: a.q.slerp(b.q, u),
+            s: a.s.lerp(b.s, u),
+        }
+    }
+
+    pub fn sample_frames(&self, fps: f64, frames: usize) -> Vec<Tr> {
+        let mut out = Vec::with_capacity(frames);
+        let mut prev_q: Option<Q> = None;
+        let denom = fps.max(1.0);
+        for f in 0..frames {
+            let mut tr = self.sample(f as f64 / denom);
+            if let Some(pq) = prev_q
+                && tr.q.dot(pq) < 0.0
+            {
+                tr.q = Q(-tr.q.0, -tr.q.1);
+            }
+            prev_q = Some(tr.q);
+            out.push(tr);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct State6 {
+    pos: V,
+    vel: V,
+    q: Q,
+    omega: V,
+    mass: f64,
+}
+
+impl State6 {
+    fn step_combine(a: Self, k: Deriv6, h: f64) -> Self {
+        Self {
+            pos: a.pos + k.dpos * h,
+            vel: a.vel + k.dvel * h,
+            q: Q(a.q.0 + k.dq.0 * h, a.q.1 + k.dq.1 * h).unit(),
+            omega: a.omega + k.domega * h,
+            mass: (a.mass + k.dmass * h).max(1e-3),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Deriv6 {
+    dpos: V,
+    dvel: V,
+    dq: Q,
+    domega: V,
+    dmass: f64,
+}
+
+#[derive(Clone, Debug)]
+struct GravityBody {
+    pos: V,
+    mu: f64,
+    radius: f64,
+    atmo_height: f64,
+    rho0: f64,
+    scale_height: f64,
+}
+
+#[derive(Clone, Debug)]
+struct AeroParams {
+    enabled: bool,
+    wing_area: f64,
+    cl0: f64,
+    cl_alpha: f64,
+    cd0: f64,
+    k_ind: f64,
+    cy_beta: f64,
+    stall_rad: f64,
+    cm_alpha: f64,
+    cn_beta: f64,
+    damp_rate: V,
+    rho0: f64,
+    scale_height: f64,
+    wind: V,
+}
+
+#[derive(Clone, Debug)]
+struct GroundParams {
+    y: Option<f64>,
+    gear_height: f64,
+    k_gear: f64,
+    c_gear: f64,
+    mu_roll: f64,
+    mu_brake: f64,
+    mu_lat: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttitudeMode {
+    Free,
+    Prograde,
+    Retrograde,
+    VelocityAlpha,
+    Horizon,
+    TargetDir,
+}
+
+#[derive(Clone, Debug)]
+struct CommandKey {
+    t: f64,
+    throttle: f64,
+    brake: f64,
+    force_local: V,
+    force_world: V,
+    torque_local: V,
+    attitude_mode: AttitudeMode,
+    pitch_deg: f64,
+    bank_deg: f64,
+    yaw_deg: f64,
+    alpha_deg: f64,
+    target_dir: V,
+    on_ground_align: bool,
+}
+
+struct BodyAxes {
+    right: V,
+    up: V,
+    fwd: V,
+    base_rot_t: M,
+}
+
+impl BodyAxes {
+    fn from_forward_name(name: &str) -> R<Self> {
+        let fwd = match name {
+            "-z" => V(0.0, 0.0, -1.0),
+            "+z" | "z" => V(0.0, 0.0, 1.0),
+            "+x" | "x" => V(1.0, 0.0, 0.0),
+            "-x" => V(-1.0, 0.0, 0.0),
+            "+y" | "y" => V(0.0, 1.0, 0.0),
+            "-y" => V(0.0, -1.0, 0.0),
+            _ => return fail("forward_axis must be one of -z, +z, +x, -x, +y, -y"),
+        };
+        let hint = if fwd.1.abs() < 0.9 {
+            V::Y
+        } else {
+            V(0.0, 0.0, 1.0)
+        };
+        let right = fwd.cross(hint).unit();
+        let up = right.cross(fwd).unit();
+        let back = -fwd;
+        // Columns of R_body are [right, up, back]; its transpose maps world->body canonical basis.
+        let base_rot_t = M(
+            [
+                V(right.0, up.0, back.0),
+                V(right.1, up.1, back.1),
+                V(right.2, up.2, back.2),
+            ],
+            V::default(),
+        );
+        Ok(Self {
+            right,
+            up,
+            fwd,
+            base_rot_t,
+        })
+    }
+
+    fn quat_from_world_dir(&self, fwd_world: V, up_hint: V, bank_rad: f64) -> Q {
+        let f = fwd_world.unit();
+        let raw_cross = f.cross(up_hint);
+        let r0 = if raw_cross.len() > 1e-6 {
+            raw_cross.unit()
+        } else {
+            f.perp()
+        };
+        let u0 = r0.cross(f).unit();
+        let (sb, cb) = bank_rad.sin_cos();
+        let rw = r0 * cb - u0 * sb;
+        let uw = r0 * sb + u0 * cb;
+        let bw = -f;
+        let m_world = M([rw, uw, bw], V::default());
+        m_world.mul(self.base_rot_t).decomp().q.unit()
+    }
+}
+
+struct SolverConfig {
+    duration_s: f64,
+    mass: f64,
+    dry_mass: f64,
+    burn_rate: f64,
+    inertia: V,
+    max_thrust_n: f64,
+    kp_att: V,
+    kd_att: V,
+    max_torque: V,
+    uniform_gravity: V,
+    bodies: Vec<GravityBody>,
+    aero: AeroParams,
+    ground: GroundParams,
+    axes: BodyAxes,
+    commands: Vec<CommandKey>,
+    initial: State6,
+}
+
+fn opt_flag(j: &J, k: &str, default: bool) -> R<bool> {
+    if j[k] == J::Null {
+        Ok(default)
+    } else {
+        j[k].flag()
+    }
+}
+
+fn opt_v3(j: &J, k: &str, default: V) -> R<V> {
+    if j[k] == J::Null {
+        Ok(default)
+    } else {
+        Ok(V::from(j[k].numbers::<3>()?))
+    }
+}
+
+fn parse_attitude_mode(j: &J, default: AttitudeMode) -> R<AttitudeMode> {
+    if j == &J::Null {
+        return Ok(default);
+    }
+    match j.s()? {
+        "free" => Ok(AttitudeMode::Free),
+        "prograde" => Ok(AttitudeMode::Prograde),
+        "retrograde" => Ok(AttitudeMode::Retrograde),
+        "velocity_alpha" => Ok(AttitudeMode::VelocityAlpha),
+        "horizon" => Ok(AttitudeMode::Horizon),
+        "target_dir" => Ok(AttitudeMode::TargetDir),
+        other => fail(&format!("unknown 6dof attitude_mode '{other}'")),
+    }
+}
+
+fn euler_xyz_rad(deg: V) -> Q {
+    let rx = deg.0.to_radians() * 0.5;
+    let ry = deg.1.to_radians() * 0.5;
+    let rz = deg.2.to_radians() * 0.5;
+    let qx = Q(V(rx.sin(), 0.0, 0.0), rx.cos());
+    let qy = Q(V(0.0, ry.sin(), 0.0), ry.cos());
+    let qz = Q(V(0.0, 0.0, rz.sin()), rz.cos());
+    (qz * qy * qx).unit()
+}
+
+fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
+    let kind = j["kind"].s().unwrap_or("free_6dof");
+    let duration_s = j["duration_s"].opt_f(fallback_duration_s)?;
+    if !duration_s.is_finite() || duration_s <= 0.0 || duration_s > 600.0 {
+        return fail("6dof duration_s must be in (0, 600]");
+    }
+    let axes = BodyAxes::from_forward_name(j["forward_axis"].s().unwrap_or("-z"))?;
+
+    let mass = j["mass"].opt_f(10_000.0)?;
+    if !mass.is_finite() || mass <= 0.0 {
+        return fail("6dof mass must be positive");
+    }
+    let dry_mass = j["dry_mass"].opt_f(mass * 0.65)?;
+    let burn_rate = j["burn_rate"].opt_f(0.0)?;
+    if dry_mass <= 0.0 || dry_mass > mass || burn_rate < 0.0 {
+        return fail("invalid 6dof dry_mass or burn_rate");
+    }
+    let inertia = opt_v3(
+        j,
+        "inertia",
+        V(mass * 18.0, mass * 42.0, mass * 32.0),
+    )?;
+    if inertia.0 <= 0.0 || inertia.1 <= 0.0 || inertia.2 <= 0.0 {
+        return fail("6dof inertia components must be positive");
+    }
+
+    let twr = j["twr"].opt_f(1.35)?;
+    let max_thrust_n = j["max_thrust_n"].opt_f(mass * 9.80665 * twr)?;
+    let kp_att = opt_v3(
+        j,
+        "kp_att",
+        V(inertia.0 * 14.0, inertia.1 * 12.0, inertia.2 * 14.0),
+    )?;
+    let kd_att = opt_v3(
+        j,
+        "kd_att",
+        V(inertia.0 * 7.0, inertia.1 * 6.5, inertia.2 * 7.0),
+    )?;
+    let max_torque = opt_v3(
+        j,
+        "max_torque",
+        V(inertia.0 * 18.0, inertia.1 * 18.0, inertia.2 * 18.0),
+    )?;
+
+    let mut uniform_gravity = if j["gravity"] != J::Null {
+        V::from(j["gravity"].numbers::<3>()?)
+    } else if matches!(kind, "runway_takeoff" | "glideslope_landing") {
+        V(0.0, -9.80665, 0.0)
+    } else {
+        V::default()
+    };
+
+    let mut bodies = Vec::new();
+    for b in j["gravity_bodies"].list()? {
+        let pos = opt_v3(b, "pos", V::default())?;
+        let radius = b["radius"].opt_f(10.0)?;
+        let mu = b["mu"].opt_f(0.0)?;
+        if mu < 0.0 || radius <= 0.0 {
+            return fail("gravity_body requires radius > 0 and mu >= 0");
+        }
+        bodies.push(GravityBody {
+            pos,
+            mu,
+            radius,
+            atmo_height: b["atmo_height"].opt_f(0.0)?,
+            rho0: b["rho0"].opt_f(0.0)?,
+            scale_height: b["scale_height"].opt_f(500.0)?.max(1.0),
+        });
+    }
+
+    let aero_j = &j["aero"];
+    let aero_default_on = matches!(
+        kind,
+        "runway_takeoff" | "glideslope_landing" | "reentry"
+    );
+    let aero_enabled = if *aero_j == J::Null {
+        aero_default_on
+    } else {
+        opt_flag(aero_j, "enabled", true)?
+    };
+    let aero = AeroParams {
+        enabled: aero_enabled,
+        wing_area: aero_j["wing_area"].opt_f(68.0)?,
+        cl0: aero_j["cl0"].opt_f(0.18)?,
+        cl_alpha: aero_j["cl_alpha"].opt_f(4.6)?,
+        cd0: aero_j["cd0"].opt_f(if kind == "reentry" { 0.42 } else { 0.032 })?,
+        k_ind: aero_j["k_ind"].opt_f(0.055)?,
+        cy_beta: aero_j["cy_beta"].opt_f(1.2)?,
+        stall_rad: aero_j["stall_deg"].opt_f(42.0)?.to_radians(),
+        cm_alpha: aero_j["cm_alpha"].opt_f(0.0)?,
+        cn_beta: aero_j["cn_beta"].opt_f(0.0)?,
+        damp_rate: opt_v3(
+            aero_j,
+            "damp_rate",
+            V(inertia.0 * 0.6, inertia.1 * 0.6, inertia.2 * 0.6),
+        )?,
+        rho0: aero_j["rho0"].opt_f(1.225)?,
+        scale_height: aero_j["scale_height"].opt_f(8500.0)?.max(1.0),
+        wind: opt_v3(aero_j, "wind", V::default())?,
+    };
+
+    let ground_y = if j["ground_y"] != J::Null {
+        Some(j["ground_y"].f()?)
+    } else if matches!(kind, "runway_takeoff" | "glideslope_landing") {
+        Some(0.0)
+    } else {
+        None
+    };
+    let omega_gear = 16.0;
+    let ground = GroundParams {
+        y: ground_y,
+        gear_height: j["gear_height"].opt_f(0.0)?,
+        k_gear: j["k_gear"].opt_f(mass * omega_gear * omega_gear)?,
+        c_gear: j["c_gear"].opt_f(2.0 * 0.90 * mass * omega_gear)?,
+        mu_roll: j["mu_roll"].opt_f(0.025)?,
+        mu_brake: j["mu_brake"].opt_f(0.95)?,
+        mu_lat: j["mu_lat"].opt_f(1.8)?,
+    };
+
+    let mut initial = State6 {
+        pos: opt_v3(j, "pos", V::default())?,
+        vel: opt_v3(j, "vel", V::default())?,
+        q: euler_xyz_rad(opt_v3(j, "rot_deg", V::default())?),
+        omega: opt_v3(j, "omega_deg_s", V::default())? * (std::f64::consts::PI / 180.0),
+        mass,
+    };
+
+    let mut commands = Vec::new();
+    for ck in j["commands"].list()? {
+        commands.push(CommandKey {
+            t: ck["t"].f()?,
+            throttle: ck["throttle"].opt_f(0.0)?.clamp(-1.0, 2.0),
+            brake: ck["brake"].opt_f(0.0)?.clamp(0.0, 1.0),
+            force_local: opt_v3(ck, "force_local", V::default())?,
+            force_world: opt_v3(ck, "force_world", V::default())?,
+            torque_local: opt_v3(ck, "torque_local", V::default())?,
+            attitude_mode: parse_attitude_mode(&ck["attitude_mode"], AttitudeMode::Free)?,
+            pitch_deg: ck["pitch_deg"].opt_f(0.0)?,
+            bank_deg: ck["bank_deg"].opt_f(0.0)?,
+            yaw_deg: ck["yaw_deg"].opt_f(0.0)?,
+            alpha_deg: ck["alpha_deg"].opt_f(0.0)?,
+            target_dir: opt_v3(ck, "target_dir", V(0.0, 0.0, -1.0))?,
+            on_ground_align: opt_flag(ck, "on_ground_align", false)?,
+        });
+    }
+    if commands.windows(2).any(|w| w[0].t > w[1].t) {
+        return fail("6dof commands t must be non-decreasing");
+    }
+
+    match kind {
+        "free_6dof" => {}
+        "orbital" => {
+            uniform_gravity = if j["gravity"] != J::Null {
+                V::from(j["gravity"].numbers::<3>()?)
+            } else {
+                V::default()
+            };
+            let body_pos = opt_v3(j, "body_pos", V::default())?;
+            let radius = j["body_radius"].opt_f(36.0)?;
+            let orbit_r = j["orbit_radius"].opt_f(47.0)?;
+            let ecc = j["eccentricity"].opt_f(0.0)?.clamp(0.0, 0.95);
+            let inc = j["inclination_deg"].opt_f(0.0)?.to_radians();
+            let start_ang = j["start_angle_deg"].opt_f(0.0)?.to_radians();
+            let retro = opt_flag(j, "retrograde", false)?;
+            let mu = if let Some(b0) = bodies.first() {
+                b0.mu
+            } else if j["mu"] != J::Null {
+                j["mu"].f()?
+            } else if j["orbit_period_s"] != J::Null {
+                let period = j["orbit_period_s"].f()?.max(0.1);
+                let a = orbit_r / (1.0 - ecc).max(0.05);
+                (TAU / period).powi(2) * a.powi(3)
+            } else {
+                let period = duration_s.max(0.1);
+                let a = orbit_r / (1.0 - ecc).max(0.05);
+                (TAU / period).powi(2) * a.powi(3)
+            };
+            if bodies.is_empty() {
+                bodies.push(GravityBody {
+                    pos: body_pos,
+                    mu,
+                    radius,
+                    atmo_height: 0.0,
+                    rho0: 0.0,
+                    scale_height: 500.0,
+                });
+            }
+            if j["pos"] == J::Null && j["vel"] == J::Null {
+                let r_rel = V(
+                    orbit_r * start_ang.cos(),
+                    orbit_r * start_ang.sin() * inc.sin(),
+                    orbit_r * start_ang.sin() * inc.cos(),
+                );
+                let tangent = V(
+                    -start_ang.sin(),
+                    start_ang.cos() * inc.sin(),
+                    start_ang.cos() * inc.cos(),
+                )
+                .unit()
+                    * if retro { -1.0 } else { 1.0 };
+                let speed = (mu * (1.0 + ecc) / orbit_r.max(1e-3)).sqrt();
+                initial.pos = bodies[0].pos + r_rel;
+                initial.vel = tangent * speed;
+            }
+            let att_mode =
+                parse_attitude_mode(&j["attitude_mode"], AttitudeMode::Prograde)?;
+            let bank_deg = j["bank_deg"].opt_f(0.0)?;
+            let alpha_deg = j["alpha_deg"].opt_f(0.0)?;
+            if j["rot_deg"] == J::Null {
+                initial.q = axes.quat_from_world_dir(
+                    initial.vel,
+                    (initial.pos - bodies[0].pos).unit(),
+                    bank_deg.to_radians(),
+                );
+            }
+            if commands.is_empty() {
+                commands.push(CommandKey {
+                    t: 0.0,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: att_mode,
+                    pitch_deg: 0.0,
+                    bank_deg,
+                    yaw_deg: 0.0,
+                    alpha_deg,
+                    target_dir: V(0.0, 0.0, -1.0),
+                    on_ground_align: false,
+                });
+            }
+        }
+        "runway_takeoff" => {
+            let gy = ground.y.unwrap_or(0.0);
+            let yaw_deg = j["yaw_deg"].opt_f(0.0)?;
+            let yr = yaw_deg.to_radians();
+            // Horizontal forward unit direction derived from forward_axis yawed about +Y.
+            let fwd0 = axes.quat_from_world_dir(
+                V(-yr.sin(), 0.0, -yr.cos()),
+                V::Y,
+                0.0,
+            );
+            let fwd_dir = fwd0.rot(axes.fwd);
+            if j["pos"] == J::Null {
+                initial.pos = V(0.0, gy + ground.gear_height, 0.0);
+            }
+            if j["rot_deg"] == J::Null {
+                initial.q = axes.quat_from_world_dir(fwd_dir, V::Y, 0.0);
+            }
+            let vr = j["vr_m_s"].opt_f(38.0)?;
+            let climb_alpha = j["climb_alpha_deg"].opt_f(14.0)?;
+            let bank_deg = j["bank_deg"].opt_f(0.0)?;
+            // Spool up over 0..1.5s, accelerate to V_R = max(0.35 * duration), rotate & climb!
+            let t_spool = (duration_s * 0.14).min(1.6);
+            let accel_est = (max_thrust_n / mass - ground.mu_roll * 9.80665).max(3.0);
+            let t_rot = (vr / accel_est + t_spool * 0.5).clamp(t_spool + 0.5, duration_s * 0.65);
+            if commands.is_empty() {
+                commands = vec![
+                    CommandKey {
+                        t: 0.0,
+                        throttle: 0.25,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::Horizon,
+                        pitch_deg: 0.0,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: 0.0,
+                        target_dir: fwd_dir,
+                        on_ground_align: true,
+                    },
+                    CommandKey {
+                        t: t_spool,
+                        throttle: 1.0,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::Horizon,
+                        pitch_deg: 0.0,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: 0.0,
+                        target_dir: fwd_dir,
+                        on_ground_align: true,
+                    },
+                    CommandKey {
+                        t: t_rot,
+                        throttle: 1.0,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::Horizon,
+                        pitch_deg: 1.5,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: 0.0,
+                        target_dir: fwd_dir,
+                        on_ground_align: true,
+                    },
+                    CommandKey {
+                        t: (t_rot + 1.4).min(duration_s * 0.85),
+                        throttle: 1.0,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::VelocityAlpha,
+                        pitch_deg: climb_alpha,
+                        bank_deg: bank_deg * 0.4,
+                        yaw_deg,
+                        alpha_deg: climb_alpha,
+                        target_dir: fwd_dir,
+                        on_ground_align: false,
+                    },
+                    CommandKey {
+                        t: duration_s,
+                        throttle: 1.0,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::VelocityAlpha,
+                        pitch_deg: climb_alpha,
+                        bank_deg,
+                        yaw_deg,
+                        alpha_deg: climb_alpha,
+                        target_dir: fwd_dir,
+                        on_ground_align: false,
+                    },
+                ];
+            }
+        }
+        "glideslope_landing" => {
+            let gy = ground.y.unwrap_or(0.0);
+            let yaw_deg = j["yaw_deg"].opt_f(0.0)?;
+            let yr = yaw_deg.to_radians();
+            let fwd_horiz = V(-yr.sin(), 0.0, -yr.cos()).unit();
+            let glide_rad = j["glideslope_deg"].opt_f(6.0)?.to_radians();
+            let speed0 = j["approach_speed_m_s"].opt_f(48.0)?;
+            let flare_h = j["flare_height_m"].opt_f(8.5)?;
+            let td_point = opt_v3(j, "touchdown_pos", V::default())?;
+            let approach_t = duration_s * 0.42;
+            let dist_init = speed0 * approach_t * 0.92;
+            let vel_dir = (fwd_horiz * glide_rad.cos() - V::Y * glide_rad.sin()).unit();
+            if j["pos"] == J::Null {
+                initial.pos = td_point
+                    - fwd_horiz * (dist_init * glide_rad.cos())
+                    + V::Y * (gy + ground.gear_height + dist_init * glide_rad.sin());
+            }
+            if j["vel"] == J::Null {
+                initial.vel = vel_dir * speed0;
+            }
+            let init_alpha = j["approach_alpha_deg"].opt_f(4.5)?;
+            let flare_alpha = j["flare_alpha_deg"].opt_f(11.5)?;
+            if j["rot_deg"] == J::Null {
+                let nose = (vel_dir + V::Y * init_alpha.to_radians()).unit();
+                initial.q = axes.quat_from_world_dir(nose, V::Y, 0.0);
+            }
+            let t_flare = (approach_t - flare_h / (speed0 * glide_rad.sin()).max(2.0))
+                .clamp(0.4, approach_t - 0.3);
+            if commands.is_empty() {
+                commands = vec![
+                    CommandKey {
+                        t: 0.0,
+                        throttle: 0.14,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::VelocityAlpha,
+                        pitch_deg: 0.0,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: init_alpha,
+                        target_dir: fwd_horiz,
+                        on_ground_align: false,
+                    },
+                    CommandKey {
+                        t: t_flare,
+                        throttle: 0.04,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::VelocityAlpha,
+                        pitch_deg: 0.0,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: flare_alpha,
+                        target_dir: fwd_horiz,
+                        on_ground_align: false,
+                    },
+                    CommandKey {
+                        t: approach_t + 0.3,
+                        throttle: -0.25,
+                        brake: 0.75,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::Horizon,
+                        pitch_deg: 3.0,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: 3.0,
+                        target_dir: fwd_horiz,
+                        on_ground_align: true,
+                    },
+                    CommandKey {
+                        t: (approach_t + 1.1).min(duration_s),
+                        throttle: -0.30,
+                        brake: 1.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::Horizon,
+                        pitch_deg: 0.0,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: 0.0,
+                        target_dir: fwd_horiz,
+                        on_ground_align: true,
+                    },
+                    CommandKey {
+                        t: duration_s,
+                        throttle: 0.0,
+                        brake: 1.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::Horizon,
+                        pitch_deg: 0.0,
+                        bank_deg: 0.0,
+                        yaw_deg,
+                        alpha_deg: 0.0,
+                        target_dir: fwd_horiz,
+                        on_ground_align: true,
+                    },
+                ];
+            }
+        }
+        "reentry" => {
+            if j["gravity"] == J::Null && bodies.is_empty() {
+                uniform_gravity = V(0.0, -3.5, 0.0);
+            }
+            let speed0 = j["entry_speed_m_s"].opt_f(280.0)?;
+            let angle_rad = j["entry_angle_deg"].opt_f(14.0)?.to_radians();
+            let yaw_rad = j["yaw_deg"].opt_f(-35.0)?.to_radians();
+            let horiz = V(-yaw_rad.sin(), 0.0, -yaw_rad.cos()).unit();
+            let vel_dir = (horiz * angle_rad.cos() - V::Y * angle_rad.sin()).unit();
+            if j["pos"] == J::Null {
+                initial.pos = V(-horiz.0 * 90.0, 22.0, -horiz.2 * 90.0);
+            }
+            if j["vel"] == J::Null {
+                initial.vel = vel_dir * speed0;
+            }
+            let alpha_deg = j["alpha_deg"].opt_f(32.0)?;
+            let bank_deg = j["bank_deg"].opt_f(16.0)?;
+            if j["rot_deg"] == J::Null {
+                let nose = (vel_dir + V::Y * alpha_deg.to_radians()).unit();
+                initial.q = axes.quat_from_world_dir(nose, V::Y, bank_deg.to_radians());
+            }
+            if commands.is_empty() {
+                commands = vec![
+                    CommandKey {
+                        t: 0.0,
+                        throttle: 0.0,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::VelocityAlpha,
+                        pitch_deg: 0.0,
+                        bank_deg,
+                        yaw_deg: 0.0,
+                        alpha_deg,
+                        target_dir: V(0.0, 0.0, -1.0),
+                        on_ground_align: false,
+                    },
+                    CommandKey {
+                        t: duration_s * 0.65,
+                        throttle: 0.0,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::VelocityAlpha,
+                        pitch_deg: 0.0,
+                        bank_deg: -bank_deg * 0.6,
+                        yaw_deg: 0.0,
+                        alpha_deg: alpha_deg * 0.78,
+                        target_dir: V(0.0, 0.0, -1.0),
+                        on_ground_align: false,
+                    },
+                    CommandKey {
+                        t: duration_s,
+                        throttle: 0.0,
+                        brake: 0.0,
+                        force_local: V::default(),
+                        force_world: V::default(),
+                        torque_local: V::default(),
+                        attitude_mode: AttitudeMode::VelocityAlpha,
+                        pitch_deg: 0.0,
+                        bank_deg: 0.0,
+                        yaw_deg: 0.0,
+                        alpha_deg: alpha_deg * 0.55,
+                        target_dir: V(0.0, 0.0, -1.0),
+                        on_ground_align: false,
+                    },
+                ];
+            }
+        }
+        other => return fail(&format!("unknown 6dof kind '{other}'")),
+    }
+
+    Ok(SolverConfig {
+        duration_s,
+        mass,
+        dry_mass,
+        burn_rate,
+        inertia,
+        max_thrust_n,
+        kp_att,
+        kd_att,
+        max_torque,
+        uniform_gravity,
+        bodies,
+        aero,
+        ground,
+        axes,
+        commands,
+        initial,
+    })
+}
+
+fn eval_command(keys: &[CommandKey], t: f64) -> CommandKey {
+    if keys.is_empty() {
+        return CommandKey {
+            t,
+            throttle: 0.0,
+            brake: 0.0,
+            force_local: V::default(),
+            force_world: V::default(),
+            torque_local: V::default(),
+            attitude_mode: AttitudeMode::Free,
+            pitch_deg: 0.0,
+            bank_deg: 0.0,
+            yaw_deg: 0.0,
+            alpha_deg: 0.0,
+            target_dir: V(0.0, 0.0, -1.0),
+            on_ground_align: false,
+        };
+    }
+    if t <= keys[0].t {
+        return keys[0].clone();
+    }
+    if t >= keys[keys.len() - 1].t {
+        return keys[keys.len() - 1].clone();
+    }
+    let idx = keys.partition_point(|k| k.t <= t).clamp(1, keys.len() - 1);
+    let a = &keys[idx - 1];
+    let b = &keys[idx];
+    let span = (b.t - a.t).max(1e-9);
+    let u = ((t - a.t) / span).clamp(0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    let lerp_f = |x: f64, y: f64| x + (y - x) * s;
+    CommandKey {
+        t,
+        throttle: lerp_f(a.throttle, b.throttle),
+        brake: lerp_f(a.brake, b.brake),
+        force_local: a.force_local.lerp(b.force_local, s),
+        force_world: a.force_world.lerp(b.force_world, s),
+        torque_local: a.torque_local.lerp(b.torque_local, s),
+        attitude_mode: if u < 0.5 { a.attitude_mode } else { b.attitude_mode },
+        pitch_deg: lerp_f(a.pitch_deg, b.pitch_deg),
+        bank_deg: lerp_f(a.bank_deg, b.bank_deg),
+        yaw_deg: lerp_f(a.yaw_deg, b.yaw_deg),
+        alpha_deg: lerp_f(a.alpha_deg, b.alpha_deg),
+        target_dir: a.target_dir.lerp(b.target_dir, s).unit(),
+        on_ground_align: a.on_ground_align && b.on_ground_align || (a.on_ground_align && u < 0.5) || (b.on_ground_align && u >= 0.5),
+    }
+}
+
+fn atmo_density(cfg: &SolverConfig, pos: V) -> f64 {
+    if !cfg.aero.enabled {
+        return 0.0;
+    }
+    let mut rho = if let Some(gy) = cfg.ground.y {
+        let h = (pos.1 - gy).max(0.0);
+        cfg.aero.rho0 * (-h / cfg.aero.scale_height).exp()
+    } else if cfg.bodies.is_empty() {
+        let h = pos.1.max(0.0);
+        cfg.aero.rho0 * (-h / cfg.aero.scale_height).exp()
+    } else {
+        0.0
+    };
+    for body in &cfg.bodies {
+        if body.rho0 > 0.0 && body.atmo_height > 0.0 {
+            let alt = ((pos - body.pos).len() - body.radius).max(0.0);
+            if alt <= body.atmo_height * 4.0 {
+                rho += body.rho0 * (-alt / body.scale_height).exp();
+            }
+        }
+    }
+    rho
+}
+
+fn target_quat(cfg: &SolverConfig, st: &State6, cmd: &CommandKey, on_ground: bool) -> Option<Q> {
+    let up_ref = if let Some(b) = cfg.bodies.first() {
+        let r = st.pos - b.pos;
+        if r.len() > 1e-4 { r.unit() } else { V::Y }
+    } else {
+        V::Y
+    };
+    let bank = cmd.bank_deg.to_radians();
+    match cmd.attitude_mode {
+        AttitudeMode::Free => None,
+        AttitudeMode::Prograde => {
+            if st.vel.len() > 0.25 {
+                Some(cfg.axes.quat_from_world_dir(st.vel, up_ref, bank))
+            } else {
+                None
+            }
+        }
+        AttitudeMode::Retrograde => {
+            if st.vel.len() > 0.25 {
+                Some(cfg.axes.quat_from_world_dir(-st.vel, up_ref, bank))
+            } else {
+                None
+            }
+        }
+        AttitudeMode::VelocityAlpha => {
+            let vdir = if st.vel.len() > 0.5 {
+                st.vel.unit()
+            } else {
+                st.q.rot(cfg.axes.fwd)
+            };
+            let right_h = vdir.cross(up_ref);
+            let up_perp = if right_h.len() > 1e-5 {
+                right_h.unit().cross(vdir).unit()
+            } else {
+                up_ref
+            };
+            let ar = cmd.alpha_deg.to_radians();
+            let nose = (vdir * ar.cos() + up_perp * ar.sin()).unit();
+            Some(cfg.axes.quat_from_world_dir(nose, up_ref, bank))
+        }
+        AttitudeMode::Horizon => {
+            let yr = cmd.yaw_deg.to_radians();
+            let pr = if on_ground && cmd.on_ground_align {
+                cmd.pitch_deg.to_radians().max(0.0)
+            } else {
+                cmd.pitch_deg.to_radians()
+            };
+            let horiz = V(-yr.sin(), 0.0, -yr.cos()).unit();
+            let nose = (horiz * pr.cos() + V::Y * pr.sin()).unit();
+            Some(cfg.axes.quat_from_world_dir(nose, V::Y, bank))
+        }
+        AttitudeMode::TargetDir => {
+            if cmd.target_dir.len() > 1e-6 {
+                Some(cfg.axes.quat_from_world_dir(cmd.target_dir, up_ref, bank))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
+    let cmd = eval_command(&cfg.commands, t);
+    let m = st.mass.max(1e-3);
+
+    // 1. Gravity (uniform + inverse-square N-body)
+    let mut f_world = cfg.uniform_gravity * m;
+    for body in &cfg.bodies {
+        let r = st.pos - body.pos;
+        let dist = r.len().max(body.radius * 0.5);
+        f_world = f_world - r * (body.mu * m / (dist * dist * dist));
+    }
+
+    // 2. Engine thrust + omnidirectional local/world forces (reverser clamped smoothly near zero ground speed)
+    let mut throttle_eff = cmd.throttle;
+    if throttle_eff < 0.0 && cfg.ground.y.is_some() {
+        let f_rot = st.q.rot(cfg.axes.fwd);
+        let fwd_xz = V(f_rot.0, 0.0, f_rot.2);
+        let v_fwd = if fwd_xz.len() > 1e-4 {
+            st.vel.dot(fwd_xz.unit())
+        } else {
+            st.vel.len()
+        };
+        throttle_eff *= (v_fwd / 3.0).clamp(0.0, 1.0);
+    }
+    let thrust_local = cfg.axes.fwd * (throttle_eff * cfg.max_thrust_n) + cmd.force_local;
+    f_world = f_world + st.q.rot(thrust_local) + cmd.force_world;
+
+    // Ground contact check before aero so spoilers can dump wing lift on weight-on-wheels
+    let mut on_ground = false;
+    let mut ground_pen = 0.0;
+    if let Some(gy) = cfg.ground.y {
+        let bottom_y = st.pos.1 - cfg.ground.gear_height;
+        if bottom_y < gy {
+            on_ground = true;
+            ground_pen = gy - bottom_y;
+        }
+    }
+
+    // 3. Aerodynamics (lift, drag, side force, dynamic damping, Sutton-Graves heat flux)
+    let rho = atmo_density(cfg, st.pos);
+    let mut tau_body = cmd.torque_local;
+    let mut heat_flux = 0.0;
+    if rho > 0.0 {
+        let v_rel = st.vel - cfg.aero.wind;
+        let speed = v_rel.len();
+        if speed > 0.1 {
+            let v_dir = v_rel * (1.0 / speed);
+            let vb = st.q.inv().rot(v_rel);
+            let u_fwd = vb.dot(cfg.axes.fwd);
+            let w_up = vb.dot(cfg.axes.up);
+            let v_side = vb.dot(cfg.axes.right);
+            let alpha = (-w_up)
+                .atan2(u_fwd.abs().max(0.25))
+                .clamp(-cfg.aero.stall_rad, cfg.aero.stall_rad);
+            let beta = v_side.atan2(speed.max(0.25));
+
+            let q_bar = 0.5 * rho * speed * speed;
+            let spoiler_dump = if on_ground && cmd.brake > 0.1 {
+                1.0 - 0.85 * cmd.brake
+            } else {
+                1.0
+            };
+            let cl = (cfg.aero.cl0 + cfg.aero.cl_alpha * alpha) * spoiler_dump;
+            let cd = cfg.aero.cd0 + cfg.aero.k_ind * cl * cl + if on_ground { cmd.brake * 0.18 } else { 0.0 };
+            let drag = v_dir * (-q_bar * cfg.aero.wing_area * cd);
+
+            let wing_r = st.q.rot(cfg.axes.right);
+            let lift_raw = wing_r.cross(v_dir);
+            let lift_dir = if lift_raw.len() > 1e-5 {
+                lift_raw.unit()
+            } else {
+                st.q.rot(cfg.axes.up)
+            };
+            let lift = lift_dir * (q_bar * cfg.aero.wing_area * cl);
+            let side = wing_r * (-q_bar * cfg.aero.wing_area * cfg.aero.cy_beta * beta);
+            f_world = f_world + drag + lift + side;
+
+            if cfg.aero.cm_alpha.abs() > 0.0 || cfg.aero.cn_beta.abs() > 0.0 {
+                let pitch_tau = cfg.axes.right * (-q_bar * cfg.aero.wing_area * cfg.aero.cm_alpha * alpha);
+                let yaw_tau = cfg.axes.up * (q_bar * cfg.aero.wing_area * cfg.aero.cn_beta * beta);
+                tau_body = tau_body + pitch_tau + yaw_tau;
+            }
+            let damp_scale = (rho / cfg.aero.rho0.max(1e-6)).clamp(0.0, 2.0) * (speed / 60.0).min(2.0);
+            tau_body = tau_body
+                - V(
+                    st.omega.0 * cfg.aero.damp_rate.0 * damp_scale,
+                    st.omega.1 * cfg.aero.damp_rate.1 * damp_scale,
+                    st.omega.2 * cfg.aero.damp_rate.2 * damp_scale,
+                );
+            heat_flux = 1.74e-4 * rho.sqrt() * speed * speed * speed;
+        }
+    }
+
+    // 4. Ground / Runway tricycle gear spring-damper contact & rolling/cornering traction
+    if on_ground {
+        let fn_y = (cfg.ground.k_gear * ground_pen - cfg.ground.c_gear * st.vel.1).max(0.0);
+        f_world.1 += fn_y;
+
+        let f_rot = st.q.rot(cfg.axes.fwd);
+        let fwd_xz = V(f_rot.0, 0.0, f_rot.2);
+        let fwd_xz = if fwd_xz.len() > 1e-4 {
+            fwd_xz.unit()
+        } else {
+            V(0.0, 0.0, -1.0)
+        };
+        let lat_xz = fwd_xz.cross(V::Y).unit();
+        let v_fwd = st.vel.dot(fwd_xz);
+        let v_lat = st.vel.dot(lat_xz);
+
+        let lat_mag = (cfg.ground.mu_lat * fn_y).min(m * v_lat.abs() / (3.0 * DT));
+        let long_mu = cfg.ground.mu_roll + cmd.brake * cfg.ground.mu_brake;
+        let long_mag = (long_mu * fn_y).min(m * v_fwd.abs() / (3.0 * DT));
+        f_world = f_world
+            - lat_xz * ((v_lat / 0.15).tanh() * lat_mag)
+            - fwd_xz * ((v_fwd / 0.15).tanh() * long_mag);
+    }
+
+    // 5. Physical PD attitude control torque (integrated via inertia, never snapping orientation)
+    if let Some(q_tgt) = target_quat(cfg, &st, &cmd, on_ground) {
+        let q_err = st.q.inv() * q_tgt;
+        let sign = if q_err.1 >= 0.0 { 2.0 } else { -2.0 };
+        let err_vec = q_err.0 * sign;
+        let raw_tau = V(
+            cfg.kp_att.0 * err_vec.0 - cfg.kd_att.0 * st.omega.0,
+            cfg.kp_att.1 * err_vec.1 - cfg.kd_att.1 * st.omega.1,
+            cfg.kp_att.2 * err_vec.2 - cfg.kd_att.2 * st.omega.2,
+        );
+        tau_body = tau_body
+            + V(
+                raw_tau.0.clamp(-cfg.max_torque.0, cfg.max_torque.0),
+                raw_tau.1.clamp(-cfg.max_torque.1, cfg.max_torque.1),
+                raw_tau.2.clamp(-cfg.max_torque.2, cfg.max_torque.2),
+            );
+    }
+
+    // 6. Rigid-body Euler rotational dynamics: domega = (tau - omega x (I * omega)) / I
+    let i_omega = V(
+        cfg.inertia.0 * st.omega.0,
+        cfg.inertia.1 * st.omega.1,
+        cfg.inertia.2 * st.omega.2,
+    );
+    let gyro = st.omega.cross(i_omega);
+    let domega = V(
+        (tau_body.0 - gyro.0) / cfg.inertia.0,
+        (tau_body.1 - gyro.1) / cfg.inertia.1,
+        (tau_body.2 - gyro.2) / cfg.inertia.2,
+    );
+    let dq_raw = st.q * Q(st.omega, 0.0);
+    let dq = Q(dq_raw.0 * 0.5, dq_raw.1 * 0.5);
+    let dmass = if st.mass > cfg.dry_mass {
+        -cfg.burn_rate * cmd.throttle
+    } else {
+        0.0
+    };
+
+    (
+        Deriv6 {
+            dpos: st.vel,
+            dvel: f_world * (1.0 / m),
+            dq,
+            domega,
+            dmass,
+        },
+        on_ground,
+        heat_flux,
+    )
+}
+
+pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> {
+    let cfg = build_config(j, fallback_duration_s)?;
+    let steps = (cfg.duration_s / DT).ceil().max(1.0) as usize;
+    let mut state = cfg.initial;
+    let mut samples = Vec::with_capacity(steps + 1);
+    let mut bmin = state.pos;
+    let mut bmax = state.pos;
+
+    let mut max_speed = state.vel.len();
+    let mut peak_g = 0.0_f64;
+    let mut peak_heat_flux = 0.0_f64;
+    let mut was_grounded = false;
+    let mut liftoff_s: Option<f64> = None;
+    let mut touchdown_s: Option<f64> = None;
+
+    for step in 0..=steps {
+        let t = (step as f64 * DT).min(cfg.duration_s);
+        samples.push((
+            t,
+            Tr {
+                t: state.pos,
+                q: state.q,
+                s: V(1.0, 1.0, 1.0),
+            },
+        ));
+        bmin = V(bmin.0.min(state.pos.0), bmin.1.min(state.pos.1), bmin.2.min(state.pos.2));
+        bmax = V(bmax.0.max(state.pos.0), bmax.1.max(state.pos.1), bmax.2.max(state.pos.2));
+
+        let (k1, grounded, hflux) = eval_derivs(&cfg, state, t);
+        if grounded && !was_grounded && step > 2 && touchdown_s.is_none() {
+            touchdown_s = Some(t);
+        }
+        if !grounded && was_grounded && liftoff_s.is_none() {
+            liftoff_s = Some(t);
+        }
+        was_grounded = grounded;
+        max_speed = max_speed.max(state.vel.len());
+        peak_g = peak_g.max((k1.dvel - cfg.uniform_gravity).len() / 9.80665);
+        peak_heat_flux = peak_heat_flux.max(hflux);
+
+        if step == steps {
+            break;
+        }
+        let h = ((step + 1) as f64 * DT).min(cfg.duration_s) - t;
+        if h <= 1e-12 {
+            break;
+        }
+        let s2 = State6::step_combine(state, k1, 0.5 * h);
+        let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * h);
+        let s3 = State6::step_combine(state, k2, 0.5 * h);
+        let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * h);
+        let s4 = State6::step_combine(state, k3, h);
+        let (k4, _, _) = eval_derivs(&cfg, s4, t + h);
+
+        state = State6 {
+            pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
+            vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
+            q: Q(
+                state.q.0
+                    + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
+                state.q.1
+                    + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
+            )
+            .unit(),
+            omega: state.omega
+                + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
+            mass: (state.mass + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
+                .max(cfg.dry_mass),
+        };
+    }
+
+    let fps = qa_fps.max(1.0);
+    let n_frames = (cfg.duration_s * fps).round().max(1.0) as usize + 1;
+    let frame_pts: Vec<V> = (0..n_frames)
+        .map(|f| samples[(f as f64 / fps / DT).round().min(samples.len() as f64 - 1.0) as usize].1.t)
+        .collect();
+    let arc = analyze_trajectory(&frame_pts, fps, &BTreeSet::new());
+
+    let mut report = obj([
+        ("kind", st(j["kind"].s().unwrap_or("free_6dof"))),
+        ("duration_s", J::Num(cfg.duration_s)),
+        ("substeps", num(steps)),
+        ("initial_speed_m_s", J::Num(cfg.initial.vel.len())),
+        ("final_speed_m_s", J::Num(state.vel.len())),
+        ("max_speed_m_s", J::Num(max_speed)),
+        ("final_pos", nums(state.pos.a())),
+        ("peak_g", J::Num(peak_g)),
+        ("peak_heat_flux", J::Num(peak_heat_flux)),
+        ("arc_qa", arc.to_json()),
+    ]);
+    if let Some(ls) = liftoff_s {
+        report["liftoff_s"] = J::Num(ls);
+        report["liftoff_frame"] = num((ls * fps).round() as usize);
+    }
+    if let Some(ts) = touchdown_s {
+        report["touchdown_s"] = J::Num(ts);
+        report["touchdown_frame"] = num((ts * fps).round() as usize);
+    }
+
+    Ok(Trajectory6Dof {
+        duration_s: cfg.duration_s,
+        samples,
+        bounds_min: bmin,
+        bounds_max: bmax,
+        report,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orbital_circular_conserves_radius_and_no_kinks() -> R<()> {
+        let spec = parse(
+            br#"{
+            "kind": "orbital",
+            "duration_s": 12.5,
+            "body_pos": [0.0, 0.0, 0.0],
+            "body_radius": 36.0,
+            "orbit_radius": 47.0,
+            "orbit_period_s": 12.5,
+            "bank_deg": -25.0
+        }"#,
+        )?;
+        let traj = solve(&spec, 24.0, 12.5)?;
+        let max_err = traj
+            .samples
+            .iter()
+            .map(|(_, tr)| (tr.t.len() - 47.0).abs() / 47.0)
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-3, "orbit radius drift {max_err}");
+        assert_eq!(traj.report["arc_qa"]["kink_count"].u()?, 0);
+        // Full 360 orbit ends close to initial position.
+        let p0 = traj.samples.first().unwrap().1.t;
+        let p1 = traj.samples.last().unwrap().1.t;
+        assert!((p1 - p0).len() < 1.5, "start {:?} vs end {:?}", p0, p1);
+        Ok(())
+    }
+
+    #[test]
+    fn runway_takeoff_accelerates_and_lifts_off_monotonically() -> R<()> {
+        let spec = parse(
+            br#"{
+            "kind": "runway_takeoff",
+            "duration_s": 10.5,
+            "twr": 1.35,
+            "vr_m_s": 38.0,
+            "climb_alpha_deg": 14.0
+        }"#,
+        )?;
+        let traj = solve(&spec, 24.0, 10.5)?;
+        assert!(traj.report["liftoff_frame"].u()? > 0);
+        assert_eq!(traj.report["arc_qa"]["kink_count"].u()?, 0);
+        assert!(traj.samples.last().unwrap().1.t.1 > 20.0);
+        // Forward motion only (-Z), never moving backward along +Z.
+        for w in traj.samples.windows(2) {
+            let dz = w[1].1.t.2 - w[0].1.t.2;
+            assert!(dz <= 1e-6, "unexpected backward dz={dz}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glideslope_landing_flares_and_stops_forward() -> R<()> {
+        let spec = parse(
+            br#"{
+            "kind": "glideslope_landing",
+            "duration_s": 10.5,
+            "approach_speed_m_s": 48.0,
+            "glideslope_deg": 6.0
+        }"#,
+        )?;
+        let traj = solve(&spec, 24.0, 10.5)?;
+        assert!(traj.report["touchdown_frame"] != J::Null);
+        assert_eq!(traj.report["arc_qa"]["kink_count"].u()?, 0);
+        assert!(traj.report["final_speed_m_s"].f()? < 6.0);
+        // Heading remains forward (-Z) across the entire approach and rollout (zero 180-deg flip).
+        for (t, tr) in &traj.samples {
+            let fwd = tr.q.rot(V(0.0, 0.0, -1.0));
+            assert!(
+                fwd.dot(V(0.0, 0.0, -1.0)) > 0.7,
+                "heading flipped at t={t}: {:?}",
+                fwd
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reentry_decelerates_with_heating_and_non_robotic_curve() -> R<()> {
+        let spec = parse(
+            br#"{
+            "kind": "reentry",
+            "duration_s": 9.5,
+            "entry_speed_m_s": 280.0,
+            "entry_angle_deg": 14.0,
+            "alpha_deg": 32.0
+        }"#,
+        )?;
+        let traj = solve(&spec, 24.0, 9.5)?;
+        let v0 = traj.report["initial_speed_m_s"].f()?;
+        let v1 = traj.report["final_speed_m_s"].f()?;
+        assert!(v1 < v0 * 0.75, "expected drag deceleration: {v0} -> {v1}");
+        assert!(traj.report["peak_heat_flux"].f()? > 100.0);
+        assert!(!traj.report["arc_qa"]["robotic_linear"].flag()?);
+        Ok(())
+    }
+
+    #[test]
+    fn free_6dof_omnidirectional_torque_and_gyro_conservation() -> R<()> {
+        let spec = parse(
+            br#"{
+            "kind": "free_6dof",
+            "duration_s": 4.0,
+            "mass": 100.0,
+            "inertia": [20.0, 50.0, 35.0],
+            "omega_deg_s": [18.0, 32.0, -14.0],
+            "commands": [
+                {"t": 0.0, "force_local": [500.0, -250.0, 120.0]},
+                {"t": 4.0, "force_local": [500.0, -250.0, 120.0]}
+            ]
+        }"#,
+        )?;
+        let cfg = build_config(&spec, 4.0)?;
+        let l0 = cfg.initial.q.rot(V(
+            cfg.inertia.0 * cfg.initial.omega.0,
+            cfg.inertia.1 * cfg.initial.omega.1,
+            cfg.inertia.2 * cfg.initial.omega.2,
+        ));
+        let traj = solve(&spec, 24.0, 4.0)?;
+        assert!(traj.report["final_speed_m_s"].f()? > 10.0);
+        // Check angular momentum magnitude & world direction stay conserved under zero external torque.
+        let mut st = cfg.initial;
+        let steps = (cfg.duration_s / DT).ceil() as usize;
+        for step in 0..steps {
+            let t = step as f64 * DT;
+            let (k1, _, _) = eval_derivs(&cfg, st, t);
+            let s2 = State6::step_combine(st, k1, 0.5 * DT);
+            let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * DT);
+            let s3 = State6::step_combine(st, k2, 0.5 * DT);
+            let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * DT);
+            let s4 = State6::step_combine(st, k3, DT);
+            let (k4, _, _) = eval_derivs(&cfg, s4, t + DT);
+            st = State6 {
+                pos: st.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (DT / 6.0),
+                vel: st.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (DT / 6.0),
+                q: Q(
+                    st.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (DT / 6.0),
+                    st.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (DT / 6.0),
+                )
+                .unit(),
+                omega: st.omega
+                    + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (DT / 6.0),
+                mass: st.mass,
+            };
+        }
+        let l1 = st.q.rot(V(
+            cfg.inertia.0 * st.omega.0,
+            cfg.inertia.1 * st.omega.1,
+            cfg.inertia.2 * st.omega.2,
+        ));
+        let rel_err = (l1 - l0).len() / l0.len();
+        assert!(rel_err < 1e-4, "angular momentum drift {rel_err}");
+        Ok(())
+    }
+}

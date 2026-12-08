@@ -154,8 +154,29 @@ fn surface_tile(
                         shade
                     };
                     let color = if let Some(mat) = materials {
-                        let Some((color, alpha)) =
-                            mat.pixel_rgba(id, [ia, ib, ic], v, q, shade.sqrt())
+                        let mesh = &m.meshes[id];
+                        let vcol = if mesh.colors.len() == mesh.verts.len() {
+                            let w0 = (1. - v - q) as f32;
+                            let w1 = v as f32;
+                            let w2 = q as f32;
+                            let c0 = mesh.colors[ia];
+                            let c1 = mesh.colors[ib];
+                            let c2 = mesh.colors[ic];
+                            std::array::from_fn(|k| c0[k] * w0 + c1[k] * w1 + c2[k] * w2)
+                        } else {
+                            [1.0; 4]
+                        };
+                        let front_facing = area * winding < 0.;
+                        let Some((color, alpha)) = mat.pixel_rgba_eval(
+                            id,
+                            [ia, ib, ic],
+                            v,
+                            q,
+                            shade.sqrt(),
+                            &crate::material::FrameMatMod::default(),
+                            vcol,
+                            front_facing,
+                        )
                         else {
                             continue;
                         };
@@ -524,7 +545,7 @@ fn render_sheet(
     let tile_h = s * passes.len();
     dimensions(cols * s, tile_h)?;
     let rows = count.div_ceil(cols);
-    let materials = if j["appearance"].s().ok() == Some("material") {
+    let materials = if j["appearance"].s().unwrap_or("material") == "material" {
         Some(crate::material::Materials::load(m, j)?)
     } else {
         None
@@ -889,6 +910,75 @@ fn render_trails(
         (img, 0)
     };
     img.save(out)?;
+    if crate::gate::is_gate(j) {
+        let mut issues = Vec::new();
+        let mut overall = "PASS";
+        if let Ok(parts) = result["parts"].obj() {
+            for (pname, p) in parts {
+                if let Ok(reproj) = p["max_reproj_px"].f()
+                    && reproj > 12.0
+                {
+                    overall = "WARN";
+                    let pf = p["max_reproj_frame"].u().unwrap_or(0);
+                    issues.push(crate::gate::GateIssue::target(
+                        "reproj_error_px",
+                        pname,
+                        reproj,
+                        reproj,
+                        pf,
+                        vec![pf],
+                        None,
+                    ));
+                }
+                if let Ok(dir) = p["max_dir_error_deg"].f()
+                    && dir > 12.0
+                {
+                    overall = "WARN";
+                    let pf = p["max_dir_frame"].u().unwrap_or(0);
+                    issues.push(crate::gate::GateIssue::target(
+                        "bone_dir_error_deg",
+                        pname,
+                        dir,
+                        dir,
+                        pf,
+                        vec![pf],
+                        None,
+                    ));
+                }
+            }
+        }
+        let cs = &result["dynamics"]["com_support"];
+        if let Ok(falls) = cs["fall_frames"].items()
+            && !falls.is_empty()
+            && j["allow_fall"] != J::Bool(true)
+        {
+            overall = "FAIL";
+            let frames: Vec<usize> = falls
+                .iter()
+                .filter_map(|x| x["frame"].u().ok())
+                .collect();
+            let max_tilt = falls
+                .iter()
+                .filter_map(|x| x["spine_tilt_deg"].f().ok())
+                .fold(0.0, f64::max);
+            let pf = *frames.first().unwrap_or(&0);
+            issues.push(crate::gate::GateIssue::target(
+                "fall",
+                "root",
+                100.0 + max_tilt,
+                max_tilt,
+                pf,
+                frames,
+                None,
+            ));
+        }
+        return Ok(crate::gate::build_gate_report(
+            overall,
+            [0, count.saturating_sub(1)],
+            issues,
+            crate::gate::max_issues(j),
+        ));
+    }
     result["video_samples"] = num(video_samples);
     Ok(result)
 }
@@ -971,7 +1061,7 @@ fn compare(
     }
     let passes = review_passes(j)?;
     let film = review_film(j, s, s, m, &passes)?;
-    let materials = if j["appearance"].s().ok() == Some("material") {
+    let materials = if j["appearance"].s().unwrap_or("material") == "material" {
         Some(crate::material::Materials::load(m, j)?)
     } else {
         None

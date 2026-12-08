@@ -50,7 +50,13 @@ impl SubjectFrame {
         let center = lo.lerp(hi, 0.5);
         let radius = (hi - center).len().max(0.01);
         let h = (hi.1 - lo.1).max(0.25);
-        let find_pt = |pats: &[&str], fallback: V| -> (Option<usize>, V) {
+        let rig = crate::rig::HumanoidRigMap::resolve_humanoid(model);
+        let find_pt = |rig_idx: Option<usize>, pats: &[&str], fallback: V| -> (Option<usize>, V) {
+            if let Some(idx) = rig_idx
+                && idx < world.len()
+            {
+                return (Some(idx), place.pt(world[idx].1));
+            }
             for pat in pats {
                 if let Some((idx, _)) = model
                     .names
@@ -64,9 +70,14 @@ impl SubjectFrame {
             }
             (None, fallback)
         };
-        let (hips_idx, hips) = find_pt(&["hips", "pelvis", "root"], center);
-        let (_, head) = find_pt(&["head", "neck"], V(center.0, lo.1 + 0.88 * h, center.2));
+        let (hips_idx, hips) = find_pt(rig.pelvis, &["hips", "pelvis", "root"], center);
+        let (_, head) = find_pt(
+            rig.head.or(rig.neck),
+            &["head", "neck"],
+            V(center.0, lo.1 + 0.88 * h, center.2),
+        );
         let (_, chest) = find_pt(
+            rig.chest.or(rig.spine2).or(rig.spine1).or(rig.spine),
             &["upperchest", "chest", "spine2", "spine1", "spine"],
             V(center.0, lo.1 + 0.65 * h, center.2),
         );
@@ -113,6 +124,7 @@ pub struct View {
     pub w: usize,
     pub h: usize,
     pub range: [f64; 2],
+    pub near: f64,
     pub focus: f64,
     pub ortho: bool,
 }
@@ -593,6 +605,10 @@ pub(crate) fn evaluate_camera(
     if right.len() < 0.99 || !(1.0..179.0).contains(&fov) {
         return fail("degenerate camera or invalid vertical FOV");
     }
+    let near = cam["near_clip"].opt_f(NEAR)?;
+    if !(0.0001..=10.0).contains(&near) {
+        return fail("camera.near_clip must be in 0.0001..=10.0");
+    }
     let distance = (eye - target).len();
     Ok(View {
         target,
@@ -612,8 +628,9 @@ pub(crate) fn evaluate_camera(
         h,
         focus: distance,
         ortho: projection == "ortho",
+        near,
         range: [
-            (distance - subject.radius * 1.5).max(0.001),
+            (distance - subject.radius * 1.5).max(near),
             distance + subject.radius * 1.5,
         ],
     })
@@ -630,6 +647,470 @@ pub(super) fn camera(
 ) -> R<View> {
     let subject = SubjectFrame::from_bounds(center, radius);
     evaluate_camera(j, frame, 30.0, &subject, follow, w, h)
+}
+
+pub(super) fn look_at(
+    eye: V,
+    target: V,
+    up: V,
+    fov: f64,
+    radius: f64,
+    w: usize,
+    h: usize,
+) -> R<View> {
+    let back = (eye - target).unit();
+    let mut right = up.cross(back);
+    if right.len() < 1e-4 {
+        right = back.perp();
+    } else {
+        right = right.unit();
+    }
+    if right.len() < 0.99 || !(1.0..179.0).contains(&fov) {
+        return fail("degenerate chase camera or invalid vertical FOV");
+    }
+    let distance = (eye - target).len().max(NEAR);
+    Ok(View {
+        target,
+        shake: V::default(),
+        fov,
+        lights: None,
+        eye,
+        right,
+        up: back.cross(right),
+        back,
+        focal: 0.5 * h as f64 / (0.5 * fov.to_radians()).tan(),
+        w,
+        h,
+        focus: distance,
+        ortho: false,
+        near: NEAR,
+        range: [(distance - radius * 1.5).max(NEAR), distance + radius * 1.5],
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FirstPersonConfig {
+    pub active: bool,
+    pub show_gizmo: bool,
+    pub attach_bone: Option<String>,
+    pub local_offset: Option<[f64; 3]>,
+    pub forward_axis: Option<V>,
+    pub fov_deg: f64,
+    pub near_clip: f64,
+    pub cull_self_head: bool,
+    pub hide_meshes: Vec<String>,
+    pub gizmo_frustum_len: f64,
+    pub gizmo_gaze_len: f64,
+}
+
+fn parse_axis_vec(v: &J) -> R<Option<V>> {
+    if *v == J::Null {
+        return Ok(None);
+    }
+    if let Ok(s) = v.s() {
+        let dir = match s {
+            "+X" | "+x" | "x" => V(1., 0., 0.),
+            "-X" | "-x" => V(-1., 0., 0.),
+            "+Y" | "+y" | "y" => V(0., 1., 0.),
+            "-Y" | "-y" => V(0., -1., 0.),
+            "+Z" | "+z" | "z" => V(0., 0., 1.),
+            "-Z" | "-z" => V(0., 0., -1.),
+            _ => return fail("forward_axis string must be +X/-X/+Y/-Y/+Z/-Z"),
+        };
+        return Ok(Some(dir));
+    }
+    let arr = v.numbers::<3>()?;
+    let vec = V::from(arr);
+    if vec.len() < 1e-6 {
+        return fail("forward_axis vector cannot be zero");
+    }
+    Ok(Some(vec.unit()))
+}
+
+impl FirstPersonConfig {
+    pub(crate) fn parse(j: &J) -> R<Self> {
+        let cam = &j["camera"];
+        let active = j["camera_mode"].s().ok() == Some("first_person")
+            || cam["mode"].s().ok() == Some("first_person")
+            || cam["shot_size"].s().ok() == Some("first_person");
+        let show_val = if j["show_fp_camera"] != J::Null {
+            &j["show_fp_camera"]
+        } else {
+            &cam["show_fp_camera"]
+        };
+        let show_obj = matches!(show_val, J::Obj(_)).then_some(show_val);
+        let show_gizmo = !active
+            && (show_val == &J::Bool(true) || show_obj.is_some());
+
+        let src = show_obj.unwrap_or(cam);
+        let attach_bone = src["attach_bone"]
+            .s()
+            .ok()
+            .or_else(|| cam["attach_bone"].s().ok())
+            .map(str::to_owned);
+        let local_offset = if src["local_offset"] != J::Null {
+            Some(src["local_offset"].numbers::<3>()?)
+        } else if cam["local_offset"] != J::Null {
+            Some(cam["local_offset"].numbers::<3>()?)
+        } else {
+            None
+        };
+        let forward_axis = if src["forward_axis"] != J::Null {
+            parse_axis_vec(&src["forward_axis"])?
+        } else {
+            parse_axis_vec(&cam["forward_axis"])?
+        };
+        let fov_deg = src["fov_deg"]
+            .f()
+            .ok()
+            .or_else(|| cam["fov_deg"].f().ok())
+            .or_else(|| j["fov_deg"].f().ok())
+            .unwrap_or(70.0);
+        if !(1.0..179.0).contains(&fov_deg) {
+            return fail("first_person fov_deg must be in 1..179");
+        }
+        let near_clip = cam["near_clip"].opt_f(if active { 0.04 } else { NEAR })?;
+        if !(0.0001..=10.0).contains(&near_clip) {
+            return fail("camera.near_clip must be in 0.0001..=10.0");
+        }
+        let cull_self_head = if cam["cull_self_head"] == J::Null {
+            active
+        } else {
+            cam["cull_self_head"].flag()?
+        };
+        let mut hide_meshes = Vec::new();
+        for hm in cam["hide_meshes"].list()? {
+            hide_meshes.push(hm.s()?.to_lowercase());
+        }
+        let gizmo_frustum_len = src["frustum_len"].opt_f(0.65)?;
+        let gizmo_gaze_len = src["gaze_len"].opt_f(1.4)?;
+        if gizmo_frustum_len <= 0.01 || gizmo_gaze_len <= 0.01 {
+            return fail("show_fp_camera lengths must be positive");
+        }
+        Ok(Self {
+            active,
+            show_gizmo,
+            attach_bone,
+            local_offset,
+            forward_axis,
+            fov_deg,
+            near_clip,
+            cull_self_head,
+            hide_meshes,
+            gizmo_frustum_len,
+            gizmo_gaze_len,
+        })
+    }
+}
+
+pub(crate) fn resolve_fp_bone(m: &Model, cfg: &FirstPersonConfig) -> R<(usize, bool)> {
+    if let Some(ref name) = cfg.attach_bone {
+        let id = m.id(name)?;
+        let low = name.to_ascii_lowercase();
+        return Ok((id, low.contains("eye")));
+    }
+    let rig = crate::rig::HumanoidRigMap::resolve_humanoid(m);
+    if let Some(&eye) = rig.eyes.first() {
+        return Ok((eye, true));
+    }
+    if let Some(head) = rig.head {
+        return Ok((head, false));
+    }
+    if let Some(neck) = rig.neck {
+        return Ok((neck, false));
+    }
+    let rest = m.world(&m.rest);
+    if let Some((idx, _)) = m
+        .order
+        .iter()
+        .map(|&i| (i, rest[i].1.1))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+    {
+        return Ok((idx, false));
+    }
+    fail("cannot resolve first-person attach bone")
+}
+
+pub(crate) fn fp_default_local_axes(m: &Model, bone: usize) -> (V, V) {
+    let rest = m.world(&m.rest);
+    let front_w = crate::model::facing(m, &rest, &J::Null).unwrap_or(V(0., 0., 1.));
+    let fwd_w = V(front_w.0, 0., front_w.2);
+    let fwd_w = if fwd_w.len() > 1e-4 {
+        fwd_w.unit()
+    } else {
+        V(0., 0., 1.)
+    };
+    let local_fwd = rest[bone].inv_dir(fwd_w);
+    let local_up = rest[bone].inv_dir(V::Y);
+    (
+        if local_fwd.len() > 1e-6 {
+            local_fwd.unit()
+        } else {
+            V(0., 0., 1.)
+        },
+        if local_up.len() > 1e-6 {
+            local_up.unit()
+        } else {
+            V::Y
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_first_person(
+    world: &[M],
+    place: M,
+    bone: usize,
+    is_eye: bool,
+    cfg: &FirstPersonConfig,
+    default_local_fwd: V,
+    default_local_up: V,
+    radius: f64,
+    w: usize,
+    h: usize,
+) -> R<View> {
+    let bm = place.mul(world[bone]);
+    let fwd_local = cfg.forward_axis.unwrap_or(default_local_fwd);
+    let up_local = default_local_up;
+    let fwd = bm.dir(fwd_local).unit();
+    let mut up_w = bm.dir(up_local).unit();
+    if up_w.cross(fwd).len() < 1e-4 {
+        up_w = V::Y;
+        if up_w.cross(fwd).len() < 1e-4 {
+            up_w = V(1., 0., 0.);
+        }
+    }
+    let back = -fwd;
+    let right = up_w.cross(back).unit();
+    let up = back.cross(right).unit();
+    let eye = if let Some(off) = cfg.local_offset {
+        bm.pt(V::from(off))
+    } else if is_eye {
+        bm.1 + fwd * 0.02
+    } else {
+        bm.1 + up * 0.08 + fwd * 0.05
+    };
+    let target = eye + fwd;
+    let far = (radius * 8.0).max(24.0);
+    let near = cfg.near_clip.max(NEAR);
+    Ok(View {
+        target,
+        shake: V::default(),
+        fov: cfg.fov_deg,
+        lights: None,
+        eye,
+        right,
+        up,
+        back,
+        focal: 0.5 * h as f64 / (0.5 * cfg.fov_deg.to_radians()).tan(),
+        w,
+        h,
+        focus: 1.0,
+        ortho: false,
+        near,
+        range: [near, far],
+    })
+}
+
+pub(crate) fn compute_fp_cull_masks(
+    m: &Model,
+    attach_bone: usize,
+    cull_self_head: bool,
+    hide_meshes: &[String],
+) -> (Vec<bool>, Vec<Option<Vec<[usize; 3]>>>) {
+    let n_meshes = m.meshes.len();
+    let mut hide_submesh = vec![false; n_meshes];
+    let mut filtered_tris = vec![None; n_meshes];
+    if !cull_self_head && hide_meshes.is_empty() {
+        return (hide_submesh, filtered_tris);
+    }
+    let rig = crate::rig::HumanoidRigMap::resolve_humanoid(m);
+    let mut head_bones = std::collections::BTreeSet::new();
+    if cull_self_head {
+        head_bones.insert(attach_bone);
+        if let Some(h) = rig.head {
+            head_bones.insert(h);
+        }
+        if let Some(nk) = rig.neck {
+            head_bones.insert(nk);
+        }
+        for &e in &rig.eyes {
+            head_bones.insert(e);
+        }
+        for (idx, name) in m.names.iter().enumerate() {
+            let low = crate::rig::strip_rig_prefix(name).to_ascii_lowercase();
+            if ["head", "skull", "face", "eye", "hair", "helmet", "mask", "hat", "visor", "hood", "jaw", "brow", "lash", "teeth", "beard"]
+                .iter()
+                .any(|kw| low.contains(kw))
+            {
+                head_bones.insert(idx);
+            }
+        }
+        // Include all descendants of attach_bone and rig.head
+        let roots: Vec<usize> = std::iter::once(attach_bone)
+            .chain(rig.head)
+            .collect();
+        for &node in &m.order {
+            if std::iter::successors(Some(node), |&p| m.parent[p]).any(|p| roots.contains(&p)) {
+                head_bones.insert(node);
+            }
+        }
+    }
+    let mat_docs = m.doc["materials"].list().ok();
+    let node_docs = m.doc["nodes"].items().ok();
+    let mesh_docs = m.doc["meshes"].items().ok();
+    for (mid, mesh) in m.meshes.iter().enumerate() {
+        let mat_name = mesh
+            .material
+            .and_then(|id| mat_docs?.get(id))
+            .and_then(|v| v["name"].s().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        let node_name = m.names[mesh.node].to_lowercase();
+        let mesh_name = node_docs
+            .and_then(|ns| ns.get(mesh.node))
+            .and_then(|n| n["mesh"].u().ok())
+            .and_then(|i| mesh_docs?.get(i))
+            .and_then(|mm| mm["name"].s().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        if hide_meshes.iter().any(|pat| {
+            [mat_name.as_str(), node_name.as_str(), mesh_name.as_str()]
+                .iter()
+                .any(|n| !n.is_empty() && n.contains(pat.as_str()))
+        }) {
+            hide_submesh[mid] = true;
+            continue;
+        }
+        if !cull_self_head {
+            continue;
+        }
+        if mesh.binds.is_empty() {
+            if head_bones.contains(&mesh.node)
+                || ["head", "mask", "helmet", "hair", "hat", "visor", "eye"]
+                    .iter()
+                    .any(|kw| node_name.contains(kw) || mesh_name.contains(kw) || mat_name.contains(kw))
+            {
+                hide_submesh[mid] = true;
+            }
+            continue;
+        }
+        if mesh.weights.len() == mesh.verts.len() && !mesh.verts.is_empty() {
+            let mut v_head = Vec::with_capacity(mesh.verts.len());
+            let mut head_vert_count = 0usize;
+            for ws in &mesh.weights {
+                let hw: f64 = ws
+                    .iter()
+                    .filter_map(|&(bi, w)| {
+                        let bnode = mesh.binds.get(bi)?.0;
+                        head_bones.contains(&bnode).then_some(w)
+                    })
+                    .sum();
+                let is_h = hw >= 0.45;
+                if is_h {
+                    head_vert_count += 1;
+                }
+                v_head.push(is_h);
+            }
+            if head_vert_count * 2 >= mesh.verts.len() {
+                hide_submesh[mid] = true;
+            } else if head_vert_count > 0 {
+                let kept: Vec<[usize; 3]> = mesh
+                    .triangles
+                    .iter()
+                    .copied()
+                    .filter(|&[a, b, c]| !(v_head[a] || v_head[b] || v_head[c]))
+                    .collect();
+                if kept.is_empty() {
+                    hide_submesh[mid] = true;
+                } else if kept.len() < mesh.triangles.len() {
+                    filtered_tris[mid] = Some(kept);
+                }
+            }
+        }
+    }
+    (hide_submesh, filtered_tris)
+}
+
+pub(crate) fn draw_fp_camera_gizmo(
+    img: &mut crate::image::Image,
+    third_view: View,
+    fp_view: View,
+    frustum_len: f64,
+    gaze_len: f64,
+) {
+    let fwd = -fp_view.back;
+    let aspect = (fp_view.w.max(1) as f64) / (fp_view.h.max(1) as f64);
+    let tan_half = (0.5 * fp_view.fov.to_radians()).tan();
+    let d_near = fp_view.near.max(0.04);
+    let d_far = frustum_len.max(d_near + 0.05);
+    let plane_corners = |d: f64| -> [V; 4] {
+        let hh = d * tan_half;
+        let hw = hh * aspect;
+        let c = fp_view.eye + fwd * d;
+        [
+            c - fp_view.right * hw + fp_view.up * hh,
+            c + fp_view.right * hw + fp_view.up * hh,
+            c + fp_view.right * hw - fp_view.up * hh,
+            c - fp_view.right * hw - fp_view.up * hh,
+        ]
+    };
+    let nc = plane_corners(d_near);
+    let fc = plane_corners(d_far);
+
+    let clip_and_draw = |img: &mut crate::image::Image, p0: V, p1: V, col: [u8; 3], thick: bool| {
+        let mut a = third_view.space(p0);
+        let mut b = third_view.space(p1);
+        let near = third_view.near.max(NEAR);
+        if a.2 < near && b.2 < near {
+            return;
+        }
+        if a.2 < near {
+            let t = (near - a.2) / (b.2 - a.2);
+            a = a.lerp(b, t);
+        } else if b.2 < near {
+            let t = (near - b.2) / (a.2 - b.2);
+            b = b.lerp(a, t);
+        }
+        let pa = third_view.project(a);
+        let pb = third_view.project(b);
+        img.line((pa.0, pa.1), (pb.0, pb.1), col);
+        if thick {
+            img.line((pa.0 + 1.0, pa.1), (pb.0 + 1.0, pb.1), col);
+            img.line((pa.0, pa.1 + 1.0), (pb.0, pb.1 + 1.0), col);
+        }
+    };
+
+    let frustum_col = [0, 240, 255]; // High-contrast cyan
+    let gaze_col = [255, 220, 0]; // Vivid gold
+    let eye_col = [255, 50, 140]; // Magenta anchor dot
+
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        clip_and_draw(img, nc[i], nc[j], frustum_col, false);
+        clip_and_draw(img, fc[i], fc[j], frustum_col, true);
+        clip_and_draw(img, fp_view.eye, fc[i], frustum_col, true);
+    }
+    let gaze_tip = fp_view.eye + fwd * gaze_len;
+    clip_and_draw(img, fp_view.eye, gaze_tip, gaze_col, true);
+    // Arrowhead barbs
+    let barb_back = gaze_tip - fwd * (gaze_len * 0.12).min(0.14);
+    let barb_r = fp_view.right * (gaze_len * 0.06).min(0.07);
+    let barb_u = fp_view.up * (gaze_len * 0.06).min(0.07);
+    clip_and_draw(img, gaze_tip, barb_back + barb_r, gaze_col, false);
+    clip_and_draw(img, gaze_tip, barb_back - barb_r, gaze_col, false);
+    clip_and_draw(img, gaze_tip, barb_back + barb_u, gaze_col, false);
+    clip_and_draw(img, gaze_tip, barb_back - barb_u, gaze_col, false);
+
+    let pe = third_view.space(fp_view.eye);
+    if pe.2 >= third_view.near.max(NEAR) {
+        let px = third_view.project(pe);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                img.put((px.0.round() as i32) + dx, (px.1.round() as i32) + dy, eye_col);
+            }
+        }
+    }
 }
 
 pub fn tracks_only(j: &J) -> bool {

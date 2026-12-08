@@ -324,21 +324,65 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     let schema = DESC.get_or_init(|| {
         parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json"))).unwrap()
     });
+    crate::ext::check_community_pro_request(j)?;
     let op = j["op"].s()?;
     if let Some(v) = j.obj()?.get("async")
         && !matches!(v, J::Bool(_))
     {
         return fail("async must be boolean");
     }
-    let spec = &schema["$defs"][&format!("op_{op}")[..]];
+    let reg = crate::ext::current();
+    let custom_spec = reg
+        .as_ref()
+        .and_then(|r| r.find_op(op))
+        .map(|h| h.spec().schema);
+    let extended_spec: Option<J>;
+    let spec = if let Some(cs) = custom_spec.as_ref() {
+        cs
+    } else {
+        let base = &schema["$defs"][&format!("op_{op}")[..]];
+        if let Some(r) = reg.as_ref()
+            && *base != J::Null
+            && matches!(op, "shot" | "score" | "framing-qa")
+            && (!r.physics_hooks().is_empty() || !r.render_hooks().is_empty())
+        {
+            let mut merged = base.clone();
+            if let J::Obj(props) = &mut merged["properties"] {
+                for p in r.physics_hooks() {
+                    if let Some(f) = p.shot_field() {
+                        props.entry(f.to_owned()).or_insert_with(|| obj([]));
+                    }
+                }
+                if op == "shot" {
+                    for p in r.render_hooks() {
+                        props
+                            .entry(p.shot_field().to_owned())
+                            .or_insert_with(|| obj([]));
+                    }
+                }
+            }
+            extended_spec = Some(merged);
+            extended_spec.as_ref().unwrap()
+        } else {
+            base
+        }
+    };
     if *spec == J::Null {
-        let all_ops: Vec<&str> = schema["$defs"]
+        let mut all_ops: Vec<String> = schema["$defs"]
             .obj()?
             .keys()
-            .filter_map(|k| k.strip_prefix("op_"))
+            .filter_map(|k| k.strip_prefix("op_").map(str::to_owned))
             .collect();
+        if let Some(r) = reg.as_ref() {
+            for h in r.ops() {
+                let s = h.spec();
+                if !all_ops.iter().any(|x| x == s.op) {
+                    all_ops.push(s.op.to_owned());
+                }
+            }
+        }
         let mut msg = format!("unknown operation '{op}'; run: formframe tool index");
-        if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops) {
+        if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops.iter().map(String::as_str)) {
             msg.push_str(&format!("; did you mean '{sugg}'?"));
         }
         return fail(&msg);
@@ -453,7 +497,8 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         texture_limit(limit)?;
     }
     for (k, v) in j.obj()? {
-        if *v != J::Null && spec["properties"][k.as_str()] == J::Null {
+        let allowed_ext = reg.as_ref().is_some_and(|r| r.allows_extra_field(k));
+        if *v != J::Null && spec["properties"][k.as_str()] == J::Null && !allowed_ext {
             let valid_keys: Vec<&str> = spec["properties"]
                 .obj()
                 .map(|m| {
@@ -482,8 +527,8 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     Ok(())
 }
 pub fn texture_limit(limit: usize) -> R<()> {
-    if !(1..=2048).contains(&limit) {
-        return fail("texture_max range 1..2048");
+    if !(1..=8192).contains(&limit) {
+        return fail("texture_max range 1..8192");
     }
     Ok(())
 }
@@ -498,6 +543,14 @@ pub fn render_size(j: &J) -> R<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_limit_accepts_up_to_8192() {
+        assert!(texture_limit(1).is_ok());
+        assert!(texture_limit(8192).is_ok());
+        assert!(texture_limit(0).is_err());
+        assert!(texture_limit(8193).is_err());
+    }
 
     #[test]
     fn shot_rejects_invalid_nested_render_settings() {

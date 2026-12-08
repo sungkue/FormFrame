@@ -120,6 +120,9 @@ pub(crate) struct GpuMeshStatic {
     pub uv0: Vec<[f32; 2]>,
     pub uv1: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 4]>,
+    pub shell_mask: Vec<[f32; 4]>,
+    pub rest_pos: Vec<[f32; 3]>,
+    pub shell_meta: Option<crate::shell::ShellAssetMeta>,
     pub static_pos_norms: Option<Vec<[f32; 6]>>,
 }
 
@@ -151,6 +154,7 @@ pub(crate) struct GpuShotSetup {
     pub gltf_textures: Vec<(usize, usize, usize, usize, Vec<u8>)>,
     pub vfx_textures: Vec<(usize, usize, usize, Vec<u8>)>,
     pub custom_shaders: Vec<(usize, usize, CustomShaderSpec)>,
+    pub ext_passes: Vec<std::sync::Arc<dyn crate::ext::PreparedRenderShot>>,
 }
 
 #[derive(Clone)]
@@ -192,6 +196,7 @@ pub(crate) struct GpuMeshFrame {
     pub mat_mod: GpuFrameMatMod,
     /// Per-frame material state (`material_keys` / `proximity_triggers`) replacing the static paint.
     pub paint_override: Option<GpuPaintDesc>,
+    pub shell_state: Option<crate::shell::ShellFrameState>,
 }
 
 pub(crate) struct GpuGhostFrame {
@@ -270,6 +275,7 @@ pub(crate) struct GpuFrameInput {
     pub vfx_quads: Vec<GpuVfxQuad>,
     pub impact_flash: Option<GpuImpactFlash>,
     pub impact_shock: Option<GpuImpactShock>,
+    pub ext_frames: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 pub(crate) struct GpuFrameOutput {
@@ -347,6 +353,7 @@ struct Programs {
     atmosphere: Option<GLuint>,
     final_fx: Option<GLuint>,
     aov_pack: Option<GLuint>,
+    shell_scene: Option<GLuint>,
 }
 
 fn lazy_prog(slot: &mut Option<GLuint>, gl: &Gl, vs: &str, fs: &str) -> Result<GLuint, String> {
@@ -399,6 +406,7 @@ impl Programs {
             atmosphere: None,
             final_fx: None,
             aov_pack: None,
+            shell_scene: None,
         })
     }
 
@@ -524,6 +532,13 @@ impl Programs {
             shaders::AOV_PACK_FS,
         )
     }
+    fn shell_scene(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        if let Some(id) = self.shell_scene {
+            return Ok(id);
+        }
+        let fs = shaders::shell_scene_fs();
+        lazy_prog(&mut self.shell_scene, gl, shaders::SHELL_SCENE_VS, &fs)
+    }
 
     fn destroy(&mut self, gl: &Gl) {
         gl.delete_program(self.shadow);
@@ -553,6 +568,7 @@ impl Programs {
             &mut self.atmosphere,
             &mut self.final_fx,
             &mut self.aov_pack,
+            &mut self.shell_scene,
         ] {
             if let Some(id) = opt.take() {
                 gl.delete_program(id);
@@ -828,6 +844,8 @@ struct UploadedMesh {
     pos_vbo: GLuint,
     uv_vbo: GLuint,
     color_vbo: GLuint,
+    shell_vbo: GLuint,
+    shell_meta: Option<crate::shell::ShellAssetMeta>,
     index_count: usize,
     actor_idx: usize,
     paint: Option<GpuPaintDesc>,
@@ -872,6 +890,7 @@ struct ActiveShot {
     env_max_lod: f32,
     pending: VecDeque<(usize, usize, bool)>, // (frame_idx, pbo_idx, is_impact_flash)
     pbo_idx: usize,
+    ext_passes: Vec<Box<dyn crate::ext::GpuRenderPassState>>,
 }
 
 struct WorkerState {
@@ -989,6 +1008,9 @@ impl WorkerState {
             if s.vol_sky_tex != 0 {
                 self.gl.delete_texture(s.vol_sky_tex);
             }
+            for pass in &s.ext_passes {
+                pass.destroy(&self.gl);
+            }
         }
         Ok(trailing)
     }
@@ -1034,6 +1056,9 @@ impl WorkerState {
         if m.color_vbo != 0 {
             gl.delete_buffer(m.color_vbo);
         }
+        if m.shell_vbo != 0 {
+            gl.delete_buffer(m.shell_vbo);
+        }
     }
 
     fn upload_static_mesh(gl: &Gl, sm: &GpuMeshStatic, inst_vbo: GLuint) -> UploadedMesh {
@@ -1074,6 +1099,26 @@ impl WorkerState {
             0
         };
 
+        let shell_vbo = if sm.shell_mask.len() == n_verts
+            && !sm.shell_mask.is_empty()
+            && sm.shell_meta.is_some()
+        {
+            let s_vbo = gl.gen_buffer();
+            let mut packed = Vec::<[f32; 8]>::with_capacity(n_verts);
+            for i in 0..n_verts {
+                let m = sm.shell_mask[i];
+                let rp = sm.rest_pos.get(i).copied().unwrap_or([0.0; 3]);
+                packed.push([m[0], m[1], m[2], m[3], rp[0], rp[1], rp[2], 0.0]);
+            }
+            gl.bind_buffer(GL_ARRAY_BUFFER, s_vbo);
+            gl.buffer_data_slice(GL_ARRAY_BUFFER, &packed, GL_STATIC_DRAW);
+            gl.vertex_attrib_f32(10, 4, 32, 0);
+            gl.vertex_attrib_f32(11, 3, 32, 16);
+            s_vbo
+        } else {
+            0
+        };
+
         if inst_vbo != 0 {
             gl.bind_buffer(GL_ARRAY_BUFFER, inst_vbo);
             for slot in 0..5u32 {
@@ -1086,6 +1131,13 @@ impl WorkerState {
         gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &sm.indices, GL_STATIC_DRAW);
 
         gl.bind_vao(0);
+        let shell_meta = sm.shell_meta.map(|mut meta| {
+            if sm.uv0.is_empty() {
+                meta.has_uv = false;
+            }
+            meta
+        });
+
         UploadedMesh {
             vao,
             ebo,
@@ -1093,6 +1145,8 @@ impl WorkerState {
             pos_vbo,
             uv_vbo,
             color_vbo,
+            shell_vbo,
+            shell_meta,
             index_count: sm.indices.len(),
             actor_idx: sm.actor_idx,
             paint: sm.paint,
@@ -1296,6 +1350,11 @@ impl WorkerState {
             0
         };
 
+        let setup = setup;
+        let mut ext_passes = Vec::with_capacity(setup.ext_passes.len());
+        for p in &setup.ext_passes {
+            ext_passes.push(p.create_gpu_state(&self.gl, shaders::FULLSCREEN_VS)?);
+        }
         self.shot = Some(ActiveShot {
             setup,
             meshes,
@@ -1314,6 +1373,7 @@ impl WorkerState {
             env_max_lod: 0.0,
             pending: VecDeque::new(),
             pbo_idx: 0,
+            ext_passes,
         });
         Ok(())
     }
@@ -1333,6 +1393,7 @@ impl WorkerState {
         gl.u1f(prog, "u_view_focal", focal as f32);
         gl.u2f(prog, "u_view_size", [w as f32, h as f32]);
         gl.u1i(prog, "u_view_ortho", i32::from(view.ortho));
+        gl.u1f(prog, "u_view_near", view.near.max(crate::shot::NEAR) as f32);
         gl.u2f(
             prog,
             "u_view_range",
@@ -1827,6 +1888,11 @@ impl WorkerState {
 
         // 5. Scene FBO (sw x sh) — Bake physical volumetric sky buffer if enabled, then Backdrop + Analytical Floor
         let use_vol_sky = shot.vol_sky_tex != 0;
+        let has_pre_opaque = shot
+            .ext_passes
+            .iter()
+            .any(|p| p.stage() == crate::ext::RenderStage::PreOpaque);
+        let sky_tonemapped = use_vol_sky || has_pre_opaque;
         if let Some(atmo) = film.atmosphere
             && use_vol_sky
         {
@@ -1936,6 +2002,34 @@ impl WorkerState {
 
         gl.bind_vao(self.empty_vao);
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
+
+        // 5b. Registered extension PreOpaque passes (e.g. Pro cosmos volumetric/planet pass)
+        let ext_view = crate::ext::RenderViewUniforms {
+            time: input.time,
+            frame: input.frame,
+            width: sw,
+            height: sh,
+            focal: input.view.focal as f32,
+            near: input.view.near.max(crate::shot::NEAR) as f32,
+            far: input.view.range[1] as f32,
+            eye: input.view.eye.a(),
+            view_right: input.view.right.a().map(|v| v as f32),
+            view_up: input.view.up.a().map(|v| v as f32),
+            view_back: input.view.back.a().map(|v| v as f32),
+            key_dir: input.lights.dir[0],
+            key_color: input.lights.color[0],
+            key_intensity: input.lights.intensity[0],
+            exposure: input.lights.exposure,
+        };
+        for (idx, pass) in shot.ext_passes.iter().enumerate() {
+            if pass.stage() == crate::ext::RenderStage::PreOpaque {
+                let payload = input
+                    .ext_frames
+                    .get(idx)
+                    .map(|b| (&**b) as &dyn std::any::Any);
+                pass.draw(gl, &ext_view, payload, self.empty_vao);
+            }
+        }
 
         // 6. Main Opaque Geometry Pass
         gl.enable(GL_DEPTH_TEST);
@@ -2460,6 +2554,100 @@ impl WorkerState {
             draw_mesh(mf_idx, mf, false);
         }
 
+        let has_dynamic_shells = input.meshes.iter().any(|mf| {
+            mf.blended_indices.is_none()
+                && mf.shell_state.is_some()
+                && shot
+                    .meshes
+                    .get(mf.static_id)
+                    .is_some_and(|um| um.shell_vbo != 0 && um.shell_meta.is_some())
+        });
+        if has_dynamic_shells {
+            let shell_prog = progs.shell_scene(gl)?;
+            gl.use_program(shell_prog);
+            bind_lighting(shell_prog);
+            gl.disable(GL_CULL_FACE);
+            gl.enable(GL_DEPTH_TEST);
+            gl.depth_func(GL_LESS);
+            gl.depth_mask(true);
+            gl.disable(GL_BLEND);
+
+            for mf in &input.meshes {
+                if mf.blended_indices.is_some() {
+                    continue;
+                }
+                let Some(st) = mf.shell_state else {
+                    continue;
+                };
+                let um = &shot.meshes[mf.static_id];
+                let Some(meta) = um.shell_meta else {
+                    continue;
+                };
+                if um.shell_vbo == 0 || um.index_count == 0 {
+                    continue;
+                }
+                let active_paint = mf.paint_override.as_ref().or(um.paint.as_ref());
+                let mat_rgb = if let Some(c) = mf.mat_mod.color {
+                    c
+                } else if let Some(p) = active_paint {
+                    [p.factor[0] as f32, p.factor[1] as f32, p.factor[2] as f32]
+                } else {
+                    [0.74, 0.65, 0.49]
+                };
+                let mask_id_raw = (1 + mf.node_offset + um.node).wrapping_mul(0x9e3779);
+                let mask_rgb = [
+                    ((mask_id_raw) & 0xFF) as f32 / 255.0,
+                    ((mask_id_raw >> 8) & 0xFF) as f32 / 255.0,
+                    ((mask_id_raw >> 16) & 0xFF) as f32 / 255.0,
+                ];
+                let mid_u16 = (((mf.node_offset + um.node) % 65534) + 1) as f32;
+
+                gl.u1i(shell_prog, "u_layers", st.layers as i32);
+                gl.u1f(shell_prog, "u_length", meta.length);
+                gl.u1f(shell_prog, "u_density", meta.density);
+                gl.u1f(shell_prog, "u_clump", meta.clump);
+                gl.u1f(shell_prog, "u_taper", meta.taper);
+                gl.u1f(shell_prog, "u_curl", meta.curl);
+                gl.u3f(shell_prog, "u_flow", meta.flow);
+                gl.u3f(shell_prog, "u_gravity", meta.gravity);
+                gl.u1f(shell_prog, "u_ao", meta.ao);
+                gl.u3f(shell_prog, "u_base_color", meta.base_color);
+                gl.u3f(shell_prog, "u_tip_color", meta.tip_color);
+                gl.u3f(shell_prog, "u_mat_base_rgb", mat_rgb);
+                gl.u1f(shell_prog, "u_material_tint", st.material_tint);
+                gl.u1f(shell_prog, "u_coord_scale", meta.coord_scale);
+                gl.u1f(shell_prog, "u_seed", (meta.seed % 10_000) as f32);
+                gl.u1i(shell_prog, "u_has_uv", i32::from(meta.has_uv));
+
+                gl.u3f(shell_prog, "u_pivot", st.pivot);
+                gl.u3f(shell_prog, "u_rot_x", st.rot_cols[0]);
+                gl.u3f(shell_prog, "u_rot_y", st.rot_cols[1]);
+                gl.u3f(shell_prog, "u_rot_z", st.rot_cols[2]);
+                gl.u3f(shell_prog, "u_inertia_lin", st.inertia_lin);
+                gl.u3f(shell_prog, "u_inertia_ang", st.inertia_ang);
+                gl.u3f(shell_prog, "u_wind", st.wind);
+                gl.u1f(shell_prog, "u_wind_gust", st.wind_gust);
+                gl.u1f(shell_prog, "u_wind_freq", st.wind_freq);
+                gl.u1f(shell_prog, "u_time", st.time);
+                gl.u3f(shell_prog, "u_mask_rgb", mask_rgb);
+                gl.u1f(shell_prog, "u_mask_id", mid_u16);
+                gl.u1f(
+                    shell_prog,
+                    "u_hero_mask",
+                    if mf.node_offset == 0 { 1.0 } else { 0.0 },
+                );
+
+                gl.bind_vao(um.vao);
+                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+                gl.draw_elements_instanced_u32(
+                    GL_TRIANGLES,
+                    um.index_count as i32,
+                    st.layers as i32,
+                );
+            }
+            gl.use_program(mesh_prog);
+        }
+
         if !shot.setup.terrain_mesh_ids.is_empty() {
             let default_mod = GpuFrameMatMod {
                 opacity: 1.0,
@@ -2825,6 +3013,17 @@ impl WorkerState {
             }
             gl.disable(GL_BLEND);
             gl.depth_mask(true);
+        }
+
+        // 9b. Registered extension PostVfx passes (e.g. volumetric smoke/refraction/schlieren)
+        for (idx, pass) in shot.ext_passes.iter().enumerate() {
+            if pass.stage() == crate::ext::RenderStage::PostVfx {
+                let payload = input
+                    .ext_frames
+                    .get(idx)
+                    .map(|b| (&**b) as &dyn std::any::Any);
+                pass.draw(gl, &ext_view, payload, self.empty_vao);
+            }
         }
 
         // 10. Supersample Resolve (ss == 2 -> w x h)
@@ -3276,7 +3475,7 @@ impl WorkerState {
                 gl.u1f(st_prog, "u_ghosts", lens.anamorphic_ghosts);
                 gl.u1i(st_prog, "u_tone", i32::from(film.tone));
                 gl.u1i(st_prog, "u_tone_mode", film.tone_mode);
-                gl.u1i(st_prog, "u_tonemap_sky", i32::from(use_vol_sky));
+                gl.u1i(st_prog, "u_tonemap_sky", i32::from(sky_tonemapped));
                 gl.draw_arrays(GL_TRIANGLES, 0, 3);
                 gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
                 gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -3428,7 +3627,7 @@ impl WorkerState {
             gl.u1f(progs.tonemap_grade, "u_exposure", input.lights.exposure);
             gl.u1i(progs.tonemap_grade, "u_tone", i32::from(film.tone));
             gl.u1i(progs.tonemap_grade, "u_tone_mode", film.tone_mode);
-            gl.u1i(progs.tonemap_grade, "u_tonemap_sky", i32::from(use_vol_sky));
+            gl.u1i(progs.tonemap_grade, "u_tonemap_sky", i32::from(sky_tonemapped));
             if let Some([lift, gamma, gain]) = film.balance {
                 gl.u1i(progs.tonemap_grade, "u_has_balance", 1);
                 gl.u3f(progs.tonemap_grade, "u_lift", lift);
