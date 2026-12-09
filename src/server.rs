@@ -427,7 +427,7 @@ impl Runtime {
     fn submit(&self, j: &J) -> R<J> {
         crate::validate(j)?;
         let op = j["op"].s()?;
-        let exec = crate::ops::find(op).map(|d| &d.exec);
+        let exec = crate::ops::lookup(op).and_then(|o| o.def()).map(|d| &d.exec);
         if matches!(exec, Some(crate::ops::Exec::JobControl)) {
             let result = self.jobs.control(j);
             if op == "job-cancel" {
@@ -460,7 +460,7 @@ impl Runtime {
     }
     fn execute(&self, j: &J) -> R<J> {
         if matches!(
-            crate::ops::find(j["op"].s()?).map(|d| &d.exec),
+            crate::ops::lookup(j["op"].s()?).and_then(|o| o.def()).map(|d| &d.exec),
             Some(crate::ops::Exec::Batch)
         ) {
             // Coordinators wait for leaf permits, so they need a separate limit.
@@ -478,7 +478,20 @@ impl Runtime {
             self.evaluate(j, false)
         }
     }
-    fn execute_inspect(&self, job: &J) -> R<J> {
+    pub(crate) fn score(&self, job: &J) -> R<J> {
+        let m = self.cache.get(Path::new(job["model"].s()?))?;
+        let load = |p: &Path| self.cache.get(p);
+        crate::quality::score_with_loader(&m, job, &load)
+    }
+    pub(crate) fn undo(&self, job: &J) -> R<J> {
+        let m = self.cache.get(Path::new(job["model"].s()?))?;
+        let (res, invalidated) = crate::tx::execute_undo(job, m, &self.tx)?;
+        if let Some(p) = invalidated {
+            self.cache.invalidate(&p);
+        }
+        Ok(res)
+    }
+    pub(crate) fn inspect(&self, job: &J) -> R<J> {
         let src_path = Path::new(job["model"].s()?);
         let compact = job["compact"] == J::Bool(true);
         let deep = match &job["deep"] {
@@ -509,11 +522,13 @@ impl Runtime {
         system::check_canceled()?;
         crate::validate(job)?;
         let kind = job["op"].s()?;
-        let uses_render_slot = (crate::ops::meta(kind).is_some_and(|m| m.uses_render_slot)
+        let op = crate::ops::lookup(kind).ok_or("unknown op")?;
+        let uses_render_slot = (op.meta().uses_render_slot
             || (kind == "score" && job["video"] != J::Null))
             && !(kind == "shot" && crate::shot::tracks_only(job));
-        let def = crate::ops::find(kind);
-        let fast = job["dry_run"] == J::Bool(true) || def.is_some_and(|d| d.fast);
+        let def = op.def();
+        let dry = job["dry_run"] == J::Bool(true);
+        let fast = dry || def.is_some_and(|d| d.fast);
         let _permit = if fast {
             None
         } else if uses_render_slot {
@@ -522,37 +537,20 @@ impl Runtime {
             Some(self.compute.take()?)
         };
         let _work = (!fast).then(crate::parallel::enter_job);
-        if matches!(def.map(|d| &d.exec), Some(crate::ops::Exec::Forma)) {
-            if !in_batch && job["async"] == J::Bool(true) && job["dry_run"] != J::Bool(true) {
-                return crate::forma::async_execute(job);
-            }
-            return crate::forma::execute(job);
-        }
-        if job["dry_run"] == J::Bool(true) {
+        use crate::ops::Exec;
+        // Forma plans its own dry run
+        if dry && !matches!(def.map(|d| &d.exec), Some(Exec::Forma)) {
             crate::validate::inputs(job, &Default::default())?;
             let mut plan = obj([("status", st("planned")), ("op", st(kind))]);
-            let data = match def {
-                Some(d) if d.dry_preview
-                    && (d.analysis_mode.is_none() || crate::ops::is_analysis(kind, &job["mode"])) =>
+            let data = match def.map(|d| &d.exec) {
+                Some(Exec::Job { run, preview: true }) => Some(run(job)?),
+                Some(Exec::Runtime { run, preview: true }) => Some(run(self, job)?),
+                Some(Exec::Model(spec))
+                    if spec.preview
+                        && (spec.analysis_mode.is_none() || spec.is_analysis(&job["mode"])) =>
                 {
-                    match &d.exec {
-                        crate::ops::Exec::Job(execute) => Some(execute(job)?),
-                        crate::ops::Exec::Model(_) => {
-                            let m = self.cache.get(Path::new(job["model"].s()?))?;
-                            Some(run(job, &m)?)
-                        }
-                        crate::ops::Exec::Inspect => Some(self.execute_inspect(job)?),
-                        crate::ops::Exec::Score => {
-                            let m = self.cache.get(Path::new(job["model"].s()?))?;
-                            let load = |p: &Path| self.cache.get(p);
-                            Some(crate::quality::score_with_loader(&m, job, &load)?)
-                        }
-                        crate::ops::Exec::Loader(_)
-                        | crate::ops::Exec::Batch
-                        | crate::ops::Exec::JobControl
-                        | crate::ops::Exec::Forma
-                        | crate::ops::Exec::Undo => None,
-                    }
+                    let m = self.cache.get(Path::new(job["model"].s()?))?;
+                    Some((spec.run)(&m, job)?)
                 }
                 _ => None,
             };
@@ -562,12 +560,11 @@ impl Runtime {
 
             return Ok(plan);
         }
-    if let Some(reg) = crate::ext::current()
-        && let Some(handler) = reg.find_op(kind)
-    {
-        return handler.execute(job);
-    }
-    let standalone_score = !in_batch && crate::ops::metrics_sidecar(kind, job, &J::Null);
+        let def = match op {
+            crate::ops::Op::Ext(handler) => return handler.execute(job),
+            crate::ops::Op::Builtin(def) => def,
+        };
+        let standalone_score = !in_batch && crate::ops::metrics_sidecar(kind, job, &J::Null);
         let score_path = if standalone_score {
             let p = Path::new(job["output"].s()?).with_extension("metrics.json");
             if p.exists() {
@@ -578,32 +575,26 @@ impl Runtime {
             None
         };
         let load = |p: &Path| self.cache.get(p);
-        let mut result = match def.map(|d| &d.exec) {
-            Some(crate::ops::Exec::Job(execute)) => execute(job)?,
-            Some(crate::ops::Exec::Loader(execute)) => execute(job, &load)?,
-            Some(crate::ops::Exec::Inspect) => self.execute_inspect(job)?,
-            Some(crate::ops::Exec::Score) => {
-                let m = self.cache.get(Path::new(job["model"].s()?))?;
-                let load_fn = |p: &Path| self.cache.get(p);
-                crate::quality::score_with_loader(&m, job, &load_fn)?
+        let mut result = match &def.exec {
+            Exec::Job { run, .. } => run(job)?,
+            Exec::Loader(run) => run(job, &load)?,
+            Exec::Runtime { run, .. } => run(self, job)?,
+            Exec::Forma => {
+                return if !in_batch && job["async"] == J::Bool(true) && !dry {
+                    crate::forma::async_execute(job)
+                } else {
+                    crate::forma::execute(job)
+                };
             }
-            Some(crate::ops::Exec::Undo) => {
-                let m = self.cache.get(Path::new(job["model"].s()?))?;
-                let (res, invalidated) = crate::tx::execute_undo(job, m, &self.tx)?;
-                if let Some(p) = invalidated {
-                    self.cache.invalidate(&p);
-                }
-                res
-            }
-            Some(crate::ops::Exec::Forma | crate::ops::Exec::Batch | crate::ops::Exec::JobControl) => {
+            Exec::Batch | Exec::JobControl => {
                 return fail(&format!("{kind} cannot run as a leaf job"));
             }
-            Some(crate::ops::Exec::Model(_)) | None => {
+            Exec::Model(spec) => {
                 let src_path = Path::new(job["model"].s()?);
                 let m = self.cache.get(src_path)?;
-                let motion = def.map_or(crate::ops::MotionEdit::None, |d| d.motion);
-                let is_motion_mut = motion != crate::ops::MotionEdit::None
-                    && !crate::ops::is_analysis(kind, &job["mode"]);
+                let motion = spec.motion;
+                let is_motion_mut =
+                    motion != crate::ops::MotionEdit::None && !spec.is_analysis(&job["mode"]);
                 let snap = if is_motion_mut && let Ok(out_s) = job["output"].s() {
                     let out_p = Path::new(out_s);
                     let mut store = self.tx.lock().unwrap();
@@ -616,7 +607,7 @@ impl Runtime {
                     None
                 };
 
-                let mut res = run(job, &m)?;
+                let mut res = (spec.run)(&m, job)?;
 
                 if let Some(snap) = snap {
                     let cp_id = self.tx.lock().unwrap().commit(snap, m.clone());
@@ -683,7 +674,10 @@ impl Runtime {
 }
 pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
     let op = j["op"].s().unwrap_or("?");
-    let synchronous = !op.starts_with("job-") && j["async"] != J::Bool(true);
+    let job_control = crate::ops::lookup(op)
+        .and_then(|o| o.def())
+        .is_some_and(|d| matches!(d.exec, crate::ops::Exec::JobControl));
+    let synchronous = !job_control && j["async"] != J::Bool(true);
     system::begin(synchronous);
     let result = runtime.submit(j);
     let mut metrics = system::end();
@@ -837,6 +831,42 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extension_ops_share_the_builtin_dispatch_path() -> R<()> {
+        struct Echo;
+        impl crate::ext::CustomOpHandler for Echo {
+            fn spec(&self) -> crate::ext::CustomOpSpec {
+                crate::ext::CustomOpSpec {
+                    op: "echo-ext",
+                    domain: "pipeline",
+                    summary: "",
+                    schema: parse(br#"{"type":"object","required":[],"properties":{"op":{},"dry_run":{},"output_json":{}}}"#).unwrap(),
+                    result_schema: None,
+                    uses_render_slot: true,
+                    batch_product: Some(("assets", "json")),
+                }
+            }
+            fn execute(&self, _: &J) -> R<J> {
+                Ok(st("ran"))
+            }
+        }
+        let mut reg = crate::ext::ExtensionRegistry::new();
+        reg.register_op(Echo);
+        crate::ext::with_test_registry(reg, || -> R<()> {
+            assert!(crate::ops::meta("echo-ext").is_some_and(|m| m.uses_render_slot));
+            assert_eq!(crate::ops::batch_product("echo-ext", &J::Null), Some(("assets", "json")));
+            let rt = Runtime::new(1, 1);
+            let dry = rt.evaluate(&parse(br#"{"op":"echo-ext","dry_run":true}"#)?, false)?;
+            assert_eq!(dry, parse(br#"{"status":"planned","op":"echo-ext"}"#)?);
+            let out = std::env::temp_dir().join(format!("formframe-ext-{}.json", std::process::id()));
+            let mut job = parse(br#"{"op":"echo-ext"}"#)?;
+            job["output_json"] = st(&out.to_string_lossy());
+            assert_eq!(rt.evaluate(&job, false)?, st("ran"));
+            // extension results are returned, not written by the server
+            assert!(!out.exists());
+            Ok(())
+        })
+    }
     #[test]
     fn pipe_suffix_validation() {
         for name in ["", "a/b", "a.b", "é", &"x".repeat(49)] {

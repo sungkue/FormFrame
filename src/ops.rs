@@ -8,22 +8,46 @@ pub struct OpMeta {
     pub needs_ffmpeg_hash: bool,
     pub needs_forma_hash: bool,
     pub batch_product: Option<(&'static str, &'static str)>,
-    pub writes_metrics_sidecar: bool,
+    pub metrics_sidecar: Sidecar,
+}
+
+// `<output>.metrics.json`, scored right after the op writes its clip
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sidecar {
+    None,
+    Always,
+    // only when the job or its batch action supplies `config`
+    WithConfig,
 }
 
 pub type Load<'a> = &'a dyn Fn(&Path) -> R<Arc<Model>>;
 
+// `preview`: a dry run returns the op's result, not only a plan
 pub enum Exec {
-    Job(fn(&J) -> R<J>),
+    Job {
+        run: fn(&J) -> R<J>,
+        preview: bool,
+    },
     Loader(fn(&J, Load<'_>) -> R<J>),
-    Model(fn(&Model, &J) -> R<J>),
+    Model(ModelExec),
+    // needs the server's model cache or transaction log
+    Runtime {
+        run: fn(&crate::server::Runtime, &J) -> R<J>,
+        preview: bool,
+    },
     // run by the server itself
     Batch,
     JobControl,
     Forma,
-    Inspect,
-    Score,
-    Undo,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CamerasOut {
+    None,
+    // job.cameras is written, not read; batch places it beside the product
+    Field,
+    // the product is the camera file
+    Product,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,20 +67,41 @@ pub enum HookFields {
     All,
 }
 
+pub struct ModelExec {
+    pub run: fn(&Model, &J) -> R<J>,
+    pub preview: bool,
+    // `mode` value that makes the op read-only
+    pub analysis_mode: Option<&'static str>,
+    pub motion: MotionEdit,
+}
+
+impl ModelExec {
+    pub fn is_analysis(&self, mode: &J) -> bool {
+        self.analysis_mode.is_some_and(|v| mode.s().ok() == Some(v))
+    }
+}
+
+const fn model(run: fn(&Model, &J) -> R<J>) -> ModelExec {
+    ModelExec {
+        run,
+        preview: false,
+        analysis_mode: None,
+        motion: MotionEdit::None,
+    }
+}
+
 pub struct OpDef {
     pub name: &'static str,
     pub domain: &'static str,
     pub meta: OpMeta,
     pub exec: Exec,
     pub fast: bool,
-    pub dry_preview: bool,
-    pub analysis_mode: Option<&'static str>,
-    pub motion: MotionEdit,
     pub compact_flag: bool,
     pub batch_defaults: &'static [&'static str],
     pub check: Option<fn(&J) -> R<()>>,
     pub async_check: Option<fn(&J) -> R<()>>,
     pub hook_fields: HookFields,
+    pub cameras: CamerasOut,
 }
 
 impl OpMeta {
@@ -65,7 +110,7 @@ impl OpMeta {
         needs_ffmpeg_hash: false,
         needs_forma_hash: false,
         batch_product: None,
-        writes_metrics_sidecar: false,
+        metrics_sidecar: Sidecar::None,
     };
 }
 
@@ -82,14 +127,12 @@ const fn row(name: &'static str, domain: &'static str, exec: Exec) -> OpDef {
         meta: OpMeta::NONE,
         exec,
         fast: false,
-        dry_preview: false,
-        analysis_mode: None,
-        motion: MotionEdit::None,
         compact_flag: false,
         batch_defaults: &[],
         check: None,
         async_check: None,
         hook_fields: HookFields::None,
+        cameras: CamerasOut::None,
     }
 }
 pub static OPS: &[OpDef] = &[
@@ -112,7 +155,7 @@ pub static OPS: &[OpDef] = &[
         ..row(
             "mesh-polish",
             "modeling",
-            Exec::Model(crate::mesh_polish::execute),
+            Exec::Model(model(crate::mesh_polish::execute)),
         )
     },
     OpDef {
@@ -122,7 +165,11 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("assets", "glb")),
             ..OpMeta::NONE
         },
-        ..row("retopo", "modeling", Exec::Model(crate::retopo::execute))
+        ..row(
+            "retopo",
+            "modeling",
+            Exec::Model(model(crate::retopo::execute)),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -151,10 +198,16 @@ pub static OPS: &[OpDef] = &[
     },
     OpDef {
         fast: true,
-        dry_preview: true,
         compact_flag: true,
         batch_defaults: &["output_mode", "max_issues"],
-        ..row("mesh-qa", "modeling", Exec::Model(crate::mesh_qa::execute))
+        ..row(
+            "mesh-qa",
+            "modeling",
+            Exec::Model(ModelExec {
+                preview: true,
+                ..model(crate::mesh_qa::execute)
+            }),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -167,7 +220,7 @@ pub static OPS: &[OpDef] = &[
         ..row(
             "shape-diff",
             "modeling",
-            Exec::Model(crate::shape_diff::execute),
+            Exec::Model(model(crate::shape_diff::execute)),
         )
     },
     OpDef {
@@ -175,84 +228,140 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("assets", "glb")),
             ..OpMeta::NONE
         },
-        dry_preview: true,
-        analysis_mode: Some("qa_only"),
         batch_defaults: &["output_mode", "max_issues"],
-        ..row("rig", "rigging", Exec::Model(crate::autorig::execute))
-    },
-    OpDef {
-        fast: true,
-        dry_preview: true,
-        compact_flag: true,
-        ..row("inspect", "rigging", Exec::Inspect)
-    },
-    OpDef {
-        fast: true,
-        dry_preview: true,
-        ..row("sync-check", "motion", Exec::Job(crate::stages::sync))
-    },
-    OpDef {
-        dry_preview: true,
         ..row(
-            "triangulate",
-            "motion",
-            Exec::Job(crate::multiview::triangulate),
+            "rig",
+            "rigging",
+            Exec::Model(ModelExec {
+                preview: true,
+                analysis_mode: Some("qa_only"),
+                ..model(crate::autorig::execute)
+            }),
         )
     },
     OpDef {
-        dry_preview: true,
-        ..row("contact-detect", "motion", Exec::Job(crate::stages::clean))
-    },
-    OpDef {
-        dry_preview: true,
-        ..row("mirror-fix", "motion", Exec::Job(crate::stages::clean))
+        fast: true,
+        compact_flag: true,
+        ..row(
+            "inspect",
+            "rigging",
+            Exec::Runtime {
+                run: crate::server::Runtime::inspect,
+                preview: true,
+            },
+        )
     },
     OpDef {
         fast: true,
-        dry_preview: true,
-        ..row("game-timing", "motion", Exec::Job(crate::stages::timing))
+        ..row(
+            "sync-check",
+            "motion",
+            Exec::Job {
+                run: crate::stages::sync,
+                preview: true,
+            },
+        )
+    },
+    row(
+        "triangulate",
+        "motion",
+        Exec::Job {
+            run: crate::multiview::triangulate,
+            preview: true,
+        },
+    ),
+    row(
+        "contact-detect",
+        "motion",
+        Exec::Job {
+            run: crate::stages::clean,
+            preview: true,
+        },
+    ),
+    row(
+        "mirror-fix",
+        "motion",
+        Exec::Job {
+            run: crate::stages::clean,
+            preview: true,
+        },
+    ),
+    OpDef {
+        fast: true,
+        ..row(
+            "game-timing",
+            "motion",
+            Exec::Job {
+                run: crate::stages::timing,
+                preview: true,
+            },
+        )
     },
     OpDef {
         meta: OpMeta {
             batch_product: Some(("clip", "glb")),
-            writes_metrics_sidecar: true,
+            metrics_sidecar: Sidecar::Always,
             ..OpMeta::NONE
         },
-        motion: MotionEdit::Edit,
         batch_defaults: &["config", "thresholds"],
-        ..row("retarget", "motion", Exec::Model(crate::motion::retarget))
+        ..row(
+            "retarget",
+            "motion",
+            Exec::Model(ModelExec {
+                motion: MotionEdit::Edit,
+                ..model(crate::motion::retarget)
+            }),
+        )
     },
     OpDef {
         meta: OpMeta {
             needs_ffmpeg_hash: true,
             batch_product: Some(("clip", "glb")),
-            writes_metrics_sidecar: true,
+            metrics_sidecar: Sidecar::Always,
             ..OpMeta::NONE
         },
-        motion: MotionEdit::FromSourceClip,
-        ..row("align", "motion", Exec::Model(crate::reference::align))
+        ..row(
+            "align",
+            "motion",
+            Exec::Model(ModelExec {
+                motion: MotionEdit::FromSourceClip,
+                ..model(crate::reference::align)
+            }),
+        )
     },
     OpDef {
         meta: OpMeta {
             batch_product: Some(("clip", "glb")),
-            writes_metrics_sidecar: true,
+            metrics_sidecar: Sidecar::Always,
             ..OpMeta::NONE
         },
-        dry_preview: true,
-        analysis_mode: Some("extract"),
-        motion: MotionEdit::FromSourceClip,
-        ..row("root-motion", "motion", Exec::Model(crate::stages::root))
+        ..row(
+            "root-motion",
+            "motion",
+            Exec::Model(ModelExec {
+                preview: true,
+                analysis_mode: Some("extract"),
+                motion: MotionEdit::FromSourceClip,
+                ..model(crate::stages::root)
+            }),
+        )
     },
     OpDef {
         meta: OpMeta {
             batch_product: Some(("clip", "glb")),
-            writes_metrics_sidecar: true,
+            metrics_sidecar: Sidecar::WithConfig,
             ..OpMeta::NONE
         },
-        motion: MotionEdit::FromSourceClip,
         batch_defaults: &["config", "thresholds"],
         check: Some(crate::validate::ik_rules),
-        ..row("clip-edit", "motion", Exec::Model(crate::clip_edit::edit))
+        ..row(
+            "clip-edit",
+            "motion",
+            Exec::Model(ModelExec {
+                motion: MotionEdit::FromSourceClip,
+                ..model(crate::clip_edit::edit)
+            }),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -262,10 +371,11 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         check: Some(crate::validate::pyramid_rules),
+        cameras: CamerasOut::Product,
         ..row(
             "calibrate-camera",
             "motion",
-            Exec::Model(crate::silhouette::calibrate),
+            Exec::Model(model(crate::silhouette::calibrate)),
         )
     },
     OpDef {
@@ -275,23 +385,38 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("clip", "glb")),
             ..OpMeta::NONE
         },
-        motion: MotionEdit::Edit,
         batch_defaults: &["config", "thresholds"],
         check: Some(crate::validate::pyramid_rules),
         ..row(
             "silhouette-fit",
             "motion",
-            Exec::Model(crate::silhouette::fit),
+            Exec::Model(ModelExec {
+                motion: MotionEdit::Edit,
+                ..model(crate::silhouette::fit)
+            }),
         )
     },
     OpDef {
         fast: true,
-        dry_preview: true,
-        ..row("sample", "motion", Exec::Model(crate::sample))
+        ..row(
+            "sample",
+            "motion",
+            Exec::Model(ModelExec {
+                preview: true,
+                ..model(crate::sample)
+            }),
+        )
     },
     OpDef {
         fast: true,
-        ..row("undo", "motion", Exec::Undo)
+        ..row(
+            "undo",
+            "motion",
+            Exec::Runtime {
+                run: crate::server::Runtime::undo,
+                preview: false,
+            },
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -316,7 +441,12 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         async_check: Some(crate::validate::size_async_rules),
-        ..row("start", "lookdev", Exec::Model(crate::render::render))
+        cameras: CamerasOut::Field,
+        ..row(
+            "start",
+            "lookdev",
+            Exec::Model(model(crate::render::render)),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -325,7 +455,11 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         async_check: Some(crate::validate::size_async_rules),
-        ..row("sheet", "lookdev", Exec::Model(crate::render::render))
+        ..row(
+            "sheet",
+            "lookdev",
+            Exec::Model(model(crate::render::render)),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -336,7 +470,7 @@ pub static OPS: &[OpDef] = &[
         ..row(
             "motion-sheet",
             "lookdev",
-            Exec::Model(crate::motion_sheet::execute),
+            Exec::Model(model(crate::motion_sheet::execute)),
         )
     },
     OpDef {
@@ -347,7 +481,11 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         async_check: Some(crate::validate::size_async_rules),
-        ..row("compare", "lookdev", Exec::Model(crate::render::render))
+        ..row(
+            "compare",
+            "lookdev",
+            Exec::Model(model(crate::render::render)),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -358,7 +496,11 @@ pub static OPS: &[OpDef] = &[
         },
         batch_defaults: &["output_mode", "max_issues"],
         async_check: Some(crate::validate::size_async_rules),
-        ..row("trails", "lookdev", Exec::Model(crate::render::render))
+        ..row(
+            "trails",
+            "lookdev",
+            Exec::Model(model(crate::render::render)),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -366,7 +508,11 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("sheets", "png")),
             ..OpMeta::NONE
         },
-        ..row("shell", "lookdev", Exec::Model(crate::shell::execute))
+        ..row(
+            "shell",
+            "lookdev",
+            Exec::Model(model(crate::shell::execute)),
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -375,8 +521,14 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("video", "mp4")),
             ..OpMeta::NONE
         },
-        dry_preview: true,
-        ..row("edit", "cinematic", Exec::Job(crate::edit::execute))
+        ..row(
+            "edit",
+            "cinematic",
+            Exec::Job {
+                run: crate::edit::execute,
+                preview: true,
+            },
+        )
     },
     OpDef {
         batch_defaults: &["output_mode", "max_issues"],
@@ -393,7 +545,14 @@ pub static OPS: &[OpDef] = &[
             needs_ffmpeg_hash: true,
             ..OpMeta::NONE
         },
-        ..row("beat-detect", "cinematic", Exec::Job(crate::audio::execute))
+        ..row(
+            "beat-detect",
+            "cinematic",
+            Exec::Job {
+                run: crate::audio::execute,
+                preview: false,
+            },
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -405,7 +564,10 @@ pub static OPS: &[OpDef] = &[
         ..row(
             "reference",
             "cinematic",
-            Exec::Job(crate::reference::review),
+            Exec::Job {
+                run: crate::reference::review,
+                preview: false,
+            },
         )
     },
     OpDef {
@@ -415,19 +577,38 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("sheets", "png")),
             ..OpMeta::NONE
         },
-        ..row("overlay", "cinematic", Exec::Job(crate::reference::review))
+        ..row(
+            "overlay",
+            "cinematic",
+            Exec::Job {
+                run: crate::reference::review,
+                preview: false,
+            },
+        )
     },
     row("batch", "pipeline", Exec::Batch),
     OpDef {
-        dry_preview: true,
         batch_defaults: &["config", "thresholds", "output_mode", "max_issues"],
         hook_fields: HookFields::PhysicsScene,
-        ..row("score", "pipeline", Exec::Score)
+        ..row(
+            "score",
+            "pipeline",
+            Exec::Runtime {
+                run: crate::server::Runtime::score,
+                preview: true,
+            },
+        )
     },
     OpDef {
-        dry_preview: true,
         batch_defaults: &["output_mode", "max_issues"],
-        ..row("diff", "pipeline", Exec::Model(crate::quality::diff))
+        ..row(
+            "diff",
+            "pipeline",
+            Exec::Model(ModelExec {
+                preview: true,
+                ..model(crate::quality::diff)
+            }),
+        )
     },
     row("job-status", "pipeline", Exec::JobControl),
     row("job-wait", "pipeline", Exec::JobControl),
@@ -437,40 +618,105 @@ pub static OPS: &[OpDef] = &[
 pub fn find(op: &str) -> Option<&'static OpDef> {
     OPS.iter().find(|d| d.name == op)
 }
-pub fn is_analysis(op: &str, mode: &J) -> bool {
-    find(op)
-        .and_then(|d| d.analysis_mode)
-        .is_some_and(|v| mode.s().ok() == Some(v))
-}
-pub fn meta(op: &str) -> Option<OpMeta> {
-    if let Some(def) = find(op) {
-        return Some(def.meta);
+impl OpDef {
+    pub fn is_analysis(&self, mode: &J) -> bool {
+        matches!(&self.exec, Exec::Model(m) if m.is_analysis(mode))
     }
+}
+pub enum Op {
+    Builtin(&'static OpDef),
+    Ext(Arc<dyn crate::ext::CustomOpHandler>),
+}
+// a registered extension op wins over a built-in op of the same name
+pub fn lookup(op: &str) -> Option<Op> {
     if let Some(reg) = crate::ext::current()
         && let Some(h) = reg.find_op(op)
     {
-        let spec = h.spec();
-        return Some(OpMeta {
-            uses_render_slot: spec.uses_render_slot,
-            batch_product: spec.batch_product,
-            ..OpMeta::NONE
-        });
+        return Some(Op::Ext(h.clone()));
     }
-    None
+    find(op).map(Op::Builtin)
+}
+impl Op {
+    pub fn def(&self) -> Option<&'static OpDef> {
+        match self {
+            Op::Builtin(d) => Some(d),
+            Op::Ext(_) => None,
+        }
+    }
+    pub fn meta(&self) -> OpMeta {
+        match self {
+            Op::Builtin(d) => d.meta,
+            Op::Ext(h) => {
+                let spec = h.spec();
+                OpMeta {
+                    uses_render_slot: spec.uses_render_slot,
+                    batch_product: spec.batch_product,
+                    ..OpMeta::NONE
+                }
+            }
+        }
+    }
+}
+pub fn cameras_out(op: &str) -> CamerasOut {
+    lookup(op)
+        .and_then(|o| o.def())
+        .map_or(CamerasOut::None, |d| d.cameras)
+}
+pub fn meta(op: &str) -> Option<OpMeta> {
+    lookup(op).map(|o| o.meta())
 }
 
 pub fn metrics_sidecar(op: &str, job: &J, inherited_config: &J) -> bool {
-    meta(op).is_some_and(|m| m.writes_metrics_sidecar)
-        && job["mode"].s().ok() != Some("extract")
-        && (op != "clip-edit" || job["config"] != J::Null || *inherited_config != J::Null)
+    let Some(def) = lookup(op).and_then(|o| o.def()) else {
+        return false;
+    };
+    !def.is_analysis(&job["mode"])
+        && match def.meta.metrics_sidecar {
+            Sidecar::None => false,
+            Sidecar::Always => true,
+            Sidecar::WithConfig => job["config"] != J::Null || *inherited_config != J::Null,
+        }
 }
 
 pub fn batch_product(op: &str, mode: &J) -> Option<(&'static str, &'static str)> {
-    if is_analysis(op, mode) {
+    let op = lookup(op)?;
+    if op.def().is_some_and(|d| d.is_analysis(mode)) {
         return None;
     }
-    meta(op)?.batch_product
+    op.meta().batch_product
 }
+// Top-level path fields. Inputs first, in the order `validate::inputs` reports a missing one.
+pub(crate) const INPUT_FIELDS: [&str; 17] = [
+    "model",
+    "high",
+    "low",
+    "tool_path",
+    "tracks",
+    "mapping",
+    "cameras",
+    "mask_video",
+    "video",
+    "audio",
+    "views",
+    "views2d",
+    "timing",
+    "config",
+    "thresholds",
+    "contacts",
+    "initial_state",
+];
+const OTHER_PATH_FIELDS: [&str; 10] = [
+    "output",
+    "output_overlay",
+    "output_json",
+    "camera_out",
+    "light_track_out",
+    "humanoid_rig",
+    "root_dir",
+    "export",
+    "state_out",
+    "events_out",
+];
 pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
     let absolute = |s: &str| -> R<J> {
         if s.starts_with('@') {
@@ -487,35 +733,7 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         };
         j["cwd"] = st(&std::path::absolute(dir.join(cwd))?.to_string_lossy());
     }
-    for k in [
-        "model",
-        "high",
-        "low",
-        "tool_path",
-        "tracks",
-        "mapping",
-        "output",
-        "output_overlay",
-        "output_json",
-        "camera_out",
-        "light_track_out",
-        "cameras",
-        "mask_video",
-        "video",
-        "views",
-        "views2d",
-        "config",
-        "thresholds",
-        "humanoid_rig",
-        "contacts",
-        "timing",
-        "root_dir",
-        "audio",
-        "export",
-        "initial_state",
-        "state_out",
-        "events_out",
-    ] {
+    for &k in INPUT_FIELDS.iter().chain(&OTHER_PATH_FIELDS) {
         if let Ok(s) = j[k].s() {
             j[k] = absolute(s)?
         }
@@ -585,9 +803,7 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         }
     }
     if let Some(reg) = crate::ext::current() {
-        if let Ok(op_name) = j["op"].s().map(str::to_owned)
-            && let Some(h) = reg.find_op(&op_name)
-        {
+        if let Some(Op::Ext(h)) = j["op"].s().ok().and_then(lookup) {
             h.resolve(j, dir)?;
         }
         for hook in reg.scene_hooks() {

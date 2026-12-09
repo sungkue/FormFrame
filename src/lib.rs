@@ -108,26 +108,6 @@ pub(crate) fn read_config(p: &Path) -> R<J> {
 pub fn read_json(p: &Path) -> R<J> {
     parse(&buffers::read_file(p, 4 << 20)?)
 }
-pub(crate) fn run(j: &J, m: &model::Model) -> R<J> {
-    let op = j["op"].s()?;
-    if let Some(reg) = ext::current()
-        && let Some(handler) = reg.find_op(op)
-    {
-        return handler.execute(j);
-    }
-    if let Some(ops::OpDef {
-        exec: ops::Exec::Model(execute),
-        ..
-    }) = ops::find(op)
-    {
-        return execute(m, j);
-    }
-    if ext::current().is_none() && ext::is_reserved_pro_op(op) {
-        ext::pro_required_error()
-    } else {
-        fail("unknown op")
-    }
-}
 pub(crate) fn sample(m: &model::Model, j: &J) -> R<J> {
     let clip = m.clip(j["clip"].s()?)?;
     let fps = tracks::rate(&j["fps"], 30.)?;

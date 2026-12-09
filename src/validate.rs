@@ -1,4 +1,8 @@
-use crate::{R, fail, json::*, ops::HookFields};
+use crate::{
+    R, fail,
+    json::*,
+    ops::{CamerasOut, HookFields, Op},
+};
 use std::{collections::BTreeSet, path::Path};
 fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     if let Ok(key) = s["$ref"].s() {
@@ -126,27 +130,10 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
 
 pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
     let op = j["op"].s()?;
+    let cameras = crate::ops::cameras_out(op);
     let mut paths = Vec::new();
-    for k in [
-        "model",
-        "high",
-        "low",
-        "tool_path",
-        "tracks",
-        "mapping",
-        "cameras",
-        "mask_video",
-        "video",
-        "audio",
-        "views",
-        "views2d",
-        "timing",
-        "config",
-        "thresholds",
-        "contacts",
-        "initial_state",
-    ] {
-        if (k == "cameras" && op == "start")
+    for k in crate::ops::INPUT_FIELDS {
+        if (k == "cameras" && cameras == CamerasOut::Field)
             || (k == "audio" && op == "shot" && crate::shot::tracks_only(j))
         {
             continue;
@@ -280,7 +267,10 @@ pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
     if j["fps"].f().is_ok() {
         crate::tracks::rate(&j["fps"], 30.)?;
     }
-    if let Some(check) = crate::ops::find(j["op"].s()?).and_then(|d| d.async_check) {
+    if let Some(check) = crate::ops::lookup(j["op"].s()?)
+        .and_then(|o| o.def())
+        .and_then(|d| d.async_check)
+    {
         check(j)?;
     }
     Ok(())
@@ -307,55 +297,59 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         return fail("async must be boolean");
     }
     let reg = crate::ext::current();
-    let custom_spec = reg
-        .as_ref()
-        .and_then(|r| r.find_op(op))
-        .map(|h| h.spec().schema);
-    let extended_spec: Option<J>;
-    let spec = if let Some(cs) = custom_spec.as_ref() {
-        cs
-    } else {
-        let base = &schema["$defs"][&format!("op_{op}")[..]];
-        let (merge, scene, render) = match crate::ops::find(op).map(|d| d.hook_fields) {
-            None | Some(HookFields::None) => (false, false, false),
-            Some(HookFields::Physics) => (true, false, false),
-            Some(HookFields::PhysicsScene) => (true, true, false),
-            Some(HookFields::All) => (true, true, true),
-        };
-        if let Some(r) = reg.as_ref()
-            && *base != J::Null
-            && merge
-            && (!r.physics_hooks().is_empty()
-                || !r.render_hooks().is_empty()
-                || !r.scene_hooks().is_empty())
-        {
-            let mut merged = base.clone();
-            if let J::Obj(props) = &mut merged["properties"] {
-                for p in r.physics_hooks() {
-                    if let Some(f) = p.shot_field() {
-                        props.entry(f.to_owned()).or_insert_with(|| obj([]));
+    let found = crate::ops::lookup(op);
+    let def = found.as_ref().and_then(|o| o.def());
+    let null = J::Null;
+    let custom_spec: J;
+    let extended_spec: J;
+    let spec = match &found {
+        None => &null,
+        Some(Op::Ext(h)) => {
+            custom_spec = h.spec().schema;
+            &custom_spec
+        }
+        Some(Op::Builtin(d)) => {
+            let base = &schema["$defs"][&format!("op_{op}")[..]];
+            let (merge, scene, render) = match d.hook_fields {
+                HookFields::None => (false, false, false),
+                HookFields::Physics => (true, false, false),
+                HookFields::PhysicsScene => (true, true, false),
+                HookFields::All => (true, true, true),
+            };
+            if let Some(r) = reg.as_ref()
+                && merge
+                && (!r.physics_hooks().is_empty()
+                    || !r.render_hooks().is_empty()
+                    || !r.scene_hooks().is_empty())
+            {
+                let mut merged = base.clone();
+                if let J::Obj(props) = &mut merged["properties"] {
+                    for p in r.physics_hooks() {
+                        if let Some(f) = p.shot_field() {
+                            props.entry(f.to_owned()).or_insert_with(|| obj([]));
+                        }
+                    }
+                    // scene fields: synthesized by `shot`, read by gate hooks in `score`
+                    if scene {
+                        for s in r.scene_hooks() {
+                            props
+                                .entry(s.shot_field().to_owned())
+                                .or_insert_with(|| obj([]));
+                        }
+                    }
+                    if render {
+                        for p in r.render_hooks() {
+                            props
+                                .entry(p.shot_field().to_owned())
+                                .or_insert_with(|| obj([]));
+                        }
                     }
                 }
-                // scene fields: synthesized by `shot`, read by gate hooks in `score`
-                if scene {
-                    for s in r.scene_hooks() {
-                        props
-                            .entry(s.shot_field().to_owned())
-                            .or_insert_with(|| obj([]));
-                    }
-                }
-                if render {
-                    for p in r.render_hooks() {
-                        props
-                            .entry(p.shot_field().to_owned())
-                            .or_insert_with(|| obj([]));
-                    }
-                }
+                extended_spec = merged;
+                &extended_spec
+            } else {
+                base
             }
-            extended_spec = Some(merged);
-            extended_spec.as_ref().unwrap()
-        } else {
-            base
         }
     };
     if *spec == J::Null {
@@ -386,8 +380,9 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             ));
         }
     }
-    fields(j, spec, &schema["$defs"], op, allow_refs || op == "batch")?;
-    if let Some(check) = crate::ops::find(op).and_then(|d| d.check) {
+    let coordinator = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch));
+    fields(j, spec, &schema["$defs"], op, allow_refs || coordinator)?;
+    if let Some(check) = def.and_then(|d| d.check) {
         check(j)?;
     }
     if let Ok(limit) = j["texture_max"].u() {
