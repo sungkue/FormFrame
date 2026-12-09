@@ -1,0 +1,63 @@
+# FormFrame Commercial License
+
+FormFrame is dual-licensed by the copyright holder, **sungkue** ([https://github.com/sungkue/FormFrame](https://github.com/sungkue/FormFrame)), under:
+
+1. **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE); **or**
+2. **FormFrame Commercial License** — a separate commercial agreement granting rights to use, modify, deploy, and/or redistribute FormFrame without AGPL-3.0 copyleft or network source-disclosure obligations.
+
+---
+
+## When a Commercial License Is Required
+
+You need a **FormFrame Commercial License** if you wish to use FormFrame outside the terms of `AGPL-3.0-or-later`, including but not limited to:
+
+- **SaaS, Cloud & Network Services (AGPL-3.0 Section 13)**: Running FormFrame (or any modified/extended version) as a backend, daemon, or API powering a web service, cloud platform, AI video/3D generation service, or multi-tenant SaaS accessed over a network, without publishing the complete corresponding source code under AGPL-3.0.
+- **Proprietary Embedding & Redistribution**: Bundling, linking, or redistributing FormFrame inside closed-source applications, game engines/editors, proprietary studio tools, commercial appliances, or OEM SDKs without releasing your product's source code under AGPL-3.0.
+- **Commercial / Enterprise Extensions**: Licensing commercial add-on modules (such as FormFrame Pro simulation/extension features) or requiring dedicated commercial support and warranty terms.
+
+If your use complies fully with all obligations of [`LICENSE`](LICENSE) (`AGPL-3.0-or-later`) — including prominent source-code availability for all remote network users under Section 13 — you may use FormFrame at no cost under AGPL-3.0-or-later.
+
+> **Generated Outputs Are Always Free of AGPL**: Assets and media produced by running FormFrame (3D meshes/GLB, baked PBR maps, rendered images/videos, motion & camera tracks) are **not** covered by AGPL-3.0-or-later and require no commercial license to use in closed-source commercial games (Steam, mobile, console) or commercial videos.
+
+---
+
+## Clean-Room IP & Forma Subprocess Separation
+
+- **Zero External Crate Dependencies**: FormFrame core is written in pure Rust with **zero external Cargo crate dependencies** (`Cargo.toml`), authored by **sungkue**, with all external contributions governed by [`CLA.md`](CLA.md).
+- **Subprocess Boundary with Forma (`tools/forma/forma.exe`)**:
+  - The open-source repository bundles `tools/forma/forma.exe` (Forma v0.4.4, licensed under `GPL-3.0-or-later`; see [`tools/forma/LICENSE`](tools/forma/LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)), which FormFrame invokes strictly as an isolated external CLI subprocess via standard I/O (`std::process::Command`). FormFrame does not statically or dynamically link Forma source code or libraries.
+  - **Commercial License distributions omit `tools/forma/forma.exe`** so commercial licensees receive a clean binary/source package with zero GPL-3.0 code bundled.
+  - Commercial licensees who still wish to invoke `op: "forma"` or `retopo` `mode: "voxel"` may optionally install Forma separately (via `FORMFRAME_FORMA_BIN` or `PATH`) under Forma's own `GPL-3.0-or-later` terms, or exclude Forma-dependent ops altogether.
+
+---
+
+## Prior Versions
+
+Commits and releases published prior to the transition to `AGPL-3.0-or-later` remain available under the terms of `GPL-3.0-or-later` as originally distributed at those commits. Current and future releases are governed exclusively by `AGPL-3.0-or-later` or a FormFrame Commercial License.
+
+---
+
+## Requesting a Commercial License
+
+To inquire about commercial licensing or OEM/SaaS pricing, please email:
+
+- **Email**: `skue1004@gmail.com`
+- **Suggested Subject**: `[FormFrame Commercial License] <Company / Project Name>`
+
+Please include:
+1. **Deployment model**: SaaS / Cloud API, internal studio pipeline, or OEM / closed-source product redistribution.
+2. **Scale**: Estimated number of seats, concurrent render/daemon instances, or monthly active users.
+3. **Target platforms**: Windows, macOS, Linux, or source-code access.
+
+---
+
+## 한국어 요약 (Korean Summary)
+
+- **듀얼 라이선스 구조**: FormFrame은 **GNU AGPL v3.0 이상 (`AGPL-3.0-or-later`)** 오픈소스 라이선스 또는 **상업용 라이선스** 중 하나를 선택해 이용할 수 있습니다.
+- **생성 결과물 자유 사용 (인디 게임·상업 영상)**: FormFrame으로 생성한 결과물(3D 모델/GLB, 텍스처, 렌더링 이미지·영상, 모션·카메라 트랙)에는 AGPL이 적용되지 않으므로, 상업용 라이선스 없이도 비공개 상업용 게임(스팀·모바일·콘솔) 및 영상 제작에 자유롭게 사용할 수 있습니다.
+- **상업용 라이선스가 필요한 경우**:
+  - 수정·운영 중인 FormFrame 데몬/바이너리를 서버 뒤에서 구동해 유료 SaaS, AI 영상/3D 생성 웹서비스, 클라우드 API를 제공하면서 소스코드를 AGPL-3.0 제13조에 따라 공개하지 않으려는 경우
+  - 사내 비공개 파이프라인, 상용 게임/툴, OEM 제품 등에 소스 공개 의무 없이 임베딩·재배포하려는 경우
+  - FormFrame Pro 등 상업용 확장 기능 또는 별도 기술 지원·계약이 필요한 경우
+- **깔끔한 권리 구조 (GPL 분리)**: FormFrame 본체는 외부 Cargo 크레이트 의존성이 **0개**인 순수 Rust 코드베이스이며, 오픈소스 저장소에 동봉된 `tools/forma/forma.exe` (`GPL-3.0-or-later`)는 별도 서브프로세스로만 호출됩니다. **상업용 라이선스 배포판에는 `forma.exe`가 동봉되지 않으므로** GPL-3.0 코드 혼입 없이 단독 상업 라이선스 계약이 가능합니다.
+- **문의처**: `skue1004@gmail.com` (메일 제목 예: `[FormFrame Commercial License] 회사명/서비스명`) — 배포 형태(SaaS/클라우드, 사내 파이프라인, 제품 임베딩) 및 사용 규모를 함께 보내주세요.

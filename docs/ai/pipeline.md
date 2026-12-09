@@ -9,6 +9,7 @@
   - 연출 예외: `allow_fall: true`(의도된 쓰러짐은 FAIL 아님), `allow_bone_stretch: ["LeftForeArm"|"*"]`(세그먼트 양끝 중 하나가 목록에 있으면 뼈 길이 검사 제외), `allow_penetration: true`(메시 관통은 목록에만 남고 FAIL·패치 없음). `config` 안에 넣어도 된다(`clip-edit` `verify_with_gate`·자동 score는 `config`로 전달, `batch`는 action 레벨 키도 전달).
   - 메시 관통(`mesh_penetration`): 열린 한 겹 셸(복면·망토)은 표면 뒤 깊이, 표면 교차 0건인 완전 매몰은 3축 레이 패리티 다수결로 닫힌 소품 내부를 판정해 가장 가까운 외벽까지 탈출 거리를 `depth_cm`로 보고. 쌍 예외 `exclude_pairs: [["Sword","Armor"] | {"pair":[a,b],"frames":[s,e]}]`, 단일 메시 부위 예외 `allow_self_penetration: [["LeftHand","Head"]]`. 결과·`suggested_patches`의 `escape_vector_cm`/`snap_vector_cm`/`palm_clearance_cm_delta`는 제안일 뿐 씬을 바꾸지 않는다.
   - `humanoid_rig`: `{"pelvis":"Root_Hips","head":"Skull",...}`(인라인 또는 JSON 경로) → Mixamo/Unity·VRM/Unreal 자동 매핑보다 우선.
+  - `grip_checks`는 손·소품 접촉을 검사하고, `render_anomaly_crops: true`는 이상 구간 크롭을 생성한다. `clip-edit.verify_with_gate`는 출력에 `score` gate를 실행한다.
 - **`diff`**: 기준 클립 대비 최대 15개 클립의 본 회전·마커 궤적·타이밍 차이 비교.
 - **`job-status` / `job-wait` / `job-cancel` / `job-list`**: 데몬 비동기 잡 상태 조회, 무폴링 대기(`any: true`, `job_ids`, `timeout_ms`), 즉시 취소, 목록 필터링.
 
@@ -30,7 +31,7 @@
 | `--threads N\|auto` | `FORMFRAME_THREADS` | 생략 시 `floor(cores×3/4)` (`2..=32`), `--cpu-pct`만 지정 시 `floor(cores×pct/100)` (`1..=128`), `auto`=전체 코어(최대 `256`) |
 | `--renders N\|auto` | `FORMFRAME_RENDERS` | 기본=선택된 `--threads` 수 (`1..=256`) |
 | `--cpu-pct N` | `FORMFRAME_CPU_PCT` | 기본 `80`% (`10..=100`, Windows Job Object 상한; 해제 시 `--cpu-pct 100`) |
-| `--renderer cpu\|gpu\|auto` | `FORMFRAME_RENDERER` | 기본 `"cpu"`, GPU 가속은 `"gpu"`/`"auto"` |
+| `--renderer cpu\|gpu\|auto` | `FORMFRAME_RENDERER` | 기본 `"auto"`(GPU 우선, CPU 폴백); [GPU 가이드](gpu.md) 참조 |
 | `--mem-mb N` | `FORMFRAME_MEM_MB` | `256..=65536` (생략 시 280 MB 또는 `threads×128 MiB`) |
 | `--pipe NAME` | `FORMFRAME_PIPE` | 데몬 파이프 격리 (`\\.\pipe\formframe-<NAME>` / `/tmp/formframe-<NAME>.sock`) |
 | `--standalone` | — | 파이프 없이 현재 프로세스에서 직접 실행(완료까지 대기 후 종료) |

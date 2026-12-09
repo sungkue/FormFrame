@@ -323,8 +323,41 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         poses = retime_poses(m, &poses, &j["retime"])?;
         applied.push(st("retime"));
     }
-    let n = poses.len();
     let mut warnings = vec![];
+    for entry in j["append_clips"].list()? {
+        let clip = m.clip(entry["clip"].s()?)?;
+        let count =
+            ((clip.duration * fps).round() as usize).max(usize::from(clip.duration > 0.)) + 1;
+        let inertialize = entry["transition_mode"].s().unwrap_or("inertialize") == "inertialize";
+        if count == 1 && inertialize {
+            warnings.push(st("append_clips added no frames: source clip has zero duration"));
+            continue;
+        }
+        let total = poses.len().saturating_add(count - usize::from(inertialize));
+        if total > 36001 || total.saturating_mul(m.rest.len()) > 1_000_000 {
+            return fail("clip exceeds pose budget");
+        }
+        let mut appended: Vec<_> = (0..count)
+            .map(|i| clip.pose(m, (i as f64 / fps).min(clip.duration)))
+            .collect();
+        if inertialize {
+            let last = poses.len() - 1;
+            let transition = crate::anim_layers::Inertial::new(
+                &poses[last.saturating_sub(1)],
+                &poses[last],
+                &appended[0],
+                &appended[1.min(count - 1)],
+                1. / fps,
+                entry["transition_frames"].opt_u(8)? as f64 / fps,
+            );
+            for (i, pose) in appended.iter_mut().enumerate().skip(1) {
+                transition.apply(pose, i as f64 / fps);
+            }
+        }
+        poses.extend(appended.into_iter().skip(usize::from(inertialize)));
+        applied.push(st("append_clips"));
+    }
+    let n = poses.len();
     let layer = &j["layer"];
     if *layer != J::Null {
         let external = layer["model"]
@@ -514,6 +547,15 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             }
         }
         applied.push(st("mirror"));
+    }
+    let additive = crate::anim_layers::Additive::parse(m, &j["additive_layers"])?;
+    for layer in &additive {
+        for (frame, pose) in poses.iter_mut().enumerate() {
+            layer.apply(m, pose, frame as f64, fps);
+        }
+    }
+    if !additive.is_empty() {
+        applied.push(st("additive_layers"));
     }
     let ik_report = crate::reach::apply_ik_targets(m, &mut poses, &j["ik_targets"])?;
     if ik_report.is_some() {

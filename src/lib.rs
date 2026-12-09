@@ -1,3 +1,4 @@
+mod anim_layers;
 mod assemble;
 mod audio;
 mod autorig;
@@ -31,12 +32,14 @@ mod mesh_bvh;
 mod mesh_health;
 mod mesh_polish;
 mod mesh_qa;
+mod mesh_simplify;
 mod micro_motion;
 pub mod model;
 mod motion;
 mod motion_diff;
 mod motion_sheet;
 mod multiview;
+pub mod noise;
 mod observation;
 pub mod ops;
 pub mod parallel;
@@ -72,6 +75,7 @@ pub mod validate;
 mod vfx;
 mod video;
 
+pub use ext::{GateScoreHook as GateTelemetryHook, PhysicsStepHook as PhysicsSubstepHook};
 pub use json::{J, arr, num, nums, obj, parse, st};
 pub use math::{M, Q, Tr, V};
 pub use model::{Model, World};
@@ -403,7 +407,7 @@ fn entry() -> R<()> {
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -573,7 +577,7 @@ fn entry() -> R<()> {
             server::print_response(&job, response)
         }
         _ => fail(
-            "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | tool index|domain|describe|template | schema",
+            "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | tool index|domain|describe|template | schema",
         ),
     }
 }
@@ -684,7 +688,13 @@ fn run_tool(args: &[String]) -> R<()> {
     }
 }
 
+/// Compatibility name for [`run_cli_with_extensions`].
 pub fn run_cli_with_registry(registry: Option<ext::ExtensionRegistry>) {
+    run_cli_with_extensions(registry)
+}
+
+/// Runs the CLI; `None` is the Community build, `Some` statically links extension hooks.
+pub fn run_cli_with_extensions(registry: Option<ext::ExtensionRegistry>) {
     if let Some(reg) = registry {
         ext::install_global(reg);
     }

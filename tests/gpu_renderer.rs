@@ -123,37 +123,113 @@ fn extract_num(json: &str, key: &str) -> Option<f64> {
 }
 
 #[test]
-fn cpu_default_and_auto_renderer_modes() {
+fn explicit_cpu_and_auto_default_renderer_modes() {
     let tmp = TempDir::new("gpu_modes");
     let model = build_test_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    let out = |name: &str| {
+        tmp.path()
+            .join(name)
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+    };
 
-    let cpu_png = tmp.path().join("cpu_default.png");
+    // Explicit cpu stays the deterministic 0-VRAM path.
     let cpu_out = run_json(&format!(
-        r#"{{"op":"shot","model":"{model_s}","frame":0,"width":160,"height":160,"output":"{}"}}"#,
-        cpu_png.to_string_lossy().replace('\\', "\\\\")
+        r#"{{"op":"shot","model":"{model_s}","renderer":"cpu","frame":0,"width":160,"height":160,"output":"{}"}}"#,
+        out("cpu.png")
     ));
     assert_eq!(extract_str(&cpu_out, "renderer"), Some("cpu"));
     assert_eq!(
         extract_num(&cpu_out, "gpu_dedicated_sample_peak_bytes"),
         Some(0.0)
     );
-    assert!(cpu_png.exists());
+    assert!(extract_str(&cpu_out, "renderer_fallback").is_none());
 
-    let auto_png = tmp.path().join("auto.png");
-    let auto_out = run_json(&format!(
-        r#"{{"op":"shot","model":"{model_s}","renderer":"auto","frame":0,"width":160,"height":160,"output":"{}"}}"#,
-        auto_png.to_string_lossy().replace('\\', "\\\\")
+    // Omitted renderer means auto: GPU when available, otherwise CPU with a fallback reason.
+    let default_out = run_json(&format!(
+        r#"{{"op":"shot","model":"{model_s}","frame":0,"width":160,"height":160,"output":"{}"}}"#,
+        out("default.png")
     ));
-    let used = extract_str(&auto_out, "renderer").unwrap();
-    let dev = extract_str(&auto_out, "gpu_device").unwrap_or("none");
-    let fb = extract_str(&auto_out, "renderer_fallback").unwrap_or("none");
-    eprintln!("auto renderer resolved -> renderer={used}, gpu_device={dev}, fallback={fb}");
-    assert!(used == "gpu" || used == "cpu");
-    if used == "gpu" {
-        assert!(extract_str(&auto_out, "gpu_device").is_some());
+    let used = extract_str(&default_out, "renderer").unwrap();
+    let fb = extract_str(&default_out, "renderer_fallback");
+    eprintln!("default renderer resolved -> renderer={used}, fallback={fb:?}");
+    match used {
+        "gpu" => assert!(extract_str(&default_out, "gpu_device").is_some()),
+        "cpu" => assert!(fb.is_some(), "auto CPU fallback must report renderer_fallback"),
+        other => panic!("unexpected renderer {other}"),
     }
-    assert!(auto_png.exists());
+
+    // Host-independent proof that the default is auto, not cpu: diagnostic passes force the
+    // CPU path and only report renderer_fallback when GPU was requested.
+    let diag_out = run_json(&format!(
+        r#"{{"op":"shot","model":"{model_s}","frame":0,"width":96,"height":96,"passes":["rgb","zebra"],"output":"{}"}}"#,
+        out("diag.png")
+    ));
+    assert_eq!(extract_str(&diag_out, "renderer"), Some("cpu"));
+    assert!(extract_str(&diag_out, "renderer_fallback").is_some());
+
+    // --renderer cpu on the CLI overrides the auto default.
+    let mut child = Command::new(bin())
+        .args(["submit", "--standalone", "--renderer", "cpu", "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(
+                r#"{{"op":"shot","model":"{model_s}","frame":0,"width":96,"height":96,"passes":["rgb","zebra"],"output":"{}"}}"#,
+                out("cli_cpu.png")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let cli = child.wait_with_output().unwrap();
+    assert!(cli.status.success());
+    let cli_out = String::from_utf8_lossy(&cli.stdout);
+    assert_eq!(extract_str(&cli_out, "renderer"), Some("cpu"));
+    assert!(extract_str(&cli_out, "renderer_fallback").is_none());
+}
+
+#[test]
+fn concurrent_default_renderer_shots_never_fail() {
+    // Parallel shots share one GL worker; auto must serialize or fall back, never error.
+    let tmp = TempDir::new("gpu_concurrent");
+    let model = build_test_scene(tmp.path());
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    let root = tmp.path().join("batch").to_string_lossy().replace('\\', "\\\\");
+    let actions: Vec<String> = [0, 45, 90, 135]
+        .iter()
+        .map(|yaw| {
+            format!(
+                r#"{{"name":"v{yaw}","version":"v1","steps":[{{"op":"shot","id":"seq","model":"{model_s}","width":96,"height":96,"start_frame":0,"end_frame":11,"format":"png_seq","quality":"fast","passes":["rgb"],"camera":{{"yaw_deg":{yaw}}}}}]}}"#
+            )
+        })
+        .collect();
+    let job = format!(
+        r#"{{"op":"batch","root_dir":"{root}","max_parallel":4,"actions":[{}]}}"#,
+        actions.join(",")
+    );
+    let mut child = Command::new(bin())
+        .args(["submit", "--standalone", "--renders", "4", "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(job.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert_eq!(stdout.matches(r#""status":"executed""#).count(), 4, "{stdout}");
 }
 
 #[test]

@@ -545,7 +545,8 @@ impl WorkerContext {
         with_context(self.0, f)
     }
 }
-static DEFAULT_RENDERER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+// GPU-first by default: `shot` falls back to CPU (reporting `renderer_fallback`) when the probe fails.
+static DEFAULT_RENDERER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 pub fn set_default_renderer(mode: &str) -> R<()> {
     let code = match mode {
         "cpu" => 0,
@@ -558,9 +559,9 @@ pub fn set_default_renderer(mode: &str) -> R<()> {
 }
 pub fn default_renderer() -> &'static str {
     match DEFAULT_RENDERER.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => "cpu",
         1 => "gpu",
-        2 => "auto",
-        _ => "cpu",
+        _ => "auto",
     }
 }
 
@@ -831,6 +832,14 @@ pub fn child_output(cmd: &mut std::process::Command) -> R<std::process::Output> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_defaults_to_auto() {
+        assert_eq!(
+            crate::gpu::parse_renderer_mode(default_renderer()).unwrap(),
+            crate::gpu::RendererMode::Auto
+        );
+    }
 
     #[test]
     fn memory_budget_scales_with_threads_and_override() {

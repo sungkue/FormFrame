@@ -201,6 +201,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
         .chain(j["actors"].list()?)
         .chain(j["audio_tracks"].list()?)
         .chain(j["vfx_trails"].list()?)
+        .chain(j["ribbon_trails"].list()?)
         .chain(j["vfx_particles"].list()?)
         .chain(j["material_overrides"].list()?)
         .chain(j["attach"].list()?)
@@ -344,13 +345,23 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         if let Some(r) = reg.as_ref()
             && *base != J::Null
             && matches!(op, "shot" | "score" | "framing-qa")
-            && (!r.physics_hooks().is_empty() || !r.render_hooks().is_empty())
+            && (!r.physics_hooks().is_empty()
+                || !r.render_hooks().is_empty()
+                || !r.scene_hooks().is_empty())
         {
             let mut merged = base.clone();
             if let J::Obj(props) = &mut merged["properties"] {
                 for p in r.physics_hooks() {
                     if let Some(f) = p.shot_field() {
                         props.entry(f.to_owned()).or_insert_with(|| obj([]));
+                    }
+                }
+                // scene fields: synthesized by `shot`, read by gate hooks in `score`
+                if op != "framing-qa" {
+                    for s in r.scene_hooks() {
+                        props
+                            .entry(s.shot_field().to_owned())
+                            .or_insert_with(|| obj([]));
                     }
                 }
                 if op == "shot" {
@@ -399,6 +410,15 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     if matches!(op, "silhouette-fit" | "calibrate-camera") && j["pyramid"].items().is_ok() {
         crate::silhouette::pyramid(j)?;
     }
+    if op == "shot"
+        && let Some(r) = reg.as_ref()
+    {
+        for s in r.scene_hooks() {
+            if j[s.shot_field()] != J::Null {
+                s.validate(j)?;
+            }
+        }
+    }
     if op == "shot" {
         if crate::batch::dependencies(&j["hitstops"]).is_empty() {
             crate::vfx::Clock::new(&j["hitstops"])?;
@@ -418,10 +438,41 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             if e["kind"].s().ok() == Some("mesh") && e["model"] == J::Null {
                 return fail("mesh particle requires model");
             }
+            for sub in e["sub_emitters"].list()? {
+                let child = &sub["emitter"];
+                if ["pos", "attach", "trigger", "t0", "t1", "sub_emitters", "collide_aabb"]
+                    .iter()
+                    .any(|&k| child[k] != J::Null)
+                {
+                    return fail(
+                        "sub_emitter emitter spawns at the event: pos, attach, trigger, t0, t1, collide_aabb and nested sub_emitters are not allowed",
+                    );
+                }
+                if ["texture", "model", "erosion_map", "back_texture", "custom_shader"]
+                    .iter()
+                    .any(|&k| child[k] != J::Null)
+                    || child["kind"].s().ok() == Some("mesh")
+                {
+                    return fail(
+                        "sub_emitter emitter cannot use texture, model, mesh, erosion_map, back_texture or custom_shader",
+                    );
+                }
+                if sub["count"].opt_u(child["count"].opt_u(24)?)? > 256 {
+                    return fail("sub_emitter count must be at most 256");
+                }
+            }
+            let aabb = &e["collide_aabb"];
+            if aabb != &J::Null {
+                let (lo, hi) = (aabb["min"].numbers::<3>()?, aabb["max"].numbers::<3>()?);
+                if lo.iter().zip(&hi).any(|(l, h)| l > h) {
+                    return fail("collide_aabb min must not exceed max");
+                }
+            }
         }
         for item in j["vfx_trails"]
             .list()?
             .iter()
+            .chain(j["ribbon_trails"].list()?)
             .chain(j["vfx_particles"].list()?)
             .chain(j["ghost_trail"].list()?)
             .chain(j["impact_frames"].list()?)
@@ -482,9 +533,15 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             return fail("shot requires output");
         }
     }
+    // a set scene field may synthesize the actors (checked again by shot::execute after synthesis)
+    let scene_synthesizes = op == "shot"
+        && reg
+            .as_ref()
+            .is_some_and(|r| r.scene_hooks().iter().any(|s| j[s.shot_field()] != J::Null));
     if (op == "shot" || op == "framing-qa")
         && j["model"] == J::Null
         && j["actors"].list()?.is_empty()
+        && !scene_synthesizes
     {
         return fail("shot/framing-qa needs a model or actors");
     }

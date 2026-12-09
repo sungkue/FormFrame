@@ -2,9 +2,9 @@ use formframe::{
     R, arr,
     ext::{
         CpuRenderContext, CustomOpHandler, CustomOpSpec, ExtensionRegistry, GateScoreEvent,
-        GateScoreHook, GpuRenderPassState, PRO_MODULE_REQUIRED_MSG, PhysicsActorState,
+        GateScoreHook, GpuRenderPassState, PRO_LICENSE_REQUIRED_MSG, PhysicsActorState,
         PhysicsFrameSample, PhysicsStepHook, PhysicsStepResult, PreparedRenderShot, RenderPassHook,
-        RenderStage, RenderViewUniforms, with_test_registry,
+        RenderStage, RenderViewUniforms, SceneSynthesisHook, with_test_registry,
     },
     gate::GateIssue,
     gpu::gl::{GLuint, Gl},
@@ -150,14 +150,29 @@ fn write_minimal_rig_glb(path: &Path) {
 
 #[test]
 fn community_binary_rejects_pro_ops_and_fields_cleanly() {
-    for op in ["cosmos", "terra-fsi"] {
+    assert_eq!(
+        PRO_LICENSE_REQUIRED_MSG,
+        "PRO_LICENSE_REQUIRED: This simulation feature requires FormFrame Pro."
+    );
+    for op in ["cosmos", "terra_fsi", "terra-fsi", "fsi_2way", "fsi-2way"] {
         let job = format!(r#"{{"op":"{op}"}}"#);
         let (ok, stdout, stderr) = run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
         assert!(!ok, "community binary should reject pro op {op}");
         let msg = format!("{stdout}{stderr}");
         assert!(
-            msg.contains(PRO_MODULE_REQUIRED_MSG),
-            "expected PRO_MODULE_REQUIRED for {op}, got: {msg}"
+            msg.contains(PRO_LICENSE_REQUIRED_MSG),
+            "expected PRO_LICENSE_REQUIRED for {op}, got: {msg}"
+        );
+    }
+
+    for open_op in ["world", "pro-world", "pro_world", "crowd_nav"] {
+        let job = format!(r#"{{"op":"{open_op}"}}"#);
+        let (ok, stdout, stderr) = run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
+        assert!(!ok, "unregistered op {open_op} should fail schema validation");
+        let msg = format!("{stdout}{stderr}");
+        assert!(
+            !msg.contains(PRO_LICENSE_REQUIRED_MSG),
+            "{open_op} should not be blocked by PRO_LICENSE_REQUIRED: {msg}"
         );
     }
 
@@ -173,13 +188,110 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
         run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&shot_job));
     assert!(!ok);
     assert!(
-        format!("{stdout}{stderr}").contains(PRO_MODULE_REQUIRED_MSG),
-        "shot.cosmos should return PRO_MODULE_REQUIRED in Community build"
+        format!("{stdout}{stderr}").contains(PRO_LICENSE_REQUIRED_MSG),
+        "shot.cosmos should return PRO_LICENSE_REQUIRED in Community build"
     );
 
-    let (ok_desc, out_d, err_d) = run_cli_raw(&["tool", "describe", "--op", "cosmos", "--json"], None);
-    assert!(!ok_desc);
-    assert!(format!("{out_d}{err_d}").contains(PRO_MODULE_REQUIRED_MSG));
+    let world_shot = format!(
+        r#"{{"op":"shot","model":"{}","world":{{"preset":"meadow"}},"output":"{}"}}"#,
+        glb.to_string_lossy().replace('\\', "/"),
+        tmp.join("world.png").to_string_lossy().replace('\\', "/"),
+    );
+    let (ok, stdout, stderr) =
+        run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&world_shot));
+    assert!(!ok);
+    assert!(
+        !format!("{stdout}{stderr}").contains(PRO_LICENSE_REQUIRED_MSG),
+        "shot.world should not return PRO_LICENSE_REQUIRED in Community build: {stdout}{stderr}"
+    );
+    assert!(!tmp.join("world.png").exists());
+
+    for op in ["cosmos", "terra-fsi"] {
+        let (ok_desc, out_d, err_d) =
+            run_cli_raw(&["tool", "describe", "--op", op, "--json"], None);
+        assert!(!ok_desc);
+        assert!(format!("{out_d}{err_d}").contains(PRO_LICENSE_REQUIRED_MSG));
+    }
+
+    let (ok_world_desc, out_wd, err_wd) =
+        run_cli_raw(&["tool", "describe", "--op", "world", "--json"], None);
+    assert!(!ok_world_desc);
+    assert!(!format!("{out_wd}{err_wd}").contains(PRO_LICENSE_REQUIRED_MSG));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+struct MockScene {
+    validated: Arc<AtomicUsize>,
+    synthesized: Arc<AtomicUsize>,
+}
+impl SceneSynthesisHook for MockScene {
+    fn name(&self) -> &str {
+        "mock_world"
+    }
+    fn shot_field(&self) -> &str {
+        "mock_world"
+    }
+    fn validate(&self, job: &formframe::J) -> R<()> {
+        self.validated.fetch_add(1, Ordering::Relaxed);
+        job["mock_world"]["width"].u()?;
+        Ok(())
+    }
+    fn synthesize(&self, job: &mut formframe::J) -> R<()> {
+        self.synthesized.fetch_add(1, Ordering::Relaxed);
+        job["width"] = job["mock_world"]["width"].clone();
+        Ok(())
+    }
+}
+
+#[test]
+fn scene_synthesis_hook_expands_shot_before_frame_evaluation() {
+    let validated = Arc::new(AtomicUsize::new(0));
+    let synthesized = Arc::new(AtomicUsize::new(0));
+    let tmp = make_temp_dir("scene_hook");
+    let glb = tmp.join("rig.glb");
+    write_minimal_rig_glb(&glb);
+    let job = |field: &str, png: &Path| {
+        parse(
+            format!(
+                r#"{{"op":"shot","model":"{}","clip":"idle","frame":0,"width":64,"height":40,"renderer":"cpu"{field},"output":"{}"}}"#,
+                glb.to_string_lossy().replace('\\', "/"),
+                png.to_string_lossy().replace('\\', "/"),
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    let size = |png: &Path| {
+        let img = formframe::img_decode::decode_image_rgba(&std::fs::read(png).unwrap(), 4096)
+            .unwrap()
+            .unwrap();
+        (img.w, img.h)
+    };
+    let world_png = tmp.join("world.png");
+    let world_job = job(r#","mock_world":{"width":48}"#, &world_png);
+    // without the hook the field is unknown to the core schema
+    assert!(formframe::validate::request(&world_job).is_err());
+
+    let mut reg = ExtensionRegistry::new();
+    reg.register_scene(MockScene {
+        validated: validated.clone(),
+        synthesized: synthesized.clone(),
+    });
+    with_test_registry(reg, || {
+        formframe::validate::request(&world_job).unwrap();
+        assert_eq!(validated.load(Ordering::Relaxed), 1);
+        let bad = job(r#","mock_world":{}"#, &tmp.join("bad.png"));
+        assert!(formframe::validate::request(&bad).is_err());
+
+        formframe::shot::execute(&world_job, |p| Ok(Arc::new(Model::load(p)?))).unwrap();
+        assert_eq!(synthesized.load(Ordering::Relaxed), 1);
+        assert_eq!(size(&world_png), (48, 40));
+
+        let plain_png = tmp.join("plain.png");
+        formframe::shot::execute(&job("", &plain_png), |p| Ok(Arc::new(Model::load(p)?))).unwrap();
+        assert_eq!(synthesized.load(Ordering::Relaxed), 1, "hook must not run without its field");
+        assert_eq!(size(&plain_png), (64, 40));
+    });
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

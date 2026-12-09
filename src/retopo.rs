@@ -13,11 +13,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Attribute {
-    target: Option<usize>,
-    name: String,
-    width: usize,
-    values: Vec<[f64; 4]>,
+pub(crate) struct Attribute {
+    pub(crate) target: Option<usize>,
+    pub(crate) name: String,
+    pub(crate) width: usize,
+    pub(crate) values: Vec<[f64; 4]>,
 }
 struct SimplifyOpts {
     target: usize,
@@ -37,12 +37,12 @@ struct PurifyStats {
     volume_before: f64,
     volume_after: f64,
 }
-struct Geometry {
-    p: Vec<V>,
-    f: Vec<[usize; 3]>,
-    attrs: Vec<Attribute>,
-    skin: Vec<Vec<(usize, f64)>>,
-    normals: Vec<V>,
+pub(crate) struct Geometry {
+    pub(crate) p: Vec<V>,
+    pub(crate) f: Vec<[usize; 3]>,
+    pub(crate) attrs: Vec<Attribute>,
+    pub(crate) skin: Vec<Vec<(usize, f64)>>,
+    pub(crate) normals: Vec<V>,
 }
 fn normals(p: &[V], f: &[[usize; 3]]) -> Vec<V> {
     let mut n = vec![V::default(); p.len()];
@@ -71,7 +71,7 @@ fn weights(a: &[(usize, f64)], b: &[(usize, f64)], t: f64) -> Vec<(usize, f64)> 
     v
 }
 impl Geometry {
-    fn read(m: &Model, mesh: &Mesh, prim: &J, skin: bool) -> R<Self> {
+    pub(crate) fn read(m: &Model, mesh: &Mesh, prim: &J, skin: bool) -> R<Self> {
         let mut attrs = vec![];
         for (target, set) in std::iter::once((None, &prim["attributes"])).chain(
             prim["targets"]
@@ -1054,7 +1054,7 @@ impl Geometry {
         self.compact();
         Ok(stats)
     }
-    fn compact(&mut self) {
+    pub(crate) fn compact(&mut self) {
         let mut ids = vec![];
         let mut remap = vec![usize::MAX; self.p.len()];
         for i in self.f.iter_mut().flatten() {
@@ -1066,7 +1066,7 @@ impl Geometry {
         }
         self.remap(&ids)
     }
-    fn write(&self, doc: &mut J, bin: &mut Vec<u8>, prim: &mut J) -> R<()> {
+    pub(crate) fn write(&self, doc: &mut J, bin: &mut Vec<u8>, prim: &mut J) -> R<()> {
         let mut attrs = obj([]);
         let mut targets = prim["targets"].clone();
         attrs["POSITION"] = crate::assemble::vector_accessor(doc, bin, &self.p, true)?;

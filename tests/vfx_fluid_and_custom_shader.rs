@@ -39,7 +39,7 @@ fn jstr(p: &Path) -> String {
 
 fn run_json_res(job: &str) -> (bool, String, String) {
     let mut child = Command::new(bin())
-        .args(["submit", "--standalone", "--json", "-"])
+        .args(["submit", "--standalone", "--cpu-pct", "100", "--json", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -521,4 +521,20 @@ vec4 shade_custom() {
         stderr.contains("user code starts at expanded line"),
         "expected line diagnostic in compile error, got: {stderr}"
     );
+}
+
+#[test]
+fn noise_glsl_compiles() {
+    let dir = TempDir::new("noise_glsl");
+    if !has_gpu(dir.path()) {
+        eprintln!("Skipping noise GLSL compile: no GPU context");
+        return;
+    }
+    let model = dir.path().join("quad.glb");
+    write_quad_glb(&model, 0.0, 0.5, 0.0, 0.45, [1.0; 4], "InkQuad");
+    let shader = dir.path().join("noise.glsl");
+    fs::write(&shader, format!("{}\nvec4 shade_custom() {{ return vec4(vec3(ff_fbm(1u, vec3(0.2), 2, 2.0, 0.5)), 1.0); }}", formframe::noise::GLSL)).unwrap();
+    let output = dir.path().join("noise.png");
+    run_json(&format!(r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}"}}}}],"output":"{}"}}"#, jstr(&model), jstr(&shader), jstr(&output)));
+    assert!(output.exists());
 }
