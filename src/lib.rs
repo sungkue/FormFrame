@@ -82,6 +82,7 @@ pub mod validate;
 mod vfx;
 mod video;
 
+pub use dynamics::flight_trajectory;
 pub use ext::{GateScoreHook as GateTelemetryHook, PhysicsStepHook as PhysicsSubstepHook};
 pub use json::{J, arr, num, nums, obj, parse, st};
 pub use math::{M, Q, Tr, V};

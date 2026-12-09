@@ -251,10 +251,8 @@ pub fn dimensions(w: usize, h: usize) -> R<()> {
     }
     Ok(())
 }
+/// `-c:v` args for `name`; `"h264"` is the auto chooser (probed hardware encoder, else libx264).
 pub fn codec(name: &str) -> R<&'static [&'static str]> {
-    codec_for(name, false, false)
-}
-pub fn codec_for(name: &str, prefer_hw: bool, is_nvidia: bool) -> R<&'static [&'static str]> {
     let query_encoders = || -> R<String> {
         let info = crate::system::child_output(Command::new("ffmpeg").args([
             "-nostdin",
@@ -272,14 +270,7 @@ pub fn codec_for(name: &str, prefer_hw: bool, is_nvidia: bool) -> R<&'static [&'
             .any(|l| l.split_whitespace().nth(1) == Some(enc))
     };
     match name {
-        "h264" => {
-            let encoders = query_encoders()?;
-            Ok(if prefer_hw {
-                h264_encoder_hw(&encoders, is_nvidia)
-            } else {
-                h264_encoder(&encoders)
-            })
-        }
+        "h264" => Ok(crate::gpu::resident_cache::resolve_optimal_h264_encoder()),
         "h264_nvenc" => {
             let encoders = query_encoders()?;
             if has_encoder(&encoders, "h264_nvenc") {
@@ -315,79 +306,9 @@ pub fn codec_for(name: &str, prefer_hw: bool, is_nvidia: bool) -> R<&'static [&'
         _ => Ok(&["mpeg4", "-q:v", "3"]),
     }
 }
-fn h264_encoder(encoders: &str) -> &'static [&'static str] {
-    let has = |name| {
-        encoders
-            .lines()
-            .any(|l| l.split_whitespace().nth(1) == Some(name))
-    };
-    if has("libx264") {
-        &["libx264", "-crf", "20"]
-    } else if has("h264_mf") {
-        &["h264_mf", "-rate_control", "quality", "-quality", "80"]
-    } else if has("h264_videotoolbox") {
-        &["h264_videotoolbox", "-q:v", "65"]
-    } else {
-        &["mpeg4", "-q:v", "3"]
-    }
-}
-fn h264_encoder_hw(encoders: &str, is_nvidia: bool) -> &'static [&'static str] {
-    let has = |name| {
-        encoders
-            .lines()
-            .any(|l| l.split_whitespace().nth(1) == Some(name))
-    };
-    if is_nvidia && has("h264_nvenc") {
-        &["h264_nvenc", "-preset", "p4", "-cq", "20"]
-    } else if has("h264_mf") {
-        &["h264_mf", "-rate_control", "quality", "-quality", "80"]
-    } else if has("h264_videotoolbox") {
-        &["h264_videotoolbox", "-q:v", "65"]
-    } else if has("libx264") {
-        &["libx264", "-crf", "20"]
-    } else {
-        &["mpeg4", "-q:v", "3"]
-    }
-}
 #[cfg(test)]
 mod encoder_tests {
     use super::*;
-    #[test]
-    fn exact_token_and_priority() {
-        assert_eq!(h264_encoder(" V libx264rgb description")[0], "mpeg4");
-        assert_eq!(h264_encoder(" V h264_mf description")[0], "h264_mf");
-        assert_eq!(
-            h264_encoder(" V h264_videotoolbox description")[0],
-            "h264_videotoolbox"
-        );
-        assert_eq!(
-            h264_encoder(" V h264_videotoolbox description\n V h264_mf description")[0],
-            "h264_mf"
-        );
-        assert_eq!(
-            h264_encoder(" V h264_mf description\n V libx264 description")[0],
-            "libx264"
-        );
-    }
-    #[test]
-    fn hw_encoder_priority() {
-        assert_eq!(
-            h264_encoder_hw(" V h264_nvenc desc\n V h264_mf desc\n V libx264 desc", true)[0],
-            "h264_nvenc"
-        );
-        assert_eq!(
-            h264_encoder_hw(
-                " V h264_nvenc desc\n V h264_mf desc\n V libx264 desc",
-                false
-            )[0],
-            "h264_mf"
-        );
-        assert_eq!(
-            h264_encoder_hw(" V h264_mf desc\n V libx264 desc", true)[0],
-            "h264_mf"
-        );
-        assert_eq!(h264_encoder_hw(" V libx264 desc", true)[0], "libx264");
-    }
     #[test]
     fn light_keys_carry_forward_omitted_directional_properties() {
         let base = Lights::preset(Style::legacy(), 1., Tr::default().mat(), true);

@@ -84,6 +84,11 @@ Set-Location <FORMFRAME_DIR>
 - **응답 포맷**: 성공 `{ "result": ..., "metrics": ... }` / 실패 `{ "error": "...", "hint": "..." }` (종료 코드 `1`). 참고: `score`의 `status == "fail"`과 `mesh-qa`/`framing-qa`의 `passed == false`는 분석 성공이므로 종료 코드 `0`이다.
 - **기타 레포 문서**: [README.md](README.md) · [README.ko.md](README.ko.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE (`AGPL-3.0-or-later`)](LICENSE) · [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) · [CLA.md](CLA.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
+### 속도 규칙 (인메모리 물리 · 상주 GPU · 반해상도 볼류메트릭)
+- 6-DOF 비행·궤도·탄도 궤적은 외부 Python 적분 스크립트나 대용량 키프레임 JSON 파일을 만들지 말고 내장 Rust 인메모리 솔버 `actors[].flight_6dof`(Pro `cosmos.flight`와 같은 엔진, 결과 `flight_solve_ms`)를 쓴다.
+- 다중 청크·장편 애니메이션은 청크마다 프로세스를 다시 띄우거나 수동으로 CPU `libx264`를 지정하지 말고, 상주 `formframe serve` 세션(또는 `batch`)과 기본 `codec: "h264"`(자동 HW 인코더, `h264_nvenc` 우선)를 쓴다. 상주 세션은 셰이더·GLB·텍스처를 VRAM에 유지한다(`gpu_cache` 지표).
+- 고해상도 볼류메트릭(구름·스팀·배기염) 씬은 속도 때문에 출력 해상도를 낮추지 말고 풀 해상도(`1920x818` 등)를 유지한 채 `"volumetric_scale": 0.5`(또는 `"auto"`)를 쓴다.
+
 ### 자율 연출 & 헛바퀴 방지 (`shot` 자동 관문)
 - `probe` 경고와 `explore`의 `hint_cell`은 강제 명령이 아니라 광학 계기판(`No Silent Override`)이다. 시트의 1~9번 셀 중 연출 의도에 맞는 셀은 무엇이든 골라도 된다. 의도한 색감이나 화면 연출은 `--allow chromatic_skew,isotropic_halo_bleed` 또는 씬 JSON의 `"intent_allow": [...]`로 경고를 면제한다.
 - 금지하는 것은 하나뿐이다. 수치를 하나씩 추측하며 콜드 렌더를 2회 이상 반복하지 않는다. 조정할 축을 알면 첫 턴부터 `.\bin\formframe.exe explore --auto-start point_lights.0.intensity,bloom.intensity --json scene.json`(= `shot --explore <축[,축]> scene.json`)로 바로 스윕한다. 축 이름은 씬 JSON의 점 경로(배열은 숫자 인덱스)이고, 확장 패스 유니폼은 `<필드>.<uniform>`이다. 수동 재시도를 2회 하면 엔진이 자동으로 스윕으로 바꾼다. 단순히 수치를 고르는 워커에는 `xhigh`를 쓰지 않고 논문도 검색하지 않는다.

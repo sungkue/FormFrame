@@ -12,8 +12,11 @@ mod backend;
 
 pub mod gl;
 mod pipeline;
+pub(crate) mod resident_cache;
+pub(crate) mod shader_cache;
 mod shaders;
 pub(crate) mod shell;
+pub(crate) mod volumetric_upscale;
 
 pub(crate) use pipeline::{
     GpuAerialFogConfig, GpuFilmConfig, GpuFluidDraw, GpuFrameInput, GpuFrameOutput, GpuGhostFrame,
@@ -26,7 +29,6 @@ pub(crate) use pipeline::{
 pub(crate) struct GpuCaps {
     pub renderer: String,
     pub version: String,
-    pub is_nvidia: bool,
     pub max_tex_size: usize,
 }
 

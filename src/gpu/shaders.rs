@@ -2078,14 +2078,19 @@ layout(location = 0) out vec4 out_hdr;
 uniform sampler2D u_hdr;
 uniform sampler2D u_rt1;
 uniform float u_ll_scatter[MAX_LOCAL_LIGHTS];
+// volumetric_scale: 0 = hdr + scatter, 1 = scatter only (reduced-res target), 2 = copy hdr
+uniform int u_mode;
+uniform vec2 u_px_scale; // full-res px per target px (1 at full res)
 
 void main() {{
-    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec2 fc = gl_FragCoord.xy * u_px_scale;
+    ivec2 px = ivec2(fc);
     vec4 c0 = texelFetch(u_hdr, px, 0);
-    out_hdr = c0;
+    out_hdr = u_mode == 1 ? vec4(0.0) : c0;
+    if (u_mode == 2) return;
 
-    float ff_x = gl_FragCoord.x;
-    float ff_y = u_view_size.y - gl_FragCoord.y;
+    float ff_x = fc.x;
+    float ff_y = u_view_size.y - fc.y;
     float sx = (ff_x - u_view_size.x * 0.5) / u_view_focal;
     float sy = (u_view_size.y * 0.5 - ff_y) / u_view_focal;
     vec3 axis = u_view_right * sx + u_view_up * sy;
