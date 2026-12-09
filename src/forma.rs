@@ -530,7 +530,7 @@ pub fn cli(args: &[String]) -> R<()> {
     {
         j["stdin"] = st(&read_text(std::io::stdin().lock())?);
     }
-    let pipe_setting = crate::setting(None, "FORMFRAME_PIPE")?;
+    let pipe_setting = crate::cli::setting(None, "FORMFRAME_PIPE")?;
     let response = server::request(
         &j,
         true,
