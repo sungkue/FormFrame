@@ -83,12 +83,12 @@ Set-Location <FORMFRAME_DIR>
 - **기타 레포 문서**: [README.md](README.md) · [README.ko.md](README.ko.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE (`AGPL-3.0-or-later`)](LICENSE) · [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) · [CLA.md](CLA.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ### 자율 연출 & 헛바퀴 방지 (`shot` 자동 관문)
-- `probe` 경고와 `explore`의 `hint_cell`은 강제 명령이 아니라 광학 계기판(`No Silent Override`)이다. 3x3 시트의 1~9번 셀 중 연출 의도에 맞는 셀은 무엇이든 골라도 된다. 의도한 색감이나 화면 연출은 `--allow <code,...>` 또는 씬 JSON의 `"intent_allow": [...]`로 경고를 면제한다.
-- 금지하는 것은 하나뿐이다. 수치를 하나씩 추측하며 콜드 렌더를 2회 이상 반복하지 않는다. 그 대신 자동으로 전환되는 `explore` 3x3 시트를 한 번에 보고 판단한다. 단순히 수치를 고르는 워커에는 `xhigh`를 쓰지 않고 논문도 검색하지 않는다.
+- `probe` 경고와 `explore`의 `hint_cell`은 강제 명령이 아니라 광학 계기판(`No Silent Override`)이다. 시트의 1~9번 셀 중 연출 의도에 맞는 셀은 무엇이든 골라도 된다. 의도한 색감이나 화면 연출은 `--allow chromatic_skew,isotropic_halo_bleed` 또는 씬 JSON의 `"intent_allow": [...]`로 경고를 면제한다.
+- 금지하는 것은 하나뿐이다. 수치를 하나씩 추측하며 콜드 렌더를 2회 이상 반복하지 않는다. 조정할 축을 알면 첫 턴부터 `.\bin\formframe.exe explore --auto-start point_lights.0.intensity,bloom.intensity --json scene.json`(= `shot --explore <축[,축]> scene.json`)로 바로 스윕한다. 축 이름은 씬 JSON의 점 경로(배열은 숫자 인덱스)이고, 확장 패스 유니폼은 `<필드>.<uniform>`이다. 수동 재시도를 2회 하면 엔진이 자동으로 스윕으로 바꾼다. 단순히 수치를 고르는 워커에는 `xhigh`를 쓰지 않고 논문도 검색하지 않는다.
 - 수치 스윕으로 원하는 룩이 나오지 않으면 숫자를 조금씩 바꾸지 말고 셰이더 수식, 조명, 구도 자체를 과감하게 고친다. 구조가 바뀌면(`structure_hash`) 수렴 장부는 자동으로 리셋된다.
-- 엔진이 `SubJndLocked`(1.0/255 미만, 눈에 안 보이는 변화)를 반환하면 이미 시각적으로 수렴한 것이다. 미세한 숫자 조정은 즉시 멈춘다. `--final`은 확정 렌더에만 쓴다.
+- 엔진이 `SubJndLocked`(1.0/255 미만, 눈에 안 보이는 변화)를 반환하면 이미 시각적으로 수렴한 것이다. 미세한 숫자 조정은 즉시 멈춘다. 확정 렌더는 `--final`, 결정론적 반복 렌더 스크립트나 테스트는 `--no-autotune`(또는 `FORMFRAME_NO_AUTOTUNE=1`)으로 관문을 끈다. 장부와 시트는 `FORMFRAME_AUTOTUNE_DIR`(기본 `<임시 폴더>\formframe-autotune`)에 쌓이고, 1시간 넘게 쓰지 않은 샤드는 자동으로 지워진다.
 
 ### Fork-Join 병렬 룩데브
-- 독립 요소가 2개 이상인 복합 씬(배경·행성 + 본체 + 배기염·VFX)은 `scene.json` 하나를 직렬로 고치지 않는다. 요소별 워커를 병렬로 실행(Fork)한다. 원본 씬은 읽기 전용으로 두고 각 워커는 `--override <자기 조각>` 위에서 작업한다. 결과는 `--out-patch tmp/patches/<part>.json` 조각만 내보낸다. 장부, 시트, 셀은 워커별 샤드(`--scope` 또는 조작한 축 이름)로 자동 분리된다.
-- 스윕 셀을 채택할 때는 `--pick-cell <1..9> --out-patch tmp/patches/<part>.json`으로 렌더 없이 그 셀의 조각만 내보낸다.
-- 병렬 워커가 끝나면 메인에서 `--override tmp/patches/a.json,tmp/patches/b.json,...`으로 통합 렌더(Join)를 한 번만 실행한다. 이때 합산 HDR 노출 클리핑(`probe`), 레이어 간 `hero_occlusion`, `merge_conflicts`(같은 키를 두 워커가 수정한 충돌)만 최종 점검한다.
+- 독립 요소가 2개 이상인 복합 씬(배경·행성 + 본체 + 배기염·VFX)은 `scene.json` 하나를 직렬로 고치지 않는다. 요소별 워커를 병렬로 실행(Fork)하고 원본 씬은 읽기 전용으로 둔다. 각 워커는 항상 자기 `--scope <part>`를 붙이고 `--override`로만 값을 바꾼다. 예: `.\bin\formframe.exe shot --auto-start --scope plume --override point_lights.0.intensity=9 --out-patch tmp/patches/plume.json --json scene.json`. 장부, 시트, 셀은 `--scope`별 샤드로 분리된다.
+- 스윕 셀을 채택할 때는 같은 `--scope`로 렌더 없이 그 셀의 조각만 내보낸다. 예: `.\bin\formframe.exe shot --auto-start --scope plume --pick-cell 5 --out-patch tmp/patches/plume.json --json scene.json`.
+- 병렬 워커가 끝나면 메인에서 `.\bin\formframe.exe shot --auto-start --scope join --override tmp/patches/plume.json,tmp/patches/ship.json --json scene.json`으로 통합 렌더(Join)를 한 번만 실행한다. 이때 합산 노출·색 편중(`probe`)과 `merge_conflicts`(같은 키를 두 워커가 수정한 충돌)만 최종 점검한다. `hero_occlusion`은 마스크 버퍼가 있을 때만 판정되며, PNG 기반 현재 경로에서는 돌지 않는다.

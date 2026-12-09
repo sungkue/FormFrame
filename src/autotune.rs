@@ -13,9 +13,10 @@ use crate::override_merge::{load_overrides, overlay, set_path};
 use crate::{R, ext, fail, probe, shader_contract};
 use std::path::{Path, PathBuf};
 
-const ROOT: &str = "tmp";
-/// Long edge of a coarse-proxy explore cell.
-const PROXY_EDGE: f64 = 160.0;
+/// Long edge of a coarse-proxy explore cell (sheet tiles are 256 px wide).
+const PROXY_EDGE: f64 = 256.0;
+/// Shards idle longer than this are pruned on the next run.
+const STALE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Numeric job fields that are framing / bookkeeping, not look parameters.
 const NOT_TUNABLE: &[&str] = &["width", "height", "frame", "start", "end", "fps", "seed", "samples", "threads", "pos", "target", "fov_deg", "background"];
 
@@ -34,6 +35,41 @@ pub(crate) struct GateOpts {
     pub out_patch: Option<PathBuf>,
     /// `--pick-cell N`: with `--out-patch`, export cell N of this shard's last explore sheet; no render.
     pub pick_cell: Option<usize>,
+    /// `--explore a[,b]` / `formframe explore a[,b] JOB.json`: sweep these params now, without cold renders first.
+    pub explore: Option<Vec<String>>,
+    /// `--no-autotune` (or `FORMFRAME_NO_AUTOTUNE=1`): plain render, no ledger, probe or auto sweep.
+    pub no_autotune: bool,
+}
+
+/// Ledger, sheets and checkpoints live outside the working folder: `FORMFRAME_AUTOTUNE_DIR`, else `<temp>/formframe-autotune`.
+fn root_dir() -> PathBuf {
+    std::env::var_os("FORMFRAME_AUTOTUNE_DIR").map_or_else(|| std::env::temp_dir().join("formframe-autotune"), PathBuf::from)
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Drops shards idle for over an hour: ledger, explore dir, sheets, and stray temp files.
+fn prune_stale(root: &Path) {
+    let stale = |p: &Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE);
+    let Ok(entries) = std::fs::read_dir(root.join("ledger")) else {
+        return;
+    };
+    let explore = root.join("explore");
+    for p in entries.flatten().map(|e| e.path()).filter(|p| stale(p)) {
+        let _ = std::fs::remove_file(&p);
+        let Some(shard) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        let _ = std::fs::remove_dir_all(explore.join(shard));
+        let prefix = format!("sheet_{shard}_");
+        for sheet in std::fs::read_dir(&explore).into_iter().flatten().flatten() {
+            if sheet.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(sheet.path());
+            }
+        }
+    }
 }
 
 /// Runs one job through the gate. `send` executes a job and returns the server response.
@@ -57,7 +93,7 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     let axes: Vec<String> = worker_params.iter().map(|(k, _)| k.clone()).collect();
     let shard = shard_id_hex(&scene, opts.scope.as_deref(), &axes);
     let scope = opts.scope.clone().unwrap_or_else(|| shard.clone());
-    let root = Path::new(ROOT);
+    let root = &root_dir();
     let dir = root.join("explore").join(&shard);
     if let Some(cell) = opts.pick_cell {
         let Some(out) = &opts.out_patch else {
@@ -71,42 +107,57 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     if job["op"].s().ok() != Some("shot") || job["dry_run"] == J::Bool(true) {
         return send(job);
     }
+    let export = |res: &mut J| -> R<()> {
+        if let Some(out) = &opts.out_patch {
+            let frag = PatchFragment { scope: scope.clone(), params: worker_params.clone() };
+            atomic_write(out, frag.to_json().dump().as_bytes())?;
+            res["patch"] = st(&out.to_string_lossy());
+        }
+        Ok(())
+    };
+    if opts.explore.is_none() && (opts.no_autotune || env_flag("FORMFRAME_NO_AUTOTUNE")) {
+        let mut res = send(job)?;
+        export(&mut res)?;
+        return Ok(res);
+    }
+    prune_stale(root);
     let mut allow = opts.allow.clone();
     if let Ok(codes) = job["intent_allow"].items() {
         allow.extend(codes.iter().filter_map(|c| c.s().ok()).map(String::from));
     }
     let allow = allow.as_slice();
-    let specs = tunable_specs(job)?;
+    let (specs, integers) = tunable_specs(job)?;
     let hash = structure_hash(job);
     let params: Vec<(String, f32)> = specs.iter().map(|s| (s.name.clone(), s.default)).collect();
     let key = scene_key(&scene);
     let ledger_file = ledger_path(root, &shard);
     let mut book = SessionLedger::load(&ledger_file)?;
-    if !opts.is_final {
-        match book.check(&key, hash, &params, &specs) {
-            LedgerVerdict::Proceed => {}
-            LedgerVerdict::AutoEscalateExplore { axes, .. } => {
-                let axis_specs: Vec<ParamSpec> = axes.iter().filter_map(|a| specs.iter().find(|s| &s.name == a).cloned()).collect();
-                let sheet = sheet_path(root, &shard, book.steps(&key));
-                let res = run_explore(job, &dir, &sheet, &scope, &params, &axis_specs, allow, send)?;
-                book.mark_explored(&key, hash);
-                book.save(&ledger_file)?;
-                return Ok(res);
-            }
+    let explore_axes: Option<Vec<ParamSpec>> = match &opts.explore {
+        Some(names) => Some(names.iter().map(|n| specs.iter().find(|s| &s.name == n).cloned().ok_or_else(|| unknown_axis(n, &specs))).collect::<R<_>>()?),
+        None if opts.is_final => None,
+        None => match book.check(&key, hash, &params, &specs) {
+            LedgerVerdict::Proceed => None,
+            LedgerVerdict::AutoEscalateExplore { axes, .. } => Some(axes.iter().filter_map(|a| specs.iter().find(|s| &s.name == a).cloned()).collect()),
             LedgerVerdict::SubJndLocked { best_step, reason } => return Ok(locked("sub_jnd", best_step, &reason, &dir)),
             LedgerVerdict::OscillationLocked { best_step, reason } => return Ok(locked("oscillation", best_step, &reason, &dir)),
-        }
+        },
+    };
+    if let Some(axis_specs) = explore_axes {
+        let sheet = sheet_path(root, &shard, book.steps(&key));
+        let res = run_explore(job, &dir, &sheet, &scope, &params, &axis_specs, &integers, allow, send)?;
+        book.mark_explored(&key, hash);
+        book.save(&ledger_file)?;
+        return Ok(res);
     }
     let mut res = send(job)?;
-    if let Some(out) = &opts.out_patch {
-        let frag = PatchFragment { scope: scope.clone(), params: worker_params };
-        atomic_write(out, frag.to_json().dump().as_bytes())?;
-        res["patch"] = st(&out.to_string_lossy());
-    }
+    export(&mut res)?;
     let Some(png) = first_png(&res) else {
         return Ok(res);
     };
-    let frame = load_frame(&png)?;
+    // An output this process cannot read (e.g. a server-relative path) skips the probe instead of failing the render.
+    let Ok(frame) = load_frame(&png) else {
+        return Ok(res);
+    };
     let report = probe_frame(&frame, &specs, allow);
     let J::Obj(probe_json) = report.to_json() else { unreachable!() };
     for (k, v) in probe_json {
@@ -139,7 +190,8 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
 }
 
 /// Declared hook params win; otherwise GLSL reflection; otherwise every numeric job leaf with name heuristics.
-fn tunable_specs(job: &J) -> R<Vec<ParamSpec>> {
+/// Also returns the params the shot schema types as integers (sweep values are rounded for them).
+fn tunable_specs(job: &J) -> R<(Vec<ParamSpec>, Vec<String>)> {
     let mut specs = Vec::new();
     if let Some(reg) = ext::current() {
         for h in reg.render_hooks() {
@@ -167,12 +219,14 @@ fn tunable_specs(job: &J) -> R<Vec<ParamSpec>> {
             }));
         }
     }
+    let schema = crate::discovery::describe_op("shot", None, false).ok();
+    let mut integers = Vec::new();
     let mut leaves = Vec::new();
     numeric_leaves(job, "", &mut leaves);
     for (name, v) in leaves {
         if !specs.iter().any(|s| s.name == name) {
             let mut s = shader_contract::heuristic(name.rsplit('.').next().unwrap_or(&name), Some(v as f64));
-            (s.name, s.default) = (name, v); // keep the real current value, even outside the heuristic range
+            (s.name, s.default) = (name.clone(), v); // keep the real current value, even outside the heuristic range
             // Widen the heuristic range so the sweep can still move both ways around an out-of-range value.
             if v > s.max {
                 s.max = v * 4.0;
@@ -181,10 +235,67 @@ fn tunable_specs(job: &J) -> R<Vec<ParamSpec>> {
                 s.min = if v > 0.0 { v / 4.0 } else { v - (s.max - s.min) };
             }
             s.jnd_step = s.jnd_step.max(if s.log_scale { 0.1 * v.abs() } else { 0.0 });
+            // The shot schema's own limits win, so no sweep cell is rejected by validation (e.g. bloom.radius <= 64).
+            if let Some(b) = schema.as_ref().and_then(|d| schema_bounds(d, &name)) {
+                (s.min, s.max) = (s.min.max(b.min), s.max.min(b.max));
+                if s.min > s.max {
+                    (s.min, s.max) = (b.min.max(v.min(s.max)), b.max.min(v.max(s.min)));
+                }
+                if b.integer {
+                    s.jnd_step = s.jnd_step.max(1.0);
+                    integers.push(name.clone());
+                }
+            }
             specs.push(s);
         }
     }
-    Ok(specs)
+    Ok((specs, integers))
+}
+
+struct Bounds {
+    min: f32,
+    max: f32,
+    integer: bool,
+}
+
+/// Numeric limits of a dotted shot field from `tool describe --op shot` (follows `$ref`, `oneOf`, array `items`).
+fn schema_bounds(desc: &J, path: &str) -> Option<Bounds> {
+    let deref = |n: &J| -> J {
+        match n["$ref"].s().ok().and_then(|r| r.strip_prefix("#/$defs/")) {
+            Some(name) => desc["$defs"][name].clone(),
+            None => n.clone(),
+        }
+    };
+    // Picks the oneOf variant of the wanted JSON type ("object", "array" or a number type).
+    let variant = |n: J, want: &[&str]| -> J {
+        let n = deref(&n);
+        match n["oneOf"].items() {
+            Ok(vs) => vs.iter().map(&deref).find(|v| v["type"].s().is_ok_and(|t| want.contains(&t))).unwrap_or(n.clone()),
+            Err(_) => n,
+        }
+    };
+    let mut node = desc["schema"].clone();
+    for seg in path.split('.') {
+        node = if seg.parse::<usize>().is_ok() {
+            variant(node, &["array"])["items"].clone()
+        } else {
+            variant(node, &["object"])["properties"][seg].clone()
+        };
+        if node == J::Null {
+            return None;
+        }
+    }
+    let leaf = variant(node, &["number", "integer"]);
+    let num = |k: &str| leaf[k].f().ok().map(|x| x as f32);
+    let min = num("minimum").or_else(|| num("exclusiveMinimum").map(|x| x + 1e-3));
+    let max = num("maximum").or_else(|| num("exclusiveMaximum").map(|x| x - 1e-3));
+    let integer = leaf["type"].s().ok() == Some("integer");
+    (min.is_some() || max.is_some() || integer).then(|| Bounds { min: min.unwrap_or(f32::MIN), max: max.unwrap_or(f32::MAX), integer })
+}
+
+fn unknown_axis(name: &str, specs: &[ParamSpec]) -> Box<dyn std::error::Error + Send + Sync> {
+    let names: Vec<&str> = specs.iter().take(12).map(|s| s.name.as_str()).collect();
+    format!("unknown --explore axis {name}; tunable: {}", names.join(", ")).into()
 }
 
 fn numeric_leaves(j: &J, path: &str, out: &mut Vec<(String, f32)>) {
@@ -297,10 +408,12 @@ fn run_explore(
     scope: &str,
     base: &[(String, f32)],
     axes: &[ParamSpec],
+    integers: &[String],
     allow: &[String],
     send: &mut dyn FnMut(&J) -> R<J>,
 ) -> R<J> {
     std::fs::create_dir_all(dir)?;
+    let snap = |name: &str, v: f32| if integers.iter().any(|n| n == name) { v.round() } else { v };
     let (w, h) = (job["width"].f().unwrap_or(960.0), job["height"].f().unwrap_or(540.0));
     let s = (PROXY_EDGE / w.max(h)).min(1.0);
     let mut cell = 0usize;
@@ -308,7 +421,7 @@ fn run_explore(
         cell += 1;
         let mut j = job.clone();
         for (k, v) in params {
-            set_path(&mut j, k, J::Num(*v as f64));
+            set_path(&mut j, k, J::Num(snap(k, *v) as f64));
         }
         j["width"] = J::Num((w * s).round().max(16.0));
         j["height"] = J::Num((h * s).round().max(16.0));
@@ -324,7 +437,16 @@ fn run_explore(
         thumb.rgb = f.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         CellEval { report, score, thumb: Some(thumb) }
     };
-    let result = explore(base, axes, &mut eval);
+    let mut result = explore(base, axes, &mut eval);
+    // Report exactly what was rendered: integer schema fields were snapped for each cell.
+    for cell in &mut result.cells {
+        for (k, v) in cell.iter_mut() {
+            *v = snap(k, *v);
+        }
+    }
+    for (name, vals) in result.axes.iter().zip(result.axis_values.iter_mut()) {
+        *vals = vals.map(|v| snap(name, v));
+    }
     if let Some(parent) = sheet.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -379,7 +501,7 @@ mod tests {
     fn undeclared_hook_glsl_is_reflected_and_purple_exhaust_halo_is_caught() {
         let mut reg = ExtensionRegistry::new();
         reg.register_render(Exhaust(GLSL));
-        let specs = with_test_registry(reg, || tunable_specs(&job()).unwrap());
+        let (specs, _) = with_test_registry(reg, || tunable_specs(&job()).unwrap());
         let gain = specs.iter().find(|s| s.name == "exhaust_glow.glow_gain").expect("reflected uniform");
         assert!(gain.log_scale && gain.default == 3.0);
         assert!(!specs.iter().any(|s| s.name.ends_with("time")));
@@ -406,4 +528,18 @@ mod tests {
         set_path(&mut j, "exhaust_glow.glow_gain", J::Num(1.5));
         assert_eq!(j["exhaust_glow"]["glow_gain"].f().unwrap(), 1.5);
     }
+
+    #[test]
+    fn schema_limits_bound_job_leaves() {
+        let (specs, integers) = tunable_specs(&job()).unwrap();
+        let radius = parse(br#"{"op":"shot","bloom":{"radius":40,"intensity":0.45}}"#).unwrap();
+        let (rs, ri) = tunable_specs(&radius).unwrap();
+        let r = rs.iter().find(|s| s.name == "bloom.radius").unwrap();
+        assert!(r.max <= 64.0 && r.min >= 1.0, "{r:?}");
+        assert_eq!(ri, vec!["bloom.radius".to_string()]);
+        let i = specs.iter().find(|s| s.name == "bloom.intensity").unwrap();
+        assert!(i.min >= 0.0);
+        assert!(integers.is_empty());
+    }
+
 }
