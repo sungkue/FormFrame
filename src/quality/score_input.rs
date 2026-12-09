@@ -26,7 +26,7 @@ pub(super) struct Setup {
     pub(super) clip: Clip,
     pub(super) cfg: J,
     pub(super) allow_fall: bool,
-    pub(super) allow_bone_stretch: Vec<String>,
+    allow_bone_stretch: Vec<String>,
     pub(super) fps: f64,
     pub(super) n: usize,
     pub(super) units: f64,
