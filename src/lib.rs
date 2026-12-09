@@ -94,14 +94,7 @@ pub(crate) use cli::setting;
 pub use output::Output;
 pub(crate) use output::tick;
 
-// server.rs (and its tests, for `fs`) still reaches these through `use super::*`.
-#[cfg(test)]
-use std::fs;
-use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 use validate::request as validate;
 
 pub type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
