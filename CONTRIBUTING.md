@@ -8,6 +8,7 @@ Thank you for your interest in contributing to FormFrame!
 2. **GPU 0% / Deterministic CPU pipeline**: All rendering, skinning, secondary physics, silhouette fitting, and VFX run deterministically on the CPU with no GPU driver requirement.
 3. **JSON-first & Schema-verified**: Every operation and option must be declared in `job.schema.json` (exposed via `formframe tool describe --json`) and documented in `AGENTS.md` and `README.md`.
 4. **Atomic outputs**: Never silently overwrite existing output files; fail cleanly or require a new path / batch `version`.
+5. **Clean-room original code (no copied third-party source)**: Because FormFrame supports dual-licensing (and potential future game-engine runtime licensing), all code must be original clean-room Rust written from mathematical principles and algorithms—never copied or directly ported from external GPL/AGPL/LGPL or proprietary codebases.
 
 ## Development & Verification
 
@@ -28,3 +29,13 @@ If you add or modify CLI operations or options:
 1. Update `job.schema.json`
 2. Add or update tests in `tests/` (note cross-platform CI compatibility in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
 3. Update `AGENTS.md`, `README.md`, `README.ko.md`, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+## Contributor License Agreement (CLA)
+
+FormFrame is dual-licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** ([`LICENSE`](LICENSE)) and a **Commercial License** ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)).
+
+To preserve the maintainer's ability to distribute FormFrame under both licenses, **all external contributors must agree to [`CLA.md`](CLA.md)** before a Pull Request can be merged:
+
+1. Read [`CLA.md`](CLA.md) (you retain copyright to your contribution while granting the maintainer perpetual, non-exclusive rights to distribute and sublicense it under both `AGPL-3.0-or-later` and commercial license terms).
+2. Confirm your agreement by checking the CLA checkbox in [`.github/pull_request_template.md`](.github/pull_request_template.md) when submitting your Pull Request.
+3. For corporate/entity CLA inquiries or questions, contact `skue1004@gmail.com`.

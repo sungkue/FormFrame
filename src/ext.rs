@@ -2,7 +2,7 @@
 //!
 //! Public core contains zero proprietary simulation, rendering, or licensing logic.
 //! Downstream workspaces register concrete handlers via [`ExtensionRegistry`] and launch
-//! the CLI with [`crate::run_cli_with_registry`].
+//! the CLI with [`crate::run_cli_with_extensions`].
 
 use crate::{
     R, fail,
@@ -19,11 +19,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub const PRO_MODULE_REQUIRED_MSG: &str =
-    "PRO_MODULE_REQUIRED: This physics simulation module requires FormFrame Pro.";
+pub const PRO_LICENSE_REQUIRED_MSG: &str =
+    "PRO_LICENSE_REQUIRED: This simulation feature requires FormFrame Pro.";
 
 pub fn pro_required_error<T>() -> R<T> {
-    fail(PRO_MODULE_REQUIRED_MSG)
+    fail(PRO_LICENSE_REQUIRED_MSG)
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +44,23 @@ pub trait CustomOpHandler: Send + Sync {
         Ok(())
     }
     fn execute(&self, job: &J) -> R<J>;
+}
+
+/// 2. Expands a shot field into core scene fields (`terrain`, `instances`, `actors`, materials)
+/// before any frame is evaluated: procedural outdoor terrain, instanced ecosystems,
+/// procedural PBR looks and multi-actor crowd trajectories.
+pub trait SceneSynthesisHook: Send + Sync {
+    fn name(&self) -> &str;
+    fn shot_field(&self) -> &str;
+    fn resolve_fields(&self, _job: &mut J, _dir: &Path) -> R<()> {
+        Ok(())
+    }
+    /// Submit-time check of `job[shot_field()]` (shot jobs only, field present).
+    fn validate(&self, _job: &J) -> R<()> {
+        Ok(())
+    }
+    /// Runs once per shot on a private copy of the job when `job[shot_field()]` is set.
+    fn synthesize(&self, job: &mut J) -> R<()>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +87,7 @@ pub struct PhysicsStepResult {
 
 pub type WorldTransformFn = Arc<dyn Fn(f64) -> M + Send + Sync>;
 
-/// 2. Registers physics substep / 2-Way FSI / floating-origin actor coupling hooks.
+/// 3. Registers physics substep / 2-Way FSI / floating-origin actor coupling hooks.
 pub trait PhysicsStepHook: Send + Sync {
     fn name(&self) -> &str;
     fn shot_field(&self) -> Option<&str> {
@@ -162,7 +179,7 @@ pub trait PreparedRenderShot: Send + Sync {
     }
 }
 
-/// 3. Injects custom volumetric / raymarched / refraction passes into CPU & OpenGL GPU renderers.
+/// 4. Injects custom volumetric / raymarched / refraction passes into CPU & OpenGL GPU renderers.
 pub trait RenderPassHook: Send + Sync {
     fn name(&self) -> &str;
     fn shot_field(&self) -> &str;
@@ -185,7 +202,7 @@ pub struct GateScoreEvent {
     pub summary: Option<J>,
 }
 
-/// 4. Merges domain-specific physics telemetry and QA failures into `score` & Gate reports.
+/// 5. Merges domain-specific physics telemetry and QA failures into `score` & Gate reports.
 pub trait GateScoreHook: Send + Sync {
     fn name(&self) -> &str;
     fn evaluate(&self, m: &Model, job: &J, fps: f64, frames: usize) -> R<Vec<GateScoreEvent>>;
@@ -199,6 +216,7 @@ pub trait CliHook: Send + Sync {
 #[derive(Default)]
 pub struct ExtensionRegistry {
     ops: Vec<Arc<dyn CustomOpHandler>>,
+    scenes: Vec<Arc<dyn SceneSynthesisHook>>,
     physics: Vec<Arc<dyn PhysicsStepHook>>,
     renders: Vec<Arc<dyn RenderPassHook>>,
     gates: Vec<Arc<dyn GateScoreHook>>,
@@ -211,6 +229,10 @@ impl ExtensionRegistry {
     }
     pub fn register_op<T: CustomOpHandler + 'static>(&mut self, h: T) -> &mut Self {
         self.ops.push(Arc::new(h));
+        self
+    }
+    pub fn register_scene<T: SceneSynthesisHook + 'static>(&mut self, h: T) -> &mut Self {
+        self.scenes.push(Arc::new(h));
         self
     }
     pub fn register_physics<T: PhysicsStepHook + 'static>(&mut self, h: T) -> &mut Self {
@@ -236,6 +258,9 @@ impl ExtensionRegistry {
     pub fn find_op(&self, name: &str) -> Option<&Arc<dyn CustomOpHandler>> {
         self.ops.iter().find(|h| h.spec().op == name)
     }
+    pub fn scene_hooks(&self) -> &[Arc<dyn SceneSynthesisHook>] {
+        &self.scenes
+    }
     pub fn physics_hooks(&self) -> &[Arc<dyn PhysicsStepHook>] {
         &self.physics
     }
@@ -250,6 +275,7 @@ impl ExtensionRegistry {
     }
     pub fn allows_extra_field(&self, field: &str) -> bool {
         self.renders.iter().any(|r| r.shot_field() == field)
+            || self.scenes.iter().any(|s| s.shot_field() == field)
             || self
                 .physics
                 .iter()
@@ -286,10 +312,7 @@ pub fn with_test_registry<T>(reg: ExtensionRegistry, f: impl FnOnce() -> T) -> T
 }
 
 pub(crate) fn is_reserved_pro_op(op: &str) -> bool {
-    matches!(
-        op,
-        "cosmos" | "terra-fsi" | "terra_fsi" | "fsi-2way" | "fsi_2way"
-    )
+    is_reserved_pro_field(op)
 }
 
 pub(crate) fn is_reserved_pro_field(field: &str) -> bool {
@@ -297,6 +320,20 @@ pub(crate) fn is_reserved_pro_field(field: &str) -> bool {
         field,
         "cosmos" | "terra_fsi" | "terra-fsi" | "fsi_2way" | "fsi-2way"
     )
+}
+
+/// Applies every registered scene hook whose field is set; `None` when nothing was synthesized.
+pub(crate) fn synthesize_scene(j: &J) -> R<Option<J>> {
+    let Some(reg) = current() else {
+        return Ok(None);
+    };
+    let mut out: Option<J> = None;
+    for h in reg.scene_hooks() {
+        if out.as_ref().unwrap_or(j)[h.shot_field()] != J::Null {
+            h.synthesize(out.get_or_insert_with(|| j.clone()))?;
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn check_community_pro_request(j: &J) -> R<()> {

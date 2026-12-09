@@ -1,6 +1,8 @@
 fn run(suite: &str) {
     let py = if cfg!(windows) { "python" } else { "python3" };
     let status = std::process::Command::new(py)
+        // legacy fixtures assert the 0-VRAM CPU path and CPU-only metrics; default is now auto
+        .env("FORMFRAME_RENDERER", "cpu")
         .args([
             "tests/verify.py",
             env!("CARGO_BIN_EXE_formframe"),

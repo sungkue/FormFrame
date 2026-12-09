@@ -12,7 +12,7 @@
 ## 핵심 규칙
 1. **렌더 전 `framing-qa` 선행**: 고해상도 영상 렌더 전에 `framing-qa`(또는 `shot`에서 `passes: [], framing_qa: true`)를 돌려 무기 끝 이탈·근평면 관통·180도 시선축 역전을 먼저 수정한다.
 2. **시네마틱 카메라 리그(`shot` 연계)**: 원시 좌표 외에도 `shot_size`(`extreme_closeup`..`over_shoulder`), `screen_offset: [x,y]`, `orbit_arc`, `dolly_zoom`, `handheld_drift`를 지원하며 `camera_out`으로 Unity/glTF 트랙을 베이크할 수 있다.
-3. **`edit` 전환 길이 제약**: `clips[].transition`은 들어오는 클립에 지정하며 `duration_s`는 인접한 양쪽 클립 길이보다 짧아야 한다. `audio_tracks` 생략 시 원본 오디오 유지, `[]` 지정 시 무음 출력.
+3. **`edit` 전환 길이 제약**: `clips[].transition`은 들어오는 클립에 지정하며 `duration_s`는 인접한 양쪽 클립 길이보다 짧아야 한다. 각 클립은 `video`, 선택적 `trim`·`fade_in_s`·`fade_out_s`·`transition`을 사용한다. `audio_tracks` 생략 시 원본 오디오 유지, `[]` 지정 시 무음 출력.
 
 ---
 

@@ -16,6 +16,10 @@
 2. **Forma 문법 사전 확인**: 스크립트 작성 전 `formframe forma spec`으로 실존 문법을 확인한다. (`box`, `cyl`, `loft`, `revolve`, `add`, `cut`, `def f(x)=...` 단일 식 문법).
 3. **토큰 절감**: `forma`와 `mesh-qa`는 `"compact": true`(`--compact`)를 기본 사용하여 정상 시 1줄 요약만 받고, 실패 시에만 결함 구간을 확인한다.
 4. **무음 수정 금지**: `mesh-qa`·`shape-diff`는 메시를 수정하지 않고 정량 수치와 `suggested_patches`만 반환한다.
+5. **QEM 단순화 모드 (`mesh-polish`)**: `simplify_target_ratio`(0.05~1) 또는 `simplify_max_tris`(우선)를 주면 베벨·용접 없이 Garland–Heckbert QEM 엣지 붕괴로 원본 속성(UV·노멀·`JOINTS_0`/`WEIGHTS_0`)을 유지한 채 감축하고, `optimize_vertex_cache`(기본 true)로 Forsyth 인덱스 재정렬 + 첫 사용 순 버텍스 재배열을 한다. 붕괴는 엔드포인트 배치라 UV·스킨 값이 섞이지 않고 웨이트는 합 1.0으로 재정규화된다. `lock_borders`(외곽·구멍 테두리 고정)와 `preserve_uv_seams`(UV 솔기 고정)는 기본 true이며, 분리 노멀(하드 엣지)도 고정되므로 플랫 셰이딩 메시는 거의 줄지 않는다. `max_geometric_error`는 원본 정점 이동 상한(메시 로컬 단위)으로, 생략 시 제한이 없고 설정 시 목표 감축량에 도달하지 못할 수 있다. 모프 타깃은 제거되고 `warnings`에 기록된다. 베벨 필드(`bevel_radius`, `grooves`, `part_rules`, `segments`, `sdf_resolution`, `taubin_iters`, `mode`≠`auto`)와 함께 주면 오류다.
+   ```json
+   {"op":"mesh-polish","model":"hero_skinned.glb","output":"hero_lod1.glb","simplify_target_ratio":0.25,"compact":true}
+   ```
 
 ---
 

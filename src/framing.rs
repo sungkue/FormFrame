@@ -977,7 +977,8 @@ pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
         .chain(j["actors"].list()?)
     {
         let model = load(Path::new(a["model"].s()?))?;
-        let tl = Timeline::new(a, &model)?;
+        let mut tl = Timeline::new(a, &model)?;
+        tl.set_fps(&model, fps);
         actors.push((model, tl));
     }
     if actors.is_empty() {

@@ -1,8 +1,8 @@
 # FormFrame — AI Agent Modular Router
 
-> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `9.63 MiB`, `40` ops, pure Rust zero external crates, CPU 0% VRAM default · optional OpenGL GPU `--renderer gpu|auto`)
+> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `11.24 MiB`(약 11.2 MiB), `41` ops, pure Rust zero external crates, 기본 `auto`(GPU 우선·CPU 폴백, `shot` 결과 `renderer_fallback`))
 
-> **CRITICAL FOR AI AGENTS**: **전체 `job.schema.json`(310 KB)을 통째로 읽지 마세요.** 아래 **3단계 계층 조회(L1 → L2 → L3)**로 필요한 도메인 카드와 단일 `op` 스키마만 로드하면 컨텍스트 토큰을 **85~95% 절감**하고 오작동을 줄일 수 있습니다.
+> **CRITICAL FOR AI AGENTS**: **전체 `job.schema.json`(390 KB)을 통째로 읽지 마세요.** 아래 **3단계 계층 조회(L1 → L2 → L3)**로 필요한 도메인 카드와 단일 `op` 스키마만 로드하면 컨텍스트 토큰을 **85~95% 절감**하고 오작동을 줄일 수 있습니다.
 
 ---
 
@@ -11,7 +11,7 @@
 ```powershell
 Set-Location <FORMFRAME_DIR>
 
-# L1 (대분류 인덱스, ~2.5 KB): 6개 도메인·40개 op·권장 워크플로우 한눈에 확인
+# L1 (대분류 인덱스, ~2.5 KB): 6개 도메인·41개 op·권장 워크플로우 한눈에 확인
 .\bin\formframe.exe tool index --json
 
 # L2 (중분류 도메인 카드, ~2~4 KB): 선택한 도메인의 DAG 순서·불변 규칙·핵심 필드 확인
@@ -28,15 +28,18 @@ Set-Location <FORMFRAME_DIR>
 
 ---
 - **시간 연속성·상호작용 5대 기능**: `shot`에 `state_out`/`initial_state`(+ `actors[].inherit_state`), `beats[].model`/`chain_root`, `material_keys`, `proximity_triggers`(+ `events_out`), `actors[].ik_targets`/`look_at`(`on_trigger`)/`sample_fps` 및 `clip-edit` `ik_targets` 지원 (`tool template --name temporal_continuity` 참조).
+- **확장**: `ExtensionRegistry`의 `CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`(서브스텝), `RenderPassHook`, `GateScoreHook` 및 `CliHook`을 정적 링크한다.
+- **Stage 1–3**: glTF JPEG/PBR 텍스처, Mixamo/Unity/Unreal 리그 자동 인식; `score.allow_fall`/`allow_bone_stretch`, 변형 스킨 메시 BVH 관통·`grip_checks`·`render_anomaly_crops` 및 `output_mode: "gate"`(최대 1,800바이트 ≈ 500 tokens 이하); `inspect.deep: true`는 fast-path 대신 전체 검사; `shot.camera_mode: "first_person"`, `camera.cull_self_head`, `show_fp_camera`; `clip-edit.reach_ik`의 `hand_to_prop`/`prop_to_hand`, `grip_pose`, `palm_clearance_cm` 및 `verify_with_gate`.
+- **코어 엔진 4종 (op 수 변화 없음)**: ① `mesh-polish` QEM 단순화 모드 `simplify_target_ratio`/`simplify_max_tris`·`max_geometric_error`·`lock_borders`·`preserve_uv_seams`·`optimize_vertex_cache`(스킨 웨이트·UV 솔기 보존, Forsyth 캐시 재정렬) → [modeling.md](docs/ai/modeling.md) ② `clip-edit.append_clips`·`shot` `beats[].transition_mode: "inertialize"`(5차 관성 전환) + `additive_layers`(실행 순서 `additive_layers` → `ik_targets` → `reach_ik` 그립) → [motion.md](docs/ai/motion.md) ③ `shot` `ribbon_trails`(Catmull-Rom 서브프레임 리본) + `vfx_particles[].sub_emitters`(`collision`/`expire`) → [lookdev.md](docs/ai/lookdev.md) ④ 라이브러리 `formframe::noise`(OpenSimplex2·Perlin·Value·Cellular F1/F2/F2−F1, FBM·Ridged·Billow·DomainWarp, `curl3`, 병렬 `eval3_batch`, CPU와 같은 해시의 GLSL 330 스니펫 `noise::GLSL`; JSON op 없음).
 
 ## 2. 대분류(6개 도메인) → 중분류 가이드 & 소분류 명령 라우팅
 
-| 대분류 (`domain`) | 담당 역할 | 소속 소분류 `op` (총 40개) | 도메인 문서 (필요 시만 열기) |
+| 대분류 (`domain`) | 담당 역할 | 소속 소분류 `op` (총 41개) | 도메인 문서 (필요 시만 열기) |
 |---|---|---|---|
 | **`modeling`** (7) | Forma 절차적 모델링 · 베벨/음각 마감 · 리토포 · 마모 베이크 · 조형 QA | `forma`, `mesh-polish`, `retopo`, `bake-maps`, `assemble`, `mesh-qa`, `shape-diff` | [docs/ai/modeling.md](docs/ai/modeling.md) |
 | **`rigging`** (2) | 정적 메시 자동 골격 · 복셀 측지선 스키닝 · 본 축/헬스 인스펙션 | `rig`, `inspect` | [docs/ai/rigging.md](docs/ai/rigging.md) |
 | **`motion`** (13) | 멀티뷰 삼각측량 · 접지 검출 · 리타겟 · 키포즈/물리 베이크 · 실루엣 모캡 · Undo | `sync-check`, `triangulate`, `contact-detect`, `mirror-fix`, `game-timing`, `retarget`, `align`, `root-motion`, `clip-edit`, `calibrate-camera`, `silhouette-fit`, `sample`, `undo` | [docs/ai/motion.md](docs/ai/motion.md) |
-| **`lookdev`** (6) | CPU/GPU PBR·`cine_*` 렌더 · 대기/구름/지형/인스턴싱 · VFX · 6종 AOV · 비교 | `shot`, `start`, `sheet`, `motion-sheet`, `compare`, `trails` | [docs/ai/lookdev.md](docs/ai/lookdev.md) |
+| **`lookdev`** (7) | CPU/GPU PBR·`cine_*` 렌더 · 대기/구름/지형/인스턴싱 · VFX · 6종 AOV · 비교 | `shot`, `start`, `sheet`, `motion-sheet`, `compare`, `trails`, `shell` | [docs/ai/lookdev.md](docs/ai/lookdev.md) |
 | **`cinematic`** (5) | 5ms 미만 구도/180° LoA QA · 멀티샷 컷신 `xfade`/오디오 · 비트 검출 · 오버레이 | `edit`, `framing-qa`, `beat-detect`, `reference`, `overlay` | [docs/ai/cinematic.md](docs/ai/cinematic.md) |
 | **`pipeline`** (7) | `@step_id` DAG 배치 · 모션 물리 스코어링 · 비동기 데몬 잡 제어 | `batch`, `score`, `diff`, `job-status`, `job-wait`, `job-cancel`, `job-list` | [docs/ai/pipeline.md](docs/ai/pipeline.md) |
 
@@ -53,6 +56,7 @@ Set-Location <FORMFRAME_DIR>
 | 멀티뷰 2D 관절 → 3D 리타겟 + QA | [docs/ai/motion.md](docs/ai/motion.md) | `multiview_mocap` |
 | 스켈레톤 없이 영상 실루엣만으로 3D 모캡 (`from_video`) | [docs/ai/motion.md](docs/ai/motion.md) | `silhouette_mocap` |
 | 기존 클립 수정·무비디오 키포즈·호흡/물리 베이크 | [docs/ai/motion.md](docs/ai/motion.md) | `clip-edit` |
+| GPU 렌더러·`--renderer`·폴백 | [docs/ai/gpu.md](docs/ai/gpu.md) | — |
 | `cine_*` 시네마틱 대기·구름·지형·GPU 렌더 | [docs/ai/lookdev.md](docs/ai/lookdev.md) | `cinematic_shot` |
 | 검기·스파크·잔상·히트스톱 액션 VFX 샷 | [docs/ai/lookdev.md](docs/ai/lookdev.md) | `vfx_action_shot` |
 | 비트 검출 → 구도 `framing-qa` → 멀티샷 `edit` 컷신 | [docs/ai/cinematic.md](docs/ai/cinematic.md) | `beat_sync_cutscene` |
@@ -73,7 +77,7 @@ Set-Location <FORMFRAME_DIR>
 
 ### 필수 CLI 플래그 & 입출력 규약
 - **실행**: `'<JSON>' | .\bin\formframe.exe submit --auto-start --json -` 또는 `.\bin\formframe.exe batch --auto-start --dry-run|--json job.json`
-- **주요 플래그**: `--threads N|auto`, `--renders N|auto`, `--cpu-pct N`(기본 80, Windows `--standalone` 풀 충돌 시 `--cpu-pct 100`), `--renderer cpu|gpu|auto`, `--mem-mb N`, `--pipe NAME`, `--standalone`
+- **주요 플래그**: `--threads N|auto`, `--renders N|auto`, `--cpu-pct N`(기본 80, Windows `--standalone` 풀 충돌 시 `--cpu-pct 100`), `--renderer auto|gpu|cpu`(기본 auto), `--mem-mb N`, `--pipe NAME`, `--standalone`
 - **상주 파이프/소켓**: Windows `\\.\pipe\formframe-v1` / macOS·Linux `/tmp/formframe-v1.sock`
 - **응답 포맷**: 성공 `{ "result": ..., "metrics": ... }` / 실패 `{ "error": "...", "hint": "..." }` (종료 코드 `1`). 참고: `score`의 `status == "fail"`과 `mesh-qa`/`framing-qa`의 `passed == false`는 분석 성공이므로 종료 코드 `0`이다.
-- **기타 레포 문서**: [README.md](README.md) · [README.ko.md](README.ko.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- **기타 레포 문서**: [README.md](README.md) · [README.ko.md](README.ko.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE (`AGPL-3.0-or-later`)](LICENSE) · [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) · [CLA.md](CLA.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

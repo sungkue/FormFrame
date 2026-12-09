@@ -1873,7 +1873,52 @@ fn write_primitive_geometry(
     Ok(())
 }
 
+enum Operation {
+    Polish,
+    Simplify,
+}
+
+fn operation(j: &J) -> R<Operation> {
+    let simplify = j["simplify_target_ratio"] != J::Null || j["simplify_max_tris"] != J::Null;
+    if !simplify {
+        return Ok(Operation::Polish);
+    }
+    if (j["mode"] != J::Null && j["mode"].s()? != "auto")
+        || [
+            "bevel_radius",
+            "grooves",
+            "part_rules",
+            "segments",
+            "sdf_resolution",
+            "taubin_iters",
+        ]
+        .iter()
+        .any(|key| j[*key] != J::Null)
+    {
+        return fail("mesh-polish simplification cannot be combined with bevel fields");
+    }
+    let ratio = j["simplify_target_ratio"].opt_f(1.0)?;
+    let max_error = j["max_geometric_error"].opt_f(0.0)?;
+    if !(0.05..=1.0).contains(&ratio)
+        || !max_error.is_finite()
+        || max_error < 0.0
+        || (j["simplify_max_tris"] != J::Null && j["simplify_max_tris"].u()? == 0)
+    {
+        return fail("invalid mesh-polish simplification options");
+    }
+    for key in ["lock_borders", "preserve_uv_seams", "optimize_vertex_cache"] {
+        if j[key] != J::Null {
+            j[key].flag()?;
+        }
+    }
+    Ok(Operation::Simplify)
+}
+
 pub fn execute(m: &Model, j: &J) -> R<J> {
+    match operation(j)? {
+        Operation::Simplify => return crate::mesh_simplify::execute(m, j),
+        Operation::Polish => {}
+    }
     if m.meshes.is_empty() {
         return fail("mesh-polish requires a model with at least one mesh primitive");
     }

@@ -22,17 +22,20 @@
    - 모델링 진단 / NPR: `modeling_catchlight` (`zebra` + `curvature` 최적화), `ink_wash_drama`, `stylized_cel`, `dark_fantasy_rim`
    - 어떤 프리셋이든 명시한 필드(`quality`, `tonemap_mode`, `lens`, `atmosphere`, `terrain`, `bloom` 등)로 부분 덮어쓰기 가능.
 2. **CPU vs GPU 렌더 (`renderer`: `"cpu"` | `"gpu"` | `"auto"`)**:
-   - `"cpu"`(기본): VRAM 0B, 1스레드=멀티스레드 비트 결정론.
-   - `"gpu"`/`"auto"`: 동적 FFI OpenGL 4.3/3.3+ + HW H.264 가속(`h264_nvenc`→`h264_mf`→`h264_videotoolbox`→`libx264`→`mpeg4`). 미사용 기능(구름/지형/인스턴싱 등)은 지연 컴파일되어 오버헤드 0%.
+   - `"auto"`(기본): OpenGL 3.3+ GPU 우선, 사용 불가·다른 샷이 GPU 사용 중이면 CPU 폴백과 `renderer_fallback` 이유 반환(동시 실행 시 선택이 타이밍에 따라 달라짐). 예외는 [GPU 가이드](gpu.md) 참조.
+   - `"cpu"`: VRAM 0B, 1스레드=멀티스레드 비트 결정론. `"gpu"`: GPU 사용 불가 시 오류.
 3. **시네마틱 환경 & 재질**:
    - `tonemap_mode`: `"aces"` / `"agx"` / `"hable"`, `lens`: `motion_blur`, `halation`, `distortion`, `anamorphic_streaks`, `anamorphic_ghosts`, `dof_anamorphic`, `edge_blur`, `grade`.
    - `atmosphere`: `sun_elevation_deg`, 3D 볼류메트릭 구름(`clouds`), `volumetric_scatter`.
    - `terrain`: Log-polar 절차적 지형(`preset`: `alpine`/`canyon`/`valley`/`dunes`, `bake_shadows`).
    - `instances`: GPU 인스턴싱 스캐터(`scatter`), 명시 `transforms`, `wind_sway`, `crown_shadow`.
-   - `material_overrides`: `match`(`*`/`?`), 14종 절차적 `preset`(`hero_metal`, `foliage`, `concrete_wet`, `brushed_steel`, `weathered_wall` 등), `glint_cap`, `emissive`.
+   - `material_overrides`: `match`(`*`/`?`), 절차적 `preset`(`hero_metal`, `foliage`, `concrete_wet`, `brushed_steel` 등), `glint_cap`, `emissive`, GPU 전용 `custom_shader`. glTF PNG/JPEG 텍스처와 샘플러도 적용한다.
+   - 1인칭: `camera_mode: "first_person"`, `camera.cull_self_head`(기본 true), `show_fp_camera` 절두체 기즈모.
 4. **범용 게임 VFX & 자동 트리거 (`trigger`)**:
    - `vfx_trails[]` (`bone` 또는 `from_bone`+`to_bone`), `vfx_particles[]` (`sparks`, `dust`, `embers`, `rain`, `smoke`, `ink_puff`, `ring`, `bolt`, `decal`, `mesh`), `ghost_trail[]`, `impact_frames[]` (`impact_flash` / `shockwave_warp`), `vfx_fluid_2d`, `custom_shader`.
    - `trigger.kind`: `"on_contact"`, `"on_hitstop"`, `"bone_speed_above"` 지정 시 Speed-Ramp(`time_scale_keys`) 및 리타이밍에 자동 동기화.
+   - `ribbon_trails[]`(검기·잔상): `bone`(+`to_bone`), `base_offset`/`tip_offset` 두 로컬 점의 월드 궤적을 `sample_fps`(기본 shot fps)로 샘플하고 샘플 사이를 Catmull-Rom `subdivisions`(1~16, 기본 4)개로 보간한 연속 쿼드 스트립. `lifetime_frames`(기본 8)보다 오래된 구간은 사라지고, `width_curve`/`alpha_curve`(`{"kind":"linear"|"ease_out"|"pow","power"}`)가 나이에 따라 폭(중점 기준)과 알파를 줄인다. UV 길이 방향은 최신 0 → 오래된 1. HDR 색은 `color`/`tip_color` × `intensity`. 기존 `vfx_trails`와 같은 리본 스프라이트 경로라 CPU/GPU가 같은 기하를 그린다.
+   - `vfx_particles[].sub_emitters[]`: `{on: "collision"|"expire", emitter: {vfx_particles 항목 형식}, count?, inherit_velocity?, probability?}`. 1차 파티클이 바닥(`floor_y`) 또는 `collide_aabb: {min,max}`에 처음 닿는 순간(법선 방향 기본) 또는 수명 끝 위치에서 2차 파티클을 결정론적으로(부모 seed 파생) 1단계만 낸다. 자식 이미터는 `pos`/`attach`/`trigger`/`texture`/`mesh`/중첩 `sub_emitters`를 쓸 수 없다. sub_emitters가 없는 파티클의 결과는 바뀌지 않는다.
 5. **진단 센서 (`visual_readability`)**: `shot` 완료 후 `figure_ground_contrast`, `vfx_occlusion_ratio`, `highlight_clipping_pct`를 측정해 저대비/가림 시 `warnings`/`hints` 리포트(No Silent Override).
 
 ---

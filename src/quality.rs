@@ -1895,7 +1895,8 @@ pub fn score_with_loader(
             }
             let clock = crate::vfx::Clock::from_job(&fj)?;
             let (w_f, h_f) = crate::shot::dimensions(&fj)?;
-            let tl = crate::shot_beats::Timeline::new(&fj, m)?;
+            let mut tl = crate::shot_beats::Timeline::new(&fj, m)?;
+            tl.set_fps(m, fps);
             let actor_ref: [(&Model, &crate::shot_beats::Timeline); 1] = [(m, &tl)];
             let mut lo = [f64::INFINITY; 3];
             let mut hi = [f64::NEG_INFINITY; 3];
@@ -1966,7 +1967,10 @@ pub fn score_with_loader(
                 for ev in hook.evaluate(m, j, fps, n)? {
                     if let Some(issue) = ev.issue {
                         if !matches!(gate_overall, "fail")
-                            && matches!(issue.metric.as_str(), "fsi_instability" | "cosmos_error")
+                            && matches!(
+                                issue.metric.as_str(),
+                                "fsi_instability" | "cosmos_error" | "crowd_error"
+                            )
                         {
                             gate_overall = "fail";
                         }
@@ -2045,7 +2049,8 @@ pub fn score_with_loader(
         }
         let clock = crate::vfx::Clock::from_job(&fj)?;
         let (w_f, h_f) = crate::shot::dimensions(&fj)?;
-        let tl = crate::shot_beats::Timeline::new(&fj, m)?;
+        let mut tl = crate::shot_beats::Timeline::new(&fj, m)?;
+        tl.set_fps(m, fps);
         let model_arc = std::sync::Arc::new(Model {
             deps: m.deps.clone(),
             doc: m.doc.clone(),

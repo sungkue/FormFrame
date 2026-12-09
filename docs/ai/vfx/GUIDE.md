@@ -22,16 +22,18 @@
 | 층 | 역할 (비율 감각) | FormFrame `shot` 실제 기능 | 핵심 팁 (시간·바인딩) |
 |---|---|---|---|
 | **1. Core / Source** | 예고·핵심 에너지 (`15–25%`) | `material_keys`(발광 예고 곡선), `light_keys`(`0→peak→0`), `ring`/`bolt` | **반드시 `light_keys`/`material_keys`로 예고→피크→소멸 곡선 부여** (상수 점등 지양) |
-| **2. Body / Motion** | 주 형상·궤적 (`45–60%`) | `vfx_trails`, `ghost_trail`, **`vfx_fluid_2d`**, `mesh_sequence`, `custom_shader`(GPU FS) | 연기·화염·안개는 **`vfx_fluid_2d`**가 2D 빌보드보다 압도적 |
+| **2. Body / Motion** | 주 형상·궤적 (`45–60%`) | `vfx_trails`, `ribbon_trails`, `ghost_trail`, **`vfx_fluid_2d`**, `mesh_sequence`, `custom_shader`(GPU FS) | 연기·화염·안개는 **`vfx_fluid_2d`**가 2D 빌보드보다 압도적 |
 | **3. Accent / Spark** | 파편·물보라·질량감 (`15–25%`) | `vfx_particles`: **`kind: "mesh"`**(3D 파편) / `sparks` / `ink_puff`(`alpha_erosion`) | `attach` + `trigger: {"kind":"on_hitstop"\|"on_contact"\|"bone_speed_above"}`로 동적 결합 |
 | **4. Environment Reaction** | 충격·바닥/주변 반응 (`5–15%`) | `hitstops`, `impact_frames`, `shake`, `point_lights`, `material_keys` 표면 반응 | 타격 프레임에 `hitstops` + `impact_frames` + 주변광 반사 동기화 |
 | **5. Residue / Aftermath** | 잔열·젖음·여운 (`5–10%`) | `decal`(`soft_depth: 0.4`+), `embers`/`smoke`, `material_keys` 바닥 `roughness` 변화 | 바닥 `wet_concrete` 또는 `roughness` 하향으로 스티커 느낌 제거 |
 
 ### CPU vs GPU 렌더러 기능 경계
 
+기본 `auto`는 GPU 우선이며 사용 불가 시 CPU로 폴백한다. 단, `custom_shader`는 GPU가 없으면 `auto`에서도 오류다. [GPU 가이드](../gpu.md) 참조.
+
 | 기능 | CPU (`--renderer cpu`) | GPU (`--renderer gpu` / `auto`) | 비고 |
 |---|---|---|---|
-| `vfx_particles` (`mesh`/`ink_puff`/`sparks`/`bolt`/`ring`/`decal`), `vfx_trails`, `vfx_fluid_2d` | **지원** | **지원** | 결정적(Deterministic) 시뮬레이션 |
+| `vfx_particles` (`mesh`/`ink_puff`/`sparks`/`bolt`/`ring`/`decal`, `sub_emitters`), `vfx_trails`, `ribbon_trails`, `vfx_fluid_2d` | **지원** | **지원** | 결정적(Deterministic) 시뮬레이션 |
 | `light_keys`, `material_keys`, `hitstops`, `impact_frames`, `ghost_trail`, `vfx_trigger` | **지원** | **지원** | 시간축 곡선 & 이벤트 자동 동기화 |
 | `material_overrides[].custom_shader` (사용자 GLSL) | **미지원 (즉시 에러)** | **전용 지원** | **프래그먼트 셰이더(`vec4 shade_custom()`) 전용**, 버텍스(WPO) 변위는 `mesh_sequence` / `morph_keys` 사용 |
 

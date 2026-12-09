@@ -287,6 +287,36 @@ struct Trail {
     count: usize,
     history: f64,
     paint: Paint,
+    ribbon: Option<RibbonParams>,
+}
+#[derive(Clone, Copy)]
+enum RibbonCurve {
+    Linear,
+    EaseOut,
+    Pow(f64),
+}
+impl RibbonCurve {
+    fn parse(j: &J) -> R<Self> {
+        match j["kind"].s().unwrap_or("linear") {
+            "linear" => Ok(Self::Linear),
+            "ease_out" => Ok(Self::EaseOut),
+            "pow" => Ok(Self::Pow(j["power"].opt_f(2.)?)),
+            _ => fail("unknown ribbon curve"),
+        }
+    }
+    fn value(self, u: f64) -> f64 {
+        match self {
+            Self::Linear => 1. - u,
+            Self::EaseOut => (1. - u) * (1. - u),
+            Self::Pow(p) => (1. - u).powf(p),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct RibbonParams {
+    subdivisions: usize,
+    width: RibbonCurve,
+    alpha: RibbonCurve,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FloorMode {
@@ -339,6 +369,145 @@ struct Emitter {
     normal: Option<V>,
     life: f64,
     soft_depth: f64,
+    subs: Vec<SubEmitter>,
+    collision: Option<Collision>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubOn {
+    Collision,
+    Expire,
+}
+impl SubOn {
+    fn parse(j: &J) -> R<Self> {
+        match j.s()? {
+            "collision" => Ok(Self::Collision),
+            "expire" => Ok(Self::Expire),
+            other => fail(&format!("unknown sub_emitter trigger '{other}'")),
+        }
+    }
+}
+/// A child emitter spawned from a parent particle event; depth is one level only.
+#[derive(Clone, Copy)]
+struct SubEmitter {
+    on: SubOn,
+    emitter: usize,
+    count: usize,
+    inherit_velocity: f64,
+    probability: f64,
+    dir: V,
+    follow_normal: bool,
+    spread: f64,
+    speed: f64,
+    gravity: f64,
+    drag: f64,
+    life: f64,
+}
+/// Floor plane plus optional box a parent particle can hit once.
+#[derive(Clone, Copy)]
+struct Collision {
+    floor_y: f64,
+    aabb: Option<[V; 2]>,
+}
+struct Hit {
+    time: f64,
+    pos: V,
+    normal: V,
+    velocity: V,
+}
+impl Collision {
+    fn detect(&self, before: V, p: V, v: V) -> Option<(V, V)> {
+        if p.1 <= self.floor_y && v.1 < 0. {
+            return Some((V(p.0, self.floor_y, p.2), V::Y));
+        }
+        let [lo, hi] = self.aabb?;
+        let inside = |q: V| (0..3).all(|k| (lo.a()[k]..=hi.a()[k]).contains(&q.a()[k]));
+        if !inside(p) || inside(before) {
+            return None;
+        }
+        // The outward normal of the face nearest the entry point.
+        let (pa, la, ha) = (p.a(), lo.a(), hi.a());
+        let mut best = (f64::INFINITY, V::Y);
+        for axis in 0..3 {
+            for (depth, sign) in [(pa[axis] - la[axis], -1.), (ha[axis] - pa[axis], 1.)] {
+                if depth < best.0 {
+                    let mut n = [0.; 3];
+                    n[axis] = sign;
+                    best = (depth, V::from(n));
+                }
+            }
+        }
+        Some((p, best.1))
+    }
+}
+const DT: f64 = 1. / 120.;
+/// Fixed-step (120 Hz) particle integrator state.
+struct Motion {
+    p: V,
+    v: V,
+    rot: [f64; 3],
+    rot_vel: [f64; 3],
+    splatted: bool,
+    collided: bool,
+    tick: usize,
+}
+impl Motion {
+    fn advance(&mut self, b: &Birth, target: usize, collision: Option<&Collision>) -> Option<Hit> {
+        let dt = DT;
+        let damping = (-b.drag * dt).exp();
+        let mut hit = None;
+        while self.tick < target {
+            if !self.splatted {
+                let before = self.p;
+                self.v = (self.v + V::Y * (b.gravity * dt)) * damping;
+                self.p = self.p + self.v * dt;
+                for (r, rv) in self.rot.iter_mut().zip(&self.rot_vel) {
+                    *r += rv * dt;
+                }
+                if !self.collided
+                    && let Some((pos, normal)) =
+                        collision.and_then(|c| c.detect(before, self.p, self.v))
+                {
+                    self.collided = true;
+                    hit = Some(Hit {
+                        time: b.time + (self.tick + 1) as f64 * dt,
+                        pos,
+                        normal,
+                        velocity: self.v,
+                    });
+                }
+                match b.floor_mode {
+                    FloorMode::Bounce if self.p.1 <= b.floor_y && self.v.1 < 0.0 => {
+                        self.p.1 = b.floor_y;
+                        self.v.1 = -self.v.1 * b.bounce;
+                        self.v.0 *= 0.72;
+                        self.v.2 *= 0.72;
+                        for rv in &mut self.rot_vel {
+                            *rv *= 0.7;
+                        }
+                    }
+                    FloorMode::Splat if self.p.1 <= b.floor_y => {
+                        self.p.1 = b.floor_y + 0.002;
+                        self.v = V::default();
+                        self.rot[0] = 0.0;
+                        self.rot[2] = 0.0;
+                        self.rot_vel = [0.0; 3];
+                        self.splatted = true;
+                    }
+                    _ => {}
+                }
+            }
+            self.tick += 1;
+        }
+        hit
+    }
+    /// Position at `age` seconds, extrapolated from the last whole tick.
+    fn position(&self, age: f64) -> V {
+        if self.splatted {
+            self.p
+        } else {
+            self.p + self.v * (age - self.tick as f64 * DT)
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FlashMode {
@@ -516,6 +685,55 @@ impl Effects {
         }
         out
     }
+}
+fn spawn_children(subs: &[SubEmitter], on: SubOn, hit: &Hit, parent: &Birth, out: &mut Vec<Birth>) {
+    for (index, sub) in subs.iter().enumerate().filter(|(_, s)| s.on == on) {
+        // Seed from the parent's seed and the (sub-emitter, event kind) pair: same input, same children.
+        let mut seed = parent.seed
+            ^ (index as u32 + 1).wrapping_mul(0x9e37_79b9)
+            ^ (on as u32 + 1).wrapping_mul(0x85eb_ca6b);
+        if random(&mut seed) >= sub.probability {
+            continue;
+        }
+        let dir = if sub.follow_normal {
+            hit.normal
+        } else {
+            sub.dir
+        };
+        for _ in 0..sub.count {
+            let velocity = velocity(&mut seed, dir, sub.spread, sub.speed)
+                + hit.velocity * sub.inherit_velocity;
+            out.push(Birth {
+                time: hit.time,
+                origin: None,
+                pos: hit.pos,
+                velocity,
+                rot: [0.; 3],
+                rot_vel: [0.; 3],
+                scale_u: 0.,
+                floor_mode: FloorMode::None,
+                floor_y: 0.,
+                bounce: 0.,
+                life: sub.life,
+                drag: sub.drag,
+                gravity: sub.gravity,
+                emitter: sub.emitter,
+                seed,
+            });
+        }
+    }
+}
+/// Every particle emitter in document order; a sub-emitter's child follows its parent together
+/// with the sub-emitter entry that spawns it.
+fn particle_entries(j: &J) -> R<Vec<(&J, Option<&J>)>> {
+    let mut out = Vec::new();
+    for e in j["vfx_particles"].list()? {
+        out.push((e, None));
+        for sub in e["sub_emitters"].list()? {
+            out.push((&sub["emitter"], Some(sub)));
+        }
+    }
+    Ok(out)
 }
 fn reserve(budget: &mut usize, bytes: usize) -> R<()> {
     *budget = budget
@@ -784,8 +1002,10 @@ impl Effects {
         for c in j["vfx_trails"]
             .list()?
             .iter()
+            .chain(j["ribbon_trails"].list()?)
             .chain(j["vfx_particles"].list()?)
         {
+            // Sub-emitter children may not set texture (rejected in validate), so they need no entry.
             if let Ok(path) = c["texture"].s()
                 && !textures.contains_key(path)
             {
@@ -814,7 +1034,12 @@ impl Effects {
                 });
                 Ok(points.len() - 1)
             };
-        for tr in j["vfx_trails"].list()? {
+        for (tr, is_ribbon) in j["vfx_trails"]
+            .list()?
+            .iter()
+            .map(|t| (t, false))
+            .chain(j["ribbon_trails"].list()?.iter().map(|t| (t, true)))
+        {
             let actor = tr["actor"].opt_u(0)?;
             let bone = tr["bone"].s().ok();
             let base_name = tr["from_bone"]
@@ -847,8 +1072,25 @@ impl Effects {
             if t1 < t0 {
                 return fail("trail t1 precedes t0");
             }
-            let history = tr["trail_s"].opt_f(0.16)?;
-            let hz = (fps * tr["samples"].opt_u(4)? as f64).max(120.);
+            let history = if is_ribbon {
+                tr["lifetime_frames"].opt_u(8)? as f64 / fps
+            } else {
+                tr["trail_s"].opt_f(0.16)?
+            };
+            let hz = if is_ribbon {
+                tr["sample_fps"].opt_f(fps)?
+            } else {
+                (fps * tr["samples"].opt_u(4)? as f64).max(120.)
+            };
+            let ribbon = if is_ribbon {
+                Some(RibbonParams {
+                    subdivisions: tr["subdivisions"].opt_u(4)?,
+                    width: RibbonCurve::parse(&tr["width_curve"])?,
+                    alpha: RibbonCurve::parse(&tr["alpha_curve"])?,
+                })
+            } else {
+                None
+            };
             let color = vector(&tr["color"], V(0.4, 0.85, 1.))?;
             let mut paint = Paint::new(
                 tr,
@@ -929,10 +1171,12 @@ impl Effects {
                     count: (fx.points.len() - first) / 2,
                     history,
                     paint,
+                    ribbon,
                 });
             }
         }
-        for e in j["vfx_particles"].list()? {
+        let mut parent = 0;
+        for (e, link) in particle_entries(j)? {
             let name = e["kind"].s()?;
             let down = matches!(name, "bolt" | "rain");
             let dir = vector(&e["dir"], if down { -V::Y } else { V::Y })?.unit();
@@ -1066,10 +1310,10 @@ impl Effects {
             let has_pos = e["pos"] != J::Null;
             let has_attach = e["attach"] != J::Null;
             let has_trig = e["trigger"] != J::Null;
-            if has_pos && has_attach {
+            if link.is_none() && has_pos && has_attach {
                 return fail("particle cannot specify both pos and attach");
             }
-            if !has_pos && !has_attach && !has_trig {
+            if link.is_none() && !has_pos && !has_attach && !has_trig {
                 return fail("particle needs pos, attach, or trigger");
             }
             let pos = vector(&e["pos"], V::default())?;
@@ -1152,6 +1396,32 @@ impl Effects {
                     paint.opacity = 0.88;
                 }
             }
+            let collision = if link.is_none()
+                && e["sub_emitters"]
+                    .list()?
+                    .iter()
+                    .map(|s| SubOn::parse(&s["on"]))
+                    .collect::<R<Vec<_>>>()?
+                    .contains(&SubOn::Collision)
+            {
+                let aabb = &e["collide_aabb"];
+                Some(Collision {
+                    floor_y: e["floor_y"].opt_f(j["floor_y"].opt_f(0.0)?)?,
+                    aabb: (*aabb != J::Null)
+                        .then(|| -> R<[V; 2]> {
+                            Ok([
+                                aabb["min"].numbers::<3>()?.into(),
+                                aabb["max"].numbers::<3>()?.into(),
+                            ])
+                        })
+                        .transpose()?,
+                })
+            } else {
+                None
+            };
+            if link.is_none() {
+                parent = emitter;
+            }
             fx.emitters.push(Emitter {
                 life,
                 kind,
@@ -1159,6 +1429,8 @@ impl Effects {
                 normal,
                 soft_depth,
                 paint,
+                subs: Vec::new(),
+                collision,
             });
             let t0 = e["t0"].opt_f(0.)?;
             let t1 = e["t1"].opt_f(t0)?.max(t0);
@@ -1198,13 +1470,36 @@ impl Effects {
                 0.6
             })?;
 
+            let child_life = e["sub_emitters"].list()?.iter().try_fold(
+                0.0_f64,
+                |max, sub| -> R<f64> { Ok(max.max(sub["emitter"]["life_s"].opt_f(0.85)?)) },
+            )?;
+
+            if let Some(spec) = link {
+                let on = SubOn::parse(&spec["on"])?;
+                fx.emitters[parent].subs.push(SubEmitter {
+                    on,
+                    emitter,
+                    count: spec["count"].opt_u(count)?,
+                    inherit_velocity: spec["inherit_velocity"].opt_f(0.)?,
+                    probability: spec["probability"].opt_f(1.)?,
+                    dir,
+                    follow_normal: on == SubOn::Collision && e["dir"] == J::Null,
+                    spread,
+                    speed,
+                    gravity,
+                    drag,
+                    life,
+                });
+                continue;
+            }
             let bursts: Vec<(f64, Option<V>, u32)> = if has_trig {
                 let res = evaluate_trigger(
                     &e["trigger"],
                     attached.as_ref().map_or(0, |a| a.actor),
                     attached.as_ref().and_then(|a| a.bone),
                     attached.as_ref().map_or(V::default(), |a| a.offset),
-                    start,
+                    if child_life > 0. { 0 } else { start },
                     end,
                     fps,
                     clock,
@@ -1249,10 +1544,10 @@ impl Effects {
                     let velocity = velocity(&mut seed, dir, spread, speed);
                     let out_bounds = if clock.has_speed_ramp() {
                         clock
-                            .active_frames(start, end, fps, time, time + life)
+                            .active_frames(start, end, fps, time, time + life + child_life)
                             .is_none()
                     } else {
-                        time > end as f64 / fps || time + life < start as f64 / fps
+                        time > end as f64 / fps || time + life + child_life < start as f64 / fps
                     };
                     if out_bounds {
                         continue;
@@ -1261,9 +1556,16 @@ impl Effects {
                     let origin = if let Some(a) = &attached {
                         if bolt {
                             let Some((first, last)) = (if clock.has_speed_ramp() {
-                                clock.active_frames(start, end, fps, time, time + life)
+                                clock.active_frames(
+                                    if child_life > 0. { 0 } else { start },
+                                    end,
+                                    fps,
+                                    time,
+                                    time + life,
+                                )
                             } else {
-                                let first = start.max((time * fps).ceil() as usize);
+                                let first = (if child_life > 0. { 0 } else { start })
+                                    .max((time * fps).ceil() as usize);
                                 let last = end.min(((time + life) * fps).floor() as usize);
                                 (first <= last).then_some((first, last))
                             }) else {
@@ -1520,89 +1822,124 @@ impl Effects {
                 } {
                     reserve(budget, (last - first + 1) * size_of::<Particle>() * 4)?;
                 }
+                // Worst case: every sub-emitter fires once per parent (collision and expire).
+                for sub in &fx.emitters[b.emitter].subs {
+                    let frames = ((sub.life * fps).ceil() as usize + 1).min(end - start + 1);
+                    reserve(
+                        budget,
+                        sub.count * (2 * size_of::<Birth>() + frames * size_of::<Particle>() * 4),
+                    )?;
+                }
             }
         }
         Ok(fx)
     }
     pub fn simulate(&mut self, start: usize, end: usize, fps: f64, clock: &Clock) -> R<()> {
-        for b in self.births.drain(..) {
+        let mut children = Vec::new();
+        for b in std::mem::take(&mut self.births) {
             crate::tick()?;
-            let mut p = b.origin.map_or(b.pos, |i| self.points[i].pos);
-            let mut v = b.velocity;
-            let mut rot = b.rot;
-            let mut rot_vel = b.rot_vel;
-            let mut splatted = false;
-            let dt = 1. / 120.;
-            let damping = (-b.drag * dt).exp();
-            let mut tick = 0;
-            let Some((first, last)) = (if clock.has_speed_ramp() {
-                clock.active_frames(start, end, fps, b.time, b.time + b.life)
-            } else {
-                let first = start.max((b.time * fps).ceil() as usize);
-                let last = end.min(((b.time + b.life) * fps).floor() as usize);
-                (first <= last).then_some((first, last))
-            }) else {
-                continue;
-            };
-            for f in first..=last {
-                let sample_t = if clock.has_speed_ramp() {
-                    clock.at(f as f64 / fps)
-                } else {
-                    f as f64 / fps
-                };
-                let age = (sample_t - b.time).max(0.);
-                let target = (age * 120.).floor() as usize;
-                while tick < target {
-                    if !splatted {
-                        v = (v + V::Y * (b.gravity * dt)) * damping;
-                        p = p + v * dt;
-                        for (r, rv) in rot.iter_mut().zip(&rot_vel) {
-                            *r += rv * dt;
-                        }
-                        match b.floor_mode {
-                            FloorMode::Bounce if p.1 <= b.floor_y && v.1 < 0.0 => {
-                                p.1 = b.floor_y;
-                                v.1 = -v.1 * b.bounce;
-                                v.0 *= 0.72;
-                                v.2 *= 0.72;
-                                for rv in &mut rot_vel {
-                                    *rv *= 0.7;
-                                }
-                            }
-                            FloorMode::Splat if p.1 <= b.floor_y => {
-                                p.1 = b.floor_y + 0.002;
-                                v = V::default();
-                                rot[0] = 0.0;
-                                rot[2] = 0.0;
-                                rot_vel = [0.0; 3];
-                                splatted = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    tick += 1;
-                }
-                self.frames[f - start].push(Particle {
-                    pos: if let Some(index) = b.origin
-                        && matches!(self.emitters[b.emitter].kind, Kind::Bolt(_))
-                    {
-                        self.points[index + f - first].pos
-                    } else if splatted {
-                        p
-                    } else {
-                        p + v * (age - tick as f64 * dt)
-                    },
-                    seed: b.seed,
-                    vel: v,
-                    rot,
-                    splatted,
-                    scale_u: b.scale_u,
-                    u: (age / b.life).min(1.),
-                    emitter: b.emitter,
-                });
-            }
+            self.run_birth(&b, start, end, fps, clock, Some(&mut children));
+        }
+        // Children never spawn further sub-emitters, so one extra bounded pass suffices.
+        for b in children {
+            crate::tick()?;
+            self.run_birth(&b, start, end, fps, clock, None);
         }
         Ok(())
+    }
+    /// Integrates one particle into the per-frame snapshots. With `spawn`, collision and expire
+    /// events of its emitter's sub-emitters append child births. An expire event is only seen
+    /// when the particle's life ends at or before the last simulated frame.
+    fn run_birth(
+        &mut self,
+        b: &Birth,
+        start: usize,
+        end: usize,
+        fps: f64,
+        clock: &Clock,
+        spawn: Option<&mut Vec<Birth>>,
+    ) {
+        let history_start = if spawn.is_some() && !self.emitters[b.emitter].subs.is_empty() {
+            0
+        } else {
+            start
+        };
+        let Some((first, last)) = (if clock.has_speed_ramp() {
+            clock.active_frames(history_start, end, fps, b.time, b.time + b.life)
+        } else {
+            let first = history_start.max((b.time * fps).ceil() as usize);
+            let last = end.min(((b.time + b.life) * fps).floor() as usize);
+            (first <= last).then_some((first, last))
+        }) else {
+            return;
+        };
+        let (subs, collision) = match spawn {
+            Some(_) => {
+                let e = &self.emitters[b.emitter];
+                (e.subs.clone(), e.collision)
+            }
+            None => (Vec::new(), None),
+        };
+        let mut m = Motion {
+            p: b.origin.map_or(b.pos, |i| self.points[i].pos),
+            v: b.velocity,
+            rot: b.rot,
+            rot_vel: b.rot_vel,
+            splatted: false,
+            collided: false,
+            tick: 0,
+        };
+        let mut hit = None;
+        let sample = |f: usize| {
+            if clock.has_speed_ramp() {
+                clock.at(f as f64 / fps)
+            } else {
+                f as f64 / fps
+            }
+        };
+        for f in first..=last {
+            let age = (sample(f) - b.time).max(0.);
+            hit = hit.or(m.advance(b, (age * 120.).floor() as usize, collision.as_ref()));
+            if f < start {
+                continue;
+            }
+            self.frames[f - start].push(Particle {
+                pos: if let Some(index) = b.origin
+                    && matches!(self.emitters[b.emitter].kind, Kind::Bolt(_))
+                {
+                    self.points[index + f - first].pos
+                } else {
+                    m.position(age)
+                },
+                seed: b.seed,
+                vel: m.v,
+                rot: m.rot,
+                splatted: m.splatted,
+                scale_u: b.scale_u,
+                u: (age / b.life).min(1.),
+                emitter: b.emitter,
+            });
+        }
+        let Some(children) = spawn else {
+            return;
+        };
+        if subs.is_empty() {
+            return;
+        }
+        // Run the particle on to the end of its life to find a late collision and the death point.
+        if b.time + b.life <= sample(end) + 1e-9 {
+            hit = hit.or(m.advance(b, (b.life * 120.).floor() as usize, collision.as_ref()));
+            let expire = Hit {
+                time: b.time + b.life,
+                pos: m.position(b.life),
+                normal: V::Y,
+                velocity: m.v,
+            };
+            spawn_children(&subs, SubOn::Expire, &expire, b, children);
+        }
+        if let Some(hit) = hit {
+            spawn_children(&subs, SubOn::Collision, &hit, b, children);
+        }
     }
     pub fn trigger_summary(&self) -> Option<J> {
         if self.trigger_records.is_empty() {
@@ -1627,6 +1964,29 @@ impl Effects {
     ) {
         for tr in &self.trails {
             let sample = |k: usize| &self.points[tr.first + k * 2];
+            if let Some(params) = tr.ribbon {
+                for seg in build_ribbon_strip(
+                    &self.points[tr.first..tr.first + tr.count * 2],
+                    t,
+                    tr.history,
+                    params,
+                ) {
+                    quad(
+                        seg.0,
+                        Sprite {
+                            paint: tr.paint,
+                            alpha: seg.2.map(|a| a * tr.paint.opacity),
+                            profile: Profile::Ribbon,
+                            texture: tr.paint.texture.map(|id| &self.textures[id]),
+                            longitudinal: seg.1,
+                            age: 0.,
+                            seed: 0,
+                            soft_depth: 0.,
+                        },
+                    );
+                }
+                continue;
+            }
             // Binary-search the shared history instead of copying it into each snapshot.
             let mut lo = 0;
             let mut hi = tr.count;
@@ -1877,6 +2237,78 @@ fn decal_axes(n: V, angle: f64) -> (V, V) {
     let (sin, cos) = angle.sin_cos();
     (x * cos + y * sin, y * cos - x * sin)
 }
+fn build_ribbon_strip(
+    points: &[Request],
+    now: f64,
+    history: f64,
+    params: RibbonParams,
+) -> Vec<([V; 4], [f64; 2], [f64; 2])> {
+    let count = points.len() / 2;
+    let mut sections: Vec<([V; 2], f64, f64)> = Vec::new();
+    for k in 0..count.saturating_sub(1) {
+        let a = points[2 * k].t;
+        let b = points[2 * (k + 1)].t;
+        for step in 0..=params.subdivisions {
+            if k > 0 && step == 0 {
+                continue;
+            }
+            let x = step as f64 / params.subdivisions as f64;
+            let time = a + (b - a) * x;
+            let age = (now - time) / history;
+            if !(0.0..1.0).contains(&age) {
+                continue;
+            }
+            let interp = |side: usize| {
+                let p1 = points[2 * k + side].pos;
+                let p2 = points[2 * (k + 1) + side].pos;
+                let p0 = if k == 0 {
+                    p1 * 2. - p2
+                } else {
+                    points[2 * (k - 1) + side].pos
+                };
+                let p3 = if k + 2 >= count {
+                    p2 * 2. - p1
+                } else {
+                    points[2 * (k + 2) + side].pos
+                };
+                let x2 = x * x;
+                let x3 = x2 * x;
+                (p1 * 2.
+                    + (p2 - p0) * x
+                    + (p0 * 2. - p1 * 5. + p2 * 4. - p3) * x2
+                    + (-p0 + p1 * 3. - p2 * 3. + p3) * x3)
+                    * 0.5
+            };
+            let base = interp(0);
+            let tip = interp(1);
+            let center = (base + tip) * 0.5;
+            let width = params.width.value(age);
+            sections.push((
+                [
+                    center + (base - center) * width,
+                    center + (tip - center) * width,
+                ],
+                age,
+                params.alpha.value(age),
+            ));
+        }
+    }
+    // Coincident sections (stationary samples) are dropped before pairing so the strip stays
+    // gap-free: every emitted quad shares its trailing edge with the next quad's leading edge.
+    sections.dedup_by(|next, prev| {
+        (next.0[0] - prev.0[0]).len() <= 1e-12 && (next.0[1] - prev.0[1]).len() <= 1e-12
+    });
+    sections
+        .windows(2)
+        .map(|w| {
+            (
+                [w[0].0[0], w[1].0[0], w[1].0[1], w[0].0[1]],
+                [w[0].1, w[1].1],
+                [w[0].2, w[1].2],
+            )
+        })
+        .collect()
+}
 fn ribbon(points: &[Request], b: usize) -> [V; 4] {
     [
         points[b - 2].pos,
@@ -2104,6 +2536,94 @@ impl<'a> Sprite<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ribbon_strip_tracks_rotation_and_age() {
+        let mut points = Vec::new();
+        for i in 0..5 {
+            let angle = i as f64 * std::f64::consts::FRAC_PI_2;
+            let direction = V(angle.cos(), 0., angle.sin());
+            for radius in [1., 2.] {
+                points.push(Request {
+                    t: i as f64,
+                    actor: 0,
+                    bone: None,
+                    offset: V::default(),
+                    pos: direction * radius,
+                });
+            }
+        }
+        let params = RibbonParams {
+            subdivisions: 4,
+            width: RibbonCurve::Linear,
+            alpha: RibbonCurve::Linear,
+        };
+        let strip = build_ribbon_strip(&points, 4., 4.5, params);
+        assert!(!strip.is_empty());
+        for (index, (quad, uv, alpha)) in strip.iter().enumerate() {
+            assert!((0. ..=1.).contains(&uv[0]) && (0. ..=1.).contains(&uv[1]) && uv[0] >= uv[1]);
+            assert!(
+                (0. ..=1.).contains(&alpha[0])
+                    && (0. ..=1.).contains(&alpha[1])
+                    && alpha[0] <= alpha[1]
+            );
+            assert!((quad[1] - quad[0]).cross(quad[2] - quad[0]).len() > 1e-10);
+            assert!((quad[2] - quad[0]).cross(quad[3] - quad[0]).len() > 1e-10);
+            if index > 0 {
+                assert!((strip[index - 1].0[1] - quad[0]).len() < 1e-12);
+                assert!((strip[index - 1].0[2] - quad[3]).len() < 1e-12);
+            }
+        }
+        let midpoint = (strip[1].0[0] + strip[1].0[3]) * 0.5;
+        assert!(midpoint.len() > 1.5 / 2.0_f64.sqrt());
+        let max_turn = |segments: &[([V; 4], [f64; 2], [f64; 2])]| {
+            let directions: Vec<V> = segments
+                .iter()
+                .map(|(q, _, _)| ((q[1] + q[2]) - (q[0] + q[3])).unit())
+                .collect();
+            directions
+                .windows(2)
+                .map(|w| w[0].dot(w[1]).clamp(-1., 1.).acos())
+                .fold(0., f64::max)
+        };
+        let linear = build_ribbon_strip(
+            &points,
+            4.,
+            4.5,
+            RibbonParams {
+                subdivisions: 1,
+                ..params
+            },
+        );
+        assert!(max_turn(&strip) < max_turn(&linear));
+    }
+    #[test]
+    fn ribbon_strip_stays_continuous_over_stationary_samples() {
+        // Samples 1 and 2 coincide (a hitstop); the repeated section must not leave a gap.
+        let at = |t: f64, x: f64| {
+            [1., 2.].map(|radius| Request {
+                t,
+                actor: 0,
+                bone: None,
+                offset: V::default(),
+                pos: V(x, 0., radius),
+            })
+        };
+        let points: Vec<Request> = [(0., 0.), (1., 1.), (2., 1.), (3., 2.), (4., 3.)]
+            .into_iter()
+            .flat_map(|(t, x)| at(t, x))
+            .collect();
+        let params = RibbonParams {
+            subdivisions: 3,
+            width: RibbonCurve::Linear,
+            alpha: RibbonCurve::Linear,
+        };
+        let strip = build_ribbon_strip(&points, 4., 4.5, params);
+        assert!(strip.len() > 3);
+        for pair in strip.windows(2) {
+            assert!((pair[0].0[1] - pair[1].0[0]).len() < 1e-12);
+            assert!((pair[0].0[2] - pair[1].0[3]).len() < 1e-12);
+        }
+    }
     #[test]
     fn hitstop_and_speed_ramp_integral() -> R<()> {
         let c = Clock::new(&parse(br#"[{"t":1,"duration_s":0.5}]"#)?)?;
@@ -2358,6 +2878,141 @@ mod tests {
                 .a(),
             [0., 0., 0.15]
         );
+        Ok(())
+    }
+    fn simulated(json: &str) -> R<Effects> {
+        let clock = Clock::new(&J::Null)?;
+        let mut budget = 64 << 20;
+        let mut fx = Effects::new(
+            &parse(json.as_bytes())?,
+            0,
+            30,
+            30.,
+            &clock,
+            &mut budget,
+            |_, _| Ok(None),
+            |_, _, offset, _| offset,
+            |_| vec![],
+        )?;
+        fx.simulate(0, 30, 30., &clock)?;
+        Ok(fx)
+    }
+    #[test]
+    fn expired_parent_children_survive_single_frame_render() -> R<()> {
+        let json = r#"{"vfx_particles":[{"kind":"sparks","pos":[0,1,0],"count":1,"speed":1,"life_s":0.5,"sub_emitters":[{"on":"expire","emitter":{"kind":"dust","count":2,"life_s":1,"speed":0.5}}]}]}"#;
+        let clock = Clock::new(&J::Null)?;
+        let make = |start, end| -> R<Effects> {
+            let mut budget = 64 << 20;
+            let mut fx = Effects::new(
+                &parse(json.as_bytes())?,
+                start,
+                end,
+                30.,
+                &clock,
+                &mut budget,
+                |_, _| Ok(None),
+                |_, _, offset, _| offset,
+                |_| vec![],
+            )?;
+            fx.simulate(start, end, 30., &clock)?;
+            Ok(fx)
+        };
+        let full = make(0, 30)?;
+        let single = make(30, 30)?;
+        let expected: Vec<_> = emitter_particles(&full, 1)
+            .into_iter()
+            .filter(|p| p.0 == 30)
+            .map(|p| (p.1, p.2, p.3))
+            .collect();
+        let actual: Vec<_> = emitter_particles(&single, 1)
+            .into_iter()
+            .map(|p| (p.1, p.2, p.3))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+    /// Every particle of one emitter as (frame, position, velocity, seed), in draw order.
+    fn emitter_particles(fx: &Effects, emitter: usize) -> Vec<(usize, [f64; 3], [f64; 3], u32)> {
+        fx.frames
+            .iter()
+            .enumerate()
+            .flat_map(|(f, ps)| {
+                ps.iter()
+                    .filter(move |p| p.emitter == emitter)
+                    .map(move |p| (f, p.pos.a(), p.vel.a(), p.seed))
+            })
+            .collect()
+    }
+    const FALLING_SPARK: &str = r#"{"kind":"sparks","pos":[0,1,0],"dir":[0,-1,0],"spread_deg":10,"speed":2,"count":3,"life_s":1,"floor_y":0.2"#;
+    fn falling_with(subs: &str) -> String {
+        format!(r#"{{"vfx_particles":[{FALLING_SPARK}{subs}}}]}}"#)
+    }
+    const DUST_ON_COLLISION: &str = r#","sub_emitters":[{"on":"collision","emitter":{"kind":"dust","count":5,"life_s":0.3,"speed":0.5}}]"#;
+    #[test]
+    fn collision_sub_emitter_spawns_children_at_the_floor() -> R<()> {
+        let fx = simulated(&falling_with(DUST_ON_COLLISION))?;
+        let children = emitter_particles(&fx, 1);
+        assert!(!children.is_empty());
+        let first = children[0].0;
+        for (f, pos, ..) in children.iter().filter(|c| c.0 == first) {
+            // Spawned on the floor plane, then moved at most one frame at child speed.
+            assert!((pos[1] - 0.2).abs() < 0.05, "frame {f}: y={}", pos[1]);
+        }
+        // No child exists before any parent has reached the floor.
+        assert!(first > 0);
+        assert!(
+            emitter_particles(&fx, 0)
+                .iter()
+                .filter(|p| p.0 < first)
+                .all(|p| p.1[1] > 0.2)
+        );
+        Ok(())
+    }
+    #[test]
+    fn sub_emitter_children_are_deterministic_and_leave_parents_untouched() -> R<()> {
+        let with_subs = simulated(&falling_with(DUST_ON_COLLISION))?;
+        let again = simulated(&falling_with(DUST_ON_COLLISION))?;
+        assert_eq!(
+            emitter_particles(&with_subs, 1),
+            emitter_particles(&again, 1)
+        );
+        let without = simulated(&falling_with(""))?;
+        assert!(emitter_particles(&without, 1).is_empty());
+        assert_eq!(
+            emitter_particles(&with_subs, 0),
+            emitter_particles(&without, 0)
+        );
+        Ok(())
+    }
+    #[test]
+    fn zero_probability_spawns_nothing() -> R<()> {
+        let subs =
+            r#","sub_emitters":[{"on":"collision","probability":0,"emitter":{"kind":"dust"}}]"#;
+        assert!(emitter_particles(&simulated(&falling_with(subs))?, 1).is_empty());
+        Ok(())
+    }
+    #[test]
+    fn expire_sub_emitter_spawns_at_end_of_life() -> R<()> {
+        let json = r#"{"vfx_particles":[{"kind":"sparks","pos":[0,1,0],"count":1,"speed":1,"spread_deg":0,"gravity":0,"drag":0,"life_s":0.5,"sub_emitters":[{"on":"expire","emitter":{"kind":"dust","count":2,"speed":0,"gravity":0}}]}]}"#;
+        let fx = simulated(json)?;
+        // Frame 15 is the last frame of the parent (t = 0.5 s).
+        let parent = emitter_particles(&fx, 0);
+        let (_, _, vel, _) = parent.last().copied().unwrap();
+        let expected = V(0., 1., 0.) + V::from(vel) * 0.5;
+        let children = emitter_particles(&fx, 1);
+        assert!(!children.is_empty());
+        for (_, pos, ..) in &children {
+            assert!((V::from(*pos) - expected).len() < 1e-9);
+        }
+        Ok(())
+    }
+    #[test]
+    fn sub_emitters_are_one_level_deep() -> R<()> {
+        let nested = r#","sub_emitters":[{"on":"collision","emitter":{"kind":"dust","sub_emitters":[{"on":"expire","emitter":{"kind":"embers"}}]}}]"#;
+        let fx = simulated(&falling_with(nested))?;
+        assert_eq!(fx.emitters.len(), 2);
+        assert!(fx.frames.iter().flatten().all(|p| p.emitter < 2));
         Ok(())
     }
 }

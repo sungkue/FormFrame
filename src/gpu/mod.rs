@@ -30,6 +30,23 @@ pub(crate) struct GpuCaps {
     pub max_tex_size: usize,
 }
 
+/// The GL worker holds one active shot (`BeginShot` replaces it), so concurrent shots must not
+/// share it. Held for the whole `shot` render; poison is ignored because the guard protects no data.
+static GPU_LEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) type GpuLease = std::sync::MutexGuard<'static, ()>;
+
+pub(crate) fn lease_gpu() -> GpuLease {
+    GPU_LEASE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub(crate) fn try_lease_gpu() -> Option<GpuLease> {
+    match GPU_LEASE.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RendererMode {
     Cpu,

@@ -506,7 +506,7 @@ impl Frame {
             let rig = view
                 .lights
                 .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), true));
-            self.environment = Some(Environment::new(rig, film.environment_colors()));
+            self.environment = Some(Environment::new(rig, film.environment_source()));
             if film.tonemap_sky()
                 && let Some(atmo) = film.atmosphere
             {
@@ -3301,6 +3301,9 @@ fn prepare_ext_anchors(
 }
 
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
+    // extension scene synthesis runs before anything reads terrain/instances/actors
+    let synthesized = crate::ext::synthesize_scene(j)?;
+    let j = synthesized.as_ref().unwrap_or(j);
     let j = crate::film::apply_look_preset(j)?;
     let j = j.as_ref();
     let inherited = crate::shot_world::inherit_job(j)?;
@@ -3483,6 +3486,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         };
         let mut timeline =
             crate::shot_beats::Timeline::with_loader(a, &model, &mut |p: &Path| load(p))?;
+        timeline.set_fps(&model, fps);
         let is_anchored = anchored[ai].is_some();
         if let Some(anchor) = anchored[ai].take() {
             timeline.anchor_to(anchor);
@@ -3730,6 +3734,17 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let renderer_mode = crate::gpu::parse_renderer_mode(requested_renderer)?;
     let mut renderer_fallback: Option<String> = None;
     let has_diag_pass = names.iter().any(|n| n == "zebra" || n == "curvature");
+    let needs_gpu_custom_shader = actors.iter().any(|a| {
+        a.paint.as_ref().is_some_and(|p| p.has_custom_shaders())
+            || a.sequence.as_ref().is_some_and(|s| {
+                s.frames
+                    .iter()
+                    .any(|(_, sp)| sp.as_ref().is_some_and(|p| p.has_custom_shaders()))
+            })
+    });
+    // auto waits for a busy GPU only when the scene cannot render on CPU
+    let needs_gpu = needs_gpu_custom_shader || actors.iter().any(|a| a.shell_meta.is_some());
+    let mut _gpu_lease: Option<crate::gpu::GpuLease> = None;
     let gpu_caps: Option<crate::gpu::GpuCaps> = if zero {
         None
     } else if has_diag_pass {
@@ -3741,24 +3756,37 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     } else {
         match renderer_mode {
             crate::gpu::RendererMode::Cpu => None,
-            crate::gpu::RendererMode::Auto => match crate::gpu::probe() {
-                Ok(caps) => {
-                    if sw.max(sh) > caps.max_tex_size {
-                        renderer_fallback = Some(format!(
-                            "render size {sw}x{sh} exceeds GPU max texture size {}",
-                            caps.max_tex_size
-                        ));
+            crate::gpu::RendererMode::Auto => {
+                let lease = if needs_gpu {
+                    Some(crate::gpu::lease_gpu())
+                } else {
+                    crate::gpu::try_lease_gpu()
+                };
+                match lease.map(|l| (l, crate::gpu::probe())) {
+                    None => {
+                        renderer_fallback = Some("GPU busy with another shot".into());
                         None
-                    } else {
-                        Some(caps)
+                    }
+                    Some((lease, Ok(caps))) => {
+                        if sw.max(sh) > caps.max_tex_size {
+                            renderer_fallback = Some(format!(
+                                "render size {sw}x{sh} exceeds GPU max texture size {}",
+                                caps.max_tex_size
+                            ));
+                            None
+                        } else {
+                            _gpu_lease = Some(lease);
+                            Some(caps)
+                        }
+                    }
+                    Some((_, Err(reason))) => {
+                        renderer_fallback = Some(reason);
+                        None
                     }
                 }
-                Err(reason) => {
-                    renderer_fallback = Some(reason);
-                    None
-                }
-            },
+            }
             crate::gpu::RendererMode::Gpu => {
+                _gpu_lease = Some(crate::gpu::lease_gpu());
                 let caps = crate::gpu::probe().map_err(
                     |e| -> Box<dyn std::error::Error + Send + Sync> {
                         format!("GPU renderer unavailable: {e}").into()
@@ -3782,14 +3810,6 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             None => msg.into(),
         });
     }
-    let needs_gpu_custom_shader = actors.iter().any(|a| {
-        a.paint.as_ref().is_some_and(|p| p.has_custom_shaders())
-            || a.sequence.as_ref().is_some_and(|s| {
-                s.frames
-                    .iter()
-                    .any(|(_, sp)| sp.as_ref().is_some_and(|p| p.has_custom_shaders()))
-            })
-    });
     if needs_gpu_custom_shader && !use_gpu {
         return fail(
             "custom_shader requires GPU renderer (set renderer: \"gpu\" or \"auto\" with an OpenGL 3.3+ GPU)",
@@ -5633,7 +5653,7 @@ fn prepare_gpu_frame(
     };
     let env_levels = if film.pbr {
         Some(
-            Environment::new(rig, film.environment_colors())
+            Environment::new(rig, film.environment_source())
                 .levels()
                 .to_vec(),
         )

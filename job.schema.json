@@ -1476,6 +1476,28 @@
     "op_clip-edit": {
       "type": "object",
       "properties": {
+        "additive_layers": {
+          "type": "array",
+          "description": "Apply local additive pose before ik_targets, then reach_ik (grip). Frame ranges use clip-edit fps or shot fps.",
+          "items": { "type": "object", "properties": {
+            "clip": { "type": "string" },
+            "ref": { "type": "string", "enum": ["@rest", "first_frame"], "default": "first_frame" },
+            "weight": { "type": "number", "minimum": 0, "maximum": 2, "default": 1 },
+            "bones": { "type": "array", "items": { "type": "string" } },
+            "include_children": { "type": "boolean", "default": false },
+            "loop": { "type": "boolean", "default": true },
+            "from_frame": { "type": "integer", "minimum": 0 },
+            "to_frame": { "type": "integer", "minimum": 0 }
+          }, "required": ["clip"], "additionalProperties": false }
+        },
+        "append_clips": {
+          "type": "array", "description": "Append local poses without root repositioning before other layers; inertialize reuses the last source frame as t=0 and appends target frames starting at B[1], while snap appends all target frames.",
+          "items": { "type": "object", "properties": {
+            "clip": { "type": "string" },
+            "transition_mode": { "type": "string", "enum": ["snap", "inertialize"], "default": "inertialize" },
+            "transition_frames": { "type": "integer", "minimum": 1, "maximum": 120, "default": 8 }
+          }, "required": ["clip"], "additionalProperties": false }
+        },
         "ik_targets": {
           "type": "array",
           "items": {
@@ -3127,7 +3149,9 @@
             "cpu",
             "gpu",
             "auto"
-          ]
+          ],
+          "default": "auto",
+          "description": "auto (default): OpenGL 3.3+ GPU first, silent CPU fallback; cpu: deterministic 0-VRAM; gpu: error if no GPU."
         },
         "async": {
           "type": "boolean"
@@ -6403,7 +6427,8 @@
       "oneOf": [
         {
           "enum": [
-            "transparent"
+            "transparent",
+            "vacuum"
           ]
         },
         {
@@ -6526,6 +6551,20 @@
       },
       "required": [],
       "additionalProperties": false
+    },
+    "shot_additive_layers": {
+      "type": "array",
+      "description": "Apply local additive pose before ik_targets, then reach_ik (grip). Frame ranges use shot fps.",
+      "items": { "type": "object", "properties": {
+        "clip": { "type": "string" },
+        "ref": { "type": "string", "enum": ["@rest", "first_frame"], "default": "first_frame" },
+        "weight": { "type": "number", "minimum": 0, "maximum": 2, "default": 1 },
+        "bones": { "type": "array", "items": { "type": "string" } },
+        "include_children": { "type": "boolean", "default": false },
+        "loop": { "type": "boolean", "default": true },
+        "from_frame": { "type": "integer", "minimum": 0 },
+        "to_frame": { "type": "integer", "minimum": 0 }
+      }, "required": ["clip"], "additionalProperties": false }
     },
     "op_shot": {
       "type": "object",
@@ -6738,11 +6777,13 @@
         "clip": {
           "type": "string"
         },
+        "additive_layers": { "$ref": "#/$defs/shot_additive_layers" },
         "actors": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
+              "additive_layers": { "$ref": "#/$defs/shot_additive_layers" },
               "ik_targets": {
                 "type": "array",
                 "items": {
@@ -6803,6 +6844,8 @@
                 "items": {
                   "type": "object",
                   "properties": {
+                    "transition_mode": { "type": "string", "enum": ["crossfade", "inertialize"], "default": "crossfade" },
+                    "transition_frames": { "type": "integer", "minimum": 1, "maximum": 120, "default": 8 },
                     "model": {
                       "type": "string",
                       "description": "Optional external GLB evaluated by bone-name matching onto the actor skeleton."
@@ -7403,7 +7446,9 @@
             "cpu",
             "gpu",
             "auto"
-          ]
+          ],
+          "default": "auto",
+          "description": "auto (default, --renderer / FORMFRAME_RENDERER): OpenGL 3.3+ GPU first; falls back to CPU without error when no GPU, probe failure, render size > GPU max texture size, zebra/curvature passes, or another shot already holds the single GPU worker (\"GPU busy with another shot\"; concurrent auto output therefore depends on timing), reporting result.renderer_fallback. cpu: deterministic 0-VRAM path. gpu: fail if GPU unavailable."
         },
         "format": {
           "enum": [
@@ -7621,6 +7666,8 @@
           "items": {
             "type": "object",
             "properties": {
+              "transition_mode": { "type": "string", "enum": ["crossfade", "inertialize"], "default": "crossfade" },
+              "transition_frames": { "type": "integer", "minimum": 1, "maximum": 120, "default": 8 },
               "model": {
                 "type": "string",
                 "description": "Optional external GLB evaluated by bone-name matching onto the actor skeleton."
@@ -8024,6 +8071,36 @@
             "additionalProperties": false
           }
         },
+        "ribbon_trails": {
+          "description": "Bone-sampled ribbon; width shrinks about the midpoint. UV u is age (newest 0, oldest 1), v is base 0 to tip 1.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "actor": {"type": "integer", "minimum": 0},
+              "bone": {"type": "string", "minLength": 1},
+              "to_bone": {"type": "string", "minLength": 1},
+              "base_offset": {"$ref": "#/$defs/shot_vector"},
+              "tip_offset": {"$ref": "#/$defs/shot_vector"},
+              "t0": {"type": "number", "minimum": 0},
+              "t1": {"type": "number", "minimum": 0},
+              "trigger": {"$ref": "#/$defs/vfx_trigger"},
+              "lifetime_frames": {"type": "integer", "minimum": 1, "default": 8},
+              "sample_fps": {"type": "number", "exclusiveMinimum": 0},
+              "subdivisions": {"type": "integer", "minimum": 1, "maximum": 16, "default": 4},
+              "color": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 3, "maxItems": 3},
+              "tip_color": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 3, "maxItems": 3},
+              "intensity": {"type": "number", "minimum": 0, "maximum": 50},
+              "opacity": {"type": "number", "minimum": 0, "maximum": 1},
+              "blend": {"enum": ["add", "alpha"]},
+              "texture": {"type": "string", "minLength": 1},
+              "width_curve": {"type": "object", "properties": {"kind": {"enum": ["linear", "ease_out", "pow"]}, "power": {"type": "number", "minimum": 0.01}}, "required": ["kind"], "additionalProperties": false},
+              "alpha_curve": {"type": "object", "properties": {"kind": {"enum": ["linear", "ease_out", "pow"]}, "power": {"type": "number", "minimum": 0.01}}, "required": ["kind"], "additionalProperties": false}
+            },
+            "required": ["bone"],
+            "additionalProperties": false
+          }
+        },
         "vfx_trails": {
           "type": "array",
           "items": {
@@ -8034,7 +8111,8 @@
         "vfx_particles": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/vfx_particle"
+            "$ref": "#/$defs/vfx_particle",
+            "anyOf": [{"required": ["pos"]}, {"required": ["attach"]}, {"required": ["trigger"]}]
           },
           "minItems": 0
         },
@@ -11390,29 +11468,59 @@
         },
         "trigger": {
           "$ref": "#/$defs/vfx_trigger"
+        },
+        "collide_aabb": {
+          "description": "Axis-aligned box the particle can enter; used only by sub_emitters with on=collision, together with the floor plane floor_y (default 0). Each particle collides once (first contact).",
+          "type": "object",
+          "properties": {
+            "min": {"$ref": "#/$defs/shot_vector"},
+            "max": {"$ref": "#/$defs/shot_vector"}
+          },
+          "required": ["min", "max"],
+          "additionalProperties": false
+        },
+        "sub_emitters": {
+          "description": "Child particles spawned by this emitter's particles (depth 1; children cannot nest sub_emitters, set pos/attach/trigger/t0/t1/collide_aabb, or use texture/model/mesh). Expire events are seen only when the particle dies within the rendered frame range.",
+          "type": "array",
+          "maxItems": 4,
+          "items": {"$ref": "#/$defs/vfx_sub_emitter"}
         }
       },
       "additionalProperties": false,
       "required": [
         "kind"
-      ],
-      "anyOf": [
-        {
-          "required": [
-            "pos"
-          ]
-        },
-        {
-          "required": [
-            "attach"
-          ]
-        },
-        {
-          "required": [
-            "trigger"
-          ]
-        }
       ]
+    },
+    "vfx_sub_emitter": {
+      "type": "object",
+      "properties": {
+        "on": {
+          "enum": ["collision", "expire"]
+        },
+        "emitter": {
+          "description": "Same shape as a vfx_particles entry; spawns at the event position. For on=collision, dir defaults to the surface normal.",
+          "$ref": "#/$defs/vfx_particle"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "inherit_velocity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0
+        },
+        "probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 1
+        }
+      },
+      "required": ["on", "emitter"],
+      "additionalProperties": false
     },
     "vfx_trigger": {
       "type": "object",
@@ -14536,6 +14644,34 @@
         "output": {
           "type": "string"
         },
+        "simplify_target_ratio": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 1.0,
+          "description": "Target fraction of input triangles; simplify_max_tris takes precedence. Split-normal vertices and preserved UV seam vertices are fixed, so flat-shaded meshes may simplify very little."
+        },
+        "simplify_max_tris": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Total target triangles; takes precedence over simplify_target_ratio."
+        },
+        "max_geometric_error": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Conservative upper bound on original vertex displacement in mesh local units. Omitted means unlimited; target may not be reached."
+        },
+        "lock_borders": {
+          "type": "boolean",
+          "default": true
+        },
+        "preserve_uv_seams": {
+          "type": "boolean",
+          "default": true
+        },
+        "optimize_vertex_cache": {
+          "type": "boolean",
+          "default": true
+        },
         "mode": {
           "enum": [
             "auto",
@@ -14759,6 +14895,15 @@
           "type": "integer",
           "minimum": 0
         },
+        "achieved_ratio": {"type": "number"},
+        "acmr_before": {"type": "number"},
+        "acmr_after": {"type": "number"},
+        "max_error_used": {"type": "number"},
+        "cache_size": {"type": "integer", "minimum": 0},
+        "weights_normalized": {"type": "boolean"},
+        "uv_seams_preserved": {"type": "boolean"},
+        "borders_locked": {"type": "boolean"},
+        "warnings": {"type": "array", "items": {"type": "string"}},
         "razor_edge_ratio_before": {
           "type": "number"
         },
@@ -14789,7 +14934,6 @@
       "required": [
         "ok",
         "op",
-        "passed",
         "summary",
         "output"
       ],
@@ -15111,7 +15255,9 @@
             "cpu",
             "gpu",
             "auto"
-          ]
+          ],
+          "default": "auto",
+          "description": "auto (default): GPU first, silent CPU fallback; cpu: deterministic; gpu: error if no GPU."
         },
         "export": {
           "type": "string",
@@ -15700,9 +15846,9 @@
       }
     },
     "describe": "formframe tool index --json | formframe tool domain <domain> --json | formframe tool describe --op <op> [--fields a,b] --json | formframe tool template <op|workflow> --json (full legacy schema: formframe tool describe --json)",
-    "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
+    "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
     "dry_run": "formframe batch --dry-run --json manifest.json",
-    "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]",
+    "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--pin|--no-pin] [--pipe NAME]",
     "output": "{result,metrics} or {error,hint,metrics}. Synchronous result schemas are result_<op>. Async submission returns result_queued. Read the completed operation result with job-status or job-wait. Relative paths resolve at the manifest. IDs use #index.",
     "batch": "@id is the previous product; @id.cameras the cameras path; @id.result.field selects receipt JSON. Outputs isolated by action/version.",
     "tracks": "joints maps joint names to [x,y,z] arrays per frame; null means occluded. NPY is little-endian F x J x 3, named by mapping.joint_names.",
