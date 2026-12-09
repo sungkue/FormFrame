@@ -440,17 +440,6 @@ fn has_failure(gate: &Val, metric: &str) -> bool {
         .any(|f| f.get("metric").as_str() == metric)
 }
 
-trait ValExtras {
-    fn as_arr_or_empty(&self) -> &[Val];
-}
-impl ValExtras for Val {
-    fn as_arr_or_empty(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => &[],
-        }
-    }
-}
 
 /// Run `clip-edit` (+ optional gate) and return (full result, wall ms).
 fn clip_edit(

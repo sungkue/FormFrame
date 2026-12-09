@@ -46,6 +46,12 @@ impl Val {
             _ => panic!("expected array, got {self:?}"),
         }
     }
+    pub fn as_arr_or_empty(&self) -> &[Val] {
+        match self {
+            Val::Arr(a) => a,
+            _ => &[],
+        }
+    }
 }
 struct Parser<'a> {
     b: &'a [u8],
