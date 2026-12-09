@@ -109,6 +109,9 @@ pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
 pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
 pub const GL_LINK_STATUS: GLenum = 0x8B82;
 pub const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
+pub const GL_PROGRAM_BINARY_RETRIEVABLE_HINT: GLenum = 0x8257;
+pub const GL_PROGRAM_BINARY_LENGTH: GLenum = 0x8741;
+pub const GL_NUM_PROGRAM_BINARY_FORMATS: GLenum = 0x87FE;
 
 pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
 pub const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
@@ -251,8 +254,14 @@ pub struct Gl {
     read_buffer: unsafe extern "system" fn(GLenum),
     read_pixels:
         unsafe extern "system" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
+    // GL 4.1 / ARB_get_program_binary: optional so pre-4.1 contexts still load.
+    get_program_binary:
+        Option<unsafe extern "system" fn(GLuint, GLsizei, *mut GLsizei, *mut GLenum, *mut c_void)>,
+    program_binary: Option<unsafe extern "system" fn(GLuint, GLenum, *const c_void, GLsizei)>,
+    program_parameter_i: Option<unsafe extern "system" fn(GLuint, GLenum, GLint)>,
     uniform_cache: RefCell<HashMap<(GLuint, &'static str), GLint>>,
     dyn_uniform_cache: RefCell<HashMap<(GLuint, String), GLint>>,
+    shader_cache: RefCell<super::shader_cache::ShaderCache>,
 }
 
 impl Gl {
@@ -266,6 +275,13 @@ impl Gl {
                 return Err(format!("missing OpenGL symbol: {name}"));
             }
             Ok(unsafe { std::mem::transmute_copy(&ptr) })
+        }
+        unsafe fn opt_sym<T: Copy>(
+            get_proc: &mut impl FnMut(&str) -> *const c_void,
+            name: &str,
+        ) -> Option<T> {
+            let ptr = get_proc(name);
+            (!ptr.is_null()).then(|| unsafe { std::mem::transmute_copy(&ptr) })
         }
         unsafe {
             Ok(Self {
@@ -351,8 +367,12 @@ impl Gl {
                 check_framebuffer_status: sym(&mut get_proc, "glCheckFramebufferStatus")?,
                 read_buffer: sym(&mut get_proc, "glReadBuffer")?,
                 read_pixels: sym(&mut get_proc, "glReadPixels")?,
+                get_program_binary: opt_sym(&mut get_proc, "glGetProgramBinary"),
+                program_binary: opt_sym(&mut get_proc, "glProgramBinary"),
+                program_parameter_i: opt_sym(&mut get_proc, "glProgramParameteri"),
                 uniform_cache: RefCell::new(HashMap::new()),
                 dyn_uniform_cache: RefCell::new(HashMap::new()),
+                shader_cache: RefCell::new(super::shader_cache::ShaderCache::default()),
             })
         }
     }
@@ -536,7 +556,13 @@ impl Gl {
         unsafe { (self.vertex_attrib_divisor)(idx, divisor) };
     }
 
+    /// Cached front door: identical (driver, VS, FS) returns the resident program (see `shader_cache`).
     pub fn compile_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
+        super::shader_cache::get_or_compile(self, vs_src, fs_src)
+    }
+
+    /// Always compiles and links from source; marks the program binary-retrievable when supported.
+    pub fn compile_program_uncached(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
         let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
         let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
             Ok(id) => id,
@@ -549,6 +575,9 @@ impl Gl {
             let prog = (self.create_program)();
             (self.attach_shader)(prog, vs);
             (self.attach_shader)(prog, fs);
+            if let Some(f) = self.program_parameter_i {
+                f(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE as GLint);
+            }
             (self.link_program)(prog);
             (self.delete_shader)(vs);
             (self.delete_shader)(fs);
@@ -591,7 +620,69 @@ impl Gl {
             Ok(sh)
         }
     }
+    /// `GL_VENDOR|GL_RENDERER|GL_VERSION`, the driver part of the shader cache key.
+    pub fn driver_id(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.get_string(GL_VENDOR),
+            self.get_string(GL_RENDERER),
+            self.get_string(GL_VERSION)
+        )
+    }
+
+    pub(crate) fn shader_cache(&self) -> &RefCell<super::shader_cache::ShaderCache> {
+        &self.shader_cache
+    }
+
+    pub fn program_binary_supported(&self) -> bool {
+        self.get_program_binary.is_some()
+            && self.program_binary.is_some()
+            && self.get_integer(GL_NUM_PROGRAM_BINARY_FORMATS) > 0
+    }
+
+    /// `(binary_format, bytes)` of a linked program, or `None` when unsupported / empty.
+    pub fn get_program_binary(&self, prog: GLuint) -> Option<(GLenum, Vec<u8>)> {
+        let f = self.get_program_binary?;
+        let mut len = 0;
+        unsafe { (self.get_program_iv)(prog, GL_PROGRAM_BINARY_LENGTH, &mut len) };
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let (mut written, mut fmt) = (0, 0);
+        unsafe { f(prog, len, &mut written, &mut fmt, buf.as_mut_ptr().cast()) };
+        (written > 0).then(|| {
+            buf.truncate(written as usize);
+            (fmt, buf)
+        })
+    }
+
+    /// Creates a program from a cached binary; `None` (program deleted) when the driver rejects it.
+    pub fn load_program_binary(&self, format: GLenum, data: &[u8]) -> Option<GLuint> {
+        let f = self.program_binary?;
+        unsafe {
+            let prog = (self.create_program)();
+            if let Some(hint) = self.program_parameter_i {
+                hint(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE as GLint);
+            }
+            f(prog, format, data.as_ptr().cast(), data.len() as GLsizei);
+            let mut ok = 0;
+            (self.get_program_iv)(prog, GL_LINK_STATUS, &mut ok);
+            if ok == 0 {
+                (self.delete_program)(prog);
+                // a rejected binary may leave a GL error behind; clear it so callers don't see it
+                while (self.get_error)() != GL_NO_ERROR {}
+                return None;
+            }
+            Some(prog)
+        }
+    }
+
     pub fn delete_program(&self, id: GLuint) {
+        // cache-owned programs stay resident for the context's lifetime
+        if self.shader_cache.borrow().owns(id) {
+            return;
+        }
         if id != 0 {
             self.uniform_cache.borrow_mut().retain(|&(p, _), _| p != id);
             self.dyn_uniform_cache
