@@ -1,6 +1,6 @@
 use super::GpuCaps;
 use super::gl::{
-    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_TEXTURE_SIZE, GL_RENDERER, GL_VENDOR, GL_VERSION, Gl,
+    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_TEXTURE_SIZE, GL_RENDERER, GL_VERSION, Gl,
 };
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
@@ -260,7 +260,6 @@ pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String>
             }
         })?;
 
-        let vendor = gl.get_string(GL_VENDOR);
         let renderer = gl.get_string(GL_RENDERER);
         let version = gl.get_string(GL_VERSION);
         let max_tex_size = gl.get_integer(GL_MAX_TEXTURE_SIZE).max(0) as usize;
@@ -278,7 +277,6 @@ pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String>
         }
 
         let caps = GpuCaps {
-            is_nvidia: vendor.to_ascii_lowercase().contains("nvidia") || lower.contains("nvidia"),
             renderer,
             version,
             max_tex_size,

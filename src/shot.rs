@@ -104,6 +104,8 @@ pub(crate) fn expand_mesh_sequence(seq: &J) -> R<Vec<PathBuf>> {
 }
 struct Actor {
     model: Arc<Model>,
+    /// `actors[].model` file; keys the serve-resident GPU buffers.
+    source: Option<std::path::PathBuf>,
     timeline: crate::shot_beats::Timeline,
     physics: crate::physics::Physics,
     snapshots: Vec<crate::physics::State>,
@@ -3285,8 +3287,16 @@ fn prepare_ext_anchors(
     specs: &[&J],
     labels: &[String],
     fps: f64,
-) -> R<Vec<Option<crate::ext::WorldTransformFn>>> {
+) -> R<(Vec<Option<crate::ext::WorldTransformFn>>, Option<f64>)> {
     let mut anchored: Vec<Option<crate::ext::WorldTransformFn>> = vec![None; labels.len()];
+    let mut flight_ms = None;
+    for (dst, spec) in anchored.iter_mut().zip(specs) {
+        if spec["flight_6dof"] != J::Null {
+            let (anchor, ms) = crate::ext::flight_anchor(&spec["flight_6dof"])?;
+            *dst = Some(anchor);
+            *flight_ms.get_or_insert(0.0) += ms;
+        }
+    }
     if let Some(reg) = crate::ext::current() {
         for hook in reg.physics_hooks() {
             let hook_anchors = hook.prepare_actor_anchors(j, specs, labels, fps)?;
@@ -3297,7 +3307,7 @@ fn prepare_ext_anchors(
             }
         }
     }
-    Ok(anchored)
+    Ok((anchored, flight_ms))
 }
 
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
@@ -3409,7 +3419,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .enumerate()
         .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
         .collect();
-    let mut anchored = prepare_ext_anchors(j, &specs, &labels, fps)?;
+    let (mut anchored, flight_solve_ms) = prepare_ext_anchors(j, &specs, &labels, fps)?;
     let all_anchored = anchored.iter().all(Option::is_some);
     for (ai, a) in specs.iter().copied().enumerate() {
         let sequence = if a["mesh_sequence"] != J::Null {
@@ -3585,6 +3595,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         actor_shell_cfgs.push(shell_meta.map(|_| actor_shell_dyn));
         actors.push(Actor {
             skeleton,
+            source: a["model"].s().ok().map(std::path::PathBuf::from),
             model,
             timeline,
             physics,
@@ -3819,11 +3830,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         crate::system::mark_gpu_active();
     }
     let codec = if video {
-        crate::render_types::codec_for(
-            j["codec"].s().unwrap_or("h264"),
-            use_gpu,
-            gpu_caps.as_ref().is_some_and(|c| c.is_nvidia),
-        )?
+        crate::render_types::codec(j["codec"].s().unwrap_or("h264"))?
     } else {
         &[if zero { "none" } else { "png" }]
     };
@@ -4433,11 +4440,20 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             ext_physics_hooks.push(hook.clone());
         }
     }
+    // full-res body, reduced-res volumetrics; "auto" halves them at 720p and above
+    let volumetric_scale = match &j["volumetric_scale"] {
+        J::Null => 1.0,
+        v if v.s().ok() == Some("auto") => if w * h >= 1280 * 720 { 0.5 } else { 1.0 },
+        v => match v.f()? {
+            s if (0.25..=1.0).contains(&s) => s as f32,
+            _ => return fail("volumetric_scale must be in 0.25..=1.0 or \"auto\""),
+        },
+    };
     let render = (|| -> R<()> {
         let mut pending = Vec::new();
         let count = end - start + 1;
         if !zero && use_gpu {
-            let (setup, static_map) = build_gpu_shot_setup(
+            let (mut setup, static_map) = build_gpu_shot_setup(
                 w,
                 h,
                 sw,
@@ -4456,6 +4472,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 lo[1],
                 &ext_passes,
             );
+            setup.volumetric_scale = volumetric_scale;
             let dynamic_meshes: Vec<Vec<bool>> =
                 (0..actors.len()).map(|ai| world_fx.dynamic(ai)).collect();
             let mut session = crate::gpu::GpuSession::start(setup)?;
@@ -5199,6 +5216,21 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if let Some(ref caps) = gpu_caps {
         result["gpu_device"] = st(&format!("{} ({})", caps.renderer, caps.version));
     }
+    if let Some(ms) = flight_solve_ms {
+        result["flight_solve_ms"] = J::Num(ms);
+    }
+    if use_gpu && !zero {
+        // process-cumulative: a resident `serve` shows hits climbing across submits
+        let (sc, rc) = (crate::gpu::shader_cache::stats(), crate::gpu::resident_cache::stats());
+        result["gpu_cache"] = obj([
+            ("shader_mem_hits", J::Num(sc.mem_hits as f64)),
+            ("shader_disk_hits", J::Num(sc.disk_hits as f64)),
+            ("shader_misses", J::Num(sc.misses as f64)),
+            ("resident_hits", J::Num(rc.hits as f64)),
+            ("resident_uploads", J::Num(rc.uploads as f64)),
+        ]);
+        result["volumetric_scale"] = J::Num(volumetric_scale as f64);
+    }
     if let Some(ref reason) = renderer_fallback {
         result["renderer_fallback"] = st(reason);
     }
@@ -5301,6 +5333,7 @@ fn build_gpu_shot_setup(
     let mut custom_shaders = Vec::new();
     let mut next_owner = 0usize;
     let mut build_static_meshes = |model: &Model,
+                                   source: Option<&Path>,
                                    paint: Option<&Materials>,
                                    with_rest_pn: bool,
                                    shell_meta: Option<crate::shell::ShellAssetMeta>,
@@ -5309,10 +5342,16 @@ fn build_gpu_shot_setup(
      -> Vec<crate::gpu::GpuMeshStatic> {
         let owner_idx = next_owner;
         next_owner += 1;
+        // file identity + content fingerprint: a hit is byte-identical GPU data
+        let key = |variant: u64| {
+            source.and_then(|p| crate::gpu::resident_cache::AssetKey::from_file(p, variant))
+        };
         if let Some(p) = paint {
             for (tex_id, tex) in p.image_entries() {
                 let (tw, th, rgba) = tex.dims_rgba();
-                gltf_textures.push((owner_idx, tex_id, tw, th, rgba.to_vec()));
+                let fp = crate::gpu::resident_cache::fingerprint(rgba);
+                let k = key(crate::gpu::resident_cache::fingerprint_u64s(&[tw as u64, th as u64, fp]));
+                gltf_textures.push((owner_idx, tex_id, tw, th, rgba.to_vec(), k));
             }
             for (sidx, spec) in p.custom_shaders().iter().enumerate() {
                 custom_shaders.push((owner_idx, sidx, spec.clone()));
@@ -5334,7 +5373,7 @@ fn build_gpu_shot_setup(
                         .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
                         .unwrap_or_default();
             }
-            let uv1 = paint
+            let uv1: Vec<[f32; 2]> = paint
                 .and_then(|p| p.uv_set(mid, 1))
                 .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
                 .unwrap_or_default();
@@ -5376,7 +5415,27 @@ fn build_gpu_shot_setup(
             } else {
                 (Vec::new(), Vec::new())
             };
+            let resident = if with_rest_pn {
+                None // instance-group meshes bind per-shot instance VBOs into their VAO
+            } else {
+                use crate::gpu::resident_cache::{fingerprint, fingerprint_f32s, fingerprint_u32s, fingerprint_u64s};
+                key(fingerprint_u64s(&[
+                    owner_idx as u64, // skinned pos VBOs are per actor
+                    mid as u64,
+                    m.verts.len() as u64,
+                    u64::from(m.double_sided),
+                    m.node as u64,
+                    fingerprint_u32s(&indices),
+                    fingerprint_f32s(&uv0),
+                    fingerprint_f32s(&uv1),
+                    fingerprint_f32s(&colors),
+                    fingerprint_f32s(&shell_mask),
+                    fingerprint_f32s(&rest_pos),
+                    fingerprint(format!("{:?}", (!m.shell_mask.is_empty()).then_some(shell_meta)).as_bytes()),
+                ]))
+            };
             built.push(crate::gpu::GpuMeshStatic {
+                resident,
                 actor_idx: owner_idx,
                 paint: paint_desc,
                 double_sided: m.double_sided,
@@ -5399,12 +5458,13 @@ fn build_gpu_shot_setup(
         built
     };
     let mut register_model = |model: &Model,
+                              source: Option<&Path>,
                               paint: Option<&Materials>,
                               shell_meta: Option<crate::shell::ShellAssetMeta>,
                               hide_mesh: &[bool],
                               filtered_tris: &[Option<Vec<[usize; 3]>>]|
      -> Vec<usize> {
-        let built = build_static_meshes(model, paint, false, shell_meta, hide_mesh, filtered_tris);
+        let built = build_static_meshes(model, source, paint, false, shell_meta, hide_mesh, filtered_tris);
         let mut ids = Vec::with_capacity(built.len());
         for gm in built {
             ids.push(meshes.len());
@@ -5418,6 +5478,7 @@ fn build_gpu_shot_setup(
     for a in actors {
         actor_ids.push(register_model(
             &a.model,
+            a.source.as_deref(),
             a.paint.as_ref(),
             a.shell_meta,
             &a.fp_hide_mesh,
@@ -5427,7 +5488,7 @@ fn build_gpu_shot_setup(
             seq_ids.push(
                 s.frames
                     .iter()
-                    .map(|(sm, sp)| register_model(sm, sp.as_ref(), None, &[], &[]))
+                    .map(|(sm, sp)| register_model(sm, None, sp.as_ref(), None, &[], &[]))
                     .collect(),
             );
         } else {
@@ -5437,10 +5498,10 @@ fn build_gpu_shot_setup(
     let particle_ids = effects
         .particle_models()
         .iter()
-        .map(|(pm, pp)| register_model(pm, pp.as_ref(), None, &[], &[]))
+        .map(|(pm, pp)| register_model(pm, None, pp.as_ref(), None, &[], &[]))
         .collect();
     let terrain_mesh_ids = if let Some(tb) = terrain_built {
-        let built = build_static_meshes(&tb.model, Some(&tb.paint), true, None, &[], &[]);
+        let built = build_static_meshes(&tb.model, None, Some(&tb.paint), true, None, &[], &[]);
         let mut ids = Vec::with_capacity(built.len());
         for gm in built {
             ids.push(meshes.len());
@@ -5453,7 +5514,7 @@ fn build_gpu_shot_setup(
     let instance_groups: Vec<crate::gpu::GpuInstanceGroupStatic> = instance_groups_built
         .iter()
         .map(|ig| {
-            let proto = build_static_meshes(&ig.model, ig.paint.as_ref(), true, None, &[], &[]);
+            let proto = build_static_meshes(&ig.model, None, ig.paint.as_ref(), true, None, &[], &[]);
             let instances = ig
                 .items
                 .iter()
@@ -5587,6 +5648,7 @@ fn build_gpu_shot_setup(
             vfx_textures,
             custom_shaders,
             ext_passes: ext_passes.to_vec(),
+            volumetric_scale: 1.0,
         },
         ShotStaticMap {
             actors: actor_ids,
