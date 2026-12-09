@@ -23,7 +23,7 @@ pub struct ExploreResult {
     /// The 3 values per axis.
     pub axis_values: Vec<[f32; 3]>,
     pub cells: Vec<Vec<(String, f32)>>,
-    /// <=512 px contact sheet; every cell kept.
+    /// Contact sheet of 256 px wide tiles at the shot's aspect ratio; every cell kept.
     pub sheet: Image,
 }
 
@@ -83,30 +83,46 @@ impl ExploreResult {
 }
 
 /// Unique per shard and step so parallel workers never overwrite each other's sheets.
+/// Sheet tile width in px; height follows the shot's aspect ratio.
+const TILE_W: usize = 256;
+
 pub fn sheet_path(root: &Path, shard_id_hex: &str, step: u32) -> PathBuf {
     root.join("explore").join(format!("sheet_{shard_id_hex}_s{step}.png"))
 }
 
+/// Three distinct in-range values around `cur`. A window that pokes past a bound is shifted inward
+/// (so no cell is clamped onto its neighbour); a range narrower than the window is spread evenly.
 fn axis_values(spec: &ParamSpec, cur: f32) -> [f32; 3] {
-    let v = if spec.log_scale {
-        let k = (1.0 + 4.0 * spec.jnd_step / cur).max(1.5);
-        [cur / k, cur, cur * k]
-    } else {
-        let s = (2.0 * spec.jnd_step).max((spec.max - spec.min) / 6.0);
-        [cur - s, cur, cur + s]
-    };
-    v.map(|x| x.clamp(spec.min, spec.max))
+    let (lo, hi) = (spec.min, spec.max);
+    let log = spec.log_scale && lo > 0.0 && cur > 0.0;
+    let k = if log { (1.0 + 4.0 * spec.jnd_step / cur).max(1.5) } else { 1.0 };
+    let s = (2.0 * spec.jnd_step).max((hi - lo) / 6.0);
+    let at = |c: f32, n: f32| if log { c * k.powf(n) } else { c + n * s };
+    let mut centre = cur.clamp(lo, hi);
+    if at(centre, 1.0) > hi {
+        centre = at(hi, -1.0);
+    }
+    if at(centre, -1.0) < lo {
+        centre = at(lo, 1.0);
+    }
+    let v = [at(centre, -1.0), centre, at(centre, 1.0)].map(|x| x.clamp(lo, hi));
+    if v[0] < v[1] && v[1] < v[2] {
+        return v;
+    }
+    let mid = if log { (lo * hi).sqrt() } else { 0.5 * (lo + hi) };
+    [lo, mid, hi]
 }
 
 fn border(img: &mut Image, thick: usize, c: [u8; 3]) {
-    let n = img.w.min(img.h);
-    for t in 0..thick.min(n) {
-        for x in 0..n {
-            let (x, t, e) = (x as i32, t as i32, n as i32 - 1);
+    let (w, h) = (img.w as i32, img.h as i32);
+    for t in 0..(thick as i32).min(w / 2).min(h / 2) {
+        for x in 0..w {
             img.put(x, t, c);
-            img.put(x, e - t, c);
-            img.put(t, x, c);
-            img.put(e - t, x, c);
+            img.put(x, h - 1 - t, c);
+        }
+        for y in 0..h {
+            img.put(t, y, c);
+            img.put(w - 1 - t, y, c);
         }
     }
 }
@@ -165,16 +181,18 @@ pub fn explore(
         }
     }
 
+    // Tiles keep the shot's aspect ratio (first thumb), TILE_W wide, so the sheet never distorts the frame.
     let cols = count.min(3);
     let rows = count.div_ceil(3);
-    let tile = 512 / cols.max(rows).max(3);
-    let mut sheet = Image::new(cols * tile, rows * tile);
+    let aspect = evals.iter().filter_map(|e| e.thumb.as_ref()).find(|t| t.w > 0 && t.h > 0).map_or(1.0, |t| t.h as f32 / t.w as f32);
+    let (tw, th_px) = (TILE_W, ((TILE_W as f32 * aspect).round() as usize).max(1));
+    let mut sheet = Image::new(cols * tw, rows * th_px);
     for (i, ev) in evals.iter().enumerate() {
-        let mut t = Image::new(tile, tile);
+        let mut t = Image::new(tw, th_px);
         if let Some(th) = ev.thumb.as_ref().filter(|th| th.w > 0 && th.h > 0) {
-            for y in 0..tile {
-                for x in 0..tile {
-                    let s = 3 * ((y * th.h / tile) * th.w + x * th.w / tile);
+            for y in 0..th_px {
+                for x in 0..tw {
+                    let s = 3 * ((y * th.h / th_px) * th.w + x * th.w / tw);
                     t.put(x as i32, y as i32, [th.rgb[s], th.rgb[s + 1], th.rgb[s + 2]]);
                 }
             }
@@ -184,7 +202,7 @@ pub fn explore(
         } else if flagged(i) {
             border(&mut t, 2, [230, 140, 30]);
         }
-        sheet.paste((i % 3) * tile, (i / 3) * tile, &t);
+        sheet.paste((i % 3) * tw, (i / 3) * th_px, &t);
     }
 
     ExploreResult {
@@ -255,7 +273,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.hint_cell, Some(best));
         assert_eq!(r.axes, vec!["gain", "falloff"]);
-        assert!(r.sheet.w <= 512 && r.sheet.h <= 512);
+        assert_eq!((r.sheet.w, r.sheet.h % TILE_W), (3 * TILE_W, 0)); // no thumbs: square tiles
         assert!(r.to_json("s.png").dump().len() < 260);
     }
 
@@ -304,7 +322,7 @@ mod tests {
         let r = explore(&[], &axes2()[..1], &mut |p| mock(p));
         assert_eq!(r.cells.len(), 3);
         assert_eq!(r.axis_values.len(), 1);
-        assert!(r.sheet.w <= 512 && r.sheet.h <= 512);
+        assert_eq!((r.sheet.w, r.sheet.h % TILE_W), (3 * TILE_W, 0)); // no thumbs: square tiles
         assert!(!r.to_json("s.png").dump().contains("\"y\""));
     }
 
@@ -323,4 +341,26 @@ mod tests {
         let min = r.cells.iter().map(|c| get(c, "gain")).fold(f32::MAX, f32::min);
         assert_eq!(get(&r.cells[hint - 1], "gain"), min);
     }
+
+    #[test]
+    fn sheet_tiles_keep_shot_aspect() {
+        let r = explore(&[], &axes2(), &mut |p| {
+            let mut c = mock(p);
+            c.thumb = Some(Image::new(320, 180));
+            c
+        });
+        assert_eq!((r.sheet.w, r.sheet.h), (3 * TILE_W, 3 * 144));
+    }
+
+    #[test]
+    fn values_stay_distinct_inside_bounds() {
+        // At the upper bound the window shifts inward instead of clamping two cells onto 64.
+        let v = axis_values(&spec("bloom.radius", 1.0, 64.0, 64.0, 1.2, false), 64.0);
+        assert!(v[0] < v[1] && v[1] < v[2] && v[2] <= 64.0, "{v:?}");
+        let v = axis_values(&spec("glow_gain", 0.1, 8.0, 7.9, 0.79, true), 7.9);
+        assert!(v[0] < v[1] && v[1] < v[2] && v[2] <= 8.0, "{v:?}");
+        // A range narrower than the window spreads evenly.
+        assert_eq!(axis_values(&spec("vignette", 0.0, 1.0, 0.5, 2.0, false), 0.5), [0.0, 0.5, 1.0]);
+    }
+
 }

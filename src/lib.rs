@@ -295,6 +295,9 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
     ops::resolve(&mut j, &dir)?;
     Ok(j)
 }
+fn split_list(s: &str) -> Vec<String> {
+    s.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()
+}
 fn option(args: &mut Vec<String>, flag: &str) -> R<Option<String>> {
     let Some(i) = args.iter().position(|s| s == flag) else {
         return Ok(None);
@@ -414,7 +417,7 @@ fn entry() -> R<()> {
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate: --explore a[,b] --allow codes --final --no-autotune --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_NO_AUTOTUNE=1, FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -451,15 +454,14 @@ fn entry() -> R<()> {
     let pipe = setting(option(&mut args, "--pipe")?, "FORMFRAME_PIPE")?;
     let mut gate = autotune::GateOpts {
         // Intentional looks exempted from the shot probe, e.g. `--allow chromatic_skew,hero_occlusion`.
-        allow: option(&mut args, "--allow")?
-            .map(|s| s.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect())
-            .unwrap_or_default(),
+        allow: option(&mut args, "--allow")?.map(|s| split_list(&s)).unwrap_or_default(),
         scope: option(&mut args, "--scope")?,
         overrides: option(&mut args, "--override")?,
         out_patch: option(&mut args, "--out-patch")?.map(PathBuf::from),
         pick_cell: option(&mut args, "--pick-cell")?
             .map(|n| n.parse::<usize>().ok().filter(|n| (1..=9).contains(n)).ok_or("--pick-cell expects 1..9"))
             .transpose()?,
+        explore: option(&mut args, "--explore")?.map(|s| split_list(&s)),
         ..Default::default()
     };
     let renderer = setting(option(&mut args, "--renderer")?, "FORMFRAME_RENDERER")?;
@@ -534,14 +536,21 @@ fn entry() -> R<()> {
     }
     let dry = args.iter().any(|a| a == "--dry-run");
     gate.is_final = args.iter().any(|a| a == "--final");
+    gate.no_autotune = args.iter().any(|a| a == "--no-autotune");
     args.retain(|a| {
         a != "--dry-run"
             && a != "--final"
+            && a != "--no-autotune"
             && a != "--json"
             && a != "--human"
             && a != "--auto-start"
             && a != "--notify-ready"
     });
+    // `formframe explore a[,b] JOB.json` = `formframe shot --explore a[,b] JOB.json`.
+    if args.first().map(String::as_str) == Some("explore") && args.len() == 3 {
+        gate.explore = Some(split_list(&args[1]));
+        args = vec!["shot".into(), args.remove(2)];
+    }
     if args.first().map(String::as_str) == Some("tool") {
         return run_tool(&args[1..]);
     }
