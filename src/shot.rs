@@ -10,6 +10,7 @@ use crate::{
     shadow::{LocalShadow, Shadow},
 };
 mod camera;
+mod frame_probe;
 mod screen_fx;
 pub use camera::tracks_only;
 pub(crate) use camera::{SubjectFrame, View, evaluate_camera, track_vec};
@@ -4405,6 +4406,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             ("fov_range", nums(fov_range)),
         ]);
     }
+    let probe = j["probe_json"].s().ok().map(frame_probe::FrameProbe::open).transpose()?;
     let mut movies = vec![];
     if video {
         for (i, p) in paths.iter().enumerate() {
@@ -4535,6 +4537,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 } else {
                     None
                 };
+                if let (Some(pr), Some((_, image))) = (&probe, ordered_imgs.iter().find(|(n, _)| n == "rgb")) {
+                    pr.record(out_frame, image)?;
+                }
                 if seq {
                     let begin = std::time::Instant::now();
                     for (name, image) in ordered_imgs.iter().take(names.len()) {
@@ -5078,6 +5083,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         .iter()
                         .find(|(n, _)| film.transparent && n == "alpha")
                         .map(|(_, img)| img);
+                    if let (Some(pr), Some((_, image))) = (&probe, images.iter().find(|(n, _)| n == "rgb")) {
+                        pr.record(start + i, image)?;
+                    }
                     let mut handles = Vec::new();
                     for (name, image) in images.iter().take(names.len()) {
                         let p = out.join(format!("{name}_{:04}.png", start + i));
@@ -5112,6 +5120,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     } else {
                         None
                     };
+                    if let (Some(pr), Some((_, image))) = (&probe, frame.images.iter().find(|(n, _)| n == "rgb")) {
+                        pr.record(start + index, image)?;
+                    }
                     let mut still_passes = Vec::new();
                     for (i, (name, image)) in frame.images.iter().take(names.len()).enumerate() {
                         if video {
