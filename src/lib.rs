@@ -26,6 +26,7 @@ pub mod gpu;
 mod grip_qa;
 pub mod image;
 pub mod img_decode;
+mod inspect;
 mod jobs;
 pub mod json;
 pub mod ledger;
