@@ -1,26 +1,40 @@
 # FormFrame
 
-Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0개, 기본 CPU GPU 0% · 선택적 무의존성 OpenGL 4.3/3.3+ GPU 가속 지원) 헤드리스 3D 통합 CLI다(40개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·**하이폴리 모서리 마감·음각(`mesh-polish`)**·**5단계 폐쇄 루프 정량 조형 QA(`mesh-qa`·`shape-diff`·`zebra`/`curvature` AOV·`modeling_catchlight`)**·**자동 리깅/복셀 측지선 스키닝(`rig`)**·리토폴로지·곡률/캐비티/엣지 마모 PBR 베이크(`bake-maps`), 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU/GPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
+Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0개, 기본 auto GPU 우선 · CPU 폴백, 무의존성 OpenGL 4.3/3.3+ GPU 가속) 헤드리스 3D 통합 CLI다(41개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·**하이폴리 모서리 마감·음각(`mesh-polish`)**·**5단계 폐쇄 루프 정량 조형 QA(`mesh-qa`·`shape-diff`·`zebra`/`curvature` AOV·`modeling_catchlight`)**·**자동 리깅/복셀 측지선 스키닝(`rig`)**·리토폴로지·곡률/캐비티/엣지 마모 PBR 베이크(`bake-maps`), 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU/GPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
 
-> **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [선택적 VFX 연출 가이드](docs/ai/vfx/GUIDE.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
+> **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [GPU 렌더러](docs/ai/gpu.md) · [선택적 VFX 연출 가이드](docs/ai/vfx/GUIDE.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [라이선스 (LICENSE)](LICENSE) · [상업용 라이선스 (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) · [기여자 동의서 (CLA.md)](CLA.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
 | **PBR + AgX HDR + VFX 격돌** | **수묵 NPR (`ink_wash_drama` + `ghost_trail`)** | **실루엣 ↔ 3D 리깅 모션 비교** |
 | :---: | :---: | :---: |
 | ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
 | *방향광 그림자 · 블룸 · 본 부착 트레일 · OpenGL GPU / CPU 동등성* | *`ink_wash_drama` · `outline.dry_brush` · `ink_puff` · `ghost_trail`* | *실루엣 추출과 120Hz 망토 물리 · 검 트레일 실시간 동기화* |
 
-## 문서/명령 맵 (40개)
+## Open-Core 라이브러리와 주요 기능
+
+별도 바이너리가 공개 `formframe` 라이브러리(`src/lib.rs`, `src/ext.rs`)를 의존하고 레지스트리에 훅을 등록하면 같은 CLI와 파이프 프로토콜을 사용한다. 빈 레지스트리는 공개 바이너리와 동일하게 동작한다.
+
+```rust
+fn main() {
+    let registry = formframe::ext::ExtensionRegistry::new();
+    // registry.register_op(...) 등으로 구현체를 등록한다.
+    formframe::run_cli_with_extensions(Some(registry));
+}
+```
+
+`CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`, `RenderPassHook`, `GateScoreHook`, `CliHook`을 지원한다. Stage 1–3에는 glTF JPEG/PBR 텍스처, Mixamo/Unity/Unreal 리그 인식, `score` 낙하·본 신장 제어와 변형 스킨 BVH 관통·그립 검사·이상영역 크롭·게이트 출력, `inspect.deep`, `shot` 1인칭 카메라, `clip-edit.reach_ik` 그립·소품 고정 및 게이트 검증이 포함된다. 코어 업그레이드는 `mesh-polish` QEM 단순화, `clip-edit.append_clips`, 관성 전환·가산 레이어, `shot` 리본 트레일·파티클 서브 이미터, GLSL 330을 포함한 `formframe::noise` 라이브러리다.
+
+## 문서/명령 맵 (41개)
 
 | 작업 | 명령 | 사용 예와 입력 형식 |
 | --- | --- | --- |
 | 모델링·지오메트리·마감·리깅 (6) | `forma`, `mesh-polish`, `rig`, `retopo`, `bake-maps`, `assemble` | [Forma 모델링](#forma-모델링) · [정적 메시 자동 리깅](#정적-메시-자동-리깅과-복셀-측지선-스키닝-rig) · [모서리 마감·리토폴로지·곡률/마모 베이킹](#메시-단순화-텍스처-베이킹과-얼굴-애니메이션) |
 | 모션·캡처·오디오 (12) | `triangulate`, `sync-check`, `contact-detect`, `mirror-fix`, `root-motion`, `game-timing`, `beat-detect`, `retarget`, `align`, `clip-edit`, `calibrate-camera`, `silhouette-fit` | [관절·영상·보간 입력](#관절영상보간-입력) · [클립 마무리 편집](#클립-마무리-편집무비디오-합성물리-베이크-clip-edit) · [실루엣 포즈 보정/캡처](#영상-실루엣으로-포즈-보정하기) |
-| 렌더·VFX·컷신 (9) | `start`, `shot`, `edit`, `compare`, `sheet`, `motion-sheet`, `trails`, `reference`, `overlay` | [조립과 촬영](#조립과-촬영) · [CPU / GPU 렌더 품질](#cpu--gpu-렌더-품질---renderer-cpugpuauto) · [비트·물리·직교 카메라](#비트-타임라인2차-물리직교-카메라) · [VFX와 컷신 edit](#액션-이펙트vfx와-멀티샷-컷신edit) |
+| 렌더·VFX·컷신 (10) | `start`, `shot`, `edit`, `compare`, `sheet`, `motion-sheet`, `trails`, `reference`, `overlay`, `shell` | [조립과 촬영](#조립과-촬영) · [CPU / GPU 렌더 품질](#cpu--gpu-렌더-품질---renderer-cpugpuauto) · [비트·물리·직교 카메라](#비트-타임라인2차-물리직교-카메라) · [VFX와 컷신 edit](#액션-이펙트vfx와-멀티샷-컷신edit) |
 | 검사·배치·비동기 (13) | `inspect`, `mesh-qa`, `shape-diff`, `framing-qa`, `sample`, `score`, `diff`, `undo`, `batch`, `job-status`, `job-wait`, `job-cancel`, `job-list` | [모션 편집과 검수](#모션-편집과-검수) · [AI에서 호출](#ai에서-호출) · [비동기·병렬 배치](#비동기-작업과-병렬-배치) |
 
 ## Forma 모델링
 
-FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이전트는 전체 310 KB 스키마를 한 번에 읽는 대신 `formframe tool index --json` → `tool domain <domain> --json` → `tool describe --op <op> [--fields a,b] --json` 및 `tool template <name> --json`으로 필요한 스키마와 골격만 조회할 수 있다(하위 호환 전체 스키마: `tool describe --json`, `x-cli.forma`). 아래 예제는 새 출력 경로에서 실행한다.
+FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이전트는 전체 스키마를 한 번에 읽는 대신 `formframe tool index --json` → `tool domain <domain> --json` → `tool describe --op <op> [--fields a,b] --json` 및 `tool template <name> --json`으로 필요한 스키마와 골격만 조회할 수 있다(하위 호환 전체 스키마: `tool describe --json`, `x-cli.forma`). 아래 예제는 새 출력 경로에서 실행한다.
 
 ~~~powershell
 .\bin\formframe.exe forma --help
@@ -56,7 +70,7 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 
 `shot`, `start`, `compare`, `sheet`에서 `quality`를 선택할 수 있다. 기본값과 `fast`는 기존 조명 경로와 원래 해상도를 사용한다. `balanced`는 선형 HDR PBR, ACES, 카메라 주변에 맞춘 512² 방향광 그림자와 Poisson PCF를 사용한다. `high`는 1024² 그림자, 접촉 그림자, 깊이·법선 기반 SSAO, 2×2 슈퍼샘플링과 블룸을 적용한다. `contact_shadows`로 화면 공간 접촉 그림자를 켜거나 끈다. `ssaa: 2`에서는 가로·세로를 각각 두 배로 키운 작업 화면이 8,388,608픽셀을 넘으면 요청을 거부한다.
 
-`shot`은 기본적으로 CPU 소프트웨어 렌더러(`renderer: "cpu"`, GPU VRAM 0B · 비트 결정론)를 사용하며, `--renderer gpu` / `--renderer auto` CLI 플래그, `FORMFRAME_RENDERER` 환경변수, 또는 요청 JSON의 `"renderer": "gpu" | "auto"`로 **외부 크레이트 0개 OpenGL 4.3/3.3+ GPU 렌더러**(Windows `WGL` / Linux `EGL`, macOS·노GPU 환경은 자동 CPU 폴백)와 하드웨어 H.264 우선순위(`h264_nvenc` → `h264_mf` → `h264_videotoolbox` → `libx264` → `mpeg4`)를 켤 수 있다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
+`shot` 기본값 `auto`는 GPU를 먼저 탐지하고 사용할 수 없거나 다른 동시 샷이 GPU를 쓰는 중이면(`"GPU busy with another shot"`) CPU로 폴백한다. 실제 백엔드는 `renderer`, 폴백 이유는 `renderer_fallback`, GPU 장치는 `gpu_device`로 확인한다. `--renderer auto|gpu|cpu`, `FORMFRAME_RENDERER` 또는 `shot.renderer`로 선택하며 명시적 `cpu`는 VRAM 0B와 비트 결정론 경로를 제공한다. `gpu`는 사용 불가 시 오류이며 `custom_shader`는 `auto`에서도 GPU가 필요하다. `shell` 폴백은 이유 문자열 없이 실제 `renderer`만 보고한다. [GPU 가이드](docs/ai/gpu.md)를 참조한다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
 
 `appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max` 기본값은 512이며 한 변당 최대 8192이다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
 
@@ -96,7 +110,7 @@ PowerShell에서 별도 에셋 없이 바로 실행되는 자체 데모 배치�
 ~~~
 
 ![Forma 프로시저럴 검 + AgX/HDR 블룸 + 포인트 라이트 + 번개·충격파 링 VFX (CPU 100%, GPU 0%)](docs/demo-vfx-sword.jpg)
-*`examples/quickstart-forma-shot.json` 실행 결과 (CPU ~1.3초, GPU VRAM 0 bytes, 피크 RAM 60 MB).*
+*`examples/quickstart-forma-shot.json` 실행 결과 (`renderer: "cpu"` 기준 ~1.3초, GPU VRAM 0 bytes, 피크 RAM 60 MB).*
 
 멀티뷰 모션 파이프라인에 처음 보는 캐릭터를 넣을 때는 원본 2D 관절과 카메라 JSON, 대상 모델, 원본 영상 경로, 게임이 정한 예고·히트·회복 초만 지정한다. 원본별 폴더와 버전을 사용한다. 모델의 본 목록이나 적중 원본 프레임을 미리 작성할 필요가 없다. 영상 없는 작업은 영상·장노출 단계를 생략할 수 있다.
 
@@ -172,7 +186,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 
 ## 실행 범위와 재검증
 
-- 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. 기본 CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
+- 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
 - 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 순서대로 CPU 인코더로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
 - 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 ffmpeg/ffprobe로 실행한다. macOS·Linux에서 `op: "forma"`를 쓰려면 Forma CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다. Python은 테스트 입력을 만드는 용도다.
 
@@ -385,4 +399,8 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 
 ## 라이선스
 
-- **FormFrame** 본체 및 소스 코드는 [GNU General Public License v3.0 or later (`GPL-3.0-or-later`)](LICENSE) 라이선스로 배포됩니다. 서드파티 외부 실행 바이너리 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요.
+- **FormFrame** 본체 및 소스 코드는 [GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](LICENSE)와 [상업용 라이선스](LICENSE-COMMERCIAL.md)의 **듀얼 라이선스**로 제공됩니다.
+- **생성 결과물 자유 사용 (인디 게임·상업 영상)**: FormFrame으로 생성한 결과물(3D 모델/GLB, 베이크 텍스처, 렌더링 이미지·영상, 모션·카메라 트랙)에는 AGPL이 적용되지 않으며, 비공개 상업용 게임(스팀·모바일·콘솔)과 상업 영상에 자유롭게 사용할 수 있습니다.
+- **오픈소스 (`AGPL-3.0-or-later`)**: 누구나 무료로 사용·수정할 수 있으나, 네트워크/SaaS 서비스 형태로 제공하는 경우에도 제13조에 따라 수정 소스 코드 공개 의무가 적용됩니다.
+- **상업용 라이선스**: 비공개 SaaS/클라우드 서비스 운영이나 사내·상용 제품 내 폐쇄형 임베딩/재배포 등 AGPL-3.0 공개 의무 면제가 필요한 경우 [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)를 확인하거나 `skue1004@gmail.com`으로 문의하세요(상업용 배포판에는 GPL-3.0 `tools/forma/forma.exe`가 동봉되지 않습니다).
+- 서드파티 외부 실행 바이너리 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요. 외부 PR 기여 시에는 [CLA.md](CLA.md) 동의가 필요합니다.
