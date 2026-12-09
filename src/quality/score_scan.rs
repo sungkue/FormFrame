@@ -1,0 +1,627 @@
+use super::score_input::Setup;
+use super::{GateAccum, Peak, angle, mark, measure_fidelity, measure_geometry_from_verts};
+use crate::mesh_bvh::{FlatBvh, MeshCollisionAsset, MeshCollisionConfig, PairAggregate};
+use crate::{R, json::*, math::*, model::*};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(super) struct Metrics {
+    pub(super) peaks: BTreeMap<&'static str, Peak>,
+    pub(super) known: BTreeSet<&'static str>,
+}
+
+impl Metrics {
+    fn see(&mut self, key: &'static str, val: f64, f: usize) {
+        self.known.insert(key);
+        self.peaks
+            .entry(key)
+            .or_insert_with(Peak::default)
+            .see(val, f);
+    }
+    pub(super) fn set(&mut self, key: &'static str, peak: Peak) {
+        self.known.insert(key);
+        self.peaks.insert(key, peak);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FootTrack {
+    anchor: Option<V>,
+    pub(super) slide: Peak,
+    pub(super) contact_frames: usize,
+}
+
+#[derive(Default)]
+pub(super) struct FidelityRows {
+    pub(super) sums: BTreeMap<&'static str, (f64, usize)>,
+    pub(super) peak_bones: BTreeMap<&'static str, (f64, usize)>,
+    pub(super) worst: Vec<(f64, J)>,
+}
+
+#[derive(Default)]
+pub(super) struct SilhouetteRows {
+    pub(super) report: crate::silhouette::Report,
+    pub(super) measurements: Vec<Vec<(f64, [f64; 2])>>,
+    pub(super) part_frames: Vec<J>,
+}
+
+pub(super) struct LimitScan {
+    pub(super) count: usize,
+    pub(super) last_frame_by_node: J,
+    pub(super) worst: (f64, usize),
+}
+
+pub(super) struct PoseScan {
+    pub(super) worlds: Vec<World>,
+    pub(super) feet: Vec<FootTrack>,
+    pub(super) limits: LimitScan,
+    pub(super) worst_length: (f64, usize, V),
+    pub(super) event_speed: Vec<f64>,
+    pub(super) event_peak: Peak,
+    pub(super) fidelity: FidelityRows,
+    pub(super) silhouette: SilhouetteRows,
+}
+
+pub(super) fn scan_poses(
+    m: &Model,
+    s: &Setup,
+    gate_acc: &mut GateAccum,
+    metrics: &mut Metrics,
+) -> R<PoseScan> {
+    let (fps, n) = (s.fps, s.n);
+    let mut scan = PoseScan {
+        worlds: Vec::with_capacity(n),
+        feet: s.feet.iter().map(|_| FootTrack::default()).collect(),
+        limits: LimitScan {
+            count: 0,
+            last_frame_by_node: obj([]),
+            worst: (0., 0usize),
+        },
+        worst_length: (0., 0usize, V::default()),
+        event_speed: vec![],
+        event_peak: Peak::default(),
+        fidelity: FidelityRows::default(),
+        silhouette: SilhouetteRows::default(),
+    };
+    let mut prev = s.base.clone();
+    let mut lastvel = vec![V::default(); m.names.len()];
+    for f in 0..n {
+        let pose = s.clip.pose(m, f as f64 / fps);
+        let w = s.clip.world_pose(m, f as f64 / fps, &pose);
+        if let Some(r) = &s.silhouette {
+            let rows = &mut scan.silhouette;
+            let (row, parts) = rows
+                .report
+                .observe(r, m, &w, f, &s.labels, true, s.frame_parts);
+            rows.measurements.push(row);
+            rows.part_frames.push(parts);
+        }
+        if let Some(reference) = &s.fidelity {
+            let rows = &mut scan.fidelity;
+            measure_fidelity(
+                m,
+                reference,
+                &w,
+                f,
+                &mut rows.sums,
+                &mut rows.peak_bones,
+                &mut rows.worst,
+                |key, val| metrics.see(key, val, f),
+                s.gate_mode
+                    .then_some((&mut *gate_acc, s.warn.reproj, s.warn.bone_dir)),
+            )?;
+        }
+        scan_joints(
+            m,
+            s,
+            f,
+            &w,
+            &prev,
+            &mut lastvel,
+            &mut scan.worst_length,
+            gate_acc,
+            metrics,
+        );
+        scan_feet(m, s, f, &w, &prev, &mut scan.feet, gate_acc, metrics)?;
+        scan_limits(m, s, f, &w, &pose, &mut scan.limits, gate_acc, metrics);
+        if let Some(mk) = s.event {
+            let speed = (mark(&w, mk) - mark(&prev, mk)).len() * fps * s.units;
+            scan.event_speed.push(speed);
+            if (f as f64) >= s.event_window[0] && (f as f64) <= s.event_window[1] {
+                scan.event_peak.see(speed, f)
+            }
+        }
+        scan.worlds.push(w.clone());
+        prev = w;
+        crate::tick()?
+    }
+    Ok(scan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_joints(
+    m: &Model,
+    s: &Setup,
+    f: usize,
+    w: &World,
+    prev: &World,
+    lastvel: &mut [V],
+    worst_length: &mut (f64, usize, V),
+    gate_acc: &mut GateAccum,
+    metrics: &mut Metrics,
+) {
+    let rest = &s.rest;
+    for &i in &s.ids {
+        let vel = (w[i].1 - prev[i].1) * (s.fps * s.units);
+        if f >= 2 {
+            let jv = (vel - lastvel[i]).len() * s.fps;
+            if s.gate_mode {
+                gate_acc.record(
+                    "jitter_m_s2",
+                    &m.names[i],
+                    false,
+                    s.warn.jitter,
+                    jv,
+                    f,
+                    Some(w[i].1.a()),
+                );
+            }
+            metrics.see("jitter_m_s2", jv, f)
+        }
+        lastvel[i] = vel;
+        if let Some(p) = m.parent[i] {
+            let is_pelvis = s.rig.pelvis == Some(i);
+            let parent_is_skin = s.skin_set.contains(&p);
+            let detached = crate::rig::is_detached_or_control_bone(&m.names[i])
+                || crate::rig::is_detached_or_control_bone(&m.names[p]);
+            let in_anatomy = s.rig.pelvis.is_none() || s.pelvis_subtree.contains(&i);
+            let allowed = s.stretch_allowed(&m.names[i]) || s.stretch_allowed(&m.names[p]);
+            if !is_pelvis && parent_is_skin && !detached && in_anatomy && !allowed {
+                let len = (rest[i].1 - rest[p].1).len();
+                if len > 1e-6 {
+                    let d = w[i].1 - w[p].1;
+                    let change = (d.len() / len - 1.).abs() * 100.;
+                    if change > worst_length.0 {
+                        let dir = if d.len() > 1e-10 {
+                            d.unit()
+                        } else {
+                            (rest[i].1 - rest[p].1).unit()
+                        };
+                        *worst_length = (change, i, w[p].inv_dir(dir * len - d));
+                    }
+                    if s.gate_mode {
+                        let pair_name = format!("{}->{}", m.names[p], m.names[i]);
+                        let mid = ((w[p].1 + w[i].1) * 0.5).a();
+                        gate_acc.record(
+                            "bone_length_change_pct",
+                            &pair_name,
+                            true,
+                            s.warn.bone_length,
+                            change,
+                            f,
+                            Some(mid),
+                        );
+                    }
+                    metrics.see("bone_length_change_pct", change, f)
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_feet(
+    m: &Model,
+    s: &Setup,
+    f: usize,
+    w: &World,
+    prev: &World,
+    tracks: &mut [FootTrack],
+    gate_acc: &mut GateAccum,
+    metrics: &mut Metrics,
+) -> R<()> {
+    let (up_axis, units, cfg) = (s.up_axis, s.units, &s.cfg);
+    for (foot, track) in s.feet.iter().zip(tracks) {
+        let i = foot.id;
+        let p = w[i].1;
+        let contact = if foot.mask.is_empty() {
+            (p.dot(up_axis) - s.base[i].1.dot(up_axis)) * units
+                <= cfg["contact_height_m"].opt_f(0.035)?
+                && (p.dot(up_axis) - prev[i].1.dot(up_axis)).abs() * s.fps * units
+                    <= cfg["contact_vertical_speed_m_s"].opt_f(0.25)?
+        } else {
+            foot.mask[f]
+        };
+        if f > 0 && !foot.spans.is_empty() && foot.spans[f] != foot.spans[f - 1] {
+            track.anchor = None;
+        }
+        if contact {
+            track.contact_frames += 1;
+            let initial = *track.anchor.get_or_insert(p);
+            let delta = p - initial;
+            let horiz = delta - up_axis * delta.dot(up_axis);
+            let cm = horiz.len() * 100. * units;
+            track.slide.see(cm, f);
+            if s.gate_mode {
+                gate_acc.record(
+                    "foot_slide_cm",
+                    &m.names[i],
+                    false,
+                    s.warn.foot_slide,
+                    cm,
+                    f,
+                    Some(p.a()),
+                );
+            }
+            metrics.see("foot_slide_cm", cm, f)
+        } else {
+            track.anchor = None
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_limits(
+    m: &Model,
+    s: &Setup,
+    f: usize,
+    w: &World,
+    pose: &[Tr],
+    scan: &mut LimitScan,
+    gate_acc: &mut GateAccum,
+    metrics: &mut Metrics,
+) {
+    for &(i, lo, hi) in &s.limits {
+        let d = angle(pose[i].q, m.rest[i].q);
+        let excess = (lo - d).max(d - hi).max(0.);
+        if excess > scan.worst.0 {
+            scan.worst = (excess, i)
+        }
+        if excess > 1e-4 {
+            scan.count += 1;
+            scan.last_frame_by_node[&format!("#{i}")[..]] = num(f)
+        }
+        if s.gate_mode {
+            gate_acc.record(
+                "joint_limit_excess_deg",
+                &m.names[i],
+                false,
+                s.warn.joint_limit,
+                excess,
+                f,
+                Some(w[i].1.a()),
+            );
+        }
+        metrics.see("joint_limit_excess_deg", excess, f)
+    }
+}
+
+pub(super) struct GeometryScan {
+    pub(super) col_cfg: MeshCollisionConfig,
+    pub(super) mesh_pen_aggs: Vec<PairAggregate>,
+    pub(super) grip_summaries: Vec<crate::grip_qa::GripConstraintSummary>,
+}
+
+/// Single-pass skinned-mesh geometry + BVH penetration + hand-prop grip evaluation
+pub(super) fn scan_geometry(
+    m: &Model,
+    j: &J,
+    s: &Setup,
+    worlds: &[World],
+    gate_acc: &mut GateAccum,
+    metrics: &mut Metrics,
+) -> R<GeometryScan> {
+    let grip_set =
+        crate::grip_qa::GripConstraintSet::parse(m, j, &s.rig, worlds, s.unit_scale_to_cm)?;
+    let col_cfg = MeshCollisionConfig::from_job(j, s.unit_scale_to_cm);
+    let baseline_world = col_cfg
+        .baseline_frame
+        .and_then(|bf| worlds.get(bf))
+        .unwrap_or(&s.rest);
+    let col_asset = if (col_cfg.enabled || !grip_set.specs.is_empty()) && !m.meshes.is_empty() {
+        Some(MeshCollisionAsset::build(
+            m,
+            &s.rig,
+            baseline_world,
+            &grip_set.prop_names,
+            &col_cfg,
+        ))
+    } else {
+        None
+    };
+    let frame_geo = FrameGeometry {
+        m,
+        worlds,
+        s,
+        col_asset: &col_asset,
+        col_cfg: &col_cfg,
+        grip_set: &grip_set,
+    }
+    .all_frames();
+
+    let mut mesh_peak = Peak::default();
+    let mut mesh_pen_map: BTreeMap<usize, PairAggregate> = BTreeMap::new();
+    let mut grip_per_frame = Vec::with_capacity(s.n);
+    for (f, fg) in frame_geo.into_iter().enumerate() {
+        mesh_peak.see(fg.floor_pen_cm, f);
+        if let Some(ap_cm) = fg.apparel_max_cm {
+            metrics.see("apparel_penetration_cm", ap_cm, f);
+        }
+        if s.gate_mode {
+            if let Some((fpen, pos, k)) = fg.floor_worst {
+                let target = m
+                    .names
+                    .get(m.meshes[k].node)
+                    .map(String::as_str)
+                    .unwrap_or("body");
+                gate_acc.record(
+                    "floor_penetration_cm",
+                    target,
+                    false,
+                    s.warn.floor_pen,
+                    fpen,
+                    f,
+                    Some(pos),
+                );
+            }
+            for (k, apen, pos) in fg.apparel_worst {
+                let target = m
+                    .names
+                    .get(m.meshes[k].node)
+                    .map(String::as_str)
+                    .unwrap_or("apparel");
+                gate_acc.record(
+                    "apparel_penetration_cm",
+                    target,
+                    false,
+                    s.warn.apparel_pen,
+                    apen,
+                    f,
+                    Some(pos),
+                );
+            }
+        }
+        if let Some(asset) = &col_asset {
+            for (pi, hit) in fg.pen_hits {
+                match mesh_pen_map.entry(pi) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(PairAggregate::new(asset, &asset.pairs[pi], f, hit));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        let entry = o.get_mut();
+                        entry.frames.push(f);
+                        if hit.depth_cm > entry.max_depth_cm {
+                            *entry = PairAggregate {
+                                frames: std::mem::take(&mut entry.frames),
+                                ..PairAggregate::new(asset, &asset.pairs[pi], f, hit)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        grip_per_frame.push(fg.grip_row);
+    }
+
+    let mut mesh_pen_aggs: Vec<PairAggregate> = mesh_pen_map.into_values().collect();
+    mesh_pen_aggs.sort_by(|a, b| {
+        b.max_depth_cm
+            .total_cmp(&a.max_depth_cm)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    let grip_summaries = grip_set.aggregate(&grip_per_frame);
+    metrics.set("floor_penetration_cm", mesh_peak);
+    Ok(GeometryScan {
+        col_cfg,
+        mesh_pen_aggs,
+        grip_summaries,
+    })
+}
+
+struct FrameGeoOut {
+    floor_pen_cm: f64,
+    floor_worst: Option<(f64, [f64; 3], usize)>,
+    apparel_max_cm: Option<f64>,
+    apparel_worst: Vec<(usize, f64, [f64; 3])>,
+    pen_hits: Vec<(usize, crate::mesh_bvh::PairHit)>,
+    grip_row: Vec<Option<crate::grip_qa::GripFrameSample>>,
+}
+
+struct GeoBuffers {
+    verts: Vec<Vec<V>>,
+    bvh: Vec<FlatBvh>,
+    part_bvh: Vec<Vec<FlatBvh>>,
+    stack: Vec<(u32, u32)>,
+    cand: Vec<(u32, u32)>,
+}
+
+impl GeoBuffers {
+    fn new(m: &Model, col_asset: &Option<MeshCollisionAsset>) -> Self {
+        Self {
+            verts: m
+                .meshes
+                .iter()
+                .map(|mesh| Vec::with_capacity(mesh.verts.len()))
+                .collect(),
+            bvh: col_asset.as_ref().map_or_else(Vec::new, |ca| {
+                ca.meshes.iter().map(|ma| ma.rest_bvh.clone()).collect()
+            }),
+            part_bvh: col_asset.as_ref().map_or_else(Vec::new, |ca| {
+                ca.meshes
+                    .iter()
+                    .map(|ma| ma.parts.iter().map(|p| p.rest_bvh.clone()).collect())
+                    .collect()
+            }),
+            stack: Vec::with_capacity(64),
+            cand: Vec::with_capacity(128),
+        }
+    }
+}
+
+struct FrameGeometry<'a> {
+    m: &'a Model,
+    worlds: &'a [World],
+    s: &'a Setup,
+    col_asset: &'a Option<MeshCollisionAsset>,
+    col_cfg: &'a MeshCollisionConfig,
+    grip_set: &'a crate::grip_qa::GripConstraintSet,
+}
+
+impl FrameGeometry<'_> {
+    fn eval(&self, f: usize, bufs: &mut GeoBuffers) -> FrameGeoOut {
+        let (m, worlds, s, col_cfg, grip_set) =
+            (self.m, self.worlds, self.s, self.col_cfg, self.grip_set);
+        for (k, mesh) in m.meshes.iter().enumerate() {
+            mesh.skin_into(&worlds[f], &mut bufs.verts[k]);
+        }
+        let (floor_pen_cm, floor_worst, apparel_max_cm, apparel_worst) =
+            measure_geometry_from_verts(
+                m,
+                &worlds[f],
+                &bufs.verts,
+                &s.collisions,
+                &s.surfaces,
+                s.unit_scale_to_cm,
+                s.floor,
+                s.up_axis,
+                s.gate_mode,
+            );
+        let mut pen_hits = Vec::new();
+        if let Some(asset) = self.col_asset {
+            for (k, mesh) in m.meshes.iter().enumerate() {
+                if !bufs.bvh[k].is_empty() {
+                    bufs.bvh[k].refit(&bufs.verts[k], &mesh.triangles);
+                }
+                if col_cfg.enabled {
+                    for p in &mut bufs.part_bvh[k] {
+                        p.refit(&bufs.verts[k], &mesh.triangles);
+                    }
+                }
+            }
+            if col_cfg.enabled {
+                for (pi, pair) in asset.pairs.iter().enumerate() {
+                    if pair.allowed_at(f) {
+                        continue;
+                    }
+                    let hit = match pair.kind {
+                        crate::mesh_bvh::PairKind::MeshPair { a, b, .. } => {
+                            crate::mesh_bvh::measure_pair_penetration(
+                                pair,
+                                &asset.meshes[a],
+                                &asset.meshes[b],
+                                &bufs.verts[a],
+                                &bufs.verts[b],
+                                &bufs.bvh[a],
+                                &bufs.bvh[b],
+                                &m.meshes[a].triangles,
+                                &m.meshes[b].triangles,
+                                false,
+                                col_cfg,
+                                &mut bufs.stack,
+                                &mut bufs.cand,
+                            )
+                        }
+                        crate::mesh_bvh::PairKind::SelfPartPair { mesh, pa, pb } => {
+                            crate::mesh_bvh::measure_pair_penetration(
+                                pair,
+                                &asset.meshes[mesh],
+                                &asset.meshes[mesh],
+                                &bufs.verts[mesh],
+                                &bufs.verts[mesh],
+                                &bufs.part_bvh[mesh][pa],
+                                &bufs.part_bvh[mesh][pb],
+                                &m.meshes[mesh].triangles,
+                                &m.meshes[mesh].triangles,
+                                true,
+                                col_cfg,
+                                &mut bufs.stack,
+                                &mut bufs.cand,
+                            )
+                        }
+                    };
+                    if let Some(h) = hit {
+                        pen_hits.push((pi, h));
+                    }
+                }
+            }
+        }
+        let grip_row = if let Some(asset) = self.col_asset
+            && !grip_set.specs.is_empty()
+        {
+            grip_set.evaluate_frame(m, f, &worlds[f], &bufs.verts, &bufs.bvh, asset)
+        } else if !grip_set.specs.is_empty() {
+            let empty_bvhs: Vec<FlatBvh> = Vec::new();
+            let dummy_asset = MeshCollisionAsset {
+                meshes: Vec::new(),
+                pairs: Vec::new(),
+            };
+            grip_set.evaluate_frame(m, f, &worlds[f], &bufs.verts, &empty_bvhs, &dummy_asset)
+        } else {
+            Vec::new()
+        };
+        FrameGeoOut {
+            floor_pen_cm,
+            floor_worst,
+            apparel_max_cm,
+            apparel_worst,
+            pen_hits,
+            grip_row,
+        }
+    }
+
+    fn all_frames(&self) -> Vec<FrameGeoOut> {
+        let (m, n) = (self.m, self.s.n);
+        let total_verts: usize = m.meshes.iter().map(|mesh| mesh.verts.len()).sum();
+        if n <= 4 || (total_verts < 48 && self.col_asset.is_none()) {
+            let mut bufs = GeoBuffers::new(m, self.col_asset);
+            return (0..n).map(|f| self.eval(f, &mut bufs)).collect();
+        }
+        let desired = crate::system::threads().min(n).max(1);
+        let permits = crate::parallel::take_extra_permits(desired.saturating_sub(1));
+        let workers_n = (permits.len() + 1).min(n);
+        let next_f = std::sync::atomic::AtomicUsize::new(0);
+        let mut slots: Vec<Option<FrameGeoOut>> = (0..n).map(|_| None).collect();
+        let chunk_results: Vec<Vec<(usize, FrameGeoOut)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers_n);
+            for wi in 0..workers_n {
+                let next_f = &next_f;
+                let ctx = crate::system::worker_context();
+                handles.push(scope.spawn(move || {
+                    ctx.run(|| {
+                        let mut bufs = GeoBuffers::new(m, self.col_asset);
+                        let mut local = Vec::new();
+                        loop {
+                            if wi > 0 && crate::parallel::should_yield_worker(wi - 1) {
+                                break;
+                            }
+                            let f = next_f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if f >= n {
+                                break;
+                            }
+                            local.push((f, self.eval(f, &mut bufs)));
+                        }
+                        local
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        drop(permits);
+        for chunk in chunk_results {
+            for (f, res) in chunk {
+                slots[f] = Some(res);
+            }
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(f, item)| {
+                item.unwrap_or_else(|| self.eval(f, &mut GeoBuffers::new(m, self.col_asset)))
+            })
+            .collect()
+    }
+}
