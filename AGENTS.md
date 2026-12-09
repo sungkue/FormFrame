@@ -81,3 +81,14 @@ Set-Location <FORMFRAME_DIR>
 - **상주 파이프/소켓**: Windows `\\.\pipe\formframe-v1` / macOS·Linux `/tmp/formframe-v1.sock`
 - **응답 포맷**: 성공 `{ "result": ..., "metrics": ... }` / 실패 `{ "error": "...", "hint": "..." }` (종료 코드 `1`). 참고: `score`의 `status == "fail"`과 `mesh-qa`/`framing-qa`의 `passed == false`는 분석 성공이므로 종료 코드 `0`이다.
 - **기타 레포 문서**: [README.md](README.md) · [README.ko.md](README.ko.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE (`AGPL-3.0-or-later`)](LICENSE) · [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) · [CLA.md](CLA.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
+### 자율 연출 & 헛바퀴 방지 (`shot` 자동 관문)
+- `probe` 경고와 `explore`의 `hint_cell`은 강제 명령이 아니라 광학 계기판(`No Silent Override`)이다. 3x3 시트의 1~9번 셀 중 연출 의도에 맞는 셀은 무엇이든 골라도 된다. 의도한 색감이나 화면 연출은 `--allow <code,...>` 또는 씬 JSON의 `"intent_allow": [...]`로 경고를 면제한다.
+- 금지하는 것은 하나뿐이다. 수치를 하나씩 추측하며 콜드 렌더를 2회 이상 반복하지 않는다. 그 대신 자동으로 전환되는 `explore` 3x3 시트를 한 번에 보고 판단한다. 단순히 수치를 고르는 워커에는 `xhigh`를 쓰지 않고 논문도 검색하지 않는다.
+- 수치 스윕으로 원하는 룩이 나오지 않으면 숫자를 조금씩 바꾸지 말고 셰이더 수식, 조명, 구도 자체를 과감하게 고친다. 구조가 바뀌면(`structure_hash`) 수렴 장부는 자동으로 리셋된다.
+- 엔진이 `SubJndLocked`(1.0/255 미만, 눈에 안 보이는 변화)를 반환하면 이미 시각적으로 수렴한 것이다. 미세한 숫자 조정은 즉시 멈춘다. `--final`은 확정 렌더에만 쓴다.
+
+### Fork-Join 병렬 룩데브
+- 독립 요소가 2개 이상인 복합 씬(배경·행성 + 본체 + 배기염·VFX)은 `scene.json` 하나를 직렬로 고치지 않는다. 요소별 워커를 병렬로 실행(Fork)한다. 원본 씬은 읽기 전용으로 두고 각 워커는 `--override <자기 조각>` 위에서 작업한다. 결과는 `--out-patch tmp/patches/<part>.json` 조각만 내보낸다. 장부, 시트, 셀은 워커별 샤드(`--scope` 또는 조작한 축 이름)로 자동 분리된다.
+- 스윕 셀을 채택할 때는 `--pick-cell <1..9> --out-patch tmp/patches/<part>.json`으로 렌더 없이 그 셀의 조각만 내보낸다.
+- 병렬 워커가 끝나면 메인에서 `--override tmp/patches/a.json,tmp/patches/b.json,...`으로 통합 렌더(Join)를 한 번만 실행한다. 이때 합산 HDR 노출 클리핑(`probe`), 레이어 간 `hero_occlusion`, `merge_conflicts`(같은 키를 두 워커가 수정한 충돌)만 최종 점검한다.
