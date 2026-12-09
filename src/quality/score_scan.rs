@@ -2,24 +2,21 @@ use super::score_input::Setup;
 use super::{GateAccum, Peak, angle, mark, measure_fidelity, measure_geometry_from_verts};
 use crate::mesh_bvh::{FlatBvh, MeshCollisionAsset, MeshCollisionConfig, PairAggregate};
 use crate::{R, json::*, math::*, model::*};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Metrics {
     pub(super) peaks: BTreeMap<&'static str, Peak>,
-    pub(super) known: BTreeSet<&'static str>,
 }
 
 impl Metrics {
     fn see(&mut self, key: &'static str, val: f64, f: usize) {
-        self.known.insert(key);
         self.peaks
             .entry(key)
             .or_insert_with(Peak::default)
             .see(val, f);
     }
     pub(super) fn set(&mut self, key: &'static str, peak: Peak) {
-        self.known.insert(key);
         self.peaks.insert(key, peak);
     }
 }

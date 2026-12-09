@@ -648,7 +648,6 @@ pub fn score_with_loader(
         &s.thresholds,
         s.fps,
         s.clip.duration,
-        &metrics.known,
         &metrics.peaks,
         &peak_bones,
         worst_limit,
@@ -729,15 +728,14 @@ pub fn score_with_loader(
             crate::gate::max_issues(j),
         ));
     }
-    let (fps, n) = (s.fps, s.n);
     let mut out = score_report::advisory_report(
         m,
         j,
-        s,
+        &s,
         score_report::Advisory {
             status: effective_overall,
             patches,
-            measured_metrics: metrics.known.len(),
+            measured_metrics: metrics.peaks.len(),
             results,
             detail,
             dyn_out,
@@ -749,9 +747,9 @@ pub fn score_with_loader(
     if let Some(reg) = crate::ext::current() {
         let mut events = Vec::new();
         for hook in reg.gate_hooks() {
-            for ev in hook.evaluate(m, j, fps, n)? {
-                if let Some(s) = ev.summary {
-                    events.push(s);
+            for ev in hook.evaluate(m, j, s.fps, s.n)? {
+                if let Some(summary) = ev.summary {
+                    events.push(summary);
                 }
                 if let Some(issue) = ev.issue
                     && out["status"].s().ok() == Some("pass")
@@ -1085,7 +1083,6 @@ fn rate_metrics(
     thresholds: &J,
     fps: f64,
     duration: f64,
-    known: &BTreeSet<&str>,
     peaks: &BTreeMap<&str, Peak>,
     peak_bones: &BTreeMap<&str, (f64, usize)>,
     worst_limit: (f64, usize),
@@ -1112,14 +1109,14 @@ fn rate_metrics(
         "silhouette_iou_pct",
         "silhouette_shift_px",
     ] {
-        if name.starts_with("silhouette_") && !known.contains(name)
+        if name.starts_with("silhouette_") && !peaks.contains_key(name)
             || name == "bone_dir_error_deg" && j["tracks"] == J::Null
             || name == "reproj_error_px" && j["views2d"] == J::Null
         {
             continue;
         }
         let rule = &thresholds[name];
-        let mut entry = if known.contains(name) {
+        let mut entry = if peaks.contains_key(name) {
             peaks[name].report()
         } else {
             obj([("value", J::Null)])
@@ -1127,7 +1124,7 @@ fn rate_metrics(
         let status = if name == "tell_hold_frames" && cfg["tell_frames"].u().ok() == Some(0) {
             entry["reason"] = st("the authored game timing has zero anticipation frames");
             "not_applicable"
-        } else if !known.contains(name) {
+        } else if !peaks.contains_key(name) {
             "unmeasured"
         } else if *rule == J::Null {
             "unrated"

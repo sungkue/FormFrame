@@ -623,11 +623,11 @@ pub(super) fn render_anomaly_crops(
     Ok(rendered_crops)
 }
 
-pub(super) fn wants_framing_qa(j: &J) -> bool {
+fn wants_framing_qa(j: &J) -> bool {
     j["framing_qa"] == J::Bool(true) || j["camera"] != J::Null || j["camera_keys"] != J::Null
 }
 
-pub(super) fn framing_qa(m: &Model, j: &J, fps: f64, n: usize) -> R<J> {
+fn framing_qa(m: &Model, j: &J, fps: f64, n: usize) -> R<J> {
     let mut fj = j.clone();
     if let J::Obj(map) = &mut fj {
         if !map.contains_key("start_frame") {
@@ -740,8 +740,7 @@ pub(super) struct Advisory {
     pub(super) grip_summaries: Vec<crate::grip_qa::GripConstraintSummary>,
 }
 
-pub(super) fn advisory_report(m: &Model, j: &J, s: Setup, a: Advisory) -> R<J> {
-    let (fps, n) = (s.fps, s.n);
+pub(super) fn advisory_report(m: &Model, j: &J, s: &Setup, a: Advisory) -> R<J> {
     let Advisory {
         status,
         mut patches,
@@ -763,7 +762,7 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: Setup, a: Advisory) -> R<J> {
     let mut out = obj([
         ("status", st(status)),
         ("suggested_patches", arr(patches)),
-        ("warnings", arr(s.warnings)),
+        ("warnings", arr(s.warnings.clone())),
         ("measured_metrics", num(measured_metrics)),
         ("score_measured_100", {
             let ratings: Vec<_> = results
@@ -783,7 +782,7 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: Setup, a: Advisory) -> R<J> {
             }
         }),
         ("clip", j["clip"].clone()),
-        ("frames", num(n)),
+        ("frames", num(s.n)),
         ("duration_s", J::Num(s.clip.duration)),
         ("metrics", results),
         ("detail", detail),
@@ -801,7 +800,7 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: Setup, a: Advisory) -> R<J> {
         ),
     ]);
     if wants_framing_qa(j) {
-        out["framing_qa"] = framing_qa(m, j, fps, n)?;
+        out["framing_qa"] = framing_qa(m, j, s.fps, s.n)?;
     }
     if col_enabled || !mesh_pen_aggs.is_empty() {
         out["mesh_penetrations"] = arr(mesh_pen_aggs.iter().map(|p| {
