@@ -422,7 +422,8 @@ impl Runtime {
     fn submit(&self, j: &J) -> R<J> {
         crate::validate(j)?;
         let op = j["op"].s()?;
-        if op.starts_with("job-") {
+        let exec = crate::ops::find(op).map(|d| &d.exec);
+        if matches!(exec, Some(crate::ops::Exec::JobControl)) {
             let result = self.jobs.control(j);
             if op == "job-cancel" {
                 self.slots.wake();
@@ -433,7 +434,7 @@ impl Runtime {
         }
         if j["async"] == J::Bool(true) {
             crate::validate::async_inputs(j, &Default::default())?;
-            if op == "batch" {
+            if matches!(exec, Some(crate::ops::Exec::Batch)) {
                 crate::batch::preflight(j)?;
             }
             let runtime = self.clone();
@@ -453,7 +454,10 @@ impl Runtime {
         self.execute(j)
     }
     fn execute(&self, j: &J) -> R<J> {
-        if j["op"].s()? == "batch" {
+        if matches!(
+            crate::ops::find(j["op"].s()?).map(|d| &d.exec),
+            Some(crate::ops::Exec::Batch)
+        ) {
             // Coordinators wait for leaf permits, so they need a separate limit.
             let _batch = (j["dry_run"] != J::Bool(true))
                 .then(|| self.batches.take())
@@ -513,7 +517,7 @@ impl Runtime {
             Some(self.compute.take()?)
         };
         let _work = (!fast).then(crate::parallel::enter_job);
-        if kind == "forma" {
+        if matches!(def.map(|d| &d.exec), Some(crate::ops::Exec::Forma)) {
             if !in_batch && job["async"] == J::Bool(true) && job["dry_run"] != J::Bool(true) {
                 return crate::forma::async_execute(job);
             }
@@ -532,13 +536,17 @@ impl Runtime {
                             let m = self.cache.get(Path::new(job["model"].s()?))?;
                             Some(run(job, &m)?)
                         }
-                        crate::ops::Exec::Runtime if kind == "inspect" => Some(self.execute_inspect(job)?),
-                        crate::ops::Exec::Runtime if kind == "score" => {
+                        crate::ops::Exec::Inspect => Some(self.execute_inspect(job)?),
+                        crate::ops::Exec::Score => {
                             let m = self.cache.get(Path::new(job["model"].s()?))?;
                             let load = |p: &Path| self.cache.get(p);
                             Some(crate::quality::score_with_loader(&m, job, &load)?)
                         }
-                        crate::ops::Exec::Runtime | crate::ops::Exec::Loader(_) => None,
+                        crate::ops::Exec::Loader(_)
+                        | crate::ops::Exec::Batch
+                        | crate::ops::Exec::JobControl
+                        | crate::ops::Exec::Forma
+                        | crate::ops::Exec::Undo => None,
                     }
                 }
                 _ => None,
@@ -568,13 +576,13 @@ impl Runtime {
         let mut result = match def.map(|d| &d.exec) {
             Some(crate::ops::Exec::Job(execute)) => execute(job)?,
             Some(crate::ops::Exec::Loader(execute)) => execute(job, &load)?,
-            Some(crate::ops::Exec::Runtime) if kind == "inspect" => self.execute_inspect(job)?,
-            Some(crate::ops::Exec::Runtime) if kind == "score" => {
+            Some(crate::ops::Exec::Inspect) => self.execute_inspect(job)?,
+            Some(crate::ops::Exec::Score) => {
                 let m = self.cache.get(Path::new(job["model"].s()?))?;
                 let load_fn = |p: &Path| self.cache.get(p);
                 crate::quality::score_with_loader(&m, job, &load_fn)?
             }
-            Some(crate::ops::Exec::Runtime) if kind == "undo" => {
+            Some(crate::ops::Exec::Undo) => {
                 let m = self.cache.get(Path::new(job["model"].s()?))?;
                 let (res, invalidated) = crate::tx::execute_undo(job, m, &self.tx)?;
                 if let Some(p) = invalidated {
@@ -582,10 +590,14 @@ impl Runtime {
                 }
                 res
             }
-            Some(crate::ops::Exec::Model(_) | crate::ops::Exec::Runtime) | None => {
+            Some(crate::ops::Exec::Forma | crate::ops::Exec::Batch | crate::ops::Exec::JobControl) => {
+                return fail(&format!("{kind} cannot run as a leaf job"));
+            }
+            Some(crate::ops::Exec::Model(_)) | None => {
                 let src_path = Path::new(job["model"].s()?);
                 let m = self.cache.get(src_path)?;
-                let is_motion_mut = def.is_some_and(|d| d.edits_motion)
+                let motion = def.map_or(crate::ops::MotionEdit::None, |d| d.motion);
+                let is_motion_mut = motion != crate::ops::MotionEdit::None
                     && !crate::ops::is_analysis(kind, &job["mode"]);
                 let snap = if is_motion_mut && let Ok(out_s) = job["output"].s() {
                     let out_p = Path::new(out_s);
@@ -607,7 +619,7 @@ impl Runtime {
                 }
                 if is_motion_mut && let Ok(out_s) = job["output"].s() {
                     let saved = self.cache.get(Path::new(out_s))?;
-                    let before_clip = if matches!(kind, "clip-edit" | "align" | "root-motion") {
+                    let before_clip = if motion == crate::ops::MotionEdit::FromSourceClip {
                         job["source_clip"].s().ok()
                     } else {
                         None

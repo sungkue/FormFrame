@@ -1,4 +1,4 @@
-use crate::{R, fail, json::*};
+use crate::{R, fail, json::*, ops::HookFields};
 use std::{collections::BTreeSet, path::Path};
 fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     if let Ok(key) = s["$ref"].s() {
@@ -280,34 +280,8 @@ pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
     if j["fps"].f().is_ok() {
         crate::tracks::rate(&j["fps"], 30.)?;
     }
-    let op = j["op"].s()?;
-    if op == "shot"
-        && ["size", "width", "height"]
-            .iter()
-            .all(|k| j[*k].s().is_err())
-    {
-        let (w, h) = crate::shot::dimensions(j)?;
-        if j["frame"] == J::Null {
-            let start = j["start_frame"].u().unwrap_or(0);
-            if j["end_frame"]
-                .u()
-                .is_ok_and(|end| end < start || end - start > 36000)
-            {
-                return fail("invalid shot frame range");
-            }
-            if !crate::shot::tracks_only(j)
-                && j["format"].s().ok() != Some("png_seq")
-                && (w % 2 != 0 || h % 2 != 0)
-            {
-                return fail("MP4 needs even dimensions");
-            }
-        }
-    }
-    if matches!(op, "sheet" | "compare" | "trails" | "start") && j["size"].s().is_err() {
-        render_size(j)?;
-    }
-    if op == "forma" && !Path::new(j["cwd"].s()?).is_dir() {
-        return fail("Forma cwd must be an existing directory");
+    if let Some(check) = crate::ops::find(j["op"].s()?).and_then(|d| d.async_check) {
+        check(j)?;
     }
     Ok(())
 }
@@ -342,9 +316,15 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         cs
     } else {
         let base = &schema["$defs"][&format!("op_{op}")[..]];
+        let (merge, scene, render) = match crate::ops::find(op).map(|d| d.hook_fields) {
+            None | Some(HookFields::None) => (false, false, false),
+            Some(HookFields::Physics) => (true, false, false),
+            Some(HookFields::PhysicsScene) => (true, true, false),
+            Some(HookFields::All) => (true, true, true),
+        };
         if let Some(r) = reg.as_ref()
             && *base != J::Null
-            && matches!(op, "shot" | "score" | "framing-qa")
+            && merge
             && (!r.physics_hooks().is_empty()
                 || !r.render_hooks().is_empty()
                 || !r.scene_hooks().is_empty())
@@ -357,14 +337,14 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                     }
                 }
                 // scene fields: synthesized by `shot`, read by gate hooks in `score`
-                if op != "framing-qa" {
+                if scene {
                     for s in r.scene_hooks() {
                         props
                             .entry(s.shot_field().to_owned())
                             .or_insert_with(|| obj([]));
                     }
                 }
-                if op == "shot" {
+                if render {
                     for p in r.render_hooks() {
                         props
                             .entry(p.shot_field().to_owned())
@@ -407,148 +387,8 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         }
     }
     fields(j, spec, &schema["$defs"], op, allow_refs || op == "batch")?;
-    if matches!(op, "silhouette-fit" | "calibrate-camera") && j["pyramid"].items().is_ok() {
-        crate::silhouette::pyramid(j)?;
-    }
-    if op == "shot"
-        && let Some(r) = reg.as_ref()
-    {
-        for s in r.scene_hooks() {
-            if j[s.shot_field()] != J::Null {
-                s.validate(j)?;
-            }
-        }
-    }
-    if op == "shot" {
-        if crate::batch::dependencies(&j["hitstops"]).is_empty() {
-            crate::vfx::Clock::new(&j["hitstops"])?;
-        }
-        for tr in j["vfx_trails"].list()? {
-            if tr["bone"] == J::Null && (tr["from_bone"] == J::Null || tr["to_bone"] == J::Null) {
-                return fail("trail needs bone or both from_bone and to_bone");
-            }
-        }
-        for e in j["vfx_particles"].list()? {
-            if e["pos"] != J::Null && e["attach"] != J::Null {
-                return fail("particle cannot specify both pos and attach");
-            }
-            if e["pos"] == J::Null && e["attach"] == J::Null && e["trigger"] == J::Null {
-                return fail("particle needs pos, attach, or trigger");
-            }
-            if e["kind"].s().ok() == Some("mesh") && e["model"] == J::Null {
-                return fail("mesh particle requires model");
-            }
-            for sub in e["sub_emitters"].list()? {
-                let child = &sub["emitter"];
-                if ["pos", "attach", "trigger", "t0", "t1", "sub_emitters", "collide_aabb"]
-                    .iter()
-                    .any(|&k| child[k] != J::Null)
-                {
-                    return fail(
-                        "sub_emitter emitter spawns at the event: pos, attach, trigger, t0, t1, collide_aabb and nested sub_emitters are not allowed",
-                    );
-                }
-                if ["texture", "model", "erosion_map", "back_texture", "custom_shader"]
-                    .iter()
-                    .any(|&k| child[k] != J::Null)
-                    || child["kind"].s().ok() == Some("mesh")
-                {
-                    return fail(
-                        "sub_emitter emitter cannot use texture, model, mesh, erosion_map, back_texture or custom_shader",
-                    );
-                }
-                if sub["count"].opt_u(child["count"].opt_u(24)?)? > 256 {
-                    return fail("sub_emitter count must be at most 256");
-                }
-            }
-            let aabb = &e["collide_aabb"];
-            if aabb != &J::Null {
-                let (lo, hi) = (aabb["min"].numbers::<3>()?, aabb["max"].numbers::<3>()?);
-                if lo.iter().zip(&hi).any(|(l, h)| l > h) {
-                    return fail("collide_aabb min must not exceed max");
-                }
-            }
-        }
-        for item in j["vfx_trails"]
-            .list()?
-            .iter()
-            .chain(j["ribbon_trails"].list()?)
-            .chain(j["vfx_particles"].list()?)
-            .chain(j["ghost_trail"].list()?)
-            .chain(j["impact_frames"].list()?)
-        {
-            if item["trigger"] != J::Null && crate::batch::dependencies(&item["trigger"]).is_empty()
-            {
-                let trig = &item["trigger"];
-                match trig["kind"].s()? {
-                    "on_contact" | "on_hitstop" => {}
-                    "bone_speed_above" => {
-                        let th = trig["threshold"].f()?;
-                        if !th.is_finite() || th <= 0.0 {
-                            return fail("bone_speed_above threshold must be positive");
-                        }
-                    }
-                    other => return fail(&format!("unknown VFX trigger kind '{other}'")),
-                }
-            }
-        }
-        if ["point_lights", "spot_lights", "light_keys"]
-            .iter()
-            .any(|&k| j[k] != J::Null)
-            && ["point_lights", "spot_lights", "light_keys"]
-                .iter()
-                .all(|&k| crate::batch::dependencies(&j[k]).is_empty())
-        {
-            crate::render_types::LocalLights::parse(j)?;
-        }
-        if j["material_overrides"] != J::Null
-            && crate::batch::dependencies(&j["material_overrides"]).is_empty()
-        {
-            crate::material::Materials::validate_overrides(j)?;
-        }
-        if j["vfx_fluid_2d"] != J::Null && crate::batch::dependencies(&j["vfx_fluid_2d"]).is_empty()
-        {
-            crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))?;
-        }
-        if [
-            "material_keys",
-            "proximity_triggers",
-            "actors",
-            "ik_targets",
-            "look_at",
-        ]
-        .iter()
-        .all(|&k| crate::batch::dependencies(&j[k]).is_empty())
-        {
-            crate::shot_world::validate(j)?;
-        }
-        if crate::shot::tracks_only(j) {
-            if j["camera_out"] == J::Null
-                && j["light_track_out"] == J::Null
-                && j["framing_qa"] != J::Bool(true)
-            {
-                return fail("empty passes require a track output or framing_qa: true");
-            }
-        } else if j["output"] == J::Null {
-            return fail("shot requires output");
-        }
-    }
-    // a set scene field may synthesize the actors (checked again by shot::execute after synthesis)
-    let scene_synthesizes = op == "shot"
-        && reg
-            .as_ref()
-            .is_some_and(|r| r.scene_hooks().iter().any(|s| j[s.shot_field()] != J::Null));
-    if (op == "shot" || op == "framing-qa")
-        && j["model"] == J::Null
-        && j["actors"].list()?.is_empty()
-        && !scene_synthesizes
-    {
-        return fail("shot/framing-qa needs a model or actors");
-    }
-    if op == "clip-edit" && crate::batch::dependencies(&j["ik_targets"]).is_empty() {
-        for g in j["ik_targets"].list()? {
-            crate::shot_world::validate_ik(g, false)?;
-        }
+    if let Some(check) = crate::ops::find(op).and_then(|d| d.check) {
+        check(j)?;
     }
     if let Ok(limit) = j["texture_max"].u() {
         texture_limit(limit)?;
@@ -580,6 +420,189 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             msg.push_str(&format!("; run: formframe tool describe --op {op}"));
             return fail(&msg);
         }
+    }
+    Ok(())
+}
+pub(crate) fn shot_rules(j: &J) -> R<()> {
+    let reg = crate::ext::current();
+    if let Some(r) = reg.as_ref() {
+        for s in r.scene_hooks() {
+            if j[s.shot_field()] != J::Null {
+                s.validate(j)?;
+            }
+        }
+    }
+    if crate::batch::dependencies(&j["hitstops"]).is_empty() {
+        crate::vfx::Clock::new(&j["hitstops"])?;
+    }
+    for tr in j["vfx_trails"].list()? {
+        if tr["bone"] == J::Null && (tr["from_bone"] == J::Null || tr["to_bone"] == J::Null) {
+            return fail("trail needs bone or both from_bone and to_bone");
+        }
+    }
+    for e in j["vfx_particles"].list()? {
+        if e["pos"] != J::Null && e["attach"] != J::Null {
+            return fail("particle cannot specify both pos and attach");
+        }
+        if e["pos"] == J::Null && e["attach"] == J::Null && e["trigger"] == J::Null {
+            return fail("particle needs pos, attach, or trigger");
+        }
+        if e["kind"].s().ok() == Some("mesh") && e["model"] == J::Null {
+            return fail("mesh particle requires model");
+        }
+        for sub in e["sub_emitters"].list()? {
+            let child = &sub["emitter"];
+            if ["pos", "attach", "trigger", "t0", "t1", "sub_emitters", "collide_aabb"]
+                .iter()
+                .any(|&k| child[k] != J::Null)
+            {
+                return fail(
+                    "sub_emitter emitter spawns at the event: pos, attach, trigger, t0, t1, collide_aabb and nested sub_emitters are not allowed",
+                );
+            }
+            if ["texture", "model", "erosion_map", "back_texture", "custom_shader"]
+                .iter()
+                .any(|&k| child[k] != J::Null)
+                || child["kind"].s().ok() == Some("mesh")
+            {
+                return fail(
+                    "sub_emitter emitter cannot use texture, model, mesh, erosion_map, back_texture or custom_shader",
+                );
+            }
+            if sub["count"].opt_u(child["count"].opt_u(24)?)? > 256 {
+                return fail("sub_emitter count must be at most 256");
+            }
+        }
+        let aabb = &e["collide_aabb"];
+        if aabb != &J::Null {
+            let (lo, hi) = (aabb["min"].numbers::<3>()?, aabb["max"].numbers::<3>()?);
+            if lo.iter().zip(&hi).any(|(l, h)| l > h) {
+                return fail("collide_aabb min must not exceed max");
+            }
+        }
+    }
+    for item in j["vfx_trails"]
+        .list()?
+        .iter()
+        .chain(j["ribbon_trails"].list()?)
+        .chain(j["vfx_particles"].list()?)
+        .chain(j["ghost_trail"].list()?)
+        .chain(j["impact_frames"].list()?)
+    {
+        if item["trigger"] != J::Null && crate::batch::dependencies(&item["trigger"]).is_empty()
+        {
+            let trig = &item["trigger"];
+            match trig["kind"].s()? {
+                "on_contact" | "on_hitstop" => {}
+                "bone_speed_above" => {
+                    let th = trig["threshold"].f()?;
+                    if !th.is_finite() || th <= 0.0 {
+                        return fail("bone_speed_above threshold must be positive");
+                    }
+                }
+                other => return fail(&format!("unknown VFX trigger kind '{other}'")),
+            }
+        }
+    }
+    if ["point_lights", "spot_lights", "light_keys"]
+        .iter()
+        .any(|&k| j[k] != J::Null)
+        && ["point_lights", "spot_lights", "light_keys"]
+            .iter()
+            .all(|&k| crate::batch::dependencies(&j[k]).is_empty())
+    {
+        crate::render_types::LocalLights::parse(j)?;
+    }
+    if j["material_overrides"] != J::Null
+        && crate::batch::dependencies(&j["material_overrides"]).is_empty()
+    {
+        crate::material::Materials::validate_overrides(j)?;
+    }
+    if j["vfx_fluid_2d"] != J::Null && crate::batch::dependencies(&j["vfx_fluid_2d"]).is_empty()
+    {
+        crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))?;
+    }
+    if [
+        "material_keys",
+        "proximity_triggers",
+        "actors",
+        "ik_targets",
+        "look_at",
+    ]
+    .iter()
+    .all(|&k| crate::batch::dependencies(&j[k]).is_empty())
+    {
+        crate::shot_world::validate(j)?;
+    }
+    if crate::shot::tracks_only(j) {
+        if j["camera_out"] == J::Null
+            && j["light_track_out"] == J::Null
+            && j["framing_qa"] != J::Bool(true)
+        {
+            return fail("empty passes require a track output or framing_qa: true");
+        }
+    } else if j["output"] == J::Null {
+        return fail("shot requires output");
+    }
+    // a set scene field may synthesize the actors (checked again by shot::execute after synthesis)
+    let scene_synthesizes = reg
+        .as_ref()
+        .is_some_and(|r| r.scene_hooks().iter().any(|s| j[s.shot_field()] != J::Null));
+    model_or_actors(j, scene_synthesizes)
+}
+pub(crate) fn model_or_actors(j: &J, scene_synthesizes: bool) -> R<()> {
+    if j["model"] == J::Null && j["actors"].list()?.is_empty() && !scene_synthesizes {
+        return fail("shot/framing-qa needs a model or actors");
+    }
+    Ok(())
+}
+pub(crate) fn pyramid_rules(j: &J) -> R<()> {
+    if j["pyramid"].items().is_ok() {
+        crate::silhouette::pyramid(j)?;
+    }
+    Ok(())
+}
+pub(crate) fn ik_rules(j: &J) -> R<()> {
+    if crate::batch::dependencies(&j["ik_targets"]).is_empty() {
+        for g in j["ik_targets"].list()? {
+            crate::shot_world::validate_ik(g, false)?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn shot_async_rules(j: &J) -> R<()> {
+    if ["size", "width", "height"]
+        .iter()
+        .all(|k| j[*k].s().is_err())
+    {
+        let (w, h) = crate::shot::dimensions(j)?;
+        if j["frame"] == J::Null {
+            let start = j["start_frame"].u().unwrap_or(0);
+            if j["end_frame"]
+                .u()
+                .is_ok_and(|end| end < start || end - start > 36000)
+            {
+                return fail("invalid shot frame range");
+            }
+            if !crate::shot::tracks_only(j)
+                && j["format"].s().ok() != Some("png_seq")
+                && (w % 2 != 0 || h % 2 != 0)
+            {
+                return fail("MP4 needs even dimensions");
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn size_async_rules(j: &J) -> R<()> {
+    if j["size"].s().is_err() {
+        render_size(j)?;
+    }
+    Ok(())
+}
+pub(crate) fn forma_async_rules(j: &J) -> R<()> {
+    if !Path::new(j["cwd"].s()?).is_dir() {
+        return fail("Forma cwd must be an existing directory");
     }
     Ok(())
 }

@@ -642,24 +642,9 @@ fn step_run(
         a.remove("async");
         a.remove("only_if_pass");
     }
-    if matches!(
-        op.as_str(),
-        "score" | "clip-edit" | "retarget" | "silhouette-fit"
-    ) {
-        for k in ["config", "thresholds"] {
-            if step[k] == J::Null && action[k] != J::Null {
-                step[k] = action[k].clone()
-            }
-        }
-    }
-    if matches!(
-        op.as_str(),
-        "score" | "diff" | "mesh-qa" | "framing-qa" | "rig" | "trails" | "shape-diff"
-    ) {
-        for k in ["output_mode", "max_issues"] {
-            if step[k] == J::Null && action[k] != J::Null {
-                step[k] = action[k].clone();
-            }
+    for &k in crate::ops::find(&op).map_or(&[][..], |d| d.batch_defaults) {
+        if step[k] == J::Null && action[k] != J::Null {
+            step[k] = action[k].clone();
         }
     }
     if op == "batch" {
