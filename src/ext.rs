@@ -5,7 +5,9 @@
 //! the CLI with [`crate::run_cli_with_extensions`].
 
 use crate::{
-    R, fail,
+    R,
+    contract_types::TunableDomain,
+    fail,
     gate::GateIssue,
     gpu::gl::{GLuint, Gl},
     json::J,
@@ -193,7 +195,19 @@ pub trait RenderPassHook: Send + Sync {
         Ok(())
     }
     fn prepare_shot(&self, job: &J) -> R<Option<Box<dyn PreparedRenderShot>>>;
+    /// GLSL this pass compiles, if any; it is shader-checked and reflected before the GPU starts.
+    fn glsl_source(&self) -> Option<&str> {
+        None
+    }
+    /// Declared tuning surface; the default declares nothing, so params are inferred from the GLSL / job.
+    fn tunable(&self) -> &dyn TunableDomain {
+        &InferredDomain
+    }
 }
+
+/// Zero-declaration domain: every hook binds to it until it declares its own params / masks.
+pub struct InferredDomain;
+impl TunableDomain for InferredDomain {}
 
 #[derive(Clone, Debug)]
 pub struct GateScoreEvent {
