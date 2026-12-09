@@ -1,5 +1,8 @@
+mod common;
+use common::json::result_slice;
+use common::{bin, esc_path, run_cli, run_json, TempDir, json::{parse_json as parse_root, Val}, png::decode_png_rgb24, glb::{build_glb, push_pad4, push_f32 as push_f32_slice, push_u16 as push_u16_slice, mat4_trans as mat4_translation}};
+
 use std::{
-    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -7,226 +10,19 @@ use std::{
     time::Instant,
 };
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_formframe")
+trait ValExtras {
+    fn as_u64(&self) -> u64;
+    fn as_arr_or_empty(&self) -> &[Val];
+    fn str_or_empty(&self) -> &str;
 }
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "formframe_p1_{name}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run_json(job: &str) -> String {
-    let mut child = Command::new(bin())
-        .args(["submit", "--standalone", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(job.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(
-        out.status.success(),
-        "formframe failed:\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    stdout
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_u64(&self) -> u64 {
-        self.as_f64().round() as u64
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected str, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected arr, got {self:?}"),
-        }
-    }
-    fn as_arr_or_empty(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => &[],
-        }
-    }
-    fn str_or_empty(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => "",
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                self.ws();
-                if self.b[self.i] == b'}' {
-                    self.i += 1;
-                    return Val::Obj(m);
-                }
-                loop {
-                    self.ws();
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    } else {
-                        assert_eq!(self.b[self.i], b'}');
-                        self.i += 1;
-                        break;
-                    }
-                }
-                Val::Obj(m)
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                self.ws();
-                if self.b[self.i] == b']' {
-                    self.i += 1;
-                    return Val::Arr(a);
-                }
-                loop {
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    } else {
-                        assert_eq!(self.b[self.i], b']');
-                        self.i += 1;
-                        break;
-                    }
-                }
-                Val::Arr(a)
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                Val::Num(std::str::from_utf8(&self.b[start..self.i]).unwrap().parse().unwrap())
-            }
-        }
-    }
+impl ValExtras for Val {
+    fn as_u64(&self) -> u64 { self.as_f64().round() as u64 }
+    fn as_arr_or_empty(&self) -> &[Val] { match self { Val::Arr(a) => a, _ => &[] } }
+    fn str_or_empty(&self) -> &str { match self { Val::Str(s) => s, _ => "" } }
 }
 
 fn parse_json(s: &str) -> Val {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
-    };
-    let root = p.val();
+    let root = parse_root(s);
     let res = root.get("result");
     if *res != Val::Null {
         res.clone()
@@ -235,49 +31,6 @@ fn parse_json(s: &str) -> Val {
     }
 }
 
-fn result_slice(s: &str) -> &str {
-    if let Some(idx) = s.find(r#""result":"#) {
-        let rest = &s[idx + 9..];
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut esc = false;
-        for (i, ch) in rest.char_indices() {
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_str = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_str = true,
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &rest[..=i];
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    s
-}
-
-fn decode_png_rgb24(path: &Path) -> Vec<u8> {
-    let out = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "ffmpeg decode failed for {path:?}");
-    out.stdout
-}
 
 fn encode_solid_jpeg_16x16(rgb: [u8; 3]) -> Vec<u8> {
     // Valid baseline SOF0 16x16 JFIF using DQT[0]=8 and single DC/AC tables.
@@ -425,54 +178,6 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn build_glb(doc_json: &str, bin_raw: &[u8]) -> Vec<u8> {
-    let mut json_bytes = doc_json.as_bytes().to_vec();
-    while json_bytes.len() % 4 != 0 {
-        json_bytes.push(b' ');
-    }
-    let mut bin_bytes = bin_raw.to_vec();
-    while bin_bytes.len() % 4 != 0 {
-        bin_bytes.push(0);
-    }
-    let total_len = 12 + 8 + json_bytes.len() + if bin_bytes.is_empty() { 0 } else { 8 + bin_bytes.len() };
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&0x46546C67u32.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total_len as u32).to_le_bytes());
-    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    out.extend_from_slice(&json_bytes);
-    if !bin_bytes.is_empty() {
-        out.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0x004E4942u32.to_le_bytes());
-        out.extend_from_slice(&bin_bytes);
-    }
-    out
-}
-
-fn push_pad4(buf: &mut Vec<u8>) -> usize {
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
-    buf.len()
-}
-
-fn push_f32_slice(buf: &mut Vec<u8>, vals: &[f32]) -> (usize, usize) {
-    let off = push_pad4(buf);
-    for &v in vals {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    (off, vals.len() * 4)
-}
-
-fn push_u16_slice(buf: &mut Vec<u8>, vals: &[u16]) -> (usize, usize) {
-    let off = push_pad4(buf);
-    for &v in vals {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    (off, vals.len() * 2)
-}
-
 fn push_u8_slice(buf: &mut Vec<u8>, vals: &[u8]) -> (usize, usize) {
     let off = push_pad4(buf);
     buf.extend_from_slice(vals);
@@ -523,13 +228,6 @@ fn append_box_mesh(
     )
 }
 
-fn mat4_translation(t: [f32; 3]) -> [f32; 16] {
-    [
-        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., t[0], t[1], t[2], 1.,
-    ]
-}
-
-#[derive(Clone, Copy)]
 enum TextureSourceMode {
     GlbBufferView,
     DataUri,
@@ -624,10 +322,6 @@ fn write_textured_box_asset(dir: &Path, name: &str, mode: TextureSourceMode, rgb
         fs::write(&p, doc).unwrap();
         p
     }
-}
-
-fn esc_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\")
 }
 
 #[test]
@@ -1355,15 +1049,7 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
 }
 
 fn run_raw(job: &str) -> (bool, String) {
-    let mut child = Command::new(bin())
-        .args(["submit", "--standalone", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(job.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), None);
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

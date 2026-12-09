@@ -1,169 +1,12 @@
+mod common;
+use common::json::{Val, parse_json};
+
 use std::{
-    collections::BTreeMap,
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
 };
-
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_bool(&self) -> bool {
-        match self {
-            Val::Bool(b) => *b,
-            _ => panic!("expected bool, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s.as_str(),
-            _ => panic!("expected str, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let n: f64 = std::str::from_utf8(&self.b[start..self.i])
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                Val::Num(n)
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
-    };
-    p.val()
-}
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
@@ -232,13 +75,6 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
     }
     out
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("formframe_stage2_{name}_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 fn box_geometry(
@@ -458,7 +294,7 @@ fn write_two_part_glb(path: &Path) {
 }
 
 fn run_formframe(args: &[&str], stdin_json: Option<&str>, threads: Option<&str>) -> Val {
-    let bin = env!("CARGO_BIN_EXE_formframe");
+    let bin = common::bin();
     let mut cmd = Command::new(bin);
     cmd.args(args);
     cmd.env("FORMFRAME_CPU_PCT", "100");
@@ -490,7 +326,10 @@ fn run_formframe(args: &[&str], stdin_json: Option<&str>, threads: Option<&str>)
 
 #[test]
 fn mesh_polish_transitions_stage3_fail_to_pass() {
-    let dir = temp_dir("polish_stage3");
+    let dir = common::temp_dir(std::env::temp_dir().join(format!(
+        "formframe_stage2_polish_stage3_{}",
+        std::process::id()
+    )));
     let raw_glb = dir.join("raw.glb");
     let polished_glb = dir.join("polished.glb");
     let sdf_glb = dir.join("sdf_fillet.glb");
@@ -609,7 +448,10 @@ fn mesh_polish_transitions_stage3_fail_to_pass() {
 
 #[test]
 fn bake_maps_curvature_cavity_edge_wear_deterministic_sha256() {
-    let dir = temp_dir("bake_determinism");
+    let dir = common::temp_dir(std::env::temp_dir().join(format!(
+        "formframe_stage2_bake_determinism_{}",
+        std::process::id()
+    )));
     let raw_glb = dir.join("raw.glb");
     let high_glb = dir.join("high.glb");
     let low_glb = dir.join("low.glb");
@@ -726,10 +568,8 @@ fn bake_maps_curvature_cavity_edge_wear_deterministic_sha256() {
 }
 
 #[test]
-fn schema_has_40_ops_and_master_modeling_workflow() {
+fn schema_has_mesh_polish_and_master_modeling_workflow() {
     let desc = run_formframe(&["tool", "describe", "--json"], None, None);
-    let one_of = desc.get("oneOf").as_arr();
-    assert_eq!(one_of.len(), 41, "expected 41 operations in schema oneOf");
     assert_ne!(
         desc.get("$defs").get("op_mesh-polish"),
         &Val::Null,

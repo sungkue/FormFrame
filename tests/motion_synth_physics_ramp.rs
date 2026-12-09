@@ -1,212 +1,18 @@
+mod common;
+use common::json::{Val, parse_json};
+
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected string, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let s = std::str::from_utf8(&self.b[start..self.i]).unwrap();
-                Val::Num(s.parse().unwrap())
-            }
-        }
-    }
-}
-
-fn parse_json(text: &str) -> Val {
-    let mut p = Parser {
-        b: text.as_bytes(),
-        i: 0,
-    };
-    p.val()
-}
-
-fn binary_path() -> PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    #[cfg(windows)]
-    {
-        let cand = p.join("formframe.exe");
-        if cand.exists() {
-            return cand;
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let cand = p.join("formframe");
-        if cand.exists() {
-            return cand;
-        }
-    }
-    PathBuf::from(env!("CARGO_BIN_EXE_formframe"))
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test_motion_synth_physics")
-        .join(name);
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
-
 fn run_cli(cwd: &Path, threads: Option<usize>, json: &str) -> (i32, Val) {
-    let mut cmd = Command::new(binary_path());
-    cmd.current_dir(cwd)
-        .args(["submit", "--standalone", "--json", "-"]);
-    if let Some(t) = threads {
-        cmd.args(["--threads", &t.to_string()]);
+    let thread_count = threads.map(|t| t.to_string());
+    let mut args = vec!["submit", "--standalone", "--json", "-"];
+    if let Some(ref t) = thread_count {
+        args.extend(["--threads", t.as_str()]);
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = common::run_cli(&args, Some(json), Some(cwd));
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     let code = out.status.code().unwrap_or(1);
@@ -494,7 +300,12 @@ fn build_caped_character_gltf(dir: &Path, name: &str) {
 
 #[test]
 fn videoless_keyposes_and_additive_micro_motion() {
-    let dir = temp_dir("videoless_keypose_micro");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_motion_synth_physics")
+            .join("videoless_keypose_micro"),
+    );
     build_static_humanoid_gltf(&dir, "static_hero");
 
     run_cli(
@@ -637,7 +448,12 @@ fn videoless_keyposes_and_additive_micro_motion() {
 
 #[test]
 fn physics_baking_matches_runtime_shot_export_parity() {
-    let dir = temp_dir("physics_bake_parity");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_motion_synth_physics")
+            .join("physics_bake_parity"),
+    );
     build_caped_character_gltf(&dir, "caped");
 
     // Create base driving sway motion
@@ -758,7 +574,12 @@ fn physics_baking_matches_runtime_shot_export_parity() {
 
 #[test]
 fn speed_ramp_synchronizes_all_subsystems_and_is_deterministic() {
-    let dir = temp_dir("speed_ramp_det");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_motion_synth_physics")
+            .join("speed_ramp_det"),
+    );
     build_caped_character_gltf(&dir, "caped");
     run_cli(
         &dir,

@@ -1,69 +1,9 @@
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-};
+mod common;
+use common::png::write_png_rgba;
+use common::run_json_res;
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_formframe")
-}
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "formframe_{name}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn jstr(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\")
-}
-
-fn run_json_res(job: &str) -> (bool, String, String) {
-    let mut child = Command::new(bin())
-        .args(["submit", "--standalone", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(job.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
-
-fn run_json(job: &str) -> String {
-    let (ok, stdout, stderr) = run_json_res(job);
-    assert!(ok, "formframe failed:\nstdout: {stdout}\nstderr: {stderr}");
-    stdout
-}
+use common::{TempDir, esc_path as jstr, mae_rgb, png::decode_png_rgb24, run_json};
+use std::{fs, path::Path};
 
 fn has_gpu(dir: &Path) -> bool {
     let model = dir.join("probe.glb");
@@ -77,89 +17,6 @@ fn has_gpu(dir: &Path) -> bool {
         jstr(&out)
     ));
     res.contains(r#""renderer":"gpu""#)
-}
-
-fn decode_png_rgb24(path: &Path) -> Vec<u8> {
-    let out = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "ffmpeg decode failed for {:?}", path);
-    out.stdout
-}
-
-fn mae_rgb(a: &[u8], b: &[u8]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| (x as f64 - y as f64).abs())
-        .sum::<f64>()
-        / a.len() as f64
-}
-
-fn write_png_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) {
-    assert_eq!(rgba.len(), (w * h * 4) as usize);
-    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0); // Filter None
-        let row = y * w as usize * 4;
-        raw.extend_from_slice(&rgba[row..row + w as usize * 4]);
-    }
-    // Uncompressed zlib stream (stored deflate block)
-    let mut zlib = Vec::with_capacity(raw.len() + 16);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut pos = 0;
-    while pos < raw.len() {
-        let len = (raw.len() - pos).min(65535);
-        let final_blk = u8::from(pos + len == raw.len());
-        zlib.push(final_blk);
-        zlib.extend_from_slice(&(len as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..pos + len]);
-        pos += len;
-    }
-    let (mut s1, mut s2) = (1u32, 0u32);
-    for &b in &raw {
-        s1 = (s1 + u32::from(b)) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
-
-    fn crc32(data: &[u8]) -> u32 {
-        let mut c = 0xffff_ffffu32;
-        for &b in data {
-            c ^= u32::from(b);
-            for _ in 0..8 {
-                c = if c & 1 != 0 {
-                    (c >> 1) ^ 0xedb8_8320
-                } else {
-                    c >> 1
-                };
-            }
-        }
-        !c
-    }
-    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend_from_slice(tag);
-        out.extend_from_slice(data);
-        let crc = crc32(&out[start..]);
-        out.extend_from_slice(&crc.to_be_bytes());
-    }
-
-    let mut png = Vec::new();
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    push_chunk(&mut png, b"IHDR", &ihdr);
-    push_chunk(&mut png, b"IDAT", &zlib);
-    push_chunk(&mut png, b"IEND", &[]);
-    fs::write(path, png).unwrap();
 }
 
 /// Write a standalone quad GLB on the XY plane centered at (0, cy, z), spanning [-half, +half],
@@ -286,23 +143,7 @@ fn write_quad_glb_ex(
         bvs.join(","),
         accs.join(","),
     );
-    let mut jb = json.into_bytes();
-    while jb.len() % 4 != 0 {
-        jb.push(b' ');
-    }
-
-    let total_len = 12 + 8 + jb.len() + 8 + bin.len();
-    let mut glb = Vec::with_capacity(total_len);
-    glb.extend_from_slice(b"glTF");
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
-    glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
-    glb.extend_from_slice(b"JSON");
-    glb.extend_from_slice(&jb);
-    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    glb.extend_from_slice(b"BIN\0");
-    glb.extend_from_slice(&bin);
-    fs::write(path, glb).unwrap();
+    fs::write(path, common::glb::build_glb(&json, &bin)).unwrap();
 }
 
 fn write_quad_glb(

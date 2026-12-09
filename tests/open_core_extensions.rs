@@ -1,3 +1,5 @@
+mod common;
+
 use formframe::{
     R, arr,
     ext::{
@@ -14,31 +16,15 @@ use formframe::{
 };
 use std::{
     any::Any,
-    io::Write,
     path::Path,
-    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_formframe")
-}
-
 fn run_cli_raw(args: &[&str], stdin_json: Option<&str>) -> (bool, String, String) {
-    let mut cmd = Command::new(bin());
-    cmd.args(args);
-    if stdin_json.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    if let Some(body) = stdin_json {
-        child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
-    }
-    let out = child.wait_with_output().unwrap();
+    let out = common::run_cli(args, stdin_json, None);
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -59,23 +45,7 @@ fn make_temp_dir(tag: &str) -> std::path::PathBuf {
 
 fn write_minimal_rig_glb(path: &Path) {
     let mut bin_buf = Vec::new();
-    let push_f32 = |buf: &mut Vec<u8>, data: &[f32]| -> (usize, usize) {
-        let off = buf.len();
-        for v in data {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        (off, buf.len() - off)
-    };
-    let push_u16 = |buf: &mut Vec<u8>, data: &[u16]| -> (usize, usize) {
-        let off = buf.len();
-        for v in data {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        while buf.len() % 4 != 0 {
-            buf.push(0);
-        }
-        (off, buf.len() - off)
-    };
+    use common::glb::{push_f32, push_u16};
     let verts = [
         -0.1f32, 0.0, -0.1, 0.1, 0.0, -0.1, 0.1, 1.0, -0.1, -0.1, 1.0, -0.1,
     ];
@@ -127,25 +97,7 @@ fn write_minimal_rig_glb(path: &Path) {
         bin_buf.len(),
         bv_json.join(",")
     );
-    let mut jb = doc.into_bytes();
-    while jb.len() % 4 != 0 {
-        jb.push(b' ');
-    }
-    while bin_buf.len() % 4 != 0 {
-        bin_buf.push(0);
-    }
-    let total = 12 + 8 + jb.len() + 8 + bin_buf.len();
-    let mut glb = Vec::with_capacity(total);
-    glb.extend_from_slice(&0x46546C67u32.to_le_bytes());
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&(total as u32).to_le_bytes());
-    glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    glb.extend_from_slice(&jb);
-    glb.extend_from_slice(&(bin_buf.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    glb.extend_from_slice(&bin_buf);
-    std::fs::write(path, glb).unwrap();
+    std::fs::write(path, common::glb::build_glb(&doc, &bin_buf)).unwrap();
 }
 
 #[test]

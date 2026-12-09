@@ -1,4 +1,19 @@
 #![allow(dead_code)]
+mod common;
+use common::fixtures::cup_reach;
+use common::fixtures::fx_cup;
+use common::fixtures::fx_cup_at;
+use common::fixtures::grip_status;
+use common::fixtures::v3;
+use common::fixtures::{Fx, PropDef};
+use common::json::parse_result;
+use common::{
+    TempDir, bin, dist, esc_path,
+    glb::{Gltf, build_glb, mat4_trans, qx, qz},
+    json::{Val, parse_json},
+    run_cli, run_json,
+};
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -7,350 +22,6 @@ use std::{
     process::{Command, Stdio},
     time::Instant,
 };
-
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_formframe")
-}
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "formframe_p3_{name}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run_json(job: &str) -> String {
-    let mut child = Command::new(bin())
-        .args(["submit", "--standalone", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(job.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(
-        out.status.success(),
-        "formframe failed:\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    stdout
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected str, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected arr, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                self.ws();
-                if self.b[self.i] == b'}' {
-                    self.i += 1;
-                    return Val::Obj(m);
-                }
-                loop {
-                    self.ws();
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    } else {
-                        assert_eq!(self.b[self.i], b'}');
-                        self.i += 1;
-                        break;
-                    }
-                }
-                Val::Obj(m)
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                self.ws();
-                if self.b[self.i] == b']' {
-                    self.i += 1;
-                    return Val::Arr(a);
-                }
-                loop {
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    } else {
-                        assert_eq!(self.b[self.i], b']');
-                        self.i += 1;
-                        break;
-                    }
-                }
-                Val::Arr(a)
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                Val::Num(
-                    std::str::from_utf8(&self.b[start..self.i])
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
-                )
-            }
-        }
-    }
-}
-
-fn parse_result(s: &str) -> Val {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
-    };
-    let root = p.val();
-    let res = root.get("result");
-    if *res != Val::Null { res.clone() } else { root }
-}
-
-fn result_slice(s: &str) -> &str {
-    if let Some(idx) = s.find(r#""result":"#) {
-        let rest = &s[idx + 9..];
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut esc = false;
-        for (i, ch) in rest.char_indices() {
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_str = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_str = true,
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &rest[..=i];
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    s
-}
-
-fn esc_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\")
-}
-
-fn build_glb(doc_json: &str, bin_raw: &[u8]) -> Vec<u8> {
-    let mut json_bytes = doc_json.as_bytes().to_vec();
-    while json_bytes.len() % 4 != 0 {
-        json_bytes.push(b' ');
-    }
-    let mut bin_bytes = bin_raw.to_vec();
-    while bin_bytes.len() % 4 != 0 {
-        bin_bytes.push(0);
-    }
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_bytes.len();
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&0x46546C67u32.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total_len as u32).to_le_bytes());
-    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    out.extend_from_slice(&json_bytes);
-    out.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    out.extend_from_slice(&bin_bytes);
-    out
-}
-
-fn push_pad4(buf: &mut Vec<u8>) -> usize {
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
-    buf.len()
-}
-
-fn push_f32(buf: &mut Vec<u8>, vals: &[f32]) -> (usize, usize) {
-    let off = push_pad4(buf);
-    for &v in vals {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    (off, vals.len() * 4)
-}
-
-fn push_u16(buf: &mut Vec<u8>, vals: &[u16]) -> (usize, usize) {
-    let off = push_pad4(buf);
-    for &v in vals {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    (off, vals.len() * 2)
-}
-
-fn mat4_trans(t: [f32; 3]) -> [f32; 16] {
-    [
-        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., t[0], t[1], t[2], 1.,
-    ]
-}
-
-/// Generates a closed watertight 8-vertex / 12-triangle box with shared corners and outward CCW winding.
-fn closed_box_data(
-    lo: [f32; 3],
-    hi: [f32; 3],
-) -> (Vec<f32>, Vec<f32>, Vec<u16>, [f32; 3], [f32; 3]) {
-    let pos_arr = [
-        [lo[0], lo[1], lo[2]],
-        [hi[0], lo[1], lo[2]],
-        [hi[0], hi[1], lo[2]],
-        [lo[0], hi[1], lo[2]],
-        [lo[0], lo[1], hi[2]],
-        [hi[0], lo[1], hi[2]],
-        [hi[0], hi[1], hi[2]],
-        [lo[0], hi[1], hi[2]],
-    ];
-    let mut pos = Vec::with_capacity(24);
-    let mut nrm = Vec::with_capacity(24);
-    for p in pos_arr {
-        pos.extend_from_slice(&p);
-        let cx = p[0] - 0.5 * (lo[0] + hi[0]);
-        let cy = p[1] - 0.5 * (lo[1] + hi[1]);
-        let cz = p[2] - 0.5 * (lo[2] + hi[2]);
-        let l = (cx * cx + cy * cy + cz * cz).sqrt().max(1e-6);
-        nrm.extend_from_slice(&[cx / l, cy / l, cz / l]);
-    }
-    let idx = vec![
-        0, 2, 1, 0, 3, 2, // -Z
-        4, 5, 6, 4, 6, 7, // +Z
-        0, 1, 5, 0, 5, 4, // -Y
-        2, 3, 7, 2, 7, 6, // +Y
-        1, 2, 6, 1, 6, 5, // +X
-        3, 0, 4, 3, 4, 7, // -X
-    ];
-    (pos, nrm, idx, lo, hi)
-}
 
 // ---------------------------------------------------------------------------------------------
 // Stage 3 fixture: small Mixamo-named humanoid (glTF Y-up, faces +Z, character RIGHT side = -X).
@@ -366,46 +37,10 @@ const FPS: u32 = 30;
 const NF: usize = 51;
 const HIPS_X: f32 = 0.50;
 
-struct PropDef {
-    name: &'static str,
-    pos: [f32; 3],
-    lo: [f32; 3],
-    hi: [f32; 3],
-    children: Vec<(&'static str, [f32; 3])>,
-}
-
-struct Fx {
-    /// Z of the Hips (the whole character is moved so goals sit at a comfortable reach).
-    hips_z: f32,
-    props: Vec<PropDef>,
-    /// Non-skinned helper nodes parented under RightHand.
-    hand_children: Vec<(&'static str, [f32; 3])>,
-}
-
 /// RightHand skinned box: 3 cm thick along hand-local X (palm normal = +X for the right hand),
 /// 10 cm long along -Y (finger direction), 8 cm wide along Z.
 const HAND_LO: [f32; 3] = [-0.015, -0.10, -0.04];
 const HAND_HI: [f32; 3] = [0.015, 0.0, 0.04];
-
-/// Cup box 8 x 10 x 8 cm whose node origin is the center of its -X face (the outer side, where the right hand arrives),
-/// so the grip anchor [0,0,0] has world position == `pos`.
-fn fx_cup_at(pos: [f32; 3]) -> Fx {
-    Fx {
-        hips_z: 0.20,
-        props: vec![PropDef {
-            name: "Cup",
-            pos,
-            lo: [0.0, -0.05, -0.04],
-            hi: [0.08, 0.05, 0.04],
-            children: vec![],
-        }],
-        hand_children: vec![],
-    }
-}
-
-fn fx_cup() -> Fx {
-    fx_cup_at(CUP_GOAL)
-}
 
 fn fx_bottle() -> Fx {
     Fx {
@@ -434,83 +69,6 @@ fn fx_crate() -> Fx {
         }],
         hand_children: vec![],
     }
-}
-
-struct Gltf {
-    bin: Vec<u8>,
-    bvs: Vec<String>,
-    accs: Vec<String>,
-}
-
-impl Gltf {
-    fn view(&mut self, (o, l): (usize, usize)) -> usize {
-        self.bvs.push(format!(
-            r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#
-        ));
-        self.bvs.len() - 1
-    }
-    fn f32s(
-        &mut self,
-        v: &[f32],
-        ty: &str,
-        count: usize,
-        mm: Option<([f32; 3], [f32; 3])>,
-    ) -> usize {
-        let bv = push_f32(&mut self.bin, v);
-        let bv = self.view(bv);
-        let mm = mm
-            .map(|(lo, hi)| {
-                format!(
-                    r#","min":[{},{},{}],"max":[{},{},{}]"#,
-                    lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]
-                )
-            })
-            .unwrap_or_default();
-        self.accs.push(format!(
-            r#"{{"bufferView":{bv},"componentType":5126,"count":{count},"type":"{ty}"{mm}}}"#
-        ));
-        self.accs.len() - 1
-    }
-    fn u16s(&mut self, v: &[u16], ty: &str, count: usize) -> usize {
-        let bv = push_u16(&mut self.bin, v);
-        let bv = self.view(bv);
-        self.accs.push(format!(
-            r#"{{"bufferView":{bv},"componentType":5123,"count":{count},"type":"{ty}"}}"#
-        ));
-        self.accs.len() - 1
-    }
-    /// Returns the mesh JSON; `joint` Some => skinned, all vertices 100% weighted to that joint.
-    fn mesh(&mut self, lo: [f32; 3], hi: [f32; 3], joint: Option<u16>) -> String {
-        let (p, n, i, mn, mx) = closed_box_data(lo, hi);
-        let pa = self.f32s(&p, "VEC3", 8, Some((mn, mx)));
-        let na = self.f32s(&n, "VEC3", 8, None);
-        let ia = self.u16s(&i, "SCALAR", 36);
-        match joint {
-            None => format!(
-                r#"{{"primitives":[{{"attributes":{{"POSITION":{pa},"NORMAL":{na}}},"indices":{ia}}}]}}"#
-            ),
-            Some(j) => {
-                let mut js = Vec::new();
-                let mut ws = Vec::new();
-                for _ in 0..8 {
-                    js.extend_from_slice(&[j, 0, 0, 0]);
-                    ws.extend_from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
-                }
-                let ja = self.u16s(&js, "VEC4", 8);
-                let wa = self.f32s(&ws, "VEC4", 8, None);
-                format!(
-                    r#"{{"primitives":[{{"attributes":{{"POSITION":{pa},"NORMAL":{na},"JOINTS_0":{ja},"WEIGHTS_0":{wa}}},"indices":{ia}}}]}}"#
-                )
-            }
-        }
-    }
-}
-
-fn qx(a: f32) -> [f32; 4] {
-    [(a / 2.0).sin(), 0.0, 0.0, (a / 2.0).cos()]
-}
-fn qz(a: f32) -> [f32; 4] {
-    [0.0, 0.0, (a / 2.0).sin(), (a / 2.0).cos()]
 }
 
 fn build_humanoid(fx: &Fx) -> Vec<u8> {
@@ -808,18 +366,11 @@ fn write_fixture(tmp: &TempDir, name: &str, fx: &Fx) -> PathBuf {
 
 type V3 = [f64; 3];
 
-fn v3(v: &Val) -> V3 {
-    let a = v.as_arr();
-    [a[0].as_f64(), a[1].as_f64(), a[2].as_f64()]
-}
 fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 fn len(a: V3) -> f64 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-fn dist(a: V3, b: V3) -> f64 {
-    len(sub(a, b))
 }
 fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -889,20 +440,16 @@ fn has_failure(gate: &Val, metric: &str) -> bool {
         .any(|f| f.get("metric").as_str() == metric)
 }
 
-impl Val {
+trait ValExtras {
+    fn as_arr_or_empty(&self) -> &[Val];
+}
+impl ValExtras for Val {
     fn as_arr_or_empty(&self) -> &[Val] {
         match self {
             Val::Arr(a) => a,
             _ => &[],
         }
     }
-}
-
-fn grip_status(res: &Val, i: usize) -> String {
-    res.get("grip_checks").as_arr()[i]
-        .get("status")
-        .as_str()
-        .to_string()
 }
 
 /// Run `clip-edit` (+ optional gate) and return (full result, wall ms).
@@ -987,12 +534,6 @@ const ROT_PALM_FWD: &str = "[0,0,0,1]";
 // arrives from the outside and its blend arc never has to sweep through the cup. The palm point sits 0.5 cm
 // in front of the palm face (hand-local +X), so the palm face hovers 0.5 cm short of the cup while grip distance ~0.
 const CUP_GRIP: &str = r#"{"id":"cup_grip","hand_bone":"RightHand","prop":"Cup","prop_anchor":[0,0,0],"hand_offset":[0.02,-0.05,0],"active_frames":[20,40],"max_distance_cm":0.05}"#;
-
-fn cup_reach(reach_start: u32, contact_start: u32) -> String {
-    format!(
-        r#"{{"id":"cup","arm":"right_arm","prop":"Cup","prop_anchor":[0,0,0],"hand_offset":[0.02,-0.05,0],"target_rotation":{ROT_PALM_FWD},"reach_start":{reach_start},"contact_start":{contact_start},"contact_end":40,"release_end":48}}"#
-    )
-}
 
 // Crate: grip on its outer -X face (x = 0.37) at y = 1.05, z = 0.20; palm faces +X onto it.
 fn crate_reach_base() -> String {
@@ -1414,7 +955,7 @@ fn delta_edit(src: &Path, out: &Path, clip: &str, reach: &str, options: &str) ->
 }
 fn baked(out: &Path) -> Val {
     let bytes = fs::read(out.with_extension("reach_keys.json")).unwrap();
-    Parser { b: &bytes, i: 0 }.val()
+    parse_json(std::str::from_utf8(&bytes).unwrap())
 }
 fn baked_q(data: &Val, bone: &str, frame: usize) -> [f64; 4] {
     let node = data.get("nodes").get(bone);
@@ -1456,20 +997,8 @@ fn midpoint(a: [f64; 4], mut b: [f64; 4]) -> [f64; 4] {
     q
 }
 fn expect_job_error(job: &str) {
-    let mut child = Command::new(bin())
-        .args(["submit", "--standalone", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(job.as_bytes())
-        .unwrap();
-    assert!(!child.wait_with_output().unwrap().status.success());
+    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), None);
+    assert!(!out.status.success());
 }
 
 #[test]

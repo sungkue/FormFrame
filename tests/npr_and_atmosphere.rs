@@ -1,246 +1,13 @@
+mod common;
+use common::png::decode_stored_png_rgb;
+use common::run_cli_checked;
+
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let s = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let n: f64 = std::str::from_utf8(&self.b[s..self.i])
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                Val::Num(n)
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
-    };
-    p.val()
-}
-
-fn binary_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap();
-    let name = format!("formframe{}", std::env::consts::EXE_SUFFIX);
-    for cand in [dir.join(&name), dir.parent().unwrap().join(&name)] {
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    PathBuf::from(env!("CARGO_BIN_EXE_formframe"))
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test_npr_and_atmosphere")
-        .join(name);
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
-
-fn run_cli(cwd: &Path, threads: Option<usize>, json: &str) -> Val {
-    let mut cmd = Command::new(binary_path());
-    cmd.current_dir(cwd)
-        .args(["submit", "--standalone", "--json", "-"]);
-    if let Some(t) = threads {
-        cmd.args(["--threads", &t.to_string()]);
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let code = out.status.code().unwrap_or(1);
-    assert_eq!(
-        code, 0,
-        "formframe failed:\nstdout={stdout}\nstderr={stderr}"
-    );
-    let v = parse_json(&stdout);
-    assert_eq!(v.get("error"), &Val::Null, "unexpected error: {v:?}");
-    v
-}
-
 // Decode stored-deflate PNG generated by FormFrame (`src/image.rs`) into `(w, h, rgb)`
-fn decode_stored_png_rgb(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
-    let data = fs::read(path).unwrap();
-    assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n");
-    let mut chunks = &data[8..];
-    let mut w = 0usize;
-    let mut h = 0usize;
-    let mut channels = 3usize;
-    let mut stream = Vec::new();
-    while !chunks.is_empty() {
-        let n = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
-        let kind = &chunks[4..8];
-        let payload = &chunks[8..8 + n];
-        match kind {
-            b"IHDR" => {
-                w = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
-                h = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-                channels = if payload[9] == 6 { 4 } else { 3 };
-            }
-            b"IDAT" => stream.extend_from_slice(payload),
-            b"IEND" => break,
-            _ => {}
-        }
-        chunks = &chunks[12 + n..];
-    }
-    assert_eq!(stream[..2], [0x78, 1]);
-    let mut blocks = &stream[2..];
-    let mut raw = Vec::new();
-    loop {
-        let flag = blocks[0];
-        let n = u16::from_le_bytes(blocks[1..3].try_into().unwrap()) as usize;
-        raw.extend_from_slice(&blocks[5..5 + n]);
-        blocks = &blocks[5 + n..];
-        if flag == 1 {
-            break;
-        }
-    }
-    let stride = 1 + w * channels;
-    assert_eq!(raw.len(), h * stride);
-    let mut pixels = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let row = &raw[y * stride + 1..(y + 1) * stride];
-        for px in row.chunks_exact(channels) {
-            pixels.push([px[0], px[1], px[2]]);
-        }
-    }
-    (w, h, pixels)
-}
 
 type MeshData = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[u16; 3]>);
 
@@ -457,7 +224,7 @@ fn render_shot(dir: &Path, out_name: &str, threads: usize, extra_fields: &str) -
           {comma}
         }}"#
     );
-    run_cli(dir, Some(threads), &job);
+    run_cli_checked(dir, Some(threads), &job);
     fs::read(dir.join(&out_file)).unwrap()
 }
 
@@ -471,7 +238,12 @@ fn mean_luma(pixels: &[[u8; 3]]) -> f64 {
 
 #[test]
 fn npr_presets_render_distinctly_and_match_1_vs_4_threads() {
-    let dir = temp_dir("presets");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_npr_and_atmosphere")
+            .join("presets"),
+    );
     build_npr_scene_gltf(&dir, "scene");
 
     let mut images = Vec::new();
@@ -509,7 +281,12 @@ fn npr_presets_render_distinctly_and_match_1_vs_4_threads() {
 
 #[test]
 fn outline_rim_aerial_fog_and_god_rays_behavioral_checks() {
-    let dir = temp_dir("features");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_npr_and_atmosphere")
+            .join("features"),
+    );
     build_npr_scene_gltf(&dir, "scene");
 
     let base_bytes = render_shot(&dir, "base_t1", 1, "");
@@ -705,7 +482,12 @@ fn outline_rim_aerial_fog_and_god_rays_behavioral_checks() {
 
 #[test]
 fn pbr_presets_regression_and_multithread_parity() {
-    let dir = temp_dir("pbr_parity");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_npr_and_atmosphere")
+            .join("pbr_parity"),
+    );
     build_npr_scene_gltf(&dir, "scene");
 
     for preset in ["studio_pbr", "cinematic_agx"] {

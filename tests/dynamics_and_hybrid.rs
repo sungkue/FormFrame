@@ -1,195 +1,12 @@
+mod common;
+use common::json::{Val, parse_json};
+use common::run_cli_parsed;
+
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
-
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_bool(&self) -> bool {
-        match self {
-            Val::Bool(b) => *b,
-            _ => panic!("expected bool, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected string, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let s = std::str::from_utf8(&self.b[start..self.i]).unwrap();
-                Val::Num(s.parse::<f64>().unwrap())
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    Parser {
-        b: s.as_bytes(),
-        i: 0,
-    }
-    .val()
-}
-
-fn run_cli(dir: &Path, threads: Option<usize>, job_json: &str) -> (String, Val) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_formframe"));
-    cmd.current_dir(dir).arg("submit").arg("--standalone");
-    if let Some(t) = threads {
-        cmd.arg("--threads").arg(t.to_string());
-    }
-    cmd.arg("--json")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn formframe");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(job_json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        out.status.success(),
-        "formframe failed:\nstdout={stdout}\nstderr={stderr}"
-    );
-    let parsed = parse_json(&stdout);
-    (stdout, parsed)
-}
 
 struct BinBuilder {
     data: Vec<u8>,
@@ -344,13 +161,6 @@ fn rot_y_q(deg: f64) -> [f32; 4] {
 fn rot_x_q(deg: f64) -> [f32; 4] {
     let (s, c) = (deg.to_radians() * 0.5).sin_cos();
     [s as f32, 0.0, 0.0, c as f32]
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("ff_dyn_{}_{}", name, std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
 }
 
 fn write_sword_rig(dir: &Path) -> PathBuf {
@@ -539,10 +349,12 @@ fn write_sword_rig(dir: &Path) -> PathBuf {
 
 #[test]
 fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
-    let dir = temp_dir("robotic_vs_swing");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_robotic_vs_swing_{}", std::process::id())),
+    );
     write_sword_rig(&dir);
 
-    let (_, robo_score) = run_cli(
+    let (_, robo_score) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"RoboticLinear","fps":30,"markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
@@ -563,7 +375,7 @@ fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
     );
     assert!(patches.iter().any(|p| p.get("op").as_str() == "clip-edit"));
 
-    let (_, smooth_score) = run_cli(
+    let (_, smooth_score) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SmoothSwing","fps":30,"markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
@@ -581,7 +393,7 @@ fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
     assert!(arm_r.get("total_delay_ms").as_f64() > 50.0);
 
     // Also verify trails returns matching arc_metrics & dynamics
-    let (_, tr) = run_cli(
+    let (_, tr) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"trails","model":"sword_rig.gltf","clip":"RoboticLinear","fps":30,"output":"trails.png","markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
@@ -598,10 +410,12 @@ fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
 
 #[test]
 fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
-    let dir = temp_dir("heavy_stop");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_heavy_stop_{}", std::process::id())),
+    );
     write_sword_rig(&dir);
 
-    let (_, res_raw) = run_cli(
+    let (_, res_raw) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"heavy_weapon","markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
@@ -637,12 +451,12 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
     assert!(spikes_before >= 1.0, "expected abrupt stop jerk spike");
 
     // Verify advisory style_hint never alters score.status or fails the clip when QA metrics don't fail
-    let (_, res_advisory) = run_cli(
+    let (_, res_advisory) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"heavy_weapon","thresholds":{"jitter_m_s2":{"warn":10000,"fail":20000,"direction":"max"}}}"#,
     );
-    let (_, res_unarmed_same) = run_cli(
+    let (_, res_unarmed_same) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"unarmed","thresholds":{"jitter_m_s2":{"warn":10000,"fail":20000,"direction":"max"}}}"#,
@@ -663,7 +477,7 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
     );
 
     // Re-run with game-feel hitstops + impact_frames covering frames 14..=20
-    let (_, res_exempt) = run_cli(
+    let (_, res_exempt) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"heavy_weapon","impact_frames":[15],"impact_margin_frames":3,"hitstops":[{"t":0.46,"duration_s":0.16}],"markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
@@ -690,10 +504,12 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
 
 #[test]
 fn inspect_local_axis_hints_reflect_bone_roll_and_determinism() {
-    let dir = temp_dir("inspect_roll");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_inspect_roll_{}", std::process::id())),
+    );
     write_sword_rig(&dir);
 
-    let (_, compact) = run_cli(
+    let (_, compact) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"inspect","model":"sword_rig.gltf","compact":true}"#,
@@ -707,7 +523,7 @@ fn inspect_local_axis_hints_reflect_bone_roll_and_determinism() {
     assert_eq!(axes.get("forearm.R").get("twist").as_str(), "-X");
     assert_eq!(axes.get("forearm.R").get("flexion").as_str(), "-Z");
 
-    let (_, full) = run_cli(
+    let (_, full) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"inspect","model":"sword_rig.gltf","compact":false}"#,
@@ -720,12 +536,12 @@ fn inspect_local_axis_hints_reflect_bone_roll_and_determinism() {
     assert_eq!(fr.get("axis_hints").get("flexion").as_str(), "-Z");
 
     // Multi-thread vs single-thread byte-for-byte determinism check on score
-    let (_, one) = run_cli(
+    let (_, one) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SmoothSwing","fps":30,"mass_preset":"heavy_weapon"}"#,
     );
-    let (_, four) = run_cli(
+    let (_, four) = run_cli_parsed(
         &dir,
         Some(4),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SmoothSwing","fps":30,"mass_preset":"heavy_weapon"}"#,
@@ -739,7 +555,9 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
-    let dir = temp_dir("occ_hybrid");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_occ_hybrid_{}", std::process::id())),
+    );
 
     // Build a wide torso + upper_arm + forearm + hand rig.
     // Truth pose bends upper_arm in +X rotation / +Y rotation so forearm & hand cross IN FRONT of the torso!
@@ -828,7 +646,7 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
     // Even cleaner: render Truth with `compare`? No, `start` renders a single frame PNG triptych of `Truth` clip at size 96!
     // We can encode `triptych_truth.png` directly into a 2-frame MKV via ffmpeg, and get exact cameras from `start`!
     let size = 96usize;
-    let (_, _) = run_cli(
+    let (_, _) = run_cli_parsed(
         &dir,
         Some(1),
         &format!(
@@ -860,7 +678,7 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
     assert!(ff.success());
 
     // Sample exact Truth 3D positions of upper_arm.R, forearm.R, hand.R and project to each camera panel!
-    let (_, samp) = run_cli(
+    let (_, samp) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"sample","model":"occ.gltf","clip":"Truth","fps":10,"bones":["pelvis","upper_arm.R","forearm.R","hand.R"],"frames":[0,1]}"#,
@@ -905,7 +723,7 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
     let mapping_json = r#"{"bones":[{"bone":"pelvis","tip":"upper_arm.R","from":"pelvis","to":"upper_arm.R"},{"bone":"upper_arm.R","tip":"forearm.R","from":"upper_arm.R","to":"forearm.R"},{"bone":"forearm.R","tip":"hand.R","from":"forearm.R","to":"hand.R"}]}"#;
 
     // 1) Pure silhouette (keypoint_weight: 0.0) vs 2) Hybrid 2D soft anchor (keypoint_weight: 0.65)
-    let (_, pure_fit) = run_cli(
+    let (_, pure_fit) = run_cli_parsed(
         &dir,
         Some(1),
         &format!(
@@ -917,7 +735,7 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
         &Val::Null
     );
 
-    let (_, hyb_fit) = run_cli(
+    let (_, hyb_fit) = run_cli_parsed(
         &dir,
         Some(1),
         &format!(
@@ -937,7 +755,7 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
     );
 
     let err_dist = |glb: &str, clip: &str| -> f64 {
-        let (_, sp) = run_cli(
+        let (_, sp) = run_cli_parsed(
             &dir,
             Some(1),
             &format!(
@@ -982,14 +800,16 @@ fn val_to_json(v: &Val) -> String {
 
 #[test]
 fn reference_free_popping_spans_and_clip_edit_smooth_loop() {
-    let dir = temp_dir("pop_loop");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_pop_loop_{}", std::process::id())),
+    );
     write_sword_rig(&dir);
 
     // Pure creative keypose clip (zero reference video):
     // - smooth motion overall
     // - sharp rotational pop at frame 7 on forearm.R (non-hit)
     // - intentional impact snap at frame 18 (exempted by impact_frames)
-    let _ = run_cli(
+    let _ = run_cli_parsed(
         &dir,
         Some(1),
         r#"{
@@ -1011,7 +831,7 @@ fn reference_free_popping_spans_and_clip_edit_smooth_loop() {
         }"#,
     );
 
-    let (_, score1) = run_cli(
+    let (_, score1) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"score","model":"pop.glb","clip":"PopTest","fps":30,"impact_frames":[18],"impact_margin_frames":2}"#,
@@ -1065,9 +885,9 @@ fn reference_free_popping_spans_and_clip_edit_smooth_loop() {
     fix_job.insert("output".into(), Val::Str("pop_fixed.glb".into()));
     fix_job.insert("fps".into(), Val::Num(30.0));
     let fix_json = val_to_json(&Val::Obj(fix_job));
-    let _ = run_cli(&dir, Some(1), &fix_json);
+    let _ = run_cli_parsed(&dir, Some(1), &fix_json);
 
-    let (_, score2) = run_cli(
+    let (_, score2) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"score","model":"pop_fixed.glb","clip":"PopFixed","fps":30,"impact_frames":[18],"impact_margin_frames":2}"#,
@@ -1089,11 +909,13 @@ fn reference_free_popping_spans_and_clip_edit_smooth_loop() {
 
 #[test]
 fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
-    let dir = temp_dir("drift_loop");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_drift_loop_{}", std::process::id())),
+    );
     write_sword_rig(&dir);
 
     // Grounded animation where chest/upper body shifts +0.85m in X outside planted feet
-    let _ = run_cli(
+    let _ = run_cli_parsed(
         &dir,
         Some(1),
         r#"{
@@ -1113,7 +935,7 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
         }"#,
     );
 
-    let (_, score1) = run_cli(
+    let (_, score1) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{
@@ -1157,9 +979,9 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
     fix_job.insert("clip".into(), Val::Str("DriftFixed".into()));
     fix_job.insert("output".into(), Val::Str("drift_fixed.glb".into()));
     fix_job.insert("fps".into(), Val::Num(30.0));
-    let _ = run_cli(&dir, Some(1), &val_to_json(&Val::Obj(fix_job)));
+    let _ = run_cli_parsed(&dir, Some(1), &val_to_json(&Val::Obj(fix_job)));
 
-    let (_, score2) = run_cli(
+    let (_, score2) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{

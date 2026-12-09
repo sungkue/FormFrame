@@ -1,91 +1,18 @@
-use formframe::{Model, json::J};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+mod common;
+use common::{
+    TempDir, esc_path as path,
+    glb::{build_glb, push_f32, push_u16},
 };
 
-fn push_f32(b: &mut Vec<u8>, a: &[f32]) -> (usize, usize) {
-    while b.len() % 4 != 0 {
-        b.push(0);
-    }
-    let o = b.len();
-    for x in a {
-        b.extend(x.to_le_bytes());
-    }
-    (o, b.len() - o)
-}
-fn push_u16(b: &mut Vec<u8>, a: &[u16]) -> (usize, usize) {
-    while b.len() % 4 != 0 {
-        b.push(0);
-    }
-    let o = b.len();
-    for x in a {
-        b.extend(x.to_le_bytes());
-    }
-    (o, b.len() - o)
-}
-fn build_glb(doc: &str, bin: &[u8]) -> Vec<u8> {
-    let mut j = doc.as_bytes().to_vec();
-    while j.len() % 4 != 0 {
-        j.push(b' ');
-    }
-    let mut b = bin.to_vec();
-    while b.len() % 4 != 0 {
-        b.push(0);
-    }
-    let mut out = Vec::new();
-    for x in [
-        0x46546c67u32,
-        2,
-        (28 + j.len() + b.len()) as u32,
-        j.len() as u32,
-        0x4e4f534a,
-    ] {
-        out.extend(x.to_le_bytes());
-    }
-    out.extend(j);
-    out.extend((b.len() as u32).to_le_bytes());
-    out.extend(0x004e4942u32.to_le_bytes());
-    out.extend(b);
-    out
-}
-struct TempDir(PathBuf);
-impl std::ops::Deref for TempDir {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-fn temp() -> TempDir {
-    let p = std::env::temp_dir().join(format!(
-        "formframe_qem_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&p).unwrap();
-    TempDir(p)
-}
+use formframe::{Model, json::J};
+use std::{fs, path::Path};
+
 fn run(job: &str, success: bool) -> J {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_formframe"))
-        .args(["submit", "--standalone", "--cpu-pct", "100", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    c.stdin.take().unwrap().write_all(job.as_bytes()).unwrap();
-    let o = c.wait_with_output().unwrap();
+    let o = common::run_cli(
+        &["submit", "--standalone", "--cpu-pct", "100", "--json", "-"],
+        Some(job),
+        None,
+    );
     assert_eq!(
         o.status.success(),
         success,
@@ -95,9 +22,6 @@ fn run(job: &str, success: bool) -> J {
     );
     let x = formframe::parse(&o.stdout).unwrap();
     if success { x["result"].clone() } else { x }
-}
-fn path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\")
 }
 fn fixture(p: &Path, cylinder: bool) -> (Vec<[f32; 3]>, usize) {
     fixture_with_morph(p, cylinder, false)
@@ -213,7 +137,8 @@ fn fixture_with_morph(p: &Path, cylinder: bool, morph: bool) -> (Vec<[f32; 3]>, 
 }
 #[test]
 fn morph_animation_is_removed_with_simplified_targets() {
-    let dir = temp();
+    let tmp = TempDir::new("qem");
+    let dir = tmp.path();
     let input = dir.join("morph.glb");
     let output = dir.join("out.glb");
     fixture_with_morph(&input, true, true);
@@ -249,7 +174,8 @@ fn morph_animation_is_removed_with_simplified_targets() {
 }
 #[test]
 fn skinned_seams_cache_and_conflict() {
-    let dir = temp();
+    let tmp = TempDir::new("qem");
+    let dir = tmp.path();
     let input = dir.join("cylinder.glb");
     let output = dir.join("result.glb");
     let (_, before) = fixture(&input, true);
@@ -345,7 +271,8 @@ fn skinned_seams_cache_and_conflict() {
 }
 #[test]
 fn borders_are_retained() {
-    let dir = temp();
+    let tmp = TempDir::new("qem");
+    let dir = tmp.path();
     let input = dir.join("plane.glb");
     let output = dir.join("out.glb");
     let (original, _) = fixture(&input, false);
@@ -377,7 +304,8 @@ fn borders_are_retained() {
 
 #[test]
 fn zero_error_prevents_movement() {
-    let dir = temp();
+    let tmp = TempDir::new("qem");
+    let dir = tmp.path();
     let input = dir.join("input.glb");
     let output = dir.join("out.glb");
     let (_, before) = fixture(&input, false);
