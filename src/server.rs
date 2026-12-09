@@ -503,11 +503,8 @@ impl Runtime {
         let uses_render_slot = (crate::ops::meta(kind).is_some_and(|m| m.uses_render_slot)
             || (kind == "score" && job["video"] != J::Null))
             && !(kind == "shot" && crate::shot::tracks_only(job));
-        let fast = job["dry_run"] == J::Bool(true)
-            || matches!(
-                kind,
-                "inspect" | "mesh-qa" | "sample" | "game-timing" | "sync-check" | "undo"
-            );
+        let def = crate::ops::find(kind);
+        let fast = job["dry_run"] == J::Bool(true) || def.is_some_and(|d| d.fast);
         let _permit = if fast {
             None
         } else if uses_render_slot {
@@ -525,26 +522,24 @@ impl Runtime {
         if job["dry_run"] == J::Bool(true) {
             crate::validate::inputs(job, &Default::default())?;
             let mut plan = obj([("status", st("planned")), ("op", st(kind))]);
-            let data = match kind {
-                "edit" => Some(crate::edit::execute(job)?),
-                "game-timing" => Some(crate::stages::timing(job)?),
-                "sync-check" => Some(crate::stages::sync(job)?),
-                "triangulate" => Some(crate::multiview::triangulate(job)?),
-                "contact-detect" | "mirror-fix" => Some(crate::stages::clean(job)?),
-                "inspect" => {
-                    Some(self.execute_inspect(job)?)
-                }
-                "mesh-qa" | "sample" | "diff" | "root-motion" | "rig"
-                    if (kind != "root-motion" || job["mode"].s().ok() == Some("extract"))
-                        && (kind != "rig" || job["mode"].s().ok() == Some("qa_only")) =>
+            let data = match def {
+                Some(d) if d.dry_preview
+                    && (d.analysis_mode.is_none() || crate::ops::is_analysis(kind, &job["mode"])) =>
                 {
-                    let m = self.cache.get(Path::new(job["model"].s()?))?;
-                    Some(run(job, &m)?)
-                }
-                "score" => {
-                    let m = self.cache.get(Path::new(job["model"].s()?))?;
-                    let load_fn = |p: &Path| self.cache.get(p);
-                    Some(crate::quality::score_with_loader(&m, job, &load_fn)?)
+                    match &d.exec {
+                        crate::ops::Exec::Job(execute) => Some(execute(job)?),
+                        crate::ops::Exec::Model(_) => {
+                            let m = self.cache.get(Path::new(job["model"].s()?))?;
+                            Some(run(job, &m)?)
+                        }
+                        crate::ops::Exec::Runtime if kind == "inspect" => Some(self.execute_inspect(job)?),
+                        crate::ops::Exec::Runtime if kind == "score" => {
+                            let m = self.cache.get(Path::new(job["model"].s()?))?;
+                            let load = |p: &Path| self.cache.get(p);
+                            Some(crate::quality::score_with_loader(&m, job, &load)?)
+                        }
+                        crate::ops::Exec::Runtime | crate::ops::Exec::Loader(_) => None,
+                    }
                 }
                 _ => None,
             };
@@ -557,14 +552,6 @@ impl Runtime {
     if let Some(reg) = crate::ext::current()
         && let Some(handler) = reg.find_op(kind)
     {
-        if job["dry_run"] == J::Bool(true) {
-            crate::validate::inputs(job, &Default::default())?;
-            return Ok(obj([
-                ("status", st("planned")),
-                ("op", st(kind)),
-                ("preview", obj([("extension", st(handler.spec().op))])),
-            ]));
-        }
         return handler.execute(job);
     }
     let standalone_score = !in_batch && crate::ops::metrics_sidecar(kind, job, &J::Null);
@@ -578,25 +565,16 @@ impl Runtime {
             None
         };
         let load = |p: &Path| self.cache.get(p);
-        let mut result = match kind {
-            "bake-maps" => crate::bake::execute(job, load)?,
-            "assemble" => crate::assemble::execute(job, load)?,
-            "beat-detect" => crate::audio::execute(job)?,
-            "edit" => crate::edit::execute(job)?,
-            "shot" => crate::shot::execute(job, load)?,
-            "framing-qa" => crate::framing::execute(job, load)?,
-            "reference" | "overlay" => crate::reference::review(job)?,
-            "sync-check" => crate::stages::sync(job)?,
-            "triangulate" => crate::multiview::triangulate(job)?,
-            "contact-detect" | "mirror-fix" => crate::stages::clean(job)?,
-            "game-timing" => crate::stages::timing(job)?,
-            "inspect" => self.execute_inspect(job)?,
-            "score" => {
+        let mut result = match def.map(|d| &d.exec) {
+            Some(crate::ops::Exec::Job(execute)) => execute(job)?,
+            Some(crate::ops::Exec::Loader(execute)) => execute(job, &load)?,
+            Some(crate::ops::Exec::Runtime) if kind == "inspect" => self.execute_inspect(job)?,
+            Some(crate::ops::Exec::Runtime) if kind == "score" => {
                 let m = self.cache.get(Path::new(job["model"].s()?))?;
                 let load_fn = |p: &Path| self.cache.get(p);
                 crate::quality::score_with_loader(&m, job, &load_fn)?
             }
-            "undo" => {
+            Some(crate::ops::Exec::Runtime) if kind == "undo" => {
                 let m = self.cache.get(Path::new(job["model"].s()?))?;
                 let (res, invalidated) = crate::tx::execute_undo(job, m, &self.tx)?;
                 if let Some(p) = invalidated {
@@ -604,12 +582,11 @@ impl Runtime {
                 }
                 res
             }
-            _ => {
+            Some(crate::ops::Exec::Model(_) | crate::ops::Exec::Runtime) | None => {
                 let src_path = Path::new(job["model"].s()?);
                 let m = self.cache.get(src_path)?;
-                let is_motion_mut =
-                    matches!(kind, "clip-edit" | "retarget" | "align" | "silhouette-fit")
-                        || (kind == "root-motion" && job["mode"].s().ok() != Some("extract"));
+                let is_motion_mut = def.is_some_and(|d| d.edits_motion)
+                    && !crate::ops::is_analysis(kind, &job["mode"]);
                 let snap = if is_motion_mut && let Ok(out_s) = job["output"].s() {
                     let out_p = Path::new(out_s);
                     let mut store = self.tx.lock().unwrap();
