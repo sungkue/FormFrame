@@ -1,0 +1,993 @@
+{
+  "master_modeling": {
+    "actions": [
+      {
+        "name": "hero_prop",
+        "steps": [
+          {
+            "args": ["eval", "--strict", "--scene", "-"],
+            "compact": true,
+            "id": "raw_forma",
+            "op": "forma",
+            "stdin": "hilt = cyl(0.022, 0.16, segs=16) | align_z0(0.0)\nblade = box(0.056, 0.016, 0.72) | align_z0(0.16)"
+          },
+          {
+            "angle_deg": 45,
+            "bevel_radius": 0.003,
+            "id": "polished",
+            "mode": "edge_bevel",
+            "model": "@raw_forma",
+            "op": "mesh-polish",
+            "segments": 2
+          },
+          {
+            "compact": true,
+            "id": "qa_stage3",
+            "model": "@polished",
+            "op": "mesh-qa",
+            "stage": 3,
+            "style": "hard_surface"
+          },
+          {
+            "crease_angle_deg": 20,
+            "id": "lowpoly",
+            "mode": "skin_aware",
+            "model": "@polished",
+            "only_if_pass": "@qa_stage3",
+            "op": "retopo",
+            "ratio": 0.85,
+            "smooth_iters": 0,
+            "unwrap_uv": true
+          },
+          {
+            "export_pngs": true,
+            "high": "@polished",
+            "id": "baked",
+            "low": "@lowpoly",
+            "maps": ["base_color", "normal", "ao", "curvature", "cavity"],
+            "op": "bake-maps",
+            "size": 512
+          },
+          {
+            "id": "qa_stage4",
+            "model": "@baked",
+            "op": "mesh-qa",
+            "stage": 4,
+            "style": "hard_surface"
+          },
+          {
+            "frame": 0,
+            "height": 540,
+            "id": "diag_catchlight",
+            "look_preset": "modeling_catchlight",
+            "model": "@polished",
+            "op": "shot",
+            "passes": ["rgb", "zebra", "curvature"],
+            "width": 960
+          },
+          {
+            "frame": 0,
+            "height": 540,
+            "id": "beauty",
+            "look_preset": "cinematic_agx",
+            "model": "@baked",
+            "op": "shot",
+            "width": 960
+          }
+        ],
+        "version": "v1"
+      }
+    ],
+    "op": "batch",
+    "root_dir": "results/master_modeling"
+  },
+  "retopo_bake": {
+    "actions": [
+      {
+        "name": "asset",
+        "steps": [
+          {
+            "id": "low",
+            "mode": "skin_aware",
+            "model": "high.glb",
+            "op": "retopo",
+            "ratio": 0.75,
+            "unwrap_uv": true
+          },
+          {
+            "export_pngs": true,
+            "high": "high.glb",
+            "id": "baked",
+            "low": "@low",
+            "maps": ["base_color", "normal", "ao", "curvature", "cavity"],
+            "op": "bake-maps",
+            "size": 512
+          }
+        ],
+        "version": "v1"
+      }
+    ],
+    "op": "batch",
+    "root_dir": "results/retopo_bake"
+  },
+  "auto_rig_and_inspect": {
+    "actions": [
+      {
+        "name": "character",
+        "steps": [
+          {
+            "compact": true,
+            "id": "check_in",
+            "model": "character.glb",
+            "op": "inspect"
+          },
+          {
+            "binding": "geodesic",
+            "id": "rigged",
+            "mode": "auto",
+            "model": "character.glb",
+            "op": "rig",
+            "rig_qa": true,
+            "skeleton": "humanoid"
+          },
+          {
+            "compact": true,
+            "id": "check_out",
+            "model": "@rigged",
+            "op": "inspect"
+          }
+        ],
+        "version": "v1"
+      }
+    ],
+    "op": "batch",
+    "root_dir": "results/rigging"
+  },
+  "multiview_mocap": {
+    "actions": [
+      {
+        "name": "action",
+        "steps": [
+          {
+            "cameras": "cameras.json",
+            "fps": 30,
+            "id": "tri",
+            "op": "triangulate",
+            "views": {
+              "front": "front_2d.npz",
+              "side": "side_2d.npz"
+            }
+          },
+          {
+            "id": "contacts",
+            "op": "contact-detect",
+            "tracks": "@tri"
+          },
+          {
+            "id": "clip",
+            "model": "character.glb",
+            "op": "retarget",
+            "tracks": "@contacts"
+          },
+          {
+            "config": "qa_config.json",
+            "id": "qa",
+            "model": "@clip",
+            "op": "score",
+            "thresholds": "thresholds.json"
+          }
+        ],
+        "version": "v1"
+      }
+    ],
+    "op": "batch",
+    "root_dir": "results/mocap"
+  },
+  "silhouette_mocap": {
+    "actions": [
+      {
+        "name": "capture",
+        "steps": [
+          {
+            "cameras": "cameras.json",
+            "id": "cam",
+            "model": "character.glb",
+            "op": "calibrate-camera",
+            "video": "multiview.mp4"
+          },
+          {
+            "cameras": "@cam.cameras",
+            "from_video": true,
+            "id": "clip",
+            "model": "character.glb",
+            "op": "silhouette-fit",
+            "use_hull": true,
+            "video": "multiview.mp4"
+          },
+          {
+            "bake_physics": true,
+            "id": "phys",
+            "model": "@clip",
+            "op": "clip-edit"
+          }
+        ],
+        "version": "v1"
+      }
+    ],
+    "op": "batch",
+    "root_dir": "results/silhouette_mocap"
+  },
+  "cinematic_shot": {
+    "clip": "@rest",
+    "frame": 0,
+    "height": 540,
+    "look_preset": "cine_golden_hour",
+    "model": "character.glb",
+    "op": "shot",
+    "output": "cine_shot.png",
+    "quality": "high",
+    "renderer": "auto",
+    "width": 960
+  },
+  "vfx_action_shot": {
+    "clip": "slash",
+    "end_frame": 48,
+    "fps": 30,
+    "height": 540,
+    "look_preset": "ink_wash_drama",
+    "model": "warrior.glb",
+    "op": "shot",
+    "output": "action_vfx.mp4",
+    "renderer": "auto",
+    "ribbon_trails": [
+      {
+        "bone": "WeaponBase",
+        "subdivisions": 4,
+        "to_bone": "WeaponTip"
+      }
+    ],
+    "start_frame": 0,
+    "vfx_trails": [
+      {
+        "color": [0.95, 0.25, 0.15],
+        "from_bone": "WeaponBase",
+        "intensity": 3.5,
+        "to_bone": "WeaponTip",
+        "trail_s": 0.18
+      }
+    ],
+    "width": 960
+  },
+  "vfx_slash": {
+    "bloom": {
+      "intensity": 0.45,
+      "radius": 12,
+      "threshold": 1.05
+    },
+    "clip": "slash",
+    "end_frame": 48,
+    "fps": 30,
+    "ghost_trail": [
+      {
+        "actor": 0,
+        "blend": "alpha",
+        "count": 4,
+        "opacity": 0.4,
+        "step_frames": 3,
+        "t0": 0.14,
+        "t1": 0.34,
+        "tint": [0.25, 0.65, 1]
+      }
+    ],
+    "height": 540,
+    "hitstops": [
+      {
+        "duration_s": 0.08,
+        "t": 0.22
+      }
+    ],
+    "impact_frames": [
+      {
+        "duration_frames": 2,
+        "kind": "impact_flash",
+        "mode": "bw_silhouette",
+        "strength": 0.75,
+        "t0": 0.22
+      }
+    ],
+    "light_keys": [
+      {
+        "frame": 5,
+        "point_lights": [
+          {
+            "id": "hit_flash",
+            "intensity": 0
+          }
+        ]
+      },
+      {
+        "frame": 7,
+        "point_lights": [
+          {
+            "id": "hit_flash",
+            "intensity": 3
+          }
+        ]
+      },
+      {
+        "frame": 12,
+        "point_lights": [
+          {
+            "id": "hit_flash",
+            "intensity": 0
+          }
+        ]
+      }
+    ],
+    "look_preset": "ink_wash_drama",
+    "material_keys": [
+      {
+        "emissive": [0, 0, 0],
+        "frame": 0,
+        "match": "*Blade*"
+      },
+      {
+        "emissive": [0.35, 0.7, 1],
+        "frame": 4,
+        "match": "*Blade*"
+      },
+      {
+        "emissive": [0, 0, 0],
+        "frame": 14,
+        "match": "*Blade*"
+      }
+    ],
+    "model": "warrior.glb",
+    "op": "shot",
+    "output": "vfx_slash.mp4",
+    "point_lights": [
+      {
+        "color": [0.5, 0.85, 1],
+        "id": "hit_flash",
+        "intensity": 0,
+        "pos": [0.6, 1.2, 0.4],
+        "range": 4.5
+      }
+    ],
+    "renderer": "auto",
+    "shake": {
+      "amplitude": 0.03,
+      "duration_f": 5,
+      "frame": 7
+    },
+    "start_frame": 0,
+    "tonemap_mode": "agx",
+    "vfx_particles": [
+      {
+        "alpha_erosion": 0.35,
+        "attach": {
+          "actor": 0,
+          "bone": "WeaponTip"
+        },
+        "blend": "alpha",
+        "color": [[1, 0.95, 0.8], [0.2, 0.65, 1]],
+        "count": 28,
+        "gravity": 9,
+        "intensity": 3,
+        "kind": "sparks",
+        "life_s": 0.45,
+        "size": [0.02, 0.05],
+        "trigger": {
+          "kind": "on_hitstop"
+        }
+      },
+      {
+        "blend": "alpha",
+        "kind": "decal",
+        "life_s": 1.4,
+        "opacity": 0.55,
+        "pos": [0.7, 0.02, 0.3],
+        "size": [0.9, 1.1],
+        "soft_depth": 0.4,
+        "t0": 0.24
+      }
+    ],
+    "vfx_trails": [
+      {
+        "blend": "alpha",
+        "color": [0.35, 0.8, 1],
+        "edge_color": [0.05, 0.25, 0.65],
+        "from_bone": "WeaponBase",
+        "intensity": 3.2,
+        "noise": 0.25,
+        "t0": 0.14,
+        "t1": 0.32,
+        "tip_color": [0.95, 0.98, 1],
+        "to_bone": "WeaponTip",
+        "trail_s": 0.18
+      }
+    ],
+    "width": 960
+  },
+  "vfx_water_wave": {
+    "bloom": {
+      "intensity": 0.4,
+      "radius": 10,
+      "threshold": 1.1
+    },
+    "clip": "slash",
+    "end_frame": 54,
+    "fps": 30,
+    "height": 540,
+    "hitstops": [
+      {
+        "duration_s": 0.06,
+        "t": 0.24
+      }
+    ],
+    "lens": {
+      "motion_blur": 0
+    },
+    "light_keys": [
+      {
+        "frame": 4,
+        "point_lights": [
+          {
+            "id": "wave_glow",
+            "intensity": 0
+          }
+        ]
+      },
+      {
+        "frame": 8,
+        "point_lights": [
+          {
+            "id": "wave_glow",
+            "intensity": 2.2
+          }
+        ]
+      },
+      {
+        "frame": 18,
+        "point_lights": [
+          {
+            "id": "wave_glow",
+            "intensity": 0
+          }
+        ]
+      }
+    ],
+    "look_preset": "stylized_cel",
+    "material_keys": [
+      {
+        "emissive": [0, 0, 0],
+        "frame": 0,
+        "match": "*Blade*"
+      },
+      {
+        "emissive": [0.15, 0.65, 1],
+        "frame": 5,
+        "match": "*Blade*"
+      },
+      {
+        "emissive": [0, 0, 0],
+        "frame": 15,
+        "match": "*Blade*"
+      },
+      {
+        "frame": 7,
+        "match": "*Floor*",
+        "roughness": 0.75
+      },
+      {
+        "frame": 11,
+        "match": "*Floor*",
+        "roughness": 0.16
+      }
+    ],
+    "material_overrides": [
+      {
+        "match": "*Floor*",
+        "roughness": 0.75,
+        "shader": "wet_concrete"
+      }
+    ],
+    "model": "warrior.glb",
+    "op": "shot",
+    "output": "vfx_water_wave.mp4",
+    "point_lights": [
+      {
+        "color": [0.2, 0.75, 1],
+        "id": "wave_glow",
+        "intensity": 0,
+        "pos": [0.5, 0.9, 0.5],
+        "range": 5
+      }
+    ],
+    "renderer": "auto",
+    "start_frame": 0,
+    "tonemap_mode": "agx",
+    "vfx_particles": [
+      {
+        "alpha_erosion": 0.55,
+        "blend": "alpha",
+        "color": [[0.85, 0.96, 1], [0.1, 0.45, 0.85]],
+        "count": 26,
+        "edge_color": [0.95, 0.99, 1],
+        "gravity": 6.5,
+        "kind": "ink_puff",
+        "life_s": 0.55,
+        "pos": [0.8, 0.85, 0.4],
+        "size": [0.06, 0.16],
+        "soft_depth": 0.4,
+        "t0": 0.22
+      },
+      {
+        "blend": "alpha",
+        "color": [[0.15, 0.5, 0.75], [0.08, 0.28, 0.45]],
+        "kind": "decal",
+        "life_s": 1.8,
+        "opacity": 0.55,
+        "pos": [0.8, 0.02, 0.4],
+        "size": [1.1, 1.4],
+        "soft_depth": 0.5,
+        "t0": 0.28
+      }
+    ],
+    "vfx_trails": [
+      {
+        "blend": "alpha",
+        "color": [0.12, 0.65, 0.98],
+        "edge_color": [0.04, 0.22, 0.55],
+        "from_bone": "WeaponBase",
+        "intensity": 2.8,
+        "noise": 0.45,
+        "opacity": 0.9,
+        "t0": 0.16,
+        "t1": 0.38,
+        "tip_color": [0.92, 0.98, 1],
+        "to_bone": "WeaponTip",
+        "trail_s": 0.24
+      }
+    ],
+    "width": 960
+  },
+  "vfx_explosion": {
+    "bloom": {
+      "intensity": 0.55,
+      "radius": 14,
+      "threshold": 1
+    },
+    "clip": "rest",
+    "end_frame": 60,
+    "fps": 30,
+    "height": 540,
+    "impact_frames": [
+      {
+        "duration_frames": 3,
+        "kind": "shockwave_warp",
+        "radius_end": 0.8,
+        "radius_start": 0.05,
+        "ring_width": 0.12,
+        "strength": 0.7,
+        "t0": 0.1
+      }
+    ],
+    "light_keys": [
+      {
+        "frame": 2,
+        "point_lights": [
+          {
+            "id": "blast_flash",
+            "intensity": 0
+          }
+        ]
+      },
+      {
+        "frame": 3,
+        "point_lights": [
+          {
+            "id": "blast_flash",
+            "intensity": 4.2
+          }
+        ]
+      },
+      {
+        "frame": 12,
+        "point_lights": [
+          {
+            "id": "blast_flash",
+            "intensity": 0
+          }
+        ]
+      }
+    ],
+    "look_preset": "cine_golden_hour",
+    "model": "warrior.glb",
+    "op": "shot",
+    "output": "vfx_explosion.mp4",
+    "point_lights": [
+      {
+        "color": [1, 0.65, 0.25],
+        "id": "blast_flash",
+        "intensity": 0,
+        "pos": [0, 1, 0.5],
+        "range": 6.5
+      }
+    ],
+    "renderer": "auto",
+    "shake": {
+      "amplitude": 0.05,
+      "duration_f": 7,
+      "frame": 3
+    },
+    "start_frame": 0,
+    "tonemap_mode": "agx",
+    "vfx_fluid_2d": [
+      {
+        "center": [0, 0.5],
+        "color": [0.18, 0.14, 0.14],
+        "erode": 0.35,
+        "floor_y": 0,
+        "gas_n": 96,
+        "opacity": 0.85,
+        "rows": 24,
+        "size_m": 6,
+        "vel_n": 48,
+        "vents": [
+          {
+            "dose": 1.5,
+            "from": [0, 0.35, 0.5],
+            "radius": 0.55,
+            "t0": 0.08,
+            "t1": 0.32,
+            "to": [0, 1.35, 0.5],
+            "vel": [0, 2.2]
+          }
+        ],
+        "vorticity": 1.8
+      }
+    ],
+    "vfx_particles": [
+      {
+        "blend": "add",
+        "color": [[1, 0.95, 0.8], [1, 0.45, 0.1]],
+        "intensity": 3.4,
+        "kind": "ring",
+        "life_s": 0.28,
+        "pos": [0, 0.8, 0.5],
+        "size": [0.25, 2.2],
+        "t0": 0.1
+      },
+      {
+        "color": [[1, 0.9, 0.6], [1, 0.3, 0.05]],
+        "count": 42,
+        "floor_mode": "bounce",
+        "gravity": 11,
+        "intensity": 3.2,
+        "kind": "sparks",
+        "life_s": 0.65,
+        "pos": [0, 0.85, 0.5],
+        "size": [0.02, 0.05],
+        "t0": 0.1
+      },
+      {
+        "blend": "alpha",
+        "color": [[0.18, 0.12, 0.1], [0.06, 0.06, 0.06]],
+        "kind": "decal",
+        "life_s": 2,
+        "opacity": 0.65,
+        "pos": [0, 0.02, 0.5],
+        "size": [1.4, 1.6],
+        "soft_depth": 0.5,
+        "t0": 0.14
+      }
+    ],
+    "width": 960
+  },
+  "vfx_beam": {
+    "bloom": {
+      "intensity": 0.5,
+      "radius": 12,
+      "threshold": 1.1
+    },
+    "clip": "cast",
+    "end_frame": 54,
+    "fps": 30,
+    "height": 540,
+    "hitstops": [
+      {
+        "duration_s": 0.06,
+        "t": 0.22
+      }
+    ],
+    "light_keys": [
+      {
+        "frame": 1,
+        "point_lights": [
+          {
+            "id": "beam_flash",
+            "intensity": 0
+          }
+        ]
+      },
+      {
+        "frame": 6,
+        "point_lights": [
+          {
+            "id": "beam_flash",
+            "intensity": 1.2
+          }
+        ]
+      },
+      {
+        "frame": 8,
+        "point_lights": [
+          {
+            "id": "beam_flash",
+            "intensity": 3.2
+          }
+        ]
+      },
+      {
+        "frame": 22,
+        "point_lights": [
+          {
+            "id": "beam_flash",
+            "intensity": 0
+          }
+        ]
+      }
+    ],
+    "look_preset": "cine_anamorphic",
+    "model": "warrior.glb",
+    "op": "shot",
+    "output": "vfx_beam.mp4",
+    "point_lights": [
+      {
+        "color": [0.3, 0.85, 1],
+        "id": "beam_flash",
+        "intensity": 0,
+        "pos": [0.4, 1.2, 0.8],
+        "range": 5.5
+      }
+    ],
+    "renderer": "auto",
+    "shake": {
+      "amplitude": 0.025,
+      "duration_f": 8,
+      "frame": 7
+    },
+    "start_frame": 0,
+    "tonemap_mode": "agx",
+    "vfx_particles": [
+      {
+        "color": [[0.4, 0.9, 1], [0.95, 0.98, 1]],
+        "intensity": 2.6,
+        "kind": "ring",
+        "life_s": 0.18,
+        "pos": [0.3, 1.2, 0.4],
+        "size": [0.9, 0.12],
+        "t0": 0.05
+      },
+      {
+        "branches": 3,
+        "color": [[0.95, 0.98, 1], [0.2, 0.75, 1]],
+        "flicker_hz": 24,
+        "intensity": 3.4,
+        "jitter": 0.24,
+        "kind": "bolt",
+        "life_s": 0.55,
+        "pos": [0.3, 1.2, 0.4],
+        "t0": 0.22,
+        "taper_over_life": 0.45,
+        "target": [2.8, 0.9, 0.4]
+      },
+      {
+        "color": [[0.9, 0.98, 1], [0.25, 0.7, 1]],
+        "count": 28,
+        "gravity": 9,
+        "intensity": 3,
+        "kind": "sparks",
+        "life_s": 0.45,
+        "pos": [2.8, 0.9, 0.4],
+        "size": [0.02, 0.05],
+        "t0": 0.24
+      }
+    ],
+    "width": 960
+  },
+  "vfx_aura": {
+    "bloom": {
+      "intensity": 0.35,
+      "radius": 10,
+      "threshold": 1.1
+    },
+    "clip": "idle",
+    "end_frame": 60,
+    "fps": 30,
+    "height": 540,
+    "light_keys": [
+      {
+        "frame": 0,
+        "point_lights": [
+          {
+            "id": "aura_glow",
+            "intensity": 0.9
+          }
+        ]
+      },
+      {
+        "frame": 30,
+        "point_lights": [
+          {
+            "id": "aura_glow",
+            "intensity": 1.6
+          }
+        ]
+      },
+      {
+        "frame": 60,
+        "point_lights": [
+          {
+            "id": "aura_glow",
+            "intensity": 0.9
+          }
+        ]
+      }
+    ],
+    "look_preset": "cinematic_agx",
+    "material_keys": [
+      {
+        "emissive": [0.05, 0.15, 0.25],
+        "frame": 0,
+        "match": "*Body*"
+      },
+      {
+        "emissive": [0.2, 0.45, 0.65],
+        "frame": 30,
+        "match": "*Body*"
+      },
+      {
+        "emissive": [0.05, 0.15, 0.25],
+        "frame": 60,
+        "match": "*Body*"
+      }
+    ],
+    "model": "warrior.glb",
+    "op": "shot",
+    "output": "vfx_aura.mp4",
+    "point_lights": [
+      {
+        "color": [0.45, 0.85, 0.95],
+        "id": "aura_glow",
+        "intensity": 0.9,
+        "pos": [0, 0.6, 0],
+        "range": 3.5
+      }
+    ],
+    "renderer": "auto",
+    "start_frame": 0,
+    "tonemap_mode": "agx",
+    "vfx_particles": [
+      {
+        "blend": "alpha",
+        "color": [[0.4, 0.85, 1], [0.2, 0.5, 0.85]],
+        "intensity": 1.6,
+        "kind": "ring",
+        "life_s": 1.8,
+        "opacity": 0.65,
+        "pos": [0, 0.03, 0],
+        "size": [0.8, 1.15],
+        "soft_depth": 0.4,
+        "t0": 0
+      },
+      {
+        "blend": "alpha",
+        "color": [[0.7, 0.95, 1], [0.25, 0.65, 1]],
+        "count": 20,
+        "gravity": -1.1,
+        "intensity": 1.8,
+        "kind": "embers",
+        "life_s": 1.2,
+        "pos": [0, 0.15, 0],
+        "size": [0.015, 0.04],
+        "t0": 0,
+        "t1": 1.8
+      },
+      {
+        "blend": "alpha",
+        "color": [[0.2, 0.55, 0.75], [0.08, 0.25, 0.45]],
+        "kind": "decal",
+        "life_s": 1.9,
+        "opacity": 0.35,
+        "pos": [0, 0.02, 0],
+        "size": [1, 1.25],
+        "soft_depth": 0.5,
+        "t0": 0.05
+      }
+    ],
+    "width": 960
+  },
+  "beat_sync_cutscene": {
+    "actions": [
+      {
+        "name": "trailer",
+        "steps": [
+          {
+            "audio": "bgm.wav",
+            "fps": 30,
+            "id": "beats",
+            "op": "beat-detect"
+          },
+          {
+            "camera": {
+              "fov_deg": 35,
+              "pos": [0.9, 1.3, 2.6],
+              "target": [0, 0.9, 0]
+            },
+            "id": "qa_cam",
+            "model": "character.glb",
+            "op": "framing-qa"
+          },
+          {
+            "end_frame": 30,
+            "id": "shot_a",
+            "look_preset": "cine_anamorphic",
+            "model": "character.glb",
+            "only_if_pass": "@qa_cam",
+            "op": "shot",
+            "start_frame": 0
+          },
+          {
+            "audio_tracks": [
+              {
+                "audio": "bgm.wav",
+                "volume": 0.9
+              }
+            ],
+            "clips": [
+              {
+                "video": "@shot_a"
+              }
+            ],
+            "id": "final",
+            "op": "edit"
+          }
+        ],
+        "version": "v1"
+      }
+    ],
+    "op": "batch",
+    "root_dir": "results/cutscene"
+  },
+  "async_qa_gated_batch": {
+    "actions": [
+      {
+        "name": "hero",
+        "steps": [
+          {
+            "compact": true,
+            "id": "qa",
+            "model": "actor.glb",
+            "op": "mesh-qa",
+            "stage": 3
+          },
+          {
+            "async": true,
+            "end_frame": 60,
+            "id": "render",
+            "look_preset": "cinematic_agx",
+            "model": "actor.glb",
+            "only_if_pass": "@qa",
+            "op": "shot",
+            "start_frame": 0
+          }
+        ],
+        "version": "v1"
+      }
+    ],
+    "op": "batch",
+    "root_dir": "results/async_job"
+  }
+}
