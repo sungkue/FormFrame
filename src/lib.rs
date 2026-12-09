@@ -3,15 +3,18 @@ mod assemble;
 mod audio;
 mod autorig;
 mod autostart;
+mod autotune;
 mod bake;
 mod batch;
 mod buffers;
 mod clip_edit;
 mod constraints;
+pub mod contract_types;
 pub mod discovery;
 mod dynamics;
 mod edit;
 mod environment;
+pub mod explore;
 pub mod ext;
 pub mod film;
 mod fluid2d;
@@ -24,6 +27,7 @@ pub mod image;
 pub mod img_decode;
 mod jobs;
 pub mod json;
+pub mod ledger;
 mod kinematics;
 mod landmarks;
 mod material;
@@ -41,9 +45,11 @@ mod motion_sheet;
 mod multiview;
 pub mod noise;
 mod observation;
+pub mod override_merge;
 pub mod ops;
 pub mod parallel;
 mod physics;
+pub mod probe;
 mod pose_synth;
 pub mod quality;
 mod reach;
@@ -56,6 +62,7 @@ mod retopo;
 pub mod rig;
 pub mod server;
 mod shadow;
+pub mod shader_contract;
 mod shape_diff;
 mod shell;
 pub mod shot;
@@ -442,6 +449,19 @@ fn entry() -> R<()> {
                 && std::env::var("FORMFRAME_NO_PIN").as_deref() != Ok("1"))
     };
     let pipe = setting(option(&mut args, "--pipe")?, "FORMFRAME_PIPE")?;
+    let mut gate = autotune::GateOpts {
+        // Intentional looks exempted from the shot probe, e.g. `--allow chromatic_skew,hero_occlusion`.
+        allow: option(&mut args, "--allow")?
+            .map(|s| s.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect())
+            .unwrap_or_default(),
+        scope: option(&mut args, "--scope")?,
+        overrides: option(&mut args, "--override")?,
+        out_patch: option(&mut args, "--out-patch")?.map(PathBuf::from),
+        pick_cell: option(&mut args, "--pick-cell")?
+            .map(|n| n.parse::<usize>().ok().filter(|n| (1..=9).contains(n)).ok_or("--pick-cell expects 1..9"))
+            .transpose()?,
+        ..Default::default()
+    };
     let renderer = setting(option(&mut args, "--renderer")?, "FORMFRAME_RENDERER")?;
     if let Some(ref mode) = renderer {
         system::set_default_renderer(mode)?;
@@ -513,8 +533,10 @@ fn entry() -> R<()> {
         args.retain(|s| s != "--compact")
     }
     let dry = args.iter().any(|a| a == "--dry-run");
+    gate.is_final = args.iter().any(|a| a == "--final");
     args.retain(|a| {
         a != "--dry-run"
+            && a != "--final"
             && a != "--json"
             && a != "--human"
             && a != "--auto-start"
@@ -523,6 +545,25 @@ fn entry() -> R<()> {
     if args.first().map(String::as_str) == Some("tool") {
         return run_tool(&args[1..]);
     }
+    // One runtime per standalone process, reused when the autotune gate renders explore cells.
+    let mut runtime = None;
+    let mut send = |j: &J| -> R<J> {
+        if !standalone {
+            return server::request(j, auto_start, launch_opts);
+        }
+        if runtime.is_none() {
+            if pipe.is_some() {
+                server::pipe_name(pipe.as_deref())?;
+            }
+            let (threads, renders) = limits.unwrap();
+            system::init(threads, pin, cpu_pct, standalone, mem_mb)?;
+            runtime = Some(server::Runtime::new(threads, renders));
+        }
+        let rt = runtime.as_ref().unwrap();
+        let response = server::response(j, rt, 0.0);
+        rt.jobs.wait_until_idle();
+        Ok(response)
+    };
     match args.first().map(String::as_str) {
         Some("schema") if args.len() == 1 => {
             println!("{}", discovery::full_schema_json());
@@ -543,37 +584,14 @@ fn entry() -> R<()> {
                 job["dry_run"] = J::Bool(true);
             }
             ops::resolve(&mut job, &std::env::current_dir()?)?;
-            let response = if standalone {
-                if pipe.is_some() {
-                    server::pipe_name(pipe.as_deref())?;
-                }
-                let (threads, renders) = limits.unwrap();
-                system::init(threads, pin, cpu_pct, standalone, mem_mb)?;
-                let rt = server::Runtime::new(threads, renders);
-                let response = server::response(&job, &rt, 0.0);
-                rt.jobs.wait_until_idle();
-                response
-            } else {
-                server::request(&job, auto_start, launch_opts)?
-            };
+            let response = autotune::run(&job, None, &gate, &mut send)?;
             server::print_response(&job, response)
         }
         Some(_) if args.len() == 2 || (standalone && args.len() == 1) => {
             let operation = (args.len() == 2 && args[0] != "submit").then(|| args[0].as_str());
             let job = read_job(Path::new(args.last().unwrap()), operation, dry)?;
-            let response = if standalone {
-                if pipe.is_some() {
-                    server::pipe_name(pipe.as_deref())?;
-                }
-                let (threads, renders) = limits.unwrap();
-                system::init(threads, pin, cpu_pct, standalone, mem_mb)?;
-                let rt = server::Runtime::new(threads, renders);
-                let response = server::response(&job, &rt, 0.0);
-                rt.jobs.wait_until_idle();
-                response
-            } else {
-                server::request(&job, auto_start, launch_opts)?
-            };
+            let job_path = Path::new(args.last().unwrap());
+            let response = autotune::run(&job, (job_path != Path::new("-")).then_some(job_path), &gate, &mut send)?;
             server::print_response(&job, response)
         }
         _ => fail(
