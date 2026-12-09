@@ -1,10 +1,27 @@
 mod common;
 use common::png::write_png_rgba;
-use common::run_json_res;
-
-use common::{esc_path as jstr, mae_rgb, png::decode_png_rgb24, run_json, TempDir};
+use common::{esc_path as jstr, mae_rgb, png::decode_png_rgb24, run_cli, TempDir};
 use std::{fs, path::Path};
 
+// This file's runs keep `--cpu-pct 100` (no CPU cap, full thread count), as before the shared harness.
+fn run_json_res(job: &str) -> (bool, String, String) {
+    let out = run_cli(
+        &["submit", "--standalone", "--cpu-pct", "100", "--json", "-"],
+        Some(job),
+        None,
+    );
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn run_json(job: &str) -> String {
+    let (ok, stdout, stderr) = run_json_res(job);
+    assert!(ok, "formframe failed:\nstdout: {stdout}\nstderr: {stderr}");
+    stdout
+}
 
 fn has_gpu(dir: &Path) -> bool {
     let model = dir.join("probe.glb");
