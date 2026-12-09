@@ -1,4 +1,4 @@
-use crate::{Output, R, fail, json::*};
+use crate::{Output, R, fail, json::*, ops::CamerasOut};
 use std::{
     collections::BTreeMap,
     fs,
@@ -305,7 +305,7 @@ pub fn preflight(j: &J) -> R<()> {
             if op == "shot" || crate::ops::batch_product(op, &spec["mode"]).is_some() {
                 spec["output"] = st("@planned");
             }
-            if op == "start" {
+            if crate::ops::cameras_out(op) == CamerasOut::Field {
                 spec["cameras"] = st("@planned");
             }
             if spec["output_json"] != J::Null {
@@ -642,14 +642,16 @@ fn step_run(
         a.remove("async");
         a.remove("only_if_pass");
     }
-    for &k in crate::ops::find(&op).map_or(&[][..], |d| d.batch_defaults) {
+    let def = crate::ops::lookup(&op).and_then(|o| o.def());
+    for &k in def.map_or(&[][..], |d| d.batch_defaults) {
         if step[k] == J::Null && action[k] != J::Null {
             step[k] = action[k].clone();
         }
     }
-    if op == "batch" {
+    if def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch)) {
         return fail("nested batches unsupported");
     }
+    let cameras = def.map_or(CamerasOut::None, |d| d.cameras);
     substitute(&mut step, &done, dry || (blocked && allow_queue))?;
     let receipt = folder.join("steps").join(format!("{id}.receipt.json"));
     let product = if op == "forma" {
@@ -681,7 +683,7 @@ fn step_run(
     if media || (op == "shot" && !crate::shot::tracks_only(&step)) {
         step["output"] = pathval(&product)
     }
-    if op == "start" {
+    if cameras == CamerasOut::Field {
         let p = folder.join("sheets").join(format!("{id}.cameras.json"));
         step["cameras"] = pathval(&p);
         files.push(p)
@@ -703,12 +705,10 @@ fn step_run(
         ("product", pathval(&product)),
         (
             "cameras",
-            if op == "start" {
-                step["cameras"].clone()
-            } else if op == "calibrate-camera" {
-                pathval(&product)
-            } else {
-                J::Null
+            match cameras {
+                CamerasOut::None => J::Null,
+                CamerasOut::Field => step["cameras"].clone(),
+                CamerasOut::Product => pathval(&product),
             },
         ),
     ]);
