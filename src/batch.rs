@@ -173,9 +173,11 @@ fn digest(job: &J) -> R<String> {
             || ((job["frame"] != J::Null || job["format"].s().ok() == Some("png_seq"))
                 && job["background"]["image"] == J::Null
                 && job["audio"] == J::Null
-                && !job["vfx_trails"]
-                    .list()
-                    .is_ok_and(|l| l.iter().any(|x| x["texture"] != J::Null))
+                && !["vfx_trails", "ribbon_trails"].iter().any(|k| {
+                    job[*k]
+                        .list()
+                        .is_ok_and(|l| l.iter().any(|x| x["texture"] != J::Null))
+                })
                 && !job["vfx_particles"]
                     .list()
                     .is_ok_and(|l| l.iter().any(|x| x["texture"] != J::Null))));

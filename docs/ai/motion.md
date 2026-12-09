@@ -13,6 +13,13 @@
 3. **4족 자동 매핑**: `front_left_paw` 키포인트 존재 시 자동 4족 모드(3점 척추 `back_middle`, 골반/머리 `lateral` 롤, 중앙값 스케일, `pole_space: "local"`)로 진입한다.
 4. **타격 프레임 보호 & `motion_diff`**: `hit_frame ± hit_protect`로 타격 포즈 훼손을 막고, 모션 변경 명령은 핵심 본의 `fwd`/`right`/`up` 변위·경고 요약(`motion_diff`)과 `checkpoint_id`를 반환해 `undo`/`motion-sheet`와 폐쇄 루프를 구성한다.
 5. **바인드 포즈 참조**: `"clip": "@rest"`는 클립 없는 바인드 포즈를 뜻한다.
+6. **클립 잇기 관성 전환 (`clip-edit.append_clips`, `shot.actors[].beats[].transition_mode`)**: `append_clips: [{clip, transition_mode: "inertialize"|"snap", transition_frames}]`는 같은 모델의 클립을 베이스 뒤에 붙인다(루트 재배치 없음). `inertialize`(기본)는 이음새에서 A 끝 두 프레임과 B 앞 두 프레임으로 본별 위치·회전 오프셋과 오프셋 속도를 한 번 잡고, 5차 다항식(x0·v0 유지, `transition_frames` 뒤 x=v=a=0)으로 B 위에서 소멸시킨다. `inertialize`는 B[0]을 생략하고 이어 붙이며 `snap`은 B의 모든 프레임을 붙인다. `shot`의 비트는 `transition_mode: "inertialize"` + `transition_frames`(shot fps 기준)로 같은 감쇠를 쓰며 `crossfade_s`와 함께 쓸 수 없다.
+7. **애디티브 레이어 (`clip-edit.additive_layers`, `shot.actors[].additive_layers`)**: `[{clip, ref: "first_frame"|"@rest", weight(0~2), bones?, include_children?, loop?, from_frame?, to_frame?}]`. 로컬 델타 `ref⁻¹·clip`을 베이스 위에 가중으로 덧입힌다(숨쉬기·움찔·시선 미세 회전). **실행 순서: `additive_layers` → `ik_targets` → `reach_ik`(`hand_to_prop`/`prop_to_hand` 그립)**. 그립 정확도는 gate로 확인한다. `shot`에서는 로컬 포즈 단계에서 적용되어 `actors[].ik_targets`보다 먼저 평가된다.
+   ```json
+   {"op":"clip-edit","model":"hero.glb","source_clip":"Idle","clip":"Idle_Combo","output":"out.glb",
+    "append_clips":[{"clip":"Swing","transition_mode":"inertialize","transition_frames":8}],
+    "additive_layers":[{"clip":"Breathe","ref":"first_frame","weight":0.8,"bones":["Spine1"],"include_children":true}]}
+   ```
 
 ---
 
@@ -77,7 +84,7 @@
   "compress_tol_deg": 0.2
 }
 ```
-- **편집 적용 순서**: `source_clip`/`keyposes` → `layer` → `deltas` → `hand_poses` → `breathing`/`idle_sway`/`look_at` → `smooth_spans` → `mirror` → `ik_targets` → `loop_blend_frames` → `reach_ik` → `bake_physics` → `morph_keys` → `compress_tol_deg`.
+- **편집 적용 순서**: `source_clip`/`keyposes` → `layer` → `deltas` → `hand_poses` → `breathing`/`idle_sway`/`look_at` → `smooth_spans` → `mirror` → `additive_layers` → `ik_targets` → `loop_blend_frames` → `reach_ik` → `bake_physics` → `morph_keys` → `compress_tol_deg`.
 
 ### 레시피 4b — `clip-edit.reach_ik` 손 도달 IK · 소품 고정 · 그립 포즈 (+ 즉시 Gate)
 ```json

@@ -1,4 +1,4 @@
-use crate::{R, fail, image::Image, json::*, math::V};
+use crate::{R, fail, image::Image, json::*, math::V, render_types::EnvSource};
 use std::process::{Command, Stdio};
 
 pub mod atmosphere;
@@ -107,6 +107,8 @@ pub struct Film {
     tone_mode: ToneMode,
     pub exposure: f64,
     pub transparent: bool,
+    /// `background: "vacuum"`: black backdrop and a vacuum/planetshine reflection environment
+    vacuum: bool,
     pub ssr: Option<f64>,
     pub ssgi: Option<f64>,
     pub npr: crate::material::NprStyle,
@@ -209,6 +211,7 @@ impl Film {
         let mut sky = None;
         let mut background = None;
         let mut transparent = false;
+        let mut vacuum = false;
         match if crate::shot::tracks_only(j) {
             &J::Null
         } else {
@@ -217,6 +220,10 @@ impl Film {
             J::Null => (),
             J::Str(s) if s == "transparent" => {
                 transparent = true;
+                gradient = Some([[0; 3]; 2])
+            }
+            J::Str(s) if s == "vacuum" => {
+                vacuum = true;
                 gradient = Some([[0; 3]; 2])
             }
             c @ J::Arr(_) => gradient = Some([color(c)?; 2]),
@@ -709,6 +716,7 @@ impl Film {
             tone_mode,
             exposure,
             transparent,
+            vacuum,
             ssr,
             ssgi,
             npr,
@@ -910,16 +918,19 @@ impl Film {
         }
         hdr
     }
-    pub fn environment_colors(&self) -> Option<[V; 2]> {
+    pub fn environment_source(&self) -> EnvSource {
+        if self.vacuum {
+            return EnvSource::Vacuum;
+        }
         if self.transparent {
-            return None;
+            return EnvSource::STUDIO;
         }
         let linear = srgb_table();
         if let Some(ends) = self.gradient {
-            return Some(ends.map(|rgb| rgb.map(|v| linear[v as usize] as f64).into()));
+            return EnvSource::Gradient(ends.map(|rgb| rgb.map(|v| linear[v as usize] as f64).into()));
         }
-        self.background.as_ref().map(|img| {
-            [0, img.h - 1].map(|y| {
+        self.background.as_ref().map_or(EnvSource::STUDIO, |img| {
+            EnvSource::Gradient([0, img.h - 1].map(|y| {
                 let mut sum = [0.; 3];
                 for x in 0..16 {
                     let i = 3 * (y * img.w + (2 * x + 1) * img.w / 32);
@@ -928,7 +939,7 @@ impl Film {
                     }
                 }
                 sum.into()
-            })
+            }))
         })
     }
 

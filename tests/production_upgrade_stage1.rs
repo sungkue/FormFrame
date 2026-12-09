@@ -656,10 +656,10 @@ fn gltf_jpeg_textures_and_override_material_cpu_and_gpu() {
         (n, sr / d, sg / d, sb / d)
     };
 
-    // 1) CPU default shot on GLB with embedded JPEG bufferView
+    // 1) Explicit CPU shot on GLB with embedded JPEG bufferView
     let cpu_png = tmp.path().join("emb_cpu.png");
     let out_cpu = run_json(&format!(
-        r#"{{"op":"shot","model":"{}","camera":{{"pos":[0,0.6,2.4],"target":[0,0.5,0],"fov_deg":40}},"floor":false,"frame":0,"width":96,"height":96,"output":"{}"}}"#,
+        r#"{{"op":"shot","model":"{}","renderer":"cpu","camera":{{"pos":[0,0.6,2.4],"target":[0,0.5,0],"fov_deg":40}},"floor":false,"frame":0,"width":96,"height":96,"output":"{}"}}"#,
         esc_path(&glb),
         esc_path(&cpu_png)
     ));

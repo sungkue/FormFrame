@@ -35,6 +35,7 @@ const DOMAINS: &[DomainSpec] = &[
             "Use compact: true (--compact) on forma and mesh-qa to keep clean results concise.",
             "mesh-qa / shape-diff never mutate geometry silently (report metrics, spans, and suggested_patches only).",
             "Follow 5-stage master gate: forma -> mesh-qa(1..2) -> mesh-polish -> mesh-qa(3) -> retopo(only_if_pass) -> bake-maps -> mesh-qa(4).",
+            "mesh-polish: simplify_target_ratio or simplify_max_tris, max_geometric_error, lock_borders, preserve_uv_seams, optimize_vertex_cache.",
         ],
         pipelines: &[
             "forma -> mesh-qa(stage:3) -> mesh-polish -> mesh-qa(stage:3) -> retopo(unwrap_uv:true) -> bake-maps(curvature,cavity,edge_wear) -> mesh-qa(stage:4)",
@@ -80,6 +81,7 @@ const DOMAINS: &[DomainSpec] = &[
         invariants: &[
             "Always resolve bone/root names via inspect(compact:true) rather than guessing skeleton naming.",
             "Preserve combat hit clarity in retarget/clip-edit with hit_frame +/- hit_protect locking.",
+            "clip-edit append_clips supports inertialization; additive_layers run before ik_targets and reach_ik.",
             "undo restores bone rest and clip channel delta snapshots without copying heavy mesh buffers.",
         ],
         pipelines: &[
@@ -104,7 +106,8 @@ const DOMAINS: &[DomainSpec] = &[
         ],
         invariants: &[
             "Start with look_preset (studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight) and override only needed fields.",
-            "Use quality='fast' or look_preset='preview_fast' during iteration; switch to quality='high' and --renderer gpu|auto for final renders.",
+            "ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
+            "Use quality='fast' or look_preset='preview_fast' during iteration; switch to quality='high' for final renders. renderer defaults to auto (GPU first, CPU fallback with result.renderer_fallback); force renderer:'cpu' for bit-deterministic 0-VRAM output.",
             "Check zebra and curvature AOV passes with modeling_catchlight before final beauty renders on hard-surface models.",
         ],
         pipelines: &[
@@ -875,6 +878,23 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
                 map.insert("export_pngs".into(), J::Bool(true));
             }
         }
+        "clip-edit" => {
+            if !minimal {
+                map.insert("source_clip".into(), st("Idle"));
+                map.insert(
+                    "append_clips".into(),
+                    arr([obj([
+                        ("clip", st("Walk")),
+                        ("transition_mode", st("inertialize")),
+                        ("transition_frames", num(8)),
+                    ])]),
+                );
+                map.insert(
+                    "additive_layers".into(),
+                    arr([obj([("clip", st("Sway")), ("weight", J::Num(1.0))])]),
+                );
+            }
+        }
         "shot" => {
             map.entry("model".into()).or_insert_with(|| st("actor.glb"));
             map.entry("output".into()).or_insert_with(|| st("shot.png"));
@@ -1293,6 +1313,14 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
                     ("color", nums([0.95, 0.25, 0.15])),
                     ("intensity", J::Num(3.5)),
                     ("trail_s", J::Num(0.18)),
+                ])]),
+            ),
+            (
+                "ribbon_trails",
+                arr([obj([
+                    ("bone", st("WeaponBase")),
+                    ("to_bone", st("WeaponTip")),
+                    ("subdivisions", num(4)),
                 ])]),
             ),
             ("output", st("action_vfx.mp4")),
