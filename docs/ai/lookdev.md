@@ -2,6 +2,8 @@
 
 > **CLI 드릴다운**: `formframe tool domain lookdev --json` | `formframe tool describe --op <op> --fields look_preset,camera,terrain --json` | `formframe tool template cinematic_shot --json`
 > **선택적 VFX 연출 가이드(비강제)**: 고퀄리티 이펙트 설계·수치 기준·물/파도 7단 셰이더·증상 처방이 필요할 때만 [vfx/GUIDE.md](vfx/GUIDE.md) ([recipes.md](vfx/recipes.md) · [diagnosis.md](vfx/diagnosis.md)) 및 `tool template vfx_slash|vfx_water_wave|vfx_explosion|vfx_beam|vfx_aura` 참고.
+> **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [노화·젖음](craft/surface/pbr-aging-wetness.md) · [털·이끼](craft/surface/fur-rug-moss.md) · [수묵·셀](craft/surface/npr-ink-and-cel.md) · [파편](craft/physics/rigid-debris-and-mass.md) · [연기·물](craft/physics/fluid-smoke-and-water.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
+> 애드인 분기(Tier S / Tier A): [우주 천체](craft/addins/cosmos-astrophysics.md) · [타격 접촉면](craft/addins/terra-2way-fsi.md)
 
 ## 소속 명령 (7개)
 - **`shot`**: 단일 스틸 PNG / MP4 / `png_seq` 핵심 렌더러 (CPU 결정론 & `--renderer gpu|auto` OpenGL 가속, 6종 AOV, 시네마틱 `look_preset`/`lens`/`atmosphere`/`terrain`/`instances`, NPR 수묵·셀, 120Hz 물리, 범용 VFX).

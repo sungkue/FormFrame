@@ -35,6 +35,12 @@ pub(crate) struct GpuCaps {
 static GPU_LEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) type GpuLease = std::sync::MutexGuard<'static, ()>;
 
+/// Runs `f` on a throwaway headless GL context with the shared fullscreen vertex shader (for `shader-check`).
+pub fn with_scratch_gl<T>(f: impl FnOnce(&gl::Gl, &str) -> T) -> Result<T, String> {
+    let (gl, _caps, _ctx) = backend::create_context()?;
+    Ok(f(&gl, shaders::FULLSCREEN_VS))
+}
+
 pub(crate) fn lease_gpu() -> GpuLease {
     GPU_LEASE.lock().unwrap_or_else(|p| p.into_inner())
 }

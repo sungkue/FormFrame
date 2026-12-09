@@ -1,6 +1,7 @@
 # FormFrame Domain Guide: `pipeline` (7 ops)
 
 > **CLI 드릴다운**: `formframe tool domain pipeline --json` | `formframe tool describe --op <op> [--fields a,b] --json` | `formframe tool template async_qa_gated_batch --json`
+> **선택적 Craft 카드(Opt-In)**: `score`·`diff` 게이트의 합격 기준과 센서 사각지대는 카드마다 다르다. 필요한 카드 1~2개만 [craft/INDEX.md](craft/INDEX.md)에서 고른다.
 
 ## 소속 명령 (7개)
 - **`batch`**: DAG 병렬 다단계 파이프라인 (`@step_id` 참조, `only_if_pass: "@qa"`, `async: true`, `max_parallel: 1..=256`, SHA-256 캐시).
