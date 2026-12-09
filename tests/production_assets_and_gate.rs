@@ -1,6 +1,6 @@
 mod common;
 use common::json::result_slice;
-use common::{bin, esc_path, run_cli, run_json, TempDir, json::{parse_json as parse_root, Val}, png::decode_png_rgb24, glb::{build_glb, push_pad4, push_f32 as push_f32_slice, push_u16 as push_u16_slice, mat4_trans as mat4_translation}};
+use common::{bin, esc_path, run_cli, run_json, TempDir, json::{parse_result, Val}, png::decode_png_rgb24, glb::{build_glb, push_pad4, push_f32 as push_f32_slice, push_u16 as push_u16_slice, mat4_trans as mat4_translation}};
 
 use std::{
     fs,
@@ -12,23 +12,11 @@ use std::{
 
 trait ValExtras {
     fn as_u64(&self) -> u64;
-    fn as_arr_or_empty(&self) -> &[Val];
     fn str_or_empty(&self) -> &str;
 }
 impl ValExtras for Val {
     fn as_u64(&self) -> u64 { self.as_f64().round() as u64 }
-    fn as_arr_or_empty(&self) -> &[Val] { match self { Val::Arr(a) => a, _ => &[] } }
     fn str_or_empty(&self) -> &str { match self { Val::Str(s) => s, _ => "" } }
-}
-
-fn parse_json(s: &str) -> Val {
-    let root = parse_root(s);
-    let res = root.get("result");
-    if *res != Val::Null {
-        res.clone()
-    } else {
-        root
-    }
 }
 
 
@@ -601,7 +589,7 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
         r#"{{"op":"score","model":"{}","clip":"crouch_walk","fps":20,"config":{{"floor_y":0.0}}}}"#,
         esc_path(&glb)
     ));
-    let adv = parse_json(&adv_str);
+    let adv = parse_result(&adv_str);
     assert!(
         (adv.get("score_measured_100").as_f64() - 100.0).abs() < 1e-6,
         "expected 100% measured pass on Mixamo crouch+walk: {adv_str}"
@@ -615,7 +603,7 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
         r#"{{"op":"score","model":"{}","clip":"crouch_walk","fps":20,"config":{{"floor_y":0.0}},"output_mode":"gate"}}"#,
         esc_path(&glb)
     ));
-    let gate_pass = parse_json(&gate_pass_str);
+    let gate_pass = parse_result(&gate_pass_str);
     let gate_pass_slice = result_slice(&gate_pass_str);
     assert_eq!(gate_pass.get("status").as_str(), "PASS");
     assert_eq!(*gate_pass.get("failures"), Val::Null);
@@ -625,7 +613,7 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
         r#"{{"op":"score","model":"{}","clip":"real_fall","fps":30,"output_mode":"gate"}}"#,
         esc_path(&glb)
     ));
-    let fall_gate = parse_json(&fall_gate_str);
+    let fall_gate = parse_result(&fall_gate_str);
     let fall_gate_slice = result_slice(&fall_gate_str);
     assert_eq!(fall_gate.get("status").as_str(), "FAIL", "real_fall gate: {fall_gate_str}");
     assert!(fall_gate_slice.len() <= 1800, "fall gate output exceeded 1800 bytes: {}", fall_gate_slice.len());
@@ -847,7 +835,7 @@ fn standalone_inspect_cold_start_under_one_second() {
         "standalone inspect cold-start took {:.3}s (> 1.0s)",
         elapsed.as_secs_f64()
     );
-    let v = parse_json(&out_str);
+    let v = parse_result(&out_str);
     assert_eq!(v.get("auto_rig").get("standard").as_str(), "mixamo");
     assert_eq!(v.get("clips").as_arr()[0].get("name").as_str(), "Walk90");
     assert_eq!(v.get("textures").as_arr()[0].get("width").as_u64(), 16);
@@ -858,7 +846,7 @@ fn standalone_inspect_cold_start_under_one_second() {
         r#"{{"op":"inspect","model":"{}","deep":true}}"#,
         esc_path(&glb)
     ));
-    let deep = parse_json(&deep_str);
+    let deep = parse_result(&deep_str);
     assert_ne!(*deep.get("mesh_health"), Val::Null);
 }
 
@@ -943,7 +931,7 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
         "score gate output exceeded 1800 bytes ({}): {gate_slice}",
         gate_slice.len()
     );
-    let g = parse_json(&gate_out);
+    let g = parse_result(&gate_out);
     assert_eq!(g.get("status").as_str(), "FAIL");
     let failures = g.get("failures").as_arr();
     assert!(!failures.is_empty());
@@ -968,7 +956,7 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
         esc_path(&clean_glb)
     ));
     assert!(result_slice(&mqa_out).len() <= 1800);
-    let mqa = parse_json(&mqa_out);
+    let mqa = parse_result(&mqa_out);
     assert_eq!(mqa.get("status").as_str(), "PASS", "mqa_out: {mqa_out}");
 
     // framing-qa in gate mode
@@ -1034,7 +1022,7 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
             r#"{{"op":"score","model":"{}","clip":"stretch","fps":30,"output_mode":"gate"{extra}}}"#,
             esc_path(&glb)
         ));
-        (parse_json(&out), out)
+        (parse_result(&out), out)
     };
     let (named, named_s) = stretch_gate(r#","allow_bone_stretch":["mixamorig:Spine"]"#);
     assert!(
@@ -1066,7 +1054,7 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
     };
 
     let base_s = run_json(&fall_job(""));
-    let base = parse_json(&base_s);
+    let base = parse_result(&base_s);
     assert_eq!(base.get("status").as_str(), "FAIL", "{base_s}");
     let fall = base
         .get("failures")
@@ -1088,7 +1076,7 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
         )
     };
     let plank_s = run_json(&plank_job(""));
-    let plank = parse_json(&plank_s);
+    let plank = parse_result(&plank_s);
     assert_eq!(plank.get("status").as_str(), "FAIL", "{plank_s}");
     assert!(
         plank.get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"),
@@ -1096,14 +1084,14 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
     );
     for extra in [r#","allow_fall":true"#, r#","config":{"allow_fall":true}"#] {
         let s = run_json(&plank_job(extra));
-        let g = parse_json(&s);
+        let g = parse_result(&s);
         assert_eq!(g.get("status").as_str(), "PASS", "allow_fall{extra} did not pass: {s}");
         assert_eq!(*g.get("failures"), Val::Null);
     }
 
     // User role map wins over the Mixamo auto-resolver (reaches the fall detector too).
     let user_s = run_json(&fall_job(r#","humanoid_rig":{"pelvis":"mixamorig:Spine"}"#));
-    let user = parse_json(&user_s);
+    let user = parse_result(&user_s);
     assert!(
         user.get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"
             && f.get("target").str_or_empty() == "mixamorig:Spine"),
@@ -1127,7 +1115,7 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
         esc_path(&glb)
     ));
     assert!(
-        parse_json(&crouch_s).get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"),
+        parse_result(&crouch_s).get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"),
         "kinetics ignored humanoid_rig override: {crouch_s}"
     );
 
@@ -1140,7 +1128,7 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
     ] {
         let s = run_json(&fall_job(&extra));
         assert!(
-            parse_json(&s).get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"
+            parse_result(&s).get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"
                 && f.get("target").str_or_empty() == "mixamorig:Spine"),
             "humanoid_rig{extra} not applied: {s}"
         );
