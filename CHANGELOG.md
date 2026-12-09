@@ -4,6 +4,11 @@ All notable changes to **FormFrame** are documented in this file.
 
 ## [Unreleased] - 2026-12-08
 
+### Changed — Renderer and documentation
+- **Behavior change:** default `renderer` is now `auto`: probe the GPU first and fall back to CPU without error when unsupported; `shot` reports the reason in `renderer_fallback`. For bit determinism use `--renderer cpu` or `"renderer":"cpu"`. Explicit `gpu` and `custom_shader` still require a working GPU.
+- **Fixed:** concurrent `shot` renders (batch `max_parallel`, daemon `--renders`) shared the single GL worker and failed with `GPU worker has no active shot` (or rendered with another shot's setup). A process-wide GPU lease now serializes GPU shots; concurrent `auto` shots fall back to CPU with `renderer_fallback: "GPU busy with another shot"`.
+- Updated the schema `renderer` default and description, documented 41 operations including `shell`, and synchronized top-level guides. Added the [GPU guide](docs/ai/gpu.md).
+
 ### Added — Core Engine Feature Upgrades
 - **Reach IK, Prop Locking & Grip Poses (`clip-edit`)**:
   - Added `reach_ik[]`: analytical two-bone arm IK (rotation-only, zero bone stretch) with humanoid `arm` auto-chain, torso-frame auto elbow pole, soft-reach damping, optional clavicle assist, `hand_offset` + `target_rotation`/`rel_rotation` wrist alignment, `palm_clearance_cm` surface-normal offset, and `unreachable_deficit_cm` reporting.
@@ -42,7 +47,7 @@ All notable changes to **FormFrame** are documented in this file.
   - Added character-relative `motion_diff` summaries and advisory biomechanical warnings, plus on-demand CPU 2×2 `motion-sheet` contact sheets (`[FRONT | RIGHT / TOP | ISO]`).
 - **Zero-Crate Headless OpenGL 4.3/3.3+ GPU Renderer & Hardware H.264 Priority (`shot`, `--renderer`)**:
   - Added dynamic OS FFI OpenGL 4.3/3.3+ GPU pipeline (`src/gpu/{mod.rs,gl.rs,wgl.rs,egl.rs,stub.rs,shaders.rs,pipeline.rs}`) supporting directional & local cubemap/spot shadows, analytic floor, procedural sky, 12 procedural shaders, NPR outlines/ramps, SSR, SSGI, SSAO, bloom, DoF, volumetric scatter, god rays, AgX/ACES grading, VFX trails/particles/`ghost_trail`/`impact_frames`, readability mask packing, and 6 AOV passes.
-  - Added `--renderer cpu|gpu|auto` CLI flag, `FORMFRAME_RENDERER` environment variable, `shot.renderer` field, and result metadata (`renderer`, `gpu_device`, `renderer_fallback`), preserving `"cpu"` as the default for zero-VRAM bit determinism and falling back cleanly to CPU on macOS/no-GPU hosts.
+  - Added `--renderer cpu|gpu|auto` CLI flag, `FORMFRAME_RENDERER` environment variable, `shot.renderer` field, and result metadata (`renderer`, `gpu_device`, `renderer_fallback`), with `"auto"` as the default (GPU first, clean CPU fallback on macOS/no-GPU hosts) and `"cpu"` selectable for zero-VRAM bit determinism.
   - Added 3-PBO async `glGetBufferSubData` readback, uniform location caching, lazy optional GLSL shader compilation, pipelined `GpuSession` overlap, and hardware H.264 encoder priority (`h264_nvenc` -> `h264_mf` -> `h264_videotoolbox` -> `libx264` -> `mpeg4`) via `codec_for`.
   - Verified on NVIDIA GeForce RTX 4070 (`540×960`, 120 frames, `h264_mf`): `0.17 / 255` RGB MAE (`0.0000` mask diff), `8.941s` -> `1.619s` (`5.52×`) standalone benchmark, and `1.981s` -> `0.608s` (`3.26×` on `high` + shadowed point light + bloom) / `2.469s` -> `0.619s` (`3.99×` on `high` + `ssr` + `ssgi`) warm daemon with 4.8×–6.1× lower system RAM.
 
@@ -69,5 +74,7 @@ All notable changes to **FormFrame** are documented in this file.
 - Replaced per-pixel `f64::powf(2.4)` calls in `readability::analyze_frame` with an exact 256-entry `OnceLock` sRGB-to-linear LUT and hero-mask early skip (`src/readability.rs`), eliminating a ~33.5 ms/frame single-thread bottleneck at `540×960`.
 
 ### Changed / Maintenance
+- Upgraded FormFrame licensing from `GPL-3.0-or-later` to **`AGPL-3.0-or-later` + Commercial Dual License** (`LICENSE`, `Cargo.toml`, `LICENSE-COMMERCIAL.md`, `THIRD_PARTY_NOTICES.md`, `README.md`, `README.ko.md`, `AGENTS.md`, `docs/ARCHITECTURE.md`), clarifying that generated outputs (3D models/GLB, baked textures, rendered images/videos, motion & camera tracks) are free of AGPL for closed-source commercial games/videos and that commercial distributions omit bundled `tools/forma/forma.exe` (`GPL-3.0-or-later`).
+- Added Contributor License Agreement (`CLA.md`), PR consent checklist (`.github/pull_request_template.md`), and clean-room code purity principle in `CONTRIBUTING.md`.
 - Cleaned up all `cargo clippy --all-targets -- -D warnings` diagnostics across the codebase and scoped `std::sync::OnceLock` to `#[cfg(windows)]` in `src/system.rs` for clean cross-platform CI builds on macOS/Linux.
-- Kept **0 external crates** (`Cargo.toml` unchanged) and **100% deterministic CPU** execution as the default (`--renderer cpu`).
+- Kept **0 external crates** (zero external dependencies in `Cargo.toml`) and **100% deterministic CPU** execution available via `--renderer cpu` (default is `auto`).

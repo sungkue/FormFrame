@@ -387,6 +387,20 @@ impl LocalLights {
     }
 }
 
+/// What the reflection environment shows besides the key light's glint.
+#[derive(Clone, Copy)]
+pub enum EnvSource {
+    /// World-Y sky/ground gradient (top, bottom), scaled by the rig ambient.
+    Gradient([V; 2]),
+    /// A planetshine cap centred on the fill light (fill colour x intensity, independent of ambient) and,
+    /// everywhere else, sky = ambient x 3: blue inside an atmosphere, black in vacuum where ambient ~ 0.
+    /// The planet is placed by the fill direction, not by world Y, so it works in any camera frame.
+    Vacuum,
+}
+impl EnvSource {
+    pub const STUDIO: Self = Self::Gradient([V(0.48, 0.63, 0.86), V(0.22, 0.17, 0.13)]);
+}
+
 pub struct Environment {
     levels: Vec<(usize, usize, Vec<[f32; 3]>)>,
 }
@@ -394,8 +408,7 @@ impl Environment {
     pub(crate) fn levels(&self) -> &[(usize, usize, Vec<[f32; 3]>)] {
         &self.levels
     }
-    pub fn new(rig: Lights, background: Option<[V; 2]>) -> Self {
-        let [top, bottom] = background.unwrap_or([V(0.48, 0.63, 0.86), V(0.22, 0.17, 0.13)]);
+    pub fn new(rig: Lights, source: EnvSource) -> Self {
         let (mut w, mut h) = (64, 32);
         let mut image = Vec::with_capacity(w * h);
         for y in 0..h {
@@ -404,12 +417,24 @@ impl Environment {
             for x in 0..w {
                 let lon = std::f64::consts::TAU * ((x as f64 + 0.5) / w as f64 - 0.5);
                 let d = V(lon.cos() * lat.cos(), lat.sin(), lon.sin() * lat.cos());
-                let sky = bottom.lerp(top, hemi);
+                let base: [f64; 3] = match source {
+                    EnvSource::Gradient([top, bottom]) => {
+                        let sky = bottom.lerp(top, hemi);
+                        std::array::from_fn(|i| sky.a()[i] * rig.ambient.a()[i] * 3.)
+                    }
+                    EnvSource::Vacuum => {
+                        // soft cap: full radiance within ~60 deg of the fill, zero past ~93 deg
+                        let c = ((d.dot(rig.dir[1]) + 0.05) / 0.55).clamp(0., 1.);
+                        let planet = c * c * (3. - 2. * c);
+                        std::array::from_fn(|i| {
+                            rig.color[1].a()[i] * rig.intensity[1] * planet
+                                + rig.ambient.a()[i] * 3. * (1. - planet)
+                        })
+                    }
+                };
                 let moon =
                     rig.color[0] * (rig.intensity[0] * d.dot(rig.dir[0]).max(0.).powi(96) * 2.);
-                image.push(std::array::from_fn(|i| {
-                    (sky.a()[i] * rig.ambient.a()[i] * 3. + moon.a()[i]) as f32
-                }));
+                image.push(std::array::from_fn(|i| (base[i] + moon.a()[i]) as f32));
             }
         }
         let mut levels = vec![(w, h, image)];
@@ -487,7 +512,7 @@ mod tests {
         rig.dir[0] = V(1., 0., 0.);
         rig.color[0] = V(0., 0., 2.);
         rig.ambient = V::default();
-        let env = Environment::new(rig, None);
+        let env = Environment::new(rig, EnvSource::STUDIO);
         let smooth = env.sample(rig.dir[0], 0.);
         let rough = env.sample(rig.dir[0], 1.);
         assert!(smooth.2 > 2. && smooth.2 > rough.2 * 4. && smooth.0 == 0.);
@@ -533,7 +558,7 @@ mod tests {
         let mut rig = Lights::preset(Style::legacy(), 1., Tr::default().mat(), true);
         rig.intensity = [0.; 3];
         rig.ambient = V::default();
-        let env = Environment::new(rig, None);
+        let env = Environment::new(rig, EnvSource::STUDIO);
         let shade = |s: &crate::material::Surface, eye| {
             s.shade(
                 V::default(),
@@ -577,7 +602,7 @@ mod tests {
         let mut rig = Lights::preset(Style::legacy(), 1., Tr::default().mat(), true);
         rig.intensity = [0.; 3];
         rig.ambient = V::default();
-        let env = Environment::new(rig, None);
+        let env = Environment::new(rig, EnvSource::STUDIO);
         let mut glossy = crate::material::Surface::clay();
         glossy.metal = 1.;
         glossy.rough = 0.08;
@@ -630,5 +655,30 @@ mod tests {
         assert!((f10[1].intensity - 5.0).abs() < 1e-6);
         assert!((f20[0].intensity - 8.0).abs() < 1e-6);
         assert!((f20[1].intensity - 9.0).abs() < 1e-6);
+    }
+    #[test]
+    fn vacuum_environment_is_black_except_planetshine_and_glint() {
+        let mut rig = Lights::preset(Style::legacy(), 1., Tr::default().mat(), true);
+        rig.dir = [V(1., 0., 0.), V(0., -1., 0.), V(0., 0., 1.)];
+        rig.color[1] = V(0.85, 0.45, 0.25);
+        rig.intensity = [6., 0.5, 0.];
+        rig.ambient = V(0.0004, 0.0004, 0.0004);
+        let vacuum = Environment::new(rig, EnvSource::Vacuum);
+        let planet = vacuum.sample(V(0., -1., 0.), 0.);
+        for (got, want) in planet.a().into_iter().zip([0.425, 0.225, 0.125]) {
+            assert!((got - want).abs() < 0.02 * want, "planetshine {got} vs {want}");
+        }
+        assert!(vacuum.sample(V(0., 1., 0.), 0.).a().iter().all(|&c| c < 2e-3));
+        assert!(vacuum.sample(V(0., 0., -1.), 0.).a().iter().all(|&c| c < 0.05));
+        assert!(vacuum.sample(rig.dir[0], 0.).0 > 5.);
+        // inside an atmosphere the same environment shows the ambient sky opposite the planet
+        rig.ambient = V(0.05, 0.08, 0.15);
+        let sky = Environment::new(rig, EnvSource::Vacuum).sample(V(0., 1., 0.), 0.);
+        for (got, want) in sky.a().into_iter().zip([0.15, 0.24, 0.45]) {
+            assert!((got - want).abs() < 0.02 * want, "sky {got} vs {want}");
+        }
+        assert!((Environment::new(rig, EnvSource::Vacuum).sample(V(0., -1., 0.), 0.).0 - 0.425).abs() < 0.01);
+        let studio = Environment::new(rig, EnvSource::STUDIO).sample(V(0., 1., 0.), 0.);
+        assert!(studio.2 > 0.3 && studio.2 > 2. * studio.0, "studio keeps its blue sky");
     }
 }

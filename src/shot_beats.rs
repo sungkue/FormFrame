@@ -101,6 +101,15 @@ struct Beat {
     fade: f64,
     chain: bool,
     origin: Tr,
+    transition: Transition,
+}
+
+enum Transition {
+    Crossfade,
+    Inertialize {
+        frames: usize,
+        offset: Option<crate::anim_layers::Inertial>,
+    },
 }
 
 /// World-space target sampled per timeline frame (sim time × fps).
@@ -208,6 +217,8 @@ pub struct Timeline {
     rest_wq: Vec<Q>,
     pub post: Post,
     anchor: Option<crate::ext::WorldTransformFn>,
+    additive: Vec<crate::anim_layers::Additive>,
+    fps: f64,
 }
 fn interpolate(a: Tr, b: Tr, t: f64) -> Tr {
     Tr {
@@ -260,6 +271,19 @@ impl Timeline {
             let (start, end) = (b["t0"].f()?, b["t1"].f()?);
             let speed = b["speed"].opt_f(1.)?;
             let mut fade = b["crossfade_s"].opt_f(0.)?;
+            let transition = match b["transition_mode"].s().unwrap_or("crossfade") {
+                "crossfade" => Transition::Crossfade,
+                "inertialize" => {
+                    if b["crossfade_s"] != J::Null {
+                        return fail("inertialize cannot be combined with crossfade_s");
+                    }
+                    Transition::Inertialize {
+                        frames: b["transition_frames"].opt_u(8)?,
+                        offset: None,
+                    }
+                }
+                _ => return fail("invalid transition_mode"),
+            };
             if start < 0. || end <= start || speed < 0. || fade < 0. || fade > end - start {
                 return fail("invalid beat times, speed or crossfade_s");
             }
@@ -267,7 +291,9 @@ impl Timeline {
                 if start <= prev.start || end <= prev.end {
                     return fail("beat start and end times must increase");
                 }
-                fade = fade.max(prev.end - start);
+                if matches!(transition, Transition::Crossfade) {
+                    fade = fade.max(prev.end - start);
+                }
             }
             let chain = if b["chain_root"] == J::Null {
                 false
@@ -338,6 +364,7 @@ impl Timeline {
                 fade,
                 chain,
                 origin: Tr::default(),
+                transition,
             });
         }
         let quant = if j["sample_fps"] == J::Null {
@@ -372,6 +399,8 @@ impl Timeline {
             rest_wq: rest.iter().map(|w| w.decomp().q).collect(),
             post: Post::default(),
             anchor: None,
+            additive: crate::anim_layers::Additive::parse(m, &j["additive_layers"])?,
+            fps: 30.,
         };
         tl.resolve_chains(m);
         let mut travel = [[0.0_f64; 3]; 2];
@@ -385,7 +414,40 @@ impl Timeline {
             }
         }
         tl.travel = travel;
+        tl.set_fps(m, 30.);
         Ok(tl)
+    }
+    pub(crate) fn set_fps(&mut self, m: &Model, fps: f64) {
+        self.fps = fps;
+        for index in 0..self.beats.len() {
+            let frames = match self.beats[index].transition {
+                Transition::Inertialize { frames, .. } => frames,
+                Transition::Crossfade => continue,
+            };
+            let start = self.beats[index].start;
+            let dt = 1. / fps;
+            let before = self.base_pose(m, start - dt).0;
+            let last = self.base_pose(m, start - 1e-9).0;
+            let (dst0, time2, _) = self.sample(index + 1, start);
+            let (dst1, time3, _) = self.sample(index + 1, start + dt);
+            let mut offset = crate::anim_layers::Inertial::new(
+                &before,
+                &last,
+                &self.source_pose(m, dst0, time2),
+                &self.source_pose(m, dst1, time3),
+                dt,
+                frames as f64 / fps,
+            );
+            if self.beats[index].chain
+                && let Some(root) = self.root
+            {
+                offset.remove_root_motion(root);
+            }
+            self.beats[index].transition = Transition::Inertialize {
+                frames,
+                offset: Some(offset),
+            };
+        }
     }
     fn resolve_chains(&mut self, m: &Model) {
         for k in 0..self.beats.len() {
@@ -545,6 +607,13 @@ impl Timeline {
     }
     /// Local pose, morph weights and full placement (base × beat place) before post-processing.
     fn local_pose(&self, m: &Model, t: f64) -> (Vec<Tr>, BTreeMap<usize, Vec<f64>>, M) {
+        let (mut pose, morph, place) = self.base_pose(m, t);
+        for layer in &self.additive {
+            layer.apply(m, &mut pose, t * self.fps, self.fps);
+        }
+        (pose, morph, place)
+    }
+    fn base_pose(&self, m: &Model, t: f64) -> (Vec<Tr>, BTreeMap<usize, Vec<f64>>, M) {
         let morph_of = |src: usize, time: f64| {
             let mut morph = BTreeMap::new();
             for mesh in &m.meshes {
@@ -568,6 +637,9 @@ impl Timeline {
         let mut first = i;
         while first > 0 {
             let b = &self.beats[first - 1];
+            if matches!(b.transition, Transition::Inertialize { .. }) {
+                break;
+            }
             if t >= b.start + b.fade {
                 break;
             }
@@ -575,6 +647,16 @@ impl Timeline {
         }
         let (id, time, mut place) = self.sample(first, t);
         let mut pose = self.source_pose(m, id, time);
+        if first > 0 {
+            let b = &self.beats[first - 1];
+            if let Transition::Inertialize {
+                offset: Some(offset),
+                ..
+            } = &b.transition
+            {
+                offset.apply(&mut pose, t - b.start);
+            }
+        }
         let mut morph = morph_of(id, time);
         if first == i {
             return (pose, morph, self.base.mul(place.mat()));

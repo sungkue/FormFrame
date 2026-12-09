@@ -251,6 +251,9 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         {
             h.resolve(j, dir)?;
         }
+        for hook in reg.scene_hooks() {
+            hook.resolve_fields(j, dir)?;
+        }
         for hook in reg.physics_hooks() {
             hook.resolve_fields(j, dir)?;
         }
@@ -261,7 +264,12 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
     let J::Obj(fields) = j else {
         return crate::fail("expected job object");
     };
-    for key in ["vfx_trails", "vfx_particles", "material_overrides"] {
+    for key in [
+        "vfx_trails",
+        "ribbon_trails",
+        "vfx_particles",
+        "material_overrides",
+    ] {
         if let Some(J::Arr(configs)) = fields.get_mut(key) {
             for c in configs {
                 for pk in ["texture", "model", "erosion_map", "back_texture"] {

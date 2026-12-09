@@ -867,6 +867,7 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         Some(2),
         r#"{
           "op": "shot",
+          "renderer": "cpu",
           "model": "dark_hero.gltf",
           "clip": "Action",
           "frame": 5,
