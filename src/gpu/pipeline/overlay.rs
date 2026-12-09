@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn ext_view_uniforms(f: &FrameCtx) -> crate::ext::RenderViewUniforms {
     let input = f.input;
-    let (sw, sh) = (f.sw, f.sh);
+    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     crate::ext::RenderViewUniforms {
         time: input.time,
         frame: input.frame,
@@ -27,12 +27,11 @@ pub(super) fn ext_view_uniforms(f: &FrameCtx) -> crate::ext::RenderViewUniforms 
 /// 5b. Registered extension PreOpaque passes (e.g. Pro cosmos volumetric/planet pass)
 pub(super) fn ext_pre_opaque(
     f: &FrameCtx,
-    shot: &ActiveShot,
     ext_view: &crate::ext::RenderViewUniforms,
 ) {
     let gl = f.gl;
     let input = f.input;
-    for (idx, pass) in shot.ext_passes.iter().enumerate() {
+    for (idx, pass) in f.shot.ext_passes.iter().enumerate() {
         if pass.stage() == crate::ext::RenderStage::PreOpaque {
             let payload = input
                 .ext_frames
@@ -44,11 +43,11 @@ pub(super) fn ext_pre_opaque(
 }
 
 /// 7b. 2.5D Ground Fluid Sheet Pass (after opaque + blend geometry, before ghosts & VFX)
-pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -> R<()> {
+pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.sw, f.sh);
+    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     if !input.fluids.is_empty() {
         let fluid_prog = progs.fluid(gl)?;
         gl.use_program(fluid_prog);
@@ -72,7 +71,7 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) 
                 continue;
             }
             gl.active_texture(2);
-            gl.bind_texture(GL_TEXTURE_2D, shot.fluid_tex);
+            gl.bind_texture(GL_TEXTURE_2D, f.shot.fluid_tex);
             gl.tex_image_2d(
                 GL_TEXTURE_2D,
                 0,
@@ -91,7 +90,7 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) 
             gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, f.dyn_ebo);
             gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &fl.indices, GL_STREAM_DRAW);
 
-            let ink_col = if shot.setup.film.pbr {
+            let ink_col = if f.shot.setup.film.pbr {
                 fl.ink_color
             } else {
                 fl.ink_color
@@ -108,7 +107,7 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) 
             gl.u1i(fluid_prog, "u_cover_pass", 0);
             gl.draw_elements_u32(GL_TRIANGLES, fl.indices.len() as i32);
 
-            if shot.setup.has_rgb {
+            if f.shot.setup.has_rgb {
                 gl.draw_buffers(&[GL_COLOR_ATTACHMENT3]);
                 gl.color_mask(false, false, false, true);
                 gl.blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
@@ -127,11 +126,11 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) 
 }
 
 /// 8. Ghost Trails Pass (depth pre-pass + GL_EQUAL single-surface blend)
-pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -> R<()> {
+pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.sw, f.sh);
+    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     if !input.ghosts.is_empty() {
         let ghost_prog = progs.ghost(gl)?;
         gl.use_program(ghost_prog);
@@ -145,7 +144,7 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) 
 
         gl.enable(GL_DEPTH_TEST);
         for g in &input.ghosts {
-            let um = &shot.meshes[g.static_id];
+            let um = &f.shot.meshes[g.static_id];
             gl.bind_buffer(GL_ARRAY_BUFFER, f.dyn_vbo);
             gl.buffer_data_empty(GL_ARRAY_BUFFER, g.pos_norms.len() * 24, GL_STREAM_DRAW);
             gl.buffer_sub_data_slice(GL_ARRAY_BUFFER, 0, &g.pos_norms);
@@ -178,7 +177,7 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) 
             gl.u1i(ghost_prog, "u_add", i32::from(g.add));
             gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
 
-            if shot.setup.has_rgb {
+            if f.shot.setup.has_rgb {
                 gl.draw_buffers(&[GL_COLOR_ATTACHMENT3]);
                 gl.color_mask(false, false, false, true);
                 gl.blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
@@ -195,11 +194,11 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) 
 }
 
 /// 9. VFX Quads Pass
-pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -> R<()> {
+pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.sw, f.sh);
+    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     if !input.vfx_quads.is_empty() {
         let vfx_prog = progs.vfx(gl)?;
         gl.disable(GL_CULL_FACE);
@@ -265,7 +264,7 @@ pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) ->
             gl.u1ui(vfx_prog, "u_seed", q.seed);
             gl.u1f(vfx_prog, "u_soft_depth", q.soft_depth);
             if let Some(tidx) = q.tex_idx
-                && let Some(&tid) = shot.vfx_tex.get(&tidx)
+                && let Some(&tid) = f.shot.vfx_tex.get(&tidx)
             {
                 gl.u1i(vfx_prog, "u_has_tex", 1);
                 gl.active_texture(2);
@@ -279,7 +278,7 @@ pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) ->
             gl.u1i(vfx_prog, "u_cover_pass", 0);
             gl.draw_elements_u32(GL_TRIANGLES, 6);
 
-            if shot.setup.has_rgb {
+            if f.shot.setup.has_rgb {
                 gl.draw_buffers(&[GL_COLOR_ATTACHMENT3]);
                 gl.color_mask(false, false, false, true);
                 gl.blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
@@ -297,7 +296,7 @@ pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) ->
 pub(super) fn depth_source(f: &FrameCtx) -> DepthSource {
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.sw, f.sh);
+    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     let far = (input.view.range[1] as f32).max(1.0);
     let near =
         (input.view.near.max(crate::shot::NEAR) as f32).max(if far > 200.0 { 0.05 } else { 0.001 });
@@ -315,14 +314,13 @@ pub(super) fn depth_source(f: &FrameCtx) -> DepthSource {
 /// opted-in passes draw at `volumetric_scale` and are bilateral-upsampled over the scene.
 pub(super) fn ext_post_vfx(
     f: &FrameCtx,
-    shot: &ActiveShot,
     ext_view: &crate::ext::RenderViewUniforms,
     depth_src: &DepthSource,
 ) {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let sw = f.sw;
+    let sw = f.shot.setup.sw;
     let ext_payload = |idx: usize| {
         input
             .ext_frames
@@ -330,16 +328,16 @@ pub(super) fn ext_post_vfx(
             .map(|b| (&**b) as &dyn std::any::Any)
     };
     let mut reduced = Vec::new();
-    for (idx, pass) in shot.ext_passes.iter().enumerate() {
+    for (idx, pass) in f.shot.ext_passes.iter().enumerate() {
         if pass.stage() == crate::ext::RenderStage::PostVfx {
-            if shot.vol_ext.is_some() && pass.supports_reduced_res() {
+            if f.shot.vol_ext.is_some() && pass.supports_reduced_res() {
                 reduced.push(idx);
             } else {
                 pass.draw(gl, ext_view, ext_payload(idx), f.empty_vao);
             }
         }
     }
-    if let Some(vt) = shot.vol_ext.as_ref().filter(|_| !reduced.is_empty()) {
+    if let Some(vt) = f.shot.vol_ext.as_ref().filter(|_| !reduced.is_empty()) {
         vt.begin(gl, depth_src, f.empty_vao);
         let low_view = crate::ext::RenderViewUniforms {
             width: vt.low_w,
@@ -348,7 +346,7 @@ pub(super) fn ext_post_vfx(
             ..*ext_view
         };
         for idx in reduced {
-            shot.ext_passes[idx].draw(gl, &low_view, ext_payload(idx), f.empty_vao);
+            f.shot.ext_passes[idx].draw(gl, &low_view, ext_payload(idx), f.empty_vao);
         }
         vt.composite(gl, targets.scene_fbo, depth_src, f.empty_vao);
         gl.draw_buffers(&[

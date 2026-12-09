@@ -69,11 +69,11 @@ pub(super) fn bake_vol_sky(
 }
 
 /// 5. Scene FBO (sw x sh): Backdrop + Analytical Floor
-pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs, shot: &ActiveShot) {
+pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
-    let (sw, sh, use_vol_sky) = (f.sw, f.sh, f.use_vol_sky);
+    let (sw, sh, use_vol_sky) = (f.shot.setup.sw, f.shot.setup.sh, f.use_vol_sky);
     gl.bind_framebuffer(targets.scene_fbo);
     gl.draw_buffers(&[
         GL_COLOR_ATTACHMENT0,
@@ -98,20 +98,20 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs, shot: &ActiveS
     gl.u1i(progs.backdrop_floor, "u_local_shadow_tex", 3);
     gl.u1i(progs.backdrop_floor, "u_vol_sky_tex", 4);
     gl.active_texture(0);
-    gl.bind_texture(GL_TEXTURE_2D, shot.backdrop_tex);
+    gl.bind_texture(GL_TEXTURE_2D, f.shot.backdrop_tex);
     gl.active_texture(1);
     gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
     gl.active_texture(2);
-    gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
+    gl.bind_texture(GL_TEXTURE_2D, f.shot.env_tex);
     gl.active_texture(3);
     gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
     gl.active_texture(4);
-    gl.bind_texture(GL_TEXTURE_2D, shot.vol_sky_tex);
+    gl.bind_texture(GL_TEXTURE_2D, f.shot.vol_sky_tex);
 
     gl.u1i(
         progs.backdrop_floor,
         "u_has_backdrop",
-        i32::from(shot.setup.film.backdrop_rgba.is_some()),
+        i32::from(film.backdrop_rgba.is_some()),
     );
     gl.u1i(
         progs.backdrop_floor,
@@ -127,7 +127,7 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs, shot: &ActiveS
     gl.u1f(
         progs.backdrop_floor,
         "u_floor_y",
-        film.floor_y.unwrap_or(shot.setup.default_floor_y),
+        film.floor_y.unwrap_or(f.shot.setup.default_floor_y),
     );
     let fl_lin = film.floor_color.unwrap_or([0.11, 0.12, 0.13]);
     let fl_srgb = film
@@ -137,8 +137,8 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs, shot: &ActiveS
         });
     gl.u3f(progs.backdrop_floor, "u_floor_color", fl_lin);
     gl.u3f(progs.backdrop_floor, "u_floor_legacy_srgb", fl_srgb);
-    gl.u3f(progs.backdrop_floor, "u_scene_center", shot.setup.center);
-    gl.u1f(progs.backdrop_floor, "u_scene_radius", shot.setup.radius);
+    gl.u3f(progs.backdrop_floor, "u_scene_center", f.shot.setup.center);
+    gl.u1f(progs.backdrop_floor, "u_scene_radius", f.shot.setup.radius);
 
     gl.bind_vao(f.empty_vao);
     gl.draw_arrays(GL_TRIANGLES, 0, 3);
@@ -148,11 +148,10 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs, shot: &ActiveS
 pub(super) fn opaque_pass(
     f: &FrameCtx,
     progs: &mut Programs,
-    shot: &ActiveShot,
     slots: &mut StreamSlots,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
     gl.enable(GL_DEPTH_TEST);
@@ -170,7 +169,7 @@ pub(super) fn opaque_pass(
     gl.active_texture(5);
     gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
     gl.active_texture(6);
-    gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
+    gl.bind_texture(GL_TEXTURE_2D, f.shot.env_tex);
     gl.active_texture(7);
     gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
     gl.u1i(progs.mesh, "u_flat_shading", i32::from(film.shading_flat));
@@ -179,21 +178,21 @@ pub(super) fn opaque_pass(
         if mf.blended_indices.is_some() {
             continue;
         }
-        draw_mesh(f, shot, mesh_prog, slots, mf_idx, mf, false);
+        draw_mesh(f, mesh_prog, slots, mf_idx, mf, false);
     }
-    draw_dynamic_shells(f, progs, shot)?;
-    draw_terrain(f, shot, mesh_prog);
-    draw_instance_groups(f, progs, shot)
+    draw_dynamic_shells(f, progs)?;
+    draw_terrain(f, mesh_prog);
+    draw_instance_groups(f, progs)
 }
 
-fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -> R<()> {
+fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let input = f.input;
     let mesh_prog = progs.mesh;
     let has_dynamic_shells = input.meshes.iter().any(|mf| {
         mf.blended_indices.is_none()
             && mf.shell_state.is_some()
-            && shot
+            && f.shot
                 .meshes
                 .get(mf.static_id)
                 .is_some_and(|um| um.shell_vbo != 0 && um.shell_meta.is_some())
@@ -215,7 +214,7 @@ fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) ->
             let Some(st) = mf.shell_state else {
                 continue;
             };
-            let um = &shot.meshes[mf.static_id];
+            let um = &f.shot.meshes[mf.static_id];
             let Some(meta) = um.shell_meta else {
                 continue;
             };
@@ -282,9 +281,9 @@ fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) ->
     Ok(())
 }
 
-fn draw_terrain(f: &FrameCtx, shot: &ActiveShot, mesh_prog: GLuint) {
+fn draw_terrain(f: &FrameCtx, mesh_prog: GLuint) {
     let gl = f.gl;
-    if !shot.setup.terrain_mesh_ids.is_empty() {
+    if !f.shot.setup.terrain_mesh_ids.is_empty() {
         let default_mod = GpuFrameMatMod {
             opacity: 1.0,
             uv_offset: [0.0, 0.0],
@@ -299,11 +298,10 @@ fn draw_terrain(f: &FrameCtx, shot: &ActiveShot, mesh_prog: GLuint) {
         gl.enable(GL_CULL_FACE);
         gl.cull_face(GL_BACK);
         gl.front_face(GL_CCW);
-        for &sid in &shot.setup.terrain_mesh_ids {
-            let um = &shot.meshes[sid];
+        for &sid in &f.shot.setup.terrain_mesh_ids {
+            let um = &f.shot.meshes[sid];
             bind_mesh_material(
                 f,
-                shot,
                 mesh_prog,
                 um,
                 &default_mod,
@@ -319,13 +317,13 @@ fn draw_terrain(f: &FrameCtx, shot: &ActiveShot, mesh_prog: GLuint) {
     }
 }
 
-fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -> R<()> {
+fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
     let mesh_prog = progs.mesh;
-    let has_inst = !shot.inst_groups.is_empty();
+    let has_inst = !f.shot.inst_groups.is_empty();
     let inst_prog = if has_inst {
         Some(progs.mesh_instanced(gl)?)
     } else {
@@ -355,11 +353,11 @@ fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -
         gl.active_texture(5);
         gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
         gl.active_texture(6);
-        gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
+        gl.bind_texture(GL_TEXTURE_2D, f.shot.env_tex);
         gl.active_texture(7);
         gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
         gl.u1i(inst_prog, "u_flat_shading", i32::from(film.shading_flat));
-        for (gi, ig) in shot.inst_groups.iter().enumerate() {
+        for (gi, ig) in f.shot.inst_groups.iter().enumerate() {
             if ig.instance_count == 0 {
                 continue;
             }
@@ -394,7 +392,6 @@ fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -
                 ];
                 bind_mesh_material(
                     f,
-                    shot,
                     inst_prog,
                     um,
                     &default_mod,
@@ -420,7 +417,6 @@ fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs, shot: &ActiveShot) -
 /// 7. Depth-sorted BLEND Geometry Pass
 pub(super) fn blend_pass(
     f: &FrameCtx,
-    shot: &ActiveShot,
     mesh_prog: GLuint,
     slots: &mut StreamSlots,
 ) {
@@ -448,7 +444,7 @@ pub(super) fn blend_pass(
             .collect();
         blend_order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         for (idx, _) in blend_order {
-            draw_mesh(f, shot, mesh_prog, slots, idx, &input.meshes[idx], true);
+            draw_mesh(f, mesh_prog, slots, idx, &input.meshes[idx], true);
         }
         gl.disable(GL_BLEND);
         gl.depth_mask(true);
@@ -514,7 +510,6 @@ fn bind_npr(
 
 fn bind_mesh_material(
     f: &FrameCtx,
-    shot: &ActiveShot,
     prog: GLuint,
     um: &UploadedMesh,
     mat_mod: &GpuFrameMatMod,
@@ -524,7 +519,7 @@ fn bind_mesh_material(
     hero_mask: f32,
 ) {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let mc = mat_mod.color.unwrap_or([0.0; 3]);
     let me = mat_mod.emissive.unwrap_or([0.0; 3]);
     gl.u3f(prog, "u_mask_rgb", mask_rgb);
@@ -581,7 +576,7 @@ fn bind_mesh_material(
             i32::from(mat_mod.unlit.unwrap_or(paint.unlit)),
         );
         if let Some(er_id) = paint.erosion_image
-            && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, er_id))
+            && let Some(&(tid, _)) = f.shot.gltf_tex.get(&(um.actor_idx, er_id))
         {
             gl.active_texture(8);
             gl.bind_texture(GL_TEXTURE_2D, tid);
@@ -609,7 +604,7 @@ fn bind_mesh_material(
             gl.u3f(prog, "u_edge_color", [0.0; 3]);
         }
         if let Some(bk_id) = paint.back_image
-            && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, bk_id))
+            && let Some(&(tid, _)) = f.shot.gltf_tex.get(&(um.actor_idx, bk_id))
         {
             gl.active_texture(9);
             gl.bind_texture(GL_TEXTURE_2D, tid);
@@ -638,7 +633,7 @@ fn bind_mesh_material(
 
         for (slot, m_opt) in paint.maps.iter().enumerate() {
             if let Some(m) = m_opt
-                && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                && let Some(&(tid, _)) = f.shot.gltf_tex.get(&(um.actor_idx, m.image))
             {
                 has_tex[slot] = 1;
                 tex_uv[slot] = m.uv as i32;
@@ -771,7 +766,6 @@ fn bind_mesh_material(
 
 fn draw_mesh(
     f: &FrameCtx,
-    shot: &ActiveShot,
     mesh_prog: GLuint,
     slots: &mut StreamSlots,
     mf_idx: usize,
@@ -779,12 +773,12 @@ fn draw_mesh(
     is_blend: bool,
 ) {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.sw, f.sh);
-    slots.upload_pos(gl, &shot.meshes, mf_idx, mf);
-    let um = &shot.meshes[mf.static_id];
+    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
+    slots.upload_pos(gl, &f.shot.meshes, mf_idx, mf);
+    let um = &f.shot.meshes[mf.static_id];
     if um.double_sided {
         gl.disable(GL_CULL_FACE);
     } else {
@@ -805,7 +799,7 @@ fn draw_mesh(
     if let Some(ref paint) = um.paint
         && let Some(sidx) = paint.custom_shader_idx
         && let Some(&(cprog, cblend, cdepth_write, ref defaults)) =
-            shot.custom_progs.get(&(um.actor_idx, sidx))
+            f.shot.custom_progs.get(&(um.actor_idx, sidx))
     {
         let mut em = paint.emission;
         if let Some(fin) = paint.finish
@@ -865,7 +859,7 @@ fn draw_mesh(
 
         gl.u1i(cprog, "u_base_tex", 0);
         if let Some(m) = paint.maps[0]
-            && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+            && let Some(&(tid, _)) = f.shot.gltf_tex.get(&(um.actor_idx, m.image))
         {
             gl.u1i(cprog, "u_has_base_tex", 1);
             gl.active_texture(0);
@@ -880,7 +874,7 @@ fn draw_mesh(
         gl.u1i(cprog, "u_tex3", 4);
         for (slot, img_opt) in paint.custom_tex_images.iter().enumerate() {
             if let Some(img_id) = img_opt
-                && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, *img_id))
+                && let Some(&(tid, _)) = f.shot.gltf_tex.get(&(um.actor_idx, *img_id))
             {
                 has_custom[slot] = 1;
                 gl.active_texture((slot + 1) as u32);
@@ -927,7 +921,6 @@ fn draw_mesh(
 
     bind_mesh_material(
         f,
-        shot,
         mesh_prog,
         um,
         &mf.mat_mod,

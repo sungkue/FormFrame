@@ -31,7 +31,7 @@ struct BloomOut {
 pub(super) fn resolve_pass(f: &FrameCtx, progs: &Programs) -> [GLuint; 6] {
     let gl = f.gl;
     let targets = f.targets;
-    let (w, h, ss) = (f.w, f.h, f.ss);
+    let (w, h, ss) = (f.shot.setup.w, f.shot.setup.h, f.shot.setup.ss);
     gl.disable(GL_DEPTH_TEST);
     gl.disable(GL_CULL_FACE);
     gl.disable(GL_BLEND);
@@ -65,14 +65,13 @@ pub(super) fn resolve_pass(f: &FrameCtx, progs: &Programs) -> [GLuint; 6] {
 pub(super) fn post_pass(
     f: &FrameCtx,
     progs: &mut Programs,
-    shot: &ActiveShot,
     rts: &[GLuint; 6],
     depth_src: &DepthSource,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let input = f.input;
-    let (w, h, ss) = (f.w, f.h, f.ss);
+    let (w, h, ss) = (f.shot.setup.w, f.shot.setup.h, f.shot.setup.ss);
     gl.viewport(0, 0, w as i32, h as i32);
     gl.bind_vao(f.empty_vao);
     let mut hdr = HdrChain {
@@ -81,22 +80,22 @@ pub(super) fn post_pass(
     };
     let focal_res = (input.view.focal / ss as f64) as f32;
 
-    if shot.setup.has_rgb && film.pbr {
+    if f.shot.setup.has_rgb && film.pbr {
         post_ssgi(f, progs, rts, focal_res, &mut hdr)?;
         post_ssr(f, progs, rts, focal_res, &mut hdr)?;
-        post_local_scatter(f, progs, shot, rts, focal_res, depth_src, &mut hdr)?;
+        post_local_scatter(f, progs, rts, focal_res, depth_src, &mut hdr)?;
         post_atmosphere(f, progs, rts, focal_res, &mut hdr)?;
         post_god_rays(f, progs, rts, focal_res, &mut hdr)?;
     }
 
-    if shot.setup.has_rgb {
+    if f.shot.setup.has_rgb {
         post_ao_fog(f, progs, rts, focal_res, &mut hdr);
         post_outline(f, progs, rts, &mut hdr)?;
         post_dof(f, progs, rts, &mut hdr)?;
         post_motion_blur(f, progs, rts, focal_res, &mut hdr)?;
         post_streaks(f, progs, rts, &mut hdr)?;
         let bloom = post_bloom(f, progs, rts, hdr.cur);
-        post_tonemap_final(f, progs, shot, rts, hdr.cur, &bloom)?;
+        post_tonemap_final(f, progs, rts, hdr.cur, &bloom)?;
     }
     Ok(())
 }
@@ -119,10 +118,10 @@ fn post_ssgi(
     hdr: &mut HdrChain,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     if let Some(ssgi_str) = film.ssgi
         && ssgi_str > 0.0
         && !input.view.ortho
@@ -157,10 +156,10 @@ fn post_ssr(
     hdr: &mut HdrChain,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     if let Some(ssr_str) = film.ssr
         && ssr_str > 0.0
         && !input.view.ortho
@@ -190,7 +189,6 @@ fn post_ssr(
 fn post_local_scatter(
     f: &FrameCtx,
     progs: &mut Programs,
-    shot: &ActiveShot,
     rts: &[GLuint; 6],
     focal_res: f32,
     depth_src: &DepthSource,
@@ -199,7 +197,7 @@ fn post_local_scatter(
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     if input
         .local_lights
         .iter()
@@ -227,7 +225,7 @@ fn post_local_scatter(
             gl.bind_vao(f.empty_vao);
             gl.draw_arrays(GL_TRIANGLES, 0, 3);
         };
-        if let Some(vt) = shot.vol_post.as_ref() {
+        if let Some(vt) = f.shot.vol_post.as_ref() {
             // scatter at reduced res, copy hdr at full res, then bilateral-add the scatter
             vt.begin(gl, depth_src, f.empty_vao);
             draw_vol(1, [w as f32 / vt.low_w as f32, h as f32 / vt.low_h as f32]);
@@ -253,10 +251,10 @@ fn post_atmosphere(
     hdr: &mut HdrChain,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     if let Some(atmo) = film.atmosphere {
         let atmo_prog = progs.atmosphere(gl)?;
         let (_, dst_t) = hdr.next(gl, targets);
@@ -312,10 +310,10 @@ fn post_god_rays(
     hdr: &mut HdrChain,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     if let Some(gr) = film.god_rays
         && gr.intensity > 0.0
         && w >= 2
@@ -366,10 +364,10 @@ fn post_ao_fog(
     hdr: &mut HdrChain,
 ) {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     let need_hdr_fx = film.pbr
         || film.ao
         || film.fog.is_some()
@@ -451,10 +449,10 @@ fn post_outline(
     hdr: &mut HdrChain,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     if let Some(ol) = film.outline
         && ol.opacity > 0.0
         && w >= 2
@@ -510,10 +508,10 @@ fn post_outline(
 
 fn post_dof(f: &FrameCtx, progs: &mut Programs, rts: &[GLuint; 6], hdr: &mut HdrChain) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     if let Some(lens) = film.lens
         && (lens.dof_anamorphic < 0.999 || lens.edge_blur > 0.0)
     {
@@ -573,11 +571,11 @@ fn post_motion_blur(
     hdr: &mut HdrChain,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
-    let ss = f.ss;
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
+    let ss = f.shot.setup.ss;
     if let Some(mb) = film.lens.and_then(|l| l.motion_blur)
         && let Some(prev_v) = input.prev_view
         && !input.view.ortho
@@ -623,9 +621,9 @@ fn post_streaks(
     hdr: &mut HdrChain,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     let sky_tonemapped = f.sky_tonemapped;
     if let Some(lens) = film.lens
         && (lens.anamorphic_streaks > 0.0 || lens.anamorphic_ghosts > 0.0)
@@ -664,10 +662,10 @@ fn post_streaks(
 
 fn post_bloom(f: &FrameCtx, progs: &Programs, rts: &[GLuint; 6], cur_hdr: GLuint) -> BloomOut {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     let halation = film.lens.map_or(0.0f32, |l| l.halation);
     let bloom_cfg = match film.bloom {
         Some((threshold, intensity, radius)) if intensity > 0.0 || halation > 0.0 => {
@@ -771,16 +769,15 @@ fn post_bloom(f: &FrameCtx, progs: &Programs, rts: &[GLuint; 6], cur_hdr: GLuint
 fn post_tonemap_final(
     f: &FrameCtx,
     progs: &mut Programs,
-    shot: &ActiveShot,
     rts: &[GLuint; 6],
     cur_hdr: GLuint,
     bloom: &BloomOut,
 ) -> R<()> {
     let gl = f.gl;
-    let film = f.film;
+    let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (w, h) = (f.w, f.h);
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     let sky_tonemapped = f.sky_tonemapped;
     let BloomOut {
         halation,
@@ -823,7 +820,7 @@ fn post_tonemap_final(
     gl.u1i(
         progs.tonemap_grade,
         "u_pack_readability",
-        i32::from(shot.setup.has_rgb),
+        i32::from(f.shot.setup.has_rgb),
     );
     gl.u1i(progs.tonemap_grade, "u_has_bloom", i32::from(bloom_active));
     gl.u1f(progs.tonemap_grade, "u_bloom_intensity", bloom_gain);

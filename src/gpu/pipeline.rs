@@ -945,7 +945,6 @@ struct LocalShadowLayers {
 
 /// One entry per local light, at most 32 (`u_ll_*` uniform arrays).
 struct LocalLightUniforms {
-    count: usize,
     pos_range: Vec<[f32; 4]>,
     color_int: Vec<[f32; 4]>,
     dir_inner: Vec<[f32; 4]>,
@@ -959,12 +958,7 @@ struct FrameCtx<'a> {
     gl: &'a Gl,
     targets: &'a Targets,
     input: &'a GpuFrameInput,
-    film: &'a GpuFilmConfig,
-    w: usize,
-    h: usize,
-    sw: usize,
-    sh: usize,
-    ss: usize,
+    shot: &'a ActiveShot,
     empty_vao: GLuint,
     dyn_vao: GLuint,
     dyn_vbo: GLuint,
@@ -980,8 +974,9 @@ struct FrameCtx<'a> {
 impl FrameCtx<'_> {
     /// Shared lighting uniforms (view, key lights, shadows, environment, local lights).
     fn bind_lighting(&self, prog: GLuint) {
-        let (gl, input, film) = (self.gl, self.input, self.film);
-        WorkerState::set_view_uniforms(gl, prog, &input.view, self.sw, self.sh, input.view.focal);
+        let (gl, input, setup) = (self.gl, self.input, &self.shot.setup);
+        let film = &setup.film;
+        WorkerState::set_view_uniforms(gl, prog, &input.view, setup.sw, setup.sh, input.view.focal);
         gl.u1i(prog, "u_pbr", i32::from(film.pbr));
         gl.u1i(prog, "u_shading_toon", i32::from(film.shading_toon));
         gl.u1i(
@@ -1010,8 +1005,8 @@ impl FrameCtx<'_> {
         }
         gl.u1i(prog, "u_has_env", i32::from(input.env_levels.is_some()));
         gl.u1f(prog, "u_env_max_lod", self.env_max_lod);
-        gl.u1i(prog, "u_num_local", self.ll.count as i32);
-        if self.ll.count > 0 {
+        gl.u1i(prog, "u_num_local", self.ll.pos_range.len() as i32);
+        if !self.ll.pos_range.is_empty() {
             gl.u4fv(prog, "u_ll_pos_range", &self.ll.pos_range);
             gl.u4fv(prog, "u_ll_color_int", &self.ll.color_int);
             gl.u4fv(prog, "u_ll_dir_inner", &self.ll.dir_inner);
@@ -1639,12 +1634,7 @@ impl WorkerState {
             gl,
             targets,
             input: &input,
-            film: &shot.setup.film,
-            w: shot.setup.w,
-            h: shot.setup.h,
-            sw: shot.setup.sw,
-            sh: shot.setup.sh,
-            ss: shot.setup.ss,
+            shot,
             empty_vao: self.empty_vao,
             dyn_vao: self.dyn_vao,
             dyn_vbo: self.dyn_vbo,
@@ -1656,18 +1646,18 @@ impl WorkerState {
             use_vol_sky,
             sky_tonemapped,
         };
-        geometry::backdrop_floor_pass(&f, progs, shot);
+        geometry::backdrop_floor_pass(&f, progs);
         let ext_view = overlay::ext_view_uniforms(&f);
-        overlay::ext_pre_opaque(&f, shot, &ext_view);
-        geometry::opaque_pass(&f, progs, shot, &mut slots)?;
-        geometry::blend_pass(&f, shot, progs.mesh, &mut slots);
-        overlay::fluid_pass(&f, progs, shot)?;
-        overlay::ghost_pass(&f, progs, shot)?;
-        overlay::vfx_pass(&f, progs, shot)?;
+        overlay::ext_pre_opaque(&f, &ext_view);
+        geometry::opaque_pass(&f, progs, &mut slots)?;
+        geometry::blend_pass(&f, progs.mesh, &mut slots);
+        overlay::fluid_pass(&f, progs)?;
+        overlay::ghost_pass(&f, progs)?;
+        overlay::vfx_pass(&f, progs)?;
         let depth_src = overlay::depth_source(&f);
-        overlay::ext_post_vfx(&f, shot, &ext_view, &depth_src);
+        overlay::ext_post_vfx(&f, &ext_view, &depth_src);
         let rts = post::resolve_pass(&f, progs);
-        post::post_pass(&f, progs, shot, &rts, &depth_src)?;
+        post::post_pass(&f, progs, &rts, &depth_src)?;
         readback::readback_pass(gl, targets, &self.pbos, progs, shot, &input, rts)
     }
 }

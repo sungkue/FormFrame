@@ -424,7 +424,6 @@ pub(super) fn local_light_uniforms(
         ll_scatter.push(l.scatter);
     }
     LocalLightUniforms {
-        count: num_local,
         pos_range: ll_pos_range,
         color_int: ll_color_int,
         dir_inner: ll_dir_inner,
