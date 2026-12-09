@@ -6629,6 +6629,9 @@
         "motion_6dof": {
           "$ref": "#/$defs/solver_6dof"
         },
+        "flight_6dof": {
+          "$ref": "#/$defs/flight_6dof"
+        },
         "look_preset": {
           "$ref": "#/$defs/look_preset"
         },
@@ -6805,6 +6808,9 @@
               },
               "motion_6dof": {
                 "$ref": "#/$defs/solver_6dof"
+              },
+              "flight_6dof": {
+                "$ref": "#/$defs/flight_6dof"
               },
               "model": {
                 "type": "string"
@@ -8029,6 +8035,13 @@
         "follow_damping_s": {
           "type": "number",
           "minimum": 0
+        },
+        "volumetric_scale": {
+          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default 1.0 (bypass).",
+          "oneOf": [
+            { "type": "number", "minimum": 0.25, "maximum": 1 },
+            { "const": "auto" }
+          ]
         },
         "chapters": {
           "type": "array",
@@ -12367,6 +12380,13 @@
           "type": "number",
           "minimum": 0
         },
+        "volumetric_scale": {
+          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default 1.0 (bypass).",
+          "oneOf": [
+            { "type": "number", "minimum": 0.25, "maximum": 1 },
+            { "const": "auto" }
+          ]
+        },
         "shake": {
           "type": "object"
         },
@@ -15400,6 +15420,69 @@
         "Break raw part clipping intersections with procedural parting/collar grooves (plane_ring, collar_groove, line_groove).",
         "Respect the 70:20:10 detail balance (rest_pct >= 45%) and validate surface continuity via zebra + curvature passes before final AgX/NPR shots."
       ]
+    },
+    "flight_6dof": {
+      "type": "object",
+      "description": "In-memory f64 6-DOF flight/orbit solve (RK4, variable-mass burn, point-mass + uniform gravity, quadratic drag, quaternion attitude with RCS PD control, 2-stage target shooting). Drives the actor's world transform; replaces external integrator scripts and keyframe JSON. Result metric: flight_solve_ms.",
+      "required": ["duration_s", "dry_mass_kg"],
+      "properties": {
+        "dt_s": { "type": "number", "exclusiveMinimum": 0, "default": 0.01 },
+        "duration_s": { "type": "number", "exclusiveMinimum": 0 },
+        "position": { "$ref": "#/$defs/shot_vector" },
+        "velocity": { "$ref": "#/$defs/shot_vector" },
+        "launch_dir": { "$ref": "#/$defs/shot_vector", "description": "Initial nose/thrust axis (body +Y); default [0,1,0]." },
+        "dry_mass_kg": { "type": "number", "exclusiveMinimum": 0 },
+        "fuel_mass_kg": { "type": "number", "minimum": 0, "default": 0 },
+        "thrust_n": { "type": "number", "minimum": 0, "default": 0 },
+        "isp_s": { "type": "number", "exclusiveMinimum": 0, "default": 300 },
+        "burns": {
+          "type": "array",
+          "description": "Throttle windows; omitted with thrust_n > 0 = one burn over the whole duration.",
+          "items": {
+            "type": "object",
+            "required": ["start_s", "end_s"],
+            "properties": {
+              "start_s": { "type": "number", "minimum": 0 },
+              "end_s": { "type": "number", "minimum": 0 },
+              "throttle": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "bodies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mu"],
+            "properties": {
+              "position": { "$ref": "#/$defs/shot_vector" },
+              "mu": { "type": "number", "exclusiveMinimum": 0, "description": "G*M in m^3/s^2." },
+              "radius_m": { "type": "number", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "gravity": { "$ref": "#/$defs/shot_vector", "description": "Uniform gravity field, e.g. [0,-9.81,0]." },
+        "drag_k": { "type": "number", "minimum": 0, "default": 0 },
+        "air_density": { "type": "number", "minimum": 0, "default": 0 },
+        "angular_damping": { "type": "number", "minimum": 0, "default": 0 },
+        "inertia": { "$ref": "#/$defs/shot_vector" },
+        "rcs_torque_nm": { "type": "number", "minimum": 0, "default": 0, "description": "0 = ideal attitude (snaps to the command)." },
+        "kp": { "type": "number", "minimum": 0, "default": 4 },
+        "kd": { "type": "number", "minimum": 0, "default": 3 },
+        "target": {
+          "type": "object",
+          "description": "{position:[x,y,z]} or {periapsis_altitude_m, body}; solved by coarse 3-DOF damped secant/bisection shooting (<= max_shoot_iters) before the full 6-DOF pass.",
+          "properties": {
+            "position": { "$ref": "#/$defs/shot_vector" },
+            "periapsis_altitude_m": { "type": "number" },
+            "body": { "type": "integer", "minimum": 0, "default": 0 }
+          },
+          "additionalProperties": false
+        },
+        "max_shoot_iters": { "type": "integer", "minimum": 1, "maximum": 64, "default": 64 }
+      },
+      "additionalProperties": false
     },
     "solver_6dof": {
       "type": "object",

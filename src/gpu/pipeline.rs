@@ -1,6 +1,8 @@
 #![allow(clippy::too_many_arguments)]
 use super::backend;
 use super::gl::*;
+use super::resident_cache::{self, AssetKey, ResidentGpuStore};
+use super::volumetric_upscale::{DepthSource, VolumetricTargets};
 use super::{GpuCaps, shaders};
 use crate::image::Image;
 use crate::material::{CustomBlend, CustomShaderSpec, CustomUniformVal, GpuPaintDesc, RampMode};
@@ -111,6 +113,8 @@ pub(crate) struct GpuLocalLightConfig {
 }
 
 pub(crate) struct GpuMeshStatic {
+    /// Set for file-backed actor meshes: buffers stay in VRAM across shots under this key.
+    pub resident: Option<AssetKey>,
     pub actor_idx: usize,
     pub paint: Option<GpuPaintDesc>,
     pub double_sided: bool,
@@ -151,10 +155,12 @@ pub(crate) struct GpuShotSetup {
     pub meshes: Vec<GpuMeshStatic>,
     pub terrain_mesh_ids: Vec<usize>,
     pub instance_groups: Vec<GpuInstanceGroupStatic>,
-    pub gltf_textures: Vec<(usize, usize, usize, usize, Vec<u8>)>,
+    pub gltf_textures: Vec<(usize, usize, usize, usize, Vec<u8>, Option<AssetKey>)>,
     pub vfx_textures: Vec<(usize, usize, usize, Vec<u8>)>,
     pub custom_shaders: Vec<(usize, usize, CustomShaderSpec)>,
     pub ext_passes: Vec<std::sync::Arc<dyn crate::ext::PreparedRenderShot>>,
+    /// `volumetric_scale` in `0.25..=1.0`; `1.0` keeps every volumetric pass at full res.
+    pub volumetric_scale: f32,
 }
 
 #[derive(Clone)]
@@ -837,7 +843,10 @@ impl Targets {
     }
 }
 
+#[derive(Clone)]
 struct UploadedMesh {
+    /// Owned by `WorkerState::resident_meshes`; shot teardown must not free it.
+    resident: bool,
     vao: GLuint,
     ebo: GLuint,
     blend_ebo: GLuint,
@@ -868,7 +877,7 @@ struct ActiveShot {
     setup: GpuShotSetup,
     meshes: Vec<UploadedMesh>,
     inst_groups: Vec<UploadedInstanceGroup>,
-    gltf_tex: BTreeMap<(usize, usize), GLuint>,
+    gltf_tex: BTreeMap<(usize, usize), (GLuint, bool)>, // (texture, resident-owned)
     vfx_tex: BTreeMap<usize, GLuint>,
     custom_progs: BTreeMap<
         (usize, usize),
@@ -891,6 +900,10 @@ struct ActiveShot {
     pending: VecDeque<(usize, usize, bool)>, // (frame_idx, pbo_idx, is_impact_flash)
     pbo_idx: usize,
     ext_passes: Vec<Box<dyn crate::ext::GpuRenderPassState>>,
+    /// Reduced-res targets: `vol_ext` (sw x sh) for opted-in PostVfx passes, `vol_post` (w x h)
+    /// for the local-light scatter pass. `None` at `volumetric_scale == 1.0`.
+    vol_ext: Option<VolumetricTargets>,
+    vol_post: Option<VolumetricTargets>,
 }
 
 struct WorkerState {
@@ -906,6 +919,8 @@ struct WorkerState {
     targets: Option<Targets>,
     cloud_noise_3d: Option<GLuint>,
     shot: Option<ActiveShot>,
+    resident_meshes: ResidentGpuStore<UploadedMesh>,
+    resident_tex: ResidentGpuStore<GLuint>,
 }
 
 impl WorkerState {
@@ -990,8 +1005,10 @@ impl WorkerState {
                 }
                 self.gl.delete_buffer(ig.inst_vbo);
             }
-            for t in s.gltf_tex.into_values() {
-                self.gl.delete_texture(t);
+            for (t, resident) in s.gltf_tex.into_values() {
+                if !resident {
+                    self.gl.delete_texture(t);
+                }
             }
             for t in s.vfx_tex.into_values() {
                 self.gl.delete_texture(t);
@@ -1010,6 +1027,9 @@ impl WorkerState {
             }
             for pass in &s.ext_passes {
                 pass.destroy(&self.gl);
+            }
+            for vt in s.vol_ext.iter().chain(&s.vol_post) {
+                vt.destroy(&self.gl);
             }
         }
         Ok(trailing)
@@ -1048,6 +1068,12 @@ impl WorkerState {
     }
 
     fn delete_uploaded_mesh(gl: &Gl, m: UploadedMesh) {
+        if !m.resident {
+            Self::free_mesh(gl, &m);
+        }
+    }
+
+    fn free_mesh(gl: &Gl, m: &UploadedMesh) {
         gl.delete_vao(m.vao);
         gl.delete_buffer(m.ebo);
         gl.delete_buffer(m.blend_ebo);
@@ -1139,6 +1165,7 @@ impl WorkerState {
         });
 
         UploadedMesh {
+            resident: false,
             vao,
             ebo,
             blend_ebo,
@@ -1162,13 +1189,38 @@ impl WorkerState {
             self.ensure_pbo_size(setup.w * setup.h * 4);
         }
 
+        // GL-thread eviction of resident assets idle past FORMFRAME_CACHE_TTL_S or changed on disk.
+        // shortcut: runs only when a shot begins; an idle daemon keeps VRAM until the next shot.
+        let now = std::time::Instant::now();
+        let ttl = resident_cache::cache_ttl();
+        for m in self.resident_meshes.evict(now, ttl) {
+            Self::free_mesh(&self.gl, &m);
+        }
+        for t in self.resident_tex.evict(now, ttl) {
+            self.gl.delete_texture(t);
+        }
+
         let mut gltf_tex = BTreeMap::new();
-        for (actor_idx, tex_id, w, h, rgba) in &setup.gltf_textures {
-            let wrap = [10497, 10497];
-            gltf_tex.insert(
-                (*actor_idx, *tex_id),
-                Self::upload_rgba_tex(&self.gl, *w, *h, rgba, wrap),
-            );
+        for (actor_idx, tex_id, w, h, rgba, key) in &setup.gltf_textures {
+            let upload = |gl: &Gl| Self::upload_rgba_tex(gl, *w, *h, rgba, [10497, 10497]);
+            let entry = match key {
+                None => (upload(&self.gl), false),
+                Some(k) => match self.resident_tex.get(k, now) {
+                    Some(&t) => {
+                        resident_cache::record_hit();
+                        (t, true)
+                    }
+                    None => {
+                        resident_cache::record_upload();
+                        let t = upload(&self.gl);
+                        for old in self.resident_tex.insert(k.clone(), t, now) {
+                            self.gl.delete_texture(old);
+                        }
+                        (t, true)
+                    }
+                },
+            };
+            gltf_tex.insert((*actor_idx, *tex_id), entry);
         }
         let mut vfx_tex = BTreeMap::new();
         for (tex_idx, w, h, rgba) in &setup.vfx_textures {
@@ -1216,7 +1268,22 @@ impl WorkerState {
 
         let mut meshes = Vec::with_capacity(setup.meshes.len());
         for sm in &setup.meshes {
-            meshes.push(Self::upload_static_mesh(&self.gl, sm, 0));
+            let Some(key) = &sm.resident else {
+                meshes.push(Self::upload_static_mesh(&self.gl, sm, 0));
+                continue;
+            };
+            if let Some(um) = self.resident_meshes.get(key, now) {
+                resident_cache::record_hit();
+                // geometry is fingerprinted into the key; paint is per-shot metadata
+                meshes.push(UploadedMesh { paint: sm.paint, ..um.clone() });
+                continue;
+            }
+            resident_cache::record_upload();
+            let um = UploadedMesh { resident: true, ..Self::upload_static_mesh(&self.gl, sm, 0) };
+            for old in self.resident_meshes.insert(key.clone(), um.clone(), now) {
+                Self::free_mesh(&self.gl, &old);
+            }
+            meshes.push(um);
         }
 
         let mut inst_groups = Vec::with_capacity(setup.instance_groups.len());
@@ -1307,8 +1374,10 @@ impl WorkerState {
                         }
                         self.gl.delete_buffer(ig.inst_vbo);
                     }
-                    for t in gltf_tex.into_values() {
-                        self.gl.delete_texture(t);
+                    for (t, resident) in gltf_tex.into_values() {
+                        if !resident {
+                            self.gl.delete_texture(t);
+                        }
                     }
                     for t in vfx_tex.into_values() {
                         self.gl.delete_texture(t);
@@ -1355,6 +1424,16 @@ impl WorkerState {
         for p in &setup.ext_passes {
             ext_passes.push(p.create_gpu_state(&self.gl, shaders::FULLSCREEN_VS)?);
         }
+        let scale = setup.volumetric_scale;
+        let reduced_ext = ext_passes
+            .iter()
+            .any(|p| p.stage() == crate::ext::RenderStage::PostVfx && p.supports_reduced_res());
+        let vol_ext = if reduced_ext {
+            VolumetricTargets::create(&self.gl, setup.sw, setup.sh, scale)?
+        } else {
+            None
+        };
+        let vol_post = VolumetricTargets::create(&self.gl, setup.w, setup.h, scale)?;
         self.shot = Some(ActiveShot {
             setup,
             meshes,
@@ -1374,6 +1453,8 @@ impl WorkerState {
             pending: VecDeque::new(),
             pbo_idx: 0,
             ext_passes,
+            vol_ext,
+            vol_post,
         });
         Ok(())
     }
@@ -1593,7 +1674,7 @@ impl WorkerState {
                         paint.factor.map(|v| v as f32),
                     );
                     if let Some(m) = paint.maps[0]
-                        && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                        && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
                     {
                         gl.u1i(progs.shadow, "u_has_base_tex", 1);
                         gl.u1i(progs.shadow, "u_base_uv_idx", m.uv as i32);
@@ -1645,7 +1726,7 @@ impl WorkerState {
                         {
                             gl.u4f(sh_inst, "u_base_factor", paint.factor.map(|v| v as f32));
                             if let Some(m) = paint.maps[0]
-                                && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                                && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
                             {
                                 gl.u1i(sh_inst, "u_has_base_tex", 1);
                                 gl.u1i(sh_inst, "u_base_uv_idx", m.uv as i32);
@@ -1800,7 +1881,7 @@ impl WorkerState {
                                 paint.factor.map(|v| v as f32),
                             );
                             if let Some(m) = paint.maps[0]
-                                && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                                && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
                             {
                                 gl.u1i(progs.shadow, "u_has_base_tex", 1);
                                 gl.u1i(progs.shadow, "u_base_uv_idx", m.uv as i32);
@@ -2166,7 +2247,7 @@ impl WorkerState {
                     i32::from(mat_mod.unlit.unwrap_or(paint.unlit)),
                 );
                 if let Some(er_id) = paint.erosion_image
-                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, er_id))
+                    && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, er_id))
                 {
                     gl.active_texture(8);
                     gl.bind_texture(GL_TEXTURE_2D, tid);
@@ -2194,7 +2275,7 @@ impl WorkerState {
                     gl.u3f(prog, "u_edge_color", [0.0; 3]);
                 }
                 if let Some(bk_id) = paint.back_image
-                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, bk_id))
+                    && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, bk_id))
                 {
                     gl.active_texture(9);
                     gl.bind_texture(GL_TEXTURE_2D, tid);
@@ -2223,7 +2304,7 @@ impl WorkerState {
 
                 for (slot, m_opt) in paint.maps.iter().enumerate() {
                     if let Some(m) = m_opt
-                        && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                        && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
                     {
                         has_tex[slot] = 1;
                         tex_uv[slot] = m.uv as i32;
@@ -2438,7 +2519,7 @@ impl WorkerState {
 
                 gl.u1i(cprog, "u_base_tex", 0);
                 if let Some(m) = paint.maps[0]
-                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                    && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
                 {
                     gl.u1i(cprog, "u_has_base_tex", 1);
                     gl.active_texture(0);
@@ -2453,7 +2534,7 @@ impl WorkerState {
                 gl.u1i(cprog, "u_tex3", 4);
                 for (slot, img_opt) in paint.custom_tex_images.iter().enumerate() {
                     if let Some(img_id) = img_opt
-                        && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, *img_id))
+                        && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, *img_id))
                     {
                         has_custom[slot] = 1;
                         gl.active_texture((slot + 1) as u32);
@@ -3015,15 +3096,44 @@ impl WorkerState {
             gl.depth_mask(true);
         }
 
-        // 9b. Registered extension PostVfx passes (e.g. volumetric smoke/refraction/schlieren)
+        // 9b. Registered extension PostVfx passes (e.g. volumetric smoke/refraction/schlieren);
+        // opted-in passes draw at `volumetric_scale` and are bilateral-upsampled over the scene.
+        let depth_src = {
+            let far = (input.view.range[1] as f32).max(1.0);
+            let near = (input.view.near.max(crate::shot::NEAR) as f32).max(if far > 200.0 { 0.05 } else { 0.001 });
+            DepthSource { tex: targets.scene_depth, w: sw, h: sh, near, far, ortho: input.view.ortho }
+        };
+        let ext_payload = |idx: usize| input.ext_frames.get(idx).map(|b| (&**b) as &dyn std::any::Any);
+        let mut reduced = Vec::new();
         for (idx, pass) in shot.ext_passes.iter().enumerate() {
             if pass.stage() == crate::ext::RenderStage::PostVfx {
-                let payload = input
-                    .ext_frames
-                    .get(idx)
-                    .map(|b| (&**b) as &dyn std::any::Any);
-                pass.draw(gl, &ext_view, payload, self.empty_vao);
+                if shot.vol_ext.is_some() && pass.supports_reduced_res() {
+                    reduced.push(idx);
+                } else {
+                    pass.draw(gl, &ext_view, ext_payload(idx), self.empty_vao);
+                }
             }
+        }
+        if let Some(vt) = shot.vol_ext.as_ref().filter(|_| !reduced.is_empty()) {
+            vt.begin(gl, &depth_src, self.empty_vao);
+            let low_view = crate::ext::RenderViewUniforms {
+                width: vt.low_w,
+                height: vt.low_h,
+                focal: ext_view.focal * vt.low_w as f32 / sw as f32,
+                ..ext_view
+            };
+            for idx in reduced {
+                shot.ext_passes[idx].draw(gl, &low_view, ext_payload(idx), self.empty_vao);
+            }
+            vt.composite(gl, targets.scene_fbo, &depth_src, self.empty_vao);
+            gl.draw_buffers(&[
+                GL_COLOR_ATTACHMENT0,
+                GL_COLOR_ATTACHMENT1,
+                GL_COLOR_ATTACHMENT2,
+                GL_COLOR_ATTACHMENT3,
+                GL_COLOR_ATTACHMENT4,
+                GL_COLOR_ATTACHMENT5,
+            ]);
         }
 
         // 10. Supersample Resolve (ss == 2 -> w x h)
@@ -3132,23 +3242,40 @@ impl WorkerState {
                 .any(|l| l.scatter > 0.0 && l.intensity > 0.0)
             {
                 let vol_prog = progs.volumetric(gl)?;
-                let (_, dst_t) = next_hdr(gl);
-                gl.use_program(vol_prog);
-                bind_lighting(vol_prog);
-                gl.u1f(vol_prog, "u_view_focal", focal_res);
-                gl.u2f(vol_prog, "u_view_size", [w as f32, h as f32]);
-                gl.active_texture(0);
-                gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
-                gl.active_texture(1);
-                gl.bind_texture(GL_TEXTURE_2D, rts[1]);
-                gl.active_texture(7);
-                gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
-                gl.u1i(vol_prog, "u_hdr", 0);
-                gl.u1i(vol_prog, "u_rt1", 1);
-                gl.u1i(vol_prog, "u_local_shadow_tex", 7);
-                gl.u1fv(vol_prog, "u_ll_scatter", &ll_scatter);
-                gl.draw_arrays(GL_TRIANGLES, 0, 3);
-                cur_hdr = dst_t;
+                let draw_vol = |mode: i32, px_scale: [f32; 2]| {
+                    gl.use_program(vol_prog);
+                    bind_lighting(vol_prog);
+                    gl.u1f(vol_prog, "u_view_focal", focal_res);
+                    gl.u2f(vol_prog, "u_view_size", [w as f32, h as f32]);
+                    gl.active_texture(0);
+                    gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
+                    gl.active_texture(1);
+                    gl.bind_texture(GL_TEXTURE_2D, rts[1]);
+                    gl.active_texture(7);
+                    gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
+                    gl.u1i(vol_prog, "u_hdr", 0);
+                    gl.u1i(vol_prog, "u_rt1", 1);
+                    gl.u1i(vol_prog, "u_local_shadow_tex", 7);
+                    gl.u1fv(vol_prog, "u_ll_scatter", &ll_scatter);
+                    gl.u1i(vol_prog, "u_mode", mode);
+                    gl.u2f(vol_prog, "u_px_scale", px_scale);
+                    gl.bind_vao(self.empty_vao);
+                    gl.draw_arrays(GL_TRIANGLES, 0, 3);
+                };
+                if let Some(vt) = shot.vol_post.as_ref() {
+                    // scatter at reduced res, copy hdr at full res, then bilateral-add the scatter
+                    vt.begin(gl, &depth_src, self.empty_vao);
+                    draw_vol(1, [w as f32 / vt.low_w as f32, h as f32 / vt.low_h as f32]);
+                    let (dst_f, dst_t) = next_hdr(gl);
+                    gl.viewport(0, 0, w as i32, h as i32);
+                    draw_vol(2, [1.0, 1.0]);
+                    vt.composite(gl, dst_f, &depth_src, self.empty_vao);
+                    cur_hdr = dst_t;
+                } else {
+                    let (_, dst_t) = next_hdr(gl);
+                    draw_vol(0, [1.0, 1.0]);
+                    cur_hdr = dst_t;
+                }
             }
             if let Some(atmo) = film.atmosphere {
                 let atmo_prog = progs.atmosphere(gl)?;
@@ -3889,6 +4016,8 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 targets: None,
                 cloud_noise_3d: None,
                 shot: None,
+                resident_meshes: ResidentGpuStore::default(),
+                resident_tex: ResidentGpuStore::default(),
             };
             let _ = init_tx.send(Ok(()));
 
@@ -3909,6 +4038,12 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 }
             }
             let _ = state.end_shot();
+            for m in state.resident_meshes.drain() {
+                WorkerState::free_mesh(&state.gl, &m);
+            }
+            for t in state.resident_tex.drain() {
+                state.gl.delete_texture(t);
+            }
             if let Some(mut t) = state.targets.take() {
                 t.destroy(&state.gl);
             }

@@ -1,6 +1,7 @@
 pub mod arc;
 pub mod kinetics;
 pub mod mass;
+pub mod flight_trajectory;
 pub mod solver6dof;
 
 use crate::{
