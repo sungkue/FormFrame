@@ -211,54 +211,40 @@ pub(crate) fn run(j: &J, m: &model::Model) -> R<J> {
     {
         return handler.execute(j);
     }
-    match op {
-        "retopo" => retopo::execute(m, j),
-        "rig" => autorig::execute(m, j),
-        "align" => reference::align(m, j),
-        "score" => quality::score(m, j),
-        "diff" => quality::diff(m, j),
-        "root-motion" => stages::root(m, j),
-        "inspect" if j["compact"] == J::Bool(true) => m.compact(),
-        "inspect" => m.inspect(),
-        "mesh-qa" => mesh_qa::execute(m, j),
-        "mesh-polish" => mesh_polish::execute(m, j),
-        "shape-diff" => shape_diff::execute(m, j),
-        "shell" => shell::execute(m, j),
-        "calibrate-camera" => silhouette::calibrate(m, j),
-        "silhouette-fit" => silhouette::fit(m, j),
-        "clip-edit" => clip_edit::edit(m, j),
-        "motion-sheet" => motion_sheet::execute(m, j),
-        "retarget" => motion::retarget(m, j),
-        "start" | "compare" | "sheet" | "trails" => render::render(m, j),
-        "sample" => {
-            let clip = m.clip(j["clip"].s()?)?;
-            let fps = tracks::rate(&j["fps"], 30.)?;
-            let mut rows = vec![];
-            let bones = j["bones"]
-                .items()?
-                .iter()
-                .map(|b| m.id(b.s()?))
-                .collect::<R<Vec<_>>>()?;
-            for t in j["frames"].items()? {
-                let w = m.world(&clip.pose(m, t.f()? / fps));
-                let mut row = obj([]);
-                for (k, &id) in j["bones"].items()?.iter().zip(&bones) {
-                    row[k.s()?] = nums(w[id].1.a())
-                }
-                rows.push(row);
-                tick()?
-            }
-            Ok(arr(rows))
-        }
-        _ => {
-            if ext::current().is_none() && ext::is_reserved_pro_op(op) {
-                ext::pro_required_error()
-            } else {
-                fail("unknown op")
-            }
-        }
+    if let Some(ops::OpDef {
+        exec: ops::Exec::Model(execute),
+        ..
+    }) = ops::find(op)
+    {
+        return execute(m, j);
+    }
+    if ext::current().is_none() && ext::is_reserved_pro_op(op) {
+        ext::pro_required_error()
+    } else {
+        fail("unknown op")
     }
 }
+pub(crate) fn sample(m: &model::Model, j: &J) -> R<J> {
+    let clip = m.clip(j["clip"].s()?)?;
+    let fps = tracks::rate(&j["fps"], 30.)?;
+    let mut rows = vec![];
+    let bones = j["bones"]
+        .items()?
+        .iter()
+        .map(|b| m.id(b.s()?))
+        .collect::<R<Vec<_>>>()?;
+    for t in j["frames"].items()? {
+        let w = m.world(&clip.pose(m, t.f()? / fps));
+        let mut row = obj([]);
+        for (k, &id) in j["bones"].items()?.iter().zip(&bones) {
+            row[k.s()?] = nums(w[id].1.a())
+        }
+        rows.push(row);
+        tick()?
+    }
+    Ok(arr(rows))
+}
+
 fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
     let (dir, mut j) = if path == Path::new("-") {
         let mut b = vec![];
@@ -283,10 +269,12 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
         }
         j["op"] = st(op)
     }
-    if matches!(
-        j["op"].s().ok(),
-        Some("inspect" | "mesh-qa" | "mesh-polish" | "shape-diff")
-    ) && std::env::args().any(|a| a == "--compact")
+    if j["op"]
+        .s()
+        .ok()
+        .and_then(ops::find)
+        .is_some_and(|d| d.compact_flag)
+        && std::env::args().any(|a| a == "--compact")
     {
         j["compact"] = J::Bool(true)
     }
@@ -527,12 +515,10 @@ fn entry() -> R<()> {
     } else {
         None
     };
-    if args.first().is_some_and(|s| {
-        matches!(
-            s.as_str(),
-            "inspect" | "mesh-qa" | "mesh-polish" | "shape-diff" | "submit"
-        )
-    }) {
+    if args
+        .first()
+        .is_some_and(|s| s == "submit" || ops::find(s).is_some_and(|d| d.compact_flag))
+    {
         args.retain(|s| s != "--compact")
     }
     let dry = args.iter().any(|a| a == "--dry-run");

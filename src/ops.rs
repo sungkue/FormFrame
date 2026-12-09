@@ -1,7 +1,8 @@
+use crate::model::Model;
 use crate::{R, json::*};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
 pub struct OpMeta {
     pub uses_render_slot: bool,
     pub needs_ffmpeg_hash: bool,
@@ -10,112 +11,475 @@ pub struct OpMeta {
     pub writes_metrics_sidecar: bool,
 }
 
-pub fn meta(op: &str) -> Option<OpMeta> {
-    Some(match op {
-        "job-status" | "job-wait" | "job-list" | "job-cancel" | "inspect" | "mesh-qa"
-        | "sample" | "score" | "diff" | "batch" | "triangulate" | "sync-check"
-        | "contact-detect" | "mirror-fix" | "game-timing" | "framing-qa" | "undo" => {
-            OpMeta::default()
-        }
-        "shape-diff" => OpMeta {
-            uses_render_slot: true,
-            needs_ffmpeg_hash: true,
-            ..Default::default()
-        },
-        "beat-detect" => OpMeta {
-            needs_ffmpeg_hash: true,
-            ..Default::default()
-        },
-        "forma" => OpMeta {
+pub type Load<'a> = &'a dyn Fn(&Path) -> R<Arc<Model>>;
+
+pub enum Exec {
+    Job(fn(&J) -> R<J>),
+    Loader(fn(&J, Load<'_>) -> R<J>),
+    Model(fn(&Model, &J) -> R<J>),
+    Runtime,
+}
+
+pub struct OpDef {
+    pub name: &'static str,
+    pub domain: &'static str,
+    pub meta: OpMeta,
+    pub exec: Exec,
+    pub fast: bool,
+    pub dry_preview: bool,
+    pub analysis_mode: Option<&'static str>,
+    pub edits_motion: bool,
+    pub compact_flag: bool,
+}
+
+impl OpMeta {
+    pub const NONE: OpMeta = OpMeta {
+        uses_render_slot: false,
+        needs_ffmpeg_hash: false,
+        needs_forma_hash: false,
+        batch_product: None,
+        writes_metrics_sidecar: false,
+    };
+}
+
+impl Default for OpMeta {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+const BASE: OpDef = OpDef {
+    name: "",
+    domain: "",
+    meta: OpMeta::NONE,
+    exec: Exec::Runtime,
+    fast: false,
+    dry_preview: false,
+    analysis_mode: None,
+    edits_motion: false,
+    compact_flag: false,
+};
+pub static OPS: &[OpDef] = &[
+    OpDef {
+        name: "forma",
+        domain: "modeling",
+        meta: OpMeta {
             uses_render_slot: true,
             needs_forma_hash: true,
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "retopo" => OpMeta {
+        ..BASE
+    },
+    OpDef {
+        name: "mesh-polish",
+        domain: "modeling",
+        meta: OpMeta {
+            uses_render_slot: true,
+            batch_product: Some(("assets", "glb")),
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::mesh_polish::execute),
+        compact_flag: true,
+        ..BASE
+    },
+    OpDef {
+        name: "retopo",
+        domain: "modeling",
+        meta: OpMeta {
             uses_render_slot: true,
             needs_forma_hash: true,
             batch_product: Some(("assets", "glb")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "mesh-polish" => OpMeta {
-            uses_render_slot: true,
-            batch_product: Some(("assets", "glb")),
-            ..Default::default()
-        },
-        "rig" => OpMeta {
-            batch_product: Some(("assets", "glb")),
-            ..Default::default()
-        },
-        "bake-maps" => OpMeta {
+        exec: Exec::Model(crate::retopo::execute),
+        ..BASE
+    },
+    OpDef {
+        name: "bake-maps",
+        domain: "modeling",
+        meta: OpMeta {
             uses_render_slot: true,
             needs_ffmpeg_hash: true,
             batch_product: Some(("assets", "glb")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "assemble" => OpMeta {
+        exec: Exec::Loader(|j, load| crate::bake::execute(j, load)),
+        ..BASE
+    },
+    OpDef {
+        name: "assemble",
+        domain: "modeling",
+        meta: OpMeta {
             uses_render_slot: true,
             batch_product: Some(("clip", "glb")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "calibrate-camera" => OpMeta {
-            needs_ffmpeg_hash: true,
+        exec: Exec::Loader(|j, load| crate::assemble::execute(j, load)),
+        ..BASE
+    },
+    OpDef {
+        name: "mesh-qa",
+        domain: "modeling",
+        exec: Exec::Model(crate::mesh_qa::execute),
+        fast: true,
+        dry_preview: true,
+        compact_flag: true,
+        ..BASE
+    },
+    OpDef {
+        name: "shape-diff",
+        domain: "modeling",
+        meta: OpMeta {
             uses_render_slot: true,
+            needs_ffmpeg_hash: true,
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::shape_diff::execute),
+        compact_flag: true,
+        ..BASE
+    },
+    OpDef {
+        name: "rig",
+        domain: "rigging",
+        meta: OpMeta {
+            batch_product: Some(("assets", "glb")),
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::autorig::execute),
+        dry_preview: true,
+        analysis_mode: Some("qa_only"),
+        ..BASE
+    },
+    OpDef {
+        name: "inspect",
+        domain: "rigging",
+        fast: true,
+        dry_preview: true,
+        compact_flag: true,
+        ..BASE
+    },
+    OpDef {
+        name: "sync-check",
+        domain: "motion",
+        exec: Exec::Job(crate::stages::sync),
+        fast: true,
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "triangulate",
+        domain: "motion",
+        exec: Exec::Job(crate::multiview::triangulate),
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "contact-detect",
+        domain: "motion",
+        exec: Exec::Job(crate::stages::clean),
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "mirror-fix",
+        domain: "motion",
+        exec: Exec::Job(crate::stages::clean),
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "game-timing",
+        domain: "motion",
+        exec: Exec::Job(crate::stages::timing),
+        fast: true,
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "retarget",
+        domain: "motion",
+        meta: OpMeta {
+            batch_product: Some(("clip", "glb")),
+            writes_metrics_sidecar: true,
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::motion::retarget),
+        edits_motion: true,
+        ..BASE
+    },
+    OpDef {
+        name: "align",
+        domain: "motion",
+        meta: OpMeta {
+            needs_ffmpeg_hash: true,
+            batch_product: Some(("clip", "glb")),
+            writes_metrics_sidecar: true,
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::reference::align),
+        edits_motion: true,
+        ..BASE
+    },
+    OpDef {
+        name: "root-motion",
+        domain: "motion",
+        meta: OpMeta {
+            batch_product: Some(("clip", "glb")),
+            writes_metrics_sidecar: true,
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::stages::root),
+        dry_preview: true,
+        analysis_mode: Some("extract"),
+        edits_motion: true,
+        ..BASE
+    },
+    OpDef {
+        name: "clip-edit",
+        domain: "motion",
+        meta: OpMeta {
+            batch_product: Some(("clip", "glb")),
+            writes_metrics_sidecar: true,
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::clip_edit::edit),
+        edits_motion: true,
+        ..BASE
+    },
+    OpDef {
+        name: "calibrate-camera",
+        domain: "motion",
+        meta: OpMeta {
+            uses_render_slot: true,
+            needs_ffmpeg_hash: true,
             batch_product: Some(("assets", "json")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "silhouette-fit" => OpMeta {
-            needs_ffmpeg_hash: true,
+        exec: Exec::Model(crate::silhouette::calibrate),
+        ..BASE
+    },
+    OpDef {
+        name: "silhouette-fit",
+        domain: "motion",
+        meta: OpMeta {
             uses_render_slot: true,
-            batch_product: Some(("clip", "glb")),
-            ..Default::default()
-        },
-        "align" => OpMeta {
             needs_ffmpeg_hash: true,
-            writes_metrics_sidecar: true,
             batch_product: Some(("clip", "glb")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "retarget" | "clip-edit" | "root-motion" => OpMeta {
-            writes_metrics_sidecar: true,
-            batch_product: Some(("clip", "glb")),
-            ..Default::default()
+        exec: Exec::Model(crate::silhouette::fit),
+        edits_motion: true,
+        ..BASE
+    },
+    OpDef {
+        name: "sample",
+        domain: "motion",
+        exec: Exec::Model(crate::sample),
+        fast: true,
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "undo",
+        domain: "motion",
+        fast: true,
+        ..BASE
+    },
+    OpDef {
+        name: "shot",
+        domain: "lookdev",
+        meta: OpMeta {
+            uses_render_slot: true,
+            needs_ffmpeg_hash: true,
+            ..OpMeta::NONE
         },
-        "reference" | "overlay" | "start" | "trails" => OpMeta {
+        exec: Exec::Loader(|j, load| crate::shot::execute(j, load)),
+        ..BASE
+    },
+    OpDef {
+        name: "start",
+        domain: "lookdev",
+        meta: OpMeta {
             uses_render_slot: true,
             needs_ffmpeg_hash: true,
             batch_product: Some(("sheets", "png")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "sheet" | "motion-sheet" | "shell" => OpMeta {
+        exec: Exec::Model(crate::render::render),
+        ..BASE
+    },
+    OpDef {
+        name: "sheet",
+        domain: "lookdev",
+        meta: OpMeta {
             uses_render_slot: true,
             batch_product: Some(("sheets", "png")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "compare" | "edit" => OpMeta {
+        exec: Exec::Model(crate::render::render),
+        ..BASE
+    },
+    OpDef {
+        name: "motion-sheet",
+        domain: "lookdev",
+        meta: OpMeta {
+            uses_render_slot: true,
+            batch_product: Some(("sheets", "png")),
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::motion_sheet::execute),
+        ..BASE
+    },
+    OpDef {
+        name: "compare",
+        domain: "lookdev",
+        meta: OpMeta {
             uses_render_slot: true,
             needs_ffmpeg_hash: true,
             batch_product: Some(("video", "mp4")),
-            ..Default::default()
+            ..OpMeta::NONE
         },
-        "shot" => OpMeta {
+        exec: Exec::Model(crate::render::render),
+        ..BASE
+    },
+    OpDef {
+        name: "trails",
+        domain: "lookdev",
+        meta: OpMeta {
             uses_render_slot: true,
             needs_ffmpeg_hash: true,
-            ..Default::default()
+            batch_product: Some(("sheets", "png")),
+            ..OpMeta::NONE
         },
-        _ => {
-            if let Some(reg) = crate::ext::current()
-                && let Some(h) = reg.find_op(op)
-            {
-                let spec = h.spec();
-                return Some(OpMeta {
-                    uses_render_slot: spec.uses_render_slot,
-                    batch_product: spec.batch_product,
-                    ..Default::default()
-                });
-            }
-            return None;
-        }
-    })
+        exec: Exec::Model(crate::render::render),
+        ..BASE
+    },
+    OpDef {
+        name: "shell",
+        domain: "lookdev",
+        meta: OpMeta {
+            uses_render_slot: true,
+            batch_product: Some(("sheets", "png")),
+            ..OpMeta::NONE
+        },
+        exec: Exec::Model(crate::shell::execute),
+        ..BASE
+    },
+    OpDef {
+        name: "edit",
+        domain: "cinematic",
+        meta: OpMeta {
+            uses_render_slot: true,
+            needs_ffmpeg_hash: true,
+            batch_product: Some(("video", "mp4")),
+            ..OpMeta::NONE
+        },
+        exec: Exec::Job(crate::edit::execute),
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "framing-qa",
+        domain: "cinematic",
+        exec: Exec::Loader(|j, load| crate::framing::execute(j, load)),
+        ..BASE
+    },
+    OpDef {
+        name: "beat-detect",
+        domain: "cinematic",
+        meta: OpMeta {
+            needs_ffmpeg_hash: true,
+            ..OpMeta::NONE
+        },
+        exec: Exec::Job(crate::audio::execute),
+        ..BASE
+    },
+    OpDef {
+        name: "reference",
+        domain: "cinematic",
+        meta: OpMeta {
+            uses_render_slot: true,
+            needs_ffmpeg_hash: true,
+            batch_product: Some(("sheets", "png")),
+            ..OpMeta::NONE
+        },
+        exec: Exec::Job(crate::reference::review),
+        ..BASE
+    },
+    OpDef {
+        name: "overlay",
+        domain: "cinematic",
+        meta: OpMeta {
+            uses_render_slot: true,
+            needs_ffmpeg_hash: true,
+            batch_product: Some(("sheets", "png")),
+            ..OpMeta::NONE
+        },
+        exec: Exec::Job(crate::reference::review),
+        ..BASE
+    },
+    OpDef {
+        name: "batch",
+        domain: "pipeline",
+        ..BASE
+    },
+    OpDef {
+        name: "score",
+        domain: "pipeline",
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "diff",
+        domain: "pipeline",
+        exec: Exec::Model(crate::quality::diff),
+        dry_preview: true,
+        ..BASE
+    },
+    OpDef {
+        name: "job-status",
+        domain: "pipeline",
+        ..BASE
+    },
+    OpDef {
+        name: "job-wait",
+        domain: "pipeline",
+        ..BASE
+    },
+    OpDef {
+        name: "job-cancel",
+        domain: "pipeline",
+        ..BASE
+    },
+    OpDef {
+        name: "job-list",
+        domain: "pipeline",
+        ..BASE
+    },
+];
+pub fn find(op: &str) -> Option<&'static OpDef> {
+    OPS.iter().find(|d| d.name == op)
+}
+pub fn is_analysis(op: &str, mode: &J) -> bool {
+    find(op)
+        .and_then(|d| d.analysis_mode)
+        .is_some_and(|v| mode.s().ok() == Some(v))
+}
+pub fn meta(op: &str) -> Option<OpMeta> {
+    if let Some(def) = find(op) {
+        return Some(def.meta);
+    }
+    if let Some(reg) = crate::ext::current()
+        && let Some(h) = reg.find_op(op)
+    {
+        let spec = h.spec();
+        return Some(OpMeta {
+            uses_render_slot: spec.uses_render_slot,
+            batch_product: spec.batch_product,
+            ..OpMeta::NONE
+        });
+    }
+    None
 }
 
 pub fn metrics_sidecar(op: &str, job: &J, inherited_config: &J) -> bool {
@@ -125,9 +489,7 @@ pub fn metrics_sidecar(op: &str, job: &J, inherited_config: &J) -> bool {
 }
 
 pub fn batch_product(op: &str, mode: &J) -> Option<(&'static str, &'static str)> {
-    if (op == "root-motion" && mode.s().ok() == Some("extract"))
-        || (op == "rig" && mode.s().ok() == Some("qa_only"))
-    {
+    if is_analysis(op, mode) {
         return None;
     }
     meta(op)?.batch_product
@@ -372,10 +734,10 @@ mod tests {
             .keys()
             .filter_map(|s| s.strip_prefix("op_"))
             .collect();
-        assert!(def_ops.len() >= 33);
-        for &name in &def_ops {
-            assert!(meta(name).is_some(), "missing metadata for {name}");
-        }
+        let names: Vec<&str> = OPS.iter().map(|d| d.name).collect();
+        let table_ops: BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(names.len(), table_ops.len(), "duplicate operation names");
+        assert_eq!(table_ops, def_ops, "operation table and schema differ");
         let oneof_ops: BTreeSet<&str> = schema["oneOf"]
             .items()
             .unwrap()

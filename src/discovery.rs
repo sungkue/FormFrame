@@ -9,7 +9,6 @@ struct DomainSpec {
     title: &'static str,
     summary: &'static str,
     doc: &'static str,
-    ops: &'static [&'static str],
     invariants: &'static [&'static str],
     pipelines: &'static [&'static str],
     workflows: &'static [&'static str],
@@ -21,15 +20,6 @@ const DOMAINS: &[DomainSpec] = &[
         title: "Procedural Modeling, Polish, Retopo, Bake & Sculptural QA",
         summary: "Forma CSG/loft modeling, edge_bevel/sdf_fillet polish, skin-aware retopo, PBR/edge-wear map baking, prop assembly, and quantitative mesh/silhouette QA gates.",
         doc: "docs/ai/modeling.md",
-        ops: &[
-            "forma",
-            "mesh-polish",
-            "retopo",
-            "bake-maps",
-            "assemble",
-            "mesh-qa",
-            "shape-diff",
-        ],
         invariants: &[
             "Forma is Z-up; GLB export converts to Y-up (x_gltf, y_gltf, z_gltf) = (x_forma, z_forma, -y_forma).",
             "Use compact: true (--compact) on forma and mesh-qa to keep clean results concise.",
@@ -48,7 +38,6 @@ const DOMAINS: &[DomainSpec] = &[
         title: "Auto-Rigging, Geodesic Skinning & Model Inspection",
         summary: "Automatic humanoid/quadruped skeleton generation, voxel geodesic LBS skinning, declarative weight editing, extreme-angle rig QA, and compact GLB inspection.",
         doc: "docs/ai/rigging.md",
-        ops: &["rig", "inspect"],
         invariants: &[
             "Always inspect GLB models with compact: true first before editing rigs, clips, or materials.",
             "rig mode=auto builds skeleton + geodesic skinning + twist_bones; mode=qa_only verifies skin deformations without re-binding.",
@@ -63,21 +52,6 @@ const DOMAINS: &[DomainSpec] = &[
         title: "Multiview Triangulation, Mocap, Retargeting & Clip Editing",
         summary: "2D multiview sync check, triangulation, contact detection, retargeting, keypose synthesis, 120Hz secondary physics bake, camera calibration, silhouette fitting (from_video), and transactional undo.",
         doc: "docs/ai/motion.md",
-        ops: &[
-            "sync-check",
-            "triangulate",
-            "contact-detect",
-            "mirror-fix",
-            "game-timing",
-            "retarget",
-            "align",
-            "root-motion",
-            "clip-edit",
-            "calibrate-camera",
-            "silhouette-fit",
-            "sample",
-            "undo",
-        ],
         invariants: &[
             "Always resolve bone/root names via inspect(compact:true) rather than guessing skeleton naming.",
             "Preserve combat hit clarity in retarget/clip-edit with hit_frame +/- hit_protect locking.",
@@ -95,15 +69,6 @@ const DOMAINS: &[DomainSpec] = &[
         title: "CPU/GPU Rendering, Cinematic Atmosphere, Terrain, VFX & Visual Comparison",
         summary: "Deterministic CPU and OpenGL GPU rendering, cine_* look presets, Hable/AgX film lens chain, volumetric clouds, procedural terrain, GPU instancing, custom shaders, 6 AOV passes, VFX ribbons/particles, and motion trails.",
         doc: "docs/ai/lookdev.md",
-        ops: &[
-            "shot",
-            "start",
-            "sheet",
-            "motion-sheet",
-            "compare",
-            "trails",
-            "shell",
-        ],
         invariants: &[
             "Start with look_preset (studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight) and override only needed fields.",
             "ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
@@ -129,7 +94,6 @@ const DOMAINS: &[DomainSpec] = &[
         title: "Cutscene Editing, Framing QA, Audio Beats & Video Reference",
         summary: "Multi-shot MP4 transitions and audio mixing, zero-render <5ms framing/180-deg LoA QA, BPM/downbeat extraction, and source video frame/overlay sheets.",
         doc: "docs/ai/cinematic.md",
-        ops: &["edit", "framing-qa", "beat-detect", "reference", "overlay"],
         invariants: &[
             "Run framing-qa before heavy video renders to catch out-of-frame weapon tips, near-plane clipping, and 180-deg line-of-action flips.",
             "Export Unity camera/light tracks with shot(passes:[], track_space:'unity', camera_out:...) or run beat-detect -> shot -> edit.",
@@ -144,15 +108,6 @@ const DOMAINS: &[DomainSpec] = &[
         title: "Batch DAG Orchestration, Motion Scoring & Async Job Control",
         summary: "Multi-step SHA-256 cached DAG batch execution with @step_id refs and only_if_pass gates, quantitative motion scoring/diffing, and daemon async job control.",
         doc: "docs/ai/pipeline.md",
-        ops: &[
-            "batch",
-            "score",
-            "diff",
-            "job-status",
-            "job-wait",
-            "job-cancel",
-            "job-list",
-        ],
         invariants: &[
             "Chain >=2 operations in op:'batch' with @step_id, @step_id.cameras, and @step_id.result.<field> refs so intermediate artifacts stay off context.",
             "Always run --dry-run --json before heavy batches; outputs are isolated by action/version and refuse silent overwrites.",
@@ -201,13 +156,20 @@ pub fn full_schema_json() -> String {
     merged.dump()
 }
 
+fn domain_ops(id: &str) -> impl Iterator<Item = &'static str> + '_ {
+    crate::ops::OPS
+        .iter()
+        .filter(move |op| op.domain == id)
+        .map(|op| op.name)
+}
+
 fn find_domain(id: &str) -> Option<&'static DomainSpec> {
     DOMAINS.iter().find(|d| d.id == id)
 }
 
 fn domain_of_op(op: &str) -> Option<&'static DomainSpec> {
-    if let Some(d) = DOMAINS.iter().find(|d| d.ops.contains(&op)) {
-        return Some(d);
+    if let Some(def) = crate::ops::find(op) {
+        return find_domain(def.domain);
     }
     if let Some(reg) = crate::ext::current()
         && let Some(h) = reg.find_op(op)
@@ -264,11 +226,11 @@ pub fn index() -> R<J> {
         .as_ref()
         .map(|r| r.ops().iter().map(|h| h.spec()).collect())
         .unwrap_or_default();
-    let total_ops = DOMAINS.iter().map(|d| d.ops.len()).sum::<usize>() + ext_ops.len();
+    let total_ops = crate::ops::OPS.len() + ext_ops.len();
     let domains = DOMAINS.iter().map(|d| {
-        let mut ops: Vec<J> = d.ops.iter().map(|op| st(op)).collect();
+        let mut ops: Vec<J> = domain_ops(d.id).map(st).collect();
         for eo in &ext_ops {
-            if eo.domain == d.id && !d.ops.contains(&eo.op) {
+            if eo.domain == d.id && !domain_ops(d.id).any(|op| op == eo.op) {
                 ops.push(st(eo.op));
             }
         }
@@ -374,7 +336,7 @@ pub fn domain(id: &str) -> R<J> {
     };
     let s = schema();
     let defs = &s["$defs"];
-    let mut ops_arr: Vec<J> = spec.ops.iter().map(|&op| {
+    let mut ops_arr: Vec<J> = domain_ops(spec.id).map(|op| {
         let op_def = &defs[format!("op_{op}").as_str()];
         let res_def = &defs[format!("result_{op}").as_str()];
         let desc = op_def["description"].s().unwrap_or("");
@@ -407,7 +369,7 @@ pub fn domain(id: &str) -> R<J> {
     if let Some(reg) = crate::ext::current() {
         for h in reg.ops() {
             let cs = h.spec();
-            if cs.domain != id || spec.ops.contains(&cs.op) {
+            if cs.domain != id || domain_ops(spec.id).any(|op| op == cs.op) {
                 continue;
             }
             let op_def = &cs.schema;
@@ -594,7 +556,7 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
     let all_defs = s["$defs"].obj()?;
     let mut root_keys = Vec::new();
     let mut op_refs = Vec::new();
-    for &op in spec.ops {
+    for op in domain_ops(spec.id) {
         let ok = format!("op_{op}");
         op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
         if all_defs.contains_key(&ok) {
@@ -623,7 +585,7 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
     if let Some(reg) = crate::ext::current() {
         for h in reg.ops() {
             let cs = h.spec();
-            if cs.domain == spec.id && !spec.ops.contains(&cs.op) {
+            if cs.domain == spec.id && !domain_ops(spec.id).any(|op| op == cs.op) {
                 let ok = format!("op_{}", cs.op);
                 op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
                 merged.insert(ok, cs.schema);
@@ -2143,7 +2105,7 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
     if target == "list" {
         let mut by_dom = BTreeMap::new();
         for d in DOMAINS {
-            by_dom.insert(d.id.to_owned(), arr(d.ops.iter().map(|o| st(o))));
+            by_dom.insert(d.id.to_owned(), arr(domain_ops(d.id).map(st)));
         }
         return Ok(obj([
             ("workflows", arr(workflow_names().iter().map(|w| st(w)))),
@@ -2163,7 +2125,7 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
     let all_cands: Vec<&str> = workflow_names()
         .iter()
         .copied()
-        .chain(DOMAINS.iter().flat_map(|d| d.ops.iter().copied()))
+        .chain(crate::ops::OPS.iter().map(|d| d.name))
         .collect();
     let mut msg =
         format!("unknown op or workflow '{target}'; run: formframe tool template list --json");
@@ -2197,20 +2159,19 @@ mod tests {
             .keys()
             .filter_map(|k| k.strip_prefix("op_"))
             .collect();
-        assert_eq!(schema_ops.len(), 41);
 
-        let mut domain_ops = BTreeSet::new();
+        let mut assigned_ops = BTreeSet::new();
         for d in DOMAINS {
-            for &op in d.ops {
+            for op in domain_ops(d.id) {
                 assert!(
-                    domain_ops.insert(op),
+                    assigned_ops.insert(op),
                     "op '{op}' assigned to multiple domains"
                 );
             }
         }
         assert_eq!(
-            domain_ops, schema_ops,
-            "DOMAINS must partition the exact 41 schema operations"
+            assigned_ops, schema_ops,
+            "DOMAINS must partition the exact schema operations"
         );
     }
 
@@ -2257,7 +2218,7 @@ mod tests {
     #[test]
     fn every_op_and_workflow_template_passes_validation() {
         for d in DOMAINS {
-            for &op in d.ops {
+            for op in domain_ops(d.id) {
                 for minimal in [true, false] {
                     let tpl = template(Some(op), minimal).unwrap();
                     crate::validate::request_template(&tpl).unwrap_or_else(|e| {
