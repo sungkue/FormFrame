@@ -1,10 +1,15 @@
 use super::*;
+#[cfg(any(unix, test))]
+use std::fs;
 #[cfg(windows)]
 use std::{
     ffi::c_void,
+    fs::{File, OpenOptions},
     os::windows::io::{AsRawHandle, FromRawHandle},
 };
 use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::SystemTime,
 };
