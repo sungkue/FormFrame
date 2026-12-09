@@ -8022,6 +8022,10 @@
             }
           ]
         },
+        "probe_json": {
+          "type": "string",
+          "description": "Write per-frame diagnostics of the final rgb frame as JSONL (frame, mean_rgb, highlight_clip_pct, bg_dark_ratio, plume_bright_px, halo_bleed_ratio, purple_ratio, ship_region_contrast)."
+        },
         "follow_damping_s": {
           "type": "number",
           "minimum": 0
