@@ -1,196 +1,11 @@
+mod common;
+use common::json::Val;
+use common::run_cli_parsed;
+
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
-
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected string, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let s = std::str::from_utf8(&self.b[start..self.i]).unwrap();
-                Val::Num(s.parse::<f64>().unwrap())
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    Parser {
-        b: s.as_bytes(),
-        i: 0,
-    }
-    .val()
-}
-
-fn run_cli(dir: &Path, threads: Option<usize>, job_json: &str) -> (String, Val) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_formframe"));
-    cmd.current_dir(dir).arg("submit").arg("--standalone");
-    if let Some(t) = threads {
-        cmd.arg("--threads").arg(t.to_string());
-    }
-    cmd.arg("--json")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn formframe");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(job_json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        out.status.success(),
-        "formframe failed:\nstdout={stdout}\nstderr={stderr}"
-    );
-    let parsed = parse_json(&stdout);
-    (stdout, parsed)
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("ff_rig_{}_{}", name, std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
 
 fn append_subdivided_box(
     verts: &mut Vec<[f32; 3]>,
@@ -341,11 +156,13 @@ fn build_close_leg_humanoid(dir: &Path) -> PathBuf {
 
 #[test]
 fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
-    let dir = temp_dir("geodesic_close_legs");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_rig_geodesic_close_legs_{}", std::process::id())),
+    );
     build_close_leg_humanoid(&dir);
 
     // 1. Euclidean binding on close-leg humanoid MUST suffer opposite-limb cross-bleed
-    let (_, euc) = run_cli(
+    let (_, euc) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"euclidean.glb","binding":"euclidean","voxel_res":64}"#,
@@ -368,7 +185,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     );
 
     // 2. Voxel Geodesic binding blocks the narrow 4 cm air gap bleed cleanly without silent branch isolation
-    let (_, geo) = run_cli(
+    let (_, geo) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"geodesic.glb","binding":"geodesic","voxel_res":64}"#,
@@ -394,7 +211,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     }
 
     // 2b. Applying rig_qa-suggested declarative isolate_branches clears residual torso seam cross-bleed to zero
-    let (_, iso) = run_cli(
+    let (_, iso) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"geodesic.glb","output":"isolated.glb","mode":"weight_edit","weight_edit":{"isolate_branches":true,"max_influences":4}}"#,
@@ -408,7 +225,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     );
 
     // 3. Verify exported glTF 2.0 works seamlessly with inspect and retarget -> score
-    let (_, insp) = run_cli(
+    let (_, insp) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"inspect","model":"geodesic.glb","compact":true}"#,
@@ -443,13 +260,13 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
       }
     }"#;
     fs::write(dir.join("tracks.json"), tracks).unwrap();
-    let (_, ret) = run_cli(
+    let (_, ret) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"retarget","model":"geodesic.glb","tracks":"tracks.json","clip":"Step","output":"retargeted.glb","fps":30}"#,
     );
     assert_eq!(ret.get("result").get("frames").as_f64(), 2.0);
-    let (_, sc) = run_cli(
+    let (_, sc) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"score","model":"retargeted.glb","clip":"Step","fps":30}"#,
@@ -460,10 +277,13 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
 
 #[test]
 fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
-    let dir = temp_dir("twist_and_weight_edit");
+    let dir = common::temp_dir(std::env::temp_dir().join(format!(
+        "ff_rig_twist_and_weight_edit_{}",
+        std::process::id()
+    )));
     build_close_leg_humanoid(&dir);
 
-    let (_, bare) = run_cli(
+    let (_, bare) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"bare.glb","binding":"geodesic","voxel_res":52,"twist_bones":false}"#,
@@ -474,7 +294,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
         .get("max_volume_collapse_pct")
         .as_f64();
 
-    let (_, tw_only) = run_cli(
+    let (_, tw_only) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"tw_only.glb","binding":"geodesic","voxel_res":52,"twist_bones":true}"#,
@@ -493,7 +313,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
         "twist_bones should not worsen twist collapse: tw={tw_collapse}, bare={bare_collapse}"
     );
 
-    let (_, twisted) = run_cli(
+    let (_, twisted) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"twisted.glb","binding":"geodesic","voxel_res":52,"twist_bones":true,"weight_edit":{"isolate_branches":true,"falloff_curve":{"mode":"smooth","strength":1.5},"max_influences":4}}"#,
@@ -512,7 +332,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
 
     // qa_only mode runs strictly in memory without creating an output file
     assert!(!dir.join("qa_out.glb").exists());
-    let (_, qa_only) = run_cli(
+    let (_, qa_only) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"rig","model":"twisted.glb","mode":"qa_only"}"#,
@@ -531,16 +351,18 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
 
 #[test]
 fn quadruped_custom_and_multithread_determinism() {
-    let dir = temp_dir("quad_custom_det");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_rig_quad_custom_det_{}", std::process::id())),
+    );
     build_close_leg_humanoid(&dir);
 
     // Byte-for-byte determinism across 1 vs 4 threads on GLB & JSON
-    let (_, j1) = run_cli(
+    let (_, j1) = run_cli_parsed(
         &dir,
         Some(1),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"det1.glb","binding":"geodesic","voxel_res":44,"twist_bones":true}"#,
     );
-    let (_, j4) = run_cli(
+    let (_, j4) = run_cli_parsed(
         &dir,
         Some(4),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"det4.glb","binding":"geodesic","voxel_res":44,"twist_bones":true}"#,
@@ -553,7 +375,7 @@ fn quadruped_custom_and_multithread_determinism() {
     );
 
     // Custom 3-bone chain test
-    let (_, cust) = run_cli(
+    let (_, cust) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"custom.glb","skeleton":"custom","bones":[{"name":"base","head":[0,0.2,0],"tail":[0,0.8,0]},{"name":"mid","parent":"base","head":[0,0.8,0],"tail":[0,1.4,0],"twist":true},{"name":"tip","parent":"mid","head":[0,1.4,0],"tail":[0,1.8,0]}],"voxel_res":32}"#,
@@ -596,7 +418,7 @@ fn quadruped_custom_and_multithread_determinism() {
         6,
     ); // hind.R
     write_static_gltf(&dir, "quad", &qv, &qt);
-    let (_, qr) = run_cli(
+    let (_, qr) = run_cli_parsed(
         &dir,
         Some(2),
         r#"{"op":"rig","model":"quad.gltf","output":"quad_rigged.glb","skeleton":"quadruped","voxel_res":40,"twist_bones":true}"#,

@@ -1,167 +1,13 @@
+mod common;
+use common::json::{Val, parse_json};
+
 use std::{
-    collections::BTreeMap,
     io::Write,
     process::{Command, Stdio},
 };
 
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s.as_str(),
-            _ => panic!("expected str, got {self:?}"),
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-    fn as_obj(&self) -> &BTreeMap<String, Val> {
-        match self {
-            Val::Obj(m) => m,
-            _ => panic!("expected object, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let s = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let txt = std::str::from_utf8(&self.b[s..self.i]).unwrap();
-                Val::Num(txt.parse().unwrap())
-            }
-        }
-    }
-}
-
-fn parse_json(text: &str) -> Val {
-    let mut p = Parser {
-        b: text.as_bytes(),
-        i: 0,
-    };
-    p.val()
-}
-
 fn run_cli(args: &[&str], stdin_data: Option<&str>) -> (i32, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_formframe"));
+    let mut cmd = Command::new(common::bin());
     cmd.args(args)
         .env("FORMFRAME_CPU_PCT", "100")
         .stdout(Stdio::piped())
@@ -217,8 +63,18 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         out_idx.len()
     );
     let idx = parse_json(&out_idx);
-    assert_eq!(idx.get("total_ops").as_f64(), 41.0);
-    assert_eq!(idx.get("domains").as_arr().len(), 6);
+    // Counts are compared against each other, not against a number, so adding an op needs no test edit.
+    let domains = idx.get("domains").as_arr();
+    assert_eq!(domains.len(), 6);
+    let listed_ops: usize = domains.iter().map(|d| d.get("ops").as_arr().len()).sum();
+    assert_eq!(idx.get("total_ops").as_f64(), listed_ops as f64);
+    let modeling_ops = domains
+        .iter()
+        .find(|d| d.get("id").as_str() == "modeling")
+        .expect("modeling domain in index")
+        .get("ops")
+        .as_arr()
+        .len();
 
     let (c_dom, out_dom) = run_cli(&["tool", "domain", "modeling", "--json"], None);
     assert_eq!(c_dom, 0, "tool domain modeling failed: {out_dom}");
@@ -229,7 +85,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     );
     let dom = parse_json(&out_dom);
     assert_eq!(dom.get("doc").as_str(), "docs/ai/modeling.md");
-    assert_eq!(dom.get("ops").as_arr().len(), 7);
+    assert_eq!(dom.get("ops").as_arr().len(), modeling_ops);
 
     let (c_pol, out_pol) = run_cli(&["tool", "describe", "--op", "mesh-polish", "--json"], None);
     assert_eq!(c_pol, 0, "tool describe --op mesh-polish failed: {out_pol}");
@@ -278,7 +134,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     );
     assert_eq!(c_ds, 0, "tool describe --domain modeling failed: {out_ds}");
     let ds = parse_json(&out_ds);
-    assert_eq!(ds.get("oneOf").as_arr().len(), 7);
+    assert_eq!(ds.get("oneOf").as_arr().len(), modeling_ops);
 
     let (c_tl, out_tl) = run_cli(&["tool", "template", "list", "--json"], None);
     assert_eq!(c_tl, 0);
@@ -314,11 +170,11 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     assert_eq!(cm, 0);
     assert_eq!(parse_json(&outm).get("op").as_str(), "mesh-polish");
 
-    // Backward compatibility: legacy `tool describe --json` still outputs full 40-op schema.
+    // Backward compatibility: legacy `tool describe --json` still outputs the full schema.
     let (c_full, out_full) = run_cli(&["tool", "describe", "--json"], None);
     assert_eq!(c_full, 0);
     let full = parse_json(&out_full);
-    assert_eq!(full.get("oneOf").as_arr().len(), 41);
+    assert_eq!(full.get("oneOf").as_arr().len(), listed_ops);
     assert_eq!(
         full.get("x-workflows")
             .get("master_modeling")

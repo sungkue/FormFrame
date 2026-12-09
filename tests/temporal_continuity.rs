@@ -1,196 +1,39 @@
 //! Temporal continuity & world interaction: multi-GLB `beats` + `chain_root`, `state_out` →
 //! `initial_state`, `material_keys` (CPU + GPU when available), `proximity_triggers` + `events_out`,
 //! `actors[].ik_targets` / `clip-edit` `ik_targets`, trigger-driven `look_at`, and `sample_fps`.
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+mod common;
+use common::{
+    dist,
+    json::{Val, parse_json},
+    png::decode_stored_png_rgb as decode_png_rgb,
+    run_cli,
 };
 
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+trait Vec3 {
+    fn v3(&self) -> [f64; 3];
 }
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn f(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn s(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected string, got {self:?}"),
-        }
-    }
-    fn a(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
+impl Vec3 for Val {
     fn v3(&self) -> [f64; 3] {
-        let a = self.a();
-        [a[0].f(), a[1].f(), a[2].f()]
+        let a = self.as_arr();
+        [a[0].as_f64(), a[1].as_f64(), a[2].as_f64()]
     }
 }
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl Parser<'_> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let e = self.b[self.i];
-                self.i += 1;
-                s.push(match e {
-                    b'n' => b'\n',
-                    b'r' => b'\r',
-                    b't' => b'\t',
-                    other => other,
-                });
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let s = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                Val::Num(
-                    std::str::from_utf8(&self.b[s..self.i])
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
-                )
-            }
-        }
-    }
-}
-fn parse_json(s: &str) -> Val {
-    Parser {
-        b: s.as_bytes(),
-        i: 0,
-    }
-    .val()
-}
+
 fn read_json(p: &Path) -> Val {
     parse_json(&fs::read_to_string(p).unwrap())
 }
 
-fn binary_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_formframe"))
-}
-fn temp_dir(name: &str) -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test_temporal_continuity")
-        .join(name);
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
 fn run_raw(cwd: &Path, json: &str) -> (i32, Val) {
-    let mut child = Command::new(binary_path())
-        .current_dir(cwd)
-        .args(["submit", "--standalone", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run_cli(
+        &["submit", "--standalone", "--json", "-"],
+        Some(json),
+        Some(cwd),
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     (out.status.code().unwrap_or(1), parse_json(&stdout))
 }
@@ -201,53 +44,6 @@ fn run(cwd: &Path, json: &str) -> Val {
     v.get("result").clone()
 }
 
-fn decode_png_rgb(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
-    let data = fs::read(path).unwrap();
-    assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n");
-    let mut chunks = &data[8..];
-    let (mut w, mut h, mut channels) = (0usize, 0usize, 3usize);
-    let mut stream = Vec::new();
-    while !chunks.is_empty() {
-        let n = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
-        let kind = &chunks[4..8];
-        let payload = &chunks[8..8 + n];
-        match kind {
-            b"IHDR" => {
-                w = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
-                h = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-                channels = if payload[9] == 6 { 4 } else { 3 };
-            }
-            b"IDAT" => stream.extend_from_slice(payload),
-            b"IEND" => break,
-            _ => {}
-        }
-        chunks = &chunks[12 + n..];
-    }
-    let mut blocks = &stream[2..];
-    let mut raw = Vec::new();
-    loop {
-        let flag = blocks[0];
-        let n = u16::from_le_bytes(blocks[1..3].try_into().unwrap()) as usize;
-        raw.extend_from_slice(&blocks[5..5 + n]);
-        blocks = &blocks[5 + n..];
-        if flag & 1 == 1 {
-            break;
-        }
-    }
-    let stride = 1 + w * channels;
-    assert_eq!(
-        raw.len(),
-        h * stride,
-        "only stored (uncompressed) PNG supported"
-    );
-    let mut px = Vec::with_capacity(w * h);
-    for y in 0..h {
-        for p in raw[y * stride + 1..(y + 1) * stride].chunks_exact(channels) {
-            px.push([p[0], p[1], p[2]]);
-        }
-    }
-    (w, h, px)
-}
 fn center_luma(path: &Path) -> f64 {
     let (w, h, px) = decode_png_rgb(path);
     let mut sum = 0.;
@@ -261,10 +57,6 @@ fn center_luma(path: &Path) -> f64 {
     }
     sum / n
 }
-fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
 // ---------------------------------------------------------------------------------------------
 // Minimal glTF writer: skinned boxes per bone + translation/rotation animations, or a static prop.
 struct Bone {
@@ -648,15 +440,15 @@ fn state_shot(dir: &Path, name: &str, end: usize, body: &str) -> Val {
             r#"{{"op":"shot","passes":[],"camera_out":"{name}_cam.json","fps":30,"start_frame":0,"end_frame":{end},"state_out":"{state}",{body}}}"#
         ),
     );
-    assert!(res.get("state_out").s().ends_with(&state));
+    assert!(res.get("state_out").as_str().ends_with(&state));
     read_json(&dir.join(state))
 }
 fn actor<'a>(state: &'a Val, key: &str) -> &'a Val {
     state
         .get("actors")
-        .a()
+        .as_arr()
         .iter()
-        .find(|a| a.get("key").s() == key)
+        .find(|a| a.get("key").as_str() == key)
         .unwrap_or_else(|| panic!("actor {key} missing in {state:?}"))
 }
 fn bone(state: &Val, key: &str, name: &str) -> [f64; 3] {
@@ -665,7 +457,12 @@ fn bone(state: &Val, key: &str, name: &str) -> [f64; 3] {
 
 #[test]
 fn multi_glb_beats_chain_root_continuity_and_blend() {
-    let dir = temp_dir("chain");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("chain"),
+    );
     build_assets(&dir);
     let beats = |chain: bool, fade: f64| {
         format!(
@@ -691,8 +488,8 @@ fn multi_glb_beats_chain_root_continuity_and_blend() {
     assert!(dist(p31, [0.5 / 30., 1., 1.]) < 1e-4, "p31={p31:?}");
     assert!(dist(p60, [0.5, 1., 1.]) < 1e-4, "p60={p60:?}");
     assert!(dist(p29, p30) < 0.05 && dist(p30, p31) < 0.05);
-    assert_eq!(actor(&s30, "hero").get("clip").s(), "Strafe");
-    assert_eq!(actor(&s60, "hero").get("clip").s(), "Strafe");
+    assert_eq!(actor(&s30, "hero").get("clip").as_str(), "Strafe");
+    assert_eq!(actor(&s60, "hero").get("clip").as_str(), "Strafe");
     // Control: without chain_root the second beat restarts at the origin (1 m pop).
     let (c29, _) = hips(29, false, 0., "ctrl");
     let (c30, _) = hips(30, false, 0., "ctrl");
@@ -736,7 +533,12 @@ fn multi_glb_beats_chain_root_continuity_and_blend() {
 
 #[test]
 fn state_out_initial_state_inherit_continuity() {
-    let dir = temp_dir("state");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("state"),
+    );
     build_assets(&dir);
     let scene = r#""point_lights":[{"id":"lamp","pos":[0,2,1],"range":6}],
         "light_keys":[{"frame":0,"point_lights":[{"id":"lamp","intensity":1.0,"color":[1,1,1]}]},{"frame":30,"point_lights":[{"id":"lamp","intensity":7.5,"color":[1,0.5,0.2]}]}],
@@ -751,30 +553,30 @@ fn state_out_initial_state_inherit_continuity() {
             "actors":[{{"model":"hero.gltf","label":"hero","clip":"Walk"}},{{"model":"lamp.gltf","label":"lamp","offset":[1.5,0,1]}}],{scene}}}"#
         ),
     );
-    assert!(a.get("state_out").s().ends_with("cut_a_state.json"));
+    assert!(a.get("state_out").as_str().ends_with("cut_a_state.json"));
     let sa = read_json(&dir.join("cut_a_state.json"));
     let root_a = actor(&sa, "hero").get("root").get("pos").v3();
     assert!(dist(root_a, [0., 1., 1.]) < 1e-4, "{root_a:?}");
     let light = |s: &Val| {
         s.get("lights")
-            .a()
+            .as_arr()
             .iter()
-            .find(|l| l.get("id").s() == "lamp")
+            .find(|l| l.get("id").as_str() == "lamp")
             .unwrap()
             .clone()
     };
-    assert!((light(&sa).get("intensity").f() - 7.5).abs() < 1e-9);
+    assert!((light(&sa).get("intensity").as_f64() - 7.5).abs() < 1e-9);
     let mat = |s: &Val| {
         s.get("materials")
-            .a()
+            .as_arr()
             .iter()
-            .find(|m| m.get("match").s() == "lamp_diff_3")
+            .find(|m| m.get("match").as_str() == "lamp_diff_3")
             .unwrap()
             .get("emissive")
             .v3()
     };
     assert!(dist(mat(&sa), [2., 1., 0.]) < 1e-9, "{:?}", mat(&sa));
-    let trig_a = &sa.get("triggers").a()[0];
+    let trig_a = &sa.get("triggers").as_arr()[0];
     assert_eq!(trig_a.get("inside"), &Val::Bool(true));
 
     // Cut B: no light intensity/colour, no material_keys → inherited; hero continues from cut A.
@@ -789,24 +591,26 @@ fn state_out_initial_state_inherit_continuity() {
         dist(root_a, root_b) < 1e-6,
         "cut boundary pop: {root_a:?} vs {root_b:?}"
     );
-    assert!((light(&b0).get("intensity").f() - 7.5).abs() < 1e-9);
+    assert!((light(&b0).get("intensity").as_f64() - 7.5).abs() < 1e-9);
     assert!(dist(light(&b0).get("color").v3(), [1., 0.5, 0.2]) < 1e-9);
-    let b0_mats = b0.get("materials").a();
+    let b0_mats = b0.get("materials").as_arr();
     assert!(
-        b0_mats.iter().any(|m| m.get("match").s() == "lamp_diff_3"
-            && dist(m.get("emissive").v3(), [2., 1., 0.]) < 1e-9),
+        b0_mats
+            .iter()
+            .any(|m| m.get("match").as_str() == "lamp_diff_3"
+                && dist(m.get("emissive").v3(), [2., 1., 0.]) < 1e-9),
         "material emission must be inherited: {b0_mats:?}"
     );
-    let trig_b = &b0.get("triggers").a()[0];
+    let trig_b = &b0.get("triggers").as_arr()[0];
     assert_eq!(trig_b.get("inside"), &Val::Bool(true));
-    assert!((trig_b.get("level").f() - 1.).abs() < 1e-9);
+    assert!((trig_b.get("level").as_f64() - 1.).abs() < 1e-9);
     // Already inside at the cut: no duplicate "enter" event (no double click SFX).
     let ev_b = read_json(&dir.join("cut_b_events.json"));
     assert!(
         ev_b.get("events")
-            .a()
+            .as_arr()
             .iter()
-            .all(|e| e.get("kind").s() != "enter")
+            .all(|e| e.get("kind").as_str() != "enter")
     );
     // Continues walking: after one more second the hips advanced another metre.
     let b30 = state_shot(
@@ -823,7 +627,7 @@ fn state_out_initial_state_inherit_continuity() {
         r#"{"op":"shot","passes":[],"camera_out":"x.json","actors":[{"model":"hero.gltf","inherit_state":true}]}"#,
     );
     assert_eq!(code, 1);
-    assert!(v.get("error").s().contains("initial_state"), "{v:?}");
+    assert!(v.get("error").as_str().contains("initial_state"), "{v:?}");
 }
 
 fn material_key_job(renderer: &str, out: &str, lighting: &str) -> String {
@@ -838,7 +642,12 @@ fn material_key_job(renderer: &str, out: &str, lighting: &str) -> String {
 }
 #[test]
 fn material_keys_drive_emission_cpu_and_gpu() {
-    let dir = temp_dir("material_keys");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("material_keys"),
+    );
     build_assets(&dir);
     let check = |res: &Val, out: &str| {
         let l: Vec<f64> = (0..4)
@@ -853,10 +662,10 @@ fn material_keys_drive_emission_cpu_and_gpu() {
             "emission must light the lamp at frame 2: {l:?}"
         );
         assert!((l[2] - l[3]).abs() < 1.0, "{l:?}");
-        assert!(res.get("frames").f() == 4.);
+        assert!(res.get("frames").as_f64() == 4.);
         eprintln!(
             "material_keys {} ({:?}) center luma per frame: {l:?}",
-            res.get("renderer").s(),
+            res.get("renderer").as_str(),
             res.get("gpu_device")
         );
         l
@@ -872,14 +681,14 @@ fn material_keys_drive_emission_cpu_and_gpu() {
             ),
         );
         (
-            res.get("renderer").s().to_owned(),
+            res.get("renderer").as_str().to_owned(),
             center_luma(&dir.join(out)),
         )
     };
     for lighting in ["studio", "legacy"] {
         let cpu_out = format!("cpu_{lighting}");
         let cpu = run(&dir, &material_key_job("cpu", &cpu_out, lighting));
-        assert_eq!(cpu.get("renderer").s(), "cpu");
+        assert_eq!(cpu.get("renderer").as_str(), "cpu");
         let cpu_l = check(&cpu, &cpu_out);
         let (_, cpu_base) = baseline("cpu", lighting);
         assert!(
@@ -888,7 +697,7 @@ fn material_keys_drive_emission_cpu_and_gpu() {
         );
         let gpu_out = format!("gpu_{lighting}");
         let gpu = run(&dir, &material_key_job("auto", &gpu_out, lighting));
-        if gpu.get("renderer").s() == "gpu" {
+        if gpu.get("renderer").as_str() == "gpu" {
             let gpu_l = check(&gpu, &gpu_out);
             let (r, gpu_base) = baseline("gpu", lighting);
             assert_eq!(r, "gpu");
@@ -915,7 +724,12 @@ fn material_keys_drive_emission_cpu_and_gpu() {
 
 #[test]
 fn proximity_triggers_events_lights_and_emission() {
-    let dir = temp_dir("triggers");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("triggers"),
+    );
     build_assets(&dir);
     let scene = r#""fps":30,
         "actors":[{"model":"hero.gltf","label":"ghost","clip":"Walk"},{"model":"lamp.gltf","label":"lamp","offset":[0,0,-1.6]}],
@@ -932,17 +746,17 @@ fn proximity_triggers_events_lights_and_emission() {
         ),
     );
     // Events: enter at frame 11 (z=0.367), exit at frame 22 (z=0.733 > radius+hysteresis).
-    let events = res.get("events").a();
+    let events = res.get("events").as_arr();
     assert_eq!(events.len(), 2, "{events:?}");
     let (enter, exit) = (&events[0], &events[1]);
-    assert_eq!(enter.get("kind").s(), "enter");
-    assert_eq!(enter.get("frame").f(), 11.);
-    assert!((enter.get("time_s").f() - 11. / 30.).abs() < 1e-9);
-    assert_eq!(enter.get("trigger_id").s(), "lamp3_auto");
-    assert_eq!(enter.get("actor").s(), "ghost");
+    assert_eq!(enter.get("kind").as_str(), "enter");
+    assert_eq!(enter.get("frame").as_f64(), 11.);
+    assert!((enter.get("time_s").as_f64() - 11. / 30.).abs() < 1e-9);
+    assert_eq!(enter.get("trigger_id").as_str(), "lamp3_auto");
+    assert_eq!(enter.get("actor").as_str(), "ghost");
     assert!(dist(enter.get("pos").v3(), [0., 1., 11. / 30.]) < 1e-6);
-    assert_eq!(exit.get("kind").s(), "exit");
-    assert_eq!(exit.get("frame").f(), 22.);
+    assert_eq!(exit.get("kind").as_str(), "exit");
+    assert_eq!(exit.get("frame").as_f64(), 22.);
     let file = read_json(&dir.join("events.json"));
     assert_eq!(
         file.get("events"),
@@ -953,15 +767,15 @@ fn proximity_triggers_events_lights_and_emission() {
     // Lights follow the envelope: off → overshoot → 16 while inside → hold → decay to 0.
     let track = read_json(&dir.join("lights.json"));
     let intensity = |f: usize, id: &str| {
-        let row = &track.get("frames").a()[f];
+        let row = &track.get("frames").as_arr()[f];
         row.get("point_lights")
-            .a()
+            .as_arr()
             .iter()
-            .chain(row.get("spot_lights").a())
-            .find(|l| l.get("id").s() == id)
+            .chain(row.get("spot_lights").as_arr())
+            .find(|l| l.get("id").as_str() == id)
             .unwrap()
             .get("intensity")
-            .f()
+            .as_f64()
     };
     for f in 0..=11 {
         assert_eq!(intensity(f, "lamp3_pt"), 0., "frame {f}");
@@ -986,9 +800,9 @@ fn proximity_triggers_events_lights_and_emission() {
         let s = read_json(&dir.join(format!("{name}_state.json")));
         let em = s
             .get("materials")
-            .a()
+            .as_arr()
             .iter()
-            .find(|m| m.get("match").s() == "lamp_diff_3")
+            .find(|m| m.get("match").as_str() == "lamp_diff_3")
             .unwrap()
             .get("emissive")
             .v3();
@@ -1006,7 +820,12 @@ fn proximity_triggers_events_lights_and_emission() {
 
 #[test]
 fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
-    let dir = temp_dir("ik_look");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("ik_look"),
+    );
     build_assets(&dir);
     // Actor placed with offset + yaw: shoulder world = R(30°)·(-0.2,1.45,0) + (0.3,0,-0.2).
     let yaw = 30f64.to_radians();
@@ -1029,9 +848,9 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
             r#"{{"op":"shot","passes":[],"camera_out":"ik_cam2.json","fps":30,"start_frame":0,"end_frame":16,{body}}}"#
         ),
     );
-    let rep = &res.get("ik_report").a()[0];
-    assert!(rep.get("frames_checked").f() >= 16.);
-    assert!(rep.get("max_error_m").f() < 0.02, "{rep:?}");
+    let rep = &res.get("ik_report").as_arr()[0];
+    assert!(rep.get("frames_checked").as_f64() >= 16.);
+    assert!(rep.get("max_error_m").as_f64() < 0.02, "{rep:?}");
     // Outside the window the arm returns to the authored pose.
     let s_after = state_shot(&dir, "ik_after", 25, &body);
     assert!((bone(&s_after, "hero", "hand.R")[1] - 1.45).abs() < 1e-6);
@@ -1044,17 +863,17 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
     );
     assert!(
         ce.get("applied_edits")
-            .a()
+            .as_arr()
             .iter()
-            .any(|e| e.s() == "ik_targets"),
+            .any(|e| e.as_str() == "ik_targets"),
         "{ce:?}"
     );
-    assert!(ce.get("ik_report").a()[0].get("max_error_m").f() < 0.02);
+    assert!(ce.get("ik_report").as_arr()[0].get("max_error_m").as_f64() < 0.02);
     let sample = run(
         &dir,
         r#"{"op":"sample","model":"reach.glb","clip":"WalkReach","bones":["hand.R"],"frames":[5,15,25]}"#,
     );
-    for row in sample.a() {
+    for row in sample.as_arr() {
         let p = row.get("hand.R").v3();
         assert!(
             dist(p, [-0.45, 1.2, 0.5]) < 0.02,
@@ -1072,9 +891,9 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
             r#"{{"op":"shot","passes":[],"camera_out":"look_a.json","fps":30,"start_frame":0,"end_frame":10,{look}}}"#
         ),
     );
-    let rb = &before.get("look_at_report").a()[0];
+    let rb = &before.get("look_at_report").as_arr()[0];
     assert!(
-        rb.get("max_turn_deg").f() < 1e-6,
+        rb.get("max_turn_deg").as_f64() < 1e-6,
         "no gaze before the trigger: {rb:?}"
     );
     let after = run(
@@ -1083,18 +902,18 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
             r#"{{"op":"shot","passes":[],"camera_out":"look_b.json","fps":30,"start_frame":0,"end_frame":40,{look}}}"#
         ),
     );
-    let ra = &after.get("look_at_report").a()[0];
+    let ra = &after.get("look_at_report").as_arr()[0];
     assert!(
-        (ra.get("fire_time_s").f() - 11. / 30.).abs() < 1e-9,
+        (ra.get("fire_time_s").as_f64() - 11. / 30.).abs() < 1e-9,
         "{ra:?}"
     );
-    let first = ra.get("first_turn_frame").f();
+    let first = ra.get("first_turn_frame").as_f64();
     assert!((11. ..=13.).contains(&first), "{ra:?}");
     assert!(
-        ra.get("end_turn_deg").f() > 20.,
+        ra.get("end_turn_deg").as_f64() > 20.,
         "head should face the trigger target: {ra:?}"
     );
-    assert_eq!(ra.get("on_trigger").s(), "near");
+    assert_eq!(ra.get("on_trigger").as_str(), "near");
     // Head turns toward +X (target side) once triggered.
     let s_look = state_shot(&dir, "look_state", 40, look);
     let head = bone(&s_look, "hero", "head");
@@ -1104,7 +923,12 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
 
 #[test]
 fn sample_fps_quantizes_actor_pose() {
-    let dir = temp_dir("stopmotion");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("stopmotion"),
+    );
     build_assets(&dir);
     let render = |extra: &str, out: &str| {
         run(
@@ -1135,8 +959,8 @@ fn sample_fps_quantizes_actor_pose() {
     let s1 = state_shot(&dir, "q1", 1, body);
     let s4 = state_shot(&dir, "q4", 4, body);
     let s5 = state_shot(&dir, "q5", 5, body);
-    assert_eq!(actor(&s1, "g").get("clip_time_s").f(), 0.);
+    assert_eq!(actor(&s1, "g").get("clip_time_s").as_f64(), 0.);
     assert_eq!(bone(&s1, "g", "hand.R"), bone(&s4, "g", "hand.R"));
-    assert!((actor(&s5, "g").get("clip_time_s").f() - 1. / 6.).abs() < 1e-9);
+    assert!((actor(&s5, "g").get("clip_time_s").as_f64() - 1. / 6.).abs() < 1e-9);
     assert!(dist(bone(&s5, "g", "hips"), [0., 1., 1. / 6.]) < 1e-9);
 }

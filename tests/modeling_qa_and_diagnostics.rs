@@ -1,176 +1,13 @@
+mod common;
+use common::json::{Val, parse_json};
+
 use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
 };
-
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_bool(&self) -> bool {
-        match self {
-            Val::Bool(b) => *b,
-            _ => panic!("expected bool, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s.as_str(),
-            _ => panic!("expected str, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let n: f64 = std::str::from_utf8(&self.b[start..self.i])
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                Val::Num(n)
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
-    };
-    p.val()
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("formframe_stage1_{name}_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn write_glb(path: &Path, name: &str, pos: &[[f32; 3]], norm: &[[f32; 3]], idx: &[u32]) {
     let mut min_p = [f32::INFINITY; 3];
@@ -482,7 +319,7 @@ fn build_pillar_glb(path: &Path, middle_bulge: f64) {
 }
 
 fn run_formframe(args: &[&str], stdin_json: Option<&str>, threads: Option<&str>) -> Val {
-    let bin = env!("CARGO_BIN_EXE_formframe");
+    let bin = common::bin();
     let mut cmd = Command::new(bin);
     cmd.args(args);
     if let Some(t) = threads {
@@ -553,7 +390,9 @@ fn decode_png_rgb(path: &Path) -> (usize, usize, Vec<u8>) {
 
 #[test]
 fn mesh_qa_raw_box_vs_beveled_and_compact() {
-    let dir = temp_dir("mesh_qa");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("formframe_stage1_mesh_qa_{}", std::process::id())),
+    );
     let raw_glb = dir.join("raw_box.glb");
     let bevel_glb = dir.join("beveled_box.glb");
     build_raw_box_glb(&raw_glb);
@@ -645,7 +484,10 @@ fn mesh_qa_raw_box_vs_beveled_and_compact() {
 
 #[test]
 fn shape_diff_bulged_slice_overlay_and_batch_dag() {
-    let dir = temp_dir("shape_diff");
+    let dir = common::temp_dir(std::env::temp_dir().join(format!(
+        "formframe_stage1_shape_diff_{}",
+        std::process::id()
+    )));
     let ref_glb = dir.join("pillar_ref.glb");
     let bulged_glb = dir.join("pillar_bulged.glb");
     let ref_png = dir.join("ref.png");
@@ -812,7 +654,10 @@ fn shape_diff_bulged_slice_overlay_and_batch_dag() {
 
 #[test]
 fn diagnostic_passes_determinism_gpu_fallback_and_start() {
-    let dir = temp_dir("diag_passes");
+    let dir = common::temp_dir(std::env::temp_dir().join(format!(
+        "formframe_stage1_diag_passes_{}",
+        std::process::id()
+    )));
     let bevel_glb = dir.join("beveled.glb");
     build_beveled_box_glb(&bevel_glb);
 

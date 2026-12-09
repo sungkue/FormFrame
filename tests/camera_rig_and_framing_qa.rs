@@ -1,260 +1,11 @@
+mod common;
+use common::run_cli_checked;
+use common::{glb::append_box_bone, json::parse_json};
+
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
-
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected string, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let s = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let n: f64 = std::str::from_utf8(&self.b[s..self.i])
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                Val::Num(n)
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        i: 0,
-    };
-    p.val()
-}
-
-fn binary_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap();
-    let name = format!("formframe{}", std::env::consts::EXE_SUFFIX);
-    for cand in [dir.join(&name), dir.parent().unwrap().join(&name)] {
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    PathBuf::from(env!("CARGO_BIN_EXE_formframe"))
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test_camera_rig_and_framing")
-        .join(name);
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
-
-fn run_cli(cwd: &Path, threads: Option<usize>, json: &str) -> Val {
-    let mut cmd = Command::new(binary_path());
-    cmd.current_dir(cwd)
-        .args(["submit", "--standalone", "--json", "-"]);
-    if let Some(t) = threads {
-        cmd.args(["--threads", &t.to_string()]);
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let code = out.status.code().unwrap_or(1);
-    assert_eq!(
-        code, 0,
-        "formframe failed:\nstdout={stdout}\nstderr={stderr}"
-    );
-    let v = parse_json(&stdout);
-    assert_eq!(v.get("error"), &Val::Null, "unexpected error: {v:?}");
-    v
-}
-
-fn append_box_bone(
-    verts: &mut Vec<[f32; 3]>,
-    joints: &mut Vec<[u8; 4]>,
-    weights: &mut Vec<[f32; 4]>,
-    tris: &mut Vec<[u16; 3]>,
-    lo: [f32; 3],
-    hi: [f32; 3],
-    joint_idx: u8,
-) {
-    let base = verts.len() as u16;
-    let [x0, y0, z0] = lo;
-    let [x1, y1, z1] = hi;
-    let pts = [
-        [x0, y0, z0],
-        [x1, y0, z0],
-        [x1, y0, z1],
-        [x0, y0, z1],
-        [x0, y1, z0],
-        [x1, y1, z0],
-        [x1, y1, z1],
-        [x0, y1, z1],
-    ];
-    for p in pts {
-        verts.push(p);
-        joints.push([joint_idx, 0, 0, 0]);
-        weights.push([1.0, 0.0, 0.0, 0.0]);
-    }
-    for [a, b, c] in [
-        [0, 2, 1],
-        [0, 3, 2],
-        [4, 5, 6],
-        [4, 6, 7],
-        [0, 1, 5],
-        [0, 5, 4],
-        [1, 2, 6],
-        [1, 6, 5],
-        [2, 3, 7],
-        [2, 7, 6],
-        [3, 0, 4],
-        [3, 4, 7],
-    ] {
-        tris.push([base + a, base + b, base + c]);
-    }
-}
 
 // Skinned fighter with `hips`, `chest`, `head`, `sword` (long blade that swings wide out of frame)
 fn build_sword_fighter_gltf(dir: &Path, name: &str) {
@@ -456,13 +207,18 @@ fn q_rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 
 #[test]
 fn cinematic_rig_dolly_zoom_orbit_and_unity_export_parity() {
-    let dir = temp_dir("rig_export_parity");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_camera_rig_and_framing")
+            .join("rig_export_parity"),
+    );
     build_sword_fighter_gltf(&dir, "fighter");
 
     // 1. Render shot with shot_size + orbit_arc + screen_offset + handheld_drift across 1 vs 4 threads + camera_out
     let run_orbit = |threads: usize, out_dir: &str, cam_out: &str, space: &str| {
         fs::create_dir_all(dir.join(out_dir)).unwrap();
-        run_cli(
+        run_cli_checked(
             &dir,
             Some(threads),
             &format!(
@@ -541,7 +297,7 @@ fn cinematic_rig_dolly_zoom_orbit_and_unity_export_parity() {
     }
 
     // 2. Vertigo dolly_zoom preserves d * tan(fov/2) across track
-    run_cli(
+    run_cli_checked(
         &dir,
         Some(2),
         r#"{
@@ -581,7 +337,7 @@ fn cinematic_rig_dolly_zoom_orbit_and_unity_export_parity() {
     }
 
     // 3. Raw [x,y,z] camera_keys coexistence unchanged
-    let res_raw = run_cli(
+    let res_raw = run_cli_checked(
         &dir,
         Some(2),
         r#"{
@@ -608,11 +364,16 @@ fn cinematic_rig_dolly_zoom_orbit_and_unity_export_parity() {
 
 #[test]
 fn framing_qa_detects_weapon_tip_crop_and_mesh_penetration_under_5ms() {
-    let dir = temp_dir("weapon_penetration");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_camera_rig_and_framing")
+            .join("weapon_penetration"),
+    );
     build_sword_fighter_gltf(&dir, "fighter");
 
     // 1. Tight closeup shot + weapon_tips check -> sword tip swings wildly out of frame
-    let oob_res = run_cli(
+    let oob_res = run_cli_checked(
         &dir,
         Some(2),
         r#"{
@@ -649,7 +410,7 @@ fn framing_qa_detects_weapon_tip_crop_and_mesh_penetration_under_5ms() {
     );
 
     // 2. shot dry-run (passes: [], framing_qa: true) catching mesh & floor penetration + No Silent Override
-    let pen_res = run_cli(
+    let pen_res = run_cli_checked(
         &dir,
         Some(2),
         r#"{
@@ -695,11 +456,16 @@ fn framing_qa_detects_weapon_tip_crop_and_mesh_penetration_under_5ms() {
 
 #[test]
 fn framing_qa_detects_180_degree_line_of_action_violation() {
-    let dir = temp_dir("loa_180");
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_camera_rig_and_framing")
+            .join("loa_180"),
+    );
     build_sword_fighter_gltf(&dir, "fighter");
 
     // 1. Multi-cut 180-degree violation (+Z side -> -Z side across two dueling actors along X)
-    let bad = run_cli(
+    let bad = run_cli_checked(
         &dir,
         Some(2),
         r#"{
@@ -727,7 +493,7 @@ fn framing_qa_detects_180_degree_line_of_action_violation() {
     assert!(!br.get("suggested_patches").as_arr().is_empty());
 
     // 2. Safe multi-cut staying strictly on +Z side -> zero LOA violations
-    let good = run_cli(
+    let good = run_cli_checked(
         &dir,
         Some(2),
         r#"{
@@ -753,7 +519,7 @@ fn framing_qa_detects_180_degree_line_of_action_violation() {
     );
 
     // 3. Single shot with step camera_keys crossing +Z -> -Z detected by framing_qa: true
-    let step_bad = run_cli(
+    let step_bad = run_cli_checked(
         &dir,
         Some(2),
         r#"{

@@ -1,181 +1,25 @@
+mod common;
+use common::json::{Val, parse_json};
+
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_bool(&self) -> bool {
-        match self {
-            Val::Bool(b) => *b,
-            _ => panic!("expected bool, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let s = std::str::from_utf8(&self.b[start..self.i]).unwrap();
-                Val::Num(s.parse::<f64>().unwrap())
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    Parser {
-        b: s.as_bytes(),
-        i: 0,
-    }
-    .val()
-}
-
 fn run_cli(dir: &Path, threads: usize, job_json: &str) -> Val {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_formframe"));
-    cmd.current_dir(dir)
-        .arg("submit")
-        .arg("--standalone")
-        .arg("--threads")
-        .arg(threads.to_string())
-        .arg("--json")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn formframe");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(job_json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let thread_count = threads.to_string();
+    let out = common::run_cli(
+        &[
+            "submit",
+            "--standalone",
+            "--threads",
+            &thread_count,
+            "--json",
+            "-",
+        ],
+        Some(job_json),
+        Some(dir),
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
@@ -183,13 +27,6 @@ fn run_cli(dir: &Path, threads: usize, job_json: &str) -> Val {
         "formframe failed:\nstdout={stdout}\nstderr={stderr}"
     );
     parse_json(&stdout)
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("ff_retopo_{}_{}", name, std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
 }
 
 fn read_glb(path: &Path) -> (Val, Vec<u8>) {
@@ -456,7 +293,9 @@ fn clean_box_gltf(dir: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn inspect_detects_mesh_and_uv_defects_and_hides_warnings_when_clean() {
-    let dir = temp_dir("inspect_health");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_retopo_inspect_health_{}", std::process::id())),
+    );
     clean_box_gltf(&dir, "clean_box.gltf");
 
     let clean_compact = run_cli(
@@ -531,7 +370,9 @@ fn inspect_detects_mesh_and_uv_defects_and_hides_warnings_when_clean() {
 
 #[test]
 fn retopo_sliver_purification_improves_quality_preserves_volume_skin_and_determinism() {
-    let dir = temp_dir("purify");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_retopo_purify_{}", std::process::id())),
+    );
     let cols = 12usize;
     let ring_ys = [0.0f32, 0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00];
     let radius = 0.55f32;
@@ -677,7 +518,9 @@ fn retopo_sliver_purification_improves_quality_preserves_volume_skin_and_determi
 
 #[test]
 fn retopo_align_joint_loops_and_hard_surface_crease_normals() {
-    let dir = temp_dir("loops_creases");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_retopo_loops_creases_{}", std::process::id())),
+    );
 
     // 1. Segmented limb cylinder decimated with align_joint_loops
     let cols = 10usize;
@@ -820,7 +663,9 @@ fn retopo_align_joint_loops_and_hard_surface_crease_normals() {
 
 #[test]
 fn skin_aware_retopo_keeps_uv_seams_watertight_and_assemble_mirror_keeps_winding() {
-    let dir = temp_dir("seam_and_mirror");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_retopo_seam_and_mirror_{}", std::process::id())),
+    );
 
     // 1. Watertight UV sphere with explicit duplicated meridian seam vertices (20 rings x 36 segs)
     let rings = 20usize;

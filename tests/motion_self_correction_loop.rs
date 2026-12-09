@@ -1,201 +1,18 @@
+mod common;
+use common::json::{Val, parse_json};
+use common::png::decode_stored_png_rgb;
+
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-#[derive(Clone, Debug, PartialEq)]
-enum Val {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Val>),
-    Obj(BTreeMap<String, Val>),
-}
-
-impl Val {
-    fn get(&self, k: &str) -> &Val {
-        match self {
-            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
-            _ => &Val::Null,
-        }
-    }
-    fn as_f64(&self) -> f64 {
-        match self {
-            Val::Num(n) => *n,
-            _ => panic!("expected number, got {self:?}"),
-        }
-    }
-    fn as_bool(&self) -> bool {
-        match self {
-            Val::Bool(b) => *b,
-            _ => panic!("expected bool, got {self:?}"),
-        }
-    }
-    fn as_str(&self) -> &str {
-        match self {
-            Val::Str(s) => s,
-            _ => panic!("expected string, got {self:?}"),
-        }
-    }
-    fn as_arr(&self) -> &[Val] {
-        match self {
-            Val::Arr(a) => a,
-            _ => panic!("expected array, got {self:?}"),
-        }
-    }
-}
-
-struct Parser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn str(&mut self) -> String {
-        self.i += 1;
-        let mut s = Vec::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' {
-                break;
-            }
-            if c == b'\\' {
-                let esc = self.b[self.i];
-                self.i += 1;
-                match esc {
-                    b'"' => s.push(b'"'),
-                    b'\\' => s.push(b'\\'),
-                    b'/' => s.push(b'/'),
-                    b'n' => s.push(b'\n'),
-                    b'r' => s.push(b'\r'),
-                    b't' => s.push(b'\t'),
-                    _ => s.push(esc),
-                }
-            } else {
-                s.push(c);
-            }
-        }
-        String::from_utf8(s).unwrap()
-    }
-    fn val(&mut self) -> Val {
-        self.ws();
-        match self.b[self.i] {
-            b'{' => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b'}' {
-                        self.i += 1;
-                        return Val::Obj(m);
-                    }
-                    let k = self.str();
-                    self.ws();
-                    assert_eq!(self.b[self.i], b':');
-                    self.i += 1;
-                    let v = self.val();
-                    m.insert(k, v);
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                loop {
-                    self.ws();
-                    if self.b[self.i] == b']' {
-                        self.i += 1;
-                        return Val::Arr(a);
-                    }
-                    a.push(self.val());
-                    self.ws();
-                    if self.b[self.i] == b',' {
-                        self.i += 1;
-                    }
-                }
-            }
-            b'"' => Val::Str(self.str()),
-            b't' => {
-                self.i += 4;
-                Val::Bool(true)
-            }
-            b'f' => {
-                self.i += 5;
-                Val::Bool(false)
-            }
-            b'n' => {
-                self.i += 4;
-                Val::Null
-            }
-            _ => {
-                let start = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i].is_ascii_digit()
-                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-                {
-                    self.i += 1;
-                }
-                let s = std::str::from_utf8(&self.b[start..self.i]).unwrap();
-                Val::Num(s.parse::<f64>().unwrap())
-            }
-        }
-    }
-}
-
-fn parse_json(s: &str) -> Val {
-    Parser {
-        b: s.as_bytes(),
-        i: 0,
-    }
-    .val()
-}
-
-fn binary_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap();
-    let name = format!("formframe{}", std::env::consts::EXE_SUFFIX);
-    for cand in [dir.join(&name), dir.parent().unwrap().join(&name)] {
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    PathBuf::from(env!("CARGO_BIN_EXE_formframe"))
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("ff_self_corr_{}_{}", name, std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
-}
-
 fn run_cli(dir: &Path, job_json: &str) -> Val {
-    let mut cmd = Command::new(binary_path());
-    cmd.current_dir(dir)
-        .args(["submit", "--standalone", "--threads", "2", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn formframe");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(job_json.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = common::run_cli(
+        &["submit", "--standalone", "--threads", "2", "--json", "-"],
+        Some(job_json),
+        Some(dir),
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -209,54 +26,6 @@ fn run_cli(dir: &Path, job_json: &str) -> Val {
         "error in response: {stdout}"
     );
     parsed
-}
-
-fn decode_stored_png_rgb(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
-    let data = fs::read(path).unwrap();
-    assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n");
-    let mut chunks = &data[8..];
-    let mut w = 0usize;
-    let mut h = 0usize;
-    let mut channels = 3usize;
-    let mut stream = Vec::new();
-    while !chunks.is_empty() {
-        let n = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
-        let kind = &chunks[4..8];
-        let payload = &chunks[8..8 + n];
-        match kind {
-            b"IHDR" => {
-                w = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
-                h = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-                channels = if payload[9] == 6 { 4 } else { 3 };
-            }
-            b"IDAT" => stream.extend_from_slice(payload),
-            b"IEND" => break,
-            _ => {}
-        }
-        chunks = &chunks[12 + n..];
-    }
-    assert_eq!(stream[..2], [0x78, 1]);
-    let mut blocks = &stream[2..];
-    let mut raw = Vec::new();
-    loop {
-        let flag = blocks[0];
-        let n = u16::from_le_bytes(blocks[1..3].try_into().unwrap()) as usize;
-        raw.extend_from_slice(&blocks[5..5 + n]);
-        blocks = &blocks[5 + n..];
-        if flag == 1 {
-            break;
-        }
-    }
-    let stride = 1 + w * channels;
-    assert_eq!(raw.len(), h * stride);
-    let mut pixels = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let row = &raw[y * stride + 1..(y + 1) * stride];
-        for px in row.chunks_exact(channels) {
-            pixels.push([px[0], px[1], px[2]]);
-        }
-    }
-    (w, h, pixels)
 }
 
 fn append_box_bone(
@@ -501,7 +270,9 @@ fn write_humanoid_rig_gltf(dir: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn motion_diff_detects_world_direction_ground_penetration_foot_sliding_and_balance() {
-    let dir = temp_dir("motion_diff");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_self_corr_motion_diff_{}", std::process::id())),
+    );
     write_humanoid_rig_gltf(&dir, "rig.gltf");
 
     let edit1 = run_cli(
@@ -590,7 +361,9 @@ fn motion_diff_detects_world_direction_ground_penetration_foot_sliding_and_balan
 
 #[test]
 fn transactional_undo_restores_exact_state_and_bounds_snapshot_size() {
-    let dir = temp_dir("undo_loop");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_self_corr_undo_loop_{}", std::process::id())),
+    );
     write_humanoid_rig_gltf(&dir, "base.gltf");
 
     let step1 = run_cli(
@@ -681,7 +454,9 @@ fn transactional_undo_restores_exact_state_and_bounds_snapshot_size() {
 
 #[test]
 fn motion_sheet_renders_all_four_viewports_with_velocity_trails() {
-    let dir = temp_dir("motion_sheet");
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_self_corr_motion_sheet_{}", std::process::id())),
+    );
     write_humanoid_rig_gltf(&dir, "actor.gltf");
 
     run_cli(
