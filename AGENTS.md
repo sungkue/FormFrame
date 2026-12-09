@@ -64,6 +64,8 @@ Set-Location <FORMFRAME_DIR>
 | *(선택·외부)* 2D 패턴 분리 의상 제작(AC9) · 다층 고속 무관통 천 시뮬(NeDO) | [docs/ai/external-cloth.md](docs/ai/external-cloth.md) *(미설치 시 내장 `cloth_sway` 폴백)* | — |
 
 > 선택적 VFX 연출 품질 가이드(비강제): 고품질 이펙트 제작·튜닝 시에만 [docs/ai/vfx/GUIDE.md](docs/ai/vfx/GUIDE.md) 및 `tool template vfx_<slash|water_wave|explosion|beam|aura>` 참고.
+> 선택적 Craft 플레이북(비강제): 상업급 디테일·물리·재질·모션·조명 연출 시 전체 가이드를 읽지 말고 [docs/ai/craft/INDEX.md](docs/ai/craft/INDEX.md)에서 해당 카드 1~2개만 핀셋 열람한다.
+> 그런 뒤 카드의 20/80 강약 배분과 무렌더 JSON QA 게이트를 적용해 첫 턴에 완성한다.
 
 ---
 

@@ -1,6 +1,8 @@
 # FormFrame Domain Guide: `motion` (13 ops)
 
 > **CLI 드릴다운**: `formframe tool domain motion --json` | `formframe tool describe --op <op> [--fields a,b] --json` | `formframe tool template multiview_mocap --json`
+> **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [전투 무게·타이밍](craft/motion/combat-weight-timing.md) · [보행·급제동](craft/motion/locomotion-biped-quad.md) · [대기·호흡](craft/motion/alive-secondary-physics.md) · [모캡 정리](craft/motion/mocap-retarget-cleanup.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
+> 2차 물리·접촉: [머리카락·천 흔들림](craft/physics/cloth-hair-oscillation.md) · [손-소품 접촉](craft/physics/contact-and-collision.md)
 
 ## 소속 명령 (13개)
 - **멀티뷰 2D → 3D**: `sync-check`(멀티뷰 2D 이벤트 동기화), `triangulate`(Leave-One-Out 아웃라이어 뷰 배제 + 4족 동적 몸통 축/좌우 교정), `contact-detect`(접지 구간 검출 `detect`/`plant_all`), `mirror-fix`(좌우 관절 스왑 보정).
