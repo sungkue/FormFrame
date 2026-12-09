@@ -38,112 +38,6 @@ pub struct DeltaSnapshot {
     pub snapshot_bytes: usize,
 }
 
-fn check_finite_v(v: V, field: &str, bone: &str, frame: Option<usize>) -> R<()> {
-    if !v.0.is_finite() || !v.1.is_finite() || !v.2.is_finite() {
-        let loc = frame.map_or_else(|| "rest".to_string(), |f| format!("frame {f}"));
-        return fail(&format!(
-            "atomic rollback: non-finite {field} on bone '{bone}' at {loc}"
-        ));
-    }
-    Ok(())
-}
-
-fn check_tr_integrity(tr: &Tr, bone: &str, frame: Option<usize>, rest_scale: V) -> R<()> {
-    check_finite_v(tr.t, "translation", bone, frame)?;
-    check_finite_v(tr.q.0, "rotation.xyz", bone, frame)?;
-    if !tr.q.1.is_finite() {
-        let loc = frame.map_or_else(|| "rest".to_string(), |f| format!("frame {f}"));
-        return fail(&format!(
-            "atomic rollback: non-finite rotation.w on bone '{bone}' at {loc}"
-        ));
-    }
-    check_finite_v(tr.s, "scale", bone, frame)?;
-    let q_norm = (tr.q.0.dot(tr.q.0) + tr.q.1 * tr.q.1).sqrt();
-    if !(0.99..=1.01).contains(&q_norm) {
-        let loc = frame.map_or_else(|| "rest".to_string(), |f| format!("frame {f}"));
-        return fail(&format!(
-            "atomic rollback: non-unit quaternion (norm={q_norm:.4}) on bone '{bone}' at {loc}"
-        ));
-    }
-    let zero_scale = (rest_scale.0.abs() > 1e-8 && tr.s.0.abs() <= 1e-8)
-        || (rest_scale.1.abs() > 1e-8 && tr.s.1.abs() <= 1e-8)
-        || (rest_scale.2.abs() > 1e-8 && tr.s.2.abs() <= 1e-8);
-    if zero_scale {
-        let loc = frame.map_or_else(|| "rest".to_string(), |f| format!("frame {f}"));
-        return fail(&format!(
-            "atomic rollback: collapsed zero scale on bone '{bone}' at {loc}"
-        ));
-    }
-    Ok(())
-}
-
-pub fn validate_hierarchy(parent: &[Option<usize>], names: &[String], doc: &J) -> R<()> {
-    let n = names.len();
-    for i in 0..n {
-        let mut cur = parent[i];
-        let mut hops = 0usize;
-        while let Some(p) = cur {
-            if p >= n || hops >= n {
-                return fail(&format!(
-                    "atomic rollback: corrupted bone hierarchy cycle/OOB near node '{}'",
-                    names[i]
-                ));
-            }
-            cur = parent[p];
-            hops += 1;
-        }
-    }
-    for skin in doc["skins"].list()? {
-        for j in skin["joints"].items()? {
-            let ji = j.u()?;
-            if ji >= n {
-                return fail(&format!(
-                    "atomic rollback: out-of-bounds skin joint #{ji} (node count {n})"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_pose_integrity(m: &Model, poses: &[Vec<Tr>]) -> R<()> {
-    validate_hierarchy(&m.parent, &m.names, &m.doc)?;
-    for (i, tr) in m.rest.iter().enumerate() {
-        check_tr_integrity(tr, &m.names[i], None, tr.s)?;
-    }
-    for (f, pose) in poses.iter().enumerate() {
-        if pose.len() != m.rest.len() {
-            return fail(&format!(
-                "atomic rollback: pose node count mismatch at frame {f} ({} != {})",
-                pose.len(),
-                m.rest.len()
-            ));
-        }
-        for (i, tr) in pose.iter().enumerate() {
-            check_tr_integrity(tr, &m.names[i], Some(f), m.rest[i].s)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_doc_hierarchy(doc: &J) -> R<()> {
-    let nodes = doc["nodes"].items()?;
-    let n = nodes.len();
-    let mut parent = vec![None; n];
-    let mut names = Vec::with_capacity(n);
-    for (i, node) in nodes.iter().enumerate() {
-        names.push(node["name"].s().unwrap_or("").to_string());
-        for c in node["children"].list()? {
-            let ci = c.u()?;
-            if ci >= n || parent[ci].is_some() {
-                return fail("atomic rollback: invalid or cyclic child node in skeleton");
-            }
-            parent[ci] = Some(i);
-        }
-    }
-    validate_hierarchy(&parent, &names, doc)
-}
-
 fn comp_bytes(ct: usize) -> R<usize> {
     match ct {
         5120 | 5121 => Ok(1),
@@ -757,7 +651,7 @@ pub fn execute_undo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Mesh, World};
+    use crate::model::{Mesh, World, validate_pose_integrity};
 
     fn dummy_model(nodes: usize) -> Model {
         Model {

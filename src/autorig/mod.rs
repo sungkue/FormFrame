@@ -167,7 +167,7 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
         }
     }
 
-    crate::tx::validate_doc_hierarchy(&doc)?;
+    crate::model::validate_doc_hierarchy(&doc)?;
     let out = write_glb(doc, &bin, &[], Path::new(out_path))?;
     let saved = Model::load(&out.tmp)?;
     let qa_res = if j["rig_qa"] != J::Bool(false) {
@@ -456,7 +456,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
     }
 
-    crate::tx::validate_doc_hierarchy(&doc)?;
+    crate::model::validate_doc_hierarchy(&doc)?;
     let out = write_glb(doc, &bin, &[], Path::new(out_path))?;
     let saved = Model::load(&out.tmp)?;
     let qa_res = if j["rig_qa"] != J::Bool(false) {
