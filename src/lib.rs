@@ -91,7 +91,6 @@ pub use json::{J, arr, num, nums, obj, parse, st};
 pub use math::{M, Q, Tr, V};
 pub use model::{Model, World};
 pub use cli::{run_cli_with_extensions, run_cli_with_registry};
-pub(crate) use cli::setting;
 pub use output::Output;
 pub(crate) use output::tick;
 
