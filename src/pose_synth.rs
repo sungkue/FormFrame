@@ -40,10 +40,6 @@ pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
         (p, amt)
     };
     match preset {
-        "linear" => Ok(u),
-        "hold" | "step" => Ok(if u >= 1.0 { 1.0 } else { 0.0 }),
-        "ease" | "ease_in_out" => ease(&st("ease_in_out"), u),
-        "ease_in" | "ease_out" => ease(&st(preset), u),
         "anticipation" => {
             let a = amount.unwrap_or(0.18);
             let base = smoothstep(u);
@@ -62,7 +58,9 @@ pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
             let osc = a * (-4.0 * u).exp() * (2.5 * PI * u).sin() * (1.0 - u);
             Ok(base + osc)
         }
-        other => fail(&format!("unknown action curve '{other}'")),
+        // linear, hold/step, ease/smoothstep, ease_in/out/in_out: the curves every key array shares
+        other => crate::keys::curve(&st(other), u)
+            .map_err(|_| format!("unknown action curve '{other}'").into()),
     }
 }
 

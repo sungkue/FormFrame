@@ -3994,6 +3994,8 @@ fn prepare_gpu_frame(
     } else {
         f as f64
     };
+    // Material keys follow the actor clock (clips, beats, hitstops), in both paint and shading paths.
+    let key_frame = crate::keys::frame(clock.at(time), fps);
     let push_gpu_mesh =
         |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
          static_id: usize,
@@ -4066,7 +4068,14 @@ fn prepare_gpu_frame(
     let mut node_offset = 0usize;
     for (actor_idx, a) in actors.iter().enumerate() {
         let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
-        let frame_paint = world_fx.paint(actor_idx, f, a.paint.as_ref());
+        // Keys patch the paint this frame draws: the mesh_sequence frame's when the actor has one.
+        let drawn = match &a.sequence {
+            Some(seq) => seq
+                .resolve_index(eval_frame, fps)
+                .and_then(|sf| seq.frames[sf].1.as_ref()),
+            None => a.paint.as_ref(),
+        };
+        let frame_paint = world_fx.paint(actor_idx, f, key_frame, drawn);
         let state = a.snapshots.get(i);
         if let Some(state) = state {
             a.physics.pose(state, &mut world, place);
@@ -4075,8 +4084,9 @@ fn prepare_gpu_frame(
             if let Some(sf) = seq.resolve_index(eval_frame, fps) {
                 let (ref sm, ref sp) = seq.frames[sf];
                 let sworld = sm.world(&sm.rest);
+                let seq_paint = frame_paint.as_ref().or(sp.as_ref());
                 for (mid, mesh) in sm.meshes.iter().enumerate() {
-                    let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                    let mat_mod = a.mat_keys.evaluate(mid, key_frame);
                     if !mat_mod.visible {
                         continue;
                     }
@@ -4096,7 +4106,7 @@ fn prepare_gpu_frame(
                         mid,
                         mesh,
                         None,
-                        sp.as_ref(),
+                        seq_paint,
                         &positions,
                         &normals,
                         place.winding() * mesh.winding(&sworld),
@@ -4104,6 +4114,15 @@ fn prepare_gpu_frame(
                         mat_mod,
                         None,
                     );
+                    if dynamic_meshes
+                        .get(actor_idx)
+                        .and_then(|d| d.get(mid))
+                        .copied()
+                        .unwrap_or(false)
+                        && let Some(last) = meshes.last_mut()
+                    {
+                        last.paint_override = seq_paint.map(|p| p.paint_desc(mid));
+                    }
                 }
             }
         } else {
@@ -4111,7 +4130,7 @@ fn prepare_gpu_frame(
                 if a.fp_hide_mesh.get(mid).copied() == Some(true) {
                     continue;
                 }
-                let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                let mat_mod = a.mat_keys.evaluate(mid, key_frame);
                 if !mat_mod.visible {
                     continue;
                 }

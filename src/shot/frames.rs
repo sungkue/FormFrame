@@ -741,10 +741,21 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     } else {
         f as f64
     };
+    // Material keys follow the actor clock (clips, beats, hitstops), in both paint and shading paths.
+    let key_frame = crate::keys::frame(clock.at(time), fps);
+    // Keys patch the paint this frame draws: the mesh_sequence frame's when the actor has one.
     let frame_paints: Vec<Option<Materials>> = actors
         .iter()
         .enumerate()
-        .map(|(ai, a)| world_fx.paint(ai, f, a.paint.as_ref()))
+        .map(|(ai, a)| {
+            let drawn = match &a.sequence {
+                Some(seq) => seq
+                    .resolve_index(eval_frame, fps)
+                    .and_then(|sf| seq.frames[sf].1.as_ref()),
+                None => a.paint.as_ref(),
+            };
+            world_fx.paint(ai, f, key_frame, drawn)
+        })
         .collect();
     for (ai, a) in actors.iter().enumerate() {
         let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
@@ -760,7 +771,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                     let diag = (!frame.diag_curv.is_empty())
                         .then(|| crate::mesh_qa::vertex_curvature_markers(sm, &sworld, 35.0));
                     for (mid, mesh) in sm.meshes.iter().enumerate() {
-                        let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                        let mat_mod = a.mat_keys.evaluate(mid, key_frame);
                         if !mat_mod.visible {
                             continue;
                         }
@@ -777,7 +788,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                         geometry.push(Geometry {
                             mesh,
                             filtered_tris: None,
-                            paint: sp.as_ref(),
+                            paint: frame_paints[ai].as_ref().or(sp.as_ref()),
                             mat_mod,
                             tint: None,
                             positions: positions.into(),
@@ -802,7 +813,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                     if a.fp_hide_mesh.get(mid).copied() == Some(true) {
                         continue;
                     }
-                    let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                    let mat_mod = a.mat_keys.evaluate(mid, key_frame);
                     if !mat_mod.visible {
                         continue;
                     }

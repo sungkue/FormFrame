@@ -141,6 +141,9 @@ impl<'j> Scene<'j> {
             .collect();
         let (mut anchored, flight_solve_ms) = prepare_ext_anchors(j, &specs, &labels, fps)?;
         let all_anchored = anchored.iter().all(Option::is_some);
+        // One decision for model and mesh_sequence actors: drawn Materials take material_keys color and
+        // emissive as a paint patch, clay surfaces take them as FrameMatMod.
+        let draws_paint = !zero && j["appearance"].s().unwrap_or("material") == "material";
         for (ai, a) in specs.iter().copied().enumerate() {
             let sequence = if a["mesh_sequence"] != J::Null {
                 let ms = &a["mesh_sequence"];
@@ -157,7 +160,7 @@ impl<'j> Scene<'j> {
                     "loop" => SeqMode::Loop,
                     other => return fail(&format!("unknown mesh_sequence mode '{other}'")),
                 };
-                let need_mat_uv = a["material_keys"] != J::Null;
+                let need_mat_uv = a["material_keys"] != J::Null || j["material_keys"] != J::Null;
                 let mut frames = Vec::with_capacity(paths.len());
                 for (fi, p) in paths.iter().enumerate() {
                     let sm = if zero && explicit_camera && fi > 0 {
@@ -171,7 +174,7 @@ impl<'j> Scene<'j> {
                     if budget > mem_limit {
                         return fail("mesh_sequence exceeds working memory estimate");
                     }
-                    let sp = if !zero && j["appearance"].s().unwrap_or("material") == "material" {
+                    let sp = if draws_paint {
                         let mat = Materials::load_budget_opts(
                             &sm,
                             j,
@@ -228,11 +231,8 @@ impl<'j> Scene<'j> {
                 timeline.inherit(&model, root, yaw, ground);
             }
             let physics = crate::physics::Physics::new(a, &model)?;
-            let mat_keys = crate::material::MaterialKeys::parse(a, &model)?;
-            let paint = if has_explicit_model
-                && !zero
-                && j["appearance"].s().unwrap_or("material") == "material"
-            {
+            let mat_keys = crate::material::MaterialKeys::parse(j, a, &model, !draws_paint)?;
+            let paint = if has_explicit_model && draws_paint {
                 let material = Materials::load_budget_opts(
                     &model,
                     j,
