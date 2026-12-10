@@ -412,6 +412,7 @@ mod tests {
         let unjudged = GateIssue::target("fall", "root", 1.0, 1.0, 0, vec![0], None);
         let report = build_gate_report("fail", [0, 9], vec![unjudged], 8);
         let row = &report["failures"].items().unwrap()[0];
-        assert_eq!((&row["unit"], &row["threshold"]), (&J::Null, &J::Null));
+        // the unit is a fact of the metric; the bound is absent because nothing was judged
+        assert_eq!((&row["unit"], &row["threshold"]), (&st("deg"), &J::Null));
     }
 }
