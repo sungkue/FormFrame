@@ -23,6 +23,8 @@ const SLOT_OTHER: u8 = 31;
 /// Actor node ids are `((offset + node) % 65534) + 1`: an actor reaching past it has no exact id range.
 const ID_WRAP: usize = 65534;
 const ROWS: usize = 7;
+/// The screen convention of every box and screen fraction in `frames_report.actors`.
+const SCREEN: &str = "0..1, origin top-left";
 const AUTO_ACTORS: usize = 4;
 /// Sample points per actor and frame, split over its meshes (at least 4 per mesh).
 const SAMPLES: usize = 256;
@@ -58,7 +60,7 @@ const FRAME: [Col; 8] = [
     Col("s_mean", Tier::Full, Source::Pix),
     Col("s_sharp", Tier::Full, Source::Pix),
 ];
-const ACTOR: [Col; 10] = [
+const ACTOR: [Col; 13] = [
     Col("x0", Tier::Base, Source::Geo),
     Col("y0", Tier::Base, Source::Geo),
     Col("x1", Tier::Base, Source::Geo),
@@ -69,6 +71,9 @@ const ACTOR: [Col; 10] = [
     Col("dist", Tier::Full, Source::Geo),
     Col("face", Tier::Base, Source::Geo),
     Col("mv", Tier::Full, Source::Geo),
+    Col("head_in", Tier::Base, Source::Geo),
+    Col("h_frac", Tier::Base, Source::Geo),
+    Col("fg_cover", Tier::Base, Source::Geo),
 ];
 const EMITTER: [Col; 11] = [
     Col("f", Tier::Base, Source::Geo),
@@ -128,6 +133,8 @@ struct ActorRow {
     mv: Option<f64>,
     /// Output-res pixels of the on-screen sample points.
     px: Vec<[usize; 2]>,
+    /// head_in, h_frac, fg_cover (`coverage::framing_numbers`, the other listed actors as occluders).
+    framing: [Option<f64>; 3],
 }
 struct EmitterRow {
     id: usize,
@@ -536,6 +543,17 @@ impl Sensors {
             .map(|(f, src)| {
                 let (i, view) = (f - start, &views[f - start]);
                 let t = clock.at(f as f64 / fps);
+                let bodies: Vec<(Vec<V>, Vec<[V; 3]>)> = listed
+                    .iter()
+                    .map(|&a| {
+                        let actor = &scene.actors[a];
+                        let (w, place) = actor.timeline.at(&actor.model, t);
+                        (
+                            samples(actor, world, fps, f),
+                            crate::coverage::triangles(&actor.model, &w, place),
+                        )
+                    })
+                    .collect();
                 let actors = listed
                     .iter()
                     .zip(&pre[i])
@@ -543,16 +561,28 @@ impl Sensors {
                     .map(|(k, (&a, &(proj, _)))| {
                         let proj = proj?;
                         let actor = &scene.actors[a];
-                        let place = actor.timeline.at(&actor.model, t).1;
+                        let (w, place) = actor.timeline.at(&actor.model, t);
                         // the eye in the actor root frame
                         let c = place.inv_dir(view.eye - place.1);
                         let right = V::Y.cross(front[a]);
+                        let head =
+                            crate::coverage::head_points(&actor.model, &actor.timeline.body, &w, place);
+                        let others: Vec<(&[V], &[[V; 3]])> = (0..listed.len())
+                            .filter(|&b| b != k)
+                            .map(|b| (bodies[b].0.as_slice(), bodies[b].1.as_slice()))
+                            .collect();
                         Some(ActorRow {
                             proj,
                             dist: (view.eye - proj.centroid).len(),
                             face: c.dot(right).atan2(c.dot(front[a])).to_degrees(),
                             mv: mv(i, k),
-                            px: on_screen(view, &samples(actor, world, fps, f), size),
+                            px: on_screen(view, &bodies[k].0, size),
+                            framing: crate::coverage::framing_numbers(
+                                view,
+                                &bodies[k].0,
+                                &head,
+                                &others,
+                            ),
                         })
                     })
                     .collect();
@@ -641,6 +671,12 @@ impl Sensors {
                 slots.len()
             ));
         }
+        // the GPU readback carries no actor slot bits yet (every byte 0): the pixel columns stay unmeasured (null)
+        let slots = if slots.iter().all(|&s| s == 0) {
+            &[][..]
+        } else {
+            slots
+        };
         let coarse = coarse(rgb);
         let row = self
             .rows
@@ -817,9 +853,11 @@ impl Sensors {
                         }
                     }
                     let len = g.px.len() as f64;
+                    // slot 0 (nothing opaque drawn there) names no occluder
                     occ.extend(
                         by.iter()
                             .enumerate()
+                            .skip(1)
                             .filter(|(_, c)| **c > 0)
                             .map(|(v, &c)| (k, v as u8, c as f64 / len)),
                     );
@@ -934,27 +972,57 @@ impl Sensors {
             out["cam"] = self.cam();
         }
         if !self.labels.is_empty() {
-            let (cols, keep) = kept(&ACTOR, mode);
-            let mut actors = obj([("cols", cols)]);
+            // pixel columns no row measured (no slot bits) are left out, not reported as 0 or null
+            let measured = (0..self.rows.len())
+                .any(|r| px(r).is_some_and(|p| p.actors.iter().any(|a| a[0].is_some())));
+            // so are framing columns null on every row (one actor: fg_cover; no head role: head_in)
+            let framed = |i: usize| {
+                self.rows
+                    .iter()
+                    .any(|r| r.actors.iter().flatten().any(|g| g.framing[i].is_some()))
+            };
+            let keep: Vec<bool> = ACTOR
+                .iter()
+                .map(|c| {
+                    let any = match c.0 {
+                        "head_in" => framed(0),
+                        "h_frac" => framed(1),
+                        "fg_cover" => framed(2),
+                        _ => measured || c.2 != Source::Pix,
+                    };
+                    mode.keeps(c) && any
+                })
+                .collect();
+            let cols = arr(ACTOR
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(c, _)| st(c.0)));
+            let mut actors = obj([("cols", cols), ("screen", st(SCREEN))]);
             for (k, label) in self.labels.iter().enumerate() {
                 let rows = self.rows.iter().enumerate().map(|(r, row)| {
                     let Some(g) = &row.actors[k] else {
                         return J::Null;
                     };
                     let [cov, vis] = px(r).map_or([None; 2], |p| p.actors[k]);
-                    let [x0, y0, x1, y1] = g.proj.bbox;
+                    // a point just in front of the eye projects without bound: one frame past an edge at most
+                    let [x0, y0, x1, y1] = g.proj.bbox.map(|x| dp(x.clamp(-1., 2.), 2));
+                    let [hd, h, fg] = g.framing.map(|x| n(x.map(|x| sig(x, 2))));
                     pick(
                         vec![
-                            J::Num(dp(x0, 2)),
-                            J::Num(dp(y0, 2)),
-                            J::Num(dp(x1, 2)),
-                            J::Num(dp(y1, 2)),
+                            J::Num(x0),
+                            J::Num(y0),
+                            J::Num(x1),
+                            J::Num(y1),
                             n(cov.map(|x| sig(x, 2))),
                             J::Num(sig(g.proj.on, 2)),
                             n(vis.map(|x| sig(x, 2))),
                             J::Num(sig(g.dist, 3)),
                             J::Num(g.face.round() + 0.),
                             n(g.mv.map(|x| dp(x, 1))),
+                            hd,
+                            h,
+                            fg,
                         ],
                         &keep,
                     )

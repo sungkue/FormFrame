@@ -20538,7 +20538,7 @@
       ]
     },
     "camera_move": {
-      "description": "Camera moves composed in order on whatever framing applies (explicit camera, coverage or auto), after dolly_zoom: progress u = curve((frame - start_frame) / (end_frame - start_frame)) clamped to 0..1. follow expands to follow_actor {actor: first subject, spring_hz: amount, spring_zeta: 1} when follow_actor is absent.",
+      "description": "Camera moves composed in order on whatever framing applies (explicit camera, coverage or auto), after dolly_zoom: progress u = curve((frame - start_frame) / (end_frame - start_frame)) clamped to 0..1. follow shifts eye and target by the actor's floor path (pelvis, else root; first auto subject, else camera.subject_actor) smoothed over fps/amount frames each side: 0 at start_frame, held after end_frame; a curve on follow is an error.",
       "oneOf": [
         {
           "type": "object",

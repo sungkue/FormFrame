@@ -594,7 +594,7 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
         id: "camera_move",
         field: "camera.move.kind",
         names: Names::Schema("$defs/camera_move/oneOf/0/properties/kind"),
-        summary: "Rule: a move applied over the camera's frames; amount when omitted: push_in/pull_out a fraction of the eye-target distance, orbit and crane degrees, truck subject heights, handheld a scale, follow a spring rate in Hz.",
+        summary: "Rule: a move applied over the camera's frames; amount when omitted: push_in/pull_out a fraction of the eye-target distance, orbit and crane degrees, truck subject heights, handheld a scale, follow a smoothing rate in Hz.",
         expand: Expand::Rule(Some(|n| {
             match crate::shot::camera_moves::MoveKind::ALL
                 .into_iter()

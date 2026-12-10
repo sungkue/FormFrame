@@ -80,9 +80,9 @@ fn png_seq_reports_even_rows_trimmed_columns_spans_and_a_sheet() {
         "",
     );
     let fr = r.get("result").get("frames_report");
-    // the trimmed default for 2 actors stays near the planned ~1.08 KB (all columns would be 1.5-1.9 KB)
+    // the trimmed default for 2 actors stays near the planned ~1.3 KB with head_in, h_frac, fg_cover
     assert!(
-        report_bytes(&reply) <= 1300,
+        report_bytes(&reply) <= 1600,
         "{} B: {reply}",
         report_bytes(&reply)
     );
@@ -91,7 +91,8 @@ fn png_seq_reports_even_rows_trimmed_columns_spans_and_a_sheet() {
     assert_eq!(fr.get("src").as_str(), "eeeeeee");
     assert_eq!(
         strs(fr.get("actors").get("cols")),
-        ["x0", "y0", "x1", "y1", "cov", "vis", "face"]
+        // no head_in: the boxes have no head
+        ["x0", "y0", "x1", "y1", "cov", "vis", "face", "h_frac", "fg_cover"]
     );
     assert_eq!(
         strs(fr.get("frame").get("cols")),
@@ -208,7 +209,7 @@ fn a_dry_run_reports_the_geometric_columns() {
     let fr = r.get("result").get("preview").get("frames_report");
     assert_eq!(
         strs(fr.get("actors").get("cols")),
-        ["x0", "y0", "x1", "y1", "on", "dist", "face", "mv"],
+        ["x0", "y0", "x1", "y1", "on", "dist", "face", "mv", "h_frac", "fg_cover"],
         "{fr:?}"
     );
     assert_eq!(fr.get("frame"), &Val::Null);

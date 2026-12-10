@@ -38,10 +38,22 @@ const SIDE_TIE: f64 = 0.3;
 const INSERT_DOWN_DEG: f64 = 35.;
 /// Skinned points sampled per mesh for an actor's box at a cut start.
 const BOX_SAMPLES: usize = 4096;
-const COLS: [&str; 12] = [
+/// Share of the frame height left above a framed head's top (single, ots).
+const HEADROOM: f64 = 0.08;
+/// Over the shoulder: the eye stands `OTS_BACK` x Y's height behind Y's head (camera.rs over_shoulder's 0.48 H), or
+/// further back when X's closeup needs it; Y's inner edge sits `OTS_Y` of the frame width in from Y's side; X's head
+/// is `OTS_X` (NDC) toward the other side.
+const OTS_BACK: f64 = 0.48;
+const OTS_Y: f64 = 0.3;
+const OTS_X: f64 = 0.3;
+const COLS: [&str; 17] = [
     "cut", "from", "to", "shot", "on", "side", "lens_mm", "f_stop", "aperture", "dist_m", "look_x",
-    "ab_x",
+    "ab_x", "f", "eye_m", "head_in", "h_frac", "fg_cover",
 ];
+/// `result.coverage` head_in / h_frac / fg_cover: vertices sampled per mesh, and at most about this many frames per
+/// cut (evenly strided from its first).
+const MEASURE_SAMPLES: usize = 512;
+const MEASURE_FRAMES: usize = 24;
 
 /// `tool preset coverage_shot <name>`: the default lens of one `LENSES` row.
 pub(crate) fn shot_preset(name: &str) -> Option<J> {
@@ -533,6 +545,7 @@ impl Coverage {
                 _ => cut.subject().map_or(J::Null, |o| st(cast[o].label)),
             };
             let side = cut.side.or_else(|| self.derived.get().map(|d| d.0));
+            let worst = self.worst_frame(cut, &views[i..j], cast, clock, start + i);
             rows.push(arr([
                 num(k),
                 J::Num(round2((start + i) as f64 / self.fps)),
@@ -552,6 +565,11 @@ impl Coverage {
                 } else {
                     0.
                 }),
+                worst.map_or(J::Null, |w| num(w.0)),
+                worst.map_or(J::Null, |w| nums(w.1.a().map(round2))),
+                worst.and_then(|w| w.2[0]).map_or(J::Null, |x| J::Num(sig2(x))),
+                worst.and_then(|w| w.2[1]).map_or(J::Null, |x| J::Num(sig2(x))),
+                worst.and_then(|w| w.2[2]).map_or(J::Null, |x| J::Num(sig2(x))),
             ]));
             i = j;
         }
@@ -566,6 +584,68 @@ impl Coverage {
             ("side_source", st(side_source)),
             ("eyeline_flips", J::Arr(flips)),
         ])
+    }
+
+    /// The frame of `views` (output frames `f0..`) whose framing numbers (`framing_numbers`, the worst actor the cut
+    /// shows, every other actor an occluder) are worst: lowest head_in, then highest fg_cover, then lowest h_frac.
+    /// (output frame, eye, numbers); None for an insert.
+    fn worst_frame(
+        &self,
+        cut: &Cut,
+        views: &[View],
+        cast: &[CastRef],
+        clock: &Clock,
+        f0: usize,
+    ) -> Option<(usize, V, [Option<f64>; 3])> {
+        let shown = match cut.shot {
+            Shot::Ots { on, .. } | Shot::Single { on, .. } => vec![on],
+            Shot::Master { on } | Shot::Two { on } => on.map_or(self.pair.to_vec(), |o| vec![o]),
+            Shot::Insert(_) => return None,
+        };
+        let key = |n: &[Option<f64>; 3]| {
+            (
+                n[0].unwrap_or(1.),
+                -n[2].unwrap_or(0.),
+                n[1].unwrap_or(f64::INFINITY),
+            )
+        };
+        views
+            .iter()
+            .enumerate()
+            .step_by((views.len() / MEASURE_FRAMES).max(1))
+            .map(|(k, v)| {
+                let t = clock.at((f0 + k) as f64 / self.fps);
+                let posed: Vec<_> = cast.iter().map(|c| c.timeline.at(c.model, t)).collect();
+                let bodies: Vec<(Vec<V>, Vec<[V; 3]>)> = cast
+                    .iter()
+                    .zip(&posed)
+                    .map(|(c, (w, place))| {
+                        (
+                            samples_n(c.model, w, *place, MEASURE_SAMPLES),
+                            triangles(c.model, w, *place),
+                        )
+                    })
+                    .collect();
+                let worst = shown
+                    .iter()
+                    .map(|&a| {
+                        let (w, place) = &posed[a];
+                        let head = head_points(cast[a].model, &cast[a].timeline.body, w, *place);
+                        let others: Vec<(&[V], &[[V; 3]])> = (0..cast.len())
+                            .filter(|&b| b != a)
+                            .map(|b| (bodies[b].0.as_slice(), bodies[b].1.as_slice()))
+                            .collect();
+                        framing_numbers(v, &bodies[a].0, &head, &others)
+                    })
+                    .reduce(|a, b| if key(&b) < key(&a) { b } else { a })
+                    .unwrap_or([None; 3]);
+                (f0 + k, v.eye, worst)
+            })
+            .min_by(|a, b| {
+                key(&a.2)
+                    .partial_cmp(&key(&b.2))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     }
 
     /// Cut shown at output frame `f`: the last one starting at or before it (the first also covers earlier frames).
@@ -612,7 +692,25 @@ impl Coverage {
             }
             Shot::Ots { on, over } => {
                 let x = frames[*on];
-                (ots_eye(x.hips, &frames[*over], n), x.head, fov, x)
+                let head = head_of(&cast[*on], t, &x);
+                let fh = single_height(Size::Closeup, &x, head[1].1 - head[0].1)?;
+                let (y, yf) = (&cast[*over], &frames[*over]);
+                let (w, place) = y.timeline.at(y.model, t);
+                // behind Y's head joint, not its hips (a quadruped's are a body length back) nor its head-mesh
+                // centre (hair and ribbons trail it)
+                let c = head[0].lerp(head[1], 0.5);
+                let along = flat(c - yf.hips).unit().dot(flat(c - yf.head)).max(0.);
+                let dist = (along + OTS_BACK * height(yf)).max(fit_distance(fh, fov, aspect));
+                let (eye, target) = ots_camera(
+                    head,
+                    yf.hips,
+                    &samples(y.model, &w, place),
+                    n,
+                    fov,
+                    aspect,
+                    dist,
+                );
+                (eye, target, fov, x)
             }
             Shot::Single {
                 on,
@@ -621,21 +719,15 @@ impl Coverage {
                 angle_deg,
             } => {
                 let x = frames[*on];
-                let rule = shot_size_fields(size.name())?;
-                let anchor = |key: &str| -> R<V> {
-                    Ok(match rule["target"][key].s()? {
-                        "head" => x.head,
-                        "chest" => x.chest,
-                        "hips" => x.hips,
-                        _ => x.center,
-                    })
-                };
-                let target = anchor("from")?.lerp(anchor("to")?, rule["target"]["t"].f()?);
-                let d = fit_distance(
-                    rule["frame_height_x_subject_height"].f()? * height(&x),
-                    fov,
-                    aspect,
+                // the head box's top plus headroom is the frame top, at the head's centre across
+                let [lo, hi] = head_of(&cast[*on], t, &x);
+                let fh = single_height(*size, &x, hi.1 - lo.1)?;
+                let target = V(
+                    0.5 * (lo.0 + hi.0),
+                    hi.1 + (HEADROOM - 0.5) * fh,
+                    0.5 * (lo.2 + hi.2),
                 );
+                let d = fit_distance(fh, fov, aspect);
                 let dir = single_dir(x.hips, frames[*over].hips, n, *angle_deg);
                 (target + dir * d, target, fov, x)
             }
@@ -786,18 +878,181 @@ fn frame_of(c: &CastRef, t: f64) -> SubjectFrame {
     SubjectFrame::from_actor(c.model, &c.timeline.body, &w, place, lo, hi, None)
 }
 
-fn mesh_box(m: &Model, w: &World, place: M) -> (V, V) {
-    let skinned = m.meshes.iter().flat_map(|mesh| {
-        mesh.skin_samples(w, (mesh.verts.len() / BOX_SAMPLES).max(1))
-            .into_iter()
-            .map(move |p| place.pt(p))
-    });
-    hull(skinned)
+/// Box of the posed, skinned mesh samples (the nodes without meshes; the placement without nodes).
+pub(crate) fn mesh_box(m: &Model, w: &World, place: M) -> (V, V) {
+    hull(samples(m, w, place).into_iter())
         .or_else(|| hull(w.iter().map(|n| place.pt(n.1))))
         .unwrap_or((place.1, place.1))
 }
 
-fn hull(points: impl Iterator<Item = V>) -> Option<(V, V)> {
+/// Every `BOX_SAMPLES`-th share of each mesh's vertices, posed and placed.
+fn samples(m: &Model, w: &World, place: M) -> Vec<V> {
+    samples_n(m, w, place, BOX_SAMPLES)
+}
+
+/// About `per_mesh` evenly strided vertices of each mesh, posed and placed.
+fn samples_n(m: &Model, w: &World, place: M, per_mesh: usize) -> Vec<V> {
+    m.meshes
+        .iter()
+        .flat_map(|mesh| {
+            mesh.skin_samples(w, (mesh.verts.len() / per_mesh).max(1))
+                .into_iter()
+                .map(move |p| place.pt(p))
+        })
+        .collect()
+}
+
+/// Head samples: the posed vertices skinned mostly to the head role (else the last neck node) or a node under it
+/// (hair, hat, horns), a mesh without skin by its own node, placed. Empty without a head role.
+pub(crate) fn head_points(m: &Model, body: &crate::body::Body, w: &World, place: M) -> Vec<V> {
+    let Some(head) = body.head.or(body.neck.last().copied()) else {
+        return vec![];
+    };
+    let under = |mut k: usize| loop {
+        if k == head {
+            break true;
+        }
+        match m.parent.get(k).copied().flatten() {
+            Some(p) => k = p,
+            None => break false,
+        }
+    };
+    m.meshes
+        .iter()
+        .flat_map(|mesh| {
+            let node = |i: usize| {
+                mesh.weights
+                    .get(i)
+                    .and_then(|ws| ws.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+                    .and_then(|&(j, _)| mesh.binds.get(j))
+                    .map_or(mesh.node, |b| b.0)
+            };
+            let keep = (0..mesh.verts.len())
+                .step_by((mesh.verts.len() / BOX_SAMPLES).max(1))
+                .filter(|&i| under(node(i)));
+            mesh.skin_indices(w, keep)
+                .into_iter()
+                .map(move |p| place.pt(p))
+        })
+        .collect()
+}
+
+/// Head box at actor time `t` (`head_points`); `x`'s posed box without head samples.
+fn head_of(c: &CastRef, t: f64, x: &SubjectFrame) -> [V; 2] {
+    let (w, place) = c.timeline.at(c.model, t);
+    hull(head_points(c.model, &c.timeline.body, &w, place).into_iter())
+        .map_or([x.lo, x.hi], |(lo, hi)| [lo, hi])
+}
+
+/// Posed, placed triangles of every mesh.
+pub(crate) fn triangles(m: &Model, w: &World, place: M) -> Vec<[V; 3]> {
+    m.meshes
+        .iter()
+        .flat_map(|mesh| {
+            let p: Vec<V> = mesh.skin(w).into_iter().map(|v| place.pt(v)).collect();
+            mesh.triangles.iter().map(move |t| t.map(|i| p[i]))
+        })
+        .collect()
+}
+
+/// Measured framing of one actor through `view` (uv 0..1 across the frame, y down; points behind the eye left out,
+/// boxes clamped to [-1, 2]): [`head_in` share of the 2D box of its head samples inside the frame, times the share of
+/// head samples in front of the eye (None without head samples); `h_frac` its box height over the frame height (None
+/// with no sample in front); `fg_cover` share of the frame (64 x 36 cell centres) inside the projected triangles of
+/// the `others` (samples, triangles) whose samples in front lie nearer on average (None without others or with no
+/// sample in front)].
+pub(crate) fn framing_numbers(
+    view: &View,
+    body: &[V],
+    head: &[V],
+    others: &[(&[V], &[[V; 3]])],
+) -> [Option<f64>; 3] {
+    // (uv box, mean depth, points in front)
+    let boxed = |pts: &[V]| {
+        let (mut b, mut depth, mut n) = ([2f64, 2., -1., -1.], 0., 0usize);
+        for &p in pts {
+            let v = view.space(p);
+            if v.2 <= view.near {
+                continue;
+            }
+            let s = view.project(v);
+            let (u, w) = (
+                (s.0 / view.w as f64).clamp(-1., 2.),
+                (s.1 / view.h as f64).clamp(-1., 2.),
+            );
+            b = [b[0].min(u), b[1].min(w), b[2].max(u), b[3].max(w)];
+            depth += v.2;
+            n += 1;
+        }
+        (n > 0).then(|| (b, depth / n as f64, n))
+    };
+    let clip = |b: [f64; 4]| b.map(|x| x.clamp(0., 1.));
+    let area = |b: [f64; 4]| (b[2] - b[0]).max(0.) * (b[3] - b[1]).max(0.);
+    let own = boxed(body);
+    let hd = (!head.is_empty()).then(|| {
+        boxed(head).map_or(0., |(b, _, n)| {
+            let inside = match area(b) {
+                a if a > 1e-12 => area(clip(b)) / a,
+                _ => f64::from(u8::from(clip(b) == b)),
+            };
+            inside * n as f64 / head.len() as f64
+        })
+    });
+    let fg = own.filter(|_| !others.is_empty()).map(|(_, depth, _)| {
+        const GW: usize = 64;
+        const GH: usize = 36;
+        let mut cell = [false; GW * GH];
+        let uv = |p: V| {
+            let v = view.space(p);
+            (v.2 > view.near).then(|| {
+                let s = view.project(v);
+                [s.0 / view.w as f64 * GW as f64, s.1 / view.h as f64 * GH as f64]
+            })
+        };
+        let edge = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+            (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        };
+        // cells whose centre index k + 0.5 lies in [lo, hi], within 0..n
+        let span = |lo: f64, hi: f64, n: usize| {
+            (lo - 0.5).ceil().max(0.) as usize..((hi - 0.5).floor() + 1.).clamp(0., n as f64) as usize
+        };
+        let nearer = others.iter().filter(|o| boxed(o.0).is_some_and(|b| b.1 < depth));
+        // shortcut: a triangle crossing the near plane is left out; a body straddling the lens reads low
+        for &(_, tris) in nearer {
+            for t in tris {
+                let [Some(a), Some(b), Some(c)] = t.map(uv) else {
+                    continue;
+                };
+                let area = edge(a, b, c);
+                if area.abs() < 1e-12 {
+                    continue;
+                }
+                for y in span(a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]), GH) {
+                    for x in span(a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]), GW) {
+                        let p = [x as f64 + 0.5, y as f64 + 0.5];
+                        if [edge(a, b, p), edge(b, c, p), edge(c, a, p)]
+                            .iter()
+                            .all(|e| e * area >= 0.)
+                        {
+                            cell[y * GW + x] = true;
+                        }
+                    }
+                }
+            }
+        }
+        cell.iter().filter(|&&c| c).count() as f64 / (GW * GH) as f64
+    });
+    [hd, own.map(|(b, ..)| b[3] - b[1]), fg]
+}
+
+/// Frame height of a single of `size` on X: the size's share of X's height (`camera.shot_size`), at least X's head
+/// height `hh` with headroom above and below.
+fn single_height(size: Size, x: &SubjectFrame, hh: f64) -> R<f64> {
+    let share = shot_size_fields(size.name())?["frame_height_x_subject_height"].f()?;
+    Ok((share * height(x)).max(hh / (1. - 2. * HEADROOM)))
+}
+
+pub(crate) fn hull(points: impl Iterator<Item = V>) -> Option<(V, V)> {
     points.fold(None, |b, p| {
         Some(b.map_or((p, p), |(lo, hi): (V, V)| {
             (
@@ -857,12 +1112,58 @@ fn facing_side(n: V, fa: V, fb: V) -> (Side, &'static str) {
     }
 }
 
-/// Over-the-shoulder eye: Y's n-side shoulder (0.16 H out from the chest), then 0.48 H back from X, 0.26 H further
-/// out and 0.06 H up (camera.rs over_shoulder constants, H = Y's height).
-fn ots_eye(x_hips: V, y: &SubjectFrame, n: V) -> V {
-    let h = height(y);
-    let toward_x = flat(x_hips - y.hips).unit();
-    y.chest + n * (0.42 * h) - toward_x * (0.48 * h) + V::Y * (0.06 * h)
+/// Over-the-shoulder (eye, target) on X past Y, from the n side. `head` = X's head box; `y_hips`, `y_pts` = Y's hips
+/// and posed samples. The eye is level with X's head centre, `dist` back from it along the line Y hips - X head, and
+/// aims so X's head top sits at the headroom line, `OTS_X` toward the n side. It steps out along n until the
+/// innermost of Y's samples inside the frame height sits at `OTS_Y` of the width from Y's side (bisection; the edge
+/// moves away from X as the eye steps out).
+fn ots_camera(
+    head: [V; 2],
+    y_hips: V,
+    y_pts: &[V],
+    n: V,
+    fov: f64,
+    aspect: f64,
+    dist: f64,
+) -> (V, V) {
+    let c = head[0].lerp(head[1], 0.5);
+    let top = V(c.0, head[1].1, c.2);
+    let back = flat(c - y_hips).unit() * -dist;
+    let tv = (0.5 * fov.to_radians()).tan();
+    let th = tv * aspect;
+    // (up, right signed toward n, forward) of a camera at `eye` aimed at `at`
+    let basis = |eye: V, at: V| {
+        let b = (eye - at).unit();
+        let r = V::Y.cross(b).unit();
+        (b.cross(r), if r.dot(n) < 0. { -r } else { r }, -b)
+    };
+    let aim = |s: f64| {
+        let eye = c + back + n * s;
+        let (up, right, _) = basis(eye, top);
+        let l = (top - eye).len();
+        let target = top - right * (OTS_X * l * th) - up * ((1. - 2. * HEADROOM) * l * tv);
+        (eye, target)
+    };
+    let edge = |s: f64| {
+        let (eye, target) = aim(s);
+        let (up, right, fwd) = basis(eye, target);
+        y_pts
+            .iter()
+            .map(|&p| p - eye)
+            .filter(|q| q.dot(fwd) > NEAR && q.dot(up).abs() <= tv * q.dot(fwd))
+            .map(|q| q.dot(right) / (th * q.dot(fwd)))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let (mut lo, mut hi) = (0., back.len());
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if edge(mid) > 2. * OTS_Y - 1. {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    aim(hi)
 }
 
 /// Single: direction from X toward Y on the floor, turned `angle_deg` about up toward the n side.
@@ -883,6 +1184,15 @@ fn insert_dir(n: V) -> V {
 /// Eye distance that fits frame height `fh` in the vertical fov (camera.rs shot_size distance rule).
 fn fit_distance(fh: f64, fov_deg: f64, aspect: f64) -> f64 {
     (fh / (2. * (0.5 * fov_deg.to_radians()).tan()) / aspect.min(1.)).max(0.15)
+}
+
+/// `x` to 2 significant digits (`frames_report` rounding).
+fn sig2(x: f64) -> f64 {
+    if x == 0. {
+        return 0.;
+    }
+    let k = 10f64.powi(1 - x.abs().log10().floor() as i32);
+    (x * k).round() / k + 0.
 }
 
 /// Vertical fov (deg) of a full-frame lens: 2·atan(12 mm / f).
@@ -1037,22 +1347,28 @@ mod tests {
     }
 
     #[test]
-    fn ots_eye_sits_behind_the_near_shoulder_on_the_camera_side() {
-        let y = person(V(0., 0., 0.), 1.75, V(1., 0., 0.));
-        let x = person(V(2.4, 0., 0.), 1.75, V(-1., 0., 0.));
-        for (n, sign) in [(V(0., 0., 1.), 1.), (V(0., 0., -1.), -1.)] {
-            let eye = ots_eye(x.hips, &y, n);
-            assert!(near(eye.0, -0.48 * 1.75, 1e-9), "0.48 H behind Y: {eye:?}");
-            assert!(
-                near(eye.2, sign * 0.42 * 1.75, 1e-9),
-                "out on the n side: {eye:?}"
-            );
-            assert!(near(eye.1, y.chest.1 + 0.06 * 1.75, 1e-9));
-            // Y's shoulder is in front of the eye, on the line side of the eye→X ray (the frame edge toward the line)
-            let ray = (x.head - eye).unit();
-            let shoulder = y.chest + n * (0.16 * 1.75);
-            assert!(ray.dot(shoulder - eye) > 0.);
-            assert!(ray.cross(shoulder - eye).1 * ray.cross(n).1 < 0.);
+    fn ots_puts_y_on_its_side_at_the_share_and_x_head_clear_of_it() {
+        // Y: a 0.5 m x 1.75 m slab at the origin; X's head box 2.4 m away along +X
+        let y_pts: Vec<V> = (0..=20)
+            .flat_map(|i| (0..=10).map(move |k| V(0., i as f64 * 0.0875, k as f64 * 0.05 - 0.25)))
+            .collect();
+        let head = [V(2.3, 1.5, -0.1), V(2.5, 1.75, 0.1)];
+        let (fov, aspect) = (vfov(50.), 16. / 9.);
+        let dist = 2.4 + OTS_BACK * 1.75;
+        for n in [V(0., 0., 1.), V(0., 0., -1.)] {
+            let (eye, target) = ots_camera(head, V(0., 0.9, 0.), &y_pts, n, fov, aspect, dist);
+            assert!(near(eye.0, 2.4 - dist, 1e-9), "0.48 H behind Y: {eye:?}");
+            assert!(eye.dot(n) > 0.25, "out past Y's side toward n: {eye:?}");
+            let v = look(eye, target, fov, NEAR, 1600, 900).unwrap();
+            let tv = 0.5 * v.h as f64 / v.focal;
+            // NDC x toward n of the points inside the frame height
+            let x = |p: V| {
+                let c = v.space(p);
+                (c.1.abs() <= tv * c.2).then(|| c.0 / c.2 / v.right.dot(n).signum() / (tv * aspect))
+            };
+            let edge = y_pts.iter().filter_map(|&p| x(p)).fold(f64::NEG_INFINITY, f64::max);
+            assert!(near(edge, 2. * OTS_Y - 1., 0.01), "Y's inner edge {edge}");
+            assert!(near(x(head[0].lerp(head[1], 0.5)).unwrap(), OTS_X, 0.05));
         }
     }
 
