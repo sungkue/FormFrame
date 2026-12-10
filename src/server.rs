@@ -594,6 +594,7 @@ impl Runtime {
         if !forma {
             crate::validate::inputs(job, &Default::default())?;
         }
+        crate::validate::pre_run(job)?;
         let fast = (dry && !dry_trajectory) || def.is_some_and(|d| d.fast);
         // slots here and the GPU lease further down read the same lane
         let lane = crate::jobs::lane(job);
