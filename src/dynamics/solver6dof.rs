@@ -140,15 +140,32 @@ struct GroundParams {
     mu_lat: f64,
 }
 
+/// Where the attitude PD aims the body ([`attitude_target`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttitudeMode {
+    /// No control torque.
     Free,
+    /// Damps the body rates and keeps the attitude it settles at.
+    Hold,
     Prograde,
     Retrograde,
+    /// Nose `alpha_deg` above the velocity, toward up.
     VelocityAlpha,
+    /// Nose `alpha_deg` above the reversed velocity: velocity_alpha flown tail first (reentry `retrograde`).
+    RetroAlpha,
+    /// Nose away from `gravity_bodies[0]` (+Y without one).
+    Radial,
+    /// Nose along radial x velocity, the orbit normal.
+    Normal,
     Horizon,
     TargetDir,
 }
+
+/// Speed (m/s) below which the velocity gives no aim: under 1 cm/s a body moves less than 0.5 mm per
+/// 24 fps frame, so its heading is invisible; the velocity modes then hold the attitude.
+const MIN_AIM_SPEED: f64 = 0.01;
+/// Look-ahead (s) along the current motion that measures how fast the aim itself turns.
+const AIM_RATE_DT: f64 = 1e-6;
 
 #[derive(Clone, Debug)]
 struct CommandKey {
@@ -218,7 +235,7 @@ const KIND_ONLY_FIELDS: &[(&str, &[&str])] = &[
     ("eccentricity", &["orbital"]),
     ("inclination_deg", &["orbital"]),
     ("start_angle_deg", &["orbital"]),
-    ("retrograde", &["orbital"]),
+    ("retrograde", &["orbital", "reentry"]),
     ("vr_m_s", &["runway_takeoff"]),
     ("climb_alpha_deg", &["runway_takeoff"]),
     ("glideslope_deg", &["glideslope_landing"]),
@@ -264,6 +281,19 @@ impl BodyAxes {
             fwd,
             base_rot_t,
         })
+    }
+
+    /// Horizontal heading `yaw_deg`: forward_axis flattened onto the horizontal (-Z for a +-Y nose)
+    /// turned about +Y like rot_deg's Y, so yaw 0 keeps the authored heading. A target, never a rate.
+    fn heading(&self, yaw_deg: f64) -> V {
+        let flat = V(self.fwd.0, 0.0, self.fwd.2);
+        let h = if flat.len() > 0.5 {
+            flat.unit()
+        } else {
+            V(0.0, 0.0, -1.0)
+        };
+        let (s, c) = yaw_deg.to_radians().sin_cos();
+        V(h.0 * c + h.2 * s, 0.0, h.2 * c - h.0 * s)
     }
 
     fn quat_from_world_dir(&self, fwd_world: V, up_hint: V, bank_rad: f64) -> Q {
@@ -324,24 +354,16 @@ fn parse_attitude_mode(j: &J, default: AttitudeMode) -> R<AttitudeMode> {
     }
     match j.s()? {
         "free" => Ok(AttitudeMode::Free),
+        "hold" => Ok(AttitudeMode::Hold),
         "prograde" => Ok(AttitudeMode::Prograde),
         "retrograde" => Ok(AttitudeMode::Retrograde),
         "velocity_alpha" => Ok(AttitudeMode::VelocityAlpha),
+        "radial" => Ok(AttitudeMode::Radial),
+        "normal" => Ok(AttitudeMode::Normal),
         "horizon" => Ok(AttitudeMode::Horizon),
         "target_dir" => Ok(AttitudeMode::TargetDir),
         other => fail(&format!("unknown 6dof attitude_mode '{other}'")),
     }
-}
-
-/// `rot_deg` Euler degrees as `Rz * Ry * Rx`, the actor `rot_deg` order (shared with `flight_6dof`).
-pub(crate) fn euler_xyz_rad(deg: V) -> Q {
-    let rx = deg.0.to_radians() * 0.5;
-    let ry = deg.1.to_radians() * 0.5;
-    let rz = deg.2.to_radians() * 0.5;
-    let qx = Q(V(rx.sin(), 0.0, 0.0), rx.cos());
-    let qy = Q(V(0.0, ry.sin(), 0.0), ry.cos());
-    let qz = Q(V(0.0, 0.0, rz.sin()), rz.cos());
-    (qz * qy * qx).unit()
 }
 
 fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
@@ -485,7 +507,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
     let mut initial = State6 {
         pos: opt_v3(j, "pos", V::default())?,
         vel: opt_v3(j, "vel", V::default())?,
-        q: euler_xyz_rad(opt_v3(j, "rot_deg", V::default())?),
+        q: Q::from_euler_zyx_deg(opt_v3(j, "rot_deg", V::default())?),
         omega: opt_v3(j, "omega_deg_s", V::default())? * (std::f64::consts::PI / 180.0),
         mass,
     };
@@ -601,26 +623,13 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                 initial.pos = bodies[0].pos + r_rel;
                 initial.vel = tangent * speed;
             }
-            if j["rot_deg"] == J::Null {
-                initial.q = axes.quat_from_world_dir(
-                    initial.vel,
-                    (initial.pos - bodies[0].pos).unit(),
-                    j["bank_deg"].opt_f(0.0)?.to_radians(),
-                );
-            }
         }
         "runway_takeoff" => {
             let gy = ground.y.unwrap_or(0.0);
             let yaw_deg = j["yaw_deg"].opt_f(0.0)?;
-            let yr = yaw_deg.to_radians();
-            // Horizontal forward unit direction derived from forward_axis yawed about +Y.
-            let fwd0 = axes.quat_from_world_dir(V(-yr.sin(), 0.0, -yr.cos()), V::Y, 0.0);
-            let fwd_dir = fwd0.rot(axes.fwd);
+            let fwd_dir = axes.heading(yaw_deg);
             if j["pos"] == J::Null {
                 initial.pos = V(0.0, gy + ground.gear_height, 0.0);
-            }
-            if j["rot_deg"] == J::Null {
-                initial.q = axes.quat_from_world_dir(fwd_dir, V::Y, 0.0);
             }
             let vr = j["vr_m_s"].opt_f(38.0)?;
             let climb_alpha = j["climb_alpha_deg"].opt_f(14.0)?;
@@ -710,8 +719,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
         "glideslope_landing" => {
             let gy = ground.y.unwrap_or(0.0);
             let yaw_deg = j["yaw_deg"].opt_f(0.0)?;
-            let yr = yaw_deg.to_radians();
-            let fwd_horiz = V(-yr.sin(), 0.0, -yr.cos()).unit();
+            let fwd_horiz = axes.heading(yaw_deg);
             let glide_rad = j["glideslope_deg"].opt_f(6.0)?.to_radians();
             let speed0 = j["approach_speed_m_s"].opt_f(48.0)?;
             let flare_h = j["flare_height_m"].opt_f(8.5)?;
@@ -728,10 +736,6 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             }
             let init_alpha = j["approach_alpha_deg"].opt_f(4.5)?;
             let flare_alpha = j["flare_alpha_deg"].opt_f(11.5)?;
-            if j["rot_deg"] == J::Null {
-                let nose = (vel_dir + V::Y * init_alpha.to_radians()).unit();
-                initial.q = axes.quat_from_world_dir(nose, V::Y, 0.0);
-            }
             let t_flare = (approach_t - flare_h / (speed0 * glide_rad.sin()).max(2.0))
                 .clamp(0.4, approach_t - 0.3);
             commands = vec![
@@ -818,8 +822,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             }
             let speed0 = j["entry_speed_m_s"].opt_f(280.0)?;
             let angle_rad = j["entry_angle_deg"].opt_f(14.0)?.to_radians();
-            let yaw_rad = j["yaw_deg"].opt_f(-35.0)?.to_radians();
-            let horiz = V(-yaw_rad.sin(), 0.0, -yaw_rad.cos()).unit();
+            let horiz = axes.heading(j["yaw_deg"].opt_f(-35.0)?);
             let vel_dir = (horiz * angle_rad.cos() - V::Y * angle_rad.sin()).unit();
             if j["pos"] == J::Null {
                 initial.pos = V(-horiz.0 * 90.0, 22.0, -horiz.2 * 90.0);
@@ -829,10 +832,12 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             }
             let alpha_deg = j["alpha_deg"].opt_f(32.0)?;
             let bank_deg = j["bank_deg"].opt_f(16.0)?;
-            if j["rot_deg"] == J::Null {
-                let nose = (vel_dir + V::Y * alpha_deg.to_radians()).unit();
-                initial.q = axes.quat_from_world_dir(nose, V::Y, bank_deg.to_radians());
-            }
+            // retrograde: heat shield first, the same program about the reversed velocity.
+            let attitude_mode = if opt_flag(j, "retrograde", false)? {
+                AttitudeMode::RetroAlpha
+            } else {
+                AttitudeMode::VelocityAlpha
+            };
             commands = vec![
                 CommandKey {
                     t: 0.0,
@@ -841,7 +846,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                     force_local: V::default(),
                     force_world: V::default(),
                     torque_local: V::default(),
-                    attitude_mode: AttitudeMode::VelocityAlpha,
+                    attitude_mode,
                     pitch_deg: 0.0,
                     bank_deg,
                     yaw_deg: 0.0,
@@ -856,7 +861,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                     force_local: V::default(),
                     force_world: V::default(),
                     torque_local: V::default(),
-                    attitude_mode: AttitudeMode::VelocityAlpha,
+                    attitude_mode,
                     pitch_deg: 0.0,
                     bank_deg: -bank_deg * 0.6,
                     yaw_deg: 0.0,
@@ -871,7 +876,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                     force_local: V::default(),
                     force_world: V::default(),
                     torque_local: V::default(),
-                    attitude_mode: AttitudeMode::VelocityAlpha,
+                    attitude_mode,
                     pitch_deg: 0.0,
                     bank_deg: 0.0,
                     yaw_deg: 0.0,
@@ -884,7 +889,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
         other => return fail(&format!("unknown 6dof kind '{other}'")),
     }
 
-    Ok(SolverConfig {
+    let mut cfg = SolverConfig {
         duration_s,
         dry_mass,
         burn_rate,
@@ -900,11 +905,25 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
         axes,
         commands,
         initial,
-    })
+    };
+    // A preset kind starts at the attitude its first command aims at (orbital: prograde when that
+    // key does not aim), so the solve opens without a turn; rot_deg overrides it.
+    if kind != "free_6dof" && j["rot_deg"] == J::Null {
+        let mut first = eval_command(&cfg.commands, 0.0);
+        if matches!(first.attitude_mode, AttitudeMode::Free | AttitudeMode::Hold) {
+            first.attitude_mode = AttitudeMode::Prograde;
+        }
+        let s = cfg.initial;
+        let grounded = ground_pen(&cfg, s.pos).is_some();
+        if let Some(q) = attitude_target(&cfg, &first, s.pos, s.vel, s.q, grounded) {
+            cfg.initial.q = q;
+        }
+    }
+    Ok(cfg)
 }
 
-/// Command at `t` from non-empty keys: numbers and vectors ease (smoothstep) between keys,
-/// `attitude_mode` and `on_ground_align` switch at the next key's time.
+/// Command at `t` from non-empty keys: numbers and vectors ease (smoothstep) between keys, target_dir
+/// turning along the great circle; `attitude_mode` and `on_ground_align` switch at the next key's time.
 fn eval_command(keys: &[CommandKey], t: f64) -> CommandKey {
     if t <= keys[0].t {
         return keys[0].clone();
@@ -931,7 +950,9 @@ fn eval_command(keys: &[CommandKey], t: f64) -> CommandKey {
         bank_deg: lerp_f(a.bank_deg, b.bank_deg),
         yaw_deg: lerp_f(a.yaw_deg, b.yaw_deg),
         alpha_deg: lerp_f(a.alpha_deg, b.alpha_deg),
-        target_dir: a.target_dir.lerp(b.target_dir, s).unit(),
+        target_dir: Q::default()
+            .slerp(Q::arc(a.target_dir, b.target_dir), s)
+            .rot(a.target_dir.unit()),
         on_ground_align: a.on_ground_align,
     }
 }
@@ -960,65 +981,72 @@ fn atmo_density(cfg: &SolverConfig, pos: V) -> f64 {
     rho
 }
 
-fn target_quat(cfg: &SolverConfig, st: &State6, cmd: &CommandKey, on_ground: bool) -> Option<Q> {
-    let up_ref = if let Some(b) = cfg.bodies.first() {
-        let r = st.pos - b.pos;
-        if r.len() > 1e-4 { r.unit() } else { V::Y }
-    } else {
-        V::Y
+/// Depth of the gear below `ground_y`, if it touches.
+fn ground_pen(cfg: &SolverConfig, pos: V) -> Option<f64> {
+    let gy = cfg.ground.y?;
+    let pen = gy - (pos.1 - cfg.ground.gear_height);
+    (pen > 0.0).then_some(pen)
+}
+
+/// The attitude `cmd` aims the body at in state (`pos`, `vel`, attitude `q`); `None` = free (no
+/// control torque). The nose (forward_axis) goes where the mode points and the body up toward up_ref
+/// (away from gravity_bodies[0], else +Y), rolled by bank_deg about the nose; a nose along that up has
+/// no roll reference, so the body turns onto it by the shortest arc from `q`. A velocity mode under
+/// MIN_AIM_SPEED, normal on a radial velocity and a zero target_dir aim nowhere: they hold `q`.
+fn attitude_target(
+    cfg: &SolverConfig,
+    cmd: &CommandKey,
+    pos: V,
+    vel: V,
+    q: Q,
+    on_ground: bool,
+) -> Option<Q> {
+    use AttitudeMode::*;
+    let up_ref = match cfg.bodies.first() {
+        Some(b) if (pos - b.pos).len() > 1e-4 => (pos - b.pos).unit(),
+        _ => V::Y,
     };
-    let bank = cmd.bank_deg.to_radians();
-    match cmd.attitude_mode {
-        AttitudeMode::Free => None,
-        AttitudeMode::Prograde => {
-            if st.vel.len() > 0.25 {
-                Some(cfg.axes.quat_from_world_dir(st.vel, up_ref, bank))
-            } else {
-                None
-            }
-        }
-        AttitudeMode::Retrograde => {
-            if st.vel.len() > 0.25 {
-                Some(cfg.axes.quat_from_world_dir(-st.vel, up_ref, bank))
-            } else {
-                None
-            }
-        }
-        AttitudeMode::VelocityAlpha => {
-            let vdir = if st.vel.len() > 0.5 {
-                st.vel.unit()
-            } else {
-                st.q.rot(cfg.axes.fwd)
-            };
-            let right_h = vdir.cross(up_ref);
-            let up_perp = if right_h.len() > 1e-5 {
-                right_h.unit().cross(vdir).unit()
-            } else {
-                up_ref
-            };
-            let ar = cmd.alpha_deg.to_radians();
-            let nose = (vdir * ar.cos() + up_perp * ar.sin()).unit();
-            Some(cfg.axes.quat_from_world_dir(nose, up_ref, bank))
-        }
-        AttitudeMode::Horizon => {
-            let yr = cmd.yaw_deg.to_radians();
+    let v = (vel.len() >= MIN_AIM_SPEED).then(|| vel.unit());
+    // `line` pitched alpha_deg up, toward up_ref.
+    let tilted = |line: V| {
+        let right = line.cross(up_ref);
+        let up = if right.len() > 1e-5 {
+            right.unit().cross(line).unit()
+        } else {
+            up_ref
+        };
+        let a = cmd.alpha_deg.to_radians();
+        line * a.cos() + up * a.sin()
+    };
+    let (nose, up) = match (cmd.attitude_mode, v) {
+        (Free, _) => return None,
+        (Prograde, Some(v)) => (v, up_ref),
+        (Retrograde, Some(v)) => (-v, up_ref),
+        (VelocityAlpha, Some(v)) => (tilted(v), up_ref),
+        (RetroAlpha, Some(v)) => (tilted(-v), up_ref),
+        (Radial, _) => (up_ref, up_ref),
+        (Normal, Some(v)) if up_ref.cross(v).len() > 1e-6 => (up_ref.cross(v).unit(), up_ref),
+        (Horizon, _) => {
+            let pr = cmd.pitch_deg.to_radians();
             let pr = if on_ground && cmd.on_ground_align {
-                cmd.pitch_deg.to_radians().max(0.0)
+                pr.max(0.0)
             } else {
-                cmd.pitch_deg.to_radians()
+                pr
             };
-            let horiz = V(-yr.sin(), 0.0, -yr.cos()).unit();
-            let nose = (horiz * pr.cos() + V::Y * pr.sin()).unit();
-            Some(cfg.axes.quat_from_world_dir(nose, V::Y, bank))
+            let h = cfg.axes.heading(cmd.yaw_deg);
+            (h * pr.cos() + V::Y * pr.sin(), V::Y)
         }
-        AttitudeMode::TargetDir => {
-            if cmd.target_dir.len() > 1e-6 {
-                Some(cfg.axes.quat_from_world_dir(cmd.target_dir, up_ref, bank))
-            } else {
-                None
-            }
+        (TargetDir, _) if cmd.target_dir.len() > 1e-6 => (cmd.target_dir.unit(), up_ref),
+        (Hold | Prograde | Retrograde | VelocityAlpha | RetroAlpha | Normal | TargetDir, _) => {
+            return Some(q);
         }
-    }
+    };
+    Some(if nose.cross(up).len() > 1e-6 {
+        cfg.axes
+            .quat_from_world_dir(nose, up, cmd.bank_deg.to_radians())
+    } else {
+        Q::arc(q.rot(cfg.axes.fwd), nose) * q
+    })
 }
 
 fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
@@ -1051,15 +1079,8 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
     f_world = f_world + st.q.rot(thrust_local) + cmd.force_world;
 
     // Ground contact check before aero so spoilers can dump wing lift on weight-on-wheels
-    let mut on_ground = false;
-    let mut ground_pen = 0.0;
-    if let Some(gy) = cfg.ground.y {
-        let bottom_y = st.pos.1 - cfg.ground.gear_height;
-        if bottom_y < gy {
-            on_ground = true;
-            ground_pen = gy - bottom_y;
-        }
-    }
+    let gear_pen = ground_pen(cfg, st.pos);
+    let on_ground = gear_pen.is_some();
 
     // 3. Aerodynamics (lift, drag, side force, dynamic damping, Sutton-Graves heat flux)
     let rho = atmo_density(cfg, st.pos);
@@ -1121,8 +1142,8 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
     }
 
     // 4. Ground / Runway tricycle gear spring-damper contact & rolling/cornering traction
-    if on_ground {
-        let fn_y = (cfg.ground.k_gear * ground_pen - cfg.ground.c_gear * st.vel.1).max(0.0);
+    if let Some(pen) = gear_pen {
+        let fn_y = (cfg.ground.k_gear * pen - cfg.ground.c_gear * st.vel.1).max(0.0);
         f_world.1 += fn_y;
 
         let f_rot = st.q.rot(cfg.axes.fwd);
@@ -1144,15 +1165,31 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
             - fwd_xz * ((v_fwd / 0.15).tanh() * long_mag);
     }
 
-    // 5. Physical PD attitude control torque (integrated via inertia, never snapping orientation)
-    if let Some(q_tgt) = target_quat(cfg, &st, &cmd, on_ground) {
+    // 5. Physical PD attitude control torque (integrated via inertia, never snapping orientation).
+    // The D term damps the rate relative to the aim's own turn, the same aim AIM_RATE_DT later along
+    // the current motion, so an aim that keeps turning (orbit, curved path) is tracked without lag.
+    if let Some(q_tgt) = attitude_target(cfg, &cmd, st.pos, st.vel, st.q, on_ground) {
+        let h = AIM_RATE_DT;
+        let ahead = attitude_target(
+            cfg,
+            &cmd,
+            st.pos + st.vel * h,
+            st.vel + f_world * (h / m),
+            st.q,
+            on_ground,
+        )
+        .unwrap_or(q_tgt);
+        let turn = ahead * q_tgt.inv();
+        let turn_sign = if turn.1 >= 0.0 { 2.0 } else { -2.0 };
+        let aim_rate = st.q.inv().rot(turn.0 * (turn_sign / h));
         let q_err = st.q.inv() * q_tgt;
         let sign = if q_err.1 >= 0.0 { 2.0 } else { -2.0 };
         let err_vec = q_err.0 * sign;
+        let w = st.omega - aim_rate;
         let raw_tau = V(
-            cfg.kp_att.0 * err_vec.0 - cfg.kd_att.0 * st.omega.0,
-            cfg.kp_att.1 * err_vec.1 - cfg.kd_att.1 * st.omega.1,
-            cfg.kp_att.2 * err_vec.2 - cfg.kd_att.2 * st.omega.2,
+            cfg.kp_att.0 * err_vec.0 - cfg.kd_att.0 * w.0,
+            cfg.kp_att.1 * err_vec.1 - cfg.kd_att.1 * w.1,
+            cfg.kp_att.2 * err_vec.2 - cfg.kd_att.2 * w.2,
         );
         tau_body = tau_body
             + V(
@@ -1489,6 +1526,151 @@ mod tests {
             .q
             .rot(V(0.0, 0.0, -1.0));
         assert!(nose.dot(V(1.0, 0.0, 0.0)) > 0.99, "nose {nose:?}");
+        Ok(())
+    }
+
+    fn angle_deg(a: V, b: V) -> f64 {
+        (a.dot(b) / (a.len() * b.len()))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees()
+    }
+
+    #[test]
+    fn velocity_modes_settle_at_their_angle_to_a_straight_velocity() -> R<()> {
+        // Coasting along +X with the nose starting 90 deg off; every mode has settled by t = 4 s.
+        for (mode, extra, speed, want) in [
+            ("prograde", "", 10.0, 0.0),
+            ("retrograde", "", 10.0, 180.0),
+            // slow but moving still aims (under 0.25 m/s it used to get no torque at all)
+            ("retrograde", "", 0.2, 180.0),
+            ("velocity_alpha", r#", "alpha_deg": 20"#, 10.0, 20.0),
+            ("retrograde", r#", "forward_axis": "+y""#, 10.0, 180.0),
+        ] {
+            let json = format!(
+                r#"{{"duration_s": 4, "mass": 100, "vel": [{speed}, 0, 0], "attitude_mode": "{mode}"{extra}}}"#
+            );
+            let spec = parse(json.as_bytes())?;
+            let fwd = forward_axis(spec["forward_axis"].s().unwrap_or("-z"))?;
+            let nose = solve(&spec, 24.0, 4.0)?.sample(4.0).q.rot(fwd);
+            let got = angle_deg(nose, V(1.0, 0.0, 0.0));
+            assert!((got - want).abs() < 0.5, "{json}: {got} deg");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hold_stops_the_spin_and_a_body_at_rest_keeps_its_attitude() -> R<()> {
+        // kd_att damps 30 deg/s about Y with rate 6.5/s: still by t = 3.5 s.
+        let spin = parse(
+            br#"{"duration_s": 4, "mass": 100, "omega_deg_s": [0, 30, 0], "attitude_mode": "hold"}"#,
+        )?;
+        let traj = solve(&spin, 24.0, 4.0)?;
+        let nose = |t: f64| traj.sample(t).q.rot(V(0.0, 0.0, -1.0));
+        assert!(angle_deg(nose(3.5), nose(4.0)) < 0.01);
+        // At rest the velocity has no direction: retrograde holds the rot_deg attitude.
+        let rest = parse(
+            br#"{"duration_s": 2, "mass": 100, "rot_deg": [0, 30, 0], "attitude_mode": "retrograde"}"#,
+        )?;
+        let q0 = Q::from_euler_zyx_deg(V(0.0, 30.0, 0.0));
+        assert!(solve(&rest, 24.0, 2.0)?.sample(2.0).q.dot(q0).abs() > 1.0 - 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn orbit_modes_track_the_turning_aim_without_lag() -> R<()> {
+        // 47 m circular orbit, period 12.5 s: every aim turns at 29 deg/s, which a plain PD trails by
+        // kd/kp * rate (about 14 deg). Once the start transient has decayed the nose holds within 1 deg.
+        for mode in ["prograde", "retrograde", "radial", "normal"] {
+            let json = format!(
+                r#"{{"kind": "orbital", "duration_s": 12.5, "orbit_radius": 47, "orbit_period_s": 12.5, "attitude_mode": "{mode}"}}"#
+            );
+            let traj = solve(&parse(json.as_bytes())?, 24.0, 12.5)?;
+            for i in 0..=16 {
+                let t = 4.0 + 0.5 * i as f64;
+                let r = traj.sample(t).t;
+                let v = traj.sample(t + DT).t - traj.sample(t - DT).t;
+                let want = match mode {
+                    "prograde" => v,
+                    "retrograde" => -v,
+                    "radial" => r,
+                    _ => r.cross(v),
+                };
+                let got = angle_deg(traj.sample(t).q.rot(V(0.0, 0.0, -1.0)), want);
+                assert!(got < 1.0, "{mode} at t={t}: {got} deg off");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preset_kinds_start_at_their_first_aim() -> R<()> {
+        for (json, want) in [
+            (r#"{"kind": "reentry", "duration_s": 9.5}"#, 32.0),
+            (r#"{"kind": "reentry", "duration_s": 9.5, "retrograde": true}"#, 148.0),
+            (r#"{"kind": "orbital", "duration_s": 12.5, "attitude_mode": "retrograde"}"#, 180.0),
+            (r#"{"kind": "glideslope_landing", "duration_s": 10.5}"#, 4.5),
+        ] {
+            let cfg = build_config(&parse(json.as_bytes())?, 10.0)?;
+            let got = angle_deg(cfg.initial.q.rot(cfg.axes.fwd), cfg.initial.vel);
+            assert!((got - want).abs() < 1e-4, "{json}: {got} deg");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retrograde_reentry_never_turns_round() -> R<()> {
+        // Heat shield first: the nose stays alpha_deg (32 -> 17.6) above the reversed velocity.
+        let spec = parse(br#"{"kind": "reentry", "duration_s": 9.5, "retrograde": true}"#)?;
+        let traj = solve(&spec, 24.0, 9.5)?;
+        for w in traj.samples.windows(2) {
+            let nose = w[0].1.q.rot(V(0.0, 0.0, -1.0));
+            let angle = angle_deg(nose, w[1].1.t - w[0].1.t);
+            assert!(angle > 120.0, "t={}: {angle} deg", w[0].0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn horizon_yaw_is_a_held_heading_from_the_authored_nose() -> R<()> {
+        // yaw_deg turns forward_axis about +Y like rot_deg's Y (yaw 0 keeps the authored heading,
+        // QA #AQ saw a +x nose swing about 90 deg onto -Z). It is a target: thrust and gravity move
+        // the body while the nose holds it, settled well inside 0.5 deg from t = 3 s.
+        for (axis, fwd) in [
+            ("-z", V(0.0, 0.0, -1.0)),
+            ("+x", V(1.0, 0.0, 0.0)),
+            ("+z", V(0.0, 0.0, 1.0)),
+        ] {
+            let json = format!(
+                r#"{{"duration_s": 8, "mass": 100, "forward_axis": "{axis}", "gravity": [0, -9.81, 0],
+                "attitude_mode": "horizon", "yaw_deg": 30, "commands": [{{"t": 0, "throttle": 0.3}}]}}"#
+            );
+            let traj = solve(&parse(json.as_bytes())?, 24.0, 8.0)?;
+            let want = Q::from_euler_zyx_deg(V(0.0, 30.0, 0.0)).rot(fwd);
+            for i in 0..=10 {
+                let t = 3.0 + 0.5 * i as f64;
+                let got = angle_deg(traj.sample(t).q.rot(fwd), want);
+                assert!(got < 0.5, "forward_axis {axis} at t={t}: {got} deg off yaw 30");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_dir_turns_between_opposite_keys() -> R<()> {
+        let spec = parse(
+            br#"{"duration_s": 4, "commands": [
+                {"t": 0, "attitude_mode": "target_dir", "target_dir": [1, 0, 0]},
+                {"t": 2, "target_dir": [-1, 0, 0]}]}"#,
+        )?;
+        let cfg = build_config(&spec, 4.0)?;
+        for t in [0.5, 1.0, 1.5] {
+            let d = eval_command(&cfg.commands, t).target_dir;
+            assert!((d.len() - 1.0).abs() < 1e-9, "t={t}: {d:?}");
+        }
+        // halfway through the ease it points 90 deg from both keys
+        let mid = eval_command(&cfg.commands, 1.0).target_dir;
+        assert!(mid.0.abs() < 1e-9, "{mid:?}");
         Ok(())
     }
 
