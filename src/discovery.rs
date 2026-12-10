@@ -1040,8 +1040,9 @@ fn expand(node: &J, defs: &J, prefix: Option<&str>) -> J {
     };
     let mut out = BTreeMap::new();
     for k in ["description", "required", "enum"] {
-        let v = if n[k] != J::Null { &n[k] } else { &item[k] };
-        if *v != J::Null {
+        // A `$ref` field's own description (e.g. a shot_vector's frame) wins over the def's.
+        let v = [node, n, item].into_iter().map(|s| &s[k]).find(|v| **v != J::Null);
+        if let Some(v) = v {
             out.insert(k.to_owned(), v.clone());
         }
     }

@@ -77,6 +77,15 @@ impl Q {
     pub fn a(self) -> [f64; 4] {
         [self.0.0, self.0.1, self.0.2, self.1]
     }
+    /// The one `rot_deg` convention: `[x, y, z]` degrees, R = Rz·Ry·Rx. Rotate about X first, then
+    /// Y, then Z, all about the fixed parent axes (same as intrinsic Z, then Y', then X'').
+    pub fn from_euler_zyx_deg(r: V) -> Q {
+        let axis = |v: V, deg: f64| {
+            let (s, c) = (deg.to_radians() * 0.5).sin_cos();
+            Q(v * s, c)
+        };
+        axis(V(0., 0., 1.), r.2) * axis(V::Y, r.1) * axis(V(1., 0., 0.), r.0)
+    }
     pub fn dot(self, b: Q) -> f64 {
         self.0.dot(b.0) + self.1 * b.1
     }
@@ -212,4 +221,27 @@ pub(crate) type Projection = [[f64; 4]; 3];
 pub(crate) fn projected(p: &Projection, v: V) -> Option<(f64, f64, f64)> {
     let [x, y, w] = p.map(|r| V(r[0], r[1], r[2]).dot(v) + r[3]);
     (w > 1e-10).then(|| (x / w, y / w, w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn close(a: V, b: V) -> bool {
+        (a - b).len() < 1e-12
+    }
+    #[test]
+    fn rot_deg_applies_x_then_y_then_z_about_fixed_axes() {
+        let rot = |r: [f64; 3], v: V| Q::from_euler_zyx_deg(r.into()).rot(v);
+        // Right-handed single axes.
+        assert!(close(rot([90., 0., 0.], V::Y), V(0., 0., 1.)));
+        assert!(close(rot([0., 90., 0.], V(0., 0., 1.)), V(1., 0., 0.)));
+        assert!(close(rot([0., 0., 90.], V(1., 0., 0.)), V::Y));
+        // X first: +Y -> +Z, then Z about the fixed axis leaves +Z alone (YXZ would give -X).
+        assert!(close(rot([90., 0., 90.], V::Y), V(0., 0., 1.)));
+        // Rz(40)·Ry(30)·Rx(20) on +X: Rx keeps +X, Ry(30) -> (c30, 0, -s30), then Rz(40).
+        let (s30, c30) = 30f64.to_radians().sin_cos();
+        let (s40, c40) = 40f64.to_radians().sin_cos();
+        let want = V(c40 * c30, s40 * c30, -s30);
+        assert!(close(rot([20., 30., 40.], V(1., 0., 0.)), want));
+    }
 }

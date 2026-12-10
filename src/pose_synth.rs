@@ -468,8 +468,7 @@ pub fn synthesize(
             pose[root_id].t = pose[root_id].t + local_off;
         }
         if entry["root_rot_deg"] != J::Null {
-            let r = vec3(&entry["root_rot_deg"])?;
-            let q = axis(V(0.0, 0.0, 1.0), r.2) * axis(V::Y, r.1) * axis(V(1.0, 0.0, 0.0), r.0);
+            let q = Q::from_euler_zyx_deg(vec3(&entry["root_rot_deg"])?);
             pose[root_id].q = (pose[root_id].q * q).unit();
         }
         if entry["torso_tilt_deg"] != J::Null {
@@ -496,8 +495,7 @@ pub fn synthesize(
         if entry["bone_rot_deg"] != J::Null {
             for (bname, bval) in entry["bone_rot_deg"].obj()? {
                 let bi = m.id(bname)?;
-                let r = vec3(bval)?;
-                let q = axis(V(0.0, 0.0, 1.0), r.2) * axis(V::Y, r.1) * axis(V(1.0, 0.0, 0.0), r.0);
+                let q = Q::from_euler_zyx_deg(vec3(bval)?);
                 pose[bi].q = (pose[bi].q * q).unit();
             }
         }

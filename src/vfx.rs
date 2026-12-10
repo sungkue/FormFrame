@@ -251,6 +251,8 @@ pub struct Request {
     pub bone: Option<usize>,
     pub offset: V,
     pub pos: V,
+    /// Resolved attach frame (actor placement, times the bone's world matrix when set).
+    pub frame: M,
 }
 #[derive(Clone, Copy)]
 struct Paint {
@@ -362,11 +364,19 @@ struct Bolt {
     sway_amp: f64,
     sway_hz: f64,
 }
+/// Frame of an attached emitter's `dir` (and so of its initial velocities).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirSpace {
+    /// Rotates with the attach bone or actor, like an attached spot light's `dir`.
+    Attach,
+    World,
+}
 struct Emitter {
     kind: Kind,
     paint: Paint,
     size: [f64; 2],
     normal: Option<V>,
+    dir_space: DirSpace,
     life: f64,
     soft_depth: f64,
     subs: Vec<SubEmitter>,
@@ -1031,6 +1041,7 @@ impl Effects {
                     t,
                     offset: a.offset,
                     pos: V::default(),
+                    frame: Tr::default().mat(),
                 });
                 Ok(points.len() - 1)
             };
@@ -1327,6 +1338,15 @@ impl Effects {
             } else {
                 None
             };
+            let dir_space = match (&e["dir_space"], has_attach) {
+                (J::Null, _) => DirSpace::Attach,
+                (_, false) => return fail("particle dir_space needs attach"),
+                (s, true) => match s.s()? {
+                    "attach" => DirSpace::Attach,
+                    "world" => DirSpace::World,
+                    other => return fail(&format!("unknown particle dir_space '{other}'")),
+                },
+            };
             let colors = if e["color"] != J::Null {
                 let v = e["color"].items()?;
                 [vector(&v[0], V::Y)?, vector(&v[1], V::Y)?]
@@ -1427,6 +1447,7 @@ impl Effects {
                 kind,
                 size,
                 normal,
+                dir_space,
                 soft_depth,
                 paint,
                 subs: Vec::new(),
@@ -1882,9 +1903,16 @@ impl Effects {
             }
             None => (Vec::new(), None),
         };
+        let v = match (b.origin, self.emitters[b.emitter].dir_space) {
+            // Speed stays as given; only the direction follows the attach frame.
+            (Some(i), DirSpace::Attach) => {
+                self.points[i].frame.dir(b.velocity).unit() * b.velocity.len()
+            }
+            _ => b.velocity,
+        };
         let mut m = Motion {
             p: b.origin.map_or(b.pos, |i| self.points[i].pos),
-            v: b.velocity,
+            v,
             rot: b.rot,
             rot_vel: b.rot_vel,
             splatted: false,
@@ -2551,6 +2579,7 @@ mod tests {
                     bone: None,
                     offset: V::default(),
                     pos: direction * radius,
+                    frame: Tr::default().mat(),
                 });
             }
         }
@@ -2608,6 +2637,7 @@ mod tests {
                 bone: None,
                 offset: V::default(),
                 pos: V(x, 0., radius),
+                frame: Tr::default().mat(),
             })
         };
         let points: Vec<Request> = [(0., 0.), (1., 1.), (2., 1.), (3., 2.), (4., 3.)]
@@ -2742,6 +2772,7 @@ mod tests {
             bone: None,
             actor: 0,
             t: x,
+            frame: Tr::default().mat(),
         });
         let [a, b, c, d] = ribbon(&points, 2);
         assert_eq!((b - a).cross(c - a).2, 1.);
@@ -2932,6 +2963,52 @@ mod tests {
             .collect();
         assert!(!expected.is_empty());
         assert_eq!(actual, expected);
+        Ok(())
+    }
+    #[test]
+    fn attached_dir_turns_with_the_attach_frame_unless_world() -> R<()> {
+        let clock = Clock::new(&J::Null)?;
+        let run = |extra: &str| -> R<Vec<V>> {
+            let json = format!(
+                r#"{{"vfx_particles":[{{"kind":"sparks","attach":{{"actor":0}},"dir":[0,1,0],"spread_deg":0,"speed":2,"gravity":0,"drag":0,"count":4,"life_s":0.5{extra}}}]}}"#
+            );
+            let mut budget = 64 << 20;
+            let mut fx = Effects::new(
+                &parse(json.as_bytes())?,
+                0,
+                30,
+                30.,
+                &clock,
+                &mut budget,
+                |_, _| Ok(None),
+                |_, _, offset, _| offset,
+                |_| vec![],
+            )?;
+            // The frame bake_physics resolves for an actor turned 90 degrees about X.
+            let turned = Tr {
+                q: Q::from_euler_zyx_deg(V(90., 0., 0.)),
+                ..Tr::default()
+            }
+            .mat();
+            for p in &mut fx.points {
+                p.frame = turned;
+            }
+            fx.simulate(0, 30, 30., &clock)?;
+            Ok(emitter_particles(&fx, 0)
+                .into_iter()
+                .map(|p| V::from(p.2))
+                .collect())
+        };
+        let close = |vs: &[V], want: V| {
+            !vs.is_empty() && vs.iter().all(|v| (v.unit() - want).len() < 1e-9 && v.len() > 1.)
+        };
+        // Local +Y under Rx(90) is world +Z.
+        assert!(close(&run("")?, V(0., 0., 1.)));
+        assert!(close(&run(r#","dir_space":"attach""#)?, V(0., 0., 1.)));
+        assert!(close(&run(r#","dir_space":"world""#)?, V::Y));
+        let unattached = r#"{"vfx_particles":[{"kind":"sparks","pos":[0,0,0],"dir_space":"world"}]}"#;
+        let err = simulated(unattached).err().map(|e| e.to_string());
+        assert!(err.is_some_and(|e| e.contains("dir_space needs attach")));
         Ok(())
     }
     /// Every particle of one emitter as (frame, position, velocity, seed), in draw order.

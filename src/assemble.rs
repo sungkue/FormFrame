@@ -10,15 +10,10 @@ pub fn transform(a: &J) -> R<Tr> {
         }
         .into())
     };
-    let r = vec("rot_deg", [0.; 3])?;
-    let axis = |v: V, d: f64| {
-        let (s, c) = (d.to_radians() * 0.5).sin_cos();
-        Q(v * s, c)
-    };
     Ok(Tr {
         t: vec("offset", [0.; 3])?,
         s: vec("scale", [1.; 3])?,
-        q: axis(V(0., 0., 1.), r.2) * axis(V::Y, r.1) * axis(V(1., 0., 0.), r.0),
+        q: Q::from_euler_zyx_deg(vec("rot_deg", [0.; 3])?),
     })
 }
 fn shift(v: &mut J, by: usize) -> R<()> {
