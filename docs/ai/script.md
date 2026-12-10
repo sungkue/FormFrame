@@ -6,6 +6,7 @@ A request can be written as JSON or as a job script. Both are first-class inputs
 - A job file or stdin (`-`) whose first non-whitespace byte, after an optional UTF-8 BOM, is `{` is JSON. Anything else is a script. The `.ff` extension is the convention, but the first byte decides. CRLF is accepted.
 - `formframe tool script JOB` prints the request a job gives as compact JSON. It reads either form. Byte sizes go to stderr. `formframe tool script JOB --script` prints the request as script text.
 - `formframe tool template <name> --script` prints any template as a script.
+- Printed script text is compact: lines wrap at about 100 columns without indentation. A dict, list or 12+ byte string that occurs 3 or more times is printed once as a variable `_N` when that saves bytes.
 - Measured: a flat request is about the same size in both forms. A request with derived or repeated values (per-frame keys, copied actors, shared times) is several times smaller as a script.
 
 ## Result
@@ -20,11 +21,11 @@ The request is the value of the last expression statement run outside a function
 
 ## Supported constructs
 - `#` comments.
-- Assignment, `a, b = …`, and `+= -= *= /=`.
+- Assignment, `a, b = …` (also `a, b = b, a`), `return a, b`, and `+= -= *= /=`.
 - `+ - * / // % **`, `== != < <= > >=` (no chains), `and or` (which return an operand, as in Python), `not`, and `x if c else y`.
 - Indexing `a[i]`, `a[-1]`, `d["k"]`, `s[i]`.
 - `for` (unpacking allowed), `if/elif/else`, list comprehensions `[e for v in xs if c]`.
-- `def` with defaults and keyword arguments, and `return`.
+- `def` at the top level, with defaults (evaluated once, at `def`) and keyword arguments, and `return`. A function sees its own names and the globals.
 - `+` joins strings and lists.
 
 ## Builtins
@@ -37,10 +38,14 @@ There is no file access, import, environment, clock or randomness: the same text
 
 ## Errors and limits
 - A script error is one line, `script line N: <what>`, and nothing runs.
-- An unsupported construct is named: `import`, `class`, `while`, `lambda`, `try`, `break`, `is` and the other keywords not listed above; slicing; `in`; method calls such as `xs.append(v)` (write `xs += [v]`); item assignment `d["k"] = v`; `*args`; dict comprehensions.
+- An unsupported construct is named: `import`, `class`, `while`, `lambda`, `try`, `break`, `is` and the other keywords not listed above; slicing; `in`; method calls such as `xs.append(v)` (write `xs += [v]`); item assignment `d["k"] = v`; a `def` inside a `def`; `+=` on a global inside a `def`, or on a list parameter; `*args`; dict comprehensions.
 - A math domain error or a non-finite number is an error. No value is ever clamped or rounded.
-- Limits: 20,000,000 evaluation steps (list joins and `range` count their items), 200 nested calls, 100 levels of brackets or request nesting, and the 4 MiB request cap on the evaluated request.
+- Limits: 20,000,000 evaluation steps (reading a variable, joining lists or strings and `range` count the size they copy or make), 200 nested calls, 101 levels of brackets or request nesting (as the JSON reader), and the 4 MiB request cap on the evaluated request.
 - A request error such as `shot.actors[0]: unknown field 'x'` ends in `(script line N)`, the line that built the closest enclosing object or array.
+
+## Differences from Python
+- One number type, a 64-bit float, which is the JSON number. Whole numbers print without `.0` (`str(10/2)` and `f"{10/2}"` give `"5"`). Numbers never print in exponent form (`str(1e21)` gives 22 digits). Integers beyond 2**53 lose precision. `-0` becomes `0` in the request and in `str()`.
+- Values are copied, never shared: after `b = a`, changing `b` with `+=` leaves `a` as it was.
 
 ## Examples
 ```python

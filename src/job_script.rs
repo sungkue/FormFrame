@@ -161,25 +161,51 @@ fn word(s: &str) -> Tok {
     }
 }
 
-/// Reads the escape after a backslash; an unknown escape keeps its backslash, as Python does.
+/// Reads the escape after a backslash as Python does: an unknown escape keeps its backslash, and a
+/// backslash before a line break joins the lines.
 fn escape(chars: &[char], i: &mut usize, out: &mut String) -> Result<(), String> {
     let c = *chars.get(*i).ok_or("unfinished string escape")?;
     *i += 1;
+    let code = |i: &mut usize, n: usize, what: &str| -> Result<char, String> {
+        let hex: String = chars
+            .get(*i..*i + n)
+            .ok_or(format!("bad {what} escape"))?
+            .iter()
+            .collect();
+        *i += n;
+        u32::from_str_radix(&hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or(format!("bad {what} escape"))
+    };
     match c {
         'n' => out.push('\n'),
         't' => out.push('\t'),
         'r' => out.push('\r'),
+        'b' => out.push('\u{8}'),
+        'f' => out.push('\u{c}'),
+        'v' => out.push('\u{b}'),
+        'a' => out.push('\u{7}'),
         '\\' | '\'' | '"' => out.push(c),
-        'u' => {
-            let hex: String = chars
-                .get(*i..*i + 4)
-                .ok_or("bad \\u escape")?
-                .iter()
-                .collect();
-            *i += 4;
-            let n = u32::from_str_radix(&hex, 16).map_err(|_| "bad \\u escape")?;
-            out.push(char::from_u32(n).ok_or("bad \\u escape")?);
+        'x' => out.push(code(i, 2, "\\x")?),
+        'u' => out.push(code(i, 4, "\\u")?),
+        'U' => out.push(code(i, 8, "\\U")?),
+        'N' => return Err("the \\N{...} escape is not supported".into()),
+        '0'..='7' => {
+            let mut n = c.to_digit(8).unwrap_or(0);
+            for _ in 0..2 {
+                match chars.get(*i).and_then(|d| d.to_digit(8)) {
+                    Some(d) => {
+                        n = n * 8 + d;
+                        *i += 1;
+                    }
+                    None => break,
+                }
+            }
+            out.push(char::from_u32(n).ok_or("bad octal escape")?);
         }
+        '\n' => {}
+        '\r' if chars.get(*i) == Some(&'\n') => *i += 1,
         c => {
             out.push('\\');
             out.push(c);
@@ -230,6 +256,9 @@ fn fstring(body: &str) -> Result<Vec<FPart>, String> {
                             .ok_or(format!(
                                 "f-string format ':{spec}' is not supported (only ':.Nf')"
                             ))?;
+                        if digits > 100 {
+                            return Err(format!("f-string precision {digits} is over 100"));
+                        }
                         Some(digits)
                     }
                 };
@@ -251,6 +280,13 @@ fn fstring(body: &str) -> Result<Vec<FPart>, String> {
     Ok(parts)
 }
 
+/// 1 when the escape at `i` is a line break (`\\` then LF or CRLF), for the line count.
+fn breaks_after(chars: &[char], i: usize) -> usize {
+    match chars.get(i..) {
+        Some(['\n', ..] | ['\r', '\n', ..]) => 1,
+        _ => 0,
+    }
+}
 fn lex(source: &str, first_line: usize) -> Res<Vec<(Tok, usize)>> {
     let chars: Vec<char> = source.chars().collect();
     let mut out: Vec<(Tok, usize)> = Vec::new();
@@ -339,12 +375,14 @@ fn lex(source: &str, first_line: usize) -> Res<Vec<(Tok, usize)>> {
                     Some(q) if *q == quote => break,
                     Some('\\') if !is_f => {
                         i += 1;
+                        line += breaks_after(&chars, i);
                         escape(&chars, &mut i, &mut s).or_else(|e| fail_at(line, e))?;
                     }
                     Some('\\') => {
-                        raw.push('\\');
-                        raw.extend(chars.get(i + 1));
-                        i += 2;
+                        let n = 2 + (chars.get(i + 1..i + 3) == Some(&['\r', '\n'])) as usize;
+                        line += breaks_after(&chars, i + 1);
+                        raw.extend(chars.get(i..i + n).unwrap_or(&chars[i..]));
+                        i += n;
                     }
                     Some(ch) => {
                         s.push(*ch);
@@ -396,8 +434,11 @@ fn lex(source: &str, first_line: usize) -> Res<Vec<(Tok, usize)>> {
             match sym {
                 Sym::LParen | Sym::LBrack | Sym::LBrace => {
                     open.push(line);
-                    if open.len() > MAX_NEST {
-                        return fail_at(line, format!("brackets nested deeper than {MAX_NEST}"));
+                    if open.len() > MAX_NEST + 1 {
+                        return fail_at(
+                            line,
+                            format!("brackets nested deeper than {}", MAX_NEST + 1),
+                        );
                     }
                 }
                 Sym::RParen | Sym::RBrack | Sym::RBrace => {
@@ -636,6 +677,14 @@ impl AstParser {
     fn stmt(&mut self) -> Res<Stmt> {
         let line = self.line();
         let kind = if self.kw(Kw::Def) {
+            if self.in_def > 0 {
+                return fail_at(
+                    line,
+                    format!(
+                        "a def inside a def is not supported: define it at the top level; see {DOC}"
+                    ),
+                );
+            }
             let name = self.name()?;
             self.expect(Sym::LParen)?;
             let mut params = Vec::new();
@@ -702,7 +751,7 @@ impl AstParser {
             if matches!(self.peek(), Tok::Newline | Tok::Dedent | Tok::End) {
                 S::Return(None)
             } else {
-                S::Return(Some(self.expr()?))
+                S::Return(Some(self.exprs()?))
             }
         } else if self.kw(Kw::Pass) {
             S::Pass
@@ -716,14 +765,14 @@ impl AstParser {
             };
             if *s == Sym::Assign {
                 self.pos += 2;
-                S::Assign(vec![first], self.expr()?)
+                S::Assign(vec![first], self.exprs()?)
             } else if let Some(op) = aug {
                 self.pos += 2;
                 S::AugAssign(first, op, self.expr()?)
             } else if *s == Sym::Comma {
                 let save = self.pos;
                 match self.targets() {
-                    Ok(names) if self.sym(Sym::Assign) => S::Assign(names, self.expr()?),
+                    Ok(names) if self.sym(Sym::Assign) => S::Assign(names, self.exprs()?),
                     _ => {
                         self.pos = save;
                         S::Expr(self.expr()?)
@@ -769,6 +818,23 @@ impl AstParser {
             }
         }
         Ok((args, kwargs))
+    }
+    /// `a` or the tuple `a, b, ...` (a list), as the right side of `=` and `return`.
+    fn exprs(&mut self) -> Res<Expr> {
+        let first = self.expr()?;
+        if self.peek() != &Tok::Sym(Sym::Comma) {
+            return Ok(first);
+        }
+        let line = first.line;
+        let mut items = vec![first];
+        while self.sym(Sym::Comma) && !matches!(self.peek(), Tok::Newline | Tok::Dedent | Tok::End)
+        {
+            items.push(self.expr()?);
+        }
+        Ok(Expr {
+            line,
+            kind: X::List(items),
+        })
     }
     fn expr(&mut self) -> Res<Expr> {
         let e = self.prec(1)?;
@@ -983,7 +1049,8 @@ fn describe(t: &Tok) -> String {
     }
 }
 
-/// A value; lists and dicts remember the line that built them, for the source map.
+/// A value; lists and dicts remember the line that built them, and each dict entry the line of its
+/// value, for the source map.
 #[derive(Clone)]
 enum Value {
     None,
@@ -991,7 +1058,7 @@ enum Value {
     Num(f64),
     Str(String),
     List(Vec<Value>, usize),
-    Dict(BTreeMap<String, Value>, usize),
+    Dict(BTreeMap<String, (Value, usize)>, usize),
 }
 impl Value {
     fn kind(&self) -> &'static str {
@@ -1031,6 +1098,9 @@ impl Value {
         match (self, other) {
             (Value::None, Value::None) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Bool(b), Value::Num(n)) | (Value::Num(n), Value::Bool(b)) => {
+                *n == *b as u8 as f64
+            }
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::List(a, _), Value::List(b, _)) => {
@@ -1040,7 +1110,7 @@ impl Value {
                 a.len() == b.len()
                     && a.iter()
                         .zip(b)
-                        .all(|((ka, va), (kb, vb))| ka == kb && va.same(vb))
+                        .all(|((ka, va), (kb, vb))| ka == kb && va.0.same(&vb.0))
             }
             _ => false,
         }
@@ -1050,9 +1120,23 @@ impl Value {
         match self {
             Value::None => Ok("None".into()),
             Value::Bool(b) => Ok(if *b { "True" } else { "False" }.into()),
-            Value::Num(n) => Ok(J::Num(*n).dump()),
+            Value::Num(n) => Ok(J::Num(*n + 0.).dump()),
             Value::Str(s) => Ok(s.clone()),
             v => Err(format!("cannot turn {} into text", v.kind())),
+        }
+    }
+}
+/// What copying a value costs on the step budget: its nodes plus its string bytes / 8.
+fn weight(v: &Value) -> u64 {
+    match v {
+        Value::None | Value::Bool(_) | Value::Num(_) => 1,
+        Value::Str(s) => 1 + s.len() as u64 / 8,
+        Value::List(a, _) => 1 + a.iter().map(weight).sum::<u64>(),
+        Value::Dict(d, _) => {
+            1 + d
+                .iter()
+                .map(|(k, v)| k.len() as u64 / 8 + weight(&v.0))
+                .sum::<u64>()
         }
     }
 }
@@ -1138,7 +1222,8 @@ fn list(v: &Value) -> Result<&[Value], String> {
     }
 }
 
-fn builtin(b: Builtin, a: &[Value], line: usize) -> Result<Value, String> {
+/// `budget`: steps left, so `range` is refused before it allocates.
+fn builtin(b: Builtin, a: &[Value], line: usize, budget: u64) -> Result<Value, String> {
     let n = |i: usize| a[i].num();
     let domain = |ok: bool, x: f64| {
         if ok {
@@ -1173,8 +1258,19 @@ fn builtin(b: Builtin, a: &[Value], line: usize) -> Result<Value, String> {
         Builtin::Floor => n(0)?.floor(),
         Builtin::Ceil => n(0)?.ceil(),
         Builtin::Round => {
-            let scale = 10f64.powi(a.get(1).map(Value::whole).transpose()?.unwrap_or(0) as i32);
-            (n(0)? * scale).round_ties_even() / scale
+            let digits = a.get(1).map(Value::whole).transpose()?.unwrap_or(0);
+            if !(-308..=308).contains(&digits) {
+                return Err(format!("{digits} digits is outside -308..308"));
+            }
+            // the decimal expansion rounds the exact value half to even, as Python does
+            if digits >= 0 {
+                format!("{:.*}", digits as usize, n(0)?)
+                    .parse::<f64>()
+                    .map_err(|e| e.to_string())?
+            } else {
+                let scale = 10f64.powi(-digits as i32);
+                (n(0)? / scale).round_ties_even() * scale
+            }
         }
         Builtin::Pow => n(0)?.powf(n(1)?),
         Builtin::Exp => n(0)?.exp(),
@@ -1199,7 +1295,7 @@ fn builtin(b: Builtin, a: &[Value], line: usize) -> Result<Value, String> {
                 return Err("range() step must not be 0".into());
             }
             let count = ((stop - start + step - step.signum()) / step).max(0) as u64;
-            if count > MAX_STEPS {
+            if count > budget {
                 return Err(format!(
                     "range() of {count} items exceeds the {MAX_STEPS} step cap"
                 ));
@@ -1243,6 +1339,12 @@ fn builtin(b: Builtin, a: &[Value], line: usize) -> Result<Value, String> {
         Builtin::Str => return a[0].text().map(Value::Str),
         Builtin::Int | Builtin::Float => {
             let x = match &a[0] {
+                // int() reads whole-number text only, as Python does
+                Value::Str(s) if matches!(b, Builtin::Int) => s
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("cannot read a whole number from {s:?}"))?
+                    as f64,
                 Value::Str(s) => s
                     .trim()
                     .parse::<f64>()
@@ -1260,6 +1362,21 @@ fn builtin(b: Builtin, a: &[Value], line: usize) -> Result<Value, String> {
 }
 
 /// The op a constructor name stands for: the op itself, or its hyphens written as underscores.
+/// Python's float `%`: the result takes the divisor's sign.
+fn py_mod(a: f64, b: f64) -> f64 {
+    let r = a % b;
+    if r != 0. && (r < 0.) != (b < 0.) {
+        r + b
+    } else {
+        r
+    }
+}
+/// Python's float `//`, consistent with `py_mod` (so `1 // 0.1` is 9).
+fn floor_div(a: f64, b: f64) -> f64 {
+    let div = (a - py_mod(a, b)) / b;
+    let f = div.floor();
+    if div - f > 0.5 { f + 1. } else { f }
+}
 fn op_named(name: &str) -> Option<String> {
     let ext: Vec<String> = crate::ext::current()
         .map(|r| r.ops().iter().map(|h| h.spec().op.to_owned()).collect())
@@ -1272,16 +1389,25 @@ fn op_named(name: &str) -> Option<String> {
 }
 
 type Scope = BTreeMap<String, Value>;
+/// Keyword arguments or dict entries: each value with the line it was written on.
+type Entries = BTreeMap<String, (Value, usize)>;
 enum Flow {
     Next,
     Return(Value),
 }
 struct Env {
+    /// `scopes[0]` holds the globals; a call pushes its frame's scope, a comprehension one more
     scopes: Vec<Scope>,
-    funcs: BTreeMap<String, Rc<UserFn>>,
+    funcs: BTreeMap<String, Rc<Func>>,
+    /// the running calls: where each frame's scopes start, and its function
+    frames: Vec<(usize, Rc<Func>)>,
     steps: u64,
-    calls: usize,
     last: Option<(Value, usize)>,
+}
+/// A function and its default values, evaluated once at `def` as in Python.
+struct Func {
+    code: Rc<UserFn>,
+    defaults: Vec<Option<Value>>,
 }
 impl Env {
     fn tick(&mut self, n: u64, line: usize) -> Res<()> {
@@ -1296,8 +1422,17 @@ impl Env {
         }
         Ok(())
     }
-    fn get(&self, name: &str) -> Option<Value> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+    fn base(&self) -> usize {
+        self.frames.last().map_or(0, |f| f.0)
+    }
+    /// The current frame's names, then the globals (Python's lookup without closures).
+    fn get(&self, name: &str) -> Option<&Value> {
+        let base = self.base();
+        self.scopes[base..]
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name))
+            .or_else(|| self.scopes[0].get(name).filter(|_| base > 0))
     }
     fn bind(&mut self, names: &[String], v: Value, line: usize) -> Res<()> {
         let scope = self.scopes.last_mut().unwrap();
@@ -1329,6 +1464,27 @@ impl Env {
                 }
                 S::AugAssign(name, op, e) => {
                     let rhs = self.eval(e)?;
+                    let base = self.base();
+                    let local = self.scopes[base..].iter().any(|s| s.contains_key(name));
+                    if base > 0 && !local && self.scopes[0].contains_key(name) {
+                        return fail_at(
+                            line,
+                            format!(
+                                "`{name} +=` inside a def cannot change the global '{name}': return the new value instead"
+                            ),
+                        );
+                    }
+                    if let Some((_, f)) = self.frames.last()
+                        && f.code.params.iter().any(|(p, _)| p == name)
+                        && matches!(self.get(name), Some(Value::List(..) | Value::Dict(..)))
+                    {
+                        return fail_at(
+                            line,
+                            format!(
+                                "`{name} +=` on a parameter changes only this call's copy (values are never shared): return the new list instead"
+                            ),
+                        );
+                    }
                     // `xs += [v]` extends in place: rebuilding would cost the whole list per item
                     if let (BinOp::Add, Value::List(more, _)) = (op, &rhs)
                         && let Some(Value::List(items, _)) =
@@ -1338,15 +1494,24 @@ impl Env {
                         self.tick(more.len() as u64, line)?;
                         continue;
                     }
-                    let cur = self.get(name).ok_or_else(|| Fail {
+                    let cur = self.get(name).cloned().ok_or_else(|| Fail {
                         line,
                         what: format!("unknown name '{name}'"),
                     })?;
                     let v = self.binary(*op, cur, rhs, line)?;
                     self.bind(std::slice::from_ref(name), v, line)?;
                 }
-                S::Def(name, f) => {
-                    self.funcs.insert(name.clone(), f.clone());
+                S::Def(name, code) => {
+                    let mut defaults = Vec::with_capacity(code.params.len());
+                    for (_, d) in &code.params {
+                        defaults.push(match d {
+                            Some(d) => Some(self.eval(d)?),
+                            None => None,
+                        });
+                    }
+                    let code = code.clone();
+                    self.funcs
+                        .insert(name.clone(), Rc::new(Func { code, defaults }));
                 }
                 S::For(vars, e, inner) => {
                     let Value::List(items, _) = self.eval(e)? else {
@@ -1380,7 +1545,7 @@ impl Env {
                 }
                 S::Expr(e) => {
                     let v = self.eval(e)?;
-                    if self.calls == 0 {
+                    if self.frames.is_empty() {
                         self.last = Some((v, line));
                     }
                 }
@@ -1402,11 +1567,14 @@ impl Env {
         };
         let v = match (op, &l, &r) {
             (BinOp::Add, Value::Str(a), Value::Str(b)) => {
-                self.tick((a.len() + b.len()) as u64 / 64, line)?;
+                self.tick((a.len() + b.len()) as u64 / 8, line)?;
                 Value::Str(format!("{a}{b}"))
             }
-            (BinOp::Add, Value::List(a, _), Value::List(b, _)) => {
-                self.tick((a.len() + b.len()) as u64, line)?;
+            (BinOp::Add, Value::List(..), Value::List(..)) => {
+                self.tick(weight(&l) + weight(&r), line)?;
+                let (Value::List(a, _), Value::List(b, _)) = (&l, &r) else {
+                    unreachable!("matched above")
+                };
                 Value::List(a.iter().chain(b).cloned().collect(), line)
             }
             (BinOp::Eq, ..) => Value::Bool(l.same(&r)),
@@ -1433,8 +1601,8 @@ impl Env {
                     BinOp::Sub => finite(a - b).map_err(at)?,
                     BinOp::Mul => finite(a * b).map_err(at)?,
                     BinOp::Div => finite(a / nonzero(b)?).map_err(at)?,
-                    BinOp::FloorDiv => finite((a / nonzero(b)?).floor()).map_err(at)?,
-                    BinOp::Mod => finite(a - b * (a / nonzero(b)?).floor()).map_err(at)?,
+                    BinOp::FloorDiv => finite(floor_div(a, nonzero(b)?)).map_err(at)?,
+                    BinOp::Mod => finite(py_mod(a, nonzero(b)?)).map_err(at)?,
                     BinOp::Pow => finite(a.powf(b)).map_err(at)?,
                     BinOp::Lt => Value::Bool(a < b),
                     BinOp::Le => Value::Bool(a <= b),
@@ -1466,10 +1634,14 @@ impl Env {
                         }
                     }
                 }
+                self.tick(s.len() as u64 / 8, line)?;
                 Value::Str(s)
             }
-            X::Var(name) => match (self.get(name), name.as_str()) {
-                (Some(v), _) => v,
+            X::Var(name) => match (self.get(name).cloned(), name.as_str()) {
+                (Some(v), _) => {
+                    self.tick(weight(&v), line)?;
+                    v
+                }
                 (None, "pi") => Value::Num(std::f64::consts::PI),
                 (None, "tau") => Value::Num(std::f64::consts::TAU),
                 (None, _) => return fail_at(line, format!("unknown name '{name}'")),
@@ -1501,8 +1673,7 @@ impl Env {
                     let Value::Str(k) = self.eval(k)? else {
                         return fail_at(line, "dict keys must be strings");
                     };
-                    let v = self.eval(v)?;
-                    d.insert(k, v);
+                    d.insert(k, (self.eval(v)?, v.line));
                 }
                 Value::Dict(d, line)
             }
@@ -1540,13 +1711,13 @@ impl Env {
                 }
                 let mut k = BTreeMap::new();
                 for (key, x) in kwargs {
-                    k.insert(key.clone(), self.eval(x)?);
+                    k.insert(key.clone(), (self.eval(x)?, x.line));
                 }
                 self.call(name, a, k, line)?
             }
             X::Index(base, idx) => {
                 let (b, i) = (self.eval(base)?, self.eval(idx)?);
-                match b {
+                let v = match b {
                     Value::List(items, _) => {
                         let n = i.whole().map_err(at)?;
                         let at_n = if n < 0 { items.len() as i64 + n } else { n };
@@ -1574,9 +1745,12 @@ impl Env {
                         };
                         d.remove(&key)
                             .ok_or_else(|| at(format!("no key '{key}'")))?
+                            .0
                     }
                     v => return fail_at(line, format!("cannot index {}", v.kind())),
-                }
+                };
+                self.tick(weight(&v), line)?;
+                v
             }
         })
     }
@@ -1600,51 +1774,45 @@ impl Env {
         }
         Ok(out)
     }
-    fn call(&mut self, name: &str, a: Vec<Value>, k: Scope, line: usize) -> Res<Value> {
+    fn call(&mut self, name: &str, a: Vec<Value>, k: Entries, line: usize) -> Res<Value> {
         if let Some(f) = self.funcs.get(name).cloned() {
-            if a.len() > f.params.len() {
+            if self.frames.len() >= MAX_CALLS {
                 return fail_at(
                     line,
-                    format!(
-                        "{name}() takes {} arguments, got {}",
-                        f.params.len(),
-                        a.len()
-                    ),
+                    format!("calls nested deeper than {MAX_CALLS} (endless recursion?)"),
                 );
             }
-            if let Some(bad) = k
-                .keys()
-                .find(|key| !f.params.iter().any(|(p, _)| p == *key))
-            {
+            let params = &f.code.params;
+            if a.len() > params.len() {
+                return fail_at(
+                    line,
+                    format!("{name}() takes {} arguments, got {}", params.len(), a.len()),
+                );
+            }
+            if let Some(bad) = k.keys().find(|key| !params.iter().any(|(p, _)| p == *key)) {
                 return fail_at(line, format!("{name}() has no parameter '{bad}'"));
             }
             let mut local = Scope::new();
             let mut a = a.into_iter();
             let mut k = k;
-            for (p, default) in &f.params {
+            for ((p, _), default) in params.iter().zip(&f.defaults) {
                 let v = match (a.next(), k.remove(p), default) {
                     (Some(_), Some(_), _) => {
                         return fail_at(line, format!("{name}() got '{p}' twice"));
                     }
-                    (Some(v), None, _) | (None, Some(v), _) => v,
-                    (None, None, Some(d)) => self.eval(d)?,
+                    (Some(v), None, _) | (None, Some((v, _)), _) => v,
+                    (None, None, Some(d)) => d.clone(),
                     (None, None, None) => {
                         return fail_at(line, format!("{name}() is missing argument '{p}'"));
                     }
                 };
                 local.insert(p.clone(), v);
             }
-            if self.calls >= MAX_CALLS {
-                return fail_at(
-                    line,
-                    format!("calls nested deeper than {MAX_CALLS} (endless recursion?)"),
-                );
-            }
-            self.calls += 1;
+            self.frames.push((self.scopes.len(), f.clone()));
             self.scopes.push(local);
-            let flow = self.exec(&f.body);
+            let flow = self.exec(&f.code.body);
             self.scopes.pop();
-            self.calls -= 1;
+            self.frames.pop();
             return Ok(match flow? {
                 Flow::Return(v) => v,
                 Flow::Next => Value::None,
@@ -1665,7 +1833,7 @@ impl Env {
                     format!("{name}() takes {want} arguments, got {}", a.len()),
                 );
             }
-            let v = builtin(*b, &a, line).map_err(|e| Fail {
+            let v = builtin(*b, &a, line, MAX_STEPS - self.steps).map_err(|e| Fail {
                 line,
                 what: format!("{name}(): {e}"),
             })?;
@@ -1691,7 +1859,7 @@ impl Env {
             ),
             Some(Some(op)) => {
                 let mut k = k;
-                k.insert("op".into(), Value::Str(op));
+                k.insert("op".into(), (Value::Str(op), line));
                 Ok(Value::Dict(k, line))
             }
             None => Ok(Value::Dict(k, line)),
@@ -1759,7 +1927,8 @@ fn to_j(v: Value, path: &str, line: usize, depth: usize, map: &mut SourceMap) ->
     let (j, line) = match v {
         Value::None => (J::Null, line),
         Value::Bool(b) => (J::Bool(b), line),
-        Value::Num(n) => (J::Num(n), line),
+        // `-0` reaches the request as 0
+        Value::Num(n) => (J::Num(n + 0.), line),
         Value::Str(s) => (J::Str(s), line),
         Value::List(items, at) => {
             let mut out = Vec::with_capacity(items.len());
@@ -1770,8 +1939,8 @@ fn to_j(v: Value, path: &str, line: usize, depth: usize, map: &mut SourceMap) ->
         }
         Value::Dict(d, at) => {
             let mut out = BTreeMap::new();
-            for (k, x) in d {
-                let j = to_j(x, &child(&k), at, depth + 1, map)?;
+            for (k, (x, x_line)) in d {
+                let j = to_j(x, &child(&k), x_line, depth + 1, map)?;
                 out.insert(k, j);
             }
             (J::Obj(out), at)
@@ -1795,8 +1964,8 @@ pub(crate) fn eval(src: &str) -> Result<(J, SourceMap), String> {
         let mut env = Env {
             scopes: vec![Scope::new()],
             funcs: BTreeMap::new(),
+            frames: vec![],
             steps: 0,
-            calls: 0,
             last: None,
         };
         env.exec(&program)?;
@@ -1828,15 +1997,19 @@ pub(crate) fn eval(src: &str) -> Result<(J, SourceMap), String> {
         Ok((j, map))
     };
     // deep user recursion needs more stack than the main thread has on Windows
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
+    let outcome = std::thread::scope(|s| {
+        match std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn_scoped(s, run)
-            .expect("spawn the script thread")
-            .join()
-            .expect("the script thread does not panic")
-    })
-    .map_err(|f| format!("script line {}: {}", f.line, f.what))
+        {
+            Ok(h) => h.join().ok(),
+            Err(_) => None,
+        }
+    });
+    match outcome {
+        Some(r) => r.map_err(|f| format!("script line {}: {}", f.line, f.what)),
+        None => Err("script: the evaluation stopped unexpectedly (out of memory or stack?)".into()),
+    }
 }
 
 /// A key written as `k=v`: an identifier the lexer reads as a plain name.
@@ -1865,38 +2038,6 @@ fn quote(s: &str) -> String {
     out.push('"');
     out
 }
-/// Opening text, closing text and the `key=`-prefixed items of a container; `None` for a scalar.
-fn parts(j: &J, top: bool) -> Option<(String, &'static str, Vec<(String, &J)>)> {
-    match j {
-        J::Arr(a) => Some((
-            "[".into(),
-            "]",
-            a.iter().map(|v| (String::new(), v)).collect(),
-        )),
-        J::Obj(m) if m.keys().all(|k| ident(k)) => {
-            let ctor = j["op"]
-                .s()
-                .ok()
-                .filter(|_| top)
-                .map(|op| op.replace('-', "_"))
-                .filter(|c| op_named(c).is_some());
-            let items = m.iter().filter(|(k, _)| ctor.is_none() || *k != "op");
-            Some((
-                format!("{}(", ctor.as_deref().unwrap_or("dict")),
-                ")",
-                items.map(|(k, v)| (format!("{k}="), v)).collect(),
-            ))
-        }
-        J::Obj(m) => Some((
-            "{".into(),
-            "}",
-            m.iter()
-                .map(|(k, v)| (format!("{}: ", quote(k)), v))
-                .collect(),
-        )),
-        J::Null | J::Bool(_) | J::Num(_) | J::Str(_) => None,
-    }
-}
 fn scalar(j: &J) -> String {
     match j {
         J::Null => "None".into(),
@@ -1906,49 +2047,180 @@ fn scalar(j: &J) -> String {
         j => j.dump(),
     }
 }
-fn flat(j: &J, top: bool) -> String {
-    match parts(j, top) {
-        None => scalar(j),
-        Some((open, close, items)) => {
-            let inner: Vec<String> = items
+/// Opening, closing, and each item's `key=` prefix, value and one-line text.
+type Parts<'a> = (String, &'static str, Vec<(String, &'a J, String)>);
+/// Prints a request as script text. A sub-value that occurs 3 or more times (a dict, a list or a
+/// string of 12+ bytes) is printed once as a variable `_N` when that makes the text shorter.
+struct Printer {
+    /// the value's JSON text -> its variable
+    names: BTreeMap<String, String>,
+}
+impl Printer {
+    fn name(&self, j: &J) -> Option<&String> {
+        match j {
+            J::Arr(_) | J::Obj(_) | J::Str(_) => self.names.get(&j.dump()),
+            J::Null | J::Bool(_) | J::Num(_) => None,
+        }
+    }
+    /// A container in its shortest form, `op(...)` for an op that maps back to the same name,
+    /// `dict(...)` or `{"k":v}`, with each child's text computed once; `None` for a scalar.
+    fn parts<'a>(&self, j: &'a J) -> Option<Parts<'a>> {
+        let m = match j {
+            J::Arr(a) => {
+                let items = a.iter().map(|v| (String::new(), v, self.flat(v, false)));
+                return Some(("[".into(), "]", items.collect()));
+            }
+            J::Obj(m) => m,
+            J::Null | J::Bool(_) | J::Num(_) | J::Str(_) => return None,
+        };
+        let kids: Vec<(&String, &J, String)> =
+            m.iter().map(|(k, v)| (k, v, self.flat(v, false))).collect();
+        let literal = || -> Parts<'a> {
+            let items = kids
                 .iter()
-                .map(|(k, v)| format!("{k}{}", flat(v, false)))
-                .collect();
-            format!("{open}{}{close}", inner.join(", "))
+                .map(|(k, v, t)| (format!("{}:", quote(k)), *v, t.clone()));
+            ("{".into(), "}", items.collect())
+        };
+        if !m.keys().all(|k| ident(k)) {
+            return Some(literal());
+        }
+        let op = j["op"].s().ok();
+        let ctor = op
+            .map(|op| op.replace('-', "_"))
+            .filter(|c| op_named(c).as_deref() == op);
+        let items = kids
+            .iter()
+            .filter(|(k, _, _)| ctor.is_none() || k.as_str() != "op")
+            .map(|(k, v, t)| (format!("{k}="), *v, t.clone()));
+        let call: Parts = (
+            format!("{}(", ctor.as_deref().unwrap_or("dict")),
+            ")",
+            items.collect(),
+        );
+        let literal = literal();
+        let cost = |(open, close, items): &Parts| {
+            open.len()
+                + close.len()
+                + items
+                    .iter()
+                    .map(|(k, _, t)| k.len() + t.len() + 1)
+                    .sum::<usize>()
+        };
+        Some(if cost(&literal) < cost(&call) {
+            literal
+        } else {
+            call
+        })
+    }
+    /// One-line text; `own` prints the value itself even when it has a variable.
+    fn flat(&self, j: &J, own: bool) -> String {
+        if !own && let Some(n) = self.name(j) {
+            return n.clone();
+        }
+        match self.parts(j) {
+            None => scalar(j),
+            Some((open, close, items)) => line_of(&open, close, &items),
+        }
+    }
+    /// The one-line text when it fits in `WIDTH` from the current column, else its items wrapped
+    /// at `WIDTH` with no indentation (inside brackets the lexer ignores line breaks).
+    fn emit(&self, j: &J, own: bool, out: &mut String) {
+        let column = |out: &String| out.len() - out.rfind('\n').map_or(0, |i| i + 1);
+        let parts = match self.name(j) {
+            Some(n) if !own => {
+                out.push_str(n);
+                return;
+            }
+            _ => self.parts(j),
+        };
+        let Some((open, close, items)) = parts else {
+            out.push_str(&scalar(j));
+            return;
+        };
+        let line = line_of(&open, close, &items);
+        if column(out) + line.len() <= WIDTH {
+            out.push_str(&line);
+            return;
+        }
+        out.push_str(&open);
+        for (i, (k, v, text)) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if column(out) + k.len() + text.len() > WIDTH {
+                out.push('\n');
+            }
+            out.push_str(k);
+            self.emit(v, false, out);
+        }
+        out.push_str(close);
+    }
+    /// Counts the sub-values worth a variable, treating values that have one as opaque.
+    fn count<'a>(&self, j: &'a J, own: bool, seen: &mut BTreeMap<String, (usize, &'a J)>) {
+        if !own {
+            if self.name(j).is_some() {
+                return;
+            }
+            let worth = match j {
+                J::Arr(a) => !a.is_empty(),
+                J::Obj(m) => !m.is_empty(),
+                J::Str(s) => s.len() >= 12,
+                J::Null | J::Bool(_) | J::Num(_) => false,
+            };
+            if worth {
+                seen.entry(j.dump()).or_insert((0, j)).0 += 1;
+            }
+        }
+        match j {
+            J::Arr(a) => a.iter().for_each(|v| self.count(v, false, seen)),
+            J::Obj(m) => m.values().for_each(|v| self.count(v, false, seen)),
+            J::Null | J::Bool(_) | J::Num(_) | J::Str(_) => {}
         }
     }
 }
-/// One line when it fits in `WIDTH`, else one item per line, short items packed together.
-fn block(j: &J, indent: usize, top: bool) -> String {
-    let line = flat(j, top);
-    let Some((open, close, items)) = parts(j, top) else {
-        return line;
-    };
-    if indent + line.len() <= WIDTH || items.is_empty() {
-        return line;
-    }
-    let pad = " ".repeat(indent + 4);
-    let mut out = open;
-    let mut row = String::new();
-    for (k, v) in items {
-        let piece = format!("{k}{},", block(v, indent + 4, false));
-        if !row.is_empty()
-            && (piece.contains('\n') || pad.len() + row.len() + piece.len() + 1 > WIDTH)
-        {
-            out.push_str(&format!("\n{pad}{row}"));
-            row.clear();
-        }
-        if !row.is_empty() {
-            row.push(' ');
-        }
-        row.push_str(&piece);
-    }
-    out.push_str(&format!("\n{pad}{row}\n{}{close}", " ".repeat(indent)));
-    out
+fn line_of(open: &str, close: &str, items: &[(String, &J, String)]) -> String {
+    let inner: Vec<String> = items.iter().map(|(k, _, t)| format!("{k}{t}")).collect();
+    format!("{open}{}{close}", inner.join(","))
 }
-/// The request as script text, `op(...)` at the top when the op is known; evaluating it gives `j`.
+/// The request as script text; evaluating it gives `j` again.
 pub(crate) fn print(j: &J) -> String {
-    block(j, 0, true) + "\n"
+    let mut p = Printer {
+        names: BTreeMap::new(),
+    };
+    let mut defs: Vec<&J> = vec![];
+    loop {
+        let mut seen = BTreeMap::new();
+        p.count(j, true, &mut seen);
+        for d in &defs {
+            p.count(d, true, &mut seen);
+        }
+        let name = format!("_{}", defs.len() + 1);
+        // bytes saved: every use shrinks to the name, the definition adds `name=text` and a newline
+        let best = seen
+            .into_values()
+            .filter(|(n, _)| *n >= 3)
+            .map(|(n, v)| {
+                let len = p.flat(v, false).len();
+                let saved = n * len.saturating_sub(name.len()) as usize;
+                (saved as i64 - (name.len() + len + 2) as i64, v)
+            })
+            .filter(|(saved, _)| *saved > 0)
+            .max_by_key(|(saved, _)| *saved);
+        let Some((_, v)) = best else { break };
+        p.names.insert(v.dump(), name);
+        defs.push(v);
+    }
+    // a value only refers to shorter ones, so shortest first defines every name before its use
+    defs.sort_by_key(|d| d.dump().len());
+    let mut out = String::new();
+    for d in defs {
+        out.push_str(&format!("{}=", p.names[&d.dump()]));
+        p.emit(d, true, &mut out);
+        out.push('\n');
+    }
+    p.emit(j, true, &mut out);
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -1993,5 +2265,88 @@ mod tests {
         let text = print(&j);
         assert!(text.starts_with("clip_edit("), "{text}");
         assert_eq!(run(&text).unwrap().dump(), j.dump());
+    }
+
+    fn value(src: &str) -> String {
+        run(&format!("{src}\ndict(v=v)"))
+            .map(|j| j["v"].dump())
+            .unwrap_or_else(|e| e)
+    }
+
+    #[test]
+    fn hostile_scripts_end_in_one_line_errors() {
+        // M1: a huge precision, M2: a default that calls its own function, M3: doubling copies
+        assert!(
+            value("x = 1\nv = f\"{x:.70000f}\"")
+                .starts_with("script line 2: f-string precision 70000")
+        );
+        let e = value("def f(n=f()):\n    return n\nv = f()");
+        assert!(e.starts_with("script line 1: unknown function 'f'"), "{e}");
+        let e = value("v = [1]\nfor i in range(60):\n    v = [v, v]");
+        assert!(e.contains("steps"), "{e}");
+        let e = value("v = 'ab'\nfor i in range(60):\n    v = f\"{v}{v}\"");
+        assert!(e.contains("steps"), "{e}");
+        assert!(value("v = range(30000000)").contains("step cap"));
+    }
+
+    #[test]
+    fn the_printer_is_linear_on_deep_nesting() {
+        let mut j = J::Num(1.);
+        for _ in 0..30 {
+            j = crate::obj([("a", j), ("b", J::Num(2.))]);
+        }
+        let j = crate::obj([("op", J::Str("clip_edit".into())), ("x", j)]);
+        let text = print(&j);
+        assert!(!text.starts_with("clip_edit("), "{text}");
+        assert_eq!(run(&text).unwrap().dump(), j.dump());
+    }
+
+    #[test]
+    fn values_match_python() {
+        // S1 lexical lookup, S2 defaults bound at def
+        assert_eq!(
+            value("x = 1\ndef g():\n    return x\ndef f(x):\n    return g()\nv = f(5)"),
+            "1"
+        );
+        assert_eq!(
+            value("d = 1\ndef f(a=d):\n    return a\nd = 2\nv = f()"),
+            "1"
+        );
+        // S3 no silent no-op, S4 nested def
+        assert!(value("def add(acc, x):\n    acc += [x]\nv = add([], 1)").contains("parameter"));
+        assert!(value("n = 0\ndef f():\n    n += 1\nv = f()").contains("global"));
+        assert!(value("def f():\n    def g():\n        pass\nv = 1").contains("def inside a def"));
+        // S5 // and %, S6 round
+        assert_eq!(
+            value("v = [1 // 0.1, 1 % 0.1, 1e17 % 3, -7 // 2, 7 % -3]"),
+            "[9,0.09999999999999995,1,-4,-2]"
+        );
+        assert_eq!(
+            value(
+                "v = [round(1.115, 2), round(2.675, 2), round(0.125, 2), round(2.5), round(1234, -2)]"
+            ),
+            "[1.11,2.67,0.12,2,1200]"
+        );
+        assert!(value("v = round(1.5, 2**32)").contains("-308..308"));
+        // S7 escapes and a line continued inside a string
+        assert_eq!(
+            value("v = '\\x41\\101\\u00e9\\U0001F600\\b\\d'"),
+            "\"AAé😀\\u0008\\\\d\""
+        );
+        assert!(
+            run("a = 'x\\\ny'\nb = 1 +\n")
+                .unwrap_err()
+                .starts_with("script line 3:")
+        );
+        // S8 one number type; S11 tuples, True == 1, -0
+        assert_eq!(
+            value("v = [str(10 / 2), f\"{1e21}\", int(' 42 ')]"),
+            "[\"5\",\"1000000000000000000000\",42]"
+        );
+        assert!(value("v = int('3.5')").contains("whole number"));
+        assert_eq!(
+            value("a, b = 1, 2\na, b = b, a\nv = [a, b, True == 1, -0.0, round(-0.4), str(-0.0)]"),
+            "[2,1,true,0,0,\"0\"]"
+        );
     }
 }

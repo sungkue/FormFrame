@@ -270,3 +270,12 @@ fn a_large_binary_input_file_still_gets_the_job_to_write() {
         "{e}"
     );
 }
+
+#[test]
+fn a_large_text_input_file_still_gets_the_job_to_write() {
+    let tmp = TempDir::new("script_text_input");
+    let dir = tmp.path();
+    fs::write(dir.join("big.obj"), "v 1 2 3\n".repeat(700_000)).unwrap();
+    let e = error(&dry(dir, "inspect", "big.obj"));
+    assert!(e.contains("is not a job JSON file") && e.contains("\"model\":\"big.obj\""), "{e}");
+}
