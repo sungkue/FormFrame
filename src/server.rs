@@ -279,48 +279,51 @@ struct CacheEntry {
     last_used: std::time::Instant,
     model: Arc<model::Model>,
 }
+/// Parsed models, least recently used at the front; capped by entries and by `CacheBudget::models`.
 struct Cache {
     entries: Mutex<std::collections::VecDeque<CacheEntry>>,
     capacity: usize,
     budget: usize,
+    evictions: std::sync::atomic::AtomicU64,
 }
 impl Cache {
     fn new(threads: usize) -> Self {
         Self {
             entries: Default::default(),
             capacity: threads.clamp(6, 128),
-            budget: if threads <= 2 {
-                256 << 20
-            } else {
-                (system::mem_budget_bytes() / 2).clamp(256 << 20, 4usize << 30)
-            },
+            budget: system::cache_budget().models,
+            evictions: Default::default(),
         }
+    }
+
+    /// The cached model of canonical `p` when the file and its external buffers are unchanged;
+    /// a hit becomes the most recently used entry.
+    fn hit(&self, p: &Path, modified: SystemTime, len: u64) -> Option<Arc<model::Model>> {
+        let model = {
+            let mut entries = self.entries.lock().unwrap();
+            let i = entries
+                .iter()
+                .position(|e| e.path == p && e.modified == modified && e.len == len)?;
+            let mut entry = entries.remove(i).unwrap();
+            entry.last_used = std::time::Instant::now();
+            let model = entry.model.clone();
+            entries.push_back(entry);
+            model
+        };
+        model
+            .deps
+            .iter()
+            .all(|(dp, dt, dn)| {
+                dp.metadata()
+                    .is_ok_and(|s| s.len() == *dn && s.modified().ok() == Some(*dt))
+            })
+            .then_some(model)
     }
 
     fn peek(&self, p: &Path) -> Option<Arc<model::Model>> {
         let p = p.canonicalize().ok()?;
         let meta = p.metadata().ok()?;
-        let time = meta.modified().ok()?;
-        let now = std::time::Instant::now();
-        let hit = {
-            let mut entries = self.entries.lock().unwrap();
-            entries
-                .iter()
-                .position(|e| e.path == p && e.modified == time && e.len == meta.len())
-                .map(|i| {
-                    let mut entry = entries.remove(i).unwrap();
-                    entry.last_used = now;
-                    let model = entry.model.clone();
-                    entries.push_back(entry);
-                    model
-                })
-        };
-        hit.filter(|model| {
-            model.deps.iter().all(|(dp, dt, dn)| {
-                dp.metadata()
-                    .is_ok_and(|s| s.len() == *dn && s.modified().ok() == Some(*dt))
-            })
-        })
+        self.hit(&p, meta.modified().ok()?, meta.len())
     }
 
     fn get(&self, p: &Path) -> R<Arc<model::Model>> {
@@ -337,38 +340,21 @@ impl Cache {
             .map_err(|e| format!("cannot open {}: {e}", p.display()))?;
         let meta = p.metadata()?;
         let time = meta.modified()?;
-        let now = std::time::Instant::now();
-        let hit = {
-            let mut entries = self.entries.lock().unwrap();
-            entries
-                .iter()
-                .position(|e| e.path == p && e.modified == time && e.len == meta.len())
-                .map(|i| {
-                    let mut entry = entries.remove(i).unwrap();
-                    entry.last_used = now;
-                    let model = entry.model.clone();
-                    entries.push_back(entry);
-                    model
-                })
-        };
-        if let Some(model) = hit
-            && model.deps.iter().all(|(p, t, n)| {
-                p.metadata()
-                    .is_ok_and(|s| s.len() == *n && s.modified().ok() == Some(*t))
-            })
-        {
+        if let Some(model) = self.hit(&p, time, meta.len()) {
             return Ok(model);
         }
         let model = Arc::new(load(&p)?);
         let size = model.footprint();
         if size <= self.budget {
             let mut entries = self.entries.lock().unwrap();
+            let before = entries.len();
             entries.retain(|e| e.path != p);
             while entries.len() >= self.capacity
                 || size + entries.iter().map(|e| e.size).sum::<usize>() > self.budget
             {
                 entries.pop_front();
             }
+            self.evicted(before - entries.len());
             entries.push_back(CacheEntry {
                 path: p,
                 modified: time,
@@ -385,13 +371,31 @@ impl Cache {
         let mut entries = self.entries.lock().unwrap();
         let before = entries.len();
         entries.retain(|e| e.last_used.elapsed() < ttl);
-        before - entries.len()
+        self.evicted(before - entries.len())
     }
 
     fn invalidate(&self, p: &Path) {
         if let Ok(canon) = p.canonicalize() {
             let mut entries = self.entries.lock().unwrap();
+            let before = entries.len();
             entries.retain(|e| e.path != canon);
+            self.evicted(before - entries.len());
+        }
+    }
+
+    fn evicted(&self, n: usize) -> usize {
+        self.evictions
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    fn usage(&self) -> system::CacheUsage {
+        let entries = self.entries.lock().unwrap();
+        system::CacheUsage {
+            bytes: entries.iter().map(|e| e.size).sum(),
+            entries: entries.len(),
+            evictions: self.evictions.load(std::sync::atomic::Ordering::Relaxed),
+            budget: self.budget,
         }
     }
 }
@@ -414,12 +418,14 @@ impl Slots {
         self.available.notify_all();
     }
     fn take(self: &Arc<Self>) -> R<Permit> {
+        let start = std::time::Instant::now();
         let mut n = self
             .available
             .wait_while(self.used.lock().unwrap(), |v| {
                 *v >= self.max && system::check_canceled().is_ok()
             })
             .unwrap();
+        system::waited(system::Wait::Queue, start.elapsed());
         system::check_canceled()?;
         *n += 1;
         Ok(Permit(self.clone()))
@@ -507,6 +513,21 @@ impl Runtime {
         } else {
             self.evaluate(j, false)
         }
+    }
+    /// `metrics.cache`: size, entry count, evictions and byte budget of every cache kept between requests.
+    fn cache_metrics(&self) -> J {
+        let mut out = obj([]);
+        for (name, u) in [
+            ("model", self.cache.usage()),
+            ("gpu_resident", crate::gpu::resident_cache::usage()),
+            ("job_history", self.jobs.usage()),
+        ] {
+            out[&format!("{name}_bytes")] = num(u.bytes);
+            out[&format!("{name}_entries")] = num(u.entries);
+            out[&format!("{name}_evictions")] = J::Num(u.evictions as f64);
+            out[&format!("{name}_budget_bytes")] = num(u.budget);
+        }
+        out
     }
     pub(crate) fn score(&self, job: &J) -> R<J> {
         let m = self.cache.get(Path::new(job["model"].s()?))?;
@@ -751,6 +772,7 @@ pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
             .expect("metrics warnings array");
         log["warning"] = warning;
     }
+    metrics["cache"] = runtime.cache_metrics();
     log["metrics"] = metrics.clone();
     eprintln!("{}", log.dump());
     response["metrics"] = metrics;
@@ -786,13 +808,9 @@ pub fn serve(
         .unwrap_or(10.0);
     let connections = Slots::new(threads.saturating_mul(4).clamp(255, 512));
     let runtime = Runtime::new(threads, renders);
-    let cache_ttl_s = std::env::var("FORMFRAME_CACHE_TTL_S")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(1800);
-    if cache_ttl_s > 0 {
+    let ttl = crate::gpu::resident_cache::cache_ttl();
+    if !ttl.is_zero() {
         let cache = runtime.cache.clone();
-        let ttl = std::time::Duration::from_secs(cache_ttl_s);
         let interval = ttl.min(std::time::Duration::from_secs(30));
         let _ = std::thread::Builder::new()
             .name("idle-cache-reaper".into())
@@ -987,6 +1005,10 @@ mod tests {
             }
             assert_eq!(cache.evict_expired(std::time::Duration::from_secs(300)), 1);
             assert_eq!(cache.entries.lock().unwrap().len(), 5);
+            // the entry cap, the stale copy of 0.gltf and the idle one
+            let usage = cache.usage();
+            assert_eq!((usage.entries, usage.evictions), (5, 3));
+            assert!(usage.bytes <= usage.budget);
             Ok(())
         })();
         for item in fs::read_dir(&folder)? {

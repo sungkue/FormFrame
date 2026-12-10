@@ -40,6 +40,7 @@ pub fn planned(job: &J) -> R<J> {
 }
 
 type Task = Box<dyn FnOnce() + Send>;
+/// Least room for job records, so async jobs stay admissible under a tiny `FORMFRAME_CACHE_MB`.
 const HISTORY_BYTES: usize = 64 << 20;
 struct Entry {
     bytes: usize,
@@ -103,7 +104,9 @@ impl Pool {
 }
 pub struct Registry {
     capacity: usize,
+    /// Queued, running and finished records together; finished ones go oldest first to make room.
     history_bytes: usize,
+    evictions: AtomicU64,
     entries: Mutex<VecDeque<Arc<Mutex<Entry>>>>,
     changed: Condvar,
     pool: Arc<Pool>,
@@ -111,7 +114,7 @@ pub struct Registry {
 impl Registry {
     pub fn new(workers: usize) -> Arc<Self> {
         let capacity = workers.saturating_mul(32).clamp(1024, 4096);
-        let history_bytes = (crate::system::mem_budget_bytes() / 4).clamp(HISTORY_BYTES, 512 << 20);
+        let history_bytes = system::cache_budget().job_history.max(HISTORY_BYTES);
         Self::bounded_with(workers, capacity, history_bytes)
     }
     #[cfg(test)]
@@ -127,6 +130,7 @@ impl Registry {
         Arc::new(Self {
             capacity,
             history_bytes,
+            evictions: AtomicU64::new(0),
             entries: Default::default(),
             changed: Condvar::new(),
             pool,
@@ -186,28 +190,22 @@ impl Registry {
         if bytes > self.history_bytes {
             return fail("job exceeds queue memory budget");
         }
-        let mut retained = entries.iter().map(|v| v.held().bytes).sum::<usize>();
-        while entries.len() >= self.capacity || retained.saturating_add(bytes) > self.history_bytes
-        {
-            let Some(i) = entries
-                .iter()
-                .position(|v| Arc::strong_count(v) == 1 && v.held().elapsed.is_some())
-            else {
-                return fail("job queue full");
-            };
-            retained -= entries.remove(i).unwrap().held().bytes;
+        if !self.make_room(&mut entries, 1, bytes) {
+            return fail("job queue full");
         }
         entries.push_back(entry.clone());
         let task = move || {
-            {
+            let queued = {
                 let mut e = entry.held();
                 if e.elapsed.is_some() {
                     return;
                 }
                 e.info["status"] = st("running");
-            }
+                e.start.elapsed()
+            };
             let (result, metrics) = system::with_context(Some(ctx.clone()), || {
                 system::stage(|| {
+                    system::waited(system::Wait::Queue, queued);
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
                         .unwrap_or_else(|_| fail("job worker panicked"))
                 })
@@ -256,16 +254,8 @@ impl Registry {
             e.bytes = e.info.footprint();
             drop(e);
             drop(entry);
-            let mut retained = history.iter().map(|v| v.held().bytes).sum::<usize>();
-            while retained > HISTORY_BYTES {
-                let Some(i) = history
-                    .iter()
-                    .position(|v| Arc::strong_count(v) == 1 && v.held().elapsed.is_some())
-                else {
-                    break;
-                };
-                retained -= history.remove(i).unwrap().held().bytes;
-            }
+            // the record grew by its result; best effort, a full history of unfinished jobs stays
+            registry.make_room(&mut history, 0, 0);
             registry.pool.wake();
             registry.changed.notify_all();
         };
@@ -276,6 +266,38 @@ impl Registry {
         });
         self.pool.ready.notify_one();
         Ok(info)
+    }
+    /// Drops the oldest finished records nobody is waiting on until `items` more records of `bytes`
+    /// fit both caps; false when unfinished or watched records alone fill them.
+    fn make_room(
+        &self,
+        entries: &mut VecDeque<Arc<Mutex<Entry>>>,
+        items: usize,
+        bytes: usize,
+    ) -> bool {
+        let mut retained = entries.iter().map(|v| v.held().bytes).sum::<usize>();
+        while entries.len() + items > self.capacity
+            || retained.saturating_add(bytes) > self.history_bytes
+        {
+            let Some(i) = entries
+                .iter()
+                .position(|v| Arc::strong_count(v) == 1 && v.held().elapsed.is_some())
+            else {
+                return false;
+            };
+            retained -= entries.remove(i).unwrap().held().bytes;
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+    pub fn usage(&self) -> system::CacheUsage {
+        let entries = self.entries.held();
+        system::CacheUsage {
+            bytes: entries.iter().map(|v| v.held().bytes).sum(),
+            entries: entries.len(),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            budget: self.history_bytes,
+        }
     }
     pub fn wait_until_idle(&self) {
         drop(
@@ -433,6 +455,40 @@ mod tests {
             control("job-wait", &next)?["jobs"].items()?[0]["result"],
             num(7)
         );
+        assert!(r.usage().evictions >= 1);
+        Ok(())
+    }
+    #[test]
+    fn a_job_behind_a_busy_worker_reports_its_queue_wait_apart_from_its_run_time() -> R<()> {
+        let r = Registry::bounded(1, 4);
+        let (ready, started) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        r.enqueue("inspect", J::Null, 0, move || {
+            ready.send(())?;
+            hold.recv()?;
+            Ok(J::Null)
+        })?;
+        started.recv_timeout(Duration::from_secs(5))?;
+        let behind = r.enqueue("sample", J::Null, 0, || Ok(J::Null))?;
+        let held = Duration::from_millis(200);
+        std::thread::sleep(held);
+        release.send(())?;
+        let done = r.control(&obj([
+            ("op", st("job-wait")),
+            ("job_id", behind["job_id"].clone()),
+        ]))?;
+        let metrics = &done["jobs"].items()?[0]["metrics"];
+        assert!(
+            metrics["queue_wait_s"].f()? >= held.as_secs_f64(),
+            "{}",
+            metrics.dump()
+        );
+        assert!(
+            metrics["wall_s"].f()? < held.as_secs_f64(),
+            "{}",
+            metrics.dump()
+        );
+        assert_eq!(metrics["gpu_wait_s"].f()?, 0.0);
         Ok(())
     }
 }
