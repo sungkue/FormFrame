@@ -607,15 +607,10 @@ impl Runtime {
         let dry = job["dry_run"] == J::Bool(true);
         let load = |p: &Path| self.cache.get(p);
         // Time expressions, marks and position binds become the plain values the op reads, before
-        // any check reads them. A batch dry run plans: earlier steps' products may not exist yet.
+        // any check reads them. A batch sends a dry step here only once all its inputs exist.
         let bound = if matches!(op, crate::ops::Op::Builtin(_)) {
-            let mode = if dry && in_batch {
-                crate::bind::Mode::Plan
-            } else {
-                crate::bind::Mode::Full
-            };
             let start = std::time::Instant::now();
-            let bound = crate::bind::resolve(job, mode, &load)?;
+            let bound = crate::bind::resolve(job, crate::bind::Mode::Full, &load)?;
             system::stage_ms("bind", start);
             bound
         } else {
@@ -632,9 +627,8 @@ impl Runtime {
             None => (job, job, None),
         };
         // a leaf shot dry run with trajectory_out or frames_report simulates motion and camera:
-        // compute, no render; batch previews stay plan-only (no model loads, no files)
+        // compute, no render
         let dry_trajectory = dry
-            && !in_batch
             && kind == "shot"
             && (job["trajectory_out"] != J::Null
                 || matches!(job["frames_report"], J::Bool(true) | J::Obj(_)));
@@ -874,7 +868,12 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
             response["result"] = v;
         }
         // Each error message carries its own fix; there is no catch-all hint.
-        Err(e) => response["error"] = st(&e.to_string()),
+        Err(e) => {
+            if let Some(p) = e.downcast_ref::<crate::batch::PlanErrors>() {
+                response["result"] = p.plan.clone();
+            }
+            response["error"] = st(&e.to_string())
+        }
     }
     // an async submit returns at once, so its caller reads the estimate before the job runs
     if !synchronous && let Ok(warnings) = estimated.items() {
