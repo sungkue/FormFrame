@@ -1,7 +1,10 @@
 use crate::{R, fail, json::*, math::*};
 use std::process::Command;
 mod lighting;
+mod view;
 pub use lighting::{EnvSource, Environment, LocalLight, LocalLights};
+pub use view::View;
+pub(crate) use view::NEAR;
 #[derive(Clone, Copy)]
 pub(crate) struct Camera {
     pub(crate) name: &'static str,

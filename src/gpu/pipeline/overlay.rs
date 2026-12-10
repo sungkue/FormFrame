@@ -11,7 +11,7 @@ pub(super) fn ext_view_uniforms(f: &FrameCtx) -> crate::ext::RenderViewUniforms 
         width: sw,
         height: sh,
         focal: input.view.focal as f32,
-        near: input.view.near.max(crate::shot::NEAR) as f32,
+        near: input.view.near.max(crate::render_types::NEAR) as f32,
         far: input.view.range[1] as f32,
         eye: input.view.eye.a(),
         view_right: input.view.right.a().map(|v| v as f32),
@@ -299,7 +299,7 @@ pub(super) fn depth_source(f: &FrameCtx) -> DepthSource {
     let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     let far = (input.view.range[1] as f32).max(1.0);
     let near =
-        (input.view.near.max(crate::shot::NEAR) as f32).max(if far > 200.0 { 0.05 } else { 0.001 });
+        (input.view.near.max(crate::render_types::NEAR) as f32).max(if far > 200.0 { 0.05 } else { 0.001 });
     DepthSource {
         tex: targets.scene_depth,
         w: sw,
