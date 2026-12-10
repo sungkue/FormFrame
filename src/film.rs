@@ -1217,21 +1217,6 @@ impl Film {
     pub(crate) fn fog_noise(&self) -> Option<(f64, f64, [f64; 2])> {
         self.fog_noise
     }
-    /// Exterior auto stage: points the atmosphere sun from the camera's front-left and sizes `aerial_fog` (default
-    /// colours) to the camera `cam_dist` m from its target at yaw `cam_yaw_deg` at the shot's start.
-    pub(crate) fn set_exterior(&mut self, cam_dist: f64, cam_yaw_deg: f64, haze: f64) {
-        let (az, [near_start, mid_dist, far_end]) = auto::exterior(haze, cam_dist, cam_yaw_deg);
-        if let Some(a) = &mut self.atmosphere {
-            a.sun_azimuth_deg = az as f32;
-            a.sun_dir = atmosphere::sun_direction(a.sun_elevation_deg, a.sun_azimuth_deg);
-        }
-        self.aerial_fog = Some(AerialFogConfig {
-            near_start,
-            mid_dist,
-            far_end,
-            ..AerialFogConfig::default()
-        });
-    }
     /// Rec.709 luma (0..1) of the display value a grey scene-linear `scene_grey` gets through this film's tone curve
     /// and the sRGB encode, before exposure; non-decreasing in `scene_grey`.
     pub(crate) fn display_luma(&self, scene_grey: f64) -> f64 {
@@ -3275,19 +3260,13 @@ mod tests {
     }
 
     #[test]
-    fn exterior_sizes_fog_from_the_camera_and_display_luma_is_monotone() {
-        let mut f = Film::new(
+    fn display_luma_is_monotone() {
+        let f = Film::new(
             &parse(br#"{"atmosphere":{"sun_elevation_deg":35}}"#).unwrap(),
             8,
             8,
         )
         .unwrap();
-        f.set_exterior(4., 10., 1.);
-        let a = f.atmosphere.unwrap();
-        assert_eq!(a.sun_azimuth_deg, -25.);
-        assert_eq!(a.sun_dir, atmosphere::sun_direction(35., -25.));
-        let fog = f.aerial_fog.as_ref().unwrap();
-        assert_eq!([fog.near_start, fog.mid_dist, fog.far_end], [4., 10., 32.]);
         let lumas: Vec<f64> = [0., 0.05, 0.18, 1., 8.].map(|g| f.display_luma(g)).into();
         assert!(lumas.windows(2).all(|p| p[0] <= p[1]), "{lumas:?}");
         assert!(lumas[0] >= 0. && lumas[4] <= 1. + 1e-9);

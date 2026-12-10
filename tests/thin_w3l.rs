@@ -348,41 +348,6 @@ fn a_look_preset_reports_what_it_filled() {
 }
 
 #[test]
-#[ignore = "auto stage rig is not wired"]
-fn the_exterior_stage_sizes_its_haze_from_the_camera() {
-    let dir = stage_dir("w3l_exterior");
-    let set = r#"{"model":"set.glb","offset":[2,0,-2]}"#;
-    let res = still(
-        dir.path(),
-        &format!("{HERO},{set}"),
-        "ext.png",
-        r#","auto":{"stage":"exterior"}"#,
-    );
-    let stage = res.get("result").get("auto").get("stage");
-    assert_eq!(stage.get("kind").as_str(), "exterior", "{res:?}");
-    let d = camera(&res).get("dist").as_f64();
-    for (got, k) in stage.get("fog").as_arr().iter().zip([1., 2.5, 8.]) {
-        assert!(
-            (got.as_f64() / (d * k) - 1.).abs() < 0.01,
-            "fog {got:?} vs {d} x {k}"
-        );
-    }
-    let yaw = camera(&res).get("yaw").as_f64();
-    assert!(
-        turn(stage.get("sun_az").as_f64(), yaw - 35.).abs() < 0.2,
-        "{stage:?} yaw {yaw}"
-    );
-    let (_, _, px) = decode_stored_png_rgb(&dir.path().join("ext.png"));
-    let y: Vec<f64> = px.iter().map(|&p| luma(p)).collect();
-    let clip = y.iter().filter(|&&v| !(0.5..=254.5).contains(&v)).count() as f64 / y.len() as f64;
-    let p50 = quantile(y, 0.5);
-    assert!(
-        clip <= 0.05 && (60.0..=200.0).contains(&p50),
-        "clip {clip} p50 {p50}"
-    );
-}
-
-#[test]
 fn a_stage_asked_for_where_the_job_chose_one_is_listed() {
     let dir = stage_dir("w3l_closed");
     let res = still(
