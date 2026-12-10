@@ -302,6 +302,34 @@ pub(super) struct Views {
     pub(super) views: Vec<View>,
     pub(super) fp_views: Vec<Option<View>>,
     pub(super) qa_samples: Vec<crate::framing::FrameCameraSample>,
+    /// `camera.subject_actor`.
+    pub(super) subject: usize,
+    pub(super) focus_source: FocusSource,
+}
+
+/// What set `View::focus`, which is the DOF focus unless `dof.focus_distance` is given and twice of which ends the
+/// shadow fit (`View::shadow_far`). Reported in `result.auto`.
+#[derive(Clone, Copy)]
+pub(super) enum FocusSource {
+    /// Distance from the eye to the point it aims at: `camera.target`, or the auto-framing target.
+    CameraTarget,
+    /// Distance to the `follow_actor.look_offset` point of the chase camera.
+    FollowActor,
+    /// Fixed 1 m in front of the first-person eye.
+    FirstPerson,
+    /// Depth of `dof.focus_actor` (at `dof.focus_bone`), every frame.
+    FocusActor,
+}
+
+impl FocusSource {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::CameraTarget => "camera.target",
+            Self::FollowActor => "follow_actor",
+            Self::FirstPerson => "first_person",
+            Self::FocusActor => "focus_actor",
+        }
+    }
 }
 
 impl Views {
@@ -630,10 +658,22 @@ impl Views {
             views.push(view);
             fp_views.push(fp_view_opt);
         }
+        // the same precedence as the view choice above, with the focus actor applied last
+        let focus_source = if focus.is_some() {
+            FocusSource::FocusActor
+        } else if fp_cfg.active {
+            FocusSource::FirstPerson
+        } else if mode == FollowMode::Chase {
+            FocusSource::FollowActor
+        } else {
+            FocusSource::CameraTarget
+        };
         Ok(Self {
             views,
             fp_views,
             qa_samples,
+            subject: subj_idx,
+            focus_source,
         })
     }
 }
