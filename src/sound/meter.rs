@@ -5,7 +5,7 @@ use crate::{gate::round1, json::*, motion_diff::round2};
 
 const FFT_N: usize = 2048;
 const HALF: usize = FFT_N / 2;
-/// dB of a zero power (digital silence); every dB value is floored here.
+/// Floor of every dB value: below it (digital silence) a level, and the centroid of that span, is None.
 const FLOOR_DB: f64 = -120.;
 pub(crate) const BANDS_HZ: [f64; 4] = [60., 250., 2000., 6000.];
 pub(crate) const SILENCE_DB: f64 = -60.;
@@ -16,13 +16,13 @@ pub(crate) fn default_hop_s(duration_s: f64) -> f64 {
     ((duration_s / 32.).max(0.25) * 20.).round() / 20.
 }
 
-fn db(power: f64) -> f64 {
-    (10. * power.log10()).max(FLOOR_DB)
+fn db(power: f64) -> Option<f64> {
+    Some(10. * power.log10()).filter(|&d| d > FLOOR_DB)
 }
 
 /// BS.1770 loudness of a K-weighted mean square summed over channels.
-fn lufs(power: f64) -> f64 {
-    (10. * power.log10() - 0.691).max(FLOOR_DB)
+fn lufs(power: f64) -> Option<f64> {
+    Some(10. * power.log10() - 0.691).filter(|&d| d > FLOOR_DB)
 }
 
 #[derive(Clone, Copy)]
@@ -201,15 +201,17 @@ pub(crate) struct Meter {
 }
 
 pub(crate) struct MeterOut {
-    pub peak_db: f64,
-    pub lufs_i: f64,
-    pub lufs_max_m: f64,
-    pub rms_db: f64,
+    pub peak_db: Option<f64>,
+    /// None: every 400 ms block is under the BS.1770 absolute gate (-70 LUFS)
+    pub lufs_i: Option<f64>,
+    pub lufs_max_m: Option<f64>,
+    pub rms_db: Option<f64>,
     pub clip_n: usize,
-    pub centroid_hz: f64,
+    /// None while the peak is
+    pub centroid_hz: Option<f64>,
     /// `t_s, lufs_m, peak_db, centroid_hz`, then one dB value per band (below `bands_hz[0]`,
     /// between edges, above the last edge).
-    pub rows: Vec<Vec<f64>>,
+    pub rows: Vec<Vec<Option<f64>>>,
     pub silence: Vec<(f64, f64)>,
     pub bands_hz: Vec<f64>,
 }
@@ -369,17 +371,21 @@ impl Meter {
             .blocks
             .iter()
             .copied()
-            .filter(|&p| lufs(p) > -70.)
+            .filter(|&p| lufs(p).is_some_and(|l| l > -70.))
             .collect();
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         let lufs_i = if loud.is_empty() {
-            FLOOR_DB
+            None
         } else {
-            let relative = lufs(mean(&loud)) - 10.;
-            let gated: Vec<f64> = loud.into_iter().filter(|&p| lufs(p) > relative).collect();
+            let relative = lufs(mean(&loud)).unwrap_or(FLOOR_DB) - 10.;
+            let gated: Vec<f64> = loud
+                .into_iter()
+                .filter(|&p| lufs(p).is_some_and(|l| l > relative))
+                .collect();
             lufs(mean(&gated))
         };
-        let centroid = |c: [f64; 2]| if c[1] > 0. { c[0] / c[1] } else { 0. };
+        // a spectrum of numerical residue has no meaningful centre: None where the peak is
+        let centroid = |c: [f64; 2], peak: Option<f64>| peak.map(|_| c[0] / c[1]).filter(|x| x.is_finite());
         let total = self
             .rows
             .iter()
@@ -390,23 +396,25 @@ impl Meter {
             .iter()
             .enumerate()
             .map(|(k, r)| {
+                let peak = db(r.peak * r.peak);
                 let mut v = vec![
-                    (k * self.hop_n) as f64 / sr,
+                    Some((k * self.hop_n) as f64 / sr),
                     lufs(r.momentary),
-                    db(r.peak * r.peak),
-                    centroid(r.centroid),
+                    peak,
+                    centroid(r.centroid, peak),
                 ];
                 v.extend(r.bands.iter().map(|b| db(b / r.frames as f64)));
                 v
             })
             .collect();
+        let peak_db = db(self.peak * self.peak);
         MeterOut {
-            peak_db: db(self.peak * self.peak),
+            peak_db,
             lufs_i,
             lufs_max_m: lufs(self.max_momentary),
             rms_db: db(self.sum_sq / (2 * self.n).max(1) as f64),
             clip_n: self.clip_n,
-            centroid_hz: centroid(total),
+            centroid_hz: centroid(total, peak_db),
             rows,
             silence: self
                 .silence
@@ -420,10 +428,10 @@ impl Meter {
 
 impl MeterOut {
     /// `total`, `meter_cols`, dense `meter` rows, `silence_s` (only when non-empty); dB at 0.1,
-    /// Hz at 1, s at 0.01.
+    /// Hz at 1, s at 0.01; null = below -120 dB (and the centroid of such a span).
     pub(crate) fn json(&self) -> J {
-        let hz = |x: f64| J::Num(x.round());
-        let dbj = |x: f64| J::Num(round1(x));
+        let hz = |x: Option<f64>| x.map_or(J::Null, |x| J::Num(x.round()));
+        let dbj = |x: Option<f64>| x.map_or(J::Null, |x| J::Num(round1(x)));
         let mut cols = vec![st("t_s"), st("lufs_m"), st("peak_db"), st("centroid_hz")];
         // named by the upper edge: Hz below 1 kHz, kHz to 0.1 above
         cols.extend(self.bands_hz.iter().map(|&e| {
@@ -436,7 +444,7 @@ impl MeterOut {
         cols.push(st("bhi"));
         let rows = self.rows.iter().map(|r| {
             arr(r.iter().enumerate().map(|(i, &x)| match i {
-                0 => J::Num(round2(x)),
+                0 => x.map_or(J::Null, |x| J::Num(round2(x))),
                 3 => hz(x),
                 _ => dbj(x),
             }))
@@ -512,13 +520,13 @@ mod tests {
             for level in [-23., -33.] {
                 let out = run(sr, &sine(sr, 1000., 10f64.powf(level / 20.), 20.));
                 assert!(
-                    (out.lufs_i - level).abs() < 0.1,
+                    (out.lufs_i.unwrap() - level).abs() < 0.1,
                     "{sr} {level}: {}",
-                    out.lufs_i
+                    out.lufs_i.unwrap()
                 );
-                assert!((out.lufs_max_m - level).abs() < 0.1, "{}", out.lufs_max_m);
-                assert!((out.peak_db - level).abs() < 0.05, "{}", out.peak_db);
-                assert!((out.rms_db - (level - 3.01)).abs() < 0.05, "{}", out.rms_db);
+                assert!((out.lufs_max_m.unwrap() - level).abs() < 0.1, "{:?}", out.lufs_max_m);
+                assert!((out.peak_db.unwrap() - level).abs() < 0.05, "{:?}", out.peak_db);
+                assert!((out.rms_db.unwrap() - (level - 3.01)).abs() < 0.05, "{:?}", out.rms_db);
             }
         }
     }
@@ -526,14 +534,15 @@ mod tests {
     #[test]
     fn sine_centroid_band_and_clipping() {
         let out = run(48000, &sine(48000, 440., 1., 2.));
-        assert!((out.centroid_hz - 440.).abs() < 5., "{}", out.centroid_hz);
+        assert!((out.centroid_hz.unwrap() - 440.).abs() < 5., "{:?}", out.centroid_hz);
         assert_eq!(out.rows.len(), 8);
         for r in &out.rows {
             // columns: t, lufs_m, peak, centroid, <60, 60-250, 250-2k, 2k-6k, >6k
-            let band = (4..9).max_by(|&a, &b| r[a].total_cmp(&r[b])).unwrap();
+            let v = |k: usize| r[k].unwrap_or(f64::NEG_INFINITY);
+            let band = (4..9).max_by(|&a, &b| v(a).total_cmp(&v(b))).unwrap();
             assert_eq!(band, 6, "{r:?}");
-            assert!((r[6] - (-3.01)).abs() < 0.2, "{r:?}");
-            assert!((r[3] - 440.).abs() < 5., "{r:?}");
+            assert!((v(6) - (-3.01)).abs() < 0.2, "{r:?}");
+            assert!((v(3) - 440.).abs() < 5., "{r:?}");
         }
         assert_eq!(out.clip_n, 0);
         assert_eq!(run(48000, &sine(48000, 440., 1.5, 1.)).clip_n > 0, true);
@@ -555,7 +564,8 @@ mod tests {
         let (a, b) = out.silence[0];
         assert!((a - 1.2).abs() < 0.01 && (b - 1.8).abs() < 0.01, "{a} {b}");
         let empty = run(48000, &[]);
-        assert_eq!(empty.lufs_i, FLOOR_DB);
+        assert_eq!(empty.lufs_i, None);
+        assert_eq!((empty.peak_db, empty.centroid_hz), (None, None));
         assert!(empty.rows.is_empty());
     }
 }
