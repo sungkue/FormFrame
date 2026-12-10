@@ -8,6 +8,19 @@ use crate::{
 };
 use std::{io::Write, path::Path};
 
+/// Files a `passes: []` shot writes instead of frames; the first one set is its batch product.
+pub const TRACK_OUTPUTS: [&str; 5] = [
+    "camera_out",
+    "light_track_out",
+    "trajectory_out",
+    "state_out",
+    "events_out",
+];
+
+pub fn track_output(j: &J) -> Option<&str> {
+    TRACK_OUTPUTS.iter().find_map(|k| j[*k].s().ok())
+}
+
 pub(super) struct World {
     pub(super) clock: crate::vfx::Clock,
     pub(super) start: usize,
@@ -139,8 +152,20 @@ impl World {
         }
         if let Ok(p) = j["state_out"].s() {
             let paints: Vec<Option<&Materials>> = actors.iter().map(|a| a.paint.as_ref()).collect();
+            // the pose the last frame renders: spring chains / cloth from the physics bake included
+            let poses: Vec<_> = actors
+                .iter()
+                .map(|a| {
+                    let (mut world, place) = a.timeline.at(&a.model, clock.at(end as f64 / fps));
+                    if let Some(state) = a.snapshots.get(end - self.start) {
+                        a.physics.pose(state, &mut world, place);
+                    }
+                    (world, place)
+                })
+                .collect();
             let snap = crate::shot_world::snapshot(
                 &views_of(&actors, &specs, &labels),
+                &poses,
                 &world_fx,
                 &paints,
                 &lighting.local_at(scene, self, end)?,
@@ -171,23 +196,40 @@ impl World {
         )?;
         for (i, view) in views.iter().enumerate() {
             let f = self.start + i;
-            let sim_t = self.clock.at(f as f64 / fps);
+            let time = f as f64 / fps;
+            let sim_t = self.clock.at(time);
             let mut actors = obj([]);
             for (a, label) in scene.actors.iter().zip(&scene.labels) {
                 let place = a.timeline.at(&a.model, sim_t).1;
-                actors[label.as_str()] = obj([
+                let tr = place.decomp();
+                let mut row = obj([
                     ("pos", nums(place.1.a())),
-                    ("rot_xyzw", nums(place.decomp().q.a())),
+                    ("rot_xyzw", nums(tr.q.a())),
+                    ("scale", nums(tr.s.a())),
                 ]);
+                if let Some(track) = &a.flight {
+                    // the solver state at the time the anchor was sampled (`Timeline::at` quantizes)
+                    let s = track.sample(a.timeline.quantize(sim_t));
+                    row["flight"] = obj([
+                        ("vel_mps", nums(s.vel.a())),
+                        ("mass_kg", J::Num(s.mass)),
+                        ("throttle", J::Num(s.thrust)),
+                        ("rcs", nums(s.rcs_thruster_weights)),
+                    ]);
+                }
+                actors[label.as_str()] = row;
+            }
+            // the camera_out row (one definition of the reported camera), minus its frame keys
+            let mut camera = view.track(f, time, false);
+            if let J::Obj(m) = &mut camera {
+                m.remove("frame");
+                m.remove("time_s");
             }
             let row = obj([
                 ("frame", num(f)),
-                ("time_s", J::Num(f as f64 / fps)),
+                ("time_s", J::Num(time)),
                 ("actors", actors),
-                (
-                    "camera",
-                    obj([("pos", nums(view.eye.a())), ("target", nums(view.target.a()))]),
-                ),
+                ("camera", camera),
             ]);
             write!(file.file, "{}{}", if i == 0 { "" } else { "," }, row.dump())?;
         }

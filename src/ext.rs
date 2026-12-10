@@ -90,14 +90,22 @@ pub struct PhysicsStepResult {
 pub type WorldTransformFn = Arc<dyn Fn(f64) -> M + Send + Sync>;
 
 /// Solves a declarative `flight_6dof` block in memory (f64 RK4 + 2-stage shooting) and returns
-/// its rigid world transform track plus solve time in ms. Core `actors[].flight_6dof` and Pro
-/// `cosmos.flight` share this one engine; no keyframe files are written.
-pub fn flight_anchor(spec: &J) -> R<(WorldTransformFn, f64)> {
+/// its rigid world transform track, the solved samples (velocity, mass, throttle; read by
+/// `trajectory_out`) and solve time in ms. Core `actors[].flight_6dof` and Pro `cosmos.flight`
+/// share this one engine; no keyframe files are written.
+pub fn flight_anchor(
+    spec: &J,
+) -> R<(
+    WorldTransformFn,
+    Arc<crate::dynamics::flight_trajectory::InMemoryFlightTrack>,
+    f64,
+)> {
     use crate::dynamics::flight_trajectory::{parse_flight_spec, solve_flight_trajectory};
     let t0 = std::time::Instant::now();
-    let track = solve_flight_trajectory(&parse_flight_spec(spec)?)?;
+    let track = Arc::new(solve_flight_trajectory(&parse_flight_spec(spec)?)?);
     let ms = t0.elapsed().as_secs_f64() * 1e3;
-    Ok((Arc::new(move |t| track.transform_at(t)), ms))
+    let anchor = track.clone();
+    Ok((Arc::new(move |t| anchor.transform_at(t)), track, ms))
 }
 
 /// 3. Registers physics substep / 2-Way FSI / floating-origin actor coupling hooks.

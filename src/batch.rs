@@ -691,11 +691,12 @@ fn step_run(
         crate::forma::batch_output(&mut step, folder, &id)?
     } else if op == "shot" {
         if crate::shot::tracks_only(&step) {
-            std::path::PathBuf::from(
-                step["camera_out"]
-                    .s()
-                    .or_else(|_| step["light_track_out"].s())?,
-            )
+            std::path::PathBuf::from(crate::shot::track_output(&step).ok_or_else(|| {
+                format!(
+                    "a shot step with empty passes needs one of {}",
+                    crate::shot::TRACK_OUTPUTS.join(", ")
+                )
+            })?)
         } else {
             crate::shot::batch_path(&step, folder, &id)
         }
