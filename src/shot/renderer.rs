@@ -8,10 +8,11 @@ use crate::{
     json::*,
 };
 
-/// A fallback reason exists only on CPU; the GPU lease is held until the shot is done.
+/// A fallback reason exists only on CPU; the GPU lease is held until the shot is done and lent
+/// by the GPU session between frames.
 pub(super) enum Renderer {
     Cpu { fallback: Option<String> },
-    Gpu { caps: GpuCaps, _lease: GpuLease },
+    Gpu { caps: GpuCaps, lease: GpuLease },
 }
 
 impl Renderer {
@@ -81,10 +82,7 @@ impl Renderer {
                                     caps.max_tex_size
                                 ))
                             } else {
-                                Self::Gpu {
-                                    caps,
-                                    _lease: lease,
-                                }
+                                Self::Gpu { caps, lease }
                             }
                         }
                         Some((_, Err(reason))) => cpu(reason),
@@ -103,10 +101,7 @@ impl Renderer {
                             caps.max_tex_size
                         ));
                     }
-                    Self::Gpu {
-                        caps,
-                        _lease: lease,
-                    }
+                    Self::Gpu { caps, lease }
                 }
             }
         };
