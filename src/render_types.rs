@@ -412,7 +412,7 @@ pub(crate) fn ff_remember(key: &str, val: &str) {
     let _ = crate::contract_types::atomic_write(&ff_cache_file(), bytes.as_bytes());
 }
 /// Drops the cross-process ffmpeg cache so the next process re-probes the h264 encoder.
-/// Call when an encode with `codec("h264")` fails: the cached hardware encoder may be stale.
+/// Call when an encode with the cached `h264` choice fails: the cached hardware encoder may be stale.
 /// This process keeps its pick (OnceLock), so an in-process retry must name `libx264` explicitly.
 pub fn invalidate_encoder_cache() {
     *FF_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -538,10 +538,6 @@ pub fn codec_for(name: &str, w: usize, h: usize, allow_hw: bool) -> R<&'static [
         }
         _ => Ok(&["mpeg4", "-q:v", "3"]),
     }
-}
-/// `-c:v` args for `name`; `"h264"` is the auto chooser (probed hardware encoder, else libx264).
-pub fn codec(name: &str) -> R<&'static [&'static str]> {
-    codec_for(name, 256, 256, true)
 }
 #[cfg(test)]
 mod encoder_tests {
