@@ -181,6 +181,7 @@ fn bake_physics(
                         break;
                     }
                     req.pos = place.pt(req.bone.map_or(req.offset, |b| world[b].pt(req.offset)));
+                    req.frame = req.bone.map_or(place, |b| place.mul(world[b]));
                     next.next();
                 }
             }
