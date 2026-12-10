@@ -123,6 +123,47 @@ pub fn mem_budget_bytes() -> usize {
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(DEFAULT_MEM_BUDGET)
 }
+/// Byte shares of what a resident process keeps between requests. The total is `FORMFRAME_CACHE_MB`
+/// (MiB), else the room between one job's working-memory budget (`--mem-mb`) and the RAM warning line
+/// of `metrics`, so full caches plus a job at its budget reach that line and no further: the budget
+/// itself above two workers, 220 MB on a default one- or two-worker daemon. Each cache drops its least
+/// recently used (job records: oldest finished) entries to stay inside its share.
+pub struct CacheBudget {
+    pub models: usize,
+    pub gpu_resident: usize,
+    pub job_history: usize,
+}
+pub fn cache_budget() -> CacheBudget {
+    let total = std::env::var("FORMFRAME_CACHE_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or_else(
+            || ram_warn_bytes().saturating_sub(mem_budget_bytes()),
+            |mb| mb.saturating_mul(1 << 20),
+        );
+    CacheBudget {
+        models: total / 2,
+        gpu_resident: total / 4,
+        job_history: total / 4,
+    }
+}
+/// One cache's state, reported as `metrics.cache.<name>_{bytes,entries,evictions,budget_bytes}`;
+/// `evictions` counts every entry dropped (cap, idle TTL, changed file) since the process started.
+pub struct CacheUsage {
+    pub bytes: usize,
+    pub entries: usize,
+    pub evictions: u64,
+    pub budget: usize,
+}
+/// Process RAM above which `metrics.warnings` reports `RAM > N MB`.
+fn ram_warn_bytes() -> usize {
+    let mem_limit = mem_budget_bytes();
+    if threads() <= 2 && mem_limit <= DEFAULT_MEM_BUDGET {
+        500_000_000
+    } else {
+        mem_limit.saturating_mul(2).max(500_000_000)
+    }
+}
 pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
     match mem_mb {
         Some(mb) => mb.saturating_mul(1 << 20).max(DEFAULT_MEM_BUDGET),
@@ -583,7 +624,26 @@ pub fn default_renderer() -> &'static str {
     }
 }
 
+/// Time a request spent blocked instead of running; reported apart in `metrics`.
+pub enum Wait {
+    /// Async pool before a worker took the job, and compute/render/batch slots.
+    Queue,
+    /// The GPU lease held by another shot (`FORMFRAME_GPU_WAIT_S` bounds the `auto` wait).
+    Gpu,
+}
+pub fn waited(kind: Wait, d: std::time::Duration) {
+    M.with(|v| {
+        if let Some(m) = v.borrow_mut().as_mut() {
+            *match kind {
+                Wait::Queue => &mut m.queue_wait_s,
+                Wait::Gpu => &mut m.gpu_wait_s,
+            } += d.as_secs_f64();
+        }
+    });
+}
 struct Meter {
+    queue_wait_s: f64,
+    gpu_wait_s: f64,
     png_times: Option<(f64, f64)>,
     input_warnings: Vec<String>,
     visual_readability: Option<J>,
@@ -648,6 +708,8 @@ pub fn begin(full: bool) {
     let c = current_cpu();
     M.with(|v| {
         *v.borrow_mut() = Some(Meter {
+            queue_wait_s: 0.,
+            gpu_wait_s: 0.,
             png_times: None,
             input_warnings: Vec::new(),
             visual_readability: None,
@@ -804,12 +866,7 @@ pub fn end() -> J {
         if avg > limit || m.peak > limit {
             warnings.push(st("sampled CPU exceeds configured core budget"))
         }
-        let mem_limit = mem_budget_bytes();
-        let ram_warn = if threads() <= 2 && mem_limit <= DEFAULT_MEM_BUDGET {
-            500_000_000
-        } else {
-            mem_limit.saturating_mul(2).max(500_000_000)
-        };
+        let ram_warn = ram_warn_bytes();
         if m.os_peak.max(m.child_ram) > ram_warn {
             warnings.push(st(&format!("RAM > {} MB", ram_warn / 1_000_000)))
         }
@@ -822,6 +879,9 @@ pub fn end() -> J {
         warnings.extend(m.input_warnings.iter().map(|w| st(w)));
         let mut metrics = obj([
             ("wall_s", J::Num(dt)),
+            // slot and GPU waits fall inside wall_s; an async job's pool wait comes before it
+            ("queue_wait_s", J::Num(m.queue_wait_s)),
+            ("gpu_wait_s", J::Num(m.gpu_wait_s)),
             ("server_pid", num(std::process::id() as usize)),
             ("encoder_peak_bytes", num(m.child_ram)),
             ("cpu_avg_core_pct", J::Num(avg)),
