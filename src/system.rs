@@ -147,7 +147,7 @@ pub fn cache_budget() -> CacheBudget {
         job_history: total / 4,
     }
 }
-/// One cache's state, reported as `metrics.cache.<name>_{bytes,entries,evictions,budget_bytes}`;
+/// One cache's state, reported as `metrics.cache.<name>_{bytes,entries,evictions}` (budgets in `job-list`);
 /// `evictions` counts every entry dropped (cap, idle TTL, changed file) since the process started.
 pub struct CacheUsage {
     pub bytes: usize,
