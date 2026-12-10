@@ -1,4 +1,8 @@
+<div align="center">
+
 # FormFrame
+
+**Zero-dependency pure-Rust headless 3D CLI & library for AI agents, automated game pipelines, and cinematic physics rendering.**
 
 [![CI](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml/badge.svg)](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#requirements)
@@ -6,7 +10,43 @@
 [![GPU](https://img.shields.io/badge/Renderer%20Default-auto%20GPU%20%7C%20CPU%20Fallback-2EA44F?style=flat-square)](#why-formframe)
 [![License: AGPL-3.0-or-later | Commercial](https://img.shields.io/badge/license-AGPL--3.0--or--later%20%7C%20Commercial-blue?style=flat-square)](LICENSE)
 
-**Zero-dependency pure-Rust headless 3D CLI and library for AI agents, automated game pipelines, and video rendering — Windows, macOS (Apple Silicon & Intel), and Linux.**
+**English** · [한국어 (README.ko.md)](README.ko.md) · [AI Router (AGENTS.md)](AGENTS.md) · [30s Quickstart](#30-second-quickstart) · [41 Ops Map](#41-operations-map) · [Architecture](docs/ARCHITECTURE.md)
+
+</div>
+
+---
+
+## Featured Showcase: Starship 6-DOF Flight & Lookdev (Built with FormFrame)
+
+Procedural Starship/Booster models, **f64 RK4 6-DOF flight & orbital physics**, **AgX HDR tonemapping**, volumetric clouds, and custom GLSL shaders — all solved and rendered by FormFrame's pure-Rust pipeline.
+
+| **Hot Staging & Separation (`6-DOF`)** | **Mach 5.0 Re-entry Bow Shock** | **Mechazilla Tower Catch** |
+| :---: | :---: | :---: |
+| ![FormFrame Starship hot staging and booster separation](docs/showcase-starship-staging.gif) | ![FormFrame Starship Mach 5 reentry bow shock](docs/showcase-starship-reentry.gif) | ![FormFrame Super Heavy booster tower catch](docs/showcase-starship-catch.gif) |
+| *20 radial vent jets · f64 RK4 plume impingement* | *Billig blunt-body bow shock · ZEM/ZEV landing burn* | *13→3 engine switch · spring-damper carriage catch* |
+
+### Sub-Second Physics & GPU Render Speed
+
+Every physics solver and rendering pass runs natively in pure Rust with zero external crates — finishing in milliseconds to a few seconds:
+
+| Workload | Solver / Pipeline | Measured Time |
+| :--- | :--- | ---: |
+| **500 s Atmospheric 6-DOF Flight** (`120,000` RK4 steps, `dt = 1/240 s`) | `actors[].flight_6dof` (f64 RK4 + 2-stage shooting) | **`42.68 ms`** (`0.043 s`) |
+| **30 s Hyperbolic Orbital Periapsis** (`2,880` RK4 steps, `dt = 1/96 s`) | `actors[].flight_6dof` (multi-body gravity + burn) | **`4.42 ms`** (`0.004 s`) |
+| **120 Hz Secondary Physics + 120f MP4** (`540×960`, RTX 4070) | `shot --renderer gpu` (`spring_chains` / `cloth_sway` + NVENC) | **`0.61 s – 1.62 s`** (`5.52×` vs CPU) |
+| **Procedural 3D Modeling** (`box` / CSG / bevel / `forma eval`) | `forma` + `mesh-polish` | **`< 1 ms – few ms`** (`~1.3 s` full VFX shot) |
+| **Renderless Framing & Mesh QA** (`framing-qa` / `mesh-qa`) | BVH topology + composition gate | **`< 5 ms`** |
+
+### Engine Capabilities Showcase (PBR · Sumi-e NPR · Silhouette Mocap)
+
+| **PBR + AgX HDR + VFX Clash** | **Sumi-e NPR (`ink_wash_drama` + `ghost_trail`)** | **Silhouette ↔ 3D Rigged Motion Comparison** |
+| :---: | :---: | :---: |
+| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
+| *Directional shadows, bloom, bone-attached ribbons & OpenGL GPU / CPU parity* | *`look_preset: "ink_wash_drama"`, `outline.dry_brush`, `ink_puff` & `ghost_trail`* | *Zero-crate silhouette extraction synced with 120 Hz spring scarf & blade trails* |
+
+---
+
+## Overview
 
 FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedural Forma scripts) and outputs rigged, retopologized, texture-baked 3D models, rendered stills/MP4s, multi-shot cutscenes, and quantitative QA reports with SHA-256 receipts — all from a single native binary with zero external Cargo crates.
 
@@ -15,12 +55,7 @@ FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedur
 - **Auto GPU / CPU Rendering & VFX (`shot`, `start`, `shell`, `trails`)**: Default `--renderer auto` probes zero-crate OpenGL 4.3/3.3+ (`WGL`/`EGL`) first and falls back cleanly to bit-deterministic CPU (`--renderer cpu`), with HDR PBR, AgX/ACES/Hable tonemapping, volumetric clouds, terrain, instancing, NPR ink shaders, and 6 AOV passes.
 - **Cutscene Editing & Batch DAG (`edit`, `framing-qa`, `beat-detect`, `batch`)**: Multi-shot `xfade` & multi-track audio editing, renderless composition QA, audio beat sync, and parallel DAG batch execution over a persistent local daemon.
 
-> **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Router (AGENTS.md)](AGENTS.md) | Domain Modules ([modeling](docs/ai/modeling.md), [rigging](docs/ai/rigging.md), [motion](docs/ai/motion.md), [lookdev](docs/ai/lookdev.md), [cinematic](docs/ai/cinematic.md), [pipeline](docs/ai/pipeline.md)) | [GPU renderer](docs/ai/gpu.md) | [Optional VFX Craft Guide](docs/ai/vfx/GUIDE.md) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md) | [License (LICENSE)](LICENSE) | [Commercial License (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) | [CLA (CLA.md)](CLA.md) | [Third-Party Notices (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
-
-| **PBR + AgX HDR + VFX Clash** | **Sumi-e NPR (`ink_wash_drama` + `ghost_trail`)** | **Silhouette ↔ 3D Rigged Motion Comparison** |
-| :---: | :---: | :---: |
-| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
-| *Directional shadows, bloom, bone-attached ribbons & OpenGL GPU / CPU parity* | *`look_preset: "ink_wash_drama"`, `outline.dry_brush`, `ink_puff` & `ghost_trail`* | *Zero-crate silhouette extraction synced with 120 Hz spring scarf & blade trails* |
+> **Domain Docs**: [modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md) · [GPU renderer](docs/ai/gpu.md) · [VFX Craft Guide](docs/ai/vfx/GUIDE.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE) · [Commercial License](LICENSE-COMMERCIAL.md)
 
 ---
 
