@@ -434,41 +434,71 @@ impl Views {
             V::default()
         };
         // I9 camera order: auto start framing (camera open), camera.move, legacy shake, kicks, coverage focus
-        let (auto_frame, moves) = {
-            let t0 = clock.at(start as f64 / fps);
+        let (auto_frame, moves, track) = {
+            use super::camera_moves::{MoveKind, default_framing, default_move, follow_track};
             let framed: Vec<usize> = if scene.auto.camera {
                 let finite = |s: &&usize| scene.actor_bounds[**s].0.0.is_finite();
                 scene.subjects.iter().filter(finite).copied().collect()
             } else {
                 vec![]
             };
-            let frame_at = |s: usize, t: f64| {
+            let pose = |s: usize, f: usize| {
                 let a = &actors[s];
-                let (w, place) = a.timeline.at(&a.model, t);
-                let (lo, hi) = scene.actor_bounds[s];
-                SubjectFrame::from_actor(&a.model, &a.timeline.body, &w, place, lo, hi, None)
+                a.timeline.at(&a.model, clock.at(f as f64 / fps))
             };
-            let frames: Vec<SubjectFrame> = framed.iter().map(|&s| frame_at(s, t0)).collect();
             let mut moves = super::camera_moves::parse_moves(&j["camera"]["move"], start, end)?;
-            let fr = match (framed.as_slice(), frames.as_slice()) {
-                ([s0, ..], [first, ..]) => {
-                    if moves.is_empty() {
-                        let last = frame_at(*s0, clock.at(end as f64 / fps));
-                        let travel = (last.hips - first.hips).len();
-                        let h = (first.hi.1 - first.lo.1).max(0.25);
-                        moves.extend(super::camera_moves::default_move(
-                            travel, h, start, end, fps,
-                        ));
-                    }
-                    let aspect = sw.max(1) as f64 / sh.max(1) as f64;
-                    let fov = j["fov_deg"].opt_f(38.)?;
-                    Some(super::camera_moves::default_framing(
-                        &frames, aspect, fov, None,
-                    ))
+            // the followed actor (the first auto subject, else camera.subject_actor): its floor path, pelvis else
+            // placement, frames start..=end; only an auto camera or a follow move reads it
+            let lead = framed.first().copied().or((!actors.is_empty()).then_some(subj_idx));
+            let path: Vec<V> = match lead {
+                Some(s)
+                    if !framed.is_empty() || moves.iter().any(|m| m.kind == MoveKind::Follow) =>
+                {
+                    (start..=end)
+                        .map(|f| {
+                            let (w, place) = pose(s, f);
+                            let p = actors[s]
+                                .timeline
+                                .body
+                                .pelvis
+                                .map_or(place.1, |i| place.pt(w[i].1));
+                            V(p.0, 0., p.2)
+                        })
+                        .collect()
                 }
-                _ => None,
+                _ => vec![],
             };
-            (fr.map(|fr| (fr, framed)), moves)
+            if let ([s0, ..], true) = (framed.as_slice(), moves.is_empty()) {
+                let travel = path.iter().map(|p| (*p - path[0]).len()).fold(0., f64::max);
+                let (lo, hi) = scene.actor_bounds[*s0];
+                moves.extend(default_move(travel, (hi.1 - lo.1).max(0.25), start, end, fps));
+            }
+            let track = follow_track(&moves, &path, start, fps);
+            let fr = if framed.is_empty() {
+                None
+            } else {
+                let fov = j["fov_deg"].opt_f(38.)?;
+                // each subject's posed box over the shot's frames, in the frame the follow carries
+                let step = ((end - start) / 48).max(1);
+                let frames: Vec<SubjectFrame> = framed
+                    .iter()
+                    .map(|&s| {
+                        let corners = (start..=end).step_by(step).chain([end]).flat_map(|f| {
+                            let (w, place) = pose(s, f);
+                            let (lo, hi) = crate::coverage::mesh_box(&actors[s].model, &w, place);
+                            let off = track.get(f - start).copied().unwrap_or_default();
+                            [lo - off, hi - off]
+                        });
+                        let (lo, hi) = crate::coverage::hull(corners).unwrap_or(scene.actor_bounds[s]);
+                        let (w, place) = pose(s, start);
+                        let a = &actors[s];
+                        SubjectFrame::from_actor(&a.model, &a.timeline.body, &w, place, lo, hi, None)
+                    })
+                    .collect();
+                let aspect = sw.max(1) as f64 / sh.max(1) as f64;
+                Some(default_framing(&frames, aspect, fov, None))
+            };
+            (fr.map(|fr| (fr, framed)), moves, track)
         };
         let coverage = crate::coverage::Coverage::parse(j, &scene.labels, fps)?;
         let cast: Vec<crate::acting::CastRef> = if coverage.is_some() {
@@ -606,6 +636,7 @@ impl Views {
                 None
             };
             let mut coverage_cut = false;
+            let follow = track.get(f - start).map_or(follow, |&t| follow + t);
             let mut view = if fp_cfg.active {
                 fp_view_opt.unwrap()
             } else if let Some(cov) = &coverage {
@@ -624,6 +655,7 @@ impl Views {
                         fps,
                         &box_subject,
                     )?;
+                    let (eye, target) = (eye + follow, target + follow);
                     camera::look_at(eye, target, V::Y, v.fov, v.near, center, radius, sw, sh)?
                 }
             } else if mode == FollowMode::Chase {

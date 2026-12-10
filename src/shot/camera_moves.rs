@@ -113,7 +113,8 @@ pub(crate) fn default_framing(
 }
 
 /// `camera.move` kinds. `amount` units: push_in / pull_out a fraction of the eye-target distance, orbit and crane
-/// degrees, truck subject heights, handheld a scale, follow a spring rate in Hz.
+/// degrees, truck subject heights, handheld a scale, follow the rate in Hz above which the followed path's wobble is
+/// smoothed out (`follow_track`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MoveKind {
     Static,
@@ -225,12 +226,18 @@ pub(crate) fn parse_moves(j: &J, start: usize, end: usize) -> R<Vec<CameraMove>>
             let amount = m["amount"].opt_f(kind.default_amount())?;
             if kind == MoveKind::Follow && amount <= 0. {
                 return fail(&format!(
-                    "{}: got {amount}, accepted a follow spring rate above 0 Hz",
+                    "{}: got {amount}, accepted a follow smoothing rate above 0 Hz",
                     at("amount")
                 ));
             }
             let curve = if m["curve"] == J::Null {
                 st("ease_in_out")
+            } else if kind == MoveKind::Follow {
+                return fail(&format!(
+                    "{}: got {}, accepted none: follow has no progress curve",
+                    at("curve"),
+                    m["curve"].got()
+                ));
             } else {
                 m["curve"].clone()
             };
@@ -251,7 +258,7 @@ pub(crate) fn parse_moves(j: &J, start: usize, end: usize) -> R<Vec<CameraMove>>
 /// about the target by amount u deg and the target by 0.25 H u (H = subject height, at least 0.25 m); truck shifts eye
 /// and target along the camera's right by amount H u; handheld adds `handheld_drift`'s noise (seed 13) at 0.004 m
 /// per metre of distance x amount, 0.42 Hz, between start and end (no roll: this stage carries no up vector).
-/// static and follow leave the camera (follow is `follow_actor`'s spring). `fps` turns frames into noise time.
+/// static and follow leave the camera (follow is `follow_track`'s offset). `fps` turns frames into noise time.
 /// Returns (eye, target); fails only on a curve `parse_moves` did not check.
 pub(crate) fn apply_moves(
     moves: &[CameraMove],
@@ -326,7 +333,34 @@ pub(crate) fn apply_moves(
     Ok((eye, target))
 }
 
-/// 1D gradient noise in -1..1 (the `handheld_drift` noise; camera.rs keeps a copy until R3-01 moves its caller here).
+/// The first follow move's offset for the eye and target of frames `start..start + path.len()`: `path` (the followed
+/// actor's floor path, one point per frame from `start`) averaged over a triangle window of half-width 1 / amount s
+/// (zero response at `amount` Hz: a gait cycle that fast or faster leaves no shake, a steady walk no lag), read at the
+/// frame clamped into the move and less its value at the move's start. Empty without a follow move or a path; the
+/// move's `curve` does not apply.
+pub(crate) fn follow_track(moves: &[CameraMove], path: &[V], start: usize, fps: f64) -> Vec<V> {
+    let (Some(m), Some(last)) = (
+        moves.iter().find(|m| m.kind == MoveKind::Follow),
+        path.len().checked_sub(1),
+    ) else {
+        return vec![];
+    };
+    let half = (fps / m.amount).round().max(1.) as i64;
+    let smooth = |i: i64| {
+        let (sum, w) = (1 - half..half).fold((V::default(), 0.), |(sum, w), k| {
+            let wk = 1. - k.abs() as f64 / half as f64;
+            let p = path[(i + k).clamp(0, last as i64) as usize];
+            (sum + p * wk, w + wk)
+        });
+        sum * (1. / w)
+    };
+    let at = |f: f64| (f - start as f64).round().clamp(0., last as f64) as i64;
+    let (s, e) = (at(m.frames[0]), at(m.frames[1]));
+    let base = smooth(s);
+    (0..=last as i64).map(|i| smooth(i.clamp(s, e)) - base).collect()
+}
+
+/// 1D gradient noise in -1..1 (the `handheld_drift` noise).
 pub(super) fn perlin1d(x: f64, seed: u32) -> f64 {
     let grad = |ix: i64| -> f64 {
         let mut h =
@@ -371,7 +405,7 @@ pub(crate) fn default_move(
 }
 
 /// `result.auto.camera` (<= 160 B): `yaw`, `pitch`, `fov` (deg), `dist` (m), `target` (m) of `framing`, `offset` (its
-/// screen_offset, only when nonzero), `subjects` (actor indices), `move` (kinds joined by '+', only with moves),
+/// screen_offset, only when nonzero), `subjects` (actor indices), `move` ("kind:amount" joined by '+', only with moves),
 /// `peak` = [largest eye speed m/s, largest view turn rate deg/s] between consecutive `views` at `fps`.
 pub(crate) fn auto_entry(
     framing: &Framing,
@@ -401,7 +435,10 @@ pub(crate) fn auto_entry(
         entry["offset"] = nums(framing.screen_offset);
     }
     if !moves.is_empty() {
-        let kinds: Vec<&str> = moves.iter().map(|m| m.kind.name()).collect();
+        let kinds: Vec<String> = moves
+            .iter()
+            .map(|m| format!("{}:{}", m.kind.name(), round(m.amount, 100.)))
+            .collect();
         entry["move"] = st(&kinds.join("+"));
     }
     entry
@@ -519,6 +556,34 @@ mod tests {
         let yaw = (e_mid.0 - target.0).atan2(e_mid.2 - target.2).to_degrees();
         assert!((yaw - 45.).abs() < 1e-9, "{yaw}");
         Ok(())
+    }
+
+    #[test]
+    fn follow_tracks_a_steady_walk_without_lag_and_drops_the_gait_wobble() {
+        // 1.5 m/s along +Z at 30 fps with a 1 Hz, 5 cm sway along X; follow 1 Hz over frames 10..=100
+        let path: Vec<V> = (0..=120)
+            .map(|f| {
+                let t = f as f64 / 30.;
+                V(0.05 * (std::f64::consts::TAU * t).sin(), 0., 1.5 * t)
+            })
+            .collect();
+        let follow = CameraMove {
+            kind: MoveKind::Follow,
+            amount: 1.,
+            frames: [10., 100.],
+            curve: st("ease_in_out"),
+        };
+        let track = follow_track(&[follow], &path, 0, 30.);
+        assert_eq!(track.len(), path.len());
+        assert_eq!(track[5].a(), [0.; 3], "held before the move");
+        // away from the shot ends the window sees no clamped samples: the walk exactly, the sway gone
+        for f in 40..=70 {
+            let d = track[f] - track[40];
+            assert!((d.2 - 1.5 * (f - 40) as f64 / 30.).abs() < 1e-9, "f{f}: {d:?}");
+            assert!(d.0.abs() < 1e-9, "sway left in f{f}: {d:?}");
+        }
+        assert_eq!(track[110].a(), track[100].a(), "held after the move");
+        assert!(follow_track(&[], &path, 0, 30.).is_empty());
     }
 
     #[test]
