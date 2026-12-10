@@ -1,5 +1,5 @@
 //! In-memory f64 6-DOF flight / orbit integrator: variable-mass burns, point-mass gravity, drag, PD attitude with RCS limits, and 2-stage (3-DOF coarse, then 6-DOF fine) target shooting.
-//! Body frame: +Y is the nose and thrust axis; body rates `w` are in the body frame and `q` rotates body to world (`q_dot = 1/2 q (w, 0)`).
+//! Body frame: `forward_axis` (default +Y) is the nose and thrust axis; body rates `w` are in the body frame and `q` rotates body to world (`q_dot = 1/2 q (w, 0)`).
 use crate::json::J;
 use crate::math::{M, Q, Tr, V};
 use crate::{R, fail};
@@ -36,10 +36,16 @@ pub enum FlightTarget {
 
 #[derive(Clone, Debug)]
 pub struct FlightTrajectorySpec {
+    /// Actor time at which the solve starts; sample times count from it.
+    pub t0: f64,
     pub dt: f64,
     pub duration: f64,
     pub pos0: V,
     pub vel0: V,
+    /// Body-frame nose / thrust axis (unit).
+    pub nose: V,
+    /// Initial attitude (body to world) before the nose is turned onto `launch_dir`; it fixes the roll.
+    pub attitude: Q,
     /// Initial nose / thrust axis (world, unit); the shooter adjusts its pitch toward the target.
     pub launch_dir: V,
     pub dry_mass: f64,
@@ -88,13 +94,16 @@ pub struct ShootReport {
 
 #[derive(Clone, Debug)]
 pub struct InMemoryFlightTrack {
+    /// Actor time of `samples[0]`.
+    pub t0: f64,
     pub samples: Vec<FlightSample>,
     pub shoot: ShootReport,
 }
 
 impl InMemoryFlightTrack {
-    /// O(log N) interpolated state at `t` (clamped to the track; slerp for `rot`).
+    /// O(log N) interpolated state at actor time `t` (clamped to the track; slerp for `rot`).
     pub fn sample(&self, t: f64) -> FlightSample {
+        let t = t - self.t0;
         let s = &self.samples;
         let i = s.partition_point(|x| x.t <= t);
         if i == 0 {
@@ -154,6 +163,7 @@ fn num(j: &J, k: &str, d: f64, min: f64) -> R<f64> {
 
 /// Parses the declarative `flight_6dof` JSON block (boundary validation lives here).
 pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
+    let t0 = num(j, "t0", 0., 0.)?;
     let dt = num(j, "dt_s", 0.01, 0.)?;
     let duration = j["duration_s"].f()?;
     if dt <= 0. || !duration.is_finite() || duration <= 0. {
@@ -168,7 +178,9 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
     if thrust > 0. && isp <= 0. {
         return fail("flight_6dof isp_s must be > 0 when thrust_n > 0");
     }
-    let launch = v3(j, "launch_dir", [0., 1., 0.])?;
+    let nose = crate::dynamics::solver6dof::forward_axis(j["forward_axis"].s().unwrap_or("+y"))?;
+    let attitude = crate::dynamics::solver6dof::euler_xyz_rad(v3(j, "rot_deg", [0.; 3])?);
+    let launch = v3(j, "launch_dir", attitude.rot(nose).a())?;
     if launch.len() < 1e-9 {
         return fail("flight_6dof launch_dir must be non-zero");
     }
@@ -202,6 +214,17 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         }
         v
     };
+    let fuel_mass = num(j, "fuel_mass_kg", 0., 0.)?;
+    if thrust > 0. && fuel_mass <= 0. {
+        let burn_s: f64 = burns
+            .iter()
+            .map(|b| b.throttle * (b.t_end.min(duration) - b.t_start.max(0.)).max(0.))
+            .sum();
+        return fail(&format!(
+            "flight_6dof thrust_n > 0 burns propellant but fuel_mass_kg is 0, so the engine never fires; the burns need {:.6} kg (thrust_n * burn seconds / (isp_s * 9.80665)). Set fuel_mass_kg, or omit thrust_n for an unpowered flight",
+            thrust * burn_s / (isp * G0)
+        ));
+    }
     let mut bodies = vec![];
     if j["bodies"] != J::Null {
         for b in j["bodies"].items()? {
@@ -238,13 +261,16 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         return fail("flight_6dof target needs position or periapsis_altitude_m");
     };
     Ok(FlightTrajectorySpec {
+        t0,
         dt,
         duration,
         pos0: v3(j, "position", [0.; 3])?,
         vel0: v3(j, "velocity", [0.; 3])?,
+        nose,
+        attitude,
         launch_dir: launch.unit(),
         dry_mass,
-        fuel_mass: num(j, "fuel_mass_kg", 0., 0.)?,
+        fuel_mass,
         thrust,
         isp,
         burns,
@@ -533,7 +559,7 @@ struct D2 {
 
 /// PD attitude torque in the body frame, clamped per axis to `rcs_torque` (only called when it is > 0).
 fn torque(sp: &FlightTrajectorySpec, q: Q, w: V, cmd: V) -> V {
-    let nose = q.rot(V::Y);
+    let nose = q.rot(sp.nose);
     let ew = if nose.dot(cmd) < -0.999_999 {
         nose.perp()
     } else {
@@ -549,7 +575,7 @@ fn torque(sp: &FlightTrajectorySpec, q: Q, w: V, cmd: V) -> V {
 
 fn deriv(sp: &FlightTrajectorySpec, s: &S2, f: f64, md: f64, cmd: V) -> D2 {
     let ideal = sp.rcs_torque <= 0.;
-    let nose = if ideal { cmd } else { s.q.rot(V::Y) };
+    let nose = if ideal { cmd } else { s.q.rot(sp.nose) };
     let dv = accel(sp, s.p, s.v, s.m, nose * f);
     if ideal {
         return D2 {
@@ -622,9 +648,13 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
         return Err("flight_6dof needs finite dt > 0 and duration > 0".into());
     }
     let n = (spec.duration / spec.dt).ceil();
-    if n > 20_000_000. {
-        return Err("flight_6dof step count exceeds 20 million".into());
-    }
+    crate::dynamics::check_track_size(
+        "flight_6dof",
+        n + 1.,
+        std::mem::size_of::<FlightSample>(),
+        "raise dt_s or shorten duration_s",
+    )
+    .map_err(|e| e.to_string())?;
     if let FlightTarget::Periapsis { body, .. } = spec.target
         && body >= spec.bodies.len()
     {
@@ -634,10 +664,12 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
     let shoot = shoot(spec);
     let cmd = pitched(spec, basis(spec).0, shoot.pitch_rad);
     let ideal = spec.rcs_torque <= 0.;
+    let aim = if ideal { cmd } else { spec.launch_dir };
     let mut st = S2 {
         p: spec.pos0,
         v: spec.vel0,
-        q: Q::arc(V::Y, if ideal { cmd } else { spec.launch_dir }),
+        // Turn the nose of the initial attitude onto the aim by the shortest arc, keeping its roll.
+        q: Q::arc(spec.attitude.rot(spec.nose), aim) * spec.attitude,
         w: V::default(),
         m: spec.dry_mass + spec.fuel_mass,
     };
@@ -680,7 +712,11 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
         thrust: thr,
         rcs_thruster_weights: rcs_weights(spec, &st, cmd),
     });
-    Ok(InMemoryFlightTrack { samples, shoot })
+    Ok(InMemoryFlightTrack {
+        t0: spec.t0,
+        samples,
+        shoot,
+    })
 }
 
 #[cfg(test)]
@@ -689,10 +725,13 @@ mod tests {
 
     fn base() -> FlightTrajectorySpec {
         FlightTrajectorySpec {
+            t0: 0.,
             dt: 0.01,
             duration: 2.,
             pos0: V::default(),
             vel0: V::default(),
+            nose: V::Y,
+            attitude: Q::default(),
             launch_dir: V::Y,
             dry_mass: 1.,
             fuel_mass: 0.,
@@ -857,6 +896,54 @@ mod tests {
                 .iter()
                 .all(|w| (0. ..=1.).contains(w))
         }));
+    }
+
+    fn spec(json: &str) -> R<FlightTrajectorySpec> {
+        parse_flight_spec(&crate::json::parse(json.as_bytes())?)
+    }
+
+    #[test]
+    fn thrust_without_fuel_is_rejected_with_the_needed_mass() {
+        let e = spec(r#"{"duration_s": 2, "dry_mass_kg": 1, "thrust_n": 10, "isp_s": 300}"#)
+            .unwrap_err()
+            .to_string();
+        // 10 N for the 2 s default burn at isp 300: 20 / (300 * 9.80665) kg.
+        assert!(e.contains("fuel_mass_kg") && e.contains("0.006798"), "{e}");
+        assert!(spec(r#"{"duration_s": 2, "dry_mass_kg": 1}"#).is_ok());
+    }
+
+    #[test]
+    fn rot_deg_and_forward_axis_set_the_initial_nose() -> R<()> {
+        // Rz(-90) turns the default +Y nose onto +X; thrust then pushes along +X.
+        let s = spec(
+            r#"{"duration_s": 2, "dry_mass_kg": 1, "fuel_mass_kg": 1, "thrust_n": 10, "rot_deg": [0, 0, -90]}"#,
+        )?;
+        assert!(
+            (s.launch_dir - V(1., 0., 0.)).len() < 1e-9,
+            "{:?}",
+            s.launch_dir
+        );
+        let tr = solve_flight_trajectory(&s)?;
+        let first = tr.samples[0].rot.rot(V::Y);
+        let end = tr.samples.last().unwrap().pos;
+        assert!((first - V(1., 0., 0.)).len() < 1e-9, "nose {first:?}");
+        assert!(end.0 > 9.0 && end.1.abs() < 1e-6, "end {end:?}");
+        let z = spec(r#"{"duration_s": 2, "dry_mass_kg": 1, "forward_axis": "-z"}"#)?;
+        assert!((z.launch_dir - V(0., 0., -1.)).len() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn t0_holds_the_initial_state_until_the_solve_starts() {
+        let s = FlightTrajectorySpec {
+            t0: 1.5,
+            vel0: V(4., 0., 0.),
+            ..base()
+        };
+        let tr = solve_flight_trajectory(&s).unwrap();
+        assert!(tr.sample(0.).pos.len() < 1e-12);
+        assert!(tr.sample(1.5).pos.len() < 1e-12);
+        assert!((tr.sample(2.5).pos.0 - 4.).abs() < 1e-9);
     }
 
     #[cfg(not(debug_assertions))]

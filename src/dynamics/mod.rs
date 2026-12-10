@@ -12,6 +12,22 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+/// Both 6-DOF solvers keep every step in memory, so a track must fit the job's working-memory
+/// budget (`--mem-mb`); that, not a fixed duration, is their length limit.
+pub(crate) fn check_track_size(what: &str, steps: f64, step_bytes: usize, fix: &str) -> R<()> {
+    let need = steps * step_bytes as f64;
+    let budget = crate::system::mem_budget_bytes() as f64;
+    if need > budget {
+        let mb = |b: f64| b / (1 << 20) as f64;
+        return fail(&format!(
+            "{what} keeps {steps:.0} steps x {step_bytes} B = {:.0} MB, over the {:.0} MB working-memory budget; {fix} or raise --mem-mb",
+            mb(need),
+            mb(budget)
+        ));
+    }
+    Ok(())
+}
+
 pub struct DynamicsOutput {
     pub arc_metrics_json: J,
     pub dynamics_json: J,

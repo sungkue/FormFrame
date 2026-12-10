@@ -308,7 +308,9 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             })
             .collect()
     } else {
-        let dur_req = j["solve_6dof"]["duration_s"].opt_f(5.0)?;
+        // The clip covers the solve's start offset too (solve_6dof.t0).
+        let dur_req =
+            j["solve_6dof"]["t0"].opt_f(0.0)? + j["solve_6dof"]["duration_s"].opt_f(5.0)?;
         let mut last = (dur_req * fps).round().max(max_morph_f as f64);
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1) as f64);
@@ -480,7 +482,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if !matches!(compose_mode, "replace" | "compose") {
             return fail("solve_6dof.mode must be 'replace' or 'compose'");
         }
-        let dur = (n.saturating_sub(1) as f64) / fps;
+        let dur = (n.saturating_sub(1) as f64) / fps - spec["t0"].opt_f(0.0)?;
         let traj = crate::dynamics::solver6dof::solve(spec, fps, dur)?;
         let frame_trs = traj.sample_frames(fps, n);
         for (pose, &tr) in poses.iter_mut().zip(&frame_trs) {
