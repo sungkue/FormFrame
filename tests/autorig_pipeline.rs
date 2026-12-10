@@ -266,6 +266,47 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
         r#"{"op":"retarget","model":"geodesic.glb","tracks":"tracks.json","clip":"Step","output":"retargeted.glb","fps":30}"#,
     );
     assert_eq!(ret.get("result").get("frames").as_f64(), 2.0);
+    // ik_targets: a goal on the hand itself is in reach; one 5 m out is reported and warned.
+    let ik_job = |out: &str, goal: &str| {
+        format!(
+            r#"{{"op":"retarget","model":"geodesic.glb","tracks":"tracks.json","clip":"Step","output":"{out}","fps":30,
+                "ik_targets":[{{"bones":["upper_arm.L","forearm.L","hand.L"],{goal}}}]}}"#
+        )
+    };
+    let (_, held) = run_cli_parsed(
+        &dir,
+        Some(1),
+        &ik_job("held.glb", r#""target_bone":"hand.L""#),
+    );
+    let r = held.get("result");
+    assert_eq!(
+        r.get("ik_report").as_arr()[0].get("unreachable_deficit_m"),
+        &Val::Null,
+        "{r:?}"
+    );
+    assert!(
+        !r.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with("ik_targets[0]")),
+        "{r:?}"
+    );
+    let (_, far) = run_cli_parsed(
+        &dir,
+        Some(1),
+        &ik_job("far.glb", r#""target_pos":[5,1.4,0]"#),
+    );
+    let r = far.get("result");
+    let row = &r.get("ik_report").as_arr()[0];
+    assert!(row.get("unreachable_deficit_m").as_f64() > 3.0, "{row:?}");
+    assert_eq!(row.get("unreachable_frames").as_str(), "0-1", "{row:?}");
+    assert!(
+        r.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with("ik_targets[0]: target out of reach")),
+        "{r:?}"
+    );
     let (_, sc) = run_cli_parsed(
         &dir,
         Some(1),

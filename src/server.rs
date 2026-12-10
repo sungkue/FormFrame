@@ -616,6 +616,13 @@ impl Runtime {
                 _ => None,
             };
             if let Some(data) = data {
+                // one list to read before running: the preview's (result-shaped, so it keeps its
+                // own for batch) ahead of the cost lines attached next
+                if let Ok(lines) = data["warnings"].items()
+                    && !lines.is_empty()
+                {
+                    plan["warnings"] = arr(lines.iter().cloned());
+                }
                 plan["preview"] = data
             }
             crate::cost::attach(&mut plan, crate::cost::estimate(job));
