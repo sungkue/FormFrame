@@ -3415,6 +3415,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if preset != J::Null {
         result["preset_applied"] = preset;
     }
+    for (source, fragment) in rendered.ext_fragments {
+        crate::ext::merge_fragment(&mut result, &source, fragment)?;
+    }
     Ok(result)
 }
 struct ShotStaticMap {
@@ -3936,6 +3939,7 @@ fn prepare_gpu_frame(
     actor_motions: Vec<crate::film::ActorMotionSpan>,
     local: Vec<crate::render_types::LocalLight>,
     actors: &[Actor],
+    labels: &[String],
     effects: &crate::vfx::Effects,
     fluid_system: &crate::fluid2d::FluidSystem,
     clock: &crate::vfx::Clock,
@@ -4064,8 +4068,10 @@ fn prepare_gpu_frame(
             });
         };
     let mut node_offset = 0usize;
-    for (actor_idx, a) in actors.iter().enumerate() {
+    let mut ext_actors: Vec<(&str, M)> = Vec::with_capacity(actors.len());
+    for ((actor_idx, a), label) in actors.iter().enumerate().zip(labels) {
         let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
+        ext_actors.push((label.as_str(), place));
         let frame_paint = world_fx.paint(actor_idx, f, a.paint.as_ref());
         let state = a.snapshots.get(i);
         if let Some(state) = state {
@@ -4465,7 +4471,14 @@ fn prepare_gpu_frame(
             impact_shock,
             ext_frames: ext_passes
                 .iter()
-                .map(|p| p.prepare_frame(f, view.eye))
+                .map(|p| {
+                    p.prepare_frame(&crate::ext::FrameSample {
+                        frame: f,
+                        time_s: clock.at(time),
+                        eye: view.eye,
+                        actors: &ext_actors,
+                    })
+                })
                 .collect(),
         },
         pose2d_img,
