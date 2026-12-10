@@ -369,8 +369,10 @@ pub fn ffmpeg_filter_complex_file_flag() -> &'static str {
         filter_complex_file_flag_from_version(&out)
     })
 }
-/// `-c:v` args for `name`; `"h264"` is the auto chooser (probed hardware encoder, else libx264).
-pub fn codec(name: &str) -> R<&'static [&'static str]> {
+/// `-c:v` args for `name`; `"h264"` picks the probed hardware encoder when `allow_hw` is true
+/// and dimensions are at least `160x64` (hardware H.264 encoders such as NVENC reject tiny frames),
+/// otherwise the software H.264 chain (`libx264` -> `h264_mf` -> `mpeg4`).
+pub fn codec_for(name: &str, w: usize, h: usize, allow_hw: bool) -> R<&'static [&'static str]> {
     let query_encoders = || -> R<String> {
         let info = crate::system::child_output(Command::new(ffmpeg()).args([
             "-nostdin",
@@ -383,7 +385,13 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
         Ok(String::from_utf8_lossy(&info.stdout).into_owned())
     };
     match name {
-        "h264" => Ok(crate::gpu::resident_cache::resolve_optimal_h264_encoder()),
+        "h264" => {
+            if !allow_hw || w < 160 || h < 64 {
+                Ok(crate::gpu::resident_cache::resolve_cpu_h264_encoder())
+            } else {
+                Ok(crate::gpu::resident_cache::resolve_optimal_h264_encoder())
+            }
+        }
         "h264_nvenc" => {
             let encoders = query_encoders()?;
             if lists_encoder(&encoders, "h264_nvenc") {
@@ -418,6 +426,10 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
         }
         _ => Ok(&["mpeg4", "-q:v", "3"]),
     }
+}
+/// `-c:v` args for `name`; `"h264"` is the auto chooser (probed hardware encoder, else libx264).
+pub fn codec(name: &str) -> R<&'static [&'static str]> {
+    codec_for(name, 256, 256, true)
 }
 #[cfg(test)]
 mod encoder_tests {
