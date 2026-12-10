@@ -691,6 +691,7 @@
           "type": "number"
         },
         "floor_color": {
+          "description": "Floor albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "meters_per_unit": {
@@ -1130,6 +1131,7 @@
           "type": "number"
         },
         "floor_color": {
+          "description": "Floor albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "background": {
@@ -3011,6 +3013,7 @@
           "type": "number"
         },
         "floor_color": {
+          "description": "Floor albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "background": {
@@ -3176,6 +3179,7 @@
                             "type": "boolean"
                           },
                           "bg_color": {
+                            "description": "Panel background, sRGB 0..255 (display value; not 0..1).",
                             "type": "array",
                             "items": {
                               "type": "integer",
@@ -3523,6 +3527,7 @@
           "type": "number"
         },
         "floor_color": {
+          "description": "Floor albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "background": {
@@ -4502,6 +4507,7 @@
           "uniqueItems": true
         },
         "bg_color": {
+          "description": "Background, sRGB 0..255 (display value; not 0..1).",
           "type": "array",
           "items": {
             "type": "integer",
@@ -6646,6 +6652,7 @@
       ]
     },
     "film_color": {
+      "description": "sRGB 0..255 (display value; not 0..1).",
       "type": "array",
       "minItems": 3,
       "maxItems": 3,
@@ -6939,6 +6946,7 @@
           "type": "number"
         },
         "floor_color": {
+          "description": "Floor albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "background": {
@@ -8022,8 +8030,8 @@
               "lifetime_frames": {"type": "integer", "minimum": 1, "default": 8},
               "sample_fps": {"type": "number", "exclusiveMinimum": 0},
               "subdivisions": {"type": "integer", "minimum": 1, "maximum": 16, "default": 4},
-              "color": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 3, "maxItems": 3},
-              "tip_color": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 3, "maxItems": 3},
+              "color": {"description": "Ribbon base color, linear >=0 (1 = white; not 0..255), multiplied by intensity; used as display sRGB in legacy (non-PBR) shots.", "type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 3, "maxItems": 3},
+              "tip_color": {"description": "Ribbon tip color (default color), linear >=0 (1 = white; not 0..255); used as display sRGB in legacy (non-PBR) shots.", "type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 3, "maxItems": 3},
               "intensity": {"type": "number", "minimum": 0, "maximum": 50},
               "opacity": {"type": "number", "minimum": 0, "maximum": 1},
               "blend": {"enum": ["add", "alpha"]},
@@ -8687,6 +8695,7 @@
               "maximum": 0.5
             },
             "highlight_tint": {
+              "description": "Worn-edge albedo multiplier, linear 0..1 (not 0..255).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -9379,6 +9388,7 @@
           "type": "string"
         },
         "bg_color": {
+          "description": "Background, sRGB 0..255 (display value; not 0..1).",
           "type": "array",
           "items": {
             "type": "integer",
@@ -9740,6 +9750,7 @@
           }
         },
         "bg_color": {
+          "description": "Background, sRGB 0..255 (display value; not 0..1).",
           "type": "array",
           "items": {
             "type": "integer",
@@ -9941,6 +9952,7 @@
           "description": "World position; with attach_actor or attach_bone, local to that frame (pos + offset is transformed)."
         },
         "color": {
+          "description": "Light color, linear HDR >=0 (1 = white; brighter above 1; not 0..255), multiplied by intensity.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "intensity": {
@@ -10001,6 +10013,7 @@
           "description": "World position; with attach_actor or attach_bone, local to that frame (pos + offset is transformed)."
         },
         "color": {
+          "description": "Light color, linear HDR >=0 (1 = white; brighter above 1; not 0..255), multiplied by intensity.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "intensity": {
@@ -10075,6 +10088,7 @@
           "$ref": "#/$defs/shot_vector"
         },
         "color": {
+          "description": "Light color, linear HDR >=0 (1 = white; brighter above 1; not 0..255), multiplied by intensity.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "intensity": {
@@ -10121,6 +10135,7 @@
           "$ref": "#/$defs/shot_vector"
         },
         "color": {
+          "description": "Light color, linear HDR >=0 (1 = white; brighter above 1; not 0..255), multiplied by intensity.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "intensity": {
@@ -10366,9 +10381,11 @@
               "type": "boolean"
             },
             "warm_highlights": {
+              "description": "Highlight multiplier, linear >=0 (1 = neutral).",
               "$ref": "#/$defs/film_linear_rgb"
             },
             "cool_shadows": {
+              "description": "Shadow multiplier, linear >=0 (1 = neutral).",
               "$ref": "#/$defs/film_linear_rgb"
             },
             "shadow_strength": {
@@ -10427,9 +10444,11 @@
           ]
         },
         "color": {
+          "description": "Base color (albedo), linear >=0 (1 = white; not 0..255).",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "secondary_color": {
+          "description": "Second procedural color, linear >=0 (1 = white; not 0..255).",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "roughness": {
@@ -10443,6 +10462,7 @@
           "maximum": 1
         },
         "emissive": {
+          "description": "Emitted light, linear HDR >=0 (1 = white; brighter above 1; not 0..255).",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "bump_strength": {
@@ -10507,6 +10527,7 @@
           "maximum": 1
         },
         "edge_color": {
+          "description": "Worn-edge color, linear >=0 (1 = white; not 0..255).",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "edge_width": {
@@ -10555,6 +10576,7 @@
           "minLength": 1
         },
         "emissive": {
+          "description": "Emitted light, linear HDR >=0 (1 = white; brighter above 1; not 0..255).",
           "type": "array",
           "items": {
             "type": "number",
@@ -10564,6 +10586,7 @@
           "maxItems": 3
         },
         "color": {
+          "description": "Base color (albedo), linear >=0 (1 = white; not 0..255).",
           "type": "array",
           "items": {
             "type": "number",
@@ -10775,6 +10798,7 @@
           "type": "number"
         },
         "color": {
+          "description": "Ink color, linear >=0 (1 = white; not 0..255).",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "opacity": {
@@ -11260,6 +11284,7 @@
           "maximum": 16
         },
         "color": {
+          "description": "Trail base color, linear 0..1 (not 0..255), multiplied by intensity; used as display sRGB in legacy (non-PBR) shots.",
           "type": "array",
           "items": {
             "type": "number",
@@ -11270,6 +11295,7 @@
           "maxItems": 3
         },
         "tip_color": {
+          "description": "Trail tip color (default color), linear 0..1 (not 0..255); used as display sRGB in legacy (non-PBR) shots.",
           "type": "array",
           "items": {
             "type": "number",
@@ -11301,6 +11327,7 @@
           "maximum": 1
         },
         "edge_color": {
+          "description": "Edge color, linear 0..1 (not 0..255); used as display sRGB in legacy (non-PBR) shots.",
           "type": "array",
           "items": {
             "type": "number",
@@ -11426,6 +11453,7 @@
           "maxItems": 2
         },
         "color": {
+          "description": "[start, end] colors over particle life, each linear 0..1 (not 0..255), multiplied by intensity; used as display sRGB in legacy (non-PBR) shots.",
           "type": "array",
           "items": {
             "type": "array",
@@ -11471,6 +11499,7 @@
           "maximum": 1
         },
         "edge_color": {
+          "description": "Edge color, linear 0..1 (not 0..255); used as display sRGB in legacy (non-PBR) shots.",
           "type": "array",
           "items": {
             "type": "number",
@@ -11780,6 +11809,7 @@
           "maximum": 16
         },
         "tint": {
+          "description": "Newest ghost tint, linear HDR 0..5 (not 0..255), multiplied by intensity; used as display sRGB in legacy (non-PBR) shots.",
           "type": "array",
           "items": {
             "type": "number",
@@ -11790,6 +11820,7 @@
           "maxItems": 3
         },
         "end_tint": {
+          "description": "Oldest ghost tint (default tint*0.5), linear HDR 0..5 (not 0..255); used as display sRGB in legacy (non-PBR) shots.",
           "type": "array",
           "items": {
             "type": "number",
@@ -11879,6 +11910,7 @@
           "maximum": 10
         },
         "tint": {
+          "description": "Flash tint factor 0..2 (not 0..255), applied to the display image; results clip at 1.",
           "type": "array",
           "items": {
             "type": "number",
@@ -12795,6 +12827,7 @@
               "maximum": 0.5
             },
             "shadow_tint": {
+              "description": "Shadow-band multiplier, linear 0..1 (not 0..255).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -12861,6 +12894,7 @@
               "maximum": 12
             },
             "color": {
+              "description": "Rim color, linear HDR 0..5 (not 0..255).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -12899,6 +12933,7 @@
               "maximum": 1
             },
             "color": {
+              "description": "Scatter color, linear HDR 0..2 (not 0..255).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -12928,6 +12963,7 @@
               ]
             },
             "color": {
+              "description": "Ink color, sRGB 0..255 (display value; not 0..1).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -13008,6 +13044,7 @@
               "exclusiveMinimum": 0
             },
             "near_color": {
+              "description": "Haze color near the camera, sRGB 0..255 (display value; not 0..1).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -13018,6 +13055,7 @@
               "maxItems": 3
             },
             "mid_color": {
+              "description": "Haze color at mid_dist, sRGB 0..255 (display value; not 0..1).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -13028,6 +13066,7 @@
               "maxItems": 3
             },
             "far_color": {
+              "description": "Haze color at far_end, sRGB 0..255 (display value; not 0..1).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -13096,6 +13135,7 @@
               "maximum": 10
             },
             "color": {
+              "description": "Ray color, sRGB 0..255 (display value; not 0..1).",
               "type": "array",
               "items": {
                 "type": "number",
@@ -13273,9 +13313,11 @@
               "maximum": 5000
             },
             "ground_color": {
+              "description": "Ground albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
               "$ref": "#/$defs/film_linear_rgb"
             },
             "rock_color": {
+              "description": "Rock albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
               "$ref": "#/$defs/film_linear_rgb"
             },
             "bake_shadows": {
@@ -13325,6 +13367,7 @@
           ]
         },
         "tint": {
+          "description": "Albedo multiplier, linear >=0 (1 = unchanged).",
           "$ref": "#/$defs/film_linear_rgb"
         }
       },
@@ -13430,9 +13473,11 @@
               "type": "number"
             },
             "tint_lo": {
+              "description": "Albedo multiplier range start, linear >=0 (1 = unchanged).",
               "$ref": "#/$defs/film_linear_rgb"
             },
             "tint_hi": {
+              "description": "Albedo multiplier range end, linear >=0 (1 = unchanged).",
               "$ref": "#/$defs/film_linear_rgb"
             }
           },
@@ -13755,6 +13800,7 @@
           "minimum": 0
         },
         "color": {
+          "description": "Base color (albedo), linear >=0 (1 = white; not 0..255).",
           "type": "array",
           "items": {
             "type": "number",
@@ -13764,6 +13810,7 @@
           "maxItems": 3
         },
         "emissive": {
+          "description": "Emitted light, linear HDR >=0 (1 = white; brighter above 1; not 0..255).",
           "type": "array",
           "items": {
             "type": "number",
@@ -14733,6 +14780,7 @@
           "maximum": 255
         },
         "bg_color": {
+          "description": "Background, sRGB 0..255 (display value; not 0..1).",
           "type": "array",
           "items": {
             "type": "number",
@@ -15184,9 +15232,11 @@
           "maxItems": 2
         },
         "color": {
+          "description": "Base color (albedo), linear >=0 (1 = white; not 0..255).",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "emissive": {
+          "description": "Emitted light, linear HDR >=0 (1 = white; brighter above 1; not 0..255).",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "erosion": {
@@ -15368,6 +15418,7 @@
           "maximum": 0.98
         },
         "base_color": {
+          "description": "Root albedo, linear 0..1 (not 0..255).",
           "type": "array",
           "items": {
             "type": "number",
@@ -15378,6 +15429,7 @@
           "maxItems": 3
         },
         "tip_color": {
+          "description": "Tip albedo, linear 0..1 (not 0..255).",
           "type": "array",
           "items": {
             "type": "number",
