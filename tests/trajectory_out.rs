@@ -1,0 +1,94 @@
+//! `trajectory_out`: per-frame actor roots and camera without rendering (`--dry-run`), with the
+//! same numbers a real render writes.
+mod common;
+
+use common::{
+    TempDir, esc_path,
+    fixtures::v3,
+    glb::{PbrMat, SceneGlbBuilder},
+    json::{Val, parse_json, parse_result},
+    run_cli,
+};
+use std::fs;
+
+fn submit(dry: bool, job: &str) -> Val {
+    let mut args = vec!["submit", "--standalone", "--json"];
+    if dry {
+        args.push("--dry-run");
+    }
+    args.push("-");
+    let out = run_cli(&args, Some(job), None);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "formframe failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_result(&stdout)
+}
+
+#[test]
+fn dry_run_trajectory_matches_rendered_flight_6dof_state() {
+    let tmp = TempDir::new("trajectory_out");
+    let dir = tmp.path();
+    let glb = dir.join("ship.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0, 0.0, 0.0],
+        [0.4, 1.2, 0.4],
+        &PbrMat::new("hull", [0.7, 0.7, 0.75], 0.8, 0.3),
+    );
+    fs::write(&glb, b.build()).unwrap();
+    let job = |traj: &str| {
+        format!(
+            r#"{{"op":"shot","width":32,"height":32,"fps":24,"start_frame":0,"end_frame":12,
+            "renderer":"cpu","format":"png_seq","output":"{out}","state_out":"{state}",
+            "trajectory_out":"{traj}","camera":{{"pos":[0,2,14],"target":[0,1,0]}},
+            "actors":[{{"model":"{glb}","label":"ship","flight_6dof":{{"duration_s":1,"dt_s":0.01,
+            "dry_mass_kg":1000,"fuel_mass_kg":200,"thrust_n":30000,"isp_s":300,
+            "gravity":[0,-9.81,0],"velocity":[3,0,0]}}}}]}}"#,
+            out = esc_path(&dir.join("frames")),
+            state = esc_path(&dir.join("state.json")),
+            traj = esc_path(&dir.join(traj)),
+            glb = esc_path(&glb),
+        )
+    };
+
+    let dry = submit(true, &job("dry.json"));
+    let preview = dry.get("preview");
+    assert!(preview.get("trajectory_out").as_str().ends_with("dry.json"));
+    assert_eq!(preview.get("frames").as_f64(), 13.0);
+    assert!(!dir.join("frames").exists(), "dry run must not render frames");
+    assert!(!dir.join("state.json").exists(), "dry run writes only the trajectory");
+    let dry_text = fs::read_to_string(dir.join("dry.json")).unwrap();
+    let traj = parse_json(&dry_text);
+    let units = traj.get("units");
+    assert_eq!(units.get("pos").as_str(), "m");
+    assert_eq!(units.get("rot").as_str(), "quat_xyzw");
+    assert_eq!(units.get("up").as_str(), "+Y");
+    let frames = traj.get("frames").as_arr();
+    assert_eq!(frames.len(), 13);
+    for (i, f) in frames.iter().enumerate() {
+        assert_eq!(f.get("frame").as_f64(), i as f64);
+        assert_eq!(f.get("actors").get("ship").get("rot_xyzw").as_arr().len(), 4);
+        assert_eq!(f.get("camera").get("pos").as_arr().len(), 3);
+    }
+    let ship = |i: usize| v3(frames[i].get("actors").get("ship").get("pos"));
+    assert!(ship(0) != ship(12), "the 6-DOF ship should move: {:?}", ship(0));
+
+    let real = submit(false, &job("real.json"));
+    assert!(real.get("trajectory_out").as_str().ends_with("real.json"));
+    assert_eq!(
+        fs::read_to_string(dir.join("real.json")).unwrap(),
+        dry_text,
+        "the dry trajectory must equal the one written while rendering"
+    );
+    let state = parse_json(&fs::read_to_string(dir.join("state.json")).unwrap());
+    let rendered = state
+        .get("actors")
+        .as_arr()
+        .iter()
+        .find(|a| a.get("key").as_str() == "ship")
+        .expect("ship in state_out");
+    assert_eq!(v3(rendered.get("pos")), ship(12));
+}

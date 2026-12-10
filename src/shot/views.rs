@@ -167,7 +167,10 @@ impl<'j> Tracks<'j> {
             ("camera_out", "camera_track"),
             ("light_track_out", "light_track"),
         ] {
-            if let Ok(p) = j[field].s() {
+            // a dry run writes only `trajectory_out`
+            if let Ok(p) = j[field].s()
+                && j["dry_run"] != J::Bool(true)
+            {
                 let mut file = Output::new(Path::new(p))?;
                 write!(file.file, "{{\"space\":\"{space}\",\"fps\":{fps},")?;
                 if field == "camera_out" {
