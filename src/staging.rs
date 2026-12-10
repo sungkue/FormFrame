@@ -249,7 +249,13 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
         .collect::<R<Vec<Option<M>>>>()?;
     let mut patched = vec![None; n];
     let mut rows = Vec::new();
-    let row = |who: usize, from: Option<usize>, partner: usize, (p, f): (V, V), yaw: f64, to: V| {
+    let row = |who: usize,
+               from: Option<usize>,
+               partner: usize,
+               (p, f): (V, V),
+               yaw: f64,
+               to: V,
+               want: Option<V>| {
         let label = |k: usize| st(&labels[k]);
         arr([
             label(who),
@@ -259,6 +265,7 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
             label(partner),
             J::Num(round2(flat(to - p).len())),
             J::Num(round1(angle_deg(f, flat(to - p)))),
+            want.map_or(J::Null, |h| J::Num(round1(angle_deg(f, h)))),
         ])
     };
     loop {
@@ -338,11 +345,15 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
             let p_partner = g(partner)
                 .placed(place[partner].expect("references placed"))
                 .0;
-            rows.push((i, row(i, Some(s.from), partner, (p_i, f_i), yaw, p_partner)));
+            let want = matches!(s.face, Face::Deg(_)).then_some(face);
+            rows.push((
+                i,
+                row(i, Some(s.from), partner, (p_i, f_i), yaw, p_partner, want),
+            ));
             if stages[s.from].is_none() {
                 let (p, f) = g(s.from).placed(pf);
                 let yaw_from = wrap(yaw_of(f) - yaw_of(g(s.from).front));
-                rows.push((s.from, row(s.from, None, i, (p, f), yaw_from, p_i)));
+                rows.push((s.from, row(s.from, None, i, (p, f), yaw_from, p_i, None)));
             }
             progress = true;
         }
@@ -364,7 +375,9 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
     rows.sort_by_key(|r| r.0);
     // pos_xz_m = pelvis; rot_y_deg = the actor's rot_deg[1] (engine-chosen when staged); face_err_deg =
     // angle between its rest-pose body front under that placement and the direction to partner's
-    // pelvis (0 = facing it, 180 = back to it); staged_from null = placed by its own offset/rot_deg
+    // pelvis (0 = facing it, 180 = back to it); heading_err_deg = angle between that front and the
+    // heading `stage.face` asked in degrees (null when it named an actor or the row is not staged);
+    // staged_from null = placed by its own offset/rot_deg
     let table = obj([
         (
             "cols",
@@ -376,6 +389,7 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
                 "partner",
                 "dist_m",
                 "face_err_deg",
+                "heading_err_deg",
             ]
             .map(st)),
         ),

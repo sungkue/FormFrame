@@ -11,6 +11,7 @@ use crate::{
     kinematics::{axis, turn},
     math::*,
     model::{Model, World},
+    motion_diff::round2,
     shot_beats::{IkGoal, Track},
 };
 use std::collections::BTreeMap;
@@ -969,8 +970,8 @@ struct Gest {
     hold_s: f64,
     /// (period s, count) for cycle verbs.
     cycles: Option<(f64, u32)>,
-    /// Effort (throw: the launch the swing delivers).
-    e: f64,
+    /// Throw: the planned launch velocity the swing delivers (`Item::launch`).
+    launch: V,
 }
 
 /// Channels, speech and arm IK goals of actor `who` for every script item it performs. `end` = last frame.
@@ -1262,7 +1263,7 @@ fn gesture(
         ph,
         hold_s,
         cycles,
-        e,
+        launch: it.launch.unwrap_or_default(),
     }))
 }
 
@@ -1292,15 +1293,22 @@ fn bezier(p: [V; 4], u: f64) -> V {
     p[0] * (w * w * w) + p[1] * (3. * w * w * u) + p[2] * (3. * w * u * u) + p[3] * (u * u * u)
 }
 
-/// Throw swing control points [wind-up, c1, c2, follow-through] for shoulder `sh`, character frame `fr`/`up`,
-/// direction to the target `d`, opposite hip `hip`, arm chain length `l`, `k` = tuning throw_l, launch
-/// velocity `launch`: the curve passes the release point sh + d * k[2] l at its middle, where the release
-/// mark (antic + act / 2) falls, moving along `launch` at dB/du = path length (wind-up -> release ->
-/// hip), so the min-jerk swing timed T = 1.875 path / |launch| leaves the hand at the launch velocity.
-#[allow(clippy::too_many_arguments)]
-fn swing(sh: V, fr: V, up: V, d: V, hip: V, l: f64, k: [f64; 3], launch: V) -> [V; 4] {
-    let wind = sh - fr * (k[0] * l) + up * (k[1] * l);
-    let release = sh + d * (k[2] * l);
+/// Throw [wind-up, release] for shoulder `sh`, character frame `fr`/`up`, direction to the target
+/// `d`, arm chain length `l`, `k` = tuning throw_l. The release lies k[2] l from the shoulder at right
+/// angles to `d` (overhand): a hand leaving toward the target swings round the shoulder, where a
+/// release along `d` would run out of arm within a frame and cap the hand speed.
+pub(super) fn throw_points(sh: V, fr: V, up: V, d: V, l: f64, k: [f64; 3]) -> [V; 2] {
+    let side = up - d * up.dot(d);
+    // a target straight above or below: release behind the shoulder
+    let n = if side.len() > 1e-6 { side.unit() } else { -fr };
+    [sh - fr * (k[0] * l) + up * (k[1] * l), sh + n * (k[2] * l)]
+}
+
+/// Throw swing control points [wind-up, c1, c2, follow-through] through `wind`, `release`, `hip`: the
+/// curve passes the release point at its middle, where the release mark (antic + act / 2) falls,
+/// moving along `launch` at dB/du = path length (wind-up -> release -> hip), so the min-jerk swing
+/// timed T = 1.875 path / |launch| leaves the hand at the launch velocity.
+fn swing(wind: V, release: V, hip: V, launch: V) -> [V; 4] {
     let v = launch.unit() * ((release - wind).len() + (hip - release).len());
     // B(1/2) = (P0 + 3(P1 + P2) + P3) / 8, B'(1/2) = 3/4 (P3 + P2 - P1 - P0)
     let sum = (release * 8. - wind - hip) * (1. / 3.);
@@ -1389,15 +1397,22 @@ fn arm_goals(
         if let Some(p) = last[s]
             && goals[p].1.to > goals[i].1.from
         {
-            goals[p].1.to = goals[i].1.from + fade;
+            let (planned, cut) = (goals[p].1.to, goals[i].1.from + fade);
+            goals[p].1.to = cut;
             goals[p].1.ease_out = fade;
             goals[i].1.ease_in = goals[i].1.ease_in.max(fade);
-            let it = &script.items[goals[i].2];
-            if it.spec["at"] != J::Null {
+            // an item placed by `at` on a busy arm shortens the earlier item's finite hold:
+            // got = the hold it planned, used = the hold it kept (negative: its action was cut too)
+            let held = &script.items[goals[p].2];
+            if script.items[goals[i].2].spec["at"] != J::Null
+                && planned.is_finite()
+                && cut < planned
+            {
+                let hold = held.spec["timing"]["hold_s"].f().unwrap_or(0.);
                 crate::system::adjusted(
-                    &format!("script.{}.at", it.k),
-                    it.spec["at"].clone(),
-                    J::Num(script.out_s(it.start)?),
+                    &format!("script.{}.timing.hold_s", held.k),
+                    J::Num(round2(hold)),
+                    J::Num(round2(hold - (planned - cut) / fps)),
                     "arm_busy",
                 );
             }
@@ -1497,15 +1512,9 @@ fn hand_target(
                 .and_then(|x| x.upper)
                 .or(body.pelvis)
                 .map_or(sh - up * len, p);
-            // the launch acting::time_one plans: vacuum arc over flight_time(effort) to the target
-            let d = toward(sh);
-            let release = sh + d * (tu.throw_l[2] * len);
-            let to = target.unwrap_or(sh + fr);
-            let tf =
-                super::handling::flight_time(V(to.0 - release.0, 0., to.2 - release.2).len(), g.e)
-                    .max(0.05);
-            let launch = to - release + V::Y * (0.5 * 9.81 * tf * tf);
-            let path = swing(sh, fr, up, d, hip, len, tu.throw_l, launch);
+            // the launch acting::time_one planned (aimed through the prop's flight)
+            let [wind, release] = throw_points(sh, fr, up, toward(sh), len, tu.throw_l);
+            let path = swing(wind, release, hip, g.launch);
             if tau < g.ph.antic_s {
                 hand.lerp(path[0], antic_w)
             } else if tau < g.ph.antic_s + g.ph.act_s {
@@ -1514,9 +1523,9 @@ fn hand_target(
                     timing::min_jerk((tau - g.ph.antic_s) / g.ph.act_s.max(1e-6)),
                 )
             } else if held {
-                path[2]
+                path[3]
             } else {
-                hand.lerp(path[2], curve)
+                hand.lerp(path[3], curve)
             }
         }
     }
@@ -1642,8 +1651,10 @@ mod tests {
         let d = V(0., 0., 1.);
         let launch = V(0., 4., 8.);
         let hip = V(-0.1, 0.9, 0.);
-        let p = swing(sh, fr, up, d, hip, 0.55, Tuning::default().throw_l, launch);
-        let release = sh + d * 0.44;
+        let [wind, release] = throw_points(sh, fr, up, d, 0.55, Tuning::default().throw_l);
+        // overhand: 0.8 of the arm straight above a shoulder throwing level
+        assert!((release - (sh + up * 0.44)).len() < 1e-12);
+        let p = swing(wind, release, hip, launch);
         assert!((bezier(p, 0.5) - release).len() < 1e-12);
         // release mark: min_jerk(0.5) = 0.5
         assert!((bezier(p, timing::min_jerk(0.5)) - release).len() < 1e-12);
