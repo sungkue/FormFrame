@@ -72,7 +72,8 @@ impl AutoSwitch {
     /// - exposure: neither the job nor a `light_keys` entry writes `exposure`.
     ///
     /// A component the object names (not false) that is not open is listed as `adjusted("auto.<component>", given,
-    /// false, "<component>_not_open")`. Job thread.
+    /// false, "<component>_not_open")`. An open stage is listed as `adjusted("auto.stage", kind, "stage_fields_only",
+    /// "not_wired")`: its fields fill, its rig and exterior sun and haze do not apply yet. Job thread.
     pub(crate) fn parse(j: &J) -> R<Self> {
         let auto = &j["auto"];
         let (camera, stage, exposure) = match auto {
@@ -161,9 +162,19 @@ impl AutoSwitch {
             }
             is_open
         };
+        let applied = want_stage.filter(|_| open("stage", stage, stage_open));
+        if let Some(kind) = applied {
+            // shortcut: only `StageKind::fields` fill; the rig (`Lights::auto`) and the exterior's camera-sized sun and
+            // haze (`Film::set_exterior`) have no caller yet. Drop this row once `Views::shoot` and `shot::execute` wire them.
+            let name = match kind {
+                StageKind::Studio => "studio",
+                StageKind::Exterior { .. } => "exterior",
+            };
+            crate::system::adjusted("auto.stage", st(name), st("stage_fields_only"), "not_wired");
+        }
         Ok(Self {
             camera: want_camera && open("camera", camera, camera_open),
-            stage: want_stage.filter(|_| open("stage", stage, stage_open)),
+            stage: applied,
             exposure: want_exposure.filter(|_| open("exposure", exposure, exposure_open)),
         })
     }

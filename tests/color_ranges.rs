@@ -126,11 +126,15 @@ fn every_color_field_names_its_space_in_the_schema() {
             Err(_) => n.clone(),
         }
     };
-    let is_rgb = |n: &J| {
+    let rgb_array = |n: &J| {
         let n = deref(n);
         n["type"].s().ok() == Some("array")
             && (n["maxItems"].u().ok() == Some(3)
                 || deref(&n["items"])["maxItems"].u().ok() == Some(3))
+    };
+    // a tagged colour is a oneOf with the plain [r, g, b] array as one branch
+    let is_rgb = |n: &J| {
+        rgb_array(n) || matches!(&deref(n)["oneOf"], J::Arr(b) if b.iter().any(|b| rgb_array(b)))
     };
     let named = |k: &str| {
         k != "color_balance"

@@ -1193,13 +1193,19 @@ fn build(c: &Ctx, o: &Over) -> R<Body> {
             }
             Some(ch)
         }
-        None => pelvis
-            .zip(head)
-            .map(|(p, h)| c.between(p, h))
-            .unwrap_or_default()
-            .into_iter()
-            .find(|&i| c.names[i].has(CHEST))
-            .or_else(|| central(CHEST)),
+        None => {
+            let trunk = pelvis
+                .zip(head)
+                .map(|(p, h)| c.between(p, h))
+                .unwrap_or_default();
+            trunk
+                .iter()
+                .copied()
+                .find(|&i| c.names[i].has(CHEST))
+                .or_else(|| central(CHEST))
+                // no arms and no chest name: the trunk's top bone under the neck is the chest
+                .or_else(|| trunk.iter().rev().copied().find(|&i| !c.names[i].has(NECK)))
+        }
     };
     let list_src = |list: &[usize], words: &[&[&str]]| {
         if list

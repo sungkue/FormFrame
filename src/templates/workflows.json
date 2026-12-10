@@ -1074,7 +1074,8 @@
       {
         "id": "ask",
         "say": "Where were you last night?",
-        "who": "A"
+        "who": "A",
+        "at": 1
       },
       {
         "do": "look",

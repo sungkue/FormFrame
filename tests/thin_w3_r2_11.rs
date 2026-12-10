@@ -161,13 +161,16 @@ fn a_staged_shot_over_the_memory_budget_is_refused_like_an_unstaged_one() {
         (response.get("error").as_str().to_owned(), loaded)
     };
     let unstaged = refusal(r#""offset":[2.4,0,0]"#);
+    // CONTRACT 6: an explicit --mem-mb is floored at 280 MB; the message counts MiB
+    let budget = format!(
+        "over the {:.0} MB working-memory budget; raise --mem-mb",
+        (256usize << 20).max(280_000_000) as f64 / (1 << 20) as f64
+    );
     assert!(
         unstaged
             .0
             .contains("actor A model brings the working-memory estimate to ")
-            && unstaged
-                .0
-                .contains("over the 256 MB working-memory budget; raise --mem-mb"),
+            && unstaged.0.contains(&budget),
         "{unstaged:?}"
     );
     assert_eq!(unstaged.1, 1.0, "only actor A's model loads");

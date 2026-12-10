@@ -647,6 +647,18 @@ fn clip_marks(m: &Model, tl: &Timeline) -> Vec<(String, f64)> {
     out
 }
 
+/// Frame of `t` seconds at `fps`: a whole frame that went through seconds comes back whole
+/// (31 / 30 * 30 is not 31 in f64), so a named time and its numeric twin give the same number.
+fn frame_of(t: f64, fps: f64) -> f64 {
+    let f = t * fps;
+    let r = f.round();
+    if (f - r).abs() <= 1e-9 * r.abs().max(1.) {
+        r
+    } else {
+        f
+    }
+}
+
 /// `{fps, window, cols:[name,frame,video_s], rows}`: frame = output frame of the whole shot (2
 /// decimals), video_s = seconds after `window[0]` (3 decimals); None when there are no rows.
 fn marks_table(
@@ -692,10 +704,10 @@ pub fn event_rows(
     for (label, (m, tl)) in labels.iter().zip(actors) {
         for (ev, t) in clip_marks(m, tl) {
             if let Ok(s) = output_of(clock, t, true)
-                && s * fps >= w[0] - 1e-6
-                && s * fps <= w[1] + 1e-6
+                && frame_of(s, fps) >= w[0] - 1e-6
+                && frame_of(s, fps) <= w[1] + 1e-6
             {
-                rows.push((format!("{label}:{ev}"), Some(s * fps)));
+                rows.push((format!("{label}:{ev}"), Some(frame_of(s, fps))));
             }
         }
     }
@@ -1600,7 +1612,7 @@ impl<'a> Ctx<'a> {
             }
             To::Field(path, int) => {
                 let x = match s.kind {
-                    Kind::At(_, Unit::F) | Kind::Len(Unit::F) => v.t * self.fps,
+                    Kind::At(_, Unit::F) | Kind::Len(Unit::F) => frame_of(v.t, self.fps),
                     _ => v.t,
                 };
                 let x = if *int {
@@ -1724,7 +1736,7 @@ impl<'a> Ctx<'a> {
                         .filter_map(|a| a.tl.as_ref())
                         .map(Timeline::duration)
                         .fold(0., f64::max);
-                    (clock.duration_checked(longest)? * self.fps).ceil() as usize
+                    frame_of(clock.duration_checked(longest)?, self.fps).ceil() as usize
                 }
             };
             self.end = Some(end);
@@ -2606,11 +2618,11 @@ impl<'a> Ctx<'a> {
     /// inside the window; in Plan also pending names (frame null).
     fn table(&self) -> Option<J> {
         let fps = self.fps;
-        let start = self.marks.get("start", 1).map_or(0., |s| s.0 * fps);
+        let start = self.marks.get("start", 1).map_or(0., |s| frame_of(s.0, fps));
         let out = |t: f64, c: TimeClock| -> Option<f64> {
             match (c, &self.clock) {
-                (TimeClock::Output, _) => Some(t * fps),
-                (c, Some(k)) => conv(t, c, TimeClock::Output, k).ok().map(|s| s * fps),
+                (TimeClock::Output, _) => Some(frame_of(t, fps)),
+                (c, Some(k)) => conv(t, c, TimeClock::Output, k).ok().map(|s| frame_of(s, fps)),
                 (_, None) => None,
             }
         };

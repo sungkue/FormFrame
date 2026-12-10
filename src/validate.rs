@@ -1287,7 +1287,7 @@ mod tests {
             )))
         };
         for p in [
-            r#""kind":"sparks","spin_deg":10""#,
+            r#""kind":"sparks","spin_deg":10"#,
             r#""kind":"sparks","alpha_erosion":0.4"#,
             r#""kind":"dust","sub_emitters":[{"on":"expire","emitter":{"kind":"embers","ink_edge":0.5}}]"#,
         ] {

@@ -312,11 +312,8 @@ fn write_shot(
     let mut ui = crate::ui::UiMeasure::default();
     let mut exposure = None;
     if let Some(frames) = frames {
-        if let Some(cfg) = ctx.scene.auto.exposure
-            && let Some((gain, entry)) = meter_exposure(ctx, frames, renderer, cfg)?
-        {
-            ctx.exposure_gain = gain;
-            exposure = Some(entry);
+        if let Some(cfg) = ctx.scene.auto.exposure {
+            exposure = meter_exposure(ctx, frames, renderer, cfg)?;
         }
         ui = match renderer {
             Renderer::Gpu { lease, .. } => {
@@ -363,15 +360,21 @@ fn write_shot(
     Ok((sensors, ui, exposure))
 }
 
-/// `auto.exposure`: renders the meter frame once through the frame path (no screen passes; the CPU
-/// frame carries its chapters), meters the `hero_mask` pixels and returns the gain with
-/// `result.auto.exposure`. None when the median is inside the band or nothing is pooled.
+/// Meter readings per shot at most: each one renders the meter frame at the gain so far.
+const METER_PASSES: usize = 3;
+
+/// `auto.exposure`: renders the meter frame through the frame path (no screen passes; the CPU frame
+/// carries its chapters), meters the `hero_mask` pixels and multiplies `ctx.exposure_gain` by the
+/// gain; again at the new gain while the median is outside the band (`METER_PASSES`), since one
+/// reading stops at the meter's gain limit and reads a dark frame in coarse 8-bit steps. Returns
+/// `result.auto.exposure` (`meter` = [first Y, Y predicted after the last gain]); None when the
+/// first median is inside the band or nothing is pooled.
 fn meter_exposure(
-    ctx: &FrameCtx,
+    ctx: &mut FrameCtx,
     frames: &Frames,
     renderer: &Renderer,
     cfg: crate::film::auto::ExposureCfg,
-) -> R<Option<(f64, J)>> {
+) -> R<Option<J>> {
     let World { start, end, .. } = *ctx.world;
     let f = cfg.meter_frame.unwrap_or(start);
     if !(start..=end).contains(&f) {
@@ -380,37 +383,48 @@ fn meter_exposure(
         ));
     }
     let i = f - start;
-    let (images, hero) = match renderer {
-        Renderer::Gpu { lease, .. } => {
-            let (setup, static_map) = gpu_setup(ctx, frames);
-            let mut session = crate::gpu::GpuSession::start(setup, lease)?;
-            let (mut input, _, _) = gpu_frame(ctx, i, &static_map, &dynamic_meshes(ctx), false)?;
-            input.screen.clear();
-            let mut outs = session.submit_frame(input)?;
-            outs.extend(session.finish()?);
-            let out = outs
-                .pop()
-                .ok_or("auto.exposure: the GPU returned no meter frame")?
-                .unpack();
-            (out.images, out.hero_mask)
-        }
-        Renderer::Cpu { .. } => {
-            let frame = cpu_frame(ctx, i)?;
-            (frame.images, frame.hero_mask)
-        }
-    };
-    let Some((_, rgb)) = images.iter().find(|(n, _)| n == "rgb") else {
-        return Ok(None);
-    };
-    let film = &ctx.scene.film;
-    Ok(meter::meter(rgb, &hero, cfg.band, film).map(|(gain, y)| {
-        let value = (film.exposure * gain * 1000.).round() / 1000.;
-        let entry = obj([
-            ("value", J::Num(value)),
+    let scene = ctx.scene;
+    let film = &scene.film;
+    let mut metered: Option<[f64; 2]> = None;
+    for _ in 0..METER_PASSES {
+        let (images, hero) = match renderer {
+            Renderer::Gpu { lease, .. } => {
+                let (setup, static_map) = gpu_setup(ctx, frames);
+                let mut session = crate::gpu::GpuSession::start(setup, lease)?;
+                let (mut input, _, _) =
+                    gpu_frame(ctx, i, &static_map, &dynamic_meshes(ctx), false)?;
+                input.screen.clear();
+                let mut outs = session.submit_frame(input)?;
+                outs.extend(session.finish()?);
+                let out = outs
+                    .pop()
+                    .ok_or("auto.exposure: the GPU returned no meter frame")?
+                    .unpack();
+                (out.images, out.hero_mask)
+            }
+            Renderer::Cpu { .. } => {
+                let frame = cpu_frame(ctx, i)?;
+                (frame.images, frame.hero_mask)
+            }
+        };
+        let Some((_, rgb)) = images.iter().find(|(n, _)| n == "rgb") else {
+            break;
+        };
+        let Some((gain, [y, after])) = meter::meter(rgb, &hero, cfg.band, film) else {
+            break;
+        };
+        ctx.exposure_gain *= gain;
+        metered = Some([metered.map_or(y, |m| m[0]), after]);
+    }
+    Ok(metered.map(|y| {
+        obj([
+            (
+                "value",
+                J::Num((film.exposure * ctx.exposure_gain * 1000.).round() / 1000.),
+            ),
             ("meter", nums(y)),
             ("frame", num(f)),
-        ]);
-        (gain, entry)
+        ])
     }))
 }
 

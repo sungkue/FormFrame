@@ -135,8 +135,9 @@ fn frame_at(f: &Path, video: &Path, t_s: f64) -> Vec<u8> {
     out.stdout
 }
 
-fn refused(job: &str) -> String {
-    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), None);
+/// The error of `job` piped from `dir` (a piped job has no folder: relative inputs come from `dir`).
+fn refused(dir: &Path, job: &str) -> String {
+    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), Some(dir));
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(!out.status.success(), "{text}");
     parse_json(&text).get("error").as_str().to_owned()
@@ -277,10 +278,12 @@ fn colour_clips_crossfade_through_the_half_way_mix() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
     let e = refused(
+        d,
         r#"{"op":"edit","clips":[{"color":[0,0,0],"duration_s":1}],"output":"none.mp4","dry_run":true}"#,
     );
     assert!(e.contains("give width and height"), "{e}");
     let e = refused(
+        d,
         r#"{"op":"edit","width":64,"height":48,"clips":[{"color":[0,0,0]}],"output":"none.mp4","dry_run":true}"#,
     );
     assert!(e.contains("clips[0]") && e.contains("duration_s"), "{e}");
@@ -343,6 +346,7 @@ fn image_and_marks_table_clips_place_sounds_at_shot_marks() {
         });
     assert!(listed, "{dry:?}");
     let e = refused(
+        d,
         &job.replace("hit-0.5s", "roar")
             .replace("\"m.mp4\"", "\"x.mp4\""),
     );

@@ -112,20 +112,21 @@ fn scene(name: &str) -> TempDir {
 }
 
 /// Tracks-only shot (no pixels) of `seconds` at 24 fps with `actors` and the extra top-level `fields`; writes
-/// `cam.json` and `traj.json`. Returns the whole reply.
-fn shot(dir: &Path, actors: &[&str], seconds: f64, fields: &str) -> Val {
+/// `<out>.cam.json` and `<out>.traj.json` (each job its own: outputs are never replaced). Returns the whole reply.
+fn shot(dir: &Path, out: &str, actors: &[&str], seconds: f64, fields: &str) -> Val {
     let job = format!(
         r#"{{"op":"shot","renderer":"cpu","width":128,"height":72,"fps":24,"start_frame":0,"end_frame":{},
-          "passes":[],"camera_out":"cam.json","trajectory_out":"traj.json","actors":[{}]{fields}}}"#,
+          "passes":[],"camera_out":"{out}.cam.json","trajectory_out":"{out}.traj.json","actors":[{}]{fields}}}"#,
         (seconds * FPS).round(),
         actors.join(",")
     );
     run_cli_checked(dir, Some(1), &job)
 }
 
+/// A tracks-only shot that would be valid but for `actors` / `fields`: the error it returns.
 fn refused(dir: &Path, actors: &[&str], fields: &str) -> String {
     let job = format!(
-        r#"{{"op":"shot","width":64,"height":36,"fps":24,"start_frame":0,"end_frame":48,"passes":[],"actors":[{}]{fields}}}"#,
+        r#"{{"op":"shot","width":64,"height":36,"fps":24,"start_frame":0,"end_frame":48,"passes":[],"camera_out":"refused.cam.json","actors":[{}]{fields}}}"#,
         actors.join(",")
     );
     let out = run_cli(
@@ -171,7 +172,7 @@ fn xz_dist(a: &Val, b: &Val) -> f64 {
 #[test]
 fn a_shot_without_the_new_fields_has_no_acting_or_coverage() {
     let dir = scene("w3g_old");
-    let v = shot(dir.path(), &[A, B], 0.5, "");
+    let v = shot(dir.path(), "old", &[A, B], 0.5, "");
     let r = v.get("result");
     assert_eq!(r.get("acting"), &Val::Null, "{r:?}");
     assert_eq!(r.get("coverage"), &Val::Null, "{r:?}");
@@ -182,6 +183,7 @@ fn lines_last_their_units_over_the_speech_rate_and_chain_with_the_turn_gap() {
     let dir = scene("w3g_say");
     let v = shot(
         dir.path(),
+        "say",
         &[A, B],
         8.,
         r#","script":[
@@ -218,6 +220,7 @@ fn a_sound_reaction_waits_for_the_sound_and_scales_with_its_received_level() {
     // A's head is near (0, 1.65, 0): the source is 343 m away; B's is 100 m from B at 110 dB
     let v = shot(
         dir.path(),
+        "sound",
         &[A, B],
         3.,
         r#","marks":{"boom":1},"script":[
@@ -260,6 +263,7 @@ fn look_reaches_a_target_60_degrees_aside_and_reports_the_missing_eyes() {
     let b = r#"{"label":"B","model":"human.glb","offset":[1.732,0,1],"rot_deg":[0,240,0]}"#;
     let v = shot(
         dir.path(),
+        "look",
         &[A, b],
         3.,
         r#","script":[{"who":"A","do":"look","to":"B"}]"#,
@@ -290,6 +294,7 @@ fn point_lands_the_hand_and_anticipates_half_the_action_at_effort_half() {
     let dir = scene("w3g_point");
     let v = shot(
         dir.path(),
+        "point",
         &[A, B],
         3.,
         r#","script":[{"who":"A","do":"point","to":"B","effort":0.5}]"#,
@@ -316,11 +321,12 @@ fn stage_places_by_proxemic_distance_and_steps_behind_a_set_piece() {
     let a = r#"{"label":"A","model":"human.glb","stage":{"from":"B","dist":"social"}}"#;
     let v = shot(
         dir.path(),
+        "social",
         &[b, a],
         0.5,
         r#","script":[{"who":"A","say":"Hi"}]"#,
     );
-    let traj = read(dir.path(), "traj.json");
+    let traj = read(dir.path(), "social.traj.json");
     let f0 = traj.get("frames").as_arr()[0].get("actors");
     near(
         xz_dist(f0.get("A").get("pos"), f0.get("B").get("pos")),
@@ -335,8 +341,8 @@ fn stage_places_by_proxemic_distance_and_steps_behind_a_set_piece() {
     // a 1 m box 3 m ahead of B: 3.2 m lands inside it, so A goes to its far face (3.5 m) + gap 0.6 m
     let wall = r#"{"label":"wall","model":"wall.glb","offset":[0,0,3]}"#;
     let a = r#"{"label":"A","model":"human.glb","stage":{"from":"B","dist":3.2,"behind":"wall"}}"#;
-    let v = shot(dir.path(), &[b, a, wall], 0.5, "");
-    let traj = read(dir.path(), "traj.json");
+    let v = shot(dir.path(), "behind", &[b, a, wall], 0.5, "");
+    let traj = read(dir.path(), "behind.traj.json");
     let f0 = traj.get("frames").as_arr()[0].get("actors");
     near(
         xz_dist(f0.get("A").get("pos"), f0.get("B").get("pos")),
@@ -362,6 +368,7 @@ fn a_vacuum_throw_reaches_the_catcher_at_the_predicted_contact() {
     let charm = r#"{"label":"charm","model":"charm.glb","offset":[0.4,1,0]}"#;
     let v = shot(
         dir.path(),
+        "throw",
         &[A, b, charm],
         4.,
         r#","script":[{"who":"A","do":"throw","prop":"charm","to":"B","aero":false,"at":0.5}]"#,
@@ -380,14 +387,18 @@ fn a_vacuum_throw_reaches_the_catcher_at_the_predicted_contact() {
 }
 
 /// `coverage` with `cuts`, `side` and the 180-degree check on: (reply, camera_out frames).
-fn covered(dir: &Path, coverage: &str) -> (Val, Vec<Val>) {
+fn covered(dir: &Path, out: &str, coverage: &str) -> (Val, Vec<Val>) {
     let v = shot(
         dir,
+        out,
         &[A, B],
         2.,
         &format!(r#","framing_qa":true,"coverage":{coverage}"#),
     );
-    let frames = read(dir, "cam.json").get("frames").as_arr().to_vec();
+    let frames = read(dir, &format!("{out}.cam.json"))
+        .get("frames")
+        .as_arr()
+        .to_vec();
     (v, frames)
 }
 
@@ -396,6 +407,7 @@ fn coverage_keeps_the_line_unless_a_cut_crosses_it_on_purpose() {
     let dir = scene("w3g_cover");
     let (v, _) = covered(
         dir.path(),
+        "keep",
         r#"{"pair":["A","B"],"side":"right","cuts":[{"shot":"ots","on":"B","over":"A"},{"at":1,"shot":"ots","on":"A","over":"B"}]}"#,
     );
     let r = v.get("result");
@@ -419,6 +431,7 @@ fn coverage_keeps_the_line_unless_a_cut_crosses_it_on_purpose() {
 
     let (v, _) = covered(
         dir.path(),
+        "cross",
         r#"{"pair":["A","B"],"side":"right","cuts":[{"shot":"ots","on":"B","over":"A"},{"at":1,"shot":"ots","on":"A","over":"B","side":"left"}]}"#,
     );
     let r = v.get("result");
@@ -444,6 +457,7 @@ fn coverage_lens_sets_the_vertical_fov_and_the_thin_lens_aperture() {
     let dir = scene("w3g_lens");
     let (v, frames) = covered(
         dir.path(),
+        "lens",
         r#"{"pair":["A","B"],"cuts":[{"shot":"master","angle_deg":20},{"at":1,"shot":"single","on":"A","size":"closeup","lens_mm":85}]}"#,
     );
     let adjusted = v.get("adjusted").as_arr_or_empty();
