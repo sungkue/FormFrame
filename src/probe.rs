@@ -1,10 +1,12 @@
 //! Universal frame probe with zero-declaration fallbacks.
+use crate::json::J;
 use crate::contract_types::{is_allowed, ExpectedShape, FrameAovView, MaskSpec, ParamSpec, PassTag, ProbeReport, ProbeViolation, SuggestedPatch};
 
 const CHROMATIC_SKEW: &str = "CHROMATIC_SKEW";
 const HERO_OCCLUSION: &str = "HERO_OCCLUSION";
 const SKIRT_SPILL_EXCEEDED: &str = "SKIRT_SPILL_EXCEEDED";
 const ISOTROPIC_HALO_BLEED: &str = "ISOTROPIC_HALO_BLEED";
+const CODES: [&str; 4] = [CHROMATIC_SKEW, HERO_OCCLUSION, SKIRT_SPILL_EXCEEDED, ISOTROPIC_HALO_BLEED];
 
 const LIT_FLOOR: f32 = 0.05;
 const SKEW_RATIO: f32 = 1.6;
@@ -94,7 +96,8 @@ fn anisotropy(region: &[usize], lum: &[f32], w: usize) -> f32 {
     ((half + d) / (half - d).max(1e-6)) as f32
 }
 
-fn make_patches(violations: &[ProbeViolation], params: &[(ParamSpec, f32)]) -> Vec<SuggestedPatch> {
+/// At most 2 patches for `violations`, from active params with their current values (declared or auto-inferred, may be empty).
+pub fn suggest_patches(violations: &[ProbeViolation], params: &[(ParamSpec, f32)]) -> Vec<SuggestedPatch> {
     let mut out: Vec<SuggestedPatch> = Vec::new();
     for v in violations {
         if out.len() >= 2 {
@@ -116,15 +119,23 @@ fn make_patches(violations: &[ProbeViolation], params: &[(ParamSpec, f32)]) -> V
     out
 }
 
-/// `tags` maps mask ids to pass kinds; `masks` are declared @mask specs (may be empty);
-/// `params` are active params with their current values (declared or auto-inferred, may be empty).
-pub fn evaluate_frame_probe(
-    view: &FrameAovView,
-    tags: &[(u16, PassTag)],
-    masks: &[MaskSpec],
-    params: &[(ParamSpec, f32)],
-    allowed_codes: &[String],
-) -> ProbeReport {
+/// Violations parsed back from a `shot` response's `"probe"` value (`"ok"` or `{CODE: score}`); None when absent.
+pub fn parse_violations(probe: &J) -> Option<Vec<ProbeViolation>> {
+    if probe.s().ok() == Some("ok") {
+        return Some(Vec::new());
+    }
+    let J::Obj(codes) = probe else { return None };
+    Some(
+        codes
+            .iter()
+            .filter_map(|(k, v)| Some(ProbeViolation { code: CODES.into_iter().find(|c| c == k)?, score: v.f().ok()? as f32, detail: String::new() }))
+            .collect(),
+    )
+}
+
+/// `tags` maps mask ids to pass kinds; `masks` are declared @mask specs (may be empty).
+/// Patches are left empty: only the caller knows the tunable params (see `suggest_patches`).
+pub fn evaluate_frame_probe(view: &FrameAovView, tags: &[(u16, PassTag)], masks: &[MaskSpec], allowed_codes: &[String]) -> ProbeReport {
     let w = view.width as usize;
     let n = w * view.height as usize;
     let px = view.linear_hdr_rgba;
@@ -233,11 +244,7 @@ pub fn evaluate_frame_probe(
 
     // Filter after measuring: halo detection above depends on chroma_tripped even when CHROMATIC_SKEW is allowed.
     violations.retain(|v| !is_allowed(v.code, allowed_codes));
-    if violations.is_empty() {
-        return ProbeReport::default();
-    }
-    let suggested_patches = make_patches(&violations, params);
-    ProbeReport { violations, suggested_patches }
+    ProbeReport { violations, suggested_patches: Vec::new() }
 }
 
 #[cfg(test)]
@@ -270,10 +277,10 @@ mod tests {
         });
         let view = FrameAovView { width: w as u32, height: h as u32, linear_hdr_rgba: &rgba, depth: &[], mask_id: &[] };
         let spec = ParamSpec { name: "glow_gain".into(), min: 0.01, max: 10.0, default: 1.0, jnd_step: 0.05, log_scale: true, cost: CostTier::UniformHot, auto_inferred: true };
-        let r = evaluate_frame_probe(&view, &[], &[], &[(spec, 1.0)], &[]);
+        let r = evaluate_frame_probe(&view, &[], &[], &[]);
         assert!(has(&r, CHROMATIC_SKEW));
         assert!(has(&r, ISOTROPIC_HALO_BLEED));
-        assert!(r.suggested_patches.iter().any(|p| p.param == "glow_gain" && p.to < p.from));
+        assert!(suggest_patches(&r.violations, &[(spec, 1.0)]).iter().any(|p| p.param == "glow_gain" && p.to < p.from));
     }
 
     fn purple_halo(w: usize, h: usize) -> Vec<f32> {
@@ -294,11 +301,12 @@ mod tests {
     fn allow_filters_codes_and_patches() {
         let rgba = purple_halo(64, 64);
         let view = FrameAovView { width: 64, height: 64, linear_hdr_rgba: &rgba, depth: &[], mask_id: &[] };
-        let r = evaluate_frame_probe(&view, &[], &[], &halo_params(), &["chromatic_skew".to_string()]);
+        let r = evaluate_frame_probe(&view, &[], &[], &["chromatic_skew".to_string()]);
         assert!(!has(&r, CHROMATIC_SKEW));
         assert!(has(&r, ISOTROPIC_HALO_BLEED));
-        assert!(!r.suggested_patches.is_empty());
-        assert!(r.suggested_patches.iter().all(|p| !p.reason.contains(CHROMATIC_SKEW)));
+        let patches = suggest_patches(&r.violations, &halo_params());
+        assert!(!patches.is_empty());
+        assert!(patches.iter().all(|p| !p.reason.contains(CHROMATIC_SKEW)));
     }
 
     #[test]
@@ -306,7 +314,7 @@ mod tests {
         let rgba = purple_halo(64, 64);
         let view = FrameAovView { width: 64, height: 64, linear_hdr_rgba: &rgba, depth: &[], mask_id: &[] };
         let allow = ["Chromatic_Skew".to_string(), "Isotropic_Halo_Bleed".to_string()];
-        let r = evaluate_frame_probe(&view, &[], &[], &halo_params(), &allow);
+        let r = evaluate_frame_probe(&view, &[], &[], &allow);
         assert!(r.is_ok());
         assert_eq!(r.to_json().dump(), r#"{"probe":"ok"}"#);
     }
@@ -324,7 +332,7 @@ mod tests {
         });
         let mask: Vec<u16> = (0..w * h).map(|i| u16::from(cone(i % w, i / w) > 0.05)).collect();
         let view = FrameAovView { width: w as u32, height: h as u32, linear_hdr_rgba: &rgba, depth: &[], mask_id: &mask };
-        let r = evaluate_frame_probe(&view, &[(1, PassTag::AdditiveDirectional)], &[], &[], &[]);
+        let r = evaluate_frame_probe(&view, &[(1, PassTag::AdditiveDirectional)], &[], &[]);
         assert!(!has(&r, ISOTROPIC_HALO_BLEED));
     }
 
@@ -335,8 +343,17 @@ mod tests {
         let rgba = frame(w, h, |x, y| if inside(x, y) { [0.5; 3] } else { [0.02; 3] });
         let mask: Vec<u16> = (0..w * h).map(|i| u16::from(inside(i % w, i / w))).collect();
         let view = FrameAovView { width: w as u32, height: h as u32, linear_hdr_rgba: &rgba, depth: &[], mask_id: &mask };
-        let r = evaluate_frame_probe(&view, &[(1, PassTag::OpaqueHero)], &[], &[], &[]);
+        let r = evaluate_frame_probe(&view, &[(1, PassTag::OpaqueHero)], &[], &[]);
         assert!(r.is_ok());
         assert_eq!(r.to_json().dump(), r#"{"probe":"ok"}"#);
+    }
+
+    #[test]
+    fn shot_probe_value_round_trips() {
+        let r = ProbeReport { violations: vec![ProbeViolation { code: HERO_OCCLUSION, score: 0.5, detail: String::new() }], suggested_patches: vec![] };
+        let back = parse_violations(&r.to_json()["probe"]).unwrap();
+        assert_eq!((back[0].code, back[0].score), (HERO_OCCLUSION, 0.5));
+        assert_eq!(parse_violations(&ProbeReport::default().to_json()["probe"]), Some(vec![]));
+        assert_eq!(parse_violations(&J::Null), None);
     }
 }

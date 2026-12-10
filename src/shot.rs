@@ -4413,7 +4413,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             ("fov_range", nums(fov_range)),
         ]);
     }
-    let probe = j["probe_json"].s().ok().map(frame_probe::FrameProbe::open).transpose()?;
+    let jsonl = j["probe_json"].s().ok().map(frame_probe::FrameProbe::open).transpose()?;
+    let allow: Vec<String> = j["intent_allow"].items().map(|c| c.iter().filter_map(|c| c.s().ok()).map(String::from).collect()).unwrap_or_default();
+    // The response probe judges the first frame only: one verdict per shot keeps the response small.
+    let first_probe = std::sync::OnceLock::new();
     let mut movies = vec![];
     if video {
         for (i, p) in paths.iter().enumerate() {
@@ -4504,6 +4507,11 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         ));
                     }
                 }
+                if out_frame == start
+                    && let Some((_, rgb_im)) = gpu_out.images.iter().find(|(n, _)| n == "rgb")
+                {
+                    let _ = first_probe.set(frame_probe::report(rgb_im, &gpu_out.hero_mask, &gpu_out.z_nonzero, &allow));
+                }
                 let mut map: std::collections::BTreeMap<String, Image> =
                     gpu_out.images.into_iter().collect();
                 if let Some(p2d) = pose2d {
@@ -4554,7 +4562,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 } else {
                     None
                 };
-                if let (Some(pr), Some((_, image))) = (&probe, ordered_imgs.iter().find(|(n, _)| n == "rgb")) {
+                if let (Some(pr), Some((_, image))) = (&jsonl, ordered_imgs.iter().find(|(n, _)| n == "rgb")) {
                     pr.record(out_frame, image)?;
                 }
                 if seq {
@@ -5094,13 +5102,18 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 for (handles, vr) in crate::parallel::collect(count, frame_workspace, |i| {
                     let rendered = render_frame(i)?;
                     let vr = rendered.readability;
+                    if i == 0
+                        && let Some((_, rgb_im)) = rendered.images.iter().find(|(n, _)| n == "rgb")
+                    {
+                        let _ = first_probe.set(frame_probe::report(rgb_im, &rendered.hero_mask, &rendered.z, &allow));
+                    }
                     let images = rendered.images;
                     let begin = std::time::Instant::now();
                     let alpha = images
                         .iter()
                         .find(|(n, _)| film.transparent && n == "alpha")
                         .map(|(_, img)| img);
-                    if let (Some(pr), Some((_, image))) = (&probe, images.iter().find(|(n, _)| n == "rgb")) {
+                    if let (Some(pr), Some((_, image))) = (&jsonl, images.iter().find(|(n, _)| n == "rgb")) {
                         pr.record(start + i, image)?;
                     }
                     let mut handles = Vec::new();
@@ -5137,7 +5150,12 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     } else {
                         None
                     };
-                    if let (Some(pr), Some((_, image))) = (&probe, frame.images.iter().find(|(n, _)| n == "rgb")) {
+                    if index == 0
+                        && let Some((_, rgb_im)) = frame.images.iter().find(|(n, _)| n == "rgb")
+                    {
+                        let _ = first_probe.set(frame_probe::report(rgb_im, &frame.hero_mask, &frame.z, &allow));
+                    }
+                    if let (Some(pr), Some((_, image))) = (&jsonl, frame.images.iter().find(|(n, _)| n == "rgb")) {
                         pr.record(start + index, image)?;
                     }
                     let mut still_passes = Vec::new();
@@ -5260,6 +5278,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         let vr = crate::readability::summarize(&readabilities);
         crate::system::set_visual_readability(vr.clone());
         result["visual_readability"] = vr;
+    }
+    if let Some(r) = first_probe.get() {
+        result["probe"] = r.to_json()["probe"].clone();
     }
     if let Some(tr) = effects.trigger_summary() {
         result["vfx_triggers"] = tr;

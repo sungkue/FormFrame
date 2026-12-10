@@ -430,18 +430,20 @@ impl Timeline {
             let last = self.base_pose(m, start - 1e-9).0;
             let (dst0, time2, _) = self.sample(index + 1, start);
             let (dst1, time3, _) = self.sample(index + 1, start + dt);
+            let next0 = self.source_pose(m, dst0, time2);
+            let next1 = self.source_pose(m, dst1, time3);
             let mut offset = crate::anim_layers::Inertial::new(
                 &before,
                 &last,
-                &self.source_pose(m, dst0, time2),
-                &self.source_pose(m, dst1, time3),
+                &next0,
+                &next1,
                 dt,
                 frames as f64 / fps,
             );
             if self.beats[index].chain
                 && let Some(root) = self.root
             {
-                offset.remove_root_motion(root);
+                offset.remove_root_motion(m, &next0, root);
             }
             self.beats[index].transition = Transition::Inertialize {
                 frames,
