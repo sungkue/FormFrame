@@ -113,12 +113,113 @@ pub(crate) fn run(
         Some(list) => load_overrides(list, opts.scope.as_deref().unwrap_or("inline"))?,
         None => Vec::new(),
     };
-    let (job, conflicts) = overlay(job, &fragments);
-    let mut res = gate(&job, job_path, opts, &fragments, send)?;
+    let (mut job, conflicts) = overlay(job, &fragments);
+    // Fork workers and the join share one scene.json: a scoped shot writes `<stem>.<scope>.<ext>` unless output was overridden.
+    let explicit_output = fragments
+        .iter()
+        .flat_map(|f| &f.params)
+        .any(|(k, _)| k == "output");
+    let new_output = match (job["output"].s().ok().map(Path::new), opts.scope.as_deref()) {
+        // Overrides skip `ops::resolve`; a relative `output=` means the caller's folder, not the daemon's.
+        (Some(p), _) if explicit_output => Some(std::path::absolute(p)?),
+        (Some(p), Some(scope)) if job["op"].s().ok() == Some("shot") => {
+            Some(scoped_output(p, scope))
+        }
+        _ => None,
+    };
+    if let Some(out) = new_output {
+        job["output"] = st(&out.to_string_lossy());
+    }
+    let moved = if opts.is_final {
+        move_aside(&job)
+    } else {
+        Vec::new()
+    };
+    let res = gate(&job, job_path, opts, &fragments, send);
+    for (orig, bak) in moved {
+        // A run that wrote no new output (failed render, explore, pick-cell) gets the old one back.
+        let _ = if orig.exists() {
+            std::fs::remove_file(&bak)
+        } else {
+            std::fs::rename(&bak, &orig)
+        };
+    }
+    let mut res = res?;
     if !conflicts.is_empty() {
         res["merge_conflicts"] = arr(conflicts.iter().map(|c| c.to_json()));
     }
     Ok(res)
+}
+
+/// `out.png` + scope `plume` -> `out.plume.png`; a png_seq directory without extension -> `out.plume`.
+fn scoped_output(out: &Path, scope: &str) -> PathBuf {
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    out.with_file_name(match out.extension() {
+        Some(e) => format!("{stem}.{scope}.{}", e.to_string_lossy()),
+        None => format!("{stem}.{scope}"),
+    })
+}
+
+/// `--final` may replace a shot's existing files (output, `<stem>_<pass>.<ext>` siblings, track/world side files):
+/// they are renamed to `<path>.<pid>.bak` before the render instead of deleted, so a failed render loses nothing.
+fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
+    let Some(out) = job["output"]
+        .s()
+        .ok()
+        // shortcut: an async shot returns before it writes, so it keeps the exists-check; upgrade if --final async is needed.
+        .filter(|_| {
+            job["op"].s().ok() == Some("shot")
+                && job["dry_run"] != J::Bool(true)
+                && job["async"] != J::Bool(true)
+        })
+        .map(Path::new)
+    else {
+        return Vec::new();
+    };
+    let (stem, ext) = (
+        out.file_stem().unwrap_or_default().to_string_lossy(),
+        out.extension().unwrap_or_default().to_string_lossy(),
+    );
+    let siblings = job["passes"]
+        .items()
+        .unwrap_or_default()
+        .iter()
+        .skip(1)
+        .filter_map(|n| n.s().ok())
+        .map(|n| out.with_file_name(format!("{stem}_{n}.{ext}")));
+    let side_files = ["camera_out", "light_track_out", "events_out", "state_out"]
+        .iter()
+        .filter_map(|f| job[*f].s().ok().map(PathBuf::from));
+    let mut moved = Vec::new();
+    for p in std::iter::once(out.to_path_buf())
+        .chain(siblings)
+        .chain(side_files)
+        .filter(|p| p.is_file())
+    {
+        let mut bak = p.clone().into_os_string();
+        bak.push(format!(".{}.bak", std::process::id()));
+        // A file that cannot be moved stays put, and the shot's own exists-check refuses it.
+        if std::fs::rename(&p, &bak).is_ok() {
+            moved.push((p, PathBuf::from(bak)));
+        }
+    }
+    moved
+}
+
+/// Highest `N` among `dir/cell-N.patch.json`: the cell count of the shard's last sweep.
+fn cell_count(dir: &Path) -> Option<usize> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_prefix("cell-")?
+                .strip_suffix(".patch.json")?
+                .parse()
+                .ok()
+        })
+        .max()
 }
 
 fn gate(
@@ -144,11 +245,12 @@ fn gate(
             return fail("--pick-cell needs --out-patch <path>");
         };
         let src = dir.join(format!("cell-{cell}.patch.json"));
-        let bytes = std::fs::read(&src).map_err(|e| {
-            format!(
-                "no explore cell {cell} for this scene/scope ({}): {e}",
-                src.display()
-            )
+        let bytes = std::fs::read(&src).map_err(|e| match cell_count(&dir) {
+            Some(k) if cell > k => format!(
+                "invalid cell {cell}: last explore sweep for this scene/scope has cells 1..={k}"
+            ),
+            Some(_) => format!("explore cell {cell} unreadable ({}): {e}", src.display()),
+            None => "no explore sweep for this scene/scope yet; run explore first".to_string(),
         })?;
         atomic_write(out, &bytes)?;
         return Ok(obj([(
@@ -562,6 +664,11 @@ fn run_explore(
     send: &mut dyn FnMut(&J) -> R<J>,
 ) -> R<J> {
     std::fs::create_dir_all(dir)?;
+    // An earlier sweep's cells would trip the shot's exists-check and leave stale patches for --pick-cell.
+    for n in 1..=9 {
+        let _ = std::fs::remove_file(dir.join(format!("cell-{n}.png")));
+        let _ = std::fs::remove_file(dir.join(format!("cell-{n}.patch.json")));
+    }
     let snap = |name: &str, v: f32| {
         if integers.iter().any(|n| n == name) {
             v.round()
@@ -722,5 +829,107 @@ mod tests {
         let i = specs.iter().find(|s| s.name == "bloom.intensity").unwrap();
         assert!(i.min >= 0.0);
         assert!(integers.is_empty());
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ff_gate_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn shot_to(out: &Path) -> J {
+        let mut j = job();
+        j["output"] = st(&out.to_string_lossy());
+        j
+    }
+
+    #[test]
+    fn scoped_shot_writes_beside_the_original_unless_output_is_overridden() {
+        let d = temp("scope");
+        let out = d.join("scene.png");
+        let mut sent = Vec::new();
+        let mut send = |j: &J| -> R<J> {
+            sent.push(j["output"].s()?.to_string());
+            Ok(obj([("result", obj([]))]))
+        };
+        let mut opts = GateOpts {
+            scope: Some("plume".into()),
+            no_autotune: true,
+            ..Default::default()
+        };
+        run(&shot_to(&out), None, &opts, &mut send).unwrap();
+        let explicit = d.join("mine.png").to_string_lossy().into_owned();
+        opts.overrides = Some(format!("output={explicit}"));
+        run(&shot_to(&out), None, &opts, &mut send).unwrap();
+        assert_eq!(
+            sent,
+            vec![
+                d.join("scene.plume.png").to_string_lossy().into_owned(),
+                explicit
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn final_replaces_an_existing_output_and_a_failed_render_keeps_it() {
+        let d = temp("final");
+        let out = d.join("scene.png");
+        std::fs::write(&out, "old").unwrap();
+        let opts = GateOpts {
+            is_final: true,
+            no_autotune: true,
+            ..Default::default()
+        };
+        let mut failing = |_: &J| -> R<J> { fail("render failed") };
+        assert!(run(&shot_to(&out), None, &opts, &mut failing).is_err());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+        let mut render = |j: &J| -> R<J> {
+            let p = Path::new(j["output"].s()?);
+            assert!(!p.exists(), "the shot must not see the old output");
+            std::fs::write(p, "new")?;
+            Ok(obj([("result", obj([]))]))
+        };
+        run(&shot_to(&out), None, &opts, &mut render).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no backup left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pick_cell_reports_the_last_sweep_range() {
+        let d = temp("pick");
+        let scene = d.join("scene.json");
+        let opts = |cell| GateOpts {
+            scope: Some("t".into()),
+            pick_cell: Some(cell),
+            out_patch: Some(d.join("picked.json")),
+            ..Default::default()
+        };
+        let mut send = |_: &J| -> R<J> { fail("pick-cell must not render") };
+        let err = run(&job(), Some(scene.as_path()), &opts(2), &mut send).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no explore sweep for this scene/scope yet; run explore first"
+        );
+        let shard = shard_id_hex(&scene.to_string_lossy(), Some("t"), &[]);
+        let cells = root_dir().unwrap().join("explore").join(shard);
+        std::fs::create_dir_all(&cells).unwrap();
+        for n in 1..=3 {
+            std::fs::write(cells.join(format!("cell-{n}.patch.json")), "{}").unwrap();
+        }
+        let err = run(&job(), Some(scene.as_path()), &opts(5), &mut send).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid cell 5: last explore sweep for this scene/scope has cells 1..=3"
+        );
+        run(&job(), Some(scene.as_path()), &opts(2), &mut send).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("picked.json")).unwrap(),
+            "{}"
+        );
+        let _ = std::fs::remove_dir_all(&cells);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

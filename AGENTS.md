@@ -1,5 +1,7 @@
 # FormFrame — AI Agent Modular Router
 
+> **이 파일은 이미 에이전트 컨텍스트에 자동 로드되어 있습니다**(Claude는 `CLAUDE.md`의 `@AGENTS.md`, codex는 기본 로드). **다시 열거나 cat하지 말고** 바로 `docs/ai/craft/INDEX.md`로 가서 작업에 맞는 카드를 **최대 2개만** 여세요.
+
 > **FormFrame** (`cargo build --release --offline` → `.\target\release\formframe.exe` / `./target/release/formframe`, `41` ops, pure Rust zero external crates, 기본 `auto`(GPU 우선·CPU 폴백, `shot` 결과 `renderer_fallback`))
 
 > **CRITICAL FOR AI AGENTS**: **전체 `job.schema.json`(390 KB)을 통째로 읽지 마세요.** 아래 **3단계 계층 조회(L1 → L2 → L3)**로 필요한 도메인 카드와 단일 `op` 스키마만 로드하면 컨텍스트 토큰을 **85~95% 절감**하고 오작동을 줄일 수 있습니다.
@@ -23,7 +25,7 @@ Set-Location <FORMFRAME_DIR>
 # 실행 가능한 최소 JSON 골격 (Fill-in-the-blanks)
 .\target\release\formframe.exe tool template <op|workflow> [--minimal] --json
 ```
-- **하위 호환 전체 스키마**(외부 툴링 전용): `.\target\release\formframe.exe tool describe --json`
+- **하위 호환 전체 스키마**(외부 툴링 전용, `--op` 없이 ~190 KB): `.\target\release\formframe.exe tool describe --json`
 - **도메인 전용 심화 문서**: `docs/ai/<domain>.md` (필요한 도메인 파일 **1개만** 열람)
 
 ---
@@ -103,4 +105,4 @@ Set-Location <FORMFRAME_DIR>
 ### Fork-Join 병렬 룩데브
 - 독립 요소가 2개 이상인 복합 씬(배경·행성 + 본체 + 배기염·VFX)은 `scene.json` 하나를 직렬로 고치지 않는다. 요소별 워커를 병렬로 실행(Fork)하고 원본 씬은 읽기 전용으로 둔다. 각 워커는 항상 자기 `--scope <part>`를 붙이고 `--override`로만 값을 바꾼다. 예: `.\target\release\formframe.exe shot --auto-start --scope plume --override point_lights.0.intensity=9 --out-patch tmp/patches/plume.json --json scene.json`. 장부, 시트, 셀은 `--scope`별 샤드로 분리된다.
 - 스윕 셀을 채택할 때는 같은 `--scope`로 렌더 없이 그 셀의 조각만 내보낸다. 예: `.\target\release\formframe.exe shot --auto-start --scope plume --pick-cell 5 --out-patch tmp/patches/plume.json --json scene.json`.
-- 병렬 워커가 끝나면 메인에서 `.\target\release\formframe.exe shot --auto-start --scope join --override tmp/patches/plume.json,tmp/patches/ship.json --json scene.json`으로 통합 렌더(Join)를 한 번만 실행한다. 이때 합산 노출·색 편중(`probe`)과 `merge_conflicts`(같은 키를 두 워커가 수정한 충돌)만 최종 점검한다. `hero_occlusion`은 마스크 버퍼가 있을 때만 판정되며, PNG 기반 현재 경로에서는 돌지 않는다.
+- 병렬 워커가 끝나면 메인에서 `.\target\release\formframe.exe shot --auto-start --scope join --override tmp/patches/plume.json,tmp/patches/ship.json --json scene.json`으로 통합 렌더(Join)를 한 번만 실행한다. `--scope`를 붙인 `shot`은 출력이 자동으로 `<stem>.<scope>.<ext>`(Join은 `<stem>.join.<ext>`)라 워커끼리 겹치지 않고, 같은 출력을 다시 확정할 때는 `--final`을 붙인다. 이때 합산 노출·색 편중(`probe`)과 `merge_conflicts`(같은 키를 두 워커가 수정한 충돌)만 최종 점검한다. `hero_occlusion`은 마스크 버퍼가 있을 때만 판정되며, PNG 기반 현재 경로에서는 돌지 않는다.

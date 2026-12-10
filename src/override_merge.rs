@@ -81,9 +81,7 @@ pub fn load_overrides(list: &str, inline_scope: &str) -> R<Vec<PatchFragment>> {
             None => {
                 let bytes = std::fs::read(item).map_err(|e| format!("override {item}: {e}"))?;
                 let j = parse(&bytes).map_err(|e| format!("override {item}: {e}"))?;
-                frags.push(
-                    PatchFragment::from_json(&j).map_err(|e| format!("override {item}: {e}"))?,
-                );
+                frags.push(file_fragment(&j, item).map_err(|e| format!("override {item}: {e}"))?);
             }
         }
     }
@@ -94,6 +92,42 @@ pub fn load_overrides(list: &str, inline_scope: &str) -> R<Vec<PatchFragment>> {
         });
     }
     Ok(frags)
+}
+
+/// An `--out-patch` wrapper (`{"params":{..}}` plus optional `"scope"`), else a plain flat-dotted or nested
+/// object flattened to leaf paths (arrays are leaves). Without a `scope`, the file stem names the fragment.
+fn file_fragment(j: &J, item: &str) -> R<PatchFragment> {
+    fn leaves(j: &J, path: String, out: &mut Vec<(String, J)>) {
+        match j {
+            J::Obj(m) => m
+                .iter()
+                .for_each(|(k, v)| leaves(v, format!("{path}.{k}"), out)),
+            _ => out.push((path, j.clone())),
+        }
+    }
+    let m = j.obj()?;
+    let stem = std::path::Path::new(item)
+        .file_stem()
+        .map_or_else(|| item.to_string(), |s| s.to_string_lossy().into_owned());
+    if m.contains_key("params") && m.keys().all(|k| k == "params" || k == "scope") {
+        let scope = match &j["scope"] {
+            J::Null => stem,
+            s => s.s()?.to_string(),
+        };
+        let params = j["params"].obj()?;
+        return Ok(PatchFragment {
+            scope,
+            params: params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        });
+    }
+    let mut params = Vec::new();
+    for (k, v) in m {
+        leaves(v, k.clone(), &mut params);
+    }
+    Ok(PatchFragment {
+        scope: stem,
+        params,
+    })
 }
 
 /// Deep overlay of `fragments` (in order) onto a clone of `base`. The same key set to different values by two
@@ -208,6 +242,49 @@ mod tests {
             ]
         );
         assert!(load_overrides(&dir.join("missing.json").display().to_string(), "inline").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_override_files_merge_per_leaf() {
+        let dir =
+            std::env::temp_dir().join(format!("ff_override_{}_{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p.display().to_string()
+        };
+        let flat = write("flat.json", r#"{"ship.yaw":2,"plume.layers.1.gain":7}"#);
+        let nested = write(
+            "nested.json",
+            r#"{"camera":{"fov_deg":30},"plume":{"gain":4}}"#,
+        );
+        let wrapped = write("wrapped.json", r#"{"params":{"bodies.n":3}}"#);
+        let fs = load_overrides(&format!("{flat},{nested},{wrapped},ship.yaw=2"), "cli").unwrap();
+        let scopes: Vec<&str> = fs.iter().map(|f| f.scope.as_str()).collect();
+        assert_eq!(scopes, ["flat", "nested", "wrapped", "cli"]);
+        let mut b = base();
+        set_path(
+            &mut b,
+            "camera",
+            parse(br#"{"fov_deg":50,"pos":[0,1,2]}"#).unwrap(),
+        );
+        let (out, c) = overlay(&b, &fs);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(out["ship"]["yaw"], Num(2.));
+        assert_eq!(out["plume"]["layers"].items().unwrap()[1]["gain"], Num(7.));
+        assert_eq!(out["camera"]["fov_deg"], Num(30.));
+        assert_eq!(out["camera"]["pos"], b["camera"]["pos"], "siblings survive");
+        assert_eq!(out["plume"]["gain"], Num(4.));
+        assert_eq!(out["bodies"]["n"], Num(3.));
+
+        let other = write("other.json", r#"{"plume":{"gain":5}}"#);
+        let fs = load_overrides(&format!("{nested},{other}"), "cli").unwrap();
+        let (_, c) = overlay(&base(), &fs);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].key, "plume.gain");
+        assert_eq!(c[0].scopes, ("nested".to_string(), "other".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

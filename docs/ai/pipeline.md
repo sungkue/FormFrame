@@ -64,7 +64,7 @@
 ## 자주 만나는 오류와 즉시 해결
 | 증상 / 오류 | 원인 | 해결 |
 |---|---|---|
-| `output already exists` | 원자적 덮어쓰기 방지 | 새 출력 파일명 또는 새 `batch` `version` 지정 |
+| `shot output already exists: <경로>` | 원자적 덮어쓰기 방지 | 확정 재렌더는 `--final`(실패하면 기존 파일 복구), 아니면 `--override output=<새 경로>` 또는 새 `batch` `version`. `--scope NAME`이 있으면 출력은 자동으로 `<stem>.NAME.<ext>` |
 | `shot exceeds working memory estimate` | 메모리 예산 초과 | `--mem-mb` 확장(최대 `65536`) 또는 `--renders` 축소 |
 | `ssaa: 2` 요청 거부 | 2×2 작업 버퍼가 `8,388,608`픽셀 초과 | 해상도 축소 또는 `ssaa: 1` 사용 |
 | `edit` 전환(`transition`) 오류 | 전환 `duration_s`가 인접 클립 길이 이상 | 더 짧은 쪽 클립 길이 미만으로 `duration_s` 조정 |

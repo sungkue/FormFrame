@@ -264,6 +264,12 @@ fn probe_encoder(args: &[&str]) -> bool {
 pub fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
     static CHOSEN: OnceLock<&'static [&'static str]> = OnceLock::new();
     CHOSEN.get_or_init(|| {
+        // cross-process cache: skips the `-encoders` listing and the ~0.5 s NVENC probe
+        if let Some(name) = crate::render_types::ff_cached("h264")
+            && let Some(&(args, _)) = CHAIN.iter().find(|(a, _)| a[0] == name)
+        {
+            return args;
+        }
         let out = Command::new(crate::render_types::ffmpeg())
             .args(["-nostdin", "-hide_banner", "-encoders"])
             .stdin(Stdio::null())
@@ -271,7 +277,10 @@ pub fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
             .output();
         match out {
             Ok(o) if o.status.success() => {
-                pick_h264_encoder(&String::from_utf8_lossy(&o.stdout), &mut probe_encoder)
+                let args =
+                    pick_h264_encoder(&String::from_utf8_lossy(&o.stdout), &mut probe_encoder);
+                crate::render_types::ff_remember("h264", args[0]);
+                args
             }
             // ffmpeg problems surface later, at encode time.
             _ => LIBX264,

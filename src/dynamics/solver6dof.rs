@@ -218,7 +218,6 @@ impl BodyAxes {
 
 struct SolverConfig {
     duration_s: f64,
-    mass: f64,
     dry_mass: f64,
     burn_rate: f64,
     inertia: V,
@@ -784,7 +783,6 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
 
     Ok(SolverConfig {
         duration_s,
-        mass,
         dry_mass,
         burn_rate,
         inertia,
