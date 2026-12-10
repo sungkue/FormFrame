@@ -3596,7 +3596,8 @@ void main() {
 
 /// Declarations placed before a custom_shader file; `tool shader-prelude` prints this text.
 pub(crate) const CUSTOM_FS_PRELUDE: &str = r#"#version 330 core
-// custom_shader prelude: the engine appends one line per custom_shader.uniforms key, then your file, then main().
+// custom_shader prelude: the engine appends one uniform line per custom_shader.uniforms key your file does not declare, then your file, then main().
+// Your file must not redeclare a name declared here or define main(); it may declare a custom_shader.uniforms key itself only as a uniform of the key's type (number float, 2-4 numbers vec2-vec4).
 // Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage.
 // main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself.
 // Pass choice is per mesh: the blend pass if blend is alpha or add, the glTF alphaMode is BLEND, an erosion map is set, or material_keys opacity is below 1; otherwise the opaque pass.
@@ -3682,8 +3683,12 @@ void main() {
 
 pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize) {
     let mut src = String::from(CUSTOM_FS_PRELUDE);
+    // a key the file declares itself (same type: checked when the job was parsed) is not declared twice
+    let own = crate::shader_contract::glsl_globals(&spec.source);
     for (uname, uval) in &spec.uniforms {
-        src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
+        if !own.iter().any(|g| g.name == *uname) {
+            src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
+        }
     }
     src.push('\n');
     let user_start_line = src.lines().count() + 1;
@@ -4033,6 +4038,37 @@ mod tests {
             user_glsl_lines("ERROR: 56: unknown format", 53, 5),
             "ERROR: 56: unknown format (your file starts at expanded line 53)"
         );
+    }
+
+    #[test]
+    fn custom_shader_uniform_the_file_declares_is_declared_once() {
+        use crate::material::{CustomBlend, CustomShaderSpec, CustomUniformVal};
+        let fs = |source: &str| {
+            let spec = CustomShaderSpec {
+                source_path: "x.glsl".into(),
+                source: source.into(),
+                blend: CustomBlend::Alpha,
+                depth_write: false,
+                uniforms: [("u_xtra".to_string(), CustomUniformVal::F4([1.0; 4]))].into(),
+                textures: [None, None, None, None],
+            };
+            build_custom_mesh_fs(&spec)
+        };
+        let shade = "vec4 shade_custom() { return u_xtra; }\n";
+        for source in [
+            format!("uniform vec4 u_xtra;\n{shade}"),
+            format!("// uniform vec4 u_xtra;\n{shade}"),
+        ] {
+            let (full, user_line) = fs(&source);
+            let decls: Vec<_> = crate::shader_contract::glsl_globals(&full)
+                .into_iter()
+                .filter(|g| g.name == "u_xtra")
+                .collect();
+            assert_eq!(decls.len(), 1, "{source}");
+            assert_eq!(decls[0].ty, "vec4");
+            // the line the compile log maps to line 1 of the file is the file's first line
+            assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
+        }
     }
 
     #[test]
