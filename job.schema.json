@@ -850,7 +850,7 @@
         "leaf_len": {
           "type": "number",
           "minimum": 0.001,
-          "description": "Alias of LeafLen; giving both is an error."
+          "description": "Alias of LeafLen: spring lever length of each chain link along its bone Y axis, model units; default 0.15. Giving both is an error."
         },
         "sway_amp": {
           "type": "number",
@@ -2106,6 +2106,9 @@
           "type": "object",
           "description": "Columns reply.",
           "properties": {
+            "marks": {
+              "$ref": "#/$defs/marks_report"
+            },
             "space": { "enum": ["model", "world"], "description": "model: clip in model space; world: actor placement applied." },
             "fps": { "type": "number" },
             "bones": { "type": "array", "items": { "type": "string" }, "description": "Bone labels as requested (role keys for the default set); b in rows indexes this list." },
@@ -3818,6 +3821,9 @@
     "result_clip-edit": {
       "type": "object",
       "properties": {
+        "marks": {
+          "$ref": "#/$defs/marks_report"
+        },
         "look_at": {
           "type": "object",
           "description": "With look_at (both modes): head_bone, forward (model front used, model space), forward_source (caller, else the body frame source: override | names | hierarchy | geometry | default), head_local_forward (the head-local axis the achieved aim is measured along; mode aim turns it onto the target), and off_spans when some full-weight frame (weight x ease envelope = 1) has an achieved aim more than 0.5 deg off the wanted one (mode additive keeps the clip's own head turn, so a clip that turns the head shows spans): columns from, to, frame (the span's worst frame), wanted_yaw_deg, wanted_pitch_deg, achieved_yaw_deg, achieved_pitch_deg (chest frame, at that frame; pitch positive downward), yaw_limited_frames, pitch_limited_frames."
@@ -5390,6 +5396,9 @@
     "result_trails": {
       "type": "object",
       "properties": {
+        "marks": {
+          "$ref": "#/$defs/marks_report"
+        },
         "markers": {
           "type": "integer",
           "minimum": 0
@@ -6247,6 +6256,9 @@
     "result_score": {
       "type": "object",
       "properties": {
+        "marks": {
+          "$ref": "#/$defs/marks_report"
+        },
         "status": {
           "type": "string",
           "description": "Worst of the rated metrics, framing_qa and extension issues; output_mode gate reports the same verdict."
@@ -8643,6 +8655,22 @@
         "look_at": {
           "$ref": "#/$defs/shot_look_at"
         },
+        "label": {
+          "type": "string",
+          "description": "Name of the shot's own model (actor 0) in actor references: marks <label>:<event>, binds, script, coverage, hero_actor; default its index \"0\"."
+        },
+        "rig_roles": {
+          "$ref": "#/$defs/rig_roles"
+        },
+        "locomotion": {
+          "$ref": "#/$defs/locomotion"
+        },
+        "stage": {
+          "$ref": "#/$defs/shot_stage"
+        },
+        "gaze": {
+          "$ref": "#/$defs/shot_gaze"
+        },
         "sample_fps": {
           "type": "number",
           "exclusiveMinimum": 0,
@@ -9713,6 +9741,365 @@
             "$ref": "#/$defs/shot_script_item"
           }
         },
+        "script_tuning": {
+          "type": "object",
+          "description": "Acting constants of script that have no other request field: gaze, blinks, speech, hand paths and arm IK. Each key is optional and keeps its default; an unknown key fails naming the accepted ones. *_l values are in arm chain lengths L, *_h in fractions of body height.",
+          "properties": {
+            "head_max_deg": {
+              "type": "number",
+              "default": 75,
+              "description": "Head yaw limit from the chest, deg; the rest of a turn is reported as body_turn_deg. Default 75."
+            },
+            "head_lag_s": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0.05,
+              "description": "Head start after the eyes, seconds. Default 0.05."
+            },
+            "chest_lag_s": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0.1,
+              "description": "Chest start after the eyes, seconds. Default 0.1."
+            },
+            "saccade_s": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.021,
+                0.0022
+              ],
+              "description": "Saccade duration a + b x angle: [a seconds, b seconds per deg] (main sequence). Default [0.021, 0.0022]."
+            },
+            "head_s": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.25,
+                0.004
+              ],
+              "description": "Head turn duration a + b x angle at effort 0.5: [a seconds, b seconds per deg]; the chest takes chest_per_head times as long. Default [0.25, 0.004]."
+            },
+            "chest_per_head": {
+              "type": "number",
+              "default": 1.5,
+              "description": "Chest turn duration as a multiplier of the head turn duration. Default 1.5."
+            },
+            "neck_share": {
+              "type": "number",
+              "default": 0.4,
+              "description": "Fraction of a head turn or head channel carried by the neck bones; the head takes the rest. Default 0.4."
+            },
+            "blink_s": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.1,
+                0.15
+              ],
+              "description": "Blink [close, open] seconds. Default [0.1, 0.15]."
+            },
+            "blink_mean_s": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                2.5,
+                4
+              ],
+              "description": "Mean blink interval [while speaking, otherwise], seconds (exponential intervals). Default [2.5, 4]."
+            },
+            "blink_shift_deg": {
+              "type": "number",
+              "default": 30,
+              "description": "A gaze shift larger than this many deg blinks. Default 30."
+            },
+            "micro_every_s": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.6,
+                1.8
+              ],
+              "description": "Micro-saccade interval range [min, max] seconds on a face. Default [0.6, 1.8]."
+            },
+            "micro_deg": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                1.5,
+                2
+              ],
+              "description": "Micro-saccade extent [+-yaw, +-pitch] deg. Default [1.5, 2]."
+            },
+            "aversion_deg": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                15,
+                8
+              ],
+              "description": "Gaze aversion of a long line: [aside, down] deg. Default [15, 8]."
+            },
+            "aversion_s": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "default": [
+                0.1,
+                0.8,
+                0.6
+              ],
+              "description": "Aversion [start after the line start, longest aversion, back on the addressee before the line end] seconds. Default [0.1, 0.8, 0.6]."
+            },
+            "aversion_share": {
+              "type": "number",
+              "default": 0.3,
+              "description": "Aversion length as a fraction of the line. Default 0.3."
+            },
+            "aversion_min_line_s": {
+              "type": "number",
+              "minimum": 0,
+              "default": 1.5,
+              "description": "Shortest line that averts, seconds. Default 1.5."
+            },
+            "beat_deg": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                2.5,
+                1.2
+              ],
+              "description": "Word beat on [head, chest], deg at amp (0.5 + effort). Default [2.5, 1.2]."
+            },
+            "inhale_deg": {
+              "type": "number",
+              "default": -1.5,
+              "description": "Inhale before a line: chest pitch, deg. Default -1.5."
+            },
+            "inhale_up_h": {
+              "type": "number",
+              "default": 0.004,
+              "description": "Inhale before a line: chest rise, fraction of the actor's body height. Default 0.004."
+            },
+            "breath_s": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0.3,
+              "description": "Inhale rise and release time, seconds. Default 0.3."
+            },
+            "jaw_bone_deg": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                6,
+                10
+              ],
+              "description": "Jaw bone opening a + b x effort: [a, b] deg. Default [6, 10]."
+            },
+            "jaw_morph": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.4,
+                0.5
+              ],
+              "description": "Jaw morph weight a + b x effort: [a, b]. Default [0.4, 0.5]."
+            },
+            "point_l": {
+              "type": "number",
+              "default": 0.95,
+              "description": "Point: hand reach in arm chain lengths L (shoulder to wrist). Default 0.95."
+            },
+            "shout_l": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.8,
+                0.15
+              ],
+              "description": "Shout hand: [forward, below the shoulder] in arm chain lengths L (shoulder to wrist). Default [0.8, 0.15]."
+            },
+            "guard_l": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.35,
+                0.12
+              ],
+              "description": "Startle guard hand: [in front of the chest, out from the midline] in arm chain lengths L (shoulder to wrist). Default [0.35, 0.12]."
+            },
+            "reach_l": {
+              "type": "number",
+              "default": 0.9,
+              "description": "Reach without a target: hand straight ahead, arm chain lengths L (shoulder to wrist). Default 0.9."
+            },
+            "give_l": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.5,
+                0.9
+              ],
+              "description": "Give hand: [fraction of the way to the receiver, at most this many arm chain lengths L (shoulder to wrist)]. Default [0.5, 0.9]."
+            },
+            "beckon_l": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.6,
+                0.3
+              ],
+              "description": "Beckon hand: [far, near] in arm chain lengths L (shoulder to wrist). Default [0.6, 0.3]."
+            },
+            "wave_off_l": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "default": [
+                0.3,
+                0.7,
+                0.2
+              ],
+              "description": "Wave-off hand: [in front, out to the side, forward of the side point] in arm chain lengths L (shoulder to wrist). Default [0.3, 0.7, 0.2]."
+            },
+            "chest_front_drop_l": {
+              "type": "number",
+              "default": 0.15,
+              "description": "Chest-front hand base below the shoulders, arm chain lengths L (shoulder to wrist). Default 0.15."
+            },
+            "throw_l": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "default": [
+                0.45,
+                0.25,
+                0.8
+              ],
+              "description": "Throw hand: [wind-up behind, wind-up above the shoulder, release] in arm chain lengths L (shoulder to wrist). Default [0.45, 0.25, 0.8]."
+            },
+            "reach_lean": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2,
+              "default": [
+                0.9,
+                15
+              ],
+              "description": "Reach lean: [the chest leans for a target beyond this many arm chain lengths L (shoulder to wrist), at most this many deg]. Default [0.9, 15]."
+            },
+            "arm_fade_s": {
+              "type": "number",
+              "minimum": 0,
+              "default": 0.15,
+              "description": "Crossfade when a later arm goal takes a busy arm, seconds. Default 0.15."
+            },
+            "ik_pole": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "default": [
+                0.5,
+                0.3,
+                0.3
+              ],
+              "description": "Arm IK pole direction weights [down, back, out] in the actor's body frame. Default [0.5, 0.3, 0.3]."
+            },
+            "clavicle_to_chest": {
+              "type": "number",
+              "default": 0.5,
+              "description": "Fraction of a clavicle raise that a body without clavicle bones gives the chest as roll. Default 0.5."
+            },
+            "head_joint_h": {
+              "type": "number",
+              "default": 0.87,
+              "description": "Neck-to-head joint height, fraction of body height (Drillis & Contini). Default 0.87."
+            },
+            "pelvis_h": {
+              "type": "number",
+              "default": 0.53,
+              "description": "Pelvis height, fraction of body height (Drillis & Contini). Default 0.53."
+            }
+          },
+          "additionalProperties": false
+        },
         "coverage": {
           "$ref": "#/$defs/shot_coverage"
         },
@@ -10161,6 +10548,19 @@
             }
           ]
         },
+        "hero_actor": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "integer",
+              "minimum": 0
+            }
+          ],
+          "description": "Actor whose pixels form the hero mask (visual_readability, impact-frame hero_invert, VFX cover passes), by label or index (the top-level model, when set, is 0, then actors[] in order); default 0."
+        },
         "readability_report": {
           "type": "boolean",
           "default": false,
@@ -10422,6 +10822,9 @@
     "result_shot": {
       "type": "object",
       "properties": {
+        "marks": {
+          "$ref": "#/$defs/marks_report"
+        },
         "cost": {
           "$ref": "#/$defs/cost_report"
         },
@@ -11810,7 +12213,17 @@
                 },
                 "window": {
                   "type": "array",
-                  "description": "Rendered output frames [start, end]."
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "description": "Rendered output frames [start, end]; null = open."
                 },
                 "cols": {
                   "type": "array",
@@ -11821,7 +12234,8 @@
                 "rows": {
                   "type": "array",
                   "items": {
-                    "type": "array"
+                    "type": "array",
+                    "description": "Free-form row in cols order: name first, then its frame and video_s (or s)."
                   }
                 }
               },
@@ -14765,8 +15179,12 @@
     },
     "ui_subtitles": {
       "type": "object",
-      "description": "Subtitle lines from lines and/or file, sorted by t0, centred at the bottom of the safe area (or top, see place); one style for every line. Style keys (font, weight, size, color, opacity, outline, shadow, box, align, line_height, wrap, break, no_break_before, no_break_after, max_width, max_lines, fade_in_s, fade_out_s, fit) mean what they mean in ui.style and replace the inherited ones.",
+      "description": "Subtitle lines from lines, file and/or from (the script's say lines), sorted by t0, centred at the bottom of the safe area (or top, see place); one style for every line. Style keys (font, weight, size, color, opacity, outline, shadow, box, align, line_height, wrap, break, no_break_before, no_break_after, max_width, max_lines, fade_in_s, fade_out_s, fit) mean what they mean in ui.style and replace the inherited ones.",
       "properties": {
+        "from": {
+          "const": "script",
+          "description": "Add one line per script say item (text = say, speaker = the actor label, t0/t1 = the item's start and line end in output seconds); rows ui.subtitles.from.<i>. Fails when the shot has no say lines."
+        },
         "lines": {
           "type": "array",
           "items": {
@@ -15624,6 +16042,44 @@
       ],
       "additionalProperties": false
     },
+    "marks_report": {
+      "type": "object",
+      "description": "result.marks (plan.marks in a dry run): the marks the request declared, the engine marks it used and the actors' clip events inside the window, in time order. Present when the request has time expressions, binds, list items with mark, named script times or marks; a shot also lists its clip events without them. edit and sound have their own forms.",
+      "properties": {
+        "fps": {
+          "type": "number",
+          "description": "Output frames per second."
+        },
+        "window": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": "[start, end] output frames of the shot window; null = open."
+        },
+        "cols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "[\"name\", \"frame\", \"video_s\"]."
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "description": "Free-form row in cols order: name; frame = output frame of the whole shot (2 decimals, null = pending in a plan); video_s = seconds after window[0] (3 decimals)."
+          }
+        }
+      }
+    },
     "marks": {
       "type": "object",
       "description": "Named times, name -> value. Number: seconds from frame 0 (output). String: a time expression <base><offset>*: base = \"<n>s\" | \"<n>f\" (from frame 0, f = 1/fps) | \"<mark>\" | \"after\" (end of the previous list item) | \"after:<mark>\" (its :end when a span); offsets \"+<n>s\", \"-<n>f\" in the clock of the field. Marks: request names (one segment), list items with mark, start, end, <actor>:<clip event>[#n], <actor>:beat<k>[:end], <actor>:touchdown/liftoff, proximity <id>/<id>:exit, script ids. {at, dur}: a span, also <name>:end. {trigger, n}: frame of the n-th event of a vfx trigger. The reply lists them in result.marks.",
@@ -15706,6 +16162,18 @@
     "shot_script_item": {
       "type": "object",
       "description": "One line or action of shot.script: who says (say) or does (do) what, when. Give exactly one of say or do.",
+      "oneOf": [
+        {
+          "required": [
+            "say"
+          ]
+        },
+        {
+          "required": [
+            "do"
+          ]
+        }
+      ],
       "properties": {
         "who": {
           "description": "Actor label, or a list of labels: one item per actor, each start shifted by a fixed per-label jitter within 0.04 seconds; marks <id>:<label> and <id>:<label>:end per actor, <id> and <id>:end for the first.",
@@ -18130,7 +18598,17 @@
             },
             "window": {
               "type": "array",
-              "description": "Rendered output frames [start, end]."
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "description": "Rendered output frames [start, end]; null = open."
             },
             "cols": {
               "type": "array",
@@ -18141,7 +18619,8 @@
             "rows": {
               "type": "array",
               "items": {
-                "type": "array"
+                "type": "array",
+                "description": "Free-form row in cols order: name first, then its frame and video_s (or s)."
               }
             }
           },
@@ -20646,11 +21125,42 @@
         "model": {
           "type": "string"
         },
+        "label": {
+          "type": "string",
+          "description": "Name of the top-level model (actor 0) in marks (<label>:<event>) and binds; default \"0\"."
+        },
+        "rig_roles": {
+          "$ref": "#/$defs/rig_roles"
+        },
+        "locomotion": {
+          "$ref": "#/$defs/locomotion"
+        },
+        "additive_layers": {
+          "$ref": "#/$defs/shot_additive_layers"
+        },
+        "sample_fps": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Quantize this actor's animation time to floor(t*sample_fps)/sample_fps (stop-motion)."
+        },
+        "motion_6dof": {
+          "$ref": "#/$defs/solver_6dof"
+        },
+        "flight_6dof": {
+          "$ref": "#/$defs/flight_6dof"
+        },
         "actors": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
+              "label": {
+                "type": "string",
+                "description": "Actor name in marks (<label>:<event>) and binds; default the actor index."
+              },
+              "rig_roles": {
+                "$ref": "#/$defs/rig_roles"
+              },
               "model": {
                 "type": "string"
               },
@@ -21253,6 +21763,9 @@
     "result_framing-qa": {
       "type": "object",
       "properties": {
+        "marks": {
+          "$ref": "#/$defs/marks_report"
+        },
         "status": {
           "description": "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), or a line_of_action_violations entry with line_of_action_rule; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
           "enum": [
@@ -23507,8 +24020,8 @@
                     "items": {
                       "type": "string"
                     },
-                    "minItems": 2,
-                    "description": "Chain root to tip (names or #index)."
+                    "minItems": 1,
+                    "description": "Chain root to tip (names or #index); one bone hinges at its parent."
                   },
                   "hz": {
                     "type": "number",
@@ -23684,7 +24197,12 @@
             "lunge_max": {
               "type": "number",
               "default": 0.6,
-              "description": "Lunge distance per girdle distance (biped: 2x this per leg length) before a limits row."
+              "description": "Lunge distance per girdle distance (hip to shoulder girdle along the body front) before a limits row, for bodies that are not bipeds (bipeds: lunge_max_biped)."
+            },
+            "lunge_max_biped": {
+              "type": "number",
+              "default": 1.2,
+              "description": "Biped lunge distance per mean leg chain length before a limits row."
             },
             "tail_tone": {
               "type": "number",
@@ -24648,6 +25166,9 @@
     "result_shape-diff": {
       "type": "object",
       "properties": {
+        "marks": {
+          "$ref": "#/$defs/marks_report"
+        },
         "ok": {
           "type": "boolean"
         },
