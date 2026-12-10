@@ -13940,18 +13940,9 @@
           "type": "number",
           "minimum": 0
         },
-        "bpm": {
-          "type": "number",
-          "minimum": 0
-        },
-        "beat_period_s": {
-          "type": "number",
-          "minimum": 0
-        },
-        "confidence": {
-          "type": "number",
-          "minimum": 0
-        },
+        "bpm": {"type": ["number", "null"], "minimum": 0, "description": "null = no tempo found"},
+        "beat_period_s": {"type": ["number", "null"], "minimum": 0, "description": "null = no tempo found"},
+        "confidence": {"type": ["number", "null"], "minimum": 0, "description": "null = no tempo found"},
         "sample_rate": {
           "type": "number",
           "minimum": 0

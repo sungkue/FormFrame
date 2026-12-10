@@ -351,6 +351,9 @@ impl Cx<'_> {
             }
         };
         let p = Param { c, unit };
+        if unit == Unit::Hz {
+            self.limit(&p, at, [0., f64::INFINITY])?;
+        }
         let hi = p.range()[1] * self.pitch_hi;
         if unit == Unit::Hz && hi >= MAX_HZ_FRAC * self.sr {
             self.notes.add(
@@ -365,6 +368,38 @@ impl Cx<'_> {
 
     fn field(&mut self, o: &J, at: &str, k: &str, def: Option<f64>) -> R<Param> {
         self.param(&o[k], &format!("{at}.{k}"), def)
+    }
+
+    /// `field` whose synthesis clamps to `[lo, hi]`; see `limit`.
+    fn ranged(&mut self, o: &J, at: &str, k: &str, def: Option<f64>, r: [f64; 2]) -> R<Param> {
+        let a = format!("{at}.{k}");
+        let p = self.param(&o[k], &a, def)?;
+        self.limit(&p, &a, r)?;
+        Ok(p)
+    }
+
+    /// A constant outside `[lo, hi]` is refused; keys or a map leaving it are clamped there at
+    /// render, one row per end crossed (their key values are the extremes the render reaches).
+    fn limit(&mut self, p: &Param, at: &str, [lo, hi]: [f64; 2]) -> R<()> {
+        if let Ctl::Num(x) = p.c {
+            if !(lo..=hi).contains(&x) {
+                let span = if hi.is_finite() {
+                    format!("in [{lo}, {hi}]")
+                } else {
+                    format!(">= {lo}")
+                };
+                return fail(&format!("{at}: must be {span}, got {x}"));
+            }
+            return Ok(());
+        }
+        let [mn, mx] = p.range();
+        if mn < lo {
+            self.notes.add(at, J::Num(mn), J::Num(lo), "below_min");
+        }
+        if mx > hi {
+            self.notes.add(at, J::Num(mx), J::Num(hi), "above_max");
+        }
+        Ok(())
     }
 }
 
@@ -827,7 +862,7 @@ fn fx(cx: &mut Cx, v: &J, at: &str, c: f64) -> R<Fx> {
                 _ => SvfKind::Peak,
             },
             hz: cx.field(b, &a, "hz", None)?,
-            q: cx.field(b, &a, "q", Some(FRAC_1_SQRT_2))?,
+            q: cx.ranged(b, &a, "q", Some(FRAC_1_SQRT_2), [1e-3, f64::INFINITY])?,
             db: cx.field(b, &a, "db", Some(0.))?,
         },
         "lp1" | "hp1" => Fx::One {
@@ -1059,14 +1094,14 @@ fn source(cx: &mut Cx, v: &J, at: &str, seq: bool) -> R<Src> {
                     let ma = format!("{at}.am");
                     Some((
                         cx.field(m, &ma, "hz", None)?,
-                        cx.field(m, &ma, "depth", Some(1.))?,
+                        cx.ranged(m, &ma, "depth", Some(1.), [0., 1.])?,
                     ))
                 }
             };
             Src::Osc(OscDef {
                 wave,
                 hz,
-                duty: cx.field(v, at, "duty", Some(0.5))?,
+                duty: cx.ranged(v, at, "duty", Some(0.5), [0., 1.])?,
                 detune_cents,
                 spread: opt(&v["spread"], &format!("{at}.spread"), 0.)?,
                 fm,
@@ -1088,7 +1123,7 @@ fn source(cx: &mut Cx, v: &J, at: &str, seq: bool) -> R<Src> {
             let d = &v["dust"];
             Src::Dust {
                 density: cx.field(d, &a, "density_hz", None)?,
-                decay_ms: cx.field(d, &a, "decay_ms", Some(1.))?,
+                decay_ms: cx.ranged(d, &a, "decay_ms", Some(1.), [1e-3, f64::INFINITY])?,
                 color: match d["color"] {
                     J::Null => None,
                     _ => Some(cx.field(d, &a, "color", None)?),
@@ -1102,12 +1137,12 @@ fn source(cx: &mut Cx, v: &J, at: &str, seq: bool) -> R<Src> {
                     J::Null if seq => None,
                     _ => Some(cx.field(g, &a, "f0", None)?),
                 },
-                oq: cx.field(g, &a, "oq", Some(0.6))?,
+                oq: cx.ranged(g, &a, "oq", Some(0.6), [0., 1.])?,
                 tilt: cx.field(g, &a, "tilt_hz", Some(1500.))?,
-                jitter: cx.field(g, &a, "jitter_pct", Some(0.5))?,
+                jitter: cx.ranged(g, &a, "jitter_pct", Some(0.5), [0., f64::INFINITY])?,
                 shimmer: cx.field(g, &a, "shimmer_db", Some(0.3))?,
-                sub: cx.field(g, &a, "sub", Some(0.))?,
-                breath: cx.field(g, &a, "breath", Some(0.))?,
+                sub: cx.ranged(g, &a, "sub", Some(0.), [0., 1.])?,
+                breath: cx.ranged(g, &a, "breath", Some(0.), [0., f64::INFINITY])?,
             }
         }
         _ => Src::Modal(ModalDef::parse(&v["modal"], &a, cx)?),
@@ -1296,6 +1331,7 @@ fn events<'s>(sc: &'s Scene, o: &J, at: &str, gate: f64, out: &mut Vec<Onset<'s>
         J::Null => None,
         s => Some(s.u().map_err(|e| format!("{at}.shot: {e}"))?),
     };
+    let before = out.len();
     for e in &sc.events {
         let k = e.kind.as_deref();
         if glob(pat.as_bytes(), e.name.as_bytes())
@@ -1311,6 +1347,26 @@ fn events<'s>(sc: &'s Scene, o: &J, at: &str, gate: f64, out: &mut Vec<Onset<'s>
                 ev: Some(e),
             });
         }
+    }
+    if out.len() == before {
+        let mut names: Vec<String> = sc
+            .events
+            .iter()
+            .map(|e| match &e.kind {
+                Some(k) => format!("{}:{k}@{}", e.name, e.shot),
+                None => format!("{}@{}", e.name, e.shot),
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let more = names.len().saturating_sub(12);
+        names.truncate(12);
+        return fail(&format!(
+            "{at}.match: '{pat}' (kind {kind}{}) matches no event; events (name:kind@shot): [{}]{}",
+            shot.map_or(String::new(), |s| format!(", shot {s}")),
+            names.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() }
+        ));
     }
     Ok(())
 }
@@ -1563,7 +1619,7 @@ fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f
         );
     }
     let gain_db = cx.field(l, &at, "gain_db", Some(0.))?;
-    let pan = cx.field(l, &at, "pan", Some(0.))?;
+    let pan = cx.ranged(l, &at, "pan", Some(0.), [-1., 1.])?;
     let width = cx.field(l, &at, "width", Some(1.))?;
     let velocity = match l["velocity"] {
         J::Null => None,
@@ -3153,7 +3209,7 @@ pub fn execute(j: &J) -> R<J> {
                 None => continue,
             };
             // shortcut: ducking in pass 1 hears the `by` layers before their own level gain
-            if got > ABS_GATE {
+            if let Some(got) = got.filter(|&g| g > ABS_GATE) {
                 gains[i] = from_db(target - got);
             } else {
                 p.notes.add(
@@ -3169,7 +3225,7 @@ pub fn execute(j: &J) -> R<J> {
     let mut applied = None;
     if let Some(t) = p.target_lufs {
         let m = render(&p, &gains, master, Pass::Master, None)?.total.lufs_i;
-        if m > ABS_GATE {
+        if let Some(m) = m.filter(|&m| m > ABS_GATE) {
             applied = Some(t - m);
             master *= from_db(t - m);
         } else {
@@ -3202,6 +3258,7 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
     res["duration_s"] = J::Num(round2(p.n as f64 / p.sr));
     let s = |i: Option<usize>| i.map_or(J::Null, |i| J::Num(round2(i as f64 / p.sr)));
     let db = |x: f64| J::Num(round1(x));
+    let odb = |x: Option<f64>| x.map_or(J::Null, db);
     res["layer_cols"] = arr(LAYER_COLS.map(st));
     res["layers"] = arr(p
         .layers
@@ -3221,10 +3278,10 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
             arr([
                 st(&l.id),
                 num(l.voices.len()),
-                db(r.meter.peak_db),
-                db(r.meter.lufs_i),
-                db(r.meter.lufs_max_m),
-                J::Num(r.meter.centroid_hz.round()),
+                odb(r.meter.peak_db),
+                odb(r.meter.lufs_i),
+                odb(r.meter.lufs_max_m),
+                r.meter.centroid_hz.map_or(J::Null, |c| J::Num(c.round())),
                 s(r.first),
                 s(r.last),
                 db(20. * g.log10()),
@@ -3245,7 +3302,7 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
                     row.extend(
                         run.layers
                             .iter()
-                            .map(|r| r.meter.rows.get(k).map_or(J::Null, |x| db(x[1]))),
+                            .map(|r| r.meter.rows.get(k).map_or(J::Null, |x| odb(x[1]))),
                     );
                 }
             }
