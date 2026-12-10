@@ -43,8 +43,8 @@ impl<'j> OutputPlan<'j> {
                 "video encoder working set exceeds budget; use png_seq or reduce dimensions",
             );
         }
-        if video && (w % 2 != 0 || h % 2 != 0) {
-            return fail("MP4 needs even dimensions");
+        if video {
+            crate::validate::mp4_even(w, h)?;
         }
         if !video && !zero && j["audio"] != J::Null {
             return fail("audio requires MP4");
