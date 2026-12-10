@@ -17,7 +17,9 @@
 | 카드 배치 | 노드는 `text` `row` `col` `space` 중 정확히 하나(아니면 `<노드>: a node takes exactly one of text, row, col, space; got ..`). 크기 = 내용 + 2×`pad`, `w`/`h`가 있으면 그 값. `row` 자식 너비 합이 넘치면 `w` 없는 자식을 남는 너비의 `grow`(최소 1) 비율 몫으로 다시 감싼다. 남는 주축 공간은 `grow` 비율로 나누고, 없으면 `justify`로 배치. 교차축은 `align`(stretch = 꽉 채움). 노드 `opacity`는 아래로 곱해진다 |
 | 페이드 | 요소 알파 = smoothstep(min((t−t0)/`fade_in_s`, (t1−t)/`fade_out_s`)), `t0`..`t1` 밖은 0. `t1`이 없으면 출력 끝까지, 페이드아웃 없음 |
 | 타자기 | `reveal`: k번째 클러스터(1부터)는 t0 + k/`cps`에 나타난다(공백·문단 경계도 센다). `duration_s`면 cps = 클러스터 수 / `duration_s`. 기본 cps는 글에 한글·한자가 있으면 12, 아니면 17. `by: word`/`line`은 단위의 마지막 클러스터가 칠 때 단위가 한꺼번에. 줄 배치는 처음부터 고정 |
-| 자막 원본 | `lines`, `file`(SRT·WebVTT), `from: "script"`(대본 `say` 한 줄당 한 자막, 화자 = 배우 이름)을 합쳐 `t0` 순. `t1`이 없으면 t0 + max(1 s, 클러스터 / `read_cps`)(클러스터 = 화자 라벨을 포함한 표시 글의 공백 아닌 클러스터, 속도는 글에 한글·한자가 있는지로 고른다), 다음 줄 `t0` 2프레임 전까지. 화자 표시는 `label: 글`(라벨 색은 `speakers.<id>.color`) |
+| 자막 원본 | `lines`, `file`(SRT·WebVTT), `from: "script"`(대본 `say` 한 줄당 한 자막, 화자 = 배우 라벨, `t0`·`t1` = 그 대사의 시작·끝 출력 초 = `result.acting.lines`의 `start`·`end`, 경로 `ui.subtitles.from.<i>`. say가 없으면 오류)을 합쳐 `t0` 순. `t1`이 없으면 t0 + max(1 s, 클러스터 / `read_cps`)(클러스터 = 화자 라벨을 포함한 표시 글의 공백 아닌 클러스터, 속도는 글에 한글·한자가 있는지로 고른다), 다음 줄 `t0` 2프레임 전까지 |
+| 화자 라벨 | `label: "prefix"`이거나, `label`이 없고 `speakers`의 어느 항목에 `label`이 있을 때만 `라벨: 글`로 그린다. 라벨 글 = `speakers.<화자>.label`, 없으면 화자 이름. 라벨 색 = `speakers.<화자>.color` |
+| 배우 없는 shot | `ui`가 있고 배우가 없으면 원점의 1 m 상자를 잡는다(끝 카드). `ui`도 배우도 없으면 오류 |
 | 자막 위치 | `place: auto`(기본): 줄의 프레임 중 절반 넘게 배우 화면 상자가 아래 상자의 `avoid_overlap` 넘게 가리면 위로. 상자가 하나도 없고 `place: auto`를 직접 줬으면 `adjusted` `no_subject_boxes` |
 | 자막 파일 | `srt_out`: `n`, `HH:MM:SS,mmm --> HH:MM:SS,mmm`, `라벨: 글`, 빈 줄(LF). `vtt_out`: `WEBVTT` 머리, `HH:MM:SS.mmm`, `<v 라벨>글`. 샷 출력과 함께 게시된다. `burn: false`면 그리지 않고 파일만 |
 | 모양 처리 | 아랍·히브리·시리아·타나·인도계(0900-0DFF)·티베트·미얀마·크메르·한글 옛 자모(1100-11FF 등) 문자가 있으면 모양 처리 없이 왼쪽에서 오른쪽으로 그리고 `adjusted` `needs_shaping`(`<요소>.text`, 문자 체계 이름, `unshaped_ltr`) |
