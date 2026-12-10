@@ -704,8 +704,18 @@ pub(super) fn framing_qa(m: &Model, j: &J, fps: f64, n: usize) -> R<J> {
     for f in 0..n {
         let sim_t = clock.at(f as f64 / fps);
         let (ws, ps) = tl.at(m, sim_t);
-        let subj = crate::shot::SubjectFrame::from_actor(m, &ws, ps, lo_v, hi_v, None);
-        let view = crate::shot::evaluate_camera(&fj, f as f64, fps, &subj, V::default(), w_f, h_f)?;
+        let subj = crate::shot::SubjectFrame::from_actor(m, &tl.body, &ws, ps, lo_v, hi_v, None);
+        let view = crate::shot::evaluate_camera(
+            &fj,
+            f as f64,
+            fps,
+            &subj,
+            V::default(),
+            w_f,
+            h_f,
+            None,
+            &[],
+        )?;
         samples.push(crate::framing::FrameCameraSample {
             frame: f,
             source_frame: f,

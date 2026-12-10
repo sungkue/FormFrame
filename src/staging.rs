@@ -195,8 +195,8 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
     if specs.iter().all(|s| s["stage"] == J::Null) {
         return Ok((vec![None; n], J::Null));
     }
-    // the shot root (`model` at job level) is first in `specs` and is the only spec carrying `actors`
-    let root = usize::from(specs[0]["actors"] != J::Null);
+    // the shot root (`model` at job level) is first in `specs`; only the job carries `op` or `actors`
+    let root = usize::from(specs[0]["op"] != J::Null || specs[0]["actors"] != J::Null);
     let prefix = |i: usize| {
         if i < root {
             String::new()
@@ -413,6 +413,23 @@ mod tests {
                 .starts_with("actors[1].stage.dist: expected intimate")
         );
         assert!(distance(&J::Num(-1.), "d").is_err());
+    }
+
+    #[test]
+    fn root_actor_errors_have_no_prefix() {
+        let spec = |key: &str| {
+            obj([
+                (key, st("x")),
+                ("stage", obj([("from", st("b"))])),
+                ("offset", nums([0., 0., 0.])),
+            ])
+        };
+        let labels = ["0".to_string()];
+        let (root, actor) = (spec("op"), spec("label"));
+        let e = resolve(&[&root], &labels, &[]).unwrap_err().to_string();
+        assert!(e.starts_with("stage: give the placement once"), "{e}");
+        let e = resolve(&[&actor], &labels, &[]).unwrap_err().to_string();
+        assert!(e.starts_with("actors[0].stage: give the placement once"), "{e}");
     }
 
     #[test]

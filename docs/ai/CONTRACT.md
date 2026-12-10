@@ -13,6 +13,8 @@
 | 색 `sRGB 0..255` | 화면 표시값, 빛·블렌딩에 쓸 때 선형으로 디코드: `background`, `fog.color`, `god_rays.color` |
 | 색 `linear 0..1` | 반사율·틴트: `floor_color`, `cel_ramp.shadow_tint` |
 | 색 `linear HDR` | 1.0 = 흰색, 위는 HDR. 상한 없음: `vfx_particles[].color`·`color_keys`·`edge_color`, `vfx_trails[].color`·`tip_color`, `ribbon_trails[].color`·`tip_color`, `ghost_trail[].tint`·`end_tint` (VFX 밝기는 `intensity`가 곱한다). ≤ 5: `rim_light.color`. 조명 `color`(× `intensity`) |
+| 색 입력 형식 | 배열 외에 `"#rrggbb"`·`{"srgb":[r,g,b]}`(0..255)·`{"linear":[r,g,b]}`. sRGB 필드는 `linear`를 sRGB 인코드 ×255, linear 필드는 `#`·`srgb`를 /255 뒤 sRGB 디코드. 범위는 변환 뒤 필드 범위로 검사. `background`는 배열·문자열(`transparent`/`vacuum`)·그라디언트 객체만, `background.top`·`bottom`·`fog.color`는 세 형식을 받는다 |
+| 캐릭터 프레임 | `rig_roles`(액터·`clip-edit`·`inspect`·`sample`) 역할 지정이 먼저, 없으면 이름·계층·메시 투표. pelvis = 두 다리 상단 본의 LCA, chest = 두 팔 girdle의 LCA. 정면 출처 `front_src` = `override`/`names`/`hierarchy`/`geometry`/`default`(+Z). shot 필드의 본 이름은 노드 이름이 먼저, 없으면 역할 이름(`head`, `hand.R`, `eye.L`..) |
 | 텍스처 | glTF base color·emissive는 sRGB 디코드, metallic-roughness·normal·occlusion은 선형으로 읽는다. `custom_shader` 텍스처와 `u_base_tex`는 디코드하지 않는다 |
 | 이름 참조 | `"#N"` = N번 노드(본) 또는 N번 클립. `"@rest"` = 바인드 포즈(클립 없음). 같은 이름의 본이 둘 이상이면 이름 참조는 오류 |
 
@@ -34,6 +36,7 @@
 | `time_scale_keys[].t` | output 초 | 시계를 정의 | 첫 키의 `scale` 유지 / 마지막 `scale` 유지. 구간 곡선은 앞 키의 `curve` |
 | `hitstops[].t`, `duration_s` | output 초 | actor 시계를 정의 | — |
 | `camera_keys[].frame`, `shake.frame`·`duration_f` | 프레임 | world | 첫 키 상태 유지 / 마지막 키 유지. 구간 곡선은 앞 키의 `curve`, 빠진 필드는 앞 키 값을 이어 쓴다. `shake`는 `[frame, frame + duration_f)` 밖에서 0 |
+| `shake[]`(배열) `t` | 초 | world | 킥 하나가 `t`에서 시작. 곡선이 읽지 않는 필드는 `adjusted` `ignored_by_curve` |
 | `light_keys[].frame` | 프레임 | world | 프레임 0의 키 없는 기본값에서 첫 키까지 선형 / 마지막 키 유지. 구간 곡선은 앞 키의 `curve` |
 | `material_keys[].frame` | 프레임 | actor | 첫 키에 있는 필드는 그 값 유지, 나중 키에서 처음 나온 필드는 기본값에서 블렌드 / 마지막 키 유지 |
 | `vfx_particles[].t0`·`t1`, `vfx_trails`·`ribbon_trails`·`ghost_trail`의 `t0`·`t1` | 초 | world | 구간 밖에서는 방출·표시 없음(`t1` 기본 = `t0`, 입자는 그 뒤 `life_s` 동안 산다). 트레일·잔상의 포즈는 actor 시계로 샘플 |
@@ -53,6 +56,8 @@
 
 클립·비트·IK·`material_keys`·물리는 actor 시계, VFX·카메라·조명·`impact_frames`는 world 시계로 평가한다.
 
+이름 시각(`x-time` 필드에 문자열): `<이름>[#n]` | `after` | `after:<이름>` | `<수>s|f`, 뒤에 `+`/`-<수>s|f` 오프셋을 더한다. 이름 = `[A-Za-z0-9_-]` 마디를 `:`로 이은 것. 단위 없는 수는 오류. 요청 경계에서 그 필드의 단위·시계로 바꾼다(정수 필드는 반올림, 값이 바뀌면 `adjusted` `rounded_to_frame`). 정의 순서: `start`·`end` → 요청·batch `marks` → 클립 이벤트 `<label>:<event>`, 비트 `<label>:beat<k>`(`:end`), `<label>:touchdown`·`liftoff` → proximity·trigger `<id>`(`:exit`) → staging·`script` 마크. 앞 단계 필드가 `script` 마크를 부르면 오류, 같은 이름 두 번·순환도 오류. `script[].at`·`on`의 이름은 경계에서 출력 초(0프레임 기준) 숫자로 바뀐다. batch 드라이런은 아직 없는 이름을 frame `null`로 둔다. `batch`·`edit`·`sound`는 경계에서 풀지 않고 `marks` 표를 읽는다. 응답 `result.marks`(드라이런 `plan.marks`) = `{fps, window, cols:["name","frame","video_s"], rows}`: frame = 출력 프레임, video_s = `window[0]`부터 초. 기본 행은 창 안의 클립 이벤트. 위치 바인드(`x-pos`) `space`: `world`/`actor`/`bone`(`camera`는 오류). proximity `pos`는 `at`(고정)만.
+
 ## 4. 렌더
 
 | 항목 | GPU | CPU |
@@ -66,7 +71,7 @@
 | 동적 shell 액터 | 지원 | `renderer_fallback`에 이유 |
 | `instances` | 전부 | 그룹당 최대 `cpu_max_instances`(기본 256)개: `step = max(1, n / cap)` 간격으로 앞에서 `cap`개. 줄인 그룹은 `adjusted`에 `instances.<i>`(`why`: `cpu_instance_cap`) |
 | `zebra`·`curvature` 패스 | CPU로 보낸다 | 지원 |
-| 고정 한도 | 로컬 광 32개(넘는 광은 셰이더에 전달 안 됨), 그림자 레이어 32개(스폿 1, 점광 6; 넘치는 광은 그림자 없음). 루프 상한: SSGI 12탭, SSR 48+4스텝, local scatter 12, god_rays 64, DOF ±16(아나모픽 32), motion blur 4..32 샘플·액터 32, radial blur 4..32, streaks ±8 | — |
+| 고정 한도 | 로컬 광 32개(넘는 광은 셰이더에 전달 안 됨), 그림자 레이어 32개(스폿 1, 점광 6; 넘치는 광은 그림자 없음). 루프 상한: SSGI 12탭, SSR 48+4스텝, local scatter 12, god_rays 64, DOF ±16(아나모픽 32), motion blur 4..32 샘플·액터 32, radial blur 4..32, streaks ±8. 이미터 조명은 32 − 정적 로컬 광 칸까지: 넘치는 프레임이면 최대 세기가 약한 이미터부터 빼고 `adjusted` `vfx_particles.<i>.light`(`light_cap`) | — |
 
 렌더러 선택: [gpu.md](gpu.md).
 
@@ -102,6 +107,9 @@
 | batch version | 출력은 `<root_dir>/<name>/<version>`. 같은 입력의 재실행은 `cached`, 입력이 바뀌면 오류(새 version 필요) |
 | 메모리 예산 | `--mem-mb` / `FORMFRAME_MEM_MB` (256..=65536). 기본: 스레드 ≤ 2면 280 MB, 아니면 스레드 × 128 MiB를 512 MiB..8 GiB로 자른 값. 명시값도 최소 280 MB. 모델 로드는 시작 전에 `읽은 바이트 + JSON 바이트 × 8`을 예산과 비교하고, 넘으면 두 값을 MB로 적은 오류를 낸다(디코드한 메시 배열은 세지 않음) |
 | 출력 숫자 | CLI가 stdout에 찍는 숫자는 같은 f64로 되읽히는 최단 표기. 단 f32와 정확히 같은 비정수가 10 유효숫자로 정확하지 않으면 그 f32의 최단 표기. `-0`은 `0` |
+| 상대 경로 | 작업 파일의 폴더 기준(stdin·`shell`은 cwd). 파일 작업의 입력이 작업 폴더에 없고 cwd에 있으면 cwd에서 읽고 `adjusted` `resolved_from_cwd`, 둘 다 있으면 작업 폴더 파일(`ambiguous_relative_path`). 출력·`humanoid_rig`·`mesh_sequence.pattern`·요청이나 다른 batch 스텝이 쓰는 경로는 옮기지 않는다. `@step`·`builtin:`은 경로가 아니다 |
+| `frames_report` | rgb 패스가 있는 shot에 기본(`false`면 없음, batch 스텝은 `rows: 3`). 행: 균등 7프레임(`src` e), 컷 c·임팩트 i·트리거 t·world_fx 진입 p가 가장 가까운 안쪽 행을 대신, 요청 프레임 k, 주체의 화면 크기 최소 s·움직임 최대 m. 상자 = 프레임 0..1, 왼쪽 위 원점. 기본 열 frame `[mean, black, white, hf]`, `actors.<label>` `[x0,y0,x1,y1,cov,vis,face]`, `emitters` `[f,id,alive,on,frags,dpx]`; `full: true`는 p5·p95·s_mean·s_sharp, on·dist·mv, `cam`, 이미터 상자·lum을 더한다. 재지 않은 화소 열은 `null`. 영상·png_seq ≥ 8프레임은 시트 `<stem>.sheet.png`(png_seq는 폴더 옆 `<dir>.sheet.png`, 기본 1280 px·3열), 이미 있으면 `sheet_skip: "exists"` |
+| `metrics.stages_ms` | `{단계: ms}`, 1 ms 이상인 단계만(`model_load` 캐시 미스, `bind`, `ffmpeg_probe` 첫 해석). 없으면 키 없음 |
 | 작업량 추정 | 제출 시 무거운 기능별 `cost`(크기, 작업량, 단위, 절반으로 줄일 필드)를 계산해 `result.cost`, 드라이런(`status: "planned"`)의 `cost`에 싣는다 |
 
 ## 7. 바닥
@@ -124,7 +132,7 @@
 | 기본값 | `gravity`: `sparks` −5, `mesh` −9.8, `smoke` 0.25, `ink_puff` 0.05, 그 밖 0. `drag`: `smoke` 1.4, `ink_puff` 2.2, 그 밖 0.6. `dir`: `bolt`·`rain` −Y, 그 밖 +Y |
 | 나이 감쇠 | `u = 나이 / life_s`. 크기 = `size[0] + (size[1] − size[0])·u`, 색 = `color[0]`→`color[1]` 선형, 알파 = `opacity·(1 − u)`. `size_keys`·`color_keys`·`alpha_keys`(`[[u, 값], ...]`)가 있으면 그 항목은 키 사이를 u로 선형 보간하고 첫 키 전·마지막 키 뒤는 끝 키 값을 유지한다(알파 = `opacity`·키 값) |
 | `alpha_erosion` | `smoke`(기본 0.72)·`ink_puff`(기본 0.85)만 읽는다 |
-| `floor_mode` | `kind: "mesh"`만: `bounce`는 `v.y = −v.y·bounce`, 수평 속도 ×0.72, 회전 속도 ×0.7. `splat`은 바닥에 붙여 멈춘다. 그 밖 kind는 바닥에서 위치·속도가 바뀌지 않는다 |
+| `floor_mode` | `none`·`bounce`·`splat`·`slide`·`kill`, 움직이는 kind 모두. 바닥 = 이미터 `floor_y` → shot `floor_y` → 0. `bounce`는 `v.y = −v.y·bounce`, 수평·회전 속도에 고정 비율(mesh 0.72·0.7). `splat`은 바닥에 붙여 멈춘다. `slide`는 바닥에 붙여 `v.y = 0`, 수평 속도 × exp(−`friction`·dt)(기본 4/s). `kill`은 입자를 없앤다. `sub_emitters` 자식은 바닥 없음 |
 | `sub_emitters` `on: "collision"` | 부모가 `floor_y` 또는 `collide_aabb`에 처음 닿을 때 한 번. 부모의 위치·속도는 바꾸지 않는다 |
 | `sub_emitters` `on: "expire"` | 부모 수명 끝이 마지막 시뮬 프레임 이하일 때만 |
 | `sub_emitters` 자식 | 한 단계. 자식 이미터에 `pos`·`attach`·`trigger`·`t0`·`t1`·`collide_aabb`·`sub_emitters`·`texture`·`model`·`erosion_map`·`back_texture`·`custom_shader`·`kind: "mesh"`는 오류. `probability`는 이벤트·서브이미터마다 한 번 굴린다. 속도 = `dir`(`follow_normal`이면 접촉 노멀) 방향 무작위 × `speed` + 부모 속도 × `inherit_velocity`. 시드는 부모 시드와 (서브이미터, 이벤트 종류)로 정해져 같은 입력은 같은 자식을 낸다 |

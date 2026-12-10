@@ -94,6 +94,21 @@ fn charge_model(
     Ok(())
 }
 
+type Decoded = std::collections::BTreeMap<usize, Arc<crate::material::Texture>>;
+
+/// The glTF images this shot already decoded for `m`. The model cache hands one `Arc` per file
+/// (canonical path, mtime, length), so `Arc` identity is file identity; holding it rules out a reused address.
+fn decoded_for<'a>(memo: &'a mut Vec<(Arc<Model>, Decoded)>, m: &Arc<Model>) -> &'a mut Decoded {
+    let i = match memo.iter().position(|(k, _)| Arc::ptr_eq(k, m)) {
+        Some(i) => i,
+        None => {
+            memo.push((m.clone(), Decoded::new()));
+            memo.len() - 1
+        }
+    };
+    &mut memo[i].1
+}
+
 pub(super) fn bounds_sphere(lo: [f64; 3], hi: [f64; 3]) -> (V, f64) {
     let center = V::from(lo).lerp(hi.into(), 0.5);
     (center, (V::from(hi) - center).len().max(0.01))
@@ -264,6 +279,8 @@ impl<'j> Scene<'j> {
             };
         let mut subjects = vec![];
         let mut actor_bounds = Vec::with_capacity(specs.len());
+        // actors load one after another here, so a plain local map cannot decode twice
+        let mut decoded: Vec<(Arc<Model>, Decoded)> = vec![];
         for (ai, a) in specs.iter().copied().enumerate() {
             let sequence = if a["mesh_sequence"] != J::Null {
                 let ms = &a["mesh_sequence"];
@@ -306,6 +323,7 @@ impl<'j> Scene<'j> {
                             Some(ai),
                             texture_budget.min(mem_limit - budget),
                             need_mat_uv,
+                            decoded_for(&mut decoded, &sm),
                         )?;
                         texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
                         budget += mat.footprint();
@@ -369,6 +387,7 @@ impl<'j> Scene<'j> {
                     Some(ai),
                     texture_budget.min(mem_limit - budget),
                     !mat_keys.is_empty(),
+                    decoded_for(&mut decoded, &model),
                 )?;
                 texture_budget = texture_budget.saturating_sub(material.texture_bytes());
                 Some(material)

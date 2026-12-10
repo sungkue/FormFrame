@@ -250,8 +250,9 @@ fn blink_times(
 ) -> Vec<f64> {
     let mut out = shifts.to_vec();
     let mut t = 0.;
-    loop {
-        let [talk, idle] = tu.blink_mean_s;
+    let [talk, idle] = tu.blink_mean_s;
+    // a mean that cannot advance time (<= 0, NaN) schedules no interval blinks instead of looping forever
+    while talk > 0. && idle > 0. {
         let mean = if speaking.iter().any(|(a, b)| (*a..=*b).contains(&t)) {
             talk
         } else {
@@ -295,6 +296,10 @@ fn blink_weight(times: &[f64], t: f64, [close, open]: [f64; 2]) -> f64 {
 fn micro_keys(rng: &mut Rng, t_end: f64, tu: &Tuning) -> Vec<(f64, [f64; 2])> {
     let ([lo, hi], [yaw, pitch]) = (tu.micro_every_s, tu.micro_deg);
     let mut out = vec![(0., [0., 0.])];
+    // an interval that cannot advance time (<= 0, NaN) schedules no saccade instead of looping forever
+    if !(lo > 0. && hi > 0.) {
+        return out;
+    }
     let mut t = 0.;
     loop {
         t += lo + (hi - lo) * rng.uniform();
@@ -909,5 +914,19 @@ mod tests {
         let k = keys[1];
         assert!(norm(sub(micro_at(&keys, k.0 + 0.1, tu.saccade_s), k.1)) < 1e-9);
         assert!(norm(micro_at(&keys, k.0 + 0.005, tu.saccade_s)) < norm(k.1));
+    }
+
+    #[test]
+    fn intervals_that_cannot_advance_time_schedule_nothing() {
+        for bad in [[0., 4.], [2.5, -1.], [f64::NAN, 4.]] {
+            let tu = Tuning {
+                blink_mean_s: bad,
+                micro_every_s: bad,
+                ..Tuning::default()
+            };
+            // only the shift blink, no interval blinks; the one rest key, no saccades
+            assert_eq!(blink_times(&mut Rng(3), 60., &[(1., 9.)], &[5.], &tu), [5.]);
+            assert_eq!(micro_keys(&mut Rng(9), 60., &tu), [(0., [0., 0.])]);
+        }
     }
 }

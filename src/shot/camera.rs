@@ -1,3 +1,4 @@
+use super::camera_moves::{CameraMove, Framing, apply_moves, perlin1d};
 use crate::{
     R, fail,
     json::*,
@@ -38,8 +39,10 @@ impl SubjectFrame {
         }
     }
 
+    /// `body` = the actor's resolved body (`Timeline.body`), resolved once per actor per shot.
     pub fn from_actor(
         model: &Model,
+        body: &crate::body::Body,
         world: &[M],
         place: M,
         lo: V,
@@ -49,7 +52,6 @@ impl SubjectFrame {
         let center = lo.lerp(hi, 0.5);
         let radius = (hi - center).len().max(0.01);
         let h = (hi.1 - lo.1).max(0.25);
-        let body = crate::body::Body::resolve(model, &J::Null, "rig_roles").unwrap_or_default();
         let find_pt = |rig_idx: Option<usize>, pats: &[&str], fallback: V| -> (Option<usize>, V) {
             if let Some(idx) = rig_idx
                 && idx < world.len()
@@ -153,23 +155,6 @@ impl View {
         }
         row
     }
-}
-
-fn perlin1d(x: f64, seed: u32) -> f64 {
-    let grad = |ix: i64| -> f64 {
-        let mut h =
-            (ix as u32).wrapping_mul(0x9e3779b1) ^ seed.wrapping_mul(0x85ebca6b) ^ 0xc2b2ae35;
-        h ^= h >> 16;
-        h = h.wrapping_mul(0x7feb352d);
-        h ^= h >> 15;
-        ((h as f64 / u32::MAX as f64) * 2.0) - 1.0
-    };
-    let i0 = x.floor() as i64;
-    let f = x - i0 as f64;
-    let g0 = grad(i0) * f;
-    let g1 = grad(i0 + 1) * (f - 1.0);
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    ((g0 + (g1 - g0) * u) * 1.9).clamp(-1.0, 1.0)
 }
 
 fn dir_from_angles(yaw_rad: f64, pitch_rad: f64) -> V {
@@ -441,6 +426,8 @@ impl<'j> CameraState<'j> {
     }
 }
 
+/// `auto`: the auto-camera framing that replaces the default start (only when `shot.auto` leaves the camera open).
+/// `moves`: parsed `camera.move` (stage 4b, after `dolly_zoom`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_camera(
     j: &J,
@@ -450,11 +437,13 @@ pub(crate) fn evaluate_camera(
     follow: V,
     w: usize,
     h: usize,
+    auto: Option<&Framing>,
+    moves: &[CameraMove],
 ) -> R<View> {
     let keys = j["camera_keys"].list()?;
     let cam = &j["camera"];
     let aspect = (w.max(1) as f64) / (h.max(1) as f64);
-    let start = CameraState {
+    let mut start = CameraState {
         target: subject.center,
         eye: Eye::Orbit {
             yaw: 0.,
@@ -469,8 +458,18 @@ pub(crate) fn evaluate_camera(
         screen_offset: [0.; 2],
         near: NEAR,
         shoulder_side: "right",
+    };
+    if let Some(fr) = auto {
+        start.target = fr.target;
+        start.eye = Eye::Orbit {
+            yaw: fr.yaw_deg,
+            pitch: fr.pitch_deg,
+            distance: fr.distance,
+        };
+        start.fov = fr.fov_deg;
+        start.screen_offset = fr.screen_offset;
     }
-    .apply(cam, subject, aspect)?;
+    let start = start.apply(cam, subject, aspect)?;
     let now = if keys.is_empty() {
         start
     } else {
@@ -540,6 +539,9 @@ pub(crate) fn evaluate_camera(
         let d_new = h_ref / (0.5 * fov.to_radians()).tan().max(1e-6);
         eye = target + (eye - target).unit() * d_new;
     }
+
+    // Stage 4b: camera.move
+    (eye, target) = apply_moves(moves, eye, target, frame, fps, subject)?;
 
     if !matches!(projection, "perspective" | "ortho") {
         return fail("camera projection must be 'perspective' or 'ortho'");
@@ -681,9 +683,10 @@ pub(super) fn camera(
     follow: V,
     w: usize,
     h: usize,
+    moves: &[CameraMove],
 ) -> R<View> {
     let subject = SubjectFrame::from_bounds(center, radius);
-    evaluate_camera(j, frame, fps, &subject, follow, w, h)
+    evaluate_camera(j, frame, fps, &subject, follow, w, h, None, moves)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1230,7 +1233,17 @@ mod tests {
         let subject = SubjectFrame::from_bounds(V(0., 0.9, 0.), 1.0);
         let mut h_refs = Vec::new();
         for f in [0, 5, 10, 15, 20] {
-            let v = evaluate_camera(&j, f as f64, 30.0, &subject, V::default(), 320, 180)?;
+            let v = evaluate_camera(
+                &j,
+                f as f64,
+                30.0,
+                &subject,
+                V::default(),
+                320,
+                180,
+                None,
+                &[],
+            )?;
             let d = (v.eye - v.target).len();
             h_refs.push(d * (0.5 * v.fov.to_radians()).tan());
         }
@@ -1257,7 +1270,17 @@ mod tests {
         )?;
         let subject = SubjectFrame::from_bounds(V(0., 1., 0.), 1.0);
         for f in [0, 10, 20, 30] {
-            let v = evaluate_camera(&j, f as f64, 30.0, &subject, V::default(), 320, 240)?;
+            let v = evaluate_camera(
+                &j,
+                f as f64,
+                30.0,
+                &subject,
+                V::default(),
+                320,
+                240,
+                None,
+                &[],
+            )?;
             let d = (v.eye - V(0., 1., 0.)).len();
             assert!((d - 4.0).abs() < 1e-9, "orbit_arc distance varied: {d}");
             let p_cam = v.space(V(0., 1., 0.));
@@ -1288,9 +1311,10 @@ mod tests {
             }"#,
         )?;
         let subject = SubjectFrame::from_bounds(V(0., 0.9, 0.), 0.9);
-        let v0 = evaluate_camera(&j, 0.0, 30.0, &subject, V::default(), 320, 240)?;
-        let v1 = evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240)?;
-        let v1_repeat = evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240)?;
+        let v0 = evaluate_camera(&j, 0.0, 30.0, &subject, V::default(), 320, 240, None, &[])?;
+        let v1 = evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240, None, &[])?;
+        let v1_repeat =
+            evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240, None, &[])?;
         assert_eq!(v1.eye.a(), v1_repeat.eye.a());
         assert!(
             (v0.eye - v1.eye).len() > 1e-4,

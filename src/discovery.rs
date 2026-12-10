@@ -48,7 +48,7 @@ const DOMAINS: &[DomainSpec] = &[
             "clip-edit append_clips supports inertialization; additive_layers run before ik_targets and reach_ik.",
             "undo restores bone rest and clip channel delta snapshots without copying heavy mesh buffers.",
         ],
-        workflows: &["multiview_mocap", "silhouette_mocap"],
+        workflows: &["multiview_mocap", "silhouette_mocap", "gait_shot"],
     },
     DomainSpec {
         id: "lookdev",
@@ -69,18 +69,21 @@ const DOMAINS: &[DomainSpec] = &[
             "vfx_explosion",
             "vfx_beam",
             "vfx_aura",
+            "vfx_slam",
+            "physics_throw",
+            "space_flyby",
         ],
     },
     DomainSpec {
         id: "cinematic",
         title: "Cutscene Editing, Audio Beats & Video Reference",
-        summary: "Multi-shot MP4 transitions and audio mixing, zero-render framing-qa, BPM/downbeat extraction, and source video frame/overlay sheets.",
+        summary: "Multi-shot MP4 transitions and audio mixing, zero-render framing-qa, BPM/downbeat extraction, source video frame/overlay sheets, and the sound op: procedural sound (synthesis, modal impacts, voices, spatial binding to shot tracks, loudness meter; tool preset sound).",
         doc: "docs/ai/cinematic.md",
         invariants: &[
             "framing-qa is a zero-render op that reports out-of-frame weapon tips, near-plane clipping, and 180-deg line-of-action flips.",
             "shot camera_out writes the per-frame camera track; track_space unity mirrors Z.",
         ],
-        workflows: &["beat_sync_cutscene"],
+        workflows: &["beat_sync_cutscene", "dialogue_scene", "end_cutscene"],
     },
     DomainSpec {
         id: "pipeline",
@@ -358,7 +361,7 @@ pub fn index() -> R<J> {
         ),
         (
             "cinematic_shot",
-            "PBR/cine_*/terrain/clouds CPU or GPU render",
+            "PBR/cine_*/terrain/clouds render",
         ),
         (
             "vfx_action_shot",
@@ -407,14 +410,23 @@ pub fn index() -> R<J> {
     Ok(out)
 }
 
-/// A family of names that stand for values. `names_at` points at the schema enum (the one list of
-/// valid names); `expand` says what a name stands for.
+/// A family of names that stand for values. `names` is the one list of valid names; `expand` says what
+/// a name stands for.
 struct PresetFamily {
     id: &'static str,
     field: &'static str,
-    names_at: &'static str,
+    names: Names,
     summary: &'static str,
     expand: Expand,
+}
+
+/// Where a family's names live.
+#[derive(Clone, Copy)]
+enum Names {
+    /// JSON pointer (without `#/`) to the schema enum the request validates against.
+    Schema(&'static str),
+    /// The owning module's table, for names no request field takes verbatim.
+    Table(fn() -> Vec<&'static str>),
 }
 
 /// What `tool preset <family> <name>` shows. Exposing a family's values is one line: its `expand`.
@@ -432,21 +444,21 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
     PresetFamily {
         id: "look",
         field: "look_preset",
-        names_at: "$defs/look_preset",
+        names: Names::Schema("$defs/look_preset"),
         summary: "Film, lighting and lens fields for shot/sheet/start; job fields merge over them (objects per key, false turns a block off).",
         expand: Expand::Bundle(|n| Ok(crate::film::look_presets()[n].clone())),
     },
     PresetFamily {
         id: "material",
         field: "material_overrides[].preset",
-        names_at: "$defs/material_preset",
+        names: Names::Schema("$defs/material_preset"),
         summary: "Override fields applied before the rule's own fields.",
         expand: Expand::Bundle(|n| Ok(crate::material::material_presets()[n].clone())),
     },
     PresetFamily {
         id: "shader",
         field: "material_overrides[].shader",
-        names_at: "$defs/material_override/properties/shader",
+        names: Names::Schema("$defs/material_override/properties/shader"),
         summary: "Values a procedural shader uses for each rule field it reads (null: the mesh's own glTF value); the rule's fields override them.",
         expand: Expand::Bundle(|n| match crate::material::shader_defaults(n) {
             Some(d) => Ok(obj([("defaults", d)])),
@@ -456,42 +468,42 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
     PresetFamily {
         id: "terrain",
         field: "terrain.preset",
-        names_at: "$defs/shot_terrain/oneOf/1/properties/preset",
+        names: Names::Schema("$defs/shot_terrain/oneOf/1/properties/preset"),
         summary: "Terrain fields; the other terrain fields override them (dunes ripples come only from preset dunes).",
         expand: Expand::Bundle(crate::environment::TerrainConfig::preset_fields),
     },
     PresetFamily {
         id: "shell",
         field: "shell preset",
-        names_at: "$defs/op_shell/properties/preset",
+        names: Names::Schema("$defs/op_shell/properties/preset"),
         summary: "Fur/rug/moss shell fields; length defaults to length_of_diagonal x the model diagonal.",
         expand: Expand::Bundle(crate::shell::preset_fields),
     },
     PresetFamily {
         id: "shot_size",
         field: "camera.shot_size",
-        names_at: "$defs/shot_size",
+        names: Names::Schema("$defs/shot_size"),
         summary: "Camera aimed between two subject landmarks (target from, to, t) with the table's fov_deg, yaw and pitch, at the distance that frames frame_height_x_subject_height x the subject's measured height; over_shoulder and first_person place the camera by their rule.",
         expand: Expand::Rule(Some(crate::shot::shot_size_fields)),
     },
     PresetFamily {
         id: "lighting",
         field: "lighting",
-        names_at: "$defs/op_shot/properties/lighting",
+        names: Names::Schema("$defs/op_shot/properties/lighting"),
         summary: "The built-in key/fill/rim rig light_keys start from, per shading path (legacy, pbr); directions are view axes (x right, y up, z toward the camera), so the rig turns with the camera; an atmosphere sun replaces the key.",
         expand: Expand::Rule(Some(crate::render_types::lighting_fields)),
     },
     PresetFamily {
         id: "quality",
         field: "quality",
-        names_at: "$defs/op_shot/properties/quality",
+        names: Names::Schema("$defs/op_shot/properties/quality"),
         summary: "Film defaults a quality name sets; job fields override them; conditional lists defaults that also depend on other fields.",
         expand: Expand::Rule(Some(crate::film::quality_fields)),
     },
     PresetFamily {
         id: "mass",
         field: "mass_preset",
-        names_at: "$defs/mass_preset",
+        names: Names::Schema("$defs/mass_preset"),
         summary: "Segment density = base_density_kg_m3 x the multiplier of this preset's first rule whose when matches (prop: a rigid prop mesh or a prop_names word in the node name; bare_hand: a hand_names word on a rig with no prop; name_contains: one of names in the lowercase node name), else default_multiplier; segment mass = volume x density clamped to mass_range_kg. density_overrides replaces the multiplier per node, mass_overrides_kg the mass (unclamped).",
         expand: Expand::Rule(Some(|n| {
             let mut table = crate::dynamics::mass::density_table();
@@ -502,7 +514,7 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
     PresetFamily {
         id: "hand_pose",
         field: "clip-edit hand_poses[].preset",
-        names_at: "$defs/op_clip-edit/properties/hand_poses/items/properties/preset",
+        names: Names::Schema("$defs/op_clip-edit/properties/hand_poses/items/properties/preset"),
         summary: "Rule: finger curl angles applied to bones whose names match finger patterns.",
         // PENDING(lead): the hand pose presets (motion worker) -> Expand::Rule(Some(..)).
         expand: Expand::Rule(None),
@@ -510,7 +522,7 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
     PresetFamily {
         id: "grip_pose",
         field: "reach_ik.grip_pose.preset",
-        names_at: "$defs/reach_ik/properties/grip_pose/properties/preset",
+        names: Names::Schema("$defs/reach_ik/properties/grip_pose/properties/preset"),
         summary: "Rule: finger curl angles for a held prop.",
         // PENDING(lead): the grip pose presets (motion worker) -> Expand::Rule(Some(..)).
         expand: Expand::Rule(None),
@@ -518,36 +530,101 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
     PresetFamily {
         id: "curve",
         field: "time_scale_keys[].curve, keyposes[].curve.preset",
-        names_at: "$defs/op_shot/properties/time_scale_keys/items/properties/curve",
+        names: Names::Schema("$defs/op_shot/properties/time_scale_keys/items/properties/curve"),
         summary: "Rule: easing function between two keys.",
         expand: Expand::Rule(None),
     },
     PresetFamily {
         id: "vfx_particle",
         field: "vfx_particles[].kind",
-        names_at: "$defs/vfx_particle/properties/kind",
+        names: Names::Schema("$defs/vfx_particle/properties/kind"),
         summary: "Rule: emitter behaviour with per-kind defaults (see tool describe --op shot --fields vfx_particles; tool template vfx_*).",
         // PENDING(lead): per-kind emitter defaults live in src/vfx.rs (no worker assigned).
         expand: Expand::Rule(None),
     },
     PresetFamily {
+        id: "vfx_effect",
+        field: "vfx_effects[].kind",
+        names: Names::Schema("$defs/vfx_effect/properties/kind"),
+        summary: "One line (kind + at) expands into layered emitters, camera kicks and lights sized by Froude scaling: lengths x H (size_m, default the at actor's rest height x scale y, else 1.7 m), speeds x v (speed_mps, default sqrt(9.81 H)), times x sqrt(H/9.81); fields shows the entries at H 1 m.",
+        expand: Expand::Bundle(crate::vfx_presets::fragment),
+    },
+    PresetFamily {
         id: "flight",
         field: "actors[].motion_6dof.kind, clip-edit solve_6dof.kind",
-        names_at: "$defs/solver_6dof/properties/kind",
+        names: Names::Schema("$defs/solver_6dof/properties/kind"),
         summary: "Rule: motion_6dof / solve_6dof preset kind (flight_6dof has no kind).",
         expand: Expand::Rule(None),
+    },
+    PresetFamily {
+        id: "sound",
+        field: "sound layers[].preset",
+        names: Names::Schema("$defs/sound_preset"),
+        summary: "One sound layer per physical phenomenon; the layer's own fields merge over it (objects per key, arrays and scalars replace); basis gives the physics behind the numbers.",
+        expand: Expand::Bundle(crate::sound::preset_fields),
+    },
+    PresetFamily {
+        id: "acting_verb",
+        field: "shot script[].do",
+        names: Names::Table(crate::acting::verbs::preset_names),
+        summary: "Rule: the verb's table row (drive, timing, per-role peak angles in deg at scale 1, shifts in actor heights); the item's effort and scale multiply it.",
+        expand: Expand::Rule(Some(|n| match crate::acting::verbs::preset(n) {
+            Some(row) => Ok(row),
+            None => fail("acting verb has no table row"),
+        })),
+    },
+    PresetFamily {
+        id: "acting_tuning",
+        field: "shot script_tuning",
+        names: Names::Table(|| vec!["default"]),
+        summary: "The acting constants script_tuning overrides key by key (gaze, blinks, saccades, timing, IK).",
+        expand: Expand::Bundle(|_| Ok(obj([("defaults", crate::acting::verbs::tuning_preset())]))),
+    },
+    PresetFamily {
+        id: "coverage_shot",
+        field: "coverage.cuts[].shot (+ size for single)",
+        names: Names::Table(|| crate::coverage::LENSES.iter().map(|l| l.0).collect()),
+        summary: "Rule: a cut's default lens (35 mm full-frame equivalent focal length, f-number, vertical fov); the cut's own lens fields override it.",
+        expand: Expand::Rule(Some(|n| match crate::coverage::shot_preset(n) {
+            Some(lens) => Ok(lens),
+            None => fail("coverage shot has no lens row"),
+        })),
+    },
+    PresetFamily {
+        id: "camera_move",
+        field: "camera.move.kind",
+        names: Names::Schema("$defs/camera_move/oneOf/0/properties/kind"),
+        summary: "Rule: a move applied over the camera's frames; amount when omitted: push_in/pull_out a fraction of the eye-target distance, orbit and crane degrees, truck subject heights, handheld a scale, follow a spring rate in Hz.",
+        expand: Expand::Rule(Some(|n| {
+            match crate::shot::camera_moves::MoveKind::ALL
+                .into_iter()
+                .find(|k| k.name() == n)
+            {
+                Some(k) => Ok(obj([("amount", J::Num(k.default_amount()))])),
+                None => fail("camera move kind has no row"),
+            }
+        })),
     },
 ];
 
 fn preset_names(f: &PresetFamily) -> R<Vec<&'static str>> {
-    let mut node = schema();
-    for seg in f.names_at.split('/') {
-        node = match seg.parse::<usize>() {
-            Ok(i) => node.items()?.get(i).ok_or("preset family schema path")?,
-            Err(_) => &node[seg],
-        };
-    }
-    let names: Vec<&'static str> = node["enum"].items()?.iter().map(|n| n.s()).collect::<R<_>>()?;
+    let names: Vec<&'static str> = match f.names {
+        Names::Schema(at) => {
+            let mut node = schema();
+            for seg in at.split('/') {
+                node = match seg.parse::<usize>() {
+                    Ok(i) => node.items()?.get(i).ok_or("preset family schema path")?,
+                    Err(_) => &node[seg],
+                };
+            }
+            node["enum"]
+                .items()?
+                .iter()
+                .map(|n| n.s())
+                .collect::<R<_>>()?
+        }
+        Names::Table(names) => names(),
+    };
     // A bundle name with no static values (shader terrain) is not a preset.
     Ok(names
         .into_iter()
@@ -1793,8 +1870,9 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             map.entry("model".into()).or_insert_with(|| st("actor.glb"));
             map.entry("output".into()).or_insert_with(|| st("shot.png"));
             map.entry("frame".into()).or_insert_with(|| num(0));
+            // auto fills stage, camera and exposure the job leaves open; a look_preset would close the stage
+            map.insert("auto".into(), J::Bool(true));
             if !minimal {
-                map.insert("look_preset".into(), st("cinematic_agx"));
                 map.insert("width".into(), num(960));
                 map.insert("height".into(), num(540));
                 map.insert("quality".into(), st("balanced"));
@@ -1867,7 +1945,7 @@ fn workflows() -> &'static J {
     })
 }
 
-/// Generates ready-to-edit JSON templates for curated workflows or any of the 41 ops.
+/// Generates ready-to-edit JSON templates for curated workflows or any op.
 pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
     let target = name.unwrap_or("list");
     if target == "list" {

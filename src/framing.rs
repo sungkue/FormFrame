@@ -889,7 +889,7 @@ pub(crate) fn compute_views_for_spec(
     let origin = if following { position(0) } else { V::default() };
     let follow_reference = if *tracking != J::Null {
         let sb = SubjectFrame::from_bounds(lo_v.lerp(hi_v, 0.5), (hi_v - lo_v).len() * 0.5);
-        evaluate_camera(j, 0.0, fps, &sb, V::default(), w, h)?.target
+        evaluate_camera(j, 0.0, fps, &sb, V::default(), w, h, None, &[])?.target
     } else {
         origin
     };
@@ -931,16 +931,33 @@ pub(crate) fn compute_views_for_spec(
         let (ws, ps) = actors[subj_idx].1.at(&actors[subj_idx].0, sim_t);
         let sec = if let Some(s_idx) = sh_idx_opt {
             let (w_sh, p_sh) = actors[s_idx].1.at(&actors[s_idx].0, sim_t);
-            let sb_sh = SubjectFrame::from_actor(&actors[s_idx].0, &w_sh, p_sh, lo_v, hi_v, None);
+            let sb_sh = SubjectFrame::from_actor(
+                &actors[s_idx].0,
+                &actors[s_idx].1.body,
+                &w_sh,
+                p_sh,
+                lo_v,
+                hi_v,
+                None,
+            );
             let r_s = V::Y.cross(sb_sh.forward).unit();
             let sp = sb_sh.chest + r_s * (0.16 * (hi_v.1 - lo_v.1).max(0.25));
-            let sb_tgt = SubjectFrame::from_actor(&actors[subj_idx].0, &ws, ps, lo_v, hi_v, None);
+            let sb_tgt = SubjectFrame::from_actor(
+                &actors[subj_idx].0,
+                &actors[subj_idx].1.body,
+                &ws,
+                ps,
+                lo_v,
+                hi_v,
+                None,
+            );
             Some((sp, sb_tgt.head))
         } else {
             None
         };
-        let subj = SubjectFrame::from_actor(&actors[subj_idx].0, &ws, ps, lo_v, hi_v, sec);
-        let view = evaluate_camera(j, eval_f, fps, &subj, follow, w, h)?;
+        let (m, tl) = &actors[subj_idx];
+        let subj = SubjectFrame::from_actor(m, &tl.body, &ws, ps, lo_v, hi_v, sec);
+        let view = evaluate_camera(j, eval_f, fps, &subj, follow, w, h, None, &[])?;
 
         let step_cut = camera_keys
             .iter()
@@ -1113,7 +1130,7 @@ mod tests {
     fn fast_aabb_projection_and_180_loa_check() {
         let subj = SubjectFrame::from_bounds(V(0., 0.9, 0.), 0.9);
         let j = parse(br#"{"camera":{"shot_size":"full"}}"#).unwrap();
-        let v1 = evaluate_camera(&j, 0.0, 30.0, &subj, V::default(), 320, 180).unwrap();
+        let v1 = evaluate_camera(&j, 0.0, 30.0, &subj, V::default(), 320, 180, None, &[]).unwrap();
         let (u, v, _, ok) = project_norm(&v1, subj.center);
         assert!(ok);
         assert!((u - 0.5).abs() < 0.05 && (v - 0.5).abs() < 0.05);
