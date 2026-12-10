@@ -1,6 +1,6 @@
 # FormFrame — AI Agent Modular Router
 
-> **이 파일은 이미 에이전트 컨텍스트에 자동 로드되어 있습니다**(Claude는 `CLAUDE.md`의 `@AGENTS.md`, codex는 기본 로드). **다시 열거나 cat하지 말고** 바로 `docs/ai/craft/INDEX.md`로 가서 작업에 맞는 카드를 **최대 2개만** 여세요.
+> **이 파일은 이미 에이전트 컨텍스트에 자동 로드되어 있습니다**(Claude는 `CLAUDE.md`의 `@AGENTS.md`, codex는 기본 로드). **다시 열거나 cat하지 말고** 바로 아래 도메인 라우터에서 필요한 도메인 카드만 여세요.
 
 > **FormFrame** (`cargo build --release --offline` → `.\target\release\formframe.exe` / `./target/release/formframe`, `41` ops, pure Rust zero external crates, 기본 `auto`(GPU 우선·CPU 폴백, `shot` 결과 `renderer_fallback`))
 
@@ -66,11 +66,9 @@ Set-Location <FORMFRAME_DIR>
 | *(선택·외부)* 2D 패턴 분리 의상 제작(AC9) · 다층 고속 무관통 천 시뮬(NeDO) | [docs/ai/external-cloth.md](docs/ai/external-cloth.md) *(미설치 시 내장 `cloth_sway` 폴백)* | — |
 
 > 선택적 VFX 연출 품질 가이드(비강제): 고품질 이펙트 제작·튜닝 시에만 [docs/ai/vfx/GUIDE.md](docs/ai/vfx/GUIDE.md) 및 `tool template vfx_<slash|water_wave|explosion|beam|aura>` 참고.
-> 선택적 Craft 플레이북(비강제): 상업급 디테일·물리·재질·모션·조명 연출 시 전체 가이드를 읽지 말고 [docs/ai/craft/INDEX.md](docs/ai/craft/INDEX.md)에서 해당 카드 1~2개만 핀셋 열람한다.
-> 그런 뒤 카드의 20/80 강약 배분과 무렌더 JSON QA 게이트를 적용해 첫 턴에 완성한다.
 
 ### 시네마틱 영상 제작 단일 규율
-- 영상·트레일러·익스테리어·우주 비행 제작은 [docs/ai/craft/cinematic/00-cinema-playbook.md](docs/ai/craft/cinematic/00-cinema-playbook.md)를 가장 먼저 따른다(옛 시네마틱 카드 4종을 대체).
+- 영상·트레일러·익스테리어·우주 비행 제작에서는 아래 일반 규율을 따른다.
 - 영상·트레일러·익스테리어 작업에서 `cinematic_agx` 단독은 금지다. `cine_*` 프리셋 + 전체 포스트 체인에서 시작한다(다른 룩데브에서는 `cinematic_agx`가 계속 유효).
 - 카메라는 랜드마크 정렬 언어로 짠다(피사체 고정 로봇 추적 금지). 모션 QA는 `png_seq` 스텝 프레임으로 한다. 볼류메트릭은 경계에서 하드 클리핑하지 않는다.
 

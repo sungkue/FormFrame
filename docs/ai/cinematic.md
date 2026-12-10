@@ -1,7 +1,6 @@
 # FormFrame Domain Guide: `cinematic` (5 ops)
 
 > 컷신·트레일러를 만들 때 참고하는 가이드. 세부는 `formframe tool domain cinematic --json`, `formframe tool describe --op <op> --json`, 골격은 `formframe tool template beat_sync_cutscene --json`.
-> 요령 카드(필요할 때만): [00-cinema-playbook](craft/cinematic/00-cinema-playbook.md) · [포스트·금속](craft/cinematic/post-chain-and-hero-metal.md) · [카메라·트레일러 연출](craft/cinematic/camera-and-trailer-direction.md) · [하늘·대기·월드](craft/cinematic/sky-atmosphere-and-world.md) · [모션 QA·버그](craft/cinematic/motion-qa-ai-loop-and-bugs.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
 
 ## 소속 명령
 - **`edit`**: 여러 MP4 클립을 `xfade` 전환(`fadeblack` 등)으로 잇고 `audio_tracks`로 BGM/SFX를 섞는다.
