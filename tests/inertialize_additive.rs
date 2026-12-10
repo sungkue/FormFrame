@@ -1013,3 +1013,271 @@ fn additive_ik_and_grip() {
     let b = rotations(&without, "Out", "mixamorig:Spine1", 10..=10);
     assert!(angle(a[0], b[0]) > 3f64.to_radians());
 }
+
+// ---------------------------------------------------------------------------------------------
+// chain_root + inertialize fixture: Blender/Mixamo-style rig whose root bone sits under non-joint
+// ancestor nodes and whose Hips rest orientation is rolled (bone-local Y is NOT world Y).
+//
+//   ResidentRealRig (scene root, identity)
+//     -> Armature (rest rotation +90 deg about X: the Blender Z-up -> glTF Y-up armature rotation)
+//          -> mixamorig:Hips (rolled world rest orientation; the only skinned root)
+//               -> mixamorig:Spine, mixamorig:LeftUpLeg, mixamorig:RightUpLeg
+//
+// Clips (LINEAR, 30 fps, 51 frames):
+//   RigWalk  - the ANCESTORS carry the root motion: ResidentRealRig +X 1 m/s, Armature world +Z 0.5 m/s.
+//   HipsTurn - Hips turns 3 deg/frame about WORLD +Y (90 deg at frame 30), in place and upright.
+// ---------------------------------------------------------------------------------------------
+
+const RIG_ROOT: &str = "ResidentRealRig";
+const RIG_ARMATURE: &str = "Armature";
+const RIG_HIPS: &str = "mixamorig:Hips";
+const RIG_SPINE: &str = "mixamorig:Spine";
+const RIG_LEFT_LEG: &str = "mixamorig:LeftUpLeg";
+const RIG_RIGHT_LEG: &str = "mixamorig:RightUpLeg";
+/// World displacement per frame of the `RigWalk` clip.
+const RIG_WALK_STEP: V3 = [1. / 30., 0., 0.5 / 30.];
+/// World-Y turn per frame of the `HipsTurn` clip.
+const RIG_TURN_DEG: f64 = 3.;
+
+fn axis_q(axis: [f64; 3], deg: f64) -> formframe::Q {
+    let (s, c) = (deg.to_radians() * 0.5).sin_cos();
+    formframe::Q(formframe::V(axis[0] * s, axis[1] * s, axis[2] * s), c)
+}
+
+fn build_nested_root_rig() -> Vec<u8> {
+    use formframe::{Q, V};
+    let armature_q = axis_q([1., 0., 0.], 90.);
+    // World up is (0.64, 0.72, -0.26) in Hips-local axes: no local axis lines up with world Y.
+    let hips_q = (axis_q([0., 0., 1.], 40.) * axis_q([1., 0., 0.], 20.)).unit();
+    // (name, parent, world rest position, world rest orientation)
+    let rig: [(&str, Option<usize>, V, Q); 6] = [
+        (RIG_ROOT, None, V(0., 0., 0.), Q::default()),
+        (RIG_ARMATURE, Some(0), V(0., 0., 0.), armature_q),
+        (RIG_HIPS, Some(1), V(0., 0.95, 0.), hips_q),
+        (RIG_SPINE, Some(2), V(0., 1.20, 0.), hips_q),
+        (RIG_LEFT_LEG, Some(2), V(0.09, 0.85, 0.), hips_q),
+        (RIG_RIGHT_LEG, Some(2), V(-0.09, 0.85, 0.), hips_q),
+    ];
+    let (root, armature, hips) = (0, 1, 2);
+    let joints = [2usize, 3, 4, 5];
+    let local = |i: usize| -> (V, Q) {
+        let (_, parent, pos, q) = rig[i];
+        match parent {
+            None => (pos, q),
+            Some(p) => {
+                let inv = rig[p].3.inv();
+                (inv.rot(pos - rig[p].2), (inv * q).unit())
+            }
+        }
+    };
+
+    let mut g = Gltf {
+        bin: Vec::new(),
+        bvs: Vec::new(),
+        accs: Vec::new(),
+    };
+    // Torso box in world rest space, fully weighted to skin joint 0 (Hips).
+    let mesh = g.mesh([-0.14, 0.80, -0.08], [0.14, 1.25, 0.08], Some(0));
+    // Inverse bind matrix = inverse of the rigid world rest transform (column-major).
+    let mut ibms = Vec::new();
+    for &j in &joints {
+        let inv = rig[j].3.inv();
+        let cols = [
+            inv.rot(V(1., 0., 0.)),
+            inv.rot(V(0., 1., 0.)),
+            inv.rot(V(0., 0., 1.)),
+            inv.rot(-rig[j].2),
+        ];
+        for (k, c) in cols.iter().enumerate() {
+            let w = if k == 3 { 1. } else { 0. };
+            ibms.extend_from_slice(&[c.0 as f32, c.1 as f32, c.2 as f32, w]);
+        }
+    }
+    let ibm_acc = g.f32s(&ibms, "MAT4", joints.len(), None);
+
+    let times: Vec<f32> = (0..NF).map(|f| f as f32 / FPS as f32).collect();
+    let bv = push_f32(&mut g.bin, &times);
+    let bv = g.view(bv);
+    g.accs.push(format!(
+        r#"{{"bufferView":{bv},"componentType":5126,"count":{NF},"type":"SCALAR","min":[0],"max":[{}]}}"#,
+        times[NF - 1]
+    ));
+    let t_acc = g.accs.len() - 1;
+
+    let mut anims = Vec::new();
+    let mut anim = |g: &mut Gltf, name: &str, tracks: Vec<(usize, &str, Vec<f32>)>| {
+        let mut samplers = Vec::new();
+        let mut channels = Vec::new();
+        for (i, (node, path, data)) in tracks.into_iter().enumerate() {
+            let ty = if path == "rotation" { "VEC4" } else { "VEC3" };
+            let out = g.f32s(&data, ty, NF, None);
+            samplers.push(format!(
+                r#"{{"input":{t_acc},"output":{out},"interpolation":"LINEAR"}}"#
+            ));
+            channels.push(format!(
+                r#"{{"sampler":{i},"target":{{"node":{node},"path":"{path}"}}}}"#
+            ));
+        }
+        anims.push(format!(
+            r#"{{"name":"{name}","samplers":[{}],"channels":[{}]}}"#,
+            samplers.join(","),
+            channels.join(",")
+        ));
+    };
+    let root_walk: Vec<f32> = (0..NF)
+        .flat_map(|f| [(RIG_WALK_STEP[0] * f as f64) as f32, 0., 0.])
+        .collect();
+    // The Armature translation lives in ResidentRealRig space, which is world-aligned.
+    let armature_walk: Vec<f32> = (0..NF)
+        .flat_map(|f| [0., 0., (RIG_WALK_STEP[2] * f as f64) as f32])
+        .collect();
+    anim(
+        &mut g,
+        "RigWalk",
+        vec![
+            (root, "translation", root_walk),
+            (armature, "translation", armature_walk),
+        ],
+    );
+    // World orientation = yaw(3 deg * f) * rest, written as the Hips rotation local to the Armature.
+    let hips_turn: Vec<f32> = (0..NF)
+        .flat_map(|f| {
+            let world = axis_q([0., 1., 0.], RIG_TURN_DEG * f as f64) * hips_q;
+            let q = (armature_q.inv() * world).unit();
+            [q.0.0 as f32, q.0.1 as f32, q.0.2 as f32, q.1 as f32]
+        })
+        .collect();
+    anim(&mut g, "HipsTurn", vec![(hips, "rotation", hips_turn)]);
+
+    let mut node_json: Vec<String> = (0..rig.len())
+        .map(|i| {
+            let (t, q) = local(i);
+            let mut s = format!(
+                r#"{{"name":"{}","translation":[{},{},{}],"rotation":[{},{},{},{}]"#,
+                rig[i].0, t.0, t.1, t.2, q.0.0, q.0.1, q.0.2, q.1
+            );
+            let children: Vec<String> = (0..rig.len())
+                .filter(|&c| rig[c].1 == Some(i))
+                .map(|c| c.to_string())
+                .collect();
+            if !children.is_empty() {
+                s += &format!(r#","children":[{}]"#, children.join(","));
+            }
+            s + "}"
+        })
+        .collect();
+    let mesh_node = node_json.len();
+    node_json.push(r#"{"name":"TorsoMesh","mesh":0,"skin":0}"#.to_string());
+    let joints: Vec<String> = joints.iter().map(|j| j.to_string()).collect();
+    let doc = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[{root},{mesh_node}]}}],"nodes":[{}],"skins":[{{"joints":[{}],"inverseBindMatrices":{ibm_acc}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{mesh}],"animations":[{}]}}"#,
+        node_json.join(","),
+        joints.join(","),
+        g.bin.len(),
+        g.bvs.join(","),
+        g.accs.join(","),
+        anims.join(",")
+    );
+    build_glb(&doc, &g.bin)
+}
+
+/// Renders frame `frame` of `clip` (0..1 s) chained into `clip` again (1..2 s, `chain_root`) with the
+/// given `transition_mode`, and returns the world positions of the rig bones from `state_out`.
+fn chained_rig_state(
+    dir: &TempDir,
+    glb: &Path,
+    clip: &str,
+    mode: &str,
+    frame: usize,
+) -> BTreeMap<String, V3> {
+    let transition = match mode {
+        "inertialize" => r#""transition_mode":"inertialize","transition_frames":8"#,
+        _ => r#""transition_mode":"crossfade""#,
+    };
+    let tag = format!("{clip}_{mode}_{frame}");
+    let state = dir.path().join(format!("state_{tag}.json"));
+    run_json(&format!(
+        r#"{{"op":"shot","output":"{}","state_out":"{}","width":32,"height":32,"fps":30,"frame":{frame},"actors":[{{"model":"{}","beats":[{{"clip":"{clip}","t0":0,"t1":1}},{{"clip":"{clip}","t0":1,"t1":2,"chain_root":true,{transition}}}]}}]}}"#,
+        esc_path(&dir.path().join(format!("frame_{tag}.png"))),
+        esc_path(&state),
+        esc_path(glb)
+    ));
+    let state = parse_result(&fs::read_to_string(state).unwrap());
+    let actor = &state.get("actors").as_arr()[0];
+    // The chained root must be the Hips bone, i.e. the moving nodes of `RigWalk` are its ancestors.
+    assert_eq!(actor.get("root").get("bone").as_str(), RIG_HIPS);
+    [RIG_HIPS, RIG_SPINE, RIG_LEFT_LEG, RIG_RIGHT_LEG]
+        .iter()
+        .map(|b| (b.to_string(), v3(actor.get("bones").get(b))))
+        .collect()
+}
+
+const SEAM_FRAMES: [usize; 3] = [29, 30, 31];
+
+#[test]
+fn chained_inertial_ancestor_root_motion_has_no_seam_jump() {
+    let dir = TempDir::new("chain_ancestor");
+    let glb = dir.path().join("rig.glb");
+    fs::write(&glb, build_nested_root_rig()).unwrap();
+    let hips = |mode: &str| {
+        SEAM_FRAMES.map(|f| chained_rig_state(&dir, &glb, "RigWalk", mode, f)[RIG_HIPS])
+    };
+    let inert = hips("inertialize");
+    let cross = hips("crossfade");
+    // chain_root already absorbed the ancestors' world XZ travel into the beat origin, so the
+    // inertial offset must not replay it: every frame advances by exactly one clip step.
+    for pair in inert.windows(2) {
+        let step = sub(pair[1], pair[0]);
+        assert!(
+            dist(step, RIG_WALK_STEP) < 1e-4,
+            "seam step {step:?}, root track {inert:?}"
+        );
+    }
+    // Source and target differ by root travel only, so inertialize must equal the chained hard cut.
+    for (f, (a, b)) in SEAM_FRAMES.iter().zip(inert.iter().zip(&cross)) {
+        assert!(
+            dist(*a, *b) < 1e-4,
+            "frame {f}: inertialize {a:?} vs crossfade {b:?}"
+        );
+    }
+}
+
+#[test]
+fn chained_inertial_rolled_hips_turn_stays_upright() {
+    let dir = TempDir::new("chain_rolled_hips");
+    let glb = dir.path().join("rig.glb");
+    fs::write(&glb, build_nested_root_rig()).unwrap();
+    let rows = |mode: &str| SEAM_FRAMES.map(|f| chained_rig_state(&dir, &glb, "HipsTurn", mode, f));
+    let inert = rows("inertialize");
+    let cross = rows("crossfade");
+    let mut yaw = Vec::new();
+    for (f, row) in SEAM_FRAMES.iter().zip(&inert) {
+        // Hips -> Spine is the body's up axis; RightUpLeg -> LeftUpLeg is its lateral axis.
+        let up = sub(row[RIG_SPINE], row[RIG_HIPS]);
+        let lateral = sub(row[RIG_LEFT_LEG], row[RIG_RIGHT_LEG]);
+        let tilt = up[0].hypot(up[2]).atan2(up[1]).to_degrees();
+        let roll = lateral[1].atan2(lateral[0].hypot(lateral[2])).to_degrees();
+        assert!(tilt.abs() < 0.1, "frame {f}: spine tilted {tilt} deg");
+        assert!(roll.abs() < 0.1, "frame {f}: hips rolled {roll} deg");
+        yaw.push((-lateral[2]).atan2(lateral[0]).to_degrees());
+    }
+    // The ~90 deg turn is carried by the chained origin only: heading keeps advancing 3 deg/frame.
+    for pair in yaw.windows(2) {
+        let step = (pair[1] - pair[0] + 180.).rem_euclid(360.) - 180.;
+        assert!(
+            (step - RIG_TURN_DEG).abs() < 0.1,
+            "heading step {step} deg, headings {yaw:?}"
+        );
+    }
+    // Source and target differ by world yaw only, so inertialize must equal the chained hard cut.
+    for (f, (a, b)) in SEAM_FRAMES.iter().zip(inert.iter().zip(&cross)) {
+        for bone in [RIG_HIPS, RIG_SPINE, RIG_LEFT_LEG, RIG_RIGHT_LEG] {
+            assert!(
+                dist(a[bone], b[bone]) < 1e-4,
+                "frame {f} {bone}: inertialize {:?} vs crossfade {:?}",
+                a[bone],
+                b[bone]
+            );
+        }
+    }
+}
