@@ -7137,7 +7137,7 @@
     },
     "auto_value": {
       "type": "object",
-      "description": "One derived value: the first frame's, its range over the shot when it changes, and what set it.",
+      "description": "One derived value: the first frame's (a count for motion_blur_cut_frames), its range over the shot when it changes, and what set it.",
       "properties": {
         "value": {
           "type": "number"
@@ -7158,7 +7158,9 @@
             "focus_actor",
             "camera.target",
             "follow_actor",
-            "first_person"
+            "first_person",
+            "scene_bounds",
+            "camera_cut"
           ]
         }
       },
@@ -8871,9 +8873,47 @@
               "$ref": "#/$defs/auto_value",
               "description": "DOF focus distance (with dof). source: focus_distance, focus_actor, camera.target, follow_actor or first_person (see dof)."
             },
+            "depth_range_m": {
+              "type": "object",
+              "description": "[near, far] view depth the depth AOV spans, also the ortho depth span and the extension passes' far: the actors' bounds sphere 1.5 radii either side of its center depth, widened by terrain or instances, near at least camera.near_clip. camera.target and the focus play no part. source: scene_bounds.",
+              "properties": {
+                "value": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                },
+                "range": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "description": "[min near, max far] over the shot's frames; absent when the span holds still."
+                },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "scene_bounds"
+                  ]
+                }
+              },
+              "required": [
+                "value",
+                "source"
+              ],
+              "additionalProperties": false
+            },
             "shadow_far_m": {
               "$ref": "#/$defs/auto_value",
-              "description": "Depth where the directional shadow map stops covering the view (with shadows): twice the view focus distance (dof.focus_distance aside), at most the view's depth range. Surfaces farther away get no directional shadow. source: focus_actor, camera.target, follow_actor or first_person."
+              "description": "Depth where the directional shadow map stops covering the view (with shadows): the far side of the actors' bounds sphere, 1.5 radii past its center depth. camera.target and the focus play no part. Surfaces farther away get no directional shadow. source: scene_bounds."
+            },
+            "motion_blur_cut_frames": {
+              "$ref": "#/$defs/auto_value",
+              "description": "With lens.motion_blur: how many frames render without motion blur because the camera cut from the frame before (view direction turned past ~32 deg, eye jumped past max(2.5 scene radii, 8 m), or projection switched). Absent without such frames. source: camera_cut."
             }
           },
           "additionalProperties": false

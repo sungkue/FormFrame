@@ -495,7 +495,7 @@ fn post_outline(
             ],
         );
         gl.u1f(ol_prog, "u_opacity", ol.opacity);
-        gl.u1f(ol_prog, "u_focus", input.view.focus as f32);
+        gl.u1f(ol_prog, "u_center_depth", input.view.center_depth() as f32);
         gl.u3f(
             ol_prog,
             "u_key",

@@ -307,8 +307,7 @@ pub(super) struct Views {
     pub(super) focus_source: FocusSource,
 }
 
-/// What set `View::focus`, which is the DOF focus unless `dof.focus_distance` is given and twice of which ends the
-/// shadow fit (`View::shadow_far`). Reported in `result.auto`.
+/// What set `View::focus`, the DOF focus unless `dof.focus_distance` is given. Reported in `result.auto.dof_focus_m`.
 #[derive(Clone, Copy)]
 pub(super) enum FocusSource {
     /// Distance from the eye to the point it aims at: `camera.target`, or the auto-framing target.
@@ -539,7 +538,8 @@ impl Views {
                     a_subj.physics.pose(state, &mut ws_fp, ps_fp);
                 }
                 Some(camera::evaluate_first_person(
-                    &ws_fp, ps_fp, fp_bone, fp_is_eye, &fp_cfg, def_fwd, def_up, radius, sw, sh,
+                    &ws_fp, ps_fp, fp_bone, fp_is_eye, &fp_cfg, def_fwd, def_up, center, radius,
+                    sw, sh,
                 )?)
             } else {
                 None
@@ -553,6 +553,7 @@ impl Views {
                     V::Y,
                     chase_fov,
                     chase_near,
+                    center,
                     radius,
                     sw,
                     sh,
@@ -653,7 +654,7 @@ impl Views {
                 )?;
             }
             if env_far > 0.0 {
-                view.range[1] = view.range[1].max(env_far);
+                view = view.fit_depth(center, radius, env_far);
             }
             views.push(view);
             fp_views.push(fp_view_opt);
