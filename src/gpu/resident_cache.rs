@@ -19,7 +19,12 @@ pub struct AssetKey {
 /// (size, mtime in ns since the epoch) of `path`; `None` when it cannot be stat'ed.
 fn stat_file(path: &Path) -> Option<(u64, u128)> {
     let md = std::fs::metadata(path).ok()?;
-    let mtime_ns = md.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    let mtime_ns = md
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
     Some((md.len(), mtime_ns))
 }
 
@@ -28,7 +33,12 @@ impl AssetKey {
     pub fn from_file(path: &Path, variant: u64) -> Option<Self> {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let (size, mtime_ns) = stat_file(&path)?;
-        Some(Self { path, size, mtime_ns, variant })
+        Some(Self {
+            path,
+            size,
+            mtime_ns,
+            variant,
+        })
     }
 }
 
@@ -88,7 +98,9 @@ pub struct ResidentGpuStore<V> {
 
 impl<V> Default for ResidentGpuStore<V> {
     fn default() -> Self {
-        Self { entries: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+        }
     }
 }
 
@@ -165,23 +177,40 @@ const LIBX264: &[&str] = &["libx264", "-crf", "20"];
 
 /// Candidate chain; the bool marks hardware encoders that need a real probe.
 const CHAIN: &[(&[&str], bool)] = &[
-    (&["h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"] as &[&str], true),
+    (
+        &[
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            "19",
+            "-b:v",
+            "0",
+        ] as &[&str],
+        true,
+    ),
     (&["h264_videotoolbox", "-q:v", "65"] as &[&str], true),
     (&["h264_qsv", "-global_quality", "20"] as &[&str], true),
-    (&["h264_amf", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"] as &[&str], true),
+    (
+        &["h264_amf", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"] as &[&str],
+        true,
+    ),
     (LIBX264, false),
-    (&["h264_mf", "-rate_control", "quality", "-quality", "80"] as &[&str], false),
+    (
+        &["h264_mf", "-rate_control", "quality", "-quality", "80"] as &[&str],
+        false,
+    ),
 ];
 
 /// Pure chooser: first candidate listed in `encoders_listing` whose `works` probe passes.
 pub fn pick_h264_encoder(
     encoders_listing: &str,
-    works: &mut dyn FnMut(&str) -> bool,
+    works: &mut dyn FnMut(&[&str]) -> bool,
 ) -> &'static [&'static str] {
     for &(args, hw) in CHAIN {
-        if crate::render_types::lists_encoder(encoders_listing, args[0])
-            && (!hw || works(args[0]))
-        {
+        if crate::render_types::lists_encoder(encoders_listing, args[0]) && (!hw || works(args)) {
             return args;
         }
     }
@@ -190,11 +219,21 @@ pub fn pick_h264_encoder(
 
 /// Real tiny encode; true when ffmpeg exits successfully within ~10 s.
 /// Frames come raw on stdin because minimal ffmpeg builds lack the lavfi input.
-fn probe_encoder(name: &str) -> bool {
+fn probe_encoder(args: &[&str]) -> bool {
     let child = Command::new(crate::render_types::ffmpeg())
-        .args(["-hide_banner", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p"])
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+        ])
         .args(["-s", "256x256", "-r", "30", "-i", "-"])
-        .args(["-frames:v", "2", "-c:v", name, "-f", "null", "-"])
+        .args(["-frames:v", "2", "-c:v"])
+        .args(args)
+        .args(["-f", "null", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -258,7 +297,12 @@ mod tests {
     }
 
     fn key(path: &str, variant: u64) -> AssetKey {
-        AssetKey { path: PathBuf::from(path), size: 1, mtime_ns: 1, variant }
+        AssetKey {
+            path: PathBuf::from(path),
+            size: 1,
+            mtime_ns: 1,
+            variant,
+        }
     }
 
     #[test]
@@ -359,7 +403,7 @@ mod tests {
     #[test]
     fn nvenc_failing_falls_to_qsv() {
         let l = listing(&["h264_nvenc", "h264_qsv", "libx264"]);
-        let r = pick_h264_encoder(&l, &mut |n| n == "h264_qsv");
+        let r = pick_h264_encoder(&l, &mut |args| args[0] == "h264_qsv");
         assert_eq!(r[0], "h264_qsv");
     }
 

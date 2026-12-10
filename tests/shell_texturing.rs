@@ -1,5 +1,8 @@
 mod common;
-use common::TempDir;
+use common::{
+    TempDir,
+    glb::{PbrMat, SceneGlbBuilder},
+};
 
 use std::{
     fs,
@@ -83,27 +86,25 @@ fn extract_num(json: &str, key: &str) -> f64 {
 #[test]
 fn shell_single_command_generates_2x2_grid_and_advisory_metrics() {
     let tmp = TempDir::new("shell_stage1");
-    let script = tmp.path().join("creature.forma");
     let glb = tmp.path().join("creature.glb");
-    fs::write(
-        &script,
-        r#"
-body = sphere(0.55) | scale(1.1, 0.85, 1.35) | mat("fur_coat", color=(0.45, 0.35, 0.25))
-eye = sphere(0.11) | move(0.22, 0.22, 0.62) | mat("eye", color=(0.05, 0.05, 0.06))
-scene = body | add(eye)
-"#,
-    )
-    .unwrap();
-
-    let (fc, fout, ferr) = run_cli(&[
-        "forma",
-        "eval",
-        "--strict",
-        "--out",
-        glb.to_str().unwrap(),
-        script.to_str().unwrap(),
-    ]);
-    assert_eq!(fc, 0, "forma eval failed: {fout}\n{ferr}");
+    {
+        let mut b = SceneGlbBuilder::new();
+        b.add_ellipsoid(
+            [0.0, 0.0, 0.0],
+            [0.55 * 1.1, 0.55 * 1.35, 0.55 * 0.85],
+            16,
+            24,
+            &PbrMat::new("fur_coat", [0.45, 0.35, 0.25], 0.0, 0.5),
+        );
+        b.add_sphere(
+            [0.22, 0.62, -0.22],
+            0.11,
+            10,
+            16,
+            &PbrMat::new("eye", [0.05, 0.05, 0.06], 0.0, 0.5),
+        );
+        fs::write(&glb, b.build()).unwrap();
+    }
     assert!(glb.exists(), "missing generated GLB");
 
     // 1. Fast preset: --preset fur --fast --exclude-materials eye
@@ -187,27 +188,25 @@ fn glb_json_chunk(path: &Path) -> String {
 #[test]
 fn shell_exports_engine_ready_and_baked_submesh_glbs() {
     let tmp = TempDir::new("shell_export_stage2");
-    let script = tmp.path().join("beast.forma");
     let src_glb = tmp.path().join("beast.glb");
-    fs::write(
-        &script,
-        r#"
-body = sphere(0.55) | scale(1.1, 0.85, 1.35) | mat("fur_coat", color=(0.45, 0.35, 0.25))
-eye = sphere(0.11) | move(0.22, 0.22, 0.62) | mat("eye", color=(0.05, 0.05, 0.06))
-scene = body | add(eye)
-"#,
-    )
-    .unwrap();
-
-    let (fc, fout, ferr) = run_cli(&[
-        "forma",
-        "eval",
-        "--strict",
-        "--out",
-        src_glb.to_str().unwrap(),
-        script.to_str().unwrap(),
-    ]);
-    assert_eq!(fc, 0, "forma eval failed: {fout}\n{ferr}");
+    {
+        let mut b = SceneGlbBuilder::new();
+        b.add_ellipsoid(
+            [0.0, 0.0, 0.0],
+            [0.55 * 1.1, 0.55 * 1.35, 0.55 * 0.85],
+            16,
+            24,
+            &PbrMat::new("fur_coat", [0.45, 0.35, 0.25], 0.0, 0.5),
+        );
+        b.add_sphere(
+            [0.22, 0.62, -0.22],
+            0.11,
+            10,
+            16,
+            &PbrMat::new("eye", [0.05, 0.05, 0.06], 0.0, 0.5),
+        );
+        fs::write(&src_glb, b.build()).unwrap();
+    }
 
     // 1. Default export mode: engine-ready
     let engine_glb = tmp.path().join("beast_engine.glb");
@@ -310,27 +309,25 @@ scene = body | add(eye)
 #[test]
 fn shot_renders_dynamic_moving_shell_fur_from_engine_ready_glb() {
     let tmp = TempDir::new("shell_dynamic_shot");
-    let script = tmp.path().join("critter.forma");
     let src_glb = tmp.path().join("critter.glb");
-    fs::write(
-        &script,
-        r#"
-body = sphere(0.45) | scale(1.0, 1.1, 1.2) | mat("fur_body", color=(0.76, 0.32, 0.12))
-eye = sphere(0.08) | move(0.16, -0.38, 0.16) | mat("eye", color=(0.04, 0.04, 0.05))
-scene = body | add(eye)
-"#,
-    )
-    .unwrap();
-
-    let (fc, fout, ferr) = run_cli(&[
-        "forma",
-        "eval",
-        "--strict",
-        "--out",
-        src_glb.to_str().unwrap(),
-        script.to_str().unwrap(),
-    ]);
-    assert_eq!(fc, 0, "forma eval failed: {fout}\n{ferr}");
+    {
+        let mut b = SceneGlbBuilder::new();
+        b.add_ellipsoid(
+            [0.0, 0.0, 0.0],
+            [0.45, 0.45 * 1.2, 0.45 * 1.1],
+            16,
+            24,
+            &PbrMat::new("fur_body", [0.76, 0.32, 0.12], 0.0, 0.5),
+        );
+        b.add_sphere(
+            [0.16, 0.16, 0.38],
+            0.08,
+            10,
+            16,
+            &PbrMat::new("eye", [0.04, 0.04, 0.05], 0.0, 0.5),
+        );
+        fs::write(&src_glb, b.build()).unwrap();
+    }
 
     let engine_glb = tmp.path().join("critter_engine.glb");
     let grid = tmp.path().join("critter_grid.png");

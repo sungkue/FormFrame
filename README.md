@@ -6,9 +6,14 @@
 [![GPU](https://img.shields.io/badge/Renderer%20Default-auto%20GPU%20%7C%20CPU%20Fallback-2EA44F?style=flat-square)](#why-formframe)
 [![License: AGPL-3.0-or-later | Commercial](https://img.shields.io/badge/license-AGPL--3.0--or--later%20%7C%20Commercial-blue?style=flat-square)](LICENSE)
 
-**Zero-dependency pure-Rust headless 3D CLI for AI agents and automated game/video pipelines — Windows, macOS (Apple Silicon & Intel), and Linux.**
+**Zero-dependency pure-Rust headless 3D CLI and library for AI agents, automated game pipelines, and video rendering — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
-One JSON interface with **41 operations** covering procedural modeling (bundled **Forma v0.4.4**), **pure-Rust high-poly edge polishing, differential bevel hierarchies & parting micro-grooves (`mesh-polish`)**, **5-stage closed-loop quantitative modeling QA (`mesh-qa`, `shape-diff`, `"zebra"` / `"curvature"` AOV passes, `"modeling_catchlight"` preset)**, **auto-rigging & geodesic voxel skinning (`rig`)**, skin-aware retopology & deterministic curvature/cavity/edge-wear PBR baking (`bake-maps`), multi-view & skeleton-free silhouette motion capture, **reference-free creative motion QA (`popping_spans`, CoM `drift_spans` → executable `clip-edit` / `game-timing` `suggested_patches`), transactional `undo`, token-lean `motion_diff`, and on-demand 2×2 `motion-sheet`**, 120 Hz secondary physics, **declarative cinematic camera rig & renderless `framing-qa`**, deterministic HDR/AgX CPU rendering + **zero-crate OpenGL GPU rendering (default `auto`, with CPU fallback)**, **NPR sumi-e ink wash shaders & dry-brush outlines**, universal game VFX (`vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `hitstops`, `trigger`), visual readability QA, multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
+FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedural Forma scripts) and outputs rigged, retopologized, texture-baked 3D models, rendered stills/MP4s, multi-shot cutscenes, and quantitative QA reports with SHA-256 receipts — all from a single native binary with zero external Cargo crates.
+
+- **Modeling & Quantitative QA (`forma`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: Procedural modeling integration, edge beveling & parting grooves, QEM simplification, PBR map baking, and closed-loop geometry diagnostics.
+- **Auto-Rigging & Motion Pipelines (`rig`, `retarget`, `clip-edit`, `silhouette-fit`, `score`, `undo`)**: Geodesic voxel skinning, multi-view & skeleton-free video mocap, 120 Hz secondary physics, keypose synthesis, and transactional rollback.
+- **Auto GPU / CPU Rendering & VFX (`shot`, `start`, `shell`, `trails`)**: Default `--renderer auto` probes zero-crate OpenGL 4.3/3.3+ (`WGL`/`EGL`) first and falls back cleanly to bit-deterministic CPU (`--renderer cpu`), with HDR PBR, AgX/ACES/Hable tonemapping, volumetric clouds, terrain, instancing, NPR ink shaders, and 6 AOV passes.
+- **Cutscene Editing & Batch DAG (`edit`, `framing-qa`, `beat-detect`, `batch`)**: Multi-shot `xfade` & multi-track audio editing, renderless composition QA, audio beat sync, and parallel DAG batch execution over a persistent local daemon.
 
 > **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Router (AGENTS.md)](AGENTS.md) | Domain Modules ([modeling](docs/ai/modeling.md), [rigging](docs/ai/rigging.md), [motion](docs/ai/motion.md), [lookdev](docs/ai/lookdev.md), [cinematic](docs/ai/cinematic.md), [pipeline](docs/ai/pipeline.md)) | [GPU renderer](docs/ai/gpu.md) | [Optional VFX Craft Guide](docs/ai/vfx/GUIDE.md) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md) | [License (LICENSE)](LICENSE) | [Commercial License (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) | [CLA (CLA.md)](CLA.md) | [Third-Party Notices (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
@@ -22,12 +27,56 @@ One JSON interface with **41 operations** covering procedural modeling (bundled 
 ## Why FormFrame?
 
 - **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), single native executable, no Python runtime or Blender installation required.
-- **Auto GPU / CPU Rendering & Cinematic Pipeline (`--renderer auto|gpu|cpu`)**: Default `auto` probes the GPU and falls back to CPU; explicit `cpu` uses 0 bytes VRAM and provides 1-thread vs multi-thread bit-identical SHA-256, with HDR PBR, 512²/1024² directional & local spot/cubemap shadow maps (`cast_shadows`), Poisson PCF, SSAO (`ao_strength`), screen-space contact shadows, `ssr`, `ssgi`, AgX/ACES/**Hable** tonemapping, anamorphic film lens post chain (`lens`: depth-aware `motion_blur`, `halation`, `distortion`, `anamorphic_streaks`/`ghosts`, oval `dof_anamorphic`, split-tone `grade`), physical `atmosphere` + **3D raymarched volumetric clouds** + cloud ground shadows, log-polar **procedural `terrain`** (strata, snow line, baked long-range shadows), **OpenGL instanced scatter (`instances` with `wind_sway` & `crown_shadow`)**, 14 procedural shaders/presets (`hero_metal` with `glint_cap`, `foliage`, `terrain`), 1-line `cine_*` `look_preset`s (`cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`), and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`). GPU rendering uses dynamic FFI **OpenGL 4.3/3.3+ (`WGL`/`EGL`)** + hardware H.264 priority (`h264_nvenc` → `h264_mf` → `h264_videotoolbox`), cutting `540×960` 120-frame MP4 rendering on an RTX 4070 from `8.941s` to **`1.619s` (5.52×)** standalone or **`0.608s–0.619s` (3.26×–3.99×)** warm daemon with **4.8×–6.1× lower RAM** and **`0.17 / 255` RGB MAE** vs CPU (falling back cleanly to CPU on macOS/no-GPU hosts).
-- **Built for AI agents & CI**: Machine-readable JSON schema (`formframe tool describe --json`), compact model/geometry outputs (`inspect` `compact: true`, `forma` `--compact` / `compact: true`), `#include` / `#include_once` modular `.forma` preprocessing, declarative `look_preset` & `material_overrides[].preset` shorthands, atomic non-overwriting outputs, persistent daemon (per-build Windows Named Pipe `\\.\pipe\formframe-v1.<16hex>` / macOS & Linux Unix socket `<tmp>/ff.<16hex>.sock`; `--pipe NAME` for a fixed shared name), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
+- **Auto GPU / CPU Rendering (`--renderer auto|gpu|cpu`)**: Default `auto` probes OpenGL 4.3/3.3+ (`WGL`/`EGL`) first and falls back cleanly to CPU; explicit `cpu` uses 0 bytes VRAM and guarantees 1-thread vs multi-thread bit-identical SHA-256. Hardware H.264 priority (`h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4`, override via `FORMFRAME_FFMPEG`) cut `540×960` 120-frame MP4 rendering on an RTX 4070 from `8.941s` to **`1.619s` (5.52×)** standalone or **`0.608s–0.619s` (3.26×–3.99×)** warm daemon with **4.8×–6.1× lower RAM** and **`0.17 / 255` RGB MAE** vs CPU.
+- **Cinematic Lookdev & Procedural Worlds**: HDR PBR, directional/local shadow maps, Poisson PCF, SSAO/SSR/SSGI, AgX/ACES/Hable tonemapping, anamorphic lens post chain (`motion_blur`, `halation`, `distortion`, `anamorphic_streaks`), Kasten-Young `atmosphere` + 3D volumetric clouds, procedural `terrain`, GPU `instances` scatter, 14 material presets (`hero_metal`, `foliage`, `ink_wash_drama`), and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`).
+- **Built for AI agents & CI**: Progressive 3-tier JSON discovery (`tool index` → `tool domain` → `tool describe --op <op> [--fields f1,a.b] [--full]`), compact geometry outputs (`compact: true`), `#include` / `#include_once` modular `.forma` preprocessing, atomic non-overwriting outputs, persistent per-build daemon (Windows Named Pipe / Unix Domain Socket), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
 
 ---
 
-## Open-Core library and current capabilities
+## 30-Second Quickstart
+
+### Requirements
+- **Windows x64**, **macOS** (Apple Silicon & Intel — native CoreText Korean/CJK subtitles + `h264_videotoolbox` support), or **Linux** (build from source with `cargo build --release --offline` or download pre-built archives from GitHub Releases)
+- `ffmpeg` and `ffprobe` (**5.1+**; `edit` supports both `-/filter_complex` on 7.0+ and `-filter_complex_script` on 5.x–6.x; set `FORMFRAME_FFMPEG` to override `PATH` auto-selection) on `PATH`
+- *(Optional on macOS/Linux for `op: "forma"`)* Install [Forma CLI](THIRD_PARTY_NOTICES.md) on `PATH` or set `FORMFRAME_FORMA_BIN` (`tools/forma/forma.exe` is bundled on Windows)
+- *(For building from source)* Rust Edition 2024 toolchain & Python 3 (for `tests/pipeline.rs` fixtures)
+
+### Run on macOS / Linux (Apple Silicon, Intel, Ubuntu)
+
+```bash
+cargo build --release --offline
+./target/release/formframe tool describe --json
+echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
+```
+
+### Run the Self-Contained Demos (Windows — Uses Bundled `tools/forma/forma.exe`)
+
+```powershell
+cargo build --release --offline
+
+# 1. Progressive 3-tier AI discovery (low-token: index -> domain card -> compact 1-level summary; expand sub-fields via --fields a.b, or legacy schema via --full)
+.\target\release\formframe.exe tool index --json
+.\target\release\formframe.exe tool domain modeling --json
+.\target\release\formframe.exe tool describe --op mesh-polish --json
+.\target\release\formframe.exe tool describe --op shot --fields actors.flight_6dof --json
+.\target\release\formframe.exe tool template master_modeling --json
+
+# 2. Procedural sword (Forma) -> Inspect -> AgX/HDR + Lightning/Ring VFX still PNG
+.\target\release\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
+.\target\release\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
+
+# 3. 5-Stage Master Modeling Gate: Forma -> mesh-polish (differential bevel + grooves) -> retopo -> bake-maps (curvature/cavity/edge_wear) -> mesh-qa Stage 3/4 -> diagnostics & AgX/NPR shots
+.\target\release\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
+
+# 4. Procedural beacon -> 2 animated VFX shots (sparks, bolt, ring, rotating decal, step cut) -> multi-shot MP4 edit
+.\target\release\formframe.exe batch --auto-start --json --human .\examples\cutscene-vfx-batch.json
+```
+
+Outputs are saved with SHA-256 receipts under `results/quickstart/`, `results/master_modeling_demo/`, and `results/cutscene_demo/`.
+
+---
+
+## Open-Core Library & Capabilities
 
 A separate binary can depend on the public `formframe` library (`src/lib.rs`, `src/ext.rs`), register hooks and run the same CLI and pipe protocol. An empty registry behaves like the public binary.
 
@@ -39,47 +88,9 @@ fn main() {
 }
 ```
 
-The registry supports `CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`, `RenderPassHook`, `GateScoreHook`, and `CliHook`. Stage 1–3 includes glTF JPEG/PBR textures, Mixamo/Unity/Unreal rig recognition, `score` fall/stretch controls, deformed-skin BVH penetration and grip QA, anomaly crops and compact gate output, `inspect.deep`, first-person `shot` cameras, and `clip-edit.reach_ik` grip/prop locking with gate verification. Core upgrades include QEM `mesh-polish`, `clip-edit.append_clips`, inertial transitions and additive layers, `shot` ribbon trails and particle sub-emitters, and the `formframe::noise` library with GLSL 330.
+The registry supports `CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`, `RenderPassHook`, `GateScoreHook`, and `CliHook`. Built-in capabilities include glTF JPEG/PBR textures, Mixamo/Unity/Unreal rig recognition, `score` fall/stretch controls, deformed-skin BVH penetration and grip QA, anomaly crops and compact gate output, `inspect.deep`, first-person `shot` cameras, `clip-edit.reach_ik` grip/prop locking, QEM `mesh-polish`, `clip-edit.append_clips`, inertial transitions and additive layers, `shot` ribbon trails and particle sub-emitters, and `formframe::noise` with GLSL 330.
 
-Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when the GPU is unavailable (or the frame exceeds its max texture size, `zebra`/`curvature` passes are requested, or, for a single still, another concurrent shot already holds the single GPU worker; sequences and videos wait for it instead); `shot` reports the reason in `renderer_fallback`. `gpu` fails when unavailable; `custom_shader` requires GPU even in `auto`. Explicit `cpu` provides bit-deterministic CPU rendering. The `shell` operation falls back without `renderer_fallback` and reports its actual renderer. See the [GPU guide](docs/ai/gpu.md).
-
-## 30-Second Quickstart
-
-### Requirements
-- **Windows x64** (pre-built `bin/formframe.exe` included), **macOS** (Apple Silicon & Intel — build with `cargo build --release --offline`, native CoreText Korean/CJK subtitles + `h264_videotoolbox` support), or **Linux**
-- `ffmpeg` and `ffprobe` on `PATH` (for MP4/audio encoding & decoding)
-- *(Optional on macOS/Linux for `op: "forma"`)* Install [Forma CLI](THIRD_PARTY_NOTICES.md) on `PATH` or set `FORMFRAME_FORMA_BIN`
-- *(For building from source)* Rust Edition 2024 toolchain & Python 3 (for test fixtures)
-
-### Run on macOS / Linux (Apple Silicon, Intel, Ubuntu)
-
-```bash
-cargo build --release --offline
-./target/release/formframe tool describe --json
-echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
-```
-
-### Run the Self-Contained Demos (Windows — No External Assets Needed)
-
-```powershell
-# 1. Progressive 3-tier AI discovery (low-token: index -> domain card -> tree-shaken op / template; or full `tool describe --json`)
-.\bin\formframe.exe tool index --json
-.\bin\formframe.exe tool domain modeling --json
-.\bin\formframe.exe tool describe --op mesh-polish --json
-.\bin\formframe.exe tool template master_modeling --json
-
-# 2. Procedural sword (Forma) -> Inspect -> AgX/HDR + Lightning/Ring VFX still PNG
-.\bin\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
-.\bin\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
-
-# 3. 5-Stage Master Modeling Gate: Forma -> mesh-polish (differential bevel + grooves) -> retopo -> bake-maps (curvature/cavity/edge_wear) -> mesh-qa Stage 3/4 -> diagnostics & AgX/NPR shots
-.\bin\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
-
-# 4. Procedural beacon -> 2 animated VFX shots (sparks, bolt, ring, rotating decal, step cut) -> multi-shot MP4 edit
-.\bin\formframe.exe batch --auto-start --json --human .\examples\cutscene-vfx-batch.json
-```
-
-Outputs are saved with SHA-256 receipts under `results/quickstart/`, `results/master_modeling_demo/`, and `results/cutscene_demo/`.
+Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when the GPU is unavailable (or the frame exceeds its max texture size, `zebra`/`curvature` passes are requested, or, for a small plain still, another concurrent shot already holds the single GPU worker; sequences, videos, `720p+`, `atmosphere`, `terrain`, `instances`, and `vfx_particles` stills wait up to `FORMFRAME_GPU_WAIT_S` seconds, default `60`, while `custom_shader` and dynamic `shell` scenes wait unbounded); `shot` reports the reason in `renderer_fallback` (`"GPU busy with another shot"` or `"GPU busy for {N} s"`). `gpu` fails when unavailable; `custom_shader` requires GPU even in `auto`. Explicit `cpu` provides bit-deterministic CPU rendering. The `shell` operation falls back without `renderer_fallback` and reports its actual renderer. See the [GPU guide](docs/ai/gpu.md).
 
 ---
 
@@ -157,7 +168,7 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/`, `results/ma
 
 ### 2. Local HDR Lighting, Procedural Materials, Reflections & AgX Film Grading
 - **Parallel Strip Visibility-Buffer Rasterizer**: Zero-overdraw 16-row horizontal strip visibility buffer + range-culled parallel shadow map building across CPU cores (100% deterministic between 1 thread and multi-thread).
-- **Zero-Crate OpenGL 4.3/3.3+ GPU Renderer (`--renderer cpu|gpu|auto`)**: Uses dynamic OS FFI (`WGL` via `opengl32.dll` on Windows, `EGL` via `libEGL.so.1`/`libGL.so.1` on Linux, automatic CPU fallback on macOS or headless hosts) with 3-PBO async `glGetBufferSubData` readback, uniform caching, and hardware H.264 priority (`h264_nvenc` → `h264_mf` → `h264_videotoolbox` → `libx264` → `mpeg4`). Explicit `"cpu"` keeps `0` VRAM usage and CPU determinism; on an RTX 4070 (`540×960` × 120 frames), GPU mode renders standalone high+shadow+bloom+VFX in `1.619s` (`5.52×` vs `8.941s` CPU) and warm-daemon `high`/SSR+SSGI cuts in `0.608s–0.619s` (`3.26×–3.99×` faster, `4.8×–6.1×` less system RAM) at `0.17 / 255` RGB MAE (`0.0000` mask diff).
+- **Zero-Crate OpenGL 4.3/3.3+ GPU Renderer (`--renderer cpu|gpu|auto`)**: Uses dynamic OS FFI (`WGL` via `opengl32.dll` on Windows, `EGL` via `libEGL.so.1`/`libGL.so.1` on Linux, automatic CPU fallback on macOS or headless hosts) with 3-PBO async `glGetBufferSubData` readback, uniform caching, and hardware H.264 priority (`h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4`, override via `FORMFRAME_FFMPEG`). Explicit `"cpu"` keeps `0` VRAM usage and CPU determinism; on an RTX 4070 (`540×960` × 120 frames), GPU mode renders standalone high+shadow+bloom+VFX in `1.619s` (`5.52×` vs `8.941s` CPU) and warm-daemon `high`/SSR+SSGI cuts in `0.608s–0.619s` (`3.26×–3.99×` faster, `4.8×–6.1×` less system RAM) at `0.17 / 255` RGB MAE (`0.0000` mask diff).
 - `point_lights` & `spot_lights` with bone/actor attachment (`attach_actor`, `attach_bone`), keyframed `light_keys`, perspective/cubemap local shadow maps (`cast_shadows`, `shadow_size`), volumetric light scattering (`scatter`), and linear `tube` lights (`length`, `axis`).
 - `material_overrides` matching material/node/mesh names (`*`/`?` wildcards) with 12 UV-free world-space procedural shaders (`standard`, `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` with `wear`/`wetness`/`dado_height`/`secondary_color`), `material_overrides[].preset` shorthands (`concrete_dry`, `concrete_wet`, `weathered_plaster`, `plaster_clean`, `brushed_steel`, `painted_steel`, `warm_wood`, `dark_wood`, `clear_glass`, `frosted_glass`, `mirror`, `matte_fabric`), and HDR `emissive`.
 - Declarative `look_preset` (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`, plus NPR presets `ink_wash_drama`, `stylized_cel`, `dark_fantasy_rim`) expanding to full film/lighting defaults with explicit-field overrides and zero render-loop overhead when unused.
@@ -214,10 +225,10 @@ Single CLI/JSON call computing vertex growth masks, rendering a 2×2 diagnostic 
 
 ```powershell
 # Fast explore + exclude eye material + export engine-ready GLB (default, preserves rigging & animations)
-.\bin\formframe.exe shell creature.glb --preset fur --fast --exclude-materials eye --export creature_shell.glb --standalone --cpu-pct 100 --json
+.\target\release\formframe.exe shell creature.glb --preset fur --fast --exclude-materials eye --export creature_shell.glb --standalone --cpu-pct 100 --json
 
 # Hero preview + static baked submesh GLB for standalone viewers
-.\bin\formframe.exe shell prop.glb --preset moss --hero --taper 0.5 --export prop_moss.glb --export-mode baked-submesh --max-baked-triangles 150000 --renderer gpu --standalone --cpu-pct 100 --json
+.\target\release\formframe.exe shell prop.glb --preset moss --hero --taper 0.5 --export prop_moss.glb --export-mode baked-submesh --max-baked-triangles 150000 --renderer gpu --standalone --cpu-pct 100 --json
 ```
 
 - **Physical Parameters (`--preset fur|rug|moss` sets soft defaults; all overridable)**: `layers` (shell slices; `fast=12`, `hero=48`), `length` (world extrusion), `density` (strands per unit), `clump` (`0..1` macro-tuft gathering), `taper` (`0..0.99` root-to-tip narrowing), `curl` (helical strand twist), `flow` / `gravity` (`[x,y,z]` directional comb & droop), `ao` (`0..0.98` root darkening). Masking: `up_min` (`-1..1`), `curvature_weight` (`0..1`, `crevice|edge|both`), `exclude_materials`, `exclude_groups`, `exclude_boxes`.
@@ -231,11 +242,12 @@ Single CLI/JSON call computing vertex growth masks, rendering a 2×2 diagnostic 
 
 ```powershell
 cargo fmt --all -- --check
+cargo clippy --all-targets --offline
 cargo test --offline --release
 cargo build --release --offline
 ```
 
-On Windows, copy `target\release\formframe.exe` to `bin\formframe.exe` (after stopping any running `formframe.exe` daemon) if you invoke `.\bin\formframe.exe` directly. On macOS/Linux, run `./target/release/formframe`.
+On Windows, run `.\target\release\formframe.exe`; on macOS/Linux, run `./target/release/formframe` (or download pre-built binaries from GitHub Releases).
 
 For module boundaries, the cross-platform 41-op compatibility matrix, and v0.2+ architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

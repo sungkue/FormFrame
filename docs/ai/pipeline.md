@@ -1,6 +1,6 @@
 # FormFrame Domain Guide: `pipeline` (7 ops)
 
-> **CLI 드릴다운**: `formframe tool domain pipeline --json` | `formframe tool describe --op <op> [--fields a,b] --json` | `formframe tool template async_qa_gated_batch --json`
+> **CLI 드릴다운**: `formframe tool domain pipeline --json` | `formframe tool describe --op <op> [--fields a,b.c] [--full] --json` | `formframe tool template async_qa_gated_batch --json`
 > **선택적 Craft 카드(Opt-In)**: `score`·`diff` 게이트의 합격 기준과 센서 사각지대는 카드마다 다르다. 필요한 카드 1~2개만 [craft/INDEX.md](craft/INDEX.md)에서 고른다.
 
 ## 소속 명령 (7개)
@@ -33,6 +33,8 @@
 | `--renders N\|auto` | `FORMFRAME_RENDERS` | 기본=선택된 `--threads` 수 (`1..=256`) |
 | `--cpu-pct N` | `FORMFRAME_CPU_PCT` | 기본 `80`% (`10..=100`, Windows Job Object 상한; 해제 시 `--cpu-pct 100`) |
 | `--renderer cpu\|gpu\|auto` | `FORMFRAME_RENDERER` | 기본 `"auto"`(GPU 우선, CPU 폴백); [GPU 가이드](gpu.md) 참조 |
+| — | `FORMFRAME_GPU_WAIT_S` | `auto` 모드에서 시퀀스·영상·`720p+`·대기/지형/인스턴싱/파티클 스틸의 GPU 대기 상한(초, 기본 `60`) |
+| — | `FORMFRAME_FFMPEG` | `ffmpeg` 바이너리 경로 직접 지정(미지정 시 `PATH`에서 `h264_nvenc` → `libx264` 우선 탐색) |
 | `--mem-mb N` | `FORMFRAME_MEM_MB` | `256..=65536` (생략 시 280 MB 또는 `threads×128 MiB`) |
 | `--pipe NAME` | `FORMFRAME_PIPE` | 데몬 파이프 격리 (`\\.\pipe\formframe-v1-<NAME>` / `<tmp>/ff-<NAME>.sock`). 이름이 없으면 같은 실행 파일 빌드의 데몬에만 연결 |
 | `--standalone` | — | 파이프 없이 현재 프로세스에서 직접 실행(완료까지 대기 후 종료) |
@@ -68,4 +70,4 @@
 | `edit` 전환(`transition`) 오류 | 전환 `duration_s`가 인접 클립 길이 이상 | 더 짧은 쪽 클립 길이 미만으로 `duration_s` 조정 |
 | `ambiguous bone ...` | 동일 이름 노드가 2개 이상 | `inspect` 결과의 `"#index"`로 지정 |
 | `metrics.warnings`의 `CPU cap pool unavailable (...)` | Windows `--standalone`이 이미 다른 Job 안에서 실행되어 공용 상한 풀에 들어가지 못함 | 조치 불필요(작업은 자기 프로세스만 상한을 걸고 실행됨). 상한 자체를 끄려면 `--cpu-pct 100` |
-| `bin/formframe.exe` 교체 후 구버전 응답 | 상주 데몬이 구 바이너리로 유지됨 | 기존 `formframe.exe` 종료 후 `--auto-start`로 재시작 |
+| 재빌드 후 구버전 응답 | 상주 데몬이 구 바이너리로 유지됨 | 기존 `formframe` 데몬 종료 후 `--auto-start`로 재시작 |

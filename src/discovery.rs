@@ -147,7 +147,10 @@ pub fn full_schema_json() -> String {
             }
             if let Some(J::Arr(one_of)) = root.get_mut("oneOf") {
                 let ref_str = format!("#/$defs/{op_key}");
-                if !one_of.iter().any(|item| item["$ref"].s().ok() == Some(ref_str.as_str())) {
+                if !one_of
+                    .iter()
+                    .any(|item| item["$ref"].s().ok() == Some(ref_str.as_str()))
+                {
                     one_of.push(obj([("$ref", st(&ref_str))]));
                 }
             }
@@ -236,15 +239,39 @@ pub fn index() -> R<J> {
         ])
     });
     let routes: BTreeMap<String, J> = [
-        ("master_modeling", "Procedural sword/prop + 5-stage polish/bake QA"),
+        (
+            "master_modeling",
+            "Procedural sword/prop + 5-stage polish/bake QA",
+        ),
         ("retopo_bake", "High-poly to UV low-poly + PBR texture bake"),
-        ("auto_rig_and_inspect", "Static GLB auto-skeleton + geodesic skinning"),
-        ("multiview_mocap", "2D multiview tracks -> 3D clip retarget + score"),
-        ("silhouette_mocap", "Markerless video -> 3D silhouette capture"),
-        ("cinematic_shot", "PBR/cine_*/terrain/clouds CPU or GPU render"),
-        ("vfx_action_shot", "Weapon trails, particles, hitstop & ink VFX"),
-        ("beat_sync_cutscene", "Beat detection -> framing QA -> multi-shot edit"),
-        ("async_qa_gated_batch", "Conditional async batch DAG with job-wait"),
+        (
+            "auto_rig_and_inspect",
+            "Static GLB auto-skeleton + geodesic skinning",
+        ),
+        (
+            "multiview_mocap",
+            "2D multiview tracks -> 3D clip retarget + score",
+        ),
+        (
+            "silhouette_mocap",
+            "Markerless video -> 3D silhouette capture",
+        ),
+        (
+            "cinematic_shot",
+            "PBR/cine_*/terrain/clouds CPU or GPU render",
+        ),
+        (
+            "vfx_action_shot",
+            "Weapon trails, particles, hitstop & ink VFX",
+        ),
+        (
+            "beat_sync_cutscene",
+            "Beat detection -> framing QA -> multi-shot edit",
+        ),
+        (
+            "async_qa_gated_batch",
+            "Conditional async batch DAG with job-wait",
+        ),
     ]
     .into_iter()
     .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))
@@ -256,7 +283,9 @@ pub fn index() -> R<J> {
             "next",
             arr([
                 st("formframe tool domain <id> --json (or docs/ai/<id>.md)"),
-                st("formframe tool describe --op <op> [--fields a,b.c] [--full] [--with-result] --json"),
+                st(
+                    "formframe tool describe --op <op> [--fields a,b.c] [--full] [--with-result] --json",
+                ),
                 st("formframe tool template <op|workflow> [--minimal] --json"),
             ]),
         ),
@@ -277,36 +306,38 @@ pub fn domain(id: &str) -> R<J> {
     };
     let s = schema();
     let defs = &s["$defs"];
-    let mut ops_arr: Vec<J> = domain_ops(spec.id).map(|op| {
-        let op_def = &defs[format!("op_{op}").as_str()];
-        let res_def = &defs[format!("result_{op}").as_str()];
-        let desc = op_def["description"].s().unwrap_or("");
-        let required = op_def["required"].list().unwrap_or(&[]);
-        let key_fields: Vec<J> = op_def["properties"]
-            .obj()
-            .map(|m| {
-                m.keys()
-                    .filter(|k| k.as_str() != "op")
-                    .map(|k| st(k))
-                    .collect()
-            })
-            .unwrap_or_default();
-        obj([
-            ("op", st(op)),
-            ("description", st(desc)),
-            ("required", arr(required.iter().cloned())),
-            ("key_fields", arr(key_fields)),
-            ("has_result_schema", J::Bool(*res_def != J::Null)),
-            (
-                "describe_cmd",
-                st(&format!("formframe tool describe --op {op} --json")),
-            ),
-            (
-                "template_cmd",
-                st(&format!("formframe tool template {op} --minimal --json")),
-            ),
-        ])
-    }).collect();
+    let mut ops_arr: Vec<J> = domain_ops(spec.id)
+        .map(|op| {
+            let op_def = &defs[format!("op_{op}").as_str()];
+            let res_def = &defs[format!("result_{op}").as_str()];
+            let desc = op_def["description"].s().unwrap_or("");
+            let required = op_def["required"].list().unwrap_or(&[]);
+            let key_fields: Vec<J> = op_def["properties"]
+                .obj()
+                .map(|m| {
+                    m.keys()
+                        .filter(|k| k.as_str() != "op")
+                        .map(|k| st(k))
+                        .collect()
+                })
+                .unwrap_or_default();
+            obj([
+                ("op", st(op)),
+                ("description", st(desc)),
+                ("required", arr(required.iter().cloned())),
+                ("key_fields", arr(key_fields)),
+                ("has_result_schema", J::Bool(*res_def != J::Null)),
+                (
+                    "describe_cmd",
+                    st(&format!("formframe tool describe --op {op} --json")),
+                ),
+                (
+                    "template_cmd",
+                    st(&format!("formframe tool template {op} --minimal --json")),
+                ),
+            ])
+        })
+        .collect();
     if let Some(reg) = crate::ext::current() {
         for h in reg.ops() {
             let cs = h.spec();
@@ -318,7 +349,12 @@ pub fn domain(id: &str) -> R<J> {
             let required = op_def["required"].list().unwrap_or(&[]);
             let key_fields: Vec<J> = op_def["properties"]
                 .obj()
-                .map(|m| m.keys().filter(|k| k.as_str() != "op").map(|k| st(k)).collect())
+                .map(|m| {
+                    m.keys()
+                        .filter(|k| k.as_str() != "op")
+                        .map(|k| st(k))
+                        .collect()
+                })
                 .unwrap_or_default();
             ops_arr.push(obj([
                 ("op", st(cs.op)),
@@ -332,7 +368,10 @@ pub fn domain(id: &str) -> R<J> {
                 ),
                 (
                     "template_cmd",
-                    st(&format!("formframe tool template {} --minimal --json", cs.op)),
+                    st(&format!(
+                        "formframe tool template {} --minimal --json",
+                        cs.op
+                    )),
                 ),
             ]));
         }
@@ -406,7 +445,10 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
     };
     let valid_keys: Vec<String> = props.keys().cloned().collect();
     // A dotted path (`actors.material`) keeps its whole top-level field.
-    let tops: Vec<&str> = fields.iter().map(|f| f.split('.').next().unwrap_or(f)).collect();
+    let tops: Vec<&str> = fields
+        .iter()
+        .map(|f| f.split('.').next().unwrap_or(f))
+        .collect();
     for &f in &tops {
         if !props.contains_key(f) {
             let mut msg = format!("{op}: unknown field '{f}' in --fields");
@@ -496,7 +538,11 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
 /// Follows `#/$defs/` refs; a missing def yields `null`.
 fn deref<'a>(mut node: &'a J, defs: &'a J) -> &'a J {
     for _ in 0..8 {
-        match node["$ref"].s().ok().and_then(|r| r.strip_prefix("#/$defs/")) {
+        match node["$ref"]
+            .s()
+            .ok()
+            .and_then(|r| r.strip_prefix("#/$defs/"))
+        {
             Some(k) => node = &defs[k],
             None => break,
         }
@@ -534,10 +580,17 @@ fn kind(node: &J, defs: &J, depth: usize) -> String {
         return "..".into();
     }
     if *n == J::Null {
-        return node["$ref"].s().map_or("any", |r| r.trim_start_matches("#/$defs/")).to_owned();
+        return node["$ref"]
+            .s()
+            .map_or("any", |r| r.trim_start_matches("#/$defs/"))
+            .to_owned();
     }
     if let Ok(ts) = n["type"].items() {
-        return ts.iter().filter_map(|t| t.s().ok()).collect::<Vec<_>>().join("|");
+        return ts
+            .iter()
+            .filter_map(|t| t.s().ok())
+            .collect::<Vec<_>>()
+            .join("|");
     }
     match n["type"].s() {
         Ok("array") => {
@@ -556,7 +609,11 @@ fn kind(node: &J, defs: &J, depth: usize) -> String {
                 .flat_map(|k| n[k].list().unwrap_or(&[]))
                 .map(|v| kind(v, defs, depth + 1))
                 .collect();
-            if alts.is_empty() { "any".into() } else { alts.join("|") }
+            if alts.is_empty() {
+                "any".into()
+            } else {
+                alts.join("|")
+            }
         }
     }
 }
@@ -584,7 +641,11 @@ fn brief(node: &J, defs: &J, see: Option<String>) -> String {
             format!("{{{} values}}", vals.len())
         });
     }
-    let default = if node["default"] != J::Null { &node["default"] } else { &n["default"] };
+    let default = if node["default"] != J::Null {
+        &node["default"]
+    } else {
+        &n["default"]
+    };
     if *default != J::Null {
         s.push_str(" =");
         s.push_str(&default.dump());
@@ -595,7 +656,11 @@ fn brief(node: &J, defs: &J, see: Option<String>) -> String {
 /// One level of a field: its description/required/enum plus a [`brief`] line per sub-field.
 fn expand(node: &J, defs: &J, prefix: Option<&str>) -> J {
     let n = deref(node, defs);
-    let item = if n["type"].s().ok() == Some("array") { deref(&n["items"], defs) } else { n };
+    let item = if n["type"].s().ok() == Some("array") {
+        deref(&n["items"], defs)
+    } else {
+        n
+    };
     let mut out = BTreeMap::new();
     for k in ["description", "required", "enum"] {
         let v = if n[k] != J::Null { &n[k] } else { &item[k] };
@@ -613,7 +678,12 @@ fn expand(node: &J, defs: &J, prefix: Option<&str>) -> J {
         out.insert("type".to_owned(), st(&kind(n, defs, 0)));
         let fields: BTreeMap<String, J> = props
             .into_iter()
-            .map(|(k, v)| (k.to_owned(), st(&brief(v, defs, prefix.map(|p| format!("{p}{k}"))))))
+            .map(|(k, v)| {
+                (
+                    k.to_owned(),
+                    st(&brief(v, defs, prefix.map(|p| format!("{p}{k}")))),
+                )
+            })
             .collect();
         out.insert("fields".to_owned(), J::Obj(fields));
     }
@@ -655,7 +725,10 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
             let mut picked = BTreeMap::new();
             for path in list {
                 let node = field_at(schema, defs, op, path)?;
-                picked.insert(path.clone(), expand(node, defs, Some(format!("{path}.").as_str())));
+                picked.insert(
+                    path.clone(),
+                    expand(node, defs, Some(format!("{path}.").as_str())),
+                );
             }
             if schema["required"] != J::Null {
                 out.insert("required".to_owned(), schema["required"].clone());
@@ -667,11 +740,16 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
         }
     }
     if full["result_schema"] != J::Null {
-        out.insert("result".to_owned(), expand(&full["result_schema"], defs, None));
+        out.insert(
+            "result".to_owned(),
+            expand(&full["result_schema"], defs, None),
+        );
     }
     out.insert(
         "more".to_owned(),
-        st(&format!("formframe tool describe --op {op} --fields <field>[.<sub>] | --full")),
+        st(&format!(
+            "formframe tool describe --op {op} --fields <field>[.<sub>] | --full"
+        )),
     );
     Ok(J::Obj(out))
 }
@@ -1105,7 +1183,11 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
         }
         return Ok(wf);
     }
-    if crate::ops::lookup(target).as_ref().and_then(domain_of).is_some() {
+    if crate::ops::lookup(target)
+        .as_ref()
+        .and_then(domain_of)
+        .is_some()
+    {
         return op_template(target, minimal);
     }
     let all_cands: Vec<&str> = workflow_names()
@@ -1229,7 +1311,12 @@ mod tests {
 
     #[test]
     fn workflow_data_holds_exactly_the_domain_workflows() {
-        let data: BTreeSet<&str> = workflows().obj().unwrap().keys().map(String::as_str).collect();
+        let data: BTreeSet<&str> = workflows()
+            .obj()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(data, workflow_names().collect::<BTreeSet<_>>());
     }
 }

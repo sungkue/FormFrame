@@ -176,8 +176,7 @@ fn surface_tile(
                             &crate::material::FrameMatMod::default(),
                             vcol,
                             front_facing,
-                        )
-                        else {
+                        ) else {
                             continue;
                         };
                         let color = if enhanced {
@@ -953,10 +952,7 @@ fn render_trails(
             && j["allow_fall"] != J::Bool(true)
         {
             overall = "FAIL";
-            let frames: Vec<usize> = falls
-                .iter()
-                .filter_map(|x| x["frame"].u().ok())
-                .collect();
+            let frames: Vec<usize> = falls.iter().filter_map(|x| x["frame"].u().ok()).collect();
             let max_tilt = falls
                 .iter()
                 .filter_map(|x| x["spine_tilt_deg"].f().ok())

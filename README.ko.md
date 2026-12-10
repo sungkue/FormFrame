@@ -1,6 +1,14 @@
 # FormFrame
 
-Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0개, 기본 auto GPU 우선 · CPU 폴백, 무의존성 OpenGL 4.3/3.3+ GPU 가속) 헤드리스 3D 통합 CLI다(41개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·**하이폴리 모서리 마감·음각(`mesh-polish`)**·**5단계 폐쇄 루프 정량 조형 QA(`mesh-qa`·`shape-diff`·`zebra`/`curvature` AOV·`modeling_catchlight`)**·**자동 리깅/복셀 측지선 스키닝(`rig`)**·리토폴로지·곡률/캐비티/엣지 마모 PBR 베이크(`bake-maps`), 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU/GPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
+**Windows x64 · macOS(Apple Silicon/Intel) · Linux를 지원하는 무의존성 순수 Rust(외부 크레이트 0개) 헤드리스 3D CLI · 라이브러리다.**
+
+선언형 JSON 잡(과 glTF/GLB 에셋·영상·절차적 Forma 스크립트)을 입력받아 **리깅·폴리싱·텍스처 베이킹된 3D 모델, 스틸/MP4 렌더, 멀티샷 컷신, SHA-256 영수증이 포함된 정량 QA 리포트**를 단일 네이티브 바이너리로 생성한다.
+
+- **모델링 · 정량 QA (`forma`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: 절차적 모델링 연동, 모서리 베벨·음각 홈, QEM 단순화, 곡률/캐비티/마모 PBR 베이킹, 폐쇄 루프 조형 진단.
+- **자동 리깅 · 모션 파이프라인 (`rig`, `retarget`, `clip-edit`, `silhouette-fit`, `score`, `undo`)**: 복셀 측지선 스키닝, 멀티뷰·실루엣 모캡, 120Hz 2차 물리, 무비디오 키포즈 합성, 트랜잭션 롤백.
+- **자동 GPU / CPU 렌더 · VFX (`shot`, `start`, `shell`, `trails`)**: 기본 `--renderer auto`로 무의존성 OpenGL 4.3/3.3+(`WGL`/`EGL`)를 우선 사용하고 불가 시 비트 결정론 CPU(`--renderer cpu`)로 자동 폴백한다. HDR PBR, AgX/ACES/Hable 톤매핑, 볼류메트릭 구름·지형·인스턴싱, 수묵 NPR 셰이더, 6종 AOV 패스를 지원한다.
+- **컷신 편집 · DAG 배치 (`edit`, `framing-qa`, `beat-detect`, `batch`)**: 멀티샷 `xfade`·다중 오디오 믹싱, 무렌더 구도 QA, 비트 검출, 상주 데몬(Named Pipe / Unix 도메인 소켓) 기반 병렬 배치를 제공한다.
+- **빌드 · 미디어 요구사항**: `cargo build --release --offline`으로 즉시 빌드되며(GitHub Releases 릴리스 아티팩트 제공), 영상/오디오 인코딩·디코딩에는 `PATH`의 `ffmpeg`/`ffprobe`(**5.1+**; `FORMFRAME_FFMPEG`로 경로 지정 가능)를 사용한다(`edit`는 7.0+ `-/filter_complex`와 5.x–6.x `-filter_complex_script`를 자동 판별).
 
 > **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [GPU 렌더러](docs/ai/gpu.md) · [선택적 VFX 연출 가이드](docs/ai/vfx/GUIDE.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [라이선스 (LICENSE)](LICENSE) · [상업용 라이선스 (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) · [기여자 동의서 (CLA.md)](CLA.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
@@ -8,6 +16,32 @@ Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크
 | :---: | :---: | :---: |
 | ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
 | *방향광 그림자 · 블룸 · 본 부착 트레일 · OpenGL GPU / CPU 동등성* | *`ink_wash_drama` · `outline.dry_brush` · `ink_puff` · `ghost_trail`* | *실루엣 추출과 120Hz 망토 물리 · 검 트레일 실시간 동기화* |
+
+## 바로 실행 (Quickstart)
+
+### macOS / Linux (Apple Silicon, Intel, Ubuntu)
+
+```bash
+cargo build --release --offline
+./target/release/formframe tool index --json
+echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
+```
+
+### Windows 자체 데모 (동봉 `tools/forma/forma.exe` 사용)
+
+`examples/`의 3가지 데모 배치는 첫 단계에서 `op: "forma"`를 호출한다. Windows에는 `tools/forma/forma.exe`가 동봉되어 있어 별도 에셋 없이 바로 실행되며, macOS·Linux에서는 `forma` CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN`을 지정하면 동일하게 동작한다. 서버가 꺼져 있으면 첫 요청이 호스트에 맞춰 자동 시작한다.
+
+~~~powershell
+cargo build --release --offline
+.\target\release\formframe.exe --help
+.\target\release\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
+.\target\release\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
+.\target\release\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
+.\target\release\formframe.exe batch --auto-start --json --human .\examples\cutscene-vfx-batch.json
+~~~
+
+![Forma 프로시저럴 검 + AgX/HDR 블룸 + 포인트 라이트 + 번개·충격파 링 VFX (auto GPU / CPU 폴백 렌더)](docs/demo-vfx-sword.jpg)
+*`examples/quickstart-forma-shot.json` 실행 결과 (`renderer: "cpu"` 기준 ~1.3초, GPU VRAM 0 bytes, 피크 RAM 60 MB; 기본 `auto`에서는 OpenGL GPU 우선 사용).*
 
 ## Open-Core 라이브러리와 주요 기능
 
@@ -21,7 +55,7 @@ fn main() {
 }
 ```
 
-`CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`, `RenderPassHook`, `GateScoreHook`, `CliHook`을 지원한다. Stage 1–3에는 glTF JPEG/PBR 텍스처, Mixamo/Unity/Unreal 리그 인식, `score` 낙하·본 신장 제어와 변형 스킨 BVH 관통·그립 검사·이상영역 크롭·게이트 출력, `inspect.deep`, `shot` 1인칭 카메라, `clip-edit.reach_ik` 그립·소품 고정 및 게이트 검증이 포함된다. 코어 업그레이드는 `mesh-polish` QEM 단순화, `clip-edit.append_clips`, 관성 전환·가산 레이어, `shot` 리본 트레일·파티클 서브 이미터, GLSL 330을 포함한 `formframe::noise` 라이브러리다.
+`CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`, `RenderPassHook`, `GateScoreHook`, `CliHook`을 지원하며, glTF JPEG/PBR 텍스처, Mixamo/Unity/Unreal 리그 인식, 변형 스킨 BVH 관통·그립 QA, 1인칭 `shot` 카메라, `clip-edit.reach_ik`, QEM `mesh-polish`, 관성 전환·가산 레이어, 리본 트레일·파티클 서브 이미터, `formframe::noise`(GLSL 330)까지 라이브러리로 제공한다.
 
 ## 문서/명령 맵 (41개)
 
@@ -34,12 +68,12 @@ fn main() {
 
 ## Forma 모델링
 
-FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이전트는 전체 스키마를 한 번에 읽는 대신 `formframe tool index --json` → `tool domain <domain> --json` → `tool describe --op <op> [--fields a,b] --json` 및 `tool template <name> --json`으로 필요한 스키마와 골격만 조회할 수 있다(하위 호환 전체 스키마: `tool describe --json`, `x-cli.forma`). 아래 예제는 새 출력 경로에서 실행한다.
+FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이전트는 전체 스키마를 한 번에 읽는 대신 `formframe tool index --json` → `tool domain <domain> --json` → `tool describe --op <op> [--fields a,b.c] [--full] --json` 및 `tool template <name> --json`으로 필요한 요약 스키마와 골격만 조회할 수 있다(하위 호환 전체 스키마: `tool describe --json`, `x-cli.forma`). 아래 예제는 새 출력 경로에서 실행한다.
 
 ~~~powershell
-.\bin\formframe.exe forma --help
-.\bin\formframe.exe forma spec
-'prop = box(1, 1, 1)' | .\bin\formframe.exe forma eval --strict --json --out prop.glb -
+.\target\release\formframe.exe forma --help
+.\target\release\formframe.exe forma spec
+'prop = box(1, 1, 1)' | .\target\release\formframe.exe forma eval --strict --json --out prop.glb -
 ~~~
 
 `eval`, `render`, `draw`는 기존 FormFrame 서버의 작업 큐와 동시 실행 한도를 사용한다. `.forma` 스크립트는 `#include "path.forma"`와 `#include_once "path.forma"` 전처리를 지원하며, `--compact`(또는 JSON `"compact": true`)를 주면 모든 파츠가 정상(`WT=ok NM=0 B=0`)일 때 출력 로그를 1줄 요약으로 줄이고 오류·경고 시에만 전체 진단을 유지한다. 네이티브 명령은 서버를 자동 시작하고 Forma의 표준 출력·오류·종료 코드를 전달한다. 기존 서버에 새 버전을 설치할 때는 작업이 끝난 뒤 서버를 재시작한다. JSON 작업 예시는 아래와 같다.
@@ -64,13 +98,13 @@ FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이�
 
 Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, SVG는 `draw`와 해당 `out_format`을 쓴다. `assemble`은 부모 로컬 공간의 `offset`, XYZ 순서의 `rot_deg`, 축별 `scale`을 적용한다. 의상에는 `mode: "weight_transfer"`와 선택적 `source_mesh`를 지정한다. 가장 가까운 원본 정점에서 가중치를 가져오므로 얇게 겹친 부위는 원본 메시를 지정하는 편이 좋다. 여러 스킨을 가진 캐릭터는 `source_mesh`로 의상의 기준 스킨을 선택한다. 모프 타깃이 있는 파트는 rigid 모드를 사용한다.
 
-`formframe inspect --compact JOB.json` 또는 `{"op":"inspect","model":"hero.glb","compact":true}`로 크기, 본 ID, 메시와 클립 길이를 확인한다. `shot`에는 단일 모델과 추가 `actors`, 수직 화각 `fov_deg`, 프레임별 `camera_keys`, 첫 배우의 `follow_bone`과 `shake`를 쓸 수 있다. 또한 `shot_size`(`extreme_closeup`·`closeup`·`medium`·`full`·`wide`·`low_angle_hero`·`over_shoulder`), 삼분할 `screen_offset`, 일정 거리 `orbit_arc`, 피사체 크기를 고정하는 `dolly_zoom`, 저주파 결정론적 Perlin 노이즈 `handheld_drift` 시네마틱 카메라 리그(원시 `[x,y,z]` 좌표 병용 및 `camera_out` `gltf`/`unity` 익스포트 지원)와 무렌더 초고속 구도 검증 `framing-qa`(`out_of_frame_spans`·`mesh_penetration_spans`·180° 시선축 역전 검출 및 `suggested_patches`)를 지원한다. `frame`은 PNG 한 장을, `start_frame`과 `end_frame`은 양 끝을 포함하는 영상을 출력한다. 첫 패스는 `output`, 나머지는 같은 이름에 패스 접미사를 붙인다. `format: "png_seq"`에서는 `output`이 디렉터리이며 각 파일명은 `<pass>_<frame:04>.png`다. 깊이는 가까울수록 밝고 법선은 카메라 공간 RGB다. MP4는 기본 H.264이며 GPU 모드에서는 `h264_nvenc`, `h264_mf`, `h264_videotoolbox`, `libx264`, `mpeg4` 순으로(CPU 모드는 `libx264`, `h264_mf`, `h264_videotoolbox`, `mpeg4` 순) 자동 선택한다. 응답의 `encoder`와 `renderer`/`gpu_device`로 실제 백엔드를 확인한다. 첫 패스에 `audio`와 `audio_offset_s`를 적용할 수 있다. 비교 영상은 기존 MPEG-4가 기본이며 `codec: "h264"`로 바꿀 수 있다.
+`formframe inspect --compact JOB.json` 또는 `{"op":"inspect","model":"hero.glb","compact":true}`로 크기, 본 ID, 메시와 클립 길이를 확인한다. `shot`에는 단일 모델과 추가 `actors`, 수직 화각 `fov_deg`, 프레임별 `camera_keys`, 첫 배우의 `follow_bone`과 `shake`를 쓸 수 있다. 또한 `shot_size`(`extreme_closeup`·`closeup`·`medium`·`full`·`wide`·`low_angle_hero`·`over_shoulder`), 삼분할 `screen_offset`, 일정 거리 `orbit_arc`, 피사체 크기를 고정하는 `dolly_zoom`, 저주파 결정론적 Perlin 노이즈 `handheld_drift` 시네마틱 카메라 리그(원시 `[x,y,z]` 좌표 병용 및 `camera_out` `gltf`/`unity` 익스포트 지원)와 무렌더 초고속 구도 검증 `framing-qa`(`out_of_frame_spans`·`mesh_penetration_spans`·180° 시선축 역전 검출 및 `suggested_patches`)를 지원한다. `frame`은 PNG 한 장을, `start_frame`과 `end_frame`은 양 끝을 포함하는 영상을 출력한다. 첫 패스는 `output`, 나머지는 같은 이름에 패스 접미사를 붙인다. `format: "png_seq"`에서는 `output`이 디렉터리이며 각 파일명은 `<pass>_<frame:04>.png`다. 깊이는 가까울수록 밝고 법선은 카메라 공간 RGB다. MP4는 기본 H.264이며 GPU/CPU 모두 공용 우선순위 체인(`h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4`, `FORMFRAME_FFMPEG` 지정 시 해당 바이너리 우선)에서 동작하는 첫 인코더를 자동 선택한다. 응답의 `encoder`와 `renderer`/`gpu_device`로 실제 백엔드를 확인한다. 첫 패스에 `audio`와 `audio_offset_s`를 적용할 수 있다. 비교 영상은 기존 MPEG-4가 기본이며 `codec: "h264"`로 바꿀 수 있다.
 
 ### CPU / GPU 렌더 품질 (`--renderer cpu|gpu|auto`)
 
 `shot`, `start`, `compare`, `sheet`에서 `quality`를 선택할 수 있다. 기본값과 `fast`는 기존 조명 경로와 원래 해상도를 사용한다. `balanced`는 선형 HDR PBR, ACES, 카메라 주변에 맞춘 512² 방향광 그림자와 Poisson PCF를 사용한다. `high`는 1024² 그림자, 접촉 그림자, 깊이·법선 기반 SSAO, 2×2 슈퍼샘플링과 블룸을 적용한다. `contact_shadows`로 화면 공간 접촉 그림자를 켜거나 끈다. `ssaa: 2`에서는 가로·세로를 각각 두 배로 키운 작업 화면이 8,388,608픽셀을 넘으면 요청을 거부한다.
 
-`shot` 기본값 `auto`는 GPU를 먼저 탐지하고 사용할 수 없으면 CPU로 폴백한다. 다른 동시 샷이 GPU를 쓰는 중이면 시퀀스와 영상은 차례를 기다리고, 한 장짜리 스틸만 CPU로 폴백한다(`"GPU busy with another shot"`). 실제 백엔드는 `renderer`, 폴백 이유는 `renderer_fallback`, GPU 장치는 `gpu_device`로 확인한다. `--renderer auto|gpu|cpu`, `FORMFRAME_RENDERER` 또는 `shot.renderer`로 선택하며 명시적 `cpu`는 VRAM 0B와 비트 결정론 경로를 제공한다. `gpu`는 사용 불가 시 오류이며 `custom_shader`는 `auto`에서도 GPU가 필요하다. `shell` 폴백은 이유 문자열 없이 실제 `renderer`만 보고한다. [GPU 가이드](docs/ai/gpu.md)를 참조한다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
+`shot` 기본값 `auto`는 GPU를 먼저 탐지하고 사용할 수 없으면 CPU로 폴백한다. 다른 동시 샷이 GPU를 쓰는 중이면 시퀀스·영상 및 `720p+`·`atmosphere`·`terrain`·`instances`·`vfx_particles` 스틸은 `FORMFRAME_GPU_WAIT_S`(기본 60초)까지 GPU를 기다린 뒤 CPU로 폴백하고(`"GPU busy for {N} s"`), 소형 일반 스틸만 즉시 CPU로 폴백한다(`"GPU busy with another shot"`). `custom_shader`와 동적 `shell` 씬은 제한 없이 대기한다. 실제 백엔드는 `renderer`, 폴백 이유는 `renderer_fallback`, GPU 장치는 `gpu_device`로 확인한다. `--renderer auto|gpu|cpu`, `FORMFRAME_RENDERER` 또는 `shot.renderer`로 선택하며 명시적 `cpu`는 VRAM 0B와 비트 결정론 경로를 제공한다. `gpu`는 사용 불가 시 오류이며 `custom_shader`는 `auto`에서도 GPU가 필요하다. `shell` 폴백은 이유 문자열 없이 실제 `renderer`만 보고한다. [GPU 가이드](docs/ai/gpu.md)를 참조한다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
 
 `appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max` 기본값은 512이며 한 변당 최대 8192이다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
 
@@ -97,20 +131,7 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 
 동봉한 [Forma v0.4.4 소스](https://github.com/wrong-nebula/forma/tree/2634f25098eb0bb8e44aa1da95f8e48b66496e2b)의 `forma-cli` 패키지를 Windows에서 `cargo build --locked --release -p forma-cli`로 빌드했다. 실행 파일과 [GPL-3.0-or-later 라이선스](tools/forma/LICENSE)는 `tools/forma`에 있다.
 
-## 바로 실행
-
-PowerShell에서 별도 에셋 없이 바로 실행되는 자체 데모 배치로 프로시저럴 3D 모델링(Forma) → AgX/HDR + VFX 컷 렌더, 그리고 2샷 VFX 컷신 편집(`edit`)을 바로 확인할 수 있다. 서버가 꺼져 있으면 첫 요청이 호스트 CPU에 맞춘 설정으로 자동 시작한다.
-
-~~~powershell
-.\bin\formframe.exe --help
-.\bin\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
-.\bin\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
-.\bin\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
-.\bin\formframe.exe batch --auto-start --json --human .\examples\cutscene-vfx-batch.json
-~~~
-
-![Forma 프로시저럴 검 + AgX/HDR 블룸 + 포인트 라이트 + 번개·충격파 링 VFX (CPU 100%, GPU 0%)](docs/demo-vfx-sword.jpg)
-*`examples/quickstart-forma-shot.json` 실행 결과 (`renderer: "cpu"` 기준 ~1.3초, GPU VRAM 0 bytes, 피크 RAM 60 MB).*
+## 멀티뷰 모션 파이프라인 개요
 
 멀티뷰 모션 파이프라인에 처음 보는 캐릭터를 넣을 때는 원본 2D 관절과 카메라 JSON, 대상 모델, 원본 영상 경로, 게임이 정한 예고·히트·회복 초만 지정한다. 원본별 폴더와 버전을 사용한다. 모델의 본 목록이나 적중 원본 프레임을 미리 작성할 필요가 없다. 영상 없는 작업은 영상·장노출 단계를 생략할 수 있다.
 
@@ -140,7 +161,7 @@ auto는 이름과 좌우 표기, 대칭 팔다리의 공통 조상, 관절 위�
 AI용 전체 JSON 스키마와 내장 레시피는 다음 명령으로 확인한다.
 
 ~~~powershell
-.\bin\formframe.exe tool describe --json
+.\target\release\formframe.exe tool describe --json
 ~~~
 
 배치의 파일 경로는 매니페스트를 기준으로 해석한다. 같은 입력과 버전은 캐시를 재사용한다. 입력 또는 실행 파일이 바뀌면 새 version을 준다. 자체 데모 결과는 `results/quickstart/`와 `results/cutscene_demo/`에 저장된다. 독립 명령의 출력은 새 파일 경로를 지정한다. 결과 폴더는 하드 링크를 지원하는 NTFS를 사용한다. 스레드와 동시 렌더 한도는 `formframe serve --threads 4 --renders 2` 또는 `--threads auto --renders auto`로 지정한다. 두 옵션은 `1..=256` 또는 `auto`를 받으며 각각 `FORMFRAME_THREADS`와 `FORMFRAME_RENDERS`보다 우선한다. 기본 스레드 수는 논리 CPU 수의 ¾(내림, 2~32), 기본 동시 렌더 수는 선택한 스레드 수다. `--mem-mb N`(`FORMFRAME_MEM_MB`, 256~65536)으로 대규모 병렬 작업의 메모리 예산을 확장할 수 있다. 기본적으로 Windows가 코어를 선택한다. `--pin` 또는 `FORMFRAME_PIN=1`로 물리 코어 우선 배치를 켠다(`>64`스레드 제외). `--no-pin`과 `FORMFRAME_NO_PIN=1`도 계속 지원한다.
@@ -160,7 +181,7 @@ AI용 전체 JSON 스키마와 내장 레시피는 다음 명령으로 확인한
 tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<명령>은 개별 결과, x-cli는 전송과 캐시 규약이다. 한 번 실행하는 작업자는 submit --json - 에 UTF-8 JSON을 보내고 stdout의 result와 metrics를 읽는다. 클립의 품질 fail은 분석이 성공했다는 뜻이므로 프로세스 종료 코드와 별도로 result.status를 확인한다. 작업 자체가 실패하면 종료 코드는 1이며 error와 hint를 확인한다. --human은 짧은 한국어 요약을 stderr로 보낸다.
 
 ~~~powershell
-'{"op":"inspect","model":"./assets/character.glb"}' | .\bin\formframe.exe submit --json -
+'{"op":"inspect","model":"./assets/character.glb"}' | .\target\release\formframe.exe submit --json -
 ~~~
 
 상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. 데몬을 `formframe serve --pipe NAME`으로 띄우고 Windows에서는 로컬 파이프 `\\.\pipe\formframe-v1-NAME`, macOS·Linux에서는 Unix 도메인 소켓 `<tmp>/ff-NAME.sock`에 요청당 한 번 연결한다. 이름 없이 띄운 데몬의 주소는 빌드마다 다르므로 `serve`가 stderr에 쓰는 `ready <주소>` 줄에서 읽는다. UTF-8 JSON 앞에 4바이트 little-endian uint32 길이를 붙인다. 응답도 같은 형식이며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
@@ -188,10 +209,11 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 
 - 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
 - 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 순서대로 CPU 인코더로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
-- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 ffmpeg/ffprobe로 실행한다. macOS·Linux에서 `op: "forma"`를 쓰려면 Forma CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다. Python은 테스트 입력을 만드는 용도다.
+- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 `ffmpeg`/`ffprobe`(**5.1+**)로 실행한다. macOS·Linux에서 `op: "forma"`를 쓰려면 Forma CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다. Python은 `tests/pipeline.rs` 테스트 입력을 만드는 용도다.
 
 ~~~powershell
 cargo fmt --all -- --check
+cargo clippy --all-targets --offline
 cargo test --offline --release
 cargo build --release --offline
 ~~~

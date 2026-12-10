@@ -88,7 +88,12 @@ mod tests {
     fn every_embedded_look_preset_fills_only_missing_fields() {
         for (name, preset) in look_presets().obj().unwrap() {
             let groups = preset.obj().unwrap();
-            assert!(groups.keys().all(|g| g == "defaults" || g == "shot_defaults"), "{name}");
+            assert!(
+                groups
+                    .keys()
+                    .all(|g| g == "defaults" || g == "shot_defaults"),
+                "{name}"
+            );
             let defaults = groups["defaults"].obj().unwrap();
             let shot_only = preset["shot_defaults"].obj().map_or(0, |o| o.len());
             for op in ["shot", "sheet"] {

@@ -7,6 +7,22 @@ on:
     branches: [main]
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting and Clippy lints
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --offline
+
   windows-build-and-test:
     runs-on: windows-latest
     steps:
@@ -15,8 +31,6 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
 
       - name: Install FFmpeg
         shell: pwsh
@@ -36,10 +50,6 @@ jobs:
           ffmpeg -version | Select-Object -First 1
           ffprobe -version | Select-Object -First 1
           python --version
-
-      - name: Check formatting
-        shell: pwsh
-        run: cargo fmt --all -- --check
 
       - name: Build release binary
         shell: pwsh
@@ -64,8 +74,6 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
 
       - name: Install FFmpeg
         run: |
@@ -76,14 +84,28 @@ jobs:
           ffprobe -version | head -n 1
           python3 --version
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
       - name: Build release binary (Apple Silicon)
         run: cargo build --release --offline
 
-      - name: Run all unit tests (including CoreText Korean glyphs & SHA-256)
-        run: cargo test --offline --release --bin formframe
+      - name: Run all library unit tests (including CoreText Korean glyphs & SHA-256)
+        run: cargo test --offline --release --lib -- --test-threads=4
+
+      - name: Run cross-platform Rust integration tests
+        run: |
+          cargo test --offline --release \
+            --test daemon_identity \
+            --test modular_discovery \
+            --test open_core_extensions \
+            --test mesh_simplify_qem \
+            --test inertialize_additive \
+            --test ribbon_trails_sub_emitters \
+            --test production_assets_and_gate \
+            --test atmosphere_clouds \
+            --test cinematic_lens \
+            --test gpu_renderer \
+            --test terrain_instancing \
+            --test shell_texturing \
+            -- --test-threads=4
 
       - name: Run cross-platform integration suites (render, HDR, physics, VFX, edit, mocap, daemon)
         run: |
@@ -107,11 +129,47 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
 
-      - name: Build release binary & run all unit tests
+      - name: Install FFmpeg
         run: |
-          cargo fmt --all -- --check
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          python3 --version
+
+      - name: Build release binary & run all library unit tests
+        run: |
           cargo build --release --offline
-          cargo test --offline --release --bin formframe
+          cargo test --offline --release --lib -- --test-threads=4
+
+      - name: Run cross-platform Rust integration tests
+        run: |
+          cargo test --offline --release \
+            --test daemon_identity \
+            --test modular_discovery \
+            --test open_core_extensions \
+            --test mesh_simplify_qem \
+            --test inertialize_additive \
+            --test ribbon_trails_sub_emitters \
+            --test production_assets_and_gate \
+            --test atmosphere_clouds \
+            --test cinematic_lens \
+            --test gpu_renderer \
+            --test terrain_instancing \
+            --test shell_texturing \
+            -- --test-threads=4
+
+      - name: Run cross-platform pipeline suites (including FFmpeg edit)
+        run: |
+          cargo test --offline --release --test pipeline material_winding_and_production_assets -- --nocapture
+          cargo test --offline --release --test pipeline wave2_clip_edit_constraints -- --nocapture
+          cargo test --offline --release --test pipeline wave3_pbr_shadows_post -- --nocapture
+          cargo test --offline --release --test pipeline wave6_trails_accuracy -- --nocapture
+          cargo test --offline --release --test pipeline wave8_cues_camera_beats -- --nocapture
+          cargo test --offline --release --test pipeline wave10_calibrate_and_quad_silhouette -- --nocapture
+          cargo test --offline --release --test pipeline wave11_part_silhouette_and_ik -- --nocapture
+          cargo test --offline --release --test pipeline wave12_skeleton_free_silhouette -- --nocapture
+          cargo test --offline --release --test pipeline wave13_shot_pipeline -- --nocapture
+          cargo test --offline --release --test pipeline wave16_vfx_and_cutscene_edit -- --nocapture
+          cargo test --offline --release --test pipeline local_lights_and_hdr_film -- --nocapture

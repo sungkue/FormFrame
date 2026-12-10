@@ -205,3 +205,327 @@ pub fn append_box_bone(
         tris.push([base + a, base + b, base + c]);
     }
 }
+
+pub struct PbrMat<'a> {
+    pub name: &'a str,
+    pub color: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+}
+
+impl<'a> PbrMat<'a> {
+    pub const fn new(name: &'a str, color: [f32; 3], metallic: f32, roughness: f32) -> Self {
+        Self {
+            name,
+            color,
+            metallic,
+            roughness,
+        }
+    }
+}
+
+struct Part {
+    mat_idx: usize,
+    pos: Vec<f32>,
+    nrm: Vec<f32>,
+    idx: Vec<u16>,
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+pub struct SceneGlbBuilder {
+    mats: Vec<(String, [f32; 3], f32, f32)>,
+    parts: Vec<Part>,
+}
+
+impl SceneGlbBuilder {
+    pub fn new() -> Self {
+        Self {
+            mats: Vec::new(),
+            parts: Vec::new(),
+        }
+    }
+
+    fn ensure_mat(&mut self, mat: &PbrMat<'_>) -> usize {
+        if let Some(i) = self.mats.iter().position(|m| m.0 == mat.name) {
+            return i;
+        }
+        self.mats
+            .push((mat.name.to_string(), mat.color, mat.metallic, mat.roughness));
+        self.mats.len() - 1
+    }
+
+    fn push_part(&mut self, mat: &PbrMat<'_>, pos: Vec<f32>, nrm: Vec<f32>, idx: Vec<u16>) {
+        let mat_idx = self.ensure_mat(mat);
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in pos.chunks_exact(3) {
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+        self.parts.push(Part {
+            mat_idx,
+            pos,
+            nrm,
+            idx,
+            min,
+            max,
+        });
+    }
+
+    /// Adds an axis-aligned closed box centered at `center` with full dimensions `size` (Y-up).
+    pub fn add_box(&mut self, center: [f32; 3], size: [f32; 3], mat: &PbrMat<'_>) {
+        let [cx, cy, cz] = center;
+        let [hx, hy, hz] = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            (
+                [0., 0., -1.],
+                [
+                    [cx - hx, cy - hy, cz - hz],
+                    [cx - hx, cy + hy, cz - hz],
+                    [cx + hx, cy + hy, cz - hz],
+                    [cx + hx, cy - hy, cz - hz],
+                ],
+            ),
+            (
+                [0., 0., 1.],
+                [
+                    [cx - hx, cy - hy, cz + hz],
+                    [cx + hx, cy - hy, cz + hz],
+                    [cx + hx, cy + hy, cz + hz],
+                    [cx - hx, cy + hy, cz + hz],
+                ],
+            ),
+            (
+                [0., -1., 0.],
+                [
+                    [cx - hx, cy - hy, cz - hz],
+                    [cx + hx, cy - hy, cz - hz],
+                    [cx + hx, cy - hy, cz + hz],
+                    [cx - hx, cy - hy, cz + hz],
+                ],
+            ),
+            (
+                [0., 1., 0.],
+                [
+                    [cx - hx, cy + hy, cz - hz],
+                    [cx - hx, cy + hy, cz + hz],
+                    [cx + hx, cy + hy, cz + hz],
+                    [cx + hx, cy + hy, cz - hz],
+                ],
+            ),
+            (
+                [1., 0., 0.],
+                [
+                    [cx + hx, cy - hy, cz - hz],
+                    [cx + hx, cy + hy, cz - hz],
+                    [cx + hx, cy + hy, cz + hz],
+                    [cx + hx, cy - hy, cz + hz],
+                ],
+            ),
+            (
+                [-1., 0., 0.],
+                [
+                    [cx - hx, cy - hy, cz - hz],
+                    [cx - hx, cy - hy, cz + hz],
+                    [cx - hx, cy + hy, cz + hz],
+                    [cx - hx, cy + hy, cz - hz],
+                ],
+            ),
+        ];
+        let mut pos = Vec::with_capacity(24 * 3);
+        let mut nrm = Vec::with_capacity(24 * 3);
+        let mut idx = Vec::with_capacity(36);
+        for (fi, (n, quad)) in faces.into_iter().enumerate() {
+            let base = (fi * 4) as u16;
+            for v in quad {
+                pos.extend_from_slice(&v);
+                nrm.extend_from_slice(&n);
+            }
+            idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        self.push_part(mat, pos, nrm, idx);
+    }
+
+    /// Adds a watertight UV sphere/ellipsoid centered at `center` with `radii` (Y-up).
+    pub fn add_ellipsoid(
+        &mut self,
+        center: [f32; 3],
+        radii: [f32; 3],
+        stacks: usize,
+        slices: usize,
+        mat: &PbrMat<'_>,
+    ) {
+        let stacks = stacks.max(4);
+        let slices = slices.max(6);
+        let [cx, cy, cz] = center;
+        let [rx, ry, rz] = radii;
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        let mut idx = Vec::new();
+
+        let push_v = |pos: &mut Vec<f32>, nrm: &mut Vec<f32>, nx: f32, ny: f32, nz: f32| {
+            pos.extend_from_slice(&[cx + rx * nx, cy + ry * ny, cz + rz * nz]);
+            let inv_x = nx / rx.max(1e-6);
+            let inv_y = ny / ry.max(1e-6);
+            let inv_z = nz / rz.max(1e-6);
+            let len = (inv_x * inv_x + inv_y * inv_y + inv_z * inv_z)
+                .sqrt()
+                .max(1e-6);
+            nrm.extend_from_slice(&[inv_x / len, inv_y / len, inv_z / len]);
+        };
+
+        // Vertex 0: bottom pole (-Y)
+        push_v(&mut pos, &mut nrm, 0.0, -1.0, 0.0);
+        for i in 1..stacks {
+            let phi = std::f32::consts::PI * (1.0 - i as f32 / stacks as f32);
+            let sp = phi.sin();
+            let cp = phi.cos();
+            for j in 0..slices {
+                let theta = std::f32::consts::TAU * (j as f32 / slices as f32);
+                push_v(&mut pos, &mut nrm, sp * theta.cos(), cp, sp * theta.sin());
+            }
+        }
+        let top_pole = (1 + (stacks - 1) * slices) as u16;
+        push_v(&mut pos, &mut nrm, 0.0, 1.0, 0.0);
+
+        // Bottom cap
+        for j in 0..slices {
+            let jn = (j + 1) % slices;
+            idx.extend_from_slice(&[0, 1 + j as u16, 1 + jn as u16]);
+        }
+        // Middle bands
+        for i in 0..(stacks - 2) {
+            let r0 = 1 + i * slices;
+            let r1 = 1 + (i + 1) * slices;
+            for j in 0..slices {
+                let jn = (j + 1) % slices;
+                let p00 = (r0 + j) as u16;
+                let p01 = (r0 + jn) as u16;
+                let p10 = (r1 + j) as u16;
+                let p11 = (r1 + jn) as u16;
+                idx.extend_from_slice(&[p00, p10, p01, p10, p11, p01]);
+            }
+        }
+        // Top cap
+        let top_ring = 1 + (stacks - 2) * slices;
+        for j in 0..slices {
+            let jn = (j + 1) % slices;
+            idx.extend_from_slice(&[top_pole, (top_ring + jn) as u16, (top_ring + j) as u16]);
+        }
+        self.push_part(mat, pos, nrm, idx);
+    }
+
+    pub fn add_sphere(
+        &mut self,
+        center: [f32; 3],
+        radius: f32,
+        stacks: usize,
+        slices: usize,
+        mat: &PbrMat<'_>,
+    ) {
+        self.add_ellipsoid(center, [radius, radius, radius], stacks, slices, mat);
+    }
+
+    /// Adds a closed cylinder upright along +Y centered at `center` with `radius` and `height`.
+    pub fn add_cylinder(
+        &mut self,
+        center: [f32; 3],
+        radius: f32,
+        height: f32,
+        slices: usize,
+        mat: &PbrMat<'_>,
+    ) {
+        let slices = slices.max(6);
+        let [cx, cy, cz] = center;
+        let hy = height * 0.5;
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        let mut idx = Vec::new();
+
+        // Bottom cap center (0) and ring (1..=slices)
+        pos.extend_from_slice(&[cx, cy - hy, cz]);
+        nrm.extend_from_slice(&[0.0, -1.0, 0.0]);
+        for j in 0..slices {
+            let th = std::f32::consts::TAU * (j as f32 / slices as f32);
+            pos.extend_from_slice(&[cx + radius * th.cos(), cy - hy, cz + radius * th.sin()]);
+            nrm.extend_from_slice(&[0.0, -1.0, 0.0]);
+        }
+        // Side bottom ring (1 + slices .. 1 + 2*slices) & side top ring (1 + 2*slices .. 1 + 3*slices)
+        let sb = 1 + slices;
+        let st = 1 + 2 * slices;
+        for y_off in [-hy, hy] {
+            for j in 0..slices {
+                let th = std::f32::consts::TAU * (j as f32 / slices as f32);
+                let (ct, st_f) = (th.cos(), th.sin());
+                pos.extend_from_slice(&[cx + radius * ct, cy + y_off, cz + radius * st_f]);
+                nrm.extend_from_slice(&[ct, 0.0, st_f]);
+            }
+        }
+        // Top cap center & ring
+        let tc = 1 + 3 * slices;
+        let tr = tc + 1;
+        pos.extend_from_slice(&[cx, cy + hy, cz]);
+        nrm.extend_from_slice(&[0.0, 1.0, 0.0]);
+        for j in 0..slices {
+            let th = std::f32::consts::TAU * (j as f32 / slices as f32);
+            pos.extend_from_slice(&[cx + radius * th.cos(), cy + hy, cz + radius * th.sin()]);
+            nrm.extend_from_slice(&[0.0, 1.0, 0.0]);
+        }
+
+        for j in 0..slices {
+            let jn = (j + 1) % slices;
+            idx.extend_from_slice(&[0, (1 + j) as u16, (1 + jn) as u16]);
+            idx.extend_from_slice(&[
+                (sb + j) as u16,
+                (st + j) as u16,
+                (sb + jn) as u16,
+                (st + j) as u16,
+                (st + jn) as u16,
+                (sb + jn) as u16,
+            ]);
+            idx.extend_from_slice(&[tc as u16, (tr + jn) as u16, (tr + j) as u16]);
+        }
+        self.push_part(mat, pos, nrm, idx);
+    }
+
+    pub fn build(&self) -> Vec<u8> {
+        let mut g = Gltf {
+            bin: Vec::new(),
+            bvs: Vec::new(),
+            accs: Vec::new(),
+        };
+        let mut prims = Vec::with_capacity(self.parts.len());
+        for p in &self.parts {
+            let vcount = p.pos.len() / 3;
+            let pa = g.f32s(&p.pos, "VEC3", vcount, Some((p.min, p.max)));
+            let na = g.f32s(&p.nrm, "VEC3", vcount, None);
+            let ia = g.u16s(&p.idx, "SCALAR", p.idx.len());
+            prims.push(format!(
+                r#"{{"attributes":{{"POSITION":{pa},"NORMAL":{na}}},"indices":{ia},"material":{}}}"#,
+                p.mat_idx
+            ));
+        }
+        let mats_json: Vec<String> = self
+            .mats
+            .iter()
+            .map(|(name, c, m, r)| {
+                format!(
+                    r#"{{"name":"{name}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},1.0],"metallicFactor":{m},"roughnessFactor":{r}}}}}"#,
+                    c[0], c[1], c[2]
+                )
+            })
+            .collect();
+        let doc = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{}]}}],"materials":[{}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+            prims.join(","),
+            mats_json.join(","),
+            g.bin.len(),
+            g.bvs.join(","),
+            g.accs.join(",")
+        );
+        build_glb(&doc, &g.bin)
+    }
+}

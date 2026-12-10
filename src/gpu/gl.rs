@@ -265,7 +265,11 @@ pub struct Gl {
 }
 
 impl Gl {
-    pub fn load(mut get_proc: impl FnMut(&str) -> *const c_void) -> Result<Self, String> {
+    /// # Safety
+    /// `get_proc` must return valid, non-aliasing OpenGL function pointers matching each symbol's ABI.
+    pub(crate) unsafe fn load(
+        mut get_proc: impl FnMut(&str) -> *const c_void,
+    ) -> Result<Self, String> {
         unsafe fn sym<T: Copy>(
             get_proc: &mut impl FnMut(&str) -> *const c_void,
             name: &str,
@@ -518,13 +522,7 @@ impl Gl {
     pub fn bind_vao(&self, id: GLuint) {
         unsafe { (self.bind_vertex_array)(id) };
     }
-    pub fn vertex_attrib_f32(
-        &self,
-        idx: GLuint,
-        size: GLint,
-        stride: GLsizei,
-        offset: usize,
-    ) {
+    pub fn vertex_attrib_f32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
         unsafe {
             (self.enable_vertex_attrib_array)(idx);
             (self.vertex_attrib_pointer)(
@@ -537,13 +535,7 @@ impl Gl {
             );
         }
     }
-    pub fn vertex_attrib_i32(
-        &self,
-        idx: GLuint,
-        size: GLint,
-        stride: GLsizei,
-        offset: usize,
-    ) {
+    pub fn vertex_attrib_i32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
         unsafe {
             (self.enable_vertex_attrib_array)(idx);
             (self.vertex_attrib_i_pointer)(idx, size, GL_INT, stride, offset as *const c_void);
@@ -826,7 +818,9 @@ impl Gl {
     pub fn bind_texture(&self, target: GLenum, id: GLuint) {
         unsafe { (self.bind_texture)(target, id) };
     }
-    pub fn tex_image_2d(
+    /// # Safety
+    /// If `data` is non-null, it must point to readable pixel memory matching `w`, `h`, `format`, `ty`, and active pixel-unpack state.
+    pub unsafe fn tex_image_2d(
         &self,
         target: GLenum,
         level: i32,
@@ -851,7 +845,9 @@ impl Gl {
             )
         };
     }
-    pub fn tex_sub_image_2d(
+    /// # Safety
+    /// If `data` is non-null, it must point to readable pixel memory matching `w`, `h`, `format`, `ty`, and active pixel-unpack state.
+    pub unsafe fn tex_sub_image_2d(
         &self,
         target: GLenum,
         level: i32,
@@ -877,7 +873,9 @@ impl Gl {
             )
         };
     }
-    pub fn tex_image_3d(
+    /// # Safety
+    /// If `data` is non-null, it must point to readable pixel memory matching `w`, `h`, `d`, `format`, `ty`, and active pixel-unpack state.
+    pub unsafe fn tex_image_3d(
         &self,
         target: GLenum,
         level: i32,

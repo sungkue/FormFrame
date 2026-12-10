@@ -1,6 +1,6 @@
 # FormFrame Domain Guide: `motion` (13 ops)
 
-> **CLI 드릴다운**: `formframe tool domain motion --json` | `formframe tool describe --op <op> [--fields a,b] --json` | `formframe tool template multiview_mocap --json`
+> **CLI 드릴다운**: `formframe tool domain motion --json` | `formframe tool describe --op <op> [--fields a,b.c] [--full] --json` | `formframe tool template multiview_mocap --json`
 > **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [전투 무게·타이밍](craft/motion/combat-weight-timing.md) · [보행·급제동](craft/motion/locomotion-biped-quad.md) · [대기·호흡](craft/motion/alive-secondary-physics.md) · [모캡 정리](craft/motion/mocap-retarget-cleanup.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
 > 2차 물리·접촉: [머리카락·천 흔들림](craft/physics/cloth-hair-oscillation.md) · [손-소품 접촉](craft/physics/contact-and-collision.md)
 

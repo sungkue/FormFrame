@@ -117,10 +117,10 @@ The default `auto` probes OpenGL 3.3+ and routes unavailable or unsupported GPU 
 
 | Capability | Windows x64 | macOS (Apple Silicon / Intel) | Linux (x64 / ARM64) | Notes |
 |---|---|---|---|---|
-| **Core 41 Ops (`shot`, `rig`, `edit`, `bake-maps`, `retopo` `skin_aware`, `silhouette-fit`, `framing-qa`, `motion-sheet`, `undo`, `retarget`, `batch`, etc.)** | Full + Optional OpenGL 4.3/3.3+ GPU (`WGL`) | Full on CPU, no GPU backend (CI: unit tests + 11 `pipeline` suites) | Full + Optional OpenGL (`EGL`) (CI: unit tests only) | Pure Rust CPU deterministic across platforms |
+| **Core 41 Ops (`shot`, `rig`, `edit`, `bake-maps`, `retopo` `skin_aware`, `silhouette-fit`, `framing-qa`, `motion-sheet`, `undo`, `retarget`, `batch`, etc.)** | Full + Optional OpenGL 4.3/3.3+ GPU (`WGL`) | Full on CPU, no GPU backend (CI: `--lib` unit tests + cross-platform integration tests + 11 `pipeline` suites) | Full + Optional OpenGL (`EGL`) (CI: `--lib` unit tests + cross-platform integration tests + 11 `pipeline` suites) | Pure Rust CPU deterministic across platforms |
 | **Procedural Modeling (`op: "forma"` & `retopo` `mode: "voxel"`)** | Full (`tools/forma/forma.exe` bundled) | External (`FORMFRAME_FORMA_BIN` or `forma` on `PATH`) | External (`FORMFRAME_FORMA_BIN` or `forma` on `PATH`) | Built cleanly from upstream Forma v0.4.4 (`GPL-3.0-or-later`); omitted in commercial distributions |
 | **Daemon IPC Transport** | Named Pipe (`\\.\pipe\formframe-v1.<16hex>`, `--pipe NAME` → `formframe-v1-NAME`) | Unix Domain Socket (`<tmp>/ff.<16hex>.sock`, `--pipe NAME` → `ff-NAME.sock`, `<104B` `sun_path`) | Unix Domain Socket (same naming) | Identical 4-byte LE length-prefixed UTF-8 JSON framing |
-| **H.264 Encoding Priority** | One chain on every OS, first listed encoder that works: `h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4` (`src/gpu/resident_cache.rs`) | same | same | Requires `ffmpeg`/`ffprobe` on `PATH`; hardware encoders are probed before use |
+| **H.264 Encoding Priority** | One chain on every OS, first listed encoder that works: `h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4` (`src/gpu/resident_cache.rs`) | same | same | Requires `ffmpeg`/`ffprobe` (5.1+) on `PATH`; `edit` selects `-/filter_complex` (7.0+) or `-filter_complex_script` (5.x–6.x) automatically |
 | **Subtitles (`shot.chapters`)** | Win32 `Gdi32` (`GetGlyphOutlineW`) | macOS `CoreText` + `CoreGraphics` (full CJK/Korean anti-aliased) | Minimal ASCII bitmap fallback | Zero external font crates |
 | **CPU Cap (`--cpu-pct`) & Memory Trim** | Windows Job Object hard cap (default 80%) + `K32EmptyWorkingSet` | Soft thread count + idle cache TTL eviction | Soft thread count + idle cache TTL eviction | `FORMFRAME_CACHE_TTL_S` runs on all platforms |
 | **Replay Spool Compression** | Win32 `cabinet.dll` MSZIP/LZMS | Raw unlinked temp file | Raw unlinked temp file | Transparent to callers |
@@ -155,7 +155,7 @@ The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the
 - External programs: `ffmpeg` / `ffprobe` are spawned from 14 call sites in 10 files, each with its own argument list and error text. Forma (`tools/forma/forma.exe`, GPL subprocess) is spawned only from `src/forma.rs`, optional Instant Meshes only from `src/retopo.rs`. Python 3 is needed only by `tests/pipeline.rs`.
 - `build.rs` exists to repack `job.schema.json` into a "historical byte layout". No test checks that layout (`tests/verify.py:1736` compares parsed JSON) and the layout already differs whenever extension ops are registered (`discovery::full_schema_json`). The schema is then embedded and parsed separately in `src/discovery.rs:124` and `src/validate.rs:300`.
 - Duplicated helpers: CRC-32 (`src/image.rs:112`, `src/img_decode.rs:112`); four BVH implementations (`src/mesh_bvh.rs:119`, `src/bake.rs:117`, `src/mesh_health.rs:108` and `:264`); about 20 private hash / noise / fbm functions in nine files outside `src/noise/`.
-- Committed build products: `bin/formframe.exe` has 15 versions in history (115 MiB uncompressed); each rebuild adds 12–15 MiB to every clone.
+- Committed build products: `bin/formframe.exe` previously had 17 versions in history (~138 MiB uncompressed). **Now:** `bin/formframe.exe` is untracked and gitignored (`/bin/`); pre-built binaries are produced by `.github/workflows/release.yml`.
 - Environment variables read by the code but documented nowhere: `FORMFRAME_GPU_SAMPLE`, `FORMFRAME_TEST_NAMESPACE`. `FORMFRAME_FSYNC` and `FORMFRAME_SYNC_WARN_S` appear only in `README.ko.md`.
 
 ### 4.3 Tests that constrain change
@@ -310,7 +310,7 @@ pub trait RenderBackend {
 1. `media` module: one owner for ffmpeg / ffprobe lookup, safety flags, encoder choice and child tracking.
 2. Remove `build.rs`: embed `job.schema.json` as written and parse it once in `discovery::schema()`.
 3. Workflow templates and look presets as embedded JSON files: done (`src/templates/workflows.json`, `src/film/look_presets.json`; same output bytes as the code they replaced). Still open: `FORMFRAME_PRESETS_DIR` for user preset packs (carried over). The preset names are still hand-listed in the `job.schema.json` enum, `discovery.rs`, `AGENTS.md` and the READMEs.
-4. Publish per-platform binaries, including Forma for macOS and Linux (carried over), as CI release assets and stop committing `bin/formframe.exe`.
+4. Publish per-platform binaries (done for FormFrame via `.github/workflows/release.yml`; Forma for macOS and Linux carried over) as CI release assets and stop committing `bin/formframe.exe` (done: untracked and gitignored).
 5. Generate the op tables in `AGENTS.md`, the READMEs and `docs/ai` from `tool index`, or drop the counts from prose.
 
 ### Deliberately not proposed

@@ -1983,46 +1983,47 @@ def wave14_parallel_concurrency(folder):
             assert m["server_pid"] == servers[1].pid and expected in m["warnings"], m
             assert any(row["metrics"] == m and row["warning"] == expected for row in logs), logs
 
-        # Keep the slow job running until the wait-any reply, independent of CPU or disk speed.
-        from multiprocessing.connection import Listener
-        with Listener(r"\\.\pipe\formframe-fixture-" + token, family="AF_PIPE") as script:
-            slow = submit(dict(op="forma", args=["eval", script.address], **{"async": True}))["result"]["job_id"]
-            timeout = submit(dict(op="job-wait", job_id=slow, any=True, timeout_ms=0))["result"]
-            assert timeout["timed_out"] and not timeout["all_done"] and not timeout["completed_ids"], timeout
-            fast_job = dict(op="batch", root_dir="fast-metadata", actions=[
-                dict(name="metadata", version="v1", steps=[dict(inspect, id="info")])])
-            fast = submit({**fast_job, "async": True})["result"]["job_id"]
-            waiter = dict(op="job-wait", job_ids=[slow, fast], timeout_ms=5000)
-            reply = submit(dict(waiter, any=True))
-            first = reply["result"]
-            assert first["completed_ids"] == [fast] and not first["all_done"] and not first["timed_out"], first
-            assert [j["status"] for j in first["jobs"]] == ["running", "done"], first
-            with script.accept() as writer:
-                writer.send_bytes(b"mesh = box(1, 1, 1)\n")
-            last = submit(waiter)["result"]
-            assert last["all_done"] and last["completed_ids"] == [slow, fast] and not last["timed_out"], last
-            assert all(j["status"] == "done" for j in last["jobs"]), last
+        if sys.platform == "win32":
+            # Keep the slow job running until the wait-any reply, independent of CPU or disk speed.
+            from multiprocessing.connection import Listener
+            with Listener(r"\\.\pipe\formframe-fixture-" + token, family="AF_PIPE") as script:
+                slow = submit(dict(op="forma", args=["eval", script.address], **{"async": True}))["result"]["job_id"]
+                timeout = submit(dict(op="job-wait", job_id=slow, any=True, timeout_ms=0))["result"]
+                assert timeout["timed_out"] and not timeout["all_done"] and not timeout["completed_ids"], timeout
+                fast_job = dict(op="batch", root_dir="fast-metadata", actions=[
+                    dict(name="metadata", version="v1", steps=[dict(inspect, id="info")])])
+                fast = submit({**fast_job, "async": True})["result"]["job_id"]
+                waiter = dict(op="job-wait", job_ids=[slow, fast], timeout_ms=5000)
+                reply = submit(dict(waiter, any=True))
+                first = reply["result"]
+                assert first["completed_ids"] == [fast] and not first["all_done"] and not first["timed_out"], first
+                assert [j["status"] for j in first["jobs"]] == ["running", "done"], first
+                with script.accept() as writer:
+                    writer.send_bytes(b"mesh = box(1, 1, 1)\n")
+                last = submit(waiter)["result"]
+                assert last["all_done"] and last["completed_ids"] == [slow, fast] and not last["timed_out"], last
+                assert all(j["status"] == "done" for j in last["jobs"]), last
 
-        # The CLI overrides the inherited percentage. Check the live daemon's actual Windows affinity.
-        budget_env = dict(env, FORMFRAME_CPU_PCT="10")
-        for key in ("FORMFRAME_THREADS", "FORMFRAME_RENDERS", "FORMFRAME_NO_PIN"):
-            budget_env.pop(key)
-        cpu_pipe = "budget-" + token
-        budget = subprocess.Popen([EXE, "serve", "--pipe", cpu_pipe, "--pin", "--cpu-pct", "50"], cwd=folder,
-                                  env=budget_env, stderr=subprocess.PIPE)
-        servers.append(budget)
-        ready = budget.stderr.readline()
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        def affinity(handle):
-            mask, system = ctypes.c_size_t(), ctypes.c_size_t()
-            assert kernel.GetProcessAffinityMask(wintypes.HANDLE(handle), ctypes.byref(mask), ctypes.byref(system))
-            return mask.value.bit_count()
-        workers = max(1, min(128, affinity(-1) * 50 // 100))
-        assert f"workers={workers} render_limit={workers}".encode() in ready, ready
-        assert b"cpu_cap_pct=Some(50)" in ready and affinity(budget._handle) == workers
-        print(f"Wave 14 follow-up: {len(starts)} overlapping sync renders on one pipe, "
-              f"{len(logs)} matching reply/log warnings, wait-any returned in {reply['metrics']['wall_s']:.3f}s "
-              f"with the slow job running, cpu-pct 50 pinned {workers} logical CPUs", flush=True)
+            # The CLI overrides the inherited percentage. Check the live daemon's actual Windows affinity.
+            budget_env = dict(env, FORMFRAME_CPU_PCT="10")
+            for key in ("FORMFRAME_THREADS", "FORMFRAME_RENDERS", "FORMFRAME_NO_PIN"):
+                budget_env.pop(key)
+            cpu_pipe = "budget-" + token
+            budget = subprocess.Popen([EXE, "serve", "--pipe", cpu_pipe, "--pin", "--cpu-pct", "50"], cwd=folder,
+                                      env=budget_env, stderr=subprocess.PIPE)
+            servers.append(budget)
+            ready = budget.stderr.readline()
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            def affinity(handle):
+                mask, system = ctypes.c_size_t(), ctypes.c_size_t()
+                assert kernel.GetProcessAffinityMask(wintypes.HANDLE(handle), ctypes.byref(mask), ctypes.byref(system))
+                return mask.value.bit_count()
+            workers = max(1, min(128, affinity(-1) * 50 // 100))
+            assert f"workers={workers} render_limit={workers}".encode() in ready, ready
+            assert b"cpu_cap_pct=Some(50)" in ready and affinity(budget._handle) == workers
+            print(f"Wave 14 follow-up: {len(starts)} overlapping sync renders on one pipe, "
+                  f"{len(logs)} matching reply/log warnings, wait-any returned in {reply['metrics']['wall_s']:.3f}s "
+                  f"with the slow job running, cpu-pct 50 pinned {workers} logical CPUs", flush=True)
 
     finally:
         for server in servers:
@@ -2043,47 +2044,50 @@ def wave14_parallel_concurrency(folder):
 
 def wave15_perf_and_scale(folder):
     env = {k: v for k, v in os.environ.items() if not k.startswith("FORMFRAME_")}
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenJobObjectW.restype = wintypes.HANDLE
-    pool_name = r"Local\FormFrameStandalonePool-80"
-    # A full stdout pipe keeps each standalone alive until the test drains its response.
-    sample = folder/"pool.json"
-    sample.write_text(json.dumps(dict(op="sample", model="creature.gltf", clip="#0",
-                                      bones=["#0", "#1"], frames=list(range(1024)))))
     processes = []
-    job = None
-    try:
-        for _ in range(4):
-            processes.append(subprocess.Popen([EXE, "submit", "--standalone", "--threads", "1", sample],
-                                              cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
-        def member(proc):
-            active = wintypes.BOOL()
-            assert kernel.IsProcessInJob(wintypes.HANDLE(proc._handle), wintypes.HANDLE(job), ctypes.byref(active))
-            return bool(active)
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            job = job or kernel.OpenJobObjectW(4, False, pool_name)
-            if job and all(member(proc) for proc in processes):
-                break
-            assert all(proc.poll() is None for proc in processes)
-            time.sleep(.02)
-        assert job and all(member(proc) for proc in processes)
-        rate = (wintypes.DWORD * 2)()
-        assert kernel.QueryInformationJobObject(wintypes.HANDLE(job), 15, ctypes.byref(rate), ctypes.sizeof(rate), None)
-        assert list(rate) == [5, 8000], list(rate)
-        kernel.CloseHandle(wintypes.HANDLE(job))
+    rate_val = None
+    if sys.platform == "win32":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenJobObjectW.restype = wintypes.HANDLE
+        pool_name = r"Local\FormFrameStandalonePool-80"
+        # A full stdout pipe keeps each standalone alive until the test drains its response.
+        sample = folder/"pool.json"
+        sample.write_text(json.dumps(dict(op="sample", model="creature.gltf", clip="#0",
+                                          bones=["#0", "#1"], frames=list(range(1024)))))
         job = None
-        for i, proc in enumerate(processes):
-            out, err = proc.communicate(timeout=30)
-            assert proc.returncode == 0 and len(json.loads(out)["result"]) == 1024, (out[:200], err)
-            assert all(peer.poll() is None for peer in processes[i+1:])
-    finally:
-        if job:
+        try:
+            for _ in range(4):
+                processes.append(subprocess.Popen([EXE, "submit", "--standalone", "--threads", "1", sample],
+                                                  cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            def member(proc):
+                active = wintypes.BOOL()
+                assert kernel.IsProcessInJob(wintypes.HANDLE(proc._handle), wintypes.HANDLE(job), ctypes.byref(active))
+                return bool(active)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                job = job or kernel.OpenJobObjectW(4, False, pool_name)
+                if job and all(member(proc) for proc in processes):
+                    break
+                assert all(proc.poll() is None for proc in processes)
+                time.sleep(.02)
+            assert job and all(member(proc) for proc in processes)
+            rate = (wintypes.DWORD * 2)()
+            assert kernel.QueryInformationJobObject(wintypes.HANDLE(job), 15, ctypes.byref(rate), ctypes.sizeof(rate), None)
+            assert list(rate) == [5, 8000], list(rate)
+            rate_val = rate[1]
             kernel.CloseHandle(wintypes.HANDLE(job))
-        for proc in processes:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait(timeout=5)
+            job = None
+            for i, proc in enumerate(processes):
+                out, err = proc.communicate(timeout=30)
+                assert proc.returncode == 0 and len(json.loads(out)["result"]) == 1024, (out[:200], err)
+                assert all(peer.poll() is None for peer in processes[i+1:])
+        finally:
+            if job:
+                kernel.CloseHandle(wintypes.HANDLE(job))
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
 
     name = "scale-" + uuid.uuid4().hex
     server = subprocess.Popen([EXE, "serve", "--pipe", name, "--cpu-pct", "80", "--threads", "8", "--renders", "8"],
@@ -2093,13 +2097,16 @@ def wave15_perf_and_scale(folder):
                              capture_output=True, cwd=folder, env=env, timeout=180)
         assert run.returncode == 0, (run.stdout, run.stderr)
         return json.loads(run.stdout)
-    def mask(handle):
-        allowed, system = ctypes.c_size_t(), ctypes.c_size_t()
-        assert kernel.GetProcessAffinityMask(wintypes.HANDLE(handle), ctypes.byref(allowed), ctypes.byref(system))
-        return allowed.value
     try:
         ready = server.stderr.readline()
-        assert b"workers=8 render_limit=8 cpu_cap_pct=Some(80)" in ready and mask(server._handle) == mask(-1), ready
+        assert b"workers=8 render_limit=8 cpu_cap_pct=Some(80)" in ready, ready
+        if sys.platform == "win32":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            def mask(handle):
+                allowed, system = ctypes.c_size_t(), ctypes.c_size_t()
+                assert kernel.GetProcessAffinityMask(wintypes.HANDLE(handle), ctypes.byref(allowed), ctypes.byref(system))
+                return allowed.value
+            assert mask(server._handle) == mask(-1), ready
         intervals = queue.Queue()
         def monitor():
             for line in server.stderr:
@@ -2150,7 +2157,7 @@ def wave15_perf_and_scale(folder):
               f"png_encode_write_worker_s={sum(writes):.6f} receipt_hash_s={hashes} "
               f"publish_s={publishes} peak_ram_bytes={metrics['process_lifetime_peak_bytes']} "
               f"sampled_gpu_bytes={metrics['gpu_dedicated_sample_peak_bytes']} pool_members={len(processes)} "
-              f"cpu_rate={rate[1]} clients={len(replies)} distinct_frames={distinct}", flush=True)
+              f"cpu_rate={rate_val} clients={len(replies)} distinct_frames={distinct}", flush=True)
     finally:
         server.kill()
         server.wait(timeout=5)

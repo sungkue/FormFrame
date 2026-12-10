@@ -1,6 +1,6 @@
 # FormFrame — AI Agent Modular Router
 
-> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `11.38 MiB`(약 11.4 MiB), `41` ops, pure Rust zero external crates, 기본 `auto`(GPU 우선·CPU 폴백, `shot` 결과 `renderer_fallback`))
+> **FormFrame** (`cargo build --release --offline` → `.\target\release\formframe.exe` / `./target/release/formframe`, `41` ops, pure Rust zero external crates, 기본 `auto`(GPU 우선·CPU 폴백, `shot` 결과 `renderer_fallback`))
 
 > **CRITICAL FOR AI AGENTS**: **전체 `job.schema.json`(390 KB)을 통째로 읽지 마세요.** 아래 **3단계 계층 조회(L1 → L2 → L3)**로 필요한 도메인 카드와 단일 `op` 스키마만 로드하면 컨텍스트 토큰을 **85~95% 절감**하고 오작동을 줄일 수 있습니다.
 
@@ -11,23 +11,23 @@
 ```powershell
 Set-Location <FORMFRAME_DIR>
 
-# L1 (대분류 인덱스, ~2.5 KB): 6개 도메인·41개 op·권장 워크플로우 한눈에 확인
-.\bin\formframe.exe tool index --json
+# L1 (대분류 인덱스, ~1.8 KB): 6개 도메인·41개 op·권장 워크플로우 한눈에 확인
+.\target\release\formframe.exe tool index --json
 
 # L2 (중분류 도메인 카드, ~2~4 KB): 선택한 도메인의 DAG 순서·불변 규칙·핵심 필드 확인
-.\bin\formframe.exe tool domain <modeling|rigging|motion|lookdev|cinematic|pipeline> --json
+.\target\release\formframe.exe tool domain <modeling|rigging|motion|lookdev|cinematic|pipeline> --json
 
 # L3 (소분류 요약, ~1~5 KB): op 필드를 한 단계 요약. 하위는 --fields a.b로 펼치고, 예전 전체 스키마는 --full
-.\bin\formframe.exe tool describe --op <op> [--fields f1,a.b] [--full] [--with-result] --json
+.\target\release\formframe.exe tool describe --op <op> [--fields f1,a.b] [--full] [--with-result] --json
 
 # 실행 가능한 최소 JSON 골격 (Fill-in-the-blanks)
-.\bin\formframe.exe tool template <op|workflow> [--minimal] --json
+.\target\release\formframe.exe tool template <op|workflow> [--minimal] --json
 ```
-- **하위 호환 전체 스키마**(외부 툴링 전용): `.\bin\formframe.exe tool describe --json`
+- **하위 호환 전체 스키마**(외부 툴링 전용): `.\target\release\formframe.exe tool describe --json`
 - **도메인 전용 심화 문서**: `docs/ai/<domain>.md` (필요한 도메인 파일 **1개만** 열람)
 
 ---
-- **시간 연속성·상호작용 5대 기능**: `shot`에 `state_out`/`initial_state`(+ `actors[].inherit_state`), `beats[].model`/`chain_root`, `material_keys`, `proximity_triggers`(+ `events_out`), `actors[].ik_targets`/`look_at`(`on_trigger`)/`sample_fps` 및 `clip-edit` `ik_targets` 지원 (`tool template --name temporal_continuity` 참조).
+- **시간 연속성·상호작용 5대 기능**: `shot`에 `state_out`/`initial_state`(+ `actors[].inherit_state`), `beats[].model`/`chain_root`, `material_keys`, `proximity_triggers`(+ `events_out`), `actors[].ik_targets`/`look_at`(`on_trigger`)/`sample_fps` 및 `clip-edit` `ik_targets` 지원 (`tool template temporal_continuity` 참조).
 - **확장**: `ExtensionRegistry`의 `CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`(서브스텝), `RenderPassHook`, `GateScoreHook` 및 `CliHook`을 정적 링크한다.
 - **Stage 1–3**: glTF JPEG/PBR 텍스처, Mixamo/Unity/Unreal 리그 자동 인식; `score.allow_fall`/`allow_bone_stretch`, 변형 스킨 메시 BVH 관통·`grip_checks`·`render_anomaly_crops` 및 `output_mode: "gate"`(최대 1,800바이트 ≈ 500 tokens 이하); `inspect.deep: true`는 fast-path 대신 전체 검사; `shot.camera_mode: "first_person"`, `camera.cull_self_head`, `show_fp_camera`; `clip-edit.reach_ik`의 `hand_to_prop`/`prop_to_hand`, `grip_pose`, `palm_clearance_cm` 및 `verify_with_gate`.
 - **코어 엔진 4종 (op 수 변화 없음)**: ① `mesh-polish` QEM 단순화 모드 `simplify_target_ratio`/`simplify_max_tris`·`max_geometric_error`·`lock_borders`·`preserve_uv_seams`·`optimize_vertex_cache`(스킨 웨이트·UV 솔기 보존, Forsyth 캐시 재정렬) → [modeling.md](docs/ai/modeling.md) ② `clip-edit.append_clips`·`shot` `beats[].transition_mode: "inertialize"`(5차 관성 전환) + `additive_layers`(실행 순서 `additive_layers` → `ik_targets` → `reach_ik` 그립) → [motion.md](docs/ai/motion.md) ③ `shot` `ribbon_trails`(Catmull-Rom 서브프레임 리본) + `vfx_particles[].sub_emitters`(`collision`/`expire`) → [lookdev.md](docs/ai/lookdev.md) ④ 라이브러리 `formframe::noise`(OpenSimplex2·Perlin·Value·Cellular F1/F2/F2−F1, FBM·Ridged·Billow·DomainWarp, `curl3`, 병렬 `eval3_batch`, CPU와 같은 해시의 GLSL 330 스니펫 `noise::GLSL`; JSON op 없음).
@@ -78,7 +78,7 @@ Set-Location <FORMFRAME_DIR>
 5. **무음 자동 수정 금지 & 원자적 보호**: QA 명령은 메시/카메라/모션을 임의 수정하지 않으며, 기존 출력 파일은 덮어쓰지 않고 오류로 보호한다(`batch`는 새 `version` 사용).
 
 ### 필수 CLI 플래그 & 입출력 규약
-- **실행**: `'<JSON>' | .\bin\formframe.exe submit --auto-start --json -` 또는 `.\bin\formframe.exe batch --auto-start --dry-run|--json job.json`
+- **실행**: `'<JSON>' | .\target\release\formframe.exe submit --auto-start --json -` 또는 `.\target\release\formframe.exe batch --auto-start --dry-run|--json job.json`
 - **주요 플래그**: `--threads N|auto`, `--renders N|auto`, `--cpu-pct N`(기본 80; Windows `--standalone`이 공용 상한 풀에 들어가지 못하면 작업은 그대로 돌고 `metrics.warnings`에 사유가 남는다), `--renderer auto|gpu|cpu`(기본 auto), `--mem-mb N`, `--pipe NAME`, `--standalone`
 - **상주 파이프/소켓**: 이름을 주지 않으면 실행 파일 빌드마다 따로다(Windows `\\.\pipe\formframe-v1.<16hex>` / macOS·Linux `<tmp>/ff.<16hex>.sock`). 같은 실행 파일로 띄운 데몬에만 연결된다. 여러 빌드가 한 데몬을 쓰려면 `--pipe NAME`(`\\.\pipe\formframe-v1-NAME` / `<tmp>/ff-NAME.sock`)
 - **응답 포맷**: 성공 `{ "result": ..., "metrics": ... }` / 실패 `{ "error": "...", "hint": "..." }` (종료 코드 `1`). 참고: `score`의 `status == "fail"`과 `mesh-qa`/`framing-qa`의 `passed == false`는 분석 성공이므로 종료 코드 `0`이다.
@@ -91,11 +91,11 @@ Set-Location <FORMFRAME_DIR>
 
 ### 자율 연출 & 헛바퀴 방지 (`shot` 자동 관문)
 - `probe` 경고와 `explore`의 `hint_cell`은 강제 명령이 아니라 광학 계기판(`No Silent Override`)이다. 시트의 1~9번 셀 중 연출 의도에 맞는 셀은 무엇이든 골라도 된다. 의도한 색감이나 화면 연출은 `--allow chromatic_skew,isotropic_halo_bleed` 또는 씬 JSON의 `"intent_allow": [...]`로 경고를 면제한다.
-- 금지하는 것은 하나뿐이다. 수치를 하나씩 추측하며 콜드 렌더를 2회 이상 반복하지 않는다. 조정할 축을 알면 첫 턴부터 `.\bin\formframe.exe explore --auto-start point_lights.0.intensity,bloom.intensity --json scene.json`(= `shot --explore <축[,축]> scene.json`)로 바로 스윕한다. 축 이름은 씬 JSON의 점 경로(배열은 숫자 인덱스)이고, 확장 패스 유니폼은 `<필드>.<uniform>`이다. 수동 재시도를 2회 하면 엔진이 자동으로 스윕으로 바꾼다. 단순히 수치를 고르는 워커에는 `xhigh`를 쓰지 않고 논문도 검색하지 않는다.
+- 금지하는 것은 하나뿐이다. 수치를 하나씩 추측하며 콜드 렌더를 2회 이상 반복하지 않는다. 조정할 축을 알면 첫 턴부터 `.\target\release\formframe.exe explore --auto-start point_lights.0.intensity,bloom.intensity --json scene.json`(= `shot --explore <축[,축]> scene.json`)로 바로 스윕한다. 축 이름은 씬 JSON의 점 경로(배열은 숫자 인덱스)이고, 확장 패스 유니폼은 `<필드>.<uniform>`이다. 수동 재시도를 2회 하면 엔진이 자동으로 스윕으로 바꾼다. 단순히 수치를 고르는 워커에는 `xhigh`를 쓰지 않고 논문도 검색하지 않는다.
 - 수치 스윕으로 원하는 룩이 나오지 않으면 숫자를 조금씩 바꾸지 말고 셰이더 수식, 조명, 구도 자체를 과감하게 고친다. 구조가 바뀌면(`structure_hash`) 수렴 장부는 자동으로 리셋된다.
 - 엔진이 `SubJndLocked`(1.0/255 미만, 눈에 안 보이는 변화)를 반환하면 이미 시각적으로 수렴한 것이다. 미세한 숫자 조정은 즉시 멈춘다. 확정 렌더는 `--final`, 결정론적 반복 렌더 스크립트나 테스트는 `--no-autotune`(또는 `FORMFRAME_NO_AUTOTUNE=1`)으로 관문을 끈다. 장부와 시트는 `FORMFRAME_AUTOTUNE_DIR`(기본 `<임시 폴더>\formframe-autotune`, 상대 경로는 명령을 실행한 폴더 기준)에 쌓이고, 1시간 넘게 쓰지 않은 샤드는 자동으로 지워진다.
 
 ### Fork-Join 병렬 룩데브
-- 독립 요소가 2개 이상인 복합 씬(배경·행성 + 본체 + 배기염·VFX)은 `scene.json` 하나를 직렬로 고치지 않는다. 요소별 워커를 병렬로 실행(Fork)하고 원본 씬은 읽기 전용으로 둔다. 각 워커는 항상 자기 `--scope <part>`를 붙이고 `--override`로만 값을 바꾼다. 예: `.\bin\formframe.exe shot --auto-start --scope plume --override point_lights.0.intensity=9 --out-patch tmp/patches/plume.json --json scene.json`. 장부, 시트, 셀은 `--scope`별 샤드로 분리된다.
-- 스윕 셀을 채택할 때는 같은 `--scope`로 렌더 없이 그 셀의 조각만 내보낸다. 예: `.\bin\formframe.exe shot --auto-start --scope plume --pick-cell 5 --out-patch tmp/patches/plume.json --json scene.json`.
-- 병렬 워커가 끝나면 메인에서 `.\bin\formframe.exe shot --auto-start --scope join --override tmp/patches/plume.json,tmp/patches/ship.json --json scene.json`으로 통합 렌더(Join)를 한 번만 실행한다. 이때 합산 노출·색 편중(`probe`)과 `merge_conflicts`(같은 키를 두 워커가 수정한 충돌)만 최종 점검한다. `hero_occlusion`은 마스크 버퍼가 있을 때만 판정되며, PNG 기반 현재 경로에서는 돌지 않는다.
+- 독립 요소가 2개 이상인 복합 씬(배경·행성 + 본체 + 배기염·VFX)은 `scene.json` 하나를 직렬로 고치지 않는다. 요소별 워커를 병렬로 실행(Fork)하고 원본 씬은 읽기 전용으로 둔다. 각 워커는 항상 자기 `--scope <part>`를 붙이고 `--override`로만 값을 바꾼다. 예: `.\target\release\formframe.exe shot --auto-start --scope plume --override point_lights.0.intensity=9 --out-patch tmp/patches/plume.json --json scene.json`. 장부, 시트, 셀은 `--scope`별 샤드로 분리된다.
+- 스윕 셀을 채택할 때는 같은 `--scope`로 렌더 없이 그 셀의 조각만 내보낸다. 예: `.\target\release\formframe.exe shot --auto-start --scope plume --pick-cell 5 --out-patch tmp/patches/plume.json --json scene.json`.
+- 병렬 워커가 끝나면 메인에서 `.\target\release\formframe.exe shot --auto-start --scope join --override tmp/patches/plume.json,tmp/patches/ship.json --json scene.json`으로 통합 렌더(Join)를 한 번만 실행한다. 이때 합산 노출·색 편중(`probe`)과 `merge_conflicts`(같은 키를 두 워커가 수정한 충돌)만 최종 점검한다. `hero_occlusion`은 마스크 버퍼가 있을 때만 판정되며, PNG 기반 현재 경로에서는 돌지 않는다.

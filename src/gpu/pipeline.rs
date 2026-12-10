@@ -622,7 +622,7 @@ impl Targets {
     ) -> GLuint {
         let t = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D, t);
-        gl.tex_image_2d(GL_TEXTURE_2D, 0, internal, w, h, format, ty, null());
+        unsafe { gl.tex_image_2d(GL_TEXTURE_2D, 0, internal, w, h, format, ty, null()) };
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -792,17 +792,19 @@ impl Targets {
         let local_shadow_fbo = gl.gen_framebuffer();
         let local_shadow_tex = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D_ARRAY, local_shadow_tex);
-        gl.tex_image_3d(
-            GL_TEXTURE_2D_ARRAY,
-            0,
-            GL_DEPTH_COMPONENT32F,
-            local_shadow_size,
-            local_shadow_size,
-            32,
-            GL_DEPTH_COMPONENT,
-            GL_FLOAT,
-            null(),
-        );
+        unsafe {
+            gl.tex_image_3d(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_DEPTH_COMPONENT32F,
+                local_shadow_size,
+                local_shadow_size,
+                32,
+                GL_DEPTH_COMPONENT,
+                GL_FLOAT,
+                null(),
+            );
+        }
         gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1043,16 +1045,18 @@ impl WorkerState {
     fn upload_rgba_tex(gl: &Gl, w: usize, h: usize, rgba: &[u8], wrap: [usize; 2]) -> GLuint {
         let tex = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D, tex);
-        gl.tex_image_2d(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGBA8,
-            w,
-            h,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            rgba.as_ptr().cast(),
-        );
+        unsafe {
+            gl.tex_image_2d(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8,
+                w,
+                h,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr().cast(),
+            );
+        }
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         let to_gl_wrap = |w: usize| match w {
@@ -1158,17 +1162,19 @@ impl WorkerState {
         let data = generate_cloud_noise_3d();
         let tex = self.gl.gen_texture();
         self.gl.bind_texture(GL_TEXTURE_3D, tex);
-        self.gl.tex_image_3d(
-            GL_TEXTURE_3D,
-            0,
-            GL_RGBA8,
-            64,
-            64,
-            64,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            data.as_ptr().cast(),
-        );
+        unsafe {
+            self.gl.tex_image_3d(
+                GL_TEXTURE_3D,
+                0,
+                GL_RGBA8,
+                64,
+                64,
+                64,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                data.as_ptr().cast(),
+            );
+        }
         self.gl
             .tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         self.gl
@@ -1348,16 +1354,18 @@ impl WorkerState {
         let backdrop_tex = if let Some((bw, bh, ref data)) = setup.film.backdrop_rgba {
             let t = self.gl.gen_texture();
             self.gl.bind_texture(GL_TEXTURE_2D, t);
-            self.gl.tex_image_2d(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGB32F,
-                bw,
-                bh,
-                GL_RGB,
-                GL_FLOAT,
-                data.as_ptr().cast(),
-            );
+            unsafe {
+                self.gl.tex_image_2d(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGB32F,
+                    bw,
+                    bh,
+                    GL_RGB,
+                    GL_FLOAT,
+                    data.as_ptr().cast(),
+                );
+            }
             self.gl
                 .tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             self.gl
@@ -1391,11 +1399,17 @@ impl WorkerState {
             if let Some(um) = self.resident_meshes.get(key, now) {
                 resident_cache::record_hit();
                 // geometry is fingerprinted into the key; paint is per-shot metadata
-                meshes.push(UploadedMesh { paint: sm.paint, ..um.clone() });
+                meshes.push(UploadedMesh {
+                    paint: sm.paint,
+                    ..um.clone()
+                });
                 continue;
             }
             resident_cache::record_upload();
-            let um = UploadedMesh { resident: true, ..Self::upload_static_mesh(&self.gl, sm, 0) };
+            let um = UploadedMesh {
+                resident: true,
+                ..Self::upload_static_mesh(&self.gl, sm, 0)
+            };
             for old in self.resident_meshes.insert(key.clone(), um.clone(), now) {
                 Self::free_mesh(&self.gl, &old);
             }
@@ -1590,7 +1604,11 @@ impl WorkerState {
         gl.u1f(prog, "u_view_focal", focal as f32);
         gl.u2f(prog, "u_view_size", [w as f32, h as f32]);
         gl.u1i(prog, "u_view_ortho", i32::from(view.ortho));
-        gl.u1f(prog, "u_view_near", view.near.max(crate::render_types::NEAR) as f32);
+        gl.u1f(
+            prog,
+            "u_view_near",
+            view.near.max(crate::render_types::NEAR) as f32,
+        );
         gl.u2f(
             prog,
             "u_view_range",

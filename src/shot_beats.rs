@@ -506,7 +506,9 @@ impl Timeline {
         self.anchor = Some(anchor);
     }
     fn anchored(&self, t: f64, place: M) -> M {
-        self.anchor.as_ref().map_or(place, |anchor| anchor(t).mul(place))
+        self.anchor
+            .as_ref()
+            .map_or(place, |anchor| anchor(t).mul(place))
     }
     pub fn bounds(&self, p: V, lo: &mut [f64; 3], hi: &mut [f64; 3]) {
         // shot.rs skips anchored actors unless every actor is anchored; then their frame-0 pose frames the shot

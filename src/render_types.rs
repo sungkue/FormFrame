@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 mod lighting;
 mod view;
 pub use lighting::{EnvSource, Environment, LocalLight, LocalLights};
-pub use view::View;
 pub(crate) use view::NEAR;
+pub use view::View;
 #[derive(Clone, Copy)]
 pub(crate) struct Camera {
     pub(crate) name: &'static str,
@@ -277,7 +277,7 @@ fn ff_tools() -> &'static (PathBuf, PathBuf) {
     static TOOLS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     TOOLS.get_or_init(|| {
         let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        let ffmpeg = match std::env::var_os("FORMFRAME_FFMPEG") {
+        let ffmpeg = match std::env::var_os("FORMFRAME_FFMPEG").filter(|p| !p.is_empty()) {
             Some(p) => PathBuf::from(p),
             None => {
                 let found: Vec<PathBuf> =
@@ -293,6 +293,8 @@ fn ff_tools() -> &'static (PathBuf, PathBuf) {
                             .stdin(Stdio::null())
                             .stderr(Stdio::null())
                             .output()
+                            .ok()
+                            .filter(|o| o.status.success())
                             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                             .unwrap_or_default()
                     })
@@ -300,8 +302,14 @@ fn ff_tools() -> &'static (PathBuf, PathBuf) {
                 pick_ffmpeg(&listings).map_or_else(|| "ffmpeg".into(), |i| found[i].clone())
             }
         };
-        let sibling = ffmpeg.with_file_name(exe("ffprobe"));
-        let ffprobe = if sibling.is_file() { sibling } else { "ffprobe".into() };
+        let sibling = ffmpeg
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|_| ffmpeg.with_file_name(exe("ffprobe")));
+        let ffprobe = match sibling {
+            Some(p) if p.is_file() => p,
+            _ => "ffprobe".into(),
+        };
         (ffmpeg, ffprobe)
     })
 }
@@ -310,6 +318,56 @@ pub fn ffmpeg() -> &'static Path {
 }
 pub fn ffprobe() -> &'static Path {
     &ff_tools().1
+}
+/// Parses `ffmpeg -version` output to choose between `-/filter_complex` (FFmpeg 7.0+ /
+/// `libavfilter` major >= 10) and `-filter_complex_script` (FFmpeg < 7.0, removed in 8+/9+).
+pub(crate) fn filter_complex_file_flag_from_version(version_out: &str) -> &'static str {
+    for line in version_out.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("libavfilter")
+            && let Some(major) = rest
+                .trim_start()
+                .split('.')
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            return if major >= 10 {
+                "-/filter_complex"
+            } else {
+                "-filter_complex_script"
+            };
+        }
+    }
+    if let Some(first) = version_out.lines().next()
+        && let Some(rest) = first.trim().strip_prefix("ffmpeg version ")
+        && let Some(major) = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u32>().ok())
+    {
+        return if major >= 7 {
+            "-/filter_complex"
+        } else {
+            "-filter_complex_script"
+        };
+    }
+    "-/filter_complex"
+}
+/// Cached filter-graph script flag for the active `ffmpeg` binary (`-/filter_complex` on 7+,
+/// `-filter_complex_script` on 5/6).
+pub fn ffmpeg_filter_complex_file_flag() -> &'static str {
+    static FLAG: OnceLock<&'static str> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        let out = Command::new(ffmpeg())
+            .args(["-nostdin", "-version"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        filter_complex_file_flag_from_version(&out)
+    })
 }
 /// `-c:v` args for `name`; `"h264"` is the auto chooser (probed hardware encoder, else libx264).
 pub fn codec(name: &str) -> R<&'static [&'static str]> {
@@ -367,15 +425,67 @@ mod encoder_tests {
     #[test]
     fn pick_ffmpeg_prefers_nvenc_then_libx264_then_first() {
         let l = |encs: &[&str]| -> String {
-            encs.iter().map(|e| format!(" V....D {e}  desc\n")).collect()
+            encs.iter()
+                .map(|e| format!(" V....D {e}  desc\n"))
+                .collect()
         };
         let minimal = l(&["h264_mf", "mpeg4"]);
         let x264 = l(&["libx264"]);
         let full = l(&["libx264", "h264_nvenc"]);
-        assert_eq!(pick_ffmpeg(&[minimal.clone(), x264.clone(), full.clone()]), Some(2));
+        assert_eq!(
+            pick_ffmpeg(&[minimal.clone(), x264.clone(), full.clone()]),
+            Some(2)
+        );
         assert_eq!(pick_ffmpeg(&[minimal.clone(), x264]), Some(1));
         assert_eq!(pick_ffmpeg(&[minimal, String::new()]), Some(0));
         assert_eq!(pick_ffmpeg(&[]), None);
+    }
+    #[test]
+    fn filter_complex_file_flag_matches_ffmpeg_version() {
+        assert_eq!(
+            filter_complex_file_flag_from_version(
+                "ffmpeg version 5.1.6\nlibavfilter      8. 44.100 /  8. 44.100\n"
+            ),
+            "-filter_complex_script"
+        );
+        assert_eq!(
+            filter_complex_file_flag_from_version(
+                "ffmpeg version 6.1.1-3ubuntu5\nlibavfilter      9. 12.100 /  9. 12.100\n"
+            ),
+            "-filter_complex_script"
+        );
+        assert_eq!(
+            filter_complex_file_flag_from_version(
+                "ffmpeg version 7.0.2\nlibavfilter     10.  1.100 / 10.  1.100\n"
+            ),
+            "-/filter_complex"
+        );
+        assert_eq!(
+            filter_complex_file_flag_from_version(
+                "ffmpeg version 8.0\nlibavfilter     11.  4.100 / 11.  4.100\n"
+            ),
+            "-/filter_complex"
+        );
+        assert_eq!(
+            filter_complex_file_flag_from_version(
+                "ffmpeg version 9.0.2 Copyright (c) 2000-2026\nlibavfilter     12.  1.102 / 12.  1.102\n"
+            ),
+            "-/filter_complex"
+        );
+        assert_eq!(
+            filter_complex_file_flag_from_version(
+                "ffmpeg version N-118000-gabcdef\nlibavfilter     10.  4.100 / 10.  4.100\n"
+            ),
+            "-/filter_complex"
+        );
+        assert_eq!(
+            filter_complex_file_flag_from_version("ffmpeg version 6.1.1\n"),
+            "-filter_complex_script"
+        );
+        assert_eq!(
+            filter_complex_file_flag_from_version("ffmpeg version 7.1\n"),
+            "-/filter_complex"
+        );
     }
     #[test]
     fn light_keys_carry_forward_omitted_directional_properties() {

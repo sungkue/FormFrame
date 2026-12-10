@@ -108,7 +108,8 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
     );
     for op in ["cosmos", "terra_fsi", "terra-fsi", "fsi_2way", "fsi-2way"] {
         let job = format!(r#"{{"op":"{op}"}}"#);
-        let (ok, stdout, stderr) = run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
+        let (ok, stdout, stderr) =
+            run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
         assert!(!ok, "community binary should reject pro op {op}");
         let msg = format!("{stdout}{stderr}");
         assert!(
@@ -119,8 +120,12 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
 
     for open_op in ["world", "pro-world", "pro_world", "crowd_nav"] {
         let job = format!(r#"{{"op":"{open_op}"}}"#);
-        let (ok, stdout, stderr) = run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
-        assert!(!ok, "unregistered op {open_op} should fail schema validation");
+        let (ok, stdout, stderr) =
+            run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
+        assert!(
+            !ok,
+            "unregistered op {open_op} should fail schema validation"
+        );
         let msg = format!("{stdout}{stderr}");
         assert!(
             !msg.contains(PRO_LICENSE_REQUIRED_MSG),
@@ -149,8 +154,10 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
         glb.to_string_lossy().replace('\\', "/"),
         tmp.join("world.png").to_string_lossy().replace('\\', "/"),
     );
-    let (ok, stdout, stderr) =
-        run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&world_shot));
+    let (ok, stdout, stderr) = run_cli_raw(
+        &["submit", "--standalone", "--json", "-"],
+        Some(&world_shot),
+    );
     assert!(!ok);
     assert!(
         !format!("{stdout}{stderr}").contains(PRO_LICENSE_REQUIRED_MSG),
@@ -241,7 +248,11 @@ fn scene_synthesis_hook_expands_shot_before_frame_evaluation() {
 
         let plain_png = tmp.join("plain.png");
         formframe::shot::execute(&job("", &plain_png), |p| Ok(Arc::new(Model::load(p)?))).unwrap();
-        assert_eq!(synthesized.load(Ordering::Relaxed), 1, "hook must not run without its field");
+        assert_eq!(
+            synthesized.load(Ordering::Relaxed),
+            1,
+            "hook must not run without its field"
+        );
         assert_eq!(size(&plain_png), (64, 40));
     });
     let _ = std::fs::remove_dir_all(&tmp);
@@ -321,7 +332,11 @@ impl PreparedRenderShot for MockPreparedRender {
     fn stage(&self) -> RenderStage {
         RenderStage::PostVfx
     }
-    fn create_gpu_state(&self, _gl: &Gl, _fullscreen_vs: &str) -> Result<Box<dyn GpuRenderPassState>, String> {
+    fn create_gpu_state(
+        &self,
+        _gl: &Gl,
+        _fullscreen_vs: &str,
+    ) -> Result<Box<dyn GpuRenderPassState>, String> {
         Ok(Box::new(MockGpuState))
     }
     fn prepare_frame(&self, _frame: usize, _eye: formframe::V) -> Box<dyn Any + Send + Sync> {
@@ -358,7 +373,13 @@ impl GateScoreHook for MockGate {
     fn name(&self) -> &str {
         "mock_fsi_gate"
     }
-    fn evaluate(&self, _m: &Model, _job: &formframe::J, _fps: f64, _frames: usize) -> R<Vec<GateScoreEvent>> {
+    fn evaluate(
+        &self,
+        _m: &Model,
+        _job: &formframe::J,
+        _fps: f64,
+        _frames: usize,
+    ) -> R<Vec<GateScoreEvent>> {
         Ok(vec![GateScoreEvent {
             name: "mock_fsi".into(),
             issue: Some(GateIssue::target(
@@ -370,7 +391,10 @@ impl GateScoreHook for MockGate {
                 vec![3, 4],
                 Some([0.0, 1.0, 0.0]),
             )),
-            summary: Some(obj([("name", st("mock_fsi")), ("peak_cm", formframe::J::Num(4.2))])),
+            summary: Some(obj([
+                ("name", st("mock_fsi")),
+                ("peak_cm", formframe::J::Num(4.2)),
+            ])),
         }])
     }
 }
@@ -394,7 +418,9 @@ fn extension_registry_hooks_and_schema_merge() {
     write_minimal_rig_glb(&glb);
     let png = tmp.join("mock_shot.png");
 
-    let base_ops = formframe::discovery::index().unwrap()["total_ops"].u().unwrap();
+    let base_ops = formframe::discovery::index().unwrap()["total_ops"]
+        .u()
+        .unwrap();
     with_test_registry(reg, || {
         let idx = formframe::discovery::index().unwrap();
         assert_eq!(idx["total_ops"].u().unwrap(), base_ops + 1);
@@ -426,9 +452,14 @@ fn extension_registry_hooks_and_schema_merge() {
         assert!(png.is_file());
 
         let m = Model::load(&glb).unwrap();
-        let gate_job =
-            parse(format!(r#"{{"op":"score","model":"{}","clip":"idle","output_mode":"gate"}}"#, glb.to_string_lossy().replace('\\', "/")).as_bytes())
-                .unwrap();
+        let gate_job = parse(
+            format!(
+                r#"{{"op":"score","model":"{}","clip":"idle","output_mode":"gate"}}"#,
+                glb.to_string_lossy().replace('\\', "/")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         let gate = formframe::quality::score(&m, &gate_job).unwrap();
         assert_eq!(gate["status"].s().unwrap(), "FAIL");
         assert!(

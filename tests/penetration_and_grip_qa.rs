@@ -1,16 +1,14 @@
 mod common;
 use common::json::parse_result;
 use common::json::result_slice;
-use common::{bin, esc_path, run_json, TempDir, json::Val, glb::{build_glb, closed_box_data, mat4_trans, push_f32, push_u16}};
-
-use std::{
-    fs,
-    path::Path,
-    process::Command,
-    time::Instant,
+use common::{
+    TempDir, bin, esc_path,
+    glb::{build_glb, closed_box_data, mat4_trans, push_f32, push_u16},
+    json::Val,
+    run_json,
 };
 
-
+use std::{fs, path::Path, process::Command, time::Instant};
 
 /// Gate failure entry for `metric`, if any (`failures` is absent on PASS).
 fn failure<'a>(g: &'a Val, metric: &str) -> Option<&'a Val> {
@@ -130,9 +128,16 @@ fn scenario_a_hand_box_partial_dip_then_complete_containment() {
         esc_path(&glb)
     ));
     let gate_slice = result_slice(&gate_str);
-    assert!(gate_slice.len() <= 1800, "gate exceeded budget: {gate_slice}");
+    assert!(
+        gate_slice.len() <= 1800,
+        "gate exceeded budget: {gate_slice}"
+    );
     let g = parse_result(&gate_str);
-    assert_eq!(g.get("status").as_str(), "FAIL", "scenario A gate: {gate_str}");
+    assert_eq!(
+        g.get("status").as_str(),
+        "FAIL",
+        "scenario A gate: {gate_str}"
+    );
     let pen = g
         .get("failures")
         .as_arr()
@@ -140,17 +145,26 @@ fn scenario_a_hand_box_partial_dip_then_complete_containment() {
         .find(|f| f.get("metric").as_str() == "mesh_penetration_cm")
         .expect("missing mesh_penetration_cm in gate failures");
     let pair = pen.get("pair").as_str();
-    assert!(pair.contains("RightHandMesh") && pair.contains("PropBox"), "unexpected pair {pair}");
+    assert!(
+        pair.contains("RightHandMesh") && pair.contains("PropBox"),
+        "unexpected pair {pair}"
+    );
     // No gap at 21-25: containment frames are caught by the 3-axis parity point-in-mesh vote.
     assert_eq!(pen.get("frames").as_str(), "15-25");
     // Buried peak: hand bottom (y 0.85) is 15 cm from the nearest exterior wall (crate top y 1.00).
     let depth = pen.get("max_val").as_f64();
-    assert!((depth - 15.0).abs() <= 0.25, "expected ~15.0 cm escape depth, got {depth} cm");
+    assert!(
+        (depth - 15.0).abs() <= 0.25,
+        "expected ~15.0 cm escape depth, got {depth} cm"
+    );
     assert!((21..=25).contains(&(pen.get("peak_frame").as_f64() as usize)));
     let fix = pen.get("fix");
     assert_eq!(fix.get("move").as_str(), "RightHandMesh", "{gate_str}");
     let esc = vec3(fix.get("escape_vector_cm"));
-    assert!((esc[1] - 15.0).abs() <= 0.25 && esc[0].abs() < 0.2 && esc[2].abs() < 0.2, "escape {esc:?}");
+    assert!(
+        (esc[1] - 15.0).abs() <= 0.25 && esc[0].abs() < 0.2 && esc[2].abs() < 0.2,
+        "escape {esc:?}"
+    );
 
     // Partial-dip-only window still reports the 3.0 cm surface-crossing depth.
     let adv_str = run_json(&format!(
@@ -160,7 +174,10 @@ fn scenario_a_hand_box_partial_dip_then_complete_containment() {
     let adv = parse_result(&adv_str);
     let p = &adv.get("mesh_penetrations").as_arr()[0];
     assert_eq!(p.get("frame_ranges").as_str(), "15-20");
-    assert!((p.get("max_depth_cm").as_f64() - 3.0).abs() <= 0.25, "{adv_str}");
+    assert!(
+        (p.get("max_depth_cm").as_f64() - 3.0).abs() <= 0.25,
+        "{adv_str}"
+    );
 }
 
 #[test]
@@ -264,11 +281,21 @@ fn scenario_b_bottle_neck_through_open_shell_mask_4cm() {
     let adv = parse_result(&adv_str);
     assert_eq!(adv.get("status").as_str(), "fail");
     let pens = adv.get("mesh_penetrations").as_arr();
-    assert!(!pens.is_empty(), "expected bottle neck penetration: {adv_str}");
+    assert!(
+        !pens.is_empty(),
+        "expected bottle neck penetration: {adv_str}"
+    );
     let p = &pens[0];
     assert_eq!(p.get("frame_ranges").as_str(), "8-14");
-    assert!(p.get("pair").as_str().contains("MaskMesh") && p.get("pair").as_str().contains("BottleNeckProp"));
-    assert!((p.get("max_depth_cm").as_f64() - 4.0).abs() <= 0.3, "expected ~4.0 cm depth, got {:?}", p);
+    assert!(
+        p.get("pair").as_str().contains("MaskMesh")
+            && p.get("pair").as_str().contains("BottleNeckProp")
+    );
+    assert!(
+        (p.get("max_depth_cm").as_f64() - 4.0).abs() <= 0.3,
+        "expected ~4.0 cm depth, got {:?}",
+        p
+    );
     // Non-destructive advisory patch: push the bottle back out along the mask's front normal (+Z).
     let patch = adv
         .get("suggested_patches")
@@ -278,7 +305,10 @@ fn scenario_b_bottle_neck_through_open_shell_mask_4cm() {
         .expect("missing mesh_penetration patch");
     assert_eq!(patch.get("move").as_str(), "BottleNeckProp");
     let esc = vec3(patch.get("escape_vector_cm"));
-    assert!((esc[2] - 4.0).abs() <= 0.3 && esc[0].abs() < 0.2 && esc[1].abs() < 0.2, "escape {esc:?}");
+    assert!(
+        (esc[2] - 4.0).abs() <= 0.3 && esc[0].abs() < 0.2 && esc[1].abs() < 0.2,
+        "escape {esc:?}"
+    );
 
     let gate_str = run_json(&format!(
         r#"{{"op":"score","model":"{}","clip":"drink","fps":32,"output_mode":"gate","config":{{"floor_y":0.0}}}}"#,
@@ -317,7 +347,9 @@ fn armor_sword_glb(path: &Path) {
     }
     let t_bv = push_f32(&mut bin, &times);
     let st_bv = push_f32(&mut bin, &sword_t);
-    let bvs = [ap_bv, an_bv, ai_bv, aj_bv, aw_bv, ibm_bv, sp_bv, sn_bv, si_bv, t_bv, st_bv];
+    let bvs = [
+        ap_bv, an_bv, ai_bv, aj_bv, aw_bv, ibm_bv, sp_bv, sn_bv, si_bv, t_bv, st_bv,
+    ];
     let bv_json: Vec<String> = bvs
         .iter()
         .map(|&(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
@@ -356,8 +388,18 @@ fn armor_sword_glb(path: &Path) {
 }}"#,
         bin.len(),
         bv_json.join(","),
-        a_min[0], a_min[1], a_min[2], a_max[0], a_max[1], a_max[2],
-        s_min[0], s_min[1], s_min[2], s_max[0], s_max[1], s_max[2],
+        a_min[0],
+        a_min[1],
+        a_min[2],
+        a_max[0],
+        a_max[1],
+        a_max[2],
+        s_min[0],
+        s_min[1],
+        s_min[2],
+        s_max[0],
+        s_max[1],
+        s_max[2],
     );
     fs::write(path, build_glb(&doc, &bin)).unwrap();
 }
@@ -372,7 +414,8 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
         let mut bin = Vec::new();
         let (bp, bn, bi, b_min, b_max) = closed_box_data([-0.15, 0.80, -0.10], [0.15, 1.40, 0.10]);
         // Shirt overlaps body walls by 0.5cm at rest pose ([-0.145..0.155])
-        let (sp, sn, si, s_min, s_max) = closed_box_data([-0.145, 0.82, -0.105], [0.155, 1.38, 0.105]);
+        let (sp, sn, si, s_min, s_max) =
+            closed_box_data([-0.145, 0.82, -0.105], [0.155, 1.38, 0.105]);
         let mut j8 = Vec::new();
         let mut w8 = Vec::new();
         for _ in 0..8 {
@@ -457,7 +500,11 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
         r#"{{"op":"score","model":"{}","clip":"idle","fps":30,"config":{{"floor_y":0.0}},"output_mode":"gate"}}"#,
         esc_path(&cloth_glb)
     ));
-    assert_eq!(parse_result(&cloth_gate).get("status").as_str(), "PASS", "tight shirt false alarm: {cloth_gate}");
+    assert_eq!(
+        parse_result(&cloth_gate).get("status").as_str(),
+        "PASS",
+        "tight shirt false alarm: {cloth_gate}"
+    );
 
     // Part C2: Single unified mesh character whose RightHand part swings through Torso during frames 10..=18
     let self_glb = tmp.path().join("unified_self.glb");
@@ -487,10 +534,10 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
         let j_bv = push_u16(&mut bin, &all_j);
         let w_bv = push_f32(&mut bin, &all_w);
         let mut ibms = Vec::new();
-        ibms.extend_from_slice(&mat4_trans([0.0, -1.25, 0.0]));     // 0 Spine2
-        ibms.extend_from_slice(&mat4_trans([0.20, -1.30, 0.0]));    // 1 RightArm
-        ibms.extend_from_slice(&mat4_trans([0.24, -1.30, -0.10]));  // 2 RightForeArm
-        ibms.extend_from_slice(&mat4_trans([0.24, -1.30, -0.19]));  // 3 RightHand
+        ibms.extend_from_slice(&mat4_trans([0.0, -1.25, 0.0])); // 0 Spine2
+        ibms.extend_from_slice(&mat4_trans([0.20, -1.30, 0.0])); // 1 RightArm
+        ibms.extend_from_slice(&mat4_trans([0.24, -1.30, -0.10])); // 2 RightForeArm
+        ibms.extend_from_slice(&mat4_trans([0.24, -1.30, -0.19])); // 3 RightHand
         let ibm_bv = push_f32(&mut bin, &ibms);
 
         let times: Vec<f32> = (0..=25).map(|f| f as f32 / 32.0).collect();
@@ -557,7 +604,11 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
         esc_path(&self_glb)
     ));
     let sg = parse_result(&self_gate);
-    assert_eq!(sg.get("status").as_str(), "FAIL", "unified self-penetration missed: {self_gate}");
+    assert_eq!(
+        sg.get("status").as_str(),
+        "FAIL",
+        "unified self-penetration missed: {self_gate}"
+    );
     let sp = sg
         .get("failures")
         .as_arr()
@@ -565,8 +616,13 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
         .find(|f| f.get("metric").as_str() == "mesh_penetration_cm")
         .expect("missing self mesh_penetration_cm");
     assert_eq!(sp.get("frames").as_str(), "10-18");
-    assert!(sp.get("pair").as_str().contains("RightHand") && sp.get("pair").as_str().contains("Torso"));
-    assert!(sp.get("max_val").as_f64() >= 2.0, "expected >= 2cm self penetration: {self_gate}");
+    assert!(
+        sp.get("pair").as_str().contains("RightHand") && sp.get("pair").as_str().contains("Torso")
+    );
+    assert!(
+        sp.get("max_val").as_f64() >= 2.0,
+        "expected >= 2cm self penetration: {self_gate}"
+    );
 
     // Part C3: allow_self_penetration whitelists the intended RightHand<->Torso contact.
     let allowed_self = run_json(&format!(
@@ -590,9 +646,16 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
     };
     let raw = stab("");
     let rg = parse_result(&raw);
-    assert_eq!(rg.get("status").as_str(), "FAIL", "sword stab missed: {raw}");
+    assert_eq!(
+        rg.get("status").as_str(),
+        "FAIL",
+        "sword stab missed: {raw}"
+    );
     let rp = failure(&rg, "mesh_penetration_cm").expect("missing sword/armor penetration");
-    assert!(rp.get("pair").as_str().contains("ArmorSkin") && rp.get("pair").as_str().contains("SwordProp"));
+    assert!(
+        rp.get("pair").as_str().contains("ArmorSkin")
+            && rp.get("pair").as_str().contains("SwordProp")
+    );
     assert_eq!(rp.get("frames").as_str(), "8-14");
     assert!((rp.get("max_val").as_f64() - 5.0).abs() <= 0.3, "{raw}");
 
@@ -601,11 +664,18 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
         r#","allow_penetration":true"#,
     ] {
         let out = stab(extra);
-        assert_eq!(parse_result(&out).get("status").as_str(), "PASS", "{extra}: {out}");
+        assert_eq!(
+            parse_result(&out).get("status").as_str(),
+            "PASS",
+            "{extra}: {out}"
+        );
     }
-    let partial = stab(r#","mesh_penetration":{"exclude_pairs":[{"pair":["SwordProp","ArmorSkin"],"frames":[8,11]}]}"#);
+    let partial = stab(
+        r#","mesh_penetration":{"exclude_pairs":[{"pair":["SwordProp","ArmorSkin"],"frames":[8,11]}]}"#,
+    );
     let partial_g = parse_result(&partial);
-    let pf = failure(&partial_g, "mesh_penetration_cm").expect("frame-conditional exclude hid too much");
+    let pf =
+        failure(&partial_g, "mesh_penetration_cm").expect("frame-conditional exclude hid too much");
     assert_eq!(pf.get("frames").as_str(), "12-14", "{partial}");
 }
 
@@ -773,9 +843,17 @@ fn scenario_d_grip_drift_surface_contact_vlm_crops_and_51f_perf() {
             .unwrap_or_else(|| panic!("missing grip patch {id}: {adv_str}"))
     };
     let snap = vec3(patch_for("anchor_grip").get("snap_vector_cm"));
-    assert!((snap[0] + 3.5).abs() <= 0.2 && snap[1].abs() < 0.2 && snap[2].abs() < 0.2, "snap {snap:?}");
-    let palm = patch_for("surf_grip").get("palm_clearance_cm_delta").as_f64();
-    assert!(palm < -1.5, "surface gap should ask to close palm clearance: {palm}");
+    assert!(
+        (snap[0] + 3.5).abs() <= 0.2 && snap[1].abs() < 0.2 && snap[2].abs() < 0.2,
+        "snap {snap:?}"
+    );
+    let palm = patch_for("surf_grip")
+        .get("palm_clearance_cm_delta")
+        .as_f64();
+    assert!(
+        palm < -1.5,
+        "surface gap should ask to close palm clearance: {palm}"
+    );
 
     // Unified Gate + VLM Auto-Crop test
     let crop_dir = tmp.path().join("crops");
@@ -807,11 +885,21 @@ fn scenario_d_grip_drift_surface_contact_vlm_crops_and_51f_perf() {
         .expect("missing grip_drift_cm");
     assert_eq!(grip_fail.get("frames").as_str(), "20-26");
     assert!((grip_fail.get("max_val").as_f64() - 3.5).abs() <= 0.2);
-    assert!(grip_fail.get("fix").get("snap_vector_cm") != &Val::Null, "gate hint missing: {gate_slice}");
+    assert!(
+        grip_fail.get("fix").get("snap_vector_cm") != &Val::Null,
+        "gate hint missing: {gate_slice}"
+    );
     let crop_path = grip_fail.get("crop").as_str();
-    assert!(Path::new(crop_path).is_file(), "VLM anomaly crop not written to disk: {crop_path}");
+    assert!(
+        Path::new(crop_path).is_file(),
+        "VLM anomaly crop not written to disk: {crop_path}"
+    );
     assert!(fs::metadata(crop_path).unwrap().len() > 200);
-    assert_eq!(fs::read(&glb).unwrap(), glb_before, "QA must never mutate the scene");
+    assert_eq!(
+        fs::read(&glb).unwrap(),
+        glb_before,
+        "QA must never mutate the scene"
+    );
 
     // tool describe --json schema coverage for Stage 2 options
     let desc_out = Command::new(self::bin())
@@ -834,6 +922,9 @@ fn scenario_d_grip_drift_surface_contact_vlm_crops_and_51f_perf() {
         "\"escape_vector_cm\"",
         "\"palm_clearance_cm_delta\"",
     ] {
-        assert!(desc_s.contains(kw), "tool describe --json missing Stage 2 schema option {kw}");
+        assert!(
+            desc_s.contains(kw),
+            "tool describe --json missing Stage 2 schema option {kw}"
+        );
     }
 }

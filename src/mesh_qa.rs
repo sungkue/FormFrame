@@ -1236,9 +1236,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 (lo[2] + hi[2]) * 0.5,
             ]
         };
-        let main_center = comps
-            .first()
-            .map(|c| center_of(c.lo, c.hi));
+        let main_center = comps.first().map(|c| center_of(c.lo, c.hi));
         if health.non_manifold_edges > 0 {
             issues.push(crate::gate::GateIssue::target(
                 "non_manifold_edges",

@@ -47,10 +47,17 @@ impl ExploreResult {
             ax.insert(k.to_string(), st(name));
         }
         m.insert("axes".to_string(), J::Obj(ax));
-        let grid = self.axis_values.iter().map(|v| arr(v.iter().map(|&x| J::Num(round4(x)))));
+        let grid = self
+            .axis_values
+            .iter()
+            .map(|v| arr(v.iter().map(|&x| J::Num(round4(x)))));
         m.insert("grid".to_string(), arr(grid));
         if !self.flags.is_empty() {
-            let f = self.flags.iter().map(|(c, codes)| (c.to_string(), arr(codes.iter().map(|&k| st(k))))).collect();
+            let f = self
+                .flags
+                .iter()
+                .map(|(c, codes)| (c.to_string(), arr(codes.iter().map(|&k| st(k)))))
+                .collect();
             m.insert("flags".to_string(), J::Obj(f));
         }
         m.insert("hint_cell".to_string(), self.hint_cell.map_or(J::Null, num));
@@ -63,10 +70,17 @@ impl ExploreResult {
         let mut params: Vec<(String, J)> = self
             .axes
             .iter()
-            .filter_map(|a| c.iter().find(|(n, _)| n == a).map(|(n, v)| (n.clone(), J::Num(*v as f64))))
+            .filter_map(|a| {
+                c.iter()
+                    .find(|(n, _)| n == a)
+                    .map(|(n, v)| (n.clone(), J::Num(*v as f64)))
+            })
             .collect();
         params.sort_by(|a, b| a.0.cmp(&b.0)); // canonical order, same as a fragment read back from JSON
-        Some(PatchFragment { scope: scope.to_string(), params })
+        Some(PatchFragment {
+            scope: scope.to_string(),
+            params,
+        })
     }
 
     /// Writes `dir/cell-{n}.patch.json` for every cell; paths in cell order.
@@ -87,7 +101,8 @@ impl ExploreResult {
 const TILE_W: usize = 256;
 
 pub fn sheet_path(root: &Path, shard_id_hex: &str, step: u32) -> PathBuf {
-    root.join("explore").join(format!("sheet_{shard_id_hex}_s{step}.png"))
+    root.join("explore")
+        .join(format!("sheet_{shard_id_hex}_s{step}.png"))
 }
 
 /// Three distinct in-range values around `cur`. A window that pokes past a bound is shifted inward
@@ -95,7 +110,11 @@ pub fn sheet_path(root: &Path, shard_id_hex: &str, step: u32) -> PathBuf {
 fn axis_values(spec: &ParamSpec, cur: f32) -> [f32; 3] {
     let (lo, hi) = (spec.min, spec.max);
     let log = spec.log_scale && lo > 0.0 && cur > 0.0;
-    let k = if log { (1.0 + 4.0 * spec.jnd_step / cur).max(1.5) } else { 1.0 };
+    let k = if log {
+        (1.0 + 4.0 * spec.jnd_step / cur).max(1.5)
+    } else {
+        1.0
+    };
     let s = (2.0 * spec.jnd_step).max((hi - lo) / 6.0);
     let at = |c: f32, n: f32| if log { c * k.powf(n) } else { c + n * s };
     let mut centre = cur.clamp(lo, hi);
@@ -109,7 +128,11 @@ fn axis_values(spec: &ParamSpec, cur: f32) -> [f32; 3] {
     if v[0] < v[1] && v[1] < v[2] {
         return v;
     }
-    let mid = if log { (lo * hi).sqrt() } else { 0.5 * (lo + hi) };
+    let mid = if log {
+        (lo * hi).sqrt()
+    } else {
+        0.5 * (lo + hi)
+    };
     [lo, mid, hi]
 }
 
@@ -137,7 +160,10 @@ pub fn explore(
     let values: Vec<[f32; 3]> = axes
         .iter()
         .map(|a| {
-            let cur = base.iter().find(|(n, _)| *n == a.name).map_or(a.default, |p| p.1);
+            let cur = base
+                .iter()
+                .find(|(n, _)| *n == a.name)
+                .map_or(a.default, |p| p.1);
             axis_values(a, cur)
         })
         .collect();
@@ -162,20 +188,37 @@ pub fn explore(
     let flagged = |i: usize| !evals[i].report.is_ok();
     let flags: Vec<(usize, Vec<&'static str>)> = (0..count)
         .filter(|&i| flagged(i))
-        .map(|i| (i + 1, evals[i].report.violations.iter().map(|v| v.code).collect()))
+        .map(|i| {
+            (
+                i + 1,
+                evals[i].report.violations.iter().map(|v| v.code).collect(),
+            )
+        })
         .collect();
     let dist = |i: usize| (i / 3).abs_diff(1) + (i % 3).abs_diff(1);
-    let sev = |i: usize| evals[i].report.violations.iter().map(|v| v.score).sum::<f32>();
+    let sev = |i: usize| {
+        evals[i]
+            .report
+            .violations
+            .iter()
+            .map(|v| v.score)
+            .sum::<f32>()
+    };
     let mut hint: Option<usize> = None;
     if (0..count).any(|i| !flagged(i)) {
         for i in (0..count).filter(|&i| !flagged(i)) {
-            if hint.is_none_or(|b| evals[i].score > evals[b].score || (evals[i].score == evals[b].score && dist(i) < dist(b))) {
+            if hint.is_none_or(|b| {
+                evals[i].score > evals[b].score
+                    || (evals[i].score == evals[b].score && dist(i) < dist(b))
+            }) {
                 hint = Some(i);
             }
         }
     } else {
         for i in 0..count {
-            if hint.is_none_or(|b| sev(i) < sev(b) || (sev(i) == sev(b) && evals[i].score > evals[b].score)) {
+            if hint.is_none_or(|b| {
+                sev(i) < sev(b) || (sev(i) == sev(b) && evals[i].score > evals[b].score)
+            }) {
                 hint = Some(i);
             }
         }
@@ -184,7 +227,11 @@ pub fn explore(
     // Tiles keep the shot's aspect ratio (first thumb), TILE_W wide, so the sheet never distorts the frame.
     let cols = count.min(3);
     let rows = count.div_ceil(3);
-    let aspect = evals.iter().filter_map(|e| e.thumb.as_ref()).find(|t| t.w > 0 && t.h > 0).map_or(1.0, |t| t.h as f32 / t.w as f32);
+    let aspect = evals
+        .iter()
+        .filter_map(|e| e.thumb.as_ref())
+        .find(|t| t.w > 0 && t.h > 0)
+        .map_or(1.0, |t| t.h as f32 / t.w as f32);
     let (tw, th_px) = (TILE_W, ((TILE_W as f32 * aspect).round() as usize).max(1));
     let mut sheet = Image::new(cols * tw, rows * th_px);
     for (i, ev) in evals.iter().enumerate() {
@@ -193,7 +240,11 @@ pub fn explore(
             for y in 0..th_px {
                 for x in 0..tw {
                     let s = 3 * ((y * th.h / th_px) * th.w + x * th.w / tw);
-                    t.put(x as i32, y as i32, [th.rgb[s], th.rgb[s + 1], th.rgb[s + 2]]);
+                    t.put(
+                        x as i32,
+                        y as i32,
+                        [th.rgb[s], th.rgb[s + 1], th.rgb[s + 2]],
+                    );
                 }
             }
         }
@@ -248,15 +299,25 @@ mod tests {
             });
         }
         let score = -(g - 2.0).powi(2) - (f.ln() - 6f32.ln()).powi(2);
-        CellEval { report, score, thumb: None }
+        CellEval {
+            report,
+            score,
+            thumb: None,
+        }
     }
 
     fn axes2() -> Vec<ParamSpec> {
-        vec![spec("gain", 0.0, 18.0, 3.0, 0.1, false), spec("falloff", 1.0, 20.0, 6.0, 0.5, true)]
+        vec![
+            spec("gain", 0.0, 18.0, 3.0, 0.1, false),
+            spec("falloff", 1.0, 20.0, 6.0, 0.5, true),
+        ]
     }
 
     fn flagged_cells(r: &ExploreResult) -> Vec<usize> {
-        (0..9).filter(|&i| get(&r.cells[i], "gain") > 4.0).map(|i| i + 1).collect()
+        (0..9)
+            .filter(|&i| get(&r.cells[i], "gain") > 4.0)
+            .map(|i| i + 1)
+            .collect()
     }
 
     #[test]
@@ -269,7 +330,11 @@ mod tests {
         assert!(r.flags.iter().all(|f| f.1 == vec!["SKIRT_SPILL_EXCEEDED"]));
         let best = (1..=9)
             .filter(|i| !expect.contains(i))
-            .max_by(|&a, &b| mock(&r.cells[a - 1]).score.total_cmp(&mock(&r.cells[b - 1]).score))
+            .max_by(|&a, &b| {
+                mock(&r.cells[a - 1])
+                    .score
+                    .total_cmp(&mock(&r.cells[b - 1]).score)
+            })
             .unwrap();
         assert_eq!(r.hint_cell, Some(best));
         assert_eq!(r.axes, vec!["gain", "falloff"]);
@@ -311,7 +376,8 @@ mod tests {
         assert_eq!(paths.len(), 9);
         for (i, p) in paths.iter().enumerate() {
             let text = std::fs::read_to_string(p).unwrap();
-            let back = PatchFragment::from_json(&crate::json::parse(text.as_bytes()).unwrap()).unwrap();
+            let back =
+                PatchFragment::from_json(&crate::json::parse(text.as_bytes()).unwrap()).unwrap();
             assert_eq!(Some(back), r.cell_patch(i + 1, "sc"));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -331,14 +397,21 @@ mod tests {
         let r = explore(&[], &axes2(), &mut |p| {
             let mut c = mock(p);
             let sev = get(p, "gain");
-            c.report.violations =
-                vec![ProbeViolation { code: "SKIRT_SPILL_EXCEEDED", score: sev, detail: String::new() }];
+            c.report.violations = vec![ProbeViolation {
+                code: "SKIRT_SPILL_EXCEEDED",
+                score: sev,
+                detail: String::new(),
+            }];
             c
         });
         assert_eq!(r.flags.len(), 9);
         assert_eq!(r.cells.len(), 9);
         let hint = r.hint_cell.unwrap();
-        let min = r.cells.iter().map(|c| get(c, "gain")).fold(f32::MAX, f32::min);
+        let min = r
+            .cells
+            .iter()
+            .map(|c| get(c, "gain"))
+            .fold(f32::MAX, f32::min);
         assert_eq!(get(&r.cells[hint - 1], "gain"), min);
     }
 
@@ -360,7 +433,9 @@ mod tests {
         let v = axis_values(&spec("glow_gain", 0.1, 8.0, 7.9, 0.79, true), 7.9);
         assert!(v[0] < v[1] && v[1] < v[2] && v[2] <= 8.0, "{v:?}");
         // A range narrower than the window spreads evenly.
-        assert_eq!(axis_values(&spec("vignette", 0.0, 1.0, 0.5, 2.0, false), 0.5), [0.0, 0.5, 1.0]);
+        assert_eq!(
+            axis_values(&spec("vignette", 0.0, 1.0, 0.5, 2.0, false), 0.5),
+            [0.0, 0.5, 1.0]
+        );
     }
-
 }

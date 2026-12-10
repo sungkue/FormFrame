@@ -5,7 +5,7 @@ Thank you for your interest in contributing to FormFrame!
 ## Core Engineering Principles
 
 1. **Zero external Cargo crates**: Keep `Cargo.toml` dependency-free (`std` + minimal OS FFI for Win32 / macOS CoreText·CoreGraphics / POSIX libc only). Small binary size, instant offline builds, and zero supply-chain drift are core features.
-2. **GPU 0% / Deterministic CPU pipeline**: All rendering, skinning, secondary physics, silhouette fitting, and VFX run deterministically on the CPU with no GPU driver requirement.
+2. **Auto GPU-first with deterministic CPU fallback**: Default `--renderer auto` probes zero-crate dynamic OpenGL 3.3+ (`WGL` on Windows, `EGL` on Linux) first and falls back cleanly to CPU without error; explicit `--renderer cpu` uses 0 bytes VRAM and provides bit-deterministic rendering. New features must preserve CPU fallback parity except explicitly GPU-only features (such as `custom_shader`).
 3. **JSON-first & Schema-verified**: Every operation and option must be declared in `job.schema.json` (exposed via `formframe tool describe --json`) and documented in `AGENTS.md` and `README.md`.
 4. **Atomic outputs**: Never silently overwrite existing output files; fail cleanly or require a new path / batch `version`.
 5. **Clean-room original code (no copied third-party source)**: Because FormFrame supports dual-licensing (and potential future game-engine runtime licensing), all code must be original clean-room Rust written from mathematical principles and algorithms—never copied or directly ported from external GPL/AGPL/LGPL or proprietary codebases.
@@ -15,12 +15,13 @@ Thank you for your interest in contributing to FormFrame!
 Prerequisites (Windows x64, macOS, or Linux):
 - Rust toolchain (Edition 2024)
 - Python 3 (for test fixtures in `tests/`)
-- `ffmpeg` and `ffprobe` on `PATH`
+- `ffmpeg` and `ffprobe` (5.1+) on `PATH`
 
 Run the full check suite before opening a PR:
 
 ```powershell
 cargo fmt --all -- --check
+cargo clippy --all-targets --offline
 cargo test --offline --release
 cargo build --release --offline
 ```

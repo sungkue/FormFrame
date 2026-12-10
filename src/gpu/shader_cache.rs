@@ -3,8 +3,8 @@ use super::gl::{GLuint, Gl};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// Bump to invalidate every existing key and disk entry.
@@ -121,7 +121,9 @@ fn read_entry(dir: &Path, key: u128) -> Option<(u32, Vec<u8>)> {
 }
 
 fn prune(dir: &Path, now: SystemTime) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let path = e.path();
         let max_age = match path.extension().and_then(|x| x.to_str()) {
@@ -218,7 +220,10 @@ mod tests {
     fn uniform_value_change_keeps_key() {
         // uniform values are not part of the GLSL text, so identical sources -> identical key
         let fs = "uniform float u_gain; void main(){}";
-        assert_eq!(cache_key("d", "v", fs), cache_key("d", "v", &fs.to_string()));
+        assert_eq!(
+            cache_key("d", "v", fs),
+            cache_key("d", "v", &fs.to_string())
+        );
     }
 
     #[test]

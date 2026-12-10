@@ -1,5 +1,10 @@
 mod common;
-use common::{bin, extract_str, json_quote, run_json, TempDir, png::decode_png_rgb24};
+use common::{
+    TempDir, bin, extract_str,
+    glb::{PbrMat, SceneGlbBuilder},
+    png::decode_png_rgb24,
+    run_json,
+};
 
 use std::{
     fs,
@@ -11,18 +16,25 @@ use std::{
 
 fn build_test_scene(dir: &Path) -> PathBuf {
     let glb = dir.join("scene.glb");
-    let src_forma = r#"
-pedestal = cyl(0.55, 0.14) | move(0, 0.07, 0) | mat("stone", color=(0.35, 0.36, 0.40), metallic=0.0, roughness=0.8)
-body = box(0.32, 0.85, 0.24) | bevel(sharp, 0.02) | move(0, 0.56, 0) | mat("armor", color=(0.72, 0.74, 0.78), metallic=0.85, roughness=0.28)
-blade = box(0.06, 0.92, 0.03) | move(0.34, 0.92, 0.1) | mat("steel", color=(0.82, 0.86, 0.94), metallic=0.95, roughness=0.18)
-s = pedestal | add(body) | add(blade)
-"#;
-    let forma_job = format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
-        glb.to_string_lossy().replace('\\', "\\\\"),
-        json_quote(src_forma)
+    let mut b = SceneGlbBuilder::new();
+    b.add_cylinder(
+        [0.0, 0.07, 0.0],
+        0.55,
+        0.14,
+        24,
+        &PbrMat::new("stone", [0.35, 0.36, 0.40], 0.0, 0.8),
     );
-    run_json(&forma_job);
+    b.add_box(
+        [0.0, 0.56, 0.0],
+        [0.32, 0.85, 0.24],
+        &PbrMat::new("armor", [0.72, 0.74, 0.78], 0.85, 0.28),
+    );
+    b.add_box(
+        [0.34, 0.92, -0.1],
+        [0.06, 0.92, 0.03],
+        &PbrMat::new("steel", [0.82, 0.86, 0.94], 0.95, 0.18),
+    );
+    fs::write(&glb, b.build()).unwrap();
     glb
 }
 
@@ -72,7 +84,10 @@ fn explicit_cpu_and_auto_default_renderer_modes() {
     eprintln!("default renderer resolved -> renderer={used}, fallback={fb:?}");
     match used {
         "gpu" => assert!(extract_str(&default_out, "gpu_device").is_some()),
-        "cpu" => assert!(fb.is_some(), "auto CPU fallback must report renderer_fallback"),
+        "cpu" => assert!(
+            fb.is_some(),
+            "auto CPU fallback must report renderer_fallback"
+        ),
         other => panic!("unexpected renderer {other}"),
     }
 
@@ -118,7 +133,11 @@ fn concurrent_default_renderer_sequences_wait_for_the_gpu() {
     let tmp = TempDir::new("gpu_concurrent");
     let model = build_test_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
-    let root = tmp.path().join("batch").to_string_lossy().replace('\\', "\\\\");
+    let root = tmp
+        .path()
+        .join("batch")
+        .to_string_lossy()
+        .replace('\\', "\\\\");
     let actions: Vec<String> = [0, 45, 90, 135]
         .iter()
         .map(|yaw| {
@@ -146,11 +165,17 @@ fn concurrent_default_renderer_sequences_wait_for_the_gpu() {
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
-    assert_eq!(stdout.matches(r#""status":"executed""#).count(), 4, "{stdout}");
+    assert_eq!(
+        stdout.matches(r#""status":"executed""#).count(),
+        4,
+        "{stdout}"
+    );
     for yaw in [0, 45, 90, 135] {
-        let receipt = tmp.path().join(format!("batch/v{yaw}/v1/steps/seq.receipt.json"));
+        let receipt = tmp
+            .path()
+            .join(format!("batch/v{yaw}/v1/steps/seq.receipt.json"));
         let receipt = fs::read_to_string(receipt).unwrap();
-        assert!(!receipt.contains("GPU busy with another shot"), "{receipt}");
+        assert!(!receipt.contains("GPU busy"), "{receipt}");
     }
 }
 
@@ -321,19 +346,29 @@ fn gpu_540x960_video_benchmark() {
 fn gpu_near_plane_spanning_corridor_not_clipped() {
     let tmp = TempDir::new("gpu_near_clip");
     let glb = tmp.path().join("corridor.glb");
-    let src_forma = r#"
-floor = box(3.2, 60.0, 0.2, at=(0.0, 20.0, -0.1)) | mat("floor_mat", color=(0.55, 0.58, 0.62), roughness=0.8)
-wall_l = box(0.2, 60.0, 3.0, at=(-1.7, 20.0, 1.5)) | mat("wall_l_mat", color=(0.75, 0.72, 0.64), roughness=0.85)
-wall_r = box(0.2, 60.0, 3.0, at=(1.7, 20.0, 1.5)) | mat("wall_r_mat", color=(0.68, 0.76, 0.70), roughness=0.85)
-ceiling = box(3.2, 60.0, 0.2, at=(0.0, 20.0, 3.1)) | mat("ceil_mat", color=(0.62, 0.64, 0.68), roughness=0.9)
-s = floor | add(wall_l) | add(wall_r) | add(ceiling)
-"#;
-    let forma_job = format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
-        glb.to_string_lossy().replace('\\', "\\\\"),
-        json_quote(src_forma)
+    let mut b = SceneGlbBuilder::new();
+    // Forma Z-up (x, y, z) maps to glTF Y-up (x, z, -y)
+    b.add_box(
+        [0.0, -0.1, -20.0],
+        [3.2, 0.2, 60.0],
+        &PbrMat::new("floor_mat", [0.55, 0.58, 0.62], 0.0, 0.8),
     );
-    run_json(&forma_job);
+    b.add_box(
+        [-1.7, 1.5, -20.0],
+        [0.2, 3.0, 60.0],
+        &PbrMat::new("wall_l_mat", [0.75, 0.72, 0.64], 0.0, 0.85),
+    );
+    b.add_box(
+        [1.7, 1.5, -20.0],
+        [0.2, 3.0, 60.0],
+        &PbrMat::new("wall_r_mat", [0.68, 0.76, 0.70], 0.0, 0.85),
+    );
+    b.add_box(
+        [0.0, 3.1, -20.0],
+        [3.2, 0.2, 60.0],
+        &PbrMat::new("ceil_mat", [0.62, 0.64, 0.68], 0.0, 0.9),
+    );
+    fs::write(&glb, b.build()).unwrap();
     let model_s = glb.to_string_lossy().replace('\\', "\\\\");
 
     let probe_png = tmp.path().join("probe.png");

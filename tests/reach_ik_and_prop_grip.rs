@@ -440,7 +440,6 @@ fn has_failure(gate: &Val, metric: &str) -> bool {
         .any(|f| f.get("metric").as_str() == metric)
 }
 
-
 /// Run `clip-edit` (+ optional gate) and return (full result, wall ms).
 fn clip_edit(
     src: &Path,

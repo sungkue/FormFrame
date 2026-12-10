@@ -293,11 +293,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
     if dry_mass <= 0.0 || dry_mass > mass || burn_rate < 0.0 {
         return fail("invalid 6dof dry_mass or burn_rate");
     }
-    let inertia = opt_v3(
-        j,
-        "inertia",
-        V(mass * 18.0, mass * 42.0, mass * 32.0),
-    )?;
+    let inertia = opt_v3(j, "inertia", V(mass * 18.0, mass * 42.0, mass * 32.0))?;
     if inertia.0 <= 0.0 || inertia.1 <= 0.0 || inertia.2 <= 0.0 {
         return fail("6dof inertia components must be positive");
     }
@@ -347,10 +343,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
     }
 
     let aero_j = &j["aero"];
-    let aero_default_on = matches!(
-        kind,
-        "runway_takeoff" | "glideslope_landing" | "reentry"
-    );
+    let aero_default_on = matches!(kind, "runway_takeoff" | "glideslope_landing" | "reentry");
     let aero_enabled = if *aero_j == J::Null {
         aero_default_on
     } else {
@@ -480,8 +473,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                 initial.pos = bodies[0].pos + r_rel;
                 initial.vel = tangent * speed;
             }
-            let att_mode =
-                parse_attitude_mode(&j["attitude_mode"], AttitudeMode::Prograde)?;
+            let att_mode = parse_attitude_mode(&j["attitude_mode"], AttitudeMode::Prograde)?;
             let bank_deg = j["bank_deg"].opt_f(0.0)?;
             let alpha_deg = j["alpha_deg"].opt_f(0.0)?;
             if j["rot_deg"] == J::Null {
@@ -514,11 +506,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             let yaw_deg = j["yaw_deg"].opt_f(0.0)?;
             let yr = yaw_deg.to_radians();
             // Horizontal forward unit direction derived from forward_axis yawed about +Y.
-            let fwd0 = axes.quat_from_world_dir(
-                V(-yr.sin(), 0.0, -yr.cos()),
-                V::Y,
-                0.0,
-            );
+            let fwd0 = axes.quat_from_world_dir(V(-yr.sin(), 0.0, -yr.cos()), V::Y, 0.0);
             let fwd_dir = fwd0.rot(axes.fwd);
             if j["pos"] == J::Null {
                 initial.pos = V(0.0, gy + ground.gear_height, 0.0);
@@ -626,8 +614,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             let dist_init = speed0 * approach_t * 0.92;
             let vel_dir = (fwd_horiz * glide_rad.cos() - V::Y * glide_rad.sin()).unit();
             if j["pos"] == J::Null {
-                initial.pos = td_point
-                    - fwd_horiz * (dist_init * glide_rad.cos())
+                initial.pos = td_point - fwd_horiz * (dist_init * glide_rad.cos())
                     + V::Y * (gy + ground.gear_height + dist_init * glide_rad.sin());
             }
             if j["vel"] == J::Null {
@@ -853,13 +840,19 @@ fn eval_command(keys: &[CommandKey], t: f64) -> CommandKey {
         force_local: a.force_local.lerp(b.force_local, s),
         force_world: a.force_world.lerp(b.force_world, s),
         torque_local: a.torque_local.lerp(b.torque_local, s),
-        attitude_mode: if u < 0.5 { a.attitude_mode } else { b.attitude_mode },
+        attitude_mode: if u < 0.5 {
+            a.attitude_mode
+        } else {
+            b.attitude_mode
+        },
         pitch_deg: lerp_f(a.pitch_deg, b.pitch_deg),
         bank_deg: lerp_f(a.bank_deg, b.bank_deg),
         yaw_deg: lerp_f(a.yaw_deg, b.yaw_deg),
         alpha_deg: lerp_f(a.alpha_deg, b.alpha_deg),
         target_dir: a.target_dir.lerp(b.target_dir, s).unit(),
-        on_ground_align: a.on_ground_align && b.on_ground_align || (a.on_ground_align && u < 0.5) || (b.on_ground_align && u >= 0.5),
+        on_ground_align: a.on_ground_align && b.on_ground_align
+            || (a.on_ground_align && u < 0.5)
+            || (b.on_ground_align && u >= 0.5),
     }
 }
 
@@ -1011,7 +1004,9 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
                 1.0
             };
             let cl = (cfg.aero.cl0 + cfg.aero.cl_alpha * alpha) * spoiler_dump;
-            let cd = cfg.aero.cd0 + cfg.aero.k_ind * cl * cl + if on_ground { cmd.brake * 0.18 } else { 0.0 };
+            let cd = cfg.aero.cd0
+                + cfg.aero.k_ind * cl * cl
+                + if on_ground { cmd.brake * 0.18 } else { 0.0 };
             let drag = v_dir * (-q_bar * cfg.aero.wing_area * cd);
 
             let wing_r = st.q.rot(cfg.axes.right);
@@ -1026,11 +1021,13 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
             f_world = f_world + drag + lift + side;
 
             if cfg.aero.cm_alpha.abs() > 0.0 || cfg.aero.cn_beta.abs() > 0.0 {
-                let pitch_tau = cfg.axes.right * (-q_bar * cfg.aero.wing_area * cfg.aero.cm_alpha * alpha);
+                let pitch_tau =
+                    cfg.axes.right * (-q_bar * cfg.aero.wing_area * cfg.aero.cm_alpha * alpha);
                 let yaw_tau = cfg.axes.up * (q_bar * cfg.aero.wing_area * cfg.aero.cn_beta * beta);
                 tau_body = tau_body + pitch_tau + yaw_tau;
             }
-            let damp_scale = (rho / cfg.aero.rho0.max(1e-6)).clamp(0.0, 2.0) * (speed / 60.0).min(2.0);
+            let damp_scale =
+                (rho / cfg.aero.rho0.max(1e-6)).clamp(0.0, 2.0) * (speed / 60.0).min(2.0);
             tau_body = tau_body
                 - V(
                     st.omega.0 * cfg.aero.damp_rate.0 * damp_scale,
@@ -1141,8 +1138,16 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
                 s: V(1.0, 1.0, 1.0),
             },
         ));
-        bmin = V(bmin.0.min(state.pos.0), bmin.1.min(state.pos.1), bmin.2.min(state.pos.2));
-        bmax = V(bmax.0.max(state.pos.0), bmax.1.max(state.pos.1), bmax.2.max(state.pos.2));
+        bmin = V(
+            bmin.0.min(state.pos.0),
+            bmin.1.min(state.pos.1),
+            bmin.2.min(state.pos.2),
+        );
+        bmax = V(
+            bmax.0.max(state.pos.0),
+            bmax.1.max(state.pos.1),
+            bmax.2.max(state.pos.2),
+        );
 
         let (k1, grounded, hflux) = eval_derivs(&cfg, state, t);
         if grounded && !was_grounded && step > 2 && touchdown_s.is_none() {
@@ -1174,15 +1179,14 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
             pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
             vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
             q: Q(
-                state.q.0
-                    + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
-                state.q.1
-                    + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
+                state.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
+                state.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
             )
             .unit(),
             omega: state.omega
                 + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
-            mass: (state.mass + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
+            mass: (state.mass
+                + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
                 .max(cfg.dry_mass),
         };
     }
@@ -1190,7 +1194,13 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
     let fps = qa_fps.max(1.0);
     let n_frames = (cfg.duration_s * fps).round().max(1.0) as usize + 1;
     let frame_pts: Vec<V> = (0..n_frames)
-        .map(|f| samples[(f as f64 / fps / DT).round().min(samples.len() as f64 - 1.0) as usize].1.t)
+        .map(|f| {
+            samples[(f as f64 / fps / DT)
+                .round()
+                .min(samples.len() as f64 - 1.0) as usize]
+                .1
+                .t
+        })
         .collect();
     let arc = analyze_trajectory(&frame_pts, fps, &BTreeSet::new());
 

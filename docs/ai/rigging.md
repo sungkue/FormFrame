@@ -1,6 +1,6 @@
 # FormFrame Domain Guide: `rigging` (2 ops)
 
-> **CLI 드릴다운**: `formframe tool domain rigging --json` | `formframe tool describe --op <op> [--fields a,b] --json` | `formframe tool template auto_rig_and_inspect --json`
+> **CLI 드릴다운**: `formframe tool domain rigging --json` | `formframe tool describe --op <op> [--fields a,b.c] [--full] --json` | `formframe tool template auto_rig_and_inspect --json`
 > **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [골격·스킨 변형](craft/rigging/skeleton-skin-deform.md) · [의상·소켓 부착](craft/rigging/apparel-and-sockets.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
 
 ## 소속 명령 (2개)

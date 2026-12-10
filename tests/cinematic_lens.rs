@@ -1,21 +1,39 @@
 mod common;
 
-use common::{TempDir, extract_str, json_quote, png::decode_png_rgb24, run_json};
-use std::path::{Path, PathBuf};
+use common::{
+    TempDir, extract_str,
+    glb::{PbrMat, SceneGlbBuilder},
+    png::decode_png_rgb24,
+    run_json,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn build_hero_scene(dir: &Path) -> PathBuf {
     let glb = dir.join("hero_tower.glb");
-    let forma = r#"
-base = cyl(0.9, 0.2) | move(0, 0.1, 0) | mat("stone", color=(0.24, 0.25, 0.28), metallic=0.05, roughness=0.82)
-tower = box(0.42, 1.4, 0.42) | bevel(sharp, 0.03) | move(0, 0.9, 0) | mat("steel", color=(0.76, 0.78, 0.82), metallic=0.88, roughness=0.22)
-beacon = sphere(0.14) | move(0, 1.72, 0) | mat("ember", color=(1.0, 0.65, 0.25), metallic=0.1, roughness=0.2)
-s = base | add(tower) | add(beacon)
-"#;
-    run_json(&format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
-        glb.to_string_lossy().replace('\\', "\\\\"),
-        json_quote(forma)
-    ));
+    let mut b = SceneGlbBuilder::new();
+    b.add_cylinder(
+        [0.0, 0.1, 0.0],
+        0.9,
+        0.2,
+        24,
+        &PbrMat::new("stone", [0.24, 0.25, 0.28], 0.05, 0.82),
+    );
+    b.add_box(
+        [0.0, 0.9, 0.0],
+        [0.42, 1.4, 0.42],
+        &PbrMat::new("steel", [0.76, 0.78, 0.82], 0.88, 0.22),
+    );
+    b.add_sphere(
+        [0.0, 1.72, 0.0],
+        0.14,
+        12,
+        18,
+        &PbrMat::new("ember", [1.0, 0.65, 0.25], 0.1, 0.2),
+    );
+    fs::write(&glb, b.build()).unwrap();
     glb
 }
 

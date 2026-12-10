@@ -90,9 +90,22 @@ impl ProbeReport {
             return obj([("probe", st("ok"))]);
         }
         let patch = |p: &SuggestedPatch| {
-            obj([("param", st(&p.param)), ("from", J::Num(p.from as f64)), ("to", J::Num(p.to as f64)), ("reason", st(&p.reason))])
+            obj([
+                ("param", st(&p.param)),
+                ("from", J::Num(p.from as f64)),
+                ("to", J::Num(p.to as f64)),
+                ("reason", st(&p.reason)),
+            ])
         };
-        let mut out = obj([("probe", J::Obj(self.violations.iter().map(|v| (v.code.to_owned(), J::Num(v.score as f64))).collect()))]);
+        let mut out = obj([(
+            "probe",
+            J::Obj(
+                self.violations
+                    .iter()
+                    .map(|v| (v.code.to_owned(), J::Num(v.score as f64)))
+                    .collect(),
+            ),
+        )]);
         if !self.suggested_patches.is_empty() {
             out["suggested_patches"] = arr(self.suggested_patches.iter().take(2).map(patch));
         }
@@ -140,7 +153,9 @@ pub trait TunableDomain {
 
 /// FNV-1a 64: stable across Rust versions, so it is safe for persisted keys and file names.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Parallel-worker isolation key (16 hex): scene stem + explicit `--scope`, else the sorted names of the params
@@ -166,13 +181,26 @@ pub struct PatchFragment {
 impl PatchFragment {
     pub fn to_json(&self) -> J {
         J::Obj(
-            [("scope".to_string(), st(&self.scope)), ("params".to_string(), J::Obj(self.params.iter().cloned().collect()))]
-                .into_iter()
-                .collect(),
+            [
+                ("scope".to_string(), st(&self.scope)),
+                (
+                    "params".to_string(),
+                    J::Obj(self.params.iter().cloned().collect()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
         )
     }
     pub fn from_json(j: &J) -> R<Self> {
-        Ok(Self { scope: j["scope"].s()?.to_string(), params: j["params"].obj()?.iter().map(|(k, v)| (k.clone(), v.clone())).collect() })
+        Ok(Self {
+            scope: j["scope"].s()?.to_string(),
+            params: j["params"]
+                .obj()?
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        })
     }
 }
 
@@ -189,7 +217,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> R<()> {
     }
     // Threads of one process can share a nanosecond; the counter keeps their temp names apart.
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.{nanos}.{seq}.tmp", std::process::id()));
@@ -205,7 +235,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> R<()> {
     }
     let Err(e) = res else { return Ok(()) };
     // Windows refuses a rename over a file another process holds open; the direct overwrite trades tear-safety for not losing the write.
-    let res = if e.kind() == std::io::ErrorKind::PermissionDenied { std::fs::write(path, bytes) } else { Err(e) };
+    let res = if e.kind() == std::io::ErrorKind::PermissionDenied {
+        std::fs::write(path, bytes)
+    } else {
+        Err(e)
+    };
     let _ = std::fs::remove_file(&tmp);
     res.map_err(|e| format!("atomic_write {}: {e}", path.display()).into())
 }

@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: formframe.exe
+            archive: formframe-windows-x64.zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: formframe
+            archive: formframe-macos-arm64.tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: formframe
+            archive: formframe-linux-x64.tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --offline
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/bundle | Out-Null
+          Copy-Item "target/release/${{ matrix.bin_name }}" dist/bundle/
+          Copy-Item LICENSE, LICENSE-COMMERCIAL.md, THIRD_PARTY_NOTICES.md dist/bundle/
+          Compress-Archive -Path dist/bundle/* -DestinationPath "dist/${{ matrix.archive }}"
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/bundle
+          cp "target/release/${{ matrix.bin_name }}" dist/bundle/
+          cp LICENSE LICENSE-COMMERCIAL.md THIRD_PARTY_NOTICES.md dist/bundle/
+          tar -C dist/bundle -czf "dist/${{ matrix.archive }}" .
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

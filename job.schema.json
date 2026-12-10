@@ -15942,7 +15942,7 @@
         ]
       }
     },
-    "describe": "formframe tool index --json | formframe tool domain <domain> --json | formframe tool describe --op <op> [--fields a,b] --json | formframe tool template <op|workflow> --json (full legacy schema: formframe tool describe --json)",
+    "describe": "formframe tool index --json | formframe tool domain <domain> --json | formframe tool describe --op <op> [--fields a,b.c] [--full] --json | formframe tool template <op|workflow> --json (full legacy schema: formframe tool describe --json)",
     "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
     "dry_run": "formframe batch --dry-run --json manifest.json",
     "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--pin|--no-pin] [--pipe NAME]",

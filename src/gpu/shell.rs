@@ -304,16 +304,18 @@ pub(crate) fn render_views(
     gl.bind_framebuffer(fbo);
     let color_tex = gl.gen_texture();
     gl.bind_texture(GL_TEXTURE_2D, color_tex);
-    gl.tex_image_2d(
-        GL_TEXTURE_2D,
-        0,
-        GL_RGBA8 as i32 as u32,
-        cell_size,
-        cell_size,
-        GL_RGBA,
-        GL_UNSIGNED_BYTE,
-        null(),
-    );
+    unsafe {
+        gl.tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8 as i32 as u32,
+            cell_size,
+            cell_size,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            null(),
+        );
+    }
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -322,16 +324,18 @@ pub(crate) fn render_views(
 
     let depth_tex = gl.gen_texture();
     gl.bind_texture(GL_TEXTURE_2D, depth_tex);
-    gl.tex_image_2d(
-        GL_TEXTURE_2D,
-        0,
-        GL_DEPTH_COMPONENT24,
-        cell_size,
-        cell_size,
-        GL_DEPTH_COMPONENT,
-        GL_FLOAT,
-        null(),
-    );
+    unsafe {
+        gl.tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            GL_DEPTH_COMPONENT24,
+            cell_size,
+            cell_size,
+            GL_DEPTH_COMPONENT,
+            GL_FLOAT,
+            null(),
+        );
+    }
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl.fbo_tex_2d(GL_DEPTH_ATTACHMENT, depth_tex);

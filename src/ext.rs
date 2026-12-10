@@ -206,7 +206,10 @@ pub trait RenderPassHook: Send + Sync {
         false
     }
     fn gpu_required_error(&self) -> String {
-        format!("{} requires the GPU renderer (\"renderer\": \"gpu\")", self.shot_field())
+        format!(
+            "{} requires the GPU renderer (\"renderer\": \"gpu\")",
+            self.shot_field()
+        )
     }
     fn resolve_fields(&self, _job: &mut J, _dir: &Path) -> R<()> {
         Ok(())
@@ -307,10 +310,7 @@ impl ExtensionRegistry {
     pub fn allows_extra_field(&self, field: &str) -> bool {
         self.renders.iter().any(|r| r.shot_field() == field)
             || self.scenes.iter().any(|s| s.shot_field() == field)
-            || self
-                .physics
-                .iter()
-                .any(|p| p.shot_field() == Some(field))
+            || self.physics.iter().any(|p| p.shot_field() == Some(field))
     }
 }
 
