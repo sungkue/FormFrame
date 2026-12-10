@@ -514,6 +514,14 @@ impl Graph {
             } else {
                 len.min(available)
             };
+            if !looping && t["trim"] != J::Null && len > available {
+                adjusted(
+                    &format!("audio_tracks.{k}.trim"),
+                    nums([start, start + len]),
+                    nums([start, start + dur].map(|x| (x * 1000.).round() / 1000.)),
+                    "after_timeline_end",
+                );
+            }
             let repeat = if looping && len < available {
                 format!(
                     ",aloop=loop=-1:size={}",

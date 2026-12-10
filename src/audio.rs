@@ -230,20 +230,28 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
         .filter(|(_, e)| *e >= cutoff)
         .map(|(&p, _)| p as f64 * DT)
         .collect();
+    // times to the ms, other measures to 3 significant digits
+    let ms = |t: f64| J::Num((t * 1000.).round() / 1000.);
+    let sig3 = |x: f64| {
+        if x == 0. {
+            return J::Num(0.);
+        }
+        let k = 10f64.powi(2 - x.abs().log10().floor() as i32);
+        J::Num((x * k).round() / k)
+    };
+    // no tempo found: bpm, beat_period_s and confidence are null, not 0
+    let (bpm, beat_period, confidence) = if period > 0. {
+        (sig3(60. / period), ms(period), sig3((winner.1 / norm).clamp(0., 1.)))
+    } else {
+        (J::Null, J::Null, J::Null)
+    };
     let mut result = obj([
-        ("duration_s", J::Num(duration)),
+        ("duration_s", ms(duration)),
         ("sample_rate", num(RATE)),
         ("fps", J::Num(fps)),
-        ("bpm", J::Num(if period > 0. { 60. / period } else { 0. })),
-        ("beat_period_s", J::Num(period)),
-        (
-            "confidence",
-            J::Num(if period > 0. {
-                (winner.1 / norm).clamp(0., 1.)
-            } else {
-                0.
-            }),
-        ),
+        ("bpm", bpm),
+        ("beat_period_s", beat_period),
+        ("confidence", confidence),
     ]);
     for (name, ts) in [
         ("beats", beats),
@@ -251,7 +259,7 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
         ("onsets", onsets),
         ("energy_peaks", impacts),
     ] {
-        result[format!("{name}_s").as_str()] = arr(ts.iter().copied().map(J::Num));
+        result[format!("{name}_s").as_str()] = arr(ts.iter().map(|&t| ms(t)));
         result[format!("{name}_frames").as_str()] =
             arr(ts.iter().map(|t| num((t * fps).round() as usize)));
     }
@@ -262,12 +270,14 @@ pub fn execute(j: &J) -> R<J> {
     if duration <= 0. {
         return fail("max_duration_s must be positive");
     }
+    let path = j["audio"].s()?;
+    // one hop past the cap tells whether the file goes on
     let mut child = Command::new(crate::render_types::ffmpeg())
         .args(["-nostdin", "-v", "error", "-i"])
-        .arg(Path::new(j["audio"].s()?))
+        .arg(Path::new(path))
         .args([
             "-t",
-            &duration.to_string(),
+            &(duration + DT).to_string(),
             "-vn",
             "-ac",
             "1",
@@ -279,15 +289,30 @@ pub fn execute(j: &J) -> R<J> {
         ])
         .stdout(Stdio::piped())
         .spawn()?;
-    let result = crate::system::encoder(&child)
-        .and_then(|_| analyze(BufReader::new(child.stdout.take().unwrap()), j));
+    let mut capped = BufReader::new(child.stdout.take().unwrap())
+        .take((duration * RATE as f64).round() as u64 * 4);
+    let result = crate::system::encoder(&child).and_then(|_| {
+        let r = analyze(&mut capped, j)?;
+        let mut rest = capped.into_inner();
+        let cut = rest.read(&mut [0u8; 4])? > 0;
+        std::io::copy(&mut rest, &mut std::io::sink())?;
+        Ok((r, cut))
+    });
     if result.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
-    let analysis = result?;
+    let (analysis, cut) = result?;
     if !status.success() {
         return fail("ffmpeg audio decode failed");
+    }
+    if cut {
+        crate::system::adjusted(
+            "audio",
+            st(path),
+            nums([0., analysis["duration_s"].f()?]),
+            "cut_at_max_duration_s",
+        );
     }
     Ok(analysis)
 }
