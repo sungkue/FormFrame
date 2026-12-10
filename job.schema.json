@@ -6799,7 +6799,7 @@
         },
         "state_out": {
           "type": "string",
-          "description": "JSON world snapshot at end_frame: actors (pos, rot_deg, root, clip, clip_time_s), lights, materials, triggers."
+          "description": "JSON world snapshot at end_frame, as rendered: actors (pos, rot_xyzw quaternion, rot_deg [x,y,z] with q = Rz(z)*Ry(y)*Rx(x) like actors[].rot_deg, scale, bones incl. physics, root, clip, clip_time_s), lights, materials, triggers. With passes: [] it is written without rendering."
         },
         "initial_state": {
           "type": "string",
@@ -7661,7 +7661,8 @@
           "type": "string"
         },
         "light_track_out": {
-          "type": "string"
+          "type": "string",
+          "description": "JSON per-frame lights as rendered: key/fill/rim dir (world), color, intensity, ambient, exposure (light_keys and the atmosphere sun applied) plus point_lights/spot_lights."
         },
         "track_space": {
           "enum": [
@@ -8135,7 +8136,7 @@
         },
         "trajectory_out": {
           "type": "string",
-          "description": "JSON path; with --dry-run writes per-frame actor positions/rotations without rendering"
+          "description": "JSON path; per-frame actor pos, rot_xyzw, scale (flight_6dof actors add flight: vel_mps, mass_kg, throttle 0..1, rcs weights +X,-X,+Y,-Y,+Z,-Z) and the camera as in camera_out (pos, target, up, rot_quat, fov_deg, shake_offset). Written while rendering, with passes: [], or alone with --dry-run."
         }
       },
       "required": [
@@ -8181,6 +8182,21 @@
               {
                 "required": [
                   "light_track_out"
+                ]
+              },
+              {
+                "required": [
+                  "trajectory_out"
+                ]
+              },
+              {
+                "required": [
+                  "state_out"
+                ]
+              },
+              {
+                "required": [
+                  "events_out"
                 ]
               },
               {

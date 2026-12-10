@@ -689,9 +689,26 @@ pub fn inherit_actor(state: &J, key: &str, index: usize) -> R<(V, f64, f64)> {
     if s["root"] != J::Null {
         let r = &s["root"];
         Ok((r["pos"].numbers::<3>()?.into(), r["yaw_deg"].f()?, pos.1))
+    } else if s["rot_xyzw"] != J::Null {
+        Ok((pos, heading(Q::from(s["rot_xyzw"].numbers::<4>()?)), pos.1))
     } else {
+        // state files written before `rot_xyzw` stored only the heading, as rot_deg[1]
         Ok((pos, s["rot_deg"].numbers::<3>()?[1], pos.1))
     }
+}
+
+/// Inverse of the `actors[].rot_deg` rotation (`assemble::transform`): `[x, y, z]` degrees with
+/// q = Rz(z) * Ry(y) * Rx(x), y in -90..=90.
+fn euler_deg(q: Q) -> [f64; 3] {
+    let (x, y, z) = (q.rot(V(1., 0., 0.)), q.rot(V::Y), q.rot(V(0., 0., 1.)));
+    let sin_y = (-x.2).clamp(-1., 1.);
+    let [rx, rz] = if sin_y.abs() < 1. - 1e-12 {
+        [y.2.atan2(z.2), x.1.atan2(x.0)]
+    } else {
+        // gimbal lock (y = +-90): only x -+ z is defined, so z is folded into x
+        [(-z.1).atan2(y.1), 0.]
+    };
+    [rx, sin_y.asin(), rz].map(f64::to_degrees)
 }
 
 pub struct ActorView<'a> {
@@ -866,10 +883,12 @@ pub fn look_goals(
     Ok(out)
 }
 
-/// Shot-end world snapshot written by `state_out` and read by `initial_state`.
+/// Shot-end world snapshot written by `state_out` and read by `initial_state`. `poses` are the
+/// rendered actor poses at `end` (physics applied), one per actor.
 #[allow(clippy::too_many_arguments)]
 pub fn snapshot(
     actors: &[ActorView],
+    poses: &[(crate::model::World, M)],
     fx: &WorldFx,
     paints: &[Option<&Materials>],
     lights: &[LocalLight],
@@ -877,16 +896,17 @@ pub fn snapshot(
     fps: f64,
     sim_t: f64,
 ) -> J {
-    let actors_json = arr(actors.iter().enumerate().map(|(i, a)| {
-        let (world, place) = a.timeline.at(a.model, sim_t);
+    let actors_json = arr(actors.iter().zip(poses).enumerate().map(|(i, (a, (world, place)))| {
         let (clip, time) = a.timeline.active_clip(sim_t);
-        let q = place.decomp().q;
+        let Tr { q, s, .. } = place.decomp();
         let mut row = obj([
             ("key", st(&a.label)),
             ("index", num(i)),
             ("model", a.spec["model"].clone()),
             ("pos", nums(place.1.a())),
-            ("rot_deg", nums([0., heading(q), 0.])),
+            ("rot_xyzw", nums(q.a())),
+            ("rot_deg", nums(euler_deg(q))),
+            ("scale", nums(s.a())),
             ("clip", st(&clip)),
             ("clip_time_s", J::Num(time)),
         ]);
@@ -923,6 +943,14 @@ pub fn snapshot(
     }));
     obj([
         ("formframe_state", num(1)),
+        (
+            "units",
+            obj([
+                ("pos", st("m")),
+                ("rot_xyzw", st("quat_xyzw")),
+                ("rot_deg", st("deg [x,y,z], q = Rz(z)*Ry(y)*Rx(x) as actors[].rot_deg")),
+            ]),
+        ),
         ("frame", num(end)),
         ("time_s", J::Num(end as f64 / fps)),
         ("fps", J::Num(fps)),
@@ -1087,4 +1115,48 @@ pub fn validate(j: &J) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actor_q(rot_deg: [f64; 3]) -> Q {
+        crate::assemble::transform(&obj([("rot_deg", nums(rot_deg))]))
+            .unwrap()
+            .q
+    }
+
+    #[test]
+    fn euler_deg_inverts_actor_rot_deg() {
+        for r in [
+            [0., 0., 0.],
+            [20., 35., -15.],
+            [-170., 80., 120.],
+            [0., 135., 0.],
+            [10., 90., 30.],
+            [-45., -90., 60.],
+        ] {
+            let q = actor_q(r);
+            let e = euler_deg(q);
+            assert!(e[1].abs() <= 90. + 1e-9, "{r:?} -> {e:?}");
+            assert!(q.dot(actor_q(e)).abs() > 1. - 1e-12, "{r:?} -> {e:?}");
+        }
+    }
+
+    #[test]
+    fn rootless_actor_inherits_heading_beyond_90_deg() {
+        let q = actor_q([0., 135., 0.]);
+        let row = obj([
+            ("key", st("prop")),
+            ("index", num(0)),
+            ("pos", nums([1., 0., 2.])),
+            ("rot_xyzw", nums(q.a())),
+            ("rot_deg", nums(euler_deg(q))),
+        ]);
+        let state = obj([("actors", arr([row]))]);
+        let (pos, yaw, ground) = inherit_actor(&state, "prop", 0).unwrap();
+        assert!((yaw - 135.).abs() < 1e-9, "{yaw}");
+        assert_eq!((pos.a(), ground), ([1., 0., 2.], 0.));
+    }
 }

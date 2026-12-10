@@ -29,12 +29,7 @@ pub fn planned(job: &J) -> R<J> {
         }
     }
     if crate::shot::tracks_only(job) && job["op"].s()? == "shot" {
-        return Ok(job
-            .obj()?
-            .get("camera_out")
-            .filter(|v| **v != J::Null)
-            .unwrap_or(&job["light_track_out"])
-            .clone());
+        return Ok(crate::shot::track_output(job).map_or(J::Null, st));
     }
     Ok(if job["output"] == J::Null {
         &job["output_json"]
