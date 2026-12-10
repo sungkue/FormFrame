@@ -6781,17 +6781,53 @@
     },
     "film_dof": {
       "type": "object",
+      "description": "Depth-of-field blur by distance from the focus plane.",
       "properties": {
         "focus_distance": {
           "type": "number",
-          "minimum": 0
+          "exclusiveMinimum": 0,
+          "description": "Focus distance from the camera, metres. Omitted: the camera's distance to the point it looks at."
         },
         "aperture": {
           "type": "number",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Blur strength (default 2, 0 = none): the blur radius in pixels grows with |depth - focus| / depth x aperture, up to a fixed cap."
         }
       },
       "required": [],
+      "additionalProperties": false
+    },
+    "auto_value": {
+      "type": "object",
+      "description": "One derived value: the first frame's, its range over the shot when it changes, and what set it.",
+      "properties": {
+        "value": {
+          "type": "number"
+        },
+        "range": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "[min, max] over the shot's frames; absent when the value holds still."
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "focus_distance",
+            "focus_actor",
+            "camera.target",
+            "follow_actor",
+            "first_person"
+          ]
+        }
+      },
+      "required": [
+        "value",
+        "source"
+      ],
       "additionalProperties": false
     },
     "shot_additive_layers": {
@@ -6984,22 +7020,27 @@
         },
         "dof": {
           "type": "object",
+          "description": "Depth-of-field blur by distance from the focus plane. Focus, first that applies: focus_distance; focus_actor/focus_bone; else the distance from the eye to camera.target (the auto-framing target without a camera, the follow_actor look point for a chase camera, 1 m for first_person). A camera.target placed only to aim (e.g. 1 m ahead) therefore focuses there and blurs a far subject away; to focus on the subject set focus_actor (its camera.subject_actor index). result.auto.dof_focus_m reports the focus used and its source; result.probe SUBJECT_DEFOCUSED flags a subject blurred past its own size.",
           "properties": {
             "focus_distance": {
               "type": "number",
-              "minimum": 0
+              "exclusiveMinimum": 0,
+              "description": "Fixed focus distance from the eye, metres. Not with focus_actor/focus_bone."
             },
             "aperture": {
               "type": "number",
-              "minimum": 0
+              "minimum": 0,
+              "description": "Blur strength (default 2, 0 = none): the blur radius in pixels grows with |depth - focus| / depth x aperture, up to a fixed cap (lens.dof_anamorphic shapes it into an oval)."
             },
             "focus_actor": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "description": "Focus every frame at this actor's depth: its origin, or focus_bone. Default 0 when only focus_bone is given."
             },
             "focus_bone": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "description": "Bone of focus_actor to focus on."
             }
           },
           "required": [],
@@ -7958,7 +7999,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Probe codes declared intentional, case-insensitive (chromatic_skew, hero_occlusion, skirt_spill_exceeded, isotropic_halo_bleed). result.probe does not report them. The CLI flag --allow adds to this list."
+          "description": "Probe codes declared intentional, case-insensitive (chromatic_skew, hero_occlusion, skirt_spill_exceeded, isotropic_halo_bleed, subject_defocused). result.probe does not report them. The CLI flag --allow adds to this list."
         },
         "follow_damping_s": {
           "type": "number",
@@ -8469,6 +8510,21 @@
             }
           }
         },
+        "auto": {
+          "type": "object",
+          "description": "Values the shot derived instead of reading them from a field, so a field set for another reason (camera.target placed only to aim) does not change them unseen. Only the ones in use appear.",
+          "properties": {
+            "dof_focus_m": {
+              "$ref": "#/$defs/auto_value",
+              "description": "DOF focus distance (with dof). source: focus_distance, focus_actor, camera.target, follow_actor or first_person (see dof)."
+            },
+            "shadow_far_m": {
+              "$ref": "#/$defs/auto_value",
+              "description": "Depth where the directional shadow map stops covering the view (with shadows): twice the view focus distance (dof.focus_distance aside), at most the view's depth range. Surfaces farther away get no directional shadow. source: focus_actor, camera.target, follow_actor or first_person."
+            }
+          },
+          "additionalProperties": false
+        },
         "visual_readability": {
           "$ref": "#/$defs/visual_readability_report"
         },
@@ -8516,7 +8572,7 @@
           "description": "GPU renders only: scene depth convention of the GL context. reversed_z (GL 4.5 / ARB_clip_control): no far clip, about 2^-23 relative depth precision at any distance. standard_infinite (fallback): no far clip, but depth order between surfaces far away is coarse."
         },
         "probe": {
-          "description": "First-frame probe verdict: \"ok\", or an object mapping each violated code to its score."
+          "description": "First-frame probe verdict: \"ok\", or an object mapping each violated code to its score. SUBJECT_DEFOCUSED: the DOF blur diameter at the camera.subject_actor's sharpest depth is at least its on-screen width or height (score = that ratio), so no part of it stays sharp; check result.auto.dof_focus_m and focus with dof.focus_actor or dof.focus_distance."
         },
         "preset_applied": {
           "type": "string",

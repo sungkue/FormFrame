@@ -66,8 +66,13 @@ impl View {
         V(n.dot(self.right), n.dot(self.up), n.dot(self.back))
     }
 
+    /// Depth where the directional shadow fit ends: twice the focus distance, inside the view range.
+    pub(crate) fn shadow_far(self) -> f64 {
+        (2. * self.focus).min(self.range[1]).max(NEAR)
+    }
+
     pub(crate) fn shadow_region(self) -> [V; 8] {
-        let far = (2. * self.focus).min(self.range[1]).max(NEAR);
+        let far = self.shadow_far();
         std::array::from_fn(|i| {
             let d = if i & 4 == 0 { NEAR } else { far };
             let scale = if self.ortho { 1. } else { d } / (2. * self.focal);

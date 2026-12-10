@@ -74,15 +74,7 @@ pub(super) fn render(
         .ok()
         .map(frame_probe::FrameProbe::open)
         .transpose()?;
-    let allow: Vec<String> = j["intent_allow"]
-        .items()
-        .map(|c| {
-            c.iter()
-                .filter_map(|c| c.s().ok())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let allow = crate::contract_types::intent_allow(j);
     // The response probe judges the first frame only: one verdict per shot keeps the response small.
     let first_probe = std::sync::OnceLock::new();
     let mut movies = vec![];

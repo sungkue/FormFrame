@@ -3859,6 +3859,24 @@ fn actor_center_at(
     fps: f64,
     clock: &crate::vfx::Clock,
 ) -> V {
+    let points = actor_samples_at(a, frame_idx, start, fps, clock, 16);
+    if points.is_empty() {
+        let t = clock.at(frame_idx as f64 / fps);
+        return a.timeline.at(&a.model, t).1.1;
+    }
+    points.iter().fold(V::default(), |s, &p| s + p) * (1.0 / points.len() as f64)
+}
+
+/// World positions of about `per_mesh` vertices of each drawn mesh of `a` on frame `frame_idx` (pose, physics,
+/// mesh sequence; first-person hidden meshes left out).
+fn actor_samples_at(
+    a: &Actor,
+    frame_idx: usize,
+    start: usize,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+    per_mesh: usize,
+) -> Vec<V> {
     let t = clock.at(frame_idx as f64 / fps);
     let (mut world, place) = a.timeline.at(&a.model, t);
     if frame_idx >= start
@@ -3871,8 +3889,7 @@ fn actor_center_at(
     } else {
         frame_idx as f64
     };
-    let mut sum = V::default();
-    let mut count = 0usize;
+    let mut points = Vec::new();
     if let Some(ref seq) = a.sequence {
         if let Some(sf) = seq.resolve_index(eval_f, fps) {
             let (ref sm, _) = seq.frames[sf];
@@ -3881,11 +3898,12 @@ fn actor_center_at(
                 if mesh.verts.is_empty() {
                     continue;
                 }
-                let stride = (mesh.verts.len() / 16).max(1);
-                for p in mesh.skin_samples(&sworld, stride) {
-                    sum = sum + place.pt(p);
-                    count += 1;
-                }
+                let stride = (mesh.verts.len() / per_mesh).max(1);
+                points.extend(
+                    mesh.skin_samples(&sworld, stride)
+                        .into_iter()
+                        .map(|p| place.pt(p)),
+                );
             }
         }
     } else {
@@ -3893,18 +3911,15 @@ fn actor_center_at(
             if mesh.verts.is_empty() || a.fp_hide_mesh.get(mid).copied() == Some(true) {
                 continue;
             }
-            let stride = (mesh.verts.len() / 16).max(1);
-            for p in mesh.skin_samples(&world, stride) {
-                sum = sum + place.pt(p);
-                count += 1;
-            }
+            let stride = (mesh.verts.len() / per_mesh).max(1);
+            points.extend(
+                mesh.skin_samples(&world, stride)
+                    .into_iter()
+                    .map(|p| place.pt(p)),
+            );
         }
     }
-    if count > 0 {
-        sum * (1.0 / count as f64)
-    } else {
-        place.1
-    }
+    points
 }
 
 fn compute_actor_motion_spans(
