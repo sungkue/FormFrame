@@ -15,16 +15,26 @@ fn is_type(v: &J, t: &str) -> bool {
         _ => true,
     }
 }
-/// `bound` is set when `v` holds a time expression (a string at an `x-time` node) or a position
-/// bind (an object at an `x-pos` node): values that are plain only after `bind::resolve`.
-fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool) -> R<()> {
+/// Pushes every error of `v` against `s` onto `errs` (one `path: what` line each) and walks on, so a
+/// request is refused once with all of them. `bound` is set when `v` holds a time expression (a
+/// string at an `x-time` node) or a position bind (an object at an `x-pos` node): values that are
+/// plain only after `bind::resolve`. `Err` only for a malformed schema.
+fn fields(
+    v: &J,
+    s: &J,
+    defs: &J,
+    name: &str,
+    allow_refs: bool,
+    bound: &mut bool,
+    errs: &mut Vec<String>,
+) -> R<()> {
     if allow_refs && v.s().is_ok_and(|s| s.starts_with('@') && s != "@rest") {
         return Ok(());
     }
     if let (Ok(kind), Ok(expr)) = (s["x-time"].s(), v.s()) {
         *bound = true;
         if let Err(e) = crate::bind::check_syntax(expr, kind) {
-            return fail(&format!("{name}: {e}"));
+            errs.push(format!("{name}: {e}"));
         }
         return Ok(());
     }
@@ -39,29 +49,36 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
             name,
             allow_refs,
             bound,
+            errs,
         );
     }
     for part in s["allOf"].list()? {
-        fields(v, part, defs, name, allow_refs, bound)?;
+        fields(v, part, defs, name, allow_refs, bound, errs)?;
     }
     if let Ok(options) = s["oneOf"].items() {
-        let errors: Vec<_> = options
-            .iter()
-            .map(|a| (a, fields(v, a, defs, name, allow_refs, bound)))
-            .collect();
-        if errors.iter().all(|(_, r)| r.is_err()) {
-            return one_of_error(v, errors, defs, name);
+        let mut tried = Vec::with_capacity(options.len());
+        // walked onto `errs` and split off, so `SHOWN` counts the errors before this value too
+        let mark = errs.len();
+        for a in options {
+            fields(v, a, defs, name, allow_refs, bound, errs)?;
+            tried.push((a, errs.split_off(mark)));
+        }
+        if tried.iter().all(|(_, e)| !e.is_empty()) {
+            one_of_error(v, tried, defs, name, errs);
+            return Ok(());
         }
     }
     if s["const"] != J::Null && *v != s["const"] {
-        return fail(&format!("{name}: expected {}, got {}", s["const"].dump(), v.got()));
+        errs.push(format!("{name}: expected {}, got {}", s["const"].dump(), v.got()));
+        return Ok(());
     }
     if !is_type(v, s["type"].s().unwrap_or("")) {
-        return fail(&format!(
+        errs.push(format!(
             "{name}: expected {}, got {}; check tool describe",
             s["type"].s()?,
             v.got()
         ));
+        return Ok(());
     }
     if let Ok(n) = v.f()
         && (s["minimum"].f().is_ok_and(|m| n < m)
@@ -80,18 +97,20 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
             _ => String::new(),
         };
         let sep = if low.is_empty() || high.is_empty() { "" } else { " and " };
-        return fail(&format!(
+        errs.push(format!(
             "{name}: value outside documented range: got {n}, expected {low}{sep}{high}"
         ));
+        return Ok(());
     }
     if let Ok(value) = v.s()
         && let Ok(min) = s["minLength"].u()
         && value.chars().count() < min
     {
-        return fail(&format!(
+        errs.push(format!(
             "{name}: string too short: got {} characters, need at least {min}",
             value.chars().count()
         ));
+        return Ok(());
     }
     if let Ok(opts) = s["enum"].items()
         && !opts.contains(v)
@@ -102,7 +121,8 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
             .ok()
             .and_then(|got| crate::discovery::suggest_closest(got, names))
             .map_or(String::new(), |c| format!("did you mean '{c}'? "));
-        return fail(&format!("{name}: {close}choose one of {}", s["enum"].dump()));
+        errs.push(format!("{name}: {close}choose one of {}", s["enum"].dump()));
+        return Ok(());
     }
     if let Ok(a) = v.items() {
         let (min, max) = (s["minItems"].opt_u(0)?, s["maxItems"].opt_u(u32::MAX as usize)?);
@@ -114,15 +134,17 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
             } else {
                 format!("{min}..={max}")
             };
-            return fail(&format!(
+            errs.push(format!(
                 "{name}: unexpected array length: got {} items, expected {expected}",
                 a.len()
             ));
+            return Ok(());
         }
         if s["uniqueItems"] == J::Bool(true)
             && a.iter().enumerate().any(|(i, v)| a[..i].contains(v))
         {
-            return fail(&format!("{name}: duplicate items"));
+            errs.push(format!("{name}: duplicate items"));
+            return Ok(());
         }
         if s["items"] != J::Null {
             for (i, v) in a.iter().enumerate() {
@@ -133,6 +155,7 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
                     &format!("{name}[{i}]"),
                     allow_refs,
                     bound,
+                    errs,
                 )?
             }
         }
@@ -140,12 +163,17 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
     if let Ok(obj) = v.obj() {
         for k in s["required"].list()? {
             if v[k.s()?] == J::Null {
-                return fail(&format!("{name}: supply required field {}", k.s()?));
+                errs.push(format!("{name}: supply required field {}", k.s()?));
             }
         }
         for (k, v) in obj {
             let field = &s["properties"][k.as_str()];
             if *field == J::Null && s["additionalProperties"] == J::Bool(false) {
+                // past the shown lines only the count is read: skip the schema-wide hint search
+                if errs.len() >= SHOWN {
+                    errs.push(format!("{name}: unknown field '{k}'"));
+                    continue;
+                }
                 let valid_keys: Vec<&str> = s["properties"]
                     .obj()
                     .map(|m| m.keys().map(String::as_str).collect())
@@ -160,7 +188,7 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
                         if valid_keys.len() > 8 { ", ..." } else { "" }
                     ));
                 }
-                return fail(&format!(
+                errs.push(format!(
                     "{msg}; {}",
                     if name.contains('.') {
                         "check tool describe".to_owned()
@@ -168,10 +196,11 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
                         format!("run: formframe tool describe --op {name}")
                     }
                 ));
+                continue;
             }
             if *v != J::Null {
                 if *field != J::Null {
-                    fields(v, field, defs, &format!("{name}.{k}"), allow_refs, bound)?;
+                    fields(v, field, defs, &format!("{name}.{k}"), allow_refs, bound, errs)?;
                 } else if s["additionalProperties"].obj().is_ok() {
                     fields(
                         v,
@@ -180,12 +209,33 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool
                         &format!("{name}.{k}"),
                         allow_refs,
                         bound,
+                        errs,
                     )?;
                 }
             }
         }
     }
     Ok(())
+}
+/// Error lines a refusal shows; the rest are counted.
+const SHOWN: usize = 20;
+/// The request's errors as one refusal: one line each, the first `SHOWN` and a count of the rest.
+fn refuse(errs: Vec<String>) -> R<()> {
+    match errs.len() {
+        0 => Ok(()),
+        1 => fail(&errs[0]),
+        n => {
+            let mut msg = format!("{n} errors:");
+            for e in errs.iter().take(SHOWN) {
+                msg.push_str("\n- ");
+                msg.push_str(e);
+            }
+            if n > SHOWN {
+                msg.push_str(&format!("\n- ... and {} more", n - SHOWN));
+            }
+            fail(&msg)
+        }
+    }
 }
 fn resolved<'a>(s: &'a J, defs: &'a J) -> &'a J {
     s["$ref"].s().map_or(s, |k| &defs[k.rsplit('/').next().unwrap_or("")])
@@ -219,13 +269,14 @@ fn shape(s: &J, defs: &J) -> String {
     }
 }
 /// No `oneOf` option took the value. The options of the value's own type are the shapes it was
-/// written for; an object picks the one declaring most of its keys. One such shape: its own error
+/// written for; an object picks the one declaring most of its keys. One such shape: its own errors
 /// (path, unknown key, range). Several: each of their errors. None: the documented shapes.
-fn one_of_error(v: &J, errors: Vec<(&J, R<()>)>, defs: &J, name: &str) -> R<()> {
-    let typed: Vec<_> = errors.iter().filter(|(a, _)| takes_type(v, a, defs)).collect();
+fn one_of_error(v: &J, tried: Vec<(&J, Vec<String>)>, defs: &J, name: &str, errs: &mut Vec<String>) {
+    let typed: Vec<_> = tried.iter().filter(|(a, _)| takes_type(v, a, defs)).collect();
     if typed.is_empty() {
-        let shapes: Vec<String> = errors.iter().map(|(a, _)| shape(a, defs)).collect();
-        return fail(&format!("{name}: expected {}, got {}", shapes.join(" or "), v.got()));
+        let shapes: Vec<String> = tried.iter().map(|(a, _)| shape(a, defs)).collect();
+        errs.push(format!("{name}: expected {}, got {}", shapes.join(" or "), v.got()));
+        return;
     }
     let declared = |a: &J| {
         v.obj().map_or(0, |o| {
@@ -235,16 +286,19 @@ fn one_of_error(v: &J, errors: Vec<(&J, R<()>)>, defs: &J, name: &str) -> R<()> 
         })
     };
     let best = typed.iter().map(|(a, _)| declared(a)).max().unwrap_or(0);
-    let mut why: Vec<String> = typed
-        .iter()
-        .filter(|(a, _)| declared(a) == best)
-        .filter_map(|(_, e)| e.as_ref().err().map(|e| e.to_string()))
-        .collect();
+    let mut why: Vec<&Vec<String>> =
+        typed.iter().filter(|(a, _)| declared(a) == best).map(|(_, e)| e).collect();
     why.dedup();
-    if why.len() == 1 {
-        return fail(&why[0]);
+    match why.as_slice() {
+        [one] => errs.extend(one.iter().cloned()),
+        many => {
+            let each: Vec<String> = many.iter().map(|e| e.join("; ")).collect();
+            errs.push(format!(
+                "{name}: matches none of its documented shapes: {}",
+                each.join("; or ")
+            ));
+        }
     }
-    fail(&format!("{name}: matches none of its documented shapes: {}", why.join("; or ")))
 }
 
 pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
@@ -515,7 +569,11 @@ pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
     let defs = &crate::discovery::schema()["$defs"];
     let spec = &defs[format!("op_{op}").as_str()]["properties"][field];
     match spec["oneOf"].list()?.iter().find(|s| s["type"] != st("string")) {
-        Some(inline) => fields(v, inline, defs, &format!("{op}.{field}"), false, &mut false),
+        Some(inline) => {
+            let mut errs = Vec::new();
+            fields(v, inline, defs, &format!("{op}.{field}"), false, &mut false, &mut errs)?;
+            refuse(errs)
+        }
         None => Ok(()),
     }
 }
@@ -548,10 +606,11 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     let merged = crate::ext::job_schema();
     let schema = &*merged;
     let op = j["op"].s()?;
+    let mut errs = Vec::new();
     if let Some(v) = j.obj()?.get("async")
         && !matches!(v, J::Bool(_))
     {
-        return fail("async must be boolean");
+        errs.push("async: must be boolean".to_owned());
     }
     let found = crate::ops::lookup(op);
     let def = found.as_ref().and_then(|o| o.def());
@@ -571,14 +630,6 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         }
         return fail(&msg);
     }
-    for k in spec["required"].items()? {
-        let name = k.s()?;
-        if j[name] == J::Null {
-            return fail(&format!(
-                "{op}: missing required field '{name}'; run: formframe tool template {op}"
-            ));
-        }
-    }
     let coordinator = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch));
     let mut bound = false;
     fields(
@@ -588,19 +639,12 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         op,
         allow_refs || coordinator,
         &mut bound,
+        &mut errs,
     )?;
-    output_extension(
-        op,
-        found.as_ref().and_then(|o| o.batch_product(&j["mode"])).map(|p| p.1),
-        j,
-    )?;
-    collect_input_paths(j)?;
-    // the op checks read plain values; the server runs them on the values `bind::resolve` made
-    if !bound {
-        op_check(j)?;
-    }
+    // an op schema closed by `additionalProperties: false` had its unknown fields named by `fields`
+    let open = spec["additionalProperties"] != J::Bool(false);
     for (k, v) in j.obj()? {
-        if *v != J::Null && spec["properties"][k.as_str()] == J::Null {
+        if open && *v != J::Null && spec["properties"][k.as_str()] == J::Null {
             let valid_keys: Vec<&str> = spec["properties"]
                 .obj()
                 .map(|m| {
@@ -621,8 +665,19 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                 ));
             }
             msg.push_str(&format!("; run: formframe tool describe --op {op}"));
-            return fail(&msg);
+            errs.push(msg);
         }
+    }
+    refuse(errs)?;
+    output_extension(
+        op,
+        found.as_ref().and_then(|o| o.batch_product(&j["mode"])).map(|p| p.1),
+        j,
+    )?;
+    collect_input_paths(j)?;
+    // the op checks read plain values; the server runs them on the values `bind::resolve` made
+    if !bound {
+        op_check(j)?;
     }
     Ok(())
 }
