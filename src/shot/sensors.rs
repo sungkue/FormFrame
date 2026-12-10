@@ -91,15 +91,12 @@ const EMITTER: [Col; 11] = [
     Col("peak_box", Tier::Full, Source::Geo),
     Col("peak_lum", Tier::Full, Source::Pix),
 ];
-const EMITTER_NOTE: &str = "rows f only; frag_px = sprite fragments drawn in output px, overlaps counted (null: mesh \
-     particles, drawn as geometry); vis_f0/f1 first/last row with frag_px > 0; peak = row with most frag_px (dry run: \
-     most alive); h_px = height of the box of particle centres +- drawn radius; h_subj = h_px / subject box height";
+const EMITTER_NOTE: &str = "per emitter over rows f; frag_px = sprite px drawn, overlaps counted (null: mesh particles); vis_f0/f1 = \
+     first/last f drawn; peak = f with most frag_px (dry run: most alive); h_subj = h_px / subject box height";
 /// One row per row frame `f`, every effect layer together (`FX_NOTE`).
 const FX: [&str; 5] = ["cover", "cover_subj", "clip", "rgb", "overdraw"];
-const FX_NOTE: &str = "cover = share of the frame where effects (sprites, decals, fluid, ghost trails) add >= 2.2% \
-     (luma for add, opacity otherwise); cover_subj = share of the subject box covered; clip = share of covered px at \
-     display white (all channels >= 250); rgb = mean displayed colour 0..1 inside the cover; overdraw = sprite \
-     fragment px / covered px (null when fluid or ghost trails also cover)";
+const FX_NOTE: &str = "shares 0..1: cover of the frame, cover_subj of the subject box, clip of covered px at white; rgb = mean \
+     colour in the cover; overdraw = sprite px / covered px (null with fluid or ghost trails)";
 
 /// Which columns a reply carries: a render (the default set, or all with `full`) or a dry run (every geometric one).
 #[derive(Clone, Copy)]
