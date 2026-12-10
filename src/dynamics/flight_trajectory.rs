@@ -249,7 +249,7 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         return fail("flight_6dof isp_s must be > 0 when thrust_n > 0");
     }
     let nose = crate::dynamics::solver6dof::forward_axis(j["forward_axis"].s().unwrap_or("+y"))?;
-    let attitude = crate::dynamics::solver6dof::euler_xyz_rad(v3(j, "rot_deg", [0.; 3])?);
+    let attitude = Q::from_euler_zyx_deg(v3(j, "rot_deg", [0.; 3])?);
     let launch = v3(j, "launch_dir", attitude.rot(nose).a())?;
     if launch.len() < 1e-9 {
         return fail("flight_6dof launch_dir must be non-zero");
