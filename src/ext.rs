@@ -196,7 +196,9 @@ pub trait SceneSynthesisHook: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct PhysicsFrameSample {
     pub frame: usize,
+    /// Shot clock (time_scale_keys and hitstops applied), the time actors move on.
     pub time_s: f64,
+    /// Shot-clock time since the previous frame: 0 during a hitstop, half a frame at scale 0.5.
     pub dt_s: f64,
     pub substep_hz: f64,
 }
@@ -286,6 +288,8 @@ pub enum RenderStage {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RenderViewUniforms {
+    /// VFX clock: time_scale_keys applied, hitstops not (as for vfx_particles); the actors'
+    /// clock is [`PhysicsFrameSample::time_s`].
     pub time: f32,
     pub frame: usize,
     pub width: usize,
