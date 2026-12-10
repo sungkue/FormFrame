@@ -553,9 +553,13 @@ impl Runtime {
         crate::validate(job)?;
         let kind = job["op"].s()?;
         let op = crate::ops::lookup(kind).ok_or("unknown op")?;
+        let dry = job["dry_run"] == J::Bool(true);
+        // a leaf shot dry run with trajectory_out simulates motion and camera: compute, no render;
+        // batch previews stay plan-only (no model loads, no files)
+        let dry_trajectory = dry && !in_batch && kind == "shot" && job["trajectory_out"] != J::Null;
         let uses_render_slot = (op.meta().uses_render_slot
             || (kind == "score" && job["video"] != J::Null))
-            && !(kind == "shot" && crate::shot::tracks_only(job));
+            && !(kind == "shot" && (crate::shot::tracks_only(job) || dry));
         let def = op.def();
         use crate::ops::Exec;
         // Forma resolves its own inputs; everyone else names the missing field before any work.
@@ -563,8 +567,7 @@ impl Runtime {
         if !forma {
             crate::validate::inputs(job, &Default::default())?;
         }
-        let dry = job["dry_run"] == J::Bool(true);
-        let fast = dry || def.is_some_and(|d| d.fast);
+        let fast = (dry && !dry_trajectory) || def.is_some_and(|d| d.fast);
         let _permit = if fast {
             None
         } else if uses_render_slot {
@@ -579,6 +582,9 @@ impl Runtime {
             let data = match def.map(|d| &d.exec) {
                 Some(Exec::Job { run, preview: true }) => Some(run(job)?),
                 Some(Exec::Runtime { run, preview: true }) => Some(run(self, job)?),
+                Some(Exec::Loader(run)) if dry_trajectory => {
+                    Some(run(job, &|p| self.cache.get(p))?)
+                }
                 Some(Exec::Model(spec))
                     if spec.preview
                         && (spec.analysis_mode.is_none() || spec.is_analysis(&job["mode"])) =>

@@ -187,9 +187,15 @@ fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
         .skip(1)
         .filter_map(|n| n.s().ok())
         .map(|n| out.with_file_name(format!("{stem}_{n}.{ext}")));
-    let side_files = ["camera_out", "light_track_out", "events_out", "state_out"]
-        .iter()
-        .filter_map(|f| job[*f].s().ok().map(PathBuf::from));
+    let side_files = [
+        "camera_out",
+        "light_track_out",
+        "events_out",
+        "state_out",
+        "trajectory_out",
+    ]
+    .iter()
+    .filter_map(|f| job[*f].s().ok().map(PathBuf::from));
     let mut moved = Vec::new();
     for p in std::iter::once(out.to_path_buf())
         .chain(siblings)

@@ -18,7 +18,8 @@ impl<'j> OutputPlan<'j> {
     pub(super) fn check(j: &'j J, scene: &mut Scene, world: &World) -> R<Self> {
         let World { start, end, .. } = *world;
         let (w, h, mem_limit) = (scene.w, scene.h, scene.mem_limit);
-        let zero = scene.names.is_empty();
+        // a dry run plans no frames, so an existing output does not block it
+        let zero = scene.names.is_empty() || j["dry_run"] == J::Bool(true);
         let out = Path::new(j["output"].s().unwrap_or(""));
         // validate::output_extension has matched the output path to this kind
         let kind = super::output_ext(j);
@@ -49,7 +50,7 @@ impl<'j> OutputPlan<'j> {
             return fail("audio requires MP4");
         }
         let new_dir = seq && !out.exists();
-        let paths = if seq {
+        let paths = if seq || zero {
             vec![]
         } else {
             scene

@@ -1,4 +1,4 @@
-use super::{Scene, views::Lighting, views_of};
+use super::{Scene, View, views::Lighting, views_of};
 use crate::{
     R, fail,
     json::*,
@@ -158,5 +158,41 @@ impl World {
             result: world_result,
             files: world_outputs,
         })
+    }
+
+    /// `trajectory_out`: per-frame actor roots and camera from the same timeline and views the
+    /// renderer reads, so the numbers match the rendered frames.
+    pub(super) fn write_trajectory(&self, p: &str, scene: &Scene, views: &[View]) -> R<Sealed> {
+        let fps = scene.fps;
+        let mut file = Output::new(Path::new(p))?;
+        write!(
+            file.file,
+            "{{\"units\":{{\"pos\":\"m\",\"rot\":\"quat_xyzw\",\"up\":\"+Y\",\"time\":\"s\"}},\"space\":\"gltf\",\"fps\":{fps},\"frames\":["
+        )?;
+        for (i, view) in views.iter().enumerate() {
+            let f = self.start + i;
+            let sim_t = self.clock.at(f as f64 / fps);
+            let mut actors = obj([]);
+            for (a, label) in scene.actors.iter().zip(&scene.labels) {
+                let place = a.timeline.at(&a.model, sim_t).1;
+                actors[label.as_str()] = obj([
+                    ("pos", nums(place.1.a())),
+                    ("rot_xyzw", nums(place.decomp().q.a())),
+                ]);
+            }
+            let row = obj([
+                ("frame", num(f)),
+                ("time_s", J::Num(f as f64 / fps)),
+                ("actors", actors),
+                (
+                    "camera",
+                    obj([("pos", nums(view.eye.a())), ("target", nums(view.target.a()))]),
+                ),
+            ]);
+            write!(file.file, "{}{}", if i == 0 { "" } else { "," }, row.dump())?;
+        }
+        write!(file.file, "]}}")?;
+        file.file.flush()?;
+        Ok(file.into_sealed())
     }
 }

@@ -3223,7 +3223,7 @@ pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
             paths.push(path(out, n.s()?, i)?)
         }
     }
-    for field in ["camera_track", "light_track", "state_out", "events_out"] {
+    for field in ["camera_track", "light_track", "state_out", "events_out", "trajectory_out"] {
         if let Ok(p) = result[field].s() {
             paths.push(PathBuf::from(p));
         }
@@ -3350,17 +3350,42 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut scene = Scene::load(j, state_in, &load)?;
     let world = World::animate(j, &mut scene, state_in)?;
     let plan = OutputPlan::check(j, &mut scene, &world)?;
-    let renderer = Renderer::select(j, &scene, &plan)?;
-    let codec = plan.codec(j, scene.w, scene.h)?;
+    // a dry run (`trajectory_out` preview) evaluates motion and camera: no GPU, encoder or frames
+    let device = if j["dry_run"] == J::Bool(true) {
+        None
+    } else {
+        Some((
+            Renderer::select(j, &scene, &plan)?,
+            plan.codec(j, scene.w, scene.h)?,
+        ))
+    };
     let rig = CameraRig::parse(j, &scene)?;
     let vfx = Vfx::simulate(j, &mut scene, &world, &plan)?;
     let mut tracks = Tracks::open(j, &scene)?;
     let subject = Subject::rig(j, &mut scene)?;
     let lighting = Lighting::parse(j)?;
-    let world_files = world.write_outputs(j, &scene, &lighting)?;
     let cameras = Views::shoot(j, &scene, &world, rig, &lighting, &subject, &mut tracks)?;
+    let trajectory = j["trajectory_out"]
+        .s()
+        .ok()
+        .map(|p| world.write_trajectory(p, &scene, &cameras.views))
+        .transpose()?;
+    let Some((renderer, codec)) = device else {
+        let file = trajectory.ok_or("a shot dry run evaluates only with trajectory_out")?;
+        let path = st(&file.path.to_string_lossy());
+        file.publish()?;
+        return Ok(obj([
+            ("trajectory_out", path),
+            ("frames", num(cameras.views.len())),
+        ]));
+    };
+    let world_files = world.write_outputs(j, &scene, &lighting)?;
     let mut track_files = tracks.close(j, &cameras.views)?;
     track_files.sealed.extend(world_files.files);
+    if let Some(file) = trajectory {
+        track_files.result["trajectory_out"] = st(&file.path.to_string_lossy());
+        track_files.sealed.push(file);
+    }
     let rendered = frames::render(
         j,
         &scene,
