@@ -627,9 +627,8 @@ impl Runtime {
             None => (job, job, None),
         };
         // a leaf shot dry run with trajectory_out or frames_report simulates motion and camera:
-        // compute, no render; batch previews skip it (batch asks every shot for frames_report)
+        // compute, no render
         let dry_trajectory = dry
-            && !in_batch
             && kind == "shot"
             && (job["trajectory_out"] != J::Null
                 || matches!(job["frames_report"], J::Bool(true) | J::Obj(_)));
@@ -869,7 +868,12 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
             response["result"] = v;
         }
         // Each error message carries its own fix; there is no catch-all hint.
-        Err(e) => response["error"] = st(&e.to_string()),
+        Err(e) => {
+            if let Some(p) = e.downcast_ref::<crate::batch::PlanErrors>() {
+                response["result"] = p.plan.clone();
+            }
+            response["error"] = st(&e.to_string())
+        }
     }
     // an async submit returns at once, so its caller reads the estimate before the job runs
     if !synchronous && let Ok(warnings) = estimated.items() {

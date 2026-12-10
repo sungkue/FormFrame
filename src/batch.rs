@@ -519,11 +519,29 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
     };
     let (results, errors): (Vec<J>, Vec<Vec<String>>) = results.into_iter().unzip();
     let errors = errors.concat();
+    let reply = obj([("actions", arr(results))]);
     if !errors.is_empty() {
-        return fail(&errors.join("\n"));
+        return Err(Box::new(PlanErrors {
+            lines: errors,
+            plan: reply,
+        }));
     }
-    Ok(obj([("actions", arr(results))]))
+    Ok(reply)
 }
+
+/// A dry run's step errors (its message, one line each) with the plan of every step, so the
+/// reply carries both.
+#[derive(Debug)]
+pub struct PlanErrors {
+    lines: Vec<String>,
+    pub plan: J,
+}
+impl std::fmt::Display for PlanErrors {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.lines.join("\n"))
+    }
+}
+impl std::error::Error for PlanErrors {}
 
 /// `a`: the action's index in the request's `actions`. Returns the action's reply and, in a dry
 /// run, every step's error as `<name>/<version>/<id>: <the step's own error>` (a run stops at the
@@ -657,8 +675,18 @@ fn run_action(
             let (entry, outcome) = match result {
                 // an empty record: steps reading this one stay pending and list it in `needs`
                 Err(e) if dry => {
-                    errors.push(format!("{name}/{version}/{}: {e}", steps[i]["id"].s()?));
-                    (obj([]), J::Null)
+                    let (id, e) = (steps[i]["id"].s()?, e.to_string());
+                    let prefix = format!("{name}/{version}/{id}: ");
+                    // some step errors already carry the prefix
+                    let text = e.strip_prefix(&prefix).unwrap_or(&e);
+                    errors.push(format!("{prefix}{text}"));
+                    let row = obj([
+                        ("id", st(id)),
+                        ("op", steps[i]["op"].clone()),
+                        ("status", st("error")),
+                        ("error", st(text)),
+                    ]);
+                    (obj([]), row)
                 }
                 result => result?,
             };
@@ -874,14 +902,10 @@ fn step_run(
     } else {
         crate::validate(&step)
     };
-    // a dry run's step errors get this prefix where they are collected
     checked.map_err(|e| {
-        if dry {
-            return e;
-        }
         let name = action["name"].s().unwrap_or("?");
         let version = action["version"].s().unwrap_or("?");
-        format!("{name}/{version}/{id}: {e}").into()
+        format!("{name}/{version}/{id}: {e}")
     })?;
     let mut entry = obj([
         ("product", pathval(&product)),
@@ -978,6 +1002,44 @@ fn step_run(
     let mut cost = J::Null;
     // the inputs a dry run cannot check yet: `@` references and files earlier steps write
     let mut needs = std::collections::BTreeSet::new();
+    // the checks a dry run skipped because they read those inputs
+    let mut unchecked = vec![];
+    // What a run checks in the step folder before any work. Some: an earlier run's record for
+    // these inputs (`signature`; None skips that comparison) whose files are unchanged.
+    let prior = |signature: Option<&str>, files: &mut Vec<std::path::PathBuf>| -> R<Option<J>> {
+        if !receipt.is_file() {
+            if files.iter().any(|p| p.exists()) {
+                return fail(&format!(
+                    "{id}: unowned or incomplete output exists; select a new version"
+                ));
+            }
+            return Ok(None);
+        }
+        let r = crate::read_config(&receipt)?;
+        if let Some(signature) = signature
+            && r["sha256"].s()? != signature
+        {
+            return fail(&format!(
+                "{name}/{version}/{id}: input changed; select a new version"
+            ));
+        }
+        if op == "shot" {
+            *files = crate::shot::products(&product, &step, &r["result"])?
+        }
+        if files.iter().any(|p| !p.is_file()) {
+            return fail(&format!(
+                "{id}: cached output changed; select a new version"
+            ));
+        }
+        for (p, hash) in files.iter().zip(file_hashes(files)?) {
+            if r["files"][p.to_string_lossy().as_ref()].s().ok() != Some(hash.as_str()) {
+                return fail(&format!(
+                    "{id}: cached output changed; select a new version"
+                ));
+            }
+        }
+        Ok(Some(r))
+    };
     let status = if dry {
         crate::validate::inputs(&step, planned)?;
         fn pending(
@@ -1008,6 +1070,7 @@ fn step_run(
             plan
         } else {
             // job fields alone: the cost, and the marks that need no earlier product
+            unchecked.push("op_dry_run");
             let mut plan = obj([]);
             crate::cost::attach(&mut plan, crate::cost::estimate(&step));
             let load = |p: &Path| crate::model::Model::load(p).map(std::sync::Arc::new);
@@ -1022,41 +1085,24 @@ fn step_run(
         marks = plan["marks"].clone();
         cost = plan["cost"].clone();
         warnings = plan["warnings"].clone();
+        let signature = match (receipt.is_file(), needs.is_empty()) {
+            (true, true) => Some(digest(&step)?),
+            (true, false) => {
+                unchecked.push("receipt_inputs");
+                None
+            }
+            (false, _) => None,
+        };
+        prior(signature.as_deref(), &mut files)?;
         "planned"
     } else {
         let signature = digest(&step)?;
-        if receipt.is_file() {
-            let r = crate::read_config(&receipt)?;
-            if r["sha256"].s()? != signature {
-                return fail(&format!(
-                    "{name}/{version}/{id}: input changed; select a new version"
-                ));
-            }
-            if op == "shot" {
-                files = crate::shot::products(&product, &step, &r["result"])?
-            }
-            if files.iter().any(|p| !p.is_file()) {
-                return fail(&format!(
-                    "{id}: cached output changed; select a new version"
-                ));
-            }
-            for (p, hash) in files.iter().zip(file_hashes(&files)?) {
-                if r["files"][p.to_string_lossy().as_ref()].s().ok() != Some(hash.as_str()) {
-                    return fail(&format!(
-                        "{id}: cached output changed; select a new version"
-                    ));
-                }
-            }
+        if let Some(r) = prior(Some(&signature), &mut files)? {
             entry["result"] = r["result"].clone();
             adjusted = r["adjusted"].list()?.to_vec();
             warnings = r["resources"]["warnings"].clone();
             "cached"
         } else {
-            if files.iter().any(|p| p.exists()) {
-                return fail(&format!(
-                    "{id}: unowned or incomplete output exists; select a new version"
-                ));
-            }
             for d in ["assets", "audio", "clip", "sheets", "video", "steps"] {
                 fs::create_dir_all(folder.join(d))?
             }
@@ -1144,6 +1190,7 @@ fn step_run(
     }
     if !needs.is_empty() {
         outcome["needs"] = arr(needs.into_iter().map(|s| st(&s)));
+        outcome["unchecked"] = arr(unchecked.into_iter().map(st));
     }
     Ok((entry, outcome))
 }
