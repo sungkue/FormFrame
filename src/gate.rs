@@ -100,6 +100,8 @@ pub struct GateIssue {
     pub focus_pos: Option<[f64; 3]>,
     pub crop: Option<String>,
     /// Compact non-destructive correction hint (e.g. `{"escape_vector_cm":[0,4,0]}`); never applied.
+    /// A fix that is a job patch (dotted paths -> values, e.g. an extension's `{"camera.look_at": ..}`) is attached
+    /// only after `override_merge::check_patch` accepts it on the job (or extension field) its paths start from.
     pub fix: Option<J>,
 }
 

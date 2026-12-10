@@ -64,6 +64,76 @@ pub fn set_path(j: &mut J, path: &str, v: J) -> bool {
     true
 }
 
+/// The one rule for every suggested patch (probe `suggested_patches`, explore cells, extension gate fixes): applied to
+/// a copy of the job it was made for, each dotted path must exist there, must reach the render (no key track overrides
+/// it, see `keyed_over`), and the patched job must pass `validate`, the check the job itself passes at submit. Core
+/// passes `validate::request`; an extension passes its own parse, which knows its modes (pro-cosmos: `frame_keys`
+/// excludes `camera`, so a `camera.look_at` fix on a keyed cosmos is refused). Ok is the patched job; Err says why
+/// the patch is not offered.
+pub fn check_patch(
+    job: &J,
+    params: &[(String, J)],
+    validate: &dyn Fn(&J) -> R<()>,
+) -> Result<J, String> {
+    let seen = crate::film::apply_look_preset(job).map_err(|e| e.to_string())?;
+    let mut out = job.clone();
+    for (path, v) in params {
+        if let Some(key) = keyed_over(&seen, path) {
+            return Err(format!("{path}: {key} overrides it from the first frame"));
+        }
+        if !set_path(&mut out, path, v.clone()) {
+            return Err(format!("{path}: no such place in the job"));
+        }
+    }
+    validate(&out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// The key that sets the static field `path` from the shot's first frame on, so a patch to it never reaches the
+/// render although the job validates: the core form of a mode mismatch. Key 0 of `camera_keys` applies from frame 0
+/// (`shot_size` resets the framing fields); a `light_keys` key at or before the first rendered frame replaces the
+/// field for good, since later keys carry it forward.
+/// shortcut: knows camera_keys and light_keys (`exposure`, `point_lights` / `spot_lights` by id or index); add a
+/// track here when another key list gets a static twin.
+fn keyed_over(job: &J, path: &str) -> Option<String> {
+    let segs: Vec<&str> = path.split('.').collect();
+    if let ["camera", field] = segs[..] {
+        let key = job["camera_keys"].list().ok()?.first()?;
+        let framing = ["pos", "target", "distance", "yaw_deg", "pitch_deg", "fov_deg"];
+        let by = if key[field] != J::Null {
+            field
+        } else if key["shot_size"] != J::Null && framing.contains(&field) {
+            "shot_size"
+        } else {
+            return None;
+        };
+        return Some(format!("camera_keys[0].{by}"));
+    }
+    let first = job["frame"].u().or(job["start_frame"].u()).unwrap_or(0);
+    let key = job["light_keys"].list().ok()?.first()?;
+    if key["frame"].u().ok()? > first {
+        return None;
+    }
+    match segs[..] {
+        ["exposure"] => (key["exposure"] != J::Null).then(|| "light_keys[0].exposure".to_string()),
+        [group @ ("point_lights" | "spot_lights"), index, field] => {
+            let index: usize = index.parse().ok()?;
+            let id = &job[group].list().ok()?.get(index)?["id"];
+            // a keyed light names its target by id, else by position (as `LocalLights::parse` matches it)
+            let keyed = key[group].list().ok()?;
+            let k = keyed.iter().enumerate().position(|(n, p)| {
+                if p["id"] == J::Null {
+                    n == index
+                } else {
+                    p["id"] == *id
+                }
+            })?;
+            (keyed[k][field] != J::Null).then(|| format!("light_keys[0].{group}[{k}].{field}"))
+        }
+        _ => None,
+    }
+}
+
 /// `--override` list: comma separated `*.json` fragment files and inline `dotted.key=value` items
 /// (inline items form one fragment named `inline_scope`).
 pub fn load_overrides(list: &str, inline_scope: &str) -> R<Vec<PatchFragment>> {
@@ -286,6 +356,63 @@ mod tests {
         assert_eq!(c[0].key, "plume.gain");
         assert_eq!(c[0].scopes, ("nested".to_string(), "other".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn shot(extra: &str) -> J {
+        parse(
+            format!(r#"{{"op":"shot","model":"m.glb","output":"o.png","bloom":{{"intensity":0.4}}{extra}}}"#)
+                .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn one(k: &str, v: J) -> Vec<(String, J)> {
+        vec![(k.to_string(), v)]
+    }
+
+    #[test]
+    fn a_patch_must_validate_and_reach_the_render() {
+        let request = &crate::validate::request;
+        let ok = check_patch(&shot(""), &one("bloom.intensity", Num(0.2)), request).unwrap();
+        assert_eq!(ok["bloom"]["intensity"], Num(0.2));
+        // the job's own submit check refuses it: the reason names the field
+        let e = check_patch(&shot(""), &one("exposure", Num(-1.)), request).unwrap_err();
+        assert!(e.contains("exposure"), "{e}");
+        let e = check_patch(&shot(""), &one("bloom.intensity.deep", Num(1.)), request).unwrap_err();
+        assert!(e.contains("no such place"), "{e}");
+
+        // mode: a key track owns the static field from the first frame on
+        let keyed = shot(r#","camera":{"distance":4},"camera_keys":[{"frame":10,"distance":6}]"#);
+        let e = check_patch(&keyed, &one("camera.distance", Num(3.)), request).unwrap_err();
+        assert!(e.contains("camera_keys[0].distance"), "{e}");
+        assert!(check_patch(&keyed, &one("camera.yaw_deg", Num(30.)), request).is_ok());
+        let lit = shot(
+            r#","frame":0,"exposure":1,
+            "point_lights":[{"id":"lamp","pos":[0,1,0],"intensity":2},{"pos":[1,1,0],"intensity":2}],
+            "light_keys":[{"frame":0,"exposure":0.5,"point_lights":[{"id":"lamp","intensity":4}]}]"#,
+        );
+        let e = check_patch(&lit, &one("exposure", Num(2.)), request).unwrap_err();
+        assert!(e.contains("light_keys[0].exposure"), "{e}");
+        let e = check_patch(&lit, &one("point_lights.0.intensity", Num(1.)), request).unwrap_err();
+        assert!(e.contains("light_keys[0].point_lights[0].intensity"), "{e}");
+        assert!(check_patch(&lit, &one("point_lights.1.intensity", Num(1.)), request).is_ok());
+        assert!(check_patch(&lit, &one("light_keys.0.exposure", Num(0.4)), request).is_ok());
+        // a key after the first rendered frame leaves the static value live until then
+        let later = shot(r#","frame":0,"exposure":1,"light_keys":[{"frame":12,"exposure":0.5}]"#);
+        assert!(check_patch(&later, &one("exposure", Num(2.)), request).is_ok());
+
+        // an extension passes its own parse, which rules out its own mode conflict
+        let cosmos = parse(br#"{"frame_keys":[{"frame":0}]}"#).unwrap();
+        let parse_cosmos = |c: &J| -> R<()> {
+            if c["frame_keys"] != J::Null && c["camera"] != J::Null {
+                crate::fail("cosmos: use either frame_keys or camera, not both")
+            } else {
+                Ok(())
+            }
+        };
+        let e = check_patch(&cosmos, &one("camera.look_at", st("jupiter")), &parse_cosmos)
+            .unwrap_err();
+        assert!(e.contains("not both"), "{e}");
     }
 
     #[test]

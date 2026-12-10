@@ -141,7 +141,8 @@ pub fn heuristic(name: &str, initial: Option<f64>) -> ParamSpec {
     let n = name.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| n.contains(k));
     let (min, max, default, jnd, log_scale);
-    if has(&["gain", "intensity", "emission", "density"]) {
+    // multiplicative light scales; `exposure` before the `exp`onent class below, which it would otherwise match
+    if has(&["gain", "intensity", "emission", "density", "exposure"]) {
         default = initial.map_or(1.0, |v| v as f32);
         (min, max, jnd, log_scale) = (0.1, 8.0, 0.1 * default, true);
     } else if has(&["exp", "power", "sharpness", "falloff"]) {
