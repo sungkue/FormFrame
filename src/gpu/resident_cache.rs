@@ -217,6 +217,17 @@ pub fn pick_h264_encoder(
     &["mpeg4", "-q:v", "3"]
 }
 
+/// Pure software/OS chooser for `--renderer cpu` (0-VRAM) or small frames where hardware
+/// encoders (such as `h264_nvenc` below ~145x49) cannot initialize.
+pub fn pick_cpu_h264_encoder(encoders_listing: &str) -> &'static [&'static str] {
+    for &(args, hw) in CHAIN {
+        if !hw && crate::render_types::lists_encoder(encoders_listing, args[0]) {
+            return args;
+        }
+    }
+    &["mpeg4", "-q:v", "3"]
+}
+
 /// Real tiny encode; true when ffmpeg exits successfully within ~10 s.
 /// Frames come raw on stdin because minimal ffmpeg builds lack the lavfi input.
 fn probe_encoder(args: &[&str]) -> bool {
@@ -283,6 +294,24 @@ pub fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
                 args
             }
             // ffmpeg problems surface later, at encode time.
+            _ => LIBX264,
+        }
+    })
+}
+
+/// Cached software H.264 encoder for CPU mode (0 VRAM) and small frames.
+pub fn resolve_cpu_h264_encoder() -> &'static [&'static str] {
+    static CHOSEN: OnceLock<&'static [&'static str]> = OnceLock::new();
+    CHOSEN.get_or_init(|| {
+        let out = Command::new(crate::render_types::ffmpeg())
+            .args(["-nostdin", "-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                pick_cpu_h264_encoder(&String::from_utf8_lossy(&o.stdout))
+            }
             _ => LIBX264,
         }
     })
@@ -426,6 +455,17 @@ mod tests {
         });
         assert_eq!(r, LIBX264);
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn cpu_h264_skips_hardware_encoders() {
+        let l = listing(&["h264_nvenc", "h264_qsv", "libx264", "h264_mf"]);
+        assert_eq!(pick_cpu_h264_encoder(&l), LIBX264);
+        assert_eq!(
+            pick_cpu_h264_encoder(&listing(&["h264_nvenc", "h264_mf"]))[0],
+            "h264_mf"
+        );
+        assert_eq!(pick_cpu_h264_encoder(&listing(&["h264_nvenc"]))[0], "mpeg4");
     }
 
     #[test]

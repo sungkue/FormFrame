@@ -1125,7 +1125,12 @@ fn compare(
     });
     let mut replay = crate::replay::Replay::new()?;
     let temp = Output::new(out)?;
-    let encoder = codec(j["codec"].s().unwrap_or("mpeg4"))?;
+    let encoder = crate::render_types::codec_for(
+        j["codec"].s().unwrap_or("mpeg4"),
+        width,
+        2 * s,
+        crate::system::default_renderer() != "cpu",
+    )?;
     let mut enc = Command::new(crate::render_types::ffmpeg())
         .args([
             "-hide_banner",
