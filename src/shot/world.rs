@@ -10,7 +10,6 @@ use std::{io::Write, path::Path};
 
 pub(super) struct World {
     pub(super) clock: crate::vfx::Clock,
-    pub(super) single: Option<usize>,
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) world_fx: crate::shot_world::WorldFx,
@@ -99,7 +98,6 @@ impl World {
         );
         Ok(Self {
             clock,
-            single,
             start,
             end,
             world_fx,
