@@ -11152,7 +11152,7 @@
         },
         "frames_report": {
           "type": "object",
-          "description": "Present when frames_report is on: f (row frames), src (one letter per row: e even, c cut, i impact, t trigger, p proximity, k requested, s smallest footprint, m largest motion), subject, frame {cols: mean, black, white, hf (+ p5, p95, s_mean, s_sharp with full); luma 0..1, black/white = fraction of pixels at or below luma 0.03 / with every channel >= 250, hf = mean |4-neighbour Laplacian| of 8-bit luma}, cam (full: rows where the camera moved), actors {cols, <label>: one row per f, null when no sample point is in front of the eye; x0 y0 x1 y1 uv box, cov = fraction of frame pixels showing the actor, vis = fraction of its on-screen sample points drawn, face = degrees from the actor's front to the camera about +Y, dist m, mv output px since the previous frame}, occ [f, actor, occluder (label, env, other, empty), fraction of on-screen points], emitters {cols: f, id, alive, on, frags (fragments per output pixel area), dpx (largest particle diameter, output px)}, points {cols: u, v, depth}, blend (meshes in the blend pass or with a custom shader: actor, pass, why, meshes, first names), span {luma [min, f, max, f], hf [max, f], <label>: off/rest [[first, last]] frame ranges off screen / in bind pose}, actors_omitted, slots_omitted (listed actors with no pixel columns: more than 29 or node ids past 65534), sheet_skip."
+          "description": "Present when frames_report is on: f (row frames), src (one letter per row: e even, c cut, i impact, t trigger, p proximity, k requested, s smallest footprint, m largest motion), subject, frame {cols: mean, black, white, hf (+ p5, p95, s_mean, s_sharp with full); luma 0..1, black/white = fraction of pixels at or below luma 0.03 / with every channel >= 250, hf = mean |4-neighbour Laplacian| of 8-bit luma}, cam (full: rows where the camera moved), actors {cols, <label>: one row per f, null when no sample point is in front of the eye; x0 y0 x1 y1 uv box, cov = fraction of frame pixels showing the actor, vis = fraction of its on-screen sample points drawn, face = degrees from the actor's front to the camera about +Y, dist m, mv output px since the previous frame}, occ [f, actor, occluder (label, env, other, empty), fraction of on-screen points], emitters {cols: path (vfx_emitters path), vis_f0, vis_f1, peak_f, peak_frag_px, peak_frag_share, peak_h_px, peak_h_subj (full adds peak_alive, peak_box, peak_lum), note: one summary row per emitter over the row frames}, fx {cols: cover, cover_subj, clip, rgb, overdraw, note; one row per row frame, all effect layers together, GPU only (null on the CPU renderer)}, points {cols: u, v, depth}, blend (meshes in the blend pass or with a custom shader: actor, pass, why, meshes, first names), span {luma [min, f, max, f], hf [max, f], <label>: off/rest [[first, last]] frame ranges off screen / in bind pose}, actors_omitted, slots_omitted (listed actors with no pixel columns: more than 29 or node ids past 65534), sheet_skip."
         },
         "sheet": {
           "type": "string",
@@ -11220,15 +11220,6 @@
                 "description": "Particle kind, or trail / ribbon.",
                 "type": "string"
               },
-              "gravity": {
-                "description": "Particles: gravity vector used, world m/s^2.",
-                "type": "array",
-                "items": {
-                  "type": "number"
-                },
-                "minItems": 3,
-                "maxItems": 3
-              },
               "alive_peak": {
                 "description": "Particles: most particles of this emitter handed to the renderer in one rendered frame.",
                 "type": "integer",
@@ -11239,15 +11230,29 @@
                 "type": "integer",
                 "minimum": 0
               },
-              "frames_with_particles": {
-                "description": "Particles: rendered frames with at least one particle.",
+              "alive_frames": {
+                "description": "Particles: rendered frames with at least one simulated particle (drawn or not; frames_report.emitters says what drew).",
                 "type": "integer",
                 "minimum": 0
               },
-              "extent_m": {
-                "description": "Particles: largest diagonal over the rendered frames of the world box around the emitter's particles, each grown by its sprite radius (bolt: both ends; mesh: centres only).",
-                "type": "number",
+              "box_m": {
+                "description": "Particles: x, y, z sides in metres of the largest (by diagonal) world box over the rendered frames around the emitter's particles, each grown by its sprite radius (bolt: both ends; mesh: centres only).",
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "light_peak_f": {
+                "description": "Particles with light: frame of the emitter's strongest light.",
+                "type": "integer",
                 "minimum": 0
+              },
+              "light_peak_intensity": {
+                "description": "Particles with light: that light's intensity, before the light budget.",
+                "type": "number"
               },
               "samples": {
                 "description": "Trails: base/tip sample pairs.",
