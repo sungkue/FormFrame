@@ -34,7 +34,8 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
     if j["op"]
         .s()
         .ok()
-        .and_then(ops::find)
+        .and_then(ops::lookup)
+        .and_then(|o| o.def())
         .is_some_and(|d| d.compact_flag)
         && std::env::args().any(|a| a == "--compact")
     {
@@ -155,16 +156,16 @@ fn entry() -> R<()> {
         }
         let schema = discovery::schema();
         if let Some(op) = args.first().filter(|s| !s.starts_with('-')) {
-            if let Some(reg) = ext::current()
-                && let Some(h) = reg.find_op(op)
-            {
-                println!("{}", h.spec().schema.dump());
-                return Ok(());
-            }
-            let op = &schema["$defs"][format!("op_{op}").as_str()];
-            if *op != J::Null {
-                println!("{}", op.dump());
-                return Ok(());
+            match ops::lookup(op) {
+                Some(ops::Op::Ext(h)) => {
+                    println!("{}", h.spec().schema.dump());
+                    return Ok(());
+                }
+                Some(ops::Op::Builtin(_)) => {
+                    println!("{}", schema["$defs"][format!("op_{op}").as_str()].dump());
+                    return Ok(());
+                }
+                None => {}
             }
         }
         if args.iter().any(|s| s == "--json") {
@@ -289,7 +290,12 @@ fn entry() -> R<()> {
     };
     if args
         .first()
-        .is_some_and(|s| s == "submit" || ops::find(s).is_some_and(|d| d.compact_flag))
+        .is_some_and(|s| {
+            s == "submit"
+                || ops::lookup(s)
+                    .and_then(|o| o.def())
+                    .is_some_and(|d| d.compact_flag)
+        })
     {
         args.retain(|s| s != "--compact")
     }

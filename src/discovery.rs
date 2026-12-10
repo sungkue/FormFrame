@@ -167,16 +167,11 @@ fn find_domain(id: &str) -> Option<&'static DomainSpec> {
     DOMAINS.iter().find(|d| d.id == id)
 }
 
-fn domain_of_op(op: &str) -> Option<&'static DomainSpec> {
-    if let Some(def) = crate::ops::find(op) {
-        return find_domain(def.domain);
+fn domain_of(op: &crate::ops::Op) -> Option<&'static DomainSpec> {
+    match op {
+        crate::ops::Op::Builtin(def) => find_domain(def.domain),
+        crate::ops::Op::Ext(h) => find_domain(h.spec().domain),
     }
-    if let Some(reg) = crate::ext::current()
-        && let Some(h) = reg.find_op(op)
-    {
-        return find_domain(h.spec().domain);
-    }
-    None
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -485,18 +480,21 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
     }
     let s = schema();
     let all_defs = s["$defs"].obj()?;
-    let reg = crate::ext::current();
-    let custom_spec = reg.as_ref().and_then(|r| r.find_op(op)).map(|h| h.spec());
+    let found = crate::ops::lookup(op);
+    let custom_spec = match &found {
+        Some(crate::ops::Op::Ext(h)) => Some(h.spec()),
+        _ => None,
+    };
     let op_key = format!("op_{op}");
-    let raw_op = match (all_defs.get(&op_key), custom_spec.as_ref()) {
-        (Some(v), _) => v.clone(),
-        (None, Some(cs)) => cs.schema.clone(),
+    let raw_op = match (&found, custom_spec.as_ref()) {
+        (_, Some(cs)) => cs.schema.clone(),
+        (Some(_), None) => all_defs[&op_key].clone(),
         (None, None) => {
             let mut all_ops: Vec<String> = all_defs
                 .keys()
                 .filter_map(|k| k.strip_prefix("op_").map(str::to_owned))
                 .collect();
-            if let Some(r) = reg.as_ref() {
+            if let Some(r) = crate::ext::current() {
                 for h in r.ops() {
                     all_ops.push(h.spec().op.to_owned());
                 }
@@ -514,10 +512,10 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
     };
     let res_key = format!("result_{op}");
     let res_spec = if with_result {
-        all_defs
-            .get(&res_key)
-            .cloned()
-            .or_else(|| custom_spec.and_then(|cs| cs.result_schema))
+        match custom_spec {
+            Some(cs) => cs.result_schema,
+            None => all_defs.get(&res_key).cloned(),
+        }
     } else {
         None
     };
@@ -526,7 +524,7 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         roots.push(rs);
     }
     let minimal_defs = shake_defs(&roots, all_defs);
-    let dom = domain_of_op(op);
+    let dom = found.as_ref().and_then(domain_of);
     let mut out = BTreeMap::new();
     out.insert("$schema".into(), s["$schema"].clone());
     out.insert("title".into(), st(&format!("FormFrame op schema: {op}")));
@@ -976,7 +974,7 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
         }
         return Ok(wf);
     }
-    if domain_of_op(target).is_some() {
+    if crate::ops::lookup(target).as_ref().and_then(domain_of).is_some() {
         return op_template(target, minimal);
     }
     let all_cands: Vec<&str> = workflow_names()

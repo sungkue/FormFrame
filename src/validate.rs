@@ -130,10 +130,10 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
 
 pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
     let op = j["op"].s()?;
-    let cameras = crate::ops::cameras_out(op);
+    let cameras = crate::ops::lookup(op).and_then(|o| o.def()).map(|d| d.cameras);
     let mut paths = Vec::new();
     for k in crate::ops::INPUT_FIELDS {
-        if (k == "cameras" && cameras == CamerasOut::Field)
+        if (k == "cameras" && cameras == Some(CamerasOut::Field))
             || (k == "audio" && op == "shot" && crate::shot::tracks_only(j))
         {
             continue;
