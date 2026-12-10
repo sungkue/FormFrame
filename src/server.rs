@@ -597,7 +597,7 @@ impl Runtime {
             if let Some(data) = data {
                 plan["preview"] = data
             }
-
+            crate::ext::merge_hook_costs(job, &mut plan)?;
             return Ok(plan);
         }
         let def = match op {

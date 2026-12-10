@@ -114,12 +114,10 @@ fn limit(
 fn entry() -> R<()> {
     const MAX_WORKERS: usize = 256;
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
-    if ext::current().is_none()
-        && args
-            .first()
-            .is_some_and(|a| ext::is_reserved_pro_op(a.as_str()))
+    if let Some(name) = args.first()
+        && let Some(addin) = ext::missing_addin(name)
     {
-        return ext::pro_required_error();
+        return ext::pro_required_error(addin, name);
     }
     if args.first().map(String::as_str) == Some("forma")
         && !matches!(
@@ -217,6 +215,14 @@ Examples:
                 return res;
             }
         }
+    }
+    // without the Pro auth hook `auth <KEY>` would be read as a job file path
+    if args.first().map(String::as_str) == Some("auth") {
+        return fail(&format!(
+            "`{}` installs a FormFrame Pro license key and runs only in the FormFrame Pro build; this build has no paid add-ins (formframe tool index --json lists them). Get a license and the Pro build: {}",
+            ext::PRO_INSTALL,
+            ext::PRO_PURCHASE
+        ));
     }
     let standalone = args.iter().any(|s| s == "--standalone");
     let pin = if args.iter().any(|s| s == "--no-pin") {
