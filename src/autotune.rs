@@ -2,7 +2,7 @@
 //! Lives above the library render path so library callers and tests never touch `tmp/`.
 //! Fork-join: every worker gets its own shard (ledger, sheets, cells); `--override` fragments overlay a read-only scene.
 use crate::contract_types::{
-    FrameAovView, LedgerVerdict, ParamSpec, PatchFragment, ProbeReport, ProbeViolation, RenderAttempt, atomic_write, shard_id_hex,
+    LedgerVerdict, ParamSpec, PatchFragment, ProbeReport, ProbeViolation, RenderAttempt, atomic_write, shard_id_hex,
 };
 use crate::explore::{CellEval, explore, sheet_path};
 use crate::image::Image;
@@ -125,7 +125,12 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     if let Ok(codes) = job["intent_allow"].items() {
         allow.extend(codes.iter().filter_map(|c| c.s().ok()).map(String::from));
     }
-    let allow = allow.as_slice();
+    let job = &mut job.clone();
+    if !allow.is_empty() {
+        // shot judges the probe itself, so the CLI --allow codes travel with the job.
+        job["intent_allow"] = arr(allow.iter().map(|c| st(c)));
+    }
+    let job = &*job;
     let (specs, integers) = tunable_specs(job)?;
     let hash = structure_hash(job);
     let params: Vec<(String, f32)> = specs.iter().map(|s| (s.name.clone(), s.default)).collect();
@@ -144,7 +149,7 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     };
     if let Some(axis_specs) = explore_axes {
         let sheet = sheet_path(root, &shard, book.steps(&key));
-        let res = run_explore(job, &dir, &sheet, &scope, &params, &axis_specs, &integers, allow, send)?;
+        let res = run_explore(job, &dir, &sheet, &scope, &params, &axis_specs, &integers, send)?;
         book.mark_explored(&key, hash);
         book.save(&ledger_file)?;
         return Ok(res);
@@ -158,10 +163,9 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     let Ok(frame) = load_frame(&png) else {
         return Ok(res);
     };
-    let report = probe_frame(&frame, &specs, allow);
-    let J::Obj(probe_json) = report.to_json() else { unreachable!() };
-    for (k, v) in probe_json {
-        res[k.as_str()] = v;
+    let report = shot_report(&res, &specs).unwrap_or_default();
+    if !report.suggested_patches.is_empty() {
+        res["suggested_patches"] = report.to_json()["suggested_patches"].clone();
     }
     // An identical re-render is not a tuning step: recording it would log a zero residual and lock the next real change.
     if book.last_params(&key) == Some(params.as_slice()) && book.last_structure_hash(&key) == Some(hash) {
@@ -340,18 +344,12 @@ fn load_frame(p: &Path) -> R<Frame> {
     Ok(Frame { w: d.w, h: d.h, rgba: d.rgba })
 }
 
-fn srgb_to_linear(c: u8) -> f32 {
-    let c = c as f32 / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
-
-/// shortcut: PNG output is display-referred and has no depth / mask AOVs, so the probe runs its whole-frame fallbacks;
-/// upgrade when shot exposes linear HDR + mask-id buffers.
-fn probe_frame(f: &Frame, specs: &[ParamSpec], allow: &[String]) -> ProbeReport {
-    let lin: Vec<f32> = f.rgba.chunks_exact(4).flat_map(|p| [srgb_to_linear(p[0]), srgb_to_linear(p[1]), srgb_to_linear(p[2]), p[3] as f32 / 255.0]).collect();
-    let view = FrameAovView { width: f.w as u32, height: f.h as u32, linear_hdr_rgba: &lin, depth: &[], mask_id: &[] };
+/// The shot's own probe verdict (judged in-process on its frame buffers) plus patches for the tunable params.
+fn shot_report(res: &J, specs: &[ParamSpec]) -> Option<ProbeReport> {
+    let violations = probe::parse_violations(&res["result"]["probe"])?;
     let params: Vec<(ParamSpec, f32)> = specs.iter().map(|s| (s.clone(), s.default)).collect();
-    probe::evaluate_frame_probe(&view, &[], &[], &params, allow)
+    let suggested_patches = probe::suggest_patches(&violations, &params);
+    Some(ProbeReport { violations, suggested_patches })
 }
 
 fn residual(a: &Frame, b: &Frame) -> Option<f32> {
@@ -409,7 +407,6 @@ fn run_explore(
     base: &[(String, f32)],
     axes: &[ParamSpec],
     integers: &[String],
-    allow: &[String],
     send: &mut dyn FnMut(&J) -> R<J>,
 ) -> R<J> {
     std::fs::create_dir_all(dir)?;
@@ -426,12 +423,11 @@ fn run_explore(
         j["width"] = J::Num((w * s).round().max(16.0));
         j["height"] = J::Num((h * s).round().max(16.0));
         j["output"] = st(&dir.join(format!("cell-{cell}.png")).to_string_lossy());
-        let frame = send(&j).ok().and_then(|r| first_png(&r)).and_then(|p| load_frame(&p).ok());
-        let Some(f) = frame else {
+        let shot = send(&j).ok().and_then(|r| Some((shot_report(&r, axes)?, load_frame(&first_png(&r)?).ok()?)));
+        let Some((report, f)) = shot else {
             let report = ProbeReport { violations: vec![ProbeViolation { code: "RENDER_FAILED", score: 1.0, detail: String::new() }], suggested_patches: vec![] };
             return CellEval { report, score: f32::MIN, thumb: None };
         };
-        let report = probe_frame(&f, axes, allow);
         let score = luma_contrast(&f) - report.violations.iter().map(|v| v.score).sum::<f32>();
         let mut thumb = Image::new(f.w, f.h);
         thumb.rgb = f.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
@@ -484,21 +480,8 @@ mod tests {
         parse(br#"{"op":"shot","width":64,"height":64,"exhaust_glow":{"glow_gain":3.0,"falloff_exp":2.0},"bloom":{"intensity":0.45}}"#).unwrap()
     }
 
-    fn purple_halo(n: usize) -> Frame {
-        let mut rgba = vec![0u8; n * n * 4];
-        for y in 0..n {
-            for x in 0..n {
-                let d = ((x as f32 - n as f32 / 2.0).hypot(y as f32 - n as f32 / 2.0) / (n as f32 / 2.0)).min(1.0);
-                let a = (1.0 - d).powf(1.5);
-                let i = (y * n + x) * 4;
-                rgba[i..i + 4].copy_from_slice(&[(250.0 * a) as u8, (30.0 * a) as u8, (240.0 * a) as u8, 255]);
-            }
-        }
-        Frame { w: n, h: n, rgba }
-    }
-
     #[test]
-    fn undeclared_hook_glsl_is_reflected_and_purple_exhaust_halo_is_caught() {
+    fn undeclared_hook_glsl_is_reflected_and_shot_halo_verdict_gets_patches() {
         let mut reg = ExtensionRegistry::new();
         reg.register_render(Exhaust(GLSL));
         let (specs, _) = with_test_registry(reg, || tunable_specs(&job()).unwrap());
@@ -506,7 +489,8 @@ mod tests {
         assert!(gain.log_scale && gain.default == 3.0);
         assert!(!specs.iter().any(|s| s.name.ends_with("time")));
         assert!(specs.iter().any(|s| s.name == "bloom.intensity"), "job leaves are tunable too");
-        let report = probe_frame(&purple_halo(96), &specs, &[]);
+        let res = parse(br#"{"result":{"probe":{"CHROMATIC_SKEW":0.4,"ISOTROPIC_HALO_BLEED":1.1}}}"#).unwrap();
+        let report = shot_report(&res, &specs).unwrap();
         let codes: Vec<&str> = report.violations.iter().map(|v| v.code).collect();
         assert!(codes.contains(&"CHROMATIC_SKEW") && codes.contains(&"ISOTROPIC_HALO_BLEED"), "{codes:?}");
         assert!(!report.suggested_patches.is_empty() && report.suggested_patches.len() <= 2);
