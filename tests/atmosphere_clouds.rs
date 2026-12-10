@@ -288,3 +288,53 @@ fn gpu_volumetric_sky_24f_timing_fast() {
         "24f volumetric sky GPU render took too long ({dt:.3}s >= 30.0s)"
     );
 }
+
+#[test]
+fn cpu_cloud_layers_respond_like_gpu() {
+    let tmp = TempDir::new("cpu_cloud_layers");
+    let model = build_exterior_scene(tmp.path());
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    let gpu = has_gpu(tmp.path(), &model_s);
+    for param in ["erosion", "alto", "cirrus"] {
+        let render = |renderer: &str, value: u8| {
+            let output = tmp.path().join(format!("{param}_{renderer}_{value}.png"));
+            let mut fields = vec![
+                "\"coverage\":0.599".to_string(),
+                "\"storm\":0.189".to_string(),
+                "\"seed\":1.911".to_string(),
+            ];
+            for (name, default) in [("erosion", 0.667), ("alto", 0.929), ("cirrus", 0.827)] {
+                fields.push(format!(
+                    "\"{name}\":{}",
+                    if name == param { value as f64 } else { default }
+                ));
+            }
+            run_json(&format!(
+                r#"{{"op":"shot","model":"{model_s}","renderer":"{renderer}","quality":"balanced","tonemap_mode":"hable","floor":false,"frame":0,"width":320,"height":180,"atmosphere":{{"sun_elevation_deg":45.03,"sun_azimuth_deg":140.6,"clouds":{{{}}}}},"camera":{{"pos":[0,10,0],"target":[0,12.975415,-9.547089],"fov_deg":50}},"output":"{}"}}"#,
+                fields.join(","),
+                output.to_string_lossy().replace('\\', "\\\\")
+            ));
+            decode_png_rgb24(&output)
+        };
+        let delta = |a: &[u8], b: &[u8]| -> f64 {
+            a[..320 * 72 * 3]
+                .chunks_exact(3)
+                .zip(b[..320 * 72 * 3].chunks_exact(3))
+                .map(|(x, y)| {
+                    0.2126 * (y[0] as f64 - x[0] as f64)
+                        + 0.7152 * (y[1] as f64 - x[1] as f64)
+                        + 0.0722 * (y[2] as f64 - x[2] as f64)
+                })
+                .sum()
+        };
+        let (cpu0, cpu1) = (render("cpu", 0), render("cpu", 1));
+        assert_ne!(cpu0, cpu1, "CPU ignored {param}");
+        if gpu {
+            let (gpu0, gpu1) = (render("gpu", 0), render("gpu", 1));
+            assert!(
+                delta(&cpu0, &cpu1) * delta(&gpu0, &gpu1) > 0.0,
+                "CPU and GPU respond in opposite directions to {param}"
+            );
+        }
+    }
+}
