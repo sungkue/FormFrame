@@ -845,7 +845,7 @@ mod tests {
             &m,
             &rest,
             &MassOptions {
-                density: BTreeMap::from([(1usize, 10.0)]),
+                density: BTreeMap::from([(1usize, ("prop".to_owned(), 10.0))]),
                 ..MassOptions::default()
             },
         );
@@ -855,7 +855,7 @@ mod tests {
             &m,
             &rest,
             &MassOptions {
-                mass_kg: BTreeMap::from([(1usize, 9000.0)]),
+                mass_kg: BTreeMap::from([(1usize, ("prop".to_owned(), 9000.0))]),
                 ..MassOptions::default()
             },
         );

@@ -28,6 +28,6 @@ op·필드: `formframe tool domain pipeline --json`, `formframe tool describe --
 
 | 항목 | 엔진 동작 |
 |---|---|
-| 임계표 | 내장 표 `profiles/thresholds.json`, 측정값마다 `warn`, 선택 `fail`(없으면 warn까지만), `direction`(`max` 기본 / `min`). 요청 `thresholds`(파일 경로 또는 객체)는 키마다 내장 표의 그 측정값 항목을 통째로 바꾸고, 값이 `null`이면 그 측정값은 `unrated` |
+| 임계표 | 내장 표 `profiles/thresholds.json`, 측정값마다 `warn`, 선택 `fail`(없으면 warn까지만), `direction`(`max` 기본 / `min`). 요청 `thresholds`(파일 경로 또는 객체)는 키마다 내장 표의 그 측정값 항목을 통째로 바꾸고, 값이 `null`이면 그 측정값은 `unrated`. `fall`, `popping`, `floating`, `com_drift`, `mesh_penetration_cm`은 내장 항목이 없다: 요청이 이름을 대지 않으면 `unrated`, gate 모드에서는 warn 0(`fall`과 `mesh_penetration_cm`은 fail 0). 동역학 패치는 요청이 이름을 댄 측정값이나 탐지 한계에만 나온다 |
 | 측정값 상태 | `pass`·`warn`·`fail`, `unmeasured`(값 없음), `unrated`(임계 없음), `not_applicable`(면제·해당 없음). `pass`·`warn`·`fail`만 `result.status`(가장 나쁜 값)에 들어간다. 나머지 셋은 판정을 낮추지 않고 `result.unmeasured`·`result.unrated`·`result.not_applicable` 배열에 이름이 나열된다(비면 키 없음) |
 | 종료 코드 | `status`가 `fail`이어도 0 |
