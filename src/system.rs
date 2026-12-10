@@ -406,14 +406,23 @@ mod win {
         prefix: String,
     }
     unsafe impl Send for Gpu {}
+    static QUERY: std::sync::OnceLock<Mutex<Option<Gpu>>> = std::sync::OnceLock::new();
+    /// Opens the GPU memory counter on the calling thread (1-5 s on a loaded machine).
+    pub fn warm_gpu_counter() {
+        QUERY.get_or_init(|| Mutex::new(Gpu::open()));
+    }
+    /// `None` while the counter is still opening: a sample never waits for it.
     pub fn gpu_sample(children: &[(OwnedHandle, String)]) -> Option<usize> {
-        static QUERY: std::sync::OnceLock<Mutex<Option<Gpu>>> = std::sync::OnceLock::new();
-        QUERY
-            .get_or_init(|| Mutex::new(Gpu::open()))
-            .lock()
-            .unwrap()
-            .as_ref()?
-            .read(children)
+        let Some(query) = QUERY.get() else {
+            static OPENING: std::sync::Once = std::sync::Once::new();
+            OPENING.call_once(|| {
+                let _ = std::thread::Builder::new()
+                    .name("gpu-counter".into())
+                    .spawn(warm_gpu_counter);
+            });
+            return None;
+        };
+        query.lock().unwrap().as_ref()?.read(children)
     }
     impl Gpu {
         fn open() -> Option<Self> {
@@ -582,7 +591,7 @@ mod unix {
 #[cfg(unix)]
 pub use unix::{init, job_cpu_cap, trim_working_set};
 #[cfg(windows)]
-pub use win::{init, job_cpu_cap, trim_working_set};
+pub use win::{init, job_cpu_cap, trim_working_set, warm_gpu_counter};
 
 #[cfg(windows)]
 type ChildMeters = Arc<Mutex<Vec<(OwnedHandle, String)>>>;
@@ -668,9 +677,47 @@ struct Meter {
     os_peak: usize,
     gpu: bool,
     gpu_active: bool,
-    gpu_peak: Option<usize>,
+    gpu_peak: GpuPeak,
+    stages: std::collections::BTreeMap<&'static str, f64>,
+}
+/// What the GPU memory counter told the job meter (`metrics.gpu_dedicated_sample_peak_bytes`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum GpuPeak {
+    Unsampled,
+    /// sampled only while the job used no GPU
+    Idle,
+    /// the job used the GPU before the counter gave its first reading: unknown, not 0
+    Unread,
+    Bytes(usize),
+}
+impl GpuPeak {
+    /// A sample while the job uses the GPU; `read` is None while the counter opens or where it is missing.
+    fn active(self, read: Option<usize>) -> Self {
+        match (self, read) {
+            (Self::Bytes(b), n) => Self::Bytes(n.map_or(b, |n| n.max(b))),
+            (_, Some(n)) => Self::Bytes(n),
+            (_, None) => Self::Unread,
+        }
+    }
+    fn reply(self) -> J {
+        match self {
+            Self::Unsampled | Self::Unread => J::Null,
+            Self::Idle => num(0),
+            Self::Bytes(n) => num(n),
+        }
+    }
 }
 thread_local! {static M:RefCell<Option<Meter>>=const{RefCell::new(None)};}
+/// Adds the time since `since` to `metrics.stages_ms.<stage>` of the job metered on this thread
+/// (summed over calls; whole ms; a stage under 1 ms is left out). Nothing on other threads.
+pub(crate) fn stage_ms(stage: &'static str, since: Instant) {
+    M.with(|v| {
+        if let Some(m) = v.borrow_mut().as_mut() {
+            *m.stages.entry(stage).or_default() += since.elapsed().as_secs_f64() * 1e3;
+        }
+    });
+}
 pub fn mark_gpu_active() {
     M.with(|v| {
         if let Some(meter) = v.borrow_mut().as_mut() {
@@ -787,7 +834,8 @@ pub fn begin(full: bool) {
             os_peak: 0,
             gpu: full,
             gpu_active: false,
-            gpu_peak: None,
+            gpu_peak: GpuPeak::Unsampled,
+            stages: Default::default(),
         })
     });
     sample_meter()
@@ -877,11 +925,9 @@ fn sample(m: &mut Meter, last: bool) {
         if m.gpu {
             let children = m.children.lock().unwrap();
             if m.gpu_active || force_gpu_sample() || !children.is_empty() {
-                if let Some(n) = win::gpu_sample(&children) {
-                    m.gpu_peak = Some(n.max(m.gpu_peak.unwrap_or(0)))
-                }
-            } else {
-                m.gpu_peak.get_or_insert(0);
+                m.gpu_peak = m.gpu_peak.active(win::gpu_sample(&children));
+            } else if m.gpu_peak == GpuPeak::Unsampled {
+                m.gpu_peak = GpuPeak::Idle;
             }
         }
     }
@@ -892,7 +938,7 @@ fn sample(m: &mut Meter, last: bool) {
         m.os_peak = m.os_peak.max(self_peak);
         m.child_ram = m.child_ram.max(child_peak);
         if m.gpu {
-            m.gpu_peak = Some(0);
+            m.gpu_peak = GpuPeak::Idle;
         }
     }
 }
@@ -943,10 +989,7 @@ pub fn end() -> J {
             ("cpu_peak_sample_core_pct", J::Num(m.peak.max(avg))),
             ("working_set_sample_peak_bytes", num(m.ram)),
             ("process_lifetime_peak_bytes", num(m.os_peak)),
-            (
-                "gpu_dedicated_sample_peak_bytes",
-                m.gpu_peak.map_or(J::Null, num),
-            ),
+            ("gpu_dedicated_sample_peak_bytes", m.gpu_peak.reply()),
             ("warnings", arr(warnings)),
         ]);
         if let Some((write, publish)) = m.png_times {
@@ -955,6 +998,15 @@ pub fn end() -> J {
         }
         if let Some(counters) = m.gpu_cache {
             metrics["gpu_cache"] = counters;
+        }
+        let stages: std::collections::BTreeMap<String, J> = m
+            .stages
+            .iter()
+            .filter(|&(_, &ms)| ms >= 1.)
+            .map(|(&name, ms)| (name.to_owned(), J::Num(ms.round())))
+            .collect();
+        if !stages.is_empty() {
+            metrics["stages_ms"] = J::Obj(stages);
         }
         metrics
     })
@@ -1033,6 +1085,35 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn stages_sum_per_name_and_leave_out_those_under_one_ms() {
+        let ago = |ms: u64| Instant::now() - std::time::Duration::from_millis(ms);
+        begin(false);
+        stage_ms("model_load", ago(4));
+        stage_ms("model_load", ago(3));
+        stage_ms("bind", Instant::now());
+        let metrics = end();
+        let load = metrics["stages_ms"]["model_load"].f().unwrap();
+        assert!((7.0..50.0).contains(&load), "{}", metrics.dump());
+        assert_eq!(metrics["stages_ms"]["bind"], J::Null);
+        // no meter: nothing is kept
+        stage_ms("model_load", ago(5));
+        begin(false);
+        assert_eq!(end()["stages_ms"], J::Null);
+    }
+
+    #[test]
+    fn gpu_peak_is_null_until_the_counter_reads_while_the_job_uses_the_gpu() {
+        use GpuPeak::*;
+        assert_eq!(Unsampled.reply(), J::Null);
+        assert_eq!(Idle.reply(), num(0));
+        // the GPU was used while the counter opened: unknown, not the idle 0
+        assert_eq!(Idle.active(None).reply(), J::Null);
+        assert_eq!(Idle.active(None).active(Some(5)).reply(), num(5));
+        assert_eq!(Bytes(7).active(Some(5)).active(None).reply(), num(7));
+        assert_eq!(Bytes(0).active(None).reply(), num(0));
     }
 
     #[test]

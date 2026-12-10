@@ -1108,6 +1108,46 @@ impl Channel {
     }
 }
 impl Clip {
+    /// Linear clip through `poses` (pose k at k / `fps` s): one channel per translation, rotation
+    /// or scale that leaves the rest pose in some frame.
+    pub(crate) fn from_poses(m: &Model, fps: f64, poses: &[Vec<Tr>]) -> Clip {
+        let times: Vec<f64> = (0..poses.len()).map(|k| k as f64 / fps).collect();
+        let parts: [(PathKind, fn(&Tr) -> [f64; 4]); 3] = [
+            (PathKind::Pos, |x: &Tr| {
+                let [a, b, c] = x.t.a();
+                [a, b, c, 0.]
+            }),
+            (PathKind::Rot, |x: &Tr| x.q.a()),
+            (PathKind::Scale, |x: &Tr| {
+                let [a, b, c] = x.s.a();
+                [a, b, c, 0.]
+            }),
+        ];
+        let mut channels = vec![];
+        for (node, rest) in m.rest.iter().enumerate() {
+            for (path, part) in parts {
+                let values: Vec<[f64; 4]> = poses.iter().map(|p| part(&p[node])).collect();
+                if values.iter().any(|v| *v != part(rest)) {
+                    channels.push(Channel {
+                        node,
+                        path,
+                        mode: Mode::Linear,
+                        times: times.clone(),
+                        values,
+                    });
+                }
+            }
+        }
+        Clip {
+            qa: J::Null,
+            channels,
+            duration: times.last().copied().unwrap_or(0.),
+        }
+    }
+    /// The clip moves a bone or a morph weight.
+    pub(crate) fn has_keys(&self) -> bool {
+        !self.channels.is_empty()
+    }
     pub(crate) fn freeze(&mut self, t: f64) {
         for channel in &mut self.channels {
             let value = channel.sample(t);

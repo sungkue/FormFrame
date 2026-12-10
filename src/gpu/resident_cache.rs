@@ -334,27 +334,22 @@ fn probe_encoder(args: &[&str], any_timed_out: &mut bool) -> bool {
     }
 }
 
-/// Probed once per process (real tiny encode), then cached.
+/// Probed once per process (real tiny encode), then cached. Time spent here (the probe, or the
+/// wait for the daemon's warm-up thread probing) is `metrics.stages_ms.ffmpeg_probe`.
 pub fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
     static CHOSEN: OnceLock<&'static [&'static str]> = OnceLock::new();
-    CHOSEN.get_or_init(|| {
+    let start = Instant::now();
+    let chosen = CHOSEN.get_or_init(|| {
         // cross-process cache: skips the `-encoders` listing and the ~0.5 s NVENC probe
         if let Some(name) = crate::render_types::ff_cached("h264")
             && let Some(&(args, _)) = CHAIN.iter().find(|(a, _)| a[0] == name)
         {
             return args;
         }
-        let out = Command::new(crate::render_types::ffmpeg())
-            .args(["-nostdin", "-hide_banner", "-encoders"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
+        match crate::render_types::ff_encoders() {
+            Some(listing) => {
                 let mut timed_out = false;
-                let args = pick_h264_encoder(&String::from_utf8_lossy(&o.stdout), &mut |a| {
-                    probe_encoder(a, &mut timed_out)
-                });
+                let args = pick_h264_encoder(&listing, &mut |a| probe_encoder(a, &mut timed_out));
                 let is_hw = CHAIN.iter().any(|&(a, hw)| hw && a[0] == args[0]);
                 if is_hw || !timed_out {
                     crate::render_types::ff_remember("h264", args[0]);
@@ -362,27 +357,22 @@ pub fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
                 args
             }
             // ffmpeg problems surface later, at encode time.
-            _ => LIBX264,
+            None => LIBX264,
         }
-    })
+    });
+    crate::system::stage_ms("ffmpeg_probe", start);
+    chosen
 }
 
 /// Cached software H.264 encoder for CPU mode (0 VRAM) and small frames.
 pub fn resolve_cpu_h264_encoder() -> &'static [&'static str] {
     static CHOSEN: OnceLock<&'static [&'static str]> = OnceLock::new();
-    CHOSEN.get_or_init(|| {
-        let out = Command::new(crate::render_types::ffmpeg())
-            .args(["-nostdin", "-hide_banner", "-encoders"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                pick_cpu_h264_encoder(&String::from_utf8_lossy(&o.stdout))
-            }
-            _ => LIBX264,
-        }
-    })
+    let start = Instant::now();
+    let chosen = CHOSEN.get_or_init(|| {
+        crate::render_types::ff_encoders().map_or(LIBX264, |l| pick_cpu_h264_encoder(&l))
+    });
+    crate::system::stage_ms("ffmpeg_probe", start);
+    chosen
 }
 
 #[cfg(test)]

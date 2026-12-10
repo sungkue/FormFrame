@@ -21,7 +21,7 @@ mod pipeline;
 pub(crate) mod resident_cache;
 pub(crate) mod shader_cache;
 mod shaders;
-pub(crate) use shaders::{CUSTOM_FS_MAIN, CUSTOM_FS_PRELUDE};
+pub(crate) use shaders::{CUSTOM_FS_MAIN, CUSTOM_FS_PRELUDE, MAX_LOCAL_LIGHTS};
 pub(crate) mod shell;
 pub(crate) mod volumetric_upscale;
 

@@ -5,11 +5,26 @@ use crate::{
     json::*,
     material::{Materials, Texture, fbm},
     math::{M, Q, Tr, V},
+    vfx_physics::{
+        EmissionCurve, SpawnShape, blackbody_gain, blackbody_rgb, spawn_local, streak_tail,
+    },
 };
 use std::{mem::size_of, sync::Arc};
 
+mod kicks;
+mod lights;
+mod sort;
+mod trail;
+pub use kicks::Kick;
+pub use lights::EmitterLight;
+
 /// Every VFX colour: linear, 1 = white, any finite value >= 0.
 const HDR: Space = Space::LinearHdr(f64::INFINITY);
+/// XOR on a particle seed that starts the second random stream: draws for fields added after the
+/// first stream's order was fixed (`random` on the seed itself stays as it was).
+const SEED2: u32 = 0x68E3_1DA4;
+/// Life samples (u = k/16) of the temperature and emission tracks.
+const TRACK: usize = 17;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScaleCurve {
@@ -278,16 +293,72 @@ fn vector(j: &J, default: V) -> R<V> {
         Ok(j.numbers::<3>()?.into())
     }
 }
+/// `<path>.attach.space` of a particle, impact or fluid vent: world, actor or bone (default, today's
+/// attach); camera is for lights only.
+pub(crate) fn attach_space(at: &J, path: &str) -> R<crate::bind::Space> {
+    let field = format!("{path}.attach.space");
+    match crate::bind::Space::parse(&at["space"], crate::bind::Space::Bone, &field)? {
+        crate::bind::Space::Camera => fail(&format!(
+            "{field}: camera is accepted on point_lights and spot_lights only"
+        )),
+        space => Ok(space),
+    }
+}
+/// The attach point `bind::place_point` gives, from `sample_world` at actor seconds `t`: A = the bone
+/// origin; world A + offset, actor A + unit(actor axes · offset)·|offset|, bone the offset in bone axes.
+pub(crate) fn attach_point(
+    sample_world: &impl Fn(usize, Option<usize>, V, f64) -> V,
+    actor: usize,
+    bone: Option<usize>,
+    offset: V,
+    space: crate::bind::Space,
+    t: f64,
+) -> V {
+    use crate::bind::Space as S;
+    match space {
+        // camera: refused by `attach_space`
+        S::Bone | S::Camera => sample_world(actor, bone, offset, t),
+        S::World => sample_world(actor, bone, V::default(), t) + offset,
+        S::Actor => {
+            let axes =
+                sample_world(actor, None, offset, t) - sample_world(actor, None, V::default(), t);
+            sample_world(actor, bone, V::default(), t) + axes.unit() * offset.len()
+        }
+    }
+}
+/// Contact bones of `on_contact` without bones: feet (ankle, foot, paw, toe, heel), else hands.
+pub(crate) fn contact_bones(m: &crate::model::Model) -> Vec<usize> {
+    let named = |keys: &[&str]| -> Vec<usize> {
+        m.names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                let l = n.to_ascii_lowercase();
+                keys.iter().any(|k| l.contains(k))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let feet = named(&["ankle", "foot", "paw", "toe", "heel"]);
+    if feet.is_empty() {
+        named(&["hand", "wrist"])
+    } else {
+        feet
+    }
+}
 struct Anchor {
     actor: usize,
     bone: Option<usize>,
     offset: V,
+    space: crate::bind::Space,
 }
 pub struct Request {
     pub t: f64,
     pub actor: usize,
     pub bone: Option<usize>,
     pub offset: V,
+    /// Axes of `offset` (`attach.space`; bone for trails).
+    pub space: crate::bind::Space,
     pub pos: V,
     /// Resolved attach frame (actor placement, times the bone's world matrix when set).
     pub frame: M,
@@ -359,23 +430,65 @@ struct RibbonParams {
     width: RibbonCurve,
     alpha: RibbonCurve,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FloorMode {
+/// `floor_mode` at height `y` (emitter `floor_y`, else the shot's, else 0).
+#[derive(Clone, Copy)]
+enum Floor {
     None,
-    Bounce,
-    Splat,
+    /// Normal velocity × −restitution; `keep`: fraction of the horizontal velocity and of the spin.
+    Bounce {
+        y: f64,
+        restitution: f64,
+        keep: [f64; 2],
+    },
+    /// Frozen at the floor for the rest of its life.
+    Splat {
+        y: f64,
+    },
+    /// On the floor: no vertical velocity, horizontal × exp(−friction·dt) per step.
+    Slide {
+        y: f64,
+        friction: f64,
+    },
+    /// Gone at the hit (collision sub-emitters still fire; no expire event).
+    Kill {
+        y: f64,
+    },
+}
+/// `spawn`, parsed at the request boundary; used only while births are made.
+enum Spawn {
+    /// A local shape whose +Y turns onto `axis` (`spawn.normal`, default the emitter `dir`).
+    Shape { shape: SpawnShape, axis: V },
+    /// Uniform by length along the joints of `bones` (in order) at birth, plus a ball of `radius`.
+    Bones {
+        actor: usize,
+        bones: Vec<usize>,
+        radius: f64,
+    },
+    /// Area-weighted on the actor's meshes matching `pattern`, skinned at birth; with `band`, only
+    /// where the erosion height h is within [th − band, th].
+    Mesh {
+        actor: usize,
+        pattern: Option<String>,
+        band: Option<f64>,
+    },
+}
+/// `velocity`: the direction a birth's speed cone is centred on.
+#[derive(Clone, Copy)]
+enum Aim {
+    Dir,
+    /// Away from the spawn centre (the spawn normal at the centre itself).
+    Radial,
+    Tangent,
+    Normal,
 }
 #[derive(Clone, Copy, PartialEq)]
 struct MeshParticle {
     model_idx: usize,
+    /// Diagonal of the model's rest bounds, model units.
+    diag: f64,
     scale_range: [f64; 2],
     spin_deg: f64,
-    floor_mode: FloorMode,
-    floor_y: f64,
     splat_scale: [f64; 3],
-    bounce: f64,
-    /// Bounce: fraction of the horizontal velocity and of the spin kept.
-    bounce_keep: [f64; 2],
     align_velocity: bool,
     unlit: bool,
 }
@@ -451,11 +564,76 @@ struct Emitter {
     /// Sparks and rain: streak half-width as a fraction of the radius, and seconds of
     /// screen-plane velocity added to the half-length.
     streak: [f64; 2],
+    /// `tail_fade` (sparks, rain): alpha × (1 − tail_fade·(1 − t)) along the streak, head at the particle.
+    tail_fade: f64,
+    /// `size_jitter`, `color_jitter`: radius and colour × (1 + j(2r − 1)) per particle.
+    jitter: [f64; 2],
+    /// `roll`: Some(`spin_deg_s` in rad/s); the sprite turns by 2π·r + spin·(±1)·age.
+    roll: Option<f64>,
+    /// `stretch_s`: seconds of screen velocity added to the half-length along it.
+    stretch: f64,
+    /// `opacity_keys` (world seconds, factor), linear between keys, held outside.
+    opacity_keys: Vec<(f64, f64)>,
+    /// Temperature emission rgb at life u = k/16 (`emission` gain applied): replaces the colour of
+    /// additive emitters, adds to the others.
+    emission: Option<[V; TRACK]>,
+    floor: Floor,
+    /// `light` (lights.rs).
+    light: Option<lights::LightSpec>,
     /// Request path, for `emitter_summary`.
     path: String,
 }
+/// The four draw-time draws of a particle's second stream: size, colour, roll angle, spin sign.
+fn looks(seed: u32) -> [f64; 4] {
+    let mut s = seed ^ SEED2;
+    [(); 4].map(|_| random(&mut s))
+}
+/// Value at life `u` of a track sampled at u = k/16.
+fn track_at<T: Copy>(track: &[T; TRACK], u: f64, lerp: impl Fn(T, T, f64) -> T) -> T {
+    let x = u.clamp(0., 1.) * (TRACK - 1) as f64;
+    let k = (x as usize).min(TRACK - 2);
+    lerp(track[k], track[k + 1], x - k as f64)
+}
 impl Emitter {
-    /// Sprite radius, colour (intensity applied) and alpha factor at normalized life `u`.
+    /// `opacity_keys` factor at world second `t`.
+    fn fade(&self, t: f64) -> f64 {
+        if self.opacity_keys.is_empty() {
+            1.
+        } else {
+            at_life(&self.opacity_keys, t, lerp)
+        }
+    }
+    /// Points particle `p` covers (its centre twice, or a bolt's start and end) and the drawn radius
+    /// around them, metres; a mesh particle's radius is half its model diagonal at its scale.
+    fn span(&self, p: &Particle) -> ([V; 2], f64) {
+        match self.kind {
+            Kind::Mesh(mp) => {
+                let s = mp.scale_range[0] + (mp.scale_range[1] - mp.scale_range[0]) * p.scale_u;
+                ([p.pos; 2], 0.5 * mp.diag * s)
+            }
+            Kind::Bolt(bolt) => {
+                let end = bolt
+                    .target
+                    .map_or_else(|| p.pos + V::from(bolt.direction), V::from);
+                ([p.pos, end], self.sample(p).0)
+            }
+            _ => ([p.pos; 2], self.sample(p).0),
+        }
+    }
+    /// Radius, colour and alpha factor of particle `p` as drawn: `life_sample` with its jitter.
+    fn sample(&self, p: &Particle) -> (f64, V, f64) {
+        let (r, c, a) = self.life_sample(p.u);
+        if self.jitter == [0.; 2] {
+            return (r, c, a);
+        }
+        let [size, color, ..] = looks(p.seed);
+        (
+            r * (1. + self.jitter[0] * (2. * size - 1.)),
+            c * (1. + self.jitter[1] * (2. * color - 1.)),
+            a,
+        )
+    }
+    /// Sprite radius, colour (intensity and emission applied) and alpha factor at normalized life `u`.
     fn life_sample(&self, u: f64) -> (f64, V, f64) {
         let r = if self.life_size.is_empty() {
             self.size[0] + (self.size[1] - self.size[0]) * u
@@ -466,6 +644,11 @@ impl Emitter {
             self.paint.colors[0].lerp(self.paint.colors[1], u)
         } else {
             at_life(&self.life_color, u, V::lerp)
+        };
+        let c = match &self.emission {
+            Some(track) if self.paint.add => track_at(track, u, V::lerp),
+            Some(track) => c + track_at(track, u, V::lerp),
+            None => c,
         };
         let a = if self.life_alpha.is_empty() {
             1. - u
@@ -484,6 +667,17 @@ struct Forces {
     /// Air velocity in m/s that drag pulls the particle velocity toward.
     wind: Option<V>,
     turbulence: Option<Turbulence>,
+    buoyancy: Option<Buoyancy>,
+}
+/// Boussinesq lift of a hot particle: a_y += k·max(T − ambient, 0)/T, T at its life fraction.
+#[derive(Clone, Copy)]
+struct Buoyancy {
+    /// `buoyancy`·9.81 m/s².
+    k: f64,
+    /// `ambient_k`.
+    ambient: f64,
+    /// Temperature in kelvin at life u = k/16.
+    temps: [f64; TRACK],
 }
 /// Curl-noise acceleration field.
 #[derive(Clone, Copy)]
@@ -534,6 +728,8 @@ struct SubEmitter {
     speed: f64,
     jitter: [f64; 2],
     life: f64,
+    /// The child's `life_jitter`.
+    life_jitter: f64,
 }
 /// Floor plane plus optional box a parent particle can hit once.
 #[derive(Clone, Copy)]
@@ -573,13 +769,19 @@ impl Collision {
     }
 }
 const DT: f64 = 1. / 120.;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Moving,
+    Splatted,
+    Killed,
+}
 /// Fixed-step (120 Hz) particle integrator state.
 struct Motion {
     p: V,
     v: V,
     rot: [f64; 3],
     rot_vel: [f64; 3],
-    splatted: bool,
+    fate: Fate,
     collided: bool,
     tick: usize,
 }
@@ -590,16 +792,21 @@ impl Motion {
         forces: &Forces,
         target: usize,
         collision: Option<&Collision>,
+        floor: Floor,
     ) -> Option<Hit> {
         let dt = DT;
         let damping = (-forces.drag * dt).exp();
         let mut hit = None;
         while self.tick < target {
-            if !self.splatted {
+            if self.fate == Fate::Moving {
                 let before = self.p;
                 let mut accel = forces.gravity;
                 if let Some(turbulence) = forces.turbulence {
                     accel = accel + turbulence.accel(self.p, b.time + self.tick as f64 * dt);
+                }
+                if let Some(lift) = forces.buoyancy {
+                    let t = track_at(&lift.temps, self.tick as f64 * dt / b.life, lerp);
+                    accel.1 += lift.k * (t - lift.ambient).max(0.) / t;
                 }
                 self.v = match forces.wind {
                     None => (self.v + accel * dt) * damping,
@@ -621,24 +828,34 @@ impl Motion {
                         velocity: self.v,
                     });
                 }
-                match b.floor_mode {
-                    FloorMode::Bounce if self.p.1 <= b.floor_y && self.v.1 < 0.0 => {
-                        self.p.1 = b.floor_y;
-                        self.v.1 = -self.v.1 * b.bounce;
-                        self.v.0 *= b.bounce_keep[0];
-                        self.v.2 *= b.bounce_keep[0];
+                match floor {
+                    Floor::Bounce {
+                        y,
+                        restitution,
+                        keep,
+                    } if self.p.1 <= y && self.v.1 < 0.0 => {
+                        self.p.1 = y;
+                        self.v.1 = -self.v.1 * restitution;
+                        self.v.0 *= keep[0];
+                        self.v.2 *= keep[0];
                         for rv in &mut self.rot_vel {
-                            *rv *= b.bounce_keep[1];
+                            *rv *= keep[1];
                         }
                     }
-                    FloorMode::Splat if self.p.1 <= b.floor_y => {
-                        self.p.1 = b.floor_y + 0.002;
+                    Floor::Splat { y } if self.p.1 <= y => {
+                        self.p.1 = y + 0.002;
                         self.v = V::default();
                         self.rot[0] = 0.0;
                         self.rot[2] = 0.0;
                         self.rot_vel = [0.0; 3];
-                        self.splatted = true;
+                        self.fate = Fate::Splatted;
                     }
+                    Floor::Slide { y, friction } if self.p.1 <= y => {
+                        let keep = (-friction * dt).exp();
+                        self.p.1 = y;
+                        self.v = V(self.v.0 * keep, 0., self.v.2 * keep);
+                    }
+                    Floor::Kill { y } if self.p.1 <= y => self.fate = Fate::Killed,
                     _ => {}
                 }
             }
@@ -648,10 +865,10 @@ impl Motion {
     }
     /// Position at `age` seconds, extrapolated from the last whole tick.
     fn position(&self, age: f64) -> V {
-        if self.splatted {
-            self.p
-        } else {
+        if self.fate == Fate::Moving {
             self.p + self.v * (age - self.tick as f64 * DT)
+        } else {
+            self.p
         }
     }
 }
@@ -713,20 +930,22 @@ impl GhostTrail {
         }
     }
 }
-struct TriggerEvent {
-    frame: usize,
-    vfx_t: f64,
-    pos: Option<V>,
-    bone: Option<usize>,
+pub(crate) struct TriggerEvent {
+    pub(crate) frame: usize,
+    /// World seconds.
+    pub(crate) vfx_t: f64,
+    pub(crate) pos: Option<V>,
+    pub(crate) bone: Option<usize>,
 }
 /// A trigger evaluated over frames `0..=end`, so a partial render sees the events of the full one.
-struct ResolvedTrigger {
-    kind: &'static str,
+pub(crate) struct ResolvedTrigger {
+    pub(crate) kind: &'static str,
     /// Indexed by frame.
-    active_frames: Vec<bool>,
-    events: Vec<TriggerEvent>,
-    /// Kind-specific measurements for the result row (on_contact ground, bone_speed_above peak).
-    measured: Vec<(&'static str, J)>,
+    pub(crate) active_frames: Vec<bool>,
+    pub(crate) events: Vec<TriggerEvent>,
+    /// Kind-specific measurements for the result row (on_contact ground and approach speeds,
+    /// bone_speed_above peak).
+    pub(crate) measured: Vec<(&'static str, J)>,
 }
 struct TriggerRecord {
     source: &'static str,
@@ -744,19 +963,19 @@ struct Particle {
     u: f64,
     emitter: usize,
     seed: u32,
+    /// Birth order, children after every parent: strictly increasing along each frame's list.
+    id: u32,
 }
 struct Birth {
     time: f64,
     origin: Option<usize>,
+    /// Unattached: world position. Attached: offset from the attach point (spawn shape), turned
+    /// with the attach frame under `dir_space` attach.
     pos: V,
     velocity: V,
     rot: [f64; 3],
     rot_vel: [f64; 3],
     scale_u: f64,
-    floor_mode: FloorMode,
-    floor_y: f64,
-    bounce: f64,
-    bounce_keep: [f64; 2],
     life: f64,
     emitter: usize,
     seed: u32,
@@ -771,7 +990,10 @@ pub struct Effects {
     emitters: Vec<Emitter>,
     births: Vec<Birth>,
     frames: Vec<Vec<Particle>>,
+    /// World seconds of each simulated frame (index like `frames`), set by `simulate`.
+    times: Vec<f64>,
     trigger_records: Vec<TriggerRecord>,
+    lights: lights::Lights,
     // particles born (sub-emitter children included) and seconds spent in `simulate`
     born: usize,
     sim_s: f64,
@@ -822,9 +1044,9 @@ impl Effects {
                 };
                 (q, V(s, s, s))
             };
-            let (_, color, alpha) = e.life_sample(p.u);
+            let (_, color, alpha) = e.sample(p);
             let color = color.a();
-            let opacity = (e.paint.opacity * alpha).clamp(0.0, 1.0);
+            let opacity = (e.paint.opacity * alpha * e.fade(self.times[i])).clamp(0.0, 1.0);
             out.push(MeshParticleInstance {
                 model_idx: mp.model_idx,
                 transform: Tr {
@@ -837,6 +1059,45 @@ impl Effects {
                 opacity,
                 unlit: mp.unlit,
             });
+        }
+        out
+    }
+    /// Rows of `result.vfx_emitters`: emitters, then trail spans.
+    pub fn emitter_count(&self) -> usize {
+        self.emitters.len() + self.trails.len()
+    }
+    /// What frame index `i` (as in `draw`) holds once `simulate` ran: (`vfx_emitters` row, centre,
+    /// radius), world metres, per particle (a bolt spans start to end) and per trail span with
+    /// samples on the frame.
+    pub fn sources_at(&self, i: usize) -> Vec<(u32, V, f64)> {
+        let mut out: Vec<(u32, V, f64)> = self
+            .frames
+            .get(i)
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let ([a, b], r) = self.emitters[p.emitter].span(p);
+                (p.emitter as u32, (a + b) * 0.5, (b - a).len() * 0.5 + r)
+            })
+            .collect();
+        let Some(&t) = self.times.get(i) else {
+            return out;
+        };
+        for (k, tr) in self.trails.iter().enumerate() {
+            let far = V(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let (mut lo, mut hi) = (far, -far);
+            for pair in self.points[tr.first..tr.first + 2 * tr.count].chunks(2) {
+                if (t - tr.history..=t + 1e-10).contains(&pair[0].t) {
+                    for q in pair {
+                        lo = V(lo.0.min(q.pos.0), lo.1.min(q.pos.1), lo.2.min(q.pos.2));
+                        hi = V(hi.0.max(q.pos.0), hi.1.max(q.pos.1), hi.2.max(q.pos.2));
+                    }
+                }
+            }
+            if lo.0 <= hi.0 {
+                let row = (self.emitters.len() + k) as u32;
+                out.push((row, (lo + hi) * 0.5, (hi - lo).len() * 0.5));
+            }
         }
         out
     }
@@ -856,8 +1117,13 @@ fn spawn_children(subs: &[SubEmitter], on: SubOn, hit: &Hit, parent: &Birth, out
             sub.dir
         };
         for _ in 0..sub.count {
-            let velocity = velocity(&mut seed, dir, sub.spread, sub.speed, sub.jitter)
-                + hit.velocity * sub.inherit_velocity;
+            let velocity = aim(
+                dir,
+                sub.spread,
+                sub.speed,
+                sub.jitter,
+                velocity_draws(&mut seed),
+            ) + hit.velocity * sub.inherit_velocity;
             out.push(Birth {
                 time: hit.time,
                 origin: None,
@@ -866,11 +1132,7 @@ fn spawn_children(subs: &[SubEmitter], on: SubOn, hit: &Hit, parent: &Birth, out
                 rot: [0.; 3],
                 rot_vel: [0.; 3],
                 scale_u: 0.,
-                floor_mode: FloorMode::None,
-                floor_y: 0.,
-                bounce: 0.,
-                bounce_keep: [0.; 2],
-                life: sub.life,
+                life: jittered(sub.life, sub.life_jitter, &mut birth_stream(seed)),
                 emitter: sub.emitter,
                 seed,
             });
@@ -933,20 +1195,51 @@ fn reserve(budget: &mut usize, bytes: usize) -> R<()> {
         .ok_or("VFX snapshots exceed working memory estimate")?;
     Ok(())
 }
-fn random(seed: &mut u32) -> f64 {
+pub(crate) fn random(seed: &mut u32) -> f64 {
     *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
     f64::from(*seed) / 4294967296.
 }
-/// `jitter`: (low, span) of the speed factor drawn per particle.
-fn velocity(seed: &mut u32, dir: V, spread: f64, speed: f64, jitter: [f64; 2]) -> V {
-    let theta = random(seed) * std::f64::consts::TAU;
-    let cos = 1. - random(seed) * (1. - spread.cos());
+/// A particle's three first-stream velocity draws in their fixed order: cone angle, cone cosine,
+/// speed factor.
+fn velocity_draws(seed: &mut u32) -> [f64; 3] {
+    [random(seed), random(seed), random(seed)]
+}
+/// Velocity in the cone of half-angle `spread` about `dir` from `velocity_draws`; `jitter`: (low,
+/// span) of the speed factor.
+fn aim(dir: V, spread: f64, speed: f64, jitter: [f64; 2], [angle, cone, factor]: [f64; 3]) -> V {
+    let theta = angle * std::f64::consts::TAU;
+    let cos = 1. - cone * (1. - spread.cos());
     let axis = dir.perp();
     (dir * cos + (axis * theta.cos() + dir.cross(axis) * theta.sin()) * (1. - cos * cos).sqrt())
-        * (speed * (jitter[0] + jitter[1] * random(seed)))
+        * (speed * (jitter[0] + jitter[1] * factor))
+}
+/// The second stream at birth: after the four draws `looks` takes at draw time.
+fn birth_stream(seed: u32) -> u32 {
+    let mut s = seed ^ SEED2;
+    for _ in 0..4 {
+        random(&mut s);
+    }
+    s
+}
+/// `value` × (1 + j(2r − 1)), r drawn from `stream`.
+fn jittered(value: f64, j: f64, stream: &mut u32) -> f64 {
+    value * (1. + j * (2. * random(stream) - 1.))
+}
+/// The point a fraction `r` of the way along polyline `pts` by length (its only point when it has one).
+fn along(pts: &[V], r: f64) -> V {
+    let total: f64 = pts.windows(2).map(|w| (w[1] - w[0]).len()).sum();
+    let mut left = r * total;
+    for w in pts.windows(2) {
+        let l = (w[1] - w[0]).len();
+        if left <= l && l > 0. {
+            return w[0].lerp(w[1], left / l);
+        }
+        left -= l;
+    }
+    pts.last().copied().unwrap_or_default()
 }
 #[allow(clippy::too_many_arguments)]
-fn evaluate_trigger(
+pub(crate) fn evaluate_trigger(
     trig: &J,
     path: &str,
     default_actor: usize,
@@ -1007,7 +1300,11 @@ fn evaluate_trigger(
                 return fail("on_contact trigger edge must be enter or stay");
             }
             let cooldown_s = trig["cooldown_s"].opt_f(0.12)?;
+            // frames before a contact whose bone speed counts as its approach speed (0.25 s)
+            let approach_frames = (0.25 * fps).round() as usize;
             let mut grounds = Vec::with_capacity(bones.len());
+            // (frame, bone, approach speed) per event, sorted like `events`
+            let mut approach = Vec::new();
             for b in bones {
                 let mut pts = Vec::with_capacity(n_frames);
                 let mut ts = Vec::with_capacity(n_frames);
@@ -1024,19 +1321,23 @@ fn evaluate_trigger(
                     ys[(ys.len() - 1) / 20]
                 };
                 grounds.push(obj([("node", num(b)), ("y", J::Num(ground))]));
+                let speeds: Vec<f64> = (0..n_frames)
+                    .map(|f| {
+                        let dt = if f > 0 {
+                            (ts[f] - ts[f - 1]).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        if f > 0 && dt > 1e-6 {
+                            (pts[f] - pts[f - 1]).len() / dt
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
                 let mut prev_on = false;
                 let mut last_fire_t = -1e9_f64;
-                for f in 0..n_frames {
-                    let dt = if f > 0 {
-                        (ts[f] - ts[f - 1]).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let spd = if f > 0 && dt > 1e-6 {
-                        (pts[f] - pts[f - 1]).len() / dt
-                    } else {
-                        0.0
-                    };
+                for (f, &spd) in speeds.iter().enumerate() {
                     let on = (pts[f].1 - ground) <= height && spd <= max_speed;
                     if on {
                         active_frames[f] = true;
@@ -1050,17 +1351,26 @@ fn evaluate_trigger(
                                 pos: Some(pts[f]),
                                 bone: Some(b),
                             });
+                            let window = &speeds[f.saturating_sub(approach_frames)..=f];
+                            approach.push((f, b, window.iter().fold(0., |m: f64, &s| m.max(s))));
                         }
                     }
                     prev_on = on;
                 }
             }
             events.sort_by_key(|e| (e.frame, e.bone.unwrap_or(usize::MAX)));
+            approach.sort_by_key(|a| (a.0, a.1));
             Ok(ResolvedTrigger {
                 kind: "on_contact",
                 active_frames,
                 events,
-                measured: vec![("ground", arr(grounds))],
+                measured: vec![
+                    ("ground", arr(grounds)),
+                    (
+                        "approach_mps",
+                        arr(approach.iter().map(|a| J::Num((a.2 * 100.).round() / 100.))),
+                    ),
+                ],
             })
         }
         "on_hitstop" => {
@@ -1207,6 +1517,93 @@ fn key_alpha(v: &J) -> R<f64> {
     }
     Ok(a)
 }
+/// `temperature` [start, end] (linear over life) or `temperature_keys` [[u, K]] sampled at life
+/// u = k/16, kelvin > 0; None without either.
+fn temperatures(e: &J, path: &str) -> R<Option<[f64; TRACK]>> {
+    let kelvin = |t: f64| -> R<f64> {
+        if t > 0. {
+            Ok(t)
+        } else {
+            fail(&format!("{t} K; expected > 0 kelvin"))
+        }
+    };
+    let u = |k: usize| k as f64 / (TRACK - 1) as f64;
+    if e["temperature"] != J::Null {
+        let at = format!("{path}.temperature");
+        let [a, b] = e["temperature"]
+            .numbers::<2>()
+            .and_then(|t| Ok([kelvin(t[0])?, kelvin(t[1])?]))
+            .map_err(|err| format!("{at}: {err}"))?;
+        return Ok(Some(std::array::from_fn(|k| lerp(a, b, u(k)))));
+    }
+    let keys = life_keys(e, path, "temperature_keys", |v| kelvin(v.f()?))?;
+    Ok((!keys.is_empty()).then(|| std::array::from_fn(|k| at_life(&keys, u(k), lerp))))
+}
+/// `j[key]` as `[[t, factor], ...]`: world seconds strictly increasing, factor >= 0; empty when absent.
+fn time_keys(j: &J, path: &str, key: &str) -> R<Vec<(f64, f64)>> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (i, k) in j[key].list()?.iter().enumerate() {
+        let at = format!("{path}.{key}[{i}]");
+        let [t, f] = k.numbers::<2>().map_err(|e| format!("{at}: {e}"))?;
+        if out.last().is_some_and(|p| p.0 >= t) || f < 0. {
+            return fail(&format!(
+                "{at}: [{t}, {f}]; expected seconds above the previous key's and a factor >= 0"
+            ));
+        }
+        out.push((t, f));
+    }
+    Ok(out)
+}
+/// Request checks of `<path>.spawn`: local shapes through `SpawnShape::parse`, bones and mesh here.
+fn check_spawn(s: &J, path: &str) -> R<()> {
+    let at = format!("{path}.spawn");
+    let shape = s["shape"].s().map_err(|e| format!("{at}.shape: {e}"))?;
+    let local = ["surface", "inner", "angle_deg", "half", "height"];
+    let unused: Vec<&str> = match shape {
+        "bones" => {
+            let bones = s["bones"].items().map_err(|e| format!("{at}.bones: {e}"))?;
+            if bones.is_empty() {
+                return fail(&format!(
+                    "{at}.bones: empty; expected one or more bone names"
+                ));
+            }
+            for (i, b) in bones.iter().enumerate() {
+                b.s().map_err(|e| format!("{at}.bones[{i}]: {e}"))?;
+            }
+            let radius = s["radius"].opt_f(0.)?;
+            if radius < 0. {
+                return fail(&format!("{at}.radius: {radius} is negative; expected >= 0"));
+            }
+            local
+                .iter()
+                .chain(&["match", "erosion_band"])
+                .copied()
+                .collect()
+        }
+        "mesh" => {
+            let band = s["erosion_band"].opt_f(1.)?;
+            if band <= 0. {
+                return fail(&format!(
+                    "{at}.erosion_band: {band}; expected > 0, a width in erosion height (0..1)"
+                ));
+            }
+            local.iter().chain(&["bones", "radius"]).copied().collect()
+        }
+        _ => {
+            SpawnShape::parse(s, &at)?;
+            vec!["bones", "actor", "match", "erosion_band"]
+        }
+    };
+    if let Some(k) = unused.into_iter().find(|k| s[*k] != J::Null) {
+        return fail(&format!("{at}.{k}: shape {shape} does not use {k}"));
+    }
+    if vector(&s["normal"], V::Y)?.unit().len() < 0.99 {
+        return fail(&format!(
+            "{at}.normal: zero vector; expected a nonzero direction"
+        ));
+    }
+    Ok(())
+}
 /// The request-only VFX checks (no model or clip data): `Effects::new` runs them first, and a
 /// pre-run check can call them so a dry run refuses what a render refuses.
 pub(crate) fn check(j: &J) -> R<()> {
@@ -1224,8 +1621,115 @@ pub(crate) fn check(j: &J) -> R<()> {
         if link.is_none() && has("pos") && has("attach") {
             return fail(&format!("{path}: give pos or attach, not both"));
         }
-        if link.is_none() && !has("pos") && !has("attach") && !has("trigger") {
-            return fail(&format!("{path}: needs pos, attach or trigger"));
+        let world_spawn = matches!(e["spawn"]["shape"].s(), Ok("bones" | "mesh"));
+        if link.is_none() && !has("pos") && !has("attach") && !has("trigger") && !world_spawn {
+            return fail(&format!(
+                "{path}: needs pos, attach, trigger or a bones or mesh spawn"
+            ));
+        }
+        if has("attach") {
+            attach_space(&e["attach"], &path)?;
+        }
+        if has("spawn") {
+            check_spawn(&e["spawn"], &path)?;
+        }
+        let number = |k: &str| e[k].f().map_err(|err| format!("{path}.{k}: {err}"));
+        for (k, lo, hi, accepted) in [
+            ("size_jitter", 0., 1., "0..=1"),
+            ("life_jitter", 0., 1., "0..=1"),
+            ("color_jitter", 0., 1., "0..=1"),
+            ("tail_fade", 0., 1., "0..=1"),
+            ("prewarm_s", 0., f64::INFINITY, ">= 0 seconds"),
+            ("stretch_s", 0., f64::INFINITY, ">= 0 seconds"),
+            ("friction", 0., f64::INFINITY, ">= 0 per second"),
+            ("bounce", 0., 1., "0..=1"),
+            ("emission", 0., f64::INFINITY, ">= 0"),
+            ("buoyancy", 0., f64::INFINITY, ">= 0"),
+            ("t_ref_k", f64::MIN_POSITIVE, f64::INFINITY, "> 0 kelvin"),
+            ("ambient_k", f64::MIN_POSITIVE, f64::INFINITY, "> 0 kelvin"),
+        ] {
+            if has(k) && !(lo..=hi).contains(&number(k)?) {
+                return fail(&format!("{path}.{k}: {}; expected {accepted}", number(k)?));
+            }
+        }
+        for (k, accepted) in [
+            (
+                "floor_mode",
+                &["none", "bounce", "splat", "slide", "kill"][..],
+            ),
+            ("velocity", &["dir", "radial", "tangent", "normal"][..]),
+            ("emission_curve", &["t4", "wien"][..]),
+        ] {
+            if has(k) && !accepted.contains(&e[k].s()?) {
+                return fail(&format!(
+                    "{path}.{k}: unknown '{}'; expected {}",
+                    e[k].s()?,
+                    accepted.join(", ")
+                ));
+            }
+        }
+        if has("temperature") && has("temperature_keys") {
+            return fail(&format!(
+                "{path}: give temperature or temperature_keys, not both"
+            ));
+        }
+        if !has("temperature") && !has("temperature_keys") {
+            for k in [
+                "emission",
+                "t_ref_k",
+                "emission_curve",
+                "buoyancy",
+                "ambient_k",
+            ] {
+                if has(k) {
+                    return fail(&format!(
+                        "{path}.{k}: needs temperature or temperature_keys (kelvin over life)"
+                    ));
+                }
+            }
+        }
+        temperatures(e, &path)?;
+        time_keys(e, &path, "opacity_keys")?;
+        // preconditions of the vfx_physics shading, flipbook and cracks math
+        let lit = &e["lit"];
+        let g = lit["scatter_g"].opt_f(0.6)?;
+        if g.abs() >= 1. {
+            return fail(&format!("{path}.lit.scatter_g: {g}; expected -1 < g < 1"));
+        }
+        let wrap = lit["wrap"].opt_f(0.5)?;
+        if wrap <= -1. {
+            return fail(&format!("{path}.lit.wrap: {wrap}; expected > -1"));
+        }
+        if has("flipbook") {
+            let fb = &e["flipbook"];
+            let (cols, rows) = (fb["cols"].opt_u(1)?, fb["rows"].opt_u(1)?);
+            let cells = cols.saturating_mul(rows);
+            let frames = fb["frames"].opt_u(cells)?;
+            if cols == 0 || rows == 0 || !(1..=cells).contains(&frames) {
+                return fail(&format!(
+                    "{path}.flipbook: cols {cols}, rows {rows}, frames {frames}; expected cols, rows >= 1 and frames 1..=cols·rows"
+                ));
+            }
+        }
+        if e["pattern"].s().ok() == Some("cracks") {
+            let (cell, width, radial) = (
+                e["cell_m"].opt_f(1.)?,
+                e["crack_width"].opt_f(0.)?,
+                e["radial"].opt_f(0.)?,
+            );
+            if cell <= 0. || width < 0. || radial <= -0.5 {
+                return fail(&format!(
+                    "{path}: cell_m {cell}, crack_width {width}, radial {radial}; expected cell_m > 0 m, crack_width >= 0, radial > -0.5"
+                ));
+            }
+            if has("size") && e["size"].numbers::<2>()?.iter().any(|&r| r <= 0.) {
+                return fail(&format!(
+                    "{path}.size: pattern cracks needs a decal radius > 0 m"
+                ));
+            }
+        }
+        if has("aero") {
+            crate::vfx_physics::Plate::parse(&e["aero"], &format!("{path}.aero"), [1., 1.])?;
         }
         match &e["dir_space"] {
             J::Null => {}
@@ -1276,6 +1780,9 @@ pub(crate) fn check(j: &J) -> R<()> {
         }
     }
     for (i, imp) in j["impact_frames"].list()?.iter().enumerate() {
+        if imp["attach"] != J::Null {
+            attach_space(&imp["attach"], &format!("impact_frames[{i}]"))?;
+        }
         let strength = imp["strength"].opt_f(0.9)?;
         if imp["kind"].s()? == "impact_flash" && !(0.0..=1.0).contains(&strength) {
             return fail(&format!(
@@ -1297,6 +1804,9 @@ impl Effects {
         resolve: impl Fn(usize, Option<&str>) -> R<Option<usize>>,
         sample_world: impl Fn(usize, Option<usize>, V, f64) -> V,
         auto_bones: impl Fn(usize) -> Vec<usize>,
+        // (actor, mesh `match`, world s, seed) -> a surface point: (pos, unit normal, erosion height
+        // h, the material's keyed erosion cut-off th); None when no mesh of the actor matches.
+        surface: impl Fn(usize, Option<&str>, f64, u32) -> Option<(V, V, f64, f64)>,
     ) -> R<Self> {
         check(j)?;
         let mut fx = Self {
@@ -1309,11 +1819,14 @@ impl Effects {
             emitters: vec![],
             births: vec![],
             frames: vec![],
+            times: vec![],
             trigger_records: vec![],
+            lights: Default::default(),
             born: 0,
             sim_s: 0.0,
         };
-        let mut particle_model_map: std::collections::BTreeMap<String, usize> =
+        // model path -> (index in `particle_models`, rest bounds size)
+        let mut particle_model_map: std::collections::BTreeMap<String, (usize, V)> =
             std::collections::BTreeMap::new();
         let mut textures = std::collections::BTreeMap::new();
         let limit = j["texture_max"].opt_u(crate::material::TEXTURE_MAX)?;
@@ -1334,11 +1847,17 @@ impl Effects {
         }
         let texture = |j: &J| j["texture"].s().ok().and_then(|p| textures.get(p).copied());
         // `field`: request path of the bone name, for the unknown-bone error.
-        let anchor = |field: &str, actor: usize, bone: Option<&str>, offset: V| -> R<Anchor> {
+        let anchor = |field: &str,
+                      actor: usize,
+                      bone: Option<&str>,
+                      offset: V,
+                      space: crate::bind::Space|
+         -> R<Anchor> {
             Ok(Anchor {
                 actor,
                 bone: resolve(actor, bone).map_err(|e| format!("{field} (actor {actor}): {e}"))?,
                 offset,
+                space,
             })
         };
         let point =
@@ -1349,6 +1868,7 @@ impl Effects {
                     bone: a.bone,
                     t,
                     offset: a.offset,
+                    space: a.space,
                     pos: V::default(),
                     frame: Tr::default().mat(),
                 });
@@ -1392,6 +1912,7 @@ impl Effects {
                 actor,
                 Some(base_name),
                 vector(&tr["base_offset"], V::default())?,
+                crate::bind::Space::Bone,
             )?;
             let tip = anchor(
                 &format!(
@@ -1401,6 +1922,7 @@ impl Effects {
                 actor,
                 Some(tip_name),
                 vector(&tr["tip_offset"], default_tip_offset)?,
+                crate::bind::Space::Bone,
             )?;
             let t0 = tr["t0"].opt_f(0.)?;
             let t1 = tr["t1"].opt_f(f64::INFINITY)?;
@@ -1554,12 +2076,20 @@ impl Effects {
                 }),
                 "mesh" => {
                     let mpath = e["model"].s()?;
-                    let model_idx = if let Some(&idx) = particle_model_map.get(mpath) {
-                        idx
+                    let (model_idx, extent) = if let Some(&found) = particle_model_map.get(mpath) {
+                        found
                     } else {
-                        let model =
-                            Arc::new(crate::model::Model::load(std::path::Path::new(mpath))?);
+                        let model = Arc::new(match mpath.strip_prefix("builtin:") {
+                            Some(n) => crate::vfx_physics::builtin_model(n)
+                                .map_err(|err| format!("{path}.model: {err}"))?,
+                            None => crate::model::Model::load(std::path::Path::new(mpath))?,
+                        });
                         reserve(budget, model.footprint())?;
+                        let rest = model.world(&model.rest);
+                        let skinned: Vec<Vec<V>> =
+                            model.meshes.iter().map(|m| m.skin(&rest)).collect();
+                        let extent =
+                            crate::model::bounds(&skinned).map_or(V::default(), |(lo, hi)| hi - lo);
                         let paint = if j["appearance"].s().unwrap_or("material") == "material" {
                             let m = Materials::load_budget(&model, j, (*budget / 2).min(64 << 20))?;
                             reserve(budget, m.footprint())?;
@@ -1567,11 +2097,16 @@ impl Effects {
                         } else {
                             None
                         };
-                        let idx = fx.particle_models.len();
+                        let found = (fx.particle_models.len(), extent);
                         fx.particle_models.push((model, paint));
-                        particle_model_map.insert(mpath.to_owned(), idx);
-                        idx
+                        particle_model_map.insert(mpath.to_owned(), found);
+                        found
                     };
+                    if e["aero"] != J::Null && (extent.0 == 0. || extent.2 == 0.) {
+                        return fail(&format!(
+                            "{path}.aero: the model has no extent along x or z; the plate normal is +Y"
+                        ));
+                    }
                     let scale_range = if e["scale_range"] != J::Null {
                         e["scale_range"].numbers::<2>()?
                     } else {
@@ -1581,15 +2116,6 @@ impl Effects {
                         return fail("mesh particle scale_range must be positive");
                     }
                     let spin_deg = e["spin_deg"].opt_f(180.0)?;
-                    let floor_mode = match e["floor_mode"].s().unwrap_or("none") {
-                        "none" => FloorMode::None,
-                        "bounce" => FloorMode::Bounce,
-                        "splat" => FloorMode::Splat,
-                        other => {
-                            return fail(&format!("unknown mesh particle floor_mode '{other}'"));
-                        }
-                    };
-                    let floor_y = e["floor_y"].opt_f(j["floor_y"].opt_f(0.0)?)?;
                     let splat_scale = if e["splat_scale"] != J::Null {
                         e["splat_scale"].numbers::<3>()?
                     } else {
@@ -1598,24 +2124,14 @@ impl Effects {
                     if splat_scale.iter().any(|&v| !v.is_finite() || v <= 0.0) {
                         return fail("mesh particle splat_scale must be positive");
                     }
-                    let bounce = e["bounce"].opt_f(0.35)?;
-                    if !bounce.is_finite() || !(0.0..=1.0).contains(&bounce) {
-                        return fail("mesh particle bounce must be in 0..=1");
-                    }
                     let align_velocity = e["align_velocity"] != J::Bool(false);
                     let unlit = e["unlit"] != J::Bool(false);
                     Kind::Mesh(MeshParticle {
                         model_idx,
+                        diag: extent.len(),
                         scale_range,
                         spin_deg,
-                        floor_mode,
-                        floor_y,
                         splat_scale,
-                        bounce,
-                        bounce_keep: [
-                            e["bounce_tangent"].opt_f(0.72)?,
-                            e["bounce_spin"].opt_f(0.7)?,
-                        ],
                         align_velocity,
                         unlit,
                     })
@@ -1630,30 +2146,133 @@ impl Effects {
             let bolt = matches!(kind, Kind::Bolt(_));
             let decal = matches!(kind, Kind::Decal { .. });
             let is_mesh = matches!(kind, Kind::Mesh(_));
-            // Parsed for every kind as before; only these kinds draw with them.
-            for (field, read) in [("normal", decal || ring), ("texture", !is_mesh)] {
-                if !read && e[field] != J::Null {
+            let stationary = ring || bolt || decal;
+            let streaks = rain || kind == Kind::Sparks;
+            let rolls = smoke || ink_puff || dust || kind == Kind::Embers;
+            let report = |field: &str, why: &str| {
+                if e[field] != J::Null {
                     crate::system::adjusted(
                         &format!("{path}.{field}"),
                         e[field].clone(),
                         J::Null,
-                        "ignored_by_kind",
+                        why,
                     );
                 }
+            };
+            // Parsed for every kind as before; only these kinds draw with them.
+            for (field, read) in [
+                ("normal", decal || ring),
+                ("texture", !is_mesh),
+                ("size_jitter", !is_mesh),
+                ("roll", rolls),
+                ("stretch_s", rolls),
+                ("tail_fade", streaks),
+                ("temperature", !is_mesh),
+                ("temperature_keys", !is_mesh),
+                ("emission", !is_mesh),
+                ("t_ref_k", !is_mesh),
+                ("emission_curve", !is_mesh),
+                ("ambient_k", !is_mesh),
+                ("buoyancy", !is_mesh && !stationary),
+                ("floor_mode", !stationary),
+                ("friction", !stationary),
+                ("bounce", !stationary),
+                ("bounce_tangent", !stationary),
+                ("bounce_spin", !stationary),
+                ("spawn", !bolt),
+                ("velocity", !bolt),
+            ] {
+                if !read {
+                    report(field, "ignored_by_kind");
+                }
             }
-            let stationary = ring || bolt || decal;
+            if link.is_some() {
+                for field in [
+                    "spawn",
+                    "velocity",
+                    "prewarm_s",
+                    "floor_mode",
+                    "friction",
+                    "bounce",
+                ] {
+                    report(field, "ignored_by_sub_emitter");
+                }
+            }
+            let stretch = if rolls { e["stretch_s"].opt_f(0.)? } else { 0. };
+            if rolls && stretch > 0. && e["roll"] == J::Bool(true) {
+                report("roll", "aligned_by_stretch");
+            }
             let add = !rain && !dust && !decal && !smoke && !ink_puff && !is_mesh;
-            let has_pos = e["pos"] != J::Null;
-            let has_attach = e["attach"] != J::Null;
+            let at = &e["attach"];
+            let spawn_at = format!("{path}.spawn");
+            let spawn = match e["spawn"]["shape"].s() {
+                _ if link.is_some() || bolt => None,
+                Err(_) => None,
+                Ok("bones") => {
+                    let s = &e["spawn"];
+                    let actor = s["actor"].opt_u(0)?;
+                    let mut bones = Vec::new();
+                    for (i, b) in s["bones"].items()?.iter().enumerate() {
+                        let field = format!("{spawn_at}.bones[{i}] (actor {actor})");
+                        if let Some(b) =
+                            resolve(actor, Some(b.s()?)).map_err(|err| format!("{field}: {err}"))?
+                        {
+                            bones.push(b);
+                        }
+                    }
+                    Some(Spawn::Bones {
+                        actor,
+                        bones,
+                        radius: s["radius"].opt_f(0.)?,
+                    })
+                }
+                Ok("mesh") => {
+                    let s = &e["spawn"];
+                    let actor = s["actor"].opt_u(0)?;
+                    let pattern = s["match"].s().ok().map(str::to_owned);
+                    if surface(actor, pattern.as_deref(), 0., 0).is_none() {
+                        return fail(&format!(
+                            "{spawn_at}: actor {actor} has no mesh matching '{}'",
+                            pattern.as_deref().unwrap_or("*")
+                        ));
+                    }
+                    let band = (s["erosion_band"] != J::Null)
+                        .then(|| s["erosion_band"].f())
+                        .transpose()?;
+                    Some(Spawn::Mesh {
+                        actor,
+                        pattern,
+                        band,
+                    })
+                }
+                Ok(_) => Some(Spawn::Shape {
+                    shape: SpawnShape::parse(&e["spawn"], &spawn_at)?,
+                    axis: vector(&e["spawn"]["normal"], dir)?.unit(),
+                }),
+            };
+            let world_spawn = matches!(spawn, Some(Spawn::Bones { .. } | Spawn::Mesh { .. }));
+            if world_spawn {
+                report("pos", "ignored_by_spawn");
+                report("attach", "ignored_by_spawn");
+            }
+            let aim_mode = match e["velocity"].s() {
+                _ if link.is_some() || bolt => Aim::Dir,
+                Ok("radial") => Aim::Radial,
+                Ok("tangent") => Aim::Tangent,
+                Ok("normal") => Aim::Normal,
+                _ => Aim::Dir,
+            };
+            let has_pos = e["pos"] != J::Null && !world_spawn;
+            let has_attach = e["attach"] != J::Null && !world_spawn;
             let has_trig = e["trigger"] != J::Null;
             let pos = vector(&e["pos"], V::default())?;
-            let at = &e["attach"];
             let attached = if has_attach {
                 Some(anchor(
                     &format!("{path}.attach.bone"),
                     at["actor"].opt_u(0)?,
                     at["bone"].s().ok(),
                     vector(&at["offset"], V::default())?,
+                    attach_space(at, &path)?,
                 )?)
             } else {
                 None
@@ -1763,6 +2382,55 @@ impl Effects {
             if link.is_none() {
                 parent = emitter;
             }
+            let floor_y = e["floor_y"].opt_f(j["floor_y"].opt_f(0.0)?)?;
+            // `check` allows only these modes; children have no floor, as before
+            let floor = match e["floor_mode"].s() {
+                _ if stationary || link.is_some() => Floor::None,
+                Ok("bounce") => Floor::Bounce {
+                    y: floor_y,
+                    restitution: e["bounce"].opt_f(0.35)?,
+                    keep: [
+                        e["bounce_tangent"].opt_f(0.72)?,
+                        e["bounce_spin"].opt_f(0.7)?,
+                    ],
+                },
+                Ok("splat") => Floor::Splat { y: floor_y },
+                Ok("slide") => Floor::Slide {
+                    y: floor_y,
+                    friction: e["friction"].opt_f(4.)?,
+                },
+                Ok("kill") => Floor::Kill { y: floor_y },
+                _ => Floor::None,
+            };
+            let temps = if is_mesh {
+                None
+            } else {
+                temperatures(e, &path)?
+            };
+            let emission = match temps {
+                Some(temps) => {
+                    let gain = e["emission"].opt_f(1.)?;
+                    let t_ref = e["t_ref_k"].opt_f(1500.)?;
+                    let curve = if e["emission_curve"].s().ok() == Some("wien") {
+                        EmissionCurve::Wien
+                    } else {
+                        EmissionCurve::T4
+                    };
+                    Some(temps.map(|t| {
+                        V::from(blackbody_rgb(t)) * (gain * blackbody_gain(t, t_ref, curve))
+                    }))
+                }
+                None => None,
+            };
+            let lift = e["buoyancy"].opt_f(0.)?;
+            let buoyancy = match temps {
+                Some(temps) if lift > 0. && !stationary => Some(Buoyancy {
+                    k: lift * 9.81,
+                    ambient: e["ambient_k"].opt_f(293.)?,
+                    temps,
+                }),
+                _ => None,
+            };
             let base_seed = e["seed"].opt_u(0)? as u32;
             let gravity_y = if kind == Kind::Sparks {
                 -5.
@@ -1801,8 +2469,13 @@ impl Effects {
                         })
                     })
                     .transpose()?,
+                buoyancy,
             };
             let inherit = at["inherit_velocity"].opt_f(0.)?;
+            let roll = (rolls && stretch == 0. && e["roll"] == J::Bool(true))
+                .then(|| e["spin_deg_s"].opt_f(0.))
+                .transpose()?
+                .map(f64::to_radians);
             fx.emitters.push(Emitter {
                 life,
                 kind,
@@ -1823,6 +2496,25 @@ impl Effects {
                     e["streak_width"].opt_f(0.45)?,
                     e["streak_length"].opt_f(0.035)?,
                 ],
+                tail_fade: if streaks {
+                    e["tail_fade"].opt_f(0.)?
+                } else {
+                    0.
+                },
+                jitter: [
+                    if is_mesh {
+                        0.
+                    } else {
+                        e["size_jitter"].opt_f(0.)?
+                    },
+                    e["color_jitter"].opt_f(0.)?,
+                ],
+                roll,
+                stretch,
+                opacity_keys: time_keys(e, &path, "opacity_keys")?,
+                emission,
+                floor,
+                light: None,
                 path: path.clone(),
             });
             let t0 = e["t0"].opt_f(0.)?;
@@ -1855,12 +2547,17 @@ impl Effects {
                 }
             };
 
-            let child_life = e["sub_emitters"]
-                .list()?
-                .iter()
-                .try_fold(0.0_f64, |max, sub| -> R<f64> {
-                    Ok(max.max(sub["emitter"]["life_s"].opt_f(0.85)?))
-                })?;
+            let child_life =
+                e["sub_emitters"]
+                    .list()?
+                    .iter()
+                    .try_fold(0.0_f64, |max, sub| -> R<f64> {
+                        let child = &sub["emitter"];
+                        let longest =
+                            child["life_s"].opt_f(0.85)? * (1. + child["life_jitter"].opt_f(0.)?);
+                        Ok(max.max(longest))
+                    })?;
+            let life_jitter = e["life_jitter"].opt_f(0.)?;
 
             if let Some(spec) = link {
                 let on = SubOn::parse(&spec["on"])?;
@@ -1876,6 +2573,7 @@ impl Effects {
                     speed,
                     jitter,
                     life,
+                    life_jitter,
                 });
                 continue;
             }
@@ -1885,7 +2583,11 @@ impl Effects {
                     &path,
                     attached.as_ref().map_or(0, |a| a.actor),
                     attached.as_ref().and_then(|a| a.bone),
-                    attached.as_ref().map_or(V::default(), |a| a.offset),
+                    // the trigger samples bones with offsets in bone axes
+                    attached
+                        .as_ref()
+                        .filter(|a| matches!(a.space, crate::bind::Space::Bone))
+                        .map_or(V::default(), |a| a.offset),
                     end,
                     fps,
                     clock,
@@ -1904,7 +2606,7 @@ impl Effects {
                 for (ev_i, ev) in res.events.into_iter().enumerate() {
                     let ev_pos = if has_pos {
                         Some(pos)
-                    } else if has_attach {
+                    } else if has_attach || world_spawn {
                         None
                     } else if let Some(ep) = ev.pos {
                         Some(ep)
@@ -1922,13 +2624,78 @@ impl Effects {
                 vec![(t0, Some(pos), base_seed)]
             };
 
+            let prewarm = e["prewarm_s"].opt_f(0.)?;
             for (bt0, bpos_opt, seed_init) in bursts {
                 let mut seed = seed_init;
-                let bt1 = bt0 + burst_span;
+                // `prewarm_s` opens the window earlier: births at negative times run into the shot
+                let (from, to) = (bt0 - prewarm, bt0 + burst_span);
                 for k in 0..count {
                     let time =
-                        bt0 + (bt1 - bt0) * (k as f64 / (count.saturating_sub(1).max(1) as f64));
-                    let velocity = velocity(&mut seed, dir, spread, speed, jitter);
+                        from + (to - from) * (k as f64 / (count.saturating_sub(1).max(1) as f64));
+                    let draws = velocity_draws(&mut seed);
+                    let mut stream = birth_stream(seed);
+                    let life = jittered(life, life_jitter, &mut stream);
+                    // world point (bones, mesh), offset from the emitter centre, normal, tangent
+                    let (world_at, offset, outward, tangent) = match &spawn {
+                        None => (None, V::default(), dir, dir.perp()),
+                        Some(Spawn::Shape { shape, axis }) => {
+                            let (o, n, t) = spawn_local(shape, &mut || random(&mut stream));
+                            let turn = Q::arc(V::Y, *axis);
+                            let [o, n, t] = [o, n, t].map(|x| turn.rot(V::from(x)));
+                            (None, o, n, t)
+                        }
+                        Some(Spawn::Bones {
+                            actor,
+                            bones,
+                            radius,
+                        }) => {
+                            let actor_t = clock.world_to_actor(time);
+                            let joints: Vec<V> = bones
+                                .iter()
+                                .map(|&b| sample_world(*actor, Some(b), V::default(), actor_t))
+                                .collect();
+                            let on = along(&joints, random(&mut stream));
+                            let ball = SpawnShape::Sphere {
+                                r: *radius,
+                                surface: false,
+                            };
+                            let (o, n, t) = spawn_local(&ball, &mut || random(&mut stream));
+                            let o = V::from(o);
+                            (Some(on + o), o, V::from(n), V::from(t))
+                        }
+                        Some(Spawn::Mesh {
+                            actor,
+                            pattern,
+                            band,
+                        }) => {
+                            // shortcut: 16 tries for a point inside the erosion band, else no birth;
+                            // upgrade to a band-restricted area table if thin bands starve
+                            let mut found = None;
+                            for _ in 0..16 {
+                                let s = (random(&mut stream) * 4294967296.) as u32;
+                                let Some((p, n, h, th)) =
+                                    surface(*actor, pattern.as_deref(), time, s)
+                                else {
+                                    break;
+                                };
+                                if band.is_none_or(|b| (th - b..=th).contains(&h)) {
+                                    found = Some((p, n));
+                                    break;
+                                }
+                            }
+                            let Some((p, n)) = found else {
+                                continue;
+                            };
+                            (Some(p), V::default(), n, n.perp())
+                        }
+                    };
+                    let centre = match aim_mode {
+                        Aim::Dir => dir,
+                        Aim::Radial if offset.len() > 0. => offset.unit(),
+                        Aim::Radial | Aim::Normal => outward,
+                        Aim::Tangent => tangent,
+                    };
+                    let velocity = aim(centre, spread, speed, jitter, draws);
                     let out_bounds = if clock.has_speed_ramp() {
                         clock
                             .active_frames(start, end, fps, time, time + life + child_life)
@@ -1977,52 +2744,37 @@ impl Effects {
                     } else {
                         None
                     };
-                    let (rot, rot_vel, scale_u, floor_mode, floor_y, bounce, bounce_keep) =
-                        if let Kind::Mesh(mp) = kind {
-                            let sr = mp.spin_deg.to_radians();
-                            let r = [
-                                random(&mut seed) * std::f64::consts::TAU,
-                                random(&mut seed) * std::f64::consts::TAU,
-                                random(&mut seed) * std::f64::consts::TAU,
-                            ];
-                            let rv = [
-                                (random(&mut seed) * 2.0 - 1.0) * sr,
-                                (random(&mut seed) * 2.0 - 1.0) * sr,
-                                (random(&mut seed) * 2.0 - 1.0) * sr,
-                            ];
-                            (
-                                r,
-                                rv,
-                                random(&mut seed),
-                                mp.floor_mode,
-                                mp.floor_y,
-                                mp.bounce,
-                                mp.bounce_keep,
-                            )
-                        } else {
-                            (
-                                [0.0; 3],
-                                [0.0; 3],
-                                0.0,
-                                FloorMode::None,
-                                0.0,
-                                0.0,
-                                [0.0; 2],
-                            )
-                        };
+                    let (rot, rot_vel, scale_u) = if let Kind::Mesh(mp) = kind {
+                        let sr = mp.spin_deg.to_radians();
+                        let r = [
+                            random(&mut seed) * std::f64::consts::TAU,
+                            random(&mut seed) * std::f64::consts::TAU,
+                            random(&mut seed) * std::f64::consts::TAU,
+                        ];
+                        let rv = [
+                            (random(&mut seed) * 2.0 - 1.0) * sr,
+                            (random(&mut seed) * 2.0 - 1.0) * sr,
+                            (random(&mut seed) * 2.0 - 1.0) * sr,
+                        ];
+                        (r, rv, random(&mut seed))
+                    } else {
+                        ([0.0; 3], [0.0; 3], 0.0)
+                    };
+                    let pos = match world_at {
+                        Some(p) => p,
+                        None if attached.is_some() => offset,
+                        None if spawn.is_some() => bpos_opt.unwrap_or_default() + offset,
+                        None => bpos_opt.unwrap_or_default(),
+                    };
                     fx.births.push(Birth {
                         time,
                         origin,
                         seed,
-                        pos: bpos_opt.unwrap_or_default(),
+                        pos,
                         velocity,
                         rot,
                         rot_vel,
                         scale_u,
-                        floor_mode,
-                        floor_y,
-                        bounce,
-                        bounce_keep,
                         life,
                         emitter,
                     });
@@ -2152,10 +2904,12 @@ impl Effects {
                                 format!("impact_frames[{ii}].attach.bone (actor {actor}): {e}")
                             })?;
                             let offset = vector(&at["offset"], V::default())?;
-                            Some(sample_world(
+                            Some(attach_point(
+                                &sample_world,
                                 actor,
                                 bone,
                                 offset,
+                                attach_space(at, &format!("impact_frames[{ii}]"))?,
                                 clock.at(sample_f as f64 / fps),
                             ))
                         } else {
@@ -2239,7 +2993,8 @@ impl Effects {
                 }
                 // Worst case: every sub-emitter fires once per parent (collision and expire).
                 for sub in &fx.emitters[b.emitter].subs {
-                    let frames = ((sub.life * fps).ceil() as usize + 1).min(end - start + 1);
+                    let longest = sub.life * (1. + sub.life_jitter);
+                    let frames = ((longest * fps).ceil() as usize + 1).min(end - start + 1);
                     reserve(
                         budget,
                         sub.count * (2 * size_of::<Birth>() + frames * size_of::<Particle>() * 4),
@@ -2251,19 +3006,22 @@ impl Effects {
     }
     pub fn simulate(&mut self, start: usize, end: usize, fps: f64, clock: &Clock) -> R<()> {
         let started = std::time::Instant::now();
+        self.times = (start..=end)
+            .map(|f| clock.world_at(f as f64 / fps))
+            .collect();
         let births = std::mem::take(&mut self.births);
         let mut children = Vec::new();
         self.born = births.len();
-        for b in births {
+        for (id, b) in births.iter().enumerate() {
             crate::tick()?;
-            self.run_birth(&b, start, end, fps, clock, Some(&mut children));
+            self.run_birth(b, id as u32, start, end, fps, clock, Some(&mut children));
+        }
+        // Children never spawn further sub-emitters, so one extra bounded pass suffices.
+        for (k, b) in children.iter().enumerate() {
+            crate::tick()?;
+            self.run_birth(b, (self.born + k) as u32, start, end, fps, clock, None);
         }
         self.born += children.len();
-        // Children never spawn further sub-emitters, so one extra bounded pass suffices.
-        for b in children {
-            crate::tick()?;
-            self.run_birth(&b, start, end, fps, clock, None);
-        }
         self.sim_s = started.elapsed().as_secs_f64();
         Ok(())
     }
@@ -2289,9 +3047,11 @@ impl Effects {
     /// Integrates one particle into the per-frame snapshots. With `spawn`, collision and expire
     /// events of its emitter's sub-emitters append child births. An expire event is only seen
     /// when the particle's life ends at or before the last simulated frame.
+    #[allow(clippy::too_many_arguments)]
     fn run_birth(
         &mut self,
         b: &Birth,
+        id: u32,
         start: usize,
         end: usize,
         fps: f64,
@@ -2319,17 +3079,16 @@ impl Effects {
             }
             None => (Vec::new(), None),
         };
-        let (forces, inherit) = {
+        let (forces, inherit, floor, dir_space) = {
             let e = &self.emitters[b.emitter];
-            (e.forces, e.inherit)
+            (e.forces, e.inherit, e.floor, e.dir_space)
         };
-        let mut v = match (b.origin, self.emitters[b.emitter].dir_space) {
-            // Speed stays as given; only the direction follows the attach frame.
-            (Some(i), DirSpace::Attach) => {
-                self.points[i].frame.dir(b.velocity).unit() * b.velocity.len()
-            }
-            _ => b.velocity,
+        // Lengths stay as given; only directions follow the attach frame.
+        let turn = |i: usize, x: V| match dir_space {
+            DirSpace::Attach => self.points[i].frame.dir(x).unit() * x.len(),
+            DirSpace::World => x,
         };
+        let mut v = b.origin.map_or(b.velocity, |i| turn(i, b.velocity));
         if inherit != 0.
             && let Some(i) = b.origin
         {
@@ -2341,11 +3100,18 @@ impl Effects {
             }
         }
         let mut m = Motion {
-            p: b.origin.map_or(b.pos, |i| self.points[i].pos),
+            // an attached birth's `pos` is its spawn offset from the attach point
+            p: b.origin.map_or(b.pos, |i| {
+                if b.pos.len() > 0. {
+                    self.points[i].pos + turn(i, b.pos)
+                } else {
+                    self.points[i].pos
+                }
+            }),
             v,
             rot: b.rot,
             rot_vel: b.rot_vel,
-            splatted: false,
+            fate: Fate::Moving,
             collided: false,
             tick: 0,
         };
@@ -2358,7 +3124,11 @@ impl Effects {
                 &forces,
                 (age * 120.).floor() as usize,
                 collision.as_ref(),
+                floor,
             ));
+            if m.fate == Fate::Killed {
+                break;
+            }
             if f < start {
                 continue;
             }
@@ -2373,10 +3143,11 @@ impl Effects {
                 seed: b.seed,
                 vel: m.v,
                 rot: m.rot,
-                splatted: m.splatted,
+                splatted: m.fate == Fate::Splatted,
                 scale_u: b.scale_u,
                 u: (age / b.life).min(1.),
                 emitter: b.emitter,
+                id,
             });
         }
         let Some(children) = spawn else {
@@ -2392,14 +3163,18 @@ impl Effects {
                 &forces,
                 (b.life * 120.).floor() as usize,
                 collision.as_ref(),
+                floor,
             ));
-            let expire = Hit {
-                time: b.time + b.life,
-                pos: m.position(b.life),
-                normal: V::Y,
-                velocity: m.v,
-            };
-            spawn_children(&subs, SubOn::Expire, &expire, b, children);
+            // a killed particle never expires
+            if m.fate != Fate::Killed {
+                let expire = Hit {
+                    time: b.time + b.life,
+                    pos: m.position(b.life),
+                    normal: V::Y,
+                    velocity: m.v,
+                };
+                spawn_children(&subs, SubOn::Expire, &expire, b, children);
+            }
         }
         if let Some(hit) = hit {
             spawn_children(&subs, SubOn::Collision, &hit, b, children);
@@ -2427,31 +3202,23 @@ impl Effects {
     pub fn emitter_summary(&self, start: usize, end: usize, fps: f64, clock: &Clock) -> Option<J> {
         let n = self.emitters.len();
         // per emitter: alive peak, its frame, frames with particles, largest diagonal of the
-        // box around particle centres grown by each sprite radius
+        // box around particle centres grown by each drawn radius
         let mut stats = vec![(0usize, start, 0usize, 0.0_f64); n];
+        // lowest and highest particle centre per emitter
+        let mut heights = vec![(f64::INFINITY, f64::NEG_INFINITY); n];
         for (i, frame) in self.frames.iter().enumerate() {
             let mut alive = vec![0usize; n];
             let far = V(f64::INFINITY, f64::INFINITY, f64::INFINITY);
             let mut boxes = vec![(far, -far); n];
             for p in frame {
-                let e = &self.emitters[p.emitter];
-                // Mesh: centres only; the model's own size is not known here.
-                let r = match e.kind {
-                    Kind::Mesh(_) => 0.,
-                    _ => e.life_sample(p.u).0,
-                };
-                let bolt_end = match e.kind {
-                    Kind::Bolt(bolt) => Some(
-                        bolt.target
-                            .map_or_else(|| p.pos + V::from(bolt.direction), V::from),
-                    ),
-                    _ => None,
-                };
+                let (ends, r) = self.emitters[p.emitter].span(p);
                 let (lo, hi) = &mut boxes[p.emitter];
-                for q in std::iter::once(p.pos).chain(bolt_end) {
+                for q in ends {
                     *lo = V(lo.0.min(q.0 - r), lo.1.min(q.1 - r), lo.2.min(q.2 - r));
                     *hi = V(hi.0.max(q.0 + r), hi.1.max(q.1 + r), hi.2.max(q.2 + r));
                 }
+                let h = &mut heights[p.emitter];
+                *h = (h.0.min(p.pos.1), h.1.max(p.pos.1));
                 alive[p.emitter] += 1;
             }
             for (k, s) in stats.iter_mut().enumerate().filter(|(k, _)| alive[*k] > 0) {
@@ -2462,12 +3229,21 @@ impl Effects {
                 s.3 = s.3.max((boxes[k].1 - boxes[k].0).len());
             }
         }
+        // millimetres; null when nothing was there
+        let height = |y: f64| {
+            if y.is_finite() {
+                J::Num((y * 1000.).round() / 1000.)
+            } else {
+                J::Null
+            }
+        };
         let mut rows: Vec<J> = self
             .emitters
             .iter()
             .zip(stats)
-            .map(|(e, (alive, frame, frames, extent))| {
-                obj([
+            .zip(heights)
+            .map(|((e, (alive, frame, frames, extent)), (y_min, y_max))| {
+                let mut row = obj([
                     ("path", st(&e.path)),
                     ("kind", st(e.kind.name())),
                     ("gravity", nums(e.forces.gravity.a())),
@@ -2478,7 +3254,13 @@ impl Effects {
                     ),
                     ("frames_with_particles", num(frames)),
                     ("extent_m", J::Num(extent)),
-                ])
+                    ("y_min", height(y_min)),
+                    ("y_max", height(y_max)),
+                ]);
+                if let Kind::Mesh(mp) = e.kind {
+                    row["model_m"] = J::Num(mp.diag * mp.scale_range[1]);
+                }
+                row
             })
             .collect();
         for tr in &self.trails {
@@ -2486,6 +3268,12 @@ impl Effects {
             let width = (0..tr.count)
                 .map(|k| (self.points[tr.first + 2 * k + 1].pos - sample(k).pos).len())
                 .fold(0.0, f64::max);
+            let ys = self.points[tr.first..tr.first + 2 * tr.count]
+                .iter()
+                .map(|q| q.pos.1);
+            let (y_min, y_max) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| {
+                (lo.min(y), hi.max(y))
+            });
             let frames = (start..=end)
                 .filter(|&f| {
                     let t = clock.world_at(f as f64 / fps);
@@ -2501,6 +3289,8 @@ impl Effects {
                 ("samples", num(tr.count)),
                 ("frames_with_segments", num(frames)),
                 ("width_max_m", J::Num(width)),
+                ("y_min", height(y_min)),
+                ("y_max", height(y_max)),
             ]));
         }
         (!rows.is_empty()).then(|| arr(rows))
@@ -2514,8 +3304,9 @@ impl Effects {
         px_world: impl Fn(V) -> f64,
         mut quad: impl FnMut([V; 4], Sprite),
     ) {
-        for tr in &self.trails {
+        for (row, tr) in self.trails.iter().enumerate() {
             let sample = |k: usize| &self.points[tr.first + k * 2];
+            let emitter = (self.emitters.len() + row) as u32;
             if let Some(params) = tr.ribbon {
                 for seg in build_ribbon_strip(
                     &self.points[tr.first..tr.first + tr.count * 2],
@@ -2534,6 +3325,8 @@ impl Effects {
                             age: 0.,
                             seed: 0,
                             soft_depth: 0.,
+                            tail_fade: 0.,
+                            emitter,
                         },
                     );
                 }
@@ -2568,6 +3361,8 @@ impl Effects {
                         age: 0.,
                         seed: 0,
                         soft_depth: 0.,
+                        tail_fade: 0.,
+                        emitter,
                     },
                 );
             }
@@ -2577,22 +3372,44 @@ impl Effects {
             if matches!(e.kind, Kind::Mesh(_)) {
                 continue;
             }
-            let (r, c, a) = e.life_sample(p.u);
+            let (r, c, a) = e.sample(p);
             let paint = Paint {
                 add: e.paint.add,
                 colors: [c; 2],
                 ..e.paint
             };
             let shaped = |profile| if e.unmasked { Profile::Ribbon } else { profile };
-            let sprite = Sprite {
+            let mut sprite = Sprite {
                 paint,
-                alpha: [paint.opacity * a; 2],
+                alpha: [paint.opacity * a * e.fade(t); 2],
                 longitudinal: [0., 1.],
                 age: p.u,
                 seed: p.seed,
                 texture: paint.texture.map(|id| &self.textures[id]),
                 profile: Profile::Disc,
                 soft_depth: e.soft_depth,
+                tail_fade: 0.,
+                emitter: p.emitter as u32,
+            };
+            let mut centre = p.pos;
+            // in-plane half axes of smoke, ink_puff, dust and embers: stretched along the screen
+            // velocity (`stretch_s`), else turned by `roll`
+            let plane = || -> (V, V) {
+                let v = right * p.vel.dot(right) + up * p.vel.dot(up);
+                if e.stretch > 0. && v.len() > 1e-9 {
+                    let axis = v.unit();
+                    return (
+                        right.cross(up).cross(axis) * r,
+                        axis * (r + v.len() * e.stretch),
+                    );
+                }
+                let Some(spin) = e.roll else {
+                    return (right * r, up * r);
+                };
+                let [_, _, angle, sign] = looks(p.seed);
+                let turn = if sign < 0.5 { -spin } else { spin };
+                let (s, c) = (angle * std::f64::consts::TAU + turn * p.u * e.life).sin_cos();
+                ((right * c + up * s) * r, (up * c - right * s) * r)
             };
             let (x, y, profile) = match e.kind {
                 Kind::Bolt(bolt) => {
@@ -2649,19 +3466,23 @@ impl Effects {
                     continue;
                 }
                 Kind::Smoke { alpha_erosion } => {
-                    (right * r, up * r, Profile::Smoke { alpha_erosion })
+                    let (x, y) = plane();
+                    (x, y, Profile::Smoke { alpha_erosion })
                 }
                 Kind::InkPuff {
                     alpha_erosion,
                     ink_edge,
-                } => (
-                    right * r,
-                    up * r,
-                    Profile::InkPuff {
-                        alpha_erosion,
-                        ink_edge,
-                    },
-                ),
+                } => {
+                    let (x, y) = plane();
+                    (
+                        x,
+                        y,
+                        Profile::InkPuff {
+                            alpha_erosion,
+                            ink_edge,
+                        },
+                    )
+                }
                 Kind::Decal { rotation, spin } => {
                     let (x, y) =
                         decal_axes(e.normal.unwrap_or(V::Y), rotation + spin * p.u * e.life);
@@ -2679,16 +3500,29 @@ impl Effects {
                     let axis = if v.len() > 1e-9 { v.unit() } else { up };
                     let width = r * e.streak[0];
                     let length = width + v.len() * e.streak[1];
+                    if e.tail_fade > 0. {
+                        // the head end sits on the particle so the fading tail trails behind it
+                        centre = p.pos - axis * (length - width);
+                        sprite.tail_fade = e.tail_fade;
+                    }
                     (
                         right.cross(up).cross(axis) * width,
                         axis * length,
                         Profile::Streak(width / length.max(1e-9)),
                     )
                 }
-                _ => (right * r, up * r, Profile::Disc),
+                _ => {
+                    let (x, y) = plane();
+                    (x, y, Profile::Disc)
+                }
             };
             quad(
-                [p.pos - x - y, p.pos + x - y, p.pos + x + y, p.pos - x + y],
+                [
+                    centre - x - y,
+                    centre + x - y,
+                    centre + x + y,
+                    centre - x + y,
+                ],
                 Sprite {
                     profile: shaped(profile),
                     ..sprite
@@ -2893,6 +3727,10 @@ pub struct Sprite<'a> {
     seed: u32,
     texture: Option<&'a Texture>,
     soft_depth: f64,
+    /// Streak alpha × `streak_tail(v, tail_fade)`, v along the quad (0 tail, 1 head); 0 elsewhere.
+    tail_fade: f64,
+    /// Row of `result.vfx_emitters` that drew it (emitters, then trail spans).
+    emitter: u32,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum GpuSpriteKind {
@@ -2918,6 +3756,9 @@ pub(crate) struct GpuSpriteDesc<'a> {
     pub soft_depth: f64,
     pub kind: GpuSpriteKind,
     pub texture: Option<&'a Texture>,
+    /// Alpha × 1 − tail_fade·(1 − v) (`vfx_physics::streak_tail`).
+    pub tail_fade: f64,
+    pub emitter: usize,
 }
 impl<'a> Sprite<'a> {
     pub(crate) fn gpu_desc(self) -> GpuSpriteDesc<'a> {
@@ -2949,7 +3790,12 @@ impl<'a> Sprite<'a> {
             soft_depth: self.soft_depth,
             kind,
             texture: self.texture,
+            tail_fade: self.tail_fade,
+            emitter: self.emitter(),
         }
+    }
+    pub fn emitter(self) -> usize {
+        self.emitter as usize
     }
     pub fn coplanar(self) -> bool {
         self.profile == Profile::Decal
@@ -2962,7 +3808,8 @@ impl<'a> Sprite<'a> {
     }
     // Source color, source weight and destination transmission (including the alpha rim).
     pub fn shade(self, local_u: f64, v: f64) -> (V, f64, f64) {
-        let opacity = self.alpha[0] + (self.alpha[1] - self.alpha[0]) * local_u;
+        let opacity = (self.alpha[0] + (self.alpha[1] - self.alpha[0]) * local_u)
+            * streak_tail(v, self.tail_fade);
         let u = self.longitudinal[0] + (self.longitudinal[1] - self.longitudinal[0]) * local_u;
         let x = 2. * u - 1.;
         let y = 2. * v - 1.;
@@ -3103,6 +3950,7 @@ mod tests {
                     actor: 0,
                     bone: None,
                     offset: V::default(),
+                    space: crate::bind::Space::Bone,
                     pos: direction * radius,
                     frame: Tr::default().mat(),
                 });
@@ -3161,6 +4009,7 @@ mod tests {
                 actor: 0,
                 bone: None,
                 offset: V::default(),
+                space: crate::bind::Space::Bone,
                 pos: V(x, 0., radius),
                 frame: Tr::default().mat(),
             })
@@ -3226,7 +4075,7 @@ mod tests {
     }
     #[test]
     fn seeded_sparks() {
-        let run = |mut s| velocity(&mut s, V::Y, 0.8, 2., [0.65, 0.7]).a();
+        let run = |mut s| aim(V::Y, 0.8, 2., [0.65, 0.7], velocity_draws(&mut s)).a();
         assert_eq!(run(0), run(0));
         assert_ne!(run(0), run(1));
     }
@@ -3242,6 +4091,8 @@ mod tests {
             seed: 0,
             texture: None,
             soft_depth: 0.,
+            tail_fade: 0.,
+            emitter: 0,
         };
         let line = |u| {
             (0..128)
@@ -3317,6 +4168,7 @@ mod tests {
         let points = [(0., 0.), (0., 1.), (1., 0.), (1., 1.)].map(|(x, y)| Request {
             pos: V(x, y, 0.),
             offset: V::default(),
+            space: crate::bind::Space::Bone,
             bone: None,
             actor: 0,
             t: x,
@@ -3345,6 +4197,8 @@ mod tests {
                 seed: 9,
                 texture: None,
                 soft_depth: 0.35,
+                tail_fade: 0.,
+                emitter: 0,
             };
             let mut sum = 0.0;
             for iy in 0..16 {
@@ -3418,6 +4272,7 @@ mod tests {
                 resolve,
                 sample,
                 auto_bones,
+                |_, _, _, _| None,
             )
         };
 
@@ -3474,6 +4329,7 @@ mod tests {
             |_, _| Ok(None),
             |_, _, offset, _| offset,
             |_| vec![],
+            |_, _, _, _| None,
         )?;
         fx.simulate(0, 30, 30., &clock)?;
         Ok(fx)
@@ -3494,6 +4350,7 @@ mod tests {
                 |_, _| Ok(None),
                 |_, _, offset, _| offset,
                 |_| vec![],
+                |_, _, _, _| None,
             )?;
             fx.simulate(start, end, 30., &clock)?;
             Ok(fx)
@@ -3531,6 +4388,7 @@ mod tests {
                 |_, _| Ok(None),
                 |_, _, offset, _| offset,
                 |_| vec![],
+                |_, _, _, _| None,
             )?;
             // The frame bake_physics resolves for an actor turned 90 degrees about X.
             let turned = Tr {

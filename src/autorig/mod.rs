@@ -871,6 +871,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     crate::model::validate_doc_hierarchy(&doc)?;
     let out = write_glb(doc, &bin, &[], Path::new(out_path))?;
     let saved = Model::load(&out.tmp)?;
+    let body = crate::body::Body::resolve(&saved, &J::Null, "rig_roles")?.summary(&saved);
     let qa_res = if j["rig_qa"] == J::Bool(true) {
         Some(qa::run_rig_qa(&saved, j)?.0)
     } else {
@@ -938,6 +939,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     if !built.mirrored.is_empty() {
         res["mirrored_landmarks"] = arr(built.mirrored.iter().map(|s| st(s)));
     }
+    res["body"] = body;
     if let Some(mut qa_j) = qa_res {
         if qa_j["suggested_patches"] != J::Null {
             res["suggested_patches"] = qa_j["suggested_patches"].clone();

@@ -32,38 +32,58 @@ impl Vfx {
             place.pt(bone.map_or(offset, |b| world[b].pt(offset)))
         };
         let auto_bones = |actor: usize| -> Vec<usize> {
-            let Some(a) = actors.get(actor) else {
-                return Vec::new();
-            };
-            let feet: Vec<usize> = a
-                .model
-                .names
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| {
-                    let l = n.to_ascii_lowercase();
-                    l.contains("ankle")
-                        || l.contains("foot")
-                        || l.contains("paw")
-                        || l.contains("toe")
-                        || l.contains("heel")
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if !feet.is_empty() {
-                return feet;
-            }
-            a.model
-                .names
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| {
-                    let l = n.to_ascii_lowercase();
-                    l.contains("hand") || l.contains("wrist")
-                })
-                .map(|(i, _)| i)
-                .collect()
+            actors
+                .get(actor)
+                .map_or_else(Vec::new, |a| crate::vfx::contact_bones(&a.model))
         };
+        // built on the first `spawn.shape: "mesh"` draw of each (actor, match)
+        let tables: std::cell::RefCell<
+            std::collections::BTreeMap<(usize, Option<String>), Surface>,
+        > = Default::default();
+        let surface =
+            |actor: usize, pattern: Option<&str>, t: f64, seed: u32| -> Option<(V, V, f64, f64)> {
+                let a = actors.get(actor)?;
+                let mut tables = tables.borrow_mut();
+                let (rest, table) = tables
+                    .entry((actor, pattern.map(str::to_owned)))
+                    .or_insert_with(|| surface_table(&a.model, pattern));
+                let total = table.last()?.2;
+                if total <= 0. {
+                    return None;
+                }
+                let mut s = seed;
+                let pick = crate::vfx::random(&mut s) * total;
+                let (mid, ti, _) =
+                    table[table.partition_point(|e| e.2 <= pick).min(table.len() - 1)];
+                // uniform on the triangle
+                let (r1, r2) = (
+                    crate::vfx::random(&mut s).sqrt(),
+                    crate::vfx::random(&mut s),
+                );
+                let blend =
+                    |p: [V; 3]| p[0] * (1. - r1) + p[1] * (r1 * (1. - r2)) + p[2] * (r1 * r2);
+                let mesh = &a.model.meshes[mid];
+                let tri = mesh.triangles[ti];
+                let actor_t = clock.world_to_actor(t);
+                let (world, place) = a.timeline.at(&a.model, actor_t);
+                let posed = mesh.skin_indices(&world, tri.into_iter());
+                let p = [posed[0], posed[1], posed[2]];
+                let normal = place.normal((p[1] - p[0]).cross(p[2] - p[0]));
+                let (h, th) = a.paint.as_ref().map_or((0., 0.), |m| {
+                    let h = m.erosion_noise(mid).map_or(0., |n| {
+                        crate::material::erosion_field(blend(tri.map(|i| rest[mid][i])), n)
+                    });
+                    let keyed = a
+                        .mat_keys
+                        .evaluate(mid, crate::keys::frame(actor_t, fps))
+                        .erosion;
+                    let paint = m.paint_desc(mid);
+                    // the cut-off material.rs erodes at: th = e(1 + 2 soft) - soft
+                    let soft = paint.erosion_softness.max(1e-4);
+                    (h, keyed.unwrap_or(paint.erosion) * (1. + 2. * soft) - soft)
+                });
+                Some((place.pt(blend(p)), normal, h, th))
+            };
         let fluid_cfgs = crate::fluid2d::FluidSystem::parse(j, &resolve_bone)?;
         let fluid_system = if fluid_cfgs.is_empty() {
             crate::fluid2d::FluidSystem::empty()
@@ -88,6 +108,7 @@ impl Vfx {
             resolve_bone,
             sample_world,
             auto_bones,
+            surface,
         )?;
         if video
             && mem_limit - remaining + scene.names.len() * (w * h * 12 + (12 << 20))
@@ -120,11 +141,35 @@ impl Vfx {
             }
         }
         effects.simulate(start, end, fps, &clock)?;
+        effects.light_budget(j["point_lights"].list()?.len() + j["spot_lights"].list()?.len());
         Ok(Self {
             fluid: fluid_system,
             effects,
         })
     }
+}
+
+/// Rest-skinned points of every mesh, and per triangle of the meshes `match` selects (all without
+/// one): (mesh, triangle, running rest area in m²).
+type Surface = (Vec<Vec<V>>, Vec<(usize, usize, f64)>);
+
+fn surface_table(m: &crate::model::Model, pattern: Option<&str>) -> Surface {
+    let rest_world = m.world(&m.rest);
+    let rest: Vec<Vec<V>> = m.meshes.iter().map(|me| me.skin(&rest_world)).collect();
+    let names = crate::material::Materials::mesh_names(m);
+    let mut table = Vec::new();
+    let mut total = 0.;
+    for (mid, mesh) in m.meshes.iter().enumerate() {
+        if pattern.is_some_and(|p| !crate::material::Materials::name_matches(p, &names[mid])) {
+            continue;
+        }
+        for (ti, tri) in mesh.triangles.iter().enumerate() {
+            let [a, b, c] = tri.map(|i| rest[mid][i]);
+            total += (b - a).cross(c - a).len() * 0.5;
+            table.push((mid, ti, total));
+        }
+    }
+    (rest, table)
 }
 
 fn bake_physics(
@@ -174,7 +219,14 @@ fn bake_physics(
                     if req.t != t {
                         break;
                     }
-                    req.pos = place.pt(req.bone.map_or(req.offset, |b| world[b].pt(req.offset)));
+                    req.pos = match req.space {
+                        crate::bind::Space::Bone => {
+                            place.pt(req.bone.map_or(req.offset, |b| world[b].pt(req.offset)))
+                        }
+                        space => crate::bind::place_point(
+                            &world, place, req.bone, req.offset, space, None,
+                        ),
+                    };
                     req.frame = req.bone.map_or(place, |b| place.mul(world[b]));
                     next.next();
                 }

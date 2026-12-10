@@ -55,6 +55,8 @@ pub struct FluidVentSpec {
     pub attach_actor: Option<usize>,
     pub attach_bone: Option<usize>,
     pub attach_offset: V,
+    /// `attach.space`: axes of `attach_offset` (bone for static vents, which have no attach).
+    pub attach_space: crate::bind::Space,
     pub t0: f64,
     pub t1: f64,
     pub vel: Option<[f64; 2]>,
@@ -887,7 +889,7 @@ impl FluidSystem {
         }
         let default_floor_y = j["floor_y"].opt_f(0.0)?;
         let mut out = Vec::with_capacity(items.len());
-        for layer in items {
+        for (li, layer) in items.iter().enumerate() {
             let mut cfg = Fluid2dConfig {
                 floor_y: layer["floor_y"].opt_f(default_floor_y)?,
                 ..Fluid2dConfig::default()
@@ -937,7 +939,7 @@ impl FluidSystem {
             {
                 return fail("invalid vfx_fluid_2d color or opacity");
             }
-            for vent in layer["vents"].list()? {
+            for (vi, vent) in layer["vents"].list()?.iter().enumerate() {
                 let has_static = vent["from"] != J::Null || vent["to"] != J::Null;
                 let has_attach = vent["attach"] != J::Null;
                 if has_static && has_attach {
@@ -946,29 +948,38 @@ impl FluidSystem {
                 if !has_static && !has_attach {
                     return fail("fluid vent requires static from/to or attach");
                 }
-                let (static_from, static_to, attach_actor, attach_bone, attach_offset) =
-                    if has_static {
-                        if vent["from"] == J::Null || vent["to"] == J::Null {
-                            return fail("static fluid vent requires both from and to");
-                        }
-                        (
-                            Some(V::from(vent["from"].numbers::<3>()?)),
-                            Some(V::from(vent["to"].numbers::<3>()?)),
-                            None,
-                            None,
-                            V::default(),
-                        )
+                let (
+                    static_from,
+                    static_to,
+                    attach_actor,
+                    attach_bone,
+                    attach_offset,
+                    attach_space,
+                ) = if has_static {
+                    if vent["from"] == J::Null || vent["to"] == J::Null {
+                        return fail("static fluid vent requires both from and to");
+                    }
+                    (
+                        Some(V::from(vent["from"].numbers::<3>()?)),
+                        Some(V::from(vent["to"].numbers::<3>()?)),
+                        None,
+                        None,
+                        V::default(),
+                        crate::bind::Space::Bone,
+                    )
+                } else {
+                    let at = &vent["attach"];
+                    let actor = at["actor"].opt_u(0)?;
+                    let bone = resolve(actor, at["bone"].s().ok())?;
+                    let offset = if at["offset"] != J::Null {
+                        V::from(at["offset"].numbers::<3>()?)
                     } else {
-                        let at = &vent["attach"];
-                        let actor = at["actor"].opt_u(0)?;
-                        let bone = resolve(actor, at["bone"].s().ok())?;
-                        let offset = if at["offset"] != J::Null {
-                            V::from(at["offset"].numbers::<3>()?)
-                        } else {
-                            V::default()
-                        };
-                        (None, None, Some(actor), bone, offset)
+                        V::default()
                     };
+                    let space =
+                        crate::vfx::attach_space(at, &format!("vfx_fluid_2d[{li}].vents[{vi}]"))?;
+                    (None, None, Some(actor), bone, offset, space)
+                };
                 let t0 = vent["t0"].opt_f(0.0)?;
                 let t1 = vent["t1"].opt_f(t0 + 0.15)?;
                 let vel = if vent["vel"] != J::Null {
@@ -990,6 +1001,7 @@ impl FluidSystem {
                     attach_actor,
                     attach_bone,
                     attach_offset,
+                    attach_space,
                     t0,
                     t1,
                     vel,
@@ -1193,8 +1205,14 @@ impl FluidSystem {
                     let mut active_vents = Vec::new();
                     for (vi, vent) in cfg.vents.iter().enumerate() {
                         if let Some(actor) = vent.attach_actor {
-                            let cur_p =
-                                sample_world(actor, vent.attach_bone, vent.attach_offset, st);
+                            let cur_p = crate::vfx::attach_point(
+                                &sample_world,
+                                actor,
+                                vent.attach_bone,
+                                vent.attach_offset,
+                                vent.attach_space,
+                                st,
+                            );
                             let prev_p = prev_attach[vi].replace(cur_p).unwrap_or(cur_p);
                             if st < vent.t0 - 1e-9 || st > vent.t1 + 1e-9 {
                                 continue;

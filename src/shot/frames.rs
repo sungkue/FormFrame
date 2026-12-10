@@ -1,10 +1,11 @@
 use super::{
     Frame, Geometry, Movie, Scene, View, build_gpu_shot_setup, camera, compute_actor_motion_spans,
-    draw, frame_probe, is_camera_cut,
+    draw, frame_probe, is_camera_cut, node_starts,
     output_plan::{Frames, OutputPlan},
     prepare_gpu_frame,
     renderer::Renderer,
     scene::bounds_sphere,
+    sensors::Sensors,
     simulate::Vfx,
     views::{Lighting, Views},
     world::World,
@@ -44,6 +45,10 @@ struct FrameCtx<'a> {
     readability: bool,
     /// `instances[].cpu_max_instances` per group: how many instances the CPU path draws at most.
     cpu_instance_caps: Vec<usize>,
+    /// Node offset of the `hero_actor` draws (`node_starts`).
+    hero_offset: usize,
+    /// `frames_report`; `write_shot` takes it to finish before publishing.
+    sensors: Option<Sensors>,
 }
 
 /// The shot's prepared extension render passes and the `(name, shot field)` of each one's hook.
@@ -98,6 +103,8 @@ pub(super) struct Rendered {
     pub(super) volumetric_scale: f32,
     /// `(hook name, fragment)` for [`crate::ext::merge_fragment`]: pass reports and physics telemetry.
     pub(super) ext_fragments: Vec<(String, J)>,
+    /// `result.frames_report` and the contact sheet path when one was written.
+    pub(super) sensors: Option<(J, Option<String>)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,6 +122,8 @@ pub(super) fn render(
     staged: Vec<Sealed>,
 ) -> R<Rendered> {
     let (w, h, fps) = (scene.w, scene.h, scene.fps);
+    let hero_offset = node_starts(&scene.actors)[crate::readability::hero_actor(j, &scene.labels)?];
+    let sensors = Sensors::plan(j, scene, world, vfx, cameras, plan)?;
     let jsonl = j["probe_json"]
         .s()
         .ok()
@@ -148,7 +157,7 @@ pub(super) fn render(
     }
     // full-res body, reduced-res volumetrics; omitted or "auto" halves them at 720p and above
     let volumetric_scale = resolve_volumetric_scale(&j["volumetric_scale"], w, h)?;
-    let ctx = FrameCtx {
+    let mut ctx = FrameCtx {
         scene,
         world,
         vfx,
@@ -166,12 +175,14 @@ pub(super) fn render(
             .iter()
             .map(|g| g["cpu_max_instances"].opt_u(256))
             .collect::<R<_>>()?,
+        hero_offset,
+        sensors,
     };
     let mut files = vec![];
     let mut readabilities = Vec::new();
     let mut publish_s = 0.;
     let written = write_shot(
-        &ctx,
+        &mut ctx,
         plan.frames.as_ref(),
         renderer,
         &mut movies,
@@ -180,15 +191,18 @@ pub(super) fn render(
         &mut readabilities,
         &mut publish_s,
     );
-    if let Err(e) = written {
-        for p in files {
-            let _ = fs::remove_file(p);
+    let sensors = match written {
+        Ok(sensors) => sensors,
+        Err(e) => {
+            for p in files {
+                let _ = fs::remove_file(p);
+            }
+            if let Some(Frames::Sequence { new_dir: true }) = plan.frames {
+                let _ = fs::remove_dir(plan.out);
+            }
+            return Err(e);
         }
-        if let Some(Frames::Sequence { new_dir: true }) = plan.frames {
-            let _ = fs::remove_dir(plan.out);
-        }
-        return Err(e);
-    }
+    };
     for ((name, _), pass) in ext_hooks.into_iter().zip(&ctx.ext_passes) {
         if let Some(report) = pass.report() {
             ext_fragments.push((name, report));
@@ -201,6 +215,7 @@ pub(super) fn render(
         probe: ctx.first_probe.into_inner(),
         volumetric_scale: ctx.volumetric_scale,
         ext_fragments,
+        sensors,
     })
 }
 
@@ -255,9 +270,10 @@ fn step_physics(
         .collect())
 }
 
+/// Renders and publishes every output; returns the finished `frames_report` and sheet path.
 #[allow(clippy::too_many_arguments)]
 fn write_shot(
-    ctx: &FrameCtx,
+    ctx: &mut FrameCtx,
     frames: Option<&Frames>,
     renderer: &Renderer,
     movies: &mut [Movie],
@@ -265,7 +281,7 @@ fn write_shot(
     files: &mut Vec<std::path::PathBuf>,
     readabilities: &mut Vec<crate::readability::FrameReadability>,
     publish_s: &mut f64,
-) -> R<()> {
+) -> R<Option<(J, Option<String>)>> {
     let mut pending = Vec::new();
     if let Some(frames) = frames {
         match renderer {
@@ -275,6 +291,18 @@ fn write_shot(
             Renderer::Cpu { .. } => render_cpu(ctx, frames, movies, &mut pending, readabilities)?,
         }
     }
+    // the sheet publishes with the outputs, so a failed shot leaves none
+    let sensors = match ctx.sensors.take() {
+        Some(s) => {
+            let (report, sheet) = s.finish()?;
+            let sheet = sheet.map(|(path, sealed)| {
+                pending.push(sealed);
+                path
+            });
+            Some((report, sheet))
+        }
+        None => None,
+    };
     for m in movies.iter_mut() {
         drop(m.child.stdin.take());
         if !m.child.wait()?.success() {
@@ -298,7 +326,7 @@ fn write_shot(
         files.push(path);
     }
     *publish_s = publish_start.elapsed().as_secs_f64();
-    Ok(())
+    Ok(sensors)
 }
 
 fn render_gpu(
@@ -320,6 +348,7 @@ fn render_gpu(
         ref first_probe,
         volumetric_scale,
         readability,
+        ref sensors,
         ..
     } = *ctx;
     let Scene {
@@ -380,6 +409,7 @@ fn render_gpu(
         &ext_passes,
     );
     setup.volumetric_scale = volumetric_scale;
+    setup.hero_node_offset = ctx.hero_offset;
     let dynamic_meshes: Vec<Vec<bool>> = (0..actors.len()).map(|ai| world_fx.dynamic(ai)).collect();
     let mut session = crate::gpu::GpuSession::start(setup, lease)?;
     let frame_workspace = 1usize;
@@ -471,6 +501,11 @@ fn render_gpu(
             {
                 pr.record(out_frame, image)?;
             }
+            if let (Some(s), Some((_, image))) =
+                (sensors, ordered_imgs.iter().find(|(n, _)| n == "rgb"))
+            {
+                s.record(out_frame, image, &[], &[])?;
+            }
             deliver_frame(
                 ctx,
                 frames,
@@ -496,7 +531,13 @@ fn render_gpu(
         |i| {
             let f = start + i;
             let view = views[i];
-            let local = lighting.local_at(scene, world, f)?;
+            let mut local = lighting.local_at(scene, world, f)?;
+            local.extend(
+                effects
+                    .lights_at(i)
+                    .iter()
+                    .map(crate::render_types::LocalLight::emitter),
+            );
             let is_cut = i > 0 && is_camera_cut(&views[i - 1], &views[i], radius);
             let prev_view = if i > 0 {
                 (!is_cut).then(|| views[i - 1])
@@ -576,6 +617,7 @@ fn render_cpu(
         ref jsonl,
         ref first_probe,
         ref cpu_instance_caps,
+        ref sensors,
         ..
     } = *ctx;
     let Scene {
@@ -635,6 +677,10 @@ fn render_cpu(
             {
                 pr.record(start + i, image)?;
             }
+            if let (Some(s), Some((_, image))) = (sensors, images.iter().find(|(n, _)| n == "rgb"))
+            {
+                s.record(start + i, image, &rendered.actor_slot, &[])?;
+            }
             let handles = seq_pngs(ctx, start + i, &images, alpha)?;
             let mut done = completed.lock().unwrap();
             *done += 1;
@@ -674,6 +720,11 @@ fn render_cpu(
                     (&jsonl, frame.images.iter().find(|(n, _)| n == "rgb"))
                 {
                     pr.record(start + index, image)?;
+                }
+                if let (Some(s), Some((_, image))) =
+                    (sensors, frame.images.iter().find(|(n, _)| n == "rgb"))
+                {
+                    s.record(start + index, image, &frame.actor_slot, &[])?;
                 }
                 deliver_frame(
                     ctx,
@@ -813,8 +864,19 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     let time = f as f64 / fps;
     let view = views[i];
     let mut frame = Frame::new(&render_names, sw, sh, &film);
+    frame.hero_offset = ctx.hero_offset;
+    let row = ctx.sensors.as_ref().filter(|s| s.is_row(f));
+    if row.is_some() {
+        frame.actor_slot = vec![0; sw * sh];
+    }
     frame.prepare_environment(view, style, &film, time as f32);
     frame.local = lighting.local_at(scene, world, f)?;
+    frame.local.extend(
+        effects
+            .lights_at(i)
+            .iter()
+            .map(crate::render_types::LocalLight::emitter),
+    );
     let sim_t = clock.at(time);
     // extension passes see every actor's placement, and PreOpaque runs before the actor loop
     let poses: Vec<_> = actors
@@ -944,6 +1006,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                                 .map(|(_, r)| std::borrow::Cow::Owned(r[mid].clone())),
                             mid,
                             offset: node_offset,
+                            slot: 0,
                             winding: place.winding() * mesh.winding(&sworld),
                             is_env: false,
                         });
@@ -990,6 +1053,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                             .map(|(_, r)| std::borrow::Cow::Owned(r[mid].clone())),
                         mid,
                         offset: node_offset,
+                        slot: 0,
                         winding: place.winding() * mesh.winding(&world),
                         is_env: false,
                     });
@@ -1034,6 +1098,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                     diag_razor: None,
                     mid,
                     offset: p_node_offset,
+                    slot: 0,
                     winding: inst.transform.winding() * mesh.winding(&pworld),
                     is_env: false,
                 });
@@ -1055,12 +1120,18 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             diag_razor: None,
             mid: 0,
             offset: node_offset,
+            slot: 0,
             winding: 1.0,
             is_env: true,
         });
         node_offset += 1;
     }
     push_instances(instance_groups, &ctx.cpu_instance_caps, view, &mut node_offset, &mut geometry);
+    if let Some(s) = row {
+        for g in &mut geometry {
+            g.slot = s.slot_of_offset(g.offset);
+        }
+    }
     if !geometry.is_empty() {
         draw(
             &mut frame, &geometry, view, style, &film, center, radius, lo[1],
@@ -1100,6 +1171,12 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             if *z == b {
                 *z = 0.;
             }
+        }
+    }
+    // as on the GPU: depth that no geometry draw slotted (the floor) is opaque non-actor
+    for (slot, &z) in frame.actor_slot.iter_mut().zip(&frame.z) {
+        if *slot == 0 && z != 0. {
+            *slot = 30;
         }
     }
     frame.resolve(
@@ -1242,6 +1319,7 @@ fn push_instances<'g>(
                     diag_razor: None,
                     mid,
                     offset: *node_offset + ii + 1,
+                    slot: 0,
                     winding: w_sign * mw,
                     is_env: true,
                 });

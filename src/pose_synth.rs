@@ -1,7 +1,9 @@
 use crate::{
-    R, fail,
+    R,
+    body::{Body, turn_q},
+    fail,
     json::*,
-    kinematics::{ReachMiss, axis, ik, pole_local, range, reach_deficit, turn, vec3, weight},
+    kinematics::{ReachMiss, axis, ik, pole_local, reach_deficit, turn, vec3, weight},
     math::*,
     model::{Model, World, side},
     timeline::{ease_open, smoothstep},
@@ -88,22 +90,13 @@ pub fn slerp_unclamped(a: Q, b: Q, s: f64) -> Q {
     (a * Q(ax * sh, ch)).unit()
 }
 
+/// The torso and head picks and rest forward of shot `actors[].look_at` (R3-03 moves it to `Body`).
 pub struct RigRoles {
-    pub root: Option<usize>,
     pub pelvis: Option<usize>,
     pub spine: Option<usize>,
     pub chest: Option<usize>,
     pub neck: Option<usize>,
     pub head: Option<usize>,
-    /// Upper, lower and end bone of a limb chain, else the index (0..3) of the first one no bone
-    /// matched (the ones after it are searched under it, so they are missing too).
-    pub arm_l: Result<[usize; 3], usize>,
-    pub arm_r: Result<[usize; 3], usize>,
-    pub shoulder_l: Option<usize>,
-    pub shoulder_r: Option<usize>,
-    pub leg_l: Result<[usize; 3], usize>,
-    pub leg_r: Result<[usize; 3], usize>,
-    pub lateral: V,
     pub forward: V,
 }
 
@@ -174,39 +167,17 @@ impl RigRoles {
         let neck = pick(&["neck"], None, None);
         let head = pick(&["head", "skull"], None, None);
 
-        let root = pelvis
-            .and_then(|p| {
-                std::iter::successors(Some(p), |&i| m.parent[i])
-                    .filter(|&i| !ids.contains(&i) || i == p)
-                    .last()
-            })
-            .or_else(|| m.order.first().copied());
-
-        let resolve_chain = |left: bool, arm: bool| -> Result<[usize; 3], usize> {
-            let mut bones = [0; 3];
-            let mut parent = None;
-            let words = if arm { ARM_WORDS } else { LEG_WORDS };
-            for (k, (slot, w)) in bones.iter_mut().zip(words).enumerate() {
-                *slot = pick(w, Some(left), parent).ok_or(k)?;
-                parent = Some(*slot);
-            }
-            Ok(bones)
+        // the upper bone of a limb whose lower and end bones also resolve under it
+        let upper = |left: bool, words: [&[&str]; 3]| {
+            let top = pick(words[0], Some(left), None)?;
+            let lower = pick(words[1], Some(left), Some(top))?;
+            pick(words[2], Some(left), Some(lower)).map(|_| top)
         };
-
-        let arm_l = resolve_chain(true, true);
-        let arm_r = resolve_chain(false, true);
-        let leg_l = resolve_chain(true, false);
-        let leg_r = resolve_chain(false, false);
-
-        let shoulder_l =
-            pick(&["clavicle", "collar"], Some(true), None).or(arm_l.ok().map(|c| c[0]));
-        let shoulder_r =
-            pick(&["clavicle", "collar"], Some(false), None).or(arm_r.ok().map(|c| c[0]));
 
         let mut lateral = V::default();
         for pair in [
-            (arm_l.ok().map(|c| c[0]), arm_r.ok().map(|c| c[0])),
-            (leg_l.ok().map(|c| c[0]), leg_r.ok().map(|c| c[0])),
+            (upper(true, ARM_WORDS), upper(false, ARM_WORDS)),
+            (upper(true, LEG_WORDS), upper(false, LEG_WORDS)),
         ] {
             if let (Some(l), Some(r)) = pair {
                 let d = rest[l].1 - rest[r].1;
@@ -220,63 +191,15 @@ impl RigRoles {
         if lateral.len() < 0.9 {
             lateral = V(1.0, 0.0, 0.0);
         }
-        let forward = lateral.cross(V::Y).unit();
 
         Self {
-            root,
             pelvis,
             spine,
             chest,
             neck,
             head,
-            arm_l,
-            arm_r,
-            shoulder_l,
-            shoulder_r,
-            leg_l,
-            leg_r,
-            lateral,
-            forward,
+            forward: lateral.cross(V::Y).unit(),
         }
-    }
-
-    /// The chain preset `name` at request path `path`.
-    fn chain_by_name(&self, name: &str, path: &str) -> R<[usize; 3]> {
-        let (chain, left, words) = match name {
-            "arm.L" | "arm_l" | "front_leg.L" => (self.arm_l, true, ARM_WORDS),
-            "arm.R" | "arm_r" | "front_leg.R" => (self.arm_r, false, ARM_WORDS),
-            "leg.L" | "leg_l" | "hind_leg.L" => (self.leg_l, true, LEG_WORDS),
-            "leg.R" | "leg_r" | "hind_leg.R" => (self.leg_r, false, LEG_WORDS),
-            other => {
-                return fail(&format!(
-                    "{path} '{other}': unknown IK chain preset; accepted: arm.L, arm.R, leg.L, leg.R, front_leg.L, front_leg.R, hind_leg.L, hind_leg.R, arm_l, arm_r, leg_l, leg_r"
-                ));
-            }
-        };
-        chain.map_err(|k| {
-            let role = ["upper", "lower", "end"];
-            let needs = (0..3)
-                .map(|i| format!("{} ({})", role[i], words[i].join("|")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let found = [
-                ("arm.L", self.arm_l),
-                ("arm.R", self.arm_r),
-                ("leg.L", self.leg_l),
-                ("leg.R", self.leg_r),
-            ]
-            .iter()
-            .filter(|(_, c)| c.is_ok())
-            .map(|(n, _)| *n)
-            .collect::<Vec<_>>();
-            format!(
-                "{path} '{name}': chain not found; it needs {} bones whose names contain {needs}, each under the one before; missing on this rig: {}; chains on this rig: {}",
-                if left { "left" } else { "right" },
-                role[k..].join(", "),
-                if found.is_empty() { "none".to_string() } else { found.join(", ") }
-            )
-            .into()
-        })
     }
 }
 
@@ -343,11 +266,14 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) -> f64 {
     deficit
 }
 
-/// One `keyposes[].ik` goal; `path` is its request path.
+/// One `keyposes[].ik` goal posed on `pose`; `moved` is its `move_m` in model units; `path` is
+/// its request path.
 fn parse_ik_spec(
     m: &Model,
-    roles: &RigRoles,
+    body: &Body,
     rest_world: &World,
+    pose: &[Tr],
+    moved: Option<V>,
     spec: &J,
     path: &str,
 ) -> R<IkGoalSpec> {
@@ -355,7 +281,7 @@ fn parse_ik_spec(
         if spec["bones"] != J::Null {
             return fail("specify IK chain or bones once");
         }
-        roles.chain_by_name(chain_name, &format!("{path}.chain"))?
+        body.chain(m, chain_name, &format!("{path}.chain"))?
     } else {
         let ids = spec["bones"]
             .items()?
@@ -369,14 +295,19 @@ fn parse_ik_spec(
         arr
     };
 
-    if (spec["target"] != J::Null) == (spec["offset"] != J::Null) {
-        return fail("keypose ik requires exactly one of target or offset");
+    let forms = usize::from(spec["target"] != J::Null)
+        + usize::from(spec["offset"] != J::Null)
+        + usize::from(moved.is_some());
+    if forms != 1 {
+        return fail(&format!(
+            "{path}: keypose ik requires exactly one of target, offset or move_m"
+        ));
     }
     let tip_offset = vec3(&spec["tip_offset"])?;
-    let goal = if spec["target"] != J::Null {
-        vec3(&spec["target"])?
-    } else {
-        rest_world[bones[2]].pt(tip_offset) + vec3(&spec["offset"])?
+    let goal = match moved {
+        Some(d) => m.world(pose)[bones[2]].pt(tip_offset) + d,
+        None if spec["target"] != J::Null => vec3(&spec["target"])?,
+        None => rest_world[bones[2]].pt(tip_offset) + vec3(&spec["offset"])?,
     };
 
     let local_pole = pole_local(spec)?;
@@ -385,14 +316,13 @@ fn parse_ik_spec(
         let p = vec3(&spec["pole"])?;
         pole_parent.map_or(p, |pi| rest_world[pi].decomp().q.inv().rot(p))
     } else {
-        let is_leg = roles.leg_l == Ok(bones)
-            || roles.leg_r == Ok(bones)
+        let is_leg = body.legs.iter().flatten().any(|l| l.chain() == Some(bones))
             || normal(&m.names[bones[0]]).contains("thigh")
             || normal(&m.names[bones[0]]).contains("hind");
         let default_pole = if is_leg {
-            roles.forward
+            body.frame.front
         } else {
-            -roles.forward
+            -body.frame.front
         };
         pole_parent.map_or(default_pole, |pi| {
             rest_world[pi].decomp().q.inv().rot(default_pole)
@@ -424,6 +354,32 @@ pub(crate) fn turn_world_axes(
     turn(m, pose, &w, bone, q);
 }
 
+/// Moves `bone` by the model-space vector `d`.
+fn shift(m: &Model, pose: &mut [Tr], bone: usize, d: V) {
+    let w = m.world(pose);
+    pose[bone].t = pose[bone].t + m.parent[bone].map_or(d, |pi| w[pi].inv_dir(d));
+}
+
+/// `{fwd,right,up}` meters along `axes` = [front, right, up], in model units.
+fn along(v: &J, axes: [V; 3], per_m: f64) -> R<V> {
+    let mut out = V::default();
+    for (k, ax) in ["fwd", "right", "up"].into_iter().zip(axes) {
+        out = out + ax * (v[k].opt_f(0.)? * per_m);
+    }
+    Ok(out)
+}
+
+/// Turns `bones` root-most first, each by `ypr` / count about its parent's carried frame.
+fn turn_carried(m: &Model, body: &Body, pose: &mut [Tr], bones: &[usize], ypr: [f64; 3]) {
+    let share = 1. / bones.len() as f64;
+    for &b in bones {
+        let w = m.world(pose);
+        let f = &body.frame;
+        let axes = m.parent[b].map_or([f.front, f.right, f.up], |p| body.carried(m, &w, p));
+        turn(m, pose, &w, b, turn_q(axes, ypr.map(|x| x * share)));
+    }
+}
+
 pub fn synthesize(
     m: &Model,
     base_poses: Option<&[Vec<Tr>]>,
@@ -439,8 +395,18 @@ pub fn synthesize(
         return fail("keypose synthesis requires at least one node");
     }
 
-    let roles = RigRoles::resolve(m);
+    let body = Body::resolve(m, &j["rig_roles"], "rig_roles")?;
     let rest_world = m.world(&m.rest);
+    // model units per meter, read only when a key moves in meters
+    let per_m = || -> R<f64> {
+        let mpu = crate::input_doc(j, "config")?["meters_per_unit"].opt_f(1.)?;
+        if mpu <= 0. {
+            return fail(&format!(
+                "config.meters_per_unit {mpu}: move_m needs a positive value"
+            ));
+        }
+        Ok(1. / mpu)
+    };
 
     struct KeyPoseData {
         frame: usize,
@@ -470,7 +436,9 @@ pub fn synthesize(
     }
     crate::clip_edit::pose_budget(n as f64 - 1., m, j)?;
 
-    let root_id = roles.root.or(roles.pelvis).unwrap_or(0);
+    let root_id = body.legacy_root(m);
+    let (lateral, forward) = body.legacy_axes();
+    let torso_bones: Vec<usize> = body.spine.iter().copied().chain(body.chest).collect();
     let mut built_keys = Vec::with_capacity(parsed_keys.len());
 
     for (k, (entry, f)) in parsed_keys.into_iter().enumerate() {
@@ -479,12 +447,11 @@ pub fn synthesize(
         } else {
             m.rest.clone()
         };
+        // the key's heading frame: its base pose, before the key's own edits
+        let heading = body.heading(m, &m.world(&pose));
 
         if entry["root_offset"] != J::Null {
-            let off = vec3(&entry["root_offset"])?;
-            let w_cur = m.world(&pose);
-            let local_off = m.parent[root_id].map_or(off, |pi| w_cur[pi].inv_dir(off));
-            pose[root_id].t = pose[root_id].t + local_off;
+            shift(m, &mut pose, root_id, vec3(&entry["root_offset"])?);
         }
         if entry["root_rot_deg"] != J::Null {
             let q = Q::from_euler_zyx_deg(vec3(&entry["root_rot_deg"])?);
@@ -492,37 +459,88 @@ pub fn synthesize(
         }
         if entry["torso_tilt_deg"] != J::Null {
             let r = vec3(&entry["torso_tilt_deg"])?;
-            let torso_bones: Vec<usize> =
-                [roles.spine, roles.chest].into_iter().flatten().collect();
             if !torso_bones.is_empty() {
                 let share = 1.0 / torso_bones.len() as f64;
                 for &b in &torso_bones {
-                    turn_world_axes(
-                        m,
-                        &mut pose,
-                        b,
-                        roles.lateral,
-                        V::Y,
-                        roles.forward,
-                        r * share,
-                    );
+                    turn_world_axes(m, &mut pose, b, lateral, V::Y, forward, r * share);
                 }
             } else {
-                turn_world_axes(m, &mut pose, root_id, roles.lateral, V::Y, roles.forward, r);
+                turn_world_axes(m, &mut pose, root_id, lateral, V::Y, forward, r);
             }
         }
         if entry["bone_rot_deg"] != J::Null {
             for (bname, bval) in entry["bone_rot_deg"].obj()? {
-                let bi = m.id(bname)?;
+                let path = format!("keyposes[{k}].bone_rot_deg.{bname}");
+                let bi = body.bone(m, bname, &path)?;
                 let q = Q::from_euler_zyx_deg(vec3(bval)?);
                 pose[bi].q = (pose[bi].q * q).unit();
+            }
+        }
+        if entry["move_m"] != J::Null {
+            shift(
+                m,
+                &mut pose,
+                root_id,
+                along(&entry["move_m"], heading, per_m()?)?,
+            );
+        }
+        if entry["turn_deg"] != J::Null {
+            let ypr = |v: &J| -> R<[f64; 3]> {
+                Ok([
+                    v["yaw"].opt_f(0.)?,
+                    v["pitch"].opt_f(0.)?,
+                    v["roll"].opt_f(0.)?,
+                ])
+            };
+            let turns = entry["turn_deg"].obj()?;
+            if let Some(v) = turns.get("root") {
+                // pivot at the pelvis: turn the root, then put the pelvis back where it was
+                let pivot = body.pelvis.unwrap_or(root_id);
+                let w = m.world(&pose);
+                let before = w[pivot].1;
+                turn(m, &mut pose, &w, root_id, turn_q(heading, ypr(v)?));
+                let after = m.world(&pose)[pivot].1;
+                shift(m, &mut pose, root_id, before - after);
+            }
+            // torso, neck, then single bones in hierarchy order (the object's keys come sorted)
+            let mut parts = vec![];
+            for (key, v) in turns {
+                let path = format!("keyposes[{k}].turn_deg.{key}");
+                let (rank, bones) = match key.as_str() {
+                    "root" => continue,
+                    "torso" if torso_bones.is_empty() => (0, vec![body.bone(m, "chest", &path)?]),
+                    "torso" => (0, torso_bones.clone()),
+                    "neck" => {
+                        let list: Vec<usize> = body.neck.iter().copied().chain(body.head).collect();
+                        if list.is_empty() {
+                            (1, vec![body.bone(m, "head", &path)?])
+                        } else {
+                            (1, list)
+                        }
+                    }
+                    name => {
+                        let b = body.bone(m, name, &path)?;
+                        let at = m.order.iter().position(|&i| i == b);
+                        (2 + at.unwrap_or(m.order.len()), vec![b])
+                    }
+                };
+                parts.push((rank, bones, ypr(v)?));
+            }
+            parts.sort_by_key(|p| p.0);
+            for (_, bones, angles) in parts {
+                turn_carried(m, &body, &mut pose, &bones, angles);
             }
         }
 
         let mut iks = Vec::new();
         for (i, ik_j) in entry["ik"].list()?.iter().enumerate() {
             let path = format!("keyposes[{k}].ik[{i}]");
-            let goal_spec = parse_ik_spec(m, &roles, &rest_world, ik_j, &path)?;
+            let moved = if ik_j["move_m"] != J::Null {
+                Some(along(&ik_j["move_m"], heading, per_m()?)?)
+            } else {
+                None
+            };
+            let goal_spec = parse_ik_spec(m, &body, &rest_world, &pose, moved, ik_j, &path)?;
             let mut miss = ReachMiss::default();
             miss.add(f, solve_ik_goal(m, &mut pose, &goal_spec));
             iks.push((goal_spec, miss));
@@ -593,8 +611,6 @@ pub fn synthesize(
         }
     }
 
-    // Touch range so clip_edit helpers stay clean even when unused elsewhere
-    let _ = range(&J::Null, n);
     let mut report = vec![];
     for (k, key) in built_keys.iter().enumerate() {
         for (g, miss) in &key.iks {

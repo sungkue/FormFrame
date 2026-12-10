@@ -1708,9 +1708,24 @@ void main() {
 }
 "#;
 
+/// Per-quad values come as per-vertex attributes (`overlay::VfxVertex`, one location per field) and
+/// leave as `flat` varyings, so one draw carries many quads with the bits a uniform gave each.
 pub(crate) const VFX_VS: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec2 a_uv;
+layout(location = 2) in uvec4 a_ints;
+layout(location = 3) in vec4 a_shape;
+layout(location = 4) in vec4 a_color0;
+layout(location = 5) in vec4 a_color1;
+layout(location = 6) in vec4 a_ramp;
+layout(location = 7) in vec4 a_edge;
+layout(location = 8) in vec4 a_fx;
+layout(location = 9) in vec4 a_cell;
+layout(location = 10) in vec4 a_cell_next;
+layout(location = 11) in vec4 a_lit;
+layout(location = 12) in vec4 a_axis_r;
+layout(location = 13) in vec4 a_axis_u;
+layout(location = 14) in vec4 a_emission;
 
 uniform vec3 u_view_eye;
 uniform vec3 u_view_right;
@@ -1722,9 +1737,37 @@ uniform int u_view_ortho;
 
 out vec2 v_uv;
 out float v_cam_z;
+out vec3 v_world_pos;
+flat out uvec4 v_ints;
+flat out vec4 v_shape;
+flat out vec4 v_color0;
+flat out vec4 v_color1;
+flat out vec4 v_ramp;
+flat out vec4 v_edge;
+flat out vec4 v_fx;
+flat out vec4 v_cell;
+flat out vec4 v_cell_next;
+flat out vec4 v_lit;
+flat out vec4 v_axis_r;
+flat out vec4 v_axis_u;
+flat out vec4 v_emission;
 
 void main() {
     v_uv = a_uv;
+    v_world_pos = a_pos;
+    v_ints = a_ints;
+    v_shape = a_shape;
+    v_color0 = a_color0;
+    v_color1 = a_color1;
+    v_ramp = a_ramp;
+    v_edge = a_edge;
+    v_fx = a_fx;
+    v_cell = a_cell;
+    v_cell_next = a_cell_next;
+    v_lit = a_lit;
+    v_axis_r = a_axis_r;
+    v_axis_u = a_axis_u;
+    v_emission = a_emission;
     vec3 d = a_pos - u_view_eye;
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
@@ -1735,37 +1778,164 @@ void main() {
 }
 "#;
 
-pub(crate) fn vfx_fs() -> String {
+/// The VFX fragment program a frame draws with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VfxProgram {
+    /// Today's pixel functions: the program of every frame whose quads use none of `Full`'s.
+    Base,
+    /// `Base` plus lit sprites, cracks, flipbook, tail fade, beam core and scroll, emission and
+    /// premul blending (`VFX_FULL_FNS`); compiled the first time a frame has such a quad.
+    Full,
+}
+
+/// `#ifdef VFX_FULL` parts of `vfx_fs`: the per-pixel functions of `crate::vfx_physics`, line by line.
+const VFX_FULL_FNS: &str = r#"
+#define VFX_FULL
+#define VFX_LIT 1u
+#define VFX_CRACKS 2u
+#define VFX_CELL 4u
+#define VFX_PREMUL 8u
+
+in vec3 v_world_pos;
+flat in vec4 v_fx;
+flat in vec4 v_cell;
+flat in vec4 v_cell_next;
+flat in vec4 v_lit;
+flat in vec4 v_axis_r;
+flat in vec4 v_axis_u;
+flat in vec4 v_emission;
+
+// flipbook_cell: cells c and c + 1 share the size v_cell.zw; uv in image coords (v = 0 top)
+vec4 vfx_tex(vec2 uv) {
+    if ((v_ints.w & VFX_CELL) == 0u) return texture(u_tex, uv);
+    vec4 c0 = texture(u_tex, v_cell.xy + uv * v_cell.zw);
+    vec4 c1 = texture(u_tex, v_cell_next.xy + uv * v_cell.zw);
+    return mix(c0, c1, v_cell_next.z);
+}
+
+// cracks_coverage at sprite coords: (coverage, d / w); v_cell_next.w = decal radius / cell_m
+vec2 vfx_cracks(float x, float y) {
+    float rho = length(vec2(x, y));
+    if (rho >= 1.0) return vec2(0.0, 1.0);
+    float k = v_cell_next.w * pow(max(rho, 1e-6), 1.0 / (1.0 + 2.0 * v_emission.w) - 1.0);
+    vec2 f = ff_cellular(u_seed, vec2(x * k, y * k), 1.0);
+    float d = f.y - f.x;
+    float w = v_axis_u.w * pow(1.0 - rho, 0.7) + 0.004;
+    float crater = 0.8 * (1.0 - smoothstep(0.1, 0.25, rho));
+    return vec2(max(1.0 - smoothstep(0.5 * w, w, d), crater), clamp(d / w, 0.0, 1.0));
+}
+
+// the height the lit bump differentiates: the profile's own fbm (cracks: -coverage)
+float vfx_bump(float x, float y) {
+    if ((v_ints.w & VFX_CRACKS) != 0u) return -vfx_cracks(x, y).x;
+    float seed = float(u_seed % 65521u) + (u_kind == 4 ? 0.71 : 0.37);
+    if (u_kind == 3) return ff_fbm(vec3(x * 2.4 + u_age * 0.45, y * 2.4, seed));
+    if (u_kind == 4) {
+        return 0.65 * ff_fbm(vec3(x * 3.1, y * 3.1 + u_age * 0.35, seed))
+            + 0.35 * ff_fbm(vec3(x * 7.5 + 1.3, y * 7.5, seed + 11.0));
+    }
+    return ff_fbm(vec3((x + 1.0) * 3.5, (y + 1.0) * 3.5, seed));
+}
+
+// lit_normal_ts in (right, up, toward camera); v_lit = (wrap, curvature, bump, scatter)
+vec3 vfx_lit_normal(float x, float y) {
+    vec3 n = normalize(vec3(v_lit.y * x, v_lit.y * y, sqrt(max(1.0 - x * x - y * y, 0.0)) + 1e-3));
+    if (v_lit.z == 0.0) return n;
+    float gx = (vfx_bump(x + 0.05, y) - vfx_bump(x - 0.05, y)) / 0.1;
+    float gy = (vfx_bump(x, y + 0.05) - vfx_bump(x, y - 0.05)) / 0.1;
+    return normalize(vec3(n.x - v_lit.z * gx, n.y - v_lit.z * gy, n.z));
+}
+
+// E + S: ambient, wrap_lambert key/fill/rim (key shadowed) and local lights, hg4pi key scatter
+vec3 vfx_light(vec3 p, vec3 n) {
+    float wrap = v_lit.x;
+    float key_vis = dir_shadow_vis(p, n);
+    vec3 e = u_lights_ambient;
+    for (int i = 0; i < 3; i++) {
+        float w = max((dot(n, u_lights_dir[i]) + wrap) / (1.0 + wrap), 0.0);
+        e += u_lights_color[i] * (u_lights_intensity[i] * w * (i == 0 ? key_vis : 1.0));
+    }
+    for (int li = 0; li < u_num_local; li++) {
+        float lint = u_ll_color_int[li].w;
+        if (lint == 0.0) continue;
+        vec3 lp = u_ll_pos_range[li].xyz;
+        float llen = u_ll_axis_len[li].w;
+        if (llen > 0.0) {
+            vec3 ab = u_ll_axis_len[li].xyz * llen;
+            vec3 la = lp - 0.5 * ab;
+            lp = la + ab * clamp(dot(p - la, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
+        }
+        vec3 delta = lp - p;
+        float d2 = dot(delta, delta);
+        float t = d2 / (u_ll_pos_range[li].w * u_ll_pos_range[li].w);
+        if (t >= 1.0 || d2 < 1e-16) continue;
+        vec3 l = delta / sqrt(d2);
+        float att = (1.0 - t * t) * (1.0 - t * t) / max(d2, 1e-4);
+        float outer_c = u_ll_shadow_outer[li].x;
+        if (outer_c > -1.5) {
+            float cs = dot(u_ll_dir_inner[li].xyz, -l);
+            if (cs < outer_c) continue;
+            float inner_c = u_ll_dir_inner[li].w;
+            if (cs < inner_c) {
+                float s = (cs - outer_c) / max(inner_c - outer_c, 1e-6);
+                att *= s * s * (3.0 - 2.0 * s);
+            }
+        }
+        float w = max((dot(n, l) + wrap) / (1.0 + wrap), 0.0);
+        if (w > 0.0) e += u_ll_color_int[li].xyz * (lint * att * w) * local_shadow_vis(li, p, n);
+    }
+    vec3 to_eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - p);
+    float g = v_axis_r.w;
+    float hg = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * dot(-u_lights_dir[0], to_eye), 1.5);
+    return e + u_lights_color[0] * (v_lit.w * u_lights_intensity[0] * key_vis * hg);
+}
+"#;
+
+pub(crate) fn vfx_fs(program: VfxProgram) -> String {
+    let (libs, fns) = match program {
+        VfxProgram::Base => (String::new(), "#define vfx_tex(uv) texture(u_tex, uv)\n"),
+        VfxProgram::Full => (
+            format!("{GLSL_LIGHTING}\n{}", crate::noise::GLSL),
+            VFX_FULL_FNS,
+        ),
+    };
     format!(
         r#"#version 330 core
 in vec2 v_uv;
 in float v_cam_z;
+flat in uvec4 v_ints;
+flat in vec4 v_shape;
+flat in vec4 v_color0;
+flat in vec4 v_color1;
+flat in vec4 v_ramp;
+flat in vec4 v_edge;
 
 layout(location = 0) out vec4 out_rt0;
 
 {GLSL_COMMON_NOISE}
-
+{libs}
 uniform sampler2D u_scene_rt1;
 uniform sampler2D u_scene_rt2;
 uniform int u_cover_pass;
-
-uniform int u_kind; // 0=Ribbon,1=Ring,2=Disc,3=Smoke,4=InkPuff,5=Streak,6=Beam,7=Decal
-uniform float u_streak_r;
-uniform float u_erosion;
-uniform float u_ink_edge;
-uniform vec3 u_color0;
-uniform vec3 u_color1;
-uniform vec2 u_alpha;
-uniform vec2 u_longitudinal;
-uniform int u_add;
-uniform float u_noise;
-uniform vec4 u_edge_color; // rgb + has(w > 0.5)
-uniform float u_age;
-uniform uint u_seed;
-uniform float u_soft_depth;
 uniform int u_has_tex;
 uniform sampler2D u_tex;
 
+// per-quad values under the names they had as uniforms; kind 0=Ribbon,1=Ring,2=Disc,3=Smoke,4=InkPuff,5=Streak,6=Beam,7=Decal
+#define u_kind int(v_ints.x)
+#define u_add int(v_ints.y)
+#define u_seed v_ints.z
+#define u_streak_r v_shape.x
+#define u_erosion v_shape.y
+#define u_ink_edge v_shape.z
+#define u_noise v_shape.w
+#define u_color0 v_color0.rgb
+#define u_age v_color0.w
+#define u_color1 v_color1.rgb
+#define u_soft_depth v_color1.w
+#define u_alpha v_ramp.xy
+#define u_longitudinal v_ramp.zw
+#define u_edge_color v_edge
+{fns}
 void main() {{
     if (v_cam_z < 0.001) discard;
     float iz = 1.0 / v_cam_z;
@@ -1776,6 +1946,9 @@ void main() {{
     float local_u = v_uv.x;
     float v = v_uv.y;
     float opacity = mix(u_alpha.x, u_alpha.y, local_u);
+#ifdef VFX_FULL
+    opacity *= 1.0 - v_fx.w * (1.0 - v);
+#endif
     float u = mix(u_longitudinal.x, u_longitudinal.y, local_u);
     float x = 2.0 * u - 1.0;
     float y = 2.0 * v - 1.0;
@@ -1783,10 +1956,23 @@ void main() {{
     vec3 core = mix(u_color0, u_color1, v);
     float mask = 1.0;
     if (u_has_tex != 0) {{
-        vec4 s = texture(u_tex, vec2(u, 1.0 - v));
+        vec4 s = vfx_tex(vec2(u, 1.0 - v));
         core *= pow(s.rgb, vec3(2.2));
         mask = s.a;
     }}
+#ifdef VFX_FULL
+    vec2 crack = vec2(0.0);
+    if ((v_ints.w & VFX_CRACKS) != 0u) {{
+        crack = vfx_cracks(x, y);
+        core = mix(u_color0, u_color1, crack.y);
+    }}
+    if ((v_ints.w & VFX_LIT) != 0u) {{
+        vec3 nt = vfx_lit_normal(x, y);
+        vec3 n = v_axis_r.xyz * nt.x + v_axis_u.xyz * nt.y + cross(v_axis_r.xyz, v_axis_u.xyz) * nt.z;
+        core *= vfx_light(v_world_pos, n);
+    }}
+    core += v_emission.rgb * (v_fx.x > 0.0 ? exp(-(y / v_fx.x) * (y / v_fx.x)) : 1.0);
+#endif
     float seed = float(u_seed % 65521u) + (u_kind == 4 ? 0.71 : 0.37);
 
     vec3 out_col = vec3(0.0);
@@ -1824,10 +2010,17 @@ void main() {{
         else if (u_kind == 1) field = 1.0 - abs(radius - 0.87) / 0.13;
         else if (u_kind == 5) field = 1.0 - length(vec2(x, max((abs(y) - 1.0 + u_streak_r) / max(u_streak_r, 1e-9), 0.0)));
         else if (u_kind == 7) field = u_has_tex != 0 ? 1.0 - max(abs(x), abs(y)) : 1.0 - radius;
+#ifdef VFX_FULL
+        if (u_kind == 6 && v_fx.x > 0.0) field = exp(-4.0 * y * y);
+#endif
 
         float cov = (u_kind == 0 || (u_kind == 7 && u_has_tex != 0)) ? 1.0 : (u_kind == 7 ? clamp(field * 16.0, 0.0, 1.0) : max(field, 0.0));
         if (u_noise > 0.0) {{
+#ifdef VFX_FULL
+            float n = ff_fbm(vec3((u + v_fx.y) * 7.0, v * 7.0, seed));
+#else
             float n = ff_fbm(vec3(u * 7.0, v * 7.0, seed));
+#endif
             if (u_kind == 0) {{
                 float fib = ff_fbm(vec3(u * 1.8, v * 25.0 + 0.8 * n, seed));
                 field = min(field + u_noise * (n - 0.6) * 0.38, 1.0 - u_noise * (1.75 - 1.8 * fib + (1.0 - u) * 0.45));
@@ -1842,14 +2035,20 @@ void main() {{
             }}
             cov = (u_kind == 0 || u_kind == 7) ? clamp(field * 18.0, 0.0, 1.0) : clamp(field, 0.0, 1.0);
         }}
+#ifdef VFX_FULL
+        if ((v_ints.w & VFX_CRACKS) != 0u) {{
+            field = crack.x;
+            cov = crack.x;
+        }}
+#endif
         float rim = 0.0;
         if (u_edge_color.w > 0.5) {{
             float boundary = min(field, mask);
             if (u_has_tex != 0 && mask > 0.0) {{
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u - 0.025, 1.0 - v)).a);
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u + 0.025, 1.0 - v)).a);
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u, 1.0 - v - 0.025)).a);
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u, 1.0 - v + 0.025)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u - 0.025, 1.0 - v)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u + 0.025, 1.0 - v)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u, 1.0 - v - 0.025)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u, 1.0 - v + 0.025)).a);
             }}
             float width = u_kind == 6 ? 0.48 : 0.15;
             rim = clamp(boundary * 24.0, 0.0, 1.0) * clamp((width - boundary) * 20.0 + 1.0, 0.0, 1.0) * opacity;
@@ -1867,6 +2066,9 @@ void main() {{
             out_keep = k0;
         }}
     }}
+#ifdef VFX_FULL
+    if ((v_ints.w & VFX_PREMUL) != 0u) out_keep = 1.0 - (1.0 - out_keep) * v_fx.z;
+#endif
 
     float fade = 1.0;
     if (u_soft_depth > 0.0 && opaque > 0.0) {{
@@ -1880,7 +2082,11 @@ void main() {{
             if (out_alpha <= 1e-6) discard;
         }} else {{
             out_col *= fade;
+#ifdef VFX_FULL
+            if (((u_add != 0 || (v_ints.w & VFX_PREMUL) != 0u) ? fade : 1.0 - out_keep) <= 1e-6) discard;
+#else
             if ((u_add != 0 ? fade : 1.0 - out_keep) <= 1e-6) discard;
+#endif
         }}
     }}
 
@@ -1890,6 +2096,9 @@ void main() {{
         float a_eff = (u_kind == 3 || u_kind == 4) ? out_alpha : fade;
         vec3 c_eff = (u_kind == 3 || u_kind == 4) ? out_col : (out_col / max(a_eff, 1e-4));
         float lum_cov = u_add != 0 ? clamp(dot(c_eff, vec3(0.2126, 0.7152, 0.0722)) * a_eff, 0.0, 1.0) : clamp(1.0 - out_keep, 0.0, 1.0);
+#ifdef VFX_FULL
+        if ((v_ints.w & VFX_PREMUL) != 0u) lum_cov = max(lum_cov, clamp(dot(c_eff, vec3(0.2126, 0.7152, 0.0722)) * a_eff, 0.0, 1.0));
+#endif
         out_rt0 = vec4(0.0, 0.0, 0.0, lum_cov);
         return;
     }}
@@ -4135,6 +4344,7 @@ mod tests {
             source_path: "x.glsl".into(),
             source: source.into(),
             blend: CustomBlend::Alpha,
+            blend_given: true,
             depth_write: false,
             double_sided: None,
             depth_test: true,

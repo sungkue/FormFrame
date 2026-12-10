@@ -56,6 +56,34 @@ fn relative_air(c: &J, drag: &str) -> R<bool> {
     }
     Ok(relative)
 }
+/// `spring_chains` item keys: PascalCase and the snake_case spelling.
+const SPRING_KEYS: [(&str, &str); 12] = [
+    ("Bones", "bones"),
+    ("Hz", "hz"),
+    ("Zeta", "zeta"),
+    ("Inertia", "inertia"),
+    ("Drag", "drag"),
+    ("WindDrag", "wind_drag"),
+    ("WindMode", "wind_mode"),
+    ("MaxBendDeg", "max_bend_deg"),
+    ("LeafLen", "leaf_len"),
+    ("SwayAmp", "sway_amp"),
+    ("SwayRate", "sway_rate"),
+    ("Seed", "seed"),
+];
+/// One `spring_chains` item with its snake_case keys read under their PascalCase names.
+fn spring_chain(c: &J, path: &str) -> R<J> {
+    let mut out = c.clone();
+    for (pascal, snake) in SPRING_KEYS {
+        if c[snake] != J::Null {
+            if c[pascal] != J::Null {
+                return fail(&format!("{path}: give {pascal} or {snake}, not both"));
+            }
+            out[pascal] = c[snake].clone();
+        }
+    }
+    Ok(out)
+}
 #[derive(Clone, Copy, Default)]
 pub struct Spring {
     pub u: V,
@@ -382,17 +410,10 @@ impl Physics {
         let rest = m.world(&m.rest);
         let mut chains = vec![];
         let mut used = std::collections::BTreeSet::new();
-        for c in j["spring_chains"].list()? {
-            if c["Bones"] != J::Null && c["bones"] != J::Null {
-                return fail("specify Bones or bones once");
-            }
-            let bones = if c["Bones"] != J::Null {
-                &c["Bones"]
-            } else {
-                &c["bones"]
-            };
+        for (i, c) in j["spring_chains"].list()?.iter().enumerate() {
+            let c = &spring_chain(c, &format!("spring_chains[{i}]"))?;
             let mut links: Vec<Link> = vec![];
-            for b in bones.items()? {
+            for b in c["Bones"].items()? {
                 let id = m.id(b.s()?)?;
                 if !used.insert(id) || links.last().is_some_and(|l| m.parent[id] != Some(l.id)) {
                     return fail("spring chains need unique bones in parent-child order");

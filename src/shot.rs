@@ -10,13 +10,16 @@ use crate::{
     shadow::{LocalShadow, Shadow},
 };
 mod camera;
+pub(crate) mod camera_moves;
 mod frame_probe;
 mod frames;
+mod meter;
 mod output_plan;
 mod renderer;
 mod report;
 mod scene;
 mod screen_fx;
+mod sensors;
 mod simulate;
 mod views;
 mod world;
@@ -28,6 +31,7 @@ use output_plan::OutputPlan;
 use renderer::Renderer;
 pub(crate) use report::estimate as estimate_cost;
 use scene::Scene;
+pub(crate) use sensors::sheet_path;
 use simulate::Vfx;
 use std::{
     path::{Path, PathBuf},
@@ -164,6 +168,11 @@ struct Frame {
     pub(super) albedo: Vec<[u8; 3]>,
     pub(super) mask_id: Vec<u16>,
     pub(super) hero_mask: Vec<u8>,
+    /// Node offset of the `hero_actor` draws: `hero_mask` holds the pixels they cover.
+    hero_offset: usize,
+    /// `frames_report` pixel slot per sample, row frames only (else empty): 0 nothing opaque, 1..=29 listed actor,
+    /// 30 opaque non-actor, 31 actor without a slot.
+    actor_slot: Vec<u8>,
     pub(super) vfx_cover: Vec<u8>,
     pub(super) diag_n: Vec<[f32; 3]>,
     pub(super) diag_curv: Vec<f32>,
@@ -235,6 +244,8 @@ impl Frame {
             albedo,
             mask_id,
             hero_mask,
+            hero_offset: 0,
+            actor_slot: Vec::new(),
             vfx_cover,
             diag_n,
             diag_curv,
@@ -934,7 +945,7 @@ impl Frame {
                             self.mask_id[i] = (((node_offset + mesh.node) % 65534) + 1) as u16;
                         }
                         if !blend && !self.hero_mask.is_empty() {
-                            self.hero_mask[i] = u8::from(node_offset == 0);
+                            self.hero_mask[i] = u8::from(node_offset == self.hero_offset);
                         }
                         if !blend && !self.diag_n.is_empty() {
                             let n_f = if normal.2 < 0.0 { -normal } else { normal };
@@ -1841,6 +1852,11 @@ impl Frame {
             } else {
                 vec![]
             };
+            let mut actor_slot = if !self.actor_slot.is_empty() {
+                vec![0; w * h]
+            } else {
+                vec![]
+            };
             let mut vfx_cover = if !self.vfx_cover.is_empty() {
                 vec![0; w * h]
             } else {
@@ -1895,6 +1911,13 @@ impl Frame {
                     }
                 });
             }
+            if !actor_slot.is_empty() {
+                crate::parallel::rows(&mut actor_slot, w, |y, row| {
+                    for (x, s) in row.iter_mut().enumerate() {
+                        *s = self.actor_slot[closest(samples(y * w + x))];
+                    }
+                });
+            }
             if !vfx_cover.is_empty() {
                 crate::parallel::rows(&mut vfx_cover, w, |y, row| {
                     for (x, c) in row.iter_mut().enumerate() {
@@ -1940,6 +1963,7 @@ impl Frame {
             self.albedo = albedo;
             self.mask_id = mask_id;
             self.hero_mask = hero_mask;
+            self.actor_slot = actor_slot;
             self.vfx_cover = vfx_cover;
             if !self.hdr.is_empty() {
                 for i in 0..w * h {
@@ -2002,6 +2026,9 @@ impl Frame {
                 &self.emission,
                 crate::film::FilmView {
                     focus: view.focus,
+                    aperture: view.aperture,
+                    fog_key: view.lights.and_then(|l| l.fog),
+                    bloom_key: view.lights.and_then(|l| l.bloom),
                     center_depth: view.center_depth(),
                     focal: view.focal / ss as f64,
                     ortho: view.ortho,
@@ -2206,6 +2233,7 @@ impl Frame {
         let use_albedo = !self.albedo.is_empty();
         let use_mask_id = !self.mask_id.is_empty();
         let use_hero_mask = !self.hero_mask.is_empty();
+        let use_actor_slot = !self.actor_slot.is_empty();
         let use_diag_n = !self.diag_n.is_empty();
         let use_diag_curv = !self.diag_curv.is_empty();
 
@@ -2237,6 +2265,11 @@ impl Frame {
         };
         let mut hero_bands: Vec<&mut [u8]> = if use_hero_mask {
             self.hero_mask.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+        let mut slot_bands: Vec<&mut [u8]> = if use_actor_slot {
+            self.actor_slot.chunks_mut(strip_elems).collect()
         } else {
             Vec::new()
         };
@@ -2275,6 +2308,7 @@ impl Frame {
             albedo: Option<&'a mut [[u8; 3]]>,
             mask_id: Option<&'a mut [u16]>,
             hero_mask: Option<&'a mut [u8]>,
+            actor_slot: Option<&'a mut [u8]>,
             diag_n: Option<&'a mut [[f32; 3]]>,
             diag_curv: Option<&'a mut [f32]>,
             imgs: Vec<(ImgPass, &'a mut [u8])>,
@@ -2300,6 +2334,11 @@ impl Frame {
             } else {
                 None
             };
+            let slot_slice = if use_actor_slot {
+                slot_bands.pop()
+            } else {
+                None
+            };
             let diag_n_slice = if use_diag_n { diag_n_bands.pop() } else { None };
             let diag_curv_slice = if use_diag_curv {
                 diag_curv_bands.pop()
@@ -2318,6 +2357,7 @@ impl Frame {
                     albedo: alb_slice,
                     mask_id: mask_slice,
                     hero_mask: hero_slice,
+                    actor_slot: slot_slice,
                     diag_n: diag_n_slice,
                     diag_curv: diag_curv_slice,
                     imgs,
@@ -2333,6 +2373,7 @@ impl Frame {
         let local_shadows_ref = &self.local_shadows;
         let clipped_ref = &clipped;
         let key = view.key();
+        let hero_offset = self.hero_offset;
         let has_emitter = AtomicBool::new(self.has_emitter);
 
         let run_strip = |mut sw: StripWork<'_>| {
@@ -2617,7 +2658,10 @@ impl Frame {
                     m_buf[li] = (((g.offset + g.mesh.node) % 65534) + 1) as u16;
                 }
                 if let Some(h_buf) = sw.hero_mask.as_deref_mut() {
-                    h_buf[li] = u8::from(g.offset == 0);
+                    h_buf[li] = u8::from(g.offset == hero_offset);
+                }
+                if let Some(s_buf) = sw.actor_slot.as_deref_mut() {
+                    s_buf[li] = g.slot;
                 }
                 if let Some(dn_buf) = sw.diag_n.as_deref_mut() {
                     let n_f = if normal.2 < 0.0 { -normal } else { normal };
@@ -2775,6 +2819,8 @@ struct Geometry<'a> {
     diag_razor: Option<std::borrow::Cow<'a, [u8]>>,
     mid: usize,
     offset: usize,
+    /// Pixel slot of this draw on `frames_report` row frames (`Sensors::slot_of_offset(offset)`), else 0.
+    slot: u8,
     winding: f64,
     is_env: bool,
 }
@@ -3006,6 +3052,7 @@ pub(crate) fn panel_pass(
         range: [focus - radius, focus + radius],
         actor_range: [focus - radius, focus + radius],
         focus,
+        aperture: 0.0,
         ortho: true,
         near: NEAR,
     };
@@ -3039,6 +3086,7 @@ pub(crate) fn panel_pass(
                 .map(|(_, r)| std::borrow::Cow::Borrowed(r[mid].as_slice())),
             mid,
             offset: 0,
+            slot: 0,
             winding: mesh.winding(world),
             is_env: false,
         })
@@ -3131,6 +3179,7 @@ pub(crate) fn render_diagnostic_buffers(
             diag_razor: Some(std::borrow::Cow::Borrowed(razor[mid].as_slice())),
             mid,
             offset: 0,
+            slot: 0,
             winding: mesh.winding(world),
             is_env: false,
         })
@@ -3339,21 +3388,27 @@ fn prepare_ext_anchors(
 
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let declared = crate::film::Declared::of(j);
+    // what the request wrote decides which `auto` parts are open, not what synthesis or a preset adds
+    let auto = crate::film::auto::AutoSwitch::parse(j)?;
+    let preset_filled = crate::film::auto::preset_filled(j)?;
     // extension scene synthesis runs before anything reads terrain/instances/actors
     let synthesized = crate::ext::synthesize_scene(j)?;
     let j = synthesized.as_ref().unwrap_or(j);
     let preset = j["look_preset"].clone();
-    let j = crate::film::apply_look_preset(j)?;
+    let mut j = crate::film::apply_look_preset(j)?;
+    if let Some(stage) = auto.stage {
+        crate::film::fill(j.to_mut(), &stage.fields());
+    }
     let j = j.as_ref();
     let inherited = crate::shot_world::inherit_job(j)?;
     let (j, state_in) = match &inherited {
         Some((job, state)) => (job, Some(state)),
         None => (j, None),
     };
-    let mut scene = Scene::load(j, state_in, &load)?;
+    let mut scene = Scene::load(j, state_in, &load, auto)?;
     let world = World::animate(j, &mut scene, state_in)?;
     let plan = OutputPlan::check(j, &mut scene, &world)?;
-    // a dry run (`trajectory_out` preview) evaluates motion and camera: no GPU, encoder or frames
+    // a dry run (`trajectory_out` or `frames_report` preview) evaluates motion and camera: no GPU, encoder or frames
     let device = if j["dry_run"] == J::Bool(true) {
         None
     } else {
@@ -3381,13 +3436,23 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .map(|p| world.write_trajectory(p, &scene, &cameras.views))
         .transpose()?;
     let Some((renderer, codec)) = device else {
-        let file = trajectory.ok_or("a shot dry run evaluates only with trajectory_out")?;
-        let path = st(&file.path.to_string_lossy());
-        file.publish()?;
-        let mut preview = obj([
-            ("trajectory_out", path),
-            ("frames", num(cameras.views.len())),
-        ]);
+        let wants_report = matches!(j["frames_report"], J::Bool(true) | J::Obj(_));
+        if trajectory.is_none() && !wants_report {
+            return fail("a shot dry run evaluates only with trajectory_out or frames_report");
+        }
+        let frames_report = if wants_report {
+            sensors::Sensors::plan(j, &scene, &world, &vfx, &cameras, &plan)?
+        } else {
+            None
+        };
+        let mut preview = obj([("frames", num(cameras.views.len()))]);
+        if let Some(s) = frames_report {
+            preview["frames_report"] = s.dry();
+        }
+        if let Some(file) = trajectory {
+            preview["trajectory_out"] = st(&file.path.to_string_lossy());
+            file.publish()?;
+        }
         report::solve_reports(&scene, &world, &mut preview)?;
         if let Some(auto) = report::auto(&scene, &cameras) {
             preview["auto"] = auto;
@@ -3429,6 +3494,21 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &track_files.result,
         &world_files.result,
     )?;
+    // clip-event rows; the server replaces them with its table when the request named marks
+    let pairs: Vec<(&Model, &crate::shot_beats::Timeline)> = scene
+        .actors
+        .iter()
+        .map(|a| (&*a.model, &a.timeline))
+        .collect();
+    let window = [world.start, world.end];
+    let marks = crate::bind::event_rows(&scene.labels, &pairs, &world.clock, scene.fps, window);
+    if let Some(m) = marks {
+        result["marks"] = m;
+    }
+    if let Ok(name) = preset.s() {
+        let filled = preset_filled.into_iter().map(st).collect();
+        result["look_preset"] = obj([("name", st(name)), ("filled", J::Arr(filled))]);
+    }
     if preset != J::Null {
         result["preset_applied"] = preset;
     }
@@ -3841,6 +3921,11 @@ fn build_gpu_shot_setup(
             custom_shaders,
             ext_passes: ext_passes.to_vec(),
             volumetric_scale: 1.0,
+            slot_ids: Vec::new(),
+            actor_id_max: 0.0,
+            hero_node_offset: 0,
+            screen_shaders: Vec::new(),
+            screen_pictures: Vec::new(),
         },
         ShotStaticMap {
             actors: actor_ids,
@@ -3938,6 +4023,17 @@ fn actor_samples_at(
         }
     }
     points
+}
+
+/// Node offset of each actor's draws (prefix sums of the actors' node counts, in draw order), then the total:
+/// `actors.len() + 1` entries.
+fn node_starts(actors: &[Actor]) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(actors.iter().scan(0, |n, a| {
+            *n += a.model.names.len();
+            Some(*n)
+        }))
+        .collect()
 }
 
 fn compute_actor_motion_spans(
@@ -4465,6 +4561,7 @@ fn prepare_gpu_frame(
                 erosion,
                 ink_edge,
                 tex_idx,
+                ..Default::default()
             });
         },
     );
@@ -4560,6 +4657,10 @@ fn prepare_gpu_frame(
                     })
                 })
                 .collect(),
+            measure: false,
+            fog_key: None,
+            bloom_key: None,
+            screen: Vec::new(),
         },
         pose2d_img,
         dropped,
@@ -4732,6 +4833,7 @@ mod tests {
             diag_razor: None,
             mid: 0,
             offset: 0,
+            slot: 0,
             winding: 1.,
             is_env: false,
         }];

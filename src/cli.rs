@@ -7,7 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
+/// The job and the path notes of `ops::resolve`.
+fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<(J, Vec<J>)> {
     let (dir, mut j) = if path == Path::new("-") {
         let mut b = vec![];
         std::io::stdin().take((4 << 20) + 1).read_to_end(&mut b)?;
@@ -48,8 +49,18 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
     if dry {
         j["dry_run"] = J::Bool(true)
     }
-    ops::resolve(&mut j, &dir)?;
-    Ok(j)
+    let notes = ops::resolve(&mut j, &dir)?;
+    Ok((j, notes))
+}
+/// `ops::resolve` runs in this process, outside the server's `adjusted` meter: its notes join the reply here,
+/// beside `result` only, as the server's rows do.
+fn with_notes(mut response: J, notes: Vec<J>) -> R<J> {
+    if response["error"] == J::Null {
+        for n in notes {
+            response["adjusted"].push(n)?;
+        }
+    }
+    Ok(response)
 }
 /// The positional argument is the job's JSON file. A model, image or other input there (anything not
 /// starting with `{`) gets the job to write instead of a JSON parser error; JSON mistakes in a real
@@ -234,7 +245,7 @@ fn entry() -> R<()> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "--schema") {
         if args.first().map(String::as_str) == Some("tool") {
             println!(
-                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] --json\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude"
+                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] --json\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude [screen]"
             );
             return Ok(());
         }
@@ -272,7 +283,7 @@ Examples:
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -480,14 +491,14 @@ Examples:
             if dry {
                 job["dry_run"] = J::Bool(true);
             }
-            ops::resolve(&mut job, &std::env::current_dir()?)?;
+            let notes = ops::resolve(&mut job, &std::env::current_dir()?)?;
             with_renderer(&mut job, renderer_flag.as_deref());
             let response = autotune::run(&job, None, &gate, &mut send)?;
-            server::print_response(&job, response)
+            server::print_response(&job, with_notes(response, notes)?)
         }
         Some(_) if args.len() == 2 || (standalone && args.len() == 1) => {
             let operation = (args.len() == 2 && args[0] != "submit").then(|| args[0].as_str());
-            let mut job = read_job(Path::new(args.last().unwrap()), operation, dry)?;
+            let (mut job, notes) = read_job(Path::new(args.last().unwrap()), operation, dry)?;
             with_renderer(&mut job, renderer_flag.as_deref());
             let job_path = Path::new(args.last().unwrap());
             let response = autotune::run(
@@ -496,7 +507,7 @@ Examples:
                 &gate,
                 &mut send,
             )?;
-            server::print_response(&job, response)
+            server::print_response(&job, with_notes(response, notes)?)
         }
         _ => fail(
             "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | tool index|domain|describe|template | schema",
@@ -620,6 +631,14 @@ fn run_tool(args: &[String]) -> R<()> {
             );
             Ok(())
         }
+        Some("shader-prelude") if args.len() == 2 && args[1] == "screen" => {
+            print!(
+                "{}// screen_shaders[].uniforms: one `uniform <float|vec2|vec3|vec4> <key>;` line per key your file does not declare\n\n// your .glsl file (line 1 = first line of the file)\n{}",
+                crate::screen_shader::PRELUDE,
+                crate::screen_shader::MAIN
+            );
+            Ok(())
+        }
         Some("shader-prelude") if args.len() == 1 => {
             print!(
                 "{}// custom_shader.uniforms: one `uniform <float|vec2|vec3|vec4> <key>;` line per key your file does not declare\n\n// your .glsl file (line 1 = first line of the file)\n{}",
@@ -629,7 +648,7 @@ fn run_tool(args: &[String]) -> R<()> {
             Ok(())
         }
         _ => fail(
-            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | template [list|<op|workflow>] [--minimal] | preset [<family>] [<name>] | shader-prelude]",
+            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | template [list|<op|workflow>] [--minimal] | preset [<family>] [<name>] | shader-prelude [screen]]",
         ),
     }
 }

@@ -1,13 +1,15 @@
+use crate::body::{Body, Plan};
 use crate::buffers::read_file;
-use crate::model::{Model, at, bounds, facing, side, u32le};
+use crate::model::{AxisHint, Model, at, bounds, facing, u32le};
 use crate::{R, fail, json::*, math::*};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
 impl Model {
-    pub fn compact(&self) -> R<J> {
+    pub fn compact(&self, rig_roles: &J) -> R<J> {
         let world = self.world(&self.rest);
         let points = self
             .meshes
@@ -27,83 +29,8 @@ impl Model {
                 joints.insert(j.u()?);
             }
         }
-        let mut bones = obj([]);
-        let mut limb_axes = obj([]);
-        let match_role = |name: &str, aliases: &[&str]| {
-            let n = name.to_lowercase();
-            aliases
-                .iter()
-                .any(|a| n.ends_with(a) || n.split(['.', '_', ':', '-']).any(|s| s == *a))
-        };
-        for &i in &joints {
-            let name = self.names.get(i).ok_or("invalid skin joint")?;
-            for (role, aliases) in [
-                ("pelvis", &["hips", "pelvis"][..]),
-                ("chest", &["chest", "spine2"]),
-                ("head", &["head", "skull"]),
-                ("hand", &["hand", "wrist"]),
-                ("foot", &["foot", "ankle"]),
-            ] {
-                if match_role(name, aliases) {
-                    let role = if matches!(role, "hand" | "foot") {
-                        match side(name) {
-                            Some(true) => format!("{role}.L"),
-                            Some(false) => format!("{role}.R"),
-                            None => continue,
-                        }
-                    } else {
-                        role.into()
-                    };
-                    if bones[&role] == J::Null {
-                        let mut entry = obj([("name", st(name)), ("id", st(&format!("#{i}")))]);
-                        if let Some(h) = hints.get(&i) {
-                            entry["twist"] = st(h.twist);
-                            entry["flexion"] = st(h.flexion);
-                        }
-                        bones[&role] = entry;
-                    }
-                }
-            }
-            for (role, aliases, sided) in [
-                ("pelvis", &["hips", "pelvis"][..], false),
-                ("chest", &["chest", "spine2"][..], false),
-                ("head", &["head", "skull"][..], false),
-                (
-                    "upper_arm",
-                    &["upperarm", "upper_arm", "shoulder"][..],
-                    true,
-                ),
-                ("forearm", &["forearm", "lower_arm", "elbow"][..], true),
-                ("hand", &["hand", "wrist"][..], true),
-                ("thigh", &["thigh", "upleg", "upper_leg"][..], true),
-                ("shin", &["shin", "calf", "lower_leg", "knee"][..], true),
-                ("foot", &["foot", "ankle"][..], true),
-                ("front_paw", &["front_paw", "forepaw"][..], true),
-                ("back_paw", &["back_paw", "hindpaw"][..], true),
-            ] {
-                if match_role(name, aliases) {
-                    let key = if sided {
-                        match side(name) {
-                            Some(true) => format!("{role}.L"),
-                            Some(false) => format!("{role}.R"),
-                            None => continue,
-                        }
-                    } else {
-                        role.into()
-                    };
-                    if limb_axes[&key] == J::Null
-                        && let Some(h) = hints.get(&i)
-                    {
-                        limb_axes[&key] = obj([
-                            ("bone", st(name)),
-                            ("id", st(&format!("#{i}"))),
-                            ("twist", st(h.twist)),
-                            ("flexion", st(h.flexion)),
-                        ]);
-                    }
-                }
-            }
-        }
+        let body = Body::resolve(self, rig_roles, "rig_roles")?;
+        let (bones, limb_axes) = role_axes(self, &body, &hints);
         let mut clips = vec![];
         for (i, c) in self.doc["animations"].list()?.iter().enumerate() {
             let id = format!("#{i}");
@@ -139,7 +66,6 @@ impl Model {
                 ("material", material),
             ])
         }));
-        let rig_map = crate::rig::HumanoidRigMap::resolve_humanoid(self);
         let mut out = obj([
             ("bounds_min", nums(lo.a())),
             ("bounds_max", nums(hi.a())),
@@ -149,7 +75,8 @@ impl Model {
             ("skin_joint_count", num(joints.len())),
             ("key_bones", bones),
             ("limb_axes", limb_axes),
-            ("auto_rig", rig_map.to_json(self)),
+            ("auto_rig", body.auto_rig_json(self)),
+            ("body", body.summary(self)),
             ("mesh_nodes", meshes),
             ("clips", arr(clips)),
         ]);
@@ -158,10 +85,10 @@ impl Model {
         }
         Ok(out)
     }
-    pub fn inspect(&self) -> R<J> {
-        self.inspect_inner(true)
+    pub fn inspect(&self, rig_roles: &J) -> R<J> {
+        self.inspect_inner(true, rig_roles)
     }
-    pub fn inspect_lightweight(&self, compact: bool) -> R<J> {
+    pub fn inspect_lightweight(&self, compact: bool, rig_roles: &J) -> R<J> {
         if compact {
             let world = self.world(&self.rest);
             let points = self
@@ -175,7 +102,7 @@ impl Model {
                 bounds(&points)?
             };
             let front = facing(self, &world, &J::Null)?;
-            let rig_map = crate::rig::HumanoidRigMap::resolve_humanoid(self);
+            let body = Body::resolve(self, rig_roles, "rig_roles")?;
             let mut joints = std::collections::BTreeSet::new();
             for s in self.doc["skins"].list()? {
                 for j in s["joints"].items()? {
@@ -199,16 +126,17 @@ impl Model {
                 ("estimated_front", nums(front.a())),
                 ("node_count", num(self.rest.len())),
                 ("skin_joint_count", num(joints.len())),
-                ("auto_rig", rig_map.to_json(self)),
+                ("auto_rig", body.auto_rig_json(self)),
+                ("body", body.summary(self)),
                 ("mesh_nodes", meshes),
                 ("clips", clips),
                 ("fast_path", J::Bool(true)),
             ]))
         } else {
-            self.inspect_inner(false)
+            self.inspect_inner(false, rig_roles)
         }
     }
-    fn inspect_inner(&self, with_health: bool) -> R<J> {
+    fn inspect_inner(&self, with_health: bool, rig_roles: &J) -> R<J> {
         let ws = self.world(&self.rest);
         let front = facing(self, &ws, &J::Null)?;
         let hints = self.axis_hints(&ws, front);
@@ -257,12 +185,13 @@ impl Model {
             row
         }));
         let clips = Self::summarize_clips(&self.doc, (!self.bin.is_empty()).then_some(self))?;
-        let rig_map = crate::rig::HumanoidRigMap::resolve_humanoid(self);
+        let body = Body::resolve(self, rig_roles, "rig_roles")?;
         let mut out = obj([
             ("nodes", nodes),
             ("clips", clips),
             ("primitives", num(self.meshes.len())),
-            ("auto_rig", rig_map.to_json(self)),
+            ("auto_rig", body.auto_rig_json(self)),
+            ("body", body.summary(self)),
             ("materials", Self::summarize_materials(&self.doc)),
         ]);
         if with_health {
@@ -400,7 +329,7 @@ impl Model {
         Ok(total_verts > 4096 || total_tris > 8192)
     }
 
-    pub fn inspect_fast(p: &Path, compact: bool) -> R<J> {
+    pub fn inspect_fast(p: &Path, compact: bool, rig_roles: &J) -> R<J> {
         let (doc, mut bin_info, _) = Self::peek_doc(p)?;
         if doc["asset"]["version"].s()? != "2.0" {
             return fail("expected glTF 2.0");
@@ -462,7 +391,7 @@ impl Model {
         let ws = m.world(&m.rest);
         let front = facing(&m, &ws, &J::Null)?;
         let hints = m.axis_hints(&ws, front);
-        let rig_map = crate::rig::HumanoidRigMap::resolve_humanoid(&m);
+        let body = Body::resolve(&m, rig_roles, "rig_roles")?;
 
         let mut joints = std::collections::BTreeSet::new();
         for s in m.doc["skins"].list()? {
@@ -673,81 +602,7 @@ impl Model {
         let materials_summary = Self::summarize_materials(&m.doc);
 
         if compact {
-            let mut key_bones = obj([]);
-            let mut limb_axes = obj([]);
-            let match_role = |name: &str, aliases: &[&str]| {
-                let n = name.to_lowercase();
-                aliases
-                    .iter()
-                    .any(|a| n.ends_with(a) || n.split(['.', '_', ':', '-']).any(|s| s == *a))
-            };
-            for &i in &joints {
-                let name = m.names.get(i).ok_or("invalid skin joint")?;
-                for (role, aliases) in [
-                    ("pelvis", &["hips", "pelvis"][..]),
-                    ("chest", &["chest", "spine2"]),
-                    ("head", &["head", "skull"]),
-                    ("hand", &["hand", "wrist"]),
-                    ("foot", &["foot", "ankle"]),
-                ] {
-                    if match_role(name, aliases) {
-                        let role = if matches!(role, "hand" | "foot") {
-                            match side(name) {
-                                Some(true) => format!("{role}.L"),
-                                Some(false) => format!("{role}.R"),
-                                None => continue,
-                            }
-                        } else {
-                            role.into()
-                        };
-                        if key_bones[&role] == J::Null {
-                            let mut entry = obj([("name", st(name)), ("id", st(&format!("#{i}")))]);
-                            if let Some(h) = hints.get(&i) {
-                                entry["twist"] = st(h.twist);
-                                entry["flexion"] = st(h.flexion);
-                            }
-                            key_bones[&role] = entry;
-                        }
-                    }
-                }
-                for (role, aliases, sided) in [
-                    ("pelvis", &["hips", "pelvis"][..], false),
-                    ("chest", &["chest", "spine2"][..], false),
-                    ("head", &["head", "skull"][..], false),
-                    (
-                        "upper_arm",
-                        &["upperarm", "upper_arm", "shoulder"][..],
-                        true,
-                    ),
-                    ("forearm", &["forearm", "lower_arm", "elbow"][..], true),
-                    ("hand", &["hand", "wrist"][..], true),
-                    ("thigh", &["thigh", "upleg", "upper_leg"][..], true),
-                    ("shin", &["shin", "calf", "lower_leg", "knee"][..], true),
-                    ("foot", &["foot", "ankle"][..], true),
-                ] {
-                    if match_role(name, aliases) {
-                        let key = if sided {
-                            match side(name) {
-                                Some(true) => format!("{role}.L"),
-                                Some(false) => format!("{role}.R"),
-                                None => continue,
-                            }
-                        } else {
-                            role.into()
-                        };
-                        if limb_axes[&key] == J::Null
-                            && let Some(h) = hints.get(&i)
-                        {
-                            limb_axes[&key] = obj([
-                                ("bone", st(name)),
-                                ("id", st(&format!("#{i}"))),
-                                ("twist", st(h.twist)),
-                                ("flexion", st(h.flexion)),
-                            ]);
-                        }
-                    }
-                }
-            }
+            let (key_bones, limb_axes) = role_axes(&m, &body, &hints);
             return Ok(obj([
                 ("bounds_min", nums(lo)),
                 ("bounds_max", nums(hi)),
@@ -757,7 +612,8 @@ impl Model {
                 ("skin_joint_count", num(joints.len())),
                 ("key_bones", key_bones),
                 ("limb_axes", limb_axes),
-                ("auto_rig", rig_map.to_json(&m)),
+                ("auto_rig", body.auto_rig_json(&m)),
+                ("body", body.summary(&m)),
                 ("mesh_nodes", arr(mesh_node_rows)),
                 ("materials", materials_summary),
                 ("textures", arr(tex_meta)),
@@ -797,12 +653,69 @@ impl Model {
             ("clips", arr(clips)),
             ("primitives", num(prim_count)),
             ("mesh_nodes", arr(mesh_node_rows)),
-            ("auto_rig", rig_map.to_json(&m)),
+            ("auto_rig", body.auto_rig_json(&m)),
+            ("body", body.summary(&m)),
             ("materials", materials_summary),
             ("textures", arr(tex_meta)),
             ("fast_path", J::Bool(true)),
         ]))
     }
+}
+/// Roles shown in `limb_axes` (when their bone has axis hints); `true`: also in `key_bones`.
+const ROLE_ROWS: [(&str, bool); 15] = [
+    ("pelvis", true),
+    ("chest", true),
+    ("head", true),
+    ("upper_arm.L", false),
+    ("forearm.L", false),
+    ("hand.L", true),
+    ("thigh.L", false),
+    ("shin.L", false),
+    ("foot.L", true),
+    ("upper_arm.R", false),
+    ("forearm.R", false),
+    ("hand.R", true),
+    ("thigh.R", false),
+    ("shin.R", false),
+    ("foot.R", true),
+];
+/// `key_bones` and `limb_axes`: the body's roles, with the axis hints of their bones.
+fn role_axes(m: &Model, body: &Body, hints: &BTreeMap<usize, AxisHint>) -> (J, J) {
+    let mut key_bones = obj([]);
+    let mut limb_axes = obj([]);
+    let mut axes = |key: &str, i: usize| {
+        if let Some(h) = hints.get(&i) {
+            limb_axes[key] = obj([
+                ("bone", st(&m.names[i])),
+                ("id", st(&format!("#{i}"))),
+                ("twist", st(h.twist)),
+                ("flexion", st(h.flexion)),
+            ]);
+        }
+    };
+    for (role, key) in ROLE_ROWS {
+        let Some(i) = body.role(role) else { continue };
+        if key {
+            let mut entry = obj([("name", st(&m.names[i])), ("id", st(&format!("#{i}")))]);
+            if let Some(h) = hints.get(&i) {
+                entry["twist"] = st(h.twist);
+                entry["flexion"] = st(h.flexion);
+            }
+            key_bones[role] = entry;
+        }
+        axes(role, i);
+    }
+    // the paw keys older replies carried, now the quadruped's limb ends
+    if body.plan == Plan::Quadruped {
+        for (part, limbs) in [("front_paw", &body.arms), ("back_paw", &body.legs)] {
+            for (limb, side) in limbs.iter().zip(["L", "R"]) {
+                if let Some(l) = limb {
+                    axes(format!("{part}.{side}").as_str(), l.end);
+                }
+            }
+        }
+    }
+    (key_bones, limb_axes)
 }
 fn decode_b64_prefix(enc: &str) -> R<Vec<u8>> {
     let mut out = Vec::with_capacity(enc.len() * 3 / 4);

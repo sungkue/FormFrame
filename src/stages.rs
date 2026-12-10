@@ -422,20 +422,21 @@ pub fn clean(j: &J) -> R<J> {
         } else {
             &j["points"]
         };
+        let ground = (j["ground"] != J::Null)
+            .then(|| j["ground"].f())
+            .transpose()?;
         for (k, v) in points.obj()? {
             let line = tracks.get(v.s()?).ok_or("missing contact keypoint")?;
-            let floor = j["ground"].opt_f({
-                let mut ys: Vec<_> = line.iter().map(|p| p.a()[axis]).collect();
-                ys.sort_by(f64::total_cmp);
-                ys[(ys.len() - 1) / 20]
-            })?;
+            let heights: Vec<f64> = line.iter().map(|p| p.a()[axis]).collect();
+            let steps: Vec<f64> = (0..n)
+                .map(|i| (line[i] - line[i.saturating_sub(1)]).len())
+                .collect();
+            let (floor, on) = contact_rule(&heights, &steps, fps, ground, height, speed, units);
             let mut active = None;
             let mut intervals = vec![];
             let mut flags = vec![];
-            for i in 0..n {
-                let on = plant
-                    || (line[i].a()[axis] - floor) * units <= height
-                        && (line[i] - line[i.saturating_sub(1)]).len() * fps * units <= speed;
+            for (i, on) in on.into_iter().enumerate() {
+                let on = plant || on;
                 flags.push(J::Bool(on));
                 if on {
                     active.get_or_insert(i);
@@ -465,6 +466,44 @@ pub fn clean(j: &J) -> R<J> {
     }
     Ok(d)
 }
+/// Contact rule of contact-detect and sample, per point: in contact where the point lies within
+/// `height` of the floor and moves at most `speed` (heights and per-frame steps times `units` are
+/// metres); floor = `ground`, else the 5th percentile of `heights`. Returns (floor, flags).
+fn contact_rule(
+    heights: &[f64],
+    steps: &[f64],
+    fps: f64,
+    ground: Option<f64>,
+    height: f64,
+    speed: f64,
+    units: f64,
+) -> (f64, Vec<bool>) {
+    let floor = ground.unwrap_or_else(|| {
+        let mut ys = heights.to_vec();
+        ys.sort_by(f64::total_cmp);
+        ys[(ys.len() - 1) / 20]
+    });
+    let flags = heights
+        .iter()
+        .zip(steps)
+        .map(|(&h, &s)| (h - floor) * units <= height && s * fps * units <= speed)
+        .collect();
+    (floor, flags)
+}
+
+/// `contact_rule` on heights and steps in metres (`steps_m[i]`: metres moved over the frame
+/// interval ending at sample i).
+pub(crate) fn contact_spans(
+    heights: &[f64],
+    steps_m: &[f64],
+    fps: f64,
+    ground: Option<f64>,
+    height: f64,
+    speed: f64,
+) -> (f64, Vec<bool>) {
+    contact_rule(heights, steps_m, fps, ground, height, speed, 1.)
+}
+
 pub fn timing(j: &J) -> R<J> {
     let d = crate::input_doc(j, "timing")?;
     let fps = rate(&j["fps"], 30.)?;

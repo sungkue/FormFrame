@@ -698,8 +698,13 @@ pub fn inherit_job(j: &J) -> R<Option<(J, J)>> {
     Ok(Some((job, state)))
 }
 
-/// Root placement an actor inherits from a previous cut (`actors[].inherit_state`).
-pub fn inherit_actor(state: &J, key: &str, index: usize) -> R<(V, f64, f64)> {
+/// Root placement an actor inherits from a previous cut (`actors[].inherit_state`) and the root bone
+/// the state file names.
+pub fn inherit_actor<'s>(
+    state: &'s J,
+    key: &str,
+    index: usize,
+) -> R<(V, f64, f64, Option<&'s str>)> {
     let actors = state["actors"].list()?;
     let s = actors
         .iter()
@@ -709,12 +714,22 @@ pub fn inherit_actor(state: &J, key: &str, index: usize) -> R<(V, f64, f64)> {
     let pos: V = s["pos"].numbers::<3>()?.into();
     if s["root"] != J::Null {
         let r = &s["root"];
-        Ok((r["pos"].numbers::<3>()?.into(), r["yaw_deg"].f()?, pos.1))
+        Ok((
+            r["pos"].numbers::<3>()?.into(),
+            r["yaw_deg"].f()?,
+            pos.1,
+            r["bone"].s().ok(),
+        ))
     } else if s["rot_xyzw"] != J::Null {
-        Ok((pos, heading(Q::from(s["rot_xyzw"].numbers::<4>()?)), pos.1))
+        Ok((
+            pos,
+            heading(Q::from(s["rot_xyzw"].numbers::<4>()?)),
+            pos.1,
+            None,
+        ))
     } else {
         // state files written before `rot_xyzw` stored only the heading, as rot_deg[1]
-        Ok((pos, s["rot_deg"].numbers::<3>()?[1], pos.1))
+        Ok((pos, s["rot_deg"].numbers::<3>()?[1], pos.1, None))
     }
 }
 
@@ -1191,7 +1206,7 @@ mod tests {
             ("rot_deg", nums(euler_deg(q))),
         ]);
         let state = obj([("actors", arr([row]))]);
-        let (pos, yaw, ground) = inherit_actor(&state, "prop", 0).unwrap();
+        let (pos, yaw, ground, _) = inherit_actor(&state, "prop", 0).unwrap();
         assert!((yaw - 135.).abs() < 1e-9, "{yaw}");
         assert_eq!((pos.a(), ground), ([1., 0., 2.], 0.));
     }

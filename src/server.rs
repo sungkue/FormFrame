@@ -363,7 +363,9 @@ impl Cache {
         if let Some(model) = self.hit(&p, time, meta.len()) {
             return Ok(model);
         }
+        let start = std::time::Instant::now();
         let model = Arc::new(load(&p)?);
+        system::stage_ms("model_load", start);
         let size = model.footprint();
         if size <= self.budget {
             let mut entries = self.entries.lock().unwrap();
@@ -572,13 +574,14 @@ impl Runtime {
             J::Bool(b) => Some(*b),
             _ => None,
         };
+        let roles = &job["rig_roles"];
         if let Some(m) = self.cache.peek(src_path) {
             return if deep == Some(false) {
-                m.inspect_lightweight(compact)
+                m.inspect_lightweight(compact, roles)
             } else if compact {
-                m.compact()
+                m.compact(roles)
             } else {
-                m.inspect()
+                m.inspect(roles)
             };
         }
         let use_fast = match deep {
@@ -587,10 +590,14 @@ impl Runtime {
             None => model::Model::inspect_should_fast_path(src_path)?,
         };
         if use_fast {
-            return model::Model::inspect_fast(src_path, compact);
+            return model::Model::inspect_fast(src_path, compact, roles);
         }
         let m = self.cache.get(src_path)?;
-        if compact { m.compact() } else { m.inspect() }
+        if compact {
+            m.compact(roles)
+        } else {
+            m.inspect(roles)
+        }
     }
     pub fn evaluate(&self, job: &J, in_batch: bool) -> R<J> {
         system::check_canceled()?;
@@ -598,9 +605,39 @@ impl Runtime {
         let kind = job["op"].s()?;
         let op = crate::ops::lookup(kind).ok_or("unknown op")?;
         let dry = job["dry_run"] == J::Bool(true);
-        // a leaf shot dry run with trajectory_out simulates motion and camera: compute, no render;
-        // batch previews stay plan-only (no model loads, no files)
-        let dry_trajectory = dry && !in_batch && kind == "shot" && job["trajectory_out"] != J::Null;
+        let load = |p: &Path| self.cache.get(p);
+        // Time expressions, marks and position binds become the plain values the op reads, before
+        // any check reads them. A batch dry run plans: earlier steps' products may not exist yet.
+        let bound = if matches!(op, crate::ops::Op::Builtin(_)) {
+            let mode = if dry && in_batch {
+                crate::bind::Mode::Plan
+            } else {
+                crate::bind::Mode::Full
+            };
+            let start = std::time::Instant::now();
+            let bound = crate::bind::resolve(job, mode, &load)?;
+            system::stage_ms("bind", start);
+            bound
+        } else {
+            None
+        };
+        // `checked`: the plan's copy with 0 where a value waits for an earlier step
+        let (job, checked, marks) = match &bound {
+            Some((resolved, copy, marks)) => {
+                let checked = copy.as_ref().unwrap_or(resolved);
+                // `validate` left the op checks of a request with expressions to the plain values
+                crate::validate::op_check(checked)?;
+                (resolved, checked, marks.as_ref())
+            }
+            None => (job, job, None),
+        };
+        // a leaf shot dry run with trajectory_out or frames_report simulates motion and camera:
+        // compute, no render; batch previews stay plan-only (no model loads, no files)
+        let dry_trajectory = dry
+            && !in_batch
+            && kind == "shot"
+            && (job["trajectory_out"] != J::Null
+                || matches!(job["frames_report"], J::Bool(true) | J::Obj(_)));
         let uses_render_slot = (op.meta().uses_render_slot
             || (kind == "score" && job["video"] != J::Null))
             && !(kind == "shot" && (crate::shot::tracks_only(job) || dry));
@@ -609,9 +646,9 @@ impl Runtime {
         // Forma resolves its own inputs; everyone else names the missing field before any work.
         let forma = matches!(def.map(|d| &d.exec), Some(Exec::Forma));
         if !forma {
-            crate::validate::inputs(job, &Default::default())?;
+            crate::validate::inputs(checked, &Default::default())?;
         }
-        crate::validate::pre_run(job)?;
+        crate::validate::pre_run(checked)?;
         // a batch owns its step outputs (receipts, cached versions); its dry run must not refuse them
         if !in_batch {
             crate::validate::fresh_output(job)?;
@@ -634,9 +671,7 @@ impl Runtime {
             let data = match def.map(|d| &d.exec) {
                 Some(Exec::Job { run, preview: true }) => Some(run(job)?),
                 Some(Exec::Runtime { run, preview: true }) => Some(run(self, job)?),
-                Some(Exec::Loader(run)) if dry_trajectory => {
-                    Some(run(job, &|p| self.cache.get(p))?)
-                }
+                Some(Exec::Loader(run)) if dry_trajectory => Some(run(job, &load)?),
                 Some(Exec::Model(spec))
                     if spec.preview
                         && (spec.analysis_mode.is_none() || spec.is_analysis(&job["mode"])) =>
@@ -655,6 +690,9 @@ impl Runtime {
                     plan["warnings"] = arr(lines.iter().cloned());
                 }
                 plan["preview"] = data
+            }
+            if let Some(table) = marks {
+                plan["marks"] = table.clone();
             }
             crate::cost::attach(&mut plan, crate::cost::estimate(job));
             // extension costs merge into the core cost object, so they come after it
@@ -675,7 +713,6 @@ impl Runtime {
         } else {
             None
         };
-        let load = |p: &Path| self.cache.get(p);
         let mut result = match &def.exec {
             Exec::Job { run, .. } => run(job)?,
             Exec::Loader(run) => run(job, &load)?,
@@ -743,6 +780,12 @@ impl Runtime {
                 res
             }
         };
+        // replaces the op's default clip-event rows
+        if let Some(table) = marks
+            && let J::Obj(fields) = &mut result
+        {
+            fields.insert("marks".into(), table.clone());
+        }
         if let Some(p) = score_path {
             let output = Path::new(job["output"].s()?);
             let scored = (|| -> R<()> {
@@ -924,6 +967,18 @@ pub fn serve(
         crate::system::job_cpu_cap()
     );
     system::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+    // one-time initialisers, so the first shot does not pay for them; a request arriving meanwhile
+    // waits for the same result
+    if system::default_renderer() != "cpu" {
+        let _ = std::thread::Builder::new()
+            .name("warm-up".into())
+            .spawn(|| {
+                let _ = crate::gpu::probe();
+                crate::gpu::resident_cache::resolve_optimal_h264_encoder();
+                #[cfg(windows)]
+                system::warm_gpu_counter();
+            });
+    }
     #[cfg(windows)]
     loop {
         let ok = unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) };

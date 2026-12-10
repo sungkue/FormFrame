@@ -352,25 +352,23 @@ fn unique_actions(j: &J) -> R<&[J]> {
     }
     j["actions"].items()
 }
-pub fn preflight(j: &J) -> R<()> {
-    let actions_raw = unique_actions(j)?;
-    let actions: Vec<J> = if j["output_mode"] != J::Null || j["max_issues"] != J::Null {
-        actions_raw
-            .iter()
-            .cloned()
-            .map(|mut a| {
-                for k in ["output_mode", "max_issues"] {
-                    if a[k] == J::Null && j[k] != J::Null {
-                        a[k] = j[k].clone();
-                    }
+/// The actions with the batch-level `output_mode`, `max_issues` and `marks` each one leaves out.
+fn actions(j: &J) -> R<Vec<J>> {
+    Ok(unique_actions(j)?
+        .iter()
+        .cloned()
+        .map(|mut a| {
+            for k in ["output_mode", "max_issues", "marks"] {
+                if a[k] == J::Null && j[k] != J::Null {
+                    a[k] = j[k].clone();
                 }
-                a
-            })
-            .collect()
-    } else {
-        actions_raw.to_vec()
-    };
-    for action in actions {
+            }
+            a
+        })
+        .collect())
+}
+pub fn preflight(j: &J) -> R<()> {
+    for action in actions(j)? {
         let steps = action["steps"].items()?;
         graph(steps)?;
         for s in steps {
@@ -465,23 +463,7 @@ impl Drop for StepPermit<'_> {
 pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
     let root = Path::new(j["root_dir"].s()?);
     let dry = j["dry_run"] == J::Bool(true);
-    let actions_raw = unique_actions(j)?;
-    let actions: Vec<J> = if j["output_mode"] != J::Null || j["max_issues"] != J::Null {
-        actions_raw
-            .iter()
-            .cloned()
-            .map(|mut a| {
-                for k in ["output_mode", "max_issues"] {
-                    if a[k] == J::Null && j[k] != J::Null {
-                        a[k] = j[k].clone();
-                    }
-                }
-                a
-            })
-            .collect()
-    } else {
-        actions_raw.to_vec()
-    };
+    let actions = actions(j)?;
     let max = j["max_parallel"].opt_u(crate::system::threads().min(256))?;
     if !(1..=256).contains(&max) {
         return fail("max_parallel must be 1..=256");
@@ -807,6 +789,19 @@ fn step_run(
             step[k] = action[k].clone();
         }
     }
+    // batch-level marks reach every op that takes marks; the step's own entries win
+    if let Ok(shared) = action["marks"].obj()
+        && crate::validate::op_schema(&op)
+            .is_ok_and(|(spec, _)| spec["properties"]["marks"] != J::Null)
+    {
+        let mut marks = shared.clone();
+        marks.extend(step["marks"].obj().cloned().unwrap_or_default());
+        step["marks"] = J::Obj(marks);
+    }
+    // the reply row carries a shot step's report, so a batch shot samples 3 rows unless it says
+    if op == "shot" && step["frames_report"] == J::Null && !crate::shot::tracks_only(&step) {
+        step["frames_report"] = obj([("rows", num(3))]);
+    }
     if def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch)) {
         return fail("nested batches unsupported");
     }
@@ -897,6 +892,7 @@ fn step_run(
             "thresholds",
             "output_mode",
             "max_issues",
+            "marks",
         ]
         .map(|k| (k, action[k].clone())));
         let rt = runtime.clone();
@@ -955,6 +951,8 @@ fn step_run(
     let name = action["name"].s()?;
     let version = action["version"].s()?;
     let mut adjusted = Vec::new();
+    let mut warnings = J::Null;
+    let mut marks = J::Null;
     let status = if dry {
         crate::validate::inputs(&step, planned)?;
         // job fields alone, so steps still waiting on `@` inputs get it too
@@ -970,9 +968,18 @@ fn step_run(
         if ready(&step, planned) {
             let mut preview = step.clone();
             preview["dry_run"] = J::Bool(true);
-            entry["result"] = dispatch(&preview)?["preview"].clone();
+            let plan = dispatch(&preview)?;
+            entry["result"] = plan["preview"].clone();
+            marks = plan["marks"].clone();
+        } else if dependencies(&step).is_empty() {
+            // inputs are earlier steps' products: the marks that need them stay pending
+            let load = |p: &Path| crate::model::Model::load(p).map(std::sync::Arc::new);
+            if let Some((_, _, Some(table))) =
+                crate::bind::resolve(&step, crate::bind::Mode::Plan, &load)?
+            {
+                marks = table;
+            }
         }
-
         "planned"
     } else {
         let signature = digest(&step)?;
@@ -1000,6 +1007,7 @@ fn step_run(
             }
             entry["result"] = r["result"].clone();
             adjusted = r["adjusted"].list()?.to_vec();
+            warnings = r["resources"]["warnings"].clone();
             "cached"
         } else {
             if files.iter().any(|p| p.exists()) {
@@ -1007,7 +1015,7 @@ fn step_run(
                     "{id}: unowned or incomplete output exists; select a new version"
                 ));
             }
-            for d in ["assets", "clip", "sheets", "video", "steps"] {
+            for d in ["assets", "audio", "clip", "sheets", "video", "steps"] {
                 fs::create_dir_all(folder.join(d))?
             }
             let (result, mut resources) = crate::system::stage(|| {
@@ -1034,6 +1042,7 @@ fn step_run(
             ]));
             let (result, rows) = result.map_err(|e| format!("{name}/{version}/{id}: {e}"))?;
             adjusted = rows;
+            warnings = resources["warnings"].clone();
             if !media && op != "forma" && op != "shot" {
                 save(&product, &result)?
             }
@@ -1075,6 +1084,18 @@ fn step_run(
     ]);
     if !adjusted.is_empty() {
         outcome["adjusted"] = arr(adjusted);
+    }
+    // what the step is judged by, inline, so the caller opens no receipt
+    for k in ["frames_report", "sheet"] {
+        if entry["result"][k] != J::Null {
+            outcome[k] = entry["result"][k].clone();
+        }
+    }
+    if warnings.list().is_ok_and(|w| !w.is_empty()) {
+        outcome["warnings"] = warnings;
+    }
+    if marks != J::Null {
+        outcome["marks"] = marks;
     }
     Ok((entry, outcome))
 }
