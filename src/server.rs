@@ -59,15 +59,17 @@ pub fn pipe_name(name: Option<&str>) -> R<String> {
     {
         return fail("pipe name must be 1..=48 ASCII letters, digits, - or _");
     }
+    let namespace = std::env::var("FORMFRAME_TEST_NAMESPACE")
+        .ok()
+        .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+    // An unnamed daemon belongs to one executable build; '.' never appears in a --pipe NAME, so the two cannot collide.
     #[cfg(windows)]
     {
-        if let Ok(id) = std::env::var("FORMFRAME_TEST_NAMESPACE")
-            && id.len() == 32
-            && id.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return Ok(format!("{PIPE}-test-{id}"));
-        }
-        Ok(name.map_or_else(|| PIPE.to_owned(), |id| format!("{PIPE}-{id}")))
+        Ok(match (namespace, name) {
+            (Some(id), _) => format!("{PIPE}-test-{id}"),
+            (None, Some(id)) => format!("{PIPE}-{id}"),
+            (None, None) => format!("{PIPE}.{}", exe_tag()?),
+        })
     }
     #[cfg(unix)]
     {
@@ -80,19 +82,33 @@ pub fn pipe_name(name: Option<&str>) -> R<String> {
                 PathBuf::from("/tmp")
             }
         };
-        let file = if let Ok(id) = std::env::var("FORMFRAME_TEST_NAMESPACE")
-            && id.len() == 32
-            && id.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            format!("ff-t-{id}.sock")
-        } else {
-            name.map_or_else(
-                || "formframe-v1.sock".to_owned(),
-                |id| format!("ff-{id}.sock"),
-            )
+        let file = match (namespace, name) {
+            (Some(id), _) => format!("ff-t-{id}.sock"),
+            (None, Some(id)) => format!("ff-{id}.sock"),
+            (None, None) => format!("ff.{}.sock", exe_tag()?),
         };
         Ok(base.join(file).to_string_lossy().into_owned())
     }
+}
+/// 16 hex of the canonical executable path, size and mtime: the same file under any spelling (relative, 8.3,
+/// letter case) gives the same tag, another copy or a rebuild gives a new one. Computed once per process.
+fn exe_tag() -> R<&'static str> {
+    static TAG: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    let tag = TAG.get_or_init(|| {
+        let identify = || -> std::io::Result<String> {
+            let path = std::env::current_exe()?.canonicalize()?;
+            let meta = path.metadata()?;
+            let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let mut key = path.into_os_string().into_encoded_bytes();
+            key.extend(meta.len().to_le_bytes());
+            key.extend(mtime.as_nanos().to_le_bytes());
+            Ok(format!("{:016x}", crate::contract_types::fnv1a64(&key)))
+        };
+        identify().map_err(|e| {
+            format!("cannot identify this executable for the default daemon pipe ({e}); pass --pipe NAME or set FORMFRAME_PIPE")
+        })
+    });
+    tag.as_deref().map_err(|e| e.as_str().into())
 }
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -880,6 +896,10 @@ mod tests {
         }
         // Unix domain socket sun_path cap on macOS is 104 bytes; "/tmp/ff-<48>.sock" is 61 bytes.
         assert!(format!("/tmp/ff-{}.sock", "x".repeat(48)).len() < 104);
+        // Default per-build socket under the longest accepted base (32 bytes).
+        assert!(format!("{}/ff.{}.sock", "x".repeat(32), "0".repeat(16)).len() < 104);
+        let tag = exe_tag().unwrap();
+        assert!(tag.len() == 16 && tag.bytes().all(|c| c.is_ascii_hexdigit()));
     }
     #[test]
     fn cache_promotes_hits_and_invalidates_external_buffers() -> R<()> {
