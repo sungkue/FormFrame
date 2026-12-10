@@ -131,6 +131,9 @@ pub struct Item {
     pub spec: J,
     /// Index of the request item `script[k]`.
     pub k: usize,
+    /// Throw: launch velocity (world m/s) planned from the release point; the swing leaves the
+    /// hand along it at its speed.
+    pub launch: Option<V>,
 }
 
 impl Item {
@@ -382,6 +385,8 @@ struct Timed {
     walk: Option<Walk>,
     /// Throw: (`<prop>:contact`, offset from start).
     contact: Option<(String, f64)>,
+    /// Throw: the planned launch velocity.
+    launch: Option<V>,
     target: Option<To>,
 }
 
@@ -392,8 +397,12 @@ struct Stage<'a> {
     bodies: Vec<Body>,
     rest: Vec<World>,
     places: Vec<M>,
-    /// Shot fps on a dry run: throws fly their planned flight there (`handling::plan_throw`).
-    dry_fps: Option<f64>,
+    /// Shot fps: throws aim their planned launch at it (`handling::plan_throw`).
+    fps: f64,
+    /// A dry run also flies the planned throws.
+    dry: bool,
+    /// `script_tuning.throw_l`: the swing points the plan and the arm share.
+    throw_l: [f64; 3],
 }
 
 impl Stage<'_> {
@@ -505,7 +514,7 @@ enum Shape {
     /// reach/take/give: hand arrival `:contact`
     Contact,
     /// throw: release at mid-swing; `<prop>:contact` after the flight
-    Throw { flight_s: f64 },
+    Throw { flight_s: f64, launch: V },
     /// approach: predicted arrival `:arrive`
     Walk,
     /// hold: instant
@@ -554,7 +563,9 @@ impl Script {
             bodies,
             rest: rest.iter().map(|(m, _)| m.world(&m.rest)).collect(),
             places: rest.iter().map(|r| r.1).collect(),
-            dry_fps: (j["dry_run"] == J::Bool(true)).then_some(fps),
+            fps,
+            dry: j["dry_run"] == J::Bool(true),
+            throw_l: verbs::Tuning::parse(&j["script_tuning"])?.throw_l,
         };
 
         let entries = parse_entries(list, &stage, &specs)?;
@@ -626,7 +637,7 @@ impl Script {
                     still.push(k);
                     continue;
                 };
-                for (i, t) in std::mem::take(&mut timed[k]).into_iter().enumerate() {
+                for (i, mut t) in std::mem::take(&mut timed[k]).into_iter().enumerate() {
                     let label = &labels[t.who];
                     let jitter = if e.list {
                         let u = crate::contract_types::fnv1a64(label.as_bytes()) % 2001;
@@ -635,6 +646,22 @@ impl Script {
                         0.
                     };
                     let start = (base + t.delay + jitter).max(0.);
+                    if e.verb == Verb::Throw && e.j["timing"]["antic_s"] == J::Null {
+                        // arm goals are per-frame samples: a release midway between two frames moves
+                        // the hand over that frame along the swing tangent (the launch); the
+                        // engine-timed wind-up takes up the difference (< 1 frame)
+                        let rel = start + t.main;
+                        let d = (((rel * fps - 0.5).ceil() + 0.5) / fps - rel).max(0.);
+                        let antic = t.spec["timing"]["antic_s"].f()?;
+                        t.spec["timing"]["antic_s"] = J::Num(antic + d);
+                        t.main += d;
+                        for m in &mut t.marks {
+                            m.1 += d;
+                        }
+                        if let Some(c) = &mut t.contact {
+                            c.1 += d;
+                        }
+                    }
                     let main_end = start + t.main;
                     let mut names = Vec::new();
                     if i == 0 {
@@ -674,6 +701,7 @@ impl Script {
                         prop: e.prop,
                         spec: t.spec,
                         k,
+                        launch: t.launch,
                     });
                 }
             }
@@ -1045,8 +1073,8 @@ fn time_one(
             )
         }
         Verb::Throw => {
-            // wind-up behind the shoulder, release at mid-swing toward the target, follow-through to
-            // the opposite hip; swing time from the aimed launch speed (w3g 2.2, 2.6)
+            // wind-up behind the shoulder, release at mid-swing, follow-through to the opposite hip;
+            // swing time from the planned launch speed (w3g 2.2, 2.6)
             let s = side.unwrap_or(1);
             let sh = me.shoulder(s);
             let front = me.facing()[0];
@@ -1055,12 +1083,27 @@ fn time_one(
                 .as_ref()
                 .and_then(|l| l.upper)
                 .map_or_else(|| me.pelvis(), |b| me.bone(b));
-            let wind = sh - front * (0.45 * arm_l) + V::Y * (0.25 * arm_l);
-            let release = sh + (target - sh).unit() * (0.8 * arm_l);
+            let [wind, release] =
+                verbs::throw_points(sh, front, V::Y, (target - sh).unit(), arm_l, stage.throw_l);
             let path = (release - wind).len() + (hip - release).len();
             let flight_s = handling::flight_time(flat(target - release).len(), effort);
-            let tf = flight_s.max(0.05);
-            let launch = (target - release + V::Y * (0.5 * 9.81 * tf * tf)) * (1. / tf);
+            let recv = match to {
+                Some(To::Actor(k) | To::Bone(k, _)) => Some(k),
+                _ => None,
+            };
+            let at = |i: usize| (stage.models[i], stage.places[i]);
+            let launch = handling::plan_throw(
+                &spec,
+                k,
+                &e.id,
+                e.prop.map(at),
+                recv.map(at),
+                release,
+                target,
+                flight_s,
+                stage.fps,
+                stage.dry,
+            )?;
             let swing = 1.875 * path / launch.len().max(1e-6);
             let wind_s = phases(
                 row.map_or(0., |r| r.t_base),
@@ -1072,30 +1115,12 @@ fn time_one(
                 false,
             )
             .act_s;
-            if let (Some(fps), Some(prop)) = (stage.dry_fps, e.prop) {
-                let recv = match to {
-                    Some(To::Actor(k) | To::Bone(k, _)) => Some(k),
-                    _ => None,
-                };
-                let at = |i: usize| (stage.models[i], stage.places[i]);
-                handling::plan_throw(
-                    &spec,
-                    k,
-                    &e.id,
-                    at(prop),
-                    recv.map(at),
-                    release,
-                    target,
-                    flight_s,
-                    fps,
-                )?;
-            }
             let mut p = phases(swing, arm_l, arm_l, effort, effort, 1., true);
             p.antic_s = wind_s;
             (
                 p,
                 arm_l,
-                Shape::Throw { flight_s },
+                Shape::Throw { flight_s, launch },
                 row.map_or(0., |r| r.hold_s),
             )
         }
@@ -1171,6 +1196,7 @@ fn time_one(
     let action_end = p.antic_s + p.act_s;
     let mut marks = Vec::new();
     let mut contact = None;
+    let mut launch = None;
     let main = match shape {
         Shape::Line(line) => {
             if !line.words.is_empty() {
@@ -1191,7 +1217,11 @@ fn time_one(
             marks.push((":contact".to_owned(), action_end));
             action_end
         }
-        Shape::Throw { flight_s } => {
+        Shape::Throw {
+            flight_s,
+            launch: v,
+        } => {
+            launch = Some(v);
             let release = p.antic_s + 0.5 * p.act_s;
             marks.push((":release".to_owned(), release));
             if let Some(prop) = e.prop {
@@ -1216,6 +1246,7 @@ fn time_one(
         delay,
         walk,
         contact,
+        launch,
         target: to,
     })
 }
@@ -1358,15 +1389,7 @@ pub(crate) fn animate(
     }
     if !gaze_rows.is_empty() {
         acting["gaze"] = columns(
-            &[
-                "who",
-                "from_s",
-                "to_s",
-                "target",
-                "mode",
-                "err_max_deg",
-                "body_turn_deg",
-            ],
+            &["who", "from_s", "to_s", "target", "mode", "body_turn_deg"],
             gaze_rows,
         );
     }

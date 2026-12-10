@@ -133,7 +133,7 @@ fn out_of_reach(v: &Val) -> Option<Val> {
         .iter()
         .find(|r| {
             r.get("field").as_str() == "script.0.to"
-                && r.get("why").as_str() == "out_of_reach_under_drag"
+                && r.get("why").as_str() == "target_not_reached"
         })
         .cloned()
 }
@@ -163,15 +163,17 @@ fn a_light_plate_past_its_reach_flies_and_reports_the_miss() {
         "a 1.9 g plate cannot carry 9 m: miss {miss}"
     );
     assert!(launch.is_finite(), "{t:?}");
-    let row = out_of_reach(&v).expect("out_of_reach_under_drag row");
-    let change: Vec<&str> = row
-        .get("used")
-        .get("change")
-        .as_arr()
-        .iter()
-        .map(Val::as_str)
-        .collect();
-    assert_eq!(change, ["mass_kg", "aero", "to"]);
+    // the row holds what was reached: the closest approach and the launch speed used
+    let row = out_of_reach(&v).expect("target_not_reached row");
+    assert_eq!(row.get("got").as_str(), "B");
+    assert!(
+        (row.get("used").get("miss_m").as_f64() - miss).abs() <= 0.01,
+        "{row:?}"
+    );
+    assert!(
+        (row.get("used").get("launch_mps").as_f64() - launch).abs() <= 0.01,
+        "{row:?}"
+    );
 }
 
 #[test]
@@ -196,26 +198,31 @@ fn a_throw_leaves_the_hand_along_the_launch() {
     block(dir.path(), "charm", [0.06, 0.06, 0.06]);
     let b = r#"{"label":"B","model":"human.glb","offset":[0,0,4],"rot_deg":[0,180,0]}"#;
     let charm = r#"{"label":"charm","model":"charm.glb","offset":[0.4,1,0]}"#;
-    let script =
-        r#","script":[{"who":"A","do":"throw","prop":"charm","to":"B","aero":false,"at":0.5}]"#;
-    let v = run_cli_checked(dir.path(), Some(1), &job("dir", &[A, b, charm], script));
-    let t = &rows(v.get("result").get("acting").get("throws"))[0];
-    // A faces B: the hand's release velocity points along the aimed launch (frame-sampled swing)
-    let (hand, launch, err) = (
-        t["hand_mps"].as_f64(),
-        t["launch_mps"].as_f64(),
-        t["dir_err_deg"].as_f64(),
-    );
-    assert!(err <= 15., "release {err} deg off the launch: {t:?}");
-    assert!(
-        t["face_err_deg"].as_f64() <= 15.,
-        "A faces B at the release: {t:?}"
-    );
-    assert!(
-        (hand / launch - 1.).abs() <= 0.3,
-        "hand {hand} m/s for a {launch} m/s launch"
-    );
-    assert_eq!(t["with"].as_str(), "B", "{t:?}");
+    // vacuum and under drag: the swing delivers the launch the prop is aimed with
+    for (out, aero) in [("dir", r#","aero":false"#), ("dir_aero", "")] {
+        let script = format!(
+            r#","script":[{{"who":"A","do":"throw","prop":"charm","to":"B"{aero},"at":0.5}}]"#
+        );
+        let v = run_cli_checked(dir.path(), Some(1), &job(out, &[A, b, charm], &script));
+        let t = &rows(v.get("result").get("acting").get("throws"))[0];
+        // A faces B: the hand's release velocity points along the aimed launch at its speed (the
+        // swing is sampled per frame, so the hand's speed over the release frame falls a little short)
+        let (hand, launch, err) = (
+            t["hand_mps"].as_f64(),
+            t["launch_mps"].as_f64(),
+            t["dir_err_deg"].as_f64(),
+        );
+        assert!(err <= 15., "{out}: release {err} deg off the launch: {t:?}");
+        assert!(
+            t["face_err_deg"].as_f64() <= 15.,
+            "{out}: A faces B at the release: {t:?}"
+        );
+        assert!(
+            (hand / launch - 1.).abs() <= 0.3,
+            "{out}: hand {hand} m/s for a {launch} m/s launch"
+        );
+        assert_eq!(t["with"].as_str(), "B", "{out}: {t:?}");
+    }
 }
 
 #[test]
@@ -237,6 +244,8 @@ fn both_actors_of_a_staged_pair_get_a_measured_facing_row() {
     // B was staged to A's side facing A; A keeps its own yaw, so it faces 90 deg away from B
     assert!(who("B")["face_err_deg"].as_f64() <= 1., "{stage:?}");
     assert_eq!(who("B")["staged_from"].as_str(), "A");
+    // no heading was asked in degrees
+    assert_eq!(who("B")["heading_err_deg"], Val::Null, "{stage:?}");
     let a = who("A");
     assert!((a["face_err_deg"].as_f64() - 90.).abs() <= 1., "{stage:?}");
     assert_eq!(
