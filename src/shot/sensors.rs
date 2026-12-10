@@ -75,19 +75,29 @@ const ACTOR: [Col; 13] = [
     Col("h_frac", Tier::Base, Source::Geo),
     Col("fg_cover", Tier::Base, Source::Geo),
 ];
+/// One summary row per emitter over the row frames `f` (see `EMITTER_NOTE`).
 const EMITTER: [Col; 11] = [
-    Col("f", Tier::Base, Source::Geo),
-    Col("id", Tier::Base, Source::Geo),
-    Col("alive", Tier::Base, Source::Geo),
-    Col("on", Tier::Base, Source::Geo),
-    Col("frags", Tier::Base, Source::Pix),
-    Col("dpx", Tier::Base, Source::Geo),
-    Col("x0", Tier::Full, Source::Geo),
-    Col("y0", Tier::Full, Source::Geo),
-    Col("x1", Tier::Full, Source::Geo),
-    Col("y1", Tier::Full, Source::Geo),
-    Col("lum", Tier::Full, Source::Pix),
+    Col("path", Tier::Base, Source::Geo),
+    Col("vis_f0", Tier::Base, Source::Pix),
+    Col("vis_f1", Tier::Base, Source::Pix),
+    Col("peak_f", Tier::Base, Source::Geo),
+    Col("peak_frag_px", Tier::Base, Source::Pix),
+    Col("peak_frag_share", Tier::Base, Source::Pix),
+    Col("peak_h_px", Tier::Base, Source::Geo),
+    Col("peak_h_subj", Tier::Base, Source::Geo),
+    Col("peak_alive", Tier::Full, Source::Geo),
+    Col("peak_box", Tier::Full, Source::Geo),
+    Col("peak_lum", Tier::Full, Source::Pix),
 ];
+const EMITTER_NOTE: &str = "rows f only; frag_px = sprite fragments drawn in output px, overlaps counted (null: mesh \
+     particles, drawn as geometry); vis_f0/f1 first/last row with frag_px > 0; peak = row with most frag_px (dry run: \
+     most alive); h_px = height of the box of particle centres +- drawn radius; h_subj = h_px / subject box height";
+/// One row per row frame `f`, every effect layer together (`FX_NOTE`).
+const FX: [&str; 5] = ["cover", "cover_subj", "clip", "rgb", "overdraw"];
+const FX_NOTE: &str = "cover = share of the frame where effects (sprites, decals, fluid, ghost trails) add >= 2.2% \
+     (luma for add, opacity otherwise); cover_subj = share of the subject box covered; clip = share of covered px at \
+     display white (all channels >= 250); rgb = mean displayed colour 0..1 inside the cover; overdraw = sprite \
+     fragment px / covered px (null when fluid or ghost trails also cover)";
 
 /// Which columns a reply carries: a render (the default set, or all with `full`) or a dry run (every geometric one).
 #[derive(Clone, Copy)]
@@ -179,6 +189,8 @@ struct Pixels {
     occ: Vec<(usize, u8, f64)>,
     /// frags, lum per emitter row.
     emitters: Vec<[Option<f64>; 2]>,
+    /// cover, cover_subj, clip, rgb, overdraw; None without a frame cover (CPU compositor).
+    fx: Option<(f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>)>,
     cell: Option<Image>,
 }
 #[derive(Default)]
@@ -214,8 +226,10 @@ pub(super) struct Sensors {
     table: Vec<[f32; 2]>,
     id_max: f32,
     sources: usize,
-    /// Emitter id -> mesh kind.
-    mesh: Vec<bool>,
+    /// Emitter id -> (request path, mesh kind).
+    paths: Vec<(String, bool)>,
+    /// Some effect layer draws: Some(only sprites, so fragments over cover is the overdraw).
+    effects: Option<bool>,
     point_ids: Vec<String>,
     rows: Vec<Row>,
     spans: Vec<Span>,
@@ -524,20 +538,16 @@ impl Sensors {
         } else {
             0
         };
-        // mesh particles draw as opaque geometry: they are counted from pixel slots, not sprite fragments
-        let summary = if sources == 0 || vfx.effects.particle_models().is_empty() {
-            None
-        } else {
-            vfx.effects.emitter_summary(start, end, fps, clock)
-        };
-        let mesh: Vec<bool> = match summary {
-            Some(rows) => rows
+        let paths = match (sources, vfx.effects.emitter_summary(start, end, fps, clock)) {
+            (1.., Some(rows)) => rows
                 .items()?
                 .iter()
-                .map(|r| r["kind"] == st("mesh"))
-                .collect(),
-            None => Vec::new(),
+                .map(|r| Ok((r["path"].s()?.to_owned(), r["kind"] == st("mesh"))))
+                .collect::<R<Vec<_>>>()?,
+            _ => Vec::new(),
         };
+        let sprites_only = vfx.fluid.layers.is_empty() && vfx.effects.ghost_trails.is_empty();
+        let effects = (vfx.effects.emitter_count() > 0 || !sprites_only).then_some(sprites_only);
         let rows = picked
             .into_iter()
             .map(|(f, src)| {
@@ -631,7 +641,8 @@ impl Sensors {
             table,
             id_max: starts[scene.actors.len()].min(ID_WRAP) as f32,
             sources,
-            mesh,
+            paths,
+            effects,
             point_ids: points.into_iter().map(|(id, _)| id).collect(),
             rows,
             spans,
@@ -660,8 +671,16 @@ impl Sensors {
         self.sources
     }
 
-    /// Any thread. `slots` (output res) and `frags` (per emitter id, render res) are empty off-row.
-    pub(super) fn record(&self, frame: usize, rgb: &Image, slots: &[u8], frags: &[u32]) -> R<()> {
+    /// Any thread. `slots` (output res) and `frags` (per emitter id, render res) are empty off-row; `cover`
+    /// (output res, nonzero = an effect covers the pixel) is empty without a frame cover.
+    pub(super) fn record(
+        &self,
+        frame: usize,
+        rgb: &Image,
+        slots: &[u8],
+        frags: &[u32],
+        cover: &[u8],
+    ) -> R<()> {
         let [w, h] = self.size;
         if [rgb.w, rgb.h] != self.size || !(slots.is_empty() || slots.len() == w * h) {
             return fail(&format!(
@@ -682,7 +701,7 @@ impl Sensors {
             .rows
             .binary_search_by_key(&frame, |r| r.f)
             .ok()
-            .map(|k| (k, self.measure(&self.rows[k], rgb, slots, frags)));
+            .map(|k| (k, self.measure(&self.rows[k], rgb, slots, frags, cover)));
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.coarse[frame - self.start] = Some(coarse);
         if let Some((k, pixels)) = row {
@@ -770,7 +789,7 @@ impl Sensors {
         out
     }
 
-    fn measure(&self, row: &Row, rgb: &Image, slots: &[u8], frags: &[u32]) -> Pixels {
+    fn measure(&self, row: &Row, rgb: &Image, slots: &[u8], frags: &[u32], cover: &[u8]) -> Pixels {
         let (w, h) = (rgb.w, rgb.h);
         let luma: Vec<u8> = rgb.rgb.chunks_exact(3).map(luma8).collect();
         let total = luma.len().max(1) as f64;
@@ -870,9 +889,8 @@ impl Sensors {
             .emitters
             .iter()
             .map(|e| {
-                let frags = if self.mesh.get(e.id).copied().unwrap_or(false) {
-                    (!slots.is_empty())
-                        .then(|| e.px.iter().filter(|&&p| near(p, SLOT_ENV)).count() as f64)
+                let frags = if self.paths.get(e.id).is_some_and(|p| p.1) {
+                    None
                 } else {
                     frags
                         .get(e.id)
@@ -904,6 +922,7 @@ impl Sensors {
             actors,
             occ,
             emitters,
+            fx: self.fx(row, rgb, frags, cover),
             cell: match self.sheet {
                 Sheet::On { cell: [cw, ch], .. } => Some(downscale(rgb, cw, ch)),
                 _ => None,
@@ -1047,36 +1066,7 @@ impl Sensors {
                 out["occ"] = arr(occ);
             }
         }
-        let (cols, keep) = kept(&EMITTER, mode);
-        let mut emitters = Vec::new();
-        for (r, row) in self.rows.iter().enumerate() {
-            for (k, e) in row.emitters.iter().enumerate() {
-                let [frags, lum] = px(r).map_or([None; 2], |p| p.emitters[k]);
-                let [x0, y0, x1, y1] = e
-                    .bbox
-                    .map_or([None; 4], |b| b.map(Some))
-                    .map(|x| n(x.map(|x| dp(x, 2))));
-                emitters.push(pick(
-                    vec![
-                        num(row.f),
-                        num(e.id),
-                        num(e.alive),
-                        num(e.px.len()),
-                        n(frags.map(|x| sig(x, 3))),
-                        J::Num(sig(e.dpx, 2)),
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        n(lum.map(|x| dp(x, 2))),
-                    ],
-                    &keep,
-                ));
-            }
-        }
-        if !emitters.is_empty() {
-            out["emitters"] = obj([("cols", cols), ("rows", arr(emitters))]);
-        }
+        self.effect_tables(&mut out, mode, |r| px(r));
         if !self.point_ids.is_empty() {
             let mut points = obj([("cols", arr(["u", "v", "depth"].map(st)))]);
             for (k, id) in self.point_ids.iter().enumerate() {
@@ -1317,6 +1307,135 @@ fn emitter_rows(view: &View, sources: Vec<(u32, V, f64)>, size: [usize; 2]) -> V
         e.px.extend(pixel(s.0 / sw, s.1 / sh, size));
     }
     by_id.into_values().collect()
+}
+
+impl Sensors {
+    /// cover, cover_subj, clip, rgb, overdraw of one row frame from its cover (see `FX_NOTE`).
+    #[allow(clippy::type_complexity)]
+    fn fx(
+        &self,
+        row: &Row,
+        rgb: &Image,
+        frags: &[u32],
+        cover: &[u8],
+    ) -> Option<(f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>)> {
+        let sprites_only = self.effects?;
+        let [w, h] = self.size;
+        if cover.len() != w * h {
+            return None;
+        }
+        // the subject box in output px, clipped to the frame
+        let subj = row.actors.first().and_then(Option::as_ref).filter(|_| self.subject).map(|g| {
+            let [x0, y0, x1, y1] = g.proj.bbox;
+            let px = |v: f64, n: usize| (v.clamp(0., 1.) * n as f64).round() as usize;
+            [px(x0, w), px(y0, h), px(x1, w), px(y1, h)]
+        });
+        let (mut n, mut n_subj, mut white) = (0usize, 0usize, 0usize);
+        let mut sum = [0u64; 3];
+        for (i, (&c, p)) in cover.iter().zip(rgb.rgb.chunks_exact(3)).enumerate() {
+            if c == 0 {
+                continue;
+            }
+            n += 1;
+            white += usize::from(p.iter().all(|&c| c >= WHITE));
+            for k in 0..3 {
+                sum[k] += p[k] as u64;
+            }
+            let (x, y) = (i % w, i / w);
+            n_subj += usize::from(subj.is_some_and(|b| (b[0]..b[2]).contains(&x) && (b[1]..b[3]).contains(&y)));
+        }
+        let subj_area = subj.map(|b| (b[2].saturating_sub(b[0]) * b[3].saturating_sub(b[1])) as f64);
+        let covered = (n > 0).then_some(n as f64);
+        let fragments = frags.iter().map(|&c| c as f64).sum::<f64>() / (self.ss * self.ss) as f64;
+        Some((
+            n as f64 / (w * h) as f64,
+            subj_area.filter(|&a| a > 0.).map(|a| n_subj as f64 / a),
+            covered.map(|c| white as f64 / c),
+            covered.map(|c| sum.map(|s| s as f64 / c / 255.)),
+            covered.filter(|_| sprites_only).map(|c| fragments / c),
+        ))
+    }
+
+    /// `frames_report.fx` (per row frame) and `frames_report.emitters` (one summary row per emitter).
+    fn effect_tables<'a>(&self, out: &mut J, mode: Mode, px: impl Fn(usize) -> Option<&'a Pixels>) {
+        if self.effects.is_some() && matches!(mode, Mode::Render { .. }) {
+            let rows: Vec<J> = (0..self.rows.len())
+                .map(|r| {
+                    px(r).and_then(|p| p.fx).map_or(J::Null, |(cover, subj, clip, rgb, over)| {
+                        arr([
+                            J::Num(sig(cover, 2)),
+                            n(subj.map(|x| sig(x, 2))),
+                            n(clip.map(|x| sig(x, 2))),
+                            rgb.map_or(J::Null, |c| nums(c.map(|x| dp(x, 2)))),
+                            n(over.map(|x| sig(x, 2))),
+                        ])
+                    })
+                })
+                .collect();
+            out["fx"] = if rows.iter().all(|r| *r == J::Null) {
+                J::Null
+            } else {
+                obj([("cols", arr(FX.map(st))), ("note", st(FX_NOTE)), ("rows", arr(rows))])
+            };
+        }
+        let (cols, keep) = kept(&EMITTER, mode);
+        let w = self.size;
+        let mut by_id: BTreeMap<usize, Vec<(usize, &EmitterRow, Option<f64>, Option<f64>)>> = BTreeMap::new();
+        for (r, row) in self.rows.iter().enumerate() {
+            for (k, e) in row.emitters.iter().enumerate() {
+                let [frags, lum] = px(r).map_or([None; 2], |p| p.emitters[k]);
+                by_id.entry(e.id).or_default().push((r, e, frags, lum));
+            }
+        }
+        let rows: Vec<J> = by_id
+            .into_iter()
+            .map(|(id, seen)| {
+                let vis: Vec<usize> = seen
+                    .iter()
+                    .filter(|s| s.2.is_some_and(|c| c > 0.))
+                    .map(|s| self.rows[s.0].f)
+                    .collect();
+                let measured = seen.iter().any(|s| s.2.is_some());
+                let &(r, e, frags, lum) = seen
+                    .iter()
+                    .max_by(|a, b| {
+                        let key = |s: &(usize, &EmitterRow, Option<f64>, Option<f64>)| {
+                            if measured { s.2.unwrap_or(0.) } else { s.1.alive as f64 }
+                        };
+                        key(a).total_cmp(&key(b)).then(b.0.cmp(&a.0))
+                    })
+                    .expect("an emitter row exists for every id seen");
+                let h_px = e.bbox.map(|b| (b[3].min(1.) - b[1].max(0.)).max(0.) * w[1] as f64);
+                let subj_h = self.rows[r]
+                    .actors
+                    .first()
+                    .and_then(Option::as_ref)
+                    .filter(|_| self.subject)
+                    .map(|g| (g.proj.bbox[3].min(1.) - g.proj.bbox[1].max(0.)) * w[1] as f64)
+                    .filter(|&h| h > 0.);
+                let path = self.paths.get(id).map_or(J::Null, |p| st(&p.0));
+                pick(
+                    vec![
+                        path,
+                        vis.first().map_or(J::Null, |&f| num(f)),
+                        vis.last().map_or(J::Null, |&f| num(f)),
+                        num(self.rows[r].f),
+                        n(frags.map(|x| sig(x, 3))),
+                        n(frags.map(|x| sig(x / (w[0] * w[1]) as f64, 2))),
+                        n(h_px.map(|x| sig(x, 2))),
+                        n(h_px.zip(subj_h).map(|(a, b)| sig(a / b, 2))),
+                        num(e.alive),
+                        e.bbox.map_or(J::Null, |b| nums(b.map(|x| dp(x, 2)))),
+                        n(lum.map(|x| dp(x, 2))),
+                    ],
+                    &keep,
+                )
+            })
+            .collect();
+        if !rows.is_empty() {
+            out["emitters"] = obj([("cols", cols), ("note", st(EMITTER_NOTE)), ("rows", arr(rows))]);
+        }
+    }
 }
 
 fn point_at(scene: &Scene, world: &World, at: &At, f: usize) -> V {
