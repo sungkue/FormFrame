@@ -607,15 +607,10 @@ impl Runtime {
         let dry = job["dry_run"] == J::Bool(true);
         let load = |p: &Path| self.cache.get(p);
         // Time expressions, marks and position binds become the plain values the op reads, before
-        // any check reads them. A batch dry run plans: earlier steps' products may not exist yet.
+        // any check reads them. A batch sends a dry step here only once all its inputs exist.
         let bound = if matches!(op, crate::ops::Op::Builtin(_)) {
-            let mode = if dry && in_batch {
-                crate::bind::Mode::Plan
-            } else {
-                crate::bind::Mode::Full
-            };
             let start = std::time::Instant::now();
-            let bound = crate::bind::resolve(job, mode, &load)?;
+            let bound = crate::bind::resolve(job, crate::bind::Mode::Full, &load)?;
             system::stage_ms("bind", start);
             bound
         } else {
@@ -632,7 +627,7 @@ impl Runtime {
             None => (job, job, None),
         };
         // a leaf shot dry run with trajectory_out or frames_report simulates motion and camera:
-        // compute, no render; batch previews stay plan-only (no model loads, no files)
+        // compute, no render; batch previews skip it (batch asks every shot for frames_report)
         let dry_trajectory = dry
             && !in_batch
             && kind == "shot"

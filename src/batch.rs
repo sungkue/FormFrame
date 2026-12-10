@@ -483,14 +483,14 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
             .collect::<R<Vec<_>>>()?
     } else {
         let pending = Mutex::new(actions.iter().enumerate());
-        std::thread::scope(|scope| -> R<Vec<J>> {
+        std::thread::scope(|scope| -> R<Vec<(J, Vec<String>)>> {
             let mut workers = Vec::new();
             for _ in 0..lanes {
                 let ctx = crate::system::worker_context();
                 let pending = &pending;
                 workers.push(scope.spawn(move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ctx.run(|| -> R<Vec<(usize, J)>> {
+                        ctx.run(|| -> R<Vec<(usize, (J, Vec<String>))>> {
                             let mut results = Vec::new();
                             loop {
                                 let Some((i, action)) = pending.lock().unwrap().next() else {
@@ -505,7 +505,7 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
                     .unwrap_or_else(|_| fail("batch action worker panicked"))
                 }));
             }
-            let mut ordered = vec![J::Null; actions.len()];
+            let mut ordered = vec![(J::Null, vec![]); actions.len()];
             for worker in workers {
                 for (i, value) in worker
                     .join()
@@ -517,10 +517,17 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
             Ok(ordered)
         })?
     };
+    let (results, errors): (Vec<J>, Vec<Vec<String>>) = results.into_iter().unzip();
+    let errors = errors.concat();
+    if !errors.is_empty() {
+        return fail(&errors.join("\n"));
+    }
     Ok(obj([("actions", arr(results))]))
 }
 
-/// `a`: the action's index in the request's `actions`.
+/// `a`: the action's index in the request's `actions`. Returns the action's reply and, in a dry
+/// run, every step's error as `<name>/<version>/<id>: <the step's own error>` (a run stops at the
+/// first instead).
 fn run_action(
     a: usize,
     action: &J,
@@ -528,7 +535,7 @@ fn run_action(
     dry: bool,
     extra_steps: &StepBudget,
     runtime: &crate::server::Runtime,
-) -> R<J> {
+) -> R<(J, Vec<String>)> {
     let name = action["name"].s()?;
     let version = action["version"].s()?;
     let folder = root.join(name).join(version);
@@ -582,6 +589,7 @@ fn run_action(
     let deps = graph(&steps)?;
     let first_score = steps.iter().position(|s| s["op"].s().ok() == Some("score"));
     let mut ordered = vec![J::Null; steps.len()];
+    let mut errors = vec![];
     std::thread::scope(|scope| -> R<()> {
         let (send, recv) = std::sync::mpsc::channel();
         let mut launched = vec![false; steps.len()];
@@ -646,7 +654,14 @@ fn run_action(
             }
             let (i, result) = recv.recv()?;
             active -= 1;
-            let (entry, outcome) = result?;
+            let (entry, outcome) = match result {
+                // an empty record: steps reading this one stay pending and list it in `needs`
+                Err(e) if dry => {
+                    errors.push(format!("{name}/{version}/{}: {e}", steps[i]["id"].s()?));
+                    (obj([]), J::Null)
+                }
+                result => result?,
+            };
             for k in ["product", "cameras", "camera_track", "light_track"] {
                 if let Ok(path) = entry[k].s() {
                     planned.insert(path.to_owned());
@@ -658,11 +673,14 @@ fn run_action(
         Ok(())
     })?;
 
-    Ok(obj([
-        ("name", st(name)),
-        ("version", st(version)),
-        ("steps", arr(ordered)),
-    ]))
+    Ok((
+        obj([
+            ("name", st(name)),
+            ("version", st(version)),
+            ("steps", arr(ordered)),
+        ]),
+        errors,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -856,10 +874,14 @@ fn step_run(
     } else {
         crate::validate(&step)
     };
+    // a dry run's step errors get this prefix where they are collected
     checked.map_err(|e| {
+        if dry {
+            return e;
+        }
         let name = action["name"].s().unwrap_or("?");
         let version = action["version"].s().unwrap_or("?");
-        format!("{name}/{version}/{id}: {e}")
+        format!("{name}/{version}/{id}: {e}").into()
     })?;
     let mut entry = obj([
         ("product", pathval(&product)),
@@ -951,35 +973,55 @@ fn step_run(
     let name = action["name"].s()?;
     let version = action["version"].s()?;
     let mut adjusted = Vec::new();
-    let mut warnings = J::Null;
+    let warnings;
     let mut marks = J::Null;
+    let mut cost = J::Null;
+    // the inputs a dry run cannot check yet: `@` references and files earlier steps write
+    let mut needs = std::collections::BTreeSet::new();
     let status = if dry {
         crate::validate::inputs(&step, planned)?;
-        // job fields alone, so steps still waiting on `@` inputs get it too
-        crate::cost::attach(&mut entry, crate::cost::estimate(&step));
-        fn ready(v: &J, planned: &std::collections::BTreeSet<String>) -> bool {
+        fn pending(
+            v: &J,
+            planned: &std::collections::BTreeSet<String>,
+            out: &mut std::collections::BTreeSet<String>,
+        ) {
             match v {
-                J::Str(s) => s == "@rest" || (!s.starts_with('@') && !planned.contains(s)),
-                J::Arr(v) => v.iter().all(|v| ready(v, planned)),
-                J::Obj(v) => v.values().all(|v| ready(v, planned)),
-                _ => true,
+                J::Str(s) if (s.starts_with('@') && s != "@rest") || planned.contains(s) => {
+                    out.insert(s.clone());
+                }
+                J::Arr(v) => v.iter().for_each(|v| pending(v, planned, out)),
+                J::Obj(v) => v.values().for_each(|v| pending(v, planned, out)),
+                _ => {}
             }
         }
-        if ready(&step, planned) {
+        pending(&step, planned, &mut needs);
+        let plan = if needs.is_empty() {
+            // the step's own dry run, as a single `<op> --dry-run` makes it
             let mut preview = step.clone();
             preview["dry_run"] = J::Bool(true);
-            let plan = dispatch(&preview)?;
+            let (plan, _) = crate::system::stage(|| {
+                dispatch(&preview).map(|p| (p, crate::system::take_adjusted()))
+            });
+            let (plan, rows) = plan?;
+            adjusted = rows;
             entry["result"] = plan["preview"].clone();
-            marks = plan["marks"].clone();
-        } else if dependencies(&step).is_empty() {
-            // inputs are earlier steps' products: the marks that need them stay pending
+            plan
+        } else {
+            // job fields alone: the cost, and the marks that need no earlier product
+            let mut plan = obj([]);
+            crate::cost::attach(&mut plan, crate::cost::estimate(&step));
             let load = |p: &Path| crate::model::Model::load(p).map(std::sync::Arc::new);
-            if let Some((_, _, Some(table))) =
-                crate::bind::resolve(&step, crate::bind::Mode::Plan, &load)?
+            if dependencies(&step).is_empty()
+                && let Some((_, _, Some(table))) =
+                    crate::bind::resolve(&step, crate::bind::Mode::Plan, &load)?
             {
-                marks = table;
+                plan["marks"] = table;
             }
-        }
+            plan
+        };
+        marks = plan["marks"].clone();
+        cost = plan["cost"].clone();
+        warnings = plan["warnings"].clone();
         "planned"
     } else {
         let signature = digest(&step)?;
@@ -1096,6 +1138,12 @@ fn step_run(
     }
     if marks != J::Null {
         outcome["marks"] = marks;
+    }
+    if cost != J::Null {
+        outcome["cost"] = cost;
+    }
+    if !needs.is_empty() {
+        outcome["needs"] = arr(needs.into_iter().map(|s| st(&s)));
     }
     Ok((entry, outcome))
 }
