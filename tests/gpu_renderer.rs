@@ -112,8 +112,9 @@ fn explicit_cpu_and_auto_default_renderer_modes() {
 }
 
 #[test]
-fn concurrent_default_renderer_shots_never_fail() {
-    // Parallel shots share one GL worker; auto must serialize or fall back, never error.
+fn concurrent_default_renderer_sequences_wait_for_the_gpu() {
+    // Parallel shots share one GL worker; an auto sequence waits its turn, it neither errors nor
+    // drops to the far slower CPU path because another shot holds the GPU.
     let tmp = TempDir::new("gpu_concurrent");
     let model = build_test_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
@@ -146,6 +147,11 @@ fn concurrent_default_renderer_shots_never_fail() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
     assert_eq!(stdout.matches(r#""status":"executed""#).count(), 4, "{stdout}");
+    for yaw in [0, 45, 90, 135] {
+        let receipt = tmp.path().join(format!("batch/v{yaw}/v1/steps/seq.receipt.json"));
+        let receipt = fs::read_to_string(receipt).unwrap();
+        assert!(!receipt.contains("GPU busy with another shot"), "{receipt}");
+    }
 }
 
 #[test]
