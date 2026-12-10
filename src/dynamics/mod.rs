@@ -7,9 +7,63 @@ pub mod solver6dof;
 use crate::{
     R, fail,
     json::*,
-    math::V,
+    math::{Q, V},
     model::{Model, World},
 };
+
+/// `x` to 4 significant digits (non-finite stays as it is).
+fn sig4(x: f64) -> f64 {
+    if x == 0. || !x.is_finite() {
+        return x;
+    }
+    let k = 10f64.powi(3 - x.abs().log10().floor() as i32);
+    (x * k).round() / k + 0.
+}
+
+/// `attitude` of a 6-DOF report, measured on the solved `(actor time s, body-to-world rotation)`
+/// samples: per rot_deg angle (q = Rz(z) Ry(y) Rx(x), the request's `rot_deg` convention,
+/// unwrapped over time) its min and max with their times, and the peak angular rate with the
+/// time that step ends.
+pub(crate) fn attitude(samples: impl Iterator<Item = (f64, Q)>) -> J {
+    // per axis (min, its t, max, its t)
+    let mut ext = [(f64::INFINITY, 0., f64::NEG_INFINITY, 0.); 3];
+    let (mut prev, mut rate) = (None::<(f64, Q, [f64; 3])>, (0f64, 0f64));
+    for (t, q) in samples {
+        let (cx, cy, cz) = (q.rot(V(1., 0., 0.)), q.rot(V::Y), q.rot(V(0., 0., 1.)));
+        let mut e = [cy.2.atan2(cz.2), (-cx.2).clamp(-1., 1.).asin(), cx.1.atan2(cx.0)]
+            .map(f64::to_degrees);
+        if let Some((pt, pq, pe)) = prev {
+            for (a, p) in e.iter_mut().zip(pe) {
+                *a -= 360. * ((*a - p) / 360.).round();
+            }
+            let turn = 2. * pq.dot(q).abs().min(1.).acos().to_degrees();
+            if t > pt && turn / (t - pt) > rate.0 {
+                rate = (turn / (t - pt), t);
+            }
+        }
+        for (x, &a) in ext.iter_mut().zip(&e) {
+            if a < x.0 {
+                (x.0, x.1) = (a, t);
+            }
+            if a > x.2 {
+                (x.2, x.3) = (a, t);
+            }
+        }
+        prev = Some((t, q, e));
+    }
+    let rows = ["x", "y", "z"].iter().zip(ext).map(|(name, (lo, tl, hi, th))| {
+        arr([st(name), J::Num(sig4(lo)), J::Num(sig4(tl)), J::Num(sig4(hi)), J::Num(sig4(th))])
+    });
+    obj([
+        (
+            "cols",
+            arr(["rot_deg", "min_deg", "min_t_s", "max_deg", "max_t_s"].map(st)),
+        ),
+        ("rows", arr(rows)),
+        ("peak_rate_deg_s", J::Num(sig4(rate.0))),
+        ("peak_rate_t_s", J::Num(sig4(rate.1))),
+    ])
+}
 
 /// Both 6-DOF solvers keep every step in memory, so a track must fit the job's working-memory
 /// budget (`--mem-mb`); that, not a fixed duration, is their length limit.
