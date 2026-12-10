@@ -3318,7 +3318,8 @@ fn prepare_ext_anchors(
     let mut flight_ms = None;
     for (dst, spec) in anchored.iter_mut().zip(specs) {
         if spec["flight_6dof"] != J::Null {
-            let (anchor, ms) = crate::ext::flight_anchor(&spec["flight_6dof"])?;
+            let (anchor, ms) =
+                crate::ext::flight_anchor(&crate::shot_beats::solver_spec(spec, "flight_6dof")?)?;
             *dst = Some(anchor);
             *flight_ms.get_or_insert(0.0) += ms;
         }
