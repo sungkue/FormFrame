@@ -587,7 +587,7 @@ fn run_tool(args: &[String]) -> R<()> {
         }
         Some("shader-prelude") if args.len() == 1 => {
             print!(
-                "{}// custom_shader.uniforms: one `uniform <float|vec2|vec3|vec4> <key>;` line per key\n\n// your .glsl file (line 1 = first line of the file)\n{}",
+                "{}// custom_shader.uniforms: one `uniform <float|vec2|vec3|vec4> <key>;` line per key your file does not declare\n\n// your .glsl file (line 1 = first line of the file)\n{}",
                 crate::gpu::CUSTOM_FS_PRELUDE,
                 crate::gpu::CUSTOM_FS_MAIN
             );
