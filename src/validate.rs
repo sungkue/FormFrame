@@ -4,6 +4,17 @@ use crate::{
     ops::{CamerasOut, HookFields, Op},
 };
 use std::{collections::BTreeSet, path::Path};
+fn is_type(v: &J, t: &str) -> bool {
+    match t {
+        "string" => v.s().is_ok(),
+        "integer" => v.u().is_ok(),
+        "number" => v.f().is_ok(),
+        "boolean" => matches!(v, J::Bool(_)),
+        "array" => v.items().is_ok(),
+        "object" => v.obj().is_ok(),
+        _ => true,
+    }
+}
 fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     if let Ok(key) = s["$ref"].s() {
         return fields(
@@ -17,25 +28,26 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     if allow_refs && v.s().is_ok_and(|s| s.starts_with('@') && s != "@rest") {
         return Ok(());
     }
-    if let Ok(options) = s["oneOf"].items()
-        && !options
+    if let Ok(options) = s["oneOf"].items() {
+        let errors: Vec<_> = options
             .iter()
-            .any(|a| fields(v, a, defs, name, allow_refs).is_ok())
-    {
-        return fail(&format!(
-            "{name}: value does not match any documented shape; see tool describe"
-        ));
+            .map(|a| (a, fields(v, a, defs, name, allow_refs)))
+            .collect();
+        if errors.iter().all(|(_, r)| r.is_err()) {
+            let mut typed = errors.into_iter().filter(|(a, _)| {
+                let a = a["$ref"].s().map_or(*a, |k| &defs[k.rsplit('/').next().unwrap_or("")]);
+                a["type"].s().is_ok_and(|t| is_type(v, t))
+            });
+            // one shape of the value's own type: its error names the real problem (unknown key, range)
+            return match (typed.next(), typed.next()) {
+                (Some((_, e)), None) => e,
+                _ => fail(&format!(
+                    "{name}: value does not match any documented shape; see tool describe"
+                )),
+            };
+        }
     }
-    let matches = match s["type"].s().unwrap_or("") {
-        "string" => v.s().is_ok(),
-        "integer" => v.u().is_ok(),
-        "number" => v.f().is_ok(),
-        "boolean" => matches!(v, J::Bool(_)),
-        "array" => v.items().is_ok(),
-        "object" => v.obj().is_ok(),
-        _ => true,
-    };
-    if !matches {
+    if !is_type(v, s["type"].s().unwrap_or("")) {
         return fail(&format!(
             "{name}: expected {}; check tool describe",
             s["type"].s()?
@@ -936,6 +948,19 @@ mod tests {
         assert!(clip_edit(r#"{"bake_physics":{"spring_chains":[{"bones":["a"],"Hz":3}]}}"#).is_ok());
         let spring = r#","output":"s.png","frame":0,"spring_chains":[{"bones":["a"]}]"#;
         assert!(request(&shot(spring)).is_ok());
+    }
+
+    #[test]
+    fn one_of_object_shape_names_the_unknown_key() {
+        let score = |config: &str| {
+            let job = format!(r#"{{"op":"score","model":"a.glb","clip":"c","config":{config}}}"#);
+            request(&parse(job.as_bytes()).unwrap())
+        };
+        let err = score(r#"{"allow_fal":true}"#).unwrap_err().to_string();
+        assert!(err.contains("unknown field 'allow_fal'") && err.contains("'allow_fall'"), "{err}");
+        // keys the score and retarget readers take from config
+        assert!(score(r#"{"humanoid_rig":{"pelvis":"Hips"},"chains":[{"bones":["a"]}]}"#).is_ok());
+        assert!(score(r#""qa.json""#).is_ok());
     }
 
     #[test]
