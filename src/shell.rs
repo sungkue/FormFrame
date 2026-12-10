@@ -1996,6 +1996,7 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
 }
 
 pub fn execute(m: &Model, j: &J) -> R<J> {
+    let started = std::time::Instant::now();
     let world = m.world(&m.rest);
     let positions: Vec<Vec<V>> = m.meshes.iter().map(|mesh| mesh.skin(&world)).collect();
     let (lo, hi) = bounds(&positions)?;
@@ -2199,6 +2200,20 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     if let Some(exp) = export_report {
         result["export"] = exp;
     }
+    // every diagnostic view draws each shell layer over the source triangles
+    let (triangles, views) = (geom.indices.len() / 3, outputs.views.len());
+    let cost = crate::cost::entry(
+        &[
+            ("layers", num(cfg.layers)),
+            ("triangles", num(triangles)),
+            ("views", num(views)),
+        ],
+        (cfg.layers * triangles * views) as f64,
+        "triangle_draws",
+        &[("layers", 0.5)],
+        Some(started.elapsed().as_secs_f64()),
+    );
+    crate::cost::attach(&mut result, vec![("shell", cost)]);
     Ok(result)
 }
 

@@ -263,11 +263,10 @@ fn basis(n: V, t: V, b: V) -> (V, V) {
     let bit = n.cross(t);
     (t, if bit.dot(b) < 0. { -bit } else { bit })
 }
-pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
-    let edge_wear = EdgeWear::parse(j)?;
-    let emitted = exported_maps(j)?;
-    let mut work_maps: Vec<&'static str> = emitted.clone();
-    if edge_wear.is_some() {
+/// Maps the bake computes: the exported ones plus the curvature and cavity edge wear reads.
+fn computed_maps(emitted: &[&'static str], edge_wear: bool) -> Vec<&'static str> {
+    let mut work_maps = emitted.to_vec();
+    if edge_wear {
         if !work_maps.contains(&"curvature") {
             work_maps.push("curvature");
         }
@@ -275,15 +274,59 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             work_maps.push("cavity");
         }
     }
-    let need_curv = work_maps.contains(&"curvature");
-    let need_cav = work_maps.contains(&"cavity");
-
+    work_maps
+}
+/// `(size, ao_samples, pad_px)`.
+fn raster(j: &J) -> R<(usize, usize, usize)> {
     let size = j["size"].opt_u(512)?;
     let samples = j["ao_samples"].opt_u(12)?;
     let pad = j["pad_px"].opt_u(4)?;
     if !(64..=2048).contains(&size) || !(4..=64).contains(&samples) || pad > 16 {
         return fail("invalid bake size, ao_samples or pad_px");
     }
+    Ok((size, samples, pad))
+}
+const CAVITY_RAYS: usize = 16;
+/// Rays per texel: the two cage projections, then the AO and cavity hemispheres.
+fn cost(size: usize, samples: usize, work_maps: &[&str], sim_s: Option<f64>) -> J {
+    let ao = if work_maps.contains(&"ao") {
+        samples
+    } else {
+        0
+    };
+    let cavity = if work_maps.contains(&"cavity") {
+        CAVITY_RAYS
+    } else {
+        0
+    };
+    let rays = 2 + ao + cavity;
+    let mut halve = vec![("size", 0.25)];
+    if ao > 0 {
+        halve.push(("ao_samples", (rays as f64 - ao as f64 / 2.) / rays as f64));
+    }
+    crate::cost::entry(
+        &[("texels", num(size * size)), ("rays_per_texel", num(rays))],
+        (size * size * rays) as f64,
+        "ray_casts",
+        &halve,
+        sim_s,
+    )
+}
+/// Dry-run cost: every bake input is a job field.
+pub(crate) fn estimate_cost(j: &J) -> Option<J> {
+    let (size, samples, _) = raster(j).ok()?;
+    let maps = computed_maps(&exported_maps(j).ok()?, j["edge_wear"] != J::Null);
+    Some(cost(size, samples, &maps, None))
+}
+pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
+    let started = std::time::Instant::now();
+    let edge_wear = EdgeWear::parse(j)?;
+    let emitted = exported_maps(j)?;
+    let work_maps = computed_maps(&emitted, edge_wear.is_some());
+    let need_curv = work_maps.contains(&"curvature");
+    let need_cav = work_maps.contains(&"cavity");
+
+    let (size, samples, pad) = raster(j)?;
     let high = load(Path::new(j["high"].s()?))?;
     let low = load(Path::new(j["low"].s()?))?;
     let mat = Materials::load(
@@ -356,7 +399,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             .collect()
     };
     let hemisphere = hemi_dirs(samples);
-    let cav_hemisphere = hemi_dirs(16);
+    let cav_hemisphere = hemi_dirs(CAVITY_RAYS);
     for (m, p) in low.meshes.iter().zip(&positions) {
         let ns = m.skin_normals(&lw);
         let uv = low.uv(
@@ -707,7 +750,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         }
         published.push(path)
     }
-    Ok(obj([
+    let mut result = obj([
         ("size", num(size)),
         (
             "coverage_pct",
@@ -717,7 +760,13 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         ("edge_wear_applied", J::Bool(edge_wear.is_some())),
         ("bytes_embedded", num(bytes)),
         ("png_outputs", arr(sidecars)),
-    ]))
+    ]);
+    let sim_s = started.elapsed().as_secs_f64();
+    crate::cost::attach(
+        &mut result,
+        vec![("bake_maps", cost(size, samples, &work_maps, Some(sim_s)))],
+    );
+    Ok(result)
 }
 
 #[cfg(test)]

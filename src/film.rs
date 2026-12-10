@@ -148,6 +148,8 @@ pub struct Film {
     grain: Option<[f32; 2]>,
     pub lens: Option<LensConfig>,
     pub atmosphere: Option<AtmosphereConfig>,
+    /// Microseconds the CPU atmosphere pass took, summed over frames, for the shot cost report.
+    pub(crate) atmosphere_us: std::sync::atomic::AtomicU64,
 }
 /// An optional effect block that is absent or `false` is not configured; `false` also beats a look_preset's
 /// block, since the merge keeps the job's value (`presets::fill`). Blocks whose absence means an engine
@@ -826,6 +828,7 @@ impl Film {
             grain,
             lens,
             atmosphere,
+            atmosphere_us: Default::default(),
         })
     }
     pub fn has_actor_motion_blur(&self) -> bool {
@@ -1247,9 +1250,13 @@ impl Film {
             if let Some(atmo) = self.atmosphere
                 && let Some(cur_cam) = view.cur_cam
             {
+                let started = std::time::Instant::now();
                 atmosphere::apply_atmosphere_cpu(
                     hdr, z, emission, w, h, &atmo, &cur_cam, view.time,
                 );
+                let us = started.elapsed().as_micros() as u64;
+                self.atmosphere_us
+                    .fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(ol) = &self.outline {
                 apply_outline(hdr, z, normals, mask_id, w, h, &view, ol);

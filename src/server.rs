@@ -597,7 +597,7 @@ impl Runtime {
             if let Some(data) = data {
                 plan["preview"] = data
             }
-
+            crate::cost::attach(&mut plan, crate::cost::estimate(job));
             return Ok(plan);
         }
         let def = match op {

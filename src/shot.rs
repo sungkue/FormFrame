@@ -25,6 +25,7 @@ pub use camera::tracks_only;
 pub(crate) use camera::{SubjectFrame, evaluate_camera, track_vec};
 use output_plan::OutputPlan;
 use renderer::Renderer;
+pub(crate) use report::estimate as estimate_cost;
 use scene::Scene;
 use simulate::Vfx;
 use std::{

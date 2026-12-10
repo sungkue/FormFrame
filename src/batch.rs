@@ -816,6 +816,8 @@ fn step_run(
     let version = action["version"].s()?;
     let status = if dry {
         crate::validate::inputs(&step, planned)?;
+        // job fields alone, so steps still waiting on `@` inputs get it too
+        crate::cost::attach(&mut entry, crate::cost::estimate(&step));
         fn ready(v: &J, planned: &std::collections::BTreeSet<String>) -> bool {
             match v {
                 J::Str(s) => s == "@rest" || (!s.starts_with('@') && !planned.contains(s)),

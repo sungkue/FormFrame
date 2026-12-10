@@ -109,6 +109,9 @@ pub struct Physics {
     cloth: Option<Cloth>,
     wind: V,
     state: State,
+    // `advance` calls and the seconds spent in them, for the cost report
+    steps: usize,
+    sim_s: f64,
 }
 fn ramp(a: f64, b: f64, v: f64) -> f64 {
     crate::timeline::smoothstep(((v - a) / (b - a).max(1e-10)).clamp(0., 1.))
@@ -366,10 +369,43 @@ impl Physics {
             },
             wind,
             state: State::default(),
+            steps: 0,
+            sim_s: 0.0,
         })
     }
     pub fn active(&self) -> bool {
         !self.chains.is_empty() || self.cloth.is_some()
+    }
+    /// Measured cost over the actors that simulate (None when none does). Work counts each
+    /// chain link and each cloth rig once per 120 Hz step; steps follow the shot duration.
+    /// `sim_s` is the solver alone; sampling the animated skeleton per step is not in it.
+    pub fn cost<'a>(all: impl Iterator<Item = &'a Physics>) -> Option<J> {
+        let (mut chains, mut links, mut cloth, mut steps, mut work, mut sim_s) =
+            (0, 0, 0, 0, 0, 0.0);
+        for p in all.filter(|p| p.active()) {
+            let chain_links: usize = p.chains.iter().map(|c| c.links.len()).sum();
+            let rigs = usize::from(p.cloth.is_some());
+            chains += p.chains.len();
+            links += chain_links;
+            cloth += rigs;
+            steps += p.steps;
+            work += p.steps * (chain_links + rigs);
+            sim_s += p.sim_s;
+        }
+        (steps > 0).then(|| {
+            crate::cost::entry(
+                &[
+                    ("chains", num(chains)),
+                    ("links", num(links)),
+                    ("cloth", num(cloth)),
+                    ("steps", num(steps)),
+                ],
+                work as f64,
+                "link_steps",
+                &[("frames", 0.5)],
+                Some(sim_s),
+            )
+        })
     }
     pub fn snapshot_bytes(&self) -> usize {
         std::mem::size_of::<State>()
@@ -380,6 +416,7 @@ impl Physics {
                 .sum::<usize>()
     }
     pub fn advance(&mut self, t: f64, w: &World, p: M) {
+        let started = std::time::Instant::now();
         self.state.u.clear();
         for c in &mut self.chains {
             let probe = p.pt(w[c.anchor].pt(c.probe));
@@ -422,6 +459,8 @@ impl Physics {
         if let Some(c) = &mut self.cloth {
             c.advance(w, p, self.wind, &mut self.state);
         }
+        self.steps += 1;
+        self.sim_s += started.elapsed().as_secs_f64();
     }
     pub fn snapshot(&self) -> State {
         self.state.clone()
