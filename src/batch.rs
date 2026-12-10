@@ -293,10 +293,18 @@ pub fn preflight(j: &J) -> R<()> {
             }
             let op = s["op"].s()?;
             let found = crate::ops::lookup(op);
-            if op == "shot" || found.as_ref().and_then(|o| o.batch_product(&spec["mode"])).is_some() {
+            if op == "shot"
+                || found
+                    .as_ref()
+                    .and_then(|o| o.batch_product(&spec["mode"]))
+                    .is_some()
+            {
                 spec["output"] = st("@planned");
             }
-            if found.and_then(|o| o.def()).is_some_and(|d| d.cameras == CamerasOut::Field) {
+            if found
+                .and_then(|o| o.def())
+                .is_some_and(|d| d.cameras == CamerasOut::Field)
+            {
                 spec["cameras"] = st("@planned");
             }
             if spec["output_json"] != J::Null {

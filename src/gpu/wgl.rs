@@ -1,7 +1,5 @@
 use super::GpuCaps;
-use super::gl::{
-    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_TEXTURE_SIZE, GL_RENDERER, GL_VERSION, Gl,
-};
+use super::gl::{GL_MAX_COLOR_ATTACHMENTS, GL_MAX_TEXTURE_SIZE, GL_RENDERER, GL_VERSION, Gl};
 use std::ffi::{CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 

@@ -2,7 +2,8 @@
 //! Lives above the library render path so library callers and tests never touch `tmp/`.
 //! Fork-join: every worker gets its own shard (ledger, sheets, cells); `--override` fragments overlay a read-only scene.
 use crate::contract_types::{
-    LedgerVerdict, ParamSpec, PatchFragment, ProbeReport, ProbeViolation, RenderAttempt, atomic_write, shard_id_hex,
+    LedgerVerdict, ParamSpec, PatchFragment, ProbeReport, ProbeViolation, RenderAttempt,
+    atomic_write, shard_id_hex,
 };
 use crate::explore::{CellEval, explore, sheet_path};
 use crate::image::Image;
@@ -18,7 +19,21 @@ const PROXY_EDGE: f64 = 256.0;
 /// Shards idle longer than this are pruned on the next run.
 const STALE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Numeric job fields that are framing / bookkeeping, not look parameters.
-const NOT_TUNABLE: &[&str] = &["width", "height", "frame", "start", "end", "fps", "seed", "samples", "threads", "pos", "target", "fov_deg", "background"];
+const NOT_TUNABLE: &[&str] = &[
+    "width",
+    "height",
+    "frame",
+    "start",
+    "end",
+    "fps",
+    "seed",
+    "samples",
+    "threads",
+    "pos",
+    "target",
+    "fov_deg",
+    "background",
+];
 
 /// CLI options of the gate.
 #[derive(Default)]
@@ -45,7 +60,10 @@ pub(crate) struct GateOpts {
 /// Absolute, because explore cell outputs under it are rendered by the daemon, which resolves paths against its own cwd.
 fn root_dir() -> R<PathBuf> {
     let dir = std::env::var_os("FORMFRAME_AUTOTUNE_DIR").filter(|d| !d.is_empty());
-    Ok(std::path::absolute(dir.map_or_else(|| std::env::temp_dir().join("formframe-autotune"), PathBuf::from))?)
+    Ok(std::path::absolute(dir.map_or_else(
+        || std::env::temp_dir().join("formframe-autotune"),
+        PathBuf::from,
+    ))?)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -54,14 +72,24 @@ fn env_flag(name: &str) -> bool {
 
 /// Drops shards idle for over an hour: ledger, explore dir, sheets, and stray temp files.
 fn prune_stale(root: &Path) {
-    let stale = |p: &Path| p.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE);
+    let stale = |p: &Path| {
+        p.metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE)
+    };
     let Ok(entries) = std::fs::read_dir(root.join("ledger")) else {
         return;
     };
     let explore = root.join("explore");
     for p in entries.flatten().map(|e| e.path()).filter(|p| stale(p)) {
         let _ = std::fs::remove_file(&p);
-        let Some(shard) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else {
+        let Some(shard) = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json"))
+        else {
             continue;
         };
         let _ = std::fs::remove_dir_all(explore.join(shard));
@@ -75,7 +103,12 @@ fn prune_stale(root: &Path) {
 }
 
 /// Runs one job through the gate. `send` executes a job and returns the server response.
-pub(crate) fn run(job: &J, job_path: Option<&Path>, opts: &GateOpts, send: &mut dyn FnMut(&J) -> R<J>) -> R<J> {
+pub(crate) fn run(
+    job: &J,
+    job_path: Option<&Path>,
+    opts: &GateOpts,
+    send: &mut dyn FnMut(&J) -> R<J>,
+) -> R<J> {
     let fragments = match &opts.overrides {
         Some(list) => load_overrides(list, opts.scope.as_deref().unwrap_or("inline"))?,
         None => Vec::new(),
@@ -88,10 +121,19 @@ pub(crate) fn run(job: &J, job_path: Option<&Path>, opts: &GateOpts, send: &mut 
     Ok(res)
 }
 
-fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFragment], send: &mut dyn FnMut(&J) -> R<J>) -> R<J> {
+fn gate(
+    job: &J,
+    job_path: Option<&Path>,
+    opts: &GateOpts,
+    fragments: &[PatchFragment],
+    send: &mut dyn FnMut(&J) -> R<J>,
+) -> R<J> {
     let scene = scene_name(job, job_path);
     // A worker's own output path is plumbing, not part of the look it hands to the join.
-    let worker_params: Vec<(String, J)> = fragments.iter().flat_map(|f| f.params.iter().filter(|(k, _)| k != "output").cloned()).collect();
+    let worker_params: Vec<(String, J)> = fragments
+        .iter()
+        .flat_map(|f| f.params.iter().filter(|(k, _)| k != "output").cloned())
+        .collect();
     let axes: Vec<String> = worker_params.iter().map(|(k, _)| k.clone()).collect();
     let shard = shard_id_hex(&scene, opts.scope.as_deref(), &axes);
     let scope = opts.scope.clone().unwrap_or_else(|| shard.clone());
@@ -102,16 +144,30 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
             return fail("--pick-cell needs --out-patch <path>");
         };
         let src = dir.join(format!("cell-{cell}.patch.json"));
-        let bytes = std::fs::read(&src).map_err(|e| format!("no explore cell {cell} for this scene/scope ({}): {e}", src.display()))?;
+        let bytes = std::fs::read(&src).map_err(|e| {
+            format!(
+                "no explore cell {cell} for this scene/scope ({}): {e}",
+                src.display()
+            )
+        })?;
         atomic_write(out, &bytes)?;
-        return Ok(obj([("result", obj([("patch", st(&out.to_string_lossy())), ("cell", J::Num(cell as f64))]))]));
+        return Ok(obj([(
+            "result",
+            obj([
+                ("patch", st(&out.to_string_lossy())),
+                ("cell", J::Num(cell as f64)),
+            ]),
+        )]));
     }
     if job["op"].s().ok() != Some("shot") || job["dry_run"] == J::Bool(true) {
         return send(job);
     }
     let export = |res: &mut J| -> R<()> {
         if let Some(out) = &opts.out_patch {
-            let frag = PatchFragment { scope: scope.clone(), params: worker_params.clone() };
+            let frag = PatchFragment {
+                scope: scope.clone(),
+                params: worker_params.clone(),
+            };
             atomic_write(out, frag.to_json().dump().as_bytes())?;
             res["patch"] = st(&out.to_string_lossy());
         }
@@ -140,18 +196,46 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     let ledger_file = ledger_path(root, &shard);
     let mut book = SessionLedger::load(&ledger_file)?;
     let explore_axes: Option<Vec<ParamSpec>> = match &opts.explore {
-        Some(names) => Some(names.iter().map(|n| specs.iter().find(|s| &s.name == n).cloned().ok_or_else(|| unknown_axis(n, &specs))).collect::<R<_>>()?),
+        Some(names) => Some(
+            names
+                .iter()
+                .map(|n| {
+                    specs
+                        .iter()
+                        .find(|s| &s.name == n)
+                        .cloned()
+                        .ok_or_else(|| unknown_axis(n, &specs))
+                })
+                .collect::<R<_>>()?,
+        ),
         None if opts.is_final => None,
         None => match book.check(&key, hash, &params, &specs) {
             LedgerVerdict::Proceed => None,
-            LedgerVerdict::AutoEscalateExplore { axes, .. } => Some(axes.iter().filter_map(|a| specs.iter().find(|s| &s.name == a).cloned()).collect()),
-            LedgerVerdict::SubJndLocked { best_step, reason } => return Ok(locked("sub_jnd", best_step, &reason, &dir)),
-            LedgerVerdict::OscillationLocked { best_step, reason } => return Ok(locked("oscillation", best_step, &reason, &dir)),
+            LedgerVerdict::AutoEscalateExplore { axes, .. } => Some(
+                axes.iter()
+                    .filter_map(|a| specs.iter().find(|s| &s.name == a).cloned())
+                    .collect(),
+            ),
+            LedgerVerdict::SubJndLocked { best_step, reason } => {
+                return Ok(locked("sub_jnd", best_step, &reason, &dir));
+            }
+            LedgerVerdict::OscillationLocked { best_step, reason } => {
+                return Ok(locked("oscillation", best_step, &reason, &dir));
+            }
         },
     };
     if let Some(axis_specs) = explore_axes {
         let sheet = sheet_path(root, &shard, book.steps(&key));
-        let res = run_explore(job, &dir, &sheet, &scope, &params, &axis_specs, &integers, send)?;
+        let res = run_explore(
+            job,
+            &dir,
+            &sheet,
+            &scope,
+            &params,
+            &axis_specs,
+            &integers,
+            send,
+        )?;
         book.mark_explored(&key, hash);
         book.save(&ledger_file)?;
         return Ok(res);
@@ -170,11 +254,15 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
         res["suggested_patches"] = report.to_json()["suggested_patches"].clone();
     }
     // An identical re-render is not a tuning step: recording it would log a zero residual and lock the next real change.
-    if book.last_params(&key) == Some(params.as_slice()) && book.last_structure_hash(&key) == Some(hash) {
+    if book.last_params(&key) == Some(params.as_slice())
+        && book.last_structure_hash(&key) == Some(hash)
+    {
         return Ok(res);
     }
     let prev = book.steps(&key);
-    let residual = load_frame(&dir.join(format!("step-{prev}.png"))).ok().and_then(|p| residual(&p, &frame));
+    let residual = load_frame(&dir.join(format!("step-{prev}.png")))
+        .ok()
+        .and_then(|p| residual(&p, &frame));
     let step = book.record(RenderAttempt {
         scene_key: key.clone(),
         structure_hash: hash,
@@ -187,7 +275,10 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     if step == prev {
         // History was trimmed from the front: shift checkpoints so step-N keeps matching ledger step N.
         for n in 2..=step {
-            let _ = std::fs::rename(dir.join(format!("step-{n}.png")), dir.join(format!("step-{}.png", n - 1)));
+            let _ = std::fs::rename(
+                dir.join(format!("step-{n}.png")),
+                dir.join(format!("step-{}.png", n - 1)),
+            );
         }
     }
     std::fs::copy(&png, dir.join(format!("step-{step}.png")))?;
@@ -209,10 +300,18 @@ fn tunable_specs(job: &J) -> R<(Vec<ParamSpec>, Vec<String>)> {
             let found = match h.glsl_source() {
                 Some(src) => {
                     let check = shader_contract::shader_check_source(src, &job[field]);
-                    if let Some(e) = check.errors.iter().find(|e| !e.starts_with("unused uniform")) {
+                    if let Some(e) = check
+                        .errors
+                        .iter()
+                        .find(|e| !e.starts_with("unused uniform"))
+                    {
                         return fail(&format!("shader-check {field}: {e}"));
                     }
-                    if declared.is_empty() { check.params } else { declared }
+                    if declared.is_empty() {
+                        check.params
+                    } else {
+                        declared
+                    }
                 }
                 None => declared,
             };
@@ -231,16 +330,25 @@ fn tunable_specs(job: &J) -> R<(Vec<ParamSpec>, Vec<String>)> {
     numeric_leaves(job, "", &mut leaves);
     for (name, v) in leaves {
         if !specs.iter().any(|s| s.name == name) {
-            let mut s = shader_contract::heuristic(name.rsplit('.').next().unwrap_or(&name), Some(v as f64));
+            let mut s = shader_contract::heuristic(
+                name.rsplit('.').next().unwrap_or(&name),
+                Some(v as f64),
+            );
             (s.name, s.default) = (name.clone(), v); // keep the real current value, even outside the heuristic range
             // Widen the heuristic range so the sweep can still move both ways around an out-of-range value.
             if v > s.max {
                 s.max = v * 4.0;
             }
             if v < s.min {
-                s.min = if v > 0.0 { v / 4.0 } else { v - (s.max - s.min) };
+                s.min = if v > 0.0 {
+                    v / 4.0
+                } else {
+                    v - (s.max - s.min)
+                };
             }
-            s.jnd_step = s.jnd_step.max(if s.log_scale { 0.1 * v.abs() } else { 0.0 });
+            s.jnd_step = s
+                .jnd_step
+                .max(if s.log_scale { 0.1 * v.abs() } else { 0.0 });
             // The shot schema's own limits win, so no sweep cell is rejected by validation (e.g. bloom.radius <= 64).
             if let Some(b) = schema.as_ref().and_then(|d| schema_bounds(d, &name)) {
                 (s.min, s.max) = (s.min.max(b.min), s.max.min(b.max));
@@ -276,7 +384,11 @@ fn schema_bounds(desc: &J, path: &str) -> Option<Bounds> {
     let variant = |n: J, want: &[&str]| -> J {
         let n = deref(&n);
         match n["oneOf"].items() {
-            Ok(vs) => vs.iter().map(&deref).find(|v| v["type"].s().is_ok_and(|t| want.contains(&t))).unwrap_or(n.clone()),
+            Ok(vs) => vs
+                .iter()
+                .map(&deref)
+                .find(|v| v["type"].s().is_ok_and(|t| want.contains(&t)))
+                .unwrap_or(n.clone()),
             Err(_) => n,
         }
     };
@@ -296,16 +408,30 @@ fn schema_bounds(desc: &J, path: &str) -> Option<Bounds> {
     let min = num("minimum").or_else(|| num("exclusiveMinimum").map(|x| x + 1e-3));
     let max = num("maximum").or_else(|| num("exclusiveMaximum").map(|x| x - 1e-3));
     let integer = leaf["type"].s().ok() == Some("integer");
-    (min.is_some() || max.is_some() || integer).then(|| Bounds { min: min.unwrap_or(f32::MIN), max: max.unwrap_or(f32::MAX), integer })
+    (min.is_some() || max.is_some() || integer).then(|| Bounds {
+        min: min.unwrap_or(f32::MIN),
+        max: max.unwrap_or(f32::MAX),
+        integer,
+    })
 }
 
 fn unknown_axis(name: &str, specs: &[ParamSpec]) -> Box<dyn std::error::Error + Send + Sync> {
     let names: Vec<&str> = specs.iter().take(12).map(|s| s.name.as_str()).collect();
-    format!("unknown --explore axis {name}; tunable: {}", names.join(", ")).into()
+    format!(
+        "unknown --explore axis {name}; tunable: {}",
+        names.join(", ")
+    )
+    .into()
 }
 
 fn numeric_leaves(j: &J, path: &str, out: &mut Vec<(String, f32)>) {
-    let key = |k: &str| if path.is_empty() { k.to_string() } else { format!("{path}.{k}") };
+    let key = |k: &str| {
+        if path.is_empty() {
+            k.to_string()
+        } else {
+            format!("{path}.{k}")
+        }
+    };
     match j {
         J::Num(v) if !path.is_empty() => out.push((path.to_string(), *v as f32)),
         J::Obj(m) => {
@@ -327,12 +453,20 @@ fn numeric_leaves(j: &J, path: &str, out: &mut Vec<(String, f32)>) {
 fn scene_name(job: &J, job_path: Option<&Path>) -> String {
     match job_path {
         Some(p) => p.to_string_lossy().into_owned(),
-        None => Path::new(job["output"].s().unwrap_or("stdin")).file_stem().map_or("stdin".into(), |s| s.to_string_lossy().into_owned()),
+        None => Path::new(job["output"].s().unwrap_or("stdin"))
+            .file_stem()
+            .map_or("stdin".into(), |s| s.to_string_lossy().into_owned()),
     }
 }
 
 fn first_png(res: &J) -> Option<PathBuf> {
-    res["result"]["outputs"].items().ok()?.iter().filter_map(|o| o.s().ok()).find(|p| p.to_ascii_lowercase().ends_with(".png")).map(PathBuf::from)
+    res["result"]["outputs"]
+        .items()
+        .ok()?
+        .iter()
+        .filter_map(|o| o.s().ok())
+        .find(|p| p.to_ascii_lowercase().ends_with(".png"))
+        .map(PathBuf::from)
 }
 
 struct Frame {
@@ -343,7 +477,11 @@ struct Frame {
 
 fn load_frame(p: &Path) -> R<Frame> {
     let d = decode_png_rgba(&std::fs::read(p)?)?;
-    Ok(Frame { w: d.w, h: d.h, rgba: d.rgba })
+    Ok(Frame {
+        w: d.w,
+        h: d.h,
+        rgba: d.rgba,
+    })
 }
 
 /// The shot's own probe verdict (judged in-process on its frame buffers) plus patches for the tunable params.
@@ -351,19 +489,31 @@ fn shot_report(res: &J, specs: &[ParamSpec]) -> Option<ProbeReport> {
     let violations = probe::parse_violations(&res["result"]["probe"])?;
     let params: Vec<(ParamSpec, f32)> = specs.iter().map(|s| (s.clone(), s.default)).collect();
     let suggested_patches = probe::suggest_patches(&violations, &params);
-    Some(ProbeReport { violations, suggested_patches })
+    Some(ProbeReport {
+        violations,
+        suggested_patches,
+    })
 }
 
 fn residual(a: &Frame, b: &Frame) -> Option<f32> {
     (a.w == b.w && a.h == b.h).then(|| {
-        let sum: u64 = a.rgba.iter().zip(&b.rgba).map(|(x, y)| x.abs_diff(*y) as u64).sum();
+        let sum: u64 = a
+            .rgba
+            .iter()
+            .zip(&b.rgba)
+            .map(|(x, y)| x.abs_diff(*y) as u64)
+            .sum();
         sum as f32 / (a.rgba.len().max(1) as f32 * 255.0)
     })
 }
 
 /// Visibility objective: luma standard deviation in [0,1].
 fn luma_contrast(f: &Frame) -> f32 {
-    let l: Vec<f32> = f.rgba.chunks_exact(4).map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0).collect();
+    let l: Vec<f32> = f
+        .rgba
+        .chunks_exact(4)
+        .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0)
+        .collect();
     let n = l.len().max(1) as f32;
     let m = l.iter().sum::<f32>() / n;
     (l.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt()
@@ -412,8 +562,17 @@ fn run_explore(
     send: &mut dyn FnMut(&J) -> R<J>,
 ) -> R<J> {
     std::fs::create_dir_all(dir)?;
-    let snap = |name: &str, v: f32| if integers.iter().any(|n| n == name) { v.round() } else { v };
-    let (w, h) = (job["width"].f().unwrap_or(960.0), job["height"].f().unwrap_or(540.0));
+    let snap = |name: &str, v: f32| {
+        if integers.iter().any(|n| n == name) {
+            v.round()
+        } else {
+            v
+        }
+    };
+    let (w, h) = (
+        job["width"].f().unwrap_or(960.0),
+        job["height"].f().unwrap_or(540.0),
+    );
     let s = (PROXY_EDGE / w.max(h)).min(1.0);
     let mut cell = 0usize;
     let mut eval = |params: &[(String, f32)]| -> CellEval {
@@ -425,15 +584,36 @@ fn run_explore(
         j["width"] = J::Num((w * s).round().max(16.0));
         j["height"] = J::Num((h * s).round().max(16.0));
         j["output"] = st(&dir.join(format!("cell-{cell}.png")).to_string_lossy());
-        let shot = send(&j).ok().and_then(|r| Some((shot_report(&r, axes)?, load_frame(&first_png(&r)?).ok()?)));
+        let shot = send(&j)
+            .ok()
+            .and_then(|r| Some((shot_report(&r, axes)?, load_frame(&first_png(&r)?).ok()?)));
         let Some((report, f)) = shot else {
-            let report = ProbeReport { violations: vec![ProbeViolation { code: "RENDER_FAILED", score: 1.0, detail: String::new() }], suggested_patches: vec![] };
-            return CellEval { report, score: f32::MIN, thumb: None };
+            let report = ProbeReport {
+                violations: vec![ProbeViolation {
+                    code: "RENDER_FAILED",
+                    score: 1.0,
+                    detail: String::new(),
+                }],
+                suggested_patches: vec![],
+            };
+            return CellEval {
+                report,
+                score: f32::MIN,
+                thumb: None,
+            };
         };
         let score = luma_contrast(&f) - report.violations.iter().map(|v| v.score).sum::<f32>();
         let mut thumb = Image::new(f.w, f.h);
-        thumb.rgb = f.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-        CellEval { report, score, thumb: Some(thumb) }
+        thumb.rgb = f
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        CellEval {
+            report,
+            score,
+            thumb: Some(thumb),
+        }
     };
     let mut result = explore(base, axes, &mut eval);
     // Report exactly what was rendered: integer schema fields were snapped for each cell.
@@ -451,7 +631,10 @@ fn run_explore(
     result.sheet.save(sheet)?;
     // Every cell is exported as a fragment so `--pick-cell N --out-patch P` never needs to edit scene.json.
     result.write_cell_patches(dir, scope)?;
-    Ok(obj([("result", obj([("auto_explore", result.to_json(&sheet.to_string_lossy()))]))]))
+    Ok(obj([(
+        "result",
+        obj([("auto_explore", result.to_json(&sheet.to_string_lossy()))]),
+    )]))
 }
 
 #[cfg(test)]
@@ -487,21 +670,34 @@ mod tests {
         let mut reg = ExtensionRegistry::new();
         reg.register_render(Exhaust(GLSL));
         let (specs, _) = with_test_registry(reg, || tunable_specs(&job()).unwrap());
-        let gain = specs.iter().find(|s| s.name == "exhaust_glow.glow_gain").expect("reflected uniform");
+        let gain = specs
+            .iter()
+            .find(|s| s.name == "exhaust_glow.glow_gain")
+            .expect("reflected uniform");
         assert!(gain.log_scale && gain.default == 3.0);
         assert!(!specs.iter().any(|s| s.name.ends_with("time")));
-        assert!(specs.iter().any(|s| s.name == "bloom.intensity"), "job leaves are tunable too");
-        let res = parse(br#"{"result":{"probe":{"CHROMATIC_SKEW":0.4,"ISOTROPIC_HALO_BLEED":1.1}}}"#).unwrap();
+        assert!(
+            specs.iter().any(|s| s.name == "bloom.intensity"),
+            "job leaves are tunable too"
+        );
+        let res =
+            parse(br#"{"result":{"probe":{"CHROMATIC_SKEW":0.4,"ISOTROPIC_HALO_BLEED":1.1}}}"#)
+                .unwrap();
         let report = shot_report(&res, &specs).unwrap();
         let codes: Vec<&str> = report.violations.iter().map(|v| v.code).collect();
-        assert!(codes.contains(&"CHROMATIC_SKEW") && codes.contains(&"ISOTROPIC_HALO_BLEED"), "{codes:?}");
+        assert!(
+            codes.contains(&"CHROMATIC_SKEW") && codes.contains(&"ISOTROPIC_HALO_BLEED"),
+            "{codes:?}"
+        );
         assert!(!report.suggested_patches.is_empty() && report.suggested_patches.len() <= 2);
     }
 
     #[test]
     fn broken_hook_glsl_fails_before_gpu() {
         let mut reg = ExtensionRegistry::new();
-        reg.register_render(Exhaust("uniform float glow_gain;\nvoid main() { float a = glow_gain;\n"));
+        reg.register_render(Exhaust(
+            "uniform float glow_gain;\nvoid main() { float a = glow_gain;\n",
+        ));
         assert!(with_test_registry(reg, || tunable_specs(&job())).is_err());
     }
 
@@ -527,5 +723,4 @@ mod tests {
         assert!(i.min >= 0.0);
         assert!(integers.is_empty());
     }
-
 }

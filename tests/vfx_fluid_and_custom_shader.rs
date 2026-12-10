@@ -1,6 +1,6 @@
 mod common;
 use common::png::write_png_rgba;
-use common::{esc_path as jstr, mae_rgb, png::decode_png_rgb24, run_cli, TempDir};
+use common::{TempDir, esc_path as jstr, mae_rgb, png::decode_png_rgb24, run_cli};
 use std::{fs, path::Path};
 
 // This file's runs keep `--cpu-pct 100` (no CPU cap, full thread count), as before the shared harness.
@@ -44,7 +44,6 @@ fn has_gpu(dir: &Path) -> bool {
     ));
     res.contains(r#""renderer":"gpu""#)
 }
-
 
 fn write_quad_glb(
     path: &Path,
@@ -396,6 +395,11 @@ fn noise_glsl_compiles() {
     let shader = dir.path().join("noise.glsl");
     fs::write(&shader, format!("{}\nvec4 shade_custom() {{ return vec4(vec3(ff_fbm(1u, vec3(0.2), 2, 2.0, 0.5)), 1.0); }}", formframe::noise::GLSL)).unwrap();
     let output = dir.path().join("noise.png");
-    run_json(&format!(r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}"}}}}],"output":"{}"}}"#, jstr(&model), jstr(&shader), jstr(&output)));
+    run_json(&format!(
+        r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}"}}}}],"output":"{}"}}"#,
+        jstr(&model),
+        jstr(&shader),
+        jstr(&output)
+    ));
     assert!(output.exists());
 }

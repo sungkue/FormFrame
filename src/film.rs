@@ -927,7 +927,9 @@ impl Film {
         }
         let linear = srgb_table();
         if let Some(ends) = self.gradient {
-            return EnvSource::Gradient(ends.map(|rgb| rgb.map(|v| linear[v as usize] as f64).into()));
+            return EnvSource::Gradient(
+                ends.map(|rgb| rgb.map(|v| linear[v as usize] as f64).into()),
+            );
         }
         self.background.as_ref().map_or(EnvSource::STUDIO, |img| {
             EnvSource::Gradient([0, img.h - 1].map(|y| {

@@ -1470,10 +1470,12 @@ impl Effects {
                 0.6
             })?;
 
-            let child_life = e["sub_emitters"].list()?.iter().try_fold(
-                0.0_f64,
-                |max, sub| -> R<f64> { Ok(max.max(sub["emitter"]["life_s"].opt_f(0.85)?)) },
-            )?;
+            let child_life = e["sub_emitters"]
+                .list()?
+                .iter()
+                .try_fold(0.0_f64, |max, sub| -> R<f64> {
+                    Ok(max.max(sub["emitter"]["life_s"].opt_f(0.85)?))
+                })?;
 
             if let Some(spec) = link {
                 let on = SubOn::parse(&spec["on"])?;

@@ -1,6 +1,11 @@
 mod common;
 
-use common::{TempDir, extract_str, json_quote, png::decode_png_rgb24, run_json};
+use common::{
+    TempDir, extract_str,
+    glb::{PbrMat, SceneGlbBuilder},
+    png::decode_png_rgb24,
+    run_json,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -22,16 +27,18 @@ fn has_gpu(dir: &Path, model_s: &str) -> bool {
 
 fn build_exterior_scene(dir: &Path) -> PathBuf {
     let glb = dir.join("exterior_rig.glb");
-    let forma = r#"
-plinth = box(1.8, 0.2, 1.8) | move(0, 0.1, 0) | mat("stone", color=(0.35, 0.36, 0.38), metallic=0.0, roughness=0.85)
-monolith = box(0.6, 1.6, 0.6) | bevel(sharp, 0.04) | move(0, 1.0, 0) | mat("hull", color=(0.68, 0.72, 0.76), metallic=0.88, roughness=0.22)
-s = plinth | add(monolith)
-"#;
-    run_json(&format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
-        glb.to_string_lossy().replace('\\', "\\\\"),
-        json_quote(forma)
-    ));
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0, 0.1, 0.0],
+        [1.8, 0.2, 1.8],
+        &PbrMat::new("stone", [0.35, 0.36, 0.38], 0.0, 0.85),
+    );
+    b.add_box(
+        [0.0, 1.0, 0.0],
+        [0.6, 1.6, 0.6],
+        &PbrMat::new("hull", [0.68, 0.72, 0.76], 0.88, 0.22),
+    );
+    fs::write(&glb, b.build()).unwrap();
     glb
 }
 
@@ -162,14 +169,15 @@ fn volumetric_clouds_and_ground_shadows_respond_to_params() {
 fn hero_metal_glint_cap_suppresses_blowout() {
     let tmp = TempDir::new("phase2_metal");
     let glb = tmp.path().join("metal_sphere.glb");
-    let forma = r#"
-s = sphere(0.95) | mat("chrome", color=(0.82, 0.84, 0.88), metallic=0.95, roughness=0.06)
-"#;
-    run_json(&format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
-        glb.to_string_lossy().replace('\\', "\\\\"),
-        json_quote(forma)
-    ));
+    let mut b = SceneGlbBuilder::new();
+    b.add_sphere(
+        [0.0, 0.0, 0.0],
+        0.95,
+        24,
+        36,
+        &PbrMat::new("chrome", [0.82, 0.84, 0.88], 0.95, 0.06),
+    );
+    fs::write(&glb, b.build()).unwrap();
     let model_s = glb.to_string_lossy().replace('\\', "\\\\");
     let gpu_ok = has_gpu(tmp.path(), &model_s);
 

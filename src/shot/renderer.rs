@@ -44,10 +44,10 @@ impl Renderer {
             || scene.film.atmosphere.is_some()
             || scene.terrain_built.is_some()
             || !scene.instance_groups.is_empty()
-            || j["vfx_particles"] != J::Null;
+            || j["vfx_particles"].list().is_ok_and(|l| !l.is_empty());
         let gpu_wait_s = std::env::var("FORMFRAME_GPU_WAIT_S")
             .ok()
-            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(60);
         let cpu = |reason: String| Self::Cpu {
             fallback: Some(reason),

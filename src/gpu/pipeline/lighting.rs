@@ -9,16 +9,18 @@ pub(super) fn upload_env_mips(gl: &Gl, shot: &mut ActiveShot, input: &GpuFrameIn
         {
             gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
             for (lvl, (lw, lh, px)) in levels.iter().enumerate() {
-                gl.tex_image_2d(
-                    GL_TEXTURE_2D,
-                    lvl as i32,
-                    GL_RGB32F,
-                    *lw,
-                    *lh,
-                    GL_RGB,
-                    GL_FLOAT,
-                    px.as_ptr().cast(),
-                );
+                unsafe {
+                    gl.tex_image_2d(
+                        GL_TEXTURE_2D,
+                        lvl as i32,
+                        GL_RGB32F,
+                        *lw,
+                        *lh,
+                        GL_RGB,
+                        GL_FLOAT,
+                        px.as_ptr().cast(),
+                    );
+                }
             }
             shot.env_max_lod = (levels.len() - 1) as f32;
             gl.tex_param_i(

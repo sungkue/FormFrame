@@ -156,7 +156,11 @@ impl GateIssue {
         // `metric` stays for batch/clip-edit consumers and Stage 2/3 callers.
         out["metric"] = st(&self.metric);
         if !self.target.is_empty() {
-            let key = if self.target_is_pair { "pair" } else { "target" };
+            let key = if self.target_is_pair {
+                "pair"
+            } else {
+                "target"
+            };
             out[key] = st(&self.target);
         }
         let merged = match frame_str_override {

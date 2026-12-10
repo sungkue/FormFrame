@@ -28,9 +28,11 @@ pub fn compute_structure_hash(src: &str) -> u64 {
             i += 1;
             continue;
         }
-        let signed = (c == b'+' || c == b'-') && matches!(prev, None | Some(b'[' | b'(' | b',' | b':' | b'='));
+        let signed = (c == b'+' || c == b'-')
+            && matches!(prev, None | Some(b'[' | b'(' | b',' | b':' | b'='));
         let num_at = if signed { i + 1 } else { i };
-        let starts_num = is_digit_at(num_at) || (s.get(num_at) == Some(&b'.') && is_digit_at(num_at + 1));
+        let starts_num =
+            is_digit_at(num_at) || (s.get(num_at) == Some(&b'.') && is_digit_at(num_at + 1));
         if starts_num {
             i = num_at;
             if s[i] == b'0' && matches!(s.get(i + 1), Some(b'x' | b'X')) {
@@ -43,7 +45,11 @@ pub fn compute_structure_hash(src: &str) -> u64 {
                     i += 1;
                 }
                 if matches!(s.get(i), Some(b'e' | b'E')) {
-                    let j = if matches!(s.get(i + 1), Some(b'+' | b'-')) { i + 2 } else { i + 1 };
+                    let j = if matches!(s.get(i + 1), Some(b'+' | b'-')) {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
                     if is_digit_at(j) {
                         i = j;
                         while is_digit_at(i) {
@@ -58,7 +64,10 @@ pub fn compute_structure_hash(src: &str) -> u64 {
             out.push(b'#');
             prev = Some(b'#');
         } else if c.is_ascii_alphabetic() || c == b'_' {
-            while s.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            while s
+                .get(i)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
                 out.push(s[i]);
                 i += 1;
             }
@@ -118,7 +127,10 @@ fn changed(a: &[(String, f32)], b: &[(String, f32)]) -> Vec<String> {
 
 /// Just-noticeable step of `n`: the spec's, else 5% of the previous value (1e-6 floor).
 fn jnd_of(specs: &[ParamSpec], n: &str, prev: f32) -> f32 {
-    specs.iter().find(|s| s.name == n).map_or((0.05 * prev.abs()).max(1e-6), |s| s.jnd_step)
+    specs
+        .iter()
+        .find(|s| s.name == n)
+        .map_or((0.05 * prev.abs()).max(1e-6), |s| s.jnd_step)
 }
 
 fn composite(a: &RenderAttempt) -> f32 {
@@ -137,7 +149,10 @@ fn best_step(h: &[RenderAttempt]) -> u32 {
 }
 
 fn attempt_to_json(a: &RenderAttempt) -> J {
-    let params = arr(a.params.iter().map(|(n, v)| arr(vec![st(n), J::Num(*v as f64)])));
+    let params = arr(a
+        .params
+        .iter()
+        .map(|(n, v)| arr(vec![st(n), J::Num(*v as f64)])));
     let residual = a.residual.map_or(J::Null, |r| J::Num(r as f64));
     obj([
         ("params", params),
@@ -204,7 +219,11 @@ impl SessionLedger {
         };
         let mut scenes = BTreeMap::new();
         for (key, list) in root["scenes"].obj()? {
-            let attempts = list.items()?.iter().map(|a| attempt_from_json(key, a)).collect::<R<Vec<_>>>()?;
+            let attempts = list
+                .items()?
+                .iter()
+                .map(|a| attempt_from_json(key, a))
+                .collect::<R<Vec<_>>>()?;
             scenes.insert(key.clone(), attempts);
         }
         let mut explored = BTreeMap::new();
@@ -234,7 +253,14 @@ impl SessionLedger {
         let explored = self
             .explored
             .iter()
-            .map(|(k, v)| (k.clone(), arr(v.iter().map(|(h, s)| arr(vec![st(&format!("{h:016x}")), J::Num(*s as f64)])))))
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    arr(v
+                        .iter()
+                        .map(|(h, s)| arr(vec![st(&format!("{h:016x}")), J::Num(*s as f64)]))),
+                )
+            })
             .collect();
         let text = obj([("scenes", J::Obj(scenes)), ("explored", J::Obj(explored))]).dump();
         atomic_write(path, text.as_bytes())
@@ -242,7 +268,13 @@ impl SessionLedger {
 
     /// Verdict for a render about to run with `params` on `scene_key`. `specs` may be empty (5% JND fallback).
     /// Only the trailing run of attempts with `structure_hash` counts; a different hash is a creative change and always proceeds.
-    pub fn check(&self, scene_key: &str, structure_hash: u64, params: &[(String, f32)], specs: &[ParamSpec]) -> LedgerVerdict {
+    pub fn check(
+        &self,
+        scene_key: &str,
+        structure_hash: u64,
+        params: &[(String, f32)],
+        specs: &[ParamSpec],
+    ) -> LedgerVerdict {
         let Some(h) = self.scenes.get(scene_key).filter(|h| !h.is_empty()) else {
             return LedgerVerdict::Proceed;
         };
@@ -254,16 +286,28 @@ impl SessionLedger {
         if delta.is_empty() {
             return LedgerVerdict::Proceed;
         }
-        let run = &h[h.iter().rposition(|a| a.structure_hash != structure_hash).map_or(0, |i| i + 1)..];
-        let marks: Vec<u32> = self.explored.get(scene_key).into_iter().flatten().filter(|(mh, _)| *mh == structure_hash).map(|(_, m)| *m).collect();
+        let run = &h[h
+            .iter()
+            .rposition(|a| a.structure_hash != structure_hash)
+            .map_or(0, |i| i + 1)..];
+        let marks: Vec<u32> = self
+            .explored
+            .get(scene_key)
+            .into_iter()
+            .flatten()
+            .filter(|(mh, _)| *mh == structure_hash)
+            .map(|(_, m)| *m)
+            .collect();
 
         // Sub-JND: humanly invisible. Two consecutive near-identical frames, or every change under half a JND.
         let tiny = |a: &RenderAttempt| a.residual.is_some_and(|r| r < RESIDUAL_LOCK);
         let flat_frames = run.len() >= 2 && run[run.len() - 2..].iter().all(tiny);
-        let below_half_jnd = delta.iter().all(|n| match (get(&last.params, n), get(params, n)) {
-            (Some(p), Some(v)) => (v - p).abs() < 0.5 * jnd_of(specs, n, p),
-            _ => false,
-        });
+        let below_half_jnd = delta
+            .iter()
+            .all(|n| match (get(&last.params, n), get(params, n)) {
+                (Some(p), Some(v)) => (v - p).abs() < 0.5 * jnd_of(specs, n, p),
+                _ => false,
+            });
         if flat_frames || below_half_jnd {
             return LedgerVerdict::SubJndLocked {
                 best_step: best_step(h),
@@ -294,12 +338,25 @@ impl SessionLedger {
 
             // Repeated small manual retries (two fresh ones since the last explore): hand the search to explore.
             let prev = changed(&a.params, &last.params);
-            if !marks.iter().any(|&m| m >= ia) && (1..=3).contains(&prev.len()) && (1..=3).contains(&delta.len()) {
-                let mut axes: Vec<String> = prev.iter().filter(|n| delta.contains(n)).cloned().collect();
-                axes.extend(prev.iter().chain(delta.iter()).filter(|n| !axes.contains(n)).cloned().collect::<std::collections::BTreeSet<_>>());
+            if !marks.iter().any(|&m| m >= ia)
+                && (1..=3).contains(&prev.len())
+                && (1..=3).contains(&delta.len())
+            {
+                let mut axes: Vec<String> =
+                    prev.iter().filter(|n| delta.contains(n)).cloned().collect();
+                axes.extend(
+                    prev.iter()
+                        .chain(delta.iter())
+                        .filter(|n| !axes.contains(n))
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>(),
+                );
                 axes.truncate(2);
                 return LedgerVerdict::AutoEscalateExplore {
-                    reason: format!("Repeated manual tweaks of {}; let explore search these axes.", axes.join(", ")),
+                    reason: format!(
+                        "Repeated manual tweaks of {}; let explore search these axes.",
+                        axes.join(", ")
+                    ),
                     axes,
                 };
             }
@@ -322,7 +379,10 @@ impl SessionLedger {
     }
     /// Params of the latest render of a scene.
     pub fn last_params(&self, scene_key: &str) -> Option<&[(String, f32)]> {
-        self.scenes.get(scene_key)?.last().map(|a| a.params.as_slice())
+        self.scenes
+            .get(scene_key)?
+            .last()
+            .map(|a| a.params.as_slice())
     }
     /// Appends a finished render; returns its 1-based step number within the scene.
     /// Structure hash of the latest render of a scene.
@@ -354,12 +414,35 @@ mod tests {
         vec![("a".to_string(), v)]
     }
 
-    fn att(key: &str, hash: u64, params: Vec<(String, f32)>, residual: Option<f32>, objective: f32, side_effect: f32) -> RenderAttempt {
-        RenderAttempt { scene_key: key.into(), structure_hash: hash, params, residual, objective, side_effect }
+    fn att(
+        key: &str,
+        hash: u64,
+        params: Vec<(String, f32)>,
+        residual: Option<f32>,
+        objective: f32,
+        side_effect: f32,
+    ) -> RenderAttempt {
+        RenderAttempt {
+            scene_key: key.into(),
+            structure_hash: hash,
+            params,
+            residual,
+            objective,
+            side_effect,
+        }
     }
 
     fn spec(name: &str, jnd: f32) -> ParamSpec {
-        ParamSpec { name: name.into(), min: 0.0, max: 10.0, default: 1.0, jnd_step: jnd, log_scale: false, cost: CostTier::UniformHot, auto_inferred: false }
+        ParamSpec {
+            name: name.into(),
+            min: 0.0,
+            max: 10.0,
+            default: 1.0,
+            jnd_step: jnd,
+            log_scale: false,
+            cost: CostTier::UniformHot,
+            auto_inferred: false,
+        }
     }
 
     #[test]
@@ -378,7 +461,9 @@ mod tests {
         assert_eq!(l.check("s", H, &p(2.0), &[]), LedgerVerdict::Proceed);
         assert_eq!(l.record(att("s", H, p(2.0), Some(0.2), 0.6, 0.1)), 2);
         match l.check("s", H, &p(3.0), &[]) {
-            LedgerVerdict::AutoEscalateExplore { axes, .. } => assert_eq!(axes, vec!["a".to_string()]),
+            LedgerVerdict::AutoEscalateExplore { axes, .. } => {
+                assert_eq!(axes, vec!["a".to_string()])
+            }
             v => panic!("unexpected {v:?}"),
         }
     }
@@ -387,12 +472,21 @@ mod tests {
     fn sub_jnd_by_delta_and_by_residual() {
         let mut l = SessionLedger::default();
         l.record(att("s", H, p(1.0), None, 0.5, 0.1));
-        assert!(matches!(l.check("s", H, &p(1.04), &[spec("a", 0.1)]), LedgerVerdict::SubJndLocked { best_step: 1, .. }));
+        assert!(matches!(
+            l.check("s", H, &p(1.04), &[spec("a", 0.1)]),
+            LedgerVerdict::SubJndLocked { best_step: 1, .. }
+        ));
         // Between 0.5*jnd and jnd is no longer locked.
-        assert_eq!(l.check("s", H, &p(1.07), &[spec("a", 0.1)]), LedgerVerdict::Proceed);
+        assert_eq!(
+            l.check("s", H, &p(1.07), &[spec("a", 0.1)]),
+            LedgerVerdict::Proceed
+        );
         l.record(att("s", H, p(1.5), Some(0.001), 0.5, 0.1));
         l.record(att("s", H, p(2.0), Some(0.001), 0.5, 0.1));
-        assert!(matches!(l.check("s", H, &p(5.0), &[]), LedgerVerdict::SubJndLocked { best_step: 1, .. }));
+        assert!(matches!(
+            l.check("s", H, &p(5.0), &[]),
+            LedgerVerdict::SubJndLocked { best_step: 1, .. }
+        ));
     }
 
     #[test]
@@ -407,8 +501,14 @@ mod tests {
             l.record(att("s", H, p(2.0), None, 0.5, 0.1));
             l
         };
-        assert!(matches!(build(true).check("s", H, &p(1.0), &[]), LedgerVerdict::OscillationLocked { best_step: 1, .. }));
-        assert!(!matches!(build(false).check("s", H, &p(1.0), &[]), LedgerVerdict::OscillationLocked { .. }));
+        assert!(matches!(
+            build(true).check("s", H, &p(1.0), &[]),
+            LedgerVerdict::OscillationLocked { best_step: 1, .. }
+        ));
+        assert!(!matches!(
+            build(false).check("s", H, &p(1.0), &[]),
+            LedgerVerdict::OscillationLocked { .. }
+        ));
     }
 
     #[test]
@@ -417,7 +517,10 @@ mod tests {
         l.record(att("s", H, p(1.0), None, 0.5, 0.1));
         l.record(att("s", H, p(2.0), Some(0.001), 0.5, 0.1));
         l.record(att("s", H, p(3.0), Some(0.001), 0.5, 0.1));
-        assert!(matches!(l.check("s", H, &p(9.0), &[]), LedgerVerdict::SubJndLocked { .. }));
+        assert!(matches!(
+            l.check("s", H, &p(9.0), &[]),
+            LedgerVerdict::SubJndLocked { .. }
+        ));
         assert_eq!(l.check("s", H + 1, &p(9.0), &[]), LedgerVerdict::Proceed);
     }
 
@@ -435,7 +538,14 @@ mod tests {
         let mut l = SessionLedger::default();
         let big = 0xdead_beef_0000_0001_u64;
         for i in 0..40 {
-            l.record(att("s", big, p(i as f32), if i == 0 { None } else { Some(0.5) }, 0.5, 0.25));
+            l.record(att(
+                "s",
+                big,
+                p(i as f32),
+                if i == 0 { None } else { Some(0.5) },
+                0.5,
+                0.25,
+            ));
         }
         l.mark_explored("s", big);
         assert_eq!(l.scenes["s"].len(), HISTORY_CAP);
@@ -443,7 +553,10 @@ mod tests {
         let path = dir.join("sub").join("ledger.json");
         l.save(&path).unwrap();
         assert_eq!(SessionLedger::load(&path).unwrap(), l);
-        assert_eq!(SessionLedger::load(&dir.join("missing.json")).unwrap(), SessionLedger::default());
+        assert_eq!(
+            SessionLedger::load(&dir.join("missing.json")).unwrap(),
+            SessionLedger::default()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -466,11 +579,22 @@ mod tests {
             }
         });
         for sh in &shards[..4] {
-            assert_eq!(SessionLedger::load(&ledger_path(&dir, sh)).unwrap().steps("s"), 20);
+            assert_eq!(
+                SessionLedger::load(&ledger_path(&dir, sh))
+                    .unwrap()
+                    .steps("s"),
+                20
+            );
         }
-        let n = SessionLedger::load(&ledger_path(&dir, &shards[4])).unwrap().steps("s");
+        let n = SessionLedger::load(&ledger_path(&dir, &shards[4]))
+            .unwrap()
+            .steps("s");
         assert!((1..=32).contains(&n), "shared shard steps {n}");
-        let stray = std::fs::read_dir(dir.join("ledger")).unwrap().filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "tmp")).count();
+        let stray = std::fs::read_dir(dir.join("ledger"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .count();
         assert_eq!(stray, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -659,8 +659,7 @@ impl FirstPersonConfig {
             &cam["show_fp_camera"]
         };
         let show_obj = matches!(show_val, J::Obj(_)).then_some(show_val);
-        let show_gizmo = !active
-            && (show_val == &J::Bool(true) || show_obj.is_some());
+        let show_gizmo = !active && (show_val == &J::Bool(true) || show_obj.is_some());
 
         let src = show_obj.unwrap_or(cam);
         let attach_bone = src["attach_bone"]
@@ -859,17 +858,18 @@ pub(crate) fn compute_fp_cull_masks(
         }
         for (idx, name) in m.names.iter().enumerate() {
             let low = crate::rig::strip_rig_prefix(name).to_ascii_lowercase();
-            if ["head", "skull", "face", "eye", "hair", "helmet", "mask", "hat", "visor", "hood", "jaw", "brow", "lash", "teeth", "beard"]
-                .iter()
-                .any(|kw| low.contains(kw))
+            if [
+                "head", "skull", "face", "eye", "hair", "helmet", "mask", "hat", "visor", "hood",
+                "jaw", "brow", "lash", "teeth", "beard",
+            ]
+            .iter()
+            .any(|kw| low.contains(kw))
             {
                 head_bones.insert(idx);
             }
         }
         // Include all descendants of attach_bone and rig.head
-        let roots: Vec<usize> = std::iter::once(attach_bone)
-            .chain(rig.head)
-            .collect();
+        let roots: Vec<usize> = std::iter::once(attach_bone).chain(rig.head).collect();
         for &node in &m.order {
             if std::iter::successors(Some(node), |&p| m.parent[p]).any(|p| roots.contains(&p)) {
                 head_bones.insert(node);
@@ -909,7 +909,9 @@ pub(crate) fn compute_fp_cull_masks(
             if head_bones.contains(&mesh.node)
                 || ["head", "mask", "helmet", "hair", "hat", "visor", "eye"]
                     .iter()
-                    .any(|kw| node_name.contains(kw) || mesh_name.contains(kw) || mat_name.contains(kw))
+                    .any(|kw| {
+                        node_name.contains(kw) || mesh_name.contains(kw) || mat_name.contains(kw)
+                    })
             {
                 hide_submesh[mid] = true;
             }
@@ -1027,7 +1029,11 @@ pub(crate) fn draw_fp_camera_gizmo(
         let px = third_view.project(pe);
         for dy in -2..=2 {
             for dx in -2..=2 {
-                img.put((px.0.round() as i32) + dx, (px.1.round() as i32) + dy, eye_col);
+                img.put(
+                    (px.0.round() as i32) + dx,
+                    (px.1.round() as i32) + dy,
+                    eye_col,
+                );
             }
         }
     }

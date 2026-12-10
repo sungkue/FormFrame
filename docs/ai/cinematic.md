@@ -1,6 +1,6 @@
 # FormFrame Domain Guide: `cinematic` (5 ops)
 
-> **CLI 드릴다운**: `formframe tool domain cinematic --json` | `formframe tool describe --op <op> [--fields a,b] --json` | `formframe tool template beat_sync_cutscene --json`
+> **CLI 드릴다운**: `formframe tool domain cinematic --json` | `formframe tool describe --op <op> [--fields a,b.c] [--full] --json` | `formframe tool template beat_sync_cutscene --json`
 > **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [렌즈·프레이밍](craft/cinematic/camera-lens-framing.md) · [컷 리듬·음악](craft/cinematic/cut-rhythm-audio.md) · [조명 깊이](craft/cinematic/lighting-depth-mood.md) · [월드 원경](craft/cinematic/world-terrain-atmosphere.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
 
 ## 소속 명령 (5개)

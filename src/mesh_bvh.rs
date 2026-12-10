@@ -468,19 +468,13 @@ pub fn tri_tri_intersect(a0: V, a1: V, a2: V, b0: V, b1: V, b2: V) -> Option<V> 
         return None;
     }
     let eps_b = 1e-10 * nb_len;
-    let mut da = [
-        nb.dot(a0 - b0),
-        nb.dot(a1 - b0),
-        nb.dot(a2 - b0),
-    ];
+    let mut da = [nb.dot(a0 - b0), nb.dot(a1 - b0), nb.dot(a2 - b0)];
     for d in &mut da {
         if d.abs() < eps_b {
             *d = 0.0;
         }
     }
-    if (da[0] > 0.0 && da[1] > 0.0 && da[2] > 0.0)
-        || (da[0] < 0.0 && da[1] < 0.0 && da[2] < 0.0)
-    {
+    if (da[0] > 0.0 && da[1] > 0.0 && da[2] > 0.0) || (da[0] < 0.0 && da[1] < 0.0 && da[2] < 0.0) {
         return None;
     }
 
@@ -490,19 +484,13 @@ pub fn tri_tri_intersect(a0: V, a1: V, a2: V, b0: V, b1: V, b2: V) -> Option<V> 
         return None;
     }
     let eps_a = 1e-10 * na_len;
-    let mut db = [
-        na.dot(b0 - a0),
-        na.dot(b1 - a0),
-        na.dot(b2 - a0),
-    ];
+    let mut db = [na.dot(b0 - a0), na.dot(b1 - a0), na.dot(b2 - a0)];
     for d in &mut db {
         if d.abs() < eps_a {
             *d = 0.0;
         }
     }
-    if (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0)
-        || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0)
-    {
+    if (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0) || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0) {
         return None;
     }
 
@@ -667,8 +655,16 @@ pub struct MeshAsset {
 
 #[derive(Clone, Debug)]
 pub enum PairKind {
-    MeshPair { a: usize, b: usize, same_actor: bool },
-    SelfPartPair { mesh: usize, pa: usize, pb: usize },
+    MeshPair {
+        a: usize,
+        b: usize,
+        same_actor: bool,
+    },
+    SelfPartPair {
+        mesh: usize,
+        pa: usize,
+        pb: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -697,7 +693,9 @@ pub struct PairRule {
 
 impl PairRule {
     fn parse_list(v: &J) -> Vec<Self> {
-        let Ok(items) = v.items() else { return Vec::new() };
+        let Ok(items) = v.items() else {
+            return Vec::new();
+        };
         items
             .iter()
             .filter_map(|item| {
@@ -706,7 +704,9 @@ impl PairRule {
                     _ => (item, None),
                 };
                 let pair = names.items().ok()?;
-                let (Ok(a), Ok(b)) = (pair.first()?.s(), pair.get(1)?.s()) else { return None };
+                let (Ok(a), Ok(b)) = (pair.first()?.s(), pair.get(1)?.s()) else {
+                    return None;
+                };
                 Some(Self {
                     a: a.to_string(),
                     b: b.to_string(),
@@ -810,10 +810,13 @@ pub struct PairAggregate {
 impl PairAggregate {
     pub fn new(asset: &MeshCollisionAsset, pair: &ActiveCheckPair, f: usize, hit: PairHit) -> Self {
         let side = |s: u8| match pair.kind {
-            PairKind::MeshPair { a, b, .. } => asset.meshes[if s == 0 { a } else { b }].name.clone(),
-            PairKind::SelfPartPair { mesh, pa, pb } => {
-                asset.meshes[mesh].parts[if s == 0 { pa } else { pb }].name.clone()
+            PairKind::MeshPair { a, b, .. } => {
+                asset.meshes[if s == 0 { a } else { b }].name.clone()
             }
+            PairKind::SelfPartPair { mesh, pa, pb } => asset.meshes[mesh].parts
+                [if s == 0 { pa } else { pb }]
+            .name
+            .clone(),
         };
         Self {
             label: pair.label.clone(),
@@ -855,7 +858,9 @@ fn is_prop_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     let is_token = |t: &str| {
         low == t
-            || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| p == t)
+            || low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|p| p == t)
             || low.contains(t)
     };
     [
@@ -1036,7 +1041,11 @@ fn bone_part_group(m: &Model, rig: &HumanoidRigMap, node: usize) -> PartGroup {
             None => PartGroup::Other(node),
         };
     }
-    if word.contains("head") || word.contains("neck") || word.contains("jaw") || word.contains("mask") {
+    if word.contains("head")
+        || word.contains("neck")
+        || word.contains("jaw")
+        || word.contains("mask")
+    {
         return PartGroup::Head;
     }
     if word.contains("foot") || word.contains("ankle") || word.contains("toe") {
@@ -1046,7 +1055,11 @@ fn bone_part_group(m: &Model, rig: &HumanoidRigMap, node: usize) -> PartGroup {
             None => PartGroup::Other(node),
         };
     }
-    if word.contains("leg") || word.contains("calf") || word.contains("shin") || word.contains("knee") {
+    if word.contains("leg")
+        || word.contains("calf")
+        || word.contains("shin")
+        || word.contains("knee")
+    {
         if word.contains("upleg") || word.contains("thigh") || word.contains("upperleg") {
             return match side {
                 Some(true) => PartGroup::LeftThigh,
@@ -1060,7 +1073,12 @@ fn bone_part_group(m: &Model, rig: &HumanoidRigMap, node: usize) -> PartGroup {
             None => PartGroup::Other(node),
         };
     }
-    if word.contains("hips") || word.contains("pelvis") || word.contains("spine") || word.contains("chest") || word.contains("torso") {
+    if word.contains("hips")
+        || word.contains("pelvis")
+        || word.contains("spine")
+        || word.contains("chest")
+        || word.contains("torso")
+    {
         return PartGroup::Torso;
     }
     PartGroup::Other(node)
@@ -1148,9 +1166,7 @@ fn build_mesh_partitions(
             let ga = parts[i].group;
             let gb = parts[j].group;
             let mut adj = canonical_group_adjacent(ga, gb);
-            if !adj
-                && let (Some(ba), Some(bb)) = (bone_groups.get(&ga), bone_groups.get(&gb))
-            {
+            if !adj && let (Some(ba), Some(bb)) = (bone_groups.get(&ga), bone_groups.get(&gb)) {
                 'outer: for &ua in ba {
                     for &ub in bb {
                         if m.parent.get(ua).copied().flatten() == Some(ub)
@@ -1170,7 +1186,13 @@ fn build_mesh_partitions(
     (parts, adj_pairs)
 }
 
-fn shares_skeleton(m: &Model, ma: &MeshAsset, mb: &MeshAsset, mesh_a: &Mesh, mesh_b: &Mesh) -> bool {
+fn shares_skeleton(
+    m: &Model,
+    ma: &MeshAsset,
+    mb: &MeshAsset,
+    mesh_a: &Mesh,
+    mesh_b: &Mesh,
+) -> bool {
     if !ma.is_skinned || !mb.is_skinned {
         return false;
     }
@@ -1237,12 +1259,11 @@ impl MeshCollisionAsset {
             let is_prop = !is_skinned || explicitly_prop || is_prop_name(&name);
             let (is_closed, normal_sign) = check_closed_and_sign(&rest_verts, &mesh.triangles);
             let (vert_adj, tri_neighbors) = build_vert_tri_adj(mesh.verts.len(), &mesh.triangles);
-            let (parts, adjacent_part_pairs) =
-                if cfg.self_collision && is_skinned && !is_prop {
-                    build_mesh_partitions(m, mesh, rig, &rest_verts)
-                } else {
-                    (Vec::new(), HashSet::new())
-                };
+            let (parts, adjacent_part_pairs) = if cfg.self_collision && is_skinned && !is_prop {
+                build_mesh_partitions(m, mesh, rig, &rest_verts)
+            } else {
+                (Vec::new(), HashSet::new())
+            };
             meshes.push(MeshAsset {
                 name,
                 is_skinned,
@@ -1268,10 +1289,9 @@ impl MeshCollisionAsset {
                     continue;
                 }
                 if !cfg.mesh_pairs.is_empty()
-                    && !cfg
-                        .mesh_pairs
-                        .iter()
-                        .any(|(pa, pb)| pair_matches_pattern(&meshes[i].name, &meshes[j].name, pa, pb))
+                    && !cfg.mesh_pairs.iter().any(|(pa, pb)| {
+                        pair_matches_pattern(&meshes[i].name, &meshes[j].name, pa, pb)
+                    })
                 {
                     continue;
                 }
@@ -1527,7 +1547,10 @@ pub fn measure_pair_penetration(
 
     let same_actor = matches!(
         pair.kind,
-        PairKind::MeshPair { same_actor: true, .. } | PairKind::SelfPartPair { .. }
+        PairKind::MeshPair {
+            same_actor: true,
+            ..
+        } | PairKind::SelfPartPair { .. }
     );
     let mut seed_va = Vec::new();
     let mut seed_vb = Vec::new();
@@ -1544,9 +1567,7 @@ pub fn measure_pair_penetration(
         }
         let [a0, a1, a2] = ta[ia as usize];
         let [b0, b1, b2] = tb[ib as usize];
-        if let Some(hit_pt) =
-            tri_tri_intersect(va[a0], va[a1], va[a2], vb[b0], vb[b1], vb[b2])
-        {
+        if let Some(hit_pt) = tri_tri_intersect(va[a0], va[a1], va[a2], vb[b0], vb[b1], vb[b2]) {
             hit_count += 1;
             seed_va.extend([a0 as u32, a1 as u32, a2 as u32]);
             seed_vb.extend([b0 as u32, b1 as u32, b2 as u32]);
@@ -1557,12 +1578,21 @@ pub fn measure_pair_penetration(
                 let nb_u = nb.unit() * mb.normal_sign;
                 for &vi in &[a0, a1, a2] {
                     let d = -(va[vi] - vb[b0]).dot(nb_u);
-                    let pad = if mb.is_closed { 1e-4 } else { open_shell_reach(bvhb.root_bb()) };
+                    let pad = if mb.is_closed {
+                        1e-4
+                    } else {
+                        open_shell_reach(bvhb.root_bb())
+                    };
                     if d > 0.0 && bvhb.root_bb().contains_point(va[vi], pad) {
                         let (ns_d, _, _) = bvhb.nearest_surface(va[vi], vb, tb);
                         let raw = d.min(ns_d);
                         let net = if same_actor {
-                            (raw - pair.baseline_vert_depth.get(&(0, vi as u32)).copied().unwrap_or(0.0)).max(0.0)
+                            (raw - pair
+                                .baseline_vert_depth
+                                .get(&(0, vi as u32))
+                                .copied()
+                                .unwrap_or(0.0))
+                            .max(0.0)
                         } else {
                             raw
                         };
@@ -1577,12 +1607,21 @@ pub fn measure_pair_penetration(
                 let na_u = na.unit() * ma.normal_sign;
                 for &vi in &[b0, b1, b2] {
                     let d = -(vb[vi] - va[a0]).dot(na_u);
-                    let pad = if ma.is_closed { 1e-4 } else { open_shell_reach(bvha.root_bb()) };
+                    let pad = if ma.is_closed {
+                        1e-4
+                    } else {
+                        open_shell_reach(bvha.root_bb())
+                    };
                     if d > 0.0 && bvha.root_bb().contains_point(vb[vi], pad) {
                         let (ns_d, _, _) = bvha.nearest_surface(vb[vi], va, ta);
                         let raw = d.min(ns_d);
                         let net = if same_actor {
-                            (raw - pair.baseline_vert_depth.get(&(1, vi as u32)).copied().unwrap_or(0.0)).max(0.0)
+                            (raw - pair
+                                .baseline_vert_depth
+                                .get(&(1, vi as u32))
+                                .copied()
+                                .unwrap_or(0.0))
+                            .max(0.0)
                         } else {
                             raw
                         };
@@ -1666,7 +1705,11 @@ pub fn measure_pair_penetration(
                 best_depth_m = net_d;
                 best_pos = p.a();
                 let to_surf = closest - p;
-                let dir = if to_surf.len() > 1e-9 { to_surf.unit() } else { out_n };
+                let dir = if to_surf.len() > 1e-9 {
+                    to_surf.unit()
+                } else {
+                    out_n
+                };
                 best_escape = dir * net_d;
                 best_side = side_id;
             }
@@ -1757,7 +1800,15 @@ fn buried_escape(
         .map(|p| {
             let (d, closest, n) = pbvh.nearest_surface(p, pv, pt);
             let to_surf = closest - p;
-            (d, p, if to_surf.len() > 1e-9 { to_surf.unit() } else { n * partner.normal_sign })
+            (
+                d,
+                p,
+                if to_surf.len() > 1e-9 {
+                    to_surf.unit()
+                } else {
+                    n * partner.normal_sign
+                },
+            )
         })
         .max_by(|x, y| x.0.total_cmp(&y.0))?;
     let escape = src
@@ -1908,18 +1959,31 @@ mod tests {
         );
         // Hand (side B) escapes straight up by the depth.
         assert_eq!(hit.mover_side, 1);
-        assert!((hit.escape_cm[1] - 3.0).abs() < 0.05 && hit.escape_cm[0].abs() < 0.05, "{:?}", hit.escape_cm);
+        assert!(
+            (hit.escape_cm[1] - 3.0).abs() < 0.05 && hit.escape_cm[0].abs() < 0.05,
+            "{:?}",
+            hit.escape_cm
+        );
     }
 
     #[test]
     fn flat_open_shell_reports_depth_behind_zero_thickness_sheet() {
         // Single-layer mask quad at z = 0.12 facing +Z; bbox has zero Z thickness.
-        let verts = vec![V(-0.1, 1.5, 0.12), V(0.1, 1.5, 0.12), V(0.1, 1.8, 0.12), V(-0.1, 1.8, 0.12)];
+        let verts = vec![
+            V(-0.1, 1.5, 0.12),
+            V(0.1, 1.5, 0.12),
+            V(0.1, 1.8, 0.12),
+            V(-0.1, 1.8, 0.12),
+        ];
         let tris = vec![[0, 1, 2], [0, 2, 3]];
         let bvh = FlatBvh::build(&verts, &tris);
         let (d, _, _) = vertex_penetration_in(V(0.0, 1.65, 0.08), &bvh, &verts, &tris, false, 1.0);
-        assert!((d - 0.04).abs() < 1e-9, "expected 4.0 cm behind the sheet, got {d}");
-        let (front, _, _) = vertex_penetration_in(V(0.0, 1.65, 0.16), &bvh, &verts, &tris, false, 1.0);
+        assert!(
+            (d - 0.04).abs() < 1e-9,
+            "expected 4.0 cm behind the sheet, got {d}"
+        );
+        let (front, _, _) =
+            vertex_penetration_in(V(0.0, 1.65, 0.16), &bvh, &verts, &tris, false, 1.0);
         assert_eq!(front, 0.0);
     }
 
@@ -1942,11 +2006,27 @@ mod tests {
             parts: Vec::new(),
             adjacent_part_pairs: HashSet::new(),
         };
-        let (d, _, esc) = buried_escape(&hv, &partner, &crate_bvh, &cv, &ct).expect("hand is buried");
+        let (d, _, esc) =
+            buried_escape(&hv, &partner, &crate_bvh, &cv, &ct).expect("hand is buried");
         // Centroid is 25 cm from the side walls; the far face of the 10 cm hand must travel 30 cm.
         assert!((d - 0.30).abs() < 1e-6, "escape {d}");
-        assert!(hv.iter().all(|&v| !crate_bvh.contains_point(v + esc * 1.001, &cv, &ct)));
-        assert!(buried_escape(&hv, &MeshAsset { is_prop: false, ..partner }, &crate_bvh, &cv, &ct).is_none());
+        assert!(
+            hv.iter()
+                .all(|&v| !crate_bvh.contains_point(v + esc * 1.001, &cv, &ct))
+        );
+        assert!(
+            buried_escape(
+                &hv,
+                &MeshAsset {
+                    is_prop: false,
+                    ..partner
+                },
+                &crate_bvh,
+                &cv,
+                &ct
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -77,9 +77,15 @@ pub fn downscale_rgba(w: usize, h: usize, rgba: Vec<u8>, limit: usize) -> (usize
         return (w, h, rgba);
     }
     let (nw, nh) = if w >= h {
-        (limit, ((h as f64 * limit as f64) / w as f64).round().max(1.0) as usize)
+        (
+            limit,
+            ((h as f64 * limit as f64) / w as f64).round().max(1.0) as usize,
+        )
     } else {
-        (((w as f64 * limit as f64) / h as f64).round().max(1.0) as usize, limit)
+        (
+            ((w as f64 * limit as f64) / h as f64).round().max(1.0) as usize,
+            limit,
+        )
     };
     let mut out = vec![0u8; nw * nh * 4];
     for y in 0..nh {
@@ -171,7 +177,10 @@ impl<'a> BitReaderLsb<'a> {
         self.bit_buf = 0;
         self.bit_count = 0;
         let end = self.byte_pos.checked_add(len).ok_or("deflate overflow")?;
-        let slice = self.data.get(self.byte_pos..end).ok_or("truncated deflate stored block")?;
+        let slice = self
+            .data
+            .get(self.byte_pos..end)
+            .ok_or("truncated deflate stored block")?;
         self.byte_pos = end;
         Ok(slice)
     }
@@ -290,7 +299,10 @@ fn inflate_zlib(zlib: &[u8], expected_max: usize) -> R<Vec<u8>> {
                     ll[256..280].fill(7);
                     ll[280..288].fill(8);
                     let dl = [5u8; 32];
-                    (DeflateHuff::from_lengths(&ll)?, DeflateHuff::from_lengths(&dl)?)
+                    (
+                        DeflateHuff::from_lengths(&ll)?,
+                        DeflateHuff::from_lengths(&dl)?,
+                    )
                 } else {
                     let hlit = r.read_bits(5)? as usize + 257;
                     let hdist = r.read_bits(5)? as usize + 1;
@@ -401,8 +413,16 @@ fn unfilter_png(raw: &[u8], row_bytes: usize, h: usize, bpp: usize) -> R<Vec<u8>
         let line = &src[1..];
         let cur_start = y * row_bytes;
         for x in 0..row_bytes {
-            let a = if x >= bpp { out[cur_start + x - bpp] } else { 0 };
-            let b = if y > 0 { out[(y - 1) * row_bytes + x] } else { 0 };
+            let a = if x >= bpp {
+                out[cur_start + x - bpp]
+            } else {
+                0
+            };
+            let b = if y > 0 {
+                out[(y - 1) * row_bytes + x]
+            } else {
+                0
+            };
             let c = if x >= bpp && y > 0 {
                 out[(y - 1) * row_bytes + x - bpp]
             } else {
@@ -466,7 +486,10 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
                 if len % 3 != 0 {
                     return fail("invalid PNG PLTE");
                 }
-                plte = payload.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                plte = payload
+                    .chunks_exact(3)
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect();
             }
             b"tRNS" => {
                 trns = payload.to_vec();
@@ -497,7 +520,15 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
     let raw = inflate_zlib(&idat, max_raw)?;
     let mut rgba = vec![255u8; w * h * 4];
 
-    let decode_pass = |pass_data: &[u8], pw: usize, ph: usize, x0: usize, y0: usize, dx: usize, dy: usize, out: &mut [u8]| -> R<()> {
+    let decode_pass = |pass_data: &[u8],
+                       pw: usize,
+                       ph: usize,
+                       x0: usize,
+                       y0: usize,
+                       dx: usize,
+                       dy: usize,
+                       out: &mut [u8]|
+     -> R<()> {
         if pw == 0 || ph == 0 {
             return Ok(());
         }
@@ -505,7 +536,13 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
         let unfilt = unfilter_png(pass_data, row_bytes, ph, bpp)?;
         let scale_sub = |v: u8| -> u8 {
             match bit_depth {
-                1 => if v != 0 { 255 } else { 0 },
+                1 => {
+                    if v != 0 {
+                        255
+                    } else {
+                        0
+                    }
+                }
                 2 => v * 85,
                 4 => v * 17,
                 _ => v,
@@ -526,7 +563,13 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
                     match color_type {
                         0 => {
                             let g = scale_sub(idx);
-                            let a = if trns.len() >= 2 && u16::from(idx) == u16::from_be_bytes([trns[0], trns[1]]) { 0 } else { 255 };
+                            let a = if trns.len() >= 2
+                                && u16::from(idx) == u16::from_be_bytes([trns[0], trns[1]])
+                            {
+                                0
+                            } else {
+                                255
+                            };
                             out[dst..dst + 4].copy_from_slice(&[g, g, g, a]);
                         }
                         3 => {
@@ -541,7 +584,13 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
                     match color_type {
                         0 => {
                             let g = row[s];
-                            let a = if trns.len() >= 2 && u16::from(g) == u16::from_be_bytes([trns[0], trns[1]]) { 0 } else { 255 };
+                            let a = if trns.len() >= 2
+                                && u16::from(g) == u16::from_be_bytes([trns[0], trns[1]])
+                            {
+                                0
+                            } else {
+                                255
+                            };
                             out[dst..dst + 4].copy_from_slice(&[g, g, g, a]);
                         }
                         2 => {
@@ -550,7 +599,11 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
                                 && u16::from(r) == u16::from_be_bytes([trns[0], trns[1]])
                                 && u16::from(g) == u16::from_be_bytes([trns[2], trns[3]])
                                 && u16::from(b) == u16::from_be_bytes([trns[4], trns[5]])
-                            { 0 } else { 255 };
+                            {
+                                0
+                            } else {
+                                255
+                            };
                             out[dst..dst + 4].copy_from_slice(&[r, g, b, a]);
                         }
                         3 => {
@@ -574,18 +627,36 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
                     match color_type {
                         0 => {
                             let g = row[s];
-                            let a = if trns.len() >= 2 && row[s..s + 2] == trns[0..2] { 0 } else { 255 };
+                            let a = if trns.len() >= 2 && row[s..s + 2] == trns[0..2] {
+                                0
+                            } else {
+                                255
+                            };
                             out[dst..dst + 4].copy_from_slice(&[g, g, g, a]);
                         }
                         2 => {
-                            let a = if trns.len() >= 6 && row[s..s + 6] == trns[0..6] { 0 } else { 255 };
+                            let a = if trns.len() >= 6 && row[s..s + 6] == trns[0..6] {
+                                0
+                            } else {
+                                255
+                            };
                             out[dst..dst + 4].copy_from_slice(&[row[s], row[s + 2], row[s + 4], a]);
                         }
                         4 => {
-                            out[dst..dst + 4].copy_from_slice(&[row[s], row[s], row[s], row[s + 2]]);
+                            out[dst..dst + 4].copy_from_slice(&[
+                                row[s],
+                                row[s],
+                                row[s],
+                                row[s + 2],
+                            ]);
                         }
                         6 => {
-                            out[dst..dst + 4].copy_from_slice(&[row[s], row[s + 2], row[s + 4], row[s + 6]]);
+                            out[dst..dst + 4].copy_from_slice(&[
+                                row[s],
+                                row[s + 2],
+                                row[s + 4],
+                                row[s + 6],
+                            ]);
                         }
                         _ => return fail("unsupported 16-bit PNG color type"),
                     }
@@ -749,7 +820,11 @@ impl<'a> JpegBitReader<'a> {
         for l in 1..=16 {
             if h.maxcode[l] >= 0 && code <= h.maxcode[l] {
                 let idx = (h.valptr[l] + (code - h.mincode[l])) as usize;
-                return h.huffval.get(idx).copied().ok_or_else(|| "bad JPEG huff index".into());
+                return h
+                    .huffval
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| "bad JPEG huff index".into());
             }
             code = (code << 1) | (self.get_bits(1)? as i32);
         }
@@ -799,7 +874,7 @@ fn idct_8x8(block: &[i32; 64], qt: &[u16; 64], out: &mut [u8; 64]) {
     const C1: f32 = 0.98078528;
     const C2: f32 = 0.92387953;
     const C3: f32 = 0.83146961;
-    const C4: f32 = 0.70710678;
+    const C4: f32 = std::f32::consts::FRAC_1_SQRT_2;
     const C5: f32 = 0.55557023;
     const C6: f32 = 0.38268343;
     const C7: f32 = 0.19509032;
@@ -886,8 +961,18 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
         return fail("invalid JPEG SOI");
     }
     let mut qtables = [[16u16; 64]; 4];
-    let mut dc_huff = [JpegHuff::default(), JpegHuff::default(), JpegHuff::default(), JpegHuff::default()];
-    let mut ac_huff = [JpegHuff::default(), JpegHuff::default(), JpegHuff::default(), JpegHuff::default()];
+    let mut dc_huff = [
+        JpegHuff::default(),
+        JpegHuff::default(),
+        JpegHuff::default(),
+        JpegHuff::default(),
+    ];
+    let mut ac_huff = [
+        JpegHuff::default(),
+        JpegHuff::default(),
+        JpegHuff::default(),
+        JpegHuff::default(),
+    ];
     let mut restart_interval = 0usize;
     let mut adobe_transform: Option<u8> = None;
 
@@ -1082,7 +1167,10 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                     let mut mcu_idx = 0usize;
                     for my in 0..mcu_h {
                         for mx in 0..mcu_w {
-                            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
+                            if restart_interval > 0
+                                && mcu_idx > 0
+                                && mcu_idx % restart_interval == 0
+                            {
                                 br.consume_rst_if_needed()?;
                                 for c in &mut comps {
                                     c.dc_pred = 0;
@@ -1135,7 +1223,10 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                     let mut mcu_idx = 0usize;
                     for my in 0..mcu_h {
                         for mx in 0..mcu_w {
-                            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
+                            if restart_interval > 0
+                                && mcu_idx > 0
+                                && mcu_idx % restart_interval == 0
+                            {
                                 br.consume_rst_if_needed()?;
                                 for c in &mut comps {
                                     c.dc_pred = 0;
@@ -1227,8 +1318,8 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                                         let mut new_val = 0i32;
                                         if sz == 0 {
                                             if r != 15 {
-                                                eobrun = (1usize << r)
-                                                    + br.get_bits(r as u8)? as usize;
+                                                eobrun =
+                                                    (1usize << r) + br.get_bits(r as u8)? as usize;
                                                 break;
                                             }
                                         } else {
@@ -1348,8 +1439,9 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                         let cb = (c1 - 128) as f32;
                         let cr = (c2 - 128) as f32;
                         rgba[dst] = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-                        rgba[dst + 1] =
-                            (yv - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
+                        rgba[dst + 1] = (yv - 0.344136 * cb - 0.714136 * cr)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
                         rgba[dst + 2] = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
                     }
                 }
@@ -1385,7 +1477,11 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
 
 /// Minimal valid baseline 4:4:4 JPEG encoder for solid/block colors (used by unit & integration tests).
 #[cfg(test)]
-pub fn encode_test_jpeg_blocks(blocks_w: usize, blocks_h: usize, block_rgb: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+pub fn encode_test_jpeg_blocks(
+    blocks_w: usize,
+    blocks_h: usize,
+    block_rgb: impl Fn(usize, usize) -> [u8; 3],
+) -> Vec<u8> {
     let w = blocks_w * 8;
     let h = blocks_h * 8;
     let mut out = Vec::new();
@@ -1511,7 +1607,12 @@ mod tests {
         assert_eq!((dec.w, dec.h), (16, 16));
         let px = |x: usize, y: usize| -> [u8; 4] {
             let i = (y * dec.w + x) * 4;
-            [dec.rgba[i], dec.rgba[i + 1], dec.rgba[i + 2], dec.rgba[i + 3]]
+            [
+                dec.rgba[i],
+                dec.rgba[i + 1],
+                dec.rgba[i + 2],
+                dec.rgba[i + 3],
+            ]
         };
         let tl = px(4, 4);
         assert!(tl[0] > 200 && tl[1] < 60 && tl[2] < 60, "tl={tl:?}");

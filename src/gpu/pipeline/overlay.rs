@@ -25,10 +25,7 @@ pub(super) fn ext_view_uniforms(f: &FrameCtx) -> crate::ext::RenderViewUniforms 
 }
 
 /// 5b. Registered extension PreOpaque passes (e.g. Pro cosmos volumetric/planet pass)
-pub(super) fn ext_pre_opaque(
-    f: &FrameCtx,
-    ext_view: &crate::ext::RenderViewUniforms,
-) {
+pub(super) fn ext_pre_opaque(f: &FrameCtx, ext_view: &crate::ext::RenderViewUniforms) {
     let gl = f.gl;
     let input = f.input;
     for (idx, pass) in f.shot.ext_passes.iter().enumerate() {
@@ -72,16 +69,18 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
             }
             gl.active_texture(2);
             gl.bind_texture(GL_TEXTURE_2D, f.shot.fluid_tex);
-            gl.tex_image_2d(
-                GL_TEXTURE_2D,
-                0,
-                GL_RG32F,
-                fl.gas_n,
-                fl.gas_n,
-                GL_RG,
-                GL_FLOAT,
-                fl.gas_rg.as_ptr().cast(),
-            );
+            unsafe {
+                gl.tex_image_2d(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RG32F,
+                    fl.gas_n,
+                    fl.gas_n,
+                    GL_RG,
+                    GL_FLOAT,
+                    fl.gas_rg.as_ptr().cast(),
+                );
+            }
 
             gl.bind_buffer(GL_ARRAY_BUFFER, f.dyn_vbo);
             gl.buffer_data_slice(GL_ARRAY_BUFFER, &fl.verts, GL_STREAM_DRAW);
@@ -298,8 +297,11 @@ pub(super) fn depth_source(f: &FrameCtx) -> DepthSource {
     let input = f.input;
     let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     let far = (input.view.range[1] as f32).max(1.0);
-    let near =
-        (input.view.near.max(crate::render_types::NEAR) as f32).max(if far > 200.0 { 0.05 } else { 0.001 });
+    let near = (input.view.near.max(crate::render_types::NEAR) as f32).max(if far > 200.0 {
+        0.05
+    } else {
+        0.001
+    });
     DepthSource {
         tex: targets.scene_depth,
         w: sw,

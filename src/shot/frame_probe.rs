@@ -1,11 +1,20 @@
 //! Frame inputs for the `probe.rs` verdict (`report`), plus the `probe_json` shot key: per-frame scene metrics
 //! of the final 8-bit frame, one JSON object per line (JSONL). Chroma skew and halo bleed are judged only by `probe.rs`.
-use crate::{R, contract_types::{FrameAovView, ProbeReport}, image::Image, json::{J, obj}};
+use crate::{
+    R,
+    contract_types::{FrameAovView, ProbeReport},
+    image::Image,
+    json::{J, obj},
+};
 use std::{fs::File, io::Write, path::Path, sync::Mutex};
 
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// Fills `FrameAovView` from a finished frame: hero mask -> id 1, depth when it matches the frame.
@@ -13,10 +22,31 @@ fn srgb_to_linear(c: u8) -> f32 {
 /// on the GPU path); upgrade when a float readback exists on both renderers.
 pub(crate) fn report(rgb: &Image, hero_mask: &[u8], z: &[f32], allow: &[String]) -> ProbeReport {
     let n = rgb.w * rgb.h;
-    let lin: Vec<f32> = rgb.rgb.chunks_exact(3).flat_map(|p| [srgb_to_linear(p[0]), srgb_to_linear(p[1]), srgb_to_linear(p[2]), 1.0]).collect();
-    let mask: Vec<u16> = if hero_mask.len() == n { hero_mask.iter().map(|&m| u16::from(m != 0)).collect() } else { Vec::new() };
+    let lin: Vec<f32> = rgb
+        .rgb
+        .chunks_exact(3)
+        .flat_map(|p| {
+            [
+                srgb_to_linear(p[0]),
+                srgb_to_linear(p[1]),
+                srgb_to_linear(p[2]),
+                1.0,
+            ]
+        })
+        .collect();
+    let mask: Vec<u16> = if hero_mask.len() == n {
+        hero_mask.iter().map(|&m| u16::from(m != 0)).collect()
+    } else {
+        Vec::new()
+    };
     let depth = if z.len() == n { z } else { &[] };
-    let view = FrameAovView { width: rgb.w as u32, height: rgb.h as u32, linear_hdr_rgba: &lin, depth, mask_id: &mask };
+    let view = FrameAovView {
+        width: rgb.w as u32,
+        height: rgb.h as u32,
+        linear_hdr_rgba: &lin,
+        depth,
+        mask_id: &mask,
+    };
     crate::probe::evaluate_frame_probe(&view, &[], &[], allow)
 }
 
@@ -67,10 +97,17 @@ pub fn metrics(frame: usize, img: &Image) -> J {
         }
     }
     let mean = s / k.max(1) as f64;
-    let contrast = if mean > 1e-6 { (s2 / k as f64 - mean * mean).max(0.0).sqrt() / mean } else { 0.0 };
+    let contrast = if mean > 1e-6 {
+        (s2 / k as f64 - mean * mean).max(0.0).sqrt() / mean
+    } else {
+        0.0
+    };
     obj([
         ("frame", n(frame as f64)),
-        ("mean_rgb", J::Arr(sum.iter().map(|&v| n(v as f64 / nf / 255.0)).collect())),
+        (
+            "mean_rgb",
+            J::Arr(sum.iter().map(|&v| n(v as f64 / nf / 255.0)).collect()),
+        ),
         ("highlight_clip_pct", n(clip as f64 * 100.0 / nf)),
         ("bg_dark_ratio", n(dark as f64 / nf)),
         ("plume_bright_px", n(bright as f64)),
@@ -85,14 +122,24 @@ mod tests {
     /// Dim grey hero square on a dark ground; `smoke` lays hot magenta light over a quarter of the hero.
     fn frame(smoke: bool) -> (Image, Vec<u8>) {
         let (w, h) = (64, 64);
-        let mut img = Image { w, h, rgb: vec![0; w * h * 3] };
+        let mut img = Image {
+            w,
+            h,
+            rgb: vec![0; w * h * 3],
+        };
         let mut mask = vec![0u8; w * h];
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
                 let hero = (16..48).contains(&x) && (16..48).contains(&y);
                 mask[i] = u8::from(hero);
-                let c = if smoke && (24..40).contains(&x) && (24..40).contains(&y) { [255, 20, 255] } else if hero { [60; 3] } else { [8; 3] };
+                let c = if smoke && (24..40).contains(&x) && (24..40).contains(&y) {
+                    [255, 20, 255]
+                } else if hero {
+                    [60; 3]
+                } else {
+                    [8; 3]
+                };
                 img.rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
             }
         }
@@ -102,11 +149,26 @@ mod tests {
     #[test]
     fn clean_hero_is_ok_and_smoke_over_hero_is_occlusion() {
         let (img, mask) = frame(false);
-        assert_eq!(report(&img, &mask, &[], &[]).to_json().dump(), r#"{"probe":"ok"}"#);
+        assert_eq!(
+            report(&img, &mask, &[], &[]).to_json().dump(),
+            r#"{"probe":"ok"}"#
+        );
         let (img, mask) = frame(true);
         let r = report(&img, &mask, &[], &[]);
-        assert!(r.violations.iter().any(|v| v.code == "HERO_OCCLUSION"), "{:?}", r.violations);
-        assert!(report(&img, &mask, &[], &["hero_occlusion".into(), "chromatic_skew".into()]).is_ok());
+        assert!(
+            r.violations.iter().any(|v| v.code == "HERO_OCCLUSION"),
+            "{:?}",
+            r.violations
+        );
+        assert!(
+            report(
+                &img,
+                &mask,
+                &[],
+                &["hero_occlusion".into(), "chromatic_skew".into()]
+            )
+            .is_ok()
+        );
     }
 
     #[test]

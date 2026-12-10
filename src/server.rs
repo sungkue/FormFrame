@@ -183,7 +183,9 @@ pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions
             }
             // ACCESS_DENIED shows up briefly while the server is creating its next pipe instance.
             Err(e) if e.raw_os_error() == Some(5) && denied < 16 => {
-                std::thread::sleep(std::time::Duration::from_millis(crate::contract_types::backoff_ms(denied)));
+                std::thread::sleep(std::time::Duration::from_millis(
+                    crate::contract_types::backoff_ms(denied),
+                ));
                 denied += 1;
             }
             Err(e) if e.raw_os_error() == Some(231) => {
@@ -208,6 +210,7 @@ pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions
     use std::os::unix::net::UnixStream;
     let name = pipe_name(opts.pipe)?;
     let mut conn = None;
+    let mut launched = false;
     for _ in 0..=64 {
         match UnixStream::connect(&name) {
             Ok(s) => {
@@ -219,16 +222,16 @@ pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions
                     && can_start =>
             {
                 can_start = false;
+                launched = true;
                 crate::autostart::launch(opts)?;
             }
             Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock
-                        | ErrorKind::Interrupted
-                        | ErrorKind::ConnectionRefused
-                        | ErrorKind::NotFound
-                ) && !can_start =>
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                    || (launched
+                        && matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                        )) =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -449,7 +452,9 @@ impl Runtime {
     fn submit(&self, j: &J) -> R<J> {
         crate::validate(j)?;
         let op = j["op"].s()?;
-        let exec = crate::ops::lookup(op).and_then(|o| o.def()).map(|d| &d.exec);
+        let exec = crate::ops::lookup(op)
+            .and_then(|o| o.def())
+            .map(|d| &d.exec);
         let batch = matches!(exec, Some(crate::ops::Exec::Batch));
         if matches!(exec, Some(crate::ops::Exec::JobControl)) {
             let result = self.jobs.control(j);
@@ -475,9 +480,9 @@ impl Runtime {
             {
                 return fail("output already exists");
             }
-            return self
-                .jobs
-                .enqueue(op, output, job.footprint(), move || runtime.execute(&job, batch));
+            return self.jobs.enqueue(op, output, job.footprint(), move || {
+                runtime.execute(&job, batch)
+            });
         }
         self.execute(j, batch)
     }
@@ -876,7 +881,9 @@ mod tests {
                 Ok(st("extension ran"))
             }
         }
-        let builtin_job = parse(br#"{"op":"sample","model":"a.glb","clip":"idle","bones":["Hips"],"frames":[0]}"#)?;
+        let builtin_job = parse(
+            br#"{"op":"sample","model":"a.glb","clip":"idle","bones":["Hips"],"frames":[0]}"#,
+        )?;
         let ext_job = parse(br#"{"op":"sample","steps":3}"#)?;
         crate::validate::request(&builtin_job)?;
         assert!(crate::validate::request(&ext_job).is_err());
@@ -894,7 +901,10 @@ mod tests {
             let mut dry = ext_job.clone();
             dry["dry_run"] = J::Bool(true);
             // the built-in would preview by opening job.model
-            assert_eq!(rt.evaluate(&dry, false)?, parse(br#"{"status":"planned","op":"sample"}"#)?);
+            assert_eq!(
+                rt.evaluate(&dry, false)?,
+                parse(br#"{"status":"planned","op":"sample"}"#)?
+            );
             Ok(())
         })
     }

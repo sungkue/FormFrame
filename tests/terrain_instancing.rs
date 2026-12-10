@@ -1,7 +1,13 @@
 mod common;
 
-use common::{TempDir, extract_str, json_quote, png::decode_png_rgb24, run_json};
+use common::{
+    TempDir, extract_str,
+    glb::{PbrMat, SceneGlbBuilder},
+    png::decode_png_rgb24,
+    run_json,
+};
 use std::{
+    fs,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -17,29 +23,34 @@ fn has_gpu(dir: &Path, model_s: &str) -> bool {
 
 fn build_marker_hero(dir: &Path) -> PathBuf {
     let glb = dir.join("hero_marker.glb");
-    let forma = r#"
-s = box(0.6, 1.4, 0.6) | move(0, 0.7, 0) | mat("tower", color=(0.62, 0.65, 0.70), metallic=0.65, roughness=0.30)
-"#;
-    run_json(&format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
-        glb.to_string_lossy().replace('\\', "\\\\"),
-        json_quote(forma)
-    ));
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0, 0.7, 0.0],
+        [0.6, 1.4, 0.6],
+        &PbrMat::new("tower", [0.62, 0.65, 0.70], 0.65, 0.30),
+    );
+    fs::write(&glb, b.build()).unwrap();
     glb
 }
 
 fn build_tree_prop(dir: &Path) -> PathBuf {
     let glb = dir.join("tree_prop.glb");
-    let forma = r#"
-trunk = cyl(0.14, 1.2) | move(0, 0.6, 0) | mat("bark", color=(0.24, 0.16, 0.10), roughness=0.9)
-crown = sphere(0.75) | scale(1.1, 0.9, 1.1) | move(0, 1.7, 0) | mat("leaves", color=(0.30, 0.42, 0.18), roughness=0.6)
-s = trunk | add(crown)
-"#;
-    run_json(&format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
-        glb.to_string_lossy().replace('\\', "\\\\"),
-        json_quote(forma)
-    ));
+    let mut b = SceneGlbBuilder::new();
+    b.add_cylinder(
+        [0.0, 0.6, 0.0],
+        0.14,
+        1.2,
+        16,
+        &PbrMat::new("bark", [0.24, 0.16, 0.10], 0.0, 0.9),
+    );
+    b.add_ellipsoid(
+        [0.0, 1.7, 0.0],
+        [0.75 * 1.1, 0.75 * 1.1, 0.75 * 0.9],
+        14,
+        20,
+        &PbrMat::new("leaves", [0.30, 0.42, 0.18], 0.0, 0.6),
+    );
+    fs::write(&glb, b.build()).unwrap();
     glb
 }
 

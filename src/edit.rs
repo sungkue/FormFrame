@@ -224,7 +224,7 @@ pub fn execute(j: &J) -> R<J> {
         let mut script = Output::staged(Path::new(path), "graph")?;
         script.file.write_all(graph.filters.join(";").as_bytes())?;
         script.file.flush()?;
-        cmd.arg("-/filter_complex")
+        cmd.arg(crate::render_types::ffmpeg_filter_complex_file_flag())
             .arg(&script.tmp)
             .args(["-map", &format!("[{}]", graph.video)]);
         if let Some(label) = graph.audio {

@@ -540,15 +540,7 @@ impl GateAccum {
         let key = (metric.to_string(), target.to_string());
         let entry = self.issues.entry(key).or_insert_with(|| {
             if is_pair {
-                crate::gate::GateIssue::pair(
-                    metric,
-                    target,
-                    sev,
-                    val,
-                    frame,
-                    Vec::new(),
-                    focus_pos,
-                )
+                crate::gate::GateIssue::pair(metric, target, sev, val, frame, Vec::new(), focus_pos)
             } else {
                 crate::gate::GateIssue::target(
                     metric,
@@ -590,9 +582,7 @@ mod score_report;
 mod score_scan;
 
 pub fn score(m: &Model, j: &J) -> R<J> {
-    let load = |p: &Path| -> R<std::sync::Arc<Model>> {
-        Ok(std::sync::Arc::new(Model::load(p)?))
-    };
+    let load = |p: &Path| -> R<std::sync::Arc<Model>> { Ok(std::sync::Arc::new(Model::load(p)?)) };
     score_with_loader(m, j, &load)
 }
 
@@ -955,7 +945,12 @@ fn measure_geometry_from_verts(
     floor: f64,
     up_axis: V,
     collect_worst: bool,
-) -> (f64, Option<(f64, [f64; 3], usize)>, Option<f64>, Vec<(usize, f64, [f64; 3])>) {
+) -> (
+    f64,
+    Option<(f64, [f64; 3], usize)>,
+    Option<f64>,
+    Vec<(usize, f64, [f64; 3])>,
+) {
     let mut floor_pen_cm = 0.0f64;
     let mut worst_floor: Option<(f64, [f64; 3], usize)> = None;
     let mut apparel_max: Option<f64> = None;
@@ -966,10 +961,7 @@ fn measure_geometry_from_verts(
             if fpen > floor_pen_cm {
                 floor_pen_cm = fpen;
             }
-            if collect_worst
-                && fpen > 0.0
-                && worst_floor.is_none_or(|(best, _, _)| fpen > best)
-            {
+            if collect_worst && fpen > 0.0 && worst_floor.is_none_or(|(best, _, _)| fpen > best) {
                 worst_floor = Some((fpen, v.a(), k));
             }
         }

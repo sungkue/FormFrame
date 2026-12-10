@@ -14,7 +14,11 @@ pub fn mat_to_quat(m: M) -> Q {
     let c0 = m.0[0];
     let c1 = m.0[1];
     let c2 = m.0[2];
-    let x = if c0.len() > 1e-12 { c0.unit() } else { V(1.0, 0.0, 0.0) };
+    let x = if c0.len() > 1e-12 {
+        c0.unit()
+    } else {
+        V(1.0, 0.0, 0.0)
+    };
     let y_raw = c1 - x * c1.dot(x);
     let y = if y_raw.len() > 1e-12 {
         y_raw.unit()
@@ -38,16 +42,32 @@ pub fn mat_to_quat(m: M) -> Q {
     let tr = m00 + m11 + m22;
     if tr > 0.0 {
         let s = (tr + 1.0).sqrt() * 2.0;
-        Q(V((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s), 0.25 * s).unit()
+        Q(
+            V((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s),
+            0.25 * s,
+        )
+        .unit()
     } else if m00 > m11 && m00 > m22 {
         let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        Q(V(0.25 * s, (m01 + m10) / s, (m02 + m20) / s), (m21 - m12) / s).unit()
+        Q(
+            V(0.25 * s, (m01 + m10) / s, (m02 + m20) / s),
+            (m21 - m12) / s,
+        )
+        .unit()
     } else if m11 > m22 {
         let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        Q(V((m01 + m10) / s, 0.25 * s, (m12 + m21) / s), (m02 - m20) / s).unit()
+        Q(
+            V((m01 + m10) / s, 0.25 * s, (m12 + m21) / s),
+            (m02 - m20) / s,
+        )
+        .unit()
     } else {
         let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        Q(V((m02 + m20) / s, (m12 + m21) / s, 0.25 * s), (m10 - m01) / s).unit()
+        Q(
+            V((m02 + m20) / s, (m12 + m21) / s, 0.25 * s),
+            (m10 - m01) / s,
+        )
+        .unit()
     }
 }
 
@@ -220,10 +240,7 @@ impl GripConstraintSummary {
                 J::Num(crate::gate::round1(self.mean_drift_cm)),
             ),
             ("peak_frame", num(self.peak_frame)),
-            (
-                "focus_pos",
-                nums(crate::gate::round1_pos(self.focus_pos)),
-            ),
+            ("focus_pos", nums(crate::gate::round1_pos(self.focus_pos))),
         ]);
         if self.mode == "surface_contact" || self.max_penetration_cm > 0.0 {
             out["max_penetration_cm"] = J::Num(crate::gate::round1(self.max_penetration_cm));
@@ -535,17 +552,16 @@ impl GripConstraintSet {
                 }
             };
 
-            let (angle_deg, failed_angle) = if let (Some(exp), Some(rn)) =
-                (spec.expected_rel_rot, spec.rot_ref_node)
-            {
-                let q_hand = mat_to_quat(w[spec.hand_bone]);
-                let q_prop = mat_to_quat(w[rn]);
-                let q_rel = q_prop.inv() * q_hand;
-                let deg = quat_angle_deg(q_rel, exp);
-                (deg, deg > spec.max_angle_deg)
-            } else {
-                (0.0, false)
-            };
+            let (angle_deg, failed_angle) =
+                if let (Some(exp), Some(rn)) = (spec.expected_rel_rot, spec.rot_ref_node) {
+                    let q_hand = mat_to_quat(w[spec.hand_bone]);
+                    let q_prop = mat_to_quat(w[rn]);
+                    let q_rel = q_prop.inv() * q_hand;
+                    let deg = quat_angle_deg(q_rel, exp);
+                    (deg, deg > spec.max_angle_deg)
+                } else {
+                    (0.0, false)
+                };
 
             out.push(Some(GripFrameSample {
                 fix,
@@ -561,7 +577,10 @@ impl GripConstraintSet {
         out
     }
 
-    pub fn aggregate(&self, per_frame: &[Vec<Option<GripFrameSample>>]) -> Vec<GripConstraintSummary> {
+    pub fn aggregate(
+        &self,
+        per_frame: &[Vec<Option<GripFrameSample>>],
+    ) -> Vec<GripConstraintSummary> {
         let mut summaries = Vec::with_capacity(self.specs.len());
         for (ci, spec) in self.specs.iter().enumerate() {
             let mut count = 0usize;
@@ -644,7 +663,14 @@ mod tests {
 
     #[test]
     fn mat_to_quat_matches_axis_angle_rotation() {
-        let q = Q::arc(V::Y, V(0.0, 0.70710678, 0.70710678));
+        let q = Q::arc(
+            V::Y,
+            V(
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ),
+        );
         let m = crate::math::Tr {
             q,
             ..Default::default()

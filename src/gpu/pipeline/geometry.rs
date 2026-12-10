@@ -145,11 +145,7 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
 }
 
 /// 6. Main Opaque Geometry Pass
-pub(super) fn opaque_pass(
-    f: &FrameCtx,
-    progs: &mut Programs,
-    slots: &mut StreamSlots,
-) -> R<()> {
+pub(super) fn opaque_pass(f: &FrameCtx, progs: &mut Programs, slots: &mut StreamSlots) -> R<()> {
     let gl = f.gl;
     let film = &f.shot.setup.film;
     let targets = f.targets;
@@ -300,16 +296,7 @@ fn draw_terrain(f: &FrameCtx, mesh_prog: GLuint) {
         gl.front_face(GL_CCW);
         for &sid in &f.shot.setup.terrain_mesh_ids {
             let um = &f.shot.meshes[sid];
-            bind_mesh_material(
-                f,
-                mesh_prog,
-                um,
-                &default_mod,
-                false,
-                [0.0; 3],
-                0.0,
-                0.0,
-            );
+            bind_mesh_material(f, mesh_prog, um, &default_mod, false, [0.0; 3], 0.0, 0.0);
             gl.bind_vao(um.vao);
             gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
             gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
@@ -390,16 +377,7 @@ fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs) -> R<()> {
                     ((mask_id_raw >> 8) & 0xFF) as f32 / 255.0,
                     ((mask_id_raw >> 16) & 0xFF) as f32 / 255.0,
                 ];
-                bind_mesh_material(
-                    f,
-                    inst_prog,
-                    um,
-                    &default_mod,
-                    false,
-                    mask_rgb,
-                    0.0,
-                    0.0,
-                );
+                bind_mesh_material(f, inst_prog, um, &default_mod, false, mask_rgb, 0.0, 0.0);
                 gl.bind_vao(um.vao);
                 gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
                 gl.draw_elements_instanced_u32(
@@ -415,11 +393,7 @@ fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs) -> R<()> {
 }
 
 /// 7. Depth-sorted BLEND Geometry Pass
-pub(super) fn blend_pass(
-    f: &FrameCtx,
-    mesh_prog: GLuint,
-    slots: &mut StreamSlots,
-) {
+pub(super) fn blend_pass(f: &FrameCtx, mesh_prog: GLuint, slots: &mut StreamSlots) {
     let gl = f.gl;
     let input = f.input;
     let has_blends = input.meshes.iter().any(|mf| mf.blended_indices.is_some());

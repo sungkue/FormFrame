@@ -130,7 +130,9 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
 
 pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
     let op = j["op"].s()?;
-    let cameras = crate::ops::lookup(op).and_then(|o| o.def()).map(|d| d.cameras);
+    let cameras = crate::ops::lookup(op)
+        .and_then(|o| o.def())
+        .map(|d| d.cameras);
     let mut paths = Vec::new();
     for k in crate::ops::INPUT_FIELDS {
         if (k == "cameras" && cameras == Some(CamerasOut::Field))
@@ -367,7 +369,9 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             }
         }
         let mut msg = format!("unknown operation '{op}'; run: formframe tool index");
-        if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops.iter().map(String::as_str)) {
+        if let Some(sugg) =
+            crate::discovery::suggest_closest(op, all_ops.iter().map(String::as_str))
+        {
             msg.push_str(&format!("; did you mean '{sugg}'?"));
         }
         return fail(&msg);
@@ -447,17 +451,31 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
         }
         for sub in e["sub_emitters"].list()? {
             let child = &sub["emitter"];
-            if ["pos", "attach", "trigger", "t0", "t1", "sub_emitters", "collide_aabb"]
-                .iter()
-                .any(|&k| child[k] != J::Null)
+            if [
+                "pos",
+                "attach",
+                "trigger",
+                "t0",
+                "t1",
+                "sub_emitters",
+                "collide_aabb",
+            ]
+            .iter()
+            .any(|&k| child[k] != J::Null)
             {
                 return fail(
                     "sub_emitter emitter spawns at the event: pos, attach, trigger, t0, t1, collide_aabb and nested sub_emitters are not allowed",
                 );
             }
-            if ["texture", "model", "erosion_map", "back_texture", "custom_shader"]
-                .iter()
-                .any(|&k| child[k] != J::Null)
+            if [
+                "texture",
+                "model",
+                "erosion_map",
+                "back_texture",
+                "custom_shader",
+            ]
+            .iter()
+            .any(|&k| child[k] != J::Null)
                 || child["kind"].s().ok() == Some("mesh")
             {
                 return fail(
@@ -484,8 +502,7 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
         .chain(j["ghost_trail"].list()?)
         .chain(j["impact_frames"].list()?)
     {
-        if item["trigger"] != J::Null && crate::batch::dependencies(&item["trigger"]).is_empty()
-        {
+        if item["trigger"] != J::Null && crate::batch::dependencies(&item["trigger"]).is_empty() {
             let trig = &item["trigger"];
             match trig["kind"].s()? {
                 "on_contact" | "on_hitstop" => {}
@@ -513,8 +530,7 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     {
         crate::material::Materials::validate_overrides(j)?;
     }
-    if j["vfx_fluid_2d"] != J::Null && crate::batch::dependencies(&j["vfx_fluid_2d"]).is_empty()
-    {
+    if j["vfx_fluid_2d"] != J::Null && crate::batch::dependencies(&j["vfx_fluid_2d"]).is_empty() {
         crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))?;
     }
     if [

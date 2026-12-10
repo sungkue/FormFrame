@@ -288,15 +288,12 @@ fn entry() -> R<()> {
     } else {
         None
     };
-    if args
-        .first()
-        .is_some_and(|s| {
-            s == "submit"
-                || ops::lookup(s)
-                    .and_then(|o| o.def())
-                    .is_some_and(|d| d.compact_flag)
-        })
-    {
+    if args.first().is_some_and(|s| {
+        s == "submit"
+            || ops::lookup(s)
+                .and_then(|o| o.def())
+                .is_some_and(|d| d.compact_flag)
+    }) {
         args.retain(|s| s != "--compact")
     }
     let dry = args.iter().any(|a| a == "--dry-run");

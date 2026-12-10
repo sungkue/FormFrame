@@ -34,8 +34,20 @@ pub fn strip_rig_prefix(name: &str) -> &str {
     let s = name.rsplit([':', '|']).next().unwrap_or(name);
     let low = s.to_ascii_lowercase();
     for prefix in [
-        "j_bip_c_", "j_bip_l_", "j_bip_r_", "j_bip_", "cc_base_", "valvebiped_",
-        "character1_", "def-", "org-", "mch-", "bip001_", "bip01_", "bip001 ", "bip01 ",
+        "j_bip_c_",
+        "j_bip_l_",
+        "j_bip_r_",
+        "j_bip_",
+        "cc_base_",
+        "valvebiped_",
+        "character1_",
+        "def-",
+        "org-",
+        "mch-",
+        "bip001_",
+        "bip01_",
+        "bip001 ",
+        "bip01 ",
     ] {
         if low.starts_with(prefix) {
             return &s[prefix.len()..];
@@ -183,54 +195,64 @@ impl HumanoidRigMap {
             .any(|p| p == ancestor)
         };
 
-        let pick = |aliases: &[&str], want_side: Option<bool>, ancestor: Option<usize>| -> Option<usize> {
-            let mut best: Option<(f64, usize)> = None;
-            for &i in &ids {
-                let name = &m.names[i];
-                if is_detached_or_control_bone(name) {
-                    continue;
-                }
-                if side(name) != want_side {
-                    continue;
-                }
-                if let Some(anc) = ancestor
-                    && !is_descendant(i, anc)
-                {
-                    continue;
-                }
-                let word = canonical_role_word(name);
-                if word.is_empty() {
-                    continue;
-                }
-                for (rank, &alias) in aliases.iter().enumerate() {
-                    let score = if word == alias {
-                        Some(rank as f64)
-                    } else if alias.len() >= 4 && word.contains(alias) {
-                        Some(10.0 + rank as f64 + (word.len() - alias.len()) as f64 * 0.05)
-                    } else {
-                        None
-                    };
-                    if let Some(sc) = score
-                        && best.is_none_or(|(b_sc, b_i)| sc < b_sc || (sc == b_sc && i < b_i))
+        let pick =
+            |aliases: &[&str], want_side: Option<bool>, ancestor: Option<usize>| -> Option<usize> {
+                let mut best: Option<(f64, usize)> = None;
+                for &i in &ids {
+                    let name = &m.names[i];
+                    if is_detached_or_control_bone(name) {
+                        continue;
+                    }
+                    if side(name) != want_side {
+                        continue;
+                    }
+                    if let Some(anc) = ancestor
+                        && !is_descendant(i, anc)
                     {
-                        best = Some((sc, i));
+                        continue;
+                    }
+                    let word = canonical_role_word(name);
+                    if word.is_empty() {
+                        continue;
+                    }
+                    for (rank, &alias) in aliases.iter().enumerate() {
+                        let score = if word == alias {
+                            Some(rank as f64)
+                        } else if alias.len() >= 4 && word.contains(alias) {
+                            Some(10.0 + rank as f64 + (word.len() - alias.len()) as f64 * 0.05)
+                        } else {
+                            None
+                        };
+                        if let Some(sc) = score
+                            && best.is_none_or(|(b_sc, b_i)| sc < b_sc || (sc == b_sc && i < b_i))
+                        {
+                            best = Some((sc, i));
+                        }
                     }
                 }
-            }
-            best.map(|(_, i)| i)
-        };
-        let pick_fb = |aliases: &[&str], want_side: Option<bool>, ancestor: Option<usize>| -> Option<usize> {
-            pick(aliases, want_side, ancestor).or_else(|| pick(aliases, want_side, None))
-        };
+                best.map(|(_, i)| i)
+            };
+        let pick_fb =
+            |aliases: &[&str], want_side: Option<bool>, ancestor: Option<usize>| -> Option<usize> {
+                pick(aliases, want_side, ancestor).or_else(|| pick(aliases, want_side, None))
+            };
 
         let pelvis = pick(&["hips", "pelvis", "pelv"], None, None);
         let spine = pick_fb(&["spine", "spine01", "lowerback"], None, pelvis);
-        let spine1 = pick_fb(&["spine1", "spine02"], None, pelvis)
-            .filter(|&i| Some(i) != spine);
+        let spine1 = pick_fb(&["spine1", "spine02"], None, pelvis).filter(|&i| Some(i) != spine);
         let spine2 = pick_fb(&["spine2", "spine03", "spine04", "spine05"], None, pelvis)
             .filter(|&i| Some(i) != spine && Some(i) != spine1);
         let chest = pick_fb(
-            &["upperchest", "chest", "spine2", "spine03", "spine1", "spine02", "spine", "spine01"],
+            &[
+                "upperchest",
+                "chest",
+                "spine2",
+                "spine03",
+                "spine1",
+                "spine02",
+                "spine",
+                "spine01",
+            ],
             None,
             pelvis,
         );
@@ -253,7 +275,9 @@ impl HumanoidRigMap {
             Some(true),
             left_shoulder.or(chest).or(pelvis),
         )
-        .filter(|&i| Some(i) != left_shoulder || !canonical_role_word(&m.names[i]).contains("clavicle"));
+        .filter(|&i| {
+            Some(i) != left_shoulder || !canonical_role_word(&m.names[i]).contains("clavicle")
+        });
         let left_forearm = pick_fb(
             &["forearm", "lowerarm", "elbow"],
             Some(true),
@@ -271,7 +295,9 @@ impl HumanoidRigMap {
             Some(false),
             right_shoulder.or(chest).or(pelvis),
         )
-        .filter(|&i| Some(i) != right_shoulder || !canonical_role_word(&m.names[i]).contains("clavicle"));
+        .filter(|&i| {
+            Some(i) != right_shoulder || !canonical_role_word(&m.names[i]).contains("clavicle")
+        });
         let right_forearm = pick_fb(
             &["forearm", "lowerarm", "elbow"],
             Some(false),
@@ -403,7 +429,11 @@ impl HumanoidRigMap {
     pub fn resolve_for_job(m: &Model, j: &crate::json::J, cfg: &crate::json::J) -> crate::R<Self> {
         use crate::json::J;
         let mut rig = Self::resolve_humanoid(m);
-        let src = if j["humanoid_rig"] != J::Null { &j["humanoid_rig"] } else { &cfg["humanoid_rig"] };
+        let src = if j["humanoid_rig"] != J::Null {
+            &j["humanoid_rig"]
+        } else {
+            &cfg["humanoid_rig"]
+        };
         let map = match src {
             J::Null => return Ok(rig),
             J::Str(p) => crate::read_json(std::path::Path::new(p))?,
@@ -473,10 +503,7 @@ impl HumanoidRigMap {
             .or(rig.chest)
             .or(rig.spine2)
             .or(rig.spine);
-        let bot = rig
-            .left_foot
-            .or(rig.right_foot)
-            .or(rig.pelvis);
+        let bot = rig.left_foot.or(rig.right_foot).or(rig.pelvis);
         if let (Some(t), Some(b)) = (top, bot)
             && t != b
             && t < rest.len()
@@ -813,7 +840,16 @@ pub fn infer(m: &Model, t: &Tracks, space: &J) -> R<(J, J)> {
     } else {
         s.node(
             "chest",
-            &["upperchest", "chest", "spine2", "spine03", "spine1", "spine02", "spine", "spine01"],
+            &[
+                "upperchest",
+                "chest",
+                "spine2",
+                "spine03",
+                "spine1",
+                "spine02",
+                "spine",
+                "spine01",
+            ],
             None,
             Some(pelvis),
             V(0., 0.75, if animal { 0.45 } else { 0. }),
@@ -891,7 +927,14 @@ pub fn infer(m: &Model, t: &Tracks, space: &J) -> R<(J, J)> {
         for arm in [false, true] {
             let aliases: [&[&str]; 3] = if arm {
                 [
-                    &["upperarm", "arm", "foreleg", "frontupperleg", "shoulder", "clavicle"],
+                    &[
+                        "upperarm",
+                        "arm",
+                        "foreleg",
+                        "frontupperleg",
+                        "shoulder",
+                        "clavicle",
+                    ],
                     &["forearm", "lowerarm", "frontshin", "elbow"],
                     &["hand", "wrist", "frontpaw", "paw"],
                 ]

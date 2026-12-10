@@ -8,7 +8,10 @@ use super::gl::*;
 /// Low-res target size for `scale` in `0.25..=1.0` (each side at least 1 px).
 pub fn reduced_size(w: usize, h: usize, scale: f32) -> (usize, usize) {
     let s = scale.clamp(0.25, 1.0);
-    (((w as f32 * s).round() as usize).max(1), ((h as f32 * s).round() as usize).max(1))
+    (
+        ((w as f32 * s).round() as usize).max(1),
+        ((h as f32 * s).round() as usize).max(1),
+    )
 }
 
 /// Depth source description for the downsample / upsample shaders (hardware depth texture).
@@ -164,10 +167,28 @@ pub struct VolumetricTargets {
     pub sigma_rel: f32,
 }
 
-fn new_tex(gl: &Gl, internal: GLenum, w: usize, h: usize, format: GLenum, filter: GLenum) -> GLuint {
+fn new_tex(
+    gl: &Gl,
+    internal: GLenum,
+    w: usize,
+    h: usize,
+    format: GLenum,
+    filter: GLenum,
+) -> GLuint {
     let t = gl.gen_texture();
     gl.bind_texture(GL_TEXTURE_2D, t);
-    gl.tex_image_2d(GL_TEXTURE_2D, 0, internal, w, h, format, GL_FLOAT, std::ptr::null());
+    unsafe {
+        gl.tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            internal,
+            w,
+            h,
+            format,
+            GL_FLOAT,
+            std::ptr::null(),
+        )
+    };
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -177,14 +198,26 @@ fn new_tex(gl: &Gl, internal: GLenum, w: usize, h: usize, format: GLenum, filter
 
 impl VolumetricTargets {
     /// `None` when `scale >= 1.0` (bypass: callers keep the full-res path untouched).
-    pub fn create(gl: &Gl, full_w: usize, full_h: usize, scale: f32) -> Result<Option<Self>, String> {
+    pub fn create(
+        gl: &Gl,
+        full_w: usize,
+        full_h: usize,
+        scale: f32,
+    ) -> Result<Option<Self>, String> {
         if scale >= 1.0 {
             return Ok(None);
         }
         let scale = scale.clamp(0.25, 1.0);
         let (low_w, low_h) = reduced_size(full_w, full_h, scale);
         let color_tex = new_tex(gl, GL_RGBA16F, low_w, low_h, GL_RGBA, GL_LINEAR);
-        let depth_tex = new_tex(gl, GL_DEPTH_COMPONENT24, low_w, low_h, GL_DEPTH_COMPONENT, GL_NEAREST);
+        let depth_tex = new_tex(
+            gl,
+            GL_DEPTH_COMPONENT24,
+            low_w,
+            low_h,
+            GL_DEPTH_COMPONENT,
+            GL_NEAREST,
+        );
         let fbo = gl.gen_framebuffer();
         gl.bind_framebuffer(fbo);
         gl.fbo_tex_2d(GL_COLOR_ATTACHMENT0, color_tex);

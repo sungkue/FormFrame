@@ -330,7 +330,9 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             ((clip.duration * fps).round() as usize).max(usize::from(clip.duration > 0.)) + 1;
         let inertialize = entry["transition_mode"].s().unwrap_or("inertialize") == "inertialize";
         if count == 1 && inertialize {
-            warnings.push(st("append_clips added no frames: source clip has zero duration"));
+            warnings.push(st(
+                "append_clips added no frames: source clip has zero duration",
+            ));
             continue;
         }
         let total = poses.len().saturating_add(count - usize::from(inertialize));

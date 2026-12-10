@@ -417,7 +417,10 @@ impl TxStore {
             .iter()
             .filter(|e| e.target_output.parent().is_some_and(|p| p == canon_dir))
             .collect();
-        let _ = crate::contract_types::atomic_write(&journal_path_for_dir(dir), &encode_journal(&dir_entries));
+        let _ = crate::contract_types::atomic_write(
+            &journal_path_for_dir(dir),
+            &encode_journal(&dir_entries),
+        );
     }
 
     pub fn find_rollback_chain(

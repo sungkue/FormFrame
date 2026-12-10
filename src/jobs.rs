@@ -260,6 +260,7 @@ impl Registry {
             e.elapsed = Some(e.start.elapsed().as_secs_f64());
             e.bytes = e.info.footprint();
             drop(e);
+            drop(entry);
             let mut retained = history.iter().map(|v| v.held().bytes).sum::<usize>();
             while retained > HISTORY_BYTES {
                 let Some(i) = history

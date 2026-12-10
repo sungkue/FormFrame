@@ -28,7 +28,10 @@ pub enum FlightTarget {
     /// World position the trajectory must pass through (closest approach).
     Position(V),
     /// Periapsis altitude above `bodies[body].radius`.
-    Periapsis { body: usize, altitude: f64 },
+    Periapsis {
+        body: usize,
+        altitude: f64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -120,12 +123,21 @@ impl InMemoryFlightTrack {
     /// Rigid world transform at `t` (rotation from `rot`, translation `pos`).
     pub fn transform_at(&self, t: f64) -> M {
         let s = self.sample(t);
-        Tr { t: s.pos, q: s.rot, s: V(1., 1., 1.) }.mat()
+        Tr {
+            t: s.pos,
+            q: s.rot,
+            s: V(1., 1., 1.),
+        }
+        .mat()
     }
 }
 
 fn v3(j: &J, k: &str, d: [f64; 3]) -> R<V> {
-    let a = if j[k] == J::Null { d } else { j[k].numbers::<3>()? };
+    let a = if j[k] == J::Null {
+        d
+    } else {
+        j[k].numbers::<3>()?
+    };
     if a.iter().any(|x| !x.is_finite()) {
         return fail(&format!("flight_6dof {k} must be finite"));
     }
@@ -162,18 +174,31 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
     }
     let burns = if j["burns"] == J::Null {
         if thrust > 0. {
-            vec![BurnWindow { t_start: 0., t_end: duration, throttle: 1. }]
+            vec![BurnWindow {
+                t_start: 0.,
+                t_end: duration,
+                throttle: 1.,
+            }]
         } else {
             vec![]
         }
     } else {
         let mut v = vec![];
         for b in j["burns"].items()? {
-            let (t_start, t_end, throttle) = (b["start_s"].f()?, b["end_s"].f()?, b["throttle"].opt_f(1.)?);
-            if !(t_start.is_finite() && t_end.is_finite() && t_end > t_start && (0. ..=1.).contains(&throttle)) {
+            let (t_start, t_end, throttle) =
+                (b["start_s"].f()?, b["end_s"].f()?, b["throttle"].opt_f(1.)?);
+            if !(t_start.is_finite()
+                && t_end.is_finite()
+                && t_end > t_start
+                && (0. ..=1.).contains(&throttle))
+            {
                 return fail("flight_6dof burn needs end_s > start_s and throttle in [0,1]");
             }
-            v.push(BurnWindow { t_start, t_end, throttle });
+            v.push(BurnWindow {
+                t_start,
+                t_end,
+                throttle,
+            });
         }
         v
     };
@@ -184,7 +209,11 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
             if mu <= 0. {
                 return fail("flight_6dof body mu must be > 0");
             }
-            bodies.push(Attractor { pos: v3(b, "position", [0.; 3])?, mu, radius });
+            bodies.push(Attractor {
+                pos: v3(b, "position", [0.; 3])?,
+                mu,
+                radius,
+            });
         }
     }
     let inertia = v3(j, "inertia", [1.; 3])?;
@@ -201,7 +230,10 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         if body >= bodies.len() {
             return fail("flight_6dof periapsis target body index out of range");
         }
-        FlightTarget::Periapsis { body, altitude: num(tj, "periapsis_altitude_m", 0., f64::MIN)? }
+        FlightTarget::Periapsis {
+            body,
+            altitude: num(tj, "periapsis_altitude_m", 0., f64::MIN)?,
+        }
     } else {
         return fail("flight_6dof target needs position or periapsis_altitude_m");
     };
@@ -270,7 +302,13 @@ fn accel(s: &FlightTrajectorySpec, p: V, v: V, m: f64, force: V) -> V {
 }
 
 /// Stage-1 point-mass RK4 with thrust along a fixed `dir`; calls `obs(prev_pos, pos)` per step.
-fn sim1(s: &FlightTrajectorySpec, dir: V, scale: f64, hs: f64, mut obs: impl FnMut(V, V)) -> (V, V) {
+fn sim1(
+    s: &FlightTrajectorySpec,
+    dir: V,
+    scale: f64,
+    hs: f64,
+    mut obs: impl FnMut(V, V),
+) -> (V, V) {
     let n = ((s.duration / hs).ceil() as usize).max(1);
     let h = s.duration / n as f64;
     let (mut p, mut v, mut m) = (s.pos0, s.vel0, s.dry_mass + s.fuel_mass);
@@ -279,8 +317,14 @@ fn sim1(s: &FlightTrajectorySpec, dir: V, scale: f64, hs: f64, mut obs: impl FnM
         let thr = dir * f;
         let a = |p: V, v: V, tau: f64| accel(s, p, v, m - md * tau, thr);
         let (k1v, k1a) = (v, a(p, v, 0.));
-        let (k2v, k2a) = (v + k1a * (h / 2.), a(p + k1v * (h / 2.), v + k1a * (h / 2.), h / 2.));
-        let (k3v, k3a) = (v + k2a * (h / 2.), a(p + k2v * (h / 2.), v + k2a * (h / 2.), h / 2.));
+        let (k2v, k2a) = (
+            v + k1a * (h / 2.),
+            a(p + k1v * (h / 2.), v + k1a * (h / 2.), h / 2.),
+        );
+        let (k3v, k3a) = (
+            v + k2a * (h / 2.),
+            a(p + k2v * (h / 2.), v + k2a * (h / 2.), h / 2.),
+        );
         let (k4v, k4a) = (v + k3a * h, a(p + k3v * h, v + k3a * h, h));
         let np = p + (k1v + k2v * 2. + k3v * 2. + k4v) * (h / 6.);
         v = v + (k1a + k2a * 2. + k3a * 2. + k4a) * (h / 6.);
@@ -371,7 +415,13 @@ impl Shoot<'_> {
 
     /// Scan for a sign change over `[lo, hi]`, then damped secant inside the bracket (bisection when a step stalls).
     fn solve_axis(&mut self, pitch: bool, lo: f64, hi: f64, other: f64) {
-        let ev = |me: &mut Self, x: f64| if pitch { me.eval(x, other).0 } else { me.eval(other, x).0 };
+        let ev = |me: &mut Self, x: f64| {
+            if pitch {
+                me.eval(x, other).0
+            } else {
+                me.eval(other, x).0
+            }
+        };
         let n = 16;
         let mut prev: Option<(f64, f64)> = None;
         let mut bracket = None;
@@ -389,7 +439,9 @@ impl Shoot<'_> {
             }
             prev = Some((x, g));
         }
-        let Some(((mut a, mut ga), (mut b, mut gb))) = bracket else { return };
+        let Some(((mut a, mut ga), (mut b, mut gb))) = bracket else {
+            return;
+        };
         let (mut bis, mut last) = (false, ga.abs().min(gb.abs()));
         while !self.done() && (b - a).abs() > 1e-12 {
             let w = (b - a).abs();
@@ -414,7 +466,14 @@ impl Shoot<'_> {
 fn shoot(s: &FlightTrajectorySpec) -> ShootReport {
     let (k, u, w) = basis(s);
     let (scale_len, aim_tol) = match &s.target {
-        FlightTarget::None => return ShootReport { iterations: 0, miss_m: 0., pitch_rad: 0., dv_scale: 1. },
+        FlightTarget::None => {
+            return ShootReport {
+                iterations: 0,
+                miss_m: 0.,
+                pitch_rad: 0.,
+                dv_scale: 1.,
+            };
+        }
         FlightTarget::Position(t) => ((*t - s.pos0).len(), 1e-4),
         FlightTarget::Periapsis { body, .. } => (s.pos0.len() + s.bodies[*body].radius, 1e-6),
     };
@@ -429,7 +488,11 @@ fn shoot(s: &FlightTrajectorySpec) -> ShootReport {
         w,
         best: (f64::INFINITY, 0., 1.),
     };
-    let order = if matches!(s.target, FlightTarget::Position(_)) { [true, false] } else { [false, true] };
+    let order = if matches!(s.target, FlightTarget::Position(_)) {
+        [true, false]
+    } else {
+        [false, true]
+    };
     for pitch in order {
         if sh.done() {
             break;
@@ -442,7 +505,12 @@ fn shoot(s: &FlightTrajectorySpec) -> ShootReport {
             sh.solve_axis(false, 0.05, 2., p);
         }
     }
-    ShootReport { iterations: sh.evals, miss_m: sh.best.0, pitch_rad: sh.best.1, dv_scale: sh.best.2 }
+    ShootReport {
+        iterations: sh.evals,
+        miss_m: sh.best.0,
+        pitch_rad: sh.best.1,
+        dv_scale: sh.best.2,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -466,10 +534,16 @@ struct D2 {
 /// PD attitude torque in the body frame, clamped per axis to `rcs_torque` (only called when it is > 0).
 fn torque(sp: &FlightTrajectorySpec, q: Q, w: V, cmd: V) -> V {
     let nose = q.rot(V::Y);
-    let ew = if nose.dot(cmd) < -0.999_999 { nose.perp() } else { nose.cross(cmd) };
+    let ew = if nose.dot(cmd) < -0.999_999 {
+        nose.perp()
+    } else {
+        nose.cross(cmd)
+    };
     let e = q.inv().rot(ew);
     let (i, c) = (sp.inertia, sp.rcs_torque);
-    let ax = |ii: f64, e: f64, w: f64| (ii * (sp.kp * e - sp.kd * w) - sp.angular_damping * w).clamp(-c, c);
+    let ax = |ii: f64, e: f64, w: f64| {
+        (ii * (sp.kp * e - sp.kd * w) - sp.angular_damping * w).clamp(-c, c)
+    };
     V(ax(i.0, e.0, w.0), ax(i.1, e.1, w.1), ax(i.2, e.2, w.2))
 }
 
@@ -478,7 +552,13 @@ fn deriv(sp: &FlightTrajectorySpec, s: &S2, f: f64, md: f64, cmd: V) -> D2 {
     let nose = if ideal { cmd } else { s.q.rot(V::Y) };
     let dv = accel(sp, s.p, s.v, s.m, nose * f);
     if ideal {
-        return D2 { dp: s.v, dv, dq: Q(V::default(), 0.), dw: V::default(), dm: -md };
+        return D2 {
+            dp: s.v,
+            dv,
+            dq: Q(V::default(), 0.),
+            dw: V::default(),
+            dm: -md,
+        };
     }
     let (tq, i, w) = (torque(sp, s.q, s.w, cmd), sp.inertia, s.w);
     let dw = V(
@@ -487,7 +567,13 @@ fn deriv(sp: &FlightTrajectorySpec, s: &S2, f: f64, md: f64, cmd: V) -> D2 {
         (tq.2 - (i.1 - i.0) * w.0 * w.1) / i.2,
     );
     let wq = s.q * Q(w, 0.);
-    D2 { dp: s.v, dv, dq: Q(wq.0 * 0.5, wq.1 * 0.5), dw, dm: -md }
+    D2 {
+        dp: s.v,
+        dv,
+        dq: Q(wq.0 * 0.5, wq.1 * 0.5),
+        dw,
+        dm: -md,
+    }
 }
 
 fn axpy(s: &S2, d: &D2, h: f64) -> S2 {
@@ -505,7 +591,10 @@ fn comb(a: &D2, b: &D2, c: &D2, d: &D2) -> D2 {
     D2 {
         dp: f(a.dp, b.dp, c.dp, d.dp),
         dv: f(a.dv, b.dv, c.dv, d.dv),
-        dq: Q(f(a.dq.0, b.dq.0, c.dq.0, d.dq.0), (a.dq.1 + 2. * b.dq.1 + 2. * c.dq.1 + d.dq.1) / 6.),
+        dq: Q(
+            f(a.dq.0, b.dq.0, c.dq.0, d.dq.0),
+            (a.dq.1 + 2. * b.dq.1 + 2. * c.dq.1 + d.dq.1) / 6.,
+        ),
         dw: f(a.dw, b.dw, c.dw, d.dw),
         dm: a.dm,
     }
@@ -518,7 +607,14 @@ fn rcs_weights(sp: &FlightTrajectorySpec, s: &S2, cmd: V) -> [f64; 6] {
     let tq = torque(sp, s.q, s.w, cmd);
     let r = |x: f64| (x / sp.rcs_torque).clamp(-1., 1.);
     let (x, y, z) = (r(tq.0), r(tq.1), r(tq.2));
-    [x.max(0.), (-x).max(0.), y.max(0.), (-y).max(0.), z.max(0.), (-z).max(0.)]
+    [
+        x.max(0.),
+        (-x).max(0.),
+        y.max(0.),
+        (-y).max(0.),
+        z.max(0.),
+        (-z).max(0.),
+    ]
 }
 
 pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFlightTrack, String> {
@@ -554,7 +650,11 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
             break;
         }
         let (f, md) = step_burn(spec, t, h, shoot.dv_scale, st.m);
-        thr = if spec.thrust > 0. { (f / spec.thrust).min(1.) } else { 0. };
+        thr = if spec.thrust > 0. {
+            (f / spec.thrust).min(1.)
+        } else {
+            0.
+        };
         samples.push(FlightSample {
             t,
             pos: st.p,
@@ -620,7 +720,11 @@ mod tests {
             dry_mass: 100.,
             fuel_mass: 50.,
             thrust: 3000.,
-            burns: vec![BurnWindow { t_start: 0., t_end: 20., throttle: 1. }],
+            burns: vec![BurnWindow {
+                t_start: 0.,
+                t_end: 20.,
+                throttle: 1.,
+            }],
             uniform_gravity: V(0., -9.81, 0.),
             target: FlightTarget::Position(V(4000., 0., 0.)),
             ..base()
@@ -629,7 +733,11 @@ mod tests {
 
     #[test]
     fn ballistic_matches_parabola() {
-        let s = FlightTrajectorySpec { vel0: V(10., 20., 0.), uniform_gravity: V(0., -9.81, 0.), ..base() };
+        let s = FlightTrajectorySpec {
+            vel0: V(10., 20., 0.),
+            uniform_gravity: V(0., -9.81, 0.),
+            ..base()
+        };
         let e = solve_flight_trajectory(&s).unwrap().samples.pop().unwrap();
         let (x, y) = (10. * 2., 20. * 2. - 0.5 * 9.81 * 4.);
         assert!((e.pos.0 - x).abs() / x < 1e-6 && (e.pos.1 - y).abs() / y < 1e-6);
@@ -643,7 +751,11 @@ mod tests {
             fuel_mass: 50.,
             thrust: 1000.,
             isp: 250.,
-            burns: vec![BurnWindow { t_start: 0., t_end: 10., throttle: 1. }],
+            burns: vec![BurnWindow {
+                t_start: 0.,
+                t_end: 10.,
+                throttle: 1.,
+            }],
             ..base()
         };
         let tr = solve_flight_trajectory(&s).unwrap();
@@ -660,13 +772,21 @@ mod tests {
         let tr = solve_flight_trajectory(&lob()).unwrap();
         assert!(tr.shoot.iterations <= 64);
         assert!(tr.shoot.miss_m < 40., "stage-1 miss {}", tr.shoot.miss_m);
-        let d = tr.samples.iter().map(|x| (x.pos - V(4000., 0., 0.)).len()).fold(f64::MAX, f64::min);
+        let d = tr
+            .samples
+            .iter()
+            .map(|x| (x.pos - V(4000., 0., 0.)).len())
+            .fold(f64::MAX, f64::min);
         assert!(d < 100., "stage-2 closest sample {d}");
     }
 
     #[test]
     fn unreachable_target_terminates_within_cap() {
-        let s = FlightTrajectorySpec { target: FlightTarget::Position(V(1e7, 0., 0.)), max_shoot_iters: 20, ..lob() };
+        let s = FlightTrajectorySpec {
+            target: FlightTarget::Position(V(1e7, 0., 0.)),
+            max_shoot_iters: 20,
+            ..lob()
+        };
         let tr = solve_flight_trajectory(&s).unwrap();
         assert!(tr.shoot.iterations <= 20 && tr.shoot.miss_m > 1e5);
     }
@@ -682,9 +802,20 @@ mod tests {
             dry_mass: 1000.,
             fuel_mass: 500.,
             thrust: 20000.,
-            burns: vec![BurnWindow { t_start: 0., t_end: 30., throttle: 1. }],
-            bodies: vec![Attractor { pos: V::default(), mu: 3.986004418e14, radius: 6.371e6 }],
-            target: FlightTarget::Periapsis { body: 0, altitude: 50_000. },
+            burns: vec![BurnWindow {
+                t_start: 0.,
+                t_end: 30.,
+                throttle: 1.,
+            }],
+            bodies: vec![Attractor {
+                pos: V::default(),
+                mu: 3.986004418e14,
+                radius: 6.371e6,
+            }],
+            target: FlightTarget::Periapsis {
+                body: 0,
+                altitude: 50_000.,
+            },
             ..base()
         };
         let tr = solve_flight_trajectory(&s).unwrap();
@@ -694,7 +825,11 @@ mod tests {
 
     #[test]
     fn sampling_is_exact_and_interpolates() {
-        let s = FlightTrajectorySpec { vel0: V(10., 20., 0.), uniform_gravity: V(0., -9.81, 0.), ..base() };
+        let s = FlightTrajectorySpec {
+            vel0: V(10., 20., 0.),
+            uniform_gravity: V(0., -9.81, 0.),
+            ..base()
+        };
         let tr = solve_flight_trajectory(&s).unwrap();
         let (a, b) = (tr.samples[3], tr.samples[4]);
         let at = tr.sample(a.t);
@@ -708,18 +843,30 @@ mod tests {
 
     #[test]
     fn attitude_tracks_command_with_limited_rcs() {
-        let s = FlightTrajectorySpec { inertia: V(100., 100., 100.), rcs_torque: 50., ..lob() };
+        let s = FlightTrajectorySpec {
+            inertia: V(100., 100., 100.),
+            rcs_torque: 50.,
+            ..lob()
+        };
         let tr = solve_flight_trajectory(&s).unwrap();
         let cmd = pitched(&s, basis(&s).0, tr.shoot.pitch_rad);
         let nose = tr.samples.last().unwrap().rot.rot(V::Y);
         assert!(nose.dot(cmd).clamp(-1., 1.).acos().to_degrees() < 2.);
-        assert!(tr.samples.iter().all(|x| x.rcs_thruster_weights.iter().all(|w| (0. ..=1.).contains(w))));
+        assert!(tr.samples.iter().all(|x| {
+            x.rcs_thruster_weights
+                .iter()
+                .all(|w| (0. ..=1.).contains(w))
+        }));
     }
 
     #[cfg(not(debug_assertions))]
     #[test]
     fn hundred_k_steps_under_50ms() {
-        let s = FlightTrajectorySpec { dt: 0.001, duration: 100., ..lob() };
+        let s = FlightTrajectorySpec {
+            dt: 0.001,
+            duration: 100.,
+            ..lob()
+        };
         let t0 = std::time::Instant::now();
         let tr = solve_flight_trajectory(&s).unwrap();
         assert!(tr.samples.len() > 100_000);

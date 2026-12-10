@@ -666,10 +666,25 @@ mod tests {
         let vacuum = Environment::new(rig, EnvSource::Vacuum);
         let planet = vacuum.sample(V(0., -1., 0.), 0.);
         for (got, want) in planet.a().into_iter().zip([0.425, 0.225, 0.125]) {
-            assert!((got - want).abs() < 0.02 * want, "planetshine {got} vs {want}");
+            assert!(
+                (got - want).abs() < 0.02 * want,
+                "planetshine {got} vs {want}"
+            );
         }
-        assert!(vacuum.sample(V(0., 1., 0.), 0.).a().iter().all(|&c| c < 2e-3));
-        assert!(vacuum.sample(V(0., 0., -1.), 0.).a().iter().all(|&c| c < 0.05));
+        assert!(
+            vacuum
+                .sample(V(0., 1., 0.), 0.)
+                .a()
+                .iter()
+                .all(|&c| c < 2e-3)
+        );
+        assert!(
+            vacuum
+                .sample(V(0., 0., -1.), 0.)
+                .a()
+                .iter()
+                .all(|&c| c < 0.05)
+        );
         assert!(vacuum.sample(rig.dir[0], 0.).0 > 5.);
         // inside an atmosphere the same environment shows the ambient sky opposite the planet
         rig.ambient = V(0.05, 0.08, 0.15);
@@ -677,8 +692,18 @@ mod tests {
         for (got, want) in sky.a().into_iter().zip([0.15, 0.24, 0.45]) {
             assert!((got - want).abs() < 0.02 * want, "sky {got} vs {want}");
         }
-        assert!((Environment::new(rig, EnvSource::Vacuum).sample(V(0., -1., 0.), 0.).0 - 0.425).abs() < 0.01);
+        assert!(
+            (Environment::new(rig, EnvSource::Vacuum)
+                .sample(V(0., -1., 0.), 0.)
+                .0
+                - 0.425)
+                .abs()
+                < 0.01
+        );
         let studio = Environment::new(rig, EnvSource::STUDIO).sample(V(0., 1., 0.), 0.);
-        assert!(studio.2 > 0.3 && studio.2 > 2. * studio.0, "studio keeps its blue sky");
+        assert!(
+            studio.2 > 0.3 && studio.2 > 2. * studio.0,
+            "studio keeps its blue sky"
+        );
     }
 }

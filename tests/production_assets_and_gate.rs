@@ -1,6 +1,15 @@
 mod common;
 use common::json::result_slice;
-use common::{bin, esc_path, run_cli, run_json, TempDir, json::{parse_result, Val}, png::decode_png_rgb24, glb::{build_glb, push_pad4, push_f32 as push_f32_slice, push_u16 as push_u16_slice, mat4_trans as mat4_translation}};
+use common::{
+    TempDir, bin, esc_path,
+    glb::{
+        build_glb, mat4_trans as mat4_translation, push_f32 as push_f32_slice, push_pad4,
+        push_u16 as push_u16_slice,
+    },
+    json::{Val, parse_result},
+    png::decode_png_rgb24,
+    run_cli, run_json,
+};
 
 use std::{
     fs,
@@ -15,15 +24,24 @@ trait ValExtras {
     fn str_or_empty(&self) -> &str;
 }
 impl ValExtras for Val {
-    fn as_u64(&self) -> u64 { self.as_f64().round() as u64 }
-    fn str_or_empty(&self) -> &str { match self { Val::Str(s) => s, _ => "" } }
+    fn as_u64(&self) -> u64 {
+        self.as_f64().round() as u64
+    }
+    fn str_or_empty(&self) -> &str {
+        match self {
+            Val::Str(s) => s,
+            _ => "",
+        }
+    }
 }
-
 
 fn encode_solid_jpeg_16x16(rgb: [u8; 3]) -> Vec<u8> {
     // Valid baseline SOF0 16x16 JFIF using DQT[0]=8 and single DC/AC tables.
     let [r, g, b] = [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64];
-    let y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 255.0).round() as i32 - 128;
+    let y = (0.299 * r + 0.587 * g + 0.114 * b)
+        .clamp(0.0, 255.0)
+        .round() as i32
+        - 128;
     let cb = (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b)
         .clamp(0.0, 255.0)
         .round() as i32
@@ -58,7 +76,9 @@ fn encode_solid_jpeg_16x16(rgb: [u8; 3]) -> Vec<u8> {
     out.extend(std::iter::repeat_n(0u8, 15));
     out.push(0x00);
     // SOS
-    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+    out.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0,
+    ]);
 
     let dc_code = |diff: i32| -> (u32, u8) {
         let mut mag = diff.unsigned_abs();
@@ -176,7 +196,14 @@ fn append_box_mesh(
     buf: &mut Vec<u8>,
     half: [f32; 3],
     center: [f32; 3],
-) -> ((usize, usize), (usize, usize), (usize, usize), (usize, usize), [f32; 3], [f32; 3]) {
+) -> (
+    (usize, usize),
+    (usize, usize),
+    (usize, usize),
+    (usize, usize),
+    [f32; 3],
+    [f32; 3],
+) {
     let [hx, hy, hz] = half;
     let [cx, cy, cz] = center;
     #[rustfmt::skip]
@@ -222,10 +249,16 @@ enum TextureSourceMode {
     ExternalFile,
 }
 
-fn write_textured_box_asset(dir: &Path, name: &str, mode: TextureSourceMode, rgb: [u8; 3]) -> PathBuf {
+fn write_textured_box_asset(
+    dir: &Path,
+    name: &str,
+    mode: TextureSourceMode,
+    rgb: [u8; 3],
+) -> PathBuf {
     let jpg = encode_solid_jpeg_16x16(rgb);
     let mut bin = Vec::new();
-    let (p_bv, n_bv, u_bv, i_bv, p_min, p_max) = append_box_mesh(&mut bin, [0.5, 0.5, 0.5], [0.0, 0.5, 0.0]);
+    let (p_bv, n_bv, u_bv, i_bv, p_min, p_max) =
+        append_box_mesh(&mut bin, [0.5, 0.5, 0.5], [0.0, 0.5, 0.0]);
     let img_bv = push_u8_slice(&mut bin, &jpg);
 
     let jpg_rel = format!("{name}_albedo.jpg");
@@ -252,7 +285,10 @@ fn write_textured_box_asset(dir: &Path, name: &str, mode: TextureSourceMode, rgb
         TextureSourceMode::ExternalFile => format!(r#"{{"uri":"{jpg_rel}"}}"#),
     };
     let bv_extra = if matches!(mode, TextureSourceMode::GlbBufferView) {
-        format!(r#",{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, img_bv.0, img_bv.1)
+        format!(
+            r#",{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#,
+            img_bv.0, img_bv.1
+        )
     } else {
         String::new()
     };
@@ -318,7 +354,8 @@ fn gltf_jpeg_textures_and_override_material_cpu_and_gpu() {
     let orange = [235, 95, 25];
     let glb = write_textured_box_asset(tmp.path(), "emb", TextureSourceMode::GlbBufferView, orange);
     let data_gltf = write_textured_box_asset(tmp.path(), "b64", TextureSourceMode::DataUri, orange);
-    let ext_gltf = write_textured_box_asset(tmp.path(), "ext", TextureSourceMode::ExternalFile, orange);
+    let ext_gltf =
+        write_textured_box_asset(tmp.path(), "ext", TextureSourceMode::ExternalFile, orange);
 
     let avg_fg_orange = |png: &Path| -> (usize, f64, f64, f64) {
         let raw = decode_png_rgb24(png);
@@ -347,8 +384,14 @@ fn gltf_jpeg_textures_and_override_material_cpu_and_gpu() {
     ));
     assert!(out_cpu.contains(r#""renderer":"cpu""#));
     let (n, r, g, b) = avg_fg_orange(&cpu_png);
-    assert!(n > 200, "expected textured orange foreground pixels on CPU, got {n}");
-    assert!(r > 130.0 && r > g + 35.0 && g > b + 20.0, "expected orange JPEG color, got rgb=({r:.1},{g:.1},{b:.1})");
+    assert!(
+        n > 200,
+        "expected textured orange foreground pixels on CPU, got {n}"
+    );
+    assert!(
+        r > 130.0 && r > g + 35.0 && g > b + 20.0,
+        "expected orange JPEG color, got rgb=({r:.1},{g:.1},{b:.1})"
+    );
 
     // 2) Auto/GPU parity shot on GLB with embedded JPEG
     let gpu_png = tmp.path().join("emb_auto.png");
@@ -358,8 +401,14 @@ fn gltf_jpeg_textures_and_override_material_cpu_and_gpu() {
         esc_path(&gpu_png)
     ));
     let (gn, gr, gg, gb) = avg_fg_orange(&gpu_png);
-    assert!(gn > 200, "expected textured orange foreground pixels on auto/GPU, got {gn}");
-    assert!(gr > 130.0 && gr > gg + 35.0 && gg > gb + 20.0, "expected orange JPEG on auto/GPU, got rgb=({gr:.1},{gg:.1},{gb:.1})");
+    assert!(
+        gn > 200,
+        "expected textured orange foreground pixels on auto/GPU, got {gn}"
+    );
+    assert!(
+        gr > 130.0 && gr > gg + 35.0 && gg > gb + 20.0,
+        "expected orange JPEG on auto/GPU, got rgb=({gr:.1},{gg:.1},{gb:.1})"
+    );
 
     // 3) look_preset="modeling_catchlight" MUST preserve original texture unless override_material=true
     // Note: modeling_catchlight key/fill/rim point from -Z toward +Z, so shoot from -Z lit side to check diffuse albedo cleanly.
@@ -370,7 +419,10 @@ fn gltf_jpeg_textures_and_override_material_cpu_and_gpu() {
         esc_path(&keep_png)
     ));
     let (kn, kr, _, kb) = avg_fg_orange(&keep_png);
-    assert!(kn > 150 && kr > kb + 40.0, "modeling_catchlight flattened original texture without override_material: kn={kn}, rgb=({kr:.1},..,{kb:.1})");
+    assert!(
+        kn > 150 && kr > kb + 40.0,
+        "modeling_catchlight flattened original texture without override_material: kn={kn}, rgb=({kr:.1},..,{kb:.1})"
+    );
 
     let ovr_png = tmp.path().join("override_clay.png");
     run_json(&format!(
@@ -379,7 +431,10 @@ fn gltf_jpeg_textures_and_override_material_cpu_and_gpu() {
         esc_path(&ovr_png)
     ));
     let (on, _, _, _) = avg_fg_orange(&ovr_png);
-    assert!(on < 40, "expected override_material:true to replace texture with clay look, got chroma pixels={on}");
+    assert!(
+        on < 40,
+        "expected override_material:true to replace texture with clay look, got chroma pixels={on}"
+    );
 
     // 4) data:image/jpeg;base64 URI and external .jpg file
     for (label, path) in [("b64", &data_gltf), ("ext", &ext_gltf)] {
@@ -390,7 +445,10 @@ fn gltf_jpeg_textures_and_override_material_cpu_and_gpu() {
             esc_path(&png)
         ));
         let (pn, pr, pg, pb) = avg_fg_orange(&png);
-        assert!(pn > 150 && pr > pg + 30.0 && pg > pb + 15.0, "{label} JPEG did not render textured color: n={pn}, rgb=({pr:.1},{pg:.1},{pb:.1})");
+        assert!(
+            pn > 150 && pr > pg + 30.0 && pg > pb + 15.0,
+            "{label} JPEG did not render textured color: n={pn}, rgb=({pr:.1},{pg:.1},{pb:.1})"
+        );
     }
 }
 
@@ -495,7 +553,9 @@ fn build_mixamo_test_glb(path: &Path) {
     let pt_bv = push_f32_slice(&mut bin, &plank_t);
     let pr_bv = push_f32_slice(&mut bin, &plank_r);
 
-    let bvs = [p_bv, n_bv, u_bv, i_bv, j_bv, w_bv, ibm_bv, t_bv, wt_bv, wr_bv, ft_bv, fr_bv, pt_bv, pr_bv];
+    let bvs = [
+        p_bv, n_bv, u_bv, i_bv, j_bv, w_bv, ibm_bv, t_bv, wt_bv, wr_bv, ft_bv, fr_bv, pt_bv, pr_bv,
+    ];
     let bv_json: Vec<String> = bvs
         .iter()
         .map(|&(off, len)| format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{len}}}"#))
@@ -594,10 +654,24 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
         (adv.get("score_measured_100").as_f64() - 100.0).abs() < 1e-6,
         "expected 100% measured pass on Mixamo crouch+walk: {adv_str}"
     );
-    let bl = adv.get("metrics").get("bone_length_change_pct").get("value").as_f64();
-    assert!(bl < 0.05, "root motion triggered bone stretch false alarm: {bl}");
-    let fall_count = adv.get("dynamics").get("com_support").get("fall_count").as_u64();
-    assert_eq!(fall_count, 0, "upright crouch + walk triggered fall false alarm: {adv_str}");
+    let bl = adv
+        .get("metrics")
+        .get("bone_length_change_pct")
+        .get("value")
+        .as_f64();
+    assert!(
+        bl < 0.05,
+        "root motion triggered bone stretch false alarm: {bl}"
+    );
+    let fall_count = adv
+        .get("dynamics")
+        .get("com_support")
+        .get("fall_count")
+        .as_u64();
+    assert_eq!(
+        fall_count, 0,
+        "upright crouch + walk triggered fall false alarm: {adv_str}"
+    );
 
     let gate_pass_str = run_json(&format!(
         r#"{{"op":"score","model":"{}","clip":"crouch_walk","fps":20,"config":{{"floor_y":0.0}},"output_mode":"gate"}}"#,
@@ -607,7 +681,10 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
     let gate_pass_slice = result_slice(&gate_pass_str);
     assert_eq!(gate_pass.get("status").as_str(), "PASS");
     assert_eq!(*gate_pass.get("failures"), Val::Null);
-    assert!(gate_pass_slice.len() <= 200, "PASS gate output too large: {gate_pass_slice}");
+    assert!(
+        gate_pass_slice.len() <= 200,
+        "PASS gate output too large: {gate_pass_slice}"
+    );
 
     let fall_gate_str = run_json(&format!(
         r#"{{"op":"score","model":"{}","clip":"real_fall","fps":30,"output_mode":"gate"}}"#,
@@ -615,14 +692,25 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
     ));
     let fall_gate = parse_result(&fall_gate_str);
     let fall_gate_slice = result_slice(&fall_gate_str);
-    assert_eq!(fall_gate.get("status").as_str(), "FAIL", "real_fall gate: {fall_gate_str}");
-    assert!(fall_gate_slice.len() <= 1800, "fall gate output exceeded 1800 bytes: {}", fall_gate_slice.len());
+    assert_eq!(
+        fall_gate.get("status").as_str(),
+        "FAIL",
+        "real_fall gate: {fall_gate_str}"
+    );
+    assert!(
+        fall_gate_slice.len() <= 1800,
+        "fall gate output exceeded 1800 bytes: {}",
+        fall_gate_slice.len()
+    );
     let has_fall = fall_gate
         .get("failures")
         .as_arr()
         .iter()
         .any(|f| f.get("metric").as_str() == "fall" && f.get("focus_pos").as_arr().len() == 3);
-    assert!(has_fall, "real_fall did not emit fall failure with focus_pos: {fall_gate_str}");
+    assert!(
+        has_fall,
+        "real_fall did not emit fall failure with focus_pos: {fall_gate_str}"
+    );
 }
 
 #[test]
@@ -721,7 +809,10 @@ fn first_person_camera_cull_self_head_and_third_person_gizmo_cpu_and_gpu() {
                 blue_px += 1;
             }
         }
-        assert!(red_px > 400 && blue_px < 10, "{tag}: self-head helmet blocked FP lens or red target missing (red={red_px}, blue={blue_px})");
+        assert!(
+            red_px > 400 && blue_px < 10,
+            "{tag}: self-head helmet blocked FP lens or red target missing (red={red_px}, blue={blue_px})"
+        );
 
         // 3rd person view without vs with show_fp_camera gizmo
         let tp_off = tmp.path().join(format!("tp_off_{tag}.png"));
@@ -748,7 +839,10 @@ fn first_person_camera_cull_self_head_and_third_person_gizmo_cpu_and_gpu() {
                     > 45
             })
             .count();
-        assert!(diff_px > 60, "{tag}: show_fp_camera gizmo drew too few pixels ({diff_px})");
+        assert!(
+            diff_px > 60,
+            "{tag}: show_fp_camera gizmo drew too few pixels ({diff_px})"
+        );
     }
 }
 
@@ -873,7 +967,11 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
     let times: Vec<f32> = (0..=25).map(|f| f as f32 / 30.0).collect();
     let mut spine_t = Vec::with_capacity(26 * 3);
     for f in 0..=25 {
-        let stretch = if (10..=15).contains(&f) || f == 20 { 0.32 } else { 0.0 };
+        let stretch = if (10..=15).contains(&f) || f == 20 {
+            0.32
+        } else {
+            0.0
+        };
         spine_t.extend_from_slice(&[0.0, 0.25 + stretch, 0.0]);
     }
     let t_bv = push_f32_slice(&mut bin, &times);
@@ -939,16 +1037,26 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
         .iter()
         .find(|f| f.get("metric").as_str() == "bone_length_change_pct")
         .expect("expected bone_length_change_pct issue");
-    assert_eq!(stretch_issue.get("pair").as_str(), "mixamorig:Hips->mixamorig:Spine");
+    assert_eq!(
+        stretch_issue.get("pair").as_str(),
+        "mixamorig:Hips->mixamorig:Spine"
+    );
     assert_eq!(stretch_issue.get("frames").as_str(), "10-15,20");
     assert_eq!(stretch_issue.get("focus_pos").as_arr().len(), 3);
 
     // Clean watertight sphere for PASS mesh-qa & batch only_if_pass check
     let clean_glb = tmp.path().join("clean_sphere.glb");
-    run_json(&format!(
-        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":"s = sphere(0.45) | move(0, 0.45, 0)"}}"#,
-        esc_path(&clean_glb)
-    ));
+    {
+        let mut b = common::glb::SceneGlbBuilder::new();
+        b.add_sphere(
+            [0.0, 0.45, 0.0],
+            0.45,
+            16,
+            24,
+            &common::glb::PbrMat::new("sphere", [0.75, 0.75, 0.75], 0.0, 0.5),
+        );
+        fs::write(&clean_glb, b.build()).unwrap();
+    }
 
     // mesh-qa in gate mode
     let mqa_out = run_json(&format!(
@@ -986,8 +1094,15 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
         })
         .unwrap();
     let b_stdout = String::from_utf8_lossy(&out_batch.stdout).into_owned();
-    assert!(out_batch.status.success(), "batch failed: {b_stdout}\n{}", String::from_utf8_lossy(&out_batch.stderr));
-    assert!(b_stdout.contains(r#""status":"executed""#), "only_if_pass did not accept PASS from gate mode: {b_stdout}");
+    assert!(
+        out_batch.status.success(),
+        "batch failed: {b_stdout}\n{}",
+        String::from_utf8_lossy(&out_batch.stderr)
+    );
+    assert!(
+        b_stdout.contains(r#""status":"executed""#),
+        "only_if_pass did not accept PASS from gate mode: {b_stdout}"
+    );
 
     // tool describe --json schema coverage
     let desc_out = Command::new(self::bin())
@@ -1010,7 +1125,10 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
         "\"allow_bone_stretch\"",
         "\"humanoid_rig\"",
     ] {
-        assert!(desc_s.contains(kw), "tool describe --json missing schema option {kw}");
+        assert!(
+            desc_s.contains(kw),
+            "tool describe --json missing schema option {kw}"
+        );
     }
 
     // Gate issues carry a short `code` next to the legacy `metric`.
@@ -1026,19 +1144,29 @@ fn gate_output_mode_budget_and_tool_describe_schema() {
     };
     let (named, named_s) = stretch_gate(r#","allow_bone_stretch":["mixamorig:Spine"]"#);
     assert!(
-        !named.get("failures").as_arr_or_empty().iter().any(|f| f.get("pair").str_or_empty() == "mixamorig:Hips->mixamorig:Spine"),
+        !named
+            .get("failures")
+            .as_arr_or_empty()
+            .iter()
+            .any(|f| f.get("pair").str_or_empty() == "mixamorig:Hips->mixamorig:Spine"),
         "allow_bone_stretch by name still reported Hips->Spine: {named_s}"
     );
     let (all, all_s) = stretch_gate(r#","allow_bone_stretch":["*"]"#);
     assert!(
-        !all.get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "BONE_STRETCH"),
+        !all.get("failures")
+            .as_arr_or_empty()
+            .iter()
+            .any(|f| f.get("code").str_or_empty() == "BONE_STRETCH"),
         "allow_bone_stretch [\"*\"] still reported stretch: {all_s}"
     );
 }
 
 fn run_raw(job: &str) -> (bool, String) {
     let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), None);
-    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
 }
 
 #[test]
@@ -1079,13 +1207,21 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
     let plank = parse_result(&plank_s);
     assert_eq!(plank.get("status").as_str(), "FAIL", "{plank_s}");
     assert!(
-        plank.get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"),
+        plank
+            .get("failures")
+            .as_arr_or_empty()
+            .iter()
+            .any(|f| f.get("code").str_or_empty() == "FALL"),
         "plank_fall missing FALL: {plank_s}"
     );
     for extra in [r#","allow_fall":true"#, r#","config":{"allow_fall":true}"#] {
         let s = run_json(&plank_job(extra));
         let g = parse_result(&s);
-        assert_eq!(g.get("status").as_str(), "PASS", "allow_fall{extra} did not pass: {s}");
+        assert_eq!(
+            g.get("status").as_str(),
+            "PASS",
+            "allow_fall{extra} did not pass: {s}"
+        );
         assert_eq!(*g.get("failures"), Val::Null);
     }
 
@@ -1093,8 +1229,11 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
     let user_s = run_json(&fall_job(r#","humanoid_rig":{"pelvis":"mixamorig:Spine"}"#));
     let user = parse_result(&user_s);
     assert!(
-        user.get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"
-            && f.get("target").str_or_empty() == "mixamorig:Spine"),
+        user.get("failures")
+            .as_arr_or_empty()
+            .iter()
+            .any(|f| f.get("code").str_or_empty() == "FALL"
+                && f.get("target").str_or_empty() == "mixamorig:Spine"),
         "humanoid_rig pelvis override not applied: {user_s}"
     );
 
@@ -1105,7 +1244,10 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
             esc_path(&glb)
         ))
     };
-    assert!(adv("").contains("com_support_drift"), "fixture should trigger a CoM drift patch");
+    assert!(
+        adv("").contains("com_support_drift"),
+        "fixture should trigger a CoM drift patch"
+    );
     assert!(!adv(r#","allow_fall":true"#).contains("com_support_drift"));
 
     // The fall detector itself honours the map: crouch_walk has no fall under the auto map, but a
@@ -1115,7 +1257,11 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
         esc_path(&glb)
     ));
     assert!(
-        parse_result(&crouch_s).get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"),
+        parse_result(&crouch_s)
+            .get("failures")
+            .as_arr_or_empty()
+            .iter()
+            .any(|f| f.get("code").str_or_empty() == "FALL"),
         "kinetics ignored humanoid_rig override: {crouch_s}"
     );
 
@@ -1128,8 +1274,12 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
     ] {
         let s = run_json(&fall_job(&extra));
         assert!(
-            parse_result(&s).get("failures").as_arr_or_empty().iter().any(|f| f.get("code").str_or_empty() == "FALL"
-                && f.get("target").str_or_empty() == "mixamorig:Spine"),
+            parse_result(&s)
+                .get("failures")
+                .as_arr_or_empty()
+                .iter()
+                .any(|f| f.get("code").str_or_empty() == "FALL"
+                    && f.get("target").str_or_empty() == "mixamorig:Spine"),
             "humanoid_rig{extra} not applied: {s}"
         );
     }

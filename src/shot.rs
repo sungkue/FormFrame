@@ -20,15 +20,13 @@ mod screen_fx;
 mod simulate;
 mod views;
 mod world;
+use camera::camera;
 pub use camera::tracks_only;
 pub(crate) use camera::{SubjectFrame, evaluate_camera, track_vec};
-use camera::camera;
 use output_plan::OutputPlan;
 use renderer::Renderer;
 use scene::Scene;
 use simulate::Vfx;
-use views::{CameraRig, Lighting, Subject, Tracks, Views};
-use world::World;
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -37,6 +35,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use views::{CameraRig, Lighting, Subject, Tracks, Views};
+use world::World;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SeqMode {
@@ -3446,7 +3446,9 @@ fn build_gpu_shot_setup(
             for (tex_id, tex) in p.image_entries() {
                 let (tw, th, rgba) = tex.dims_rgba();
                 let fp = crate::gpu::resident_cache::fingerprint(rgba);
-                let k = key(crate::gpu::resident_cache::fingerprint_u64s(&[tw as u64, th as u64, fp]));
+                let k = key(crate::gpu::resident_cache::fingerprint_u64s(&[
+                    tw as u64, th as u64, fp,
+                ]));
                 gltf_textures.push((owner_idx, tex_id, tw, th, rgba.to_vec(), k));
             }
             for (sidx, spec) in p.custom_shaders().iter().enumerate() {
@@ -3514,7 +3516,9 @@ fn build_gpu_shot_setup(
             let resident = if with_rest_pn {
                 None // instance-group meshes bind per-shot instance VBOs into their VAO
             } else {
-                use crate::gpu::resident_cache::{fingerprint, fingerprint_f32s, fingerprint_u32s, fingerprint_u64s};
+                use crate::gpu::resident_cache::{
+                    fingerprint, fingerprint_f32s, fingerprint_u32s, fingerprint_u64s,
+                };
                 key(fingerprint_u64s(&[
                     owner_idx as u64, // skinned pos VBOs are per actor
                     mid as u64,
@@ -3527,7 +3531,10 @@ fn build_gpu_shot_setup(
                     fingerprint_f32s(&colors),
                     fingerprint_f32s(&shell_mask),
                     fingerprint_f32s(&rest_pos),
-                    fingerprint(format!("{:?}", (!m.shell_mask.is_empty()).then_some(shell_meta)).as_bytes()),
+                    fingerprint(
+                        format!("{:?}", (!m.shell_mask.is_empty()).then_some(shell_meta))
+                            .as_bytes(),
+                    ),
                 ]))
             };
             built.push(crate::gpu::GpuMeshStatic {
@@ -3560,7 +3567,15 @@ fn build_gpu_shot_setup(
                               hide_mesh: &[bool],
                               filtered_tris: &[Option<Vec<[usize; 3]>>]|
      -> Vec<usize> {
-        let built = build_static_meshes(model, source, paint, false, shell_meta, hide_mesh, filtered_tris);
+        let built = build_static_meshes(
+            model,
+            source,
+            paint,
+            false,
+            shell_meta,
+            hide_mesh,
+            filtered_tris,
+        );
         let mut ids = Vec::with_capacity(built.len());
         for gm in built {
             ids.push(meshes.len());
@@ -3610,7 +3625,8 @@ fn build_gpu_shot_setup(
     let instance_groups: Vec<crate::gpu::GpuInstanceGroupStatic> = instance_groups_built
         .iter()
         .map(|ig| {
-            let proto = build_static_meshes(&ig.model, None, ig.paint.as_ref(), true, None, &[], &[]);
+            let proto =
+                build_static_meshes(&ig.model, None, ig.paint.as_ref(), true, None, &[], &[]);
             let instances = ig
                 .items
                 .iter()
