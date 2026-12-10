@@ -11,7 +11,7 @@ pub fn calibrate(m: &Model, j: &J) -> R<J> {
     let (lo, hi) = bounds(&verts)?;
     let center = (lo + hi) * 0.5;
     let (width, h) = Video::dimensions(Path::new(j["video"].s()?))?;
-    let mut cams = crate::stages::doc(j, "cameras")?;
+    let mut cams = crate::input_doc(j, "cameras")?;
     if cams == J::Null {
         let facing = facing(m, &m.world(&m.rest), j)?;
         let mut panels = vec![];

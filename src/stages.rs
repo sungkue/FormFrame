@@ -6,13 +6,6 @@ use crate::{
     tracks::{self, Tracks, rate},
 };
 use std::{collections::BTreeMap, path::Path};
-pub(crate) fn doc(j: &J, k: &str) -> R<J> {
-    if let Ok(p) = j[k].s() {
-        crate::read_config(Path::new(p))
-    } else {
-        Ok(j[k].clone())
-    }
-}
 pub(crate) fn points(x: &J) -> R<Option<(f64, f64, f64)>> {
     if *x == J::Null {
         return Ok(None);
@@ -28,7 +21,7 @@ pub fn view_sources(j: &J) -> R<J> {
     named_views(j, "views")
 }
 pub(crate) fn named_views(j: &J, key: &str) -> R<J> {
-    let mut rows = doc(j, key)?;
+    let mut rows = crate::input_doc(j, key)?;
     if let Ok(manifest) = j[key].s() {
         let dir = Path::new(manifest)
             .parent()
@@ -310,7 +303,7 @@ pub(crate) fn projection(c: &J, h: f64) -> R<[[f64; 4]; 3]> {
     ])
 }
 pub fn clean(j: &J) -> R<J> {
-    let mut d = doc(j, "tracks")?;
+    let mut d = crate::input_doc(j, "tracks")?;
     let fps = rate(&d["fps"], 30.)?;
     let units = j["meters_per_unit"].opt_f(d["meters_per_unit"].opt_f(1.)?)?;
     if units <= 0. {
@@ -447,7 +440,7 @@ pub fn clean(j: &J) -> R<J> {
     Ok(d)
 }
 pub fn timing(j: &J) -> R<J> {
-    let d = doc(j, "timing")?;
+    let d = crate::input_doc(j, "timing")?;
     let fps = rate(&j["fps"], 30.)?;
     let tell = d["tell_s"].f()?;
     let hit = d["hit_s"].f()?;

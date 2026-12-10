@@ -82,7 +82,7 @@ fn collect_events(
         return Ok(());
     }
     let doc = match source {
-        J::Str(path) => parse(&std::fs::read(path)?)?,
+        J::Str(path) => crate::read_config(Path::new(path))?,
         _ => source.clone(),
     };
     let (events, event_fps) = match &doc {

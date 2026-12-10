@@ -266,7 +266,7 @@ pub fn exposure(j: &J, clip: Image, fps: f64) -> R<(Image, usize)> {
     };
     let mut bounds = None;
     if j["cameras"] != J::Null {
-        let cams = crate::stages::doc(j, "cameras")?;
+        let cams = crate::input_doc(j, "cameras")?;
         let panel = if let Some(name) = j["panel"].s().ok().filter(|s| *s != "full") {
             crate::stages::panel(&cams, name)?
         } else if let [single] = cams["panels"].items()? {

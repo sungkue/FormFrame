@@ -620,8 +620,7 @@ pub fn inherit_job(j: &J) -> R<Option<(J, J)>> {
     let Ok(path) = j["initial_state"].s() else {
         return Ok(None);
     };
-    let state =
-        crate::read_json(Path::new(path)).map_err(|e| format!("initial_state {path}: {e}"))?;
+    let state = crate::read_json(Path::new(path)).map_err(|e| format!("initial_state: {e}"))?;
     if state["formframe_state"] == J::Null {
         return fail("initial_state is not a FormFrame shot state_out file");
     }

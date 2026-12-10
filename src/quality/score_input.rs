@@ -1,4 +1,4 @@
-use super::{Bodies, Capsules, Fidelity, apparel, joints, load_thresholds, marker, params};
+use super::{Bodies, Capsules, Fidelity, apparel, joints, load_thresholds, marker};
 use crate::{R, fail, json::*, math::*, model::*, tracks::rate};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,7 +75,7 @@ impl Setup {
         if cfg == J::Null {
             cfg = obj([])
         }
-        if let J::Obj(overrides) = params(j)? {
+        if let J::Obj(overrides) = crate::input_doc(j, "config")? {
             for (k, v) in overrides {
                 cfg[k.as_str()] = v
             }

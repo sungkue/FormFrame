@@ -297,7 +297,7 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         None
     };
     let meshes = proxies.as_deref().unwrap_or(&m.meshes);
-    let cfg = crate::quality::params(j)?;
+    let cfg = crate::input_doc(j, "config")?;
     let limits = super::stabilize::limits(m, j, &cfg, &c, &chosen, &anatomy, root, &rest, direct)?;
     let hull_hits = std::sync::atomic::AtomicUsize::new(0);
     let use_hull = reference.panels.len() >= 2

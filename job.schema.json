@@ -1324,7 +1324,14 @@
           "type": "string"
         },
         "mapping": {
-          "type": "string"
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/mapping"
+            }
+          ]
         },
         "clip": {
           "type": "string"
