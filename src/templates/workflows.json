@@ -1151,14 +1151,14 @@
       {
         "at": {
           "actor": 1,
-          "t": "toss:contact"
+          "t": "rock:contact"
         },
         "kind": "impact"
       },
       {
         "at": {
           "actor": 1,
-          "t": "toss:contact"
+          "t": "rock:contact"
         },
         "kind": "dust_kick"
       }
@@ -1213,8 +1213,8 @@
             "screen_shaders": [
               {
                 "preset": "fold",
-                "t0": "toss:contact",
-                "t1": "toss:contact+0.8s",
+                "t0": "charm:contact",
+                "t1": "charm:contact+0.8s",
                 "to": [255, 255, 255]
               }
             ],
