@@ -1102,7 +1102,7 @@
           "$ref": "#/$defs/panel_background"
         },
         "fog": {
-          "$ref": "#/$defs/film_fog"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_fog"}], "description": "object, or false to turn a look_preset's fog off"
         },
         "outline": {
           "$ref": "#/$defs/film_outline"
@@ -1240,16 +1240,16 @@
           "$ref": "#/$defs/film_color_balance"
         },
         "vignette": {
-          "$ref": "#/$defs/film_vignette"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_vignette"}], "description": "object, or false to turn a look_preset's vignette off"
         },
         "grain": {
-          "$ref": "#/$defs/film_grain"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_grain"}], "description": "object, or false to turn a look_preset's grain off"
         },
         "lens": {
-          "$ref": "#/$defs/film_lens"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_lens"}], "description": "object, or false to turn a look_preset's lens off"
         },
         "atmosphere": {
-          "$ref": "#/$defs/film_atmosphere"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_atmosphere"}], "description": "object, or false to turn a look_preset's atmosphere off"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -2960,7 +2960,7 @@
           "$ref": "#/$defs/panel_background"
         },
         "fog": {
-          "$ref": "#/$defs/film_fog"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_fog"}], "description": "object, or false to turn a look_preset's fog off"
         },
         "outline": {
           "$ref": "#/$defs/film_outline"
@@ -3327,16 +3327,16 @@
           "$ref": "#/$defs/film_color_balance"
         },
         "vignette": {
-          "$ref": "#/$defs/film_vignette"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_vignette"}], "description": "object, or false to turn a look_preset's vignette off"
         },
         "grain": {
-          "$ref": "#/$defs/film_grain"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_grain"}], "description": "object, or false to turn a look_preset's grain off"
         },
         "lens": {
-          "$ref": "#/$defs/film_lens"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_lens"}], "description": "object, or false to turn a look_preset's lens off"
         },
         "atmosphere": {
-          "$ref": "#/$defs/film_atmosphere"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_atmosphere"}], "description": "object, or false to turn a look_preset's atmosphere off"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -3471,7 +3471,7 @@
           "$ref": "#/$defs/panel_background"
         },
         "fog": {
-          "$ref": "#/$defs/film_fog"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_fog"}], "description": "object, or false to turn a look_preset's fog off"
         },
         "outline": {
           "$ref": "#/$defs/film_outline"
@@ -3622,16 +3622,16 @@
           "$ref": "#/$defs/film_color_balance"
         },
         "vignette": {
-          "$ref": "#/$defs/film_vignette"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_vignette"}], "description": "object, or false to turn a look_preset's vignette off"
         },
         "grain": {
-          "$ref": "#/$defs/film_grain"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_grain"}], "description": "object, or false to turn a look_preset's grain off"
         },
         "lens": {
-          "$ref": "#/$defs/film_lens"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_lens"}], "description": "object, or false to turn a look_preset's lens off"
         },
         "atmosphere": {
-          "$ref": "#/$defs/film_atmosphere"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_atmosphere"}], "description": "object, or false to turn a look_preset's atmosphere off"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -6878,7 +6878,7 @@
           "$ref": "#/$defs/film_background"
         },
         "fog": {
-          "$ref": "#/$defs/film_fog"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_fog"}], "description": "object, or false to turn a look_preset's fog off"
         },
         "outline": {
           "$ref": "#/$defs/film_outline"
@@ -7619,16 +7619,16 @@
           "$ref": "#/$defs/film_color_balance"
         },
         "vignette": {
-          "$ref": "#/$defs/film_vignette"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_vignette"}], "description": "object, or false to turn a look_preset's vignette off"
         },
         "grain": {
-          "$ref": "#/$defs/film_grain"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_grain"}], "description": "object, or false to turn a look_preset's grain off"
         },
         "lens": {
-          "$ref": "#/$defs/film_lens"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_lens"}], "description": "object, or false to turn a look_preset's lens off"
         },
         "atmosphere": {
-          "$ref": "#/$defs/film_atmosphere"
+          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_atmosphere"}], "description": "object, or false to turn a look_preset's atmosphere off"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -8329,6 +8329,10 @@
         },
         "probe": {
           "description": "First-frame probe verdict: \"ok\", or an object mapping each violated code to its score."
+        },
+        "preset_applied": {
+          "type": "string",
+          "description": "The job's look_preset; its fields were merged under the job's own (see formframe tool preset <name>)."
         }
       },
       "required": [
@@ -10116,7 +10120,7 @@
       "type": "object",
       "properties": {
         "motion_blur": {
-          "oneOf": [
+          "oneOf": [{"enum": [false]},
             {
               "type": "number",
               "minimum": 0,
@@ -10226,7 +10230,7 @@
           "minimum": 0,
           "maximum": 24
         },
-        "grade": {
+        "grade": {"oneOf": [{"enum": [false]}, {
           "type": "object",
           "properties": {
             "split_tone": {
@@ -10260,7 +10264,7 @@
             }
           },
           "additionalProperties": false
-        }
+        }]}
       },
       "additionalProperties": false
     },
@@ -10500,10 +10504,12 @@
       "properties": {
         "glsl": {
           "type": "string",
+          "description": "Path to a GLSL fragment file, not inline source (relative to the job file; UTF-8, <= 256 KiB, no #version). custom_shader prelude: the engine appends one line per custom_shader.uniforms key, then your file, then main(). Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage. main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself. Print the full source with formframe tool shader-prelude. Inputs and uniforms: in vec3 v_world_pos: world space position in world units (the units of job positions), interpolated; in vec3 v_world_norm: world space normal, unit per vertex but interpolated: normalize before use; not flipped on back faces (check gl_FrontFacing); in vec3 v_view_norm: the same normal in camera axes (x = u_view_right, y = u_view_up, z = u_view_back, +z faces the camera): normalize before use; in vec2 v_uv0: mesh TEXCOORD_0 as stored, (0,0) if absent, not clamped; u_uv_scale and u_uv_offset are not applied; in vec2 v_uv1: mesh TEXCOORD_1, same rules as v_uv0; in vec4 v_color: vertex COLOR_0 RGBA as stored, (1,1,1,1) if the mesh has none; in float v_cam_z: depth in front of the camera along -u_view_back, world units, minus u_depth_bias_m; in vec4 v_crown_info: always vec4(0) for custom_shader (foliage instancing only); float u_time: seconds: u_frame / fps (output time); with time_scale_keys, the speed-ramped clock that VFX use; hitstops alone do not pause it; int u_frame: absolute output frame number (not reset to 0 at the first rendered frame); vec3 u_view_eye: camera position, world space, world units; vec3 u_view_right: camera x axis, world space, unit length; vec3 u_view_up: camera y axis, world space, unit length; vec3 u_view_back: camera z axis, world space, unit length, pointing toward the camera (view direction = -u_view_back); float u_view_focal: in u_view_size pixels: perspective, pixels per unit of x over depth; ortho, pixels per world unit; vec2 u_view_size: render target size in pixels including supersampling (not the output resolution); gl_FragCoord.xy / u_view_size is 0..1; int u_view_ortho: 1 = orthographic, 0 = perspective; vec2 u_view_range: (near, far) depth span of the shot along the view axis, world units; float u_view_near: near clip distance, world units; float u_depth_bias_m: this material's depth_bias_m, world units, already subtracted from v_cam_z; float u_glint_cap: not set for custom_shader: always 0; float u_mat_opacity: material_keys opacity 0..1 (1 unless keyed); main() multiplies your alpha by it; vec2 u_uv_offset: material_keys UV offset, default (0,0); built-in materials sample at uv * u_uv_scale + u_uv_offset; vec2 u_uv_scale: material_keys UV scale, default (1,1); vec4 u_mat_color: rgb = material_keys colour override (linear), w = 1 while an override is active, else all 0; vec4 u_mat_emit: rgb = material_keys emissive override (linear), w = 1 while an override is active, else all 0; sampler2D u_base_tex: glTF baseColorTexture, RGBA8 as stored: sRGB-encoded, not decoded (decode colour yourself); REPEAT wrap; int u_has_base_tex: 1 when u_base_tex is bound; sampler2D u_tex0: custom_shader.textures slot 0, RGBA8 as stored (no sRGB decode), REPEAT wrap; sampler2D u_tex1: textures slot 1, same rules as u_tex0; sampler2D u_tex2: textures slot 2, same rules as u_tex0; sampler2D u_tex3: textures slot 3, same rules as u_tex0; int u_has_custom_tex[4]: 1 for each bound u_texN slot; sampler2D u_scene_rt1: valid only when u_is_blend == 1 (another texture is bound in the opaque pass): opaque scene, xyz = view-space normal, w = 1/depth in world units (negative for emitters); read texelFetch(u_scene_rt1, ivec2(gl_FragCoord.xy), 0); int u_pbr: 1 when film pbr is on; int u_is_blend: 1 in the blend pass, 0 in the opaque pass (pass rules above); vec3 u_mask_rgb: engine-owned: node id colour that main() writes to the mask target; float u_mask_id: engine-owned: node id 1..65534; float u_hero_mask: 1 for the hero actor's meshes, else 0; int u_is_emitter: 1 when ao or contact shadows are on and the material emits; main() then writes your rgb as emission. Compile errors name lines of this file. GPU renderer only.",
           "minLength": 1
         },
         "blend": {
           "type": "string",
+          "description": "alpha (default), opaque or add. Pass choice is per mesh: the blend pass if blend is alpha or add, the glTF alphaMode is BLEND, an erosion map is set, or material_keys opacity is below 1; otherwise the opaque pass. Opaque pass: depth test LESS, depth write = depth_write (default true for opaque); all six targets are written with alpha 1 and a is ignored, so call discard yourself for cutouts. Blend pass: drawn after all opaque geometry, meshes sorted far to near (per mesh, not per triangle); depth test LEQUAL against the opaque depth; depth write = depth_write (default false for alpha and add). The blend pass writes out_rt0 only (no normal, mask, outline or emitter data) and discards fragments with a <= 1e-4. Alpha is straight, not premultiplied: return unpremultiplied rgb. alpha: dst.rgb = rgb*a + dst.rgb*(1-a), dst.a = a + dst.a*(1-a). add: dst.rgb += rgb*a, dst.a unchanged. A blend opaque mesh that lands in the blend pass uses the alpha equation. Back faces are culled unless the glTF material is doubleSided.",
           "enum": [
             "opaque",
             "alpha",
@@ -10511,10 +10517,12 @@
           ]
         },
         "depth_write": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Default true for blend opaque, false for alpha and add; applies in whichever pass draws the mesh (see blend)."
         },
         "uniforms": {
           "type": "object",
+          "description": "Each key is declared for you before the file as uniform float (number) or vec2/vec3/vec4 (2-4 numbers); do not redeclare it. Keys must be GLSL identifiers and must not reuse prelude names.",
           "additionalProperties": {
             "oneOf": [
               {
@@ -10532,6 +10540,7 @@
           }
         },
         "textures": {
+          "description": "Up to 4 image paths bound to u_tex0..u_tex3 in order; object keys 0-3 or u_tex0-u_tex3 pick the slot. u_has_custom_tex[i] is 1 for a bound slot.",
           "oneOf": [
             {
               "type": "array",

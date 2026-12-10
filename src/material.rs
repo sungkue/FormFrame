@@ -2,7 +2,7 @@ use crate::render_types::{Environment, Lights, LocalLight, Style};
 use crate::{R, fail, json::*, math::V, model::Model};
 mod procedural;
 pub(crate) use procedural::{
-    CustomBlend, CustomShaderSpec, CustomUniformVal, GpuFinishDesc, fbm,
+    CustomBlend, CustomShaderSpec, CustomUniformVal, GpuFinishDesc, fbm, material_presets,
     validate_custom_uniform_name,
 };
 use procedural::{Finish, Rule};
