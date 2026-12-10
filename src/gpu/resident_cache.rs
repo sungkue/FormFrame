@@ -228,11 +228,12 @@ pub fn pick_cpu_h264_encoder(encoders_listing: &str) -> &'static [&'static str] 
     &["mpeg4", "-q:v", "3"]
 }
 
-/// Real tiny encode; true when ffmpeg exits successfully within ~10 s.
+/// Real tiny encode; true when ffmpeg exits successfully within ~25 s.
 /// Frames come raw on stdin because minimal ffmpeg builds lack the lavfi input.
-fn probe_encoder(args: &[&str]) -> bool {
+fn probe_encoder(args: &[&str], any_timed_out: &mut bool) -> bool {
     let child = Command::new(crate::render_types::ffmpeg())
         .args([
+            "-nostdin",
             "-hide_banner",
             "-v",
             "error",
@@ -241,7 +242,7 @@ fn probe_encoder(args: &[&str]) -> bool {
             "-pix_fmt",
             "yuv420p",
         ])
-        .args(["-s", "256x256", "-r", "30", "-i", "-"])
+        .args(["-s", "256x256", "-r", "30", "-i", "pipe:0"])
         .args(["-frames:v", "2", "-c:v"])
         .args(args)
         .args(["-f", "null", "-"])
@@ -259,10 +260,11 @@ fn probe_encoder(args: &[&str]) -> bool {
     loop {
         match child.try_wait() {
             Ok(Some(st)) => return st.success(),
-            Ok(None) if start.elapsed() < Duration::from_secs(10) => {
+            Ok(None) if start.elapsed() < Duration::from_secs(25) => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
+                *any_timed_out = true;
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;
@@ -288,9 +290,14 @@ pub fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
             .output();
         match out {
             Ok(o) if o.status.success() => {
-                let args =
-                    pick_h264_encoder(&String::from_utf8_lossy(&o.stdout), &mut probe_encoder);
-                crate::render_types::ff_remember("h264", args[0]);
+                let mut timed_out = false;
+                let args = pick_h264_encoder(&String::from_utf8_lossy(&o.stdout), &mut |a| {
+                    probe_encoder(a, &mut timed_out)
+                });
+                let is_hw = CHAIN.iter().any(|&(a, hw)| hw && a[0] == args[0]);
+                if is_hw || !timed_out {
+                    crate::render_types::ff_remember("h264", args[0]);
+                }
                 args
             }
             // ffmpeg problems surface later, at encode time.

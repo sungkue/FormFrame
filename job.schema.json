@@ -6845,6 +6845,9 @@
                 "minItems": 3,
                 "maxItems": 3
               },
+              "bounds_clamp": {
+                "$ref": "#/$defs/bounds_clamp"
+              },
               "beats": {
                 "type": "array",
                 "items": {
@@ -6859,6 +6862,17 @@
                     "chain_root": {
                       "type": "boolean",
                       "description": "Continue from the previous beat's final root position and yaw; from/to become relative to that origin."
+                    },
+                    "clip_t0": {
+                      "type": "number",
+                      "minimum": 0,
+                      "default": 0,
+                      "description": "Optional clip playback start offset in seconds."
+                    },
+                    "clip_t1": {
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "Optional clip playback end clamp in seconds."
                     },
                     "t0": {
                       "type": "number",
@@ -7482,6 +7496,11 @@
             "toon"
           ]
         },
+        "default_lights": {
+          "type": "boolean",
+          "default": true,
+          "description": "When false, disables implicit default key/fill/rim lights and default ambient fill in both CPU and GPU paths."
+        },
         "shading": {
           "enum": [
             "flat",
@@ -7667,6 +7686,9 @@
         "mesh_sequence": {
           "$ref": "#/$defs/mesh_sequence"
         },
+        "bounds_clamp": {
+          "$ref": "#/$defs/bounds_clamp"
+        },
         "beats": {
           "type": "array",
           "items": {
@@ -7681,6 +7703,17 @@
               "chain_root": {
                 "type": "boolean",
                 "description": "Continue from the previous beat's final root position and yaw; from/to become relative to that origin."
+              },
+              "clip_t0": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Optional clip playback start offset in seconds."
+              },
+              "clip_t1": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Optional clip playback end clamp in seconds."
               },
               "t0": {
                 "type": "number",
@@ -10272,6 +10305,33 @@
       "required": [],
       "additionalProperties": false
     },
+    "bounds_clamp": {
+      "type": "object",
+      "description": "Root XZ bounds clamp and soft wall collision guard applied before IK and look-at solving.",
+      "properties": {
+        "min_x": { "type": "number" },
+        "max_x": { "type": "number" },
+        "min_z": { "type": "number" },
+        "max_z": { "type": "number" },
+        "margin": { "type": "number", "minimum": 0, "default": 0 },
+        "soft_zone": { "type": "number", "minimum": 0, "default": 0 },
+        "walls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "point": { "$ref": "#/$defs/shot_vector" },
+              "normal": { "$ref": "#/$defs/shot_vector" },
+              "margin": { "type": "number", "minimum": 0 },
+              "soft_zone": { "type": "number", "minimum": 0 }
+            },
+            "required": ["point", "normal"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "film_lens": {
       "type": "object",
       "properties": {
@@ -10299,6 +10359,57 @@
                   "type": "number",
                   "minimum": 1,
                   "maximum": 128
+                },
+                "actor_scale": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 4,
+                  "default": 0,
+                  "description": "Optional per-actor velocity motion blur scale (0 = camera-only default, 1 = full actor motion blur)."
+                },
+                "actor_velocity": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Enable per-actor screen-space velocity motion blur (shorthand for actor_scale = 1.0)."
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "radial_blur": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "object",
+              "properties": {
+                "strength": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "center": {
+                  "type": "array",
+                  "items": { "type": "number" },
+                  "minItems": 2,
+                  "maxItems": 2
+                },
+                "inner_radius": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1.5
+                },
+                "samples": {
+                  "type": "integer",
+                  "minimum": 4,
+                  "maximum": 32
                 }
               },
               "additionalProperties": false
@@ -10936,6 +11047,9 @@
                 "type": "number",
                 "minimum": 0
               },
+              "events": {
+                "$ref": "#/$defs/edit_events_source"
+              },
               "transition": {
                 "type": "object",
                 "properties": {
@@ -11052,6 +11166,9 @@
         },
         "async": {
           "type": "boolean"
+        },
+        "event_audio": {
+          "$ref": "#/$defs/edit_event_audio"
         }
       },
       "additionalProperties": false,
@@ -11060,6 +11177,71 @@
         "clips",
         "output"
       ]
+    },
+    "edit_events_source": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "trigger_id": { "type": "string", "minLength": 1 },
+              "event": { "type": "string", "minLength": 1 },
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "time_s": { "type": "number", "minimum": 0 },
+              "frame": { "type": "integer", "minimum": 0 },
+              "kind": { "type": "string", "enum": ["enter", "exit"] },
+              "actor": { "type": "string" },
+              "pos": { "$ref": "#/$defs/shot_vector" },
+              "trigger_pos": { "$ref": "#/$defs/shot_vector" },
+              "distance": { "type": "number" }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    "edit_event_sound": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "properties": {
+            "audio": { "type": "string", "minLength": 1 },
+            "volume": { "type": "number", "minimum": 0, "default": 1.0 },
+            "delay_s": { "type": "number", "default": 0.0 },
+            "trim": {
+              "type": "array",
+              "items": { "type": "number", "minimum": 0 },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "required": ["audio"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "edit_event_audio": {
+      "type": "object",
+      "description": "Trigger-bound SFX mixer mapping shot events_out / inline events to delayed audio samples.",
+      "properties": {
+        "events": { "$ref": "#/$defs/edit_events_source" },
+        "only_kind": { "type": "string", "enum": ["enter", "exit", "all"], "default": "enter" },
+        "sounds": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/edit_event_sound" }
+        }
+      },
+      "additionalProperties": { "$ref": "#/$defs/edit_event_sound" }
     },
     "result_edit": {
       "type": "object",
@@ -11092,6 +11274,10 @@
           "minimum": 0
         },
         "audio_tracks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "event_sfx": {
           "type": "integer",
           "minimum": 0
         }
@@ -12303,6 +12489,12 @@
           "items": {
             "type": "object"
           }
+        },
+        "bounds_clamp": {
+          "$ref": "#/$defs/bounds_clamp"
+        },
+        "default_lights": {
+          "type": "boolean"
         },
         "offset": {
           "$ref": "#/$defs/shot_vector"

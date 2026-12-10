@@ -272,6 +272,7 @@ pub(crate) struct GpuFrameInput {
     pub time: f32,
     pub view: crate::render_types::View,
     pub prev_view: Option<crate::render_types::View>,
+    pub actor_motions: Vec<crate::film::ActorMotionSpan>,
     pub lights: GpuLightsConfig,
     pub env_levels: Option<EnvLevels>,
     pub local_lights: Vec<GpuLocalLightConfig>,
@@ -354,6 +355,7 @@ struct Programs {
     dof: Option<GLuint>,
     dof_anamorphic: Option<GLuint>,
     motion_blur: Option<GLuint>,
+    radial_blur: Option<GLuint>,
     streaks: Option<GLuint>,
     vol_sky_bake: Option<GLuint>,
     atmosphere: Option<GLuint>,
@@ -407,6 +409,7 @@ impl Programs {
             dof: None,
             dof_anamorphic: None,
             motion_blur: None,
+            radial_blur: None,
             streaks: None,
             vol_sky_bake: None,
             atmosphere: None,
@@ -500,6 +503,14 @@ impl Programs {
             shaders::MOTION_BLUR_FS,
         )
     }
+    fn radial_blur(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        lazy_prog(
+            &mut self.radial_blur,
+            gl,
+            shaders::FULLSCREEN_VS,
+            shaders::RADIAL_BLUR_FS,
+        )
+    }
     fn streaks(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(
             &mut self.streaks,
@@ -569,6 +580,7 @@ impl Programs {
             &mut self.dof,
             &mut self.dof_anamorphic,
             &mut self.motion_blur,
+            &mut self.radial_blur,
             &mut self.streaks,
             &mut self.vol_sky_bake,
             &mut self.atmosphere,

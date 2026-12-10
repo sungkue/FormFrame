@@ -163,6 +163,7 @@ struct Frame {
     pub(super) vfx_cover: Vec<u8>,
     pub(super) diag_n: Vec<[f32; 3]>,
     pub(super) diag_curv: Vec<f32>,
+    pub(super) actor_motions: Vec<crate::film::ActorMotionSpan>,
     readability: Option<crate::readability::FrameReadability>,
 }
 impl Frame {
@@ -188,7 +189,8 @@ impl Frame {
         } else {
             Vec::new()
         };
-        let mask_id = if film.outline.is_some() && !hdr.is_empty() {
+        let mask_id = if (film.outline.is_some() || film.has_actor_motion_blur()) && !hdr.is_empty()
+        {
             vec![0; w * h]
         } else {
             Vec::new()
@@ -232,6 +234,7 @@ impl Frame {
             vfx_cover,
             diag_n,
             diag_curv,
+            actor_motions: Vec::new(),
             readability: None,
             hdr,
             has_emitter: false,
@@ -2021,6 +2024,7 @@ impl Frame {
                     time,
                     cur_cam: Some(camera_basis(&view, ss)),
                     prev_cam: prev_view.map(|pv| camera_basis(&pv, ss)),
+                    actor_motions: std::mem::take(&mut self.actor_motions),
                 },
             );
             let is_impact_flash =
@@ -3790,6 +3794,93 @@ fn is_camera_cut(prev: &View, cur: &View, scene_radius: f64) -> bool {
     (cur.eye - prev.eye).len() > (scene_radius * 2.5).max(8.0)
 }
 
+fn actor_center_at(
+    a: &Actor,
+    frame_idx: usize,
+    start: usize,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+) -> V {
+    let t = clock.at(frame_idx as f64 / fps);
+    let (mut world, place) = a.timeline.at(&a.model, t);
+    if frame_idx >= start
+        && let Some(state) = a.snapshots.get(frame_idx - start)
+    {
+        a.physics.pose(state, &mut world, place);
+    }
+    let eval_f = if clock.has_speed_ramp() {
+        t * fps
+    } else {
+        frame_idx as f64
+    };
+    let mut sum = V::default();
+    let mut count = 0usize;
+    if let Some(ref seq) = a.sequence {
+        if let Some(sf) = seq.resolve_index(eval_f, fps) {
+            let (ref sm, _) = seq.frames[sf];
+            let sworld = sm.world(&sm.rest);
+            for mesh in &sm.meshes {
+                if mesh.verts.is_empty() {
+                    continue;
+                }
+                let stride = (mesh.verts.len() / 16).max(1);
+                for p in mesh.skin_samples(&sworld, stride) {
+                    sum = sum + place.pt(p);
+                    count += 1;
+                }
+            }
+        }
+    } else {
+        for (mid, mesh) in a.model.meshes.iter().enumerate() {
+            if mesh.verts.is_empty() || a.fp_hide_mesh.get(mid).copied() == Some(true) {
+                continue;
+            }
+            let stride = (mesh.verts.len() / 16).max(1);
+            for p in mesh.skin_samples(&world, stride) {
+                sum = sum + place.pt(p);
+                count += 1;
+            }
+        }
+    }
+    if count > 0 {
+        sum * (1.0 / count as f64)
+    } else {
+        place.1
+    }
+}
+
+fn compute_actor_motion_spans(
+    actors: &[Actor],
+    f: usize,
+    start: usize,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+    cut: bool,
+) -> Vec<crate::film::ActorMotionSpan> {
+    if f == 0 || cut || fps <= 0.0 {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut node_offset = 0usize;
+    for a in actors {
+        let n_nodes = a.model.names.len();
+        if n_nodes > 0 && node_offset + n_nodes <= 65534 {
+            let cur = actor_center_at(a, f, start, fps, clock);
+            let prev = actor_center_at(a, f - 1, start, fps, clock);
+            let delta = cur - prev;
+            if delta.len() > 1e-6 {
+                spans.push(crate::film::ActorMotionSpan {
+                    id_lo: (node_offset + 1) as u16,
+                    id_hi: (node_offset + n_nodes) as u16,
+                    world_delta: [delta.0 as f32, delta.1 as f32, delta.2 as f32],
+                });
+            }
+        }
+        node_offset += n_nodes;
+    }
+    spans
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_gpu_frame(
     f: usize,
@@ -3802,6 +3893,7 @@ fn prepare_gpu_frame(
     style: Style,
     view: View,
     prev_view: Option<View>,
+    actor_motions: Vec<crate::film::ActorMotionSpan>,
     local: Vec<crate::render_types::LocalLight>,
     actors: &[Actor],
     effects: &crate::vfx::Effects,
@@ -4321,6 +4413,7 @@ fn prepare_gpu_frame(
             time: vfx_t as f32,
             view,
             prev_view,
+            actor_motions,
             lights,
             env_levels,
             local_lights,

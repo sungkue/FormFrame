@@ -157,6 +157,20 @@ impl Lights {
             0.33
         }
     }
+    pub fn zero(exposure: f64, basis: M) -> Self {
+        Self {
+            dir: [
+                V(-0.5, 0.75, 0.45),
+                V(0.85, 0.25, 0.45),
+                V(0.35, 0.75, -0.55),
+            ]
+            .map(|d| basis.dir(d).unit()),
+            color: [V(1., 1., 1.); 3],
+            intensity: [0., 0., 0.],
+            ambient: V::default(),
+            exposure,
+        }
+    }
     pub fn preset(style: Style, exposure: f64, basis: M, pbr: bool) -> Self {
         let (ambient, intensity) = if pbr {
             (Self::pbr_ambient(style), [1.6, 0., 0.])

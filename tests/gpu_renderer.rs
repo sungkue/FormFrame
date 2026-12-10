@@ -54,6 +54,7 @@ fn extract_num(json: &str, key: &str) -> Option<f64> {
 
 #[test]
 fn explicit_cpu_and_auto_default_renderer_modes() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gpu_modes");
     let model = build_test_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
@@ -130,6 +131,7 @@ fn explicit_cpu_and_auto_default_renderer_modes() {
 
 #[test]
 fn concurrent_default_renderer_sequences_wait_for_the_gpu() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     // Parallel shots share one GL worker; an auto sequence waits its turn, it neither errors nor
     // drops to the far slower CPU path because another shot holds the GPU.
     let tmp = TempDir::new("gpu_concurrent");
@@ -183,6 +185,7 @@ fn concurrent_default_renderer_sequences_wait_for_the_gpu() {
 
 #[test]
 fn gpu_matches_cpu_visual_parity() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gpu_parity");
     let model = build_test_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
@@ -273,8 +276,11 @@ fn gpu_matches_cpu_visual_parity() {
     );
 }
 
+static GPU_BENCH_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn gpu_540x960_video_benchmark() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gpu_bench");
     let model = build_test_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
@@ -355,6 +361,7 @@ fn gpu_540x960_video_benchmark() {
 
 #[test]
 fn gpu_near_plane_spanning_corridor_not_clipped() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gpu_near_clip");
     let glb = tmp.path().join("corridor.glb");
     let mut b = SceneGlbBuilder::new();
@@ -543,6 +550,7 @@ fn build_normal_mapped_panel_glb(dir: &Path) -> PathBuf {
 
 #[test]
 fn gpu_issue_15_exposure_normal_shadow_and_ortho_ghost_parity() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gpu_issue_15");
     let model = build_test_scene(tmp.path());
     let model_s = esc_path(&model);
