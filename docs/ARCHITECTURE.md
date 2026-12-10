@@ -59,8 +59,9 @@
 - `src/rig.rs`, `src/autorig/*` — Humanoid rig-map inference (Mixamo/Unity/Unreal bone names) and auto-rigging: skeleton generation, voxel-geodesic skin binding, weight edits, rig QA.
 
 ### C. Rendering, Lighting, Materials, VFX & Post-Processing
-- `src/shot.rs` — Multi-actor animation evaluation, 16-row horizontal strip Visibility-Buffer opaque rasterizer, transparent back-to-front blending, range-culled parallel shadow maps, `png_seq` / H.264 MP4 output:
-  - `src/shot/camera.rs` — `View` projection (`perspective` / `ortho`), `camera` / `camera_keys` / `shake` / `follow_actor`, `tracks_only`, and glTF/Unity camera + light track export.
+- `src/shot.rs` — Multi-actor animation evaluation, 16-row horizontal strip Visibility-Buffer opaque rasterizer, transparent back-to-front blending, range-culled parallel shadow maps, `png_seq` / H.264 MP4 output. `shot::execute` is a 51-line sequence of stages:
+  - `src/shot/{scene,world,output_plan,renderer,simulate,views,frames,report}.rs` — The stages in call order: `Scene::load` (passes, film, actors, terrain, memory budget), `World::animate` (clock, frame range, IK, triggers), `OutputPlan::check` (paths and limits; `Frames::{Stills, Sequence, Video}`), `Renderer::select` (`Renderer::{Cpu { fallback }, Gpu { caps, lease }}`, the only place the renderer is chosen), `Vfx::simulate`, `CameraRig` / `Tracks` / `Subject` / `Lighting` / `Views::shoot` (per-frame cameras), `frames::render` (GPU and CPU frame loops, encode, publish, cleanup) and `report::report` (result JSON).
+  - `src/shot/camera.rs` — Camera evaluation (`perspective` / `ortho`), `camera` / `camera_keys` / `shake` / `follow_actor`, `tracks_only`, and glTF/Unity camera + light track export.
   - `src/shot/screen_fx.rs` — HDR mip chain, screen-space GI (`ssgi`), screen-space reflections (`ssr`), and volumetric local light scattering (`add_volumetric_scatter`).
 - `src/film.rs` — Post-processing & grading (`ssaa`, SSAO, contact shadows, AgX/ACES/Hable tonemapping, `lens` anamorphic chain & depth-aware `motion_blur`, bloom, DoF, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, exponential `fog`):
   - `src/film/presets.rs` + `src/film/look_presets.json` — `apply_look_preset` fills the fields a job leaves unset from one of the 14 embedded presets (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`, `modeling_catchlight`, `cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`, `ink_wash_drama`, `stylized_cel`, `dark_fantasy_rim`); `shot_defaults` apply to `shot` only.
@@ -77,7 +78,7 @@
 - `src/gpu/gl.rs` — OpenGL types, constants and dynamically loaded functions.
 - `src/gpu/shell.rs` — GPU shell rendering.
 - `src/gpu/resident_cache.rs`, `src/gpu/shader_cache.rs`, `src/gpu/volumetric_upscale.rs` — `serve`-resident GPU asset store and H.264 encoder chooser, two-tier GLSL program cache, reduced-resolution volumetrics with depth-aware bilateral upsample.
-- `src/shot_beats.rs`, `src/shot_world.rs`, `src/shot/frame_probe.rs` — Actor beat timelines (IK and look goals), world continuity (material keys, proximity triggers, state in/out), `probe_json` per-frame JSONL diagnostics.
+- `src/shot_beats.rs`, `src/shot_world.rs`, `src/shot/frame_probe.rs` — Actor beat timelines (IK and look goals), world continuity (material keys, proximity triggers, state in/out), `probe_json` per-frame JSONL diagnostics and the first-frame `result.probe` verdict (`intent_allow` exempts codes).
 - `src/framing.rs`, `src/readability.rs`, `src/motion_sheet.rs` — Render-free framing QA, per-frame VFX readability, motion contact sheets.
 - `src/fluid2d.rs`, `src/video.rs` — 2D fluid sheet simulation for VFX; FFmpeg video decode for references and silhouette masks.
 - `src/noise/mod.rs` — Composable deterministic noise API and GLSL export.
@@ -85,7 +86,7 @@
 - `src/noise/noise.glsl` — GLSL noise functions matching CPU hashing.
 - `src/noise/tests.rs` — Noise property checks.
 - `src/material.rs` + `src/material/procedural.rs` — glTF PBR texture sampling + 14 UV-free world-space procedural shaders (`weathered_metal`, `terrain`, `foliage`, etc.) and 14 `material_overrides[].preset` shorthands.
-- `src/render_types.rs` + `src/render_types/lighting.rs` — Orthographic calibration, `Style`, `Environment`, directional `Lights`, `LocalLight` / `LocalLights` (spot/point shadows, scatter, tube lights), and cross-platform H.264 encoder priority (`libx264` > `h264_mf` > `h264_videotoolbox` > `mpeg4`).
+- `src/render_types.rs` + `src/render_types/{lighting,view}.rs` — Camera `View` and the `NEAR` plane (shared by `shot`, `framing` and `gpu`), orthographic calibration, `Style`, `Environment`, directional `Lights`, `LocalLight` / `LocalLights` (spot/point shadows, scatter, tube lights), and cross-platform H.264 encoder priority (`libx264` > `h264_mf` > `h264_videotoolbox` > `mpeg4`).
 - `src/shadow.rs`, `src/render.rs`, `src/edit.rs`, `src/vfx.rs`, `src/text.rs`, `src/audio.rs` — Perspective & cubemap shadow maps, review sheets (`start`/`compare`/`sheet`), `xfade` cutscene `edit`, ribbon trails/particles/hitstops, OS glyph rasterizer, WAV/BGM beat detector.
 
 ### D. Motion Capture, Calibration & Quantitative QA
@@ -103,7 +104,7 @@
 
 A separate binary depends on the public `formframe` library, fills `ExtensionRegistry`, and calls `run_cli_with_extensions(Some(registry))`. Hooks participate in the same CLI and pipe protocol; an empty registry behaves like the public `None` entrypoint. `run_cli_with_registry` is a compatibility alias.
 
-The default `auto` probes OpenGL 3.3+ and routes unavailable or unsupported GPU paths to CPU. A process-wide GPU lease (`src/gpu/mod.rs`) keeps one `shot` on the single GL worker at a time: concurrent `auto` shots fall back to CPU ("GPU busy with another shot") unless they need GPU-only features, and explicit `gpu` waits; `shot` records the reason in `renderer_fallback`. Explicit `gpu` fails when unavailable, and `custom_shader` requires GPU even under `auto`. Explicit `cpu` selects the bit-deterministic CPU path. `shell` reports the selected renderer without a fallback reason. See the [GPU guide](ai/gpu.md).
+The default `auto` probes OpenGL 3.3+ and routes unavailable or unsupported GPU paths to CPU. A process-wide GPU lease (`src/gpu/mod.rs`) keeps one `shot` on the single GL worker at a time: a concurrent `auto` still falls back to CPU ("GPU busy with another shot"), while sequences, videos, shots that need GPU-only features and explicit `gpu` wait for it (`shot/renderer.rs`); `shot` records the reason in `renderer_fallback`. Explicit `gpu` fails when unavailable, and `custom_shader` requires GPU even under `auto`. Explicit `cpu` selects the bit-deterministic CPU path. `shell` reports the selected renderer without a fallback reason. See the [GPU guide](ai/gpu.md).
 
 ### E. System & Scheduling Layer
 - `src/parallel.rs` — Elastic work-stealing pool (`enter_job`, fair-share permits, mid-pass `should_yield_worker`) + ordered parallel map.
@@ -138,7 +139,7 @@ The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the
 
 | Finding | Evidence |
 |---|---|
-| Three functions each hold parsing, evaluation and output for a whole subsystem | `gpu::pipeline::render_frame_inner` 2,441 lines (`src/gpu/pipeline.rs:1494`), `shot::execute` 1,977 lines (`src/shot.rs:3314`), `quality::score_with_loader` 1,548 lines (`src/quality.rs:595`). **Now:** `render_frame_inner` is 53 lines over one function per pass (`src/gpu/pipeline/*.rs`) and `score_with_loader` is 172 lines over three stage files (`src/quality/score_*.rs`); `shot::execute` is unchanged |
+| Three functions each hold parsing, evaluation and output for a whole subsystem | `gpu::pipeline::render_frame_inner` 2,441 lines (`src/gpu/pipeline.rs:1494`), `shot::execute` 1,977 lines (`src/shot.rs:3314`), `quality::score_with_loader` 1,548 lines (`src/quality.rs:595`). **Now:** `render_frame_inner` is 53 lines over one function per pass (`src/gpu/pipeline/*.rs`) and `score_with_loader` is 172 lines over three stage files (`src/quality/score_*.rs`); `shot::execute` is 51 lines over eight stage files (`src/shot/*.rs`), with `Scene::load`, `Views::shoot` and `frames::cpu_frame` still over 300 lines each |
 | Adding one op meant editing string matches in seven source files plus the schema | The first half of Stage 2 put one row per op in `ops::OPS` (`src/ops.rs:138`), which replaced `lib::run`, the matches in `server::Runtime::evaluate`, `ops::meta`, the op lists in `discovery::DOMAINS` and two `--compact` lists. Still compared by name after that half: about 24 places in `src/batch.rs` (two op lists at `:647` and `:657`), 15 in `src/validate.rs`, 4 in `src/jobs.rs`, and the runtime-owned ops (`inspect`, `score`, `undo`, `forma`) in `src/server.rs`. Extension ops register through their own descriptor (`ext::CustomOpHandler`) and are looked up separately. **Now:** `ops::lookup` returns either kind and every consumer uses it; rules shared by several ops are fields of the row. About 35 name compares remain in `batch.rs`, `server.rs` and `jobs.rs` (one in `validate.rs`), each a single op's own behaviour in one place (§5 Stage 2) |
 | Requests stay untyped after validation; modules index the raw `J` by string | `j["…"]` reads: 62 in `dynamics/solver6dof.rs`, 56 in `quality.rs`, 54 in `shot.rs`, 52 in `film.rs`, 51 in `clip_edit.rs`. `shot::tracks_only(j)` is recomputed from the raw job in `validate.rs:150`, `jobs.rs:31`, `film.rs:215` and `server.rs` |
 | 19 module pairs import each other | Data type calls up into features: `src/model.rs:413` → `rig`, `:427` → `mesh_health`, plus `tx`. Backend imports the orchestrator: `src/gpu/pipeline.rs:273` uses `shot::View`. The request validator imports the op it validates: `src/validate.rs:260`, `:289`. **Now:** `model.rs` imports none of `rig`, `mesh_health`, `tx` (reporting moved to `src/inspect.rs`, pose and hierarchy checks moved down from `tx`). The other pairs remain, and the op table added `ops` ↔ `validate` and `ops` ↔ `server` (table rows point at the functions that implement them) |
@@ -268,12 +269,14 @@ impl ShotRequest {
 ```
 
 - `validate`, `jobs`, `film` and `server` take `&ShotRequest` instead of calling back into `shot`.
-- `View` and `NEAR` move from `shot.rs` to `render_types`, so `gpu::pipeline` no longer imports `shot`.
+- Done: `View` and `NEAR` moved from `shot.rs` to `src/render_types/view.rs`; `gpu` no longer imports `shot`. `framing.rs` still imports the camera evaluation (`shot::{SubjectFrame, evaluate_camera, track_vec, dimensions}`).
 - Done: inspect reporting (rig map, mesh health) moved to `src/inspect.rs` and the pose / hierarchy integrity checks moved from `tx` down to `model.rs`, so the data type no longer imports `rig`, `mesh_health` or `tx`.
 - `SceneSynthesisHook` keeps rewriting raw JSON before the parse; no extension change.
 - The same pattern is then applied to `score`, `clip-edit` and `silhouette-fit`, in that order of field count. `score` has a starting point: `quality::score_input::Setup::read` holds most of its request reads, and the `j["…"]` reads left in `quality.rs` move there first.
 
-Everything in this stage except the inspect move edits `src/shot.rs`. It was not started on `refactor/audit-2026-12` because `main` carried uncommitted work in `shot.rs`, `shot/frame_probe.rs`, `shot_beats.rs` and `anim_layers.rs` at the time; start it from a tree where that work is committed.
+Done ahead of the typed request: `shot::execute` is split into stages (`src/shot/{scene,world,output_plan,renderer,simulate,views,frames,report}.rs`), each a contiguous span of the old function in the old order; 114 shot jobs give the same exit codes, result JSON and output bytes as before the split. The stages still read the raw `J` (21 reads in `shot/scene.rs`, 12 in `shot/views.rs`); `ShotRequest::parse` gathers those.
+
+Left from the split's review, all for the typed request to remove: `scene.names.is_empty()` is derived again in four stages although `plan.frames.is_none()` states the same fact; `build_gpu_shot_setup` takes `video` and `seq` as two bools; `Views::shoot` reads `follow_actor` again after `CameraRig::parse`; `Tracks` carries `light_keys` for `Views` so the error order stays; the CPU `png_seq` write timer in `metrics` now starts after the probe row is written.
 
 ### Stage 4 — Scene IR and render backends
 
@@ -292,7 +295,7 @@ pub trait RenderBackend {
 ```
 
 - `shot::execute` becomes the loop that wires these. `impl Frame` becomes `CpuBackend`; `build_gpu_shot_setup` and `prepare_gpu_frame` (about 900 lines of `shot.rs`) move behind `GlBackend`. Done ahead of the rest: `render_frame_inner` is split by pass (`src/gpu/pipeline/{lighting,geometry,overlay,post,readback}.rs`), each pass reading the frame through one `FrameCtx`.
-- The CPU/GPU fallback decision, now inside `execute`, becomes `supports()` and still reports `renderer_fallback`.
+- The CPU/GPU fallback decision, now `shot::renderer::Renderer::select`, becomes `supports()` and still reports `renderer_fallback`.
 - `render.rs` (`start`, `sheet`, `compare`, `trails`), `shell.rs`, `motion_sheet.rs` and `framing.rs` can build a `SceneFrame` instead of owning camera and raster setup.
 - Extension API v2, the one deliberate public change: `RenderPassHook` describes a pass (shader source, uniforms, stage) without touching `Gl`; the raw-`Gl` trait stays for one release. This is what allows a Metal backend on macOS or a path-traced CPU backend.
 - Carried over from the earlier list: a static-scene geometry and shadow cache in the daemon, keyed on the `ShotPlan` hash.
