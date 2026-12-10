@@ -548,7 +548,8 @@ pub(crate) fn merge_hook_costs(job: &J, plan: &mut J) -> R<()> {
         if job[h.shot_field()] != J::Null
             && let Some(c) = h.cost(job)?
         {
-            merge_fragment(plan, h.name(), obj([("cost", obj([(h.name(), c)]))]))?;
+            // the core cost format and warning rule apply to extension entries too
+            crate::cost::attach(plan, vec![(h.name(), c)]);
         }
     }
     Ok(())

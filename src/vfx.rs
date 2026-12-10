@@ -633,6 +633,9 @@ pub struct Effects {
     births: Vec<Birth>,
     frames: Vec<Vec<Particle>>,
     trigger_records: Vec<TriggerRecord>,
+    // particles born (sub-emitter children included) and seconds spent in `simulate`
+    born: usize,
+    sim_s: f64,
 }
 pub(crate) struct MeshParticleInstance {
     pub model_idx: usize,
@@ -1006,6 +1009,8 @@ impl Effects {
             births: vec![],
             frames: vec![],
             trigger_records: vec![],
+            born: 0,
+            sim_s: 0.0,
         };
         let mut particle_model_map: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -1896,17 +1901,41 @@ impl Effects {
         Ok(fx)
     }
     pub fn simulate(&mut self, start: usize, end: usize, fps: f64, clock: &Clock) -> R<()> {
+        let started = std::time::Instant::now();
+        let births = std::mem::take(&mut self.births);
         let mut children = Vec::new();
-        for b in std::mem::take(&mut self.births) {
+        self.born = births.len();
+        for b in births {
             crate::tick()?;
             self.run_birth(&b, start, end, fps, clock, Some(&mut children));
         }
+        self.born += children.len();
         // Children never spawn further sub-emitters, so one extra bounded pass suffices.
         for b in children {
             crate::tick()?;
             self.run_birth(&b, start, end, fps, clock, None);
         }
+        self.sim_s = started.elapsed().as_secs_f64();
         Ok(())
+    }
+    /// Measured particle cost once `simulate` ran (None without particles). Halving every
+    /// `vfx_particles[].count` halves the births (sub-emitter children follow their parents).
+    pub(crate) fn cost(&self) -> Option<J> {
+        if self.born == 0 {
+            return None;
+        }
+        let particle_frames: usize = self.frames.iter().map(Vec::len).sum();
+        Some(crate::cost::entry(
+            &[
+                ("emitters", num(self.emitters.len())),
+                ("particles", num(self.born)),
+                ("frames", num(self.frames.len())),
+            ],
+            particle_frames as f64,
+            "particle_frames",
+            &[("count", 0.5), ("frames", 0.5)],
+            Some(self.sim_s),
+        ))
     }
     /// Integrates one particle into the per-frame snapshots. With `spawn`, collision and expire
     /// events of its emitter's sub-emitters append child births. An expire event is only seen
