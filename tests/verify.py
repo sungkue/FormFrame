@@ -2376,7 +2376,7 @@ def wave16_vfx_and_cutscene_edit(folder, send):
     result=send(job)
     steps=result["actions"][0]["steps"]
     gpu=[json.loads(Path(s["receipt"]).read_text())["resources"]["gpu_dedicated_sample_peak_bytes"] for s in steps]
-    assert gpu==[0,0,0],gpu
+    assert gpu==[None,None,None],gpu  # CPU steps: the GPU peak is not sampled
     movie=steps[-1]["product"]
     probe=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-show_format","-of","json",movie]))
     codecs=[s["codec_name"] for s in probe["streams"]]

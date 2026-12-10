@@ -12,9 +12,10 @@ const SET_WEIGHT: u8 = 1;
 
 /// The exposure gain that brings the weighted median display luma Y (0..1) of `rgb` into `band`. `weight` holds one
 /// weight per pixel (0 = not pooled): the readback `hero_mask` as is, or `slot_weights`. The gain puts Y on the
-/// nearer band edge: Y and the edge are inverted to scene grey through `Film::display_luma` (bisection on log2) and
-/// their ratio is clamped to 2^-4 ..= 2^4. Returns `(gain, [Y, Y predicted after the gain])`, Y rounded to 3
-/// decimals; None when Y is inside the band or no pixel is pooled.
+/// nearer band edge: on the PBR path (exposure scales scene light before the display curve) Y and the edge are
+/// inverted to scene grey through `Film::display_luma` (bisection on log2); on the legacy path (exposure scales the
+/// display-encoded colour) the gain is their ratio. The gain is clamped to 2^-4 ..= 2^4. Returns `(gain, [Y, Y
+/// predicted after the gain])`, Y rounded to 3 decimals; None when Y is inside the band or no pixel is pooled.
 pub(super) fn meter(
     rgb: &Image,
     weight: &[u8],
@@ -54,11 +55,17 @@ pub(super) fn meter(
         }
         (0.5 * (lo + hi)).exp2()
     };
-    let now = grey(y);
+    let scene = |display: f64| if film.pbr { grey(display) } else { display };
+    let now = scene(y);
     let limit = MAX_STOPS.exp2();
-    let gain = (grey(edge) / now).clamp(1. / limit, limit);
+    let gain = (scene(edge) / now).clamp(1. / limit, limit);
+    let after = if film.pbr {
+        film.display_luma(now * gain)
+    } else {
+        (y * gain).min(1.)
+    };
     let round = |x: f64| (x * 1000.).round() / 1000.;
-    Some((gain, [round(y), round(film.display_luma(now * gain))]))
+    Some((gain, [round(y), round(after)]))
 }
 
 /// Meter weights from I13 slot bytes (bits 0-4): listed actor slot k (1..=29) weighs `SUBJECT_WEIGHT` when
@@ -100,6 +107,11 @@ mod tests {
         assert!(gain < 1. && (after - 0.65).abs() < 0.005, "{gain} {after}");
         assert!(meter(&grey_image(128, 8), &[1; 8], [0.33, 0.65], &film).is_none());
         assert!(meter(&grey_image(30, 8), &[0; 8], [0.33, 0.65], &film).is_none());
+        // the legacy path scales the display-encoded colour: the gain is the display ratio
+        let legacy = Film::new(&parse(br#"{"pbr":false}"#).unwrap(), 8, 1).unwrap();
+        let (gain, [_, after]) =
+            meter(&grey_image(30, 8), &[1; 8], [0.33, 0.65], &legacy).unwrap();
+        assert!((gain - 0.33 * 255. / 30.).abs() < 1e-9 && after == 0.33, "{gain} {after}");
     }
 
     #[test]

@@ -83,7 +83,8 @@ impl SubjectFrame {
             &["upperchest", "chest", "spine2", "spine1", "spine"],
             V(center.0, lo.1 + 0.65 * h, center.2),
         );
-        let hips_z = hips_idx.map_or(V(0., 0., 1.), |idx| place.dir(world[idx].0[2]));
+        // no hips node: the model's +Z front, turned by the actor's placement like any bone axis
+        let hips_z = place.dir(hips_idx.map_or(V(0., 0., 1.), |idx| world[idx].0[2]));
         let mut old = hips_z;
         old.1 = 0.;
         // Default = no labels and no votes: nothing was measured, so the hips axis stays.

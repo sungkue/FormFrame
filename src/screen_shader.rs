@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(src.lines().nth(start - 1), spec.source.lines().next());
         assert_eq!(src.matches("uniform vec3 u_back").count(), 1);
         assert_eq!(src.matches("uniform vec2 u_extra;").count(), 1);
-        assert!(src.starts_with("#version 330 core\n"));
+        assert!(src.starts_with("#version 330 core"));
         assert!(src.contains("texture(u_from, v_uv).a)"));
         let names: Vec<String> = glsl_globals(&src).into_iter().map(|g| g.name).collect();
         for n in &names {

@@ -344,20 +344,20 @@ pub fn index() -> R<J> {
     let routes: BTreeMap<String, J> = [
         (
             "master_modeling",
-            "Procedural sword/prop + polish/retopo/bake",
+            "Procedural prop + polish/retopo/bake",
         ),
-        ("retopo_bake", "High-poly to UV low-poly + PBR texture bake"),
+        ("retopo_bake", "High-poly -> UV low-poly + PBR bake"),
         (
             "auto_rig_and_inspect",
-            "Static GLB auto-skeleton + geodesic skinning",
+            "Static GLB auto-rig + skinning",
         ),
         (
             "multiview_mocap",
-            "2D multiview tracks -> 3D clip retarget",
+            "2D multiview tracks -> 3D clip",
         ),
         (
             "silhouette_mocap",
-            "Markerless video -> 3D silhouette capture",
+            "Video -> 3D silhouette capture",
         ),
         (
             "cinematic_shot",
@@ -369,11 +369,11 @@ pub fn index() -> R<J> {
         ),
         (
             "beat_sync_cutscene",
-            "Beat detection -> multi-shot edit",
+            "Beats -> multi-shot edit",
         ),
         (
             "async_batch",
-            "Async batch DAG with job-wait",
+            "Async batch DAG + job-wait",
         ),
     ]
     .into_iter()
@@ -403,7 +403,7 @@ pub fn index() -> R<J> {
     if !addins.is_empty() {
         // the full offer (enables, core alternative) would exceed the 2 KB index; describe prints it
         out["addins"] = st(&format!(
-            "license required: {}; what each adds and the core alternative: formframe tool describe --op <id>",
+            "license required: {}; what each adds, core alternative: formframe tool describe --op <id>",
             addins.join("; ")
         ));
     }
@@ -2125,7 +2125,10 @@ mod tests {
         let defs = &schema()["$defs"];
         let hints = |op: &str, q: &str| field_hints(q, &defs[format!("op_{op}").as_str()], defs);
         assert_eq!(hints("shot", "radial_blur"), ["lens.radial_blur"]);
-        assert_eq!(hints("shot", "bloom_threshold"), ["bloom.threshold"]);
+        assert_eq!(
+            hints("shot", "bloom_threshold"),
+            ["bloom.threshold", "light_keys.bloom_threshold"]
+        );
         assert_eq!(hints("edit", "event_sfx"), ["event_audio"]);
         assert!(hints("shot", "focal_length").iter().all(|h| !h.ends_with(".length")));
         for e in [

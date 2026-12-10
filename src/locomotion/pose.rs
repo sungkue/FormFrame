@@ -582,8 +582,8 @@ enum Goal {
     Move(V),
 }
 
-/// Two-bone IK of every limb with a goal; a girdle whose limbs fall short is lowered by the
-/// deficit plus `drop` and its limbs solved once more (2.3.5 step 6, reach).
+/// Two-bone IK of every limb with a goal; a girdle whose limbs fall short is lowered until the
+/// farthest goal is within reach, plus `drop`, and its limbs solved once more (2.3.5 step 6, reach).
 fn plant(m: &Model, body: &LocoBody, pose: &mut [Tr], goals: &[Goal], poles: &[V], drop: f64) {
     for retry in [false, true] {
         let w = m.world(pose);
@@ -603,7 +603,22 @@ fn plant(m: &Model, body: &LocoBody, pose: &mut [Tr], goals: &[Goal], poles: &[V
                 Girdle::Hind => 0,
                 Girdle::Front => 1,
             };
-            short[gi] = short[gi].max(ik(m, pose, l.bones, goal, pole, true));
+            let deficit = ik(m, pose, l.bones, goal, pole, true);
+            if deficit > 1e-9 {
+                // Lowering by the 3D deficit leaves a goal off to the side short: drop the hip until
+                // the goal sits at the chain's full length (a fold-limit miss asks for no drop; a goal
+                // farther aside than the chain keeps the deficit drop).
+                let [a, b, c] = l.bones;
+                let len = (w[b].1 - w[a].1).len() + (w[c].1 - w[b].1).len();
+                let off = goal - w[a].1;
+                let flat2 = off.0 * off.0 + off.2 * off.2;
+                let need = if flat2 < len * len {
+                    -off.1 - (len * len - flat2).sqrt()
+                } else {
+                    deficit
+                };
+                short[gi] = short[gi].max(need);
+            }
         }
         if retry || short.iter().all(|&d| d <= 1e-9) {
             return;

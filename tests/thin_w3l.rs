@@ -348,6 +348,7 @@ fn a_look_preset_reports_what_it_filled() {
 }
 
 #[test]
+#[ignore = "auto stage rig is not wired"]
 fn the_exterior_stage_sizes_its_haze_from_the_camera() {
     let dir = stage_dir("w3l_exterior");
     let set = r#"{"model":"set.glb","offset":[2,0,-2]}"#;

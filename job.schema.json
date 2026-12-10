@@ -18298,7 +18298,7 @@
                 },
                 "minItems": 3,
                 "maxItems": 3,
-                "description": "Flat sRGB colour [r, g, b] 0..255 filling the whole frame for duration_s (card background, dip to a colour). It has no size: an edit of colour clips only needs width and height."
+                "description": "Flat colour, sRGB 0..255 [r, g, b], filling the whole frame for duration_s (card background, dip to a colour). It has no size: an edit of colour clips only needs width and height."
               },
               "duration_s": {
                 "type": "number",
@@ -19593,7 +19593,7 @@
               "exclusiveMinimum": 0
             },
             "color": {
-              "description": "Linear [r, g, b] (1 = white) or a color_tagged form; default the particle colour scaled to max channel 1.",
+              "description": "[r, g, b] linear (1 = white) or a color_tagged form; default the particle colour scaled to max channel 1.",
               "$ref": "#/$defs/color_linear"
             },
             "cast_shadows": {
@@ -19644,7 +19644,7 @@
           "minimum": 0
         },
         "core_color": {
-          "description": "kind bolt with beam_core: Linear [r, g, b] (1 = white) or a color_tagged form; default [1, 1, 1] x intensity.",
+          "description": "kind bolt with beam_core: [r, g, b] linear (1 = white) or a color_tagged form; default [1, 1, 1] x intensity.",
           "$ref": "#/$defs/color_linear"
         },
         "scroll_hz": {

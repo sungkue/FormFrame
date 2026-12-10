@@ -38,7 +38,7 @@ fn bone_and_clip_typos_suggest_existing_names() {
     let bone = submit(&format!(
         r#"{{"op":"sample","model":"{model}","clip":"Action","bones":["hand_r"],"frames":[0]}}"#
     ));
-    assert!(bone.contains("missing bone hand_r") && bone.contains("'hand.R'"), "{bone}");
+    assert!(bone.contains("no bone or role 'hand_r'") && bone.contains("near: hand.R"), "{bone}");
     let clip = submit(&format!(
         r#"{{"op":"sample","model":"{model}","clip":"action","bones":["hips"],"frames":[0]}}"#
     ));

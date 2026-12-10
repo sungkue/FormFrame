@@ -137,7 +137,7 @@ fn old_vfx_request_renders_the_baseline_bytes_and_hits_the_shader_cache() {
     let warm_dir = assets("r2_07_old_warm");
     let warm = submit(common::bin(), warm_dir.path(), &still);
     assert_eq!(
-        warm.get("result")
+        warm.get("metrics")
             .get("gpu_cache")
             .get("shader_misses")
             .as_f64(),

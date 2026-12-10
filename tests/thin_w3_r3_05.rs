@@ -45,11 +45,19 @@ fn old_request_frames_equal_with_and_without_report() {
                 "{renderer}: frame {f} differs with the report on"
             );
         }
-        for key in ["auto", "ui", "screen_shaders"] {
+        for key in ["ui", "screen_shaders"] {
             assert_eq!(
                 on.get("result").get(key),
                 &Val::Null,
                 "{renderer}: {key} without the field"
+            );
+        }
+        // result.auto already carries depth_range_m for a depth pass; the opt-in look adds these
+        for key in ["camera", "stage", "exposure"] {
+            assert_eq!(
+                on.get("result").get("auto").get(key),
+                &Val::Null,
+                "{renderer}: auto.{key} without the field"
             );
         }
     }

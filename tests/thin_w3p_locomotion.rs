@@ -651,8 +651,9 @@ fn a_clip_named_walk_drives_the_walk_unless_cycle_clips_is_false() {
             period.round()
         ),
     );
-    let src = |loco: &str| {
-        let r = walk(d, "cyc.glb", "stroll", loco);
+    // each request writes its own `<clip>.glb`: the engine never overwrites an output
+    let src = |clip: &str, loco: &str| {
+        let r = walk(d, "cyc.glb", clip, loco);
         let loco = r.get("result").get("locomotion");
         let m = loco.get("moves");
         (
@@ -660,11 +661,15 @@ fn a_clip_named_walk_drives_the_walk_unless_cycle_clips_is_false() {
             loco.get("derived").get("cycle_clips").clone(),
         )
     };
-    let (auto, used) = src(r#"{"moves":[{"do":"walk","dist_m":2}]}"#);
+    let (auto, used) = src("stroll", r#"{"moves":[{"do":"walk","dist_m":2}]}"#);
     assert_eq!(auto, "clip:walk");
     assert_eq!(used.get("walk").as_str(), "walk", "{used:?}");
     assert_eq!(
-        src(r#"{"moves":[{"do":"walk","dist_m":2}],"cycle_clips":false}"#).0,
+        src(
+            "stroll_proc",
+            r#"{"moves":[{"do":"walk","dist_m":2}],"cycle_clips":false}"#
+        )
+        .0,
         "proc"
     );
 }
