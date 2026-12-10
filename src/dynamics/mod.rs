@@ -151,7 +151,8 @@ pub(crate) fn body_passes(
 pub struct DynamicsOutput {
     pub arc_metrics_json: J,
     pub dynamics_json: J,
-    pub suggested_patches: Vec<J>,
+    /// (the `score` metric the patch answers, the patch)
+    pub suggested_patches: Vec<(&'static str, J)>,
     pub kinetics: kinetics::KineticsReport,
 }
 
@@ -343,84 +344,59 @@ pub fn analyze(
         ])
     };
 
-    for sp in kin.popping_spans.iter().take(2) {
+    // A patch answers a detection the request asked about: the score metric or a detection limit of
+    // that detection is named in `thresholds`. The jerk spike detector has no such key.
+    let th = crate::input_doc(j, "thresholds")?;
+    let asks = |keys: &[&str]| keys.iter().any(|k| th[*k] != J::Null);
+    let popping = asks(&["popping", "popping_accel_deg_s2", "popping_min_deg"]);
+    for sp in kin.popping_spans.iter().take(if popping { 2 } else { 0 }) {
         let from_f = sp.from_frame.saturating_sub(2);
         let to_f = (sp.to_frame + 2).min(end_f);
-        patches.push(smooth_span_patch(
-            &sp.bone,
-            from_f,
-            to_f,
-            sp.peak_frame,
-            "non_hit_angular_pop",
-            format!(
-                "Non-hit angular-acceleration pop on '{}' frames {}..{} (peak {:.0} deg/s^2, {:.1} deg @f{}); smooth span with bezier interpolation.",
-                sp.bone, sp.from_frame, sp.to_frame, sp.peak_angular_accel_deg_s2, sp.peak_delta_deg, sp.peak_frame
+        patches.push((
+            "popping",
+            smooth_span_patch(
+                &sp.bone,
+                from_f,
+                to_f,
+                sp.peak_frame,
+                "non_hit_angular_pop",
+                format!(
+                    "Non-hit angular-acceleration pop on '{}' frames {}..{} (peak {:.0} deg/s^2, {:.1} deg @f{}); smooth span with bezier interpolation.",
+                    sp.bone, sp.from_frame, sp.to_frame, sp.peak_angular_accel_deg_s2, sp.peak_delta_deg, sp.peak_frame
+                ),
             ),
         ));
         if sp.cause_hint == "abrupt_transition_timing" && end_f >= 6 {
-            patches.push(timing_ease_patch(
-                sp.peak_frame,
-                4,
-                "abrupt_transition_timing",
-                format!(
-                    "Abrupt transition timing on '{}' @f{}; expand ease spacing via game-timing + clip-edit.retime.",
-                    sp.bone, sp.peak_frame
+            patches.push((
+                "popping",
+                timing_ease_patch(
+                    sp.peak_frame,
+                    4,
+                    "abrupt_transition_timing",
+                    format!(
+                        "Abrupt transition timing on '{}' @f{}; expand ease spacing via game-timing + clip-edit.retime.",
+                        sp.bone, sp.peak_frame
+                    ),
                 ),
             ));
         }
     }
 
-    if kin.popping_spans.is_empty()
-        && let Some(spike) = kin.jerk_spikes.first()
-    {
-        let from_f = spike.frame.saturating_sub(2);
-        let to_f = (spike.frame + 2).min(end_f);
-        patches.push(smooth_span_patch(
-            &spike.bone,
-            from_f,
-            to_f,
-            spike.frame,
-            "non_hit_jerk_spike",
-            format!(
-                "Non-exempt jerk spike on '{}' at frame {} ({:.1} m/s^3); smooth span.",
-                spike.bone, spike.frame, spike.linear_jerk_m_s3
-            ),
-        ));
-        if j["tracks"] != J::Null || j["views2d"] != J::Null {
-            patches.push(obj([
-                ("op", st("retarget")),
-                (
-                    "patch",
-                    obj([
-                        ("rotation_sigma", J::Num(1.4)),
-                        ("hit_frame", num(kin.peak_momentum_frame)),
-                        ("hit_protect", num(2)),
-                    ]),
-                ),
-                (
-                    "reason",
-                    st(&format!(
-                        "Filter high-frequency popping near frame {} while protecting impact peak frame {}.",
-                        spike.frame, kin.peak_momentum_frame
-                    )),
-                ),
-            ]));
-        }
-    }
-
-    let pelvis_name = m
+    let pelvis = m
         .names
         .iter()
-        .find(|name| {
+        .position(|name| {
             let l = name.to_ascii_lowercase();
             l.contains("pelvis") || l.contains("hips")
         })
-        .map(String::as_str)
-        .unwrap_or_else(|| &m.names[0]);
+        .unwrap_or(0);
+    let pelvis_name = m.names[pelvis].as_str();
 
-    for sp in kin.drift_spans.iter().take(2) {
+    let drift = asks(&["com_drift", "drift_height_ratio"]);
+    // recommended_trans is already in the balance bone's parent frame, where clip-edit adds it
+    for sp in kin.drift_spans.iter().take(if drift { 2 } else { 0 }) {
         let trans = sp.recommended_trans.map(round4);
-        patches.push(obj([
+        patches.push(("com_drift", obj([
             ("op", st("clip-edit")),
             ("issue", st("com_support_drift")),
             ("span", arr([num(sp.from_frame), num(sp.to_frame)])),
@@ -457,49 +433,60 @@ pub fn analyze(
                     sp.balance_bone
                 )),
             ),
-        ]));
+        ])));
         if sp.phase_hint == "grounded_transition" && end_f >= 6 {
-            patches.push(timing_ease_patch(
-                sp.peak_frame,
-                4,
-                "com_weight_shift_timing",
-                format!(
-                    "Grounded CoM weight shift @f{} lacks settle time; extend transition pacing with game-timing.",
-                    sp.peak_frame
+            patches.push((
+                "com_drift",
+                timing_ease_patch(
+                    sp.peak_frame,
+                    4,
+                    "com_weight_shift_timing",
+                    format!(
+                        "Grounded CoM weight shift @f{} lacks settle time; extend transition pacing with game-timing.",
+                        sp.peak_frame
+                    ),
                 ),
             ));
         }
     }
 
-    if !kin.floating_frames.is_empty() && kin.min_floating_clearance_m > 0.01 {
+    if asks(&["floating", "floating_height_ratio"])
+        && !kin.floating_frames.is_empty()
+        && kin.min_floating_clearance_m > 0.01
+    {
         let bad_f = kin.floating_frames[0];
-        let drop_m = -round4(kin.min_floating_clearance_m.clamp(0.01, 1.0));
-        patches.push(obj([
-            ("op", st("clip-edit")),
-            ("issue", st("floating_root")),
-            ("frame", num(bad_f)),
-            (
-                "patch",
-                obj([(
-                    "deltas",
-                    arr([obj([
-                        ("bone", st(pelvis_name)),
-                        ("from_frame", num(bad_f.saturating_sub(2))),
-                        ("to_frame", num((bad_f + 2).min(end_f))),
-                        ("trans", nums([0.0, drop_m, 0.0])),
-                        ("ease_in_f", num(2)),
-                        ("ease_out_f", num(2)),
-                    ])]),
-                )]),
-            ),
-            (
-                "reason",
-                st(&format!(
-                    "Character floats {:.3}m above floor around frame {bad_f}; ground '{pelvis_name}'.",
-                    kin.min_floating_clearance_m
-                )),
-            ),
-        ]));
+        let down = V::from(kin.up_axis) * -round4(kin.min_floating_clearance_m.clamp(0.01, 1.0));
+        // clip-edit adds `trans` to the bone's local translation: the drop in its parent's frame
+        let trans = m.parent[pelvis].map_or(down, |p| worlds[bad_f][p].inv_dir(down));
+        patches.push((
+            "floating",
+            obj([
+                ("op", st("clip-edit")),
+                ("issue", st("floating_root")),
+                ("frame", num(bad_f)),
+                (
+                    "patch",
+                    obj([(
+                        "deltas",
+                        arr([obj([
+                            ("bone", st(pelvis_name)),
+                            ("from_frame", num(bad_f.saturating_sub(2))),
+                            ("to_frame", num((bad_f + 2).min(end_f))),
+                            ("trans", nums(trans.a().map(round4))),
+                            ("ease_in_f", num(2)),
+                            ("ease_out_f", num(2)),
+                        ])]),
+                    )]),
+                ),
+                (
+                    "reason",
+                    st(&format!(
+                        "Character floats {:.3}m above floor around frame {bad_f}; ground '{pelvis_name}'.",
+                        kin.min_floating_clearance_m
+                    )),
+                ),
+            ]),
+        ));
     }
 
     let dynamics_json = kin.to_json(mass_model.summary_json(m, j["mass_detail"] == J::Bool(true)));

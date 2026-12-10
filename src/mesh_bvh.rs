@@ -805,6 +805,9 @@ pub struct PairAggregate {
     pub peak_frame: usize,
     pub focus_pos: [f64; 3],
     pub escape_cm: [f64; 3],
+    /// deepest vertex overlap of the pair in the baseline pose (model units), subtracted per vertex
+    /// before max_depth_cm; 0 for pairs of different actors or props
+    pub rest_depth: f64,
 }
 
 impl PairAggregate {
@@ -826,6 +829,10 @@ impl PairAggregate {
             peak_frame: f,
             focus_pos: hit.focus_pos,
             escape_cm: hit.escape_cm,
+            rest_depth: pair
+                .baseline_vert_depth
+                .values()
+                .fold(0.0, |a, &d| a.max(d)),
         }
     }
 }
@@ -1155,11 +1162,20 @@ fn build_mesh_partitions(
         })
         .collect();
 
-    // Direct 1-hop adjacency in both canonical anatomy and actual skeleton parent links
+    // Adjacent: canonical anatomy neighbours, or a bone of one part that is the parent of a bone of
+    // the other or its sibling on the same side (siblings meet at their parent joint: a twist helper
+    // and the shin under the thigh; the left and right thighs under the hips can still cross)
     let mut bone_groups: BTreeMap<PartGroup, BTreeSet<usize>> = BTreeMap::new();
     for (&(bone_id, _), &g) in mesh.binds.iter().zip(&bind_groups) {
         bone_groups.entry(g).or_default().insert(bone_id);
     }
+    let parent = |b: usize| m.parent.get(b).copied().flatten();
+    let side = |b: usize| crate::model::side(m.names.get(b).map_or("", String::as_str));
+    let linked = |a: usize, b: usize| {
+        parent(a) == Some(b)
+            || parent(b) == Some(a)
+            || parent(a).is_some() && parent(a) == parent(b) && side(a) == side(b)
+    };
     let mut adj_pairs = HashSet::new();
     for i in 0..parts.len() {
         for j in (i + 1)..parts.len() {
@@ -1167,16 +1183,7 @@ fn build_mesh_partitions(
             let gb = parts[j].group;
             let mut adj = canonical_group_adjacent(ga, gb);
             if !adj && let (Some(ba), Some(bb)) = (bone_groups.get(&ga), bone_groups.get(&gb)) {
-                'outer: for &ua in ba {
-                    for &ub in bb {
-                        if m.parent.get(ua).copied().flatten() == Some(ub)
-                            || m.parent.get(ub).copied().flatten() == Some(ua)
-                        {
-                            adj = true;
-                            break 'outer;
-                        }
-                    }
-                }
+                adj = ba.iter().any(|&ua| bb.iter().any(|&ub| linked(ua, ub)));
             }
             if adj {
                 adj_pairs.insert((i, j));

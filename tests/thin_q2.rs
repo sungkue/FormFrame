@@ -4,14 +4,19 @@ use common::json::Val;
 use common::{TempDir, run_cli_parsed};
 use std::{fs, path::Path};
 
-/// Writes `file`: one root joint chain from `joints` (name, parent index, world position; no
-/// rotations) skinned by one closed box per joint, no animation.
+/// Writes `file`: one root joint chain from `joints` (name, parent index, world position)
+/// skinned by one closed box per joint, no animation. `turned`: the chain hangs under an
+/// `Armature` node turned -90 deg about X (a Z-up armature in a Y-up file), so every joint's
+/// local axes differ from the world's; the world positions stay the same.
 fn write_skinned(
     dir: &Path,
     file: &str,
     joints: &[(&str, Option<usize>, [f32; 3])],
     boxes: &[([f32; 3], [f32; 3])],
+    turned: bool,
 ) {
+    // world -> armature axes: the inverse of the Armature turn (x, y, z) -> (x, z, -y)
+    let local = |v: [f32; 3]| if turned { [v[0], -v[2], v[1]] } else { v };
     let (mut verts, mut jnts, mut weights, mut tris) = (vec![], vec![], vec![], vec![]);
     for (k, &(lo, hi)) in boxes.iter().enumerate() {
         append_box_bone(&mut verts, &mut jnts, &mut weights, &mut tris, lo, hi, k as u8);
@@ -36,9 +41,15 @@ fn write_skinned(
     let wgt = g.f32s(&flat_wgt, "VEC4", weights.len(), None);
     let flat_idx: Vec<u16> = tris.iter().flatten().copied().collect();
     let idx = g.u16s(&flat_idx, "SCALAR", flat_idx.len());
+    // inverse bind matrix: the joint's world turn undone, then its position
     let flat_ibm: Vec<f32> = joints
         .iter()
-        .flat_map(|&(_, _, t)| mat4_trans([-t[0], -t[1], -t[2]]))
+        .flat_map(|&(_, _, t)| {
+            let (x, y, z, p) = (local([1., 0., 0.]), local([0., 1., 0.]), local([0., 0., 1.]), local(t));
+            [
+                x[0], x[1], x[2], 0., y[0], y[1], y[2], 0., z[0], z[1], z[2], 0., -p[0], -p[1], -p[2], 1.,
+            ]
+        })
         .collect();
     let ibm = g.f32s(&flat_ibm, "MAT4", joints.len(), None);
     let nodes: Vec<String> = joints
@@ -50,20 +61,29 @@ fn write_skinned(
                 .filter(|&c| joints[c].1 == Some(i))
                 .map(|c| c.to_string())
                 .collect();
+            let d = local([t[0] - p[0], t[1] - p[1], t[2] - p[2]]);
             format!(
                 r#"{{"name":"{name}","translation":[{},{},{}],"children":[{}]}}"#,
-                t[0] - p[0],
-                t[1] - p[1],
-                t[2] - p[2],
+                d[0],
+                d[1],
+                d[2],
                 children.join(",")
             )
         })
         .collect();
     let all: Vec<String> = (0..joints.len()).map(|i| i.to_string()).collect();
-    let body = joints.len();
+    let (body, armature) = (joints.len(), joints.len() + 1);
+    let (roots, extra) = if turned {
+        (
+            armature,
+            r#",{"name":"Armature","rotation":[-0.70710678,0,0,0.70710678],"children":[0]}"#,
+        )
+    } else {
+        (0, "")
+    };
     let doc = format!(
-        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,{body}]}}],
-"nodes":[{},{{"name":"Body","mesh":0,"skin":0}}],
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[{roots},{body}]}}],
+"nodes":[{},{{"name":"Body","mesh":0,"skin":0}}{extra}],
 "meshes":[{{"primitives":[{{"attributes":{{"POSITION":{pos},"JOINTS_0":{jnt},"WEIGHTS_0":{wgt}}},"indices":{idx}}}]}}],
 "skins":[{{"joints":[{}],"inverseBindMatrices":{ibm}}}],
 "buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
@@ -77,7 +97,7 @@ fn write_skinned(
 }
 
 /// `rig.glb`: pelvis at (0, 0.9, 0) with a chest above it and two feet on y = 0.
-fn write_rig(dir: &Path) {
+fn write_rig(dir: &Path, turned: bool) {
     write_skinned(
         dir,
         "rig.glb",
@@ -93,6 +113,7 @@ fn write_rig(dir: &Path) {
             ([0.06, 0.0, -0.06], [0.18, 0.1, 0.14]),
             ([-0.18, 0.0, -0.06], [-0.06, 0.1, 0.14]),
         ],
+        turned,
     );
 }
 
@@ -122,7 +143,7 @@ fn score(dir: &Path, clip: &str, extra: &str) -> Val {
 fn floating_threshold_comes_from_the_request() {
     let tmp = TempDir::new("thin_q2_float");
     let dir = tmp.path();
-    write_rig(dir);
+    write_rig(dir, false);
     // rises 0.3 m by frame 10 and hovers there: no foot within 0.08 x height of the floor
     offset_clip(dir, "Hover", 10, 0.3, "");
 
@@ -149,7 +170,7 @@ fn floating_threshold_comes_from_the_request() {
 fn exempt_frame_ranges_and_mass_detail_are_reported() {
     let tmp = TempDir::new("thin_q2_exempt");
     let dir = tmp.path();
-    write_rig(dir);
+    write_rig(dir, false);
     offset_clip(dir, "Hover", 10, 0.3, "");
 
     // a margin past the old 0..=10 cap
@@ -180,7 +201,7 @@ fn exempt_frame_ranges_and_mass_detail_are_reported() {
 fn motion_diff_uses_an_explicit_floor_and_reports_an_assumed_one() {
     let tmp = TempDir::new("thin_q2_floor");
     let dir = tmp.path();
-    write_rig(dir);
+    write_rig(dir, false);
     // the whole character stands 0.5 m lower, on a floor at y = -0.5
     let penetration = |md: &Val| {
         md.get("warnings")
@@ -223,7 +244,7 @@ fn lean_clip(dir: &Path, clip: &str, extra: &str) -> Val {
 fn motion_diff_balance_is_measured_and_judged_only_on_a_given_bound() {
     let tmp = TempDir::new("thin_q2_balance");
     let dir = tmp.path();
-    write_rig(dir);
+    write_rig(dir, false);
     let types = |md: &Val| -> Vec<String> {
         md.get("warnings")
             .as_arr_or_empty()
@@ -284,6 +305,7 @@ fn support_polygon_spans_every_grounded_chain_end() {
             ([0.16, 0.0, 0.36], [0.24, 0.08, 0.44]),
             ([-0.24, 0.0, 0.36], [-0.16, 0.08, 0.44]),
         ],
+        false,
     );
     let _ = run_cli_parsed(
         dir,
@@ -295,4 +317,109 @@ fn support_polygon_spans_every_grounded_chain_end() {
     // the centre of mass stands over the middle of the four contacts
     assert_eq!(r.get("max_support_margin_m").as_f64(), 0.0, "{r:?}");
     assert_eq!(r.get("drift_span_count").as_f64(), 0.0, "{r:?}");
+}
+
+/// The floating_root patch comes only when the request names a floating key, and its `trans` is
+/// in the pelvis's parent frame, where clip-edit adds it: applied under an armature turned 90 deg,
+/// it moves the pelvis down, not sideways.
+#[test]
+fn floating_patch_lowers_the_pelvis_under_a_turned_parent() {
+    let tmp = TempDir::new("thin_q2_turned");
+    let dir = tmp.path();
+    write_rig(dir, true);
+    offset_clip(dir, "Hover", 10, 0.3, "");
+    let floating = |extra: &str| {
+        score(dir, "Hover", extra)
+            .get("suggested_patches")
+            .as_arr_or_empty()
+            .iter()
+            .find(|p| p.get("issue").as_str() == "floating_root")
+            .cloned()
+    };
+    assert!(floating("").is_none());
+    let patch = floating(r#","thresholds":{"floating_height_ratio":0.08}"#).expect("floating_root");
+    let delta = &patch.get("patch").get("deltas").as_arr()[0];
+    let trans: Vec<f64> = delta.get("trans").as_arr().iter().map(Val::as_f64).collect();
+    // world down (-Y) is armature -Z
+    assert!(trans[0].abs() < 1e-3 && trans[1].abs() < 1e-3 && trans[2] < -0.1, "{patch:?}");
+
+    let (_, res) = run_cli_parsed(
+        dir,
+        Some(1),
+        &format!(
+            r#"{{"op":"clip-edit","model":"Hover.glb","source_clip":"Hover","clip":"Grounded","output":"Grounded.glb","fps":30,
+            "deltas":[{{"bone":"{}","from_frame":{},"to_frame":{},"trans":[{},{},{}],"ease_in_f":2,"ease_out_f":2}}]}}"#,
+            delta.get("bone").as_str(),
+            delta.get("from_frame").as_f64(),
+            delta.get("to_frame").as_f64(),
+            trans[0],
+            trans[1],
+            trans[2]
+        ),
+    );
+    let md = res.get("result").get("motion_diff");
+    let pelvis = md
+        .get("bones")
+        .as_arr()
+        .iter()
+        .find(|b| b.get("bone").as_str() == "pelvis")
+        .unwrap_or_else(|| panic!("pelvis not reported: {md:?}"));
+    let d = pelvis.get("delta_m");
+    assert!((d.get("up").as_f64() - trans[2]).abs() < 0.02, "{md:?}");
+    assert!(d.get("fwd").as_f64().abs() < 0.02 && d.get("right").as_f64().abs() < 0.02, "{md:?}");
+}
+
+/// motion_diff on a Z-up rig (up_axis 2): forward comes from the toes in the ground plane, so a
+/// hand moved 0.4 m ahead and 0.2 m up reads as fwd 0.4, up 0.2.
+#[test]
+fn motion_diff_axes_follow_a_z_up_rig() {
+    let tmp = TempDir::new("thin_q2_zup");
+    let dir = tmp.path();
+    // standing along +Z, toes toward -Y
+    write_skinned(
+        dir,
+        "zup.glb",
+        &[
+            ("pelvis", None, [0.0, 0.0, 0.9]),
+            ("chest", Some(0), [0.0, 0.0, 1.3]),
+            ("foot.L", Some(0), [0.12, 0.0, 0.0]),
+            ("toe.L", Some(2), [0.12, -0.15, 0.0]),
+            ("foot.R", Some(0), [-0.12, 0.0, 0.0]),
+            ("toe.R", Some(4), [-0.12, -0.15, 0.0]),
+            ("hand.R", Some(1), [-0.3, 0.0, 1.2]),
+        ],
+        &[
+            ([-0.18, -0.12, 0.75], [0.18, 0.12, 1.1]),
+            ([-0.2, -0.12, 1.1], [0.2, 0.12, 1.5]),
+            ([0.06, -0.06, 0.0], [0.18, 0.06, 0.1]),
+            ([0.06, -0.2, 0.0], [0.18, -0.06, 0.05]),
+            ([-0.18, -0.06, 0.0], [-0.06, 0.06, 0.1]),
+            ([-0.18, -0.2, 0.0], [-0.06, -0.06, 0.05]),
+            ([-0.36, -0.05, 1.15], [-0.24, 0.05, 1.25]),
+        ],
+        false,
+    );
+    let (_, res) = run_cli_parsed(
+        dir,
+        Some(1),
+        r#"{"op":"clip-edit","model":"zup.glb","clip":"Reach","output":"Reach.glb","frames":21,"fps":30,"up_axis":2,
+        "keyposes":[{"frame":0},{"frame":20}],
+        "deltas":[{"bone":"hand.R","from_frame":0,"to_frame":20,"trans":[0,-0.4,0.2]}]}"#,
+    );
+    let md = res.get("result").get("motion_diff");
+    let axis = |k: &str| -> Vec<f64> {
+        md.get("basis").get(k).as_arr().iter().map(Val::as_f64).collect()
+    };
+    assert_eq!(axis("up"), [0.0, 0.0, 1.0], "{md:?}");
+    assert_eq!(axis("forward"), [0.0, -1.0, 0.0], "{md:?}");
+    let hand = md
+        .get("bones")
+        .as_arr()
+        .iter()
+        .find(|b| b.get("bone").as_str() == "hand.R")
+        .unwrap_or_else(|| panic!("hand.R not reported: {md:?}"))
+        .get("delta_m");
+    assert!((hand.get("fwd").as_f64() - 0.4).abs() < 0.02, "{md:?}");
+    assert!((hand.get("up").as_f64() - 0.2).abs() < 0.02, "{md:?}");
+    assert!(hand.get("right").as_f64().abs() < 0.02, "{md:?}");
 }

@@ -1,7 +1,7 @@
 mod common;
 use common::glb::{Gltf, append_box_bone, build_glb, mat4_trans};
 use common::json::Val;
-use common::{TempDir, run_cli_parsed};
+use common::{TempDir, esc_path, run_cli_parsed};
 use std::{fs, path::Path};
 
 /// `rig.glb` standing still: pelvis, chest and two feet on y = 0, one closed skinned box per
@@ -73,13 +73,20 @@ fn still_rig(dir: &Path) {
     );
 }
 
-fn score(dir: &Path, extra: &str) -> (String, Val) {
+fn score_model(dir: &Path, model: &Path, clip: &str, extra: &str) -> (String, Val) {
     let (raw, res) = run_cli_parsed(
         dir,
         Some(1),
-        &format!(r#"{{"op":"score","model":"still.glb","clip":"Still","fps":30{extra}}}"#),
+        &format!(
+            r#"{{"op":"score","model":"{}","clip":"{clip}","fps":30{extra}}}"#,
+            esc_path(model)
+        ),
     );
     (raw, res.get("result").clone())
+}
+
+fn score(dir: &Path, extra: &str) -> (String, Val) {
+    score_model(dir, Path::new("still.glb"), "Still", extra)
 }
 
 fn names(list: &Val) -> Vec<&str> {
@@ -120,11 +127,12 @@ fn a_partial_thresholds_override_changes_only_its_metric() {
     let jitter = r.get("metrics").get("jitter_m_s2");
     assert_eq!(jitter.get("status").as_str(), "warn", "{raw}");
     assert_eq!(jitter.get("threshold").get("warn").as_f64(), -1.0);
-    for metric in ["floor_penetration_cm", "bone_length_change_pct", "fall"] {
+    for metric in ["floor_penetration_cm", "bone_length_change_pct"] {
         let (a, b) = (base.get("metrics").get(metric), r.get("metrics").get(metric));
         assert_eq!(a.get("threshold"), b.get("threshold"), "{metric} built-in bound: {raw}");
         assert_eq!(b.get("status").as_str(), "pass", "{metric}: {raw}");
     }
+    assert_eq!(r.get("metrics").get("fall").get("status").as_str(), "unrated", "{raw}");
 
     // a null entry turns the metric's rating off; it is listed, and never changes the verdict
     let (raw, off) = score(
@@ -137,7 +145,79 @@ fn a_partial_thresholds_override_changes_only_its_metric() {
         "unrated",
         "{raw}"
     );
-    assert_eq!(names(off.get("unrated")), ["jitter_m_s2"], "{raw}");
+    let unrated = names(off.get("unrated"));
+    assert!(unrated.contains(&"jitter_m_s2"), "{raw}");
+    assert!(!unrated.contains(&"bone_length_change_pct"), "{raw}");
+}
+
+/// The detections a request does not name: measured and reported without a verdict in advisory
+/// output, as when they were gate-only; named (or in the gate), they are rated.
+#[test]
+fn new_detections_are_rated_only_when_named_or_in_the_gate() {
+    let tmp = TempDir::new("thin_q1_unnamed");
+    still_rig(tmp.path());
+    const NEW: [&str; 5] = ["mesh_penetration_cm", "fall", "popping", "floating", "com_drift"];
+    let (raw, r) = score(tmp.path(), "");
+    assert_eq!(r.get("status").as_str(), "pass", "{raw}");
+    for metric in NEW {
+        let m = r.get("metrics").get(metric);
+        assert_eq!(m.get("status").as_str(), "unrated", "{metric}: {raw}");
+        assert_eq!(m.get("value").as_f64(), 0.0, "{metric}: {raw}");
+    }
+    assert!(NEW.iter().all(|k| names(r.get("unrated")).contains(k)), "{raw}");
+    // measured_metrics leaves out the detections without a thresholds entry, as before they were
+    // measured (this clip has no not_applicable or null-entry metric)
+    let rated = r.get("metrics").as_obj().values().filter(|m| {
+        matches!(m.get("status").as_str(), "pass" | "warn" | "fail")
+    });
+    assert_eq!(r.get("measured_metrics").as_f64(), rated.count() as f64, "{raw}");
+
+    let (raw, named) = score(
+        tmp.path(),
+        r#","mesh_penetration":true,"thresholds":{"fall":{"warn":0,"fail":0}}"#,
+    );
+    for metric in ["mesh_penetration_cm", "fall"] {
+        let m = named.get("metrics").get(metric);
+        assert_eq!(m.get("status").as_str(), "pass", "{metric}: {raw}");
+        assert_eq!(m.get("threshold").get("fail").as_f64(), 0.0, "{metric}: {raw}");
+    }
+    assert_eq!(named.get("metrics").get("popping").get("status").as_str(), "unrated", "{raw}");
+
+    let (raw, gate) = score(tmp.path(), r#","output_mode":"gate""#);
+    assert_eq!(gate.get("status").as_str(), "PASS", "{raw}");
+}
+
+/// hero.glb (field test asset) idle: the baseline rated four metrics pass and listed five
+/// unmeasured; its warn came only from unmeasured metrics, which no longer lower the status.
+/// The 21 mesh penetrations it lists stay unrated without mesh_penetration or a threshold.
+#[test]
+fn hero_idle_keeps_the_baseline_verdicts() {
+    let hero = Path::new("D:/utill/fieldtest/assets/hero.glb");
+    if !hero.exists() {
+        eprintln!("skipped: {} is not on this machine", hero.display());
+        return;
+    }
+    let tmp = TempDir::new("thin_q1_hero");
+    let (raw, r) = score_model(tmp.path(), hero, "idle", "");
+    assert_eq!(r.get("status").as_str(), "pass", "{raw}");
+    let status = |k: &str| r.get("metrics").get(k).get("status").as_str().to_owned();
+    for k in ["bone_length_change_pct", "floor_penetration_cm", "foot_slide_cm", "jitter_m_s2"] {
+        assert_eq!(status(k), "pass", "{k}: {raw}");
+    }
+    for k in [
+        "apparel_penetration_cm",
+        "duration_error_pct",
+        "hit_error_f",
+        "joint_limit_excess_deg",
+        "tell_hold_frames",
+    ] {
+        assert_eq!(status(k), "unmeasured", "{k}: {raw}");
+    }
+    for k in ["mesh_penetration_cm", "fall", "popping", "floating", "com_drift"] {
+        assert_eq!(status(k), "unrated", "{k}: {raw}");
+    }
+    assert_eq!(r.get("measured_metrics").as_f64(), 4.0, "{raw}");
+    assert!(r.get("suggested_patches").as_arr_or_empty().is_empty(), "{raw}");
 }
 
 #[test]

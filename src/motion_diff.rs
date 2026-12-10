@@ -3,7 +3,7 @@ use crate::{
     dynamics::kinetics::{convex_hull_xz, ground_axes, pick_balance_target, support_margin},
     dynamics::mass::{MassOptions, MassPreset, estimate, is_weapon_or_prop_name},
     json::*,
-    math::V,
+    math::{M, Q, V},
     model::{Model, World, side},
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -17,9 +17,25 @@ pub struct WorldBasis {
 
 impl WorldBasis {
     pub fn resolve(m: &Model, rest_world: &World, j: &J, up: V) -> Self {
-        let forward = crate::model::facing(m, rest_world, j)
-            .unwrap_or(V(0.0, 0.0, 1.0))
-            .unit();
+        // model::facing reads a Y-up rig: ask it about the rig turned so `up` is +Y (the identity
+        // for a Y-up rig), then turn its answer back
+        let to_y = Q::arc(up, V::Y);
+        let turned = World {
+            nodes: rest_world
+                .iter()
+                .map(|w| M(w.0.map(|a| to_y.rot(a)), to_y.rot(w.1)))
+                .collect(),
+            morph: Default::default(),
+        };
+        let front = match j["front"].numbers::<3>() {
+            Ok(f) => obj([("front", nums(to_y.rot(f.into()).a()))]),
+            Err(_) => J::Null,
+        };
+        let forward = to_y.inv().rot(
+            crate::model::facing(m, &turned, &front)
+                .unwrap_or(V(0.0, 0.0, 1.0))
+                .unit(),
+        );
         let mut right = forward.cross(up).unit();
         let left_sample = m
             .names
@@ -562,42 +578,58 @@ pub fn analyze_clip(
             .copied()
             .filter(|b| of_node.contains_key(b))
             .collect();
-        // the pelvis (else the topmost measured node), the topmost hand / foot / head of each chain,
-        // the last node of each tail chain
-        let mut required: Vec<usize> = nodes
-            .iter()
-            .copied()
-            .find(|&b| named(b, &["pelvis", "hips"]))
-            .or(nodes.first().copied())
-            .into_iter()
-            .collect();
+        // chain ends: the topmost hand / foot / head of each chain; the last node of each tail chain
+        let mut ends: Vec<usize> = Vec::new();
         let chains: [&[&str]; 3] = [&["hand", "wrist"], &["foot", "ankle", "paw", "hoof"], &["head"]];
         for terms in chains {
-            required.extend(nodes.iter().copied().filter(|&b| {
+            ends.extend(nodes.iter().copied().filter(|&b| {
                 named(b, terms)
                     && !ancestors(b).any(|a| of_node.contains_key(&a) && named(a, terms))
             }));
         }
-        required.extend(nodes.iter().copied().filter(|&b| {
-            named(b, &["tail"])
-                && !nodes
-                    .iter()
-                    .any(|&d| d != b && named(d, &["tail"]) && ancestors(d).any(|a| a == b))
-        }));
-        let mut kept: Vec<&BoneStat> = Vec::new();
-        for b in required {
-            if !kept.iter().any(|k| k.node == b && !k.tip) {
-                kept.push(of_node[&b]);
+        let tails: Vec<usize> = nodes
+            .iter()
+            .copied()
+            .filter(|&b| {
+                named(b, &["tail"])
+                    && !nodes
+                        .iter()
+                        .any(|&d| d != b && named(d, &["tail"]) && ancestors(d).any(|a| a == b))
+            })
+            .collect();
+        // prop tips and tail ends first, then the other chain ends, then the rest
+        let tier = |s: &BoneStat| {
+            if s.tip || tails.contains(&s.node) {
+                0
+            } else if ends.contains(&s.node) {
+                1
+            } else {
+                2
             }
-        }
+        };
+        // the pelvis (else the topmost measured node), then the moving nodes by tier and largest
+        // motion, 6 in all; a motion that repeats a reported one is skipped
+        let mut kept: Vec<&BoneStat> = nodes
+            .iter()
+            .copied()
+            .find(|&b| named(b, &["pelvis", "hips"]))
+            .or(nodes.first().copied())
+            .map(|b| of_node[&b])
+            .into_iter()
+            .collect();
         let mut rest: Vec<&BoneStat> = stats
             .iter()
             .filter(|s| {
-                (s.tip || stands_for.get(&s.node) == Some(&s.node))
+                (tier(s) < 2 || stands_for.get(&s.node) == Some(&s.node))
                     && (s.delta_mag >= 0.005 || s.arc_m >= 0.005)
             })
             .collect();
-        rest.sort_by(|a, b| score(b).total_cmp(&score(a)).then(a.node.cmp(&b.node)));
+        rest.sort_by(|a, b| {
+            tier(a)
+                .cmp(&tier(b))
+                .then(score(b).total_cmp(&score(a)))
+                .then(a.node.cmp(&b.node))
+        });
         for s in rest {
             if kept.len() >= 6 {
                 break;
@@ -1066,7 +1098,7 @@ pub fn analyze_clip(
     let bones_json = arr(kept_bones.iter().map(|b| {
         let mut entry = obj([
             ("bone", st(&b.label)),
-            ("peak_frame", num(b.peak_f)),
+            ("peak_f", num(b.peak_f)),
             (
                 "delta_m",
                 obj([
@@ -1076,14 +1108,12 @@ pub fn analyze_clip(
                 ]),
             ),
             ("arc_m", J::Num(round2(b.arc_m))),
-            ("peak_speed_m_s", J::Num(round2(b.peak_vel_mps))),
-            // read by tests/motion_self_correction_loop.rs; same number as peak_speed_m_s
             ("peak_vel_mps", J::Num(round2(b.peak_vel_mps))),
-            ("peak_speed_frame", num(b.peak_vel_f)),
-            ("peak_accel_m_s2", J::Num(round2(b.peak_acc_mps2))),
+            ("peak_vel_f", num(b.peak_vel_f)),
+            ("peak_acc_mps2", J::Num(round2(b.peak_acc_mps2))),
         ]);
         if let Some((jf, jm, _)) = b.jerk_spike {
-            entry["jerk_spike"] = obj([("frame", num(jf)), ("jerk_m_s3", J::Num(jm))]);
+            entry["jerk_spike"] = obj([("f", num(jf)), ("mps3", J::Num(jm))]);
         }
         entry
     }));

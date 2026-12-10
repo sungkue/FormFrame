@@ -221,30 +221,31 @@ fn bone_density_multiplier(
 }
 
 /// The request's mass model choices: `mass_preset`, `density_overrides` (node -> multiplier of
-/// the 1000 kg/m^3 base density) and `mass_overrides_kg` (node -> segment mass in kg, used as is).
+/// the 1000 kg/m^3 base density) and `mass_overrides_kg` (node -> segment mass in kg, used as is),
+/// each value with the request key that named the node (a name or `#index`).
 #[derive(Clone, Debug, Default)]
 pub struct MassOptions {
     pub preset: MassPreset,
-    pub density: BTreeMap<usize, f64>,
-    pub mass_kg: BTreeMap<usize, f64>,
+    pub density: BTreeMap<usize, (String, f64)>,
+    pub mass_kg: BTreeMap<usize, (String, f64)>,
 }
 
 impl MassOptions {
     pub fn read(m: &Model, j: &J) -> R<Self> {
-        let by_node = |field: &str| -> R<BTreeMap<usize, f64>> {
+        let by_node = |field: &str| -> R<BTreeMap<usize, (String, f64)>> {
             let mut out = BTreeMap::new();
             if j[field] != J::Null {
                 for (name, v) in j[field].obj()? {
-                    out.insert(m.id(name)?, v.f()?);
+                    out.insert(m.id(name)?, (name.clone(), v.f()?));
                 }
             }
             Ok(out)
         };
         let (density, mass_kg) = (by_node("density_overrides")?, by_node("mass_overrides_kg")?);
-        for (&node, &v) in density.iter().filter(|(n, _)| mass_kg.contains_key(n)) {
+        for (_, (key, v)) in density.iter().filter(|(n, _)| mass_kg.contains_key(n)) {
             crate::system::adjusted(
-                &format!("density_overrides.{}", m.names[node]),
-                J::Num(v),
+                &format!("density_overrides.{key}"),
+                J::Num(*v),
                 J::Null,
                 "mass_overrides_kg_set",
             );
@@ -576,7 +577,7 @@ pub fn estimate(m: &Model, rest: &World, opts: &MassOptions) -> MassModel {
         let mult = opts
             .density
             .get(&node)
-            .copied()
+            .map(|(_, v)| *v)
             .unwrap_or_else(|| bone_density_multiplier(preset, name, is_prop, has_any_prop));
         let density = mult * BASE_DENSITY_KG_M3;
 
@@ -611,7 +612,7 @@ pub fn estimate(m: &Model, rest: &World, opts: &MassOptions) -> MassModel {
         }
 
         let (mass_kg, density) = match opts.mass_kg.get(&node) {
-            Some(&kg) => (kg, kg / vol),
+            Some(&(_, kg)) => (kg, kg / vol),
             None => (
                 (vol * density).clamp(MASS_RANGE_KG[0], MASS_RANGE_KG[1]),
                 density,
@@ -646,10 +647,10 @@ pub fn estimate(m: &Model, rest: &World, opts: &MassOptions) -> MassModel {
         ("density_overrides", &opts.density),
         ("mass_overrides_kg", &opts.mass_kg),
     ] {
-        for (&node, &v) in by_node.iter().filter(|(n, _)| !bones.contains_key(n)) {
+        for (_, (key, v)) in by_node.iter().filter(|(n, _)| !bones.contains_key(n)) {
             crate::system::adjusted(
-                &format!("{field}.{}", m.names[node]),
-                J::Num(v),
+                &format!("{field}.{key}"),
+                J::Num(*v),
                 J::Null,
                 "no_mass_segment",
             );

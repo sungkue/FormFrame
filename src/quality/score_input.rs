@@ -61,7 +61,27 @@ pub(super) struct Setup {
 impl Setup {
     pub(super) fn read(m: &Model, j: &J) -> R<Self> {
         let gate_mode = crate::gate::is_gate(j);
-        let thresholds = load_thresholds(j)?;
+        let mut thresholds = load_thresholds(j)?;
+        // Detections the bundled table leaves unrated: judged by a built-in bound only where the
+        // gate judged them (mesh penetration also when the request sets mesh_penetration); a
+        // request entry for the key, null included, wins.
+        for (metric, fails) in [
+            ("mesh_penetration_cm", true),
+            ("fall", true),
+            ("popping", false),
+            ("floating", false),
+            ("com_drift", false),
+        ] {
+            let built_in =
+                gate_mode || metric == "mesh_penetration_cm" && j["mesh_penetration"] != J::Null;
+            if built_in && !thresholds.obj()?.contains_key(metric) {
+                let mut bound = obj([("warn", J::Num(0.)), ("direction", st("max"))]);
+                if fails {
+                    bound["fail"] = J::Num(0.);
+                }
+                thresholds[metric] = bound;
+            }
+        }
         // per-frame gate records start above a metric's warn bound; an unrated metric records none
         let warn_of = |metric: &str| thresholds[metric]["warn"].opt_f(f64::INFINITY);
         let warn = Warns {
@@ -93,8 +113,14 @@ impl Setup {
             .collect::<R<Vec<_>>>()?;
         let fps = rate(&j["fps"], 30.)?;
         let n = (clip.duration * fps).round() as usize + 1;
+        // score keeps one world pose per frame; within the old 36001-frame cap it always fit
         if n > 36001 {
-            return fail("clip exceeds QA frame limit");
+            crate::dynamics::check_track_size(
+                "score (one world pose per frame)",
+                n as f64,
+                m.rest.len() * std::mem::size_of::<M>(),
+                "lower fps",
+            )?;
         }
         let units = cfg["meters_per_unit"].opt_f(1.)?;
         if units <= 0. {

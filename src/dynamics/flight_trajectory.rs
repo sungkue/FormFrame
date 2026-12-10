@@ -158,7 +158,6 @@ impl InMemoryFlightTrack {
                 )
             };
             row["shoot_converged"] = J::Bool(c.converged());
-            row["target_reached"] = J::Bool(c.converged());
             row["target_miss_m"] = finite(c.error);
             row["target_tolerance_m"] = J::Num(c.tolerance);
             row["shoot_iterations"] = crate::json::num(self.shoot.iterations);

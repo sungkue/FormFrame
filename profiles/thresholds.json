@@ -65,31 +65,9 @@
     "unit": "px",
     "direction": "max"
   },
-  "mesh_penetration_cm": {
-    "warn": 0,
-    "fail": 0,
-    "direction": "max"
-  },
   "grip_failed_frames": {
     "warn": 0,
     "fail": 0,
-    "direction": "max"
-  },
-  "fall": {
-    "warn": 0,
-    "fail": 0,
-    "direction": "max"
-  },
-  "popping": {
-    "warn": 0,
-    "direction": "max"
-  },
-  "floating": {
-    "warn": 0,
-    "direction": "max"
-  },
-  "com_drift": {
-    "warn": 0,
     "direction": "max"
   },
   "pose_diff_deg": {
