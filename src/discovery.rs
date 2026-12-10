@@ -1213,7 +1213,7 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
     out.insert("op".into(), st(op));
     if let Some(d) = dom {
         out.insert("domain".into(), st(d.id));
-        out.insert("doc".into(), st(d.doc));
+        out.insert("doc".into(), doc_of(op, d.doc, fields));
     }
     if let Some(list) = fields {
         out.insert("filtered_fields".into(), arr(list.iter().map(|f| st(f))));
@@ -1531,10 +1531,13 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
     let full = describe_op(op, None, with_result)?;
     let (schema, defs) = (&full["schema"], &full["$defs"]);
     let mut out = BTreeMap::new();
-    for k in ["op", "domain", "doc"] {
+    for k in ["op", "domain"] {
         if full[k] != J::Null {
             out.insert(k.to_owned(), full[k].clone());
         }
+    }
+    if let Ok(doc) = full["doc"].s() {
+        out.insert("doc".to_owned(), doc_of(op, doc, fields));
     }
     match fields {
         Some(list) if !list.is_empty() => {
@@ -1578,6 +1581,36 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
         )),
     );
     Ok(J::Obj(out))
+}
+
+/// `shot` fields documented outside the lookdev doc, by dotted path (a sub-path goes with its field).
+const SHOT_FIELD_DOCS: [(&str, &str); 4] = [
+    ("script", "docs/ai/cinematic.md"),
+    ("actors.stage", "docs/ai/cinematic.md"),
+    ("coverage", "docs/ai/cinematic.md"),
+    ("ui", "docs/ai/ui.md"),
+];
+
+/// The doc of `op`'s asked `fields`: `domain_doc` without fields, else the distinct docs of the fields in order (one:
+/// a string, several: an array).
+fn doc_of<'a>(op: &str, domain_doc: &'a str, fields: Option<&[String]>) -> J {
+    let mut docs: Vec<&'a str> = Vec::new();
+    for f in fields.unwrap_or_default() {
+        let doc = SHOT_FIELD_DOCS
+            .iter()
+            .find(|(p, _)| {
+                op == "shot" && f.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('.'))
+            })
+            .map_or(domain_doc, |(_, d)| d);
+        if !docs.contains(&doc) {
+            docs.push(doc);
+        }
+    }
+    match docs[..] {
+        [] => st(domain_doc),
+        [one] => st(one),
+        _ => arr(docs.into_iter().map(st)),
+    }
 }
 
 /// Tree-shaken JSON Schema slice covering all ops in a domain.
