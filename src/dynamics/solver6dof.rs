@@ -1250,6 +1250,24 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
     )
 }
 
+/// RK4 sub-steps per DT step so that h·λ <= 1 for the stiffest aero rate λ at this state: the
+/// drag/lift rate ρ·|v|·A·(cd + cl)/m (a light plate's drag time constant is shorter than DT) and the
+/// pitch/yaw spring sqrt(q̄·A·|cm|/I). Explicit RK4 diverges past h·λ ≈ 2.8.
+fn substeps(cfg: &SolverConfig, st: &State6) -> usize {
+    const MAX: f64 = 4096.0;
+    let rho = atmo_density(cfg, st.pos);
+    let a = &cfg.aero;
+    let v = (st.vel - a.wind).len();
+    let cl = a.cl0.abs() + a.cl_alpha.abs() * a.stall_rad;
+    let lin = rho * v * a.wing_area * (a.cd0 + a.k_ind * cl * cl + cl + a.cy_beta.abs())
+        / st.mass.max(1e-3);
+    let i_min = cfg.inertia.0.min(cfg.inertia.1).min(cfg.inertia.2);
+    let rot =
+        (0.5 * rho * v * v * a.wing_area * (a.cm_alpha.abs() + a.cn_beta.abs()) / i_min).sqrt();
+    // NaN (a diverged state) takes one step and is reported below
+    ((lin.max(rot) * DT).ceil().clamp(1.0, MAX) as usize).max(1)
+}
+
 pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> {
     let t0 = j["t0"].opt_f(0.0)?;
     if !t0.is_finite() || t0 < 0.0 {
@@ -1309,27 +1327,37 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         if h <= 1e-12 {
             break;
         }
-        let s2 = State6::step_combine(state, k1, 0.5 * h);
-        let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * h);
-        let s3 = State6::step_combine(state, k2, 0.5 * h);
-        let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * h);
-        let s4 = State6::step_combine(state, k3, h);
-        let (k4, _, _) = eval_derivs(&cfg, s4, t + h);
+        let n = substeps(&cfg, &state);
+        let h = h / n as f64;
+        for i in 0..n {
+            let t = t + i as f64 * h;
+            let k1 = if i == 0 {
+                k1
+            } else {
+                eval_derivs(&cfg, state, t).0
+            };
+            let s2 = State6::step_combine(state, k1, 0.5 * h);
+            let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * h);
+            let s3 = State6::step_combine(state, k2, 0.5 * h);
+            let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * h);
+            let s4 = State6::step_combine(state, k3, h);
+            let (k4, _, _) = eval_derivs(&cfg, s4, t + h);
 
-        state = State6 {
-            pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
-            vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
-            q: Q(
-                state.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
-                state.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
-            )
-            .unit(),
-            omega: state.omega
-                + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
-            mass: (state.mass
-                + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
-                .max(cfg.dry_mass),
-        };
+            state = State6 {
+                pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
+                vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
+                q: Q(
+                    state.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
+                    state.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
+                )
+                .unit(),
+                omega: state.omega
+                    + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
+                mass: (state.mass
+                    + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
+                    .max(cfg.dry_mass),
+            };
+        }
     }
 
     // O(1) on success; scans the samples only to name where a run diverged
