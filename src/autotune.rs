@@ -5,17 +5,17 @@ use crate::contract_types::{
     LedgerVerdict, ParamSpec, PatchFragment, ProbeReport, ProbeViolation, RenderAttempt,
     atomic_write, shard_id_hex,
 };
-use crate::explore::{CellEval, explore, sheet_path};
+use crate::explore::{
+    CellEval, PATCH_REJECTED, RENDER_FAILED, cell_size, explore, rejected_name, sheet_path,
+};
 use crate::image::Image;
 use crate::img_decode::decode_png_rgba;
 use crate::json::{J, arr, obj, st};
 use crate::ledger::{SessionLedger, compute_structure_hash, ledger_path, scene_key};
-use crate::override_merge::{load_overrides, overlay, set_path};
+use crate::override_merge::{check_patch, load_overrides, overlay};
 use crate::{R, ext, fail, probe, shader_contract};
 use std::path::{Path, PathBuf};
 
-/// Long edge of a coarse-proxy explore cell (sheet tiles are 256 px wide).
-const PROXY_EDGE: f64 = 256.0;
 /// Shards idle longer than this are pruned on the next run.
 const STALE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Numeric job fields that are framing / bookkeeping, not look parameters.
@@ -23,6 +23,8 @@ const NOT_TUNABLE: &[&str] = &[
     "width",
     "height",
     "frame",
+    "start_frame",
+    "end_frame",
     "start",
     "end",
     "fps",
@@ -251,12 +253,18 @@ fn gate(
             return fail("--pick-cell needs --out-patch <path>");
         };
         let src = dir.join(format!("cell-{cell}.patch.json"));
-        let bytes = std::fs::read(&src).map_err(|e| match cell_count(&dir) {
-            Some(k) if cell > k => format!(
-                "invalid cell {cell}: last explore sweep for this scene/scope has cells 1..={k}"
-            ),
-            Some(_) => format!("explore cell {cell} unreadable ({}): {e}", src.display()),
-            None => "no explore sweep for this scene/scope yet; run explore first".to_string(),
+        let bytes = std::fs::read(&src).map_err(|e| {
+            let why = std::fs::read_to_string(dir.join(rejected_name(cell)));
+            match (why, cell_count(&dir)) {
+                (Ok(why), _) => format!("explore cell {cell} has no patch: {why}"),
+                (_, Some(k)) if cell > k => format!(
+                    "invalid cell {cell}: last explore sweep for this scene/scope has cells 1..={k}"
+                ),
+                (_, Some(_)) => {
+                    format!("explore cell {cell} unreadable ({}): {e}", src.display())
+                }
+                (_, None) => "no explore sweep for this scene/scope yet; run explore first".to_string(),
+            }
         })?;
         atomic_write(out, &bytes)?;
         return Ok(obj([(
@@ -363,7 +371,8 @@ fn gate(
     let Ok(frame) = load_frame(&png) else {
         return Ok(res);
     };
-    let report = shot_report(&res, &specs).unwrap_or_default();
+    let mut report = shot_verdict(&res).unwrap_or_default();
+    report.suggested_patches = suggest(job, &report, &specs, &integers);
     if !report.suggested_patches.is_empty() {
         res["suggested_patches"] = report.to_json()["suggested_patches"].clone();
     }
@@ -383,7 +392,7 @@ fn gate(
         params,
         residual,
         objective: luma_contrast(&frame),
-        side_effect: report.violations.iter().map(|v| v.score).sum(),
+        side_effect: probe::severity(&report),
     });
     std::fs::create_dir_all(&dir)?;
     if step == prev {
@@ -598,15 +607,34 @@ fn load_frame(p: &Path) -> R<Frame> {
     })
 }
 
-/// The shot's own probe verdict (judged in-process on its frame buffers) plus patches for the tunable params.
-fn shot_report(res: &J, specs: &[ParamSpec]) -> Option<ProbeReport> {
-    let violations = probe::parse_violations(&res["result"]["probe"])?;
-    let params: Vec<(ParamSpec, f32)> = specs.iter().map(|s| (s.clone(), s.default)).collect();
-    let suggested_patches = probe::suggest_patches(&violations, &params);
+/// The shot's own probe verdict, judged in-process on its frame buffers.
+fn shot_verdict(res: &J) -> Option<ProbeReport> {
     Some(ProbeReport {
-        violations,
-        suggested_patches,
+        violations: probe::parse_violations(&res["result"]["probe"])?,
+        suggested_patches: Vec::new(),
     })
+}
+
+/// Probe patches for the tunable params that `job` can take (`check_patch`); integer fields get whole values.
+fn suggest(
+    job: &J,
+    report: &ProbeReport,
+    specs: &[ParamSpec],
+    integers: &[String],
+) -> Vec<crate::contract_types::SuggestedPatch> {
+    let params: Vec<(ParamSpec, f32)> = specs.iter().map(|s| (s.clone(), s.default)).collect();
+    let admit = |name: &str, to: f32| {
+        let to = if integers.iter().any(|n| n == name) {
+            to.round()
+        } else {
+            to
+        };
+        let patch = [(name.to_string(), J::Num(to as f64))];
+        check_patch(job, &patch, &crate::validate::request)
+            .is_ok()
+            .then_some(to)
+    };
+    probe::suggest_patches(&report.violations, &params, &admit)
 }
 
 fn residual(a: &Frame, b: &Frame) -> Option<f32> {
@@ -680,6 +708,7 @@ fn run_explore(
     for n in 1..=9 {
         let _ = std::fs::remove_file(dir.join(format!("cell-{n}.png")));
         let _ = std::fs::remove_file(dir.join(format!("cell-{n}.patch.json")));
+        let _ = std::fs::remove_file(dir.join(rejected_name(n)));
     }
     let snap = |name: &str, v: f32| {
         if integers.iter().any(|n| n == name) {
@@ -688,40 +717,44 @@ fn run_explore(
             v
         }
     };
-    let (w, h) = (
+    let tile = cell_size(
         job["width"].f().unwrap_or(960.0),
         job["height"].f().unwrap_or(540.0),
     );
-    let s = (PROXY_EDGE / w.max(h)).min(1.0);
+    let failed = |code, detail| CellEval {
+        report: ProbeReport {
+            violations: vec![ProbeViolation {
+                code,
+                score: 1.0,
+                detail,
+            }],
+            suggested_patches: vec![],
+        },
+        objective: f32::MIN,
+        thumb: None,
+    };
     let mut cell = 0usize;
     let mut eval = |params: &[(String, f32)]| -> CellEval {
         cell += 1;
-        let mut j = job.clone();
-        for (k, v) in params {
-            set_path(&mut j, k, J::Num(snap(k, *v) as f64));
-        }
-        j["width"] = J::Num((w * s).round().max(16.0));
-        j["height"] = J::Num((h * s).round().max(16.0));
+        // The cell renders exactly job + its exported patch (the axis values), after the patch rule passes.
+        let patch: Vec<(String, J)> = params
+            .iter()
+            .filter(|(k, _)| axes.iter().any(|a| &a.name == k))
+            .map(|(k, v)| (k.clone(), J::Num(snap(k, *v) as f64)))
+            .collect();
+        let mut j = match check_patch(job, &patch, &crate::validate::request) {
+            Ok(j) => j,
+            Err(why) => return failed(PATCH_REJECTED, why),
+        };
+        j["width"] = J::Num(tile.0 as f64);
+        j["height"] = J::Num(tile.1 as f64);
         j["output"] = st(&dir.join(format!("cell-{cell}.png")).to_string_lossy());
         let shot = send(&j)
             .ok()
-            .and_then(|r| Some((shot_report(&r, axes)?, load_frame(&first_png(&r)?).ok()?)));
+            .and_then(|r| Some((shot_verdict(&r)?, load_frame(&first_png(&r)?).ok()?)));
         let Some((report, f)) = shot else {
-            let report = ProbeReport {
-                violations: vec![ProbeViolation {
-                    code: "RENDER_FAILED",
-                    score: 1.0,
-                    detail: String::new(),
-                }],
-                suggested_patches: vec![],
-            };
-            return CellEval {
-                report,
-                score: f32::MIN,
-                thumb: None,
-            };
+            return failed(RENDER_FAILED, String::new());
         };
-        let score = luma_contrast(&f) - report.violations.iter().map(|v| v.score).sum::<f32>();
         let mut thumb = Image::new(f.w, f.h);
         thumb.rgb = f
             .rgba
@@ -730,11 +763,11 @@ fn run_explore(
             .collect();
         CellEval {
             report,
-            score,
+            objective: luma_contrast(&f),
             thumb: Some(thumb),
         }
     };
-    let mut result = explore(base, axes, &mut eval);
+    let mut result = explore(base, axes, tile, &mut eval);
     // Report exactly what was rendered: integer schema fields were snapped for each cell.
     for cell in &mut result.cells {
         for (k, v) in cell.iter_mut() {
@@ -781,34 +814,77 @@ mod tests {
     const GLSL: &str = "uniform float time;\nuniform float glow_gain;\nuniform float falloff_exp;\nvoid main() { float a = glow_gain * pow(time, falloff_exp); }\n";
 
     fn job() -> J {
-        parse(br#"{"op":"shot","width":64,"height":64,"exhaust_glow":{"glow_gain":3.0,"falloff_exp":2.0},"bloom":{"intensity":0.45}}"#).unwrap()
+        parse(br#"{"op":"shot","model":"m.glb","width":64,"height":64,"exhaust_glow":{"glow_gain":3.0,"falloff_exp":2.0},"bloom":{"intensity":0.45}}"#).unwrap()
     }
 
     #[test]
     fn undeclared_hook_glsl_is_reflected_and_shot_halo_verdict_gets_patches() {
         let mut reg = ExtensionRegistry::new();
         reg.register_render(Exhaust(GLSL));
-        let (specs, _) = with_test_registry(reg, || tunable_specs(&job()).unwrap());
-        let gain = specs
-            .iter()
-            .find(|s| s.name == "exhaust_glow.glow_gain")
-            .expect("reflected uniform");
-        assert!(gain.log_scale && gain.default == 3.0);
-        assert!(!specs.iter().any(|s| s.name.ends_with("time")));
-        assert!(
-            specs.iter().any(|s| s.name == "bloom.intensity"),
-            "job leaves are tunable too"
-        );
+        let j = shot_to(Path::new("o.png"));
+        with_test_registry(reg, || {
+            let (specs, integers) = tunable_specs(&j).unwrap();
+            let gain = specs
+                .iter()
+                .find(|s| s.name == "exhaust_glow.glow_gain")
+                .expect("reflected uniform");
+            assert!(gain.log_scale && gain.default == 3.0);
+            assert!(!specs.iter().any(|s| s.name.ends_with("time")));
+            assert!(
+                specs.iter().any(|s| s.name == "bloom.intensity"),
+                "job leaves are tunable too"
+            );
+            let res = parse(
+                br#"{"result":{"probe":{"CHROMATIC_SKEW":0.4,"ISOTROPIC_HALO_BLEED":1.1}}}"#,
+            )
+            .unwrap();
+            let report = shot_verdict(&res).unwrap();
+            let codes: Vec<&str> = report.violations.iter().map(|v| v.code).collect();
+            assert!(
+                codes.contains(&"CHROMATIC_SKEW") && codes.contains(&"ISOTROPIC_HALO_BLEED"),
+                "{codes:?}"
+            );
+            let patches = suggest(&j, &report, &specs, &integers);
+            assert!(!patches.is_empty() && patches.len() <= 2, "{patches:?}");
+        });
+    }
+
+    #[test]
+    fn probe_patches_go_where_the_job_takes_them() {
+        // exposure is keyed from frame 0, so the static value never renders: the patch goes to the key
+        let j = parse(
+            br#"{"op":"shot","model":"m.glb","output":"o.png","frame":0,"exposure":1.5,
+            "light_keys":[{"frame":0,"exposure":1.5}],"bloom":{"radius":9}}"#,
+        )
+        .unwrap();
+        let (specs, integers) = tunable_specs(&j).unwrap();
         let res =
-            parse(br#"{"result":{"probe":{"CHROMATIC_SKEW":0.4,"ISOTROPIC_HALO_BLEED":1.1}}}"#)
+            parse(br#"{"result":{"probe":{"HIGHLIGHT_CLIPPED":0.3,"ISOTROPIC_HALO_BLEED":1.1}}}"#)
                 .unwrap();
-        let report = shot_report(&res, &specs).unwrap();
-        let codes: Vec<&str> = report.violations.iter().map(|v| v.code).collect();
-        assert!(
-            codes.contains(&"CHROMATIC_SKEW") && codes.contains(&"ISOTROPIC_HALO_BLEED"),
-            "{codes:?}"
-        );
-        assert!(!report.suggested_patches.is_empty() && report.suggested_patches.len() <= 2);
+        let patches = suggest(&j, &shot_verdict(&res).unwrap(), &specs, &integers);
+        let params: Vec<&str> = patches.iter().map(|p| p.param.as_str()).collect();
+        // the halo rule's `exp` (an exponent) no longer raises exposure; it shrinks the radius instead
+        assert_eq!(params, ["light_keys.0.exposure", "bloom.radius"]);
+        assert!(patches[0].to < patches[0].from);
+        // an integer field is offered a whole value the job accepts (9 x 0.75 = 6.75 -> 7)
+        assert_eq!(patches[1].to, 7.0);
+    }
+
+    #[test]
+    fn exposure_sweeps_one_stop_each_way() {
+        // #AN: exposure 0.58 used to sweep 0.145 / 2.12 / 4.10 (a linear exponent axis from 0.145 to 12)
+        let j = parse(br#"{"op":"shot","model":"m.glb","output":"o.png","exposure":0.58,"bloom":{"intensity":0.4}}"#)
+            .unwrap();
+        let (specs, _) = tunable_specs(&j).unwrap();
+        let exposure = specs.iter().find(|s| s.name == "exposure").unwrap();
+        assert!(exposure.log_scale, "{exposure:?}");
+        let r = explore(&[], std::slice::from_ref(exposure), (16, 16), &mut |_| CellEval {
+            report: ProbeReport::default(),
+            objective: 0.0,
+            thumb: None,
+        });
+        let v = r.axis_values[0];
+        assert!((v[0] - 0.29).abs() < 1e-5 && v[1] == 0.58 && (v[2] - 1.16).abs() < 1e-5, "{v:?}");
     }
 
     #[test]
@@ -826,7 +902,7 @@ mod tests {
         let mut leaves = Vec::new();
         numeric_leaves(&j, "", &mut leaves);
         assert!(leaves.iter().all(|(n, _)| n != "width"));
-        set_path(&mut j, "exhaust_glow.glow_gain", J::Num(1.5));
+        crate::override_merge::set_path(&mut j, "exhaust_glow.glow_gain", J::Num(1.5));
         assert_eq!(j["exhaust_glow"]["glow_gain"].f().unwrap(), 1.5);
     }
 
