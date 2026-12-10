@@ -164,6 +164,30 @@ fn motion_world_force_ignores_actor_rotation_and_scale() {
 }
 
 #[test]
+fn the_same_offset_only_translates_both_moving_solves() {
+    // Both coast at 2 m/s along -Z for 2 s from the same offset and attitude, the motion one also
+    // spinning 90 deg/s about Y: the offset stays a world translation and turns with neither attitude.
+    let place = r#""offset":[5,0,0],"rot_deg":[0,90,0]"#;
+    let t = trajectory(
+        "sixdof_same_offset",
+        &format!(
+            r#"{{"model":"@GLB","label":"motion",{place},"motion_6dof":{{"duration_s":2,"vel":[0,0,-2],"omega_deg_s":[0,90,0]}}}},
+            {{"model":"@GLB","label":"flight",{place},"flight_6dof":{{"duration_s":2,"dry_mass_kg":1,"velocity":[0,0,-2]}}}}"#
+        ),
+    )
+    .unwrap();
+    for label in ["motion", "flight"] {
+        for (frame, z) in [(0, 0.0), (10, -2.0), (20, -4.0)] {
+            assert!(
+                near(pos(&t, label, frame), [5.0, 0.0, z], 1e-6),
+                "{label} frame {frame}: {:?}",
+                pos(&t, label, frame)
+            );
+        }
+    }
+}
+
+#[test]
 fn conflicting_6dof_placement_is_rejected() {
     let both_rot = trajectory(
         "sixdof_rot_twice",

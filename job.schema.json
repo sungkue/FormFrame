@@ -16575,7 +16575,7 @@
         "rot_deg": { "$ref": "#/$defs/shot_vector", "description": "Initial attitude, Euler degrees applied Z*Y*X like actor rot_deg (the actor rot_deg fills this). launch_dir, if given, then turns the nose onto it keeping this roll." },
         "position": { "$ref": "#/$defs/shot_vector", "description": "Start position (m), world axes; the actor offset is added." },
         "velocity": { "$ref": "#/$defs/shot_vector", "description": "Start velocity (m/s), world." },
-        "launch_dir": { "$ref": "#/$defs/shot_vector", "description": "World direction the nose (forward_axis) points at t=0 and the initial thrust axis; target shooting pitches it. Default: rot_deg applied to forward_axis ([0,1,0] with defaults)." },
+        "launch_dir": { "$ref": "#/$defs/shot_vector", "description": "World direction the nose (forward_axis) points at t=0 and the initial thrust axis; target shooting pitches it, and the attitude PD holds that aim for the whole flight (flight_6dof has no attitude_mode; motion_6dof has prograde, retrograde, radial, normal and hold). Default: rot_deg applied to forward_axis ([0,1,0] with defaults)." },
         "dry_mass_kg": { "type": "number", "exclusiveMinimum": 0 },
         "fuel_mass_kg": { "type": "number", "minimum": 0, "default": 0, "description": "Propellant (kg) burnt at thrust_n/(isp_s*9.80665) kg/s; thrust_n > 0 needs it > 0." },
         "thrust_n": { "type": "number", "minimum": 0, "default": 0, "description": "Full-throttle thrust (N) along the nose; needs fuel_mass_kg > 0." },
@@ -16634,7 +16634,7 @@
       "description": "Omnidirectional 120Hz RK4 6-DOF rigid-body, aerodynamic, orbital, and runway physics solver. As shot motion_6dof it drives the actor like flight_6dof: world = translate(actor offset) * solve(t) * scale(actor scale); the actor rot_deg is the initial attitude (same as rot_deg here; give it once), so world fields stay world axes and the actor offset only translates the whole solve. As clip-edit solve_6dof it drives one bone. A field the chosen kind does not read is an error. Its report (shot motion_6dof_report[], clip-edit solve_6dof_report) carries bodies[] (min_altitude_m, impact_t_s per gravity body); a track that goes below a gravity body's surface adds a line to the result warnings, since no surface stops it there.",
       "properties": {
         "kind": {
-          "description": "free_6dof: commands drive everything (default). orbital: orbit around body_pos or gravity_bodies[0], attitude from the top-level fields plus optional commands. runway_takeoff, glideslope_landing, reentry: built-in command programs; they take no commands.",
+          "description": "free_6dof: commands drive everything (default). orbital: orbit around body_pos or gravity_bodies[0], attitude from the top-level fields plus optional commands. runway_takeoff, glideslope_landing, reentry: built-in command programs; they take no commands (reentry with retrograde flies heat shield first).",
           "enum": [
             "free_6dof",
             "orbital",
@@ -16740,7 +16740,7 @@
           "maxItems": 3
         },
         "rot_deg": {
-          "description": "Initial attitude, Euler degrees applied Z*Y*X like actor rot_deg (as motion_6dof the actor rot_deg fills this); overrides the attitude the preset kinds compute.",
+          "description": "Initial attitude, Euler degrees applied Z*Y*X like actor rot_deg (as motion_6dof the actor rot_deg fills this). Without it a preset kind starts at the attitude its first command aims at (orbital: prograde if that aims nowhere); free_6dof starts unrotated.",
           "type": "array",
           "items": { "type": "number" },
           "minItems": 3,
@@ -16832,14 +16832,17 @@
         "eccentricity": { "type": "number", "minimum": 0, "maximum": 0.95 },
         "inclination_deg": { "type": "number" },
         "start_angle_deg": { "type": "number" },
-        "retrograde": { "type": "boolean" },
+        "retrograde": { "type": "boolean", "description": "orbital: orbit the other way (the start velocity is reversed); the attitude still follows attitude_mode. reentry: fly heat shield first, the program's nose alpha_deg above the reversed velocity (180 - alpha_deg off it) instead of above the velocity." },
         "attitude_mode": {
-          "description": "free_6dof and orbital: attitude before the first command, which commands keep until they name another (orbital default prograde, free_6dof default free).",
+          "description": "free_6dof and orbital: attitude before the first command, which commands keep until they name another (orbital default prograde, free_6dof default free). The nose (forward_axis) aims along the velocity (prograde), against it (retrograde), alpha_deg above it (velocity_alpha), away from gravity_bodies[0] or the orbital central body, +Y without one (radial), along radial x velocity, the orbit normal (normal), at yaw_deg/pitch_deg (horizon; world-level: +Y up and yaw about world +Y even near a gravity body) or along target_dir (target_dir); hold damps the rotation and keeps the attitude it settles at; free applies no control torque. The body up leans away from gravity_bodies[0] (+Y without one) and bank_deg rolls about the nose; a nose along that up (radial) turns onto its aim by the shortest arc, keeping the roll. Under 0.01 m/s (the velocity modes), with the velocity along the radial (normal) or a zero target_dir the mode has no aim and holds. The PD (kp_att, kd_att) follows the aim's own turn rate, so a turning aim (orbit, curved path) is tracked without lag.",
           "enum": [
             "free",
+            "hold",
             "prograde",
             "retrograde",
             "velocity_alpha",
+            "radial",
+            "normal",
             "horizon",
             "target_dir"
           ]
@@ -16851,9 +16854,9 @@
           "minItems": 3,
           "maxItems": 3
         },
-        "yaw_deg": { "type": "number", "description": "Heading (deg about +Y, 0 = -Z): the preset kinds' heading; free_6dof/orbital horizon-mode yaw." },
+        "yaw_deg": { "type": "number", "description": "Heading (deg): forward_axis flattened onto the horizontal (-Z for a +y/-y nose) turned about +Y like rot_deg's Y, so 0 keeps the authored heading (the default -z nose: 0 = -Z, 90 = -X). A target heading, not a turn rate: horizon mode turns the nose to it and holds it. The preset kinds' heading; free_6dof/orbital horizon-mode yaw." },
         "bank_deg": { "type": "number", "description": "Bank (deg) about the nose. Read by free_6dof, orbital, runway_takeoff, reentry." },
-        "alpha_deg": { "type": "number", "description": "Angle of attack (deg) for velocity_alpha. Read by free_6dof, orbital, reentry." },
+        "alpha_deg": { "type": "number", "description": "Angle of attack (deg): velocity_alpha pitches the nose this far above the velocity, toward the body up (reentry with retrograde: above the reversed velocity). Read by free_6dof, orbital, reentry." },
         "vr_m_s": { "type": "number", "minimum": 0 },
         "climb_alpha_deg": { "type": "number" },
         "glideslope_deg": { "type": "number" },
@@ -16900,21 +16903,25 @@
                 "maxItems": 3
               },
               "attitude_mode": {
+                "description": "The top-level attitude_mode modes.",
                 "enum": [
                   "free",
+                  "hold",
                   "prograde",
                   "retrograde",
                   "velocity_alpha",
+                  "radial",
+                  "normal",
                   "horizon",
                   "target_dir"
                 ]
               },
-              "pitch_deg": { "type": "number" },
+              "pitch_deg": { "type": "number", "description": "horizon: nose angle (deg) above the horizontal." },
               "bank_deg": { "type": "number" },
-              "yaw_deg": { "type": "number" },
+              "yaw_deg": { "type": "number", "description": "horizon: target heading (deg), as the top-level yaw_deg." },
               "alpha_deg": { "type": "number" },
               "target_dir": {
-                "description": "World direction the nose (forward_axis) aims in attitude_mode target_dir.",
+                "description": "World direction the nose (forward_axis) aims in attitude_mode target_dir; between keys it turns along the great circle.",
                 "type": "array",
                 "items": { "type": "number" },
                 "minItems": 3,
