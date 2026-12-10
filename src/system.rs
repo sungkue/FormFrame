@@ -132,6 +132,9 @@ pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
             .clamp(512 << 20, 8usize << 30),
     }
 }
+/// Set once by a standalone init that could not share the CPU cap pool; reported in metrics.warnings.
+#[allow(dead_code)]
+static CAP_WARNING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[allow(dead_code)]
 pub fn effective_cpu_cap(cpu_pct: Option<usize>) -> Option<usize> {
     Some(cpu_pct.unwrap_or(DEFAULT_CPU_PCT)).filter(|pct| *pct < 100)
@@ -298,22 +301,37 @@ mod win {
                     return Err(std::io::Error::last_os_error().into());
                 }
             }
-            let cap = effective_cpu_cap(cpu_pct);
-            if standalone && cap.is_none() {
-                return Ok(());
-            }
-            let name = cap.filter(|_| standalone).map(|pct| {
-                format!("Local\\FormFrameStandalonePool-{pct}\0")
-                    .encode_utf16()
-                    .collect::<Vec<_>>()
+        }
+        let cap = effective_cpu_cap(cpu_pct);
+        if !standalone {
+            return join_job(None, true, cap).map_err(Into::into);
+        }
+        let Some(pct) = cap else { return Ok(()) };
+        // A process already inside another job cannot join a pool whose members live outside that
+        // job's hierarchy (AssignProcessToJobObject: access denied), so the pool is best effort.
+        let pool = format!("Local\\FormFrameStandalonePool-{pct}");
+        if let Err(pool) = join_job(Some(&pool), false, cap) {
+            let _ = CAP_WARNING.set(match join_job(None, false, cap) {
+                Ok(()) => format!(
+                    "CPU cap pool unavailable ({pool}); capped this process alone at {pct}%"
+                ),
+                Err(own) => format!("CPU cap not applied ({pool}; {own}); running uncapped"),
             });
+        }
+        Ok(())
+    }
+    /// Creates or opens the job, applies its limits and puts this process in it; the error names the failed call.
+    fn join_job(name: Option<&str>, kill_on_close: bool, cap: Option<usize>) -> Result<(), String> {
+        use std::os::windows::io::FromRawHandle;
+        let step = |call: &str| format!("{call}: {}", std::io::Error::last_os_error());
+        let name = name.map(|n| format!("{n}\0").encode_utf16().collect::<Vec<_>>());
+        unsafe {
             let j = CreateJobObjectW(null_mut(), name.as_ref().map_or(null(), |n| n.as_ptr()));
             if j.is_null() {
-                return Err(std::io::Error::last_os_error().into());
+                return Err(step("CreateJobObjectW"));
             }
-            use std::os::windows::io::FromRawHandle;
             let handle = OwnedHandle::from_raw_handle(j);
-            if !standalone {
+            if kill_on_close {
                 let mut info: Extended = zeroed();
                 info.basic.flags = 0x2000;
                 if SetInformationJobObject(
@@ -323,7 +341,7 @@ mod win {
                     size_of::<Extended>() as u32,
                 ) == 0
                 {
-                    return Err(std::io::Error::last_os_error().into());
+                    return Err(step("SetInformationJobObject(limits)"));
                 }
             }
             if let Some(pct) = cap {
@@ -331,11 +349,11 @@ mod win {
                 if SetInformationJobObject(j, 15, rate.as_ptr().cast(), size_of_val(&rate) as u32)
                     == 0
                 {
-                    return Err(std::io::Error::last_os_error().into());
+                    return Err(step("SetInformationJobObject(cpu rate)"));
                 }
             }
-            if AssignProcessToJobObject(j, p) == 0 {
-                return Err(std::io::Error::last_os_error().into());
+            if AssignProcessToJobObject(j, GetCurrentProcess()) == 0 {
+                return Err(step("AssignProcessToJobObject"));
             }
             std::mem::forget(handle);
         }
@@ -768,7 +786,7 @@ pub fn end() -> J {
         sample(&mut m, true);
         let dt = m.start.elapsed().as_secs_f64();
         let avg = (total_cpu(&m) - m.initial) * 100. / dt.max(1e-6);
-        let mut warnings = vec![];
+        let mut warnings: Vec<J> = CAP_WARNING.get().map(|w| st(w)).into_iter().collect();
         let limit = CPU_LIMIT.load(std::sync::atomic::Ordering::Relaxed) as f64 * 100.;
         if avg > limit || m.peak > limit {
             warnings.push(st("sampled CPU exceeds configured core budget"))
