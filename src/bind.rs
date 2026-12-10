@@ -1137,11 +1137,27 @@ pub fn resolve(
     let (spec, defs) = crate::validate::op_schema(op)?;
     let mut found = Found::default();
     walk(j, spec, defs, &mut vec![], &mut found);
-    let script_named = j["script"]
-        .list()
-        .unwrap_or(&[])
-        .iter()
-        .any(|s| s["at"].s().is_ok() || s["on"].s().is_ok());
+    let script = j["script"].list().unwrap_or(&[]);
+    let full = matches!(mode, Mode::Full);
+    if !full {
+        // a plan loads no models, so its throws fly nowhere: say so instead of looking clean
+        for (k, _) in script
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s["do"] == st("throw"))
+        {
+            crate::system::input_warning(format!(
+                "script.{k}: a batch dry run loads no models, so this throw's flight (miss_m, \
+                 target_not_reached) is not solved; dry-run the shot alone to measure it"
+            ));
+        }
+    }
+    // a leaf dry run plans the script as the run does (it refuses what the run refuses and reports
+    // the throw flights it solves), named marks or not
+    let script_named = (full && j["dry_run"] == J::Bool(true) && !script.is_empty())
+        || script
+            .iter()
+            .any(|s| s["at"].s().is_ok() || s["on"].s().is_ok());
     let list_marks = found.lists.iter().any(|l| {
         get(j, &l.path)
             .list()
