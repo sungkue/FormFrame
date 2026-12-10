@@ -267,6 +267,7 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         Some(2),
         r#"{
           "op": "shot", "readability_report": true,
+          "readability_thresholds": {"min_figure_ground_contrast": 0.28, "max_vfx_occlusion_ratio": 0.35, "max_highlight_clipping_pct": 5},
           "model": "dark_hero.gltf",
           "clip": "Action",
           "frame": 5,
@@ -299,10 +300,8 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
             .any(|w| w.as_str() == "low_figure_ground_contrast"),
         "expected low_figure_ground_contrast warning: {vr_low:?}"
     );
-    assert!(
-        !vr_low.get("hints").as_arr().is_empty(),
-        "expected remediation hint on low contrast"
-    );
+    // numbers only, no advice prose
+    assert_eq!(vr_low.get("hints"), &Val::Null);
 
     // No Silent Override proof: rendered scene stays genuinely dark (mean RGB channel < 28)
     let (_, _, dark_px) = decode_stored_png_rgb(&dir.join("dark_low.png"));
@@ -339,11 +338,10 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         }"#,
     );
     let fg_low = vr_low.get("figure_ground_contrast").as_f64();
-    let fg_rim = rim_reply
-        .get("result")
-        .get("visual_readability")
-        .get("figure_ground_contrast")
-        .as_f64();
+    let vr_rim = rim_reply.get("result").get("visual_readability");
+    // no readability_thresholds: numbers only, no verdict
+    assert_eq!(vr_rim.get("status"), &Val::Null, "{vr_rim:?}");
+    let fg_rim = vr_rim.get("figure_ground_contrast").as_f64();
     assert!(
         fg_rim > fg_low + 0.15,
         "rim_light + bright outline should boost contrast score: low={fg_low:.3}, rim={fg_rim:.3}"
@@ -355,6 +353,7 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         Some(2),
         r#"{
           "op": "shot", "readability_report": true,
+          "readability_thresholds": {"min_figure_ground_contrast": 0.28, "max_vfx_occlusion_ratio": 0.35, "max_highlight_clipping_pct": 5},
           "renderer": "cpu",
           "model": "dark_hero.gltf",
           "clip": "Action",

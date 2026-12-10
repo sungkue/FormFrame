@@ -527,7 +527,7 @@
       "radius": 14,
       "threshold": 1
     },
-    "clip": "rest",
+    "clip": "@rest",
     "end_frame": 60,
     "fps": 30,
     "height": 540,

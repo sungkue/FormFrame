@@ -1477,7 +1477,7 @@
         },
         "pbr": {
           "type": "boolean",
-          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set; that choice is reported in adjusted (field pbr, why implied_by_<field>, look_preset when the preset filled the field). tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
+          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set. tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
         },
         "ssaa": {
           "enum": [
@@ -1492,7 +1492,7 @@
           "type": "integer",
           "minimum": 5,
           "maximum": 32768,
-          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side. Given with shadows off it is unused (reported in adjusted)."
+          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side; the GPU renderer refuses a size above the device's max texture size with the numbers. Given with shadows off it is unused (reported in adjusted)."
         },
         "ssao": {
           "type": "boolean"
@@ -2573,7 +2573,7 @@
         "frames": {
           "type": "integer",
           "minimum": 2,
-          "maximum": 36000
+          "description": "Output frames for keyposes. Past 36000 frames the poses must fit the memory budget (--mem-mb); the error names the size."
         },
         "keyposes": {
           "type": "array",
@@ -2867,7 +2867,7 @@
               "description": "Model-space point."
             },
             "target_keys": {
-              "description": "[frame, x, y, z] model-space look targets, frames strictly increasing from >= 0. Between keys the aim direction from the head turns along the shortest arc (slerp) from one key's direction to the next; the first and last key held outside them.",
+              "description": "[frame, x, y, z] model-space look targets, frames strictly increasing from >= 0; linear between keys (mode aim: the aim direction from the head turns along the shortest arc from one key's direction to the next), the first and last key held outside them.",
               "type": "array",
               "minItems": 1,
               "items": {
@@ -2940,7 +2940,15 @@
               },
               "minItems": 3,
               "maxItems": 3,
-              "description": "The model's front at rest, model space. The head's rest rotation maps it to the head-local axis that is aimed at the target (result.look_at.head_local_forward); yaw and pitch are measured and limited in the chest frame built from it. Default: the rig's forward from its left/right limbs at rest (result.look_at.forward_source rest_derived)."
+              "description": "The model's front at rest, model space; yaw and pitch toward the target are measured and limited in the chest frame built from it. The head's rest rotation maps it to the head-local axis along which the achieved aim is measured (result.look_at.head_local_forward); mode aim turns that axis onto the target. Default: the rig's forward from its left/right limbs at rest (result.look_at.forward_source rest_derived)."
+            },
+            "mode": {
+              "enum": [
+                "additive",
+                "aim"
+              ],
+              "default": "additive",
+              "description": "additive: the eased yaw/pitch toward the target, split neck_share / rest over neck and head, is added on top of the clip's own neck and head rotation (a clip that already turns the head stays turned by that much). aim: the head's rest-facing axis (head_local_forward) is turned onto the target from wherever the clip's head faces, and between target_keys the direction turns along the shortest arc."
             },
             "from_frame": {
               "type": "integer",
@@ -3102,13 +3110,13 @@
       "properties": {
         "look_at": {
           "type": "object",
-          "description": "With look_at: head_bone, forward (model front used, model space), forward_source (caller | rest_derived), head_local_forward (the aimed head-local axis), and off_spans when some frame's achieved aim is more than 0.5 deg off the wanted one: columns from, to, frame (the span's worst frame), wanted_yaw_deg, wanted_pitch_deg, achieved_yaw_deg, achieved_pitch_deg (chest frame, at that frame; pitch positive downward), yaw_limited_frames, pitch_limited_frames."
+          "description": "With look_at (both modes): head_bone, forward (model front used, model space), forward_source (caller | rest_derived), head_local_forward (the head-local axis the achieved aim is measured along; mode aim turns it onto the target), and off_spans when some full-weight frame (weight x ease envelope = 1) has an achieved aim more than 0.5 deg off the wanted one (mode additive keeps the clip's own head turn, so a clip that turns the head shows spans): columns from, to, frame (the span's worst frame), wanted_yaw_deg, wanted_pitch_deg, achieved_yaw_deg, achieved_pitch_deg (chest frame, at that frame; pitch positive downward), yaw_limited_frames, pitch_limited_frames."
         },
         "baked_keys": { "type": "object" },
-        "auto_corrections": { "type": "array", "description": "auto_apply_safe steps 1..3: step, changes [{path, from, to, issue}], before / after = gate failures [{metric, target|pair, max_val}] of the attempt the step started from / of its own attempt, gate_status, entries [{id, palm_clearance_cm, elbow_swivel_deg}], ms. A step whose attempt failed has error instead of after, gate_status, entries, ms." },
+        "auto_corrections": { "type": "array", "description": "auto_apply_safe steps 1..3: step, changes [{path, from, to, issue}], after = gate failures [{metric, target|pair, max_val}] of the step's own attempt (the next step starts from it); step 1 also has before = those of the request's own attempt, left out when auto_best_step is 0 (then result.gate holds them), gate_status, entries [{id, palm_clearance_cm, elbow_swivel_deg}], ms. A step whose attempt failed has error instead of after, gate_status, entries, ms." },
         "auto_best_step": { "type": "integer", "minimum": 0, "description": "auto_apply_safe: index of the published attempt (0 = the request's own reach_ik)." },
         "auto_stop": { "enum": ["pass", "no_patch", "step_limit", "attempt_failed"], "description": "Why the auto_apply_safe loop stopped." },
-        "auto_rejected_patches": { "type": "array", "description": "auto_apply_safe candidate fields whose patched reach_ik entry did not parse (left unpatched): step, path, value, error." },
+        "auto_rejected_patches": { "type": "array", "description": "auto_apply_safe candidate fields whose patched reach_ik entry did not parse (left unpatched): step, path, value, error; one row per field, and an entry rejected once is not patched by later steps." },
         "suggested_patches": { "type": "array", "description": "From the gate failures: the palm_clearance_cm the next auto_apply_safe step would set, as a clip-edit request path; only entries whose patched form parses.", "items": { "type": "object", "properties": { "op": { "const": "clip-edit" }, "issue": { "type": "string" }, "path": { "type": "string", "description": "reach_ik.<index>.palm_clearance_cm" }, "value": { "type": "number" } } } },
         "total_ms": { "type": "number" },
         "solve_6dof_report": {
@@ -3562,7 +3570,7 @@
         },
         "pbr": {
           "type": "boolean",
-          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set; that choice is reported in adjusted (field pbr, why implied_by_<field>, look_preset when the preset filled the field). tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
+          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set. tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
         },
         "ssaa": {
           "enum": [
@@ -3577,7 +3585,7 @@
           "type": "integer",
           "minimum": 5,
           "maximum": 32768,
-          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side. Given with shadows off it is unused (reported in adjusted)."
+          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side; the GPU renderer refuses a size above the device's max texture size with the numbers. Given with shadows off it is unused (reported in adjusted)."
         },
         "ssao": {
           "type": "boolean"
@@ -4091,7 +4099,7 @@
         },
         "pbr": {
           "type": "boolean",
-          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set; that choice is reported in adjusted (field pbr, why implied_by_<field>, look_preset when the preset filled the field). tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
+          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set. tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
         },
         "ssaa": {
           "enum": [
@@ -4106,7 +4114,7 @@
           "type": "integer",
           "minimum": 5,
           "maximum": 32768,
-          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side. Given with shadows off it is unused (reported in adjusted)."
+          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side; the GPU renderer refuses a size above the device's max texture size with the numbers. Given with shadows off it is unused (reported in adjusted)."
         },
         "ssao": {
           "type": "boolean"
@@ -5355,6 +5363,7 @@
           }
         },
         "unit_scale_to_cm": {
+          "description": "Centimetres per model unit, default 100 (metres). When given, the framing gate adds a camera_clearance_cm issue (a penetration span's camera-eye clearance x unit_scale_to_cm) beside each camera_penetration_cm.",
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 100
@@ -7012,7 +7021,7 @@
             "qa_only"
           ],
           "default": "auto",
-          "description": "auto runs bind, except on an already skinned model with no skeleton, bones, landmarks, twist_bones or weights_from: then weight_edit when weight_edit and output are given, else qa_only, and output (if given) receives the input model unchanged. The resolution is listed in the response adjusted array. bind replaces the target meshes' skins; result.removed lists the skins, nodes and animation channels it dropped and the nodes it renamed."
+          "description": "auto runs bind, except on an already skinned model with no skeleton, bones, landmarks, twist_bones or weights_from: then weight_edit when weight_edit and output are given, else qa_only. The resolution is listed in the response adjusted array. qa_only writes nothing: a given output (and weight_edit) is listed in adjusted. bind replaces the target meshes' skins; result.removed lists the skins, nodes and animation channels it dropped and the nodes it renamed."
         },
         "skeleton": {
           "enum": [
@@ -7029,7 +7038,7 @@
           },
           "minItems": 3,
           "maxItems": 3,
-          "description": "Facing direction of the mesh in model space, made horizontal; default +Z. Left and right sides follow Y x front."
+          "description": "Facing direction of the mesh in model space, made horizontal; default +Z (result.front_source says which). Left and right sides follow Y x front. bind refuses a vertical front; rig_qa (qa_only, weight_edit) uses +Z for it and lists it in adjusted."
         },
         "landmarks": {
           "type": "object",
@@ -7233,7 +7242,7 @@
         },
         "thresholds": {
           "type": "object",
-          "description": "Bounds for rig QA. Without it rig_qa returns numbers only (no status, no suggested_patches). With it: status = worst level over the bounded measurements; problem_joints keeps the joints whose per-joint value is past the matching warn bound (opposite_limb_pull_verts, volume_collapse_pct, weight_spike_verts), each with over = the metrics past; output_mode gate without it returns the advisory result (listed in adjusted).",
+          "description": "Bounds for rig QA. Without it rig_qa returns numbers only (no status, no suggested_patches). With it: status = worst level over the bounded measurements; problem_joints keeps the joints whose per-joint value is past the matching warn bound (opposite_limb_pull_verts, volume_collapse_pct, weight_spike_verts), each with over = the metrics past; output_mode gate (qa_only) judges every bound not given here against the built-in table: total_opposite_pull_verts warn 0 fail 5, max_volume_collapse_pct warn 18 fail 35, weight_spike_pct warn 5 fail 5, total_weight_spike_verts warn max(8, vertices / 100) with no fail; each gate row carries the bound it crossed.",
           "properties": {
             "total_opposite_pull_verts": {
               "$ref": "#/$defs/qa_threshold"
@@ -7345,21 +7354,25 @@
           "type": "object",
           "description": "bind: skins (count), nodes, renamed_nodes ([old, new]), animation_channels (count), animations dropped from the input. Unnamed items are given by index."
         },
+        "front_source": {
+          "enum": [
+            "caller",
+            "default"
+          ],
+          "description": "Where front came from: the request's front (caller) or the +Z default (default); the mesh is not read for it."
+        },
         "estimated_joints": {
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "description": "With landmarks: the joints placed by the mesh estimate."
         },
         "mirrored_landmarks": {
           "type": "array",
           "items": {
             "type": "string"
           }
-        },
-        "output_written": {
-          "const": "input_unchanged",
-          "description": "auto resolved to qa_only and output received the input model"
         },
         "checkpoint_id": {
           "type": "string"
@@ -7875,7 +7888,7 @@
         },
         "pbr": {
           "type": "boolean",
-          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set; that choice is reported in adjusted (field pbr, why implied_by_<field>, look_preset when the preset filled the field). tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
+          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set. tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
         },
         "ssaa": {
           "enum": [
@@ -7890,7 +7903,7 @@
           "type": "integer",
           "minimum": 5,
           "maximum": 32768,
-          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side. Given with shadows off it is unused (reported in adjusted)."
+          "description": "Directional (key light) shadow map side in texels when shadows are on, default 512 (1024 under quality high). The map fit spans size - 4 texels; size^2 x 4 B counts against the --mem-mb budget; 32768 is the largest GPU texture side; the GPU renderer refuses a size above the device's max texture size with the numbers. Given with shadows off it is unused (reported in adjusted)."
         },
         "ssao": {
           "type": "boolean"
@@ -9188,7 +9201,7 @@
               "scale": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d steps one frame at most its max_frame_dt (default 1/15 s, listed in adjusted when it caps)."
+                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d steps one frame at most its max_frame_dt (default 1/15 s)."
               },
               "curve": {
                 "enum": [
@@ -12454,7 +12467,7 @@
           "minimum": 1
         },
         "gas_n": {
-          "description": "Ink grid cells per side across size_m, default 128 (the GPU renderer uploads it as a gas_n x gas_n texture).",
+          "description": "Ink grid cells per side across size_m, default 128 (the GPU renderer uploads it as a gas_n x gas_n texture and refuses a gas_n above the device's max texture size with the numbers).",
           "type": "integer",
           "minimum": 1
         },
@@ -12495,7 +12508,7 @@
           "minimum": 1
         },
         "max_frame_dt": {
-          "description": "Longest frame time in seconds one frame steps the fluid, default 1/15; a longer frame (low fps, time_scale_keys above 1) steps only this much and is listed in adjusted (frame_dt_capped). Not a stability limit: raise it to keep the fluid in step with fast clocks.",
+          "description": "Longest frame time in seconds one frame steps the fluid, default 1/15; a longer frame (low fps, time_scale_keys above 1) steps only this much. Not a stability limit: raise it to keep the fluid in step with fast clocks.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -12763,7 +12776,7 @@
                 "description": "Blend from the previous clip over duration_s seconds; give exactly one of type or filter. The overlap starts at result.clip_starts_s[i] on the output timeline and also crossfades the audio (acrossfade).",
                 "properties": {
                   "type": {
-                    "description": "ffmpeg xfade transition name (xfade=transition=<type>:duration=<duration_s>:offset=<clip start>). The installed ffmpeg must know the name; its error is returned as is. custom needs an expression: use filter.",
+                    "description": "ffmpeg xfade transition of the same name (xfade=transition=<type>:duration=<duration_s>:offset=<clip start>); A is the timeline so far, B this clip. fade: crossfade, every pixel blends from A to B. dissolve: each pixel switches from A to B at its own random moment, no blending (a noise dissolve, not a crossfade). distance: crossfade in which pixels whose colour differs most between A and B switch first. fadefast / fadeslow: crossfade in which pixels that differ more / less between A and B change sooner. fadeblack / fadewhite / fadegrays: fade through black / white / greyscale. hblur: crossfade under a horizontal blur that peaks mid-transition. pixelize: crossfade under square pixelation that peaks mid-transition. zoomin: zoom into the centre of A, then crossfade to B. wipeleft / wiperight / wipeup / wipedown: B replaces A behind a hard straight edge moving toward that side. wipetl / wipetr / wipebl / wipebr: A shrinks as a rectangle into that corner (top-left, top-right, bottom-left, bottom-right), uncovering B. smoothleft / smoothright / smoothup / smoothdown: wipe with a soft edge moving toward that side. diagtl / diagtr / diagbl / diagbr: soft diagonal wipe moving toward that corner. hlslice / hrslice / vuslice / vdslice: B fills 10 slices in a sweep toward the left / right (vertical slices) or up / down (horizontal slices). hlwind / hrwind / vuwind / vdwind: wipe with a ragged, wind-blown edge moving left / right / up / down. slideleft / slideright / slideup / slidedown: A and B move together toward that side, B entering from the opposite side. coverleft / coverright / coverup / coverdown: B slides in toward that side over a still A. revealleft / revealright / revealup / revealdown: A slides out toward that side, uncovering a still B. circleopen / circleclose: B appears in a soft circle growing from the centre / closing in from the edges. vertopen / vertclose: B opens out from the vertical centre line / closes in from the left and right edges; horzopen / horzclose: the same about the horizontal centre line / from the top and bottom edges. circlecrop / rectcrop: A shrinks to a circle / rectangle on black, then B grows out of it. radial: B sweeps in around the centre like a clock hand. squeezeh / squeezev: A is squeezed vertically / horizontally onto the centre line, uncovering B. The installed ffmpeg must know the name; its error is returned as is. custom needs an expression: use filter.",
                     "enum": [
                       "fade",
                       "wipeleft",
@@ -12884,6 +12897,11 @@
               },
               "loop": {
                 "type": "boolean"
+              },
+              "filter": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Raw ffmpeg audio filter chain for this track, placed after trim, aresample=48000 and stereo aformat, before loop, length trim, volume, fades and start_s delay."
               }
             },
             "additionalProperties": false,
@@ -12984,7 +13002,7 @@
               "id": { "type": "string", "minLength": 1 },
               "name": { "type": "string", "minLength": 1 },
               "time_s": { "type": "number", "minimum": 0 },
-              "video_s": { "description": "Seconds inside the rendered video (shot events_out). Used before time_s, then frame / fps; time_s and frame count from frame 0 of the shot. Clip events (clips[].events) are placed relative to the clip's trim; an event outside the trim, before 0 s or after the timeline end is listed in adjusted (outside_clip_trim, before_timeline_start, after_timeline_end).", "type": "number" },
+              "video_s": { "description": "Seconds inside the rendered video (shot events_out; negative for an event before the shot's start_frame). Used before time_s, then frame / fps; time_s and frame count from frame 0 of the shot. Clip events (clips[].events) are placed relative to the clip's trim. Dropped and listed in adjusted: an event outside the clip's trim (outside_clip_trim), an event_audio.events event before 0 s (before_video_start) or one at or after the timeline end (after_timeline_end). An event that delay_s moves before 0 s plays at 0 s (before_timeline_start).", "type": "number" },
               "frame": { "type": "integer", "minimum": 0 },
               "kind": { "type": "string", "enum": ["enter", "exit"] },
               "actor": { "type": "string" },
@@ -13079,8 +13097,23 @@
           "minimum": 0
         },
         "audio_tracks": {
+          "description": "audio_tracks entries in the request, placed or not (audio.tracks counts the placed ones).",
           "type": "integer",
           "minimum": 0
+        },
+        "video_codec": {
+          "description": "Codec of the output video stream: h264 for every H.264 encoder, else the encoder's codec (mpeg4); encoder names the ffmpeg encoder.",
+          "type": "string"
+        },
+        "audio": {
+          "description": "The output's audio. stream: the MP4 has an audio stream (false: video only); clip_audio: clips whose own audio is in it; tracks: audio_tracks placed (one starting at or after the timeline end is not); event_sounds: event sounds placed.",
+          "type": "object",
+          "properties": {
+            "stream": { "type": "boolean" },
+            "clip_audio": { "type": "integer", "minimum": 0 },
+            "tracks": { "type": "integer", "minimum": 0 },
+            "event_sounds": { "type": "integer", "minimum": 0 }
+          }
         },
         "event_sfx": {
           "type": "integer",
@@ -13247,7 +13280,7 @@
           "minimum": 0
         },
         "t1": {
-          "description": "Emission end in world seconds, >= t0; count particles spawn spread over t0..t1 (default t1 = t0: one burst).",
+          "description": "Emission end in world seconds; count particles spawn spread over t0..t1 (default t1 = t0: one burst). A t1 before t0 runs as t0 and is listed in adjusted (before_t0).",
           "type": "number",
           "minimum": 0
         },
@@ -13400,17 +13433,37 @@
           "minItems": 1
         },
         "color_keys": {
-          "description": "Colour over normalized life as [[u, [r, g, b]], ...], linear >= 0, multiplied by intensity; u as in size_keys. Replaces color.",
+          "description": "Colour over normalized life as [[u, [r, g, b]], ...], linear >= 0, multiplied by intensity; u as in size_keys; linear between keys, held outside them. Replaces color.",
           "type": "array",
           "items": {
             "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "description": "u",
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                {
+                  "description": "[r, g, b]",
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              ]
+            },
             "minItems": 2,
             "maxItems": 2
           },
           "minItems": 1
         },
         "alpha_keys": {
-          "description": "Alpha factor 0..1 over normalized life as [[u, a], ...], multiplied by opacity; u as in size_keys. Default 1 - u.",
+          "description": "Alpha factor 0..1 over normalized life as [[u, a], ...], multiplied by opacity; u as in size_keys; linear between keys, held outside them. Default 1 - u.",
           "type": "array",
           "items": {
             "type": "array",
@@ -13446,7 +13499,7 @@
         },
         "normal": {
           "$ref": "#/$defs/shot_vector",
-          "description": "Facing normal of ring and decal sprites, world (not turned by attach); default decal +Y, ring faces the camera. No renderer culls by facing: both sides draw, and a sprite seen edge-on covers no pixels."
+          "description": "Facing normal of ring and decal sprites, world (not turned by attach); default decal +Y, ring faces the camera. No renderer culls by facing: both sides draw, and a sprite seen edge-on covers no pixels. Other kinds do not read it (listed in adjusted, ignored_by_kind)."
         },
         "noise": {
           "type": "number",
@@ -13464,6 +13517,7 @@
           "maxItems": 3
         },
         "texture": {
+          "description": "Image file sampled by every sprite kind; kind mesh draws its model and does not read it (the file is still loaded; listed in adjusted, ignored_by_kind).",
           "type": "string",
           "minLength": 1
         },
@@ -13857,7 +13911,7 @@
           ]
         },
         "t0": {
-          "description": "Start in world seconds: output seconds with time_scale_keys applied and hitstops not (equal to output seconds without time_scale_keys); the effect starts on the output frame whose world time is nearest t0.",
+          "description": "Start in output seconds: the effect starts on output frame round(t0 x fps); time_scale_keys do not move it (vfx_particles t0 is world seconds).",
           "type": "number",
           "minimum": 0
         },
@@ -14498,19 +14552,19 @@
           "const": "framing-qa"
         },
         "camera_mode": {
-          "description": "framing-qa samples third-person cameras only: first_person here (or camera.mode / camera.shot_size / cuts[].camera.mode / cuts[].camera.shot_size first_person) is rejected; shot with framing_qa: true checks a first-person camera.",
+          "description": "framing-qa samples third-person cameras only: first_person here (or camera.mode / cuts[].camera.mode first_person) runs as a third-person camera and is listed in adjusted (unsupported_in_framing_qa); camera.shot_size first_person is an unknown shot_size here. shot with framing_qa: true checks a first-person camera.",
           "enum": [
             "third_person",
             "first_person"
           ]
         },
         "show_fp_camera": {
-          "description": "Rejected by framing-qa (also camera.show_fp_camera and cuts[].camera.show_fp_camera): the first-person camera gizmo is drawn only by a render; framing-qa renders nothing.",
+          "description": "Ignored by framing-qa and listed in adjusted (unsupported_in_framing_qa; also camera.show_fp_camera and cuts[].camera.show_fp_camera): the first-person camera gizmo is drawn only by a render; framing-qa renders nothing.",
           "type": "boolean"
         },
         "output_mode": {
           "type": "string",
-          "description": "advisory (default): the full result. gate: status PASS/WARN/FAIL and failures[]: out_of_frame_pct (max_overshoot x 100 of a span), camera_penetration_cm and camera_clearance_cm (both the span's minimum camera-eye clearance to the floor or a bone box in cm, world units read as metres; larger is farther away, smaller is closer, unlike the depth-valued *_penetration_cm keys; camera_penetration_cm is kept for older readers), line_of_action_180 (only with line_of_action_rule).",
+          "description": "advisory (default): the full result. gate: status PASS/WARN/FAIL and failures[]: out_of_frame_pct (max_overshoot x 100 of a span), camera_penetration_cm (the span's minimum camera-eye clearance to the floor or a bone box x 100, world units read as metres: cm; larger is farther away, smaller is closer, unlike the depth-valued *_penetration_cm keys), line_of_action_180 (only with line_of_action_rule).",
           "enum": [
             "advisory",
             "gate"
@@ -14945,7 +14999,7 @@
               "scale": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d steps one frame at most its max_frame_dt (default 1/15 s, listed in adjusted when it caps)."
+                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d steps one frame at most its max_frame_dt (default 1/15 s)."
               },
               "curve": {
                 "enum": [
@@ -15564,7 +15618,7 @@
         "sun_intensity": {
           "type": "number",
           "minimum": 0,
-          "description": "In a shot the sun replaces the built-in rig's key light under light_keys: direction toward the sun, the transmittance colour, this intensity, default 2.4 (reported in adjusted: field atmosphere, why sun_replaces_key_light)."
+          "description": "In a shot the sun replaces the built-in rig's key light under light_keys: direction toward the sun, the transmittance colour, this intensity, default 2.4."
         },
         "haze_density": {
           "description": "Extinction per metre of camera depth, default 0.00036. Per pixel, fog = 1 - exp(-min((haze_density + height fog density) x depth, 8)); a scene whose far depth passes optical depth 8 is reported in adjusted (atmosphere, optical_depth_cap).",
@@ -15712,11 +15766,11 @@
               "maximum": 5000
             },
             "ground_color": {
-              "description": "Ground albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
+              "description": "Ground albedo, linear RGB (not 0..255), components >= 0; above 1 is used as given.",
               "$ref": "#/$defs/film_linear_rgb"
             },
             "rock_color": {
-              "description": "Rock albedo, linear 0..1 (not 0..255); components above 1 are rejected.",
+              "description": "Rock albedo, linear RGB (not 0..255), components >= 0; above 1 is used as given.",
               "$ref": "#/$defs/film_linear_rgb"
             },
             "bake_shadows": {
@@ -16468,7 +16522,7 @@
     },
     "reach_ik": {
       "type": "object",
-      "description": "Analytical two-bone arm IK (rotation only, bone lengths fixed). hand_to_prop: hand_offset lands on target_pos | prop+prop_anchor | prop_socket; weight eases 0->ik_weight over reach_start..contact_start, holds to contact_end, eases out to release_end (or durations: contact_start = reach_start+blend_in_frames, contact_end = +hold_frames, release_end = +blend_out_frames; do not mix the two forms). Per-bone local slerp(original, IK, ik_weight). prop_to_hand: prop follows hand+hand_offset (+rel_rotation, default locked at grab_frame) on grab_frame..release_frame, blended in over attach_blend_frames before grab. Soft reach above soft_reach*arm length; out-of-reach targets clamp and report unreachable_deficit_cm. finger_overrides always win over grip_pose. Mode-only fields (an entry of the other mode rejects them): hand_to_prop reads target_pos, target_rotation, palm_clearance_cm, surface_normal, pole_target, soft_reach, clavicle_assist, max_clavicle_deg, elbow_swivel_deg, reach_start, contact_start, contact_end, release_end, blend_in_frames, hold_frames, blend_out_frames; prop_to_hand reads grab_frame, release_frame, attach_blend_frames, after_release, grip_tolerance_deg, and prop_anchor only with prop. result.reach_report[]: max_error_cm / mean_error_cm = solver error before the ik_weight blend, final_max_error_cm / final_mean_error_cm = on the pose after this entry's blend (later entries and bake_physics can still move it), target_reached, and when clamped unreachable_deficit_cm, unreachable_deficit_m (model units), unreachable_frames.",
+      "description": "Analytical two-bone arm IK (rotation only, bone lengths fixed). hand_to_prop: hand_offset lands on target_pos | prop+prop_anchor | prop_socket; weight eases 0->ik_weight over reach_start..contact_start, holds to contact_end, eases out to release_end (or durations: contact_start = reach_start+blend_in_frames, contact_end = +hold_frames, release_end = +blend_out_frames; do not mix the two forms). Per-bone local slerp(original, IK, ik_weight). prop_to_hand: prop follows hand+hand_offset (+rel_rotation, default locked at grab_frame) on grab_frame..release_frame, blended in over attach_blend_frames before grab. Soft reach above soft_reach*arm length; out-of-reach targets clamp and report unreachable_deficit_cm. finger_overrides always win over grip_pose. Mode-only fields (an entry of the other mode ignores them, as the baseline did, and the response adjusted lists each: field reach_ik.<i>.<field>, why ignored_by_mode; prop_anchor beside prop_socket: why socket_is_anchor): hand_to_prop reads target_pos, target_rotation, palm_clearance_cm, surface_normal, pole_target, soft_reach, clavicle_assist, max_clavicle_deg, elbow_swivel_deg, reach_start, contact_start, contact_end, release_end, blend_in_frames, hold_frames, blend_out_frames; prop_to_hand reads grab_frame, release_frame, attach_blend_frames, after_release, grip_tolerance_deg, and prop_anchor only with prop. result.reach_report[]: max_error_cm / mean_error_cm = solver error before the ik_weight blend, final_max_error_cm / final_mean_error_cm = on the pose after this entry's blend (later entries and bake_physics can still move it), target_reached, and when clamped unreachable_deficit_cm, unreachable_deficit_m (model units), unreachable_frames.",
       "properties": {
         "id": {
           "type": "string"
@@ -17769,7 +17823,7 @@
           "default": 2
         },
         "sdf_resolution": {
-          "description": "sdf_fillet voxels along a part's longest axis; a part whose grid exceeds the working-memory budget (--mem-mb) is rejected.",
+          "description": "sdf_fillet voxels along a part's longest axis. A part whose grid (cells x 32 B) exceeds the working-memory budget (--mem-mb) is rejected above 128; at 128 or less its grid is cropped to 148 cells per axis from the low corner and listed in adjusted (sdf_grid_cropped, used = the cell counts).",
           "type": "integer",
           "minimum": 1,
           "default": 56
@@ -18358,7 +18412,7 @@
           }
         },
         "size": {
-          "description": "Side in px of each rendered view cell, >= 128; default 384 (hero 512, fast 256). No upper cap: size x size x 32 B (four views, the 2x2 grid, one view's work buffers) plus baked triangles x 312 B must fit the working-memory budget (--mem-mb), else the run is rejected before rendering with the numbers. renderer gpu also needs size <= the GPU's texture limit (auto then draws on the CPU).",
+          "description": "Side in px of each rendered view cell, >= 128; default 384 (hero 512, fast 256). No upper cap: size x size x 32 B (four views, the 2x2 grid, one view's work buffers) plus baked triangles x 312 B must fit the working-memory budget (--mem-mb), else the run is rejected before rendering with the numbers; the estimate applies only when size > 768 or max_baked_triangles > 5000000. renderer gpu also needs size <= the GPU's texture limit (auto then draws on the CPU).",
           "type": "integer",
           "minimum": 128
         },
@@ -18382,7 +18436,7 @@
           ]
         },
         "max_baked_triangles": {
-          "description": "export_mode baked-submesh: most triangles the baked shells may hold; when active triangles x (layers - 1) is larger, the baked layer count drops to max(1, max_baked_triangles / active triangles) and the export warnings list baked_layers_clamped_to_max_triangles. Default 250000. No upper cap: baked triangles x 312 B (plus the views, see size) must fit the working-memory budget (--mem-mb).",
+          "description": "export_mode baked-submesh: most triangles the baked shells may hold; when active triangles x (layers - 1) is larger, the baked layer count drops to max(1, max_baked_triangles / active triangles) and the export warnings list baked_layers_clamped_to_max_triangles. Default 250000. No upper cap: when size > 768 or max_baked_triangles > 5000000, baked triangles x 312 B (plus the views, see size) must fit the working-memory budget (--mem-mb).",
           "type": "integer",
           "minimum": 100
         },
@@ -19030,7 +19084,7 @@
     "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
     "dry_run": "formframe batch --dry-run --json manifest.json",
     "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--pin|--no-pin] [--pipe NAME]",
-    "output": "{result,metrics} or {error,hint,metrics}. Synchronous result schemas are result_<op>. Async submission returns result_queued. Read the completed operation result with job-status or job-wait. Relative paths resolve at the manifest. IDs use #index.",
+    "output": "{result,metrics,adjusted?} or {error,metrics,adjusted?}; a CLI-level failure (arguments, job file, connection) prints {error} and exits 1. Synchronous result schemas are result_<op>. Async submission returns result_queued. Read the completed operation result with job-status or job-wait. Relative paths resolve at the manifest. IDs use #index.",
     "batch": "@id is the previous product; @id.cameras the cameras path; @id.result.field selects receipt JSON. Outputs isolated by action/version.",
     "tracks": "joints maps joint names to [x,y,z] arrays per frame; null means occluded. NPY is little-endian F x J x 3, named by mapping.joint_names.",
     "views": "Each named view accepts {joints:{name:[[u,v,confidence],null,...]}} or an existing pipeline numpy.savez NPZ (img_c,vis_c,fps).",
@@ -19074,7 +19128,7 @@
       },
       "json": "formframe submit --auto-start --json JOB.json",
       "preprocessing": "Supports #include \"path.forma\" and #include_once \"path.forma\" in .forma files and stdin.",
-      "outputs": "Native CLI prints Forma output. Use compact: true (or CLI --compact/--summary) to condense clean multi-part OK stdout to 1 line while preserving full diagnostics on failure. In the JSON envelope check result.exit_code and parse result.stdout when using native --json."
+      "outputs": "Native CLI prints Forma output. compact: true (CLI --compact/--summary) replaces stdout with a 1-line summary (part totals V, F and the union bbox) when Forma exits 0, the first line starts with OK, no line is an ERR/WARN alert and every part line has WT=ok NM=0 B=0; otherwise stdout is kept whole. The JSON envelope result carries exit_code, stdout (Forma JSON with native --json) and stderr."
     }
   }
 }

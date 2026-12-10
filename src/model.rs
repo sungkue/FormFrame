@@ -315,6 +315,12 @@ impl Model {
                 return fail("invalid GLB header");
             }
             let json_len = u32le(&header[12..]);
+            if 20 + json_len as u64 > file_len {
+                return fail(&format!(
+                    "invalid GLB: JSON chunk of {json_len} B, {} B in the file",
+                    file_len - 20
+                ));
+            }
             Self::check_load_budget(p, file_len, json_len as u64)?;
             let mut jb = vec![0; json_len];
             f.read_exact(&mut jb)?;
@@ -534,6 +540,7 @@ impl Model {
         }
         let mut vertex_count = 0;
         let mut morph_bytes = 0usize;
+        let budget = crate::system::mem_budget_bytes();
         for (node, n) in self.doc["nodes"].items()?.iter().enumerate() {
             if !visible[node] || n["mesh"] == J::Null {
                 continue;
@@ -692,8 +699,14 @@ impl Model {
                             }
                             morph_bytes =
                                 morph_bytes.saturating_add(a.count * std::mem::size_of::<V>());
-                            if morph_bytes > 96 << 20 {
-                                return fail("decoded morph targets exceed 96 MiB");
+                            // sizes up to the old 96 MiB cap always load; above it the budget decides
+                            if morph_bytes > 96 << 20 && morph_bytes > budget {
+                                let mb = |b: usize| b as f64 / (1 << 20) as f64;
+                                return fail(&format!(
+                                    "decoded morph targets need about {:.0} MB ({morph_bytes} B), over the {:.0} MB working-memory budget; raise --mem-mb",
+                                    mb(morph_bytes),
+                                    mb(budget)
+                                ));
                             }
                             Ok((0..a.count).map(|i| V::from(a.row(i))).collect())
                         };

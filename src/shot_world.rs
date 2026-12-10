@@ -993,10 +993,9 @@ pub fn reports(
     let mut res = obj([]);
     let mut ik = vec![];
     let mut look = vec![];
-    let mut warnings = vec![];
     for a in actors {
         let post = &a.timeline.post;
-        for (gi, g) in post.iks.iter().enumerate() {
+        for g in &post.iks {
             let (mut n, mut max, mut sum) = (0usize, 0f64, 0f64);
             let mut miss = crate::kinematics::ReachMiss::default();
             for f in start..=end {
@@ -1032,8 +1031,7 @@ pub fn reports(
                     J::Num(if n > 0 { sum / n as f64 } else { 0. }),
                 ),
             ]);
-            let what = format!("actor '{}' ik_targets[{gi}]", a.label);
-            warnings.extend(miss.report(&mut row, &what).map(|w| st(&w)));
+            miss.fill(&mut row);
             ik.push(row);
         }
         if let Some(l) = &post.look {
@@ -1074,9 +1072,6 @@ pub fn reports(
     }
     if !look.is_empty() {
         res["look_at_report"] = arr(look);
-    }
-    if !warnings.is_empty() {
-        res["warnings"] = arr(warnings);
     }
     res
 }

@@ -635,15 +635,20 @@ fn load_views(j: &J) -> R<Views> {
             for key in &keys {
                 let row = d["joints"][key.as_str()].items()?;
                 let n = row.len();
-                if n == 0 || n > crate::validate::MAX_FRAMES || frames.is_some_and(|v| v != n) {
+                if n == 0 || frames.is_some_and(|v| v != n) {
                     return fail(&format!(
-                        "views need the same frame count, 1..={}",
-                        crate::validate::MAX_FRAMES
+                        "view '{name}' joint '{key}': {n} frames; every view and joint needs the same frame count, at least 1"
                     ));
                 }
                 cells += n;
-                if cells > 1_500_000 {
-                    return fail("triangulation exceeds observation budget");
+                // past the old fixed cap (MAX_FRAMES frames, 1.5e6 observations) they must fit the budget
+                if n > crate::validate::MAX_FRAMES || cells > 1_500_000 {
+                    crate::dynamics::check_track_size(
+                        "triangulate observations",
+                        cells as f64,
+                        std::mem::size_of::<Pixel>(),
+                        "trim frames, joints or views",
+                    )?;
                 }
                 frames = Some(n);
                 pass.push(row.iter().map(points).collect::<R<Vec<_>>>()?)

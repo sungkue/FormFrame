@@ -165,18 +165,24 @@ fn gpu_resident_assets_of_new_files_do_not_outlive_a_zero_budget() {
             eprintln!("Skipping GPU resident cache bound (no hardware OpenGL GPU active)");
             return;
         }
-        let cache = res.get("metrics").get("cache");
-        assert_eq!(cache.get("gpu_resident_budget_bytes").as_f64(), 0.0);
+        let metrics = res.get("metrics");
+        let cache = metrics.get("cache");
+        // a cache field that is 0 is left out
+        let n = |k: &str| match cache.get(k) {
+            Val::Null => 0.0,
+            v => v.as_f64(),
+        };
+        assert_eq!(n("gpu_resident_budget_bytes"), 0.0, "{cache:?}");
         // every upload is freed when its shot ends, so nothing stays resident
-        assert_eq!(cache.get("gpu_resident_entries").as_f64(), 0.0, "{cache:?}");
-        assert_eq!(cache.get("gpu_resident_bytes").as_f64(), 0.0, "{cache:?}");
-        let uploads = result.get("gpu_cache").get("resident_uploads").as_f64();
-        assert!(uploads >= 1.0, "{result:?}");
+        assert_eq!(n("gpu_resident_entries"), 0.0, "{cache:?}");
+        assert_eq!(n("gpu_resident_bytes"), 0.0, "{cache:?}");
+        let uploads = metrics.get("gpu_cache").get("resident_uploads").as_f64();
+        assert!(uploads >= 1.0, "{metrics:?}");
         assert!(
-            cache.get("gpu_resident_evictions").as_f64() >= uploads,
+            n("gpu_resident_evictions") >= uploads,
             "{cache:?} vs {uploads} uploads"
         );
         // with nothing cached there is nothing to pay for in the model cache either
-        assert_eq!(cache.get("model_entries").as_f64(), 0.0, "{cache:?}");
+        assert_eq!(n("model_entries"), 0.0, "{cache:?}");
     }
 }

@@ -11,8 +11,8 @@
 | `unit_scale_to_cm` | `score`만 읽는다. 기본 `100 × meters_per_unit`. 모델 단위 거리를 보고용 cm로 바꾼다(관통 깊이 등 `_cm` 출력) |
 | 각도 | `*_deg` 필드는 도. `fov_deg`는 세로 화각(기본 38) |
 | 색 `sRGB 0..255` | 화면 표시값, 빛·블렌딩에 쓸 때 선형으로 디코드: `background`, `fog.color`, `god_rays.color` |
-| 색 `linear 0..1` | 반사율·틴트: `floor_color`, `cel_ramp.shadow_tint`, `vfx_particles[].color`, `vfx_trails[].color` (밝기는 `intensity`가 곱한다) |
-| 색 `linear HDR` | 1.0 = 흰색, 위는 HDR: `ribbon_trails[].color`·`tip_color`(상한 없음), `ghost_trail[].tint`·`rim_light.color`(≤ 5), 조명 `color`(× `intensity`) |
+| 색 `linear 0..1` | 반사율·틴트: `floor_color`, `cel_ramp.shadow_tint` |
+| 색 `linear HDR` | 1.0 = 흰색, 위는 HDR. 상한 없음: `vfx_particles[].color`·`color_keys`·`edge_color`, `vfx_trails[].color`·`tip_color`, `ribbon_trails[].color`·`tip_color`, `ghost_trail[].tint`·`end_tint` (VFX 밝기는 `intensity`가 곱한다). ≤ 5: `rim_light.color`. 조명 `color`(× `intensity`) |
 | 텍스처 | glTF base color·emissive는 sRGB 디코드, metallic-roughness·normal·occlusion은 선형으로 읽는다. `custom_shader` 텍스처와 `u_base_tex`는 디코드하지 않는다 |
 | 이름 참조 | `"#N"` = N번 노드(본) 또는 N번 클립. `"@rest"` = 바인드 포즈(클립 없음). 같은 이름의 본이 둘 이상이면 이름 참조는 오류 |
 
@@ -23,7 +23,7 @@
 | `rot_deg` | `[x, y, z]` 도, R = Rz·Ry·Rx (부모 고정축 기준 X, Y, Z 순서로 회전 = 내재 Z, Y′, X″) |
 | 쿼터니언 | 요청과 glTF 모두 `[x, y, z, w]` |
 | 액터 배치 | `offset`·`rot_deg`·`scale` → 월드 = T·R·S |
-| `motion_6dof` / `flight_6dof` | 월드 = T(`offset`)·Solve(t)·S. 풀이 이동량에는 `scale`을 곱하지 않는다. 액터 `rot_deg`는 풀이의 초기 자세가 되고, 액터와 블록 양쪽에 주면 오류. 한 액터에 둘 다 주면 오류 |
+| `motion_6dof` / `flight_6dof` | 월드 = T(`offset`)·Solve(t)·S. 풀이 이동량에는 `scale`을 곱하지 않는다. 액터 `rot_deg`는 풀이의 초기 자세가 되고, 액터와 블록 양쪽에 주면 오류. 한 액터에 `motion_6dof`와 `flight_6dof`를 함께 주면 오류 |
 
 ## 3. 시간
 
@@ -46,7 +46,7 @@
 | `proximity_triggers` `attack_s`·`hold_s`·`decay_s` | 초 | 엔벨로프 output, 위치 actor | 마지막 프레임 값 유지 |
 | `vfx_fluid_2d` 벤트 `t0`·`t1` | 초 | actor | 구간 밖에서 꺼짐 |
 | `start_frame`·`end_frame`·`frame` | 출력 프레임 | output | `end_frame` 기본 = `ceil(램프·히트스톱으로 늘어난 클립 길이 × fps)` |
-| `events_out` `time_s` | 초 | output, shot 0프레임 기준 | — |
+| `events_out` `time_s`, `video_s` | 초 | output. `time_s`는 shot 0프레임 기준, `video_s` = `(frame − start_frame) / fps`(영상 첫 프레임 기준, 그 전이면 음수) | — |
 | `custom_shader` `u_time` | 초 | world | — |
 | `retime` | `[원본 프레임, 출력 프레임]` 쌍 | `clip-edit`·`retarget`·`game-timing` 필드(shot에는 없음) | — |
 | `score` `hitstops[].t`·`duration_s` | 클립 초 | 클립(램프 없음) | 면제 프레임 `floor((t − 1.5/fps)·fps)` .. `ceil((t + d + 1.5/fps)·fps)` |
@@ -64,7 +64,7 @@
 | DOF | 입력 같음(`focus_distance` 미터, `aperture` 기본 2). 블러 반경(px) = `8·|d − focus|·aperture / max(d, 0.1)`, 최대 16(`edge_blur` 24), 분리형 33탭 | 반경 = `|d − focus| / d · aperture`(×8 없음), 최대 12, 9탭. 아나모픽·`edge_blur` 렌즈 경로는 양쪽 모두 ×8 |
 | `custom_shader` | 지원 | 오류 |
 | 동적 shell 액터 | 지원 | `renderer_fallback`에 이유 |
-| `instances` | 전부 | 그룹당 최대 256개: `step = max(1, n / 256)` 간격으로 앞에서 256개 |
+| `instances` | 전부 | 그룹당 최대 `cpu_max_instances`(기본 256)개: `step = max(1, n / cap)` 간격으로 앞에서 `cap`개. 줄인 그룹은 `adjusted`에 `instances.<i>`(`why`: `cpu_instance_cap`) |
 | `zebra`·`curvature` 패스 | CPU로 보낸다 | 지원 |
 | 고정 한도 | 로컬 광 32개(넘는 광은 셰이더에 전달 안 됨), 그림자 레이어 32개(스폿 1, 점광 6; 넘치는 광은 그림자 없음). 루프 상한: SSGI 12탭, SSR 48+4스텝, local scatter 12, god_rays 64, DOF ±16(아나모픽 32), motion blur 4..32 샘플·액터 32, radial blur 4..32, streaks ±8 | — |
 
@@ -91,17 +91,17 @@
 |---|---|
 | 성공 | `{"result": ..., "metrics": ..., "adjusted"?: [...]}` |
 | op 실패 | `{"error": "...", "metrics": ...}` |
-| CLI 수준 실패(인자, 작업 파일, 연결) | `{"error": "...", "hint": "..."}` (`--json`이면 stdout, 아니면 stderr) |
+| CLI 수준 실패(인자, 작업 파일, 연결) | `{"error": "..."}` (`--json`이면 stdout, 아니면 stderr), 종료 코드 1 |
 | `adjusted` | 엔진이 요청과 다르게 실행한 필드(잘라냄, 대체, 무시, 폴백, 버린 데이터)마다 한 행 `{"field": "<점 경로, 배열은 숫자>", "got": <요청 값 또는 null>, "used": <실제 값>, "why": "<snake_case 코드>"}`. (field, why)당 한 번. 비어 있으면 키가 없다. `batch`는 스텝 기록에 그 스텝의 행을 남기고, 캐시 히트도 그 산출물을 만든 실행의 행을 보고한다 |
 | 종료 코드 | 0 = 응답에 `error` 없음(판정이 fail이어도 0). 1 = `error`. `forma`가 0이 아닌 코드로 끝나면 응답에 `error`(`Forma exited with code N`)와 `result`가 함께 있고 프로세스는 그 코드로 끝난다 |
 | 판정 키 | `passed`·`status`는 요청이 판정을 요구했거나(임계값·stage·style·profile) op가 임계표 비교 자체일 때만 나온다. `unmeasured`·`unrated`·`not_applicable`은 판정을 낮추지 않고 따로 나열한다. 내장 임계값은 요청 `thresholds`(측정값 이름 키)로 덮는다 |
-| `thresholds` 병합 | `score`: 주면 기본 표 전체를 대신한다(파일 경로 또는 객체, 표에 없는 측정값은 `unrated`). `mesh-qa`: 키별로 덮고 나머지는 기본값. batch action의 `thresholds`는 스텝 값과 측정값별로 합친다(스텝이 이긴다) |
+| `thresholds` 병합 | `score`: 요청 표(파일 경로 또는 객체)의 키마다 내장 표의 그 측정값 항목을 통째로 바꾸고, 나머지 측정값은 내장값. 값이 `null`이면 그 측정값은 `unrated`. `mesh-qa`: 키별로 덮고 나머지는 기본값. batch action의 `thresholds`는 스텝에 `thresholds`가 없을 때만 쓴다(스텝 값이 통째로 이긴다) |
 | `only_if_pass`·`only_if` | [pipeline.md](pipeline.md) |
 | 출력 보호 | 기존 파일을 덮지 않는다: `output already exists: <path>; choose a new output path`(`shot`은 `--final` 또는 `--override output=<new_path>`를 안내). 쓰기는 같은 폴더의 임시 `.part` 파일에 쓴 뒤 하드 링크로 공개한다 |
 | `--final` (`shot`) | 기존 출력·패스 파일·부속 파일을 `<path>.<pid>.bak`로 옮기고 렌더한다. 새 파일이 나오지 않으면 되돌린다 |
 | batch version | 출력은 `<root_dir>/<name>/<version>`. 같은 입력의 재실행은 `cached`, 입력이 바뀌면 오류(새 version 필요) |
 | 메모리 예산 | `--mem-mb` / `FORMFRAME_MEM_MB` (256..=65536). 기본: 스레드 ≤ 2면 280 MB, 아니면 스레드 × 128 MiB를 512 MiB..8 GiB로 자른 값. 명시값도 최소 280 MB. 모델 로드는 시작 전에 `읽은 바이트 + JSON 바이트 × 8`을 예산과 비교하고, 넘으면 두 값을 MB로 적은 오류를 낸다(디코드한 메시 배열은 세지 않음) |
-| 출력 숫자 | CLI가 stdout에 찍는 비정수는 10 유효숫자로 정확하면 그대로, 아니면 f32와 정확히 같을 때 그 f32의 최단 표기, 그 밖은 10 유효숫자로 반올림. `-0`은 `0` |
+| 출력 숫자 | CLI가 stdout에 찍는 숫자는 같은 f64로 되읽히는 최단 표기. 단 f32와 정확히 같은 비정수가 10 유효숫자로 정확하지 않으면 그 f32의 최단 표기. `-0`은 `0` |
 | 작업량 추정 | 제출 시 무거운 기능별 `cost`(크기, 작업량, 단위, 절반으로 줄일 필드)를 계산해 `result.cost`, 드라이런(`status: "planned"`)의 `cost`에 싣는다 |
 
 ## 7. 바닥
@@ -111,7 +111,7 @@
 | `score` 관통·접지 | `config.floor_y`(클립 qa 메타데이터와 병합), 없으면 0프레임에서 스킨 메시 정점·접지 관절의 가장 낮은 점(감지한 위 축 기준) |
 | `score` 운동학 | `config.floor_y`, 없으면 0프레임과 레스트 포즈의 가장 낮은 발 관절. `calibrated_floor`로 보고 |
 | `retarget` | `config.floor_y`, 없으면 보정 포즈 메시의 최저 y. 결과 `floor_y`·`floor_rule`(`config.floor_y` / `calibration_pose_mesh_min_y`)로 보고하고 클립 qa에 저장 |
-| `motion_diff` | 요청 `floor_y`, 없으면 0(월드 y) |
+| `motion_diff` | 요청 `floor_y`, 없으면 클립 qa 메타데이터의 `floor_y`, 없으면 0. `up_axis`(기본 1 = y) 방향으로 잰다. `floor_height_m`·`floor_source`(`request` / `clip_qa` / `assumed`)로 보고 |
 | `shot` 바닥면 | `floor_y`가 있으면 그 값. 없으면 CPU는 프레임마다 환경이 아닌 지오메트리의 최저 y, GPU는 샷 전체 경계의 최저 y |
 | `vfx_particles` | 이미터 `floor_y` → 최상위 `floor_y` → 0. `sub_emitters` 자식은 0 |
 | `vfx_fluid_2d` | 레이어 `floor_y` → 최상위 `floor_y` → 0 |
@@ -120,13 +120,13 @@
 
 | 항목 | 계약 |
 |---|---|
-| 적분 | 120 Hz 고정 스텝: `v = (v + Y·gravity·dt)·exp(−drag·dt)`, `p += v·dt`. `gravity`는 +Y 방향 가속(m/s²)이라 음수가 아래 |
+| 적분 | 120 Hz 고정 스텝: `a = g + turbulence(p, t)`. `wind`가 없으면 `v = (v + a·dt)·exp(−drag·dt)`, 있으면 `v = wind + (v − wind + a·dt)·exp(−drag·dt)`. `p += v·dt`. `gravity`가 숫자면 `g = Y·gravity`(m/s², 음수가 아래), `[x, y, z]`면 `g`는 그 벡터 |
 | 기본값 | `gravity`: `sparks` −5, `mesh` −9.8, `smoke` 0.25, `ink_puff` 0.05, 그 밖 0. `drag`: `smoke` 1.4, `ink_puff` 2.2, 그 밖 0.6. `dir`: `bolt`·`rain` −Y, 그 밖 +Y |
-| 나이 감쇠 | `u = 나이 / life_s`. 크기 = `size[0] + (size[1] − size[0])·u`, 색 = `color[0]`→`color[1]` 선형, 알파 = `opacity·(1 − u)` |
+| 나이 감쇠 | `u = 나이 / life_s`. 크기 = `size[0] + (size[1] − size[0])·u`, 색 = `color[0]`→`color[1]` 선형, 알파 = `opacity·(1 − u)`. `size_keys`·`color_keys`·`alpha_keys`(`[[u, 값], ...]`)가 있으면 그 항목은 키 사이를 u로 선형 보간하고 첫 키 전·마지막 키 뒤는 끝 키 값을 유지한다(알파 = `opacity`·키 값) |
 | `alpha_erosion` | `smoke`(기본 0.72)·`ink_puff`(기본 0.85)만 읽는다 |
 | `floor_mode` | `kind: "mesh"`만: `bounce`는 `v.y = −v.y·bounce`, 수평 속도 ×0.72, 회전 속도 ×0.7. `splat`은 바닥에 붙여 멈춘다. 그 밖 kind는 바닥에서 위치·속도가 바뀌지 않는다 |
 | `sub_emitters` `on: "collision"` | 부모가 `floor_y` 또는 `collide_aabb`에 처음 닿을 때 한 번. 부모의 위치·속도는 바꾸지 않는다 |
 | `sub_emitters` `on: "expire"` | 부모 수명 끝이 마지막 시뮬 프레임 이하일 때만 |
 | `sub_emitters` 자식 | 한 단계. 자식 이미터에 `pos`·`attach`·`trigger`·`t0`·`t1`·`collide_aabb`·`sub_emitters`·`texture`·`model`·`erosion_map`·`back_texture`·`custom_shader`·`kind: "mesh"`는 오류. `probability`는 이벤트·서브이미터마다 한 번 굴린다. 속도 = `dir`(`follow_normal`이면 접촉 노멀) 방향 무작위 × `speed` + 부모 속도 × `inherit_velocity`. 시드는 부모 시드와 (서브이미터, 이벤트 종류)로 정해져 같은 입력은 같은 자식을 낸다 |
-| `vfx_trails` | `max(fps × samples, 120)` Hz(`samples` 기본 4)로 샘플, `trail_s`(기본 0.16) 동안 남는다. 색 linear 0..1 |
+| `vfx_trails` | `max(fps × samples, 120)` Hz(`samples` 기본 4)로 샘플, `trail_s`(기본 0.16) 동안 남는다. 색 linear HDR |
 | `ribbon_trails` | `sample_fps`(기본 shot fps)로 샘플하고 샘플 사이를 `subdivisions`(기본 4)개 균일 Catmull-Rom으로 채운다. `lifetime_frames / fps`(기본 8프레임) 동안 남는다. 색 linear HDR |

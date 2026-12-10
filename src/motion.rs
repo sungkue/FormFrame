@@ -1353,16 +1353,13 @@ fn solve_constraints(
         )));
     }
     let mut ik_report = vec![];
-    for (i, (target, miss)) in targets_ik.iter().zip(&ik_miss).enumerate() {
+    for (target, miss) in targets_ik.iter().zip(&ik_miss) {
         let (a, b) = target.frames();
         let mut row = obj([
             ("bones", arr(target.bones().map(|i| st(&m.names[i])))),
             ("frames", arr([num(a), num(b)])),
         ]);
-        warnings.extend(
-            miss.report(&mut row, &format!("ik_targets[{i}]"))
-                .map(|w| st(&w)),
-        );
+        miss.fill(&mut row);
         ik_report.push(row);
     }
     Ok((max_lift, residual, contact_frames, feet_miss, ik_report))

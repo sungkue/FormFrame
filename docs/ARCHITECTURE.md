@@ -10,7 +10,7 @@
 |---|---|---|
 | [README.md](../README.md) | Humans (English) | Overview, 41-op map, cross-platform quickstart, feature highlights |
 | [README.ko.md](../README.ko.md) | Humans (한국어) | 전체 기능 설명, 렌더링·VFX·모션·배치 상세 가이드 |
-| [AGENTS.md](../AGENTS.md) | AI Agents | 3-tier discovery protocol (`tool index` → `domain` → `describe`), 6-domain op routing, intent → template table, run conventions, `shot` autotune gate and fork-join lookdev |
+| [AGENTS.md](../AGENTS.md) | AI Agents | Discovery commands (`tool index` → `domain` → `describe`, `template`, `preset`) with their size bounds, workflow template names, 6-domain op table with doc links, CLI flags (connection, resources, `shot` explore/override/scope tools), response shape |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, structure audit, staged refactoring and expansion design |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero-crate & clean-room code purity rules, verification workflow, CLA requirement |
 | [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | AGPL-3.0-or-later / Commercial dual-license core, bundled Forma GPL-3.0 subprocess boundary (excluded in commercial builds) & FFmpeg |
@@ -19,9 +19,10 @@
 | [CLA.md](../CLA.md) | External Contributors | Contributor License Agreement (`AGPL-3.0-or-later` + Commercial dual-licensing rights) |
 | [job.schema.json](../job.schema.json) | CLI / JSON Contract | Machine-readable schema (`formframe tool describe --json`) |
 | [CHANGELOG.md](../CHANGELOG.md) | All Users | Release history |
-| `docs/ai/{modeling,rigging,motion,lookdev,cinematic,pipeline}.md` | AI Agents | One deep-dive per discovery domain; `tool domain <id>` returns the matching path. Open one at a time |
+| `docs/ai/{modeling,rigging,motion,lookdev,cinematic,pipeline}.md` | AI Agents | Engine behaviour per discovery domain; `tool domain <id>` returns the matching path |
+| [docs/ai/CONTRACT.md](ai/CONTRACT.md) | AI Agents | Cross-cutting engine contract: coordinates, units and colour spaces, rotation, time bases, render order, `custom_shader`, response shape, floors, VFX solver |
 | [docs/ai/gpu.md](ai/gpu.md), [docs/ai/external-cloth.md](ai/external-cloth.md) | AI Agents | Renderer selection and fallback; optional external cloth tools |
-| `docs/ai/vfx/{GUIDE,recipes,diagnosis}.md` | AI Agents (opt-in) | VFX craft guide, recipes and symptom diagnosis |
+| [docs/ai/vfx/diagnosis.md](ai/vfx/diagnosis.md) | AI Agents | VFX measurement facts (readability occlusion, trigger evaluation, fired frames) |
 | `examples/*.json`, `profiles/*.json` | Users / CI | Runnable batch examples (CI dry-runs two and runs the quickstart); humanoid rig and QA profiles, default thresholds embedded by `src/quality.rs` |
 
 ---
@@ -36,7 +37,7 @@
 - `src/ext.rs` — Static extension registry and operation, scene, physics, rendering, gate and CLI hook traits.
 - `src/gate.rs` — Compact bounded gate reports and issue formatting.
 - `src/discovery.rs` — 3-tier tool discovery (`tool index` / `domain` / `describe` / `template`): domain cards (op lists come from `ops::OPS`), schema tree-shaking, op templates, and the 14 workflow templates embedded from `src/templates/workflows.json`.
-- `src/autotune.rs`, `src/ledger.rs`, `src/probe.rs`, `src/explore.rs`, `src/override_merge.rs`, `src/shader_contract.rs`, `src/contract_types.rs` — Zero-config `shot` gate at the CLI layer: session ledger, frame probe, 3×3 explore sweep, fork-join patch overlay, GLSL uniform reflection and shader check, and the contract types they share.
+- `src/autotune.rs`, `src/probe.rs`, `src/explore.rs`, `src/override_merge.rs`, `src/shader_contract.rs`, `src/contract_types.rs` — `shot` CLI layer: `--override` fragments over a read-only scene, `--scope` outputs, `--final`, `--out-patch`, `--allow`, the `explore` sweep sheet with `--pick-cell`; first-frame probe numbers (codes only for limits the request gives in `probe_thresholds`), GLSL uniform reflection and shader check, and the contract types they share.
 - `src/tx.rs` — Motion-edit checkpoints (`DeltaSnapshot`, `TxStore`) and `undo`.
 - `src/json.rs`, `src/math.rs`, `src/image.rs`, `src/tracks.rs`, `src/timeline.rs` — Core value types: JSON `J`, vectors/quaternions/matrices, RGB image and PNG writer, 2D/3D track tables (`.npy`), time maps and easing.
 - `src/ops.rs` — Built-in op table `OPS`: one `OpDef` row per op (domain, `OpMeta`, executor with its dry-run preview and undo rules, scheduling, batch defaults, input checks, hook fields, camera output). `ops::lookup` resolves a name to a built-in row or a registered extension op for dispatch, validation, discovery and batch planning. Also the list of top-level path fields and manifest relative-path resolution.
@@ -301,7 +302,7 @@ pub trait RenderBackend {
 
 ### Stage 5 — Layout the compiler can enforce
 
-- Directories by discovery domain plus `core/` (json, math, image, img_decode, model, buffers, noise, parallel), `platform/` (everything behind `cfg(target_os)`), `runtime/` (server, jobs, batch, autostart, tx) and `cli/` (argument parsing, now `src/cli.rs`, and the autotune gate).
+- Directories by discovery domain plus `core/` (json, math, image, img_decode, model, buffers, noise, parallel), `platform/` (everything behind `cfg(target_os)`), `runtime/` (server, jobs, batch, autostart, tx) and `cli/` (argument parsing, now `src/cli.rs`, and the `shot` CLI layer in `src/autotune.rs`).
 - Only if build time or layering still hurts after that: a Cargo workspace of path crates (`formframe-core`, `-mesh`, `-motion`, `-render`, `-runtime`, facade `formframe`). It keeps zero external crates, makes upward imports a compile error, and rebuilds only the touched crate instead of one 100k-line crate at `codegen-units = 1`.
 
 ### Independent items (any time)

@@ -1113,18 +1113,20 @@ impl FluidSystem {
                 .saturating_mul(6)
                 .saturating_add(gas_cells.saturating_mul(3))
                 .saturating_mul(16);
-            // the sheet mesh is rebuilt every rendered frame: checked here, not held
+            // the sheet mesh is rebuilt every rendered frame, not held: checked on its own and only
+            // past the old bound rows 128, so every grid the baseline accepted still runs
             let sheet_bytes = (cfg.rows.saturating_add(1))
                 .saturating_pow(2)
                 .saturating_mul(20)
                 .saturating_add(cfg.rows.saturating_pow(2).saturating_mul(24));
-            if work_bytes.saturating_add(sheet_bytes) > *budget {
+            if work_bytes > *budget || (cfg.rows > 128 && sheet_bytes > *budget) {
                 return fail(&format!(
-                    "vfx_fluid_2d.{li}: vel_n {}, gas_n {}, rows {} need {:.1} MB; {:.1} MB of the working memory estimate is left (--mem-mb)",
+                    "vfx_fluid_2d.{li}: vel_n {} and gas_n {} need {:.1} MB, rows {} {:.1} MB; {:.1} MB of the working memory estimate is left (--mem-mb)",
                     cfg.vel_n,
                     cfg.gas_n,
+                    mb(work_bytes),
                     cfg.rows,
-                    mb(work_bytes.saturating_add(sheet_bytes)),
+                    mb(sheet_bytes),
                     mb(*budget)
                 ));
             }
@@ -1137,7 +1139,6 @@ impl FluidSystem {
             let mut grid = FluidGrid::new(cfg.vel_n, cfg.gas_n, cfg.size_m, init_center);
             let mut frames = Vec::with_capacity(n_frames);
             let mut prev_t = clock.at(0.0);
-            let mut max_frame_dt = 0.0f64;
             let mut alongs = vec![0.0f64; cfg.vents.len()];
             let mut prev_cols: Vec<Option<V>> = vec![None; cfg.colliders.len()];
             let mut prev_attach: Vec<Option<V>> = vec![None; cfg.vents.len()];
@@ -1146,7 +1147,6 @@ impl FluidSystem {
                 crate::tick()?;
                 let cur_t = clock.at(f as f64 / fps);
                 let raw_dt = (cur_t - prev_t).max(0.0);
-                max_frame_dt = max_frame_dt.max(raw_dt);
                 let frame_dt = raw_dt.min(cfg.max_frame_dt);
                 let sub = cfg.substeps;
                 let dt = if f == 0 { 0.0 } else { frame_dt / sub as f64 };
@@ -1292,14 +1292,6 @@ impl FluidSystem {
                     *budget = left;
                 }
                 frames.push(snap);
-            }
-            if max_frame_dt > cfg.max_frame_dt {
-                crate::system::adjusted(
-                    &format!("vfx_fluid_2d.{li}.max_frame_dt"),
-                    J::Num(max_frame_dt),
-                    J::Num(cfg.max_frame_dt),
-                    "frame_dt_capped",
-                );
             }
             layers.push(FluidLayer {
                 config: cfg,

@@ -746,6 +746,15 @@ pub fn set_gpu_cache(counters: J) {
         }
     });
 }
+/// Set by `server::serve`: the process is the daemon, whose stderr is its JSONL log.
+pub(crate) static SERVING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// One JSON line on stderr while the process serves as the daemon; nothing in a standalone run.
+pub(crate) fn log_line(v: &J) {
+    if SERVING.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{}", v.dump());
+    }
+}
 fn current_cpu() -> f64 {
     #[cfg(windows)]
     {

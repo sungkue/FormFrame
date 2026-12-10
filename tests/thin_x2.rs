@@ -107,8 +107,10 @@ fn fluid_floors_are_reported_in_adjusted() {
     assert!((radius.get("got").as_f64() - 0.01).abs() < 1e-12, "{radius:?}");
     assert!((radius.get("used").as_f64() - 0.02).abs() < 1e-12, "{radius:?}");
     assert_eq!(radius.get("why").as_str(), "below_minimum");
-    let dt = row("vfx_fluid_2d.0.max_frame_dt");
-    assert!((dt.get("got").as_f64() - 0.1).abs() < 1e-9, "{dt:?}");
-    assert!((dt.get("used").as_f64() - 1.0 / 15.0).abs() < 1e-12, "{dt:?}");
-    assert_eq!(dt.get("why").as_str(), "frame_dt_capped");
+    // the default cap changes no value the request gave: no row
+    assert!(
+        rows.iter()
+            .all(|a| a.get("field").as_str() != "vfx_fluid_2d.0.max_frame_dt"),
+        "{rows:?}"
+    );
 }

@@ -45,6 +45,9 @@ fn rig_qa_measures_without_verdict_and_names_branch_sources() {
     let tmp = common::TempDir::new("thin_m4_qa");
     let dir = tmp.path();
     let r = pillar(dir);
+    // no `front` in the request: the +Z default, not read from the mesh
+    assert_eq!(r.get("result").get("front"), &parse_json("[0,0,1]"), "{r:?}");
+    assert_eq!(r.get("result").get("front_source").as_str(), "default", "{r:?}");
     let qa = r.get("result").get("rig_qa");
     // numbers only: no thresholds, so no status and no patches
     assert!(qa.get("total_opposite_pull_verts").as_f64() >= 0.0, "{qa:?}");
@@ -71,8 +74,17 @@ fn rig_qa_measures_without_verdict_and_names_branch_sources() {
     }
 }
 
+fn adjusted<'a>(r: &'a Val, field: &str) -> &'a Val {
+    r.get("adjusted")
+        .as_arr()
+        .iter()
+        .find(|a| a.get("field").as_str() == field)
+        .unwrap_or_else(|| panic!("no adjusted row for {field}: {r:?}"))
+}
+
+/// As on the baseline, auto on a skinned model runs the QA and writes nothing to `output`.
 #[test]
-fn auto_on_skinned_model_reports_mode_and_writes_the_input_through() {
+fn auto_on_skinned_model_runs_qa_and_writes_nothing() {
     let tmp = common::TempDir::new("thin_m4_auto");
     let dir = tmp.path();
     pillar(dir);
@@ -82,19 +94,66 @@ fn auto_on_skinned_model_reports_mode_and_writes_the_input_through() {
         r#"{"op":"rig","model":"rigged.glb","output":"copy.glb"}"#,
     );
     assert_eq!(r.get("result").get("mode").as_str(), "qa_only", "{r:?}");
-    assert_eq!(
-        r.get("result").get("output_written").as_str(),
-        "input_unchanged"
+    assert_eq!(r.get("result").get("output_written"), &Val::Null, "{r:?}");
+    let mode = adjusted(&r, "mode");
+    assert_eq!(mode.get("got").as_str(), "auto");
+    assert_eq!(mode.get("used").as_str(), "qa_only");
+    assert_eq!(mode.get("why").as_str(), "model_already_skinned");
+    let output = adjusted(&r, "output");
+    assert_eq!(output.get("used"), &Val::Null, "{r:?}");
+    assert_eq!(output.get("why").as_str(), "qa_only_mode");
+    assert!(!dir.join("copy.glb").exists());
+}
+
+/// output_mode gate without thresholds returns the baseline gate report; with a bound the rows
+/// carry the bound they crossed.
+#[test]
+fn rig_gate_without_thresholds_returns_the_gate_report() {
+    let tmp = common::TempDir::new("thin_m4_gate");
+    let dir = tmp.path();
+    pillar(dir);
+    let (_, r) = run_cli_parsed(
+        dir,
+        Some(1),
+        r#"{"op":"rig","model":"rigged.glb","mode":"qa_only","output_mode":"gate"}"#,
     );
-    assert!(
-        r.get("adjusted").as_arr().iter().any(|a| a.get("field").as_str() == "mode"
-            && a.get("got").as_str() == "auto"
-            && a.get("used").as_str() == "qa_only"
-            && a.get("why").as_str() == "model_already_skinned"),
+    // the baseline answer for this pillar, byte for byte
+    assert_eq!(
+        r.get("result"),
+        &parse_json(r#"{"frames_checked":[0,0],"status":"PASS"}"#),
         "{r:?}"
     );
-    let copy = formframe::Model::load(&dir.join("copy.glb")).unwrap();
-    assert_eq!(copy.doc["skins"].items().unwrap().len(), 1);
+    assert_eq!(r.get("adjusted"), &Val::Null, "{r:?}");
+
+    let (_, r) = run_cli_parsed(
+        dir,
+        Some(1),
+        r#"{"op":"rig","model":"rigged.glb","mode":"qa_only","output_mode":"gate","thresholds":{"max_volume_collapse_pct":{"warn":-1,"fail":1000}}}"#,
+    );
+    let g = r.get("result");
+    assert_eq!(g.get("status").as_str(), "WARN", "{g:?}");
+    let rows = g.get("failures").as_arr();
+    assert!(!rows.is_empty(), "{g:?}");
+    for row in rows {
+        assert_eq!(row.get("threshold").as_f64(), -1.0, "{row:?}");
+    }
+}
+
+/// rig_qa only needs a facing for its bend axes: a vertical front runs with +Z, as on the baseline.
+#[test]
+fn qa_with_a_vertical_front_runs_with_plus_z() {
+    let tmp = common::TempDir::new("thin_m4_front");
+    let dir = tmp.path();
+    pillar(dir);
+    let (_, r) = run_cli_parsed(
+        dir,
+        Some(1),
+        r#"{"op":"rig","model":"rigged.glb","mode":"qa_only","front":[0,1,0]}"#,
+    );
+    assert_eq!(r.get("result").get("mode").as_str(), "qa_only", "{r:?}");
+    let row = adjusted(&r, "front");
+    assert_eq!(row.get("why").as_str(), "front_not_horizontal");
+    assert_eq!(row.get("used"), &parse_json("[0,0,1]"), "{row:?}");
 }
 
 #[test]

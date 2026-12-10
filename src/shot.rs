@@ -1485,7 +1485,6 @@ impl Frame {
                     hero_invert,
                 } => {
                     is_flash = true;
-                    let strength = strength.clamp(0., 1.);
                     let has_hm = hero_mask.len() == w * h;
                     let tint = *tint;
                     crate::parallel::rows(&mut rgb.rgb, w * 3, |y, row| {
@@ -1520,8 +1519,8 @@ impl Frame {
                                 [mono; 3]
                             };
                             for c in 0..3 {
-                                let v = (px[c] as f64 / 255.) * (1. - strength)
-                                    + target[c].clamp(0., 1.) * strength;
+                                let v = (px[c] as f64 / 255.) * (1. - *strength)
+                                    + target[c].clamp(0., 1.) * *strength;
                                 px[c] = (v * 255.).round().clamp(0., 255.) as u8;
                             }
                         }
@@ -3393,6 +3392,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if let Some(auto) = report::auto(&scene, &cameras) {
             preview["auto"] = auto;
         }
+        report_look_limits(j, &scene);
         return Ok(preview);
     };
     let world_files = world.write_outputs(j, &scene, &lighting)?;
@@ -3415,6 +3415,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         ext,
         track_files.sealed,
     )?;
+    report_look_limits(j, &scene);
     let mut result = report::report(
         j,
         &scene,
@@ -3435,6 +3436,21 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         crate::ext::merge_fragment(&mut result, &source, fragment)?;
     }
     Ok(result)
+}
+/// One `adjusted` row per actor whose `look_at` target lay past `max_deg` (or the 60° pitch limit)
+/// in some evaluated pose; `got` is the largest angle asked, in degrees.
+fn report_look_limits(j: &J, scene: &Scene) {
+    // the shot's own model is actor 0 when it has one, then `actors[]` (`Scene::load`)
+    let own = usize::from(scene.specs.first().is_some_and(|s| std::ptr::eq(*s, j)));
+    for (ai, a) in scene.actors.iter().enumerate() {
+        if let Some(deg) = a.timeline.post.look_unreached() {
+            let field = match ai.checked_sub(own) {
+                None => "look_at".to_string(),
+                Some(k) => format!("actors.{k}.look_at"),
+            };
+            crate::system::adjusted(&field, J::Num(deg), J::Null, "look_at_angle_limit");
+        }
+    }
 }
 struct ShotStaticMap {
     actors: Vec<Vec<usize>>,

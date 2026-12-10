@@ -342,6 +342,12 @@ impl Model {
                 return fail("invalid GLB header");
             }
             let json_len = u32le(&header[12..]);
+            if 20 + json_len as u64 > file_len {
+                return fail(&format!(
+                    "invalid GLB: JSON chunk of {json_len} B, {} B in the file",
+                    file_len - 20
+                ));
+            }
             // the fast path reads only the JSON chunk
             Self::check_load_budget(p, json_len as u64, json_len as u64)?;
             let mut jb = vec![0; json_len];

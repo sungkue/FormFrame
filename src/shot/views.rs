@@ -276,7 +276,7 @@ impl<'j> Lighting<'j> {
         let (actors, fps, clock) = (&scene.actors, scene.fps, &world.clock);
         let mut poses = std::collections::BTreeMap::new();
         // the same frame as the directional light of these light_keys (`Views::shoot`)
-        let key_f = world_frame(clock, f, fps).round() as usize;
+        let key_f = clock.world_frame(f, fps).round() as usize;
         let mut lights = self.local.resolve(key_f, |index, bone| {
             let actor = actors.get(index).ok_or("light attach_actor out of range")?;
             let (world, place) = poses
@@ -291,16 +291,6 @@ impl<'j> Lighting<'j> {
         })?;
         world.world_fx.apply_lights(f, &mut lights);
         Ok(lights)
-    }
-}
-
-/// Output frame `f` in frames of world time (the speed ramp, not hitstops): `camera_keys` and
-/// `light_keys` are read at it. Without a ramp it is `f` exactly; `f / fps * fps` can miss the integer.
-fn world_frame(clock: &crate::vfx::Clock, f: usize, fps: f64) -> f64 {
-    if clock.has_speed_ramp() {
-        clock.world_at(f as f64 / fps) * fps
-    } else {
-        f as f64
     }
 }
 
@@ -481,7 +471,7 @@ impl Views {
         })..=end
         {
             crate::system::check_canceled()?;
-            let eval_f = world_frame(clock, f, fps);
+            let eval_f = clock.world_frame(f, fps);
             let alpha_f = if has_ramp && f > 0 {
                 let dt_sim = (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0);
                 if damping == 0. {
@@ -630,21 +620,9 @@ impl Views {
             // The sun replaces the key light under the keys, so keys that leave the key light alone keep it.
             if let Some(atmo) = film.atmosphere {
                 let v = |c: [f32; 3]| V(f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
-                let key = |l: &Lights| {
-                    obj([
-                        ("key_dir", nums(l.dir[0].a())),
-                        ("key_color", nums(l.color[0].a())),
-                        ("key_intensity", J::Num(l.intensity[0])),
-                    ])
-                };
-                let replaced = (f == start).then(|| key(&base));
                 base.dir[0] = v(atmo.sun_dir).unit();
                 base.color[0] = v(atmo.sun_color);
                 base.intensity[0] = atmo.sun_intensity;
-                if let Some(got) = replaced {
-                    let why = "sun_replaces_key_light";
-                    crate::system::adjusted("atmosphere", got, key(&base), why);
-                }
             }
             let rig = base.evaluate(keys, light_f)?;
             // Without keys or sun the default rig is rebuilt from the view at render time.

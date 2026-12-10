@@ -20,5 +20,14 @@ op·필드: `formframe tool domain pipeline --json`, `formframe tool describe --
 | 같은 action·version 두 번 | 한 요청 안에서는 오류 |
 | 기존 version 재실행 | 입력이 같고 파일이 그대로면 스텝 `"cached"`. 입력이 바뀌면 `input changed; select a new version` 오류. 기록에 없는 파일이 있으면 `unowned or incomplete output exists; select a new version` 오류 |
 | `only_if_pass: "@step"` | 그 스텝 결과의 판정: `status`가 대소문자 무시 `pass`/`ok`이면 통과, `warn`/`warning`/`fail`/`error`면 불통과, `status`가 그 밖이거나 없으면 `passed` true/false. 통과면 실행, 불통과면 `{"status":"skipped","reason":"only_if_pass: <ref> status was <s>"}`. 판정이 없으면 실행하고 `adjusted`에 `steps.<i>.only_if_pass`(`why`: `dependency_has_no_verdict`)를 남긴다. 참조한 스텝이 건너뛰어졌으면 건너뛴다 |
-| `only_if` | `["@step.result.<path>", 비교, 숫자]` 하나 또는 그 배열. 비교: `<` `<=` `>` `>=` `==` `!=`. 모두 참일 때만 실행, 아니면 `skipped`와 `only_if`(조건별 `ref`, `op`, `value`, `got`, `holds`). 값이 없거나 숫자가 아니면 오류. 참조한 스텝이 건너뛰어졌으면 건너뛴다 |
+| `only_if` | `["@id.<경로>", 비교, 숫자]` 하나 또는 그 배열(배열은 AND). 경로는 위 `"@id.a.b"`와 같은 스텝 기록 경로(예: `@qa.result.score_measured_100`). 비교: `<` `<=` `>` `>=` `==` `!=`. 모두 참일 때만 실행, 아니면 `skipped`와 `only_if`(조건별 `ref`, `op`, `value`, `got`, `holds`). 값이 없거나 숫자가 아니면 오류. 참조한 스텝이 건너뛰어졌으면 건너뛴다 |
+| `--dry-run` | `only_if_pass`·`only_if`를 평가하지 않는다 |
 | action의 `thresholds` | 스텝에 없으면 action 값을 쓰고, 둘 다 객체면 측정값 이름별로 스텝 쪽이 이긴다 |
+
+## `score` 판정
+
+| 항목 | 엔진 동작 |
+|---|---|
+| 임계표 | 내장 표 `profiles/thresholds.json`, 측정값마다 `warn`, 선택 `fail`(없으면 warn까지만), `direction`(`max` 기본 / `min`). 요청 `thresholds`(파일 경로 또는 객체)는 키마다 내장 표의 그 측정값 항목을 통째로 바꾸고, 값이 `null`이면 그 측정값은 `unrated` |
+| 측정값 상태 | `pass`·`warn`·`fail`, `unmeasured`(값 없음), `unrated`(임계 없음), `not_applicable`(면제·해당 없음). `pass`·`warn`·`fail`만 `result.status`(가장 나쁜 값)에 들어간다. 나머지 셋은 판정을 낮추지 않고 `result.unmeasured`·`result.unrated`·`result.not_applicable` 배열에 이름이 나열된다(비면 키 없음) |
+| 종료 코드 | `status`가 `fail`이어도 0 |

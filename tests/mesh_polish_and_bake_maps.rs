@@ -732,15 +732,15 @@ fn mesh_polish_preserves_skinning_and_strips_orphaned_morph_metadata() {
         "edge_bevel"
     );
     // Dropped morph data is reported beside the result.
-    let dropped: Vec<&str> = bevel_res
+    let dropped = bevel_res
         .get("adjusted")
         .as_arr_or_empty()
         .iter()
-        .map(|row| row.get("field").as_str())
-        .collect();
-    for field in ["input.targets", "input.animations.0.channels", "input.animations.1.channels"] {
-        assert!(dropped.contains(&field), "{field} not in adjusted: {bevel_res:?}");
-    }
+        .find(|row| row.get("field").as_str() == "model")
+        .unwrap_or_else(|| panic!("no model row in adjusted: {bevel_res:?}"))
+        .get("got");
+    assert_eq!(dropped.get("targets").as_f64(), 1.0, "{bevel_res:?}");
+    assert_eq!(dropped.get("weight_channels").as_f64(), 2.0, "{bevel_res:?}");
 
     let sdf_req = format!(
         r#"{{"op":"mesh-polish","model":"{raw_str}","output":"{sdf_str}","mode":"sdf_fillet","bevel_radius":0.025,"sdf_resolution":32,"taubin_iters":3}}"#

@@ -659,7 +659,7 @@ fn framing_qa_multicut_splits_spans_and_uses_penetrating_camera() {
         (1.0, 1.0),
         "{spans:?}"
     );
-    assert!(pen.get("camera_clearance_cm").as_f64().is_finite(), "{pen:?}");
+    assert!(pen.get("min_clearance_m").as_f64().is_finite(), "{pen:?}");
 }
 
 fn test_dir(name: &str) -> PathBuf {

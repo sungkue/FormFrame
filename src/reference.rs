@@ -49,10 +49,16 @@ pub(crate) fn timestamps(path: &Path) -> R<Vec<f64>> {
                 return fail("reference timestamps must be increasing");
             }
             pts.push(t);
-            if pts.len() > crate::validate::MAX_FRAMES {
-                return fail(&format!("reference exceeds {} frames", crate::validate::MAX_FRAMES));
-            }
             if pts.len() % 60 == 0 {
+                // past the old fixed cap (MAX_FRAMES timestamps) the list must fit the budget
+                if pts.len() > crate::validate::MAX_FRAMES {
+                    crate::dynamics::check_track_size(
+                        "reference timestamps",
+                        pts.len() as f64,
+                        std::mem::size_of::<f64>(),
+                        "trim the video",
+                    )?;
+                }
                 crate::tick()?
             }
         }
@@ -302,8 +308,15 @@ pub fn align(m: &Model, j: &J) -> R<J> {
         return fail("align needs at least two anchors");
     }
     let count = pins.last().unwrap().1 + 1;
+    // past the old fixed cap (36001 frames, 1e6 frames x bones) the poses and their export copy
+    // must fit the budget
     if count > 36001 || count.saturating_mul(m.names.len()) > 1_000_000 {
-        return fail("aligned clip exceeds pose budget");
+        crate::dynamics::check_track_size(
+            "align poses (frames x bones)",
+            count as f64 * m.names.len() as f64,
+            2 * std::mem::size_of::<crate::math::Tr>(),
+            "use fewer output frames (anchor video_frame span or fps)",
+        )?;
     }
     let mut poses = Vec::with_capacity(count);
     poses.push(clip.pose(m, pins[0].0 / sfps));

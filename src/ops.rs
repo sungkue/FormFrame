@@ -72,6 +72,8 @@ pub struct ModelExec {
     pub preview: bool,
     // `mode` value that makes the op read-only
     pub analysis_mode: Option<&'static str>,
+    // `mode` value, also the default, that the model resolves to `analysis_mode` or to a writing mode
+    pub model_decides_mode: Option<&'static str>,
     pub motion: MotionEdit,
 }
 
@@ -86,6 +88,7 @@ const fn model(run: fn(&Model, &J) -> R<J>) -> ModelExec {
         run,
         preview: false,
         analysis_mode: None,
+        model_decides_mode: None,
         motion: MotionEdit::None,
     }
 }
@@ -243,6 +246,8 @@ pub static OPS: &[OpDef] = &[
             Exec::Model(ModelExec {
                 preview: true,
                 analysis_mode: Some("qa_only"),
+                // a skinned model keeps its rig (qa_only); an unskinned one is bound
+                model_decides_mode: Some("auto"),
                 ..model(crate::autorig::execute)
             }),
         )
@@ -629,6 +634,12 @@ pub static OPS: &[OpDef] = &[
 impl OpDef {
     pub fn is_analysis(&self, mode: &J) -> bool {
         matches!(&self.exec, Exec::Model(m) if m.is_analysis(mode))
+    }
+    /// Whether a run may leave `output` unwritten: in the analysis mode, or in the mode the model
+    /// decides.
+    pub fn may_skip_output(&self, mode: &J) -> bool {
+        matches!(&self.exec, Exec::Model(m)
+            if m.is_analysis(mode) || m.model_decides_mode.is_some_and(|v| mode.s().unwrap_or(v) == v))
     }
     pub fn metrics_sidecar(&self, job: &J, inherited_config: &J) -> bool {
         !self.is_analysis(&job["mode"])

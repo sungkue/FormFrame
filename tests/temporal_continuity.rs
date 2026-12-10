@@ -1079,7 +1079,7 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
             "clip-edit IK miss: {p:?}"
         );
     }
-    // A goal 2 m ahead of a 0.55 m arm: clamped at full extension, reported and warned.
+    // A goal 2 m ahead of a 0.55 m arm: clamped at full extension and reported in its row.
     let far = run(
         &dir,
         r#"{"op":"clip-edit","model":"hero.gltf","source_clip":"Walk","clip":"WalkFar","output":"reach_far.glb",
@@ -1090,13 +1090,6 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
     assert!(
         row.get("unreachable_frames").as_str().starts_with('5'),
         "{row:?}"
-    );
-    let warnings = far.get("warnings").as_arr();
-    assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .starts_with("ik_targets[0]: target out of reach by up to")),
-        "{warnings:?}"
     );
 
     // look_at on_trigger: weight 0 until the trigger's enter (frame 11), then the head turns.

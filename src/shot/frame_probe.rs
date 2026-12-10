@@ -69,10 +69,13 @@ fn n(x: f64) -> J {
 
 /// Luma is Rec.709 weights as integers (54,183,19 / 256) so the pass stays cheap (~2 ms at 1080p).
 /// `bright_px`: pixels above luma 0.85; `contrast`: luma standard deviation over its mean, whole frame.
-/// shortcut: the 0.85 level and the whole-frame region are fixed: `FrameProbe::open` sees only the path and
+/// The earlier keys stay: `plume_bright_px` (= `bright_px`) and `ship_region_contrast` (the same ratio over the
+/// central 30 % x 40 % box).
+/// shortcut: the 0.85 level and the regions are fixed: `FrameProbe::open` sees only the path and
 /// `record` no hero mask; open a level and a region (or the hero mask) when frames.rs passes the job and the mask.
 pub fn metrics(frame: usize, img: &Image) -> J {
-    let px = (img.w * img.h).max(1);
+    let (w, h) = (img.w, img.h);
+    let px = (w * h).max(1);
     let (mut sum, mut clip, mut dark, mut bright) = ([0u64; 3], 0usize, 0usize, 0usize);
     let (mut ls, mut ls2) = (0u64, 0u64);
     for p in img.rgb.chunks_exact(3).take(px) {
@@ -95,6 +98,22 @@ pub fn metrics(frame: usize, img: &Image) -> J {
     } else {
         0.0
     };
+    let (bx0, bx1, by0, by1) = (w * 35 / 100, w * 65 / 100, h * 30 / 100, h * 70 / 100);
+    let (mut s, mut s2, mut k) = (0f64, 0f64, 0usize);
+    for y in by0..by1 {
+        for p in img.rgb[(y * w + bx0) * 3..(y * w + bx1) * 3].chunks_exact(3) {
+            let l = ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32) >> 8) as f64 / 255.0;
+            s += l;
+            s2 += l * l;
+            k += 1;
+        }
+    }
+    let box_mean = s / k.max(1) as f64;
+    let box_contrast = if box_mean > 1e-6 {
+        (s2 / k as f64 - box_mean * box_mean).max(0.0).sqrt() / box_mean
+    } else {
+        0.0
+    };
     obj([
         ("frame", n(frame as f64)),
         (
@@ -105,6 +124,8 @@ pub fn metrics(frame: usize, img: &Image) -> J {
         ("bg_dark_ratio", n(dark as f64 / nf)),
         ("bright_px", n(bright as f64)),
         ("contrast", n(contrast)),
+        ("plume_bright_px", n(bright as f64)),
+        ("ship_region_contrast", n(box_contrast)),
     ])
 }
 
@@ -168,5 +189,16 @@ mod tests {
         };
         assert!(metrics(0, &flat)["contrast"].f().unwrap() < 1e-6);
         assert!(j["contrast"].f().unwrap() > 0.0);
+        assert_eq!(j["plume_bright_px"], j["bright_px"]);
+        // a flat centre box inside a frame with one bright corner: the earlier key reads the box only
+        let mut edged = Image {
+            w: 20,
+            h: 20,
+            rgb: vec![90; 1200],
+        };
+        edged.rgb[..3].copy_from_slice(&[255; 3]);
+        let e = metrics(0, &edged);
+        assert!(e["contrast"].f().unwrap() > 0.0);
+        assert!(e["ship_region_contrast"].f().unwrap() < 1e-6);
     }
 }

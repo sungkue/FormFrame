@@ -188,10 +188,20 @@ enum LookTarget {
     },
 }
 
+/// How `look_at` turns the head (`look_at.mode`).
+#[derive(Clone, Copy, PartialEq)]
+enum LookMode {
+    /// The eased yaw/pitch toward the target is added on top of the clip's neck and head rotation;
+    /// target_keys positions are interpolated linearly.
+    Additive,
+    /// The head's rest-facing axis is turned onto the target from wherever the clip's head faces;
+    /// between target_keys the direction from the head turns along the shortest arc.
+    Aim,
+}
+
 impl LookTarget {
-    /// Unit aim direction from `from` at frame `f` (zero when the target sits at `from`). Between
-    /// target_keys the direction turns along the shortest arc from one key's direction to the next.
-    fn aim(&self, f: usize, fps: f64, from: V) -> V {
+    /// Unit aim direction from `from` at frame `f` (zero when the target sits at `from`).
+    fn aim(&self, f: usize, fps: f64, from: V, mode: LookMode) -> V {
         let to = match self {
             Self::Static(v) => *v,
             Self::Keys(ks) => {
@@ -205,12 +215,13 @@ impl LookTarget {
                     let lo = hi.saturating_sub(1);
                     let span = (ks[hi].0 - ks[lo].0).max(1e-9);
                     let u = ((ff - ks[lo].0) / span).clamp(0.0, 1.0);
-                    let (da, db) = ((ks[lo].1 - from).unit(), (ks[hi].1 - from).unit());
-                    if da.len() < 0.5 || db.len() < 0.5 {
-                        ks[lo].1.lerp(ks[hi].1, u)
-                    } else {
-                        return Q::default().slerp(Q::arc(da, db), u).rot(da).unit();
+                    if mode == LookMode::Aim {
+                        let (da, db) = ((ks[lo].1 - from).unit(), (ks[hi].1 - from).unit());
+                        if da.len() > 0.5 && db.len() > 0.5 {
+                            return Q::default().slerp(Q::arc(da, db), u).rot(da).unit();
+                        }
                     }
+                    ks[lo].1.lerp(ks[hi].1, u)
                 }
             }
             Self::Actor {
@@ -233,9 +244,9 @@ impl LookTarget {
     }
 }
 
-/// Turns neck and head so the head's rest-facing axis aims at the target, limited per frame to
-/// max_yaw_deg / max_pitch_deg measured in the chest frame. None without a look_at spec, else the
-/// report: the facing axis used and the frame spans where the achieved aim is off the wanted one.
+/// Turns neck and head toward the target (`LookMode`), limited per frame to max_yaw_deg /
+/// max_pitch_deg measured in the chest frame. None without a look_at spec, else the report: the
+/// facing axis used and the frame spans where the achieved aim is off the wanted one.
 pub fn look_at(
     m: &Model,
     roles: &RigRoles,
@@ -299,6 +310,14 @@ pub fn look_at(
         }
     };
 
+    let mode = match &spec["mode"] {
+        J::Null => LookMode::Additive,
+        v => match v.s()? {
+            "additive" => LookMode::Additive,
+            "aim" => LookMode::Aim,
+            other => return fail(&format!("look_at.mode '{other}': accepted additive, aim")),
+        },
+    };
     let n = poses.len();
     let (a, b, env) = frame_envelope(spec, n)?;
     let w_strength = weight(&spec["weight"])?;
@@ -328,7 +347,8 @@ pub fn look_at(
     let rest_base_q_inv = base_ref.map_or(Q::default(), |bi| rest_world[bi].decomp().q.inv());
     let local_base_fwd = rest_base_q_inv.rot(front).unit();
     let local_base_up = rest_base_q_inv.rot(V::Y).unit();
-    // the head faces `front` at rest; its own rotation carries that axis through the clip
+    // the head faces `front` at rest; its own rotation carries that axis through the clip (mode aim
+    // turns it onto the target; both modes measure the achieved aim along it)
     let head_fwd = rest_world[head].decomp().q.inv().rot(front).unit();
 
     let dt = 1.0 / fps.max(1e-6);
@@ -345,7 +365,8 @@ pub fn look_at(
 
     let mut state_neck = (0.0f64, 0.0f64);
     let mut state_head = (0.0f64, 0.0f64);
-    // per frame: wanted and achieved [yaw, pitch] in the chest frame, and which axis hit its limit
+    // per frame: effective weight, wanted and achieved [yaw, pitch] in the chest frame, and which
+    // axis hit its limit
     let mut rows = Vec::with_capacity(b + 1 - a);
 
     for f in a..=b {
@@ -357,7 +378,7 @@ pub fn look_at(
             (front, V::Y)
         };
         let lat = up.cross(fwd).unit();
-        let dir = tgt.aim(f, fps, world[head].1);
+        let dir = tgt.aim(f, fps, world[head].1, mode);
         let want = if dir.len() > 0.5 {
             yaw_pitch(dir, fwd, lat, up)
         } else {
@@ -391,34 +412,70 @@ pub fn look_at(
         }
 
         let eff = w_strength * env[f];
-        let achieved = if eff > 0.0 {
-            // angles are taken from where the head faces now: the chest frame turned onto its facing
-            let cur = yaw_pitch(world[head].decomp().q.rot(head_fwd), fwd, lat, up);
-            let r0 = (axis(up, cur[0]) * axis(lat, cur[1])).unit();
-            let (hf, hl, hu) = (r0.rot(fwd), r0.rot(lat), r0.rot(up));
-            let toward = |s: (f64, f64)| {
-                yaw_pitch((axis(up, s.0) * axis(lat, s.1)).rot(fwd), hf, hl, hu)
-            };
-            let (rel_neck, rel_head) = (toward(state_neck), toward(state_head));
-            let neck = neck.filter(|_| neck_share > 0.0);
-            let head_share = if neck.is_some() { 1.0 - neck_share } else { 1.0 };
-            let share = if neck.is_some() { neck_share } else { 0.0 };
-            if let Some(nk) = neck {
-                let q = (axis(hu, rel_neck[0] * share * eff) * axis(hl, rel_neck[1] * share * eff))
-                    .unit();
-                turn(m, &mut poses[f], &world, nk, q);
-            }
-            // the head takes the rest of the turn, from wherever the neck left it
-            let fin = [0, 1].map(|k| eff * (share * rel_neck[k] + head_share * rel_head[k]));
-            let w_cur = m.world(&poses[f]);
-            let now = yaw_pitch(w_cur[head].decomp().q.rot(head_fwd), hf, hl, hu);
-            let q = (axis(hu, fin[0]) * axis(hl, fin[1] - now[1]) * axis(hu, -now[0])).unit();
-            turn(m, &mut poses[f], &w_cur, head, q);
-            yaw_pitch(m.world(&poses[f])[head].decomp().q.rot(head_fwd), fwd, lat, up)
+        // where the head's rest-facing axis points, [yaw, pitch] in the chest frame
+        let facing = |hm: M| yaw_pitch(hm.decomp().q.rot(head_fwd), fwd, lat, up);
+        let achieved = if eff <= 0.0 {
+            facing(world[head])
         } else {
-            yaw_pitch(world[head].decomp().q.rot(head_fwd), fwd, lat, up)
+            match mode {
+                LookMode::Additive => {
+                    let head_share = if neck.is_some() {
+                        1.0 - neck_share
+                    } else {
+                        1.0
+                    };
+                    if let Some(nk) = neck
+                        && neck_share > 0.0
+                    {
+                        let q = (axis(up, state_neck.0 * neck_share * eff)
+                            * axis(lat, state_neck.1 * neck_share * eff))
+                        .unit();
+                        turn(m, &mut poses[f], &world, nk, q);
+                    }
+                    if head_share > 0.0 {
+                        let q = (axis(up, state_head.0 * head_share * eff)
+                            * axis(lat, state_head.1 * head_share * eff))
+                        .unit();
+                        let w_cur = m.world(&poses[f]);
+                        turn(m, &mut poses[f], &w_cur, head, q);
+                    }
+                }
+                LookMode::Aim => {
+                    // angles are taken from where the head faces now: the chest frame turned onto
+                    // its facing
+                    let cur = facing(world[head]);
+                    let r0 = (axis(up, cur[0]) * axis(lat, cur[1])).unit();
+                    let (hf, hl, hu) = (r0.rot(fwd), r0.rot(lat), r0.rot(up));
+                    let toward = |s: (f64, f64)| {
+                        yaw_pitch((axis(up, s.0) * axis(lat, s.1)).rot(fwd), hf, hl, hu)
+                    };
+                    let (rel_neck, rel_head) = (toward(state_neck), toward(state_head));
+                    let neck = neck.filter(|_| neck_share > 0.0);
+                    let head_share = if neck.is_some() {
+                        1.0 - neck_share
+                    } else {
+                        1.0
+                    };
+                    let share = if neck.is_some() { neck_share } else { 0.0 };
+                    if let Some(nk) = neck {
+                        let q = (axis(hu, rel_neck[0] * share * eff)
+                            * axis(hl, rel_neck[1] * share * eff))
+                        .unit();
+                        turn(m, &mut poses[f], &world, nk, q);
+                    }
+                    // the head takes the rest of the turn, from wherever the neck left it
+                    let fin =
+                        [0, 1].map(|k| eff * (share * rel_neck[k] + head_share * rel_head[k]));
+                    let w_cur = m.world(&poses[f]);
+                    let now = yaw_pitch(w_cur[head].decomp().q.rot(head_fwd), hf, hl, hu);
+                    let q =
+                        (axis(hu, fin[0]) * axis(hl, fin[1] - now[1]) * axis(hu, -now[0])).unit();
+                    turn(m, &mut poses[f], &w_cur, head, q);
+                }
+            }
+            facing(m.world(&poses[f])[head])
         };
-        rows.push((f, want, achieved, limited));
+        rows.push((f, eff, want, achieved, limited));
     }
     for ((frames, worst), (field, limit)) in clamped.iter().zip([
         ("look_at.max_yaw_deg", max_yaw),
@@ -436,12 +493,15 @@ pub fn look_at(
             );
         }
     }
-    // spans of frames whose achieved aim is more than 0.5 deg off the wanted one, with the values
-    // of the span's worst frame
-    let off = |r: &(usize, [f64; 2], [f64; 2], [bool; 2])| {
-        ((r.1[0] - r.2[0] + 180.).rem_euclid(360.) - 180.)
+    // spans of full-weight frames whose achieved aim is more than 0.5 deg off the wanted one, with
+    // the values of the span's worst frame (below full weight the aim is partial by request)
+    let off = |r: &(usize, f64, [f64; 2], [f64; 2], [bool; 2])| {
+        if r.1 < 1.0 {
+            return 0.0;
+        }
+        ((r.2[0] - r.3[0] + 180.).rem_euclid(360.) - 180.)
             .abs()
-            .max((r.1[1] - r.2[1]).abs())
+            .max((r.2[1] - r.3[1]).abs())
     };
     let tenth = |x: f64| J::Num((x * 10.).round() / 10.);
     let mut cols: [Vec<J>; 9] = Default::default();
@@ -450,15 +510,15 @@ pub fn look_at(
             continue;
         }
         let worst = span.iter().max_by(|x, y| off(*x).total_cmp(&off(*y))).unwrap();
-        let limited = |k: usize| num(span.iter().filter(|r| r.3[k]).count());
+        let limited = |k: usize| num(span.iter().filter(|r| r.4[k]).count());
         let values = [
             num(span[0].0),
             num(span[span.len() - 1].0),
             num(worst.0),
-            tenth(worst.1[0]),
-            tenth(worst.1[1]),
             tenth(worst.2[0]),
             tenth(worst.2[1]),
+            tenth(worst.3[0]),
+            tenth(worst.3[1]),
             limited(0),
             limited(1),
         ];
@@ -653,7 +713,7 @@ mod tests {
         let (l, r) = (h + V(1.0, 0.0, 1.0), h + V(-3.0, 0.0, 3.0));
         let spec = parse(
             format!(
-                r#"{{"target_keys":[[0,{},{},{}],[2,{},{},{}]],"lag_s":0}}"#,
+                r#"{{"mode":"aim","target_keys":[[0,{},{},{}],[2,{},{},{}]],"lag_s":0}}"#,
                 l.0, l.1, l.2, r.0, r.1, r.2
             )
             .as_bytes(),
@@ -668,5 +728,51 @@ mod tests {
         // every frame reaches its aim, so no span is reported
         assert_eq!(report["off_spans"], J::Null, "{report:?}");
         assert_eq!(report["forward_source"], st("rest_derived"));
+    }
+
+    #[test]
+    fn look_at_default_adds_the_turn_to_the_clip_head_and_lerps_key_points() {
+        let m = mini_humanoid();
+        let roles = RigRoles::resolve(&m);
+        let h = m.world(&m.rest)[4].1;
+        let head_yaw = |pose: &[Tr]| {
+            let f = m.world(pose)[4].decomp().q.rot(V(0.0, 0.0, 1.0));
+            f.0.atan2(f.2).to_degrees()
+        };
+        // the clip turns the head 20 deg; a target straight ahead of the chest asks for no turn
+        let spec = |mode: &str| {
+            let text = format!(
+                r#"{{"target":[{},{},{}],"lag_s":0{mode}}}"#,
+                h.0,
+                h.1,
+                h.2 + 2.0
+            );
+            parse(text.as_bytes()).unwrap()
+        };
+        let mut poses = vec![m.rest.clone(); 2];
+        for p in &mut poses {
+            p[4].q = axis(V::Y, 20.0);
+        }
+        let mut aimed = poses.clone();
+        look_at(&m, &roles, &mut poses, 30.0, &spec("")).unwrap();
+        assert!(
+            (head_yaw(&poses[1]) - 20.0).abs() < 1e-6,
+            "additive keeps the clip's turn"
+        );
+        look_at(&m, &roles, &mut aimed, 30.0, &spec(r#","mode":"aim""#)).unwrap();
+        assert!(head_yaw(&aimed[1]).abs() < 1e-6, "aim faces the target");
+
+        // between target_keys the target point moves linearly: halfway it is the keys' midpoint
+        let (l, r) = (h + V(1.0, 0.0, 1.0), h + V(-3.0, 0.0, 3.0));
+        let text = format!(
+            r#"{{"target_keys":[[0,{},{},{}],[2,{},{},{}]],"lag_s":0}}"#,
+            l.0, l.1, l.2, r.0, r.1, r.2
+        );
+        let mut poses = vec![m.rest.clone(); 3];
+        let spec = parse(text.as_bytes()).unwrap();
+        look_at(&m, &roles, &mut poses, 30.0, &spec).unwrap();
+        let mid = (l + r) * 0.5 - h;
+        let want = mid.0.atan2(mid.2).to_degrees();
+        assert!((head_yaw(&poses[1]) - want).abs() < 1e-6, "{want}");
     }
 }

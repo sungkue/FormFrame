@@ -1171,39 +1171,54 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             crate::gate::GateIssue::target(metric, target, severity, max_val, 0, vec![0], pos)
         };
         let mut issues = Vec::new();
+        // A row carries its bound when its value is the judged quantity; razor, pinch and spike
+        // rows carry a per-span angle or magnitude while the bound is a mesh-wide ratio or count.
         for &(check, lim) in &failed {
             match check {
                 Check::NonManifold => {
                     let n = health.non_manifold_edges as f64;
-                    issues.push(issue("non_manifold_edges", "mesh", 100.0 + n, n, main_center));
+                    issues.push(
+                        issue("non_manifold_edges", "mesh", 100.0 + n, n, main_center)
+                            .with_threshold(lim),
+                    );
                 }
                 Check::DegenerateFaces => {
                     let n = health.degenerate_triangles as f64;
-                    issues.push(issue("degenerate_faces", "mesh", 90.0 + n, n, main_center));
+                    issues.push(
+                        issue("degenerate_faces", "mesh", 90.0 + n, n, main_center)
+                            .with_threshold(lim),
+                    );
                 }
                 Check::FloatingIslands => issues.extend(floating.iter().map(|&i| {
                     let pos = Some(center_of(comps[i].lo, comps[i].hi));
                     issue("floating_islands", "debris", 80.0, floating.len() as f64, pos)
+                        .with_threshold(lim)
                 })),
-                Check::SliverFaces => issues.push(issue(
-                    "sliver_face_pct",
-                    root,
-                    sliver_face_ratio * 100.0 / 3.0,
-                    sliver_face_ratio * 100.0,
-                    main_center,
-                )),
+                Check::SliverFaces => issues.push(
+                    issue(
+                        "sliver_face_pct",
+                        root,
+                        sliver_face_ratio * 100.0 / 3.0,
+                        sliver_face_ratio * 100.0,
+                        main_center,
+                    )
+                    .with_threshold(lim * 100.0),
+                ),
                 Check::CurvatureSpike => issues.extend(curvature_spikes.iter().map(|sp| {
                     let pos = Some(center_of(sp.lo, sp.hi));
                     let sev = 50.0 + sp.magnitude;
                     issue("curvature_spike", sp.part.as_str(), sev, sp.magnitude, pos)
                 })),
-                Check::TooFlat | Check::NoisyOverdetail => issues.push(issue(
-                    "rest_pct",
-                    root,
-                    (rest_pct - lim).abs(),
-                    rest_pct,
-                    main_center,
-                )),
+                Check::TooFlat | Check::NoisyOverdetail => issues.push(
+                    issue(
+                        "rest_pct",
+                        root,
+                        (rest_pct - lim).abs(),
+                        rest_pct,
+                        main_center,
+                    )
+                    .with_threshold(lim),
+                ),
                 Check::RazorEdges => issues.extend(razor_spans.iter().map(|sp| {
                     let pos = Some(center_of(sp.lo, sp.hi));
                     let sev = razor_edge_ratio * 100.0;
@@ -1215,17 +1230,25 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 })),
                 Check::NotWatertight => {
                     let n = health.boundary_edges as f64;
-                    issues.push(issue("boundary_edges", root, 40.0, n, main_center));
+                    issues.push(
+                        issue("boundary_edges", root, 40.0, n, main_center).with_threshold(lim),
+                    );
                 }
                 Check::UvOverlap => {
                     if let Some((ov, _)) = uv_qa {
                         let pct = ov * 100.0;
-                        issues.push(issue("uv_overlap_pct", "uv0", pct, pct, main_center));
+                        issues.push(
+                            issue("uv_overlap_pct", "uv0", pct, pct, main_center)
+                                .with_threshold(lim * 100.0),
+                        );
                     }
                 }
                 Check::TexelDensityCv => {
                     if let Some((_, cv)) = uv_qa {
-                        issues.push(issue("texel_density_cv", "uv0", cv * 10.0, cv, main_center));
+                        issues.push(
+                            issue("texel_density_cv", "uv0", cv * 10.0, cv, main_center)
+                                .with_threshold(lim),
+                        );
                     }
                 }
             }

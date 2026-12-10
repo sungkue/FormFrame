@@ -63,11 +63,12 @@ fn mesh_qa_without_stage_or_thresholds_reports_numbers_only() {
         "sliver_face_ratio",
         "curvature_spike_count",
     ] {
-        c.get("surface_flow").get(k).as_f64();
+        assert!(c.get("surface_flow").get(k).as_f64() >= 0.0, "{k}");
     }
     let hier = c.get("detail_hierarchy");
     for k in ["rest_pct", "secondary_pct", "micro_pct"] {
-        hier.get(k).as_f64();
+        let pct = hier.get(k).as_f64();
+        assert!((0.0..=100.0).contains(&pct), "{k} {pct}");
     }
     assert_eq!(hier.get("status"), &Val::Null);
 
@@ -146,6 +147,33 @@ fn mesh_qa_thresholds_change_the_classification() {
         0.0
     );
     assert!(wider.get("passed").as_bool(), "{wider:?}");
+}
+
+/// Gate output without stage keeps the baseline stage-less table (WARN, debris row) and each row
+/// whose value is the judged count carries its bound.
+#[test]
+fn mesh_qa_gate_without_stage_keeps_the_baseline_status() {
+    let tmp = TempDir::new("thin_m1_gate");
+    let debris = tmp.path().join("debris.glb");
+    boxes(&debris, true);
+    let model = esc_path(&debris);
+    let g = result(&format!(
+        r#"{{"op":"mesh-qa","model":"{model}","output_mode":"gate"}}"#
+    ));
+    assert_eq!(g.get("status").as_str(), "WARN", "{g:?}");
+    let rows = g.get("failures").as_arr();
+    let island = rows
+        .iter()
+        .find(|r| r.get("code").as_str() == "FLOATING_ISLANDS")
+        .unwrap_or_else(|| panic!("no debris row: {g:?}"));
+    assert_eq!(island.get("max_val").as_f64(), 1.0, "{island:?}");
+    assert_eq!(island.get("threshold").as_f64(), 0.0, "{island:?}");
+    // a razor row's value is a span's dihedral, not the judged ratio, so it has no bound
+    let razor = rows
+        .iter()
+        .find(|r| r.get("code").as_str() == "RAZOR_EDGES")
+        .unwrap_or_else(|| panic!("no razor row: {g:?}"));
+    assert_eq!(razor.get("threshold"), &Val::Null, "{razor:?}");
 }
 
 #[test]

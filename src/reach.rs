@@ -3,6 +3,7 @@
 //! (`hand_to_prop` / `prop_to_hand`) and declarative finger grip poses. Legacy `ik_targets`
 //! run through the same per-frame solver. Solves only rotate joints, so bone lengths never change.
 use crate::kinematics::{ReachMiss, axis, ik, range, reach_deficit, turn, vec3, weight};
+use crate::motion_diff::round4;
 use crate::rig::HumanoidRigMap;
 use crate::timeline::smoothstep;
 use crate::{R, fail, json::*, math::*, model::*};
@@ -12,7 +13,7 @@ pub(crate) const FINGER_WORDS: [&str; 7] = [
 ];
 /// Clavicle assist engages smoothly from this fraction of the arm's reach.
 const ASSIST_FROM: f64 = 0.9;
-/// `reach_ik` fields only one mode reads; an entry of the other mode rejects them instead of ignoring them.
+/// `reach_ik` fields only one mode reads; an entry of the other mode ignores them.
 const MODE_ONLY_FIELDS: &[(&str, &str)] = &[
     ("target_pos", "hand_to_prop"),
     ("target_rotation", "hand_to_prop"),
@@ -37,25 +38,31 @@ const MODE_ONLY_FIELDS: &[(&str, &str)] = &[
     ("grip_tolerance_deg", "prop_to_hand"),
 ];
 
-/// Rejects, before any pose work, a `reach_ik` field the entry's mode does not read.
-pub(crate) fn check_modes(spec: &J) -> R<()> {
+/// Lists in `adjusted` every `reach_ik` field the entry's mode does not read.
+pub(crate) fn report_ignored(spec: &J) -> R<()> {
     for (i, g) in spec.list()?.iter().enumerate() {
         let mode = g["mode"].s().unwrap_or("hand_to_prop");
         if !matches!(mode, "hand_to_prop" | "prop_to_hand") {
             continue;
         }
-        if let Some((field, only)) = MODE_ONLY_FIELDS
+        for (field, _) in MODE_ONLY_FIELDS
             .iter()
-            .find(|(f, m)| g[*f] != J::Null && *m != mode)
+            .filter(|(f, m)| g[*f] != J::Null && *m != mode)
         {
-            return fail(&format!(
-                "reach_ik[{i}]: mode '{mode}' ignores field '{field}' (read only by {only})"
-            ));
+            crate::system::adjusted(
+                &format!("reach_ik.{i}.{field}"),
+                g[*field].clone(),
+                J::Null,
+                "ignored_by_mode",
+            );
         }
         if mode == "prop_to_hand" && g["prop_socket"] != J::Null && g["prop_anchor"] != J::Null {
-            return fail(&format!(
-                "reach_ik[{i}]: mode 'prop_to_hand' with prop_socket ignores field 'prop_anchor' (the socket is the anchor)"
-            ));
+            crate::system::adjusted(
+                &format!("reach_ik.{i}.prop_anchor"),
+                g["prop_anchor"].clone(),
+                J::Null,
+                "socket_is_anchor",
+            );
         }
     }
     Ok(())
@@ -928,8 +935,11 @@ pub(crate) fn apply_reach(
             ("hold_frames_checked", num(s.checked)),
             ("max_error_cm", J::Num(s.max_err * unit_cm)),
             ("mean_error_cm", J::Num(s.mean(s.sum_err) * unit_cm)),
-            ("final_max_error_cm", J::Num(s.final_max * unit_cm)),
-            ("final_mean_error_cm", J::Num(s.mean(s.final_sum) * unit_cm)),
+            ("final_max_error_cm", J::Num(round4(s.final_max * unit_cm))),
+            (
+                "final_mean_error_cm",
+                J::Num(round4(s.mean(s.final_sum) * unit_cm)),
+            ),
             ("fingers_posed", num(e.fingers.len())),
             ("fingers_overridden", num(e.fingers_overridden)),
             ("ik_weight", J::Num(e.weight)),

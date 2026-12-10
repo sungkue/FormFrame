@@ -735,67 +735,85 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         if let Some(min) = iou_min
             && avg_iou < min
         {
-            issues.push(crate::gate::GateIssue::target(
-                "silhouette_iou_pct",
-                "mesh",
-                (1.0 - avg_iou) * 100.0,
-                avg_iou * 100.0,
-                0,
-                vec![0],
-                Some(axis_center),
-            ));
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "silhouette_iou_pct",
+                    "mesh",
+                    (1.0 - avg_iou) * 100.0,
+                    avg_iou * 100.0,
+                    0,
+                    vec![0],
+                    Some(axis_center),
+                )
+                .with_threshold(min * 100.0),
+            );
         }
         if let Some(max) = chamfer_max
             && avg_chamfer > max
         {
-            issues.push(crate::gate::GateIssue::target(
-                "contour_chamfer_px",
-                "mesh",
-                avg_chamfer * 5.0,
-                avg_chamfer,
-                0,
-                vec![0],
-                Some(axis_center),
-            ));
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "contour_chamfer_px",
+                    "mesh",
+                    avg_chamfer * 5.0,
+                    avg_chamfer,
+                    0,
+                    vec![0],
+                    Some(axis_center),
+                )
+                .with_threshold(max),
+            );
         }
         if let Some(max) = chamfer_diag_max
             && avg_chamfer_diag_pct > max
         {
-            issues.push(crate::gate::GateIssue::target(
-                "contour_chamfer_diag_pct",
-                "mesh",
-                avg_chamfer_diag_pct,
-                avg_chamfer_diag_pct,
-                0,
-                vec![0],
-                Some(axis_center),
-            ));
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "contour_chamfer_diag_pct",
+                    "mesh",
+                    avg_chamfer_diag_pct,
+                    avg_chamfer_diag_pct,
+                    0,
+                    vec![0],
+                    Some(axis_center),
+                )
+                .with_threshold(max),
+            );
         }
         if let Some(max) = aspect_max
             && worst_aspect_err.abs() > max
         {
-            issues.push(crate::gate::GateIssue::target(
-                "aspect_ratio_err_pct",
-                "mesh",
-                worst_aspect_err.abs(),
-                worst_aspect_err,
-                0,
-                vec![0],
-                Some(axis_center),
-            ));
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "aspect_ratio_err_pct",
+                    "mesh",
+                    worst_aspect_err.abs(),
+                    worst_aspect_err,
+                    0,
+                    vec![0],
+                    Some(axis_center),
+                )
+                .with_threshold(max),
+            );
         }
-        for s in &over_limit {
-            let mut pos = axis_center;
-            pos[axis_idx] = (s.span[0] + s.span[1]) * 0.5;
-            issues.push(crate::gate::GateIssue::target(
-                "slice_width_err_pct",
-                &s.view,
-                s.width_err_pct.abs(),
-                s.width_err_pct,
-                0,
-                vec![0],
-                Some(pos),
-            ));
+        // over_limit is empty without a slice limit
+        if let Some(lim) = slice_max {
+            for s in &over_limit {
+                let mut pos = axis_center;
+                pos[axis_idx] = (s.span[0] + s.span[1]) * 0.5;
+                issues.push(
+                    crate::gate::GateIssue::target(
+                        "slice_width_err_pct",
+                        &s.view,
+                        s.width_err_pct.abs(),
+                        s.width_err_pct,
+                        0,
+                        vec![0],
+                        Some(pos),
+                    )
+                    .with_threshold(lim),
+                );
+            }
         }
         return Ok(crate::gate::build_gate_report(
             if passed { "PASS" } else { "FAIL" },

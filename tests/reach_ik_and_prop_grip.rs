@@ -781,6 +781,29 @@ fn prop_to_hand_tracking() {
     );
 }
 
+/// thin_k1 B1: a reach_ik field the entry's mode does not read is ignored (the baseline ran such a
+/// request) and listed in `adjusted`.
+#[test]
+fn thin_k1_field_of_the_other_mode_is_ignored_and_reported() {
+    let tmp = TempDir::new("k1_other_mode");
+    let src = write_fixture(&tmp, "bottle.glb", &fx_bottle());
+    let out = tmp.path().join("carry.glb");
+    let s = run_json(&format!(
+        r#"{{"op":"clip-edit","model":"{}","source_clip":"Swing","clip":"Carry","output":"{}","fps":{FPS},"reach_ik":[{{"id":"bottle","arm":"right_arm","mode":"prop_to_hand","prop":"Bottle","prop_anchor":[0,-0.05,0],"hand_offset":[0,-0.08,0.03],"grab_frame":10,"release_frame":40,"palm_clearance_cm":1}}]}}"#,
+        esc_path(&src),
+        esc_path(&out)
+    ));
+    assert!(out.exists(), "{s}");
+    let response = parse_json(&s);
+    assert!(
+        response.get("adjusted").as_arr_or_empty().iter().any(|r| {
+            r.get("field").as_str() == "reach_ik.0.palm_clearance_cm"
+                && r.get("why").as_str() == "ignored_by_mode"
+        }),
+        "{s}"
+    );
+}
+
 fn overlapping(ranges: &str, a: u32, b: u32) -> bool {
     ranges.split(',').any(|r| {
         let mut it = r.trim().split('-');

@@ -375,8 +375,15 @@ pub fn render(m: &Model, j: &J) -> R<J> {
         &pose.points,
         center,
     );
-    if clip.duration > 600. {
-        return fail("review exceeds 10 minutes");
+    // up to the old 10-minute limit as before; past it only trails holds memory per frame (every
+    // frame's bone transforms), while a sheet streams its rows
+    if op == "trails" && clip.duration > 600. {
+        crate::dynamics::check_track_size(
+            "trails frames x bones",
+            ((clip.duration * fps).round() + 1.) * m.names.len() as f64,
+            std::mem::size_of::<M>(),
+            "shorten the clip or lower fps",
+        )?;
     }
     let review_fps = if op == "sheet" { 6. } else { fps };
     let initial = cam;
@@ -1015,7 +1022,15 @@ fn compare(
         return fail("compare needs 1..16 clips and even size");
     }
     let width = s * clips.len();
-    dimensions(width, 2 * s)?;
+    // up to the old 8-megapixel frame as before; past it the frame's working memory decides
+    if width * 2 * s > 8_388_608 {
+        crate::dynamics::check_track_size(
+            "compare frame pixels (size x clips x 2 size)",
+            (width * 2 * s) as f64,
+            12,
+            "lower size or the clip count",
+        )?;
+    }
     let mut video_columns = vec![];
     let mut overlays = std::collections::BTreeMap::new();
     let mut rig_columns = vec![];
@@ -1090,9 +1105,6 @@ fn compare(
         .iter()
         .map(|(_, v)| (v.frames.len() - 1) as f64 / fps)
         .fold(clip_duration, f64::max);
-    if duration > 600. {
-        return fail("comparison exceeds 10 minutes");
-    }
     let count = (duration * fps).round() as usize + 1;
     for take in &takes {
         let initial = cams;

@@ -115,7 +115,7 @@ fn collect_events(
         } else {
             event["frame"].f()? / event_fps
         };
-        if !time.is_finite() || time < 0. {
+        if !time.is_finite() {
             return fail("invalid event time");
         }
         let at = |t: f64| obj([("name", st(name)), ("time_s", J::Num(t))]);
@@ -126,6 +126,10 @@ fn collect_events(
                 continue;
             }
             offset + (time - start).max(0.)
+        } else if time < 0. {
+            // a shot events_out event before its start_frame (negative video_s) is not in the video
+            adjusted(&field, at(time), J::Null, "before_video_start");
+            continue;
         } else {
             time
         };
@@ -179,16 +183,15 @@ struct Graph {
     event_sounds: Vec<J>,
     /// Output-timeline second where each clip starts (the xfade offset for clips with a transition).
     starts: Vec<f64>,
+    /// Sources in the output audio: clips whose own audio stream is used, audio_tracks placed.
+    clip_audio: usize,
+    tracks: usize,
 }
 impl Graph {
     fn build(j: &J, media: &[J], w: usize, h: usize, fps: f64) -> R<Self> {
         let clips = j["clips"].items()?;
         // audio_tracks replace the clips' own audio unless keep_clip_audio mixes both.
         let clip_audio = j["audio_tracks"] == J::Null || j["keep_clip_audio"] == J::Bool(true);
-        let keep = clip_audio
-            && media[..clips.len()]
-                .iter()
-                .any(|m| stream(m, "audio").is_some());
         let mut g = Self {
             filters: vec![],
             total: 0.,
@@ -197,7 +200,17 @@ impl Graph {
             sound_files: vec![],
             event_sounds: vec![],
             starts: vec![],
+            clip_audio: if clip_audio {
+                media[..clips.len()]
+                    .iter()
+                    .filter(|m| stream(m, "audio").is_some())
+                    .count()
+            } else {
+                0
+            },
+            tracks: 0,
         };
+        let keep = g.clip_audio > 0;
         let fit = match j["fit"].s().unwrap_or("pad") {
             "pad" => format!(
                 "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
@@ -378,6 +391,7 @@ impl Graph {
             let raw = t["filter"].s().map(|f| format!(",{f}")).unwrap_or_default();
             g.filters.push(format!("[{i}:a:0]atrim=start={start}:duration={len},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo{raw}{repeat},atrim=duration={dur},volume={vol}{fade},adelay={}S:all=1[t{k}]",(delay*48000.).round() as usize));
             labels.push_str(&format!("[t{k}]"));
+            g.tracks += 1;
         }
         // Clip audio joins the mix when something is mixed with it (event sounds or audio_tracks).
         if (!events.is_empty() || !labels.is_empty())
@@ -508,7 +522,7 @@ pub fn execute(j: &J) -> R<J> {
         cmd.arg(crate::render_types::ffmpeg_filter_complex_file_flag())
             .arg(&script.tmp)
             .args(["-map", &format!("[{}]", graph.video)]);
-        if let Some(label) = graph.audio {
+        if let Some(label) = &graph.audio {
             cmd.args(["-map", &format!("[{label}]"), "-c:a", "aac"]);
         } else {
             cmd.arg("-an");
@@ -531,6 +545,15 @@ pub fn execute(j: &J) -> R<J> {
     let mut result = obj([
         ("output", st(path)),
         ("encoder", st(codec[0])),
+        // every encoder FormFrame picks is an H.264 one but the mpeg4 fallback
+        (
+            "video_codec",
+            st(if codec[0].contains("264") {
+                "h264"
+            } else {
+                codec[0]
+            }),
+        ),
         ("width", num(w)),
         ("height", num(h)),
         ("fps", J::Num(fps)),
@@ -538,6 +561,15 @@ pub fn execute(j: &J) -> R<J> {
         ("clip_starts_s", nums(graph.starts.iter().copied())),
         ("clips", num(clips.len())),
         ("audio_tracks", num(tracks.len())),
+        (
+            "audio",
+            obj([
+                ("stream", J::Bool(graph.audio.is_some())),
+                ("clip_audio", num(graph.clip_audio)),
+                ("tracks", num(graph.tracks)),
+                ("event_sounds", num(graph.event_sounds.len())),
+            ]),
+        ),
     ]);
     if j["event_audio"] != J::Null {
         result["event_sfx"] = num(graph.event_sounds.len());

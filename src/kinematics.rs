@@ -96,14 +96,6 @@ impl ReachMiss {
         row["unreachable_frames"] = st(&frames);
         Some(frames)
     }
-    /// [`Self::fill`] plus a result warning line repeating the numbers.
-    pub(crate) fn report(&self, row: &mut J, what: &str) -> Option<String> {
-        let frames = self.fill(row)?;
-        Some(format!(
-            "{what}: target out of reach by up to {:.4} m on frames {frames}; the chain was clamped at full extension or its fold limit (no bone stretch)",
-            self.max
-        ))
-    }
 }
 
 pub(crate) fn weight(v: &J) -> R<f64> {

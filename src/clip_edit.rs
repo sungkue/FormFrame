@@ -58,6 +58,10 @@ impl Retime {
         }
         Ok(Self(keys))
     }
+    /// The last output frame.
+    fn last_out(&self) -> f64 {
+        self.0[self.0.len() - 1][1].round()
+    }
     /// Source frame shown at output frame `of` (held before the first and after the last pair).
     fn src(&self, of: f64) -> f64 {
         let keys = &self.0;
@@ -94,11 +98,9 @@ impl Retime {
 }
 
 /// Resample the pose sequence through the retime map.
-fn retime_poses(m: &Model, poses: &[Vec<Tr>], r: &Retime) -> R<Vec<Vec<Tr>>> {
+fn retime_poses(m: &Model, poses: &[Vec<Tr>], r: &Retime) -> Vec<Vec<Tr>> {
     let n = poses.len();
-    let last_out = r.0[r.0.len() - 1][1].round();
-    pose_budget(last_out, m)?;
-    let new_n = last_out as usize + 1;
+    let new_n = r.last_out() as usize + 1;
     let mut out = Vec::with_capacity(new_n);
     for f in 0..new_n {
         let src_f = r.src(f as f64);
@@ -111,7 +113,7 @@ fn retime_poses(m: &Model, poses: &[Vec<Tr>], r: &Retime) -> R<Vec<Vec<Tr>>> {
         }
         out.push(frame);
     }
-    Ok(out)
+    out
 }
 
 /// Apply Gaussian quaternion smoothing over targeted frame spans and bones while protecting impact frames.
@@ -259,12 +261,19 @@ fn retimed_metadata(
     Ok((events, qa))
 }
 
-/// Poses for frames 0..=last of every bone fit the job's working-memory budget.
-fn pose_budget(last: f64, m: &Model) -> R<()> {
+/// Poses for frames 0..=last of every bone fit the job's working-memory budget: the base clip, the
+/// attempt being solved and its export copy, plus the best attempt kept under auto_apply_safe. Sizes
+/// within the old fixed cap (last frame <= MAX_FRAMES, frames x bones <= 1e6) always run.
+pub(crate) fn pose_budget(last: f64, m: &Model, j: &J) -> R<()> {
+    let bones = m.rest.len();
+    if last <= crate::validate::MAX_FRAMES as f64 && (last + 1.) * bones as f64 <= 1e6 {
+        return Ok(());
+    }
+    let copies = 3 + usize::from(j["auto_apply_safe"] == J::Bool(true));
     crate::dynamics::check_track_size(
         "clip-edit poses",
         last + 1.,
-        m.rest.len() * std::mem::size_of::<Tr>(),
+        copies * bones * std::mem::size_of::<Tr>(),
         "shorten the clip or lower fps",
     )
 }
@@ -278,7 +287,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     if !has_source && !has_keyposes && !has_6dof {
         return fail("clip-edit requires source_clip, keyposes, or solve_6dof");
     }
-    crate::reach::check_modes(&j["reach_ik"])?;
+    crate::reach::report_ignored(&j["reach_ik"])?;
     let fps = rate(&j["fps"], 30.)?;
     let mut max_morph_f = 0usize;
     for entry in j["morph_keys"].list()? {
@@ -312,7 +321,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             if let Ok(req_n) = j["frames"].u() {
                 last = last.max(req_n.saturating_sub(1) as f64);
             }
-            pose_budget(last, m)?;
+            pose_budget(last, m, j)?;
             let bn = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
             Some(
                 (0..bn)
@@ -331,8 +340,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         } else {
             None
         };
-        let (syn, sn, ik_rows) =
-            crate::pose_synth::synthesize(m, base_poses.as_deref(), j, fps, &mut warnings)?;
+        let (syn, sn, ik_rows) = crate::pose_synth::synthesize(m, base_poses.as_deref(), j, fps)?;
         keypose_ik_report = ik_rows;
         if max_morph_f >= sn {
             return fail("morph_keys exceed synthesized keyposes frame range");
@@ -346,7 +354,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1) as f64);
         }
-        pose_budget(last, m)?;
+        pose_budget(last, m, j)?;
         let n = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
         (0..n)
             .map(|i| {
@@ -368,7 +376,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1) as f64);
         }
-        pose_budget(last, m)?;
+        pose_budget(last, m, j)?;
         let n = (last as usize).max(1) + 1;
         vec![m.rest.clone(); n]
     };
@@ -376,7 +384,8 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let retime = if j["retime"] != J::Null {
         let t = std::time::Instant::now();
         let r = Retime::parse(&j["retime"], poses.len())?;
-        poses = retime_poses(m, &poses, &r)?;
+        pose_budget(r.last_out(), m, j)?;
+        poses = retime_poses(m, &poses, &r);
         applied.push(st("retime"));
         lap(&mut stage_ms, "retime", t);
         Some(r)
@@ -395,7 +404,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             continue;
         }
         let total = poses.len().saturating_add(count - usize::from(inertialize));
-        pose_budget(total as f64 - 1., m)?;
+        pose_budget(total as f64 - 1., m, j)?;
         let mut appended: Vec<_> = (0..count)
             .map(|i| clip.pose(m, (i as f64 / fps).min(clip.duration)))
             .collect();
@@ -784,7 +793,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if auto {
             temporary.0.push(path.clone());
         }
-        let gate = if j["verify_with_gate"] == J::Bool(true) {
+        let (gate, rank) = if j["verify_with_gate"] == J::Bool(true) {
             let t = std::time::Instant::now();
             let mut gate_job = j.clone();
             gate_job["output"] = st(path.to_str().ok_or("invalid output path")?);
@@ -796,7 +805,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             lap(&mut stage_ms, "gate", t);
             gate
         } else {
-            J::Null
+            (J::Null, Default::default())
         };
         Ok(Attempt {
             spec: spec.clone(),
@@ -805,21 +814,26 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             physics,
             keys,
             gate,
+            rank,
             poses,
             path,
         })
     };
     let mut spec = j["reach_ik"].clone();
-    let mut attempts = vec![attempt(&spec, 0)?];
+    // Only the best attempt so far and the one being made stay in memory.
+    let mut best = attempt(&spec, 0)?;
+    let mut best_step = 0;
     let mut corrections = Vec::new();
     let mut rejected = Vec::new();
     let stop = if auto {
+        // the latest attempt's gate: the next step patches from it
+        let mut gate = best.gate.clone();
+        let mut step = 0;
         loop {
-            let last = &attempts[attempts.len() - 1];
-            if last.gate["status"].s().ok() == Some("PASS") {
+            if gate["status"].s().ok() == Some("PASS") {
                 break "pass";
             }
-            let step = attempts.len();
+            step += 1;
             if step > 3 {
                 break "step_limit";
             }
@@ -827,7 +841,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
                 m,
                 &spec,
                 &j["reach_ik"],
-                &last.gate,
+                &gate,
                 step,
                 n,
                 unit_cm,
@@ -836,16 +850,25 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             if patches.is_empty() {
                 break "no_patch";
             }
-            let before = measured(&last.gate)?;
             let entries = spec.items()?;
-            let changes = arr(patches.iter().map(|p| {
-                obj([
-                    ("path", st(&format!("reach_ik.{}.{}", p.entry, p.field))),
-                    ("from", entries[p.entry][p.field].clone()),
-                    ("to", J::Num(p.to)),
-                    ("issue", st(p.issue)),
-                ])
-            }));
+            let mut row = obj([
+                ("step", num(step)),
+                (
+                    "changes",
+                    arr(patches.iter().map(|p| {
+                        obj([
+                            ("path", st(&format!("reach_ik.{}.{}", p.entry, p.field))),
+                            ("from", entries[p.entry][p.field].clone()),
+                            ("to", J::Num(p.to)),
+                            ("issue", st(p.issue)),
+                        ])
+                    })),
+                ),
+            ]);
+            // a later step starts from the previous step's `after`
+            if step == 1 {
+                row["before"] = measured(&gate)?;
+            }
             if let J::Arr(entries) = &mut spec {
                 for p in &patches {
                     entries[p.entry][p.field] = J::Num(p.to);
@@ -872,25 +895,28 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
                             ]));
                         }
                     }
-                    corrections.push(obj([
-                        ("step", num(step)),
-                        ("entries", arr(entries)),
-                        ("gate_status", a.gate["status"].clone()),
-                        ("ms", J::Num(t0.elapsed().as_secs_f64() * 1e3)),
-                        ("changes", changes),
-                        ("before", before),
-                        ("after", measured(&a.gate)?),
-                    ]));
-                    attempts.push(a);
+                    row["entries"] = arr(entries);
+                    row["gate_status"] = a.gate["status"].clone();
+                    row["ms"] = J::Num(t0.elapsed().as_secs_f64() * 1e3);
+                    row["after"] = measured(&a.gate)?;
+                    corrections.push(row);
+                    gate = a.gate.clone();
+                    // a tie keeps the earlier attempt
+                    let (x, y) = (a.rank, best.rank);
+                    if x.0
+                        .cmp(&y.0)
+                        .then(x.1.cmp(&y.1))
+                        .then(x.2.total_cmp(&y.2))
+                        .is_lt()
+                    {
+                        best = a;
+                        best_step = step;
+                    }
                 }
                 // A later attempt never fails the job: the best attempt so far is returned.
                 Err(e) => {
-                    corrections.push(obj([
-                        ("step", num(step)),
-                        ("changes", changes),
-                        ("before", before),
-                        ("error", st(&e.to_string())),
-                    ]));
+                    row["error"] = st(&e.to_string());
+                    corrections.push(row);
                     break "attempt_failed";
                 }
             }
@@ -898,22 +924,12 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     } else {
         ""
     };
-    // Best: a PASS gate, else the fewest gate failures, then the smallest summed cm failure, then the earliest.
-    let rank = |a: &Attempt| {
-        let failures = a.gate["failures"].list().unwrap_or(&[]);
-        let cm: f64 = failures
-            .iter()
-            .filter(|f| f["metric"].s().is_ok_and(|s| s.ends_with("_cm")))
-            .map(|f| f["max_val"].f().unwrap_or(0.))
-            .sum();
-        (a.gate["status"].s().ok() != Some("PASS"), failures.len(), cm)
-    };
-    let best = (0..attempts.len())
-        .min_by(|&a, &b| {
-            let (x, y) = (rank(&attempts[a]), rank(&attempts[b]));
-            x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.total_cmp(&y.2))
-        })
-        .unwrap_or(0);
+    // the published request's own attempt: its failures are the reply's gate.failures
+    if best_step == 0
+        && let Some(J::Obj(first)) = corrections.first_mut()
+    {
+        first.remove("before");
+    }
     let Attempt {
         spec: used_spec,
         reach,
@@ -923,7 +939,8 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         gate,
         poses: winner_poses,
         path: winner_path,
-    } = attempts.swap_remove(best);
+        ..
+    } = best;
     if reach.is_some() {
         applied.push(st("reach_ik"));
     }
@@ -1005,10 +1022,10 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     }
     if auto {
         res["auto_corrections"] = arr(corrections);
-        res["auto_best_step"] = num(best);
+        res["auto_best_step"] = num(best_step);
         res["auto_stop"] = st(stop);
         if !rejected.is_empty() {
-            res["auto_rejected_patches"] = arr(rejected);
+            res["auto_rejected_patches"] = arr(rejected.into_iter().map(|(_, row)| row));
         }
     }
     if gate != J::Null {
@@ -1072,8 +1089,8 @@ fn write_reach_keys(
     ]))
 }
 
-/// One reach_ik solve, physics bake and export (+ gate) of the clip; `auto_apply_safe` keeps each
-/// attempt and publishes the best.
+/// One reach_ik solve, physics bake and export (+ gate) of the clip; `auto_apply_safe` keeps the
+/// best attempt and publishes it.
 struct Attempt {
     spec: J,
     reach: Option<crate::reach::ReachOut>,
@@ -1081,6 +1098,7 @@ struct Attempt {
     physics: Option<(J, Vec<String>)>,
     keys: (usize, usize),
     gate: J,
+    rank: Rank,
     poses: Vec<Vec<Tr>>,
     path: std::path::PathBuf,
 }
@@ -1096,8 +1114,8 @@ struct Patch {
 /// `auto_apply_safe` step `step` (1..=3) from the gate of the clip `spec` made, per hand_to_prop
 /// prop / prop_socket entry: palm_clearance_cm += its grip penetration, else the deepest mesh
 /// penetration + 0.3 cm, by 0.2..1.5 cm; from step 2 also elbow_swivel_deg = the request value +5
-/// (step 2) or -5 (step 3). An entry whose patched form does not parse stays unpatched and is
-/// listed in `rejected`.
+/// (step 2) or -5 (step 3). An entry whose patched form does not parse stays unpatched, is listed
+/// in `rejected` (entry index, row) and skipped by later steps.
 #[allow(clippy::too_many_arguments)]
 fn reach_patches(
     m: &Model,
@@ -1107,7 +1125,7 @@ fn reach_patches(
     step: usize,
     n: usize,
     unit_cm: f64,
-    rejected: &mut Vec<J>,
+    rejected: &mut Vec<(usize, J)>,
 ) -> R<Vec<Patch>> {
     let failures = gate["failures"].list()?;
     let max_val = |metric: &str, target: Option<&str>| {
@@ -1124,6 +1142,7 @@ fn reach_patches(
     for (i, entry) in spec.list()?.iter().enumerate() {
         if entry["mode"].s().unwrap_or("hand_to_prop") != "hand_to_prop"
             || (entry["prop"] == J::Null && entry["prop_socket"] == J::Null)
+            || rejected.iter().any(|(e, _)| *e == i)
         {
             continue;
         }
@@ -1158,12 +1177,13 @@ fn reach_patches(
                 issue,
             })),
             Err(e) => rejected.extend(fields.into_iter().map(|(field, to)| {
-                obj([
+                let row = obj([
                     ("step", num(step)),
                     ("path", st(&format!("reach_ik.{i}.{field}"))),
                     ("value", J::Num(to)),
                     ("error", st(&e.to_string())),
-                ])
+                ]);
+                (i, row)
             })),
         }
     }
@@ -1222,7 +1242,7 @@ fn facing(m: &Model, keyposes: &J, poses: &[Vec<Tr>]) -> R<Option<J>> {
     let rest = m.world(&m.rest);
     let yaw = |w: &World, b: usize| {
         let f = (w[b].decomp().q * rest[b].decomp().q.inv()).rot(roles.forward);
-        J::Num(f.0.atan2(f.2).to_degrees())
+        J::Num(crate::motion_diff::round4(f.0.atan2(f.2).to_degrees()))
     };
     let rows = keys.into_iter().map(|(k, f)| {
         let w = m.world(&poses[f]);
@@ -1264,8 +1284,12 @@ impl Drop for TempAttempts {
     }
 }
 
+/// How an attempt's gate ranks, smaller first: not PASS, then the count of failures reach owns, then
+/// their summed `_cm` values, both before the reply's max_issues cut.
+type Rank = (bool, usize, f64);
+
 /// Stage 2 numeric gate on the written clip: bone length, mesh overlap and the auto grip checks.
-fn verify_gate(j: &J, fps: f64, checks: Vec<J>) -> R<J> {
+fn verify_gate(j: &J, fps: f64, checks: Vec<J>) -> R<(J, Rank)> {
     let out = Model::load(Path::new(j["output"].s()?))?;
     let mut q = obj([
         ("clip", j["clip"].clone()),
@@ -1295,19 +1319,28 @@ fn verify_gate(j: &J, fps: f64, checks: Vec<J>) -> R<J> {
                     || s == "mesh_penetration_cm"
             })
         })
-        .take(crate::gate::max_issues(j))
         .cloned()
         .collect();
+    let cm: f64 = owned
+        .iter()
+        .filter(|f| f["metric"].s().is_ok_and(|s| s.ends_with("_cm")))
+        .map(|f| f["max_val"].f().unwrap_or(0.))
+        .sum();
+    let count = owned.len();
     if let J::Obj(o) = &mut g {
         o.remove("omitted_count");
         if owned.is_empty() {
             o.remove("failures");
             o.insert("status".into(), st("PASS"));
         } else {
-            o.insert("failures".into(), arr(owned));
+            o.insert(
+                "failures".into(),
+                arr(owned.into_iter().take(crate::gate::max_issues(j))),
+            );
         }
     }
-    Ok(g)
+    let rank = (g["status"].s().ok() != Some("PASS"), count, cm);
+    Ok((g, rank))
 }
 
 #[cfg(test)]

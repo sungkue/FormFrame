@@ -70,9 +70,11 @@ fn polishing_a_uv_mesh_reports_the_dropped_attribute() {
         path(&input),
         path(&output)
     ));
-    let row = adjusted_row(&x, "input.attributes.TEXCOORD_0")
+    // one row on the request field the data came from, counting the primitives that lost it
+    let row = adjusted_row(&x, "model")
         .unwrap_or_else(|| panic!("TEXCOORD_0 drop not reported: {x:?}"));
-    assert_eq!(row["got"], J::Str("present".into()));
+    assert_eq!(row["got"]["attributes"]["TEXCOORD_0"], J::Num(1.0), "{row:?}");
+    assert_eq!(row["got"]["targets"], J::Null, "{row:?}");
     assert_eq!(row["used"], J::Null);
     assert_eq!(row["why"], J::Str("dropped_by_remesh".into()));
     // No style or stage was asked for, so no verdict.
@@ -146,6 +148,36 @@ fn values_past_the_old_caps_run() {
         assert_eq!(row["why"], J::Str("edge_bevel_failed".into()), "{x:?}");
     }
     assert!(x["result"]["faces_after"].u().unwrap() > 12, "{x:?}");
+}
+
+/// A resolution the old schema allowed (<= 128) whose grid passes the budget runs as on the
+/// baseline: the grid is cropped to 148 cells per axis and the crop is listed.
+#[test]
+fn sdf_grid_at_an_old_resolution_over_the_budget_is_cropped_and_runs() {
+    let tmp = TempDir::new("thin_m2_crop");
+    let input = tmp.path().join("cube.glb");
+    let output = tmp.path().join("out.glb");
+    uv_cube(&input);
+    // 1 m cube, radius 0.5: 391 cells per axis x 32 B = 1.9 GB, over the 280 MB budget
+    let job = format!(
+        r#"{{"op":"mesh-polish","model":"{}","output":"{}","mode":"sdf_fillet","sdf_resolution":128,"bevel_radius":0.5,"compact":true}}"#,
+        path(&input),
+        path(&output)
+    );
+    let o = common::run_cli(
+        &["submit", "--standalone", "--mem-mb", "256", "--json", "-"],
+        Some(&job),
+        None,
+    );
+    let x = formframe::parse(&o.stdout).unwrap();
+    assert!(o.status.success(), "{x:?}");
+    let row = adjusted_row(&x, "bevel_radius")
+        .unwrap_or_else(|| panic!("crop not reported: {x:?}"));
+    assert_eq!(row["why"], J::Str("sdf_grid_cropped".into()));
+    assert_eq!(row["got"], J::Num(0.5));
+    let dims: Vec<f64> = row["used"].items().unwrap().iter().map(|d| d.f().unwrap()).collect();
+    assert_eq!(dims, [148.0, 148.0, 148.0], "{row:?}");
+    assert!(output.is_file());
 }
 
 #[test]

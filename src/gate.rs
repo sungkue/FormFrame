@@ -23,6 +23,12 @@ pub(crate) fn round1(v: f64) -> f64 {
 
 /// Unit of a measurement, read from the suffix its name carries (`foot_slide_cm` -> cm).
 fn unit_of(metric: &str) -> Option<&'static str> {
+    // the kinetics detections (score_report::kinetic_peaks) carry no unit suffix
+    match metric {
+        "fall" | "popping" => return Some("deg"),
+        "floating" | "com_drift" => return Some("cm"),
+        _ => {}
+    }
     [
         ("_m_s2", "m/s2"),
         ("_pct", "%"),

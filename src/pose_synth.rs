@@ -4,7 +4,7 @@ use crate::{
     kinematics::{ReachMiss, axis, ik, pole_local, range, reach_deficit, turn, vec3, weight},
     math::*,
     model::{Model, World, side},
-    timeline::{ease, smoothstep},
+    timeline::{ease_open, smoothstep},
 };
 use std::{collections::BTreeSet, f64::consts::PI};
 
@@ -14,6 +14,18 @@ fn normal(s: &str) -> String {
         .filter(char::is_ascii_alphanumeric)
         .collect()
 }
+
+/// Name words a limb chain's upper, lower and end bone are picked by (`RigRoles::resolve`).
+const ARM_WORDS: [&[&str]; 3] = [
+    &["upperarm", "frontupper", "foreleg", "shoulder", "arm"],
+    &["forearm", "lowerarm", "frontshin", "elbow"],
+    &["hand", "wrist", "frontpaw", "paw"],
+];
+const LEG_WORDS: [&[&str]; 3] = [
+    &["thigh", "upleg", "upperleg", "hindupper"],
+    &["shin", "calf", "lowerleg", "hindshin", "knee"],
+    &["foot", "ankle", "hindpaw", "paw"],
+];
 
 pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
     if !(0.0..=1.0).contains(&u) {
@@ -25,7 +37,8 @@ pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
     let (preset, amount) = if let Ok(s) = spec.s() {
         (s, None)
     } else if spec.items().is_ok() {
-        return ease(spec, u);
+        // a pose curve: Bezier y outside 0..1 overshoots the key
+        return ease_open(spec, u);
     } else {
         let p = spec["preset"].s()?;
         let amt = if spec["amount"] == J::Null {
@@ -82,12 +95,14 @@ pub struct RigRoles {
     pub chest: Option<usize>,
     pub neck: Option<usize>,
     pub head: Option<usize>,
-    pub arm_l: Option<[usize; 3]>,
-    pub arm_r: Option<[usize; 3]>,
+    /// Upper, lower and end bone of a limb chain, else the index (0..3) of the first one no bone
+    /// matched (the ones after it are searched under it, so they are missing too).
+    pub arm_l: Result<[usize; 3], usize>,
+    pub arm_r: Result<[usize; 3], usize>,
     pub shoulder_l: Option<usize>,
     pub shoulder_r: Option<usize>,
-    pub leg_l: Option<[usize; 3]>,
-    pub leg_r: Option<[usize; 3]>,
+    pub leg_l: Result<[usize; 3], usize>,
+    pub leg_r: Result<[usize; 3], usize>,
     pub lateral: V,
     pub forward: V,
 }
@@ -167,39 +182,15 @@ impl RigRoles {
             })
             .or_else(|| m.order.first().copied());
 
-        let resolve_chain = |left: bool, arm: bool| -> Option<[usize; 3]> {
-            let a = if arm {
-                pick(
-                    &["upperarm", "frontupper", "foreleg", "shoulder", "arm"],
-                    Some(left),
-                    None,
-                )?
-            } else {
-                pick(
-                    &["thigh", "upleg", "upperleg", "hindupper"],
-                    Some(left),
-                    None,
-                )?
-            };
-            let b = if arm {
-                pick(
-                    &["forearm", "lowerarm", "frontshin", "elbow"],
-                    Some(left),
-                    Some(a),
-                )?
-            } else {
-                pick(
-                    &["shin", "calf", "lowerleg", "hindshin", "knee"],
-                    Some(left),
-                    Some(a),
-                )?
-            };
-            let c = if arm {
-                pick(&["hand", "wrist", "frontpaw", "paw"], Some(left), Some(b))?
-            } else {
-                pick(&["foot", "ankle", "hindpaw", "paw"], Some(left), Some(b))?
-            };
-            Some([a, b, c])
+        let resolve_chain = |left: bool, arm: bool| -> Result<[usize; 3], usize> {
+            let mut bones = [0; 3];
+            let mut parent = None;
+            let words = if arm { ARM_WORDS } else { LEG_WORDS };
+            for (k, (slot, w)) in bones.iter_mut().zip(words).enumerate() {
+                *slot = pick(w, Some(left), parent).ok_or(k)?;
+                parent = Some(*slot);
+            }
+            Ok(bones)
         };
 
         let arm_l = resolve_chain(true, true);
@@ -207,13 +198,15 @@ impl RigRoles {
         let leg_l = resolve_chain(true, false);
         let leg_r = resolve_chain(false, false);
 
-        let shoulder_l = pick(&["clavicle", "collar"], Some(true), None).or(arm_l.map(|c| c[0]));
-        let shoulder_r = pick(&["clavicle", "collar"], Some(false), None).or(arm_r.map(|c| c[0]));
+        let shoulder_l =
+            pick(&["clavicle", "collar"], Some(true), None).or(arm_l.ok().map(|c| c[0]));
+        let shoulder_r =
+            pick(&["clavicle", "collar"], Some(false), None).or(arm_r.ok().map(|c| c[0]));
 
         let mut lateral = V::default();
         for pair in [
-            (arm_l.map(|c| c[0]), arm_r.map(|c| c[0])),
-            (leg_l.map(|c| c[0]), leg_r.map(|c| c[0])),
+            (arm_l.ok().map(|c| c[0]), arm_r.ok().map(|c| c[0])),
+            (leg_l.ok().map(|c| c[0]), leg_r.ok().map(|c| c[0])),
         ] {
             if let (Some(l), Some(r)) = pair {
                 let d = rest[l].1 - rest[r].1;
@@ -247,27 +240,43 @@ impl RigRoles {
         }
     }
 
-    fn chain_by_name(&self, m: &Model, name: &str) -> R<[usize; 3]> {
-        match name {
-            "arm.L" | "arm_l" => self.arm_l.ok_or_else(|| "arm.L chain not found".into()),
-            "arm.R" | "arm_r" => self.arm_r.ok_or_else(|| "arm.R chain not found".into()),
-            "leg.L" | "leg_l" | "hind_leg.L" => {
-                self.leg_l.ok_or_else(|| "leg.L chain not found".into())
-            }
-            "leg.R" | "leg_r" | "hind_leg.R" => {
-                self.leg_r.ok_or_else(|| "leg.R chain not found".into())
-            }
-            "front_leg.L" => self
-                .arm_l
-                .ok_or_else(|| "front_leg.L chain not found".into()),
-            "front_leg.R" => self
-                .arm_r
-                .ok_or_else(|| "front_leg.R chain not found".into()),
+    /// The chain preset `name` at request path `path`.
+    fn chain_by_name(&self, name: &str, path: &str) -> R<[usize; 3]> {
+        let (chain, left, words) = match name {
+            "arm.L" | "arm_l" | "front_leg.L" => (self.arm_l, true, ARM_WORDS),
+            "arm.R" | "arm_r" | "front_leg.R" => (self.arm_r, false, ARM_WORDS),
+            "leg.L" | "leg_l" | "hind_leg.L" => (self.leg_l, true, LEG_WORDS),
+            "leg.R" | "leg_r" | "hind_leg.R" => (self.leg_r, false, LEG_WORDS),
             other => {
-                let _ = m;
-                fail(&format!("unknown IK chain preset '{other}'"))
+                return fail(&format!(
+                    "{path} '{other}': unknown IK chain preset; accepted: arm.L, arm.R, leg.L, leg.R, front_leg.L, front_leg.R, hind_leg.L, hind_leg.R, arm_l, arm_r, leg_l, leg_r"
+                ));
             }
-        }
+        };
+        chain.map_err(|k| {
+            let role = ["upper", "lower", "end"];
+            let needs = (0..3)
+                .map(|i| format!("{} ({})", role[i], words[i].join("|")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let found = [
+                ("arm.L", self.arm_l),
+                ("arm.R", self.arm_r),
+                ("leg.L", self.leg_l),
+                ("leg.R", self.leg_r),
+            ]
+            .iter()
+            .filter(|(_, c)| c.is_ok())
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>();
+            format!(
+                "{path} '{name}': chain not found; it needs {} bones whose names contain {needs}, each under the one before; missing on this rig: {}; chains on this rig: {}",
+                if left { "left" } else { "right" },
+                role[k..].join(", "),
+                if found.is_empty() { "none".to_string() } else { found.join(", ") }
+            )
+            .into()
+        })
     }
 }
 
@@ -334,12 +343,19 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) -> f64 {
     deficit
 }
 
-fn parse_ik_spec(m: &Model, roles: &RigRoles, rest_world: &World, spec: &J) -> R<IkGoalSpec> {
+/// One `keyposes[].ik` goal; `path` is its request path.
+fn parse_ik_spec(
+    m: &Model,
+    roles: &RigRoles,
+    rest_world: &World,
+    spec: &J,
+    path: &str,
+) -> R<IkGoalSpec> {
     let bones = if let Ok(chain_name) = spec["chain"].s() {
         if spec["bones"] != J::Null {
             return fail("specify IK chain or bones once");
         }
-        roles.chain_by_name(m, chain_name)?
+        roles.chain_by_name(chain_name, &format!("{path}.chain"))?
     } else {
         let ids = spec["bones"]
             .items()?
@@ -369,8 +385,8 @@ fn parse_ik_spec(m: &Model, roles: &RigRoles, rest_world: &World, spec: &J) -> R
         let p = vec3(&spec["pole"])?;
         pole_parent.map_or(p, |pi| rest_world[pi].decomp().q.inv().rot(p))
     } else {
-        let is_leg = roles.leg_l == Some(bones)
-            || roles.leg_r == Some(bones)
+        let is_leg = roles.leg_l == Ok(bones)
+            || roles.leg_r == Ok(bones)
             || normal(&m.names[bones[0]]).contains("thigh")
             || normal(&m.names[bones[0]]).contains("hind");
         let default_pole = if is_leg {
@@ -413,7 +429,6 @@ pub fn synthesize(
     base_poses: Option<&[Vec<Tr>]>,
     j: &J,
     fps: f64,
-    warnings: &mut Vec<J>,
 ) -> R<(Vec<Vec<Tr>>, usize, Vec<J>)> {
     let _ = fps;
     let items = j["keyposes"].list()?;
@@ -448,24 +463,17 @@ pub fn synthesize(
     let max_kf = parsed_keys.last().map_or(0, |k| k.1);
     let default_n = base_poses.map_or(max_kf + 1, |p| p.len()).max(max_kf + 1);
     let n = j["frames"].opt_u(default_n)?;
-    if n < 2 || n <= max_kf || n > crate::validate::MAX_FRAMES {
+    if n < 2 || n <= max_kf {
         return fail(&format!(
-            "keyposes frames {n}: need 2..={} frames and more than the last key frame {max_kf}",
-            crate::validate::MAX_FRAMES
+            "keyposes frames {n}: need at least 2 frames and more than the last key frame {max_kf}"
         ));
     }
-    // the keyed poses and their export copy
-    crate::dynamics::check_track_size(
-        "keyposes (frames x bones)",
-        n as f64 * m.rest.len() as f64,
-        2 * std::mem::size_of::<Tr>(),
-        "lower frames",
-    )?;
+    crate::clip_edit::pose_budget(n as f64 - 1., m, j)?;
 
     let root_id = roles.root.or(roles.pelvis).unwrap_or(0);
     let mut built_keys = Vec::with_capacity(parsed_keys.len());
 
-    for (entry, f) in parsed_keys {
+    for (k, (entry, f)) in parsed_keys.into_iter().enumerate() {
         let mut pose = if let Some(base) = base_poses {
             base[f.min(base.len() - 1)].clone()
         } else {
@@ -512,8 +520,9 @@ pub fn synthesize(
         }
 
         let mut iks = Vec::new();
-        for ik_j in entry["ik"].list()? {
-            let goal_spec = parse_ik_spec(m, &roles, &rest_world, ik_j)?;
+        for (i, ik_j) in entry["ik"].list()?.iter().enumerate() {
+            let path = format!("keyposes[{k}].ik[{i}]");
+            let goal_spec = parse_ik_spec(m, &roles, &rest_world, ik_j, &path)?;
             let mut miss = ReachMiss::default();
             miss.add(f, solve_ik_goal(m, &mut pose, &goal_spec));
             iks.push((goal_spec, miss));
@@ -588,14 +597,13 @@ pub fn synthesize(
     let _ = range(&J::Null, n);
     let mut report = vec![];
     for (k, key) in built_keys.iter().enumerate() {
-        for (i, (g, miss)) in key.iks.iter().enumerate() {
+        for (g, miss) in &key.iks {
             let mut row = obj([
                 ("keypose", num(k)),
                 ("frame", num(key.frame)),
                 ("bones", arr(g.bones.map(|b| st(&m.names[b])))),
             ]);
-            let what = format!("keyposes[{k}].ik[{i}]");
-            warnings.extend(miss.report(&mut row, &what).map(|w| st(&w)));
+            miss.fill(&mut row);
             report.push(row);
         }
     }

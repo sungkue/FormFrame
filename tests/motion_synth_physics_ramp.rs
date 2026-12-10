@@ -376,7 +376,7 @@ fn videoless_keyposes_and_additive_micro_motion() {
             .any(|v| v.as_str() == "keyposes")
     );
 
-    // Keypose IK: a foot planted where it rests is in reach; a hand goal 3 m out is reported and warned.
+    // Keypose IK: a foot planted where it rests is in reach (counted); a hand goal 3 m out gets a row.
     let (_, keyed) = run_cli(
         &dir,
         Some(2),
@@ -384,25 +384,19 @@ fn videoless_keyposes_and_additive_micro_motion() {
             "keyposes":[{"frame":0,"ik":[{"chain":"leg.L","offset":[0,0,0]},{"chain":"arm.R","target":[3,1.35,0]}]},{"frame":10}]}"#,
     );
     let kr = keyed.get("result");
-    let rows = kr.get("keypose_ik_report").as_arr();
-    assert_eq!(rows[0].get("unreachable_deficit_m"), &Val::Null, "{kr:?}");
+    let report = kr.get("keypose_ik_report");
+    assert_eq!(report.get("reached").as_f64(), 1.0, "{kr:?}");
+    let rows = report.get("rows").as_arr();
+    assert_eq!(rows.len(), 1, "{kr:?}");
+    let row = rows[0].as_arr();
+    assert_eq!(row[0].as_f64(), 0.0, "{kr:?}");
+    assert_eq!(row[1].as_f64(), 0.0, "{kr:?}");
+    assert!(row[3].as_f64() > 2.0, "{kr:?}");
+    assert_eq!(row[4].as_str(), "0", "{kr:?}");
+    let warnings = kr.get("warnings").as_arr_or_empty();
     assert!(
-        rows[1].get("unreachable_deficit_m").as_f64() > 2.0,
-        "{kr:?}"
-    );
-    assert_eq!(rows[1].get("unreachable_frames").as_str(), "0", "{kr:?}");
-    let warnings = kr.get("warnings").as_arr();
-    assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .starts_with("keyposes[0].ik[1]: target out of reach")),
-        "{warnings:?}"
-    );
-    assert!(
-        !warnings
-            .iter()
-            .any(|w| w.as_str().starts_with("keyposes[0].ik[0]")),
-        "{warnings:?}"
+        !warnings.iter().any(|w| w.as_str().starts_with("keyposes[")),
+        "the numbers are on the row: {warnings:?}"
     );
 
     // Verify anticipation pullback (< 0) at frame 2 and overshoot (> 0.30) at frame 14 on pelvis Z

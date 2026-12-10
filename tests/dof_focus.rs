@@ -1,6 +1,7 @@
-//! The DOF focus a shot uses is reported with what set it (`result.auto.dof_focus_m`), and a subject the focus
-//! blurs past its own on-screen size is flagged by the probe (`SUBJECT_DEFOCUSED`) instead of vanishing silently.
-//! The depth range and the shadow fit come from the scene bounds, not from where `camera.target` sits.
+//! The DOF focus a shot uses is reported with what set it (`result.auto.dof_focus_m`), and the probe measures how far
+//! the focus blurs the subject against its own on-screen size (`probe.defocus_ratio`); a code comes only from a
+//! `probe_thresholds` bound. The depth range and the shadow fit come from the scene bounds, not from where
+//! `camera.target` sits.
 mod common;
 
 use common::{
@@ -56,9 +57,22 @@ fn shot(dir: &Path, size: f64, fields: &str) -> Result<Val, String> {
     )
 }
 
-fn defocused(result: &Val) -> bool {
-    *result.get("probe").get("SUBJECT_DEFOCUSED") != Val::Null
+/// The blur diameter at the subject over its on-screen size; 1 or more loses the subject.
+fn defocus(result: &Val) -> f64 {
+    result.get("probe").get("defocus_ratio").as_f64()
 }
+
+/// Whether the probe judged the ratio against a request bound.
+fn flagged(result: &Val) -> bool {
+    result
+        .get("probe")
+        .get("codes")
+        .as_arr_or_empty()
+        .contains(&Val::Str("defocus_ratio".into()))
+}
+
+/// Flags a subject the blur covers past its own size.
+const BOUND: &str = r#","probe_thresholds":{"defocus_ratio":{"max":1}}"#;
 
 #[test]
 fn aim_only_target_sets_the_focus_and_a_lost_subject_is_flagged() {
@@ -67,23 +81,36 @@ fn aim_only_target_sets_the_focus_and_a_lost_subject_is_flagged() {
     let focus = r.get("auto").get("dof_focus_m");
     assert_eq!(focus.get("source").as_str(), "camera.target", "{r:?}");
     assert!((focus.get("value").as_f64() - 1.0).abs() < 1e-9, "{r:?}");
-    assert!(
-        r.get("probe").get("SUBJECT_DEFOCUSED").as_f64() >= 1.0,
-        "{r:?}"
-    );
+    assert!(defocus(&r) >= 1.0, "{r:?}");
+    // measured, not judged, without a bound
+    assert!(!flagged(&r), "{r:?}");
 
-    // declared intent silences the code
+    let bound = shot(
+        tmp.path(),
+        3.0,
+        &format!(r#","dof":{{"aperture":2}}{BOUND}"#),
+    )
+    .unwrap();
+    assert!(flagged(&bound), "{bound:?}");
+
+    // declared intent silences the code and keeps the number
     let allowed = shot(
         tmp.path(),
         3.0,
-        r#","dof":{"aperture":2},"intent_allow":["subject_defocused"]"#,
+        &format!(r#","dof":{{"aperture":2}}{BOUND},"intent_allow":["defocus_ratio"]"#),
     )
     .unwrap();
-    assert!(!defocused(&allowed), "{allowed:?}");
+    assert!(!flagged(&allowed), "{allowed:?}");
+    assert_eq!(defocus(&allowed), defocus(&bound), "{allowed:?}");
 
-    // a subject wider than the blur keeps a sharp core and is not flagged
-    let big = shot(tmp.path(), 20.0, r#","dof":{"aperture":2}"#).unwrap();
-    assert!(!defocused(&big), "{big:?}");
+    // a subject wider than the blur keeps a sharp core and stays inside the bound
+    let big = shot(
+        tmp.path(),
+        20.0,
+        &format!(r#","dof":{{"aperture":2}}{BOUND}"#),
+    )
+    .unwrap();
+    assert!(defocus(&big) < 1.0 && !flagged(&big), "{big:?}");
 }
 
 #[test]
@@ -96,7 +123,7 @@ fn explicit_focus_reports_its_source_and_keeps_the_subject() {
         (focus.get("value").as_f64() - 90.0).abs() < 1e-6,
         "{on_actor:?}"
     );
-    assert!(!defocused(&on_actor), "{on_actor:?}");
+    assert!(defocus(&on_actor) < 1.0, "{on_actor:?}");
 
     let fixed = shot(
         tmp.path(),
@@ -107,7 +134,7 @@ fn explicit_focus_reports_its_source_and_keeps_the_subject() {
     let focus = fixed.get("auto").get("dof_focus_m");
     assert_eq!(focus.get("source").as_str(), "focus_distance", "{fixed:?}");
     assert_eq!(focus.get("value").as_f64(), 90.0, "{fixed:?}");
-    assert!(!defocused(&fixed), "{fixed:?}");
+    assert!(defocus(&fixed) < 1.0, "{fixed:?}");
 
     let both = shot(
         tmp.path(),
@@ -182,5 +209,6 @@ fn no_dof_reports_no_focus() {
     let tmp = TempDir::new("dof_focus_none");
     let r = shot(tmp.path(), 3.0, "").unwrap();
     assert_eq!(*r.get("auto").get("dof_focus_m"), Val::Null, "{r:?}");
-    assert!(!defocused(&r), "{r:?}");
+    // without dof there is no blur to measure
+    assert_eq!(*r.get("probe").get("defocus_ratio"), Val::Null, "{r:?}");
 }

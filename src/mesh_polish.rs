@@ -1448,16 +1448,17 @@ fn apply_conformal_edge_splits(
 }
 
 /// Pure-Rust narrow-band voxel SDF + morphological closing/smoothing fillet + Surface Nets isosurface + Taubin smoothing.
-/// `None` when no isosurface came out (empty input or no sign change in the grid).
+/// The mesh is `None` when no isosurface came out (empty input or no sign change in the grid); the
+/// grid dims are `Some` when the grid was cropped to fit the working-memory budget.
 fn sdf_fillet_mesh(
     tm: &TriMesh,
     bevel_radius: f64,
     sdf_res: usize,
     taubin_iters: usize,
     grooves: &[GrooveSpec],
-) -> R<Option<TriMesh>> {
+) -> R<(Option<TriMesh>, Option<[f64; 3]>)> {
     if tm.tris.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let (lo, hi, diag) = bounds_of(&tm.pos);
     let span = hi - lo;
@@ -1466,17 +1467,24 @@ fn sdf_fillet_mesh(
     let pad = (bevel_radius * 2.0 + vox * 3.0).max(vox * 3.0);
     let org = lo - V(pad, pad, pad);
     let full = span + V(2.0 * pad, 2.0 * pad, 2.0 * pad);
-    let [gx, gy, gz] = [full.0, full.1, full.2].map(|e| ((e / vox).ceil() + 1.0).max(16.0));
+    let mut dims = [full.0, full.1, full.2].map(|e| ((e / vox).ceil() + 1.0).max(16.0));
+    let [gx, gy, gz] = dims;
     // Peak working set: phi plus the three f64 copies each blur pass holds (cell_vid comes after they are freed).
     let need = gx * gy * gz * 32.0;
     let budget = crate::system::mem_budget_bytes() as f64;
+    let mut cropped = None;
     if need > budget {
-        let mb = |b: f64| b / (1 << 20) as f64;
-        return fail(&format!(
-            "mesh-polish sdf_resolution {sdf_res}: a {gx:.0}x{gy:.0}x{gz:.0} voxel grid x 32 B = {:.0} MB, over the {:.0} MB working-memory budget; lower sdf_resolution or bevel_radius, or raise --mem-mb",
-            mb(need),
-            mb(budget)
-        ));
+        // sdf_resolution up to the old maximum 128 runs as before: each axis cropped to 148 cells (104 MB)
+        if sdf_res > 128 {
+            let mb = |b: f64| b / (1 << 20) as f64;
+            return fail(&format!(
+                "mesh-polish sdf_resolution {sdf_res}: a {gx:.0}x{gy:.0}x{gz:.0} voxel grid x 32 B = {:.0} MB, over the {:.0} MB working-memory budget; lower sdf_resolution or bevel_radius, or raise --mem-mb",
+                mb(need),
+                mb(budget)
+            ));
+        }
+        dims = dims.map(|g| g.min(148.0));
+        cropped = Some(dims);
     }
     let raw_tris: Vec<[V; 3]> = tm
         .tris
@@ -1484,7 +1492,7 @@ fn sdf_fillet_mesh(
         .map(|&[a, b, c]| [tm.pos[a], tm.pos[b], tm.pos[c]])
         .collect();
     let surf = Surface::build(raw_tris);
-    let [nx, ny, nz] = [gx, gy, gz].map(|g| g as usize);
+    let [nx, ny, nz] = dims.map(|g| g as usize);
     let stride_y = nx;
     let stride_z = nx * ny;
 
@@ -1699,7 +1707,7 @@ fn sdf_fillet_mesh(
     }
 
     if tris.is_empty() {
-        return Ok(None);
+        return Ok((None, cropped));
     }
 
     // 4. Volume-preserving Taubin smoothing
@@ -1729,7 +1737,10 @@ fn sdf_fillet_mesh(
         step_taubin(&mut verts, -0.53);
     }
 
-    Ok(Some(compact_tri_mesh(TriMesh { pos: verts, tris })))
+    Ok((
+        Some(compact_tri_mesh(TriMesh { pos: verts, tris })),
+        cropped,
+    ))
 }
 
 /// Compute area- and angle-weighted vertex normals, splitting vertices only along intentional creases
@@ -1927,6 +1938,40 @@ fn transfer_skin_weights(
     Ok(Some(rebuilt))
 }
 
+/// Input-model data a remesh does not carry: primitives per dropped vertex attribute, primitives
+/// that had morph targets, removed morph-weight animation channels.
+#[derive(Default)]
+pub(crate) struct Dropped {
+    attributes: BTreeMap<String, usize>,
+    pub(crate) targets: usize,
+    pub(crate) weight_channels: usize,
+}
+
+impl Dropped {
+    /// One `adjusted` row on `model`, none when nothing was dropped.
+    pub(crate) fn report(self) {
+        let mut got = obj([]);
+        if !self.attributes.is_empty() {
+            got["attributes"] = J::Obj(
+                self.attributes
+                    .into_iter()
+                    .map(|(name, prims)| (name, num(prims)))
+                    .collect(),
+            );
+        }
+        if self.targets > 0 {
+            got["targets"] = num(self.targets);
+        }
+        if self.weight_channels > 0 {
+            got["weight_channels"] = num(self.weight_channels);
+        }
+        if got != obj([]) {
+            crate::system::adjusted("model", got, J::Null, "dropped_by_remesh");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_primitive_geometry(
     doc: &mut J,
     bin: &mut Vec<u8>,
@@ -1935,6 +1980,7 @@ fn write_primitive_geometry(
     normals: &[V],
     tris: &[[usize; 3]],
     skin_weights: Option<&[[(u16, f32); 4]]>,
+    dropped: &mut Dropped,
 ) -> R<()> {
     let pos_acc = crate::assemble::vector_accessor(doc, bin, verts, true)?;
     let nrm_acc = crate::assemble::vector_accessor(doc, bin, normals, false)?;
@@ -1975,12 +2021,7 @@ fn write_primitive_geometry(
     // The rebuilt surface has new vertices, so per-vertex data other than position, normal and skin is not carried.
     if let Ok(old) = prim["attributes"].obj() {
         for name in old.keys().filter(|k| attrs[k.as_str()] == J::Null) {
-            crate::system::adjusted(
-                &format!("input.attributes.{name}"),
-                st("present"),
-                J::Null,
-                "dropped_by_remesh",
-            );
+            *dropped.attributes.entry(name.clone()).or_default() += 1;
         }
     }
     if let J::Obj(p_obj) = prim {
@@ -1990,7 +2031,7 @@ fn write_primitive_geometry(
             p_obj.insert("mode".into(), num(4));
         }
         if p_obj.remove("targets").is_some() {
-            crate::system::adjusted("input.targets", st("present"), J::Null, "dropped_by_remesh");
+            dropped.targets += 1;
         }
     }
     Ok(())
@@ -2020,21 +2061,6 @@ fn operation(j: &J) -> R<Operation> {
         .any(|key| j[*key] != J::Null)
     {
         return fail("mesh-polish simplification cannot be combined with bevel fields");
-    }
-    let ratio = j["simplify_target_ratio"].opt_f(1.0)?;
-    if ratio.is_nan() || ratio <= 0.0 || ratio > 1.0 {
-        return fail(&format!(
-            "mesh-polish simplify_target_ratio {ratio} must be in (0, 1]"
-        ));
-    }
-    let max_error = j["max_geometric_error"].opt_f(0.0)?;
-    if !max_error.is_finite() || max_error < 0.0 {
-        return fail(&format!(
-            "mesh-polish max_geometric_error {max_error} must be finite and >= 0"
-        ));
-    }
-    if j["simplify_max_tris"] != J::Null && j["simplify_max_tris"].u()? == 0 {
-        return fail("mesh-polish simplify_max_tris 0 must be >= 1");
     }
     for key in ["lock_borders", "preserve_uv_seams", "optimize_vertex_cache"] {
         if j[key] != J::Null {
@@ -2086,23 +2112,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         return fail("mesh-polish requires a model with at least one mesh primitive");
     }
     let default_mode = PolishMode::parse(j["mode"].s().unwrap_or("auto"))?;
-    // A dihedral angle between face normals lies in 0..=180.
-    let check_angle = |field: &str, v: f64| -> R<f64> {
-        if (0.0..=180.0).contains(&v) {
-            Ok(v)
-        } else {
-            fail(&format!("mesh-polish {field} {v} must be in 0..=180 degrees"))
-        }
-    };
-    let check_segments = |field: &str, v: usize| -> R<usize> {
-        if v >= 1 {
-            Ok(v)
-        } else {
-            fail(&format!("mesh-polish {field} 0 must be >= 1"))
-        }
-    };
-    let default_angle = check_angle("angle_deg", j["angle_deg"].opt_f(45.0)?)?;
-    let default_segments = check_segments("segments", j["segments"].opt_u(2)?)?;
+    let default_angle = j["angle_deg"].opt_f(45.0)?;
+    let default_segments = j["segments"].opt_u(2)?;
     let explicit_radius = if j["bevel_radius"] == J::Null {
         None
     } else {
@@ -2113,20 +2124,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         Some(r)
     };
     let span_fraction = j["bevel_span_fraction"].opt_f(0.36)?;
-    if !span_fraction.is_finite() || span_fraction <= 0.0 {
-        return fail(&format!(
-            "mesh-polish bevel_span_fraction {span_fraction} must be finite and > 0"
-        ));
-    }
     let sdf_res = sdf_resolution(j)?;
-    if sdf_res == 0 {
-        return fail("mesh-polish sdf_resolution 0 must be >= 1");
-    }
     let taubin_iters = j["taubin_iters"].opt_u(4)?;
 
     let mut rules = Vec::<PartRule>::new();
     if let Ok(items) = j["part_rules"].items() {
-        for (ri, r) in items.iter().enumerate() {
+        for r in items {
             let pattern = r["match"].s()?.to_owned();
             let mode = if r["mode"] == J::Null {
                 None
@@ -2145,14 +2148,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             let segments = if r["segments"] == J::Null {
                 None
             } else {
-                let field = format!("part_rules.{ri}.segments");
-                Some(check_segments(&field, r["segments"].u()?)?)
+                Some(r["segments"].u()?)
             };
             let angle_deg = if r["angle_deg"] == J::Null {
                 None
             } else {
-                let field = format!("part_rules.{ri}.angle_deg");
-                Some(check_angle(&field, r["angle_deg"].f()?)?)
+                Some(r["angle_deg"].f()?)
             };
             let preserve_sharp = r["preserve_sharp"] == J::Bool(true);
             rules.push(PartRule {
@@ -2268,6 +2269,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let mut applied_all = Vec::<f64>::new();
     // Radius field -> (requested value, smallest applied radius) where the edge-span cap cut it.
     let mut capped = BTreeMap::<String, (J, f64)>::new();
+    let mut dropped = Dropped::default();
 
     for (node_idx, meshes) in group {
         let mid = m.doc["nodes"].items()?[node_idx]["mesh"].u()?;
@@ -2416,13 +2418,26 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                             );
                         }
                         sdf_parts += 1;
-                        match sdf_fillet_mesh(
+                        let (filleted, cropped) = sdf_fillet_mesh(
                             &welded,
                             local_radius,
                             sdf_res,
                             taubin_iters,
                             &local_grooves,
-                        )? {
+                        )?;
+                        if let Some(dims) = cropped {
+                            let from_rule = matched_rule.is_some_and(|r| r.bevel_radius.is_some());
+                            crate::system::adjusted(
+                                &source("bevel_radius", from_rule),
+                                matched_rule
+                                    .and_then(|r| r.bevel_radius)
+                                    .or(explicit_radius)
+                                    .map_or(J::Null, J::Num),
+                                nums(dims),
+                                "sdf_grid_cropped",
+                            );
+                        }
+                        match filleted {
                             Some(filleted) => {
                                 used_algo = "sdf_fillet";
                                 offsets.push(local_radius);
@@ -2486,6 +2501,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     &out_nrm,
                     &out_tris,
                     skin_weights.as_deref(),
+                    &mut dropped,
                 )?;
 
                 let label = if !node_name.is_empty() {
@@ -2533,24 +2549,17 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
 
     let mut remove_empty_animations = false;
     if let J::Arr(animations) = &mut doc["animations"] {
-        for (ai, animation) in animations.iter_mut().enumerate() {
+        for animation in animations.iter_mut() {
             if let J::Arr(channels) = &mut animation["channels"] {
                 let before = channels.len();
+                // Morph-weight channels of remeshed nodes; an animation left with 0 channels is removed below.
                 channels.retain(|channel| {
                     channel["target"]["path"].s().ok() != Some("weights")
                         || !channel["target"]["node"]
                             .u()
                             .is_ok_and(|id| polished_nodes.contains(&id))
                 });
-                // Morph-weight channels of remeshed nodes; an animation left with 0 channels is removed below.
-                if channels.len() < before {
-                    crate::system::adjusted(
-                        &format!("input.animations.{ai}.channels"),
-                        num(before),
-                        num(channels.len()),
-                        "dropped_by_remesh",
-                    );
-                }
+                dropped.weight_channels += before - channels.len();
             }
             let used: BTreeSet<_> = animation["channels"]
                 .items()?
@@ -2574,6 +2583,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         animations.retain(|a| !a["channels"].items().map_or(true, |c| c.is_empty()));
         remove_empty_animations = animations.is_empty();
     }
+    dropped.report();
     if remove_empty_animations && let J::Obj(root) = &mut doc {
         root.remove("animations");
     }
