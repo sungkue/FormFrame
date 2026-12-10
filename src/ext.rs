@@ -10,7 +10,7 @@ use crate::{
     fail,
     gate::GateIssue,
     gpu::gl::{GLuint, Gl},
-    json::{J, obj, st},
+    json::{J, st},
     math::{M, V},
     model::Model,
 };
