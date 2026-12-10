@@ -213,11 +213,11 @@ fn step_physics(
     let no_verts: Vec<V> = Vec::new();
     for f in world.start..=world.end {
         crate::system::check_canceled()?;
-        let time = f as f64 / fps;
+        let time = world.clock.at(f as f64 / fps);
         let sample = crate::ext::PhysicsFrameSample {
             frame: f,
             time_s: time,
-            dt_s: 1.0 / fps.max(1e-6),
+            dt_s: time - world.clock.at((f as f64 - 1.0) / fps),
             substep_hz: fps,
         };
         let actors: Vec<_> = scene
@@ -228,7 +228,7 @@ fn step_physics(
                 label,
                 world_verts: &no_verts,
                 rest_verts: &no_verts,
-                root_transform: a.timeline.at(&a.model, world.clock.at(time)).1,
+                root_transform: a.timeline.at(&a.model, time).1,
             })
             .collect();
         for (hook, frames) in hooks.iter().zip(&mut telemetry) {
@@ -810,7 +810,8 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             .lights
             .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), film.pbr));
         let ext_view = crate::ext::RenderViewUniforms {
-            time: time as f32,
+            // the GPU path's frame time (`vfx_t`), so both renderers hand passes the same clock
+            time: if has_ramp { sim_t } else { time } as f32,
             frame: f,
             width: sw,
             height: sh,
