@@ -1,5 +1,6 @@
 {
   "studio_pbr": {
+    "description": "Neutral studio PBR: ACES, shadows, contact shadows, SSAO, floor on, no bloom.",
     "defaults": {
       "quality": "high",
       "lighting": "studio",
@@ -16,6 +17,7 @@
     }
   },
   "cinematic_agx": {
+    "description": "Dramatic AgX look: SSR, SSGI, soft bloom and vignette, no floor.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -35,6 +37,7 @@
     }
   },
   "night_interior": {
+    "description": "Low-key AgX interior: dim cool ambient key (shot), bloom, vignette, grain.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -58,6 +61,7 @@
     }
   },
   "daylight_exterior": {
+    "description": "Bright AgX exterior: warm 1.8 sun key (shot), SSGI, light bloom.",
     "defaults": {
       "quality": "high",
       "lighting": "studio",
@@ -78,6 +82,7 @@
     }
   },
   "clay_turntable": {
+    "description": "Balanced-quality clay appearance under studio light with ACES and floor.",
     "defaults": {
       "quality": "balanced",
       "appearance": "clay",
@@ -93,6 +98,7 @@
     }
   },
   "preview_fast": {
+    "description": "Fastest iteration: quality fast, shadows/SSAO/SSR/SSGI/bloom off.",
     "defaults": {
       "quality": "fast",
       "ssaa": 1,
@@ -106,6 +112,7 @@
     }
   },
   "ink_wash_drama": {
+    "description": "NPR ink wash: ink bands, ink outline, warm aerial_fog, no bloom.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -143,6 +150,7 @@
     }
   },
   "stylized_cel": {
+    "description": "NPR cel: 3-band cel ramp, rim light, cel outline, bloom, floor.",
     "defaults": {
       "quality": "high",
       "lighting": "studio",
@@ -162,6 +170,7 @@
     }
   },
   "dark_fantasy_rim": {
+    "description": "Dark AgX: strong cool rim light, dark aerial_fog, cool god_rays, vignette.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -199,6 +208,7 @@
     }
   },
   "modeling_catchlight": {
+    "description": "Modeling review: dark background, 3-point catchlight keys and metal override (shot), rim light.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -243,6 +253,7 @@
     }
   },
   "cine_golden_hour": {
+    "description": "Hable film look: full lens block (halation, streaks, motion blur, split-tone grade), warm low key (shot).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -294,6 +305,7 @@
     }
   },
   "cine_anamorphic": {
+    "description": "Hable film look with stronger anamorphic streaks/ghosts and edge blur.",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -334,6 +346,7 @@
     }
   },
   "cine_storm": {
+    "description": "AgX storm look: lens block with cold grade, cold aerial_fog (shot).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -387,6 +400,7 @@
     }
   },
   "cine_epic_exterior": {
+    "description": "Hable exterior: physical sky atmosphere with clouds, god_rays, full lens block.",
     "defaults": {
       "quality": "high",
       "ssaa": 1,

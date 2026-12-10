@@ -97,6 +97,30 @@ impl TerrainConfig {
         }
     }
 
+    /// The `terrain` fields a preset stands for (`tool preset terrain <name>`). The dunes ripple mode has no
+    /// field of its own: only `preset: "dunes"` turns it on.
+    pub(crate) fn preset_fields(name: &str) -> R<J> {
+        let c = Self::preset(name)?;
+        Ok(obj([(
+            "fields",
+            obj([
+                ("radius", J::Num(c.radius)),
+                ("rings", num(c.rings)),
+                ("sectors", num(c.sectors)),
+                ("height", J::Num(c.height)),
+                ("flat_radius", J::Num(c.flat_radius)),
+                ("base_y", J::Num(c.base_y)),
+                ("seed", J::Num(c.seed)),
+                ("ridge_power", J::Num(c.ridge_power)),
+                ("strata", J::Num(c.strata)),
+                ("snow_line", J::Num(c.snow_line.unwrap_or(0.0))),
+                ("ground_color", nums(c.ground_color)),
+                ("rock_color", nums(c.rock_color)),
+                ("bake_shadows", J::Bool(c.bake_shadows)),
+            ]),
+        )]))
+    }
+
     pub fn parse(j: &J) -> R<Option<Self>> {
         match j {
             J::Null | J::Bool(false) => Ok(None),
