@@ -1,4 +1,5 @@
-//! Unnamed daemons are bound to one executable build.
+//! Unnamed daemons are bound to one executable build, and the shot gate keeps its state in the client's
+//! `FORMFRAME_AUTOTUNE_DIR` even when the render runs in the daemon.
 mod common;
 
 use common::{TempDir, bin, json::parse_json};
@@ -107,4 +108,49 @@ fn unnamed_daemon_answers_only_its_own_build() {
     let name = format!("ident-{}", std::process::id());
     let named = serve(&exe_a, tmp, &["--pipe", &name]);
     assert_eq!(submit(&exe_b, tmp, &["--pipe", &name], PING), Ok(named.0.id()));
+}
+
+#[test]
+fn client_autotune_dir_holds_the_gate_state_of_daemon_renders() {
+    let (bin_dir, work) = (TempDir::new("tune_bin"), TempDir::new("tune_work"));
+    let (daemon_tmp, client_tmp) = (work.path().join("daemon-tmp"), work.path().join("client-tmp"));
+    fs::create_dir_all(&daemon_tmp).unwrap();
+    fs::create_dir_all(&client_tmp).unwrap();
+    let exe = copy_exe(bin_dir.path());
+    let daemon = serve(&exe, &daemon_tmp, &[]);
+    common::fixtures::build_action_gltf(work.path(), "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    let job = work.path().join("scene.json");
+    fs::write(
+        &job,
+        r#"{"op":"shot","model":"hero.gltf","clip":"Action","camera":{"pos":[0,1,3],"target":[0,0.5,0],"fov_deg":40},"bloom":{"intensity":0.4},"frame":0,"width":32,"height":32,"output":"out.png"}"#,
+    )
+    .unwrap();
+    // A relative root: the client resolves it, so daemon-rendered cells land there too.
+    let run = |args: &[&str]| {
+        let out = cmd(&exe, &client_tmp)
+            .env("FORMFRAME_AUTOTUNE_DIR", "tune")
+            .current_dir(work.path())
+            .args(args)
+            .arg(&job)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        parse_json(&stdout)
+    };
+    let shot = run(&["shot", "--json"]);
+    assert_eq!(shot.get("metrics").get("server_pid").as_f64() as u32, daemon.0.id());
+    let explored = run(&["explore", "bloom.intensity", "--json"]);
+    let sheet = explored.get("result").get("auto_explore").get("sheet").as_str().to_owned();
+
+    let tune = work.path().join("tune");
+    let ledgers = fs::read_dir(tune.join("ledger")).unwrap().count();
+    assert!(ledgers >= 1, "no ledger under the client's FORMFRAME_AUTOTUNE_DIR");
+    assert!(Path::new(&sheet).starts_with(&tune), "{sheet}");
+    let shard = fs::read_dir(tune.join("explore")).unwrap().flatten().find(|e| e.path().is_dir()).unwrap().path();
+    assert!(shard.join("step-1.png").is_file(), "checkpoint missing");
+    assert!(shard.join("cell-1.png").is_file(), "daemon-rendered cell missing");
+    for tmp in [&daemon_tmp, &client_tmp] {
+        assert!(!tmp.join("formframe-autotune").exists(), "gate state leaked into {}", tmp.display());
+    }
 }
