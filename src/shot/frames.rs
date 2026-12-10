@@ -642,11 +642,18 @@ fn render_gpu(
                     .find(|(n, _)| n == "rgb")
                     .map(|(_, im)| im);
                 if let Some(rgb_im) = has_rgb_img {
+                    // readability reads the cover over the subject only, as the CPU compositor records it
+                    let over_subject: Vec<u8> = gpu_out
+                        .vfx_cover
+                        .iter()
+                        .zip(&gpu_out.hero_mask)
+                        .map(|(&c, &h)| if h == 1 { c } else { 0 })
+                        .collect();
                     readabilities.push(crate::readability::analyze_frame(
                         out_frame,
                         rgb_im,
                         &gpu_out.hero_mask,
-                        &gpu_out.vfx_cover,
+                        &over_subject,
                         &gpu_out.z_nonzero,
                         film.backdrop_near_white(),
                         gpu_out.is_impact_flash,
@@ -728,7 +735,7 @@ fn render_gpu(
                 if s.is_row(out_frame) {
                     frags.resize(s.source_count(), 0);
                 }
-                s.record(out_frame, image, &gpu_out.slots, &frags)?;
+                s.record(out_frame, image, &gpu_out.slots, &frags, &gpu_out.vfx_cover)?;
             }
             deliver_frame(
                 ctx,
@@ -857,7 +864,7 @@ fn render_cpu(
             }
             if let (Some(s), Some((_, image))) = (sensors, images.iter().find(|(n, _)| n == "rgb"))
             {
-                s.record(start + i, image, &rendered.actor_slot, &rendered.frags)?;
+                s.record(start + i, image, &rendered.actor_slot, &rendered.frags, &[])?;
             }
             let handles = seq_pngs(ctx, start + i, &images, alpha)?;
             let mut done = completed.lock().unwrap();
@@ -912,7 +919,7 @@ fn render_cpu(
                 if let (Some(s), Some((_, image))) =
                     (sensors, frame.images.iter().find(|(n, _)| n == "rgb"))
                 {
-                    s.record(start + index, image, &frame.actor_slot, &frame.frags)?;
+                    s.record(start + index, image, &frame.actor_slot, &frame.frags, &[])?;
                 }
                 deliver_frame(
                     ctx,

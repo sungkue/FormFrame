@@ -1698,8 +1698,6 @@ void main() {
     float rim = r_dot * r_dot;
     float a = clamp(u_alpha * (0.65 + u_rim_boost * rim), 0.0, 1.0);
     if (u_cover_pass != 0) {
-        float hero = texelFetch(u_scene_rt2, px, 0).b;
-        if (hero < 0.5) discard;
         out_rt0 = vec4(0.0, 0.0, 0.0, a * 0.35);
         return;
     }
@@ -2091,8 +2089,6 @@ void main() {{
     }}
 
     if (u_cover_pass != 0) {{
-        float hero = texelFetch(u_scene_rt2, px, 0).b;
-        if (hero < 0.5) discard;
         float a_eff = (u_kind == 3 || u_kind == 4) ? out_alpha : fade;
         vec3 c_eff = (u_kind == 3 || u_kind == 4) ? out_col : (out_col / max(a_eff, 1e-4));
         float lum_cov = u_add != 0 ? clamp(dot(c_eff, vec3(0.2126, 0.7152, 0.0722)) * a_eff, 0.0, 1.0) : clamp(1.0 - out_keep, 0.0, 1.0);
@@ -3846,8 +3842,6 @@ void main() {
     if (a <= 1e-6) discard;
 
     if (u_cover_pass != 0) {
-        float hero = texelFetch(u_scene_rt2, px, 0).b;
-        if (hero < 0.5) discard;
         out_rt0 = vec4(0.0, 0.0, 0.0, a);
         return;
     }

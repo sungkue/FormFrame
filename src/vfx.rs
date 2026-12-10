@@ -3454,9 +3454,9 @@ impl Effects {
     /// `simulate` ran. Numbers only; None without particles or trails.
     pub fn emitter_summary(&self, start: usize, end: usize, fps: f64, clock: &Clock) -> Option<J> {
         let n = self.emitters.len();
-        // per emitter: alive peak, its frame, frames with particles, largest diagonal of the
-        // box around particle centres grown by each drawn radius
-        let mut stats = vec![(0usize, start, 0usize, 0.0_f64); n];
+        // per emitter: alive peak, its frame, frames with particles, the x, y, z sides of the largest
+        // (by diagonal) box around particle centres grown by each drawn radius
+        let mut stats = vec![(0usize, start, 0usize, V::default()); n];
         // lowest and highest particle centre per emitter
         let mut heights = vec![(f64::INFINITY, f64::NEG_INFINITY); n];
         for (i, frame) in self.frames.iter().enumerate() {
@@ -3479,7 +3479,10 @@ impl Effects {
                     (s.0, s.1) = (alive[k], start + i);
                 }
                 s.2 += 1;
-                s.3 = s.3.max((boxes[k].1 - boxes[k].0).len());
+                let sides = boxes[k].1 - boxes[k].0;
+                if sides.len() > s.3.len() {
+                    s.3 = sides;
+                }
             }
         }
         // millimetres; null when nothing was there
@@ -3500,14 +3503,13 @@ impl Effects {
                 let mut row = obj([
                     ("path", st(&e.path)),
                     ("kind", st(e.kind.name())),
-                    ("gravity", nums(e.forces.gravity.a())),
                     ("alive_peak", num(alive)),
                     (
                         "alive_peak_frame",
                         if alive > 0 { num(frame) } else { J::Null },
                     ),
-                    ("frames_with_particles", num(frames)),
-                    ("extent_m", J::Num(extent)),
+                    ("alive_frames", num(frames)),
+                    ("box_m", nums(extent.a().map(|x| (x * 1000.).round() / 1000.))),
                     ("y_min", height(y_min)),
                     ("y_max", height(y_max)),
                 ]);
@@ -3515,7 +3517,8 @@ impl Effects {
                     row["model_m"] = J::Num(mp.diag * mp.scale_range[1]);
                 }
                 if let Some((f, i)) = self.light_peak(k) {
-                    row["light_peak"] = arr([num(start + f), J::Num(i)]);
+                    row["light_peak_f"] = num(start + f);
+                    row["light_peak_intensity"] = J::Num(i);
                 }
                 row
             })
