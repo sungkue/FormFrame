@@ -665,19 +665,9 @@ pub fn score_with_loader(
             &mut metrics,
         )?;
     }
-    // kinetics reads its detection limits from the request `thresholds`; hand it the merged table
-    let merged;
-    let dyn_job = if j["thresholds"] == J::Null {
-        j
-    } else {
-        merged = {
-            let mut c = j.clone();
-            c["thresholds"] = s.thresholds.clone();
-            c
-        };
-        &merged
-    };
-    let dyn_out = crate::dynamics::analyze(m, dyn_job, &s.cfg, &worlds, s.fps, &s.dyn_markers)?;
+    // kinetics reads its detection limits from the request `thresholds` (same defaults as the
+    // bundled table) and returns a patch only for a key the request names
+    let dyn_out = crate::dynamics::analyze(m, j, &s.cfg, &worlds, s.fps, &s.dyn_markers)?;
     score_report::kinetic_peaks(&dyn_out.kinetics, &mut metrics);
     let (mut status, results, mut patches) =
         rate_metrics(j, &s, &metrics.peaks, &peak_bones, worst_limit, worst_length)?;
@@ -702,9 +692,10 @@ pub fn score_with_loader(
         &metrics,
         &mut gate_issues,
     );
-    gate_issues.retain_mut(|i| score_report::rate_issue(&results, &s.thresholds, i));
+    // crops are drawn for every detected issue, rated or not, as they were before issues were rated
     let rendered_crops =
         score_report::render_anomaly_crops(m, j, &s, &worlds, &mut gate_issues, load)?;
+    gate_issues.retain_mut(|i| score_report::rate_issue(&results, &s.thresholds, i));
     let framing = if score_report::wants_framing_qa(j) {
         let f = score_report::framing_qa(m, j, s.fps, s.n)?;
         // framing-qa says ok (advisory) or PASS (gate) when clean; only warn and fail, in any case,
@@ -749,7 +740,12 @@ pub fn score_with_loader(
         score_report::Advisory {
             status,
             patches,
-            measured_metrics: metrics.peaks.len(),
+            // measured metrics the merged table has an entry for (null included): a detection with
+            // no entry (unrated unless named) is not counted, as before it was measured
+            measured_metrics: {
+                let table = s.thresholds.obj()?;
+                metrics.peaks.keys().filter(|k| table.contains_key(**k)).count()
+            },
             results,
             detail,
             dyn_out,
@@ -796,9 +792,6 @@ pub fn diff(m: &Model, j: &J) -> R<J> {
 fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     let fps = rate(&j["fps"], 30.)?;
     let end = (a.clip.duration.max(b.clip.duration) * fps).round() as usize;
-    if end > crate::validate::MAX_FRAMES {
-        return fail(&format!("diff: last frame {end} is over the {} frame budget", crate::validate::MAX_FRAMES));
-    }
     let ids = joints(m);
     let rest = m.world(&m.rest);
     let marks = j["markers"]
@@ -806,12 +799,22 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
         .iter()
         .map(|k| marker(m, k, &rest))
         .collect::<R<Vec<_>>>()?;
+    let gate_mode = crate::gate::is_gate(j);
+    // the gate keeps, per bone and marker, the frames past warn; within the old
+    // validate::MAX_FRAMES cap that always fit
+    if gate_mode && end > crate::validate::MAX_FRAMES {
+        crate::dynamics::check_track_size(
+            "diff gate (frames past warn per bone and marker)",
+            end as f64 + 1.,
+            (ids.len() + marks.len()) * std::mem::size_of::<usize>(),
+            "lower fps",
+        )?;
+    }
     let mut bones = vec![(0., Peak::default()); ids.len()];
     let mut paths = vec![(0., Peak::default()); marks.len()];
     let mut highest = [Peak::default(), Peak::default()];
     let mut prev = [None, None];
     let unit = j["meters_per_unit"].opt_f(1.)?;
-    let gate_mode = crate::gate::is_gate(j);
     // [warn, fail] per gate metric; a null entry never flags
     let bounds = if gate_mode {
         let t = load_thresholds(j)?;

@@ -692,7 +692,7 @@
     },
     "qa_thresholds": {
       "type": "object",
-      "description": "QA thresholds in the shape of profiles/thresholds.json. Each key given replaces that key of the built-in table; keys not given keep their built-in value. A null entry leaves the metric unrated (status unrated, listed in the result's unrated array, does not change the overall status). The six kinetics detection limits are bare numbers (popping_accel_deg_s2 a [low, high] pair); their null keeps the built-in value.",
+      "description": "QA thresholds in the shape of profiles/thresholds.json. Each key given replaces that key of the built-in table; keys not given keep their built-in value. A null entry leaves the metric unrated (status unrated, listed in the result's unrated array, does not change the overall status). The six kinetics detection limits are bare numbers (popping_accel_deg_s2 a [low, high] pair); their null keeps the built-in value. fall, popping, floating, com_drift and mesh_penetration_cm have no built-in entry: measured and reported, unrated unless named here; output_mode gate gives them the built-in bounds listed under each (mesh_penetration_cm also when the request sets mesh_penetration). A suggested patch for popping, floating or com_drift comes only when its metric or one of its detection limits is named here (with a value) and the metric neither passes nor is not_applicable.",
       "properties": {
         "jitter_m_s2": {
           "$ref": "#/$defs/qa_threshold"
@@ -734,7 +734,7 @@
           "$ref": "#/$defs/qa_threshold"
         },
         "mesh_penetration_cm": {
-          "description": "Deepest mesh pair penetration in cm past mesh_penetration.min_depth_cm, 0 when no pair. Built-in warn 0, fail 0.",
+          "description": "Deepest mesh pair penetration in cm past mesh_penetration.min_depth_cm and past the pair's own overlap in the baseline pose (mesh_penetrations[].rest_depth_cm), 0 when no pair. No built-in entry: unrated unless named, or in output_mode gate or with a mesh_penetration request field, where the bound is warn 0, fail 0.",
           "$ref": "#/$defs/qa_threshold"
         },
         "grip_failed_frames": {
@@ -742,19 +742,19 @@
           "$ref": "#/$defs/qa_threshold"
         },
         "fall": {
-          "description": "Peak spine tilt in degrees over fall frames (spine tilt > fall_tilt_deg and pelvis drop > fall_pelvis_drop_ratio), 0 when none. Built-in warn 0, fail 0. allow_fall makes it not_applicable.",
+          "description": "Peak spine tilt in degrees over fall frames (spine tilt > fall_tilt_deg and pelvis drop > fall_pelvis_drop_ratio), 0 when none. No built-in entry: unrated unless named; output_mode gate warn 0, fail 0. allow_fall makes it not_applicable.",
           "$ref": "#/$defs/qa_threshold"
         },
         "popping": {
-          "description": "Peak per-frame local rotation step in degrees over popping spans, 0 when none. Built-in warn 0, no fail.",
+          "description": "Peak per-frame local rotation step in degrees over popping spans, 0 when none. No built-in entry: unrated unless named; output_mode gate warn 0, no fail.",
           "$ref": "#/$defs/qa_warn_threshold"
         },
         "floating": {
-          "description": "Lowest clearance in cm over floating frames, 0 when none. Built-in warn 0, no fail.",
+          "description": "Lowest clearance in cm over floating frames, 0 when none. No built-in entry: unrated unless named; output_mode gate warn 0, no fail.",
           "$ref": "#/$defs/qa_warn_threshold"
         },
         "com_drift": {
-          "description": "Largest centre-of-mass distance in cm outside the support hull over drift spans, 0 when none. Built-in warn 0, no fail. allow_fall makes it not_applicable.",
+          "description": "Largest centre-of-mass distance in cm outside the support hull over drift spans, 0 when none. No built-in entry: unrated unless named; output_mode gate warn 0, no fail. allow_fall makes it not_applicable.",
           "$ref": "#/$defs/qa_warn_threshold"
         },
         "pose_diff_deg": {
@@ -1769,7 +1769,7 @@
       "properties": {
         "floor_y": {
           "type": "number",
-          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_y and floor_source (request, clip_qa, assumed) report the one used."
+          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_height_m and floor_source (request, clip_qa, assumed) report the one used."
         },
         "up_axis": {
           "enum": [
@@ -1788,7 +1788,7 @@
           "items": {
             "type": "string"
           },
-          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default: the pelvis (else the topmost measured node), the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain and the last bone of each tail chain, then the largest remaining motions up to 6 bones, skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
+          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default, up to 6 bones: the pelvis (else the topmost measured node), then the bones that moved (5 mm of delta or path), largest motion first within each group: prop tips and the last bone of each tail chain, then the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain, then the rest; skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
         },
         "bone_weights": {
           "type": "object",
@@ -2278,7 +2278,7 @@
           "items": {
             "type": "string"
           },
-          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default: the pelvis (else the topmost measured node), the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain and the last bone of each tail chain, then the largest remaining motions up to 6 bones, skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
+          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default, up to 6 bones: the pelvis (else the topmost measured node), then the bones that moved (5 mm of delta or path), largest motion first within each group: prop tips and the last bone of each tail chain, then the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain, then the rest; skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
         },
         "additive_layers": {
           "type": "array",
@@ -3021,7 +3021,7 @@
         },
         "floor_y": {
           "type": "number",
-          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_y and floor_source (request, clip_qa, assumed) report the one used."
+          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_height_m and floor_source (request, clip_qa, assumed) report the one used."
         },
         "retime": {
           "type": "array",
@@ -3219,7 +3219,7 @@
       "properties": {
         "floor_y": {
           "type": "number",
-          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_y and floor_source (request, clip_qa, assumed) report the one used."
+          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_height_m and floor_source (request, clip_qa, assumed) report the one used."
         },
         "up_axis": {
           "enum": [
@@ -3238,7 +3238,7 @@
           "items": {
             "type": "string"
           },
-          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default: the pelvis (else the topmost measured node), the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain and the last bone of each tail chain, then the largest remaining motions up to 6 bones, skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
+          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default, up to 6 bones: the pelvis (else the topmost measured node), then the bones that moved (5 mm of delta or path), largest motion first within each group: prop tips and the last bone of each tail chain, then the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain, then the rest; skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
         },
         "op": {
           "const": "align"
@@ -5385,7 +5385,8 @@
                 },
                 "baseline_frame": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 0,
+                  "description": "Clip frame whose overlap of each pair is subtracted from its depth (rest_depth_cm). Default: the bind pose, the pose the skinned meshes were authored in (on an auto-rigged model the rest pose can differ from it)."
                 },
                 "self_collision": {
                   "type": "boolean"
@@ -5543,7 +5544,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Measured metric names with a null thresholds entry (absent when none)."
+          "description": "Measured metric names with a null or no thresholds entry (fall, popping, floating, com_drift and mesh_penetration_cm have none outside gate mode unless named) (absent when none)."
         },
         "not_applicable": {
           "type": "array",
@@ -5848,7 +5849,8 @@
           ]
         },
         "measured_metrics": {
-          "type": "integer"
+          "type": "integer",
+          "description": "Measured metrics that have a thresholds entry (built-in or request, null included). A measured detection with no entry (fall, popping, floating, com_drift, mesh_penetration_cm unless named) is not counted; it is listed in unrated."
         },
         "warnings": {
           "type": "array",
@@ -5905,7 +5907,7 @@
               "reason"
             ]
           },
-          "description": "Advisory only: QA never mutates the scene, keyframes or files."
+          "description": "Advisory only: QA never mutates the scene, keyframes or files. Kinetics patches (non_hit_angular_pop, abrupt_transition_timing for popping; com_support_drift, com_weight_shift_timing for com_drift; floating_root for floating) only when thresholds names that metric or one of its detection limits; clip-edit deltas[].trans is in the bone's parent frame."
         },
         "mesh_penetrations": {
           "type": "array",
@@ -5939,6 +5941,10 @@
                 "items": {
                   "type": "number"
                 }
+              },
+              "rest_depth_cm": {
+                "type": "number",
+                "description": "The pair's deepest overlap in the baseline pose (mesh_penetration.baseline_frame, else the bind pose), already subtracted per vertex from max_depth_cm. Absent when 0."
               }
             }
           }
@@ -6543,7 +6549,7 @@
       "properties": {
         "floor_y": {
           "type": "number",
-          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_y and floor_source (request, clip_qa, assumed) report the one used."
+          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_height_m and floor_source (request, clip_qa, assumed) report the one used."
         },
         "up_axis": {
           "enum": [
@@ -6562,7 +6568,7 @@
           "items": {
             "type": "string"
           },
-          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default: the pelvis (else the topmost measured node), the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain and the last bone of each tail chain, then the largest remaining motions up to 6 bones, skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
+          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default, up to 6 bones: the pelvis (else the topmost measured node), then the bones that moved (5 mm of delta or path), largest motion first within each group: prop tips and the last bone of each tail chain, then the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain, then the rest; skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
         },
         "op": {
           "const": "root-motion"
@@ -10700,7 +10706,7 @@
       "properties": {
         "floor_y": {
           "type": "number",
-          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_y and floor_source (request, clip_qa, assumed) report the one used."
+          "description": "motion_diff floor: world height (m along up_axis) that ground_penetration and the foot contact of foot_sliding and balance_instability are measured against. Default: the output clip's formframe_qa floor_y, else 0. motion_diff.floor_height_m and floor_source (request, clip_qa, assumed) report the one used."
         },
         "up_axis": {
           "enum": [
@@ -10719,7 +10725,7 @@
           "items": {
             "type": "string"
           },
-          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default: the pelvis (else the topmost measured node), the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain and the last bone of each tail chain, then the largest remaining motions up to 6 bones, skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
+          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default, up to 6 bones: the pelvis (else the topmost measured node), then the bones that moved (5 mm of delta or path), largest motion first within each group: prop tips and the last bone of each tail chain, then the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain, then the rest; skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
         },
         "part_bones": {
           "type": "object",
@@ -16162,7 +16168,7 @@
               "bone": {
                 "type": "string"
               },
-              "peak_frame": {
+              "peak_f": {
                 "type": "integer",
                 "minimum": 0,
                 "description": "Frame of the largest delta_m."
@@ -16188,48 +16194,47 @@
               },
               "arc_m": {
                 "type": "number",
-                "description": "Path length over the clip."
-              },
-              "peak_speed_m_s": {
-                "type": "number"
+                "description": "Path length over the clip (m)."
               },
               "peak_vel_mps": {
                 "type": "number",
-                "description": "Same number as peak_speed_m_s."
+                "description": "Peak speed (m/s)."
               },
-              "peak_speed_frame": {
+              "peak_vel_f": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 0,
+                "description": "Frame of peak_vel_mps."
               },
-              "peak_accel_m_s2": {
-                "type": "number"
+              "peak_acc_mps2": {
+                "type": "number",
+                "description": "Peak acceleration (m/s^2)."
               },
               "jerk_spike": {
                 "type": "object",
+                "description": "f: frame, mps3: jerk (m/s^3).",
                 "properties": {
-                  "frame": {
+                  "f": {
                     "type": "integer",
                     "minimum": 0
                   },
-                  "jerk_m_s3": {
+                  "mps3": {
                     "type": "number"
                   }
                 },
                 "required": [
-                  "frame",
-                  "jerk_m_s3"
+                  "f",
+                  "mps3"
                 ]
               }
             },
             "required": [
               "bone",
-              "peak_frame",
+              "peak_f",
               "delta_m",
               "arc_m",
-              "peak_speed_m_s",
               "peak_vel_mps",
-              "peak_speed_frame",
-              "peak_accel_m_s2"
+              "peak_vel_f",
+              "peak_acc_mps2"
             ]
           },
           "description": "delta_m: output minus source (or rest) position along the character axes of basis, in metres; see the request's motion_diff_bones for which bones."
@@ -16970,7 +16975,6 @@
         "properties": {
           "actor": { "type": "string" },
           "shoot_converged": { "type": "boolean", "description": "target_miss_m <= target_tolerance_m (see flight_6dof.target). Absent without a target." },
-          "target_reached": { "type": "boolean", "description": "Same value as shoot_converged, under the key other target solves use. Absent without a target." },
           "target_miss_m": { "type": ["number", "null"], "description": "Miss of the solved 6-DOF track (null if it diverged)." },
           "target_tolerance_m": { "type": "number" },
           "shoot_iterations": { "type": "integer", "minimum": 0, "description": "Coarse-shot evaluations spent (<= max_shoot_iters)." },
@@ -17214,7 +17218,7 @@
           "items": {
             "type": "string"
           },
-          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default: the pelvis (else the topmost measured node), the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain and the last bone of each tail chain, then the largest remaining motions up to 6 bones, skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
+          "description": "motion_diff.bones: exactly these bones (name or #index), in this order; a name the model lacks is listed in adjusted (unknown_bone). Default, up to 6 bones: the pelvis (else the topmost measured node), then the bones that moved (5 mm of delta or path), largest motion first within each group: prop tips and the last bone of each tail chain, then the topmost hand / wrist, foot / ankle / paw / hoof and head of each chain, then the rest; skipping a bone whose delta stays within max(1 cm, 10% of the larger peak delta) of a reported bone's, or of its nearest measured ancestor's, at every sampled frame. Measured nodes: skin joints and unskinned mesh nodes, minus every node above the lowest common ancestor of the weighted joints."
         },
         "thresholds": {
           "description": "motion_diff bounds (qa_thresholds balance_offset_m, capture_point_offset_m); a string is a JSON file path.",
@@ -19090,7 +19094,7 @@
     "views": "Each named view accepts {joints:{name:[[u,v,confidence],null,...]}} or an existing pipeline numpy.savez NPZ (img_c,vis_c,fps).",
     "timing": "tell_s and hit_s are measured from start; recovery_s is the duration after hit.",
     "human": "--human prints a short Korean summary on stderr. --json keeps stdout machine-readable.",
-    "thresholds": "Each metric has warn, optional fail and direction (max or min). A request table replaces the built-in one per key; null leaves a metric unrated. unmeasured, unrated and not_applicable metrics do not change status and are listed in the result arrays of those names. score_measured_100 weights measured pass/warn/fail as 1/.5/0.",
+    "thresholds": "Each metric has warn, optional fail and direction (max or min). A request table replaces the built-in one per key; null leaves a metric unrated. fall, popping, floating, com_drift and mesh_penetration_cm have no built-in entry outside output_mode gate. unmeasured, unrated and not_applicable metrics do not change status and are listed in the result arrays of those names. score_measured_100 weights measured pass/warn/fail as 1/.5/0.",
     "cache": "SHA-256 of request, executable, relevant input and codec files. A single version is immutable. Timing/resource logs are measured separately from the deterministic products.",
     "transport": "Local Windows named pipe, little-endian uint32 length + UTF-8 request and response. Multi-shot workers may open the pipe directly without starting a CLI client.",
     "quality": "A standalone clip export also produces <stem>.metrics.json; the batch layout puts the first score in metrics.json. Apparel accepts a closed animated body_mesh or a bone capsule.",

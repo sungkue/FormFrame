@@ -714,16 +714,22 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
         "real_fall did not emit fall failure with focus_pos: {fall_gate_str}"
     );
 
-    // advisory mode gives the gate's verdict and shows the number it rated
-    let fall_adv_str = run_json(&format!(
-        r#"{{"op":"score","model":"{}","clip":"real_fall","fps":30}}"#,
-        esc_path(&glb)
-    ));
-    let fall_adv = parse_result(&fall_adv_str);
-    assert_eq!(fall_adv.get("status").as_str(), "fail", "{fall_adv_str}");
-    let fall = fall_adv.get("metrics").get("fall");
-    assert_eq!(fall.get("status").as_str(), "fail", "{fall_adv_str}");
-    assert!(fall.get("value").as_f64() > 60.0, "peak spine tilt: {fall_adv_str}");
+    // advisory mode measures the fall and rates it only when thresholds names it; then it gives
+    // the gate's verdict
+    let fall_adv = |extra: &str| {
+        let s = run_json(&format!(
+            r#"{{"op":"score","model":"{}","clip":"real_fall","fps":30{extra}}}"#,
+            esc_path(&glb)
+        ));
+        (parse_result(&s), s)
+    };
+    let (plain, plain_str) = fall_adv("");
+    let fall = plain.get("metrics").get("fall");
+    assert_eq!(fall.get("status").as_str(), "unrated", "{plain_str}");
+    assert!(fall.get("value").as_f64() > 60.0, "peak spine tilt: {plain_str}");
+    let (named, named_str) = fall_adv(r#","thresholds":{"fall":{"warn":0,"fail":0}}"#);
+    assert_eq!(named.get("status").as_str(), "fail", "{named_str}");
+    assert_eq!(named.get("metrics").get("fall").get("status").as_str(), "fail", "{named_str}");
 }
 
 #[test]
@@ -1257,11 +1263,14 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
             esc_path(&glb)
         ))
     };
+    // the drift patch answers a request that names the drift detection
+    const DRIFT: &str = r#","thresholds":{"drift_height_ratio":0.1}"#;
     assert!(
-        adv("").contains("com_support_drift"),
+        adv(DRIFT).contains("com_support_drift"),
         "fixture should trigger a CoM drift patch"
     );
-    let waived_s = adv(r#","allow_fall":true"#);
+    assert!(!adv("").contains("com_support_drift"));
+    let waived_s = adv(&format!(r#","allow_fall":true{DRIFT}"#));
     assert!(!waived_s.contains("com_support_drift"));
     // allow_fall waives the fall rating instead of hiding it
     let waived = parse_result(&waived_s);

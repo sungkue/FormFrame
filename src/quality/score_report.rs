@@ -765,12 +765,16 @@ pub(super) fn advisory_report(j: &J, s: &Setup, a: Advisory) -> R<J> {
         grip_summaries,
         grip_specs,
     } = a;
-    // allow_fall: never suggest "fixing" the intended loss of balance.
+    // no patch for a detection whose metric passes or is waived (allow_fall: the intended loss of
+    // balance)
     patches.extend(
         dyn_out
             .suggested_patches
             .into_iter()
-            .filter(|p| !(s.allow_fall && p["issue"] == J::Str("com_support_drift".into()))),
+            .filter(|(metric, _)| {
+                !matches!(results[*metric]["status"].s(), Ok("pass" | "not_applicable"))
+            })
+            .map(|(_, p)| p),
     );
     // metric names per status that carries no verdict
     let names_with = |status: &str| -> R<Vec<J>> {
@@ -837,7 +841,7 @@ pub(super) fn advisory_report(j: &J, s: &Setup, a: Advisory) -> R<J> {
     }
     if col_enabled || !mesh_pen_aggs.is_empty() {
         out["mesh_penetrations"] = arr(mesh_pen_aggs.iter().map(|p| {
-            obj([
+            let mut row = obj([
                 ("pair", st(&p.label)),
                 ("frame_ranges", st(&crate::gate::merge_frames(&p.frames))),
                 ("max_depth_cm", J::Num(crate::gate::round1(p.max_depth_cm))),
@@ -848,7 +852,14 @@ pub(super) fn advisory_report(j: &J, s: &Setup, a: Advisory) -> R<J> {
                     "escape_vector_cm",
                     nums(crate::gate::round1_pos(p.escape_cm)),
                 ),
-            ])
+            ]);
+            // the pair's overlap in the baseline pose (bind pose or mesh_penetration.baseline_frame),
+            // already subtracted from max_depth_cm
+            if p.rest_depth > 0. {
+                row["rest_depth_cm"] =
+                    J::Num(crate::gate::round1(p.rest_depth * s.unit_scale_to_cm));
+            }
+            row
         }));
     }
     if !grip_summaries.is_empty() {

@@ -5,8 +5,9 @@ use crate::{
     model::{Model, World},
 };
 use std::{
+    collections::BTreeMap,
     f64::consts::TAU,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Mutex, PoisonError},
 };
 pub const DT: f64 = 1. / 120.;
 fn invertible(m: M) -> bool {
@@ -132,6 +133,8 @@ pub struct State {
     skirt: V,
     sleeves: [V; 2],
     twist: f64,
+    /// the `advance` call this state is the result of (0: none yet)
+    step: usize,
 }
 pub struct Physics {
     chains: Vec<Chain>,
@@ -142,9 +145,10 @@ pub struct Physics {
     steps: usize,
     sim_s: f64,
     guards: Guards,
-    /// chain link poses held at MaxBendDeg, one per link per `pose` / `apply_to_local_pose` call
-    /// (atomic: both take `&self`, and the shot poses frames from several threads)
-    bend_capped: AtomicUsize,
+    /// chain links held at MaxBendDeg, by the step of the posed state: a state posed again (for
+    /// another view, from another thread) sets the same entry, so the count follows the simulated
+    /// frames, not the views (a lock: `pose` takes `&self` and the shot poses from several threads)
+    bend_capped: Mutex<BTreeMap<usize, usize>>,
 }
 /// What the guards overrode on one step.
 #[derive(Default)]
@@ -461,13 +465,13 @@ impl Physics {
             steps: 0,
             sim_s: 0.0,
             guards: Guards::default(),
-            bend_capped: AtomicUsize::new(0),
+            bend_capped: Mutex::default(),
         })
     }
     /// Guard counts so far, with the key names of the bake_physics `guards` report: 120 Hz steps on
     /// which each step guard replaced the spring result, and `bend_capped_bone_frames`, chain links
-    /// held at MaxBendDeg (one per link per `pose` / `apply_to_local_pose` call, so a shot frame
-    /// posed for several views counts once per view).
+    /// held at MaxBendDeg, once per link per simulated step that was posed (however many views or
+    /// threads posed it).
     pub fn guards(&self) -> J {
         let g = &self.guards;
         obj([
@@ -478,7 +482,12 @@ impl Physics {
             ("cloth_nonfinite_steps", num(g.cloth_nonfinite_steps)),
             (
                 "bend_capped_bone_frames",
-                num(self.bend_capped.load(Ordering::Relaxed)),
+                num(self
+                    .bend_capped
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .values()
+                    .sum::<usize>()),
             ),
         ])
     }
@@ -579,6 +588,7 @@ impl Physics {
         g.yaw_rate_capped_steps += usize::from(held.yaw);
         g.cloth_nonfinite_steps += usize::from(held.cloth_nonfinite);
         self.steps += 1;
+        self.state.step = self.steps;
         self.sim_s += started.elapsed().as_secs_f64();
     }
     pub fn snapshot(&self) -> State {
@@ -616,8 +626,16 @@ impl Physics {
                 }
             }
         }
+        self.count_bent(s, bent);
+    }
+    fn count_bent(&self, s: &State, bent: usize) {
         if bent > 0 {
-            self.bend_capped.fetch_add(bent, Ordering::Relaxed);
+            let mut held = self
+                .bend_capped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let n = held.entry(s.step).or_default();
+            *n = (*n).max(bent);
         }
     }
     /// Turns the chain bones of `pose` by the spring state: (bones turned, links skipped for a
@@ -660,9 +678,7 @@ impl Physics {
                 }
             }
         }
-        if bent > 0 {
-            self.bend_capped.fetch_add(bent, Ordering::Relaxed);
-        }
+        self.count_bent(s, bent);
         (modified.len(), nonfinite)
     }
     pub fn cloth(&self, s: &State, mid: usize, w: &World, p: M, verts: &mut [V]) -> bool {

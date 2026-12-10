@@ -457,8 +457,8 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
         .as_f64();
     assert!(spikes_before >= 1.0, "expected abrupt stop jerk spike");
 
-    // The mass preset changes masses, never the pose kinematics. (Status may differ between
-    // presets: com_drift is rated on the mass-weighted CoM.)
+    // The mass preset changes masses, never the pose kinematics nor, with com_drift unrated
+    // unless named, the verdict.
     let (_, res_advisory) = run_cli_parsed(
         &dir,
         Some(2),
@@ -473,6 +473,10 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
     for k in ["max_local_angular_accel_deg_s2", "max_linear_jerk_m_s3", "jerk_spike_count"] {
         assert_eq!(kin(&res_advisory, k), kin(&res_unarmed_same, k), "{k}");
     }
+    assert_eq!(
+        res_advisory.get("result").get("status").as_str(),
+        res_unarmed_same.get("result").get("status").as_str()
+    );
     assert!(
         res_advisory.get("result").get("dynamics").get("mass_summary").get("total_mass_kg").as_f64()
             > res_unarmed_same
@@ -924,10 +928,11 @@ fn reference_free_popping_spans_and_clip_edit_smooth_loop() {
         }"#,
     );
 
+    // naming a popping detection limit (here its built-in value) asks for the pop patch
     let (_, score1) = run_cli_parsed(
         &dir,
         Some(1),
-        r#"{"op":"score","model":"pop.glb","clip":"PopTest","fps":30,"impact_frames":[18],"impact_margin_frames":2}"#,
+        r#"{"op":"score","model":"pop.glb","clip":"PopTest","fps":30,"impact_frames":[18],"impact_margin_frames":2,"thresholds":{"popping_min_deg":10}}"#,
     );
     let kin1 = score1.get("result").get("dynamics").get("kinematics");
     let pop_count1 = kin1.get("popping_span_count").as_f64();
@@ -1028,6 +1033,7 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
         }"#,
     );
 
+    // naming the drift detection limit (here its built-in value) asks for the drift patch
     let (_, score1) = run_cli_parsed(
         &dir,
         Some(1),
@@ -1036,7 +1042,8 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
           "model": "drift.glb",
           "clip": "DriftTest",
           "fps": 30,
-          "contacts": {"foot.L": [[0, 24]], "foot.R": [[0, 24]]}
+          "contacts": {"foot.L": [[0, 24]], "foot.R": [[0, 24]]},
+          "thresholds": {"drift_height_ratio": 0.1}
         }"#,
     );
     let com1 = score1.get("result").get("dynamics").get("com_support");

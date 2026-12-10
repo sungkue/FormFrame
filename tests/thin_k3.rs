@@ -74,7 +74,7 @@ fn springs_past_the_old_caps_bake_finite() {
 fn a_yaw_rate_over_yaw_rate_max_is_counted_in_guards() {
     let tmp = walker("k3_yaw");
     // The hips turn 90 deg about Y over 24 frames (0.8 s): about 2 rad/s, peak about 3 rad/s.
-    let turn = r#","deltas":[{"bone":"hips","rot_deg":[0,90,0],"from_frame":6,"ease_in_f":24}]"#;
+    let turn = r#","deltas":[{"bone":"hips","rot_deg":[0,90,0],"from_frame":6,"to_frame":90,"ease_in_f":24}]"#;
     let cloth = |yaw: &str| {
         format!(
             r#"{{"cloth_sway":{{"material":"HeroMat","forearm_l":"hips","hand_l":"hand.R",
