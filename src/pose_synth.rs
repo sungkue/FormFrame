@@ -452,8 +452,11 @@ pub fn synthesize(
     let max_kf = parsed_keys.last().map_or(0, |k| k.1);
     let default_n = base_poses.map_or(max_kf + 1, |p| p.len()).max(max_kf + 1);
     let n = j["frames"].opt_u(default_n)?;
-    if n < 2 || n <= max_kf || n > 36000 || n.saturating_mul(m.rest.len()) > 1_000_000 {
-        return fail("invalid keyposes total frames or pose budget exceeded");
+    if n < 2 || n <= max_kf || n > crate::validate::MAX_FRAMES || n.saturating_mul(m.rest.len()) > 1_000_000 {
+        return fail(&format!(
+            "keyposes frames {n}: need 2..={} frames, more than the last key frame {max_kf}, and frames x bones <= 1000000",
+            crate::validate::MAX_FRAMES
+        ));
     }
 
     let root_id = roles.root.or(roles.pelvis).unwrap_or(0);
