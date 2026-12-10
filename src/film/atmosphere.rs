@@ -253,6 +253,316 @@ fn clamp_lum(rgb: [f32; 3], cap: f32) -> [f32; 3] {
     }
 }
 
+fn hash3_periodic(ix: i32, iy: i32, iz: i32, period: i32, salt: u32) -> [f32; 3] {
+    let wx = ix.rem_euclid(period) as u32;
+    let wy = iy.rem_euclid(period) as u32;
+    let wz = iz.rem_euclid(period) as u32;
+    let mix = |s: u32| -> f32 {
+        let mut h = wx
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(wy.wrapping_mul(0x85eb_ca77))
+            .wrapping_add(wz.wrapping_mul(0xc2b2_ae3d))
+            .wrapping_add(s);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb_352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846c_a68b);
+        h ^= h >> 16;
+        (h & 0x00ff_ffff) as f32 / 16_777_216.0
+    };
+    [
+        mix(salt),
+        mix(salt.wrapping_add(0x517c_c1b7)),
+        mix(salt.wrapping_add(0xa29d_3f11)),
+    ]
+}
+
+fn worley3_tile(u: f32, v: f32, w: f32, period: i32, salt: u32) -> f32 {
+    let pf = period as f32;
+    let px = u * pf;
+    let py = v * pf;
+    let pz = w * pf;
+    let ix = px.floor() as i32;
+    let iy = py.floor() as i32;
+    let iz = pz.floor() as i32;
+    let mut min_d2 = 9.0f32;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let cx = ix + dx;
+                let cy = iy + dy;
+                let cz = iz + dz;
+                let jit = hash3_periodic(cx, cy, cz, period, salt);
+                let fx = cx as f32 + jit[0] - px;
+                let fy = cy as f32 + jit[1] - py;
+                let fz = cz as f32 + jit[2] - pz;
+                let d2 = fx * fx + fy * fy + fz * fz;
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            }
+        }
+    }
+    (1.0 - min_d2.sqrt().clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+fn value3_tile(u: f32, v: f32, w: f32, period: i32, salt: u32) -> f32 {
+    let pf = period as f32;
+    let px = u * pf;
+    let py = v * pf;
+    let pz = w * pf;
+    let ix = px.floor() as i32;
+    let iy = py.floor() as i32;
+    let iz = pz.floor() as i32;
+    let fx = px - ix as f32;
+    let fy = py - iy as f32;
+    let fz = pz - iz as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let sz = fz * fz * (3.0 - 2.0 * fz);
+    let c = |dx: i32, dy: i32, dz: i32| hash3_periodic(ix + dx, iy + dy, iz + dz, period, salt)[0];
+    let x00 = c(0, 0, 0) + (c(1, 0, 0) - c(0, 0, 0)) * sx;
+    let x10 = c(0, 1, 0) + (c(1, 1, 0) - c(0, 1, 0)) * sx;
+    let x01 = c(0, 0, 1) + (c(1, 0, 1) - c(0, 0, 1)) * sx;
+    let x11 = c(0, 1, 1) + (c(1, 1, 1) - c(0, 1, 1)) * sx;
+    let y0 = x00 + (x10 - x00) * sy;
+    let y1 = x01 + (x11 - x01) * sy;
+    y0 + (y1 - y0) * sz
+}
+
+fn perlin_fbm_tile(u: f32, v: f32, w: f32) -> f32 {
+    value3_tile(u, v, w, 4, 211) * 0.57
+        + value3_tile(u, v, w, 8, 337) * 0.29
+        + value3_tile(u, v, w, 16, 503) * 0.14
+}
+
+fn generate_cloud_noise_3d() -> Vec<u8> {
+    const N: usize = 64;
+    let mut out = vec![0u8; N * N * N * 4];
+    crate::parallel::rows(&mut out, N * N * 4, |z, slice| {
+        let w = (z as f32 + 0.5) / N as f32;
+        for y in 0..N {
+            let v = (y as f32 + 0.5) / N as f32;
+            for x in 0..N {
+                let u = (x as f32 + 0.5) / N as f32;
+                let w1 = worley3_tile(u, v, w, 4, 17);
+                let w2 = worley3_tile(u, v, w, 8, 53);
+                let w3 = worley3_tile(u, v, w, 16, 109);
+                let p = perlin_fbm_tile(u, v, w);
+                let w_fbm = w1 * 0.625 + w2 * 0.25 + w3 * 0.125;
+                let r = ((p * 0.65 + w_fbm * 0.55 - 0.15) / 0.85).clamp(0.0, 1.0);
+                let idx = (y * N + x) * 4;
+                slice[idx] = (r * 255.0).round() as u8;
+                slice[idx + 1] = (w1 * 255.0).round() as u8;
+                slice[idx + 2] = (w2 * 255.0).round() as u8;
+                slice[idx + 3] = (w3 * 255.0).round() as u8;
+            }
+        }
+    });
+    out
+}
+
+fn cloud_smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn cloud_noise(p: [f32; 3]) -> f32 {
+    let base = p.map(|v| v.floor() as i32);
+    let f = std::array::from_fn::<_, 3, _>(|i| {
+        let v = p[i] - p[i].floor();
+        v * v * (3.0 - 2.0 * v)
+    });
+    let hash = |x: i32, y: i32, z: i32| {
+        let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+            ^ (y as u32).wrapping_mul(0xd816_3841)
+            ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+        h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+        (h ^ (h >> 15)) as f32 / 4_294_967_295.0
+    };
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let plane = |z| {
+        mix(
+            mix(
+                hash(base[0], base[1], z),
+                hash(base[0] + 1, base[1], z),
+                f[0],
+            ),
+            mix(
+                hash(base[0], base[1] + 1, z),
+                hash(base[0] + 1, base[1] + 1, z),
+                f[0],
+            ),
+            f[1],
+        )
+    };
+    mix(plane(base[2]), plane(base[2] + 1), f[2])
+}
+
+fn cloud_fbm(p: [f32; 3]) -> f32 {
+    (cloud_noise(p)
+        + 0.5 * cloud_noise(p.map(|x| x * 2.03))
+        + 0.25 * cloud_noise(p.map(|x| x * 4.11)))
+        / 1.75
+}
+
+fn cloud_texture(p: [f32; 3], tex: &[u8]) -> [f32; 4] {
+    let q = p.map(|v| v * 64.0 - 0.5);
+    let b = q.map(|v| v.floor() as i32);
+    let f = std::array::from_fn::<_, 3, _>(|i| q[i] - q[i].floor());
+    let mut out = [0.0; 4];
+    for z in 0..2 {
+        for y in 0..2 {
+            for x in 0..2 {
+                let coord = [
+                    (b[0] + x).rem_euclid(64) as usize,
+                    (b[1] + y).rem_euclid(64) as usize,
+                    (b[2] + z).rem_euclid(64) as usize,
+                ];
+                let weight = (if x == 0 { 1.0 - f[0] } else { f[0] })
+                    * (if y == 0 { 1.0 - f[1] } else { f[1] })
+                    * (if z == 0 { 1.0 - f[2] } else { f[2] });
+                let i = ((coord[2] * 64 + coord[1]) * 64 + coord[0]) * 4;
+                for k in 0..4 {
+                    out[k] += tex[i + k] as f32 * (weight / 255.0);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cloud_density(p: [f32; 3], cl: CloudConfig, time: f32, tex: &[u8]) -> f32 {
+    let h = ((p[1] - 1200.0) / 1400.0).clamp(0.0, 1.0);
+    let profile = cloud_smooth(0.0, 0.14, h) * cloud_smooth(1.0, 0.35, h);
+    if profile <= 0.001 {
+        return 0.0;
+    }
+    let x = (p[0] + time * cl.speed * 18.0 + cl.seed * 131.0) * 0.00018;
+    let z = (p[2] + cl.seed * 97.0) * 0.00018;
+    let c0 = cloud_fbm([x, 0.0, z]);
+    let wl = cloud_fbm([x * 0.37 + 0.71, 0.5, z * 0.37 + 0.23]);
+    let cov = ((c0.max(cloud_smooth(0.42, 0.80, wl) * 0.55) - (0.68 - cl.coverage * 0.42)) / 0.28)
+        .clamp(0.0, 1.0);
+    if cov <= 0.001 {
+        return 0.0;
+    }
+    let n = cloud_texture(
+        [
+            (p[0] + time * cl.speed * 18.0 + cl.seed * 41.0) / 3200.0,
+            p[1] / 1800.0,
+            (p[2] + cl.seed * 29.0) / 3200.0,
+        ],
+        tex,
+    );
+    let detail = n[1] * 0.625 + n[2] * 0.25 + n[3] * 0.125;
+    (cov * profile * (0.45 + 0.65 * n[0]) - cl.erosion * (1.0 - detail) * 0.48).clamp(0.0, 1.0)
+}
+
+fn composite_clouds(
+    sky: &mut [f32; 3],
+    rd: [f32; 3],
+    sd: [f32; 3],
+    sc: [f32; 3],
+    haze: [f32; 3],
+    cos_t: f32,
+    cl: CloudConfig,
+    time: f32,
+) {
+    if rd[1] <= 0.006 {
+        return;
+    }
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let storm = cl.storm;
+    if cl.cirrus > 0.01 {
+        let t = 9500.0 / rd[1].max(0.05);
+        let x = rd[0] * t * 0.00011 + cl.seed * 7.3 + time * cl.speed * 0.002;
+        let z = rd[2] * t * 0.00011 + cl.seed * 3.1;
+        let n = cloud_fbm([x * 2.4, 0.2, z * 0.7]);
+        let a = cloud_smooth(0.56 - cl.cirrus * 0.22, 0.84, n)
+            * cloud_smooth(0.01, 0.14, rd[1])
+            * 0.42
+            * (1.0 - storm * 0.5);
+        for k in 0..3 {
+            sky[k] = mix(sky[k], mix(haze[k], sc[k] * 1.1, 0.55), a);
+        }
+    }
+    if cl.alto > 0.01 {
+        let t = 5800.0 / rd[1].max(0.05);
+        let x = rd[0] * t * 0.00024 + cl.seed * 19.1 + time * cl.speed * 0.004;
+        let z = rd[2] * t * 0.00024 + cl.seed * 11.7;
+        let n = cloud_fbm([x, 0.8, z]);
+        let a =
+            cloud_smooth(0.58 - cl.alto * 0.28, 0.82, n) * cloud_smooth(0.01, 0.16, rd[1]) * 0.58;
+        for k in 0..3 {
+            sky[k] = mix(
+                sky[k],
+                mix(
+                    [0.24, 0.28, 0.36][k] * (1.0 - storm * 0.4),
+                    sc[k] * 0.95,
+                    0.45 + 0.4 * hg_phase(cos_t, 0.65),
+                ),
+                a,
+            );
+        }
+    }
+    if cl.coverage <= 0.01 {
+        return;
+    }
+    static NOISE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let tex = NOISE.get_or_init(generate_cloud_noise_3d);
+    let sy = rd[1].max(0.035);
+    let t0 = 1200.0 / sy;
+    let dt = ((2600.0 / sy).min(28000.0) - t0) / 28.0;
+    let az = rd[0].atan2(rd[2]);
+    let el = rd[1].clamp(-1.0, 1.0).asin();
+    let gx = ((az / std::f32::consts::TAU + 0.5) * 1024.0).floor() + 0.5;
+    let gy = (((el + 0.15) / (std::f32::consts::FRAC_PI_2 + 0.15)) * 512.0).floor() + 0.5;
+    let fract = |v: f32| v - v.floor();
+    let ign = fract(52.9829189 * fract(0.06711056 * gx + 0.00583715 * gy));
+    let mut trans = 1.0;
+    let mut acc = [0.0; 3];
+    for i in 0..28 {
+        if trans < 0.02 {
+            break;
+        }
+        let t = t0 + (i as f32 + ign) * dt;
+        let p = rd.map(|v| v * t);
+        let d = cloud_density(p, cl, time, tex);
+        if d <= 0.002 {
+            continue;
+        }
+        let mut tau = 0.0;
+        for ls in 1..=4 {
+            let q = std::array::from_fn(|k| p[k] + sd[k] * ls as f32 * 140.0);
+            tau += cloud_density(q, cl, time, tex) * 140.0 * 0.0055;
+        }
+        let (mut ms, mut a, mut b, mut c) = (0.0, 1.0, 1.0, 1.0);
+        for _ in 0..4 {
+            let ph = mix(hg_phase(cos_t, 0.62 * c), hg_phase(cos_t, -0.22 * c), 0.42)
+                + 0.025 * hg_phase(cos_t, 0.86 * c);
+            ms += a * (-tau * b).exp() * (0.55 + 0.45 * ph);
+            a *= 0.52;
+            b *= 0.38;
+            c *= 0.55;
+        }
+        ms /= 2.05;
+        let powder = 1.0 - (-d * 4.5).exp();
+        let h = ((p[1] - 1200.0) / 1400.0).clamp(0.0, 1.0);
+        let ext = (-d * dt * 0.0032).exp();
+        for k in 0..3 {
+            let amb = mix([0.30, 0.34, 0.42][k], [0.84, 0.88, 0.95][k], h) * (1.0 - storm * 0.45);
+            let light = sc[k] * (1.35 * ms * powder * (1.0 - storm * 0.42)) + amb * 0.45;
+            acc[k] += trans * light * (1.0 - ext);
+        }
+        trans *= ext;
+    }
+    let fade = cloud_smooth(0.006, 0.11, rd[1]) * 0.96;
+    for k in 0..3 {
+        sky[k] = mix(sky[k], acc[k] + sky[k] * trans, fade);
+    }
+}
+
 /// Deterministic lightweight CPU fallback sky matching the physical sun/haze/cloud layout.
 pub fn render_sky_hdr_cpu(
     atmo: &AtmosphereConfig,
@@ -305,31 +615,8 @@ pub fn render_sky_hdr_cpu(
                     *c += sc[k] * disc * 9.0 * (1.0 - storm * 0.8);
                 }
             }
-            if let Some(cl) = atmo.clouds
-                && rd[1] > 0.015
-                && cl.coverage > 0.01
-            {
-                let t_hit = 1400.0 / rd[1].max(0.06);
-                let px = rd[0] * t_hit + time * cl.speed * 18.0 + cl.seed * 131.0;
-                let pz = rd[2] * t_hit + cl.seed * 97.0;
-                let wq_x = px * 0.00018;
-                let wq_z = pz * 0.00018;
-                let n = fbm4_atmo(wq_x, wq_z);
-                let m = fbm4_atmo(wq_x * 0.37 + 0.71, wq_z * 0.37 + 0.23);
-                let cov = ((n.max(((m - 0.42) / 0.38).clamp(0.0, 1.0) * 0.55)
-                    - (0.68 - cl.coverage * 0.42))
-                    / 0.28)
-                    .clamp(0.0, 1.0);
-                let fade = ((rd[1] - 0.015) / 0.10).clamp(0.0, 1.0);
-                let a = (cov * fade * 0.88).clamp(0.0, 0.95);
-                let lit_n = fbm4_atmo(wq_x + sd[0] * 0.25, wq_z + sd[2] * 0.25);
-                let ms = (0.45 + 0.85 * (n - lit_n).max(0.0) * 3.0 + hg_phase(cos_t, 0.75) * 0.6)
-                    .clamp(0.15, 2.0);
-                for (k, c) in sky.iter_mut().enumerate() {
-                    let c_dark = 0.16 * (1.0 - storm * 0.45) + haze_col[k] * 0.22;
-                    let c_lit = sc[k] * ms * 1.15 * (1.0 - storm * 0.35);
-                    *c = *c * (1.0 - a) + (c_dark + c_lit) * a;
-                }
+            if let Some(cl) = atmo.clouds {
+                composite_clouds(&mut sky, rd, sd, sc, haze_col, cos_t, cl, time);
             }
             *dst = clamp_lum(sky, 14.0);
         }
