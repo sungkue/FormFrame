@@ -188,6 +188,208 @@
         }
       ]
     },
+    "spring_chain": {
+      "type": "object",
+      "properties": {
+        "Bones": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "bones": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "Alias of Bones."
+        },
+        "Seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "Hz": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 15
+        },
+        "Zeta": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "Inertia": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "Drag": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "WindDrag": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "MaxBendDeg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 180
+        },
+        "LeafLen": {
+          "type": "number",
+          "minimum": 0.001,
+          "maximum": 10
+        },
+        "SwayAmp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "SwayRate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "Bones"
+          ]
+        },
+        {
+          "required": [
+            "bones"
+          ]
+        }
+      ]
+    },
+    "cloth_sway": {
+      "type": "object",
+      "properties": {
+        "material": {
+          "type": "string"
+        },
+        "hips": {
+          "type": "string"
+        },
+        "forearm_l": {
+          "type": "string"
+        },
+        "forearm_r": {
+          "type": "string"
+        },
+        "hand_l": {
+          "type": "string"
+        },
+        "hand_r": {
+          "type": "string"
+        },
+        "SkirtHz": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 15
+        },
+        "SkirtZeta": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "SkirtInertia": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "SkirtMax": {
+          "type": "number",
+          "minimum": 0.0001,
+          "maximum": 10
+        },
+        "SleeveHz": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 15
+        },
+        "SleeveZeta": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "SleeveInertia": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "SleeveMax": {
+          "type": "number",
+          "minimum": 0.0001,
+          "maximum": 10
+        },
+        "TwistHz": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 15
+        },
+        "TwistZeta": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "TwistInertia": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "TwistMax": {
+          "type": "number",
+          "minimum": 0.0001,
+          "maximum": 10
+        },
+        "BeltAboveHips": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "SkirtDrag": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "SkirtWindDrag": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "SleeveWindDrag": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "SleeveSag": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "YawRateMax": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "material"
+      ],
+      "additionalProperties": false
+    },
     "marker": {
       "oneOf": [
         {
@@ -211,7 +413,8 @@
           "required": [
             "bone",
             "offset"
-          ]
+          ],
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -226,7 +429,8 @@
           "required": [
             "bone",
             "mesh_tip"
-          ]
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -250,7 +454,8 @@
           },
           "required": [
             "clip"
-          ]
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -316,7 +521,8 @@
               "tip",
               "from",
               "to"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "feet": {
@@ -357,7 +563,8 @@
               "bones",
               "contact",
               "joint"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "root": {
@@ -414,14 +621,16 @@
                 "required": [
                   "bones",
                   "joints"
-                ]
+                ],
+                "additionalProperties": false
               }
             }
           },
           "required": [
             "bone",
             "joint"
-          ]
+          ],
+          "additionalProperties": false
         },
         "swap_groups": {
           "type": "array",
@@ -455,7 +664,8 @@
             "required": [
               "bones",
               "strength"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "spike_distance": {
@@ -470,7 +680,8 @@
       },
       "required": [
         "bones"
-      ]
+      ],
+      "additionalProperties": false
     },
     "quality": {
       "type": "object",
@@ -501,7 +712,8 @@
             },
             "required": [
               "bone"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "limits": {
@@ -522,7 +734,8 @@
             "required": [
               "bone",
               "max_deg"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "apparel": {
@@ -564,7 +777,8 @@
                   "body_mesh"
                 ]
               }
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "event_marker": {
@@ -594,9 +808,26 @@
         },
         "contact_vertical_speed_m_s": {
           "type": "number"
+        },
+        "tell_frames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "allow_fall": {
+          "type": "boolean"
+        },
+        "allow_penetration": {
+          "type": "boolean"
+        },
+        "allow_bone_stretch": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "required": []
+      "required": [],
+      "additionalProperties": false
     },
     "op_inspect": {
       "type": "object",
@@ -1240,7 +1471,8 @@
                 "tell_s",
                 "hit_s",
                 "recovery_s"
-              ]
+              ],
+              "additionalProperties": false
             }
           ]
         },
@@ -1324,7 +1556,8 @@
             },
             "required": [
               "bones"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "resolve_apparel": {
@@ -1617,7 +1850,8 @@
               "bone",
               "from_frame",
               "to_frame"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "hand_poses": {
@@ -1667,7 +1901,8 @@
             "required": [
               "side",
               "preset"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "layer": {
@@ -1698,7 +1933,8 @@
           "required": [
             "clip",
             "bones"
-          ]
+          ],
+          "additionalProperties": false
         },
         "mirror": {
           "type": "boolean"
@@ -2148,93 +2384,11 @@
             "spring_chains": {
               "type": "array",
               "items": {
-                "type": "object",
-                "properties": {
-                  "Bones": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    },
-                    "minItems": 1,
-                    "uniqueItems": true
-                  },
-                  "Seed": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 4294967295
-                  },
-                  "Hz": {
-                    "type": "number",
-                    "minimum": 0.01,
-                    "maximum": 15
-                  },
-                  "Zeta": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 2
-                  },
-                  "Inertia": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 10
-                  },
-                  "Drag": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 5
-                  },
-                  "WindDrag": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 5
-                  },
-                  "MaxBendDeg": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 180
-                  },
-                  "LeafLen": {
-                    "type": "number",
-                    "minimum": 0.001,
-                    "maximum": 10
-                  },
-                  "SwayAmp": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 5
-                  },
-                  "SwayRate": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 30
-                  }
-                },
-                "oneOf": [
-                  {
-                    "required": [
-                      "Bones"
-                    ]
-                  },
-                  {
-                    "required": [
-                      "bones"
-                    ]
-                  }
-                ],
-                "patternProperties": {
-                  "^bones$": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    },
-                    "minItems": 1,
-                    "uniqueItems": true
-                  }
-                }
+                "$ref": "#/$defs/spring_chain"
               }
             },
             "cloth_sway": {
-              "type": "object"
+              "$ref": "#/$defs/cloth_sway"
             },
             "wind": {
               "type": "array",
@@ -2450,7 +2604,8 @@
             "required": [
               "video_frame",
               "clip_frame"
-            ]
+            ],
+            "additionalProperties": false
           },
           "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
         },
@@ -2931,7 +3086,8 @@
                               "required": [
                                 "video_frame",
                                 "clip_frame"
-                              ]
+                              ],
+                              "additionalProperties": false
                             },
                             "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
                           },
@@ -2998,12 +3154,14 @@
                           "video",
                           "panel",
                           "cameras"
-                        ]
+                        ],
+                        "additionalProperties": false
                       }
                     },
                     "required": [
                       "clip"
-                    ]
+                    ],
+                    "additionalProperties": false
                   }
                 ]
               },
@@ -3059,7 +3217,8 @@
                       "required": [
                         "video_frame",
                         "clip_frame"
-                      ]
+                      ],
+                      "additionalProperties": false
                     },
                     "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
                   },
@@ -3079,7 +3238,8 @@
                 },
                 "required": [
                   "video"
-                ]
+                ],
+                "additionalProperties": false
               }
             ]
           }
@@ -3399,7 +3559,8 @@
             "required": [
               "from",
               "name"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "front": {
@@ -3644,7 +3805,8 @@
             "required": [
               "video_frame",
               "clip_frame"
-            ]
+            ],
+            "additionalProperties": false
           },
           "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
         },
@@ -5146,7 +5308,8 @@
             "required": [
               "joint",
               "kind"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "tolerance_f": {
@@ -5636,7 +5799,8 @@
                 "tell_s",
                 "hit_s",
                 "recovery_s"
-              ]
+              ],
+              "additionalProperties": false
             }
           ]
         },
@@ -5846,7 +6010,8 @@
               "name",
               "version",
               "steps"
-            ]
+            ],
+            "additionalProperties": false
           }
         },
         "output_json": {
@@ -6927,208 +7092,11 @@
               "spring_chains": {
                 "type": "array",
                 "items": {
-                  "type": "object",
-                  "properties": {
-                    "Bones": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      },
-                      "minItems": 1,
-                      "uniqueItems": true
-                    },
-                    "Seed": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 4294967295
-                    },
-                    "Hz": {
-                      "type": "number",
-                      "minimum": 0.01,
-                      "maximum": 15
-                    },
-                    "Zeta": {
-                      "type": "number",
-                      "minimum": 0,
-                      "maximum": 2
-                    },
-                    "Inertia": {
-                      "type": "number",
-                      "minimum": 0,
-                      "maximum": 10
-                    },
-                    "Drag": {
-                      "type": "number",
-                      "minimum": 0,
-                      "maximum": 5
-                    },
-                    "WindDrag": {
-                      "type": "number",
-                      "minimum": 0,
-                      "maximum": 5
-                    },
-                    "MaxBendDeg": {
-                      "type": "number",
-                      "minimum": 0,
-                      "maximum": 180
-                    },
-                    "LeafLen": {
-                      "type": "number",
-                      "minimum": 0.001,
-                      "maximum": 10
-                    },
-                    "SwayAmp": {
-                      "type": "number",
-                      "minimum": 0,
-                      "maximum": 5
-                    },
-                    "SwayRate": {
-                      "type": "number",
-                      "minimum": 0,
-                      "maximum": 30
-                    }
-                  },
-                  "additionalProperties": false,
-                  "oneOf": [
-                    {
-                      "required": [
-                        "Bones"
-                      ]
-                    },
-                    {
-                      "required": [
-                        "bones"
-                      ]
-                    }
-                  ],
-                  "patternProperties": {
-                    "^bones$": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      },
-                      "minItems": 1,
-                      "uniqueItems": true
-                    }
-                  }
+                  "$ref": "#/$defs/spring_chain"
                 }
               },
               "cloth_sway": {
-                "type": "object",
-                "properties": {
-                  "material": {
-                    "type": "string"
-                  },
-                  "hips": {
-                    "type": "string"
-                  },
-                  "forearm_l": {
-                    "type": "string"
-                  },
-                  "forearm_r": {
-                    "type": "string"
-                  },
-                  "hand_l": {
-                    "type": "string"
-                  },
-                  "hand_r": {
-                    "type": "string"
-                  },
-                  "SkirtHz": {
-                    "type": "number",
-                    "minimum": 0.01,
-                    "maximum": 15
-                  },
-                  "SkirtZeta": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 2
-                  },
-                  "SkirtInertia": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 10
-                  },
-                  "SkirtMax": {
-                    "type": "number",
-                    "minimum": 0.0001,
-                    "maximum": 10
-                  },
-                  "SleeveHz": {
-                    "type": "number",
-                    "minimum": 0.01,
-                    "maximum": 15
-                  },
-                  "SleeveZeta": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 2
-                  },
-                  "SleeveInertia": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 10
-                  },
-                  "SleeveMax": {
-                    "type": "number",
-                    "minimum": 0.0001,
-                    "maximum": 10
-                  },
-                  "TwistHz": {
-                    "type": "number",
-                    "minimum": 0.01,
-                    "maximum": 15
-                  },
-                  "TwistZeta": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 2
-                  },
-                  "TwistInertia": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 10
-                  },
-                  "TwistMax": {
-                    "type": "number",
-                    "minimum": 0.0001,
-                    "maximum": 10
-                  },
-                  "BeltAboveHips": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 2
-                  },
-                  "SkirtDrag": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 5
-                  },
-                  "SkirtWindDrag": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 5
-                  },
-                  "SleeveWindDrag": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 5
-                  },
-                  "SleeveSag": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 2
-                  },
-                  "YawRateMax": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 100
-                  }
-                },
-                "required": [
-                  "material"
-                ],
-                "additionalProperties": false
+                "$ref": "#/$defs/cloth_sway"
               },
               "wind": {
                 "type": "array",
@@ -7768,208 +7736,11 @@
         "spring_chains": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "Bones": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "minItems": 1,
-                "uniqueItems": true
-              },
-              "Seed": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4294967295
-              },
-              "Hz": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 15
-              },
-              "Zeta": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 2
-              },
-              "Inertia": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 10
-              },
-              "Drag": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 5
-              },
-              "WindDrag": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 5
-              },
-              "MaxBendDeg": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 180
-              },
-              "LeafLen": {
-                "type": "number",
-                "minimum": 0.001,
-                "maximum": 10
-              },
-              "SwayAmp": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 5
-              },
-              "SwayRate": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 30
-              }
-            },
-            "additionalProperties": false,
-            "oneOf": [
-              {
-                "required": [
-                  "Bones"
-                ]
-              },
-              {
-                "required": [
-                  "bones"
-                ]
-              }
-            ],
-            "patternProperties": {
-              "^bones$": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "minItems": 1,
-                "uniqueItems": true
-              }
-            }
+            "$ref": "#/$defs/spring_chain"
           }
         },
         "cloth_sway": {
-          "type": "object",
-          "properties": {
-            "material": {
-              "type": "string"
-            },
-            "hips": {
-              "type": "string"
-            },
-            "forearm_l": {
-              "type": "string"
-            },
-            "forearm_r": {
-              "type": "string"
-            },
-            "hand_l": {
-              "type": "string"
-            },
-            "hand_r": {
-              "type": "string"
-            },
-            "SkirtHz": {
-              "type": "number",
-              "minimum": 0.01,
-              "maximum": 15
-            },
-            "SkirtZeta": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 2
-            },
-            "SkirtInertia": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "SkirtMax": {
-              "type": "number",
-              "minimum": 0.0001,
-              "maximum": 10
-            },
-            "SleeveHz": {
-              "type": "number",
-              "minimum": 0.01,
-              "maximum": 15
-            },
-            "SleeveZeta": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 2
-            },
-            "SleeveInertia": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "SleeveMax": {
-              "type": "number",
-              "minimum": 0.0001,
-              "maximum": 10
-            },
-            "TwistHz": {
-              "type": "number",
-              "minimum": 0.01,
-              "maximum": 15
-            },
-            "TwistZeta": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 2
-            },
-            "TwistInertia": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "TwistMax": {
-              "type": "number",
-              "minimum": 0.0001,
-              "maximum": 10
-            },
-            "BeltAboveHips": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 2
-            },
-            "SkirtDrag": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 5
-            },
-            "SkirtWindDrag": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 5
-            },
-            "SleeveWindDrag": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 5
-            },
-            "SleeveSag": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 2
-            },
-            "YawRateMax": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 100
-            }
-          },
-          "required": [
-            "material"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/cloth_sway"
         },
         "wind": {
           "type": "array",
@@ -8299,6 +8070,10 @@
           "items": {
             "$ref": "#/$defs/shot_instance_group"
           }
+        },
+        "trajectory_out": {
+          "type": "string",
+          "description": "JSON path; with --dry-run writes per-frame actor positions/rotations without rendering"
         }
       },
       "required": [

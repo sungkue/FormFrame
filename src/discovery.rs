@@ -980,6 +980,13 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
         }
     }
 
+    // `synth_value` does not know the op; name the file type this op writes.
+    if let Some(out) = map.get_mut("output")
+        && let Some((_, ext)) = crate::ops::lookup(op).and_then(|o| o.batch_product(&J::Null))
+    {
+        *out = st(&format!("out.{ext}"));
+    }
+
     // Satisfy cross-field validators cleanly so EVERY op template passes request_template.
     match op {
         "forma" => {
@@ -996,8 +1003,6 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             }
         }
         "mesh-polish" => {
-            map.entry("output".into())
-                .or_insert_with(|| st("polished.glb"));
             if !minimal {
                 map.insert("mode".into(), st("edge_bevel"));
                 map.insert("angle_deg".into(), J::Num(45.0));
@@ -1018,8 +1023,6 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             }
         }
         "retopo" => {
-            map.entry("output".into())
-                .or_insert_with(|| st("lowpoly.glb"));
             if !minimal {
                 map.insert("mode".into(), st("skin_aware"));
                 map.insert("ratio".into(), J::Num(0.75));
@@ -1029,8 +1032,6 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
         "bake-maps" => {
             map.entry("high".into()).or_insert_with(|| st("high.glb"));
             map.entry("low".into()).or_insert_with(|| st("low.glb"));
-            map.entry("output".into())
-                .or_insert_with(|| st("baked.glb"));
             if !minimal {
                 map.insert(
                     "maps".into(),
@@ -1085,8 +1086,6 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             });
         }
         "start" => {
-            map.entry("output".into())
-                .or_insert_with(|| st("start_views.png"));
             if !minimal {
                 map.insert("look_preset".into(), st("modeling_catchlight"));
                 map.insert(
@@ -1096,15 +1095,11 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             }
         }
         "compare" => {
-            map.entry("output".into())
-                .or_insert_with(|| st("compare.mp4"));
             if !minimal {
                 map.insert("quality".into(), st("balanced"));
             }
         }
         "sheet" => {
-            map.entry("output".into())
-                .or_insert_with(|| st("sheet.png"));
             if !minimal {
                 map.insert("columns".into(), num(4));
             }
@@ -1118,15 +1113,13 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             }
         }
         "motion-sheet" => {
-            map.entry("output".into())
-                .or_insert_with(|| st("motion_sheet.png"));
             if !minimal {
                 map.insert("size".into(), num(800));
             }
         }
-        "edit" => {
-            map.entry("output".into())
-                .or_insert_with(|| st("cutscene.mp4"));
+        "trails" => {
+            // trails needs markers, groups or the whole skeleton to draw anything
+            map.insert("skeleton".into(), J::Bool(true));
         }
         "batch" => {
             map.insert("root_dir".into(), st("results"));

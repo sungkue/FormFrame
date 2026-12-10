@@ -334,7 +334,6 @@
     "tonemap_mode": "agx",
     "vfx_particles": [
       {
-        "alpha_erosion": 0.35,
         "attach": {
           "actor": 0,
           "bone": "WeaponTip"
@@ -632,7 +631,6 @@
       {
         "color": [[1, 0.9, 0.6], [1, 0.3, 0.05]],
         "count": 42,
-        "floor_mode": "bounce",
         "gravity": 11,
         "intensity": 3.2,
         "kind": "sparks",

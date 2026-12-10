@@ -16,14 +16,14 @@ pub(super) struct OutputPlan<'j> {
 
 impl<'j> OutputPlan<'j> {
     pub(super) fn check(j: &'j J, scene: &mut Scene, world: &World) -> R<Self> {
-        let World {
-            single, start, end, ..
-        } = *world;
+        let World { start, end, .. } = *world;
         let (w, h, mem_limit) = (scene.w, scene.h, scene.mem_limit);
         let zero = scene.names.is_empty();
         let out = Path::new(j["output"].s().unwrap_or(""));
-        let seq = !zero && single.is_none() && j["format"].s().ok() == Some("png_seq");
-        let video = !zero && single.is_none() && !seq;
+        // validate::output_extension has matched the output path to this kind
+        let kind = super::output_ext(j);
+        let seq = !zero && kind.is_none();
+        let video = !zero && kind == Some("mp4");
         if video && scene.film.transparent {
             return fail("transparent background requires PNG output");
         }

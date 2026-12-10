@@ -1249,7 +1249,7 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
     // Same edit as a batch step: temp attempts stay out of the published outputs.
     let root = tmp.path().join("batch_root");
     let job = format!(
-        r#"{{"op":"batch","root_dir":"{}","actions":[{{"name":"crate","version":"v1","steps":[{{"id":"fix","op":"clip-edit","model":"{}","source_clip":"Idle","clip":"Batch","output":"batch_auto.glb","fps":30,"reach_ik":[{reach}],"verify_with_gate":true,"auto_apply_safe":true,"bake_to_clip":true}}]}}]}}"#,
+        r#"{{"op":"batch","root_dir":"{}","actions":[{{"name":"crate","version":"v1","steps":[{{"id":"fix","op":"clip-edit","model":"{}","source_clip":"Idle","clip":"Batch","fps":30,"reach_ik":[{reach}],"verify_with_gate":true,"auto_apply_safe":true,"bake_to_clip":true}}]}}]}}"#,
         esc_path(&root),
         esc_path(&src)
     );
@@ -1288,7 +1288,7 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
         }
     }
     assert!(
-        // batch renames the product to clip/<step id>.glb; the sidecar follows it.
+        // batch writes the product to clip/<step id>.glb; the sidecar follows it.
         files.iter().any(|f| f == "fix.glb") && files.iter().any(|f| f == "fix.reach_keys.json"),
         "{files:?}"
     );

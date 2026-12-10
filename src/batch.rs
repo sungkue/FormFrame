@@ -294,12 +294,13 @@ pub fn preflight(j: &J) -> R<()> {
             }
             let op = s["op"].s()?;
             let found = crate::ops::lookup(op);
-            if op == "shot"
-                || found
-                    .as_ref()
-                    .and_then(|o| o.batch_product(&spec["mode"]))
-                    .is_some()
-            {
+            let product = found
+                .as_ref()
+                .and_then(|o| o.batch_product(&spec["mode"]))
+                .is_some();
+            let assigned = product || (op == "shot" && !crate::shot::tracks_only(&spec));
+            owned_outputs(&spec, s["id"].s()?, assigned)?;
+            if op == "shot" || product {
                 spec["output"] = st("@planned");
             }
             if found
@@ -308,12 +309,21 @@ pub fn preflight(j: &J) -> R<()> {
             {
                 spec["cameras"] = st("@planned");
             }
-            if spec["output_json"] != J::Null {
-                return fail("batch assigns intermediate output paths");
-            }
             crate::validate::request_template(&spec)?;
             crate::validate::async_inputs(&spec, &Default::default())?;
         }
+    }
+    Ok(())
+}
+/// Batch writes step products itself; a step that names one would be silently redirected.
+fn owned_outputs(step: &J, id: &str, assigns_output: bool) -> R<()> {
+    if assigns_output && step["output"] != J::Null {
+        return fail(&format!(
+            "batch assigns step outputs; remove \"output\" from step {id}; the path is in steps[].product"
+        ));
+    }
+    if step["output_json"] != J::Null {
+        return fail("batch assigns intermediate output paths");
     }
     Ok(())
 }
@@ -685,7 +695,9 @@ fn step_run(
         }
     }
     let media = product_dir.is_some();
-    if media || (op == "shot" && !crate::shot::tracks_only(&step)) {
+    let assigned = media || (op == "shot" && !crate::shot::tracks_only(&step));
+    owned_outputs(&step, &id, assigned)?;
+    if assigned {
         step["output"] = pathval(&product)
     }
     if cameras == CamerasOut::Field {
@@ -697,9 +709,6 @@ fn step_run(
         if let Ok(ov_p) = step["output_overlay"].s() {
             files.push(std::path::PathBuf::from(ov_p));
         }
-    }
-    if step["output_json"] != J::Null {
-        return fail("batch assigns intermediate output paths");
     }
     if dry || (blocked && allow_queue) {
         crate::validate::request_template(&step)?;
@@ -954,6 +963,16 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn step_output_is_rejected_where_batch_assigns_it() -> R<()> {
+        let job = parse(
+            br#"{"op":"batch","root_dir":".","actions":[{"name":"a","version":"v1","steps":[{"id":"fix","op":"clip-edit","model":"a.glb","clip":"Out","output":"mine.glb"}]}]}"#,
+        )?;
+        let err = preflight(&job).unwrap_err().to_string();
+        assert!(err.contains(r#"remove "output" from step fix"#), "{err}");
+        Ok(())
+    }
+
     #[test]
     fn max_parallel_above_64_accepted() -> R<()> {
         let rt = crate::server::Runtime::new(2, 1);
