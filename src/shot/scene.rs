@@ -139,7 +139,8 @@ impl<'j> Scene<'j> {
             .enumerate()
             .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
             .collect();
-        let (mut anchored, flight_solve_ms) = prepare_ext_anchors(j, &specs, &labels, fps)?;
+        let (mut anchored, mut flights, flight_solve_ms) =
+            prepare_ext_anchors(j, &specs, &labels, fps)?;
         let all_anchored = anchored.iter().all(Option::is_some);
         for (ai, a) in specs.iter().copied().enumerate() {
             let sequence = if a["mesh_sequence"] != J::Null {
@@ -326,6 +327,7 @@ impl<'j> Scene<'j> {
                 paint,
                 mat_keys,
                 sequence,
+                flight: flights[ai].take(),
                 shell_meta,
                 shell_states: vec![],
                 fp_hide_mesh: vec![],

@@ -3,7 +3,7 @@
 mod common;
 
 use common::{
-    TempDir, esc_path,
+    TempDir, dist, esc_path,
     fixtures::v3,
     glb::{PbrMat, SceneGlbBuilder},
     json::{Val, parse_json, parse_result},
@@ -75,6 +75,24 @@ fn dry_run_trajectory_matches_rendered_flight_6dof_state() {
     }
     let ship = |i: usize| v3(frames[i].get("actors").get("ship").get("pos"));
     assert!(ship(0) != ship(12), "the 6-DOF ship should move: {:?}", ship(0));
+    for f in frames {
+        let cam = f.get("camera");
+        assert_eq!(cam.get("up").as_arr().len(), 3);
+        assert!(cam.get("fov_deg").as_f64() > 0.);
+        let scale = v3(f.get("actors").get("ship").get("scale"));
+        assert!(dist(scale, [1., 1., 1.]) < 1e-9, "scale {scale:?}");
+    }
+    // the flight solver state: launch velocity, then the burn spends fuel between dry and wet mass
+    let flight = |i: usize| frames[i].get("actors").get("ship").get("flight").clone();
+    assert_eq!(v3(flight(0).get("vel_mps")), [3., 0., 0.]);
+    let mass = |i: usize| flight(i).get("mass_kg").as_f64();
+    assert!((mass(0) - 1200.).abs() < 1e-9, "wet mass {}", mass(0));
+    assert!(mass(12) < mass(6) && mass(6) < mass(0) && mass(12) > 1000., "fuel burn");
+    for i in [0, 6, 12] {
+        let throttle = flight(i).get("throttle").as_f64();
+        assert!((0. ..=1.).contains(&throttle), "throttle {throttle}");
+        assert_eq!(flight(i).get("rcs").as_arr().len(), 6);
+    }
 
     let real = submit(false, &job("real.json"));
     assert!(real.get("trajectory_out").as_str().ends_with("real.json"));
