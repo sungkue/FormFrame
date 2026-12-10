@@ -148,8 +148,111 @@ pub struct Film {
     grain: Option<[f32; 2]>,
     pub lens: Option<LensConfig>,
     pub atmosphere: Option<AtmosphereConfig>,
+    /// Who paints the pixels no mesh covers; a shot settles it once its extension passes exist.
+    pub background_source: BackgroundSource,
     /// Microseconds the CPU atmosphere pass took, summed over frames, for the shot cost report.
     pub(crate) atmosphere_us: std::sync::atomic::AtomicU64,
+}
+
+/// Who paints the pixels no mesh covers (`result.background_source`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackgroundSource {
+    /// A render extension pass that draws the background, by its shot field (e.g. `cosmos`).
+    Extension(String),
+    /// The `atmosphere` physical sky.
+    Atmosphere,
+    /// The `background` field: `transparent`, `vacuum`, `color`, `gradient`, `sky` or `image`.
+    Backdrop(&'static str),
+    /// Nothing configured: the core grey gradient.
+    Default,
+}
+impl BackgroundSource {
+    /// The pixels it leaves without depth hold scene-referred radiance, tonemapped like meshes;
+    /// a backdrop is display-referred and keeps its RGB.
+    pub fn scene_referred(&self) -> bool {
+        matches!(self, Self::Extension(_) | Self::Atmosphere)
+    }
+    pub fn label(&self) -> String {
+        match self {
+            Self::Extension(field) => format!("extension:{field}"),
+            Self::Atmosphere => "atmosphere".into(),
+            Self::Backdrop(kind) => format!("background:{kind}"),
+            Self::Default => "default".into(),
+        }
+    }
+}
+
+/// The background fields the job wrote itself, before a look_preset filled in the rest.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Declared {
+    background: bool,
+    atmosphere: bool,
+    floor: bool,
+}
+impl Declared {
+    pub(crate) fn of(j: &J) -> Self {
+        Self {
+            background: j["background"] != J::Null,
+            atmosphere: configured(&j["atmosphere"]).is_some(),
+            floor: j["floor"] == J::Bool(true),
+        }
+    }
+}
+
+/// The one background rule: an extension pass that draws the background owns it; otherwise what the
+/// job wrote beats what a look_preset filled in, `background` before `atmosphere` when both are
+/// written (or both filled), else the core gradient. Also returns why each field the job wrote is not
+/// drawn. `backdrop` is the configured `background` kind.
+fn background_owner(
+    backdrop: Option<&'static str>,
+    atmosphere: bool,
+    declared: Declared,
+    ext: Option<&str>,
+) -> R<(BackgroundSource, Vec<String>)> {
+    let mut hidden = Vec::new();
+    let source = if let Some(field) = ext {
+        if backdrop == Some("transparent") {
+            // the alpha output would still cut away what the extension paints
+            return fail(&format!(
+                "background \"transparent\" and {field} both decide the background; remove one"
+            ));
+        }
+        // vacuum is the documented space setup: it only sets the reflection environment
+        if let Some(kind) = backdrop.filter(|&k| declared.background && k != "vacuum") {
+            hidden.push(format!(
+                "background ({kind}) is not drawn: {field} draws the background; remove one"
+            ));
+        }
+        if atmosphere && declared.atmosphere {
+            hidden.push(format!(
+                "atmosphere sky is not drawn: {field} draws the background (the atmosphere still lights and hazes meshes)"
+            ));
+        }
+        if declared.floor {
+            hidden.push(format!(
+                "floor is not drawn: {field} draws the background; use terrain or a ground actor"
+            ));
+        }
+        BackgroundSource::Extension(field.into())
+    } else {
+        match (backdrop, atmosphere) {
+            (Some(_), true) if declared.atmosphere && !declared.background => {
+                BackgroundSource::Atmosphere
+            }
+            (Some(kind), true) => {
+                if declared.background && declared.atmosphere {
+                    hidden.push(format!(
+                        "atmosphere sky is not drawn: background ({kind}) is the background; remove one"
+                    ));
+                }
+                BackgroundSource::Backdrop(kind)
+            }
+            (Some(kind), false) => BackgroundSource::Backdrop(kind),
+            (None, true) => BackgroundSource::Atmosphere,
+            (None, false) => BackgroundSource::Default,
+        }
+    };
+    Ok((source, hidden))
 }
 /// An optional effect block that is absent or `false` is not configured; `false` also beats a look_preset's
 /// block, since the merge keeps the job's value (`presets::fill`). Blocks whose absence means an engine
@@ -198,6 +301,7 @@ pub fn hdr_options(j: &J) -> bool {
 }
 impl Film {
     pub fn new(j: &J, w: usize, h: usize) -> R<Self> {
+        let declared = Declared::of(j);
         let j = apply_look_preset(j)?;
         let j = j.as_ref();
         let _ = flag(&j["default_lights"], true)?;
@@ -780,7 +884,7 @@ impl Film {
             None
         };
         let atmosphere = AtmosphereConfig::parse(&j["atmosphere"])?;
-        Ok(Self {
+        let mut film = Self {
             ss,
             shadow: if shadows {
                 if high { 1024 } else { 512 }
@@ -823,8 +927,45 @@ impl Film {
             grain,
             lens,
             atmosphere,
+            background_source: BackgroundSource::Default,
             atmosphere_us: Default::default(),
-        })
+        };
+        film.background_source =
+            background_owner(film.backdrop_kind(), atmosphere.is_some(), declared, None)?.0;
+        Ok(film)
+    }
+    /// Settles who draws the background once the shot knows its extension passes: `declared` comes
+    /// from the job before its look_preset, `ext` is the shot field of the pass that draws the
+    /// background. That pass also hides the core floor. Fields the job wrote that lose are warned.
+    pub(crate) fn settle_background(&mut self, declared: Declared, ext: Option<&str>) -> R<()> {
+        let (source, hidden) = background_owner(
+            self.backdrop_kind(),
+            self.atmosphere.is_some(),
+            declared,
+            ext,
+        )?;
+        for msg in hidden {
+            crate::system::input_warning(msg);
+        }
+        if matches!(source, BackgroundSource::Extension(_)) {
+            self.floor = false;
+        }
+        self.background_source = source;
+        Ok(())
+    }
+    fn backdrop_kind(&self) -> Option<&'static str> {
+        if self.transparent {
+            Some("transparent")
+        } else if self.vacuum {
+            Some("vacuum")
+        } else if self.background.is_some() {
+            Some("image")
+        } else if self.sky.is_some() {
+            Some("sky")
+        } else {
+            self.gradient
+                .map(|[top, bottom]| if top == bottom { "color" } else { "gradient" })
+        }
     }
     pub fn has_actor_motion_blur(&self) -> bool {
         self.lens
@@ -913,14 +1054,18 @@ impl Film {
     pub(crate) fn grain(&self) -> Option<[f32; 2]> {
         self.grain
     }
-    pub fn has_explicit_backdrop(&self) -> bool {
-        self.transparent
-            || self.background.is_some()
-            || self.sky.is_some()
-            || self.gradient.is_some()
+    /// The atmosphere when its physical sky is the background.
+    pub fn sky_atmosphere(&self) -> Option<AtmosphereConfig> {
+        self.atmosphere
+            .filter(|_| self.background_source == BackgroundSource::Atmosphere)
     }
-    pub fn tonemap_sky(&self) -> bool {
-        self.atmosphere.is_some() && !self.has_explicit_backdrop()
+    /// The core draws a display-referred backplate (colour, gradient, sky, image or the default grey).
+    pub fn backplate(&self) -> bool {
+        !self.transparent
+            && matches!(
+                self.background_source,
+                BackgroundSource::Backdrop(_) | BackgroundSource::Default
+            )
     }
     pub fn backdrop_near_white(&self) -> bool {
         self.sky.is_none()
@@ -1344,7 +1489,7 @@ impl Film {
                     }
                 });
             }
-            let tm_sky = self.tonemap_sky();
+            let tm_sky = self.background_source.scene_referred();
             if let Some(l) = self.lens
                 && (l.anamorphic_streaks > 0.0 || l.anamorphic_ghosts > 0.0)
                 && w >= 2

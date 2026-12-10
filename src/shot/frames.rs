@@ -43,6 +43,44 @@ struct FrameCtx<'a> {
     volumetric_scale: f32,
 }
 
+/// The shot's prepared extension render passes and the `(name, shot field)` of each one's hook.
+/// They are made before rendering so the film can settle who draws the background.
+#[derive(Default)]
+pub(super) struct ExtPasses {
+    passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>>,
+    hooks: Vec<(String, String)>,
+    /// The shot field of the first pass that draws the background and will run.
+    pub(super) background: Option<String>,
+}
+
+impl ExtPasses {
+    pub(super) fn prepare(j: &J, scene: &Scene, renderer: &Renderer) -> R<Self> {
+        let mut out = Self::default();
+        if let Some(reg) = crate::ext::current() {
+            for hook in reg.render_hooks() {
+                if let Some(prepared) = hook.prepare_shot(j)? {
+                    if hook.requires_gpu(j) && !renderer.is_gpu() && !scene.names.is_empty() {
+                        return fail(&hook.gpu_required_error());
+                    }
+                    out.passes.push(Arc::from(prepared));
+                    out.hooks
+                        .push((hook.name().to_owned(), hook.shot_field().to_owned()));
+                }
+            }
+        }
+        // CPU passes run on the HDR frame only (`cpu_frame`); without it the core backdrop stays
+        if renderer.is_gpu() || scene.film.pbr {
+            out.background = out
+                .passes
+                .iter()
+                .zip(&out.hooks)
+                .find(|(p, _)| p.draws_background())
+                .map(|(_, (_, field))| field.clone());
+        }
+        Ok(out)
+    }
+}
+
 pub(super) struct Rendered {
     pub(super) publish_s: f64,
     pub(super) png_write_s: f64,
@@ -64,11 +102,10 @@ pub(super) fn render(
     vfx: &Vfx,
     cameras: &Views,
     lighting: &Lighting,
+    ext: ExtPasses,
     staged: Vec<Sealed>,
 ) -> R<Rendered> {
     let (w, h, fps) = (scene.w, scene.h, scene.fps);
-    let zero = scene.names.is_empty();
-    let use_gpu = renderer.is_gpu();
     let jsonl = j["probe_json"]
         .s()
         .ok()
@@ -86,19 +123,13 @@ pub(super) fn render(
     if let Some(Frames::Sequence { .. }) = plan.frames {
         fs::create_dir_all(plan.out)?;
     }
-    let mut ext_passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>> = Vec::new();
-    let mut ext_pass_names = Vec::new();
+    let ExtPasses {
+        passes: ext_passes,
+        hooks: ext_hooks,
+        ..
+    } = ext;
     let mut ext_fragments = Vec::new();
     if let Some(reg) = crate::ext::current() {
-        for hook in reg.render_hooks() {
-            if let Some(prepared) = hook.prepare_shot(j)? {
-                if hook.requires_gpu(j) && !use_gpu && !zero {
-                    return fail(&hook.gpu_required_error());
-                }
-                ext_passes.push(Arc::from(prepared));
-                ext_pass_names.push(hook.name().to_owned());
-            }
-        }
         let physics: Vec<_> = reg
             .physics_hooks()
             .iter()
@@ -145,7 +176,7 @@ pub(super) fn render(
         }
         return Err(e);
     }
-    for (name, pass) in ext_pass_names.into_iter().zip(&ctx.ext_passes) {
+    for ((name, _), pass) in ext_hooks.into_iter().zip(&ctx.ext_passes) {
         if let Some(report) = pass.report() {
             ext_fragments.push((name, report));
         }
@@ -804,6 +835,12 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         Ok(())
     };
     run_cpu_ext(crate::ext::RenderStage::PreOpaque, &mut frame)?;
+    // An extension background keeps its depth for the z-test; the film sees what it painted as sky.
+    let background_z = matches!(
+        film.background_source,
+        crate::film::BackgroundSource::Extension(_)
+    )
+    .then(|| frame.z.clone());
     let mut geometry = vec![];
     let mut node_offset = 0;
     let eval_frame = if has_ramp {
@@ -1021,6 +1058,13 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         frame.actor_motions = compute_actor_motion_spans(&actors, f, start, fps, &clock, is_cut);
     }
     run_cpu_ext(crate::ext::RenderStage::PostVfx, &mut frame)?;
+    if let Some(bz) = background_z {
+        for (z, b) in frame.z.iter_mut().zip(bz) {
+            if *z == b {
+                *z = 0.;
+            }
+        }
+    }
     frame.resolve(
         &film,
         view,
