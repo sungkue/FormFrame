@@ -2001,6 +2001,7 @@
         },
         "keyposes": {
           "type": "array",
+          "description": "Pose-to-pose keys, frames strictly increasing. Each key is a complete pose: the base pose (rest, or source_clip at that frame) plus this key's root_offset, root_rot_deg, torso_tilt_deg, bone_rot_deg and ik. A field or bone a key omits is at its base value at that key, not held from the previous key (unlike material_keys); repeat a value to hold it. Between keys the pose blends by the earlier key's curve (linear by default; ease and smoothstep = 3u^2-2u^3, as in material_keys). Before the first key and after the last key the pose holds that key.",
           "minItems": 1,
           "items": {
             "type": "object",
@@ -2017,6 +2018,7 @@
                       "hold",
                       "step",
                       "ease",
+                      "smoothstep",
                       "ease_in",
                       "ease_out",
                       "ease_in_out",
@@ -2042,6 +2044,7 @@
                           "hold",
                           "step",
                           "ease",
+                          "smoothstep",
                           "ease_in",
                           "ease_out",
                           "ease_in_out",
@@ -10415,7 +10418,7 @@
     },
     "material_key": {
       "type": "object",
-      "description": "Per-frame material state for meshes whose material/node/mesh name matches `match` (material_overrides wildcard rules). Keys sharing a match interpolate per field; curve applies to the interval after this key. CPU and GPU renderers update every frame.",
+      "description": "One flat material key: per-frame material state for meshes whose material/node/mesh name matches `match` (material_overrides wildcard rules). Same fields and rules as a grouped key (see material_keys): an omitted field holds the previous key's value; curve eases the interval after this key. CPU and GPU renderers update every frame.",
       "properties": {
         "frame": {
           "type": "integer",
@@ -10448,6 +10451,58 @@
           "minimum": 0,
           "maximum": 1
         },
+        "visible": {
+          "type": "boolean"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "alpha_cutoff": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "uv_offset": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "uv_scale": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "erosion": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "uniforms": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 2,
+                "maxItems": 4
+              }
+            ]
+          }
+        },
         "curve": {
           "oneOf": [
             {
@@ -10470,6 +10525,7 @@
     },
     "material_keys": {
       "type": "array",
+      "description": "Material keys in either form, mixed freely: flat {match, frame, ...} or grouped {match, keys: [{frame, ...}]}. Both forms take the same fields and rules, and entries with the same match merge into one track in array order (frames strictly increasing). Shot-level material_keys reach matching meshes of every actor; actors[].material_keys reach that actor only. An omitted field holds the previous key's value. A field no earlier key sets keeps the material's own value, and the interval into the first key that sets it blends from that value (alpha_cutoff and erosion blend from 0). Before the first key and after the last key the nearest key holds. curve eases the interval after its key: linear by default; ease and smoothstep = 3u^2-2u^3. visible switches at the key time. When several matches hit one mesh, the later entry wins for the fields it keys (an actor's own entries come after the shot's). color and emissive set the glTF base colour and emissive factors (a texture is tinted, not replaced), roughness the roughness factor; with appearance clay, color and emissive set the clay surface and roughness is ignored. Key frames count on the actor clock for every field: the clock clips and beats follow, so time_scale_keys and hitstops stretch material keys with the animation.",
       "items": {
         "oneOf": [
           {
@@ -14956,6 +15012,7 @@
     },
     "material_key_grouped": {
       "type": "object",
+      "description": "One key of a grouped material_keys entry. Same fields and rules as a flat key (see material_keys).",
       "properties": {
         "frame": {
           "type": "integer",
@@ -15019,8 +15076,23 @@
             ]
           }
         },
+        "roughness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
         "curve": {
-          "$ref": "#/$defs/curve"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/curve"
+            },
+            {
+              "enum": [
+                "smoothstep",
+                "ease"
+              ]
+            }
+          ]
         }
       },
       "required": [

@@ -723,6 +723,155 @@ fn material_keys_drive_emission_cpu_and_gpu() {
 }
 
 #[test]
+fn material_keys_hold_omitted_fields_the_same_in_both_forms() {
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("material_hold"),
+    );
+    build_assets(&dir);
+    // Key 10 omits color and key 20 omits emissive: each holds the previous key's value.
+    let keys = [
+        r#"{"frame":0,"emissive":[1,0,0],"color":[0.2,0.2,0.2],"roughness":0.3}"#,
+        r#"{"frame":10,"emissive":[0,1,0]}"#,
+        r#"{"frame":20,"color":[0.6,0.6,0.6]}"#,
+    ];
+    let flat = keys
+        .iter()
+        .map(|k| k.replacen('{', r#"{"match":"lamp_diff_3","#, 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let grouped = format!(r#"{{"match":"lamp_diff_3","keys":[{}]}}"#, keys.join(","));
+    for (form, list) in [("flat", flat), ("grouped", grouped)] {
+        // Frame 10: color still 0.2 (held from key 0), then linear to 0.6 at frame 20.
+        for (end, color) in [(10, 0.2), (15, 0.4)] {
+            let s = state_shot(
+                &dir,
+                &format!("hold_{form}_{end}"),
+                end,
+                &format!(
+                    r#""actors":[{{"model":"lamp.gltf","label":"lamp"}}],"material_keys":[{list}]"#
+                ),
+            );
+            let mats = s.get("materials").as_arr();
+            let m = mats
+                .iter()
+                .find(|m| m.get("match").as_str() == "lamp_diff_3")
+                .unwrap_or_else(|| panic!("{form} frame {end}: no lamp_diff_3 in {mats:?}"));
+            assert!(dist(m.get("color").v3(), [color; 3]) < 1e-9, "{form} frame {end}: {m:?}");
+            assert!(dist(m.get("emissive").v3(), [0., 1., 0.]) < 1e-9, "{form} frame {end}: {m:?}");
+            assert!((m.get("roughness").as_f64() - 0.3).abs() < 1e-9, "{form} frame {end}: {m:?}");
+        }
+    }
+}
+
+#[test]
+fn material_keys_reach_actors_from_either_level_and_form() {
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("material_scope"),
+    );
+    build_assets(&dir);
+    let render = |name: &str, actor_keys: &str, shot_keys: &str| {
+        lamp_luma(&dir, name, r#""model":"lamp.gltf""#, actor_keys, shot_keys)
+    };
+    let shown = render("shown", "", "");
+    // A flat key inside actors[] and a grouped key on a shot without its own model both reach the lamp.
+    let actor_flat = render(
+        "actor_flat",
+        r#","material_keys":[{"frame":0,"match":"lamp_diff_3","visible":false}]"#,
+        "",
+    );
+    let shot_grouped = render(
+        "shot_grouped",
+        "",
+        r#","material_keys":[{"match":"lamp_diff_3","keys":[{"frame":0,"visible":false}]}]"#,
+    );
+    assert!(
+        (actor_flat - shown).abs() > 20. && (actor_flat - shot_grouped).abs() < 1.,
+        "visible:false must hide the lamp in both: shown {shown}, actor flat {actor_flat}, shot grouped {shot_grouped}"
+    );
+    // With appearance clay no Materials are drawn; color keys still set the clay surface, from either level and form.
+    let clay = r#","appearance":"clay""#;
+    let clay_plain = render("clay_plain", "", clay);
+    let clay_actor = render(
+        "clay_actor",
+        r#","material_keys":[{"frame":0,"match":"lamp_diff_3","color":[0.02,0.02,0.02]}]"#,
+        clay,
+    );
+    let clay_shot = render(
+        "clay_shot",
+        "",
+        &format!(
+            r#"{clay},"material_keys":[{{"match":"lamp_diff_3","keys":[{{"frame":0,"color":[0.02,0.02,0.02]}}]}}]"#
+        ),
+    );
+    assert!(
+        clay_plain - clay_actor > 40. && (clay_actor - clay_shot).abs() < 1.,
+        "a dark color key must darken the clay lamp in both: plain {clay_plain}, actor {clay_actor}, shot {clay_shot}"
+    );
+    // A mesh_sequence actor draws its frame's Materials; color keys patch those too.
+    let seq = r#""mesh_sequence":{"pattern":"lamp.gltf","start":0,"end":0,"mode":"clamp"}"#;
+    let seq_plain = lamp_luma(&dir, "seq_plain", seq, "", "");
+    let seq_dark = lamp_luma(
+        &dir,
+        "seq_dark",
+        seq,
+        r#","material_keys":[{"frame":0,"match":"lamp_diff_3","color":[0.02,0.02,0.02]}]"#,
+        "",
+    );
+    assert!(
+        seq_plain - seq_dark > 20.,
+        "a dark color key must darken the mesh_sequence lamp: plain {seq_plain}, keyed {seq_dark}"
+    );
+}
+
+/// Centre luma of one CPU frame of the lamp; `actor` is the actor's model or mesh_sequence field.
+fn lamp_luma(dir: &Path, name: &str, actor: &str, actor_keys: &str, shot: &str) -> f64 {
+    lamp_luma_at(dir, name, 0, actor, actor_keys, shot)
+}
+
+fn lamp_luma_at(dir: &Path, name: &str, frame: usize, actor: &str, actor_keys: &str, shot: &str) -> f64 {
+    let out = format!("{name}.png");
+    run(
+        dir,
+        &format!(
+            r#"{{"op":"shot","renderer":"cpu","output":"{out}","frame":{frame},"size":48,"quality":"fast","floor":false,
+            "background":[255,255,255],"camera":{{"pos":[0,0.5,2.2],"target":[0,0.5,0],"fov_deg":40}},
+            "actors":[{{{actor}{actor_keys}}}]{shot}}}"#
+        ),
+    );
+    center_luma(&dir.join(out))
+}
+
+#[test]
+fn material_keys_follow_the_actor_clock() {
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("material_clock"),
+    );
+    build_assets(&dir);
+    // White until key frame 10, then dark (hold = step).
+    let keys = r#","material_keys":[{"match":"lamp_diff_3","keys":[{"frame":0,"color":[1,1,1],"curve":"hold"},{"frame":10,"color":[0.02,0.02,0.02]}]}]"#;
+    let half_speed = format!(r#"{keys},"time_scale_keys":[{{"t":0,"scale":0.5,"curve":"hold"}}]"#);
+    let lamp = r#""model":"lamp.gltf""#;
+    let normal_10 = lamp_luma_at(&dir, "normal_10", 10, lamp, "", keys);
+    let slow_0 = lamp_luma_at(&dir, "slow_0", 0, lamp, "", &half_speed);
+    let slow_10 = lamp_luma_at(&dir, "slow_10", 10, lamp, "", &half_speed);
+    let slow_20 = lamp_luma_at(&dir, "slow_20", 20, lamp, "", &half_speed);
+    // At half speed, output frame 10 is clock frame 5 (still white) and output frame 20 is clock frame 10.
+    assert!(
+        (slow_10 - slow_0).abs() < 1. && slow_10 - slow_20 > 20. && (slow_20 - normal_10).abs() < 1.,
+        "material keys must run on the actor clock: slow 0 {slow_0}, slow 10 {slow_10}, slow 20 {slow_20}, normal 10 {normal_10}"
+    );
+}
+
+#[test]
 fn proximity_triggers_events_lights_and_emission() {
     let dir = common::temp_dir(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
