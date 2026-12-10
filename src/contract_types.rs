@@ -133,6 +133,19 @@ pub fn is_allowed(code: &str, allowed_codes: &[String]) -> bool {
     allowed_codes.iter().any(|a| a.eq_ignore_ascii_case(code))
 }
 
+/// A shot's `"intent_allow"` probe codes.
+pub(crate) fn intent_allow(job: &J) -> Vec<String> {
+    job["intent_allow"].items().map_or_else(
+        |_| Vec::new(),
+        |c| {
+            c.iter()
+                .filter_map(|c| c.s().ok())
+                .map(String::from)
+                .collect()
+        },
+    )
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LedgerVerdict {
     Proceed,
