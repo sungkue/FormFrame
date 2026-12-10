@@ -1198,10 +1198,7 @@
               }
             ],
             "auto": {
-              "stage": {
-                "haze": 2,
-                "kind": "exterior"
-              }
+              "stage": "exterior"
             },
             "end_frame": 312,
             "fps": 24,

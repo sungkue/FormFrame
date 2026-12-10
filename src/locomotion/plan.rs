@@ -2469,7 +2469,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            p.moves["rows"].items().unwrap()[0].items().unwrap()[12]
+            p.moves["rows"].items().unwrap()[0].items().unwrap()[13]
                 .s()
                 .unwrap(),
             "clip:walk_cycle"

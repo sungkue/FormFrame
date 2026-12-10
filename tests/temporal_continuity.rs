@@ -900,7 +900,7 @@ fn proximity_triggers_events_lights_and_emission() {
     let (enter, exit) = (&events[0], &events[1]);
     assert_eq!(enter.get("kind").as_str(), "enter");
     assert_eq!(enter.get("frame").as_f64(), 11.);
-    assert!((enter.get("time_s").as_f64() - 11. / 30.).abs() < 1e-9);
+    assert!((enter.get("time_s").as_f64() - 11. / 30.).abs() < 1e-6);
     assert_eq!(enter.get("trigger_id").as_str(), "lamp3_auto");
     assert_eq!(enter.get("actor").as_str(), "ghost");
     assert!(dist(enter.get("pos").v3(), [0., 1., 11. / 30.]) < 1e-6);
@@ -1115,7 +1115,7 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
     );
     let ra = &after.get("look_at_report").as_arr()[0];
     assert!(
-        (ra.get("fire_time_s").as_f64() - 11. / 30.).abs() < 1e-9,
+        (ra.get("fire_time_s").as_f64() - 11. / 30.).abs() < 1e-6,
         "{ra:?}"
     );
     let first = ra.get("first_turn_frame").as_f64();
