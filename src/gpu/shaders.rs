@@ -2616,20 +2616,28 @@ layout(location = 0) out vec4 out_hdr;
 
 uniform sampler2D u_hdr;
 uniform sampler2D u_rt1;
+uniform sampler2D u_rt4;
 uniform vec2 u_size;
 uniform vec3 u_cur_eye;
 uniform vec3 u_cur_right;
 uniform vec3 u_cur_up;
 uniform vec3 u_cur_back;
 uniform float u_cur_focal;
+uniform int u_cur_ortho;
 uniform vec3 u_prev_eye;
 uniform vec3 u_prev_right;
 uniform vec3 u_prev_up;
 uniform vec3 u_prev_back;
 uniform float u_prev_focal;
+uniform int u_prev_ortho;
 uniform float u_shutter;
 uniform int u_samples;
 uniform float u_max_px;
+uniform float u_actor_scale;
+uniform int u_actor_count;
+uniform int u_actor_id_lo[32];
+uniform int u_actor_id_hi[32];
+uniform vec3 u_actor_deltas[32];
 
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
@@ -2640,21 +2648,42 @@ void main() {
     float sy = gl_FragCoord.y - half_sz.y;
     float d0 = iz > 0.0 ? 1.0 / iz : 1e4;
     vec3 wp;
-    if (iz > 0.0) {
+    if (u_cur_ortho != 0) {
+        wp = u_cur_eye + u_cur_right * (sx / u_cur_focal) + u_cur_up * (sy / u_cur_focal) - u_cur_back * d0;
+    } else if (iz > 0.0) {
         wp = u_cur_eye + u_cur_right * (sx * d0 / u_cur_focal) + u_cur_up * (sy * d0 / u_cur_focal) - u_cur_back * d0;
     } else {
         vec3 dir = normalize(u_cur_right * (sx / u_cur_focal) + u_cur_up * (sy / u_cur_focal) - u_cur_back);
         wp = u_cur_eye + dir * 1e4;
     }
-    vec3 dp = wp - u_prev_eye;
+    vec3 wp_prev = wp;
+    if (u_actor_scale > 0.0 && iz > 0.0 && u_actor_count > 0) {
+        int mid = int(round(texelFetch(u_rt4, px, 0).w));
+        if (mid > 0) {
+            int n_act = clamp(u_actor_count, 0, 32);
+            for (int k = 0; k < 32; k++) {
+                if (k >= n_act) break;
+                if (mid >= u_actor_id_lo[k] && mid <= u_actor_id_hi[k]) {
+                    wp_prev = wp - u_actor_deltas[k] * u_actor_scale;
+                    break;
+                }
+            }
+        }
+    }
+    vec3 dp = wp_prev - u_prev_eye;
     float px_c = dot(dp, u_prev_right);
     float py_c = dot(dp, u_prev_up);
     float pz_c = -dot(dp, u_prev_back);
-    if (pz_c <= 0.01) {
-        out_hdr = c0;
-        return;
+    vec2 prev_px;
+    if (u_prev_ortho != 0) {
+        prev_px = half_sz + vec2(px_c, py_c) * u_prev_focal;
+    } else {
+        if (pz_c <= 0.01) {
+            out_hdr = c0;
+            return;
+        }
+        prev_px = half_sz + vec2(px_c, py_c) * (u_prev_focal / pz_c);
     }
-    vec2 prev_px = half_sz + vec2(px_c, py_c) * (u_prev_focal / pz_c);
     vec2 vel = (gl_FragCoord.xy - prev_px) * u_shutter;
     float vlen = length(vel);
     if (vlen < 0.35) {
@@ -2681,6 +2710,54 @@ void main() {
         ws += 1.0;
     }
     out_hdr = vec4(ws > 0.5 ? acc / ws : c0.rgb, c0.a);
+}
+"#;
+
+pub(crate) const RADIAL_BLUR_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform vec2 u_size;
+uniform float u_strength;
+uniform vec2 u_center;
+uniform float u_inner_radius;
+uniform int u_samples;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    float u = gl_FragCoord.x / u_size.x;
+    float v = 1.0 - (gl_FragCoord.y / u_size.y);
+    float du = u_center.x - u;
+    float dv = u_center.y - v;
+    float aspect = u_size.x / max(u_size.y, 1.0);
+    float dua = du * aspect;
+    float dist = sqrt(dua * dua + dv * dv);
+    float denom = max(1.0 - min(u_inner_radius, 0.95), 0.05);
+    float eff = dist <= u_inner_radius ? 0.0 : min((dist - u_inner_radius) / denom, 1.5);
+    float span = u_strength * eff;
+    if (span * max(u_size.x, u_size.y) < 0.35) {
+        out_hdr = c0;
+        return;
+    }
+    float y_top_f = u_size.y - 1.0 - float(px.y);
+    float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * y_top_f));
+    int samp = clamp(u_samples, 4, 32);
+    float inv_samp = 1.0 / float(samp);
+    int max_x = int(u_size.x) - 1;
+    int max_y = int(u_size.y) - 1;
+    vec3 acc = vec3(0.0);
+    for (int s = 0; s < 32; s++) {
+        if (s >= samp) break;
+        float t = (float(s) + ign) * inv_samp;
+        float su = clamp(u + du * span * t, 0.0, 1.0 - 1e-6);
+        float sv = clamp(v + dv * span * t, 0.0, 1.0 - 1.0e-6);
+        int sx = clamp(int(floor(su * u_size.x)), 0, max_x);
+        int sy = clamp(int(floor((1.0 - sv) * u_size.y)), 0, max_y);
+        acc += texelFetch(u_hdr, ivec2(sx, sy), 0).rgb;
+    }
+    out_hdr = vec4(acc * inv_samp, c0.a);
 }
 "#;
 

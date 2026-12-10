@@ -857,7 +857,7 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
                         c["overlay"][k] = absolute(s)?
                     }
                 }
-                for k in ["model", "video", "audio", "camera_out"] {
+                for k in ["model", "video", "audio", "camera_out", "events"] {
                     if let Ok(s) = c[k].s() {
                         c[k] = absolute(s)?
                     }
@@ -868,6 +868,39 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
                 {
                     ms["pattern"] = absolute(pat)?;
                 }
+            }
+        }
+    }
+    if let Some(J::Obj(ea)) = fields.get_mut("event_audio") {
+        if let Some(ev) = ea.get_mut("events")
+            && let Ok(s) = ev.s()
+        {
+            *ev = absolute(s)?;
+        }
+        let resolve_sound_val = |val: &mut J| -> R<()> {
+            match val {
+                J::Str(s) => {
+                    *val = absolute(s)?;
+                }
+                J::Obj(so) => {
+                    if let Some(au) = so.get_mut("audio")
+                        && let Ok(s) = au.s()
+                    {
+                        *au = absolute(s)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        if let Some(J::Obj(sounds)) = ea.get_mut("sounds") {
+            for val in sounds.values_mut() {
+                resolve_sound_val(val)?;
+            }
+        }
+        for (k, val) in ea.iter_mut() {
+            if !matches!(k.as_str(), "events" | "only_kind" | "sounds") {
+                resolve_sound_val(val)?;
             }
         }
     }

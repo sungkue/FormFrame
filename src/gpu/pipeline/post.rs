@@ -92,6 +92,7 @@ pub(super) fn post_pass(
         post_outline(f, progs, rts, &mut hdr)?;
         post_dof(f, progs, rts, &mut hdr)?;
         post_motion_blur(f, progs, rts, focal_res, &mut hdr)?;
+        post_radial_blur(f, progs, &mut hdr)?;
         post_streaks(f, progs, rts, &mut hdr)?;
         let bloom = post_bloom(f, progs, rts, hdr.cur);
         post_tonemap_final(f, progs, rts, hdr.cur, &bloom)?;
@@ -577,8 +578,7 @@ fn post_motion_blur(
     let ss = f.shot.setup.ss;
     if let Some(mb) = film.lens.and_then(|l| l.motion_blur)
         && let Some(prev_v) = input.prev_view
-        && !input.view.ortho
-        && !prev_v.ortho
+        && ((!input.view.ortho && !prev_v.ortho) || mb.actor_scale > 0.0)
     {
         let mb_prog = progs.motion_blur(gl)?;
         let (_, dst_t) = hdr.next(gl, targets);
@@ -587,8 +587,11 @@ fn post_motion_blur(
         gl.bind_texture(GL_TEXTURE_2D, hdr.cur);
         gl.active_texture(1);
         gl.bind_texture(GL_TEXTURE_2D, rts[1]);
+        gl.active_texture(2);
+        gl.bind_texture(GL_TEXTURE_2D, rts[4]);
         gl.u1i(mb_prog, "u_hdr", 0);
         gl.u1i(mb_prog, "u_rt1", 1);
+        gl.u1i(mb_prog, "u_rt4", 2);
         gl.u2f(mb_prog, "u_size", [w as f32, h as f32]);
         gl.u3f(mb_prog, "u_cur_eye", input.view.eye.a().map(|v| v as f32));
         gl.u3f(
@@ -599,14 +602,62 @@ fn post_motion_blur(
         gl.u3f(mb_prog, "u_cur_up", input.view.up.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_cur_back", input.view.back.a().map(|v| v as f32));
         gl.u1f(mb_prog, "u_cur_focal", focal_res);
+        gl.u1i(mb_prog, "u_cur_ortho", i32::from(input.view.ortho));
         gl.u3f(mb_prog, "u_prev_eye", prev_v.eye.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_prev_right", prev_v.right.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_prev_up", prev_v.up.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_prev_back", prev_v.back.a().map(|v| v as f32));
         gl.u1f(mb_prog, "u_prev_focal", (prev_v.focal / ss as f64) as f32);
+        gl.u1i(mb_prog, "u_prev_ortho", i32::from(prev_v.ortho));
         gl.u1f(mb_prog, "u_shutter", mb.shutter);
         gl.u1i(mb_prog, "u_samples", mb.samples as i32);
         gl.u1f(mb_prog, "u_max_px", mb.max_px);
+        let act_n = if mb.actor_scale > 0.0 {
+            input.actor_motions.len().min(32)
+        } else {
+            0
+        };
+        gl.u1f(mb_prog, "u_actor_scale", mb.actor_scale);
+        gl.u1i(mb_prog, "u_actor_count", act_n as i32);
+        if act_n > 0 {
+            let mut id_lo = [0i32; 32];
+            let mut id_hi = [0i32; 32];
+            let mut deltas = [[0.0f32; 3]; 32];
+            for (idx, span) in input.actor_motions.iter().take(act_n).enumerate() {
+                id_lo[idx] = span.id_lo as i32;
+                id_hi[idx] = span.id_hi as i32;
+                deltas[idx] = span.world_delta;
+            }
+            gl.u1iv(mb_prog, "u_actor_id_lo", &id_lo[..act_n]);
+            gl.u1iv(mb_prog, "u_actor_id_hi", &id_hi[..act_n]);
+            gl.u3fv(mb_prog, "u_actor_deltas", &deltas[..act_n]);
+        }
+        gl.draw_arrays(GL_TRIANGLES, 0, 3);
+        hdr.cur = dst_t;
+    }
+    Ok(())
+}
+
+fn post_radial_blur(f: &FrameCtx, progs: &mut Programs, hdr: &mut HdrChain) -> R<()> {
+    let gl = f.gl;
+    let film = &f.shot.setup.film;
+    let targets = f.targets;
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
+    if let Some(rb) = film.lens.and_then(|l| l.radial_blur)
+        && w > 0
+        && h > 0
+    {
+        let rb_prog = progs.radial_blur(gl)?;
+        let (_, dst_t) = hdr.next(gl, targets);
+        gl.use_program(rb_prog);
+        gl.active_texture(0);
+        gl.bind_texture(GL_TEXTURE_2D, hdr.cur);
+        gl.u1i(rb_prog, "u_hdr", 0);
+        gl.u2f(rb_prog, "u_size", [w as f32, h as f32]);
+        gl.u1f(rb_prog, "u_strength", rb.strength);
+        gl.u2f(rb_prog, "u_center", rb.center);
+        gl.u1f(rb_prog, "u_inner_radius", rb.inner_radius);
+        gl.u1i(rb_prog, "u_samples", rb.samples as i32);
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
         hdr.cur = dst_t;
     }

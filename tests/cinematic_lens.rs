@@ -186,3 +186,331 @@ fn cine_golden_hour_cpu_gpu_parity() {
         "cine_golden_hour CPU vs GPU parity diverged: MAE = {mae:.2}"
     );
 }
+
+fn gpu_available(dir: &Path, model_s: &str) -> bool {
+    let probe_p = dir.join("gpu_probe.png");
+    let probe_out = run_json(&format!(
+        r#"{{"op":"shot","model":"{model_s}","renderer":"auto","frame":0,"width":64,"height":64,"output":"{}"}}"#,
+        probe_p.to_string_lossy().replace('\\', "\\\\")
+    ));
+    extract_str(&probe_out, "renderer") == Some("gpu")
+}
+
+fn rgb_mae(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| (x as f64 - y as f64).abs())
+        .sum::<f64>()
+        / a.len() as f64
+}
+
+#[test]
+fn default_lights_false_suppresses_implicit_rig_and_matches_cpu_gpu() {
+    let tmp = TempDir::new("cine_default_lights");
+    let model = build_hero_scene(tmp.path());
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    let has_gpu = gpu_available(tmp.path(), &model_s);
+
+    let render_case = |name: &str, renderer: &str, extra: &str| -> Vec<u8> {
+        let out_p = tmp.path().join(format!("{name}_{renderer}.png"));
+        run_json(&format!(
+            r#"{{
+                "op":"shot",
+                "model":"{model_s}",
+                "renderer":"{renderer}",
+                "frame":0,
+                "width":160,
+                "height":112,
+                "background":[0,0,0],
+                "camera":{{"pos":[0.0,1.0,3.2],"target":[0.0,0.85,0.0],"fov_deg":45}},
+                {extra}
+                "output":"{}"
+            }}"#,
+            out_p.to_string_lossy().replace('\\', "\\\\")
+        ));
+        decode_png_rgb24(&out_p)
+    };
+
+    let renderers: &[&str] = if has_gpu { &["cpu", "gpu"] } else { &["cpu"] };
+    let mut point_lit_outputs: Vec<Vec<u8>> = Vec::new();
+
+    for &r in renderers {
+        let dark = render_case("dark", r, r#""default_lights":false,"#);
+        let max_px = dark.iter().copied().max().unwrap_or(0);
+        assert!(
+            max_px <= 1,
+            "{r}: default_lights:false without user lights must be pitch-black, max_pixel={max_px}"
+        );
+
+        let default_on = render_case("default_on", r, r#""default_lights":true,"#);
+        let mean_on = default_on.iter().map(|&v| v as f64).sum::<f64>() / default_on.len() as f64;
+        assert!(
+            mean_on > 15.0,
+            "{r}: default_lights:true expected clearly lit scene, mean_pixel={mean_on:.2}"
+        );
+
+        let point_only = render_case(
+            "point_only",
+            r,
+            r#""default_lights":false,"point_lights":[{"id":"torch","pos":[1.1,1.35,1.5],"color":[1.0,0.82,0.58],"intensity":3.8,"range":5.5}],"#,
+        );
+        let max_lit = point_only.iter().copied().max().unwrap_or(0);
+        let mean_lit = point_only.iter().map(|&v| v as f64).sum::<f64>() / point_only.len() as f64;
+        assert!(
+            max_lit > 80 && mean_lit > 3.0,
+            "{r}: user point_lights under default_lights:false should illuminate scene (max={max_lit}, mean={mean_lit:.2})"
+        );
+        point_lit_outputs.push(point_only);
+    }
+
+    if point_lit_outputs.len() == 2 {
+        let mae = rgb_mae(&point_lit_outputs[0], &point_lit_outputs[1]);
+        eprintln!("default_lights:false + point_light CPU vs GPU MAE: {mae:.2} / 255");
+        assert!(
+            mae < 8.0,
+            "default_lights:false + point_light CPU vs GPU parity diverged: MAE={mae:.2}"
+        );
+    }
+}
+
+#[test]
+fn actor_velocity_motion_blur_stationary_camera_and_cpu_gpu_parity() {
+    let tmp = TempDir::new("cine_actor_mb");
+    let model = build_hero_scene(tmp.path());
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    let has_gpu = gpu_available(tmp.path(), &model_s);
+
+    let render_seq = |name: &str, renderer: &str, lens: &str| -> PathBuf {
+        let out_dir = tmp.path().join(format!("{name}_{renderer}"));
+        run_json(&format!(
+            r#"{{
+                "op":"shot",
+                "model":"{model_s}",
+                "renderer":"{renderer}",
+                "format":"png_seq",
+                "fps":10,
+                "start_frame":0,
+                "end_frame":2,
+                "width":192,
+                "height":112,
+                "quality":"balanced",
+                "tonemap_mode":"hable",
+                "floor":false,
+                "background":[18,24,36],
+                "camera":{{"pos":[0.0,0.9,3.6],"target":[0.0,0.9,0.0],"fov_deg":46}},
+                "beats":[
+                    {{"t0":0.0,"t1":0.3,"clip":"@rest","from":[-1.2,0.0,0.0,0.0],"to":[1.2,0.0,0.0,0.0]}}
+                ],
+                "lens":{lens},
+                "output":"{}"
+            }}"#,
+            out_dir.to_string_lossy().replace('\\', "\\\\")
+        ));
+        out_dir
+    };
+
+    let cpu_no = render_seq("no_mb", "cpu", r#"{}"#);
+    let cpu_cam_only = render_seq(
+        "cam_only",
+        "cpu",
+        r#"{"motion_blur":{"shutter":1.5,"samples":16,"max_px":48}}"#,
+    );
+    let cpu_actor = render_seq(
+        "actor_vel",
+        "cpu",
+        r#"{"motion_blur":{"shutter":1.5,"samples":16,"max_px":48,"actor_velocity":true}}"#,
+    );
+
+    let f2_no = decode_png_rgb24(&cpu_no.join("rgb_0002.png"));
+    let f2_cam = decode_png_rgb24(&cpu_cam_only.join("rgb_0002.png"));
+    assert_eq!(
+        f2_cam, f2_no,
+        "camera-only motion_blur default (actor_scale=0) must leave stationary-camera frames unchanged"
+    );
+
+    // Frame 0 has no previous frame even with actor_velocity: true
+    assert_eq!(
+        decode_png_rgb24(&cpu_actor.join("rgb_0000.png")),
+        decode_png_rgb24(&cpu_no.join("rgb_0000.png")),
+        "frame 0 must not blur with actor_velocity:true"
+    );
+
+    let f2_actor_cpu = decode_png_rgb24(&cpu_actor.join("rgb_0002.png"));
+    let diff_cpu = rgb_mae(&f2_actor_cpu, &f2_no);
+    assert!(
+        diff_cpu > 1.0,
+        "CPU actor_velocity:true expected pronounced motion blur on fast-moving actor, MAE={diff_cpu:.3}"
+    );
+
+    // Single-frame render ("frame": 2) uses stationary-camera fallback and still blurs the moving actor
+    let single_p = tmp.path().join("single_f2_cpu.png");
+    run_json(&format!(
+        r#"{{
+            "op":"shot",
+            "model":"{model_s}",
+            "renderer":"cpu",
+            "fps":10,
+            "frame":2,
+            "width":192,
+            "height":112,
+            "quality":"balanced",
+            "tonemap_mode":"hable",
+            "floor":false,
+            "background":[18,24,36],
+            "camera":{{"pos":[0.0,0.9,3.6],"target":[0.0,0.9,0.0],"fov_deg":46}},
+            "beats":[
+                {{"t0":0.0,"t1":0.3,"clip":"@rest","from":[-1.2,0.0,0.0,0.0],"to":[1.2,0.0,0.0,0.0]}}
+            ],
+            "lens":{{"motion_blur":{{"shutter":1.5,"samples":16,"max_px":48,"actor_scale":1.0}}}},
+            "output":"{}"
+        }}"#,
+        single_p.to_string_lossy().replace('\\', "\\\\")
+    ));
+    assert_eq!(
+        decode_png_rgb24(&single_p),
+        f2_actor_cpu,
+        "single-frame actor motion blur must match sequence frame 2"
+    );
+
+    if has_gpu {
+        let gpu_no = render_seq("no_mb", "gpu", r#"{}"#);
+        let gpu_actor = render_seq(
+            "actor_vel",
+            "gpu",
+            r#"{"motion_blur":{"shutter":1.5,"samples":16,"max_px":48,"actor_velocity":true}}"#,
+        );
+        let f2_no_gpu = decode_png_rgb24(&gpu_no.join("rgb_0002.png"));
+        let f2_actor_gpu = decode_png_rgb24(&gpu_actor.join("rgb_0002.png"));
+        let diff_gpu = rgb_mae(&f2_actor_gpu, &f2_no_gpu);
+        assert!(
+            diff_gpu > 1.0,
+            "GPU actor_velocity:true expected pronounced motion blur on fast-moving actor, MAE={diff_gpu:.3}"
+        );
+        let parity_mae = rgb_mae(&f2_actor_cpu, &f2_actor_gpu);
+        eprintln!("actor_velocity motion_blur CPU vs GPU MAE (frame 2): {parity_mae:.2} / 255");
+        assert!(
+            parity_mae < 8.0,
+            "actor_velocity motion_blur CPU vs GPU parity diverged: MAE={parity_mae:.2}"
+        );
+    }
+}
+
+#[test]
+fn radial_blur_preserves_inner_radius_and_matches_cpu_gpu() {
+    let tmp = TempDir::new("cine_radial_blur");
+    let glb = tmp.path().join("radial_targets.glb");
+    let mut b = SceneGlbBuilder::new();
+    // High-contrast center target inside inner_radius = 0.15
+    b.add_box(
+        [0.0, 0.8, 0.0],
+        [0.20, 0.20, 0.20],
+        &PbrMat::new("center_box", [0.95, 0.90, 0.30], 0.05, 0.35),
+    );
+    // Outer targets well outside inner_radius = 0.15
+    for (i, pos) in [
+        [-1.15, 1.42, 0.0],
+        [1.15, 1.42, 0.0],
+        [-1.15, 0.18, 0.0],
+        [1.15, 0.18, 0.0],
+        [-1.45, 0.80, 0.0],
+        [1.45, 0.80, 0.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.add_box(
+            pos,
+            [0.36, 0.36, 0.36],
+            &PbrMat::new(&format!("outer_{i}"), [0.92, 0.35, 0.22], 0.08, 0.4),
+        );
+    }
+    fs::write(&glb, b.build()).unwrap();
+    let model_s = glb.to_string_lossy().replace('\\', "\\\\");
+    let has_gpu = gpu_available(tmp.path(), &model_s);
+
+    let (w, h) = (192usize, 128usize);
+    let render_rb = |name: &str, renderer: &str, lens: &str| -> Vec<u8> {
+        let out_p = tmp.path().join(format!("{name}_{renderer}.png"));
+        run_json(&format!(
+            r#"{{
+                "op":"shot",
+                "model":"{model_s}",
+                "renderer":"{renderer}",
+                "frame":0,
+                "width":{w},
+                "height":{h},
+                "quality":"balanced",
+                "tonemap_mode":"hable",
+                "floor":false,
+                "background":[12,16,26],
+                "camera":{{"pos":[0.0,0.8,3.4],"target":[0.0,0.8,0.0],"fov_deg":48}},
+                "lens":{lens},
+                "output":"{}"
+            }}"#,
+            out_p.to_string_lossy().replace('\\', "\\\\")
+        ));
+        decode_png_rgb24(&out_p)
+    };
+
+    let region_stats = |base: &[u8], blurred: &[u8]| -> (u8, f64) {
+        let aspect = w as f64 / h as f64;
+        let mut max_inner_diff = 0u8;
+        let mut outer_sum = 0.0f64;
+        let mut outer_cnt = 0usize;
+        for y in 0..h {
+            let v = (y as f64 + 0.5) / h as f64;
+            let dv = 0.5 - v;
+            for x in 0..w {
+                let u = (x as f64 + 0.5) / w as f64;
+                let du = (0.5 - u) * aspect;
+                let dist = (du * du + dv * dv).sqrt();
+                let idx = (y * w + x) * 3;
+                for c in 0..3 {
+                    let d = base[idx + c].abs_diff(blurred[idx + c]);
+                    if dist <= 0.145 {
+                        max_inner_diff = max_inner_diff.max(d);
+                    } else if dist >= 0.25 {
+                        outer_sum += d as f64;
+                        outer_cnt += 1;
+                    }
+                }
+            }
+        }
+        (max_inner_diff, outer_sum / outer_cnt.max(1) as f64)
+    };
+
+    let rb_json =
+        r#"{"radial_blur":{"strength":0.35,"center":[0.5,0.5],"inner_radius":0.15,"samples":16}}"#;
+    let cpu_base = render_rb("base", "cpu", r#"{}"#);
+    let cpu_rb = render_rb("rb", "cpu", rb_json);
+    let (cpu_inner_max, cpu_outer_mae) = region_stats(&cpu_base, &cpu_rb);
+    assert_eq!(
+        cpu_inner_max, 0,
+        "CPU pixels inside inner_radius must remain completely sharp"
+    );
+    assert!(
+        cpu_outer_mae > 1.0,
+        "CPU outer pixels expected radial blur streaking, outer_mae={cpu_outer_mae:.3}"
+    );
+
+    if has_gpu {
+        let gpu_base = render_rb("base", "gpu", r#"{}"#);
+        let gpu_rb = render_rb("rb", "gpu", rb_json);
+        let (gpu_inner_max, gpu_outer_mae) = region_stats(&gpu_base, &gpu_rb);
+        assert_eq!(
+            gpu_inner_max, 0,
+            "GPU pixels inside inner_radius must remain completely sharp"
+        );
+        assert!(
+            gpu_outer_mae > 1.0,
+            "GPU outer pixels expected radial blur streaking, outer_mae={gpu_outer_mae:.3}"
+        );
+        let parity_mae = rgb_mae(&cpu_rb, &gpu_rb);
+        eprintln!("radial_blur CPU vs GPU MAE: {parity_mae:.2} / 255");
+        assert!(
+            parity_mae < 6.0,
+            "radial_blur CPU vs GPU parity diverged: MAE={parity_mae:.2}"
+        );
+    }
+}

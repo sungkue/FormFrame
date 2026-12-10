@@ -205,6 +205,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             (c, "video"),
             (c, "audio"),
             (c, "model"),
+            (c, "events"),
             (&c["overlay"], "video"),
             (&c["overlay"], "cameras"),
         ] {
@@ -239,6 +240,30 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    if let J::Obj(ea) = &j["event_audio"] {
+        if let Some(ev) = ea.get("events")
+            && let Ok(p) = ev.s()
+        {
+            paths.push((format!("event_audio.events missing: {p}"), p.to_owned()));
+        }
+        let mut push_sound = |label: &str, val: &J| {
+            if let Ok(p) = val.s() {
+                paths.push((format!("event_audio {label} missing: {p}"), p.to_owned()));
+            } else if let Ok(p) = val["audio"].s() {
+                paths.push((format!("event_audio {label} missing: {p}"), p.to_owned()));
+            }
+        };
+        if let Some(J::Obj(sounds)) = ea.get("sounds") {
+            for (k, val) in sounds {
+                push_sound(k, val);
+            }
+        }
+        for (k, val) in ea {
+            if !matches!(k.as_str(), "events" | "only_kind" | "sounds") {
+                push_sound(k, val);
             }
         }
     }

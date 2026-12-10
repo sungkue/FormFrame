@@ -25,9 +25,13 @@ pub fn apply_look_preset(j: &J) -> R<Cow<'_, J>> {
     } else {
         &["defaults"]
     };
+    let suppress_default_lights = out["default_lights"] == J::Bool(false);
     for group in groups {
         if let J::Obj(fields) = &preset[*group] {
             for (k, v) in fields {
+                if suppress_default_lights && k == "light_keys" {
+                    continue;
+                }
                 if out[k.as_str()] == J::Null {
                     out[k.as_str()] = v.clone();
                 }
@@ -82,6 +86,18 @@ mod tests {
 
         let bad = parse(br#"{"op":"shot","look_preset":"nonexistent"}"#).unwrap();
         assert!(apply_look_preset(&bad).is_err());
+
+        let dark = parse(br#"{"op":"shot","look_preset":"night_interior","default_lights":false}"#)
+            .unwrap();
+        let exp_dark = apply_look_preset(&dark).unwrap();
+        assert_eq!(exp_dark["light_keys"], J::Null);
+
+        let dark_keyed = parse(
+            br#"{"op":"shot","look_preset":"night_interior","default_lights":false,"light_keys":[{"frame":0,"key_intensity":2.0}]}"#,
+        )
+        .unwrap();
+        let exp_dark_keyed = apply_look_preset(&dark_keyed).unwrap();
+        assert_eq!(exp_dark_keyed["light_keys"].items().unwrap().len(), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::{
-    Frame, Geometry, Movie, Scene, View, build_gpu_shot_setup, camera, draw, frame_probe,
-    is_camera_cut,
+    Frame, Geometry, Movie, Scene, View, build_gpu_shot_setup, camera, compute_actor_motion_spans,
+    draw, frame_probe, is_camera_cut,
     output_plan::{Frames, OutputPlan},
     prepare_gpu_frame,
     renderer::Renderer,
@@ -409,8 +409,19 @@ fn render_gpu(
             let f = start + i;
             let view = views[i];
             let local = lighting.local_at(scene, world, f)?;
-            let prev_view =
-                (i > 0 && !is_camera_cut(&views[i - 1], &views[i], radius)).then(|| views[i - 1]);
+            let is_cut = i > 0 && is_camera_cut(&views[i - 1], &views[i], radius);
+            let prev_view = if i > 0 {
+                (!is_cut).then(|| views[i - 1])
+            } else if film.has_actor_motion_blur() && f > 0 {
+                Some(view)
+            } else {
+                None
+            };
+            let actor_motions = if film.has_actor_motion_blur() {
+                compute_actor_motion_spans(&actors, f, start, fps, &clock, is_cut)
+            } else {
+                Vec::new()
+            };
             prepare_gpu_frame(
                 f,
                 i,
@@ -422,6 +433,7 @@ fn render_gpu(
                 style,
                 view,
                 prev_view,
+                actor_motions,
                 local,
                 &actors,
                 &effects,
@@ -951,8 +963,17 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         |pt| view.px_world(pt),
         |quad, sprite| frame.effect_quad(quad, sprite, view),
     );
-    let prev_view =
-        (i > 0 && !is_camera_cut(&views[i - 1], &views[i], radius)).then(|| views[i - 1]);
+    let is_cut = i > 0 && is_camera_cut(&views[i - 1], &views[i], radius);
+    let prev_view = if i > 0 {
+        (!is_cut).then(|| views[i - 1])
+    } else if film.has_actor_motion_blur() && f > 0 {
+        Some(view)
+    } else {
+        None
+    };
+    if film.has_actor_motion_blur() {
+        frame.actor_motions = compute_actor_motion_spans(&actors, f, start, fps, &clock, is_cut);
+    }
     run_cpu_ext(crate::ext::RenderStage::PostVfx, &mut frame)?;
     frame.resolve(
         &film,

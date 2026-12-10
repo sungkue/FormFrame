@@ -964,3 +964,211 @@ fn sample_fps_quantizes_actor_pose() {
     assert!((actor(&s5, "g").get("clip_time_s").as_f64() - 1. / 6.).abs() < 1e-9);
     assert!(dist(bone(&s5, "g", "hips"), [0., 1., 1. / 6.]) < 1e-9);
 }
+
+#[test]
+fn beats_clip_t0_and_actors_bounds_clamp() {
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_temporal_continuity")
+            .join("clip_t0_bounds_clamp"),
+    );
+    build_assets(&dir);
+
+    // (a) beats[].clip_t0 / clip_t1: non-loop, loop: true, and chain_root + inertialize.
+    let ref_body = r#""actors":[{"model":"hero.gltf","label":"hero","beats":[{"t0":0,"t1":1,"clip":"Walk"}]}]"#;
+    let s_ref_15 = state_shot(&dir, "ref_15", 15, ref_body);
+    let ref_root_15 = actor(&s_ref_15, "hero").get("root").get("pos").v3();
+    assert!(dist(ref_root_15, [0., 1., 0.5]) < 1e-5, "{ref_root_15:?}");
+
+    let off_body = r#""actors":[{"model":"hero.gltf","label":"hero","beats":[{"t0":0,"t1":1,"clip":"Walk","clip_t0":0.5}]}]"#;
+    let s_off_0 = state_shot(&dir, "off_0", 0, off_body);
+    assert!(
+        dist(
+            actor(&s_off_0, "hero").get("root").get("pos").v3(),
+            ref_root_15
+        ) < 1e-6
+    );
+    assert!((actor(&s_off_0, "hero").get("clip_time_s").as_f64() - 0.5).abs() < 1e-9);
+    let s_off_9 = state_shot(&dir, "off_9", 9, off_body);
+    assert!(
+        dist(
+            actor(&s_off_9, "hero").get("root").get("pos").v3(),
+            [0., 1., 0.8]
+        ) < 1e-5
+    );
+    let s_off_24 = state_shot(&dir, "off_24", 24, off_body);
+    assert!(
+        dist(
+            actor(&s_off_24, "hero").get("root").get("pos").v3(),
+            [0., 1., 1.0]
+        ) < 1e-5
+    );
+    assert!((actor(&s_off_24, "hero").get("clip_time_s").as_f64() - 1.0).abs() < 1e-9);
+
+    // Optional clip_t1 clamps non-loop playback and defines loop sub-windows.
+    let sub_body = r#""actors":[{"model":"hero.gltf","label":"hero","beats":[{"t0":0,"t1":1,"clip":"Walk","clip_t0":0.2,"clip_t1":0.7}]}]"#;
+    let s_sub_24 = state_shot(&dir, "sub_24", 24, sub_body);
+    assert!((actor(&s_sub_24, "hero").get("clip_time_s").as_f64() - 0.7).abs() < 1e-9);
+    assert!(
+        dist(
+            actor(&s_sub_24, "hero").get("root").get("pos").v3(),
+            [0., 1., 0.7]
+        ) < 1e-5
+    );
+
+    let loop_body = r#""actors":[{"model":"hero.gltf","label":"hero","beats":[{"t0":0,"t1":1,"clip":"Walk","clip_t0":0.5,"loop":true}]}]"#;
+    let s_loop_0 = state_shot(&dir, "loop_0", 0, loop_body);
+    assert!(
+        dist(
+            actor(&s_loop_0, "hero").get("root").get("pos").v3(),
+            [0., 1., 0.5]
+        ) < 1e-5
+    );
+    let s_loop_18 = state_shot(&dir, "loop_18", 18, loop_body);
+    assert!((actor(&s_loop_18, "hero").get("clip_time_s").as_f64() - 0.1).abs() < 1e-9);
+    assert!(
+        dist(
+            actor(&s_loop_18, "hero").get("root").get("pos").v3(),
+            [0., 1., 0.1]
+        ) < 1e-5
+    );
+
+    let subloop_body = r#""actors":[{"model":"hero.gltf","label":"hero","beats":[{"t0":0,"t1":1,"clip":"Walk","clip_t0":0.2,"clip_t1":0.7,"loop":true}]}]"#;
+    let s_subloop_18 = state_shot(&dir, "subloop_18", 18, subloop_body);
+    assert!((actor(&s_subloop_18, "hero").get("clip_time_s").as_f64() - 0.3).abs() < 1e-9);
+    assert!(
+        dist(
+            actor(&s_subloop_18, "hero").get("root").get("pos").v3(),
+            [0., 1., 0.3]
+        ) < 1e-5
+    );
+
+    // chain_root + inertialize into a clip_t0 beat: zero root pop and smooth upper-body transition.
+    let inert_body = r#""actors":[{"model":"hero.gltf","label":"hero","beats":[
+        {"t0":0,"t1":1,"clip":"Walk"},
+        {"t0":1,"t1":2,"clip":"Strafe","model":"pack.gltf","clip_t0":0.5,"chain_root":true,"transition_mode":"inertialize","transition_frames":6}
+    ]}]"#;
+    let s_i29 = state_shot(&dir, "inert_29", 29, inert_body);
+    let s_i30 = state_shot(&dir, "inert_30", 30, inert_body);
+    let s_i33 = state_shot(&dir, "inert_33", 33, inert_body);
+    let s_i45 = state_shot(&dir, "inert_45", 45, inert_body);
+    let p29 = actor(&s_i29, "hero").get("root").get("pos").v3();
+    let p30 = actor(&s_i30, "hero").get("root").get("pos").v3();
+    let p45 = actor(&s_i45, "hero").get("root").get("pos").v3();
+    assert!(dist(p29, [0., 1., 29. / 30.]) < 1e-4, "p29={p29:?}");
+    assert!(dist(p30, [0., 1., 1.0]) < 1e-4, "p30={p30:?}");
+    assert!((actor(&s_i30, "hero").get("clip_time_s").as_f64() - 0.5).abs() < 1e-9);
+    assert!(dist(p45, [0.25, 1., 1.0]) < 1e-4, "p45={p45:?}");
+    let hy30 = bone(&s_i30, "hero", "hand.R")[1];
+    let hy33 = bone(&s_i33, "hero", "hand.R")[1];
+    let hy45 = bone(&s_i45, "hero", "hand.R")[1];
+    let raised = 1.45 + 0.55 * 60f64.to_radians().sin();
+    assert!((hy30 - 1.45).abs() < 1e-3, "hy30={hy30}");
+    assert!(
+        hy30 < hy33 && hy33 < hy45,
+        "inertial rise: {hy30} -> {hy33} -> {hy45}"
+    );
+    assert!((hy45 - raised).abs() < 1e-3, "hy45={hy45} vs {raised}");
+
+    let (code_t1, err_t1) = run_raw(
+        &dir,
+        r#"{"op":"shot","passes":[],"camera_out":"bad_t1_cam.json","actors":[{"model":"hero.gltf","beats":[{"t0":0,"t1":1,"clip":"Walk","clip_t0":0.6,"clip_t1":0.4}]}]}"#,
+    );
+    assert_eq!(code_t1, 1);
+    assert!(
+        err_t1.get("error").as_str().contains("clip_t1"),
+        "{err_t1:?}"
+    );
+
+    // (b) actors[].bounds_clamp (max_x + margin + soft_zone + oblique wall) applied BEFORE ik_targets & look_at.
+    let bc_body = r#""actors":[{"model":"hero.gltf","label":"hero",
+        "beats":[{"t0":0,"t1":1,"clip":"@rest","from":[0,0,0,0],"to":[1.8,0,1.2,0]}],
+        "bounds_clamp":{
+            "max_x":1.2,"margin":0.2,"soft_zone":0.3,
+            "walls":[{"point":[0.9,0,0.9],"normal":[-1,0,-1],"margin":0.25,"soft_zone":0.35}]
+        },
+        "ik_targets":[{"bones":["upper_arm.R","forearm.R","hand.R"],"target_pos":[0.65,1.25,0.70],"from_frame":28,"to_frame":30}],
+        "look_at":{"target":[1.10,1.67,1.20],"duration_s":0.0}
+    }]"#;
+    let wall_dist = |p: [f64; 3]| ((0.9 - p[0]) + (0.9 - p[2])) / 2.0_f64.sqrt();
+    let mut bc_roots = Vec::new();
+    let mut s_bc_30 = Val::Null;
+    for f in [0usize, 14, 20, 25, 30] {
+        let s = state_shot(&dir, &format!("bc_f{f}"), f, bc_body);
+        let r = actor(&s, "hero").get("root").get("pos").v3();
+        assert!(
+            r[0] <= 1.2 - 0.2 + 1e-9,
+            "frame {f} crossed max_x - margin: {r:?}"
+        );
+        assert!(
+            wall_dist(r) >= 0.25 - 1e-9,
+            "frame {f} crossed wall.margin: {r:?}, d={}",
+            wall_dist(r)
+        );
+        assert!((r[1] - 1.0).abs() < 1e-6, "frame {f} altered Y: {r:?}");
+        bc_roots.push(r);
+        if f == 30 {
+            s_bc_30 = s;
+        }
+    }
+    assert!(
+        dist(bc_roots[0], [0., 1., 0.]) < 1e-6,
+        "frame 0 untouched: {:?}",
+        bc_roots[0]
+    );
+    // At frame 14, raw root [0.84, 1.0, 0.56] is inside soft_zone and already smoothly pushed back.
+    assert!(
+        bc_roots[1][0] < 0.84 - 1e-3 && bc_roots[1][2] < 0.56 - 1e-3,
+        "expected soft_zone pushback at frame 14: {:?}",
+        bc_roots[1]
+    );
+    // IK and look_at solve in the clamped world space (target [0.65,1.25,0.70] is only reachable from clamped root).
+    let hand_30 = bone(&s_bc_30, "hero", "hand.R");
+    assert!(
+        dist(hand_30, [0.65, 1.25, 0.70]) < 0.03,
+        "clamped IK miss: {hand_30:?}"
+    );
+    let head_30 = bone(&s_bc_30, "hero", "head");
+    let neck_30 = bone(&s_bc_30, "hero", "neck");
+    assert!(
+        head_30[0] - neck_30[0] >= -1e-9,
+        "head pivot must stay aligned above neck while rotating toward +X: head={head_30:?}, neck={neck_30:?}"
+    );
+    let rep = run(
+        &dir,
+        &format!(
+            r#"{{"op":"shot","passes":[],"camera_out":"bc_report_cam.json","fps":30,"start_frame":28,"end_frame":30,{bc_body}}}"#
+        ),
+    );
+    assert!(
+        rep.get("ik_report").as_arr()[0].get("max_error_m").as_f64() < 0.03,
+        "{rep:?}"
+    );
+    assert!(
+        rep.get("look_at_report").as_arr()[0]
+            .get("end_turn_deg")
+            .as_f64()
+            > 10.0,
+        "{rep:?}"
+    );
+
+    // Top-level shot.bounds_clamp hard clamp (soft_zone == 0) clamps strictly to max_x - margin.
+    let top_body = r#""model":"hero.gltf","beats":[{"t0":0,"t1":1,"clip":"@rest","from":[0,0,0,0],"to":[2.5,0,0,0]}],"bounds_clamp":{"max_x":1.5,"margin":0.25,"soft_zone":0.0}"#;
+    let s_top = state_shot(&dir, "bc_top_30", 30, top_body);
+    let r_top = actor(&s_top, "0").get("root").get("pos").v3();
+    assert!(
+        (r_top[0] - 1.25).abs() < 1e-6,
+        "top-level hard clamp: {r_top:?}"
+    );
+
+    let (code_bc, err_bc) = run_raw(
+        &dir,
+        r#"{"op":"shot","passes":[],"camera_out":"bad_bc_cam.json","actors":[{"model":"hero.gltf","bounds_clamp":{"min_x":0.0,"max_x":0.3,"margin":0.2}}]}"#,
+    );
+    assert_eq!(code_bc, 1);
+    assert!(
+        err_bc.get("error").as_str().contains("bounds_clamp"),
+        "{err_bc:?}"
+    );
+}

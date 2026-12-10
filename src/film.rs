@@ -56,6 +56,22 @@ pub struct MotionBlurConfig {
     pub shutter: f32,
     pub samples: usize,
     pub max_px: f32,
+    pub actor_scale: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActorMotionSpan {
+    pub id_lo: u16,
+    pub id_hi: u16,
+    pub world_delta: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadialBlurConfig {
+    pub strength: f32,
+    pub center: [f32; 2],
+    pub inner_radius: f32,
+    pub samples: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +88,7 @@ pub struct CineGradeConfig {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LensConfig {
     pub motion_blur: Option<MotionBlurConfig>,
+    pub radial_blur: Option<RadialBlurConfig>,
     pub halation: f32,
     pub distortion: f32,
     pub anamorphic_streaks: f32,
@@ -169,6 +186,7 @@ pub fn hdr_options(j: &J) -> bool {
         || !matches!(j["ink_wash"], J::Null | J::Bool(false))
         || !matches!(j["rim_light"], J::Null | J::Bool(false))
         || !matches!(j["sss_wrap"], J::Null | J::Bool(false))
+        || j["default_lights"] == J::Bool(false)
         || j["light_keys"].list().is_ok_and(|keys| {
             keys.iter()
                 .any(|k| k["point_lights"] != J::Null || k["spot_lights"] != J::Null)
@@ -178,6 +196,7 @@ impl Film {
     pub fn new(j: &J, w: usize, h: usize) -> R<Self> {
         let j = apply_look_preset(j)?;
         let j = j.as_ref();
+        let _ = flag(&j["default_lights"], true)?;
         let quality = j["quality"].s().unwrap_or("fast");
         let enhanced = matches!(quality, "balanced" | "high");
         if !matches!(quality, "fast" | "high" | "balanced") {
@@ -586,17 +605,32 @@ impl Film {
                         shutter: *v as f32,
                         samples: 16,
                         max_px: 56.0,
+                        actor_scale: 0.0,
                     })
                 }
                 mb @ J::Obj(_) => {
                     let shutter = mb["shutter"].opt_f(1.0)?;
                     let samples = mb["samples"].opt_u(16)?;
                     let max_px = mb["max_px"].opt_f(56.0)?;
+                    let actor_vel_flag = if mb["actor_velocity"] == J::Null {
+                        false
+                    } else {
+                        mb["actor_velocity"].flag()?
+                    };
+                    let actor_scale = if mb["actor_scale"] != J::Null {
+                        mb["actor_scale"].f()?
+                    } else if actor_vel_flag {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     if !shutter.is_finite()
                         || !(0.0..=8.0).contains(&shutter)
                         || !(4..=32).contains(&samples)
                         || !max_px.is_finite()
                         || !(1.0..=128.0).contains(&max_px)
+                        || !actor_scale.is_finite()
+                        || !(0.0..=4.0).contains(&actor_scale)
                     {
                         return fail("invalid lens.motion_blur parameters");
                     }
@@ -604,9 +638,58 @@ impl Film {
                         shutter: shutter as f32,
                         samples,
                         max_px: max_px as f32,
+                        actor_scale: actor_scale as f32,
                     })
                 }
                 _ => return fail("invalid lens.motion_blur value"),
+            };
+            let radial_blur = match &l["radial_blur"] {
+                J::Null | J::Bool(false) => None,
+                J::Bool(true) => Some(RadialBlurConfig {
+                    strength: 0.15,
+                    center: [0.5, 0.5],
+                    inner_radius: 0.0,
+                    samples: 16,
+                }),
+                J::Num(v) => {
+                    if !v.is_finite() || !(0.0..=1.0).contains(v) {
+                        return fail("lens.radial_blur must be 0..=1");
+                    }
+                    (*v > 0.0).then_some(RadialBlurConfig {
+                        strength: *v as f32,
+                        center: [0.5, 0.5],
+                        inner_radius: 0.0,
+                        samples: 16,
+                    })
+                }
+                rb @ J::Obj(_) => {
+                    let strength = rb["strength"].opt_f(0.15)?;
+                    let center = if rb["center"] != J::Null {
+                        rb["center"].numbers::<2>()?
+                    } else {
+                        [0.5, 0.5]
+                    };
+                    let inner_radius = rb["inner_radius"].opt_f(0.0)?;
+                    let samples = rb["samples"].opt_u(16)?;
+                    if !strength.is_finite()
+                        || !(0.0..=1.0).contains(&strength)
+                        || center
+                            .iter()
+                            .any(|c| !c.is_finite() || !(-1.0..=2.0).contains(c))
+                        || !inner_radius.is_finite()
+                        || !(0.0..=1.5).contains(&inner_radius)
+                        || !(4..=32).contains(&samples)
+                    {
+                        return fail("invalid lens.radial_blur parameters");
+                    }
+                    (strength > 0.0).then_some(RadialBlurConfig {
+                        strength: strength as f32,
+                        center: [center[0] as f32, center[1] as f32],
+                        inner_radius: inner_radius as f32,
+                        samples,
+                    })
+                }
+                _ => return fail("invalid lens.radial_blur value"),
             };
             let halation = l["halation"].opt_f(0.0)?;
             let distortion = l["distortion"].opt_f(0.0)?;
@@ -674,6 +757,7 @@ impl Film {
                 None
             };
             let active = motion_blur.is_some()
+                || radial_blur.is_some()
                 || halation > 0.0
                 || distortion.abs() > 1e-6
                 || anamorphic_streaks > 0.0
@@ -683,6 +767,7 @@ impl Film {
                 || grade.is_some();
             active.then_some(LensConfig {
                 motion_blur,
+                radial_blur,
                 halation: halation as f32,
                 distortion: distortion as f32,
                 anamorphic_streaks: anamorphic_streaks as f32,
@@ -740,6 +825,11 @@ impl Film {
             atmosphere,
         })
     }
+    pub fn has_actor_motion_blur(&self) -> bool {
+        self.lens
+            .and_then(|l| l.motion_blur)
+            .is_some_and(|mb| mb.actor_scale > 0.0)
+    }
     pub fn working_bytes(&self, w: usize, h: usize, passes: &[String]) -> usize {
         let has_rgb = passes.iter().any(|p| p == "rgb");
         let has_n = self.ao || self.ssr.is_some() || self.ssgi.is_some() || self.outline.is_some();
@@ -747,7 +837,7 @@ impl Film {
             + 3 * usize::from(has_n)
             + 2 * usize::from(self.ssr.is_some())
             + 3 * usize::from(self.ssgi.is_some())
-            + 2 * usize::from(self.outline.is_some());
+            + 2 * usize::from(self.outline.is_some() || self.has_actor_motion_blur());
         for p in passes {
             channels += match p.as_str() {
                 "rgb" if self.pbr => 12,
@@ -1204,10 +1294,22 @@ impl Film {
             }
             if let Some(mb) = self.lens.and_then(|l| l.motion_blur)
                 && let (Some(cur_cam), Some(prev_cam)) = (view.cur_cam, view.prev_cam)
-                && !cur_cam.ortho
-                && !prev_cam.ortho
+                && ((!cur_cam.ortho && !prev_cam.ortho) || mb.actor_scale > 0.0)
             {
-                apply_motion_blur(hdr, z, w, h, cur_cam, prev_cam, mb);
+                apply_motion_blur(
+                    hdr,
+                    z,
+                    mask_id,
+                    w,
+                    h,
+                    cur_cam,
+                    prev_cam,
+                    mb,
+                    &view.actor_motions,
+                );
+            }
+            if let Some(rb) = self.lens.and_then(|l| l.radial_blur) {
+                apply_radial_blur(hdr, w, h, rb);
             }
             if self.pbr && (view.exposure - 1.0).abs() > 1e-9 {
                 let exp = view.exposure as f32;
@@ -1394,6 +1496,7 @@ pub struct FilmView {
     pub time: f32,
     pub cur_cam: Option<CameraBasis>,
     pub prev_cam: Option<CameraBasis>,
+    pub actor_motions: Vec<ActorMotionSpan>,
 }
 
 fn srgb_table() -> &'static [f32; 256] {
@@ -1567,14 +1670,17 @@ fn apply_anamorphic_dof(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_motion_blur(
     hdr: &mut [[f32; 3]],
     z: &[f32],
+    mask_id: &[u16],
     w: usize,
     h: usize,
     cur: CameraBasis,
     prev: CameraBasis,
     mb: MotionBlurConfig,
+    actor_motions: &[ActorMotionSpan],
 ) {
     if w == 0 || h == 0 {
         return;
@@ -1584,13 +1690,17 @@ fn apply_motion_blur(
     let cy = h as f64 * 0.5;
     let max_px = mb.max_px as f64;
     let samples = mb.samples.max(4);
+    let actor_active = mb.actor_scale > 0.0;
     crate::parallel::rows(hdr, w, |y, row| {
         let sy = cy - (y as f64 + 0.5);
         for (x, pixel) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let sx = x as f64 + 0.5 - cx;
-            let d0 = if z[i] > 0.0 { 1.0 / z[i] as f64 } else { 1e4 };
-            let wp = if z[i] > 0.0 {
+            let iz = if actor_active { z[i].abs() } else { z[i] };
+            let d0 = if iz > 0.0 { 1.0 / iz as f64 } else { 1e4 };
+            let wp = if actor_active && cur.ortho {
+                cur.eye + cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back * d0
+            } else if iz > 0.0 {
                 let pc_x = sx * d0 / cur.focal;
                 let pc_y = sy * d0 / cur.focal;
                 cur.eye + cur.right * pc_x + cur.up * pc_y - cur.back * d0
@@ -1599,15 +1709,36 @@ fn apply_motion_blur(
                     (cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back).unit();
                 cur.eye + dir * 1e4
             };
-            let dp = wp - prev.eye;
+            let mut wp_prev = wp;
+            if actor_active && iz > 0.0 && i < mask_id.len() {
+                let mid = mask_id[i];
+                if mid > 0 {
+                    for span in actor_motions {
+                        if mid >= span.id_lo && mid <= span.id_hi {
+                            let s = mb.actor_scale as f64;
+                            wp_prev = wp
+                                - V(
+                                    span.world_delta[0] as f64 * s,
+                                    span.world_delta[1] as f64 * s,
+                                    span.world_delta[2] as f64 * s,
+                                );
+                            break;
+                        }
+                    }
+                }
+            }
+            let dp = wp_prev - prev.eye;
             let px = dp.dot(prev.right);
             let py = dp.dot(prev.up);
             let pz = -dp.dot(prev.back);
-            if pz <= 0.01 {
-                continue;
-            }
-            let prev_sx = cx + px * prev.focal / pz;
-            let prev_sy = cy - py * prev.focal / pz;
+            let (prev_sx, prev_sy) = if actor_active && prev.ortho {
+                (cx + px * prev.focal, cy - py * prev.focal)
+            } else {
+                if pz <= 0.01 {
+                    continue;
+                }
+                (cx + px * prev.focal / pz, cy - py * prev.focal / pz)
+            };
             let mut vx = ((x as f64 + 0.5) - prev_sx) * mb.shutter as f64;
             let mut vy = ((y as f64 + 0.5) - prev_sy) * mb.shutter as f64;
             let vlen = (vx * vx + vy * vy).sqrt();
@@ -1621,7 +1752,7 @@ fn apply_motion_blur(
             }
             let ign =
                 (52.9829189_f64 * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract()).fract();
-            let zc = if z[i] > 0.0 { d0 } else { 1e6 };
+            let zc = if iz > 0.0 { d0 } else { 1e6 };
             let mut acc = [0.0f32; 3];
             let mut ws = 0.0f32;
             for s in 0..samples {
@@ -1632,7 +1763,8 @@ fn apply_motion_blur(
                     continue;
                 }
                 let j = sy2 as usize * w + sx2 as usize;
-                let zs = if z[j] > 0.0 { 1.0 / z[j] as f64 } else { 1e6 };
+                let sz = if actor_active { z[j].abs() } else { z[j] };
+                let zs = if sz > 0.0 { 1.0 / sz as f64 } else { 1e6 };
                 if zs < zc * 0.93 {
                     continue;
                 }
@@ -1644,6 +1776,56 @@ fn apply_motion_blur(
             if ws > 0.5 {
                 *pixel = acc.map(|v| v / ws);
             }
+        }
+    });
+}
+
+fn apply_radial_blur(hdr: &mut [[f32; 3]], w: usize, h: usize, rb: RadialBlurConfig) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let src = hdr.to_vec();
+    let wf = w as f32;
+    let hf = h as f32;
+    let aspect = wf / h.max(1) as f32;
+    let max_dim = w.max(h) as f32;
+    let samples = rb.samples.clamp(4, 32);
+    let inv_samples = 1.0 / samples as f32;
+    let denom = (1.0 - rb.inner_radius.min(0.95)).max(0.05);
+    crate::parallel::rows(hdr, w, |y, row| {
+        let y_top_f = y as f32;
+        let v = (y_top_f + 0.5) / hf;
+        let dv = rb.center[1] - v;
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let x_f = x as f32;
+            let u = (x_f + 0.5) / wf;
+            let du = rb.center[0] - u;
+            let dua = du * aspect;
+            let dist = (dua * dua + dv * dv).sqrt();
+            let eff = if dist <= rb.inner_radius {
+                0.0
+            } else {
+                ((dist - rb.inner_radius) / denom).min(1.5)
+            };
+            let span = rb.strength * eff;
+            if span * max_dim < 0.35 {
+                continue;
+            }
+            let ign = (52.982_918_f32 * (0.06711056_f32 * x_f + 0.00583715_f32 * y_top_f).fract())
+                .fract();
+            let mut acc = [0.0f32; 3];
+            for s in 0..samples {
+                let t = (s as f32 + ign) * inv_samples;
+                let su = (u + du * span * t).clamp(0.0, 1.0 - 1e-6);
+                let sv = (v + dv * span * t).clamp(0.0, 1.0 - 1e-6);
+                let sx = ((su * wf).floor() as isize).clamp(0, w as isize - 1) as usize;
+                let sy = ((sv * hf).floor() as isize).clamp(0, h as isize - 1) as usize;
+                let c = src[sy * w + sx];
+                acc[0] += c[0];
+                acc[1] += c[1];
+                acc[2] += c[2];
+            }
+            *pixel = acc.map(|c| c * inv_samples);
         }
     });
 }
@@ -2127,6 +2309,7 @@ mod tests {
             time: 0.0,
             cur_cam: None,
             prev_cam: None,
+            actor_motions: Vec::new(),
         }
     }
     fn process(options: &str, rgb: Vec<[f32; 3]>, w: usize, z: &[f32], frame: usize) -> Vec<u8> {

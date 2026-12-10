@@ -254,6 +254,7 @@ impl Subject {
 
 pub(super) struct Lighting<'j> {
     pub(super) style: Style<'j>,
+    pub(super) default_lights: bool,
     local: LocalLights,
 }
 
@@ -261,6 +262,11 @@ impl<'j> Lighting<'j> {
     pub(super) fn parse(j: &'j J) -> R<Self> {
         Ok(Self {
             style: Style::from(j, true),
+            default_lights: if j["default_lights"] == J::Null {
+                true
+            } else {
+                j["default_lights"].flag()?
+            },
             local: LocalLights::parse(j)?,
         })
     }
@@ -565,27 +571,50 @@ impl Views {
                     .max(NEAR);
             }
             let light_f = if has_ramp { eval_f.round() as usize } else { f };
-            let mut rig = Lights::preset(style, film.exposure, view.basis(), film.pbr)
-                .evaluate(keys, light_f)?;
-            if keys.is_empty()
-                && let Some(atmo) = film.atmosphere
-            {
-                rig.dir[0] = V(
-                    f64::from(atmo.sun_dir[0]),
-                    f64::from(atmo.sun_dir[1]),
-                    f64::from(atmo.sun_dir[2]),
-                )
-                .unit();
-                rig.color[0] = V(
-                    f64::from(atmo.sun_color[0]),
-                    f64::from(atmo.sun_color[1]),
-                    f64::from(atmo.sun_color[2]),
-                );
-                rig.intensity[0] = 2.4;
+            let rig = if lighting.default_lights {
+                let mut rig = Lights::preset(style, film.exposure, view.basis(), film.pbr)
+                    .evaluate(keys, light_f)?;
+                if keys.is_empty()
+                    && let Some(atmo) = film.atmosphere
+                {
+                    rig.dir[0] = V(
+                        f64::from(atmo.sun_dir[0]),
+                        f64::from(atmo.sun_dir[1]),
+                        f64::from(atmo.sun_dir[2]),
+                    )
+                    .unit();
+                    rig.color[0] = V(
+                        f64::from(atmo.sun_color[0]),
+                        f64::from(atmo.sun_color[1]),
+                        f64::from(atmo.sun_color[2]),
+                    );
+                    rig.intensity[0] = 2.4;
+                    view.lights = Some(rig);
+                } else if !keys.is_empty() {
+                    view.lights = Some(rig);
+                }
+                rig
+            } else {
+                let mut rig = Lights::zero(film.exposure, view.basis()).evaluate(keys, light_f)?;
+                if keys.is_empty()
+                    && let Some(atmo) = film.atmosphere
+                {
+                    rig.dir[0] = V(
+                        f64::from(atmo.sun_dir[0]),
+                        f64::from(atmo.sun_dir[1]),
+                        f64::from(atmo.sun_dir[2]),
+                    )
+                    .unit();
+                    rig.color[0] = V(
+                        f64::from(atmo.sun_color[0]),
+                        f64::from(atmo.sun_color[1]),
+                        f64::from(atmo.sun_color[2]),
+                    );
+                    rig.intensity[0] = 2.4;
+                }
                 view.lights = Some(rig);
-            } else if !keys.is_empty() {
-                view.lights = Some(rig);
-            }
+                rig
+            };
             for (name, file) in &mut tracks.files {
                 let time = f as f64 / fps;
                 let row = if *name == "camera_track" {

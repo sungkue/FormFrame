@@ -94,6 +94,8 @@ struct Beat {
     end: f64,
     src: usize,
     speed: f64,
+    clip_t0: f64,
+    clip_t1: Option<f64>,
     repeat: bool,
     from: [f64; 4],
     to: [f64; 4],
@@ -102,6 +104,151 @@ struct Beat {
     chain: bool,
     origin: Tr,
     transition: Transition,
+}
+
+struct WallPlane {
+    point: V,
+    normal: V,
+    margin: f64,
+    soft_zone: f64,
+}
+
+struct BoundsClamp {
+    min_x: Option<f64>,
+    max_x: Option<f64>,
+    min_z: Option<f64>,
+    max_z: Option<f64>,
+    margin: f64,
+    soft_zone: f64,
+    walls: Vec<WallPlane>,
+}
+
+fn c1_halfspace_clamp(d: f64, margin: f64, soft_zone: f64) -> f64 {
+    if soft_zone <= 1e-9 {
+        return d.max(margin);
+    }
+    let h = soft_zone;
+    if d >= margin + h {
+        d
+    } else if d <= margin - h {
+        margin
+    } else {
+        margin + (d - (margin - h)).powi(2) / (4.0 * h)
+    }
+}
+
+impl BoundsClamp {
+    fn parse(bc: &J) -> R<Option<Self>> {
+        if *bc == J::Null {
+            return Ok(None);
+        }
+        bc.obj()?;
+        let margin = bc["margin"].opt_f(0.0)?;
+        if !margin.is_finite() || margin < 0.0 {
+            return fail("bounds_clamp margin must be >= 0");
+        }
+        let soft_zone = bc["soft_zone"].opt_f(0.0)?;
+        if !soft_zone.is_finite() || soft_zone < 0.0 {
+            return fail("bounds_clamp soft_zone must be >= 0");
+        }
+        let opt_bound = |key: &str| -> R<Option<f64>> {
+            if bc[key] == J::Null {
+                Ok(None)
+            } else {
+                let v = bc[key].f()?;
+                if !v.is_finite() {
+                    return fail("bounds_clamp bound must be finite");
+                }
+                Ok(Some(v))
+            }
+        };
+        let min_x = opt_bound("min_x")?;
+        let max_x = opt_bound("max_x")?;
+        let min_z = opt_bound("min_z")?;
+        let max_z = opt_bound("max_z")?;
+        if let (Some(lo), Some(hi)) = (min_x, max_x)
+            && hi - lo < 2.0 * margin
+        {
+            return fail("bounds_clamp max_x - min_x must be >= 2 * margin");
+        }
+        if let (Some(lo), Some(hi)) = (min_z, max_z)
+            && hi - lo < 2.0 * margin
+        {
+            return fail("bounds_clamp max_z - min_z must be >= 2 * margin");
+        }
+        let mut walls = Vec::new();
+        for w in bc["walls"].list()? {
+            w.obj()?;
+            let pt = w["point"].numbers::<3>()?;
+            if pt.iter().any(|x| !x.is_finite()) {
+                return fail("bounds_clamp wall point must be finite");
+            }
+            let nr = w["normal"].numbers::<3>()?;
+            if nr.iter().any(|x| !x.is_finite()) {
+                return fail("bounds_clamp wall normal must be finite");
+            }
+            let n = V::from(nr);
+            if !n.len().is_finite() || n.len() <= 1e-9 {
+                return fail("bounds_clamp wall normal must be nonzero");
+            }
+            let w_margin = w["margin"].opt_f(margin)?;
+            if !w_margin.is_finite() || w_margin < 0.0 {
+                return fail("bounds_clamp wall margin must be >= 0");
+            }
+            let w_soft = w["soft_zone"].opt_f(soft_zone)?;
+            if !w_soft.is_finite() || w_soft < 0.0 {
+                return fail("bounds_clamp wall soft_zone must be >= 0");
+            }
+            walls.push(WallPlane {
+                point: V::from(pt),
+                normal: n.unit(),
+                margin: w_margin,
+                soft_zone: w_soft,
+            });
+        }
+        Ok(Some(Self {
+            min_x,
+            max_x,
+            min_z,
+            max_z,
+            margin,
+            soft_zone,
+            walls,
+        }))
+    }
+
+    fn clamp_point(&self, mut p: V) -> V {
+        let hx = match (self.min_x, self.max_x) {
+            (Some(lo), Some(hi)) => self.soft_zone.min((0.5 * (hi - lo) - self.margin).max(0.0)),
+            _ => self.soft_zone,
+        };
+        let hz = match (self.min_z, self.max_z) {
+            (Some(lo), Some(hi)) => self.soft_zone.min((0.5 * (hi - lo) - self.margin).max(0.0)),
+            _ => self.soft_zone,
+        };
+        for _ in 0..2 {
+            for wall in &self.walls {
+                let d = (p - wall.point).dot(wall.normal);
+                let d_new = c1_halfspace_clamp(d, wall.margin, wall.soft_zone);
+                if d_new > d {
+                    p = p + wall.normal * (d_new - d);
+                }
+            }
+            if let Some(min_x) = self.min_x {
+                p.0 = min_x + c1_halfspace_clamp(p.0 - min_x, self.margin, hx);
+            }
+            if let Some(max_x) = self.max_x {
+                p.0 = max_x - c1_halfspace_clamp(max_x - p.0, self.margin, hx);
+            }
+            if let Some(min_z) = self.min_z {
+                p.2 = min_z + c1_halfspace_clamp(p.2 - min_z, self.margin, hz);
+            }
+            if let Some(max_z) = self.max_z {
+                p.2 = max_z - c1_halfspace_clamp(max_z - p.2, self.margin, hz);
+            }
+        }
+        p
+    }
 }
 
 enum Transition {
@@ -218,6 +365,7 @@ pub struct Timeline {
     pub post: Post,
     anchor: Option<crate::ext::WorldTransformFn>,
     additive: Vec<crate::anim_layers::Additive>,
+    bounds_clamp: Option<BoundsClamp>,
     fps: f64,
 }
 fn interpolate(a: Tr, b: Tr, t: f64) -> Tr {
@@ -270,6 +418,22 @@ impl Timeline {
         for b in j["beats"].list()? {
             let (start, end) = (b["t0"].f()?, b["t1"].f()?);
             let speed = b["speed"].opt_f(1.)?;
+            let clip_t0 = b["clip_t0"].opt_f(0.)?;
+            if !clip_t0.is_finite() || clip_t0 < 0. {
+                return fail("invalid beat clip_t0");
+            }
+            let clip_t1 = if b["clip_t1"] == J::Null {
+                None
+            } else {
+                let t1 = b["clip_t1"].f()?;
+                if !t1.is_finite() {
+                    return fail("invalid beat clip_t1");
+                }
+                if t1 < clip_t0 {
+                    return fail("beat clip_t1 must be >= clip_t0");
+                }
+                Some(t1)
+            };
             let mut fade = b["crossfade_s"].opt_f(0.)?;
             let transition = match b["transition_mode"].s().unwrap_or("crossfade") {
                 "crossfade" => Transition::Crossfade,
@@ -353,6 +517,8 @@ impl Timeline {
                 end,
                 src,
                 speed,
+                clip_t0,
+                clip_t1,
                 repeat: if b["loop"] == J::Null {
                     false
                 } else {
@@ -386,6 +552,7 @@ impl Timeline {
         } else {
             None
         };
+        let bounds_clamp = BoundsClamp::parse(&j["bounds_clamp"])?;
         let root = root_bone(m);
         let rest = m.world(&m.rest);
         let mut tl = Self {
@@ -400,6 +567,7 @@ impl Timeline {
             post: Post::default(),
             anchor: None,
             additive: crate::anim_layers::Additive::parse(m, &j["additive_layers"])?,
+            bounds_clamp,
             fps: 30.,
         };
         tl.resolve_chains(m);
@@ -468,7 +636,7 @@ impl Timeline {
             let prev_pos = place.mat().pt(prev[root].1);
             let prev_heading = heading(place.q * prev[root].decomp().q * self.rest_wq[root].inv());
             let next_src = self.beats[k].src;
-            let next = m.world(&self.source_pose(m, next_src, 0.));
+            let next = m.world(&self.source_pose(m, next_src, self.sample(k + 1, t).1));
             let next_heading = heading(next[root].decomp().q * self.rest_wq[root].inv());
             let q = yaw_q(prev_heading - next_heading);
             let p = q.rot(next[root].1);
@@ -591,10 +759,25 @@ impl Timeline {
         let d = self.sources[b.src].clip.duration;
         let progress =
             crate::timeline::ease(&b.ease, u / (b.end - b.start)).expect("validated beat ease");
+        let elapsed = u * b.speed;
+        let eff_end = b.clip_t1.map_or(d, |t1| t1.min(d));
         let time = if b.repeat && d > 0. {
-            (u * b.speed) % d
+            if b.clip_t1.is_some() {
+                let span = (eff_end - b.clip_t0).max(0.0);
+                if span > 1e-9 {
+                    b.clip_t0 + (elapsed % span)
+                } else {
+                    b.clip_t0.min(d)
+                }
+            } else {
+                (b.clip_t0 + elapsed) % d
+            }
+        } else if d > 0. {
+            (b.clip_t0 + elapsed)
+                .min(eff_end.max(b.clip_t0.min(d)))
+                .min(d)
         } else {
-            (u * b.speed).min(d)
+            0.0
         };
         let angle = yaw(b.from[3], b.to[3], progress).to_radians() * 0.5;
         let pos = |v: [f64; 4]| V(v[0], v[1], v[2]);
@@ -693,18 +876,32 @@ impl Timeline {
         };
         (pose, morph, place_m)
     }
+    fn apply_bounds_clamp(&self, m: &Model, pose: &[Tr], mut place: M) -> M {
+        if let Some(ref bc) = self.bounds_clamp {
+            let root_world = if let Some(r) = self.root {
+                let w = m.world(pose);
+                place.pt(w[r].1)
+            } else {
+                place.1
+            };
+            let clamped = bc.clamp_point(root_world);
+            place.1 = place.1 + (clamped - root_world);
+        }
+        place
+    }
     /// Pose without IK / gaze post-processing (still honours `sample_fps`).
     pub fn at_raw(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
         let (pose, morph, place) = self.local_pose(m, t);
+        let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
         let mut world = m.world(&pose);
         world.morph = morph;
-        (world, self.anchored(t, place))
+        (world, place)
     }
     pub fn at(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
         let (mut pose, morph, place) = self.local_pose(m, t);
-        let place = self.anchored(t, place);
+        let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
         if !self.post.iks.is_empty() || self.post.look.is_some() {
             self.apply_post(m, t, &mut pose, place);
         }
@@ -758,5 +955,89 @@ mod tests {
         for d in [-170., -45., 0., 30., 135.] {
             assert!((heading(yaw_q(d)) - d).abs() < 1e-9);
         }
+    }
+    #[test]
+    fn c1_halfspace_clamp_continuity_and_floor() {
+        let margin = 0.25;
+        let soft = 0.4;
+        // Hard-clamp fallback when soft_zone == 0.
+        assert_eq!(c1_halfspace_clamp(0.1, margin, 0.0), margin);
+        assert_eq!(c1_halfspace_clamp(0.6, margin, 0.0), 0.6);
+
+        // Exact boundary values at margin - soft_zone and margin + soft_zone.
+        let lo = margin - soft;
+        let hi = margin + soft;
+        assert!((c1_halfspace_clamp(lo, margin, soft) - margin).abs() < 1e-12);
+        assert!((c1_halfspace_clamp(hi, margin, soft) - hi).abs() < 1e-12);
+        assert!((c1_halfspace_clamp(1.5, margin, soft) - 1.5).abs() < 1e-12);
+        assert!((c1_halfspace_clamp(-1.0, margin, soft) - margin).abs() < 1e-12);
+
+        // C1 derivative matching across both splice boundaries.
+        let eps = 1e-6;
+        let d_hi_left = (c1_halfspace_clamp(hi, margin, soft)
+            - c1_halfspace_clamp(hi - eps, margin, soft))
+            / eps;
+        let d_hi_right = (c1_halfspace_clamp(hi + eps, margin, soft)
+            - c1_halfspace_clamp(hi, margin, soft))
+            / eps;
+        assert!((d_hi_left - 1.0).abs() < 1e-5, "d_hi_left={d_hi_left}");
+        assert!((d_hi_right - 1.0).abs() < 1e-5, "d_hi_right={d_hi_right}");
+
+        let d_lo_left = (c1_halfspace_clamp(lo, margin, soft)
+            - c1_halfspace_clamp(lo - eps, margin, soft))
+            / eps;
+        let d_lo_right = (c1_halfspace_clamp(lo + eps, margin, soft)
+            - c1_halfspace_clamp(lo, margin, soft))
+            / eps;
+        assert!(d_lo_left.abs() < 1e-5, "d_lo_left={d_lo_left}");
+        assert!(d_lo_right.abs() < 1e-5, "d_lo_right={d_lo_right}");
+
+        // Monotonically non-decreasing and strictly >= margin everywhere.
+        let mut prev = margin;
+        for k in -200..=200 {
+            let d = k as f64 * 0.01;
+            let y = c1_halfspace_clamp(d, margin, soft);
+            assert!(y >= margin - 1e-12 && y >= d - 1e-12, "d={d} -> y={y}");
+            assert!(y + 1e-12 >= prev, "non-monotone at d={d}: {prev} -> {y}");
+            prev = y;
+        }
+    }
+    #[test]
+    fn bounds_clamp_xz_box_and_oblique_wall() {
+        let j = crate::json::parse(
+            br#"{
+                "min_x": -2.0, "max_x": 2.0,
+                "min_z": -3.0, "max_z": 3.0,
+                "margin": 0.25, "soft_zone": 0.4,
+                "walls": [
+                    { "point": [1.5, 0.0, 1.5], "normal": [-1.0, 0.0, -1.0], "margin": 0.3, "soft_zone": 0.5 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let bc = BoundsClamp::parse(&j).unwrap().unwrap();
+        let wall_n = V(-1.0, 0.0, -1.0).unit();
+        let wall_p = V(1.5, 0.0, 1.5);
+
+        // Far interior point is untouched.
+        let inside = bc.clamp_point(V(0.0, 1.1, 0.0));
+        assert!((inside - V(0.0, 1.1, 0.0)).len() < 1e-12);
+
+        // Point inside soft_zone of max_x is gently pushed back while preserving Y.
+        let soft_pt = bc.clamp_point(V(1.55, 1.1, -1.0));
+        assert!(soft_pt.0 < 1.55 && soft_pt.0 > 1.35);
+        assert!((soft_pt.1 - 1.1).abs() < 1e-12);
+
+        // Point driven deep past the corner of max_x, max_z, and the oblique wall satisfies all three.
+        let corner = bc.clamp_point(V(4.0, 1.25, 5.0));
+        assert!((corner.1 - 1.25).abs() < 1e-12);
+        assert!(corner.0 <= 2.0 - 0.25 + 1e-9 && corner.0 >= -2.0 + 0.25 - 1e-9);
+        assert!(corner.2 <= 3.0 - 0.25 + 1e-9 && corner.2 >= -3.0 + 0.25 - 1e-9);
+        let wall_dist = (corner - wall_p).dot(wall_n);
+        assert!(wall_dist >= 0.3 - 1e-9, "wall_dist={wall_dist}");
+
+        // Invalid range (max_x - min_x < 2 * margin) is rejected.
+        let bad = crate::json::parse(br#"{"min_x": 0.0, "max_x": 0.4, "margin": 0.25}"#).unwrap();
+        assert!(BoundsClamp::parse(&bad).is_err());
     }
 }
