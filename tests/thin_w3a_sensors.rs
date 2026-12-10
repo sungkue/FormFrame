@@ -109,6 +109,8 @@ fn png_seq_reports_even_rows_trimmed_columns_spans_and_a_sheet() {
         assert!((0.012..0.03).contains(&row[4]), "cov {row:?}");
         assert!(row[5] >= 0.9, "every corner is drawn: {row:?}");
         assert_eq!(row[6], 0.0, "the camera is on the actor's +Z front");
+        assert_eq!(row[7], 0.19, "h_frac: the near face, 17.3 px of 90");
+        assert_eq!(row[8], 0.0, "fg_cover: `far` is no nearer than the box");
     }
     for row in fr.get("frame").get("rows").as_arr() {
         let row = nums(row);
@@ -119,8 +121,24 @@ fn png_seq_reports_even_rows_trimmed_columns_spans_and_a_sheet() {
         fr.get("span").get("far").get("off"),
         &parse_json("[[0,15]]")
     );
-    // its row has a box (null pixel columns): x0 right of the frame
-    assert!(fr.get("actors").get("far").as_arr()[0].as_arr()[0].as_f64() > 1.0);
+    // with no sample inside the frame it has no row
+    assert!(
+        fr.get("actors")
+            .get("far")
+            .as_arr()
+            .iter()
+            .all(|r| *r == Val::Null)
+    );
+    // world space on every row, `far` too: the eye 5 m out on +Z looking toward -Z (yaw 180, level)
+    let world = fr.get("world");
+    let cam = world.get("cam").get("rows").as_arr()[0].as_arr();
+    assert_eq!(nums(&cam[0]), [0., 0., 5.]);
+    assert_eq!((cam[1].as_f64().abs(), cam[2].as_f64()), (180., 0.));
+    for (label, x) in [("box", 0.), ("far", 1000.)] {
+        let row = world.get("actors").get(label).as_arr()[6].as_arr();
+        assert_eq!(nums(&row[0]), [x, 0., 0.], "{label} pos_m");
+        assert_eq!(row[1].as_f64(), 0., "{label} faces +Z");
+    }
     // 7 cells of 160 x 90 in 3 columns
     let sheet = r.get("result").get("sheet").as_str().replace('\\', "/");
     assert!(sheet.ends_with("frames.sheet.png"), "{sheet}");

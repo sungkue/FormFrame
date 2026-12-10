@@ -25,6 +25,8 @@ const ID_WRAP: usize = 65534;
 const ROWS: usize = 7;
 /// The screen convention of every box and screen fraction in `frames_report.actors`.
 const SCREEN: &str = "0..1, origin top-left";
+/// `frames_report.world`: the world convention its tables use.
+const WORLD: &str = "m, +Y up; yaw_deg = heading about +Y, 0 = +Z, 90 = +X; pitch_deg > 0 looks up";
 const AUTO_ACTORS: usize = 4;
 /// Sample points per actor and frame, split over its meshes (at least 4 per mesh).
 const SAMPLES: usize = 256;
@@ -149,6 +151,10 @@ struct Row {
     src: u8,
     /// eye, target, vertical fov (deg).
     cam: [f64; 7],
+    /// view yaw and pitch (deg, `WORLD`).
+    look: [f64; 2],
+    /// per listed actor, in or out of view: pelvis (else origin) position and root facing yaw (deg), as rendered.
+    place: Vec<[f64; 4]>,
     actors: Vec<Option<ActorRow>>,
     points: Vec<Option<[f64; 3]>>,
     emitters: Vec<EmitterRow>,
@@ -543,15 +549,12 @@ impl Sensors {
             .map(|(f, src)| {
                 let (i, view) = (f - start, &views[f - start]);
                 let t = clock.at(f as f64 / fps);
-                let bodies: Vec<(Vec<V>, Vec<[V; 3]>)> = listed
+                // the rendered pose (physics, mesh sequence), the samples of `pre`
+                let drawn: Vec<crate::coverage::Drawn> = listed
                     .iter()
                     .map(|&a| {
                         let actor = &scene.actors[a];
-                        let (w, place) = actor.timeline.at(&actor.model, t);
-                        (
-                            samples(actor, world, fps, f),
-                            crate::coverage::triangles(&actor.model, &w, place),
-                        )
+                        super::actor_framing_at(actor, f, world.start, fps, &world.clock, per_mesh(actor))
                     })
                     .collect();
                 let actors = listed
@@ -559,30 +562,23 @@ impl Sensors {
                     .zip(&pre[i])
                     .enumerate()
                     .map(|(k, (&a, &(proj, _)))| {
-                        let proj = proj?;
-                        let actor = &scene.actors[a];
-                        let (w, place) = actor.timeline.at(&actor.model, t);
+                        // no sample inside the frame (beside, behind or far off): no row, as `span.off`
+                        let proj = proj.filter(|p| p.on > 0.)?;
+                        let (_, place) = scene.actors[a].timeline.at(&scene.actors[a].model, t);
                         // the eye in the actor root frame
                         let c = place.inv_dir(view.eye - place.1);
                         let right = V::Y.cross(front[a]);
-                        let head =
-                            crate::coverage::head_points(&actor.model, &actor.timeline.body, &w, place);
-                        let others: Vec<(&[V], &[[V; 3]])> = (0..listed.len())
+                        let others: Vec<&crate::coverage::Drawn> = (0..listed.len())
                             .filter(|&b| b != k)
-                            .map(|b| (bodies[b].0.as_slice(), bodies[b].1.as_slice()))
+                            .map(|b| &drawn[b])
                             .collect();
                         Some(ActorRow {
                             proj,
                             dist: (view.eye - proj.centroid).len(),
                             face: c.dot(right).atan2(c.dot(front[a])).to_degrees(),
                             mv: mv(i, k),
-                            px: on_screen(view, &bodies[k].0, size),
-                            framing: crate::coverage::framing_numbers(
-                                view,
-                                &bodies[k].0,
-                                &head,
-                                &others,
-                            ),
+                            px: on_screen(view, &drawn[k].body, size),
+                            framing: crate::coverage::framing_numbers(view, &drawn[k], &others),
                         })
                     })
                     .collect();
@@ -601,11 +597,31 @@ impl Sensors {
                 } else {
                     emitter_rows(view, vfx.effects.sources_at(i), size)
                 };
+                let place = listed
+                    .iter()
+                    .map(|&a| {
+                        let actor = &scene.actors[a];
+                        let (w, place) = super::actor_pose_at(actor, f, world.start, fps, &world.clock);
+                        let p = match actor.timeline.body.pelvis {
+                            Some(i) if actor.sequence.is_none() => place.pt(w[i].1),
+                            _ => place.1,
+                        };
+                        let h = place.dir(front[a]);
+                        [p.0, p.1, p.2, h.0.atan2(h.2).to_degrees()]
+                    })
+                    .collect();
                 let (eye, aim) = (view.eye, view.target);
+                // the view direction: forward = up x right
+                let fw = view.up.cross(view.right);
                 Row {
                     f,
                     src,
                     cam: [eye.0, eye.1, eye.2, aim.0, aim.1, aim.2, view.fov],
+                    look: [
+                        fw.0.atan2(fw.2).to_degrees(),
+                        fw.1.clamp(-1., 1.).asin().to_degrees(),
+                    ],
+                    place,
                     actors,
                     points,
                     emitters,
@@ -660,7 +676,8 @@ impl Sensors {
         self.sources
     }
 
-    /// Any thread. `slots` (output res) and `frags` (per emitter id, render res) are empty off-row.
+    /// Any thread. `slots` (output res) and `frags` (per emitter id, render res) are empty off-row; `slots` also on
+    /// the GPU, whose pixel columns are then unmeasured.
     pub(super) fn record(&self, frame: usize, rgb: &Image, slots: &[u8], frags: &[u32]) -> R<()> {
         let [w, h] = self.size;
         if [rgb.w, rgb.h] != self.size || !(slots.is_empty() || slots.len() == w * h) {
@@ -671,12 +688,6 @@ impl Sensors {
                 slots.len()
             ));
         }
-        // the GPU readback carries no actor slot bits yet (every byte 0): the pixel columns stay unmeasured (null)
-        let slots = if slots.iter().all(|&s| s == 0) {
-            &[][..]
-        } else {
-            slots
-        };
         let coarse = coarse(rgb);
         let row = self
             .rows
@@ -1005,8 +1016,8 @@ impl Sensors {
                         return J::Null;
                     };
                     let [cov, vis] = px(r).map_or([None; 2], |p| p.actors[k]);
-                    // a point just in front of the eye projects without bound: one frame past an edge at most
-                    let [x0, y0, x1, y1] = g.proj.bbox.map(|x| dp(x.clamp(-1., 2.), 2));
+                    // the part in the frame: a point just in front of the eye projects without bound
+                    let [x0, y0, x1, y1] = g.proj.bbox.map(|x| dp(x.clamp(0., 1.), 2));
                     let [hd, h, fg] = g.framing.map(|x| n(x.map(|x| sig(x, 2))));
                     pick(
                         vec![
@@ -1031,6 +1042,32 @@ impl Sensors {
             }
             out["actors"] = actors;
         }
+        // world space on every row, in view or not
+        let m = |p: &[f64]| nums(p.iter().map(|&x| dp(x, 2)));
+        let deg = |x: f64| J::Num(x.round() + 0.);
+        let cam = self
+            .rows
+            .iter()
+            .map(|r| arr([m(&r.cam[..3]), deg(r.look[0]), deg(r.look[1])]));
+        let mut world = obj([
+            ("axes", st(WORLD)),
+            (
+                "cam",
+                obj([
+                    ("cols", arr(["eye_m", "yaw_deg", "pitch_deg"].map(st))),
+                    ("rows", arr(cam)),
+                ]),
+            ),
+        ]);
+        if !self.labels.is_empty() {
+            let mut actors = obj([("cols", arr(["pos_m", "yaw_deg"].map(st)))]);
+            for (k, label) in self.labels.iter().enumerate() {
+                let rows = self.rows.iter().map(|r| arr([m(&r.place[k][..3]), deg(r.place[k][3])]));
+                actors[label.as_str()] = arr(rows);
+            }
+            world["actors"] = actors;
+        }
+        out["world"] = world;
         if let Some((rows, _)) = pixels {
             let mut occ = Vec::new();
             for (row, p) in self.rows.iter().zip(rows) {
@@ -1210,8 +1247,12 @@ pub(super) fn screen_boxes(
 }
 
 fn samples(a: &Actor, world: &World, fps: f64, f: usize) -> Vec<V> {
-    let per_mesh = (SAMPLES / a.model.meshes.len().max(1)).max(4);
-    actor_samples_at(a, f, world.start, fps, &world.clock, per_mesh)
+    actor_samples_at(a, f, world.start, fps, &world.clock, per_mesh(a))
+}
+
+/// Samples per mesh: about `SAMPLES` per actor.
+fn per_mesh(a: &Actor) -> usize {
+    (SAMPLES / a.model.meshes.len().max(1)).max(4)
 }
 
 fn in_frame(u: f64, v: f64) -> bool {
@@ -1550,7 +1591,7 @@ fn dp(x: f64, d: i32) -> f64 {
 }
 
 /// `x` to `s` significant digits.
-fn sig(x: f64, s: i32) -> f64 {
+pub(crate) fn sig(x: f64, s: i32) -> f64 {
     if x == 0. || !x.is_finite() {
         return x;
     }
