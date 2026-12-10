@@ -34,7 +34,7 @@
 | `--cpu-pct N` | `FORMFRAME_CPU_PCT` | 기본 `80`% (`10..=100`, Windows Job Object 상한; 해제 시 `--cpu-pct 100`) |
 | `--renderer cpu\|gpu\|auto` | `FORMFRAME_RENDERER` | 기본 `"auto"`(GPU 우선, CPU 폴백); [GPU 가이드](gpu.md) 참조 |
 | `--mem-mb N` | `FORMFRAME_MEM_MB` | `256..=65536` (생략 시 280 MB 또는 `threads×128 MiB`) |
-| `--pipe NAME` | `FORMFRAME_PIPE` | 데몬 파이프 격리 (`\\.\pipe\formframe-<NAME>` / `/tmp/formframe-<NAME>.sock`) |
+| `--pipe NAME` | `FORMFRAME_PIPE` | 데몬 파이프 격리 (`\\.\pipe\formframe-v1-<NAME>` / `<tmp>/ff-<NAME>.sock`). 이름이 없으면 같은 실행 파일 빌드의 데몬에만 연결 |
 | `--standalone` | — | 파이프 없이 현재 프로세스에서 직접 실행(완료까지 대기 후 종료) |
 
 ---
@@ -67,5 +67,5 @@
 | `ssaa: 2` 요청 거부 | 2×2 작업 버퍼가 `8,388,608`픽셀 초과 | 해상도 축소 또는 `ssaa: 1` 사용 |
 | `edit` 전환(`transition`) 오류 | 전환 `duration_s`가 인접 클립 길이 이상 | 더 짧은 쪽 클립 길이 미만으로 `duration_s` 조정 |
 | `ambiguous bone ...` | 동일 이름 노드가 2개 이상 | `inspect` 결과의 `"#index"`로 지정 |
-| `AssignProcessToJobObject ... os error 5` | Windows `--standalone` 풀 충돌 | `--standalone --cpu-pct 100` 또는 `FORMFRAME_CPU_PCT=100` 지정 |
+| `metrics.warnings`의 `CPU cap pool unavailable (...)` | Windows `--standalone`이 이미 다른 Job 안에서 실행되어 공용 상한 풀에 들어가지 못함 | 조치 불필요(작업은 자기 프로세스만 상한을 걸고 실행됨). 상한 자체를 끄려면 `--cpu-pct 100` |
 | `bin/formframe.exe` 교체 후 구버전 응답 | 상주 데몬이 구 바이너리로 유지됨 | 기존 `formframe.exe` 종료 후 `--auto-start`로 재시작 |
