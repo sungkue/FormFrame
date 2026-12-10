@@ -1261,9 +1261,13 @@ fn substeps(cfg: &SolverConfig, st: &State6) -> usize {
     let cl = a.cl0.abs() + a.cl_alpha.abs() * a.stall_rad;
     let lin = rho * v * a.wing_area * (a.cd0 + a.k_ind * cl * cl + cl + a.cy_beta.abs())
         / st.mass.max(1e-3);
-    let i_min = cfg.inertia.0.min(cfg.inertia.1).min(cfg.inertia.2);
-    let rot =
-        (0.5 * rho * v * v * a.wing_area * (a.cm_alpha.abs() + a.cn_beta.abs()) / i_min).sqrt();
+    // inertia about a body axis n of the diagonal tensor: pitch turns about `right`, yaw about `up`
+    let about =
+        |n: V| n.0 * n.0 * cfg.inertia.0 + n.1 * n.1 * cfg.inertia.1 + n.2 * n.2 * cfg.inertia.2;
+    let q = 0.5 * rho * v * v * a.wing_area;
+    let rot = (q * a.cm_alpha.abs() / about(cfg.axes.right))
+        .max(q * a.cn_beta.abs() / about(cfg.axes.up))
+        .sqrt();
     // NaN (a diverged state) takes one step and is reported below
     ((lin.max(rot) * DT).ceil().clamp(1.0, MAX) as usize).max(1)
 }

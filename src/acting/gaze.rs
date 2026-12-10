@@ -593,9 +593,9 @@ fn active(spans: &[Span], t: f64) -> Option<usize> {
 }
 
 /// The gaze track of actor `who` (gaze settings `spec` = `actors[who].gaze`, `layer` = its acting layer) and its
-/// `result.acting.gaze` rows [who,from_s,to_s,target,mode,err_max_deg,body_turn_deg] (held spans; err over the part
-/// after the cascade settled, null when it never did). None for an actor without a head, or one the script
-/// does not name and without `gaze`.
+/// `result.acting.gaze` rows [who,from_s,to_s,target,mode,body_turn_deg] (held spans; body_turn_deg = the
+/// largest turn the cascade left to the body; the measured gaze error is `items.gaze_err_deg`). None for
+/// an actor without a head, or one the script does not name and without `gaze`.
 pub(crate) fn track(
     script: &Script,
     who: usize,
@@ -656,8 +656,9 @@ pub(crate) fn track(
     let mut want = [0., 0.];
     let mut cur: Option<usize> = None;
     let mut big_shifts = Vec::new();
-    // per frame: (active span, error deg when the cascade settled, body turn)
-    let mut meas: Vec<(Option<usize>, Option<f64>, f64)> = Vec::with_capacity(end + 1);
+    // per frame: (active span, body turn); the gaze error is measured on the final pose
+    // (`items.gaze_err_deg`), not from the cascade's angles
+    let mut meas: Vec<(Option<usize>, f64)> = Vec::with_capacity(end + 1);
     for f in 0..=end {
         let t = f as f64 / fps;
         let (w0, place) = c.timeline.at_raw(m, t);
@@ -712,26 +713,7 @@ pub(crate) fn track(
             eye,
             w: weight,
         };
-        let err = match target {
-            Some((i, p)) if shift.done(t) && spans[i].off == [0., 0.] => {
-                let mut posed = pose.clone();
-                let dir = gt.aim_parts(m, &mut posed, s);
-                let wp = m.world(&posed);
-                let from = if gt.eyes.is_empty() {
-                    wp[head].1
-                } else {
-                    gt.eyes
-                        .iter()
-                        .map(|&e| wp[e].1)
-                        .fold(V::default(), |a, b| a + b)
-                        * (1. / gt.eyes.len() as f64)
-                };
-                let to = (p - from).unit();
-                Some(dir.dot(to).clamp(-1., 1.).acos().to_degrees())
-            }
-            _ => None,
-        };
-        meas.push((now, err, state.body_turn));
+        meas.push((now, state.body_turn));
         // Aim sets the head absolutely: the layer's nods, shakes and beats ride on top of the gaze
         let [yaw, pitch] = layer.map_or([0., 0.], |l| l.head(t));
         let head = [s.parts[2][0] + yaw, s.parts[2][1] + pitch];
@@ -760,7 +742,6 @@ pub(crate) fn track(
     let mut f0 = 0;
     for run in meas.chunk_by(|a, b| a.0 == b.0) {
         if let Some(i) = run[0].0 {
-            let err = run.iter().filter_map(|r| r.1).reduce(f64::max);
             let out_s = |f: usize| script.out_s(f as f64 / fps).map(|s| J::Num(round2(s)));
             rows.push(arr([
                 st(c.label),
@@ -768,8 +749,7 @@ pub(crate) fn track(
                 out_s(f0 + run.len() - 1)?,
                 st(&spans[i].name),
                 st(spans[i].mode.name()),
-                err.map_or(J::Null, |x| J::Num(round1(x))),
-                J::Num(round1(run.iter().map(|r| r.2).fold(0., f64::max))),
+                J::Num(round1(run.iter().map(|r| r.1).fold(0., f64::max))),
             ]));
         }
         f0 += run.len();

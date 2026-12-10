@@ -273,41 +273,48 @@ fn miss_of(path: &Trajectory6Dof, p: V) -> f64 {
         .fold((path.samples[0].1.t - p).len(), f64::min)
 }
 
-/// An aimed throw whose path passes farther than `radius` from its target: the request's prop does
-/// not get there (drag on a light, broad prop), reported once per item with the fields that change it.
-fn report_short(k: usize, to: &J, b: &Body6, miss: f64, radius: f64) {
+/// An aimed throw whose path passes farther than its contact `radius` from the target: reported once
+/// per item with the closest approach reached and the launch speed used.
+fn report_short(k: usize, to: &J, miss: f64, radius: f64, launch: V) {
     if miss > radius {
         crate::system::adjusted(
             &format!("script.{k}.to"),
             to.clone(),
             obj([
-                ("mass_kg", J::Num(round4(b.mass))),
-                ("shape", st(b.shape)),
-                ("change", arr(["mass_kg", "aero", "to"].map(st))),
+                ("miss_m", J::Num(round2(miss))),
+                ("launch_mps", J::Num(round2(launch.len()))),
             ]),
-            "out_of_reach_under_drag",
+            "target_not_reached",
         );
     }
 }
 
-/// Dry-run copy of a `launch: aim` throw's flight (w3g 2.6): the run's body, aim and solve from the
-/// planned release point toward the planned target, so the plan carries the run's solver error or
-/// out-of-reach row. `prop` / `receiver` are (model, placement); `tf` the planned flight time.
+/// Vacuum launch velocity from `from` that reaches `to` after `tf` s.
+fn vacuum_launch(from: V, to: V, tf: f64) -> V {
+    (to - from + V(0., 0.5 * G * tf * tf, 0.)) * (1. / tf)
+}
+
+/// The launch velocity a throw's swing delivers from the planned release point (w3g 2.6): for a
+/// `launch: aim` prop the run's body and aim toward the planned target, else the vacuum arc. A dry
+/// run also flies the aimed launch, so the plan carries the run's solver error or
+/// target_not_reached row. `prop` / `receiver` are (model, placement); `tf` the planned flight time.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_throw(
     e: &J,
     k: usize,
     id: &str,
-    prop: (&crate::model::Model, M),
+    prop: Option<(&crate::model::Model, M)>,
     receiver: Option<(&crate::model::Model, M)>,
     release: V,
     target: V,
     tf: f64,
     fps: f64,
-) -> R<()> {
-    if !matches!(e["launch"].s(), Err(_) | Ok("aim")) {
-        return Ok(());
-    }
+    dry: bool,
+) -> R<V> {
+    let tf = tf.max(1. / fps);
+    let Some(prop) = prop.filter(|_| matches!(e["launch"].s(), Err(_) | Ok("aim"))) else {
+        return Ok(vacuum_launch(release, target, tf));
+    };
     let (lo, hi) = rest_bounds(prop.0);
     let s = prop.1.decomp().s;
     let ext = [
@@ -324,17 +331,18 @@ pub(super) fn plan_throw(
         omega: V::default(),
     };
     let err = |x: Box<dyn std::error::Error + Send + Sync>| format!("script item {id} flight: {x}");
-    let tf = tf.max(1. / fps);
     let vel = aim(&state, &body, target, tf, fps).map_err(err)?;
-    let flight_max = e["flight_max_s"].opt_f(FLIGHT_MAX_S)?;
-    let path = fly(&State { vel, ..state }, &body, flight_max, fps).map_err(err)?;
-    let radius = body.half[0]
-        + receiver.map_or(0., |(m, place)| {
-            let (lo, hi) = rest_bounds(m);
-            CONTACT_PER_H * (hi.1 - lo.1) * place.decomp().s.1.abs()
-        });
-    report_short(k, &e["to"], &body, miss_of(&path, target), radius);
-    Ok(())
+    if dry {
+        let flight_max = e["flight_max_s"].opt_f(FLIGHT_MAX_S)?;
+        let path = fly(&State { vel, ..state }, &body, flight_max, fps).map_err(err)?;
+        let radius = body.half[0]
+            + receiver.map_or(0., |(m, place)| {
+                let (lo, hi) = rest_bounds(m);
+                CONTACT_PER_H * (hi.1 - lo.1) * place.decomp().s.1.abs()
+            });
+        report_short(k, &e["to"], miss_of(&path, target), radius, vel);
+    }
+    Ok(vel)
 }
 
 /// One free_6dof solve from `s` for `dur` s; `sample(t)` takes actor seconds.
@@ -365,15 +373,18 @@ fn fly(s: &State, b: &Body6, dur: f64, fps: f64) -> R<Trajectory6Dof> {
 /// solved launch with the smallest miss.
 fn aim(s: &State, b: &Body6, p_t: V, tf: f64, fps: f64) -> R<V> {
     const AIM_SOLVES: usize = 8;
-    let mut v = (p_t - s.pos + V(0., 0.5 * G * tf * tf, 0.)) * (1. / tf);
+    let mut v = vacuum_launch(s.pos, p_t, tf);
     let mut best = (f64::INFINITY, v);
     for _ in 0..AIM_SOLVES {
         let path = fly(&State { vel: v, ..*s }, b, tf, fps)?;
         let err = p_t - path.sample(s.t0 + tf).t;
-        if err.len() > 0.9 * best.0 {
+        let stalled = err.len() > 0.9 * best.0;
+        if err.len() < best.0 {
+            best = (err.len(), v);
+        }
+        if stalled {
             break;
         }
-        best = (err.len(), v);
         v = v + err * (1. / tf);
     }
     Ok(best.1)
@@ -773,7 +784,7 @@ impl Track {
             };
         let miss = miss_of(&path, p_t);
         if let Launch::Aim = launch {
-            report_short(e.k, &e.spec["to"], &body, miss, radius);
+            report_short(e.k, &e.spec["to"], miss, radius, vel);
         }
         let contact = match to {
             Target::Actor(k, _) => {
