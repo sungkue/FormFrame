@@ -2020,6 +2020,7 @@ impl Frame {
                 &self.emission,
                 crate::film::FilmView {
                     focus: view.focus,
+                    center_depth: view.center_depth(),
                     focal: view.focal / ss as f64,
                     ortho: view.ortho,
                     key: view.normal(view.key()),
@@ -3019,6 +3020,7 @@ pub(crate) fn panel_pass(
         w: cam.w * film.ss,
         h: cam.h * film.ss,
         range: [focus - radius, focus + radius],
+        actor_range: [focus - radius, focus + radius],
         focus,
         ortho: true,
         near: NEAR,

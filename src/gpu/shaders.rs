@@ -2432,7 +2432,7 @@ uniform vec3 u_color;
 uniform vec4 u_params0; // width_px, depth_thresh, normal_thresh, curv_str
 uniform vec4 u_params1; // dist_falloff, light_taper, dry_brush, ink_noise
 uniform float u_opacity;
-uniform float u_focus;
+uniform float u_center_depth;
 uniform vec3 u_key;
 
 void main() {{
@@ -2449,7 +2449,7 @@ void main() {{
 
     float eff_w = u_params0.x;
     if (zc > 0.0) {{
-        eff_w *= clamp(pow(u_focus * zc, u_params1.x), 0.45, 1.55);
+        eff_w *= clamp(pow(u_center_depth * zc, u_params1.x), 0.45, 1.55);
         if (u_params1.y > 0.0) {{
             float nl = dot(nc, u_key);
             eff_w *= clamp(1.0 + u_params1.y * (-nl), 0.4, 1.8);
@@ -2526,7 +2526,7 @@ void main() {{
         alpha *= (1.0 - u_params1.z) + u_params1.z * brush;
     }}
     if (u_ink != 0 && zc > 0.0) {{
-        alpha *= clamp(u_focus * zc * 1.2, 0.45, 1.0);
+        alpha *= clamp(u_center_depth * zc * 1.2, 0.45, 1.0);
     }}
     out_hdr.rgb = mix(col.rgb, u_color, clamp(alpha, 0.0, 1.0));
 }}
