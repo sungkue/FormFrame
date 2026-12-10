@@ -42,8 +42,10 @@ pub(crate) struct GateOpts {
 }
 
 /// Ledger, sheets and checkpoints live outside the working folder: `FORMFRAME_AUTOTUNE_DIR`, else `<temp>/formframe-autotune`.
-fn root_dir() -> PathBuf {
-    std::env::var_os("FORMFRAME_AUTOTUNE_DIR").map_or_else(|| std::env::temp_dir().join("formframe-autotune"), PathBuf::from)
+/// Absolute, because explore cell outputs under it are rendered by the daemon, which resolves paths against its own cwd.
+fn root_dir() -> R<PathBuf> {
+    let dir = std::env::var_os("FORMFRAME_AUTOTUNE_DIR").filter(|d| !d.is_empty());
+    Ok(std::path::absolute(dir.map_or_else(|| std::env::temp_dir().join("formframe-autotune"), PathBuf::from))?)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -93,7 +95,7 @@ fn gate(job: &J, job_path: Option<&Path>, opts: &GateOpts, fragments: &[PatchFra
     let axes: Vec<String> = worker_params.iter().map(|(k, _)| k.clone()).collect();
     let shard = shard_id_hex(&scene, opts.scope.as_deref(), &axes);
     let scope = opts.scope.clone().unwrap_or_else(|| shard.clone());
-    let root = &root_dir();
+    let root = &root_dir()?;
     let dir = root.join("explore").join(&shard);
     if let Some(cell) = opts.pick_cell {
         let Some(out) = &opts.out_patch else {
