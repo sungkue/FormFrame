@@ -155,7 +155,6 @@ pub(crate) fn resolve(m: &Model, req: &Request, base: &Body) -> R<LocoBody> {
                 left: c.left,
                 hip_h,
                 len,
-                leg_l: (c.at - pu).len(),
                 // A straight rest limb has no bend: knees point forward, elbows back.
                 pole_body: if bend.len() >= 0.1 * len {
                     bend.unit()
