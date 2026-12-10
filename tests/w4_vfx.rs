@@ -94,7 +94,7 @@ fn the_gpu_cover_row_measures_every_effect_together() {
         return;
     }
     let fx = fr.get("fx");
-    assert!(fx.get("note").as_str().starts_with("cover = share"), "{fx:?}");
+    assert!(fx.get("note").as_str().contains("cover_subj"), "{fx:?}");
     let frames: Vec<f64> = fr.get("f").as_arr().iter().map(Val::as_f64).collect();
     let rows = fx.get("rows").as_arr();
     assert_eq!(rows.len(), frames.len());
