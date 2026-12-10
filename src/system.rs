@@ -124,8 +124,8 @@ pub fn mem_budget_bytes() -> usize {
         .max(DEFAULT_MEM_BUDGET)
 }
 /// Byte shares of what a resident process keeps between requests. The total is `FORMFRAME_CACHE_MB`
-/// (MiB), else the room between one job's working-memory budget (`--mem-mb`) and the RAM warning line
-/// of `metrics`, so full caches plus a job at its budget reach that line and no further: the budget
+/// (MiB), else the room between one job's working-memory budget (`--mem-mb`) and `ram_line_bytes`,
+/// so full caches plus a job at its budget reach that line and no further: the budget
 /// itself above two workers, 220 MB on a default one- or two-worker daemon. Each cache drops its least
 /// recently used (job records: oldest finished) entries to stay inside its share.
 pub struct CacheBudget {
@@ -138,7 +138,7 @@ pub fn cache_budget() -> CacheBudget {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map_or_else(
-            || ram_warn_bytes().saturating_sub(mem_budget_bytes()),
+            || ram_line_bytes().saturating_sub(mem_budget_bytes()),
             |mb| mb.saturating_mul(1 << 20),
         );
     CacheBudget {
@@ -155,8 +155,8 @@ pub struct CacheUsage {
     pub evictions: u64,
     pub budget: usize,
 }
-/// Process RAM above which `metrics.warnings` reports `RAM > N MB`.
-fn ram_warn_bytes() -> usize {
+/// Process RAM that full caches plus one job at its working-memory budget fill to.
+fn ram_line_bytes() -> usize {
     let mem_limit = mem_budget_bytes();
     if threads() <= 2 && mem_limit <= DEFAULT_MEM_BUDGET {
         500_000_000
@@ -589,13 +589,20 @@ type ChildMeters = Arc<Mutex<Vec<(OwnedHandle, String)>>>;
 #[cfg(unix)]
 type ChildMeters = Arc<Mutex<Vec<u32>>>;
 
-thread_local! {static INHERITED:RefCell<Option<ChildMeters>>=const{RefCell::new(None)};}
-pub struct WorkerContext(Option<Arc<JobContext>>, Option<ChildMeters>);
+/// One meter's `adjusted` rows, shared with the helper threads `worker_context` starts.
+type Adjusted = Arc<Mutex<Vec<J>>>;
+
+thread_local! {static INHERITED:RefCell<Option<(ChildMeters, Adjusted)>>=const{RefCell::new(None)};}
+pub struct WorkerContext(Option<Arc<JobContext>>, Option<(ChildMeters, Adjusted)>);
 pub fn worker_context() -> WorkerContext {
     WorkerContext(
         context(),
-        M.with(|m| m.borrow().as_ref().map(|m| m.children.clone()))
-            .or_else(|| INHERITED.with(|v| v.borrow().clone())),
+        M.with(|m| {
+            m.borrow()
+                .as_ref()
+                .map(|m| (m.children.clone(), m.adjusted.clone()))
+        })
+        .or_else(|| INHERITED.with(|v| v.borrow().clone())),
     )
 }
 impl WorkerContext {
@@ -648,7 +655,8 @@ struct Meter {
     gpu_wait_s: f64,
     png_times: Option<(f64, f64)>,
     input_warnings: Vec<String>,
-    visual_readability: Option<J>,
+    adjusted: Adjusted,
+    gpu_cache: Option<J>,
     children: ChildMeters,
     child_ram: usize,
     start: Instant,
@@ -688,10 +696,53 @@ pub fn input_warning(msg: String) {
         }
     });
 }
-pub fn set_visual_readability(report: J) {
+/// One change the engine made to what the request asked: `field` is the dotted request path,
+/// `got` what the request said, `used` what ran, `why` a fixed snake_case code. Kept once per
+/// (field, why) in the current job and returned as the response's top-level `adjusted` array. Recorded from the
+/// job's own thread and from helper threads started through `worker_context().run`; dropped on a
+/// thread with neither (the `formframe-gpu` worker, threads spawned without a `WorkerContext`).
+pub fn adjusted(field: &str, got: J, used: J, why: &str) {
+    let rows = M
+        .with(|v| v.borrow().as_ref().map(|m| m.adjusted.clone()))
+        .or_else(|| INHERITED.with(|v| v.borrow().as_ref().map(|i| i.1.clone())));
+    if let Some(rows) = rows {
+        let row = obj([
+            ("field", st(field)),
+            ("got", got),
+            ("used", used),
+            ("why", st(why)),
+        ]);
+        add_rows(&mut rows.lock().unwrap(), [row]);
+    }
+}
+fn add_rows(rows: &mut Vec<J>, new: impl IntoIterator<Item = J>) {
+    for row in new {
+        if !rows
+            .iter()
+            .any(|r| r["field"] == row["field"] && r["why"] == row["why"])
+        {
+            rows.push(row);
+        }
+    }
+}
+// Rows of the last `stage` that ended on this thread with no meter around it (a batch step thread,
+// an async job worker); overwritten by the next such stage.
+thread_local! {static STAGED:RefCell<Vec<J>>=const{RefCell::new(Vec::new())};}
+/// Drains the `adjusted` rows of the current meter, which keeps recording; on a thread without one,
+/// the rows of the last `stage` that ended here, so a caller reads a stage's rows after it returns.
+pub fn take_adjusted() -> Vec<J> {
+    M.with(|v| {
+        v.borrow()
+            .as_ref()
+            .map(|m| std::mem::take(&mut *m.adjusted.lock().unwrap()))
+    })
+    .unwrap_or_else(|| STAGED.take())
+}
+/// `metrics.gpu_cache`: the process-wide shader and resident-asset counters after this job.
+pub fn set_gpu_cache(counters: J) {
     M.with(|v| {
         if let Some(meter) = v.borrow_mut().as_mut() {
-            meter.visual_readability = Some(report);
+            meter.gpu_cache = Some(counters);
         }
     });
 }
@@ -714,7 +765,8 @@ pub fn begin(full: bool) {
             gpu_wait_s: 0.,
             png_times: None,
             input_warnings: Vec::new(),
-            visual_readability: None,
+            adjusted: Default::default(),
+            gpu_cache: None,
             children: Default::default(),
             child_ram: 0,
             start: t,
@@ -747,7 +799,7 @@ pub fn encoder(child: &std::process::Child) -> R<()> {
                 m.children.clone()
             })
         })
-        .or_else(|| INHERITED.with(|v| v.borrow().clone()));
+        .or_else(|| INHERITED.with(|v| v.borrow().as_ref().map(|i| i.0.clone())));
     if let Some(m) = parent {
         #[cfg(windows)]
         m.lock().unwrap().push((
@@ -851,7 +903,12 @@ pub fn stage<T>(run: impl FnOnce() -> R<T>) -> (R<T>, J) {
     let previous = M.with(|v| v.borrow_mut().take());
     begin(true);
     let r = run();
+    let rows = take_adjusted();
     let metrics = end();
+    match &previous {
+        Some(outer) => add_rows(&mut outer.adjusted.lock().unwrap(), rows),
+        None => STAGED.set(rows),
+    }
     M.with(|v| *v.borrow_mut() = previous);
     (r, metrics)
 }
@@ -863,21 +920,8 @@ pub fn end() -> J {
         sample(&mut m, true);
         let dt = m.start.elapsed().as_secs_f64();
         let avg = (total_cpu(&m) - m.initial) * 100. / dt.max(1e-6);
+        // CPU, RAM and GPU are the numbers below (GPU null: no counter), not threshold lines
         let mut warnings: Vec<J> = CAP_WARNING.get().map(|w| st(w)).into_iter().collect();
-        let limit = CPU_LIMIT.load(std::sync::atomic::Ordering::Relaxed) as f64 * 100.;
-        if avg > limit || m.peak > limit {
-            warnings.push(st("sampled CPU exceeds configured core budget"))
-        }
-        let ram_warn = ram_warn_bytes();
-        if m.os_peak.max(m.child_ram) > ram_warn {
-            warnings.push(st(&format!("RAM > {} MB", ram_warn / 1_000_000)))
-        }
-        if m.gpu_peak.is_some_and(|x| x >= 1_000_000_000) {
-            warnings.push(st("dedicated GPU >= 1 GB"))
-        }
-        if m.gpu_peak.is_none() {
-            warnings.push(st("GPU counter unavailable"))
-        }
         warnings.extend(m.input_warnings.iter().map(|w| st(w)));
         let mut metrics = obj([
             ("wall_s", J::Num(dt)),
@@ -900,8 +944,8 @@ pub fn end() -> J {
             metrics["png_encode_write_worker_s"] = J::Num(write);
             metrics["png_publish_s"] = J::Num(publish);
         }
-        if let Some(vr) = m.visual_readability {
-            metrics["visual_readability"] = vr;
+        if let Some(counters) = m.gpu_cache {
+            metrics["gpu_cache"] = counters;
         }
         metrics
     })
@@ -943,6 +987,43 @@ mod tests {
         assert_eq!(compute_mem_budget(48, None), 48 * (128 << 20));
         assert_eq!(compute_mem_budget(2, Some(2048)), 2048 << 20);
         assert_eq!(compute_mem_budget(8, Some(128)), DEFAULT_MEM_BUDGET);
+    }
+
+    #[test]
+    fn adjusted_rows_reach_the_job_from_helper_threads_and_from_a_finished_stage() {
+        let fields = |rows: Vec<J>| {
+            rows.iter()
+                .map(|r| r["field"].s().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        begin(false);
+        adjusted("a", J::Null, num(1), "x");
+        let ctx = worker_context();
+        std::thread::spawn(move || {
+            ctx.run(|| {
+                adjusted("b", num(2), num(3), "y");
+                adjusted("b", num(4), num(5), "y");
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(fields(take_adjusted()), ["a", "b"]);
+        // the meter keeps recording after a take
+        adjusted("c", J::Null, J::Null, "z");
+        assert_eq!(fields(take_adjusted()), ["c"]);
+        end();
+        // a step thread reads its stage's rows after the stage returns
+        std::thread::spawn(move || {
+            let (r, _) = stage(|| {
+                adjusted("s", J::Null, J::Null, "w");
+                Ok(())
+            });
+            r.unwrap();
+            assert_eq!(fields(take_adjusted()), ["s"]);
+            assert!(take_adjusted().is_empty());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

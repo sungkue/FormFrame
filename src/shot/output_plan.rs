@@ -1,4 +1,4 @@
-use super::{Scene, path, world::World};
+use super::{Scene, path, scene::over_budget, world::World};
 use crate::{R, fail, json::*};
 use std::path::{Path, PathBuf};
 
@@ -34,14 +34,15 @@ impl<'j> OutputPlan<'j> {
                 .saturating_add(a.physics.snapshot_bytes().saturating_mul(end - start + 1));
         }
         if scene.budget > mem_limit {
-            return fail("physics snapshots exceed working memory estimate");
-        }
-        if video
-            && scene.budget + scene.names.len() * (w * h * 12 + (12 << 20)) > scene.video_limit()
-        {
-            return fail(
-                "video encoder working set exceeds budget; use png_seq or reduce dimensions",
+            return over_budget(
+                &format!("physics snapshots of {} frames", end - start + 1),
+                scene.budget,
+                mem_limit,
             );
+        }
+        let encoder = scene.budget + scene.names.len() * (w * h * 12 + (12 << 20));
+        if video && encoder > scene.video_limit() {
+            return over_budget("the MP4 encoder working set", encoder, scene.video_limit());
         }
         if video {
             crate::validate::mp4_even(w, h)?;

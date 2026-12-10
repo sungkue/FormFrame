@@ -114,6 +114,26 @@ pub(crate) struct GpuLocalLightConfig {
     pub scatter: f32,
 }
 
+impl GpuLocalLightConfig {
+    fn casts_shadow(&self) -> bool {
+        self.cast_shadows && self.intensity > 0.0
+    }
+
+    /// What the GPU path leaves out of `lights` (indices into it), for the caller to report: the
+    /// lights past `MAX_LOCAL_LIGHTS` (not drawn at all), and the lights that cast shadows but got no
+    /// shadow layer because `MAX_SHADOW_LAYERS` was full (only with film `pbr`, which alone draws them).
+    pub(crate) fn gpu_dropped(lights: &[Self], pbr: bool) -> (std::ops::Range<usize>, Vec<usize>) {
+        let starts = lighting::shadow_layer_starts(lights, pbr);
+        let unshadowed = starts
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| pbr && lights[i].casts_shadow() && s.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        (starts.len()..lights.len(), unshadowed)
+    }
+}
+
 pub(crate) struct GpuMeshStatic {
     /// Set for file-backed actor meshes: buffers stay in VRAM across shots under this key.
     pub resident: Option<AssetKey>,
@@ -808,31 +828,8 @@ impl Targets {
         gl.check_framebuffer()?;
 
         let local_shadow_size = local_sz.max(64);
-        let local_shadow_fbo = gl.gen_framebuffer();
-        let local_shadow_tex = gl.gen_texture();
-        gl.bind_texture(GL_TEXTURE_2D_ARRAY, local_shadow_tex);
-        unsafe {
-            gl.tex_image_3d(
-                GL_TEXTURE_2D_ARRAY,
-                0,
-                GL_DEPTH_COMPONENT32F,
-                local_shadow_size,
-                local_shadow_size,
-                32,
-                GL_DEPTH_COMPONENT,
-                GL_FLOAT,
-                null(),
-            );
-        }
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl.bind_framebuffer(local_shadow_fbo);
-        gl.fbo_tex_layer(GL_DEPTH_ATTACHMENT, local_shadow_tex, 0);
-        gl.draw_buffers(&[GL_NONE]);
-        gl.read_buffer(GL_NONE);
-        gl.check_framebuffer()?;
+        let (local_shadow_fbo, local_shadow_tex) =
+            Self::local_shadow_array(gl, local_shadow_size)?;
 
         gl.bind_framebuffer(0);
         Ok(Self {
@@ -861,6 +858,50 @@ impl Targets {
             local_shadow_fbo,
             local_shadow_tex,
         })
+    }
+
+    /// FBO and `MAX_SHADOW_LAYERS`-layer depth array of `size`² texels for the local shadow maps.
+    fn local_shadow_array(gl: &Gl, size: usize) -> Result<(GLuint, GLuint), String> {
+        let fbo = gl.gen_framebuffer();
+        let tex = gl.gen_texture();
+        gl.bind_texture(GL_TEXTURE_2D_ARRAY, tex);
+        unsafe {
+            gl.tex_image_3d(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_DEPTH_COMPONENT32F,
+                size,
+                size,
+                shaders::MAX_SHADOW_LAYERS,
+                GL_DEPTH_COMPONENT,
+                GL_FLOAT,
+                null(),
+            );
+        }
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl.bind_framebuffer(fbo);
+        gl.fbo_tex_layer(GL_DEPTH_ATTACHMENT, tex, 0);
+        gl.draw_buffers(&[GL_NONE]);
+        gl.read_buffer(GL_NONE);
+        gl.check_framebuffer()?;
+        Ok((fbo, tex))
+    }
+
+    /// Reallocates the local shadow array when a light asks for more than `local_shadow_size`
+    /// texels per side; it never shrinks, like the directional map.
+    fn grow_local_shadow(&mut self, gl: &Gl, size: usize) -> Result<(), String> {
+        if size <= self.local_shadow_size {
+            return Ok(());
+        }
+        let (fbo, tex) = Self::local_shadow_array(gl, size)?;
+        gl.delete_framebuffer(self.local_shadow_fbo);
+        gl.delete_texture(self.local_shadow_tex);
+        (self.local_shadow_fbo, self.local_shadow_tex, self.local_shadow_size) = (fbo, tex, size);
+        gl.bind_framebuffer(0);
+        Ok(())
     }
 }
 
@@ -908,15 +949,7 @@ struct ActiveShot {
     inst_groups: Vec<UploadedInstanceGroup>,
     gltf_tex: BTreeMap<(usize, usize), (GLuint, bool)>, // (texture, resident-owned)
     vfx_tex: BTreeMap<usize, GLuint>,
-    custom_progs: BTreeMap<
-        (usize, usize),
-        (
-            GLuint,
-            CustomBlend,
-            bool,
-            BTreeMap<String, CustomUniformVal>,
-        ),
-    >,
+    custom_progs: BTreeMap<(usize, usize), CustomProg>,
     fluid_tex: GLuint,
     backdrop_tex: GLuint,
     env_tex: GLuint,
@@ -933,6 +966,15 @@ struct ActiveShot {
     /// for the local-light scatter pass. `None` at `volumetric_scale == 1.0`.
     vol_ext: Option<VolumetricTargets>,
     vol_post: Option<VolumetricTargets>,
+}
+
+/// A compiled custom_shader program of `ActiveShot::custom_progs`.
+struct CustomProg {
+    prog: GLuint,
+    /// The prelude "Opt-in lighting" group is in: the lighting uniforms are bound per draw.
+    lit: bool,
+    /// Index into `GpuShotSetup::custom_shaders`.
+    spec: usize,
 }
 
 mod geometry;
@@ -1159,8 +1201,8 @@ impl WorkerState {
             for t in s.vfx_tex.into_values() {
                 self.gl.delete_texture(t);
             }
-            for (prog, _, _, _) in s.custom_progs.into_values() {
-                self.gl.delete_program(prog);
+            for cp in s.custom_progs.into_values() {
+                self.gl.delete_program(cp.prog);
             }
             self.gl.delete_texture(s.fluid_tex);
             self.gl.delete_texture(s.backdrop_tex);
@@ -1533,19 +1575,32 @@ impl WorkerState {
         }
 
         let mut custom_progs = BTreeMap::new();
-        for (actor_idx, sidx, spec) in &setup.custom_shaders {
-            let (fs_src, user_line) = shaders::build_custom_mesh_fs(spec);
+        // instanced meshes have no custom_shader draw (shot/renderer.rs reports it): nothing to compile
+        let instanced: Vec<usize> = setup
+            .instance_groups
+            .iter()
+            .flat_map(|ig| ig.meshes.iter().map(|m| m.actor_idx))
+            .collect();
+        for (spec_idx, (actor_idx, sidx, spec)) in setup.custom_shaders.iter().enumerate() {
+            if instanced.contains(actor_idx) {
+                continue;
+            }
+            let (fs_src, user_line, lit) = shaders::build_custom_mesh_fs(spec);
             let vs_src = super::with_depth_glsl(shaders::MESH_VS, self.gl.depth_mode());
             match self.gl.compile_program(&vs_src, &fs_src) {
                 Ok(prog) => {
                     custom_progs.insert(
                         (*actor_idx, *sidx),
-                        (prog, spec.blend, spec.depth_write, spec.uniforms.clone()),
+                        CustomProg {
+                            prog,
+                            lit,
+                            spec: spec_idx,
+                        },
                     );
                 }
                 Err(e) => {
-                    for (prog, _, _, _) in custom_progs.into_values() {
-                        self.gl.delete_program(prog);
+                    for cp in custom_progs.into_values() {
+                        self.gl.delete_program(cp.prog);
                     }
                     for m in meshes {
                         Self::delete_uploaded_mesh(&self.gl, m);
@@ -1680,6 +1735,17 @@ impl WorkerState {
         shot: &mut ActiveShot,
         input: GpuFrameInput,
     ) -> R<Option<GpuFrameOutput>> {
+        let shadow_starts = lighting::shadow_layer_starts(&input.local_lights, shot.setup.film.pbr);
+        let shadow_size = input
+            .local_lights
+            .iter()
+            .zip(&shadow_starts)
+            .filter(|(_, s)| s.is_some())
+            .map(|(l, _)| l.shadow_size)
+            .max();
+        if let (Some(t), Some(size)) = (self.targets.as_mut(), shadow_size) {
+            t.grow_local_shadow(&self.gl, size)?;
+        }
         let gl = &self.gl;
         let progs = &mut self.progs;
         let targets = self.targets.as_ref().ok_or("missing GPU targets")?;
@@ -1692,8 +1758,15 @@ impl WorkerState {
         lighting::upload_env_mips(gl, shot, &input);
         let env_max_lod = shot.env_max_lod;
         let dir_shadow = lighting::dir_shadow_pass(gl, progs, targets, shot, &input, &mut slots)?;
-        let (ls, ll_shadow_start) =
-            lighting::local_shadow_pass(gl, progs, targets, shot, &input, &mut slots);
+        let (ls, ll_shadow_start) = lighting::local_shadow_pass(
+            gl,
+            progs,
+            targets,
+            shot,
+            &input,
+            &mut slots,
+            &shadow_starts,
+        );
         let ll = lighting::local_light_uniforms(&input, &ll_shadow_start);
         let (use_vol_sky, sky_tonemapped) =
             geometry::bake_vol_sky(gl, progs, shot, &input, self.empty_vao)?;

@@ -128,13 +128,22 @@ pub fn smooth_rotations(
     hit: Option<usize>,
     protect: usize,
 ) -> R<()> {
-    if !(0.0..=24.0).contains(&sigma) || hit.is_some_and(|h| h >= poses.len()) {
-        return fail("invalid rotation_sigma or hit_frame");
+    if sigma < 0. {
+        return fail(&format!(
+            "rotation smoothing sigma {sigma} (rotation_sigma / smooth_sigma): expected >= 0"
+        ));
+    }
+    if let Some(h) = hit.filter(|&h| h >= poses.len()) {
+        return fail(&format!(
+            "hit_frame {h}: expected below the {} output frames",
+            poses.len()
+        ));
     }
     if sigma == 0. {
         return Ok(());
     }
-    let radius = (sigma * 3.).ceil() as usize;
+    // a window past the clip length adds nothing
+    let radius = ((sigma * 3.).ceil() as usize).min(poses.len());
     // Only one bone's input curve is copied at a time.
     for id in 0..poses[0].len() {
         let input: Vec<_> = poses.iter().map(|p| p[id].q).collect();
@@ -289,7 +298,15 @@ pub fn time_map(keys: &J, curves: &J, n: usize, source_fps: f64, fps: f64) -> R<
                 curves.get(seg).unwrap_or(&J::Null),
                 (t - a[1]) as f64 / (b[1] - a[1]) as f64,
             )?;
-            times.push(a[0] as f64 + u * (b[0] - a[0]) as f64)
+            let source = a[0] as f64 + u * (b[0] - a[0]) as f64;
+            // an overshooting curve (Bezier y outside 0..1) may not sample past the kept source
+            if !(0.0..=(n - 1) as f64).contains(&source) {
+                return fail(&format!(
+                    "curves[{seg}]: output frame {t} maps to source frame {source:.2}, outside the kept source 0..={}",
+                    n - 1
+                ));
+            }
+            times.push(source)
         }
     }
     Ok(times)
@@ -306,16 +323,23 @@ pub fn ease(mode: &J, u: f64) -> R<f64> {
             "ease_in" => [0.42, 0., 1., 1.],
             "ease_out" => [0., 0., 0.58, 1.],
             "ease_in_out" => [0.42, 0., 0.58, 1.],
-            _ => return fail("unknown timing curve"),
+            _ => {
+                return fail(&format!(
+                    "unknown timing curve '{s}'; accepted: linear, hold, step, ease_in, ease_out, ease_in_out, or Bezier [x1,y1,x2,y2]"
+                ));
+            }
         }
     } else if *mode == J::Null {
         return Ok(u);
     } else {
         mode.numbers::<4>()?
     };
+    // x is time and must stay monotone; y is the value and may overshoot (any number)
     let [x1, y1, x2, y2] = handles;
-    if !handles.iter().all(|v| (0.0..=1.0).contains(v)) || x1 > x2 {
-        return fail("Bezier handles [x1,y1,x2,y2] require x1 <= x2 in [0,1]");
+    if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) || x1 > x2 {
+        return fail(&format!(
+            "Bezier handles [{x1},{y1},{x2},{y2}]: expected 0 <= x1 <= x2 <= 1 (y1, y2 any number)"
+        ));
     }
     if u == 0. || u == 1. {
         return Ok(u);

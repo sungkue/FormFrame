@@ -12,6 +12,60 @@ pub(crate) const FINGER_WORDS: [&str; 7] = [
 ];
 /// Clavicle assist engages smoothly from this fraction of the arm's reach.
 const ASSIST_FROM: f64 = 0.9;
+/// `reach_ik` fields only one mode reads; an entry of the other mode rejects them instead of ignoring them.
+const MODE_ONLY_FIELDS: &[(&str, &str)] = &[
+    ("target_pos", "hand_to_prop"),
+    ("target_rotation", "hand_to_prop"),
+    ("palm_clearance_cm", "hand_to_prop"),
+    ("surface_normal", "hand_to_prop"),
+    ("pole_target", "hand_to_prop"),
+    ("soft_reach", "hand_to_prop"),
+    ("clavicle_assist", "hand_to_prop"),
+    ("max_clavicle_deg", "hand_to_prop"),
+    ("elbow_swivel_deg", "hand_to_prop"),
+    ("reach_start", "hand_to_prop"),
+    ("contact_start", "hand_to_prop"),
+    ("contact_end", "hand_to_prop"),
+    ("release_end", "hand_to_prop"),
+    ("blend_in_frames", "hand_to_prop"),
+    ("hold_frames", "hand_to_prop"),
+    ("blend_out_frames", "hand_to_prop"),
+    ("grab_frame", "prop_to_hand"),
+    ("release_frame", "prop_to_hand"),
+    ("attach_blend_frames", "prop_to_hand"),
+    ("after_release", "prop_to_hand"),
+    ("grip_tolerance_deg", "prop_to_hand"),
+];
+
+/// Rejects, before any pose work, a `reach_ik` field the entry's mode does not read.
+pub(crate) fn check_modes(spec: &J) -> R<()> {
+    for (i, g) in spec.list()?.iter().enumerate() {
+        let mode = g["mode"].s().unwrap_or("hand_to_prop");
+        if !matches!(mode, "hand_to_prop" | "prop_to_hand") {
+            continue;
+        }
+        if let Some((field, only)) = MODE_ONLY_FIELDS
+            .iter()
+            .find(|(f, m)| g[*f] != J::Null && *m != mode)
+        {
+            return fail(&format!(
+                "reach_ik[{i}]: mode '{mode}' ignores field '{field}' (read only by {only})"
+            ));
+        }
+        if mode == "prop_to_hand" && g["prop_socket"] != J::Null && g["prop_anchor"] != J::Null {
+            return fail(&format!(
+                "reach_ik[{i}]: mode 'prop_to_hand' with prop_socket ignores field 'prop_anchor' (the socket is the anchor)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether one `reach_ik` entry parses on a clip of `n` frames (the auto loop's patch check).
+pub(crate) fn check_entry(m: &Model, g: &J, n: usize, unit_cm: f64) -> R<()> {
+    let rig = HumanoidRigMap::resolve_humanoid(m);
+    parse_reach(m, &rig, &m.world(&m.rest), g, n, unit_cm).map(|_| ())
+}
 
 /// Local finger curl for a hand preset (shared by `hand_poses` and `reach_ik.grip_pose`).
 pub(crate) fn finger_curl(preset: &str, bone_lower: &str, curl: f64) -> R<Q> {
@@ -141,10 +195,30 @@ struct Entry {
 #[derive(Default)]
 struct Stats {
     checked: usize,
+    /// Solver error (grip point to goal) on the solved pose, before the ik_weight blend.
     max_err: f64,
     sum_err: f64,
+    /// Same distance on the pose this entry leaves (after the blend).
+    final_max: f64,
+    final_sum: f64,
     miss: ReachMiss,
     max_clav_deg: f64,
+}
+impl Stats {
+    fn add(&mut self, err: f64, fin: f64) {
+        self.checked += 1;
+        self.max_err = self.max_err.max(err);
+        self.sum_err += err;
+        self.final_max = self.final_max.max(fin);
+        self.final_sum += fin;
+    }
+    fn mean(&self, sum: f64) -> f64 {
+        if self.checked > 0 {
+            sum / self.checked as f64
+        } else {
+            0.
+        }
+    }
 }
 
 fn descends(m: &Model, node: usize, anc: usize) -> bool {
@@ -286,11 +360,12 @@ fn parse_reach(
     let node = |k: &str| g[k].s().ok().map(|s| m.id(s)).transpose();
     let (prop, socket) = (node("prop")?, node("prop_socket")?);
     let hand_name = st(&m.names[chain.hand]);
+    let tol_cm = g["grip_tolerance_cm"].opt_f(0.05)?;
     let (window, action, check) = match g["mode"].s().unwrap_or("hand_to_prop") {
         "hand_to_prop" => {
             let clear = g["palm_clearance_cm"].opt_f(0.)?;
-            if !(0.0..=20.).contains(&clear) {
-                return fail("palm_clearance_cm must be within 0..20");
+            if clear < 0. {
+                return fail(&format!("palm_clearance_cm {clear} must be >= 0"));
             }
             let push = clear / unit_cm;
             let given_normal = (g["surface_normal"] != J::Null)
@@ -340,16 +415,16 @@ fn parse_reach(
                 }
             };
             let soft = g["soft_reach"].opt_f(0.98)?;
-            if !(0.8..=1.).contains(&soft) {
-                return fail("soft_reach must be within 0.8..1");
+            if soft < 0. {
+                return fail(&format!("soft_reach {soft} must be >= 0"));
             }
             let clavicle_deg = if g["clavicle_assist"] == J::Bool(true) {
                 g["max_clavicle_deg"].opt_f(12.)?
             } else {
                 0.
             };
-            if !(0.0..=15.).contains(&clavicle_deg) {
-                return fail("max_clavicle_deg must be within 0..15");
+            if clavicle_deg < 0. {
+                return fail(&format!("max_clavicle_deg {clavicle_deg} must be >= 0"));
             }
             let duration = ["blend_in_frames", "hold_frames", "blend_out_frames"]
                 .iter()
@@ -394,14 +469,14 @@ fn parse_reach(
                     ("prop", st(&m.names[node])),
                     ("active_frames", arr([num(cs), num(ce)])),
                     ("max_gap_cm", J::Num(clear + 1.)),
-                    ("max_penetration_cm", J::Num(0.05)),
+                    ("max_penetration_cm", J::Num(tol_cm)),
                 ])),
                 Goal::Anchor { node, .. } if socket.is_some() && push == 0. => Some(obj([
                     ("hand_bone", hand_name),
                     ("prop_socket", st(&m.names[node])),
                     ("hand_offset", nums(offset.a())),
                     ("active_frames", arr([num(cs), num(ce)])),
-                    ("max_distance_cm", J::Num(0.05)),
+                    ("max_distance_cm", J::Num(tol_cm)),
                 ])),
                 Goal::Anchor { node, local } => Some(obj([
                     ("hand_bone", hand_name),
@@ -409,7 +484,7 @@ fn parse_reach(
                     ("prop_anchor", nums(local.a())),
                     ("hand_offset", nums(offset.a())),
                     ("active_frames", arr([num(cs), num(ce)])),
-                    ("max_distance_cm", J::Num(0.05)),
+                    ("max_distance_cm", J::Num(tol_cm)),
                 ])),
                 Goal::Point(_) => None,
             };
@@ -439,10 +514,10 @@ fn parse_reach(
             let grab = g["grab_frame"].u()?;
             let release = g["release_frame"].opt_u(n - 1)?;
             let blend = g["attach_blend_frames"].opt_u(2)?;
-            if blend > 10 || grab > release || release >= n {
-                return fail(
-                    "prop_to_hand needs grab_frame <= release_frame < frames, attach_blend_frames <= 10",
-                );
+            if grab > release || release >= n {
+                return fail(&format!(
+                    "prop_to_hand needs grab_frame <= release_frame < frames ({n}); got grab_frame {grab}, release_frame {release}"
+                ));
             }
             let hold = match g["after_release"].s().unwrap_or("hold") {
                 "hold" => true,
@@ -453,7 +528,7 @@ fn parse_reach(
                 rs: grab.saturating_sub(blend),
                 cs: grab,
                 ce: release,
-                re: (release + blend).min(n - 1),
+                re: release.saturating_add(blend).min(n - 1),
             };
             let check = obj([
                 ("hand_bone", hand_name),
@@ -461,9 +536,9 @@ fn parse_reach(
                 ("prop_anchor", nums(anchor.a())),
                 ("hand_offset", nums(offset.a())),
                 ("active_frames", arr([num(grab), num(release)])),
-                ("max_distance_cm", J::Num(0.05)),
+                ("max_distance_cm", J::Num(tol_cm)),
                 ("lock_initial_grip_rotation", J::Bool(true)),
-                ("max_angle_deg", J::Num(0.5)),
+                ("max_angle_deg", J::Num(g["grip_tolerance_deg"].opt_f(0.5)?)),
             ]);
             let rel = quat(&g["rel_rotation"])?;
             let action = Action::Carry {
@@ -666,9 +741,18 @@ fn apply_entry(m: &Model, rig: &HumanoidRigMap, poses: &mut [Vec<Tr>], e: &Entry
                 st.max_clav_deg = st.max_clav_deg.max(clav);
                 if e.window.weight(f) >= 0.999 {
                     let err = (m.world(&solved)[c.hand].pt(e.offset) - target).len();
-                    st.checked += 1;
-                    st.max_err = st.max_err.max(err);
-                    st.sum_err += err;
+                    // At full weight the chain bones are the solved ones, so the final error is `err`.
+                    let fin = if wt >= 1. - 1e-9 {
+                        err
+                    } else {
+                        let w = m.world(pose);
+                        let goal = match *goal {
+                            Goal::Point(p) => p,
+                            Goal::Anchor { node, local } => w[node].pt(local),
+                        };
+                        (w[c.hand].pt(e.offset) - goal).len()
+                    };
+                    st.add(err, fin);
                 }
             }
             Action::Carry {
@@ -719,12 +803,9 @@ fn apply_entry(m: &Model, rig: &HumanoidRigMap, poses: &mut [Vec<Tr>], e: &Entry
                     pose[*prop] = to_local(m, &w, *prop, t);
                 }
                 if (*grab..=*release).contains(&f) {
-                    let err = (m.world(pose)[c.hand].pt(e.offset)
-                        - m.world(pose)[*prop].pt(*anchor))
-                    .len();
-                    st.checked += 1;
-                    st.max_err = st.max_err.max(err);
-                    st.sum_err += err;
+                    let w = m.world(pose);
+                    let err = (w[c.hand].pt(e.offset) - w[*prop].pt(*anchor)).len();
+                    st.add(err, err);
                 }
             }
             Action::Reach { .. } => {}
@@ -740,14 +821,6 @@ fn apply_entry(m: &Model, rig: &HumanoidRigMap, poses: &mut [Vec<Tr>], e: &Entry
         }
     }
     st
-}
-
-fn mean(st: &Stats) -> f64 {
-    if st.checked > 0 {
-        st.sum_err / st.checked as f64
-    } else {
-        0.
-    }
 }
 
 pub(crate) struct ReachOut {
@@ -785,12 +858,14 @@ pub(crate) fn apply_reach(
         let id = g["id"]
             .s()
             .map_or_else(|_| format!("reach_{i}"), str::to_owned);
-        if e.weight < 1. && check.is_some() {
+        // A prop_to_hand attachment is exact at any ik_weight (it blends only the fingers).
+        let judged = e.weight >= 1. || matches!(e.action, Action::Carry { .. });
+        if !judged && check.is_some() {
             out.warnings.push(st(&format!(
                 "{id}: grip check skipped because ik_weight is below 1"
             )));
         }
-        if let Some(mut c) = check.filter(|_| e.weight >= 1.) {
+        if let Some(mut c) = check.filter(|_| judged) {
             c["id"] = st(&id);
             out.checks.push(c);
         }
@@ -837,14 +912,7 @@ pub(crate) fn apply_reach(
         }
         let mut row = obj([
             ("id", st(&id)),
-            (
-                "mode",
-                st(if matches!(e.action, Action::Carry { .. }) {
-                    "prop_to_hand"
-                } else {
-                    "hand_to_prop"
-                }),
-            ),
+            ("mode", st(mode)),
             (
                 "chain",
                 arr(c
@@ -859,7 +927,9 @@ pub(crate) fn apply_reach(
             ),
             ("hold_frames_checked", num(s.checked)),
             ("max_error_cm", J::Num(s.max_err * unit_cm)),
-            ("mean_error_cm", J::Num(mean(&s) * unit_cm)),
+            ("mean_error_cm", J::Num(s.mean(s.sum_err) * unit_cm)),
+            ("final_max_error_cm", J::Num(s.final_max * unit_cm)),
+            ("final_mean_error_cm", J::Num(s.mean(s.final_sum) * unit_cm)),
             ("fingers_posed", num(e.fingers.len())),
             ("fingers_overridden", num(e.fingers_overridden)),
             ("ik_weight", J::Num(e.weight)),
@@ -867,13 +937,9 @@ pub(crate) fn apply_reach(
         if s.max_clav_deg > 0. {
             row["max_clavicle_deg"] = J::Num(s.max_clav_deg);
         }
-        if let Some(frames) = s.miss.ranges() {
+        // The numbers are the report: no warning line repeats them.
+        if s.miss.fill(&mut row).is_some() {
             row["unreachable_deficit_cm"] = J::Num(s.miss.max * unit_cm);
-            row["unreachable_frames"] = st(&frames);
-            out.warnings.push(st(&format!(
-                "{id}: target out of reach by up to {:.2} cm on frames {frames}; clamped at full extension or its fold limit (no bone stretch)",
-                s.miss.max * unit_cm
-            )));
         }
         out.report.push(row)?;
     }
@@ -881,13 +947,8 @@ pub(crate) fn apply_reach(
 }
 
 /// Legacy `clip-edit.ik_targets` (explicit 3-bone chain, `target_pos`/`target_bone`, ease frames);
-/// a goal the chain cannot reach adds a line to `warnings`.
-pub(crate) fn apply_ik_targets(
-    m: &Model,
-    poses: &mut [Vec<Tr>],
-    spec: &J,
-    warnings: &mut Vec<J>,
-) -> R<Option<J>> {
+/// a goal the chain cannot reach is marked on its `ik_report` row.
+pub(crate) fn apply_ik_targets(m: &Model, poses: &mut [Vec<Tr>], spec: &J) -> R<Option<J>> {
     let goals = spec.list()?;
     if goals.is_empty() {
         return Ok(None);
@@ -964,10 +1025,11 @@ pub(crate) fn apply_ik_targets(
             ("frames", arr([num(a), num(b)])),
             ("frames_checked", num(s.checked)),
             ("max_error_m", J::Num(s.max_err)),
-            ("mean_error_m", J::Num(mean(&s))),
+            ("mean_error_m", J::Num(s.mean(s.sum_err))),
+            ("final_max_error_m", J::Num(s.final_max)),
+            ("final_mean_error_m", J::Num(s.mean(s.final_sum))),
         ]);
-        let unreachable = s.miss.report(&mut row, &what);
-        warnings.extend(unreachable.map(|w| st(&w)));
+        s.miss.fill(&mut row);
         report.push(row);
     }
     Ok(Some(arr(report)))

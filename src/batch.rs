@@ -1,4 +1,9 @@
-use crate::{Output, R, fail, json::*, ops::CamerasOut};
+use crate::{
+    Output, R, fail,
+    gate::{Verdict, verdict_of},
+    json::*,
+    ops::CamerasOut,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -28,22 +33,26 @@ fn part(s: &str) -> R<&str> {
     }
     Ok(s)
 }
-fn substitute(j: &mut J, done: &BTreeMap<String, J>, dry: bool) -> R<()> {
+/// What `@id` (the step's product) or `@id.a.b` names in a finished step's record; null if absent.
+fn referenced<'a>(s: &str, done: &'a Done) -> R<&'a J> {
+    let mut path = s[1..].split('.');
+    let id = path.next().unwrap();
+    let mut value = done
+        .get(id)
+        .ok_or_else(|| format!("unknown previous step @{id}"))?;
+    let tail = path.collect::<Vec<_>>();
+    if tail.is_empty() {
+        return Ok(&value["product"]);
+    }
+    for k in tail {
+        value = &value[k]
+    }
+    Ok(value)
+}
+fn substitute(j: &mut J, done: &Done, dry: bool) -> R<()> {
     match j {
         J::Str(s) if s.starts_with('@') && s != "@rest" => {
-            let mut path = s[1..].split('.');
-            let id = path.next().unwrap();
-            let mut value = done
-                .get(id)
-                .ok_or_else(|| format!("unknown previous step @{id}"))?;
-            let tail = path.collect::<Vec<_>>();
-            if tail.is_empty() {
-                value = &value["product"]
-            } else {
-                for k in tail {
-                    value = &value[k]
-                }
-            }
+            let value = referenced(s, done)?;
             if *value == J::Null && !dry {
                 return fail(&format!("step reference {s} has no value"));
             }
@@ -215,6 +224,60 @@ pub(crate) fn dependencies(step: &J) -> std::collections::BTreeSet<String> {
     walk(step, &mut out);
     out
 }
+const COMPARISONS: [(&str, fn(&f64, &f64) -> bool); 6] = [
+    ("<", f64::lt),
+    ("<=", f64::le),
+    (">", f64::gt),
+    (">=", f64::ge),
+    ("==", f64::eq),
+    ("!=", f64::ne),
+];
+/// One `only_if` condition: the number at `path` compared with `value`.
+struct Condition<'a> {
+    path: &'a str,
+    op: &'a str,
+    holds: fn(&f64, &f64) -> bool,
+    value: f64,
+}
+/// `only_if` is one `[reference, comparison, number]` triple or an array of them.
+fn conditions(v: &J) -> R<Vec<Condition<'_>>> {
+    let Ok(list) = v.items() else {
+        return fail(&shape_error(v));
+    };
+    let triples = if list.first().is_some_and(|c| c.items().is_ok()) {
+        list
+    } else {
+        std::slice::from_ref(v)
+    };
+    triples
+        .iter()
+        .map(|c| {
+            let parsed = match c.items() {
+                Ok([path, op, value]) => (path.s(), op.s(), value.f()),
+                _ => return fail(&shape_error(c)),
+            };
+            let (Ok(path), Ok(op), Ok(value)) = parsed else {
+                return fail(&shape_error(c));
+            };
+            match COMPARISONS.iter().find(|(name, _)| *name == op) {
+                Some(&(_, holds)) if path.starts_with('@') && path != "@rest" => Ok(Condition {
+                    path,
+                    op,
+                    holds,
+                    value,
+                }),
+                _ => fail(&shape_error(c)),
+            }
+        })
+        .collect()
+}
+fn shape_error(got: &J) -> String {
+    format!(
+        "expected [\"@step.result.<path>\", one of {}, number] or an array of them, got {}",
+        COMPARISONS.map(|(name, _)| name).join(" "),
+        got.dump()
+    )
+}
 fn graph(steps: &[J]) -> R<Vec<std::collections::BTreeSet<String>>> {
     let mut seen = BTreeMap::new();
     let mut ids = std::collections::BTreeSet::new();
@@ -237,6 +300,9 @@ fn graph(steps: &[J]) -> R<Vec<std::collections::BTreeSet<String>>> {
                 )?
                 .to_owned(),
             );
+        }
+        if s["only_if"] != J::Null {
+            conditions(&s["only_if"]).map_err(|e| format!("step {id}: only_if: {e}"))?;
         }
         for d in &deps {
             let background = seen.get(d.as_str()).ok_or_else(|| {
@@ -306,7 +372,7 @@ pub fn preflight(j: &J) -> R<()> {
         for s in steps {
             let mut spec = s.clone();
             if let J::Obj(m) = &mut spec {
-                for k in ["id", "only_if_pass"] {
+                for k in ["id", "only_if_pass", "only_if"] {
                     m.remove(k);
                 }
             }
@@ -575,6 +641,7 @@ fn run_action(
                                 first_score == Some(i),
                                 runtime,
                                 true,
+                                i,
                             )
                         })
                     }))
@@ -614,6 +681,7 @@ fn step_run(
     first_score: bool,
     runtime: &crate::server::Runtime,
     allow_queue: bool,
+    index: usize,
 ) -> R<(J, J)> {
     let original = step.clone();
     let id = part(step["id"].s()?)?.to_owned();
@@ -633,51 +701,105 @@ fn step_run(
             dep["result"] = snap["result"].clone();
         }
     }
-    if (!blocked || !allow_queue)
-        && !dry
-        && let Ok(reference) = step["only_if_pass"].s()
-    {
-        let dep_res = &done
-            .get(&reference[1..])
-            .ok_or("unknown conditional step")?["result"];
-        let passed = dep_res["status"]
-            .s()
-            .ok()
-            .is_some_and(|s| s.eq_ignore_ascii_case("pass"))
-            || dep_res["passed"] == J::Bool(true);
-        if !passed {
-            let status = dep_res["status"]
-                .s()
-                .map(str::to_owned)
-                .unwrap_or_else(|_| {
-                    if dep_res["passed"] == J::Bool(false) {
-                        "fail".into()
-                    } else {
-                        "unknown".into()
-                    }
-                });
-            let skip = obj([
+    // the only_if_pass reference when its step carries no verdict: this step runs and says so
+    let mut no_verdict = None;
+    if (!blocked || !allow_queue) && !dry {
+        let skip = |reason: String, checked: J| -> R<(J, J)> {
+            let mut s = obj([
                 ("id", st(&id)),
                 ("op", st(&op)),
                 ("status", st("skipped")),
-                (
-                    "reason",
-                    st(&format!("only_if_pass: {reference} status was {status}")),
-                ),
+                ("reason", st(&reason)),
             ]);
-            return Ok((skip.clone(), skip));
+            if checked != J::Null {
+                s["only_if"] = checked;
+            }
+            Ok((s.clone(), s))
+        };
+        // a skipped step has no result; run async, its job result is the skip record
+        let skipped =
+            |d: &J| d["status"] == st("skipped") || d["result"]["status"] == st("skipped");
+        if let Ok(reference) = step["only_if_pass"].s() {
+            let dep = done
+                .get(&reference[1..])
+                .ok_or("unknown conditional step")?;
+            let result = &dep["result"];
+            match verdict_of(result) {
+                Some(Verdict::Pass) => {}
+                None if !skipped(dep) => no_verdict = Some(reference.to_owned()),
+                _ => {
+                    let status = result["status"]
+                        .s()
+                        .or_else(|_| dep["status"].s())
+                        .unwrap_or("fail");
+                    return skip(
+                        format!("only_if_pass: {reference} status was {status}"),
+                        J::Null,
+                    );
+                }
+            }
+        }
+        if step["only_if"] != J::Null {
+            let mut checked = vec![];
+            let mut unmet = vec![];
+            for c in conditions(&step["only_if"])? {
+                let dep_id = c.path[1..].split('.').next().unwrap();
+                if done.get(dep_id).is_some_and(skipped) {
+                    return skip(format!("only_if: @{dep_id} was skipped"), J::Null);
+                }
+                let got = match referenced(c.path, &done)? {
+                    J::Num(x) => *x,
+                    J::Null => {
+                        return fail(&format!("step {id}: only_if: {} has no value", c.path));
+                    }
+                    other => {
+                        return fail(&format!(
+                            "step {id}: only_if: {} is {}, expected a number",
+                            c.path,
+                            other.got()
+                        ));
+                    }
+                };
+                let holds = (c.holds)(&got, &c.value);
+                if !holds {
+                    unmet.push(format!("{} {} {} (got {got})", c.path, c.op, c.value));
+                }
+                checked.push(obj([
+                    ("ref", st(c.path)),
+                    ("op", st(c.op)),
+                    ("value", J::Num(c.value)),
+                    ("got", J::Num(got)),
+                    ("holds", J::Bool(holds)),
+                ]));
+            }
+            if !unmet.is_empty() {
+                return skip(
+                    format!("only_if: {} is false", unmet.join(", ")),
+                    arr(checked),
+                );
+            }
         }
     }
     if let J::Obj(a) = &mut step {
-        a.remove("id");
-        a.remove("async");
-        a.remove("only_if_pass");
+        for k in ["id", "async", "only_if_pass", "only_if"] {
+            a.remove(k);
+        }
     }
     let found = crate::ops::lookup(&op);
     let def = found.as_ref().and_then(|o| o.def());
     for &k in def.map_or(&[][..], |d| d.batch_defaults) {
-        if step[k] == J::Null && action[k] != J::Null {
+        if action[k] == J::Null {
+            continue;
+        }
+        if step[k] == J::Null {
             step[k] = action[k].clone();
+        } else if k == "thresholds"
+            && let (J::Obj(own), J::Obj(shared)) = (&mut step[k], &action[k])
+        {
+            // per metric, the step's own entry wins
+            for (metric, bound) in shared {
+                own.entry(metric.clone()).or_insert_with(|| bound.clone());
+            }
         }
     }
     if def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch)) {
@@ -786,7 +908,7 @@ fn step_run(
                 + original.footprint()
                 + done.values().map(J::footprint).sum::<usize>(),
             move || {
-                let (entry, _) = step_run(
+                let (entry, outcome) = step_run(
                     original,
                     &action,
                     &folder,
@@ -796,7 +918,17 @@ fn step_run(
                     first_score,
                     &rt,
                     false,
+                    index,
                 )?;
+                // the queued job's own meter: its response is where an async step's rows land
+                for row in outcome["adjusted"].list()? {
+                    crate::system::adjusted(
+                        row["field"].s()?,
+                        row["got"].clone(),
+                        row["used"].clone(),
+                        row["why"].s()?,
+                    );
+                }
                 Ok(if entry["result"] == J::Null {
                     entry
                 } else {
@@ -816,6 +948,7 @@ fn step_run(
     let mut dispatch = |j: &J| runtime.evaluate(j, true);
     let name = action["name"].s()?;
     let version = action["version"].s()?;
+    let mut adjusted = Vec::new();
     let status = if dry {
         crate::validate::inputs(&step, planned)?;
         // job fields alone, so steps still waiting on `@` inputs get it too
@@ -860,6 +993,7 @@ fn step_run(
                 }
             }
             entry["result"] = r["result"].clone();
+            adjusted = r["adjusted"].list()?.to_vec();
             "cached"
         } else {
             if files.iter().any(|p| p.exists()) {
@@ -871,22 +1005,24 @@ fn step_run(
                 fs::create_dir_all(folder.join(d))?
             }
             let (result, mut resources) = crate::system::stage(|| {
-                if op == "forma" {
+                if let Some(reference) = &no_verdict {
+                    crate::system::adjusted(
+                        &format!("steps.{index}.only_if_pass"),
+                        st(reference),
+                        J::Null,
+                        "dependency_has_no_verdict",
+                    );
+                }
+                let result = if op == "forma" {
                     crate::forma::publish(&step, &product, &mut dispatch)
                 } else {
                     dispatch(&step)
-                }
+                };
+                // the stage's meter ends with it, so its rows are taken here
+                result.map(|r| (r, crate::system::take_adjusted()))
             });
-            eprintln!(
-                "{}",
-                obj([
-                    ("op", st(&op)),
-                    ("step", st(&id)),
-                    ("metrics", resources.clone())
-                ])
-                .dump()
-            );
-            let result = result.map_err(|e| format!("{name}/{version}/{id}: {e}"))?;
+            let (result, rows) = result.map_err(|e| format!("{name}/{version}/{id}: {e}"))?;
+            adjusted = rows;
             if !media && op != "forma" && op != "shot" {
                 save(&product, &result)?
             }
@@ -899,16 +1035,18 @@ fn step_run(
                 hashes[p.to_string_lossy().as_ref()] = st(&hash)
             }
             resources["receipt_hash_s"] = J::Num(begin.elapsed().as_secs_f64());
-            save(
-                &receipt,
-                &obj([
-                    ("sha256", st(&signature)),
-                    ("product", pathval(&product)),
-                    ("resources", resources),
-                    ("files", hashes),
-                    ("result", result.clone()),
-                ]),
-            )?;
+            let mut record = obj([
+                ("sha256", st(&signature)),
+                ("product", pathval(&product)),
+                ("resources", resources),
+                ("files", hashes),
+                ("result", result.clone()),
+            ]);
+            // a cache hit reports what the run that made the product adjusted
+            if !adjusted.is_empty() {
+                record["adjusted"] = arr(adjusted.clone());
+            }
+            save(&receipt, &record)?;
             if allow_queue {
                 crate::system::keep_receipt(&files, &receipt);
             }
@@ -917,13 +1055,16 @@ fn step_run(
         }
     };
 
-    let outcome = obj([
+    let mut outcome = obj([
         ("id", st(&id)),
         ("op", st(&op)),
         ("status", st(status)),
         ("product", pathval(&product)),
         ("receipt", pathval(&receipt)),
     ]);
+    if !adjusted.is_empty() {
+        outcome["adjusted"] = arr(adjusted);
+    }
     Ok((entry, outcome))
 }
 
@@ -970,6 +1111,29 @@ mod tests {
                 .to_string()
                 .contains("synchronous step cannot depend on async step @video")
         );
+        Ok(())
+    }
+    #[test]
+    fn only_if_takes_one_triple_or_a_list_and_names_the_accepted_shape() -> R<()> {
+        let steps = |c: &str| {
+            parse(format!(r#"[{{"id":"qa"}},{{"id":"x","only_if":{c}}}]"#).as_bytes())
+        };
+        let one = steps(r#"["@qa.result.n","<",3]"#)?;
+        let deps = graph(one.items()?)?;
+        assert_eq!(deps[1].iter().map(String::as_str).collect::<Vec<_>>(), ["qa"]);
+        let list = steps(r#"[["@qa.result.n",">=",1],["@qa.result.m","!=",0]]"#)?;
+        graph(list.items()?)?;
+        for bad in [
+            r#"["@qa.result.n","~",3]"#,
+            r#"["@qa.result.n","<","3"]"#,
+            r#"["qa.result.n","<",3]"#,
+            "[]",
+            r#""@qa""#,
+        ] {
+            let job = steps(bad)?;
+            let err = graph(job.items()?).unwrap_err().to_string();
+            assert!(err.contains("step x: only_if: expected"), "{bad}: {err}");
+        }
         Ok(())
     }
     #[test]

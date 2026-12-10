@@ -10,7 +10,6 @@ use crate::{
     math::V,
     model::{Model, World},
 };
-use std::collections::BTreeMap;
 
 /// Both 6-DOF solvers keep every step in memory, so a track must fit the job's working-memory
 /// budget (`--mem-mb`); that, not a fixed duration, is their length limit.
@@ -156,21 +155,6 @@ pub struct DynamicsOutput {
     pub kinetics: kinetics::KineticsReport,
 }
 
-pub fn parse_options(m: &Model, j: &J) -> R<(mass::MassPreset, BTreeMap<usize, f64>)> {
-    let preset = mass::MassPreset::parse(&j["mass_preset"])?;
-    let mut overrides = BTreeMap::new();
-    if j["density_overrides"] != J::Null {
-        for (name, val) in j["density_overrides"].obj()? {
-            let v = val.f()?;
-            if !v.is_finite() || v <= 0.0 {
-                return fail("density_overrides values must be positive numbers");
-            }
-            overrides.insert(m.id(name)?, v);
-        }
-    }
-    Ok((preset, overrides))
-}
-
 fn infer_primary_marker(
     m: &Model,
     worlds: &[World],
@@ -227,9 +211,8 @@ pub fn analyze(
     fps: f64,
     markers: &[(String, usize, V)],
 ) -> R<DynamicsOutput> {
-    let (preset, overrides) = parse_options(m, j)?;
     let rest = m.world(&m.rest);
-    let mass_model = mass::estimate(m, &rest, preset, &overrides);
+    let mass_model = mass::estimate(m, &rest, &mass::MassOptions::read(m, j)?);
     let exempt = kinetics::build_exempt_frames(j, cfg, worlds.len(), fps)?;
     let kin = kinetics::analyze_kinetics(m, j, cfg, worlds, fps, &mass_model, &exempt)?;
 
@@ -241,20 +224,20 @@ pub fn analyze(
     }
 
     let mut marker_reports = obj([]);
-    let mut primary_arc: Option<(String, usize, arc::ArcMetrics)> = None;
+    let mut primary_arc: Option<(String, arc::ArcMetrics)> = None;
     for (label, bone, offset) in &effective_markers {
         let pts: Vec<V> = worlds.iter().map(|w| w[*bone].pt(*offset)).collect();
         let metrics = arc::analyze_trajectory(&pts, fps, &exempt);
         marker_reports[label] = metrics.to_json();
         if primary_arc
             .as_ref()
-            .is_none_or(|(_, _, prev)| metrics.total_arc_m > prev.total_arc_m)
+            .is_none_or(|(_, prev)| metrics.total_arc_m > prev.total_arc_m)
         {
-            primary_arc = Some((label.clone(), *bone, metrics));
+            primary_arc = Some((label.clone(), metrics));
         }
     }
 
-    let arc_metrics_json = if let Some((label, _, primary)) = &primary_arc {
+    let arc_metrics_json = if let Some((label, primary)) = &primary_arc {
         let mut root = primary.to_json();
         root["primary_marker"] = st(label);
         if effective_markers.len() > 1 {
@@ -267,102 +250,6 @@ pub fn analyze(
 
     let mut patches = Vec::new();
     let n = worlds.len();
-    let total_s = (n.saturating_sub(1) as f64 / fps.max(1.0)).max(3.0 / fps.max(1.0));
-
-    if let Some((label, bone, primary)) = &primary_arc {
-        let bone_name = &m.names[*bone];
-        if primary.robotic_linear {
-            let [lo, hi] = primary
-                .active_window_frames
-                .unwrap_or([0, n.saturating_sub(1)]);
-            let mid = ((lo + hi) / 2).clamp(1.min(n.saturating_sub(1)), n.saturating_sub(1));
-            patches.push(obj([
-                ("op", st("game-timing")),
-                (
-                    "patch",
-                    obj([
-                        ("source_tell", num(lo)),
-                        ("source_hit", num(mid)),
-                        ("source_end", num(hi.max(mid))),
-                        (
-                            "timing",
-                            obj([
-                                ("tell_s", J::Num(total_s * 0.30)),
-                                ("hit_s", J::Num(total_s * 0.25)),
-                                ("recovery_s", J::Num(total_s * 0.45)),
-                            ]),
-                        ),
-                    ]),
-                ),
-                (
-                    "reason",
-                    st(&format!(
-                        "Robotic uniform spacing on '{label}' (uniformity={:.2}, peak/median={:.2}); remap timing with anticipation and follow-through.",
-                        primary.uniformity_index, primary.peak_to_median_spacing
-                    )),
-                ),
-            ]));
-            patches.push(obj([
-                ("op", st("clip-edit")),
-                (
-                    "patch",
-                    obj([
-                        ("interpolation", st("bezier")),
-                        (
-                            "deltas",
-                            arr([obj([
-                                ("bone", st(bone_name)),
-                                ("from_frame", num(lo)),
-                                ("to_frame", num(mid)),
-                                ("rot_deg", nums([0.0, 0.0, 0.0])),
-                                ("ease_in_f", num(3)),
-                                ("ease_out_f", num(4)),
-                            ])]),
-                        ),
-                    ]),
-                ),
-                (
-                    "reason",
-                    st(&format!(
-                        "Add anticipation curve and bezier easing to uniform linear arc on '{label}'."
-                    )),
-                ),
-            ]));
-        }
-
-        if let Some(kink) = primary.kink_frames.first() {
-            let from_f = kink.frame.saturating_sub(2);
-            let to_f = (kink.frame + 2).min(n.saturating_sub(1));
-            patches.push(obj([
-                ("op", st("clip-edit")),
-                (
-                    "patch",
-                    obj([
-                        ("compress_tol_deg", J::Num(0.6)),
-                        (
-                            "deltas",
-                            arr([obj([
-                                ("bone", st(bone_name)),
-                                ("from_frame", num(from_f)),
-                                ("to_frame", num(to_f)),
-                                ("rot_deg", nums([0.0, 0.0, 0.0])),
-                                ("ease_in_f", num(2)),
-                                ("ease_out_f", num(2)),
-                            ])]),
-                        ),
-                    ]),
-                ),
-                (
-                    "reason",
-                    st(&format!(
-                        "Trajectory kink detected on '{label}' at frame {} (turn={:.1} deg, kappa={:.2}); smooth window [{from_f}..{to_f}].",
-                        kink.frame, kink.turn_deg, kink.curvature
-                    )),
-                ),
-            ]));
-        }
-    }
-
     let end_f = n.saturating_sub(1);
     let mut hit_protect_frames = Vec::new();
     if let Ok(list) = j["impact_frames"].items() {
@@ -521,93 +408,6 @@ pub fn analyze(
         }
     }
 
-    if kin.style_hint == "heavy_follow_through_deficit" {
-        let extra_s = ((kin.expected_follow_through_ms - kin.follow_through_ms) / 1000.0).max(0.15);
-        let hit_t = (kin.peak_momentum_frame as f64 / fps.max(1.0)).clamp(1.0 / fps, total_s);
-        let tell_s = (hit_t * 0.6).max(0.05);
-        let hit_s = (hit_t - tell_s).max(0.05);
-        let rec_s = ((total_s - hit_t) + extra_s).max(kin.expected_follow_through_ms / 1000.0);
-        let end_f = n.saturating_sub(1);
-        patches.push(obj([
-            ("op", st("game-timing")),
-            (
-                "patch",
-                obj([
-                    ("source_tell", num((tell_s * fps).round() as usize)),
-                    ("source_hit", num(kin.peak_momentum_frame)),
-                    ("source_end", num(end_f)),
-                    (
-                        "timing",
-                        obj([
-                            ("tell_s", J::Num(tell_s)),
-                            ("hit_s", J::Num(hit_s)),
-                            ("recovery_s", J::Num(rec_s)),
-                        ]),
-                    ),
-                ]),
-            ),
-            (
-                "reason",
-                st(&format!(
-                    "Heavy momentum follow-through deficit (ratio={:.2}, braking_torque={:.0} Nm); extend recovery duration for weighty deceleration.",
-                    kin.follow_through_ratio, kin.braking_torque_nm
-                )),
-            ),
-        ]));
-        if let Some(bone) = &kin.peak_distal_bone {
-            let from_f = kin.peak_momentum_frame;
-            let to_f = (from_f + ((extra_s * fps).ceil() as usize).max(4)).min(end_f.max(from_f));
-            patches.push(obj([
-                ("op", st("clip-edit")),
-                (
-                    "patch",
-                    obj([(
-                        "deltas",
-                        arr([obj([
-                            ("bone", st(bone)),
-                            ("from_frame", num(from_f)),
-                            ("to_frame", num(to_f)),
-                            ("rot_deg", nums([0.0, 0.0, 0.0])),
-                            ("ease_in_f", num(1)),
-                            ("ease_out_f", num(5)),
-                        ])]),
-                    )]),
-                ),
-                (
-                    "reason",
-                    st(&format!(
-                        "Extend heavy follow-through arc on '{bone}' over frames [{from_f}..{to_f}] instead of abrupt stop."
-                    )),
-                ),
-            ]));
-        }
-    }
-
-    if let Some(chain) = kin
-        .kinetic_chains
-        .iter()
-        .find(|c| matches!(c.pattern, "simultaneous_stiff" | "reversed"))
-        && chain.bones.len() >= 3
-    {
-        let mut weights = obj([]);
-        let last_idx = chain.bones.len() - 1;
-        for (idx, name) in chain.bones.iter().enumerate() {
-            let w = 1.0 - 0.25 * (idx as f64 / last_idx as f64);
-            weights[name] = J::Num(w);
-        }
-        patches.push(obj([
-            ("op", st("retarget")),
-            ("patch", obj([("bone_weights", weights)])),
-            (
-                "reason",
-                st(&format!(
-                    "Kinetic chain '{}' has {} timing (total lag {:.1} ms); stagger proximal-to-distal follow weights.",
-                    chain.name, chain.pattern, chain.total_delay_ms
-                )),
-            ),
-        ]));
-    }
-
     let pelvis_name = m
         .names
         .iter()
@@ -702,7 +502,7 @@ pub fn analyze(
         ]));
     }
 
-    let dynamics_json = kin.to_json(mass_model.summary_json(m));
+    let dynamics_json = kin.to_json(mass_model.summary_json(m, j["mass_detail"] == J::Bool(true)));
     Ok(DynamicsOutput {
         arc_metrics_json,
         dynamics_json,

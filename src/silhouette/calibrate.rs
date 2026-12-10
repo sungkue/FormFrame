@@ -41,6 +41,14 @@ pub fn calibrate(m: &Model, j: &J) -> R<J> {
     spec["source_frames"] = arr([num(video_frame)]);
     spec["cameras"] = cams.clone();
     let levels = pyramid(j)?;
+    // one panel's raster and score buffers at the finest level (the workspace estimate below)
+    let finest = *levels.last().unwrap();
+    crate::dynamics::check_track_size(
+        "calibrate-camera raster (side^2 px at the finest pyramid level)",
+        (finest * finest) as f64,
+        12,
+        "lower the pyramid sides",
+    )?;
     let mut params = BTreeMap::new();
     let mut reports = obj([]);
     let mut before = vec![];

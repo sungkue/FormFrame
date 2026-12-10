@@ -155,14 +155,49 @@ pub(crate) fn nearest(s: &[Sample], p: V, axis: usize, best: &mut (f64, Sample))
         nearest(b, p, (axis + 1) % 3, best)
     }
 }
+/// The `k` samples nearest `p` as (squared distance, sample), closest first; with `k` 1 the same
+/// sample `nearest` finds.
+fn nearest_k(s: &[Sample], p: V, axis: usize, k: usize, best: &mut Vec<(f64, Sample)>) {
+    if s.is_empty() {
+        return;
+    }
+    let mid = s.len() / 2;
+    let x = s[mid];
+    let d = x.p - p;
+    let dist = d.dot(d);
+    let full = best.len() == k;
+    if !full || dist < best[k - 1].0 {
+        let at = best.partition_point(|b| b.0 <= dist);
+        best.insert(at, (dist, x));
+        best.truncate(k);
+    }
+    let delta = d.a()[axis];
+    let (a, b) = (&s[..mid], &s[mid + 1..]);
+    let (a, b) = if delta > 0. { (a, b) } else { (b, a) };
+    nearest_k(a, p, (axis + 1) % 3, k, best);
+    if best.len() < k || delta * delta <= best[k - 1].0 {
+        nearest_k(b, p, (axis + 1) % 3, k, best)
+    }
+}
 struct Transfer<'a> {
     base: &'a Model,
     world: &'a crate::model::World,
     samples: Vec<Sample>,
     skin: usize,
+    /// request path of the attach entry, for errors
+    field: String,
+    neighbors: usize,
+    max_distance: f64,
+}
+/// Nearest-donor distance of every weight-transferred vertex, in base model world units.
+#[derive(Default)]
+struct Reach {
+    sum: f64,
+    max: f64,
+    count: usize,
 }
 impl<'a> Transfer<'a> {
-    fn new(base: &'a Model, world: &'a crate::model::World, a: &J) -> R<Self> {
+    fn new(base: &'a Model, world: &'a crate::model::World, a: &J, field: String) -> R<Self> {
         let filter = a["source_mesh"].s().ok().map(|s| base.id(s)).transpose()?;
         let mut samples = vec![];
         let mut skin = None;
@@ -193,8 +228,45 @@ impl<'a> Transfer<'a> {
             world,
             samples,
             skin: skin.unwrap(),
+            field,
+            neighbors: a["neighbors"].opt_u(1)?,
+            max_distance: a["max_distance"].opt_f(f64::INFINITY)?,
         })
     }
+    /// The donor weights of `p`: the nearest donor vertex's (`neighbors` 1), else the inverse-
+    /// distance blend of the `neighbors` nearest within `max_distance` (a donor at distance 0 alone).
+    fn weights_at(&self, p: V, reach: &mut Reach) -> R<(&crate::model::Mesh, Vec<(usize, f64)>)> {
+        let k = self.neighbors.min(self.samples.len());
+        let mut near = Vec::with_capacity(k);
+        nearest_k(&self.samples, p, 0, k, &mut near);
+        let d0 = near[0].0.sqrt();
+        if d0 > self.max_distance {
+            return fail(&format!(
+                "{}.max_distance: got {}, a prop vertex is {d0} from its nearest donor vertex (base model world units)",
+                self.field, self.max_distance
+            ));
+        }
+        reach.sum += d0;
+        reach.max = reach.max.max(d0);
+        reach.count += 1;
+        let source = &self.base.meshes[near[0].1.mesh];
+        if near.len() == 1 || d0 == 0. {
+            return Ok((source, source.weights[near[0].1.vertex].clone()));
+        }
+        // donors share one skin (checked in new), so joint indices agree across their meshes
+        let mut blend = std::collections::BTreeMap::<usize, f64>::new();
+        for (d2, s) in near {
+            let d = d2.sqrt();
+            if d > self.max_distance {
+                break;
+            }
+            for &(joint, w) in &self.base.meshes[s.mesh].weights[s.vertex] {
+                *blend.entry(joint).or_default() += w / d;
+            }
+        }
+        Ok((source, blend.into_iter().collect()))
+    }
+    #[allow(clippy::too_many_arguments)]
     fn bake(
         &self,
         doc: &mut J,
@@ -203,6 +275,7 @@ impl<'a> Transfer<'a> {
         mesh: &crate::model::Mesh,
         prop_world: &crate::model::World,
         placement: M,
+        reach: &mut Reach,
     ) -> R<()> {
         let (mut positions, mut normals, mut joints, mut weights) =
             (vec![], vec![], vec![], vec![]);
@@ -233,10 +306,7 @@ impl<'a> Transfer<'a> {
             }
             let placed = placement.mul(transform);
             let p = placed.pt(v);
-            let mut best = (f64::INFINITY, self.samples[0]);
-            nearest(&self.samples, p, 0, &mut best);
-            let source = &self.base.meshes[best.1.mesh];
-            let mut ws = source.weights[best.1.vertex].clone();
+            let (source, mut ws) = self.weights_at(p, reach)?;
             ws.sort_by(|a, b| b.1.total_cmp(&a.1));
             ws.truncate(4);
             let sum = ws.iter().map(|w| w.1).sum::<f64>();
@@ -374,14 +444,15 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     }
     let before = doc["materials"].list()?.len();
     let (mut primitives, mut rigid, mut weighted) = (0, 0, 0);
-    for a in j["attach"].list()? {
+    let mut reach = Reach::default();
+    for (ai, a) in j["attach"].list()?.iter().enumerate() {
         let prop = load(Path::new(a["model"].s()?))?;
         let parent = a["parent_bone"].s().ok().map(|n| base.id(n)).transpose()?;
         let tr = transform(a)?;
         let prefix = a["name"].s().unwrap_or("part");
         let transfer = if a["mode"].s().ok() == Some("weight_transfer") {
             weighted += 1;
-            Some(Transfer::new(&base, &world, a)?)
+            Some(Transfer::new(&base, &world, a, format!("attach.{ai}"))?)
         } else {
             rigid += 1;
             None
@@ -489,7 +560,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                         && key != "TANGENT"
                                 });
                             }
-                            t.bake(&mut doc, &mut bin, p, m, &pw, place)?;
+                            t.bake(&mut doc, &mut bin, p, m, &pw, place, &mut reach)?;
                             node["skin"] = num(t.skin);
                         }
                         primitives += 1;
@@ -517,7 +588,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         }
         crate::tick()?
     }
-    let result = obj([
+    let mut result = obj([
         (
             "nodes_added",
             num(doc["nodes"].list()?.len() - base.rest.len()),
@@ -533,6 +604,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             obj([("rigid", num(rigid)), ("weight_transfer", num(weighted))]),
         ),
     ]);
+    if reach.count > 0 {
+        result["transfer_distance_max"] = J::Num(reach.max);
+        result["transfer_distance_mean"] = J::Num(reach.sum / reach.count as f64);
+    }
     let out = crate::model::write_glb(doc, &bin, &[], Path::new(j["output"].s()?))?;
     Model::load(&out.tmp)?;
     out.finish()?;

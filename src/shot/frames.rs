@@ -37,10 +37,13 @@ struct FrameCtx<'a> {
     out: &'a Path,
     ext_passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>>,
     jsonl: Option<frame_probe::FrameProbe>,
-    allow: Vec<String>,
     first_probe: OnceLock<crate::contract_types::ProbeReport>,
     png_write_us: AtomicU64,
     volumetric_scale: f32,
+    /// `readability_report: true`: the per-frame readability analysis runs only then.
+    readability: bool,
+    /// `instances[].cpu_max_instances` per group: how many instances the CPU path draws at most.
+    cpu_instance_caps: Vec<usize>,
 }
 
 /// The shot's prepared extension render passes and the `(name, shot field)` of each one's hook.
@@ -117,7 +120,6 @@ pub(super) fn render(
         .ok()
         .map(frame_probe::FrameProbe::open)
         .transpose()?;
-    let allow = crate::contract_types::intent_allow(j);
     // The response probe judges the first frame only: one verdict per shot keeps the response small.
     let first_probe = std::sync::OnceLock::new();
     let mut movies = vec![];
@@ -155,10 +157,15 @@ pub(super) fn render(
         out: plan.out,
         ext_passes,
         jsonl,
-        allow,
         first_probe,
         png_write_us: AtomicU64::new(0),
         volumetric_scale,
+        readability: j["readability_report"] == J::Bool(true),
+        cpu_instance_caps: j["instances"]
+            .list()?
+            .iter()
+            .map(|g| g["cpu_max_instances"].opt_u(256))
+            .collect::<R<_>>()?,
     };
     let mut files = vec![];
     let mut readabilities = Vec::new();
@@ -310,9 +317,9 @@ fn render_gpu(
         lighting,
         ref ext_passes,
         ref jsonl,
-        ref allow,
         ref first_probe,
         volumetric_scale,
+        readability,
         ..
     } = *ctx;
     let Scene {
@@ -382,7 +389,7 @@ fn render_gpu(
             let gpu_out = gpu_out.unpack();
             let out_frame = gpu_out.frame;
             let time = out_frame as f64 / fps;
-            if gpu_out.is_impact_flash || !gpu_out.hero_mask.is_empty() {
+            if readability && (gpu_out.is_impact_flash || !gpu_out.hero_mask.is_empty()) {
                 let has_rgb_img = gpu_out
                     .images
                     .iter()
@@ -407,7 +414,6 @@ fn render_gpu(
                     rgb_im,
                     &gpu_out.hero_mask,
                     &gpu_out.z_nonzero,
-                    &allow,
                 ));
             }
             let mut map: std::collections::BTreeMap<String, Image> =
@@ -482,6 +488,8 @@ fn render_gpu(
     let need_pose2d = names.iter().any(|n| n == "pose2d");
     let mut queued_pose2d: std::collections::VecDeque<Option<Image>> =
         std::collections::VecDeque::new();
+    // start frames of the flashes / shockwaves the GPU skipped on a frame where a later one was active
+    let mut impacts_dropped: [std::collections::BTreeSet<usize>; 2] = Default::default();
     crate::parallel::ordered(
         count,
         frame_workspace,
@@ -528,8 +536,11 @@ fn render_gpu(
                 &ext_passes,
             )
         },
-        |_index, (gpu_in, pose2d)| {
+        |_index, (gpu_in, pose2d, dropped)| {
             crate::system::check_canceled()?;
+            for (all, frame_dropped) in impacts_dropped.iter_mut().zip(dropped) {
+                all.extend(frame_dropped);
+            }
             queued_pose2d.push_back(pose2d);
             for gpu_out in session.submit_frame(gpu_in)? {
                 let p2d = queued_pose2d.pop_front().unwrap_or(None);
@@ -541,6 +552,13 @@ fn render_gpu(
     for trailing in session.finish()? {
         let p2d = queued_pose2d.pop_front().unwrap_or(None);
         flush_gpu_output(trailing, p2d)?;
+    }
+    let whys = ["gpu_one_flash_per_frame", "gpu_one_shockwave_per_frame"];
+    for (all, why) in impacts_dropped.iter().zip(whys) {
+        if !all.is_empty() {
+            let start_frames = all.iter().map(|&sf| sf as f64);
+            crate::system::adjusted("impact_frames", nums(start_frames), J::Null, why);
+        }
     }
     Ok(())
 }
@@ -556,8 +574,8 @@ fn render_cpu(
         scene,
         world,
         ref jsonl,
-        ref allow,
         ref first_probe,
+        ref cpu_instance_caps,
         ..
     } = *ctx;
     let Scene {
@@ -566,8 +584,20 @@ fn render_cpu(
         ref render_names,
         ref film,
         ref actors,
+        ref instance_groups,
         ..
     } = *scene;
+    for (gi, (ig, &cap)) in instance_groups.iter().zip(cpu_instance_caps).enumerate() {
+        let drawn = cpu_instances(&ig.items, cap).count();
+        if drawn < ig.items.len() {
+            crate::system::adjusted(
+                &format!("instances.{gi}"),
+                num(ig.items.len()),
+                num(drawn),
+                "cpu_instance_cap",
+            );
+        }
+    }
     let World { start, end, .. } = *world;
     let count = end - start + 1;
     let frame_workspace = (film.working_bytes(w, h, &render_names)
@@ -594,7 +624,6 @@ fn render_cpu(
                     rgb_im,
                     &rendered.hero_mask,
                     &rendered.z,
-                    &allow,
                 ));
             }
             let images = rendered.images;
@@ -639,7 +668,6 @@ fn render_cpu(
                         rgb_im,
                         &frame.hero_mask,
                         &frame.z,
-                        &allow,
                     ));
                 }
                 if let (Some(pr), Some((_, image))) =
@@ -813,7 +841,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), film.pbr));
         let ext_view = crate::ext::RenderViewUniforms {
             // the GPU path's frame time (`vfx_t`), so both renderers hand passes the same clock
-            time: if has_ramp { sim_t } else { time } as f32,
+            time: clock.world_at(time) as f32,
             frame: f,
             width: sw,
             height: sh,
@@ -1032,7 +1060,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         });
         node_offset += 1;
     }
-    push_instances(instance_groups, view, &mut node_offset, &mut geometry);
+    push_instances(instance_groups, &ctx.cpu_instance_caps, view, &mut node_offset, &mut geometry);
     if !geometry.is_empty() {
         draw(
             &mut frame, &geometry, view, style, &film, center, radius, lo[1],
@@ -1046,7 +1074,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         }
     }
     frame.draw_ghost_trails(&actors, &effects, view, f, start, fps, &clock);
-    let vfx_t = if has_ramp { clock.at(time) } else { time };
+    let vfx_t = clock.world_at(time);
     effects.draw(
         i,
         vfx_t,
@@ -1083,6 +1111,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         &geometry,
         style,
         &effects.impacts,
+        ctx.readability,
     );
     if fp_cfg.show_gizmo
         && let Some(Some(fp_v)) = fp_views.get(i)
@@ -1118,15 +1147,22 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     Ok(frame)
 }
 
+/// The instances of a group the CPU path draws: every `len / cap`-th one, at most `cap` (`instances[].cpu_max_instances`).
+fn cpu_instances(
+    items: &[crate::environment::InstanceItem],
+    cap: usize,
+) -> impl Iterator<Item = &crate::environment::InstanceItem> {
+    items.iter().step_by((items.len() / cap).max(1)).take(cap)
+}
+
 fn push_instances<'g>(
     instance_groups: &'g [crate::environment::InstanceGroupBuilt],
+    caps: &[usize],
     view: View,
     node_offset: &mut usize,
     geometry: &mut Vec<Geometry<'g>>,
 ) {
-    const CPU_MAX_INSTANCES_PER_GROUP: usize = 256;
-    for ig in instance_groups {
-        let step = (ig.items.len() / CPU_MAX_INSTANCES_PER_GROUP).max(1);
+    for (ig, &cap) in instance_groups.iter().zip(caps) {
         let pworld = ig.model.world(&ig.model.rest);
         let rest_meshes: Vec<(Vec<V>, Vec<V>, f64)> = ig
             .model
@@ -1134,13 +1170,7 @@ fn push_instances<'g>(
             .iter()
             .map(|m| (m.skin(&pworld), m.skin_normals(&pworld), m.winding(&pworld)))
             .collect();
-        for (ii, item) in ig
-            .items
-            .iter()
-            .step_by(step)
-            .take(CPU_MAX_INSTANCES_PER_GROUP)
-            .enumerate()
-        {
+        for (ii, item) in cpu_instances(&ig.items, cap).enumerate() {
             let m = &item.mat;
             let tint = item.tint_seed;
             let has_tint = (tint[0] - 1.0).abs() > 1e-4

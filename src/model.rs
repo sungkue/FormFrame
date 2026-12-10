@@ -284,24 +284,39 @@ impl Model {
     pub fn rig(p: &Path) -> R<Self> {
         Self::open(p, false)
     }
+    /// Refuses a load whose read buffers (`raw` bytes) plus the parsed tree of its `json` bytes
+    /// exceed the working-memory budget (`--mem-mb`). The tree estimate is the `J` footprint of
+    /// glTF JSON, mostly short keys and numbers; decoded mesh arrays come after and are not counted.
+    pub(crate) fn check_load_budget(p: &Path, raw: u64, json: u64) -> R<()> {
+        const TREE_BYTES_PER_JSON_BYTE: u64 = 8;
+        let need = raw + json * TREE_BYTES_PER_JSON_BYTE;
+        let budget = crate::system::mem_budget_bytes() as u64;
+        if need > budget {
+            let mb = |b: u64| b as f64 / (1 << 20) as f64;
+            return fail(&format!(
+                "{}: loading needs about {:.0} MB ({raw} B read + {json} B JSON x{TREE_BYTES_PER_JSON_BYTE} parsed), over the {:.0} MB working-memory budget; raise --mem-mb",
+                p.display(),
+                mb(need),
+                mb(budget)
+            ));
+        }
+        Ok(())
+    }
     fn open(p: &Path, mesh: bool) -> R<Self> {
         let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        if f.metadata()?.len() > 128 << 20 {
-            return fail("model exceeds 128 MiB");
-        };
+        let file_len = f.metadata()?.len();
         let mut header = [0; 20];
         f.read_exact(&mut header)?;
         let (mut doc, bin) = if &header[..4] == b"glTF" {
             if u32le(&header[4..]) != 2
-                || u32le(&header[8..]) as u64 != f.metadata()?.len()
+                || u32le(&header[8..]) as u64 != file_len
                 || &header[16..] != b"JSON"
             {
                 return fail("invalid GLB header");
             }
-            let mut jb = vec![0; u32le(&header[12..]).min(16 << 20)];
-            if jb.len() != u32le(&header[12..]) {
-                return fail("GLB JSON too large");
-            }
+            let json_len = u32le(&header[12..]);
+            Self::check_load_budget(p, file_len, json_len as u64)?;
+            let mut jb = vec![0; json_len];
             f.read_exact(&mut jb)?;
             let mut chunk = [0; 8];
             f.read_exact(&mut chunk)?;
@@ -309,14 +324,18 @@ impl Model {
                 return fail("missing GLB BIN");
             }
             let bin_len = u32le(&chunk);
-            if bin_len > (128 << 20) {
-                return fail("GLB BIN exceeds 128 MiB");
+            let left = file_len.saturating_sub(28 + json_len as u64);
+            if bin_len as u64 > left {
+                return fail(&format!(
+                    "invalid GLB: BIN chunk of {bin_len} B, {left} B left in the file"
+                ));
             }
             let mut bin = vec![0u8; bin_len];
             f.read_exact(&mut bin)?;
             (parse(&jb)?, bin)
         } else {
-            (parse(&read_file(p, 16 << 20)?)?, vec![])
+            Self::check_load_budget(p, file_len, file_len)?;
+            (parse(&read_file(p, file_len)?)?, vec![])
         };
         if doc["asset"]["version"].s()? != "2.0" {
             return fail("expected glTF 2.0");

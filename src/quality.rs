@@ -562,18 +562,52 @@ impl GateAccum {
 
 const THRESHOLDS: &[u8] = include_bytes!("../profiles/thresholds.json");
 
+/// The bundled table with each key of the request's `thresholds` replacing that key; a null entry
+/// leaves the metric unrated.
 fn load_thresholds(j: &J) -> R<J> {
-    if j["thresholds"] == J::Null {
-        parse(THRESHOLDS)
+    let mut table = parse(THRESHOLDS)?;
+    if j["thresholds"] != J::Null {
+        let request = crate::input_doc(j, "thresholds")?;
+        for (k, v) in request.obj()? {
+            table[k.as_str()] = v.clone();
+        }
+    }
+    Ok(table)
+}
+
+/// The `warn` bound of a `score` metric in the job's merged table, None when unrated. A solver op
+/// judges its own result by it, so what it reports as reached is what a later `score` passes.
+pub(crate) fn warn_bound_in(j: &J, metric: &str) -> R<Option<f64>> {
+    let table = load_thresholds(j)?;
+    let rule = &table[metric];
+    if *rule == J::Null {
+        Ok(None)
     } else {
-        crate::input_doc(j, "thresholds")
+        rule["warn"].f().map(Some)
     }
 }
 
-/// The bundled `warn` bound of a `score` metric. A solver op judges its own result by it, so what
-/// it reports as reached is what a later `score` passes.
+/// The bundled `warn` bound of a `score` metric.
 pub(crate) fn warn_bound(metric: &str) -> R<f64> {
-    parse(THRESHOLDS)?[metric]["warn"].f()
+    match warn_bound_in(&J::Null, metric)? {
+        Some(v) => Ok(v),
+        None => fail(&format!("no bundled {metric} bound")),
+    }
+}
+
+/// The worse of two verdicts; a status other than warn or fail (unmeasured, unrated,
+/// not_applicable) is no verdict.
+fn worse(a: &'static str, b: &str) -> &'static str {
+    let rank = |s: &str| match s {
+        "fail" => 2,
+        "warn" => 1,
+        _ => 0,
+    };
+    match rank(a).max(rank(b)) {
+        2 => "fail",
+        1 => "warn",
+        _ => "pass",
+    }
 }
 
 mod score_input;
@@ -631,44 +665,35 @@ pub fn score_with_loader(
             &mut metrics,
         )?;
     }
-    let (overall, results, mut patches) = rate_metrics(
-        j,
-        &s.cfg,
-        &s.thresholds,
-        s.fps,
-        s.clip.duration,
-        &metrics.peaks,
-        &peak_bones,
-        worst_limit,
-        worst_length,
-        s.floor,
-        s.expected,
-        s.game,
-    )?;
-    score_report::silhouette_patches(j, &detail, &mut patches)?;
-    let dyn_out = crate::dynamics::analyze(m, j, &s.cfg, &worlds, s.fps, &s.dyn_markers)?;
-    // allow_penetration: interpenetration is the intended performance (stab, face buried in hands);
-    // pairs stay listed in `mesh_penetrations` but never fail, gate, or get patches.
-    let allow_penetration = score_input::qa_flag(j, &s.cfg, "allow_penetration")?;
-    let has_mesh_pen_fail = !allow_penetration && !geo.mesh_pen_aggs.is_empty();
-    let has_grip_fail = geo.grip_summaries.iter().any(|g| g.status == "FAIL");
-    let mesh_pen_strict = s.gate_mode || j["mesh_penetration"] != J::Null;
-    let effective_overall = if (mesh_pen_strict && has_mesh_pen_fail) || has_grip_fail {
-        "fail"
+    // kinetics reads its detection limits from the request `thresholds`; hand it the merged table
+    let merged;
+    let dyn_job = if j["thresholds"] == J::Null {
+        j
     } else {
-        overall
+        merged = {
+            let mut c = j.clone();
+            c["thresholds"] = s.thresholds.clone();
+            c
+        };
+        &merged
     };
+    let dyn_out = crate::dynamics::analyze(m, dyn_job, &s.cfg, &worlds, s.fps, &s.dyn_markers)?;
+    score_report::kinetic_peaks(&dyn_out.kinetics, &mut metrics);
+    let (mut status, results, mut patches) =
+        rate_metrics(j, &s, &metrics.peaks, &peak_bones, worst_limit, worst_length)?;
+    score_report::silhouette_patches(j, &detail, &mut patches)?;
 
-    // Build unified QA issues list (shared by VLM crop assist & Gate mode)
+    // One issue list for crops and the gate report; an issue is kept only while its metric rates
+    // warn or fail, so both output modes carry the same verdict.
     let mut gate_issues: Vec<crate::gate::GateIssue> = gate_acc.issues.into_values().collect();
     score_report::contact_issues(
         &geo.mesh_pen_aggs,
         &geo.grip_summaries,
-        allow_penetration,
+        &geo.grip_specs,
+        s.allow_penetration,
         &mut gate_issues,
-        &mut patches,
     );
-    let has_fall = score_report::motion_issues(
+    score_report::motion_issues(
         m,
         &s,
         &worlds,
@@ -677,52 +702,52 @@ pub fn score_with_loader(
         &metrics,
         &mut gate_issues,
     );
+    gate_issues.retain_mut(|i| score_report::rate_issue(&results, &s.thresholds, i));
     let rendered_crops =
         score_report::render_anomaly_crops(m, j, &s, &worlds, &mut gate_issues, load)?;
-    if s.gate_mode {
-        let (mut gate_overall, mut issues) = score_report::gate_status(
-            m,
-            j,
-            &s,
-            gate_issues,
-            &results,
-            effective_overall,
-            has_fall,
-        )?;
-        if let Some(reg) = crate::ext::current() {
-            for hook in reg.gate_hooks() {
-                for ev in hook.evaluate(m, j, s.fps, s.n)? {
-                    if let Some(issue) = ev.issue {
-                        if !matches!(gate_overall, "fail")
-                            && matches!(
-                                issue.metric.as_str(),
-                                "fsi_instability" | "cosmos_error" | "crowd_error"
-                            )
-                        {
-                            gate_overall = "fail";
-                        }
-                        issues.push(issue);
-                    }
+    let framing = if score_report::wants_framing_qa(j) {
+        let f = score_report::framing_qa(m, j, s.fps, s.n)?;
+        // framing-qa says ok (advisory) or PASS (gate) when clean; only warn and fail, in any case,
+        // are verdicts
+        status = worse(status, &f["status"].s().unwrap_or("").to_ascii_lowercase());
+        Some(f)
+    } else {
+        None
+    };
+    let mut events = Vec::new();
+    let mut hook_issues = Vec::new();
+    if let Some(reg) = crate::ext::current() {
+        for hook in reg.gate_hooks() {
+            for ev in hook.evaluate(m, j, s.fps, s.n)? {
+                events.extend(ev.summary);
+                if let Some(issue) = ev.issue {
+                    let level = match issue.metric.as_str() {
+                        "fsi_instability" | "cosmos_error" | "crowd_error" => "fail",
+                        _ => "warn",
+                    };
+                    status = worse(status, level);
+                    hook_issues.push(issue);
                 }
             }
         }
-
-        if !issues.is_empty() && gate_overall == "pass" {
-            gate_overall = "warn";
+    }
+    if s.gate_mode {
+        if let Some(f) = &framing {
+            score_report::framing_issues(f, &mut gate_issues);
         }
+        gate_issues.extend(hook_issues);
         return Ok(crate::gate::build_gate_report(
-            gate_overall,
+            status,
             [0, s.n.saturating_sub(1)],
-            issues,
+            gate_issues,
             crate::gate::max_issues(j),
         ));
     }
     let mut out = score_report::advisory_report(
-        m,
         j,
         &s,
         score_report::Advisory {
-            status: effective_overall,
+            status,
             patches,
             measured_metrics: metrics.peaks.len(),
             results,
@@ -731,26 +756,17 @@ pub fn score_with_loader(
             col_enabled: geo.col_cfg.enabled,
             mesh_pen_aggs: geo.mesh_pen_aggs,
             grip_summaries: geo.grip_summaries,
+            grip_specs: geo.grip_specs,
         },
     )?;
-    if let Some(reg) = crate::ext::current() {
-        let mut events = Vec::new();
-        for hook in reg.gate_hooks() {
-            for ev in hook.evaluate(m, j, s.fps, s.n)? {
-                if let Some(summary) = ev.summary {
-                    events.push(summary);
-                }
-                if let Some(issue) = ev.issue
-                    && out["status"].s().ok() == Some("pass")
-                {
-                    out["status"] = st("warn");
-                    let _ = issue;
-                }
-            }
-        }
-        if !events.is_empty() {
-            out["physics_events"] = arr(events);
-        }
+    if let Some(f) = framing {
+        out["framing_qa"] = f;
+    }
+    if !hook_issues.is_empty() {
+        out["extension_issues"] = arr(hook_issues.iter().map(score_report::issue_json));
+    }
+    if !events.is_empty() {
+        out["physics_events"] = arr(events);
     }
     if !rendered_crops.is_empty() {
         out["anomaly_crops"] = arr(rendered_crops);
@@ -796,6 +812,21 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     let mut prev = [None, None];
     let unit = j["meters_per_unit"].opt_f(1.)?;
     let gate_mode = crate::gate::is_gate(j);
+    // [warn, fail] per gate metric; a null entry never flags
+    let bounds = if gate_mode {
+        let t = load_thresholds(j)?;
+        let pair = |k: &str| -> R<[f64; 2]> {
+            Ok([
+                t[k]["warn"].opt_f(f64::INFINITY)?,
+                t[k]["fail"].opt_f(f64::INFINITY)?,
+            ])
+        };
+        [pair("pose_diff_deg")?, pair("marker_diff_cm")?]
+    } else {
+        [[f64::INFINITY; 2]; 2]
+    };
+    let [[bone_warn, bone_fail], [mark_warn, mark_fail]] = bounds;
+    let severity = |v: f64, warn: f64| if warn > 0. { v / warn } else { v };
     let mut gate_bones: Vec<(usize, Vec<usize>, Peak, [f64; 3])> = ids
         .iter()
         .map(|&id| (id, Vec::new(), Peak::default(), [0.0; 3]))
@@ -812,7 +843,7 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
             let angle = angle(local(m, &x, id), local(m, &y, id));
             bones[k].0 += angle;
             bones[k].1.see(angle, i);
-            if gate_mode && angle > 5.0 {
+            if gate_mode && angle > bone_warn {
                 gate_bones[k].1.push(i);
                 if angle > gate_bones[k].2.value {
                     gate_bones[k].2 = Peak {
@@ -827,7 +858,7 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
             let d = (mark(&x, mk) - mark(&y, mk)).len() * 100. * unit;
             paths[k].0 += d * d;
             paths[k].1.see(d, i);
-            if gate_mode && d > 5.0 {
+            if gate_mode && d > mark_warn {
                 gate_marks[k].1.push(i);
                 if d > gate_marks[k].2.value {
                     gate_marks[k].2 = Peak { value: d, frame: i };
@@ -851,38 +882,46 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
         let mut status = "pass";
         for (id, frames, pk, pos) in gate_bones {
             if !frames.is_empty() {
-                if pk.value > 25.0 {
-                    status = "fail";
-                } else if status == "pass" {
-                    status = "warn";
-                }
-                issues.push(crate::gate::GateIssue::target(
-                    "pose_diff_deg",
-                    &m.names[id],
-                    pk.value / 5.0,
-                    pk.value,
-                    pk.frame,
-                    frames,
-                    Some(pos),
-                ));
+                let (level, bound) = if pk.value > bone_fail {
+                    ("fail", bone_fail)
+                } else {
+                    ("warn", bone_warn)
+                };
+                status = worse(status, level);
+                issues.push(
+                    crate::gate::GateIssue::target(
+                        "pose_diff_deg",
+                        &m.names[id],
+                        severity(pk.value, bone_warn),
+                        pk.value,
+                        pk.frame,
+                        frames,
+                        Some(pos),
+                    )
+                    .with_threshold(bound),
+                );
             }
         }
         for (mk, frames, pk, pos) in gate_marks {
             if !frames.is_empty() {
-                if pk.value > 15.0 {
-                    status = "fail";
-                } else if status == "pass" {
-                    status = "warn";
-                }
-                issues.push(crate::gate::GateIssue::target(
-                    "marker_diff_cm",
-                    &m.names[mk.0],
-                    pk.value / 5.0,
-                    pk.value,
-                    pk.frame,
-                    frames,
-                    Some(pos),
-                ));
+                let (level, bound) = if pk.value > mark_fail {
+                    ("fail", mark_fail)
+                } else {
+                    ("warn", mark_warn)
+                };
+                status = worse(status, level);
+                issues.push(
+                    crate::gate::GateIssue::target(
+                        "marker_diff_cm",
+                        &m.names[mk.0],
+                        severity(pk.value, mark_warn),
+                        pk.value,
+                        pk.frame,
+                        frames,
+                        Some(pos),
+                    )
+                    .with_threshold(bound),
+                );
             }
         }
         return Ok(crate::gate::build_gate_report(
@@ -1067,21 +1106,20 @@ fn measure_fidelity(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Rates every measured metric against the merged table. Only warn and fail reach the overall
+/// verdict; unmeasured, unrated and not_applicable metrics are reported but never lower it.
 fn rate_metrics(
     j: &J,
-    cfg: &J,
-    thresholds: &J,
-    fps: f64,
-    duration: f64,
+    s: &score_input::Setup,
     peaks: &BTreeMap<&str, Peak>,
     peak_bones: &BTreeMap<&str, (f64, usize)>,
     worst_limit: (f64, usize),
     worst_length: (f64, usize, V),
-    floor: f64,
-    expected: Option<usize>,
-    game: Option<f64>,
 ) -> R<(&'static str, J, Vec<J>)> {
+    let (cfg, thresholds, fps) = (&s.cfg, &s.thresholds, s.fps);
+    // Only retarget writes clip qa metadata (clip-edit and silhouette-fit carry it on), so only such
+    // a clip has a retarget request that a retarget patch can re-run.
+    let from_retarget = s.clip.qa != J::Null;
     let mut patches = vec![];
     let mut results = obj([]);
     let mut overall = "pass";
@@ -1099,8 +1137,17 @@ fn rate_metrics(
         "bone_dir_error_deg",
         "silhouette_iou_pct",
         "silhouette_shift_px",
+        "mesh_penetration_cm",
+        "grip_failed_frames",
+        "fall",
+        "popping",
+        "floating",
+        "com_drift",
     ] {
-        if name.starts_with("silhouette_") && !peaks.contains_key(name)
+        // metrics that exist only when the request asks for them
+        if (name.starts_with("silhouette_")
+            || matches!(name, "mesh_penetration_cm" | "grip_failed_frames"))
+            && !peaks.contains_key(name)
             || name == "bone_dir_error_deg" && j["tracks"] == J::Null
             || name == "reproj_error_px" && j["views2d"] == J::Null
         {
@@ -1112,8 +1159,16 @@ fn rate_metrics(
         } else {
             obj([("value", J::Null)])
         };
+        let waived = match name {
+            "fall" | "com_drift" if s.allow_fall => Some("allow_fall"),
+            "mesh_penetration_cm" if s.allow_penetration => Some("allow_penetration"),
+            _ => None,
+        };
         let status = if name == "tell_hold_frames" && cfg["tell_frames"].u().ok() == Some(0) {
             entry["reason"] = st("the authored game timing has zero anticipation frames");
+            "not_applicable"
+        } else if let Some(flag) = waived {
+            entry["reason"] = st(flag);
             "not_applicable"
         } else if !peaks.contains_key(name) {
             "unmeasured"
@@ -1121,11 +1176,15 @@ fn rate_metrics(
             "unrated"
         } else {
             let x = peaks[name].value;
-            let warn = rule["warn"].f()?;
-            let fail = rule["fail"].f()?;
             let min = rule["direction"].s().unwrap_or("max") == "min";
+            let warn = rule["warn"].f()?;
+            // an entry without `fail` only warns
+            let fail = rule["fail"].opt_f(if min { f64::NEG_INFINITY } else { f64::INFINITY })?;
             if (min && fail > warn) || (!min && fail < warn) {
-                return crate::fail("inverted threshold bounds");
+                return crate::fail(&format!(
+                    "inverted threshold bounds: thresholds.{name} fail {fail} is on the passing side of warn {warn} (direction {})",
+                    if min { "min" } else { "max" }
+                ));
             }
             if if min { x < fail } else { x > fail } {
                 "fail"
@@ -1141,11 +1200,7 @@ fn rate_metrics(
         }
         entry["status"] = st(status);
         entry["threshold"] = rule.clone();
-        if status == "fail" {
-            overall = "fail"
-        } else if status != "pass" && status != "not_applicable" && overall == "pass" {
-            overall = "warn"
-        }
+        overall = worse(overall, status);
         if matches!(status, "fail" | "warn") {
             let frame = peaks[name].frame;
             if name == "silhouette_iou_pct" {
@@ -1205,7 +1260,7 @@ fn rate_metrics(
                 ]));
             }
             let hint = match name {
-                "joint_limit_excess_deg" => Some((
+                "joint_limit_excess_deg" if from_retarget => Some((
                     "retarget",
                     "clamp_limits",
                     J::Bool(true),
@@ -1214,28 +1269,22 @@ fn rate_metrics(
                         worst_limit.1
                     ),
                 )),
-                "apparel_penetration_cm" => Some((
+                "apparel_penetration_cm" if from_retarget => Some((
                     "retarget",
                     "resolve_apparel",
                     J::Bool(true),
                     format!("Push apparel outside the configured body at frame {frame}"),
                 )),
-                "jitter_m_s2" => Some((
+                "jitter_m_s2" if from_retarget => Some((
                     "retarget",
                     "rotation_sigma",
                     J::Num(1.5),
                     format!("Smooth rotation around acceleration peak at frame {frame}"),
                 )),
-                "foot_slide_cm" => Some((
-                    "contact-detect",
-                    "mode",
-                    st("plant_all"),
-                    format!("Rebuild plant windows for slide at frame {frame}"),
-                )),
-                "floor_penetration_cm" => Some((
+                "floor_penetration_cm" if from_retarget => Some((
                     "retarget",
                     "config",
-                    obj([("floor_y", J::Num(floor))]),
+                    obj([("floor_y", J::Num(s.floor))]),
                     format!("Apply the measured floor height during retarget at frame {frame}"),
                 )),
                 "bone_length_change_pct" => Some((
@@ -1249,9 +1298,10 @@ fn rate_metrics(
                     ])]),
                     format!("Restore rest length at peak frame {frame}"),
                 )),
-                "duration_error_pct" | "hit_error_f" | "tell_hold_frames" => {
-                    let end = game.unwrap_or(duration).max(3. / fps);
-                    let hit = expected
+                "duration_error_pct" | "hit_error_f" | "tell_hold_frames" if from_retarget => {
+                    let end = s.game.unwrap_or(s.clip.duration).max(3. / fps);
+                    let hit = s
+                        .expected
                         .map_or(end / 2., |f| f as f64 / fps)
                         .clamp(1. / fps, end - 1. / fps);
                     let tell = if name == "tell_hold_frames" {

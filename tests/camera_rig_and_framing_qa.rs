@@ -404,10 +404,6 @@ fn framing_qa_detects_weapon_tip_crop_and_mesh_penetration_under_5ms() {
         oob.iter().any(|s| s.get("role").as_str() == "weapon_tip"),
         "expected weapon_tip out-of-frame span: {oob:?}"
     );
-    assert!(
-        !r.get("suggested_patches").as_arr().is_empty(),
-        "expected pull-back suggested_patches: {r:?}"
-    );
 
     // 2. shot dry-run (passes: [], framing_qa: true) catching mesh & floor penetration + No Silent Override
     let pen_res = run_cli_checked(
@@ -476,6 +472,7 @@ fn framing_qa_detects_180_degree_line_of_action_violation() {
           ],
           "width": 320,
           "height": 180,
+          "line_of_action_rule": true,
           "cuts": [
             {"start_frame": 0, "end_frame": 5, "camera": {"pos": [0.0, 1.4, 3.2], "target": [0.0, 1.1, 0.0]}},
             {"start_frame": 0, "end_frame": 5, "camera": {"pos": [0.0, 1.4, -3.2], "target": [0.0, 1.1, 0.0]}}
@@ -490,7 +487,6 @@ fn framing_qa_detects_180_degree_line_of_action_violation() {
         loa[0].get("side_before").as_f64(),
         loa[0].get("side_after").as_f64()
     );
-    assert!(!br.get("suggested_patches").as_arr().is_empty());
 
     // 2. Safe multi-cut staying strictly on +Z side -> zero LOA violations
     let good = run_cli_checked(
@@ -589,23 +585,6 @@ fn framing_qa_multicut_uses_source_frames_and_cut_camera_for_patches() {
             .count(),
         1
     );
-
-    let worst = spans
-        .iter()
-        .map(|s| s.get("max_overshoot").as_f64())
-        .fold(0.0_f64, f64::max);
-    let scale = (1.12 + worst * 2.1).clamp(1.12, 3.0);
-    let camera = r.get("suggested_patches").as_arr()[0]
-        .get("patch")
-        .get("camera");
-    assert!(
-        (camera.get("distance").as_f64() - 3.2 * scale).abs() < 0.005,
-        "camera={camera:?}, scale={scale}"
-    );
-    assert!(
-        (camera.get("fov_deg").as_f64() - (35.0 * scale.sqrt()).min(75.0)).abs() < 0.005,
-        "camera={camera:?}, scale={scale}"
-    );
 }
 
 #[test]
@@ -669,16 +648,18 @@ fn framing_qa_multicut_splits_spans_and_uses_penetrating_camera() {
           ]
         }"#,
     );
-    let patches = result.get("result").get("suggested_patches").as_arr();
-    let pen = patches
+    // only the second cut's camera sits inside the head: its output frame is 1
+    let spans = result.get("result").get("mesh_penetration_spans").as_arr();
+    let pen = spans
         .iter()
-        .find(|p| {
-            p.get("reason")
-                .as_str()
-                .contains("Camera near plane penetrated")
-        })
-        .expect("expected penetration patch");
-    assert!((pen.get("patch").get("camera").get("distance").as_f64() - 1.8).abs() < 0.0001);
+        .find(|s| s.get("target").as_str() == "actor_0:head")
+        .expect("expected a head penetration span");
+    assert_eq!(
+        (pen.get("start_frame").as_f64(), pen.get("end_frame").as_f64()),
+        (1.0, 1.0),
+        "{spans:?}"
+    );
+    assert!(pen.get("camera_clearance_cm").as_f64().is_finite(), "{pen:?}");
 }
 
 fn test_dir(name: &str) -> PathBuf {

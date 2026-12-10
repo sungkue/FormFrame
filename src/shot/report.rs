@@ -70,18 +70,18 @@ pub(super) fn report(
         result["flight_solve_ms"] = J::Num(ms);
     }
     if renderer.is_gpu() {
-        // process-cumulative: a resident `serve` shows hits climbing across submits
+        // process-cumulative (a resident `serve` shows hits climbing across submits), so a metric
         let (sc, rc) = (
             crate::gpu::shader_cache::stats(),
             crate::gpu::resident_cache::stats(),
         );
-        result["gpu_cache"] = obj([
+        crate::system::set_gpu_cache(obj([
             ("shader_mem_hits", J::Num(sc.mem_hits as f64)),
             ("shader_disk_hits", J::Num(sc.disk_hits as f64)),
             ("shader_misses", J::Num(sc.misses as f64)),
             ("resident_hits", J::Num(rc.hits as f64)),
             ("resident_uploads", J::Num(rc.uploads as f64)),
-        ]);
+        ]));
         result["volumetric_scale"] = J::Num(rendered.volumetric_scale as f64);
     }
     if let Renderer::Cpu {
@@ -89,7 +89,21 @@ pub(super) fn report(
     } = renderer
     {
         result["renderer_fallback"] = st(reason);
+        // a cpu request keeps its renderer (the reason then names what CPU cannot draw)
+        let asked = j["renderer"]
+            .s()
+            .ok()
+            .unwrap_or_else(|| crate::system::default_renderer());
+        if asked != "cpu" {
+            crate::system::adjusted(
+                "renderer",
+                j["renderer"].clone(),
+                st("cpu"),
+                "renderer_fallback",
+            );
+        }
     }
+    film.report_scene(renderer.is_gpu(), &cameras.views, lo[1]);
     if let Some(Frames::Sequence { .. }) = plan.frames {
         crate::system::png_times(rendered.png_write_s, rendered.publish_s);
     }
@@ -102,20 +116,31 @@ pub(super) fn report(
         ]);
     }
     if j["readability_report"] == J::Bool(true) && !rendered.readabilities.is_empty() {
-        let vr = crate::readability::summarize(&rendered.readabilities);
-        crate::system::set_visual_readability(vr.clone());
+        let mut vr = crate::readability::summarize(&rendered.readabilities);
+        crate::readability::judge(&mut vr, &j["readability_thresholds"]);
         result["visual_readability"] = vr;
     }
     if let Some(r) = &rendered.probe {
         let mut r = r.clone();
-        let allow = crate::contract_types::intent_allow(j);
-        r.violations.extend(
-            subject_defocus(scene, world, cameras, renderer.is_gpu())
-                .filter(|v| !crate::contract_types::is_allowed(v.code, &allow)),
+        r.numbers
+            .extend(subject_defocus(scene, world, cameras, renderer.is_gpu()));
+        crate::probe::judge(
+            &mut r,
+            &j["probe_thresholds"],
+            &crate::contract_types::intent_allow(j),
         );
         result["probe"] = r.to_json()["probe"].clone();
     }
     if let Some(auto) = auto(scene, cameras) {
+        if auto["motion_blur_cut_frames"] != J::Null {
+            // the count is result.auto.motion_blur_cut_frames
+            crate::system::adjusted(
+                "lens.motion_blur",
+                j["lens"]["motion_blur"].clone(),
+                J::Null,
+                "camera_cut",
+            );
+        }
         result["auto"] = auto;
     }
     if let Some(tr) = vfx.effects.trigger_summary() {
@@ -226,15 +251,15 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
     (out != obj([])).then_some(out)
 }
 
-/// `SUBJECT_DEFOCUSED` on the first frame, the frame the rest of the probe judges: the DOF blur at the sharpest
-/// depth of the camera subject against its on-screen size. None without `dof`, with the subject out of frame, or
-/// under a first-person camera (it rides on the subject).
+/// `defocus_ratio` (`probe::defocus`) on the first frame, the frame the rest of the probe measures: the DOF blur at
+/// the sharpest depth of the camera subject against its on-screen size. None without `dof`, with the subject out of
+/// frame, or under a first-person camera (it rides on the subject).
 fn subject_defocus(
     scene: &Scene,
     world: &World,
     cameras: &Views,
     gpu: bool,
-) -> Option<crate::contract_types::ProbeViolation> {
+) -> Option<(&'static str, f64)> {
     let (film, view) = (&scene.film, cameras.views.first()?);
     let (distance, _) = film.dof()?;
     if scene.fp_cfg.active {
@@ -265,7 +290,7 @@ fn subject_defocus(
     }
     let focus = distance.unwrap_or(view.focus);
     let blur = film.dof_blur_px(focus, focus.clamp(lo[2], hi[2]), gpu)?;
-    crate::probe::subject_defocus(blur, size)
+    crate::probe::defocus(blur, size)
 }
 
 /// Solver outcomes (`ik_report`, `look_at_report`, `flight_6dof_report`, `motion_6dof_report`)

@@ -30,43 +30,42 @@ fn opposite(name: &str) -> Option<String> {
     None
 }
 
-/// Resample pose sequence according to piecewise-linear `[source_frame, output_frame]` pairs.
-fn retime_poses(m: &Model, poses: &[Vec<Tr>], spec: &J) -> R<Vec<Vec<Tr>>> {
-    let n = poses.len();
-    let mut keys: Vec<[f64; 2]> = Vec::new();
-    for item in spec.items()? {
-        let p = item.numbers::<2>()?;
-        if !p[0].is_finite() || !p[1].is_finite() || p[0] < 0.0 || p[1] < 0.0 {
-            return fail("retime frames must be non-negative");
+/// Piecewise-linear `retime` map: `[source_frame, output_frame]` pairs, both strictly increasing.
+struct Retime(Vec<[f64; 2]>);
+impl Retime {
+    fn parse(spec: &J, n: usize) -> R<Self> {
+        let mut keys: Vec<[f64; 2]> = Vec::new();
+        for item in spec.items()? {
+            let p = item.numbers::<2>()?;
+            if !p[0].is_finite() || !p[1].is_finite() || p[0] < 0.0 || p[1] < 0.0 {
+                return fail("retime frames must be non-negative");
+            }
+            if p[0] > (n.saturating_sub(1)) as f64 + 1e-6 {
+                return fail("retime source frame outside clip range");
+            }
+            if let Some(prev) = keys.last()
+                && (p[0] <= prev[0] || p[1] <= prev[1])
+            {
+                return fail("retime pairs must strictly increase");
+            }
+            keys.push(p);
         }
-        if p[0] > (n.saturating_sub(1)) as f64 + 1e-6 {
-            return fail("retime source frame outside clip range");
+        if keys.len() < 2 {
+            return fail("retime requires at least two [source, output] pairs");
         }
-        if let Some(prev) = keys.last()
-            && (p[0] <= prev[0] || p[1] <= prev[1])
-        {
-            return fail("retime pairs must strictly increase");
+        if keys[0][1] > 0.0 && keys[0][0] > 0.0 {
+            keys.insert(0, [0.0, 0.0]);
         }
-        keys.push(p);
+        Ok(Self(keys))
     }
-    if keys.len() < 2 {
-        return fail("retime requires at least two [source, output] pairs");
-    }
-    if keys[0][1] > 0.0 && keys[0][0] > 0.0 {
-        keys.insert(0, [0.0, 0.0]);
-    }
-    let last_out = keys.last().unwrap()[1].round() as usize;
-    let new_n = last_out + 1;
-    if new_n < 2 || new_n > 36001 || new_n.saturating_mul(m.rest.len()) > 1_000_000 {
-        return fail("retimed clip exceeds pose budget");
-    }
-    let mut out = Vec::with_capacity(new_n);
-    for f in 0..new_n {
-        let of = f as f64;
-        let src_f = if of <= keys[0][1] {
+    /// Source frame shown at output frame `of` (held before the first and after the last pair).
+    fn src(&self, of: f64) -> f64 {
+        let keys = &self.0;
+        let last = keys[keys.len() - 1];
+        if of <= keys[0][1] {
             keys[0][0]
-        } else if of >= keys.last().unwrap()[1] {
-            keys.last().unwrap()[0]
+        } else if of >= last[1] {
+            last[0]
         } else {
             let idx = keys
                 .partition_point(|k| k[1] <= of)
@@ -74,7 +73,35 @@ fn retime_poses(m: &Model, poses: &[Vec<Tr>], spec: &J) -> R<Vec<Vec<Tr>>> {
             let (a, b) = (keys[idx - 1], keys[idx]);
             let u = ((of - a[1]) / (b[1] - a[1]).max(1e-9)).clamp(0.0, 1.0);
             a[0] + (b[0] - a[0]) * u
-        };
+        }
+    }
+    /// First (fractional) output frame showing source frame `p`: 0 up to the first pair, infinite
+    /// past the last one (that part of the source is cut).
+    fn out(&self, p: f64) -> f64 {
+        let keys = &self.0;
+        if p <= keys[0][0] {
+            0.
+        } else if p > keys[keys.len() - 1][0] {
+            f64::INFINITY
+        } else {
+            let idx = keys
+                .partition_point(|k| k[0] < p)
+                .clamp(1, keys.len() - 1);
+            let (a, b) = (keys[idx - 1], keys[idx]);
+            a[1] + (b[1] - a[1]) * (p - a[0]) / (b[0] - a[0])
+        }
+    }
+}
+
+/// Resample the pose sequence through the retime map.
+fn retime_poses(m: &Model, poses: &[Vec<Tr>], r: &Retime) -> R<Vec<Vec<Tr>>> {
+    let n = poses.len();
+    let last_out = r.0[r.0.len() - 1][1].round();
+    pose_budget(last_out, m)?;
+    let new_n = last_out as usize + 1;
+    let mut out = Vec::with_capacity(new_n);
+    for f in 0..new_n {
+        let src_f = r.src(f as f64);
         let lo = (src_f.floor() as usize).min(n - 1);
         let hi = (lo + 1).min(n - 1);
         let u = (src_f - lo as f64).clamp(0.0, 1.0);
@@ -94,18 +121,15 @@ fn apply_smooth_spans(m: &Model, poses: &mut [Vec<Tr>], spans: &J) -> R<()> {
     for sp in spans.list()? {
         let (from, to) = range(sp, n)?;
         let sigma = sp["sigma"].opt_f(1.4)?;
-        if !(0.1..=12.0).contains(&sigma) {
-            return fail("smooth_spans sigma must be within 0.1..=12.0");
+        if sigma <= 0. {
+            return fail(&format!("smooth_spans sigma {sigma} must be > 0"));
         }
         let margin = sp["hit_protect_margin"].opt_u(1)?;
-        if margin > 10 {
-            return fail("hit_protect_margin must be 0..=10");
-        }
         let mut protected = BTreeSet::new();
         for hf in sp["hit_protect_frames"].list()? {
             let f = hf.u()?;
             if f < n {
-                for k in f.saturating_sub(margin)..=(f + margin).min(n - 1) {
+                for k in f.saturating_sub(margin)..=f.saturating_add(margin).min(n - 1) {
                     protected.insert(k);
                 }
             }
@@ -123,7 +147,7 @@ fn apply_smooth_spans(m: &Model, poses: &mut [Vec<Tr>], spans: &J) -> R<()> {
             for i in 0..n {
                 let mut xyz = V::default();
                 let mut w = 0.0;
-                for k in i.saturating_sub(radius)..=(i + radius).min(n - 1) {
+                for k in i.saturating_sub(radius)..=i.saturating_add(radius).min(n - 1) {
                     let sign = if input[i].dot(input[k]) < 0.0 {
                         -1.0
                     } else {
@@ -160,11 +184,26 @@ fn apply_smooth_spans(m: &Model, poses: &mut [Vec<Tr>], spans: &J) -> R<()> {
 }
 
 pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
+    retimed_metadata(src, clip, n, fps, None)
+}
+
+/// Source clip events and QA frames moved onto the `n` output frames at `fps`: rescaled from the
+/// source fps, then through the retime map when there is one.
+fn retimed_metadata(
+    src: &J,
+    clip: &Clip,
+    n: usize,
+    fps: f64,
+    retime: Option<&Retime>,
+) -> R<(J, J)> {
+    // Source frame position `p` (in output-fps frames) -> output frame position, and back.
+    let out = |p: f64| retime.map_or(p, |r| r.out(p));
+    let back = |k: usize| retime.map_or(k as f64, |r| r.src(k as f64));
     let mut events = src["extras"]["formframe_events"].clone();
     let mut qa = clip.qa.clone();
     if let J::Obj(_) = &events {
         let old = rate(&events["fps"], fps)?;
-        let frame = |i: usize| num(((i as f64 * fps / old).round() as usize).min(n - 1));
+        let frame = |i: usize| num((out(i as f64 * fps / old).round() as usize).min(n - 1));
         for k in ["tell_end_frame", "hit_frame"] {
             if let Ok(i) = events[k].u() {
                 events[k] = frame(i);
@@ -180,7 +219,7 @@ pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
                     let [a, b] = crate::timeline::pair(span)?;
                     // Match the nearest source frame used by contact-mask resampling.
                     let boundary =
-                        |f: usize| (((f as f64 - 0.5) * fps / old).ceil() as usize).min(n);
+                        |f: usize| (out((f as f64 - 0.5) * fps / old).ceil() as usize).min(n);
                     let lo = boundary(a);
                     let hi = boundary(b.saturating_add(1));
                     if lo < hi {
@@ -194,11 +233,11 @@ pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
         events["duration_s"] = J::Num((n - 1) as f64 / fps);
     }
     if let Ok(old) = qa["fps"].f()
-        && old != fps
+        && (old != fps || retime.is_some())
     {
         for k in ["hit_frame", "tell_frames"] {
             if let Ok(i) = qa[k].u() {
-                qa[k] = num(((i as f64 * fps / old).round() as usize).min(n - 1));
+                qa[k] = num((out(i as f64 * fps / old).round() as usize).min(n - 1));
             }
         }
         if let J::Arr(feet) = &mut qa["feet"] {
@@ -208,7 +247,7 @@ pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
                         && !values.is_empty()
                     {
                         foot[k] = arr((0..n).map(|i| {
-                            values[((i as f64 * old / fps).round() as usize).min(values.len() - 1)]
+                            values[((back(i) * old / fps).round() as usize).min(values.len() - 1)]
                                 .clone()
                         }));
                     }
@@ -220,16 +259,14 @@ pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
     Ok((events, qa))
 }
 
-/// Poses for frames 0..=last of every bone fit the clip budget.
+/// Poses for frames 0..=last of every bone fit the job's working-memory budget.
 fn pose_budget(last: f64, m: &Model) -> R<()> {
-    let max = crate::validate::MAX_FRAMES;
-    if last > max as f64 || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
-        return fail(&format!(
-            "clip-edit: last frame {last} with {} bones is over the pose budget (last frame <= {max}, frames x bones <= 1000000); shorten the clip or lower fps",
-            m.rest.len()
-        ));
-    }
-    Ok(())
+    crate::dynamics::check_track_size(
+        "clip-edit poses",
+        last + 1.,
+        m.rest.len() * std::mem::size_of::<Tr>(),
+        "shorten the clip or lower fps",
+    )
 }
 pub fn edit(m: &Model, j: &J) -> R<J> {
     if m.rest.is_empty() {
@@ -241,6 +278,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     if !has_source && !has_keyposes && !has_6dof {
         return fail("clip-edit requires source_clip, keyposes, or solve_6dof");
     }
+    crate::reach::check_modes(&j["reach_ik"])?;
     let fps = rate(&j["fps"], 30.)?;
     let mut max_morph_f = 0usize;
     for entry in j["morph_keys"].list()? {
@@ -265,6 +303,9 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let mut applied = vec![];
     let mut warnings = vec![];
     let mut keypose_ik_report = vec![];
+    let mut keypose_facing = None;
+    let mut stage_ms = std::collections::BTreeMap::new();
+    let t = std::time::Instant::now();
     let mut poses = if has_keyposes {
         let base_poses = if let Some(ref clip) = src_clip {
             let mut last = (clip.duration * fps).round().max(max_morph_f as f64);
@@ -297,6 +338,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             return fail("morph_keys exceed synthesized keyposes frame range");
         }
         applied.push(st("keyposes"));
+        keypose_facing = facing(m, &j["keyposes"], &syn)?;
         syn
     } else if has_source {
         let clip = src_clip.as_ref().unwrap();
@@ -330,10 +372,17 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         let n = (last as usize).max(1) + 1;
         vec![m.rest.clone(); n]
     };
-    if j["retime"] != J::Null {
-        poses = retime_poses(m, &poses, &j["retime"])?;
+    lap(&mut stage_ms, if has_keyposes { "keyposes" } else { "source" }, t);
+    let retime = if j["retime"] != J::Null {
+        let t = std::time::Instant::now();
+        let r = Retime::parse(&j["retime"], poses.len())?;
+        poses = retime_poses(m, &poses, &r)?;
         applied.push(st("retime"));
-    }
+        lap(&mut stage_ms, "retime", t);
+        Some(r)
+    } else {
+        None
+    };
     for entry in j["append_clips"].list()? {
         let clip = m.clip(entry["clip"].s()?)?;
         let count =
@@ -346,9 +395,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             continue;
         }
         let total = poses.len().saturating_add(count - usize::from(inertialize));
-        if total > 36001 || total.saturating_mul(m.rest.len()) > 1_000_000 {
-            return fail("clip exceeds pose budget");
-        }
+        pose_budget(total as f64 - 1., m)?;
         let mut appended: Vec<_> = (0..count)
             .map(|i| clip.pose(m, (i as f64 / fps).min(clip.duration)))
             .collect();
@@ -463,6 +510,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             )))
         }
     }
+    let mut look_at = None;
     if j["breathing"] != J::Null || j["idle_sway"] != J::Null || j["look_at"] != J::Null {
         let roles = crate::pose_synth::RigRoles::resolve(m);
         if crate::micro_motion::apply_breathing(m, &roles, &mut poses, fps, &j["breathing"])? {
@@ -471,7 +519,8 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if crate::micro_motion::apply_idle_sway(m, &roles, &mut poses, fps, &j["idle_sway"])? {
             applied.push(st("idle_sway"));
         }
-        if crate::micro_motion::apply_look_at(m, &roles, &mut poses, fps, &j["look_at"])? {
+        look_at = crate::micro_motion::look_at(m, &roles, &mut poses, fps, &j["look_at"])?;
+        if look_at.is_some() {
             applied.push(st("look_at"));
         }
     }
@@ -491,7 +540,9 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             return fail("solve_6dof.mode must be 'replace' or 'compose'");
         }
         let dur = (n.saturating_sub(1) as f64) / fps - spec["t0"].opt_f(0.0)?;
+        let t = std::time::Instant::now();
         let traj = crate::dynamics::solver6dof::solve(spec, fps, dur)?;
+        lap(&mut stage_ms, "solve_6dof", t);
         let frame_trs = traj.sample_frames(fps, n);
         for (pose, &tr) in poses.iter_mut().zip(&frame_trs) {
             if compose_mode == "compose" {
@@ -509,7 +560,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         None
     };
     let (mut events, mut qa) = match (&src_clip, src_anim) {
-        (Some(clip), Some(src)) => metadata(src, clip, n, fps)?,
+        (Some(clip), Some(src)) => retimed_metadata(src, clip, n, fps, retime.as_ref())?,
         _ => (J::Null, J::Null),
     };
     if j["mirror"] == J::Bool(true) {
@@ -569,9 +620,11 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     if !additive.is_empty() {
         applied.push(st("additive_layers"));
     }
-    let ik_report = crate::reach::apply_ik_targets(m, &mut poses, &j["ik_targets"], &mut warnings)?;
+    let t = std::time::Instant::now();
+    let ik_report = crate::reach::apply_ik_targets(m, &mut poses, &j["ik_targets"])?;
     if ik_report.is_some() {
         applied.push(st("ik_targets"));
+        lap(&mut stage_ms, "ik_targets", t);
     }
     if j["loop_blend_frames"] != J::Null {
         let count = j["loop_blend_frames"].u()?.min(n.saturating_sub(1));
@@ -596,7 +649,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     if bake_keys && j["reach_ik"].list()?.is_empty() {
         return fail("bake_to_clip requires non-empty reach_ik");
     }
-    let base = poses.clone();
+    let base = poses;
     let tolerance = if j["compress_tol_deg"] != J::Null {
         let deg = j["compress_tol_deg"].f()?;
         let meters = j["compress_tol_m"].opt_f(0.001)?;
@@ -620,9 +673,12 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if target >= width || !authored.insert((node, target)) {
             return fail("duplicate or invalid morph target");
         }
-        if width.saturating_mul(n) > 4000000 {
-            return fail("morph clip exceeds sample budget");
-        }
+        crate::dynamics::check_track_size(
+            "clip-edit morph_keys",
+            n as f64,
+            width * std::mem::size_of::<f32>(),
+            "key fewer morph targets or shorten the clip",
+        )?;
         let values = morph.entry(node).or_insert_with(|| {
             (0..n)
                 .flat_map(|f| {
@@ -675,24 +731,24 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             output.with_extension("reach_keys.json").display()
         ));
     }
-    let mut spec = j["reach_ik"].clone();
-    let mut corrections = Vec::new();
     let total_start = std::time::Instant::now();
     let mut temporary = TempAttempts(Vec::new());
-    let mut step = 0usize;
-    let (reach, reach_ms, physics_baked, before, after, gate, winner_poses, winner_path) = loop {
-        let attempt_start = std::time::Instant::now();
-        poses = base.clone();
+    let mut attempt = |spec: &J, step: usize| -> R<Attempt> {
+        let mut poses = base.clone();
         let reach_t0 = std::time::Instant::now();
-        let reach = crate::reach::apply_reach(m, &mut poses, &spec, unit_cm)?;
+        let reach = crate::reach::apply_reach(m, &mut poses, spec, unit_cm)?;
         let reach_ms = reach_t0.elapsed().as_secs_f64() * 1e3;
-        let mut physics_baked = None;
-        let mut phys_warnings = Vec::new();
-        if j["bake_physics"] != J::Null {
-            let (report, ws) = crate::physics::bake_clip(m, &mut poses, fps, &j["bake_physics"])?;
-            physics_baked = Some(report);
-            phys_warnings = ws;
+        if reach.is_some() {
+            lap(&mut stage_ms, "reach_ik", reach_t0);
         }
+        let physics = if j["bake_physics"] != J::Null {
+            let t = std::time::Instant::now();
+            let baked = crate::physics::bake_clip(m, &mut poses, fps, &j["bake_physics"])?;
+            lap(&mut stage_ms, "bake_physics", t);
+            Some(baked)
+        } else {
+            None
+        };
         let path = if auto {
             let stem = output
                 .file_stem()
@@ -707,7 +763,8 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         } else {
             output.to_path_buf()
         };
-        let (before, after) = export_animation(
+        let t = std::time::Instant::now();
+        let keys = export_animation(
             m,
             j["clip"].s()?,
             fps,
@@ -723,93 +780,185 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
                 morph: morph.clone(),
             },
         )?;
+        lap(&mut stage_ms, "export", t);
         if auto {
             temporary.0.push(path.clone());
         }
         let gate = if j["verify_with_gate"] == J::Bool(true) {
+            let t = std::time::Instant::now();
             let mut gate_job = j.clone();
             gate_job["output"] = st(path.to_str().ok_or("invalid output path")?);
-            verify_gate(
+            let gate = verify_gate(
                 &gate_job,
                 fps,
                 reach.as_ref().map_or_else(Vec::new, |r| r.checks.clone()),
-            )?
+            )?;
+            lap(&mut stage_ms, "gate", t);
+            gate
         } else {
             J::Null
         };
-        if step > 0 {
-            let mut entries = Vec::new();
-            for entry in spec.list()? {
-                let id = entry["id"].s().unwrap_or("");
-                if entry["mode"].s().unwrap_or("hand_to_prop") == "hand_to_prop"
-                    && (entry["prop"] != J::Null || entry["prop_socket"] != J::Null)
-                {
-                    entries.push(obj([
-                        ("id", st(id)),
-                        (
-                            "palm_clearance_cm",
-                            J::Num(entry["palm_clearance_cm"].opt_f(0.)?),
-                        ),
-                        (
-                            "elbow_swivel_deg",
-                            J::Num(entry["elbow_swivel_deg"].opt_f(0.)?),
-                        ),
-                    ]));
+        Ok(Attempt {
+            spec: spec.clone(),
+            reach,
+            reach_ms,
+            physics,
+            keys,
+            gate,
+            poses,
+            path,
+        })
+    };
+    let mut spec = j["reach_ik"].clone();
+    let mut attempts = vec![attempt(&spec, 0)?];
+    let mut corrections = Vec::new();
+    let mut rejected = Vec::new();
+    let stop = if auto {
+        loop {
+            let last = &attempts[attempts.len() - 1];
+            if last.gate["status"].s().ok() == Some("PASS") {
+                break "pass";
+            }
+            let step = attempts.len();
+            if step > 3 {
+                break "step_limit";
+            }
+            let patches = reach_patches(
+                m,
+                &spec,
+                &j["reach_ik"],
+                &last.gate,
+                step,
+                n,
+                unit_cm,
+                &mut rejected,
+            )?;
+            if patches.is_empty() {
+                break "no_patch";
+            }
+            let before = measured(&last.gate)?;
+            let entries = spec.items()?;
+            let changes = arr(patches.iter().map(|p| {
+                obj([
+                    ("path", st(&format!("reach_ik.{}.{}", p.entry, p.field))),
+                    ("from", entries[p.entry][p.field].clone()),
+                    ("to", J::Num(p.to)),
+                    ("issue", st(p.issue)),
+                ])
+            }));
+            if let J::Arr(entries) = &mut spec {
+                for p in &patches {
+                    entries[p.entry][p.field] = J::Num(p.to);
                 }
             }
-            corrections.push(obj([
-                ("step", num(step)),
-                ("entries", arr(entries)),
-                ("gate_status", gate["status"].clone()),
-                ("ms", J::Num(attempt_start.elapsed().as_secs_f64() * 1e3)),
-            ]));
+            let t0 = std::time::Instant::now();
+            match attempt(&spec, step) {
+                Ok(a) => {
+                    let mut entries = Vec::new();
+                    for entry in spec.list()? {
+                        if entry["mode"].s().unwrap_or("hand_to_prop") == "hand_to_prop"
+                            && (entry["prop"] != J::Null || entry["prop_socket"] != J::Null)
+                        {
+                            entries.push(obj([
+                                ("id", st(entry["id"].s().unwrap_or(""))),
+                                (
+                                    "palm_clearance_cm",
+                                    J::Num(entry["palm_clearance_cm"].opt_f(0.)?),
+                                ),
+                                (
+                                    "elbow_swivel_deg",
+                                    J::Num(entry["elbow_swivel_deg"].opt_f(0.)?),
+                                ),
+                            ]));
+                        }
+                    }
+                    corrections.push(obj([
+                        ("step", num(step)),
+                        ("entries", arr(entries)),
+                        ("gate_status", a.gate["status"].clone()),
+                        ("ms", J::Num(t0.elapsed().as_secs_f64() * 1e3)),
+                        ("changes", changes),
+                        ("before", before),
+                        ("after", measured(&a.gate)?),
+                    ]));
+                    attempts.push(a);
+                }
+                // A later attempt never fails the job: the best attempt so far is returned.
+                Err(e) => {
+                    corrections.push(obj([
+                        ("step", num(step)),
+                        ("changes", changes),
+                        ("before", before),
+                        ("error", st(&e.to_string())),
+                    ]));
+                    break "attempt_failed";
+                }
+            }
         }
-        let passed = gate["status"].s().ok() == Some("PASS");
-        let retry =
-            auto && !passed && step < 3 && patch_reach(&mut spec, &j["reach_ik"], &gate, step + 1)?;
-        if !retry {
-            if auto && !passed {
-                let why = if step < 3 {
-                    "no palm_clearance_cm or elbow_swivel_deg step applies to its failures"
-                } else {
-                    "the 3 correction steps ran out"
-                };
-                warnings.push(st(&format!(
-                    "auto_apply_safe: the gate is still {} after {step} correction step(s): {why}; see gate.failures and suggested_patches",
-                    gate["status"].s().unwrap_or("not PASS")
-                )));
-            }
-            if reach.is_some() {
-                applied.push(st("reach_ik"));
-            }
-            if let Some(r) = &reach {
-                warnings.extend(r.warnings.iter().cloned());
-            }
-            if reach.is_some() && j["compress_tol_deg"] != J::Null {
-                warnings.push(st(
-                    "compress_tol_deg is lossy: reach_ik contact accuracy is no longer exact",
-                ));
-            }
-            if physics_baked.is_some() {
-                applied.push(st("bake_physics"));
-                warnings.extend(phys_warnings.iter().map(|w| st(w)));
-            }
-            break (
-                reach,
-                reach_ms,
-                physics_baked,
-                before,
-                after,
-                gate,
-                poses.clone(),
-                path,
-            );
-        }
-        step += 1;
+    } else {
+        ""
     };
+    // Best: a PASS gate, else the fewest gate failures, then the smallest summed cm failure, then the earliest.
+    let rank = |a: &Attempt| {
+        let failures = a.gate["failures"].list().unwrap_or(&[]);
+        let cm: f64 = failures
+            .iter()
+            .filter(|f| f["metric"].s().is_ok_and(|s| s.ends_with("_cm")))
+            .map(|f| f["max_val"].f().unwrap_or(0.))
+            .sum();
+        (a.gate["status"].s().ok() != Some("PASS"), failures.len(), cm)
+    };
+    let best = (0..attempts.len())
+        .min_by(|&a, &b| {
+            let (x, y) = (rank(&attempts[a]), rank(&attempts[b]));
+            x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.total_cmp(&y.2))
+        })
+        .unwrap_or(0);
+    let Attempt {
+        spec: used_spec,
+        reach,
+        reach_ms,
+        physics,
+        keys: (before, after),
+        gate,
+        poses: winner_poses,
+        path: winner_path,
+    } = attempts.swap_remove(best);
+    if reach.is_some() {
+        applied.push(st("reach_ik"));
+    }
+    if let Some(r) = &reach {
+        warnings.extend(r.warnings.iter().cloned());
+    }
+    if reach.is_some() && j["compress_tol_deg"] != J::Null {
+        warnings.push(st(
+            "compress_tol_deg is lossy: reach_ik contact accuracy is no longer exact",
+        ));
+    }
+    if let Some((_, ws)) = &physics {
+        applied.push(st("bake_physics"));
+        warnings.extend(ws.iter().map(|w| st(w)));
+    }
     let total_ms = total_start.elapsed().as_secs_f64() * 1e3;
     if auto {
         crate::system::publish(&winner_path, output)?;
+        for (i, (got, used)) in j["reach_ik"]
+            .list()?
+            .iter()
+            .zip(used_spec.list()?)
+            .enumerate()
+        {
+            for field in ["palm_clearance_cm", "elbow_swivel_deg"] {
+                if got[field] != used[field] {
+                    crate::system::adjusted(
+                        &format!("reach_ik.{i}.{field}"),
+                        got[field].clone(),
+                        used[field].clone(),
+                        "auto_apply_safe",
+                    );
+                }
+            }
+        }
     }
     let mut res = obj([
         ("frames", num(n)),
@@ -819,8 +968,17 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         ("warnings", arr(warnings)),
         ("applied_edits", arr(applied)),
         ("total_ms", J::Num(total_ms)),
+        (
+            "stage_ms",
+            J::Obj(
+                stage_ms
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), J::Num(v)))
+                    .collect(),
+            ),
+        ),
     ]);
-    if let Some(pb) = physics_baked {
+    if let Some((pb, _)) = physics {
         res["physics_baked"] = pb;
     }
     if let Some(s6) = solve_6dof_report {
@@ -830,7 +988,13 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         res["ik_report"] = r;
     }
     if !keypose_ik_report.is_empty() {
-        res["keypose_ik_report"] = arr(keypose_ik_report);
+        res["keypose_ik_report"] = keypose_misses(keypose_ik_report);
+    }
+    if let Some(f) = keypose_facing {
+        res["keypose_facing"] = f;
+    }
+    if let Some(r) = look_at {
+        res["look_at"] = r;
     }
     if let Some(r) = reach {
         if bake_keys {
@@ -841,38 +1005,24 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     }
     if auto {
         res["auto_corrections"] = arr(corrections);
+        res["auto_best_step"] = num(best);
+        res["auto_stop"] = st(stop);
+        if !rejected.is_empty() {
+            res["auto_rejected_patches"] = arr(rejected);
+        }
     }
     if gate != J::Null {
-        let mut patches = Vec::new();
-        for f in gate["failures"].list()? {
-            let metric = f["metric"].s().unwrap_or("");
-            let delta = match metric {
-                "grip_penetration_cm" => f["fix"]["palm_clearance_cm_delta"].f().ok(),
-                "mesh_penetration_cm" => f["max_val"].f().ok().map(|v| v + 0.3),
-                _ => None,
-            };
-            if let Some(delta) = delta {
-                let mut patch = obj([
-                    ("op", st("clip-edit")),
-                    ("issue", st(metric)),
-                    ("palm_clearance_cm_delta", J::Num(delta)),
-                    ("reason", st("advisory, scene untouched")),
-                ]);
-                if let Ok(target) = f["target"].s() {
-                    if j["reach_ik"].list()?.iter().enumerate().any(|(i, e)| {
-                        e["id"]
-                            .s()
-                            .map_or_else(|_| format!("reach_{i}"), str::to_owned)
-                            == target
-                    }) {
-                        patch["reach_id"] = st(target);
-                    }
-                }
-                patches.push(patch);
-            }
-        }
+        // The palm_clearance_cm the next auto_apply_safe step would set, as clip-edit request paths.
+        let patches = reach_patches(m, &used_spec, &j["reach_ik"], &gate, 1, n, unit_cm, &mut vec![])?;
         if !patches.is_empty() {
-            res["suggested_patches"] = arr(patches);
+            res["suggested_patches"] = arr(patches.iter().map(|p| {
+                obj([
+                    ("op", st("clip-edit")),
+                    ("issue", st(p.issue)),
+                    ("path", st(&format!("reach_ik.{}.{}", p.entry, p.field))),
+                    ("value", J::Num(p.to)),
+                ])
+            }));
         }
         res["gate"] = gate;
     }
@@ -922,44 +1072,187 @@ fn write_reach_keys(
     ]))
 }
 
-/// One `auto_apply_safe` micro step on the `reach_ik` spec; false when no entry could be patched.
-fn patch_reach(spec: &mut J, original: &J, gate: &J, step: usize) -> R<bool> {
+/// One reach_ik solve, physics bake and export (+ gate) of the clip; `auto_apply_safe` keeps each
+/// attempt and publishes the best.
+struct Attempt {
+    spec: J,
+    reach: Option<crate::reach::ReachOut>,
+    reach_ms: f64,
+    physics: Option<(J, Vec<String>)>,
+    keys: (usize, usize),
+    gate: J,
+    poses: Vec<Vec<Tr>>,
+    path: std::path::PathBuf,
+}
+
+/// One `reach_ik` field an `auto_apply_safe` step (or a suggested patch) sets.
+struct Patch {
+    entry: usize,
+    field: &'static str,
+    to: f64,
+    issue: &'static str,
+}
+
+/// `auto_apply_safe` step `step` (1..=3) from the gate of the clip `spec` made, per hand_to_prop
+/// prop / prop_socket entry: palm_clearance_cm += its grip penetration, else the deepest mesh
+/// penetration + 0.3 cm, by 0.2..1.5 cm; from step 2 also elbow_swivel_deg = the request value +5
+/// (step 2) or -5 (step 3). An entry whose patched form does not parse stays unpatched and is
+/// listed in `rejected`.
+#[allow(clippy::too_many_arguments)]
+fn reach_patches(
+    m: &Model,
+    spec: &J,
+    original: &J,
+    gate: &J,
+    step: usize,
+    n: usize,
+    unit_cm: f64,
+    rejected: &mut Vec<J>,
+) -> R<Vec<Patch>> {
     let failures = gate["failures"].list()?;
-    let mesh = failures
-        .iter()
-        .find(|f| f["metric"].s().ok() == Some("mesh_penetration_cm"))
-        .and_then(|f| f["max_val"].f().ok())
-        .map(|v| v + 0.3);
-    let mut patched = false;
-    if let J::Arr(entries) = spec {
-        for (i, entry) in entries.iter_mut().enumerate() {
-            if entry["mode"].s().unwrap_or("hand_to_prop") != "hand_to_prop"
-                || (entry["prop"] == J::Null && entry["prop_socket"] == J::Null)
-            {
-                continue;
-            }
-            let id = entry["id"]
-                .s()
-                .map_or_else(|_| format!("reach_{i}"), str::to_owned);
-            let grip = failures
-                .iter()
-                .find(|f| {
-                    f["metric"].s().ok() == Some("grip_penetration_cm")
-                        && f["target"].s().ok() == Some(id.as_str())
-                })
-                .and_then(|f| f["fix"]["palm_clearance_cm_delta"].f().ok());
-            let Some(delta) = grip.or(mesh) else { continue };
-            entry["palm_clearance_cm"] =
-                J::Num((entry["palm_clearance_cm"].opt_f(0.)? + delta.clamp(0.2, 1.5)).min(20.));
-            if step >= 2 {
-                let base = original.items()?[i]["elbow_swivel_deg"].opt_f(0.)?;
-                entry["elbow_swivel_deg"] =
-                    J::Num((base + if step == 2 { 5. } else { -5. }).clamp(-180., 180.));
-            }
-            patched = true;
+    let max_val = |metric: &str, target: Option<&str>| {
+        failures
+            .iter()
+            .find(|f| {
+                f["metric"].s().ok() == Some(metric)
+                    && target.is_none_or(|t| f["target"].s().ok() == Some(t))
+            })
+            .and_then(|f| f["max_val"].f().ok())
+    };
+    let mesh = max_val("mesh_penetration_cm", None).map(|v| v + 0.3);
+    let mut out = vec![];
+    for (i, entry) in spec.list()?.iter().enumerate() {
+        if entry["mode"].s().unwrap_or("hand_to_prop") != "hand_to_prop"
+            || (entry["prop"] == J::Null && entry["prop_socket"] == J::Null)
+        {
+            continue;
+        }
+        let id = entry["id"]
+            .s()
+            .map_or_else(|_| format!("reach_{i}"), str::to_owned);
+        let (issue, delta) = match (max_val("grip_penetration_cm", Some(id.as_str())), mesh) {
+            (Some(d), _) => ("grip_penetration_cm", d),
+            (None, Some(d)) => ("mesh_penetration_cm", d),
+            (None, None) => continue,
+        };
+        let mut fields = vec![(
+            "palm_clearance_cm",
+            entry["palm_clearance_cm"].opt_f(0.)? + delta.clamp(0.2, 1.5),
+        )];
+        if step >= 2 {
+            let base = original.items()?[i]["elbow_swivel_deg"].opt_f(0.)?;
+            fields.push((
+                "elbow_swivel_deg",
+                (base + if step == 2 { 5. } else { -5. }).clamp(-180., 180.),
+            ));
+        }
+        let mut patched = entry.clone();
+        for &(field, to) in &fields {
+            patched[field] = J::Num(to);
+        }
+        match crate::reach::check_entry(m, &patched, n, unit_cm) {
+            Ok(()) => out.extend(fields.into_iter().map(|(field, to)| Patch {
+                entry: i,
+                field,
+                to,
+                issue,
+            })),
+            Err(e) => rejected.extend(fields.into_iter().map(|(field, to)| {
+                obj([
+                    ("step", num(step)),
+                    ("path", st(&format!("reach_ik.{i}.{field}"))),
+                    ("value", J::Num(to)),
+                    ("error", st(&e.to_string())),
+                ])
+            })),
         }
     }
-    Ok(patched)
+    Ok(out)
+}
+
+/// Adds the milliseconds since `since` to `stage` of the result's `stage_ms`.
+fn lap(
+    stages: &mut std::collections::BTreeMap<&'static str, f64>,
+    stage: &'static str,
+    since: std::time::Instant,
+) {
+    *stages.entry(stage).or_default() += since.elapsed().as_secs_f64() * 1e3;
+}
+
+/// A table as `{cols, rows}`: the column names once, one array per row.
+fn columns(cols: &[&str], rows: impl IntoIterator<Item = J>) -> J {
+    obj([("cols", arr(cols.iter().map(|c| st(c)))), ("rows", arr(rows))])
+}
+
+/// `keyposes[].ik` rows (one per goal): the count of goals reached on every judged frame, and a
+/// row only for each goal clamped out of reach.
+fn keypose_misses(rows: Vec<J>) -> J {
+    const COLS: [&str; 5] = [
+        "keypose",
+        "frame",
+        "bones",
+        "unreachable_deficit_m",
+        "unreachable_frames",
+    ];
+    let (reached, missed): (Vec<J>, Vec<J>) =
+        rows.into_iter().partition(|r| r["target_reached"] == J::Bool(true));
+    let mut out = columns(&COLS, missed.iter().map(|r| arr(COLS.map(|c| r[c].clone()))));
+    out["reached"] = num(reached.len());
+    out
+}
+
+/// Model-space yaw (degrees about +Y, 0 = +Z, positive toward +X) of the rig's rest-pose forward
+/// carried by the root (as keyposes.root_rot_deg turns it) and the head, at each keypose that sets
+/// root_rot_deg, torso_tilt_deg or bone_rot_deg; None when none does.
+fn facing(m: &Model, keyposes: &J, poses: &[Vec<Tr>]) -> R<Option<J>> {
+    let mut keys = vec![];
+    for (k, key) in keyposes.list()?.iter().enumerate() {
+        if ["root_rot_deg", "torso_tilt_deg", "bone_rot_deg"]
+            .iter()
+            .any(|f| key[*f] != J::Null)
+        {
+            keys.push((k, key["frame"].u()?));
+        }
+    }
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let roles = crate::pose_synth::RigRoles::resolve(m);
+    let root = roles.root.or(roles.pelvis).unwrap_or(0);
+    let rest = m.world(&m.rest);
+    let yaw = |w: &World, b: usize| {
+        let f = (w[b].decomp().q * rest[b].decomp().q.inv()).rot(roles.forward);
+        J::Num(f.0.atan2(f.2).to_degrees())
+    };
+    let rows = keys.into_iter().map(|(k, f)| {
+        let w = m.world(&poses[f]);
+        arr([
+            num(k),
+            num(f),
+            yaw(&w, root),
+            roles.head.map_or(J::Null, |h| yaw(&w, h)),
+        ])
+    });
+    Ok(Some(columns(
+        &["keypose", "frame", "root_yaw_deg", "head_yaw_deg"],
+        rows,
+    )))
+}
+
+/// The gate's failing measurements: metric, target or pair, max_val.
+fn measured(gate: &J) -> R<J> {
+    Ok(arr(gate["failures"].list()?.iter().map(|f| {
+        let mut row = obj([
+            ("metric", f["metric"].clone()),
+            ("max_val", f["max_val"].clone()),
+        ]);
+        for k in ["target", "pair"] {
+            if f[k] != J::Null {
+                row[k] = f[k].clone();
+            }
+        }
+        row
+    })))
 }
 
 struct TempAttempts(Vec<std::path::PathBuf>);

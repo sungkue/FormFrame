@@ -1,6 +1,6 @@
 use crate::{
     R,
-    autorig::skeleton::{branch_of_bone, branches_incompatible},
+    autorig::skeleton::{branch_of, branch_report, branches_incompatible},
     fail,
     json::*,
 };
@@ -11,6 +11,8 @@ pub struct WeightEditReport {
     pub smoothed_passes: usize,
     pub max_influences: usize,
     pub mean_influences_per_vert: f64,
+    /// `isolate_branches: true` only: bones whose branch came from the caller or the fallback.
+    pub branch_source: J,
 }
 
 fn normalize_and_clamp(ws: &mut Vec<(usize, f64)>, max_influences: usize, min_weight: f64) {
@@ -82,10 +84,8 @@ fn apply_curve(
     mode: &str,
     strength: f64,
     only_bone: Option<usize>,
+    field: &str,
 ) -> R<usize> {
-    if !(0.0..=5.0).contains(&strength) {
-        return fail("falloff_curve strength must be 0..=5");
-    }
     match mode {
         "sharpen" => {
             let gamma = 1.0 + strength;
@@ -104,7 +104,15 @@ fn apply_curve(
             Ok(0)
         }
         "smooth" => {
-            let iters = strength.round().clamp(1.0, 10.0) as usize;
+            let iters = strength.round().max(1.0) as usize;
+            if strength.round() < 1.0 {
+                crate::system::adjusted(
+                    field,
+                    J::Num(strength),
+                    num(1),
+                    "smooth_runs_at_least_one_pass",
+                );
+            }
             for (mw, &tris) in mesh_weights.iter_mut().zip(tris_per_mesh.iter()) {
                 let nv = mw.len();
                 let mut adj = vec![BTreeSet::new(); nv];
@@ -153,27 +161,16 @@ pub fn apply_weight_edit(
     bone_names: &[String],
     bone_parents: &[Option<usize>],
     spec: &J,
+    branch_map: &J,
 ) -> R<WeightEditReport> {
     let has_spec = *spec != J::Null;
-    let max_influences = if has_spec {
-        spec["max_influences"].opt_u(4)?
-    } else {
-        4
-    };
-    if !(1..=4).contains(&max_influences) {
-        return fail("weight_edit.max_influences must be 1..=4");
-    }
-    let min_weight = if has_spec {
-        spec["min_weight"].opt_f(1e-4)?
-    } else {
-        1e-4
-    };
-    if min_weight < 0.0 || !min_weight.is_finite() {
-        return fail("weight_edit.min_weight must be >= 0");
-    }
+    // 1..=4 (JOINTS_0 is VEC4) and min_weight >= 0 are checked by the request schema
+    let max_influences = spec["max_influences"].opt_u(4)?;
+    let min_weight = spec["min_weight"].opt_f(1e-4)?;
 
     let mut isolated_verts = 0usize;
     let mut smoothed_passes = 0usize;
+    let mut branch_source = J::Null;
 
     if has_spec {
         // 1. falloff_curve FIRST (global + per_bone) so subsequent branch isolation isn't undone by smoothing
@@ -181,26 +178,45 @@ pub fn apply_weight_edit(
             let fc = &spec["falloff_curve"];
             if let Ok(mode) = fc["mode"].s() {
                 let strength = fc["strength"].opt_f(1.0)?;
-                smoothed_passes += apply_curve(mesh_weights, tris_per_mesh, mode, strength, None)?;
+                smoothed_passes += apply_curve(
+                    mesh_weights,
+                    tris_per_mesh,
+                    mode,
+                    strength,
+                    None,
+                    "weight_edit.falloff_curve.strength",
+                )?;
             }
             if fc["per_bone"] != J::Null {
                 for (bname, bspec) in fc["per_bone"].obj()? {
                     let bid = find_bone_idx(bone_names, bname)?;
                     let mode = bspec["mode"].s()?;
                     let strength = bspec["strength"].opt_f(1.0)?;
-                    smoothed_passes +=
-                        apply_curve(mesh_weights, tris_per_mesh, mode, strength, Some(bid))?;
+                    smoothed_passes += apply_curve(
+                        mesh_weights,
+                        tris_per_mesh,
+                        mode,
+                        strength,
+                        Some(bid),
+                        &format!("weight_edit.falloff_curve.per_bone.{bname}.strength"),
+                    )?;
                 }
             }
         }
 
         // 2. isolate_branches AFTER smoothing so contralateral weights stay clean
         if spec["isolate_branches"] == J::Bool(true) {
-            let branches: Vec<&'static str> =
-                bone_names.iter().map(|n| branch_of_bone(n)).collect();
+            let rows: Vec<_> = bone_names.iter().map(|n| branch_of(n, branch_map)).collect();
+            let branches: Vec<&str> = rows.iter().map(|r| r.0).collect();
+            branch_source = branch_report(
+                bone_names
+                    .iter()
+                    .map(String::as_str)
+                    .zip(rows.iter().map(|r| r.1)),
+            );
             for mw in mesh_weights.iter_mut() {
                 for vw in mw.iter_mut() {
-                    let mut b_sums: BTreeMap<&'static str, f64> = BTreeMap::new();
+                    let mut b_sums: BTreeMap<&str, f64> = BTreeMap::new();
                     for &(b, w) in vw.iter() {
                         *b_sums.entry(branches[b]).or_default() += w;
                     }
@@ -281,6 +297,7 @@ pub fn apply_weight_edit(
         } else {
             0.0
         },
+        branch_source,
     })
 }
 
@@ -309,7 +326,8 @@ mod tests {
             br#"{"isolate_branches":true,"falloff_curve":{"mode":"sharpen","strength":1.0},"max_influences":4}"#,
         )
         .unwrap();
-        let rep = apply_weight_edit(&mut weights, tris, &names, &parents, &spec).unwrap();
+        let rep =
+            apply_weight_edit(&mut weights, tris, &names, &parents, &spec, &J::Null).unwrap();
         assert_eq!(rep.isolated_verts, 2);
         // Contralateral leg influences removed
         assert!(!weights[0][0].iter().any(|&(b, _)| b == 2 || b == 4));

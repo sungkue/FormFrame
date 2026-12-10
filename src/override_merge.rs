@@ -64,7 +64,7 @@ pub fn set_path(j: &mut J, path: &str, v: J) -> bool {
     true
 }
 
-/// The one rule for every suggested patch (probe `suggested_patches`, explore cells, extension gate fixes): applied to
+/// The one rule for every patch made for a job (explore cells, extension gate fixes): applied to
 /// a copy of the job it was made for, each dotted path must exist there, must reach the render (no key track overrides
 /// it, see `keyed_over`), and the patched job must pass `validate`, the check the job itself passes at submit. Core
 /// passes `validate::request`; an extension passes its own parse, which knows its modes (pro-cosmos: `frame_keys`

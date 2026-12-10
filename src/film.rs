@@ -118,6 +118,8 @@ pub struct Film {
     ao_strength: f64,
     contact: bool,
     pub floor: bool,
+    /// `floor` was absent: the shadows-with-studio/dramatic rule chose it (`report_scene`).
+    floor_auto: bool,
     pub floor_y: Option<f64>,
     pub floor_color: Option<[f64; 3]>,
     pub pbr: bool,
@@ -267,50 +269,107 @@ fn color(j: &J, field: &str) -> R<[u8; 3]> {
     Ok(crate::color::parse(j, Space::Srgb8, field)?.map(|x| x.round() as u8))
 }
 pub fn hdr_options(j: &J) -> bool {
-    [
+    hdr_trigger(j).is_some()
+}
+/// The first field that runs only on the PBR path, or None.
+fn hdr_trigger(j: &J) -> Option<&'static str> {
+    const SET: [&str; 6] = [
         "look_preset",
         "tonemap_mode",
         "color_balance",
         "material_overrides",
         "point_lights",
         "spot_lights",
-    ]
-    .iter()
-    .any(|&k| j[k] != J::Null)
-        || j["contact_shadows"] == J::Bool(true)
-        || !matches!(j["ssr"], J::Null | J::Bool(false))
-        || !matches!(j["ssgi"], J::Null | J::Bool(false))
-        || !matches!(j["bloom"], J::Null | J::Bool(false))
-        || !matches!(j["outline"], J::Null | J::Bool(false))
-        || ["atmosphere", "lens", "grain", "vignette"]
-            .iter()
-            .any(|&k| configured(&j[k]).is_some())
-        || !matches!(j["aerial_fog"], J::Null | J::Bool(false))
-        || !matches!(j["god_rays"], J::Null | J::Bool(false))
-        || !matches!(j["terrain"], J::Null | J::Bool(false))
-        || !j["instances"].list().unwrap_or(&[]).is_empty()
-        || !matches!(j["cel_ramp"], J::Null | J::Bool(false))
-        || !matches!(j["ink_wash"], J::Null | J::Bool(false))
-        || !matches!(j["rim_light"], J::Null | J::Bool(false))
-        || !matches!(j["sss_wrap"], J::Null | J::Bool(false))
-        || j["default_lights"] == J::Bool(false)
-        || j["light_keys"].list().is_ok_and(|keys| {
-            keys.iter()
-                .any(|k| k["point_lights"] != J::Null || k["spot_lights"] != J::Null)
-        })
+    ];
+    const ON: [&str; 15] = [
+        "ssr",
+        "ssgi",
+        "bloom",
+        "outline",
+        "atmosphere",
+        "lens",
+        "grain",
+        "vignette",
+        "aerial_fog",
+        "god_rays",
+        "terrain",
+        "cel_ramp",
+        "ink_wash",
+        "rim_light",
+        "sss_wrap",
+    ];
+    let local_keys = j["light_keys"].list().is_ok_and(|keys| {
+        keys.iter()
+            .any(|k| k["point_lights"] != J::Null || k["spot_lights"] != J::Null)
+    });
+    SET.into_iter()
+        .find(|&k| j[k] != J::Null)
+        .or_else(|| ON.into_iter().find(|&k| configured(&j[k]).is_some()))
+        .or((j["contact_shadows"] == J::Bool(true)).then_some("contact_shadows"))
+        .or((!j["instances"].list().unwrap_or(&[]).is_empty()).then_some("instances"))
+        .or((j["default_lights"] == J::Bool(false)).then_some("default_lights"))
+        .or(local_keys.then_some("light_keys"))
+}
+/// What `quality` stands for when no other field is set (`tool preset`): film defaults the other fields
+/// override. `conditional` lists defaults that also depend on other fields.
+pub(crate) fn quality_fields(name: &str) -> R<J> {
+    let (enhanced, high) = quality_tier(name)?;
+    let bloom = if high {
+        obj([
+            ("radius", num(6)),
+            ("threshold", J::Num(0.85)),
+            ("intensity", J::Num(0.14)),
+        ])
+    } else {
+        J::Bool(false)
+    };
+    Ok(obj([
+        (
+            "fields",
+            obj([
+                ("lighting", st(if enhanced { "studio" } else { "legacy" })),
+                ("pbr", J::Bool(enhanced)),
+                ("tonemap", J::Bool(enhanced)),
+                ("shadows", J::Bool(enhanced)),
+                ("shadow_size", num(SHADOW_SIZE[usize::from(high)])),
+                ("ssao", J::Bool(high)),
+                ("contact_shadows", J::Bool(high)),
+                ("bloom", bloom),
+                ("floor", J::Bool(enhanced)),
+            ]),
+        ),
+        (
+            "conditional",
+            obj([
+                ("contact_shadows", st("only with shadows")),
+                (
+                    "floor",
+                    st("shadows and lighting studio, dramatic or absent; at the scene's lowest point"),
+                ),
+                ("shading", st("smooth under balanced or high or in shot, else flat")),
+            ]),
+        ),
+    ]))
+}
+/// Directional shadow map side in texels when `shadow_size` is absent: `[fast and balanced, high]`.
+const SHADOW_SIZE: [usize; 2] = [512, 1024];
+/// `(balanced or high, high)` for a `quality` name.
+fn quality_tier(name: &str) -> R<(bool, bool)> {
+    match name {
+        "fast" => Ok((false, false)),
+        "balanced" => Ok((true, false)),
+        "high" => Ok((true, true)),
+        _ => fail(&format!("quality: got {name:?}, expected fast, balanced or high")),
+    }
 }
 impl Film {
     pub fn new(j: &J, w: usize, h: usize) -> R<Self> {
+        let own = j;
         let declared = Declared::of(j);
         let j = apply_look_preset(j)?;
         let j = j.as_ref();
         let _ = flag(&j["default_lights"], true)?;
-        let quality = j["quality"].s().unwrap_or("fast");
-        let enhanced = matches!(quality, "balanced" | "high");
-        if !matches!(quality, "fast" | "high" | "balanced") {
-            return fail("unknown quality preset");
-        }
-        let high = quality == "high";
+        let (enhanced, high) = quality_tier(j["quality"].s().unwrap_or("fast"))?;
         let ss = j["ssaa"].opt_u(1)?;
         if !matches!(ss, 1 | 2) {
             return fail("ssaa must be 1 or 2");
@@ -326,10 +385,48 @@ impl Film {
             "hable" => ToneMode::Hable,
             _ => return fail("unknown tonemap_mode"),
         };
-        let advanced = hdr_options(j);
-        let tone = flag(&j["tonemap"], lighting != "legacy" || advanced)?;
+        // The shading path: `pbr` decides; absent, the first field below that asks for it does. A field the
+        // look_preset filled in is reported as the preset's.
+        let advanced = hdr_trigger(j);
+        let lit = (lighting != "legacy").then_some(if j["lighting"] == J::Null {
+            "quality"
+        } else {
+            "lighting"
+        });
+        let needs_pbr = (j["tonemap"] == J::Bool(true))
+            .then_some("tonemap")
+            .or((j["exposure"] != J::Null).then_some("exposure"))
+            .or(advanced);
+        let source = |field: &'static str| -> &'static str {
+            if own[field] == J::Null { "look_preset" } else { field }
+        };
+        let pbr = if j["pbr"] == J::Null {
+            let by = needs_pbr.or(lit);
+            if let Some(field) = by {
+                let why = format!("implied_by_{}", source(field));
+                crate::system::adjusted("pbr", J::Null, J::Bool(true), &why);
+            }
+            by.is_some()
+        } else {
+            let pbr = j["pbr"].flag()?;
+            if let Some(field) = needs_pbr.filter(|_| !pbr) {
+                let by = match source(field) {
+                    "look_preset" => "the look_preset's",
+                    _ => "the job's",
+                };
+                return fail(&format!(
+                    "pbr false conflicts with {by} {field}: {field} runs only on the PBR path; drop one"
+                ));
+            }
+            pbr
+        };
+        let tone_by = advanced.or(lit).filter(|_| pbr);
+        let tone = flag(&j["tonemap"], tone_by.is_some())?;
+        if let (J::Null, Some(field)) = (&j["tonemap"], tone_by) {
+            let why = format!("implied_by_{}", source(field));
+            crate::system::adjusted("tonemap", J::Null, J::Bool(true), &why);
+        }
         let contact = flag(&j["contact_shadows"], high && shadows)?;
-        let pbr = tone || lighting != "legacy" || j["exposure"] != J::Null || advanced;
         let exposure = j["exposure"].opt_f(1.)?;
         if exposure < 0. {
             return fail("exposure must be nonnegative");
@@ -410,8 +507,8 @@ impl Film {
             let a = f["start"].f()?;
             let b = f["end"].f()?;
             let density = f["density"].opt_f(0.0)?;
-            if b <= a || !(0.0..=8.).contains(&density) {
-                return fail("fog end must exceed start and density 0..=8");
+            if b <= a {
+                return fail(&format!("fog.end ({b}) must exceed fog.start ({a})"));
             }
             Some((color(&f["color"], "fog.color")?, a, b, density))
         } else {
@@ -424,9 +521,6 @@ impl Film {
                 let r = b["radius"].opt_u(6)?;
                 let t = b["threshold"].opt_f(0.85)?;
                 let i = b["intensity"].opt_f(if *b == J::Null { 0.14 } else { 0.35 })?;
-                if !(1..=64).contains(&r) || t < 0. || i < 0. {
-                    return fail("invalid bloom radius, threshold or intensity");
-                }
                 Some((t, i, r))
             }
         };
@@ -441,9 +535,6 @@ impl Film {
             // without either, the shot views focus at the camera.target distance (shot/views.rs FocusSource)
             let focus = d["focus_distance"].f().ok();
             let aperture = d["aperture"].opt_f(2.)?;
-            if focus.is_some_and(|v| v <= 0.) || aperture < 0. {
-                return fail("invalid focus distance or aperture");
-            }
             Some((focus, aperture))
         } else {
             None
@@ -455,11 +546,8 @@ impl Film {
                 if *v != J::Null {
                     b[i] = v.numbers::<3>()?.map(|c| c as f32);
                 }
-                if b[i]
-                    .iter()
-                    .any(|&c| !c.is_finite() || c < 0. || (i == 1 && c == 0.))
-                {
-                    return fail("invalid color_balance value");
+                if b[i].iter().any(|&c| !c.is_finite()) {
+                    return fail(&format!("color_balance.{key} must be finite"));
                 }
             }
             Some(b)
@@ -467,49 +555,26 @@ impl Film {
             None
         };
         let ao_strength = j["ao_strength"].opt_f(1.)?;
-        if !(0.0..=3.).contains(&ao_strength) {
-            return fail("ao_strength must be 0..=3");
-        }
         let ssr = match &j["ssr"] {
             J::Null | J::Bool(false) => None,
             J::Bool(true) => Some(0.75),
-            J::Num(v) => {
-                if !(0.0..=1.).contains(v) {
-                    return fail("ssr must be 0..=1");
-                }
-                if *v == 0. { None } else { Some(*v) }
-            }
+            J::Num(v) => (*v != 0.).then_some(*v),
             _ => return fail("invalid ssr value"),
         };
         let ssgi = match &j["ssgi"] {
             J::Null | J::Bool(false) => None,
             J::Bool(true) => Some(0.75),
-            J::Num(v) => {
-                if !(0.0..=2.).contains(v) {
-                    return fail("ssgi must be 0..=2");
-                }
-                if *v == 0. { None } else { Some(*v) }
-            }
+            J::Num(v) => (*v != 0.).then_some(*v),
             _ => return fail("invalid ssgi value"),
         };
         let ca = match &j["chromatic_aberration"] {
             J::Null => None,
-            J::Num(v) => {
-                if !(0.0..=5.).contains(v) {
-                    return fail("chromatic_aberration must be 0..=5");
-                }
-                if *v == 0. { None } else { Some(*v) }
-            }
+            J::Num(v) => (*v != 0.).then_some(*v),
             _ => return fail("invalid chromatic_aberration value"),
         };
         let sharpen = match &j["sharpen"] {
             J::Null => None,
-            J::Num(v) => {
-                if !(0.0..=1.).contains(v) {
-                    return fail("sharpen must be 0..=1");
-                }
-                if *v == 0. { None } else { Some(*v) }
-            }
+            J::Num(v) => (*v != 0.).then_some(*v),
             _ => return fail("invalid sharpen value"),
         };
         let vignette = if let Some(v) = configured(&j["vignette"]) {
@@ -520,9 +585,6 @@ impl Film {
             };
             let radius = v["radius"].opt_f(0.55)?;
             let softness = v["softness"].opt_f(0.45)?;
-            if !(0.0..=1.).contains(&strength) || radius < 0. || softness <= 0. {
-                return fail("invalid vignette strength, radius or softness");
-            }
             Some([strength, radius, softness].map(|x| x as f32))
         } else {
             None
@@ -530,9 +592,6 @@ impl Film {
         let grain = if let Some(v) = configured(&j["grain"]) {
             let strength = v["strength"].opt_f(0.02)?;
             let size = v["size"].opt_f(1.)?;
-            if !(0.0..=1.).contains(&strength) || size < 1. {
-                return fail("invalid grain strength or size");
-            }
             Some([strength as f32, size as f32])
         } else {
             None
@@ -573,17 +632,15 @@ impl Film {
                 let dry_brush = o["dry_brush"].opt_f(if ink { 0.45 } else { 0.0 })?;
                 let ink_noise = o["ink_noise"].opt_f(if ink { 0.35 } else { 0.0 })?;
                 let opacity = o["opacity"].opt_f(0.92)?;
-                if !(0.25..=12.0).contains(&width_px)
-                    || !(0.01..=5.0).contains(&depth_threshold)
-                    || !(0.05..=2.0).contains(&normal_threshold)
-                    || !(0.0..=3.0).contains(&curvature_strength)
-                    || !(0.0..=2.0).contains(&distance_falloff)
-                    || !(0.0..=1.0).contains(&light_taper)
-                    || !(0.0..=1.0).contains(&dry_brush)
-                    || !(0.0..=1.0).contains(&ink_noise)
-                    || !(0.0..=1.0).contains(&opacity)
-                {
-                    return fail("outline parameter out of documented range");
+                // the edge search steps `width_px` x the per-pixel scales, kept within 0.5..=10 px
+                let step = width_px.clamp(0.5, 10.0);
+                if step != width_px {
+                    crate::system::adjusted(
+                        "outline.width_px",
+                        J::Num(width_px),
+                        J::Num(step),
+                        "outline_step_range",
+                    );
                 }
                 Some(OutlineConfig {
                     ink,
@@ -623,15 +680,10 @@ impl Film {
                 let desaturate_mid = a["desaturate_mid"].opt_f(0.25)?;
                 let desaturate_far = a["desaturate_far"].opt_f(0.65)?;
                 let height_falloff = a["height_falloff"].opt_f(0.0)?;
-                if near_start < 0.0
-                    || mid_dist <= near_start
-                    || far_end <= mid_dist
-                    || !(0.0..=8.0).contains(&density)
-                    || !(0.0..=1.0).contains(&desaturate_mid)
-                    || !(0.0..=1.0).contains(&desaturate_far)
-                    || !(0.0..=2.0).contains(&height_falloff)
-                {
-                    return fail("invalid aerial_fog distances or density");
+                if mid_dist <= near_start || far_end <= mid_dist {
+                    return fail(&format!(
+                        "aerial_fog needs near_start < mid_dist < far_end: got {near_start}, {mid_dist}, {far_end}"
+                    ));
                 }
                 Some(AerialFogConfig {
                     near_start,
@@ -674,14 +726,6 @@ impl Film {
                 } else {
                     Some(g["light_pos"].numbers::<2>()?)
                 };
-                if !(0.0..=4.0).contains(&intensity)
-                    || !(0.75..=0.995).contains(&decay)
-                    || !(0.1..=2.0).contains(&density)
-                    || !(8..=64).contains(&samples)
-                    || !(0.0..=10.0).contains(&threshold)
-                {
-                    return fail("invalid god_rays parameter");
-                }
                 Some(GodRaysConfig {
                     intensity,
                     decay,
@@ -758,8 +802,8 @@ impl Film {
                     samples: 16,
                 }),
                 J::Num(v) => {
-                    if !v.is_finite() || !(0.0..=1.0).contains(v) {
-                        return fail("lens.radial_blur must be 0..=1");
+                    if !v.is_finite() {
+                        return fail("lens.radial_blur must be finite");
                     }
                     (*v > 0.0).then_some(RadialBlurConfig {
                         strength: *v as f32,
@@ -778,15 +822,12 @@ impl Film {
                     let inner_radius = rb["inner_radius"].opt_f(0.0)?;
                     let samples = rb["samples"].opt_u(16)?;
                     if !strength.is_finite()
-                        || !(0.0..=1.0).contains(&strength)
-                        || center
-                            .iter()
-                            .any(|c| !c.is_finite() || !(-1.0..=2.0).contains(c))
+                        || center.iter().any(|c| !c.is_finite())
                         || !inner_radius.is_finite()
-                        || !(0.0..=1.5).contains(&inner_radius)
-                        || !(4..=32).contains(&samples)
                     {
-                        return fail("invalid lens.radial_blur parameters");
+                        return fail(
+                            "lens.radial_blur strength, center and inner_radius must be finite",
+                        );
                     }
                     (strength > 0.0).then_some(RadialBlurConfig {
                         strength: strength as f32,
@@ -803,20 +844,20 @@ impl Film {
             let anamorphic_ghosts = l["anamorphic_ghosts"].opt_f(0.0)?;
             let dof_anamorphic = l["dof_anamorphic"].opt_f(1.0)?;
             let edge_blur = l["edge_blur"].opt_f(0.0)?;
-            if !halation.is_finite()
-                || !(0.0..=2.0).contains(&halation)
-                || !distortion.is_finite()
-                || !(-0.5..=0.5).contains(&distortion)
-                || !anamorphic_streaks.is_finite()
-                || !(0.0..=2.0).contains(&anamorphic_streaks)
-                || !anamorphic_ghosts.is_finite()
-                || !(0.0..=1.0).contains(&anamorphic_ghosts)
-                || !dof_anamorphic.is_finite()
-                || !(0.25..=1.0).contains(&dof_anamorphic)
-                || !edge_blur.is_finite()
-                || !(0.0..=24.0).contains(&edge_blur)
+            if [
+                halation,
+                distortion,
+                anamorphic_streaks,
+                anamorphic_ghosts,
+                dof_anamorphic,
+                edge_blur,
+            ]
+            .iter()
+            .any(|v| !v.is_finite())
             {
-                return fail("lens parameter out of documented range");
+                return fail(
+                    "lens halation, distortion, anamorphic_streaks, anamorphic_ghosts, dof_anamorphic and edge_blur must be finite",
+                );
             }
             let grade = if let Some(g) = configured(&l["grade"]) {
                 let split_tone = flag(&g["split_tone"], true)?;
@@ -839,15 +880,6 @@ impl Film {
                 let black_lift = g["black_lift"].opt_f(0.0)?;
                 let contrast = g["contrast"].opt_f(0.0)?;
                 let saturation = g["saturation"].opt_f(1.0)?;
-                if !(0.0..=1.0).contains(&shadow_strength)
-                    || !(0.0..=0.1).contains(&black_lift)
-                    || !(0.0..=1.0).contains(&contrast)
-                    || !(0.0..=2.0).contains(&saturation)
-                {
-                    return fail(&format!(
-                        "lens.grade parameter out of range: got shadow_strength {shadow_strength}, black_lift {black_lift}, contrast {contrast}, saturation {saturation}; allowed shadow_strength 0..=1, black_lift 0..=0.1, contrast 0..=1, saturation 0..=2"
-                    ));
-                }
                 Some(CineGradeConfig {
                     split_tone,
                     warm_highlights,
@@ -884,13 +916,18 @@ impl Film {
             None
         };
         let atmosphere = AtmosphereConfig::parse(&j["atmosphere"])?;
+        let shadow_size = j["shadow_size"].opt_u(SHADOW_SIZE[usize::from(high)])?;
+        if !shadows && j["shadow_size"] != J::Null {
+            crate::system::adjusted(
+                "shadow_size",
+                j["shadow_size"].clone(),
+                J::Null,
+                "shadows_off",
+            );
+        }
         let mut film = Self {
             ss,
-            shadow: if shadows {
-                if high { 1024 } else { 512 }
-            } else {
-                0
-            },
+            shadow: if shadows { shadow_size } else { 0 },
             ao: flag(&j["ssao"], high)?,
             ao_strength,
             contact,
@@ -898,6 +935,7 @@ impl Film {
                 &j["floor"],
                 shadows && matches!(j["lighting"].s().unwrap_or("studio"), "studio" | "dramatic"),
             )?,
+            floor_auto: j["floor"] == J::Null,
             floor_y: j["floor_y"].f().ok(),
             floor_color,
             pbr,
@@ -932,7 +970,60 @@ impl Film {
         };
         film.background_source =
             background_owner(film.backdrop_kind(), atmosphere.is_some(), declared, None)?.0;
+        // a shot lights PBR reflections from the image reduced to `environment_source`'s two-colour gradient
+        if film.pbr
+            && film.background.is_some()
+            && j["op"].s().ok() == Some("shot")
+            && let EnvSource::Gradient([top, bottom]) = film.environment_source()
+        {
+            crate::system::adjusted(
+                "background.image",
+                j["background"]["image"].clone(),
+                obj([("env_top", nums(top.a())), ("env_bottom", nums(bottom.a()))]),
+                "image_light_two_color_gradient",
+            );
+        }
         Ok(film)
+    }
+    /// Reports what this film changes that depends on the renderer and the scene, once per shot on the job
+    /// thread: the automatic floor at `floor_y` (the scene's lowest point; `floor_y` given wins), DOF on the CPU
+    /// renderer's 3x3 kernel, and an atmosphere whose optical depth `(haze_density + height_fog_density) x depth`
+    /// passes its per-pixel cap of 8 at the far end of the views' depth range.
+    pub(crate) fn report_scene(&self, gpu: bool, views: &[crate::render_types::View], floor_y: f64) {
+        use crate::system::adjusted;
+        if self.floor && self.floor_auto {
+            adjusted(
+                "floor",
+                J::Null,
+                J::Num(self.floor_y.unwrap_or(floor_y)),
+                "shadows_with_studio_or_dramatic_lighting",
+            );
+        }
+        if let Some((_, aperture)) = self.dof
+            && !gpu
+            && aperture > 0.
+            && !self
+                .lens
+                .is_some_and(|l| l.dof_anamorphic < 0.999 || l.edge_blur > 0.0)
+        {
+            adjusted(
+                "dof.aperture",
+                J::Num(aperture),
+                obj([
+                    ("scale", J::Num(1.)),
+                    ("max_px", J::Num(12.)),
+                    ("kernel", st("3x3")),
+                ]),
+                "cpu_dof_kernel",
+            );
+        }
+        if let Some(a) = self.atmosphere {
+            let far = views.iter().map(|v| v.range[1]).fold(0., f64::max);
+            let optical = f64::from(a.haze_density + a.height_fog_density) * far;
+            if optical > 8. {
+                adjusted("atmosphere", J::Num(optical), J::Num(8.), "optical_depth_cap");
+            }
+        }
     }
     /// Settles who draws the background once the shot knows its extension passes: `declared` comes
     /// from the job before its look_preset, `ext` is the shot field of the pass that draws the
@@ -1575,7 +1666,7 @@ impl Film {
                         let noise = (h as f32 / u32::MAX as f32 - 0.5) * strength;
                         c = c.map(|v| v + noise * v.max(0.).sqrt());
                     }
-                    dst.copy_from_slice(&c.map(|v| crate::material::display(v as f64, false)));
+                    dst.copy_from_slice(&c.map(|v| crate::material::display(v as f64)));
                 }
             });
             *hdr = Vec::new();
@@ -2704,7 +2795,7 @@ mod tests {
         let mut emission = vec![[0.; 3]; w * w];
         emission[i] = [0.25, 0., 0.];
         f.post(&mut im, &mut hdr, &z, &[], &[], &emission, view(0));
-        assert_eq!(im.rgb[3 * i], crate::material::display(0.25, false));
+        assert_eq!(im.rgb[3 * i], crate::material::display(0.25));
         assert!(im.rgb[3 * i + 1] < im.rgb[3 * i]);
     }
     #[test]
@@ -2917,5 +3008,40 @@ mod tests {
                 .is_none()
         );
         assert!(AtmosphereConfig::parse(&J::Bool(true)).is_err());
+    }
+
+    #[test]
+    fn quality_fields_are_what_film_new_uses() {
+        for name in ["fast", "balanced", "high"] {
+            let f = &quality_fields(name).unwrap()["fields"];
+            let film = Film::new(&obj([("quality", st(name))]), 16, 16).unwrap();
+            let shadows = f["shadows"] == J::Bool(true);
+            assert_eq!(film.shadow, if shadows { f["shadow_size"].u().unwrap() } else { 0 });
+            assert_eq!(J::Bool(film.ao), f["ssao"], "{name}");
+            assert_eq!(J::Bool(film.contact), f["contact_shadows"], "{name}");
+            assert_eq!(J::Bool(film.pbr), f["pbr"], "{name}");
+            assert_eq!(J::Bool(film.tone), f["tonemap"], "{name}");
+            assert_eq!(J::Bool(film.floor), f["floor"], "{name}");
+            let bloom = film.bloom.map(|(t, i, r)| {
+                obj([
+                    ("radius", num(r)),
+                    ("threshold", J::Num(t)),
+                    ("intensity", J::Num(i)),
+                ])
+            });
+            assert_eq!(bloom.unwrap_or(J::Bool(false)), f["bloom"], "{name}");
+        }
+        assert!(quality_fields("ultra").is_err());
+    }
+
+    #[test]
+    fn explicit_pbr_overrides_the_implied_path() {
+        let film = |s: &str| Film::new(&parse(s.as_bytes()).unwrap(), 16, 16);
+        assert!(film(r#"{"vignette":0.3}"#).unwrap().pbr);
+        let legacy = film(r#"{"quality":"high","pbr":false}"#).unwrap();
+        assert!(!legacy.pbr && !legacy.tone);
+        assert!(film(r#"{"pbr":true}"#).unwrap().pbr);
+        let err = film(r#"{"pbr":false,"vignette":0.3}"#).err().unwrap().to_string();
+        assert!(err.contains("vignette"), "{err}");
     }
 }

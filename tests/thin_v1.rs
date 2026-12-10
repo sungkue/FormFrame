@@ -1,0 +1,162 @@
+//! thin v1 (validate): a request is refused before work starts, a dry run refuses what the run
+//! refuses, and only what cannot run is refused.
+mod common;
+
+use common::{
+    TempDir, bin,
+    fixtures::build_action_gltf,
+    json::{Val, parse_json, parse_result},
+    run_cli,
+};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+
+fn esc(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+const DRY: [&str; 5] = ["submit", "--standalone", "--dry-run", "--json", "-"];
+const RUN: [&str; 4] = ["submit", "--standalone", "--json", "-"];
+
+/// The `error` of a refused request.
+fn refused(args: &[&str], job: &str) -> String {
+    let out = run_cli(args, Some(job), None);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!out.status.success(), "accepted: {text}");
+    parse_json(&text).get("error").as_str().to_owned()
+}
+
+#[test]
+fn an_existing_output_is_refused_alike_by_a_dry_run_and_a_run_before_any_load() {
+    // Passes once src/server.rs calls validate::fresh_output for leaf requests (evaluate when
+    // !in_batch, and the async submit); see the thin v1 report.
+    let tmp = TempDir::new("thin_v1_exists");
+    let dir = tmp.path();
+    // not a model: a load would fail with a parse error, so the refusal must come first
+    let model = dir.join("not_a_model.glb");
+    fs::write(&model, b"not a glb").unwrap();
+    let out = dir.join("taken.png");
+    fs::write(&out, b"old").unwrap();
+    let job = format!(
+        r#"{{"op":"shot","model":"{}","output":"{}","frame":0}}"#,
+        esc(&model),
+        esc(&out)
+    );
+    let dry = refused(&DRY, &job);
+    let run = refused(&RUN, &job);
+    assert!(dry.contains("output already exists") && dry.contains("taken.png"), "{dry}");
+    assert_eq!(dry, run);
+    assert_eq!(fs::read(&out).unwrap(), b"old");
+}
+
+#[test]
+fn a_shot_past_36000_frames_is_planned() {
+    let tmp = TempDir::new("thin_v1_long");
+    let dir = tmp.path();
+    build_action_gltf(dir, "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    let job = format!(
+        r#"{{"op":"shot","model":"{}","output":"{}","start_frame":0,"end_frame":40000}}"#,
+        esc(&dir.join("hero.gltf")),
+        esc(&dir.join("long.mp4"))
+    );
+    let out = run_cli(&DRY, Some(&job), None);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert_eq!(parse_result(&text).get("status").as_str(), "planned", "{text}");
+}
+
+#[test]
+fn fov_deg_out_of_range_is_refused_at_validation_naming_the_field() {
+    // Passes once the lead applies D:\utill\fixwork\thin\schema\v1.json (fov_deg bounds).
+    let tmp = TempDir::new("thin_v1_fov");
+    let dir = tmp.path();
+    build_action_gltf(dir, "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    for (extra, field) in [
+        (r#""fov_deg":200"#, "shot.fov_deg"),
+        (r#""camera":{"fov_deg":200}"#, "shot.camera.fov_deg"),
+    ] {
+        let job = format!(
+            r#"{{"op":"shot","model":"{}","output":"{}","frame":0,{extra}}}"#,
+            esc(&dir.join("hero.gltf")),
+            esc(&dir.join("fov.png"))
+        );
+        let e = refused(&DRY, &job);
+        assert!(e.contains(field) && e.contains("got 200") && e.contains("< 179"), "{e}");
+    }
+}
+
+/// A `serve` child on its own pipe, killed on drop.
+struct Daemon {
+    child: Child,
+    pipe: String,
+}
+impl Daemon {
+    fn cmd() -> Command {
+        let mut c = Command::new(bin());
+        // FORMFRAME_TEST_NAMESPACE would override --pipe and reach another daemon
+        c.env_remove("FORMFRAME_PIPE").env_remove("FORMFRAME_TEST_NAMESPACE");
+        c
+    }
+    fn start() -> Self {
+        let pipe = format!("thin-v1-{}", std::process::id());
+        let mut child = Self::cmd()
+            .args(["serve", "--pipe", &pipe])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let ready = lines.next().unwrap().unwrap();
+        assert!(ready.starts_with("ready "), "{ready}");
+        std::thread::spawn(move || lines.for_each(drop));
+        Self { child, pipe }
+    }
+    fn submit(&self, job: &str) -> Val {
+        let mut c = Self::cmd()
+            .args(["submit", "--pipe", &self.pipe, "--json", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(job.as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        parse_json(&String::from_utf8_lossy(&out.stdout))
+    }
+}
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn an_async_job_keeps_its_adjusted_rows() {
+    let tmp = TempDir::new("thin_v1_async_adjusted");
+    let dir = tmp.path();
+    build_action_gltf(dir, "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    let daemon = Daemon::start();
+    // skin_aware retopo does not read voxel_size: one `not_used_by_mode` row
+    let queued = daemon.submit(&format!(
+        r#"{{"op":"retopo","model":"{}","output":"{}","mode":"skin_aware","ratio":0.85,"voxel_size":0.05,"async":true}}"#,
+        esc(&dir.join("hero.gltf")),
+        esc(&dir.join("low.glb"))
+    ));
+    let id = queued.get("result").get("job_id").as_str().to_owned();
+    let waited = daemon.submit(&format!(
+        r#"{{"op":"job-wait","job_id":"{id}","timeout_ms":300000}}"#
+    ));
+    let job = &waited.get("result").get("jobs").as_arr()[0];
+    let rows = job.get("adjusted").as_arr();
+    assert!(
+        rows.iter().any(|r| r.get("field").as_str() == "voxel_size"
+            && r.get("why").as_str() == "not_used_by_mode"),
+        "{job:?}"
+    );
+}

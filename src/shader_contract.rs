@@ -627,6 +627,26 @@ pub fn glsl_globals(src: &str) -> Vec<GlslGlobal> {
     out
 }
 
+/// Every identifier `src` names outside comments, `#` lines included (a macro body can use a
+/// global); numbers such as `1e4` are not identifiers.
+pub fn glsl_identifiers(src: &str) -> std::collections::BTreeSet<String> {
+    let code = scan(src).code;
+    let b = code.as_bytes();
+    let (mut out, mut i) = (std::collections::BTreeSet::new(), 0);
+    while i < b.len() {
+        let s = i;
+        while i < b.len() && is_id(b[i]) {
+            i += 1;
+        }
+        if i == s {
+            i += 1;
+        } else if !b[s].is_ascii_digit() && (s == 0 || b[s - 1] != b'.') {
+            out.insert(code[s..i].to_string());
+        }
+    }
+    out
+}
+
 /// The one rule for user GLSL the engine compiles between its own source. `engine` is source
 /// always compiled with the file (prelude, main()): the file must not declare any of its global
 /// names. `optional` uniforms `(name, GLSL type)` are declared by the engine only when the file
@@ -813,6 +833,14 @@ mod tests {
                 "function float g()@10",
             ]
         );
+    }
+
+    #[test]
+    fn glsl_identifiers_skip_comments_numbers_and_members() {
+        let src = "#define LIT(n) ff_lit(vec3(1.0), 0.5, 0.0, n)\n\
+                   // u_in_comment\n/* u_in_block */ float x = 1e4 + 2.5e-3 + v.xyz.x;\n";
+        let got: Vec<String> = glsl_identifiers(src).into_iter().collect();
+        assert_eq!(got, ["LIT", "define", "ff_lit", "float", "n", "v", "vec3", "x"]);
     }
 
     #[test]

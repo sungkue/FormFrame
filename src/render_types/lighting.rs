@@ -157,7 +157,7 @@ impl LocalLight {
             || self.axis.len() < 0.99
             || self.range <= 0.
             || self.intensity < 0.
-            || !(0.0..=20.0).contains(&self.length)
+            || self.length < 0.
             || self.color.a().iter().any(|&c| c < 0.)
             || !(64..=1024).contains(&self.shadow_size)
             || !(0.0..=2.0).contains(&self.scatter)

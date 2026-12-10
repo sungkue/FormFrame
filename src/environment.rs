@@ -182,20 +182,11 @@ impl TerrainConfig {
                 if j["bake_shadows"] != J::Null {
                     cfg.bake_shadows = j["bake_shadows"].flag()?;
                 }
-                if !cfg.radius.is_finite()
-                    || !(10.0..=30000.0).contains(&cfg.radius)
-                    || !(12..=220).contains(&cfg.rings)
-                    || !(24..=256).contains(&cfg.sectors)
-                    || !cfg.height.is_finite()
-                    || !(0.0..=4000.0).contains(&cfg.height)
-                    || !cfg.flat_radius.is_finite()
-                    || !(0.0..=2000.0).contains(&cfg.flat_radius)
-                    || !cfg.base_y.is_finite()
-                    || !cfg.seed.is_finite()
-                    || !(1.0..=4.0).contains(&cfg.ridge_power)
-                    || !(0.0..=1.0).contains(&cfg.strata)
+                if ![cfg.radius, cfg.height, cfg.flat_radius, cfg.base_y, cfg.seed]
+                    .iter()
+                    .all(|v| v.is_finite())
                 {
-                    return fail("terrain parameter out of documented range");
+                    return fail("terrain radius, height, flat_radius, base_y and seed must be finite");
                 }
                 Ok(Some(cfg))
             }
@@ -408,7 +399,15 @@ pub fn parse_instance_groups(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(groups_j.len());
-    for g in groups_j {
+    let over = |what: String, need: usize| {
+        let mb = |b: usize| b as f64 / (1 << 20) as f64;
+        format!(
+            "{what} brings the scene to {:.0} MB, over the {:.0} MB working-memory budget; use a lighter model or raise --mem-mb",
+            mb(need),
+            mb(mem_limit)
+        )
+    };
+    for (gi, g) in groups_j.iter().enumerate() {
         let mpath = Path::new(g["model"].s()?);
         let model = load(mpath)?;
         *budget += model.footprint()
@@ -418,7 +417,10 @@ pub fn parse_instance_groups(
                 .map(|m| m.verts.len() * 64)
                 .sum::<usize>();
         if *budget > mem_limit {
-            return fail("instance group model exceeds working memory budget");
+            return fail(&over(
+                format!("instances[{gi}] model {}", mpath.display()),
+                *budget,
+            ));
         }
 
         let ov_holder = if g["material_overrides"] != J::Null {
@@ -439,7 +441,7 @@ pub fn parse_instance_groups(
             *texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
             *budget += mat.footprint();
             if *budget > mem_limit {
-                return fail("instance group textures exceed working memory budget");
+                return fail(&over(format!("instances[{gi}] textures"), *budget));
             }
             Some(mat)
         } else {

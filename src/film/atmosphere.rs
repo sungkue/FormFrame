@@ -34,6 +34,8 @@ pub struct AtmosphereConfig {
     pub sun_azimuth_deg: f32,
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
+    /// Key-light intensity of the sun in a shot (`atmosphere.sun_intensity`, default 2.4).
+    pub sun_intensity: f64,
     pub haze_density: f32,
     pub height_fog_density: f32,
     pub height_fog_falloff: f32,
@@ -93,21 +95,30 @@ impl AtmosphereConfig {
         let height_fog_falloff = j["height_fog_falloff"].opt_f(0.03)?;
         let height_fog_base_y = j["height_fog_base_y"].opt_f(0.0)?;
         let volumetric_scatter = j["volumetric_scatter"].opt_f(0.45)?;
-        if !sun_elevation_deg.is_finite()
-            || !(-5.0..=90.0).contains(&sun_elevation_deg)
-            || !sun_azimuth_deg.is_finite()
-            || !(-360.0..=360.0).contains(&sun_azimuth_deg)
-            || !haze_density.is_finite()
-            || !(0.0..=0.05).contains(&haze_density)
-            || !height_fog_density.is_finite()
-            || !(0.0..=0.1).contains(&height_fog_density)
-            || !height_fog_falloff.is_finite()
-            || !(0.001..=2.0).contains(&height_fog_falloff)
-            || !height_fog_base_y.is_finite()
-            || !volumetric_scatter.is_finite()
-            || !(0.0..=4.0).contains(&volumetric_scatter)
+        let sun_intensity = j["sun_intensity"].opt_f(2.4)?;
+        if ![
+            sun_elevation_deg,
+            sun_azimuth_deg,
+            haze_density,
+            height_fog_density,
+            height_fog_falloff,
+            height_fog_base_y,
+            volumetric_scatter,
+            sun_intensity,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
         {
-            return fail("atmosphere parameter out of documented range");
+            return fail("atmosphere numbers must be finite");
+        }
+        if sun_elevation_deg < 0.0 {
+            // `sun_transmittance` reads the air mass of a sun at or above the horizon
+            crate::system::adjusted(
+                "atmosphere.sun_elevation_deg",
+                J::Num(sun_elevation_deg),
+                obj([("sun_color_elevation_deg", J::Num(0.0))]),
+                "sun_color_at_horizon",
+            );
         }
         let clouds = match &j["clouds"] {
             J::Null | J::Bool(false) => None,
@@ -121,17 +132,8 @@ impl AtmosphereConfig {
                 let shadow_strength = c["shadow_strength"].opt_f(0.45)?;
                 let seed = c["seed"].opt_f(1.0)?;
                 let speed = c["speed"].opt_f(0.0)?;
-                if !(0.0..=1.0).contains(&coverage)
-                    || !(0.0..=1.0).contains(&erosion)
-                    || !(0.0..=1.0).contains(&alto)
-                    || !(0.0..=1.0).contains(&cirrus)
-                    || !(0.0..=1.0).contains(&storm)
-                    || !(0.0..=1.0).contains(&shadow_strength)
-                    || !seed.is_finite()
-                    || !speed.is_finite()
-                    || !(0.0..=100.0).contains(&speed)
-                {
-                    return fail("atmosphere.clouds parameter out of documented range");
+                if !seed.is_finite() || !speed.is_finite() {
+                    return fail("atmosphere.clouds seed and speed must be finite");
                 }
                 Some(CloudConfig {
                     coverage: coverage as f32,
@@ -153,6 +155,7 @@ impl AtmosphereConfig {
             sun_azimuth_deg: azim,
             sun_dir: sun_direction(elev, azim),
             sun_color: sun_transmittance(elev),
+            sun_intensity,
             haze_density: haze_density as f32,
             height_fog_density: height_fog_density as f32,
             height_fog_falloff: height_fog_falloff as f32,

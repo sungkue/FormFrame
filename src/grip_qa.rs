@@ -231,22 +231,17 @@ impl GripConstraintSummary {
                 arr([num(self.active_frames[0]), num(self.active_frames[1])]),
             ),
             ("frame_ranges", st(&self.frame_ranges)),
-            (
-                "max_drift_cm",
-                J::Num(crate::gate::round1(self.max_drift_cm)),
-            ),
-            (
-                "mean_drift_cm",
-                J::Num(crate::gate::round1(self.mean_drift_cm)),
-            ),
+            // Raw measurements: tolerances go down to 0.05 cm, below a 0.1 rounding step.
+            ("max_drift_cm", J::Num(self.max_drift_cm)),
+            ("mean_drift_cm", J::Num(self.mean_drift_cm)),
             ("peak_frame", num(self.peak_frame)),
             ("focus_pos", nums(crate::gate::round1_pos(self.focus_pos))),
         ]);
         if self.mode == "surface_contact" || self.max_penetration_cm > 0.0 {
-            out["max_penetration_cm"] = J::Num(crate::gate::round1(self.max_penetration_cm));
+            out["max_penetration_cm"] = J::Num(self.max_penetration_cm);
         }
         if self.max_angle_deg > 0.0 || self.failed_angle {
-            out["max_angle_deg"] = J::Num(crate::gate::round1(self.max_angle_deg));
+            out["max_angle_deg"] = J::Num(self.max_angle_deg);
         }
         out
     }

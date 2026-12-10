@@ -303,6 +303,40 @@ fn borders_are_retained() {
 }
 
 #[test]
+fn ratio_below_the_old_bound_runs() {
+    let tmp = TempDir::new("qem");
+    let dir = tmp.path();
+    let input = dir.join("cylinder.glb");
+    let output = dir.join("out.glb");
+    let (_, before) = fixture(&input, true);
+    // 0.02 was rejected by a 0.05 lower bound; simplify_max_tris already allowed 1.
+    let result = run(
+        &format!(
+            r#"{{"op":"mesh-polish","model":"{}","output":"{}","simplify_target_ratio":0.02}}"#,
+            path(&input),
+            path(&output)
+        ),
+        true,
+    );
+    assert_eq!(
+        result["target_faces"].u().unwrap(),
+        (before as f64 * 0.02).round() as usize
+    );
+    let bad = run(
+        &format!(
+            r#"{{"op":"mesh-polish","model":"{}","output":"{}","simplify_target_ratio":0}}"#,
+            path(&input),
+            path(&dir.join("bad.glb"))
+        ),
+        false,
+    );
+    assert!(
+        bad["error"].s().unwrap().contains("simplify_target_ratio"),
+        "{bad:?}"
+    );
+}
+
+#[test]
 fn zero_error_prevents_movement() {
     let tmp = TempDir::new("qem");
     let dir = tmp.path();

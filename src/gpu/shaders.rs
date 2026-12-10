@@ -302,6 +302,10 @@ float ff_vnoise2(float x, float y, uint seed) {
 }
 "#;
 
+/// `GLSL_LIGHTING` uniform array sizes (`#define MAX_LOCAL_LIGHTS`, `#define MAX_SHADOW_LAYERS`).
+pub(crate) const MAX_LOCAL_LIGHTS: usize = 32;
+pub(crate) const MAX_SHADOW_LAYERS: usize = 32;
+
 const GLSL_LIGHTING: &str = r#"
 #define MAX_LOCAL_LIGHTS 32
 #define MAX_SHADOW_LAYERS 32
@@ -469,6 +473,13 @@ float local_shadow_vis(int li, vec3 p, vec3 n) {
     return persp_shadow_vis(start_layer + face, p, n, uv_scale);
 }
 
+vec3 ff_env(vec3 dir, float rough) {
+    if (u_has_env == 0) return vec3(0.0);
+    float eu = 0.5 + atan(dir.z, dir.x) / 6.28318530718;
+    float ev = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
+    return textureLod(u_env_tex, vec2(eu, ev), clamp(rough, 0.0, 1.0) * u_env_max_lod).rgb;
+}
+
 vec3 shade_surface(
     vec3 p, vec3 n, vec3 eye,
     vec3 surf_base, float surf_rough, float surf_metal, float surf_ao,
@@ -478,7 +489,7 @@ vec3 shade_surface(
     float npr_sss_wrap, vec3 npr_sss_col,
     float visibility, float glint_cap
 ) {
-    float nv = clamp(dot(n, eye), 0.001, 1.0);
+    float nv = max(dot(n, eye), 1e-4);
     vec3 key = u_lights_dir[0];
     float nl = max(dot(n, key), 0.0);
     if (u_shading_toon != 0) {
@@ -498,12 +509,7 @@ vec3 shade_surface(
     float denom_d = max(1.0 + nh * nh * (a2 - 1.0), 0.00001);
     float d_ggx = a2 / (denom_d * denom_d);
 
-    vec3 env_col = vec3(0.0);
-    if (u_has_env != 0) {
-        float eu = 0.5 + atan(refl.z, refl.x) / 6.28318530718;
-        float ev = 0.5 - asin(clamp(refl.y, -1.0, 1.0)) / 3.14159265359;
-        env_col = textureLod(u_env_tex, vec2(eu, ev), clamp(surf_rough, 0.0, 1.0) * u_env_max_lod).rgb;
-    }
+    vec3 env_col = ff_env(refl, surf_rough);
 
     vec3 f0 = vec3(surf_diel) + (surf_base - vec3(surf_diel)) * surf_metal;
     float g1 = 1.0 - nv;
@@ -3596,7 +3602,7 @@ void main() {
 
 /// Declarations placed before a custom_shader file; `tool shader-prelude` prints this text.
 pub(crate) const CUSTOM_FS_PRELUDE: &str = r#"#version 330 core
-// custom_shader prelude: the engine appends one uniform line per custom_shader.uniforms key your file does not declare, then your file, then main().
+// custom_shader prelude: the engine appends the opt-in groups (below) your file uses, then one uniform line per custom_shader.uniforms key your file does not declare, then your file, then main().
 // Your file must not redeclare a name declared here or define main(); it may declare a custom_shader.uniforms key itself only as a uniform of the key's type (number float, 2-4 numbers vec2-vec4).
 // Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage.
 // main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself.
@@ -3605,7 +3611,21 @@ pub(crate) const CUSTOM_FS_PRELUDE: &str = r#"#version 330 core
 // Blend pass: drawn after all opaque geometry, meshes sorted far to near (per mesh, not per triangle); depth test nearer-or-equal (GEQUAL with reversed_z, LEQUAL with standard_infinite) against the opaque depth; depth write = depth_write (default false for alpha and add).
 // The blend pass writes out_rt0 only (no normal, mask, outline or emitter data) and discards fragments with a <= 1e-4.
 // Alpha is straight, not premultiplied: return unpremultiplied rgb. alpha: dst.rgb = rgb*a + dst.rgb*(1-a), dst.a = a + dst.a*(1-a). add: dst.rgb += rgb*a, dst.a unchanged.
-// A blend opaque mesh that lands in the blend pass uses the alpha equation. Back faces are culled unless the glTF material is doubleSided.
+// A blend opaque mesh that lands in the blend pass uses the alpha equation. Back faces are culled unless double_sided is true, or double_sided is absent and the glTF material is doubleSided. depth_test false (default true) passes every fragment in either pass; depth_write still applies. Meshes of instances[] never run custom_shader: adjusted gets field instances.<i>, why custom_shader_not_drawn_on_instances.
+// Opaque pass out_rt2: r = roughness 0.85, g = F0 0.04 (read by SSR and SSGI) unless your file uses the opt-in rt2 group.
+// Opt-in groups: a group is compiled in when your file uses one of its names without declaring that name (custom_shader.uniforms keys count as declared); then your file must not redeclare a group name, except as a function overload with other parameter types. A file that uses no group name compiles to the same program as without groups.
+// Opt-in rt2: float ff_out_rough = 0.85; float ff_out_f0 = 0.04; globals shade_custom() may assign; in the opaque pass main() writes clamp(ff_out_rough, 0, 1) to out_rt2.r and clamp(ff_out_f0, 0, 1) to out_rt2.g (built-in materials write their roughness and metal-weighted scalar F0 there).
+// Opt-in lighting: the lighting source the built-in meshes compile, bound per draw in both passes; positions are in v_world_pos space (world minus u_render_origin), directions in world space, unit length.
+// vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n): built-in surface shading at v_world_pos (shade_surface, NPR off): key light times dir_shadow_vis, 2 fill lights, ambient, ff_env reflection, each local light times local_shadow_vis; n is normalized and turned to face the camera; ao 1, emission 0, dielectric F0 0.04, sheen 0; linear rgb in the units of shade_custom() rgb.
+// float dir_shadow_vis(vec3 p, vec3 n): key light shadow visibility 0..1 at p (9 taps, offset along n); 1 outside the shadow map and when film shadows are off.
+// float local_shadow_vis(int li, vec3 p, vec3 n): shadow visibility 0..1 of local light li at p; 1 when li has no shadow layers (cast_shadows false, intensity 0, film pbr off, or MAX_SHADOW_LAYERS full: a spot light with cos outer angle >= 0.35 takes 1 layer, other lights 6, given in light order).
+// vec3 ff_env(vec3 dir, float rough): environment radiance along world direction dir (equirect map, mip level clamp(rough, 0, 1) * u_env_max_lod); 0 when u_has_env == 0 (film pbr off).
+// vec3 shade_surface(vec3 p, vec3 n, vec3 eye, vec3 base, float rough, float metal, float ao, vec3 emit, float diel, float sheen, int npr_ramp, float npr_bands, float npr_param1, vec3 npr_tint, float rim_str, float rim_pow, vec3 rim_col, float rim_back, float sss_wrap, vec3 sss_col, float visibility, float glint_cap): the whole built-in surface model; eye = unit vector toward the camera, n unit and facing eye, diel = dielectric F0, npr_ramp 0 none, 1 cel, 2 ink wash; visibility = key light shadow; glint_cap 0 = off.
+// Key and fill lights: vec3 u_lights_dir[3] (unit, toward the light; [0] is the key), vec3 u_lights_color[3] (linear), float u_lights_intensity[3], vec3 u_lights_ambient (linear), float u_pbr_ambient_base, float u_exposure, int u_shading_toon, int u_lighting_dramatic.
+// Local lights (#define MAX_LOCAL_LIGHTS 32; lights past the first 32 are not passed): int u_num_local; for li < u_num_local: vec4 u_ll_pos_range[li] = (position, range), vec4 u_ll_color_int[li] = (linear colour, intensity), vec4 u_ll_dir_inner[li] = (spot direction, cos inner angle), vec4 u_ll_axis_len[li] = (tube axis, tube length; 0 = point), vec4 u_ll_shadow_outer[li] = (cos outer angle, -2 without a cone; first shadow layer, -1 none; 1 = 6 cube layers, 0 = 1 layer; layer size / array size).
+// Shadow maps and environment: sampler2D u_dir_shadow_tex, int u_has_dir_shadow, vec3 u_ds_axis_r, u_ds_axis_u, u_ds_axis_k, u_ds_lo, vec2 u_ds_scale, u_ds_size_span, float u_ds_texel; sampler2DArray u_local_shadow_tex, vec4 u_ls_right_tan[32], u_ls_up_focal[32], u_ls_fwd_near[32], u_ls_origin_range[32] (#define MAX_SHADOW_LAYERS 32); sampler2D u_env_tex, int u_has_env, float u_env_max_lod.
+// Also in the lighting group: float persp_shadow_vis(int layer, vec3 p, vec3 n, float uv_scale), float ff_noise(vec3 p) (value noise 0..1), vec4 ff_noise_grad(vec3 p) (value, gradient), float ff_fbm(vec3 p) and float ff_fbm5(vec3 p) (3 and 5 octaves, 0..1), vec4 ff_fbm_grad(vec3 p), vec4 ff_fbm5_grad(vec3 p), float ff_ridged(vec3 p), vec4 ff_ridged_grad(vec3 p), float ff_ridged_fbm(vec3 p), vec4 ff_ridged_fbm_grad(vec3 p), vec3 ff_warp(vec3 p) (-0.5..0.5 per axis), float ff_vnoise2(float x, float y, uint seed), float ff_hash_u(uint x, uint y, uint z), float ff_cell_hash(int x, int y, int z), float smoothstep_deriv_ff(float e0, float e1, float x).
+// The scene depth is not readable in the opaque pass (it is the target being drawn); the post passes (fog, AO, SSR, SSGI and the rest) run after both passes on the targets main() wrote.
 in vec3 v_world_pos; // world space position minus u_render_origin, in world units (the units of job positions), interpolated
 in vec3 v_world_norm; // world space normal, unit per vertex but interpolated: normalize before use; not flipped on back faces (check gl_FrontFacing)
 in vec3 v_view_norm; // the same normal in camera axes (x = u_view_right, y = u_view_up, z = u_view_back, +z faces the camera): normalize before use
@@ -3681,10 +3701,74 @@ void main() {
 }
 "#;
 
-pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize) {
+/// Prelude "Opt-in rt2" group: its globals, and the out_rt2 line of main() it replaces.
+const CUSTOM_FS_RT2: &str = "float ff_out_rough = 0.85;\nfloat ff_out_f0 = 0.04;\n";
+const CUSTOM_FS_RT2_NAMES: [&str; 2] = ["ff_out_rough", "ff_out_f0"];
+const CUSTOM_FS_RT2_DEFAULT: &str = "out_rt2 = vec4(0.85, 0.04, u_hero_mask, 0.0);";
+const CUSTOM_FS_RT2_OPTIN: &str =
+    "out_rt2 = vec4(clamp(ff_out_rough, 0.0, 1.0), clamp(ff_out_f0, 0.0, 1.0), u_hero_mask, 0.0);";
+
+/// Prelude "Opt-in lighting" group after the engine lighting source: the built-in mesh shading of
+/// mesh_fs main() for a caller-given surface.
+const CUSTOM_FS_LIT: &str = r#"
+vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n) {
+    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
+    vec3 nn = normalize(n);
+    if (dot(nn, eye) < 0.0) nn = -nn;
+    return shade_surface(
+        v_world_pos, nn, eye, albedo, rough, metal, 1.0, vec3(0.0), 0.04, 0.0,
+        0, 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0),
+        dir_shadow_vis(v_world_pos, nn), 0.0
+    );
+}
+"#;
+
+/// Source and global names of the prelude "Opt-in lighting" group: `GLSL_COMMON_NOISE` and
+/// `GLSL_LIGHTING` (minus the uniforms the prelude already declares), then `CUSTOM_FS_LIT`.
+fn custom_fs_lighting() -> &'static (String, Vec<String>) {
+    static LIT: std::sync::OnceLock<(String, Vec<String>)> = std::sync::OnceLock::new();
+    LIT.get_or_init(|| {
+        let prelude = crate::shader_contract::glsl_globals(CUSTOM_FS_PRELUDE);
+        let lighting: String = GLSL_LIGHTING
+            .lines()
+            .filter(|l| {
+                !(l.starts_with("uniform ")
+                    && crate::shader_contract::glsl_globals(l)
+                        .iter()
+                        .any(|g| prelude.iter().any(|p| p.name == g.name)))
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let src = format!("{GLSL_COMMON_NOISE}{lighting}{CUSTOM_FS_LIT}");
+        let names = crate::shader_contract::glsl_globals(&src)
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        (src, names)
+    })
+}
+
+/// The custom_shader fragment source, the expanded line of the file's first line, and whether the
+/// opt-in lighting group is in (its uniforms are bound per draw only then).
+pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize, bool) {
     let mut src = String::from(CUSTOM_FS_PRELUDE);
     // a key the file declares itself (same type: checked when the job was parsed) is not declared twice
     let own = crate::shader_contract::glsl_globals(&spec.source);
+    let used = crate::shader_contract::glsl_identifiers(&spec.source);
+    let wants = |name: &str| {
+        used.contains(name)
+            && !own.iter().any(|g| g.name == name)
+            && !spec.uniforms.contains_key(name)
+    };
+    let (lit_src, lit_names) = custom_fs_lighting();
+    let lit = lit_names.iter().any(|n| wants(n.as_str()));
+    if lit {
+        src.push_str(lit_src);
+    }
+    let rt2 = CUSTOM_FS_RT2_NAMES.iter().any(|&n| wants(n));
+    if rt2 {
+        src.push_str(CUSTOM_FS_RT2);
+    }
     for (uname, uval) in &spec.uniforms {
         if !own.iter().any(|g| g.name == *uname) {
             src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
@@ -3693,8 +3777,12 @@ pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> 
     src.push('\n');
     let user_start_line = src.lines().count() + 1;
     src.push_str(&spec.source);
-    src.push_str(CUSTOM_FS_MAIN);
-    (src, user_start_line)
+    if rt2 {
+        src.push_str(&CUSTOM_FS_MAIN.replacen(CUSTOM_FS_RT2_DEFAULT, CUSTOM_FS_RT2_OPTIN, 1));
+    } else {
+        src.push_str(CUSTOM_FS_MAIN);
+    }
+    (src, user_start_line, lit)
 }
 
 /// Rewrites the driver's expanded-source line refs (NVIDIA `0(57)`, Mesa/AMD `0:57(`, `0:57:`) in a
@@ -3964,11 +4052,11 @@ void main() {
     if (v_h > max_h) discard;
 
     float base_r = 0.46 * mix(1.0, 1.32, clump);
-    float radius = max(base_r * (1.0 - clamp(u_taper, 0.0, 0.98) * pow(v_h, 0.75)), 0.035);
+    float radius = max(base_r * (1.0 - u_taper * pow(v_h, 0.75)), 0.035);
     if (dist > radius) discard;
 
     float tone = 0.80 + 0.20 * hash12(ip + vec2(9.2, 4.7));
-    float ao = mix(1.0 - clamp(u_ao, 0.0, 0.95), 1.0, pow(v_h, 0.62));
+    float ao = mix(1.0 - u_ao, 1.0, pow(v_h, 0.62));
     vec3 shell_base = pow(max(u_base_color, vec3(0.0)), vec3(2.2));
     vec3 shell_tip = pow(max(u_tip_color, vec3(0.0)), vec3(2.2));
     vec3 grad = mix(shell_base, shell_tip, pow(v_h, 0.85));
@@ -4040,26 +4128,68 @@ mod tests {
         );
     }
 
+    /// `build_custom_mesh_fs` of `source` with one `u_xtra` vec4 uniforms key.
+    fn custom_fs(source: &str) -> (String, usize, bool) {
+        use crate::material::{CustomBlend, CustomShaderSpec, CustomUniformVal};
+        build_custom_mesh_fs(&CustomShaderSpec {
+            source_path: "x.glsl".into(),
+            source: source.into(),
+            blend: CustomBlend::Alpha,
+            depth_write: false,
+            double_sided: None,
+            depth_test: true,
+            uniforms: [("u_xtra".to_string(), CustomUniformVal::F4([1.0; 4]))].into(),
+            textures: [None, None, None, None],
+        })
+    }
+
+    #[test]
+    fn custom_shader_without_opt_in_names_compiles_the_plain_source() {
+        // ff_lit only in a comment, ff_out_rough declared by the file itself: no group comes in
+        let source = "// ff_lit(...)\nfloat ff_out_rough = 0.2;\nvec4 shade_custom() { return u_xtra * ff_out_rough; }\n";
+        let (full, user_line, lit) = custom_fs(source);
+        assert!(!lit);
+        assert_eq!(
+            full,
+            format!("{CUSTOM_FS_PRELUDE}uniform vec4 u_xtra;\n\n{source}{CUSTOM_FS_MAIN}")
+        );
+        assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
+    }
+
+    #[test]
+    fn custom_shader_opt_in_groups_come_in_by_use_and_declare_each_name_once() {
+        let source = "vec4 shade_custom() {\n    ff_out_f0 = 0.9;\n    vec3 n = normalize(v_world_norm);\n    return vec4(ff_lit(vec3(0.8), 0.4, 0.0, n) * local_shadow_vis(0, v_world_pos, n), 1.0);\n}\n";
+        let (full, user_line, lit) = custom_fs(source);
+        assert!(lit);
+        assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
+        assert_eq!(CUSTOM_FS_MAIN.matches(CUSTOM_FS_RT2_DEFAULT).count(), 1);
+        assert!(full.ends_with(&CUSTOM_FS_MAIN.replace(CUSTOM_FS_RT2_DEFAULT, CUSTOM_FS_RT2_OPTIN)));
+        let globals = crate::shader_contract::glsl_globals(&full);
+        for g in &globals {
+            assert_eq!(globals.iter().filter(|o| o.name == g.name).count(), 1, "{g} declared twice");
+        }
+        for name in ["ff_lit", "ff_env", "shade_surface", "dir_shadow_vis", "u_num_local", "ff_out_rough"] {
+            assert!(globals.iter().any(|g| g.name == name), "{name} missing");
+        }
+        // the lighting uniforms left out are the prelude's, with the same type
+        let prelude = crate::shader_contract::glsl_globals(CUSTOM_FS_PRELUDE);
+        for g in crate::shader_contract::glsl_globals(GLSL_LIGHTING) {
+            if let Some(p) = prelude.iter().find(|p| p.name == g.name) {
+                assert_eq!(p.ty, g.ty, "{}", g.name);
+            }
+        }
+        assert!(GLSL_LIGHTING.contains(&format!("#define MAX_LOCAL_LIGHTS {MAX_LOCAL_LIGHTS}\n")));
+        assert!(GLSL_LIGHTING.contains(&format!("#define MAX_SHADOW_LAYERS {MAX_SHADOW_LAYERS}\n")));
+    }
+
     #[test]
     fn custom_shader_uniform_the_file_declares_is_declared_once() {
-        use crate::material::{CustomBlend, CustomShaderSpec, CustomUniformVal};
-        let fs = |source: &str| {
-            let spec = CustomShaderSpec {
-                source_path: "x.glsl".into(),
-                source: source.into(),
-                blend: CustomBlend::Alpha,
-                depth_write: false,
-                uniforms: [("u_xtra".to_string(), CustomUniformVal::F4([1.0; 4]))].into(),
-                textures: [None, None, None, None],
-            };
-            build_custom_mesh_fs(&spec)
-        };
         let shade = "vec4 shade_custom() { return u_xtra; }\n";
         for source in [
             format!("uniform vec4 u_xtra;\n{shade}"),
             format!("// uniform vec4 u_xtra;\n{shade}"),
         ] {
-            let (full, user_line) = fs(&source);
+            let (full, user_line, _) = custom_fs(&source);
             let decls: Vec<_> = crate::shader_contract::glsl_globals(&full)
                 .into_iter()
                 .filter(|g| g.name == "u_xtra")

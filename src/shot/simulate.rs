@@ -135,7 +135,6 @@ fn bake_physics(
     fps: f64,
     clock: &Clock,
 ) -> R<()> {
-    let has_ramp = clock.has_speed_ramp();
     for (id, a) in actors.iter_mut().enumerate() {
         let mut requests = (0..effects.points.len())
             .filter(|&i| effects.points[i].actor == id)
@@ -150,16 +149,11 @@ fn bake_physics(
         let mut tick = 0usize;
         while frame.is_some() || next.peek().is_some() {
             crate::tick()?;
-            let ft = frame.map_or(f64::INFINITY, |f| {
-                if has_ramp {
-                    clock.at(f as f64 / fps)
-                } else {
-                    f as f64 / fps
-                }
-            });
+            // frames and VFX point requests meet on world time; the actor is posed at its own clock
+            let ft = frame.map_or(f64::INFINITY, |f| clock.world_at(f as f64 / fps));
             let pt = next.peek().map_or(f64::INFINITY, |&i| effects.points[i].t);
             let t = ft.min(pt);
-            let actor_time = if has_ramp { t } else { clock.at(t) };
+            let actor_time = clock.world_to_actor(t);
             if active {
                 let last = (actor_time * 120. + 1e-10).floor() as usize;
                 while tick <= last {

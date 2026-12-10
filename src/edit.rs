@@ -1,33 +1,10 @@
-use crate::{Output, R, fail, json::*, system::child_output};
+use crate::{
+    Output, R, fail,
+    json::*,
+    system::{adjusted, child_output},
+    video::{probe, stream},
+};
 use std::{io::Write, path::Path, process::Command};
-
-fn probe(path: &str) -> R<J> {
-    let out = child_output(Command::new(crate::render_types::ffprobe()).args([
-        "-v",
-        "error",
-        "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate,duration:format=duration",
-        "-of",
-        "json",
-        "-i",
-        path,
-    ]))?;
-    if !out.status.success() {
-        return fail(&format!(
-            "ffprobe {path}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    parse(&out.stdout)
-}
-
-fn stream<'a>(info: &'a J, kind: &str) -> Option<&'a J> {
-    info["streams"]
-        .items()
-        .ok()?
-        .iter()
-        .find(|s| s["codec_type"].s().ok() == Some(kind))
-}
 
 fn trim(item: &J, info: &J, kind: &str, field: &str) -> R<(f64, f64)> {
     let s = stream(info, kind).ok_or_else(|| format!("missing {kind} stream"))?;
@@ -69,13 +46,18 @@ struct EventSound {
     time: f64,
     volume: f64,
     trim: Option<(f64, f64)>,
+    /// Request path of the event (`clips.2.events.0`) and its name, to report it when dropped.
+    field: String,
+    name: String,
 }
 
+/// `field` is the request path of `source` (`clips.<i>.events` or `event_audio.events`).
 fn collect_events(
     source: &J,
     config: &J,
     fps: f64,
     clip: Option<(f64, f64, f64)>,
+    field: &str,
     out: &mut Vec<EventSound>,
 ) -> R<()> {
     if *source == J::Null {
@@ -107,7 +89,7 @@ fn collect_events(
     } else {
         config["sounds"].obj()?
     };
-    for event in events {
+    for (k, event) in events.iter().enumerate() {
         let name = ["trigger_id", "event", "id", "name"]
             .iter()
             .find_map(|key| event[*key].s().ok());
@@ -118,14 +100,17 @@ fn collect_events(
             if shorthand && matches!(name, "events" | "only_kind" | "sounds") {
                 return None;
             }
-            if kind.is_none() || only == "all" || kind == Some(only) {
-                sounds.get(name)
-            } else {
-                None
-            }
+            let sound = sounds.get(name)?;
+            // a sound object's own only_kind wins over event_audio.only_kind
+            let only = sound["only_kind"].s().unwrap_or(only);
+            (kind.is_none() || only == "all" || kind == Some(only)).then_some(sound)
         });
         let Some(sound) = sound else { continue };
-        let time = if event["time_s"] != J::Null {
+        // video_s (shot events_out) is the time inside the rendered video; time_s and frame count
+        // from frame 0 of the shot, which is later in the video when the shot starts past frame 0.
+        let time = if event["video_s"] != J::Null {
+            event["video_s"].f()?
+        } else if event["time_s"] != J::Null {
             event["time_s"].f()?
         } else {
             event["frame"].f()? / event_fps
@@ -133,8 +118,11 @@ fn collect_events(
         if !time.is_finite() || time < 0. {
             return fail("invalid event time");
         }
+        let at = |t: f64| obj([("name", st(name)), ("time_s", J::Num(t))]);
+        let field = format!("{field}.{k}");
         let timeline = if let Some((start, duration, offset)) = clip {
             if time < start - 1e-6 || time > start + duration + 1e-6 {
+                adjusted(&field, at(time), J::Null, "outside_clip_trim");
                 continue;
             }
             offset + (time - start).max(0.)
@@ -162,18 +150,20 @@ fn collect_events(
             }
             _ => return fail("invalid event sound"),
         };
-        if !volume.is_finite()
-            || volume < 0.
-            || !delay.is_finite()
-            || !(-10. ..=60.).contains(&delay)
-        {
+        if !volume.is_finite() || volume < 0. || !delay.is_finite() {
             return fail("invalid event sound volume or delay");
+        }
+        let time = timeline + delay;
+        if time < 0. {
+            adjusted(&field, at(time), J::Num(0.), "before_timeline_start");
         }
         out.push(EventSound {
             path: path.into(),
-            time: (timeline + delay).max(0.),
+            time: time.max(0.),
             volume,
             trim,
+            field,
+            name: name.into(),
         });
     }
     Ok(())
@@ -185,12 +175,17 @@ struct Graph {
     video: String,
     audio: Option<String>,
     sound_files: Vec<String>,
-    event_sfx: usize,
+    /// Placed event sounds: trigger_id, time_s on the output timeline, audio file.
+    event_sounds: Vec<J>,
+    /// Output-timeline second where each clip starts (the xfade offset for clips with a transition).
+    starts: Vec<f64>,
 }
 impl Graph {
     fn build(j: &J, media: &[J], w: usize, h: usize, fps: f64) -> R<Self> {
         let clips = j["clips"].items()?;
-        let keep = j["audio_tracks"] == J::Null
+        // audio_tracks replace the clips' own audio unless keep_clip_audio mixes both.
+        let clip_audio = j["audio_tracks"] == J::Null || j["keep_clip_audio"] == J::Bool(true);
+        let keep = clip_audio
             && media[..clips.len()]
                 .iter()
                 .any(|m| stream(m, "audio").is_some());
@@ -200,14 +195,42 @@ impl Graph {
             video: String::new(),
             audio: None,
             sound_files: vec![],
-            event_sfx: 0,
+            event_sounds: vec![],
+            starts: vec![],
+        };
+        let fit = match j["fit"].s().unwrap_or("pad") {
+            "pad" => format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+            ),
+            "crop" => format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"),
+            "stretch" => format!("scale={w}:{h}"),
+            other => {
+                return fail(&format!(
+                    "fit: got {other:?}; accepted: pad, crop, stretch"
+                ));
+            }
         };
         let mut prev: f64 = 0.;
         let mut events = Vec::new();
         for (i, c) in clips.iter().enumerate() {
             let (start, dur) = trim(c, &media[i], "video", &format!("clips[{i}]"))?;
             let fade = fades(c, dur, false)?;
-            g.filters.push(format!("[{i}:v:0]trim=start={start}:duration={dur},setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv444p,settb=AVTB{fade}[v{i}]"));
+            let raw = c["filter"].s().map(|f| format!("{f},")).unwrap_or_default();
+            // A clip filter can change the size, so only the unfiltered source is compared.
+            if j["fit"] == J::Null
+                && raw.is_empty()
+                && let Some(s) = stream(&media[i], "video")
+                && let (Ok(iw), Ok(ih)) = (s["width"].u(), s["height"].u())
+                && iw * h != ih * w
+            {
+                adjusted(
+                    &format!("clips.{i}"),
+                    nums([iw as f64, ih as f64]),
+                    nums([w as f64, h as f64]),
+                    "aspect_padded",
+                );
+            }
+            g.filters.push(format!("[{i}:v:0]trim=start={start}:duration={dur},setpts=PTS-STARTPTS,{raw}{fit},setsar=1,fps={fps},format=yuv444p,settb=AVTB{fade}[v{i}]"));
             if keep {
                 let src = if stream(&media[i], "audio").is_some() {
                     format!(
@@ -217,6 +240,14 @@ impl Graph {
                     "anullsrc=r=48000:cl=stereo".into()
                 };
                 g.filters.push(format!("{src},atrim=duration={dur}[a{i}]"));
+            }
+            if !clip_audio && stream(&media[i], "audio").is_some() {
+                adjusted(
+                    &format!("clips.{i}"),
+                    st("audio"),
+                    J::Null,
+                    "replaced_by_audio_tracks",
+                );
             }
             let tr = &c["transition"];
             let overlap = tr["duration_s"].opt_f(0.)?;
@@ -232,20 +263,20 @@ impl Graph {
                     prev.min(dur)
                 ));
             }
-            if *tr != J::Null
-                && !matches!(
-                    tr["type"].s()?,
-                    "fade" | "dissolve" | "fadeblack" | "wipeleft" | "wiperight"
-                )
-            {
-                return fail("unsupported edit transition");
+            if *tr != J::Null && (tr["type"] == J::Null) == (tr["filter"] == J::Null) {
+                return fail(&format!(
+                    "clips[{i}].transition: give exactly one of type (an ffmpeg xfade transition name) or filter (a raw two-input ffmpeg filter)"
+                ));
             }
+            let offset = if i == 0 { 0. } else { g.total - overlap };
+            g.starts.push(offset);
             if j["event_audio"] != J::Null {
                 collect_events(
                     &c["events"],
                     &j["event_audio"],
                     fps,
-                    Some((start, dur, if i == 0 { 0. } else { g.total - overlap })),
+                    Some((start, dur, offset)),
+                    &format!("clips.{i}.events"),
                     &mut events,
                 )?;
             }
@@ -256,11 +287,13 @@ impl Graph {
                 }
             } else {
                 let join = if overlap > 0. {
-                    format!(
-                        "xfade=transition={}:duration={overlap}:offset={}",
-                        tr["type"].s()?,
-                        g.total - overlap
-                    )
+                    match tr["filter"].s() {
+                        Ok(raw) => raw.to_string(),
+                        Err(_) => format!(
+                            "xfade=transition={}:duration={overlap}:offset={offset}",
+                            tr["type"].s()?
+                        ),
+                    }
                 } else {
                     format!("concat=n=2:v=1:a=0,fps={fps},settb=AVTB")
                 };
@@ -285,11 +318,32 @@ impl Graph {
                 &j["event_audio"],
                 fps,
                 None,
+                "event_audio.events",
                 &mut events,
             )?;
         }
-        events.retain(|event| event.time < g.total);
-        g.event_sfx = events.len();
+        events.retain(|e| {
+            let inside = e.time < g.total;
+            if !inside {
+                adjusted(
+                    &e.field,
+                    obj([("name", st(&e.name)), ("time_s", J::Num(e.time))]),
+                    J::Null,
+                    "after_timeline_end",
+                );
+            }
+            inside
+        });
+        g.event_sounds = events
+            .iter()
+            .map(|e| {
+                obj([
+                    ("trigger_id", st(&e.name)),
+                    ("time_s", J::Num(e.time)),
+                    ("audio", st(&e.path)),
+                ])
+            })
+            .collect();
         let mut labels = String::new();
         for (k, t) in j["audio_tracks"].list()?.iter().enumerate() {
             let i = k + clips.len();
@@ -297,6 +351,12 @@ impl Graph {
             let delay = t["start_s"].opt_f(0.)?;
             let available = (g.total - delay).max(0.);
             if available == 0. {
+                adjusted(
+                    &format!("audio_tracks.{k}.start_s"),
+                    J::Num(delay),
+                    J::Null,
+                    "after_timeline_end",
+                );
                 continue;
             }
             let looping = t["loop"] == J::Bool(true);
@@ -315,13 +375,17 @@ impl Graph {
             };
             let fade = fades(t, dur, true)?;
             let vol = t["volume"].opt_f(1.)?;
-            g.filters.push(format!("[{i}:a:0]atrim=start={start}:duration={len},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo{repeat},atrim=duration={dur},volume={vol}{fade},adelay={}S:all=1[t{k}]",(delay*48000.).round() as usize));
+            let raw = t["filter"].s().map(|f| format!(",{f}")).unwrap_or_default();
+            g.filters.push(format!("[{i}:a:0]atrim=start={start}:duration={len},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo{raw}{repeat},atrim=duration={dur},volume={vol}{fade},adelay={}S:all=1[t{k}]",(delay*48000.).round() as usize));
             labels.push_str(&format!("[t{k}]"));
         }
+        // Clip audio joins the mix when something is mixed with it (event sounds or audio_tracks).
+        if (!events.is_empty() || !labels.is_empty())
+            && let Some(audio) = &g.audio
+        {
+            labels.push_str(&format!("[{audio}]"));
+        }
         if !events.is_empty() {
-            if let Some(audio) = &g.audio {
-                labels.push_str(&format!("[{audio}]"));
-            }
             for event in &events {
                 if !g.sound_files.contains(&event.path) {
                     g.sound_files.push(event.path.clone());
@@ -371,12 +435,19 @@ impl Graph {
             ));
             g.audio = Some("sound".into())
         }
-        if n == 0 && !j["audio_tracks"].list()?.is_empty() {
+        if n == 0 && g.audio.is_none() && !j["audio_tracks"].list()?.is_empty() {
             g.filters.push(format!(
                 "anullsrc=r=48000:cl=stereo,atrim=duration={}[sound]",
                 g.total
             ));
             g.audio = Some("sound".into());
+        }
+        // amix sums at normalize=0 (the volumes stay as given) with no limiter; this is the hook for one.
+        if let Ok(raw) = j["audio_filter"].s()
+            && let Some(last) = g.audio.take()
+        {
+            g.filters.push(format!("[{last}]{raw}[master]"));
+            g.audio = Some("master".into());
         }
         Ok(g)
     }
@@ -385,8 +456,9 @@ impl Graph {
 pub fn execute(j: &J) -> R<J> {
     let clips = j["clips"].items()?;
     let tracks = j["audio_tracks"].list()?;
+    let threads = j["threads"].opt_u(1)?.to_string();
     let mut cmd = Command::new(crate::render_types::ffmpeg());
-    cmd.args(["-nostdin", "-v", "error", "-filter_complex_threads", "1"]);
+    cmd.args(["-nostdin", "-v", "error", "-filter_complex_threads", &threads]);
     let mut media = vec![];
     for (item, key) in clips
         .iter()
@@ -394,8 +466,8 @@ pub fn execute(j: &J) -> R<J> {
         .chain(tracks.iter().map(|v| (v, "audio")))
     {
         let p = item[key].s()?;
-        media.push(probe(p)?);
-        cmd.args(["-threads", "1", "-i", p]);
+        media.push(probe(Path::new(p))?);
+        cmd.args(["-threads", &threads, "-i", p]);
     }
     let first = stream(&media[0], "video").ok_or("first clip lacks video")?;
     let w = j["width"].opt_u(first["width"].u()?)?;
@@ -415,11 +487,11 @@ pub fn execute(j: &J) -> R<J> {
     }
     let graph = Graph::build(j, &media, w, h, fps)?;
     for path in &graph.sound_files {
-        let info = probe(path)?;
+        let info = probe(Path::new(path))?;
         if stream(&info, "audio").is_none() {
             return fail("event sound lacks audio stream");
         }
-        cmd.args(["-threads", "1", "-i", path]);
+        cmd.args(["-threads", &threads, "-i", path]);
     }
     let codec = crate::render_types::codec_for(
         j["codec"].s().unwrap_or("h264"),
@@ -444,7 +516,7 @@ pub fn execute(j: &J) -> R<J> {
         let res = child_output(
             cmd.arg("-c:v")
                 .args(codec)
-                .args(["-threads", "1", "-pix_fmt", "yuv420p", "-f", "mp4", "-y"])
+                .args(["-threads", &threads, "-pix_fmt", "yuv420p", "-f", "mp4", "-y"])
                 .arg(&out.tmp),
         )?;
         if !res.status.success() {
@@ -463,11 +535,13 @@ pub fn execute(j: &J) -> R<J> {
         ("height", num(h)),
         ("fps", J::Num(fps)),
         ("duration_s", J::Num(graph.total)),
+        ("clip_starts_s", nums(graph.starts.iter().copied())),
         ("clips", num(clips.len())),
         ("audio_tracks", num(tracks.len())),
     ]);
     if j["event_audio"] != J::Null {
-        result["event_sfx"] = num(graph.event_sfx);
+        result["event_sfx"] = num(graph.event_sounds.len());
+        result["event_sounds"] = arr(graph.event_sounds);
     }
     Ok(result)
 }
@@ -498,6 +572,23 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn keep_clip_audio_mixes_clip_audio_with_tracks() -> R<()> {
+        let clip = parse(
+            br#"{"streams":[{"codec_type":"video","duration":"1"},{"codec_type":"audio","duration":"1"}]}"#,
+        )?;
+        let track = parse(br#"{"streams":[{"codec_type":"audio","duration":"2"}]}"#)?;
+        let mix = |extra: &str| -> R<String> {
+            let job = parse(format!(r#"{{"clips":[{{}},{{}}],"audio_tracks":[{{}}]{extra}}}"#).as_bytes())?;
+            let media = [clip.clone(), clip.clone(), track.clone()];
+            Ok(Graph::build(&job, &media, 64, 64, 30.)?.filters.join(";"))
+        };
+        let replaced = mix("")?;
+        assert!(!replaced.contains("[a0]") && replaced.contains("[t0]amix=inputs=1:"), "{replaced}");
+        let kept = mix(r#","keep_clip_audio":true"#)?;
+        assert!(kept.contains("[t0][mix1]amix=inputs=2:"), "{kept}");
+        Ok(())
+    }
+    #[test]
     fn transition_offsets_follow_accumulated_duration() -> R<()> {
         let job =
             parse(br#"{"clips":[{},{"transition":{"type":"fadeblack","duration_s":0.2}},{}]}"#)?;
@@ -513,12 +604,41 @@ mod tests {
         let media = parse(br#"{"streams":[{"codec_type":"video","duration":"2"}]}"#)?;
         let graph = Graph::build(&job, &[media.clone(), media], 64, 64, 30.)?;
         let filters = graph.filters.join(";");
-        assert_eq!(graph.event_sfx, 3);
+        assert_eq!(graph.event_sounds.len(), 3);
         assert!(filters.contains("asplit=2"));
         assert!(filters.contains("volume=0.5,adelay=14400S:all=1"));
         assert!(filters.contains("volume=0.5,adelay=52800S:all=1"));
         assert!(filters.contains("volume=1,adelay=52800S:all=1"));
         assert!(filters.contains("amix=inputs=3:dropout_transition=0:normalize=0"));
+        Ok(())
+    }
+
+    #[test]
+    fn sound_only_kind_overrides_the_event_audio_filter() -> R<()> {
+        let job = parse(
+            br#"{"clips":[{}],"event_audio":{"events":[
+                {"trigger_id":"launch","kind":"exit","time_s":0.1},
+                {"trigger_id":"launch","kind":"enter","time_s":0.2},
+                {"trigger_id":"landing","kind":"enter","time_s":0.3},
+                {"trigger_id":"landing","kind":"exit","time_s":0.4}],
+              "sounds":{"launch":{"audio":"a.wav","only_kind":"exit"},"landing":"b.wav"}}}"#,
+        )?;
+        let media = parse(br#"{"streams":[{"codec_type":"video","duration":"1"}]}"#)?;
+        let g = Graph::build(&job, &[media], 64, 64, 30.)?;
+        let placed = g
+            .event_sounds
+            .iter()
+            .map(|e| -> R<(String, f64, String)> {
+                Ok((e["trigger_id"].s()?.into(), e["time_s"].f()?, e["audio"].s()?.into()))
+            })
+            .collect::<R<Vec<_>>>()?;
+        assert_eq!(
+            placed,
+            [
+                ("launch".to_string(), 0.1, "a.wav".to_string()),
+                ("landing".to_string(), 0.3, "b.wav".to_string())
+            ]
+        );
         Ok(())
     }
 
@@ -602,7 +722,7 @@ mod tests {
         let result = execute(&job)?;
         assert_eq!(result["event_sfx"], num(1));
         assert!(output.is_file());
-        assert!(stream(&probe(output_path)?, "audio").is_some());
+        assert!(stream(&probe(Path::new(output_path))?, "audio").is_some());
         let decoded = child_output(Command::new(crate::render_types::ffmpeg()).args([
             "-nostdin",
             "-v",

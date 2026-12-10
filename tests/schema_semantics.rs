@@ -5,7 +5,7 @@
 //! frame in its description.
 //! A suffix is self-describing by the docs convention, and counts, seeds and plain factors with
 //! no such name word are left out: requiring prose on all of them would bury the ones that matter.
-use formframe::{J, discovery::schema, validate::MAX_FRAMES};
+use formframe::{J, discovery::schema};
 
 /// Name parts that mean a physical quantity whose unit or frame the name alone does not give.
 const QUANTITY: &[&str] = &[
@@ -96,6 +96,52 @@ fn description(v: &J) -> &str {
     v["description"].s().unwrap_or("")
 }
 
+fn result_defs() -> impl Iterator<Item = (&'static String, &'static J)> {
+    schema()["$defs"]
+        .obj()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name.starts_with("result_") || name.ends_with("_report"))
+}
+
+/// Result definitions stay open (ops add result keys), so each key they do list says its type;
+/// a value open on purpose says free-form, as in the input gap rule.
+#[test]
+fn listed_result_keys_have_a_type() {
+    const TYPED: &[&str] = &["type", "$ref", "oneOf", "anyOf", "allOf", "enum", "const"];
+    let mut fields = vec![];
+    for (name, def) in result_defs() {
+        properties(name, def, &mut fields);
+    }
+    let untyped: Vec<&str> = fields
+        .iter()
+        .filter(|(_, v)| {
+            TYPED.iter().all(|k| v[*k] == J::Null)
+                && !description(v).to_lowercase().contains("free-form")
+        })
+        .map(|(p, _)| p.as_str())
+        .collect();
+    assert!(untyped.is_empty(), "give these result keys a type: {untyped:?}");
+}
+
+#[test]
+fn result_defs_are_open() {
+    fn closed(n: &J) -> bool {
+        match n {
+            J::Obj(m) => {
+                m.get("additionalProperties") == Some(&J::Bool(false)) || m.values().any(closed)
+            }
+            J::Arr(a) => a.iter().any(closed),
+            _ => false,
+        }
+    }
+    let shut: Vec<&str> = result_defs()
+        .filter(|(_, d)| closed(d))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(shut.is_empty(), "result defs with additionalProperties false: {shut:?}");
+}
+
 #[test]
 fn quantity_fields_state_their_unit_or_frame() {
     let fields = input_fields();
@@ -160,17 +206,5 @@ fn key_lists_say_how_values_move_between_keys() {
             text.split(|c: char| !c.is_alphanumeric()).any(|w| BETWEEN_KEYS.contains(&w)),
             "{p}: say how values move between keys (linear, ease, hold, ...)"
         );
-    }
-}
-
-#[test]
-fn frame_range_descriptions_carry_the_enforced_limit() {
-    let defs = &schema()["$defs"];
-    let limit = MAX_FRAMES.to_string();
-    for op in ["op_shot", "op_framing-qa"] {
-        for field in ["start_frame", "end_frame"] {
-            let d = description(&defs[op]["properties"][field]);
-            assert!(d.contains(&limit), "{op}.{field}: {d:?}");
-        }
     }
 }

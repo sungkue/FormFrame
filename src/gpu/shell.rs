@@ -222,10 +222,10 @@ void main() {
     if (v_layer_h > max_h) discard;
 
     float base_r = 0.46 * mix(1.0, 1.32, clamp(u_clump, 0.0, 1.0));
-    float radius = max(base_r * (1.0 - clamp(u_taper, 0.0, 0.98) * pow(v_layer_h, 0.75)), 0.035);
+    float radius = max(base_r * (1.0 - u_taper * pow(v_layer_h, 0.75)), 0.035);
     if (dist > radius) discard;
 
-    float ao = mix(1.0 - clamp(u_ao, 0.0, 0.95), 1.0, pow(v_layer_h, 0.62));
+    float ao = mix(1.0 - u_ao, 1.0, pow(v_layer_h, 0.62));
     vec3 albedo = mix(u_base_color, u_tip_color, pow(v_layer_h, 0.85));
     vec3 lit = albedo * (0.72 * ndl + 0.58 * hemi) * ao;
     out_rgba = vec4(clamp(lit, 0.0, 1.0), 1.0);
@@ -297,7 +297,13 @@ pub(crate) fn render_views(
     if verts.is_empty() || indices.is_empty() || views.is_empty() {
         return Err("empty shell geometry or views".into());
     }
-    let (gl, _caps, _ctx) = backend::create_context()?;
+    let (gl, caps, _ctx) = backend::create_context()?;
+    if cell_size > caps.max_tex_size {
+        return Err(format!(
+            "shell.size: got {cell_size} px, this GPU's texture limit is {} px",
+            caps.max_tex_size
+        ));
+    }
     let prog = gl.compile_program(SHELL_VS, SHELL_FS)?;
 
     let fbo = gl.gen_framebuffer();

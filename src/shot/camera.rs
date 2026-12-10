@@ -168,6 +168,51 @@ fn angles_from_offset(offset: V) -> (f64, f64, f64) {
     (yaw.to_degrees(), pitch.to_degrees(), d)
 }
 
+/// Built-in `shot_size` framings: name; target = anchor `from` lerped toward anchor `to` by `t`
+/// (subject head, chest, hips or center); frame height as a multiple of the subject height (at
+/// least 0.25 m); vertical fov; yaw from the subject's facing; pitch (degrees). The eye distance
+/// is frame height / (2 tan(fov / 2)) / min(width / height, 1), at least 0.15 m.
+/// `over_shoulder` is computed from the shoulder point instead.
+const SHOT_SIZES: [(&str, [&str; 2], f64, f64, f64, f64, f64); 6] = [
+    ("extreme_closeup", ["head", "head"], 0.0, 0.22, 50.0, 0.0, 0.0),
+    ("closeup", ["head", "chest"], 0.25, 0.38, 50.0, 8.0, 2.0),
+    ("medium", ["chest", "hips"], 0.30, 0.72, 42.0, 12.0, 3.0),
+    ("full", ["center", "center"], 0.0, 1.24, 38.0, 15.0, 4.0),
+    ("wide", ["center", "center"], 0.0, 2.15, 32.0, 18.0, 6.0),
+    ("low_angle_hero", ["chest", "hips"], 0.45, 1.32, 34.0, 20.0, -18.0),
+];
+
+/// What `camera.shot_size` `name` stands for (`SHOT_SIZES`), as `tool preset shot_size <name>` shows it.
+pub(crate) fn shot_size_fields(name: &str) -> R<J> {
+    let rule = match name {
+        "over_shoulder" => Some(
+            "eye behind and beside the shoulder of camera.shoulder_actor (side: shoulder_side), aimed at the subject's head",
+        ),
+        "first_person" => Some(
+            "eye at the subject's head or eye bone; camera.attach_bone, local_offset, forward_axis and fov_deg set it",
+        ),
+        _ => None,
+    };
+    if let Some(rule) = rule {
+        return Ok(obj([("rule", st(rule))]));
+    }
+    let &(_, [from, to], t, frame_h, fov, yaw, pitch) = SHOT_SIZES
+        .iter()
+        .find(|s| s.0 == name)
+        .ok_or("unknown shot_size")?;
+    Ok(obj([
+        ("target", obj([("from", st(from)), ("to", st(to)), ("t", J::Num(t))])),
+        ("frame_height_x_subject_height", J::Num(frame_h)),
+        ("fov_deg", J::Num(fov)),
+        ("yaw_from_facing_deg", J::Num(yaw)),
+        ("pitch_deg", J::Num(pitch)),
+        (
+            "distance",
+            st("frame height / (2 tan(fov_deg / 2)) / min(width / height, 1), at least 0.15 m"),
+        ),
+    ]))
+}
+
 fn shot_size_defaults(
     size: &str,
     subject: &SubjectFrame,
@@ -177,30 +222,6 @@ fn shot_size_defaults(
     let h_subj = (subject.hi.1 - subject.lo.1).max(0.25);
     let mut base_yaw = subject.forward.0.atan2(subject.forward.2).to_degrees();
     let (target, fh, fov, rel_yaw, pitch): (V, f64, f64, f64, f64) = match size {
-        "extreme_closeup" => (subject.head, 0.22 * h_subj, 50.0, 0.0, 0.0),
-        "closeup" => (
-            subject.head.lerp(subject.chest, 0.25),
-            0.38 * h_subj,
-            50.0,
-            8.0,
-            2.0,
-        ),
-        "medium" => (
-            subject.chest.lerp(subject.hips, 0.30),
-            0.72 * h_subj,
-            42.0,
-            12.0,
-            3.0,
-        ),
-        "full" => (subject.center, 1.24 * h_subj, 38.0, 15.0, 4.0),
-        "wide" => (subject.center, 2.15 * h_subj, 32.0, 18.0, 6.0),
-        "low_angle_hero" => (
-            subject.chest.lerp(subject.hips, 0.45),
-            1.32 * h_subj,
-            34.0,
-            20.0,
-            -18.0,
-        ),
         "over_shoulder" => {
             let side = if shoulder_side == "left" { -1.0 } else { 1.0 };
             let sp = subject.shoulder_pos.unwrap_or_else(|| {
@@ -228,7 +249,25 @@ fn shot_size_defaults(
             let (yaw_os, pitch_os, d_os) = angles_from_offset(eye_os - tgt);
             return Ok((tgt, d_os.max(0.15), 45.0, yaw_os, pitch_os));
         }
-        other => return fail(&format!("unknown shot_size '{other}'")),
+        other => {
+            let Some(&(_, [from, to], t, frame_h, fov, yaw, pitch)) =
+                SHOT_SIZES.iter().find(|s| s.0 == other)
+            else {
+                return fail(&format!("unknown shot_size '{other}'"));
+            };
+            let anchor = |name: &str| match name {
+                "head" => subject.head,
+                "chest" => subject.chest,
+                "hips" => subject.hips,
+                _ => subject.center,
+            };
+            let target = if from == to {
+                anchor(from)
+            } else {
+                anchor(from).lerp(anchor(to), t)
+            };
+            (target, frame_h * h_subj, fov, yaw, pitch)
+        }
     };
     let d = (fh / (2.0 * (0.5 * fov.to_radians()).tan()) / aspect.min(1.0)).max(0.15);
     base_yaw += rel_yaw;
@@ -475,9 +514,6 @@ pub(crate) fn evaluate_camera(
         let u = crate::timeline::ease(&dz["curve"], raw_u)?;
         let fov0 = dz["fov_start_deg"].f()?;
         let fov1 = dz["fov_end_deg"].f()?;
-        if !(1.0..179.0).contains(&fov0) || !(1.0..179.0).contains(&fov1) {
-            return fail("dolly_zoom FOV must be in 1..179 deg");
-        }
         let d0 = (eye - target).len().max(0.05);
         let h_ref = d0 * (0.5 * fov0.to_radians()).tan();
         fov = fov0 + (fov1 - fov0) * u;
@@ -568,8 +604,18 @@ pub(crate) fn evaluate_camera(
 
     let back = (eye - target).unit();
     let right = up.cross(back).unit();
-    if right.len() < 0.99 || !(1.0..179.0).contains(&fov) {
-        return fail("degenerate camera or invalid vertical FOV");
+    if right.len() < 0.99 {
+        return fail(&format!(
+            "camera at frame {frame} has no view basis: pos {:?}, target {:?}, up {:?} (pos equals target, or up is parallel to target - pos)",
+            eye.a(),
+            target.a(),
+            up.a()
+        ));
+    }
+    if !(1.0..179.0).contains(&fov) {
+        return fail(&format!(
+            "camera fov_deg at frame {frame} is {fov}, accepted 1..179 (fov_deg, camera.fov_deg, camera_keys[].fov_deg)"
+        ));
     }
     let near = now.near;
     let distance = (eye - target).len();
@@ -599,9 +645,11 @@ pub(crate) fn evaluate_camera(
     .fit_depth(subject.center, subject.radius, 0.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn camera(
     j: &J,
     frame: f64,
+    fps: f64,
     center: V,
     radius: f64,
     follow: V,
@@ -609,7 +657,7 @@ pub(super) fn camera(
     h: usize,
 ) -> R<View> {
     let subject = SubjectFrame::from_bounds(center, radius);
-    evaluate_camera(j, frame, 30.0, &subject, follow, w, h)
+    evaluate_camera(j, frame, fps, &subject, follow, w, h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -631,8 +679,12 @@ pub(super) fn look_at(
     } else {
         right = right.unit();
     }
-    if right.len() < 0.99 || !(1.0..179.0).contains(&fov) {
-        return fail("degenerate chase camera or invalid vertical FOV");
+    if right.len() < 0.99 {
+        return fail(&format!(
+            "follow_actor chase camera has no view basis: eye {:?} equals its look target {:?} (chase_offset and look_offset give the same point)",
+            eye.a(),
+            target.a()
+        ));
     }
     let distance = (eye - target).len().max(NEAR);
     Ok(View {
@@ -734,7 +786,9 @@ impl FirstPersonConfig {
             .or_else(|| j["fov_deg"].f().ok())
             .unwrap_or(70.0);
         if !(1.0..179.0).contains(&fov_deg) {
-            return fail("first_person fov_deg must be in 1..179");
+            return fail(&format!(
+                "first_person fov_deg is {fov_deg}, accepted 1..179 (show_fp_camera.fov_deg, camera.fov_deg, fov_deg)"
+            ));
         }
         let near_clip = near_clip(cam, if active { 0.04 } else { NEAR })?;
         let cull_self_head = if cam["cull_self_head"] == J::Null {
@@ -1113,6 +1167,27 @@ pub(super) fn light_track(l: Lights, frame: usize, time: f64, unity: bool) -> J 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shot_size_fields_describe_every_size() -> R<()> {
+        for name in [
+            "extreme_closeup",
+            "closeup",
+            "medium",
+            "full",
+            "wide",
+            "low_angle_hero",
+            "over_shoulder",
+            "first_person",
+        ] {
+            shot_size_fields(name)?;
+        }
+        let closeup = shot_size_fields("closeup")?;
+        assert!(closeup["fov_deg"] == J::Num(50.0));
+        assert!(closeup["target"]["to"] == st("chest"));
+        assert!(shot_size_fields("dutch").is_err());
+        Ok(())
+    }
 
     #[test]
     fn dolly_zoom_preserves_subject_screen_height() -> R<()> {

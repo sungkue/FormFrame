@@ -330,9 +330,6 @@ impl Model {
     fn peek_doc(p: &Path) -> R<(J, Option<(File, u64)>, u64)> {
         let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let file_len = f.metadata()?.len();
-        if file_len > 128 << 20 {
-            return fail("model exceeds 128 MiB");
-        }
         let mut header = [0; 20];
         if file_len >= 20 {
             f.read_exact(&mut header)?;
@@ -345,9 +342,8 @@ impl Model {
                 return fail("invalid GLB header");
             }
             let json_len = u32le(&header[12..]);
-            if json_len > (16 << 20) {
-                return fail("GLB JSON too large");
-            }
+            // the fast path reads only the JSON chunk
+            Self::check_load_budget(p, json_len as u64, json_len as u64)?;
             let mut jb = vec![0; json_len];
             f.read_exact(&mut jb)?;
             let doc = parse(&jb)?;
@@ -364,7 +360,8 @@ impl Model {
             };
             Ok((doc, bin_info, file_len))
         } else {
-            let doc = parse(&read_file(p, 16 << 20)?)?;
+            Self::check_load_budget(p, file_len, file_len)?;
+            let doc = parse(&read_file(p, file_len)?)?;
             Ok((doc, None, file_len))
         }
     }

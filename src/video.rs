@@ -121,31 +121,45 @@ fn nearest(pts: &[f64], t: f64) -> usize {
         hi
     }
 }
+/// ffprobe of `path`: `streams[]` with codec_type, width, height, avg_frame_rate, duration and
+/// `format.duration`, as ffprobe's JSON.
+pub(crate) fn probe(path: &Path) -> R<J> {
+    let out = system::child_output(
+        Command::new(crate::render_types::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height,avg_frame_rate,duration:format=duration",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path),
+    )?;
+    if !out.status.success() {
+        return fail(&format!(
+            "ffprobe {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    parse(&out.stdout)
+}
+/// First stream of `kind` ("video", "audio") in a `probe` result.
+pub(crate) fn stream<'a>(info: &'a J, kind: &str) -> Option<&'a J> {
+    info["streams"]
+        .items()
+        .ok()?
+        .iter()
+        .find(|s| s["codec_type"].s().ok() == Some(kind))
+}
 impl Video {
     pub fn dimensions(path: &Path) -> R<(usize, usize)> {
-        let info = crate::system::child_output(
-            Command::new(crate::render_types::ffprobe())
-                .args([
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "stream=width,height",
-                    "-of",
-                    "csv=p=0:s=x",
-                ])
-                .arg(path)
-                .stdin(Stdio::null()),
-        )?;
-        if !info.status.success() {
-            return fail("ffprobe video dimensions failed");
-        }
-        let raw = std::str::from_utf8(&info.stdout)?.trim();
-        let (w, h) = raw
-            .split_once('x')
-            .ok_or("ffprobe missing width x height")?;
-        Ok((w.parse::<usize>()?, h.parse::<usize>()?))
+        let info = probe(path)?;
+        let s = stream(&info, "video")
+            .ok_or_else(|| format!("ffprobe {}: no video stream", path.display()))?;
+        Ok((s["width"].u()?, s["height"].u()?))
     }
     pub fn open(j: &J, size: usize, fps: f64) -> R<Self> {
         Self::open_panel(j, size, fps, None)

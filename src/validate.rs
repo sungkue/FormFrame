@@ -282,31 +282,18 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             }
         }
     }
-    for c in j["clips"]
-        .list()?
-        .iter()
-        .chain(j["actors"].list()?)
-        .chain(j["audio_tracks"].list()?)
-        .chain(j["vfx_trails"].list()?)
-        .chain(j["ribbon_trails"].list()?)
-        .chain(j["vfx_particles"].list()?)
-        .chain(j["material_overrides"].list()?)
-        .chain(j["attach"].list()?)
-        .chain(j["cuts"].list()?)
-        .chain(std::iter::once(&j["layer"]))
-        .chain(std::iter::once(&j["look_at"]["target_actor"]))
-    {
-        for (src, key) in [
-            (c, "texture"),
-            (c, "erosion_map"),
-            (c, "back_texture"),
-            (c, "video"),
-            (c, "audio"),
-            (c, "model"),
-            (c, "events"),
-            (&c["overlay"], "video"),
-            (&c["overlay"], "cameras"),
-        ] {
+    let mut items: Vec<&J> = Vec::new();
+    for k in crate::ops::PATH_ITEM_ARRAYS {
+        items.extend(j[k].list()?);
+    }
+    items.extend([&j["layer"], &j["look_at"]["target_actor"]]);
+    for c in items {
+        let overlay = &c["overlay"];
+        for (src, key) in crate::ops::ITEM_INPUT_FIELDS
+            .map(|k| (c, k))
+            .into_iter()
+            .chain([(overlay, "video"), (overlay, "cameras")])
+        {
             if let Ok(p) = src[key].s() {
                 paths.push((format!("comparison {key} missing: {p}"), p.to_owned()));
             }
@@ -419,11 +406,32 @@ pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
     pre_run(j)
 }
 
+/// The request's own planned output (`jobs::planned`) must not exist yet, dry run included, so
+/// every path refuses before work starts. Leaf requests only: a batch owns its step outputs
+/// (receipts, cached versions). A png_seq shot writes into an existing directory and an in-place
+/// undo replaces its model.
+pub fn fresh_output(j: &J) -> R<()> {
+    let op = j["op"].s()?;
+    // forma hands its output path to the external tool, which replaces the file.
+    if op == "forma"
+        || (op == "shot" && j["format"].s().ok() == Some("png_seq"))
+        || (op == "undo" && j["in_place"] == J::Bool(true))
+    {
+        return Ok(());
+    }
+    if let Ok(p) = crate::jobs::planned(j)?.s()
+        && Path::new(p).exists()
+    {
+        return fail(&format!("output already exists: {p}; choose a new output path"));
+    }
+    Ok(())
+}
+
 /// Checks every run makes before work starts (sync, async, batch step, dry run), so a dry run
 /// refuses what the render would.
 pub fn pre_run(j: &J) -> R<()> {
-    if j["fps"].f().is_ok() {
-        crate::tracks::rate(&j["fps"], 30.)?;
+    if let Ok(limit) = j["texture_max"].u() {
+        texture_limit(limit)?;
     }
     if let Some(check) = crate::ops::lookup(j["op"].s()?)
         .and_then(|o| o.def())
@@ -500,9 +508,6 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     if let Some(check) = def.and_then(|d| d.check) {
         check(j)?;
     }
-    if let Ok(limit) = j["texture_max"].u() {
-        texture_limit(limit)?;
-    }
     for (k, v) in j.obj()? {
         if *v != J::Null && spec["properties"][k.as_str()] == J::Null {
             let valid_keys: Vec<&str> = spec["properties"]
@@ -574,10 +579,19 @@ fn output_extension(op: &str, product_ext: Option<&str>, j: &J) -> R<()> {
 }
 /// Particle fields that only one kind reads (src/vfx.rs); other kinds would silently ignore them.
 fn particle_kind_fields(e: &J) -> R<()> {
-    const ONLY: [(&[&str], &[&str]); 5] = [
+    const ONLY: [(&[&str], &[&str]); 7] = [
         (&["smoke", "ink_puff"], &["alpha_erosion"]),
         (&["ink_puff"], &["ink_edge"]),
         (&["decal"], &["rotation_deg", "spin_deg_s"]),
+        // the plane of their sprite
+        (&["decal", "ring"], &["normal"]),
+        // every sprite kind samples it; a mesh particle draws its model, no sprite
+        (
+            &[
+                "sparks", "dust", "embers", "rain", "ring", "smoke", "ink_puff", "bolt", "decal",
+            ],
+            &["texture"],
+        ),
         (
             &["bolt"],
             &[
@@ -813,20 +827,13 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
     }
     Ok(())
 }
-/// Frames one shot or framing-qa pass may span, end_frame - start_frame: 10 min at 60 fps. The
-/// clip, retime, reference and video tracks share it. Cost grows with end_frame itself: the
-/// simulation clock, IK and look goals and trigger replay are built for every frame from 0.
+/// 10 min at 60 fps: a cost cap some clip, retime, reference and video readers still apply to
+/// their own frame counts. `frame_span` does not: a longer shot only takes longer.
 pub const MAX_FRAMES: usize = 36_000;
 /// `what` renders frames `start..=end` (a single `frame` N is N..=N).
 pub(crate) fn frame_span(what: &str, start: usize, end: usize) -> R<()> {
     if end < start {
         return fail(&format!("{what}: end_frame {end} is before start_frame {start}"));
-    }
-    if end - start > MAX_FRAMES {
-        return fail(&format!(
-            "{what}: frames {start}..={end} span {} frames; end_frame - start_frame must be <= {MAX_FRAMES} (10 min at 60 fps); render several shots and join them with op edit",
-            end - start
-        ));
     }
     Ok(())
 }
@@ -852,17 +859,35 @@ pub(crate) fn forma_async_rules(j: &J) -> R<()> {
     }
     Ok(())
 }
-pub fn texture_limit(limit: usize) -> R<()> {
-    if !(1..=8192).contains(&limit) {
-        return fail(&format!("texture_max: got {limit}, expected 1..=8192 px"));
+/// `need` bytes held at once fit the working-memory budget (`--mem-mb`); a refusal prints both.
+fn fits_memory(field: &str, held: &str, need: f64, fix: &str) -> R<()> {
+    let budget = crate::system::mem_budget_bytes() as f64;
+    if need > budget {
+        let mb = |b: f64| b / (1 << 20) as f64;
+        return fail(&format!(
+            "{field}: {held} keeps {:.0} MB, over the {:.0} MB working-memory budget; {fix} or raise --mem-mb",
+            mb(need),
+            mb(budget)
+        ));
     }
     Ok(())
 }
+/// Decode side of a texture (the loader divides by it, so 0 is refused). One decoded RGBA texture
+/// at that side is 4 B/px.
+pub fn texture_limit(limit: usize) -> R<()> {
+    if limit == 0 {
+        return fail("texture_max: got 0, expected >= 1 px");
+    }
+    let held = format!("one {limit} x {limit} RGBA texture at 4 B/px");
+    fits_memory("texture_max", &held, (limit as f64).powi(2) * 4., "lower texture_max")
+}
+/// Tile side of start/sheet/compare/trails (default 512; the schema holds the 32 px floor). One
+/// size x size tile keeps 12 B/px of render buffers (render.rs `workspace`, without the model's
+/// share).
 pub fn render_size(j: &J) -> R<usize> {
     let s = j["size"].opt_u(512)?;
-    if !(32..=2048).contains(&s) {
-        return fail(&format!("{}.size: got {s}, expected 32..=2048 px", j["op"].s()?));
-    }
+    let held = format!("a {s} x {s} tile at 12 B/px");
+    fits_memory(&format!("{}.size", j["op"].s()?), &held, (s as f64).powi(2) * 12., "lower size")?;
     Ok(s)
 }
 
@@ -898,11 +923,13 @@ mod tests {
     }
 
     #[test]
-    fn texture_limit_accepts_up_to_8192() {
+    fn texture_limit_needs_one_px_and_fits_the_memory_budget() {
         assert!(texture_limit(1).is_ok());
+        // 256 MiB, under the smallest budget (280 000 000 B)
         assert!(texture_limit(8192).is_ok());
         assert!(texture_limit(0).is_err());
-        assert!(texture_limit(8193).is_err());
+        let e = texture_limit(1 << 20).unwrap_err().to_string();
+        assert!(e.contains("texture_max") && e.contains("4194304 MB"), "{e}");
     }
 
     #[test]
@@ -1094,18 +1121,13 @@ mod tests {
     }
 
     #[test]
-    fn frame_span_names_the_frames_and_the_limit() {
+    fn frame_span_takes_any_length_and_names_a_reversed_range() {
         let span = |start: usize, end: usize| {
             request(&shot(&format!(
                 r#","output":"a.mp4","start_frame":{start},"end_frame":{end}"#
             )))
         };
-        assert!(span(10, 10 + MAX_FRAMES).is_ok());
-        let e = span(0, MAX_FRAMES + 1).unwrap_err().to_string();
-        assert!(
-            e.contains(&format!("{} frames", MAX_FRAMES + 1)) && e.contains(&MAX_FRAMES.to_string()),
-            "{e}"
-        );
+        assert!(span(0, 10 * MAX_FRAMES).is_ok());
         let e = span(5, 4).unwrap_err().to_string();
         assert!(e.contains("end_frame 4 is before start_frame 5"), "{e}");
     }
@@ -1138,11 +1160,14 @@ mod tests {
             r#""kind":"sparks","floor_mode":"bounce""#,
             r#""kind":"sparks","alpha_erosion":0.4"#,
             r#""kind":"dust","sub_emitters":[{"on":"expire","emitter":{"kind":"embers","ink_edge":0.5}}]"#,
+            r#""kind":"sparks","normal":[0,1,0]"#,
+            r#""kind":"mesh","model":"rock.glb","texture":"t.png""#,
         ] {
             let err = particle(p).unwrap_err().to_string();
             assert!(err.contains("ignores"), "{p}: {err}");
         }
         assert!(particle(r#""kind":"smoke","alpha_erosion":0.4"#).is_ok());
+        assert!(particle(r#""kind":"ring","normal":[0,1,0],"texture":"t.png""#).is_ok());
         assert!(particle(r#""kind":"mesh","model":"rock.glb","floor_mode":"bounce""#).is_ok());
     }
 

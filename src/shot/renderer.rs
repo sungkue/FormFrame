@@ -25,6 +25,17 @@ impl Renderer {
             .unwrap_or_else(|| crate::system::default_renderer());
         let renderer_mode = crate::gpu::parse_renderer_mode(requested_renderer)?;
         let has_diag_pass = scene.names.iter().any(|n| n == "zebra" || n == "curvature");
+        // neither renderer has a custom_shader draw for instanced meshes: they keep the built-in material
+        for (gi, ig) in scene.instance_groups.iter().enumerate() {
+            if let Some(p) = ig.paint.as_ref().filter(|p| p.has_custom_shaders()) {
+                crate::system::adjusted(
+                    &format!("instances.{gi}"),
+                    arr(p.custom_shaders().iter().map(|s| st(&s.source_path))),
+                    J::Null,
+                    "custom_shader_not_drawn_on_instances",
+                );
+            }
+        }
         let needs_gpu_custom_shader = scene.actors.iter().any(|a| {
             a.paint.as_ref().is_some_and(|p| p.has_custom_shaders())
                 || a.sequence.as_ref().is_some_and(|s| {
@@ -120,7 +131,10 @@ impl Renderer {
                     );
                 }
             }
-            Self::Gpu { .. } => crate::system::mark_gpu_active(),
+            Self::Gpu { caps, .. } => {
+                check_texture_sides(scene, caps.max_tex_size)?;
+                crate::system::mark_gpu_active()
+            }
         }
         Ok(renderer)
     }
@@ -128,4 +142,35 @@ impl Renderer {
     pub(super) fn is_gpu(&self) -> bool {
         matches!(self, Self::Gpu { .. })
     }
+}
+
+/// A decoded model texture (its side is at most texture_max) must fit the device texture limit.
+fn check_texture_sides(scene: &Scene, max: usize) -> R<()> {
+    let actors = scene.actors.iter().enumerate().flat_map(|(ai, a)| {
+        let frames = a
+            .sequence
+            .iter()
+            .flat_map(|s| s.frames.iter().filter_map(|(_, p)| p.as_ref()));
+        a.paint
+            .iter()
+            .chain(frames)
+            .map(move |p| (format!("actor {}", scene.labels[ai]), p))
+    });
+    let groups = scene
+        .instance_groups
+        .iter()
+        .enumerate()
+        .filter_map(|(gi, g)| Some((format!("instances[{gi}]"), g.paint.as_ref()?)));
+    let terrain = scene.terrain_built.iter().map(|t| ("terrain".to_string(), &t.paint));
+    for (owner, paint) in actors.chain(groups).chain(terrain) {
+        for (id, tex) in paint.image_entries() {
+            let (w, h, _) = tex.dims_rgba();
+            if w.max(h) > max {
+                return fail(&format!(
+                    "texture_max: {owner} glTF images[{id}] decodes to {w}x{h} px, above this GPU's max texture size {max} px per side"
+                ));
+            }
+        }
+    }
+    Ok(())
 }

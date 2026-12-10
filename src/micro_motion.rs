@@ -1,7 +1,7 @@
 use crate::{
     R, fail,
     json::*,
-    kinematics::{range, turn, vec3, weight},
+    kinematics::{axis, range, turn, vec3, weight},
     math::*,
     model::Model,
     pose_synth::{RigRoles, turn_world_axes},
@@ -11,9 +11,9 @@ use std::{f64::consts::TAU, path::Path};
 
 fn opt_range(j: &J, k: &str, default: f64, lo: f64, hi: f64) -> R<f64> {
     let v = j[k].opt_f(default)?;
-    if !v.is_finite() || !(lo..=hi).contains(&v) {
+    if !(lo..=hi).contains(&v) {
         return fail(&format!(
-            "micro-motion parameter '{k}' out of range {lo}..={hi}"
+            "micro-motion parameter '{k}' = {v}: accepted {lo}..={hi}"
         ));
     }
     Ok(v)
@@ -58,11 +58,11 @@ pub fn apply_breathing(
     }
     let n = poses.len();
     let (a, b, env) = frame_envelope(spec, n)?;
-    let rate_hz = opt_range(spec, "rate_hz", 0.28, 0.05, 3.0)?;
-    let chest_deg = opt_range(spec, "chest_deg", 2.2, 0.0, 25.0)?;
-    let spine_deg = opt_range(spec, "spine_deg", 1.0, 0.0, 25.0)?;
-    let shoulder_deg = opt_range(spec, "shoulder_deg", 1.8, 0.0, 25.0)?;
-    let phase_rad = opt_range(spec, "phase_rad", 0.0, -100.0, 100.0)?;
+    let rate_hz = opt_range(spec, "rate_hz", 0.28, 0.0, f64::INFINITY)?;
+    let chest_deg = opt_range(spec, "chest_deg", 2.2, 0.0, f64::INFINITY)?;
+    let spine_deg = opt_range(spec, "spine_deg", 1.0, 0.0, f64::INFINITY)?;
+    let shoulder_deg = opt_range(spec, "shoulder_deg", 1.8, 0.0, f64::INFINITY)?;
+    let phase_rad = spec["phase_rad"].opt_f(0.0)?;
     let loop_safe = spec["loop_safe"] == J::Bool(true);
     let dur = (b.saturating_sub(a)) as f64 / fps.max(1e-6);
     let omega = loop_omega(rate_hz, dur, loop_safe);
@@ -133,11 +133,11 @@ pub fn apply_idle_sway(
     }
     let n = poses.len();
     let (a, b, env) = frame_envelope(spec, n)?;
-    let rate_hz = opt_range(spec, "rate_hz", 0.22, 0.02, 3.0)?;
-    let pelvis_shift_m = opt_range(spec, "pelvis_shift_m", 0.018, 0.0, 0.5)?;
-    let fore_aft_m = opt_range(spec, "fore_aft_m", 0.006, 0.0, 0.5)?;
-    let spine_counter_deg = opt_range(spec, "spine_counter_deg", 2.0, 0.0, 25.0)?;
-    let phase_rad = opt_range(spec, "phase_rad", 0.0, -100.0, 100.0)?;
+    let rate_hz = opt_range(spec, "rate_hz", 0.22, 0.0, f64::INFINITY)?;
+    let pelvis_shift_m = opt_range(spec, "pelvis_shift_m", 0.018, 0.0, f64::INFINITY)?;
+    let fore_aft_m = opt_range(spec, "fore_aft_m", 0.006, 0.0, f64::INFINITY)?;
+    let spine_counter_deg = opt_range(spec, "spine_counter_deg", 2.0, 0.0, f64::INFINITY)?;
+    let phase_rad = spec["phase_rad"].opt_f(0.0)?;
     let loop_safe = spec["loop_safe"] == J::Bool(true);
     let dur = (b.saturating_sub(a)) as f64 / fps.max(1e-6);
     let omega = loop_omega(rate_hz, dur, loop_safe);
@@ -189,23 +189,29 @@ enum LookTarget {
 }
 
 impl LookTarget {
-    fn sample(&self, f: usize, fps: f64) -> V {
-        match self {
+    /// Unit aim direction from `from` at frame `f` (zero when the target sits at `from`). Between
+    /// target_keys the direction turns along the shortest arc from one key's direction to the next.
+    fn aim(&self, f: usize, fps: f64, from: V) -> V {
+        let to = match self {
             Self::Static(v) => *v,
             Self::Keys(ks) => {
                 let ff = f as f64;
                 if ff <= ks[0].0 {
-                    return ks[0].1;
+                    ks[0].1
+                } else if ff >= ks.last().unwrap().0 {
+                    ks.last().unwrap().1
+                } else {
+                    let hi = ks.partition_point(|k| k.0 < ff).min(ks.len() - 1);
+                    let lo = hi.saturating_sub(1);
+                    let span = (ks[hi].0 - ks[lo].0).max(1e-9);
+                    let u = ((ff - ks[lo].0) / span).clamp(0.0, 1.0);
+                    let (da, db) = ((ks[lo].1 - from).unit(), (ks[hi].1 - from).unit());
+                    if da.len() < 0.5 || db.len() < 0.5 {
+                        ks[lo].1.lerp(ks[hi].1, u)
+                    } else {
+                        return Q::default().slerp(Q::arc(da, db), u).rot(da).unit();
+                    }
                 }
-                if ff >= ks.last().unwrap().0 {
-                    return ks.last().unwrap().1;
-                }
-                let hi = ks.partition_point(|k| k.0 < ff).min(ks.len() - 1);
-                let lo = hi.saturating_sub(1);
-                let span = (ks[hi].0 - ks[lo].0).max(1e-9);
-                ks[lo]
-                    .1
-                    .lerp(ks[hi].1, ((ff - ks[lo].0) / span).clamp(0.0, 1.0))
             }
             Self::Actor {
                 model,
@@ -222,19 +228,23 @@ impl LookTarget {
                     |b| w[b].pt(*offset),
                 )
             }
-        }
+        };
+        (to - from).unit()
     }
 }
 
-pub fn apply_look_at(
+/// Turns neck and head so the head's rest-facing axis aims at the target, limited per frame to
+/// max_yaw_deg / max_pitch_deg measured in the chest frame. None without a look_at spec, else the
+/// report: the facing axis used and the frame spans where the achieved aim is off the wanted one.
+pub fn look_at(
     m: &Model,
     roles: &RigRoles,
     poses: &mut [Vec<Tr>],
     fps: f64,
     spec: &J,
-) -> R<bool> {
+) -> R<Option<J>> {
     if *spec == J::Null {
-        return Ok(false);
+        return Ok(None);
     }
     let head = roles
         .head
@@ -292,18 +302,21 @@ pub fn apply_look_at(
     let n = poses.len();
     let (a, b, env) = frame_envelope(spec, n)?;
     let w_strength = weight(&spec["weight"])?;
-    let max_yaw = opt_range(spec, "max_yaw_deg", 55.0, 0.0, 120.0)?;
-    let max_pitch = opt_range(spec, "max_pitch_deg", 35.0, 0.0, 90.0)?;
+    let max_yaw = opt_range(spec, "max_yaw_deg", 55.0, 0.0, f64::INFINITY)?;
+    let max_pitch = opt_range(spec, "max_pitch_deg", 35.0, 0.0, f64::INFINITY)?;
     let neck_share = opt_range(spec, "neck_share", 0.4, 0.0, 1.0)?;
-    let lag_s = opt_range(spec, "lag_s", 0.12, 0.0, 2.0)?;
-    let custom_fwd = if spec["forward"] != J::Null {
+    let lag_s = opt_range(spec, "lag_s", 0.12, 0.0, f64::INFINITY)?;
+    // per axis: frames whose requested angle passed its limit, and the largest requested |angle|
+    let mut clamped = [(Vec::new(), 0f64), (Vec::new(), 0f64)];
+    // the model's front at rest: the caller's `forward`, else the rig's left/right limbs at rest
+    let (front, front_source) = if spec["forward"] != J::Null {
         let v = vec3(&spec["forward"])?.unit();
         if v.len() < 0.5 {
             return fail("look_at.forward cannot be zero");
         }
-        v
+        (v, "caller")
     } else {
-        roles.forward
+        (roles.forward, "rest_derived")
     };
 
     let rest_world = m.world(&m.rest);
@@ -313,8 +326,10 @@ pub fn apply_look_at(
         .or(roles.pelvis)
         .or(m.parent[head]);
     let rest_base_q_inv = base_ref.map_or(Q::default(), |bi| rest_world[bi].decomp().q.inv());
-    let local_base_fwd = rest_base_q_inv.rot(custom_fwd).unit();
+    let local_base_fwd = rest_base_q_inv.rot(front).unit();
     let local_base_up = rest_base_q_inv.rot(V::Y).unit();
+    // the head faces `front` at rest; its own rotation carries that axis through the clip
+    let head_fwd = rest_world[head].decomp().q.inv().rot(front).unit();
 
     let dt = 1.0 / fps.max(1e-6);
     let alpha_neck = if lag_s * 0.65 <= 1e-6 {
@@ -330,6 +345,8 @@ pub fn apply_look_at(
 
     let mut state_neck = (0.0f64, 0.0f64);
     let mut state_head = (0.0f64, 0.0f64);
+    // per frame: wanted and achieved [yaw, pitch] in the chest frame, and which axis hit its limit
+    let mut rows = Vec::with_capacity(b + 1 - a);
 
     for f in a..=b {
         let world = m.world(&poses[f]);
@@ -337,22 +354,31 @@ pub fn apply_look_at(
             let bq = world[bi].decomp().q;
             (bq.rot(local_base_fwd).unit(), bq.rot(local_base_up).unit())
         } else {
-            (custom_fwd, V::Y)
+            (front, V::Y)
         };
         let lat = up.cross(fwd).unit();
-        let dir = (tgt.sample(f, fps) - world[head].1).unit();
-
-        let (want_yaw, want_pitch) = if dir.len() > 0.5 {
-            let xf = dir.dot(fwd);
-            let xl = dir.dot(lat);
-            let xu = dir.dot(up);
-            let horiz = (xf * xf + xl * xl).sqrt().max(1e-8);
-            let yaw = xl.atan2(xf).to_degrees().clamp(-max_yaw, max_yaw);
-            let pitch = (-xu.atan2(horiz)).to_degrees().clamp(-max_pitch, max_pitch);
-            (yaw, pitch)
+        let dir = tgt.aim(f, fps, world[head].1);
+        let want = if dir.len() > 0.5 {
+            yaw_pitch(dir, fwd, lat, up)
         } else {
-            (0.0, 0.0)
+            [0.0, 0.0]
         };
+        let mut limited = [false; 2];
+        for (((frames, worst), hit), (angle, limit)) in clamped
+            .iter_mut()
+            .zip(&mut limited)
+            .zip(want.into_iter().zip([max_yaw, max_pitch]))
+        {
+            if angle.abs() > limit {
+                frames.push(f);
+                *worst = worst.max(angle.abs());
+                *hit = true;
+            }
+        }
+        let (want_yaw, want_pitch) = (
+            want[0].clamp(-max_yaw, max_yaw),
+            want[1].clamp(-max_pitch, max_pitch),
+        );
 
         if f == a {
             state_neck = (want_yaw, want_pitch);
@@ -365,45 +391,130 @@ pub fn apply_look_at(
         }
 
         let eff = w_strength * env[f];
-        if eff <= 0.0 {
-            continue;
-        }
-
-        if let Some(nk) = neck
-            && neck_share > 0.0
-        {
-            let q_nk = (crate::kinematics::axis(up, state_neck.0 * neck_share * eff)
-                * crate::kinematics::axis(lat, state_neck.1 * neck_share * eff))
-            .unit();
+        let achieved = if eff > 0.0 {
+            // angles are taken from where the head faces now: the chest frame turned onto its facing
+            let cur = yaw_pitch(world[head].decomp().q.rot(head_fwd), fwd, lat, up);
+            let r0 = (axis(up, cur[0]) * axis(lat, cur[1])).unit();
+            let (hf, hl, hu) = (r0.rot(fwd), r0.rot(lat), r0.rot(up));
+            let toward = |s: (f64, f64)| {
+                yaw_pitch((axis(up, s.0) * axis(lat, s.1)).rot(fwd), hf, hl, hu)
+            };
+            let (rel_neck, rel_head) = (toward(state_neck), toward(state_head));
+            let neck = neck.filter(|_| neck_share > 0.0);
+            let head_share = if neck.is_some() { 1.0 - neck_share } else { 1.0 };
+            let share = if neck.is_some() { neck_share } else { 0.0 };
+            if let Some(nk) = neck {
+                let q = (axis(hu, rel_neck[0] * share * eff) * axis(hl, rel_neck[1] * share * eff))
+                    .unit();
+                turn(m, &mut poses[f], &world, nk, q);
+            }
+            // the head takes the rest of the turn, from wherever the neck left it
+            let fin = [0, 1].map(|k| eff * (share * rel_neck[k] + head_share * rel_head[k]));
             let w_cur = m.world(&poses[f]);
-            turn(m, &mut poses[f], &w_cur, nk, q_nk);
-        }
-
-        let head_share = if neck.is_some() {
-            1.0 - neck_share
+            let now = yaw_pitch(w_cur[head].decomp().q.rot(head_fwd), hf, hl, hu);
+            let q = (axis(hu, fin[0]) * axis(hl, fin[1] - now[1]) * axis(hu, -now[0])).unit();
+            turn(m, &mut poses[f], &w_cur, head, q);
+            yaw_pitch(m.world(&poses[f])[head].decomp().q.rot(head_fwd), fwd, lat, up)
         } else {
-            1.0
+            yaw_pitch(world[head].decomp().q.rot(head_fwd), fwd, lat, up)
         };
-        if head_share > 0.0 {
-            let q_hd = (crate::kinematics::axis(up, state_head.0 * head_share * eff)
-                * crate::kinematics::axis(lat, state_head.1 * head_share * eff))
-            .unit();
-            let w_cur = m.world(&poses[f]);
-            turn(m, &mut poses[f], &w_cur, head, q_hd);
+        rows.push((f, want, achieved, limited));
+    }
+    for ((frames, worst), (field, limit)) in clamped.iter().zip([
+        ("look_at.max_yaw_deg", max_yaw),
+        ("look_at.max_pitch_deg", max_pitch),
+    ]) {
+        if !frames.is_empty() {
+            crate::system::adjusted(
+                field,
+                obj([
+                    ("max_requested_deg", J::Num(*worst)),
+                    ("frames", st(&crate::gate::merge_frames(frames))),
+                ]),
+                J::Num(limit),
+                "look_at_clamped",
+            );
         }
     }
-    Ok(true)
+    // spans of frames whose achieved aim is more than 0.5 deg off the wanted one, with the values
+    // of the span's worst frame
+    let off = |r: &(usize, [f64; 2], [f64; 2], [bool; 2])| {
+        ((r.1[0] - r.2[0] + 180.).rem_euclid(360.) - 180.)
+            .abs()
+            .max((r.1[1] - r.2[1]).abs())
+    };
+    let tenth = |x: f64| J::Num((x * 10.).round() / 10.);
+    let mut cols: [Vec<J>; 9] = Default::default();
+    for span in rows.chunk_by(|x, y| (off(x) > 0.5) == (off(y) > 0.5)) {
+        if off(&span[0]) <= 0.5 {
+            continue;
+        }
+        let worst = span.iter().max_by(|x, y| off(*x).total_cmp(&off(*y))).unwrap();
+        let limited = |k: usize| num(span.iter().filter(|r| r.3[k]).count());
+        let values = [
+            num(span[0].0),
+            num(span[span.len() - 1].0),
+            num(worst.0),
+            tenth(worst.1[0]),
+            tenth(worst.1[1]),
+            tenth(worst.2[0]),
+            tenth(worst.2[1]),
+            limited(0),
+            limited(1),
+        ];
+        for (col, v) in cols.iter_mut().zip(values) {
+            col.push(v);
+        }
+    }
+    let unit = |v: V| nums(v.a().map(|x| (x * 1e4).round() / 1e4));
+    let mut report = obj([
+        ("head_bone", st(&m.names[head])),
+        ("forward", unit(front)),
+        ("forward_source", st(front_source)),
+        ("head_local_forward", unit(head_fwd)),
+    ]);
+    if !cols[0].is_empty() {
+        let names = [
+            "from",
+            "to",
+            "frame",
+            "wanted_yaw_deg",
+            "wanted_pitch_deg",
+            "achieved_yaw_deg",
+            "achieved_pitch_deg",
+            "yaw_limited_frames",
+            "pitch_limited_frames",
+        ];
+        report["off_spans"] = J::Obj(
+            names
+                .into_iter()
+                .zip(cols)
+                .map(|(k, c)| (k.to_string(), arr(c)))
+                .collect(),
+        );
+    }
+    Ok(Some(report))
+}
+
+/// [yaw, pitch] in degrees of direction `d` in the frame (fwd, lat, up): yaw toward lat, pitch
+/// positive below the fwd-lat plane.
+fn yaw_pitch(d: V, fwd: V, lat: V, up: V) -> [f64; 2] {
+    let (xf, xl, xu) = (d.dot(fwd), d.dot(lat), d.dot(up));
+    let horiz = (xf * xf + xl * xl).sqrt().max(1e-8);
+    [xl.atan2(xf).to_degrees(), (-xu.atan2(horiz)).to_degrees()]
 }
 
 /// Stateless gaze turn used by `shot` actors (`actors[].look_at`): splits the yaw/pitch toward
-/// `target` (model space) over chest / neck / head and scales it by `w`.
+/// `target` (model space) over chest / neck / head and scales it by `w`. Yaw is limited to
+/// `g.max_deg`, pitch to `g.max_deg` and 60°. Returns the largest requested |angle| (deg) of an
+/// axis that hit its limit, None when neither did.
 pub(crate) fn look_toward(
     m: &Model,
     pose: &mut [Tr],
     g: &crate::shot_beats::LookGoal,
     target: V,
     w: f64,
-) {
+) -> Option<f64> {
     let world = m.world(pose);
     let (fwd, up) = if let Some(b) = g.base {
         let q = world[b].decomp().q;
@@ -414,13 +525,19 @@ pub(crate) fn look_toward(
     let lat = up.cross(fwd).unit();
     let dir = (target - world[g.head].1).unit();
     if dir.len() < 0.5 || lat.len() < 0.5 {
-        return;
+        return None;
     }
     let (xf, xl, xu) = (dir.dot(fwd), dir.dot(lat), dir.dot(up));
     let horiz = (xf * xf + xl * xl).sqrt().max(1e-8);
     let pitch_cap = g.max_deg.min(60.);
-    let yaw = xl.atan2(xf).to_degrees().clamp(-g.max_deg, g.max_deg) * w;
-    let pitch = (-xu.atan2(horiz)).to_degrees().clamp(-pitch_cap, pitch_cap) * w;
+    let (want_yaw, want_pitch) = (xl.atan2(xf).to_degrees(), (-xu.atan2(horiz)).to_degrees());
+    let clamped = [(want_yaw, g.max_deg), (want_pitch, pitch_cap)]
+        .into_iter()
+        .filter(|(a, cap)| a.abs() > *cap)
+        .map(|(a, _)| a.abs())
+        .reduce(f64::max);
+    let yaw = want_yaw.clamp(-g.max_deg, g.max_deg) * w;
+    let pitch = want_pitch.clamp(-pitch_cap, pitch_cap) * w;
     let chest = g.chest.filter(|&c| c != g.head && Some(c) != g.neck);
     let neck = g.neck.filter(|&n| n != g.head);
     let chest_share = if chest.is_some() { 0.15 } else { 0. };
@@ -441,6 +558,7 @@ pub(crate) fn look_toward(
         let current = m.world(pose);
         turn(m, pose, &current, bone, q);
     }
+    clamped
 }
 
 #[cfg(test)]
@@ -515,7 +633,7 @@ mod tests {
             br#"{"target_keys":[[0,0,1.62,2.0],[2,2.0,1.62,0.5]],"lag_s":0.25,"neck_share":0.5}"#,
         )
         .unwrap();
-        assert!(apply_look_at(&m, &roles, &mut look_poses, 30.0, &look_spec).unwrap());
+        assert!(look_at(&m, &roles, &mut look_poses, 30.0, &look_spec).unwrap().is_some());
         // After step target change at frame 2, neck leads head at frame 3 (ratio closer to full turn)
         let nk_turn = 2.0 * (look_poses[3][3].q.inv() * m.rest[3].q).0.len();
         let hd_turn = 2.0 * (look_poses[3][4].q.inv() * m.rest[4].q).0.len();
@@ -523,5 +641,32 @@ mod tests {
             nk_turn > hd_turn,
             "neck={nk_turn} should lead head={hd_turn}"
         );
+    }
+
+    #[test]
+    fn look_at_keys_turn_the_aim_not_the_point() {
+        let m = mini_humanoid();
+        let roles = RigRoles::resolve(&m);
+        let h = m.world(&m.rest)[4].1;
+        // keys 45 deg left and right of the head at different distances: halfway the aim is ahead
+        // (a lerped point would sit about 27 deg to one side)
+        let (l, r) = (h + V(1.0, 0.0, 1.0), h + V(-3.0, 0.0, 3.0));
+        let spec = parse(
+            format!(
+                r#"{{"target_keys":[[0,{},{},{}],[2,{},{},{}]],"lag_s":0}}"#,
+                l.0, l.1, l.2, r.0, r.1, r.2
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut poses = vec![m.rest.clone(); 3];
+        let report = look_at(&m, &roles, &mut poses, 30.0, &spec).unwrap().unwrap();
+        for b in [3, 4] {
+            assert!(poses[1][b].q.dot(m.rest[b].q).abs() > 0.999_999, "bone {b}");
+        }
+        assert!(poses[0][4].q.dot(m.rest[4].q).abs() < 0.999);
+        // every frame reaches its aim, so no span is reported
+        assert_eq!(report["off_spans"], J::Null, "{report:?}");
+        assert_eq!(report["forward_source"], st("rest_derived"));
     }
 }
