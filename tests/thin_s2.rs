@@ -1,5 +1,5 @@
-//! Film and lights report what the engine picked (`adjusted`): the shading path a field implied, the optical depth
-//! cap an atmosphere reaches, the automatic floor. Caps that only changed the look are open.
+//! Film reports a value the request gave that the engine changed (`adjusted`), such as the optical depth cap an
+//! atmosphere reaches; defaults for absent fields (the implied shading path, the automatic floor) are not reported.
 mod common;
 
 use common::{
@@ -55,23 +55,18 @@ fn row<'a>(response: &'a Val, field: &str, why: &str) -> Option<&'a Val> {
 }
 
 #[test]
-fn a_field_that_implies_pbr_reports_the_shading_path() {
+fn a_field_that_implies_pbr_is_not_reported() {
     let tmp = TempDir::new("thin_s2_pbr");
-    let r = shot(tmp.path(), "vig", -4.0, r#","vignette":0.3"#).unwrap();
-    let pbr = row(&r, "pbr", "implied_by_vignette").unwrap_or_else(|| panic!("{r:?}"));
-    assert_eq!(*pbr.get("got"), Val::Null, "{r:?}");
-    assert_eq!(*pbr.get("used"), Val::Bool(true), "{r:?}");
     let pbr_rows = |v: &Val| {
         v.get("adjusted")
             .as_arr_or_empty()
             .iter()
-            .filter(|r| r.get("field").as_str() == "pbr")
+            .filter(|r| matches!(r.get("field").as_str(), "pbr" | "tonemap"))
             .count()
     };
-
-    // nothing that implies it: nothing reported
-    let plain = shot(tmp.path(), "plain", -4.0, "").unwrap();
-    assert_eq!(pbr_rows(&plain), 0, "{plain:?}");
+    // pbr and tonemap absent: their defaults follow from vignette and are not reported
+    let r = shot(tmp.path(), "vig", -4.0, r#","vignette":0.3"#).unwrap();
+    assert_eq!(pbr_rows(&r), 0, "{r:?}");
 
     // the caller decides: an explicit pbr is not reported, and pbr false next to a PBR-only field is refused
     let own = shot(tmp.path(), "own", -4.0, r#","vignette":0.3,"pbr":true"#).unwrap();
@@ -96,17 +91,15 @@ fn dense_haze_is_accepted_and_its_optical_depth_cap_is_reported() {
 }
 
 #[test]
-fn the_automatic_floor_is_reported() {
+fn the_automatic_floor_is_not_reported() {
     let tmp = TempDir::new("thin_s2_floor");
-    // balanced turns shadows on with studio lighting, which adds a floor at the scene's lowest point
+    // balanced turns shadows on with studio lighting, which adds a floor: the default of an absent field
     let r = shot(tmp.path(), "floor", -4.0, r#","quality":"balanced""#).unwrap();
-    let why = "shadows_with_studio_or_dramatic_lighting";
-    let floor = row(&r, "floor", why).unwrap_or_else(|| panic!("{r:?}"));
-    assert_eq!(*floor.get("got"), Val::Null, "{r:?}");
-    // the box spans y -0.5..0.5
-    assert!((floor.get("used").as_f64() + 0.5).abs() < 0.05, "{r:?}");
-
-    // a floor the job asks for is not the engine's choice
-    let own = shot(tmp.path(), "own_floor", -4.0, r#","quality":"balanced","floor":true"#).unwrap();
-    assert!(row(&own, "floor", why).is_none(), "{own:?}");
+    let floor_rows = r
+        .get("adjusted")
+        .as_arr_or_empty()
+        .iter()
+        .filter(|row| row.get("field").as_str() == "floor")
+        .count();
+    assert_eq!(floor_rows, 0, "{r:?}");
 }

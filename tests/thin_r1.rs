@@ -112,23 +112,33 @@ fn readability_is_reported_once_and_a_renderer_fallback_is_an_adjusted_row() {
     assert_ne!(reply.get("result").get("visual_readability"), &Val::Null);
     assert_eq!(reply.get("metrics").get("visual_readability"), &Val::Null);
 
-    // diagnostic passes route `auto` to the CPU on every host
+    // diagnostic passes route `auto` and `gpu` to the CPU on every host
+    let renderer_row = |reply: &Val| {
+        reply
+            .get("adjusted")
+            .as_arr_or_empty()
+            .iter()
+            .find(|r| r.get("field").as_str() == "renderer")
+            .cloned()
+    };
+    // `auto` chose: the result names the fallback, no request value was changed
+    let stdout = shot(r#""renderer":"auto","passes":["rgb","zebra"]"#, "auto.png");
+    let reply = parse_json(&stdout);
+    assert_eq!(reply.get("result").get("renderer").as_str(), "cpu");
+    assert_ne!(reply.get("result").get("renderer_fallback"), &Val::Null);
+    assert!(renderer_row(&reply).is_none(), "{stdout}");
+
     let stdout = shot(
-        r#""renderer":"auto","passes":["rgb","zebra"]"#,
+        r#""renderer":"gpu","passes":["rgb","zebra"]"#,
         "fallback.png",
     );
     let reply = parse_json(&stdout);
     assert_eq!(reply.get("result").get("renderer").as_str(), "cpu");
     assert_ne!(reply.get("result").get("renderer_fallback"), &Val::Null);
-    let row = reply
-        .get("adjusted")
-        .as_arr()
-        .iter()
-        .find(|r| r.get("field").as_str() == "renderer")
-        .unwrap_or_else(|| panic!("no renderer row: {stdout}"));
+    let row = renderer_row(&reply).unwrap_or_else(|| panic!("no renderer row: {stdout}"));
     let keys: Vec<&str> = row.as_obj().keys().map(String::as_str).collect();
     assert_eq!(keys, ["field", "got", "used", "why"], "{stdout}");
-    assert_eq!(row.get("got").as_str(), "auto");
+    assert_eq!(row.get("got").as_str(), "gpu");
     assert_eq!(row.get("used").as_str(), "cpu");
     assert_eq!(row.get("why").as_str(), "renderer_fallback");
 }

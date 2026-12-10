@@ -48,9 +48,53 @@ fn an_existing_output_is_refused_alike_by_a_dry_run_and_a_run_before_any_load() 
     );
     let dry = refused(&DRY, &job);
     let run = refused(&RUN, &job);
-    assert!(dry.contains("output already exists") && dry.contains("taken.png"), "{dry}");
+    assert!(
+        dry.contains("output already exists")
+            && dry.contains("taken.png")
+            && dry.contains("--final"),
+        "{dry}"
+    );
     assert_eq!(dry, run);
     assert_eq!(fs::read(&out).unwrap(), b"old");
+}
+
+/// A dry run that succeeds for `job` (the `result`).
+fn planned(job: &str) -> Val {
+    let out = run_cli(&DRY, Some(job), None);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    let result = parse_result(&text);
+    assert_eq!(result.get("status").as_str(), "planned", "{text}");
+    result
+}
+
+#[test]
+fn a_dry_run_that_writes_only_its_trajectory_ignores_an_existing_output() {
+    let tmp = TempDir::new("thin_v1_traj");
+    let dir = tmp.path();
+    build_action_gltf(dir, "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    let out = dir.join("taken.mp4");
+    fs::write(&out, b"old").unwrap();
+    planned(&format!(
+        r#"{{"op":"shot","model":"{}","output":"{}","width":32,"height":32,"start_frame":0,"end_frame":4,"trajectory_out":"{}"}}"#,
+        esc(&dir.join("hero.gltf")),
+        esc(&out),
+        esc(&dir.join("traj.json"))
+    ));
+    assert!(dir.join("traj.json").is_file());
+    assert_eq!(fs::read(&out).unwrap(), b"old");
+}
+
+#[test]
+fn a_particle_field_its_kind_does_not_draw_is_not_refused() {
+    let tmp = TempDir::new("thin_v1_particle");
+    let dir = tmp.path();
+    build_action_gltf(dir, "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    planned(&format!(
+        r#"{{"op":"shot","model":"{}","output":"{}","frame":0,"vfx_particles":[{{"kind":"sparks","pos":[0,1,0],"normal":[0,1,0]}}]}}"#,
+        esc(&dir.join("hero.gltf")),
+        esc(&dir.join("sparks.png"))
+    ));
 }
 
 #[test]
@@ -63,10 +107,7 @@ fn a_shot_past_36000_frames_is_planned() {
         esc(&dir.join("hero.gltf")),
         esc(&dir.join("long.mp4"))
     );
-    let out = run_cli(&DRY, Some(&job), None);
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "{text}");
-    assert_eq!(parse_result(&text).get("status").as_str(), "planned", "{text}");
+    planned(&job);
 }
 
 #[test]

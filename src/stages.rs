@@ -63,7 +63,7 @@ pub fn sync(j: &J) -> R<J> {
     if j["events"].items()?.is_empty() {
         return fail("specify at least one sync event");
     }
-    for e in j["events"].items()? {
+    for (ei, e) in j["events"].items()?.iter().enumerate() {
         let mut found = obj([]);
         let mut evidence = obj([]);
         let mut times = vec![];
@@ -153,8 +153,21 @@ pub fn sync(j: &J) -> R<J> {
             let mut airborne = 0;
             let mut armed = false;
             let mut settled = 0;
-            // unset, the settle band scales with the subject's pixel height; a given height_px is used as is
-            let near = e["height_px"].opt_f(f64::max(3., height * 0.012))?;
+            // unset, the settle band scales with the subject's pixel height; a given height_px is used as
+            // is, except that a band <= 0 (it can match no frame) takes 1.2 % of it as the baseline did
+            let near = match e["height_px"].opt_f(f64::max(3., height * 0.012))? {
+                h if h <= 0. && auto_contact => {
+                    let used = h.max(height * 0.012);
+                    crate::system::adjusted(
+                        &format!("events.{ei}.height_px"),
+                        J::Num(h),
+                        J::Num(used),
+                        "nonpositive_band",
+                    );
+                    used
+                }
+                h => h,
+            };
             if auto_contact {
                 why["height_px_used"] = J::Num(near);
             }

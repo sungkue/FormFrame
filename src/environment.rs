@@ -162,22 +162,10 @@ impl TerrainConfig {
                     cfg.snow_line = (s > 0.0).then_some(s);
                 }
                 if j["ground_color"] != J::Null {
-                    let c = j["ground_color"].numbers::<3>()?;
-                    if c.iter()
-                        .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-                    {
-                        return fail("terrain.ground_color components must be in 0..=1");
-                    }
-                    cfg.ground_color = c;
+                    cfg.ground_color = j["ground_color"].numbers::<3>()?;
                 }
                 if j["rock_color"] != J::Null {
-                    let c = j["rock_color"].numbers::<3>()?;
-                    if c.iter()
-                        .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-                    {
-                        return fail("terrain.rock_color components must be in 0..=1");
-                    }
-                    cfg.rock_color = c;
+                    cfg.rock_color = j["rock_color"].numbers::<3>()?;
                 }
                 if j["bake_shadows"] != J::Null {
                     cfg.bake_shadows = j["bake_shadows"].flag()?;

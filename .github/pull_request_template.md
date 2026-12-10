@@ -13,7 +13,8 @@
 - [ ] `cargo build --release --offline` succeeds
 - [ ] `Cargo.toml` keeps **zero external Cargo crates**
 - [ ] All submitted code is clean-room original work (no copied/ported GPL/AGPL or other third-party source code)
-- [ ] If CLI ops or options changed: `job.schema.json`, tests, `AGENTS.md`, `README.md`, `README.ko.md`, and `docs/ARCHITECTURE.md` are updated
+- [ ] `cargo clippy --all-targets --offline` passes
+- [ ] If CLI ops or options changed: `job.schema.json` and tests are updated; `docs/ai/CONTRACT.md` if a cross-cutting contract changed; the domain table in `AGENTS.md` and `docs/ARCHITECTURE.md` if an op was added
 
 ## Contributor License Agreement (CLA) — Required
 

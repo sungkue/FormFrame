@@ -315,3 +315,55 @@ fn every_template_is_a_valid_request_and_its_sparks_fall() {
         }
     }
 }
+
+/// A name two families hold answers as on the baseline, before the shader family existed: the
+/// first family in table order (material), with the other named in `also_in`.
+#[test]
+fn a_preset_name_in_two_families_answers_from_the_first() {
+    let mirror = cli_json(&["tool", "preset", "mirror", "--json"]);
+    assert_eq!(mirror["family"].s().unwrap(), "material");
+    assert_eq!(
+        mirror["fields"],
+        parse(br#"{"color":[0.95,0.96,0.97],"metallic":1,"roughness":0.025,"shader":"mirror"}"#)
+            .unwrap()
+    );
+    assert_eq!(mirror["also_in"], parse(br#"["shader"]"#).unwrap());
+    let foliage = cli_json(&["tool", "preset", "foliage", "--json"]);
+    assert_eq!(foliage["family"].s().unwrap(), "material");
+    assert_eq!(foliage["also_in"], parse(br#"["shader"]"#).unwrap());
+    // a name one family holds carries no also_in
+    let golden = cli_json(&["tool", "preset", "cine_golden_hour", "--json"]);
+    assert_eq!(golden["also_in"], J::Null);
+}
+
+/// `tool preset mass <name>` prints the density rules that preset applies (src/dynamics/mass.rs).
+#[test]
+fn the_mass_preset_shows_its_density_rules() {
+    let heavy = cli_json(&["tool", "preset", "mass", "heavy_weapon", "--json"]);
+    let values = &heavy["values"];
+    assert_eq!(values["base_density_kg_m3"], J::Num(1000.0));
+    let rules = values["rules"].items().unwrap();
+    assert_eq!(rules[0]["when"].s().unwrap(), "prop");
+    assert_eq!(rules[0]["multiplier"], J::Num(7.8));
+}
+
+/// CONTRACT.md 6: a CLI-level failure prints `{error}` alone and exits 1.
+#[test]
+fn cli_level_failure_has_the_documented_keys() {
+    let out = common::run_cli(&["tool", "nonsense", "--json"], None, None);
+    assert_eq!(out.status.code(), Some(1));
+    let j = parse(&out.stdout).unwrap();
+    assert_eq!(j.obj().unwrap().keys().collect::<Vec<_>>(), ["error"]);
+}
+
+/// A summary line names a nested field's count; the reply's `more` line names the path syntax that
+/// expands it, once, instead of each line repeating its own path.
+#[test]
+fn a_summary_names_the_expanding_path_once() {
+    let summary = cli_json(&["tool", "describe", "--op", "shot", "--json"]);
+    let actors = summary["schema"]["fields"]["actors"].s().unwrap();
+    assert!(actors.contains(" fields)"), "{actors}");
+    assert!(!actors.contains("see "), "{actors}");
+    let more = summary["more"].s().unwrap();
+    assert!(more.contains("--fields <field>[.<sub>]"), "{more}");
+}

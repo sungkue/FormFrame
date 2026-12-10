@@ -89,21 +89,12 @@ pub(super) fn report(
     } = renderer
     {
         result["renderer_fallback"] = st(reason);
-        // a cpu request keeps its renderer (the reason then names what CPU cannot draw)
-        let asked = j["renderer"]
-            .s()
-            .ok()
-            .unwrap_or_else(|| crate::system::default_renderer());
-        if asked != "cpu" {
-            crate::system::adjusted(
-                "renderer",
-                j["renderer"].clone(),
-                st("cpu"),
-                "renderer_fallback",
-            );
+        // `auto` (given or the default) chose; only a `gpu` request was not honoured
+        if j["renderer"].s().ok() == Some("gpu") {
+            crate::system::adjusted("renderer", st("gpu"), st("cpu"), "renderer_fallback");
         }
     }
-    film.report_scene(renderer.is_gpu(), &cameras.views, lo[1]);
+    film.report_scene(renderer.is_gpu(), &cameras.views);
     if let Some(Frames::Sequence { .. }) = plan.frames {
         crate::system::png_times(rendered.png_write_s, rendered.publish_s);
     }
@@ -132,7 +123,8 @@ pub(super) fn report(
         result["probe"] = r.to_json()["probe"].clone();
     }
     if let Some(auto) = auto(scene, cameras) {
-        if auto["motion_blur_cut_frames"] != J::Null {
+        // a preset's motion blur is not the request's value
+        if auto["motion_blur_cut_frames"] != J::Null && j["lens"]["motion_blur"] != J::Null {
             // the count is result.auto.motion_blur_cut_frames
             crate::system::adjusted(
                 "lens.motion_blur",
@@ -145,6 +137,9 @@ pub(super) fn report(
     }
     if let Some(tr) = vfx.effects.trigger_summary() {
         result["vfx_triggers"] = tr;
+    }
+    if let Some(rows) = vfx.effects.emitter_summary(start, end, fps, clock) {
+        result["vfx_emitters"] = rows;
     }
     if j["framing_qa"] == J::Bool(true) {
         let floor_y = if film.floor || j["floor_y"] != J::Null {
@@ -172,6 +167,21 @@ pub(super) fn report(
         result[k.as_str()] = v.clone();
     }
     solve_reports(scene, world, &mut result)?;
+    let mut guards = Vec::new();
+    for (a, label) in actors.iter().zip(&scene.labels) {
+        let mut row = obj([("actor", st(label))]);
+        for (k, v) in a.physics.guards().obj()? {
+            if *v != J::Num(0.) {
+                row[k.as_str()] = v.clone();
+            }
+        }
+        if row.obj()?.len() > 1 {
+            guards.push(row);
+        }
+    }
+    if !guards.is_empty() {
+        result["physics_guards"] = arr(guards);
+    }
     let frames = Some(end - start + 1);
     let mut cost = Vec::new();
     if !names.is_empty() {
@@ -356,7 +366,14 @@ pub(crate) fn estimate(j: &J) -> Vec<(&'static str, J)> {
     }
     if let Ok(layers) = crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None)) {
         let layers: Vec<_> = layers.iter().collect();
-        out.extend(crate::fluid2d::cost(&layers, frames, None).map(|e| ("fluid_2d", e)));
+        // the fluid steps every frame from 0 to the last rendered one
+        let last = if j["frame"] != J::Null {
+            j["frame"].u()
+        } else {
+            j["end_frame"].u()
+        };
+        let sim_frames = last.ok().map(|e| e + 1);
+        out.extend(crate::fluid2d::cost(&layers, sim_frames, None).map(|e| ("fluid_2d", e)));
     }
     out
 }

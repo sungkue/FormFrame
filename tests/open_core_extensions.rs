@@ -219,35 +219,24 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
         "{auth}"
     );
 
-    // discovery shows the add-ins as license required: one index line, full entries per domain
+    // discovery shows the add-ins as license required in one index line, which names the command
+    // that prints each one's full offer; domain cards carry no add-in entries
     let index = formframe::discovery::index().unwrap();
     let line = index["addins"].s().unwrap();
     assert!(line.starts_with("license required:"), "{line}");
+    assert!(line.contains("formframe tool describe --op <id>"), "{line}");
     for id in ["cosmos", "terra_fsi", "world"] {
         assert!(line.contains(&format!("{id}=")), "{line}");
+        let (ok, out, err) = run_cli_raw(&["tool", "describe", "--op", id, "--json"], None);
+        assert!(!ok);
+        assert_offer(&format!("{out}{err}"), id);
     }
-    for (domain, ids) in [
-        ("lookdev", vec!["cosmos", "world"]),
-        ("motion", vec!["terra_fsi"]),
-    ] {
-        let card = formframe::discovery::domain(domain).unwrap();
-        let listed: Vec<&str> = card["addins"]
-            .items()
-            .unwrap()
-            .iter()
-            .map(|a| {
-                assert_eq!(a["license"].s().unwrap(), "required");
-                assert_eq!(a["get_license"].s().unwrap(), PRO_PURCHASE);
-                assert!(!a["free_alternative"].s().unwrap().is_empty());
-                a["id"].s().unwrap()
-            })
-            .collect();
-        assert_eq!(listed, ids, "{domain}");
+    for domain in ["modeling", "lookdev", "motion"] {
+        assert_eq!(
+            formframe::discovery::domain(domain).unwrap()["addins"],
+            formframe::J::Null
+        );
     }
-    assert_eq!(
-        formframe::discovery::domain("modeling").unwrap()["addins"],
-        formframe::J::Null
-    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -316,7 +305,7 @@ fn extension_shot_fields_join_describe_template_and_validation() {
         let brief = describe_op_brief("shot", Some(&t_fields), false).unwrap();
         let star = &brief["fields"]["cosmos.starfield"]["fields"];
         assert!(
-            star["seed"].s().unwrap().starts_with("integer"),
+            star["seed"].s().unwrap().starts_with("int"),
             "{}",
             brief.dump()
         );
@@ -334,8 +323,9 @@ fn extension_shot_fields_join_describe_template_and_validation() {
             .unwrap()
             .to_owned();
         assert!(halo.starts_with("number"), "{halo}");
-        let full = describe_op("shot", Some(&t_fields), false).unwrap();
-        let cosmos = &full["schema"]["properties"]["cosmos"];
+        // --full --fields keys each path's own subtree by the path
+        let whole = describe_op("shot", Some(&paths(&["cosmos"])), false).unwrap();
+        let cosmos = &whole["schema"]["properties"]["cosmos"];
         assert_eq!(
             cosmos["properties"]["op"],
             formframe::J::Null,
@@ -354,7 +344,9 @@ fn extension_shot_fields_join_describe_template_and_validation() {
                 .contains("formframe tool describe --op cosmos")
         );
         // the op's own defs come along under a name of their own
-        let tint = &cosmos["properties"]["starfield"]["properties"]["tint"]["$ref"];
+        let full = describe_op("shot", Some(&t_fields), false).unwrap();
+        let starfield = &full["schema"]["properties"]["cosmos.starfield"];
+        let tint = &starfield["properties"]["tint"]["$ref"];
         assert_eq!(tint.s().unwrap(), "#/$defs/cosmos.rgb");
         assert!(full["$defs"]["cosmos.rgb"].obj().is_ok());
         // the add-in catalog maps a field to its op: terra_fsi takes the terra-fsi object

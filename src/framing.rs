@@ -44,10 +44,18 @@ impl LandmarkRole {
         })
     }
 
-    /// Role from whole words of the bone name (see `name_words`), so "LeftElbow" is not a bow.
+    /// Role from the words of the bone name (see `name_words`): a word matches an entry whole, as a
+    /// plural, or, for entries of 4+ letters, as the head or tail of a lower-case compound
+    /// ("lefthand", "swordtip"); so "LeftElbow" is not a bow and "Sangun" not a gun.
     fn classify(name: &str, tip_dist: f64) -> Self {
         let words = name_words(name);
-        let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+        let has = |list: &[&str]| {
+            words.iter().any(|w| {
+                let w = w.strip_suffix('s').unwrap_or(w.as_str());
+                list.iter()
+                    .any(|&k| w == k || (k.len() >= 4 && (w.starts_with(k) || w.ends_with(k))))
+            })
+        };
         if has(&[
             "sword", "blade", "weapon", "spear", "staff", "axe", "bow", "wand", "hammer", "gun",
             "tip", "prop",
@@ -711,14 +719,16 @@ pub fn analyze_shot(
                 view_pos(s.start),
             ));
         }
-        // shot and framing-qa have no unit field (glTF metres); score passes its unit_scale_to_cm.
-        let to_cm = j["unit_scale_to_cm"].opt_f(100.0)?;
+        // score's unit_scale_to_cm adds camera_clearance_cm; shot and framing-qa (glTF metres) keep
+        // the one baseline issue, camera_penetration_cm = clearance x 100 (smaller is closer).
+        let to_cm = match &j["unit_scale_to_cm"] {
+            J::Null => None,
+            v => Some(v.f()?),
+        };
         for s in &pen_spans {
-            // camera_penetration_cm is the clearance x 100 (smaller is closer), kept for older readers.
-            for (metric, cm) in [
-                ("camera_penetration_cm", s.min_clearance * 100.0),
-                ("camera_clearance_cm", s.min_clearance * to_cm),
-            ] {
+            for (metric, cm) in std::iter::once(("camera_penetration_cm", s.min_clearance * 100.0))
+                .chain(to_cm.map(|u| ("camera_clearance_cm", s.min_clearance * u)))
+            {
                 issues.push(crate::gate::GateIssue::target(
                     metric,
                     &s.target,
@@ -891,11 +901,8 @@ pub(crate) fn compute_views_for_spec(
     let mut prev_dir: Option<V> = None;
 
     for f in (if following && !legacy { 0 } else { start })..=end {
-        let eval_f = if has_ramp {
-            clock.at(f as f64 / fps) * fps
-        } else {
-            f as f64
-        };
+        // camera_keys on the clock the shot draws them with (world time: ramp, not hitstops)
+        let eval_f = clock.world_frame(f, fps);
         let alpha_f = if has_ramp && f > 0 {
             let dt_sim = (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0);
             if damping == 0. {
@@ -955,9 +962,10 @@ pub(crate) fn compute_views_for_spec(
     Ok((out, lo_v, hi_v.1, floor_y))
 }
 
-/// framing-qa request fields that cannot take effect in this op, rejected before work starts:
-/// a first_person camera (this sampler has no first-person eye; shot with framing_qa: true has
-/// one) and show_fp_camera (a render gizmo; framing-qa renders nothing). Shot never runs this.
+/// framing-qa request fields this op cannot honour, ignored as before and listed in adjusted
+/// (unsupported_in_framing_qa): a first_person camera mode (this sampler has no first-person eye;
+/// shot with framing_qa: true has one) and show_fp_camera (a render gizmo; framing-qa renders
+/// nothing). `camera.shot_size` first_person stays an unknown shot_size error. Shot never runs this.
 pub(crate) fn check(j: &J) -> R<()> {
     let cameras: Vec<(String, &J)> = std::iter::once(("camera".to_string(), &j["camera"]))
         .chain(
@@ -968,31 +976,22 @@ pub(crate) fn check(j: &J) -> R<()> {
                 .map(|(i, c)| (format!("cuts[{i}].camera"), &c["camera"])),
         )
         .collect();
-    if let Some((field, _)) = std::iter::once(("camera_mode".to_string(), &j["camera_mode"]))
-        .chain(cameras.iter().flat_map(|&(ref p, c)| {
-            [
-                (format!("{p}.mode"), &c["mode"]),
-                (format!("{p}.shot_size"), &c["shot_size"]),
-            ]
-        }))
-        .find(|(_, v)| v.s().ok() == Some("first_person"))
-    {
-        return fail(&format!(
-            "framing-qa.{field}: got \"first_person\"; framing-qa samples third-person cameras only, so accepted here is any value but first_person; shot with framing_qa: true checks a first-person camera"
-        ));
-    }
-    if let Some((field, v)) = std::iter::once(("show_fp_camera".to_string(), &j["show_fp_camera"]))
+    let modes = std::iter::once(("camera_mode".to_string(), &j["camera_mode"]))
+        .chain(
+            cameras
+                .iter()
+                .map(|&(ref p, c)| (format!("{p}.mode"), &c["mode"])),
+        )
+        .filter(|(_, v)| v.s().ok() == Some("first_person"));
+    let gizmos = std::iter::once(("show_fp_camera".to_string(), &j["show_fp_camera"]))
         .chain(
             cameras
                 .iter()
                 .map(|&(ref p, c)| (format!("{p}.show_fp_camera"), &c["show_fp_camera"])),
         )
-        .find(|(_, v)| **v != J::Null)
-    {
-        return fail(&format!(
-            "framing-qa.{field}: got {}; framing-qa renders nothing, so the first-person camera gizmo cannot show; accepted here: omit the field (shot draws the gizmo)",
-            v.dump()
-        ));
+        .filter(|(_, v)| **v != J::Null);
+    for (field, v) in modes.chain(gizmos) {
+        crate::system::adjusted(&field, v.clone(), J::Null, "unsupported_in_framing_qa");
     }
     Ok(())
 }
@@ -1118,5 +1117,21 @@ mod tests {
         let (u, v, _, ok) = project_norm(&v1, subj.center);
         assert!(ok);
         assert!((u - 0.5).abs() < 0.05 && (v - 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn bone_roles_match_words_plurals_and_long_compound_parts() {
+        use LandmarkRole::*;
+        for (name, role) in [
+            ("SangunTail_01", Body),
+            ("LeftElbow", Body),
+            ("lefthand", Hand),
+            ("LeftToes", Foot),
+            ("swordtip", WeaponTip),
+            ("Heads", Head),
+            ("mixamorig:LeftToeBase", Foot),
+        ] {
+            assert!(LandmarkRole::classify(name, 0.0) == role, "{name}");
+        }
     }
 }

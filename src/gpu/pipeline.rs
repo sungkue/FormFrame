@@ -119,18 +119,32 @@ impl GpuLocalLightConfig {
         self.cast_shadows && self.intensity > 0.0
     }
 
-    /// What the GPU path leaves out of `lights` (indices into it), for the caller to report: the
-    /// lights past `MAX_LOCAL_LIGHTS` (not drawn at all), and the lights that cast shadows but got no
-    /// shadow layer because `MAX_SHADOW_LAYERS` was full (only with film `pbr`, which alone draws them).
-    pub(crate) fn gpu_dropped(lights: &[Self], pbr: bool) -> (std::ops::Range<usize>, Vec<usize>) {
+    /// Lists in `adjusted` what the GPU path leaves out of `lights` (the request's point_lights, then
+    /// its spot_lights): the lights past `MAX_LOCAL_LIGHTS` (not drawn at all), and the lights that
+    /// cast shadows but got no shadow layer because `MAX_SHADOW_LAYERS` was full (only with film
+    /// `pbr`, which alone draws them). Job thread only; `adjusted` keeps one row per field and why.
+    fn report_dropped(lights: &[Self], pbr: bool) {
+        use crate::json::J;
+        let points = lights.iter().filter(|l| l.cone.is_none()).count();
+        let field = |i: usize| match i.checked_sub(points) {
+            Some(s) => format!("spot_lights.{s}"),
+            None => format!("point_lights.{i}"),
+        };
         let starts = lighting::shadow_layer_starts(lights, pbr);
-        let unshadowed = starts
-            .iter()
-            .enumerate()
-            .filter(|&(i, s)| pbr && lights[i].casts_shadow() && s.is_none())
-            .map(|(i, _)| i)
-            .collect();
-        (starts.len()..lights.len(), unshadowed)
+        for (i, l) in lights.iter().enumerate() {
+            match starts.get(i) {
+                None => {
+                    crate::system::adjusted(&field(i), J::Null, J::Null, "gpu_local_light_limit")
+                }
+                Some(None) if pbr && l.casts_shadow() => crate::system::adjusted(
+                    &format!("{}.cast_shadows", field(i)),
+                    J::Bool(true),
+                    J::Bool(false),
+                    "gpu_shadow_layer_limit",
+                ),
+                Some(_) => {}
+            }
+        }
     }
 }
 
@@ -1107,6 +1121,7 @@ struct WorkerState {
     cloud_noise_3d: Option<GLuint>,
     shot: Option<ActiveShot>,
     resident: ResidentGpuStore<Resident>,
+    max_tex_size: usize,
 }
 
 impl WorkerState {
@@ -1400,6 +1415,12 @@ impl WorkerState {
 
     fn begin_shot(&mut self, setup: Arc<GpuShotSetup>) -> R<()> {
         let _ = self.end_shot();
+        if setup.film.shadow > self.max_tex_size {
+            return fail(&format!(
+                "shadow_size: got {}, above this GPU's max texture size {} px per side",
+                setup.film.shadow, self.max_tex_size
+            ));
+        }
         self.ensure_targets(setup.w, setup.h, setup.ss, setup.film.shadow)?;
         if setup.stream_readback {
             self.ensure_pbo_size(setup.w * setup.h * 4);
@@ -1735,6 +1756,12 @@ impl WorkerState {
         shot: &mut ActiveShot,
         input: GpuFrameInput,
     ) -> R<Option<GpuFrameOutput>> {
+        if let Some(fl) = input.fluids.iter().find(|fl| fl.gas_n > self.max_tex_size) {
+            return fail(&format!(
+                "vfx_fluid_2d gas_n: got {}, above this GPU's max texture size {} px per side (uploaded as a gas_n x gas_n texture)",
+                fl.gas_n, self.max_tex_size
+            ));
+        }
         let shadow_starts = lighting::shadow_layer_starts(&input.local_lights, shot.setup.film.pbr);
         let shadow_size = input
             .local_lights
@@ -1890,6 +1917,7 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 cloud_noise_3d: None,
                 shot: None,
                 resident: ResidentGpuStore::default(),
+                max_tex_size: caps.max_tex_size,
             };
             let _ = init_tx.send(Ok(()));
 
@@ -2015,6 +2043,7 @@ impl<'l> GpuSession<'l> {
     /// Sends `frame`; returns the outputs that are ready, in frame order (none, one, or a few
     /// after the GPU was lent).
     pub(crate) fn submit_frame(&mut self, frame: GpuFrameInput) -> R<Vec<GpuFrameOutput>> {
+        GpuLocalLightConfig::report_dropped(&frame.local_lights, self.setup.film.pbr);
         let mut out = Vec::new();
         if self.since_begin > 0 && self.lease.wanted() {
             out = self.end()?;

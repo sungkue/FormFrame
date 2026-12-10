@@ -439,6 +439,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
     let mut old_misses = 0.0;
     let mut new_misses = 0.0;
     let simplified_nodes: BTreeSet<_> = group.keys().copied().collect();
+    let mut dropped = crate::mesh_polish::Dropped::default();
     for (node, meshes) in group {
         let mid = m.doc["nodes"].items()?[node]["mesh"].u()?;
         let mut data = m.doc["meshes"].items()?[mid].clone();
@@ -505,12 +506,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
                 if let J::Obj(map) = prim
                     && map.remove("targets").is_some()
                 {
-                    crate::system::adjusted(
-                        "input.targets",
-                        st("present"),
-                        J::Null,
-                        "dropped_by_remesh",
-                    );
+                    dropped.targets += 1;
                 }
                 g.write(&mut doc, &mut bin, prim)?;
             }
@@ -532,7 +528,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         }
     }
     if let J::Arr(animations) = &mut doc["animations"] {
-        for (ai, animation) in animations.iter_mut().enumerate() {
+        for animation in animations {
             if let J::Arr(channels) = &mut animation["channels"] {
                 let before = channels.len();
                 channels.retain(|channel| {
@@ -541,14 +537,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
                             .u()
                             .is_ok_and(|id| simplified_nodes.contains(&id))
                 });
-                if channels.len() < before {
-                    crate::system::adjusted(
-                        &format!("input.animations.{ai}.channels"),
-                        num(before),
-                        num(channels.len()),
-                        "dropped_by_remesh",
-                    );
-                }
+                dropped.weight_channels += before - channels.len();
             }
             let used: BTreeSet<_> = animation["channels"]
                 .items()?
@@ -570,6 +559,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
             }
         }
     }
+    dropped.report();
     let dst = Path::new(j["output"].s()?);
     let out = crate::model::write_glb(doc, &bin, &[], dst)?;
     Model::load(&out.tmp)?;

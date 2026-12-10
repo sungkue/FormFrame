@@ -272,19 +272,19 @@ pub fn print_response(j: &J, res: J) -> R<()> {
     }
     Ok(())
 }
-/// The response as printed: a non-integer keeps its value when 10 significant digits hold it
-/// exactly (1500000.125); otherwise one that is exactly an f32 prints as that f32's shortest form
-/// (2.2199999690055847 -> 2.22) and any other rounds to 10 significant digits; -0 prints as 0.
-fn shaped(j: &J) -> J {
+/// The response as printed: every number parses back to its own value (1500000.125, 11/30 as
+/// 0.36666666666666664), except a non-integer that is exactly an f32 and that 10 significant
+/// digits do not hold, which prints as that f32's shortest form (2.2199999690055847 -> 2.22);
+/// -0 prints as 0.
+pub(crate) fn shaped(j: &J) -> J {
     match j {
         J::Num(x) if *x == 0. => J::Num(0.),
-        J::Num(x) if x.fract() != 0. => {
-            let sig10 = format!("{x:.9e}").parse().unwrap_or(*x);
-            J::Num(if sig10 != *x && (*x as f32) as f64 == *x {
-                (*x as f32).to_string().parse().unwrap_or(*x)
-            } else {
-                sig10
-            })
+        J::Num(x)
+            if x.fract() != 0.
+                && (*x as f32) as f64 == *x
+                && format!("{x:.9e}").parse::<f64>().ok() != Some(*x) =>
+        {
+            J::Num((*x as f32).to_string().parse().unwrap_or(*x))
         }
         J::Arr(a) => J::Arr(a.iter().map(shaped).collect()),
         J::Obj(o) => J::Obj(o.iter().map(|(k, v)| (k.clone(), shaped(v))).collect()),
@@ -775,16 +775,11 @@ impl Runtime {
 }
 /// The reply to a `--standalone` request: printed once by its caller, no log line.
 pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
-    reply(j, runtime, sync_warn_s, false).0
+    reply(j, runtime, sync_warn_s).0
 }
 /// The reply to `j` and, for a synchronous request, its finished record, off the job list until
-/// `undelivered` puts it back. `log`: the serve loop's JSONL lines on stderr.
-fn reply(
-    j: &J,
-    runtime: &Runtime,
-    sync_warn_s: f64,
-    log: bool,
-) -> (J, Option<crate::jobs::Finished>) {
+/// `undelivered` puts it back. The serve loop logs it as JSONL lines on stderr (`system::log_line`).
+fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::Finished>) {
     let op = j["op"].s().unwrap_or("?");
     let job_control = crate::ops::lookup(op)
         .and_then(|o| o.def())
@@ -808,15 +803,12 @@ fn reply(
     {
         // before the run: the caller of a synchronous request sees nothing until it ends
         t.note("metrics", obj([("warnings", estimated.clone())]));
-        if log {
-            let started = obj([
-                ("op", st(op)),
-                ("job_id", t.job_id()),
-                ("status", st("running")),
-                ("warnings", estimated.clone()),
-            ]);
-            eprintln!("{}", started.dump());
-        }
+        system::log_line(&obj([
+            ("op", st(op)),
+            ("job_id", t.job_id()),
+            ("status", st("running")),
+            ("warnings", estimated.clone()),
+        ]));
     }
     system::begin(synchronous);
     // untracked (a full registry) keeps the context of whatever runs it
@@ -853,24 +845,23 @@ fn reply(
     if cache != obj([]) {
         metrics["cache"] = cache;
     }
-    if log {
-        let mut line = obj([
-            ("op", st(op)),
-            ("error", response["error"].clone()),
-            ("metrics", metrics.clone()),
-        ]);
-        // the reply carries wall_s; the log names a request that held its caller this long
-        if synchronous
-            && sync_warn_s > 0.0
-            && let Ok(wall) = metrics["wall_s"].f()
-            && wall >= sync_warn_s
-        {
-            line["warning"] = st(&format!("synchronous request took {wall:.2}s"));
-        }
-        eprintln!("{}", line.dump());
+    let mut line = obj([
+        ("op", st(op)),
+        ("error", response["error"].clone()),
+        ("metrics", metrics.clone()),
+    ]);
+    // the reply carries wall_s; the log names a request that held its caller this long
+    if synchronous
+        && sync_warn_s > 0.0
+        && let Ok(wall) = metrics["wall_s"].f()
+        && wall >= sync_warn_s
+    {
+        line["warning"] = st(&format!("synchronous request took {wall:.2}s"));
     }
+    system::log_line(&line);
     response["metrics"] = metrics;
-    if !adjusted.is_empty() {
+    // beside `result` only: a failed request replies `{error, metrics}`
+    if response["error"] == J::Null && !adjusted.is_empty() {
         response["adjusted"] = arr(adjusted);
     }
     let finished = tracked.map(|t| t.finish(&response));
@@ -932,6 +923,7 @@ pub fn serve(
         name,
         crate::system::job_cpu_cap()
     );
+    system::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     loop {
         let ok = unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) };
@@ -951,7 +943,7 @@ pub fn serve(
             let _permit = permit;
             let mut f = client;
             let (res, finished) = match read_frame(&mut f) {
-                Ok(job) => reply(&job, &runtime, sync_warn_s, true),
+                Ok(job) => reply(&job, &runtime, sync_warn_s),
                 Err(e) => (obj([("error", st(&e.to_string()))]), None),
             };
             if let Err(e) = write_frame(&mut f, &res)
@@ -975,7 +967,7 @@ pub fn serve(
             std::thread::Builder::new().spawn(move || {
                 let _permit = permit;
                 let (res, finished) = match read_frame(&mut client) {
-                    Ok(job) => reply(&job, &runtime, sync_warn_s, true),
+                    Ok(job) => reply(&job, &runtime, sync_warn_s),
                     Err(e) => (obj([("error", st(&e.to_string()))]), None),
                 };
                 if let Err(e) = write_frame(&mut client, &res)
@@ -1094,7 +1086,7 @@ mod tests {
                 }
             });
             let long = parse(br#"{"op":"steps","steps":100000}"#)?;
-            let (canceled, finished) = reply(&long, &rt, 0.0, false);
+            let (canceled, finished) = reply(&long, &rt, 0.0);
             let seen = watcher.join().unwrap()?;
             assert_eq!(seen["op"], st("steps"));
             assert_ne!(canceled["error"], J::Null, "{}", canceled.dump());
@@ -1103,7 +1095,7 @@ mod tests {
             let all = r#"{"op":"job-list"}"#;
             assert!(control(all)?["jobs"].items()?.is_empty());
 
-            let (done, finished) = reply(&parse(br#"{"op":"steps","steps":1}"#)?, &rt, 0.0, false);
+            let (done, finished) = reply(&parse(br#"{"op":"steps","steps":1}"#)?, &rt, 0.0);
             assert_eq!(done["result"], st("ran"));
             finished
                 .expect("a synchronous request is tracked")
@@ -1124,8 +1116,10 @@ mod tests {
         assert_eq!(printed((1.0f32 / 3.0) as f64), "0.33333334");
         assert_eq!(printed(1500000.125), "1500000.125");
         assert_eq!(printed(1500000.123), "1500000.123");
-        assert_eq!(printed(1.0 / 3.0), "0.3333333333");
-        assert_eq!(printed(0.1 + 0.2), "0.3");
+        // a time on a frame boundary reads back to the same frame
+        assert_eq!(printed(11.0 / 30.0), "0.36666666666666664");
+        assert_eq!(printed(1.0 / 3.0), "0.3333333333333333");
+        assert_eq!(printed(0.1 + 0.2), "0.30000000000000004");
         assert_eq!(printed(12345678901234.0), "12345678901234");
         let nested = parse(br#"{"a":[-0.0,2.5,{"b":-0}]}"#).unwrap();
         assert_eq!(shaped(&nested).dump(), r#"{"a":[0,2.5,{"b":0}]}"#);

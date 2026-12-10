@@ -22,7 +22,7 @@ const DOMAINS: &[DomainSpec] = &[
         invariants: &[
             "Forma is Z-up; GLB export converts to Y-up (x_gltf, y_gltf, z_gltf) = (x_forma, z_forma, -y_forma).",
             "Forma revolve closes an open (r, z) profile through the axis (r = 0); an off-axis ring section is a closed loop that repeats its first point at the end.",
-            "mesh-qa / shape-diff report metrics and spans without mutating geometry; mesh-qa adds passed, gate, failed_checks and suggested_patches only with stage, a thresholds limit or output_mode gate; shape-diff adds passed only when thresholds names a limit.",
+            "mesh-qa / shape-diff report metrics and spans without mutating geometry; mesh-qa adds passed, gate, failed_checks and suggested_patches only with stage, a thresholds limit or output_mode gate; shape-diff adds passed only when thresholds names a limit or output_mode is gate (built-in limits silhouette_iou 0.90, contour_chamfer_px 4, aspect_ratio_err_pct 5, slice_width_err_pct 8 for the ones thresholds does not name).",
             "mesh-polish: simplify_target_ratio or simplify_max_tris, max_geometric_error, lock_borders, preserve_uv_seams, optimize_vertex_cache.",
         ],
         workflows: &["master_modeling", "retopo_bake"],
@@ -56,7 +56,7 @@ const DOMAINS: &[DomainSpec] = &[
         summary: "Deterministic CPU and OpenGL GPU rendering, cine_* look presets, Hable/AgX film lens chain, volumetric clouds, procedural terrain, GPU instancing, custom shaders, 6 AOV passes, VFX ribbons/particles, and motion trails.",
         doc: "docs/ai/lookdev.md",
         invariants: &[
-            "look_preset values: studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight (formframe tool preset lists all and shows each one's fields); job fields merge over the preset key by key inside objects, arrays and scalars replace, and false turns a preset block (fog, atmosphere, aerial_fog, god_rays, bloom) off.",
+            "look_preset names and the fields each sets: formframe tool preset look; job fields merge over the preset key by key inside objects, arrays and scalars replace, and false turns a preset block (fog, atmosphere, aerial_fog, god_rays, bloom) off.",
             "ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
             "renderer defaults to auto (GPU first, CPU fallback with result.renderer_fallback); renderer:'cpu' output is bit-deterministic and uses no VRAM.",
             "zebra and curvature AOV passes are written when passes lists them, under any look_preset.",
@@ -89,7 +89,7 @@ const DOMAINS: &[DomainSpec] = &[
         doc: "docs/ai/pipeline.md",
         invariants: &[
             "batch steps name earlier steps' outputs with @step_id, @step_id.cameras and @step_id.result.<field> refs.",
-            "only_if_pass '@step' runs the step when that result passed (status pass or passed true), skips it on another verdict, and runs it with an adjusted row dependency_has_no_verdict when the result has no verdict key; only_if ['@step.result.<field>', '<'|'<='|'>'|'>='|'=='|'!=', number] (or a list of them) runs it when every comparison holds.",
+            "only_if_pass '@id' runs the step when step id's result passed (status pass/ok, else passed true), skips it on warn/fail (passed false) or when step id was skipped, and runs it with an adjusted row (why dependency_has_no_verdict) when the result has no verdict; only_if ['@id.<record path>', '<'|'<='|'>'|'>='|'=='|'!=', number] (or a list of them) runs it when every comparison holds, and a missing or non-number value is an error; a dry run evaluates neither.",
             "Batch outputs are isolated by action/version and refuse silent overwrites; --dry-run --json previews a batch without running it.",
             "score result.status is 'pass'|'warn'|'fail' and score exits 0 even when status=='fail'.",
         ],
@@ -398,7 +398,11 @@ pub fn index() -> R<J> {
         .map(|a| format!("{}={} ({})", a.id, a.title, a.domain))
         .collect();
     if !addins.is_empty() {
-        out["addins"] = st(&format!("license required: {}", addins.join("; ")));
+        // the full offer (enables, core alternative) would exceed the 2 KB index; describe prints it
+        out["addins"] = st(&format!(
+            "license required: {}; what each adds and the core alternative: formframe tool describe --op <id>",
+            addins.join("; ")
+        ));
     }
     Ok(out)
 }
@@ -488,9 +492,12 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
         id: "mass",
         field: "mass_preset",
         names_at: "$defs/mass_preset",
-        summary: "Rule: per-bone density multipliers chosen by bone and prop names.",
-        // PENDING(lead): the mass multiplier table (physics worker) -> Expand::Rule(Some(..)).
-        expand: Expand::Rule(None),
+        summary: "Segment density = base_density_kg_m3 x the multiplier of this preset's first rule whose when matches (prop: a rigid prop mesh or a prop_names word in the node name; bare_hand: a hand_names word on a rig with no prop; name_contains: one of names in the lowercase node name), else default_multiplier; segment mass = volume x density clamped to mass_range_kg. density_overrides replaces the multiplier per node, mass_overrides_kg the mass (unclamped).",
+        expand: Expand::Rule(Some(|n| {
+            let mut table = crate::dynamics::mass::density_table();
+            table["rules"] = table["rules"][n].clone();
+            Ok(table)
+        })),
     },
     PresetFamily {
         id: "hand_pose",
@@ -649,7 +656,7 @@ fn families() -> Vec<Family> {
 }
 
 /// `tool preset [<family>] [<name>]`: every preset family with its names; one family; or what one name
-/// stands for. A name alone is enough when only one family has it.
+/// stands for. A name alone answers from the first family that has it; `also_in` names the others.
 pub fn preset(args: &[&str]) -> R<J> {
     let all = families();
     let family = |id: &str| -> R<&Family> {
@@ -694,7 +701,14 @@ pub fn preset(args: &[&str]) -> R<J> {
                 }
             }
             match owners[..] {
-                [f] => f.show(one),
+                // the first family in table order answers, as before the shader family existed
+                [f, ref rest @ ..] => {
+                    let mut out = f.show(one)?;
+                    if !rest.is_empty() {
+                        out["also_in"] = arr(rest.iter().map(|g| st(g.id())));
+                    }
+                    Ok(out)
+                }
                 [] => {
                     let mut names = Vec::new();
                     for f in &all {
@@ -707,13 +721,6 @@ pub fn preset(args: &[&str]) -> R<J> {
                         msg.push_str(&format!("; did you mean '{sugg}'?"));
                     }
                     fail(&msg)
-                }
-                _ => {
-                    let ids: Vec<&str> = owners.iter().map(|f| f.id()).collect();
-                    fail(&format!(
-                        "'{one}' names a preset in several families ({}); run: formframe tool preset <family> {one}",
-                        ids.join(", ")
-                    ))
                 }
             }
         }
@@ -1133,6 +1140,8 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
     }
     if let Some(list) = fields {
         out.insert("filtered_fields".into(), arr(list.iter().map(|f| st(f))));
+        // the pruned schema holds the asked paths only; a request still needs the op's required fields
+        out.insert("required".into(), raw_op["required"].clone());
     }
     out.insert("schema".into(), op_spec);
     if let Some(rs) = res_spec {
@@ -1248,17 +1257,14 @@ fn kind(node: &J, defs: &J, depth: usize) -> String {
     }
 }
 
-/// One-line field summary: type, nested field count (+ the `--fields` path that expands it), enum
-/// values (a long list as its count unless `all_values`), default.
-fn brief(node: &J, defs: &J, see: Option<String>, all_values: bool) -> String {
+/// One-line field summary: type, nested field count, enum values (a long list as its count unless
+/// `all_values`), default.
+fn brief(node: &J, defs: &J, all_values: bool) -> String {
     let n = deref(node, defs);
     let mut s = kind(node, defs, 0);
     let count = props_of(n, defs, 0).len();
     if count > 0 {
-        s.push_str(&match see {
-            Some(p) => format!(" ({count} fields, see {p})"),
-            None => format!(" ({count} fields)"),
-        });
+        s.push_str(&format!(" ({count} fields)"));
     }
     if let Ok(vals) = n["enum"].items() {
         let joined = vals
@@ -1266,7 +1272,7 @@ fn brief(node: &J, defs: &J, see: Option<String>, all_values: bool) -> String {
             .map(|v| v.s().map_or_else(|_| v.dump(), str::to_owned))
             .collect::<Vec<_>>()
             .join("|");
-        s.push_str(&if all_values || joined.len() <= 60 {
+        s.push_str(&if all_values || joined.len() <= 240 {
             format!("{{{joined}}}")
         } else {
             format!("{{{} values}}", vals.len())
@@ -1311,7 +1317,7 @@ fn threshold_defaults(node: &J, defs: &J) -> BTreeMap<String, J> {
 
 /// One level of a field: its description/required/enum plus a [`brief`] line per sub-field; a
 /// field the caller `asked` for lists its sub-fields' enum values in full.
-fn expand(node: &J, defs: &J, prefix: Option<&str>, asked: bool) -> J {
+fn expand(node: &J, defs: &J, asked: bool) -> J {
     let n = deref(node, defs);
     let item = if n["type"].s().ok() == Some("array") {
         deref(&n["items"], defs)
@@ -1329,15 +1335,15 @@ fn expand(node: &J, defs: &J, prefix: Option<&str>, asked: bool) -> J {
     let props = props_of(n, defs, 0);
     if props.is_empty() {
         if out.is_empty() {
-            return st(&brief(node, defs, None, asked));
+            return st(&brief(node, defs, asked));
         }
-        out.insert("type".to_owned(), st(&brief(node, defs, None, asked)));
+        out.insert("type".to_owned(), st(&brief(node, defs, asked)));
     } else {
         out.insert("type".to_owned(), st(&kind(n, defs, 0)));
         let fields: BTreeMap<String, J> = props
             .into_iter()
             .map(|(k, v)| {
-                let mut line = brief(v, defs, prefix.map(|p| format!("{p}{k}")), asked);
+                let mut line = brief(v, defs, asked);
                 if let Some(g) = gist(v, defs) {
                     line.push_str(" | ");
                     line.push_str(g);
@@ -1457,10 +1463,7 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
         Some(list) if !list.is_empty() => {
             let mut picked = BTreeMap::new();
             for (path, node) in list.iter().zip(resolve_fields(schema, defs, op, list)?) {
-                picked.insert(
-                    path.clone(),
-                    expand(node, defs, Some(format!("{path}.").as_str()), true),
-                );
+                picked.insert(path.clone(), expand(node, defs, true));
             }
             if schema["required"] != J::Null {
                 out.insert("required".to_owned(), schema["required"].clone());
@@ -1468,7 +1471,7 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
             out.insert("fields".to_owned(), J::Obj(picked));
         }
         _ => {
-            out.insert("schema".to_owned(), expand(schema, defs, Some(""), false));
+            out.insert("schema".to_owned(), expand(schema, defs, false));
             // A QA op's built-in thresholds and the rule that turns them into a verdict.
             let t = &schema["properties"]["thresholds"];
             let d = threshold_defaults(t, defs);
@@ -1488,13 +1491,13 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
     if full["result_schema"] != J::Null {
         out.insert(
             "result".to_owned(),
-            expand(&full["result_schema"], defs, None, false),
+            expand(&full["result_schema"], defs, false),
         );
     }
     out.insert(
         "more".to_owned(),
         st(&format!(
-            "formframe tool describe --op {op} --fields <field>[.<sub>] | --full"
+            "a field with (N fields) expands by its dotted path: formframe tool describe --op {op} --fields <field>[.<sub>] | --full"
         )),
     );
     Ok(J::Obj(out))

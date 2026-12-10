@@ -81,7 +81,10 @@ fn only_if_pass_on_a_step_without_verdict_runs_and_reports_it() {
         assert_eq!(after.get("status").as_str(), want, "{out}");
         let rows = after.get("adjusted").as_arr();
         assert_eq!(rows.len(), 1, "{out}");
-        assert_eq!(rows[0].get("field").as_str(), "steps.1.only_if_pass");
+        assert_eq!(
+            rows[0].get("field").as_str(),
+            "actions.0.steps.1.only_if_pass"
+        );
         assert_eq!(rows[0].get("got").as_str(), "@probe");
         assert_eq!(*rows[0].get("used"), Val::Null);
         assert_eq!(rows[0].get("why").as_str(), "dependency_has_no_verdict");

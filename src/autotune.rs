@@ -341,7 +341,7 @@ fn tunable_specs(job: &J) -> R<(Vec<ParamSpec>, Vec<String>)> {
             s.jnd_step = s
                 .jnd_step
                 .max(if s.log_scale { 0.1 * v.abs() } else { 0.0 });
-            // The shot schema's own limits win, so no sweep cell is rejected by validation (e.g. bloom.radius <= 64).
+            // The shot schema's own limits win, so no sweep cell is rejected by validation (e.g. ink_wash.bands <= 12).
             if let Some(b) = schema.as_ref().and_then(|d| schema_bounds(d, &name)) {
                 (s.min, s.max) = (s.min.max(b.min), s.max.min(b.max));
                 if s.min > s.max {
@@ -655,8 +655,14 @@ mod tests {
         let radius = parse(br#"{"op":"shot","bloom":{"radius":40,"intensity":0.45}}"#).unwrap();
         let (rs, ri) = tunable_specs(&radius).unwrap();
         let r = rs.iter().find(|s| s.name == "bloom.radius").unwrap();
-        assert!(r.max <= 64.0 && r.min >= 1.0, "{r:?}");
+        assert!(r.min >= 1.0, "{r:?}");
         assert_eq!(ri, vec!["bloom.radius".to_string()]);
+        // a schema maximum bounds the sweep (the heuristic alone reaches 4 x 10)
+        let bands = parse(br#"{"op":"shot","ink_wash":{"bands":10}}"#).unwrap();
+        let (bs, bi) = tunable_specs(&bands).unwrap();
+        let b = bs.iter().find(|s| s.name == "ink_wash.bands").unwrap();
+        assert!(b.max <= 12.0 && b.min >= 2.0, "{b:?}");
+        assert_eq!(bi, vec!["ink_wash.bands".to_string()]);
         let i = specs.iter().find(|s| s.name == "bloom.intensity").unwrap();
         assert!(i.min >= 0.0);
         assert!(integers.is_empty());

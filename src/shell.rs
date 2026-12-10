@@ -1990,13 +1990,18 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
     ]))
 }
 
-/// `size` and `max_baked_triangles` have no fixed cap: the run must fit the working-memory budget
-/// (`--mem-mb`). Per px of size²: four kept RGB views and the 2x2 RGB grid, plus one view's colour,
-/// depth and coverage buffers while it is drawn. Per baked triangle: 3 vertices x (position 12 +
-/// normal 12 + uv 8 + colour 16 + index 4 B), held in the attribute arrays and again in the GLB.
+/// `size` and `max_baked_triangles` have no fixed cap: past the old caps (768, 5,000,000) the run
+/// must fit the working-memory budget (`--mem-mb`). Per px of size²: four kept RGB views and the
+/// 2x2 RGB grid, plus one view's colour, depth and coverage buffers while it is drawn. Per baked
+/// triangle: 3 vertices x (position 12 + normal 12 + uv 8 + colour 16 + index 4 B), held in the
+/// attribute arrays and again in the GLB.
 fn check_memory(cfg: &ShellConfig, source_triangles: usize) -> R<()> {
     const VIEW_BYTES_PER_PX: f64 = (4 * 3 + 4 * 3 + 8) as f64;
     const BYTES_PER_BAKED_TRIANGLE: f64 = (2 * 3 * 52) as f64;
+    // within the old caps every request ran before the estimate existed: keep running them
+    if cfg.cell_size <= 768 && cfg.max_baked_triangles <= 5_000_000 {
+        return Ok(());
+    }
     let baked = if cfg.export_path.is_some() && cfg.export_mode == "baked-submesh" {
         // the most export_baked_submesh keeps: layers cut to max_baked_triangles, at least one layer
         let layers = cfg.layers.saturating_sub(1).max(1) as f64;
@@ -2611,7 +2616,8 @@ pub(crate) fn parse_shell_asset_meta(m: &Model) -> Option<ShellAssetMeta> {
             1.0
         }
     };
-    // The asset's extras skip the request schema: the shell op's ranges apply, and a hand-edited
+    // The asset's extras skip the request schema and no request field overrides them: the ranges
+    // shots always applied to them stay (length and density narrower than the shell op's), and a
     // value outside them is clamped and listed in the response.
     let ranged = |k: &str, d: f32, lo: f32, hi: f32| -> f32 {
         let v = num_f(k, d);
@@ -2633,8 +2639,8 @@ pub(crate) fn parse_shell_asset_meta(m: &Model) -> Option<ShellAssetMeta> {
 
     Some(ShellAssetMeta {
         layers,
-        length: ranged("length", 0.055, 0.0, 4.0),
-        density: ranged("density", 110.0, 2.0, 512.0),
+        length: ranged("length", 0.055, 1e-4, 2.0),
+        density: ranged("density", 110.0, 4.0, 512.0),
         clump: ranged("clump", 0.45, 0.0, 1.0),
         taper: ranged("taper", 0.88, 0.0, 0.99),
         curl: ranged("curl", 0.22, -6.0, 6.0),

@@ -4,7 +4,14 @@ use crate::{
     math::*,
     model::{Clip, Model, World},
 };
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Name-matched pose transfer from an external GLB skeleton onto the actor skeleton.
 struct Ext {
@@ -351,6 +358,18 @@ pub struct Post {
     pub fps: f64,
     pub iks: Vec<IkGoal>,
     pub look: Option<LookGoal>,
+    /// Largest gaze angle (deg, as f64 bits) asked past the look limits in any pose evaluated so
+    /// far; poses are evaluated on many threads, and the largest one is the same in any order.
+    // shortcut: also counts poses evaluated outside the rendered range (follow camera before start,
+    // physics ticks), so the angle may not show in an output frame; track per frame if that matters.
+    look_unreached: AtomicU64,
+}
+impl Post {
+    /// Largest gaze angle (deg) asked past `look_at.max_deg` or the 60° pitch limit, if any.
+    pub fn look_unreached(&self) -> Option<f64> {
+        let deg = f64::from_bits(self.look_unreached.load(Ordering::Relaxed));
+        (deg > 0.).then_some(deg)
+    }
 }
 
 pub struct Timeline {
@@ -588,8 +607,10 @@ impl Timeline {
             None
         } else {
             let s = j["sample_fps"].f()?;
-            if !s.is_finite() || s <= 0. || s > 1000. {
-                return fail("sample_fps must be in (0, 1000]");
+            if !s.is_finite() || s <= 0. {
+                return fail(&format!(
+                    "sample_fps: got {s}, expected a finite number > 0"
+                ));
             }
             Some(s)
         };
@@ -1003,7 +1024,12 @@ impl Timeline {
             let w = look.envelope(t);
             if w > 0. {
                 let target = to_local(look.target.at(t));
-                crate::micro_motion::look_toward(m, pose, look, target, w);
+                if let Some(deg) = crate::micro_motion::look_toward(m, pose, look, target, w) {
+                    // bit order equals value order for the non-negative angles look_toward returns
+                    self.post
+                        .look_unreached
+                        .fetch_max(deg.to_bits(), Ordering::Relaxed);
+                }
             }
         }
     }

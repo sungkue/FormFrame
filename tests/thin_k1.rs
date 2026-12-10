@@ -1,10 +1,10 @@
-//! clip-edit: reach_ik rejects fields its mode does not read; retime moves the clip's event frames.
+//! clip-edit: retime moves the clip's event frames; keypose rotations report the world facing.
 mod common;
 use common::{
     TempDir, esc_path,
     fixtures::build_action_gltf,
     json::{Val, parse_json, parse_result},
-    run_json, run_json_res,
+    run_json,
 };
 use std::{fs, path::Path};
 
@@ -18,26 +18,6 @@ fn glb_doc(path: &Path) -> Val {
     let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     assert_eq!(&bytes[16..20], b"JSON");
     parse_json(std::str::from_utf8(&bytes[20..20 + len]).unwrap())
-}
-
-#[test]
-fn prop_to_hand_rejects_palm_clearance_naming_field_and_mode() {
-    let tmp = TempDir::new("k1_modes");
-    let model = hero(&tmp);
-    let out = tmp.path().join("out.glb");
-    let (ok, stdout, stderr) = run_json_res(&format!(
-        r#"{{"op":"clip-edit","model":"{}","source_clip":"Action","clip":"Carry","output":"{}","fps":30,"reach_ik":[{{"arm":"right_arm","mode":"prop_to_hand","prop":"hips","grab_frame":5,"palm_clearance_cm":1}}]}}"#,
-        esc_path(&model),
-        esc_path(&out)
-    ));
-    assert!(!ok, "{stdout}");
-    assert!(
-        stdout.contains(
-            "reach_ik[0]: mode 'prop_to_hand' ignores field 'palm_clearance_cm' (read only by hand_to_prop)"
-        ),
-        "{stdout}{stderr}"
-    );
-    assert!(!out.exists());
 }
 
 #[test]

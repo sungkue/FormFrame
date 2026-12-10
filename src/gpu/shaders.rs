@@ -489,7 +489,7 @@ vec3 shade_surface(
     float npr_sss_wrap, vec3 npr_sss_col,
     float visibility, float glint_cap
 ) {
-    float nv = max(dot(n, eye), 1e-4);
+    float nv = clamp(dot(n, eye), 0.001, 1.0);
     vec3 key = u_lights_dir[0];
     float nl = max(dot(n, key), 0.0);
     if (u_shading_toon != 0) {

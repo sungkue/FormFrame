@@ -178,7 +178,7 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
     let out = write_glb(doc, &bin, &[], Path::new(out_path))?;
     let saved = Model::load(&out.tmp)?;
     let qa_res = if j["rig_qa"] == J::Bool(true) {
-        Some(qa::run_rig_qa(&saved, j)?)
+        Some(qa::run_rig_qa(&saved, j)?.0)
     } else {
         None
     };
@@ -637,84 +637,22 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
 
     if resolved_mode == "qa_only" {
-        if j["weight_edit"] != J::Null {
-            let we = j["weight_edit"].clone();
-            crate::system::adjusted("weight_edit", we, J::Null, "qa_only_mode");
-        }
-        // auto on a skinned model: `output` gets the input rig, the product a batch step expects
-        let copy = match j["output"].s() {
-            Ok(p) if mode == "auto" => {
-                Some(write_glb(m.doc.clone(), &m.bin, &[], Path::new(p))?)
+        for field in ["weight_edit", "output"] {
+            if j[field] != J::Null {
+                crate::system::adjusted(field, j[field].clone(), J::Null, "qa_only_mode");
             }
-            Ok(p) => {
-                crate::system::adjusted("output", st(p), J::Null, "qa_only_mode");
-                None
-            }
-            Err(_) => None,
-        };
-        let mut qa_j = qa::run_rig_qa(m, j)?;
-        let copied = copy.is_some();
-        if let Some(out) = copy {
-            out.finish()?;
         }
         if crate::gate::is_gate(j) {
-            if j["thresholds"] == J::Null {
-                crate::system::adjusted(
-                    "output_mode",
-                    j["output_mode"].clone(),
-                    st("advisory"),
-                    "gate_needs_thresholds",
-                );
-            } else {
-                let rest_world = m.world(&m.rest);
-                let sev = |metric: &str, val: f64| match metric {
-                    "opposite_limb_pull_verts" | "total_opposite_pull_verts" => 100.0 + val,
-                    "volume_collapse_pct" | "max_volume_collapse_pct" => val,
-                    _ => val.max(1.0),
-                };
-                // mesh-wide measurements past a bound: every number behind the status shows
-                let mut issues = Vec::new();
-                for k in qa_j["over"].list()? {
-                    let metric = k.s()?;
-                    let val = qa_j[metric].f()?;
-                    issues.push(crate::gate::GateIssue::target(
-                        metric,
-                        "mesh",
-                        sev(metric, val),
-                        val,
-                        0,
-                        vec![0],
-                        None,
-                    ));
-                }
-                // with thresholds every listed joint is past a bound named first in its `over`
-                for p in qa_j["problem_joints"].list()? {
-                    let bname = p["bone"].s()?;
-                    let metric = p["over"].items()?[0].s()?;
-                    let val = p[metric].f()?;
-                    let pos = m.id(bname).ok().map(|id| rest_world[id].1.a());
-                    issues.push(crate::gate::GateIssue::target(
-                        metric,
-                        bname,
-                        sev(metric, val),
-                        val,
-                        0,
-                        vec![0],
-                        pos,
-                    ));
-                }
-                return Ok(crate::gate::build_gate_report(
-                    qa_j["status"].s()?,
-                    [0, 0],
-                    issues,
-                    crate::gate::max_issues(j),
-                ));
-            }
+            let (qa_j, issues) = qa::run_rig_qa(m, &qa::gate_request(m, j))?;
+            return Ok(crate::gate::build_gate_report(
+                qa_j["status"].s()?,
+                [0, 0],
+                issues,
+                crate::gate::max_issues(j),
+            ));
         }
+        let (mut qa_j, _) = qa::run_rig_qa(m, j)?;
         let mut res = obj([("mode", st("qa_only"))]);
-        if copied {
-            res["output_written"] = st("input_unchanged");
-        }
         if qa_j["suggested_patches"] != J::Null {
             res["suggested_patches"] = qa_j["suggested_patches"].clone();
             if let J::Obj(o) = &mut qa_j {
@@ -934,7 +872,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let out = write_glb(doc, &bin, &[], Path::new(out_path))?;
     let saved = Model::load(&out.tmp)?;
     let qa_res = if j["rig_qa"] == J::Bool(true) {
-        Some(qa::run_rig_qa(&saved, j)?)
+        Some(qa::run_rig_qa(&saved, j)?.0)
     } else {
         None
     };
@@ -950,6 +888,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ("joints", arr(bone_names.iter().map(|s| st(s)))),
         ("symmetry_x", J::Num(built.symmetry_x)),
         ("front", nums(built.front.a())),
+        ("front_source", st(built.front_source)),
         (
             "binding",
             st(if j["weights_from"] != J::Null {
@@ -992,7 +931,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     if removed != J::Null {
         res["removed"] = removed;
     }
-    if !built.estimated.is_empty() {
+    // without landmarks every joint is estimated, which the request already says
+    if j["landmarks"] != J::Null && !built.estimated.is_empty() {
         res["estimated_joints"] = arr(built.estimated.iter().map(|s| st(s)));
     }
     if !built.mirrored.is_empty() {

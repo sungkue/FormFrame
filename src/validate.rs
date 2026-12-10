@@ -408,23 +408,41 @@ pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
 
 /// The request's own planned output (`jobs::planned`) must not exist yet, dry run included, so
 /// every path refuses before work starts. Leaf requests only: a batch owns its step outputs
-/// (receipts, cached versions). A png_seq shot writes into an existing directory and an in-place
-/// undo replaces its model.
+/// (receipts, cached versions). Not checked where the op may leave `output` alone
+/// (`OpDef::may_skip_output`; a shot dry run with `trajectory_out` writes only that file) or
+/// replaces it: a png_seq shot writes into an existing directory, an in-place undo replaces its
+/// model, and forma hands the path to the external tool.
 pub fn fresh_output(j: &J) -> R<()> {
     let op = j["op"].s()?;
-    // forma hands its output path to the external tool, which replaces the file.
+    let shot = op == "shot";
     if op == "forma"
-        || (op == "shot" && j["format"].s().ok() == Some("png_seq"))
+        || (shot && j["format"].s().ok() == Some("png_seq"))
+        || (shot && j["dry_run"] == J::Bool(true) && j["trajectory_out"] != J::Null)
         || (op == "undo" && j["in_place"] == J::Bool(true))
+        || crate::ops::lookup(op)
+            .and_then(|o| o.def())
+            .is_some_and(|d| d.may_skip_output(&j["mode"]))
     {
         return Ok(());
     }
-    if let Ok(p) = crate::jobs::planned(j)?.s()
-        && Path::new(p).exists()
-    {
-        return fail(&format!("output already exists: {p}; choose a new output path"));
+    match crate::jobs::planned(j)?.s() {
+        Ok(p) => new_output(j, Path::new(p)),
+        Err(_) => Ok(()),
     }
-    Ok(())
+}
+
+/// Refuses an existing `p` that `j` would write. `--final` (CLI, synchronous shot) moves a shot's
+/// files aside before the run.
+pub(crate) fn new_output(j: &J, p: &Path) -> R<()> {
+    if !p.exists() {
+        return Ok(());
+    }
+    let fix = if j["op"].s().ok() == Some("shot") && j["async"] != J::Bool(true) {
+        "pass --final to replace it, or --override output=<new_path>"
+    } else {
+        "choose a new output path"
+    };
+    fail(&format!("output already exists: {}; {fix}", p.display()))
 }
 
 /// Checks every run makes before work starts (sync, async, batch step, dry run), so a dry run
@@ -579,19 +597,10 @@ fn output_extension(op: &str, product_ext: Option<&str>, j: &J) -> R<()> {
 }
 /// Particle fields that only one kind reads (src/vfx.rs); other kinds would silently ignore them.
 fn particle_kind_fields(e: &J) -> R<()> {
-    const ONLY: [(&[&str], &[&str]); 7] = [
+    const ONLY: [(&[&str], &[&str]); 5] = [
         (&["smoke", "ink_puff"], &["alpha_erosion"]),
         (&["ink_puff"], &["ink_edge"]),
         (&["decal"], &["rotation_deg", "spin_deg_s"]),
-        // the plane of their sprite
-        (&["decal", "ring"], &["normal"]),
-        // every sprite kind samples it; a mesh particle draws its model, no sprite
-        (
-            &[
-                "sparks", "dust", "embers", "rain", "ring", "smoke", "ink_puff", "bolt", "decal",
-            ],
-            &["texture"],
-        ),
         (
             &["bolt"],
             &[
@@ -662,15 +671,6 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
         }
     }
     for e in j["vfx_particles"].list()? {
-        if e["pos"] != J::Null && e["attach"] != J::Null {
-            return fail("particle cannot specify both pos and attach");
-        }
-        if e["pos"] == J::Null && e["attach"] == J::Null && e["trigger"] == J::Null {
-            return fail("particle needs pos, attach, or trigger");
-        }
-        if e["kind"].s().ok() == Some("mesh") && e["model"] == J::Null {
-            return fail("mesh particle requires model");
-        }
         particle_kind_fields(e)?;
         for sub in e["sub_emitters"].list()? {
             let child = &sub["emitter"];
@@ -706,9 +706,6 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
                 );
             }
             particle_kind_fields(child)?;
-            if sub["count"].opt_u(child["count"].opt_u(24)?)? > 256 {
-                return fail("sub_emitter count must be at most 256");
-            }
         }
         let aabb = &e["collide_aabb"];
         if aabb != &J::Null {
@@ -717,6 +714,12 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
                 return fail("collide_aabb min must not exceed max");
             }
         }
+    }
+    if ["vfx_particles", "impact_frames"]
+        .iter()
+        .all(|&k| crate::batch::dependencies(&j[k]).is_empty())
+    {
+        crate::vfx::check(j)?;
     }
     for item in j["vfx_trails"]
         .list()?
@@ -730,6 +733,12 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
             let trig = &item["trigger"];
             match trig["kind"].s()? {
                 "on_contact" | "on_hitstop" => {}
+                "at_frames" if trig["frames"] == J::Null => {
+                    return fail(
+                        "trigger kind at_frames needs frames, the output frames it fires on",
+                    );
+                }
+                "at_frames" => {}
                 "bone_speed_above" => {
                     let th = trig["threshold"].f()?;
                     if !th.is_finite() || th <= 0.0 {
@@ -768,13 +777,6 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     .all(|&k| crate::batch::dependencies(&j[k]).is_empty())
     {
         crate::shot_world::validate(j)?;
-    }
-    // a batch `@step` value is checked when the step runs
-    if j["frame"] == J::Null
-        && let Ok(end) = j["end_frame"].u()
-        && let Ok(start) = j["start_frame"].opt_u(0)
-    {
-        frame_span("shot", start, end)?;
     }
     if crate::shot::tracks_only(j) {
         if crate::shot::track_output(j).is_none() && j["framing_qa"] != J::Bool(true) {
@@ -825,15 +827,41 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
             mp4_even(w, h)?;
         }
     }
+    // here, not in `shot_rules`, so the estimate meets the budget of the process that runs it; a
+    // batch `@step` value is checked when the step runs
+    if j["frame"] == J::Null
+        && let Ok(end) = j["end_frame"].u()
+        && let Ok(start) = j["start_frame"].opt_u(0)
+    {
+        frame_span("shot", start, end)?;
+    }
     Ok(())
 }
 /// 10 min at 60 fps: a cost cap some clip, retime, reference and video readers still apply to
-/// their own frame counts. `frame_span` does not: a longer shot only takes longer.
+/// their own frame counts. `frame_span` accepts every span up to it, as before, and estimates
+/// memory for a longer one.
 pub const MAX_FRAMES: usize = 36_000;
-/// `what` renders frames `start..=end` (a single `frame` N is N..=N).
+/// `what` renders frames `start..=end` (a single `frame` N is N..=N). Over `MAX_FRAMES` frames,
+/// the state a shot or framing-qa pass holds per frame must fit the working-memory budget: the
+/// camera view, the first-person view and the framing sample of every frame in the span
+/// (shot/views.rs `Views`), and one simulation time per frame from 0 (shot/world.rs `sim_times`).
 pub(crate) fn frame_span(what: &str, start: usize, end: usize) -> R<()> {
     if end < start {
         return fail(&format!("{what}: end_frame {end} is before start_frame {start}"));
+    }
+    if end - start > MAX_FRAMES {
+        use crate::{framing::FrameCameraSample, render_types::View};
+        use std::mem::size_of;
+        let per_frame =
+            size_of::<View>() + size_of::<Option<View>>() + size_of::<FrameCameraSample>();
+        let need = (end - start + 1) as f64 * per_frame as f64 + (end as f64 + 2.) * 8.;
+        let held = format!("frames {start}..={end} at {per_frame} B each");
+        fits_memory(
+            &format!("{what}.end_frame"),
+            &held,
+            need,
+            "split the span and join the parts with op edit",
+        )?;
     }
     Ok(())
 }
@@ -1121,13 +1149,21 @@ mod tests {
     }
 
     #[test]
-    fn frame_span_takes_any_length_and_names_a_reversed_range() {
+    fn frame_span_estimates_memory_past_the_old_cap_and_names_a_reversed_range() {
         let span = |start: usize, end: usize| {
-            request(&shot(&format!(
+            pre_run(&shot(&format!(
                 r#","output":"a.mp4","start_frame":{start},"end_frame":{end}"#
             )))
         };
-        assert!(span(0, 10 * MAX_FRAMES).is_ok());
+        assert!(span(0, MAX_FRAMES).is_ok());
+        assert!(span(0, MAX_FRAMES + 1).is_ok());
+        let e = span(0, 1 << 30).unwrap_err().to_string();
+        assert!(
+            e.contains("shot.end_frame")
+                && e.contains("MB working-memory budget")
+                && e.contains("--mem-mb"),
+            "{e}"
+        );
         let e = span(5, 4).unwrap_err().to_string();
         assert!(e.contains("end_frame 4 is before start_frame 5"), "{e}");
     }
@@ -1136,6 +1172,7 @@ mod tests {
     fn frame_span_waits_for_a_referenced_start_frame() {
         let j = shot(r#","output":"a.mp4","start_frame":"@clip.result.frame","end_frame":40000"#);
         request_inner(&j, true).unwrap();
+        pre_run(&j).unwrap();
     }
 
     #[test]
@@ -1160,14 +1197,15 @@ mod tests {
             r#""kind":"sparks","floor_mode":"bounce""#,
             r#""kind":"sparks","alpha_erosion":0.4"#,
             r#""kind":"dust","sub_emitters":[{"on":"expire","emitter":{"kind":"embers","ink_edge":0.5}}]"#,
-            r#""kind":"sparks","normal":[0,1,0]"#,
-            r#""kind":"mesh","model":"rock.glb","texture":"t.png""#,
         ] {
             let err = particle(p).unwrap_err().to_string();
             assert!(err.contains("ignores"), "{p}: {err}");
         }
         assert!(particle(r#""kind":"smoke","alpha_erosion":0.4"#).is_ok());
         assert!(particle(r#""kind":"ring","normal":[0,1,0],"texture":"t.png""#).is_ok());
+        // the baseline renders both; the engine reports what it ignores
+        assert!(particle(r#""kind":"sparks","normal":[0,1,0]"#).is_ok());
+        assert!(particle(r#""kind":"mesh","model":"rock.glb","texture":"t.png""#).is_ok());
         assert!(particle(r#""kind":"mesh","model":"rock.glb","floor_mode":"bounce""#).is_ok());
     }
 

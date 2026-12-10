@@ -61,11 +61,8 @@ impl<'j> OutputPlan<'j> {
                 .map(|(i, n)| path(out, n, i))
                 .collect::<R<Vec<_>>>()?
         };
-        if let Some(p) = paths.iter().find(|p| p.exists()) {
-            return fail(&format!(
-                "shot output already exists: {}; pass --final to replace it, or --override output=<new_path>",
-                p.display()
-            ));
+        for p in &paths {
+            crate::validate::new_output(j, p)?;
         }
         let frames = if zero {
             None

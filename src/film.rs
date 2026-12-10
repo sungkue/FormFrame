@@ -118,8 +118,6 @@ pub struct Film {
     ao_strength: f64,
     contact: bool,
     pub floor: bool,
-    /// `floor` was absent: the shadows-with-studio/dramatic rule chose it (`report_scene`).
-    floor_auto: bool,
     pub floor_y: Option<f64>,
     pub floor_color: Option<[f64; 3]>,
     pub pbr: bool,
@@ -385,34 +383,24 @@ impl Film {
             "hable" => ToneMode::Hable,
             _ => return fail("unknown tonemap_mode"),
         };
-        // The shading path: `pbr` decides; absent, the first field below that asks for it does. A field the
-        // look_preset filled in is reported as the preset's.
+        // The shading path: `pbr` decides; absent, lighting other than legacy or a field below that asks for
+        // it does.
         let advanced = hdr_trigger(j);
-        let lit = (lighting != "legacy").then_some(if j["lighting"] == J::Null {
-            "quality"
-        } else {
-            "lighting"
-        });
+        let lit = lighting != "legacy";
         let needs_pbr = (j["tonemap"] == J::Bool(true))
             .then_some("tonemap")
             .or((j["exposure"] != J::Null).then_some("exposure"))
             .or(advanced);
-        let source = |field: &'static str| -> &'static str {
-            if own[field] == J::Null { "look_preset" } else { field }
-        };
         let pbr = if j["pbr"] == J::Null {
-            let by = needs_pbr.or(lit);
-            if let Some(field) = by {
-                let why = format!("implied_by_{}", source(field));
-                crate::system::adjusted("pbr", J::Null, J::Bool(true), &why);
-            }
-            by.is_some()
+            lit || needs_pbr.is_some()
         } else {
             let pbr = j["pbr"].flag()?;
             if let Some(field) = needs_pbr.filter(|_| !pbr) {
-                let by = match source(field) {
-                    "look_preset" => "the look_preset's",
-                    _ => "the job's",
+                // a field the look_preset filled in is named as the preset's
+                let by = if own[field] == J::Null {
+                    "the look_preset's"
+                } else {
+                    "the job's"
                 };
                 return fail(&format!(
                     "pbr false conflicts with {by} {field}: {field} runs only on the PBR path; drop one"
@@ -420,12 +408,7 @@ impl Film {
             }
             pbr
         };
-        let tone_by = advanced.or(lit).filter(|_| pbr);
-        let tone = flag(&j["tonemap"], tone_by.is_some())?;
-        if let (J::Null, Some(field)) = (&j["tonemap"], tone_by) {
-            let why = format!("implied_by_{}", source(field));
-            crate::system::adjusted("tonemap", J::Null, J::Bool(true), &why);
-        }
+        let tone = flag(&j["tonemap"], pbr && (lit || advanced.is_some()))?;
         let contact = flag(&j["contact_shadows"], high && shadows)?;
         let exposure = j["exposure"].opt_f(1.)?;
         if exposure < 0. {
@@ -935,7 +918,6 @@ impl Film {
                 &j["floor"],
                 shadows && matches!(j["lighting"].s().unwrap_or("studio"), "studio" | "dramatic"),
             )?,
-            floor_auto: j["floor"] == J::Null,
             floor_y: j["floor_y"].f().ok(),
             floor_color,
             pbr,
@@ -986,19 +968,11 @@ impl Film {
         Ok(film)
     }
     /// Reports what this film changes that depends on the renderer and the scene, once per shot on the job
-    /// thread: the automatic floor at `floor_y` (the scene's lowest point; `floor_y` given wins), DOF on the CPU
-    /// renderer's 3x3 kernel, and an atmosphere whose optical depth `(haze_density + height_fog_density) x depth`
-    /// passes its per-pixel cap of 8 at the far end of the views' depth range.
-    pub(crate) fn report_scene(&self, gpu: bool, views: &[crate::render_types::View], floor_y: f64) {
+    /// thread: DOF on the CPU renderer's 3x3 kernel, and an atmosphere whose optical depth
+    /// `(haze_density + height_fog_density) x depth` passes its per-pixel cap of 8 at the far end of the
+    /// views' depth range.
+    pub(crate) fn report_scene(&self, gpu: bool, views: &[crate::render_types::View]) {
         use crate::system::adjusted;
-        if self.floor && self.floor_auto {
-            adjusted(
-                "floor",
-                J::Null,
-                J::Num(self.floor_y.unwrap_or(floor_y)),
-                "shadows_with_studio_or_dramatic_lighting",
-            );
-        }
         if let Some((_, aperture)) = self.dof
             && !gpu
             && aperture > 0.

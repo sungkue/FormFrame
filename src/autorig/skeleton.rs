@@ -23,6 +23,8 @@ pub struct BuiltSkeleton {
     pub local: Vec<Tr>,
     pub symmetry_x: f64,
     pub front: V,
+    /// "caller" (the request's `front`) or "default" (+Z); the mesh is never read for it.
+    pub front_source: &'static str,
     pub skeleton_kind: String,
     /// Joint names placed by the mesh estimate (no caller landmark), in build order.
     pub estimated: Vec<String>,
@@ -829,14 +831,14 @@ pub fn generate(
     let span = hi - lo;
     let span_max = span.0.max(span.1).max(span.2).max(1e-4);
 
-    let front = if j["front"] != J::Null {
+    let (front, front_source) = if j["front"] != J::Null {
         let f = V::from(j["front"].numbers::<3>()?);
         if f.1.abs() > 1e-6 || horizontal_dir(f).len() < 1e-6 {
             return fail("front must be a horizontal non-zero vector");
         }
-        horizontal_dir(f)
+        (horizontal_dir(f), "caller")
     } else {
-        V(0.0, 0.0, 1.0)
+        (V(0.0, 0.0, 1.0), "default")
     };
     let lateral = V::Y.cross(front).unit();
 
@@ -934,6 +936,7 @@ pub fn generate(
         local,
         symmetry_x: sym_x,
         front,
+        front_source,
         skeleton_kind,
         estimated: marks.estimated,
         mirrored,

@@ -33,7 +33,6 @@ fn frame_map(j: &J, pts: &[f64], fps: f64) -> R<Vec<usize>> {
             .map(|v| v.f())
             .collect::<R<Vec<_>>>()?;
         if values.is_empty()
-            || values.len() > 36001
             || values.windows(2).any(|p| p[0] > p[1])
             || values
                 .iter()
@@ -53,12 +52,7 @@ fn frame_map(j: &J, pts: &[f64], fps: f64) -> R<Vec<usize>> {
         });
     }
     let end = ((pts[pts.len() - 1] - pts[0]) * fps).round() as usize;
-    if end > crate::validate::MAX_FRAMES {
-        return fail(&format!(
-            "video comparison: last frame {end} is over the {} frame budget",
-            crate::validate::MAX_FRAMES
-        ));
-    }
+    output_frames("video comparison", end, std::mem::size_of::<usize>())?;
     Ok((0..=end)
         .map(|i| nearest(pts, pts[0] + i as f64 / fps))
         .collect())
@@ -93,15 +87,16 @@ pub(crate) fn anchor_map<T>(
     }
     if pins.is_empty()
         || pins[0].1 != 0
-        || pins.last().unwrap().1 > crate::validate::MAX_FRAMES
         || pins.iter().any(|k| k.0 >= source_len)
         || pins.windows(2).any(|p| p[1].1 <= p[0].1 || p[1].0 < p[0].0)
     {
-        return fail(&format!(
-            "video keys must advance from output zero within the source video (output frame <= {})",
-            crate::validate::MAX_FRAMES
-        ));
+        return fail("video keys must advance from output zero within the source video");
     }
+    output_frames(
+        "video keys",
+        pins[pins.len() - 1].1,
+        std::mem::size_of::<T>(),
+    )?;
     let mut frames = vec![sample(pins[0].0, pins[0].0, 0.)];
     for pair in pins.windows(2) {
         let (a, x, curve) = pair[0];
@@ -112,6 +107,19 @@ pub(crate) fn anchor_map<T>(
         }
     }
     Ok(frames)
+}
+/// Output frames 0..=`last` held as one `bytes`-sized entry each: refused only past the old
+/// `MAX_FRAMES` cap and then only when they exceed the working-memory budget (--mem-mb).
+fn output_frames(what: &str, last: usize, bytes: usize) -> R<()> {
+    if last <= crate::validate::MAX_FRAMES {
+        return Ok(());
+    }
+    crate::dynamics::check_track_size(
+        &format!("{what} (output frames)"),
+        last as f64 + 1.,
+        bytes,
+        "lower the last output frame",
+    )
 }
 fn nearest(pts: &[f64], t: f64) -> usize {
     let hi = pts.partition_point(|p| *p < t).min(pts.len() - 1);

@@ -276,16 +276,23 @@ pub fn time_map(keys: &J, curves: &J, n: usize, source_fps: f64, fps: f64) -> R<
             .collect::<R<Vec<_>>>()?
     };
     if keys.first() != Some(&[0, 0])
-        || keys.last().is_none_or(|k| k[0] != n - 1 || k[1] > crate::validate::MAX_FRAMES)
+        || keys.last().is_none_or(|k| k[0] != n - 1)
         || keys
             .windows(2)
             .any(|p| p[1][0] <= p[0][0] || p[1][1] <= p[0][1])
     {
-        return fail(&format!(
-            "retime must cover source from zero with increasing integer frame anchors (max {} output)",
-            crate::validate::MAX_FRAMES
-        ));
+        return fail("retime must cover source from zero with increasing integer frame anchors");
     };
+    let last = keys.last().map_or(0, |k| k[1]);
+    // up to the old frame limit as before; past it the output times must fit the memory budget
+    if last > crate::validate::MAX_FRAMES {
+        crate::dynamics::check_track_size(
+            "retime output frames",
+            (last + 1) as f64,
+            std::mem::size_of::<f64>(),
+            "lower the last retime output frame or fps",
+        )?;
+    }
     let mut times = vec![0.];
     let curves = curves.list()?;
     if !curves.is_empty() && curves.len() != keys.len() - 1 {
@@ -294,7 +301,7 @@ pub fn time_map(keys: &J, curves: &J, n: usize, source_fps: f64, fps: f64) -> R<
     for (seg, pair) in keys.windows(2).enumerate() {
         let [a, b] = [pair[0], pair[1]];
         for t in a[1] + 1..=b[1] {
-            let u = ease(
+            let u = ease_open(
                 curves.get(seg).unwrap_or(&J::Null),
                 (t - a[1]) as f64 / (b[1] - a[1]) as f64,
             )?;
@@ -311,8 +318,17 @@ pub fn time_map(keys: &J, curves: &J, n: usize, source_fps: f64, fps: f64) -> R<
     }
     Ok(times)
 }
-// Cubic Bezier timing: invert the monotone x curve so handle x is measured in time, not in curve parameter.
+/// Timing curve whose value stays in 0..1, for fields with a bounded range (lights, opacity, camera).
 pub fn ease(mode: &J, u: f64) -> R<f64> {
+    curve(mode, u, false)
+}
+/// Timing curve whose Bezier y handles may leave 0..1, so the value overshoots: for poses and for
+/// callers that check the result themselves.
+pub fn ease_open(mode: &J, u: f64) -> R<f64> {
+    curve(mode, u, true)
+}
+// Cubic Bezier timing: invert the monotone x curve so handle x is measured in time, not in curve parameter.
+fn curve(mode: &J, u: f64, overshoot: bool) -> R<f64> {
     if !(0.0..=1.0).contains(&u) {
         return fail("invalid phase");
     }
@@ -334,11 +350,16 @@ pub fn ease(mode: &J, u: f64) -> R<f64> {
     } else {
         mode.numbers::<4>()?
     };
-    // x is time and must stay monotone; y is the value and may overshoot (any number)
+    // x is time and must stay monotone; y is the value
     let [x1, y1, x2, y2] = handles;
     if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) || x1 > x2 {
         return fail(&format!(
-            "Bezier handles [{x1},{y1},{x2},{y2}]: expected 0 <= x1 <= x2 <= 1 (y1, y2 any number)"
+            "Bezier handles [{x1},{y1},{x2},{y2}]: expected 0 <= x1 <= x2 <= 1"
+        ));
+    }
+    if !overshoot && [y1, y2].iter().any(|y| !(0.0..=1.0).contains(y)) {
+        return fail(&format!(
+            "Bezier handles [{x1},{y1},{x2},{y2}]: y1 and y2 outside 0..1 overshoot the value, which this field's range does not allow (pose curves accept it)"
         ));
     }
     if u == 0. || u == 1. {

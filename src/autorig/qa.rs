@@ -2,6 +2,7 @@ use crate::{
     R,
     autorig::skeleton::{BranchFrom, branch_of, branch_report, branches_incompatible},
     fail,
+    gate::GateIssue,
     json::*,
     math::*,
     model::{Model, facing},
@@ -10,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 struct JointStress {
+    id: usize,
     bone: String,
     angle_deg: f64,
     volume_collapse_pct: f64,
@@ -26,17 +28,54 @@ const BOUNDED: [(&str, Option<&str>); 4] = [
     ("weight_spike_pct", None),
 ];
 
-/// 0 within, 1 past warn, 2 past fail of one `qa_threshold` (direction max: above is past).
-fn level(v: f64, t: &J) -> R<usize> {
+/// (0 within, 1 past warn, 2 past fail, the bound crossed) of one `qa_threshold` (direction max:
+/// above is past).
+fn level(v: f64, t: &J) -> R<(usize, f64)> {
     let min = t["direction"].s().ok() == Some("min");
     let past = |b: f64| if min { v < b } else { v > b };
-    Ok(if past(t["fail"].f()?) {
-        2
-    } else if past(t["warn"].f()?) {
-        1
+    let (warn, fail) = (t["warn"].f()?, t["fail"].f()?);
+    Ok(if past(fail) {
+        (2, fail)
+    } else if past(warn) {
+        (1, warn)
     } else {
-        0
+        (0, warn)
     })
+}
+
+/// Gate-report order: pull first, then collapse, then spikes.
+fn severity(metric: &str, v: f64) -> f64 {
+    match metric {
+        "opposite_limb_pull_verts" | "total_opposite_pull_verts" => 100.0 + v,
+        "volume_collapse_pct" | "max_volume_collapse_pct" => v,
+        _ => v.max(1.0),
+    }
+}
+
+/// `j` with every bound its `thresholds` does not name taken from the built-in gate table
+/// (output_mode gate is a request for a verdict).
+pub(super) fn gate_request(model: &Model, j: &J) -> J {
+    let total_verts: usize = model.meshes.iter().map(|m| m.verts.len()).sum();
+    let t = |warn: f64, fail: f64| obj([("warn", J::Num(warn)), ("fail", J::Num(fail))]);
+    let mut out = j.clone();
+    if out["thresholds"] == J::Null {
+        out["thresholds"] = obj([]);
+    }
+    for (key, bound) in [
+        ("total_opposite_pull_verts", t(0.0, 5.0)),
+        ("max_volume_collapse_pct", t(18.0, 35.0)),
+        // warn-only: no fail bound
+        (
+            "total_weight_spike_verts",
+            t((total_verts / 100).max(8) as f64, f64::INFINITY),
+        ),
+        ("weight_spike_pct", t(5.0, 5.0)),
+    ] {
+        if out["thresholds"][key] == J::Null {
+            out["thresholds"][key] = bound;
+        }
+    }
+    out
 }
 
 fn axis_q(axis: V, deg: f64) -> Q {
@@ -55,12 +94,23 @@ fn local_area(verts: &[V], tris: &[[usize; 3]], active: &[bool]) -> f64 {
     sum
 }
 
-pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
+/// The `rig_qa` measurements and, when `thresholds` bounds them, the gate rows: each value past a
+/// bound with the bound it crossed.
+pub fn run_rig_qa(model: &Model, j: &J) -> R<(J, Vec<GateIssue>)> {
     if model.meshes.iter().all(|m| m.binds.is_empty()) {
         return fail("rig_qa requires a skinned model");
     }
     let rest_world = model.world(&model.rest);
-    let front = facing(model, &rest_world, j)?;
+    // the facing only picks the bend axes, so a vertical `front` falls back as it always did
+    let front = facing(model, &rest_world, j).unwrap_or_else(|_| {
+        crate::system::adjusted(
+            "front",
+            j["front"].clone(),
+            nums([0.0, 0.0, 1.0]),
+            "front_not_horizontal",
+        );
+        V(0.0, 0.0, 1.0)
+    });
     let hints = model.axis_hints(&rest_world, front);
 
     let rest_verts: Vec<Vec<V>> = model.meshes.iter().map(|m| m.skin(&rest_world)).collect();
@@ -336,6 +386,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
         total_pull_verts += worst_pull;
 
         stress_results.push(JointStress {
+            id: j_id,
             bone: model.names[j_id].clone(),
             angle_deg: worst_angle,
             volume_collapse_pct: worst_collapse,
@@ -362,12 +413,17 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
     ];
     let mut worst = 0;
     let mut over_all = Vec::new();
+    let mut issues = Vec::new();
     for (&(key, _), v) in BOUNDED.iter().zip(measured) {
         if let Some(t) = bound(key) {
-            let l = level(v, t)?;
+            let (l, crossed) = level(v, t)?;
             worst = worst.max(l);
             if l > 0 {
                 over_all.push(st(key));
+                issues.push(
+                    GateIssue::target(key, "mesh", severity(key, v), v, 0, vec![0], None)
+                        .with_threshold(crossed),
+                );
             }
         }
     }
@@ -382,10 +438,19 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
         ];
         let mut over = Vec::new();
         for (&(key, joint_key), v) in BOUNDED.iter().zip(per_joint) {
-            if let (Some(t), Some(jk)) = (bound(key), joint_key)
-                && level(v, t)? > 0
-            {
-                over.push(st(jk));
+            if let (Some(t), Some(jk)) = (bound(key), joint_key) {
+                let (l, crossed) = level(v, t)?;
+                // one gate row per joint: the first metric past its bound
+                if l > 0 && over.is_empty() {
+                    let pos = Some(rest_world[s.id].1.a());
+                    issues.push(
+                        GateIssue::target(jk, &s.bone, severity(jk, v), v, 0, vec![0], pos)
+                            .with_threshold(crossed),
+                    );
+                }
+                if l > 0 {
+                    over.push(st(jk));
+                }
             }
         }
         if !judged || !over.is_empty() {
@@ -448,7 +513,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
     // Only one patch is offered: smoothing alone would undo branch isolation, and a re-bind
     // would replace the caller's rig.
     if let Some(t) = bound("total_opposite_pull_verts")
-        && level(total_pull_verts as f64, t)? > 0
+        && level(total_pull_verts as f64, t)?.0 > 0
     {
         out["suggested_patches"] = arr([obj([
             ("op", st("rig")),
@@ -459,5 +524,5 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
             ("reason", st("total_opposite_pull_verts")),
         ])]);
     }
-    Ok(out)
+    Ok((out, issues))
 }

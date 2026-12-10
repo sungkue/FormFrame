@@ -97,21 +97,29 @@ fn line_of_action_crossing_is_data_unless_the_rule_is_asked_for() {
 }
 
 #[test]
-fn framing_qa_refuses_fields_it_cannot_honour() {
-    let dir = TempDir::new("x3_refuse");
+fn framing_qa_runs_fields_it_cannot_honour_and_lists_them() {
+    let dir = TempDir::new("x3_unsupported");
     write_boxes(dir.path());
-    for (extra, field) in [
-        (r#""show_fp_camera":true"#, "framing-qa.show_fp_camera"),
-        (r#""camera_mode":"first_person""#, "framing-qa.camera_mode"),
-    ] {
-        let job = format!(r#"{{"op":"framing-qa","model":"boxes.glb","frame":0,{extra}}}"#);
-        let out = run_cli(
-            &["submit", "--standalone", "--json", "-"],
-            Some(&job),
-            Some(dir.path()),
+    // The baseline ran these requests and ignored both fields.
+    let r = run_cli_checked(
+        dir.path(),
+        Some(1),
+        r#"{"op":"framing-qa","model":"boxes.glb","frame":0,"camera_mode":"first_person",
+            "camera":{"pos":[0,1,3],"target":[0,1,0],"show_fp_camera":false}}"#,
+    );
+    assert_eq!(r.get("result").get("frames_checked").as_f64(), 1.0, "{r:?}");
+    let rows = r.get("adjusted").as_arr();
+    for field in ["camera_mode", "camera.show_fp_camera"] {
+        let row = rows
+            .iter()
+            .find(|a| a.get("field").as_str() == field)
+            .unwrap_or_else(|| panic!("no adjusted row for {field}: {rows:?}"));
+        assert_eq!(
+            row.get("why").as_str(),
+            "unsupported_in_framing_qa",
+            "{row:?}"
         );
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(!out.status.success() && text.contains(field), "{text}");
+        assert_eq!(row.get("used"), &Val::Null, "{row:?}");
     }
 }
 
@@ -152,7 +160,7 @@ fn media(dir: &Path) -> Option<()> {
     Some(())
 }
 
-/// `edit --dry-run` preview of `job` run in `dir`.
+/// `edit --dry-run` response of `job` run in `dir`; the preview is `result.preview`.
 fn edit_preview(dir: &Path, job: &str) -> Val {
     let out = run_cli(
         &["submit", "--standalone", "--dry-run", "--json", "-"],
@@ -163,7 +171,7 @@ fn edit_preview(dir: &Path, job: &str) -> Val {
     assert!(out.status.success(), "{text}");
     let v = parse_json(&text);
     assert_eq!(v.get("error"), &Val::Null, "{text}");
-    v.get("result").get("preview").clone()
+    v
 }
 
 #[test]
@@ -173,13 +181,14 @@ fn edit_accepts_any_documented_xfade_transition() {
         return;
     }
     let out = esc_path(&dir.path().join("out.mp4"));
-    let p = edit_preview(
+    let r = edit_preview(
         dir.path(),
         &format!(
             r#"{{"op":"edit","output":"{out}","clips":[{{"video":"clip.mp4"}},
             {{"video":"clip.mp4","transition":{{"type":"circleopen","duration_s":0.2}}}}]}}"#
         ),
     );
+    let p = r.get("result").get("preview");
     assert!((p.get("duration_s").as_f64() - 1.8).abs() < 0.01, "{p:?}");
     let starts = p.get("clip_starts_s").as_arr();
     assert!((starts[1].as_f64() - 0.8).abs() < 0.01, "{p:?}");
@@ -193,7 +202,7 @@ fn edit_places_events_by_video_s() {
     }
     let out = esc_path(&dir.path().join("out.mp4"));
     // time_s counts from shot frame 0 and lies past this 1 s clip; video_s is inside it.
-    let p = edit_preview(
+    let r = edit_preview(
         dir.path(),
         &format!(
             r#"{{"op":"edit","output":"{out}","clips":[{{"video":"clip.mp4","events":[
@@ -202,10 +211,65 @@ fn edit_places_events_by_video_s() {
             "event_audio":{{"sounds":{{"hit":"tone.wav"}}}}}}"#
         ),
     );
+    let p = r.get("result").get("preview");
     assert_eq!(p.get("event_sfx").as_f64(), 1.0, "{p:?}");
     let placed = p.get("event_sounds").as_arr();
     assert_eq!(placed.len(), 1, "{p:?}");
     assert_eq!(placed[0].get("trigger_id").as_str(), "hit");
-    assert!((placed[0].get("time_s").as_f64() - 0.5).abs() < 1e-9, "{p:?}");
-    assert_eq!(placed[0].get("audio").as_str(), "tone.wav");
+    assert!(
+        (placed[0].get("time_s").as_f64() - 0.5).abs() < 1e-9,
+        "{p:?}"
+    );
+    // the request's input paths reach the reply resolved, as `output` does
+    assert!(
+        placed[0].get("audio").as_str().ends_with("tone.wav"),
+        "{p:?}"
+    );
+    // the clip has no audio stream: the output's audio is the one event sound
+    let audio = p.get("audio");
+    assert_eq!(audio.get("stream"), &Val::Bool(true), "{p:?}");
+    assert_eq!(
+        [
+            audio.get("clip_audio").as_f64(),
+            audio.get("tracks").as_f64(),
+            audio.get("event_sounds").as_f64()
+        ],
+        [0.0, 0.0, 1.0],
+        "{p:?}"
+    );
+}
+
+#[test]
+fn edit_drops_events_before_the_video_start() {
+    let dir = TempDir::new("x3_before_start");
+    if media(dir.path()).is_none() {
+        return;
+    }
+    // events_out of a shot with start_frame 9 at 30 fps: the first event fired before it
+    fs::write(
+        dir.path().join("events.json"),
+        r#"{"fps":30,"events":[{"frame":3,"time_s":0.1,"video_s":-0.2,"trigger_id":"hit","kind":"enter"},
+            {"frame":15,"time_s":0.5,"video_s":0.2,"trigger_id":"hit","kind":"enter"}]}"#,
+    )
+    .unwrap();
+    let out = esc_path(&dir.path().join("out.mp4"));
+    let r = edit_preview(
+        dir.path(),
+        &format!(
+            r#"{{"op":"edit","output":"{out}","clips":[{{"video":"clip.mp4"}}],
+            "event_audio":{{"events":"events.json","sounds":{{"hit":"tone.wav"}}}}}}"#
+        ),
+    );
+    let placed = r.get("result").get("preview").get("event_sounds").as_arr();
+    assert_eq!(placed.len(), 1, "{r:?}");
+    assert!(
+        (placed[0].get("time_s").as_f64() - 0.2).abs() < 1e-9,
+        "{r:?}"
+    );
+    let rows = r.get("adjusted").as_arr();
+    let row = rows
+        .iter()
+        .find(|a| a.get("field").as_str() == "event_audio.events.0")
+        .unwrap_or_else(|| panic!("no adjusted row for the early event: {rows:?}"));
+    assert_eq!(row.get("why").as_str(), "before_video_start");
 }

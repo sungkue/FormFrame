@@ -101,6 +101,59 @@ fn cpu_instance_thinning_is_reported() {
     );
 }
 
+/// `probe_json` keeps the earlier keys beside the new ones: `plume_bright_px` counts pixels above luma
+/// 0.85, `ship_region_contrast` is luma deviation over mean in the central 30 % x 40 % box.
+#[test]
+fn probe_json_keeps_earlier_keys_and_their_numbers() {
+    let tmp = TempDir::new("thin_s4_probe_json");
+    let dir = tmp.path();
+    write_box(dir);
+    run_cli_checked(
+        dir,
+        Some(1),
+        r#"{"op": "shot", "model": "box.glb", "renderer": "cpu", "frame": 0,
+            "width": 40, "height": 30, "output": "p.png", "probe_json": "p.jsonl"}"#,
+    );
+    let jsonl = fs::read_to_string(dir.join("p.jsonl")).unwrap();
+    let line = parse_json(jsonl.lines().next().unwrap());
+    let (w, h, px) = common::png::decode_stored_png_rgb(&dir.join("p.png"));
+    let luma = |p: &[u8; 3]| 54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32;
+    let bright = px.iter().filter(|p| luma(*p) > 55488).count() as f64;
+    assert_eq!(line.get("plume_bright_px").as_f64(), bright);
+    assert_eq!(line.get("bright_px").as_f64(), bright);
+    let (mut s, mut s2, mut k) = (0f64, 0f64, 0f64);
+    for y in h * 30 / 100..h * 70 / 100 {
+        for p in &px[y * w + w * 35 / 100..y * w + w * 65 / 100] {
+            let l = (luma(p) >> 8) as f64 / 255.0;
+            s += l;
+            s2 += l * l;
+            k += 1.0;
+        }
+    }
+    let mean = s / k;
+    let expected = (s2 / k - mean * mean).max(0.0).sqrt() / mean;
+    let got = line.get("ship_region_contrast").as_f64();
+    assert!(
+        (got - expected).abs() < 1e-9 * expected.max(1.0),
+        "{got} vs {expected}"
+    );
+}
+
+/// `sample_fps` only quantizes animation time, so a rate above the earlier 1000 limit runs.
+#[test]
+fn sample_fps_above_the_earlier_limit_runs() {
+    let tmp = TempDir::new("thin_s4_sample_fps");
+    let dir = tmp.path();
+    write_box(dir);
+    run_cli_checked(
+        dir,
+        Some(1),
+        r#"{"op": "shot", "model": "box.glb", "renderer": "cpu", "frame": 0,
+            "width": 16, "height": 16, "sample_fps": 2000, "output": "q.png"}"#,
+    );
+    assert!(dir.join("q.png").is_file());
+}
+
 /// A shot over the working-memory budget is refused with the estimate and the limit in MB.
 #[test]
 fn memory_refusal_prints_estimate_and_limit() {

@@ -86,16 +86,10 @@ impl Renderer {
                     match lease.map(|l| (l, crate::gpu::probe())) {
                         None if waits_for_gpu => cpu(format!("GPU busy for {gpu_wait_s} s")),
                         None => cpu("GPU busy with another shot".into()),
-                        Some((lease, Ok(caps))) => {
-                            if sw.max(sh) > caps.max_tex_size {
-                                cpu(format!(
-                                    "render size {sw}x{sh} exceeds GPU max texture size {}",
-                                    caps.max_tex_size
-                                ))
-                            } else {
-                                Self::Gpu { caps, lease }
-                            }
-                        }
+                        Some((lease, Ok(caps))) => match gpu_misfit(scene, caps.max_tex_size) {
+                            Some(reason) => cpu(reason),
+                            None => Self::Gpu { caps, lease },
+                        },
                         Some((_, Err(reason))) => cpu(reason),
                     }
                 }
@@ -106,11 +100,8 @@ impl Renderer {
                             format!("GPU renderer unavailable: {e}").into()
                         },
                     )?;
-                    if sw.max(sh) > caps.max_tex_size {
-                        return fail(&format!(
-                            "render size {sw}x{sh} exceeds GPU max texture size {}",
-                            caps.max_tex_size
-                        ));
+                    if let Some(reason) = gpu_misfit(scene, caps.max_tex_size) {
+                        return fail(&reason);
                     }
                     Self::Gpu { caps, lease }
                 }
@@ -131,10 +122,7 @@ impl Renderer {
                     );
                 }
             }
-            Self::Gpu { caps, .. } => {
-                check_texture_sides(scene, caps.max_tex_size)?;
-                crate::system::mark_gpu_active()
-            }
+            Self::Gpu { .. } => crate::system::mark_gpu_active(),
         }
         Ok(renderer)
     }
@@ -144,8 +132,15 @@ impl Renderer {
     }
 }
 
-/// A decoded model texture (its side is at most texture_max) must fit the device texture limit.
-fn check_texture_sides(scene: &Scene, max: usize) -> R<()> {
+/// Why this GPU cannot draw the scene: the render target or a decoded model texture (its side is at
+/// most texture_max) above the device texture limit. `auto` falls back to CPU on it, `gpu` fails with it.
+fn gpu_misfit(scene: &Scene, max: usize) -> Option<String> {
+    let (sw, sh) = scene.render_size();
+    if sw.max(sh) > max {
+        return Some(format!(
+            "render size {sw}x{sh} exceeds GPU max texture size {max}"
+        ));
+    }
     let actors = scene.actors.iter().enumerate().flat_map(|(ai, a)| {
         let frames = a
             .sequence
@@ -166,11 +161,11 @@ fn check_texture_sides(scene: &Scene, max: usize) -> R<()> {
         for (id, tex) in paint.image_entries() {
             let (w, h, _) = tex.dims_rgba();
             if w.max(h) > max {
-                return fail(&format!(
+                return Some(format!(
                     "texture_max: {owner} glTF images[{id}] decodes to {w}x{h} px, above this GPU's max texture size {max} px per side"
                 ));
             }
         }
     }
-    Ok(())
+    None
 }

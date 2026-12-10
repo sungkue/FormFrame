@@ -233,14 +233,15 @@ const COMPARISONS: [(&str, fn(&f64, &f64) -> bool); 6] = [
     ("!=", f64::ne),
 ];
 /// One `only_if` condition: the number at `path` compared with `value`.
-struct Condition<'a> {
-    path: &'a str,
-    op: &'a str,
+#[derive(Clone, Debug)]
+struct Condition {
+    path: String,
+    op: &'static str,
     holds: fn(&f64, &f64) -> bool,
     value: f64,
 }
 /// `only_if` is one `[reference, comparison, number]` triple or an array of them.
-fn conditions(v: &J) -> R<Vec<Condition<'_>>> {
+fn conditions(v: &J) -> R<Vec<Condition>> {
     let Ok(list) = v.items() else {
         return fail(&shape_error(v));
     };
@@ -260,8 +261,8 @@ fn conditions(v: &J) -> R<Vec<Condition<'_>>> {
                 return fail(&shape_error(c));
             };
             match COMPARISONS.iter().find(|(name, _)| *name == op) {
-                Some(&(_, holds)) if path.starts_with('@') && path != "@rest" => Ok(Condition {
-                    path,
+                Some(&(op, holds)) if path.starts_with('@') && path != "@rest" => Ok(Condition {
+                    path: path.to_owned(),
                     op,
                     holds,
                     value,
@@ -278,7 +279,8 @@ fn shape_error(got: &J) -> String {
         got.dump()
     )
 }
-fn graph(steps: &[J]) -> R<Vec<std::collections::BTreeSet<String>>> {
+/// Per step: the ids it waits for and its parsed `only_if`.
+fn graph(steps: &[J]) -> R<Vec<(std::collections::BTreeSet<String>, Vec<Condition>)>> {
     let mut seen = BTreeMap::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut graph = Vec::new();
@@ -301,9 +303,11 @@ fn graph(steps: &[J]) -> R<Vec<std::collections::BTreeSet<String>>> {
                 .to_owned(),
             );
         }
-        if s["only_if"] != J::Null {
-            conditions(&s["only_if"]).map_err(|e| format!("step {id}: only_if: {e}"))?;
-        }
+        let only_if = if s["only_if"] == J::Null {
+            Vec::new()
+        } else {
+            conditions(&s["only_if"]).map_err(|e| format!("step {id}: only_if: {e}"))?
+        };
         for d in &deps {
             let background = seen.get(d.as_str()).ok_or_else(|| {
                 let all = steps.iter().filter_map(|s| s["id"].s().ok());
@@ -327,7 +331,7 @@ fn graph(steps: &[J]) -> R<Vec<std::collections::BTreeSet<String>>> {
             }
         }
         seen.insert(id, s["async"] == J::Bool(true));
-        graph.push(deps)
+        graph.push((deps, only_if))
     }
     Ok(graph)
 }
@@ -488,9 +492,13 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
     } else {
         crate::system::threads().saturating_mul(2)
     });
-    let run = |action: &J| run_action(action, root, dry, &extra_steps, runtime);
+    let run = |a: usize, action: &J| run_action(a, action, root, dry, &extra_steps, runtime);
     let results = if lanes == 1 {
-        actions.iter().map(run).collect::<R<Vec<_>>>()?
+        actions
+            .iter()
+            .enumerate()
+            .map(|(a, action)| run(a, action))
+            .collect::<R<Vec<_>>>()?
     } else {
         let pending = Mutex::new(actions.iter().enumerate());
         std::thread::scope(|scope| -> R<Vec<J>> {
@@ -507,7 +515,7 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
                                     break;
                                 };
                                 crate::system::check_canceled()?;
-                                results.push((i, run(action)?));
+                                results.push((i, run(i, action)?));
                             }
                             Ok(results)
                         })
@@ -530,7 +538,9 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
     Ok(obj([("actions", arr(results))]))
 }
 
+/// `a`: the action's index in the request's `actions`.
 fn run_action(
+    a: usize,
     action: &J,
     root: &Path,
     dry: bool,
@@ -600,7 +610,7 @@ fn run_action(
                 if dry && active >= 1 {
                     break;
                 }
-                if launched[i] || !deps[i].iter().all(|d| done.contains_key(d)) {
+                if launched[i] || !deps[i].0.iter().all(|d| done.contains_key(d)) {
                     continue;
                 }
                 let step_permit = if active == 0 {
@@ -616,9 +626,11 @@ fn run_action(
                 launched[i] = true;
                 active += 1;
                 let inputs = deps[i]
+                    .0
                     .iter()
                     .map(|id| (id.clone(), done[id].clone()))
                     .collect::<Done>();
+                let only_if = deps[i].1.clone();
                 let ctx = crate::system::worker_context();
                 let paths = if dry {
                     planned.clone()
@@ -641,7 +653,8 @@ fn run_action(
                                 first_score == Some(i),
                                 runtime,
                                 true,
-                                i,
+                                only_if,
+                                format!("actions.{a}.steps.{i}"),
                             )
                         })
                     }))
@@ -681,7 +694,9 @@ fn step_run(
     first_score: bool,
     runtime: &crate::server::Runtime,
     allow_queue: bool,
-    index: usize,
+    only_if: Vec<Condition>,
+    // the step's request path, `actions.N.steps.M`
+    at: String,
 ) -> R<(J, J)> {
     let original = step.clone();
     let id = part(step["id"].s()?)?.to_owned();
@@ -739,15 +754,15 @@ fn step_run(
                 }
             }
         }
-        if step["only_if"] != J::Null {
+        if !only_if.is_empty() {
             let mut checked = vec![];
             let mut unmet = vec![];
-            for c in conditions(&step["only_if"])? {
+            for c in &only_if {
                 let dep_id = c.path[1..].split('.').next().unwrap();
                 if done.get(dep_id).is_some_and(skipped) {
                     return skip(format!("only_if: @{dep_id} was skipped"), J::Null);
                 }
-                let got = match referenced(c.path, &done)? {
+                let got = match referenced(&c.path, &done)? {
                     J::Num(x) => *x,
                     J::Null => {
                         return fail(&format!("step {id}: only_if: {} has no value", c.path));
@@ -765,7 +780,7 @@ fn step_run(
                     unmet.push(format!("{} {} {} (got {got})", c.path, c.op, c.value));
                 }
                 checked.push(obj([
-                    ("ref", st(c.path)),
+                    ("ref", st(&c.path)),
                     ("op", st(c.op)),
                     ("value", J::Num(c.value)),
                     ("got", J::Num(got)),
@@ -788,18 +803,8 @@ fn step_run(
     let found = crate::ops::lookup(&op);
     let def = found.as_ref().and_then(|o| o.def());
     for &k in def.map_or(&[][..], |d| d.batch_defaults) {
-        if action[k] == J::Null {
-            continue;
-        }
-        if step[k] == J::Null {
+        if step[k] == J::Null && action[k] != J::Null {
             step[k] = action[k].clone();
-        } else if k == "thresholds"
-            && let (J::Obj(own), J::Obj(shared)) = (&mut step[k], &action[k])
-        {
-            // per metric, the step's own entry wins
-            for (metric, bound) in shared {
-                own.entry(metric.clone()).or_insert_with(|| bound.clone());
-            }
         }
     }
     if def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch)) {
@@ -918,7 +923,8 @@ fn step_run(
                     first_score,
                     &rt,
                     false,
-                    index,
+                    only_if,
+                    at,
                 )?;
                 // the queued job's own meter: its response is where an async step's rows land
                 for row in outcome["adjusted"].list()? {
@@ -1007,7 +1013,7 @@ fn step_run(
             let (result, mut resources) = crate::system::stage(|| {
                 if let Some(reference) = &no_verdict {
                     crate::system::adjusted(
-                        &format!("steps.{index}.only_if_pass"),
+                        &format!("{at}.only_if_pass"),
                         st(reference),
                         J::Null,
                         "dependency_has_no_verdict",
@@ -1021,6 +1027,11 @@ fn step_run(
                 // the stage's meter ends with it, so its rows are taken here
                 result.map(|r| (r, crate::system::take_adjusted()))
             });
+            crate::system::log_line(&obj([
+                ("op", st(&op)),
+                ("step", st(&id)),
+                ("metrics", resources.clone()),
+            ]));
             let (result, rows) = result.map_err(|e| format!("{name}/{version}/{id}: {e}"))?;
             adjusted = rows;
             if !media && op != "forma" && op != "shot" {
@@ -1099,6 +1110,7 @@ mod tests {
         let mut steps = manifest.items()?.to_vec();
         assert_eq!(
             graph(&steps)?[2]
+                .0
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
@@ -1120,9 +1132,13 @@ mod tests {
         };
         let one = steps(r#"["@qa.result.n","<",3]"#)?;
         let deps = graph(one.items()?)?;
-        assert_eq!(deps[1].iter().map(String::as_str).collect::<Vec<_>>(), ["qa"]);
+        assert_eq!(
+            deps[1].0.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["qa"]
+        );
+        assert_eq!(deps[1].1.len(), 1);
         let list = steps(r#"[["@qa.result.n",">=",1],["@qa.result.m","!=",0]]"#)?;
-        graph(list.items()?)?;
+        assert_eq!(graph(list.items()?)?[1].1.len(), 2);
         for bad in [
             r#"["@qa.result.n","~",3]"#,
             r#"["@qa.result.n","<","3"]"#,

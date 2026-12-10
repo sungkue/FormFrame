@@ -1,9 +1,9 @@
 mod common;
-use common::glb::{Gltf, build_glb};
+use common::glb::{Gltf, PbrMat, SceneGlbBuilder, build_glb};
 use common::json::{Val, parse_json};
 use common::png::write_png_rgba;
-use common::{TempDir, esc_path, run_json, run_json_res};
-use std::{fs, path::Path, process::Command};
+use common::{TempDir, esc_path, run_cli, run_json, run_json_res};
+use std::{fs, path::Path};
 
 /// A unit box (node "Box", no material, no UVs).
 fn write_box(path: &Path) {
@@ -55,15 +55,13 @@ fn vfx_png_without_alpha_reports_luminance_alpha() {
     let tmp = TempDir::new("thin_s3_lumalpha");
     let model = tmp.path().join("box.glb");
     write_box(&model);
+    // the engine writes a frame as an 8-bit RGB PNG without alpha
     let tex = tmp.path().join("rgb.png");
-    let made = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("color=c=0x808080:s=8x8")
-        .args(["-frames:v", "1", "-pix_fmt", "rgb24"])
-        .arg(&tex)
-        .status()
-        .unwrap();
-    assert!(made.success(), "ffmpeg could not write the RGB PNG");
+    run_json(&format!(
+        r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":32,"height":32,"output":"{}"}}"#,
+        esc_path(&model),
+        esc_path(&tex)
+    ));
     let out = run_json(&format!(
         r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":32,"height":32,"output":"{}","vfx_particles":[{{"kind":"dust","pos":[0,0.5,0],"texture":"{}"}}]}}"#,
         esc_path(&model),
@@ -105,4 +103,38 @@ fn shell_size_over_the_memory_budget_is_rejected_with_numbers() {
         "{text}"
     );
     assert!(!tmp.path().join("grid.png").exists());
+}
+
+#[test]
+fn shell_baked_export_within_the_old_caps_runs_whatever_the_memory_estimate() {
+    let tmp = TempDir::new("thin_s3_shell_old_caps");
+    let model = tmp.path().join("ball.glb");
+    let mut b = SceneGlbBuilder::new();
+    // 8064 triangles x 127 baked layers: the estimate says ~320 MB, over the 280 MB budget floor
+    b.add_sphere(
+        [0.0, 1.0, 0.0],
+        1.0,
+        64,
+        64,
+        &PbrMat::new("fur", [0.5, 0.5, 0.5], 0.0, 0.8),
+    );
+    fs::write(&model, b.build()).unwrap();
+    let export = tmp.path().join("baked.glb");
+    // the box excludes every vertex, so the written GLB stays small; the estimate counts all triangles
+    let job = format!(
+        r#"{{"op":"shell","model":"{}","renderer":"cpu","size":128,"layers":128,"max_baked_triangles":5000000,"export":"{}","export_mode":"baked-submesh","exclude_boxes":[{{"min":[-5,-5,-5],"max":[5,5,5]}}],"output":"{}"}}"#,
+        esc_path(&model),
+        esc_path(&export),
+        esc_path(&tmp.path().join("grid.png"))
+    );
+    // --mem-mb 256 holds the budget at its 280 MB floor on any machine
+    let out = run_cli(
+        &["submit", "--standalone", "--mem-mb", "256", "--json", "-"],
+        Some(job.as_str()),
+        None,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(export.exists(), "{stdout}");
 }

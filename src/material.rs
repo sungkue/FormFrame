@@ -830,7 +830,7 @@ impl Surface {
         if self.unlit {
             return std::array::from_fn(|i| (self.base[i] + self.emission[i]) as f32);
         }
-        let nv = n.dot(eye).max(1e-4);
+        let nv = n.dot(eye).clamp(0.001, 1.);
         let mut nl = n.dot(key).max(0.);
         if style.shading == "toon" || style.lighting == "toon" {
             nl = (nl * 4.).round() / 4.

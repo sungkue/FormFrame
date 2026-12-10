@@ -180,6 +180,16 @@ impl Clock {
         }
     }
 
+    /// Output frame `f` in frames of world time (`world_at`), at which camera_keys and light_keys
+    /// are read. Without a ramp it is `f` exactly; `f / fps * fps` can miss the integer.
+    pub fn world_frame(&self, f: usize, fps: f64) -> f64 {
+        if self.has_speed_ramp() {
+            self.world_at(f as f64 / fps) * fps
+        } else {
+            f as f64
+        }
+    }
+
     /// World seconds (`world_at`) to actor seconds (`at`): removes the hitstop pauses, so
     /// `world_to_actor(world_at(t)) == at(t)`.
     pub fn world_to_actor(&self, w: f64) -> f64 {
@@ -1264,11 +1274,6 @@ pub(crate) fn check(j: &J) -> R<()> {
                 "{path}: kind bolt ignores attach.inherit_velocity; remove it"
             ));
         }
-        let t0 = e["t0"].opt_f(0.)?;
-        let t1 = e["t1"].opt_f(t0)?;
-        if t1 < t0 {
-            return fail(&format!("{path}.t1: {t1} precedes t0 {t0}; expected t1 >= t0"));
-        }
     }
     for (i, imp) in j["impact_frames"].list()?.iter().enumerate() {
         let strength = imp["strength"].opt_f(0.9)?;
@@ -1625,6 +1630,17 @@ impl Effects {
             let bolt = matches!(kind, Kind::Bolt(_));
             let decal = matches!(kind, Kind::Decal { .. });
             let is_mesh = matches!(kind, Kind::Mesh(_));
+            // Parsed for every kind as before; only these kinds draw with them.
+            for (field, read) in [("normal", decal || ring), ("texture", !is_mesh)] {
+                if !read && e[field] != J::Null {
+                    crate::system::adjusted(
+                        &format!("{path}.{field}"),
+                        e[field].clone(),
+                        J::Null,
+                        "ignored_by_kind",
+                    );
+                }
+            }
             let stationary = ring || bolt || decal;
             let add = !rain && !dust && !decal && !smoke && !ink_puff && !is_mesh;
             let has_pos = e["pos"] != J::Null;
@@ -1811,7 +1827,10 @@ impl Effects {
             });
             let t0 = e["t0"].opt_f(0.)?;
             let t1 = e["t1"].opt_f(t0)?;
-            let burst_span = t1 - t0;
+            if t1 < t0 {
+                crate::system::adjusted(&format!("{path}.t1"), J::Num(t1), J::Num(t0), "before_t0");
+            }
+            let burst_span = (t1 - t0).max(0.);
             let count = e["count"].opt_u(if stationary { 1 } else { 24 })?;
             let spread = e["spread_deg"]
                 .opt_f(if rain { 4. } else { 55. })?
@@ -1948,8 +1967,10 @@ impl Effects {
                         } else {
                             let index = point(&mut fx.points, a, time, budget)?;
                             if inherit != 0. {
-                                // index + 1: the attach point one step earlier, for its velocity
-                                point(&mut fx.points, a, (time - DT).max(0.), budget)?;
+                                // index + 1: the attach point one step away for its velocity,
+                                // earlier, or later when there is no earlier time
+                                let other = if time < DT { time + DT } else { time - DT };
+                                point(&mut fx.points, a, other, budget)?;
                             }
                             Some(index)
                         }
@@ -2194,18 +2215,8 @@ impl Effects {
                     measured: res.measured,
                 });
             } else {
-                // World seconds, as vfx_particles t0; the effect starts on the frame nearest t0.
-                let t0 = imp["t0"].opt_f(0.0)?;
-                let sf = if clock.has_speed_ramp() {
-                    let world = |f: usize| clock.world_at(f as f64 / fps);
-                    match clock.active_frames(0, end + 1, fps, t0, f64::INFINITY) {
-                        Some((f, _)) if f > 0 && t0 - world(f - 1) < world(f) - t0 => f - 1,
-                        Some((f, _)) => f,
-                        None => end + 1,
-                    }
-                } else {
-                    (t0 * fps).round() as usize
-                };
+                // Output seconds: the effect starts on output frame round(t0 * fps).
+                let sf = (imp["t0"].opt_f(0.0)? * fps).round() as usize;
                 fx.impacts.push(ImpactInstance {
                     start_frame: sf,
                     duration_frames,
@@ -2322,10 +2333,11 @@ impl Effects {
         if inherit != 0.
             && let Some(i) = b.origin
         {
-            let (now, before) = (&self.points[i], &self.points[i + 1]);
-            let dt = now.t - before.t;
-            if dt > 0. {
-                v = v + (now.pos - before.pos) * (inherit / dt);
+            let (now, other) = (&self.points[i], &self.points[i + 1]);
+            // negative for the later point: the quotient is then the forward difference
+            let dt = now.t - other.t;
+            if dt != 0. {
+                v = v + (now.pos - other.pos) * (inherit / dt);
             }
         }
         let mut m = Motion {
@@ -2460,7 +2472,10 @@ impl Effects {
                     ("kind", st(e.kind.name())),
                     ("gravity", nums(e.forces.gravity.a())),
                     ("alive_peak", num(alive)),
-                    ("alive_peak_frame", num(frame)),
+                    (
+                        "alive_peak_frame",
+                        if alive > 0 { num(frame) } else { J::Null },
+                    ),
                     ("frames_with_particles", num(frames)),
                     ("extent_m", J::Num(extent)),
                 ])
@@ -3539,9 +3554,15 @@ mod tests {
         assert!(close(&run("")?, V(0., 0., 1.)));
         assert!(close(&run(r#","dir_space":"attach""#)?, V(0., 0., 1.)));
         assert!(close(&run(r#","dir_space":"world""#)?, V::Y));
-        let unattached = r#"{"vfx_particles":[{"kind":"sparks","pos":[0,0,0],"dir_space":"world"}]}"#;
-        let err = simulated(unattached).err().map(|e| e.to_string());
-        assert!(err.is_some_and(|e| e.contains("dir_space needs attach")));
+        let unattached = |space: &str| {
+            simulated(&format!(
+                r#"{{"vfx_particles":[{{"kind":"sparks","pos":[0,0,0],"dir_space":"{space}"}}]}}"#
+            ))
+        };
+        // without attach dir is world already, so only attach is refused
+        assert!(unattached("world").is_ok());
+        let err = unattached("attach").err().map(|e| e.to_string());
+        assert!(err.is_some_and(|e| e.contains("dir_space: attach needs attach")));
         Ok(())
     }
     /// Every particle of one emitter as (frame, position, velocity, seed), in draw order.

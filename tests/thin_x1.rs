@@ -86,6 +86,60 @@ fn a_dry_run_accepts_5000_particles() {
 }
 
 #[test]
+fn t1_before_t0_renders_one_burst_and_is_listed_in_adjusted() {
+    let tmp = TempDir::new("thin_x1_t1");
+    let dir = tmp.path();
+    let glb = dir.join("box.glb");
+    write_box(&glb);
+    // The baseline rendered t1 < t0 with t1 raised to t0.
+    let render = |name: &str, t1: &str| -> (Val, Vec<u8>) {
+        let out = dir.join(format!("{name}.png"));
+        let particles = format!(
+            r#","vfx_particles":[{{"kind":"sparks","pos":[0,1,0.6],"t0":0.2{t1},"count":8,"seed":2}}]"#
+        );
+        let reply = run_cli_checked(dir, None, &shot(&glb, r#""frame":7"#, &out, &particles));
+        (reply, fs::read(&out).unwrap())
+    };
+    let (early, early_png) = render("early", r#","t1":0.1"#);
+    let (_, burst_png) = render("burst", "");
+    assert_eq!(early_png, burst_png, "t1 before t0 draws the t1 = t0 burst");
+    let rows = early.get("adjusted").as_arr();
+    let row = rows
+        .iter()
+        .find(|a| a.get("field").as_str() == "vfx_particles[0].t1")
+        .unwrap_or_else(|| panic!("no adjusted row for t1: {rows:?}"));
+    assert_eq!(row.get("got").as_f64(), 0.1, "{row:?}");
+    assert_eq!(row.get("used").as_f64(), 0.2, "{row:?}");
+    assert_eq!(row.get("why").as_str(), "before_t0");
+}
+
+#[test]
+fn a_field_the_kind_does_not_read_renders_as_before_and_is_listed() {
+    let tmp = TempDir::new("thin_x1_ignored");
+    let dir = tmp.path();
+    let glb = dir.join("box.glb");
+    write_box(&glb);
+    let render = |name: &str, extra: &str| -> (Val, Vec<u8>) {
+        let out = dir.join(format!("{name}.png"));
+        let particles = format!(
+            r#","vfx_particles":[{{"kind":"sparks","pos":[0,1,0.6],"count":8,"seed":2{extra}}}]"#
+        );
+        let reply = run_cli_checked(dir, None, &shot(&glb, r#""frame":3"#, &out, &particles));
+        (reply, fs::read(&out).unwrap())
+    };
+    // only ring and decal sprites read normal
+    let (with, with_png) = render("with", r#","normal":[0,0,1]"#);
+    let (_, without_png) = render("without", "");
+    assert_eq!(with_png, without_png);
+    let rows = with.get("adjusted").as_arr();
+    let row = rows
+        .iter()
+        .find(|a| a.get("field").as_str() == "vfx_particles[0].normal")
+        .unwrap_or_else(|| panic!("no adjusted row for normal: {rows:?}"));
+    assert_eq!(row.get("why").as_str(), "ignored_by_kind");
+}
+
+#[test]
 fn alpha_keys_set_alpha_over_life() {
     let tmp = TempDir::new("thin_x1_alpha");
     let dir = tmp.path();
