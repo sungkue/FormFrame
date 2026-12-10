@@ -101,11 +101,30 @@ pub type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub fn fail<T>(s: &str) -> R<T> {
     Err(s.to_string().into())
 }
+// Every error names the file: `read_file` names it for open and size, these for the JSON.
 pub(crate) fn read_config(p: &Path) -> R<J> {
-    parse(&buffers::read_file(p, 48 << 20)?)
+    parse(&buffers::read_file(p, 48 << 20)?).map_err(|e| format!("{}: {e}", p.display()).into())
 }
 pub fn read_json(p: &Path) -> R<J> {
-    parse(&buffers::read_file(p, 4 << 20)?)
+    parse(&buffers::read_file(p, 4 << 20)?).map_err(|e| format!("{}: {e}", p.display()).into())
+}
+/// Job input `field`: its inline JSON, or the content of the JSON file it names. File content must
+/// have the shape the op documents for the inline form (`tracks`: the joint-track layout), checked
+/// here once; every file error reads `<field>: <path>: <what is wrong where>`.
+pub(crate) fn input_doc(j: &J, field: &str) -> R<J> {
+    let Ok(p) = j[field].s() else {
+        return Ok(j[field].clone());
+    };
+    let doc = read_config(Path::new(p)).and_then(|doc| {
+        let shape = if field == "tracks" {
+            tracks::check(&doc, 3..=3)
+        } else {
+            crate::validate::file_content(j["op"].s().unwrap_or(""), field, &doc)
+        };
+        shape.map_err(|e| format!("{p}: {e}"))?;
+        Ok(doc)
+    });
+    doc.map_err(|e| format!("{field}: {e}").into())
 }
 pub(crate) fn sample(m: &model::Model, j: &J) -> R<J> {
     let clip = m.clip(j["clip"].s()?)?;

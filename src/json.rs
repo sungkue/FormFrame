@@ -34,42 +34,60 @@ impl IndexMut<&str> for J {
     }
 }
 impl J {
+    /// What a value is, for "expected X, got Y" errors: kind plus a short preview of scalars.
+    pub(crate) fn got(&self) -> String {
+        match self {
+            Self::Null => "null".into(),
+            Self::Bool(x) => format!("boolean {x}"),
+            Self::Num(x) => format!("number {x}"),
+            Self::Str(x) if x.chars().count() > 32 => {
+                format!("string {:?}...", x.chars().take(32).collect::<String>())
+            }
+            Self::Str(x) => format!("string {x:?}"),
+            Self::Arr(a) => format!("array of {} items", a.len()),
+            Self::Obj(_) => "object".into(),
+        }
+    }
+    fn expected<T>(&self, what: &str) -> R<T> {
+        fail(&format!("expected {what}, got {}", self.got()))
+    }
     pub fn items(&self) -> R<&[J]> {
         match self {
             Self::Arr(x) => Ok(x),
-            _ => fail("expected array"),
+            _ => self.expected("array"),
         }
     }
     pub fn obj(&self) -> R<&BTreeMap<String, J>> {
         match self {
             Self::Obj(x) => Ok(x),
-            _ => fail("expected object"),
+            _ => self.expected("object"),
         }
     }
     pub fn s(&self) -> R<&str> {
         match self {
             Self::Str(x) => Ok(x),
-            _ => fail("expected string"),
+            _ => self.expected("string"),
         }
     }
     pub fn f(&self) -> R<f64> {
         match self {
             Self::Num(x) => Ok(*x),
-            _ => fail("expected finite number"),
+            _ => self.expected("finite number"),
         }
     }
     pub fn u(&self) -> R<usize> {
-        let x = self.f()?;
-        if x < 0. || x.fract() != 0. || x > u32::MAX as f64 {
-            return fail("expected unsigned integer");
+        match self {
+            Self::Num(x) if *x >= 0. && x.fract() == 0. && *x <= u32::MAX as f64 => {
+                Ok(*x as usize)
+            }
+            _ => self.expected("unsigned integer"),
         }
-        Ok(x as usize)
     }
     pub fn flag(&self) -> R<bool> {
         match self {
             Self::Bool(x) => Ok(*x),
             Self::Num(x) if *x == 0. || *x == 1. => Ok(*x == 1.),
-            _ => fail("expected boolean"),
+            _ => self.expected("boolean"),
         }
     }
     pub fn opt_u(&self, d: usize) -> R<usize> {
@@ -99,7 +117,7 @@ impl J {
     pub fn numbers<const N: usize>(&self) -> R<[f64; N]> {
         let a = self.items()?;
         if a.len() != N {
-            return fail("wrong vector dimension");
+            return fail(&format!("expected {N} numbers, got {} items", a.len()));
         }
         let mut res = [0.; N];
         for (v, x) in res.iter_mut().zip(a) {
@@ -192,7 +210,14 @@ pub fn obj<const N: usize>(a: [(&str, J); N]) -> J {
     J::Obj(a.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 pub fn parse(b: &[u8]) -> R<J> {
-    let src = std::str::from_utf8(b)?.trim_start_matches('\u{feff}');
+    let src = std::str::from_utf8(b)
+        .map_err(|e| {
+            format!(
+                "not JSON text: invalid UTF-8 at byte {} (a binary file where a JSON file is expected?)",
+                e.valid_up_to()
+            )
+        })?
+        .trim_start_matches('\u{feff}');
     if src.trim().is_empty() {
         return fail("empty input: expected a JSON value");
     }

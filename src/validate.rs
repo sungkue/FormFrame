@@ -37,8 +37,9 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     };
     if !matches {
         return fail(&format!(
-            "{name}: expected {}; check tool describe",
-            s["type"].s()?
+            "{name}: expected {}, got {}; check tool describe",
+            s["type"].s()?,
+            v.got()
         ));
     }
     if let Ok(n) = v.f()
@@ -364,6 +365,17 @@ pub fn request(j: &J) -> R<()> {
 
 pub fn request_template(j: &J) -> R<()> {
     request_inner(j, true)
+}
+
+/// The content of a file named by `op`'s `field` meets the shape documented for the inline form,
+/// with errors named as inline (`retarget.timing.tell_s`). A path-only field has no shape to check.
+pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
+    let defs = &crate::discovery::schema()["$defs"];
+    let spec = &defs[format!("op_{op}").as_str()]["properties"][field];
+    match spec["oneOf"].list()?.iter().find(|s| s["type"] != st("string")) {
+        Some(inline) => fields(v, inline, defs, &format!("{op}.{field}"), false),
+        None => Ok(()),
+    }
 }
 
 fn request_inner(j: &J, allow_refs: bool) -> R<()> {

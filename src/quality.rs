@@ -59,13 +59,6 @@ fn capsule(p: V, a: V, b: V, r: f64) -> f64 {
     let u = ((p - a).dot(d) / d.dot(d).max(1e-12)).clamp(0., 1.);
     (r - (p - a - d * u).len()).max(0.)
 }
-pub(crate) fn params(j: &J) -> R<J> {
-    if let Ok(p) = j["config"].s() {
-        crate::read_config(Path::new(p))
-    } else {
-        Ok(j["config"].clone())
-    }
-}
 pub type Capsules = Vec<(Vec<usize>, usize, usize, f64)>;
 pub type Bodies = Vec<(Vec<usize>, Vec<usize>)>;
 pub fn apparel(m: &Model, cfg: &J) -> R<(Capsules, Bodies)> {
@@ -150,7 +143,7 @@ pub(crate) fn reference_frames(
 impl Fidelity {
     pub fn read(m: &Model, j: &J, n: usize, fps: f64) -> R<Option<Self>> {
         use crate::{
-            stages::{doc, named_views, panel, points, projection},
+            stages::{named_views, panel, points, projection},
             tracks::{Tracks, axes, point},
         };
         let trails = j["op"].s().ok() == Some("trails");
@@ -163,7 +156,7 @@ impl Fidelity {
         if !has_views && j["tracks"] == J::Null {
             return Ok(None);
         }
-        let meta = doc(j, "tracks")?;
+        let meta = crate::input_doc(j, "tracks")?;
         let mut tracks = Tracks::new();
         if meta != J::Null {
             for (k, v) in meta["joints"].obj()? {
@@ -174,7 +167,7 @@ impl Fidelity {
         let mut units = meta["meters_per_unit"].f().ok();
         let mut source_rate = meta["fps"].f().ok();
         if has_views {
-            let cams = doc(j, "cameras")?;
+            let cams = crate::input_doc(j, "cameras")?;
             units = units.or(cams["meters_per_unit"].f().ok());
             let single_npz = j["views2d"].s().ok().is_some_and(|s| {
                 Path::new(s)
@@ -243,7 +236,7 @@ impl Fidelity {
         let mapping = if j["mapping"] == J::Null {
             crate::rig::infer(m, anatomy, &meta["space"])?.0
         } else {
-            doc(j, "mapping")?
+            crate::input_doc(j, "mapping")?
         };
         let reference_len = anatomy.values().map(Vec::len).min().unwrap_or(0);
         if meta["space"].s().ok() != Some("gltf_y_up") {
@@ -568,12 +561,10 @@ impl GateAccum {
 }
 
 fn load_thresholds(j: &J) -> R<J> {
-    if let Ok(p) = j["thresholds"].s() {
-        crate::read_json(Path::new(p))
-    } else if j["thresholds"] != J::Null {
-        Ok(j["thresholds"].clone())
-    } else {
+    if j["thresholds"] == J::Null {
         parse(include_bytes!("../profiles/thresholds.json"))
+    } else {
+        crate::input_doc(j, "thresholds")
     }
 }
 

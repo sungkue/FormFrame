@@ -565,11 +565,7 @@ fn load_views(j: &J) -> R<Views> {
     if !(2..=8).contains(&entries.len()) {
         return fail("triangulate needs 2..8 cameras");
     }
-    let cams = if let Ok(s) = j["cameras"].s() {
-        crate::read_config(Path::new(s))?
-    } else {
-        j["cameras"].clone()
-    };
+    let cams = crate::input_doc(j, "cameras")?;
     let physical = j["meters_per_unit"] != J::Null
         || cams["meters_per_unit"] != J::Null
         || j["subject_height_m"] != J::Null;
