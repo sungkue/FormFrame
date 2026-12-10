@@ -40,7 +40,15 @@ fn load_job(path: &Path, op: Option<&str>) -> R<(PathBuf, J, job_script::SourceM
         {
             return fail(&input_file_hint(path, op));
         }
-        let b = buffers::read_file(&abs, 4 << 20)?;
+        let script = !json_first(&head[..n]);
+        let b = buffers::read_file(&abs, 4 << 20).map_err(|e| {
+            // a large text input file (OBJ, BVH, PLY) here also gets the job to write
+            if script && path.extension().is_none_or(|x| x != "ff") {
+                input_file_hint(path, op).into()
+            } else {
+                e
+            }
+        })?;
         (abs.parent().ok_or("invalid job path")?.to_owned(), b, Some(abs))
     };
     if json_first(&b) {
