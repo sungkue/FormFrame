@@ -261,10 +261,11 @@ fn write_shot(
 ) -> R<()> {
     let mut pending = Vec::new();
     if let Some(frames) = frames {
-        if renderer.is_gpu() {
-            render_gpu(ctx, frames, movies, &mut pending, readabilities)?;
-        } else {
-            render_cpu(ctx, frames, movies, &mut pending, readabilities)?;
+        match renderer {
+            Renderer::Gpu { lease, .. } => {
+                render_gpu(ctx, frames, lease, movies, &mut pending, readabilities)?
+            }
+            Renderer::Cpu { .. } => render_cpu(ctx, frames, movies, &mut pending, readabilities)?,
         }
     }
     for m in movies.iter_mut() {
@@ -296,6 +297,7 @@ fn write_shot(
 fn render_gpu(
     ctx: &FrameCtx,
     frames: &Frames,
+    lease: &crate::gpu::GpuLease,
     movies: &mut [Movie],
     pending: &mut Vec<Sealed>,
     readabilities: &mut Vec<crate::readability::FrameReadability>,
@@ -372,7 +374,7 @@ fn render_gpu(
     );
     setup.volumetric_scale = volumetric_scale;
     let dynamic_meshes: Vec<Vec<bool>> = (0..actors.len()).map(|ai| world_fx.dynamic(ai)).collect();
-    let mut session = crate::gpu::GpuSession::start(setup)?;
+    let mut session = crate::gpu::GpuSession::start(setup, lease)?;
     let frame_workspace = 1usize;
     let completed = std::sync::Mutex::new(0usize);
     let mut flush_gpu_output =
@@ -529,7 +531,7 @@ fn render_gpu(
         |_index, (gpu_in, pose2d)| {
             crate::system::check_canceled()?;
             queued_pose2d.push_back(pose2d);
-            if let Some(gpu_out) = session.submit_frame(gpu_in)? {
+            for gpu_out in session.submit_frame(gpu_in)? {
                 let p2d = queued_pose2d.pop_front().unwrap_or(None);
                 flush_gpu_output(gpu_out, p2d)?;
             }

@@ -2008,7 +2008,9 @@ def wave14_parallel_concurrency(folder):
         assert {encoders.get(timeout=5) for _ in calls} == {("encoder_finished", pid) for _, pid in starts}
         logs = [warnings.get(timeout=5) for _ in calls]
         for m in sync_metrics:
-            expected = f"long synchronous request held pipe for {m['wall_s']:.2f}s; consider async: true or batch"
+            expected = (f"synchronous request took {m['wall_s']:.2f}s; light requests ran beside it, its caller waited all of it. "
+                        "For long work use async: true and job-wait; a synchronous request whose client timed out still finishes "
+                        "and leaves its result in job-list")
             assert m["server_pid"] == servers[1].pid and expected in m["warnings"], m
             assert any(row["metrics"] == m and row["warning"] == expected for row in logs), logs
 
