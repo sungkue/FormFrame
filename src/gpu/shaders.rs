@@ -3639,8 +3639,8 @@ uniform float u_glint_cap; // not set for custom_shader: always 0
 uniform float u_mat_opacity; // material_keys opacity 0..1 (1 unless keyed); main() multiplies your alpha by it
 uniform vec2 u_uv_offset; // material_keys UV offset, default (0,0); built-in materials sample at uv * u_uv_scale + u_uv_offset
 uniform vec2 u_uv_scale; // material_keys UV scale, default (1,1)
-uniform vec4 u_mat_color; // rgb = material_keys colour override (linear), w = 1 while an override is active, else all 0
-uniform vec4 u_mat_emit; // rgb = material_keys emissive override (linear), w = 1 while an override is active, else all 0
+uniform vec4 u_mat_color; // rgb = base colour factor (linear) this frame while material_keys or proximity_triggers drive this mesh, or a VFX mesh instance tint; w = 1 then, else all 0
+uniform vec4 u_mat_emit; // rgb = emission (linear) this frame while material_keys or proximity_triggers drive this mesh; w = 1 then, else all 0
 uniform sampler2D u_base_tex; // glTF baseColorTexture, RGBA8 as stored: sRGB-encoded, not decoded (decode colour yourself); REPEAT wrap
 uniform int u_has_base_tex; // 1 when u_base_tex is bound
 uniform sampler2D u_tex0; // custom_shader.textures slot 0, RGBA8 as stored (no sRGB decode), REPEAT wrap
