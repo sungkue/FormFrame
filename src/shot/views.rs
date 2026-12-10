@@ -11,6 +11,10 @@ use crate::{
 };
 use std::{io::Write, path::Path};
 
+/// Posed frames the auto framing boxes per subject (plus the last): each poses the whole mesh, so the cost stays
+/// flat on long shots while a gait cycle (about 1 s) still gets several samples on shots up to ~10 s.
+const AUTO_BOX_FRAMES: usize = 48;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FollowMode {
     Fixed,
@@ -479,7 +483,7 @@ impl Views {
             } else {
                 let fov = j["fov_deg"].opt_f(38.)?;
                 // each subject's posed box over the shot's frames, in the frame the follow carries
-                let step = ((end - start) / 48).max(1);
+                let step = ((end - start) / AUTO_BOX_FRAMES).max(1);
                 let frames: Vec<SubjectFrame> = framed
                     .iter()
                     .map(|&s| {

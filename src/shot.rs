@@ -31,7 +31,7 @@ use output_plan::OutputPlan;
 use renderer::Renderer;
 pub(crate) use report::estimate as estimate_cost;
 use scene::Scene;
-pub(crate) use sensors::sheet_path;
+pub(crate) use sensors::{sheet_path, sig};
 use simulate::Vfx;
 use std::{
     path::{Path, PathBuf},
@@ -4050,38 +4050,10 @@ fn actor_samples_at(
     clock: &crate::vfx::Clock,
     per_mesh: usize,
 ) -> Vec<V> {
-    let t = clock.at(frame_idx as f64 / fps);
-    let (mut world, place) = a.timeline.at(&a.model, t);
-    if frame_idx >= start
-        && let Some(state) = a.snapshots.get(frame_idx - start)
-    {
-        a.physics.pose(state, &mut world, place);
-    }
-    let eval_f = if clock.has_speed_ramp() {
-        t * fps
-    } else {
-        frame_idx as f64
-    };
-    let mut points = Vec::new();
-    if let Some(ref seq) = a.sequence {
-        if let Some(sf) = seq.resolve_index(eval_f, fps) {
-            let (ref sm, _) = seq.frames[sf];
-            let sworld = sm.world(&sm.rest);
-            for mesh in &sm.meshes {
-                if mesh.verts.is_empty() {
-                    continue;
-                }
-                let stride = (mesh.verts.len() / per_mesh).max(1);
-                points.extend(
-                    mesh.skin_samples(&sworld, stride)
-                        .into_iter()
-                        .map(|p| place.pt(p)),
-                );
-            }
-        }
-    } else {
-        for (mid, mesh) in a.model.meshes.iter().enumerate() {
-            if mesh.verts.is_empty() || a.fp_hide_mesh.get(mid).copied() == Some(true) {
+    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(Vec::new, |(m, world, place, hidden)| {
+        let mut points = Vec::new();
+        for (mid, mesh) in m.meshes.iter().enumerate() {
+            if mesh.verts.is_empty() || hidden.get(mid).copied() == Some(true) {
                 continue;
             }
             let stride = (mesh.verts.len() / per_mesh).max(1);
@@ -4091,8 +4063,67 @@ fn actor_samples_at(
                     .map(|p| place.pt(p)),
             );
         }
+        points
+    })
+}
+
+/// The model `a` draws on frame `frame_idx` with its world and placement: the mesh sequence's frame model, else
+/// its own posed (pose, physics), and the meshes hidden in first person (empty for a sequence). None when the
+/// sequence has no frame there.
+fn actor_drawn_at<'a>(
+    a: &'a Actor,
+    frame_idx: usize,
+    start: usize,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+) -> Option<(&'a Model, crate::model::World, M, &'a [bool])> {
+    let t = clock.at(frame_idx as f64 / fps);
+    let (world, place) = actor_pose_at(a, frame_idx, start, fps, clock);
+    let eval_f = if clock.has_speed_ramp() {
+        t * fps
+    } else {
+        frame_idx as f64
+    };
+    match a.sequence {
+        Some(ref seq) => seq.resolve_index(eval_f, fps).map(|sf| {
+            let sm = &*seq.frames[sf].0;
+            (sm, sm.world(&sm.rest), place, &[][..])
+        }),
+        None => Some((&*a.model, world, place, a.fp_hide_mesh.as_slice())),
     }
-    points
+}
+
+/// `a`'s own model posed on frame `frame_idx` (timeline, then physics) and its placement.
+fn actor_pose_at(
+    a: &Actor,
+    frame_idx: usize,
+    start: usize,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+) -> (crate::model::World, M) {
+    let (mut world, place) = a.timeline.at(&a.model, clock.at(frame_idx as f64 / fps));
+    if frame_idx >= start
+        && let Some(state) = a.snapshots.get(frame_idx - start)
+    {
+        a.physics.pose(state, &mut world, place);
+    }
+    (world, place)
+}
+
+/// `a`'s drawn geometry on frame `frame_idx` for `coverage::framing_numbers` (`actor_drawn_at`): about `per_mesh`
+/// samples per mesh, head samples (none for a mesh sequence, whose nodes are not the rig's), every triangle.
+fn actor_framing_at(
+    a: &Actor,
+    frame_idx: usize,
+    start: usize,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+    per_mesh: usize,
+) -> crate::coverage::Drawn {
+    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(Default::default, |(m, w, place, hidden)| {
+        let body = a.sequence.is_none().then_some(&a.timeline.body);
+        crate::coverage::Drawn::of(m, &w, place, body, hidden, per_mesh)
+    })
 }
 
 /// Node offset of each actor's draws (prefix sums of the actors' node counts, in draw order), then the total:
