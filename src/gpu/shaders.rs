@@ -396,25 +396,58 @@ float persp_shadow_vis(int layer, vec3 p, vec3 n, float uv_scale) {
     float sz = u_ls_up_focal[layer].w;
     vec3 f_ax = u_ls_fwd_near[layer].xyz;
     float near_d = u_ls_fwd_near[layer].w;
-    float texel_unit = 1.0 / (sz * 0.5 / max(tan_h, 0.05));
-    float cos_l = dot(n, f_ax);
-    vec3 p_off = p + (cos_l > 0.0 ? -n : n) * (texel_unit * 0.35);
-    vec3 q = p_off - org;
+    vec3 to_light = org - p;
+    float tl2 = dot(to_light, to_light);
+    if (tl2 <= 1e-12) return 1.0;
+    vec3 light_dir = to_light * inversesqrt(tl2);
+    vec3 n_use = dot(n, light_dir) < 0.0 ? -n : n;
+    float cosine = clamp(dot(n_use, light_dir), 0.0, 1.0);
+    float lz0 = dot(p - org, f_ax);
+    if (lz0 <= near_d || lz0 > range) return 1.0;
+    float half_sz = sz * 0.5;
+    float focal = half_sz / max(tan_h, 0.05);
+    float texel_unit = 1.0 / focal;
+    float slope = sqrt(max(1.0 - cosine * cosine, 0.0));
+    float world_texel = lz0 * texel_unit;
+    vec3 p_bias = p + n_use * (world_texel * 0.75 * slope);
+    vec3 q = p_bias - org;
     float lz = dot(q, f_ax);
     if (lz <= near_d || lz > range) return 1.0;
-    float lx = dot(q, r_ax);
-    float ly = dot(q, u_ax);
-    float ux = 0.5 + 0.5 * (lx / (lz * max(tan_h, 0.05)));
-    float uy = 0.5 + 0.5 * (ly / (lz * max(tan_h, 0.05)));
-    if (ux < 0.0 || uy < 0.0 || ux >= 1.0 || uy >= 1.0) return 1.0;
+    float sx = half_sz + dot(q, r_ax) * (focal / lz);
+    float sy = half_sz + dot(q, u_ax) * (focal / lz);
+    int sz_i = int(sz);
+    int ix = int(floor(sx));
+    int iy = int(floor(sy));
+    if (ix < 2 || iy < 2 || ix >= sz_i - 2 || iy >= sz_i - 2) return 1.0;
+    float ndp = dot(n_use, q);
+    float bias = max(world_texel * 0.9, 0.012);
     ivec2 arr_sz = textureSize(u_local_shadow_tex, 0).xy;
-    vec2 px_coord = vec2(ux * sz, uy * sz);
-    float d_raw = texelFetch(u_local_shadow_tex, ivec3(clamp(ivec2(px_coord), ivec2(0), arr_sz - 1), layer), 0).r;
-    if (d_raw >= 0.99999) return 1.0;
-    float ndc = d_raw * 2.0 - 1.0;
-    float map_z = (2.0 * near_d * range) / max(range + near_d - ndc * (range - near_d), 1e-5);
-    float bias = max(lz * texel_unit * 0.8, 0.015);
-    return lz <= map_z + bias ? 1.0 : 0.0;
+    vec2 taps[9] = vec2[](
+        vec2(0.0, 0.0), vec2(-0.64, -0.43), vec2(0.45, -0.89),
+        vec2(-0.31, 0.56), vec2(0.91, 0.22), vec2(-1.33, 0.42),
+        vec2(0.22, 1.42), vec2(1.25, -0.8), vec2(-0.53, -1.41)
+    );
+    float lit = 0.0;
+    for (int t = 0; t < 9; t++) {
+        int tx = int(floor(sx + taps[t].x));
+        int ty = int(floor(sy + taps[t].y));
+        float d_raw = texelFetch(u_local_shadow_tex, ivec3(clamp(ivec2(tx, ty), ivec2(0), arr_sz - 1), layer), 0).r;
+        if (d_raw >= 0.99999) {
+            lit += 1.0;
+            continue;
+        }
+        float ndc = d_raw * 2.0 - 1.0;
+        float map_z = (2.0 * near_d * range) / max(range + near_d - ndc * (range - near_d), 1e-5);
+        float ru = (float(tx) + 0.5 - half_sz) * texel_unit;
+        float rv = (float(ty) + 0.5 - half_sz) * texel_unit;
+        vec3 ray = f_ax + r_ax * ru + u_ax * rv;
+        float denom = dot(n_use, ray);
+        float expected_z = abs(denom) > 0.15 ? clamp(ndp / denom, lz * 0.7, lz * 1.35) : lz;
+        if (expected_z <= map_z + bias) {
+            lit += 1.0;
+        }
+    }
+    return lit / 9.0;
 }
 
 float local_shadow_vis(int li, vec3 p, vec3 n) {
@@ -715,7 +748,7 @@ void main() {{
 
     float lit = dir_shadow_vis(p, vec3(0.0, 1.0, 0.0));
     vec3 wn = vec3(0.0, 1.0, 0.0);
-    vec3 n_view = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    vec3 n_view = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     if (n_view.z < 0.0) n_view = -n_view;
 
     vec3 shaded = bg.rgb;
@@ -777,7 +810,7 @@ out vec4 v_crown_info;
 void main() {
     v_world_pos = a_pos;
     v_world_norm = a_norm;
-    v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), -dot(a_norm, u_view_back));
+    v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), dot(a_norm, u_view_back));
     v_uv0 = a_uv0;
     v_uv1 = a_uv1;
     v_color = a_color;
@@ -866,7 +899,7 @@ void main() {
 
     v_world_pos = wp;
     v_world_norm = wn;
-    v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     v_uv0 = a_uv0;
     v_uv1 = a_uv1;
     v_color = a_color * vec4(a_inst_tint.rgb, 1.0);
@@ -1407,9 +1440,9 @@ void main() {{
     }} else {{
         wn = normalize(wn);
     }}
-    vec3 vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    vec3 vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     if (vn.z < 0.0) vn = -vn;
-    wn = u_view_right * vn.x + u_view_up * vn.y - u_view_back * vn.z;
+    wn = u_view_right * vn.x + u_view_up * vn.y + u_view_back * vn.z;
 
     vec4 base = u_base_factor;
     if (!gl_FrontFacing && u_has_back_tex != 0) {{
@@ -1477,8 +1510,8 @@ void main() {{
         vec3 dp2 = dFdy(v_world_pos);
         vec2 duv1 = dFdx(nuv);
         vec2 duv2 = dFdy(nuv);
-        vec3 dp2p = cross(wn, dp2);
-        vec3 dp1p = cross(dp1, wn);
+        vec3 dp2p = cross(dp2, wn);
+        vec3 dp1p = cross(wn, dp1);
         vec3 T = dp2p * duv1.x + dp1p * duv2.x;
         vec3 B = dp2p * duv1.y + dp1p * duv2.y;
         float invm = inversesqrt(max(dot(T, T), dot(B, B)));
@@ -1534,7 +1567,7 @@ void main() {{
     if (u_mat_emit.w > 0.5) emit = u_mat_emit.rgb;
     surf_base *= v_color.rgb;
     if (u_erosion_params.w > 0.5 && eb > 0.0) surf_base = mix(surf_base, u_edge_color, eb);
-    vec3 final_vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    vec3 final_vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     if (final_vn.z < 0.0) final_vn = -final_vn;
 
     float vis = dir_shadow_vis(v_world_pos, wn);
@@ -1615,7 +1648,7 @@ out vec3 v_view_norm;
 out float v_cam_z;
 
 void main() {
-    v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), -dot(a_norm, u_view_back));
+    v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), dot(a_norm, u_view_back));
     vec3 d = a_pos - u_view_eye;
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
@@ -2660,6 +2693,8 @@ uniform sampler2D u_rt1;
 uniform vec2 u_size;
 uniform float u_streaks;
 uniform float u_ghosts;
+uniform int u_pbr;
+uniform float u_exposure;
 uniform int u_tone;
 uniform int u_tone_mode;
 uniform int u_tonemap_sky;
@@ -2699,7 +2734,12 @@ vec3 tone_sky(vec3 rgb) {
 }
 
 vec3 hi_sample(vec2 uv, float lod) {
-    vec3 c = min(textureLod(u_hdr, clamp(uv, 0.0, 1.0), lod).rgb, vec3(14.0));
+    vec2 cuv = clamp(uv, 0.0, 1.0);
+    vec3 raw = textureLod(u_hdr, cuv, lod).rgb;
+    if (u_pbr != 0 && abs(texture(u_rt1, cuv).w) > 0.0) {
+        raw *= u_exposure;
+    }
+    vec3 c = min(raw, vec3(14.0));
     float peak = max(c.r, max(c.g, c.b));
     float gain = max(1.0 - 1.6 / max(peak, 1e-12), 0.0);
     return c * gain;
@@ -2730,7 +2770,10 @@ void main() {
         vec3 g2 = hi_sample(vec2(0.5) - n * 1.25, 3.0) * vec3(1.15, 0.84, 0.66) * 0.7;
         add += (g1 + g2) * vig * u_ghosts;
     }
-    out_hdr = vec4(c0.rgb + ((iz > 0.0 || u_tonemap_sky != 0) ? add : tone_sky(add)), c0.a);
+    vec3 delta = (u_pbr != 0 && iz > 0.0)
+        ? (u_exposure > 1e-8 ? add / u_exposure : vec3(0.0))
+        : ((iz > 0.0 || u_tonemap_sky != 0) ? add : tone_sky(add));
+    out_hdr = vec4(c0.rgb + delta, c0.a);
 }
 "#;
 
@@ -2792,7 +2835,6 @@ uniform float u_bloom_level_scale;
 uniform float u_halation;
 
 uniform int u_pbr;
-uniform int u_exposure_done_in_bloom;
 uniform float u_exposure;
 uniform int u_tone;
 uniform int u_tone_mode;
@@ -2861,7 +2903,7 @@ void main() {
     float z = abs(texture(u_rt1, uv).w);
     vec3 c = h.rgb;
 
-    if (u_pbr != 0 && u_exposure_done_in_bloom == 0 && z > 0.0) {
+    if (u_pbr != 0 && z > 0.0) {
         c *= u_exposure;
     }
     if (u_has_bloom != 0 || u_halation > 0.0) {
@@ -3645,7 +3687,7 @@ void main() {
     vec3 wn = normalize(N + bend * (0.28 * h));
     v_world_pos = wp;
     v_world_norm = wn;
-    v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     v_rest_pos = a_rest_pos;
     v_uv0 = a_uv0;
     v_h = h;

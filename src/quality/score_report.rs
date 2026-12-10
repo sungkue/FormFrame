@@ -659,6 +659,7 @@ fn framing_qa(m: &Model, j: &J, fps: f64, n: usize) -> R<J> {
         let view = crate::shot::evaluate_camera(&fj, f as f64, fps, &subj, V::default(), w_f, h_f)?;
         samples.push(crate::framing::FrameCameraSample {
             frame: f,
+            source_frame: f,
             view,
             cut_before: false,
         });

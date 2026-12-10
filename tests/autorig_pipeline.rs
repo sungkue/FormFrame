@@ -433,3 +433,119 @@ fn quadruped_custom_and_multithread_determinism() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rebind_and_auto_twist_bones_on_already_skinned_glb_leave_no_duplicate_bones() {
+    use std::collections::BTreeSet;
+
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_rig_rebind_and_twist_{}", std::process::id())),
+    );
+    build_close_leg_humanoid(&dir);
+
+    // 1. Initial bind without twist bones
+    let (_, first) = run_cli_parsed(
+        &dir,
+        Some(2),
+        r#"{"op":"rig","model":"static_humanoid.gltf","output":"first.glb","binding":"euclidean","voxel_res":48,"twist_bones":false}"#,
+    );
+    let first_patches = first
+        .get("result")
+        .get("suggested_patches")
+        .as_arr_or_empty();
+    for p in first_patches {
+        let patch = p.get("patch");
+        if patch.get("twist_bones") == &Val::Bool(true) {
+            assert_eq!(patch.get("mode").as_str(), "bind");
+        }
+        if patch.get("weight_edit").get("isolate_branches") == &Val::Bool(true) {
+            assert_eq!(patch.get("mode").as_str(), "weight_edit");
+        }
+    }
+
+    // 2. Explicit re-bind (mode: "bind") on already-skinned GLB strips old skin & joints cleanly
+    let (_, rebound) = run_cli_parsed(
+        &dir,
+        Some(2),
+        r#"{"op":"rig","model":"first.glb","output":"rebound.glb","mode":"bind","binding":"geodesic","voxel_res":48}"#,
+    );
+    let rebound_joints = rebound.get("result").get("joints").as_arr();
+    assert!(!rebound_joints.is_empty());
+
+    let loaded = formframe::Model::load(&dir.join("rebound.glb")).unwrap();
+    assert_eq!(
+        loaded.doc["skins"].items().unwrap().len(),
+        1,
+        "re-binding should replace orphaned skin instead of accumulating skins"
+    );
+    let mut seen_names = BTreeSet::new();
+    for n in &loaded.names {
+        if !n.is_empty() {
+            assert!(
+                seen_names.insert(n.clone()),
+                "duplicate node/bone name '{n}' in rebound.glb: {:?}",
+                loaded.names
+            );
+        }
+    }
+    for jn in rebound_joints {
+        loaded
+            .id(jn.as_str())
+            .expect("every rebound joint must resolve uniquely via Model::id");
+    }
+
+    // sample op resolves bones via Model::id without "ambiguous bone"
+    let (_, sampled) = run_cli_parsed(
+        &dir,
+        Some(1),
+        r#"{"op":"sample","model":"rebound.glb","clip":"@rest","bones":["pelvis","upper_arm.L","upper_arm.R","thigh.L","thigh.R"],"frames":[0]}"#,
+    );
+    assert_eq!(sampled.get("result").as_arr().len(), 1);
+
+    // 3. mode: "auto" + twist_bones: true on already-skinned GLB routes to re-bind and creates twist bones
+    let (_, auto_tw) = run_cli_parsed(
+        &dir,
+        Some(2),
+        r#"{"op":"rig","model":"first.glb","output":"auto_twist.glb","mode":"auto","twist_bones":true,"voxel_res":48,"weight_edit":{"falloff_curve":{"mode":"smooth","strength":1.5}}}"#,
+    );
+    let auto_r = auto_tw.get("result");
+    assert_eq!(auto_r.get("mode").as_str(), "bind");
+    assert!(
+        auto_r.get("twist_bones_created").as_f64() > 0.0,
+        "expected twist_bones_created > 0 in auto mode: {auto_r:?}"
+    );
+    let loaded_tw = formframe::Model::load(&dir.join("auto_twist.glb")).unwrap();
+    assert_eq!(loaded_tw.doc["skins"].items().unwrap().len(), 1);
+    for jn in auto_r.get("joints").as_arr() {
+        loaded_tw
+            .id(jn.as_str())
+            .expect("every auto_twist joint must resolve uniquely via Model::id");
+    }
+    let (_, sampled_tw) = run_cli_parsed(
+        &dir,
+        Some(1),
+        r#"{"op":"sample","model":"auto_twist.glb","clip":"@rest","bones":["upper_arm.L","upper_arm_twist.L","forearm_twist.R"],"frames":[0]}"#,
+    );
+    assert_eq!(sampled_tw.get("result").as_arr().len(), 1);
+
+    // 4. mode: "weight_edit" + twist_bones: true must fail explicitly instead of silently dropping twist_bones
+    let fail_out = common::run_cli(
+        &["submit", "--standalone", "--threads", "1", "--json", "-"],
+        Some(
+            r#"{"op":"rig","model":"first.glb","output":"bad_we.glb","mode":"weight_edit","twist_bones":true}"#,
+        ),
+        Some(&dir),
+    );
+    assert!(
+        !fail_out.status.success(),
+        "expected mode='weight_edit' with twist_bones=true to fail"
+    );
+    let fail_json = common::json::parse_json(&String::from_utf8(fail_out.stdout).unwrap());
+    let err_msg = fail_json.get("error").as_str();
+    assert!(
+        err_msg.contains("weight_edit") && err_msg.contains("twist_bones"),
+        "unexpected error message: {err_msg}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -124,7 +124,7 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     Ok(())
 }
 
-/// 8. Ghost Trails Pass (depth pre-pass + GL_EQUAL single-surface blend)
+/// 8. Ghost Trails Pass (inv_z occlusion via u_scene_rt1.w)
 pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
@@ -141,7 +141,10 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
         gl.active_texture(1);
         gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[2]);
 
-        gl.enable(GL_DEPTH_TEST);
+        gl.disable(GL_DEPTH_TEST);
+        gl.depth_mask(false);
+        gl.enable(GL_BLEND);
+        gl.blend_equation(GL_FUNC_ADD);
         for g in &input.ghosts {
             let um = &f.shot.meshes[g.static_id];
             gl.bind_buffer(GL_ARRAY_BUFFER, f.dyn_vbo);
@@ -161,13 +164,7 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
                 gl.front_face(if g.winding >= 0.0 { GL_CCW } else { GL_CW });
             }
 
-            // Clear ghost region depth isn't trivial without overwrite, OR render frontmost against scene_depth:
-            // Use scene_depth directly with GL_LESS + colorMask blend!
-            gl.depth_mask(false);
-            gl.depth_func(GL_LEQUAL);
             gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
-            gl.enable(GL_BLEND);
-            gl.blend_equation(GL_FUNC_ADD);
             gl.blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
             gl.u1i(ghost_prog, "u_cover_pass", 0);
             gl.u3f(ghost_prog, "u_tint", g.tint);
@@ -185,9 +182,11 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
                 gl.color_mask(true, true, true, true);
             }
         }
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        gl.front_face(GL_CCW);
+        gl.disable(GL_CULL_FACE);
         gl.disable(GL_BLEND);
         gl.depth_mask(true);
-        gl.depth_func(GL_LESS);
     }
     Ok(())
 }

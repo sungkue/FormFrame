@@ -579,3 +579,256 @@ fn schema_has_mesh_polish_and_master_modeling_workflow() {
     assert_eq!(wf.get("stages").as_arr().len(), 5);
     assert_eq!(wf.get("anti_programmer_art_rules").as_arr().len(), 4);
 }
+
+fn write_skinned_morph_box_glb(path: &Path) {
+    use common::glb::{Gltf, build_glb, mat4_trans};
+
+    let (p0, n0, i0) = box_geometry(0.0, 0.5, 0.0, 0.20, 0.50, 0.20);
+    let vc = p0.len();
+    let mut pos_flat = Vec::with_capacity(vc * 3);
+    let mut nrm_flat = Vec::with_capacity(vc * 3);
+    let mut joints_flat = Vec::with_capacity(vc * 4);
+    let mut weights_flat = Vec::with_capacity(vc * 4);
+    let mut morph_delta_flat = Vec::with_capacity(vc * 3);
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for (p, n) in p0.iter().zip(&n0) {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+        pos_flat.extend_from_slice(p);
+        nrm_flat.extend_from_slice(n);
+        joints_flat.extend_from_slice(&[0u16, 1, 0, 0]);
+        if p[1] < 0.5 {
+            weights_flat.extend_from_slice(&[0.85f32, 0.15, 0.0, 0.0]);
+        } else {
+            weights_flat.extend_from_slice(&[0.20f32, 0.80, 0.0, 0.0]);
+        }
+        morph_delta_flat.extend_from_slice(&[0.02f32, 0.0, 0.0]);
+    }
+    let idx_u16: Vec<u16> = i0.iter().map(|&i| i as u16).collect();
+    let mut ibm_flat = Vec::with_capacity(32);
+    ibm_flat.extend_from_slice(&mat4_trans([0.0, 0.0, 0.0]));
+    ibm_flat.extend_from_slice(&mat4_trans([0.0, -0.5, 0.0]));
+
+    let mut g = Gltf {
+        bin: Vec::new(),
+        bvs: Vec::new(),
+        accs: Vec::new(),
+    };
+    let pa = g.f32s(&pos_flat, "VEC3", vc, Some((min_p, max_p)));
+    let na = g.f32s(&nrm_flat, "VEC3", vc, None);
+    let ja = g.u16s(&joints_flat, "VEC4", vc);
+    let wa = g.f32s(&weights_flat, "VEC4", vc, None);
+    let ia = g.u16s(&idx_u16, "SCALAR", idx_u16.len());
+    let ta = g.f32s(
+        &morph_delta_flat,
+        "VEC3",
+        vc,
+        Some(([0.02, 0.0, 0.0], [0.02, 0.0, 0.0])),
+    );
+    let ibm_acc = g.f32s(&ibm_flat, "MAT4", 2, None);
+    let times_acc = g.f32s(&[0.0, 1.0], "SCALAR", 2, None);
+    let morph_anim_acc = g.f32s(&[0.0, 0.75], "SCALAR", 2, None);
+    let rot_anim_acc = g.f32s(
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.38268343, 0.9238795],
+        "VEC4",
+        2,
+        None,
+    );
+
+    let doc = format!(
+        concat!(
+            "{{",
+            "\"asset\":{{\"version\":\"2.0\"}},",
+            "\"scene\":0,",
+            "\"scenes\":[{{\"nodes\":[0,1]}}],",
+            "\"nodes\":[",
+            "{{\"name\":\"skinned_bar\",\"mesh\":0,\"skin\":0,\"weights\":[0.25]}},",
+            "{{\"name\":\"joint_root\",\"children\":[2],\"translation\":[0.0,0.0,0.0]}},",
+            "{{\"name\":\"joint_tip\",\"translation\":[0.0,0.5,0.0]}}",
+            "],",
+            "\"skins\":[{{\"joints\":[1,2],\"inverseBindMatrices\":{ibm_acc}}}],",
+            "\"meshes\":[{{",
+            "\"name\":\"skinned_bar\",",
+            "\"weights\":[0.25],",
+            "\"primitives\":[{{",
+            "\"attributes\":{{\"POSITION\":{pa},\"NORMAL\":{na},\"JOINTS_0\":{ja},\"WEIGHTS_0\":{wa}}},",
+            "\"indices\":{ia},",
+            "\"targets\":[{{\"POSITION\":{ta}}}]",
+            "}}]",
+            "}}],",
+            "\"animations\":[",
+            "{{",
+            "\"name\":\"turn\",",
+            "\"samplers\":[{{\"input\":{times_acc},\"output\":{morph_anim_acc}}},{{\"input\":{times_acc},\"output\":{rot_anim_acc}}}],",
+            "\"channels\":[",
+            "{{\"sampler\":0,\"target\":{{\"node\":0,\"path\":\"weights\"}}}},",
+            "{{\"sampler\":1,\"target\":{{\"node\":2,\"path\":\"rotation\"}}}}",
+            "]",
+            "}},",
+            "{{",
+            "\"name\":\"morph_only\",",
+            "\"samplers\":[{{\"input\":{times_acc},\"output\":{morph_anim_acc}}}],",
+            "\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":0,\"path\":\"weights\"}}}}]",
+            "}}",
+            "],",
+            "\"buffers\":[{{\"byteLength\":{buf_len}}}],",
+            "\"bufferViews\":[{bvs}],",
+            "\"accessors\":[{accs}]",
+            "}}"
+        ),
+        buf_len = g.bin.len(),
+        bvs = g.bvs.join(","),
+        accs = g.accs.join(","),
+        ibm_acc = ibm_acc,
+        pa = pa,
+        na = na,
+        ja = ja,
+        wa = wa,
+        ia = ia,
+        ta = ta,
+        times_acc = times_acc,
+        morph_anim_acc = morph_anim_acc,
+        rot_anim_acc = rot_anim_acc,
+    );
+    fs::write(path, build_glb(&doc, &g.bin)).unwrap();
+}
+
+#[test]
+fn mesh_polish_preserves_skinning_and_strips_orphaned_morph_metadata() {
+    use formframe::{Model, json::J};
+
+    let tmp = common::TempDir::new("stage2_polish_skin_morph");
+    let dir = tmp.path();
+    let raw_glb = dir.join("skinned_morph.glb");
+    let bevel_glb = dir.join("polished_bevel.glb");
+    let sdf_glb = dir.join("polished_sdf.glb");
+    write_skinned_morph_box_glb(&raw_glb);
+
+    let pre = Model::load(&raw_glb).unwrap();
+    assert_eq!(pre.meshes[0].binds.len(), 2);
+    assert_eq!(pre.meshes[0].targets.len(), 1);
+    pre.clip("turn").unwrap();
+    pre.clip("morph_only").unwrap();
+
+    let raw_str = raw_glb.to_string_lossy().replace('\\', "/");
+    let bevel_str = bevel_glb.to_string_lossy().replace('\\', "/");
+    let sdf_str = sdf_glb.to_string_lossy().replace('\\', "/");
+
+    let bevel_req = format!(
+        r#"{{"op":"mesh-polish","model":"{raw_str}","output":"{bevel_str}","mode":"edge_bevel","bevel_radius":0.02,"segments":2}}"#
+    );
+    let bevel_res = run_formframe(
+        &["submit", "--standalone", "--json", "-"],
+        Some(&bevel_req),
+        Some("2"),
+    );
+    assert_eq!(
+        bevel_res.get("result").get("parts").as_arr()[0]
+            .get("algorithm")
+            .as_str(),
+        "edge_bevel"
+    );
+
+    let sdf_req = format!(
+        r#"{{"op":"mesh-polish","model":"{raw_str}","output":"{sdf_str}","mode":"sdf_fillet","bevel_radius":0.025,"sdf_resolution":32,"taubin_iters":3}}"#
+    );
+    let sdf_res = run_formframe(
+        &["submit", "--standalone", "--json", "-"],
+        Some(&sdf_req),
+        Some("2"),
+    );
+    assert_eq!(
+        sdf_res.get("result").get("parts").as_arr()[0]
+            .get("algorithm")
+            .as_str(),
+        "sdf_fillet"
+    );
+
+    for (out_glb, out_str) in [(&bevel_glb, &bevel_str), (&sdf_glb, &sdf_str)] {
+        let insp_req = format!(r#"{{"op":"inspect","model":"{out_str}","compact":true}}"#);
+        let insp = run_formframe(
+            &["submit", "--standalone", "--json", "-"],
+            Some(&insp_req),
+            Some("1"),
+        );
+        assert!(
+            insp.get("result").get("skin_joint_count").as_f64() >= 2.0,
+            "expected skin_joint_count >= 2 in inspect output, got {insp:?}"
+        );
+
+        let m = Model::load(out_glb).unwrap();
+        assert_eq!(m.meshes.len(), 1);
+        let mesh = &m.meshes[0];
+        assert_eq!(mesh.binds.len(), 2);
+        assert!(mesh.targets.is_empty());
+        assert!(mesh.defaults.is_empty());
+
+        let nodes = m.doc["nodes"].items().unwrap();
+        assert_eq!(nodes[0]["weights"], J::Null);
+        let mid = nodes[0]["mesh"].u().unwrap();
+        let mesh_doc = &m.doc["meshes"].items().unwrap()[mid];
+        assert_eq!(mesh_doc["weights"], J::Null);
+        let prim = &mesh_doc["primitives"].items().unwrap()[0];
+        assert_eq!(prim["targets"], J::Null);
+
+        let (_, joints) = m
+            .attribute(
+                prim["attributes"]["JOINTS_0"].u().unwrap(),
+                mesh.verts.len(),
+            )
+            .unwrap();
+        let (_, weights) = m
+            .attribute(
+                prim["attributes"]["WEIGHTS_0"].u().unwrap(),
+                mesh.verts.len(),
+            )
+            .unwrap();
+        for (v_pos, (j_row, w_row)) in mesh.verts.iter().zip(joints.iter().zip(&weights)) {
+            assert!(
+                j_row
+                    .iter()
+                    .all(|&j| (0.0..2.0).contains(&j) && j.fract() == 0.0)
+            );
+            assert!(w_row.iter().all(|&w| (0.0..=1.0).contains(&w)));
+            let sum: f64 = w_row.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-4,
+                "expected skin weights summing to ~1.0, got {sum}"
+            );
+            let mut w_j0 = 0.0;
+            let mut w_j1 = 0.0;
+            for (&j, &w) in j_row.iter().zip(w_row) {
+                if (j - 0.0).abs() < 1e-6 {
+                    w_j0 += w;
+                } else if (j - 1.0).abs() < 1e-6 {
+                    w_j1 += w;
+                }
+            }
+            if v_pos.1 < 0.25 {
+                assert!(
+                    w_j0 > 0.7,
+                    "bottom vertex expected joint 0 dominant: {w_j0}"
+                );
+            } else if v_pos.1 > 0.75 {
+                assert!(w_j1 > 0.7, "top vertex expected joint 1 dominant: {w_j1}");
+            }
+        }
+
+        let anims = m.doc["animations"].items().unwrap();
+        assert_eq!(anims.len(), 1, "morph-only clip must be pruned: {anims:?}");
+        assert_eq!(anims[0]["name"].s().unwrap(), "turn");
+        assert_eq!(anims[0]["samplers"].items().unwrap().len(), 1);
+        assert!(
+            anims[0]["channels"]
+                .items()
+                .unwrap()
+                .iter()
+                .all(|c| c["target"]["path"].s().unwrap() != "weights")
+        );
+        let clip = m.clip("turn").unwrap();
+        assert!(clip.duration > 0.9);
+    }
+}

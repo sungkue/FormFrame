@@ -18,6 +18,8 @@ You need a **FormFrame Commercial License** if you wish to use FormFrame outside
 If your use complies fully with all obligations of [`LICENSE`](LICENSE) (`AGPL-3.0-or-later`) — including prominent source-code availability for all remote network users under Section 13 — you may use FormFrame at no cost under AGPL-3.0-or-later.
 
 > **Generated Outputs Are Always Free of AGPL**: Assets and media produced by running FormFrame (3D meshes/GLB, baked PBR maps, rendered images/videos, motion & camera tracks) are **not** covered by AGPL-3.0-or-later and require no commercial license to use in closed-source commercial games (Steam, mobile, console) or commercial videos.
+>
+> **Local CLI / Local IPC Invocation**: Invoking an unmodified `formframe` binary locally as a separate CLI subprocess or over local JSON IPC (without linking the crate, redistributing the binary, or exposing it over a network/SaaS) does **not** extend AGPL-3.0 to the calling script or tool. Linking/embedding the library, redistributing the binary inside a closed-source product, or operating FormFrame behind a network/SaaS service remains subject to AGPL-3.0 (including Section 13) or a Commercial License.
 
 ---
 
@@ -55,6 +57,7 @@ Please include:
 
 - **듀얼 라이선스 구조**: FormFrame은 **GNU AGPL v3.0 이상 (`AGPL-3.0-or-later`)** 오픈소스 라이선스 또는 **상업용 라이선스** 중 하나를 선택해 이용할 수 있습니다.
 - **생성 결과물 자유 사용 (인디 게임·상업 영상)**: FormFrame으로 생성한 결과물(3D 모델/GLB, 텍스처, 렌더링 이미지·영상, 모션·카메라 트랙)에는 AGPL이 적용되지 않으므로, 상업용 라이선스 없이도 비공개 상업용 게임(스팀·모바일·콘솔) 및 영상 제작에 자유롭게 사용할 수 있습니다.
+- **로컬 CLI / 로컬 IPC 단독 호출**: 수정하지 않은 `formframe` 실행 파일을 로컬 환경에서 별도 CLI 서브프로세스나 로컬 JSON IPC로 단순 호출만 하는 경우(크레이트 링크·임베딩, 바이너리 동봉 재배포, 네트워크/SaaS 백엔드 제공 제외) 호출 측 스크립트·도구에는 AGPL-3.0이 전파되지 않습니다. 반면 라이브러리 링크·임베딩, 폐쇄형 제품 동봉 재배포, 네트워크/SaaS 백엔드 운영은 AGPL-3.0(제13조 포함) 또는 상업용 라이선스 대상입니다.
 - **상업용 라이선스가 필요한 경우**:
   - 수정·운영 중인 FormFrame 데몬/바이너리를 서버 뒤에서 구동해 유료 SaaS, AI 영상/3D 생성 웹서비스, 클라우드 API를 제공하면서 소스코드를 AGPL-3.0 제13조에 따라 공개하지 않으려는 경우
   - 사내 비공개 파이프라인, 상용 게임/툴, OEM 제품 등에 소스 공개 의무 없이 임베딩·재배포하려는 경우

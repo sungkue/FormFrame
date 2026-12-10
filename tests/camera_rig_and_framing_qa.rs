@@ -550,3 +550,133 @@ fn framing_qa_detects_180_degree_line_of_action_violation() {
         1
     );
 }
+
+#[test]
+fn framing_qa_multicut_uses_source_frames_and_cut_camera_for_patches() {
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_camera_rig_and_framing")
+            .join("multicut_source_frames"),
+    );
+    build_sword_fighter_gltf(&dir, "fighter");
+    let result = run_cli_checked(
+        &dir,
+        Some(2),
+        r#"{
+          "op": "framing-qa", "model": "fighter.gltf", "clip": "Swing", "fps": 30,
+          "width": 320, "height": 180,
+          "weapon_tips": [{"bone": "sword", "offset": [0, 1.6, 0], "label": "blade_tip"}],
+          "cuts": [
+            {"start_frame": 0, "end_frame": 2, "camera": {"pos": [0, 1.9, 6], "target": [0, 1.9, 0], "fov_deg": 60}},
+            {"start_frame": 13, "end_frame": 14, "camera": {"pos": [0, 1.9, 3.2], "target": [0, 1.9, 0], "fov_deg": 35}},
+            {"start_frame": 0, "end_frame": 2, "camera": {"pos": [0, 1.9, 3.2], "target": [0, 1.9, 0], "fov_deg": 35}}
+          ]
+        }"#,
+    );
+    let r = result.get("result");
+    let spans = r.get("out_of_frame_spans").as_arr();
+    let blade = spans
+        .iter()
+        .find(|s| s.get("bone").as_str() == "blade_tip")
+        .expect("swing must leave the frame");
+    assert_eq!(blade.get("start_frame").as_f64(), 3.0);
+    assert_eq!(blade.get("end_frame").as_f64(), 4.0);
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s.get("bone").as_str() == "blade_tip")
+            .count(),
+        1
+    );
+
+    let worst = spans
+        .iter()
+        .map(|s| s.get("max_overshoot").as_f64())
+        .fold(0.0_f64, f64::max);
+    let scale = (1.12 + worst * 2.1).clamp(1.12, 3.0);
+    let camera = r.get("suggested_patches").as_arr()[0]
+        .get("patch")
+        .get("camera");
+    assert!(
+        (camera.get("distance").as_f64() - 3.2 * scale).abs() < 0.005,
+        "camera={camera:?}, scale={scale}"
+    );
+    assert!(
+        (camera.get("fov_deg").as_f64() - (35.0 * scale.sqrt()).min(75.0)).abs() < 0.005,
+        "camera={camera:?}, scale={scale}"
+    );
+}
+
+#[test]
+fn framing_qa_multicut_splits_spans_and_uses_penetrating_camera() {
+    let dir = common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_camera_rig_and_framing")
+            .join("multicut_span_boundaries"),
+    );
+    build_sword_fighter_gltf(&dir, "fighter");
+    let result = run_cli_checked(
+        &dir,
+        Some(2),
+        r#"{
+          "op": "framing-qa", "model": "fighter.gltf", "clip": "Swing", "fps": 30,
+          "width": 320, "height": 180,
+          "cuts": [
+            {"start_frame": 0, "end_frame": 1, "camera": {"pos": [0, 1.66, 0.05], "target": [0, 1.66, 1.05]}},
+            {"start_frame": 0, "end_frame": 1, "camera": {"pos": [0, 1.66, 0.05], "target": [0, 1.66, 1.05]}}
+          ]
+        }"#,
+    );
+    let r = result.get("result");
+    for (field, key, value) in [
+        ("out_of_frame_spans", "bone", "head"),
+        ("mesh_penetration_spans", "target", "actor_0:head"),
+    ] {
+        let spans: Vec<_> = r
+            .get(field)
+            .as_arr()
+            .iter()
+            .filter(|s| s.get(key).as_str() == value)
+            .collect();
+        assert_eq!(spans.len(), 2, "{field}: {spans:?}");
+        assert_eq!(
+            (
+                spans[0].get("start_frame").as_f64(),
+                spans[0].get("end_frame").as_f64()
+            ),
+            (0.0, 1.0)
+        );
+        assert_eq!(
+            (
+                spans[1].get("start_frame").as_f64(),
+                spans[1].get("end_frame").as_f64()
+            ),
+            (2.0, 3.0)
+        );
+    }
+
+    let result = run_cli_checked(
+        &dir,
+        Some(2),
+        r#"{
+          "op": "framing-qa", "model": "fighter.gltf", "clip": "Swing", "fps": 30,
+          "width": 320, "height": 180,
+          "cuts": [
+            {"frame": 0, "camera": {"pos": [0, 1.66, 6], "target": [0, 1.66, 0], "fov_deg": 60}},
+            {"frame": 0, "camera": {"pos": [0, 1.66, 0.05], "target": [0, 1.66, 1.05]}}
+          ]
+        }"#,
+    );
+    let patches = result.get("result").get("suggested_patches").as_arr();
+    let pen = patches
+        .iter()
+        .find(|p| {
+            p.get("reason")
+                .as_str()
+                .contains("Camera near plane penetrated")
+        })
+        .expect("expected penetration patch");
+    assert!((pen.get("patch").get("camera").get("distance").as_f64() - 1.8).abs() < 0.0001);
+}

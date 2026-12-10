@@ -1,6 +1,6 @@
 # FormFrame Optional External Guide: `external-cloth` (AC9 / NeDO)
 
-> **선택적 외부 도구 안내**: 이 문서는 FormFrame 코어 `40`개 `op` 밖의 **선택적 외부 의상·천 시뮬레이터** 활용 기준을 정의한다. FormFrame 바이너리·스키마에는 외부 런타임 의존성이 없으며, AI가 작업 성격과 로컬 환경을 판단해 필요할 때만 꺼내 쓴다.
+> **선택적 외부 도구 안내**: 이 문서는 FormFrame 코어 `41`개 `op` 밖의 **선택적 외부 의상·천 시뮬레이터** 활용 기준을 정의한다. FormFrame 바이너리·스키마에는 외부 런타임 의존성이 없으며, AI가 작업 성격과 로컬 환경을 판단해 필요할 때만 꺼내 쓴다.
 
 ## 기본 원칙
 - 일반 의상 흔들림·스커트/소매 보조 물리는 **항상 FormFrame 내장 기능(`shot`의 `cloth_sway`/`spring_chains`, `clip-edit`의 `bake_physics`)을 우선** 사용한다(Pure Rust, 0-dependency, 결정적, 크로스플랫폼).

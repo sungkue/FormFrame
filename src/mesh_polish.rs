@@ -1834,6 +1834,85 @@ fn build_weighted_normals_and_split(
     (out_pos, out_nrm, out_tris)
 }
 
+fn transfer_skin_weights(
+    m: &Model,
+    mesh: &Mesh,
+    prim: &J,
+    out_pos: &[V],
+) -> R<Option<Vec<[(u16, f32); 4]>>> {
+    if mesh.binds.is_empty() {
+        return Ok(None);
+    }
+    if out_pos.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let vcount = mesh.verts.len();
+    let mut set = 0usize;
+    while prim["attributes"][&format!("JOINTS_{set}")[..]] != J::Null {
+        let w_id = prim["attributes"][&format!("WEIGHTS_{set}")[..]].u()?;
+        let (_, weights) = m.attribute(w_id, vcount)?;
+        if weights
+            .iter()
+            .any(|row| row.iter().any(|w| !w.is_finite() || *w < 0.0))
+        {
+            return fail("mesh-polish invalid skin joints or weights");
+        }
+        set += 1;
+    }
+
+    let mut source_skin = Vec::with_capacity(vcount);
+    let mut samples = Vec::with_capacity(vcount);
+    for (vertex, (&p, ws)) in mesh.verts.iter().zip(&mesh.weights).enumerate() {
+        let mut merged = BTreeMap::<u16, f64>::new();
+        for &(j_id, w) in ws {
+            if !w.is_finite() || w < 0.0 || j_id >= mesh.binds.len() {
+                return fail("mesh-polish invalid skin joints or weights");
+            }
+            if w > 0.0 {
+                let j_u16 =
+                    u16::try_from(j_id).map_err(|_| "mesh-polish skin joint index exceeds u16")?;
+                *merged.entry(j_u16).or_insert(0.0) += w;
+            }
+        }
+        let mut top: Vec<(u16, f64)> = merged.into_iter().filter(|e| e.1 > 0.0).collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(4);
+        let sum: f64 = top.iter().map(|e| e.1).sum();
+        if sum.is_finite() && sum > 0.0 {
+            let mut row = [(0u16, 0.0f32); 4];
+            let mut sum32 = 0.0f32;
+            for (slot, &(j, w)) in row.iter_mut().zip(&top) {
+                let wf = (w / sum) as f32;
+                *slot = (j, wf);
+                sum32 += wf;
+            }
+            if sum32.is_finite() && sum32 > 0.0 {
+                for slot in &mut row {
+                    slot.1 /= sum32;
+                }
+                source_skin.push(Some(row));
+                samples.push(crate::assemble::Sample { p, mesh: 0, vertex });
+                continue;
+            }
+        }
+        source_skin.push(None);
+    }
+    if samples.is_empty() {
+        return fail("mesh-polish invalid skin joints or weights");
+    }
+    crate::assemble::tree(&mut samples, 0);
+
+    let mut rebuilt = Vec::with_capacity(out_pos.len());
+    for &p in out_pos {
+        let mut best = (f64::INFINITY, samples[0]);
+        crate::assemble::nearest(&samples, p, 0, &mut best);
+        let row =
+            source_skin[best.1.vertex].ok_or("mesh-polish missing source vertex skin weights")?;
+        rebuilt.push(row);
+    }
+    Ok(Some(rebuilt))
+}
+
 fn write_primitive_geometry(
     doc: &mut J,
     bin: &mut Vec<u8>,
@@ -1841,6 +1920,7 @@ fn write_primitive_geometry(
     verts: &[V],
     normals: &[V],
     tris: &[[usize; 3]],
+    skin_weights: Option<&[[(u16, f32); 4]]>,
 ) -> R<()> {
     let pos_acc = crate::assemble::vector_accessor(doc, bin, verts, true)?;
     let nrm_acc = crate::assemble::vector_accessor(doc, bin, normals, false)?;
@@ -1864,10 +1944,27 @@ fn write_primitive_geometry(
         crate::assemble::accessor(doc, bin, &idx_bytes, "SCALAR", flat_indices.len(), idx_ct)?;
 
     let mut attrs = obj([("POSITION", pos_acc), ("NORMAL", nrm_acc)]);
+    if let Some(skin) = skin_weights {
+        let mut joints_bytes = Vec::with_capacity(verts.len() * 8);
+        let mut weights_bytes = Vec::with_capacity(verts.len() * 16);
+        for row in skin {
+            for &(j_id, w) in row {
+                joints_bytes.extend_from_slice(&j_id.to_le_bytes());
+                weights_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        attrs["JOINTS_0"] =
+            crate::assemble::accessor(doc, bin, &joints_bytes, "VEC4", verts.len(), 5123)?;
+        attrs["WEIGHTS_0"] =
+            crate::assemble::accessor(doc, bin, &weights_bytes, "VEC4", verts.len(), 5126)?;
+    }
     // Drop incompatible TEXCOORD_0 / TANGENT / COLOR_0 from rebuilt high-poly mesh; retopo will re-unwrap cleanly.
     if let J::Obj(p_obj) = prim {
         p_obj.insert("attributes".into(), std::mem::take(&mut attrs));
         p_obj.insert("indices".into(), idx_acc);
+        if p_obj.contains_key("mode") {
+            p_obj.insert("mode".into(), num(4));
+        }
         p_obj.remove("targets");
     }
     Ok(())
@@ -2078,6 +2175,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     for mesh in &m.meshes {
         group.entry(mesh.node).or_default().push(mesh);
     }
+    let polished_nodes: BTreeSet<usize> = group.keys().copied().collect();
     let mut uses = vec![0usize; m.doc["meshes"].items()?.len()];
     for n in m.doc["nodes"].items()? {
         if let Ok(mid) = n["mesh"].u() {
@@ -2095,6 +2193,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         let node_name = m.names.get(node_idx).map(String::as_str).unwrap_or("");
         let mesh_name = m.doc["meshes"].items()?[mid]["name"].s().unwrap_or("");
         let mut data = m.doc["meshes"].items()?[mid].clone();
+        if let J::Obj(map) = &mut data {
+            map.remove("weights");
+        }
         let node_xf = ws[node_idx];
 
         if let J::Arr(ps) = &mut data["primitives"] {
@@ -2249,7 +2350,16 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 let (out_pos, out_nrm, out_tris) =
                     build_weighted_normals_and_split(&polished, crease_split);
                 faces_after += out_tris.len();
-                write_primitive_geometry(&mut doc, &mut bin, prim, &out_pos, &out_nrm, &out_tris)?;
+                let skin_weights = transfer_skin_weights(m, mesh, prim, &out_pos)?;
+                write_primitive_geometry(
+                    &mut doc,
+                    &mut bin,
+                    prim,
+                    &out_pos,
+                    &out_nrm,
+                    &out_tris,
+                    skin_weights.as_deref(),
+                )?;
 
                 let label = if !node_name.is_empty() {
                     node_name.to_owned()
@@ -2282,7 +2392,47 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         };
         if let J::Arr(ns) = &mut doc["nodes"] {
             ns[node_idx]["mesh"] = num(id);
+            if let J::Obj(map) = &mut ns[node_idx] {
+                map.remove("weights");
+            }
         }
+    }
+
+    let mut remove_empty_animations = false;
+    if let J::Arr(animations) = &mut doc["animations"] {
+        for animation in &mut *animations {
+            if let J::Arr(channels) = &mut animation["channels"] {
+                channels.retain(|channel| {
+                    channel["target"]["path"].s().ok() != Some("weights")
+                        || !channel["target"]["node"]
+                            .u()
+                            .is_ok_and(|id| polished_nodes.contains(&id))
+                });
+            }
+            let used: BTreeSet<_> = animation["channels"]
+                .items()?
+                .iter()
+                .map(|channel| channel["sampler"].u())
+                .collect::<R<_>>()?;
+            let samplers = animation["samplers"].items()?;
+            let mut remap = BTreeMap::new();
+            let mut kept = Vec::new();
+            for id in used {
+                remap.insert(id, kept.len());
+                kept.push(samplers.get(id).ok_or("invalid animation sampler")?.clone());
+            }
+            animation["samplers"] = arr(kept);
+            if let J::Arr(channels) = &mut animation["channels"] {
+                for channel in channels {
+                    channel["sampler"] = num(remap[&channel["sampler"].u()?]);
+                }
+            }
+        }
+        animations.retain(|a| !a["channels"].items().map_or(true, |c| c.is_empty()));
+        remove_empty_animations = animations.is_empty();
+    }
+    if remove_empty_animations && let J::Obj(root) = &mut doc {
+        root.remove("animations");
     }
 
     if doc["extensionsUsed"]

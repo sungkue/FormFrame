@@ -369,15 +369,14 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
             (
                 "patch",
                 obj([
-                    ("mode", st("bind")),
-                    ("binding", st("geodesic")),
+                    ("mode", st("weight_edit")),
                     ("weight_edit", obj([("isolate_branches", J::Bool(true))])),
                 ]),
             ),
             (
                 "reason",
                 st(&format!(
-                    "Extreme bend displaced {total_pull_verts} vertices on opposite/incompatible limbs; switch to geodesic binding with isolate_branches."
+                    "Extreme bend displaced {total_pull_verts} vertices on opposite/incompatible limbs; apply weight_edit with isolate_branches."
                 )),
             ),
         ]));
@@ -388,6 +387,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
             (
                 "patch",
                 obj([
+                    ("mode", st("bind")),
                     ("twist_bones", J::Bool(true)),
                     (
                         "weight_edit",
@@ -401,7 +401,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
             (
                 "reason",
                 st(&format!(
-                    "Candy-wrapper twist collapse reached {max_collapse:.1}%; enable twist_bones and smooth joint falloff."
+                    "Candy-wrapper twist collapse reached {max_collapse:.1}%; rebuild with mode 'bind', twist_bones, and smooth joint falloff."
                 )),
             ),
         ]));
