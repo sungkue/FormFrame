@@ -353,6 +353,7 @@ impl Views {
         let (subj_idx, fp_rig_info) = (subject.index, subject.fp_rig);
         let (style, keys, unity) = (lighting.style, tracks.light_keys, tracks.unity);
         let tracking = &j["follow_actor"];
+        let chase_near = camera::near_clip(&j["camera"], NEAR)?;
         let alpha = if damping == 0. {
             1.
         } else {
@@ -518,7 +519,16 @@ impl Views {
             let mut view = if fp_cfg.active {
                 fp_view_opt.unwrap()
             } else if mode == FollowMode::Chase {
-                camera::look_at(eye_spring.u, tgt_spring.u, V::Y, chase_fov, radius, sw, sh)?
+                camera::look_at(
+                    eye_spring.u,
+                    tgt_spring.u,
+                    V::Y,
+                    chase_fov,
+                    chase_near,
+                    radius,
+                    sw,
+                    sh,
+                )?
             } else if !explicit_camera {
                 let sim_t = sim_t_fp;
                 let (ws, ps) = actors[subj_idx].timeline.at(&actors[subj_idx].model, sim_t);
@@ -581,50 +591,23 @@ impl Views {
                     .max(NEAR);
             }
             let light_f = if has_ramp { eval_f.round() as usize } else { f };
-            let rig = if lighting.default_lights {
-                let mut rig = Lights::preset(style, film.exposure, view.basis(), film.pbr)
-                    .evaluate(keys, light_f)?;
-                if keys.is_empty()
-                    && let Some(atmo) = film.atmosphere
-                {
-                    rig.dir[0] = V(
-                        f64::from(atmo.sun_dir[0]),
-                        f64::from(atmo.sun_dir[1]),
-                        f64::from(atmo.sun_dir[2]),
-                    )
-                    .unit();
-                    rig.color[0] = V(
-                        f64::from(atmo.sun_color[0]),
-                        f64::from(atmo.sun_color[1]),
-                        f64::from(atmo.sun_color[2]),
-                    );
-                    rig.intensity[0] = 2.4;
-                    view.lights = Some(rig);
-                } else if !keys.is_empty() {
-                    view.lights = Some(rig);
-                }
-                rig
+            let mut base = if lighting.default_lights {
+                Lights::preset(style, film.exposure, view.basis(), film.pbr)
             } else {
-                let mut rig = Lights::zero(film.exposure, view.basis()).evaluate(keys, light_f)?;
-                if keys.is_empty()
-                    && let Some(atmo) = film.atmosphere
-                {
-                    rig.dir[0] = V(
-                        f64::from(atmo.sun_dir[0]),
-                        f64::from(atmo.sun_dir[1]),
-                        f64::from(atmo.sun_dir[2]),
-                    )
-                    .unit();
-                    rig.color[0] = V(
-                        f64::from(atmo.sun_color[0]),
-                        f64::from(atmo.sun_color[1]),
-                        f64::from(atmo.sun_color[2]),
-                    );
-                    rig.intensity[0] = 2.4;
-                }
-                view.lights = Some(rig);
-                rig
+                Lights::zero(film.exposure, view.basis())
             };
+            // The sun replaces the key light under the keys, so keys that leave the key light alone keep it.
+            if let Some(atmo) = film.atmosphere {
+                let v = |c: [f32; 3]| V(f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
+                base.dir[0] = v(atmo.sun_dir).unit();
+                base.color[0] = v(atmo.sun_color);
+                base.intensity[0] = 2.4;
+            }
+            let rig = base.evaluate(keys, light_f)?;
+            // Without keys or sun the default rig is rebuilt from the view at render time.
+            if !lighting.default_lights || film.atmosphere.is_some() || !keys.is_empty() {
+                view.lights = Some(rig);
+            }
             for (name, file) in &mut tracks.files {
                 let time = f as f64 / fps;
                 let row = if *name == "camera_track" {
