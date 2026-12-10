@@ -17,8 +17,8 @@ Set-Location <FORMFRAME_DIR>
 # L2 (중분류 도메인 카드, ~2~4 KB): 선택한 도메인의 DAG 순서·불변 규칙·핵심 필드 확인
 .\bin\formframe.exe tool domain <modeling|rigging|motion|lookdev|cinematic|pipeline> --json
 
-# L3 (소분류 트리셰이킹 스키마, ~2~15 KB): 필요한 op + 필드만 발췌 조회
-.\bin\formframe.exe tool describe --op <op> [--fields f1,f2] [--with-result] --json
+# L3 (소분류 요약, ~1~5 KB): op 필드를 한 단계 요약. 하위는 --fields a.b로 펼치고, 예전 전체 스키마는 --full
+.\bin\formframe.exe tool describe --op <op> [--fields f1,a.b] [--full] [--with-result] --json
 
 # 실행 가능한 최소 JSON 골격 (Fill-in-the-blanks)
 .\bin\formframe.exe tool template <op|workflow> [--minimal] --json

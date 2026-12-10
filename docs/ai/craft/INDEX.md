@@ -12,7 +12,7 @@
 | surface | 젖음·마모: pbr-aging-wetness → R · 털: fur-rug-moss → shell · 수묵·셀: npr-ink-and-cel → shot framing_qa · 커스텀 GLSL: custom-glsl-shader → shot --dry-run |
 | cinematic | 구도: camera-lens-framing → framing-qa · 컷·박자: cut-rhythm-audio → beat-detect · 조명: lighting-depth-mood, 원경: world-terrain-atmosphere → R |
 | addins | 우주: cosmos-astrophysics → inspect · 접촉면: terra-2way-fsi → sample |
-| 밖 | 이펙트: ../vfx/GUIDE.md → R · 재단 의상: ../external-cloth.md → 없음 · 6-DOF 비행: 카드 없음 → `actors[].flight_6dof`(키 목록은 파서 `src/dynamics/flight_trajectory.rs:143-210`, `tool describe`에는 `$ref`만 있다), 결과 `flight_solve_ms` · 볼류메트릭 반해상도: `tool describe --op shot --fields volumetric_scale --json` |
+| 밖 | 이펙트: ../vfx/GUIDE.md → R · 재단 의상: ../external-cloth.md → 없음 · 6-DOF 비행: 카드 없음 → `"actors":[{"model":"ship.glb","flight_6dof":{"dt_s":0.001,"duration_s":100,"launch_dir":[0,1,0],"gravity":[0,-9.81,0],"dry_mass_kg":1000,"fuel_mass_kg":500,"thrust_n":30000,"isp_s":300,"burns":[{"start_s":0,"end_s":20}],"inertia":[1000,1000,1000],"rcs_torque_nm":50000,"kp":4,"kd":3,"target":{"position":[2000,500,0]}}}]`, 결과 `flight_solve_ms` · 볼류메트릭 반해상도: `tool describe --op shot --fields volumetric_scale --json` |
 
 ## 도메인 간 중재
 1. 그립 원점: 소품은 손잡이 중심 = 원점 `(0,0,0)`, 날 = +Y. 소켓 `offset`의 기준이다(apparel-and-sockets).

@@ -38,9 +38,9 @@ vec4 shade_custom() {
 ```powershell
 .\bin\formframe.exe explore material_overrides.0.custom_shader.uniforms.glow_gain,material_overrides.0.custom_shader.uniforms.rim_exp --standalone --json job.json
 .\bin\formframe.exe explore material_overrides.0.custom_shader.uniforms.glow_gain,material_overrides.0.custom_shader.uniforms.rim_exp --standalone --pick-cell 5 --out-patch rim_patch.json --json job.json
-.\bin\formframe.exe shot --standalone --override rim_patch.json --json job.json
+.\bin\formframe.exe shot --standalone --override rim_patch.json,output=rim_final.png --json job.json
 ```
-1행: 3×3 시트 + `hint_cell`(실측 축 격자 glow_gain 1.333/2/3, rim_exp 1.167/3/4.833). 2행: 렌더 없이 셀 값만 패치로. 3행: 확정. 시트에서 원하는 룩이 없으면 숫자 대신 수식을 바꾼다(구조가 바뀌면 장부 리셋).
+1행: 3×3 시트 + `hint_cell`(실측 축 격자 glow_gain 1.333/2/3, rim_exp 1.167/3/4.833). 2행: 렌더 없이 셀 값만 패치로. 3행: 확정(기존 출력은 덮어쓰지 않으므로 `output=`로 새 이름). 시트에서 원하는 룩이 없으면 숫자 대신 수식을 바꾼다(구조가 바뀌면 장부 리셋).
 
 ## 의도한 색 효과
 네온·색수차처럼 일부러 튀는 색은 probe 경고를 면제한다: `--allow chromatic_skew`(쉼표로 여럿, 대소문자 무관) 또는 잡 JSON `"intent_allow":["chromatic_skew"]`. 코드 4종: `chromatic_skew`(마젠타·클리핑 픽셀 비율), `isotropic_halo_bleed`, `hero_occlusion`, `skirt_spill_exceeded`(`src/probe.rs:5-9`).

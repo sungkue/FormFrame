@@ -108,7 +108,7 @@ H = 1.70 m, R = `terrain.radius`(alpine 2,600 m). fg·luma 정의는 `lighting-d
 ```
 
 복합 씬(지형·하늘 + 인물 + VFX)은 `scene.json`을 고치지 않고 요소별로 셀만 패치로 뽑아 한 번에 합친다(Fork-Join, 패치는 `--out-patch`가 만든 `{"params","scope"}` 파일만 받는다):
-`formframe explore <축> --standalone --scope sky --json scene.json`(스윕, 시트) → 같은 명령에 `--pick-cell N --out-patch a.json`(렌더 없이 셀 패치. 같은 `--scope` 스윕이 먼저 없으면 "no explore cell" 오류). 요소마다 `--scope`·패치 이름만 바꿔 b.json → `formframe shot --standalone --scope join --override a.json,b.json --json scene.json`. 결과의 `merge_conflicts`(두 패치가 같은 키를 고침)만 확인한다.
+`formframe explore <축> --standalone --scope sky --json scene.json`(스윕, 시트) → 같은 명령에 `--pick-cell N --out-patch a.json`(렌더 없이 셀 패치. 같은 `--scope` 스윕이 먼저 없으면 "no explore cell" 오류). 요소마다 `--scope`·패치 이름만 바꿔 b.json → `formframe shot --standalone --scope join --override a.json,b.json,output=join.png --json scene.json`(기존 출력은 덮어쓰지 않으므로 새 `output=`). 결과의 `merge_conflicts`(두 패치가 같은 키를 고침)만 확인한다.
 
 2패스: `wt_final.png`와 `_depth.png`를 한 번 연다. (1) 머리·어깨가 지평선 위 하늘에 걸렸는가. (2) 먼 능선이 하늘과 구분되며 가까운 언덕보다 흐린가. 먼 띠가 한 색이면 `aerial_fog`가 원인이다. (3) 지형에 계단 띠가 있으면 `contact_shadows`만 끄고 다시 렌더한다. 사라지면 접촉 그림자, 남으면 그림자 맵(`src/shot/camera.rs:177`)이 원인이다.
 
