@@ -22,7 +22,7 @@
 |---|---|
 | `--renders N\|auto` | 동시 렌더 수; 기본은 선택된 스레드 수 |
 | `--threads N\|auto` | 작업 스레드 수; `auto`는 전체 코어, 최대 256 |
-| `--cpu-pct N` | CPU 예산, 10~100; Windows 기본 80. `--standalone`에서 Pool/Job Object 충돌 시 `--cpu-pct 100` |
+| `--cpu-pct N` | CPU 예산, 10~100; Windows 기본 80. `--standalone`이 공용 상한 풀에 들어가지 못하면 자기 프로세스에만 상한을 걸고 `metrics.warnings`에 남긴다 |
 | `--mem-mb N` | 작업 메모리 예산, 256~65536 MiB; 내부 최소 예산 적용 |
 
 ## GPU 가속과 CPU 경로

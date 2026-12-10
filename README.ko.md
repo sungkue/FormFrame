@@ -153,7 +153,7 @@ AI용 전체 JSON 스키마와 내장 레시피는 다음 명령으로 확인한
 
 동기 요청이 파이프를 점유한 시간이 `FORMFRAME_SYNC_WARN_S`초 이상이면 응답의 `metrics.warnings`와 데몬 JSONL의 `warning`에 소요 시간이 기록된다. 기본값은 10초이며 0 이하로 끌 수 있다. 작업 제어 요청과 비동기 제출은 경고 대상에서 제외한다.
 
-`formframe submit --pipe alpha --auto-start job.json`은 전용 데몬을 시작하거나 재사용한다. `--pipe`가 없으면 `FORMFRAME_PIPE`를 사용한다. 이름은 영문자·숫자·하이픈·밑줄 1~48자다. `formframe submit --standalone --threads 2 job.json`은 파이프 없이 현재 프로세스에서 실행하고 내부 비동기 작업까지 끝나면 종료한다.
+`formframe submit --pipe alpha --auto-start job.json`은 전용 데몬을 시작하거나 재사용한다. `--pipe`가 없으면 `FORMFRAME_PIPE`를 사용한다. 이름은 영문자·숫자·하이픈·밑줄 1~48자다. 둘 다 없으면 같은 실행 파일 빌드로 띄운 데몬에만 연결한다. `formframe submit --standalone --threads 2 job.json`은 파이프 없이 현재 프로세스에서 실행하고 내부 비동기 작업까지 끝나면 종료한다.
 
 ## AI에서 호출
 
@@ -163,7 +163,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 '{"op":"inspect","model":"./assets/character.glb"}' | .\bin\formframe.exe submit --json -
 ~~~
 
-상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. Windows에서는 로컬 파이프 `\\.\pipe\formframe-v1`, macOS·Linux에서는 Unix 도메인 소켓 `/tmp/formframe-v1.sock`에 요청당 한 번 연결한다. UTF-8 JSON 앞에 4바이트 little-endian uint32 길이를 붙인다. 응답도 같은 형식이며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
+상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. 데몬을 `formframe serve --pipe NAME`으로 띄우고 Windows에서는 로컬 파이프 `\\.\pipe\formframe-v1-NAME`, macOS·Linux에서는 Unix 도메인 소켓 `<tmp>/ff-NAME.sock`에 요청당 한 번 연결한다. 이름 없이 띄운 데몬의 주소는 빌드마다 다르므로 `serve`가 stderr에 쓰는 `ready <주소>` 줄에서 읽는다. UTF-8 JSON 앞에 4바이트 little-endian uint32 길이를 붙인다. 응답도 같은 형식이며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
 
 ## 명시적 프로파일을 쓰는 경우
 
