@@ -84,7 +84,7 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
         GL_COLOR_ATTACHMENT5,
     ]);
     gl.viewport(0, 0, sw as i32, sh as i32);
-    gl.clear_depth(1.0);
+    gl.clear_depth(gl.depth_mode().clear());
     gl.clear(GL_DEPTH_BUFFER_BIT);
     gl.disable(GL_DEPTH_TEST);
     gl.disable(GL_CULL_FACE);
@@ -127,7 +127,7 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
     gl.u1f(
         progs.backdrop_floor,
         "u_floor_y",
-        film.floor_y.unwrap_or(f.shot.setup.default_floor_y),
+        (film.floor_y.unwrap_or(f.shot.setup.default_floor_y) - f.input.origin.1) as f32,
     );
     let fl_lin = film.floor_color.unwrap_or([0.11, 0.12, 0.13]);
     let fl_srgb = film
@@ -137,7 +137,11 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
         });
     gl.u3f(progs.backdrop_floor, "u_floor_color", fl_lin);
     gl.u3f(progs.backdrop_floor, "u_floor_legacy_srgb", fl_srgb);
-    gl.u3f(progs.backdrop_floor, "u_scene_center", f.shot.setup.center);
+    gl.u3f(
+        progs.backdrop_floor,
+        "u_scene_center",
+        (f.shot.setup.center - f.input.origin).a().map(|v| v as f32),
+    );
     gl.u1f(progs.backdrop_floor, "u_scene_radius", f.shot.setup.radius);
 
     gl.bind_vao(f.empty_vao);
@@ -151,7 +155,7 @@ pub(super) fn opaque_pass(f: &FrameCtx, progs: &mut Programs, slots: &mut Stream
     let targets = f.targets;
     let input = f.input;
     gl.enable(GL_DEPTH_TEST);
-    gl.depth_func(GL_LESS);
+    gl.depth_func(gl.depth_mode().nearer());
     gl.depth_mask(true);
     gl.use_program(progs.mesh);
     f.bind_lighting(progs.mesh);
@@ -199,7 +203,7 @@ fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs) -> R<()> {
         f.bind_lighting(shell_prog);
         gl.disable(GL_CULL_FACE);
         gl.enable(GL_DEPTH_TEST);
-        gl.depth_func(GL_LESS);
+        gl.depth_func(gl.depth_mode().nearer());
         gl.depth_mask(true);
         gl.disable(GL_BLEND);
 
@@ -294,6 +298,12 @@ fn draw_terrain(f: &FrameCtx, mesh_prog: GLuint) {
         gl.enable(GL_CULL_FACE);
         gl.cull_face(GL_BACK);
         gl.front_face(GL_CCW);
+        // terrain buffers are static world positions; everything else in mesh_prog is relative
+        gl.u3f(
+            mesh_prog,
+            "u_static_offset",
+            (-f.input.origin).a().map(|v| v as f32),
+        );
         for &sid in &f.shot.setup.terrain_mesh_ids {
             let um = &f.shot.meshes[sid];
             bind_mesh_material(f, mesh_prog, um, &default_mod, false, [0.0; 3], 0.0, 0.0);
@@ -301,6 +311,7 @@ fn draw_terrain(f: &FrameCtx, mesh_prog: GLuint) {
             gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
             gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
         }
+        gl.u3f(mesh_prog, "u_static_offset", [0.0; 3]);
     }
 }
 
@@ -400,7 +411,7 @@ pub(super) fn blend_pass(f: &FrameCtx, mesh_prog: GLuint, slots: &mut StreamSlot
     if has_blends {
         gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
         gl.depth_mask(false);
-        gl.depth_func(GL_LEQUAL);
+        gl.depth_func(gl.depth_mode().nearer_or_equal());
         gl.enable(GL_BLEND);
         gl.blend_equation(GL_FUNC_ADD);
         gl.blend_func_separate(
@@ -422,7 +433,7 @@ pub(super) fn blend_pass(f: &FrameCtx, mesh_prog: GLuint, slots: &mut StreamSlot
         }
         gl.disable(GL_BLEND);
         gl.depth_mask(true);
-        gl.depth_func(GL_LESS);
+        gl.depth_func(gl.depth_mode().nearer());
     }
 }
 
@@ -789,7 +800,7 @@ fn draw_mesh(
                     .emissive
                     .is_some_and(|e| e.iter().any(|&c| c > 0.0)));
         gl.use_program(cprog);
-        WorkerState::set_view_uniforms(gl, cprog, &input.view, sw, sh, input.view.focal);
+        WorkerState::set_view_uniforms(gl, cprog, input, sw, sh);
         gl.u1f(cprog, "u_time", input.time);
         gl.u1i(cprog, "u_frame", input.frame as i32);
         gl.u1f(cprog, "u_depth_bias_m", paint.depth_bias_m as f32);

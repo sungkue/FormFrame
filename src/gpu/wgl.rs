@@ -307,6 +307,7 @@ pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String>
             renderer,
             version,
             max_tex_size,
+            depth_mode: gl.depth_mode(),
         };
         Ok((gl, caps, guard))
     }

@@ -59,7 +59,8 @@ pub(crate) struct GpuFilmConfig {
     pub ao_strength: f32,
     pub contact: bool,
     pub floor: bool,
-    pub floor_y: Option<f32>,
+    /// World (absolute); made relative to the render origin per frame.
+    pub floor_y: Option<f64>,
     pub floor_color: Option<[f32; 3]>,
     pub pbr: bool,
     pub tone: bool,
@@ -149,9 +150,10 @@ pub(crate) struct GpuShotSetup {
     pub has_rgb: bool,
     pub stream_readback: bool,
     pub film: GpuFilmConfig,
-    pub center: [f32; 3],
+    /// World (absolute), like `default_floor_y`; made relative to the render origin per frame.
+    pub center: V,
     pub radius: f32,
-    pub default_floor_y: f32,
+    pub default_floor_y: f64,
     pub meshes: Vec<GpuMeshStatic>,
     pub terrain_mesh_ids: Vec<usize>,
     pub instance_groups: Vec<GpuInstanceGroupStatic>,
@@ -267,9 +269,14 @@ pub(crate) struct GpuFluidDraw {
 
 pub(crate) type EnvLevels = Vec<(usize, usize, Vec<[f32; 3]>)>;
 
+/// One frame for the GPU worker. Positions in it (`meshes`, `ghosts`, `fluids`, `vfx_quads`,
+/// `local_lights`) are world minus `origin`, cast to f32 after the subtraction; `view` and
+/// `prev_view` stay absolute (f64) and become relative only in uniforms.
 pub(crate) struct GpuFrameInput {
     pub frame: usize,
     pub time: f32,
+    /// Render origin, `gpu::render_origin(view.eye)`.
+    pub origin: V,
     pub view: crate::render_types::View,
     pub prev_view: Option<crate::render_types::View>,
     pub actor_motions: Vec<crate::film::ActorMotionSpan>,
@@ -379,7 +386,8 @@ impl Programs {
         let mesh_fs = shaders::mesh_fs();
         let shadow = gl.compile_program(shaders::SHADOW_VS, shaders::SHADOW_FS)?;
         let backdrop_floor = gl.compile_program(shaders::FULLSCREEN_VS, &bf_fs)?;
-        let mesh = gl.compile_program(shaders::MESH_VS, &mesh_fs)?;
+        let mesh_vs = super::with_depth_glsl(shaders::MESH_VS, gl.depth_mode());
+        let mesh = gl.compile_program(&mesh_vs, &mesh_fs)?;
         let resolve = gl.compile_program(shaders::FULLSCREEN_VS, shaders::RESOLVE_FS)?;
         let ao_fog = gl.compile_program(shaders::FULLSCREEN_VS, shaders::AO_FOG_FS)?;
         let bloom_extract =
@@ -432,12 +440,8 @@ impl Programs {
             return Ok(id);
         }
         let fs = shaders::mesh_fs();
-        lazy_prog(
-            &mut self.mesh_instanced,
-            gl,
-            shaders::MESH_INSTANCED_VS,
-            &fs,
-        )
+        let vs = super::with_depth_glsl(shaders::MESH_INSTANCED_VS, gl.depth_mode());
+        lazy_prog(&mut self.mesh_instanced, gl, &vs, &fs)
     }
     fn fluid(&mut self, gl: &Gl) -> Result<GLuint, String> {
         if let Some(id) = self.fluid {
@@ -554,7 +558,8 @@ impl Programs {
             return Ok(id);
         }
         let fs = shaders::shell_scene_fs();
-        lazy_prog(&mut self.shell_scene, gl, shaders::SHELL_SCENE_VS, &fs)
+        let vs = super::with_depth_glsl(shaders::SHELL_SCENE_VS, gl.depth_mode());
+        lazy_prog(&mut self.shell_scene, gl, &vs, &fs)
     }
 
     fn destroy(&mut self, gl: &Gl) {
@@ -704,7 +709,7 @@ impl Targets {
             let depth = if with_depth {
                 let d = Self::new_tex_2d(
                     gl,
-                    GL_DEPTH_COMPONENT24,
+                    GL_DEPTH_COMPONENT32F,
                     tw,
                     th,
                     GL_DEPTH_COMPONENT,
@@ -990,7 +995,7 @@ impl FrameCtx<'_> {
     fn bind_lighting(&self, prog: GLuint) {
         let (gl, input, setup) = (self.gl, self.input, &self.shot.setup);
         let film = &setup.film;
-        WorkerState::set_view_uniforms(gl, prog, &input.view, setup.sw, setup.sh, input.view.focal);
+        WorkerState::set_view_uniforms(gl, prog, input, setup.sw, setup.sh);
         gl.u1i(prog, "u_pbr", i32::from(film.pbr));
         gl.u1i(prog, "u_shading_toon", i32::from(film.shading_toon));
         gl.u1i(
@@ -1496,7 +1501,8 @@ impl WorkerState {
         let mut custom_progs = BTreeMap::new();
         for (actor_idx, sidx, spec) in &setup.custom_shaders {
             let (fs_src, user_line) = shaders::build_custom_mesh_fs(spec);
-            match self.gl.compile_program(shaders::MESH_VS, &fs_src) {
+            let vs_src = super::with_depth_glsl(shaders::MESH_VS, self.gl.depth_mode());
+            match self.gl.compile_program(&vs_src, &fs_src) {
                 Ok(prog) => {
                     custom_progs.insert(
                         (*actor_idx, *sidx),
@@ -1602,25 +1608,24 @@ impl WorkerState {
         Ok(())
     }
 
-    fn set_view_uniforms(
-        gl: &Gl,
-        prog: GLuint,
-        view: &crate::render_types::View,
-        w: usize,
-        h: usize,
-        focal: f64,
-    ) {
-        gl.u3f(prog, "u_view_eye", view.eye.a().map(|v| v as f32));
+    fn set_view_uniforms(gl: &Gl, prog: GLuint, input: &GpuFrameInput, w: usize, h: usize) {
+        let view = &input.view;
+        gl.u3f(
+            prog,
+            "u_view_eye",
+            (view.eye - input.origin).a().map(|v| v as f32),
+        );
+        gl.u3f(prog, "u_render_origin", input.origin.a().map(|v| v as f32));
         gl.u3f(prog, "u_view_right", view.right.a().map(|v| v as f32));
         gl.u3f(prog, "u_view_up", view.up.a().map(|v| v as f32));
         gl.u3f(prog, "u_view_back", view.back.a().map(|v| v as f32));
-        gl.u1f(prog, "u_view_focal", focal as f32);
+        gl.u1f(prog, "u_view_focal", view.focal as f32);
         gl.u2f(prog, "u_view_size", [w as f32, h as f32]);
         gl.u1i(prog, "u_view_ortho", i32::from(view.ortho));
         gl.u1f(
             prog,
             "u_view_near",
-            view.near.max(crate::render_types::NEAR) as f32,
+            gl.depth_mode().near(view.near, view.range[1]),
         );
         gl.u2f(
             prog,
@@ -1680,8 +1685,12 @@ impl WorkerState {
         geometry::backdrop_floor_pass(&f, progs);
         let ext_view = overlay::ext_view_uniforms(&f);
         overlay::ext_pre_opaque(&f, &ext_view);
-        geometry::opaque_pass(&f, progs, &mut slots)?;
-        geometry::blend_pass(&f, progs.mesh, &mut slots);
+        // clip control is global GL state: scene geometry only, left off on every exit
+        gl.scene_clip(true);
+        let geometry = geometry::opaque_pass(&f, progs, &mut slots)
+            .map(|()| geometry::blend_pass(&f, progs.mesh, &mut slots));
+        gl.scene_clip(false);
+        geometry?;
         overlay::fluid_pass(&f, progs)?;
         overlay::ghost_pass(&f, progs)?;
         overlay::vfx_pass(&f, progs)?;
