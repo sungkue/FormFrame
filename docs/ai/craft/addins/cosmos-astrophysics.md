@@ -120,4 +120,9 @@ vec4 shade_custom() {
 ```
 2패스: `bh_disk.png`를 한 번 연다. (1) 그림자 판독 영역이 8 이하인가(아니면 bloom 번짐). (2) 고리가 끊김 없는 테인가(화소 계단이면 σ < 1.5 px나 좌표 정밀도). (3) `u_gain` 1.0일 때 L/R이 목표 β와 맞는가. (4) lit ≤ 21%, 모서리 휘도 0인가.
 
+## 우주·플라이바이 시네마 결합 규율
+- 행성 스윙바이·발사 영상은 [00-cinema-playbook](../cinematic/00-cinema-playbook.md)의 전체 포스트 체인(`cine_*` 룩 + 렌즈·그레이드)을 거친다. `cinematic_agx` 단독은 쓰지 않는다.
+- 카메라는 [camera-and-trailer-direction](../cinematic/camera-and-trailer-direction.md)의 Subject-to-Landmark Alignment를 따른다. 로봇식 슬루나 피사체 고정 추적을 쓰지 않고 행성·지평선 같은 랜드마크에 구도를 맞춘다.
+- 볼류메트릭·플룸·재진입·Max-Q: 8~12 m 같은 좁은 경계구에서 밀도를 하드 컷하지 않는다(경계 전에 1% 미만으로 점근 감쇠). Max-Q를 분리된 원뿔 3개로, 핫 스테이징을 고정 방사 막대 루프로 하드코딩하지 않는다. 연속 후류(wake)와 노이즈 이류(advection)로 잇는다.
+
 > 검증: 2026-12-09 `forma`·`inspect`·`shot`(GPU). 셰이더 컷 `ok` 대비 0.5748, 클리핑 1.9453%, L/R 1.696, lit 20.0%, 그림자 판독 영역 최대 휘도 0, 광륜 121.5. yaw 30° 대비 0.5597. 미리보기 대비 0.6871. `cosmos` op는 PRO_LICENSE_REQUIRED.

@@ -8,7 +8,7 @@
 | motion | 타격: combat-weight-timing, 보행: locomotion-biped-quad, 대기: alive-secondary-physics → S · 모캡: mocap-retarget-cleanup → diff |
 | physics | 천·머리카락: cloth-hair-oscillation → sample · 손 접촉: contact-and-collision → S · 파편: rigid-debris-and-mass, 연기·물: fluid-smoke-and-water → R |
 | surface | 젖음·마모: pbr-aging-wetness → R · 털: fur-rug-moss → shell · 수묵·셀: npr-ink-and-cel → shot framing_qa |
-| cinematic | 구도: camera-lens-framing → framing-qa · 컷·박자: cut-rhythm-audio → beat-detect · 조명: lighting-depth-mood, 원경: world-terrain-atmosphere → R |
+| cinematic | 필독 진입: 00-cinema-playbook → 모든 영상 · 포스트·금속: post-chain-and-hero-metal → R · 카메라·컷·박자: camera-and-trailer-direction → framing-qa, beat-detect · 하늘·지형·식생: sky-atmosphere-and-world → R · 모션 QA·버그: motion-qa-ai-loop-and-bugs → png_seq |
 | addins | 우주: cosmos-astrophysics → inspect · 접촉면: terra-2way-fsi → sample |
 | 밖 | 이펙트: ../vfx/GUIDE.md → R · 재단 의상: ../external-cloth.md → 없음 |
 
