@@ -3574,17 +3574,25 @@ void main() {
     .to_string()
 }
 
-pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize) {
-    let mut src = String::from(
-        r#"#version 330 core
-in vec3 v_world_pos;
-in vec3 v_world_norm;
-in vec3 v_view_norm;
-in vec2 v_uv0;
-in vec2 v_uv1;
-in vec4 v_color;
-in float v_cam_z;
-in vec4 v_crown_info;
+/// Declarations placed before a custom_shader file; `tool shader-prelude` prints this text.
+pub(crate) const CUSTOM_FS_PRELUDE: &str = r#"#version 330 core
+// custom_shader prelude: the engine appends one line per custom_shader.uniforms key, then your file, then main().
+// Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage.
+// main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself.
+// Pass choice is per mesh: the blend pass if blend is alpha or add, the glTF alphaMode is BLEND, an erosion map is set, or material_keys opacity is below 1; otherwise the opaque pass.
+// Opaque pass: depth test LESS, depth write = depth_write (default true for opaque); all six targets are written with alpha 1 and a is ignored, so call discard yourself for cutouts.
+// Blend pass: drawn after all opaque geometry, meshes sorted far to near (per mesh, not per triangle); depth test LEQUAL against the opaque depth; depth write = depth_write (default false for alpha and add).
+// The blend pass writes out_rt0 only (no normal, mask, outline or emitter data) and discards fragments with a <= 1e-4.
+// Alpha is straight, not premultiplied: return unpremultiplied rgb. alpha: dst.rgb = rgb*a + dst.rgb*(1-a), dst.a = a + dst.a*(1-a). add: dst.rgb += rgb*a, dst.a unchanged.
+// A blend opaque mesh that lands in the blend pass uses the alpha equation. Back faces are culled unless the glTF material is doubleSided.
+in vec3 v_world_pos; // world space position in world units (the units of job positions), interpolated
+in vec3 v_world_norm; // world space normal, unit per vertex but interpolated: normalize before use; not flipped on back faces (check gl_FrontFacing)
+in vec3 v_view_norm; // the same normal in camera axes (x = u_view_right, y = u_view_up, z = u_view_back, +z faces the camera): normalize before use
+in vec2 v_uv0; // mesh TEXCOORD_0 as stored, (0,0) if absent, not clamped; u_uv_scale and u_uv_offset are not applied
+in vec2 v_uv1; // mesh TEXCOORD_1, same rules as v_uv0
+in vec4 v_color; // vertex COLOR_0 RGBA as stored, (1,1,1,1) if the mesh has none
+in float v_cam_z; // depth in front of the camera along -u_view_back, world units, minus u_depth_bias_m
+in vec4 v_crown_info; // always vec4(0) for custom_shader (foliage instancing only)
 
 layout(location = 0) out vec4 out_rt0;
 layout(location = 1) out vec4 out_rt1;
@@ -3593,49 +3601,43 @@ layout(location = 3) out vec4 out_rt3;
 layout(location = 4) out vec4 out_rt4;
 layout(location = 5) out vec4 out_rt5;
 
-uniform float u_time;
-uniform int u_frame;
-uniform vec3 u_view_eye;
-uniform vec3 u_view_right;
-uniform vec3 u_view_up;
-uniform vec3 u_view_back;
-uniform float u_view_focal;
-uniform vec2 u_view_size;
-uniform int u_view_ortho;
-uniform vec2 u_view_range;
-uniform float u_view_near;
-uniform float u_depth_bias_m;
-uniform float u_glint_cap;
+uniform float u_time; // seconds: u_frame / fps (output time); with time_scale_keys, the speed-ramped clock that VFX use; hitstops alone do not pause it
+uniform int u_frame; // absolute output frame number (not reset to 0 at the first rendered frame)
+uniform vec3 u_view_eye; // camera position, world space, world units
+uniform vec3 u_view_right; // camera x axis, world space, unit length
+uniform vec3 u_view_up; // camera y axis, world space, unit length
+uniform vec3 u_view_back; // camera z axis, world space, unit length, pointing toward the camera (view direction = -u_view_back)
+uniform float u_view_focal; // in u_view_size pixels: perspective, pixels per unit of x over depth; ortho, pixels per world unit
+uniform vec2 u_view_size; // render target size in pixels including supersampling (not the output resolution); gl_FragCoord.xy / u_view_size is 0..1
+uniform int u_view_ortho; // 1 = orthographic, 0 = perspective
+uniform vec2 u_view_range; // (near, far) depth span of the shot along the view axis, world units
+uniform float u_view_near; // near clip distance, world units
+uniform float u_depth_bias_m; // this material's depth_bias_m, world units, already subtracted from v_cam_z
+uniform float u_glint_cap; // not set for custom_shader: always 0
 
-uniform float u_mat_opacity;
-uniform vec2 u_uv_offset;
-uniform vec2 u_uv_scale;
-uniform vec4 u_mat_color;
-uniform vec4 u_mat_emit;
-uniform sampler2D u_base_tex;
-uniform int u_has_base_tex;
-uniform sampler2D u_tex0;
-uniform sampler2D u_tex1;
-uniform sampler2D u_tex2;
-uniform sampler2D u_tex3;
-uniform int u_has_custom_tex[4];
-uniform sampler2D u_scene_rt1;
-uniform int u_pbr;
-uniform int u_is_blend;
-uniform vec3 u_mask_rgb;
-uniform float u_mask_id;
-uniform float u_hero_mask;
-uniform int u_is_emitter;
-"#,
-    );
-    for (uname, uval) in &spec.uniforms {
-        src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
-    }
-    src.push('\n');
-    let user_start_line = src.lines().count() + 1;
-    src.push_str(&spec.source);
-    src.push_str(
-        r#"
+uniform float u_mat_opacity; // material_keys opacity 0..1 (1 unless keyed); main() multiplies your alpha by it
+uniform vec2 u_uv_offset; // material_keys UV offset, default (0,0); built-in materials sample at uv * u_uv_scale + u_uv_offset
+uniform vec2 u_uv_scale; // material_keys UV scale, default (1,1)
+uniform vec4 u_mat_color; // rgb = material_keys colour override (linear), w = 1 while an override is active, else all 0
+uniform vec4 u_mat_emit; // rgb = material_keys emissive override (linear), w = 1 while an override is active, else all 0
+uniform sampler2D u_base_tex; // glTF baseColorTexture, RGBA8 as stored: sRGB-encoded, not decoded (decode colour yourself); REPEAT wrap
+uniform int u_has_base_tex; // 1 when u_base_tex is bound
+uniform sampler2D u_tex0; // custom_shader.textures slot 0, RGBA8 as stored (no sRGB decode), REPEAT wrap
+uniform sampler2D u_tex1; // textures slot 1, same rules as u_tex0
+uniform sampler2D u_tex2; // textures slot 2, same rules as u_tex0
+uniform sampler2D u_tex3; // textures slot 3, same rules as u_tex0
+uniform int u_has_custom_tex[4]; // 1 for each bound u_texN slot
+uniform sampler2D u_scene_rt1; // valid only when u_is_blend == 1 (another texture is bound in the opaque pass): opaque scene, xyz = view-space normal, w = 1/depth in world units (negative for emitters); read texelFetch(u_scene_rt1, ivec2(gl_FragCoord.xy), 0)
+uniform int u_pbr; // 1 when film pbr is on
+uniform int u_is_blend; // 1 in the blend pass, 0 in the opaque pass (pass rules above)
+uniform vec3 u_mask_rgb; // engine-owned: node id colour that main() writes to the mask target
+uniform float u_mask_id; // engine-owned: node id 1..65534
+uniform float u_hero_mask; // 1 for the hero actor's meshes, else 0
+uniform int u_is_emitter; // 1 when ao or contact shadows are on and the material emits; main() then writes your rgb as emission
+"#;
+
+/// Appended after the custom_shader file: calls the user's `vec4 shade_custom()`.
+pub(crate) const CUSTOM_FS_MAIN: &str = r#"
 
 void main() {
     vec4 res = shade_custom();
@@ -3655,9 +3657,60 @@ void main() {
     out_rt4 = vec4(u_mask_rgb, u_mask_id);
     out_rt5 = vec4(u_is_emitter != 0 ? res.rgb : vec3(0.0), 1.0);
 }
-"#,
-    );
+"#;
+
+pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize) {
+    let mut src = String::from(CUSTOM_FS_PRELUDE);
+    for (uname, uval) in &spec.uniforms {
+        src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
+    }
+    src.push('\n');
+    let user_start_line = src.lines().count() + 1;
+    src.push_str(&spec.source);
+    src.push_str(CUSTOM_FS_MAIN);
     (src, user_start_line)
+}
+
+/// Rewrites the driver's expanded-source line refs (NVIDIA `0(57)`, Mesa/AMD `0:57(`, `0:57:`) in a
+/// custom_shader compile log to lines of the user's file; refs outside it name the engine part. A log
+/// with no recognized ref keeps the expanded-line anchor so the reader can still subtract.
+pub(crate) fn user_glsl_lines(log: &str, user_start: usize, user_lines: usize) -> String {
+    let label = |n: usize| match n.checked_sub(user_start) {
+        Some(i) if i < user_lines => format!("line {}", i + 1),
+        Some(_) => format!("engine main() (expanded line {n})"),
+        None => format!("engine prelude (expanded line {n})"),
+    };
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(at) = rest.find("0(").into_iter().chain(rest.find("0:")).min() {
+        let before_ok = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let tail = &rest[at + 2..];
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let close = tail.as_bytes().get(digits).copied();
+        let paren = rest.as_bytes()[at + 1] == b'(';
+        let ok = before_ok
+            && digits > 0
+            && if paren {
+                close == Some(b')')
+            } else {
+                matches!(close, Some(b'(' | b':'))
+            };
+        if !ok {
+            out.push_str(&rest[..at + 2]);
+            rest = &rest[at + 2..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        out.push_str(&label(tail[..digits].parse().unwrap_or(0)));
+        rest = &tail[digits + usize::from(paren)..];
+    }
+    out.push_str(rest);
+    if out == log {
+        out.push_str(&format!(
+            " (your file starts at expanded line {user_start})"
+        ));
+    }
+    out
 }
 
 pub(crate) const SHELL_SCENE_VS: &str = r#"#version 330 core
@@ -3924,4 +3977,77 @@ void main() {
 }
 "#
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_shader_compile_log_names_user_file_lines() {
+        // Audit log: user code started at expanded line 53, NVIDIA reported 0(56) -> line 4 of the file.
+        assert_eq!(
+            user_glsl_lines(
+                "GLSL FS compile failed: 0(56) : error C1503: undefined variable \"rim_exp\"",
+                53,
+                5
+            ),
+            "GLSL FS compile failed: line 4 : error C1503: undefined variable \"rim_exp\""
+        );
+        assert_eq!(
+            user_glsl_lines(
+                "0:53(12): error: `x' undeclared\nERROR: 0:54: 'y' : undeclared",
+                53,
+                5
+            ),
+            "line 1(12): error: `x' undeclared\nERROR: line 2: 'y' : undeclared"
+        );
+        let edges = user_glsl_lines("0(3) : error; 0(60) : error; vec4(0.0) C0000: x", 53, 5);
+        assert!(
+            edges.starts_with(
+                "engine prelude (expanded line 3) : error; engine main() (expanded line 60) : error"
+            ),
+            "{edges}"
+        );
+        assert!(edges.ends_with("vec4(0.0) C0000: x"), "{edges}");
+        assert_eq!(
+            user_glsl_lines("ERROR: 56: unknown format", 53, 5),
+            "ERROR: 56: unknown format (your file starts at expanded line 53)"
+        );
+    }
+
+    #[test]
+    fn custom_shader_schema_mirrors_every_prelude_contract() {
+        let schema = crate::discovery::schema();
+        let props = &schema["$defs"]["custom_shader"]["properties"];
+        let glsl = props["glsl"]["description"].s().unwrap();
+        let blend = props["blend"]["description"].s().unwrap();
+        for line in CUSTOM_FS_PRELUDE.lines() {
+            if let Some(rule) = line.strip_prefix("// ") {
+                assert!(
+                    glsl.contains(rule) || blend.contains(rule),
+                    "custom_shader schema misses prelude rule: {rule}"
+                );
+            }
+            let Some(decl) = line
+                .strip_prefix("in ")
+                .or_else(|| line.strip_prefix("uniform "))
+            else {
+                continue;
+            };
+            let (decl, contract) = decl.split_once(';').unwrap();
+            let name = decl.split_whitespace().nth(1).unwrap();
+            let contract = contract.trim().strip_prefix("// ").unwrap_or("");
+            assert!(
+                !contract.is_empty(),
+                "prelude {name} needs a // space, unit or range contract"
+            );
+            assert!(
+                glsl.contains(&format!("{name}: {contract}")),
+                "custom_shader.glsl description misses the contract of {name}"
+            );
+        }
+        assert!(glsl.contains("vec4 shade_custom()"));
+        assert!(blend.contains("not premultiplied") && blend.contains("depth test LEQUAL"));
+    }
 }

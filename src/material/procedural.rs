@@ -89,6 +89,14 @@ impl CustomUniformVal {
     }
 }
 
+/// `material_overrides[].preset` name -> `description` and the override `fields` it stands for.
+pub(crate) fn material_presets() -> &'static J {
+    static PRESETS: std::sync::OnceLock<J> = std::sync::OnceLock::new();
+    PRESETS.get_or_init(|| {
+        parse(include_bytes!("material_presets.json"))
+            .expect("embedded material_presets.json must parse")
+    })
+}
 pub(crate) fn validate_custom_uniform_name(name: &str) -> R<()> {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -353,118 +361,15 @@ impl Finish {
     }
     fn update(&mut self, j: &J) -> R<()> {
         if j["preset"] != J::Null {
-            match j["preset"].s()? {
-                "concrete_dry" => {
-                    self.shader = Shader::Concrete;
-                    self.color = Some([0.42, 0.42, 0.41]);
-                    self.rough = Some(0.84);
-                    self.strength = Some(0.22);
-                    self.scale = Some(1.2);
-                    self.wear = Some(0.35);
-                }
-                "concrete_wet" => {
-                    self.shader = Shader::WetConcrete;
-                    self.color = Some([0.18, 0.19, 0.19]);
-                    self.rough = Some(0.45);
-                    self.strength = Some(0.26);
-                    self.scale = Some(1.5);
-                    self.wear = Some(0.55);
-                    self.wetness = Some(0.65);
-                }
-                "weathered_plaster" => {
-                    self.shader = Shader::WeatheredWall;
-                    self.color = Some([0.58, 0.57, 0.54]);
-                    self.secondary_color = Some([0.24, 0.25, 0.24]);
-                    self.rough = Some(0.84);
-                    self.strength = Some(0.24);
-                    self.scale = Some(1.4);
-                    self.wear = Some(0.45);
-                }
-                "plaster_clean" => {
-                    self.shader = Shader::Plaster;
-                    self.color = Some([0.78, 0.77, 0.74]);
-                    self.rough = Some(0.86);
-                    self.strength = Some(0.10);
-                    self.scale = Some(1.2);
-                }
-                "brushed_steel" => {
-                    self.shader = Shader::BrushedMetal;
-                    self.color = Some([0.62, 0.64, 0.66]);
-                    self.rough = Some(0.28);
-                    self.metal = Some(0.92);
-                    self.strength = Some(0.08);
-                    self.scale = Some(2.0);
-                    self.wear = Some(0.20);
-                }
-                "painted_steel" => {
-                    self.shader = Shader::PaintedMetal;
-                    self.color = Some([0.26, 0.30, 0.32]);
-                    self.rough = Some(0.46);
-                    self.metal = Some(0.35);
-                    self.strength = Some(0.06);
-                    self.scale = Some(1.5);
-                    self.wear = Some(0.30);
-                }
-                "warm_wood" => {
-                    self.shader = Shader::Wood;
-                    self.color = Some([0.42, 0.27, 0.16]);
-                    self.rough = Some(0.46);
-                    self.strength = Some(0.18);
-                    self.scale = Some(1.2);
-                }
-                "dark_wood" => {
-                    self.shader = Shader::Wood;
-                    self.color = Some([0.18, 0.11, 0.07]);
-                    self.rough = Some(0.40);
-                    self.strength = Some(0.16);
-                    self.scale = Some(1.2);
-                }
-                "clear_glass" => {
-                    self.shader = Shader::Glass;
-                    self.color = Some([0.88, 0.94, 0.95]);
-                    self.rough = Some(0.05);
-                }
-                "frosted_glass" => {
-                    self.shader = Shader::Glass;
-                    self.color = Some([0.82, 0.87, 0.88]);
-                    self.rough = Some(0.32);
-                }
-                "mirror" => {
-                    self.shader = Shader::Mirror;
-                    self.color = Some([0.95, 0.96, 0.97]);
-                    self.rough = Some(0.025);
-                    self.metal = Some(1.0);
-                }
-                "matte_fabric" => {
-                    self.shader = Shader::Fabric;
-                    self.color = Some([0.32, 0.31, 0.30]);
-                    self.rough = Some(0.90);
-                    self.strength = Some(0.26);
-                    self.scale = Some(2.5);
-                    self.sheen = Some(0.35);
-                }
-                "hero_metal" => {
-                    self.shader = Shader::WeatheredMetal;
-                    self.color = Some([0.46, 0.49, 0.53]);
-                    self.rough = Some(0.32);
-                    self.metal = Some(0.55);
-                    self.strength = Some(0.18);
-                    self.scale = Some(1.5);
-                    self.wear = Some(0.45);
-                    self.glint_cap = Some(3.2);
-                }
-                "foliage" => {
-                    self.shader = Shader::Foliage;
-                    self.rough = Some(0.58);
-                    self.metal = Some(0.0);
-                    self.sheen = Some(0.15);
-                    self.strength = Some(0.08);
-                    self.scale = Some(1.0);
-                    self.wear = Some(0.45);
-                    self.npr.sss = Some((0.35, [0.55, 0.85, 0.25]));
-                }
-                _ => return fail("unknown material preset; check tool describe"),
+            // A preset is a set of ordinary override fields; the rule's own fields merge over them.
+            let preset = &material_presets()[j["preset"].s()?];
+            if *preset == J::Null {
+                return fail("unknown material preset; run: formframe tool preset material");
             }
+            let mut merged = j.clone();
+            merged["preset"] = J::Null;
+            crate::film::fill(&mut merged, &preset["fields"]);
+            return self.update(&merged);
         }
         if j["shader"] != J::Null {
             self.shader = match j["shader"].s()? {
@@ -1924,6 +1829,11 @@ mod tests {
         assert!(matches!(f.shader, Shader::WetConcrete));
         assert_eq!(f.wetness, Some(0.85));
         assert_eq!(f.rough, Some(0.45));
+        // Nested preset fields merge per key too: a stronger wrap keeps foliage's green wrap colour.
+        let leaf = parse(br#"{"material_overrides":[{"match":"*","preset":"foliage","sss_wrap":{"strength":0.6}}]}"#).unwrap();
+        let rules = Rule::parse(&leaf).unwrap();
+        let f = Finish::matched(&rules, ["leaf", "", ""]).unwrap().unwrap();
+        assert_eq!(f.npr.sss, Some((0.6, [0.55, 0.85, 0.25])));
 
         let bad =
             parse(br#"{"material_overrides":[{"match":"wall","preset":"unknown"}]}"#).unwrap();
