@@ -1,4 +1,4 @@
-use crate::kinematics::{axis, range, vec3, weight};
+use crate::kinematics::{range, vec3, weight};
 use crate::{R, fail, json::*, math::*, model::*, timeline::smoothstep, tracks::rate};
 use std::path::Path;
 
@@ -404,8 +404,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if d["rot_deg"] == J::Null && d["trans"] == J::Null {
             return fail("delta needs rot_deg or trans");
         }
-        let r = vec3(&d["rot_deg"])?;
-        let q = axis(V(0., 0., 1.), r.2) * axis(V::Y, r.1) * axis(V(1., 0., 0.), r.0);
+        let q = Q::from_euler_zyx_deg(vec3(&d["rot_deg"])?);
         let t = vec3(&d["trans"])?;
         let ease = |f: usize, k: usize| {
             if k == 0 {

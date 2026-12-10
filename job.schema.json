@@ -407,7 +407,8 @@
                 "type": "number"
               },
               "minItems": 3,
-              "maxItems": 3
+              "maxItems": 3,
+              "description": "Point in the bone's local frame."
             }
           },
           "required": [
@@ -1211,7 +1212,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Facing direction of the model in model space; must be horizontal (y = 0). Default: detected from the rig (toes, then head minus hips, else +Z)."
         },
         "fps": {
           "type": "number"
@@ -1556,7 +1558,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Point in target_bone's local frame, in the retargeted pose's model space (no actor placement)."
               },
               "target_pos": {
                 "type": "array",
@@ -1564,7 +1567,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Model-space point."
               },
               "pole": {
                 "type": "array",
@@ -1859,7 +1863,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Euler degrees [x,y,z], R = Rz*Ry*Rx: rotate about X first, then Y, then Z, about fixed axes (same as intrinsic Z, Y', X''); every rot_deg field uses this order. Applied after the bone's current pose rotation, so about the bone's own local axes."
               },
               "trans": {
                 "type": "array",
@@ -1867,7 +1872,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Added to the bone's local translation, so in the parent bone's frame."
               },
               "ease_in_f": {
                 "type": "integer",
@@ -2109,7 +2115,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Model-space displacement of the root bone (converted into its parent's frame)."
               },
               "root_rot_deg": {
                 "type": "array",
@@ -2117,7 +2124,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Euler degrees [x,y,z], R = Rz*Ry*Rx (X first, then Y, then Z, about fixed axes), the rot_deg order. Applied after the root bone's base rotation, so about the root's own local axes."
               },
               "torso_tilt_deg": {
                 "type": "array",
@@ -2125,10 +2133,12 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Degrees [pitch about the rig's lateral axis, yaw about +Y, roll about the rig's forward axis], turned about those model-space axes and split over spine and chest (the root when neither exists). Order like rot_deg: lateral first, then up, then forward."
               },
               "bone_rot_deg": {
-                "type": "object"
+                "type": "object",
+                "description": "Bone name -> Euler degrees [x,y,z], R = Rz*Ry*Rx (X first, then Y, then Z, about fixed axes), the rot_deg order. Each is applied after that bone's base rotation, so about the bone's own local axes."
               },
               "ik": {
                 "type": "array",
@@ -2165,7 +2175,8 @@
                         "type": "number"
                       },
                       "minItems": 3,
-                      "maxItems": 3
+                      "maxItems": 3,
+                      "description": "Model-space point."
                     },
                     "offset": {
                       "type": "array",
@@ -2173,7 +2184,8 @@
                         "type": "number"
                       },
                       "minItems": 3,
-                      "maxItems": 3
+                      "maxItems": 3,
+                      "description": "Model-space displacement added to the rest-pose tip point (after tip_offset)."
                     },
                     "tip_offset": {
                       "type": "array",
@@ -2181,7 +2193,8 @@
                         "type": "number"
                       },
                       "minItems": 3,
-                      "maxItems": 3
+                      "maxItems": 3,
+                      "description": "Point in the tip bone's local frame (rest pose)."
                     },
                     "pole": {
                       "type": "array",
@@ -2322,7 +2335,8 @@
                 "type": "number"
               },
               "minItems": 3,
-              "maxItems": 3
+              "maxItems": 3,
+              "description": "Model-space point."
             },
             "target_keys": {
               "type": "array",
@@ -2354,7 +2368,8 @@
                     "type": "number"
                   },
                   "minItems": 3,
-                  "maxItems": 3
+                  "maxItems": 3,
+                  "description": "Point in target_actor.bone's local frame (first node without bone), in that model's own space without placement."
                 }
               },
               "required": [
@@ -2394,7 +2409,8 @@
                 "type": "number"
               },
               "minItems": 3,
-              "maxItems": 3
+              "maxItems": 3,
+              "description": "Head facing direction in model space; default: the rig's forward axis."
             },
             "from_frame": {
               "type": "integer",
@@ -2436,7 +2452,8 @@
                 "type": "number"
               },
               "minItems": 3,
-              "maxItems": 3
+              "maxItems": 3,
+              "description": "Wind velocity in m/s, model space (clip-edit bakes without actor placement)."
             },
             "warmup_s": {
               "type": "number",
@@ -3300,7 +3317,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Facing direction of the model in model space; must be horizontal (y = 0). Default: detected from the rig (toes, then head minus hips, else +Z)."
         },
         "output_json": {
           "type": "string"
@@ -3609,7 +3627,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Facing direction of the model in model space; must be horizontal (y = 0). Default: detected from the rig (toes, then head minus hips, else +Z)."
         },
         "output_json": {
           "type": "string"
@@ -3759,7 +3778,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Facing direction of the model in model space; must be horizontal (y = 0). Default: detected from the rig (toes, then head minus hips, else +Z)."
         },
         "hit_frame": {
           "type": "integer",
@@ -4272,7 +4292,8 @@
           "type": "string"
         },
         "hand_offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Grip point in the hand bone's local frame."
         },
         "prop": {
           "type": "string"
@@ -4313,7 +4334,8 @@
             "type": "number"
           },
           "minItems": 4,
-          "maxItems": 4
+          "maxItems": 4,
+          "description": "Quaternion [x,y,z,w] of the hand relative to rot_ref_node: inverse(q_ref) * q_hand, from world rotations."
         },
         "max_angle_deg": {
           "type": "number",
@@ -5478,7 +5500,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Character's left direction in the cameras' world frame, used to label left and right. Default: the front camera's image +x axis made horizontal, else (0,0,-1)."
         },
         "smooth": {
           "type": "boolean"
@@ -5597,7 +5620,8 @@
             0,
             1,
             2
-          ]
+          ],
+          "description": "Index of the up axis in the tracks' coordinates (0 x, 1 y, 2 z); default 1 for gltf_y_up data, else 2."
         },
         "output_json": {
           "type": "string"
@@ -6130,7 +6154,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Facing direction of the mesh in model space, made horizontal; default +Z. Left and right sides follow Y x front."
         },
         "landmarks": {
           "type": "object",
@@ -6520,7 +6545,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Local translation of the attached part in parent_bone's frame (scene root without parent_bone)."
               },
               "rot_deg": {
                 "type": "array",
@@ -6528,7 +6554,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Euler degrees [x,y,z], R = Rz*Ry*Rx: rotate about X first, then Y, then Z, about fixed axes (same as intrinsic Z, Y', X''); every rot_deg field uses this order. Local rotation in parent_bone's frame (scene root without parent_bone)."
               },
               "scale": {
                 "type": "array",
@@ -7032,7 +7059,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Translation of the actor placement T*R*S: p = offset + R(rot_deg) * (scale * p). Beats move the actor within it; for 6-DOF actors see flight_6dof and solver_6dof for how it composes with the solved motion."
               },
               "rot_deg": {
                 "type": "array",
@@ -7040,7 +7068,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Euler degrees [x,y,z], R = Rz*Ry*Rx: rotate about X first, then Y, then Z, about fixed axes (same as intrinsic Z, Y', X''); every rot_deg field uses this order. Rotation of the actor placement (see offset)."
               },
               "scale": {
                 "type": "array",
@@ -7048,7 +7077,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Per-axis scale along the actor's own axes, applied before rot_deg in the actor placement (see offset)."
               },
               "bounds_clamp": {
                 "$ref": "#/$defs/bounds_clamp"
@@ -7144,7 +7174,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Per-actor wind velocity in m/s, world; overrides the shot wind."
               },
               "material_keys": {
                 "$ref": "#/$defs/material_keys"
@@ -7665,7 +7696,8 @@
           }
         },
         "camera_out": {
-          "type": "string"
+          "type": "string",
+          "description": "JSON per-frame camera track: pos, target and up (world), rot_quat as a quaternion [x,y,z,w] of the camera axes (+x right, +y up, +z back; it looks along -Z), fov_deg, shake_offset. track_space unity mirrors Z."
         },
         "light_track_out": {
           "type": "string",
@@ -7818,7 +7850,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Wind velocity in m/s, world (spring chains and cloth); not turned by actor rotation."
         },
         "shell_dynamics": {
           "$ref": "#/$defs/shell_dynamics"
@@ -7857,7 +7890,8 @@
                     "type": "number"
                   },
                   "minItems": 3,
-                  "maxItems": 3
+                  "maxItems": 3,
+                  "description": "World-axes camera shift added to the damped follow motion."
                 },
                 "chase_offset": {
                   "type": "array",
@@ -7865,7 +7899,8 @@
                     "type": "number"
                   },
                   "minItems": 3,
-                  "maxItems": 3
+                  "maxItems": 3,
+                  "description": "Camera eye offset from the anchor in chase_frame axes: heading (default; +x along the actor's local X and +z along its local Z, both flattened to horizontal, +y world up), body (full actor or bone rotation) or world."
                 },
                 "look_offset": {
                   "type": "array",
@@ -7873,7 +7908,8 @@
                     "type": "number"
                   },
                   "minItems": 3,
-                  "maxItems": 3
+                  "maxItems": 3,
+                  "description": "Look target offset from the anchor, in the same chase_frame axes as chase_offset."
                 },
                 "chase_frame": {
                   "enum": [
@@ -7978,8 +8014,8 @@
               "actor": {"type": "integer", "minimum": 0},
               "bone": {"type": "string", "minLength": 1},
               "to_bone": {"type": "string", "minLength": 1},
-              "base_offset": {"$ref": "#/$defs/shot_vector"},
-              "tip_offset": {"$ref": "#/$defs/shot_vector"},
+              "base_offset": {"$ref": "#/$defs/shot_vector", "description": "Point in the bone's local frame (scaled with the bone)."},
+              "tip_offset": {"$ref": "#/$defs/shot_vector", "description": "Point in the bone's local frame (scaled with the bone)."},
               "t0": {"type": "number", "minimum": 0},
               "t1": {"type": "number", "minimum": 0},
               "trigger": {"$ref": "#/$defs/vfx_trigger"},
@@ -8143,7 +8179,7 @@
         },
         "trajectory_out": {
           "type": "string",
-          "description": "JSON path; per-frame actor pos, rot_xyzw, scale (flight_6dof actors add flight: vel_mps, mass_kg, throttle 0..1, rcs weights +X,-X,+Y,-Y,+Z,-Z) and the camera as in camera_out (pos, target, up, rot_quat, fov_deg, shake_offset). Written while rendering, with passes: [], or alone with --dry-run."
+          "description": "JSON path; per-frame actor pos (world, m), rot_xyzw (quaternion [x,y,z,w]), scale (flight_6dof actors add flight: vel_mps, mass_kg, throttle 0..1, rcs weights +X,-X,+Y,-Y,+Z,-Z) and the camera as in camera_out (pos, target, up, rot_quat, fov_deg, shake_offset). Written while rendering, with passes: [], or alone with --dry-run."
         }
       },
       "required": [
@@ -9761,7 +9797,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Facing direction of the model in model space; must be horizontal (y = 0). Default: detected from the rig (toes, then head minus hips, else +Z)."
         },
         "meters_per_unit": {
           "type": "number",
@@ -9900,7 +9937,8 @@
           "minLength": 1
         },
         "pos": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "World position; with attach_actor or attach_bone, local to that frame (pos + offset is transformed)."
         },
         "color": {
           "$ref": "#/$defs/film_linear_rgb"
@@ -9922,7 +9960,8 @@
           "minLength": 1
         },
         "offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Added to pos before the attach transform (attach-local when attached, else world)."
         },
         "cast_shadows": {
           "type": "boolean"
@@ -9938,7 +9977,8 @@
           "maximum": 2
         },
         "axis": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Tube light axis: world, or attach-local when attached (turns with the bone)."
         },
         "length": {
           "type": "number",
@@ -9957,7 +9997,8 @@
           "minLength": 1
         },
         "pos": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "World position; with attach_actor or attach_bone, local to that frame (pos + offset is transformed)."
         },
         "color": {
           "$ref": "#/$defs/film_linear_rgb"
@@ -9979,13 +10020,16 @@
           "minLength": 1
         },
         "offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Added to pos before the attach transform (attach-local when attached, else world)."
         },
         "dir": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Cone direction (default -Y): world, or attach-local when attached (turns with the bone)."
         },
         "target": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "World point to aim at, re-aimed every frame; replaces dir and is never attach-local."
         },
         "inner_deg": {
           "type": "number",
@@ -10189,8 +10233,8 @@
           "items": {
             "type": "object",
             "properties": {
-              "point": { "$ref": "#/$defs/shot_vector" },
-              "normal": { "$ref": "#/$defs/shot_vector" },
+              "point": { "$ref": "#/$defs/shot_vector", "description": "World point on the wall plane." },
+              "normal": { "$ref": "#/$defs/shot_vector", "description": "World plane normal (normalized); the actor's placement point is kept on the side it points to." },
               "margin": { "type": "number", "minimum": 0 },
               "soft_zone": { "type": "number", "minimum": 0 }
             },
@@ -10779,7 +10823,8 @@
                     "minLength": 1
                   },
                   "offset": {
-                    "$ref": "#/$defs/shot_vector"
+                    "$ref": "#/$defs/shot_vector",
+                    "description": "Point in the attach bone's local frame (actor-local without bone), projected onto the fluid plane."
                   }
                 },
                 "additionalProperties": false
@@ -10796,7 +10841,8 @@
                   "type": "number"
                 },
                 "minItems": 2,
-                "maxItems": 2
+                "maxItems": 2,
+                "description": "Vent velocity [vx, vz] in m/s along world X and Z (the fluid plane); not turned by attach."
               },
               "dose": {
                 "type": "number",
@@ -11188,10 +11234,12 @@
           "minLength": 1
         },
         "base_offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Point in the bone's local frame (scaled with the bone)."
         },
         "tip_offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Point in the bone's local frame (scaled with the bone)."
         },
         "t0": {
           "type": "number",
@@ -11311,7 +11359,8 @@
           "minimum": 0
         },
         "pos": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Emitter position, world."
         },
         "attach": {
           "type": "object",
@@ -11325,7 +11374,8 @@
               "minLength": 1
             },
             "offset": {
-              "$ref": "#/$defs/shot_vector"
+              "$ref": "#/$defs/shot_vector",
+              "description": "Offset in the attach frame: bone-local when bone is set, else actor-local (actor offset, rot_deg and scale apply)."
             }
           },
           "additionalProperties": false
@@ -11350,10 +11400,17 @@
           "maximum": 180
         },
         "dir": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Emission direction (normalized; default +Y, bolt and rain -Y). World without attach. With attach it is in the attach frame and turns with the bone or actor, like an attached spot light's dir; dir_space world keeps it world. Initial speed is not scaled by the actor. kind bolt: dir and length stay world even when attached."
+        },
+        "dir_space": {
+          "enum": ["attach", "world"],
+          "default": "attach",
+          "description": "Frame of dir for an attached emitter: attach (default, turns with the bone or actor) or world. Requires attach."
         },
         "gravity": {
-          "type": "number"
+          "type": "number",
+          "description": "Acceleration along world +Y in m/s^2 (negative falls); not turned by attach."
         },
         "drag": {
           "type": "number",
@@ -11405,7 +11462,8 @@
           "maximum": 4294967295
         },
         "normal": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Facing normal of ring and decal sprites, world (not turned by attach)."
         },
         "noise": {
           "type": "number",
@@ -11427,7 +11485,8 @@
           "minLength": 1
         },
         "target": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Bolt end point, world."
         },
         "length": {
           "type": "number",
@@ -11585,7 +11644,7 @@
           "enum": ["collision", "expire"]
         },
         "emitter": {
-          "description": "Same shape as a vfx_particles entry; spawns at the event position. For on=collision, dir defaults to the surface normal.",
+          "description": "Same shape as a vfx_particles entry; spawns at the event position. Its dir is world; for on=collision, dir defaults to the surface normal.",
           "$ref": "#/$defs/vfx_particle"
         },
         "count": {
@@ -11636,7 +11695,8 @@
           "minItems": 1
         },
         "offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Point in the trigger bone's local frame (actor-local without bone)."
         },
         "ground": {
           "type": "number"
@@ -11842,7 +11902,8 @@
           "maxItems": 2
         },
         "pos": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "World position."
         },
         "attach": {
           "type": "object",
@@ -11856,7 +11917,8 @@
               "minLength": 1
             },
             "offset": {
-              "$ref": "#/$defs/shot_vector"
+              "$ref": "#/$defs/shot_vector",
+              "description": "Point in the attach bone's local frame (actor-local without bone)."
             }
           },
           "additionalProperties": false
@@ -12330,7 +12392,8 @@
           "minLength": 1
         },
         "offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Point in the bone's local frame (actor-local without bone)."
         },
         "label": {
           "type": "string",
@@ -12396,10 +12459,12 @@
           "type": "boolean"
         },
         "offset": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Translation of the top-level model's placement; same T*R*S placement as shot actors[].offset."
         },
         "rot_deg": {
-          "$ref": "#/$defs/shot_vector"
+          "$ref": "#/$defs/shot_vector",
+          "description": "Euler degrees [x,y,z], R = Rz*Ry*Rx: rotate about X first, then Y, then Z, about fixed axes (same as intrinsic Z, Y', X''); every rot_deg field uses this order. Placement rotation of the top-level model, like shot actors[].rot_deg."
         },
         "scale": {
           "oneOf": [
@@ -12567,7 +12632,8 @@
           "maxItems": 2
         },
         "camera_out": {
-          "type": "string"
+          "type": "string",
+          "description": "JSON per-frame camera track: pos, target and up (world), rot_quat as a quaternion [x,y,z,w] of the camera axes (+x right, +y up, +z back; it looks along -Z), fov_deg, shake_offset. track_space unity mirrors Z."
         },
         "track_space": {
           "enum": [
@@ -13058,12 +13124,14 @@
         "sun_elevation_deg": {
           "type": "number",
           "minimum": -5,
-          "maximum": 90
+          "maximum": 90,
+          "description": "Degrees above the world XZ plane; the sun direction points toward the sun."
         },
         "sun_azimuth_deg": {
           "type": "number",
           "minimum": -360,
-          "maximum": 360
+          "maximum": 360,
+          "description": "Degrees from world +Z toward +X (0 = +Z, 90 = +X)."
         },
         "haze_density": {
           "type": "number",
@@ -13227,7 +13295,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "World position."
         },
         "rot_deg": {
           "type": "array",
@@ -13235,7 +13304,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Euler degrees [x,y,z], R = Rz*Ry*Rx: rotate about X first, then Y, then Z, about fixed axes (same as intrinsic Z, Y', X''); every rot_deg field uses this order. Same as actors[].rot_deg: the instance is placed as T*R*S."
         },
         "scale": {
           "oneOf": [
@@ -13337,7 +13407,8 @@
             "tilt_deg": {
               "type": "number",
               "minimum": 0,
-              "maximum": 45
+              "maximum": 45,
+              "description": "Random tilt up to this many degrees about X and Z, combined with the random yaw in the rot_deg order."
             },
             "align_to_terrain": {
               "type": "boolean"
@@ -13748,7 +13819,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Point in the bone's local frame (the actor's root bone without bone)."
         },
         "pos": {
           "type": "array",
@@ -13756,7 +13828,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "World trigger centre."
         },
         "radius": {
           "type": "number",
@@ -13833,7 +13906,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Model-space point."
         },
         "prop": {
           "type": "string",
@@ -13856,7 +13930,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Grip point in the hand bone's local frame."
         },
         "target_rotation": {
           "type": "array",
@@ -13911,7 +13986,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Surface normal for palm_clearance_cm: model space with target_pos; in the prop or socket node's local frame with prop_anchor."
         },
         "ik_weight": { "type": "number", "minimum": 0, "maximum": 1, "default": 1, "description": "Hold-window blend: 0.5 = exact per-bone slerp midpoint of original and IK pose. Below 1 the auto grip check is skipped." },
         "elbow_swivel_deg": { "type": "number", "minimum": -180, "maximum": 180, "default": 0, "description": "Rotate the elbow about the shoulder->wrist goal axis (right-hand rule), on top of pole_target or the torso auto-pole. Grip point unchanged." },
@@ -13923,7 +13999,7 @@
           "description": "Absolute local rotation [x,y,z,w] per hand-descendant bone; replaces the grip_pose target for that bone (exact at full weight).",
           "items": { "type": "object", "properties": {
             "bone": { "type": "string" },
-            "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+            "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "Quaternion [x,y,z,w]: the finger bone's local rotation (relative to its parent), replacing the pose value." }
           }, "required": ["bone", "rotation"], "additionalProperties": false }
         },
         "reach_start": {
@@ -14008,7 +14084,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Target point: model space in clip-edit, world in shot actors[].ik_targets."
         },
         "target_actor": {
           "type": "string"
@@ -14022,7 +14099,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Added to target_pos; with target_bone, a point in that bone's local frame. In shot, a target_actor without target_bone takes it actor-local; the actor placement then applies."
         },
         "pole": {
           "type": "array",
@@ -14069,7 +14147,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "World point."
         },
         "target_actor": {
           "type": "string"
@@ -14083,7 +14162,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Added to target; with target_actor, a point in target_bone's local frame (actor-local without bone) before the actor placement."
         },
         "on_trigger": {
           "type": "string"
@@ -14370,7 +14450,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Facing direction of the model in model space; must be horizontal (y = 0). Default: detected from the rig (toes, then head minus hips, else +Z)."
         },
         "dry_run": {
           "type": "boolean"
@@ -14920,7 +15001,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Model (glTF scene) space; converted to each node's mesh-local frame."
               },
               "center": {
                 "type": "array",
@@ -14936,7 +15018,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "Model (glTF scene) space; converted to each node's mesh-local frame."
               },
               "radius": {
                 "type": "number",
@@ -15176,7 +15259,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Wind in world axes (not turned by the actor)."
         },
         "wind_gust": {
           "type": "number",
@@ -15266,7 +15350,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Model space (rest pose, no actor placement)."
         },
         "gravity": {
           "type": "array",
@@ -15274,7 +15359,8 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "Model space (rest pose, no actor placement)."
         },
         "ao": {
           "type": "number",
