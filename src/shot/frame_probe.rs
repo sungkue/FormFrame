@@ -111,11 +111,12 @@ mod tests {
 
     #[test]
     fn jsonl_metrics_leave_probe_verdicts_to_probe_rs() {
-        let (img, _) = frame(true);
+        let (mut img, _) = frame(true);
+        img.rgb[..3].copy_from_slice(&[255; 3]);
         let j = metrics(0, &img);
         for key in ["purple_ratio", "halo_bleed_ratio", "probe"] {
             assert_eq!(j[key], J::Null, "{key}");
         }
-        assert!(j["plume_bright_px"].f().unwrap() > 0.0);
+        assert_eq!(j["plume_bright_px"].f().unwrap(), 1.0);
     }
 }
