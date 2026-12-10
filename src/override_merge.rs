@@ -140,7 +140,8 @@ pub fn load_overrides(list: &str, inline_scope: &str) -> R<Vec<PatchFragment>> {
     let mut frags = Vec::new();
     let mut inline = Vec::new();
     for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match item.split_once('=').filter(|_| !item.ends_with(".json")) {
+        // Any `=` makes a key=value pair, even when the value names a `.json` output file.
+        match item.split_once('=') {
             Some((k, v)) => {
                 let v = v.trim();
                 inline.push((
