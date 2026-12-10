@@ -592,11 +592,11 @@ pub(crate) fn evaluate_camera(
         focus: distance,
         ortho: projection == "ortho",
         near,
-        range: [
-            (distance - subject.radius * 1.5).max(near),
-            distance + subject.radius * 1.5,
-        ],
-    })
+        // `fit_depth` widens the empty range to the subject's bounds
+        range: [f64::INFINITY, f64::NEG_INFINITY],
+        actor_range: [0.; 2],
+    }
+    .fit_depth(subject.center, subject.radius, 0.0))
 }
 
 pub(super) fn camera(
@@ -619,6 +619,7 @@ pub(super) fn look_at(
     up: V,
     fov: f64,
     near: f64,
+    center: V,
     radius: f64,
     w: usize,
     h: usize,
@@ -649,8 +650,10 @@ pub(super) fn look_at(
         focus: distance,
         ortho: false,
         near,
-        range: [(distance - radius * 1.5).max(near), distance + radius * 1.5],
-    })
+        range: [f64::INFINITY, f64::NEG_INFINITY],
+        actor_range: [0.; 2],
+    }
+    .fit_depth(center, radius, 0.0))
 }
 
 #[derive(Clone, Debug)]
@@ -826,6 +829,7 @@ pub(crate) fn evaluate_first_person(
     cfg: &FirstPersonConfig,
     default_local_fwd: V,
     default_local_up: V,
+    center: V,
     radius: f64,
     w: usize,
     h: usize,
@@ -870,7 +874,9 @@ pub(crate) fn evaluate_first_person(
         ortho: false,
         near,
         range: [near, far],
-    })
+        actor_range: [0.; 2],
+    }
+    .fit_depth(center, radius, 0.0))
 }
 
 pub(crate) fn compute_fp_cull_masks(
