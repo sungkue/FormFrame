@@ -3708,7 +3708,7 @@ fn build_gpu_shot_setup(
         ao_strength: film.ao_strength() as f32,
         contact: film.contact(),
         floor: film.floor,
-        floor_y: film.floor_y.map(|v| v as f32),
+        floor_y: film.floor_y,
         floor_color: film.floor_color.map(|c| c.map(|v| v as f32)),
         pbr: film.pbr,
         tone: film.tone,
@@ -3794,9 +3794,9 @@ fn build_gpu_shot_setup(
             has_rgb,
             stream_readback,
             film: gpu_film,
-            center: center.a().map(|v| v as f32),
+            center,
             radius: radius as f32,
-            default_floor_y: default_floor_y as f32,
+            default_floor_y,
             meshes,
             terrain_mesh_ids,
             instance_groups,
@@ -3947,6 +3947,8 @@ fn prepare_gpu_frame(
     ext_passes: &[Arc<dyn crate::ext::PreparedRenderShot>],
 ) -> R<(crate::gpu::GpuFrameInput, Option<Image>)> {
     let time = f as f64 / fps;
+    // GPU positions are world - origin, subtracted in f64 before every f32 cast below
+    let origin = crate::gpu::render_origin(view.eye);
     let rig = view
         .lights
         .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), film.pbr));
@@ -3969,7 +3971,7 @@ fn prepare_gpu_frame(
     let local_lights = local
         .iter()
         .map(|l| crate::gpu::GpuLocalLightConfig {
-            pos: l.pos().a().map(|v| v as f32),
+            pos: (l.pos() - origin).a().map(|v| v as f32),
             color: l.color().a().map(|v| v as f32),
             intensity: l.intensity() as f32,
             range: l.range() as f32,
@@ -4010,7 +4012,8 @@ fn prepare_gpu_frame(
             let pos_norms: Vec<[f32; 6]> = positions
                 .iter()
                 .zip(normals)
-                .map(|(p, n)| {
+                .map(|(&p, n)| {
+                    let p = p - origin;
                     [
                         p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
                     ]
@@ -4127,7 +4130,13 @@ fn prepare_gpu_frame(
                     .collect();
                 let effective_paint = frame_paint.as_ref().or(a.paint.as_ref());
                 let mesh_shell_state = if a.shell_meta.is_some() && !mesh.shell_mask.is_empty() {
-                    a.shell_states.get(i).copied()
+                    a.shell_states
+                        .get(i)
+                        .map(|&st| crate::shell::ShellFrameState {
+                            // shortcut: the pivot is already f32 world (1 m steps at 2e7 m); it only scales the whip
+                            pivot: std::array::from_fn(|k| st.pivot[k] - origin.a()[k] as f32),
+                            ..st
+                        })
                 } else {
                     None
                 };
@@ -4282,7 +4291,8 @@ fn prepare_gpu_frame(
                 let pos_norms: Vec<[f32; 6]> = positions
                     .iter()
                     .zip(&norms)
-                    .map(|(p, n)| {
+                    .map(|(&p, n)| {
+                        let p = p - origin;
                         [
                             p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
                         ]
@@ -4307,8 +4317,16 @@ fn prepare_gpu_frame(
     for layer in &fluid_system.layers {
         if let Some(Some(snap)) = layer.frames.get(i) {
             let cfg = &layer.config;
-            let (verts, indices) =
+            let (mut verts, indices) =
                 crate::fluid2d::build_sheet_mesh(snap, cfg.rows, cfg.settle_y as f32);
+            // shortcut: the sheet is built in f32 world, so it keeps f32 world precision; fine for floor-sized sheets
+            let o = origin.a().map(|v| v as f32);
+            for v in &mut verts {
+                // [x, y, z, u, v]: the zip stops after xyz
+                for (c, ok) in v.iter_mut().zip(o) {
+                    *c -= ok;
+                }
+            }
             if !verts.is_empty() && !indices.is_empty() {
                 fluids.push(crate::gpu::GpuFluidDraw {
                     verts,
@@ -4319,7 +4337,7 @@ fn prepare_gpu_frame(
                     wash_steps: cfg.wash_steps.map(|v| v as f32),
                     opacity: cfg.opacity as f32,
                     standing_clear: cfg.standing_clear.map(|v| v as f32),
-                    floor_y: snap.floor_y,
+                    floor_y: snap.floor_y - o[1],
                 });
             }
         }
@@ -4363,7 +4381,7 @@ fn prepare_gpu_frame(
                 }
             });
             vfx_quads.push(crate::gpu::GpuVfxQuad {
-                points: quad.map(|p| p.a().map(|v| v as f32)),
+                points: quad.map(|p| (p - origin).a().map(|v| v as f32)),
                 colors: d.colors.map(|c| c.a().map(|v| v as f32)),
                 add: d.add,
                 noise: d.noise as f32,
@@ -4451,6 +4469,7 @@ fn prepare_gpu_frame(
         crate::gpu::GpuFrameInput {
             frame: f,
             time: vfx_t as f32,
+            origin,
             view,
             prev_view,
             actor_motions,

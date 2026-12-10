@@ -64,7 +64,12 @@ pub(super) fn dir_shadow_pass(
         .cross(key)
         .unit();
         let up = key.cross(right);
-        let region = input.view.shadow_region();
+        // meshes are relative to the render origin, so the camera region is built from the relative eye
+        let rel_view = crate::render_types::View {
+            eye: input.view.eye - input.origin,
+            ..input.view
+        };
+        let region = rel_view.shadow_region();
         let mut rlo = [f64::INFINITY; 2];
         let mut rhi = [f64::NEG_INFINITY; 2];
         for (i, axis) in [right, up].iter().enumerate() {
@@ -88,7 +93,7 @@ pub(super) fn dir_shadow_pass(
         }
         for ig in shot.inst_groups.iter().filter(|ig| ig.cast_shadows) {
             for sp in &ig.shadow_spheres {
-                let p = V(f64::from(sp[0]), f64::from(sp[1]), f64::from(sp[2]));
+                let p = V(f64::from(sp[0]), f64::from(sp[1]), f64::from(sp[2])) - input.origin;
                 let rad = f64::from(sp[3]);
                 let x = p.dot(right);
                 let y = p.dot(up);
@@ -179,6 +184,11 @@ pub(super) fn dir_shadow_pass(
             gl.u3f(sh_inst, "u_axis_u", up.a().map(|v| v as f32));
             gl.u3f(sh_inst, "u_axis_k", key.a().map(|v| v as f32));
             gl.u3f(sh_inst, "u_origin_lo", lo.map(|v| v as f32));
+            gl.u3f(
+                sh_inst,
+                "u_render_origin",
+                input.origin.a().map(|v| v as f32),
+            );
             gl.u2f(sh_inst, "u_scale", [scale[0] as f32, scale[1] as f32]);
             gl.u2f(sh_inst, "u_size_span", [sz as f32, z_span as f32]);
             gl.u1i(sh_inst, "u_base_tex", 0);

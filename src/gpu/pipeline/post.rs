@@ -593,7 +593,9 @@ fn post_motion_blur(
         gl.u1i(mb_prog, "u_rt1", 1);
         gl.u1i(mb_prog, "u_rt4", 2);
         gl.u2f(mb_prog, "u_size", [w as f32, h as f32]);
-        gl.u3f(mb_prog, "u_cur_eye", input.view.eye.a().map(|v| v as f32));
+        // both eyes relative to this frame's render origin: their difference keeps f64 precision
+        let rel = |eye: V| (eye - input.origin).a().map(|v| v as f32);
+        gl.u3f(mb_prog, "u_cur_eye", rel(input.view.eye));
         gl.u3f(
             mb_prog,
             "u_cur_right",
@@ -603,7 +605,7 @@ fn post_motion_blur(
         gl.u3f(mb_prog, "u_cur_back", input.view.back.a().map(|v| v as f32));
         gl.u1f(mb_prog, "u_cur_focal", focal_res);
         gl.u1i(mb_prog, "u_cur_ortho", i32::from(input.view.ortho));
-        gl.u3f(mb_prog, "u_prev_eye", prev_v.eye.a().map(|v| v as f32));
+        gl.u3f(mb_prog, "u_prev_eye", rel(prev_v.eye));
         gl.u3f(mb_prog, "u_prev_right", prev_v.right.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_prev_up", prev_v.up.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_prev_back", prev_v.back.a().map(|v| v as f32));
