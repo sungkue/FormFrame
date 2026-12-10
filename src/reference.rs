@@ -12,7 +12,7 @@ use std::{
     process::{Command, Stdio},
 };
 pub(crate) fn timestamps(path: &Path) -> R<Vec<f64>> {
-    let mut p = Command::new("ffprobe")
+    let mut p = Command::new(crate::render_types::ffprobe())
         .args([
             "-v",
             "error",
@@ -139,7 +139,7 @@ pub fn review(j: &J) -> R<J> {
     };
     let rows = selected.len().div_ceil(cols);
     let mut png = Png::new(Path::new(j["output"].s()?), cols * side, rows * side)?;
-    let mut proc=Command::new("ffmpeg").args(["-hide_banner","-loglevel","error","-nostdin","-threads","1","-i"]).arg(path).args(["-map","0:v:0","-an","-sn","-vf",&format!("scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2"),"-filter_threads","1","-threads","1","-fps_mode","passthrough","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let mut proc=Command::new(crate::render_types::ffmpeg()).args(["-hide_banner","-loglevel","error","-nostdin","-threads","1","-i"]).arg(path).args(["-map","0:v:0","-an","-sn","-vf",&format!("scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2"),"-filter_threads","1","-threads","1","-fps_mode","passthrough","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let decoded = (|| -> R<(Vec<J>, Vec<J>)> {
         crate::system::encoder(&proc)?;
         let mut reader = BufReader::new(proc.stdout.take().ok_or("ffmpeg output")?);

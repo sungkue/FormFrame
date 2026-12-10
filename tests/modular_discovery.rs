@@ -58,7 +58,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     let (c_idx, out_idx) = run_cli(&["tool", "index", "--json"], None);
     assert_eq!(c_idx, 0, "tool index failed: {out_idx}");
     assert!(
-        out_idx.len() < 6_000,
+        out_idx.trim_end().len() <= 2_048,
         "L1 index too large: {} bytes",
         out_idx.len()
     );
@@ -87,7 +87,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     assert_eq!(dom.get("doc").as_str(), "docs/ai/modeling.md");
     assert_eq!(dom.get("ops").as_arr().len(), modeling_ops);
 
-    let (c_pol, out_pol) = run_cli(&["tool", "describe", "--op", "mesh-polish", "--json"], None);
+    let (c_pol, out_pol) = run_cli(&["tool", "describe", "--op", "mesh-polish", "--full", "--json"], None);
     assert_eq!(c_pol, 0, "tool describe --op mesh-polish failed: {out_pol}");
     assert!(
         out_pol.len() < 20_000,
@@ -111,6 +111,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
             "shot",
             "--fields",
             "look_preset,camera,terrain",
+            "--full",
             "--json",
         ],
         None,
@@ -127,6 +128,32 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     assert!(shot_props.contains_key("camera"));
     assert!(shot_props.contains_key("terrain"));
     assert!(!shot_props.contains_key("vfx_fluid_2d"));
+
+    // Default L3 is a one-level summary: nested fields name the dotted path that expands them.
+    let (c_act, out_act) = run_cli(&["tool", "describe", "--op", "shot", "--fields", "actors", "--json"], None);
+    assert_eq!(c_act, 0, "actors summary failed: {out_act}");
+    assert!(out_act.trim_end().len() <= 2_500, "actors summary too large: {} bytes", out_act.len());
+    let act = parse_json(&out_act);
+    let cloth = act.get("fields").get("actors").get("fields").get("cloth_sway").as_str();
+    assert!(cloth.contains("see actors.cloth_sway"), "got: {cloth}");
+
+    let (c_sub, out_sub) =
+        run_cli(&["tool", "describe", "--op", "shot", "--fields", "actors.cloth_sway", "--json"], None);
+    assert_eq!(c_sub, 0, "actors.cloth_sway failed: {out_sub}");
+    let sub = parse_json(&out_sub);
+    let sway = sub.get("fields").get("actors.cloth_sway");
+    assert!(sway.get("fields").as_obj().contains_key("material"));
+    assert!(sway.get("required").as_arr().iter().any(|r| r.as_str() == "material"));
+
+    let (c_typo, out_typo) =
+        run_cli(&["tool", "describe", "--op", "shot", "--fields", "actors.cloth_swya", "--json"], None);
+    assert_ne!(c_typo, 0);
+    assert!(out_typo.contains("actors.cloth_sway"), "missing suggestion: {out_typo}");
+
+    let (c_top, out_top) = run_cli(&["tool", "describe", "--op", "shot", "--json"], None);
+    assert_eq!(c_top, 0, "shot summary failed: {out_top}");
+    assert!(out_top.len() < 8_000, "shot summary too large: {} bytes", out_top.len());
+    assert!(parse_json(&out_top).get("schema").get("fields").as_obj().contains_key("actors"));
 
     let (c_ds, out_ds) = run_cli(
         &["tool", "describe", "--domain", "modeling", "--json"],

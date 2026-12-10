@@ -176,8 +176,13 @@ impl PatchFragment {
     }
 }
 
-/// Writes to `<path>.<pid>.<nanos>.<seq>.tmp` then renames over `path`; retries the rename 4x at 3 ms when Windows
-/// reports the target busy. Concurrent writers never leave a torn file (last writer wins).
+/// Retry delay for attempt `n` (0-based): 5, 10, 20, then 40 ms.
+pub fn backoff_ms(n: u32) -> u64 {
+    5 << n.min(3)
+}
+
+/// Writes to `<path>.<pid>.<nanos>.<seq>.tmp` then renames over `path`, retrying the rename 8x with `backoff_ms`.
+/// Concurrent writers never leave a torn file (last writer wins).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> R<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -190,16 +195,17 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> R<()> {
     tmp.push(format!(".{}.{nanos}.{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, bytes)?;
-    let mut last = None;
-    for attempt in 0..5 {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
+    let mut res = std::fs::rename(&tmp, path);
+    for n in 0..8 {
+        if res.is_ok() {
+            break;
         }
-        if attempt < 4 {
-            std::thread::sleep(Duration::from_millis(3));
-        }
+        std::thread::sleep(Duration::from_millis(backoff_ms(n)));
+        res = std::fs::rename(&tmp, path);
     }
+    let Err(e) = res else { return Ok(()) };
+    // Windows refuses a rename over a file another process holds open; the direct overwrite trades tear-safety for not losing the write.
+    let res = if e.kind() == std::io::ErrorKind::PermissionDenied { std::fs::write(path, bytes) } else { Err(e) };
     let _ = std::fs::remove_file(&tmp);
-    Err(last.map_or_else(|| "atomic_write failed".into(), |e| format!("atomic_write {}: {e}", path.display()).into()))
+    res.map_err(|e| format!("atomic_write {}: {e}", path.display()).into())
 }

@@ -1,5 +1,6 @@
 //! `serve`-resident GPU asset store + auto hardware H.264 encoder.
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -177,13 +178,10 @@ pub fn pick_h264_encoder(
     encoders_listing: &str,
     works: &mut dyn FnMut(&str) -> bool,
 ) -> &'static [&'static str] {
-    let listed = |name: &str| {
-        encoders_listing
-            .lines()
-            .any(|l| l.split_whitespace().nth(1) == Some(name))
-    };
     for &(args, hw) in CHAIN {
-        if listed(args[0]) && (!hw || works(args[0])) {
+        if crate::render_types::lists_encoder(encoders_listing, args[0])
+            && (!hw || works(args[0]))
+        {
             return args;
         }
     }
@@ -191,16 +189,22 @@ pub fn pick_h264_encoder(
 }
 
 /// Real tiny encode; true when ffmpeg exits successfully within ~10 s.
+/// Frames come raw on stdin because minimal ffmpeg builds lack the lavfi input.
 fn probe_encoder(name: &str) -> bool {
-    let child = Command::new("ffmpeg")
-        .args(["-nostdin", "-hide_banner", "-v", "error", "-f", "lavfi", "-i"])
-        .arg("color=c=black:s=256x256:r=30")
+    let child = Command::new(crate::render_types::ffmpeg())
+        .args(["-hide_banner", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p"])
+        .args(["-s", "256x256", "-r", "30", "-i", "-"])
         .args(["-frames:v", "2", "-c:v", name, "-f", "null", "-"])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
     let Ok(mut child) = child else { return false };
+    let mut stdin = child.stdin.take().unwrap();
+    // writer thread: a hung ffmpeg would block a direct write and defeat the timeout below
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(&[0u8; 2 * 256 * 256 * 3 / 2]);
+    });
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -221,7 +225,7 @@ fn probe_encoder(name: &str) -> bool {
 pub fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
     static CHOSEN: OnceLock<&'static [&'static str]> = OnceLock::new();
     CHOSEN.get_or_init(|| {
-        let out = Command::new("ffmpeg")
+        let out = Command::new(crate::render_types::ffmpeg())
             .args(["-nostdin", "-hide_banner", "-encoders"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())

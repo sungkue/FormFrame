@@ -213,7 +213,7 @@ pub fn suggest_closest<'a>(
     best.map(|(_, c)| c).or(substr_match)
 }
 
-/// L1 discovery: compact overview of all 6 domains, 40 ops, and 3-tier commands.
+/// L1 discovery: compact (<= 2 KB) overview of the 6 domains, their ops and workflows, and the next commands.
 pub fn index() -> R<J> {
     let s = schema();
     let reg = crate::ext::current();
@@ -229,93 +229,39 @@ pub fn index() -> R<J> {
                 ops.push(st(eo.op));
             }
         }
-        let op_count = ops.len();
         obj([
             ("id", st(d.id)),
-            ("title", st(d.title)),
-            ("summary", st(d.summary)),
-            ("op_count", num(op_count)),
             ("ops", arr(ops)),
-            ("doc", st(d.doc)),
             ("workflows", arr(d.workflows.iter().map(|w| st(w)))),
-            (
-                "next",
-                st(&format!("formframe tool domain {} --json", d.id)),
-            ),
         ])
     });
-    let quick_routing = [
-        (
-            "Procedural sword/prop + 5-stage polish/bake QA",
-            "modeling",
-            "master_modeling",
-        ),
-        (
-            "High-poly to UV low-poly + PBR texture bake",
-            "modeling",
-            "retopo_bake",
-        ),
-        (
-            "Static GLB auto-skeleton + geodesic skinning",
-            "rigging",
-            "auto_rig_and_inspect",
-        ),
-        (
-            "2D multiview tracks -> 3D clip retarget + score",
-            "motion",
-            "multiview_mocap",
-        ),
-        (
-            "Markerless video -> 3D silhouette capture",
-            "motion",
-            "silhouette_mocap",
-        ),
-        (
-            "PBR/cine_*/terrain/clouds CPU or GPU render",
-            "lookdev",
-            "cinematic_shot",
-        ),
-        (
-            "Weapon trails, particles, hitstop & ink VFX",
-            "lookdev",
-            "vfx_action_shot",
-        ),
-        (
-            "Beat detection -> framing QA -> multi-shot edit",
-            "cinematic",
-            "beat_sync_cutscene",
-        ),
-        (
-            "Conditional async batch DAG with job-wait",
-            "pipeline",
-            "async_qa_gated_batch",
-        ),
+    let routes: BTreeMap<String, J> = [
+        ("master_modeling", "Procedural sword/prop + 5-stage polish/bake QA"),
+        ("retopo_bake", "High-poly to UV low-poly + PBR texture bake"),
+        ("auto_rig_and_inspect", "Static GLB auto-skeleton + geodesic skinning"),
+        ("multiview_mocap", "2D multiview tracks -> 3D clip retarget + score"),
+        ("silhouette_mocap", "Markerless video -> 3D silhouette capture"),
+        ("cinematic_shot", "PBR/cine_*/terrain/clouds CPU or GPU render"),
+        ("vfx_action_shot", "Weapon trails, particles, hitstop & ink VFX"),
+        ("beat_sync_cutscene", "Beat detection -> framing QA -> multi-shot edit"),
+        ("async_qa_gated_batch", "Conditional async batch DAG with job-wait"),
     ]
     .into_iter()
-    .map(|(intent, dom, tpl)| {
-        obj([
-            ("intent", st(intent)),
-            ("domain", st(dom)),
-            ("template", st(tpl)),
-        ])
-    });
+    .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))
+    .collect();
     Ok(obj([
         ("version", s["version"].clone()),
         ("total_ops", num(total_ops)),
         (
-            "protocol",
+            "next",
             arr([
-                st("L1: formframe tool index --json"),
-                st("L2: formframe tool domain <domain> --json (or read docs/ai/<domain>.md)"),
-                st("L3: formframe tool describe --op <op> [--fields a,b] [--with-result] --json"),
-                st("Template: formframe tool template <op|workflow> [--minimal] --json"),
-                st(
-                    "Full legacy dump (only if external tooling requires): formframe tool describe --json",
-                ),
+                st("formframe tool domain <id> --json (or docs/ai/<id>.md)"),
+                st("formframe tool describe --op <op> [--fields a,b.c] [--full] [--with-result] --json"),
+                st("formframe tool template <op|workflow> [--minimal] --json"),
             ]),
         ),
         ("domains", arr(domains)),
-        ("quick_routing", arr(quick_routing)),
+        ("routes", J::Obj(routes)),
     ]))
 }
 
@@ -459,8 +405,10 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
         return fail(&format!("{op}: schema properties missing"));
     };
     let valid_keys: Vec<String> = props.keys().cloned().collect();
-    for f in fields {
-        if !props.contains_key(f.as_str()) {
+    // A dotted path (`actors.material`) keeps its whole top-level field.
+    let tops: Vec<&str> = fields.iter().map(|f| f.split('.').next().unwrap_or(f)).collect();
+    for &f in &tops {
+        if !props.contains_key(f) {
             let mut msg = format!("{op}: unknown field '{f}' in --fields");
             if let Some(sugg) = suggest_closest(f, valid_keys.iter().map(String::as_str)) {
                 msg.push_str(&format!("; did you mean '{sugg}'?"));
@@ -468,7 +416,7 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
             return fail(&msg);
         }
     }
-    let wanted: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
+    let wanted: BTreeSet<&str> = tops.into_iter().collect();
     props.retain(|k, _| k == "op" || req_set.contains(k.as_str()) || wanted.contains(k.as_str()));
     Ok(cloned)
 }
@@ -542,6 +490,189 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         out.insert("result_schema".into(), rs);
     }
     out.insert("$defs".into(), minimal_defs);
+    Ok(J::Obj(out))
+}
+
+/// Follows `#/$defs/` refs; a missing def yields `null`.
+fn deref<'a>(mut node: &'a J, defs: &'a J) -> &'a J {
+    for _ in 0..8 {
+        match node["$ref"].s().ok().and_then(|r| r.strip_prefix("#/$defs/")) {
+            Some(k) => node = &defs[k],
+            None => break,
+        }
+    }
+    node
+}
+
+/// Properties of an object, of array items, or merged across oneOf/anyOf variants.
+fn props_of<'a>(node: &'a J, defs: &'a J, depth: usize) -> BTreeMap<&'a str, &'a J> {
+    let mut out = BTreeMap::new();
+    let mut n = deref(node, defs);
+    if depth > 4 {
+        return out;
+    }
+    if n["type"].s().ok() == Some("array") {
+        n = deref(&n["items"], defs);
+    }
+    if let Ok(m) = n["properties"].obj() {
+        out.extend(m.iter().map(|(k, v)| (k.as_str(), v)));
+    }
+    for key in ["oneOf", "anyOf"] {
+        for v in n[key].list().unwrap_or(&[]) {
+            for (k, p) in props_of(v, defs, depth + 1) {
+                out.entry(k).or_insert(p);
+            }
+        }
+    }
+    out
+}
+
+/// Short type name: `number`, `array<number>[3]`, `boolean|object`, `enum`, or an unresolved def name.
+fn kind(node: &J, defs: &J, depth: usize) -> String {
+    let n = deref(node, defs);
+    if depth > 3 {
+        return "..".into();
+    }
+    if *n == J::Null {
+        return node["$ref"].s().map_or("any", |r| r.trim_start_matches("#/$defs/")).to_owned();
+    }
+    if let Ok(ts) = n["type"].items() {
+        return ts.iter().filter_map(|t| t.s().ok()).collect::<Vec<_>>().join("|");
+    }
+    match n["type"].s() {
+        Ok("array") => {
+            let len = match (n["minItems"].u(), n["maxItems"].u()) {
+                (Ok(a), Ok(b)) if a == b => format!("[{a}]"),
+                _ => String::new(),
+            };
+            format!("array<{}>{len}", kind(&n["items"], defs, depth + 1))
+        }
+        Ok(t) => t.to_owned(),
+        Err(_) if n["enum"] != J::Null => "enum".into(),
+        Err(_) if n["const"] != J::Null => format!("const {}", n["const"].dump()),
+        Err(_) => {
+            let alts: Vec<String> = ["oneOf", "anyOf"]
+                .into_iter()
+                .flat_map(|k| n[k].list().unwrap_or(&[]))
+                .map(|v| kind(v, defs, depth + 1))
+                .collect();
+            if alts.is_empty() { "any".into() } else { alts.join("|") }
+        }
+    }
+}
+
+/// One-line field summary: type, nested field count (+ the `--fields` path that expands it), enum values, default.
+fn brief(node: &J, defs: &J, see: Option<String>) -> String {
+    let n = deref(node, defs);
+    let mut s = kind(node, defs, 0);
+    let count = props_of(n, defs, 0).len();
+    if count > 0 {
+        s.push_str(&match see {
+            Some(p) => format!(" ({count} fields, see {p})"),
+            None => format!(" ({count} fields)"),
+        });
+    }
+    if let Ok(vals) = n["enum"].items() {
+        let joined = vals
+            .iter()
+            .map(|v| v.s().map_or_else(|_| v.dump(), str::to_owned))
+            .collect::<Vec<_>>()
+            .join("|");
+        s.push_str(&if joined.len() <= 60 {
+            format!("{{{joined}}}")
+        } else {
+            format!("{{{} values}}", vals.len())
+        });
+    }
+    let default = if node["default"] != J::Null { &node["default"] } else { &n["default"] };
+    if *default != J::Null {
+        s.push_str(" =");
+        s.push_str(&default.dump());
+    }
+    s
+}
+
+/// One level of a field: its description/required/enum plus a [`brief`] line per sub-field.
+fn expand(node: &J, defs: &J, prefix: Option<&str>) -> J {
+    let n = deref(node, defs);
+    let item = if n["type"].s().ok() == Some("array") { deref(&n["items"], defs) } else { n };
+    let mut out = BTreeMap::new();
+    for k in ["description", "required", "enum"] {
+        let v = if n[k] != J::Null { &n[k] } else { &item[k] };
+        if *v != J::Null {
+            out.insert(k.to_owned(), v.clone());
+        }
+    }
+    let props = props_of(n, defs, 0);
+    if props.is_empty() {
+        if out.is_empty() {
+            return st(&brief(node, defs, None));
+        }
+        out.insert("type".to_owned(), st(&brief(node, defs, None)));
+    } else {
+        out.insert("type".to_owned(), st(&kind(n, defs, 0)));
+        let fields: BTreeMap<String, J> = props
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), st(&brief(v, defs, prefix.map(|p| format!("{p}{k}"))))))
+            .collect();
+        out.insert("fields".to_owned(), J::Obj(fields));
+    }
+    J::Obj(out)
+}
+
+/// Resolves a dotted `--fields` path; a segment under an array field names an item property.
+fn field_at<'a>(schema: &'a J, defs: &'a J, op: &str, path: &str) -> R<&'a J> {
+    let mut node = schema;
+    let mut walked = String::new();
+    for seg in path.split('.') {
+        let props = props_of(node, defs, 0);
+        let Some(&next) = props.get(seg) else {
+            let mut msg = format!("{op}: unknown field '{walked}{seg}' in --fields");
+            if let Some(sugg) = suggest_closest(seg, props.keys().copied()) {
+                msg.push_str(&format!("; did you mean '{walked}{sugg}'?"));
+            }
+            return fail(&msg);
+        };
+        node = next;
+        walked.push_str(seg);
+        walked.push('.');
+    }
+    Ok(node)
+}
+
+/// L3 default: one-level summary of an op's fields (or of each dotted `--fields` path); `--full` uses [`describe_op`].
+pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool) -> R<J> {
+    let full = describe_op(op, None, with_result)?;
+    let (schema, defs) = (&full["schema"], &full["$defs"]);
+    let mut out = BTreeMap::new();
+    for k in ["op", "domain", "doc"] {
+        if full[k] != J::Null {
+            out.insert(k.to_owned(), full[k].clone());
+        }
+    }
+    match fields {
+        Some(list) if !list.is_empty() => {
+            let mut picked = BTreeMap::new();
+            for path in list {
+                let node = field_at(schema, defs, op, path)?;
+                picked.insert(path.clone(), expand(node, defs, Some(format!("{path}.").as_str())));
+            }
+            if schema["required"] != J::Null {
+                out.insert("required".to_owned(), schema["required"].clone());
+            }
+            out.insert("fields".to_owned(), J::Obj(picked));
+        }
+        _ => {
+            out.insert("schema".to_owned(), expand(schema, defs, Some("")));
+        }
+    }
+    if full["result_schema"] != J::Null {
+        out.insert("result".to_owned(), expand(&full["result_schema"], defs, None));
+    }
+    out.insert(
+        "more".to_owned(),
+        st(&format!("formframe tool describe --op {op} --fields <field>[.<sub>] | --full")),
+    );
     Ok(J::Obj(out))
 }
 

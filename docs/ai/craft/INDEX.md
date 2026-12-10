@@ -1,4 +1,6 @@
 # craft 색인
+작업 하나에 카드는 최대 2개까지 연다(3개 이상 가로 탐색 금지).
+
 해당 카드 1~2개만 연다: `docs/ai/craft/<폴더>/<카드>.md`. 게이트(op 이름)를 렌더 전에 통과시킨다. S = `score` gate(`config.feet`에 발끝 본 포함). R = 무렌더 게이트 없음, 320×180 CPU `shot`의 `result.visual_readability`.
 
 | 폴더 | 키워드: 카드 → 게이트 |
@@ -7,10 +9,10 @@
 | rigging | 관절: skeleton-skin-deform, 의상·소켓: apparel-and-sockets → S |
 | motion | 타격: combat-weight-timing, 보행: locomotion-biped-quad, 대기: alive-secondary-physics → S · 모캡: mocap-retarget-cleanup → diff |
 | physics | 천·머리카락: cloth-hair-oscillation → sample · 손 접촉: contact-and-collision → S · 파편: rigid-debris-and-mass, 연기·물: fluid-smoke-and-water → R |
-| surface | 젖음·마모: pbr-aging-wetness → R · 털: fur-rug-moss → shell · 수묵·셀: npr-ink-and-cel → shot framing_qa |
+| surface | 젖음·마모: pbr-aging-wetness → R · 털: fur-rug-moss → shell · 수묵·셀: npr-ink-and-cel → shot framing_qa · 커스텀 GLSL: custom-glsl-shader → shot --dry-run |
 | cinematic | 구도: camera-lens-framing → framing-qa · 컷·박자: cut-rhythm-audio → beat-detect · 조명: lighting-depth-mood, 원경: world-terrain-atmosphere → R |
 | addins | 우주: cosmos-astrophysics → inspect · 접촉면: terra-2way-fsi → sample |
-| 밖 | 이펙트: ../vfx/GUIDE.md → R · 재단 의상: ../external-cloth.md → 없음 |
+| 밖 | 이펙트: ../vfx/GUIDE.md → R · 재단 의상: ../external-cloth.md → 없음 · 6-DOF 비행: 카드 없음 → `actors[].flight_6dof`(키 목록은 파서 `src/dynamics/flight_trajectory.rs:143-210`, `tool describe`에는 `$ref`만 있다), 결과 `flight_solve_ms` · 볼류메트릭 반해상도: `tool describe --op shot --fields volumetric_scale --json` |
 
 ## 도메인 간 중재
 1. 그립 원점: 소품은 손잡이 중심 = 원점 `(0,0,0)`, 날 = +Y. 소켓 `offset`의 기준이다(apparel-and-sockets).

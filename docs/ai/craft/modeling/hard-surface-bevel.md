@@ -1,6 +1,8 @@
 # 하드서피스 베벨 위계와 휴식면
 > 무기·소품의 파트별 차등 베벨, 파팅 음각, 칼날 예외 | op: `mesh-polish`, `mesh-qa`, `shot`, `forma` | 선행 무렌더 게이트: `mesh-qa` stage 4 `passed` + `edge_finish.worst_razor_spans[]`(상위 5개만, 3단 사각지대) | 경계: `docs/ai/modeling.md`의 5단계 루프·레시피는 반복하지 않고 가리키기만 한다.
 
+`mesh-qa` 실패 시 표준 1회 수정: `formframe mesh-polish --standalone --json polish.json`(`{"op":"mesh-polish","model":"in.glb","output":"in_pol.glb","mode":"auto"}`) → 같은 `stage`·`style`로 `mesh-qa` 재실행. 남은 `failed_checks`는 4단 축 A 첫째 공식(원기둥·원뿔 파트 `sdf_fillet`)으로 간다. (실측 `raw_forma.glb` stage 4: SLIVER 48개·RAZOR·NOISY·UV_OVERLAP → `mode:"auto"` 1회 뒤 RAZOR·NOISY·UV는 풀렸지만 SLIVER는 300개 3.0%로 늘었다.)
+
 계측: H = 물체 높이(키트 `sword.glb` 1.03 m), T = 파트 최소 두께, S = 파트 최대 변, vox = S / `sdf_resolution`(`src/mesh_polish.rs:1466-1467`). bevel_px = `bevel_radius` × (세로 px / 2) / tan(`fov_deg`/2) / 카메라 거리, 거꾸로 1 px를 내는 반경 = 거리 × tan(`fov_deg`/2) / (세로 px / 2). 지표는 `mesh-qa` 응답의 `edge_finish.razor_edge_ratio`(razor 변 길이 / 전체 변 길이, `src/mesh_qa.rs:535`), `edge_finish.razor_edge_count`, `detail_hierarchy.rest_pct`, `gate.failed_checks`.
 
 ## 1단 — 의도 스위치 (3D Creative Coordinates)

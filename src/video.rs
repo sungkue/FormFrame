@@ -118,7 +118,7 @@ fn nearest(pts: &[f64], t: f64) -> usize {
 impl Video {
     pub fn dimensions(path: &Path) -> R<(usize, usize)> {
         let info = crate::system::child_output(
-            Command::new("ffprobe")
+            Command::new(crate::render_types::ffprobe())
                 .args([
                     "-v",
                     "error",
@@ -184,7 +184,7 @@ impl Video {
             "crop={cw}:{h}:{x}:0:exact=1,scale={sw}:{sh},format=rgb24,pad={size}:{size}:{}:{}",
             pad.0, pad.1
         );
-        let mut process = Command::new("ffmpeg")
+        let mut process = Command::new(crate::render_types::ffmpeg())
             .args([
                 "-nostdin",
                 "-v",

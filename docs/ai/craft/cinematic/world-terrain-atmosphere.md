@@ -107,6 +107,9 @@ H = 1.70 m, R = `terrain.radius`(alpine 2,600 m). fg·luma 정의는 `lighting-d
 {"op":"shot","actors":[{"model":"hero_sword.glb","clip":"Idle"}],"frame":0,"output":"wt_axisb.png","width":320,"height":180,"quality":"high","renderer":"gpu","passes":["rgb","mask","depth"],"tonemap_mode":"hable","contact_shadows":false,"terrain":{"preset":"alpine"},"camera":{"pos":[2.0,2.4,5.0],"target":[0,0.8,0],"fov_deg":40},"atmosphere":{"sun_elevation_deg":13,"sun_azimuth_deg":-145,"haze_density":0.001,"clouds":{"coverage":0.35}},"light_keys":[{"frame":0,"key_dir":[-0.559,0.225,-0.798],"key_color":[0.734,0.53,0.273],"key_intensity":1.6,"fill_intensity":0,"rim_intensity":0,"ambient":[0.02,0.022,0.026]}],"spot_lights":[{"id":"key","pos":[1.8,3.0,2.0],"target":[0,1.1,0],"intensity":20,"range":8,"inner_deg":10,"outer_deg":20,"cast_shadows":true}],"material_overrides":[{"match":"*","rim_light":{"strength":1.6,"power":2.6,"backlit":0.65}}]}
 ```
 
+복합 씬(지형·하늘 + 인물 + VFX)은 `scene.json`을 고치지 않고 요소별로 셀만 패치로 뽑아 한 번에 합친다(Fork-Join, 패치는 `--out-patch`가 만든 `{"params","scope"}` 파일만 받는다):
+`formframe explore <축> --standalone --scope sky --json scene.json`(스윕, 시트) → 같은 명령에 `--pick-cell N --out-patch a.json`(렌더 없이 셀 패치. 같은 `--scope` 스윕이 먼저 없으면 "no explore cell" 오류). 요소마다 `--scope`·패치 이름만 바꿔 b.json → `formframe shot --standalone --scope join --override a.json,b.json --json scene.json`. 결과의 `merge_conflicts`(두 패치가 같은 키를 고침)만 확인한다.
+
 2패스: `wt_final.png`와 `_depth.png`를 한 번 연다. (1) 머리·어깨가 지평선 위 하늘에 걸렸는가. (2) 먼 능선이 하늘과 구분되며 가까운 언덕보다 흐린가. 먼 띠가 한 색이면 `aerial_fog`가 원인이다. (3) 지형에 계단 띠가 있으면 `contact_shadows`만 끄고 다시 렌더한다. 사라지면 접촉 그림자, 남으면 그림자 맵(`src/shot/camera.rs:177`)이 원인이다.
 
 > 검증: 2026-12-09, `shot` GPU. 게이트 320×180 fg 0.325, Q 0.361. 최종 1280×720 fg 0.302, Q 0.365. 축 B fg 0.324. `aerial_fog:true` Q 0.056. `far_end` 3,000 m Q 0.286. `contact_shadows:true` fg 0.363, Q 0.320. 능선 스캐터(norun, 별도 실행) 640×360 fg 0.295.

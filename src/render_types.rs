@@ -1,5 +1,7 @@
 use crate::{R, fail, json::*, math::*};
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 mod lighting;
 mod view;
 pub use lighting::{EnvSource, Environment, LocalLight, LocalLights};
@@ -254,10 +256,65 @@ pub fn dimensions(w: usize, h: usize) -> R<()> {
     }
     Ok(())
 }
+/// True when an `ffmpeg -encoders` listing has encoder `enc`.
+pub(crate) fn lists_encoder(listing: &str, enc: &str) -> bool {
+    listing
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some(enc))
+}
+/// Index of the ffmpeg to use among PATH candidates' `-encoders` listings, in PATH order:
+/// first with h264_nvenc, else first with libx264, else the first one.
+fn pick_ffmpeg(listings: &[String]) -> Option<usize> {
+    let with = |enc| listings.iter().position(|l| lists_encoder(l, enc));
+    with("h264_nvenc")
+        .or_else(|| with("libx264"))
+        .or((!listings.is_empty()).then_some(0))
+}
+/// `(ffmpeg, ffprobe)` chosen once per process. The first PATH ffmpeg can be a minimal build
+/// without hardware encoders, so PATH is scanned for the most capable one unless
+/// `FORMFRAME_FFMPEG` names it; ffprobe is its sibling when present.
+fn ff_tools() -> &'static (PathBuf, PathBuf) {
+    static TOOLS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let ffmpeg = match std::env::var_os("FORMFRAME_FFMPEG") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let found: Vec<PathBuf> =
+                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                        .map(|d| d.join(exe("ffmpeg")))
+                        .filter(|p| p.is_file())
+                        .collect();
+                let listings: Vec<String> = found
+                    .iter()
+                    .map(|p| {
+                        Command::new(p)
+                            .args(["-nostdin", "-hide_banner", "-encoders"])
+                            .stdin(Stdio::null())
+                            .stderr(Stdio::null())
+                            .output()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                pick_ffmpeg(&listings).map_or_else(|| "ffmpeg".into(), |i| found[i].clone())
+            }
+        };
+        let sibling = ffmpeg.with_file_name(exe("ffprobe"));
+        let ffprobe = if sibling.is_file() { sibling } else { "ffprobe".into() };
+        (ffmpeg, ffprobe)
+    })
+}
+pub fn ffmpeg() -> &'static Path {
+    &ff_tools().0
+}
+pub fn ffprobe() -> &'static Path {
+    &ff_tools().1
+}
 /// `-c:v` args for `name`; `"h264"` is the auto chooser (probed hardware encoder, else libx264).
 pub fn codec(name: &str) -> R<&'static [&'static str]> {
     let query_encoders = || -> R<String> {
-        let info = crate::system::child_output(Command::new("ffmpeg").args([
+        let info = crate::system::child_output(Command::new(ffmpeg()).args([
             "-nostdin",
             "-hide_banner",
             "-encoders",
@@ -267,16 +324,11 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
         }
         Ok(String::from_utf8_lossy(&info.stdout).into_owned())
     };
-    let has_encoder = |encoders: &str, enc: &str| {
-        encoders
-            .lines()
-            .any(|l| l.split_whitespace().nth(1) == Some(enc))
-    };
     match name {
         "h264" => Ok(crate::gpu::resident_cache::resolve_optimal_h264_encoder()),
         "h264_nvenc" => {
             let encoders = query_encoders()?;
-            if has_encoder(&encoders, "h264_nvenc") {
+            if lists_encoder(&encoders, "h264_nvenc") {
                 Ok(&["h264_nvenc", "-preset", "p4", "-cq", "20"])
             } else {
                 fail("requested encoder 'h264_nvenc' is unavailable in ffmpeg")
@@ -284,7 +336,7 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
         }
         "h264_mf" => {
             let encoders = query_encoders()?;
-            if has_encoder(&encoders, "h264_mf") {
+            if lists_encoder(&encoders, "h264_mf") {
                 Ok(&["h264_mf", "-rate_control", "quality", "-quality", "80"])
             } else {
                 fail("requested encoder 'h264_mf' is unavailable in ffmpeg")
@@ -292,7 +344,7 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
         }
         "h264_videotoolbox" => {
             let encoders = query_encoders()?;
-            if has_encoder(&encoders, "h264_videotoolbox") {
+            if lists_encoder(&encoders, "h264_videotoolbox") {
                 Ok(&["h264_videotoolbox", "-q:v", "65"])
             } else {
                 fail("requested encoder 'h264_videotoolbox' is unavailable in ffmpeg")
@@ -300,7 +352,7 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
         }
         "libx264" => {
             let encoders = query_encoders()?;
-            if has_encoder(&encoders, "libx264") {
+            if lists_encoder(&encoders, "libx264") {
                 Ok(&["libx264", "-crf", "20"])
             } else {
                 fail("requested encoder 'libx264' is unavailable in ffmpeg")
@@ -312,6 +364,19 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
 #[cfg(test)]
 mod encoder_tests {
     use super::*;
+    #[test]
+    fn pick_ffmpeg_prefers_nvenc_then_libx264_then_first() {
+        let l = |encs: &[&str]| -> String {
+            encs.iter().map(|e| format!(" V....D {e}  desc\n")).collect()
+        };
+        let minimal = l(&["h264_mf", "mpeg4"]);
+        let x264 = l(&["libx264"]);
+        let full = l(&["libx264", "h264_nvenc"]);
+        assert_eq!(pick_ffmpeg(&[minimal.clone(), x264.clone(), full.clone()]), Some(2));
+        assert_eq!(pick_ffmpeg(&[minimal.clone(), x264]), Some(1));
+        assert_eq!(pick_ffmpeg(&[minimal, String::new()]), Some(0));
+        assert_eq!(pick_ffmpeg(&[]), None);
+    }
     #[test]
     fn light_keys_carry_forward_omitted_directional_properties() {
         let base = Lights::preset(Style::legacy(), 1., Tr::default().mat(), true);
