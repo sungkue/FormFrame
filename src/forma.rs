@@ -494,11 +494,13 @@ pub fn cli(args: &[String]) -> R<()> {
         .filter(|a| !matches!(a.as_str(), "--compact" | "--summary"))
         .cloned()
         .collect();
+    // help anywhere (`forma eval --help`) answers before any stdin is read
     if forwarded.is_empty()
         || matches!(
             forwarded[0].as_str(),
-            "help" | "-h" | "--help" | "version" | "-V" | "--version" | "spec"
+            "help" | "version" | "-V" | "--version" | "spec"
         )
+        || forwarded.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
     {
         let status = Command::new(binary()?).args(&forwarded).status()?;
         std::process::exit(status.code().unwrap_or(1));
