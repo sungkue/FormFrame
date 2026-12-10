@@ -292,6 +292,47 @@ fn typo_and_validation_errors_suggest_closest_field_and_op_command() {
 }
 
 #[test]
+fn unknown_describe_fields_say_where_they_are_and_fail_together() {
+    let (code, out) = run_cli(
+        &[
+            "tool",
+            "describe",
+            "--op",
+            "shot",
+            "--fields",
+            "forma,shot_size,bevel_radius,camera.fov_dg,camera",
+            "--json",
+        ],
+        None,
+    );
+    assert_ne!(code, 0, "{out}");
+    for hint in [
+        "'forma' is an op: formframe tool describe --op forma",
+        "did you mean 'camera.shot_size'",
+        "formframe tool describe --op mesh-polish --fields bevel_radius",
+        "did you mean 'camera.fov_deg'?",
+    ] {
+        assert!(out.contains(hint), "missing {hint}: {out}");
+    }
+    // --full checks the whole dotted path, not only its first segment
+    let (code, out) = run_cli(
+        &[
+            "tool",
+            "describe",
+            "--op",
+            "shot",
+            "--fields",
+            "camera.fov_dg",
+            "--full",
+            "--json",
+        ],
+        None,
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("did you mean 'camera.fov_deg'?"), "{out}");
+}
+
+#[test]
 fn templates_and_domain_guidance_do_not_prescribe_checks() {
     for wf in ["master_modeling", "auto_rig_and_inspect", "multiview_mocap", "beat_sync_cutscene", "async_batch"] {
         let (code, out) = run_cli(&["tool", "template", wf, "--json"], None);

@@ -1,7 +1,7 @@
 use crate::{R, fail, json::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 struct DomainSpec {
@@ -117,45 +117,27 @@ const DOMAINS: &[DomainSpec] = &[
     },
 ];
 
+/// The core schema only; what this build accepts is [`crate::ext::job_schema`].
 pub fn schema() -> &'static J {
-    static SCHEMA: OnceLock<J> = OnceLock::new();
+    core_schema()
+}
+
+pub(crate) fn core_schema() -> &'static Arc<J> {
+    static SCHEMA: OnceLock<Arc<J>> = OnceLock::new();
     SCHEMA.get_or_init(|| {
-        parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json")))
-            .expect("embedded job.schema.json must parse")
+        Arc::new(
+            parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json")))
+                .expect("embedded job.schema.json must parse"),
+        )
     })
 }
 
+/// `tool describe --json`: the embedded file as is, or the merged schema when extensions are registered.
 pub fn full_schema_json() -> String {
-    let base = include_str!(concat!(env!("OUT_DIR"), "/job.schema.json"));
-    let Some(reg) = crate::ext::current() else {
-        return base.to_owned();
-    };
-    if reg.ops().is_empty() {
-        return base.to_owned();
+    match crate::ext::current() {
+        None => include_str!(concat!(env!("OUT_DIR"), "/job.schema.json")).to_owned(),
+        Some(_) => crate::ext::job_schema().dump(),
     }
-    let mut merged = schema().clone();
-    if let J::Obj(root) = &mut merged {
-        for h in reg.ops() {
-            let spec = h.spec();
-            let op_key = format!("op_{}", spec.op);
-            if let Some(J::Obj(defs)) = root.get_mut("$defs") {
-                defs.insert(op_key.clone(), spec.schema);
-                if let Some(rs) = spec.result_schema {
-                    defs.insert(format!("result_{}", spec.op), rs);
-                }
-            }
-            if let Some(J::Arr(one_of)) = root.get_mut("oneOf") {
-                let ref_str = format!("#/$defs/{op_key}");
-                if !one_of
-                    .iter()
-                    .any(|item| item["$ref"].s().ok() == Some(ref_str.as_str()))
-                {
-                    one_of.push(obj([("$ref", st(&ref_str))]));
-                }
-            }
-        }
-    }
-    merged.dump()
 }
 
 fn domain_ops(id: &str) -> impl Iterator<Item = &'static str> + '_ {
@@ -163,6 +145,20 @@ fn domain_ops(id: &str) -> impl Iterator<Item = &'static str> + '_ {
         .iter()
         .filter(move |op| op.domain == id)
         .map(|op| op.name)
+}
+
+/// A domain's built-in ops, then the registered extension ops of that domain.
+fn domain_op_names(id: &str) -> Vec<&'static str> {
+    let mut ops: Vec<&'static str> = domain_ops(id).collect();
+    if let Some(reg) = crate::ext::current() {
+        for h in reg.ops() {
+            let spec = h.spec();
+            if spec.domain == id && !ops.contains(&spec.op) {
+                ops.push(spec.op);
+            }
+        }
+    }
+    ops
 }
 
 fn find_domain(id: &str) -> Option<&'static DomainSpec> {
@@ -749,13 +745,18 @@ pub fn domain(id: &str) -> R<J> {
         }
         return fail(&msg);
     };
-    let s = schema();
+    let s = crate::ext::job_schema();
     let defs = &s["$defs"];
-    let mut ops_arr: Vec<J> = domain_ops(spec.id)
+    let ops_arr: Vec<J> = domain_op_names(spec.id)
+        .into_iter()
         .map(|op| {
             let op_def = &defs[format!("op_{op}").as_str()];
             let res_def = &defs[format!("result_{op}").as_str()];
-            let desc = op_def["description"].s().unwrap_or("");
+            let summary = match crate::ops::lookup(op) {
+                Some(crate::ops::Op::Ext(h)) => h.spec().summary,
+                _ => "",
+            };
+            let desc = op_def["description"].s().unwrap_or(summary);
             let required = op_def["required"].list().unwrap_or(&[]);
             let key_fields: Vec<J> = op_def["properties"]
                 .obj()
@@ -783,44 +784,6 @@ pub fn domain(id: &str) -> R<J> {
             ])
         })
         .collect();
-    if let Some(reg) = crate::ext::current() {
-        for h in reg.ops() {
-            let cs = h.spec();
-            if cs.domain != id || domain_ops(spec.id).any(|op| op == cs.op) {
-                continue;
-            }
-            let op_def = &cs.schema;
-            let desc = op_def["description"].s().unwrap_or(cs.summary);
-            let required = op_def["required"].list().unwrap_or(&[]);
-            let key_fields: Vec<J> = op_def["properties"]
-                .obj()
-                .map(|m| {
-                    m.keys()
-                        .filter(|k| k.as_str() != "op")
-                        .map(|k| st(k))
-                        .collect()
-                })
-                .unwrap_or_default();
-            ops_arr.push(obj([
-                ("op", st(cs.op)),
-                ("description", st(desc)),
-                ("required", arr(required.iter().cloned())),
-                ("key_fields", arr(key_fields)),
-                ("has_result_schema", J::Bool(cs.result_schema.is_some())),
-                (
-                    "describe_cmd",
-                    st(&format!("formframe tool describe --op {} --json", cs.op)),
-                ),
-                (
-                    "template_cmd",
-                    st(&format!(
-                        "formframe tool template {} --minimal --json",
-                        cs.op
-                    )),
-                ),
-            ]));
-        }
-    }
     let mut card = obj([
         ("id", st(spec.id)),
         ("title", st(spec.title)),
@@ -897,35 +860,104 @@ fn shake_defs(roots: &[&J], all_defs: &BTreeMap<String, J>) -> J {
     J::Obj(minimal)
 }
 
-fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
-    let mut cloned = op_def.clone();
-    let req_set: BTreeSet<String> = cloned["required"]
-        .list()
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|v| v.s().ok().map(str::to_owned))
-        .collect();
-    let J::Obj(props) = &mut cloned["properties"] else {
-        return fail(&format!("{op}: schema properties missing"));
+/// Schema nodes that leave a value's shape unstated, as `<JSON pointer>: <what is missing>`: a node
+/// with no constraint at all (`{}`, or a description only), an array without `items`, an object with
+/// neither `properties` nor an `additionalProperties` schema. A description that says `free-form`
+/// marks a value that is open on purpose; it does not excuse a `$ref` to a def the schema lacks
+/// (an extension def left behind by a merge). Checks the defs whose key passes `root` and every def they
+/// reference: `|k| k.starts_with("op_")` covers all job inputs, `|_| true` the results as well. Works
+/// on any schema, e.g. `crate::ext::job_schema()` with an extension registry installed.
+pub fn schema_gaps(schema: &J, root: impl Fn(&str) -> bool) -> Vec<String> {
+    let Ok(defs) = schema["$defs"].obj() else {
+        return Vec::new();
     };
-    let valid_keys: Vec<String> = props.keys().cloned().collect();
-    // A dotted path (`actors.material`) keeps its whole top-level field.
-    let tops: Vec<&str> = fields
+    let roots: Vec<&J> = defs
         .iter()
-        .map(|f| f.split('.').next().unwrap_or(f))
+        .filter(|(k, _)| root(k.as_str()))
+        .map(|(_, d)| d)
         .collect();
-    for &f in &tops {
-        if !props.contains_key(f) {
-            let mut msg = format!("{op}: unknown field '{f}' in --fields");
-            if let Some(sugg) = suggest_closest(f, valid_keys.iter().map(String::as_str)) {
-                msg.push_str(&format!("; did you mean '{sugg}'?"));
+    let mut keys: BTreeSet<String> = defs.keys().filter(|k| root(k.as_str())).cloned().collect();
+    if let J::Obj(reached) = shake_defs(&roots, defs) {
+        keys.extend(reached.into_keys());
+    }
+    let mut gaps = Vec::new();
+    for k in &keys {
+        gap_walk(&defs[k], &format!("#/$defs/{k}"), defs, &mut gaps);
+    }
+    gaps
+}
+
+fn gap_walk(n: &J, at: &str, defs: &BTreeMap<String, J>, gaps: &mut Vec<String>) {
+    const ANNOTATIONS: [&str; 6] = [
+        "description",
+        "default",
+        "examples",
+        "title",
+        "$comment",
+        "deprecated",
+    ];
+    let Ok(m) = n.obj() else {
+        return;
+    };
+    let has = |k: &str| m.contains_key(k);
+    if let Ok(r) = n["$ref"].s()
+        && !r
+            .strip_prefix("#/$defs/")
+            .is_some_and(|k| defs.contains_key(k))
+    {
+        gaps.push(format!("{at}: $ref {r} names no def of this schema"));
+    }
+    let types: Vec<&str> = match &n["type"] {
+        J::Arr(ts) => ts.iter().filter_map(|t| t.s().ok()).collect(),
+        t => t.s().into_iter().collect(),
+    };
+    let shaped_object = n["properties"].obj().is_ok()
+        || n["additionalProperties"].obj().is_ok()
+        || n["additionalProperties"] == J::Bool(false)
+        || ["patternProperties", "oneOf", "anyOf", "allOf"]
+            .into_iter()
+            .any(has);
+    let gap = if m
+        .keys()
+        .all(|k| ANNOTATIONS.contains(&k.as_str()) || k.starts_with("x-"))
+    {
+        Some("no type, $ref, enum or other constraint")
+    } else if types.contains(&"array") && !has("items") && !has("prefixItems") {
+        Some("array without items")
+    } else if types.contains(&"object") && !shaped_object {
+        Some("object without properties or an additionalProperties schema")
+    } else {
+        None
+    };
+    let free = n["description"]
+        .s()
+        .is_ok_and(|d| d.to_ascii_lowercase().contains("free-form"));
+    if let Some(g) = gap
+        && !free
+    {
+        gaps.push(format!("{at}: {g}"));
+    }
+    for (k, v) in m {
+        match (k.as_str(), v) {
+            ("properties" | "patternProperties" | "$defs", J::Obj(children)) => {
+                for (ck, c) in children {
+                    gap_walk(c, &format!("{at}/{k}/{ck}"), defs, gaps);
+                }
             }
-            return fail(&msg);
+            ("oneOf" | "anyOf" | "allOf" | "prefixItems" | "items", J::Arr(list)) => {
+                for (i, c) in list.iter().enumerate() {
+                    gap_walk(c, &format!("{at}/{k}/{i}"), defs, gaps);
+                }
+            }
+            (
+                "items" | "additionalProperties" | "not" | "if" | "then" | "else" | "contains",
+                J::Obj(_),
+            ) => {
+                gap_walk(v, &format!("{at}/{k}"), defs, gaps);
+            }
+            _ => {}
         }
     }
-    let wanted: BTreeSet<&str> = tops.into_iter().collect();
-    props.retain(|k, _| k == "op" || req_set.contains(k.as_str()) || wanted.contains(k.as_str()));
-    Ok(cloned)
 }
 
 /// L3 discovery: tree-shaken minimal schema for a single op (optionally pruned to --fields).
@@ -933,44 +965,35 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
     if let Some(addin) = crate::ext::missing_addin(op) {
         return crate::ext::pro_required_error(addin, op);
     }
-    let s = schema();
+    let s = crate::ext::job_schema();
     let all_defs = s["$defs"].obj()?;
     let found = crate::ops::lookup(op);
-    let custom_spec = match &found {
-        Some(crate::ops::Op::Ext(h)) => Some(h.spec()),
-        _ => None,
-    };
-    let op_key = format!("op_{op}");
-    let raw_op = match (&found, custom_spec.as_ref()) {
-        (_, Some(cs)) => cs.schema.clone(),
-        (Some(_), None) => all_defs[&op_key].clone(),
-        (None, None) => {
-            let mut all_ops: Vec<String> = all_defs
-                .keys()
-                .filter_map(|k| k.strip_prefix("op_").map(str::to_owned))
-                .collect();
-            if let Some(r) = crate::ext::current() {
-                for h in r.ops() {
-                    all_ops.push(h.spec().op.to_owned());
-                }
-            }
-            let mut msg = format!("unknown op '{op}'; run: formframe tool index");
-            if let Some(sugg) = suggest_closest(op, all_ops.iter().map(String::as_str)) {
-                msg.push_str(&format!("; did you mean '{sugg}'?"));
-            }
-            return fail(&msg);
+    let Some(raw_op) = found.as_ref().and(all_defs.get(&format!("op_{op}"))) else {
+        let all_ops = all_defs.keys().filter_map(|k| k.strip_prefix("op_"));
+        let mut msg = format!("unknown op '{op}'; run: formframe tool index");
+        if let Some(sugg) = suggest_closest(op, all_ops) {
+            msg.push_str(&format!("; did you mean '{sugg}'?"));
         }
+        return fail(&msg);
     };
     let op_spec = match fields {
-        Some(list) if !list.is_empty() => prune_op_fields(&raw_op, op, list)?,
-        _ => raw_op,
-    };
-    let res_key = format!("result_{op}");
-    let res_spec = if with_result {
-        match custom_spec {
-            Some(cs) => cs.result_schema,
-            None => all_defs.get(&res_key).cloned(),
+        Some(list) if !list.is_empty() => {
+            resolve_fields(raw_op, &s["$defs"], op, list)?;
+            // A dotted path (`actors.material`) keeps its whole top-level field.
+            let tops: BTreeSet<&str> = list.iter().filter_map(|f| f.split('.').next()).collect();
+            let required = raw_op["required"].list().unwrap_or(&[]);
+            let mut pruned = raw_op.clone();
+            if let J::Obj(props) = &mut pruned["properties"] {
+                props.retain(|k, _| {
+                    k == "op" || tops.contains(k.as_str()) || required.contains(&st(k))
+                });
+            }
+            pruned
         }
+        _ => raw_op.clone(),
+    };
+    let res_spec = if with_result {
+        all_defs.get(&format!("result_{op}")).cloned()
     } else {
         None
     };
@@ -1015,7 +1038,7 @@ fn deref<'a>(mut node: &'a J, defs: &'a J) -> &'a J {
     node
 }
 
-/// Properties of an object, of array items, or merged across oneOf/anyOf variants.
+/// Properties of an object, of array items, or merged across oneOf/anyOf variants and allOf parts.
 fn props_of<'a>(node: &'a J, defs: &'a J, depth: usize) -> BTreeMap<&'a str, &'a J> {
     let mut out = BTreeMap::new();
     let mut n = deref(node, defs);
@@ -1028,7 +1051,7 @@ fn props_of<'a>(node: &'a J, defs: &'a J, depth: usize) -> BTreeMap<&'a str, &'a
     if let Ok(m) = n["properties"].obj() {
         out.extend(m.iter().map(|(k, v)| (k.as_str(), v)));
     }
-    for key in ["oneOf", "anyOf"] {
+    for key in ["oneOf", "anyOf", "allOf"] {
         for v in n[key].list().unwrap_or(&[]) {
             for (k, p) in props_of(v, defs, depth + 1) {
                 out.entry(k).or_insert(p);
@@ -1163,6 +1186,9 @@ fn field_at<'a>(schema: &'a J, defs: &'a J, op: &str, path: &str) -> R<&'a J> {
     for seg in path.split('.') {
         let props = props_of(node, defs, 0);
         let Some(&next) = props.get(seg) else {
+            if walked.is_empty() {
+                return not_a_field(op, seg, &props, defs);
+            }
             let mut msg = format!("{op}: unknown field '{walked}{seg}' in --fields");
             if let Some(sugg) = suggest_closest(seg, props.keys().copied()) {
                 msg.push_str(&format!("; did you mean '{walked}{sugg}'?"));
@@ -1174,6 +1200,70 @@ fn field_at<'a>(schema: &'a J, defs: &'a J, op: &str, path: &str) -> R<&'a J> {
         walked.push('.');
     }
     Ok(node)
+}
+
+/// Every `--fields` path of `op`; one error lists each bad path with its own hint, so a single retry
+/// can fix them all (the call fails as a whole, like validation, instead of answering in part).
+fn resolve_fields<'a>(schema: &'a J, defs: &'a J, op: &str, paths: &[String]) -> R<Vec<&'a J>> {
+    let (found, bad): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .map(|p| field_at(schema, defs, op, p))
+        .partition(Result::is_ok);
+    if bad.is_empty() {
+        return Ok(found.into_iter().flatten().collect());
+    }
+    let bad: Vec<String> = bad
+        .into_iter()
+        .filter_map(|e| e.err())
+        .map(|e| e.to_string())
+        .collect();
+    fail(&bad.join(" | "))
+}
+
+/// Why the first segment `seg` of a `--fields` path is not a field of `op`, and where it is instead:
+/// a paid add-in field, an op of its own, a field one level down, a field of other ops, or a typo.
+fn not_a_field<T>(op: &str, seg: &str, props: &BTreeMap<&str, &J>, defs: &J) -> R<T> {
+    if let Some(a) = crate::ext::missing_addin(seg) {
+        return crate::ext::pro_required_error(a, seg);
+    }
+    let mut msg = format!("{op}: unknown field '{seg}' in --fields");
+    let s = crate::ext::job_schema();
+    let ops = s["$defs"]
+        .obj()?
+        .iter()
+        .filter_map(|(k, d)| Some((k.strip_prefix("op_")?, d)));
+    let parents: Vec<String> = props
+        .iter()
+        .filter(|(_, n)| props_of(n, defs, 0).contains_key(seg))
+        .map(|(p, _)| format!("'{p}.{seg}'"))
+        .collect();
+    let owners: Vec<&str> = ops
+        .filter(|(o, d)| *o != op && d["properties"][seg] != J::Null)
+        .map(|(o, _)| o)
+        .collect();
+    if !parents.is_empty() {
+        msg.push_str(&format!("; did you mean {}?", parents.join(" or ")));
+        return fail(&msg);
+    }
+    if crate::ops::lookup(seg).is_some() {
+        msg.push_str(&format!(
+            "; '{seg}' is an op: formframe tool describe --op {seg}"
+        ));
+    } else if let [first, ..] = owners[..] {
+        let also: Vec<&str> = owners[1..].iter().take(3).copied().collect();
+        let also = if also.is_empty() {
+            String::new()
+        } else {
+            format!(" (also {})", also.join(", "))
+        };
+        msg.push_str(&format!(
+            "; '{seg}' is a field of the {first} op{also}: formframe tool describe --op {first} --fields {seg}"
+        ));
+    }
+    if let Some(sugg) = suggest_closest(seg, props.keys().copied()) {
+        msg.push_str(&format!("; did you mean '{sugg}'?"));
+    }
+    fail(&msg)
 }
 
 /// L3 default: one-level summary of an op's fields (or of each dotted `--fields` path); `--full` uses [`describe_op`].
@@ -1189,8 +1279,7 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
     match fields {
         Some(list) if !list.is_empty() => {
             let mut picked = BTreeMap::new();
-            for path in list {
-                let node = field_at(schema, defs, op, path)?;
+            for (path, node) in list.iter().zip(resolve_fields(schema, defs, op, list)?) {
                 picked.insert(
                     path.clone(),
                     expand(node, defs, Some(format!("{path}.").as_str())),
@@ -1225,48 +1314,23 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
     let Some(spec) = find_domain(id) else {
         return domain(id); // reuse exact error formatting
     };
-    let s = schema();
+    let s = crate::ext::job_schema();
     let all_defs = s["$defs"].obj()?;
     let mut root_keys = Vec::new();
     let mut op_refs = Vec::new();
-    for op in domain_ops(spec.id) {
+    for op in domain_op_names(spec.id) {
         let ok = format!("op_{op}");
         op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
-        if all_defs.contains_key(&ok) {
-            root_keys.push(ok);
-        }
+        root_keys.push(ok);
         if with_result {
-            let rk = format!("result_{op}");
-            if all_defs.contains_key(&rk) {
-                root_keys.push(rk);
-            }
+            root_keys.push(format!("result_{op}"));
         }
     }
+    root_keys.retain(|k| all_defs.contains_key(k));
     let root_refs: Vec<&J> = root_keys.iter().filter_map(|k| all_defs.get(k)).collect();
-    let shaken = shake_defs(&root_refs, all_defs);
-    let mut merged = BTreeMap::new();
+    let mut merged = shake_defs(&root_refs, all_defs);
     for k in root_keys {
-        if let Some(v) = all_defs.get(&k) {
-            merged.insert(k, v.clone());
-        }
-    }
-    if let J::Obj(sub) = shaken {
-        for (k, v) in sub {
-            merged.insert(k, v);
-        }
-    }
-    if let Some(reg) = crate::ext::current() {
-        for h in reg.ops() {
-            let cs = h.spec();
-            if cs.domain == spec.id && !domain_ops(spec.id).any(|op| op == cs.op) {
-                let ok = format!("op_{}", cs.op);
-                op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
-                merged.insert(ok, cs.schema);
-                if with_result && let Some(rs) = cs.result_schema {
-                    merged.insert(format!("result_{}", cs.op), rs);
-                }
-            }
-        }
+        merged[k.as_str()] = all_defs[&k].clone();
     }
     Ok(obj([
         ("$schema", s["$schema"].clone()),
@@ -1278,7 +1342,7 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
         ("domain", st(spec.id)),
         ("doc", st(spec.doc)),
         ("oneOf", arr(op_refs)),
-        ("$defs", J::Obj(merged)),
+        ("$defs", merged),
     ]))
 }
 
@@ -1404,7 +1468,7 @@ fn synth_value(
 }
 
 fn op_template(op: &str, minimal: bool) -> R<J> {
-    let s = schema();
+    let s = crate::ext::job_schema();
     let all_defs = s["$defs"].obj()?;
     let Some(op_def) = all_defs.get(&format!("op_{op}")) else {
         let all_ops: Vec<&str> = all_defs
