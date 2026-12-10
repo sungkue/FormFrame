@@ -9,12 +9,19 @@ const CHROMATIC_SKEW: &str = "CHROMATIC_SKEW";
 const HERO_OCCLUSION: &str = "HERO_OCCLUSION";
 const SKIRT_SPILL_EXCEEDED: &str = "SKIRT_SPILL_EXCEEDED";
 const ISOTROPIC_HALO_BLEED: &str = "ISOTROPIC_HALO_BLEED";
-const CODES: [&str; 4] = [
+pub(crate) const SUBJECT_DEFOCUSED: &str = "SUBJECT_DEFOCUSED";
+const CODES: [&str; 5] = [
     CHROMATIC_SKEW,
     HERO_OCCLUSION,
     SKIRT_SPILL_EXCEEDED,
     ISOTROPIC_HALO_BLEED,
+    SUBJECT_DEFOCUSED,
 ];
+/// Blur diameter over the subject's on-screen width (or height) at which it is lost: a blur disk at least as wide
+/// as the subject mixes every subject pixel with what lies around it, so no part keeps its full contrast or outline.
+const DEFOCUS_RATIO: f64 = 1.0;
+/// Below a 1 px radius the DOF passes leave the pixel as it is (they round to whole pixels or skip under 0.35 px).
+const MIN_BLUR_PX: f64 = 1.0;
 
 const LIT_FLOOR: f32 = 0.05;
 const SKEW_RATIO: f32 = 1.6;
@@ -71,6 +78,7 @@ const HALO_RULES: Rules = &[
     (&["falloff", "exp", "power", "sharpness"], Act::Raise),
     (&["radius"], Act::Shrink),
 ];
+const DEFOCUS_RULES: Rules = &[(&["aperture"], Act::Reduce)];
 
 fn luma(p: &[f32]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
@@ -124,10 +132,10 @@ pub fn suggest_patches(
         if out.len() >= 2 {
             break;
         }
-        let rules = if v.code == ISOTROPIC_HALO_BLEED {
-            HALO_RULES
-        } else {
-            REDUCE_RULES
+        let rules = match v.code {
+            ISOTROPIC_HALO_BLEED => HALO_RULES,
+            SUBJECT_DEFOCUSED => DEFOCUS_RULES,
+            _ => REDUCE_RULES,
         };
         let found = rules.iter().find_map(|(pats, act)| {
             params.iter().find_map(|(spec, from)| {
@@ -169,6 +177,22 @@ pub fn parse_violations(probe: &J) -> Option<Vec<ProbeViolation>> {
             })
             .collect(),
     )
+}
+
+/// `SUBJECT_DEFOCUSED` from the DOF blur radius `[x, y]` at the subject's sharpest depth and the subject's on-screen
+/// `[width, height]`, both in output pixels; score is the larger blur-diameter-to-size ratio of the two axes.
+pub fn subject_defocus(blur_px: [f64; 2], size_px: [f64; 2]) -> Option<ProbeViolation> {
+    let ratio = (0..2)
+        .map(|i| 2.0 * blur_px[i] / size_px[i].max(1.0))
+        .fold(0.0, f64::max);
+    (blur_px[0].max(blur_px[1]) >= MIN_BLUR_PX && ratio >= DEFOCUS_RATIO).then(|| ProbeViolation {
+        code: SUBJECT_DEFOCUSED,
+        score: ratio as f32,
+        detail: format!(
+            "DOF blur {:.1}x{:.1} px radius on a {:.0}x{:.0} px subject",
+            blur_px[0], blur_px[1], size_px[0], size_px[1]
+        ),
+    })
 }
 
 /// `tags` maps mask ids to pass kinds; `masks` are declared @mask specs (may be empty).
@@ -510,6 +534,43 @@ mod tests {
         let r = evaluate_frame_probe(&view, &[(1, PassTag::OpaqueHero)], &[], &[]);
         assert!(r.is_ok());
         assert_eq!(r.to_json().dump(), r#"{"probe":"ok"}"#);
+    }
+
+    #[test]
+    fn subject_defocused_when_blur_is_as_wide_as_the_subject() {
+        // a 40 px subject under a 16 px radius blur keeps a sharp core; under a 16 px blur an 11 px one is lost
+        assert_eq!(subject_defocus([16.0, 16.0], [40.0, 40.0]), None);
+        let lost = subject_defocus([16.0, 16.0], [11.0, 11.0]).unwrap();
+        assert_eq!(lost.code, SUBJECT_DEFOCUSED);
+        assert!(lost.score > 2.0, "{}", lost.score);
+        // the thin axis decides: a tall 4 px wide pole under an 8 px blur is lost
+        assert!(subject_defocus([8.0, 8.0], [4.0, 300.0]).is_some());
+        // sub-pixel blur changes nothing on screen, however small the subject
+        assert_eq!(subject_defocus([0.4, 0.4], [0.5, 0.5]), None);
+        let r = ProbeReport {
+            violations: vec![lost],
+            suggested_patches: vec![],
+        };
+        let back = parse_violations(&r.to_json()["probe"]).unwrap();
+        assert_eq!(back[0].code, SUBJECT_DEFOCUSED);
+        // the patch narrows the aperture, never an unrelated intensity
+        let spec = |name: &str| ParamSpec {
+            name: name.into(),
+            min: 0.0,
+            max: 16.0,
+            default: 2.0,
+            jnd_step: 0.25,
+            log_scale: false,
+            cost: CostTier::UniformHot,
+            auto_inferred: true,
+        };
+        let patches = suggest_patches(
+            &r.violations,
+            &[(spec("bloom.intensity"), 0.3), (spec("dof.aperture"), 2.0)],
+        );
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].param, "dof.aperture");
+        assert!(patches[0].to < patches[0].from);
     }
 
     #[test]

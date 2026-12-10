@@ -107,7 +107,16 @@ pub(super) fn report(
         result["visual_readability"] = vr;
     }
     if let Some(r) = &rendered.probe {
+        let mut r = r.clone();
+        let allow = crate::contract_types::intent_allow(j);
+        r.violations.extend(
+            subject_defocus(scene, world, cameras, renderer.is_gpu())
+                .filter(|v| !crate::contract_types::is_allowed(v.code, &allow)),
+        );
         result["probe"] = r.to_json()["probe"].clone();
+    }
+    if let Some(auto) = auto(film, cameras) {
+        result["auto"] = auto;
     }
     if let Some(tr) = vfx.effects.trigger_summary() {
         result["vfx_triggers"] = tr;
@@ -157,6 +166,85 @@ pub(super) fn report(
     cost.extend(physics.map(|e| ("physics", e)));
     crate::cost::attach(&mut result, cost);
     Ok(result)
+}
+
+/// `result.auto`: values the shot derives from fields the job may have set for another reason (a `camera.target`
+/// placed only to aim also sets the DOF focus and the shadow fit). Each entry has the first frame's `value`, the
+/// `range` over the shot when it moves, and the `source` that set it.
+fn auto(film: &Film, cameras: &Views) -> Option<J> {
+    let views = &cameras.views;
+    if views.is_empty() {
+        return None;
+    }
+    let entry = |values: Vec<f64>, source: &str| {
+        let (lo, hi) = values
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        let mut e = obj([("value", J::Num(values[0])), ("source", st(source))]);
+        if hi > lo {
+            e["range"] = nums([lo, hi]);
+        }
+        e
+    };
+    let view_source = cameras.focus_source.name();
+    let mut out = obj([]);
+    if let Some((distance, _)) = film.dof() {
+        let source = if distance.is_some() {
+            "focus_distance"
+        } else {
+            view_source
+        };
+        let focus = views.iter().map(|v| distance.unwrap_or(v.focus)).collect();
+        out["dof_focus_m"] = entry(focus, source);
+    }
+    if film.shadow > 0 {
+        out["shadow_far_m"] = entry(views.iter().map(|v| v.shadow_far()).collect(), view_source);
+    }
+    (out != obj([])).then_some(out)
+}
+
+/// `SUBJECT_DEFOCUSED` on the first frame, the frame the rest of the probe judges: the DOF blur at the sharpest
+/// depth of the camera subject against its on-screen size. None without `dof`, with the subject out of frame, or
+/// under a first-person camera (it rides on the subject).
+fn subject_defocus(
+    scene: &Scene,
+    world: &World,
+    cameras: &Views,
+    gpu: bool,
+) -> Option<crate::contract_types::ProbeViolation> {
+    let (film, view) = (&scene.film, cameras.views.first()?);
+    let (distance, _) = film.dof()?;
+    if scene.fp_cfg.active {
+        return None;
+    }
+    let ss = film.ss as f64;
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let subject = &scene.actors[cameras.subject];
+    let (start, fps) = (world.start, scene.fps);
+    for p in super::actor_samples_at(subject, start, start, fps, &world.clock, 64) {
+        let v = view.space(p);
+        if v.2 <= view.near {
+            continue;
+        }
+        let s = view.project(v);
+        for (i, x) in [s.0 / ss, s.1 / ss, v.2].into_iter().enumerate() {
+            lo[i] = lo[i].min(x);
+            hi[i] = hi[i].max(x);
+        }
+    }
+    // the part on screen is what can be lost
+    let size = [
+        hi[0].min(scene.w as f64) - lo[0].max(0.0),
+        hi[1].min(scene.h as f64) - lo[1].max(0.0),
+    ];
+    if !(size[0] > 0.0 && size[1] > 0.0) {
+        return None;
+    }
+    let focus = distance.unwrap_or(view.focus);
+    let blur = film.dof_blur_px(focus, focus.clamp(lo[2], hi[2]), gpu)?;
+    crate::probe::subject_defocus(blur, size)
 }
 
 /// Dry-run entries: what the job fields fix before any model loads (see `crate::cost`).

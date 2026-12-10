@@ -253,7 +253,7 @@
     }
   },
   "cine_golden_hour": {
-    "description": "Hable film look: full lens block (halation, streaks, motion blur, split-tone grade), warm low key (shot).",
+    "description": "Hable film look: full lens block (halation, streaks, motion blur, split-tone grade), warm low key (shot). No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -305,7 +305,7 @@
     }
   },
   "cine_anamorphic": {
-    "description": "Hable film look with stronger anamorphic streaks/ghosts and edge blur.",
+    "description": "Hable film look with stronger anamorphic streaks/ghosts and edge blur. No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -346,7 +346,7 @@
     }
   },
   "cine_storm": {
-    "description": "AgX storm look: lens block with cold grade, cold aerial_fog (shot).",
+    "description": "AgX storm look: lens block with cold grade, cold aerial_fog (shot). No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -400,7 +400,7 @@
     }
   },
   "cine_epic_exterior": {
-    "description": "Hable exterior: physical sky atmosphere with clouds, god_rays, full lens block.",
+    "description": "Hable exterior: physical sky atmosphere with clouds, god_rays, full lens block. No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,

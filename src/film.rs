@@ -328,11 +328,14 @@ impl Film {
         };
         let dof = if j["dof"] != J::Null {
             let d = &j["dof"];
-            let focus = if d["focus_actor"] != J::Null || d["focus_bone"] != J::Null {
-                None
-            } else {
-                d["focus_distance"].f().ok()
-            };
+            let on_actor = d["focus_actor"] != J::Null || d["focus_bone"] != J::Null;
+            if on_actor && d["focus_distance"] != J::Null {
+                return fail(
+                    "dof.focus_distance and dof.focus_actor/focus_bone both set the focus; keep one",
+                );
+            }
+            // without either, the shot views focus at the camera.target distance (shot/views.rs FocusSource)
+            let focus = d["focus_distance"].f().ok();
             let aperture = d["aperture"].opt_f(2.)?;
             if focus.is_some_and(|v| v <= 0.) || aperture < 0. {
                 return fail("invalid focus distance or aperture");
@@ -882,6 +885,24 @@ impl Film {
     }
     pub(crate) fn dof(&self) -> Option<(Option<f64>, f64)> {
         self.dof
+    }
+    /// DOF blur radius `[x, y]` in output pixels at `depth_m` with focus at `focus_m`, by the pass this film runs on
+    /// that renderer: the lens pass (`apply_anamorphic_dof`, DOF_ANAMORPHIC_FS) and GPU DOF_FS scale the defocus by
+    /// 8, the CPU 3x3 pass below does not. None without `dof`.
+    pub(crate) fn dof_blur_px(&self, focus_m: f64, depth_m: f64, gpu: bool) -> Option<[f64; 2]> {
+        let (_, aperture) = self.dof?;
+        let defocus = (depth_m - focus_m).abs() / depth_m.max(0.1) * aperture;
+        let lens = self
+            .lens
+            .filter(|l| l.dof_anamorphic < 0.999 || l.edge_blur > 0.0);
+        Some(match lens {
+            Some(l) => {
+                let r = (defocus * 8.0).min(if l.edge_blur > 0.0 { 24.0 } else { 16.0 });
+                [r * f64::from(l.dof_anamorphic), r]
+            }
+            None if gpu => [(defocus * 8.0).min(16.0); 2],
+            None => [defocus.min(12.0); 2],
+        })
     }
     pub(crate) fn balance(&self) -> Option<[[f32; 3]; 3]> {
         self.balance
