@@ -2,7 +2,9 @@
 //! soft reach + clavicle assist, wrist/grip-offset alignment, per-frame prop locking
 //! (`hand_to_prop` / `prop_to_hand`) and declarative finger grip poses. Legacy `ik_targets`
 //! run through the same per-frame solver. Solves only rotate joints, so bone lengths never change.
-use crate::kinematics::{axis, ik, range, turn, vec3, weight};
+use crate::kinematics::{
+    REACH_SLACK_M, axis, ik, ik_unreachable, range, reach_deficit, turn, vec3, weight,
+};
 use crate::rig::HumanoidRigMap;
 use crate::timeline::smoothstep;
 use crate::{R, fail, json::*, math::*, model::*};
@@ -582,7 +584,8 @@ fn solve(
             ik(m, p, chain, ik_goal + r, pole_dir, pole_v.is_some());
         }
     }
-    ((dist - reach).max(0.), clav)
+    let deficit = reach_deficit(x, w[c.fore].1, w[c.hand].1, x + v);
+    (deficit, clav)
 }
 
 fn to_local(m: &Model, w: &World, node: usize, t: Tr) -> Tr {
@@ -662,7 +665,7 @@ fn apply_entry(m: &Model, rig: &HumanoidRigMap, poses: &mut [Vec<Tr>], e: &Entry
                         pose[i].q.slerp(solved[i].q, wt).unit()
                     };
                 }
-                if deficit > 1e-9 {
+                if deficit > REACH_SLACK_M {
                     st.max_deficit = st.max_deficit.max(deficit);
                     st.deficit_frames.push(f);
                 }
@@ -875,7 +878,7 @@ pub(crate) fn apply_reach(
             row["unreachable_deficit_cm"] = J::Num(s.max_deficit * unit_cm);
             row["unreachable_frames"] = st(&frames);
             out.warnings.push(st(&format!(
-                "{id}: target out of reach by up to {:.2} cm on frames {frames}; clamped at full extension (no bone stretch)",
+                "{id}: target out of reach by up to {:.2} cm on frames {frames}; clamped at full extension or its fold limit (no bone stretch)",
                 s.max_deficit * unit_cm
             )));
         }
@@ -884,8 +887,14 @@ pub(crate) fn apply_reach(
     Ok(Some(out))
 }
 
-/// Legacy `clip-edit.ik_targets` (explicit 3-bone chain, `target_pos`/`target_bone`, ease frames).
-pub(crate) fn apply_ik_targets(m: &Model, poses: &mut [Vec<Tr>], spec: &J) -> R<Option<J>> {
+/// Legacy `clip-edit.ik_targets` (explicit 3-bone chain, `target_pos`/`target_bone`, ease frames);
+/// a goal the chain cannot reach adds a line to `warnings`.
+pub(crate) fn apply_ik_targets(
+    m: &Model,
+    poses: &mut [Vec<Tr>],
+    spec: &J,
+    warnings: &mut Vec<J>,
+) -> R<Option<J>> {
     let goals = spec.list()?;
     if goals.is_empty() {
         return Ok(None);
@@ -957,13 +966,16 @@ pub(crate) fn apply_ik_targets(m: &Model, poses: &mut [Vec<Tr>], spec: &J) -> R<
             },
         };
         let s = apply_entry(m, &rig, poses, &e);
-        report.push(obj([
+        let mut row = obj([
             ("bones", arr(ids.iter().map(|&i| st(&m.names[i])))),
             ("frames", arr([num(a), num(b)])),
             ("frames_checked", num(s.checked)),
             ("max_error_m", J::Num(s.max_err)),
             ("mean_error_m", J::Num(mean(&s))),
-        ]));
+        ]);
+        let unreachable = ik_unreachable(&mut row, &what, s.max_deficit, &s.deficit_frames);
+        warnings.extend(unreachable.map(|w| st(&w)));
+        report.push(row);
     }
     Ok(Some(arr(report)))
 }

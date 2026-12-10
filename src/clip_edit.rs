@@ -495,6 +495,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             }
         }
         applied.push(st("solve_6dof"));
+        warnings.extend(traj.warnings("solve_6dof").iter().map(|w| st(w)));
         Some(traj.report)
     } else {
         None
@@ -560,7 +561,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     if !additive.is_empty() {
         applied.push(st("additive_layers"));
     }
-    let ik_report = crate::reach::apply_ik_targets(m, &mut poses, &j["ik_targets"])?;
+    let ik_report = crate::reach::apply_ik_targets(m, &mut poses, &j["ik_targets"], &mut warnings)?;
     if ik_report.is_some() {
         applied.push(st("ik_targets"));
     }

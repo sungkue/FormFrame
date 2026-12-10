@@ -28,6 +28,127 @@ pub(crate) fn check_track_size(what: &str, steps: f64, step_bytes: usize, fix: &
     Ok(())
 }
 
+/// One rule for every solve aimed at a target: it converged when its final `error` is within
+/// `tolerance` (same unit; a NaN error never is). The result carries both, and a solve that did
+/// not converge adds one line to the result `warnings` (computed outcomes go there; input advice
+/// goes to metrics.warnings).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Convergence {
+    pub error: f64,
+    pub tolerance: f64,
+}
+
+impl Convergence {
+    pub(crate) fn converged(&self) -> bool {
+        self.error <= self.tolerance
+    }
+    /// `what: missed its target by <error> <unit> (tolerance <tolerance> <unit>); <fix>`, or None when it converged.
+    pub(crate) fn warning(&self, what: &str, unit: &str, fix: &str) -> Option<String> {
+        (!self.converged()).then(|| {
+            format!(
+                "{what}: missed its target by {} {unit} (tolerance {} {unit}); {fix}",
+                short(self.error),
+                short(self.tolerance)
+            )
+        })
+    }
+}
+
+/// A number for a warning line: 3 decimals, trailing zeros dropped.
+pub(crate) fn short(x: f64) -> String {
+    let s = format!("{x:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// A finite number, or null (a diverged solve must not write NaN into the result).
+pub(crate) fn finite(x: f64) -> J {
+    if x.is_finite() { J::Num(x) } else { J::Null }
+}
+
+/// Distance from `c` to segment `a..b` and the segment parameter (0..=1) of the closest point.
+pub(crate) fn closest_on_segment(a: V, b: V, c: V) -> (f64, f64) {
+    let d = b - a;
+    let u = ((c - a).dot(d) / d.dot(d).max(1e-30)).clamp(0., 1.);
+    ((a + d * u - c).len(), u)
+}
+
+/// Closest pass of a solved track to one body; `impact_s` is the first time it is below the surface.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BodyPass {
+    pub radius: f64,
+    pub min_altitude: f64,
+    pub min_altitude_s: f64,
+    pub impact_s: Option<f64>,
+}
+
+impl BodyPass {
+    /// Result row; times are `t0` + solve time (the actor or clip time the solve runs on).
+    pub(crate) fn to_json(&self, body: usize, t0: f64) -> J {
+        obj([
+            ("body", num(body)),
+            ("radius_m", J::Num(self.radius)),
+            ("min_altitude_m", finite(self.min_altitude)),
+            ("min_altitude_t_s", finite(t0 + self.min_altitude_s)),
+            (
+                "impact_t_s",
+                self.impact_s.map_or(J::Null, |t| finite(t0 + t)),
+            ),
+        ])
+    }
+    /// The result warning for a track that goes below the body's surface (nothing stops it there).
+    pub(crate) fn warning(&self, what: &str, body: usize, t0: f64) -> Option<String> {
+        let t = self.impact_s?;
+        Some(format!(
+            "{what}: the track goes below the surface of body {body} (radius {} m) at t={} s and reaches altitude {} m at t={} s; no surface stops it, so change the start state, burns or target to clear the body",
+            short(self.radius),
+            short(t0 + t),
+            short(self.min_altitude),
+            short(t0 + self.min_altitude_s)
+        ))
+    }
+}
+
+/// One pass over a track's `(t, pos)` samples against `bodies` `(center, radius)`: every segment is
+/// measured at its closest point, so a fast pass cannot skip through a surface between samples.
+pub(crate) fn body_passes(
+    track: impl IntoIterator<Item = (f64, V)>,
+    bodies: &[(V, f64)],
+) -> Vec<BodyPass> {
+    let mut out: Vec<BodyPass> = bodies
+        .iter()
+        .map(|&(_, radius)| BodyPass {
+            radius,
+            min_altitude: f64::INFINITY,
+            min_altitude_s: 0.,
+            impact_s: None,
+        })
+        .collect();
+    let mut prev: Option<(f64, V)> = None;
+    for (t, p) in track {
+        let (ta, a) = prev.unwrap_or((t, p));
+        for (pass, &(c, r)) in out.iter_mut().zip(bodies) {
+            let (d, u) = closest_on_segment(a, p, c);
+            if d - r < pass.min_altitude {
+                pass.min_altitude = d - r;
+                pass.min_altitude_s = ta + (t - ta) * u;
+            }
+            if pass.impact_s.is_none() && d < r {
+                // where the segment enters the sphere: smallest s with |a + s (p - a) - c| = r
+                let (f, dv) = (a - c, p - a);
+                let (qa, qb, qc) = (dv.dot(dv), f.dot(dv), f.dot(f) - r * r);
+                let s = if qc <= 0. || qa <= 0. {
+                    0.
+                } else {
+                    ((-qb - (qb * qb - qa * qc).max(0.).sqrt()) / qa).clamp(0., 1.)
+                };
+                pass.impact_s = Some(ta + (t - ta) * s);
+            }
+        }
+        prev = Some((t, p));
+    }
+    out
+}
+
 pub struct DynamicsOutput {
     pub arc_metrics_json: J,
     pub dynamics_json: J,
@@ -588,4 +709,40 @@ pub fn analyze(
         suggested_patches: patches,
         kinetics: kin,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_between_two_samples_still_enters_the_body() {
+        // samples at x = -10 and +10, 0.5 above the center of a radius-1 body: both outside it,
+        // the segment inside; it enters where (-10 + 20 s)^2 + 0.25 = 1, s = (10 - sqrt(0.75)) / 20
+        let track = [(0., V(-10., 0.5, 0.)), (1., V(10., 0.5, 0.))];
+        let [hit, miss] = body_passes(track, &[(V::default(), 1.), (V(0., 4., 0.), 1.)])[..] else {
+            panic!("one pass per body")
+        };
+        assert!((hit.min_altitude + 0.5).abs() < 1e-12 && (hit.min_altitude_s - 0.5).abs() < 1e-12);
+        let entry = (10. - 0.75f64.sqrt()) / 20.;
+        assert!((hit.impact_s.unwrap() - entry).abs() < 1e-12, "{hit:?}");
+        assert!((miss.min_altitude - 2.5).abs() < 1e-12 && miss.impact_s.is_none());
+        assert!(miss.warning("x", 1, 0.).is_none());
+        let w = hit.warning("actor 'a' flight_6dof", 0, 2.).unwrap();
+        assert!(w.starts_with("actor 'a' flight_6dof: the track goes below the surface of body 0 (radius 1 m) at t=2.457 s"), "{w}");
+    }
+
+    #[test]
+    fn a_nan_error_never_converges() {
+        let c = |error| Convergence {
+            error,
+            tolerance: 1.,
+        };
+        assert!(c(1.).converged() && c(1.).warning("s", "m", "fix").is_none());
+        assert!(!c(f64::NAN).converged());
+        assert_eq!(
+            c(2.5).warning("s", "m", "fix").unwrap(),
+            "s: missed its target by 2.5 m (tolerance 1 m); fix"
+        );
+    }
 }
