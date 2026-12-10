@@ -392,6 +392,8 @@ struct Stage<'a> {
     bodies: Vec<Body>,
     rest: Vec<World>,
     places: Vec<M>,
+    /// Shot fps on a dry run: throws fly their planned flight there (`handling::plan_throw`).
+    dry_fps: Option<f64>,
 }
 
 impl Stage<'_> {
@@ -552,6 +554,7 @@ impl Script {
             bodies,
             rest: rest.iter().map(|(m, _)| m.world(&m.rest)).collect(),
             places: rest.iter().map(|r| r.1).collect(),
+            dry_fps: (j["dry_run"] == J::Bool(true)).then_some(fps),
         };
 
         let entries = parse_entries(list, &stage, &specs)?;
@@ -1069,6 +1072,24 @@ fn time_one(
                 false,
             )
             .act_s;
+            if let (Some(fps), Some(prop)) = (stage.dry_fps, e.prop) {
+                let recv = match to {
+                    Some(To::Actor(k) | To::Bone(k, _)) => Some(k),
+                    _ => None,
+                };
+                let at = |i: usize| (stage.models[i], stage.places[i]);
+                handling::plan_throw(
+                    &spec,
+                    k,
+                    &e.id,
+                    at(prop),
+                    recv.map(at),
+                    release,
+                    target,
+                    flight_s,
+                    fps,
+                )?;
+            }
             let mut p = phases(swing, arm_l, arm_l, effort, effort, 1., true);
             p.antic_s = wind_s;
             (
@@ -1339,8 +1360,8 @@ pub(crate) fn animate(
         acting["gaze"] = columns(
             &[
                 "who",
-                "from",
-                "to",
+                "from_s",
+                "to_s",
                 "target",
                 "mode",
                 "err_max_deg",

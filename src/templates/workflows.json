@@ -1140,6 +1140,7 @@
         "at": 0.5,
         "do": "throw",
         "id": "toss",
+        "mass_kg": 0.3,
         "prop": "rock",
         "then": "fall",
         "to": "B",
@@ -1243,6 +1244,7 @@
                 "at": "roar+1.5s",
                 "do": "throw",
                 "id": "toss",
+                "mass_kg": 0.1,
                 "prop": "charm",
                 "to": "B",
                 "who": "A"

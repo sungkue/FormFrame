@@ -249,6 +249,18 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
         .collect::<R<Vec<Option<M>>>>()?;
     let mut patched = vec![None; n];
     let mut rows = Vec::new();
+    let row = |who: usize, from: Option<usize>, partner: usize, (p, f): (V, V), yaw: f64, to: V| {
+        let label = |k: usize| st(&labels[k]);
+        arr([
+            label(who),
+            nums([round2(p.0), round2(p.2)]),
+            J::Num(round1(yaw)),
+            from.map_or(J::Null, label),
+            label(partner),
+            J::Num(round2(flat(to - p).len())),
+            J::Num(round1(angle_deg(f, flat(to - p)))),
+        ])
+    };
     loop {
         let mut progress = false;
         for (i, s) in stages.iter().enumerate() {
@@ -318,17 +330,20 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
             spec["rot_deg"] = nums([0., yaw, 0.]);
             patched[i] = Some(spec);
             place[i] = Some(tr.mat());
-            rows.push((
-                i,
-                arr([
-                    st(&labels[i]),
-                    nums([round2(p_i.0), round2(p_i.2)]),
-                    J::Num(round1(yaw)),
-                    st(&labels[s.from]),
-                    J::Num(round2(flat(p_i - p_from).len())),
-                    J::Num(round1(angle_deg(f_i, face))),
-                ]),
-            ));
+            // the actor it was asked to face, else its `from`; measured both ways
+            let partner = match s.face {
+                Face::Actor(k) => k,
+                Face::Deg(_) => s.from,
+            };
+            let p_partner = g(partner)
+                .placed(place[partner].expect("references placed"))
+                .0;
+            rows.push((i, row(i, Some(s.from), partner, (p_i, f_i), yaw, p_partner)));
+            if stages[s.from].is_none() {
+                let (p, f) = g(s.from).placed(pf);
+                let yaw_from = wrap(yaw_of(f) - yaw_of(g(s.from).front));
+                rows.push((s.from, row(s.from, None, i, (p, f), yaw_from, p_i)));
+            }
             progress = true;
         }
         if !progress {
@@ -347,10 +362,22 @@ pub fn resolve(specs: &[&J], labels: &[String], models: &[Arc<Model>]) -> R<(Vec
         ));
     }
     rows.sort_by_key(|r| r.0);
+    // pos_xz_m = pelvis; rot_y_deg = the actor's rot_deg[1] (engine-chosen when staged); face_err_deg =
+    // angle between its rest-pose body front under that placement and the direction to partner's
+    // pelvis (0 = facing it, 180 = back to it); staged_from null = placed by its own offset/rot_deg
     let table = obj([
         (
             "cols",
-            arr(["who", "pos", "yaw", "from", "dist_m", "face_err_deg"].map(st)),
+            arr([
+                "who",
+                "pos_xz_m",
+                "rot_y_deg",
+                "staged_from",
+                "partner",
+                "dist_m",
+                "face_err_deg",
+            ]
+            .map(st)),
         ),
         ("rows", arr(rows.into_iter().map(|r| r.1))),
     ]);
