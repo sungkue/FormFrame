@@ -8410,7 +8410,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Probe codes declared intentional, case-insensitive (chromatic_skew, hero_occlusion, skirt_spill_exceeded, isotropic_halo_bleed, subject_defocused). result.probe does not report them. The CLI flag --allow adds to this list."
+          "description": "Probe codes declared intentional, case-insensitive (chromatic_skew, hero_occlusion, skirt_spill_exceeded, isotropic_halo_bleed, subject_defocused, highlight_clipped, underexposed). result.probe does not report them. The CLI flag --allow adds to this list."
         },
         "follow_damping_s": {
           "type": "number",
@@ -9036,7 +9036,11 @@
           "description": "GPU renders only: scene depth convention of the GL context. reversed_z (GL 4.5 / ARB_clip_control): no far clip, about 2^-23 relative depth precision at any distance. standard_infinite (fallback): no far clip, but depth order between surfaces far away is coarse."
         },
         "probe": {
-          "description": "First-frame probe verdict: \"ok\", or an object mapping each violated code to its score. SUBJECT_DEFOCUSED: the DOF blur diameter at the camera.subject_actor's sharpest depth is at least its on-screen width or height (score = that ratio), so no part of it stays sharp; check result.auto.dof_focus_m and focus with dof.focus_actor or dof.focus_distance."
+          "description": "First-frame probe verdict: \"ok\", or an object mapping each violated code to its score. SUBJECT_DEFOCUSED: the DOF blur diameter at the camera.subject_actor's sharpest depth is at least its on-screen width or height (score = that ratio), so no part of it stays sharp; check result.auto.dof_focus_m and focus with dof.focus_actor or dof.focus_distance. Exposure is judged on the subject (the first actor's pixels, else every pixel a surface covers): HIGHLIGHT_CLIPPED, over 5% of it has all three channels at 250/255 or above (score = that share; with no subject, the share of the whole frame); UNDEREXPOSED, over 95% of it is black, display luma <= 0.03 (score = that share; not judged without a subject, so an empty sky is not underexposed). Severity, the weighing explore and the autotune ledger rank by, is each score over its code's limit (anisotropy inverted), summed."
+        },
+        "auto_explore": {
+          "type": "object",
+          "description": "formframe explore / shot --explore: a 1-2 axis sweep rendered as 3 or 9 cells at the output's aspect with a 216 px short edge (long edge at most 523 px, so a row of 3 stays near 1568 px). grid: 3 evenly spaced values per axis: log axes (exposure, gain, intensity) one stop apart (x2; up to x4 when 4 JND is coarser), linear axes 4 JND apart; the current value is a cell unless a bound leaves no room. flags: cell -> probe codes. rejected: cell -> why its values were neither rendered nor exported (applied to the job they fail its validation, or a key track such as camera_keys / light_keys overrides that field from the first frame). hint_cell: the lowest probe severity (clean cells first), then the highest luma contrast, then nearest the current values; null when no cell rendered. Advisory: any cell may be picked with --pick-cell N --out-patch P."
         },
         "preset_applied": {
           "type": "string",
