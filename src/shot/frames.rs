@@ -69,7 +69,13 @@ impl ExtPasses {
             }
         }
         // CPU passes run on the HDR frame only (`cpu_frame`); without it the core backdrop stays
-        if renderer.is_gpu() || scene.film.pbr {
+        if !renderer.is_gpu() && !scene.film.pbr {
+            for (_, field) in &out.hooks {
+                crate::system::input_warning(format!(
+                    "{field} is not drawn: CPU extension passes need the HDR film (set lighting, tonemap, exposure or a look_preset, or render on the GPU)"
+                ));
+            }
+        } else {
             out.background = out
                 .passes
                 .iter()

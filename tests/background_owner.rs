@@ -154,7 +154,7 @@ fn fields_the_job_wrote_that_the_extension_hides_are_warned() {
 
 #[test]
 fn transparent_and_an_extension_background_is_an_error() {
-    let (result, _, _) = run("bg_transparent", r#""space":{},"background":"transparent""#);
+    let (result, _, _) = run("bg_transparent", r#""space":{},"exposure":1,"background":"transparent""#);
     let err = result.unwrap_err().to_string();
     assert!(
         err.contains("transparent") && err.contains("space"),
@@ -208,6 +208,17 @@ fn without_an_extension_the_job_names_the_background() {
         warnings
             .iter()
             .any(|w| w.starts_with("atmosphere sky is not drawn: background (color)")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_legacy_cpu_film_says_it_does_not_draw_an_extension_pass() {
+    let (_, warnings, _) = shot("bg_legacy", r#""space":{}"#);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("space is not drawn") && w.contains("HDR film")),
         "{warnings:?}"
     );
 }
