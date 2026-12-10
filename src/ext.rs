@@ -10,13 +10,15 @@ use crate::{
     fail,
     gate::GateIssue,
     gpu::gl::{GLuint, Gl},
-    json::{J, st},
+    json::{J, obj, st},
     math::{M, V},
     model::Model,
+    ops::HookFields,
 };
 use std::{
     any::Any,
     cell::RefCell,
+    collections::BTreeSet,
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -163,6 +165,11 @@ pub trait CustomOpHandler: Send + Sync {
         Ok(())
     }
     fn execute(&self, job: &J) -> R<J>;
+    /// Dry-run estimate of this op's job, like [`RenderPassHook::cost`]; it lands in the plan as
+    /// `cost.<op>`, built with [`crate::cost::entry`] for the shared warning rule.
+    fn cost(&self, _job: &J) -> R<Option<J>> {
+        Ok(None)
+    }
     /// Preset families this module adds to `tool preset` (names, descriptions, expanded fields).
     fn presets(&self) -> Vec<PresetFamilySpec> {
         Vec::new()
@@ -237,6 +244,10 @@ pub trait PhysicsStepHook: Send + Sync {
         None
     }
     fn resolve_fields(&self, _job: &mut J, _dir: &Path) -> R<()> {
+        Ok(())
+    }
+    /// Submit-time check of a shot job this hook steps (`shot_field()` is `None` or set).
+    fn validate(&self, _job: &J) -> R<()> {
         Ok(())
     }
     fn validate_framing(&self, _job: &J) -> R<()> {
@@ -371,6 +382,10 @@ pub trait RenderPassHook: Send + Sync {
     fn resolve_fields(&self, _job: &mut J, _dir: &Path) -> R<()> {
         Ok(())
     }
+    /// Submit-time check of `job[shot_field()]` (shot jobs only, field present).
+    fn validate(&self, _job: &J) -> R<()> {
+        Ok(())
+    }
     fn prepare_shot(&self, job: &J) -> R<Option<Box<dyn PreparedRenderShot>>>;
     /// Dry-run estimate, called only when `job[shot_field()]` is set; it lands in the plan as
     /// `cost.<name()>`, next to the core entries (e.g. `{"steps":n,"samples":n}`).
@@ -417,6 +432,8 @@ pub struct ExtensionRegistry {
     renders: Vec<Arc<dyn RenderPassHook>>,
     gates: Vec<Arc<dyn GateScoreHook>>,
     clis: Vec<Arc<dyn CliHook>>,
+    /// [`job_schema`] of this registry, built on first use.
+    schema: OnceLock<Arc<J>>,
 }
 
 impl ExtensionRegistry {
@@ -504,6 +521,150 @@ pub fn with_test_registry<T>(reg: ExtensionRegistry, f: impl FnOnce() -> T) -> T
     f()
 }
 
+/// The job schema this build accepts. Validation, `tool describe`, `tool template` and `tool domain`
+/// all read this one schema: the core schema, plus [`merge_schema`] of the registry when there is one.
+pub fn job_schema() -> Arc<J> {
+    match current() {
+        Some(reg) => reg
+            .schema
+            .get_or_init(|| Arc::new(merge_schema(&reg)))
+            .clone(),
+        None => crate::discovery::core_schema().clone(),
+    }
+}
+
+/// The core schema plus each extension op as `$defs/op_<op>` (and `result_<op>`, a `oneOf` entry)
+/// with its own `$defs` hoisted as `<op>.<name>` so they never meet a core def and the `dry_run` key
+/// the server plans for every op, then each extension shot field on the core ops whose
+/// [`HookFields`] take it (an existing core field keeps its schema).
+fn merge_schema(reg: &ExtensionRegistry) -> J {
+    let mut s = crate::discovery::schema().clone();
+    for h in reg.ops() {
+        let spec = h.spec();
+        let op = spec.op;
+        let (mut def, mut result) = (spec.schema, spec.result_schema);
+        let own = match &mut def {
+            J::Obj(m) => {
+                if let Some(J::Obj(p)) = m.get_mut("properties") {
+                    p.entry("dry_run".into())
+                        .or_insert_with(|| obj([("type", st("boolean"))]));
+                }
+                m.remove("$defs")
+            }
+            _ => None,
+        };
+        if let Some(J::Obj(own)) = own {
+            let names: BTreeSet<String> = own.keys().cloned().collect();
+            for (name, mut d) in own {
+                rename_refs(&mut d, op, &names);
+                s["$defs"][format!("{op}.{name}").as_str()] = d;
+            }
+            rename_refs(&mut def, op, &names);
+            if let Some(r) = &mut result {
+                rename_refs(r, op, &names);
+            }
+        }
+        s["$defs"][format!("op_{op}").as_str()] = def;
+        if let Some(r) = result {
+            s["$defs"][format!("result_{op}").as_str()] = r;
+        }
+        let entry = obj([("$ref", st(&format!("#/$defs/op_{op}")))]);
+        if let J::Arr(one_of) = &mut s["oneOf"]
+            && !one_of.contains(&entry)
+        {
+            one_of.push(entry);
+        }
+    }
+    let physics: Vec<&str> = reg.physics.iter().filter_map(|h| h.shot_field()).collect();
+    let scene: Vec<&str> = reg.scenes.iter().map(|h| h.shot_field()).collect();
+    let render: Vec<&str> = reg.renders.iter().map(|h| h.shot_field()).collect();
+    let schemas: std::collections::BTreeMap<&str, J> = physics
+        .iter()
+        .chain(&scene)
+        .chain(&render)
+        .map(|&f| (f, field_schema(&s, reg, f)))
+        .collect();
+    for d in crate::ops::OPS {
+        let takes = match d.hook_fields {
+            HookFields::None => continue,
+            HookFields::Physics => physics.clone(),
+            HookFields::PhysicsScene => [&physics[..], &scene[..]].concat(),
+            HookFields::All => [&physics[..], &scene[..], &render[..]].concat(),
+        };
+        // an extension op of the same name replaced this def above
+        if reg.find_op(d.name).is_some() {
+            continue;
+        }
+        if let J::Obj(props) = &mut s["$defs"][format!("op_{}", d.name).as_str()]["properties"] {
+            for f in takes {
+                props
+                    .entry(f.to_owned())
+                    .or_insert_with(|| schemas[f].clone());
+            }
+        }
+    }
+    s
+}
+
+/// What extension shot field `f` takes: the object of the registered op named `f` or of the add-in
+/// that owns `f` (`terra_fsi` -> `terra-fsi`), without what only a standalone job has (`op`,
+/// `dry_run`, `required`); free-form when no op describes it.
+fn field_schema(s: &J, reg: &ExtensionRegistry, f: &str) -> J {
+    let owner = std::iter::once(f)
+        .chain(addin_for(f).map_or(&[][..], |a| a.ops).iter().copied())
+        .find(|op| reg.find_op(op).is_some());
+    let Some(op) = owner else {
+        return obj([(
+            "description",
+            st(&format!(
+                "free-form: read by the extension that registered '{f}', which publishes no schema for it"
+            )),
+        )]);
+    };
+    // shortcut: op-only fields (fps, output_mode, ...) stay listed; upgrade when a hook can publish
+    // the schema of its own field
+    let mut def = s["$defs"][format!("op_{op}").as_str()].clone();
+    if let J::Obj(m) = &mut def {
+        if let Some(J::Obj(p)) = m.get_mut("properties") {
+            p.remove("op");
+            p.remove("dry_run");
+        }
+        m.remove("required");
+        let about = m
+            .get("description")
+            .and_then(|d| d.s().ok())
+            .unwrap_or_default();
+        let about = format!(
+            "{about} The fields of the {op} op without `op`: formframe tool describe --op {op}"
+        );
+        m.insert("description".into(), st(about.trim_start()));
+    }
+    def
+}
+
+/// Points `#/$defs/<name>` at the hoisted `<op>.<name>` for each of the extension's own def names.
+fn rename_refs(v: &mut J, op: &str, names: &BTreeSet<String>) {
+    match v {
+        J::Arr(items) => items.iter_mut().for_each(|x| rename_refs(x, op, names)),
+        J::Obj(m) => {
+            for (k, x) in m.iter_mut() {
+                match x {
+                    J::Str(r) if k == "$ref" => {
+                        if let Some(name) = r.strip_prefix("#/$defs/")
+                            && names.contains(name)
+                        {
+                            let hoisted = format!("#/$defs/{op}.{name}");
+                            *r = hoisted;
+                        }
+                    }
+                    _ => rename_refs(x, op, names),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Folds one extension fragment into a core result object (shot result or dry-run plan):
 /// `warnings` entries append after the core ones, an object merges one level into the core object
 /// of the same key (`cost`, `telemetry`), a new key is added. A key that would replace a core value
@@ -548,11 +709,17 @@ pub(crate) fn merge_fragment(result: &mut J, source: &str, fragment: J) -> R<()>
     Ok(())
 }
 
-/// Dry-run `cost` of every render hook whose field is set, merged into `plan` as `cost.<hook name>`.
+/// Dry-run `cost` of an extension op's job (`cost.<op>`) and of every render hook whose field is set
+/// (`cost.<hook name>`), merged into `plan`.
 pub(crate) fn merge_hook_costs(job: &J, plan: &mut J) -> R<()> {
     let Some(reg) = current() else {
         return Ok(());
     };
+    if let Some(h) = reg.find_op(job["op"].s()?)
+        && let Some(c) = h.cost(job)?
+    {
+        crate::cost::attach(plan, vec![(h.spec().op, c)]);
+    }
     for h in reg.render_hooks() {
         if job[h.shot_field()] != J::Null
             && let Some(c) = h.cost(job)?
