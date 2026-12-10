@@ -545,9 +545,7 @@ fn bind_mesh_material(
             em = fe;
         }
         let emits = (film.ao || film.contact)
-            && (em.iter().any(|&c| c > 0.0)
-                || paint.maps[4].is_some()
-                || mat_mod.emissive.is_some_and(|e| e.iter().any(|&c| c > 0.0)));
+            && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
         gl.u1i(prog, "u_is_emitter", i32::from(emits));
         gl.u1f(
             prog,
@@ -778,9 +776,6 @@ fn draw_mesh(
         ((mask_id_raw >> 16) & 0xFF) as f32 / 255.0,
     ];
     let mid_u16 = (((mf.node_offset + um.node) % 65534) + 1) as f32;
-    let mc = mf.mat_mod.color.unwrap_or([0.0; 3]);
-    let me = mf.mat_mod.emissive.unwrap_or([0.0; 3]);
-
     if let Some(ref paint) = um.paint
         && let Some(sidx) = paint.custom_shader_idx
         && let Some(&(cprog, cblend, cdepth_write, ref defaults)) =
@@ -792,13 +787,16 @@ fn draw_mesh(
         {
             em = fe;
         }
+        // material_keys / proximity_triggers reach custom shaders through the patched paint; a VFX mesh
+        // instance tint (mat_mod.color) still wins.
+        let driven = mf.paint_override.is_some();
+        let (mc, mc_on) = match mf.mat_mod.color {
+            Some(c) => (c, true),
+            None => (std::array::from_fn(|i| paint.factor[i] as f32), driven),
+        };
+        let me = em.map(|c| c as f32);
         let emits = (film.ao || film.contact)
-            && (em.iter().any(|&c| c > 0.0)
-                || paint.maps[4].is_some()
-                || mf
-                    .mat_mod
-                    .emissive
-                    .is_some_and(|e| e.iter().any(|&c| c > 0.0)));
+            && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
         gl.use_program(cprog);
         WorkerState::set_view_uniforms(gl, cprog, input, sw, sh);
         gl.u1f(cprog, "u_time", input.time);
@@ -814,7 +812,7 @@ fn draw_mesh(
                 mc[0],
                 mc[1],
                 mc[2],
-                if mf.mat_mod.color.is_some() { 1.0 } else { 0.0 },
+                if mc_on { 1.0 } else { 0.0 },
             ],
         );
         gl.u4f(
@@ -824,11 +822,7 @@ fn draw_mesh(
                 me[0],
                 me[1],
                 me[2],
-                if mf.mat_mod.emissive.is_some() {
-                    1.0
-                } else {
-                    0.0
-                },
+                if driven { 1.0 } else { 0.0 },
             ],
         );
         gl.u1i(cprog, "u_pbr", i32::from(film.pbr));

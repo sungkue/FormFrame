@@ -2033,9 +2033,6 @@ impl Materials {
         if let Some(mc) = mm.color {
             surface.base = mc;
         }
-        if let Some(me) = mm.emissive {
-            surface.emission = me;
-        }
         for i in 0..3 {
             surface.base[i] *= f64::from(vcol[i]);
         }
