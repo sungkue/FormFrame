@@ -666,7 +666,7 @@
         "quadruped_beast"
       ],
       "default": "unarmed",
-      "description": "Mass model: segment volume from the closed skinned mesh (else a capsule fit, else the bones) x 1000 kg/m^3 x a per-segment multiplier picked by name rules of this preset; tool preset prints the rule table."
+      "description": "Mass model: segment volume from the closed skinned mesh (else a capsule fit, else the bones) x 1000 kg/m^3 x a per-segment multiplier picked by name rules of this preset; tool preset mass <name> prints the rule table."
     },
     "density_overrides": {
       "type": "object",
@@ -10634,7 +10634,7 @@
         },
         "screen_shaders": {
           "type": "array",
-          "description": "Full-screen passes in array order, each reading the previous one's output: render -> post -> tonemap -> final fx -> screen passes -> readback -> chapters -> ui -> encode (text is drawn after and does not take part). A pass draws on frames whose output time t = frame / fps (seconds from frame 0) is in [t0, t1], or >= t0 when hold. The alpha byte (readback masks: hero, depth, vfx cover) passes through, so masks describe the picture under the passes. GPU renderer only: the CPU renderer refuses the request. No cost on frames where no pass draws. Reply: result.screen_shaders.",
+          "description": "Full-screen passes in array order, each reading the previous one's output: render -> post -> tonemap -> final fx -> screen passes -> readback -> chapters -> ui -> encode (text is drawn after and does not take part). A pass draws on frames whose output time t = frame / fps (seconds from frame 0) is in [t0, t1], or >= t0 when hold. The alpha byte (readback masks: hero, depth, vfx cover) passes through, so masks describe the picture under the passes. GPU renderer only: the CPU renderer refuses the request. No cost on frames where no pass draws.",
           "items": {
             "$ref": "#/$defs/screen_shader"
           }
@@ -11115,24 +11115,13 @@
             },
             "stage": {
               "type": "object",
-              "description": "auto stage: kind; exterior adds sun_az (deg, atmosphere.sun_azimuth_deg) and fog (aerial_fog [near_start, mid_dist, far_end] m).",
+              "description": "auto stage whose job fields filled.",
               "properties": {
                 "kind": {
                   "enum": [
                     "studio",
                     "exterior"
                   ]
-                },
-                "sun_az": {
-                  "type": "number"
-                },
-                "fog": {
-                  "type": "array",
-                  "items": {
-                    "type": "number"
-                  },
-                  "minItems": 3,
-                  "maxItems": 3
                 }
               }
             },
@@ -16647,7 +16636,7 @@
         },
         "dist": {
           "default": "social",
-          "description": "Pelvis-to-pelvis floor distance from `from`: a proxemic name (intimate 0.3, personal 0.8, social 2.4, public 5.6 metres; tool preset proxemics) or metres.",
+          "description": "Pelvis-to-pelvis floor distance from `from`: a proxemic name (intimate 0.3, personal 0.8, social 2.4, public 5.6 metres) or metres.",
           "oneOf": [
             {
               "enum": [
@@ -17870,7 +17859,7 @@
     },
     "screen_shader": {
       "type": "object",
-      "description": "One full-screen pass of shot screen_shaders, in the gl-transitions contract: the file or preset defines vec4 transition(vec2 uv), uv (0,0) = bottom-left and (1,1) = top-right of the picture, and returns display sRGB rgb 0..1 (clamped; alpha unused). Prelude: getFromColor(uv) = the picture under the pass, getToColor(uv) = the to picture or colour (both display sRGB 0..1), float progress 0..1, float ratio = width / height, float u_time = output seconds, vec2 u_resolution = output pixels, float ff_depth(uv) = opaque scene distance along the view axis in world units (0 = background, before final-fx lens distortion), sampler2D u_tex0..u_tex3 + int u_has_custom_tex[4]. formframe tool shader-prelude screen prints the engine source; formframe tool preset screen_shader <name> shows a preset. GPU renderer only.",
+      "description": "One full-screen pass of shot screen_shaders, in the gl-transitions contract: the file or preset defines vec4 transition(vec2 uv), uv (0,0) = bottom-left and (1,1) = top-right of the picture, and returns display sRGB rgb 0..1 (clamped; alpha unused). Prelude: getFromColor(uv) = the picture under the pass, getToColor(uv) = the to picture or colour (both display sRGB 0..1), float progress 0..1, float ratio = width / height, float u_time = output seconds, vec2 u_resolution = output pixels, float ff_depth(uv) = opaque scene distance along the view axis in world units (0 = background, before final-fx lens distortion), sampler2D u_tex0..u_tex3 + int u_has_custom_tex[4]. formframe tool shader-prelude screen prints the engine source. GPU renderer only.",
       "x-span": [
         "t0",
         "t1"
@@ -20451,7 +20440,7 @@
       "additionalProperties": false
     },
     "shot_auto": {
-      "description": "Opt-in: fill the look choices the job leaves open. true = camera, stage and exposure; an object names them; absent or false = off (the job renders exactly as without auto). camera: 3/4-front framing of the moving actors from their measured facing (pitch 8 deg, 25 deg off a lone actor's facing, square to two actors' line), plus a default camera.move on videos of 2 s or more (follow when the subject travels over half its height, else push_in 0.10); open when the job writes none of camera_keys, follow_actor, follow_bone, coverage, camera_mode first_person, and camera holds no key but move and handheld_drift. stage: studio (grey gradient backdrop, floor at backdrop-bottom luma, key/fill/rim rig in view axes, quality balanced, contact_shadows) or exterior (atmosphere sun 35 deg high at camera yaw - 35, aerial_fog D x [1, 1 + 1.5/haze, 1 + 7/haze] for camera distance D); open when the job writes none of background, atmosphere, floor, floor_color, terrain, lighting, light_keys, default_lights, look_preset, fog, aerial_fog, pbr and no alpha pass. exposure: one gain per shot (2^-4..2^4) that brings the subject actors' median display luma into band, metered on one frame; open when neither exposure nor a light_keys entry sets exposure (a look_preset's exposure is the base it multiplies). A component the object asks for that is not open is listed in adjusted {field: auto.<component>, why: <component>_not_open}. result.auto.camera/stage/exposure list what was filled; formframe tool preset auto_stage studio|exterior prints the stage values.",
+      "description": "Opt-in: fill the look choices the job leaves open. true = camera, stage and exposure; an object names them; absent or false = off (the job renders exactly as without auto). camera: 3/4-front framing of the moving actors from their measured facing (pitch 8 deg, 25 deg off a lone actor's facing, square to two actors' line), plus a default camera.move on videos of 2 s or more (follow when the subject travels over half its height, else push_in 0.10); open when the job writes none of camera_keys, follow_actor, follow_bone, coverage, camera_mode first_person, and camera holds no key but move and handheld_drift. stage: fills job fields only (no light rig): studio (grey gradient background, floor_color at the background-bottom luma) or exterior (atmosphere sun_elevation_deg 35, sun_intensity 1.8, warm floor_color), both quality balanced, contact_shadows, floor; open when the job writes none of background, atmosphere, floor, floor_color, terrain, lighting, light_keys, default_lights, look_preset, fog, aerial_fog, pbr and no alpha pass. exposure: one gain per shot (2^-4..2^4) that brings the subject actors' median display luma into band, metered on one frame; open when neither exposure nor a light_keys entry sets exposure (a look_preset's exposure is the base it multiplies). A component the object asks for that is not open is listed in adjusted {field: auto.<component>, why: <component>_not_open}. result.auto.camera/stage/exposure list what was filled.",
       "oneOf": [
         {
           "type": "boolean"
@@ -20473,27 +20462,6 @@
                     "studio",
                     "exterior"
                   ]
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "kind": {
-                      "enum": [
-                        "studio",
-                        "exterior"
-                      ]
-                    },
-                    "haze": {
-                      "type": "number",
-                      "exclusiveMinimum": 0,
-                      "default": 1,
-                      "description": "exterior only: aerial_fog distances beyond the camera scale by 1/haze (2 = half the haze)."
-                    }
-                  },
-                  "required": [
-                    "kind"
-                  ],
-                  "additionalProperties": false
                 }
               ],
               "default": "studio"
