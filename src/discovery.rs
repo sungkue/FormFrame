@@ -436,9 +436,9 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
     },
     PresetFamily {
         id: "flight",
-        field: "flight_6dof.kind",
+        field: "actors[].motion_6dof.kind, clip-edit solve_6dof.kind",
         names_at: "$defs/solver_6dof/properties/kind",
-        summary: "Rule: 6-DOF flight profile.",
+        summary: "Rule: motion_6dof / solve_6dof preset kind (flight_6dof has no kind).",
         expand: None,
     },
 ];
