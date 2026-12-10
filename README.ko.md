@@ -1,4 +1,52 @@
+<div align="center">
+
 # FormFrame
+
+**AI 에이전트 · 자동화 게임 파이프라인 · 시네마틱 물리 렌더링을 위한 무의존성 순수 Rust 헤드리스 3D CLI · 라이브러리**
+
+[![CI](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml/badge.svg)](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#바로-실행-quickstart)
+[![Rust](https://img.shields.io/badge/Rust-2024%20(외부%20크레이트%200개)-DEA584?style=flat-square)](#바로-실행-quickstart)
+[![GPU](https://img.shields.io/badge/Renderer%20Default-auto%20GPU%20%7C%20CPU%20Fallback-2EA44F?style=flat-square)](#문서명령-맵-41개)
+[![License: AGPL-3.0-or-later | Commercial](https://img.shields.io/badge/license-AGPL--3.0--or--later%20%7C%20Commercial-blue?style=flat-square)](LICENSE)
+
+[English (README.md)](README.md) · **한국어** · [AI 라우터 (AGENTS.md)](AGENTS.md) · [바로 실행](#바로-실행-quickstart) · [41개 명령 맵](#문서명령-맵-41개) · [아키텍처](docs/ARCHITECTURE.md)
+
+</div>
+
+---
+
+## 대표 쇼케이스: 스타쉽 6-DOF 비행 · 룩뎁 (FormFrame 제작)
+
+절차적 스타쉽/부스터 모델링, **f64 RK4 6-DOF 비행·궤도 물리**, **AgX HDR 톤매핑**, 볼류메트릭 구름, 커스텀 GLSL 셰이더까지 모두 FormFrame 순수 Rust 파이프라인으로 계산·렌더링했다.
+
+| **핫 스테이징 · 단 분리 (`6-DOF`)** | **마하 5.0 재진입 보우 쇼크** | **메카질라 타워 캐치** |
+| :---: | :---: | :---: |
+| ![FormFrame Starship hot staging and booster separation](docs/showcase-starship-staging.gif) | ![FormFrame Starship Mach 5 reentry bow shock](docs/showcase-starship-reentry.gif) | ![FormFrame Super Heavy booster tower catch](docs/showcase-starship-catch.gif) |
+| *20방향 배기 제트 · f64 RK4 플룸 충격량* | *Billig 둔체 보우 쇼크 · ZEM/ZEV 착륙 연소* | *13→3 엔진 전환 · 스프링-댐퍼 타워 캐치* |
+
+### 수 밀리초 ~ 몇 초 만에 끝나는 물리 계산 & GPU 렌더링 속도
+
+외부 크레이트 0개의 순수 Rust 네이티브 엔진으로, 모든 물리 적분과 렌더링 패스가 단 몇 밀리초에서 몇 초 안에 완료된다.
+
+| 워크로드 | 솔버 / 파이프라인 | 실측 소요 시간 |
+| :--- | :--- | ---: |
+| **500초 대기권 6-DOF 비행** (`120,000` RK4 스텝, `dt = 1/240 s`) | `actors[].flight_6dof` (f64 RK4 + 2단계 슈팅) | **`42.68 ms`** (`0.043초`) |
+| **30초 쌍곡선 궤도 근지점 통과** (`2,880` RK4 스텝, `dt = 1/96 s`) | `actors[].flight_6dof` (다체 중력 + 연소) | **`4.42 ms`** (`0.004초`) |
+| **120 Hz 2차 물리 + 120프레임 MP4** (`540×960`, RTX 4070) | `shot --renderer gpu` (`spring_chains` / `cloth_sway` + NVENC) | **`0.61초 – 1.62초`** (CPU 대비 `5.52×`) |
+| **절차적 3D 모델링** (`box` / CSG / 베벨 / `forma eval`) | `forma` + `mesh-polish` | **`< 1 ms – 수 ms`** (전체 VFX 샷 `~1.3초`) |
+| **무렌더 구도 · 메시 QA** (`framing-qa` / `mesh-qa`) | BVH 위상 + 구도 게이트 | **`< 5 ms`** |
+
+### 엔진 기능 쇼케이스 (PBR · 수묵 NPR · 실루엣 모캡)
+
+| **PBR + AgX HDR + VFX 격돌** | **수묵 NPR (`ink_wash_drama` + `ghost_trail`)** | **실루엣 ↔ 3D 리깅 모션 비교** |
+| :---: | :---: | :---: |
+| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
+| *방향광 그림자 · 블룸 · 본 부착 트레일 · OpenGL GPU / CPU 동등성* | *`ink_wash_drama` · `outline.dry_brush` · `ink_puff` · `ghost_trail`* | *실루엣 추출과 120Hz 망토 물리 · 검 트레일 실시간 동기화* |
+
+---
+
+## 개요
 
 **Windows x64 · macOS(Apple Silicon/Intel) · Linux를 지원하는 무의존성 순수 Rust(외부 크레이트 0개) 헤드리스 3D CLI · 라이브러리다.**
 
@@ -12,10 +60,7 @@
 
 > **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [GPU 렌더러](docs/ai/gpu.md) · [선택적 VFX 연출 가이드](docs/ai/vfx/GUIDE.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [라이선스 (LICENSE)](LICENSE) · [상업용 라이선스 (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) · [기여자 동의서 (CLA.md)](CLA.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
-| **PBR + AgX HDR + VFX 격돌** | **수묵 NPR (`ink_wash_drama` + `ghost_trail`)** | **실루엣 ↔ 3D 리깅 모션 비교** |
-| :---: | :---: | :---: |
-| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
-| *방향광 그림자 · 블룸 · 본 부착 트레일 · OpenGL GPU / CPU 동등성* | *`ink_wash_drama` · `outline.dry_brush` · `ink_puff` · `ghost_trail`* | *실루엣 추출과 120Hz 망토 물리 · 검 트레일 실시간 동기화* |
+
 
 ## 바로 실행 (Quickstart)
 
