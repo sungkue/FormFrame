@@ -1,6 +1,6 @@
 //! In-memory f64 6-DOF flight / orbit integrator: variable-mass burns, point-mass gravity, drag, PD attitude with RCS limits, and 2-stage (3-DOF coarse, then 6-DOF fine) target shooting.
 //! Body frame: `forward_axis` (default +Y) is the nose and thrust axis; body rates `w` are in the body frame and `q` rotates body to world (`q_dot = 1/2 q (w, 0)`).
-use crate::dynamics::{Convergence, body_passes, closest_on_segment, finite, short};
+use crate::dynamics::{Convergence, attitude, body_passes, closest_on_segment, finite, short};
 use crate::json::{J, arr, obj};
 use crate::math::{M, Q, Tr, V};
 use crate::{R, fail};
@@ -128,16 +128,22 @@ impl InMemoryFlightTrack {
         })
     }
 
-    /// `flight_6dof_report` row (`shoot_converged`, `target_miss_m`, ..., `bodies[]`) and its
+    /// `flight_6dof_report` row (`shoot_converged`, `target_miss_m`, ..., `bodies[]`, `attitude`) and its
     /// result warnings; `what` names the actor's block.
     pub(crate) fn report(&self, what: &str) -> (J, Vec<String>) {
         let s = &self.spec;
         let bodies: Vec<(V, f64)> = s.bodies.iter().map(|b| (b.pos, b.radius)).collect();
         let passes = body_passes(self.samples.iter().map(|x| (x.t, x.pos)), &bodies);
-        let mut row = obj([(
-            "bodies",
-            arr(passes.iter().enumerate().map(|(i, p)| p.to_json(i, s.t0))),
-        )]);
+        let mut row = obj([
+            (
+                "bodies",
+                arr(passes.iter().enumerate().map(|(i, p)| p.to_json(i, s.t0))),
+            ),
+            (
+                "attitude",
+                attitude(self.samples.iter().map(|x| (s.t0 + x.t, x.rot))),
+            ),
+        ]);
         let mut warnings = vec![];
         if let Some(c) = self.target() {
             let coarse = short(self.shoot.miss_m);

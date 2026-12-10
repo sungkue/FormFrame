@@ -1369,6 +1369,7 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         ("peak_g", J::Num(peak_g)),
         ("peak_heat_flux", J::Num(peak_heat_flux)),
         ("arc_qa", arc.to_json()),
+        ("attitude", super::attitude(samples.iter().map(|(t, tr)| (t0 + t, tr.q)))),
         (
             "bodies",
             arr(passes.iter().enumerate().map(|(i, p)| p.to_json(i, t0))),
