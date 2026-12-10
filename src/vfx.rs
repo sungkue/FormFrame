@@ -1,5 +1,7 @@
 use crate::{
-    R, fail,
+    R,
+    color::{self, Space},
+    fail,
     json::*,
     material::{Materials, Texture, fbm},
     math::{M, Q, Tr, V},
@@ -274,7 +276,7 @@ impl Paint {
             colors: colors.map(|c| c * intensity),
             noise: j["noise"].opt_f(default_noise)?,
             edge: (j["edge_color"] != J::Null)
-                .then(|| j["edge_color"].numbers::<3>().map(V::from))
+                .then(|| color::parse(&j["edge_color"], Space::Unit01, "edge_color").map(V::from))
                 .transpose()?,
             texture,
             opacity: j["opacity"].opt_f(0.9)?,
@@ -1091,10 +1093,27 @@ impl Effects {
             } else {
                 None
             };
-            let color = vector(&tr["color"], V(0.4, 0.85, 1.))?;
+            // shared by vfx_trails (0..1 in the schema) and ribbon_trails (HDR)
+            let (space, field) = if is_ribbon {
+                (Space::LinearHdr(f64::INFINITY), "ribbon_trails")
+            } else {
+                (Space::Unit01, "vfx_trails")
+            };
+            let base_rgb = color::parse_or(
+                &tr["color"],
+                space,
+                &format!("{field}.color"),
+                [0.4, 0.85, 1.],
+            )?;
+            let tip_rgb = color::parse_or(
+                &tr["tip_color"],
+                space,
+                &format!("{field}.tip_color"),
+                base_rgb,
+            )?;
             let mut paint = Paint::new(
                 tr,
-                [color, vector(&tr["tip_color"], color)?],
+                [V::from(base_rgb), V::from(tip_rgb)],
                 2.5,
                 true,
                 texture(tr),
@@ -1329,7 +1348,8 @@ impl Effects {
             };
             let colors = if e["color"] != J::Null {
                 let v = e["color"].items()?;
-                [vector(&v[0], V::Y)?, vector(&v[1], V::Y)?]
+                let pick = |i: usize| color::parse(&v[i], Space::Unit01, "vfx_particles.color");
+                [V::from(pick(0)?), V::from(pick(1)?)]
             } else if decal || bolt {
                 [V(1., 1., 1.); 2]
             } else if is_mesh {
@@ -1642,8 +1662,19 @@ impl Effects {
             }
             let step_frames = gt["step_frames"].opt_u(2)?.max(1);
             let count = gt["count"].opt_u(4)?.clamp(1, 16);
-            let tint = vector(&gt["tint"], V(0.25, 0.65, 1.0))?;
-            let end_tint = vector(&gt["end_tint"], tint * 0.5)?;
+            let hdr = Space::LinearHdr(5.);
+            let tint = V::from(color::parse_or(
+                &gt["tint"],
+                hdr,
+                "ghost_trail.tint",
+                [0.25, 0.65, 1.0],
+            )?);
+            let end_tint = V::from(color::parse_or(
+                &gt["end_tint"],
+                hdr,
+                "ghost_trail.end_tint",
+                (tint * 0.5).a(),
+            )?);
             let intensity = gt["intensity"].opt_f(1.2)?;
             let opacity = gt["opacity"].opt_f(0.55)?;
             let fade_power = gt["fade_power"].opt_f(1.4)?;
@@ -1712,7 +1743,14 @@ impl Effects {
                         let threshold = imp["threshold"].opt_f(0.48)?;
                         let contrast = imp["contrast"].opt_f(2.4)?;
                         let tint = (imp["tint"] != J::Null)
-                            .then(|| imp["tint"].numbers::<3>().map(V::from))
+                            .then(|| {
+                                color::parse(
+                                    &imp["tint"],
+                                    Space::LinearHdr(2.),
+                                    "impact_frames.tint",
+                                )
+                                .map(V::from)
+                            })
                             .transpose()?;
                         let hero_invert = imp["hero_invert"].flag().unwrap_or(true);
                         Ok(ImpactKind::Flash {

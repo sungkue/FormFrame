@@ -1040,8 +1040,8 @@ fn expand(node: &J, defs: &J, prefix: Option<&str>) -> J {
     };
     let mut out = BTreeMap::new();
     for k in ["description", "required", "enum"] {
-        let v = if n[k] != J::Null { &n[k] } else { &item[k] };
-        if *v != J::Null {
+        // a description beside a `$ref` (one use of a shared def) wins over the def's own
+        if let Some(v) = [node, n, item].map(|x| &x[k]).into_iter().find(|v| **v != J::Null) {
             out.insert(k.to_owned(), v.clone());
         }
     }

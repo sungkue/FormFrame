@@ -1,4 +1,4 @@
-use crate::{R, fail, image::Image, json::*, math::V, render_types::EnvSource};
+use crate::{R, color::Space, fail, image::Image, json::*, math::V, render_types::EnvSource};
 use std::process::{Command, Stdio};
 
 pub mod atmosphere;
@@ -158,12 +158,8 @@ pub(crate) fn configured(j: &J) -> Option<&J> {
 fn flag(j: &J, default: bool) -> R<bool> {
     if *j == J::Null { Ok(default) } else { j.flag() }
 }
-fn color(j: &J) -> R<[u8; 3]> {
-    let c = j.numbers::<3>()?;
-    if c.iter().any(|x| !(0.0..=255.).contains(x)) {
-        return fail("background/fog RGB range 0..255");
-    }
-    Ok(c.map(|x| x.round() as u8))
+fn color(j: &J, field: &str) -> R<[u8; 3]> {
+    Ok(crate::color::parse(j, Space::Srgb8, field)?.map(|x| x.round() as u8))
 }
 pub fn hdr_options(j: &J) -> bool {
     [
@@ -251,7 +247,7 @@ impl Film {
                 vacuum = true;
                 gradient = Some([[0; 3]; 2])
             }
-            c @ J::Arr(_) => gradient = Some([color(c)?; 2]),
+            c @ J::Arr(_) => gradient = Some([color(c, "background")?; 2]),
             b @ J::Obj(_) if b["image"] != J::Null => {
                 let mut child = Command::new(crate::render_types::ffmpeg())
                     .args([
@@ -296,7 +292,10 @@ impl Film {
                 });
             }
             b @ J::Obj(_) => {
-                gradient = Some([color(&b["top"])?, color(&b["bottom"])?]);
+                gradient = Some([
+                    color(&b["top"], "background.top")?,
+                    color(&b["bottom"], "background.bottom")?,
+                ]);
                 sky = Sky::parse(b)?;
             }
             _ => return fail("invalid background"),
@@ -308,7 +307,7 @@ impl Film {
             if b <= a || !(0.0..=8.).contains(&density) {
                 return fail("fog end must exceed start and density 0..=8");
             }
-            Some((color(&f["color"])?, a, b, density))
+            Some((color(&f["color"], "fog.color")?, a, b, density))
         } else {
             None
         };
@@ -431,8 +430,8 @@ impl Film {
         };
         let npr = crate::material::NprStyle::parse(j)?;
         let linear = srgb_table();
-        let lin_color = |c: &J, def: [u8; 3]| -> R<[f32; 3]> {
-            let rgb = if *c == J::Null { def } else { color(c)? };
+        let lin_color = |c: &J, field: &str, def: [u8; 3]| -> R<[f32; 3]> {
+            let rgb = if *c == J::Null { def } else { color(c, field)? };
             Ok(rgb.map(|v| linear[v as usize]))
         };
         let outline = match &j["outline"] {
@@ -479,7 +478,7 @@ impl Film {
                 }
                 Some(OutlineConfig {
                     ink,
-                    color: lin_color(&o["color"], [6, 6, 8])?,
+                    color: lin_color(&o["color"], "outline.color", [6, 6, 8])?,
                     width_px,
                     depth_threshold,
                     normal_threshold,
@@ -529,9 +528,13 @@ impl Film {
                     near_start,
                     mid_dist,
                     far_end,
-                    near_color: lin_color(&a["near_color"], [245, 226, 200])?,
-                    mid_color: lin_color(&a["mid_color"], [165, 185, 210])?,
-                    far_color: lin_color(&a["far_color"], [120, 148, 195])?,
+                    near_color: lin_color(
+                        &a["near_color"],
+                        "aerial_fog.near_color",
+                        [245, 226, 200],
+                    )?,
+                    mid_color: lin_color(&a["mid_color"], "aerial_fog.mid_color", [165, 185, 210])?,
+                    far_color: lin_color(&a["far_color"], "aerial_fog.far_color", [120, 148, 195])?,
                     density,
                     desaturate_mid,
                     desaturate_far,
@@ -576,23 +579,15 @@ impl Film {
                     density,
                     samples,
                     threshold,
-                    color: lin_color(&g["color"], [255, 232, 195])?,
+                    color: lin_color(&g["color"], "god_rays.color", [255, 232, 195])?,
                     light_pos,
                 })
             }
             _ => return fail("invalid god_rays value"),
         };
-        let floor_color = if j["floor_color"] != J::Null {
-            let c = j["floor_color"].numbers::<3>()?;
-            if c.iter()
-                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-            {
-                return fail("floor_color components must be in 0..=1");
-            }
-            Some(c)
-        } else {
-            None
-        };
+        let floor_color = (j["floor_color"] != J::Null)
+            .then(|| crate::color::parse(&j["floor_color"], Space::Unit01, "floor_color"))
+            .transpose()?;
         let lens = if let Some(l) = configured(&j["lens"]) {
             if !matches!(l, J::Obj(_)) {
                 return fail("lens must be an object");
@@ -716,24 +711,21 @@ impl Film {
             }
             let grade = if let Some(g) = configured(&l["grade"]) {
                 let split_tone = flag(&g["split_tone"], true)?;
-                let warm_highlights = if g["warm_highlights"] != J::Null {
-                    let c = g["warm_highlights"].numbers::<3>()?;
-                    if c.iter().any(|&v| !v.is_finite() || v < 0.0) {
-                        return fail("invalid lens.grade.warm_highlights");
-                    }
-                    c.map(|v| v as f32)
-                } else {
-                    [1.045, 1.0, 0.91]
-                };
-                let cool_shadows = if g["cool_shadows"] != J::Null {
-                    let c = g["cool_shadows"].numbers::<3>()?;
-                    if c.iter().any(|&v| !v.is_finite() || v < 0.0) {
-                        return fail("invalid lens.grade.cool_shadows");
-                    }
-                    c.map(|v| v as f32)
-                } else {
-                    [0.90, 0.985, 1.10]
-                };
+                let hdr = Space::LinearHdr(f64::INFINITY);
+                let warm_highlights = crate::color::parse_or(
+                    &g["warm_highlights"],
+                    hdr,
+                    "lens.grade.warm_highlights",
+                    [1.045, 1.0, 0.91],
+                )?
+                .map(|v| v as f32);
+                let cool_shadows = crate::color::parse_or(
+                    &g["cool_shadows"],
+                    hdr,
+                    "lens.grade.cool_shadows",
+                    [0.90, 0.985, 1.10],
+                )?
+                .map(|v| v as f32);
                 let shadow_strength = g["shadow_strength"].opt_f(0.65)?;
                 let black_lift = g["black_lift"].opt_f(0.0)?;
                 let contrast = g["contrast"].opt_f(0.0)?;

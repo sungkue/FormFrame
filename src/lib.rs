@@ -9,6 +9,7 @@ mod batch;
 mod buffers;
 mod cli;
 mod clip_edit;
+mod color;
 mod constraints;
 pub mod contract_types;
 pub mod discovery;
