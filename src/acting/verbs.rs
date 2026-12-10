@@ -969,6 +969,8 @@ struct Gest {
     hold_s: f64,
     /// (period s, count) for cycle verbs.
     cycles: Option<(f64, u32)>,
+    /// Effort (throw: the launch the swing delivers).
+    e: f64,
 }
 
 /// Channels, speech and arm IK goals of actor `who` for every script item it performs. `end` = last frame.
@@ -1260,6 +1262,7 @@ fn gesture(
         ph,
         hold_s,
         cycles,
+        e,
     }))
 }
 
@@ -1283,18 +1286,26 @@ fn reach_lean(
     (over > 0. && lever > 1e-6).then(|| (over / lever).min(1.).asin().to_degrees().min(max_deg))
 }
 
-/// Quadratic Bezier point.
-fn bezier(p: [V; 3], u: f64) -> V {
-    p[0] * ((1. - u) * (1. - u)) + p[1] * (2. * u * (1. - u)) + p[2] * (u * u)
+/// Cubic Bezier point.
+fn bezier(p: [V; 4], u: f64) -> V {
+    let w = 1. - u;
+    p[0] * (w * w * w) + p[1] * (3. * w * w * u) + p[2] * (3. * w * u * u) + p[3] * (u * u * u)
 }
 
-/// Throw swing control points [wind-up, control, follow-through] for shoulder `sh`, character frame `fr`/`up`,
-/// direction to the target `d`, opposite hip `hip`, arm chain length `l`, `k` = tuning throw_l: the curve passes
-/// the release point sh + d * k[2] l at its middle, where the release mark (antic + act / 2) falls.
-fn swing(sh: V, fr: V, up: V, d: V, hip: V, l: f64, k: [f64; 3]) -> [V; 3] {
+/// Throw swing control points [wind-up, c1, c2, follow-through] for shoulder `sh`, character frame `fr`/`up`,
+/// direction to the target `d`, opposite hip `hip`, arm chain length `l`, `k` = tuning throw_l, launch
+/// velocity `launch`: the curve passes the release point sh + d * k[2] l at its middle, where the release
+/// mark (antic + act / 2) falls, moving along `launch` at dB/du = path length (wind-up -> release ->
+/// hip), so the min-jerk swing timed T = 1.875 path / |launch| leaves the hand at the launch velocity.
+#[allow(clippy::too_many_arguments)]
+fn swing(sh: V, fr: V, up: V, d: V, hip: V, l: f64, k: [f64; 3], launch: V) -> [V; 4] {
     let wind = sh - fr * (k[0] * l) + up * (k[1] * l);
     let release = sh + d * (k[2] * l);
-    [wind, release * 2. - (wind + hip) * 0.5, hip]
+    let v = launch.unit() * ((release - wind).len() + (hip - release).len());
+    // B(1/2) = (P0 + 3(P1 + P2) + P3) / 8, B'(1/2) = 3/4 (P3 + P2 - P1 - P0)
+    let sum = (release * 8. - wind - hip) * (1. / 3.);
+    let diff = v * (4. / 3.) - (hip - wind);
+    [wind, (sum - diff) * 0.5, (sum + diff) * 0.5, hip]
 }
 
 /// Pass 2: arm IK goals sampled per frame from the layered pose (no post), in world space.
@@ -1486,7 +1497,15 @@ fn hand_target(
                 .and_then(|x| x.upper)
                 .or(body.pelvis)
                 .map_or(sh - up * len, p);
-            let path = swing(sh, fr, up, toward(sh), hip, len, tu.throw_l);
+            // the launch acting::time_one plans: vacuum arc over flight_time(effort) to the target
+            let d = toward(sh);
+            let release = sh + d * (tu.throw_l[2] * len);
+            let to = target.unwrap_or(sh + fr);
+            let tf =
+                super::handling::flight_time(V(to.0 - release.0, 0., to.2 - release.2).len(), g.e)
+                    .max(0.05);
+            let launch = to - release + V::Y * (0.5 * 9.81 * tf * tf);
+            let path = swing(sh, fr, up, d, hip, len, tu.throw_l, launch);
             if tau < g.ph.antic_s {
                 hand.lerp(path[0], antic_w)
             } else if tau < g.ph.antic_s + g.ph.act_s {
@@ -1621,18 +1640,18 @@ mod tests {
     fn throw_swing_passes_the_release_point_at_mid_path() {
         let (sh, fr, up) = (V(0.2, 1.4, 0.), V(0., 0., 1.), V::Y);
         let d = V(0., 0., 1.);
-        let p = swing(
-            sh,
-            fr,
-            up,
-            d,
-            V(-0.1, 0.9, 0.),
-            0.55,
-            Tuning::default().throw_l,
-        );
-        assert!((bezier(p, 0.5) - (sh + d * 0.44)).len() < 1e-12);
+        let launch = V(0., 4., 8.);
+        let hip = V(-0.1, 0.9, 0.);
+        let p = swing(sh, fr, up, d, hip, 0.55, Tuning::default().throw_l, launch);
+        let release = sh + d * 0.44;
+        assert!((bezier(p, 0.5) - release).len() < 1e-12);
         // release mark: min_jerk(0.5) = 0.5
-        assert!((bezier(p, timing::min_jerk(0.5)) - (sh + d * 0.44)).len() < 1e-12);
-        assert!((bezier(p, 0.) - p[0]).len() < 1e-12 && (bezier(p, 1.) - p[2]).len() < 1e-12);
+        assert!((bezier(p, timing::min_jerk(0.5)) - release).len() < 1e-12);
+        assert!((bezier(p, 0.) - p[0]).len() < 1e-12 && (bezier(p, 1.) - hip).len() < 1e-12);
+        // the hand leaves along the launch at dB/du = wind-up -> release -> hip path length
+        let h = 1e-6;
+        let tangent = (bezier(p, 0.5 + h) - bezier(p, 0.5 - h)) * (0.5 / h);
+        let path = (release - p[0]).len() + (hip - release).len();
+        assert!((tangent - launch.unit() * path).len() < 1e-6, "{tangent:?}");
     }
 }

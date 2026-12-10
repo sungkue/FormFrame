@@ -101,7 +101,6 @@ pub(crate) struct LocoLimb {
     pub left: bool,
     pub hip_h: f64,
     pub len: f64,
-    pub leg_l: f64, /*3D hip-contact*/
     pub pole_body: V,
     pub foot: Foot,
     pub neutral: [f64; 2],

@@ -593,7 +593,7 @@ fn active(spans: &[Span], t: f64) -> Option<usize> {
 }
 
 /// The gaze track of actor `who` (gaze settings `spec` = `actors[who].gaze`, `layer` = its acting layer) and its
-/// `result.acting.gaze` rows [who,from,to,target,mode,err_max_deg,body_turn_deg] (held spans; err over the part
+/// `result.acting.gaze` rows [who,from_s,to_s,target,mode,err_max_deg,body_turn_deg] (held spans; err over the part
 /// after the cascade settled, null when it never did). None for an actor without a head, or one the script
 /// does not name and without `gaze`.
 pub(crate) fn track(

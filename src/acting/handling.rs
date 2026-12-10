@@ -235,6 +235,108 @@ fn physical(ext: [f64; 3], mass_kg: Option<f64>) -> Body6 {
     }
 }
 
+/// The flying body of a throw item: `physical(ext)` with the item's `mass_kg` and `aero`.
+fn body_of(e: &J, id: &str, ext: [f64; 3]) -> R<Body6> {
+    let field = |key: &str| format!("script item {id}.{key}");
+    let mass = match &e["mass_kg"] {
+        J::Null => None,
+        v => Some(v.f().map_err(|x| format!("{}: {x}", field("mass_kg")))?),
+    };
+    let mut body = physical(ext, mass);
+    match &e["aero"] {
+        J::Null | J::Bool(true) => {}
+        J::Bool(false) => body.aero = obj([("enabled", J::Bool(false))]),
+        v @ J::Obj(_) => body.aero = v.clone(),
+        v => {
+            return fail(&format!(
+                "{}: expected false or an aero object, got {}",
+                field("aero"),
+                v.got()
+            ));
+        }
+    }
+    Ok(body)
+}
+
+/// Rest bounds (lo, hi) of a model, model space.
+fn rest_bounds(m: &crate::model::Model) -> (V, V) {
+    let rest = m.world(&m.rest);
+    let pts: Vec<Vec<V>> = m.meshes.iter().map(|mesh| mesh.skin(&rest)).collect();
+    crate::model::bounds(&pts).unwrap_or_default()
+}
+
+/// Closest distance (m) of a solved path to `p`.
+fn miss_of(path: &Trajectory6Dof, p: V) -> f64 {
+    path.samples
+        .windows(2)
+        .map(|w| seg_dist(p, w[0].1.t, w[1].1.t))
+        .fold((path.samples[0].1.t - p).len(), f64::min)
+}
+
+/// An aimed throw whose path passes farther than `radius` from its target: the request's prop does
+/// not get there (drag on a light, broad prop), reported once per item with the fields that change it.
+fn report_short(k: usize, to: &J, b: &Body6, miss: f64, radius: f64) {
+    if miss > radius {
+        crate::system::adjusted(
+            &format!("script.{k}.to"),
+            to.clone(),
+            obj([
+                ("mass_kg", J::Num(round4(b.mass))),
+                ("shape", st(b.shape)),
+                ("change", arr(["mass_kg", "aero", "to"].map(st))),
+            ]),
+            "out_of_reach_under_drag",
+        );
+    }
+}
+
+/// Dry-run copy of a `launch: aim` throw's flight (w3g 2.6): the run's body, aim and solve from the
+/// planned release point toward the planned target, so the plan carries the run's solver error or
+/// out-of-reach row. `prop` / `receiver` are (model, placement); `tf` the planned flight time.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_throw(
+    e: &J,
+    k: usize,
+    id: &str,
+    prop: (&crate::model::Model, M),
+    receiver: Option<(&crate::model::Model, M)>,
+    release: V,
+    target: V,
+    tf: f64,
+    fps: f64,
+) -> R<()> {
+    if !matches!(e["launch"].s(), Err(_) | Ok("aim")) {
+        return Ok(());
+    }
+    let (lo, hi) = rest_bounds(prop.0);
+    let s = prop.1.decomp().s;
+    let ext = [
+        (hi.0 - lo.0) * s.0.abs(),
+        (hi.1 - lo.1) * s.1.abs(),
+        (hi.2 - lo.2) * s.2.abs(),
+    ];
+    let body = body_of(e, id, ext)?;
+    let state = State {
+        t0: 0.,
+        pos: release,
+        vel: V::default(),
+        q: (rigid(prop.1).q * body.q_pm).unit(),
+        omega: V::default(),
+    };
+    let err = |x: Box<dyn std::error::Error + Send + Sync>| format!("script item {id} flight: {x}");
+    let tf = tf.max(1. / fps);
+    let vel = aim(&state, &body, target, tf, fps).map_err(err)?;
+    let flight_max = e["flight_max_s"].opt_f(FLIGHT_MAX_S)?;
+    let path = fly(&State { vel, ..state }, &body, flight_max, fps).map_err(err)?;
+    let radius = body.half[0]
+        + receiver.map_or(0., |(m, place)| {
+            let (lo, hi) = rest_bounds(m);
+            CONTACT_PER_H * (hi.1 - lo.1) * place.decomp().s.1.abs()
+        });
+    report_short(k, &e["to"], &body, miss_of(&path, target), radius);
+    Ok(())
+}
+
 /// One free_6dof solve from `s` for `dur` s; `sample(t)` takes actor seconds.
 fn fly(s: &State, b: &Body6, dur: f64, fps: f64) -> R<Trajectory6Dof> {
     let spec = obj([
@@ -257,15 +359,24 @@ fn fly(s: &State, b: &Body6, dur: f64, fps: f64) -> R<Trajectory6Dof> {
     solver6dof::solve(&spec, fps, dur)
 }
 
-/// Launch velocity that reaches `p_t` after `tf` s: the vacuum ballistic guess, then three
-/// corrections through the solve with the vacuum sensitivity ∂p/∂v = tf.
+/// Launch velocity toward `p_t` after `tf` s: the vacuum ballistic guess, then corrections through the
+/// solve with the vacuum sensitivity ∂p/∂v = tf while each cuts the miss at tf by a tenth or more (at
+/// most AIM_SOLVES solves; under drag a light, broad prop may not get there at any speed). Returns the
+/// solved launch with the smallest miss.
 fn aim(s: &State, b: &Body6, p_t: V, tf: f64, fps: f64) -> R<V> {
+    const AIM_SOLVES: usize = 8;
     let mut v = (p_t - s.pos + V(0., 0.5 * G * tf * tf, 0.)) * (1. / tf);
-    for _ in 0..3 {
+    let mut best = (f64::INFINITY, v);
+    for _ in 0..AIM_SOLVES {
         let path = fly(&State { vel: v, ..*s }, b, tf, fps)?;
-        v = v + (p_t - path.sample(s.t0 + tf).t) * (1. / tf);
+        let err = p_t - path.sample(s.t0 + tf).t;
+        if err.len() > 0.9 * best.0 {
+            break;
+        }
+        best = (err.len(), v);
+        v = v + err * (1. / tf);
     }
-    Ok(v)
+    Ok(best.1)
 }
 
 /// World velocity and angular velocity of a solved path at actor time `t`.
@@ -404,11 +515,8 @@ fn skeleton(c: &CastRef) -> Vec<(usize, Option<usize>)> {
 
 /// Rest height (m) of an actor under its placement at t = 0.
 fn height(c: &CastRef) -> f64 {
-    let m = c.model;
-    let rest = m.world(&m.rest);
-    let pts: Vec<Vec<V>> = m.meshes.iter().map(|mesh| mesh.skin(&rest)).collect();
-    let (lo, hi) = crate::model::bounds(&pts).unwrap_or_default();
-    (hi.1 - lo.1) * c.timeline.at_raw(m, 0.).1.decomp().s.1.abs()
+    let (lo, hi) = rest_bounds(c.model);
+    (hi.1 - lo.1) * c.timeline.at_raw(c.model, 0.).1.decomp().s.1.abs()
 }
 
 /// One prop's carrier segments, in time order.
@@ -618,19 +726,7 @@ impl Track {
             self.ext.1 * s.1.abs(),
             self.ext.2 * s.2.abs(),
         ];
-        let mut body = physical(ext, num("mass_kg")?);
-        match &e.spec["aero"] {
-            J::Null | J::Bool(true) => {}
-            J::Bool(false) => body.aero = obj([("enabled", J::Bool(false))]),
-            v @ J::Obj(_) => body.aero = v.clone(),
-            v => {
-                return fail(&format!(
-                    "{}: expected false or an aero object, got {}",
-                    field(e, "aero"),
-                    v.got()
-                ));
-            }
-        }
+        let body = body_of(&e.spec, &e.id, ext)?;
         // release state from the carrier: prop centre velocity and the hand's turn rate
         let (ta, tb) = ((t_r - DIFF_S).max(0.), t_r + DIFF_S);
         let c_own = place.pt(self.centre);
@@ -670,10 +766,18 @@ impl Track {
         let path = fly(&state, &body, flight_max, fps).map_err(solver_err)?;
         let floor = floor_hit(&path, body.half, floor_y);
         let stop = floor.map_or(t_r + flight_max, |f| f.0);
+        let radius = body.half[0]
+            + match to {
+                Target::Actor(k, _) => CONTACT_PER_H * height(&cast[k]),
+                Target::Point(_) => 0.,
+            };
+        let miss = miss_of(&path, p_t);
+        if let Launch::Aim = launch {
+            report_short(e.k, &e.spec["to"], &body, miss, radius);
+        }
         let contact = match to {
             Target::Actor(k, _) => {
                 let c = &cast[k];
-                let radius = body.half[0] + CONTACT_PER_H * height(c);
                 let joints = skeleton(c);
                 let last = end.min((stop * fps).floor() as usize);
                 ((t_r * fps).floor() as usize + 1..=last).find_map(|f| {
@@ -694,11 +798,6 @@ impl Track {
             }
             Target::Point(_) => None,
         };
-        let miss = path
-            .samples
-            .windows(2)
-            .map(|w| seg_dist(p_t, w[0].1.t, w[1].1.t))
-            .fold((path.samples[0].1.t - p_t).len(), f64::min);
         self.push(
             t_r,
             Seg::Flight {
@@ -760,16 +859,38 @@ impl Track {
                     .to_degrees(),
             )
         });
+        // the thrower's posed body front at release against the horizontal direction to the target
+        let me = &cast[e.who];
+        let (w, pl) = me.timeline.at(me.model, t_r);
+        let mb = &me.timeline.body;
+        let from = mb.pelvis.or(mb.root).map_or(pl.1, |b| pl.pt(w[b].1));
+        let (front, to_dir) = (pl.dir(mb.heading(me.model, &w)[0]), at_release - from);
+        let (front, to_dir) = (V(front.0, 0., front.2), V(to_dir.0, 0., to_dir.2));
+        let face_err = (front.len() > 1e-9 && to_dir.len() > 1e-9).then(|| {
+            J::Num(round1(
+                front
+                    .unit()
+                    .dot(to_dir.unit())
+                    .clamp(-1., 1.)
+                    .acos()
+                    .to_degrees(),
+            ))
+        });
+        let at = |p: V| nums(p.a().map(round2));
         let row = arr([
             st(cast[self.prop].label),
+            st(me.label),
             J::Num(round2(t_r)),
+            at(s0.t),
             J::Num(round2(v_hand.len())),
             J::Num(round2(vel.len())),
             dir_err.map_or(J::Null, J::Num),
+            face_err.unwrap_or(J::Null),
             opt(hit.map(|h| h.0 - t_r)),
             opt(hit.map(|h| h.0)),
             J::Num(round2(t_pred)),
             with,
+            at(path.sample(hit.map_or(t_r + flight_max, |h| h.0)).t),
             opt(hit.map(|h| h.1)),
             J::Num(round2(miss)),
             J::Num(round4(body.mass)),
@@ -854,17 +975,26 @@ pub(crate) fn install_props(
     let throws = if rows.is_empty() {
         J::Null
     } else {
+        // times s on the actor clock; *_pos_m world [x,y,z]; dir_err_deg = angle between the hand's
+        // release velocity and the launch velocity; face_err_deg = angle between the thrower's posed body
+        // front at release and the direction to the target (0 = facing it); miss_m = closest pass of the
+        // flight to the aim point at contact_pred_t (the `<prop>:contact` mark when defined); end_pos_m =
+        // where it hit, rested or was after flight_max_s
         let cols = [
             "prop",
+            "who",
             "release_t",
-            "hand_v",
-            "launch_v",
+            "release_pos_m",
+            "hand_mps",
+            "launch_mps",
             "dir_err_deg",
+            "face_err_deg",
             "flight_s",
             "contact_t",
             "contact_pred_t",
             "with",
-            "speed",
+            "end_pos_m",
+            "contact_mps",
             "miss_m",
             "mass_kg",
             "shape",
