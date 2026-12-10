@@ -3390,10 +3390,15 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         let file = trajectory.ok_or("a shot dry run evaluates only with trajectory_out")?;
         let path = st(&file.path.to_string_lossy());
         file.publish()?;
-        return Ok(obj([
+        let mut preview = obj([
             ("trajectory_out", path),
             ("frames", num(cameras.views.len())),
-        ]));
+        ]);
+        report::solve_reports(&scene, &world, &mut preview)?;
+        if let Some(auto) = report::auto(&scene.film, &cameras) {
+            preview["auto"] = auto;
+        }
+        return Ok(preview);
     };
     let world_files = world.write_outputs(j, &scene, &lighting)?;
     let mut track_files = tracks.close(j, &cameras.views)?;

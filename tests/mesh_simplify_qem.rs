@@ -319,4 +319,18 @@ fn zero_error_prevents_movement() {
     );
     assert_eq!(result["faces_after"].u().unwrap(), before);
     assert_eq!(result["max_error_used"].f().unwrap(), 0.0);
+    // nothing could collapse, so the 25% target is reported missed, not passed over
+    assert_eq!(
+        result["target_faces"].u().unwrap(),
+        (before as f64 * 0.25).round() as usize
+    );
+    assert_eq!(result["target_reached"], J::Bool(false));
+    let warnings = result["warnings"].items().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .s()
+            .unwrap()
+            .starts_with("mesh-polish simplification: missed its target by")),
+        "{warnings:?}"
+    );
 }

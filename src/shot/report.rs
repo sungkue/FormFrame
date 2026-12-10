@@ -38,7 +38,6 @@ pub(super) fn report(
         ref clock,
         start,
         end,
-        ref motion_reports,
         ..
     } = *world;
     let mut result = obj([
@@ -146,9 +145,7 @@ pub(super) fn report(
     for (k, v) in world_result.obj()? {
         result[k.as_str()] = v.clone();
     }
-    for (k, v) in motion_reports.obj()? {
-        result[k.as_str()] = v.clone();
-    }
+    solve_reports(scene, world, &mut result)?;
     let frames = Some(end - start + 1);
     let mut cost = Vec::new();
     if !names.is_empty() {
@@ -171,7 +168,7 @@ pub(super) fn report(
 /// `result.auto`: values the shot derives from fields the job may have set for another reason (a `camera.target`
 /// placed only to aim also sets the DOF focus and the shadow fit). Each entry has the first frame's `value`, the
 /// `range` over the shot when it moves, and the `source` that set it.
-fn auto(film: &Film, cameras: &Views) -> Option<J> {
+pub(super) fn auto(film: &Film, cameras: &Views) -> Option<J> {
     let views = &cameras.views;
     if views.is_empty() {
         return None;
@@ -245,6 +242,45 @@ fn subject_defocus(
     let focus = distance.unwrap_or(view.focus);
     let blur = film.dof_blur_px(focus, focus.clamp(lo[2], hi[2]), gpu)?;
     crate::probe::subject_defocus(blur, size)
+}
+
+/// Solver outcomes (`ik_report`, `look_at_report`, `flight_6dof_report`, `motion_6dof_report`)
+/// and their result warnings, written alike into a run's result and a dry run's preview.
+pub(super) fn solve_reports(scene: &Scene, world: &World, out: &mut J) -> R<()> {
+    for (k, v) in world.motion_reports.obj()? {
+        if k == "warnings" {
+            for w in v.items()? {
+                out["warnings"].push(w.clone())?;
+            }
+        } else {
+            out[k.as_str()] = v.clone();
+        }
+    }
+    let (mut flights, mut motions, mut warnings) = (vec![], vec![], vec![]);
+    for (a, label) in scene.actors.iter().zip(&scene.labels) {
+        if let Some(track) = &a.flight {
+            let (mut row, w) = track.report(&format!("actor '{label}' flight_6dof"));
+            row["actor"] = st(label);
+            flights.push(row);
+            warnings.extend(w);
+        }
+        if let Some(m6) = a.timeline.motion_6dof() {
+            let mut row = m6.report.clone();
+            row["actor"] = st(label);
+            motions.push(row);
+            warnings.extend(m6.warnings(&format!("actor '{label}' motion_6dof")));
+        }
+    }
+    if !flights.is_empty() {
+        out["flight_6dof_report"] = arr(flights);
+    }
+    if !motions.is_empty() {
+        out["motion_6dof_report"] = arr(motions);
+    }
+    for w in warnings {
+        out["warnings"].push(st(&w))?;
+    }
+    Ok(())
 }
 
 /// Dry-run entries: what the job fields fix before any model loads (see `crate::cost`).

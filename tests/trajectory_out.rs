@@ -109,4 +109,61 @@ fn dry_run_trajectory_matches_rendered_flight_6dof_state() {
         .find(|a| a.get("key").as_str() == "ship")
         .expect("ship in state_out");
     assert_eq!(v3(rendered.get("pos")), ship(12));
+    // no target and no bodies: a report row without a verdict, and nothing to warn about
+    for out in [preview, &real] {
+        let row = &out.get("flight_6dof_report").as_arr()[0];
+        assert_eq!(row.get("actor").as_str(), "ship");
+        assert_eq!(*row.get("shoot_converged"), Val::Null);
+        assert!(out.get("warnings").as_arr_or_empty().is_empty(), "{out:?}");
+    }
+}
+
+#[test]
+fn a_flight_into_a_body_is_reported_and_warned_by_the_dry_run_and_the_run() {
+    let tmp = TempDir::new("trajectory_out_impact");
+    let dir = tmp.path();
+    let glb = dir.join("probe.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0, 0.0, 0.0],
+        [0.4, 0.4, 0.4],
+        &PbrMat::new("hull", [0.7, 0.7, 0.75], 0.8, 0.3),
+    );
+    fs::write(&glb, b.build()).unwrap();
+    // Radial fall from rest at r = 20 m onto a radius-10 body (mu 4000): the surface is crossed at
+    // sqrt(r0^3 / (2 mu)) * (sqrt(1/4) + acos(sqrt(1/2))) = 1.285 s. The target point at r = 15 is
+    // passed through (hit), but it lies above the surface, so going below it is a crash.
+    let job = |traj: &str| {
+        format!(
+            r#"{{"op":"shot","width":16,"height":16,"fps":10,"start_frame":0,"end_frame":14,
+            "renderer":"cpu","format":"png_seq","output":"{out}","trajectory_out":"{traj}",
+            "camera":{{"pos":[0,10,80],"target":[0,10,0]}},
+            "actors":[{{"model":"{glb}","label":"probe","flight_6dof":{{"duration_s":1.4,"dt_s":0.01,
+            "dry_mass_kg":1,"position":[0,20,0],"bodies":[{{"mu":4000,"radius_m":10}}],
+            "target":{{"position":[0,15,0]}}}}}}]}}"#,
+            out = esc_path(&dir.join("frames")),
+            traj = esc_path(&dir.join(traj)),
+            glb = esc_path(&glb),
+        )
+    };
+    let dry = submit(true, &job("dry.json"));
+    let real = submit(false, &job("real.json"));
+    for out in [dry.get("preview"), &real] {
+        let row = &out.get("flight_6dof_report").as_arr()[0];
+        assert_eq!(row.get("actor").as_str(), "probe");
+        assert!(row.get("shoot_converged").as_bool(), "{row:?}");
+        assert!(row.get("target_miss_m").as_f64() <= row.get("target_tolerance_m").as_f64());
+        let body = &row.get("bodies").as_arr()[0];
+        assert!(body.get("min_altitude_m").as_f64() < 0., "{body:?}");
+        let impact = body.get("impact_t_s").as_f64();
+        assert!((impact - 1.285).abs() < 0.02, "impact at {impact} s");
+        let warnings = out.get("warnings").as_arr();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].as_str().starts_with(
+                "actor 'probe' flight_6dof: the track goes below the surface of body 0"
+            ),
+            "{warnings:?}"
+        );
+    }
 }
