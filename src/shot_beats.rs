@@ -793,6 +793,9 @@ impl Timeline {
             .as_ref()
             .map_or(base_dur, |m6| (m6.t0 + m6.duration_s).max(base_dur))
     }
+    pub(crate) fn motion_6dof(&self) -> Option<&crate::dynamics::solver6dof::Trajectory6Dof> {
+        self.motion_6dof.as_ref()
+    }
     pub fn quantize(&self, t: f64) -> f64 {
         match self.quant {
             Some(s) => ((t * s + 1e-9).floor() / s).max(0.),

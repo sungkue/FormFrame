@@ -1029,6 +1029,25 @@ fn ik_targets_shot_and_clip_edit_and_triggered_look_at() {
             "clip-edit IK miss: {p:?}"
         );
     }
+    // A goal 2 m ahead of a 0.55 m arm: clamped at full extension, reported and warned.
+    let far = run(
+        &dir,
+        r#"{"op":"clip-edit","model":"hero.gltf","source_clip":"Walk","clip":"WalkFar","output":"reach_far.glb",
+           "ik_targets":[{"bones":["upper_arm.R","forearm.R","hand.R"],"target_pos":[-0.45,1.2,2.5],"from_frame":5,"to_frame":25}]}"#,
+    );
+    let row = &far.get("ik_report").as_arr()[0];
+    assert!(row.get("unreachable_deficit_m").as_f64() > 1.0, "{row:?}");
+    assert!(
+        row.get("unreachable_frames").as_str().starts_with('5'),
+        "{row:?}"
+    );
+    let warnings = far.get("warnings").as_arr();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .starts_with("ik_targets[0]: target out of reach by up to")),
+        "{warnings:?}"
+    );
 
     // look_at on_trigger: weight 0 until the trigger's enter (frame 11), then the head turns.
     let look = r#""actors":[{"model":"hero.gltf","label":"hero","clip":"Walk",
@@ -1292,6 +1311,13 @@ fn beats_clip_t0_and_actors_bounds_clamp() {
     );
     assert!(
         rep.get("ik_report").as_arr()[0].get("max_error_m").as_f64() < 0.03,
+        "{rep:?}"
+    );
+    // The goal is 0.36-0.38 m from the shoulder of a 0.55 m arm: in reach, though look_at turns the
+    // chest after the solve and moves the hand off it, so there is no out-of-reach verdict.
+    assert_eq!(
+        rep.get("ik_report").as_arr()[0].get("unreachable_deficit_m"),
+        &Val::Null,
         "{rep:?}"
     );
     assert!(
