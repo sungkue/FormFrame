@@ -22,6 +22,7 @@ mod views;
 mod world;
 use camera::camera;
 pub use camera::tracks_only;
+pub use world::{TRACK_OUTPUTS, track_output};
 pub(crate) use camera::{SubjectFrame, evaluate_camera, track_vec};
 use output_plan::OutputPlan;
 use renderer::Renderer;
@@ -125,6 +126,8 @@ struct Actor {
     paint: Option<Materials>,
     mat_keys: crate::material::MaterialKeys,
     sequence: Option<MeshSequenceData>,
+    /// `flight_6dof` solver track behind the anchor, for `trajectory_out` solver state.
+    flight: Option<FlightTrack>,
     skeleton: Vec<(usize, Option<usize>)>,
     shell_meta: Option<crate::shell::ShellAssetMeta>,
     shell_states: Vec<crate::shell::ShellFrameState>,
@@ -3308,32 +3311,42 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
     crate::render_types::dimensions(w, h)?;
     Ok((w, h))
 }
+type FlightTrack = Arc<crate::dynamics::flight_trajectory::InMemoryFlightTrack>;
+#[allow(clippy::type_complexity)]
 fn prepare_ext_anchors(
     j: &J,
     specs: &[&J],
     labels: &[String],
     fps: f64,
-) -> R<(Vec<Option<crate::ext::WorldTransformFn>>, Option<f64>)> {
+) -> R<(
+    Vec<Option<crate::ext::WorldTransformFn>>,
+    Vec<Option<FlightTrack>>,
+    Option<f64>,
+)> {
     let mut anchored: Vec<Option<crate::ext::WorldTransformFn>> = vec![None; labels.len()];
+    let mut flights: Vec<Option<FlightTrack>> = vec![None; labels.len()];
     let mut flight_ms = None;
-    for (dst, spec) in anchored.iter_mut().zip(specs) {
+    for ((dst, flight), spec) in anchored.iter_mut().zip(&mut flights).zip(specs) {
         if spec["flight_6dof"] != J::Null {
-            let (anchor, ms) = crate::ext::flight_anchor(&spec["flight_6dof"])?;
+            let (anchor, track, ms) = crate::ext::flight_anchor(&spec["flight_6dof"])?;
             *dst = Some(anchor);
+            *flight = Some(track);
             *flight_ms.get_or_insert(0.0) += ms;
         }
     }
     if let Some(reg) = crate::ext::current() {
         for hook in reg.physics_hooks() {
             let hook_anchors = hook.prepare_actor_anchors(j, specs, labels, fps)?;
-            for (dst, src) in anchored.iter_mut().zip(hook_anchors) {
+            for ((dst, flight), src) in anchored.iter_mut().zip(&mut flights).zip(hook_anchors) {
                 if src.is_some() {
                     *dst = src;
+                    // the hook's anchor now moves the actor, not the flight solve
+                    *flight = None;
                 }
             }
         }
     }
-    Ok((anchored, flight_ms))
+    Ok((anchored, flights, flight_ms))
 }
 
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {

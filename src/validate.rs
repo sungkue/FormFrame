@@ -724,11 +724,11 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
         crate::shot_world::validate(j)?;
     }
     if crate::shot::tracks_only(j) {
-        if j["camera_out"] == J::Null
-            && j["light_track_out"] == J::Null
-            && j["framing_qa"] != J::Bool(true)
-        {
-            return fail("empty passes require a track output or framing_qa: true");
+        if crate::shot::track_output(j).is_none() && j["framing_qa"] != J::Bool(true) {
+            return fail(&format!(
+                "empty passes render nothing: set one of {} or framing_qa: true",
+                crate::shot::TRACK_OUTPUTS.join(", ")
+            ));
         }
     } else if j["output"] == J::Null {
         return fail("shot requires output");
@@ -946,6 +946,22 @@ mod tests {
         ] {
             assert!(request(&shot(extra)).is_ok(), "{extra}");
         }
+    }
+
+    #[test]
+    fn empty_passes_run_with_any_report_file() {
+        for field in [
+            "state_out",
+            "events_out",
+            "trajectory_out",
+            "camera_out",
+            "light_track_out",
+        ] {
+            let extra = format!(r#","passes":[],"{field}":"report.json""#);
+            assert!(request(&shot(&extra)).is_ok(), "{field}");
+        }
+        let err = request(&shot(r#","passes":[]"#)).unwrap_err().to_string();
+        assert!(err.contains("state_out") && err.contains("framing_qa"), "{err}");
     }
 
     #[test]
