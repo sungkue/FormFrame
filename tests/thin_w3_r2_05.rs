@@ -175,8 +175,10 @@ fn spawn_shapes_and_prewarm_place_births() {
     };
     let point = row(r#","pos":[0,1,0]"#, 2);
     let sphere = row(r#","pos":[0,1,0],"spawn":{"shape":"sphere","radius":1}"#, 2);
-    assert!(point.get("extent_m").as_f64() < 0.1, "{point:?}");
-    assert!(sphere.get("extent_m").as_f64() > 1.2, "{sphere:?}");
+    let side = |r: &Val| r.get("box_m").as_arr().iter().map(Val::as_f64).fold(0., f64::max);
+    assert!(side(&point) < 0.1, "{point:?}");
+    // a radius-1 sphere of births spans more than 1.2 m on its widest side
+    assert!(side(&sphere) > 1.2, "{sphere:?}");
     assert!(sphere.get("y_min").as_f64() >= -1e-9 && sphere.get("y_max").as_f64() <= 2.0 + 1e-9);
     // births lie on the hips -> hand.R segment, 0.15 m tall until the hand moves at 0.42 s
     let bones = row(r#","spawn":{"shape":"bones","bones":["hips","hand.R"]}"#, 2);
@@ -232,7 +234,9 @@ fn result_rows_report_contact_speed_and_model_size() {
     // builtin:rock: about 1 m across, so its rest diagonal is 1.4..2.2 m, times scale 0.2
     let model_m = mesh.get("model_m").as_f64();
     assert!((0.25..0.5).contains(&model_m), "{mesh:?}");
-    assert!(mesh.get("extent_m").as_f64() >= 0.5 * 0.1 * 1.4, "{mesh:?}");
+    let sides = mesh.get("box_m").as_arr();
+    // the old diagonal bound 0.5 * 0.1 * 1.4 m, as the side of a cube
+    assert!(sides.iter().all(|x| x.as_f64() >= 0.5 * 0.1 * 1.4 / 3f64.sqrt() - 1e-3), "{mesh:?}");
     for r in rows {
         assert!(r.get("y_min").as_f64() <= r.get("y_max").as_f64(), "{r:?}");
     }
