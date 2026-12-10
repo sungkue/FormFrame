@@ -19,10 +19,11 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
         }
         (std::env::current_dir()?, parse(&b)?)
     } else {
-        let path = std::path::absolute(path)?;
+        let abs = std::path::absolute(path)?;
+        job_file_guard(&abs, path, operation)?;
         (
-            path.parent().ok_or("invalid job path")?.to_owned(),
-            read_json(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+            abs.parent().ok_or("invalid job path")?.to_owned(),
+            read_json(&abs)?,
         )
     };
     if !matches!(j, J::Obj(_)) {
@@ -49,6 +50,74 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
     }
     ops::resolve(&mut j, &dir)?;
     Ok(j)
+}
+/// The positional argument is the job's JSON file. A model, image or other input there (anything not
+/// starting with `{`) gets the job to write instead of a JSON parser error; JSON mistakes in a real
+/// job still get their line and column from the parser.
+fn job_file_guard(abs: &Path, given: &Path, op: Option<&str>) -> R<()> {
+    let mut head = [0u8; 512];
+    let n = std::fs::File::open(abs)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| format!("{}: {e}", abs.display()))?;
+    let text = head[..n].strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&head[..n]);
+    if matches!(text.iter().find(|b| !b.is_ascii_whitespace()), None | Some(b'{')) {
+        return Ok(());
+    }
+    let field = op
+        .and_then(op_schema)
+        .and_then(|s| {
+            s["required"]
+                .list()
+                .ok()?
+                .iter()
+                .filter_map(|k| k.s().ok())
+                .find(|k| ops::INPUT_FIELDS.contains(k))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "model".into());
+    let op = op.unwrap_or("<op>");
+    let job = obj([("op", st(op)), (field.as_str(), st(&given.to_string_lossy()))]).dump();
+    fail(&format!(
+        "{} is not a job JSON file: the last argument is the path of a job JSON object, and input files go inside the job. Write {job} to job.json and run: formframe {op} --json job.json (or pipe it: formframe submit --json -); fields: formframe tool describe --op {op}",
+        given.display()
+    ))
+}
+/// The schema of a built-in or extension op, for help text and argument guidance.
+fn op_schema(op: &str) -> Option<J> {
+    match ops::lookup(op)? {
+        ops::Op::Ext(h) => Some(h.spec().schema),
+        ops::Op::Builtin(_) => {
+            Some(discovery::schema()["$defs"][format!("op_{op}").as_str()].clone())
+        }
+    }
+}
+/// `formframe <op> --help`: what to supply and where the rest is, not the schema.
+fn op_usage(op: &str, schema: &J) -> String {
+    let required: Vec<&str> = schema["required"]
+        .list()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|k| k.s().ok())
+        .filter(|k| *k != "op")
+        .collect();
+    let mut out = format!(
+        "formframe {op} [--auto-start|--standalone] [--dry-run] [--json] JOB.json|-\n  required: {}\n",
+        if required.is_empty() {
+            "(none besides op)".to_owned()
+        } else {
+            required.join(", ")
+        }
+    );
+    if let Ok(example) = discovery::template(Some(op), true) {
+        out.push_str(&format!(
+            "  example:  formframe {op} --json job.json   with job.json = {}\n",
+            example.dump()
+        ));
+    }
+    out.push_str(&format!(
+        "  fields:   formframe tool describe --op {op} --json   (--fields a.b expands one, --full gives all)\n  skeleton: formframe tool template {op} --minimal --json\n  schema:   formframe {op} --schema   (full JSON schema of this op)"
+    ));
+    out
 }
 fn split_list(s: &str) -> Vec<String> {
     s.split(',')
@@ -150,7 +219,7 @@ fn entry() -> R<()> {
         .map(autostart::prepare)
         .transpose()?;
     args.retain(|a| !a.starts_with("--ready-event="));
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "--schema") {
         if args.first().map(String::as_str) == Some("tool") {
             println!(
                 "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] --json\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude"
@@ -175,24 +244,21 @@ Examples:
             return Ok(());
         }
         let schema = discovery::schema();
-        if let Some(op) = args.first().filter(|s| !s.starts_with('-')) {
-            match ops::lookup(op) {
-                Some(ops::Op::Ext(h)) => {
-                    println!("{}", h.spec().schema.dump());
-                    return Ok(());
-                }
-                Some(ops::Op::Builtin(_)) => {
-                    println!("{}", schema["$defs"][format!("op_{op}").as_str()].dump());
-                    return Ok(());
-                }
-                None => {}
+        if let Some(op) = args.first().filter(|s| !s.starts_with('-'))
+            && let Some(spec) = op_schema(op)
+        {
+            if args.iter().any(|a| a == "--schema") {
+                println!("{}", spec.dump());
+            } else {
+                println!("{}", op_usage(op, &spec));
             }
+            return Ok(());
         }
         if args.iter().any(|s| s == "--json") {
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate (opt-in): --autotune --explore a[,b] --allow codes --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE=1 (shot gate on), FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate (opt-in): --autotune --explore a[,b] --allow codes --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE=1 (shot gate on), FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?

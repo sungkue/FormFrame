@@ -429,16 +429,13 @@ impl HumanoidRigMap {
     pub fn resolve_for_job(m: &Model, j: &crate::json::J, cfg: &crate::json::J) -> crate::R<Self> {
         use crate::json::J;
         let mut rig = Self::resolve_humanoid(m);
-        let src = if j["humanoid_rig"] != J::Null {
-            &j["humanoid_rig"]
-        } else {
-            &cfg["humanoid_rig"]
-        };
-        let map = match src {
-            J::Null => return Ok(rig),
-            J::Str(p) => crate::read_json(std::path::Path::new(p))?,
-            v => v.clone(),
-        };
+        let map = crate::input_doc(
+            if j["humanoid_rig"] != J::Null { j } else { cfg },
+            "humanoid_rig",
+        )?;
+        if map == J::Null {
+            return Ok(rig);
+        }
         for (role, bone) in map.obj()? {
             let id = m.id(bone.s()?)?;
             let slot = match role.as_str() {

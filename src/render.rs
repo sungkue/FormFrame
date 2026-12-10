@@ -1030,7 +1030,7 @@ fn compare(
         } else {
             if item["overlay"] != J::Null {
                 let spec = &item["overlay"];
-                let cams = crate::stages::doc(spec, "cameras")?;
+                let cams = crate::input_doc(spec, "cameras")?;
                 let panel = crate::stages::panel(&cams, spec["panel"].s()?)?;
                 let video = crate::video::Video::open_panel(
                     spec,
