@@ -626,9 +626,11 @@ pub fn default_renderer() -> &'static str {
 
 /// Time a request spent blocked instead of running; reported apart in `metrics`.
 pub enum Wait {
-    /// Async pool before a worker took the job, and compute/render/batch slots.
+    /// Async pool before a worker took the job, and compute/render/batch slots, all per lane
+    /// (`jobs::lane`): a light request counts only the light requests ahead of it.
     Queue,
-    /// The GPU lease held by another shot (`FORMFRAME_GPU_WAIT_S` bounds the `auto` wait).
+    /// The GPU lease held by another shot (`FORMFRAME_GPU_WAIT_S` bounds the `auto` wait), and
+    /// for a heavy shot the pauses in which it lends the GPU to light requests between frames.
     Gpu,
 }
 pub fn waited(kind: Wait, d: std::time::Duration) {
