@@ -69,7 +69,7 @@ const DOMAINS: &[DomainSpec] = &[
         summary: "Deterministic CPU and OpenGL GPU rendering, cine_* look presets, Hable/AgX film lens chain, volumetric clouds, procedural terrain, GPU instancing, custom shaders, 6 AOV passes, VFX ribbons/particles, and motion trails.",
         doc: "docs/ai/lookdev.md",
         invariants: &[
-            "look_preset values: studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight; explicit fields override the preset.",
+            "look_preset values: studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight (formframe tool preset lists all and shows each one's fields); job fields merge over the preset key by key inside objects, arrays and scalars replace, and false turns a preset block (fog, atmosphere, aerial_fog, god_rays, bloom) off.",
             "ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
             "Use quality='fast' or look_preset='preview_fast' during iteration; switch to quality='high' for final renders. renderer defaults to auto (GPU first, CPU fallback with result.renderer_fallback); force renderer:'cpu' for bit-deterministic 0-VRAM output.",
             "zebra and curvature AOV passes are available with look_preset modeling_catchlight.",
@@ -326,11 +326,349 @@ pub fn index() -> R<J> {
                     "formframe tool describe --op <op> [--fields a,b.c] [--full] [--with-result] --json",
                 ),
                 st("formframe tool template <op|workflow> [--minimal] --json"),
+                st("formframe tool preset [<family>] [<name>] --json"),
+                st("formframe tool shader-prelude"),
             ]),
         ),
         ("domains", arr(domains)),
         ("routes", J::Obj(routes)),
     ]))
+}
+
+/// A family of names that stand for a bundle of values. `names_at` points at the schema enum (the one list of
+/// valid names); `expand` returns the fields a name stands for, or `None` when the name selects a rule
+/// computed from the scene (framing from the subject, mass from bone names) that has no static values.
+struct PresetFamily {
+    id: &'static str,
+    field: &'static str,
+    names_at: &'static str,
+    summary: &'static str,
+    expand: Option<fn(&str) -> R<J>>,
+}
+
+const PRESET_FAMILIES: &[PresetFamily] = &[
+    PresetFamily {
+        id: "look",
+        field: "look_preset",
+        names_at: "$defs/look_preset",
+        summary: "Film, lighting and lens fields for shot/sheet/start; job fields merge over them (objects per key, false turns a block off).",
+        expand: Some(|n| Ok(crate::film::look_presets()[n].clone())),
+    },
+    PresetFamily {
+        id: "material",
+        field: "material_overrides[].preset",
+        names_at: "$defs/material_preset",
+        summary: "Override fields applied before the rule's own fields.",
+        expand: Some(|n| Ok(crate::material::material_presets()[n].clone())),
+    },
+    PresetFamily {
+        id: "terrain",
+        field: "terrain.preset",
+        names_at: "$defs/shot_terrain/oneOf/1/properties/preset",
+        summary: "Terrain fields; the other terrain fields override them (dunes ripples come only from preset dunes).",
+        expand: Some(crate::environment::TerrainConfig::preset_fields),
+    },
+    PresetFamily {
+        id: "shell",
+        field: "shell preset",
+        names_at: "$defs/op_shell/properties/preset",
+        summary: "Fur/rug/moss shell fields; length defaults to length_of_diagonal x the model diagonal.",
+        expand: Some(crate::shell::preset_fields),
+    },
+    PresetFamily {
+        id: "shot_size",
+        field: "camera.shot_size",
+        names_at: "$defs/shot_size",
+        summary: "Rule: camera distance, height and fov from the subject's measured height and head.",
+        expand: None,
+    },
+    PresetFamily {
+        id: "lighting",
+        field: "lighting",
+        names_at: "$defs/op_shot/properties/lighting",
+        summary: "Rule: key/fill/rim weights of the built-in rig, scaled by exposure and the camera basis.",
+        expand: None,
+    },
+    PresetFamily {
+        id: "quality",
+        field: "quality",
+        names_at: "$defs/op_shot/properties/quality",
+        summary: "Rule: shadow map size, SSAO and other film defaults; explicit fields win.",
+        expand: None,
+    },
+    PresetFamily {
+        id: "mass",
+        field: "mass_preset",
+        names_at: "$defs/mass_preset",
+        summary: "Rule: per-bone density multipliers chosen by bone and prop names.",
+        expand: None,
+    },
+    PresetFamily {
+        id: "hand_pose",
+        field: "clip-edit hand_poses[].preset",
+        names_at: "$defs/op_clip-edit/properties/hand_poses/items/properties/preset",
+        summary: "Rule: finger curl angles applied to bones whose names match finger patterns.",
+        expand: None,
+    },
+    PresetFamily {
+        id: "grip_pose",
+        field: "reach_ik.grip_pose.preset",
+        names_at: "$defs/reach_ik/properties/grip_pose/properties/preset",
+        summary: "Rule: finger curl angles for a held prop.",
+        expand: None,
+    },
+    PresetFamily {
+        id: "curve",
+        field: "time_scale_keys[].curve, keyposes[].curve.preset",
+        names_at: "$defs/op_shot/properties/time_scale_keys/items/properties/curve",
+        summary: "Rule: easing function between two keys.",
+        expand: None,
+    },
+    PresetFamily {
+        id: "vfx_particle",
+        field: "vfx_particles[].kind",
+        names_at: "$defs/vfx_particle/properties/kind",
+        summary: "Rule: emitter behaviour with per-kind defaults (see tool describe --op shot --fields vfx_particles; tool template vfx_*).",
+        expand: None,
+    },
+    PresetFamily {
+        id: "flight",
+        field: "flight_6dof.kind",
+        names_at: "$defs/solver_6dof/properties/kind",
+        summary: "Rule: 6-DOF flight profile.",
+        expand: None,
+    },
+];
+
+fn preset_names(f: &PresetFamily) -> R<Vec<&'static str>> {
+    let mut node = schema();
+    for seg in f.names_at.split('/') {
+        node = match seg.parse::<usize>() {
+            Ok(i) => node.items()?.get(i).ok_or("preset family schema path")?,
+            Err(_) => &node[seg],
+        };
+    }
+    node["enum"].items()?.iter().map(|n| n.s()).collect()
+}
+
+/// `tool preset [<family>] [<name>]`: every preset family with its names; one family; or what one name
+/// stands for. A name alone is enough when only one family has it.
+pub fn preset(args: &[&str]) -> R<J> {
+    let family_card = |f: &PresetFamily| -> R<J> {
+        let names = preset_names(f)?.into_iter().map(|n| match f.expand {
+            Some(e) => {
+                let d = e(n).map(|v| v["description"].clone()).unwrap_or(J::Null);
+                if d == J::Null {
+                    st(n)
+                } else {
+                    obj([("name", st(n)), ("description", d)])
+                }
+            }
+            None => st(n),
+        });
+        Ok(obj([
+            ("family", st(f.id)),
+            ("field", st(f.field)),
+            (
+                "kind",
+                st(if f.expand.is_some() { "bundle" } else { "rule" }),
+            ),
+            ("summary", st(f.summary)),
+            ("names", arr(names)),
+        ]))
+    };
+    let shown = |f: &PresetFamily, name: &str| -> R<J> {
+        let mut out = match f.expand {
+            Some(e) => e(name)?,
+            None => obj([("rule", st(f.summary))]),
+        };
+        out["family"] = st(f.id);
+        out["field"] = st(f.field);
+        out["name"] = st(name);
+        Ok(out)
+    };
+    let family = |id: &str| -> R<&'static PresetFamily> {
+        PRESET_FAMILIES.iter().find(|f| f.id == id).ok_or_else(|| {
+            let ids: Vec<&str> = PRESET_FAMILIES.iter().map(|f| f.id).collect();
+            format!("unknown preset family '{id}'; families: {}", ids.join(", ")).into()
+        })
+    };
+    match args {
+        [] => Ok(obj([
+            (
+                "families",
+                arr(PRESET_FAMILIES
+                    .iter()
+                    .map(family_card)
+                    .collect::<R<Vec<_>>>()?),
+            ),
+            (
+                "hint",
+                st(
+                    "formframe tool preset <family> <name> --json shows the fields a name stands for",
+                ),
+            ),
+        ])),
+        [fam, name] => {
+            let f = family(fam)?;
+            if !preset_names(f)?.contains(name) {
+                let names = preset_names(f)?;
+                let mut msg = format!("unknown {fam} preset '{name}'; names: {}", names.join(", "));
+                if let Some(sugg) = suggest_closest(name, names) {
+                    msg.push_str(&format!("; did you mean '{sugg}'?"));
+                }
+                return fail(&msg);
+            }
+            shown(f, name)
+        }
+        [one] => {
+            if let Ok(f) = family(one) {
+                return family_card(f);
+            }
+            let mut owners = Vec::new();
+            for f in PRESET_FAMILIES {
+                if preset_names(f)?.contains(one) {
+                    owners.push(f);
+                }
+            }
+            match owners[..] {
+                [f] => shown(f, one),
+                [] => {
+                    let mut all = Vec::new();
+                    for f in PRESET_FAMILIES {
+                        all.extend(preset_names(f)?);
+                    }
+                    let mut msg = format!(
+                        "unknown preset or family '{one}'; run: formframe tool preset --json"
+                    );
+                    if let Some(sugg) = suggest_closest(one, all) {
+                        msg.push_str(&format!("; did you mean '{sugg}'?"));
+                    }
+                    fail(&msg)
+                }
+                _ => {
+                    let ids: Vec<&str> = owners.iter().map(|f| f.id).collect();
+                    fail(&format!(
+                        "'{one}' names a preset in several families ({}); run: formframe tool preset <family> {one}",
+                        ids.join(", ")
+                    ))
+                }
+            }
+        }
+        _ => fail("usage: formframe tool preset [<family>] [<name>]"),
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    fn keys(j: &J) -> BTreeSet<&str> {
+        j.obj().unwrap().keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn tool_preset_lists_every_family_from_its_source() {
+        let list = parse(preset(&[]).unwrap().dump().as_bytes()).unwrap();
+        let cards = list["families"].items().unwrap();
+        assert_eq!(cards.len(), PRESET_FAMILIES.len());
+        let names = |id: &str| -> BTreeSet<String> {
+            let card = cards
+                .iter()
+                .find(|c| c["family"].s().unwrap() == id)
+                .unwrap();
+            card["names"]
+                .items()
+                .unwrap()
+                .iter()
+                .map(|n| n.s().or_else(|_| n["name"].s()).unwrap().to_owned())
+                .collect()
+        };
+        let own = |j: &J| {
+            keys(j)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(names("look"), own(crate::film::look_presets()));
+        assert_eq!(names("material"), own(crate::material::material_presets()));
+        for f in PRESET_FAMILIES {
+            assert!(!preset_names(f).unwrap().is_empty(), "{}", f.id);
+            for n in preset_names(f).unwrap() {
+                let shown = parse(preset(&[f.id, n]).unwrap().dump().as_bytes()).unwrap();
+                assert_eq!(shown["name"].s().unwrap(), n);
+                assert!(
+                    shown["fields"] != J::Null
+                        || shown["defaults"] != J::Null
+                        || f.expand.is_none(),
+                    "{} {n}",
+                    f.id
+                );
+            }
+        }
+        let golden = preset(&["cine_golden_hour"]).unwrap();
+        assert_eq!(
+            golden["defaults"],
+            crate::film::look_presets()["cine_golden_hour"]["defaults"]
+        );
+        assert_eq!(golden["family"].s().unwrap(), "look");
+        let e = preset(&["cine_goldenhour"]).unwrap_err().to_string();
+        assert!(e.contains("did you mean 'cine_golden_hour'"), "{e}");
+        assert!(
+            preset(&["terrain", "alps"])
+                .unwrap_err()
+                .to_string()
+                .contains("alpine")
+        );
+        assert_eq!(preset(&["shot_size"]).unwrap()["kind"].s().unwrap(), "rule");
+        assert!(index().unwrap().dump().contains("tool preset"));
+    }
+
+    fn fam(id: &str) -> &'static PresetFamily {
+        PRESET_FAMILIES.iter().find(|f| f.id == id).unwrap()
+    }
+
+    #[test]
+    fn bundle_presets_expand_to_fields_that_reproduce_them() {
+        for n in preset_names(fam("terrain")).unwrap() {
+            let fields = &preset(&["terrain", n]).unwrap()["fields"];
+            let mut from_fields = crate::environment::TerrainConfig::parse(fields)
+                .unwrap()
+                .unwrap();
+            let named = crate::environment::TerrainConfig::preset(n).unwrap();
+            from_fields.dunes = named.dunes;
+            assert_eq!(
+                format!("{from_fields:?}"),
+                format!("{named:?}"),
+                "terrain {n}"
+            );
+        }
+        for n in preset_names(fam("shell")).unwrap() {
+            let shown = preset(&["shell", n]).unwrap();
+            let mut fields = shown["fields"].clone();
+            fields["length"] = J::Num(shown["length_of_diagonal"].f().unwrap() * 1.5);
+            let from_fields = crate::shell::parse_config(&fields, 1.5).unwrap();
+            let mut named = crate::shell::parse_config(&obj([("preset", st(n))]), 1.5).unwrap();
+            named.preset = None;
+            assert_eq!(
+                format!("{from_fields:?}"),
+                format!("{named:?}"),
+                "shell {n}"
+            );
+        }
+        for n in preset_names(fam("material")).unwrap() {
+            let mut rule = preset(&["material", n]).unwrap()["fields"].clone();
+            rule["match"] = st("*");
+            let job = obj([
+                ("op", st("shot")),
+                ("model", st("a.glb")),
+                ("output", st("a.png")),
+                ("frame", num(0)),
+                ("material_overrides", arr([rule])),
+            ]);
+            crate::validate::request(&job).unwrap_or_else(|e| panic!("material {n}: {e}"));
+        }
+    }
 }
 
 /// L2 discovery: medium-resolution domain card synchronized directly with schema metadata.

@@ -1528,8 +1528,9 @@ impl WorkerState {
                     self.gl.delete_texture(backdrop_tex);
                     self.gl.delete_texture(env_tex);
                     return fail(&format!(
-                        "custom_shader '{}' (user code starts at expanded line {}): {e}",
-                        spec.source_path, user_line
+                        "custom_shader '{}': {}",
+                        spec.source_path,
+                        shaders::user_glsl_lines(&e, user_line, spec.source.lines().count())
                     ));
                 }
             }

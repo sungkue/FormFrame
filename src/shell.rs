@@ -189,6 +189,37 @@ fn opt_strings(j: &J, key: &str) -> R<Vec<String>> {
         .collect()
 }
 
+/// The shell `fields` a preset stands for (`tool preset shell <name>`). `length` scales with the model, so it
+/// is given apart as `length_of_diagonal` (default length = that fraction of the bounding-box diagonal).
+pub(crate) fn preset_fields(name: &str) -> R<J> {
+    let d = preset_defaults(Some(name))?;
+    // f32 sources print at their written precision, not as widened binary fractions.
+    let f = |x: f32| J::Num((f64::from(x) * 1e6).round() / 1e6);
+    let v3 = |v: [f32; 3]| arr(v.map(f));
+    Ok(obj([
+        (
+            "fields",
+            obj([
+                ("layers", num(d.layers)),
+                ("density", f(d.density)),
+                ("clump", f(d.clump)),
+                ("taper", f(d.taper)),
+                ("curl", f(d.curl)),
+                ("flow", v3(d.flow)),
+                ("gravity", v3(d.gravity)),
+                ("ao", f(d.ao)),
+                ("base_color", v3(d.base_color)),
+                ("tip_color", v3(d.tip_color)),
+                ("up_min", f(d.up_min)),
+                ("up_softness", f(d.up_softness)),
+                ("curvature_weight", f(d.curvature_weight)),
+                ("curvature_mode", st(d.curvature_mode)),
+            ]),
+        ),
+        ("length_of_diagonal", J::Num(d.length_ratio)),
+    ]))
+}
+
 pub fn parse_config(j: &J, diag: f64) -> R<ShellConfig> {
     let preset = match j["preset"].s() {
         Ok(s) => Some(s.to_owned()),

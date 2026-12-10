@@ -378,8 +378,8 @@ vec4 shade_custom() {
     ));
     assert!(!ok, "bad GLSL must fail compilation on GPU");
     assert!(
-        stderr.contains("user code starts at expanded line"),
-        "expected line diagnostic in compile error, got: {stderr}"
+        stderr.contains("line 1"),
+        "expected the error on line 1 of the user's file, got: {stderr}"
     );
 }
 
