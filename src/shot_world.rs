@@ -3,7 +3,8 @@
 use crate::{
     R, fail,
     json::*,
-    material::{Materials, PaintPatch},
+    keys::mix,
+    material::{MatKey, MatTrack, Materials, PaintPatch, parse_material_keys},
     math::*,
     model::Model,
     render_types::LocalLight,
@@ -12,12 +13,6 @@ use crate::{
 };
 use std::path::Path;
 
-fn curve(c: &J, u: f64) -> R<f64> {
-    match c.s() {
-        Ok("smoothstep") | Ok("ease") => Ok(smoothstep(u)),
-        _ => crate::timeline::ease(c, u.clamp(0., 1.)),
-    }
-}
 fn rgb(v: &J, what: &str) -> R<Option<[f64; 3]>> {
     if *v == J::Null {
         return Ok(None);
@@ -30,90 +25,6 @@ fn rgb(v: &J, what: &str) -> R<Option<[f64; 3]>> {
 }
 fn mix3(a: [f64; 3], b: [f64; 3], u: f64) -> [f64; 3] {
     std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * u).max(0.))
-}
-
-struct MatKey {
-    frame: usize,
-    emission: Option<[f64; 3]>,
-    color: Option<[f64; 3]>,
-    rough: Option<f64>,
-    curve: J,
-}
-struct MatGroup {
-    pattern: String,
-    keys: Vec<MatKey>,
-}
-impl MatGroup {
-    fn field<T: Copy>(
-        &self,
-        f: usize,
-        get: impl Fn(&MatKey) -> Option<T>,
-        lerp: impl Fn(T, T, f64) -> T,
-    ) -> Option<T> {
-        let keyed: Vec<&MatKey> = self.keys.iter().filter(|k| get(k).is_some()).collect();
-        let next = keyed.partition_point(|k| k.frame <= f);
-        match (next.checked_sub(1).map(|i| keyed[i]), keyed.get(next)) {
-            (None, None) => None,
-            (None, Some(b)) => get(b),
-            (Some(a), None) => get(a),
-            (Some(a), Some(b)) => {
-                let u = (f - a.frame) as f64 / (b.frame - a.frame) as f64;
-                let u = curve(&a.curve, u).unwrap_or(u);
-                Some(lerp(get(a)?, get(b)?, u))
-            }
-        }
-    }
-    fn eval(&self, f: usize) -> PaintPatch {
-        PaintPatch {
-            emission: self.field(f, |k| k.emission, mix3),
-            color: self.field(f, |k| k.color, mix3),
-            rough: self.field(f, |k| k.rough, |a, b, u| a + (b - a) * u),
-        }
-    }
-}
-fn parse_material_keys(j: &J) -> R<Vec<MatGroup>> {
-    let mut groups: Vec<MatGroup> = vec![];
-    for k in j["material_keys"].list()? {
-        if k["keys"] != J::Null {
-            continue;
-        }
-        let pattern = k["match"].s()?.to_lowercase();
-        if pattern.is_empty() {
-            return fail("material_keys.match must be nonempty");
-        }
-        let rough = if k["roughness"] == J::Null {
-            None
-        } else {
-            let r = k["roughness"].f()?;
-            if !(0.0..=1.).contains(&r) {
-                return fail("material_keys.roughness must be within 0..1");
-            }
-            Some(r)
-        };
-        let key = MatKey {
-            frame: k["frame"].u()?,
-            emission: rgb(&k["emissive"], "material_keys.emissive")?,
-            color: rgb(&k["color"], "material_keys.color")?,
-            rough,
-            curve: k["curve"].clone(),
-        };
-        curve(&key.curve, 0.5).map_err(|e| format!("material_keys.curve: {e}"))?;
-        if key.emission.is_none() && key.color.is_none() && key.rough.is_none() {
-            return fail("material_keys entry needs emissive, color or roughness");
-        }
-        if let Some(g) = groups.iter_mut().find(|g| g.pattern == pattern) {
-            if g.keys.last().is_some_and(|l| l.frame >= key.frame) {
-                return fail("material_keys frames must increase per match");
-            }
-            g.keys.push(key);
-        } else {
-            groups.push(MatGroup {
-                pattern,
-                keys: vec![key],
-            });
-        }
-    }
-    Ok(groups)
 }
 
 struct Action {
@@ -189,7 +100,8 @@ pub struct Run {
 }
 
 pub struct WorldFx {
-    groups: Vec<MatGroup>,
+    /// Paint-driving material key tracks; `Some(actor)` for an actor's own `material_keys`.
+    groups: Vec<(Option<usize>, MatTrack)>,
     pub triggers: Vec<Trigger>,
     runs: Vec<Run>,
     pub events: Vec<Event>,
@@ -220,7 +132,19 @@ fn light_ids(j: &J) -> R<Vec<String>> {
 }
 impl WorldFx {
     pub fn parse(j: &J, labels: Vec<String>, models: &[&Model]) -> R<Self> {
-        let groups = parse_material_keys(j)?;
+        // labels list the shot's own model first (when it has one), then actors[].
+        let actors = j["actors"].list()?;
+        let first_actor = labels.len() - actors.len();
+        let mut groups: Vec<(Option<usize>, MatTrack)> = parse_material_keys(&j["material_keys"])?
+            .into_iter()
+            .map(|t| (None, t))
+            .collect();
+        for (i, a) in actors.iter().enumerate() {
+            for t in parse_material_keys(&a["material_keys"])? {
+                groups.push((Some(first_actor + i), t));
+            }
+        }
+        groups.retain(|(_, t)| t.keys.states().any(MatKey::drives_paint));
         let ids = light_ids(j)?;
         let mut triggers = vec![];
         for t in j["proximity_triggers"].list()? {
@@ -465,9 +389,9 @@ impl WorldFx {
         let Some(names) = self.names.get(actor).and_then(|n| n.get(mid)) else {
             return false;
         };
-        self.groups
-            .iter()
-            .any(|g| Materials::name_matches(&g.pattern, names))
+        self.groups.iter().any(|(scope, g)| {
+            scope.is_none_or(|s| s == actor) && Materials::name_matches(&g.pattern, names)
+        })
             || self.triggers.iter().any(|t| {
                 t.actions.iter().any(|a| {
                     a.material
@@ -481,17 +405,23 @@ impl WorldFx {
         let n = self.names.get(actor).map_or(0, Vec::len);
         (0..n).map(|mid| self.touches(actor, mid)).collect()
     }
-    fn patch(&self, actor: usize, mid: usize, f: usize, paint: &Materials) -> PaintPatch {
+    /// `f`: output frame (trigger levels); `key_frame`: actor-clock frame (material keys).
+    fn patch(&self, actor: usize, mid: usize, f: usize, key_frame: f64, paint: &Materials) -> PaintPatch {
         let names = &self.names[actor][mid];
         let mut patch = PaintPatch::default();
-        for g in &self.groups {
-            if !Materials::name_matches(&g.pattern, names) {
+        let lerp = |x: f64, y: f64, u: f64| x + (y - x) * u;
+        for (scope, g) in &self.groups {
+            if scope.is_some_and(|s| s != actor) || !Materials::name_matches(&g.pattern, names) {
                 continue;
             }
-            let p = g.eval(f);
-            patch.emission = p.emission.or(patch.emission);
-            patch.color = p.color.or(patch.color);
-            patch.rough = p.rough.or(patch.rough);
+            let Some((a, b, u)) = g.keys.at(key_frame) else {
+                continue;
+            };
+            // A later track wins for the fields it keys; a field first keyed at `b` blends from the material.
+            patch.emission =
+                mix(a.emissive, b.emissive, u, paint.base_emission(mid), mix3).or(patch.emission);
+            patch.color = mix(a.color, b.color, u, paint.base_color(mid), mix3).or(patch.color);
+            patch.rough = mix(a.roughness, b.roughness, u, paint.base_rough(mid), lerp).or(patch.rough);
         }
         for (ti, trig) in self.triggers.iter().enumerate() {
             let e = self.level(ti, f);
@@ -519,15 +449,26 @@ impl WorldFx {
         }
         patch
     }
-    /// Per-frame patched materials for one actor, or `None` when nothing changes.
-    pub fn paint(&self, actor: usize, f: usize, paint: Option<&Materials>) -> Option<Materials> {
+    /// Per-frame patched materials for one actor, or `None` when nothing changes. `paint` is the one
+    /// this frame draws (a mesh_sequence frame's or the model's); `key_frame` is the actor-clock frame
+    /// (`keys::frame(clock.at(t), fps)`), the same time `MaterialKeys::evaluate` gets.
+    pub fn paint(
+        &self,
+        actor: usize,
+        f: usize,
+        key_frame: f64,
+        paint: Option<&Materials>,
+    ) -> Option<Materials> {
         let paint = paint?;
         if !self.active() {
             return None;
         }
-        let patches: Vec<(usize, PaintPatch)> = (0..self.names.get(actor).map_or(0, Vec::len))
+        // shortcut: a mesh_sequence frame is matched by the first frame's mesh names; upgrade if
+        // sequences change their mesh layout per frame.
+        let meshes = self.names.get(actor).map_or(0, Vec::len).min(paint.mesh_count());
+        let patches: Vec<(usize, PaintPatch)> = (0..meshes)
             .filter(|&mid| self.touches(actor, mid))
-            .map(|mid| (mid, self.patch(actor, mid, f, paint)))
+            .map(|mid| (mid, self.patch(actor, mid, f, key_frame, paint)))
             .filter(|(_, p)| !p.is_empty())
             .collect();
         (!patches.is_empty()).then(|| paint.patched(&patches))
@@ -571,8 +512,13 @@ impl WorldFx {
             ])
         }))
     }
-    fn material_state(&self, end: usize, paints: &[Option<&Materials>]) -> J {
-        let mut patterns: Vec<String> = self.groups.iter().map(|g| g.pattern.clone()).collect();
+    fn material_state(&self, end: usize, key_frame: f64, paints: &[Option<&Materials>]) -> J {
+        let mut patterns: Vec<String> = vec![];
+        for (_, g) in &self.groups {
+            if !patterns.contains(&g.pattern) {
+                patterns.push(g.pattern.clone());
+            }
+        }
         for t in &self.triggers {
             for a in &t.actions {
                 if let Some(p) = &a.material {
@@ -593,20 +539,27 @@ impl WorldFx {
                     .and_then(|mid| paints.get(ai).copied().flatten().map(|p| (ai, mid, p)))
             });
             if let Some((ai, mid, paint)) = hit {
-                let patch = self.patch(ai, mid, end, paint);
+                let patch = self.patch(ai, mid, end, key_frame, paint);
                 entry["emissive"] = nums(patch.emission.unwrap_or(paint.base_emission(mid)));
                 entry["color"] = nums(patch.color.unwrap_or(paint.base_color(mid)));
                 entry["roughness"] = J::Num(patch.rough.unwrap_or(paint.base_rough(mid)));
-            } else if let Some(g) = self.groups.iter().find(|g| g.pattern == pattern) {
-                let patch = g.eval(end);
-                if let Some(e) = patch.emission {
+            } else if let Some((a, b, u)) = self
+                .groups
+                .iter()
+                .find(|(_, g)| g.pattern == pattern)
+                .and_then(|(_, g)| g.keys.at(key_frame))
+            {
+                // No loaded material: a field not yet keyed at `a` still blends from an unknown value, so
+                // it is left out.
+                let keyed3 = |x: Option<[f64; 3]>, y: Option<[f64; 3]>| x.zip(y).map(|(x, y)| mix3(x, y, u));
+                if let Some(e) = keyed3(a.emissive, b.emissive) {
                     entry["emissive"] = nums(e);
                 }
-                if let Some(c) = patch.color {
+                if let Some(c) = keyed3(a.color, b.color) {
                     entry["color"] = nums(c);
                 }
-                if let Some(r) = patch.rough {
-                    entry["roughness"] = J::Num(r);
+                if let Some((x, y)) = a.roughness.zip(b.roughness) {
+                    entry["roughness"] = J::Num(x + (y - x) * u);
                 }
             }
             out.push(entry);
@@ -955,7 +908,7 @@ pub fn snapshot(
         ("fps", J::Num(fps)),
         ("actors", actors_json),
         ("lights", lights_json),
-        ("materials", fx.material_state(end, paints)),
+        ("materials", fx.material_state(end, crate::keys::frame(sim_t, fps), paints)),
         ("triggers", fx.trigger_state(end)),
     ])
 }
@@ -1067,8 +1020,9 @@ pub fn validate_ik(g: &J, shot: bool) -> R<()> {
 
 /// Model-free validation of the shot world-continuity fields (run by `validate::request`).
 pub fn validate(j: &J) -> R<()> {
+    // Same actor list as `shot::scene` (the shot's own model or mesh_sequence first).
     let specs: Vec<&J> = std::iter::once(j)
-        .filter(|j| j["model"] != J::Null)
+        .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
         .chain(j["actors"].list()?)
         .collect();
     let labels: Vec<String> = specs

@@ -31,6 +31,7 @@ pub mod img_decode;
 mod inspect;
 mod jobs;
 pub mod json;
+mod keys;
 mod kinematics;
 mod landmarks;
 pub mod ledger;

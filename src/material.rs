@@ -1,5 +1,11 @@
 use crate::render_types::{Environment, Lights, LocalLight, Style};
-use crate::{R, fail, json::*, math::V, model::Model};
+use crate::{
+    R, fail,
+    json::*,
+    keys::{Track, mix},
+    math::V,
+    model::Model,
+};
 mod procedural;
 pub(crate) use procedural::{
     CustomBlend, CustomShaderSpec, CustomUniformVal, GpuFinishDesc, fbm, material_presets,
@@ -181,198 +187,184 @@ impl Default for FrameMatMod {
     }
 }
 
-#[derive(Clone)]
-struct MatKeyState {
-    frame: usize,
-    curve: J,
-    visible: bool,
-    opacity: f64,
-    alpha_cutoff: Option<f64>,
-    uv_offset: [f64; 2],
-    uv_scale: [f64; 2],
-    color: Option<[f64; 3]>,
-    emissive: Option<[f64; 3]>,
-    erosion: Option<f64>,
-    uniforms: BTreeMap<String, CustomUniformVal>,
+/// One `material_keys` state, the same for both forms. `None`: no key up to here sets the field (the
+/// material's own value). Routing, decided here once: color, emissive and roughness drive the material
+/// factors (`shot_world::WorldFx` paint patch: CPU, GPU, trigger blends, state_out); the other fields
+/// drive the per-frame shading mod (`MaterialKeys` → `FrameMatMod`).
+#[derive(Clone, Default)]
+pub(crate) struct MatKey {
+    pub visible: Option<bool>,
+    pub opacity: Option<f64>,
+    pub alpha_cutoff: Option<f64>,
+    pub uv_offset: Option<[f64; 2]>,
+    pub uv_scale: Option<[f64; 2]>,
+    pub color: Option<[f64; 3]>,
+    pub emissive: Option<[f64; 3]>,
+    pub roughness: Option<f64>,
+    pub erosion: Option<f64>,
+    pub uniforms: BTreeMap<String, CustomUniformVal>,
 }
 
-impl Default for MatKeyState {
-    fn default() -> Self {
-        Self {
-            frame: 0,
-            curve: J::Null,
-            visible: true,
-            opacity: 1.0,
-            alpha_cutoff: None,
-            uv_offset: [0.0, 0.0],
-            uv_scale: [1.0, 1.0],
-            color: None,
-            emissive: None,
-            erosion: None,
-            uniforms: BTreeMap::new(),
+impl MatKey {
+    /// Writes the fields key `k` gives; the rest hold the previous key's value.
+    fn set(&mut self, k: &J) -> R<()> {
+        let unit = |name: &str| -> R<Option<f64>> {
+            if k[name] == J::Null {
+                return Ok(None);
+            }
+            let v = k[name].f()?;
+            if !(0.0..=1.0).contains(&v) {
+                return fail(&format!("material_keys {name} must be in 0..=1"));
+            }
+            Ok(Some(v))
+        };
+        let pair = |name: &str| -> R<Option<[f64; 2]>> {
+            if k[name] == J::Null {
+                return Ok(None);
+            }
+            let v = k[name].numbers::<2>()?;
+            if v.iter().any(|x| !x.is_finite()) {
+                return fail(&format!("material_keys {name} must be finite"));
+            }
+            Ok(Some(v))
+        };
+        let rgb = |name: &str| -> R<Option<[f64; 3]>> {
+            if k[name] == J::Null {
+                return Ok(None);
+            }
+            let v = k[name].numbers::<3>()?;
+            if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
+                return fail(&format!("material_keys {name} must be nonnegative"));
+            }
+            Ok(Some(v))
+        };
+        if k["visible"] != J::Null {
+            self.visible = Some(k["visible"].flag()?);
         }
+        self.opacity = unit("opacity")?.or(self.opacity);
+        self.alpha_cutoff = unit("alpha_cutoff")?.or(self.alpha_cutoff);
+        self.roughness = unit("roughness")?.or(self.roughness);
+        self.erosion = unit("erosion")?.or(self.erosion);
+        self.uv_offset = pair("uv_offset")?.or(self.uv_offset);
+        self.uv_scale = pair("uv_scale")?.or(self.uv_scale);
+        self.color = rgb("color")?.or(self.color);
+        self.emissive = rgb("emissive")?.or(self.emissive);
+        if k["uniforms"] != J::Null {
+            for (name, v) in k["uniforms"].obj()? {
+                validate_custom_uniform_name(name)?;
+                self.uniforms.insert(name.clone(), CustomUniformVal::parse(v)?);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn drives_paint(&self) -> bool {
+        self.color.is_some() || self.emissive.is_some() || self.roughness.is_some()
+    }
+    fn drives_shading(&self) -> bool {
+        self.visible.is_some()
+            || self.opacity.is_some()
+            || self.alpha_cutoff.is_some()
+            || self.uv_offset.is_some()
+            || self.uv_scale.is_some()
+            || self.erosion.is_some()
+            || !self.uniforms.is_empty()
     }
 }
 
+/// The keys of one `match` pattern (lower-cased).
+pub(crate) struct MatTrack {
+    pub pattern: String,
+    pub keys: Track<MatKey>,
+}
+
+/// One level's `material_keys` (shot or actor) in either form: flat `{match, frame, ...}` entries and
+/// grouped `{match, keys: [{frame, ...}]}` entries merge per match in array order, frames strictly
+/// increasing. Model-free, so dry-run validation runs it too.
+pub(crate) fn parse_material_keys(list: &J) -> R<Vec<MatTrack>> {
+    let mut by_match: Vec<(String, Vec<&J>)> = vec![];
+    for item in list.list()? {
+        let pattern = item["match"].s()?.to_lowercase();
+        if pattern.is_empty() {
+            return fail("material_keys match must be nonempty");
+        }
+        let keys: Vec<&J> = if item["keys"] == J::Null {
+            vec![item]
+        } else {
+            let keys = item["keys"].items()?;
+            if keys.is_empty() {
+                return fail("material_keys keys cannot be empty");
+            }
+            keys.iter().collect()
+        };
+        match by_match.iter_mut().find(|(p, _)| *p == pattern) {
+            Some((_, list)) => list.extend(keys),
+            None => by_match.push((pattern, keys)),
+        }
+    }
+    by_match
+        .into_iter()
+        .map(|(pattern, keys)| {
+            let keys = keys
+                .into_iter()
+                .map(|k| Ok((k["frame"].u()? as f64, k["curve"].clone(), k)))
+                .collect::<R<Vec<_>>>()?;
+            let keys = Track::build(&format!("material_keys '{pattern}'"), keys, MatKey::set)?;
+            Ok(MatTrack { pattern, keys })
+        })
+        .collect()
+}
+
 struct MatKeyTrack {
-    keys: Vec<MatKeyState>,
+    keys: Track<MatKey>,
     meshes: Vec<bool>,
 }
 
 pub struct MaterialKeys {
     tracks: Vec<MatKeyTrack>,
     mesh_may_blend: Vec<bool>,
+    /// The actor draws no `Materials` (`appearance: "clay"`), so no paint patch exists: color and
+    /// emissive keys set the clay surface here instead.
+    clay: bool,
 }
 
 impl MaterialKeys {
-    pub fn empty(mesh_count: usize) -> Self {
-        Self {
-            tracks: Vec::new(),
-            mesh_may_blend: vec![false; mesh_count],
+    /// Shading keys of one shot spec: the shot's `material_keys` reach every actor, an actor's own
+    /// `material_keys` reach only that actor (`spec` is `shot` itself for the shot's own model).
+    /// `clay`: the spec draws no `Materials`; color and emissive keys then land here, not in the paint.
+    pub fn parse(shot: &J, spec: &J, m: &Model, clay: bool) -> R<Self> {
+        let mut found = parse_material_keys(&shot["material_keys"])?;
+        if !std::ptr::eq(shot, spec) {
+            found.extend(parse_material_keys(&spec["material_keys"])?);
         }
-    }
-
-    pub fn parse(j: &J, m: &Model) -> R<Self> {
-        let items = j["material_keys"].list()?;
-        if items.is_empty() {
-            return Ok(Self::empty(m.meshes.len()));
-        }
-        let mut by_pattern: BTreeMap<String, Vec<MatKeyState>> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for group in items {
-            if group["keys"] == J::Null && group["frame"] != J::Null {
+        let names = Materials::mesh_names(m);
+        let mut mesh_may_blend = vec![false; m.meshes.len()];
+        let mut tracks = vec![];
+        for t in found {
+            if !t.keys.states().any(|k| {
+                k.drives_shading() || clay && (k.color.is_some() || k.emissive.is_some())
+            }) {
                 continue;
             }
-            let pat = group["match"].s()?.to_lowercase();
-            if pat.is_empty() {
-                return fail("empty material_keys match");
-            }
-            let key_items = group["keys"].items()?;
-            if key_items.is_empty() {
-                return fail("material_keys keys cannot be empty");
-            }
-            let list = by_pattern.entry(pat.clone()).or_insert_with(|| {
-                order.push(pat);
-                Vec::new()
-            });
-            for entry in key_items {
-                let frame = entry["frame"].u()?;
-                if entry["curve"] != J::Null {
-                    crate::timeline::ease(&entry["curve"], 0.5)?;
-                }
-                if let Some(prev) = list.last()
-                    && prev.frame >= frame
-                {
-                    return fail("material_keys frames must increase per match");
-                }
-                let mut st = list.last().cloned().unwrap_or_default();
-                st.frame = frame;
-                st.curve = entry["curve"].clone();
-                if entry["visible"] != J::Null {
-                    st.visible = entry["visible"].flag()?;
-                }
-                if entry["opacity"] != J::Null {
-                    let op = entry["opacity"].f()?;
-                    if !op.is_finite() || !(0.0..=1.0).contains(&op) {
-                        return fail("material_keys opacity must be in 0..=1");
-                    }
-                    st.opacity = op;
-                }
-                if entry["alpha_cutoff"] != J::Null {
-                    let c = entry["alpha_cutoff"].f()?;
-                    if !c.is_finite() || !(0.0..=1.0).contains(&c) {
-                        return fail("material_keys alpha_cutoff must be in 0..=1");
-                    }
-                    st.alpha_cutoff = Some(c);
-                }
-                if entry["uv_offset"] != J::Null {
-                    let v = entry["uv_offset"].numbers::<2>()?;
-                    if v.iter().any(|x| !x.is_finite()) {
-                        return fail("material_keys uv_offset must be finite");
-                    }
-                    st.uv_offset = v;
-                }
-                if entry["uv_scale"] != J::Null {
-                    let v = entry["uv_scale"].numbers::<2>()?;
-                    if v.iter().any(|x| !x.is_finite()) {
-                        return fail("material_keys uv_scale must be finite");
-                    }
-                    st.uv_scale = v;
-                }
-                if entry["color"] != J::Null {
-                    let v = entry["color"].numbers::<3>()?;
-                    if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
-                        return fail("material_keys color must be nonnegative");
-                    }
-                    st.color = Some(v);
-                }
-                if entry["emissive"] != J::Null {
-                    let v = entry["emissive"].numbers::<3>()?;
-                    if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
-                        return fail("material_keys emissive must be nonnegative");
-                    }
-                    st.emissive = Some(v);
-                }
-                if entry["erosion"] != J::Null {
-                    let x = entry["erosion"].f()?;
-                    if !x.is_finite() || !(0.0..=1.0).contains(&x) {
-                        return fail("material_keys erosion must be in 0..=1");
-                    }
-                    st.erosion = Some(x);
-                }
-                if entry["uniforms"] != J::Null {
-                    for (uname, uval) in entry["uniforms"].obj()? {
-                        validate_custom_uniform_name(uname)?;
-                        st.uniforms
-                            .insert(uname.clone(), CustomUniformVal::parse(uval)?);
-                    }
-                }
-                list.push(st);
-            }
-        }
-
-        let nodes = m.doc["nodes"].list()?;
-        let doc_meshes = m.doc["meshes"].list()?;
-        let doc_mats = m.doc["materials"].list()?;
-        let mut tracks = Vec::with_capacity(order.len());
-        let mut mesh_may_blend = vec![false; m.meshes.len()];
-        for pat in order {
-            let keys = by_pattern.remove(&pat).unwrap();
-            let mut matched = vec![false; m.meshes.len()];
-            for (mid, mesh) in m.meshes.iter().enumerate() {
-                let mat_name = mesh
-                    .material
-                    .and_then(|i| doc_mats.get(i))
-                    .and_then(|v| v["name"].s().ok())
-                    .unwrap_or("");
-                let node_name = m.names.get(mesh.node).map(String::as_str).unwrap_or("");
-                let mesh_name = nodes
-                    .get(mesh.node)
-                    .and_then(|n| n["mesh"].u().ok())
-                    .and_then(|i| doc_meshes.get(i))
-                    .and_then(|mm| mm["name"].s().ok())
-                    .unwrap_or("");
-                if [mat_name, node_name, mesh_name]
-                    .iter()
-                    .any(|n| procedural::matches(&pat, &n.to_lowercase()))
-                {
-                    matched[mid] = true;
-                    if keys
-                        .iter()
-                        .any(|k| k.opacity < 0.9999 || k.erosion.is_some_and(|e| e > 0.0))
-                    {
-                        mesh_may_blend[mid] = true;
-                    }
+            let meshes: Vec<bool> = names
+                .iter()
+                .map(|n| Materials::name_matches(&t.pattern, n))
+                .collect();
+            if t.keys.states().any(|k| {
+                k.opacity.is_some_and(|o| o < 0.9999) || k.erosion.is_some_and(|e| e > 0.0)
+            }) {
+                for (blend, &hit) in mesh_may_blend.iter_mut().zip(&meshes) {
+                    *blend |= hit;
                 }
             }
             tracks.push(MatKeyTrack {
-                keys,
-                meshes: matched,
+                keys: t.keys,
+                meshes,
             });
         }
         Ok(Self {
             tracks,
             mesh_may_blend,
+            clay,
         })
     }
 
@@ -384,91 +376,39 @@ impl MaterialKeys {
         self.mesh_may_blend.get(mid).copied().unwrap_or(false)
     }
 
+    /// A later track wins for the fields it keys. color and emissive are set only for `clay` specs;
+    /// otherwise the paint patch (`WorldFx::paint`) carries them.
     pub fn evaluate(&self, mid: usize, eval_frame: f64) -> FrameMatMod {
         let mut out = FrameMatMod::default();
-        if self.tracks.is_empty() {
-            return out;
-        }
-        for tr in &self.tracks {
-            if !tr.meshes.get(mid).copied().unwrap_or(false) || tr.keys.is_empty() {
+        let lerp = |x: f64, y: f64, u: f64| x + (y - x) * u;
+        let lerp2 = |x: [f64; 2], y: [f64; 2], u: f64| [lerp(x[0], y[0], u), lerp(x[1], y[1], u)];
+        let lerp3 = |x: [f64; 3], y: [f64; 3], u: f64| std::array::from_fn(|i| lerp(x[i], y[i], u));
+        for tr in self.tracks.iter().filter(|t| t.meshes.get(mid) == Some(&true)) {
+            let Some((a, b, u)) = tr.keys.at(eval_frame) else {
                 continue;
+            };
+            let switch = |x: bool, y: bool, u: f64| if u >= 1.0 { y } else { x };
+            out.visible = mix(a.visible, b.visible, u, true, switch).unwrap_or(out.visible);
+            out.opacity = mix(a.opacity, b.opacity, u, 1.0, lerp).unwrap_or(out.opacity);
+            out.uv_offset = mix(a.uv_offset, b.uv_offset, u, [0.0; 2], lerp2).unwrap_or(out.uv_offset);
+            out.uv_scale = mix(a.uv_scale, b.uv_scale, u, [1.0; 2], lerp2).unwrap_or(out.uv_scale);
+            // shortcut: alpha_cutoff and erosion first keyed mid-track blend from 0, not the material's own
+            // value (unknown here); pass the paint in when that matters.
+            out.alpha_cutoff = mix(a.alpha_cutoff, b.alpha_cutoff, u, 0.0, lerp).or(out.alpha_cutoff);
+            out.erosion = mix(a.erosion, b.erosion, u, 0.0, lerp).or(out.erosion);
+            if self.clay {
+                out.color = mix(a.color, b.color, u, Surface::clay().base, lerp3).or(out.color);
+                out.emissive = mix(a.emissive, b.emissive, u, [0.0; 3], lerp3).or(out.emissive);
             }
-            let next = tr.keys.partition_point(|k| (k.frame as f64) <= eval_frame);
-            if next == 0 {
-                let k0 = &tr.keys[0];
-                out.visible = k0.visible;
-                out.opacity = k0.opacity;
-                out.alpha_cutoff = k0.alpha_cutoff;
-                out.uv_offset = k0.uv_offset;
-                out.uv_scale = k0.uv_scale;
-                out.color = k0.color;
-                out.emissive = k0.emissive;
-                out.erosion = k0.erosion;
-                out.custom_uniforms = k0.uniforms.clone();
-            } else if next >= tr.keys.len() {
-                let kl = tr.keys.last().unwrap();
-                out.visible = kl.visible;
-                out.opacity = kl.opacity;
-                out.alpha_cutoff = kl.alpha_cutoff;
-                out.uv_offset = kl.uv_offset;
-                out.uv_scale = kl.uv_scale;
-                out.color = kl.color;
-                out.emissive = kl.emissive;
-                out.erosion = kl.erosion;
-                out.custom_uniforms = kl.uniforms.clone();
-            } else {
-                let a = &tr.keys[next - 1];
-                let b = &tr.keys[next];
-                let span = (b.frame - a.frame).max(1) as f64;
-                let raw_t = ((eval_frame - a.frame as f64) / span).clamp(0.0, 1.0);
-                let u = crate::timeline::ease(&a.curve, raw_t).unwrap_or(raw_t);
-                let lerp_f = |x: f64, y: f64| x + (y - x) * u;
-                let lerp2 = |x: [f64; 2], y: [f64; 2]| [lerp_f(x[0], y[0]), lerp_f(x[1], y[1])];
-                let lerp3 = |x: [f64; 3], y: [f64; 3]| {
-                    [lerp_f(x[0], y[0]), lerp_f(x[1], y[1]), lerp_f(x[2], y[2])]
+            for (name, vb) in &b.uniforms {
+                let v = match a.uniforms.get(name) {
+                    Some(va) => va
+                        .lerp(vb, u)
+                        .unwrap_or_else(|| if u >= 1.0 { vb.clone() } else { va.clone() }),
+                    None if u >= 1.0 => vb.clone(),
+                    None => continue,
                 };
-                out.visible = if u >= 1.0 { b.visible } else { a.visible };
-                out.opacity = lerp_f(a.opacity, b.opacity);
-                out.uv_offset = lerp2(a.uv_offset, b.uv_offset);
-                out.uv_scale = lerp2(a.uv_scale, b.uv_scale);
-                out.alpha_cutoff = match (a.alpha_cutoff, b.alpha_cutoff) {
-                    (Some(x), Some(y)) => Some(lerp_f(x, y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => Some(lerp_f(0.0, y)),
-                    (None, None) => None,
-                };
-                out.color = match (a.color, b.color) {
-                    (Some(x), Some(y)) => Some(lerp3(x, y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => (u >= 1.0).then_some(y),
-                    (None, None) => None,
-                };
-                out.emissive = match (a.emissive, b.emissive) {
-                    (Some(x), Some(y)) => Some(lerp3(x, y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => Some(lerp3([0.0; 3], y)),
-                    (None, None) => None,
-                };
-                out.erosion = match (a.erosion, b.erosion) {
-                    (Some(x), Some(y)) => Some(lerp_f(x, y)),
-                    (Some(x), None) => Some(lerp_f(x, 0.0)),
-                    (None, Some(y)) => Some(lerp_f(0.0, y)),
-                    (None, None) => None,
-                };
-                for (name, va) in &a.uniforms {
-                    let val = if let Some(vb) = b.uniforms.get(name) {
-                        va.lerp(vb, u)
-                            .unwrap_or_else(|| if u >= 1.0 { vb.clone() } else { va.clone() })
-                    } else {
-                        va.clone()
-                    };
-                    out.custom_uniforms.insert(name.clone(), val);
-                }
-                for (name, vb) in &b.uniforms {
-                    if !a.uniforms.contains_key(name) && u >= 1.0 {
-                        out.custom_uniforms.insert(name.clone(), vb.clone());
-                    }
-                }
+                out.custom_uniforms.insert(name.clone(), v);
             }
         }
         out
@@ -1240,6 +1180,9 @@ impl Materials {
     pub(crate) fn name_matches(pattern: &str, names: &[String; 3]) -> bool {
         let p = pattern.to_lowercase();
         names.iter().any(|n| procedural::matches(&p, n))
+    }
+    pub(crate) fn mesh_count(&self) -> usize {
+        self.paints.len()
     }
     pub(crate) fn base_emission(&self, id: usize) -> [f64; 3] {
         let p = &self.paints[id];
