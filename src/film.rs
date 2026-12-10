@@ -1656,6 +1656,8 @@ impl Film {
 
 pub struct FilmView {
     pub focus: f64,
+    /// `View::center_depth`: the depth where outlines keep their width.
+    pub center_depth: f64,
     pub focal: f64,
     pub ortho: bool,
     pub key: V,
@@ -2240,7 +2242,7 @@ fn apply_outline(
 
             let mut eff_w = ol.width_px;
             if zc > 0.0 {
-                let dist_scale = (view.focus * zc as f64)
+                let dist_scale = (view.center_depth * zc as f64)
                     .powf(ol.distance_falloff)
                     .clamp(0.45, 1.55);
                 eff_w *= dist_scale;
@@ -2339,7 +2341,7 @@ fn apply_outline(
                 alpha *= (1.0 - ol.dry_brush) + ol.dry_brush * brush;
             }
             if ol.ink && zc > 0.0 {
-                let fade = (view.focus * zc as f64 * 1.2).clamp(0.45, 1.0);
+                let fade = (view.center_depth * zc as f64 * 1.2).clamp(0.45, 1.0);
                 alpha *= fade;
             }
             let a = alpha.clamp(0.0, 1.0) as f32;
@@ -2472,6 +2474,7 @@ mod tests {
     fn view(frame: usize) -> FilmView {
         FilmView {
             focus: 1.,
+            center_depth: 1.,
             focal: 80.,
             ortho: false,
             key: V(1., 0., 0.),

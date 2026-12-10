@@ -115,7 +115,7 @@ pub(super) fn report(
         );
         result["probe"] = r.to_json()["probe"].clone();
     }
-    if let Some(auto) = auto(film, cameras) {
+    if let Some(auto) = auto(scene, cameras) {
         result["auto"] = auto;
     }
     if let Some(tr) = vfx.effects.trigger_summary() {
@@ -166,11 +166,11 @@ pub(super) fn report(
     Ok(result)
 }
 
-/// `result.auto`: values the shot derives from fields the job may have set for another reason (a `camera.target`
-/// placed only to aim also sets the DOF focus and the shadow fit). Each entry has the first frame's `value`, the
-/// `range` over the shot when it moves, and the `source` that set it.
-pub(super) fn auto(film: &Film, cameras: &Views) -> Option<J> {
-    let views = &cameras.views;
+/// `result.auto`: values the shot derives instead of reading them from a field (a `camera.target` placed only to aim
+/// also sets the DOF focus). Each entry has the first frame's `value`, the `range` over the shot when it moves, and
+/// the `source` that set it.
+pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
+    let (film, views) = (&scene.film, &cameras.views);
     if views.is_empty() {
         return None;
     }
@@ -197,8 +197,31 @@ pub(super) fn auto(film: &Film, cameras: &Views) -> Option<J> {
         let focus = views.iter().map(|v| distance.unwrap_or(v.focus)).collect();
         out["dof_focus_m"] = entry(focus, source);
     }
+    if !scene.names.is_empty() {
+        let first = views[0].range;
+        let span = views
+            .iter()
+            .fold(first, |s, v| [s[0].min(v.range[0]), s[1].max(v.range[1])]);
+        let mut e = obj([("value", nums(first)), ("source", st("scene_bounds"))]);
+        if span != first {
+            e["range"] = nums(span);
+        }
+        out["depth_range_m"] = e;
+    }
     if film.shadow > 0 {
-        out["shadow_far_m"] = entry(views.iter().map(|v| v.shadow_far()).collect(), view_source);
+        let far = views.iter().map(|v| v.shadow_far()).collect();
+        out["shadow_far_m"] = entry(far, "scene_bounds");
+    }
+    // a frame cut from the one before renders without motion blur
+    if film.lens.is_some_and(|l| l.motion_blur.is_some()) {
+        let radius = super::scene::bounds_sphere(scene.lo, scene.hi).1;
+        let cuts = views
+            .windows(2)
+            .filter(|v| super::is_camera_cut(&v[0], &v[1], radius))
+            .count();
+        if cuts > 0 {
+            out["motion_blur_cut_frames"] = entry(vec![cuts as f64], "camera_cut");
+        }
     }
     (out != obj([])).then_some(out)
 }

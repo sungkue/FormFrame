@@ -2018,6 +2018,7 @@ impl Frame {
                 &self.emission,
                 crate::film::FilmView {
                     focus: view.focus,
+                    center_depth: view.center_depth(),
                     focal: view.focal / ss as f64,
                     ortho: view.ortho,
                     key: view.normal(view.key()),
@@ -3017,6 +3018,7 @@ pub(crate) fn panel_pass(
         w: cam.w * film.ss,
         h: cam.h * film.ss,
         range: [focus - radius, focus + radius],
+        actor_range: [focus - radius, focus + radius],
         focus,
         ortho: true,
         near: NEAR,
@@ -3401,7 +3403,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             ("frames", num(cameras.views.len())),
         ]);
         report::solve_reports(&scene, &world, &mut preview)?;
-        if let Some(auto) = report::auto(&scene.film, &cameras) {
+        if let Some(auto) = report::auto(&scene, &cameras) {
             preview["auto"] = auto;
         }
         return Ok(preview);
