@@ -180,6 +180,81 @@ fn a_good_batch_dry_run_is_planned_and_each_step_carries_its_cost() {
 }
 
 #[test]
+fn an_existing_output_is_reported_by_the_dry_run_as_the_run_reports_it() {
+    let d = hero("fixb_exists");
+    let sheets = d.path().join("out").join("a").join("v1").join("sheets");
+    std::fs::create_dir_all(&sheets).unwrap();
+    std::fs::write(sheets.join("a.png"), "stale").unwrap();
+    let steps = [step(d.path(), "a", "")];
+    let (ok, run) = batch(d.path(), &steps, false);
+    assert!(!ok, "{run:?}");
+    let (ok, plan) = batch(d.path(), &steps, true);
+    assert!(!ok, "{plan:?}");
+    assert_eq!(
+        plan.get("error").as_str(),
+        format!("a/v1/a: {}", run.get("error").as_str()),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn a_motion_check_of_the_single_dry_run_is_reported_by_the_batch_dry_run() {
+    let d = hero("fixb_motion");
+    // the camera sits on its target: only the motion and camera simulation sees it
+    let flat = r#","camera":{"pos":[0,1,0],"target":[0,1,0]}"#;
+    let fields = |extra: &str| shot_fields(d.path(), extra).replace(r#","camera":{"pos":[0,1.2,3.5],"target":[0,1,0],"fov_deg":40}"#, flat);
+    // a batch shot samples 3 report rows, so its single twin asks for the same
+    let job = format!(
+        r#"{{{},"frames_report":{{"rows":3}},"output":"{}"}}"#,
+        fields(""),
+        esc_path(&d.path().join("single.png"))
+    );
+    let (ok, single) = submit(d.path(), &job, true);
+    assert!(!ok, "{single:?}");
+    let expected = single.get("error").as_str();
+    assert!(expected.contains("no view basis"), "{expected}");
+    let (ok, reply) = batch(d.path(), &[format!(r#"{{"id":"flat",{}}}"#, fields(""))], true);
+    assert!(!ok, "{reply:?}");
+    assert_eq!(reply.get("error").as_str(), format!("a/v1/flat: {expected}"));
+}
+
+#[test]
+fn a_mixed_batch_returns_the_good_rows_with_the_errors() {
+    let d = hero("fixb_mixed");
+    let state = esc_path(&d.path().join("st").join("m.glb"));
+    let steps = [
+        step(d.path(), "good", ""),
+        step(d.path(), "bad", BAD_MARK),
+        format!(
+            r#"{{"id":"s","op":"shot","model":"{}","clip":"Action","passes":[],"frame":0,"state_out":"{state}"}}"#,
+            esc_path(&d.path().join("hero.gltf"))
+        ),
+        r#"{"id":"q","op":"inspect","model":"@s"}"#.to_owned(),
+    ];
+    let (ok, reply) = batch(d.path(), &steps, true);
+    assert!(!ok, "{reply:?}");
+    let error = reply.get("error").as_str();
+    assert_eq!(error.lines().count(), 1, "{error}");
+    let rows = reply.get("result").get("actions").as_arr()[0]
+        .get("steps")
+        .as_arr();
+    assert_eq!(rows[0].get("status").as_str(), "planned", "{rows:?}");
+    assert_ne!(rows[0].get("cost"), &Val::Null, "{rows:?}");
+    assert_eq!(rows[1].get("status").as_str(), "error", "{rows:?}");
+    assert_eq!(
+        format!("a/v1/bad: {}", rows[1].get("error").as_str()),
+        error
+    );
+    assert_eq!(rows[3].get("status").as_str(), "planned", "{rows:?}");
+    assert_eq!(rows[3].get("needs").as_arr().len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[3].get("unchecked").as_arr()[0].as_str(),
+        "op_dry_run",
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn a_real_run_of_a_small_good_batch_still_works() {
     let d = hero("fixb_real");
     let (ok, reply) = batch(d.path(), &[step(d.path(), "a", "")], false);
