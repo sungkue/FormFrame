@@ -99,7 +99,7 @@ pub struct OpDef {
     pub compact_flag: bool,
     pub batch_defaults: &'static [&'static str],
     pub check: Option<fn(&J) -> R<()>>,
-    pub async_check: Option<fn(&J) -> R<()>>,
+    pub pre_run_check: Option<fn(&J) -> R<()>>,
     pub hook_fields: HookFields,
     pub cameras: CamerasOut,
 }
@@ -130,7 +130,7 @@ const fn row(name: &'static str, domain: &'static str, exec: Exec) -> OpDef {
         compact_flag: false,
         batch_defaults: &[],
         check: None,
-        async_check: None,
+        pre_run_check: None,
         hook_fields: HookFields::None,
         cameras: CamerasOut::None,
     }
@@ -142,7 +142,7 @@ pub static OPS: &[OpDef] = &[
             needs_forma_hash: true,
             ..OpMeta::NONE
         },
-        async_check: Some(crate::validate::forma_async_rules),
+        pre_run_check: Some(crate::validate::forma_async_rules),
         ..row("forma", "modeling", Exec::Forma)
     },
     OpDef {
@@ -425,7 +425,7 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         check: Some(crate::validate::shot_rules),
-        async_check: Some(crate::validate::shot_async_rules),
+        pre_run_check: Some(crate::validate::shot_async_rules),
         hook_fields: HookFields::All,
         ..row(
             "shot",
@@ -440,7 +440,7 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("sheets", "png")),
             ..OpMeta::NONE
         },
-        async_check: Some(crate::validate::size_async_rules),
+        pre_run_check: Some(crate::validate::size_async_rules),
         cameras: CamerasOut::Field,
         ..row(
             "start",
@@ -454,7 +454,7 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("sheets", "png")),
             ..OpMeta::NONE
         },
-        async_check: Some(crate::validate::size_async_rules),
+        pre_run_check: Some(crate::validate::size_async_rules),
         ..row(
             "sheet",
             "lookdev",
@@ -480,7 +480,7 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("video", "mp4")),
             ..OpMeta::NONE
         },
-        async_check: Some(crate::validate::size_async_rules),
+        pre_run_check: Some(crate::validate::size_async_rules),
         ..row(
             "compare",
             "lookdev",
@@ -495,7 +495,7 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         batch_defaults: &["output_mode", "max_issues"],
-        async_check: Some(crate::validate::size_async_rules),
+        pre_run_check: Some(crate::validate::size_async_rules),
         ..row(
             "trails",
             "lookdev",

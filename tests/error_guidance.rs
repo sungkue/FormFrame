@@ -181,3 +181,23 @@ fn accessor_errors_say_what_they_got() {
     let bin = formframe::parse(&[0x67, 0x6c, 0xff, 0xfe]).unwrap_err().to_string();
     assert!(bin.contains("not JSON text") && bin.contains("byte 2"), "{bin}");
 }
+
+#[test]
+fn a_dry_run_refuses_what_the_run_refuses() {
+    let dir = TempDir::new("err_dry_parity");
+    build_action_gltf(dir.path(), "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    let model = esc(&dir.path().join("hero.gltf"));
+    let out = esc(&dir.path().join("o.mp4"));
+    // fps outside 1..240 and an odd mp4 size were refused only on async submit before
+    for (extra, want) in [
+        (r#""fps":0.5"#, "fps must be 1..240"),
+        (r#""width":641,"height":360"#, "even"),
+    ] {
+        let job = format!(
+            r#"{{"op":"shot","model":"{model}","output":"{out}","start_frame":0,"end_frame":4,{extra}}}"#
+        );
+        let r = run_cli(&["submit", "--standalone", "--dry-run", "--json", "-"], Some(&job), None);
+        let text = String::from_utf8_lossy(&r.stdout);
+        assert!(!r.status.success() && text.contains(want), "{extra}: {text}");
+    }
+}

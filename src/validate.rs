@@ -416,12 +416,18 @@ pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
 
 pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
     inputs(j, planned)?;
+    pre_run(j)
+}
+
+/// Checks every run makes before work starts (sync, async, batch step, dry run), so a dry run
+/// refuses what the render would.
+pub fn pre_run(j: &J) -> R<()> {
     if j["fps"].f().is_ok() {
         crate::tracks::rate(&j["fps"], 30.)?;
     }
     if let Some(check) = crate::ops::lookup(j["op"].s()?)
         .and_then(|o| o.def())
-        .and_then(|d| d.async_check)
+        .and_then(|d| d.pre_run_check)
     {
         check(j)?;
     }

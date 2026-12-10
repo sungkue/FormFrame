@@ -229,7 +229,7 @@ pub struct OpDef {
     pub compact_flag: bool,                      // accepts `--compact`
     pub batch_defaults: &'static [&'static str], // fields a batch step inherits from its action
     pub check: Option<fn(&J) -> R<()>>,          // op-specific request rules
-    pub async_check: Option<fn(&J) -> R<()>>,
+    pub pre_run_check: Option<fn(&J) -> R<()>>,
     pub hook_fields: HookFields,                 // which extension hook fields the request may carry
     pub cameras: CamerasOut,                     // whether job.cameras is an output
 }
