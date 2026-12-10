@@ -110,15 +110,14 @@ pub(crate) fn validate_custom_uniform_name(name: &str) -> R<()> {
     if name.starts_with("gl_") {
         return fail(&format!("custom uniform '{name}' must not start with gl_"));
     }
-    // every uniform the prelude declares, so a new built-in is reserved with no second list
-    let reserved = crate::gpu::CUSTOM_FS_PRELUDE.lines().any(|l| {
-        l.strip_prefix("uniform ")
-            .and_then(|d| d.split_whitespace().nth(1))
-            .is_some_and(|n| n.split(['[', ';']).next() == Some(name))
-    });
-    if reserved {
+    // every name the engine compiles around the file, so a new built-in is reserved with no second list
+    let reserved = [crate::gpu::CUSTOM_FS_PRELUDE, crate::gpu::CUSTOM_FS_MAIN]
+        .iter()
+        .flat_map(|s| crate::shader_contract::glsl_globals(s))
+        .find(|g| g.name == name);
+    if let Some(g) = reserved {
         return fail(&format!(
-            "custom uniform '{name}' collides with reserved built-in uniform"
+            "custom uniform '{name}' collides with reserved built-in {g}"
         ));
     }
     Ok(())
@@ -516,6 +515,17 @@ impl Finish {
                     uniforms.insert(uname.clone(), CustomUniformVal::parse(uval)?);
                 }
             }
+            crate::shader_contract::check_user_glsl(
+                src,
+                &[crate::gpu::CUSTOM_FS_PRELUDE, crate::gpu::CUSTOM_FS_MAIN],
+                uniforms.iter().map(|(n, v)| (n.as_str(), v.glsl_type())),
+                "custom_shader.uniforms",
+            )
+            .map_err(|e| {
+                format!(
+                    "custom_shader.glsl '{glsl_path}': {e} (formframe tool shader-prelude prints the engine source)"
+                )
+            })?;
             let mut textures: [Option<String>; 4] = [None, None, None, None];
             match &cs["textures"] {
                 J::Null => {}
@@ -1857,12 +1867,17 @@ mod tests {
 
     #[test]
     fn custom_uniforms_cannot_shadow_any_prelude_uniform() {
+        // uniforms, inputs, outputs and main() the engine compiles around the file
         for name in [
             "u_render_origin",
             "u_view_near",
             "u_glint_cap",
             "u_has_custom_tex",
             "u_time",
+            "u_tex0",
+            "v_world_pos",
+            "out_rt0",
+            "main",
         ] {
             let e = validate_custom_uniform_name(name).unwrap_err();
             assert!(e.to_string().contains("reserved"), "{name}: {e}");

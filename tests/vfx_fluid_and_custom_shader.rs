@@ -284,6 +284,54 @@ fn phase3b_custom_shader_failfast_and_validation() {
         jstr(&out_cpu)
     ));
     assert!(!ok && stderr.contains("gl_"), "unexpected err: {stderr}");
+
+    // 4. The file against what the engine declares around it, checked before any GPU work:
+    //    declaring a uniforms key with its JSON type is fine (only the GPU fail-fast remains);
+    //    another type, a prelude name or main() is an error naming the file line.
+    let job = |path: &Path| {
+        format!(
+            r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}","uniforms":{{"u_age":0.5,"u_tint":[1.0,0.2,0.1]}}}}}}],"output":"{}"}}"#,
+            jstr(&quad),
+            jstr(path),
+            jstr(&out_cpu)
+        )
+    };
+    let own = dir.path().join("own_decl.glsl");
+    fs::write(
+        &own,
+        "uniform vec3 u_tint;\nvec4 shade_custom() { return vec4(u_tint * u_age, 1.0); }\n",
+    )
+    .unwrap();
+    let (ok, _, stderr) = run_json_res(&job(&own));
+    assert!(
+        !ok && stderr.to_lowercase().contains("gpu") && !stderr.contains("declares"),
+        "own declaration of a uniforms key must pass the file check: {stderr}"
+    );
+    for (file, glsl, needle) in [
+        (
+            "mismatch.glsl",
+            "\nuniform float u_tint;\nvec4 shade_custom() { return vec4(vec3(u_tint * u_age), 1.0); }\n",
+            "custom_shader.uniforms.u_tint is vec3 in JSON but the shader declares it float (line 2)",
+        ),
+        (
+            "prelude.glsl",
+            "uniform float u_time;\nvec4 shade_custom() { return vec4(u_tint * u_age * u_time, 1.0); }\n",
+            "line 1 declares uniform float u_time, but the engine already declares",
+        ),
+        (
+            "main.glsl",
+            "vec4 shade_custom() { return vec4(u_tint * u_age, 1.0); }\nvoid main() { }\n",
+            "line 2 declares function void main(), but the engine already declares",
+        ),
+    ] {
+        let path = dir.path().join(file);
+        fs::write(&path, glsl).unwrap();
+        let (ok, _, stderr) = run_json_res(&job(&path));
+        assert!(
+            !ok && stderr.contains(needle),
+            "{file}: unexpected err: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -361,6 +409,28 @@ vec4 shade_custom() {
         add_rgb[ac + 1] > 100,
         "additive shader should brighten center pixel: {:?}",
         &add_rgb[ac..ac + 3]
+    );
+
+    // The file declares the uniforms key itself with the JSON type: compiles (no second engine
+    // declaration) and still receives the JSON value.
+    let own_decl = dir.path().join("own_decl.glsl");
+    fs::write(
+        &own_decl,
+        "uniform vec4 u_xtra;\nvec4 shade_custom() { return vec4(u_xtra.rgb, 1.0); }\n",
+    )
+    .unwrap();
+    let own_out = dir.path().join("own_decl.png");
+    run_json(&format!(
+        r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":64,"height":64,"floor":false,"background":[10,10,10],"camera":{{"pos":[0.0,0.5,2.0],"target":[0.0,0.5,0.0],"fov_deg":45}},"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}","blend":"opaque","uniforms":{{"u_xtra":[0.1,0.9,0.2,1.0]}}}}}}],"output":"{}"}}"#,
+        jstr(&quad),
+        jstr(&own_decl),
+        jstr(&own_out)
+    ));
+    let own_rgb = decode_png_rgb24(&own_out);
+    assert!(
+        own_rgb[ac + 1] > own_rgb[ac] + 30,
+        "u_xtra from JSON should make the centre green: {:?}",
+        &own_rgb[ac..ac + 3]
     );
 
     let bad_glsl = dir.path().join("compile_err.glsl");
