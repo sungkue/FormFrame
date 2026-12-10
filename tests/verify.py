@@ -299,10 +299,11 @@ def wave_three(folder, send):
     mask=render("actor",passes=["mask"],floor=False)
     assert any(unshadowed[i]-base[i]>20 and mask[i:i+3]==bytes(3) for i in range(0,len(base),3))
     assert any(a<b for a,b in zip(base,render("no-ao",ssao=False,bloom=False)))
-    assert base!=render("no-aa",ssaa=1,bloom=False)
+    # ssaa defaults to 1 (perf hotfix 4628644); the 2x supersample must still change the frame
+    assert base!=render("aa",ssaa=2,bloom=False)
     assert render("focus",dof=dict(focus_distance=0.5,aperture=5),bloom=False)!=base
     assert render("fog",fog=dict(color=[200,175,150],start=0,end=0.5),bloom=False)!=base
-    assert any(0<v<255 for v in render("coverage",passes=["alpha"],floor=False))
+    assert any(0<v<255 for v in render("coverage",passes=["alpha"],floor=False,ssaa=2))
     assert set(render("hard-coverage",passes=["alpha"],floor=False,ssaa=1))=={0,255}
     assert any(a<b for a,b in zip(base,render("glow",bloom=dict(threshold=.18,radius=5,intensity=1))))
     for name,container in [("baseColorTexture",pbr),("normalTexture",mat),("metallicRoughnessTexture",pbr),("emissiveTexture",mat),("occlusionTexture",mat)]:
@@ -315,7 +316,7 @@ def wave_three(folder, send):
     assert pixels[:3]==bytes([255,0,0])
     send(dict(job,background="transparent",floor=False,output="rgba.png"))
     assert (folder/"rgba.png").read_bytes()[25]==6
-    assert "budget" in send(dict(job,width=2560,height=1440,output="oversize.png"),False)
+    assert "budget" in send(dict(job,width=2560,height=1440,ssaa=2,output="oversize.png"),False)
     for op,fields in [("start",dict(cameras="wave3-cameras.json")),("sheet",dict(clip="#0")),("compare",dict(clips=["#0"],fps=4))]:
         ext="mp4" if op=="compare" else "png"
         send(dict(op=op,model="pbr.gltf",size=64,quality="high",appearance="material",output=f"wave3-{op}.{ext}",**fields))
@@ -856,7 +857,7 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
     pipeline=dict(op="batch",root_dir="wave",actions=[dict(name="motion",version="v1",steps=[
         dict(id="piece",op="forma",args=["eval","-"],stdin="p = box(0.1, 0.1, 0.5)"),
         dict(id="assembled",op="assemble",model="creature.gltf",attach=[dict(model="@piece",parent_bone="#2")]),
-        dict(rt,id="animated",model="@assembled"),
+        dict({k:v for k,v in rt.items() if k!="output"},id="animated",model="@assembled"),
         dict(id="movie",op="compare",model="@animated",clips=["take"],size=64,lighting="dramatic",appearance="material",shading="toon",codec="h264"),
         dict(id="poster",op="shot",model="@animated",clip="take",size=64,frame=3)])])
     outputs=send(pipeline)["actions"][0]["steps"]
@@ -1095,7 +1096,7 @@ def wave_seven(folder, send, events, rt):
         thresholds = {k:dict(warn=1e9,fail=1e10) for k in keys}
         if version == "fail":
             thresholds["jitter_m_s2"] = dict(warn=-2,fail=-1)
-        steps = [dict(rt,id="take",model="creature.gltf"),
+        steps = [dict({k:v for k,v in rt.items() if k!="output"},id="take",model="creature.gltf"),
                  dict(id="qa",op="score",model="@take",clip="take",config=config,thresholds=thresholds),
                  dict(id="sheet",op="sheet",model="@take",clip="take",size=64),
                  dict(id="trail",op="trails",model="@take",clip="take",size=64,markers=["#2"]),

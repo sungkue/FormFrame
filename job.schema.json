@@ -824,6 +824,39 @@
           "items": {
             "type": "string"
           }
+        },
+        "chains": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bones": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "bones"
+            ],
+            "additionalProperties": false
+          },
+          "description": "resolve_apparel: bones that turn to push cloth out of the body (with the retarget mapping chains)."
+        },
+        "humanoid_rig": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Role->bone map (inline or JSON path); the job-level humanoid_rig wins."
         }
       },
       "required": [],
