@@ -6,14 +6,14 @@ use crate::{
     material::{Materials, Surface},
     math::*,
     model::Model,
-    render_types::{Environment, Lights, LocalLights, Style},
+    render_types::{Environment, Lights, LocalLights, NEAR, Style, View},
     shadow::{LocalShadow, Shadow},
 };
 mod camera;
 mod frame_probe;
 mod screen_fx;
 pub use camera::tracks_only;
-pub(crate) use camera::{SubjectFrame, View, evaluate_camera, track_vec};
+pub(crate) use camera::{SubjectFrame, evaluate_camera, track_vec};
 use camera::{camera, light_track};
 use std::{
     fs,
@@ -134,7 +134,6 @@ struct Vertex {
     p: V,
     bary: V,
 }
-pub(crate) const NEAR: f64 = 0.001;
 struct Frame {
     images: Vec<(String, Image)>,
     pub(super) hdr: Vec<[f32; 3]>,

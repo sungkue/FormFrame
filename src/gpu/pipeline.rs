@@ -270,8 +270,8 @@ pub(crate) type EnvLevels = Vec<(usize, usize, Vec<[f32; 3]>)>;
 pub(crate) struct GpuFrameInput {
     pub frame: usize,
     pub time: f32,
-    pub view: crate::shot::View,
-    pub prev_view: Option<crate::shot::View>,
+    pub view: crate::render_types::View,
+    pub prev_view: Option<crate::render_types::View>,
     pub lights: GpuLightsConfig,
     pub env_levels: Option<EnvLevels>,
     pub local_lights: Vec<GpuLocalLightConfig>,
@@ -1578,7 +1578,7 @@ impl WorkerState {
     fn set_view_uniforms(
         gl: &Gl,
         prog: GLuint,
-        view: &crate::shot::View,
+        view: &crate::render_types::View,
         w: usize,
         h: usize,
         focal: f64,
@@ -1590,7 +1590,7 @@ impl WorkerState {
         gl.u1f(prog, "u_view_focal", focal as f32);
         gl.u2f(prog, "u_view_size", [w as f32, h as f32]);
         gl.u1i(prog, "u_view_ortho", i32::from(view.ortho));
-        gl.u1f(prog, "u_view_near", view.near.max(crate::shot::NEAR) as f32);
+        gl.u1f(prog, "u_view_near", view.near.max(crate::render_types::NEAR) as f32);
         gl.u2f(
             prog,
             "u_view_range",

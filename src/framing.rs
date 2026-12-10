@@ -3,7 +3,8 @@ use crate::{
     json::*,
     math::*,
     model::Model,
-    shot::{SubjectFrame, View, evaluate_camera, track_vec},
+    render_types::View,
+    shot::{SubjectFrame, evaluate_camera, track_vec},
     shot_beats::Timeline,
 };
 use std::{path::Path, sync::Arc, time::Instant};
@@ -186,7 +187,7 @@ fn round4(v: f64) -> f64 {
 #[inline]
 fn project_norm(view: &View, p: V) -> (f64, f64, f64, bool) {
     let c = view.space(p);
-    if c.2 < crate::shot::NEAR {
+    if c.2 < crate::render_types::NEAR {
         return (0.5, 0.5, c.2, false);
     }
     let px = view.project(c);
