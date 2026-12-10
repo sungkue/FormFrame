@@ -6,7 +6,7 @@ Thank you for your interest in contributing to FormFrame!
 
 1. **Zero external Cargo crates**: Keep `Cargo.toml` dependency-free (`std` + minimal OS FFI for Win32 / macOS CoreText·CoreGraphics / POSIX libc only). Small binary size, instant offline builds, and zero supply-chain drift are core features.
 2. **Auto GPU-first with deterministic CPU fallback**: Default `--renderer auto` probes zero-crate dynamic OpenGL 3.3+ (`WGL` on Windows, `EGL` on Linux) first and falls back cleanly to CPU without error; explicit `--renderer cpu` uses 0 bytes VRAM and provides bit-deterministic rendering. New features must preserve CPU fallback parity except explicitly GPU-only features (such as `custom_shader`).
-3. **JSON-first & Schema-verified**: Every operation and option must be declared in `job.schema.json` (exposed via `formframe tool describe --json`) and documented in `AGENTS.md` and `README.md`.
+3. **JSON-first & Schema-verified**: Every operation and option is declared in `job.schema.json` (exposed via `formframe tool describe --json`). The schema is the single place for a field's range, default and meaning; `docs/ai/CONTRACT.md` holds cross-cutting contracts (coordinates, units, rotation order, time axis, composition order, response shape).
 4. **Atomic outputs**: Never silently overwrite existing output files; fail cleanly or require a new path / batch `version`.
 5. **Clean-room original code (no copied third-party source)**: Because FormFrame supports dual-licensing (and potential future game-engine runtime licensing), all code must be original clean-room Rust written from mathematical principles and algorithms—never copied or directly ported from external GPL/AGPL/LGPL or proprietary codebases.
 
@@ -29,7 +29,7 @@ cargo build --release --offline
 If you add or modify CLI operations or options:
 1. Update `job.schema.json`
 2. Add or update tests in `tests/` (note cross-platform CI compatibility in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
-3. Update `AGENTS.md`, `README.md`, `README.ko.md`, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+3. If the change alters a cross-cutting contract, update `docs/ai/CONTRACT.md`; if it adds an op, update the domain table in `AGENTS.md` and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ## Contributor License Agreement (CLA)
 

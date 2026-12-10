@@ -118,6 +118,38 @@ impl Limit {
         }
     }
 }
+/// Default `auto_limit_table`. A fitted bone (not the root) takes the first rule that names it in
+/// `bones`, has one of its `keywords` inside its lower-case name, or lists its anatomy part in
+/// `parts`; it is held to min_deg..max_deg (default min 0), about one bend axis when `hinge`.
+const AUTO_LIMIT_TABLE: &str = r#"[
+{"keywords":["elbow","forearm","knee","calf","shin","lowerarm","lowerleg"],"max_deg":145,"hinge":true},
+{"keywords":["wrist","ankle","foot","paw","hand"],"max_deg":70},
+{"keywords":["shoulder"],"parts":["arm_left","arm_right","leg_left","leg_right","front_left","front_right","back_left","back_right"],"max_deg":155},
+{"parts":["lower_torso","upper_torso","head"],"max_deg":75}
+]"#;
+
+struct AutoRule {
+    lo: f64,
+    hi: f64,
+    hinge: bool,
+    keywords: Vec<String>,
+    bones: BTreeSet<usize>,
+    parts: Vec<u8>,
+}
+
+fn degrees(what: &str, l: &J) -> R<(f64, f64)> {
+    let (lo, hi) = (l["min_deg"].opt_f(0.)?, l["max_deg"].f()?);
+    if !(0. <= lo && lo <= hi && hi <= 180.) {
+        return fail(&format!(
+            "{what}: min_deg {lo}, max_deg {hi}: expected 0 <= min_deg <= max_deg <= 180"
+        ));
+    }
+    Ok((lo, hi))
+}
+
+/// The joint limits a fit holds and, for the result, which bones got which limit from which source:
+/// `config.limits`, else the source clip's qa `limits`, else (auto_limits) `auto_limit_table` or its
+/// default.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn limits(
     m: &Model,
@@ -129,18 +161,17 @@ pub(super) fn limits(
     root: usize,
     rest: &World,
     direct: bool,
-) -> R<Vec<Limit>> {
+) -> R<(Vec<Limit>, J)> {
     let mut limits = Vec::new();
-    let rules = if cfg["limits"] != J::Null {
-        &cfg["limits"]
+    // (rule index, min, max, hinge, bones) per rule that limited a bone
+    let mut groups: Vec<(usize, f64, f64, bool, Vec<J>)> = Vec::new();
+    let (rules, mut source) = if cfg["limits"] != J::Null {
+        (&cfg["limits"], "config.limits")
     } else {
-        &c.qa["limits"]
+        (&c.qa["limits"], "source_clip_qa")
     };
-    for l in rules.list()? {
-        let (lo, hi) = (l["min_deg"].opt_f(0.)?, l["max_deg"].f()?);
-        if !(0. <= lo && lo <= hi && hi <= 180.) {
-            return fail("invalid joint limits");
-        }
+    for (k, l) in rules.list()?.iter().enumerate() {
+        let (lo, hi) = degrees(&format!("{source}[{k}]"), l)?;
         let bone = m.id(l["bone"].s()?)?;
         limits.push(Limit {
             bone,
@@ -148,35 +179,74 @@ pub(super) fn limits(
             hi,
             hinge: None,
         });
+        groups.push((k, lo, hi, false, vec![st(&m.names[bone])]));
     }
-    if rules == &J::Null
-        && (j["auto_limits"] == J::Bool(true) || direct && j["auto_limits"] == J::Null)
-    {
+    let table_given = j["auto_limit_table"] != J::Null;
+    let auto = j["auto_limits"] == J::Bool(true)
+        || j["auto_limits"] == J::Null && (direct || table_given);
+    if rules == &J::Null && !auto {
+        source = "none";
+    }
+    if rules == &J::Null && auto {
+        let default_table;
+        let table = if table_given {
+            source = "auto_limit_table";
+            &j["auto_limit_table"]
+        } else {
+            source = "auto_default";
+            default_table = parse(AUTO_LIMIT_TABLE.as_bytes())?;
+            &default_table
+        };
+        let mut table_rules = vec![];
+        for (k, r) in table.items()?.iter().enumerate() {
+            let (lo, hi) = degrees(&format!("auto_limit_table[{k}]"), r)?;
+            let mut rule = AutoRule {
+                lo,
+                hi,
+                hinge: r["hinge"] == J::Bool(true),
+                keywords: vec![],
+                bones: BTreeSet::new(),
+                parts: vec![],
+            };
+            for w in r["keywords"].list()? {
+                rule.keywords.push(w.s()?.to_ascii_lowercase());
+            }
+            for b in r["bones"].list()? {
+                rule.bones.insert(m.id(b.s()?)?);
+            }
+            for p in r["parts"].list()? {
+                let p = p.s()?;
+                let id = super::parts::NAMES
+                    .iter()
+                    .position(|n| !n.is_empty() && *n == p)
+                    .ok_or_else(|| {
+                        format!(
+                            "auto_limit_table[{k}].parts: '{p}' is not a part; accepted: {}",
+                            super::parts::NAMES[1..].join(", ")
+                        )
+                    })?;
+                rule.parts.push(id as u8);
+            }
+            table_rules.push(rule);
+        }
         for &i in chosen {
             if i == root {
                 continue;
             }
             let name = m.names[i].to_ascii_lowercase();
-            let angle = if [
-                "elbow", "forearm", "knee", "calf", "shin", "lowerarm", "lowerleg",
-            ]
-            .iter()
-            .any(|w| name.contains(w))
-            {
-                145.
-            } else if ["wrist", "ankle", "foot", "paw", "hand"]
-                .iter()
-                .any(|w| name.contains(w))
-            {
-                70.
-            } else if (4..12).contains(&anatomy.bones[i]) || name.contains("shoulder") {
-                155.
-            } else if (1..=3).contains(&anatomy.bones[i]) {
-                75.
-            } else {
+            let Some((k, rule)) = table_rules.iter().enumerate().find(|(_, r)| {
+                r.bones.contains(&i)
+                    || r.keywords.iter().any(|w| name.contains(w.as_str()))
+                    || r.parts.contains(&anatomy.bones[i])
+            }) else {
                 continue;
             };
-            let hinge = if angle == 145. {
+            let (lo, hi) = (rule.lo, rule.hi);
+            match groups.iter_mut().find(|g| g.0 == k) {
+                Some(g) => g.4.push(st(&m.names[i])),
+                None => groups.push((k, lo, hi, rule.hinge, vec![st(&m.names[i])])),
+            }
+            let hinge = if rule.hinge {
                 m.parent[i]
                     .zip(m.order.iter().copied().find(|&k| m.parent[k] == Some(i)))
                     .and_then(|(a, c)| {
@@ -207,11 +277,27 @@ pub(super) fn limits(
             };
             limits.push(Limit {
                 bone: i,
-                lo: 0.,
-                hi: angle,
+                lo,
+                hi,
                 hinge,
             });
         }
     }
-    Ok(limits)
+    if table_given && source != "auto_limit_table" {
+        crate::system::adjusted("auto_limit_table", st("given"), st(source), "limits_from_other_source");
+    }
+    let mut report = obj([("source", st(source))]);
+    if !groups.is_empty() {
+        report["by_rule"] = arr(groups.into_iter().map(|(k, lo, hi, hinge, bones)| {
+            let mut g = obj([("rule", num(k)), ("max_deg", J::Num(hi)), ("bones", arr(bones))]);
+            if lo != 0. {
+                g["min_deg"] = J::Num(lo);
+            }
+            if hinge {
+                g["hinge"] = J::Bool(true);
+            }
+            g
+        }));
+    }
+    Ok((limits, report))
 }

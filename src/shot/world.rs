@@ -124,6 +124,7 @@ impl World {
     ) -> R<WorldOutputs> {
         let World {
             ref clock,
+            start,
             end,
             ref world_fx,
             ..
@@ -138,11 +139,16 @@ impl World {
         let mut world_outputs = vec![];
         let mut world_result = obj([]);
         if !world_fx.triggers.is_empty() {
-            world_result["events"] = world_fx.events_json();
+            world_result["events"] = world_fx.events_json(start, fps);
+            world_result["proximity_report"] = world_fx.proximity_report();
         }
         if let Ok(p) = j["events_out"].s() {
             let mut file = Output::new(Path::new(p))?;
-            let doc = obj([("fps", J::Num(fps)), ("events", world_fx.events_json())]);
+            let doc = obj([
+                ("fps", J::Num(fps)),
+                ("start_frame", num(start)),
+                ("events", world_fx.events_json(start, fps)),
+            ]);
             file.file.write_all(doc.dump().as_bytes())?;
             file.file.flush()?;
             world_result["events_out"] = st(&file.path.to_string_lossy());

@@ -2,6 +2,7 @@ use super::Peak;
 use super::score_input::Setup;
 use super::score_scan::{FootTrack, LimitScan, Metrics, SilhouetteRows};
 use crate::gate::GateIssue;
+use crate::grip_qa::{GripConstraintSummary, GripFix, GripMode, GripSpec};
 use crate::mesh_bvh::PairAggregate;
 use crate::{R, fail, json::*, math::*, model::*};
 use std::{collections::BTreeMap, path::Path};
@@ -283,12 +284,15 @@ pub(super) fn silhouette_patches(j: &J, detail: &J, patches: &mut Vec<J>) -> R<(
     Ok(())
 }
 
+/// Gate issues of the mesh penetration pairs and failed grip checks. Their fix hints ride on the
+/// issue and on the advisory `mesh_penetrations` / `grip_checks` rows, not in suggested_patches:
+/// they are not requests of any op.
 pub(super) fn contact_issues(
     mesh_pen_aggs: &[PairAggregate],
-    grip_summaries: &[crate::grip_qa::GripConstraintSummary],
+    grip_summaries: &[GripConstraintSummary],
+    grip_specs: &[GripSpec],
     allow_penetration: bool,
     issues: &mut Vec<GateIssue>,
-    patches: &mut Vec<J>,
 ) {
     for p in mesh_pen_aggs.iter().filter(|_| !allow_penetration) {
         let mut issue = GateIssue::pair(
@@ -308,35 +312,12 @@ pub(super) fn contact_issues(
             ),
         ]));
         issues.push(issue);
-        patches.push(obj([
-            ("op", st("clip-edit")),
-            ("issue", st("mesh_penetration")),
-            ("pair", st(&p.label)),
-            ("move", st(&p.mover)),
-            ("frames", st(&crate::gate::merge_frames(&p.frames))),
-            ("peak_frame", num(p.peak_frame)),
-            ("escape_vector_cm", nums(crate::gate::round1_pos(p.escape_cm))),
-            (
-                "reason",
-                st(&format!(
-                    "{} penetrates {:.1} cm at f{}; translating it by escape_vector_cm clears the peak (advisory, scene untouched)",
-                    p.mover, p.max_depth_cm, p.peak_frame
-                )),
-            ),
-        ]));
     }
-    for g in grip_summaries {
+    for (g, spec) in grip_summaries.iter().zip(grip_specs) {
         if g.status != "FAIL" {
             continue;
         }
-        let (metric, val) =
-            if g.failed_pen && (!g.failed_dist || g.max_penetration_cm >= g.max_drift_cm) {
-                ("grip_penetration_cm", g.max_penetration_cm)
-            } else if g.failed_dist {
-                ("grip_drift_cm", g.max_drift_cm)
-            } else {
-                ("grip_angle_deg", g.max_angle_deg)
-            };
+        let (metric, val, bound, fix) = grip_failure(g, spec);
         let mut issue = GateIssue::target(
             metric,
             &g.id,
@@ -345,43 +326,98 @@ pub(super) fn contact_issues(
             g.peak_frame,
             g.failed_frames.clone(),
             Some(g.focus_pos),
-        );
-        // + lifts a buried palm out of the surface, - closes an air gap; pure rotation errors get no vector hint.
-        let hint = match (g.fix, metric) {
-            (crate::grip_qa::GripFix::Snap(v), _) => {
-                Some(("snap_vector_cm", nums(crate::gate::round1_pos(v))))
-            }
-            (crate::grip_qa::GripFix::PalmClearance, "grip_penetration_cm") => {
-                Some(("palm_clearance_cm_delta", J::Num(crate::gate::round1(val))))
-            }
-            (crate::grip_qa::GripFix::PalmClearance, "grip_drift_cm") => {
-                Some(("palm_clearance_cm_delta", J::Num(crate::gate::round1(-val))))
-            }
-            _ => None,
-        };
-        if let Some((key, value)) = hint {
-            issue.fix = Some(obj([(key, value.clone())]));
-            patches.push(obj([
-                ("op", st("clip-edit")),
-                (
-                    "issue",
-                    st(metric.trim_end_matches("_cm").trim_end_matches("_deg")),
-                ),
-                ("grip", st(&g.id)),
-                ("frames", st(&g.frame_ranges)),
-                ("peak_frame", num(g.peak_frame)),
-                (key, value),
-                (
-                    "reason",
-                    st(&format!(
-                        "grip '{}' off by {:.1} at f{}; apply {key} (e.g. via reach_ik) to restore contact (advisory, scene untouched)",
-                        g.id, val, g.peak_frame
-                    )),
-                ),
-            ]));
-        }
+        )
+        .with_threshold(bound);
+        issue.fix = fix;
         issues.push(issue);
     }
+}
+
+/// The measurement a failed grip check failed on, its value, the check's own bound for it and the
+/// fix hint: palm_clearance_cm_delta + lifts a buried palm out of the surface, - closes an air
+/// gap; a pure rotation error gets none.
+fn grip_failure(
+    g: &GripConstraintSummary,
+    spec: &GripSpec,
+) -> (&'static str, f64, f64, Option<J>) {
+    let (metric, val) =
+        if g.failed_pen && (!g.failed_dist || g.max_penetration_cm >= g.max_drift_cm) {
+            ("grip_penetration_cm", g.max_penetration_cm)
+        } else if g.failed_dist {
+            ("grip_drift_cm", g.max_drift_cm)
+        } else {
+            ("grip_angle_deg", g.max_angle_deg)
+        };
+    let bound = match (&spec.mode, metric) {
+        (_, "grip_angle_deg") => spec.max_angle_deg,
+        (GripMode::SurfaceContact { max_penetration_cm, .. }, "grip_penetration_cm") => {
+            *max_penetration_cm
+        }
+        (GripMode::SurfaceContact { max_gap_cm, .. }, _) => *max_gap_cm,
+        _ => spec.max_distance_cm,
+    };
+    let fix = match (g.fix, metric) {
+        (GripFix::Snap(v), _) => Some(("snap_vector_cm", nums(crate::gate::round1_pos(v)))),
+        (GripFix::PalmClearance, "grip_penetration_cm") => {
+            Some(("palm_clearance_cm_delta", J::Num(crate::gate::round1(val))))
+        }
+        (GripFix::PalmClearance, "grip_drift_cm") => {
+            Some(("palm_clearance_cm_delta", J::Num(crate::gate::round1(-val))))
+        }
+        _ => None,
+    };
+    (metric, val, bound, fix.map(|(k, v)| obj([(k, v)])))
+}
+
+/// The kinetics detections rated like any metric. Each value is the number its gate issue reports
+/// (0 when nothing was detected): fall = peak spine tilt deg over fall frames, popping = peak step
+/// deg over popping spans, floating = lowest clearance cm over floating frames, com_drift = largest
+/// support margin cm over drift spans.
+pub(super) fn kinetic_peaks(kin: &crate::dynamics::kinetics::KineticsReport, metrics: &mut Metrics) {
+    fn peak(rows: impl Iterator<Item = (f64, usize)>) -> Peak {
+        let mut p = Peak::default();
+        for (v, f) in rows {
+            p.see(v, f)
+        }
+        p
+    }
+    metrics.set("fall", peak(kin.fall_frames.iter().map(|&(f, tilt, _)| (tilt, f))));
+    metrics.set(
+        "popping",
+        peak(kin.popping_spans.iter().map(|s| (s.peak_delta_deg, s.peak_frame))),
+    );
+    metrics.set(
+        "floating",
+        kin.floating_frames.first().map_or(Peak::default(), |&f| Peak {
+            value: kin.min_floating_clearance_m * 100.0,
+            frame: f,
+        }),
+    );
+    metrics.set(
+        "com_drift",
+        peak(kin.drift_spans.iter().map(|s| (s.max_margin_m * 100.0, s.peak_frame))),
+    );
+}
+
+/// A gate issue stays only while the metric it belongs to rates warn or fail, and then carries the
+/// bound it was judged against; an issue with no rated entry is judged by its own source.
+pub(super) fn rate_issue(results: &J, thresholds: &J, issue: &mut GateIssue) -> bool {
+    let metric = issue.metric.as_str();
+    // grip issues report a distance or angle; their rated count is grip_failed_frames
+    let key = if metric.starts_with("grip_") {
+        "grip_failed_frames"
+    } else {
+        metric
+    };
+    let status = match &results[key] {
+        J::Null => return true,
+        entry => entry["status"].s().unwrap_or(""),
+    };
+    if key == metric {
+        let bound = if status == "fail" { "fail" } else { "warn" };
+        issue.threshold = thresholds[key][bound].f().ok();
+    }
+    matches!(status, "warn" | "fail")
 }
 
 pub(super) fn motion_issues(
@@ -392,7 +428,7 @@ pub(super) fn motion_issues(
     results: &J,
     metrics: &Metrics,
     issues: &mut Vec<GateIssue>,
-) -> bool {
+) {
     let pelvis_idx = s
         .rig
         .pelvis
@@ -411,9 +447,7 @@ pub(super) fn motion_issues(
     };
     let bone_idx_by_name = |name: &str| -> usize { m.id(name).unwrap_or(pelvis_idx) };
 
-    let mut has_fall = false;
-    if !kin.fall_frames.is_empty() && !s.allow_fall {
-        has_fall = true;
+    if !kin.fall_frames.is_empty() {
         let mut frames = Vec::with_capacity(kin.fall_frames.len());
         let mut peak_f = kin.fall_frames[0].0;
         let mut max_tilt = kin.fall_frames[0].1;
@@ -467,8 +501,7 @@ pub(super) fn motion_issues(
                 ));
             }
         }
-        if !kin.floating_frames.is_empty() && kin.min_floating_clearance_m > 0.01 {
-            let pf = kin.floating_frames[0];
+        if let Some(&pf) = kin.floating_frames.first() {
             issues.push(GateIssue::target(
                 "floating",
                 pelvis_name,
@@ -479,8 +512,7 @@ pub(super) fn motion_issues(
                 pos_at(pf, pelvis_idx),
             ));
         }
-        // allow_fall: losing balance (CoM outside support) is the intended performance.
-        for sp in kin.drift_spans.iter().filter(|_| !s.allow_fall) {
+        for sp in &kin.drift_spans {
             let bi = bone_idx_by_name(&sp.balance_bone);
             issues.push(GateIssue::target(
                 "com_drift",
@@ -505,7 +537,6 @@ pub(super) fn motion_issues(
             ));
         }
     }
-    has_fall
 }
 
 pub(super) fn render_anomaly_crops(
@@ -623,11 +654,29 @@ pub(super) fn render_anomaly_crops(
     Ok(rendered_crops)
 }
 
-fn wants_framing_qa(j: &J) -> bool {
+pub(super) fn wants_framing_qa(j: &J) -> bool {
     j["framing_qa"] == J::Bool(true) || j["camera"] != J::Null || j["camera_keys"] != J::Null
 }
 
-fn framing_qa(m: &Model, j: &J, fps: f64, n: usize) -> R<J> {
+/// The gate report's failures of a framing-qa run in gate mode, as score issues.
+pub(super) fn framing_issues(fqa: &J, issues: &mut Vec<GateIssue>) {
+    let failed = fqa["status"].s().is_ok_and(|s| s.eq_ignore_ascii_case("fail"));
+    for item in fqa["failures"].list().unwrap_or(&[]) {
+        let max_val = item["max_val"].f().unwrap_or(0.0);
+        let pk_f = item["peak_frame"].u().unwrap_or(0);
+        issues.push(GateIssue::target(
+            item["metric"].s().unwrap_or("framing"),
+            item["target"].s().unwrap_or("camera"),
+            if failed { 50.0 + max_val } else { 10.0 + max_val },
+            max_val,
+            pk_f,
+            vec![pk_f],
+            item["focus_pos"].numbers::<3>().ok(),
+        ));
+    }
+}
+
+pub(super) fn framing_qa(m: &Model, j: &J, fps: f64, n: usize) -> R<J> {
     let mut fj = j.clone();
     if let J::Obj(map) = &mut fj {
         if !map.contains_key("start_frame") {
@@ -672,61 +721,22 @@ fn framing_qa(m: &Model, j: &J, fps: f64, n: usize) -> R<J> {
     crate::framing::analyze_shot(&actor_ref, &samples, fps, &clock, floor_y, &fj)
 }
 
-pub(super) fn gate_status(
-    m: &Model,
-    j: &J,
-    s: &Setup,
-    mut issues: Vec<GateIssue>,
-    results: &J,
-    effective_overall: &str,
-    has_fall: bool,
-) -> R<(&'static str, Vec<GateIssue>)> {
-    let (fps, n) = (s.fps, s.n);
-    let has_measured_warn_or_fail = results.obj().ok().is_some_and(|map| {
-        map.values()
-            .any(|entry| matches!(entry["status"].s().ok(), Some("warn" | "fail")))
-    });
-    let mut gate_overall = if effective_overall == "fail" || has_fall {
-        "fail"
-    } else if has_measured_warn_or_fail || !issues.is_empty() {
-        "warn"
-    } else {
-        "pass"
-    };
-
-    if wants_framing_qa(j) {
-        let fqa = framing_qa(m, j, fps, n)?;
-        let f_status = fqa["status"].s().unwrap_or("PASS");
-        if f_status.eq_ignore_ascii_case("fail") {
-            gate_overall = "fail";
-        } else if f_status.eq_ignore_ascii_case("warn") && gate_overall == "pass" {
-            gate_overall = "warn";
-        }
-        if let Ok(items) = fqa["failures"].items() {
-            for item in items {
-                let metric = item["metric"].s().unwrap_or("framing");
-                let target = item["target"].s().unwrap_or("camera");
-                let pk_f = item["peak_frame"].u().unwrap_or(0);
-                let max_val = item["max_val"].f().unwrap_or(0.0);
-                let focus = item["focus_pos"].numbers::<3>().ok();
-                issues.push(GateIssue::target(
-                    metric,
-                    target,
-                    if f_status.eq_ignore_ascii_case("fail") {
-                        50.0 + max_val
-                    } else {
-                        10.0 + max_val
-                    },
-                    max_val,
-                    pk_f,
-                    vec![pk_f],
-                    focus,
-                ));
-            }
-        }
+/// An extension hook issue as a report row.
+pub(super) fn issue_json(i: &GateIssue) -> J {
+    let mut row = obj([
+        ("metric", st(&i.metric)),
+        ("target", st(&i.target)),
+        ("max_val", J::Num(i.max_val)),
+        ("peak_frame", num(i.peak_frame)),
+        ("frames", st(&crate::gate::merge_frames(&i.frames))),
+    ]);
+    if let Some(p) = i.focus_pos {
+        row["focus_pos"] = nums(p);
     }
-
-    Ok((gate_overall, issues))
+    if let Some(fix) = &i.fix {
+        row["fix"] = fix.clone();
+    }
+    row
 }
 
 pub(super) struct Advisory {
@@ -738,10 +748,11 @@ pub(super) struct Advisory {
     pub(super) dyn_out: crate::dynamics::DynamicsOutput,
     pub(super) col_enabled: bool,
     pub(super) mesh_pen_aggs: Vec<PairAggregate>,
-    pub(super) grip_summaries: Vec<crate::grip_qa::GripConstraintSummary>,
+    pub(super) grip_summaries: Vec<GripConstraintSummary>,
+    pub(super) grip_specs: Vec<GripSpec>,
 }
 
-pub(super) fn advisory_report(m: &Model, j: &J, s: &Setup, a: Advisory) -> R<J> {
+pub(super) fn advisory_report(j: &J, s: &Setup, a: Advisory) -> R<J> {
     let Advisory {
         status,
         mut patches,
@@ -752,6 +763,7 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: &Setup, a: Advisory) -> R<J> 
         col_enabled,
         mesh_pen_aggs,
         grip_summaries,
+        grip_specs,
     } = a;
     // allow_fall: never suggest "fixing" the intended loss of balance.
     patches.extend(
@@ -760,6 +772,20 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: &Setup, a: Advisory) -> R<J> 
             .into_iter()
             .filter(|p| !(s.allow_fall && p["issue"] == J::Str("com_support_drift".into()))),
     );
+    // metric names per status that carries no verdict
+    let names_with = |status: &str| -> R<Vec<J>> {
+        Ok(results
+            .obj()?
+            .iter()
+            .filter(|(_, v)| v["status"].s().ok() == Some(status))
+            .map(|(k, _)| st(k))
+            .collect())
+    };
+    let unjudged = [
+        ("unmeasured", names_with("unmeasured")?),
+        ("unrated", names_with("unrated")?),
+        ("not_applicable", names_with("not_applicable")?),
+    ];
     let mut out = obj([
         ("status", st(status)),
         ("suggested_patches", arr(patches)),
@@ -785,6 +811,10 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: &Setup, a: Advisory) -> R<J> 
         ("clip", j["clip"].clone()),
         ("frames", num(s.n)),
         ("duration_s", J::Num(s.clip.duration)),
+        // the plane floor_penetration_cm is measured against: config.floor_y, else the clip's
+        // qa floor_y, else the lowest point of frame 0 along up_axis
+        ("floor_height", J::Num(s.floor)),
+        ("up_axis", nums(s.up_axis.a())),
         ("metrics", results),
         ("detail", detail),
         ("arc_metrics", dyn_out.arc_metrics_json),
@@ -800,8 +830,10 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: &Setup, a: Advisory) -> R<J> 
             }),
         ),
     ]);
-    if wants_framing_qa(j) {
-        out["framing_qa"] = framing_qa(m, j, s.fps, s.n)?;
+    for (key, names) in unjudged {
+        if !names.is_empty() {
+            out[key] = arr(names);
+        }
     }
     if col_enabled || !mesh_pen_aggs.is_empty() {
         out["mesh_penetrations"] = arr(mesh_pen_aggs.iter().map(|p| {
@@ -820,9 +852,17 @@ pub(super) fn advisory_report(m: &Model, j: &J, s: &Setup, a: Advisory) -> R<J> 
         }));
     }
     if !grip_summaries.is_empty() {
-        out["grip_checks"] = arr(grip_summaries
-            .iter()
-            .map(crate::grip_qa::GripConstraintSummary::to_json));
+        out["grip_checks"] = arr(grip_summaries.iter().zip(&grip_specs).map(|(g, spec)| {
+            let mut row = g.to_json();
+            if g.status == "FAIL" {
+                let (_, _, bound, fix) = grip_failure(g, spec);
+                row["threshold"] = J::Num(bound);
+                if let Some(fix) = fix {
+                    row["fix"] = fix;
+                }
+            }
+            row
+        }));
     }
     Ok(out)
 }

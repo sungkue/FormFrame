@@ -30,6 +30,16 @@ pub(super) struct Scene<'j> {
     pub(super) env_far: f64,
 }
 
+/// The shot's working-memory refusal: `what` brought the estimate to `need` bytes, over `limit` (`--mem-mb`).
+pub(super) fn over_budget<T>(what: &str, need: usize, limit: usize) -> R<T> {
+    let mb = |b: usize| b as f64 / (1 << 20) as f64;
+    fail(&format!(
+        "{what} brings the working-memory estimate to {:.0} MB, over the {:.0} MB working-memory budget; raise --mem-mb",
+        mb(need),
+        mb(limit)
+    ))
+}
+
 pub(super) fn bounds_sphere(lo: [f64; 3], hi: [f64; 3]) -> (V, f64) {
     let center = V::from(lo).lerp(hi.into(), 0.5);
     (center, (V::from(hi) - center).len().max(0.01))
@@ -173,7 +183,11 @@ impl<'j> Scene<'j> {
                     };
                     budget += sm.footprint();
                     if budget > mem_limit {
-                        return fail("mesh_sequence exceeds working memory estimate");
+                        return over_budget(
+                            &format!("actor {} mesh_sequence frame {fi}", labels[ai]),
+                            budget,
+                            mem_limit,
+                        );
                     }
                     let sp = if draws_paint {
                         let mat = Materials::load_budget_opts(
@@ -185,7 +199,11 @@ impl<'j> Scene<'j> {
                         texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
                         budget += mat.footprint();
                         if budget > mem_limit {
-                            return fail("mesh_sequence textures exceed working memory estimate");
+                            return over_budget(
+                                &format!("actor {} mesh_sequence frame {fi} textures", labels[ai]),
+                                budget,
+                                mem_limit,
+                            );
                         }
                         Some(mat)
                     } else {
@@ -213,7 +231,8 @@ impl<'j> Scene<'j> {
                 budget +=
                     m.footprint() + m.meshes.iter().map(|m| m.verts.len() * 96).sum::<usize>();
                 if budget > mem_limit {
-                    return fail("shot exceeds working memory estimate");
+                    let what = format!("actor {} model", labels[ai]);
+                    return over_budget(&what, budget, mem_limit);
                 }
                 m
             } else {
@@ -258,7 +277,8 @@ impl<'j> Scene<'j> {
                         .sum::<usize>()
             });
             if budget > mem_limit {
-                return fail("shot textures exceed working memory estimate");
+                let what = format!("actor {} textures", labels[ai]);
+                return over_budget(&what, budget, mem_limit);
             }
             if !(zero && explicit_camera) && (!is_anchored || all_anchored) {
                 if let Some(ref seq) = sequence {

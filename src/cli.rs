@@ -120,6 +120,19 @@ fn op_usage(op: &str, schema: &J) -> String {
     ));
     out
 }
+/// `--renderer` goes into a job whose op schema takes `renderer` and that sets none.
+fn with_renderer(job: &mut J, mode: Option<&str>) {
+    if let Some(mode) = mode
+        && job["renderer"] == J::Null
+        && job["op"]
+            .s()
+            .ok()
+            .and_then(op_schema)
+            .is_some_and(|s| s["properties"]["renderer"] != J::Null)
+    {
+        job["renderer"] = st(mode);
+    }
+}
 fn split_list(s: &str) -> Vec<String> {
     s.split(',')
         .map(|c| c.trim().to_string())
@@ -227,17 +240,19 @@ fn entry() -> R<()> {
         }
         if args.first().map(String::as_str) == Some("explore") {
             println!(
-                "formframe explore [--auto-start|--standalone] [--scope NAME] [--allow codes] [--override f.json,k=v] [--json] AXES JOB.json|-
-  (= formframe shot --explore AXES JOB.json): renders a 3x3 (or 1x3) sheet of coarse cells, no cold renders first.
-  AXES          1-2 comma-separated axes (a 3rd is ignored); each is a dotted JSON path into the scene,
-                array items by numeric index (point_lights.0.intensity), hook uniforms as <field>.<uniform>
-  --scope NAME  fork-join worker shard: ledger, sheet and cells are kept per scope
-  --allow codes probe codes you intend (e.g. chromatic_skew,isotropic_halo_bleed)
+                "formframe explore [--auto-start|--standalone] [--scope NAME] [--allow names] [--override f.json,k=v] [--json] AXES JOB.json|-
+  (= formframe shot --explore AXES JOB.json): renders one cell per combination of the axis values, in a sheet whose
+  rows hold the first axis's values; reports each cell's values and probe numbers.
+  AXES          comma-separated axes, each a dotted JSON path into the scene, array items by numeric index
+                (point_lights.0.intensity), hook uniforms as <field>.<uniform>. name=v1:v2:.. sweeps those values
+                (JSON, else a string); a bare name sweeps 3 values around its current number
+  --scope NAME  fork-join worker shard: sheet and cells are kept per scope
+  --allow names probe_thresholds measurements whose codes are dropped
   --auto-start  start the daemon if none is running; --standalone renders in this process instead
 Adopt a cell (no render), with the same --scope:
   formframe shot --scope NAME --pick-cell N --out-patch P JOB.json   N = 1..=cells of the last sweep; writes the cell's fragment to P
 Examples:
-  formframe explore --auto-start point_lights.0.intensity,bloom.intensity --json scene.json
+  formframe explore --auto-start point_lights.0.intensity,bloom.intensity=0.2:0.4:0.8 --json scene.json
   formframe shot --auto-start --scope plume --pick-cell 5 --out-patch tmp/patches/plume.json --json scene.json"
             );
             return Ok(());
@@ -257,7 +272,7 @@ Examples:
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate (opt-in): --autotune --explore a[,b] --allow codes --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = RAM warning line minus the --mem-mb budget, i.e. the budget above 2 workers; 0 = no model or GPU caching), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (warn when a synchronous request runs this long, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE=1 (shot gate on), FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -301,7 +316,7 @@ Examples:
     };
     let pipe = setting(option(&mut args, "--pipe")?, "FORMFRAME_PIPE")?;
     let mut gate = autotune::GateOpts {
-        // Intentional looks exempted from the shot probe, e.g. `--allow chromatic_skew,hero_occlusion`.
+        // Measurements whose probe_thresholds codes a shot drops, e.g. `--allow chroma_skew,hero_occlusion`.
         allow: option(&mut args, "--allow")?
             .map(|s| split_list(&s))
             .unwrap_or_default(),
@@ -312,20 +327,38 @@ Examples:
             .map(|n| {
                 n.parse::<usize>()
                     .ok()
-                    .filter(|n| (1..=9).contains(n))
-                    .ok_or("--pick-cell expects 1..9")
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| format!("--pick-cell {n}: expects a cell number, 1 or more"))
             })
             .transpose()?,
-        explore: option(&mut args, "--explore")?.map(|s| split_list(&s)),
+        explore: option(&mut args, "--explore")?
+            .map(|s| autotune::parse_axes(&s))
+            .transpose()?,
         ..Default::default()
     };
-    let renderer = setting(option(&mut args, "--renderer")?, "FORMFRAME_RENDERER")?;
+    // The flag is per request: it travels in the job, since a running daemon keeps its own default.
+    let renderer_flag = option(&mut args, "--renderer")?;
+    let renderer = setting(renderer_flag.clone(), "FORMFRAME_RENDERER")?;
     if let Some(ref mode) = renderer {
         system::set_default_renderer(mode)?;
     }
     args.retain(|s| s != "--standalone");
     let local = standalone || args.first().is_some_and(|s| s == "serve");
     let auto_start = args.iter().any(|s| s == "--auto-start");
+    if !(local || auto_start)
+        && let Some(i) = args.iter().position(|a| {
+            ["--threads", "--renders", "--cpu-pct", "--mem-mb", "--pin", "--no-pin"]
+                .contains(&a.as_str())
+        })
+    {
+        let given = match args[i].as_str() {
+            flag @ ("--pin" | "--no-pin") => flag.to_owned(),
+            flag => format!("{flag} {}", args.get(i + 1).map_or("", String::as_str)),
+        };
+        return fail(&format!(
+            "{given}: a process-wide limit, read only by --standalone, --auto-start (when it starts the daemon) or formframe serve; a running daemon keeps the limits it started with"
+        ));
+    }
     let cpu_pct = if local || auto_start {
         limit(&mut args, "--cpu-pct", "FORMFRAME_CPU_PCT", 10, 100)?
     } else {
@@ -391,20 +424,19 @@ Examples:
     }
     let dry = args.iter().any(|a| a == "--dry-run");
     gate.is_final = args.iter().any(|a| a == "--final");
-    gate.autotune = args.iter().any(|a| a == "--autotune");
     args.retain(|a| {
         a != "--dry-run"
             && a != "--final"
-            && a != "--autotune"
-            && a != "--no-autotune" // accepted for old scripts; plain render is the default now
+            && a != "--autotune" // both accepted for old scripts; they change nothing
+            && a != "--no-autotune"
             && a != "--json"
             && a != "--human"
             && a != "--auto-start"
             && a != "--notify-ready"
     });
-    // `formframe explore a[,b] JOB.json` = `formframe shot --explore a[,b] JOB.json`.
+    // `formframe explore AXES JOB.json` = `formframe shot --explore AXES JOB.json`.
     if args.first().map(String::as_str) == Some("explore") && args.len() == 3 {
-        gate.explore = Some(split_list(&args[1]));
+        gate.explore = Some(autotune::parse_axes(&args[1])?);
         args = vec!["shot".into(), args.remove(2)];
     }
     if args.first().map(String::as_str) == Some("tool") {
@@ -449,12 +481,14 @@ Examples:
                 job["dry_run"] = J::Bool(true);
             }
             ops::resolve(&mut job, &std::env::current_dir()?)?;
+            with_renderer(&mut job, renderer_flag.as_deref());
             let response = autotune::run(&job, None, &gate, &mut send)?;
             server::print_response(&job, response)
         }
         Some(_) if args.len() == 2 || (standalone && args.len() == 1) => {
             let operation = (args.len() == 2 && args[0] != "submit").then(|| args[0].as_str());
-            let job = read_job(Path::new(args.last().unwrap()), operation, dry)?;
+            let mut job = read_job(Path::new(args.last().unwrap()), operation, dry)?;
+            with_renderer(&mut job, renderer_flag.as_deref());
             let job_path = Path::new(args.last().unwrap());
             let response = autotune::run(
                 &job,
@@ -611,14 +645,7 @@ pub fn run_cli_with_extensions(registry: Option<ext::ExtensionRegistry>) {
         ext::install_global(reg);
     }
     if let Err(e) = entry() {
-        let msg = obj([
-            ("error", st(&e.to_string())),
-            (
-                "hint",
-                st("Check command/fields with: formframe tool index | formframe tool describe --op <op>."),
-            ),
-        ])
-        .dump();
+        let msg = obj([("error", st(&e.to_string()))]).dump();
         if std::env::args().any(|a| a == "--json") {
             println!("{msg}");
         } else {

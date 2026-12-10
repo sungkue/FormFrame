@@ -298,6 +298,8 @@ pub(super) struct GeometryScan {
     pub(super) col_cfg: MeshCollisionConfig,
     pub(super) mesh_pen_aggs: Vec<PairAggregate>,
     pub(super) grip_summaries: Vec<crate::grip_qa::GripConstraintSummary>,
+    /// the checks behind grip_summaries, same order
+    pub(super) grip_specs: Vec<crate::grip_qa::GripSpec>,
 }
 
 /// Single-pass skinned-mesh geometry + BVH penetration + hand-prop grip evaluation
@@ -409,10 +411,33 @@ pub(super) fn scan_geometry(
     });
     let grip_summaries = grip_set.aggregate(&grip_per_frame);
     metrics.set("floor_penetration_cm", mesh_peak);
+    if col_cfg.enabled && col_asset.is_some() {
+        // deepest pair first; 0 when no pair goes past min_depth_cm
+        let deepest = mesh_pen_aggs.first().map_or(Peak::default(), |p| Peak {
+            value: p.max_depth_cm,
+            frame: p.peak_frame,
+        });
+        metrics.set("mesh_penetration_cm", deepest);
+    }
+    if !grip_set.specs.is_empty() {
+        // frames where a check is past its own tolerance, summed over the checks
+        let worst = grip_summaries.iter().max_by_key(|g| g.failed_frames.len());
+        metrics.set(
+            "grip_failed_frames",
+            Peak {
+                value: grip_summaries
+                    .iter()
+                    .map(|g| g.failed_frames.len())
+                    .sum::<usize>() as f64,
+                frame: worst.map_or(0, |g| g.peak_frame),
+            },
+        );
+    }
     Ok(GeometryScan {
         col_cfg,
         mesh_pen_aggs,
         grip_summaries,
+        grip_specs: grip_set.specs,
     })
 }
 

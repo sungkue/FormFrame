@@ -197,11 +197,14 @@ pub(crate) fn pyramid(j: &J) -> R<Vec<usize>> {
             .iter()
             .map(J::u)
             .collect::<R<Vec<_>>>()?;
+        // the upper bound is the u16 pixel distance map (dist_map_wh); memory is checked per op
         if v.is_empty()
-            || v.iter().any(|s| !(32..=512).contains(s))
+            || v.iter().any(|s| !(32..=32767).contains(s))
             || v.windows(2).any(|p| p[0] >= p[1])
         {
-            return fail("pyramid must increase within 32..512");
+            return fail(&format!(
+                "pyramid {v:?}: expected strictly increasing sides within 32..=32767 px"
+            ));
         }
         return Ok(v);
     }
@@ -429,16 +432,12 @@ impl Reference {
                     .map(|i| v.frames[i.min(v.frames.len() - 1)])
                     .collect()
             };
-            if sources
-                .len()
-                .saturating_mul(names.len())
-                .saturating_mul(24 + 8 * (s * s).div_ceil(64))
-                > 96_000_000
-            {
-                return fail(
-                    "silhouette reference exceeds mask budget; reduce work_size or select panels",
-                );
-            }
+            crate::dynamics::check_track_size(
+                "silhouette reference masks (frames x panels)",
+                sources.len() as f64 * names.len() as f64,
+                24 + 8 * (s * s).div_ceil(64),
+                "reduce work_size, select panels or shorten the frame range",
+            )?;
             let mut frames = vec![];
             for &f in &sources {
                 crate::tick()?;

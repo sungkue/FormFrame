@@ -209,13 +209,11 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         "shot summary too large: {} bytes",
         out_top.len()
     );
-    assert!(
-        parse_json(&out_top)
-            .get("schema")
-            .get("fields")
-            .as_obj()
-            .contains_key("actors")
-    );
+    let top = parse_json(&out_top);
+    assert!(top.get("schema").get("fields").as_obj().contains_key("actors"));
+    // a summary line carries the field's bounds
+    let frame = top.get("schema").get("fields").get("frame").as_str();
+    assert!(frame.starts_with("int 0.."), "{frame}");
 
     let (c_ds, out_ds) = run_cli(
         &["tool", "describe", "--domain", "modeling", "--json"],
@@ -346,7 +344,17 @@ fn templates_and_domain_guidance_do_not_prescribe_checks() {
     for domain in ["modeling", "rigging", "motion", "lookdev", "cinematic", "pipeline"] {
         let (code, out) = run_cli(&["tool", "domain", domain, "--json"], None);
         assert_eq!(code, 0, "{out}");
-        for banned in ["master gate", "Always ", "before final", "async_qa_gated_batch"] {
+        for banned in [
+            "master gate",
+            "Always ",
+            "before final",
+            "async_qa_gated_batch",
+            "Use compact",
+            "during iteration",
+            "Chain >=2",
+            "Preserve combat",
+            "\"pipelines\"",
+        ] {
             assert!(!out.contains(banned), "domain {domain} still contains {banned}");
         }
     }

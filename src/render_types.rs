@@ -264,6 +264,38 @@ impl Lights {
         light
     }
 }
+/// What a `lighting` name stands for (`tool preset`): the built-in key/fill/rim rig light_keys start from, on
+/// each shading path (`pbr`). Directions are view axes (x right, y up, z toward the camera): the rig turns with
+/// the camera. The atmosphere sun, when present in a shot, replaces the key.
+pub(crate) fn lighting_fields(name: &str) -> R<J> {
+    if !matches!(name, "legacy" | "studio" | "dramatic" | "toon") {
+        return fail(&format!(
+            "lighting: got {name:?}, expected legacy, studio, dramatic or toon"
+        ));
+    }
+    let style = Style {
+        lighting: name,
+        shading: "smooth",
+    };
+    let rig = |pbr: bool| {
+        let l = Lights::preset(style, 1., Tr::default().mat(), pbr);
+        let mut out = obj([("ambient", nums(l.ambient.a()))]);
+        for (i, [dir, color, intensity]) in LIGHT_FIELDS.iter().copied().enumerate() {
+            out[dir] = nums(l.dir[i].a());
+            out[color] = nums(l.color[i].a());
+            out[intensity] = J::Num(l.intensity[i]);
+        }
+        out
+    };
+    Ok(obj([(
+        "fields",
+        obj([
+            ("legacy", rig(false)),
+            ("pbr", rig(true)),
+            ("toon_steps", J::Num(if name == "toon" { 4. } else { 0. })),
+        ]),
+    )]))
+}
 pub fn dimensions(w: usize, h: usize) -> R<()> {
     if w * h > 8_388_608 {
         return fail(&format!(

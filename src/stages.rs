@@ -153,6 +153,11 @@ pub fn sync(j: &J) -> R<J> {
             let mut airborne = 0;
             let mut armed = false;
             let mut settled = 0;
+            // unset, the settle band scales with the subject's pixel height; a given height_px is used as is
+            let near = e["height_px"].opt_f(f64::max(3., height * 0.012))?;
+            if auto_contact {
+                why["height_px_used"] = J::Num(near);
+            }
             for (i, x, y) in track {
                 match e["kind"].s()? {
                     "apex" => {
@@ -163,7 +168,6 @@ pub fn sync(j: &J) -> R<J> {
                     }
                     "contact" => {
                         if auto_contact {
-                            let near = e["height_px"].opt_f(3.)?.max(height * 0.012);
                             let speed = e["speed_px_frame"].opt_f(3.)?;
                             if previous.is_none_or(|(k, _, _)| i != k + 1) {
                                 airborne = 0;
@@ -366,6 +370,7 @@ pub fn clean(j: &J) -> R<J> {
     } else {
         let mut contacts = obj([]);
         let mut spans = obj([]);
+        let mut grounds = obj([]);
         let axis = j["up_axis"].opt_u(if d["space"].s().ok() == Some("gltf_y_up") {
             1
         } else {
@@ -429,10 +434,18 @@ pub fn clean(j: &J) -> R<J> {
                 intervals.push(arr([num(start), num(n - 1)]))
             }
             spans[k.as_str()] = arr(intervals);
-            contacts[k.as_str()] = arr(flags)
+            contacts[k.as_str()] = arr(flags);
+            grounds[k.as_str()] = J::Num(floor)
         }
         d["contacts"] = contacts;
-        d["contact_spans"] = spans
+        d["contact_spans"] = spans;
+        // ground per point: the request's `ground`, else the 5th percentile of that point's up coordinate
+        d["contact_ground"] = grounds;
+        d["contact_ground_rule"] = st(if j["ground"] == J::Null {
+            "point_height_p5"
+        } else {
+            "request.ground"
+        })
     }
     for (k, v) in tracks {
         d["joints"][k.as_str()] = arr(v.into_iter().map(|v| nums(v.a())))
@@ -493,9 +506,13 @@ pub fn root(m: &Model, j: &J) -> R<J> {
     let id = m.id(j["bone"].s()?)?;
     let base = m.world(&clip.pose(m, 0.))[id].1;
     let count = (clip.duration * fps).round() as usize + 1;
-    if count > 36001 || count * m.names.len() > 1_000_000 {
-        return fail("root clip exceeds pose budget");
-    }
+    // per frame: the sampled pose and its export copy, plus one world_displacement row
+    crate::dynamics::check_track_size(
+        "root-motion frames",
+        count as f64,
+        m.names.len() * 2 * std::mem::size_of::<Tr>() + 256,
+        "lower fps",
+    )?;
     let mode = j["mode"].s()?;
     if !["in_place", "extract", "keep"].contains(&mode) {
         return fail("root mode must be in_place, extract or keep");

@@ -1,23 +1,15 @@
-//! CLI-layer zero-config gate around `shot`: shader check + reflection, ledger verdicts, auto 3x3 explore, frame probe.
-//! Lives above the library render path so library callers and tests never touch `tmp/`.
-//! Fork-join: every worker gets its own shard (ledger, sheets, cells); `--override` fragments overlay a read-only scene.
-use crate::contract_types::{
-    LedgerVerdict, ParamSpec, PatchFragment, ProbeReport, ProbeViolation, RenderAttempt,
-    atomic_write, shard_id_hex,
-};
-use crate::explore::{
-    CellEval, PATCH_REJECTED, RENDER_FAILED, cell_size, explore, rejected_name, sheet_path,
-};
+//! CLI layer around a job: `--override` fragments over a read-only scene, `--scope` outputs, `--final`, `--out-patch`,
+//! `--allow`, and the `explore` sweep with `--pick-cell`. Lives above the library render path so library callers and
+//! tests never touch the explore folder. Fork-join: every worker gets its own shard (sheet, cells).
+use crate::contract_types::{ParamSpec, PatchFragment, atomic_write, shard_id_hex};
+use crate::explore::{Outcome, axis_values, cell_size, explore, rejected_name, sheet_path};
 use crate::image::Image;
 use crate::img_decode::decode_png_rgba;
-use crate::json::{J, arr, obj, st};
-use crate::ledger::{SessionLedger, compute_structure_hash, ledger_path, scene_key};
+use crate::json::{J, arr, obj, parse, st};
 use crate::override_merge::{check_patch, load_overrides, overlay};
-use crate::{R, ext, fail, probe, shader_contract};
+use crate::{R, ext, fail, shader_contract};
 use std::path::{Path, PathBuf};
 
-/// Shards idle longer than this are pruned on the next run.
-const STALE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Numeric job fields that are framing / bookkeeping, not look parameters.
 const NOT_TUNABLE: &[&str] = &[
     "width",
@@ -37,12 +29,51 @@ const NOT_TUNABLE: &[&str] = &[
     "background",
 ];
 
-/// CLI options of the gate.
+/// One `--explore` axis: a dotted job path (array items by index, hook uniforms as `<field>.<uniform>`), with the
+/// caller's values, or None for three around the current value.
+pub(crate) struct Axis {
+    pub name: String,
+    pub values: Option<Vec<J>>,
+}
+
+/// `a,b=0.2:0.4:0.8` -> axes. A value parses as JSON, else it is a string (as `--override k=v`).
+/// shortcut: values are split on ':', so a value cannot hold one; add another list syntax if paths need sweeping.
+pub(crate) fn parse_axes(list: &str) -> R<Vec<Axis>> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let Some((name, vals)) = item.split_once('=') else {
+                return Ok(Axis {
+                    name: item.to_string(),
+                    values: None,
+                });
+            };
+            let values: Vec<J> = vals
+                .split(':')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| parse(v.as_bytes()).unwrap_or_else(|_| st(v)))
+                .collect();
+            if values.is_empty() {
+                return fail(&format!(
+                    "--explore {item}: no values after '='; accepted: name or name=v1:v2:.."
+                ));
+            }
+            Ok(Axis {
+                name: name.trim().to_string(),
+                values: Some(values),
+            })
+        })
+        .collect()
+}
+
+/// CLI options of the layer.
 #[derive(Default)]
 pub(crate) struct GateOpts {
-    /// `--final`: skip ledger verdicts and render once.
+    /// `--final`: replace the shot's existing output (moved aside until the render succeeds).
     pub is_final: bool,
-    /// `--allow a,b`: probe codes the author declared intentional.
+    /// `--allow a,b`: added to a shot's `intent_allow`.
     pub allow: Vec<String>,
     /// `--scope name`: explicit worker shard; default is derived from the overridden param names.
     pub scope: Option<String>,
@@ -52,13 +83,11 @@ pub(crate) struct GateOpts {
     pub out_patch: Option<PathBuf>,
     /// `--pick-cell N`: with `--out-patch`, export cell N of this shard's last explore sheet; no render.
     pub pick_cell: Option<usize>,
-    /// `--explore a[,b]` / `formframe explore a[,b] JOB.json`: sweep these params now, without cold renders first.
-    pub explore: Option<Vec<String>>,
-    /// `--autotune` (or `FORMFRAME_AUTOTUNE=1`): ledger verdicts, auto sweep and probe on repeated renders. Default is a plain render.
-    pub autotune: bool,
+    /// `--explore a[,b..]` / `formframe explore AXES JOB.json`: sweep these axes.
+    pub explore: Option<Vec<Axis>>,
 }
 
-/// Ledger, sheets and checkpoints live outside the working folder: `FORMFRAME_AUTOTUNE_DIR`, else `<temp>/formframe-autotune`.
+/// Sheets and cells live outside the working folder: `FORMFRAME_AUTOTUNE_DIR`, else `<temp>/formframe-autotune`.
 /// Absolute, because explore cell outputs under it are rendered by the daemon, which resolves paths against its own cwd.
 fn root_dir() -> R<PathBuf> {
     let dir = std::env::var_os("FORMFRAME_AUTOTUNE_DIR").filter(|d| !d.is_empty());
@@ -68,43 +97,7 @@ fn root_dir() -> R<PathBuf> {
     ))?)
 }
 
-fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Drops shards idle for over an hour: ledger, explore dir, sheets, and stray temp files.
-fn prune_stale(root: &Path) {
-    let stale = |p: &Path| {
-        p.metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STALE)
-    };
-    let Ok(entries) = std::fs::read_dir(root.join("ledger")) else {
-        return;
-    };
-    let explore = root.join("explore");
-    for p in entries.flatten().map(|e| e.path()).filter(|p| stale(p)) {
-        let _ = std::fs::remove_file(&p);
-        let Some(shard) = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        let _ = std::fs::remove_dir_all(explore.join(shard));
-        let prefix = format!("sheet_{shard}_");
-        for sheet in std::fs::read_dir(&explore).into_iter().flatten().flatten() {
-            if sheet.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(sheet.path());
-            }
-        }
-    }
-}
-
-/// Runs one job through the gate. `send` executes a job and returns the server response.
+/// Runs one job through the layer. `send` executes a job and returns the server response.
 pub(crate) fn run(
     job: &J,
     job_path: Option<&Path>,
@@ -131,6 +124,12 @@ pub(crate) fn run(
     };
     if let Some(out) = new_output {
         job["output"] = st(&out.to_string_lossy());
+    }
+    if job["op"].s().ok() == Some("shot") {
+        for code in &opts.allow {
+            // a non-array intent_allow stays as written, for validation to refuse
+            let _ = job["intent_allow"].push(st(code));
+        }
     }
     let moved = if opts.is_final {
         move_aside(&job)
@@ -170,9 +169,7 @@ fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
         .ok()
         // shortcut: an async shot returns before it writes, so it keeps the exists-check; upgrade if --final async is needed.
         .filter(|_| {
-            job["op"].s().ok() == Some("shot")
-                && job["dry_run"] != J::Bool(true)
-                && job["async"] != J::Bool(true)
+            job["op"].s().ok() == Some("shot") && job["async"] != J::Bool(true)
         })
         .map(Path::new)
     else {
@@ -243,8 +240,8 @@ fn gate(
         .iter()
         .flat_map(|f| f.params.iter().filter(|(k, _)| k != "output").cloned())
         .collect();
-    let axes: Vec<String> = worker_params.iter().map(|(k, _)| k.clone()).collect();
-    let shard = shard_id_hex(&scene, opts.scope.as_deref(), &axes);
+    let overridden: Vec<String> = worker_params.iter().map(|(k, _)| k.clone()).collect();
+    let shard = shard_id_hex(&scene, opts.scope.as_deref(), &overridden);
     let scope = opts.scope.clone().unwrap_or_else(|| shard.clone());
     let root = &root_dir()?;
     let dir = root.join("explore").join(&shard);
@@ -278,138 +275,22 @@ fn gate(
     if job["op"].s().ok() != Some("shot") || job["dry_run"] == J::Bool(true) {
         return send(job);
     }
-    let export = |res: &mut J| -> R<()> {
-        if let Some(out) = &opts.out_patch {
-            let frag = PatchFragment {
-                scope: scope.clone(),
-                params: worker_params.clone(),
-            };
-            atomic_write(out, frag.to_json().dump().as_bytes())?;
-            res["patch"] = st(&out.to_string_lossy());
-        }
-        Ok(())
-    };
-    if opts.explore.is_none() && !(opts.autotune || env_flag("FORMFRAME_AUTOTUNE")) {
-        let mut res = send(job)?;
-        export(&mut res)?;
-        return Ok(res);
-    }
-    prune_stale(root);
-    let mut allow = opts.allow.clone();
-    if let Ok(codes) = job["intent_allow"].items() {
-        allow.extend(codes.iter().filter_map(|c| c.s().ok()).map(String::from));
-    }
-    let job = &mut job.clone();
-    if !allow.is_empty() {
-        // shot judges the probe itself, so the CLI --allow codes travel with the job.
-        job["intent_allow"] = arr(allow.iter().map(|c| st(c)));
-    }
-    let job = &*job;
-    let (specs, mut integers) = tunable_specs(job)?;
-    let hash = structure_hash(job);
-    let params: Vec<(String, f32)> = specs.iter().map(|s| (s.name.clone(), s.default)).collect();
-    let key = scene_key(&scene);
-    let ledger_file = ledger_path(root, &shard);
-    let mut book = SessionLedger::load(&ledger_file)?;
-    let explore_axes: Option<Vec<ParamSpec>> = match &opts.explore {
-        Some(names) => {
-            // Axes may also name fields the look_preset fills: cells patch only the axes into the raw job,
-            // and the preset merges under them.
-            let (pool, pool_integers) =
-                tunable_specs(crate::film::apply_look_preset(job)?.as_ref())?;
-            integers = pool_integers;
-            Some(
-                names
-                    .iter()
-                    .map(|n| {
-                        pool.iter()
-                            .find(|s| &s.name == n)
-                            .cloned()
-                            .ok_or_else(|| unknown_axis(n, &pool))
-                    })
-                    .collect::<R<_>>()?,
-            )
-        }
-        None if opts.is_final => None,
-        None => match book.check(&key, hash, &params, &specs) {
-            LedgerVerdict::Proceed => None,
-            LedgerVerdict::AutoEscalateExplore { axes, .. } => Some(
-                axes.iter()
-                    .filter_map(|a| specs.iter().find(|s| &s.name == a).cloned())
-                    .collect(),
-            ),
-            LedgerVerdict::SubJndLocked { best_step, reason } => {
-                return Ok(locked("sub_jnd", best_step, &reason, &dir));
-            }
-            LedgerVerdict::OscillationLocked { best_step, reason } => {
-                return Ok(locked("oscillation", best_step, &reason, &dir));
-            }
-        },
-    };
-    if let Some(axis_specs) = explore_axes {
-        let sheet = sheet_path(root, &shard, book.steps(&key));
-        let res = run_explore(
-            job,
-            &dir,
-            &sheet,
-            &scope,
-            &params,
-            &axis_specs,
-            &integers,
-            send,
-        )?;
-        book.mark_explored(&key, hash);
-        book.save(&ledger_file)?;
-        return Ok(res);
+    if let Some(axes) = &opts.explore {
+        return run_explore(job, &dir, &sheet_path(root, &shard), &scope, axes, send);
     }
     let mut res = send(job)?;
-    export(&mut res)?;
-    let Some(png) = first_png(&res) else {
-        return Ok(res);
-    };
-    // An output this process cannot read (e.g. a server-relative path) skips the probe instead of failing the render.
-    let Ok(frame) = load_frame(&png) else {
-        return Ok(res);
-    };
-    let mut report = shot_verdict(&res).unwrap_or_default();
-    report.suggested_patches = suggest(job, &report, &specs, &integers);
-    if !report.suggested_patches.is_empty() {
-        res["suggested_patches"] = report.to_json()["suggested_patches"].clone();
+    if let Some(out) = &opts.out_patch {
+        let frag = PatchFragment {
+            scope,
+            params: worker_params,
+        };
+        atomic_write(out, frag.to_json().dump().as_bytes())?;
+        res["patch"] = st(&out.to_string_lossy());
     }
-    // An identical re-render is not a tuning step: recording it would log a zero residual and lock the next real change.
-    if book.last_params(&key) == Some(params.as_slice())
-        && book.last_structure_hash(&key) == Some(hash)
-    {
-        return Ok(res);
-    }
-    let prev = book.steps(&key);
-    let residual = load_frame(&dir.join(format!("step-{prev}.png")))
-        .ok()
-        .and_then(|p| residual(&p, &frame));
-    let step = book.record(RenderAttempt {
-        scene_key: key.clone(),
-        structure_hash: hash,
-        params,
-        residual,
-        objective: luma_contrast(&frame),
-        side_effect: probe::severity(&report),
-    });
-    std::fs::create_dir_all(&dir)?;
-    if step == prev {
-        // History was trimmed from the front: shift checkpoints so step-N keeps matching ledger step N.
-        for n in 2..=step {
-            let _ = std::fs::rename(
-                dir.join(format!("step-{n}.png")),
-                dir.join(format!("step-{}.png", n - 1)),
-            );
-        }
-    }
-    std::fs::copy(&png, dir.join(format!("step-{step}.png")))?;
-    book.save(&ledger_file)?;
     Ok(res)
 }
 
-/// Declared hook params win; otherwise GLSL reflection; otherwise every numeric job leaf with name heuristics.
+/// Declared hook params win; otherwise GLSL uniform reflection; otherwise every numeric job leaf with name heuristics.
 /// Also returns the params the shot schema types as integers (sweep values are rounded for them).
 fn tunable_specs(job: &J) -> R<(Vec<ParamSpec>, Vec<String>)> {
     let mut specs = Vec::new();
@@ -421,22 +302,10 @@ fn tunable_specs(job: &J) -> R<(Vec<ParamSpec>, Vec<String>)> {
             }
             let declared = h.tunable().params();
             let found = match h.glsl_source() {
-                Some(src) => {
-                    let check = shader_contract::shader_check_source(src, &job[field]);
-                    if let Some(e) = check
-                        .errors
-                        .iter()
-                        .find(|e| !e.starts_with("unused uniform"))
-                    {
-                        return fail(&format!("shader-check {field}: {e}"));
-                    }
-                    if declared.is_empty() {
-                        check.params
-                    } else {
-                        declared
-                    }
+                Some(src) if declared.is_empty() => {
+                    shader_contract::infer_params(src, &job[field])
                 }
-                None => declared,
+                _ => declared,
             };
             specs.extend(found.into_iter().map(|mut s| {
                 if let Ok(v) = job[field][s.name.as_str()].f() {
@@ -541,7 +410,7 @@ fn schema_bounds(desc: &J, path: &str) -> Option<Bounds> {
 fn unknown_axis(name: &str, specs: &[ParamSpec]) -> Box<dyn std::error::Error + Send + Sync> {
     let names: Vec<&str> = specs.iter().take(12).map(|s| s.name.as_str()).collect();
     format!(
-        "unknown --explore axis {name}; tunable: {}",
+        "unknown --explore axis {name}: no numeric value there to sweep around; give values (name=v1:v2:..) or one of: {}",
         names.join(", ")
     )
     .into()
@@ -582,201 +451,99 @@ fn scene_name(job: &J, job_path: Option<&Path>) -> String {
     }
 }
 
-fn first_png(res: &J) -> Option<PathBuf> {
-    res["result"]["outputs"]
+/// The first PNG a shot response lists, decoded; None when there is none or this process cannot read it.
+fn thumb(res: &J) -> Option<Image> {
+    let png = res["result"]["outputs"]
         .items()
         .ok()?
         .iter()
         .filter_map(|o| o.s().ok())
-        .find(|p| p.to_ascii_lowercase().ends_with(".png"))
-        .map(PathBuf::from)
-}
-
-struct Frame {
-    w: usize,
-    h: usize,
-    rgba: Vec<u8>,
-}
-
-fn load_frame(p: &Path) -> R<Frame> {
-    let d = decode_png_rgba(&std::fs::read(p)?)?;
-    Ok(Frame {
-        w: d.w,
-        h: d.h,
-        rgba: d.rgba,
-    })
-}
-
-/// The shot's own probe verdict, judged in-process on its frame buffers.
-fn shot_verdict(res: &J) -> Option<ProbeReport> {
-    Some(ProbeReport {
-        violations: probe::parse_violations(&res["result"]["probe"])?,
-        suggested_patches: Vec::new(),
-    })
-}
-
-/// Probe patches for the tunable params that `job` can take (`check_patch`); integer fields get whole values.
-fn suggest(
-    job: &J,
-    report: &ProbeReport,
-    specs: &[ParamSpec],
-    integers: &[String],
-) -> Vec<crate::contract_types::SuggestedPatch> {
-    let params: Vec<(ParamSpec, f32)> = specs.iter().map(|s| (s.clone(), s.default)).collect();
-    let admit = |name: &str, to: f32| {
-        let to = if integers.iter().any(|n| n == name) {
-            to.round()
-        } else {
-            to
-        };
-        let patch = [(name.to_string(), J::Num(to as f64))];
-        check_patch(job, &patch, &crate::validate::request)
-            .is_ok()
-            .then_some(to)
-    };
-    probe::suggest_patches(&report.violations, &params, &admit)
-}
-
-fn residual(a: &Frame, b: &Frame) -> Option<f32> {
-    (a.w == b.w && a.h == b.h).then(|| {
-        let sum: u64 = a
-            .rgba
-            .iter()
-            .zip(&b.rgba)
-            .map(|(x, y)| x.abs_diff(*y) as u64)
-            .sum();
-        sum as f32 / (a.rgba.len().max(1) as f32 * 255.0)
-    })
-}
-
-/// Visibility objective: luma standard deviation in [0,1].
-fn luma_contrast(f: &Frame) -> f32 {
-    let l: Vec<f32> = f
+        .find(|p| p.to_ascii_lowercase().ends_with(".png"))?;
+    let d = decode_png_rgba(&std::fs::read(png).ok()?).ok()?;
+    let mut img = Image::new(d.w, d.h);
+    img.rgb = d
         .rgba
         .chunks_exact(4)
-        .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0)
+        .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
-    let n = l.len().max(1) as f32;
-    let m = l.iter().sum::<f32>() / n;
-    (l.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt()
+    Some(img)
 }
 
-fn locked(kind: &str, best_step: u32, reason: &str, dir: &Path) -> J {
-    let checkpoint = dir.join(format!("step-{best_step}.png"));
-    obj([(
-        "result",
-        obj([
-            ("locked", st(kind)),
-            ("best_step", J::Num(best_step as f64)),
-            ("checkpoint", st(&checkpoint.to_string_lossy())),
-            ("reason", st(reason)),
-            ("hint", st("accept the checkpoint; --final forces a render")),
-        ]),
-    )])
+/// Each axis with its values: the caller's as given, else `explore::axis_values` around the current value on the
+/// range `tunable_specs` infers (whole values for integer fields), written in the shortest form that is the same f32.
+fn resolve(job: &J, axes: &[Axis]) -> R<Vec<(String, Vec<J>)>> {
+    let (specs, integers) = if axes.iter().any(|a| a.values.is_none()) {
+        // Axes may also name fields the look_preset fills: cells patch only the axes into the raw job,
+        // and the preset merges under them.
+        tunable_specs(crate::film::apply_look_preset(job)?.as_ref())?
+    } else {
+        Default::default()
+    };
+    axes.iter()
+        .map(|a| {
+            let values = match &a.values {
+                Some(v) => v.clone(),
+                None => {
+                    let spec = specs
+                        .iter()
+                        .find(|s| s.name == a.name)
+                        .ok_or_else(|| unknown_axis(&a.name, &specs))?;
+                    let whole = integers.contains(&a.name);
+                    axis_values(spec, spec.default)
+                        .iter()
+                        .map(|&v| {
+                            let v = if whole { v.round() } else { v };
+                            J::Num(v.to_string().parse().unwrap_or(v as f64))
+                        })
+                        .collect()
+                }
+            };
+            Ok((a.name.clone(), values))
+        })
+        .collect()
 }
 
-/// Numbers masked, output path dropped: only formula / layer / layout edits change it. Hook GLSL is included.
-fn structure_hash(job: &J) -> u64 {
-    let mut j = job.clone();
-    if let J::Obj(m) = &mut j {
-        m.remove("output");
-    }
-    let mut text = j.dump();
-    if let Some(reg) = ext::current() {
-        for h in reg.render_hooks() {
-            if job[h.shot_field()] != J::Null {
-                text.push_str(h.glsl_source().unwrap_or(""));
-            }
-        }
-    }
-    compute_structure_hash(&text)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_explore(
     job: &J,
     dir: &Path,
     sheet: &Path,
     scope: &str,
-    base: &[(String, f32)],
-    axes: &[ParamSpec],
-    integers: &[String],
+    axes: &[Axis],
     send: &mut dyn FnMut(&J) -> R<J>,
 ) -> R<J> {
-    std::fs::create_dir_all(dir)?;
+    let axes = resolve(job, axes)?;
     // An earlier sweep's cells would trip the shot's exists-check and leave stale patches for --pick-cell.
-    for n in 1..=9 {
-        let _ = std::fs::remove_file(dir.join(format!("cell-{n}.png")));
-        let _ = std::fs::remove_file(dir.join(format!("cell-{n}.patch.json")));
-        let _ = std::fs::remove_file(dir.join(rejected_name(n)));
-    }
-    let snap = |name: &str, v: f32| {
-        if integers.iter().any(|n| n == name) {
-            v.round()
-        } else {
-            v
-        }
-    };
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir)?;
     let tile = cell_size(
         job["width"].f().unwrap_or(960.0),
         job["height"].f().unwrap_or(540.0),
+        axes.first().map_or(1, |(_, v)| v.len()),
     );
-    let failed = |code, detail| CellEval {
-        report: ProbeReport {
-            violations: vec![ProbeViolation {
-                code,
-                score: 1.0,
-                detail,
-            }],
-            suggested_patches: vec![],
-        },
-        objective: f32::MIN,
-        thumb: None,
-    };
-    let mut cell = 0usize;
-    let mut eval = |params: &[(String, f32)]| -> CellEval {
-        cell += 1;
+    // shortcut: cells render one after another through `send` (FnMut, one connection at a time); render them
+    // concurrently when `send` can be shared across threads.
+    let mut eval = |n: usize, params: &[(String, J)]| -> (Outcome, Option<Image>) {
         // The cell renders exactly job + its exported patch (the axis values), after the patch rule passes.
-        let patch: Vec<(String, J)> = params
-            .iter()
-            .filter(|(k, _)| axes.iter().any(|a| &a.name == k))
-            .map(|(k, v)| (k.clone(), J::Num(snap(k, *v) as f64)))
-            .collect();
-        let mut j = match check_patch(job, &patch, &crate::validate::request) {
+        let mut j = match check_patch(job, params, &crate::validate::request) {
             Ok(j) => j,
-            Err(why) => return failed(PATCH_REJECTED, why),
+            Err(why) => return (Outcome::Rejected(why), None),
         };
         j["width"] = J::Num(tile.0 as f64);
         j["height"] = J::Num(tile.1 as f64);
-        j["output"] = st(&dir.join(format!("cell-{cell}.png")).to_string_lossy());
-        let shot = send(&j)
-            .ok()
-            .and_then(|r| Some((shot_verdict(&r)?, load_frame(&first_png(&r)?).ok()?)));
-        let Some((report, f)) = shot else {
-            return failed(RENDER_FAILED, String::new());
-        };
-        let mut thumb = Image::new(f.w, f.h);
-        thumb.rgb = f
-            .rgba
-            .chunks_exact(4)
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect();
-        CellEval {
-            report,
-            objective: luma_contrast(&f),
-            thumb: Some(thumb),
+        j["output"] = st(&dir.join(format!("cell-{n}.png")).to_string_lossy());
+        match send(&j) {
+            Err(e) => (Outcome::Failed(e.to_string()), None),
+            Ok(res) => match res["error"].s() {
+                Ok(e) => (Outcome::Failed(e.to_string()), None),
+                Err(_) => {
+                    let probe = res["result"]["probe"].clone();
+                    let adjusted = res["adjusted"].clone();
+                    (Outcome::Rendered { probe, adjusted }, thumb(&res))
+                }
+            },
         }
     };
-    let mut result = explore(base, axes, tile, &mut eval);
-    // Report exactly what was rendered: integer schema fields were snapped for each cell.
-    for cell in &mut result.cells {
-        for (k, v) in cell.iter_mut() {
-            *v = snap(k, *v);
-        }
-    }
-    for (name, vals) in result.axes.iter().zip(result.axis_values.iter_mut()) {
-        *vals = vals.map(|v| snap(name, v));
-    }
+    let result = explore(&axes, tile, &mut eval);
     if let Some(parent) = sheet.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -785,7 +552,10 @@ fn run_explore(
     result.write_cell_patches(dir, scope)?;
     Ok(obj([(
         "result",
-        obj([("auto_explore", result.to_json(&sheet.to_string_lossy()))]),
+        obj([(
+            "auto_explore",
+            result.to_json(&sheet.to_string_lossy(), &dir.to_string_lossy()),
+        )]),
     )]))
 }
 
@@ -793,7 +563,6 @@ fn run_explore(
 mod tests {
     use super::*;
     use crate::ext::{ExtensionRegistry, PreparedRenderShot, RenderPassHook, with_test_registry};
-    use crate::json::parse;
 
     /// Stand-in for a Pro exhaust pass (e.g. cosmos): plain GLSL, no @param / @mask, no TunableDomain impl.
     struct Exhaust(&'static str);
@@ -818,12 +587,12 @@ mod tests {
     }
 
     #[test]
-    fn undeclared_hook_glsl_is_reflected_and_shot_halo_verdict_gets_patches() {
+    fn undeclared_hook_glsl_is_reflected() {
         let mut reg = ExtensionRegistry::new();
         reg.register_render(Exhaust(GLSL));
         let j = shot_to(Path::new("o.png"));
         with_test_registry(reg, || {
-            let (specs, integers) = tunable_specs(&j).unwrap();
+            let (specs, _) = tunable_specs(&j).unwrap();
             let gain = specs
                 .iter()
                 .find(|s| s.name == "exhaust_glow.glow_gain")
@@ -834,40 +603,30 @@ mod tests {
                 specs.iter().any(|s| s.name == "bloom.intensity"),
                 "job leaves are tunable too"
             );
-            let res = parse(
-                br#"{"result":{"probe":{"CHROMATIC_SKEW":0.4,"ISOTROPIC_HALO_BLEED":1.1}}}"#,
-            )
-            .unwrap();
-            let report = shot_verdict(&res).unwrap();
-            let codes: Vec<&str> = report.violations.iter().map(|v| v.code).collect();
-            assert!(
-                codes.contains(&"CHROMATIC_SKEW") && codes.contains(&"ISOTROPIC_HALO_BLEED"),
-                "{codes:?}"
-            );
-            let patches = suggest(&j, &report, &specs, &integers);
-            assert!(!patches.is_empty() && patches.len() <= 2, "{patches:?}");
         });
     }
 
     #[test]
-    fn probe_patches_go_where_the_job_takes_them() {
-        // exposure is keyed from frame 0, so the static value never renders: the patch goes to the key
-        let j = parse(
-            br#"{"op":"shot","model":"m.glb","output":"o.png","frame":0,"exposure":1.5,
-            "light_keys":[{"frame":0,"exposure":1.5}],"bloom":{"radius":9}}"#,
-        )
-        .unwrap();
-        let (specs, integers) = tunable_specs(&j).unwrap();
-        let res =
-            parse(br#"{"result":{"probe":{"HIGHLIGHT_CLIPPED":0.3,"ISOTROPIC_HALO_BLEED":1.1}}}"#)
-                .unwrap();
-        let patches = suggest(&j, &shot_verdict(&res).unwrap(), &specs, &integers);
-        let params: Vec<&str> = patches.iter().map(|p| p.param.as_str()).collect();
-        // the halo rule's `exp` (an exponent) no longer raises exposure; it shrinks the radius instead
-        assert_eq!(params, ["light_keys.0.exposure", "bloom.radius"]);
-        assert!(patches[0].to < patches[0].from);
-        // an integer field is offered a whole value the job accepts (9 x 0.75 = 6.75 -> 7)
-        assert_eq!(patches[1].to, 7.0);
+    fn explore_axes_take_the_callers_values() {
+        let a = parse_axes("bloom.intensity, look_preset=cine_golden_hour:studio_pbr ,exposure=0.5:1:2")
+            .unwrap();
+        assert_eq!(a.len(), 3);
+        assert!(a[0].name == "bloom.intensity" && a[0].values.is_none());
+        assert_eq!(a[1].name, "look_preset");
+        assert_eq!(
+            a[1].values.as_deref(),
+            Some(&[st("cine_golden_hour"), st("studio_pbr")][..])
+        );
+        assert_eq!(
+            a[2].values.as_deref(),
+            Some(&[J::Num(0.5), J::Num(1.0), J::Num(2.0)][..])
+        );
+        assert!(parse_axes("exposure=").is_err());
+        // given values need no inferred range: any path the job can take is an axis
+        let j = parse(br#"{"op":"shot","model":"m.glb","output":"o.png","exposure":0.58}"#).unwrap();
+        let axes = resolve(&j, &parse_axes("vignette=0:0.5,exposure").unwrap()).unwrap();
+        assert_eq!(axes[0].1, vec![J::Num(0.0), J::Num(0.5)]);
+        assert!(resolve(&j, &parse_axes("vignette").unwrap()).is_err());
     }
 
     #[test]
@@ -875,25 +634,9 @@ mod tests {
         // #AN: exposure 0.58 used to sweep 0.145 / 2.12 / 4.10 (a linear exponent axis from 0.145 to 12)
         let j = parse(br#"{"op":"shot","model":"m.glb","output":"o.png","exposure":0.58,"bloom":{"intensity":0.4}}"#)
             .unwrap();
-        let (specs, _) = tunable_specs(&j).unwrap();
-        let exposure = specs.iter().find(|s| s.name == "exposure").unwrap();
-        assert!(exposure.log_scale, "{exposure:?}");
-        let r = explore(&[], std::slice::from_ref(exposure), (16, 16), &mut |_| CellEval {
-            report: ProbeReport::default(),
-            objective: 0.0,
-            thumb: None,
-        });
-        let v = r.axis_values[0];
+        let axes = resolve(&j, &parse_axes("exposure").unwrap()).unwrap();
+        let v: Vec<f64> = axes[0].1.iter().map(|x| x.f().unwrap()).collect();
         assert!((v[0] - 0.29).abs() < 1e-5 && v[1] == 0.58 && (v[2] - 1.16).abs() < 1e-5, "{v:?}");
-    }
-
-    #[test]
-    fn broken_hook_glsl_fails_before_gpu() {
-        let mut reg = ExtensionRegistry::new();
-        reg.register_render(Exhaust(
-            "uniform float glow_gain;\nvoid main() { float a = glow_gain;\n",
-        ));
-        assert!(with_test_registry(reg, || tunable_specs(&job())).is_err());
     }
 
     #[test]
@@ -930,6 +673,27 @@ mod tests {
         let mut j = job();
         j["output"] = st(&out.to_string_lossy());
         j
+    }
+
+    #[test]
+    fn cli_allow_codes_join_the_shots_intent_allow() {
+        let mut sent = Vec::new();
+        let mut send = |j: &J| -> R<J> {
+            sent.push(j["intent_allow"].clone());
+            Ok(obj([("result", obj([]))]))
+        };
+        let opts = GateOpts {
+            allow: vec!["clipped".into()],
+            ..Default::default()
+        };
+        let mut j = shot_to(Path::new("o.png"));
+        run(&j, None, &opts, &mut send).unwrap();
+        j["intent_allow"] = arr([st("black")]);
+        run(&j, None, &opts, &mut send).unwrap();
+        assert_eq!(
+            sent,
+            vec![arr([st("clipped")]), arr([st("black"), st("clipped")])]
+        );
     }
 
     #[test]

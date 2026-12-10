@@ -23,7 +23,7 @@ mod world;
 use camera::camera;
 pub use camera::tracks_only;
 pub use world::{TRACK_OUTPUTS, track_output};
-pub(crate) use camera::{SubjectFrame, evaluate_camera, track_vec};
+pub(crate) use camera::{SubjectFrame, evaluate_camera, shot_size_fields, track_vec};
 use output_plan::OutputPlan;
 use renderer::Renderer;
 pub(crate) use report::estimate as estimate_cost;
@@ -1248,11 +1248,7 @@ impl Frame {
                 let Some(gf) = frame.checked_sub(k * gt.step_frames) else {
                     continue;
                 };
-                let gvfx_t = if clock.has_speed_ramp() {
-                    clock.at(gf as f64 / fps)
-                } else {
-                    gf as f64 / fps
-                };
+                let gvfx_t = clock.world_at(gf as f64 / fps);
                 if !gt.active_at(gf, start, gvfx_t) {
                     continue;
                 }
@@ -1540,21 +1536,9 @@ impl Frame {
                     ring_width,
                     ca,
                 } => {
-                    let [cx, cy] = if let Some(c) = center {
-                        *c
-                    } else if let Some(p3) = resolved_pos {
-                        let sp = view.space(*p3);
-                        if sp.2 >= NEAR {
-                            let pr = view.project(sp);
-                            [
-                                (pr.0 / ss.max(1) as f64 / w as f64).clamp(0.0, 1.0),
-                                (pr.1 / ss.max(1) as f64 / h as f64).clamp(0.0, 1.0),
-                            ]
-                        } else {
-                            [0.5, 0.5]
-                        }
-                    } else {
-                        [0.5, 0.5]
+                    let Some([cx, cy]) = shockwave_center(*center, *resolved_pos, view, ss, w, h)
+                    else {
+                        continue;
                     };
                     let src = rgb.rgb.clone();
                     let sample = |fx: f64, fy: f64, ch: usize| -> u8 {
@@ -1825,6 +1809,7 @@ impl Frame {
         geometry: &[Geometry],
         style: Style,
         impacts: &[crate::vfx::ImpactInstance],
+        readability: bool,
     ) {
         let ss = film.ss;
         let w = view.w / ss;
@@ -2032,15 +2017,17 @@ impl Frame {
             );
             let is_impact_flash =
                 Self::apply_impact_frames(rgb, &self.hero_mask, impacts, frame, view, ss);
-            self.readability = Some(crate::readability::analyze_frame(
-                frame,
-                rgb,
-                &self.hero_mask,
-                &self.vfx_cover,
-                &self.z,
-                film.backdrop_near_white(),
-                is_impact_flash,
-            ));
+            if readability {
+                self.readability = Some(crate::readability::analyze_frame(
+                    frame,
+                    rgb,
+                    &self.hero_mask,
+                    &self.vfx_cover,
+                    &self.z,
+                    film.backdrop_near_white(),
+                    is_impact_flash,
+                ));
+            }
         }
         self.emission = Vec::new();
     }
@@ -3065,7 +3052,7 @@ pub(crate) fn panel_pass(
     draw(
         &mut frame, &geometry, view, style, film, cam.center, radius, ground,
     );
-    frame.resolve(film, view, None, frame_index, 0.0, &geometry, style, &[]);
+    frame.resolve(film, view, None, frame_index, 0.0, &geometry, style, &[], false);
     frame.images.pop().unwrap().1
 }
 
@@ -3994,7 +3981,7 @@ fn prepare_gpu_frame(
     world_fx: &crate::shot_world::WorldFx,
     dynamic_meshes: &[Vec<bool>],
     ext_passes: &[Arc<dyn crate::ext::PreparedRenderShot>],
-) -> R<(crate::gpu::GpuFrameInput, Option<Image>)> {
+) -> R<(crate::gpu::GpuFrameInput, Option<Image>, [Vec<usize>; 2])> {
     let time = f as f64 / fps;
     // GPU positions are world - origin, subtracted in f64 before every f32 cast below
     let origin = crate::gpu::render_origin(view.eye);
@@ -4314,11 +4301,7 @@ fn prepare_gpu_frame(
             let Some(gf) = f.checked_sub(k * gt.step_frames) else {
                 continue;
             };
-            let gvfx_t = if clock.has_speed_ramp() {
-                clock.at(gf as f64 / fps)
-            } else {
-                gf as f64 / fps
-            };
+            let gvfx_t = clock.world_at(gf as f64 / fps);
             if !gt.active_at(gf, start, gvfx_t) {
                 continue;
             }
@@ -4382,7 +4365,7 @@ fn prepare_gpu_frame(
         }
     }
 
-    let vfx_t = if has_ramp { clock.at(time) } else { time };
+    let vfx_t = clock.world_at(time);
     let mut fluids = Vec::new();
     for layer in &fluid_system.layers {
         if let Some(Some(snap)) = layer.frames.get(i) {
@@ -4472,6 +4455,10 @@ fn prepare_gpu_frame(
 
     let mut impact_flash = None;
     let mut impact_shock = None;
+    // The GPU applies one flash and one shockwave per frame (the last active one), the CPU all of
+    // them: the start frames of the ones overwritten here go back to the job thread.
+    let mut drawn: [Option<usize>; 2] = [None; 2];
+    let mut dropped: [Vec<usize>; 2] = Default::default();
     for imp in &effects.impacts {
         if f < imp.start_frame || f >= imp.start_frame + imp.duration_frames {
             continue;
@@ -4486,6 +4473,9 @@ fn prepare_gpu_frame(
                 tint,
                 hero_invert,
             } => {
+                if let Some(prev) = drawn[0].replace(imp.start_frame) {
+                    dropped[0].push(prev);
+                }
                 impact_flash = Some(crate::gpu::GpuImpactFlash {
                     mode: match mode {
                         crate::vfx::FlashMode::Invert => 0,
@@ -4508,22 +4498,13 @@ fn prepare_gpu_frame(
                 ring_width,
                 ca,
             } => {
-                let [cx, cy] = if let Some(c) = center {
-                    *c
-                } else if let Some(p3) = resolved_pos {
-                    let sp = view.space(*p3);
-                    if sp.2 >= NEAR {
-                        let pr = view.project(sp);
-                        [
-                            (pr.0 / film.ss.max(1) as f64 / w as f64).clamp(0.0, 1.0),
-                            (pr.1 / film.ss.max(1) as f64 / h as f64).clamp(0.0, 1.0),
-                        ]
-                    } else {
-                        [0.5, 0.5]
-                    }
-                } else {
-                    [0.5, 0.5]
+                let Some([cx, cy]) = shockwave_center(*center, *resolved_pos, view, film.ss, w, h)
+                else {
+                    continue;
                 };
+                if let Some(prev) = drawn[1].replace(imp.start_frame) {
+                    dropped[1].push(prev);
+                }
                 impact_shock = Some(crate::gpu::GpuImpactShock {
                     center_ff: [cx as f32, cy as f32],
                     radius: (radius_start + (radius_end - radius_start) * u) as f32,
@@ -4565,7 +4546,35 @@ fn prepare_gpu_frame(
                 .collect(),
         },
         pose2d_img,
+        dropped,
     ))
+}
+
+/// Screen centre of a shockwave as a fraction of the output width and height (top-down): `center`,
+/// else `resolved_pos` projected (outside 0..1 when off screen), else the frame centre. None when
+/// `resolved_pos` is behind the camera: that shockwave is not drawn.
+fn shockwave_center(
+    center: Option<[f64; 2]>,
+    resolved_pos: Option<V>,
+    view: View,
+    ss: usize,
+    w: usize,
+    h: usize,
+) -> Option<[f64; 2]> {
+    match (center, resolved_pos) {
+        (Some(c), _) => Some(c),
+        (None, Some(p3)) => {
+            let sp = view.space(p3);
+            (sp.2 >= NEAR).then(|| {
+                let pr = view.project(sp);
+                [
+                    pr.0 / ss.max(1) as f64 / w as f64,
+                    pr.1 / ss.max(1) as f64 / h as f64,
+                ]
+            })
+        }
+        (None, None) => Some([0.5, 0.5]),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -4574,7 +4583,7 @@ mod tests {
     #[test]
     fn animated_ortho_scale() -> R<()> {
         let j=parse(br#"{"camera":{"projection":"ortho","distance":4},"camera_keys":[{"frame":0,"ortho_scale":2},{"frame":10,"ortho_scale":4}]}"#)?;
-        let view = camera(&j, 5.0, V::default(), 1., V::default(), 120, 90)?;
+        let view = camera(&j, 5.0, 30.0, V::default(), 1., V::default(), 120, 90)?;
         assert!(view.ortho);
         assert_eq!(view.focal, 30.);
         assert_eq!(view.project(V(0., 1., 2.)).1, 15.);
@@ -4583,7 +4592,7 @@ mod tests {
     #[test]
     fn unity_handedness_conversion() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[3,4,5],"target":[-2,1,0],"up":[0.2,1,0]}}"#)?;
-        let v = camera(&j, 0.0, V::default(), 1., V::default(), 320, 240)?;
+        let v = camera(&j, 0.0, 30.0, V::default(), 1., V::default(), 320, 240)?;
         let row = v.track(0, 0., true);
         assert_eq!(row["pos"].numbers::<3>()?, [3., 4., -5.]);
         let q = Q::from(row["rot_quat"].numbers::<4>()?);
@@ -4596,7 +4605,7 @@ mod tests {
     fn ssr_reflects_bright_source_onto_glossy_floor() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssr":0.9,"quality":"fast","tonemap":true}"#)?;
         let film = Film::new(&j, 16, 16)?;
-        let view = camera(&j, 0.0, V::default(), 5., V::default(), 16, 16)?;
+        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 16, 16)?;
         let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
         for y in 0..16 {
             for x in 0..16 {
@@ -4625,7 +4634,7 @@ mod tests {
     fn ssgi_bounces_green_floor_onto_matte_wall() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssgi":1.0,"quality":"fast","tonemap":true}"#)?;
         let film = Film::new(&j, 16, 16)?;
-        let view = camera(&j, 0.0, V::default(), 5., V::default(), 16, 16)?;
+        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 16, 16)?;
         let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
         for y in 0..16 {
             for x in 0..16 {
@@ -4663,7 +4672,7 @@ mod tests {
         }"#,
         )?;
         let film = Film::new(&j, 64, 48)?;
-        let view = camera(&j, 0.0, V::default(), 5., V::default(), 64, 48)?;
+        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 64, 48)?;
         let mesh = crate::model::Mesh {
             targets: vec![],
             defaults: vec![],
@@ -4732,7 +4741,7 @@ mod tests {
             &film,
             None,
         );
-        seq_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[]);
+        seq_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[], false);
 
         let mut par_frame = Frame::new(&["rgb".into()], view.w, view.h, &film);
         par_frame.prepare_environment(view, Style::legacy(), &film, 0.0);
@@ -4747,7 +4756,7 @@ mod tests {
             3.,
             0.,
         );
-        par_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[]);
+        par_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[], false);
 
         let seq_rgb = &seq_frame
             .images

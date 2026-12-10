@@ -68,7 +68,9 @@ pub struct FlightTrajectorySpec {
     pub kp: f64,
     pub kd: f64,
     pub target: FlightTarget,
-    /// Hard cap 64.
+    /// `target.tolerance_m`: how far the solved track may miss the target; None = [`target_tolerance`]'s 1% rule.
+    pub target_tolerance_m: Option<f64>,
+    /// Coarse-shot evaluation budget, >= 1 (checked by [`solve_flight_trajectory`]).
     pub max_shoot_iters: usize,
 }
 
@@ -156,11 +158,16 @@ impl InMemoryFlightTrack {
                 )
             };
             row["shoot_converged"] = J::Bool(c.converged());
+            row["target_reached"] = J::Bool(c.converged());
             row["target_miss_m"] = finite(c.error);
             row["target_tolerance_m"] = J::Num(c.tolerance);
             row["shoot_iterations"] = crate::json::num(self.shoot.iterations);
             row["coarse_miss_m"] = finite(self.shoot.miss_m);
             warnings.extend(c.warning(what, "m", &fix));
+        }
+        let excess = burn_excess(s);
+        if excess > 0. {
+            row["burn_excess_throttle_s"] = J::Num(excess);
         }
         let aim = aims_into(s);
         for (i, p) in passes.iter().enumerate() {
@@ -313,7 +320,21 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
     if inertia.0 <= 0. || inertia.1 <= 0. || inertia.2 <= 0. {
         return fail("flight_6dof inertia components must be positive");
     }
+    let iters = &j["max_shoot_iters"];
+    let max_shoot_iters = iters.opt_u(64).map_err(|_| {
+        format!(
+            "flight_6dof max_shoot_iters must be an integer >= 1, got {}",
+            iters.got()
+        )
+    })?;
     let tj = &j["target"];
+    let target_tolerance_m = match &tj["tolerance_m"] {
+        J::Null => None,
+        t => match t.f()? {
+            t if t > 0. => Some(t),
+            t => return fail(&format!("flight_6dof target.tolerance_m must be > 0, got {t}")),
+        },
+    };
     let target = if j["target"] == J::Null {
         FlightTarget::None
     } else if tj["position"] != J::Null {
@@ -354,18 +375,45 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         kp: num(j, "kp", 4., 0.)?,
         kd: num(j, "kd", 3., 0.)?,
         target,
-        max_shoot_iters: (num(j, "max_shoot_iters", 64., 0.)? as usize).clamp(1, 64),
+        target_tolerance_m,
+        max_shoot_iters,
     })
 }
 
-/// Fraction of `[t0, t1]` covered by burn windows, weighted by throttle.
+/// Fraction of `[t0, t1]` covered by burn windows, weighted by throttle; overlapping windows add
+/// up to at most full throttle (what they ask for past it is reported by [`burn_excess`]).
 fn burn_frac(s: &FlightTrajectorySpec, t0: f64, t1: f64) -> f64 {
     let h = t1 - t0;
     s.burns
         .iter()
         .map(|b| b.throttle * (t1.min(b.t_end) - t0.max(b.t_start)).max(0.) / h)
         .sum::<f64>()
-        .clamp(0., 1.)
+        .min(1.)
+}
+
+/// Throttle-seconds the burn plan asks for past full throttle over `[0, duration]`, where windows
+/// overlap: the integral of max(0, summed throttle - 1). The engine gives at most full throttle.
+fn burn_excess(s: &FlightTrajectorySpec) -> f64 {
+    let mut edges: Vec<f64> = s
+        .burns
+        .iter()
+        .flat_map(|b| [b.t_start, b.t_end])
+        .map(|t| t.max(0.).min(s.duration))
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    edges
+        .windows(2)
+        .map(|w| {
+            let mid = 0.5 * (w[0] + w[1]);
+            let sum: f64 = s
+                .burns
+                .iter()
+                .filter(|b| b.t_start <= mid && mid < b.t_end)
+                .map(|b| b.throttle)
+                .sum();
+            (sum - 1.).max(0.) * (w[1] - w[0])
+        })
+        .sum()
 }
 
 /// (thrust N, mass flow kg/s) held constant over `[t0, t0+h]`, limited by the remaining fuel.
@@ -577,10 +625,14 @@ fn stop_tolerance(s: &FlightTrajectorySpec) -> f64 {
     }
 }
 
-/// How far the solved track may miss its target (m): 1% of the length the target sets (the
-/// start-to-point distance, or the periapsis altitude), the accuracy the shooter is held to (its
-/// tests: a 4 km lob within 40 m, a 50 km periapsis within 500 m); never below the stop tolerance.
+/// How far the solved track may miss its target (m): `target_tolerance_m` when given, else 1% of
+/// the length the target sets (the start-to-point distance, or the periapsis altitude), the
+/// accuracy the shooter is held to (its tests: a 4 km lob within 40 m, a 50 km periapsis within
+/// 500 m), never below the stop tolerance.
 pub(crate) fn target_tolerance(s: &FlightTrajectorySpec) -> f64 {
+    if let Some(t) = s.target_tolerance_m {
+        return t;
+    }
     let len = match &s.target {
         FlightTarget::None => 0.,
         FlightTarget::Position(t) => (*t - s.pos0).len(),
@@ -617,9 +669,10 @@ fn shoot(s: &FlightTrajectorySpec) -> ShootReport {
     let mut sh = Shoot {
         s,
         hs: coarse_step(s),
-        cap: s.max_shoot_iters.clamp(1, 64),
+        cap: s.max_shoot_iters,
         evals: 0,
-        tol: stop_tolerance(s),
+        // a tolerance_m tighter than the numeric stop keeps shooting to it (the default never is)
+        tol: stop_tolerance(s).min(target_tolerance(s)),
         k,
         u,
         w,
@@ -758,6 +811,9 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
     if !(spec.dt > 0. && spec.dt.is_finite() && spec.duration > 0. && spec.duration.is_finite()) {
         return Err("flight_6dof needs finite dt > 0 and duration > 0".into());
     }
+    if spec.max_shoot_iters == 0 {
+        return Err("flight_6dof max_shoot_iters must be an integer >= 1, got 0".into());
+    }
     let n = (spec.duration / spec.dt).ceil();
     crate::dynamics::check_track_size(
         "flight_6dof",
@@ -859,6 +915,7 @@ mod tests {
             kp: 4.,
             kd: 3.,
             target: FlightTarget::None,
+            target_tolerance_m: None,
             max_shoot_iters: 64,
         }
     }
@@ -1123,6 +1180,41 @@ mod tests {
         assert!(end.0 > 9.0 && end.1.abs() < 1e-6, "end {end:?}");
         let z = spec(r#"{"duration_s": 2, "dry_mass_kg": 1, "forward_axis": "-z"}"#)?;
         assert!((z.launch_dir - V(0., 0., -1.)).len() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_burns_report_the_throttle_past_full() -> R<()> {
+        let row = |burns: &str| -> R<J> {
+            let s = spec(&format!(
+                r#"{{"duration_s": 20, "dt_s": 0.1, "dry_mass_kg": 100, "fuel_mass_kg": 50, "thrust_n": 3000, "burns": {burns}}}"#
+            ))?;
+            Ok(solve_flight_trajectory(&s)?.report("x").0)
+        };
+        // [5, 10] s runs 1 + 0.5: 0.5 throttle past full for 5 s
+        let both = row(r#"[{"start_s": 0, "end_s": 10}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
+        assert!((both["burn_excess_throttle_s"].f()? - 2.5).abs() < 1e-12, "{both:?}");
+        let apart = row(r#"[{"start_s": 0, "end_s": 5}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
+        assert_eq!(apart["burn_excess_throttle_s"], J::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_tolerance_replaces_the_one_percent_rule() -> R<()> {
+        let lob = |tol: &str| {
+            spec(&format!(
+                r#"{{"duration_s": 120, "dt_s": 0.05, "dry_mass_kg": 100, "fuel_mass_kg": 50, "thrust_n": 3000,
+                "burns": [{{"start_s": 0, "end_s": 20}}], "gravity": [0, -9.81, 0],
+                "target": {{"position": [4000, 0, 0]{tol}}}}}"#
+            ))
+        };
+        let tolerance = |tol: &str| -> R<f64> {
+            solve_flight_trajectory(&lob(tol)?)?.report("x").0["target_tolerance_m"].f()
+        };
+        assert!((tolerance("")? - 40.).abs() < 1e-9);
+        assert_eq!(tolerance(r#", "tolerance_m": 0.25"#)?, 0.25);
+        let e = lob(r#", "tolerance_m": 0"#).unwrap_err().to_string();
+        assert!(e.contains("target.tolerance_m must be > 0, got 0"), "{e}");
         Ok(())
     }
 

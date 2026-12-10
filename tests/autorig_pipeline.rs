@@ -165,7 +165,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     let (_, euc) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"euclidean.glb","binding":"euclidean","voxel_res":64}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"euclidean.glb","binding":"euclidean","voxel_res":64,"thresholds":{"total_opposite_pull_verts":{"warn":0,"fail":5}}}"#,
     );
     let euc_r = euc.get("result");
     let euc_pull = euc_r
@@ -176,12 +176,18 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
         euc_pull > 50.0,
         "expected euclidean binding to trigger severe opposite limb pull: {euc_r:?}"
     );
-    assert!(
-        euc_r
-            .get("suggested_patches")
-            .as_arr()
-            .iter()
-            .any(|p| p.get("op").as_str() == "rig")
+    // thresholds given: a verdict and the one patch, which edits weights without re-binding
+    assert_eq!(euc_r.get("rig_qa").get("status").as_str(), "fail");
+    let patches = euc_r.get("suggested_patches").as_arr();
+    assert_eq!(patches.len(), 1, "{euc_r:?}");
+    assert_eq!(patches[0].get("op").as_str(), "rig");
+    assert_eq!(patches[0].get("patch").get("mode"), &Val::Null);
+    assert_eq!(
+        patches[0]
+            .get("patch")
+            .get("weight_edit")
+            .get("isolate_branches"),
+        &Val::Bool(true)
     );
 
     // 2. Voxel Geodesic binding blocks the narrow 4 cm air gap bleed cleanly without silent branch isolation
@@ -490,19 +496,7 @@ fn rebind_and_auto_twist_bones_on_already_skinned_glb_leave_no_duplicate_bones()
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"first.glb","binding":"euclidean","voxel_res":48,"twist_bones":false}"#,
     );
-    let first_patches = first
-        .get("result")
-        .get("suggested_patches")
-        .as_arr_or_empty();
-    for p in first_patches {
-        let patch = p.get("patch");
-        if patch.get("twist_bones") == &Val::Bool(true) {
-            assert_eq!(patch.get("mode").as_str(), "bind");
-        }
-        if patch.get("weight_edit").get("isolate_branches") == &Val::Bool(true) {
-            assert_eq!(patch.get("mode").as_str(), "weight_edit");
-        }
-    }
+    assert_eq!(first.get("result").get("removed"), &Val::Null);
 
     // 2. Explicit re-bind (mode: "bind") on already-skinned GLB strips old skin & joints cleanly
     let (_, rebound) = run_cli_parsed(
@@ -512,6 +506,17 @@ fn rebind_and_auto_twist_bones_on_already_skinned_glb_leave_no_duplicate_bones()
     );
     let rebound_joints = rebound.get("result").get("joints").as_arr();
     assert!(!rebound_joints.is_empty());
+    // the replaced rig is listed: its skin and the joint nodes only it used
+    let removed = rebound.get("result").get("removed");
+    assert_eq!(removed.get("skins").as_f64(), 1.0, "{removed:?}");
+    assert!(
+        removed
+            .get("nodes")
+            .as_arr()
+            .iter()
+            .any(|n| n.as_str() == "pelvis"),
+        "{removed:?}"
+    );
 
     let loaded = formframe::Model::load(&dir.join("rebound.glb")).unwrap();
     assert_eq!(

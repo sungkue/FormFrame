@@ -178,6 +178,14 @@ pub static OPS: &[OpDef] = &[
             batch_product: Some(("assets", "glb")),
             ..OpMeta::NONE
         },
+        // a batch `@step` value is checked when the step runs
+        pre_run_check: Some(|j| {
+            if crate::batch::dependencies(j).is_empty() {
+                crate::bake::pre_run(j)
+            } else {
+                Ok(())
+            }
+        }),
         ..row(
             "bake-maps",
             "modeling",
@@ -532,7 +540,10 @@ pub static OPS: &[OpDef] = &[
     },
     OpDef {
         batch_defaults: &["output_mode", "max_issues"],
-        check: Some(|j| crate::validate::model_or_actors(j, false)),
+        check: Some(|j| {
+            crate::validate::model_or_actors(j, false)?;
+            crate::framing::check(j)
+        }),
         hook_fields: HookFields::Physics,
         ..row(
             "framing-qa",
@@ -669,7 +680,7 @@ impl Op {
     }
 }
 // Top-level path fields. Inputs first, in the order `validate::inputs` reports a missing one.
-pub(crate) const INPUT_FIELDS: [&str; 17] = [
+pub(crate) const INPUT_FIELDS: [&str; 18] = [
     "model",
     "high",
     "low",
@@ -687,6 +698,30 @@ pub(crate) const INPUT_FIELDS: [&str; 17] = [
     "thresholds",
     "contacts",
     "initial_state",
+    "weights_from",
+];
+// Arrays whose items carry path fields; `layer` and `look_at.target_actor` are such items too.
+// `resolve` and `validate::collect_input_paths` walk the same lists.
+pub(crate) const PATH_ITEM_ARRAYS: [&str; 9] = [
+    "clips",
+    "actors",
+    "audio_tracks",
+    "vfx_trails",
+    "ribbon_trails",
+    "vfx_particles",
+    "material_overrides",
+    "attach",
+    "cuts",
+];
+// Input path fields of such an item, besides `overlay.video|cameras` and `custom_shader`.
+pub(crate) const ITEM_INPUT_FIELDS: [&str; 7] = [
+    "texture",
+    "erosion_map",
+    "back_texture",
+    "video",
+    "audio",
+    "model",
+    "events",
 ];
 const OTHER_PATH_FIELDS: [&str; 11] = [
     "output",
@@ -708,6 +743,48 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         } else {
             Ok(st(&std::path::absolute(dir.join(s))?.to_string_lossy()))
         }
+    };
+    let item_paths = |c: &mut J| -> R<()> {
+        for k in ITEM_INPUT_FIELDS.into_iter().chain(["camera_out"]) {
+            if let Ok(s) = c[k].s() {
+                c[k] = absolute(s)?
+            }
+        }
+        for k in ["video", "cameras"] {
+            if let Ok(s) = c["overlay"][k].s() {
+                c["overlay"][k] = absolute(s)?
+            }
+        }
+        if let Ok(s) = c["mesh_sequence"]["pattern"].s() {
+            c["mesh_sequence"]["pattern"] = absolute(s)?
+        }
+        if let J::Obj(o) = c
+            && let Some(J::Obj(cs)) = o.get_mut("custom_shader")
+        {
+            if let Some(p) = cs.get("glsl").and_then(|v| v.s().ok()).map(str::to_owned) {
+                cs.insert("glsl".into(), absolute(&p)?);
+            }
+            if let Some(tex_val) = cs.get_mut("textures") {
+                match tex_val {
+                    J::Arr(arr) => {
+                        for item in arr {
+                            if let Ok(p) = item.s().map(str::to_owned) {
+                                *item = absolute(&p)?;
+                            }
+                        }
+                    }
+                    J::Obj(map) => {
+                        for (_, item) in map.iter_mut() {
+                            if let Ok(p) = item.s().map(str::to_owned) {
+                                *item = absolute(&p)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     };
     if j["op"].s().ok() == Some("forma") {
         let cwd = if j["cwd"] == J::Null {
@@ -752,19 +829,13 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
             }
         }
     }
-    if let Some(layer) = fields.get_mut("layer")
-        && let Ok(s) = layer["model"].s()
-    {
-        layer["model"] = absolute(s)?;
+    if let Some(layer) = fields.get_mut("layer") {
+        item_paths(layer)?;
     }
-    if let Some(s) = fields
-        .get("look_at")
-        .and_then(|la| la["target_actor"]["model"].s().ok())
-        .map(|s| s.to_owned())
-        && let Some(J::Obj(la)) = fields.get_mut("look_at")
-        && let Some(J::Obj(ta)) = la.get_mut("target_actor")
+    if let Some(J::Obj(la)) = fields.get_mut("look_at")
+        && let Some(ta) = la.get_mut("target_actor")
     {
-        ta.insert("model".into(), absolute(&s)?);
+        item_paths(ta)?;
     }
     if let Some(J::Arr(beats)) = fields.get_mut("beats") {
         for b in beats {
@@ -803,45 +874,10 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
     let J::Obj(fields) = j else {
         return crate::fail("expected job object");
     };
-    for key in [
-        "vfx_trails",
-        "ribbon_trails",
-        "vfx_particles",
-        "material_overrides",
-    ] {
-        if let Some(J::Arr(configs)) = fields.get_mut(key) {
-            for c in configs {
-                for pk in ["texture", "model", "erosion_map", "back_texture"] {
-                    if let Ok(path) = c[pk].s() {
-                        c[pk] = absolute(path)?;
-                    }
-                }
-                if let J::Obj(o) = c
-                    && let Some(J::Obj(cs)) = o.get_mut("custom_shader")
-                {
-                    if let Some(p) = cs.get("glsl").and_then(|v| v.s().ok()).map(str::to_owned) {
-                        cs.insert("glsl".into(), absolute(&p)?);
-                    }
-                    if let Some(tex_val) = cs.get_mut("textures") {
-                        match tex_val {
-                            J::Arr(arr) => {
-                                for item in arr {
-                                    if let Ok(p) = item.s().map(str::to_owned) {
-                                        *item = absolute(&p)?;
-                                    }
-                                }
-                            }
-                            J::Obj(map) => {
-                                for (_, item) in map.iter_mut() {
-                                    if let Ok(p) = item.s().map(str::to_owned) {
-                                        *item = absolute(&p)?;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+    for key in PATH_ITEM_ARRAYS {
+        if let Some(J::Arr(cs)) = fields.get_mut(key) {
+            for c in cs {
+                item_paths(c)?;
             }
         }
     }
@@ -849,28 +885,6 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         && let Ok(pat) = ms["pattern"].s()
     {
         ms["pattern"] = absolute(pat)?;
-    }
-    for key in ["attach", "actors", "clips", "audio_tracks", "cuts"] {
-        if let Some(J::Arr(cs)) = fields.get_mut(key) {
-            for c in cs {
-                for k in ["video", "cameras"] {
-                    if let Ok(s) = c["overlay"][k].s() {
-                        c["overlay"][k] = absolute(s)?
-                    }
-                }
-                for k in ["model", "video", "audio", "camera_out", "events"] {
-                    if let Ok(s) = c[k].s() {
-                        c[k] = absolute(s)?
-                    }
-                }
-                if let J::Obj(o) = c
-                    && let Some(ms) = o.get_mut("mesh_sequence")
-                    && let Ok(pat) = ms["pattern"].s()
-                {
-                    ms["pattern"] = absolute(pat)?;
-                }
-            }
-        }
     }
     if let Some(J::Obj(ea)) = fields.get_mut("event_audio") {
         if let Some(ev) = ea.get_mut("events")

@@ -31,11 +31,7 @@ pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
         let amt = if spec["amount"] == J::Null {
             None
         } else {
-            let a = spec["amount"].f()?;
-            if !(0.0..=1.0).contains(&a) {
-                return fail("action curve amount must be in 0..=1");
-            }
-            Some(a)
+            Some(spec["amount"].f()?)
         };
         (p, amt)
     };
@@ -452,12 +448,19 @@ pub fn synthesize(
     let max_kf = parsed_keys.last().map_or(0, |k| k.1);
     let default_n = base_poses.map_or(max_kf + 1, |p| p.len()).max(max_kf + 1);
     let n = j["frames"].opt_u(default_n)?;
-    if n < 2 || n <= max_kf || n > crate::validate::MAX_FRAMES || n.saturating_mul(m.rest.len()) > 1_000_000 {
+    if n < 2 || n <= max_kf || n > crate::validate::MAX_FRAMES {
         return fail(&format!(
-            "keyposes frames {n}: need 2..={} frames, more than the last key frame {max_kf}, and frames x bones <= 1000000",
+            "keyposes frames {n}: need 2..={} frames and more than the last key frame {max_kf}",
             crate::validate::MAX_FRAMES
         ));
     }
+    // the keyed poses and their export copy
+    crate::dynamics::check_track_size(
+        "keyposes (frames x bones)",
+        n as f64 * m.rest.len() as f64,
+        2 * std::mem::size_of::<Tr>(),
+        "lower frames",
+    )?;
 
     let root_id = roles.root.or(roles.pelvis).unwrap_or(0);
     let mut built_keys = Vec::with_capacity(parsed_keys.len());

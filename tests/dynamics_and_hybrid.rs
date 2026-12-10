@@ -347,6 +347,20 @@ fn write_sword_rig(dir: &Path) -> PathBuf {
     gltf_path
 }
 
+/// Every suggested game-timing patch is a request game-timing accepts (0 <= tell_s <= hit_s).
+fn assert_valid_timing_patches(result: &Val) {
+    for p in result.get("suggested_patches").as_arr_or_empty() {
+        if p.get("op").as_str() == "game-timing" {
+            let t = p.get("patch").get("timing");
+            let (tell, hit) = (t.get("tell_s").as_f64(), t.get("hit_s").as_f64());
+            assert!(
+                (0.0..=hit).contains(&tell),
+                "invalid game-timing patch: {p:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
     let dir = common::temp_dir(
@@ -367,13 +381,7 @@ fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
     );
     assert!(r.get("arc_metrics").get("uniformity_index").as_f64() > 0.85);
     assert!(r.get("arc_metrics").get("peak_to_median_spacing").as_f64() < 1.25);
-    let patches = r.get("suggested_patches").as_arr();
-    assert!(
-        patches
-            .iter()
-            .any(|p| p.get("op").as_str() == "game-timing")
-    );
-    assert!(patches.iter().any(|p| p.get("op").as_str() == "clip-edit"));
+    assert_valid_timing_patches(r);
 
     let (_, smooth_score) = run_cli_parsed(
         &dir,
@@ -432,17 +440,16 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
             .as_f64()
             > 10.0
     );
-    assert_eq!(
-        r.get("dynamics").get("momentum").get("style_hint").as_str(),
-        "heavy_follow_through_deficit"
-    );
-    let patches = r.get("suggested_patches").as_arr();
+    // the measurements stay; no taste verdict or patch is derived from them
+    let momentum = r.get("dynamics").get("momentum");
+    assert!(momentum.get("peak_speed_m_s").as_f64() > 1.5, "{momentum:?}");
     assert!(
-        patches
-            .iter()
-            .any(|p| p.get("op").as_str() == "game-timing")
+        momentum.get("follow_through_ratio").as_f64() < 0.65
+            || momentum.get("follow_through_ms").as_f64() < 120.0,
+        "{momentum:?}"
     );
-    assert!(patches.iter().any(|p| p.get("op").as_str() == "clip-edit"));
+    assert_eq!(momentum.get("style_hint"), &Val::Null);
+    assert_valid_timing_patches(r);
     let spikes_before = r
         .get("dynamics")
         .get("kinematics")
@@ -450,7 +457,8 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
         .as_f64();
     assert!(spikes_before >= 1.0, "expected abrupt stop jerk spike");
 
-    // Verify advisory style_hint never alters score.status or fails the clip when QA metrics don't fail
+    // The mass preset changes masses, never the pose kinematics. (Status may differ between
+    // presets: com_drift is rated on the mass-weighted CoM.)
     let (_, res_advisory) = run_cli_parsed(
         &dir,
         Some(2),
@@ -461,19 +469,18 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"unarmed","thresholds":{"jitter_m_s2":{"warn":10000,"fail":20000,"direction":"max"}}}"#,
     );
-    assert_eq!(
-        res_advisory
-            .get("result")
-            .get("dynamics")
-            .get("momentum")
-            .get("style_hint")
-            .as_str(),
-        "heavy_follow_through_deficit"
-    );
-    assert_ne!(res_advisory.get("result").get("status").as_str(), "fail");
-    assert_eq!(
-        res_advisory.get("result").get("status").as_str(),
-        res_unarmed_same.get("result").get("status").as_str()
+    let kin = |r: &Val, k: &str| r.get("result").get("dynamics").get("kinematics").get(k).as_f64();
+    for k in ["max_local_angular_accel_deg_s2", "max_linear_jerk_m_s3", "jerk_spike_count"] {
+        assert_eq!(kin(&res_advisory, k), kin(&res_unarmed_same, k), "{k}");
+    }
+    assert!(
+        res_advisory.get("result").get("dynamics").get("mass_summary").get("total_mass_kg").as_f64()
+            > res_unarmed_same
+                .get("result")
+                .get("dynamics")
+                .get("mass_summary")
+                .get("total_mass_kg")
+                .as_f64()
     );
 
     // Re-run with game-feel hitstops + impact_frames covering frames 14..=20

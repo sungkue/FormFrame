@@ -302,6 +302,8 @@ impl Registry {
                         .unwrap_or_else(|_| fail("job worker panicked"))
                 })
             });
+            // the rows of the stage that just ended on this thread
+            let adjusted = system::take_adjusted();
             let mut history = registry.entries.held();
             if ctx.canceled() {
                 history = registry
@@ -341,6 +343,9 @@ impl Registry {
             };
             ctx.finish(status != "done");
             e.info["metrics"] = metrics;
+            if !adjusted.is_empty() {
+                e.info["adjusted"] = arr(adjusted);
+            }
             e.info["status"] = st(status);
             e.elapsed = Some(e.start.elapsed().as_secs_f64());
             e.bytes = e.info.footprint();
@@ -582,7 +587,7 @@ impl Tracked {
         } else {
             "done"
         };
-        for key in ["result", "error", "metrics"] {
+        for key in ["result", "error", "metrics", "adjusted"] {
             if reply[key] != J::Null {
                 e.info[key] = reply[key].clone();
             }

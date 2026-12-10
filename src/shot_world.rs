@@ -9,7 +9,6 @@ use crate::{
     model::Model,
     render_types::LocalLight,
     shot_beats::{IkGoal, LookGoal, Timeline, Track, heading},
-    timeline::smoothstep,
 };
 use std::path::Path;
 
@@ -47,6 +46,12 @@ pub struct Trigger {
     attack: f64,
     decay: f64,
     overshoot: f64,
+    /// Share of `attack` spent rising to `overshoot`; the rest settles to 1.
+    overshoot_at: f64,
+    /// Easing of each envelope segment (`keys::curve` spec).
+    curve: J,
+    /// A point within `radius` at frame 0 fires no enter; the trigger arms after it leaves.
+    ignore_start_inside: bool,
     actions: Vec<Action>,
 }
 #[derive(Clone, Copy)]
@@ -56,6 +61,10 @@ enum Phase {
     Fall { t0: f64, l1: f64 },
 }
 impl Trigger {
+    fn ease(&self, u: f64) -> f64 {
+        // `curve` was checked in `WorldFx::parse`; `u` is clamped into the curve's 0..=1 domain
+        crate::keys::curve(&self.curve, u.clamp(0., 1.)).unwrap_or(u)
+    }
     fn level(&self, phase: Phase, t: f64) -> f64 {
         match phase {
             Phase::Off => 0.,
@@ -64,12 +73,13 @@ impl Trigger {
                     return 1.;
                 }
                 let u = (t - t0) / self.attack;
+                let peak = self.overshoot_at;
                 if u >= 1. {
                     1.
-                } else if u < 0.6 {
-                    l0 + (self.overshoot - l0) * smoothstep(u / 0.6)
+                } else if u < peak {
+                    l0 + (self.overshoot - l0) * self.ease(u / peak)
                 } else {
-                    self.overshoot + (1. - self.overshoot) * smoothstep((u - 0.6) / 0.4)
+                    self.overshoot + (1. - self.overshoot) * self.ease((u - peak) / (1. - peak))
                 }
             }
             Phase::Fall { t0, l1 } => {
@@ -79,7 +89,7 @@ impl Trigger {
                 } else if self.decay <= 0. {
                     0.
                 } else {
-                    l1 * (1. - smoothstep(d / self.decay))
+                    l1 * (1. - self.ease(d / self.decay))
                 }
             }
         }
@@ -97,6 +107,8 @@ pub struct Run {
     levels: Vec<f64>,
     inside_end: bool,
     seeded_inside: bool,
+    /// Closest approach over frames `0..=end`: (distance m, frame, tracked world point).
+    closest: (f64, usize, V),
 }
 
 pub struct WorldFx {
@@ -173,17 +185,26 @@ impl WorldFx {
             let attack = t["attack_s"].opt_f(0.06)?;
             let decay = t["decay_s"].opt_f(0.35)?;
             let overshoot = t["overshoot"].opt_f(1.)?;
+            let overshoot_at = t["overshoot_at"].opt_f(0.6)?;
             if !radius.is_finite()
                 || radius <= 0.
                 || [hysteresis, hold, attack, decay]
                     .iter()
                     .any(|v| !v.is_finite() || *v < 0.)
-                || !(1.0..=4.).contains(&overshoot)
+                || !(0.0..=1.).contains(&overshoot_at)
             {
                 return fail(
-                    "proximity trigger needs radius > 0, nonnegative hysteresis/hold_s/attack_s/decay_s and overshoot in 1..4",
+                    "proximity trigger needs radius > 0, nonnegative hysteresis/hold_s/attack_s/decay_s and overshoot_at in 0..=1",
                 );
             }
+            let curve = match &t["curve"] {
+                J::Null => st("smoothstep"),
+                c => {
+                    crate::keys::curve(c, 0.5)
+                        .map_err(|e| format!("proximity_triggers '{id}'.curve: {e}"))?;
+                    c.clone()
+                }
+            };
             let mut actions = vec![];
             for a in t["actions"].list()? {
                 let light = a["light_id"].s().ok().map(str::to_owned);
@@ -249,6 +270,9 @@ impl WorldFx {
                 attack,
                 decay,
                 overshoot,
+                overshoot_at,
+                curve,
+                ignore_start_inside: t["ignore_start_inside"] == J::Bool(true),
                 actions,
             });
         }
@@ -280,7 +304,7 @@ impl WorldFx {
                 .iter()
                 .find(|s| s["id"].s().ok() == Some(trig.id.as_str()));
             let mut inside = seed.is_some_and(|s| s["inside"] == J::Bool(true));
-            let seed_level = seed.map_or(Ok(0.), |s| s["level"].opt_f(0.))?.clamp(0., 4.);
+            let seed_level = seed.map_or(Ok(0.), |s| s["level"].opt_f(0.))?;
             let mut phase = if inside {
                 Phase::Rise {
                     t0: f64::NEG_INFINITY,
@@ -296,12 +320,23 @@ impl WorldFx {
             };
             let seeded_inside = inside;
             let mut levels = Vec::with_capacity(end + 1);
+            let mut closest = (f64::INFINITY, 0, V::default());
+            // ignore_start_inside: no enter until the point has left radius + hysteresis once
+            let mut wait_exit = false;
             for f in 0..=end {
                 crate::tick()?;
                 let t = f as f64 / fps;
                 let p = sample(trig, f)?;
                 let d = (p - trig.pos).len();
-                if !inside && d <= trig.radius {
+                if d < closest.0 {
+                    closest = (d, f, p);
+                }
+                if f == 0 && trig.ignore_start_inside && !inside && d <= trig.radius {
+                    wait_exit = true;
+                }
+                if wait_exit {
+                    wait_exit = d <= trig.radius + trig.hysteresis;
+                } else if !inside && d <= trig.radius {
                     inside = true;
                     phase = Phase::Rise {
                         t0: t,
@@ -336,6 +371,7 @@ impl WorldFx {
                 levels,
                 inside_end: inside,
                 seeded_inside,
+                closest,
             });
         }
         self.events
@@ -473,12 +509,45 @@ impl WorldFx {
             .collect();
         (!patches.is_empty()).then(|| paint.patched(&patches))
     }
-    pub fn events_json(&self) -> J {
+    /// Frames (output frames counted from 0) of every `enter` of the trigger `id`, in order, after
+    /// [`Self::run`]; `None` when no trigger has that id. An `initial_state` seed that is already
+    /// inside is not an enter.
+    pub(crate) fn fired_frames(&self, id: &str) -> Option<Vec<usize>> {
+        let ti = self.triggers.iter().position(|t| t.id == id)?;
+        Some(
+            self.events
+                .iter()
+                .filter(|e| e.trigger == ti && e.enter)
+                .map(|e| e.frame)
+                .collect(),
+        )
+    }
+    /// One row per trigger over frames `0..=end`: enter count and the closest approach of the
+    /// tracked point to `pos` (world metres), with its frame and world position.
+    pub(crate) fn proximity_report(&self) -> J {
+        arr(self.triggers.iter().zip(&self.runs).enumerate().map(|(ti, (t, run))| {
+            let (distance, frame, at) = run.closest;
+            obj([
+                ("id", st(&t.id)),
+                (
+                    "enter_count",
+                    num(self.events.iter().filter(|e| e.trigger == ti && e.enter).count()),
+                ),
+                ("min_distance_m", J::Num(distance)),
+                ("min_distance_frame", num(frame)),
+                ("min_distance_pos", nums(at.a())),
+            ])
+        }))
+    }
+    /// `time_s`: output seconds from frame 0; `video_s`: seconds into the rendered video, whose first
+    /// frame is `start` (negative before it).
+    pub fn events_json(&self, start: usize, fps: f64) -> J {
         arr(self.events.iter().map(|e| {
             let t = &self.triggers[e.trigger];
             obj([
                 ("frame", num(e.frame)),
                 ("time_s", J::Num(e.time_s)),
+                ("video_s", J::Num((e.frame as f64 - start as f64) / fps)),
                 ("trigger_id", st(&t.id)),
                 ("kind", st(if e.enter { "enter" } else { "exit" })),
                 ("actor", st(&self.labels[t.actor])),

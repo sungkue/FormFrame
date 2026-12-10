@@ -188,9 +188,10 @@ fn a_dry_run_refuses_what_the_run_refuses() {
     build_action_gltf(dir.path(), "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
     let model = esc(&dir.path().join("hero.gltf"));
     let out = esc(&dir.path().join("o.mp4"));
-    // fps outside 1..240 and an odd mp4 size were refused only on async submit before
+    // fps outside 1..240 and an odd mp4 size were refused only on async submit before.
+    // The fps text holds once the lead applies v1's schema patch (shot.fps minimum 1, maximum 240).
     for (extra, want) in [
-        (r#""fps":0.5"#, "fps must be 1..240"),
+        (r#""fps":0.5"#, "shot.fps: value outside documented range"),
         (r#""width":641,"height":360"#, "even"),
     ] {
         let job = format!(

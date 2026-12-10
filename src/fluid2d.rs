@@ -1,5 +1,8 @@
 use crate::{R, fail, json::*, math::V, vfx::Clock};
-use std::f64::consts::PI;
+
+/// Smallest vent / collider radius in metres the solver runs; smaller request values run at it.
+const MIN_VENT_RADIUS: f64 = 0.02;
+const MIN_COLLIDER_RADIUS: f64 = 0.05;
 
 #[inline]
 pub(crate) fn fract_glsl(x: f64) -> f64 {
@@ -59,6 +62,8 @@ pub struct FluidVentSpec {
     pub radius: f64,
     pub push: f64,
     pub height: Option<f64>,
+    /// Per-axis cap (m/s) on the velocity an attached vent derives from its bone's motion.
+    pub max_axis_speed: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -94,8 +99,14 @@ pub struct Fluid2dConfig {
     pub wash_steps: [f64; 3],
     pub standing_clear: [f64; 2],
     pub substeps: usize,
+    /// Cap (s) on one frame's simulated time step.
+    pub max_frame_dt: f64,
+    /// Across-the-stroke frequencies (1/m) of the two ink fibre noises.
+    pub fibre_freq: [f64; 2],
     pub vents: Vec<FluidVentSpec>,
     pub colliders: Vec<FluidColliderSpec>,
+    /// `colliders` was omitted and `follow_actor` generated `colliders[0]`.
+    pub auto_collider: bool,
 }
 
 impl Default for Fluid2dConfig {
@@ -123,8 +134,11 @@ impl Default for Fluid2dConfig {
             wash_steps: [0.20, 0.14, 0.16],
             standing_clear: [0.10, 0.35],
             substeps: 2,
+            max_frame_dt: 1.0 / 15.0,
+            fibre_freq: [21.0, 48.0],
             vents: Vec::new(),
             colliders: Vec::new(),
+            auto_collider: false,
         }
     }
 }
@@ -146,6 +160,8 @@ pub struct FluidLayer {
 pub struct FluidSystem {
     pub layers: Vec<FluidLayer>,
     sim_s: f64,
+    /// Frames stepped per layer: `0..=end`.
+    sim_frames: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -484,7 +500,7 @@ impl FluidGrid {
         }
 
         // Pass 4: Jacobi pressure solve (force even step count so result lands cleanly in self.p)
-        let steps = jacobi.max(2) + (jacobi % 2);
+        let steps = jacobi + jacobi % 2;
         let h2 = h * h;
         for iter in 0..steps {
             let (src, dst) = if iter % 2 == 0 {
@@ -645,8 +661,8 @@ impl FluidGrid {
                     let len = ab2.sqrt();
                     let across = (abx * fz - abz * fx) / len.max(1e-4);
                     let on = vent.along + s * len;
-                    let fibre = 0.6 * noise2(across * 21.0, on * 1.5)
-                        + 0.4 * noise2(across * 48.0 + 7.0, on * 4.3 + 3.0);
+                    let fibre = 0.6 * noise2(across * cfg.fibre_freq[0], on * 1.5)
+                        + 0.4 * noise2(across * cfg.fibre_freq[1] + 7.0, on * 4.3 + 3.0);
                     let add = (1.0 - gr).max(0.0)
                         * vent.dose
                         * (body * 1.6).clamp(0.0, 1.0)
@@ -735,7 +751,7 @@ pub fn build_sheet_mesh(
     settle_y: f32,
 ) -> (Vec<[f32; 5]>, Vec<u32>) {
     let n = snap.gas_n;
-    let r = rows.max(2);
+    let r = rows;
     let mut verts = Vec::with_capacity((r + 1) * (r + 1));
     let sample_lin = |u: f64, v: f64| -> [f64; 2] {
         let nf = n as f64;
@@ -850,14 +866,15 @@ impl FluidSystem {
         Self {
             layers: Vec::new(),
             sim_s: 0.0,
+            sim_frames: 0,
         }
     }
 
-    /// Measured cost of the simulated layers (None without layers).
+    /// Measured cost of the simulated layers (None without layers); `frames` counts the stepped
+    /// frames, warm-up before the first rendered frame included.
     pub(crate) fn cost(&self) -> Option<J> {
         let configs: Vec<&Fluid2dConfig> = self.layers.iter().map(|l| &l.config).collect();
-        let frames = self.layers.first().map(|l| l.frames.len());
-        self::cost(&configs, frames, Some(self.sim_s))
+        self::cost(&configs, Some(self.sim_frames), Some(self.sim_s))
     }
 
     pub fn parse(
@@ -881,15 +898,9 @@ impl FluidSystem {
             cfg.size_m = layer["size_m"].opt_f(8.0)?;
             cfg.rows = layer["rows"].opt_u(32)?;
             cfg.substeps = layer["substeps"].opt_u(2)?;
-            if !(16..=256).contains(&cfg.vel_n)
-                || !(32..=512).contains(&cfg.gas_n)
-                || !(2..=64).contains(&cfg.jacobi)
-                || !cfg.size_m.is_finite()
-                || !(1.0..=64.0).contains(&cfg.size_m)
-                || !(8..=128).contains(&cfg.rows)
-                || !(1..=8).contains(&cfg.substeps)
-            {
-                return fail("invalid vfx_fluid_2d grid parameters");
+            cfg.max_frame_dt = layer["max_frame_dt"].opt_f(1.0 / 15.0)?;
+            if layer["fibre_freq"] != J::Null {
+                cfg.fibre_freq = layer["fibre_freq"].numbers::<2>()?;
             }
             if layer["center"] != J::Null {
                 cfg.center = layer["center"].numbers::<2>()?;
@@ -959,7 +970,7 @@ impl FluidSystem {
                         (None, None, Some(actor), bone, offset)
                     };
                 let t0 = vent["t0"].opt_f(0.0)?;
-                let t1 = vent["t1"].opt_f(t0 + 0.15)?.max(t0);
+                let t1 = vent["t1"].opt_f(t0 + 0.15)?;
                 let vel = if vent["vel"] != J::Null {
                     Some(vent["vel"].numbers::<2>()?)
                 } else {
@@ -982,10 +993,11 @@ impl FluidSystem {
                     t0,
                     t1,
                     vel,
-                    dose: dose.clamp(0.0, 2.0),
-                    radius: radius.max(0.02),
-                    push: push.clamp(0.0, 1.0),
+                    dose,
+                    radius,
+                    push,
                     height,
+                    max_axis_speed: vent["max_axis_speed"].opt_f(6.0)?,
                 });
             }
             if layer["colliders"] == J::Null {
@@ -997,6 +1009,7 @@ impl FluidSystem {
                         rest_push: 0.8,
                         max_speed: 4.0,
                     });
+                    cfg.auto_collider = true;
                 }
             } else {
                 for col in layer["colliders"].list()? {
@@ -1009,7 +1022,7 @@ impl FluidSystem {
                     cfg.colliders.push(FluidColliderSpec {
                         actor,
                         bone,
-                        radius: col["radius"].opt_f(0.36)?.max(0.05),
+                        radius: col["radius"].opt_f(0.36)?,
                         rest_push: col["rest_push"].opt_f(0.8)?,
                         max_speed: col["max_speed"].opt_f(4.0)?,
                     });
@@ -1020,6 +1033,10 @@ impl FluidSystem {
         Ok(out)
     }
 
+    /// Steps every layer from frame 0 to `end` on the actor clock and keeps the snapshots of
+    /// `start..=end`, so a shot starting after frame 0 sees the fluid a render from 0 shows there.
+    /// Frame 0 takes one step of 1/max(fps, 30) s; each later frame `substeps` steps of
+    /// min(frame dt, max_frame_dt) / substeps. Runs on the job thread (reports `adjusted` rows).
     pub fn simulate(
         configs: Vec<Fluid2dConfig>,
         start: usize,
@@ -1032,41 +1049,114 @@ impl FluidSystem {
         let started = std::time::Instant::now();
         let mut layers = Vec::with_capacity(configs.len());
         let n_frames = end - start + 1;
-        for cfg in configs {
-            let work_bytes = (cfg.vel_n * cfg.vel_n * 6 + cfg.gas_n * cfg.gas_n * 3) * 16;
-            *budget = budget
-                .checked_sub(work_bytes)
-                .ok_or("vfx_fluid_2d grid exceeds working memory estimate")?;
+        let mb = |b: usize| b as f64 / (1u64 << 20) as f64;
+        for (li, mut cfg) in configs.into_iter().enumerate() {
+            if cfg.jacobi % 2 == 1 {
+                // the pressure ping-pong ends in `p` only after an even number of iterations
+                crate::system::adjusted(
+                    &format!("vfx_fluid_2d.{li}.jacobi"),
+                    num(cfg.jacobi),
+                    num(cfg.jacobi + 1),
+                    "rounded_to_even",
+                );
+            }
+            for (vi, v) in cfg.vents.iter_mut().enumerate() {
+                if v.radius < MIN_VENT_RADIUS {
+                    crate::system::adjusted(
+                        &format!("vfx_fluid_2d.{li}.vents.{vi}.radius"),
+                        J::Num(v.radius),
+                        J::Num(MIN_VENT_RADIUS),
+                        "below_minimum",
+                    );
+                    v.radius = MIN_VENT_RADIUS;
+                }
+                if v.t1 < v.t0 {
+                    crate::system::adjusted(
+                        &format!("vfx_fluid_2d.{li}.vents.{vi}.t1"),
+                        J::Num(v.t1),
+                        J::Num(v.t0),
+                        "before_t0",
+                    );
+                    v.t1 = v.t0;
+                }
+            }
+            for (ci, c) in cfg.colliders.iter_mut().enumerate() {
+                if c.radius < MIN_COLLIDER_RADIUS {
+                    crate::system::adjusted(
+                        &format!("vfx_fluid_2d.{li}.colliders.{ci}.radius"),
+                        J::Num(c.radius),
+                        J::Num(MIN_COLLIDER_RADIUS),
+                        "below_minimum",
+                    );
+                    c.radius = MIN_COLLIDER_RADIUS;
+                }
+            }
+            if cfg.auto_collider {
+                let c = cfg.colliders[0];
+                crate::system::adjusted(
+                    &format!("vfx_fluid_2d.{li}.colliders"),
+                    J::Null,
+                    arr([obj([
+                        ("actor", num(c.actor)),
+                        // null: the actor has no hips bone and the collider follows its root
+                        ("bone", c.bone.map_or(J::Null, |_| st("hips"))),
+                        ("radius", J::Num(c.radius)),
+                        ("rest_push", J::Num(c.rest_push)),
+                        ("max_speed", J::Num(c.max_speed)),
+                    ])]),
+                    "follow_actor_collider",
+                );
+            }
+            let vel_cells = cfg.vel_n.saturating_mul(cfg.vel_n);
+            let gas_cells = cfg.gas_n.saturating_mul(cfg.gas_n);
+            let work_bytes = vel_cells
+                .saturating_mul(6)
+                .saturating_add(gas_cells.saturating_mul(3))
+                .saturating_mul(16);
+            // the sheet mesh is rebuilt every rendered frame: checked here, not held
+            let sheet_bytes = (cfg.rows.saturating_add(1))
+                .saturating_pow(2)
+                .saturating_mul(20)
+                .saturating_add(cfg.rows.saturating_pow(2).saturating_mul(24));
+            if work_bytes.saturating_add(sheet_bytes) > *budget {
+                return fail(&format!(
+                    "vfx_fluid_2d.{li}: vel_n {}, gas_n {}, rows {} need {:.1} MB; {:.1} MB of the working memory estimate is left (--mem-mb)",
+                    cfg.vel_n,
+                    cfg.gas_n,
+                    cfg.rows,
+                    mb(work_bytes.saturating_add(sheet_bytes)),
+                    mb(*budget)
+                ));
+            }
+            *budget -= work_bytes;
             let mut init_center = cfg.center;
             if let Some(aid) = cfg.follow_actor {
-                let t_start = clock.at(start as f64 / fps);
-                let p = sample_world(aid, None, V::default(), t_start);
+                let p = sample_world(aid, None, V::default(), clock.at(0.0));
                 init_center = [p.0, p.2];
             }
             let mut grid = FluidGrid::new(cfg.vel_n, cfg.gas_n, cfg.size_m, init_center);
             let mut frames = Vec::with_capacity(n_frames);
-            let mut prev_t = clock.at(start as f64 / fps);
+            let mut prev_t = clock.at(0.0);
+            let mut max_frame_dt = 0.0f64;
             let mut alongs = vec![0.0f64; cfg.vents.len()];
             let mut prev_cols: Vec<Option<V>> = vec![None; cfg.colliders.len()];
             let mut prev_attach: Vec<Option<V>> = vec![None; cfg.vents.len()];
 
-            for f in start..=end {
+            for f in 0..=end {
                 crate::tick()?;
                 let cur_t = clock.at(f as f64 / fps);
-                let frame_dt = (cur_t - prev_t).max(0.0).min(1.0 / 15.0);
-                let sub = cfg.substeps.max(1);
-                let dt = if f == start {
-                    0.0
-                } else {
-                    frame_dt / sub as f64
-                };
-                for s_idx in 0..if f == start { 1 } else { sub } {
-                    let st = if f == start {
+                let raw_dt = (cur_t - prev_t).max(0.0);
+                max_frame_dt = max_frame_dt.max(raw_dt);
+                let frame_dt = raw_dt.min(cfg.max_frame_dt);
+                let sub = cfg.substeps;
+                let dt = if f == 0 { 0.0 } else { frame_dt / sub as f64 };
+                for s_idx in 0..if f == 0 { 1 } else { sub } {
+                    let st = if f == 0 {
                         cur_t
                     } else {
                         prev_t + frame_dt * (s_idx as f64 + 1.0) / sub as f64
                     };
-                    let step_dt = if f == start { 1.0 / fps.max(30.0) } else { dt };
+                    let step_dt = if f == 0 { 1.0 / fps.max(30.0) } else { dt };
                     let center = if let Some(aid) = cfg.follow_actor {
                         let p = sample_world(aid, None, V::default(), st);
                         [p.0, p.2]
@@ -1119,8 +1209,10 @@ impl FluidSystem {
                                 (v[0], v[1])
                             } else if step_dt > 1e-6 {
                                 (
-                                    ((cur_p.0 - prev_p.0) / step_dt).clamp(-6.0, 6.0),
-                                    ((cur_p.2 - prev_p.2) / step_dt).clamp(-6.0, 6.0),
+                                    ((cur_p.0 - prev_p.0) / step_dt)
+                                        .clamp(-vent.max_axis_speed, vent.max_axis_speed),
+                                    ((cur_p.2 - prev_p.2) / step_dt)
+                                        .clamp(-vent.max_axis_speed, vent.max_axis_speed),
                                 )
                             } else {
                                 (0.0, 0.0)
@@ -1184,16 +1276,31 @@ impl FluidSystem {
                     grid.step(&cfg, step_dt, center, &active_vents, &active_cols);
                 }
                 prev_t = cur_t;
+                if f < start {
+                    continue;
+                }
                 let snap = grid.snapshot(cfg.floor_y);
                 if let Some(ref s) = snap {
                     let bytes = s.gas.len() * std::mem::size_of::<[f32; 2]>();
-                    *budget = budget
-                        .checked_sub(bytes)
-                        .ok_or("vfx_fluid_2d snapshots exceed working memory estimate")?;
+                    let Some(left) = budget.checked_sub(bytes) else {
+                        return fail(&format!(
+                            "vfx_fluid_2d.{li}: snapshot of frame {f} needs {:.1} MB; {:.1} MB of the working memory estimate is left (--mem-mb)",
+                            mb(bytes),
+                            mb(*budget)
+                        ));
+                    };
+                    *budget = left;
                 }
                 frames.push(snap);
             }
-            let _ = PI;
+            if max_frame_dt > cfg.max_frame_dt {
+                crate::system::adjusted(
+                    &format!("vfx_fluid_2d.{li}.max_frame_dt"),
+                    J::Num(max_frame_dt),
+                    J::Num(cfg.max_frame_dt),
+                    "frame_dt_capped",
+                );
+            }
             layers.push(FluidLayer {
                 config: cfg,
                 frames,
@@ -1202,6 +1309,7 @@ impl FluidSystem {
         Ok(Self {
             layers,
             sim_s: started.elapsed().as_secs_f64(),
+            sim_frames: end + 1,
         })
     }
 }
@@ -1409,5 +1517,26 @@ mod tests {
         let fa = a.layers[0].frames[4].as_ref().unwrap();
         let fb = b.layers[0].frames[4].as_ref().unwrap();
         assert_eq!(fa.gas, fb.gas);
+    }
+
+    #[test]
+    fn partial_range_matches_full_range() {
+        let j = crate::json::parse(
+            br#"{"vfx_fluid_2d":[{"vel_n":32,"gas_n":64,"size_m":6.0,
+                "vents":[{"from":[-1.0,0.5,0.0],"to":[1.0,0.5,0.4],"t0":0.0,"t1":0.1,"dose":0.9}]}]}"#,
+        )
+        .unwrap();
+        let run = |start: usize| {
+            let cfgs = FluidSystem::parse(&j, &|_, _| Ok(None)).unwrap();
+            let clock = Clock::new(&J::Null).unwrap();
+            let mut b = 128 << 20;
+            FluidSystem::simulate(cfgs, start, 8, 30.0, &clock, &mut b, |_, _, _, _| V::default())
+                .unwrap()
+        };
+        let (full, part) = (run(0), run(5));
+        assert_eq!(part.layers[0].frames.len(), 4);
+        // the vent closed at frame 3: frame 8 shows ink only if frames 0..5 were stepped
+        let fp = part.layers[0].frames[3].as_ref().unwrap();
+        assert_eq!(full.layers[0].frames[8].as_ref().unwrap().gas, fp.gas);
     }
 }

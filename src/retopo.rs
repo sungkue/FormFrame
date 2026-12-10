@@ -28,6 +28,7 @@ struct SimplifyOpts {
     split_creases: bool,
     purify_slivers: bool,
     edge_flip_iters: usize,
+    post_smooth_flip_iters: usize,
     bone_axes: BTreeMap<usize, V>,
 }
 #[derive(Default)]
@@ -1038,7 +1039,7 @@ impl Geometry {
             stats.volume_before = vb;
             stats.volume_after = va;
             if opts.smooth_iters > 0 {
-                let extra = self.purify_edge_flips(crease_cos, opts.edge_flip_iters.min(2));
+                let extra = self.purify_edge_flips(crease_cos, opts.post_smooth_flip_iters);
                 stats.edge_flips += extra;
                 if extra > 0 {
                     let locked = self.taubin_locked_mask(crease_cos);
@@ -1297,9 +1298,17 @@ fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, ds
             ));
         }
         intermediate = crate::Output::staged(&dst.with_extension("remesh.obj"), "obj")?;
+        let mut command = Command::new(path);
+        if j["tool_args"] == J::Null {
+            command.args(["-r", "6", "-p", "3"]);
+        } else {
+            for a in j["tool_args"].items()? {
+                command.arg(a.s()?);
+            }
+        }
         let result = crate::system::child_output(
-            Command::new(path)
-                .args(["-r", "6", "-p", "3", "-f", &target.to_string(), "-o"])
+            command
+                .args(["-f", &target.to_string(), "-o"])
                 .arg(&intermediate.tmp)
                 .arg(input)
                 .stdin(Stdio::null()),
@@ -1552,31 +1561,41 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let crease_angle_deg = j["crease_angle_deg"].opt_f(45.)?;
     let purify_slivers = j["purify_slivers"] != J::Bool(false);
     let edge_flip_iters = j["edge_flip_iters"].opt_u(4)?;
+    let post_smooth_flip_iters = j["post_smooth_flip_iters"].opt_u(edge_flip_iters.min(2))?;
     let skin = j["preserve_skin"] != J::Bool(false);
     let unwrap = if j["unwrap_uv"] == J::Null {
         mode == "voxel"
     } else {
         j["unwrap_uv"].flag()?
     };
-    if !matches!(mode, "skin_aware" | "instant_meshes" | "voxel")
-        || !(0.05..=1.).contains(&ratio)
-        || protect < 1.
-        || iters > 10
-        || !(0.0..=10.).contains(&align_joint_loops)
-        || !(0.0..=180.).contains(&crease_angle_deg)
-        || edge_flip_iters > 20
-        || j["voxel_size"].opt_f(0.)? < 0.
-    {
-        return fail("invalid retopo options");
+    // the schema bounds every option (mode enum, ratio > 0, ...); what is left is what a mode ignores
+    const SKIN_AWARE_ONLY: [&str; 6] = [
+        "joint_protect",
+        "align_joint_loops",
+        "crease_angle_deg",
+        "purify_slivers",
+        "edge_flip_iters",
+        "post_smooth_flip_iters",
+    ];
+    let ignored: Vec<&str> = match mode {
+        "skin_aware" => vec!["voxel_size", "tool_path", "tool_args"],
+        "voxel" => [&SKIN_AWARE_ONLY[..], &["tool_path", "tool_args"][..]].concat(),
+        _ => [&SKIN_AWARE_ONLY[..], &["voxel_size"][..]].concat(),
+    };
+    for field in ignored {
+        if j[field] != J::Null {
+            crate::system::adjusted(field, j[field].clone(), J::Null, "not_used_by_mode");
+        }
+    }
+    // Forma's smooth() is one normal-smoothing pass, not iterative
+    if mode != "skin_aware" && iters > 1 {
+        crate::system::adjusted("smooth_iters", num(iters), num(1), "forma_smooth_runs_once");
     }
     let before: usize = m.meshes.iter().map(|s| s.triangles.len()).sum();
     if before == 0 {
         return fail("retopo needs triangles");
     }
     let goal = j["target_faces"].opt_u(((before as f64 * ratio).round() as usize).max(1))?;
-    if goal == 0 {
-        return fail("target_faces must be positive");
-    }
     let health_before = crate::mesh_health::analyze_model(m);
     let ws = m.world(&m.rest);
     let dst = Path::new(j["output"].s()?);
@@ -1626,6 +1645,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     split_creases,
                     purify_slivers,
                     edge_flip_iters,
+                    post_smooth_flip_iters,
                     bone_axes: if align_joint_loops > 0.0 {
                         mesh_bone_axes(m, mesh, &ws)
                     } else {

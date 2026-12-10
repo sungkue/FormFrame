@@ -283,21 +283,24 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         }"#,
     );
 
-    let vr_metric = low_reply.get("metrics").get("visual_readability");
-    let vr_result = low_reply.get("result").get("visual_readability");
-    assert_eq!(vr_metric, vr_result);
-    assert_eq!(vr_metric.get("status").as_str(), "warn");
-    assert!(vr_metric.get("figure_ground_contrast").as_f64() < 0.28);
+    // a function of the request: reported in result only
+    assert_eq!(
+        low_reply.get("metrics").get("visual_readability"),
+        &Val::Null
+    );
+    let vr_low = low_reply.get("result").get("visual_readability");
+    assert_eq!(vr_low.get("status").as_str(), "warn");
+    assert!(vr_low.get("figure_ground_contrast").as_f64() < 0.28);
     assert!(
-        vr_metric
+        vr_low
             .get("warnings")
             .as_arr()
             .iter()
             .any(|w| w.as_str() == "low_figure_ground_contrast"),
-        "expected low_figure_ground_contrast warning: {vr_metric:?}"
+        "expected low_figure_ground_contrast warning: {vr_low:?}"
     );
     assert!(
-        !vr_metric.get("hints").as_arr().is_empty(),
+        !vr_low.get("hints").as_arr().is_empty(),
         "expected remediation hint on low contrast"
     );
 
@@ -335,9 +338,9 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
           "output": "dark_rim.png"
         }"#,
     );
-    let fg_low = vr_metric.get("figure_ground_contrast").as_f64();
+    let fg_low = vr_low.get("figure_ground_contrast").as_f64();
     let fg_rim = rim_reply
-        .get("metrics")
+        .get("result")
         .get("visual_readability")
         .get("figure_ground_contrast")
         .as_f64();
@@ -379,7 +382,7 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
           "output": "occ_clip.png"
         }"#,
     );
-    let vr_occ = occ_clip_reply.get("metrics").get("visual_readability");
+    let vr_occ = occ_clip_reply.get("result").get("visual_readability");
     let warns: Vec<&str> = vr_occ
         .get("warnings")
         .as_arr()

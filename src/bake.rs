@@ -69,16 +69,6 @@ impl EdgeWear {
         } else {
             ew["highlight_tint"].numbers::<3>()?
         };
-        if !(0.0..=1.0).contains(&strength)
-            || !(-0.5..=0.5).contains(&roughness_delta)
-            || !(-0.5..=0.5).contains(&metallic_delta)
-            || !(0.0..=1.0).contains(&cavity_occlusion)
-            || highlight_tint
-                .iter()
-                .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
-        {
-            return fail("invalid bake-maps edge_wear parameter range");
-        }
         Ok(Some(Self {
             strength,
             roughness_delta,
@@ -86,6 +76,27 @@ impl EdgeWear {
             highlight_tint,
             cavity_occlusion,
         }))
+    }
+}
+/// The `composite` request object: constants of the cavity map and the edge-wear compositing.
+#[derive(Clone, Copy)]
+struct Composite {
+    convex_start: f64,
+    convex_span: f64,
+    highlight_mix: f64,
+    crevice_roughness: f64,
+    cavity_concave: f64,
+}
+impl Composite {
+    fn parse(j: &J) -> R<Self> {
+        let c = &j["composite"];
+        Ok(Self {
+            convex_start: c["convex_start"].opt_f(0.52)?,
+            convex_span: c["convex_span"].opt_f(0.48)?,
+            highlight_mix: c["highlight_mix"].opt_f(0.55)?,
+            crevice_roughness: c["crevice_roughness"].opt_f(0.15)?,
+            cavity_concave: c["cavity_concave"].opt_f(0.65)?,
+        })
     }
 }
 fn srgb_u8_to_linear(v: u8) -> f64 {
@@ -276,13 +287,22 @@ fn computed_maps(emitted: &[&'static str], edge_wear: bool) -> Vec<&'static str>
     }
     work_maps
 }
-/// `(size, ao_samples, pad_px)`.
-fn raster(j: &J) -> R<(usize, usize, usize)> {
+/// `(size, ao_samples, pad_px)`. The rasters of the `maps` computed maps (3 B per texel each) and
+/// the coverage mask (1 B per texel) must fit the working-memory budget (`--mem-mb`).
+fn raster(j: &J, maps: usize) -> R<(usize, usize, usize)> {
     let size = j["size"].opt_u(512)?;
     let samples = j["ao_samples"].opt_u(12)?;
     let pad = j["pad_px"].opt_u(4)?;
-    if !(64..=2048).contains(&size) || !(4..=64).contains(&samples) || pad > 16 {
-        return fail("invalid bake size, ao_samples or pad_px");
+    let texel_bytes = 1 + 3 * maps;
+    let need = (size as f64).powi(2) * texel_bytes as f64;
+    let budget = crate::system::mem_budget_bytes() as f64;
+    if need > budget {
+        let mb = |b: f64| b / (1 << 20) as f64;
+        return fail(&format!(
+            "bake-maps.size: got {size}, {size}x{size} texels x {texel_bytes} B ({maps} maps + mask) = {:.0} MB, over the {:.0} MB working-memory budget; lower size or raise --mem-mb",
+            mb(need),
+            mb(budget)
+        ));
     }
     Ok((size, samples, pad))
 }
@@ -312,21 +332,27 @@ fn cost(size: usize, samples: usize, work_maps: &[&str], sim_s: Option<f64>) -> 
         sim_s,
     )
 }
+/// Pre-run check (sync, async, batch step, dry run): the size's rasters fit the memory budget.
+pub(crate) fn pre_run(j: &J) -> R<()> {
+    let maps = computed_maps(&exported_maps(j)?, j["edge_wear"] != J::Null);
+    raster(j, maps.len()).map(|_| ())
+}
 /// Dry-run cost: every bake input is a job field.
 pub(crate) fn estimate_cost(j: &J) -> Option<J> {
-    let (size, samples, _) = raster(j).ok()?;
     let maps = computed_maps(&exported_maps(j).ok()?, j["edge_wear"] != J::Null);
+    let (size, samples, _) = raster(j, maps.len()).ok()?;
     Some(cost(size, samples, &maps, None))
 }
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let started = std::time::Instant::now();
     let edge_wear = EdgeWear::parse(j)?;
+    let composite = Composite::parse(j)?;
     let emitted = exported_maps(j)?;
     let work_maps = computed_maps(&emitted, edge_wear.is_some());
     let need_curv = work_maps.contains(&"curvature");
     let need_cav = work_maps.contains(&"cavity");
 
-    let (size, samples, pad) = raster(j)?;
+    let (size, samples, pad) = raster(j, work_maps.len())?;
     let high = load(Path::new(j["high"].s()?))?;
     let low = load(Path::new(j["low"].s()?))?;
     let mat = Materials::load(
@@ -471,7 +497,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         };
                         for (map, img) in work_maps.iter().zip(images.iter_mut()) {
                             let rgb = match *map {
-                                "base_color" => paint.base.map(|x| display(x, false)),
+                                "base_color" => paint.base.map(|x| display(x)),
                                 "normal" => {
                                     let (t, b) = basis(n, lt, lb);
                                     [detail.dot(t), detail.dot(b), detail.dot(n)]
@@ -499,7 +525,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                         .count();
                                     let short_ao = visible as f64 / cav_hemisphere.len() as f64;
                                     let concave = (-signed_curv).max(0.0);
-                                    let cav = (short_ao * (1.0 - 0.65 * concave)).clamp(0.0, 1.0);
+                                    let cav = (short_ao
+                                        * (1.0 - composite.cavity_concave * concave))
+                                        .clamp(0.0, 1.0);
                                     [(cav * 255.0).round() as u8; 3]
                                 }
                                 "metallic_roughness" => [
@@ -595,29 +623,35 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             let off = px_i * 3;
             let curv_f = images[curv_idx].rgb[off] as f64 / 255.0;
             let cav_f = images[cav_idx].rgb[off] as f64 / 255.0;
-            let convex = ((curv_f - 0.52) / 0.48).clamp(0.0, 1.0);
+            let convex =
+                ((curv_f - composite.convex_start) / composite.convex_span).clamp(0.0, 1.0);
             let crevice = (1.0 - cav_f).clamp(0.0, 1.0);
-            let wear_mask = (convex * ew.strength).clamp(0.0, 1.0);
+            // strength scales the mask as given; only the texel values below are kept in range
+            let wear_mask = convex * ew.strength;
 
             for ch in 0..3 {
                 let lin = srgb_u8_to_linear(images[base_idx].rgb[off + ch]);
                 let darkened = lin * (1.0 - ew.cavity_occlusion * crevice);
-                let worn = darkened + (ew.highlight_tint[ch] - darkened) * (wear_mask * 0.55);
-                images[base_idx].rgb[off + ch] = display(worn.clamp(0.0, 1.0), false);
+                let worn = darkened
+                    + (ew.highlight_tint[ch] - darkened) * (wear_mask * composite.highlight_mix);
+                images[base_idx].rgb[off + ch] = display(worn.clamp(0.0, 1.0));
             }
 
             let base_r = images[mr_idx].rgb[off + 1] as f64 / 255.0;
             let base_m = images[mr_idx].rgb[off + 2] as f64 / 255.0;
-            let new_r =
-                (base_r + ew.roughness_delta * wear_mask + 0.15 * ew.cavity_occlusion * crevice)
-                    .clamp(0.04, 1.0);
+            let new_r = (base_r
+                + ew.roughness_delta * wear_mask
+                + composite.crevice_roughness * ew.cavity_occlusion * crevice)
+                .clamp(0.04, 1.0);
             let new_m = (base_m + ew.metallic_delta * wear_mask).clamp(0.0, 1.0);
             images[mr_idx].rgb[off] = 255;
             images[mr_idx].rgb[off + 1] = (new_r * 255.0).round() as u8;
             images[mr_idx].rgb[off + 2] = (new_m * 255.0).round() as u8;
         }
     }
-    for pass in 1..=pad as u8 {
+    // dilation: 1 = covered or filled by an earlier pass (a donor), 2 = filled by this pass
+    for _ in 0..pad {
+        let mut grew = false;
         for i in 0..mask.len() {
             if mask[i] != 0 {
                 continue;
@@ -631,12 +665,22 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             ]
             .into_iter()
             .flatten()
-            .find(|&k| mask[k] != 0 && mask[k] <= pass);
+            .find(|&k| mask[k] == 1);
             if let Some(k) = donor {
                 for img in &mut images {
                     img.rgb.copy_within(k * 3..k * 3 + 3, i * 3)
                 }
-                mask[i] = pass + 1
+                mask[i] = 2;
+                grew = true
+            }
+        }
+        // a pass that fills nothing leaves every later pass nothing to fill
+        if !grew {
+            break;
+        }
+        for m in &mut mask {
+            if *m == 2 {
+                *m = 1
             }
         }
     }

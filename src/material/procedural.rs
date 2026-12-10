@@ -129,6 +129,8 @@ pub(crate) struct CustomShaderSpec {
     pub source: String,
     pub blend: CustomBlend,
     pub depth_write: bool,
+    pub double_sided: Option<bool>,
+    pub depth_test: bool,
     pub uniforms: BTreeMap<String, CustomUniformVal>,
     pub textures: [Option<String>; 4],
 }
@@ -151,6 +153,94 @@ enum Shader {
     WeatheredMetal,
     Terrain,
     Foliage,
+}
+impl Shader {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "standard" => Self::Standard,
+            "wood_plank" => Self::Wood,
+            "plaster" => Self::Plaster,
+            "fabric" => Self::Fabric,
+            "glass" => Self::Glass,
+            "mirror" => Self::Mirror,
+            "concrete" => Self::Concrete,
+            "wet_concrete" => Self::WetConcrete,
+            "weathered_wall" => Self::WeatheredWall,
+            "brushed_metal" => Self::BrushedMetal,
+            "painted_metal" => Self::PaintedMetal,
+            "building_facade" => Self::BuildingFacade,
+            "weathered_metal" => Self::WeatheredMetal,
+            "terrain" => Self::Terrain,
+            "foliage" => Self::Foliage,
+            _ => return None,
+        })
+    }
+    /// (roughness, metallic, bump_strength, sheen) when the override leaves them out; `None` keeps
+    /// the mesh's own glTF roughness / metallic.
+    fn defaults(self) -> (Option<f64>, Option<f64>, f64, f64) {
+        match self {
+            Self::Standard => (None, None, 0., 0.),
+            Self::Glass => (Some(0.06), Some(0.), 0., 0.),
+            Self::Mirror => (Some(0.025), Some(1.), 0., 0.),
+            Self::Wood => (Some(0.45), Some(0.), 0.18, 0.),
+            Self::Plaster => (Some(0.88), Some(0.), 0.12, 0.),
+            Self::Fabric => (Some(0.9), Some(0.), 0.28, 0.35),
+            Self::Concrete => (Some(0.84), Some(0.), 0.22, 0.),
+            Self::WetConcrete => (Some(0.76), Some(0.), 0.18, 0.),
+            Self::WeatheredWall => (Some(0.82), Some(0.), 0.24, 0.),
+            Self::BrushedMetal => (Some(0.28), Some(0.92), 0.08, 0.),
+            Self::PaintedMetal => (Some(0.42), Some(0.38), 0.30, 0.02),
+            Self::BuildingFacade => (Some(0.88), Some(0.04), 0.30, 0.),
+            Self::WeatheredMetal => (Some(0.32), Some(0.55), 0.18, 0.),
+            Self::Terrain => (Some(0.88), Some(0.0), 0.38, 0.),
+            Self::Foliage => (Some(0.58), Some(0.0), 0.08, 0.15),
+        }
+    }
+    /// Draws a pattern (reads bump, bump_scale and the shader's own fields); the others only set
+    /// roughness, metallic and sheen.
+    fn patterned(self) -> bool {
+        !matches!(self, Self::Standard | Self::Glass | Self::Mirror)
+    }
+    fn default_wear(self) -> f64 {
+        if matches!(self, Self::BuildingFacade) {
+            0.15
+        } else {
+            0.45
+        }
+    }
+}
+const DEFAULT_BUMP_SCALE: f64 = 1.;
+const DEFAULT_WETNESS: f64 = 0.55;
+/// The values a built-in `material_overrides[].shader` uses for each field a request can override and
+/// the shader reads (null: the mesh's own glTF value), keyed by request field. `None` for an unknown
+/// name and for `terrain`.
+pub(crate) fn shader_defaults(name: &str) -> Option<J> {
+    let shader = Shader::parse(name).filter(|s| !matches!(s, Shader::Terrain))?;
+    let (rough, metal, bump, sheen) = shader.defaults();
+    let mut out = obj([
+        ("roughness", rough.map_or(J::Null, J::Num)),
+        ("metallic", metal.map_or(J::Null, J::Num)),
+        ("sheen", J::Num(sheen)),
+    ]);
+    if shader.patterned() {
+        out["bump_strength"] = J::Num(bump);
+        out["bump_scale"] = J::Num(DEFAULT_BUMP_SCALE);
+    }
+    if !matches!(
+        shader,
+        Shader::Standard
+            | Shader::Glass
+            | Shader::Mirror
+            | Shader::Wood
+            | Shader::Plaster
+            | Shader::Fabric
+    ) {
+        out["wear"] = J::Num(shader.default_wear());
+    }
+    if matches!(shader, Shader::WetConcrete) {
+        out["wetness"] = J::Num(DEFAULT_WETNESS);
+    }
+    Some(out)
 }
 #[derive(Clone, Default)]
 pub(super) struct Finish {
@@ -345,24 +435,7 @@ impl Finish {
             return self.update(&merged);
         }
         if j["shader"] != J::Null {
-            self.shader = match j["shader"].s()? {
-                "standard" => Shader::Standard,
-                "wood_plank" => Shader::Wood,
-                "plaster" => Shader::Plaster,
-                "fabric" => Shader::Fabric,
-                "glass" => Shader::Glass,
-                "mirror" => Shader::Mirror,
-                "concrete" => Shader::Concrete,
-                "wet_concrete" => Shader::WetConcrete,
-                "weathered_wall" => Shader::WeatheredWall,
-                "brushed_metal" => Shader::BrushedMetal,
-                "painted_metal" => Shader::PaintedMetal,
-                "building_facade" => Shader::BuildingFacade,
-                "weathered_metal" => Shader::WeatheredMetal,
-                "terrain" => Shader::Terrain,
-                "foliage" => Shader::Foliage,
-                _ => return fail("unknown material shader"),
-            };
+            self.shader = Shader::parse(j["shader"].s()?).ok_or("unknown material shader")?;
         }
         for (key, slot) in [
             ("roughness", &mut self.rough),
@@ -376,16 +449,7 @@ impl Finish {
             ("glint_cap", &mut self.glint_cap),
         ] {
             if j[key] != J::Null {
-                let x = j[key].f()?;
-                if x < 0.
-                    || (key == "bump_scale" && x == 0.)
-                    || (key == "glint_cap" && x > 32.)
-                    || (matches!(key, "roughness" | "metallic" | "sheen" | "wear" | "wetness")
-                        && x > 1.)
-                {
-                    return fail("invalid material override scalar");
-                }
-                *slot = Some(x);
+                *slot = Some(j[key].f()?);
             }
         }
         for (key, slot) in [
@@ -396,8 +460,8 @@ impl Finish {
         ] {
             if j[key] != J::Null {
                 let c = j[key].numbers::<3>()?;
-                if c.iter().any(|&x| !x.is_finite() || x < 0.) {
-                    return fail("material override color must be nonnegative");
+                if c.iter().any(|x| !x.is_finite()) {
+                    return fail(&format!("material_overrides[].{key} must be finite"));
                 }
                 *slot = Some(c);
             }
@@ -419,42 +483,26 @@ impl Finish {
             }
             self.back_texture = Some(s.to_owned());
         }
-        if j["erosion"] != J::Null {
-            let x = j["erosion"].f()?;
-            if !x.is_finite() || !(0.0..=1.0).contains(&x) {
-                return fail("erosion must be in 0..=1");
+        for (key, slot) in [
+            ("erosion", &mut self.erosion),
+            ("erosion_softness", &mut self.erosion_softness),
+            ("edge_width", &mut self.edge_width),
+            ("depth_bias_m", &mut self.depth_bias_m),
+        ] {
+            if j[key] != J::Null {
+                let x = j[key].f()?;
+                if !x.is_finite() {
+                    return fail(&format!("material_overrides[].{key} must be finite"));
+                }
+                *slot = Some(x);
             }
-            self.erosion = Some(x);
-        }
-        if j["erosion_softness"] != J::Null {
-            let x = j["erosion_softness"].f()?;
-            if !x.is_finite() || !(0.001..=0.5).contains(&x) {
-                return fail("erosion_softness must be in 0.001..=0.5");
-            }
-            self.erosion_softness = Some(x);
-        }
-        if j["edge_width"] != J::Null {
-            let x = j["edge_width"].f()?;
-            if !x.is_finite() || !(0.0..=0.5).contains(&x) {
-                return fail("edge_width must be in 0..=0.5");
-            }
-            self.edge_width = Some(x);
-        }
-        if j["depth_bias_m"] != J::Null {
-            let x = j["depth_bias_m"].f()?;
-            if !x.is_finite() || !(-5.0..=5.0).contains(&x) {
-                return fail("depth_bias_m must be in -5..=5");
-            }
-            self.depth_bias_m = Some(x);
         }
         if j["alpha_bands"] != J::Null {
             let b = j["alpha_bands"].numbers::<3>()?;
-            if b.iter()
-                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-                || b[0] > b[1]
-                || b[1] > b[2]
-            {
-                return fail("alpha_bands must be 3 non-decreasing values in 0..=1");
+            if b.iter().any(|v| !v.is_finite()) || b[0] > b[1] || b[1] > b[2] {
+                return fail(&format!(
+                    "material_overrides[].alpha_bands: got {b:?}, expected 3 finite non-decreasing values"
+                ));
             }
             self.alpha_bands = Some(b);
         }
@@ -508,6 +556,11 @@ impl Finish {
             } else {
                 blend == CustomBlend::Opaque
             };
+            let double_sided = match &cs["double_sided"] {
+                J::Null => None,
+                v => Some(v.flag()?),
+            };
+            let depth_test = cs["depth_test"] == J::Null || cs["depth_test"].flag()?;
             let mut uniforms = BTreeMap::new();
             if cs["uniforms"] != J::Null {
                 for (uname, uval) in cs["uniforms"].obj()? {
@@ -583,6 +636,8 @@ impl Finish {
                 source: src.to_owned(),
                 blend,
                 depth_write,
+                double_sided,
+                depth_test,
                 uniforms,
                 textures,
             });
@@ -597,64 +652,28 @@ impl Finish {
         if let Some(c) = self.emission {
             surface.emission = c;
         }
-        let (rough, metal, bump, sheen) = match self.shader {
-            Shader::Standard => (surface.rough, surface.metal, 0., 0.),
-            Shader::Glass => {
-                surface.dielectric = 0.08;
-                (0.06, 0., 0., 0.)
-            }
-            Shader::Mirror => (0.025, 1., 0., 0.),
-            Shader::Wood => (0.45, 0., 0.18, 0.),
-            Shader::Plaster => (0.88, 0., 0.12, 0.),
-            Shader::Fabric => (0.9, 0., 0.28, 0.35),
-            Shader::Concrete => (0.84, 0., 0.22, 0.),
-            Shader::WetConcrete => (0.76, 0., 0.18, 0.),
-            Shader::WeatheredWall => (0.82, 0., 0.24, 0.),
-            Shader::BrushedMetal => (0.28, 0.92, 0.08, 0.),
-            Shader::PaintedMetal => (0.42, 0.38, 0.30, 0.02),
-            Shader::BuildingFacade => (0.88, 0.04, 0.30, 0.),
-            Shader::WeatheredMetal => (0.32, 0.55, 0.18, 0.),
-            Shader::Terrain => (0.88, 0.0, 0.38, 0.),
-            Shader::Foliage => (0.58, 0.0, 0.08, 0.15),
-        };
-        surface.rough = self.rough.unwrap_or(rough);
-        surface.metal = self.metal.unwrap_or(metal);
+        if matches!(self.shader, Shader::Glass) {
+            surface.dielectric = 0.08;
+        }
+        let (rough, metal, bump, sheen) = self.shader.defaults();
+        surface.rough = self.rough.or(rough).unwrap_or(surface.rough);
+        surface.metal = self.metal.or(metal).unwrap_or(surface.metal);
         surface.sheen = self.sheen.unwrap_or(sheen);
         if let Some(gc) = self.glint_cap {
             surface.glint_cap = gc;
         }
-        if !matches!(
-            self.shader,
-            Shader::Wood
-                | Shader::Plaster
-                | Shader::Fabric
-                | Shader::Concrete
-                | Shader::WetConcrete
-                | Shader::WeatheredWall
-                | Shader::BrushedMetal
-                | Shader::PaintedMetal
-                | Shader::BuildingFacade
-                | Shader::WeatheredMetal
-                | Shader::Terrain
-                | Shader::Foliage
-        ) {
+        if !self.shader.patterned() {
             return;
         }
-        let scale = self.scale.unwrap_or(1.);
+        let scale = self.scale.unwrap_or(DEFAULT_BUMP_SCALE);
         let world_p = p;
         let p = p * scale;
         let orig_n = *n;
         let base_color = surface.base;
         let base_rough = surface.rough;
         let base_metal = surface.metal;
-        let wear = self
-            .wear
-            .unwrap_or(if matches!(self.shader, Shader::BuildingFacade) {
-                0.15
-            } else {
-                0.45
-            });
-        let wetness = self.wetness.unwrap_or(0.55);
+        let wear = self.wear.unwrap_or(self.shader.default_wear());
+        let wetness = self.wetness.unwrap_or(DEFAULT_WETNESS);
         let is_horiz = orig_n.1.abs() > 0.72;
         let [x, y, z] = n.a().map(f64::abs);
         let axis = if x > y && x > z {
@@ -678,13 +697,15 @@ impl Finish {
             metal: Option<f64>,
             emit: Option<[f64; 3]>,
         }
+        // Bit-exact port of GLSL ff_cell_hash (32-bit: GLSL 330 has no 64-bit integers), so both
+        // renderers light the same windows; `as u32` keeps the low 32 bits like GLSL uint(int).
         let cell_hash = |bx: i64, by: i64, bz: i64| -> f64 {
-            let mut h = (bx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ (by as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-                ^ (bz as u64).wrapping_mul(0x1656_67b1_9e37_79f9);
-            h ^= h >> 30;
-            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            h ^= h >> 27;
+            let mut h = (bx as u32).wrapping_mul(0x9e37_79b9)
+                ^ (by as u32).wrapping_mul(0xc2b2_ae3d)
+                ^ (bz as u32).wrapping_mul(0x1656_67b1);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0xbf58_476d);
+            h ^= h >> 13;
             (h & 0x00ff_ffff) as f64 / 16_777_215.0
         };
         let strength = self.strength.unwrap_or(bump);

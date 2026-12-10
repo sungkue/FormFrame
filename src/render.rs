@@ -289,6 +289,8 @@ fn review_film(
             "fog",
             "bloom",
             "exposure",
+            "pbr",
+            "shadow_size",
         ]
         .iter()
         .any(|&k| j[k] != J::Null)

@@ -9,7 +9,7 @@ use crate::{
 mod procedural;
 pub(crate) use procedural::{
     CustomBlend, CustomShaderSpec, CustomUniformVal, GpuFinishDesc, fbm, material_presets,
-    validate_custom_uniform_name,
+    shader_defaults, validate_custom_uniform_name,
 };
 use procedural::{Finish, Rule};
 use std::{
@@ -23,6 +23,9 @@ pub(crate) fn decode_rgba(bytes: &[u8], limit: usize) -> R<(usize, usize, Vec<u8
     Ok((tex.w, tex.h, tex.rgba))
 }
 
+/// `texture_max` when the request leaves it out: the longest side in px a decoded texture keeps.
+pub(crate) const TEXTURE_MAX: usize = 512;
+
 pub(crate) struct Texture {
     w: usize,
     h: usize,
@@ -31,6 +34,13 @@ pub(crate) struct Texture {
 impl Texture {
     pub(crate) fn dims_rgba(&self) -> (usize, usize, &[u8]) {
         (self.w, self.h, &self.rgba)
+    }
+    /// Lists `texture_max` in the response once when a PNG or JPEG source is larger than `limit` on
+    /// either side (other formats decode through ffmpeg and are not probed).
+    fn note_downsized(bytes: &[u8], limit: usize, got: &J) {
+        if crate::img_decode::probe_image_header(bytes).is_some_and(|(_, w, h)| w.max(h) > limit) {
+            crate::system::adjusted("texture_max", got.clone(), num(limit), "texture_downsized");
+        }
     }
 }
 impl Texture {
@@ -415,7 +425,13 @@ impl MaterialKeys {
     }
 }
 impl Texture {
-    pub(crate) fn decode_png(path: &std::path::Path, limit: usize, budget: &mut usize) -> R<Self> {
+    /// `got`: the request's `texture_max` (null when absent), reported if the image is downsized.
+    pub(crate) fn decode_png(
+        path: &std::path::Path,
+        limit: usize,
+        got: &J,
+        budget: &mut usize,
+    ) -> R<Self> {
         let scratch = 2 * (4 * limit * limit + 1024);
         let available = budget
             .checked_sub(scratch)
@@ -427,6 +443,7 @@ impl Texture {
         {
             return fail("VFX texture must be a PNG");
         }
+        Self::note_downsized(&bytes, limit, got);
         let tex = Self::decode(&bytes, limit)?;
         *budget -= tex.rgba.len();
         Ok(tex)
@@ -455,8 +472,22 @@ impl Texture {
             let size = u32::from_be_bytes(chunks[..4].try_into()?) as usize;
             chunks = chunks.get(size + 12..).ok_or("invalid PNG chunk length")?;
         }
+        // shortcut: the caller passes only the limit, so an explicit texture_max equal to the default
+        // reports got null; pass the request value here when vfx.rs has it at hand.
+        let got = if limit == TEXTURE_MAX {
+            J::Null
+        } else {
+            num(limit)
+        };
+        Self::note_downsized(&bytes, limit, &got);
         let mut tex = Self::decode(&bytes, limit)?;
         if !alpha {
+            crate::system::adjusted(
+                "texture",
+                st(&path.to_string_lossy()),
+                st("luminance"),
+                "png_without_alpha",
+            );
             let linear = srgb_table();
             for pixel in tex.rgba.as_chunks_mut::<4>().0 {
                 let luminance = 0.2126 * linear[pixel[0] as usize]
@@ -533,13 +564,8 @@ pub(crate) fn encode(x: f64) -> f64 {
         1.055 * x.powf(1. / 2.4) - 0.055
     }
 }
-pub fn display(x: f64, tone: bool) -> u8 {
-    let y = if tone {
-        (x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0., 1.)
-    } else {
-        x.clamp(0., 1.)
-    };
-    (encode(y) * 255.).round() as u8
+pub fn display(x: f64) -> u8 {
+    (encode(x.clamp(0., 1.)) * 255.).round() as u8
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum RampMode {
@@ -804,7 +830,7 @@ impl Surface {
         if self.unlit {
             return std::array::from_fn(|i| (self.base[i] + self.emission[i]) as f32);
         }
-        let nv = n.dot(eye).clamp(0.001, 1.);
+        let nv = n.dot(eye).max(1e-4);
         let mut nl = n.dot(key).max(0.);
         if style.shading == "toon" || style.lighting == "toon" {
             nl = (nl * 4.).round() / 4.
@@ -1267,7 +1293,7 @@ impl Materials {
         Self::load_budget_opts(m, j, remaining, false)
     }
     pub fn load_budget_opts(m: &Model, j: &J, remaining: usize, need_uv0: bool) -> R<Self> {
-        let limit = j["texture_max"].opt_u(512)?;
+        let limit = j["texture_max"].opt_u(TEXTURE_MAX)?;
         crate::validate::texture_limit(limit)?;
         let mut bytes_used = 0;
         let mut images = BTreeMap::new();
@@ -1503,6 +1529,9 @@ impl Materials {
             })
         }
         let sources = sources.into_iter().collect::<Vec<_>>();
+        for (_, bytes) in &sources {
+            Texture::note_downsized(bytes, limit, &j["texture_max"]);
+        }
         let mut cursor = 0;
         while cursor < sources.len() {
             let capacity = (remaining - bytes_used) / (4 * limit * limit);
@@ -1528,8 +1557,12 @@ impl Materials {
         }
         let mut extra_budget = remaining.saturating_sub(bytes_used);
         for (path_str, eid) in extra_paths {
-            let tex =
-                Texture::decode_png(std::path::Path::new(&path_str), limit, &mut extra_budget)?;
+            let tex = Texture::decode_png(
+                std::path::Path::new(&path_str),
+                limit,
+                &j["texture_max"],
+                &mut extra_budget,
+            )?;
             images.insert(eid, tex);
         }
         Ok(Self {
@@ -2067,6 +2100,20 @@ mod tests {
         let mut d = [0, 100, 200];
         over(&mut d, [240, 90, 0], 0.25);
         assert_eq!(d, [60, 98, 150]);
+    }
+    #[test]
+    fn shader_defaults_list_the_fields_each_shader_reads() {
+        let wood = shader_defaults("wood_plank").unwrap();
+        assert_eq!(wood["roughness"], J::Num(0.45));
+        assert_eq!(wood["bump_strength"], J::Num(0.18));
+        assert_eq!(wood["bump_scale"], J::Num(1.));
+        assert_eq!(wood["wear"], J::Null);
+        let standard = shader_defaults("standard").unwrap();
+        assert_eq!(standard["roughness"], J::Null);
+        assert_eq!(standard["bump_strength"], J::Null);
+        assert_eq!(shader_defaults("building_facade").unwrap()["wear"], J::Num(0.15));
+        assert_eq!(shader_defaults("wet_concrete").unwrap()["wetness"], J::Num(0.55));
+        assert!(shader_defaults("terrain").is_none() && shader_defaults("nope").is_none());
     }
     #[test]
     fn bilinear_wrap_and_color_space() {

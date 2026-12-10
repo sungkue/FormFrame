@@ -64,5 +64,48 @@
     "fail": 22,
     "unit": "px",
     "direction": "max"
-  }
+  },
+  "mesh_penetration_cm": {
+    "warn": 0,
+    "fail": 0,
+    "direction": "max"
+  },
+  "grip_failed_frames": {
+    "warn": 0,
+    "fail": 0,
+    "direction": "max"
+  },
+  "fall": {
+    "warn": 0,
+    "fail": 0,
+    "direction": "max"
+  },
+  "popping": {
+    "warn": 0,
+    "direction": "max"
+  },
+  "floating": {
+    "warn": 0,
+    "direction": "max"
+  },
+  "com_drift": {
+    "warn": 0,
+    "direction": "max"
+  },
+  "pose_diff_deg": {
+    "warn": 5,
+    "fail": 25,
+    "direction": "max"
+  },
+  "marker_diff_cm": {
+    "warn": 5,
+    "fail": 15,
+    "direction": "max"
+  },
+  "fall_tilt_deg": 60,
+  "fall_pelvis_drop_ratio": 0.35,
+  "popping_accel_deg_s2": [4500, 24000],
+  "popping_min_deg": 10,
+  "floating_height_ratio": 0.08,
+  "drift_height_ratio": 0.1
 }

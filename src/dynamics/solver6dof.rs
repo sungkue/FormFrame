@@ -186,11 +186,20 @@ struct CommandKey {
 
 impl CommandKey {
     /// `prev` with the command fields `j` names replaced; omitted fields keep `prev`'s value.
-    fn patched(j: &J, prev: &Self) -> R<Self> {
+    /// `at` is the request path prefix of `j` for errors ("" or "commands[i].").
+    fn patched(j: &J, prev: &Self, at: &str) -> R<Self> {
+        // brake is a fraction of full braking: past 1 the spoiler lift factor 1 - 0.85 brake flips
+        // sign, below 0 the friction and drag terms push the body forward.
+        let brake = j["brake"].opt_f(prev.brake)?;
+        if !(0.0..=1.0).contains(&brake) {
+            return fail(&format!(
+                "6dof {at}brake must be within 0..=1 (fraction of full braking), got {brake}"
+            ));
+        }
         Ok(Self {
             t: prev.t,
-            throttle: j["throttle"].opt_f(prev.throttle)?.clamp(-1.0, 2.0),
-            brake: j["brake"].opt_f(prev.brake)?.clamp(0.0, 1.0),
+            throttle: j["throttle"].opt_f(prev.throttle)?,
+            brake,
             force_local: opt_v3(j, "force_local", prev.force_local)?,
             force_world: opt_v3(j, "force_world", prev.force_world)?,
             torque_local: opt_v3(j, "torque_local", prev.torque_local)?,
@@ -454,7 +463,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             radius,
             atmo_height: b["atmo_height"].opt_f(0.0)?,
             rho0: b["rho0"].opt_f(0.0)?,
-            scale_height: b["scale_height"].opt_f(500.0)?.max(1.0),
+            scale_height: b["scale_height"].opt_f(500.0)?,
         });
     }
 
@@ -482,7 +491,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             V(inertia.0 * 0.6, inertia.1 * 0.6, inertia.2 * 0.6),
         )?,
         rho0: aero_j["rho0"].opt_f(1.225)?,
-        scale_height: aero_j["scale_height"].opt_f(8500.0)?.max(1.0),
+        scale_height: aero_j["scale_height"].opt_f(8500.0)?,
         wind: opt_v3(aero_j, "wind", V::default())?,
     };
 
@@ -535,16 +544,17 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             target_dir: V(0.0, 0.0, -1.0),
             on_ground_align: false,
         },
+        "",
     )?;
     let mut commands = Vec::with_capacity(user_commands.len().max(1));
-    for ck in user_commands {
+    for (i, ck) in user_commands.iter().enumerate() {
         let t = ck["t"].f()?;
         if !t.is_finite() || t < prev.t {
             return fail("6dof commands t must be finite, >= 0 and non-decreasing");
         }
         prev = CommandKey {
             t,
-            ..CommandKey::patched(ck, &prev)?
+            ..CommandKey::patched(ck, &prev, &format!("commands[{i}]."))?
         };
         commands.push(prev.clone());
     }
@@ -579,7 +589,19 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             let body_pos = opt_v3(j, "body_pos", V::default())?;
             let radius = j["body_radius"].opt_f(36.0)?;
             let orbit_r = j["orbit_radius"].opt_f(47.0)?;
-            let ecc = j["eccentricity"].opt_f(0.0)?.clamp(0.0, 0.95);
+            let ecc = j["eccentricity"].opt_f(0.0)?;
+            // mu from a period needs a closed orbit: semi-major axis orbit_radius / (1 - e)
+            let mu_from_period = bodies.is_empty() && j["mu"] == J::Null;
+            if ecc < 0.0 || mu_from_period && ecc >= 1.0 {
+                let closed = if mu_from_period {
+                    " and < 1 when mu comes from orbit_period_s or duration_s (an open orbit needs mu or gravity_bodies)"
+                } else {
+                    ""
+                };
+                return fail(&format!(
+                    "6dof orbital eccentricity must be >= 0{closed}, got {ecc}"
+                ));
+            }
             let inc = j["inclination_deg"].opt_f(0.0)?.to_radians();
             let start_ang = j["start_angle_deg"].opt_f(0.0)?.to_radians();
             let retro = opt_flag(j, "retrograde", false)?;
@@ -587,14 +609,9 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                 b0.mu
             } else if j["mu"] != J::Null {
                 j["mu"].f()?
-            } else if j["orbit_period_s"] != J::Null {
-                let period = j["orbit_period_s"].f()?.max(0.1);
-                let a = orbit_r / (1.0 - ecc).max(0.05);
-                (TAU / period).powi(2) * a.powi(3)
             } else {
-                let period = duration_s.max(0.1);
-                let a = orbit_r / (1.0 - ecc).max(0.05);
-                (TAU / period).powi(2) * a.powi(3)
+                let period = j["orbit_period_s"].opt_f(duration_s)?;
+                (TAU / period).powi(2) * (orbit_r / (1.0 - ecc)).powi(3)
             };
             if bodies.is_empty() {
                 bodies.push(GravityBody {
@@ -619,7 +636,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                 )
                 .unit()
                     * if retro { -1.0 } else { 1.0 };
-                let speed = (mu * (1.0 + ecc) / orbit_r.max(1e-3)).sqrt();
+                let speed = (mu * (1.0 + ecc) / orbit_r).sqrt();
                 initial.pos = bodies[0].pos + r_rel;
                 initial.vel = tangent * speed;
             }
@@ -1315,6 +1332,17 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         };
     }
 
+    // O(1) on success; scans the samples only to name where a run diverged
+    let finite = |p: V, q: Q| p.a().into_iter().chain(q.a()).all(f64::is_finite);
+    if !(finite(state.pos, state.q) && state.vel.a().into_iter().all(f64::is_finite)) {
+        let t = samples
+            .iter()
+            .find(|(_, tr)| !finite(tr.t, tr.q))
+            .map_or(cfg.duration_s, |(t, _)| *t);
+        return fail(&format!(
+            "6dof trajectory became non-finite at t = {t} s: the fixed 1/120 s RK4 step cannot follow it (an orbit period below about 0.02 s, or a force past f64 range)"
+        ));
+    }
     let fps = qa_fps.max(1.0);
     let n_frames = (cfg.duration_s * fps).round().max(1.0) as usize + 1;
     let frame_pts: Vec<V> = (0..n_frames)

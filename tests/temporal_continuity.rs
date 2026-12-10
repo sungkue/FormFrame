@@ -912,6 +912,56 @@ fn proximity_triggers_events_lights_and_emission() {
         res.get("events"),
         "events_out == result.events"
     );
+    assert_eq!(file.get("start_frame").as_f64(), 0.);
+    for e in events {
+        assert_eq!(e.get("video_s"), e.get("time_s"), "a shot from frame 0: {e:?}");
+    }
+    // The hips pass straight through pos at frame 15 (z = 0.5).
+    let rep = &res.get("proximity_report").as_arr()[0];
+    assert_eq!(rep.get("id").as_str(), "lamp3_auto");
+    assert_eq!(rep.get("enter_count").as_f64(), 1.);
+    assert_eq!(rep.get("min_distance_frame").as_f64(), 15., "{rep:?}");
+    assert!(rep.get("min_distance_m").as_f64() < 1e-6, "{rep:?}");
+    assert!(dist(rep.get("min_distance_pos").v3(), [0., 1., 0.5]) < 1e-6);
+
+    // A shot starting at frame 10: frames and time_s count from frame 0, video_s from the
+    // shot's first frame.
+    let late = run(
+        &dir,
+        &format!(
+            r#"{{"op":"shot","passes":[],"light_track_out":"lights_late.json","events_out":"events_late.json","start_frame":10,"end_frame":45,{scene}}}"#
+        ),
+    );
+    let ev = late.get("events").as_arr();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert_eq!(ev[0].get("frame").as_f64(), 11.);
+    assert!((ev[0].get("time_s").as_f64() - 11. / 30.).abs() < 1e-9);
+    assert!((ev[0].get("video_s").as_f64() - 1. / 30.).abs() < 1e-9, "{ev:?}");
+    assert!((ev[1].get("video_s").as_f64() - 12. / 30.).abs() < 1e-9, "{ev:?}");
+    let late_file = read_json(&dir.join("events_late.json"));
+    assert_eq!(late_file.get("start_frame").as_f64(), 10.);
+    assert_eq!(late_file.get("events"), late.get("events"));
+
+    // Starting inside the radius fires enter at frame 0 unless ignore_start_inside, which arms
+    // the trigger only after the point first leaves (here it never comes back).
+    let at_start = |extra: &str, out: &str| {
+        run(
+            &dir,
+            &format!(
+                r#"{{"op":"shot","passes":[],"light_track_out":"{out}","start_frame":0,"end_frame":45,{}}}"#,
+                scene.replace(r#""pos":[0,1,0.5]"#, &format!(r#""pos":[0,1,0]{extra}"#))
+            ),
+        )
+    };
+    let fired = at_start("", "lights_start.json");
+    let ev = fired.get("events").as_arr();
+    assert_eq!(ev[0].get("kind").as_str(), "enter");
+    assert_eq!(ev[0].get("frame").as_f64(), 0.);
+    let quiet = at_start(r#","ignore_start_inside":true"#, "lights_quiet.json");
+    assert!(quiet.get("events").as_arr().is_empty(), "{quiet:?}");
+    let rep = &quiet.get("proximity_report").as_arr()[0];
+    assert_eq!(rep.get("enter_count").as_f64(), 0.);
+    assert_eq!(rep.get("min_distance_frame").as_f64(), 0.);
 
     // Lights follow the envelope: off → overshoot → 16 while inside → hold → decay to 0.
     let track = read_json(&dir.join("lights.json"));

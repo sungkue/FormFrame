@@ -248,7 +248,8 @@ pub fn parse_config(j: &J, diag: f64) -> R<ShellConfig> {
     } else {
         d.layers
     };
-    let layers = j["layers"].opt_u(default_layers)?.clamp(1, 128);
+    // Ranges are the shell schema's (checked at the request boundary for JSON and CLI flags alike).
+    let layers = j["layers"].opt_u(default_layers)?;
     let default_cell = if hero {
         512
     } else if fast {
@@ -256,28 +257,24 @@ pub fn parse_config(j: &J, diag: f64) -> R<ShellConfig> {
     } else {
         384
     };
-    let cell_size = j["size"].opt_u(default_cell)?.clamp(128, 768);
+    let cell_size = j["size"].opt_u(default_cell)?;
 
     let default_length = (d.length_ratio * diag.max(1e-3)).clamp(0.002, 2.0);
-    let length = j["length"].opt_f(default_length)?.clamp(0.0, 4.0) as f32;
-    let density = j["density"].opt_f(d.density as f64)?.clamp(2.0, 512.0) as f32;
-    let clump = j["clump"].opt_f(d.clump as f64)?.clamp(0.0, 1.0) as f32;
-    let taper = j["taper"].opt_f(d.taper as f64)?.clamp(0.0, 0.99) as f32;
-    let curl = j["curl"].opt_f(d.curl as f64)?.clamp(-4.0, 4.0) as f32;
+    let length = j["length"].opt_f(default_length)? as f32;
+    let density = j["density"].opt_f(d.density as f64)? as f32;
+    let clump = j["clump"].opt_f(d.clump as f64)? as f32;
+    let taper = j["taper"].opt_f(d.taper as f64)? as f32;
+    let curl = j["curl"].opt_f(d.curl as f64)? as f32;
     let flow = opt_vec3(j, "flow", d.flow)?;
     let gravity = opt_vec3(j, "gravity", d.gravity)?;
-    let ao = j["ao"].opt_f(d.ao as f64)?.clamp(0.0, 0.98) as f32;
+    let ao = j["ao"].opt_f(d.ao as f64)? as f32;
     let base_color = opt_vec3(j, "base_color", d.base_color)?;
     let tip_color = opt_vec3(j, "tip_color", d.tip_color)?;
     let seed = j["seed"].opt_u(1337)? as u32;
 
-    let up_min = j["up_min"].opt_f(d.up_min as f64)?.clamp(-1.0, 1.0) as f32;
-    let up_softness = j["up_softness"]
-        .opt_f(d.up_softness as f64)?
-        .clamp(0.01, 1.0) as f32;
-    let curvature_weight = j["curvature_weight"]
-        .opt_f(d.curvature_weight as f64)?
-        .clamp(0.0, 1.0) as f32;
+    let up_min = j["up_min"].opt_f(d.up_min as f64)? as f32;
+    let up_softness = j["up_softness"].opt_f(d.up_softness as f64)? as f32;
+    let curvature_weight = j["curvature_weight"].opt_f(d.curvature_weight as f64)? as f32;
     let curvature_mode = match j["curvature_mode"].s() {
         Ok(s) if matches!(s, "crevice" | "edge" | "both") => s.to_owned(),
         Ok(other) => {
@@ -333,9 +330,7 @@ pub fn parse_config(j: &J, diag: f64) -> R<ShellConfig> {
         Err(_) if j["export_mode"] == J::Null => "engine-ready".to_owned(),
         Err(e) => return Err(e),
     };
-    let max_baked_triangles = j["max_baked_triangles"]
-        .opt_u(250_000)?
-        .clamp(100, 5_000_000);
+    let max_baked_triangles = j["max_baked_triangles"].opt_u(250_000)?;
 
     Ok(ShellConfig {
         preset,
@@ -805,17 +800,18 @@ fn build_diagnostic_views(
     )
 }
 
+/// Port of the GLSL `hash22` in gpu/shell.rs: p3 += dot(p3, p3.yzx + 33.33);
+/// fract((p3.xx + p3.yz) * p3.zy).
 #[inline]
 fn hash22_cpu(px: f32, py: f32, seed: f32) -> (f32, f32) {
     let mut x = fract_f32((px + seed * 0.137) * 0.1031);
     let mut y = fract_f32((py + seed * 0.137) * 0.1030);
     let mut z = fract_f32((px + seed * 0.137) * 0.0973);
-    let d = x * y + y * z + z * x + 33.33;
-    let d = x * (z + d) + y * (x + d) + z * (y + d);
+    let d = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33);
     x += d;
     y += d;
     z += d;
-    (fract_f32((x + x) * z), fract_f32((x + y) * y))
+    (fract_f32((x + y) * z), fract_f32((x + z) * y))
 }
 
 #[inline]
@@ -874,9 +870,9 @@ fn cpu_render_single_view(
     let seed = (u.seed % 10_000) as f32;
 
     let key = norm3([0.55, 0.78, 0.45]);
-    let clump = u.clump.clamp(0.0, 1.0);
-    let taper = u.taper.clamp(0.0, 0.98);
-    let ao_strength = u.ao.clamp(0.0, 0.95);
+    let clump = u.clump;
+    let taper = u.taper;
+    let ao_strength = u.ao;
 
     let layer_count = layers.max(1);
     for inst in 0..layer_count {
@@ -1762,9 +1758,8 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
 
     let uv_scale = (cfg.density / 16.0).clamp(1.0, 24.0);
     let coord_scale = (1.0 / geom.diag.max(1e-4)) as f32;
-    let ao_strength = cfg.ao.clamp(0.0, 0.95);
-    let taper = cfg.taper.clamp(0.0, 0.98);
-    let tip_alpha = (0.53 + (1.0 - taper) * 0.34).clamp(0.52, 0.90);
+    let ao_strength = cfg.ao;
+    let tip_alpha = (0.53 + (1.0 - cfg.taper) * 0.34).clamp(0.52, 0.90);
     let mut next_vi = 0u32;
 
     for layer in 1..=effective_layers {
@@ -1995,6 +1990,37 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
     ]))
 }
 
+/// `size` and `max_baked_triangles` have no fixed cap: the run must fit the working-memory budget
+/// (`--mem-mb`). Per px of size²: four kept RGB views and the 2x2 RGB grid, plus one view's colour,
+/// depth and coverage buffers while it is drawn. Per baked triangle: 3 vertices x (position 12 +
+/// normal 12 + uv 8 + colour 16 + index 4 B), held in the attribute arrays and again in the GLB.
+fn check_memory(cfg: &ShellConfig, source_triangles: usize) -> R<()> {
+    const VIEW_BYTES_PER_PX: f64 = (4 * 3 + 4 * 3 + 8) as f64;
+    const BYTES_PER_BAKED_TRIANGLE: f64 = (2 * 3 * 52) as f64;
+    let baked = if cfg.export_path.is_some() && cfg.export_mode == "baked-submesh" {
+        // the most export_baked_submesh keeps: layers cut to max_baked_triangles, at least one layer
+        let layers = cfg.layers.saturating_sub(1).max(1) as f64;
+        (source_triangles as f64 * layers)
+            .min(cfg.max_baked_triangles.max(source_triangles) as f64)
+    } else {
+        0.0
+    };
+    let px = cfg.cell_size as f64 * cfg.cell_size as f64;
+    let need = px * VIEW_BYTES_PER_PX + baked * BYTES_PER_BAKED_TRIANGLE;
+    let budget = system::mem_budget_bytes() as f64;
+    if need > budget {
+        let mb = |b: f64| b / (1 << 20) as f64;
+        return fail(&format!(
+            "shell: size {} px x {} px x {VIEW_BYTES_PER_PX} B + {baked:.0} baked triangles x {BYTES_PER_BAKED_TRIANGLE} B = {:.0} MB, over the {:.0} MB working-memory budget; lower size or max_baked_triangles, or raise --mem-mb",
+            cfg.cell_size,
+            cfg.cell_size,
+            mb(need),
+            mb(budget)
+        ));
+    }
+    Ok(())
+}
+
 pub fn execute(m: &Model, j: &J) -> R<J> {
     let started = std::time::Instant::now();
     let world = m.world(&m.rest);
@@ -2003,6 +2029,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let diag = (hi - lo).len().max(1e-4);
     let cfg = parse_config(j, diag)?;
     let geom = build_shell_geometry(m, &cfg)?;
+    check_memory(&cfg, geom.indices.len() / 3)?;
     let (views, cam_meta) = build_diagnostic_views(&geom, &cfg);
 
     let uniforms = ShellUniforms {
@@ -2584,21 +2611,36 @@ pub(crate) fn parse_shell_asset_meta(m: &Model) -> Option<ShellAssetMeta> {
             1.0
         }
     };
-    let coord_scale = num_f("coord_scale", (1.0 / rest_diag) as f32).clamp(1e-3, 100.0);
-    let layers = meta["layers"].opt_u(28).unwrap_or(28).clamp(1, 128);
+    // The asset's extras skip the request schema: the shell op's ranges apply, and a hand-edited
+    // value outside them is clamped and listed in the response.
+    let ranged = |k: &str, d: f32, lo: f32, hi: f32| -> f32 {
+        let v = num_f(k, d);
+        let used = v.clamp(lo, hi);
+        if used != v {
+            system::adjusted(
+                &format!("asset.extras.formframe_shell.{k}"),
+                J::Num(v as f64),
+                J::Num(used as f64),
+                "outside_shell_range",
+            );
+        }
+        used
+    };
+    let coord_scale = ranged("coord_scale", (1.0 / rest_diag) as f32, 1e-3, 100.0);
+    let layers = ranged("layers", 28.0, 1.0, 128.0) as usize;
     let seed = meta["seed"].opt_u(1337).unwrap_or(1337) as u32;
     let has_uv = meta["has_uv"].flag().unwrap_or(false);
 
     Some(ShellAssetMeta {
         layers,
-        length: num_f("length", 0.055).clamp(1e-4, 2.0),
-        density: num_f("density", 110.0).clamp(4.0, 512.0),
-        clump: num_f("clump", 0.45).clamp(0.0, 1.0),
-        taper: num_f("taper", 0.88).clamp(0.0, 0.99),
-        curl: num_f("curl", 0.22).clamp(-6.0, 6.0),
+        length: ranged("length", 0.055, 0.0, 4.0),
+        density: ranged("density", 110.0, 2.0, 512.0),
+        clump: ranged("clump", 0.45, 0.0, 1.0),
+        taper: ranged("taper", 0.88, 0.0, 0.99),
+        curl: ranged("curl", 0.22, -6.0, 6.0),
         flow: trip("flow", [0.0, -0.15, 0.22]),
         gravity: trip("gravity", [0.0, -0.55, 0.0]),
-        ao: num_f("ao", 0.72).clamp(0.0, 0.98),
+        ao: ranged("ao", 0.72, 0.0, 0.98),
         base_color: trip("base_color", [0.24, 0.16, 0.10]),
         tip_color: trip("tip_color", [0.76, 0.60, 0.40]),
         seed,
@@ -2647,35 +2689,35 @@ pub(crate) fn parse_shell_dynamics(
         cfg.enabled = j["enabled"].flag()?;
     }
     if j["stiffness_hz"] != J::Null {
-        cfg.stiffness_hz = (j["stiffness_hz"].f()? as f32).clamp(0.5, 30.0);
+        cfg.stiffness_hz = j["stiffness_hz"].f()? as f32;
     }
     if j["damping"] != J::Null {
-        cfg.damping = (j["damping"].f()? as f32).clamp(0.05, 2.0);
+        cfg.damping = j["damping"].f()? as f32;
     }
     if j["inertia_scale"] != J::Null {
-        cfg.inertia_scale = (j["inertia_scale"].f()? as f32).clamp(0.0, 5.0);
+        cfg.inertia_scale = j["inertia_scale"].f()? as f32;
     }
     if j["ang_inertia_scale"] != J::Null {
-        cfg.ang_inertia_scale = (j["ang_inertia_scale"].f()? as f32).clamp(0.0, 5.0);
+        cfg.ang_inertia_scale = j["ang_inertia_scale"].f()? as f32;
     }
     if j["max_bend"] != J::Null {
-        cfg.max_bend = (j["max_bend"].f()? as f32).clamp(0.0, 3.0);
+        cfg.max_bend = j["max_bend"].f()? as f32;
     }
     if j["wind"] != J::Null {
         let w = j["wind"].numbers::<3>()?;
         cfg.wind = [w[0] as f32, w[1] as f32, w[2] as f32];
     }
     if j["wind_gust"] != J::Null {
-        cfg.wind_gust = (j["wind_gust"].f()? as f32).clamp(0.0, 2.0);
+        cfg.wind_gust = j["wind_gust"].f()? as f32;
     }
     if j["wind_freq"] != J::Null {
-        cfg.wind_freq = (j["wind_freq"].f()? as f32).clamp(0.1, 15.0);
+        cfg.wind_freq = j["wind_freq"].f()? as f32;
     }
     if j["material_tint"] != J::Null {
-        cfg.material_tint = (j["material_tint"].f()? as f32).clamp(0.0, 1.0);
+        cfg.material_tint = j["material_tint"].f()? as f32;
     }
     if j["layers"] != J::Null {
-        cfg.layers = Some(j["layers"].u()?.clamp(1, 128));
+        cfg.layers = Some(j["layers"].u()?);
     }
     Ok(cfg)
 }

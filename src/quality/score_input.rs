@@ -26,6 +26,9 @@ pub(super) struct Setup {
     pub(super) clip: Clip,
     pub(super) cfg: J,
     pub(super) allow_fall: bool,
+    /// Interpenetration is the intended performance (stab, face buried in hands): pairs stay
+    /// listed in `mesh_penetrations` but are not rated and get no issues or patches.
+    pub(super) allow_penetration: bool,
     allow_bone_stretch: Vec<String>,
     pub(super) fps: f64,
     pub(super) n: usize,
@@ -59,16 +62,17 @@ impl Setup {
     pub(super) fn read(m: &Model, j: &J) -> R<Self> {
         let gate_mode = crate::gate::is_gate(j);
         let thresholds = load_thresholds(j)?;
-        let warn_of = |metric: &str, def: f64| thresholds[metric]["warn"].opt_f(def).unwrap_or(def);
+        // per-frame gate records start above a metric's warn bound; an unrated metric records none
+        let warn_of = |metric: &str| thresholds[metric]["warn"].opt_f(f64::INFINITY);
         let warn = Warns {
-            jitter: warn_of("jitter_m_s2", 150.0),
-            foot_slide: warn_of("foot_slide_cm", 1.0),
-            bone_length: warn_of("bone_length_change_pct", 1.5),
-            joint_limit: warn_of("joint_limit_excess_deg", 0.0),
-            floor_pen: warn_of("floor_penetration_cm", 1.0),
-            apparel_pen: warn_of("apparel_penetration_cm", 0.5),
-            reproj: warn_of("reproj_error_px", 12.0),
-            bone_dir: warn_of("bone_dir_error_deg", 12.0),
+            jitter: warn_of("jitter_m_s2")?,
+            foot_slide: warn_of("foot_slide_cm")?,
+            bone_length: warn_of("bone_length_change_pct")?,
+            joint_limit: warn_of("joint_limit_excess_deg")?,
+            floor_pen: warn_of("floor_penetration_cm")?,
+            apparel_pen: warn_of("apparel_penetration_cm")?,
+            reproj: warn_of("reproj_error_px")?,
+            bone_dir: warn_of("bone_dir_error_deg")?,
         };
         let clip = m.clip(j["clip"].s()?)?;
         let mut cfg = clip.qa.clone();
@@ -81,6 +85,7 @@ impl Setup {
             }
         }
         let allow_fall = qa_flag(j, &cfg, "allow_fall")?;
+        let allow_penetration = qa_flag(j, &cfg, "allow_penetration")?;
         let allow_bone_stretch = qa_opt(j, &cfg, "allow_bone_stretch")
             .list()?
             .iter()
@@ -163,6 +168,7 @@ impl Setup {
             clip,
             cfg,
             allow_fall,
+            allow_penetration,
             allow_bone_stretch,
             fps,
             n,
@@ -210,7 +216,7 @@ fn qa_opt(j: &J, cfg: &J, k: &str) -> J {
     }
 }
 
-pub(super) fn qa_flag(j: &J, cfg: &J, k: &str) -> R<bool> {
+fn qa_flag(j: &J, cfg: &J, k: &str) -> R<bool> {
     match qa_opt(j, cfg, k) {
         J::Null => Ok(false),
         v => v.flag(),

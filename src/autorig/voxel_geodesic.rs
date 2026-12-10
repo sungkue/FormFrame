@@ -112,14 +112,14 @@ pub fn point_segment_dist(p: V, a: V, b: V) -> f64 {
     (p - (a + d * t)).len()
 }
 
+/// `fields` is the number of bone distance fields the grid will carry (one f64 per cell each),
+/// the memory that bounds `voxel_res`.
 pub fn voxelize_meshes(
     verts_world: &[Vec<V>],
     tris: &[&[[usize; 3]]],
     voxel_res: usize,
+    fields: usize,
 ) -> R<VoxelGrid> {
-    if !(16..=96).contains(&voxel_res) {
-        return fail("voxel_res must be 16..=96");
-    }
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut all_tris = Vec::new();
@@ -146,11 +146,24 @@ pub fn voxelize_meshes(
     let cell = max_ext / (voxel_res as f64);
 
     let pad = 2usize;
+    let cap = (voxel_res + 6).max(8);
     let dims = [
-        ((ext[0] / cell).ceil() as usize + 2 * pad).clamp(8, voxel_res + 6),
-        ((ext[1] / cell).ceil() as usize + 2 * pad).clamp(8, voxel_res + 6),
-        ((ext[2] / cell).ceil() as usize + 2 * pad).clamp(8, voxel_res + 6),
+        ((ext[0] / cell).ceil() as usize + 2 * pad).clamp(8, cap),
+        ((ext[1] / cell).ceil() as usize + 2 * pad).clamp(8, cap),
+        ((ext[2] / cell).ceil() as usize + 2 * pad).clamp(8, cap),
     ];
+    let cells = dims.iter().map(|&d| d as f64).product::<f64>();
+    let need = fields as f64 * cells * 8.0;
+    let budget = crate::system::mem_budget_bytes() as f64;
+    // voxel_res up to the old maximum 96 is admitted as before; above it the estimate decides
+    if voxel_res > 96 && need > budget {
+        let mb = |b: f64| b / (1 << 20) as f64;
+        return fail(&format!(
+            "voxel_res {voxel_res}: {fields} bone fields x {cells:.0} cells x 8 B = {:.0} MB, over the {:.0} MB working-memory budget; lower voxel_res or raise --mem-mb",
+            mb(need),
+            mb(budget)
+        ));
+    }
     let origin = V(
         lo[0] - pad as f64 * cell,
         lo[1] - pad as f64 * cell,
@@ -557,7 +570,6 @@ pub fn bind_weights(
         return fail("no primary deforming bones");
     }
 
-    let power = falloff_power.clamp(1.0, 12.0);
     let (eps, max_ext) = match grid {
         Some(g) => (
             0.25 * g.cell,
@@ -646,22 +658,36 @@ pub fn bind_weights(
                 _ => 0.0,
             };
 
-            let mut raw = Vec::with_capacity(primary_indices.len() + twist_children.len());
-            for (k, &b_idx) in primary_indices.iter().enumerate() {
-                let d_euc = point_segment_dist(v, bones[b_idx].head, bones[b_idx].tail);
-                let d = match (mode, vox) {
-                    (BindingMode::Geodesic, Some(vx)) => {
-                        let dg = fields[k][vx];
-                        if dg.is_finite() {
-                            dg + vox_offset
-                        } else {
-                            10.0 * max_ext + d_euc
+            let ds: Vec<f64> = primary_indices
+                .iter()
+                .enumerate()
+                .map(|(k, &b_idx)| {
+                    let d_euc = point_segment_dist(v, bones[b_idx].head, bones[b_idx].tail);
+                    match (mode, vox) {
+                        (BindingMode::Geodesic, Some(vx)) => {
+                            let dg = fields[k][vx];
+                            if dg.is_finite() {
+                                dg + vox_offset
+                            } else {
+                                10.0 * max_ext + d_euc
+                            }
                         }
+                        _ => d_euc,
                     }
-                    _ => d_euc,
-                };
-                let w = 1.0 / (d + eps).powf(power);
-                raw.push((b_idx, w));
+                })
+                .collect();
+            let mut raw = Vec::with_capacity(primary_indices.len() + twist_children.len());
+            for (&b_idx, &d) in primary_indices.iter().zip(&ds) {
+                raw.push((b_idx, 1.0 / (d + eps).powf(falloff_power)));
+            }
+            let s: f64 = raw.iter().map(|x| x.1).sum();
+            if !(s > 0.0 && s.is_finite()) {
+                // a large power over/underflows f64; the same weights up to one common factor,
+                // taken relative to the nearest bone, stay in range
+                let near = ds.iter().copied().fold(f64::INFINITY, f64::min) + eps;
+                for (x, &d) in raw.iter_mut().zip(&ds) {
+                    x.1 = (near / (d + eps)).powf(falloff_power);
+                }
             }
 
             // Split twist source bone weight smoothly onto twist child bone
@@ -685,12 +711,8 @@ pub fn bind_weights(
             raw.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             raw.truncate(8);
             let sum: f64 = raw.iter().map(|x| x.1).sum();
-            if sum > 0.0 {
-                for x in &mut raw {
-                    x.1 /= sum;
-                }
-            } else {
-                raw.push((0, 1.0));
+            for x in &mut raw {
+                x.1 /= sum;
             }
             vert_weights.push(raw);
         }
@@ -781,7 +803,7 @@ mod tests {
             },
         ];
 
-        let grid = voxelize_meshes(&[verts.clone()], &[&tris], 48).unwrap();
+        let grid = voxelize_meshes(&[verts.clone()], &[&tris], 48, bones.len()).unwrap();
         let euc = bind_weights(
             Some(&grid),
             &bones,

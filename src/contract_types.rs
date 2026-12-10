@@ -1,4 +1,4 @@
-//! Shared zero-config tuning contract: ledger, probe, shader_contract and explore speak only these types.
+//! Shared types of probe, shader_contract, explore and the CLI fork-join layer.
 use crate::R;
 use crate::json::{J, arr, obj, st};
 use std::path::{Path, PathBuf};
@@ -39,17 +39,7 @@ pub struct MaskSpec {
     pub max_spill: f32,
 }
 
-/// Inferred from render pass / blend mode when nothing is declared.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PassTag {
-    OpaqueHero,
-    AdditiveDirectional,
-    AdditiveOmni,
-    AlphaVolume,
-    Background,
-}
-
-/// Empty `depth` / `mask_id` slices mean "buffer absent"; the probe then falls back to whole-frame checks.
+/// Empty `depth` / `mask_id` slices mean "buffer absent": the measurements that need them are left out.
 pub struct FrameAovView<'a> {
     pub width: u32,
     pub height: u32,
@@ -58,74 +48,40 @@ pub struct FrameAovView<'a> {
     pub mask_id: &'a [u16],
 }
 
+/// A measurement outside the range the request's `probe_thresholds` gave it; `code` is the measurement's name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeViolation {
     pub code: &'static str,
-    pub score: f32,
-    pub detail: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct SuggestedPatch {
-    pub param: String,
-    pub from: f32,
-    pub to: f32,
-    pub reason: String,
-}
-
+/// First-frame probe of a shot (`result.probe`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProbeReport {
+    /// (name, value) per measurement, 4 significant digits; one whose region this frame lacks is absent.
+    pub numbers: Vec<(&'static str, f64)>,
+    /// Filled only by `probe::judge`, from the request's thresholds.
     pub violations: Vec<ProbeViolation>,
-    /// At most 2.
-    pub suggested_patches: Vec<SuggestedPatch>,
+    /// Threshold names with no number on this frame (they produce no code).
+    pub unmeasured: Vec<String>,
 }
 
 impl ProbeReport {
-    pub fn is_ok(&self) -> bool {
-        self.violations.is_empty()
-    }
-    /// Silent pass: `{"probe":"ok"}`; otherwise `{"probe":{CODE: score}}` plus at most 2 patches when there are any.
+    /// `{"probe":{<name>: value, .., "codes": [..], "unmeasured": [..]}}`; the two lists only when non-empty.
     pub fn to_json(&self) -> J {
-        if self.is_ok() {
-            return obj([("probe", st("ok"))]);
+        let mut p = J::Obj(
+            self.numbers
+                .iter()
+                .map(|(k, v)| (k.to_string(), J::Num(*v)))
+                .collect(),
+        );
+        if !self.violations.is_empty() {
+            p["codes"] = arr(self.violations.iter().map(|v| st(v.code)));
         }
-        let patch = |p: &SuggestedPatch| {
-            obj([
-                ("param", st(&p.param)),
-                ("from", J::Num(p.from as f64)),
-                ("to", J::Num(p.to as f64)),
-                ("reason", st(&p.reason)),
-            ])
-        };
-        let mut out = obj([(
-            "probe",
-            J::Obj(
-                self.violations
-                    .iter()
-                    .map(|v| (v.code.to_owned(), J::Num(v.score as f64)))
-                    .collect(),
-            ),
-        )]);
-        if !self.suggested_patches.is_empty() {
-            out["suggested_patches"] = arr(self.suggested_patches.iter().take(2).map(patch));
+        if !self.unmeasured.is_empty() {
+            p["unmeasured"] = arr(self.unmeasured.iter().map(|n| st(n)));
         }
-        out
+        obj([("probe", p)])
     }
-}
-
-/// One finished single-shot render, recorded by the CLI layer after the probe ran.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RenderAttempt {
-    pub scene_key: String,
-    /// Hash of the scene / shader text with numeric literals masked: changes only when structure (formula, layers, layout) changes.
-    pub structure_hash: u64,
-    pub params: Vec<(String, f32)>,
-    /// Mean abs per-channel difference vs the previous frame of this scene, in [0,1]; None on the first render.
-    pub residual: Option<f32>,
-    /// Higher is better (visibility).
-    pub objective: f32,
-    /// Higher is worse (spill / chroma skew).
-    pub side_effect: f32,
 }
 
 /// Probe codes the author declared intentional (`--allow` / `"intent_allow"`), matched case-insensitively.
@@ -146,14 +102,6 @@ pub(crate) fn intent_allow(job: &J) -> Vec<String> {
     )
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum LedgerVerdict {
-    Proceed,
-    AutoEscalateExplore { axes: Vec<String>, reason: String },
-    SubJndLocked { best_step: u32, reason: String },
-    OscillationLocked { best_step: u32, reason: String },
-}
-
 /// Domains bind automatically: both methods default to "nothing declared", so callers fall back to inference.
 pub trait TunableDomain {
     fn params(&self) -> Vec<ParamSpec> {
@@ -172,7 +120,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// Parallel-worker isolation key (16 hex): scene stem + explicit `--scope`, else the sorted names of the params
-/// this worker overrides. Workers touching different parts of one scene never share ledger or sheet files.
+/// this worker overrides. Workers touching different parts of one scene never share explore sheets or cells.
 pub fn shard_id_hex(scene_stem: &str, scope: Option<&str>, axes: &[String]) -> String {
     let mut axes = axes.to_vec();
     axes.sort();

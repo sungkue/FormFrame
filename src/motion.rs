@@ -124,9 +124,13 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
     if units <= 0. {
         return fail("meters_per_unit must be positive");
     }
-    if times.len().saturating_mul(m.names.len()) > 1_000_000 {
-        return fail("pose data exceeds budget");
-    }
+    // the output poses and their export copy
+    crate::dynamics::check_track_size(
+        "retarget output poses (frames x bones)",
+        times.len() as f64 * m.names.len() as f64,
+        2 * std::mem::size_of::<Tr>(),
+        "shorten the output (source_range, cut, retime or fps)",
+    )?;
     let Calibration {
         fixed,
         swapped,
@@ -217,16 +221,25 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
     let mut poses = forward_poses(
         m, &base, &w, &tracks, &times, root, scale, automatic, &links, &chains,
     )?;
+    let sigma = j["rotation_sigma"].opt_f(if automatic {
+        (fps / 30.)
+            * (kept.len() as f64 / times.len() as f64)
+                .sqrt()
+                .clamp(1., 2.5)
+    } else {
+        0.
+    })?;
+    if j["rotation_sigma"] == J::Null && sigma > 0. {
+        crate::system::adjusted(
+            "rotation_sigma",
+            J::Null,
+            J::Num(sigma),
+            "auto_mapping_smoothing",
+        );
+    }
     crate::timeline::smooth_rotations(
         &mut poses,
-        j["rotation_sigma"].opt_f(if automatic {
-            (fps / 30.)
-                * (kept.len() as f64 / times.len() as f64)
-                    .sqrt()
-                    .clamp(1., 2.5)
-        } else {
-            0.
-        })?,
+        sigma,
         edit["hit_frame"].u().ok(),
         j["hit_protect"].opt_u(if automatic { 0 } else { 1 })?,
     )?;
@@ -242,18 +255,28 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         preserve,
     );
     let qa_cfg = crate::input_doc(j, "config")?;
-    let floor = qa_cfg["floor_y"].opt_f(lowest(m, &w))?;
+    let (floor, floor_rule) = if qa_cfg["floor_y"] == J::Null {
+        (lowest(m, &w), "calibration_pose_mesh_min_y")
+    } else {
+        (qa_cfg["floor_y"].f()?, "config.floor_y")
+    };
     let mut qa = obj([("fps", J::Num(fps)), ("floor_y", J::Num(floor))]);
+    let mut tell_held = None;
     if let Some(count) = tell {
         qa["tell_frames"] = num(count);
         // The game owns the anticipation interval. Keep its authored preparation pose until the strike begins.
-        if count > 0 && count < poses.len() {
+        if count > 0 && count < poses.len() && j["hold_tell_pose"] != J::Bool(false) {
             let ready = poses[count].clone();
             let source = times[count];
             for frame in 0..count {
                 poses[frame].clone_from(&ready);
                 times[frame] = source;
             }
+            let held = arr([num(0), num(count - 1)]);
+            if j["hold_tell_pose"] == J::Null {
+                crate::system::adjusted("hold_tell_pose", J::Null, held.clone(), "tell_pose_held");
+            }
+            tell_held = Some(held);
         }
     }
     if event != J::Null {
@@ -399,7 +422,13 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         ("max_floor_lift_model_units", J::Num(max_lift)),
         ("max_contact_error_model_units", J::Num(residual)),
         ("contacts_reached", J::Bool(feet_miss.frames.is_empty())),
+        ("rotation_sigma", J::Num(sigma)),
+        ("floor_y", J::Num(floor)),
+        ("floor_rule", st(floor_rule)),
     ]);
+    if let Some(held) = tell_held {
+        result["tell_held_frames"] = held;
+    }
     if let Some(frames) = feet_miss.ranges() {
         result["max_contact_deficit_model_units"] = J::Num(feet_miss.max);
         result["unreachable_contact_frames"] = st(&frames);
@@ -476,8 +505,8 @@ fn load_motion(m: &Model, j: &J) -> R<MotionSource> {
     };
     drop(bytes);
     let n = tracks.values().next().ok_or("no joints")?.len();
-    if n == 0 || n > 36001 || tracks.values().any(|v| v.len() != n) || meta["frames"].opt_u(n)? != n
-    {
+    // source rows are bounded by the 24 MB read above; output memory is checked against the budget
+    if n == 0 || tracks.values().any(|v| v.len() != n) || meta["frames"].opt_u(n)? != n {
         return fail("inconsistent frame count");
     }
     let srcfps = rate(&meta["fps"], j["source_fps"].opt_f(30.)?)?;

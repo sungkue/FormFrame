@@ -438,21 +438,15 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
     let mut max_used: f64 = 0.0;
     let mut old_misses = 0.0;
     let mut new_misses = 0.0;
-    let mut morph = false;
     let simplified_nodes: BTreeSet<_> = group.keys().copied().collect();
     for (node, meshes) in group {
         let mid = m.doc["nodes"].items()?[node]["mesh"].u()?;
         let mut data = m.doc["meshes"].items()?[mid].clone();
-        if let J::Obj(map) = &mut data
-            && map.remove("weights").is_some()
-        {
-            morph = true;
+        if let J::Obj(map) = &mut data {
+            map.remove("weights");
         }
         if let J::Arr(prims) = &mut data["primitives"] {
             for (mesh, prim) in meshes.iter().zip(prims.iter_mut()) {
-                if prim["targets"] != J::Null {
-                    morph = true;
-                }
                 let mut g = Geometry::read(m, mesh, prim, !mesh.binds.is_empty())?;
                 g.attrs.retain(|a| a.target.is_none());
                 g.normals = mesh.normals.clone();
@@ -508,8 +502,15 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
                     ("acmr_after", J::Num(ca)),
                 ]));
                 g.compact();
-                if let J::Obj(map) = prim {
-                    map.remove("targets");
+                if let J::Obj(map) = prim
+                    && map.remove("targets").is_some()
+                {
+                    crate::system::adjusted(
+                        "input.targets",
+                        st("present"),
+                        J::Null,
+                        "dropped_by_remesh",
+                    );
                 }
                 g.write(&mut doc, &mut bin, prim)?;
             }
@@ -531,14 +532,23 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         }
     }
     if let J::Arr(animations) = &mut doc["animations"] {
-        for animation in animations {
+        for (ai, animation) in animations.iter_mut().enumerate() {
             if let J::Arr(channels) = &mut animation["channels"] {
+                let before = channels.len();
                 channels.retain(|channel| {
                     channel["target"]["path"].s().ok() != Some("weights")
                         || !channel["target"]["node"]
                             .u()
                             .is_ok_and(|id| simplified_nodes.contains(&id))
                 });
+                if channels.len() < before {
+                    crate::system::adjusted(
+                        &format!("input.animations.{ai}.channels"),
+                        num(before),
+                        num(channels.len()),
+                        "dropped_by_remesh",
+                    );
+                }
             }
             let used: BTreeSet<_> = animation["channels"]
                 .items()?
@@ -570,11 +580,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         old_misses / after as f64,
         new_misses / after as f64
     );
-    let mut warnings = if morph {
-        vec![st("Morph targets were removed")]
-    } else {
-        vec![]
-    };
+    let mut warnings = Vec::<J>::new();
     let reach = crate::dynamics::Convergence {
         error: over as f64,
         tolerance: 0.,

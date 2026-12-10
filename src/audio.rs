@@ -45,6 +45,11 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
         ));
     }
     let sensitivity = j["sensitivity"].opt_f(1.)?;
+    let (prior, prior_bpm) = (
+        j["tempo_prior_weight"].opt_f(0.12)?,
+        j["tempo_prior_bpm"].opt_f(120.)?,
+    );
+    let peak_ratio = j["energy_peak_ratio"].opt_f(0.55)?;
     let bar = j["beats_per_bar"].opt_u(4)?;
     let window: [f64; N] =
         std::array::from_fn(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / N as f64).cos());
@@ -142,7 +147,7 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
                     + 0.4 * (flux[p + lag - 1] + flux.get(p + lag + 1).copied().unwrap_or(0.)));
         }
         let bpm = 60. / (lag as f64 * DT);
-        let score = sum / (1. + 0.12 * (bpm / 120.).log2().abs());
+        let score = sum / (1. + prior * (bpm / prior_bpm).log2().abs());
         if score > winner.1 {
             winner = (lag, score);
         }
@@ -218,7 +223,7 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
                 .sum::<f64>()
         })
         .collect::<Vec<_>>();
-    let cutoff = loud.iter().copied().fold(0., f64::max) * 0.55;
+    let cutoff = loud.iter().copied().fold(0., f64::max) * peak_ratio;
     let impacts = peaks
         .iter()
         .zip(loud)

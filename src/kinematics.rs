@@ -86,14 +86,21 @@ impl ReachMiss {
     pub(crate) fn ranges(&self) -> Option<String> {
         (!self.frames.is_empty()).then(|| crate::gate::merge_frames(&self.frames))
     }
-    /// `unreachable_deficit_m` / `unreachable_frames` on an `ik_report` row (shot, clip-edit and
-    /// retarget `ik_targets`, clip-edit `keyposes[].ik`) and its result warning.
-    pub(crate) fn report(&self, row: &mut J, what: &str) -> Option<String> {
+    /// `target_reached` (no frame clamped) on an `ik_report` row (shot, clip-edit and retarget
+    /// `ik_targets`, clip-edit `keyposes[].ik` and `reach_ik`); when clamped also
+    /// `unreachable_deficit_m` / `unreachable_frames`. Returns the frame ranges when clamped.
+    pub(crate) fn fill(&self, row: &mut J) -> Option<String> {
+        row["target_reached"] = J::Bool(self.frames.is_empty());
         let frames = self.ranges()?;
         row["unreachable_deficit_m"] = J::Num(self.max);
         row["unreachable_frames"] = st(&frames);
+        Some(frames)
+    }
+    /// [`Self::fill`] plus a result warning line repeating the numbers.
+    pub(crate) fn report(&self, row: &mut J, what: &str) -> Option<String> {
+        let frames = self.fill(row)?;
         Some(format!(
-            "{what}: target out of reach by up to {:.4} m on frames {frames}; the chain was clamped at full extension or its fold limit (no bone stretch), so move the target or the actor",
+            "{what}: target out of reach by up to {:.4} m on frames {frames}; the chain was clamped at full extension or its fold limit (no bone stretch)",
             self.max
         ))
     }

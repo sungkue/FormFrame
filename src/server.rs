@@ -260,7 +260,7 @@ pub fn print_response(j: &J, res: J) -> R<()> {
                 / 1e6
         );
     }
-    println!("{}", res.dump());
+    println!("{}", shaped(&res).dump());
     if let Ok(code) = res["result"]["exit_code"].u()
         && j["op"].s().ok() == Some("forma")
         && code != 0
@@ -271,6 +271,25 @@ pub fn print_response(j: &J, res: J) -> R<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+/// The response as printed: a non-integer keeps its value when 10 significant digits hold it
+/// exactly (1500000.125); otherwise one that is exactly an f32 prints as that f32's shortest form
+/// (2.2199999690055847 -> 2.22) and any other rounds to 10 significant digits; -0 prints as 0.
+fn shaped(j: &J) -> J {
+    match j {
+        J::Num(x) if *x == 0. => J::Num(0.),
+        J::Num(x) if x.fract() != 0. => {
+            let sig10 = format!("{x:.9e}").parse().unwrap_or(*x);
+            J::Num(if sig10 != *x && (*x as f32) as f64 == *x {
+                (*x as f32).to_string().parse().unwrap_or(*x)
+            } else {
+                sig10
+            })
+        }
+        J::Arr(a) => J::Arr(a.iter().map(shaped).collect()),
+        J::Obj(o) => J::Obj(o.iter().map(|(k, v)| (k.clone(), shaped(v))).collect()),
+        other => other.clone(),
+    }
 }
 struct CacheEntry {
     path: PathBuf,
@@ -483,17 +502,8 @@ impl Runtime {
             }
             let runtime = self.clone();
             let job = j.clone();
+            crate::validate::fresh_output(j)?;
             let output = crate::jobs::planned(j)?;
-            if j["dry_run"] != J::Bool(true)
-                && output.s().is_ok_and(|p| Path::new(p).exists())
-                && !(op == "shot" && j["format"].s().ok() == Some("png_seq"))
-                && !(op == "undo" && j["in_place"] == J::Bool(true))
-            {
-                return fail(&format!(
-                    "output already exists: {}; choose a new output path",
-                    output.s()?
-                ));
-            }
             let lane = crate::jobs::lane(j);
             return self
                 .jobs
@@ -520,7 +530,8 @@ impl Runtime {
             self.evaluate(j, false)
         }
     }
-    /// `metrics.cache`: size, entry count, evictions and byte budget of every cache kept between requests.
+    /// `metrics.cache`: size, entry count, evictions and byte budget of every cache kept between
+    /// requests; a field that is 0 is left out.
     fn cache_metrics(&self) -> J {
         let mut out = obj([]);
         for (name, u) in [
@@ -528,10 +539,16 @@ impl Runtime {
             ("gpu_resident", crate::gpu::resident_cache::usage()),
             ("job_history", self.jobs.usage()),
         ] {
-            out[&format!("{name}_bytes")] = num(u.bytes);
-            out[&format!("{name}_entries")] = num(u.entries);
-            out[&format!("{name}_evictions")] = J::Num(u.evictions as f64);
-            out[&format!("{name}_budget_bytes")] = num(u.budget);
+            for (field, n) in [
+                ("bytes", u.bytes as f64),
+                ("entries", u.entries as f64),
+                ("evictions", u.evictions as f64),
+                ("budget_bytes", u.budget as f64),
+            ] {
+                if n != 0. {
+                    out[&format!("{name}_{field}")] = J::Num(n);
+                }
+            }
         }
         out
     }
@@ -595,6 +612,10 @@ impl Runtime {
             crate::validate::inputs(job, &Default::default())?;
         }
         crate::validate::pre_run(job)?;
+        // a batch owns its step outputs (receipts, cached versions); its dry run must not refuse them
+        if !in_batch {
+            crate::validate::fresh_output(job)?;
+        }
         let fast = (dry && !dry_trajectory) || def.is_some_and(|d| d.fast);
         // slots here and the GPU lease further down read the same lane
         let lane = crate::jobs::lane(job);
@@ -752,12 +773,18 @@ impl Runtime {
         Ok(result)
     }
 }
+/// The reply to a `--standalone` request: printed once by its caller, no log line.
 pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
-    reply(j, runtime, sync_warn_s).0
+    reply(j, runtime, sync_warn_s, false).0
 }
 /// The reply to `j` and, for a synchronous request, its finished record, off the job list until
-/// `undelivered` puts it back.
-fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::Finished>) {
+/// `undelivered` puts it back. `log`: the serve loop's JSONL lines on stderr.
+fn reply(
+    j: &J,
+    runtime: &Runtime,
+    sync_warn_s: f64,
+    log: bool,
+) -> (J, Option<crate::jobs::Finished>) {
     let op = j["op"].s().unwrap_or("?");
     let job_control = crate::ops::lookup(op)
         .and_then(|o| o.def())
@@ -781,13 +808,15 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
     {
         // before the run: the caller of a synchronous request sees nothing until it ends
         t.note("metrics", obj([("warnings", estimated.clone())]));
-        let started = obj([
-            ("op", st(op)),
-            ("job_id", t.job_id()),
-            ("status", st("running")),
-            ("warnings", estimated.clone()),
-        ]);
-        eprintln!("{}", started.dump());
+        if log {
+            let started = obj([
+                ("op", st(op)),
+                ("job_id", t.job_id()),
+                ("status", st("running")),
+                ("warnings", estimated.clone()),
+            ]);
+            eprintln!("{}", started.dump());
+        }
     }
     system::begin(synchronous);
     // untracked (a full registry) keeps the context of whatever runs it
@@ -796,6 +825,7 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
         .map(|t| t.context())
         .or_else(system::context);
     let result = system::with_context(context, || runtime.submit(j));
+    let adjusted = system::take_adjusted();
     let mut metrics = system::end();
     let mut response = obj([]);
     match result {
@@ -819,25 +849,30 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
                 .expect("metrics warnings array");
         }
     }
-    let mut log = obj([("op", st(op)), ("error", response["error"].clone())]);
-    if synchronous
-        && sync_warn_s > 0.0
-        && let Ok(wall) = metrics["wall_s"].f()
-        && wall >= sync_warn_s
-    {
-        // a long request holds only its own connection; what it costs is its caller's wait
-        let warning = st(&format!(
-            "synchronous request took {wall:.2}s; light requests ran beside it, its caller waited all of it. For long work use async: true and job-wait; a synchronous request whose client timed out still finishes and leaves its result in job-list"
-        ));
-        metrics["warnings"]
-            .push(warning.clone())
-            .expect("metrics warnings array");
-        log["warning"] = warning;
+    let cache = runtime.cache_metrics();
+    if cache != obj([]) {
+        metrics["cache"] = cache;
     }
-    metrics["cache"] = runtime.cache_metrics();
-    log["metrics"] = metrics.clone();
-    eprintln!("{}", log.dump());
+    if log {
+        let mut line = obj([
+            ("op", st(op)),
+            ("error", response["error"].clone()),
+            ("metrics", metrics.clone()),
+        ]);
+        // the reply carries wall_s; the log names a request that held its caller this long
+        if synchronous
+            && sync_warn_s > 0.0
+            && let Ok(wall) = metrics["wall_s"].f()
+            && wall >= sync_warn_s
+        {
+            line["warning"] = st(&format!("synchronous request took {wall:.2}s"));
+        }
+        eprintln!("{}", line.dump());
+    }
     response["metrics"] = metrics;
+    if !adjusted.is_empty() {
+        response["adjusted"] = arr(adjusted);
+    }
     let finished = tracked.map(|t| t.finish(&response));
     (response, finished)
 }
@@ -916,7 +951,7 @@ pub fn serve(
             let _permit = permit;
             let mut f = client;
             let (res, finished) = match read_frame(&mut f) {
-                Ok(job) => reply(&job, &runtime, sync_warn_s),
+                Ok(job) => reply(&job, &runtime, sync_warn_s, true),
                 Err(e) => (obj([("error", st(&e.to_string()))]), None),
             };
             if let Err(e) = write_frame(&mut f, &res)
@@ -940,7 +975,7 @@ pub fn serve(
             std::thread::Builder::new().spawn(move || {
                 let _permit = permit;
                 let (res, finished) = match read_frame(&mut client) {
-                    Ok(job) => reply(&job, &runtime, sync_warn_s),
+                    Ok(job) => reply(&job, &runtime, sync_warn_s, true),
                     Err(e) => (obj([("error", st(&e.to_string()))]), None),
                 };
                 if let Err(e) = write_frame(&mut client, &res)
@@ -1059,7 +1094,7 @@ mod tests {
                 }
             });
             let long = parse(br#"{"op":"steps","steps":100000}"#)?;
-            let (canceled, finished) = reply(&long, &rt, 0.0);
+            let (canceled, finished) = reply(&long, &rt, 0.0, false);
             let seen = watcher.join().unwrap()?;
             assert_eq!(seen["op"], st("steps"));
             assert_ne!(canceled["error"], J::Null, "{}", canceled.dump());
@@ -1068,7 +1103,7 @@ mod tests {
             let all = r#"{"op":"job-list"}"#;
             assert!(control(all)?["jobs"].items()?.is_empty());
 
-            let (done, finished) = reply(&parse(br#"{"op":"steps","steps":1}"#)?, &rt, 0.0);
+            let (done, finished) = reply(&parse(br#"{"op":"steps","steps":1}"#)?, &rt, 0.0, false);
             assert_eq!(done["result"], st("ran"));
             finished
                 .expect("a synchronous request is tracked")
@@ -1081,6 +1116,19 @@ mod tests {
             assert_eq!(status["result"], st("ran"));
             Ok(())
         })
+    }
+    #[test]
+    fn printed_numbers_keep_the_precision_they_carry() {
+        let printed = |x: f64| shaped(&J::Num(x)).dump();
+        assert_eq!(printed(2.22f32 as f64), "2.22");
+        assert_eq!(printed((1.0f32 / 3.0) as f64), "0.33333334");
+        assert_eq!(printed(1500000.125), "1500000.125");
+        assert_eq!(printed(1500000.123), "1500000.123");
+        assert_eq!(printed(1.0 / 3.0), "0.3333333333");
+        assert_eq!(printed(0.1 + 0.2), "0.3");
+        assert_eq!(printed(12345678901234.0), "12345678901234");
+        let nested = parse(br#"{"a":[-0.0,2.5,{"b":-0}]}"#).unwrap();
+        assert_eq!(shaped(&nested).dump(), r#"{"a":[0,2.5,{"b":0}]}"#);
     }
     #[test]
     fn pipe_suffix_validation() {
