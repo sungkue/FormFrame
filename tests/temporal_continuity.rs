@@ -907,10 +907,22 @@ fn proximity_triggers_events_lights_and_emission() {
     assert_eq!(exit.get("kind").as_str(), "exit");
     assert_eq!(exit.get("frame").as_f64(), 22.);
     let file = read_json(&dir.join("events.json"));
-    assert_eq!(
+    // the file carries every digit, the reply 6 significant
+    fn same(a: &Val, b: &Val) -> bool {
+        match (a, b) {
+            (Val::Num(x), Val::Num(y)) => (x - y).abs() <= 1e-5 * x.abs().max(1e-3),
+            (Val::Arr(x), Val::Arr(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
+            (Val::Obj(x), Val::Obj(y)) => {
+                x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q)))
+            }
+            _ => a == b,
+        }
+    }
+    assert!(
+        same(file.get("events"), res.get("events")),
+        "events_out == result.events: {:?} vs {:?}",
         file.get("events"),
-        res.get("events"),
-        "events_out == result.events"
+        res.get("events")
     );
     assert_eq!(file.get("start_frame").as_f64(), 0.);
     for e in events {
@@ -935,12 +947,12 @@ fn proximity_triggers_events_lights_and_emission() {
     let ev = late.get("events").as_arr();
     assert_eq!(ev.len(), 2, "{ev:?}");
     assert_eq!(ev[0].get("frame").as_f64(), 11.);
-    assert!((ev[0].get("time_s").as_f64() - 11. / 30.).abs() < 1e-9);
-    assert!((ev[0].get("video_s").as_f64() - 1. / 30.).abs() < 1e-9, "{ev:?}");
-    assert!((ev[1].get("video_s").as_f64() - 12. / 30.).abs() < 1e-9, "{ev:?}");
+    assert!((ev[0].get("time_s").as_f64() - 11. / 30.).abs() < 1e-6);
+    assert!((ev[0].get("video_s").as_f64() - 1. / 30.).abs() < 1e-6, "{ev:?}");
+    assert!((ev[1].get("video_s").as_f64() - 12. / 30.).abs() < 1e-6, "{ev:?}");
     let late_file = read_json(&dir.join("events_late.json"));
     assert_eq!(late_file.get("start_frame").as_f64(), 10.);
-    assert_eq!(late_file.get("events"), late.get("events"));
+    assert!(same(late_file.get("events"), late.get("events")), "{late_file:?} vs {late:?}");
 
     // Starting inside the radius fires enter at frame 0 unless ignore_start_inside, which arms
     // the trigger only after the point first leaves (here it never comes back).

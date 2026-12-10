@@ -1550,7 +1550,7 @@ def wave_ten(folder,send):
     for i,row in enumerate(detail["per_frame"]):
         assert row["frame"]==row["source_frame"]==i
         for name,v in row["panels"].items():
-            assert 0<=v["iou_pct"]<=100 and abs(math.hypot(*v["shift_xy_px"])-v["shift_px"])<1e-7
+            assert 0<=v["iou_pct"]<=100 and abs(math.hypot(*v["shift_xy_px"])-v["shift_px"])<2e-3  # reply numbers carry 6 significant digits
             if i==0: assert abs(v["shift_px"]-detail["per_panel"][name]["f0_shift_px"])<1e-7
             shifts.append(v["shift_px"])
     assert abs(max(shifts)-validated["metrics"]["silhouette_shift_px"]["value"])<1e-7
@@ -2011,7 +2011,9 @@ def wave14_parallel_concurrency(folder):
             # the serve log names the wall time; the reply carries the number alone
             expected = f"synchronous request took {m['wall_s']:.2f}s"
             assert m["server_pid"] == servers[1].pid, m
-            assert any(row["metrics"] == m and row["warning"] == expected for row in logs), logs
+            # the log line carries every digit, the reply 6 significant
+            close = lambda a, b: (a.keys() == b.keys() and all(close(a[k], b[k]) for k in a)) if isinstance(a, dict) else (math.isclose(a, b, rel_tol=1e-5, abs_tol=1e-3) if isinstance(a, float) or isinstance(b, float) else a == b)
+            assert any(close(row["metrics"], m) and row["warning"] == expected for row in logs), logs
 
         if sys.platform == "win32":
             # Keep the slow job running until the wait-any reply, independent of CPU or disk speed.

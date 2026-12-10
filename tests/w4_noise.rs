@@ -176,5 +176,6 @@ fn adjusted_rows_keep_their_exact_numbers() {
     assert_eq!(n(-0.0), "0");
     assert_eq!(n(603979776.0), "603979776");
     assert_eq!(n(14.720371900796392), "14.7204");
-    assert_eq!(n(1234567890.5), "1.23457e9");
+    // never coarser than 0.001: a far position keeps its value
+    assert_eq!(n(1234567890.5), "1234567890.5");
 }
