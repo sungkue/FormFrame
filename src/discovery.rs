@@ -176,9 +176,11 @@ fn domain_of(op: &crate::ops::Op) -> Option<&'static DomainSpec> {
     }
 }
 
+/// Edit distance where swapping two neighbours (`rwa`/`raw`) counts as one edit.
 fn edit_distance(a: &str, b: &str) -> usize {
     let ab: Vec<char> = a.chars().collect();
     let bb: Vec<char> = b.chars().collect();
+    let mut before = vec![0usize; bb.len() + 1];
     let mut prev: Vec<usize> = (0..=bb.len()).collect();
     let mut cur = vec![0usize; bb.len() + 1];
     for (i, &ca) in ab.iter().enumerate() {
@@ -186,33 +188,71 @@ fn edit_distance(a: &str, b: &str) -> usize {
         for (j, &cb) in bb.iter().enumerate() {
             let cost = usize::from(ca != cb);
             cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+            if i > 0 && j > 0 && ca == bb[j - 1] && ab[i - 1] == cb {
+                cur[j + 1] = cur[j + 1].min(before[j - 1] + 1);
+            }
         }
+        std::mem::swap(&mut before, &mut prev);
         std::mem::swap(&mut prev, &mut cur);
     }
     prev[bb.len()]
+}
+
+/// Up to three names close to `query`, best first: equal ignoring case and `._-`,
+/// then substring, then edit distance capped at a third of the query length.
+pub fn suggest<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, '.' | '_' | '-'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let q = norm(query);
+    let q_len = q.chars().count();
+    let cap = (q_len / 3).max(1);
+    let mut ranked: Vec<(usize, usize, usize, &'a str)> = candidates
+        .into_iter()
+        .filter_map(|cand| {
+            let c = norm(cand);
+            let shorter = q_len.min(c.chars().count());
+            if c == q {
+                Some((0, 0, cand.len(), cand))
+            } else if shorter >= 3 && (c.contains(&q) || q.contains(&c)) {
+                Some((1, 0, cand.len(), cand))
+            } else {
+                let d = edit_distance(&q, &c);
+                (d <= cap).then_some((2, d, cand.len(), cand))
+            }
+        })
+        .collect();
+    ranked.sort();
+    ranked.dedup_by_key(|r| r.3);
+    ranked.into_iter().take(3).map(|r| r.3).collect()
 }
 
 pub fn suggest_closest<'a>(
     query: &str,
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
-    let q_lower = query.to_ascii_lowercase();
-    let mut best: Option<(usize, &'a str)> = None;
-    let mut substr_match: Option<&'a str> = None;
-    for cand in candidates {
-        let c_lower = cand.to_ascii_lowercase();
-        if q_lower.len() >= 3
-            && (c_lower.contains(&q_lower) || q_lower.contains(&c_lower))
-            && substr_match.is_none_or(|prev| cand.len() < prev.len())
-        {
-            substr_match = Some(cand);
-        }
-        let d = edit_distance(&q_lower, &c_lower);
-        if d <= 3 && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, cand));
-        }
+    suggest(query, candidates).first().copied()
+}
+
+/// Suffix for a failed name lookup: close names, then a short list of what exists.
+pub(crate) fn name_help<'a>(query: &str, names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.into_iter().collect();
+    let close = suggest(query, names.iter().copied());
+    let mut msg = String::new();
+    if !close.is_empty() {
+        let quoted: Vec<String> = close.iter().map(|c| format!("'{c}'")).collect();
+        msg.push_str(&format!("; did you mean {}?", quoted.join(", ")));
     }
-    best.map(|(_, c)| c).or(substr_match)
+    let shown = names.len().min(8);
+    msg.push_str(&match names.len() {
+        0 => "; none are defined".to_owned(),
+        n if n > shown => format!("; available: {} … ({n} total)", names[..shown].join(", ")),
+        _ => format!("; available: {}", names.join(", ")),
+    });
+    msg
 }
 
 /// L1 discovery: compact (<= 2 KB) overview of the 6 domains, their ops and workflows, and the next commands.

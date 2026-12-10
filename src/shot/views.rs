@@ -226,7 +226,11 @@ impl Subject {
         let Scene { actors, fp_cfg, .. } = scene;
         let subj_idx = j["camera"]["subject_actor"].opt_u(0)?;
         if subj_idx >= actors.len() {
-            return fail("camera.subject_actor out of range");
+            return fail(&format!(
+                "camera.subject_actor out of range: got {subj_idx}, the shot has {} actors (0..={})",
+                actors.len(),
+                actors.len().saturating_sub(1)
+            ));
         }
         let fp_rig_info = if fp_cfg.active || fp_cfg.show_gizmo || !fp_cfg.hide_meshes.is_empty() {
             let (fp_bone, fp_is_eye) = camera::resolve_fp_bone(&actors[subj_idx].model, &fp_cfg)?;
@@ -360,7 +364,10 @@ impl Views {
         let sh_idx_opt = if j["camera"]["shoulder_actor"] != J::Null {
             let idx = j["camera"]["shoulder_actor"].u()?;
             if idx >= actors.len() {
-                return fail("camera.shoulder_actor out of range");
+                return fail(&format!(
+                    "camera.shoulder_actor out of range: got {idx}, the shot has {} actors",
+                    actors.len()
+                ));
             }
             Some(idx)
         } else if actors.len() > 1 && subj_idx == 0 {

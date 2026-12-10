@@ -654,10 +654,16 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     }
     let output = Path::new(j["output"].s()?);
     if (auto || bake_keys) && output.exists() {
-        return fail("output already exists");
+        return fail(&format!(
+            "output already exists: {}; choose a new output path",
+            output.display()
+        ));
     }
     if bake_keys && output.with_extension("reach_keys.json").exists() {
-        return fail("sidecar already exists");
+        return fail(&format!(
+            "sidecar already exists: {}; choose a new output path",
+            output.with_extension("reach_keys.json").display()
+        ));
     }
     let mut spec = j["reach_ik"].clone();
     let mut corrections = Vec::new();

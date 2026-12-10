@@ -38,8 +38,11 @@ fn fft(a: &mut [(f64, f64); N]) {
 fn analyze(mut reader: impl Read, j: &J) -> R<J> {
     let fps = crate::tracks::rate(&j["fps"], 30.)?;
     let (min, max) = (j["min_bpm"].opt_f(60.)?, j["max_bpm"].opt_f(200.)?);
-    if min <= 0. || min >= max || max > 60. / (2. * DT) {
-        return fail("invalid BPM range");
+    let cap = 60. / (2. * DT);
+    if min <= 0. || min >= max || max > cap {
+        return fail(&format!(
+            "invalid BPM range: got min_bpm {min}, max_bpm {max}; need 0 < min_bpm < max_bpm <= {}", cap.floor()
+        ));
     }
     let sensitivity = j["sensitivity"].opt_f(1.)?;
     let bar = j["beats_per_bar"].opt_u(4)?;

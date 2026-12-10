@@ -222,7 +222,9 @@ fn graph(steps: &[J]) -> R<Vec<std::collections::BTreeSet<String>>> {
     for s in steps {
         let id = part(s["id"].s()?)?;
         if !ids.insert(id.to_lowercase()) {
-            return fail("duplicate step id");
+            return fail(&format!(
+                "duplicate step id '{id}' (ids are case-insensitive); rename one of the steps"
+            ));
         }
         let mut deps = dependencies(s);
         if s["only_if_pass"] != J::Null {
@@ -237,9 +239,21 @@ fn graph(steps: &[J]) -> R<Vec<std::collections::BTreeSet<String>>> {
             );
         }
         for d in &deps {
-            let background = seen
-                .get(d.as_str())
-                .ok_or_else(|| format!("unknown previous step @{d}"))?;
+            let background = seen.get(d.as_str()).ok_or_else(|| {
+                let all = steps.iter().filter_map(|s| s["id"].s().ok());
+                if d == id {
+                    format!("step {id}: a step cannot reference itself (@{d})")
+                } else if all.clone().any(|other| other == d.as_str()) {
+                    format!(
+                        "step {id}: unknown previous step @{d}: '{d}' is defined later; a step can only reference steps above it, so move '{d}' before '{id}'"
+                    )
+                } else {
+                    format!(
+                        "step {id}: unknown previous step @{d}{}",
+                        crate::discovery::name_help(d, all)
+                    )
+                }
+            })?;
             if *background && s["async"] != J::Bool(true) {
                 return fail(&format!(
                     "synchronous step cannot depend on async step @{d}"
@@ -259,7 +273,11 @@ fn unique_actions(j: &J) -> R<&[J]> {
             part(action["version"].s()?)?.to_lowercase(),
         );
         if !actions.insert(key) {
-            return fail("duplicate action/version");
+            return fail(&format!(
+                "duplicate action/version {}/{} (case-insensitive); give one a new version",
+                action["name"].s()?,
+                action["version"].s()?
+            ));
         }
     }
     j["actions"].items()
@@ -701,11 +719,16 @@ fn step_run(
     if step["output_json"] != J::Null {
         return fail("batch assigns intermediate output paths");
     }
-    if dry || (blocked && allow_queue) {
-        crate::validate::request_template(&step)?;
+    let checked = if dry || (blocked && allow_queue) {
+        crate::validate::request_template(&step)
     } else {
-        crate::validate(&step)?;
-    }
+        crate::validate(&step)
+    };
+    checked.map_err(|e| {
+        let name = action["name"].s().unwrap_or("?");
+        let version = action["version"].s().unwrap_or("?");
+        format!("{name}/{version}/{id}: {e}")
+    })?;
     let mut entry = obj([
         ("product", pathval(&product)),
         (
@@ -934,6 +957,21 @@ mod tests {
                 .to_string()
                 .contains("synchronous step cannot depend on async step @video")
         );
+        Ok(())
+    }
+    #[test]
+    fn step_reference_errors_tell_typo_from_order_and_name_ids() -> R<()> {
+        let err = |json: &[u8]| {
+            graph(parse(json).unwrap().items().unwrap())
+                .unwrap_err()
+                .to_string()
+        };
+        let later = err(br#"[{"id":"qa","input":"@raw"},{"id":"raw"}]"#);
+        assert!(later.contains("defined later") && later.contains("qa"), "{later}");
+        let typo = err(br#"[{"id":"raw"},{"id":"qa","input":"@rwa"}]"#);
+        assert!(typo.contains("'raw'") && !typo.contains("defined later"), "{typo}");
+        let dup = err(br#"[{"id":"raw"},{"id":"RAW"}]"#);
+        assert!(dup.contains("duplicate step id 'RAW'"), "{dup}");
         Ok(())
     }
     #[test]

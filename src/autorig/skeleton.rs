@@ -688,7 +688,12 @@ fn generate_custom(j: &J, span_max: f64) -> R<Vec<BoneDef>> {
         if let Some(pn) = pname {
             let pid = *name_to_idx
                 .get(pn)
-                .ok_or_else(|| format!("unknown parent bone '{pn}'"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "unknown parent bone '{pn}'{}",
+                        crate::discovery::name_help(pn, name_to_idx.keys().map(String::as_str))
+                    )
+                })?;
             if pid == idx {
                 return fail("bone cannot be its own parent");
             }

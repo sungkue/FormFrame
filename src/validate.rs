@@ -46,23 +46,51 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
             || s["exclusiveMinimum"].f().is_ok_and(|m| n <= m)
             || s["maximum"].f().is_ok_and(|m| n > m))
     {
-        return fail(&format!("{name}: value outside documented range"));
+        let low = match (s["exclusiveMinimum"].f(), s["minimum"].f()) {
+            (Ok(m), _) => format!("> {m}"),
+            (_, Ok(m)) => format!(">= {m}"),
+            _ => String::new(),
+        };
+        let high = s["maximum"].f().map_or(String::new(), |m| format!("<= {m}"));
+        let sep = if low.is_empty() || high.is_empty() { "" } else { " and " };
+        return fail(&format!(
+            "{name}: value outside documented range: got {n}, expected {low}{sep}{high}"
+        ));
     }
     if let Ok(value) = v.s()
-        && s["minLength"]
-            .u()
-            .is_ok_and(|min| value.chars().count() < min)
+        && let Ok(min) = s["minLength"].u()
+        && value.chars().count() < min
     {
-        return fail(&format!("{name}: string too short"));
+        return fail(&format!(
+            "{name}: string too short: got {} characters, need at least {min}",
+            value.chars().count()
+        ));
     }
     if let Ok(opts) = s["enum"].items()
         && !opts.contains(v)
     {
-        return fail(&format!("{name}: choose one of {}", s["enum"].dump()));
+        let names = opts.iter().filter_map(|o| o.s().ok());
+        let close = v
+            .s()
+            .ok()
+            .and_then(|got| crate::discovery::suggest_closest(got, names))
+            .map_or(String::new(), |c| format!("did you mean '{c}'? "));
+        return fail(&format!("{name}: {close}choose one of {}", s["enum"].dump()));
     }
     if let Ok(a) = v.items() {
-        if a.len() < s["minItems"].opt_u(0)? || a.len() > s["maxItems"].opt_u(u32::MAX as usize)? {
-            return fail(&format!("{name}: unexpected array length"));
+        let (min, max) = (s["minItems"].opt_u(0)?, s["maxItems"].opt_u(u32::MAX as usize)?);
+        if a.len() < min || a.len() > max {
+            let expected = if min == max {
+                format!("exactly {min}")
+            } else if max == u32::MAX as usize {
+                format!("at least {min}")
+            } else {
+                format!("{min}..={max}")
+            };
+            return fail(&format!(
+                "{name}: unexpected array length: got {} items, expected {expected}",
+                a.len()
+            ));
         }
         if s["uniqueItems"] == J::Bool(true)
             && a.iter().enumerate().any(|(i, v)| a[..i].contains(v))
@@ -620,12 +648,19 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
             {
                 return fail("invalid shot frame range");
             }
-            if !crate::shot::tracks_only(j)
-                && j["format"].s().ok() != Some("png_seq")
-                && (w % 2 != 0 || h % 2 != 0)
-            {
-                return fail("MP4 needs even dimensions");
+            if !crate::shot::tracks_only(j) && j["format"].s().ok() != Some("png_seq") {
+                mp4_even(w, h)?;
             }
+        }
+    }
+    Ok(())
+}
+/// H.264 needs even frame sizes; names the odd side and the two nearest even values.
+pub(crate) fn mp4_even(w: usize, h: usize) -> R<()> {
+    for (side, v) in [("width", w), ("height", h)] {
+        if v % 2 != 0 {
+            let fix = if v > 1 { format!("{} or {}", v - 1, v + 1) } else { "2".into() };
+            return fail(&format!("MP4 needs even dimensions: {side} {v} is odd; use {fix}"));
         }
     }
     Ok(())

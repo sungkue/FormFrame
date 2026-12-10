@@ -192,12 +192,21 @@ pub fn obj<const N: usize>(a: [(&str, J); N]) -> J {
     J::Obj(a.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 pub fn parse(b: &[u8]) -> R<J> {
-    let mut p = Parser(std::str::from_utf8(b)?.trim_start_matches('\u{feff}'));
-    let j = p.value(0)?;
-    if !p.0.trim().is_empty() {
-        return fail("trailing JSON");
+    let src = std::str::from_utf8(b)?.trim_start_matches('\u{feff}');
+    if src.trim().is_empty() {
+        return fail("empty input: expected a JSON value");
     }
-    Ok(j)
+    let mut p = Parser(src);
+    let parsed = p.value(0).and_then(|j| {
+        p.0 = p.0.trim_start();
+        if p.0.is_empty() { Ok(j) } else { fail("trailing JSON") }
+    });
+    parsed.map_err(|e| {
+        let before = &src[..src.len() - p.0.len()];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        format!("invalid JSON at line {line}, column {column}: {e}").into()
+    })
 }
 struct Parser<'a>(&'a str);
 impl Parser<'_> {
@@ -317,6 +326,12 @@ impl Parser<'_> {
             .0
             .find(|c: char| !matches!(c, '0'..='9' | 'e' | 'E' | '-' | '+' | '.'))
             .unwrap_or(self.0.len());
+        if n == 0 {
+            return match self.0.chars().next() {
+                Some(c) => fail(&format!("unexpected character '{c}'")),
+                None => fail("unexpected end of input"),
+            };
+        }
         let v = self.0[..n].parse::<f64>()?;
         if !v.is_finite() {
             return fail("nonfinite number");

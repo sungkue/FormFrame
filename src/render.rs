@@ -360,7 +360,12 @@ pub fn render(m: &Model, j: &J) -> R<J> {
             "side" => "side",
             "front" => "front",
             "game" => "game",
-            _ => return fail("unknown view"),
+            other => {
+                return fail(&format!(
+                    "unknown view '{other}'{}",
+                    crate::discovery::name_help(other, ["side", "front", "game"])
+                ));
+            }
         },
         s,
         s,
@@ -648,7 +653,18 @@ fn render_trails(
                     ],
                     "tail" => &["tail"],
                     "head" => &["head", "neck", "jaw"],
-                    _ => return fail("unknown bone group; define it in bone_groups"),
+                    _ => {
+                        let custom = j["bone_groups"].obj().map(|g| g.keys().map(String::as_str));
+                        return fail(&format!(
+                            "unknown bone group '{name}'; define it in bone_groups{}",
+                            crate::discovery::name_help(
+                                name,
+                                ["legs", "tail", "head"]
+                                    .into_iter()
+                                    .chain(custom.into_iter().flatten())
+                            )
+                        ));
+                    }
                 };
                 for &id in &bones {
                     let n = m.names[id].to_ascii_lowercase();

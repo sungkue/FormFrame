@@ -42,7 +42,10 @@ impl Output {
     }
     fn staged_with(p: &Path, extension: &str, allow_existing: bool) -> R<Self> {
         if !allow_existing && p.exists() {
-            return fail(&format!("output already exists: {}", p.display()));
+            return fail(&format!(
+                "output already exists: {}; choose a new output path",
+                p.display()
+            ));
         }
         let name = p.file_name().ok_or("missing filename")?.to_string_lossy();
         let tmp = p.with_file_name(format!(

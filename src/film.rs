@@ -742,7 +742,9 @@ impl Film {
                     || !(0.0..=1.0).contains(&contrast)
                     || !(0.0..=2.0).contains(&saturation)
                 {
-                    return fail("lens.grade parameter out of range");
+                    return fail(&format!(
+                        "lens.grade parameter out of range: got shadow_strength {shadow_strength}, black_lift {black_lift}, contrast {contrast}, saturation {saturation}; allowed shadow_strength 0..=1, black_lift 0..=0.1, contrast 0..=1, saturation 0..=2"
+                    ));
                 }
                 Some(CineGradeConfig {
                     split_tone,

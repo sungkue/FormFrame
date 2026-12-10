@@ -14,12 +14,15 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
         if b.len() > 4 << 20 {
             return fail("job exceeds 4 MiB");
         }
+        if b.trim_ascii().is_empty() {
+            return fail("empty input: expected a JSON job on stdin");
+        }
         (std::env::current_dir()?, parse(&b)?)
     } else {
         let path = std::path::absolute(path)?;
         (
             path.parent().ok_or("invalid job path")?.to_owned(),
-            read_json(&path)?,
+            read_json(&path).map_err(|e| format!("{}: {e}", path.display()))?,
         )
     };
     if !matches!(j, J::Obj(_)) {

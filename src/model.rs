@@ -398,7 +398,11 @@ impl Model {
             return if i < self.names.len() {
                 Ok(i)
             } else {
-                fail("node index out of range")
+                fail(&format!(
+                    "node index {name} out of range: the model has {} nodes (#0..#{})",
+                    self.names.len(),
+                    self.names.len().saturating_sub(1)
+                ))
             };
         }
         let mut it = self
@@ -406,7 +410,15 @@ impl Model {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.as_str() == name);
-        let i = it.next().ok_or_else(|| format!("missing bone {name}"))?.0;
+        let i = it
+            .next()
+            .ok_or_else(|| {
+                format!(
+                    "missing bone {name}{}",
+                    crate::discovery::name_help(name, self.names.iter().map(String::as_str))
+                )
+            })?
+            .0;
         if it.next().is_some() {
             return fail(&format!("ambiguous bone {name}"));
         }
@@ -771,10 +783,20 @@ impl Model {
         }
         let list = self.doc["animations"].list()?;
         let a = if let Some(i) = index_ref(name) {
-            list.get(i).ok_or("clip index out of range")?
+            list.get(i).ok_or_else(|| {
+                format!(
+                    "clip index {name} out of range: the model has {} clips",
+                    list.len()
+                )
+            })?
         } else {
             let mut hits = list.iter().filter(|a| a["name"].s().ok() == Some(name));
-            let a = hits.next().ok_or_else(|| format!("missing clip {name}"))?;
+            let a = hits.next().ok_or_else(|| {
+                format!(
+                    "missing clip {name}{}",
+                    crate::discovery::name_help(name, list.iter().filter_map(|a| a["name"].s().ok()))
+                )
+            })?;
             if hits.next().is_some() {
                 return fail("duplicate clip name, use #index");
             }

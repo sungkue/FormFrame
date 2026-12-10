@@ -266,7 +266,10 @@ impl Lights {
 }
 pub fn dimensions(w: usize, h: usize) -> R<()> {
     if w * h > 8_388_608 {
-        return fail("image exceeds 8 megapixel working frame budget");
+        return fail(&format!(
+            "image exceeds 8 megapixel working frame budget: got {w}x{h} = {} pixels, limit 8388608",
+            w * h
+        ));
     }
     Ok(())
 }

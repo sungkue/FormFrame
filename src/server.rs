@@ -332,7 +332,9 @@ impl Cache {
         p: &Path,
         load: impl FnOnce(&Path) -> R<model::Model>,
     ) -> R<Arc<model::Model>> {
-        let p = p.canonicalize()?;
+        let p = p
+            .canonicalize()
+            .map_err(|e| format!("cannot open {}: {e}", p.display()))?;
         let meta = p.metadata()?;
         let time = meta.modified()?;
         let now = std::time::Instant::now();
@@ -478,7 +480,10 @@ impl Runtime {
                 && !(op == "shot" && j["format"].s().ok() == Some("png_seq"))
                 && !(op == "undo" && j["in_place"] == J::Bool(true))
             {
-                return fail("output already exists");
+                return fail(&format!(
+                    "output already exists: {}; choose a new output path",
+                    output.s()?
+                ));
             }
             return self.jobs.enqueue(op, output, job.footprint(), move || {
                 runtime.execute(&job, batch)
@@ -552,6 +557,12 @@ impl Runtime {
             || (kind == "score" && job["video"] != J::Null))
             && !(kind == "shot" && crate::shot::tracks_only(job));
         let def = op.def();
+        use crate::ops::Exec;
+        // Forma resolves its own inputs; everyone else names the missing field before any work.
+        let forma = matches!(def.map(|d| &d.exec), Some(Exec::Forma));
+        if !forma {
+            crate::validate::inputs(job, &Default::default())?;
+        }
         let dry = job["dry_run"] == J::Bool(true);
         let fast = dry || def.is_some_and(|d| d.fast);
         let _permit = if fast {
@@ -562,10 +573,8 @@ impl Runtime {
             Some(self.compute.take()?)
         };
         let _work = (!fast).then(crate::parallel::enter_job);
-        use crate::ops::Exec;
         // Forma plans its own dry run
-        if dry && !matches!(def.map(|d| &d.exec), Some(Exec::Forma)) {
-            crate::validate::inputs(job, &Default::default())?;
+        if dry && !forma {
             let mut plan = obj([("status", st("planned")), ("op", st(kind))]);
             let data = match def.map(|d| &d.exec) {
                 Some(Exec::Job { run, preview: true }) => Some(run(job)?),
@@ -717,12 +726,8 @@ pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
             }
             response["result"] = v;
         }
-        Err(e) => {
-            response["error"] = st(&e.to_string());
-            response["hint"] = st(
-                "Check the named field, file or index against tool describe and inspect; use a new version for changed outputs.",
-            );
-        }
+        // Each error message carries its own fix; there is no catch-all hint.
+        Err(e) => response["error"] = st(&e.to_string()),
     }
     let mut log = obj([("op", st(op)), ("error", response["error"].clone())]);
     if synchronous

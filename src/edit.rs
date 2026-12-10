@@ -29,7 +29,7 @@ fn stream<'a>(info: &'a J, kind: &str) -> Option<&'a J> {
         .find(|s| s["codec_type"].s().ok() == Some(kind))
 }
 
-fn trim(item: &J, info: &J, kind: &str) -> R<(f64, f64)> {
+fn trim(item: &J, info: &J, kind: &str, field: &str) -> R<(f64, f64)> {
     let s = stream(info, kind).ok_or_else(|| format!("missing {kind} stream"))?;
     let duration = [&s["duration"], &info["format"]["duration"]]
         .into_iter()
@@ -41,7 +41,9 @@ fn trim(item: &J, info: &J, kind: &str) -> R<(f64, f64)> {
         item["trim"].numbers()?
     };
     if !duration.is_finite() || start < 0. || end <= start || end > duration + 0.001 {
-        return fail("invalid trim for source duration");
+        return fail(&format!(
+            "{field}.trim: invalid trim for source duration: got [{start}, {end}], source is {duration:.3} s; trim is [start_s, end_s] in seconds (not frames) with 0 <= start_s < end_s <= {duration:.3}"
+        ));
     }
     Ok((start, end - start))
 }
@@ -203,7 +205,7 @@ impl Graph {
         let mut prev: f64 = 0.;
         let mut events = Vec::new();
         for (i, c) in clips.iter().enumerate() {
-            let (start, dur) = trim(c, &media[i], "video")?;
+            let (start, dur) = trim(c, &media[i], "video", &format!("clips[{i}]"))?;
             let fade = fades(c, dur, false)?;
             g.filters.push(format!("[{i}:v:0]trim=start={start}:duration={dur},setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv444p,settb=AVTB{fade}[v{i}]"));
             if keep {
@@ -218,8 +220,17 @@ impl Graph {
             }
             let tr = &c["transition"];
             let overlap = tr["duration_s"].opt_f(0.)?;
-            if *tr != J::Null && (i == 0 || overlap <= 0. || overlap >= prev.min(dur)) {
-                return fail("transition duration must be shorter than both adjacent clips");
+            if *tr != J::Null && i == 0 {
+                return fail(
+                    "clips[0].transition: the first clip has no previous clip to blend from; move the transition to clips[1] or later",
+                );
+            }
+            if *tr != J::Null && (overlap <= 0. || overlap >= prev.min(dur)) {
+                return fail(&format!(
+                    "clips[{i}].transition: transition duration must be shorter than both adjacent clips: got duration_s {overlap}, clips[{}] is {prev:.3} s and clips[{i}] is {dur:.3} s; use 0 < duration_s < {:.3}",
+                    i - 1,
+                    prev.min(dur)
+                ));
             }
             if *tr != J::Null
                 && !matches!(
@@ -282,7 +293,7 @@ impl Graph {
         let mut labels = String::new();
         for (k, t) in j["audio_tracks"].list()?.iter().enumerate() {
             let i = k + clips.len();
-            let (start, len) = trim(t, &media[i], "audio")?;
+            let (start, len) = trim(t, &media[i], "audio", &format!("audio_tracks[{k}]"))?;
             let delay = t["start_s"].opt_f(0.)?;
             let available = (g.total - delay).max(0.);
             if available == 0. {
@@ -389,9 +400,10 @@ pub fn execute(j: &J) -> R<J> {
     let first = stream(&media[0], "video").ok_or("first clip lacks video")?;
     let w = j["width"].opt_u(first["width"].u()?)?;
     let h = j["height"].opt_u(first["height"].u()?)?;
-    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
-        return fail("edit MP4 needs positive even dimensions");
+    if w == 0 || h == 0 {
+        return fail(&format!("edit MP4 needs positive dimensions: got {w}x{h}"));
     }
+    crate::validate::mp4_even(w, h)?;
     crate::render_types::dimensions(w, h)?;
     let (n, d) = first["avg_frame_rate"]
         .s()?
@@ -463,6 +475,28 @@ pub fn execute(j: &J) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trim_and_transition_errors_name_clip_lengths_and_units() -> R<()> {
+        let m = parse(br#"{"streams":[{"codec_type":"video","duration":"1"}]}"#)?;
+        let err = |job: &[u8]| {
+            let n = parse(job).unwrap()["clips"].items().unwrap().len();
+            Graph::build(&parse(job).unwrap(), &vec![m.clone(); n], 64, 64, 30.)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        let frames = err(br#"{"clips":[{},{"trim":[6,24]}]}"#);
+        for part in ["clips[1].trim", "1.000 s", "seconds"] {
+            assert!(frames.contains(part), "{frames}");
+        }
+        let long = err(br#"{"clips":[{},{"transition":{"type":"fade","duration_s":1.2}}]}"#);
+        for part in ["clips[1].transition", "1.2", "clips[0] is 1.000 s"] {
+            assert!(long.contains(part), "{long}");
+        }
+        let first = err(br#"{"clips":[{"transition":{"type":"fade","duration_s":0.2}},{}]}"#);
+        assert!(first.contains("first clip has no previous clip"), "{first}");
+        Ok(())
+    }
     #[test]
     fn transition_offsets_follow_accumulated_duration() -> R<()> {
         let job =

@@ -70,7 +70,10 @@ fn find_bone_idx(bone_names: &[String], target: &str) -> R<usize> {
     if let Some(pos) = bone_names.iter().position(|n| n == target) {
         return Ok(pos);
     }
-    fail(&format!("unknown bone '{target}' in weight_edit"))
+    fail(&format!(
+        "unknown bone '{target}' in weight_edit{}",
+        crate::discovery::name_help(target, bone_names.iter().map(String::as_str))
+    ))
 }
 
 fn apply_curve(

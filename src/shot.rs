@@ -3293,7 +3293,9 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
     let w = j["width"].opt_u(s)?;
     let h = j["height"].opt_u(s)?;
     if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
-        return fail("shot dimensions out of range");
+        return fail(&format!(
+            "shot dimensions out of range: got {w}x{h}; width and height must be 1..=8192"
+        ));
     }
     crate::render_types::dimensions(w, h)?;
     Ok((w, h))
