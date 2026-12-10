@@ -148,12 +148,12 @@ impl<V> ResidentGpuStore<V> {
     }
 }
 
-/// `FORMFRAME_CACHE_TTL_S` (default 300 s), shared with the server's model cache.
+/// `FORMFRAME_CACHE_TTL_S` (default 1800 s), shared with the server's model cache.
 pub fn cache_ttl() -> Duration {
     let s = std::env::var("FORMFRAME_CACHE_TTL_S")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(300);
+        .unwrap_or(1800);
     Duration::from_secs(s)
 }
 

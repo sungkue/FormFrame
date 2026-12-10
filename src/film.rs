@@ -203,7 +203,7 @@ impl Film {
             return fail("unknown quality preset");
         }
         let high = quality == "high";
-        let ss = j["ssaa"].opt_u(if high { 2 } else { 1 })?;
+        let ss = j["ssaa"].opt_u(1)?;
         if !matches!(ss, 1 | 2) {
             return fail("ssaa must be 1 or 2");
         }
@@ -2628,5 +2628,16 @@ mod tests {
         sf.backdrop(&mut b2);
         assert_eq!(b1.rgb, b2.rgb);
         assert_eq!(sf.hdr_backdrop(32, 24), sf.hdr_backdrop(32, 24));
+    }
+    #[test]
+    fn high_quality_and_cine_preset_default_ssaa_to_one() {
+        let high = Film::new(&parse(br#"{"quality":"high"}"#).unwrap(), 16, 16).unwrap();
+        assert_eq!(high.ss, 1);
+        let explicit =
+            Film::new(&parse(br#"{"quality":"high","ssaa":2}"#).unwrap(), 16, 16).unwrap();
+        assert_eq!(explicit.ss, 2);
+        let cine =
+            Film::new(&parse(br#"{"look_preset":"cine_golden_hour"}"#).unwrap(), 16, 16).unwrap();
+        assert_eq!(cine.ss, 1);
     }
 }

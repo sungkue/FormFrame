@@ -109,21 +109,8 @@ pub(super) fn render(
             ext_physics_hooks.push(hook.clone());
         }
     }
-    // full-res body, reduced-res volumetrics; "auto" halves them at 720p and above
-    let volumetric_scale = match &j["volumetric_scale"] {
-        J::Null => 1.0,
-        v if v.s().ok() == Some("auto") => {
-            if w * h >= 1280 * 720 {
-                0.5
-            } else {
-                1.0
-            }
-        }
-        v => match v.f()? {
-            s if (0.25..=1.0).contains(&s) => s as f32,
-            _ => return fail("volumetric_scale must be in 0.25..=1.0 or \"auto\""),
-        },
-    };
+    // full-res body, reduced-res volumetrics; omitted or "auto" halves them at 720p and above
+    let volumetric_scale = resolve_volumetric_scale(&j["volumetric_scale"], w, h)?;
     let ctx = FrameCtx {
         j,
         scene,
@@ -1119,5 +1106,36 @@ fn push_instances<'g>(
             }
         }
         *node_offset += ig.items.len() + 1;
+    }
+}
+
+pub(super) fn resolve_volumetric_scale(v: &J, w: usize, h: usize) -> R<f32> {
+    match v {
+        J::Null => Ok(if w * h >= 1280 * 720 { 0.5 } else { 1.0 }),
+        val if val.s().ok() == Some("auto") => Ok(if w * h >= 1280 * 720 { 0.5 } else { 1.0 }),
+        val => match val.f()? {
+            s if (0.25..=1.0).contains(&s) => Ok(s as f32),
+            _ => fail("volumetric_scale must be in 0.25..=1.0 or \"auto\""),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_volumetric_scale;
+    use crate::json::{J, parse};
+
+    #[test]
+    fn volumetric_scale_defaults_to_auto_by_resolution() {
+        assert_eq!(resolve_volumetric_scale(&J::Null, 640, 272).unwrap(), 1.0);
+        assert_eq!(resolve_volumetric_scale(&J::Null, 1600, 682).unwrap(), 0.5);
+        assert_eq!(
+            resolve_volumetric_scale(&parse(br#""auto""#).unwrap(), 1280, 720).unwrap(),
+            0.5
+        );
+        assert_eq!(
+            resolve_volumetric_scale(&parse(b"1.0").unwrap(), 1600, 682).unwrap(),
+            1.0
+        );
     }
 }

@@ -8077,7 +8077,7 @@
           "minimum": 0
         },
         "volumetric_scale": {
-          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default 1.0 (bypass).",
+          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default \"auto\" (0.5 at 1280x720 and above, else 1.0); set 1.0 to force full-res bypass.",
           "oneOf": [
             { "type": "number", "minimum": 0.25, "maximum": 1 },
             { "const": "auto" }
@@ -12583,7 +12583,7 @@
           "minimum": 0
         },
         "volumetric_scale": {
-          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default 1.0 (bypass).",
+          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default \"auto\" (0.5 at 1280x720 and above, else 1.0); set 1.0 to force full-res bypass.",
           "oneOf": [
             { "type": "number", "minimum": 0.25, "maximum": 1 },
             { "const": "auto" }

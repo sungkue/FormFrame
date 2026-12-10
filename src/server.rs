@@ -776,7 +776,7 @@ pub fn serve(
     let cache_ttl_s = std::env::var("FORMFRAME_CACHE_TTL_S")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(300);
+        .unwrap_or(1800);
     if cache_ttl_s > 0 {
         let cache = runtime.cache.clone();
         let ttl = std::time::Duration::from_secs(cache_ttl_s);
