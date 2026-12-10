@@ -34,18 +34,11 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
             .map(|a| (a, fields(v, a, defs, name, allow_refs)))
             .collect();
         if errors.iter().all(|(_, r)| r.is_err()) {
-            let mut typed = errors.into_iter().filter(|(a, _)| {
-                let a = a["$ref"].s().map_or(*a, |k| &defs[k.rsplit('/').next().unwrap_or("")]);
-                a["type"].s().is_ok_and(|t| is_type(v, t))
-            });
-            // one shape of the value's own type: its error names the real problem (unknown key, range)
-            return match (typed.next(), typed.next()) {
-                (Some((_, e)), None) => e,
-                _ => fail(&format!(
-                    "{name}: value does not match any documented shape; see tool describe"
-                )),
-            };
+            return one_of_error(v, errors, defs, name);
         }
+    }
+    if s["const"] != J::Null && *v != s["const"] {
+        return fail(&format!("{name}: expected {}, got {}", s["const"].dump(), v.got()));
     }
     if !is_type(v, s["type"].s().unwrap_or("")) {
         return fail(&format!(
@@ -57,14 +50,19 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     if let Ok(n) = v.f()
         && (s["minimum"].f().is_ok_and(|m| n < m)
             || s["exclusiveMinimum"].f().is_ok_and(|m| n <= m)
-            || s["maximum"].f().is_ok_and(|m| n > m))
+            || s["maximum"].f().is_ok_and(|m| n > m)
+            || s["exclusiveMaximum"].f().is_ok_and(|m| n >= m))
     {
         let low = match (s["exclusiveMinimum"].f(), s["minimum"].f()) {
             (Ok(m), _) => format!("> {m}"),
             (_, Ok(m)) => format!(">= {m}"),
             _ => String::new(),
         };
-        let high = s["maximum"].f().map_or(String::new(), |m| format!("<= {m}"));
+        let high = match (s["exclusiveMaximum"].f(), s["maximum"].f()) {
+            (Ok(m), _) => format!("< {m}"),
+            (_, Ok(m)) => format!("<= {m}"),
+            _ => String::new(),
+        };
         let sep = if low.is_empty() || high.is_empty() { "" } else { " and " };
         return fail(&format!(
             "{name}: value outside documented range: got {n}, expected {low}{sep}{high}"
@@ -130,10 +128,7 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
                     .map(|m| m.keys().map(String::as_str).collect())
                     .unwrap_or_default();
                 let mut msg = format!("{name}: unknown field '{k}'");
-                if let Some(sugg) = crate::discovery::suggest_closest(k, valid_keys.iter().copied())
-                {
-                    msg.push_str(&format!("; did you mean '{sugg}'?"));
-                }
+                msg.push_str(&crate::discovery::field_hint_text(k, s, defs, ""));
                 if !valid_keys.is_empty() {
                     let preview: Vec<&str> = valid_keys.iter().copied().take(8).collect();
                     msg.push_str(&format!(
@@ -167,6 +162,65 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
         }
     }
     Ok(())
+}
+fn resolved<'a>(s: &'a J, defs: &'a J) -> &'a J {
+    s["$ref"].s().map_or(s, |k| &defs[k.rsplit('/').next().unwrap_or("")])
+}
+/// `s` documents the value's JSON type (through `$ref`, nested `oneOf`, `enum` and `const`); an
+/// option with none of these only adds rules such as `required` to the same value.
+fn takes_type(v: &J, s: &J, defs: &J) -> bool {
+    let s = resolved(s, defs);
+    let same = |e: &J| std::mem::discriminant(e) == std::mem::discriminant(v);
+    if let Ok(t) = s["type"].s() {
+        is_type(v, t)
+    } else if let Ok(options) = s["oneOf"].items() {
+        options.iter().any(|a| takes_type(v, a, defs))
+    } else if let Ok(values) = s["enum"].items() {
+        values.iter().any(same)
+    } else {
+        s["const"] == J::Null || same(&s["const"])
+    }
+}
+fn shape(s: &J, defs: &J) -> String {
+    let s = resolved(s, defs);
+    let join = |parts: Vec<String>| parts.join(" or ");
+    if let Ok(t) = s["type"].s() {
+        t.to_owned()
+    } else if let Ok(options) = s["oneOf"].items() {
+        join(options.iter().map(|a| shape(a, defs)).collect())
+    } else if let Ok(values) = s["enum"].items() {
+        join(values.iter().map(J::dump).collect())
+    } else {
+        s["const"].dump()
+    }
+}
+/// No `oneOf` option took the value. The options of the value's own type are the shapes it was
+/// written for; an object picks the one declaring most of its keys. One such shape: its own error
+/// (path, unknown key, range). Several: each of their errors. None: the documented shapes.
+fn one_of_error(v: &J, errors: Vec<(&J, R<()>)>, defs: &J, name: &str) -> R<()> {
+    let typed: Vec<_> = errors.iter().filter(|(a, _)| takes_type(v, a, defs)).collect();
+    if typed.is_empty() {
+        let shapes: Vec<String> = errors.iter().map(|(a, _)| shape(a, defs)).collect();
+        return fail(&format!("{name}: expected {}, got {}", shapes.join(" or "), v.got()));
+    }
+    let declared = |a: &J| {
+        v.obj().map_or(0, |o| {
+            o.keys()
+                .filter(|k| resolved(a, defs)["properties"][k.as_str()] != J::Null)
+                .count()
+        })
+    };
+    let best = typed.iter().map(|(a, _)| declared(a)).max().unwrap_or(0);
+    let mut why: Vec<String> = typed
+        .iter()
+        .filter(|(a, _)| declared(a) == best)
+        .filter_map(|(_, e)| e.as_ref().err().map(|e| e.to_string()))
+        .collect();
+    why.dedup();
+    if why.len() == 1 {
+        return fail(&why[0]);
+    }
+    fail(&format!("{name}: matches none of its documented shapes: {}", why.join("; or ")))
 }
 
 pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
@@ -515,9 +569,7 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                 })
                 .unwrap_or_default();
             let mut msg = format!("{op}: unknown field '{k}'");
-            if let Some(sugg) = crate::discovery::suggest_closest(k, valid_keys.iter().copied()) {
-                msg.push_str(&format!("; did you mean '{sugg}'?"));
-            }
+            msg.push_str(&crate::discovery::field_hint_text(k, spec, &schema["$defs"], ""));
             let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
             if !preview.is_empty() {
                 msg.push_str(&format!(
@@ -747,6 +799,13 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     {
         crate::shot_world::validate(j)?;
     }
+    // a batch `@step` value is checked when the step runs
+    if j["frame"] == J::Null
+        && let Ok(end) = j["end_frame"].u()
+        && let Ok(start) = j["start_frame"].opt_u(0)
+    {
+        frame_span("shot", start, end)?;
+    }
     if crate::shot::tracks_only(j) {
         if crate::shot::track_output(j).is_none() && j["framing_qa"] != J::Bool(true) {
             return fail(&format!(
@@ -789,18 +848,29 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
         .all(|k| j[*k].s().is_err())
     {
         let (w, h) = crate::shot::dimensions(j)?;
-        if j["frame"] == J::Null {
-            let start = j["start_frame"].u().unwrap_or(0);
-            if j["end_frame"]
-                .u()
-                .is_ok_and(|end| end < start || end - start > 36000)
-            {
-                return fail("invalid shot frame range");
-            }
-            if !crate::shot::tracks_only(j) && j["format"].s().ok() != Some("png_seq") {
-                mp4_even(w, h)?;
-            }
+        if j["frame"] == J::Null
+            && !crate::shot::tracks_only(j)
+            && j["format"].s().ok() != Some("png_seq")
+        {
+            mp4_even(w, h)?;
         }
+    }
+    Ok(())
+}
+/// Frames one shot or framing-qa pass may span, end_frame - start_frame: 10 min at 60 fps. The
+/// clip, retime, reference and video tracks share it. Cost grows with end_frame itself: the
+/// simulation clock, IK and look goals and trigger replay are built for every frame from 0.
+pub const MAX_FRAMES: usize = 36_000;
+/// `what` renders frames `start..=end` (a single `frame` N is N..=N).
+pub(crate) fn frame_span(what: &str, start: usize, end: usize) -> R<()> {
+    if end < start {
+        return fail(&format!("{what}: end_frame {end} is before start_frame {start}"));
+    }
+    if end - start > MAX_FRAMES {
+        return fail(&format!(
+            "{what}: frames {start}..={end} span {} frames; end_frame - start_frame must be <= {MAX_FRAMES} (10 min at 60 fps); render several shots and join them with op edit",
+            end - start
+        ));
     }
     Ok(())
 }
@@ -828,14 +898,14 @@ pub(crate) fn forma_async_rules(j: &J) -> R<()> {
 }
 pub fn texture_limit(limit: usize) -> R<()> {
     if !(1..=8192).contains(&limit) {
-        return fail("texture_max range 1..8192");
+        return fail(&format!("texture_max: got {limit}, expected 1..=8192 px"));
     }
     Ok(())
 }
 pub fn render_size(j: &J) -> R<usize> {
     let s = j["size"].opt_u(512)?;
     if !(32..=2048).contains(&s) {
-        return fail("size range 32..2048");
+        return fail(&format!("{}.size: got {s}, expected 32..=2048 px", j["op"].s()?));
     }
     Ok(s)
 }
@@ -1044,6 +1114,61 @@ mod tests {
         // keys the score and retarget readers take from config
         assert!(score(r#"{"humanoid_rig":{"pelvis":"Hips"},"chains":[{"bones":["a"]}]}"#).is_ok());
         assert!(score(r#""qa.json""#).is_ok());
+    }
+
+    #[test]
+    fn one_of_errors_name_the_path_and_the_allowed_shape() {
+        let err = |extra: &str| {
+            request(&shot(&format!(r#","output":"a.png","frame":0,{extra}"#)))
+                .unwrap_err()
+                .to_string()
+        };
+        // false | $ref to a number-or-object oneOf: the object's own range error
+        let e = err(r#""vignette":{"strength":9}"#);
+        assert!(e.contains("shot.vignette.strength") && e.contains("<= 1"), "{e}");
+        let e = err(r#""vignette":"x""#);
+        assert!(e.contains("shot.vignette: expected false or number or object, got string"), "{e}");
+        // two object shapes: the one declaring the keys given
+        let e = err(r#""background":{"top":[1,2,3],"bottom":[1,2,3],"bogus":1}"#);
+        assert!(e.contains("shot.background: unknown field 'bogus'"), "{e}");
+        let e = err(r#""volumetric_scale":"fast""#);
+        assert!(e.contains("shot.volumetric_scale") && e.contains(r#""auto""#), "{e}");
+        let e = err(r#""follow_actor":{"actor":0,"fov_deg":179}"#);
+        assert!(e.contains("shot.follow_actor.fov_deg") && e.contains("< 179"), "{e}");
+    }
+
+    #[test]
+    fn frame_span_names_the_frames_and_the_limit() {
+        let span = |start: usize, end: usize| {
+            request(&shot(&format!(
+                r#","output":"a.mp4","start_frame":{start},"end_frame":{end}"#
+            )))
+        };
+        assert!(span(10, 10 + MAX_FRAMES).is_ok());
+        let e = span(0, MAX_FRAMES + 1).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("{} frames", MAX_FRAMES + 1)) && e.contains(&MAX_FRAMES.to_string()),
+            "{e}"
+        );
+        let e = span(5, 4).unwrap_err().to_string();
+        assert!(e.contains("end_frame 4 is before start_frame 5"), "{e}");
+    }
+
+    #[test]
+    fn frame_span_waits_for_a_referenced_start_frame() {
+        let j = shot(r#","output":"a.mp4","start_frame":"@clip.result.frame","end_frame":40000"#);
+        request_inner(&j, true).unwrap();
+    }
+
+    #[test]
+    fn unknown_fields_point_at_the_field_meant() {
+        let e = request(&shot(r#","output":"a.png","frame":0,"radial_blur":{"strength":0.2}"#))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("did you mean 'lens.radial_blur'?"), "{e}");
+        let edit = r#"{"op":"edit","clips":[{"video":"a.mp4"}],"output":"o.mp4","event_sfx":[]}"#;
+        let e = request(&parse(edit.as_bytes()).unwrap()).unwrap_err().to_string();
+        assert!(e.contains("did you mean 'event_audio'?"), "{e}");
     }
 
     #[test]

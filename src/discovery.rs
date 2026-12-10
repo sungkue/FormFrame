@@ -23,6 +23,7 @@ const DOMAINS: &[DomainSpec] = &[
         invariants: &[
             "Forma is Z-up; GLB export converts to Y-up (x_gltf, y_gltf, z_gltf) = (x_forma, z_forma, -y_forma).",
             "Use compact: true (--compact) on forma and mesh-qa to keep clean results concise.",
+            "Forma revolve closes an open (r, z) profile through the axis (r = 0); an off-axis ring section is a closed loop that repeats its first point at the end.",
             "mesh-qa / shape-diff report metrics, spans, and suggested_patches without mutating geometry.",
             "mesh-polish: simplify_target_ratio or simplify_max_tris, max_geometric_error, lock_borders, preserve_uv_seams, optimize_vertex_cache.",
         ],
@@ -198,36 +199,121 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[bb.len()]
 }
 
-/// Up to three names close to `query`, best first: equal ignoring case and `._-`,
-/// then substring, then edit distance capped at a third of the query length.
-pub fn suggest<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+/// Name parts with one meaning, the first spelling canonical; their edit distance is too large to
+/// be caught as a typo (`event_sfx` for `event_audio`). The schema itself mixes the short and long
+/// forms (pos/position, rot/rotation, vel/velocity, sfx/audio field-name parts); color/colour,
+/// dir/direction and len/length are the same kind of spelling split.
+const SYNONYMS: &[&[&str]] = &[
+    &["audio", "sfx", "sound"],
+    &["color", "colour"],
+    &["pos", "position"],
+    &["dir", "direction"],
+    &["rot", "rotation"],
+    &["len", "length"],
+    &["vel", "velocity"],
+];
+
+/// The name's `_`/`-`/`.` parts, lower case, synonyms canonical, in sorted order.
+fn name_parts(s: &str) -> Vec<String> {
+    let mut parts: Vec<String> = s
+        .split(['_', '-', '.'])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let p = p.to_ascii_lowercase();
+            SYNONYMS
+                .iter()
+                .find(|row| row.contains(&p.as_str()))
+                .map_or(p, |row| row[0].to_owned())
+        })
+        .collect();
+    parts.sort();
+    parts
+}
+
+/// How close `cand` is to `query`, lower is closer: (class, distance). Classes: 0 equal ignoring
+/// case and `._-`; 1 the same name parts up to order and [`SYNONYMS`]; 2 a substring; 3 edit
+/// distance capped at a third of the query length.
+fn closeness(query: &str, cand: &str) -> Option<(usize, usize)> {
     let norm = |s: &str| -> String {
         s.chars()
             .filter(|c| !matches!(c, '.' | '_' | '-'))
             .map(|c| c.to_ascii_lowercase())
             .collect()
     };
-    let q = norm(query);
+    let (q, c) = (norm(query), norm(cand));
     let q_len = q.chars().count();
-    let cap = (q_len / 3).max(1);
-    let mut ranked: Vec<(usize, usize, usize, &'a str)> = candidates
+    let shorter = q_len.min(c.chars().count());
+    if c == q {
+        Some((0, 0))
+    } else if name_parts(query) == name_parts(cand) {
+        Some((1, 0))
+    } else if shorter >= 3 && (c.contains(&q) || q.contains(&c)) {
+        Some((2, 0))
+    } else {
+        let d = edit_distance(&q, &c);
+        (d <= (q_len / 3).max(1)).then_some((3, d))
+    }
+}
+
+/// Up to three names close to `query`, best first (see [`closeness`]).
+pub fn suggest<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut ranked: Vec<((usize, usize), usize, &'a str)> = candidates
         .into_iter()
-        .filter_map(|cand| {
-            let c = norm(cand);
-            let shorter = q_len.min(c.chars().count());
-            if c == q {
-                Some((0, 0, cand.len(), cand))
-            } else if shorter >= 3 && (c.contains(&q) || q.contains(&c)) {
-                Some((1, 0, cand.len(), cand))
-            } else {
-                let d = edit_distance(&q, &c);
-                (d <= cap).then_some((2, d, cand.len(), cand))
-            }
-        })
+        .filter_map(|cand| closeness(query, cand).map(|r| (r, cand.len(), cand)))
         .collect();
     ranked.sort();
-    ranked.dedup_by_key(|r| r.3);
-    ranked.into_iter().take(3).map(|r| r.3).collect()
+    ranked.dedup_by_key(|r| r.2);
+    ranked.into_iter().take(3).map(|r| r.2).collect()
+}
+
+/// Names to offer for an unknown field `query` of the object schema `node`, as dotted paths below
+/// it (up to 5 levels, through `$ref`, items and oneOf), ranked by [`closeness`] then depth: an
+/// exact or same-parts name deeper down beats a near name at the top (`radial_blur` on shot:
+/// `lens.radial_blur`); a flattened path counts as its last name (`bloom_threshold`:
+/// `bloom.threshold`). Below the top a substring does not count: `length` inside
+/// `focal_length` names another thing.
+pub fn field_hints(query: &str, node: &J, defs: &J) -> Vec<String> {
+    let mut found: Vec<(usize, usize, usize, String)> = vec![];
+    let mut level: Vec<(String, &J)> = vec![(String::new(), node)];
+    for depth in 0..5 {
+        let mut next = vec![];
+        for (path, v) in &level {
+            for (k, child) in props_of(v, defs, 0) {
+                let p = if path.is_empty() { k.to_owned() } else { format!("{path}.{k}") };
+                let whole = closeness(query, &p).filter(|r| r.0 <= 1);
+                if let Some((class, d)) = closeness(query, k)
+                    .into_iter()
+                    .chain(whole)
+                    .min()
+                    .filter(|r| depth == 0 || r.0 != 2)
+                {
+                    found.push((class, depth, d, p.clone()));
+                }
+                next.push((p, child));
+            }
+        }
+        level = next;
+    }
+    found.sort_by(|a, b| (a.0, a.1, a.2, a.3.len(), &a.3).cmp(&(b.0, b.1, b.2, b.3.len(), &b.3)));
+    let Some(&(class, depth, ..)) = found.first() else {
+        return vec![];
+    };
+    found
+        .into_iter()
+        .filter(|f| f.1 == depth && (depth == 0 || f.0 == class))
+        .take(3)
+        .map(|f| f.3)
+        .collect()
+}
+
+/// `; did you mean 'a', 'b'?` for [`field_hints`], `prefix` put before each name; empty if none.
+pub(crate) fn field_hint_text(query: &str, node: &J, defs: &J, prefix: &str) -> String {
+    let hints = field_hints(query, node, defs);
+    if hints.is_empty() {
+        return String::new();
+    }
+    let quoted: Vec<String> = hints.iter().map(|h| format!("'{prefix}{h}'")).collect();
+    format!("; did you mean {}?", quoted.join(", "))
 }
 
 pub fn suggest_closest<'a>(
@@ -908,7 +994,6 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
     let J::Obj(props) = &mut cloned["properties"] else {
         return fail(&format!("{op}: schema properties missing"));
     };
-    let valid_keys: Vec<String> = props.keys().cloned().collect();
     // A dotted path (`actors.material`) keeps its whole top-level field.
     let tops: Vec<&str> = fields
         .iter()
@@ -916,11 +1001,13 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
         .collect();
     for &f in &tops {
         if !props.contains_key(f) {
-            let mut msg = format!("{op}: unknown field '{f}' in --fields");
-            if let Some(sugg) = suggest_closest(f, valid_keys.iter().map(String::as_str)) {
-                msg.push_str(&format!("; did you mean '{sugg}'?"));
+            if let Some(addin) = crate::ext::missing_addin(f) {
+                return crate::ext::pro_required_error(addin, f);
             }
-            return fail(&msg);
+            return fail(&format!(
+                "{op}: unknown field '{f}' in --fields{}",
+                field_hint_text(f, op_def, &schema()["$defs"], "")
+            ));
         }
     }
     let wanted: BTreeSet<&str> = tops.into_iter().collect();
@@ -1163,11 +1250,14 @@ fn field_at<'a>(schema: &'a J, defs: &'a J, op: &str, path: &str) -> R<&'a J> {
     for seg in path.split('.') {
         let props = props_of(node, defs, 0);
         let Some(&next) = props.get(seg) else {
-            let mut msg = format!("{op}: unknown field '{walked}{seg}' in --fields");
-            if let Some(sugg) = suggest_closest(seg, props.keys().copied()) {
-                msg.push_str(&format!("; did you mean '{walked}{sugg}'?"));
+            // a paid field is an offer, not a typo (as on submit)
+            if let Some(addin) = crate::ext::missing_addin(seg).filter(|_| walked.is_empty()) {
+                return crate::ext::pro_required_error(addin, seg);
             }
-            return fail(&msg);
+            return fail(&format!(
+                "{op}: unknown field '{walked}{seg}' in --fields{}",
+                field_hint_text(seg, node, defs, &walked)
+            ));
         };
         node = next;
         walked.push_str(seg);
@@ -1780,5 +1870,24 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(data, workflow_names().collect::<BTreeSet<_>>());
+    }
+
+    #[test]
+    fn unknown_field_hints_reach_nested_and_synonym_names() {
+        let defs = &schema()["$defs"];
+        let hints = |op: &str, q: &str| field_hints(q, &defs[format!("op_{op}").as_str()], defs);
+        assert_eq!(hints("shot", "radial_blur"), ["lens.radial_blur"]);
+        assert_eq!(hints("shot", "bloom_threshold"), ["bloom.threshold"]);
+        assert_eq!(hints("edit", "event_sfx"), ["event_audio"]);
+        assert!(hints("shot", "focal_length").iter().all(|h| !h.ends_with(".length")));
+        for e in [
+            describe_op_brief("shot", Some(&["radial_blur".to_owned()]), false),
+            describe_op("shot", Some(&["radial_blur".to_owned()]), false),
+        ] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("did you mean 'lens.radial_blur'?"), "{e}");
+        }
+        let e = describe_op_brief("edit", Some(&["event_sfx".to_owned()]), false).unwrap_err();
+        assert!(e.to_string().contains("did you mean 'event_audio'?"), "{e}");
     }
 }

@@ -772,8 +772,8 @@ pub fn diff(m: &Model, j: &J) -> R<J> {
 fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     let fps = rate(&j["fps"], 30.)?;
     let end = (a.clip.duration.max(b.clip.duration) * fps).round() as usize;
-    if end > 36000 {
-        return fail("diff exceeds frame budget");
+    if end > crate::validate::MAX_FRAMES {
+        return fail(&format!("diff: last frame {end} is over the {} frame budget", crate::validate::MAX_FRAMES));
     }
     let ids = joints(m);
     let rest = m.world(&m.rest);

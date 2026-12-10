@@ -49,8 +49,8 @@ pub(crate) fn timestamps(path: &Path) -> R<Vec<f64>> {
                 return fail("reference timestamps must be increasing");
             }
             pts.push(t);
-            if pts.len() > 36000 {
-                return fail("reference exceeds 36000 frames");
+            if pts.len() > crate::validate::MAX_FRAMES {
+                return fail(&format!("reference exceeds {} frames", crate::validate::MAX_FRAMES));
             }
             if pts.len() % 60 == 0 {
                 crate::tick()?
@@ -99,7 +99,10 @@ pub fn review(j: &J) -> R<J> {
     let side = j["size"].opt_u(192)?;
     let cols = j["columns"].opt_u(4)?.min(selected.len());
     if !(32..=1024).contains(&side) || cols == 0 || cols > 16 || side * side * cols > 8_388_608 {
-        return fail("invalid reference sheet dimensions");
+        return fail(&format!(
+            "{}: size {side} must be 32..=1024 px, columns {cols} 1..=16, and size x size x columns <= 8388608",
+            j["op"].s()?
+        ));
     }
     let overlay = if j["op"].s()? == "overlay" {
         let d = if let Ok(s) = j["views2d"].s() {

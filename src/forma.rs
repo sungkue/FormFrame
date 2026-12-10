@@ -404,6 +404,20 @@ pub fn async_execute(j: &J) -> R<J> {
     }
     Ok(result)
 }
+/// Limits of the bundled Forma binary (no source here) whose native error does not say the cause,
+/// keyed by a fragment of that error; the note is appended to stderr of the failed run.
+const KNOWN_LIMITS: &[(&str, &str)] = &[(
+    "self-intersecting surface",
+    "formframe: if this part uses revolve, Forma closes an open (r, z) profile through the axis (r = 0); a section that does not touch the axis must repeat its first point at the end\n",
+)];
+
+fn known_limit(stdout: &str, stderr: &str) -> Option<&'static str> {
+    KNOWN_LIMITS
+        .iter()
+        .find(|(error, _)| stdout.contains(error) || stderr.contains(error))
+        .map(|(_, note)| *note)
+}
+
 pub fn execute(j: &J) -> R<J> {
     let executable = binary()?;
     let mut args = j["args"]
@@ -473,6 +487,12 @@ pub fn execute(j: &J) -> R<J> {
         Ok((output?, errors, status))
     })?;
     let code = status.code().unwrap_or(1);
+    let mut errors = errors;
+    if code != 0
+        && let Some(note) = known_limit(&output, &errors)
+    {
+        errors.push_str(note);
+    }
     let output = if code == 0 && j["compact"] == J::Bool(true) {
         summarize_stdout(&output).unwrap_or(output)
     } else {
@@ -619,5 +639,13 @@ diff: +wall (vol=1.000); +floor (vol=2.000)
         let code: i32 = -1073741819; // STATUS_ACCESS_VIOLATION (0xC0000005)
         let encoded = num(code as u32 as usize);
         assert_eq!(encoded.u().unwrap(), 0xC000_0005usize);
+    }
+
+    #[test]
+    fn revolve_self_intersection_gets_the_profile_rule() {
+        // forma 0.4.4: revolve of a 12-point off-axis loop without the closing point
+        let native = r#"{"error":"invariant violation on 'a': self-intersecting surface (faces of one shell pass through each other) (auto-rolled back)","ok":false}"#;
+        assert!(known_limit(native, "").is_some_and(|n| n.contains("repeat its first point")));
+        assert!(known_limit(r#"{"error":"line 1: unknown function 'revolv'"}"#, "").is_none());
     }
 }
