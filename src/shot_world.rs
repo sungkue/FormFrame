@@ -924,14 +924,28 @@ pub fn reports(
     let mut res = obj([]);
     let mut ik = vec![];
     let mut look = vec![];
+    let mut warnings = vec![];
     for a in actors {
         let post = &a.timeline.post;
-        for g in &post.iks {
+        for (gi, g) in post.iks.iter().enumerate() {
             let (mut n, mut max, mut sum) = (0usize, 0f64, 0f64);
+            let (mut deficit, mut short_frames) = (0f64, vec![]);
             for f in start..=end {
                 let t = clock.at(f as f64 / fps);
                 let tq = a.timeline.quantize(t);
-                if g.envelope(tq * post.fps) < 0.999 {
+                let weight = g.envelope(tq * post.fps);
+                if weight <= 0. {
+                    continue;
+                }
+                // the chain as the solve sees it: gaze and later goals move it only afterwards
+                let (raw, place) = a.timeline.at_raw(a.model, t);
+                let [x, y, z] = g.ids.map(|i| place.pt(raw[i].1));
+                let d = crate::kinematics::reach_deficit(x, y, z, g.target.at(tq));
+                if d > crate::kinematics::REACH_SLACK_M {
+                    deficit = deficit.max(d);
+                    short_frames.push(f);
+                }
+                if weight < 0.999 {
                     continue;
                 }
                 let (world, place) = a.timeline.at(a.model, t);
@@ -940,7 +954,7 @@ pub fn reports(
                 max = max.max(err);
                 sum += err;
             }
-            ik.push(obj([
+            let mut row = obj([
                 ("actor", st(&a.label)),
                 ("bones", arr(g.ids.iter().map(|&i| st(&a.model.names[i])))),
                 ("frames_checked", num(n)),
@@ -949,7 +963,12 @@ pub fn reports(
                     "mean_error_m",
                     J::Num(if n > 0 { sum / n as f64 } else { 0. }),
                 ),
-            ]));
+            ]);
+            let what = format!("actor '{}' ik_targets[{gi}]", a.label);
+            let unreachable =
+                crate::kinematics::ik_unreachable(&mut row, &what, deficit, &short_frames);
+            warnings.extend(unreachable.map(|w| st(&w)));
+            ik.push(row);
         }
         if let Some(l) = &post.look {
             let (mut first, mut peak, mut last) = (None, 0f64, 0f64);
@@ -989,6 +1008,9 @@ pub fn reports(
     }
     if !look.is_empty() {
         res["look_at_report"] = arr(look);
+    }
+    if !warnings.is_empty() {
+        res["warnings"] = arr(warnings);
     }
     res
 }

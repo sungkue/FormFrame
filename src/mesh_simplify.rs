@@ -432,6 +432,8 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         group.entry(mesh.node).or_default().push(mesh);
     }
     let mut after = 0;
+    // triangles left above each part's goal: what no collapse could remove
+    let mut over = 0;
     let mut parts = Vec::new();
     let mut max_used: f64 = 0.0;
     let mut old_misses = 0.0;
@@ -495,9 +497,11 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
                 new_misses += ca * g.f.len() as f64;
                 max_used = max_used.max(used);
                 after += g.f.len();
+                over += g.f.len().saturating_sub(goal);
                 parts.push(obj([
                     ("node", num(node)),
                     ("tris_before", num(n)),
+                    ("tris_target", num(goal)),
                     ("tris_after", num(g.f.len())),
                     ("max_error_used", J::Num(used)),
                     ("acmr_before", J::Num(cb)),
@@ -566,11 +570,24 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         old_misses / after as f64,
         new_misses / after as f64
     );
-    let warnings = if morph {
+    let mut warnings = if morph {
         vec![st("Morph targets were removed")]
     } else {
         vec![]
     };
+    let reach = crate::dynamics::Convergence {
+        error: over as f64,
+        tolerance: 0.,
+    };
+    warnings.extend(
+        reach
+            .warning(
+                "mesh-polish simplification",
+                "triangles",
+                "max_geometric_error, lock_borders or preserve_uv_seams left no further collapse; raise max_geometric_error or unlock borders and seams",
+            )
+            .map(|w| st(&w)),
+    );
     if j["compact"] == J::Bool(true) {
         return Ok(obj([
             ("ok", J::Bool(true)),
@@ -587,6 +604,8 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         ("output", st(&dst.to_string_lossy())),
         ("faces_before", num(before)),
         ("faces_after", num(after)),
+        ("target_faces", num(target)),
+        ("target_reached", J::Bool(reach.converged())),
         ("achieved_ratio", J::Num(after as f64 / before as f64)),
         ("max_error_used", J::Num(max_used)),
         ("acmr_before", J::Num(old_misses / after as f64)),

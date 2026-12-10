@@ -1,6 +1,6 @@
 use crate::{
     R,
-    dynamics::arc::analyze_trajectory,
+    dynamics::{BodyPass, arc::analyze_trajectory, body_passes},
     fail,
     json::*,
     math::{M, Q, Tr, V},
@@ -17,9 +17,18 @@ pub struct Trajectory6Dof {
     pub bounds_min: V,
     pub bounds_max: V,
     pub report: J,
+    /// Closest pass to each gravity body (`report.bodies`); no surface stops the solve there.
+    pub(crate) bodies: Vec<BodyPass>,
 }
 
 impl Trajectory6Dof {
+    /// Result warnings: one per gravity body the track goes below the surface of.
+    pub(crate) fn warnings(&self, what: &str) -> Vec<String> {
+        let passes = self.bodies.iter().enumerate();
+        passes
+            .filter_map(|(i, p)| p.warning(what, i, self.t0))
+            .collect()
+    }
     /// Solved transform at actor/clip time `t`: the initial state before `t0`, the final one after the solve.
     pub fn sample(&self, t: f64) -> Tr {
         if self.samples.is_empty() {
@@ -1281,6 +1290,8 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         })
         .collect();
     let arc = analyze_trajectory(&frame_pts, fps, &BTreeSet::new());
+    let bodies: Vec<(V, f64)> = cfg.bodies.iter().map(|b| (b.pos, b.radius)).collect();
+    let passes = body_passes(samples.iter().map(|(t, tr)| (*t, tr.t)), &bodies);
 
     let mut report = obj([
         ("kind", st(j["kind"].s().unwrap_or("free_6dof"))),
@@ -1293,6 +1304,10 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         ("peak_g", J::Num(peak_g)),
         ("peak_heat_flux", J::Num(peak_heat_flux)),
         ("arc_qa", arc.to_json()),
+        (
+            "bodies",
+            arr(passes.iter().enumerate().map(|(i, p)| p.to_json(i, t0))),
+        ),
     ]);
     if let Some(ls) = liftoff_s {
         report["liftoff_s"] = J::Num(ls);
@@ -1310,6 +1325,7 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         bounds_min: bmin,
         bounds_max: bmax,
         report,
+        bodies: passes,
     })
 }
 
@@ -1338,10 +1354,40 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!(max_err < 1e-3, "orbit radius drift {max_err}");
         assert_eq!(traj.report["arc_qa"]["kink_count"].u()?, 0);
+        // the 47 m orbit clears the radius-36 body by 11 m all the way round
+        let body = &traj.report["bodies"].items()?[0];
+        assert!(
+            (body["min_altitude_m"].f()? - 11.0).abs() < 0.1,
+            "{}",
+            body.dump()
+        );
+        assert_eq!(body["impact_t_s"], J::Null);
+        assert!(traj.warnings("orbiter").is_empty());
         // Full 360 orbit ends close to initial position.
         let p0 = traj.samples.first().unwrap().1.t;
         let p1 = traj.samples.last().unwrap().1.t;
         assert!((p1 - p0).len() < 1.5, "start {:?} vs end {:?}", p0, p1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_into_a_gravity_body_is_reported_and_warned() -> R<()> {
+        // Thrown at the radius-5 body from 20 m out at 30 m/s: it is below the surface within 0.5 s.
+        let spec = parse(
+            br#"{"kind": "free_6dof", "duration_s": 1, "t0": 2, "pos": [20, 0, 0], "vel": [-30, 0, 0],
+            "gravity_bodies": [{"pos": [0, 0, 0], "mu": 1000, "radius": 5}]}"#,
+        )?;
+        let traj = solve(&spec, 24.0, 1.0)?;
+        let body = &traj.report["bodies"].items()?[0];
+        assert!(body["min_altitude_m"].f()? < 0.);
+        // times are on the actor clock: t0 + solve time
+        let impact = body["impact_t_s"].f()?;
+        assert!(impact > 2.0 && impact < 2.5, "{impact}");
+        let warnings = traj.warnings("actor 'rock' motion_6dof");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with(
+            "actor 'rock' motion_6dof: the track goes below the surface of body 0 (radius 5 m)"
+        ));
         Ok(())
     }
 
