@@ -1949,12 +1949,15 @@ fn apply_barrel_distortion(rgb: &mut [u8], w: usize, h: usize, k: f64) {
     let src = rgb.to_vec();
     let cx = w as f64 * 0.5;
     let cy = h as f64 * 0.5;
+    // k > 0 samples outward: dividing by the corner scale (r2 = 1.26) keeps every sample in the
+    // frame, so clamped edge pixels never smear into a band (k <= 0 already samples inward)
+    let fit = 1.0 + k.max(0.0) * 1.26;
     crate::parallel::rows(rgb, w * 3, |y, row| {
         let dy = (y as f64 + 0.5 - cy) / cy;
         for (x, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let dx = (x as f64 + 0.5 - cx) / cx;
             let r2 = dx * dx + dy * dy * 0.26;
-            let scale = 1.0 + k * r2;
+            let scale = (1.0 + k * r2) / fit;
             let fx = (cx + dx * scale * cx - 0.5).clamp(0.0, (w - 1) as f64);
             let fy = (cy + dy * scale * cy - 0.5).clamp(0.0, (h - 1) as f64);
             let x0 = fx.floor() as usize;
@@ -2641,5 +2644,25 @@ mod tests {
         let cine =
             Film::new(&parse(br#"{"look_preset":"cine_golden_hour"}"#).unwrap(), 16, 16).unwrap();
         assert_eq!(cine.ss, 1);
+    }
+    #[test]
+    fn barrel_distortion_never_smears_frame_edges() {
+        // R ramps along x, G along y: a clamped (smeared) edge repeats the same value
+        let (w, h) = (100, 60);
+        for k in [0.08, 0.5, -0.1] {
+            let mut rgb: Vec<u8> = (0..w * h)
+                .flat_map(|i| [((i % w) * 2) as u8, ((i / w) * 4) as u8, 0])
+                .collect();
+            apply_barrel_distortion(&mut rgb, w, h, k);
+            let px = |x: usize, y: usize| &rgb[(y * w + x) * 3..(y * w + x) * 3 + 2];
+            for y in [0, h / 2, h - 1] {
+                assert_ne!(px(0, y)[0], px(1, y)[0], "k {k}: left edge smeared, row {y}");
+                assert_ne!(px(w - 1, y)[0], px(w - 2, y)[0], "k {k}: right edge, row {y}");
+            }
+            for x in [0, w / 2, w - 1] {
+                assert_ne!(px(x, 0)[1], px(x, 1)[1], "k {k}: top edge smeared, column {x}");
+                assert_ne!(px(x, h - 1)[1], px(x, h - 2)[1], "k {k}: bottom edge, column {x}");
+            }
+        }
     }
 }

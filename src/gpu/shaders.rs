@@ -3089,7 +3089,9 @@ void main() {
     if (abs(u_distortion) > 1e-5) {
         vec2 d = (uv - vec2(0.5)) * 2.0;
         float r2d = d.x * d.x + d.y * d.y * 0.26;
-        base_uv = clamp(vec2(0.5) + (uv - vec2(0.5)) * (1.0 + u_distortion * r2d), 0.0, 1.0);
+        // same corner fit as CPU `apply_barrel_distortion`: k > 0 never samples past the frame
+        float fit = 1.0 + max(u_distortion, 0.0) * 1.26;
+        base_uv = clamp(vec2(0.5) + (uv - vec2(0.5)) * ((1.0 + u_distortion * r2d) / fit), 0.0, 1.0);
     }
     vec3 col = texture(u_tex, base_uv).rgb;
 

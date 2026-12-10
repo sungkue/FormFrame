@@ -688,7 +688,7 @@ pub(crate) const INPUT_FIELDS: [&str; 17] = [
     "contacts",
     "initial_state",
 ];
-const OTHER_PATH_FIELDS: [&str; 10] = [
+const OTHER_PATH_FIELDS: [&str; 11] = [
     "output",
     "output_overlay",
     "output_json",
@@ -699,6 +699,7 @@ const OTHER_PATH_FIELDS: [&str; 10] = [
     "export",
     "state_out",
     "events_out",
+    "trajectory_out",
 ];
 pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
     let absolute = |s: &str| -> R<J> {
