@@ -2693,7 +2693,7 @@ mod tests {
         assert!(paths.contains("lens.grade") && paths.contains("atmosphere.clouds"));
         for path in &paths {
             for (name, preset) in look_presets().obj().unwrap() {
-                let mut on = J::Null;
+                let mut on = obj([]);
                 for group in ["defaults", "shot_defaults"] {
                     if let J::Obj(m) = &preset[group] {
                         for (k, v) in m {
