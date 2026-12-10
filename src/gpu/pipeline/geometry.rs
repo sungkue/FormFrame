@@ -265,7 +265,11 @@ fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs) -> R<()> {
             gl.u1f(
                 shell_prog,
                 "u_hero_mask",
-                if mf.node_offset == 0 { 1.0 } else { 0.0 },
+                if mf.node_offset == f.shot.setup.hero_node_offset {
+                    1.0
+                } else {
+                    0.0
+                },
             );
 
             gl.bind_vao(um.vao);
@@ -846,7 +850,11 @@ fn draw_mesh(
         gl.u1f(
             cprog,
             "u_hero_mask",
-            if mf.node_offset == 0 { 1.0 } else { 0.0 },
+            if mf.node_offset == f.shot.setup.hero_node_offset {
+                1.0
+            } else {
+                0.0
+            },
         );
         gl.u1i(cprog, "u_is_emitter", i32::from(emits));
 
@@ -931,7 +939,11 @@ fn draw_mesh(
         is_blend,
         mask_rgb,
         mid_u16,
-        if mf.node_offset == 0 { 1.0 } else { 0.0 },
+        if mf.node_offset == f.shot.setup.hero_node_offset {
+            1.0
+        } else {
+            0.0
+        },
     );
 
     draw_mesh_indices(gl, um, mf, mf_idx, is_blend, slots);

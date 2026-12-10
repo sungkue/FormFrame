@@ -11,41 +11,59 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
+/// Presentation time of every frame of the first video stream, ascending: the packets' times
+/// (no decode; packets come in decode order, hence the sort), or the decoded frames' times when a
+/// packet has none.
 pub(crate) fn timestamps(path: &Path) -> R<Vec<f64>> {
+    let pts = match probe_times(path, true)? {
+        Some(mut pts) => {
+            pts.sort_by(f64::total_cmp);
+            pts
+        }
+        None => {
+            probe_times(path, false)?.ok_or("reference frame missing presentation timestamp")?
+        }
+    };
+    if pts.windows(2).any(|w| w[1] <= w[0]) {
+        return fail("reference timestamps must be increasing");
+    }
+    Ok(pts)
+}
+/// One ffprobe pass: packet `pts_time` (discarded packets left out) or decoded frame
+/// `best_effort_timestamp_time`; `None` at the first time that is `N/A`.
+fn probe_times(path: &Path, packets: bool) -> R<Option<Vec<f64>>> {
+    let (section, entries) = if packets {
+        ("-show_packets", "packet=pts_time,flags")
+    } else {
+        ("-show_frames", "frame=best_effort_timestamp_time")
+    };
     let mut p = Command::new(crate::render_types::ffprobe())
-        .args([
-            "-v",
-            "error",
-            "-threads",
-            "1",
-            "-select_streams",
-            "v:0",
-            "-show_frames",
-            "-show_entries",
-            "frame=best_effort_timestamp_time",
-            "-of",
-            "csv=p=0",
-        ])
+        .args(["-v", "error", "-select_streams", "v:0", section])
+        .args(["-show_entries", entries, "-of", "csv=p=0"])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
-    let result = (|| -> R<Vec<f64>> {
+    let result = (|| -> R<Option<Vec<f64>>> {
         crate::system::encoder(&p)?;
         let mut pts = vec![];
         for line in BufReader::new(p.stdout.take().ok_or("ffprobe output")?).lines() {
             let line = line?;
-            let cell = line.split(',').next().unwrap_or("").trim();
+            let mut cells = line.split(',');
+            let cell = cells.next().unwrap_or("").trim();
             if cell.is_empty() || cell.starts_with("side_data") {
+                continue;
+            }
+            if packets && cells.next().is_some_and(|flags| flags.contains('D')) {
                 continue;
             }
             let Ok(t) = cell.parse::<f64>() else {
                 if cell == "N/A" {
-                    return fail("reference frame missing presentation timestamp");
+                    return Ok(None);
                 }
                 continue;
             };
-            if !t.is_finite() || pts.last().is_some_and(|v| t <= *v) {
+            if !t.is_finite() {
                 return fail("reference timestamps must be increasing");
             }
             pts.push(t);
@@ -65,14 +83,16 @@ pub(crate) fn timestamps(path: &Path) -> R<Vec<f64>> {
         if pts.is_empty() {
             return fail("no video frames");
         }
-        Ok(pts)
+        Ok(Some(pts))
     })();
-    if result.is_err() {
+    // stopped early (error or a time that is N/A): its exit status says nothing
+    let stopped = !matches!(result, Ok(Some(_)));
+    if stopped {
         let _ = p.kill();
     }
     let status = p.wait()?;
     let r = result?;
-    if !status.success() {
+    if !stopped && !status.success() {
         return fail("ffprobe failed");
     }
     Ok(r)
@@ -148,7 +168,8 @@ pub fn review(j: &J) -> R<J> {
     };
     let rows = selected.len().div_ceil(cols);
     let mut png = Png::new(Path::new(j["output"].s()?), cols * side, rows * side)?;
-    let mut proc=Command::new(crate::render_types::ffmpeg()).args(["-hide_banner","-loglevel","error","-nostdin","-threads","1","-i"]).arg(path).args(["-map","0:v:0","-an","-sn","-vf",&format!("scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2"),"-filter_threads","1","-threads","1","-fps_mode","passthrough","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    // the decoder's own thread count (bit-exact at any count); scaling stays single-threaded
+    let mut proc=Command::new(crate::render_types::ffmpeg()).args(["-hide_banner","-loglevel","error","-nostdin","-i"]).arg(path).args(["-map","0:v:0","-an","-sn","-vf",&format!("scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2"),"-filter_threads","1","-threads","1","-fps_mode","passthrough","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let decoded = (|| -> R<(Vec<J>, Vec<J>)> {
         crate::system::encoder(&proc)?;
         let mut reader = BufReader::new(proc.stdout.take().ok_or("ffmpeg output")?);

@@ -743,6 +743,10 @@ fn detect_popping_spans(
     }
 }
 
+/// `thresholds` keys of the popping detection: naming one asks for the patches that answer it
+/// (score's non_hit_angular_pop and abrupt_transition_timing, the clip-edit motion_diff snap patch).
+pub(crate) const POPPING_KEYS: [&str; 3] = ["popping", "popping_accel_deg_s2", "popping_min_deg"];
+
 pub fn analyze_kinetics(
     m: &Model,
     j: &J,
@@ -953,9 +957,9 @@ pub fn analyze_kinetics(
         }
     }
 
-    let rig = crate::rig::HumanoidRigMap::resolve_for_job(m, j, cfg)?;
+    let body = crate::body::Body::for_job(m, j, cfg)?;
     let rest_w = m.world(&m.rest);
-    let up_axis = crate::rig::HumanoidRigMap::detect_up_axis(m, &rest_w, &rig);
+    let up_axis = body.up_axis(&rest_w);
     let (hu, hv) = ground_axes(up_axis);
 
     let mut y_lo = f64::INFINITY;
@@ -972,7 +976,7 @@ pub fn analyze_kinetics(
     // Collect explicit contact masks from j["contacts"] or cfg["feet"], else auto-detect foot bones
     let (foot_masks, contact_source) = parse_explicit_contacts(m, j, cfg, n, &tracked)?;
     let foot_candidates: Vec<usize> = if foot_masks.is_empty() {
-        let mut fc = rig.contact_nodes();
+        let mut fc = body.contact_bones();
         if fc.is_empty() {
             fc = tracked
                 .iter()
@@ -1004,7 +1008,7 @@ pub fn analyze_kinetics(
         vec![]
     };
 
-    let pelvis_node = rig.pelvis.or_else(|| {
+    let pelvis_node = body.pelvis.or_else(|| {
         tracked
             .iter()
             .copied()
@@ -1014,12 +1018,12 @@ pub fn analyze_kinetics(
             })
             .or_else(|| tracked.first().copied())
     });
-    let upper_node = rig
+    let upper_node = body
         .chest
-        .or(rig.spine2)
-        .or(rig.neck)
-        .or(rig.spine1)
-        .or(rig.spine)
+        .or(body.spine.get(2).copied())
+        .or(body.neck.first().copied())
+        .or(body.spine.get(1).copied())
+        .or(body.spine.first().copied())
         .or_else(|| {
             tracked
                 .iter()
@@ -1042,7 +1046,7 @@ pub fn analyze_kinetics(
         let foot_ref: Vec<usize> = if !all_feet.is_empty() {
             all_feet.clone()
         } else {
-            rig.contact_nodes()
+            body.contact_bones()
         };
         let mut init_foot_h = f64::INFINITY;
         if !foot_ref.is_empty() {

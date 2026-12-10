@@ -186,14 +186,20 @@ fn apply_smooth_spans(m: &Model, poses: &mut [Vec<Tr>], spans: &J) -> R<()> {
 }
 
 pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
-    retimed_metadata(src, clip, n, fps, None)
+    retimed_metadata(
+        src["extras"]["formframe_events"].clone(),
+        clip.qa.clone(),
+        n,
+        fps,
+        None,
+    )
 }
 
-/// Source clip events and QA frames moved onto the `n` output frames at `fps`: rescaled from the
+/// Base clip events and QA frames moved onto the `n` output frames at `fps`: rescaled from the
 /// source fps, then through the retime map when there is one.
 fn retimed_metadata(
-    src: &J,
-    clip: &Clip,
+    mut events: J,
+    mut qa: J,
     n: usize,
     fps: f64,
     retime: Option<&Retime>,
@@ -201,8 +207,6 @@ fn retimed_metadata(
     // Source frame position `p` (in output-fps frames) -> output frame position, and back.
     let out = |p: f64| retime.map_or(p, |r| r.out(p));
     let back = |k: usize| retime.map_or(k as f64, |r| r.src(k as f64));
-    let mut events = src["extras"]["formframe_events"].clone();
-    let mut qa = clip.qa.clone();
     if let J::Obj(_) = &events {
         let old = rate(&events["fps"], fps)?;
         let frame = |i: usize| num((out(i as f64 * fps / old).round() as usize).min(n - 1));
@@ -284,11 +288,24 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let has_source = j["source_clip"] != J::Null;
     let has_keyposes = j["keyposes"] != J::Null;
     let has_6dof = j["solve_6dof"] != J::Null;
-    if !has_source && !has_keyposes && !has_6dof {
-        return fail("clip-edit requires source_clip, keyposes, or solve_6dof");
+    let has_loco = j["locomotion"] != J::Null;
+    if !has_source && !has_keyposes && !has_6dof && !has_loco {
+        return fail("clip-edit requires source_clip, keyposes, solve_6dof, or locomotion");
+    }
+    if has_loco
+        && let Some(other) = ["keyposes", "source_clip", "solve_6dof"]
+            .into_iter()
+            .find(|k| j[*k] != J::Null)
+    {
+        return fail(&format!(
+            "locomotion and {other}: one base-pose source; put attack keys in locomotion.moves[].keyposes"
+        ));
     }
     crate::reach::report_ignored(&j["reach_ik"])?;
     let fps = rate(&j["fps"], 30.)?;
+    let config = crate::input_doc(j, "config")?;
+    let mpu = config["meters_per_unit"].opt_f(1.)?;
+    let resolve_body = || crate::body::Body::resolve(m, &j["rig_roles"], "rig_roles");
     let mut max_morph_f = 0usize;
     for entry in j["morph_keys"].list()? {
         for key in entry["keys"].items()? {
@@ -313,9 +330,32 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let mut warnings = vec![];
     let mut keypose_ik_report = vec![];
     let mut keypose_facing = None;
+    let (mut loco_events, mut loco_report) = (J::Null, None);
     let mut stage_ms = std::collections::BTreeMap::new();
     let t = std::time::Instant::now();
-    let mut poses = if has_keyposes {
+    let mut poses = if has_loco {
+        if mpu <= 0. {
+            return fail(&format!(
+                "config.meters_per_unit {mpu}: locomotion needs a positive value"
+            ));
+        }
+        let body = resolve_body()?;
+        let built = crate::locomotion::build(m, &j["locomotion"], &body, fps, 9.81 / mpu, &[])?;
+        for (field, got, used, why) in built.adjusted {
+            crate::system::adjusted(&field, got, used, why);
+        }
+        let mut poses = built.poses;
+        let mut last = (poses.len() - 1).max(max_morph_f);
+        if let Ok(req_n) = j["frames"].u() {
+            last = last.max(req_n.saturating_sub(1));
+        }
+        pose_budget(last as f64, m, j)?;
+        let hold = poses[poses.len() - 1].clone();
+        poses.resize(last + 1, hold);
+        applied.push(st("locomotion"));
+        (loco_events, loco_report) = (built.events, Some(built.report));
+        poses
+    } else if has_keyposes {
         let base_poses = if let Some(ref clip) = src_clip {
             let mut last = (clip.duration * fps).round().max(max_morph_f as f64);
             if let Ok(req_n) = j["frames"].u() {
@@ -346,7 +386,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             return fail("morph_keys exceed synthesized keyposes frame range");
         }
         applied.push(st("keyposes"));
-        keypose_facing = facing(m, &j["keyposes"], &syn)?;
+        keypose_facing = facing(m, &resolve_body()?, &j["keyposes"], &syn)?;
         syn
     } else if has_source {
         let clip = src_clip.as_ref().unwrap();
@@ -380,7 +420,14 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         let n = (last as usize).max(1) + 1;
         vec![m.rest.clone(); n]
     };
-    lap(&mut stage_ms, if has_keyposes { "keyposes" } else { "source" }, t);
+    let stage = if has_loco {
+        "locomotion"
+    } else if has_keyposes {
+        "keyposes"
+    } else {
+        "source"
+    };
+    lap(&mut stage_ms, stage, t);
     let retime = if j["retime"] != J::Null {
         let t = std::time::Instant::now();
         let r = Retime::parse(&j["retime"], poses.len())?;
@@ -521,15 +568,21 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     }
     let mut look_at = None;
     if j["breathing"] != J::Null || j["idle_sway"] != J::Null || j["look_at"] != J::Null {
-        let roles = crate::pose_synth::RigRoles::resolve(m);
-        if crate::micro_motion::apply_breathing(m, &roles, &mut poses, fps, &j["breathing"])? {
+        let body = resolve_body()?;
+        if crate::micro_motion::apply_breathing(m, &body, &mut poses, fps, &j["breathing"])? {
             applied.push(st("breathing"));
         }
-        if crate::micro_motion::apply_idle_sway(m, &roles, &mut poses, fps, &j["idle_sway"])? {
+        if crate::micro_motion::apply_idle_sway(m, &body, &mut poses, fps, &j["idle_sway"])? {
             applied.push(st("idle_sway"));
         }
-        look_at = crate::micro_motion::look_at(m, &roles, &mut poses, fps, &j["look_at"])?;
-        if look_at.is_some() {
+        if j["look_at"] != J::Null {
+            look_at = Some(crate::micro_motion::look_at(
+                m,
+                &body,
+                &mut poses,
+                fps,
+                &j["look_at"],
+            )?);
             applied.push(st("look_at"));
         }
     }
@@ -542,7 +595,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         let node = if spec["bone"] != J::Null {
             m.id(spec["bone"].s()?)?
         } else {
-            crate::shot_beats::root_bone(m).unwrap_or(0)
+            crate::shot_beats::root_bone(&resolve_body()?).unwrap_or(0)
         };
         let compose_mode = spec["mode"].s().unwrap_or("replace");
         if !matches!(compose_mode, "replace" | "compose") {
@@ -568,10 +621,37 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     } else {
         None
     };
-    let (mut events, mut qa) = match (&src_clip, src_anim) {
-        (Some(clip), Some(src)) => retimed_metadata(src, clip, n, fps, retime.as_ref())?,
-        _ => (J::Null, J::Null),
+    let (base_events, base_qa) = match (&src_clip, src_anim) {
+        (Some(clip), Some(src)) => (src["extras"]["formframe_events"].clone(), clip.qa.clone()),
+        _ => (loco_events, J::Null),
     };
+    let (mut events, mut qa) = retimed_metadata(base_events, base_qa, n, fps, retime.as_ref())?;
+    // a clip without events of its own (keyposes, 6dof) carries the config's hit and tell frames
+    if events == J::Null {
+        let mut made = obj([
+            ("fps", J::Num(fps)),
+            ("duration_s", J::Num((n - 1) as f64 / fps)),
+        ]);
+        for (key, to) in [
+            ("hit_frame", "hit_frame"),
+            ("tell_frames", "tell_end_frame"),
+        ] {
+            let Ok(f) = config[key].u() else {
+                continue;
+            };
+            if f >= n {
+                crate::system::adjusted(&format!("config.{key}"), num(f), J::Null, "outside_clip");
+                continue;
+            }
+            made[to] = num(f);
+            if key == "hit_frame" {
+                made["hit_s"] = J::Num(f as f64 / fps);
+            }
+        }
+        if made["hit_frame"] != J::Null || made["tell_end_frame"] != J::Null {
+            events = made;
+        }
+    }
     if j["mirror"] == J::Bool(true) {
         let mut ids = std::collections::BTreeMap::new();
         for (i, name) in m.names.iter().enumerate() {
@@ -649,7 +729,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         }
         applied.push(st("loop_blend"));
     }
-    let unit_cm = 100. * crate::input_doc(j, "config")?["meters_per_unit"].opt_f(1.)?;
+    let unit_cm = 100. * mpu;
     let auto = j["auto_apply_safe"] == J::Bool(true);
     let bake_keys = j["bake_to_clip"] == J::Bool(true);
     if auto && j["verify_with_gate"] != J::Bool(true) {
@@ -662,8 +742,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let tolerance = if j["compress_tol_deg"] != J::Null {
         let deg = j["compress_tol_deg"].f()?;
         let meters = j["compress_tol_m"].opt_f(0.001)?;
-        let units = crate::input_doc(j, "config")?["meters_per_unit"]
-            .opt_f(qa["meters_per_unit"].opt_f(1.)?)?;
+        let units = config["meters_per_unit"].opt_f(qa["meters_per_unit"].opt_f(1.)?)?;
         if deg < 0. || meters < 0. || units <= 0. {
             return fail("invalid compression tolerance or units");
         }
@@ -1013,6 +1092,9 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     if let Some(r) = look_at {
         res["look_at"] = r;
     }
+    if let Some(r) = loco_report {
+        res["locomotion"] = r;
+    }
     if let Some(r) = reach {
         if bake_keys {
             res["baked_keys"] = write_reach_keys(m, &winner_poses, &r, output, &j["clip"], fps, n)?;
@@ -1221,13 +1303,13 @@ fn keypose_misses(rows: Vec<J>) -> J {
     out
 }
 
-/// Model-space yaw (degrees about +Y, 0 = +Z, positive toward +X) of the rig's rest-pose forward
-/// carried by the root (as keyposes.root_rot_deg turns it) and the head, at each keypose that sets
-/// root_rot_deg, torso_tilt_deg or bone_rot_deg; None when none does.
-fn facing(m: &Model, keyposes: &J, poses: &[Vec<Tr>]) -> R<Option<J>> {
+/// Model-space yaw (degrees about +Y, 0 = +Z, positive toward +X) of the body's rest front carried
+/// by the root (as keyposes.root_rot_deg turns it) and the head, at each keypose that sets
+/// root_rot_deg, torso_tilt_deg, bone_rot_deg or turn_deg; None when none does.
+fn facing(m: &Model, body: &crate::body::Body, keyposes: &J, poses: &[Vec<Tr>]) -> R<Option<J>> {
     let mut keys = vec![];
     for (k, key) in keyposes.list()?.iter().enumerate() {
-        if ["root_rot_deg", "torso_tilt_deg", "bone_rot_deg"]
+        if ["root_rot_deg", "torso_tilt_deg", "bone_rot_deg", "turn_deg"]
             .iter()
             .any(|f| key[*f] != J::Null)
         {
@@ -1237,11 +1319,10 @@ fn facing(m: &Model, keyposes: &J, poses: &[Vec<Tr>]) -> R<Option<J>> {
     if keys.is_empty() {
         return Ok(None);
     }
-    let roles = crate::pose_synth::RigRoles::resolve(m);
-    let root = roles.root.or(roles.pelvis).unwrap_or(0);
+    let root = body.legacy_root(m);
     let rest = m.world(&m.rest);
     let yaw = |w: &World, b: usize| {
-        let f = (w[b].decomp().q * rest[b].decomp().q.inv()).rot(roles.forward);
+        let f = (w[b].decomp().q * rest[b].decomp().q.inv()).rot(body.frame.front);
         J::Num(crate::motion_diff::round4(f.0.atan2(f.2).to_degrees()))
     };
     let rows = keys.into_iter().map(|(k, f)| {
@@ -1250,7 +1331,7 @@ fn facing(m: &Model, keyposes: &J, poses: &[Vec<Tr>]) -> R<Option<J>> {
             num(k),
             num(f),
             yaw(&w, root),
-            roles.head.map_or(J::Null, |h| yaw(&w, h)),
+            body.head.map_or(J::Null, |h| yaw(&w, h)),
         ])
     });
     Ok(Some(columns(

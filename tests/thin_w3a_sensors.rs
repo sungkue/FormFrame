@@ -1,0 +1,242 @@
+//! `frames_report`: rows chosen before rendering, column tables of screen numbers, spans over the whole shot, and the
+//! contact sheet beside the output. Geometry is checked against a 1 m box 5 m in front of a 60 deg camera.
+mod common;
+use common::{
+    TempDir,
+    glb::{PbrMat, SceneGlbBuilder},
+    json::{Val, parse_json},
+    png::decode_stored_png_rgb,
+    run_cli, run_cli_parsed,
+};
+use std::{fs, path::Path};
+
+/// A 1 m box centred on the origin.
+fn write_box(dir: &Path, name: &str, size: [f32; 3]) {
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0, 0.0, 0.0],
+        size,
+        &PbrMat::new("body", [0.7, 0.7, 0.7], 0.0, 0.5),
+    );
+    fs::write(dir.join(name), b.build()).unwrap();
+}
+
+/// `box` at the origin and `far` 1000 m to the side.
+const ACTORS: &str = r#""actors":[{"model":"box.glb","label":"box"},
+    {"model":"box.glb","label":"far","offset":[1000,0,0]}]"#;
+
+/// A 160x90 cpu shot of `actors`, seen from 5 m on +Z with a 60 deg vfov: (raw reply, parsed reply).
+fn shot_of(dir: &Path, actors: &str, frames: &str, extra: &str) -> (String, Val) {
+    write_box(dir, "box.glb", [1.0; 3]);
+    run_cli_parsed(
+        dir,
+        Some(2),
+        &format!(
+            r#"{{"op":"shot","renderer":"cpu","width":160,"height":90,"fps":24,{frames},"floor":false,
+            "passes":["rgb"],"camera":{{"pos":[0,0,5],"target":[0,0,0],"fov_deg":60}},{actors}{extra}}}"#
+        ),
+    )
+}
+
+fn shot(dir: &Path, frames: &str, extra: &str) -> Val {
+    shot_of(dir, ACTORS, frames, extra).1
+}
+
+/// Bytes of the `frames_report` value in the raw reply (labels hold no brackets).
+fn report_bytes(reply: &str) -> usize {
+    let key = "\"frames_report\":";
+    let body = &reply[reply.find(key).expect("frames_report in the reply") + key.len()..];
+    let mut depth = 0;
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated frames_report: {reply}")
+}
+
+fn nums(v: &Val) -> Vec<f64> {
+    v.as_arr().iter().map(Val::as_f64).collect()
+}
+
+fn strs(v: &Val) -> Vec<&str> {
+    v.as_arr().iter().map(Val::as_str).collect()
+}
+
+#[test]
+fn png_seq_reports_even_rows_trimmed_columns_spans_and_a_sheet() {
+    let dir = TempDir::new("w3a_sensors_seq");
+    let (reply, r) = shot_of(
+        dir.path(),
+        ACTORS,
+        r#""start_frame":0,"end_frame":15,"format":"png_seq","output":"frames""#,
+        "",
+    );
+    let fr = r.get("result").get("frames_report");
+    // the trimmed default for 2 actors stays near the planned ~1.08 KB (all columns would be 1.5-1.9 KB)
+    assert!(
+        report_bytes(&reply) <= 1300,
+        "{} B: {reply}",
+        report_bytes(&reply)
+    );
+    // 7 rows over 15 frames: k * 15 / 6 rounded half away from zero
+    assert_eq!(nums(fr.get("f")), [0., 3., 5., 8., 10., 13., 15.], "{fr:?}");
+    assert_eq!(fr.get("src").as_str(), "eeeeeee");
+    assert_eq!(
+        strs(fr.get("actors").get("cols")),
+        ["x0", "y0", "x1", "y1", "cov", "vis", "face"]
+    );
+    assert_eq!(
+        strs(fr.get("frame").get("cols")),
+        ["mean", "black", "white", "hf"]
+    );
+    assert_eq!(fr.get("cam"), &Val::Null, "cam is a full column");
+    // focal 45 / tan 30 deg = 77.94 px; the near face (4.5 m) half-size 0.5 / 4.5 * 77.94 = 8.66 px
+    let rows = fr.get("actors").get("box").as_arr();
+    assert_eq!(rows.len(), 7);
+    for row in rows {
+        let row = nums(row);
+        assert_eq!(row[..4], [0.45, 0.4, 0.55, 0.6], "{row:?}");
+        // an 17.3 px square of 160 x 90
+        assert!((0.012..0.03).contains(&row[4]), "cov {row:?}");
+        assert!(row[5] >= 0.9, "every corner is drawn: {row:?}");
+        assert_eq!(row[6], 0.0, "the camera is on the actor's +Z front");
+    }
+    for row in fr.get("frame").get("rows").as_arr() {
+        let row = nums(row);
+        assert!(row.iter().all(|x| x.is_finite() && *x >= 0.0), "{row:?}");
+    }
+    // `far` is in front of the eye but never inside the frame
+    assert_eq!(
+        fr.get("span").get("far").get("off"),
+        &parse_json("[[0,15]]")
+    );
+    // its row has a box (null pixel columns): x0 right of the frame
+    assert!(fr.get("actors").get("far").as_arr()[0].as_arr()[0].as_f64() > 1.0);
+    // 7 cells of 160 x 90 in 3 columns
+    let sheet = r.get("result").get("sheet").as_str().replace('\\', "/");
+    assert!(sheet.ends_with("frames.sheet.png"), "{sheet}");
+    let (w, h, _) = decode_stored_png_rgb(&dir.path().join("frames.sheet.png"));
+    assert_eq!((w, h), (480, 270));
+}
+
+#[test]
+fn an_existing_sheet_is_kept_and_named() {
+    let dir = TempDir::new("w3a_sensors_exists");
+    let old = dir.path().join("frames.sheet.png");
+    fs::write(&old, b"keep").unwrap();
+    let r = shot(
+        dir.path(),
+        r#""start_frame":0,"end_frame":7,"format":"png_seq","output":"frames""#,
+        "",
+    );
+    let res = r.get("result");
+    assert_eq!(
+        res.get("frames_report").get("sheet_skip").as_str(),
+        "exists"
+    );
+    assert_eq!(res.get("sheet"), &Val::Null);
+    assert_eq!(fs::read(&old).unwrap(), b"keep");
+}
+
+#[test]
+fn a_still_has_one_row_points_and_no_sheet_and_the_switch_changes_no_pixel() {
+    let dir = TempDir::new("w3a_sensors_still");
+    let r = shot(
+        dir.path(),
+        r#""frame":0,"output":"a.png""#,
+        r#","frames_report":{"points":[{"id":"aim","pos":[0,0,0]},{"id":"back","pos":[0,0,9]}]}"#,
+    );
+    let res = r.get("result");
+    let fr = res.get("frames_report");
+    assert_eq!(nums(fr.get("f")), [0.]);
+    assert_eq!(res.get("sheet"), &Val::Null);
+    assert_eq!(
+        nums(&fr.get("points").get("aim").as_arr()[0]),
+        [0.5, 0.5, 5.]
+    );
+    assert_eq!(
+        fr.get("points").get("back").as_arr()[0],
+        Val::Null,
+        "behind the eye"
+    );
+    let off = shot(
+        dir.path(),
+        r#""frame":0,"output":"b.png""#,
+        r#","frames_report":false"#,
+    );
+    assert_eq!(off.get("result").get("frames_report"), &Val::Null);
+    assert_eq!(
+        fs::read(dir.path().join("a.png")).unwrap(),
+        fs::read(dir.path().join("b.png")).unwrap()
+    );
+}
+
+#[test]
+fn an_actor_behind_a_wall_reports_its_occluder() {
+    let dir = TempDir::new("w3a_sensors_occ");
+    // 3 x 3 m at 2.5 m from the eye covers the whole frame height and the middle of its width
+    write_box(dir.path(), "wall.glb", [3.0, 3.0, 0.2]);
+    let (_, r) = shot_of(
+        dir.path(),
+        r#""actors":[{"model":"box.glb","label":"box"},{"model":"wall.glb","label":"wall","offset":[0,0,2.5]}]"#,
+        r#""frame":0,"output":"a.png""#,
+        r#","frames_report":{"subject":"box","actors":["wall"]}"#,
+    );
+    let fr = r.get("result").get("frames_report");
+    let row = nums(&fr.get("actors").get("box").as_arr()[0]);
+    // default columns x0, y0, x1, y1, cov, vis, face
+    assert_eq!(row[4..6], [0.0, 0.0], "cov, vis {fr:?}");
+    assert_eq!(fr.get("occ"), &parse_json(r#"[[0,"box","wall",1]]"#));
+}
+
+#[test]
+fn a_dry_run_reports_the_geometric_columns() {
+    let dir = TempDir::new("w3a_sensors_dry");
+    let r = shot(
+        dir.path(),
+        r#""start_frame":0,"end_frame":15,"format":"png_seq","output":"frames","dry_run":true"#,
+        r#","frames_report":{}"#,
+    );
+    let fr = r.get("result").get("preview").get("frames_report");
+    assert_eq!(
+        strs(fr.get("actors").get("cols")),
+        ["x0", "y0", "x1", "y1", "on", "dist", "face", "mv"],
+        "{fr:?}"
+    );
+    assert_eq!(fr.get("frame"), &Val::Null);
+    // dist: eye 5 m from the box centre (mv of the first row is null)
+    assert_eq!(
+        fr.get("actors").get("box").as_arr()[0].as_arr()[5].as_f64(),
+        5.0
+    );
+    assert!(!dir.path().join("frames.sheet.png").exists());
+}
+
+#[test]
+fn a_row_outside_the_shot_is_refused() {
+    let dir = TempDir::new("w3a_sensors_refused");
+    write_box(dir.path(), "box.glb", [1.0; 3]);
+    let out = run_cli(
+        &["submit", "--standalone", "--json", "-"],
+        Some(
+            r#"{"op":"shot","renderer":"cpu","width":32,"height":18,"frame":0,"floor":false,"passes":["rgb"],
+            "output":"a.png","model":"box.glb","frames_report":{"frames":[3]}}"#,
+        ),
+        Some(dir.path()),
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("frames_report.frames[0]: 3 is outside the shot frames 0..=0"),
+        "{text}"
+    );
+    assert!(!dir.path().join("a.png").exists());
+}

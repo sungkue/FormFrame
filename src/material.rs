@@ -8,10 +8,10 @@ use crate::{
 };
 mod procedural;
 pub(crate) use procedural::{
-    CustomBlend, CustomShaderSpec, CustomUniformVal, GpuFinishDesc, fbm, material_presets,
-    shader_defaults, validate_custom_uniform_name,
+    CustomBlend, CustomShaderSpec, CustomUniformVal, ErosionNoise, GpuFinishDesc, erosion_field,
+    fbm, material_presets, shader_defaults, validate_custom_uniform_name,
 };
-use procedural::{Finish, Rule};
+use procedural::{ErosionSrc, Finish, Rule};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -141,7 +141,8 @@ struct Map {
 #[derive(Clone)]
 struct Paint {
     finish: Option<Finish>,
-    blend: bool,
+    /// glTF `alphaMode` is `BLEND`.
+    alpha_blend: bool,
     unlit: bool,
     factor: [f64; 4],
     legacy: [f64; 4],
@@ -155,6 +156,8 @@ struct Paint {
     scale: f64,
     strength: f64,
     erosion_image: Option<usize>,
+    /// The field `erosion_image` was baked from (`erosion_noise`).
+    erosion_noise: Option<ErosionNoise>,
     erosion: f64,
     erosion_softness: f64,
     edge_color: Option<[f64; 3]>,
@@ -242,11 +245,12 @@ impl MatKey {
             if k[name] == J::Null {
                 return Ok(None);
             }
-            let v = k[name].numbers::<3>()?;
-            if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
-                return fail(&format!("material_keys {name} must be nonnegative"));
-            }
-            Ok(Some(v))
+            crate::color::parse(
+                &k[name],
+                crate::color::Space::LinearHdr(f64::INFINITY),
+                &format!("material_keys {name}"),
+            )
+            .map(Some)
         };
         if k["visible"] != J::Null {
             self.visible = Some(k["visible"].flag()?);
@@ -544,6 +548,82 @@ impl Texture {
             (at(x, y) * (1. - s) + at(u, y) * s) * (1. - t)
                 + (at(x, v) * (1. - s) + at(u, v) * s) * t
         })
+    }
+}
+/// `erosion_field` rasterised into UV space: texel (x, y) holds h at the rest point whose UV is the texel
+/// centre ((x + 0.5) / res, (y + 0.5) / res), wrapped like the REPEAT sampler; empty texels take the mean of
+/// filled neighbours over 4 rings (seams), then 1 (never eroded).
+fn bake_erosion(
+    cfg: &ErosionNoise,
+    res: usize,
+    uv: &[[f64; 2]],
+    rest: &[V],
+    tris: &[[usize; 3]],
+) -> Texture {
+    let n = res as i64;
+    let at = |x: i64, y: i64| (y.rem_euclid(n) * n + x.rem_euclid(n)) as usize;
+    let mut h = vec![f32::NAN; res * res];
+    for t in tris {
+        let [a, b, c] = t.map(|i| uv[i]);
+        let [pa, pb, pc] = t.map(|i| rest[i]);
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        if det == 0. {
+            continue;
+        }
+        let span = |k: usize| {
+            let lo = (a[k].min(b[k]).min(c[k]) * res as f64 - 0.5).ceil() as i64;
+            let hi = (a[k].max(b[k]).max(c[k]) * res as f64 - 0.5).floor() as i64;
+            // shortcut: a UV triangle wider than one tile is rasterised over its first tile only; tiled
+            // texels are shared anyway, upgrade if a model relies on UV tiling inside one triangle.
+            lo..=hi.min(lo + n - 1)
+        };
+        for y in span(1) {
+            for x in span(0) {
+                let (u, v) = (
+                    (x as f64 + 0.5) / res as f64 - a[0],
+                    (y as f64 + 0.5) / res as f64 - a[1],
+                );
+                let s = (u * (c[1] - a[1]) - (c[0] - a[0]) * v) / det;
+                let r = ((b[0] - a[0]) * v - u * (b[1] - a[1])) / det;
+                if s < -1e-9 || r < -1e-9 || s + r > 1. + 1e-9 {
+                    continue;
+                }
+                h[at(x, y)] = erosion_field(pa + (pb - pa) * s + (pc - pa) * r, cfg) as f32;
+            }
+        }
+    }
+    for _ in 0..4 {
+        let src = h.clone();
+        for y in 0..n {
+            for x in 0..n {
+                if !src[at(x, y)].is_nan() {
+                    continue;
+                }
+                let near = [at(x + 1, y), at(x - 1, y), at(x, y + 1), at(x, y - 1)]
+                    .map(|i| src[i])
+                    .into_iter()
+                    .filter(|v| !v.is_nan());
+                let (sum, count) = near.fold((0., 0), |(s, k), v| (s + v, k + 1));
+                if count > 0 {
+                    h[at(x, y)] = sum / count as f32;
+                }
+            }
+        }
+    }
+    Texture {
+        w: res,
+        h: res,
+        rgba: h
+            .iter()
+            .flat_map(|&v| {
+                let g = if v.is_nan() {
+                    255
+                } else {
+                    (v.clamp(0., 1.) * 255.).round() as u8
+                };
+                [g, g, g, 255]
+            })
+            .collect(),
     }
 }
 fn srgb_table() -> &'static [f64; 256] {
@@ -1109,7 +1189,7 @@ impl Materials {
         finish.set_terrain(ground, rock, strata, snow_line);
         let make_paint = || Paint {
             finish: Some(finish.clone()),
-            blend: false,
+            alpha_blend: false,
             unlit: false,
             factor: [ground[0], ground[1], ground[2], 1.0],
             legacy: [0.48, 0.48, 0.44, 1.0],
@@ -1123,6 +1203,7 @@ impl Materials {
             scale: 1.0,
             strength: 0.45,
             erosion_image: None,
+            erosion_noise: None,
             erosion: 0.0,
             erosion_softness: 0.05,
             edge_color: None,
@@ -1286,13 +1367,27 @@ impl Materials {
         }
         false
     }
+    /// The job's own model, actor 0 for `material_overrides[].actor`.
     pub fn load(m: &Model, j: &J) -> R<Self> {
-        Self::load_budget_opts(m, j, 64 << 20, false)
+        Self::load_for(m, j, Some(0), 64 << 20, false)
     }
+    /// A model that is no shot actor (particle meshes): rules with `actor` skip it.
     pub fn load_budget(m: &Model, j: &J, remaining: usize) -> R<Self> {
-        Self::load_budget_opts(m, j, remaining, false)
+        Self::load_for(m, j, None, remaining, false)
     }
+    /// A model that is no shot actor (instances, terrain): rules with `actor` skip it.
     pub fn load_budget_opts(m: &Model, j: &J, remaining: usize, need_uv0: bool) -> R<Self> {
+        Self::load_for(m, j, None, remaining, need_uv0)
+    }
+    /// `actor`: the shot actor index this model draws for (top-level model 0, then `actors[]`); `None` for
+    /// instances, terrain and particle meshes. A `material_overrides` rule with `actor` reaches only that actor.
+    pub fn load_for(
+        m: &Model,
+        j: &J,
+        actor: Option<usize>,
+        remaining: usize,
+        need_uv0: bool,
+    ) -> R<Self> {
         let limit = j["texture_max"].opt_u(TEXTURE_MAX)?;
         crate::validate::texture_limit(limit)?;
         let mut bytes_used = 0;
@@ -1307,8 +1402,15 @@ impl Materials {
         } else {
             Some(j["override_material"].flag()?)
         };
-        let rules = Rule::parse(j)?;
-        for mesh in &m.meshes {
+        let rules: Vec<Rule> = Rule::parse(j)?
+            .into_iter()
+            .filter(|r| r.actor.is_none() || r.actor == actor)
+            .collect();
+        // (per-mesh rest-pose points, bounds lo, hi), filled when the first `erosion_noise` mesh bakes
+        let mut rest_pose: Option<(Vec<Vec<V>>, V, V)> = None;
+        let mut baked = Vec::new();
+        let mut baked_bytes = 0usize;
+        for (mid, mesh) in m.meshes.iter().enumerate() {
             let mat = if let Some(id) = mesh.material {
                 m.doc["materials"]
                     .items()?
@@ -1364,7 +1466,7 @@ impl Materials {
             };
             let wants_uv0 = need_uv0
                 || finish.as_ref().is_some_and(|f| {
-                    f.erosion_map.is_some() || f.back_texture.is_some() || f.custom_shader.is_some()
+                    f.erosion_src.is_some() || f.back_texture.is_some() || f.custom_shader.is_some()
                 });
             if wants_uv0 && let Some(&(_, acc)) = mesh.uv.iter().find(|p| p.0 == 0) {
                 uv.push(m.uv(acc, mesh.verts.len())?);
@@ -1454,6 +1556,49 @@ impl Materials {
                 });
             }
             let uv0_index = sets.iter().position(|&x| x == 0);
+            let erosion_src = finish.as_ref().and_then(|f| f.erosion_src.as_ref());
+            let (erosion_noise, noise_image) = match erosion_src {
+                Some(ErosionSrc::Noise(spec)) => {
+                    // a UV1-only custom-shader mesh gets a zero UV0 placeholder above; that is no UV0 either
+                    let Some(uv0) = uv0_index.filter(|_| mesh.uv.iter().any(|p| p.0 == 0)) else {
+                        return fail(&format!(
+                            "material_overrides[].erosion_noise: mesh '{}' has no TEXCOORD_0; the field is baked into UV0",
+                            m.names[mesh.node]
+                        ));
+                    };
+                    // while baking: the f32 field, its dilation copy and the RGBA8 result
+                    let need = spec.res.saturating_mul(spec.res).saturating_mul(12);
+                    if baked_bytes.saturating_add(need) > remaining {
+                        return fail(&format!(
+                            "material_overrides[].erosion_noise.res: {} needs {} MiB per mesh, {} MiB already baked, working memory {} MiB",
+                            spec.res,
+                            need >> 20,
+                            baked_bytes >> 20,
+                            remaining >> 20
+                        ));
+                    }
+                    let (points, lo, hi) = match rest_pose.take() {
+                        Some(r) => r,
+                        None => {
+                            let world = m.world(&m.rest);
+                            let points: Vec<Vec<V>> =
+                                m.meshes.iter().map(|me| me.skin(&world)).collect();
+                            let (lo, hi) = crate::model::bounds(&points)?;
+                            (points, lo, hi)
+                        }
+                    };
+                    let noise = spec.resolve(lo, hi);
+                    let tex =
+                        bake_erosion(&noise, spec.res, &uv[uv0], &points[mid], &mesh.triangles);
+                    rest_pose = Some((points, lo, hi));
+                    baked_bytes += tex.rgba.len();
+                    let id = next_extra_id;
+                    next_extra_id += 1;
+                    baked.push((id, tex));
+                    (Some(noise), Some(id))
+                }
+                _ => (None, None),
+            };
             let mut register_extra = |path_opt: Option<&str>| -> R<Option<usize>> {
                 let Some(path_str) = path_opt else {
                     return Ok(None);
@@ -1466,8 +1611,11 @@ impl Materials {
                 extra_paths.insert(path_str.to_owned(), eid);
                 Ok(Some(eid))
             };
-            let erosion_image =
-                register_extra(finish.as_ref().and_then(|f| f.erosion_map.as_deref()))?;
+            let erosion_image = match erosion_src {
+                Some(ErosionSrc::Map(path)) => register_extra(Some(path.as_str()))?,
+                Some(ErosionSrc::Noise(_)) => noise_image,
+                None => None,
+            };
             let back_image =
                 register_extra(finish.as_ref().and_then(|f| f.back_texture.as_deref()))?;
             let mut custom_tex_images = [None; 4];
@@ -1488,10 +1636,6 @@ impl Materials {
             };
             let gltf_unlit = mat["extensions"]["KHR_materials_unlit"] != J::Null;
             let unlit = finish.as_ref().and_then(|f| f.unlit).unwrap_or(gltf_unlit);
-            let cs_blend =
-                custom_shader_idx.is_some_and(|si| custom_shaders[si].blend != CustomBlend::Opaque);
-            let blend =
-                mat["alphaMode"].s().ok() == Some("BLEND") || erosion_image.is_some() || cs_blend;
             let erosion = finish.as_ref().and_then(|f| f.erosion).unwrap_or(0.0);
             let erosion_softness = finish
                 .as_ref()
@@ -1503,7 +1647,7 @@ impl Materials {
             let depth_bias_m = finish.as_ref().and_then(|f| f.depth_bias_m).unwrap_or(0.0);
             paints.push(Paint {
                 finish,
-                blend,
+                alpha_blend: mat["alphaMode"].s().ok() == Some("BLEND"),
                 unlit,
                 factor,
                 legacy,
@@ -1517,6 +1661,7 @@ impl Materials {
                 rough: pbr["roughnessFactor"].opt_f(1.)?,
                 emission: mat["emissiveFactor"].numbers().unwrap_or([0.; 3]),
                 erosion_image,
+                erosion_noise,
                 erosion,
                 erosion_softness,
                 edge_color,
@@ -1534,7 +1679,7 @@ impl Materials {
         }
         let mut cursor = 0;
         while cursor < sources.len() {
-            let capacity = (remaining - bytes_used) / (4 * limit * limit);
+            let capacity = remaining.saturating_sub(bytes_used + baked_bytes) / (4 * limit * limit);
             if capacity == 0 {
                 return Err(
                     format!("decoded textures exceed {} MiB", (remaining >> 20).max(64)).into(),
@@ -1555,7 +1700,8 @@ impl Materials {
             )?;
             cursor += count;
         }
-        let mut extra_budget = remaining.saturating_sub(bytes_used);
+        let mut extra_budget = remaining.saturating_sub(bytes_used + baked_bytes);
+        images.extend(baked);
         for (path_str, eid) in extra_paths {
             let tex = Texture::decode_png(
                 std::path::Path::new(&path_str),
@@ -1599,7 +1745,31 @@ impl Materials {
         self.pixel_rgba(id, tri, v, q, shade).map(|(rgb, _)| rgb)
     }
     pub fn is_blend(&self, id: usize) -> bool {
-        self.paints[id].blend
+        let p = &self.paints[id];
+        p.alpha_blend
+            || p.erosion_image.is_some()
+            || p.custom_shader_idx
+                .is_some_and(|si| self.custom_shaders[si].blend != CustomBlend::Opaque)
+    }
+    /// Why mesh `id` draws in the pass `is_blend` picks: a blend reason (custom shader blend, then
+    /// erosion image from `erosion_map` or `erosion_noise`, then glTF alphaMode), else
+    /// `custom_shader_opaque` for an opaque custom shader; `None` for a plain opaque mesh.
+    pub fn pass_why(&self, id: usize) -> Option<&'static str> {
+        let p = &self.paints[id];
+        let cs = p.custom_shader_idx.map(|si| &self.custom_shaders[si]);
+        match cs.map(|c| (c.blend, c.blend_given)) {
+            Some((CustomBlend::Alpha, true)) => Some("custom_shader_alpha"),
+            Some((CustomBlend::Alpha, false)) => Some("custom_shader_default_alpha"),
+            Some((CustomBlend::Add, _)) => Some("custom_shader_add"),
+            _ if p.erosion_image.is_some() => Some("erosion_map"),
+            _ if p.alpha_blend => Some("alpha_mode_blend"),
+            Some((CustomBlend::Opaque, _)) => Some("custom_shader_opaque"),
+            None => None,
+        }
+    }
+    /// The `erosion_noise` field mesh `id`'s erosion image was baked from.
+    pub(crate) fn erosion_noise(&self, id: usize) -> Option<&ErosionNoise> {
+        self.paints[id].erosion_noise.as_ref()
     }
     pub fn depth_bias_m(&self, id: usize) -> f64 {
         self.paints.get(id).map_or(0.0, |p| p.depth_bias_m)

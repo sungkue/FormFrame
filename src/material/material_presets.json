@@ -54,5 +54,13 @@
   "foliage": {
     "description": "Foliage keeping the leaf texture colour, green subsurface wrap.",
     "fields": {"shader": "foliage", "roughness": 0.58, "metallic": 0.0, "sheen": 0.15, "bump_strength": 0.08, "bump_scale": 1.0, "wear": 0.45, "sss_wrap": {"strength": 0.35, "color": [0.55, 0.85, 0.25]}}
+  },
+  "rough_stone": {
+    "description": "Rough dark grey stone with darker stains and strong bump (walls, steps, rocks).",
+    "fields": {"shader": "weathered_wall", "color": [0.32, 0.31, 0.29], "secondary_color": [0.16, 0.16, 0.15], "roughness": 0.92, "bump_strength": 0.45, "bump_scale": 2.2, "wear": 0.5}
+  },
+  "packed_earth": {
+    "description": "Packed dry brown earth, matte with fine bump (ground, paths).",
+    "fields": {"shader": "concrete", "color": [0.2, 0.17, 0.13], "roughness": 0.95, "bump_strength": 0.3, "bump_scale": 3.0, "wear": 0.6}
   }
 }

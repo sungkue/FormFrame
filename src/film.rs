@@ -2,6 +2,7 @@ use crate::{R, color::Space, fail, image::Image, json::*, math::V, render_types:
 use std::process::{Command, Stdio};
 
 pub mod atmosphere;
+pub(crate) mod auto;
 mod presets;
 mod sky;
 pub use atmosphere::AtmosphereConfig;
@@ -33,6 +34,25 @@ pub struct AerialFogConfig {
     pub desaturate_mid: f64,
     pub desaturate_far: f64,
     pub height_falloff: f64,
+}
+
+impl Default for AerialFogConfig {
+    /// `aerial_fog: true`: warm near, cool far.
+    fn default() -> Self {
+        let linear = srgb_table();
+        Self {
+            near_start: 4.0,
+            mid_dist: 18.0,
+            far_end: 65.0,
+            near_color: [245, 226, 200].map(|v| linear[v as usize]),
+            mid_color: [165, 185, 210].map(|v| linear[v as usize]),
+            far_color: [120, 148, 195].map(|v| linear[v as usize]),
+            density: 1.4,
+            desaturate_mid: 0.25,
+            desaturate_far: 0.65,
+            height_falloff: 0.0,
+        }
+    }
 }
 
 pub struct GodRaysConfig {
@@ -141,6 +161,10 @@ pub struct Film {
     sky_hdr_cache: SkyHdrCache,
     background: Option<Image>,
     fog: Option<([u8; 3], f64, f64, f64)>,
+    /// `fog.height`: `(base_y, falloff_m)`.
+    fog_height: Option<(f64, f64)>,
+    /// `fog.noise`: `(scale_m, amount, wind [x, z] m/s)`.
+    fog_noise: Option<(f64, f64, [f64; 2])>,
     bloom: Option<(f64, f64, usize)>,
     dof: Option<(Option<f64>, f64)>,
     balance: Option<[[f32; 3]; 3]>,
@@ -360,6 +384,60 @@ fn quality_tier(name: &str) -> R<(bool, bool)> {
         _ => fail(&format!("quality: got {name:?}, expected fast, balanced or high")),
     }
 }
+/// Fog share 0..1 at a pixel `d` m deep on the view axis: the `start`..`end` ramp of `ramp`
+/// `[start, end, density]`, shaped by `density` (flat fog) or, with `height` `(base_y, falloff_m)`, by
+/// the layer's optical depth tau = density x d x (e^-h(o) - e^-h(p)) / (h(p) - h(o)) (e^-h at h(p) = h(o)),
+/// h(y) = (y - base_y) / falloff_m floored at -40 (finite tau), along the ray `o` -> `p` (`ray`, world points);
+/// `noise` `(scale_m, amount <= 1, wind)` scales the optical depth by 1 + amount (2 fbm(q) - 1),
+/// q = ((p.x - wind.x t) / scale_m, 0, (p.z - wind.z t) / scale_m) with `fbm` = `material::fbm`
+/// (GLSL `ff_fbm`), at time `t` s. Flat fog f becomes 1 - (1 - f)^n under noise n.
+fn fog_share(
+    ramp: [f64; 3],
+    d: f64,
+    height: Option<(f64, f64)>,
+    noise: Option<(f64, f64, [f64; 2])>,
+    ray: Option<(V, V)>,
+    t: f64,
+) -> f64 {
+    let [a, b, density] = ramp;
+    let u = ((d - a) / (b - a)).clamp(0., 1.);
+    let n = match (noise, ray) {
+        (Some((scale, amount, wind)), Some((_, p))) => {
+            let q = V((p.0 - wind[0] * t) / scale, 0., (p.2 - wind[1] * t) / scale);
+            1. + amount * (2. * crate::material::fbm(q) - 1.)
+        }
+        _ => 1.,
+    };
+    if let (Some((base, falloff)), Some((o, p))) = (height, ray) {
+        let h = |y: f64| ((y - base) / falloff).max(-40.);
+        let (ho, hp) = (h(o.1), h(p.1));
+        let x = hp - ho;
+        let shape = if x.abs() < 1e-4 {
+            (-(ho + hp) * 0.5).exp()
+        } else {
+            ((-ho).exp() - (-hp).exp()) / x
+        };
+        return u * -(-density * d * shape * n).exp_m1();
+    }
+    let f = if density > 0. {
+        (1. - (-u * density).exp()) / (1. - (-density).exp())
+    } else {
+        u
+    };
+    if n == 1. { f } else { 1. - (1. - f).powf(n) }
+}
+/// World ray origin and surface point of pixel (`x`, `y`) of a `w` x `h` frame `d` m deep on the view axis.
+fn pixel_ray(cam: &CameraBasis, x: usize, y: usize, w: usize, h: usize, d: f64) -> (V, V) {
+    let sx = (x as f64 + 0.5 - w as f64 * 0.5) / cam.focal;
+    let sy = (h as f64 * 0.5 - (y as f64 + 0.5)) / cam.focal;
+    let lateral = cam.right * sx + cam.up * sy;
+    if cam.ortho {
+        let o = cam.eye + lateral;
+        (o, o - cam.back * d)
+    } else {
+        (cam.eye, cam.eye + (lateral - cam.back) * d)
+    }
+}
 impl Film {
     pub fn new(j: &J, w: usize, h: usize) -> R<Self> {
         let own = j;
@@ -486,17 +564,60 @@ impl Film {
             }
             _ => return fail("invalid background"),
         }
-        let fog = if let Some(f) = configured(&j["fog"]) {
+        let (fog, fog_height, fog_noise) = if let Some(f) = configured(&j["fog"]) {
             let a = f["start"].f()?;
             let b = f["end"].f()?;
-            let density = f["density"].opt_f(0.0)?;
             if b <= a {
                 return fail(&format!("fog.end ({b}) must exceed fog.start ({a})"));
             }
-            Some((color(&f["color"], "fog.color")?, a, b, density))
+            let height = configured(&f["height"])
+                .map(|l| -> R<(f64, f64)> {
+                    Ok((l["base_y"].opt_f(0.)?, l["falloff_m"].opt_f(1.)?))
+                })
+                .transpose()?;
+            // with a height layer density is the extinction per metre at base_y; 3/(end-start) fogs 95 % by `end`
+            let density = f["density"].opt_f(if height.is_some() { 3. / (b - a) } else { 0. })?;
+            let noise = configured(&f["noise"])
+                .map(|n| -> R<(f64, f64, [f64; 2])> {
+                    let wind = if n["wind"] == J::Null {
+                        [0.; 2]
+                    } else {
+                        n["wind"].numbers::<2>()?
+                    };
+                    Ok((n["scale_m"].opt_f(4.)?, n["amount"].opt_f(0.5)?, wind))
+                })
+                .transpose()?;
+            (
+                Some((color(&f["color"], "fog.color")?, a, b, density)),
+                height,
+                noise,
+            )
         } else {
-            None
+            (None, None, None)
         };
+        // a malformed light_keys fails where the keys are read (views)
+        let keys = j["light_keys"].list().unwrap_or_default();
+        let keyed = |names: &[&str]| {
+            keys.iter()
+                .position(|k| names.iter().any(|n| k[*n] != J::Null))
+        };
+        if let Some(i) = keyed(&crate::render_types::FOG_KEYS) {
+            let Some((_, mut start, mut end, _)) = fog else {
+                return fail(&format!(
+                    "light_keys[{i}]: fog_start, fog_end and fog_density key the fog block; add fog (color, start, end)"
+                ));
+            };
+            // keys carry omitted values forward, so every key's pair must stay ordered
+            for (i, k) in keys.iter().enumerate() {
+                start = k["fog_start"].opt_f(start)?;
+                end = k["fog_end"].opt_f(end)?;
+                if end <= start {
+                    return fail(&format!(
+                        "light_keys[{i}]: fog_end ({end}) must exceed fog_start ({start})"
+                    ));
+                }
+            }
+        }
         let bloom = match &j["bloom"] {
             J::Null if !high => None,
             J::Bool(false) => None,
@@ -506,7 +627,9 @@ impl Film {
                 let i = b["intensity"].opt_f(if *b == J::Null { 0.14 } else { 0.35 })?;
                 Some((t, i, r))
             }
-        };
+        }
+        // keyed bloom without a bloom starts from no halo (intensity 0) at radius 6
+        .or_else(|| keyed(&crate::render_types::BLOOM_KEYS).map(|_| (0.85, 0., 6)));
         let dof = if j["dof"] != J::Null {
             let d = &j["dof"];
             let on_actor = d["focus_actor"] != J::Null || d["focus_bone"] != J::Null;
@@ -519,6 +642,9 @@ impl Film {
             let focus = d["focus_distance"].f().ok();
             let aperture = d["aperture"].opt_f(2.)?;
             Some((focus, aperture))
+        } else if configured(&j["coverage"]).is_some() {
+            // coverage sets each cut's aperture on its view (`View::aperture`); this runs the DOF pass for them
+            Some((None, 0.))
         } else {
             None
         };
@@ -643,18 +769,7 @@ impl Film {
         };
         let aerial_fog = match &j["aerial_fog"] {
             J::Null | J::Bool(false) => None,
-            J::Bool(true) => Some(AerialFogConfig {
-                near_start: 4.0,
-                mid_dist: 18.0,
-                far_end: 65.0,
-                near_color: [245, 226, 200].map(|v| linear[v as usize]),
-                mid_color: [165, 185, 210].map(|v| linear[v as usize]),
-                far_color: [120, 148, 195].map(|v| linear[v as usize]),
-                density: 1.4,
-                desaturate_mid: 0.25,
-                desaturate_far: 0.65,
-                height_falloff: 0.0,
-            }),
+            J::Bool(true) => Some(AerialFogConfig::default()),
             a @ J::Obj(_) => {
                 let near_start = a["near_start"].opt_f(4.0)?;
                 let mid_dist = a["mid_dist"].opt_f(18.0)?;
@@ -940,6 +1055,8 @@ impl Film {
             sky_hdr_cache: std::sync::Mutex::new(None),
             background,
             fog,
+            fog_height,
+            fog_noise,
             bloom,
             dof,
             balance,
@@ -973,7 +1090,10 @@ impl Film {
     /// views' depth range.
     pub(crate) fn report_scene(&self, gpu: bool, views: &[crate::render_types::View]) {
         use crate::system::adjusted;
-        if let Some((_, aperture)) = self.dof
+        // coverage cuts carry their own aperture (`View::aperture`); the widest one is the kernel's worst case
+        if let Some((_, aperture)) = self
+            .dof
+            .map(|(f, a)| (f, views.iter().map(|v| v.aperture).fold(a, f64::max)))
             && !gpu
             && aperture > 0.
             && !self
@@ -1088,6 +1208,37 @@ impl Film {
     }
     pub(crate) fn bloom(&self) -> Option<(f64, f64, usize)> {
         self.bloom
+    }
+    /// `fog.height`: `(base_y, falloff_m)`.
+    pub(crate) fn fog_height(&self) -> Option<(f64, f64)> {
+        self.fog_height
+    }
+    /// `fog.noise`: `(scale_m, amount, wind [x, z])`.
+    pub(crate) fn fog_noise(&self) -> Option<(f64, f64, [f64; 2])> {
+        self.fog_noise
+    }
+    /// Exterior auto stage: points the atmosphere sun from the camera's front-left and sizes `aerial_fog` (default
+    /// colours) to the camera `cam_dist` m from its target at yaw `cam_yaw_deg` at the shot's start.
+    pub(crate) fn set_exterior(&mut self, cam_dist: f64, cam_yaw_deg: f64, haze: f64) {
+        let (az, [near_start, mid_dist, far_end]) = auto::exterior(haze, cam_dist, cam_yaw_deg);
+        if let Some(a) = &mut self.atmosphere {
+            a.sun_azimuth_deg = az as f32;
+            a.sun_dir = atmosphere::sun_direction(a.sun_elevation_deg, a.sun_azimuth_deg);
+        }
+        self.aerial_fog = Some(AerialFogConfig {
+            near_start,
+            mid_dist,
+            far_end,
+            ..AerialFogConfig::default()
+        });
+    }
+    /// Rec.709 luma (0..1) of the display value a grey scene-linear `scene_grey` gets through this film's tone curve
+    /// and the sRGB encode, before exposure; non-decreasing in `scene_grey`.
+    pub(crate) fn display_luma(&self, scene_grey: f64) -> f64 {
+        let [r, g, b] = self
+            .tone_color([scene_grey as f32; 3])
+            .map(|c| crate::material::encode(f64::from(c.clamp(0., 1.))));
+        0.2126 * r + 0.7152 * g + 0.0722 * b
     }
     pub(crate) fn dof(&self) -> Option<(Option<f64>, f64)> {
         self.dof
@@ -1296,9 +1447,11 @@ impl Film {
                     .map(|c| [c[0], c[1], c[2]].map(|v| linear[v as usize]))
                     .collect();
             }
-            let fog = self
-                .fog
-                .map(|(c, a, b, density)| (c.map(|v| srgb_table()[v as usize]), a, b, density));
+            let fog = self.fog.map(|(c, a, b, density)| {
+                let ramp = view.fog_key.unwrap_or([a, b, density]);
+                (c.map(|v| srgb_table()[v as usize]), ramp)
+            });
+            let layered = self.fog_height.is_some() || self.fog_noise.is_some();
             if self.ao || self.contact || fog.is_some() || self.aerial_fog.is_some() {
                 crate::parallel::rows(hdr, w, |y, row| {
                     for (x, color) in row.iter_mut().enumerate() {
@@ -1401,13 +1554,19 @@ impl Film {
                         if self.contact && contact_hit(z, w, h, x, y, d, &view) {
                             visibility *= 0.72;
                         }
-                        let (fog_rgb, t) = fog.map_or(([0.; 3], 0.), |(c, a, b, density)| {
-                            let u = ((d - a) / (b - a)).clamp(0., 1.);
-                            let f = if density > 0. {
-                                (1. - (-u * density).exp()) / (1. - (-density).exp())
-                            } else {
-                                u
-                            };
+                        let (fog_rgb, t) = fog.map_or(([0.; 3], 0.), |(c, ramp)| {
+                            let ray = view
+                                .cur_cam
+                                .filter(|_| layered)
+                                .map(|cam| pixel_ray(&cam, x, y, w, h, d));
+                            let f = fog_share(
+                                ramp,
+                                d,
+                                self.fog_height,
+                                self.fog_noise,
+                                ray,
+                                f64::from(view.time),
+                            );
                             (c, f as f32)
                         });
                         let e = emission.get(i).copied().unwrap_or([0.; 3]);
@@ -1484,13 +1643,18 @@ impl Film {
             if let Some(ol) = &self.outline {
                 apply_outline(hdr, z, normals, mask_id, w, h, &view, ol);
             }
+            let dof = self
+                .dof
+                .map(|(f, a)| (f, if view.aperture > 0. { view.aperture } else { a }));
             if self
                 .lens
                 .is_some_and(|l| l.dof_anamorphic < 0.999 || l.edge_blur > 0.0)
             {
                 let l = self.lens.unwrap();
-                apply_anamorphic_dof(hdr, z, w, h, self.dof, &view, l.dof_anamorphic, l.edge_blur);
-            } else if let Some((f, aperture)) = self.dof {
+                apply_anamorphic_dof(hdr, z, w, h, dof, &view, l.dof_anamorphic, l.edge_blur);
+            } else if let Some((f, aperture)) = dof
+                && aperture > 0.
+            {
                 let src = hdr.clone();
                 let focus = f.unwrap_or(view.focus);
                 crate::parallel::rows(hdr, w, |y, row| {
@@ -1572,7 +1736,11 @@ impl Film {
                 );
             }
             let halation = self.lens.map_or(0.0f32, |l| l.halation);
-            let bloom_params = match self.bloom {
+            let bloom = self.bloom.map(|(threshold, intensity, radius)| {
+                let [threshold, intensity] = view.bloom_key.unwrap_or([threshold, intensity]);
+                (threshold, intensity, radius)
+            });
+            let bloom_params = match bloom {
                 Some((threshold, intensity, radius)) if intensity > 0. || halation > 0.0 => {
                     Some((threshold as f32, intensity as f32, radius))
                 }
@@ -1721,6 +1889,12 @@ impl Film {
 
 pub struct FilmView {
     pub focus: f64,
+    /// `View::aperture`: this view's DOF aperture, 0 = the film's `dof.aperture`.
+    pub aperture: f64,
+    /// `Lights::fog`: keyed `[start, end, density]` of the film fog.
+    pub fog_key: Option<[f64; 3]>,
+    /// `Lights::bloom`: keyed `[threshold, intensity]` of the bloom.
+    pub bloom_key: Option<[f64; 2]>,
     /// `View::center_depth`: the depth where outlines keep their width.
     pub center_depth: f64,
     pub focal: f64,
@@ -2539,6 +2713,9 @@ mod tests {
     fn view(frame: usize) -> FilmView {
         FilmView {
             focus: 1.,
+            aperture: 0.,
+            fog_key: None,
+            bloom_key: None,
             center_depth: 1.,
             focal: 80.,
             ortho: false,
@@ -3017,5 +3194,102 @@ mod tests {
         assert!(film(r#"{"pbr":true}"#).unwrap().pbr);
         let err = film(r#"{"pbr":false,"vignette":0.3}"#).err().unwrap().to_string();
         assert!(err.contains("vignette"), "{err}");
+    }
+
+    #[test]
+    fn height_fog_thins_with_altitude_and_keys_override_the_ramp() {
+        let level = |y: f64| Some((V(0., 0., 0.), V(0., y, -8.)));
+        let at_base = fog_share([0., 4., 0.5], 8., Some((0., 1.)), None, level(0.), 0.);
+        assert!((at_base - (1. - (-0.5f64 * 8.).exp())).abs() < 1e-9);
+        let up = fog_share([0., 4., 0.5], 8., Some((0., 1.)), None, level(3.), 0.);
+        let down = fog_share([0., 4., 0.5], 8., Some((0., 1.)), None, level(-3.), 0.);
+        assert!(up < at_base && at_base < down && down <= 1.);
+        // far below the layer and no density: finite, no fog
+        let deep = Some((V(0., -900., 0.), V(0., -900., -8.)));
+        assert_eq!(
+            fog_share([0., 4., 0.], 8., Some((0., 1.)), None, deep, 0.),
+            0.
+        );
+        let calm = fog_share(
+            [0., 4., 0.5],
+            2.,
+            None,
+            Some((4., 0., [1., 0.])),
+            level(0.),
+            2.,
+        );
+        assert_eq!(calm, fog_share([0., 4., 0.5], 2., None, None, None, 0.));
+
+        let f = Film::new(
+            &parse(br#"{"tonemap":false,"fog":{"color":[255,255,255],"start":0,"end":10}}"#)
+                .unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let shade = |fog_key| {
+            let mut im = Image::new(1, 1);
+            let mut hdr = vec![[0.; 3]];
+            f.post(
+                &mut im,
+                &mut hdr,
+                &[0.2],
+                &[],
+                &[],
+                &[],
+                FilmView { fog_key, ..view(0) },
+            );
+            im.rgb[0]
+        };
+        assert_eq!(shade(None), shade(Some([0., 10., 0.])));
+        assert_eq!(shade(Some([0., 5., 0.])), 255);
+        assert!(shade(None) < 255);
+    }
+
+    #[test]
+    fn keyed_fog_needs_the_fog_block_and_keyed_bloom_turns_bloom_on() {
+        let film = |s: &str| Film::new(&parse(s.as_bytes()).unwrap(), 16, 16);
+        let err = film(r#"{"light_keys":[{"frame":0},{"frame":5,"fog_density":1}]}"#)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.starts_with("light_keys[1]:") && err.contains("fog"),
+            "{err}"
+        );
+        let fog = r#""fog":{"color":[9,9,9],"start":1,"end":5}"#;
+        let err = film(&format!(
+            r#"{{{fog},"light_keys":[{{"frame":0,"fog_start":6}}]}}"#
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.contains("fog_end (5) must exceed fog_start (6)"),
+            "{err}"
+        );
+        let bloom = film(r#"{"light_keys":[{"frame":0,"bloom_intensity":2}]}"#).unwrap();
+        assert_eq!(bloom.bloom(), Some((0.85, 0., 6)));
+        assert_eq!(film("{}").unwrap().bloom(), None);
+        assert_eq!(film(r#"{"coverage":{}}"#).unwrap().dof(), Some((None, 0.)));
+    }
+
+    #[test]
+    fn exterior_sizes_fog_from_the_camera_and_display_luma_is_monotone() {
+        let mut f = Film::new(
+            &parse(br#"{"atmosphere":{"sun_elevation_deg":35}}"#).unwrap(),
+            8,
+            8,
+        )
+        .unwrap();
+        f.set_exterior(4., 10., 1.);
+        let a = f.atmosphere.unwrap();
+        assert_eq!(a.sun_azimuth_deg, -25.);
+        assert_eq!(a.sun_dir, atmosphere::sun_direction(35., -25.));
+        let fog = f.aerial_fog.as_ref().unwrap();
+        assert_eq!([fog.near_start, fog.mid_dist, fog.far_end], [4., 10., 32.]);
+        let lumas: Vec<f64> = [0., 0.05, 0.18, 1., 8.].map(|g| f.display_luma(g)).into();
+        assert!(lumas.windows(2).all(|p| p[0] <= p[1]), "{lumas:?}");
+        assert!(lumas[0] >= 0. && lumas[4] <= 1. + 1e-9);
     }
 }

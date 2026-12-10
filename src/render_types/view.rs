@@ -24,6 +24,8 @@ pub struct View {
     pub actor_range: [f64; 2],
     pub near: f64,
     pub focus: f64,
+    /// This view's depth-of-field aperture (`coverage` sets it per cut); 0 = the shot's `dof.aperture`.
+    pub aperture: f64,
     pub ortho: bool,
 }
 

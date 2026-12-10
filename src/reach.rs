@@ -2,9 +2,9 @@
 //! soft reach + clavicle assist, wrist/grip-offset alignment, per-frame prop locking
 //! (`hand_to_prop` / `prop_to_hand`) and declarative finger grip poses. Legacy `ik_targets`
 //! run through the same per-frame solver. Solves only rotate joints, so bone lengths never change.
+use crate::body::Body;
 use crate::kinematics::{ReachMiss, axis, ik, range, reach_deficit, turn, vec3, weight};
 use crate::motion_diff::round4;
-use crate::rig::HumanoidRigMap;
 use crate::timeline::smoothstep;
 use crate::{R, fail, json::*, math::*, model::*};
 
@@ -70,52 +70,68 @@ pub(crate) fn report_ignored(spec: &J) -> R<()> {
 
 /// Whether one `reach_ik` entry parses on a clip of `n` frames (the auto loop's patch check).
 pub(crate) fn check_entry(m: &Model, g: &J, n: usize, unit_cm: f64) -> R<()> {
-    let rig = HumanoidRigMap::resolve_humanoid(m);
-    parse_reach(m, &rig, &m.world(&m.rest), g, n, unit_cm).map(|_| ())
+    let body = Body::resolve(m, &J::Null, "rig_roles")?;
+    parse_reach(m, &body, &m.world(&m.rest), g, n, unit_cm).map(|_| ())
 }
 
-/// Local finger curl for a hand preset (shared by `hand_poses` and `reach_ik.grip_pose`).
+/// Built-in finger curl of each hand preset in degrees, [thumb, index, other fingers], and whether
+/// `curl_strength` multiplies it (shared by `hand_poses` and `reach_ik.grip_pose`).
+const HAND_PRESETS: [(&str, [f64; 3], bool); 9] = [
+    ("open", [0., 0., 0.], false),
+    ("point", [30., 0., 70.], false),
+    ("grip", [30., 45., 45.], false),
+    ("fist", [30., 70., 70.], false),
+    ("relax", [10., 15., 15.], false),
+    ("cylinder_grip", [40., 80., 80.], true),
+    ("box_support", [5., 3., 3.], false),
+    ("flat_palm", [5., 3., 3.], false),
+    ("pinch", [35., 45., 20.], false),
+];
+
+fn hand_preset(preset: &str) -> R<([f64; 3], bool)> {
+    match HAND_PRESETS.iter().find(|p| p.0 == preset) {
+        Some(&(_, deg, scaled)) => Ok((deg, scaled)),
+        None => fail(&format!("unknown hand preset '{preset}'")),
+    }
+}
+
+/// Local finger curl for a hand preset: the thumb turns about its local +Y, the other fingers
+/// about their local +X.
 pub(crate) fn finger_curl(preset: &str, bone_lower: &str, curl: f64) -> R<Q> {
+    let (deg, scaled) = hand_preset(preset)?;
     let thumb = bone_lower.contains("thumb");
-    let index = bone_lower.contains("index");
-    let deg = match preset {
-        "open" => 0.,
-        "point" if index => 0.,
-        "grip" if !thumb => 45.,
-        "fist" | "point" | "grip" => {
-            if thumb {
-                30.
-            } else {
-                70.
-            }
-        }
-        "relax" => {
-            if thumb {
-                10.
-            } else {
-                15.
-            }
-        }
-        "cylinder_grip" => curl * if thumb { 40. } else { 80. },
-        "box_support" | "flat_palm" => {
-            if thumb {
-                5.
-            } else {
-                3.
-            }
-        }
-        "pinch" => {
-            if thumb {
-                35.
-            } else if index {
-                45.
-            } else {
-                20.
-            }
-        }
-        _ => return fail(&format!("unknown hand preset '{preset}'")),
-    };
+    let deg = deg[if thumb {
+        0
+    } else if bone_lower.contains("index") {
+        1
+    } else {
+        2
+    }];
+    let deg = if scaled { curl * deg } else { deg };
     Ok(axis(if thumb { V::Y } else { V(1., 0., 0.) }, deg))
+}
+
+/// `tool preset hand_pose|grip_pose <name>`: the finger curl `finger_curl` applies for a preset.
+pub(crate) fn finger_pose_table(preset: &str) -> R<J> {
+    let (deg, scaled) = hand_preset(preset)?;
+    let mut out = obj([
+        ("cols", arr(["thumb", "index", "other"].map(st))),
+        ("deg", nums(deg)),
+        (
+            "axis_local",
+            arr([nums([0., 1., 0.]), nums([1., 0., 0.]), nums([1., 0., 0.])]),
+        ),
+        (
+            "bones",
+            st(
+                "lowercase name contains index middle ring pinky little thumb or finger (hand_poses: on the side; grip_pose: under the hand); column thumb if it contains thumb, else index if it contains index, else other; pose = rest rotation x turn(axis_local, deg)",
+            ),
+        ),
+    ]);
+    if scaled {
+        out["deg_scale"] = st("curl_strength (0..1, default 0.8)");
+    }
+    Ok(out)
 }
 
 /// Smoothstep (cubic Hermite) envelope: 0→1 over `rs..cs`, hold to `ce`, 1→0 over `ce..re`.
@@ -240,7 +256,7 @@ fn quat(j: &J) -> R<Option<Q>> {
     })
 }
 
-fn chain(m: &Model, rig: &HumanoidRigMap, g: &J) -> R<Chain> {
+fn chain(m: &Model, body: &Body, g: &J) -> R<Chain> {
     let c = if g["bones"] != J::Null {
         let ids = g["bones"]
             .items()?
@@ -263,22 +279,14 @@ fn chain(m: &Model, rig: &HumanoidRigMap, g: &J) -> R<Chain> {
             _ => return fail("reach_ik.bones needs [clavicle?, upper, fore, hand]"),
         }
     } else {
-        let (c, u, f, h) = match g["arm"].s()? {
-            "right_arm" => (
-                rig.right_shoulder,
-                rig.right_upper_arm,
-                rig.right_forearm,
-                rig.right_hand,
-            ),
-            "left_arm" => (
-                rig.left_shoulder,
-                rig.left_upper_arm,
-                rig.left_forearm,
-                rig.left_hand,
-            ),
+        let arm = match g["arm"].s()? {
+            "right_arm" => &body.arms[1],
+            "left_arm" => &body.arms[0],
             _ => return fail("reach_ik.arm must be left_arm or right_arm"),
         };
-        let (Some(upper), Some(fore), Some(hand)) = (u, f, h) else {
+        let Some((c, [upper, fore, hand])) =
+            arm.as_ref().and_then(|l| Some((l.girdle, l.chain()?)))
+        else {
             return fail("reach_ik: could not detect the arm chain; pass bones");
         };
         Chain {
@@ -341,13 +349,13 @@ fn mesh_normal(m: &Model, node: usize, p: V) -> R<V> {
 /// Parses one `reach_ik` entry; returns it with the matching Stage 2 `grip_checks` item (if expressible).
 fn parse_reach(
     m: &Model,
-    rig: &HumanoidRigMap,
+    body: &Body,
     rest: &World,
     g: &J,
     n: usize,
     unit_cm: f64,
 ) -> R<(Entry, Option<J>)> {
-    let chain = chain(m, rig, g)?;
+    let chain = chain(m, body, g)?;
     let offset = vec3(&g["hand_offset"])?;
     let mut fingers = finger_targets(m, chain.hand, &g["grip_pose"])?;
     let preset_empty = fingers.is_empty();
@@ -583,11 +591,18 @@ fn parse_reach(
 }
 
 /// Default elbow pole from the torso frame: down, outward and slightly back.
-fn auto_pole(rig: &HumanoidRigMap, w: &World, left: bool) -> Option<V> {
-    let up = (w[rig.neck.or(rig.head).or(rig.chest)?].1 - w[rig.pelvis?].1).unit();
-    let lat = w[rig.left_upper_arm?].1 - w[rig.right_upper_arm?].1;
+fn auto_pole(body: &Body, w: &World, left: bool) -> Option<V> {
+    let top = body.neck.first().copied().or(body.head).or(body.chest)?;
+    let up = (w[top].1 - w[body.pelvis?].1).unit();
+    let upper = |i: usize| body.arms[i].as_ref().and_then(|l| l.upper);
+    let lat = w[upper(0)?].1 - w[upper(1)?].1;
     let lat = (lat - up * lat.dot(up)).unit();
-    let forward = lat.cross(up);
+    // labels mirrored against the measured front: L x up points backwards
+    let forward = if body.frame.mirrored {
+        up.cross(lat)
+    } else {
+        lat.cross(up)
+    };
     let out = if left { lat } else { -lat };
     Some(out * 0.5 - up * 0.6 - forward * 0.4)
 }
@@ -596,7 +611,7 @@ fn auto_pole(rig: &HumanoidRigMap, w: &World, left: bool) -> Option<V> {
 #[allow(clippy::too_many_arguments)]
 fn solve(
     m: &Model,
-    rig: &HumanoidRigMap,
+    body: &Body,
     p: &mut [Tr],
     c: &Chain,
     off: V,
@@ -640,7 +655,7 @@ fn solve(
     };
     let ik_goal = x + v * (eff / dist.max(1e-12));
     let pole_v = match *pole {
-        Pole::Auto { left } => auto_pole(rig, &w, left),
+        Pole::Auto { left } => auto_pole(body, &w, left),
         Pole::Dir(d) => Some(d),
         Pole::Target(t) => Some(t - x),
         Pole::CurrentBend => None,
@@ -680,7 +695,7 @@ fn to_local(m: &Model, w: &World, node: usize, t: Tr) -> Tr {
     }
 }
 
-fn apply_entry(m: &Model, rig: &HumanoidRigMap, poses: &mut [Vec<Tr>], e: &Entry) -> Stats {
+fn apply_entry(m: &Model, body: &Body, poses: &mut [Vec<Tr>], e: &Entry) -> Stats {
     let mut st = Stats::default();
     let c = &e.chain;
     let bones: Vec<usize> = c
@@ -726,7 +741,7 @@ fn apply_entry(m: &Model, rig: &HumanoidRigMap, poses: &mut [Vec<Tr>], e: &Entry
                 let mut solved = pose.clone();
                 let (deficit, clav) = solve(
                     m,
-                    rig,
+                    body,
                     &mut solved,
                     c,
                     e.offset,
@@ -849,7 +864,7 @@ pub(crate) fn apply_reach(
     if items.is_empty() {
         return Ok(None);
     }
-    let rig = HumanoidRigMap::resolve_humanoid(m);
+    let body = Body::resolve(m, &J::Null, "rig_roles")?;
     let rest = m.world(&m.rest);
     let n = poses.len();
     let mut out = ReachOut {
@@ -860,7 +875,7 @@ pub(crate) fn apply_reach(
         spans: std::collections::BTreeMap::new(),
     };
     for (i, g) in items.iter().enumerate() {
-        let (e, check) = parse_reach(m, &rig, &rest, g, n, unit_cm)
+        let (e, check) = parse_reach(m, &body, &rest, g, n, unit_cm)
             .map_err(|err| format!("reach_ik[{i}]: {err}"))?;
         let id = g["id"]
             .s()
@@ -881,7 +896,7 @@ pub(crate) fn apply_reach(
                 "{id}: no finger bones under the hand; grip_pose skipped"
             )));
         }
-        let s = apply_entry(m, &rig, poses, &e);
+        let s = apply_entry(m, &body, poses, &e);
         let c = &e.chain;
         let mode = if matches!(e.action, Action::Carry { .. }) {
             "prop_to_hand"
@@ -964,7 +979,7 @@ pub(crate) fn apply_ik_targets(m: &Model, poses: &mut [Vec<Tr>], spec: &J) -> R<
         return Ok(None);
     }
     let n = poses.len();
-    let rig = HumanoidRigMap::default();
+    let body = Body::default();
     let mut report = vec![];
     for (gi, g) in goals.iter().enumerate() {
         let what = format!("ik_targets[{gi}]");
@@ -1029,7 +1044,7 @@ pub(crate) fn apply_ik_targets(m: &Model, poses: &mut [Vec<Tr>], spec: &J) -> R<
                 swivel_deg: 0.,
             },
         };
-        let s = apply_entry(m, &rig, poses, &e);
+        let s = apply_entry(m, &body, poses, &e);
         let mut row = obj([
             ("bones", arr(ids.iter().map(|&i| st(&m.names[i])))),
             ("frames", arr([num(a), num(b)])),
@@ -1078,5 +1093,20 @@ mod tests {
         assert!((deg("grip", "thumb1") - 30.).abs() < 1e-9);
         assert!((deg("cylinder_grip", "ring1") - 80.).abs() < 1e-9);
         assert!(finger_curl("bogus", "index1", 1.).is_err());
+    }
+
+    #[test]
+    fn preset_table_shows_the_applied_degrees() {
+        let t = finger_pose_table("cylinder_grip").unwrap();
+        assert_eq!(t["deg"], nums([40., 80., 80.]));
+        assert!(t["deg_scale"] != J::Null);
+        let deg = |b: &str| 2. * finger_curl("pinch", b, 0.5).unwrap().1.acos().to_degrees();
+        let row = finger_pose_table("pinch").unwrap()["deg"].clone();
+        assert_eq!(
+            row,
+            nums([deg("thumb1"), deg("index2"), deg("ring1")].map(|d| d.round()))
+        );
+        assert!(finger_pose_table("pinch").unwrap()["deg_scale"] == J::Null);
+        assert!(finger_pose_table("bogus").is_err());
     }
 }

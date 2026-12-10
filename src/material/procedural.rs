@@ -128,6 +128,8 @@ pub(crate) struct CustomShaderSpec {
     pub source_path: String,
     pub source: String,
     pub blend: CustomBlend,
+    /// The request wrote `blend` (false: `alpha` is the default).
+    pub blend_given: bool,
     pub depth_write: bool,
     pub double_sided: Option<bool>,
     pub depth_test: bool,
@@ -258,7 +260,7 @@ pub(super) struct Finish {
     dado_height: Option<f64>,
     glint_cap: Option<f64>,
     pub(super) unlit: Option<bool>,
-    pub(super) erosion_map: Option<String>,
+    pub(super) erosion_src: Option<ErosionSrc>,
     pub(super) erosion: Option<f64>,
     pub(super) erosion_softness: Option<f64>,
     pub(super) edge_color: Option<[f64; 3]>,
@@ -269,10 +271,143 @@ pub(super) struct Finish {
     pub(super) custom_shader: Option<CustomShaderSpec>,
     npr: NprOverride,
 }
+/// Where a mesh's erosion image comes from; a later rule's source replaces an earlier one.
+#[derive(Clone)]
+pub(super) enum ErosionSrc {
+    /// `erosion_map`: a PNG path.
+    Map(String),
+    /// `erosion_noise`: baked into UV0 when the model loads.
+    Noise(ErosionSpec),
+}
+/// `material_overrides[].erosion_noise` as written; `resolve` adds what the model decides.
+#[derive(Clone)]
+pub(super) struct ErosionSpec {
+    scale_m: Option<f64>,
+    seed: u32,
+    octaves: u32,
+    dir: V,
+    dir_weight: f64,
+    pub(super) res: usize,
+}
+impl ErosionSpec {
+    fn parse(j: &J) -> R<Self> {
+        let bad = |k: &str, ok: &str| -> R<Self> {
+            fail(&format!(
+                "material_overrides[].erosion_noise.{k}: got {}; accepted: {ok}",
+                j[k].dump()
+            ))
+        };
+        let scale_m = match &j["scale_m"] {
+            J::Null => None,
+            v => Some(v.f()?),
+        };
+        if scale_m.is_some_and(|x| x <= 0.) {
+            return bad("scale_m", "> 0");
+        }
+        // J::u() already caps at u32::MAX
+        let seed = u32::try_from(j["seed"].opt_u(0)?)?;
+        let octaves = u32::try_from(j["octaves"].opt_u(4)?)?;
+        if octaves == 0 {
+            return bad("octaves", ">= 1");
+        }
+        let res = j["res"].opt_u(512)?;
+        if res == 0 {
+            return bad("res", ">= 1");
+        }
+        let dir = V::from(match &j["dir"] {
+            J::Null => [0., 1., 0.],
+            v => v.numbers::<3>()?,
+        });
+        if dir.len() == 0. {
+            return bad("dir", "a nonzero vector");
+        }
+        let dir_weight = j["dir_weight"].opt_f(0.)?;
+        if !(0.0..=1.0).contains(&dir_weight) {
+            return bad("dir_weight", "0..1");
+        }
+        Ok(Self {
+            scale_m,
+            seed,
+            octaves,
+            dir: dir.unit(),
+            dir_weight,
+            res,
+        })
+    }
+    /// The field for a model whose rest-pose bounds are `lo..hi`: centre, half extent along `dir`, and the
+    /// default `scale_m` = 0.15 x the longest side.
+    pub(super) fn resolve(&self, lo: V, hi: V) -> ErosionNoise {
+        let half = (hi - lo) * 0.5;
+        let d = self.dir;
+        ErosionNoise {
+            scale_m: self.scale_m.unwrap_or(0.3 * half.0.max(half.1).max(half.2)),
+            seed: self.seed,
+            octaves: self.octaves,
+            dir: d,
+            dir_weight: self.dir_weight,
+            center: (lo + hi) * 0.5,
+            extent: d.0.abs() * half.0 + d.1.abs() * half.1 + d.2.abs() * half.2,
+        }
+    }
+}
+/// `material_overrides[].erosion_noise` resolved for one model. Points are in the model's rest pose
+/// (`Model::world(&rest)`, skinned; metres, before actor offset/rotation/scale).
+#[derive(Clone, Debug)]
+pub(crate) struct ErosionNoise {
+    pub scale_m: f64,
+    pub seed: u32,
+    pub octaves: u32,
+    /// Unit sweep direction, model space.
+    pub dir: V,
+    pub dir_weight: f64,
+    /// Centre of the model's rest-pose bounds.
+    pub center: V,
+    /// Half the rest-pose bounds' extent along `dir`.
+    pub extent: f64,
+}
+/// The erosion height h (0..1) at rest-pose point `p_rest`; a texel erodes once the keyed `erosion`
+/// threshold passes its h. h = (1 - w) * n + w * clamp(dot(p - center, dir) / (2 * extent) + 0.5, 0, 1),
+/// w = dir_weight. n spreads the value-noise fbm f = sum_i 0.5^i noise(p / scale_m * 2.03^i + o_i) / sum_i 0.5^i
+/// (o_i offsets 0..1024 from seed and octave i) to about uniform 0..1:
+/// n = 1 / (1 + exp(-1.702 (f - 0.5) / sd)), sd = 0.186 sqrt(sum_i 0.25^i) / sum_i 0.5^i (measured spread of
+/// one octave, 0.186).
+pub(crate) fn erosion_field(p_rest: V, cfg: &ErosionNoise) -> f64 {
+    // fractional offsets: a flat model on an integer plane (z = 0) would otherwise read 2D noise
+    let offset = |k: u32| {
+        f64::from(
+            cfg.seed
+                .wrapping_mul(0x9e37_79b9)
+                .wrapping_add(k.wrapping_mul(0x85eb_ca6b))
+                >> 16,
+        ) / 64.
+    };
+    let q = p_rest * (1. / cfg.scale_m);
+    let (mut sum, mut amp, mut freq, mut norm, mut norm2) = (0., 1., 1., 0., 0.);
+    for i in 0..cfg.octaves {
+        let k = i.wrapping_mul(3);
+        let o = V(offset(k), offset(k + 1), offset(k + 2));
+        sum += amp * noise(q * freq + o);
+        norm += amp;
+        norm2 += amp * amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+    let sd = 0.186 * f64::sqrt(norm2) / norm;
+    let n = 1. / (1. + (-1.702 * (sum / norm - 0.5) / sd).exp());
+    // a model flat across `dir` has no sweep: the ramp stays at its middle
+    let ramp = if cfg.extent > 0. {
+        ((p_rest - cfg.center).dot(cfg.dir) / (2. * cfg.extent) + 0.5).clamp(0., 1.)
+    } else {
+        0.5
+    };
+    (1. - cfg.dir_weight) * n + cfg.dir_weight * ramp
+}
 pub(super) struct Rule<'a> {
     pattern: String,
     fields: &'a J,
     preset_default: bool,
+    /// `actor`: the only shot actor index the rule reaches; `None` reaches every model.
+    pub(super) actor: Option<usize>,
 }
 impl<'a> Rule<'a> {
     pub(super) fn parse(j: &'a J) -> R<Vec<Self>> {
@@ -286,10 +421,15 @@ impl<'a> Rule<'a> {
                 }
                 Finish::default().update(fields)?;
                 let preset_default = fields["_preset_default"] == J::Bool(true);
+                let actor = match &fields["actor"] {
+                    J::Null => None,
+                    a => Some(a.u()?),
+                };
                 Ok(Self {
                     pattern,
                     fields,
                     preset_default,
+                    actor,
                 })
             })
             .collect()
@@ -459,22 +599,31 @@ impl Finish {
             ("edge_color", &mut self.edge_color),
         ] {
             if j[key] != J::Null {
-                let c = j[key].numbers::<3>()?;
-                if c.iter().any(|x| !x.is_finite()) {
-                    return fail(&format!("material_overrides[].{key} must be finite"));
-                }
-                *slot = Some(c);
+                *slot = Some(crate::color::parse(
+                    &j[key],
+                    crate::color::Space::LinearHdr(f64::INFINITY),
+                    &format!("material_overrides[].{key}"),
+                )?);
             }
         }
         if j["unlit"] != J::Null {
             self.unlit = Some(j["unlit"].flag()?);
         }
-        if j["erosion_map"] != J::Null {
-            let s = j["erosion_map"].s()?;
-            if s.is_empty() {
-                return fail("erosion_map must not be empty");
+        match (&j["erosion_map"], &j["erosion_noise"]) {
+            (J::Null, J::Null) => {}
+            (path, J::Null) => {
+                let s = path.s()?;
+                if s.is_empty() {
+                    return fail("erosion_map must not be empty");
+                }
+                self.erosion_src = Some(ErosionSrc::Map(s.to_owned()));
             }
-            self.erosion_map = Some(s.to_owned());
+            (J::Null, cfg) => self.erosion_src = Some(ErosionSrc::Noise(ErosionSpec::parse(cfg)?)),
+            _ => {
+                return fail(
+                    "material_overrides[]: erosion_map and erosion_noise both set; accepted: one of them",
+                );
+            }
         }
         if j["back_texture"] != J::Null {
             let s = j["back_texture"].s()?;
@@ -541,6 +690,7 @@ impl Finish {
                     "custom_shader.glsl '{glsl_path}' must define vec4 shade_custom()"
                 ));
             }
+            let blend_given = cs["blend"] != J::Null;
             let blend = match cs["blend"].s().unwrap_or("alpha") {
                 "opaque" => CustomBlend::Opaque,
                 "alpha" => CustomBlend::Alpha,
@@ -635,6 +785,7 @@ impl Finish {
                 source_path: glsl_path.to_owned(),
                 source: src.to_owned(),
                 blend,
+                blend_given,
                 depth_write,
                 double_sided,
                 depth_test,

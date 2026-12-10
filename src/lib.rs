@@ -1,3 +1,4 @@
+mod acting;
 mod anim_layers;
 mod assemble;
 mod audio;
@@ -6,6 +7,8 @@ mod autostart;
 mod autotune;
 mod bake;
 mod batch;
+mod bind;
+pub mod body;
 mod buffers;
 mod cli;
 mod clip_edit;
@@ -13,6 +16,7 @@ mod color;
 mod constraints;
 pub mod contract_types;
 pub mod cost;
+mod coverage;
 pub mod discovery;
 mod dynamics;
 mod edit;
@@ -34,6 +38,7 @@ pub mod json;
 mod keys;
 mod kinematics;
 mod landmarks;
+mod locomotion;
 mod material;
 pub mod math;
 mod mesh_bvh;
@@ -65,6 +70,8 @@ mod render_types;
 mod replay;
 mod retopo;
 pub mod rig;
+pub(crate) mod sample;
+mod screen_shader;
 pub mod server;
 pub mod shader_contract;
 mod shadow;
@@ -74,7 +81,9 @@ pub mod shot;
 pub mod shot_beats;
 mod shot_world;
 mod silhouette;
+mod sound;
 mod stages;
+mod staging;
 mod surface;
 pub mod system;
 mod take;
@@ -83,8 +92,11 @@ mod timeline;
 pub mod tracks;
 mod trails;
 mod tx;
+mod ui;
 pub mod validate;
 mod vfx;
+mod vfx_physics;
+mod vfx_presets;
 mod video;
 
 pub use cli::{run_cli_with_extensions, run_cli_with_registry};
@@ -127,24 +139,4 @@ pub(crate) fn input_doc(j: &J, field: &str) -> R<J> {
         Ok(doc)
     });
     doc.map_err(|e| format!("{field}: {e}").into())
-}
-pub(crate) fn sample(m: &model::Model, j: &J) -> R<J> {
-    let clip = m.clip(j["clip"].s()?)?;
-    let fps = tracks::rate(&j["fps"], 30.)?;
-    let mut rows = vec![];
-    let bones = j["bones"]
-        .items()?
-        .iter()
-        .map(|b| m.id(b.s()?))
-        .collect::<R<Vec<_>>>()?;
-    for t in j["frames"].items()? {
-        let w = m.world(&clip.pose(m, t.f()? / fps));
-        let mut row = obj([]);
-        for (k, &id) in j["bones"].items()?.iter().zip(&bones) {
-            row[k.s()?] = nums(w[id].1.a())
-        }
-        rows.push(row);
-        tick()?
-    }
-    Ok(arr(rows))
 }

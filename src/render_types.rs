@@ -143,12 +143,50 @@ pub struct Lights {
     pub intensity: [f64; 3],
     pub ambient: V,
     pub exposure: f64,
+    /// Keyed film fog `[start, end, density]` (`light_keys[].fog_*`); None = the film's static `fog`.
+    pub fog: Option<[f64; 3]>,
+    /// Keyed bloom `[threshold, intensity]` (`light_keys[].bloom_*`); None = the film's static `bloom`.
+    pub bloom: Option<[f64; 2]>,
 }
 pub const LIGHT_FIELDS: [[&str; 3]; 3] = [
     ["key_dir", "key_color", "key_intensity"],
     ["fill_dir", "fill_color", "fill_intensity"],
     ["rim_dir", "rim_color", "rim_intensity"],
 ];
+/// `light_keys` fields of the film fog, in `Lights::fog` order.
+pub(crate) const FOG_KEYS: [&str; 3] = ["fog_start", "fog_end", "fog_density"];
+/// `light_keys` fields of the bloom, in `Lights::bloom` order.
+pub(crate) const BLOOM_KEYS: [&str; 2] = ["bloom_threshold", "bloom_intensity"];
+/// Keyed values between two keys; until a key first sets them they stay unset (the film's static value).
+fn lerp_key<const N: usize>(a: Option<[f64; N]>, b: Option<[f64; N]>, t: f64) -> Option<[f64; N]> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)),
+        _ => a,
+    }
+}
+/// `base` with the values a key names; a key naming only some of them needs a base for the rest.
+fn key_values<const N: usize>(
+    j: &J,
+    names: [&str; N],
+    base: Option<[f64; N]>,
+) -> R<Option<[f64; N]>> {
+    if names.iter().all(|k| j[*k] == J::Null) {
+        return Ok(base);
+    }
+    let mut out = [0.; N];
+    for (i, k) in names.into_iter().enumerate() {
+        out[i] = match (&j[k], base) {
+            (J::Null, Some(b)) => b[i],
+            (J::Null, None) => {
+                return fail(&format!(
+                    "light_keys: {k} has no value to start from; give it in this key or set the film block it keys"
+                ));
+            }
+            (v, _) => v.f()?,
+        };
+    }
+    Ok(Some(out))
+}
 impl Lights {
     pub fn pbr_ambient(style: Style) -> f64 {
         if style.lighting == "dramatic" {
@@ -169,6 +207,8 @@ impl Lights {
             intensity: [0., 0., 0.],
             ambient: V::default(),
             exposure,
+            fog: None,
+            bloom: None,
         }
     }
     pub fn preset(style: Style, exposure: f64, basis: M, pbr: bool) -> Self {
@@ -192,6 +232,8 @@ impl Lights {
             intensity,
             ambient: [ambient; 3].into(),
             exposure,
+            fog: None,
+            bloom: None,
         }
     }
     fn keyed(mut self, j: &J) -> R<Self> {
@@ -211,6 +253,8 @@ impl Lights {
             self.ambient = j["ambient"].numbers::<3>()?.into();
         }
         self.exposure = j["exposure"].opt_f(self.exposure)?;
+        self.fog = key_values(j, FOG_KEYS, self.fog)?;
+        self.bloom = key_values(j, BLOOM_KEYS, self.bloom)?;
         Ok(self)
     }
     pub fn evaluate(self, keys: &[J], frame: usize) -> R<Self> {
@@ -249,6 +293,8 @@ impl Lights {
             }),
             ambient: a.ambient.lerp(b.ambient, t),
             exposure: a.exposure + (b.exposure - a.exposure) * t,
+            fog: lerp_key(a.fog, b.fog, t),
+            bloom: lerp_key(a.bloom, b.bloom, t),
         })
     }
     pub fn irradiance(self, n: V, visibility: f64, toon: bool) -> V {
@@ -287,14 +333,11 @@ pub(crate) fn lighting_fields(name: &str) -> R<J> {
         }
         out
     };
-    Ok(obj([(
-        "fields",
-        obj([
-            ("legacy", rig(false)),
-            ("pbr", rig(true)),
-            ("toon_steps", J::Num(if name == "toon" { 4. } else { 0. })),
-        ]),
-    )]))
+    Ok(obj([
+        ("legacy", rig(false)),
+        ("pbr", rig(true)),
+        ("toon_steps", J::Num(if name == "toon" { 4. } else { 0. })),
+    ]))
 }
 pub fn dimensions(w: usize, h: usize) -> R<()> {
     if w * h > 8_388_608 {
@@ -319,9 +362,36 @@ fn pick_ffmpeg(listings: &[String]) -> Option<usize> {
         .or_else(|| with("libx264"))
         .or((!listings.is_empty()).then_some(0))
 }
+fn exe_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+/// The `-encoders` listing of one ffmpeg; None when it does not run.
+fn encoders_of(ffmpeg: &Path) -> Option<String> {
+    Command::new(ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+/// The ffmpeg files on PATH in PATH order, each with its identity (null when unreadable).
+fn path_ffmpegs() -> Vec<(PathBuf, J)> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join(exe_name("ffmpeg")))
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let id = exe_identity(&p).map_or(J::Null, |s| st(&s));
+            (p, id)
+        })
+        .collect()
+}
 /// `(ffmpeg, ffprobe)` chosen once per process. The first PATH ffmpeg can be a minimal build
 /// without hardware encoders, so PATH is scanned for the most capable one unless
-/// `FORMFRAME_FFMPEG` names it; ffprobe is its sibling when present.
+/// `FORMFRAME_FFMPEG` names it; ffprobe is its sibling when present. The choice is cached across
+/// processes, keyed on `FORMFRAME_FFMPEG` and the ordered PATH ffmpeg files with their identities, so a
+/// PATH edit that leaves those files alone still hits.
 fn ff_tools() -> &'static (PathBuf, PathBuf) {
     static TOOLS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -329,13 +399,18 @@ fn ff_tools() -> &'static (PathBuf, PathBuf) {
         let env = env_var
             .as_ref()
             .map_or(J::Null, |p| st(&p.to_string_lossy()));
-        let path_var = std::env::var_os("PATH")
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        // a named FORMFRAME_FFMPEG leaves PATH out of the choice
+        let found = if env_var.is_some() {
+            Vec::new()
+        } else {
+            path_ffmpegs()
+        };
+        let key = arr(found
+            .iter()
+            .map(|(p, id)| obj([("path", st(&p.to_string_lossy())), ("id", id.clone())])));
         if let Some(doc) = std::fs::read(ff_cache_file())
             .ok()
-            .and_then(|b| valid_ff_cache(&b, &env, &path_var, &|p| exe_identity(p).ok()))
+            .and_then(|b| valid_ff_cache(&b, &env, &key, &|p| exe_identity(p).ok()))
         {
             let tools = (
                 PathBuf::from(doc["ffmpeg"].s().unwrap_or("ffmpeg")),
@@ -344,45 +419,32 @@ fn ff_tools() -> &'static (PathBuf, PathBuf) {
             *FF_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(doc);
             return tools;
         }
-        let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        let ffmpeg = match env_var {
-            Some(p) => PathBuf::from(p),
+        let (ffmpeg, encoders) = match env_var {
+            Some(p) => (PathBuf::from(p), None),
             None => {
-                let found: Vec<PathBuf> =
-                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                        .map(|d| d.join(exe("ffmpeg")))
-                        .filter(|p| p.is_file())
-                        .collect();
-                let listings: Vec<String> = found
+                let mut listings: Vec<String> = found
                     .iter()
-                    .map(|p| {
-                        Command::new(p)
-                            .args(["-nostdin", "-hide_banner", "-encoders"])
-                            .stdin(Stdio::null())
-                            .stderr(Stdio::null())
-                            .output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                            .unwrap_or_default()
-                    })
+                    .map(|(p, _)| encoders_of(p).unwrap_or_default())
                     .collect();
-                pick_ffmpeg(&listings).map_or_else(|| "ffmpeg".into(), |i| found[i].clone())
+                match pick_ffmpeg(&listings) {
+                    Some(i) => (found[i].0.clone(), Some(listings.swap_remove(i))),
+                    None => ("ffmpeg".into(), None),
+                }
             }
         };
         let sibling = ffmpeg
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|_| ffmpeg.with_file_name(exe("ffprobe")));
+            .map(|_| ffmpeg.with_file_name(exe_name("ffprobe")));
         let ffprobe = match sibling {
             Some(p) if p.is_file() => p,
             _ => "ffprobe".into(),
         };
         // a bare "ffmpeg" fallback has no identity to validate later, so it is not cached
         if let Ok(id) = exe_identity(&ffmpeg) {
-            let doc = obj([
+            let mut doc = obj([
                 ("env", env),
-                ("path", st(&path_var)),
+                ("found", key),
                 ("ffmpeg", st(&ffmpeg.to_string_lossy())),
                 ("ffmpeg_id", st(&id)),
                 ("ffprobe", st(&ffprobe.to_string_lossy())),
@@ -391,6 +453,10 @@ fn ff_tools() -> &'static (PathBuf, PathBuf) {
                     exe_identity(&ffprobe).map_or(J::Null, |s| st(&s)),
                 ),
             ]);
+            // the scan already listed the chosen ffmpeg's encoders; `ff_encoders` reuses that listing
+            if let Some(listing) = encoders.filter(|l| !l.is_empty()) {
+                doc["encoders"] = st(&listing);
+            }
             let _ = crate::contract_types::atomic_write(&ff_cache_file(), doc.dump().as_bytes());
             *FF_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(doc);
         }
@@ -412,30 +478,35 @@ fn identity_string(canon: &Path, len: u64, mtime_ns: u128) -> String {
     format!("{}|{len}|{mtime_ns}", canon.display())
 }
 fn ff_cache_file() -> PathBuf {
-    std::env::temp_dir().join("formframe-ffmpeg-cache-v1.json")
+    std::env::temp_dir().join("formframe-ffmpeg-cache-v2.json")
 }
 /// This process's copy of the cross-process ffmpeg cache; `None` when it must not be written.
 static FF_CACHE: Mutex<Option<J>> = Mutex::new(None);
-/// The cache doc in `bytes` when it was written for this `FORMFRAME_FFMPEG`/PATH and the chosen
+/// The cache doc in `bytes` when it was written for this `FORMFRAME_FFMPEG` (`env`) and the same
+/// ordered PATH ffmpeg files with the same identities (`found`, `[{path, id}]`), and the chosen
 /// ffmpeg/ffprobe still have the recorded identity (`id`); anything else (corrupt JSON too) misses.
 fn valid_ff_cache(
     bytes: &[u8],
     env: &J,
-    path: &str,
+    found: &J,
     id: &dyn Fn(&Path) -> Option<String>,
 ) -> Option<J> {
     let doc = parse(bytes).ok()?;
-    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let ff = Path::new(doc["ffmpeg"].s().ok()?);
     let fp = doc["ffprobe"].s().ok()?;
     // the temp dir can be shared (/tmp): spawn only paths this resolver itself could pick
     let resolvable = match env.s() {
         Ok(e) => ff == Path::new(e),
-        Err(_) => std::env::split_paths(path).any(|d| d.join(exe("ffmpeg")) == ff),
-    } && (fp == "ffprobe" || Path::new(fp) == ff.with_file_name(exe("ffprobe")));
+        Err(_) => found
+            .list()
+            .ok()?
+            .iter()
+            .any(|f| f["path"].s().is_ok_and(|p| Path::new(p) == ff)),
+    } && (fp == "ffprobe"
+        || Path::new(fp) == ff.with_file_name(exe_name("ffprobe")));
     let ok = resolvable
         && doc["env"] == *env
-        && doc["path"].s().ok() == Some(path)
+        && doc["found"] == *found
         && doc["ffmpeg_id"].s().is_ok()
         && ["ffmpeg", "ffprobe"].iter().all(|k| {
             doc[*k].s().is_ok_and(|p| {
@@ -460,12 +531,31 @@ pub(crate) fn ff_remember(key: &str, val: &str) {
     };
     let _ = crate::contract_types::atomic_write(&ff_cache_file(), bytes.as_bytes());
 }
-/// Drops the cross-process ffmpeg cache so the next process re-probes the h264 encoder.
-/// Call when an encode with the cached `h264` choice fails: the cached hardware encoder may be stale.
-/// This process keeps its pick (OnceLock), so an in-process retry must name `libx264` explicitly.
+/// The chosen ffmpeg's `-encoders` listing: the cached one (the PATH scan keeps it), else one run that
+/// is then cached; None when ffmpeg does not run.
+pub(crate) fn ff_encoders() -> Option<String> {
+    if let Some(listing) = ff_cached("encoders") {
+        return Some(listing);
+    }
+    let listing = encoders_of(ffmpeg())?;
+    ff_remember("encoders", &listing);
+    Some(listing)
+}
+/// Drops only the `h264` choice from the cross-process ffmpeg cache, so the next process re-probes the
+/// h264 encoder while the tool pick and the encoder listing stay. Call when an encode with the cached
+/// `h264` choice fails: the cached hardware encoder may be stale. This process keeps its pick
+/// (OnceLock), so an in-process retry must name `libx264` explicitly.
 pub fn invalidate_encoder_cache() {
-    *FF_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let _ = std::fs::remove_file(ff_cache_file());
+    if let Some(J::Obj(doc)) = FF_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        doc.remove("h264");
+    }
+    // the file can hold another process's newer doc: edit the one that is there
+    let path = ff_cache_file();
+    if let Some(J::Obj(mut doc)) = std::fs::read(&path).ok().and_then(|b| parse(&b).ok())
+        && doc.remove("h264").is_some()
+    {
+        let _ = crate::contract_types::atomic_write(&path, J::Obj(doc).dump().as_bytes());
+    }
 }
 pub fn ffmpeg() -> &'static Path {
     &ff_tools().0
@@ -534,17 +624,7 @@ pub fn ffmpeg_filter_complex_file_flag() -> &'static str {
 /// and dimensions are at least `160x64` (hardware H.264 encoders such as NVENC reject tiny frames),
 /// otherwise the software H.264 chain (`libx264` -> `h264_mf` -> `mpeg4`).
 pub fn codec_for(name: &str, w: usize, h: usize, allow_hw: bool) -> R<&'static [&'static str]> {
-    let query_encoders = || -> R<String> {
-        let info = crate::system::child_output(Command::new(ffmpeg()).args([
-            "-nostdin",
-            "-hide_banner",
-            "-encoders",
-        ]))?;
-        if !info.status.success() {
-            return fail("ffmpeg encoder query failed");
-        }
-        Ok(String::from_utf8_lossy(&info.stdout).into_owned())
-    };
+    let query_encoders = || ff_encoders().ok_or("ffmpeg encoder query failed");
     match name {
         "h264" => {
             if !allow_hw || w < 160 || h < 64 {
@@ -618,9 +698,9 @@ mod encoder_tests {
         assert_eq!(base, identity_string(p, 100, 5));
     }
     #[test]
-    fn ff_cache_hits_only_for_same_env_path_and_tool_identity() {
-        let exe = |n: &str| Path::new("/bin").join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
-        let (ff, fp) = (exe("ffmpeg"), exe("ffprobe"));
+    fn ff_cache_hits_only_for_same_env_path_ffmpegs_and_tool_identity() {
+        let exe = |dir: &str, n: &str| Path::new(dir).join(exe_name(n));
+        let (ff, fp) = (exe("/bin", "ffmpeg"), exe("/bin", "ffprobe"));
         let ids = |len: u64, mtime: u128| {
             move |p: &Path| match p.file_stem()?.to_str()? {
                 "ffmpeg" => Some(identity_string(p, len, mtime)),
@@ -628,10 +708,11 @@ mod encoder_tests {
                 _ => None,
             }
         };
-        let doc = |path: &str| {
+        let row = |p: &Path, id: &str| obj([("path", st(&p.to_string_lossy())), ("id", st(id))]);
+        let doc = |found: &J| {
             obj([
                 ("env", J::Null),
-                ("path", st(path)),
+                ("found", found.clone()),
                 ("ffmpeg", st(&ff.to_string_lossy())),
                 ("ffmpeg_id", st(&identity_string(&ff, 100, 5))),
                 ("ffprobe", st(&fp.to_string_lossy())),
@@ -640,22 +721,37 @@ mod encoder_tests {
             ])
             .dump()
         };
-        let d = doc("/bin");
+        let bin = arr([row(&ff, &identity_string(&ff, 100, 5))]);
+        let d = doc(&bin);
         let b = d.as_bytes();
         assert_eq!(
-            valid_ff_cache(b, &J::Null, "/bin", &ids(100, 5)).unwrap()["h264"],
+            valid_ff_cache(b, &J::Null, &bin, &ids(100, 5)).unwrap()["h264"],
             st("h264_nvenc")
         );
-        assert!(valid_ff_cache(b, &J::Null, "/bin", &ids(101, 5)).is_none());
-        assert!(valid_ff_cache(b, &J::Null, "/bin", &ids(100, 6)).is_none());
+        assert!(valid_ff_cache(b, &J::Null, &bin, &ids(101, 5)).is_none());
+        assert!(valid_ff_cache(b, &J::Null, &bin, &ids(100, 6)).is_none());
         let env = st(&ff.to_string_lossy());
-        assert!(valid_ff_cache(b, &env, "/bin", &ids(100, 5)).is_none());
-        assert!(valid_ff_cache(b, &J::Null, "/usr", &ids(100, 5)).is_none());
-        // a recorded ffmpeg outside PATH is never spawned, even if the doc claims that PATH
-        let elsewhere = doc("/usr");
-        assert!(valid_ff_cache(elsewhere.as_bytes(), &J::Null, "/usr", &ids(100, 5)).is_none());
-        assert!(valid_ff_cache(&b[..b.len() / 2], &J::Null, "/bin", &ids(100, 5)).is_none());
-        assert!(valid_ff_cache(b"not json", &J::Null, "/bin", &ids(100, 5)).is_none());
+        assert!(valid_ff_cache(b, &env, &bin, &ids(100, 5)).is_none());
+        // another ffmpeg ahead on PATH changes the key
+        let usr = exe("/usr", "ffmpeg");
+        let both = arr([
+            row(&usr, "/usr/ffmpeg|1|1"),
+            row(&ff, &identity_string(&ff, 100, 5)),
+        ]);
+        assert!(valid_ff_cache(b, &J::Null, &both, &ids(100, 5)).is_none());
+        // a recorded ffmpeg missing from the PATH list is never spawned, even if the doc claims that list
+        let elsewhere = arr([row(&usr, "/usr/ffmpeg|1|1")]);
+        assert!(
+            valid_ff_cache(
+                doc(&elsewhere).as_bytes(),
+                &J::Null,
+                &elsewhere,
+                &ids(100, 5)
+            )
+            .is_none()
+        );
+        assert!(valid_ff_cache(&b[..b.len() / 2], &J::Null, &bin, &ids(100, 5)).is_none());
+        assert!(valid_ff_cache(b"not json", &J::Null, &bin, &ids(100, 5)).is_none());
     }
     #[test]
     fn filter_complex_file_flag_matches_ffmpeg_version() {
@@ -703,6 +799,27 @@ mod encoder_tests {
             filter_complex_file_flag_from_version("ffmpeg version 7.1\n"),
             "-/filter_complex"
         );
+    }
+    #[test]
+    fn fog_and_bloom_keys_interpolate_from_the_base_and_need_it_when_partial() {
+        let keys = vec![
+            parse(br#"{"frame":0,"fog_density":0}"#).unwrap(),
+            parse(br#"{"frame":10,"fog_density":1,"bloom_intensity":2}"#).unwrap(),
+        ];
+        let mut base = Lights::zero(1., Tr::default().mat());
+        assert!(base.evaluate(&keys, 5).is_err());
+        base.fog = Some([2., 12., 0.5]);
+        base.bloom = Some([0.85, 0.]);
+        let mid = base.evaluate(&keys, 5).unwrap();
+        assert_eq!(mid.fog, Some([2., 12., 0.5]));
+        assert_eq!(mid.bloom, Some([0.85, 1.]));
+        assert_eq!(base.evaluate(&keys, 10).unwrap().fog, Some([2., 12., 1.]));
+        // a key that names every value needs no base
+        let full =
+            vec![parse(br#"{"frame":0,"fog_start":1,"fog_end":9,"fog_density":3}"#).unwrap()];
+        let zero = Lights::zero(1., Tr::default().mat());
+        assert_eq!(zero.evaluate(&full, 4).unwrap().fog, Some([1., 9., 3.]));
+        assert_eq!(zero.evaluate(&[], 4).unwrap().fog, None);
     }
     #[test]
     fn light_keys_carry_forward_omitted_directional_properties() {

@@ -198,6 +198,14 @@ pub(crate) struct GpuShotSetup {
     pub ext_passes: Vec<std::sync::Arc<dyn crate::ext::PreparedRenderShot>>,
     /// `volumetric_scale` in `0.25..=1.0`; `1.0` keeps every volumetric pass at full res.
     pub volumetric_scale: f32,
+    /// I13 actor slots: per slot k (0-based) the [first, last] node id of that actor; empty = no slot code.
+    pub slot_ids: Vec<[f32; 2]>,
+    pub actor_id_max: f32,
+    /// `GpuMeshFrame::node_offset` of the hero actor (`u_hero_mask`).
+    pub hero_node_offset: usize,
+    pub screen_shaders: Vec<crate::screen_shader::ScreenShaderSpec>,
+    /// Picture paths of `ScreenTo::Image(k)`.
+    pub screen_pictures: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -253,6 +261,8 @@ pub(crate) struct GpuGhostFrame {
     pub add: bool,
 }
 
+/// One sprite quad; every field added after `tex_idx` defaults to the drawing of the fields before it.
+#[derive(Default)]
 pub(crate) struct GpuVfxQuad {
     pub points: [[f32; 3]; 4],
     pub colors: [[f32; 3]; 2],
@@ -269,6 +279,24 @@ pub(crate) struct GpuVfxQuad {
     pub erosion: f32,
     pub ink_edge: f32,
     pub tex_idx: Option<usize>,
+    /// Lit sprite (w3v §2.5): [wrap, curvature, bump, scatter, scatter_g].
+    pub lit: Option<[f32; 5]>,
+    /// Unit right and up axes of the sprite; the lit normal frame is (right, up, right x up).
+    pub axes: [[f32; 3]; 2],
+    /// Linear rgb added to the colour after lighting, before coverage; beams scale it by the core.
+    pub emission: [f32; 3],
+    /// Premul blend: destination keep = 1 - (1 - keep) x occlusion, on a quad with `add` false.
+    pub occlusion: Option<f32>,
+    /// Alpha x (1 - tail_fade x (1 - v)); v = 0 at the streak tail.
+    pub tail_fade: f32,
+    /// Beam [core width (0 = no core), noise u offset].
+    pub beam: [f32; 2],
+    /// Crack decal [radius m, cell m, crack width, radial]; cellular seed = `seed`.
+    pub cracks: Option<[f32; 4]>,
+    /// Flipbook (cell rect, next cell rect, mix); rect [u0, v0, du, dv] in image uv (v = 0 top).
+    pub cell: Option<([f32; 4], [f32; 4], f32)>,
+    /// Row of `result.vfx_emitters` (I12).
+    pub emitter: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +353,12 @@ pub(crate) struct GpuFrameInput {
     pub impact_flash: Option<GpuImpactFlash>,
     pub impact_shock: Option<GpuImpactShock>,
     pub ext_frames: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    /// Sensor row frame (I12/I13): count fragments per emitter and return the actor slot bits.
+    pub measure: bool,
+    pub fog_key: Option<[f32; 3]>,
+    pub bloom_key: Option<[f32; 2]>,
+    /// Screen passes drawn this frame: (index into `GpuShotSetup::screen_shaders`, eased progress, to).
+    pub screen: Vec<(usize, f32, crate::screen_shader::ScreenTo)>,
 }
 
 pub(crate) struct GpuFrameOutput {
@@ -334,35 +368,25 @@ pub(crate) struct GpuFrameOutput {
     pub vfx_cover: Vec<u8>,
     pub z_nonzero: Vec<f32>,
     pub is_impact_flash: bool,
-    pub raw_rgba: Option<(usize, usize, Vec<u8>)>,
+    /// I13 actor slot per output pixel (alpha bits 0-4); empty unless the frame had `measure`.
+    pub slots: Vec<u8>,
+    /// Sprite fragments that passed the depth test per emitter id, at render res; length 1 + the
+    /// largest id drawn, empty unless the frame had `measure` and drew a quad.
+    pub emitter_frags: Vec<u32>,
+    /// Stream pixels not unpacked yet: (w, h, rgba, measure).
+    pub raw_rgba: Option<(usize, usize, Vec<u8>, bool)>,
 }
 
 impl GpuFrameOutput {
-    fn from_raw_rgba(
-        frame: usize,
-        w: usize,
-        h: usize,
-        raw: Vec<u8>,
-        is_impact_flash: bool,
-    ) -> Self {
-        Self {
-            frame,
-            images: Vec::new(),
-            hero_mask: Vec::new(),
-            vfx_cover: Vec::new(),
-            z_nonzero: Vec::new(),
-            is_impact_flash,
-            raw_rgba: Some((w, h, raw)),
-        }
-    }
-
     pub(crate) fn unpack(mut self) -> Self {
-        if let Some((w, h, raw)) = self.raw_rgba.take() {
-            let unpacked = unpack_readback_rgba(self.frame, w, h, &raw, self.is_impact_flash);
+        if let Some((w, h, raw, measure)) = self.raw_rgba.take() {
+            let unpacked =
+                unpack_readback_rgba(self.frame, w, h, &raw, self.is_impact_flash, measure);
             self.images = unpacked.images;
             self.hero_mask = unpacked.hero_mask;
             self.vfx_cover = unpacked.vfx_cover;
             self.z_nonzero = unpacked.z_nonzero;
+            self.slots = unpacked.slots;
         }
         self
     }
@@ -390,6 +414,7 @@ struct Programs {
     fluid: Option<GLuint>,
     ghost: Option<GLuint>,
     vfx: Option<GLuint>,
+    vfx_full: Option<GLuint>,
     ssgi: Option<GLuint>,
     ssr: Option<GLuint>,
     volumetric: Option<GLuint>,
@@ -445,6 +470,7 @@ impl Programs {
             fluid: None,
             ghost: None,
             vfx: None,
+            vfx_full: None,
             ssgi: None,
             ssr: None,
             volumetric: None,
@@ -489,12 +515,16 @@ impl Programs {
     fn ghost(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(&mut self.ghost, gl, shaders::GHOST_VS, shaders::GHOST_FS)
     }
-    fn vfx(&mut self, gl: &Gl) -> Result<GLuint, String> {
-        if let Some(id) = self.vfx {
+    fn vfx(&mut self, gl: &Gl, program: shaders::VfxProgram) -> Result<GLuint, String> {
+        let slot = match program {
+            shaders::VfxProgram::Base => &mut self.vfx,
+            shaders::VfxProgram::Full => &mut self.vfx_full,
+        };
+        if let Some(id) = *slot {
             return Ok(id);
         }
-        let fs = shaders::vfx_fs();
-        lazy_prog(&mut self.vfx, gl, shaders::VFX_VS, &fs)
+        let fs = shaders::vfx_fs(program);
+        lazy_prog(slot, gl, shaders::VFX_VS, &fs)
     }
     fn ssgi(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(&mut self.ssgi, gl, shaders::FULLSCREEN_VS, shaders::SSGI_FS)
@@ -613,6 +643,7 @@ impl Programs {
             &mut self.fluid,
             &mut self.ghost,
             &mut self.vfx,
+            &mut self.vfx_full,
             &mut self.ssgi,
             &mut self.ssr,
             &mut self.volumetric,
@@ -973,13 +1004,23 @@ struct ActiveShot {
     cloud_noise_tex: GLuint,
     last_lights: Option<GpuLightsConfig>,
     env_max_lod: f32,
-    pending: VecDeque<(usize, usize, bool)>, // (frame_idx, pbo_idx, is_impact_flash)
+    pending: VecDeque<PendingFrame>,
     pbo_idx: usize,
     ext_passes: Vec<Box<dyn crate::ext::GpuRenderPassState>>,
     /// Reduced-res targets: `vol_ext` (sw x sh) for opted-in PostVfx passes, `vol_post` (w x h)
     /// for the local-light scatter pass. `None` at `volumetric_scale == 1.0`.
     vol_ext: Option<VolumetricTargets>,
     vol_post: Option<VolumetricTargets>,
+}
+
+/// A stream frame read back into PBO `pbo`, collected two frames later.
+struct PendingFrame {
+    frame: usize,
+    pbo: usize,
+    is_impact_flash: bool,
+    measure: bool,
+    /// `overlay::vfx_pass` queries of the frame and their emitters.
+    frags: Vec<(GLuint, u32)>,
 }
 
 /// A compiled custom_shader program of `ActiveShot::custom_progs`.
@@ -1048,6 +1089,8 @@ struct FrameCtx<'a> {
     dyn_vao: GLuint,
     dyn_vbo: GLuint,
     dyn_ebo: GLuint,
+    vfx_vao: GLuint,
+    vfx_vbo: GLuint,
     dir_shadow: Option<DirShadow>,
     env_max_lod: f32,
     ll: LocalLightUniforms,
@@ -1115,6 +1158,10 @@ struct WorkerState {
     dyn_vao: GLuint,
     dyn_vbo: GLuint,
     dyn_ebo: GLuint,
+    vfx_vao: GLuint,
+    vfx_vbo: GLuint,
+    /// Free `GL_SAMPLES_PASSED` queries (I12).
+    queries: Vec<GLuint>,
     pbos: [GLuint; 3],
     pbo_bytes: usize,
     targets: Option<Targets>,
@@ -1186,15 +1233,14 @@ impl WorkerState {
         let mut trailing = Vec::new();
         if let Some(mut s) = self.shot.take() {
             if !s.pending.is_empty() {
-                let bytes = s.setup.w * s.setup.h * 4;
                 self.gl.finish();
-                while let Some((f_idx, pbo_i, flash)) = s.pending.pop_front() {
-                    let mut raw = vec![0u8; bytes];
-                    self.gl.bind_buffer(GL_PIXEL_PACK_BUFFER, self.pbos[pbo_i]);
-                    self.gl
-                        .get_buffer_sub_data(GL_PIXEL_PACK_BUFFER, 0, &mut raw);
-                    trailing.push(GpuFrameOutput::from_raw_rgba(
-                        f_idx, s.setup.w, s.setup.h, raw, flash,
+                while let Some(p) = s.pending.pop_front() {
+                    trailing.push(readback::collect(
+                        &self.gl,
+                        &self.pbos,
+                        &mut self.queries,
+                        (s.setup.w, s.setup.h),
+                        p,
                     ));
                 }
                 self.gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -1807,6 +1853,8 @@ impl WorkerState {
             dyn_vao: self.dyn_vao,
             dyn_vbo: self.dyn_vbo,
             dyn_ebo: self.dyn_ebo,
+            vfx_vao: self.vfx_vao,
+            vfx_vbo: self.vfx_vbo,
             dir_shadow,
             env_max_lod,
             ll,
@@ -1825,12 +1873,23 @@ impl WorkerState {
         geometry?;
         overlay::fluid_pass(&f, progs)?;
         overlay::ghost_pass(&f, progs)?;
-        overlay::vfx_pass(&f, progs)?;
+        // shortcut: a later pass failing leaks these queries; repool them if that gets common
+        let frags = overlay::vfx_pass(&f, progs, &mut self.queries)?;
         let depth_src = overlay::depth_source(&f);
         overlay::ext_post_vfx(&f, &ext_view, &depth_src);
         let rts = post::resolve_pass(&f, progs);
         post::post_pass(&f, progs, &rts, &depth_src)?;
-        readback::readback_pass(gl, targets, &self.pbos, progs, shot, &input, rts)
+        readback::readback_pass(
+            gl,
+            targets,
+            &self.pbos,
+            &mut self.queries,
+            progs,
+            shot,
+            &input,
+            rts,
+            frags,
+        )
     }
 }
 
@@ -1840,12 +1899,18 @@ fn unpack_readback_rgba(
     h: usize,
     raw: &[u8],
     is_impact_flash: bool,
+    measure: bool,
 ) -> GpuFrameOutput {
     let n = w * h;
     let mut rgb = vec![0u8; n * 3];
     let mut hero_mask = vec![0u8; n];
     let mut vfx_cover = vec![0u8; n];
     let mut z_nonzero = vec![0.0f32; n];
+    let slots = if measure {
+        raw.as_chunks::<4>().0.iter().map(|px| px[3] & 31).collect()
+    } else {
+        Vec::new()
+    };
     for (i, (px, rgb_out)) in raw
         .as_chunks::<4>()
         .0
@@ -1868,6 +1933,8 @@ fn unpack_readback_rgba(
         vfx_cover,
         z_nonzero,
         is_impact_flash,
+        slots,
+        emitter_frags: Vec::new(),
         raw_rgba: None,
     }
 }
@@ -1902,6 +1969,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             let dyn_vao = gl.gen_vao();
             let dyn_vbo = gl.gen_buffer();
             let dyn_ebo = gl.gen_buffer();
+            let vfx_vao = gl.gen_vao();
+            let vfx_vbo = gl.gen_buffer();
+            overlay::vfx_vertex_layout(&gl, vfx_vao, vfx_vbo);
             let pbos = [gl.gen_buffer(), gl.gen_buffer(), gl.gen_buffer()];
             let mut state = WorkerState {
                 gl,
@@ -1911,6 +1981,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 dyn_vao,
                 dyn_vbo,
                 dyn_ebo,
+                vfx_vao,
+                vfx_vbo,
+                queries: Vec::new(),
                 pbos,
                 pbo_bytes: 0,
                 targets: None,
@@ -1952,6 +2025,11 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             state.gl.delete_vao(state.dyn_vao);
             state.gl.delete_buffer(state.dyn_vbo);
             state.gl.delete_buffer(state.dyn_ebo);
+            state.gl.delete_vao(state.vfx_vao);
+            state.gl.delete_buffer(state.vfx_vbo);
+            for &q in &state.queries {
+                state.gl.delete_query(q);
+            }
             for p in state.pbos {
                 state.gl.delete_buffer(p);
             }

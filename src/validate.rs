@@ -15,7 +15,22 @@ fn is_type(v: &J, t: &str) -> bool {
         _ => true,
     }
 }
-fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
+/// `bound` is set when `v` holds a time expression (a string at an `x-time` node) or a position
+/// bind (an object at an `x-pos` node): values that are plain only after `bind::resolve`.
+fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool, bound: &mut bool) -> R<()> {
+    if allow_refs && v.s().is_ok_and(|s| s.starts_with('@') && s != "@rest") {
+        return Ok(());
+    }
+    if let (Ok(kind), Ok(expr)) = (s["x-time"].s(), v.s()) {
+        *bound = true;
+        if let Err(e) = crate::bind::check_syntax(expr, kind) {
+            return fail(&format!("{name}: {e}"));
+        }
+        return Ok(());
+    }
+    if s["x-pos"] != J::Null && v.obj().is_ok() {
+        *bound = true;
+    }
     if let Ok(key) = s["$ref"].s() {
         return fields(
             v,
@@ -23,18 +38,16 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
             defs,
             name,
             allow_refs,
+            bound,
         );
     }
-    if allow_refs && v.s().is_ok_and(|s| s.starts_with('@') && s != "@rest") {
-        return Ok(());
-    }
     for part in s["allOf"].list()? {
-        fields(v, part, defs, name, allow_refs)?;
+        fields(v, part, defs, name, allow_refs, bound)?;
     }
     if let Ok(options) = s["oneOf"].items() {
         let errors: Vec<_> = options
             .iter()
-            .map(|a| (a, fields(v, a, defs, name, allow_refs)))
+            .map(|a| (a, fields(v, a, defs, name, allow_refs, bound)))
             .collect();
         if errors.iter().all(|(_, r)| r.is_err()) {
             return one_of_error(v, errors, defs, name);
@@ -113,7 +126,14 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
         }
         if s["items"] != J::Null {
             for (i, v) in a.iter().enumerate() {
-                fields(v, &s["items"], defs, &format!("{name}[{i}]"), allow_refs)?
+                fields(
+                    v,
+                    &s["items"],
+                    defs,
+                    &format!("{name}[{i}]"),
+                    allow_refs,
+                    bound,
+                )?
             }
         }
     }
@@ -151,7 +171,7 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
             }
             if *v != J::Null {
                 if *field != J::Null {
-                    fields(v, field, defs, &format!("{name}.{k}"), allow_refs)?;
+                    fields(v, field, defs, &format!("{name}.{k}"), allow_refs, bound)?;
                 } else if s["additionalProperties"].obj().is_ok() {
                     fields(
                         v,
@@ -159,6 +179,7 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
                         defs,
                         &format!("{name}.{k}"),
                         allow_refs,
+                        bound,
                     )?;
                 }
             }
@@ -328,6 +349,22 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             }
         }
     }
+    for p in j["screen_shaders"].list()? {
+        let tex = match &p["textures"] {
+            J::Arr(a) => a.iter().collect::<Vec<_>>(),
+            J::Obj(m) => m.values().collect(),
+            _ => Vec::new(),
+        };
+        // `to` as an array is a colour, as a string a picture path
+        for (what, v) in [("glsl", &p["glsl"]), ("to", &p["to"])]
+            .into_iter()
+            .chain(tex.into_iter().map(|v| ("textures", v)))
+        {
+            if let Ok(s) = v.s() {
+                paths.push((format!("screen_shaders.{what} missing: {s}"), s.to_owned()));
+            }
+        }
+    }
     if let J::Obj(ea) = &j["event_audio"] {
         if let Some(ev) = ea.get("events")
             && let Ok(p) = ev.s()
@@ -394,7 +431,11 @@ fn check_input_path(p: &str) -> R<()> {
 
 pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
     for (err_msg, p) in collect_input_paths(j)? {
-        if !p.starts_with('@') && !planned.contains(&p) && !Path::new(&p).is_file() {
+        if !p.starts_with('@')
+            && !p.starts_with("builtin:")
+            && !planned.contains(&p)
+            && !Path::new(&p).is_file()
+        {
             return fail(&err_msg);
         }
     }
@@ -474,7 +515,30 @@ pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
     let defs = &crate::discovery::schema()["$defs"];
     let spec = &defs[format!("op_{op}").as_str()]["properties"][field];
     match spec["oneOf"].list()?.iter().find(|s| s["type"] != st("string")) {
-        Some(inline) => fields(v, inline, defs, &format!("{op}.{field}"), false),
+        Some(inline) => fields(v, inline, defs, &format!("{op}.{field}"), false, &mut false),
+        None => Ok(()),
+    }
+}
+
+/// `op`'s request schema and the `$defs` it refers to, from the core schema (extension ops and
+/// extension fields carry no `x-time` or `x-pos` nodes).
+pub(crate) fn op_schema(op: &str) -> R<(&'static J, &'static J)> {
+    let defs = &crate::discovery::schema()["$defs"];
+    match &defs[format!("op_{op}").as_str()] {
+        J::Null => fail(&format!(
+            "unknown operation '{op}'; run: formframe tool index"
+        )),
+        spec => Ok((spec, defs)),
+    }
+}
+
+/// The op's own value checks (`OpDef::check`).
+pub(crate) fn op_check(j: &J) -> R<()> {
+    match crate::ops::lookup(j["op"].s()?)
+        .and_then(|o| o.def())
+        .and_then(|d| d.check)
+    {
+        Some(check) => check(j),
         None => Ok(()),
     }
 }
@@ -516,15 +580,24 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         }
     }
     let coordinator = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch));
-    fields(j, spec, &schema["$defs"], op, allow_refs || coordinator)?;
+    let mut bound = false;
+    fields(
+        j,
+        spec,
+        &schema["$defs"],
+        op,
+        allow_refs || coordinator,
+        &mut bound,
+    )?;
     output_extension(
         op,
         found.as_ref().and_then(|o| o.batch_product(&j["mode"])).map(|p| p.1),
         j,
     )?;
     collect_input_paths(j)?;
-    if let Some(check) = def.and_then(|d| d.check) {
-        check(j)?;
+    // the op checks read plain values; the server runs them on the values `bind::resolve` made
+    if !bound {
+        op_check(j)?;
     }
     for (k, v) in j.obj()? {
         if *v != J::Null && spec["properties"][k.as_str()] == J::Null {
@@ -597,14 +670,18 @@ fn output_extension(op: &str, product_ext: Option<&str>, j: &J) -> R<()> {
 }
 /// Particle fields that only one kind reads (src/vfx.rs); other kinds would silently ignore them.
 fn particle_kind_fields(e: &J) -> R<()> {
-    const ONLY: [(&[&str], &[&str]); 5] = [
+    const ONLY: [(&[&str], &[&str]); 7] = [
         (&["smoke", "ink_puff"], &["alpha_erosion"]),
         (&["ink_puff"], &["ink_edge"]),
-        (&["decal"], &["rotation_deg", "spin_deg_s"]),
+        (&["decal"], &["rotation_deg"]),
+        (
+            &["decal", "smoke", "ink_puff", "dust", "embers"],
+            &["spin_deg_s"],
+        ),
+        (&["bolt", "mesh"], &["target"]),
         (
             &["bolt"],
             &[
-                "target",
                 "length",
                 "branches",
                 "sub_branches",
@@ -622,9 +699,7 @@ fn particle_kind_fields(e: &J) -> R<()> {
                 "model",
                 "scale_range",
                 "spin_deg",
-                "floor_mode",
                 "splat_scale",
-                "bounce",
                 "align_velocity",
                 "unlit",
             ],
@@ -721,6 +796,17 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     {
         crate::vfx::check(j)?;
     }
+    crate::vfx_presets::check(j)?;
+    // coverage's request errors fail before work and in dry runs (the shot parses it again)
+    if j["coverage"] != J::Null {
+        let labels: Vec<String> = std::iter::once(j)
+            .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
+            .chain(j["actors"].list()?)
+            .enumerate()
+            .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
+            .collect();
+        crate::coverage::Coverage::parse(j, &labels, crate::tracks::rate(&j["fps"], 30.)?)?;
+    }
     for item in j["vfx_trails"]
         .list()?
         .iter()
@@ -795,8 +881,13 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     model_or_actors(j, scene_synthesizes)
 }
 pub(crate) fn model_or_actors(j: &J, scene_synthesizes: bool) -> R<()> {
-    if j["model"] == J::Null && j["actors"].list()?.is_empty() && !scene_synthesizes {
-        return fail("shot/framing-qa needs a model or actors");
+    // a shot with `ui` and neither renders its background and ui (an end card)
+    if j["model"] == J::Null
+        && j["actors"].list()?.is_empty()
+        && j["ui"] == J::Null
+        && !scene_synthesizes
+    {
+        return fail("shot/framing-qa needs a model or actors (a shot with ui needs neither)");
     }
     Ok(())
 }
@@ -1100,7 +1191,6 @@ mod tests {
             request_template(&j)
         };
         for (extra, needle) in [
-            (r#"{"bake_physics":{"spring_chains":[{"Bones":["a"],"hz":9}]}}"#, "'Hz'"),
             (r#"{"bake_physics":{"cloth_sway":{"material":"m","SkirtHZ":3}}}"#, "'SkirtHz'"),
             (r#"{"layer":{"clip":"Idle","bones":["chest"],"weigth":0.3}}"#, "'weight'"),
             (r#"{"deltas":[{"bone":"a","from_frame":0,"to_frame":3,"ease_in":5}]}"#, "'ease_in_f'"),
@@ -1108,8 +1198,11 @@ mod tests {
             let err = clip_edit(extra).unwrap_err().to_string();
             assert!(err.contains(needle), "{extra}: {err}");
         }
-        // the physics reader takes both spellings of the bone list, in shot and clip-edit
+        // the physics reader takes both spellings of every spring_chains key, in shot and clip-edit
         assert!(clip_edit(r#"{"bake_physics":{"spring_chains":[{"bones":["a"],"Hz":3}]}}"#).is_ok());
+        assert!(
+            clip_edit(r#"{"bake_physics":{"spring_chains":[{"Bones":["a"],"hz":9}]}}"#).is_ok()
+        );
         let spring = r#","output":"s.png","frame":0,"spring_chains":[{"bones":["a"]}]"#;
         assert!(request(&shot(spring)).is_ok());
     }
@@ -1194,7 +1287,7 @@ mod tests {
             )))
         };
         for p in [
-            r#""kind":"sparks","floor_mode":"bounce""#,
+            r#""kind":"sparks","spin_deg":10""#,
             r#""kind":"sparks","alpha_erosion":0.4"#,
             r#""kind":"dust","sub_emitters":[{"on":"expire","emitter":{"kind":"embers","ink_edge":0.5}}]"#,
         ] {

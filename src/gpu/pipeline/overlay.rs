@@ -207,104 +207,252 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     Ok(())
 }
 
-/// 9. VFX Quads Pass
-pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
+/// One `VFX_VS` vertex: a quad corner and every value of its quad (attribute location = field order).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VfxVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    /// kind, add, seed, `VFX_*` flags (lit 1, cracks 2, flipbook 4, premul 8)
+    ints: [u32; 4],
+    /// streak_r, erosion, ink_edge, noise
+    shape: [f32; 4],
+    /// colors[0], age
+    color0: [f32; 4],
+    /// colors[1], soft_depth
+    color1: [f32; 4],
+    /// alpha, longitudinal
+    ramp: [f32; 4],
+    /// edge rgb, 1 when the quad has an edge
+    edge: [f32; 4],
+    /// beam core, beam scroll, occlusion, tail_fade
+    fx: [f32; 4],
+    /// flipbook cell rect
+    cell: [f32; 4],
+    /// next cell origin, cell mix, crack radius / cell_m
+    cell_next: [f32; 4],
+    /// wrap, curvature, bump, scatter
+    lit: [f32; 4],
+    /// right axis, scatter_g
+    axis_r: [f32; 4],
+    /// up axis, crack width
+    axis_u: [f32; 4],
+    /// emission, crack radial
+    emission: [f32; 4],
+}
+
+/// Points `vao`'s attributes at `vbo` laid out as `VfxVertex`; once per GL context.
+pub(super) fn vfx_vertex_layout(gl: &Gl, vao: GLuint, vbo: GLuint) {
+    use std::mem::offset_of;
+    const STRIDE: GLsizei = std::mem::size_of::<VfxVertex>() as GLsizei;
+    gl.bind_vao(vao);
+    gl.bind_buffer(GL_ARRAY_BUFFER, vbo);
+    gl.vertex_attrib_f32(0, 3, STRIDE, offset_of!(VfxVertex, pos));
+    gl.vertex_attrib_f32(1, 2, STRIDE, offset_of!(VfxVertex, uv));
+    gl.vertex_attrib_u32(2, 4, STRIDE, offset_of!(VfxVertex, ints));
+    let vec4s = [
+        offset_of!(VfxVertex, shape),
+        offset_of!(VfxVertex, color0),
+        offset_of!(VfxVertex, color1),
+        offset_of!(VfxVertex, ramp),
+        offset_of!(VfxVertex, edge),
+        offset_of!(VfxVertex, fx),
+        offset_of!(VfxVertex, cell),
+        offset_of!(VfxVertex, cell_next),
+        offset_of!(VfxVertex, lit),
+        offset_of!(VfxVertex, axis_r),
+        offset_of!(VfxVertex, axis_u),
+        offset_of!(VfxVertex, emission),
+    ];
+    for (loc, offset) in (3..).zip(vec4s) {
+        gl.vertex_attrib_f32(loc, 4, STRIDE, offset);
+    }
+    gl.bind_vao(0);
+}
+
+/// The two triangles (0, 1, 2), (0, 2, 3) of a quad, each vertex carrying the quad's values.
+fn vfx_vertices(q: &GpuVfxQuad) -> [VfxVertex; 6] {
+    let flags = u32::from(q.lit.is_some())
+        | u32::from(q.cracks.is_some()) << 1
+        | u32::from(q.cell.is_some()) << 2
+        | u32::from(q.occlusion.is_some()) << 3;
+    let [wrap, curvature, bump, scatter, scatter_g] = q.lit.unwrap_or_default();
+    let [crack_k, crack_width, crack_radial] = q
+        .cracks
+        .map_or([0.0; 3], |[radius, cell_m, width, radial]| {
+            [radius / cell_m, width, radial]
+        });
+    let (cell, next, cell_mix) = q.cell.unwrap_or_default();
+    let [r, u] = q.axes;
+    let [c0, c1] = q.colors;
+    let e = q.edge_color.unwrap_or_default();
+    let m = q.emission;
+    let quad = VfxVertex {
+        pos: [0.0; 3],
+        uv: [0.0; 2],
+        ints: [q.kind_id.cast_unsigned(), u32::from(q.add), q.seed, flags],
+        shape: [q.streak_r, q.erosion, q.ink_edge, q.noise],
+        color0: [c0[0], c0[1], c0[2], q.age],
+        color1: [c1[0], c1[1], c1[2], q.soft_depth],
+        ramp: [q.alpha[0], q.alpha[1], q.longitudinal[0], q.longitudinal[1]],
+        edge: [
+            e[0],
+            e[1],
+            e[2],
+            if q.edge_color.is_some() { 1.0 } else { 0.0 },
+        ],
+        fx: [
+            q.beam[0],
+            q.beam[1],
+            q.occlusion.unwrap_or(1.0),
+            q.tail_fade,
+        ],
+        cell,
+        cell_next: [next[0], next[1], cell_mix, crack_k],
+        lit: [wrap, curvature, bump, scatter],
+        axis_r: [r[0], r[1], r[2], scatter_g],
+        axis_u: [u[0], u[1], u[2], crack_width],
+        emission: [m[0], m[1], m[2], crack_radial],
+    };
+    [
+        (0, [0.0, 0.0]),
+        (1, [1.0, 0.0]),
+        (2, [1.0, 1.0]),
+        (0, [0.0, 0.0]),
+        (2, [1.0, 1.0]),
+        (3, [0.0, 1.0]),
+    ]
+    .map(|(corner, uv)| VfxVertex {
+        pos: q.points[corner],
+        uv,
+        ..quad
+    })
+}
+
+/// A quad needs `VfxProgram::Full` when it uses any of its features.
+fn needs_full(q: &GpuVfxQuad) -> bool {
+    q.lit.is_some()
+        || q.cracks.is_some()
+        || q.cell.is_some()
+        || q.occlusion.is_some()
+        || q.tail_fade != 0.0
+        || q.beam != [0.0; 2]
+        || q.emission != [0.0; 3]
+}
+
+/// 9. VFX Quads Pass: one vertex buffer per frame and one draw per run of quads with the same
+/// texture (and, on `measure` frames, the same emitter), in quad order, so every target sees the
+/// primitives of a draw per quad. Returns each `measure` run's `GL_SAMPLES_PASSED` query and emitter.
+pub(super) fn vfx_pass(
+    f: &FrameCtx,
+    progs: &mut Programs,
+    pool: &mut Vec<GLuint>,
+) -> R<Vec<(GLuint, u32)>> {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
     let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
-    if !input.vfx_quads.is_empty() {
-        let vfx_prog = progs.vfx(gl)?;
-        gl.disable(GL_CULL_FACE);
-        gl.disable(GL_DEPTH_TEST);
-        gl.depth_mask(false);
-        gl.enable(GL_BLEND);
-        gl.blend_equation(GL_FUNC_ADD);
-        gl.use_program(vfx_prog);
-        WorkerState::set_view_uniforms(gl, vfx_prog, input, sw, sh);
-        gl.u1i(vfx_prog, "u_scene_rt1", 0);
-        gl.u1i(vfx_prog, "u_scene_rt2", 1);
-        gl.u1i(vfx_prog, "u_tex", 2);
-        gl.active_texture(0);
-        gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[1]);
-        gl.active_texture(1);
-        gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[2]);
-
-        let quad_idx: [u32; 6] = [0, 1, 2, 0, 2, 3];
-        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, f.dyn_ebo);
-        gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &quad_idx, GL_STREAM_DRAW);
-        gl.bind_vao(f.dyn_vao);
-        gl.bind_buffer(GL_ARRAY_BUFFER, f.dyn_vbo);
-        gl.vertex_attrib_f32(0, 3, 20, 0);
-        gl.vertex_attrib_f32(1, 2, 20, 12);
-        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, f.dyn_ebo);
-
-        for q in &input.vfx_quads {
-            let verts: [[f32; 5]; 4] = [
-                [q.points[0][0], q.points[0][1], q.points[0][2], 0.0, 0.0],
-                [q.points[1][0], q.points[1][1], q.points[1][2], 1.0, 0.0],
-                [q.points[2][0], q.points[2][1], q.points[2][2], 1.0, 1.0],
-                [q.points[3][0], q.points[3][1], q.points[3][2], 0.0, 1.0],
-            ];
-            gl.buffer_data_empty(
-                GL_ARRAY_BUFFER,
-                std::mem::size_of_val(&verts),
-                GL_STREAM_DRAW,
-            );
-            gl.buffer_sub_data_slice(GL_ARRAY_BUFFER, 0, &verts);
-
-            gl.u1i(vfx_prog, "u_kind", q.kind_id);
-            gl.u1f(vfx_prog, "u_streak_r", q.streak_r);
-            gl.u1f(vfx_prog, "u_erosion", q.erosion);
-            gl.u1f(vfx_prog, "u_ink_edge", q.ink_edge);
-            gl.u3f(vfx_prog, "u_color0", q.colors[0]);
-            gl.u3f(vfx_prog, "u_color1", q.colors[1]);
-            gl.u2f(vfx_prog, "u_alpha", q.alpha);
-            gl.u2f(vfx_prog, "u_longitudinal", q.longitudinal);
-            gl.u1i(vfx_prog, "u_add", i32::from(q.add));
-            gl.u1f(vfx_prog, "u_noise", q.noise);
-            let ec = q.edge_color.unwrap_or([0.0; 3]);
-            gl.u4f(
-                vfx_prog,
-                "u_edge_color",
-                [
-                    ec[0],
-                    ec[1],
-                    ec[2],
-                    if q.edge_color.is_some() { 1.0 } else { 0.0 },
-                ],
-            );
-            gl.u1f(vfx_prog, "u_age", q.age);
-            gl.u1ui(vfx_prog, "u_seed", q.seed);
-            gl.u1f(vfx_prog, "u_soft_depth", q.soft_depth);
-            if let Some(tidx) = q.tex_idx
-                && let Some(&tid) = f.shot.vfx_tex.get(&tidx)
-            {
-                gl.u1i(vfx_prog, "u_has_tex", 1);
-                gl.active_texture(2);
-                gl.bind_texture(GL_TEXTURE_2D, tid);
-            } else {
-                gl.u1i(vfx_prog, "u_has_tex", 0);
-            }
-
-            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
-            gl.blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-            gl.u1i(vfx_prog, "u_cover_pass", 0);
-            gl.draw_elements_u32(GL_TRIANGLES, 6);
-
-            if f.shot.setup.has_rgb {
-                gl.draw_buffers(&[GL_COLOR_ATTACHMENT3]);
-                gl.color_mask(false, false, false, true);
-                gl.blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
-                gl.u1i(vfx_prog, "u_cover_pass", 1);
-                gl.draw_elements_u32(GL_TRIANGLES, 6);
-                gl.color_mask(true, true, true, true);
-            }
-        }
-        gl.disable(GL_BLEND);
-        gl.depth_mask(true);
+    let quads = &input.vfx_quads;
+    if quads.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let program = if quads.iter().any(needs_full) {
+        shaders::VfxProgram::Full
+    } else {
+        shaders::VfxProgram::Base
+    };
+    let vfx_prog = progs.vfx(gl, program)?;
+    gl.disable(GL_CULL_FACE);
+    gl.disable(GL_DEPTH_TEST);
+    gl.depth_mask(false);
+    gl.enable(GL_BLEND);
+    gl.blend_equation(GL_FUNC_ADD);
+    gl.use_program(vfx_prog);
+    match program {
+        shaders::VfxProgram::Base => WorkerState::set_view_uniforms(gl, vfx_prog, input, sw, sh),
+        shaders::VfxProgram::Full => {
+            f.bind_lighting(vfx_prog);
+            gl.u1i(vfx_prog, "u_dir_shadow_tex", 3);
+            gl.u1i(vfx_prog, "u_env_tex", 4);
+            gl.u1i(vfx_prog, "u_local_shadow_tex", 5);
+            gl.active_texture(3);
+            gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
+            gl.active_texture(4);
+            gl.bind_texture(GL_TEXTURE_2D, f.shot.env_tex);
+            gl.active_texture(5);
+            gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
+        }
+    }
+    gl.u1i(vfx_prog, "u_scene_rt1", 0);
+    gl.u1i(vfx_prog, "u_scene_rt2", 1);
+    gl.u1i(vfx_prog, "u_tex", 2);
+    gl.active_texture(0);
+    gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[1]);
+    gl.active_texture(1);
+    gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[2]);
+
+    let verts: Vec<VfxVertex> = quads.iter().flat_map(vfx_vertices).collect();
+    gl.bind_vao(f.vfx_vao);
+    gl.bind_buffer(GL_ARRAY_BUFFER, f.vfx_vbo);
+    gl.buffer_data_slice(GL_ARRAY_BUFFER, &verts, GL_STREAM_DRAW);
+
+    // a texture index without an uploaded texture draws untextured, as with a uniform per quad
+    let key = |q: &GpuVfxQuad| {
+        (
+            q.tex_idx.and_then(|t| f.shot.vfx_tex.get(&t).copied()),
+            input.measure.then_some(q.emitter),
+        )
+    };
+    let mut runs = Vec::new(); // (first vertex, vertex count, texture, emitter)
+    let mut first = 0;
+    for run in quads.chunk_by(|a, b| key(a) == key(b)) {
+        let (tex, emitter) = key(&run[0]);
+        let count = 6 * run.len();
+        runs.push((first as GLint, count as GLsizei, tex, emitter));
+        first += count;
+    }
+    let bind_tex = |tex: Option<GLuint>| match tex {
+        Some(id) => {
+            gl.u1i(vfx_prog, "u_has_tex", 1);
+            gl.active_texture(2);
+            gl.bind_texture(GL_TEXTURE_2D, id);
+        }
+        None => gl.u1i(vfx_prog, "u_has_tex", 0),
+    };
+
+    let mut frags = Vec::new();
+    gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+    gl.blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    gl.u1i(vfx_prog, "u_cover_pass", 0);
+    for &(first, count, tex, emitter) in &runs {
+        bind_tex(tex);
+        let Some(emitter) = emitter else {
+            gl.draw_arrays(GL_TRIANGLES, first, count);
+            continue;
+        };
+        let query = pool.pop().unwrap_or_else(|| gl.gen_query());
+        gl.begin_query(GL_SAMPLES_PASSED, query);
+        gl.draw_arrays(GL_TRIANGLES, first, count);
+        gl.end_query(GL_SAMPLES_PASSED);
+        frags.push((query, emitter));
+    }
+    if f.shot.setup.has_rgb {
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT3]);
+        gl.color_mask(false, false, false, true);
+        gl.blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+        gl.u1i(vfx_prog, "u_cover_pass", 1);
+        for &(first, count, tex, _) in &runs {
+            bind_tex(tex);
+            gl.draw_arrays(GL_TRIANGLES, first, count);
+        }
+        gl.color_mask(true, true, true, true);
+    }
+    gl.disable(GL_BLEND);
+    gl.depth_mask(true);
+    // the passes after this one found dyn_vao and dyn_vbo bound when the quads were drawn through them
+    gl.bind_vao(f.dyn_vao);
+    gl.bind_buffer(GL_ARRAY_BUFFER, f.dyn_vbo);
+    Ok(frags)
 }
 
 /// Projection near of this frame, the `u_view_near` the scene VS used.

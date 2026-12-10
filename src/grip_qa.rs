@@ -1,12 +1,13 @@
 use crate::{
-    R, fail,
+    R,
+    body::Body,
+    fail,
     gate::merge_frames,
     json::*,
     math::{M, Q, V},
     mesh_bvh::{FlatBvh, MeshCollisionAsset, mesh_display_name},
     model::{Model, World},
     motion_diff::round4,
-    rig::HumanoidRigMap,
 };
 use std::collections::BTreeSet;
 
@@ -77,7 +78,7 @@ fn quat_angle_deg(a: Q, b: Q) -> f64 {
     2.0 * a.dot(b).abs().clamp(0.0, 1.0).acos().to_degrees()
 }
 
-fn resolve_bone(m: &Model, rig: &HumanoidRigMap, name: &str) -> R<usize> {
+fn resolve_bone(m: &Model, body: &Body, name: &str) -> R<usize> {
     if let Ok(id) = m.id(name) {
         return Ok(id);
     }
@@ -89,16 +90,17 @@ fn resolve_bone(m: &Model, rig: &HumanoidRigMap, name: &str) -> R<usize> {
         return Ok(id);
     }
     let low = name.to_ascii_lowercase().replace(['_', '-', ':'], "");
-    let alias = match low.as_str() {
-        "righthand" | "handr" | "rhand" => rig.right_hand,
-        "lefthand" | "handl" | "lhand" => rig.left_hand,
-        "rightfoot" | "footr" | "rfoot" => rig.right_foot,
-        "leftfoot" | "footl" | "lfoot" => rig.left_foot,
-        "head" => rig.head,
-        "pelvis" | "hips" => rig.pelvis,
-        _ => None,
+    let role = match low.as_str() {
+        "righthand" | "handr" | "rhand" => "hand.R",
+        "lefthand" | "handl" | "lhand" => "hand.L",
+        "rightfoot" | "footr" | "rfoot" => "foot.R",
+        "leftfoot" | "footl" | "lfoot" => "foot.L",
+        "head" => "head",
+        "pelvis" | "hips" => "pelvis",
+        _ => name,
     };
-    alias.ok_or_else(|| format!("grip_checks: unknown hand_bone '{name}'").into())
+    body.role(role)
+        .ok_or_else(|| format!("grip_checks: unknown hand_bone '{name}'").into())
 }
 
 fn collect_bone_subtree(m: &Model, root: usize) -> BTreeSet<usize> {
@@ -258,7 +260,7 @@ impl GripConstraintSet {
     pub fn parse(
         m: &Model,
         j: &J,
-        rig: &HumanoidRigMap,
+        body: &Body,
         worlds: &[World],
         unit_scale_to_cm: f64,
     ) -> R<Self> {
@@ -280,7 +282,7 @@ impl GripConstraintSet {
                 .map(str::to_owned)
                 .unwrap_or_else(|_| format!("grip_{idx}"));
             let hand_name = item["hand_bone"].s()?;
-            let hand_bone = resolve_bone(m, rig, hand_name)?;
+            let hand_bone = resolve_bone(m, body, hand_name)?;
 
             let (active_start, active_end) = if item["active_frames"] != J::Null {
                 let ab = item["active_frames"].numbers::<2>()?;

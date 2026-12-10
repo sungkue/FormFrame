@@ -1,6 +1,8 @@
 use crate::{
     R,
-    dynamics::kinetics::{convex_hull_xz, ground_axes, pick_balance_target, support_margin},
+    dynamics::kinetics::{
+        POPPING_KEYS, convex_hull_xz, ground_axes, pick_balance_target, support_margin,
+    },
     dynamics::mass::{MassOptions, MassPreset, estimate, is_weapon_or_prop_name},
     json::*,
     math::{M, Q, V},
@@ -799,6 +801,8 @@ pub fn analyze_clip(
     let th = crate::input_doc(j, "thresholds")?;
     let com_bound = th["balance_offset_m"].opt_f(f64::INFINITY)?;
     let capture_bound = th["capture_point_offset_m"].opt_f(f64::INFINITY)?;
+    // the snap patch is score's non_hit_angular_pop: only when thresholds names popping
+    let asks_popping = POPPING_KEYS.iter().any(|k| th[*k] != J::Null);
     let mut support_polys = Vec::with_capacity(n);
     let mut worst_bal: Option<(f64, usize, [f64; 3], bool, [f64; 3])> = None;
     let mut worst_capture: Option<(f64, usize)> = None;
@@ -1057,32 +1061,34 @@ pub fn analyze_clip(
             ("jump_deg", J::Num(round2(deg))),
             ("frame", num(f)),
         ]));
-        suggested_patches.push(obj([
-            ("op", st("clip-edit")),
-            ("issue", st("non_hit_angular_pop")),
-            ("frame", num(f)),
-            (
-                "patch",
-                obj([
-                    ("interpolation", st("bezier")),
-                    (
-                        "smooth_spans",
-                        arr([obj([
-                            ("bone", st(&name)),
-                            ("from_frame", num(f.saturating_sub(2))),
-                            ("to_frame", num((f + 2).min(last_frame))),
-                            ("sigma", J::Num(1.4)),
-                        ])]),
-                    ),
-                ]),
-            ),
-            (
-                "reason",
-                st(&format!(
-                    "Quaternion/angular snap ({deg:.1} deg) on '{name}' at frame {f}; smooth span."
-                )),
-            ),
-        ]));
+        if asks_popping {
+            suggested_patches.push(obj([
+                ("op", st("clip-edit")),
+                ("issue", st("non_hit_angular_pop")),
+                ("frame", num(f)),
+                (
+                    "patch",
+                    obj([
+                        ("interpolation", st("bezier")),
+                        (
+                            "smooth_spans",
+                            arr([obj([
+                                ("bone", st(&name)),
+                                ("from_frame", num(f.saturating_sub(2))),
+                                ("to_frame", num((f + 2).min(last_frame))),
+                                ("sigma", J::Num(1.4)),
+                            ])]),
+                        ),
+                    ]),
+                ),
+                (
+                    "reason",
+                    st(&format!(
+                        "Quaternion/angular snap ({deg:.1} deg) on '{name}' at frame {f}; smooth span."
+                    )),
+                ),
+            ]));
+        }
     } else if let Some((ba, bb, pen, f)) = worst_col {
         warnings.push(obj([
             ("type", st("self_collision_or_hyperextension")),

@@ -49,7 +49,7 @@ impl SubjectFrame {
         let center = lo.lerp(hi, 0.5);
         let radius = (hi - center).len().max(0.01);
         let h = (hi.1 - lo.1).max(0.25);
-        let rig = crate::rig::HumanoidRigMap::resolve_humanoid(model);
+        let body = crate::body::Body::resolve(model, &J::Null, "rig_roles").unwrap_or_default();
         let find_pt = |rig_idx: Option<usize>, pats: &[&str], fallback: V| -> (Option<usize>, V) {
             if let Some(idx) = rig_idx
                 && idx < world.len()
@@ -69,25 +69,45 @@ impl SubjectFrame {
             }
             (None, fallback)
         };
-        let (hips_idx, hips) = find_pt(rig.pelvis, &["hips", "pelvis", "root"], center);
+        let (hips_idx, hips) = find_pt(body.pelvis, &["hips", "pelvis", "root"], center);
         let (_, head) = find_pt(
-            rig.head.or(rig.neck),
+            body.head.or(body.neck.first().copied()),
             &["head", "neck"],
             V(center.0, lo.1 + 0.88 * h, center.2),
         );
+        let spine = |i: usize| body.spine.get(i).copied();
         let (_, chest) = find_pt(
-            rig.chest.or(rig.spine2).or(rig.spine1).or(rig.spine),
+            body.chest.or(spine(2)).or(spine(1)).or(spine(0)),
             &["upperchest", "chest", "spine2", "spine1", "spine"],
             V(center.0, lo.1 + 0.65 * h, center.2),
         );
-        let mut forward = hips_idx
-            .filter(|&idx| idx < world.len())
-            .map_or(V(0., 0., 1.), |idx| place.dir(world[idx].0[2]));
-        forward.1 = 0.;
-        let forward = if forward.len() > 1e-4 {
-            forward.unit()
-        } else {
-            V(0., 0., 1.)
+        let hips_z = hips_idx.map_or(V(0., 0., 1.), |idx| place.dir(world[idx].0[2]));
+        let mut old = hips_z;
+        old.1 = 0.;
+        // Default = no labels and no votes: nothing was measured, so the hips axis stays.
+        let measured = (body.frame.src != crate::body::Src::Default)
+            .then(|| {
+                let w = crate::model::World {
+                    nodes: world.to_vec(),
+                    morph: Default::default(),
+                };
+                let mut f = place.dir(body.heading(model, &w)[0]);
+                f.1 = 0.;
+                f
+            })
+            .filter(|f| f.len() > 1e-4)
+            .map(V::unit);
+        // I21: the hips axis is kept when it lies within 60 deg of horizontal (relative, so bone and
+        // actor scale do not count) and within 45 deg of the measured front.
+        let keep_old = |new: V| {
+            old.len() > 1e-4
+                && old.len() >= 0.5 * hips_z.len()
+                && old.unit().dot(new) >= std::f64::consts::FRAC_1_SQRT_2
+        };
+        let forward = match measured {
+            Some(new) if !keep_old(new) => new,
+            _ if old.len() > 1e-4 => old.unit(),
+            _ => V(0., 0., 1.),
         };
         let (shoulder_pos, secondary_target) = if let Some((sp, st_pt)) = secondary {
             (Some(sp), Some(st_pt))
@@ -591,8 +611,13 @@ pub(crate) fn evaluate_camera(
         }
     }
 
-    let shake = &j["shake"];
-    if *shake != J::Null {
+    // Today's object and the non-kick array entries; kicks (`Kick::routes`) apply in `Views::shoot`.
+    let shakes: &[J] = match &j["shake"] {
+        J::Arr(entries) => entries.as_slice(),
+        J::Null => &[],
+        one => std::slice::from_ref(one),
+    };
+    for shake in shakes.iter().filter(|s| !crate::vfx::Kick::routes(s)) {
         let t = frame - shake["frame"].u()? as f64;
         let len = shake["duration_f"].u()? as f64;
         if t >= 0. && t < len {
@@ -636,6 +661,7 @@ pub(crate) fn evaluate_camera(
         w,
         h,
         focus: distance,
+        aperture: 0.,
         ortho: projection == "ortho",
         near,
         // `fit_depth` widens the empty range to the subject's bounds
@@ -700,6 +726,7 @@ pub(super) fn look_at(
         w,
         h,
         focus: distance,
+        aperture: 0.,
         ortho: false,
         near,
         range: [f64::INFINITY, f64::NEG_INFINITY],
@@ -827,14 +854,14 @@ pub(crate) fn resolve_fp_bone(m: &Model, cfg: &FirstPersonConfig) -> R<(usize, b
         let low = name.to_ascii_lowercase();
         return Ok((id, low.contains("eye")));
     }
-    let rig = crate::rig::HumanoidRigMap::resolve_humanoid(m);
-    if let Some(&eye) = rig.eyes.first() {
+    let body = crate::body::Body::resolve(m, &J::Null, "rig_roles").unwrap_or_default();
+    if let Some(&eye) = body.eyes.iter().flatten().min() {
         return Ok((eye, true));
     }
-    if let Some(head) = rig.head {
+    if let Some(head) = body.head {
         return Ok((head, false));
     }
-    if let Some(neck) = rig.neck {
+    if let Some(&neck) = body.neck.first() {
         return Ok((neck, false));
     }
     let rest = m.world(&m.rest);
@@ -925,6 +952,7 @@ pub(crate) fn evaluate_first_person(
         w,
         h,
         focus: 1.0,
+        aperture: 0.,
         ortho: false,
         near,
         range: [near, far],
@@ -945,17 +973,17 @@ pub(crate) fn compute_fp_cull_masks(
     if !cull_self_head && hide_meshes.is_empty() {
         return (hide_submesh, filtered_tris);
     }
-    let rig = crate::rig::HumanoidRigMap::resolve_humanoid(m);
+    let body = crate::body::Body::resolve(m, &J::Null, "rig_roles").unwrap_or_default();
     let mut head_bones = std::collections::BTreeSet::new();
     if cull_self_head {
         head_bones.insert(attach_bone);
-        if let Some(h) = rig.head {
+        if let Some(h) = body.head {
             head_bones.insert(h);
         }
-        if let Some(nk) = rig.neck {
+        if let Some(&nk) = body.neck.first() {
             head_bones.insert(nk);
         }
-        for &e in &rig.eyes {
+        for &e in body.eyes.iter().flatten() {
             head_bones.insert(e);
         }
         for (idx, name) in m.names.iter().enumerate() {
@@ -970,8 +998,8 @@ pub(crate) fn compute_fp_cull_masks(
                 head_bones.insert(idx);
             }
         }
-        // Include all descendants of attach_bone and rig.head
-        let roots: Vec<usize> = std::iter::once(attach_bone).chain(rig.head).collect();
+        // Include all descendants of attach_bone and body.head
+        let roots: Vec<usize> = std::iter::once(attach_bone).chain(body.head).collect();
         for &node in &m.order {
             if std::iter::successors(Some(node), |&p| m.parent[p]).any(|p| roots.contains(&p)) {
                 head_bones.insert(node);

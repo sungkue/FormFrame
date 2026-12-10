@@ -59,7 +59,7 @@ fn keypose_rotation_reports_world_facing_and_stage_times() {
     let out = tmp.path().join("turn.glb");
     // +90 about the root's local Y (identity at rest here): the rest forward +Z turns to +X.
     let res = parse_result(&run_json(&format!(
-        r#"{{"op":"clip-edit","model":"{}","clip":"Turn","output":"{}","fps":30,"keyposes":[{{"frame":0,"root_rot_deg":[0,90,0]}},{{"frame":10}}]}}"#,
+        r#"{{"op":"clip-edit","model":"{}","clip":"Turn","output":"{}","fps":30,"rig_roles":{{"front":[0,0,1]}},"keyposes":[{{"frame":0,"root_rot_deg":[0,90,0]}},{{"frame":10}}]}}"#,
         esc_path(&model),
         esc_path(&out)
     )));

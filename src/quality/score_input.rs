@@ -40,7 +40,7 @@ pub(super) struct Setup {
     pub(super) silhouette: Option<crate::silhouette::Reference>,
     pub(super) frame_parts: bool,
     pub(super) labels: Vec<Vec<u8>>,
-    pub(super) rig: crate::rig::HumanoidRigMap,
+    pub(super) rig: crate::body::Body,
     pub(super) skin_set: BTreeSet<usize>,
     pub(super) pelvis_subtree: BTreeSet<usize>,
     pub(super) up_axis: V,
@@ -151,10 +151,10 @@ impl Setup {
         } else {
             vec![]
         };
-        let rig = crate::rig::HumanoidRigMap::resolve_for_job(m, j, &cfg)?;
+        let rig = crate::body::Body::for_job(m, j, &cfg)?;
         let skin_set: BTreeSet<usize> = ids.iter().copied().collect();
         let pelvis_subtree = pelvis_subtree(m, &rig);
-        let up_axis = crate::rig::HumanoidRigMap::detect_up_axis(m, &rest, &rig);
+        let up_axis = rig.up_axis(&rest);
         let unit_scale_to_cm = j["unit_scale_to_cm"].opt_f(100.0 * units)?;
         if unit_scale_to_cm <= 0.0 || !unit_scale_to_cm.is_finite() {
             return fail("positive unit_scale_to_cm required");
@@ -249,7 +249,7 @@ fn qa_flag(j: &J, cfg: &J, k: &str) -> R<bool> {
     }
 }
 
-fn pelvis_subtree(m: &Model, rig: &crate::rig::HumanoidRigMap) -> BTreeSet<usize> {
+fn pelvis_subtree(m: &Model, rig: &crate::body::Body) -> BTreeSet<usize> {
     if let Some(pelvis) = rig.pelvis {
         m.order
             .iter()
@@ -285,7 +285,7 @@ fn read_feet(
     m: &Model,
     cfg: &J,
     clip: &Clip,
-    rig: &crate::rig::HumanoidRigMap,
+    rig: &crate::body::Body,
     n: usize,
     fps: f64,
     warnings: &mut Vec<J>,
@@ -328,7 +328,7 @@ fn read_feet(
         feet.push(Foot { id, mask, spans })
     }
     if feet.is_empty() && cfg["feet"].list()?.is_empty() {
-        for id in rig.foot_nodes() {
+        for id in rig.legs.iter().flatten().map(|l| l.end) {
             feet.push(Foot {
                 id,
                 mask: vec![],
@@ -385,14 +385,14 @@ fn read_markers(
 
 /// Floor = lowest of the frame-0 mesh and the initial foot/toe contact joints, so a
 /// mesh that does not reach the feet (torso-only skin) cannot lift the floor plane.
-fn lowest_point(m: &Model, rig: &crate::rig::HumanoidRigMap, base: &World, up_axis: V) -> f64 {
+fn lowest_point(m: &Model, rig: &crate::body::Body, base: &World, up_axis: V) -> f64 {
     let mut min_h = f64::INFINITY;
     for mesh in &m.meshes {
         for v in mesh.skin(base) {
             min_h = min_h.min(v.dot(up_axis));
         }
     }
-    for id in rig.contact_nodes() {
+    for id in rig.contact_bones() {
         min_h = min_h.min(base[id].1.dot(up_axis));
     }
     if min_h.is_finite() { min_h } else { 0.0 }

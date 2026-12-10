@@ -141,6 +141,12 @@ pub(super) fn report(
     if let Some(rows) = vfx.effects.emitter_summary(start, end, fps, clock) {
         result["vfx_emitters"] = rows;
     }
+    if let Some((report, sheet)) = &rendered.sensors {
+        result["frames_report"] = report.clone();
+        if let Some(path) = sheet {
+            result["sheet"] = st(path);
+        }
+    }
     if j["framing_qa"] == J::Bool(true) {
         let floor_y = if film.floor || j["floor_y"] != J::Null {
             Some(film.floor_y.unwrap_or(lo[1]))

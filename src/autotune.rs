@@ -161,8 +161,9 @@ fn scoped_output(out: &Path, scope: &str) -> PathBuf {
     })
 }
 
-/// `--final` may replace a shot's existing files (output, `<stem>_<pass>.<ext>` siblings, track/world side files):
-/// they are renamed to `<path>.<pid>.bak` before the render instead of deleted, so a failed render loses nothing.
+/// `--final` may replace a shot's existing files (output, `<stem>_<pass>.<ext>` siblings, track/world side files, the
+/// contact sheet): they are renamed to `<path>.<pid>.bak` before the render instead of deleted, so a failed render
+/// loses nothing.
 fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
     let Some(out) = job["output"]
         .s()
@@ -195,10 +196,13 @@ fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
     ]
     .iter()
     .filter_map(|f| job[*f].s().ok().map(PathBuf::from));
+    // a png_seq output is a folder; its sheet sits beside it
+    let sheet = crate::shot::sheet_path(out, job["format"].s().ok() == Some("png_seq"));
     let mut moved = Vec::new();
     for p in std::iter::once(out.to_path_buf())
         .chain(siblings)
         .chain(side_files)
+        .chain([sheet])
         .filter(|p| p.is_file())
     {
         let mut bak = p.clone().into_os_string();

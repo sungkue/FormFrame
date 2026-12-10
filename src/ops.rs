@@ -1,6 +1,9 @@
 use crate::model::Model;
 use crate::{R, json::*};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy)]
 pub struct OpMeta {
@@ -416,7 +419,7 @@ pub static OPS: &[OpDef] = &[
             "motion",
             Exec::Model(ModelExec {
                 preview: true,
-                ..model(crate::sample)
+                ..model(crate::sample::run)
             }),
         )
     },
@@ -572,6 +575,22 @@ pub static OPS: &[OpDef] = &[
     },
     OpDef {
         meta: OpMeta {
+            batch_product: Some(("audio", "wav")),
+            ..OpMeta::NONE
+        },
+        // every reject before the job runs; a batch `@step` value waits for its step
+        pre_run_check: Some(crate::sound::check),
+        ..row(
+            "sound",
+            "cinematic",
+            Exec::Job {
+                run: crate::sound::execute,
+                preview: true,
+            },
+        )
+    },
+    OpDef {
+        meta: OpMeta {
             uses_render_slot: true,
             needs_ffmpeg_hash: true,
             batch_product: Some(("sheets", "png")),
@@ -713,7 +732,7 @@ pub(crate) const INPUT_FIELDS: [&str; 18] = [
 ];
 // Arrays whose items carry path fields; `layer` and `look_at.target_actor` are such items too.
 // `resolve` and `validate::collect_input_paths` walk the same lists.
-pub(crate) const PATH_ITEM_ARRAYS: [&str; 9] = [
+pub(crate) const PATH_ITEM_ARRAYS: [&str; 10] = [
     "clips",
     "actors",
     "audio_tracks",
@@ -723,17 +742,21 @@ pub(crate) const PATH_ITEM_ARRAYS: [&str; 9] = [
     "material_overrides",
     "attach",
     "cuts",
+    "shots",
 ];
 // Input path fields of such an item, besides `overlay.video|cameras` and `custom_shader`.
-pub(crate) const ITEM_INPUT_FIELDS: [&str; 7] = [
+pub(crate) const ITEM_INPUT_FIELDS: [&str; 9] = [
     "texture",
     "erosion_map",
     "back_texture",
     "video",
+    "image",
     "audio",
     "model",
     "events",
+    "trajectory",
 ];
+// Top-level paths that never fall back to the cwd: outputs, and `humanoid_rig`.
 const OTHER_PATH_FIELDS: [&str; 11] = [
     "output",
     "output_overlay",
@@ -747,204 +770,365 @@ const OTHER_PATH_FIELDS: [&str; 11] = [
     "events_out",
     "trajectory_out",
 ];
-pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
-    let absolute = |s: &str| -> R<J> {
-        if s.starts_with('@') {
-            Ok(st(s))
-        } else {
-            Ok(st(&std::path::absolute(dir.join(s))?.to_string_lossy()))
+/// Relative paths resolve against `dir`: the job file's folder, or the cwd for stdin. When `dir` is not the
+/// cwd, an input missing in `dir` and present in the cwd is taken from the cwd (`resolved_from_cwd`), and one
+/// present in both is kept (`ambiguous_relative_path`); each gives one `{field, got, used, why}` note.
+/// Outputs, and inputs naming a path the request (or another step of its batch) writes, never move.
+pub fn resolve(j: &mut J, dir: &Path) -> R<Vec<J>> {
+    let fallback = match std::env::current_dir() {
+        Ok(cwd) if cwd != dir => {
+            let mut written = Vec::new();
+            writes(j, dir, &mut written)?;
+            Some((cwd, written))
         }
+        _ => None,
     };
-    let item_paths = |c: &mut J| -> R<()> {
-        for k in ITEM_INPUT_FIELDS.into_iter().chain(["camera_out"]) {
-            if let Ok(s) = c[k].s() {
-                c[k] = absolute(s)?
+    let mut base = Base {
+        dir,
+        fallback,
+        notes: Vec::new(),
+    };
+    base.job(j, "")?;
+    Ok(base.notes)
+}
+// `cameras` is written, not read, by a `CamerasOut::Field` op.
+fn writes_cameras(j: &J) -> bool {
+    j["op"]
+        .s()
+        .ok()
+        .and_then(lookup)
+        .and_then(|o| o.def())
+        .is_some_and(|d| d.cameras == CamerasOut::Field)
+}
+// The paths a request and its batch steps write, as `Base::path` resolves them.
+fn writes(j: &J, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
+    for k in OTHER_PATH_FIELDS
+        .into_iter()
+        .chain(writes_cameras(j).then_some("cameras"))
+    {
+        if let Ok(s) = j[k].s()
+            && is_path(s)
+        {
+            out.push(std::path::absolute(dir.join(s))?);
+        }
+    }
+    for action in j["actions"].list().unwrap_or_default() {
+        for step in action["steps"].list().unwrap_or_default() {
+            writes(step, dir, out)?;
+        }
+    }
+    Ok(())
+}
+// `@step` references and `builtin:` models stay as written
+fn is_path(s: &str) -> bool {
+    !s.starts_with('@') && !s.starts_with("builtin:")
+}
+struct Base<'a> {
+    dir: &'a Path,
+    // the cwd when it is not `dir`, with the paths the request writes
+    fallback: Option<(PathBuf, Vec<PathBuf>)>,
+    notes: Vec<J>,
+}
+impl Base<'_> {
+    // resolved against `dir` only
+    fn path(&self, s: &str) -> R<J> {
+        Ok(if is_path(s) {
+            st(&std::path::absolute(self.dir.join(s))?.to_string_lossy())
+        } else {
+            st(s)
+        })
+    }
+    fn input(&mut self, field: &str, s: &str) -> R<J> {
+        if !is_path(s) {
+            return Ok(st(s));
+        }
+        let mut used = std::path::absolute(self.dir.join(s))?;
+        if let Some((cwd, written)) = &self.fallback
+            && !written.iter().any(|w| used.starts_with(w))
+        {
+            let alt = std::path::absolute(cwd.join(s))?;
+            let why = match (used.exists(), alt.exists()) {
+                (false, true) => {
+                    used = alt;
+                    "resolved_from_cwd"
+                }
+                // the same file under two spellings is not ambiguous
+                (true, true)
+                    if std::fs::canonicalize(&used).ok() != std::fs::canonicalize(&alt).ok() =>
+                {
+                    "ambiguous_relative_path"
+                }
+                _ => return Ok(st(&used.to_string_lossy())),
+            };
+            self.notes.push(obj([
+                ("field", st(field)),
+                ("got", st(s)),
+                ("used", st(&used.to_string_lossy())),
+                ("why", st(why)),
+            ]));
+        }
+        Ok(st(&used.to_string_lossy()))
+    }
+    // `at` is the dotted request path of `j`, empty for the request itself
+    fn job(&mut self, j: &mut J, at: &str) -> R<()> {
+        let field = |k: &str| {
+            if at.is_empty() {
+                k.to_owned()
+            } else {
+                format!("{at}.{k}")
             }
+        };
+        if j["op"].s().ok() == Some("forma") {
+            let cwd = if j["cwd"] == J::Null {
+                "."
+            } else {
+                j["cwd"].s()?
+            };
+            j["cwd"] = st(&std::path::absolute(self.dir.join(cwd))?.to_string_lossy());
+        }
+        let cameras_written = writes_cameras(j);
+        for k in INPUT_FIELDS {
+            if let Ok(s) = j[k].s() {
+                j[k] = if k == "cameras" && cameras_written {
+                    self.path(s)?
+                } else {
+                    self.input(&field(k), s)?
+                }
+            }
+        }
+        for k in OTHER_PATH_FIELDS {
+            if let Ok(s) = j[k].s() {
+                j[k] = self.path(s)?
+            }
+        }
+        if let Ok(s) = j["background"]["image"].s() {
+            j["background"]["image"] = self.input(&field("background.image"), s)?;
+        }
+        let J::Obj(fields) = j else {
+            return crate::fail("expected job object");
+        };
+        if let Some(ref_val) = fields.get_mut("reference") {
+            match ref_val {
+                J::Str(s) => {
+                    *ref_val = self.input(&field("reference"), s)?;
+                }
+                J::Arr(items) => {
+                    for (i, item) in items.iter_mut().enumerate() {
+                        if let Ok(s) = item["image"].s() {
+                            item["image"] =
+                                self.input(&field(&format!("reference.{i}.image")), s)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for key in ["views", "views2d"] {
+            if let Some(J::Obj(v)) = fields.get_mut(key) {
+                for (name, item) in v.iter_mut() {
+                    if let Ok(s) = item.s() {
+                        *item = self.input(&field(&format!("{key}.{name}")), s)?
+                    }
+                }
+            }
+        }
+        if let Some(layer) = fields.get_mut("layer") {
+            self.item(layer, &field("layer"))?;
+        }
+        if let Some(J::Obj(la)) = fields.get_mut("look_at")
+            && let Some(ta) = la.get_mut("target_actor")
+        {
+            self.item(ta, &field("look_at.target_actor"))?;
+        }
+        if let Some(J::Arr(passes)) = fields.get_mut("screen_shaders") {
+            for (i, pass) in passes.iter_mut().enumerate() {
+                let at = field(&format!("screen_shaders.{i}"));
+                // `to` is a picture path or a colour
+                for k in ["glsl", "to"] {
+                    if let Ok(s) = pass[k].s() {
+                        pass[k] = self.input(&format!("{at}.{k}"), s)?
+                    }
+                }
+                if let J::Obj(o) = pass
+                    && let Some(tex) = o.get_mut("textures")
+                {
+                    self.textures(tex, &format!("{at}.textures"))?;
+                }
+            }
+        }
+        if let Some(J::Obj(ui)) = fields.get_mut("ui")
+            && let Some(sub) = ui.get_mut("subtitles")
+        {
+            if let Ok(s) = sub["file"].s() {
+                sub["file"] = self.input(&field("ui.subtitles.file"), s)?
+            }
+            for k in ["srt_out", "vtt_out"] {
+                if let Ok(s) = sub[k].s() {
+                    sub[k] = self.path(s)?
+                }
+            }
+        }
+        if let Some(J::Arr(beats)) = fields.get_mut("beats") {
+            self.beat_models(beats, &field("beats"))?;
+        }
+        if let Some(J::Arr(actors)) = fields.get_mut("actors") {
+            for (a, actor) in actors.iter_mut().enumerate() {
+                if let J::Obj(actor) = actor
+                    && let Some(J::Arr(beats)) = actor.get_mut("beats")
+                {
+                    self.beat_models(beats, &field(&format!("actors.{a}.beats")))?;
+                }
+            }
+        }
+        // the sample op's `actor`: one shot `actors[]` item
+        if let Some(actor) = fields.get_mut("actor") {
+            self.item(actor, &field("actor"))?;
+            if let J::Obj(o) = actor
+                && let Some(J::Arr(beats)) = o.get_mut("beats")
+            {
+                self.beat_models(beats, &field("actor.beats"))?;
+            }
+        }
+        if let Some(reg) = crate::ext::current() {
+            if let Some(Op::Ext(h)) = j["op"].s().ok().and_then(lookup) {
+                h.resolve(j, self.dir)?;
+            }
+            for hook in reg.scene_hooks() {
+                hook.resolve_fields(j, self.dir)?;
+            }
+            for hook in reg.physics_hooks() {
+                hook.resolve_fields(j, self.dir)?;
+            }
+            for hook in reg.render_hooks() {
+                hook.resolve_fields(j, self.dir)?;
+            }
+        }
+        let J::Obj(fields) = j else {
+            return crate::fail("expected job object");
+        };
+        for key in PATH_ITEM_ARRAYS {
+            if let Some(J::Arr(cs)) = fields.get_mut(key) {
+                for (i, c) in cs.iter_mut().enumerate() {
+                    self.item(c, &field(&format!("{key}.{i}")))?;
+                }
+            }
+        }
+        // a file pattern, not a file: resolved, never looked up
+        if let Some(ms) = fields.get_mut("mesh_sequence")
+            && let Ok(pat) = ms["pattern"].s()
+        {
+            ms["pattern"] = self.path(pat)?;
+        }
+        if let Some(J::Obj(ea)) = fields.get_mut("event_audio") {
+            if let Some(ev) = ea.get_mut("events")
+                && let Ok(s) = ev.s()
+            {
+                *ev = self.input(&field("event_audio.events"), s)?;
+            }
+            if let Some(J::Obj(sounds)) = ea.get_mut("sounds") {
+                for (k, val) in sounds.iter_mut() {
+                    self.sound(val, &field(&format!("event_audio.sounds.{k}")))?;
+                }
+            }
+            for (k, val) in ea.iter_mut() {
+                if !matches!(k.as_str(), "events" | "only_kind" | "sounds") {
+                    self.sound(val, &field(&format!("event_audio.{k}")))?;
+                }
+            }
+        }
+        if let Some(J::Arr(actions)) = fields.get_mut("actions") {
+            for (a, action) in actions.iter_mut().enumerate() {
+                for key in ["config", "thresholds"] {
+                    if let Ok(s) = action[key].s() {
+                        action[key] = self.input(&field(&format!("actions.{a}.{key}")), s)?
+                    }
+                }
+                if let J::Arr(steps) = &mut action["steps"] {
+                    for (i, step) in steps.iter_mut().enumerate() {
+                        self.job(step, &field(&format!("actions.{a}.steps.{i}")))?
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    // path fields of one `PATH_ITEM_ARRAYS` item, `layer` or `look_at.target_actor`
+    fn item(&mut self, c: &mut J, at: &str) -> R<()> {
+        for k in ITEM_INPUT_FIELDS {
+            if let Ok(s) = c[k].s() {
+                c[k] = self.input(&format!("{at}.{k}"), s)?
+            }
+        }
+        if let Ok(s) = c["camera_out"].s() {
+            c["camera_out"] = self.path(s)?
         }
         for k in ["video", "cameras"] {
             if let Ok(s) = c["overlay"][k].s() {
-                c["overlay"][k] = absolute(s)?
+                c["overlay"][k] = self.input(&format!("{at}.overlay.{k}"), s)?
             }
         }
         if let Ok(s) = c["mesh_sequence"]["pattern"].s() {
-            c["mesh_sequence"]["pattern"] = absolute(s)?
+            c["mesh_sequence"]["pattern"] = self.path(s)?
         }
         if let J::Obj(o) = c
             && let Some(J::Obj(cs)) = o.get_mut("custom_shader")
         {
             if let Some(p) = cs.get("glsl").and_then(|v| v.s().ok()).map(str::to_owned) {
-                cs.insert("glsl".into(), absolute(&p)?);
+                cs.insert(
+                    "glsl".into(),
+                    self.input(&format!("{at}.custom_shader.glsl"), &p)?,
+                );
             }
-            if let Some(tex_val) = cs.get_mut("textures") {
-                match tex_val {
-                    J::Arr(arr) => {
-                        for item in arr {
-                            if let Ok(p) = item.s().map(str::to_owned) {
-                                *item = absolute(&p)?;
-                            }
-                        }
-                    }
-                    J::Obj(map) => {
-                        for (_, item) in map.iter_mut() {
-                            if let Ok(p) = item.s().map(str::to_owned) {
-                                *item = absolute(&p)?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            if let Some(tex) = cs.get_mut("textures") {
+                self.textures(tex, &format!("{at}.custom_shader.textures"))?;
             }
         }
         Ok(())
-    };
-    if j["op"].s().ok() == Some("forma") {
-        let cwd = if j["cwd"] == J::Null {
-            "."
-        } else {
-            j["cwd"].s()?
-        };
-        j["cwd"] = st(&std::path::absolute(dir.join(cwd))?.to_string_lossy());
     }
-    for &k in INPUT_FIELDS.iter().chain(&OTHER_PATH_FIELDS) {
-        if let Ok(s) = j[k].s() {
-            j[k] = absolute(s)?
-        }
-    }
-    if let Ok(s) = j["background"]["image"].s() {
-        j["background"]["image"] = absolute(s)?;
-    }
-    let J::Obj(fields) = j else {
-        return crate::fail("expected job object");
-    };
-    if let Some(ref_val) = fields.get_mut("reference") {
-        match ref_val {
-            J::Str(s) => {
-                *ref_val = absolute(s)?;
+    // `textures` of a custom or screen shader: an array or an object of paths
+    fn textures(&mut self, tex: &mut J, at: &str) -> R<()> {
+        match tex {
+            J::Arr(arr) => {
+                for (i, item) in arr.iter_mut().enumerate() {
+                    if let Ok(p) = item.s() {
+                        *item = self.input(&format!("{at}.{i}"), p)?;
+                    }
+                }
             }
-            J::Arr(items) => {
-                for item in items {
-                    if let Ok(s) = item["image"].s() {
-                        item["image"] = absolute(s)?;
+            J::Obj(map) => {
+                for (n, item) in map.iter_mut() {
+                    if let Ok(p) = item.s() {
+                        *item = self.input(&format!("{at}.{n}"), p)?;
                     }
                 }
             }
             _ => {}
         }
+        Ok(())
     }
-    for key in ["views", "views2d"] {
-        if let Some(J::Obj(v)) = fields.get_mut(key) {
-            for item in v.values_mut() {
-                if let Ok(s) = item.s() {
-                    *item = absolute(s)?
-                }
-            }
-        }
-    }
-    if let Some(layer) = fields.get_mut("layer") {
-        item_paths(layer)?;
-    }
-    if let Some(J::Obj(la)) = fields.get_mut("look_at")
-        && let Some(ta) = la.get_mut("target_actor")
-    {
-        item_paths(ta)?;
-    }
-    if let Some(J::Arr(beats)) = fields.get_mut("beats") {
-        for b in beats {
+    fn beat_models(&mut self, beats: &mut [J], at: &str) -> R<()> {
+        for (i, b) in beats.iter_mut().enumerate() {
             if let Ok(s) = b["model"].s() {
-                b["model"] = absolute(s)?;
+                b["model"] = self.input(&format!("{at}.{i}.model"), s)?;
             }
         }
+        Ok(())
     }
-    if let Some(J::Arr(actors)) = fields.get_mut("actors") {
-        for a in actors {
-            if let J::Obj(actor) = a
-                && let Some(J::Arr(beats)) = actor.get_mut("beats")
-            {
-                for b in beats {
-                    if let Ok(s) = b["model"].s() {
-                        b["model"] = absolute(s)?;
-                    }
+    // an `event_audio` sound: a path, or an object whose `audio` is one
+    fn sound(&mut self, val: &mut J, at: &str) -> R<()> {
+        match val {
+            J::Str(s) => *val = self.input(at, s)?,
+            J::Obj(so) => {
+                if let Some(au) = so.get_mut("audio")
+                    && let Ok(s) = au.s()
+                {
+                    *au = self.input(&format!("{at}.audio"), s)?;
                 }
             }
+            _ => {}
         }
+        Ok(())
     }
-    if let Some(reg) = crate::ext::current() {
-        if let Some(Op::Ext(h)) = j["op"].s().ok().and_then(lookup) {
-            h.resolve(j, dir)?;
-        }
-        for hook in reg.scene_hooks() {
-            hook.resolve_fields(j, dir)?;
-        }
-        for hook in reg.physics_hooks() {
-            hook.resolve_fields(j, dir)?;
-        }
-        for hook in reg.render_hooks() {
-            hook.resolve_fields(j, dir)?;
-        }
-    }
-    let J::Obj(fields) = j else {
-        return crate::fail("expected job object");
-    };
-    for key in PATH_ITEM_ARRAYS {
-        if let Some(J::Arr(cs)) = fields.get_mut(key) {
-            for c in cs {
-                item_paths(c)?;
-            }
-        }
-    }
-    if let Some(ms) = fields.get_mut("mesh_sequence")
-        && let Ok(pat) = ms["pattern"].s()
-    {
-        ms["pattern"] = absolute(pat)?;
-    }
-    if let Some(J::Obj(ea)) = fields.get_mut("event_audio") {
-        if let Some(ev) = ea.get_mut("events")
-            && let Ok(s) = ev.s()
-        {
-            *ev = absolute(s)?;
-        }
-        let resolve_sound_val = |val: &mut J| -> R<()> {
-            match val {
-                J::Str(s) => {
-                    *val = absolute(s)?;
-                }
-                J::Obj(so) => {
-                    if let Some(au) = so.get_mut("audio")
-                        && let Ok(s) = au.s()
-                    {
-                        *au = absolute(s)?;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        };
-        if let Some(J::Obj(sounds)) = ea.get_mut("sounds") {
-            for val in sounds.values_mut() {
-                resolve_sound_val(val)?;
-            }
-        }
-        for (k, val) in ea.iter_mut() {
-            if !matches!(k.as_str(), "events" | "only_kind" | "sounds") {
-                resolve_sound_val(val)?;
-            }
-        }
-    }
-    if let Some(J::Arr(actions)) = fields.get_mut("actions") {
-        for action in actions {
-            for key in ["config", "thresholds"] {
-                if let Ok(s) = action[key].s() {
-                    action[key] = absolute(s)?
-                }
-            }
-            if let J::Arr(steps) = &mut action["steps"] {
-                for step in steps {
-                    resolve(step, dir)?
-                }
-            }
-        }
-    }
-    Ok(())
 }
 #[cfg(test)]
 mod tests {

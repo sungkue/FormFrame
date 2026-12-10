@@ -111,6 +111,9 @@ pub const GL_STREAM_DRAW: GLenum = 0x88E0;
 pub const GL_STREAM_READ: GLenum = 0x88E1;
 pub const GL_READ_ONLY: GLenum = 0x88B8;
 
+pub const GL_SAMPLES_PASSED: GLenum = 0x8914;
+pub const GL_QUERY_RESULT: GLenum = 0x8866;
+
 pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
 pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
@@ -238,6 +241,11 @@ pub struct Gl {
     draw_elements_instanced:
         unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void, GLsizei),
     draw_buffers: unsafe extern "system" fn(GLsizei, *const GLenum),
+    gen_queries: unsafe extern "system" fn(GLsizei, *mut GLuint),
+    delete_queries: unsafe extern "system" fn(GLsizei, *const GLuint),
+    begin_query: unsafe extern "system" fn(GLenum, GLuint),
+    end_query: unsafe extern "system" fn(GLenum),
+    get_query_object_uiv: unsafe extern "system" fn(GLuint, GLenum, *mut GLuint),
     gen_buffers: unsafe extern "system" fn(GLsizei, *mut GLuint),
     delete_buffers: unsafe extern "system" fn(GLsizei, *const GLuint),
     bind_buffer: unsafe extern "system" fn(GLenum, GLuint),
@@ -404,6 +412,11 @@ impl Gl {
                 draw_elements: sym(&mut get_proc, "glDrawElements")?,
                 draw_elements_instanced: sym(&mut get_proc, "glDrawElementsInstanced")?,
                 draw_buffers: sym(&mut get_proc, "glDrawBuffers")?,
+                gen_queries: sym(&mut get_proc, "glGenQueries")?,
+                delete_queries: sym(&mut get_proc, "glDeleteQueries")?,
+                begin_query: sym(&mut get_proc, "glBeginQuery")?,
+                end_query: sym(&mut get_proc, "glEndQuery")?,
+                get_query_object_uiv: sym(&mut get_proc, "glGetQueryObjectuiv")?,
                 gen_buffers: sym(&mut get_proc, "glGenBuffers")?,
                 delete_buffers: sym(&mut get_proc, "glDeleteBuffers")?,
                 bind_buffer: sym(&mut get_proc, "glBindBuffer")?,
@@ -599,6 +612,27 @@ impl Gl {
         unsafe { (self.draw_buffers)(bufs.len() as GLsizei, bufs.as_ptr()) };
     }
 
+    pub fn gen_query(&self) -> GLuint {
+        let mut id = 0;
+        unsafe { (self.gen_queries)(1, &mut id) };
+        id
+    }
+    pub fn delete_query(&self, id: GLuint) {
+        unsafe { (self.delete_queries)(1, &id) };
+    }
+    pub fn begin_query(&self, target: GLenum, id: GLuint) {
+        unsafe { (self.begin_query)(target, id) };
+    }
+    pub fn end_query(&self, target: GLenum) {
+        unsafe { (self.end_query)(target) };
+    }
+    /// `GL_QUERY_RESULT` of an ended query; waits until the GPU has it.
+    pub fn query_result(&self, id: GLuint) -> GLuint {
+        let mut val = 0;
+        unsafe { (self.get_query_object_uiv)(id, GL_QUERY_RESULT, &mut val) };
+        val
+    }
+
     pub fn gen_buffer(&self) -> GLuint {
         let mut id = 0;
         unsafe { (self.gen_buffers)(1, &mut id) };
@@ -667,10 +701,16 @@ impl Gl {
             );
         }
     }
-    pub fn vertex_attrib_i32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
+    pub fn vertex_attrib_u32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
         unsafe {
             (self.enable_vertex_attrib_array)(idx);
-            (self.vertex_attrib_i_pointer)(idx, size, GL_INT, stride, offset as *const c_void);
+            (self.vertex_attrib_i_pointer)(
+                idx,
+                size,
+                GL_UNSIGNED_INT,
+                stride,
+                offset as *const c_void,
+            );
         }
     }
     pub fn vertex_attrib_4f(&self, idx: GLuint, v: [GLfloat; 4]) {
