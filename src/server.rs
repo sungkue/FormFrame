@@ -597,6 +597,8 @@ impl Runtime {
             if let Some(data) = data {
                 plan["preview"] = data
             }
+            crate::cost::attach(&mut plan, crate::cost::estimate(job));
+            // extension costs merge into the core cost object, so they come after it
             crate::ext::merge_hook_costs(job, &mut plan)?;
             return Ok(plan);
         }

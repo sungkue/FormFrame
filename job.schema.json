@@ -8302,9 +8302,58 @@
       ],
       "additionalProperties": false
     },
+    "cost_report": {
+      "type": "object",
+      "description": "Work of each heavy feature, keyed by feature (render, atmosphere, god_rays, shell, fluid_2d, particles, physics, retopo, bake_maps, mesh_polish, mesh_simplify, or an extension's). A dry run returns the same shape beside status planned, counted from job fields alone without loading models: frames is null when only the clip length would tell, and work then counts one frame. A heavy entry also adds a line to warnings: measured sim_s >= 10, or unmeasured work >= 10x the same feature at schema defaults over 300 frames.",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "work",
+          "unit",
+          "halve"
+        ],
+        "properties": {
+          "work": {
+            "type": "number",
+            "description": "Amount of work, in unit; the feature's run time follows it."
+          },
+          "unit": {
+            "type": "string",
+            "description": "What one unit of work is: pixel_frames, pixel_samples, triangle_frames, cell_updates, particle_frames, link_steps, faces, ray_casts, voxels, triangle_draws."
+          },
+          "halve": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "Job field -> work ratio when only that field is halved (0.25 = a quarter of the work)."
+          },
+          "sim_s": {
+            "type": "number",
+            "description": "Measured seconds; runs only. Render, god_rays and shell are not timed; atmosphere only on the CPU renderer, summed over frames rendered in parallel."
+          }
+        },
+        "additionalProperties": {
+          "type": [
+            "number",
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
     "result_shot": {
       "type": "object",
       "properties": {
+        "cost": {
+          "$ref": "#/$defs/cost_report"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "events": {
           "type": "array",
           "items": {
@@ -8562,6 +8611,15 @@
     "result_retopo": {
       "type": "object",
       "properties": {
+        "cost": {
+          "$ref": "#/$defs/cost_report"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "faces_before": {
           "type": "integer",
           "minimum": 0
@@ -8740,6 +8798,15 @@
     "result_bake-maps": {
       "type": "object",
       "properties": {
+        "cost": {
+          "$ref": "#/$defs/cost_report"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "size": {
           "type": "integer",
           "minimum": 0
@@ -15125,6 +15192,9 @@
     "result_mesh-polish": {
       "type": "object",
       "properties": {
+        "cost": {
+          "$ref": "#/$defs/cost_report"
+        },
         "ok": {
           "type": "boolean"
         },

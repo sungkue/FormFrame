@@ -12,6 +12,7 @@ mod clip_edit;
 mod color;
 mod constraints;
 pub mod contract_types;
+pub mod cost;
 pub mod discovery;
 mod dynamics;
 mod edit;

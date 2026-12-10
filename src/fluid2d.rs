@@ -145,6 +145,7 @@ pub struct FluidLayer {
 
 pub struct FluidSystem {
     pub layers: Vec<FluidLayer>,
+    sim_s: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -846,7 +847,17 @@ pub fn eval_wash_alpha(
 
 impl FluidSystem {
     pub fn empty() -> Self {
-        Self { layers: Vec::new() }
+        Self {
+            layers: Vec::new(),
+            sim_s: 0.0,
+        }
+    }
+
+    /// Measured cost of the simulated layers (None without layers).
+    pub(crate) fn cost(&self) -> Option<J> {
+        let configs: Vec<&Fluid2dConfig> = self.layers.iter().map(|l| &l.config).collect();
+        let frames = self.layers.first().map(|l| l.frames.len());
+        self::cost(&configs, frames, Some(self.sim_s))
     }
 
     pub fn parse(
@@ -1018,6 +1029,7 @@ impl FluidSystem {
         budget: &mut usize,
         sample_world: impl Fn(usize, Option<usize>, V, f64) -> V,
     ) -> R<Self> {
+        let started = std::time::Instant::now();
         let mut layers = Vec::with_capacity(configs.len());
         let n_frames = end - start + 1;
         for cfg in configs {
@@ -1187,8 +1199,65 @@ impl FluidSystem {
                 frames,
             });
         }
-        Ok(Self { layers })
+        Ok(Self {
+            layers,
+            sim_s: started.elapsed().as_secs_f64(),
+        })
     }
+}
+
+/// Cost entry for results and dry runs (`frames: None` counts one frame). A grid step updates
+/// every velocity cell `jacobi + 2` times (advect, forces, projection) and every gas cell once;
+/// the first frame takes one step, later frames `substeps` each, as in `simulate`.
+pub(crate) fn cost(
+    layers: &[&Fluid2dConfig],
+    frames: Option<usize>,
+    sim_s: Option<f64>,
+) -> Option<J> {
+    if layers.is_empty() {
+        return None;
+    }
+    let n = frames.unwrap_or(1) as f64;
+    let steps = |c: &Fluid2dConfig, sub: f64, fr: f64| {
+        1.0 + (n * fr - 1.0).max(0.0) * c.substeps as f64 * sub
+    };
+    // factors scale vel cells, jacobi, gas cells, substeps and frames
+    let work = |v: f64, jac: f64, g: f64, sub: f64, fr: f64| -> f64 {
+        layers
+            .iter()
+            .map(|c| {
+                let vel = (c.vel_n * c.vel_n) as f64 * v * (c.jacobi as f64 * jac + 2.0);
+                steps(c, sub, fr) * (vel + (c.gas_n * c.gas_n) as f64 * g)
+            })
+            .sum()
+    };
+    let total = work(1., 1., 1., 1., 1.);
+    let mut halve = vec![
+        ("vel_n", work(0.25, 1., 1., 1., 1.) / total),
+        ("jacobi", work(1., 0.5, 1., 1., 1.) / total),
+        ("gas_n", work(1., 1., 0.25, 1., 1.) / total),
+        ("substeps", work(1., 1., 1., 0.5, 1.) / total),
+    ];
+    if frames.is_some() {
+        halve.push(("frames", work(1., 1., 1., 1., 0.5) / total));
+    }
+    let vel_cells: usize = layers.iter().map(|c| c.vel_n * c.vel_n).sum();
+    let gas_cells: usize = layers.iter().map(|c| c.gas_n * c.gas_n).sum();
+    let all_steps: f64 = layers.iter().map(|c| steps(c, 1., 1.)).sum();
+    Some(crate::cost::entry(
+        &[
+            ("layers", num(layers.len())),
+            ("vel_cells", num(vel_cells)),
+            ("gas_cells", num(gas_cells)),
+            ("steps", J::Num(all_steps)),
+            ("vents", num(layers.iter().map(|c| c.vents.len()).sum())),
+            ("frames", frames.map_or(J::Null, num)),
+        ],
+        total,
+        "cell_updates",
+        &halve,
+        sim_s,
+    ))
 }
 
 #[cfg(test)]

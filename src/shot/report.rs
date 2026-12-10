@@ -1,5 +1,5 @@
 use super::{
-    Scene,
+    Actor, Scene,
     frames::Rendered,
     output_plan::{Frames, OutputPlan},
     renderer::Renderer,
@@ -7,7 +7,7 @@ use super::{
     views::Views,
     world::World,
 };
-use crate::{R, json::*, model::Model};
+use crate::{R, film::Film, json::*, model::Model};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn report(
@@ -139,5 +139,146 @@ pub(super) fn report(
     for (k, v) in motion_reports.obj()? {
         result[k.as_str()] = v.clone();
     }
+    let frames = Some(end - start + 1);
+    let mut cost = Vec::new();
+    if !names.is_empty() {
+        cost.push(("render", render_cost(w, h, film.ss, frames)));
+        let atmosphere_us = film
+            .atmosphere_us
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let atmosphere_s = (!renderer.is_gpu()).then_some(atmosphere_us as f64 / 1e6);
+        cost.extend(volumetric_cost(film, w, h, frames, atmosphere_s));
+        cost.extend(shell_cost(actors).map(|e| ("shell", e)));
+    }
+    cost.extend(vfx.fluid.cost().map(|e| ("fluid_2d", e)));
+    cost.extend(vfx.effects.cost().map(|e| ("particles", e)));
+    let physics = crate::physics::Physics::cost(actors.iter().map(|a| &a.physics));
+    cost.extend(physics.map(|e| ("physics", e)));
+    crate::cost::attach(&mut result, cost);
     Ok(result)
+}
+
+/// Dry-run entries: what the job fields fix before any model loads (see `crate::cost`).
+pub(crate) fn estimate(j: &J) -> Vec<(&'static str, J)> {
+    let frames = if j["frame"] != J::Null {
+        Some(1)
+    } else {
+        match (j["start_frame"].opt_u(0), j["end_frame"].u()) {
+            (Ok(s), Ok(e)) if e >= s => Some(e - s + 1),
+            // the clip length decides; it needs the model
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let renders = j["passes"].items().map_or(true, |p| !p.is_empty());
+    if renders && let Ok((w, h)) = super::dimensions(j) {
+        // a background image is decoded by ffmpeg and does not change the cost
+        let mut film_j = j.clone();
+        film_j["background"] = J::Null;
+        if let Ok(film) = Film::new(&film_j, w, h) {
+            out.push(("render", render_cost(w, h, film.ss, frames)));
+            out.extend(volumetric_cost(&film, w, h, frames, None));
+        }
+    }
+    if let Ok(layers) = crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None)) {
+        let layers: Vec<_> = layers.iter().collect();
+        out.extend(crate::fluid2d::cost(&layers, frames, None).map(|e| ("fluid_2d", e)));
+    }
+    out
+}
+
+/// Rasterized pixels (`ssaa` squared) on every frame.
+fn render_cost(w: usize, h: usize, ss: usize, frames: Option<usize>) -> J {
+    let pixels = w * ss * h * ss;
+    let mut halve = vec![("width", 0.5), ("height", 0.5)];
+    if ss > 1 {
+        halve.push(("ssaa", 0.25));
+    }
+    if frames.is_some() {
+        halve.push(("frames", 0.5));
+    }
+    crate::cost::entry(
+        &[
+            ("pixels", num(pixels)),
+            ("frames", frames.map_or(J::Null, num)),
+        ],
+        (pixels * frames.unwrap_or(1)) as f64,
+        "pixel_frames",
+        &halve,
+        None,
+    )
+}
+
+/// Full-screen volumetric passes: the atmosphere marches every pixel of every frame (its step
+/// count is a shader constant), god rays take `samples` per pixel. `atmosphere_s` is measured
+/// on the CPU renderer only, summed over frames (they render in parallel, so it can exceed the
+/// wall time); GPU passes are not timed.
+fn volumetric_cost(
+    film: &Film,
+    w: usize,
+    h: usize,
+    frames: Option<usize>,
+    atmosphere_s: Option<f64>,
+) -> Vec<(&'static str, J)> {
+    let pixel_frames = w * h * frames.unwrap_or(1);
+    let mut halve = vec![("width", 0.5), ("height", 0.5)];
+    if frames.is_some() {
+        halve.push(("frames", 0.5));
+    }
+    let counts = [
+        ("pixels", num(w * h)),
+        ("frames", frames.map_or(J::Null, num)),
+    ];
+    let mut out = Vec::new();
+    if let Some(a) = film.atmosphere {
+        let mut c = counts.to_vec();
+        c.push(("clouds", J::Bool(a.clouds.is_some())));
+        let e = crate::cost::entry(
+            &c,
+            pixel_frames as f64,
+            "pixel_frames",
+            &halve,
+            atmosphere_s,
+        );
+        out.push(("atmosphere", e));
+    }
+    if let Some(g) = &film.god_rays {
+        let mut c = counts.to_vec();
+        c.push(("samples", num(g.samples)));
+        let mut halve = halve.clone();
+        halve.push(("god_rays.samples", 0.5));
+        let work = (pixel_frames * g.samples) as f64;
+        out.push((
+            "god_rays",
+            crate::cost::entry(&c, work, "pixel_samples", &halve, None),
+        ));
+    }
+    out
+}
+
+/// Shell layers drawn over each shell actor's source triangles on every frame.
+fn shell_cost(actors: &[Actor]) -> Option<J> {
+    let (mut shells, mut layer_triangles, mut frames) = (0, 0, 0);
+    for a in actors {
+        let Some(state) = a.shell_states.first() else {
+            continue;
+        };
+        let triangles: usize = a.model.meshes.iter().map(|m| m.triangles.len()).sum();
+        shells += 1;
+        layer_triangles += state.layers * triangles;
+        frames = a.shell_states.len();
+    }
+    (shells > 0).then(|| {
+        crate::cost::entry(
+            &[
+                ("actors", num(shells)),
+                ("layer_triangles", num(layer_triangles)),
+                ("frames", num(frames)),
+            ],
+            (layer_triangles * frames) as f64,
+            "triangle_frames",
+            &[("layers", 0.5), ("frames", 0.5)],
+            None,
+        )
+    })
 }
