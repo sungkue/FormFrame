@@ -10,13 +10,25 @@ const HERO_OCCLUSION: &str = "HERO_OCCLUSION";
 const SKIRT_SPILL_EXCEEDED: &str = "SKIRT_SPILL_EXCEEDED";
 const ISOTROPIC_HALO_BLEED: &str = "ISOTROPIC_HALO_BLEED";
 pub(crate) const SUBJECT_DEFOCUSED: &str = "SUBJECT_DEFOCUSED";
-const CODES: [&str; 5] = [
+const HIGHLIGHT_CLIPPED: &str = "HIGHLIGHT_CLIPPED";
+const UNDEREXPOSED: &str = "UNDEREXPOSED";
+const CODES: [&str; 7] = [
     CHROMATIC_SKEW,
     HERO_OCCLUSION,
     SKIRT_SPILL_EXCEEDED,
     ISOTROPIC_HALO_BLEED,
     SUBJECT_DEFOCUSED,
+    HIGHLIGHT_CLIPPED,
+    UNDEREXPOSED,
 ];
+/// A pixel clips white when all three channels reach 250/255 (sRGB), linearized: readability's clip rule.
+const CLIP_WHITE: f32 = 0.9560;
+/// Share of the subject (else the frame) that may clip white: readability's `hdr_highlight_clipping` 5%.
+const CLIP_MAX_FRACTION: f32 = 0.05;
+/// A pixel is black at display luma <= 0.03 (`frame_probe::metrics` `bg_dark_ratio`), as linear luminance.
+const BLACK_LUMA: f32 = 0.03 / 12.92;
+/// Underexposed when fewer than 5% of the subject's pixels rise above black: the clip rule mirrored.
+const BLACK_MAX_FRACTION: f32 = 1.0 - CLIP_MAX_FRACTION;
 /// Blur diameter over the subject's on-screen width (or height) at which it is lost: a blur disk at least as wide
 /// as the subject mixes every subject pixel with what lies around it, so no part keeps its full contrast or outline.
 const DEFOCUS_RATIO: f64 = 1.0;
@@ -68,7 +80,7 @@ impl Act {
 type Rules = &'static [(&'static [&'static str], Act)];
 const REDUCE_RULES: Rules = &[
     (
-        &["gain", "intensity", "emission", "density", "exp"],
+        &["gain", "intensity", "emission", "density", "exposure", "exp"],
         Act::Reduce,
     ),
     (&["radius"], Act::Shrink),
@@ -79,6 +91,13 @@ const HALO_RULES: Rules = &[
     (&["radius"], Act::Shrink),
 ];
 const DEFOCUS_RULES: Rules = &[(&["aperture"], Act::Reduce)];
+const RAISE_RULES: Rules = &[(&["exposure", "intensity", "gain"], Act::Raise)];
+
+/// Does the lowercased param `name` carry pattern `pat`? `exp` names an exponent, never `exposure` (a light scale,
+/// matched by its own pattern), as in `shader_contract::heuristic`.
+fn names(name: &str, pat: &str) -> bool {
+    name.contains(pat) && !(pat == "exp" && name.contains("exposure"))
+}
 
 fn luma(p: &[f32]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
@@ -122,10 +141,35 @@ fn anisotropy(region: &[usize], lum: &[f32], w: usize) -> f32 {
     ((half + d) / (half - d).max(1e-6)) as f32
 }
 
+/// How far a verdict is past its limits, comparable across codes: 0 for a clean report, above 1 per violation
+/// (its score over the code's limit; halo anisotropy and nothing else is lower-is-worse, so it is inverted).
+/// The one weighing of probe violations: explore's hint and the ledger's best step both rank with it.
+/// A code the probe does not measure (explore's RENDER_FAILED, PATCH_REJECTED) is infinite.
+/// shortcut: skirt and halo use the default limits (the shot probe passes no declared masks); upgrade if masks reach it.
+pub fn severity(report: &ProbeReport) -> f32 {
+    report
+        .violations
+        .iter()
+        .map(|v| match v.code {
+            CHROMATIC_SKEW => v.score / SKEW_MAX_FRACTION,
+            HERO_OCCLUSION => v.score / HERO_MAX_FRACTION,
+            SKIRT_SPILL_EXCEEDED => v.score / DEFAULT_MAX_SPILL,
+            ISOTROPIC_HALO_BLEED => DEFAULT_MIN_ANISOTROPY / v.score.max(1e-3),
+            SUBJECT_DEFOCUSED => v.score / DEFOCUS_RATIO as f32,
+            HIGHLIGHT_CLIPPED => v.score / CLIP_MAX_FRACTION,
+            UNDEREXPOSED => v.score / BLACK_MAX_FRACTION,
+            _ => f32::INFINITY,
+        })
+        .sum()
+}
+
 /// At most 2 patches for `violations`, from active params with their current values (declared or auto-inferred, may be empty).
+/// `admit(param, to)` is the job's patch rule: the value to offer (e.g. snapped to an integer field), or None when the job
+/// cannot take it; the next matching param is tried instead.
 pub fn suggest_patches(
     violations: &[ProbeViolation],
     params: &[(ParamSpec, f32)],
+    admit: &dyn Fn(&str, f32) -> Option<f32>,
 ) -> Vec<SuggestedPatch> {
     let mut out: Vec<SuggestedPatch> = Vec::new();
     for v in violations {
@@ -135,17 +179,18 @@ pub fn suggest_patches(
         let rules = match v.code {
             ISOTROPIC_HALO_BLEED => HALO_RULES,
             SUBJECT_DEFOCUSED => DEFOCUS_RULES,
+            UNDEREXPOSED => RAISE_RULES,
             _ => REDUCE_RULES,
         };
         let found = rules.iter().find_map(|(pats, act)| {
             params.iter().find_map(|(spec, from)| {
                 let name = spec.name.to_lowercase();
-                if !pats.iter().any(|p| name.contains(*p))
+                if !pats.iter().any(|p| names(&name, p))
                     || out.iter().any(|o| o.param == spec.name)
                 {
                     return None;
                 }
-                let to = act.apply(spec, *from);
+                let to = admit(&spec.name, act.apply(spec, *from))?;
                 (to != *from).then(|| SuggestedPatch {
                     param: spec.name.clone(),
                     from: *from,
@@ -257,28 +302,26 @@ pub fn evaluate_frame_probe(
         });
     }
 
-    // 2. hero dominated by bright chroma-skewed contribution
-    if has_mask {
-        let hero: Vec<usize> = (0..n)
-            .filter(|&i| kind(i) == Some(PassTag::OpaqueHero))
-            .collect();
-        if !hero.is_empty() {
-            let med = median(hero.iter().map(|&i| lum[i]).collect());
-            let dom = hero
-                .iter()
-                .filter(|&&i| lum[i] > HERO_LUM_FACTOR * med && is_skewed(at(i)))
-                .count();
-            let frac = dom as f32 / hero.len() as f32;
-            if frac > HERO_MAX_FRACTION {
-                violations.push(ProbeViolation {
-                    code: HERO_OCCLUSION,
-                    score: frac,
-                    detail: format!(
-                        "{:.1}% of hero pixels overwhelmed by effect light",
-                        frac * 100.0
-                    ),
-                });
-            }
+    // 2. hero dominated by bright chroma-skewed contribution (no mask: `kind` is None, no hero)
+    let hero: Vec<usize> = (0..n)
+        .filter(|&i| kind(i) == Some(PassTag::OpaqueHero))
+        .collect();
+    if !hero.is_empty() {
+        let med = median(hero.iter().map(|&i| lum[i]).collect());
+        let dom = hero
+            .iter()
+            .filter(|&&i| lum[i] > HERO_LUM_FACTOR * med && is_skewed(at(i)))
+            .count();
+        let frac = dom as f32 / hero.len() as f32;
+        if frac > HERO_MAX_FRACTION {
+            violations.push(ProbeViolation {
+                code: HERO_OCCLUSION,
+                score: frac,
+                detail: format!(
+                    "{:.1}% of hero pixels overwhelmed by effect light",
+                    frac * 100.0
+                ),
+            });
         }
     }
 
@@ -359,6 +402,45 @@ pub fn evaluate_frame_probe(
         }
     }
 
+    // 5. exposure of the subject: the hero, else every pixel a surface covers. A small subject on a dark frame
+    // is judged on itself, not diluted by the frame; with no subject, clipping reads the whole frame and
+    // underexposure is not judged (a black sky around nothing is not a dark subject).
+    let subject = if hero.len() >= MIN_REGION_PIXELS {
+        hero
+    } else {
+        let has_depth = view.depth.len() >= n;
+        (0..n)
+            .filter(|&i| has_depth && view.depth[i] != 0.0)
+            .collect()
+    };
+    let judged = subject.len() >= MIN_REGION_PIXELS;
+    let white = |i: usize| at(i).iter().all(|&c| c >= CLIP_WHITE);
+    let clipped = if judged {
+        subject.iter().filter(|&&i| white(i)).count() as f32 / subject.len() as f32
+    } else {
+        (0..n).filter(|&i| white(i)).count() as f32 / n as f32
+    };
+    if clipped > CLIP_MAX_FRACTION {
+        violations.push(ProbeViolation {
+            code: HIGHLIGHT_CLIPPED,
+            score: clipped,
+            detail: format!(
+                "{:.1}% of the {} clipped white",
+                clipped * 100.0,
+                if judged { "subject" } else { "frame" }
+            ),
+        });
+    }
+    let black = subject.iter().filter(|&&i| lum[i] <= BLACK_LUMA).count() as f32
+        / subject.len().max(1) as f32;
+    if judged && black > BLACK_MAX_FRACTION {
+        violations.push(ProbeViolation {
+            code: UNDEREXPOSED,
+            score: black,
+            detail: format!("{:.1}% of the subject is black", black * 100.0),
+        });
+    }
+
     // Filter after measuring: halo detection above depends on chroma_tripped even when CHROMATIC_SKEW is allowed.
     violations.retain(|v| !is_allowed(v.code, allowed_codes));
     ProbeReport {
@@ -416,7 +498,7 @@ mod tests {
         assert!(has(&r, CHROMATIC_SKEW));
         assert!(has(&r, ISOTROPIC_HALO_BLEED));
         assert!(
-            suggest_patches(&r.violations, &[(spec, 1.0)])
+            suggest_patches(&r.violations, &[(spec, 1.0)], &|_, to| Some(to))
                 .iter()
                 .any(|p| p.param == "glow_gain" && p.to < p.from)
         );
@@ -467,7 +549,7 @@ mod tests {
         let r = evaluate_frame_probe(&view, &[], &[], &["chromatic_skew".to_string()]);
         assert!(!has(&r, CHROMATIC_SKEW));
         assert!(has(&r, ISOTROPIC_HALO_BLEED));
-        let patches = suggest_patches(&r.violations, &halo_params());
+        let patches = suggest_patches(&r.violations, &halo_params(), &|_, to| Some(to));
         assert!(!patches.is_empty());
         assert!(patches.iter().all(|p| !p.reason.contains(CHROMATIC_SKEW)));
     }
@@ -536,6 +618,124 @@ mod tests {
         assert_eq!(r.to_json().dump(), r#"{"probe":"ok"}"#);
     }
 
+    /// A 32x32 frame of `bg` with a 4x4 first-actor subject of `fg` (16 px, 1.6% of the frame).
+    fn subject_on(fg: [f32; 3], bg: [f32; 3]) -> ProbeReport {
+        let (w, h) = (32usize, 32usize);
+        let inside = |x: usize, y: usize| (14..18).contains(&x) && (14..18).contains(&y);
+        let rgba = frame(w, h, |x, y| if inside(x, y) { fg } else { bg });
+        let mask: Vec<u16> = (0..w * h)
+            .map(|i| u16::from(inside(i % w, i / w)))
+            .collect();
+        let view = FrameAovView {
+            width: w as u32,
+            height: h as u32,
+            linear_hdr_rgba: &rgba,
+            depth: &[],
+            mask_id: &mask,
+        };
+        evaluate_frame_probe(&view, &[(1, PassTag::OpaqueHero)], &[], &[])
+    }
+
+    fn whole(c: [f32; 3]) -> ProbeReport {
+        let rgba = frame(16, 16, |_, _| c);
+        let view = FrameAovView {
+            width: 16,
+            height: 16,
+            linear_hdr_rgba: &rgba,
+            depth: &[],
+            mask_id: &[],
+        };
+        evaluate_frame_probe(&view, &[], &[], &[])
+    }
+
+    #[test]
+    fn exposure_is_judged_on_the_subject() {
+        // a blown-out subject is clipped although 98% of the frame is fine
+        let blown = subject_on([1.0; 3], [0.02; 3]);
+        assert!(has(&blown, HIGHLIGHT_CLIPPED) && !has(&blown, UNDEREXPOSED), "{blown:?}");
+        let dark = subject_on([0.0; 3], [0.5; 3]);
+        assert!(has(&dark, UNDEREXPOSED) && !has(&dark, HIGHLIGHT_CLIPPED), "{dark:?}");
+        let fine = subject_on([0.5; 3], [0.02; 3]);
+        assert!(!has(&fine, UNDEREXPOSED) && !has(&fine, HIGHLIGHT_CLIPPED), "{fine:?}");
+        // no subject: a white frame still clips, a black one (empty sky) is not underexposed
+        assert!(has(&whole([1.0; 3]), HIGHLIGHT_CLIPPED));
+        assert!(!has(&whole([0.0; 3]), UNDEREXPOSED));
+        // no hero mask: the subject is what a surface covers (depth != 0; the renderers write 0 for sky)
+        let on_sky = |fg: [f32; 3]| {
+            let (w, h) = (32usize, 32usize);
+            let inside = |i: usize| (12..20).contains(&(i % w)) && (12..20).contains(&(i / w));
+            let rgba = frame(w, h, |x, y| if inside(y * w + x) { fg } else { [0.0; 3] });
+            let depth: Vec<f32> = (0..w * h).map(|i| if inside(i) { 1.0 } else { 0.0 }).collect();
+            let view = FrameAovView {
+                width: w as u32,
+                height: h as u32,
+                linear_hdr_rgba: &rgba,
+                depth: &depth,
+                mask_id: &[],
+            };
+            evaluate_frame_probe(&view, &[], &[], &[])
+        };
+        assert!(!has(&on_sky([0.3; 3]), UNDEREXPOSED), "a lit ship on a black sky");
+        assert!(has(&on_sky([0.0; 3]), UNDEREXPOSED), "an unlit ship on a black sky");
+    }
+
+    #[test]
+    fn severity_weighs_each_code_by_its_limit() {
+        let one = |code, score| ProbeReport {
+            violations: vec![ProbeViolation {
+                code,
+                score,
+                detail: String::new(),
+            }],
+            suggested_patches: Vec::new(),
+        };
+        assert_eq!(severity(&ProbeReport::default()), 0.0);
+        // twice the 5% clip limit is twice as bad as just past it
+        assert!((severity(&one(HIGHLIGHT_CLIPPED, 0.10)) - 2.0).abs() < 1e-4);
+        // a rounder halo (lower anisotropy) is the worse one
+        assert!(severity(&one(ISOTROPIC_HALO_BLEED, 1.1)) > severity(&one(ISOTROPIC_HALO_BLEED, 1.3)));
+        assert!(severity(&one(ISOTROPIC_HALO_BLEED, 1.3)) > 1.0);
+        assert_eq!(severity(&one("RENDER_FAILED", 1.0)), f32::INFINITY);
+    }
+
+    #[test]
+    fn a_refused_patch_moves_to_the_next_param() {
+        let skew = [ProbeViolation {
+            code: CHROMATIC_SKEW,
+            score: 0.4,
+            detail: String::new(),
+        }];
+        // the job cannot take glow_gain; the falloff patch is offered at the value the job admits
+        let admit = |name: &str, to: f32| (name != "glow_gain").then_some(to.round());
+        let p = suggest_patches(&skew, &halo_params(), &admit);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].param.as_str(), p[0].to), ("falloff", 2.0));
+        // underexposure raises a light scale, never an exponent named like it
+        let exposure = ParamSpec {
+            name: "exposure".into(),
+            min: 0.1,
+            max: 8.0,
+            default: 1.0,
+            jnd_step: 0.1,
+            log_scale: true,
+            cost: CostTier::UniformHot,
+            auto_inferred: true,
+        };
+        let dark = [ProbeViolation {
+            code: UNDEREXPOSED,
+            score: 0.99,
+            detail: String::new(),
+        }];
+        let up = suggest_patches(&dark, &[(exposure.clone(), 1.0)], &|_, to| Some(to));
+        assert!(up.len() == 1 && up[0].to > 1.0, "{up:?}");
+        let halo = [ProbeViolation {
+            code: ISOTROPIC_HALO_BLEED,
+            score: 1.1,
+            detail: String::new(),
+        }];
+        assert!(suggest_patches(&halo, &[(exposure, 1.0)], &|_, to| Some(to)).is_empty());
+    }
+
     #[test]
     fn subject_defocused_when_blur_is_as_wide_as_the_subject() {
         // a 40 px subject under a 16 px radius blur keeps a sharp core; under a 16 px blur an 11 px one is lost
@@ -567,6 +767,7 @@ mod tests {
         let patches = suggest_patches(
             &r.violations,
             &[(spec("bloom.intensity"), 0.3), (spec("dof.aperture"), 2.0)],
+            &|_, to| Some(to),
         );
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].param, "dof.aperture");
