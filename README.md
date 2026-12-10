@@ -45,7 +45,7 @@ FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedur
 
 ```bash
 cargo build --release --offline
-./target/release/formframe tool describe --json
+./target/release/formframe tool index --json
 echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
 ```
 
@@ -54,7 +54,7 @@ echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/releas
 ```powershell
 cargo build --release --offline
 
-# 1. Progressive 3-tier AI discovery (low-token: index -> domain card -> compact 1-level summary; expand sub-fields via --fields a.b, or legacy schema via --full)
+# 1. Progressive 3-tier AI discovery (low-token: index ~1.8 KB -> domain card -> compact 1-level summary ~1-5 KB; expand sub-fields via --fields a.b, or legacy schema via --full)
 .\target\release\formframe.exe tool index --json
 .\target\release\formframe.exe tool domain modeling --json
 .\target\release\formframe.exe tool describe --op mesh-polish --json

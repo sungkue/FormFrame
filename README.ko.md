@@ -158,7 +158,7 @@ auto는 이름과 좌우 표기, 대칭 팔다리의 공통 조상, 관절 위�
 - diff는 clips의 첫 클립을 기준으로 나머지 최대 15개와 비교한다. score는 입력 접지 마스크 길이가 다르면 자동 검출하고 warnings에 이유를 기록한다.
 - **`score` · `trails` 물리 역학 & 무레퍼런스 창작 검수**: FormFrame은 AI 모션을 뒤에서 몰래 스무딩·클램핑하지 않으며, 수치 진단과 바로 실행 가능한 `suggested_patches`(`clip-edit` · `game-timing` · `retarget`)를 생성한다. 스키닝 메시 체적 및 부착 소품(`assemble`)에서 부위별 질량·관성을 자동 추정(비폐쇄 메시는 캡슐 폴백)하며 `mass_preset`(`unarmed`/`light_blade`/`heavy_weapon`/`quadruped_beast`)과 `density_overrides`를 지원한다. `hitstops`와 `impact_frames`(±`impact_margin_frames`, 기본 2프레임)는 감점에서 자동 면제되며, **레퍼런스 영상 없는 `keyposes`/절차적 액션 창작에서도** ① 타격 프레임이 아닌 구간의 각가속도 팝핑 구간(`kinematics.popping_spans` → `clip-edit.smooth_spans` · `game-timing` 패치), ② `contact-detect` 산출물 또는 `score.contacts` 대비 무게중심이 지지 다각형 밖으로 벗어나는 구간(`com_support.drift_spans` → 디딤 발을 고정한 채 상체 `balance_bone` 보정 `clip-edit.deltas` · `game-timing` 패치)을 프레임 범위와 함께 정밀하게 짚어 준다. 결과의 `arc_metrics`는 곡률/비틀림 킹크(`kink_frames`), PCA 평면성(`planarity_rms_m`), 가감속 간격비(`peak_to_median_spacing`, `uniformity_index`, `robotic_linear`)를, `dynamics`는 저크 스파이크·CoM 지지 다각형/대시 기울기·운동 사슬 피크 시차(ms)·모멘텀 대비 자문용 `style_hint`(`snappy_light`/`balanced`/`heavy_follow_through_deficit`)를 보고한다. `inspect`는 본별 로컬 회전축 힌트(`twist`, `flexion`, `limb_axes`)를 출력하며, `silhouette-fit`은 `views2d` 제공 시 신뢰도 가중(`keypoint_confidence_min`) + 폐색 보강 소프트 앵커로 관절 이탈과 좌우 반전을 막는다. 기본 휴머노이드 QA 템플릿은 `profiles/humanoid-qa.json`, 임계값 기본값은 `profiles/thresholds.json`에 있다.
 
-AI용 전체 JSON 스키마와 내장 레시피는 다음 명령으로 확인한다.
+AI용 전체 JSON 스키마(약 190 KB)와 내장 레시피는 다음 명령으로 확인한다.
 
 ~~~powershell
 .\target\release\formframe.exe tool describe --json

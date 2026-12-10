@@ -187,9 +187,10 @@ fn digest(job: &J) -> R<String> {
     {
         let ffprobe = (op != "beat-detect").then(crate::render_types::ffprobe);
         for exe in std::iter::once(crate::render_types::ffmpeg()).chain(ffprobe) {
-            // a bare "ffmpeg" fallback (none on PATH) is not a file and adds nothing
+            // a bare "ffmpeg" fallback (none on PATH) is not a file and adds nothing;
+            // metadata, not content: hashing a 227 MB ffmpeg build costs ~1 s per batch
             if exe.is_file() {
-                hash.add(hash_file(exe)?.as_bytes())?
+                hash.add(crate::render_types::exe_identity(exe)?.as_bytes())?
             }
         }
     }

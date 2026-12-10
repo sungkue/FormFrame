@@ -239,6 +239,7 @@ pub fn execute(j: &J) -> R<J> {
                 .arg(&out.tmp),
         )?;
         if !res.status.success() {
+            crate::render_types::invalidate_encoder_cache();
             return fail(&format!(
                 "edit encoding failed: {}",
                 String::from_utf8_lossy(&res.stderr)

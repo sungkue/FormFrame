@@ -154,6 +154,23 @@ fn entry() -> R<()> {
             );
             return Ok(());
         }
+        if args.first().map(String::as_str) == Some("explore") {
+            println!(
+                "formframe explore [--auto-start|--standalone] [--scope NAME] [--allow codes] [--override f.json,k=v] [--json] AXES JOB.json|-
+  (= formframe shot --explore AXES JOB.json): renders a 3x3 (or 1x3) sheet of coarse cells, no cold renders first.
+  AXES          1-2 comma-separated axes (a 3rd is ignored); each is a dotted JSON path into the scene,
+                array items by numeric index (point_lights.0.intensity), hook uniforms as <field>.<uniform>
+  --scope NAME  fork-join worker shard: ledger, sheet and cells are kept per scope
+  --allow codes probe codes you intend (e.g. chromatic_skew,isotropic_halo_bleed)
+  --auto-start  start the daemon if none is running; --standalone renders in this process instead
+Adopt a cell (no render), with the same --scope:
+  formframe shot --scope NAME --pick-cell N --out-patch P JOB.json   N = 1..=cells of the last sweep; writes the cell's fragment to P
+Examples:
+  formframe explore --auto-start point_lights.0.intensity,bloom.intensity --json scene.json
+  formframe shot --auto-start --scope plume --pick-cell 5 --out-patch tmp/patches/plume.json --json scene.json"
+            );
+            return Ok(());
+        }
         let schema = discovery::schema();
         if let Some(op) = args.first().filter(|s| !s.starts_with('-')) {
             match ops::lookup(op) {

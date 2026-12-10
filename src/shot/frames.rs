@@ -193,7 +193,11 @@ fn write_shot(
     for m in movies.iter_mut() {
         drop(m.child.stdin.take());
         if !m.child.wait()?.success() {
-            return fail("shot encoding failed; check codec and audio availability");
+            // a stale cached hardware encoder must not fail every later run
+            crate::render_types::invalidate_encoder_cache();
+            return fail(
+                "shot encoding failed; check codec and audio availability (encoder cache cleared, retry re-probes)",
+            );
         }
     }
     for m in movies.iter_mut() {
