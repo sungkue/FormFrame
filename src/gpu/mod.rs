@@ -126,7 +126,10 @@ pub fn with_scratch_gl<T>(f: impl FnOnce(&gl::Gl, &str) -> T) -> Result<T, Strin
 }
 
 pub(crate) fn lease_gpu() -> GpuLease {
-    GPU_LEASE.lock().unwrap_or_else(|p| p.into_inner())
+    let start = std::time::Instant::now();
+    let lease = GPU_LEASE.lock().unwrap_or_else(|p| p.into_inner());
+    crate::system::waited(crate::system::Wait::Gpu, start.elapsed());
+    lease
 }
 
 pub(crate) fn try_lease_gpu() -> Option<GpuLease> {
@@ -137,18 +140,21 @@ pub(crate) fn try_lease_gpu() -> Option<GpuLease> {
     }
 }
 
-/// Waits up to `limit` for the lease; std's Mutex has no timed lock, so this polls.
+/// Waits up to `limit` for the lease; std's Mutex has no timed lock, so this polls. The wait is
+/// reported as `metrics.gpu_wait_s` also when it times out (the shot then falls back to CPU).
 pub(crate) fn lease_gpu_within(limit: std::time::Duration) -> Option<GpuLease> {
     let start = std::time::Instant::now();
-    loop {
+    let lease = loop {
         if let Some(lease) = try_lease_gpu() {
-            return Some(lease);
+            break Some(lease);
         }
         if start.elapsed() >= limit {
-            return None;
+            break None;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    };
+    crate::system::waited(crate::system::Wait::Gpu, start.elapsed());
+    lease
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

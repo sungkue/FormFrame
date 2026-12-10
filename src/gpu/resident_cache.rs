@@ -90,16 +90,26 @@ pub struct ResidentStats {
     pub uploads: u64,
 }
 
-/// GL-free bookkeeping: callers own the GL calls and `glDelete*` whatever `evict*` returns,
-/// on the GL thread.
+struct Slot<V> {
+    value: V,
+    last: Instant,
+    bytes: usize,
+}
+
+/// GL-free bookkeeping: callers own the GL calls and `glDelete*` whatever `insert`/`evict`/`trim`
+/// return, on the GL thread, while no shot draws from them.
 pub struct ResidentGpuStore<V> {
-    entries: HashMap<AssetKey, (V, Instant)>,
+    entries: HashMap<AssetKey, Slot<V>>,
+    bytes: usize,
+    evictions: u64,
 }
 
 impl<V> Default for ResidentGpuStore<V> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            bytes: 0,
+            evictions: 0,
         }
     }
 }
@@ -107,44 +117,84 @@ impl<V> Default for ResidentGpuStore<V> {
 impl<V> ResidentGpuStore<V> {
     pub fn get(&mut self, key: &AssetKey, now: Instant) -> Option<&V> {
         let e = self.entries.get_mut(key)?;
-        e.1 = now;
-        Some(&e.0)
+        e.last = now;
+        Some(&e.value)
     }
-    /// Inserts `v`; returns values displaced (same key, or same path with a different size/mtime).
-    pub fn insert(&mut self, key: AssetKey, v: V, now: Instant) -> Vec<V> {
-        let stale: Vec<AssetKey> = self
+    fn remove_all(&mut self, keys: Vec<AssetKey>) -> Vec<V> {
+        let out: Vec<V> = keys
+            .iter()
+            .filter_map(|k| self.entries.remove(k))
+            .map(|e| {
+                self.bytes -= e.bytes;
+                e.value
+            })
+            .collect();
+        self.evictions += out.len() as u64;
+        out
+    }
+    /// Inserts `v` (`bytes` of GPU memory); returns values displaced (same key, or same path with
+    /// a different size/mtime).
+    pub fn insert(&mut self, key: AssetKey, v: V, bytes: usize, now: Instant) -> Vec<V> {
+        let stale = self
             .entries
             .keys()
             .filter(|k| k.path == key.path && k.variant == key.variant)
             .cloned()
             .collect();
-        let mut out: Vec<V> = stale
-            .iter()
-            .filter_map(|k| self.entries.remove(k).map(|e| e.0))
-            .collect();
-        if let Some(old) = self.entries.insert(key, (v, now)) {
-            out.push(old.0);
-        }
+        let out = self.remove_all(stale);
+        self.bytes += bytes;
+        self.entries.insert(
+            key,
+            Slot {
+                value: v,
+                last: now,
+                bytes,
+            },
+        );
         out
     }
     /// Removes entries idle longer than `ttl` (`ttl == 0` disables idle expiry) or whose
     /// file changed / vanished on disk.
     pub fn evict(&mut self, now: Instant, ttl: Duration) -> Vec<V> {
-        let dead: Vec<AssetKey> = self
+        let dead = self
             .entries
             .iter()
-            .filter(|(k, (_, last))| {
-                let idle = !ttl.is_zero() && now.saturating_duration_since(*last) > ttl;
+            .filter(|(k, e)| {
+                let idle = !ttl.is_zero() && now.saturating_duration_since(e.last) > ttl;
                 idle || stat_file(&k.path) != Some((k.size, k.mtime_ns))
             })
             .map(|(k, _)| k.clone())
             .collect();
-        dead.iter()
-            .filter_map(|k| self.entries.remove(k).map(|e| e.0))
-            .collect()
+        self.remove_all(dead)
+    }
+    /// Removes least recently used entries until the rest hold at most `budget` bytes.
+    pub fn trim(&mut self, budget: usize) -> Vec<V> {
+        let mut by_age: Vec<(Instant, AssetKey)> = self
+            .entries
+            .iter()
+            .map(|(k, e)| (e.last, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(last, _)| *last);
+        let mut over = self.bytes.saturating_sub(budget);
+        let mut oldest = Vec::new();
+        for (_, k) in by_age {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(self.entries[&k].bytes);
+            oldest.push(k);
+        }
+        self.remove_all(oldest)
     }
     pub fn drain(&mut self) -> Vec<V> {
-        self.entries.drain().map(|(_, (v, _))| v).collect()
+        self.bytes = 0;
+        self.entries.drain().map(|(_, e)| e.value).collect()
+    }
+    /// Publishes this store's size for `metrics.cache` (one GL worker per process).
+    pub fn publish(&self) {
+        BYTES.store(self.bytes as u64, Ordering::Relaxed);
+        ENTRIES.store(self.entries.len() as u64, Ordering::Relaxed);
+        EVICTIONS.store(self.evictions, Ordering::Relaxed);
     }
 }
 
@@ -159,11 +209,22 @@ pub fn cache_ttl() -> Duration {
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static UPLOADS: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static ENTRIES: AtomicU64 = AtomicU64::new(0);
+static EVICTIONS: AtomicU64 = AtomicU64::new(0);
 
 pub fn stats() -> ResidentStats {
     ResidentStats {
         hits: HITS.load(Ordering::Relaxed),
         uploads: UPLOADS.load(Ordering::Relaxed),
+    }
+}
+pub fn usage() -> crate::system::CacheUsage {
+    crate::system::CacheUsage {
+        bytes: BYTES.load(Ordering::Relaxed) as usize,
+        entries: ENTRIES.load(Ordering::Relaxed) as usize,
+        evictions: EVICTIONS.load(Ordering::Relaxed),
+        budget: crate::system::cache_budget().gpu_resident,
     }
 }
 pub fn record_hit() {
@@ -355,7 +416,7 @@ mod tests {
         let mut s = ResidentGpuStore::<u32>::default();
         let now = Instant::now();
         let k = AssetKey::from_file(&temp_file(b"abc"), 7).unwrap();
-        assert!(s.insert(k.clone(), 5, now).is_empty());
+        assert!(s.insert(k.clone(), 5, 1, now).is_empty());
         assert_eq!(s.get(&k, now), Some(&5));
         let other = AssetKey { variant: 8, ..k };
         assert_eq!(s.get(&other, now), None);
@@ -366,7 +427,7 @@ mod tests {
         let mut s = ResidentGpuStore::<u32>::default();
         let t0 = Instant::now();
         let k = AssetKey::from_file(&temp_file(b"abc"), 1).unwrap();
-        s.insert(k.clone(), 9, t0);
+        s.insert(k.clone(), 9, 1, t0);
         let late = t0 + Duration::from_secs(1000);
         assert!(s.evict(late, Duration::ZERO).is_empty());
         assert!(s.get(&k, late).is_some());
@@ -381,11 +442,11 @@ mod tests {
         let now = Instant::now();
         let p = temp_file(b"abc");
         let k1 = AssetKey::from_file(&p, 3).unwrap();
-        s.insert(k1.clone(), 1, now);
+        s.insert(k1.clone(), 1, 1, now);
         std::fs::write(&p, b"abcdefgh").unwrap();
         let k2 = AssetKey::from_file(&p, 3).unwrap();
         assert_ne!(k1, k2);
-        assert_eq!(s.insert(k2.clone(), 2, now), vec![1]);
+        assert_eq!(s.insert(k2.clone(), 2, 1, now), vec![1]);
         assert!(s.get(&k1, now).is_none());
         assert_eq!(s.get(&k2, now), Some(&2));
     }
@@ -396,7 +457,7 @@ mod tests {
         let now = Instant::now();
         let p = temp_file(b"abc");
         let k = AssetKey::from_file(&p, 1).unwrap();
-        s.insert(k, 4, now);
+        s.insert(k, 4, 1, now);
         std::fs::remove_file(&p).unwrap();
         assert_eq!(s.evict(now, Duration::ZERO), vec![4]);
     }
@@ -405,12 +466,35 @@ mod tests {
     fn drain_empties_store() {
         let mut s = ResidentGpuStore::<u32>::default();
         let now = Instant::now();
-        s.insert(key("a", 1), 1, now);
-        s.insert(key("b", 1), 2, now);
+        s.insert(key("a", 1), 1, 1, now);
+        s.insert(key("b", 1), 2, 1, now);
         let mut d = s.drain();
         d.sort();
         assert_eq!(d, vec![1, 2]);
         assert!(s.drain().is_empty());
+    }
+
+    #[test]
+    fn trim_drops_least_recently_used_until_the_bytes_fit() {
+        let mut s = ResidentGpuStore::<u32>::default();
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        for i in 0..4 {
+            s.insert(key(&format!("m{i}.glb"), 1), i as u32, 100, at(i));
+        }
+        // a hit refreshes the oldest entry, so the next oldest goes first
+        assert_eq!(s.get(&key("m0.glb", 1), at(9)), Some(&0));
+        assert!(s.trim(400).is_empty());
+        let mut dropped = s.trim(250);
+        dropped.sort();
+        assert_eq!(dropped, vec![1, 2]);
+        assert_eq!((s.bytes, s.entries.len(), s.evictions), (200, 2, 2));
+        assert!(s.get(&key("m0.glb", 1), at(9)).is_some());
+        assert!(s.get(&key("m3.glb", 1), at(9)).is_some());
+        // an entry bigger than the whole budget does not stay
+        s.insert(key("huge.glb", 1), 9, 1000, at(10));
+        assert_eq!(s.trim(500).len(), 3);
+        assert_eq!((s.bytes, s.entries.len()), (0, 0));
     }
 
     #[test]
