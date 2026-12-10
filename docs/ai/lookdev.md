@@ -2,7 +2,7 @@
 
 > **CLI 드릴다운**: `formframe tool domain lookdev --json` | `formframe tool describe --op <op> --fields look_preset,camera,terrain --json` | `formframe tool template cinematic_shot --json`
 > **선택적 VFX 연출 가이드(비강제)**: 고퀄리티 이펙트 설계·수치 기준·물/파도 7단 셰이더·증상 처방이 필요할 때만 [vfx/GUIDE.md](vfx/GUIDE.md) ([recipes.md](vfx/recipes.md) · [diagnosis.md](vfx/diagnosis.md)) 및 `tool template vfx_slash|vfx_water_wave|vfx_explosion|vfx_beam|vfx_aura` 참고.
-> **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [노화·젖음](craft/surface/pbr-aging-wetness.md) · [털·이끼](craft/surface/fur-rug-moss.md) · [수묵·셀](craft/surface/npr-ink-and-cel.md) · [파편](craft/physics/rigid-debris-and-mass.md) · [연기·물](craft/physics/fluid-smoke-and-water.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
+> **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [노화·젖음](craft/surface/pbr-aging-wetness.md) · [털·이끼](craft/surface/fur-rug-moss.md) · [수묵·셀](craft/surface/npr-ink-and-cel.md) · [파편](craft/physics/rigid-debris-and-mass.md) · [연기·물](craft/physics/fluid-smoke-and-water.md) · 영상·트레일러·익스테리어는 [00-cinema-playbook](craft/cinematic/00-cinema-playbook.md) 먼저 → [포스트·금속](craft/cinematic/post-chain-and-hero-metal.md) · [하늘·대기·월드](craft/cinematic/sky-atmosphere-and-world.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
 > 애드인 분기(Tier S / Tier A): [우주 천체](craft/addins/cosmos-astrophysics.md) · [타격 접촉면](craft/addins/terra-2way-fsi.md)
 
 ## 소속 명령 (7개)
@@ -57,7 +57,7 @@
   "height": 720,
   "fps": 30,
   "quality": "balanced",
-  "look_preset": "cinematic_agx",
+  "look_preset": "cine_golden_hour",
   "camera_keys": [
     { "frame": 0, "pos": [2.2, 1.4, 3.0], "target": [0, 1.0, 0], "fov_deg": 38, "curve": "ease_in_out" },
     { "frame": 29, "pos": [1.0, 1.2, 2.0], "target": [0, 1.0, 0], "fov_deg": 32 }
