@@ -260,7 +260,7 @@ pub fn print_response(j: &J, res: J) -> R<()> {
                 / 1e6
         );
     }
-    println!("{}", shaped(&res).dump());
+    println!("{}", res.reply_text());
     if let Ok(code) = res["result"]["exit_code"].u()
         && j["op"].s().ok() == Some("forma")
         && code != 0
@@ -272,10 +272,10 @@ pub fn print_response(j: &J, res: J) -> R<()> {
     }
     Ok(())
 }
-/// The response as printed: every number parses back to its own value (1500000.125, 11/30 as
-/// 0.36666666666666664), except a non-integer that is exactly an f32 and that 10 significant
-/// digits do not hold, which prints as that f32's shortest form (2.2199999690055847 -> 2.22);
-/// -0 prints as 0.
+/// Numbers for a file read back by another op (`events_out`): every number parses back to its own
+/// value (1500000.125, 11/30 as 0.36666666666666664), except a non-integer that is exactly an f32
+/// and that 10 significant digits do not hold, which prints as that f32's shortest form
+/// (2.2199999690055847 -> 2.22); -0 prints as 0. Replies print with `J::reply_text`.
 pub(crate) fn shaped(j: &J) -> J {
     match j {
         J::Num(x) if *x == 0. => J::Num(0.),
@@ -489,7 +489,12 @@ impl Runtime {
             .map(|d| &d.exec);
         let batch = matches!(exec, Some(crate::ops::Exec::Batch));
         if matches!(exec, Some(crate::ops::Exec::JobControl)) {
-            let result = self.jobs.control(j);
+            let mut result = self.jobs.control(j);
+            if op == "job-list"
+                && let Ok(list) = &mut result
+            {
+                list["cache"] = self.cache_metrics(true);
+            }
             if op == "job-cancel" {
                 self.slots.wake();
                 self.compute.wake();
@@ -532,20 +537,25 @@ impl Runtime {
             self.evaluate(j, false)
         }
     }
-    /// `metrics.cache`: size, entry count, evictions and byte budget of every cache kept between
-    /// requests; a field that is 0 is left out.
-    fn cache_metrics(&self) -> J {
+    /// Size, entry count and evictions of the model and GPU-resident caches kept between requests
+    /// (`metrics.cache` of every reply); with `daemon` also each byte budget and the job history,
+    /// which do not change from job to job (`result.cache` of `job-list`). A field that is 0 is
+    /// left out.
+    fn cache_metrics(&self, daemon: bool) -> J {
         let mut out = obj([]);
         for (name, u) in [
             ("model", self.cache.usage()),
             ("gpu_resident", crate::gpu::resident_cache::usage()),
             ("job_history", self.jobs.usage()),
         ] {
+            if !daemon && name == "job_history" {
+                continue;
+            }
             for (field, n) in [
                 ("bytes", u.bytes as f64),
                 ("entries", u.entries as f64),
                 ("evictions", u.evictions as f64),
-                ("budget_bytes", u.budget as f64),
+                ("budget_bytes", if daemon { u.budget as f64 } else { 0. }),
             ] {
                 if n != 0. {
                     out[&format!("{name}_{field}")] = J::Num(n);
@@ -884,9 +894,14 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
                 .expect("metrics warnings array");
         }
     }
-    let cache = runtime.cache_metrics();
-    if cache != obj([]) {
+    let cache = runtime.cache_metrics(false);
+    if !job_control && cache != obj([]) {
         metrics["cache"] = cache;
+    }
+    if metrics["warnings"] == arr([])
+        && let J::Obj(m) = &mut metrics
+    {
+        m.remove("warnings");
     }
     let mut line = obj([
         ("op", st(op)),
