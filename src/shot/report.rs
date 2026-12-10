@@ -100,7 +100,7 @@ pub(super) fn report(
             ("max_scale", J::Num(max_s)),
         ]);
     }
-    if !rendered.readabilities.is_empty() {
+    if j["readability_report"] == J::Bool(true) && !rendered.readabilities.is_empty() {
         let vr = crate::readability::summarize(&rendered.readabilities);
         crate::system::set_visual_readability(vr.clone());
         result["visual_readability"] = vr;
