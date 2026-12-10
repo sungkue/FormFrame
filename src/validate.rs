@@ -277,7 +277,34 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             }
         }
     }
+    for (_, p) in &paths {
+        check_input_path(p)?;
+    }
     Ok(paths)
+}
+
+/// Every input path field names a file: text pasted in its place (multi-line, JSON, markup, GLSL) is refused
+/// here, once per job, instead of surfacing later as a missing file. Runs after `ops::resolve` may have
+/// prefixed the job folder, so markers are searched anywhere in the value.
+fn check_input_path(p: &str) -> R<()> {
+    const INLINE: [&str; 9] = [
+        "\n",
+        "\r",
+        "{\"",
+        "\":",
+        "</",
+        "/>",
+        "void ",
+        "vec4 ",
+        "shade_custom(",
+    ];
+    if p.starts_with(['{', '[', '<']) || INLINE.iter().any(|t| p.contains(t)) {
+        let head: String = p.chars().take(48).collect();
+        return fail(&format!(
+            "expects a file path, got inline source ({head:?}...); write it to a file (.glsl for custom_shader.glsl) and pass that path"
+        ));
+    }
+    Ok(())
 }
 
 pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
@@ -411,6 +438,7 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     }
     let coordinator = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch));
     fields(j, spec, &schema["$defs"], op, allow_refs || coordinator)?;
+    collect_input_paths(j)?;
     if let Some(check) = def.and_then(|d| d.check) {
         check(j)?;
     }
@@ -659,6 +687,33 @@ pub fn render_size(j: &J) -> R<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_path_fields_refuse_inline_source() {
+        let shot = |extra: &str| {
+            parse(
+                format!(
+                    r#"{{"op":"shot","model":"actor.glb","output":"frame.png","frame":0{extra}}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        request(&shot("")).unwrap();
+        request(&shot(r#","background":{"image":"D:/maps/sky.png"}"#)).unwrap();
+        for extra in [
+            r#","material_overrides":[{"match":"*","custom_shader":{"glsl":"vec4 shade_custom() { return vec4(1.0); }"}}]"#,
+            r#","material_overrides":[{"match":"*","custom_shader":{"glsl":"D:/job/uniform float k;\nvoid main(){}"}}]"#,
+            r#","background":{"image":"<svg width='4'></svg>"}"#,
+            r#","audio":"D:/job/{\"frames\":[1,2]}""#,
+        ] {
+            let e = request(&shot(extra)).unwrap_err().to_string();
+            assert!(
+                e.contains("expects a file path, got inline source"),
+                "{extra}: {e}"
+            );
+        }
+    }
 
     #[test]
     fn texture_limit_accepts_up_to_8192() {

@@ -6,6 +6,7 @@ mod presets;
 mod sky;
 pub use atmosphere::AtmosphereConfig;
 pub use presets::apply_look_preset;
+pub(crate) use presets::{fill, look_presets};
 use sky::Sky;
 pub struct OutlineConfig {
     pub ink: bool,
@@ -148,6 +149,12 @@ pub struct Film {
     pub lens: Option<LensConfig>,
     pub atmosphere: Option<AtmosphereConfig>,
 }
+/// An optional effect block that is absent or `false` is not configured; `false` also beats a look_preset's
+/// block, since the merge keeps the job's value (`presets::fill`). Blocks whose absence means an engine
+/// default (bloom under quality high) or whose `true` means defaults match `J::Null | J::Bool(false)` themselves.
+pub(crate) fn configured(j: &J) -> Option<&J> {
+    (!matches!(j, J::Null | J::Bool(false))).then_some(j)
+}
 fn flag(j: &J, default: bool) -> R<bool> {
     if *j == J::Null { Ok(default) } else { j.flag() }
 }
@@ -163,10 +170,6 @@ pub fn hdr_options(j: &J) -> bool {
         "look_preset",
         "tonemap_mode",
         "color_balance",
-        "grain",
-        "vignette",
-        "lens",
-        "atmosphere",
         "material_overrides",
         "point_lights",
         "spot_lights",
@@ -178,6 +181,9 @@ pub fn hdr_options(j: &J) -> bool {
         || !matches!(j["ssgi"], J::Null | J::Bool(false))
         || !matches!(j["bloom"], J::Null | J::Bool(false))
         || !matches!(j["outline"], J::Null | J::Bool(false))
+        || ["atmosphere", "lens", "grain", "vignette"]
+            .iter()
+            .any(|&k| configured(&j[k]).is_some())
         || !matches!(j["aerial_fog"], J::Null | J::Bool(false))
         || !matches!(j["god_rays"], J::Null | J::Bool(false))
         || !matches!(j["terrain"], J::Null | J::Bool(false))
@@ -295,8 +301,7 @@ impl Film {
             }
             _ => return fail("invalid background"),
         }
-        let fog = if j["fog"] != J::Null {
-            let f = &j["fog"];
+        let fog = if let Some(f) = configured(&j["fog"]) {
             let a = f["start"].f()?;
             let b = f["end"].f()?;
             let density = f["density"].opt_f(0.0)?;
@@ -399,8 +404,7 @@ impl Film {
             }
             _ => return fail("invalid sharpen value"),
         };
-        let vignette = if j["vignette"] != J::Null {
-            let v = &j["vignette"];
+        let vignette = if let Some(v) = configured(&j["vignette"]) {
             let strength = if let J::Num(n) = v {
                 *n
             } else {
@@ -415,8 +419,7 @@ impl Film {
         } else {
             None
         };
-        let grain = if j["grain"] != J::Null {
-            let v = &j["grain"];
+        let grain = if let Some(v) = configured(&j["grain"]) {
             let strength = v["strength"].opt_f(0.02)?;
             let size = v["size"].opt_f(1.)?;
             if !(0.0..=1.).contains(&strength) || size < 1. {
@@ -590,13 +593,12 @@ impl Film {
         } else {
             None
         };
-        let lens = if j["lens"] != J::Null {
-            let l = &j["lens"];
+        let lens = if let Some(l) = configured(&j["lens"]) {
             if !matches!(l, J::Obj(_)) {
                 return fail("lens must be an object");
             }
             let motion_blur = match &l["motion_blur"] {
-                J::Null => None,
+                J::Null | J::Bool(false) => None,
                 J::Num(v) => {
                     if !v.is_finite() || !(0.0..=8.0).contains(v) {
                         return fail("lens.motion_blur must be 0..=8");
@@ -712,8 +714,7 @@ impl Film {
             {
                 return fail("lens parameter out of documented range");
             }
-            let grade = if l["grade"] != J::Null {
-                let g = &l["grade"];
+            let grade = if let Some(g) = configured(&l["grade"]) {
                 let split_tone = flag(&g["split_tone"], true)?;
                 let warm_highlights = if g["warm_highlights"] != J::Null {
                     let c = g["warm_highlights"].numbers::<3>()?;
@@ -2639,5 +2640,88 @@ mod tests {
         let cine =
             Film::new(&parse(br#"{"look_preset":"cine_golden_hour"}"#).unwrap(), 16, 16).unwrap();
         assert_eq!(cine.ss, 1);
+    }
+    #[test]
+    fn false_turns_every_preset_block_off() {
+        // Every object a look_preset can switch on, collected from the preset source itself.
+        fn blocks(v: &J, path: String, out: &mut std::collections::BTreeSet<String>) {
+            if let J::Obj(m) = v {
+                if !path.is_empty() {
+                    out.insert(path.clone());
+                }
+                for (k, c) in m {
+                    let p = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    blocks(c, p, out);
+                }
+            }
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for preset in look_presets().obj().unwrap().values() {
+            for group in ["defaults", "shot_defaults"] {
+                blocks(&preset[group], String::new(), &mut paths);
+            }
+        }
+        assert!(paths.contains("lens.grade") && paths.contains("atmosphere.clouds"));
+        for path in &paths {
+            for (name, preset) in look_presets().obj().unwrap() {
+                let mut on = J::Null;
+                for group in ["defaults", "shot_defaults"] {
+                    if let J::Obj(m) = &preset[group] {
+                        for (k, v) in m {
+                            on[k.as_str()] = v.clone();
+                        }
+                    }
+                }
+                let preset_has_it = path
+                    .split('.')
+                    .try_fold(&on, |n, k| Some(&n[k]).filter(|c| **c != J::Null))
+                    .is_some();
+                if !preset_has_it {
+                    continue;
+                }
+                let mut job =
+                    parse(br#"{"op":"shot","model":"robot.glb","frame":0,"output":"shot.png"}"#)
+                        .unwrap();
+                job["look_preset"] = st(name);
+                assert!(crate::override_merge::set_path(
+                    &mut job,
+                    path,
+                    J::Bool(false)
+                ));
+                crate::validate::request(&job).unwrap_or_else(|e| panic!("{name} {path}: {e}"));
+                let off = Film::new(&job, 16, 16).unwrap_or_else(|e| panic!("{name} {path}: {e}"));
+                let gone = match path.as_str() {
+                    "lens" => off.lens.is_none(),
+                    "lens.grade" => off.lens.as_ref().is_some_and(|l| l.grade.is_none()),
+                    "lens.motion_blur" => {
+                        off.lens.as_ref().is_some_and(|l| l.motion_blur.is_none())
+                    }
+                    "atmosphere" => off.atmosphere.is_none(),
+                    "atmosphere.clouds" => {
+                        off.atmosphere.as_ref().is_some_and(|a| a.clouds.is_none())
+                    }
+                    "aerial_fog" => off.aerial_fog.is_none(),
+                    "god_rays" => off.god_rays.is_none(),
+                    "outline" => off.outline.is_none(),
+                    "bloom" => off.bloom.is_none(),
+                    "vignette" => off.vignette.is_none(),
+                    "grain" => off.grain.is_none(),
+                    // NPR shading blocks resolve per material; parsing `false` is what is checked here.
+                    _ => true,
+                };
+                assert!(gone, "{name}: {path}:false left the block on");
+            }
+        }
+        assert!(
+            Film::new(&parse(br#"{"fog":false}"#).unwrap(), 16, 16)
+                .unwrap()
+                .fog
+                .is_none()
+        );
+        assert!(AtmosphereConfig::parse(&J::Bool(true)).is_err());
     }
 }

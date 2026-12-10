@@ -291,25 +291,31 @@ fn gate(
         job["intent_allow"] = arr(allow.iter().map(|c| st(c)));
     }
     let job = &*job;
-    let (specs, integers) = tunable_specs(job)?;
+    let (specs, mut integers) = tunable_specs(job)?;
     let hash = structure_hash(job);
     let params: Vec<(String, f32)> = specs.iter().map(|s| (s.name.clone(), s.default)).collect();
     let key = scene_key(&scene);
     let ledger_file = ledger_path(root, &shard);
     let mut book = SessionLedger::load(&ledger_file)?;
     let explore_axes: Option<Vec<ParamSpec>> = match &opts.explore {
-        Some(names) => Some(
-            names
-                .iter()
-                .map(|n| {
-                    specs
-                        .iter()
-                        .find(|s| &s.name == n)
-                        .cloned()
-                        .ok_or_else(|| unknown_axis(n, &specs))
-                })
-                .collect::<R<_>>()?,
-        ),
+        Some(names) => {
+            // Axes may also name fields the look_preset fills: cells patch only the axes into the raw job,
+            // and the preset merges under them.
+            let (pool, pool_integers) =
+                tunable_specs(crate::film::apply_look_preset(job)?.as_ref())?;
+            integers = pool_integers;
+            Some(
+                names
+                    .iter()
+                    .map(|n| {
+                        pool.iter()
+                            .find(|s| &s.name == n)
+                            .cloned()
+                            .ok_or_else(|| unknown_axis(n, &pool))
+                    })
+                    .collect::<R<_>>()?,
+            )
+        }
         None if opts.is_final => None,
         None => match book.check(&key, hash, &params, &specs) {
             LedgerVerdict::Proceed => None,
