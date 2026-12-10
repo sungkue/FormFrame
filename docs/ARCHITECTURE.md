@@ -31,14 +31,16 @@
 
 ### A. Entry, Validation & Orchestration
 - `src/main.rs` — Public binary entrypoint calling `run_cli_with_extensions(None)`.
-- `src/lib.rs` — Library and CLI entrypoint, orchestration, and `run_cli_with_extensions` / `run_cli_with_registry`.
+- `src/lib.rs` — Crate root: module list, public re-exports and the shared `R` / `fail` / `read_json` helpers.
+- `src/cli.rs` — CLI argument parsing and subcommands, `run_cli_with_extensions` / `run_cli_with_registry`.
+- `src/output.rs` — Atomic output writer `Output` (temporary file, then rename).
 - `src/ext.rs` — Static extension registry and operation, scene, physics, rendering, gate and CLI hook traits.
 - `src/gate.rs` — Compact bounded gate reports and issue formatting.
-- `src/discovery.rs` — 3-tier tool discovery (`tool index` / `domain` / `describe` / `template`): domain cards (op lists come from `ops::OPS`), schema tree-shaking, op and workflow templates.
+- `src/discovery.rs` — 3-tier tool discovery (`tool index` / `domain` / `describe` / `template`): domain cards (op lists come from `ops::OPS`), schema tree-shaking, op templates, and the 14 workflow templates embedded from `src/templates/workflows.json`.
 - `src/autotune.rs`, `src/ledger.rs`, `src/probe.rs`, `src/explore.rs`, `src/override_merge.rs`, `src/shader_contract.rs`, `src/contract_types.rs` — Zero-config `shot` gate at the CLI layer: session ledger, frame probe, 3×3 explore sweep, fork-join patch overlay, GLSL uniform reflection and shader check, and the contract types they share.
 - `src/tx.rs` — Motion-edit checkpoints (`DeltaSnapshot`, `TxStore`) and `undo`.
 - `src/json.rs`, `src/math.rs`, `src/image.rs`, `src/tracks.rs`, `src/timeline.rs` — Core value types: JSON `J`, vectors/quaternions/matrices, RGB image and PNG writer, 2D/3D track tables (`.npy`), time maps and easing.
-- `src/ops.rs` — Built-in op table `OPS`: one `OpDef` row per op (domain, `OpMeta`, executor, scheduling and dry-run flags), read by dispatch, discovery and batch planning; manifest relative-path resolution.
+- `src/ops.rs` — Built-in op table `OPS`: one `OpDef` row per op (domain, `OpMeta`, executor with its dry-run preview and undo rules, scheduling, batch defaults, input checks, hook fields, camera output). `ops::lookup` resolves a name to a built-in row or a registered extension op for dispatch, validation, discovery and batch planning. Also the list of top-level path fields and manifest relative-path resolution.
 - `src/validate.rs` — Schema-driven request validation (`additionalProperties: false` via `OUT_DIR/job.schema.json`) and preflight input checks.
 - `src/server.rs` — Persistent local IPC daemon (Windows Named Pipe `\\.\pipe\formframe-v1` / Unix domain socket `/tmp/formframe-v1.sock` under macOS 104-byte `sun_path`), LRU glTF model cache + `FORMFRAME_CACHE_TTL_S` idle reaper, slot limiting.
 - `src/autostart.rs` — Detached daemon spawning + readiness synchronization (`CreateProcessW` + Win32 Event on Windows; `setsid` + marker file on Unix/macOS).
@@ -48,6 +50,7 @@
 ### B. Procedural Modeling, Mesh Processing & Assembly
 - `src/forma.rs` — Subprocess bridge to Forma CLI (`FORMFRAME_FORMA_BIN` → `tools/forma/forma[.exe]` → `PATH`), shared `takes_value` CLI flag parser, `#include` / `#include_once` preprocessor, and clean `--compact` / `"compact": true` 1-line summary (preserving full diagnostics on any non-watertight part or error).
 - `src/model.rs`, `src/buffers.rs`, `src/surface.rs`, `src/assemble.rs` — glTF 2.0 / GLB loader & packer, BVH/surface helpers, rigid bone attachment, and weight-transfer apparel skinning.
+- `src/inspect.rs` — `inspect` reporting on a `Model` (full, lightweight, compact and header-only fast path), including the rig map and mesh health summaries.
 - `src/img_decode.rs` — Image decoding for glTF textures, including JPEG.
 - `src/mesh_bvh.rs` — BVH geometry and deformed-mesh collision queries.
 - `src/mesh_simplify.rs` — QEM mesh simplification and cache optimization.
@@ -60,7 +63,7 @@
   - `src/shot/camera.rs` — `View` projection (`perspective` / `ortho`), `camera` / `camera_keys` / `shake` / `follow_actor`, `tracks_only`, and glTF/Unity camera + light track export.
   - `src/shot/screen_fx.rs` — HDR mip chain, screen-space GI (`ssgi`), screen-space reflections (`ssr`), and volumetric local light scattering (`add_volumetric_scatter`).
 - `src/film.rs` — Post-processing & grading (`ssaa`, SSAO, contact shadows, AgX/ACES/Hable tonemapping, `lens` anamorphic chain & depth-aware `motion_blur`, bloom, DoF, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, exponential `fog`):
-  - `src/film/presets.rs` — Zero-runtime-cost `apply_look_preset` expansion (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`, `cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`).
+  - `src/film/presets.rs` + `src/film/look_presets.json` — `apply_look_preset` fills the fields a job leaves unset from one of the 14 embedded presets (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`, `modeling_catchlight`, `cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`, `ink_wash_drama`, `stylized_cel`, `dark_fantasy_rim`); `shot_defaults` apply to `shot` only.
   - `src/film/sky.rs` & `src/film/atmosphere.rs` — Procedural sky, Kasten-Young physical sun transmittance, GPU `64³` Perlin-Worley 3D cloud texture + baked `1024×512` volumetric cloud buffer, cloud ground shadows, and CPU fallback.
 - `src/environment.rs` — Log-polar procedural `terrain` heightfield builder with baked long-range sun shadows, and seeded `instances` scatter/transform loader.
 - `src/shell.rs` — Shell texture diagnostics, exports and renderer selection.
@@ -68,7 +71,8 @@
 - `src/gpu/wgl.rs` — Windows OpenGL context and capability probing.
 - `src/gpu/egl.rs` — Linux EGL context and capability probing.
 - `src/gpu/stub.rs` — Unsupported-platform GPU backend.
-- `src/gpu/pipeline.rs` — OpenGL rendering pipeline and resources.
+- `src/gpu/pipeline.rs` — OpenGL rendering pipeline and resources; `render_frame_inner` builds one `FrameCtx` per frame and calls the passes in order.
+- `src/gpu/pipeline/{lighting,geometry,overlay,post,readback}.rs` — One function per render pass: shadow and local-light setup, backdrop / opaque / blend geometry, extension, fluid, ghost and VFX overlays, resolve and post chain, PBO readback.
 - `src/gpu/shaders.rs` — OpenGL shader sources.
 - `src/gpu/gl.rs` — OpenGL types, constants and dynamically loaded functions.
 - `src/gpu/shell.rs` — GPU shell rendering.
@@ -87,6 +91,7 @@
 ### D. Motion Capture, Calibration & Quantitative QA
 - `src/silhouette/*`, `src/multiview.rs`, `src/kinematics.rs`, `src/motion.rs`, `src/clip_edit.rs`, `src/physics.rs`, `src/constraints.rs`, `src/stages.rs`, `src/quality.rs`, `src/reference.rs`, `src/trails.rs`, `src/observation.rs`, `src/landmarks.rs` — Multi-view triangulation, silhouette fitting (`from_video` + 3D Visual Hull), secondary spring/cloth physics, motion editing, and quantitative QA scoring.
 
+- `src/quality/score_{input,scan,report}.rs` — The stages of `score`: request and threshold setup, the pose and geometry scans, and detail, issue and report assembly. `score_with_loader` in `quality.rs` wires them and rates the metrics.
 - `src/grip_qa.rs` — Grip contact and penetration QA.
 - `src/reach.rs` — Analytical arm reach, prop locking and grip poses.
 - `src/anim_layers.rs` — Animation additive layers and transitions.
@@ -125,19 +130,21 @@ The default `auto` probes OpenGL 3.3+ and routes unavailable or unsupported GPU 
 
 Size at audit time: 124 source files / 101,640 lines, 27 integration test files / 20,139 lines, `tests/verify.py` 2,442 lines.
 
+The tables below are the audit as taken. A cell that starts with **Now** describes branch `refactor/audit-2026-12` on 2026-12-10.
+
 ### 4.1 Structure and responsibility
 
 The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the integration tests drive the built binary through JSON, so the interior can be reshaped without rewriting tests. The interior itself has no typed stage between "JSON request" and "pixels or metrics":
 
 | Finding | Evidence |
 |---|---|
-| Three functions each hold parsing, evaluation and output for a whole subsystem | `gpu::pipeline::render_frame_inner` 2,441 lines (`src/gpu/pipeline.rs:1494`), `shot::execute` 1,977 lines (`src/shot.rs:3314`), `quality::score_with_loader` 1,548 lines (`src/quality.rs:595`) |
-| Adding one op meant editing string matches in seven source files plus the schema. Dispatch, metadata and domain membership now come from one table (Stage 2); op-specific rules do not yet | One row in `ops::OPS` (`src/ops.rs:62`) replaced `lib::run`, the matches in `server::Runtime::evaluate`, `ops::meta`, the op lists in `discovery::DOMAINS` and two `--compact` lists. Still compared by name: about 24 places in `src/batch.rs` (two op lists at `:647` and `:657`), 15 in `src/validate.rs`, 4 in `src/jobs.rs`, and the runtime-owned ops (`inspect`, `score`, `undo`, `forma`) in `src/server.rs`. Extension ops register through their own descriptor (`ext::CustomOpHandler`) and are looked up separately |
+| Three functions each hold parsing, evaluation and output for a whole subsystem | `gpu::pipeline::render_frame_inner` 2,441 lines (`src/gpu/pipeline.rs:1494`), `shot::execute` 1,977 lines (`src/shot.rs:3314`), `quality::score_with_loader` 1,548 lines (`src/quality.rs:595`). **Now:** `render_frame_inner` is 53 lines over one function per pass (`src/gpu/pipeline/*.rs`) and `score_with_loader` is 172 lines over three stage files (`src/quality/score_*.rs`); `shot::execute` is unchanged |
+| Adding one op meant editing string matches in seven source files plus the schema | The first half of Stage 2 put one row per op in `ops::OPS` (`src/ops.rs:138`), which replaced `lib::run`, the matches in `server::Runtime::evaluate`, `ops::meta`, the op lists in `discovery::DOMAINS` and two `--compact` lists. Still compared by name after that half: about 24 places in `src/batch.rs` (two op lists at `:647` and `:657`), 15 in `src/validate.rs`, 4 in `src/jobs.rs`, and the runtime-owned ops (`inspect`, `score`, `undo`, `forma`) in `src/server.rs`. Extension ops register through their own descriptor (`ext::CustomOpHandler`) and are looked up separately. **Now:** `ops::lookup` returns either kind and every consumer uses it; rules shared by several ops are fields of the row. About 35 name compares remain in `batch.rs`, `server.rs` and `jobs.rs` (one in `validate.rs`), each a single op's own behaviour in one place (§5 Stage 2) |
 | Requests stay untyped after validation; modules index the raw `J` by string | `j["…"]` reads: 62 in `dynamics/solver6dof.rs`, 56 in `quality.rs`, 54 in `shot.rs`, 52 in `film.rs`, 51 in `clip_edit.rs`. `shot::tracks_only(j)` is recomputed from the raw job in `validate.rs:150`, `jobs.rs:31`, `film.rs:215` and `server.rs` |
-| 19 module pairs import each other | Data type calls up into features: `src/model.rs:413` → `rig`, `:427` → `mesh_health`, plus `tx`. Backend imports the orchestrator: `src/gpu/pipeline.rs:273` uses `shot::View`. The request validator imports the op it validates: `src/validate.rs:260`, `:289` |
+| 19 module pairs import each other | Data type calls up into features: `src/model.rs:413` → `rig`, `:427` → `mesh_health`, plus `tx`. Backend imports the orchestrator: `src/gpu/pipeline.rs:273` uses `shot::View`. The request validator imports the op it validates: `src/validate.rs:260`, `:289`. **Now:** `model.rs` imports none of `rig`, `mesh_health`, `tx` (reporting moved to `src/inspect.rs`, pose and hierarchy checks moved down from `tx`). The other pairs remain, and the op table added `ops` ↔ `validate` and `ops` ↔ `server` (table rows point at the functions that implement them) |
 | The extension API is tied to OpenGL | `src/ext.rs:12` imports `gpu::gl::{GLuint, Gl}` and `PreparedRenderShot::create_gpu_state` takes `&Gl` (`src/ext.rs:190`). macOS has no GPU backend (`src/gpu/stub.rs`) and a second backend could not honour this trait |
-| `src/lib.rs` is crate root, CLI parser, atomic output writer and op dispatcher at once | `Output` `:127`, `run` `:207`, `entry` `:345`, `run_tool` `:598` |
-| Data written as code | `discovery::workflow_template` 1,151 lines (`src/discovery.rs:952`), `film::presets::apply_look_preset` 749 lines |
+| `src/lib.rs` is crate root, CLI parser, atomic output writer and op dispatcher at once | `Output` `:127`, `run` `:207`, `entry` `:345`, `run_tool` `:598`. **Now:** `lib.rs` is 129 lines of module list, re-exports and shared helpers; parsing is in `src/cli.rs`, the writer in `src/output.rs`, and `run` is replaced by the op table |
+| Data written as code | `discovery::workflow_template` 1,151 lines (`src/discovery.rs:952`), `film::presets::apply_look_preset` 749 lines. **Now:** both are embedded JSON (`src/templates/workflows.json`, `src/film/look_presets.json`); op templates stay code because each is derived from the schema with per-op fix-ups |
 | 80 modules sit flat in `src/` | The six discovery domains exist only as a `domain` string per op and a card table in `discovery.rs`; platform `cfg` code is spread over `system.rs`, `server.rs`, `text.rs`, `replay.rs`, `autostart.rs` and `gpu/` |
 | `--standalone` aborts when a process with a different token holds the CPU-cap pool | The pool is a named job object shared by the session, `Local\FormFrameStandalonePool-{pct}` (`src/system.rs:306`). `CreateJobObjectW` returns access denied and the job fails instead of running uncapped. Seen when sandboxed and unsandboxed test runs overlapped; `--cpu-pct 100` skips the pool |
 
@@ -145,7 +152,7 @@ The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the
 
 - External crates: 0. Nothing to remove.
 - External programs: `ffmpeg` / `ffprobe` are spawned from 14 call sites in 10 files, each with its own argument list and error text. Forma (`tools/forma/forma.exe`, GPL subprocess) is spawned only from `src/forma.rs`, optional Instant Meshes only from `src/retopo.rs`. Python 3 is needed only by `tests/pipeline.rs`.
-- `build.rs` exists to repack `job.schema.json` into a "historical byte layout". No test checks that layout (`tests/verify.py:1736` compares parsed JSON) and the layout already differs whenever extension ops are registered (`discovery::full_schema_json`). The schema is then embedded and parsed separately in `src/discovery.rs:123` and `src/validate.rs:326`.
+- `build.rs` exists to repack `job.schema.json` into a "historical byte layout". No test checks that layout (`tests/verify.py:1736` compares parsed JSON) and the layout already differs whenever extension ops are registered (`discovery::full_schema_json`). The schema is then embedded and parsed separately in `src/discovery.rs:124` and `src/validate.rs:300`.
 - Duplicated helpers: CRC-32 (`src/image.rs:112`, `src/img_decode.rs:112`); four BVH implementations (`src/mesh_bvh.rs:119`, `src/bake.rs:117`, `src/mesh_health.rs:108` and `:264`); about 20 private hash / noise / fbm functions in nine files outside `src/noise/`.
 - Committed build products: `bin/formframe.exe` has 15 versions in history (115 MiB uncompressed); each rebuild adds 12–15 MiB to every clone.
 - Environment variables read by the code but documented nowhere: `FORMFRAME_GPU_SAMPLE`, `FORMFRAME_TEST_NAMESPACE`. `FORMFRAME_FSYNC` and `FORMFRAME_SYNC_WARN_S` appear only in `README.ko.md`.
@@ -155,7 +162,7 @@ The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the
 - Sound: 26 of 27 Rust integration files assert on JSON results, files and pixels produced by the binary, not on module layout. Library items used directly (`shot::execute`, `server::Runtime::new`, `validate::request`, `quality::score`, `discovery::*`, `Model::load`, `parse`, `noise::GLSL`) are the open-core surface and must stay stable.
 - Fixed in this pass:
   - Op counts pinned to `41` and `7` in `tests/modular_discovery.rs`, `tests/mesh_polish_and_bake_maps.rs` and a unit test in `src/discovery.rs` now compare the index, the domain card, the op table and the schema against each other, so a new op needs no test edit.
-  - `tests/common/` (`mod.rs`, `json.rs`, `png.rs`, `glb.rs`, `fixtures.rs`; 1,000 lines) holds the one binary path, CLI runners, temp dirs, JSON parser, PNG decoder and GLB builder. Before, 16 files carried their own JSON parser, 17 a binary-path helper, 9 a PNG decoder and 5 a GLB builder. Integration test code went from 20,139 to 15,936 lines with every test name and assertion unchanged (357 passed, 0 failed, 1 ignored before and after).
+  - `tests/common/` (`mod.rs`, `json.rs`, `png.rs`, `glb.rs`, `fixtures.rs`; 1,000 lines) holds the one binary path, CLI runners, temp dirs, JSON parser, PNG decoder and GLB builder. Before, 16 files carried their own JSON parser, 17 a binary-path helper, 9 a PNG decoder and 5 a GLB builder. Integration test code went from 20,139 to 16,394 lines. The 122 integration tests are the same ones; the only renamed test and the only changed assertions are the op-count pins above (`schema_has_40_ops_and_master_modeling_workflow` is now `schema_has_mesh_polish_and_master_modeling_workflow`). `tests/inertialize_additive.rs` was left out of the shared harness, and `tests/vfx_fluid_and_custom_shader.rs` keeps its own runner because its jobs run with `--cpu-pct 100`.
   - Eight files named after delivery history were renamed after what they cover: `production_upgrade_stage1` → `production_assets_and_gate`, `production_upgrade_stage2` → `penetration_and_grip_qa`, `production_upgrade_stage3` → `reach_ik_and_prop_grip`, `stage2_polish_and_bake` → `mesh_polish_and_bake_maps`, `cinematic_lens_phase1` → `cinematic_lens`, `atmosphere_clouds_phase2` → `atmosphere_clouds`, `terrain_instancing_phase3` → `terrain_instancing`, `vfx_ink_phase1_2` → `vfx_ink`.
 - Open:
   - Helpers that still exist per file because their behaviour differs: five `run_cli` wrappers (own flags, environment or return shape), four GPU probes (`has_gpu`), two `build_humanoid` and two `append_subdivided_box` variants (different clips, different triangle order). 39% of the test code still precedes the first `#[test]`; most of it is per-test scene and mesh fixtures.
@@ -163,7 +170,7 @@ The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the
   - Two harnesses: `tests/pipeline.rs` shells out to `tests/verify.py`, which forces `FORMFRAME_RENDERER=cpu`.
   - CI runs the Rust integration files on Windows only. macOS runs unit tests and 11 Python suites, Linux unit tests only.
   - Wall-clock assertions: `tests/production_assets_and_gate.rs:846` (under 1 s), `tests/camera_rig_and_framing_qa.rs:394` (reported `elapsed_ms` under 50).
-  - A full `cargo test` run leaves an auto-started `formframe serve` process on the default pipe (seen after both full runs of this pass; the test that starts it was not traced). On Windows it keeps `target/release/formframe.exe` locked for the next build, and clients on the default pipe are answered by that older build.
+  - A full `cargo test` run leaves an auto-started `formframe serve` process on the default pipe (seen after both full runs of this pass; the test that starts it was not traced). On Windows it keeps `target/release/formframe.exe` locked for the next build, and clients on the default pipe are answered by that older build. Setting `FORMFRAME_TEST_NAMESPACE` to a fresh 32-digit hex value for the run gives it its own pipe.
 
 ### 4.4 Documentation
 
@@ -195,40 +202,59 @@ Left:
 
 ### Stage 2 — One descriptor per op
 
-First half done in this pass (`src/ops.rs`):
+Done (`src/ops.rs`):
 
 ```rust
 pub enum Exec {
-    Job(fn(&J) -> R<J>),              // needs only the request
-    Loader(fn(&J, Load<'_>) -> R<J>), // opens models itself through the runtime cache
-    Model(fn(&Model, &J) -> R<J>),    // runtime opens job.model and records undo snapshots
-    Runtime,                          // owned by the server: batch, job-*, forma, inspect, score, undo
+    Job { run: fn(&J) -> R<J>, preview: bool }, // needs only the request
+    Loader(fn(&J, Load<'_>) -> R<J>),           // opens models itself through the runtime cache
+    Model(ModelExec),                           // runtime opens job.model and records undo snapshots
+    Runtime { run: fn(&server::Runtime, &J) -> R<J>, preview: bool }, // needs the model cache or the transaction log
+    Batch,                                      // run by the server itself
+    JobControl,
+    Forma,
+}
+pub struct ModelExec {
+    pub run: fn(&Model, &J) -> R<J>,
+    pub preview: bool,                       // a dry run returns the op's result, not only a plan
+    pub analysis_mode: Option<&'static str>, // `mode` value that makes the op read-only
+    pub motion: MotionEdit,                  // output is snapshotted for `undo` and diffed
 }
 pub struct OpDef {
     pub name: &'static str,
-    pub domain: &'static str,                // replaces the op lists in discovery::DOMAINS
-    pub meta: OpMeta,                        // render slot, tool hashes, batch product, metrics sidecar
+    pub domain: &'static str,                    // replaces the op lists in discovery::DOMAINS
+    pub meta: OpMeta,                            // render slot, tool hashes, batch product, metrics sidecar
     pub exec: Exec,
-    pub fast: bool,                          // runs without a compute or render permit
-    pub dry_preview: bool,                   // dry-run returns a preview, not only a plan
-    pub analysis_mode: Option<&'static str>, // `mode` value that makes the op read-only
-    pub edits_motion: bool,                  // output is snapshotted for `undo`
-    pub compact_flag: bool,                  // accepts `--compact`
+    pub fast: bool,                              // runs without a compute or render permit
+    pub compact_flag: bool,                      // accepts `--compact`
+    pub batch_defaults: &'static [&'static str], // fields a batch step inherits from its action
+    pub check: Option<fn(&J) -> R<()>>,          // op-specific request rules
+    pub async_check: Option<fn(&J) -> R<()>>,
+    pub hook_fields: HookFields,                 // which extension hook fields the request may carry
+    pub cameras: CamerasOut,                     // whether job.cameras is an output
 }
 pub static OPS: &[OpDef] = &[/* one row per built-in op */];
+
+pub enum Op { Builtin(&'static OpDef), Ext(Arc<dyn CustomOpHandler>) }
+pub fn lookup(op: &str) -> Option<Op>; // a registered extension op wins over a built-in name
 ```
 
-`lib::run`, the matches in `server::Runtime::evaluate`, `ops::meta`, `ops::batch_product`, the `--compact` lists and the domain op lists read this table. `--help` and every `tool index` / `domain` / `describe` / `template` output is byte-identical to the previous binary (232 commands compared).
+- Dispatch (`server::Runtime`), validation, discovery, the CLI and batch planning resolve a name through `ops::lookup` and read the row; `lib::run` and `ops::find` are gone. Built-in and extension ops share one dispatch path.
+- Flags that only some executors can honour live inside those variants, so a row cannot ask for a preview from `Loader`, `Batch` or `Forma`.
+- `inspect`, `score` and `undo` are ordinary rows with an `Exec::Runtime` function.
+- Rules that were name compares are row fields: camera output (`start`, `calibrate-camera`), the metrics sidecar (`Sidecar::WithConfig` for `clip-edit`), nested-batch detection, batch default inheritance, hook fields.
+- Top-level path fields are listed once (`ops::INPUT_FIELDS`, `OTHER_PATH_FIELDS`) for `ops::resolve` and `validate::collect_input_paths`.
 
-Second half, not done:
+Adding an op is one row plus one schema definition, unless it needs one of the per-op rules below.
 
-- Op-specific rules in `batch.rs`, `validate.rs` and `jobs::planned` still compare op names. Move each to a field or a function on `OpDef` when it is next touched.
-- Extension ops are still looked up in `ext::ExtensionRegistry` before the table. One lookup that returns either kind gives built-in and extension ops the same dispatch path.
-- `inspect`, `score` and `undo` are dispatched by name inside `Exec::Runtime` because they need the model cache or the transaction log; an executor that receives the runtime context removes those names.
+Checked against the binary built before the refactoring: 452 commands (`--help`, every `tool index` / `domain` / `describe` / `template` output, every op and workflow as a dry run in an empty and a populated folder, batch plans, error cases) give the same stdout, stderr and exit code. Two differences exist outside valid built-in requests: an extension op named `job-*` is metered as a synchronous request (job control is decided by `Exec::JobControl`, not the name prefix), and `mode: "extract"` suppresses the metrics sidecar only for the op that has that mode (`root-motion`), which changes one error message for a schema-invalid batch step. An extension op registered under a built-in name is now the one validated, described and run everywhere; before, metadata and input checks used the built-in row.
 
-After that, adding an op is one row plus one schema definition.
+Left:
 
-Path fields follow the same idea: mark them in the schema (`"x-path": "in" | "out"`) and derive `ops::resolve` (27 hand-listed names at `src/ops.rs:513`), `validate::collect_input_paths` and batch dependency scanning from that mark.
+- About 35 name compares, each one op's own behaviour in one place, where a row field would not remove a branch: Forma hashing, product, exit code and `cwd` (`batch.rs`, `server.rs`, `jobs.rs`, `ops::resolve`); `shot` product paths, `tracks_only` and `png_seq`; where `score` sits in a batch; `trails`, `beat-detect`, `bake-maps`, `shape-diff` and `undo` special cases; the four job-control ops inside `jobs::Registry::control`. The `shot` ones go away with Stage 3.
+- `ops` ↔ `validate` and `ops` ↔ `server` import each other because rows point at the functions that implement them. Moving each rule function next to its op removes the first pair.
+- Nested path fields (`actors[]`, `clips[]`, VFX lists, `background.image` …) are still walked separately by `ops::resolve` and `validate::collect_input_paths`, and the two disagree on some of them: `resolve` alone handles output fields, `actions[]` and `mesh_sequence.pattern`; `collect_input_paths` alone handles the textures in `clips` / `actors` / `attach` / `cuts` and the media in VFX lists. Marking path fields in the schema (`"x-path": "in" | "out"`) and deriving both walks from the mark would settle it; it adds keys to the public schema, so it was not done here.
+- The index and domain cards list a name once, under the built-in domain, when an extension reuses it.
 
 ### Stage 3 — Typed `shot` request and downward-only types
 
@@ -243,9 +269,11 @@ impl ShotRequest {
 
 - `validate`, `jobs`, `film` and `server` take `&ShotRequest` instead of calling back into `shot`.
 - `View` and `NEAR` move from `shot.rs` to `render_types`, so `gpu::pipeline` no longer imports `shot`.
-- Inspect reporting (rig map, mesh health) moves out of `model.rs`, so the data type no longer imports `rig`, `mesh_health` and `tx`.
+- Done: inspect reporting (rig map, mesh health) moved to `src/inspect.rs` and the pose / hierarchy integrity checks moved from `tx` down to `model.rs`, so the data type no longer imports `rig`, `mesh_health` or `tx`.
 - `SceneSynthesisHook` keeps rewriting raw JSON before the parse; no extension change.
-- The same pattern is then applied to `score`, `clip-edit` and `silhouette-fit`, in that order of field count.
+- The same pattern is then applied to `score`, `clip-edit` and `silhouette-fit`, in that order of field count. `score` has a starting point: `quality::score_input::Setup::read` holds most of its request reads, and the `j["…"]` reads left in `quality.rs` move there first.
+
+Everything in this stage except the inspect move edits `src/shot.rs`. It was not started on `refactor/audit-2026-12` because `main` carried uncommitted work in `shot.rs`, `shot/frame_probe.rs`, `shot_beats.rs` and `anim_layers.rs` at the time; start it from a tree where that work is committed.
 
 ### Stage 4 — Scene IR and render backends
 
@@ -263,7 +291,7 @@ pub trait RenderBackend {
 }
 ```
 
-- `shot::execute` becomes the loop that wires these. `impl Frame` becomes `CpuBackend`; `build_gpu_shot_setup` and `prepare_gpu_frame` (about 900 lines of `shot.rs`) move behind `GlBackend`; `render_frame_inner` splits by pass.
+- `shot::execute` becomes the loop that wires these. `impl Frame` becomes `CpuBackend`; `build_gpu_shot_setup` and `prepare_gpu_frame` (about 900 lines of `shot.rs`) move behind `GlBackend`. Done ahead of the rest: `render_frame_inner` is split by pass (`src/gpu/pipeline/{lighting,geometry,overlay,post,readback}.rs`), each pass reading the frame through one `FrameCtx`.
 - The CPU/GPU fallback decision, now inside `execute`, becomes `supports()` and still reports `renderer_fallback`.
 - `render.rs` (`start`, `sheet`, `compare`, `trails`), `shell.rs`, `motion_sheet.rs` and `framing.rs` can build a `SceneFrame` instead of owning camera and raster setup.
 - Extension API v2, the one deliberate public change: `RenderPassHook` describes a pass (shader source, uniforms, stage) without touching `Gl`; the raw-`Gl` trait stays for one release. This is what allows a Metal backend on macOS or a path-traced CPU backend.
@@ -271,14 +299,14 @@ pub trait RenderBackend {
 
 ### Stage 5 — Layout the compiler can enforce
 
-- Directories by discovery domain plus `core/` (json, math, image, img_decode, model, buffers, noise, parallel), `platform/` (everything behind `cfg(target_os)`), `runtime/` (server, jobs, batch, autostart, tx) and `cli/` (argument parsing now in `lib.rs`, the autotune gate).
+- Directories by discovery domain plus `core/` (json, math, image, img_decode, model, buffers, noise, parallel), `platform/` (everything behind `cfg(target_os)`), `runtime/` (server, jobs, batch, autostart, tx) and `cli/` (argument parsing, now `src/cli.rs`, and the autotune gate).
 - Only if build time or layering still hurts after that: a Cargo workspace of path crates (`formframe-core`, `-mesh`, `-motion`, `-render`, `-runtime`, facade `formframe`). It keeps zero external crates, makes upward imports a compile error, and rebuilds only the touched crate instead of one 100k-line crate at `codegen-units = 1`.
 
 ### Independent items (any time)
 
 1. `media` module: one owner for ffmpeg / ffprobe lookup, safety flags, encoder choice and child tracking.
 2. Remove `build.rs`: embed `job.schema.json` as written and parse it once in `discovery::schema()`.
-3. Workflow templates and look presets as embedded JSON files; then `FORMFRAME_PRESETS_DIR` for user preset packs (carried over).
+3. Workflow templates and look presets as embedded JSON files: done (`src/templates/workflows.json`, `src/film/look_presets.json`; same output bytes as the code they replaced). Still open: `FORMFRAME_PRESETS_DIR` for user preset packs (carried over). The preset names are still hand-listed in the `job.schema.json` enum, `discovery.rs`, `AGENTS.md` and the READMEs.
 4. Publish per-platform binaries, including Forma for macOS and Linux (carried over), as CI release assets and stop committing `bin/formframe.exe`.
 5. Generate the op tables in `AGENTS.md`, the READMEs and `docs/ai` from `tool index`, or drop the counts from prose.
 
