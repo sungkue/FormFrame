@@ -664,7 +664,7 @@ fn render_passes_see_sim_time_and_actor_places_of_the_flight_track() {
         formframe::validate::request(&job).unwrap();
         formframe::shot::execute(&job, |p| Ok(Arc::new(Model::load(p)?))).unwrap();
     });
-    let (track, _) = formframe::ext::flight_anchor(&parse(flight.as_bytes()).unwrap()).unwrap();
+    let (track, _, _) = formframe::ext::flight_anchor(&parse(flight.as_bytes()).unwrap()).unwrap();
     let mut seen = seen.lock().unwrap().clone();
     seen.sort_by_key(|s| s.0);
     assert_eq!(
