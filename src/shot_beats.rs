@@ -354,7 +354,12 @@ pub struct Post {
 }
 
 pub struct Timeline {
+    /// Actor offset * rot_deg * scale; scale alone once a 6-DOF solve owns position and attitude.
     base: M,
+    /// `motion_6dof`: world translation of the solve frame (the actor offset).
+    origin: V,
+    /// `flight_6dof`: `(offset, scale)` placement taken on when shot attaches the solved anchor.
+    flight_frame: Option<(V, M)>,
     sources: Vec<Source>,
     beats: Vec<Beat>,
     motion_6dof: Option<crate::dynamics::solver6dof::Trajectory6Dof>,
@@ -399,12 +404,58 @@ pub fn root_bone(m: &Model) -> Option<usize> {
 fn default_loader(p: &Path) -> R<Arc<Model>> {
     Ok(Arc::new(Model::load(p)?))
 }
+/// The actor's `key` 6-DOF block with the actor `rot_deg` as its initial attitude: the solve
+/// owns the actor's rotation, so `rot_deg` seeds it instead of turning the solved frame.
+pub(crate) fn solver_spec(actor: &J, key: &str) -> R<J> {
+    let mut spec = actor[key].clone();
+    if actor["rot_deg"] != J::Null {
+        spec.obj()?;
+        if spec["rot_deg"] != J::Null {
+            return fail(&format!(
+                "{key}: give the initial attitude once, as the actor rot_deg or {key}.rot_deg"
+            ));
+        }
+        spec["rot_deg"] = actor["rot_deg"].clone();
+    }
+    Ok(spec)
+}
 impl Timeline {
     pub fn new(j: &J, m: &Model) -> R<Self> {
         Self::with_loader(j, m, &mut default_loader)
     }
     pub fn with_loader(j: &J, m: &Model, load: &mut dyn FnMut(&Path) -> R<Arc<Model>>) -> R<Self> {
-        let base = crate::assemble::transform(j)?.mat();
+        let place = crate::assemble::transform(j)?;
+        let (motion, flight) = (j["motion_6dof"] != J::Null, j["flight_6dof"] != J::Null);
+        if motion && flight {
+            return fail("an actor takes one 6-DOF solve: motion_6dof or flight_6dof, not both");
+        }
+        if (motion || flight) && j["inherit_state"] == J::Bool(true) {
+            return fail(
+                "inherit_state cannot re-anchor a motion_6dof/flight_6dof actor: the solve owns its world placement; copy the inherited root into motion_6dof.pos or flight_6dof.position instead",
+            );
+        }
+        if let Some(f) = ["mode", "bone"]
+            .into_iter()
+            .find(|f| j["motion_6dof"][*f] != J::Null)
+        {
+            return fail(&format!(
+                "motion_6dof.{f} is a clip-edit solve_6dof field; shot actors do not read it"
+            ));
+        }
+        // world = translate(offset) * solve(t) * scale; rot_deg is the solve's initial attitude (solver_spec).
+        let driven = (
+            place.t,
+            Tr {
+                s: place.s,
+                ..Tr::default()
+            }
+            .mat(),
+        );
+        let (origin, base) = if motion {
+            driven
+        } else {
+            (V::default(), place.mat())
+        };
         let initial = j["clip"].s().unwrap_or("@rest");
         let mut keys: Vec<(String, String)> = vec![(String::new(), initial.to_owned())];
         let mut sources = vec![Source {
@@ -542,10 +593,10 @@ impl Timeline {
             }
             Some(s)
         };
-        let motion_6dof = if j["motion_6dof"] != J::Null {
+        let motion_6dof = if motion {
             let fallback_dur = j["motion_6dof"]["duration_s"].opt_f(10.0)?;
             Some(crate::dynamics::solver6dof::solve(
-                &j["motion_6dof"],
+                &solver_spec(j, "motion_6dof")?,
                 24.0,
                 fallback_dur,
             )?)
@@ -557,6 +608,8 @@ impl Timeline {
         let rest = m.world(&m.rest);
         let mut tl = Self {
             base,
+            origin,
+            flight_frame: flight.then_some(driven),
             sources,
             beats,
             motion_6dof,
@@ -671,6 +724,18 @@ impl Timeline {
         .mat();
     }
     pub(crate) fn anchor_to(&mut self, anchor: crate::ext::WorldTransformFn) {
+        // Only shot attaches the solved flight; other ops keep the flight actor's static placement.
+        let anchor: crate::ext::WorldTransformFn = match self.flight_frame.take() {
+            Some((origin, base)) => {
+                self.base = base;
+                Arc::new(move |t| {
+                    let mut solved = anchor(t);
+                    solved.1 = solved.1 + origin;
+                    solved
+                })
+            }
+            None => anchor,
+        };
         self.anchor = Some(anchor);
     }
     fn anchored(&self, t: f64, place: M) -> M {
@@ -678,20 +743,32 @@ impl Timeline {
             .as_ref()
             .map_or(place, |anchor| anchor(t).mul(place))
     }
+    /// `base`, carried by the `motion_6dof` solve frame (translated by the actor offset) if any.
+    fn solved(&self, t: f64) -> M {
+        match &self.motion_6dof {
+            Some(m6) => {
+                let mut frame = m6.sample(t).mat().mul(self.base);
+                frame.1 = frame.1 + self.origin;
+                frame
+            }
+            None => self.base,
+        }
+    }
     pub fn bounds(&self, p: V, lo: &mut [f64; 3], hi: &mut [f64; 3]) {
         // shot.rs skips anchored actors unless every actor is anchored; then their frame-0 pose frames the shot
-        let base = self.anchored(0., self.base);
-        let mut include = |p: V| {
-            for (i, x) in base.pt(p).a().into_iter().enumerate() {
+        let base = self.anchored(0., self.solved(0.));
+        let mut include = |w: V| {
+            for (i, x) in w.a().into_iter().enumerate() {
                 lo[i] = lo[i].min(x);
                 hi[i] = hi[i].max(x);
             }
         };
-        include(p);
+        include(base.pt(p));
         if let Some(ref m6) = self.motion_6dof {
-            let r = p.len();
-            include(m6.bounds_min - V(r, r, r));
-            include(m6.bounds_max + V(r, r, r));
+            // The track box is in the solve frame, which the actor offset only translates.
+            let r = self.base.dir(p).len();
+            include(m6.bounds_min - V(r, r, r) + self.origin);
+            include(m6.bounds_max + V(r, r, r) + self.origin);
         }
         // The swept horizontal circle bounds every intermediate yaw, including crossfades.
         if self.beats.is_empty() {
@@ -702,7 +779,7 @@ impl Timeline {
         for x in [a[0] - r, b[0] + r] {
             for y in [a[1], b[1]] {
                 for z in [a[2] - r, b[2] + r] {
-                    include(V(x, p.1 + y, z));
+                    include(base.pt(V(x, p.1 + y, z)));
                 }
             }
         }
@@ -714,7 +791,7 @@ impl Timeline {
             .map_or(self.sources[0].clip.duration, |b| b.end);
         self.motion_6dof
             .as_ref()
-            .map_or(base_dur, |m6| m6.duration_s.max(base_dur))
+            .map_or(base_dur, |m6| (m6.t0 + m6.duration_s).max(base_dur))
     }
     pub fn quantize(&self, t: f64) -> f64 {
         match self.quant {
@@ -813,12 +890,7 @@ impl Timeline {
             morph
         };
         if self.beats.is_empty() {
-            let place = if let Some(ref m6) = self.motion_6dof {
-                self.base.mul(m6.sample(t).mat())
-            } else {
-                self.base
-            };
-            return (self.source_pose(m, 0, t), morph_of(0, t), place);
+            return (self.source_pose(m, 0, t), morph_of(0, t), self.solved(t));
         }
         let i = self.beats.partition_point(|b| b.start <= t);
         let mut first = i;
@@ -846,7 +918,7 @@ impl Timeline {
         }
         let mut morph = morph_of(id, time);
         if first == i {
-            return (pose, morph, self.base.mul(place.mat()));
+            return (pose, morph, self.solved(t).mul(place.mat()));
         }
         // Compose active fades in time order, in local bone space before forward kinematics.
         for index in first + 1..=i {
@@ -869,12 +941,7 @@ impl Timeline {
                 }
             }
         }
-        let place_m = if let Some(ref m6) = self.motion_6dof {
-            self.base.mul(m6.sample(t).mat()).mul(place.mat())
-        } else {
-            self.base.mul(place.mat())
-        };
-        (pose, morph, place_m)
+        (pose, morph, self.solved(t).mul(place.mat()))
     }
     fn apply_bounds_clamp(&self, m: &Model, pose: &[Tr], mut place: M) -> M {
         if let Some(ref bc) = self.bounds_clamp {
