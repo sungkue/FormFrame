@@ -402,6 +402,7 @@ fn post_ao_fog(
         );
         if let Some((fc, fa, fb, fd)) = film.fog {
             gl.u1i(progs.ao_fog, "u_has_fog", 1);
+            gl.u1i(progs.ao_fog, "u_fog_display", i32::from(!film.pbr));
             gl.u4f(progs.ao_fog, "u_fog_rgb_density", [fc[0], fc[1], fc[2], fd]);
             gl.u2f(progs.ao_fog, "u_fog_range", [fa, fb]);
         } else {
