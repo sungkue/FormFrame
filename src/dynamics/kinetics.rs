@@ -6,10 +6,7 @@ use crate::{
     math::*,
     model::{Model, World, side},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub struct JerkSpike {
@@ -498,11 +495,7 @@ fn parse_explicit_contacts(
     };
 
     if j["contacts"] != J::Null {
-        let doc = if let Ok(path) = j["contacts"].s() {
-            crate::read_json(Path::new(path))?
-        } else {
-            j["contacts"].clone()
-        };
+        let doc = crate::input_doc(j, "contacts")?;
         let mut parsed_any_container = false;
         for key in ["contact_spans", "contacts"] {
             if let Ok(map) = doc[key].obj() {

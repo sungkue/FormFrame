@@ -241,7 +241,7 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         m, &mut poses, &base, &w, &feet, &markers, root_id, fps, duration, into, from, automatic,
         preserve,
     );
-    let qa_cfg = crate::quality::params(j)?;
+    let qa_cfg = crate::input_doc(j, "config")?;
     let floor = qa_cfg["floor_y"].opt_f(lowest(m, &w))?;
     let mut qa = obj([("fps", J::Num(fps)), ("floor_y", J::Num(floor))]);
     if let Some(count) = tell {
@@ -403,12 +403,35 @@ struct MotionSource {
     srcfps: f64,
     rig_info: J,
 }
+/// JSON tracks: the documented `{"joints":{..}}` layout, or legacy per-frame rows `[{name:[x,y,z]}, ...]`.
+fn json_tracks(meta: &J) -> R<Tracks> {
+    if let J::Arr(frames) = meta {
+        let mut t = Tracks::new();
+        let first = frames.first().ok_or("empty tracks")?.obj()?;
+        for name in first.keys() {
+            t.insert(
+                name.clone(),
+                frames
+                    .iter()
+                    .map(|fr| point(&fr[name.as_str()]))
+                    .collect::<R<_>>()?,
+            );
+        }
+        return Ok(t);
+    }
+    crate::tracks::check(meta, 3..=3)?;
+    meta["joints"]
+        .obj()?
+        .iter()
+        .map(|(k, v)| Ok((k.clone(), v.items()?.iter().map(point).collect::<R<_>>()?)))
+        .collect()
+}
 fn load_motion(m: &Model, j: &J) -> R<MotionSource> {
     let automatic = j["mapping"] == J::Null;
     let mut cfg = if automatic {
         obj([])
     } else {
-        crate::read_json(Path::new(j["mapping"].s()?))?
+        crate::input_doc(j, "mapping")?
     };
     let path = Path::new(j["tracks"].s()?);
     let bytes = read_file(path, 24 << 20)?;
@@ -425,27 +448,11 @@ fn load_motion(m: &Model, j: &J) -> R<MotionSource> {
             },
         )?
     } else {
-        meta = parse(&bytes)?;
-        if let J::Arr(frames) = &meta {
-            let mut t = Tracks::new();
-            let first = frames.first().ok_or("empty tracks")?.obj()?;
-            for name in first.keys() {
-                t.insert(
-                    name.clone(),
-                    frames
-                        .iter()
-                        .map(|fr| point(&fr[name.as_str()]))
-                        .collect::<R<_>>()?,
-                );
-            }
-            t
-        } else {
-            meta["joints"]
-                .obj()?
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), v.items()?.iter().map(point).collect::<R<_>>()?)))
-                .collect::<R<_>>()?
-        }
+        let named = |e: Box<dyn std::error::Error + Send + Sync>| {
+            format!("tracks: {}: {e}", path.display())
+        };
+        meta = parse(&bytes).map_err(named)?;
+        json_tracks(&meta).map_err(named)?
     };
     drop(bytes);
     let n = tracks.values().next().ok_or("no joints")?.len();
@@ -541,11 +548,7 @@ fn map_time(j: &J, meta: &J, tracks: &Tracks, n: usize, srcfps: f64, fps: f64) -
         if span[1] >= n {
             return fail("source_range outside track");
         }
-        let timing = if let Ok(p) = j["timing"].s() {
-            crate::read_config(Path::new(p))?
-        } else {
-            j["timing"].clone()
-        };
+        let timing = crate::input_doc(j, "timing")?;
         let tell_frames = (timing["tell_s"].f()? * fps).round() as usize;
         tell = Some(tell_frames);
         let (onset, hit, info) = crate::observation::event(

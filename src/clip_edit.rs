@@ -577,7 +577,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         }
         applied.push(st("loop_blend"));
     }
-    let unit_cm = 100. * crate::quality::params(j)?["meters_per_unit"].opt_f(1.)?;
+    let unit_cm = 100. * crate::input_doc(j, "config")?["meters_per_unit"].opt_f(1.)?;
     let auto = j["auto_apply_safe"] == J::Bool(true);
     let bake_keys = j["bake_to_clip"] == J::Bool(true);
     if auto && j["verify_with_gate"] != J::Bool(true) {
@@ -590,7 +590,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let tolerance = if j["compress_tol_deg"] != J::Null {
         let deg = j["compress_tol_deg"].f()?;
         let meters = j["compress_tol_m"].opt_f(0.001)?;
-        let units = crate::quality::params(j)?["meters_per_unit"]
+        let units = crate::input_doc(j, "config")?["meters_per_unit"]
             .opt_f(qa["meters_per_unit"].opt_f(1.)?)?;
         if deg < 0. || meters < 0. || units <= 0. {
             return fail("invalid compression tolerance or units");

@@ -950,7 +950,7 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
     assert "new version" in send(manifest,False)
     help_text=subprocess.check_output([EXE,"--help"],encoding="utf8")
     assert "triangulate" in help_text and "serve" in help_text
-    assert "source_range" in json.loads(subprocess.check_output([EXE,"retarget","--help"]))["properties"]
+    assert "source_range" in json.loads(subprocess.check_output([EXE,"retarget","--schema"]))["properties"]
     edit={**rt,"tracks":"tracks.json","source_range":[1,5],"cut":[[2,2],[4,4]],"retime":[[1,0],[3,2],[5,4]],"calib_frames":[1,2],"rotation_sigma":1.2,"hit_frame":2,"idle_in_s":0.01,"idle_from_s":0.09,"output":"edited.glb"}
     e=send(edit)
     assert e["source_frames"]==[1,3,3,5,5] and e["source_contact_frames"]==[1,3,3,5,5]
@@ -1761,7 +1761,7 @@ def wave_twelve(folder,send):
 
 
 def wave_thirteen(folder, send):
-    help_schema=json.loads(subprocess.check_output([EXE,"shot","--help"]))
+    help_schema=json.loads(subprocess.check_output([EXE,"shot","--schema"]))
     assert help_schema==json.loads((Path(__file__).resolve().parents[1]/"job.schema.json").read_text(encoding="utf8"))["$defs"]["op_shot"]
     def frame(path):
         data = (folder/path).read_bytes()

@@ -360,7 +360,7 @@ pub struct Reference {
 }
 impl Reference {
     pub fn read(j: &J, n: usize, fps: f64, align: bool) -> R<Self> {
-        let cams = crate::stages::doc(j, "cameras")?;
+        let cams = crate::input_doc(j, "cameras")?;
         let qa = j["op"].s().ok() == Some("score");
         let s = j[if qa { "silhouette_size" } else { "work_size" }].opt_u(96)?;
         let selected = &j[if qa { "silhouette_panels" } else { "panels" }];
