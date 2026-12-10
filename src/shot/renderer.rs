@@ -32,14 +32,23 @@ impl Renderer {
                         .any(|(_, sp)| sp.as_ref().is_some_and(|p| p.has_custom_shaders()))
                 })
         });
-        // auto waits for a busy GPU when the scene cannot render on CPU, and for sequences and videos,
-        // where the CPU fallback costs far more than the wait; a still falls back at once
-        let waits_for_gpu = needs_gpu_custom_shader
-            || scene.actors.iter().any(|a| a.shell_meta.is_some())
-            || matches!(
-                plan.frames,
-                Some(Frames::Sequence { .. } | Frames::Video(_))
-            );
+        // auto waits without limit for a busy GPU when the scene cannot render on CPU; it waits up to
+        // FORMFRAME_GPU_WAIT_S (default 60 s) for sequences, videos, 720p+ and heavy scenes, where the
+        // CPU fallback costs far more than the wait; a small plain still falls back at once
+        let must_gpu =
+            needs_gpu_custom_shader || scene.actors.iter().any(|a| a.shell_meta.is_some());
+        let waits_for_gpu = matches!(
+            plan.frames,
+            Some(Frames::Sequence { .. } | Frames::Video(_))
+        ) || sw * sh >= 1280 * 720
+            || scene.film.atmosphere.is_some()
+            || scene.terrain_built.is_some()
+            || !scene.instance_groups.is_empty()
+            || j["vfx_particles"] != J::Null;
+        let gpu_wait_s = std::env::var("FORMFRAME_GPU_WAIT_S")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(60);
         let cpu = |reason: String| Self::Cpu {
             fallback: Some(reason),
         };
@@ -55,12 +64,15 @@ impl Renderer {
             match renderer_mode {
                 RendererMode::Cpu => Self::Cpu { fallback: None },
                 RendererMode::Auto => {
-                    let lease = if waits_for_gpu {
+                    let lease = if must_gpu {
                         Some(crate::gpu::lease_gpu())
+                    } else if waits_for_gpu {
+                        crate::gpu::lease_gpu_within(std::time::Duration::from_secs(gpu_wait_s))
                     } else {
                         crate::gpu::try_lease_gpu()
                     };
                     match lease.map(|l| (l, crate::gpu::probe())) {
+                        None if waits_for_gpu => cpu(format!("GPU busy for {gpu_wait_s} s")),
                         None => cpu("GPU busy with another shot".into()),
                         Some((lease, Ok(caps))) => {
                             if sw.max(sh) > caps.max_tex_size {

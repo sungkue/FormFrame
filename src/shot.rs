@@ -3232,7 +3232,7 @@ impl Drop for Movie {
 impl Movie {
     fn open(p: &Path, j: &J, w: usize, h: usize, fps: f64, audio: bool, codec: &[&str]) -> R<Self> {
         let out = Output::new(p)?;
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(crate::render_types::ffmpeg());
         cmd.args([
             "-nostdin",
             "-v",

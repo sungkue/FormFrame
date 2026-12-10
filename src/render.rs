@@ -1130,7 +1130,7 @@ fn compare(
     let mut replay = crate::replay::Replay::new()?;
     let temp = Output::new(out)?;
     let encoder = codec(j["codec"].s().unwrap_or("mpeg4"))?;
-    let mut enc = Command::new("ffmpeg")
+    let mut enc = Command::new(crate::render_types::ffmpeg())
         .args([
             "-hide_banner",
             "-loglevel",

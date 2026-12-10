@@ -861,7 +861,7 @@ fn box_support_no_penetration() {
 #[test]
 fn describe_schema() {
     let out = Command::new(bin())
-        .args(["tool", "describe", "--op", "clip-edit", "--json"])
+        .args(["tool", "describe", "--op", "clip-edit", "--full", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success());

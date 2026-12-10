@@ -174,11 +174,17 @@ fn write_frame<T: Write>(f: &mut T, j: &J) -> R<()> {
 pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
     let name = pipe_name(opts.pipe)?;
     let mut conn = None;
+    let mut denied = 0;
     for _ in 0..=64 {
         match OpenOptions::new().read(true).write(true).open(&name) {
             Ok(f) => {
                 conn = Some(f);
                 break;
+            }
+            // ACCESS_DENIED shows up briefly while the server is creating its next pipe instance.
+            Err(e) if e.raw_os_error() == Some(5) && denied < 16 => {
+                std::thread::sleep(std::time::Duration::from_millis(crate::contract_types::backoff_ms(denied)));
+                denied += 1;
             }
             Err(e) if e.raw_os_error() == Some(231) => {
                 if unsafe { WaitNamedPipeW(wide(&name).as_ptr(), 30000) } == 0 {
@@ -845,6 +851,12 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_backoff_doubles_from_5_ms_and_caps_at_40() {
+        let seq: Vec<u64> = (0..8).map(crate::contract_types::backoff_ms).collect();
+        assert_eq!(seq, [5, 10, 20, 40, 40, 40, 40, 40]);
+        assert_eq!(crate::contract_types::backoff_ms(u32::MAX), 40);
+    }
     #[test]
     fn an_extension_op_with_a_builtin_name_replaces_the_builtin() -> R<()> {
         struct Sample;

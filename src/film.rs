@@ -228,7 +228,7 @@ impl Film {
             }
             c @ J::Arr(_) => gradient = Some([color(c)?; 2]),
             b @ J::Obj(_) if b["image"] != J::Null => {
-                let mut child = Command::new("ffmpeg")
+                let mut child = Command::new(crate::render_types::ffmpeg())
                     .args([
                         "-nostdin",
                         "-v",

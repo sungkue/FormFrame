@@ -254,7 +254,7 @@ pub fn execute(j: &J) -> R<J> {
     if duration <= 0. {
         return fail("max_duration_s must be positive");
     }
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(crate::render_types::ffmpeg())
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(Path::new(j["audio"].s()?))
         .args([

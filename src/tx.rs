@@ -417,15 +417,7 @@ impl TxStore {
             .iter()
             .filter(|e| e.target_output.parent().is_some_and(|p| p == canon_dir))
             .collect();
-        let jpath = journal_path_for_dir(dir);
-        if let Some(p) = jpath.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        let payload = encode_journal(&dir_entries);
-        let tmp = jpath.with_extension(format!("tmp.{}", std::process::id()));
-        if fs::write(&tmp, payload).is_ok() {
-            let _ = fs::rename(&tmp, &jpath);
-        }
+        let _ = crate::contract_types::atomic_write(&journal_path_for_dir(dir), &encode_journal(&dir_entries));
     }
 
     pub fn find_rollback_chain(

@@ -185,21 +185,11 @@ fn digest(job: &J) -> R<String> {
         && !shot_still_without_ffmpeg
         && (op != "trails" || job["video"] != J::Null)
     {
-        let exes = if cfg!(windows) {
-            ["ffmpeg.exe", "ffprobe.exe"]
-        } else {
-            ["ffmpeg", "ffprobe"]
-        };
-        for exe in exes {
-            if op == "beat-detect" && exe.starts_with("ffprobe") {
-                continue;
-            }
-            let paths = std::env::var_os("PATH").unwrap_or_default();
-            if let Some(p) = std::env::split_paths(&paths)
-                .map(|d| d.join(exe))
-                .find(|p| p.is_file())
-            {
-                hash.add(hash_file(&p)?.as_bytes())?
+        let ffprobe = (op != "beat-detect").then(crate::render_types::ffprobe);
+        for exe in std::iter::once(crate::render_types::ffmpeg()).chain(ffprobe) {
+            // a bare "ffmpeg" fallback (none on PATH) is not a file and adds nothing
+            if exe.is_file() {
+                hash.add(hash_file(exe)?.as_bytes())?
             }
         }
     }

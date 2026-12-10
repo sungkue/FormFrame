@@ -55,6 +55,20 @@ pub(crate) fn try_lease_gpu() -> Option<GpuLease> {
     }
 }
 
+/// Waits up to `limit` for the lease; std's Mutex has no timed lock, so this polls.
+pub(crate) fn lease_gpu_within(limit: std::time::Duration) -> Option<GpuLease> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(lease) = try_lease_gpu() {
+            return Some(lease);
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RendererMode {
     Cpu,

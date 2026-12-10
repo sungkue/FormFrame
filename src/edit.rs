@@ -2,7 +2,7 @@ use crate::{Output, R, fail, json::*, system::child_output};
 use std::{io::Write, path::Path, process::Command};
 
 fn probe(path: &str) -> R<J> {
-    let out = child_output(Command::new("ffprobe").args([
+    let out = child_output(Command::new(crate::render_types::ffprobe()).args([
         "-v",
         "error",
         "-show_entries",
@@ -189,7 +189,7 @@ impl Graph {
 pub fn execute(j: &J) -> R<J> {
     let clips = j["clips"].items()?;
     let tracks = j["audio_tracks"].list()?;
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(crate::render_types::ffmpeg());
     cmd.args(["-nostdin", "-v", "error", "-filter_complex_threads", "1"]);
     let mut media = vec![];
     for (item, key) in clips
