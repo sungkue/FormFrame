@@ -50,6 +50,7 @@ pub(super) fn report(
         ("width", num(w)),
         ("height", num(h)),
         ("passes", arr(names.iter().map(|n| st(n)))),
+        ("background_source", st(&film.background_source.label())),
         (
             "outputs",
             match &plan.frames {
