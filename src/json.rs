@@ -143,16 +143,31 @@ impl J {
             _ => inline,
         }
     }
+    /// Every number as the value it holds: files, IPC frames, hashes.
     pub fn dump(&self) -> String {
         let mut s = String::new();
-        self.encode(&mut s);
+        self.encode(&mut s, false);
         s
     }
-    fn encode(&self, s: &mut String) {
+    /// The text of a reply, read by an LLM: a non-integer at 6 significant digits in its shortest
+    /// form (`0.5`, `1.7e-6`), -0 as 0; an integer (id, frame, count, bytes) exact. Under an
+    /// `adjusted` key every number stays exact, so a `got` never prints equal to its `used`.
+    pub fn reply_text(&self) -> String {
+        let mut s = String::new();
+        self.encode(&mut s, true);
+        s
+    }
+    fn encode(&self, s: &mut String, round: bool) {
         use std::fmt::Write;
         match self {
             Self::Null => s.push_str("null"),
             Self::Bool(x) => s.push_str(if *x { "true" } else { "false" }),
+            Self::Num(x) if round && x.fract() != 0. => {
+                let x: f64 = format!("{x:.5e}").parse().unwrap_or(*x);
+                let (plain, sci) = (format!("{x}"), format!("{x:e}"));
+                s.push_str(if sci.len() < plain.len() { &sci } else { &plain })
+            }
+            Self::Num(x) if round => write!(s, "{}", x + 0.).unwrap(),
             Self::Num(x) => write!(s, "{x}").unwrap(),
             Self::Str(x) => {
                 s.push('"');
@@ -175,7 +190,7 @@ impl J {
                     if i > 0 {
                         s.push(',')
                     }
-                    v.encode(s)
+                    v.encode(s, round)
                 }
                 s.push(']')
             }
@@ -185,9 +200,9 @@ impl J {
                     if i > 0 {
                         s.push(',')
                     }
-                    st(k).encode(s);
+                    st(k).encode(s, false);
                     s.push(':');
-                    v.encode(s)
+                    v.encode(s, round && k != "adjusted")
                 }
                 s.push('}')
             }

@@ -37,8 +37,9 @@ fn shot(dir: &Path, model: &str, name: &str, extra: &str) -> (bool, J, Vec<u8>) 
 }
 
 fn warnings(reply: &J) -> Vec<String> {
+    // an empty list is left out of the reply
     let w = &reply["metrics"]["warnings"];
-    w.items()
+    w.list()
         .unwrap()
         .iter()
         .map(|x| x.s().unwrap().to_owned())
