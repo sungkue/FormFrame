@@ -78,11 +78,13 @@ pub fn sun_direction(elev_deg: f32, azim_deg: f32) -> [f32; 3] {
 
 impl AtmosphereConfig {
     pub fn parse(j: &J) -> R<Option<Self>> {
-        if *j == J::Null {
+        let Some(j) = crate::film::configured(j) else {
             return Ok(None);
-        }
+        };
         if !matches!(j, J::Obj(_)) {
-            return fail("atmosphere must be an object");
+            return fail(
+                "atmosphere must be an object, or false to turn a preset's atmosphere off",
+            );
         }
         let sun_elevation_deg = j["sun_elevation_deg"].opt_f(15.0)?;
         let sun_azimuth_deg = j["sun_azimuth_deg"].opt_f(-145.0)?;

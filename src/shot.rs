@@ -3340,6 +3340,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     // extension scene synthesis runs before anything reads terrain/instances/actors
     let synthesized = crate::ext::synthesize_scene(j)?;
     let j = synthesized.as_ref().unwrap_or(j);
+    let preset = j["look_preset"].clone();
     let j = crate::film::apply_look_preset(j)?;
     let j = j.as_ref();
     let inherited = crate::shot_world::inherit_job(j)?;
@@ -3398,7 +3399,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &lighting,
         track_files.sealed,
     )?;
-    report::report(
+    let mut result = report::report(
         j,
         &scene,
         &world,
@@ -3410,7 +3411,11 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &rendered,
         &track_files.result,
         &world_files.result,
-    )
+    )?;
+    if preset != J::Null {
+        result["preset_applied"] = preset;
+    }
+    Ok(result)
 }
 struct ShotStaticMap {
     actors: Vec<Vec<usize>>,
