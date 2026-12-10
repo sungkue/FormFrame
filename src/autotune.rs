@@ -52,8 +52,8 @@ pub(crate) struct GateOpts {
     pub pick_cell: Option<usize>,
     /// `--explore a[,b]` / `formframe explore a[,b] JOB.json`: sweep these params now, without cold renders first.
     pub explore: Option<Vec<String>>,
-    /// `--no-autotune` (or `FORMFRAME_NO_AUTOTUNE=1`): plain render, no ledger, probe or auto sweep.
-    pub no_autotune: bool,
+    /// `--autotune` (or `FORMFRAME_AUTOTUNE=1`): ledger verdicts, auto sweep and probe on repeated renders. Default is a plain render.
+    pub autotune: bool,
 }
 
 /// Ledger, sheets and checkpoints live outside the working folder: `FORMFRAME_AUTOTUNE_DIR`, else `<temp>/formframe-autotune`.
@@ -275,7 +275,7 @@ fn gate(
         }
         Ok(())
     };
-    if opts.explore.is_none() && (opts.no_autotune || env_flag("FORMFRAME_NO_AUTOTUNE")) {
+    if opts.explore.is_none() && !(opts.autotune || env_flag("FORMFRAME_AUTOTUNE")) {
         let mut res = send(job)?;
         export(&mut res)?;
         return Ok(res);
@@ -855,7 +855,6 @@ mod tests {
         };
         let mut opts = GateOpts {
             scope: Some("plume".into()),
-            no_autotune: true,
             ..Default::default()
         };
         run(&shot_to(&out), None, &opts, &mut send).unwrap();
@@ -879,7 +878,6 @@ mod tests {
         std::fs::write(&out, "old").unwrap();
         let opts = GateOpts {
             is_final: true,
-            no_autotune: true,
             ..Default::default()
         };
         let mut failing = |_: &J| -> R<J> { fail("render failed") };
