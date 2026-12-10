@@ -1150,7 +1150,7 @@ fn workflows() -> &'static J {
     })
 }
 
-/// Generates ready-to-edit JSON templates for curated workflows or any of the 40 ops.
+/// Generates ready-to-edit JSON templates for curated workflows or any of the 41 ops.
 pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
     let target = name.unwrap_or("list");
     if target == "list" {

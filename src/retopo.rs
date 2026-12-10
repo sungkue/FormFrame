@@ -531,7 +531,8 @@ impl Geometry {
             .map(|&[a, b, c]| (self.p[b] - self.p[a]).cross(self.p[c] - self.p[a]))
             .collect();
         let face_unit: Vec<V> = face_n.iter().map(|n| n.unit()).collect();
-        let mut incident = vec![Vec::<usize>::new(); self.p.len()];
+        let old_len = self.p.len();
+        let mut incident = vec![Vec::<usize>::new(); old_len];
         let mut edge_faces = BTreeMap::<(usize, usize), Vec<usize>>::new();
         for (fi, &tri) in self.f.iter().enumerate() {
             for k in 0..3 {
@@ -541,7 +542,18 @@ impl Geometry {
                 edge_faces.entry((a.min(b), a.max(b))).or_default().push(fi);
             }
         }
-        let old_len = self.p.len();
+        let mut vert_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); old_len];
+        for (&(ea, eb), faces) in &edge_faces {
+            for idx_a in 0..faces.len() {
+                for idx_b in (idx_a + 1)..faces.len() {
+                    let pair = (faces[idx_a], faces[idx_b]);
+                    vert_edges[ea].push(pair);
+                    if eb != ea {
+                        vert_edges[eb].push(pair);
+                    }
+                }
+            }
+        }
         let mut split_normals = vec![V::default(); old_len];
         for v in 0..old_len {
             let inc = &incident[v];
@@ -553,20 +565,12 @@ impl Geometry {
                 inc_pos.insert(fi, li);
             }
             let mut adj = vec![Vec::<usize>::new(); inc.len()];
-            for (&(ea, eb), faces) in &edge_faces {
-                if ea == v || eb == v {
-                    for idx_a in 0..faces.len() {
-                        for idx_b in (idx_a + 1)..faces.len() {
-                            let fa = faces[idx_a];
-                            let fb = faces[idx_b];
-                            if face_unit[fa].dot(face_unit[fb]) >= crease_cos
-                                && let (Some(&la), Some(&lb)) = (inc_pos.get(&fa), inc_pos.get(&fb))
-                            {
-                                adj[la].push(lb);
-                                adj[lb].push(la);
-                            }
-                        }
-                    }
+            for &(fa, fb) in &vert_edges[v] {
+                if face_unit[fa].dot(face_unit[fb]) >= crease_cos
+                    && let (Some(&la), Some(&lb)) = (inc_pos.get(&fa), inc_pos.get(&fb))
+                {
+                    adj[la].push(lb);
+                    adj[lb].push(la);
                 }
             }
             let mut visited = vec![false; inc.len()];
@@ -1739,4 +1743,52 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ("mesh_health_before", health_before.to_json()),
         ("mesh_health", health_after.to_json()),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_crease_normals_splits_manifold_and_non_manifold_creases() {
+        // Two coplanar +Z triangles (f0, f1) sharing smooth edge (0,2) and a third 90-deg +Y
+        // fin triangle (f2) also attached to edge (0,1) creating a 3-face non-manifold edge (0,1):
+        //   f0: (0, 1, 2) normal +Z
+        //   f1: (0, 2, 3) normal +Z
+        //   f2: (0, 1, 4) normal +Y (orthogonal to +Z)
+        let mut g = Geometry {
+            p: vec![
+                V(0.0, 0.0, 0.0),
+                V(1.0, 0.0, 0.0),
+                V(1.0, 1.0, 0.0),
+                V(0.0, 1.0, 0.0),
+                V(0.0, 0.0, -1.0),
+            ],
+            f: vec![[0, 1, 2], [0, 2, 3], [0, 1, 4]],
+            attrs: vec![],
+            skin: vec![
+                vec![(0, 0.75), (1, 0.25)],
+                vec![(0, 0.25), (1, 0.75)],
+                vec![(1, 1.0)],
+                vec![(0, 1.0)],
+                vec![(0, 0.5), (1, 0.5)],
+            ],
+            normals: vec![],
+        };
+        g.apply_crease_normals(45.0_f64.to_radians().cos());
+
+        // Vertices 0 and 1 each see two normal clusters (+Z from f0/f1 vs +Y from f2) -> 2 splits -> 7 verts
+        assert_eq!(g.p.len(), 7);
+        assert_eq!(g.normals.len(), 7);
+        assert_eq!(g.skin.len(), 7);
+        // f0 and f1 stay connected across smooth edge (0,2) and share vertex 0 with +Z normal
+        assert_eq!(g.f[0][0], 0);
+        assert_eq!(g.f[1][0], 0);
+        assert_ne!(g.f[2][0], 0);
+        assert_ne!(g.f[2][1], 1);
+        assert!((g.normals[0].2 - 1.0).abs() < 1e-9);
+        assert!((g.normals[g.f[2][0]].1 - 1.0).abs() < 1e-9);
+        assert_eq!(g.skin[g.f[2][0]], vec![(0, 0.75), (1, 0.25)]);
+        assert_eq!(g.skin[g.f[2][1]], vec![(0, 0.25), (1, 0.75)]);
+    }
 }

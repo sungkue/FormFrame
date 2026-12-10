@@ -78,6 +78,7 @@ pub struct ActorProxy {
 
 pub struct FrameCameraSample {
     pub frame: usize,
+    pub source_frame: usize,
     pub view: View,
     pub cut_before: bool,
 }
@@ -289,7 +290,7 @@ pub fn analyze_shot(
     for sample in views {
         let f = sample.frame;
         let view = &sample.view;
-        let sim_t = clock.at(f as f64 / fps.max(1.0));
+        let sim_t = clock.at(sample.source_frame as f64 / fps.max(1.0));
 
         let mut worlds = Vec::with_capacity(actors.len());
         for (m, tl) in actors {
@@ -373,6 +374,10 @@ pub fn analyze_shot(
         }
 
         // 2. Landmark & Weapon-Tip Out-of-Frame Spans
+        if sample.cut_before {
+            oob_spans.extend(std::mem::take(&mut oob_active).into_values());
+            pen_spans.extend(std::mem::take(&mut pen_active).into_values());
+        }
         let mut frame_oob_keys = Vec::new();
         for (a_idx, proxy) in proxies.iter().enumerate() {
             let (w_a, p_a) = &worlds[a_idx];
@@ -618,8 +623,13 @@ pub fn analyze_shot(
             .max_by(|a, b| a.max_overshoot.total_cmp(&b.max_overshoot))
             .unwrap();
         let pull_scale = (1.0 + worst.max_overshoot * 2.1 + 0.12).clamp(1.12, 3.0);
-        let cur_dist = views[0].view.focus;
-        let cur_fov = views[0].view.fov;
+        let view = &views
+            .iter()
+            .find(|s| s.frame == worst.start)
+            .unwrap_or(&views[0])
+            .view;
+        let cur_dist = view.focus;
+        let cur_fov = view.fov;
         patches.push(obj([
             ("op", st("shot")),
             (
@@ -650,9 +660,14 @@ pub fn analyze_shot(
         let patch = if floor_hit {
             obj([("camera", obj([("pitch_deg", J::Num(8.0))]))])
         } else {
+            let view = &views
+                .iter()
+                .find(|s| s.frame == first.start)
+                .unwrap_or(&views[0])
+                .view;
             obj([(
                 "camera",
-                obj([("distance", J::Num(round4(views[0].view.focus + 0.8)))]),
+                obj([("distance", J::Num(round4(view.focus + 0.8)))]),
             )])
         };
         patches.push(obj([
@@ -957,6 +972,7 @@ pub(crate) fn compute_views_for_spec(
 
         out.push(FrameCameraSample {
             frame: f,
+            source_frame: f,
             view,
             cut_before: f > start && (step_cut || angle_cut),
         });

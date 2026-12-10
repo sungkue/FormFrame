@@ -30,21 +30,23 @@ fn horizontal_dir(v: V) -> V {
     V(v.0, 0.0, v.2).unit()
 }
 
-fn detect_symmetry_x(verts: &[V], lo: V, hi: V) -> f64 {
-    let span_x = (hi.0 - lo.0).max(1e-4);
-    let mid = 0.5 * (lo.0 + hi.0);
+fn detect_symmetry_origin(verts: &[V], lo: V, hi: V, lat: V) -> V {
+    let mid = (lo + hi) * 0.5;
+    let span = hi - lo;
+    let span_lat = (span.0 * lat.0.abs() + span.2 * lat.2.abs()).max(1e-4);
     if verts.len() < 4 {
         return mid;
     }
     let step = (verts.len() / 256).max(1);
     let sample: Vec<V> = verts.iter().copied().step_by(step).take(256).collect();
-    let mut best_x = mid;
+    let mut best_off = 0.0_f64;
     let mut best_score = f64::INFINITY;
     for k in -5i32..=5 {
-        let sx = mid + (k as f64) * 0.015 * span_x;
+        let off = (k as f64) * 0.015 * span_lat;
+        let origin = mid + lat * off;
         let mut err = 0.0;
         for &p in &sample {
-            let mirrored = V(2.0 * sx - p.0, p.1, p.2);
+            let mirrored = p - lat * (2.0 * (p - origin).dot(lat));
             let mut min_d2 = f64::INFINITY;
             for &q in &sample {
                 let d = q - mirrored;
@@ -56,13 +58,13 @@ fn detect_symmetry_x(verts: &[V], lo: V, hi: V) -> f64 {
             err += min_d2.sqrt();
         }
         if err + 1e-9 < best_score
-            || ((err - best_score).abs() <= 1e-9 && (sx - mid).abs() < (best_x - mid).abs())
+            || ((err - best_score).abs() <= 1e-9 && off.abs() < best_off.abs())
         {
             best_score = err;
-            best_x = sx;
+            best_off = off;
         }
     }
-    best_x
+    mid + lat * best_off
 }
 
 fn opposite_name(name: &str) -> Option<String> {
@@ -81,7 +83,7 @@ fn opposite_name(name: &str) -> Option<String> {
     None
 }
 
-fn parse_landmarks(j: &J, lo: V, hi: V, sym_x: f64) -> R<BTreeMap<String, V>> {
+fn parse_landmarks(j: &J, lo: V, hi: V, sym_origin: V, lat: V) -> R<BTreeMap<String, V>> {
     let mut out = BTreeMap::new();
     if j["landmarks"] == J::Null {
         return Ok(out);
@@ -112,7 +114,7 @@ fn parse_landmarks(j: &J, lo: V, hi: V, sym_x: f64) -> R<BTreeMap<String, V>> {
                 && !out.contains_key(&opp)
             {
                 let p = out[&k];
-                out.insert(opp, V(2.0 * sym_x - p.0, p.1, p.2));
+                out.insert(opp, p - lat * (2.0 * (p - sym_origin).dot(lat)));
             }
         }
     }
@@ -131,7 +133,7 @@ fn band_centroid(verts: &[V], y_lo: f64, y_hi: f64, filter: impl Fn(V) -> bool) 
     (count > 0).then(|| sum * (1.0 / count as f64))
 }
 
-fn detect_crotch_y(verts: &[V], lo: V, height: f64, sym_x: f64, torso_hw: f64) -> f64 {
+fn detect_crotch_y(verts: &[V], lo: V, height: f64, sym_origin: V, lat: V, torso_hw: f64) -> f64 {
     let slices = 24usize;
     let y_start = lo.1 + 0.15 * height;
     let y_end = lo.1 + 0.56 * height;
@@ -149,14 +151,15 @@ fn detect_crotch_y(verts: &[V], lo: V, height: f64, sym_x: f64, torso_hw: f64) -
         let mut has_center = false;
         for &v in verts {
             if v.1 >= a && v.1 <= b {
-                if v.0 > sym_x + 0.002 {
-                    l_min = l_min.min(v.0);
+                let dl = (v - sym_origin).dot(lat);
+                if dl > 0.002 {
+                    l_min = l_min.min(dl);
                     any_l = true;
-                } else if v.0 < sym_x - 0.002 {
-                    r_max = r_max.max(v.0);
+                } else if dl < -0.002 {
+                    r_max = r_max.max(dl);
                     any_r = true;
                 }
-                if (v.0 - sym_x).abs() <= gap_tol * 0.5 {
+                if dl.abs() <= gap_tol * 0.5 {
                     has_center = true;
                 }
             }
@@ -176,7 +179,7 @@ fn generate_humanoid(
     verts: &[V],
     lo: V,
     hi: V,
-    sym_x: f64,
+    sym_origin: V,
     front: V,
     landmarks: &BTreeMap<String, V>,
 ) -> Vec<BoneDef> {
@@ -187,7 +190,7 @@ fn generate_humanoid(
     let mut torso_abs_x = Vec::new();
     for &v in verts {
         if v.1 >= lo.1 + 0.56 * h && v.1 <= lo.1 + 0.72 * h {
-            torso_abs_x.push((v.0 - sym_x).abs());
+            torso_abs_x.push((v - sym_origin).dot(lat).abs());
         }
     }
     torso_abs_x.sort_by(f64::total_cmp);
@@ -199,22 +202,27 @@ fn generate_humanoid(
         0.12 * h
     };
 
-    let crotch_y = detect_crotch_y(verts, lo, h, sym_x, torso_hw);
+    let crotch_y = detect_crotch_y(verts, lo, h, sym_origin, lat, torso_hw);
+
+    let on_sym_plane = |c: V, y: f64| -> V {
+        let p = c - lat * (c - sym_origin).dot(lat);
+        V(p.0, y, p.2)
+    };
 
     let center_at = |yf: f64, band: f64| -> V {
         let y = lo.1 + yf * h;
         band_centroid(verts, y - band * h, y + band * h, |v| {
-            (v.0 - sym_x).abs() <= torso_hw * 1.15
+            (v - sym_origin).dot(lat).abs() <= torso_hw * 1.15
         })
-        .map_or(V(sym_x, y, 0.5 * (lo.2 + hi.2)), |c| V(sym_x, y, c.2))
+        .map_or_else(|| on_sym_plane(sym_origin, y), |c| on_sym_plane(c, y))
     };
 
     let pelvis_p = landmarks.get("pelvis").copied().unwrap_or_else(|| {
         let py = (crotch_y + 0.04 * h).min(lo.1 + 0.55 * h);
         band_centroid(verts, py - 0.04 * h, py + 0.04 * h, |v| {
-            (v.0 - sym_x).abs() <= torso_hw * 1.15
+            (v - sym_origin).dot(lat).abs() <= torso_hw * 1.15
         })
-        .map_or(V(sym_x, py, 0.5 * (lo.2 + hi.2)), |c| V(sym_x, py, c.2))
+        .map_or_else(|| on_sym_plane(sym_origin, py), |c| on_sym_plane(c, py))
     });
     let spine_p = landmarks
         .get("spine")
@@ -280,22 +288,24 @@ fn generate_humanoid(
     for left in [true, false] {
         let s = if left { 1.0 } else { -1.0 };
         let suf = if left { "L" } else { "R" };
+        let side_dir = lat * s;
 
         // Arms: inspect vertices outside torso half-width
         let mut arm_verts: Vec<V> = verts
             .iter()
             .copied()
-            .filter(|v| {
+            .filter(|&v| {
                 v.1 >= lo.1 + 0.42 * h
                     && v.1 <= lo.1 + 0.88 * h
-                    && (v.0 - sym_x) * s > torso_hw * 1.12
+                    && (v - sym_origin).dot(side_dir) > torso_hw * 1.12
             })
             .collect();
         let arm_max_r = arm_verts
             .iter()
-            .map(|v| (v.0 - sym_x) * s)
+            .copied()
+            .map(|v| (v - sym_origin).dot(side_dir))
             .fold(0.0f64, f64::max);
-        let default_sh = chest_p + lat * (s * torso_hw * 0.92) + V(0.0, 0.04 * h, 0.0);
+        let default_sh = chest_p + side_dir * (torso_hw * 0.92) + V(0.0, 0.04 * h, 0.0);
         let (sh_def, el_def, ha_def, tip_def) = if arm_verts.len() >= 6
             && arm_max_r > torso_hw * 1.45
         {
@@ -305,7 +315,7 @@ fn generate_humanoid(
                 let mut sum = V::default();
                 let mut cnt = 0usize;
                 for &v in &arm_verts {
-                    let u = ((v.0 - sym_x) * s - r0) / r_span;
+                    let u = ((v - sym_origin).dot(side_dir) - r0) / r_span;
                     if u >= u0 && u <= u1 {
                         sum = sum + v;
                         cnt += 1;
@@ -315,16 +325,16 @@ fn generate_humanoid(
             };
             let sh = arm_band(0.0, 0.22).unwrap_or(default_sh);
             let el = arm_band(0.40, 0.62)
-                .unwrap_or_else(|| sh + lat * (s * 0.14 * h) - V(0.0, 0.04 * h, 0.0));
+                .unwrap_or_else(|| sh + side_dir * (0.14 * h) - V(0.0, 0.04 * h, 0.0));
             let ha = arm_band(0.78, 0.96)
-                .unwrap_or_else(|| el + lat * (s * 0.14 * h) - V(0.0, 0.04 * h, 0.0));
+                .unwrap_or_else(|| el + side_dir * (0.14 * h) - V(0.0, 0.04 * h, 0.0));
             let tip = arm_band(0.92, 1.05).unwrap_or_else(|| ha + (ha - el).unit() * (0.06 * h));
             (sh, el, ha, tip)
         } else {
             arm_verts.clear();
             let sh = default_sh;
-            let el = sh + lat * (s * 0.14 * h) - V(0.0, 0.06 * h, 0.0);
-            let ha = el + lat * (s * 0.13 * h) - V(0.0, 0.06 * h, 0.0);
+            let el = sh + side_dir * (0.14 * h) - V(0.0, 0.06 * h, 0.0);
+            let ha = el + side_dir * (0.13 * h) - V(0.0, 0.06 * h, 0.0);
             let tip = ha + (ha - el).unit() * (0.06 * h);
             (sh, el, ha, tip)
         };
@@ -376,9 +386,10 @@ fn generate_humanoid(
         // Legs
         let leg_at = |y_target: f64, fallback_x: f64| -> V {
             band_centroid(verts, y_target - 0.04 * h, y_target + 0.04 * h, |v| {
-                (v.0 - sym_x) * s > 0.002 && (v.0 - sym_x).abs() <= torso_hw * 1.4
+                let dl = (v - sym_origin).dot(lat);
+                dl * s > 0.002 && dl.abs() <= torso_hw * 1.4
             })
-            .unwrap_or(V(sym_x + s * fallback_x, y_target, pelvis_p.2))
+            .unwrap_or_else(|| V(pelvis_p.0, y_target, pelvis_p.2) + side_dir * fallback_x)
         };
         let th = landmarks
             .get(&format!("thigh.{suf}"))
@@ -392,11 +403,10 @@ fn generate_humanoid(
             .get(&format!("foot.{suf}"))
             .copied()
             .unwrap_or_else(|| leg_at(lo.1 + 0.045 * h, 0.07 * h));
-        let toe = landmarks.get(&format!("toe.{suf}")).copied().unwrap_or(V(
-            ft.0,
-            lo.1 + 0.015 * h,
-            ft.2 + 0.06 * h * front.2,
-        ));
+        let toe = landmarks
+            .get(&format!("toe.{suf}"))
+            .copied()
+            .unwrap_or_else(|| V(ft.0, lo.1 + 0.015 * h, ft.2) + front * (0.06 * h));
         let toe_tail = toe + front * (0.04 * h);
 
         let th_idx = bones.len();
@@ -443,7 +453,7 @@ fn generate_quadruped(
     verts: &[V],
     lo: V,
     hi: V,
-    sym_x: f64,
+    sym_origin: V,
     front: V,
     landmarks: &BTreeMap<String, V>,
 ) -> Vec<BoneDef> {
@@ -473,9 +483,10 @@ fn generate_quadruped(
         }
         if cnt > 0 {
             let c = sum * (1.0 / cnt as f64);
-            V(sym_x, c.1, c.2)
+            c - lat * (c - sym_origin).dot(lat)
         } else {
-            V(sym_x, lo.1 + 0.65 * h, tgt)
+            let base = sym_origin + front * (tgt - sym_origin.dot(front));
+            V(base.0, lo.1 + 0.65 * h, base.2)
         }
     };
 
@@ -547,13 +558,14 @@ fn generate_quadruped(
     for left in [true, false] {
         let s = if left { 1.0 } else { -1.0 };
         let suf = if left { "L" } else { "R" };
+        let side_dir = lat * s;
         let side_leg = |u: f64, yf: f64| -> V {
             let tgt = f_min + u * f_len;
             let mut sum = V::default();
             let mut cnt = 0usize;
             for &v in verts {
                 if (v.dot(front) - tgt).abs() <= 0.12 * f_len
-                    && (v.0 - sym_x) * s > 0.002
+                    && (v - sym_origin).dot(side_dir) > 0.002
                     && (v.1 - (lo.1 + yf * h)).abs() <= 0.12 * h
                 {
                     sum = sum + v;
@@ -563,7 +575,9 @@ fn generate_quadruped(
             if cnt > 0 {
                 sum * (1.0 / cnt as f64)
             } else {
-                V(sym_x + s * 0.15 * h, lo.1 + yf * h, tgt)
+                let base =
+                    sym_origin + front * (tgt - sym_origin.dot(front)) + side_dir * (0.15 * h);
+                V(base.0, lo.1 + yf * h, base.2)
             }
         };
 
@@ -576,7 +590,7 @@ fn generate_quadruped(
             let up = landmarks
                 .get(&up_name)
                 .copied()
-                .unwrap_or_else(|| side_leg(u, 0.55) + lat * (s * 0.02 * h));
+                .unwrap_or_else(|| side_leg(u, 0.55) + side_dir * (0.02 * h));
             let mid = landmarks
                 .get(&mid_name)
                 .copied()
@@ -848,13 +862,14 @@ pub fn generate(
     };
     let lateral = V::Y.cross(front).unit();
 
-    let sym_x = detect_symmetry_x(&verts, lo, hi);
-    let landmarks = parse_landmarks(j, lo, hi, sym_x)?;
+    let sym_origin = detect_symmetry_origin(&verts, lo, hi, lateral);
+    let sym_x = sym_origin.0;
+    let landmarks = parse_landmarks(j, lo, hi, sym_origin, lateral)?;
     let skeleton_kind = j["skeleton"].s().unwrap_or("humanoid").to_string();
 
     let mut bones = match skeleton_kind.as_str() {
-        "humanoid" => generate_humanoid(&verts, lo, hi, sym_x, front, &landmarks),
-        "quadruped" => generate_quadruped(&verts, lo, hi, sym_x, front, &landmarks),
+        "humanoid" => generate_humanoid(&verts, lo, hi, sym_origin, front, &landmarks),
+        "quadruped" => generate_quadruped(&verts, lo, hi, sym_origin, front, &landmarks),
         "custom" => generate_custom(j, span_max)?,
         other => return fail(&format!("unknown skeleton kind '{other}'")),
     };
@@ -1029,5 +1044,130 @@ mod tests {
             let [x, y, z] = sk.world[i].0;
             assert!((x.dot(y.cross(z)) - 1.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn front_neg_z_swaps_left_right_for_humanoid_and_quadruped() {
+        let mut h_verts = Vec::new();
+        for y in 0..=20 {
+            let yf = y as f64 / 20.0 * 1.8;
+            if yf < 0.85 {
+                for s in [-1.0, 1.0] {
+                    h_verts.push(V(s * 0.07, yf, -0.05));
+                    h_verts.push(V(s * 0.11, yf, 0.05));
+                }
+            } else {
+                h_verts.push(V(-0.18, yf, -0.08));
+                h_verts.push(V(0.18, yf, 0.08));
+            }
+        }
+        for s in [-1.0, 1.0] {
+            for r in [0.22, 0.45, 0.72] {
+                h_verts.push(V(s * r, 1.42, -0.04));
+                h_verts.push(V(s * r, 1.48, 0.04));
+            }
+        }
+
+        let make_model = |verts: Vec<V>| Model {
+            deps: vec![],
+            doc: J::Null,
+            bin: vec![],
+            names: vec!["Body".into()],
+            parent: vec![None],
+            order: vec![0],
+            rest: vec![Tr::default()],
+            meshes: vec![Mesh {
+                targets: vec![],
+                defaults: vec![],
+                material: None,
+                double_sided: false,
+                uv: vec![],
+                node: 0,
+                verts,
+                normals: vec![],
+                colors: vec![],
+                shell_mask: vec![],
+                triangles: vec![],
+                weights: vec![],
+                binds: vec![],
+            }],
+        };
+
+        let bone = |sk: &BuiltSkeleton, name: &str| -> BoneDef {
+            sk.bones
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap_or_else(|| panic!("missing bone {name}"))
+                .clone()
+        };
+
+        let hm = make_model(h_verts.clone());
+        let hrw = hm.world(&hm.rest);
+        let j_pos = parse(br#"{"skeleton":"humanoid","front":[0,0,1]}"#).unwrap();
+        let j_neg = parse(br#"{"skeleton":"humanoid","front":[0,0,-1]}"#).unwrap();
+        let sk_pos = generate(&hm, &hrw, &[0], &j_pos, &[h_verts.clone()]).unwrap();
+        let sk_neg = generate(&hm, &hrw, &[0], &j_neg, &[h_verts]).unwrap();
+
+        for name in ["upper_arm", "thigh", "toe"] {
+            let l_pos = bone(&sk_pos, &format!("{name}.L")).head.0;
+            let r_pos = bone(&sk_pos, &format!("{name}.R")).head.0;
+            assert!(
+                r_pos < sk_pos.symmetry_x && sk_pos.symmetry_x < l_pos,
+                "front=+Z expected {name}.R.x ({r_pos}) < sym ({}) < {name}.L.x ({l_pos})",
+                sk_pos.symmetry_x
+            );
+
+            let l_neg = bone(&sk_neg, &format!("{name}.L")).head.0;
+            let r_neg = bone(&sk_neg, &format!("{name}.R")).head.0;
+            assert!(
+                l_neg < sk_neg.symmetry_x && sk_neg.symmetry_x < r_neg,
+                "front=-Z expected {name}.L.x ({l_neg}) < sym ({}) < {name}.R.x ({r_neg})",
+                sk_neg.symmetry_x
+            );
+        }
+        assert!(bone(&sk_pos, "toe.L").head.2 > bone(&sk_pos, "foot.L").head.2);
+        assert!(bone(&sk_neg, "toe.L").head.2 < bone(&sk_neg, "foot.L").head.2);
+
+        // Quadruped point cloud symmetric in X and Z
+        let mut q_verts = Vec::new();
+        for z in -6..=6 {
+            let zf = z as f64 * 0.10;
+            for y in 5..=10 {
+                let yf = y as f64 * 0.10;
+                q_verts.push(V(-0.18, yf, zf));
+                q_verts.push(V(0.18, yf, zf));
+            }
+        }
+        for s in [-1.0, 1.0] {
+            for zf in [-0.34, -0.28, 0.20, 0.26] {
+                for y in 0..=12 {
+                    let yf = y as f64 * 0.05;
+                    q_verts.push(V(s * 0.11, yf, zf));
+                    q_verts.push(V(s * 0.16, yf, zf));
+                }
+            }
+        }
+        let qm = make_model(q_verts.clone());
+        let qrw = qm.world(&qm.rest);
+        let qj_pos = parse(br#"{"skeleton":"quadruped","front":[0,0,1]}"#).unwrap();
+        let qj_neg = parse(br#"{"skeleton":"quadruped","front":[0,0,-1]}"#).unwrap();
+        let q_pos = generate(&qm, &qrw, &[0], &qj_pos, &[q_verts.clone()]).unwrap();
+        let q_neg = generate(&qm, &qrw, &[0], &qj_neg, &[q_verts]).unwrap();
+
+        let fl_pos = bone(&q_pos, "front_upper_leg.L").head.0;
+        let fr_pos = bone(&q_pos, "front_upper_leg.R").head.0;
+        assert!(
+            fr_pos < q_pos.symmetry_x && q_pos.symmetry_x < fl_pos,
+            "quad front=+Z expected R ({fr_pos}) < sym ({}) < L ({fl_pos})",
+            q_pos.symmetry_x
+        );
+
+        let fl_neg = bone(&q_neg, "front_upper_leg.L").head.0;
+        let fr_neg = bone(&q_neg, "front_upper_leg.R").head.0;
+        assert!(
+            fl_neg < q_neg.symmetry_x && q_neg.symmetry_x < fr_neg,
+            "quad front=-Z expected L ({fl_neg}) < sym ({}) < R ({fr_neg})",
+            q_neg.symmetry_x
+        );
     }
 }

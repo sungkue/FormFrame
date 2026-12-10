@@ -200,9 +200,291 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
     Ok(res)
 }
 
+fn strip_orphaned_rig(
+    m: &Model,
+    doc: &mut J,
+    target_mesh_nodes: &BTreeSet<usize>,
+    new_bone_names: &BTreeSet<String>,
+) -> R<Vec<Option<usize>>> {
+    let old_node_count = doc["nodes"].list()?.len();
+    let old_skin_count = doc["skins"].list()?.len();
+    if old_node_count == 0 || old_skin_count == 0 {
+        return Ok((0..old_node_count).map(Some).collect());
+    }
+
+    let mut target_old_skins = BTreeSet::new();
+    let mut non_target_skins = BTreeSet::new();
+    for (ni, node_j) in doc["nodes"].items()?.iter().enumerate() {
+        if node_j["skin"] != J::Null {
+            let sid = node_j["skin"].u()?;
+            if target_mesh_nodes.contains(&ni) {
+                target_old_skins.insert(sid);
+            } else {
+                non_target_skins.insert(sid);
+            }
+        }
+    }
+
+    let mut dead_skins: BTreeSet<usize> = target_old_skins
+        .difference(&non_target_skins)
+        .copied()
+        .collect();
+    if dead_skins.is_empty() {
+        return Ok((0..old_node_count).map(Some).collect());
+    }
+
+    let skins_slice = doc["skins"].items()?;
+    let mut candidate_dead_nodes = BTreeSet::new();
+    for &sid in &dead_skins {
+        if let Some(s) = skins_slice.get(sid) {
+            for jv in s["joints"].list()? {
+                candidate_dead_nodes.insert(jv.u()?);
+            }
+            if s["skeleton"] != J::Null {
+                candidate_dead_nodes.insert(s["skeleton"].u()?);
+            }
+        }
+    }
+
+    for (sid, s) in skins_slice.iter().enumerate() {
+        if dead_skins.contains(&sid) || non_target_skins.contains(&sid) {
+            continue;
+        }
+        let mut touches_dead =
+            s["skeleton"] != J::Null && candidate_dead_nodes.contains(&s["skeleton"].u()?);
+        if !touches_dead {
+            for jv in s["joints"].list()? {
+                if candidate_dead_nodes.contains(&jv.u()?) {
+                    touches_dead = true;
+                    break;
+                }
+            }
+        }
+        if touches_dead {
+            dead_skins.insert(sid);
+            for jv in s["joints"].list()? {
+                candidate_dead_nodes.insert(jv.u()?);
+            }
+            if s["skeleton"] != J::Null {
+                candidate_dead_nodes.insert(s["skeleton"].u()?);
+            }
+        }
+    }
+
+    let mut kept_skin_nodes = BTreeSet::new();
+    for (sid, s) in skins_slice.iter().enumerate() {
+        if dead_skins.contains(&sid) {
+            continue;
+        }
+        for jv in s["joints"].list()? {
+            kept_skin_nodes.insert(jv.u()?);
+        }
+        if s["skeleton"] != J::Null {
+            kept_skin_nodes.insert(s["skeleton"].u()?);
+        }
+    }
+
+    let nodes_slice = doc["nodes"].items()?;
+    let mut children_of = vec![Vec::new(); old_node_count];
+    for (i, n) in nodes_slice.iter().enumerate() {
+        for c in n["children"].list()? {
+            let ci = c.u()?;
+            if ci < old_node_count {
+                children_of[i].push(ci);
+            }
+        }
+    }
+
+    let has_payload = |i: usize, n: &J| -> bool {
+        target_mesh_nodes.contains(&i)
+            || kept_skin_nodes.contains(&i)
+            || n["mesh"] != J::Null
+            || n["camera"] != J::Null
+            || n["extensions"] != J::Null
+    };
+
+    let mut keep_node = vec![true; old_node_count];
+    for &i in m.order.iter().rev() {
+        if i >= old_node_count {
+            continue;
+        }
+        let n = &nodes_slice[i];
+        let has_kept_child = children_of[i].iter().any(|&c| keep_node[c]);
+        if candidate_dead_nodes.contains(&i) {
+            keep_node[i] = has_payload(i, n) || has_kept_child;
+        } else {
+            keep_node[i] = children_of[i].is_empty() || has_kept_child || has_payload(i, n);
+        }
+    }
+
+    let mut node_remap = vec![None; old_node_count];
+    let mut new_idx = 0usize;
+    for (i, &k) in keep_node.iter().enumerate() {
+        if k {
+            node_remap[i] = Some(new_idx);
+            new_idx += 1;
+        }
+    }
+
+    let old_skins_vec = match std::mem::take(&mut doc["skins"]) {
+        J::Arr(v) => v,
+        _ => Vec::new(),
+    };
+    let mut skin_remap = vec![None; old_skin_count];
+    let mut compacted_skins = Vec::with_capacity(old_skin_count);
+    for (sid, mut s) in old_skins_vec.into_iter().enumerate() {
+        if dead_skins.contains(&sid) {
+            continue;
+        }
+        let mut joints = Vec::new();
+        for jv in s["joints"].list()? {
+            let nj = node_remap
+                .get(jv.u()?)
+                .and_then(|&x| x)
+                .ok_or("kept skin joint missing after rig compaction")?;
+            joints.push(num(nj));
+        }
+        if let J::Obj(o) = &mut s {
+            o.insert("joints".into(), J::Arr(joints));
+            let old_sk = match o.get("skeleton") {
+                Some(v) if *v != J::Null => Some(v.u()?),
+                _ => None,
+            };
+            if let Some(old_sk) = old_sk {
+                if let Some(nsk) = node_remap.get(old_sk).and_then(|&x| x) {
+                    o.insert("skeleton".into(), num(nsk));
+                } else {
+                    o.remove("skeleton");
+                }
+            }
+        }
+        skin_remap[sid] = Some(compacted_skins.len());
+        compacted_skins.push(s);
+    }
+    doc["skins"] = J::Arr(compacted_skins);
+
+    let old_nodes_vec = match std::mem::take(&mut doc["nodes"]) {
+        J::Arr(v) => v,
+        _ => Vec::new(),
+    };
+    let mut compacted_nodes = Vec::with_capacity(new_idx);
+    for (old_i, mut n) in old_nodes_vec.into_iter().enumerate() {
+        if !keep_node[old_i] {
+            continue;
+        }
+        if let J::Obj(o) = &mut n {
+            let rename_to = if candidate_dead_nodes.contains(&old_i) {
+                match o.get("name") {
+                    Some(J::Str(name)) if new_bone_names.contains(name) => {
+                        Some(format!("{name}_old_{old_i}"))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(renamed) = rename_to {
+                o.insert("name".into(), st(&renamed));
+            }
+
+            let remapped_ch = match o.get("children") {
+                Some(ch_val) if *ch_val != J::Null => {
+                    let mut new_ch = Vec::new();
+                    for cv in ch_val.items()? {
+                        if let Some(nc) = node_remap.get(cv.u()?).and_then(|&x| x) {
+                            new_ch.push(num(nc));
+                        }
+                    }
+                    Some(new_ch)
+                }
+                _ => None,
+            };
+            if let Some(new_ch) = remapped_ch {
+                if new_ch.is_empty() {
+                    o.remove("children");
+                } else {
+                    o.insert("children".into(), J::Arr(new_ch));
+                }
+            }
+
+            if target_mesh_nodes.contains(&old_i) {
+                o.remove("skin");
+            } else {
+                let old_skin = match o.get("skin") {
+                    Some(sk_val) if *sk_val != J::Null => Some(sk_val.u()?),
+                    _ => None,
+                };
+                if let Some(old_s) = old_skin {
+                    let ns = skin_remap
+                        .get(old_s)
+                        .and_then(|&x| x)
+                        .ok_or("kept node skin missing after rig compaction")?;
+                    o.insert("skin".into(), num(ns));
+                }
+            }
+        }
+        compacted_nodes.push(n);
+    }
+    doc["nodes"] = J::Arr(compacted_nodes);
+
+    if let J::Arr(scenes) = &mut doc["scenes"] {
+        for sc in scenes {
+            if sc["nodes"] != J::Null {
+                let mut new_roots = Vec::new();
+                for rv in sc["nodes"].items()? {
+                    if let Some(nr) = node_remap.get(rv.u()?).and_then(|&x| x) {
+                        new_roots.push(num(nr));
+                    }
+                }
+                sc["nodes"] = J::Arr(new_roots);
+            }
+        }
+    }
+
+    if let J::Arr(anims) = &mut doc["animations"] {
+        let mut kept_anims = Vec::with_capacity(anims.len());
+        for mut anim in std::mem::take(anims) {
+            let mut kept_channels = Vec::new();
+            for mut ch in anim["channels"].list()?.iter().cloned() {
+                if ch["target"]["node"] == J::Null {
+                    kept_channels.push(ch);
+                } else {
+                    let old_n = ch["target"]["node"].u()?;
+                    if let Some(nn) = node_remap.get(old_n).and_then(|&x| x) {
+                        ch["target"]["node"] = num(nn);
+                        kept_channels.push(ch);
+                    }
+                }
+            }
+            if !kept_channels.is_empty() {
+                anim["channels"] = J::Arr(kept_channels);
+                kept_anims.push(anim);
+            }
+        }
+        if kept_anims.is_empty() {
+            if let J::Obj(root) = doc {
+                root.remove("animations");
+            }
+        } else {
+            doc["animations"] = J::Arr(kept_anims);
+        }
+    }
+
+    Ok(node_remap)
+}
+
 pub fn execute(m: &Model, j: &J) -> R<J> {
     let mode = j["mode"].s().unwrap_or("auto");
     let has_skin = m.meshes.iter().any(|p| !p.binds.is_empty());
+    let wants_twist = j["twist_bones"] != J::Null
+        && j["twist_bones"] != J::Bool(false)
+        && !j["twist_bones"].items().is_ok_and(|a| a.is_empty());
+
+    if mode == "weight_edit" && wants_twist {
+        return fail(
+            "mode 'weight_edit' cannot add twist_bones; use mode 'bind' or 'auto' to rebuild skeleton with twist bones",
+        );
+    }
 
     let resolved_mode = match mode {
         "qa_only" => "qa_only",
@@ -213,6 +495,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 && j["skeleton"] == J::Null
                 && j["bones"] == J::Null
                 && j["landmarks"] == J::Null
+                && !wants_twist
             {
                 if j["weight_edit"] != J::Null && j["output"] != J::Null {
                     "weight_edit"
@@ -350,6 +633,14 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
     let scene_idx = doc["scene"].opt_u(0)?;
 
+    let target_mesh_nodes: BTreeSet<usize> =
+        target_indices.iter().map(|&mi| m.meshes[mi].node).collect();
+    let new_bone_name_set: BTreeSet<String> = bone_names.iter().cloned().collect();
+    let node_remap = strip_orphaned_rig(m, &mut doc, &target_mesh_nodes, &new_bone_name_set)?;
+    if doc["skins"] == J::Null {
+        doc["skins"] = arr(Vec::<J>::new());
+    }
+
     // Append bone nodes to doc["nodes"]
     let bone_base = doc["nodes"].items()?.len();
     let mut bone_children = vec![Vec::new(); built.bones.len()];
@@ -399,8 +690,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
 
     let mut skin_count = 0usize;
-    for (node, prims) in node_to_targets {
-        let w_mesh = rest_world[node];
+    for (old_node, prims) in node_to_targets {
+        let doc_node = node_remap
+            .get(old_node)
+            .and_then(|&x| x)
+            .ok_or("target mesh node missing after rig compaction")?;
+        let w_mesh = rest_world[old_node];
         let mut ibm_bytes = Vec::with_capacity(built.bones.len() * 64);
         for &w_j in &built.world {
             let mat = matrix_inv_bind(w_j, w_mesh)?;
@@ -429,9 +724,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         let skin_id = doc["skins"].push(skin_obj)?;
         skin_count += 1;
 
-        let mid = doc["nodes"].items()?[node]["mesh"].u()?;
+        let mid = doc["nodes"].items()?[doc_node]["mesh"].u()?;
         let mut mesh_doc = doc["meshes"].items()?[mid].clone();
-        let all_node_prims = &node_prim_counts[&node];
+        let all_node_prims = &node_prim_counts[&old_node];
         if let J::Arr(ps) = &mut mesh_doc["primitives"] {
             for (mi, ti) in prims {
                 let prim_pos = all_node_prims
@@ -451,8 +746,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         let new_mid = doc["meshes"].push(mesh_doc)?;
         if let J::Arr(ns) = &mut doc["nodes"] {
-            ns[node]["mesh"] = num(new_mid);
-            ns[node]["skin"] = num(skin_id);
+            ns[doc_node]["mesh"] = num(new_mid);
+            ns[doc_node]["skin"] = num(skin_id);
         }
     }
 

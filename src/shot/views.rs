@@ -548,6 +548,7 @@ impl Views {
             prev_dir = Some(cur_dir);
             qa_samples.push(crate::framing::FrameCameraSample {
                 frame: f,
+                source_frame: f,
                 view,
                 cut_before: f > start && (step_cut || angle_cut),
             });

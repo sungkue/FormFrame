@@ -150,10 +150,37 @@ def wave_one(folder, send):
                     camera_keys=[dict(frame=0,**camera),dict(frame=2,pos=[1,1,5],target=[0,1,0])],
                     end_frame=2, output="wave.mp4", passes=["rgb","alpha"]))
     assert movie["frames"]==3
-    encoders=subprocess.check_output(["ffmpeg","-hide_banner","-encoders"])
-    expected_encoder=next((e for e in ("libx264","h264_mf") if e.encode() in {row.split()[1] for row in encoders.splitlines() if len(row.split())>1}),"mpeg4")
-    expected_codec="mpeg4" if expected_encoder=="mpeg4" else "h264"
-    assert movie["encoder"]==expected_encoder
+    def selected_ffmpeg():
+        env_ff = os.environ.get("FORMFRAME_FFMPEG", "").strip()
+        if env_ff:
+            return env_ff
+        exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+        candidates = []
+        for d in os.environ.get("PATH", "").split(os.pathsep):
+            if not d:
+                continue
+            p = Path(d) / exe
+            if p.is_file():
+                try:
+                    out = subprocess.check_output(
+                        [str(p), "-nostdin", "-hide_banner", "-encoders"],
+                        stderr=subprocess.DEVNULL,
+                    ).decode("utf8", "replace")
+                except Exception:
+                    out = ""
+                encs = {row.split()[1] for row in out.splitlines() if len(row.split()) > 1}
+                candidates.append((str(p), encs))
+        for want in ("h264_nvenc", "libx264"):
+            for path_s, encs in candidates:
+                if want in encs:
+                    return path_s
+        return candidates[0][0] if candidates else "ffmpeg"
+
+    encoders = subprocess.check_output([selected_ffmpeg(), "-nostdin", "-hide_banner", "-encoders"])
+    avail_encoders = {row.split()[1] for row in encoders.splitlines() if len(row.split()) > 1}
+    expected_encoder = next((e for e in ("libx264", "h264_mf") if e.encode() in avail_encoders), "mpeg4")
+    expected_codec = "mpeg4" if expected_encoder == "mpeg4" else "h264"
+    assert movie["encoder"] == expected_encoder
     for path in movie["outputs"]:
         streams=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-of","json",path]))["streams"]
         assert any(s["codec_type"]=="audio" for s in streams)==(path==movie["outputs"][0])

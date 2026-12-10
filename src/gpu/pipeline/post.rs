@@ -24,7 +24,6 @@ struct BloomOut {
     active: bool,
     gain: f32,
     level_scale: f32,
-    exposure_done: bool,
 }
 
 /// 10. Supersample Resolve (ss == 2 -> w x h); returns the render targets post processing reads.
@@ -649,6 +648,8 @@ fn post_streaks(
         gl.u2f(st_prog, "u_size", [w as f32, h as f32]);
         gl.u1f(st_prog, "u_streaks", lens.anamorphic_streaks);
         gl.u1f(st_prog, "u_ghosts", lens.anamorphic_ghosts);
+        gl.u1i(st_prog, "u_pbr", i32::from(film.pbr));
+        gl.u1f(st_prog, "u_exposure", f.input.lights.exposure);
         gl.u1i(st_prog, "u_tone", i32::from(film.tone));
         gl.u1i(st_prog, "u_tone_mode", film.tone_mode);
         gl.u1i(st_prog, "u_tonemap_sky", i32::from(sky_tonemapped));
@@ -677,7 +678,6 @@ fn post_bloom(f: &FrameCtx, progs: &Programs, rts: &[GLuint; 6], cur_hdr: GLuint
     let mut bloom_active = false;
     let mut bloom_gain = 0.0f32;
     let mut bloom_level_scale = 1.0f32;
-    let mut exposure_done_in_bloom = false;
     if let Some((threshold, intensity, radius)) = bloom_cfg {
         let max_levels = (1 + radius.max(1).ilog2() as usize).min(4);
         let stride = (radius >> max_levels).max(1) as f32;
@@ -695,7 +695,6 @@ fn post_bloom(f: &FrameCtx, progs: &Programs, rts: &[GLuint; 6], cur_hdr: GLuint
         gl.u1f(progs.bloom_extract, "u_exposure", input.lights.exposure);
         gl.u1i(progs.bloom_extract, "u_apply_exposure", i32::from(film.pbr));
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
-        exposure_done_in_bloom = film.pbr;
 
         gl.use_program(progs.bloom_blur);
         gl.u1i(progs.bloom_blur, "u_tex", 0);
@@ -762,7 +761,6 @@ fn post_bloom(f: &FrameCtx, progs: &Programs, rts: &[GLuint; 6], cur_hdr: GLuint
         active: bloom_active,
         gain: bloom_gain,
         level_scale: bloom_level_scale,
-        exposure_done: exposure_done_in_bloom,
     }
 }
 
@@ -784,7 +782,6 @@ fn post_tonemap_final(
         active: bloom_active,
         gain: bloom_gain,
         level_scale: bloom_level_scale,
-        exposure_done: exposure_done_in_bloom,
     } = *bloom;
     let distortion = film.lens.map_or(0.0f32, |l| l.distortion);
     let need_final_fx = film.ca.is_some_and(|v| v > 0.0)
@@ -831,11 +828,6 @@ fn post_tonemap_final(
     );
     gl.u1f(progs.tonemap_grade, "u_halation", halation);
     gl.u1i(progs.tonemap_grade, "u_pbr", i32::from(film.pbr));
-    gl.u1i(
-        progs.tonemap_grade,
-        "u_exposure_done_in_bloom",
-        i32::from(exposure_done_in_bloom),
-    );
     gl.u1f(progs.tonemap_grade, "u_exposure", input.lights.exposure);
     gl.u1i(progs.tonemap_grade, "u_tone", i32::from(film.tone));
     gl.u1i(progs.tonemap_grade, "u_tone_mode", film.tone_mode);
