@@ -42,7 +42,7 @@ fn sky_fbm4(mut u: f64, mut v: f64) -> f64 {
 impl Sky {
     pub(super) fn parse(b: &J) -> R<Option<Self>> {
         let horizon = if b["horizon"] != J::Null {
-            Some(color(&b["horizon"])?)
+            Some(color(&b["horizon"], "background.horizon")?)
         } else {
             None
         };

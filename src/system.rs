@@ -585,6 +585,7 @@ pub fn default_renderer() -> &'static str {
 
 struct Meter {
     png_times: Option<(f64, f64)>,
+    input_warnings: Vec<String>,
     visual_readability: Option<J>,
     children: ChildMeters,
     child_ram: usize,
@@ -614,6 +615,17 @@ pub fn png_times(write_worker_s: f64, publish_s: f64) {
         }
     });
 }
+/// Advice about the job's own input: a value that parses but likely means something else.
+/// Listed once in metrics.warnings.
+pub fn input_warning(msg: String) {
+    M.with(|v| {
+        if let Some(meter) = v.borrow_mut().as_mut()
+            && !meter.input_warnings.contains(&msg)
+        {
+            meter.input_warnings.push(msg);
+        }
+    });
+}
 pub fn set_visual_readability(report: J) {
     M.with(|v| {
         if let Some(meter) = v.borrow_mut().as_mut() {
@@ -637,6 +649,7 @@ pub fn begin(full: bool) {
     M.with(|v| {
         *v.borrow_mut() = Some(Meter {
             png_times: None,
+            input_warnings: Vec::new(),
             visual_readability: None,
             children: Default::default(),
             child_ram: 0,
@@ -806,6 +819,7 @@ pub fn end() -> J {
         if m.gpu_peak.is_none() {
             warnings.push(st("GPU counter unavailable"))
         }
+        warnings.extend(m.input_warnings.iter().map(|w| st(w)));
         let mut metrics = obj([
             ("wall_s", J::Num(dt)),
             ("server_pid", num(std::process::id() as usize)),

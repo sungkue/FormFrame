@@ -678,15 +678,13 @@ impl NprOverride {
                 c @ J::Obj(_) => {
                     let bands = c["bands"].opt_u(3)?;
                     let softness = c["softness"].opt_f(0.08)?;
-                    let shadow_tint = if c["shadow_tint"] == J::Null {
-                        [0.45, 0.48, 0.62]
-                    } else {
-                        c["shadow_tint"].numbers::<3>()?
-                    };
-                    if !(2..=12).contains(&bands)
-                        || !(0.0..=0.5).contains(&softness)
-                        || shadow_tint.iter().any(|&v| !(0.0..=1.0).contains(&v))
-                    {
+                    let shadow_tint = crate::color::parse_or(
+                        &c["shadow_tint"],
+                        crate::color::Space::Unit01,
+                        "cel_ramp.shadow_tint",
+                        [0.45, 0.48, 0.62],
+                    )?;
+                    if !(2..=12).contains(&bands) || !(0.0..=0.5).contains(&softness) {
                         return fail("invalid cel_ramp parameters");
                     }
                     RampMode::Cel {
@@ -740,18 +738,16 @@ impl NprOverride {
                     let c = &j["rim_light"];
                     let s = c["strength"].opt_f(1.0)?;
                     let p = c["power"].opt_f(3.0)?;
-                    let col = if c["color"] == J::Null {
-                        [1.0, 1.0, 1.0]
-                    } else {
-                        c["color"].numbers::<3>()?
-                    };
+                    let col = crate::color::parse_or(
+                        &c["color"],
+                        crate::color::Space::LinearHdr(5.),
+                        "rim_light.color",
+                        [1.0, 1.0, 1.0],
+                    )?;
                     let bl = c["backlit"].opt_f(0.35)?;
                     if !s.is_finite()
                         || !(0.0..=5.0).contains(&s)
                         || !(0.5..=12.0).contains(&p)
-                        || col
-                            .iter()
-                            .any(|&v| !v.is_finite() || !(0.0..=5.0).contains(&v))
                         || !(0.0..=1.0).contains(&bl)
                     {
                         return fail("invalid rim_light parameters");
@@ -774,17 +770,13 @@ impl NprOverride {
                 J::Obj(_) => {
                     let c = &j["sss_wrap"];
                     let s = c["strength"].opt_f(0.4)?;
-                    let col = if c["color"] == J::Null {
-                        [0.95, 0.35, 0.22]
-                    } else {
-                        c["color"].numbers::<3>()?
-                    };
-                    if !s.is_finite()
-                        || !(0.0..=1.0).contains(&s)
-                        || col
-                            .iter()
-                            .any(|&v| !v.is_finite() || !(0.0..=2.0).contains(&v))
-                    {
+                    let col = crate::color::parse_or(
+                        &c["color"],
+                        crate::color::Space::LinearHdr(2.),
+                        "sss_wrap.color",
+                        [0.95, 0.35, 0.22],
+                    )?;
+                    if !s.is_finite() || !(0.0..=1.0).contains(&s) {
                         return fail("invalid sss_wrap parameters");
                     }
                     (s, col)

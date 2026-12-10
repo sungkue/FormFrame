@@ -1603,9 +1603,12 @@ void main() {{
         vec3 leg = u_legacy_factor.rgb;
         if (!gl_FrontFacing && u_has_back_tex != 0) leg *= texture(u_back_tex, sel_uv(0)).rgb;
         else if (u_has_tex[0] != 0) leg *= texture(u_tex[0], sel_uv(u_tex_uv[0])).rgb;
-        if (u_mat_color.w > 0.5) leg = pow(max(u_mat_color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        // exact sRGB encode, as the CPU legacy path (material::encode)
+        vec3 mc = max(u_mat_color.rgb, vec3(0.0));
+        if (u_mat_color.w > 0.5) leg = mix(mc * 12.92, 1.055 * pow(mc, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), mc));
         leg *= v_color.rgb;
-        if (u_erosion_params.w > 0.5 && eb > 0.0) leg = mix(leg, pow(max(u_edge_color, vec3(0.0)), vec3(1.0 / 2.2)), eb);
+        vec3 ec = max(u_edge_color, vec3(0.0));
+        if (u_erosion_params.w > 0.5 && eb > 0.0) leg = mix(leg, mix(ec * 12.92, 1.055 * pow(ec, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), ec)), eb);
         vec3 lit_rgb = (u_proc_shader >= 0)
             ? (u_unlit != 0 ? surf_base : surf_base * irrad * u_exposure) + emit
             : (u_unlit != 0 ? leg + emit : leg * irrad * u_exposure + emit);
@@ -2264,6 +2267,7 @@ uniform vec3 u_view_key;
 uniform int u_has_fog;
 uniform vec4 u_fog_rgb_density;
 uniform vec2 u_fog_range;
+uniform int u_fog_display; // legacy frame: u_hdr holds display sRGB, so fog mixes in linear like the CPU
 uniform int u_has_af;
 uniform vec4 u_af_near;
 uniform vec4 u_af_mid;
@@ -2369,7 +2373,13 @@ void main() {
         float u = clamp((d - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1e-5), 0.0, 1.0);
         float dens = u_fog_rgb_density.w;
         float ft = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
-        res = mix(res, u_fog_rgb_density.rgb, ft);
+        vec3 lin = u_fog_display != 0
+            ? mix(res / 12.92, pow((res + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), res))
+            : res;
+        lin = mix(lin, u_fog_rgb_density.rgb, ft);
+        res = u_fog_display != 0
+            ? mix(lin * 12.92, 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), lin))
+            : lin;
     }
 
     if (u_has_af != 0) {
