@@ -7160,7 +7160,12 @@
                 "type": "number"
               },
               "minItems": 3,
-              "maxItems": 3
+              "maxItems": 3,
+              "description": "World-space up hint; only its direction matters. The view up is this vector made perpendicular to the view direction. Default [0,1,0]."
+            },
+            "roll_deg": {
+              "type": "number",
+              "description": "Bank about the view axis in degrees, applied after up. Positive tilts the camera's up toward its right, so the scene turns counter-clockwise in the image. Default 0."
             },
             "projection": {
               "enum": [
@@ -7245,8 +7250,8 @@
             },
             "near_clip": {
               "type": "number",
-              "minimum": 0.005,
-              "maximum": 1
+              "minimum": 0.001,
+              "description": "Near clip distance in meters (default 0.001, first_person 0.04); geometry closer to the eye is not drawn. Also used by follow_actor chase cameras. No upper limit: the far plane is unbounded and the near plane only culls, so large values (100 m or more at planetary scale) are fine and also keep depth precision on GPUs without reversed-Z. A value beyond the subject hides it."
             },
             "cull_self_head": {
               "type": "boolean",
@@ -7267,6 +7272,7 @@
         },
         "camera_keys": {
           "type": "array",
+          "description": "Camera keys in increasing frame order. A key changes only the fields it names; an omitted field keeps the previous key's value, and the first key starts from camera. shot_size first resets target, eye and fov to its framing. pos places the eye at a world point; yaw_deg/pitch_deg/distance place it around target, an omitted one keeping the previous key's value (measured from its eye); a key with neither keeps the previous eye placement. pos, target, yaw_deg, pitch_deg, distance, fov_deg, up, roll_deg, ortho_scale, screen_offset and near_clip interpolate to the next key with this key's curve; projection switches at the key. curve and orbit describe the span starting at their key and are not carried forward. orbit_arc, dolly_zoom and handheld_drift run on their own frames over the keys.",
           "items": {
             "type": "object",
             "properties": {
@@ -7336,7 +7342,26 @@
                 "maxItems": 2
               },
               "orbit": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "true: from this key to the next, swing the eye through yaw, pitch and distance around the target instead of a straight line. Needs both keys placed by angles, not pos."
+              },
+              "up": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "World-space up hint, as camera.up. Interpolated by rotation between keys."
+              },
+              "roll_deg": {
+                "type": "number",
+                "description": "Bank about the view axis in degrees, as camera.roll_deg. Interpolated linearly, so 0 to 720 turns twice."
+              },
+              "near_clip": {
+                "type": "number",
+                "minimum": 0.001,
+                "description": "Near clip distance in meters, as camera.near_clip."
               }
             },
             "required": [
@@ -7486,6 +7511,7 @@
         },
         "light_keys": {
           "type": "array",
+          "description": "Light keys in increasing frame order. A key changes only the fields it names; an omitted field keeps the previous key's value, starting from the built-in rig with the atmosphere sun, when present, as the key light. Values interpolate to the next key with this key's curve.",
           "items": {
             "type": "object",
             "properties": {
@@ -7516,7 +7542,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "World-space direction from the scene toward the key light; normalized, must be nonzero. Until a key sets it, the built-in direction is fixed relative to the camera and turns with it, or the atmosphere sun direction when atmosphere is on."
               },
               "key_color": {
                 "type": "array",
@@ -7538,7 +7565,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "World-space direction from the scene toward the fill light; normalized, must be nonzero. Until a key sets it, the built-in direction is fixed relative to the camera and turns with it."
               },
               "fill_color": {
                 "type": "array",
@@ -7560,7 +7588,8 @@
                   "type": "number"
                 },
                 "minItems": 3,
-                "maxItems": 3
+                "maxItems": 3,
+                "description": "World-space direction from the scene toward the rim light; normalized, must be nonzero. Until a key sets it, the built-in direction is fixed relative to the camera and turns with it."
               },
               "rim_color": {
                 "type": "array",
@@ -12022,7 +12051,12 @@
             "type": "number"
           },
           "minItems": 3,
-          "maxItems": 3
+          "maxItems": 3,
+          "description": "World-space up hint; only its direction matters. The view up is this vector made perpendicular to the view direction. Default [0,1,0]."
+        },
+        "roll_deg": {
+          "type": "number",
+          "description": "Bank about the view axis in degrees, applied after up. Positive tilts the camera's up toward its right, so the scene turns counter-clockwise in the image. Default 0."
         },
         "projection": {
           "enum": [
@@ -12107,8 +12141,8 @@
         },
         "near_clip": {
           "type": "number",
-          "minimum": 0.005,
-          "maximum": 1
+          "minimum": 0.001,
+          "description": "Near clip distance in meters (default 0.001, first_person 0.04); geometry closer to the eye is not drawn. Also used by follow_actor chase cameras. No upper limit: the far plane is unbounded and the near plane only culls, so large values (100 m or more at planetary scale) are fine and also keep depth precision on GPUs without reversed-Z. A value beyond the subject hides it."
         },
         "cull_self_head": {
           "type": "boolean",
@@ -12129,6 +12163,7 @@
     },
     "camera_keys_list": {
       "type": "array",
+      "description": "Camera keys in increasing frame order. A key changes only the fields it names; an omitted field keeps the previous key's value, and the first key starts from camera. shot_size first resets target, eye and fov to its framing. pos places the eye at a world point; yaw_deg/pitch_deg/distance place it around target, an omitted one keeping the previous key's value (measured from its eye); a key with neither keeps the previous eye placement. pos, target, yaw_deg, pitch_deg, distance, fov_deg, up, roll_deg, ortho_scale, screen_offset and near_clip interpolate to the next key with this key's curve; projection switches at the key. curve and orbit describe the span starting at their key and are not carried forward. orbit_arc, dolly_zoom and handheld_drift run on their own frames over the keys.",
       "minItems": 1,
       "items": {
         "type": "object",
@@ -12199,7 +12234,26 @@
             "maxItems": 2
           },
           "orbit": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "true: from this key to the next, swing the eye through yaw, pitch and distance around the target instead of a straight line. Needs both keys placed by angles, not pos."
+          },
+          "up": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "World-space up hint, as camera.up. Interpolated by rotation between keys."
+          },
+          "roll_deg": {
+            "type": "number",
+            "description": "Bank about the view axis in degrees, as camera.roll_deg. Interpolated linearly, so 0 to 720 turns twice."
+          },
+          "near_clip": {
+            "type": "number",
+            "minimum": 0.001,
+            "description": "Near clip distance in meters, as camera.near_clip."
           }
         },
         "required": [
