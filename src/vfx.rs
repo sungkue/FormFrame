@@ -84,8 +84,9 @@ impl Clock {
             if !t.is_finite() || t < 0.0 {
                 return fail("time_scale_keys t must be >= 0");
             }
-            if !scale.is_finite() || !(0.0..=10.0).contains(&scale) {
-                return fail("time_scale_keys scale must be in 0..=10");
+            // No upper cap: physics, cloth and particles step at 120 Hz of simulated time at any scale.
+            if !scale.is_finite() || scale < 0.0 {
+                return fail("time_scale_keys scale must be a finite number >= 0");
             }
             if scales.last().is_some_and(|p: &ScaleKey| p.t >= t) {
                 return fail("time_scale_keys t values must strictly increase");

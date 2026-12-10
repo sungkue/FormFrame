@@ -8114,7 +8114,7 @@
               "scale": {
                 "type": "number",
                 "minimum": 0,
-                "maximum": 10
+                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d caps one frame's step at 1/15 s."
               },
               "curve": {
                 "enum": [
@@ -15623,17 +15623,20 @@
     },
     "flight_6dof": {
       "type": "object",
-      "description": "In-memory f64 6-DOF flight/orbit solve (RK4, variable-mass burn, point-mass + uniform gravity, quadratic drag, quaternion attitude with RCS PD control, 2-stage target shooting). Drives the actor's world transform; replaces external integrator scripts and keyframe JSON. Result metric: flight_solve_ms.",
+      "description": "In-memory f64 6-DOF flight/orbit solve (RK4, variable-mass burn, point-mass + uniform gravity, quadratic drag, quaternion attitude with RCS PD control, 2-stage target shooting). Drives the actor's world transform like motion_6dof: world = translate(actor offset) * solve(t) * scale(actor scale). The actor rot_deg is the initial attitude (same as rot_deg here; give it once), so thrust, launch_dir and every position and direction below stay world axes; the actor offset only translates the whole solve. Replaces external integrator scripts and keyframe JSON. Result metric: flight_solve_ms.",
       "required": ["duration_s", "dry_mass_kg"],
       "properties": {
+        "t0": { "type": "number", "minimum": 0, "default": 0, "description": "Actor time (s) the solve starts at, like beats[].t0; before it the actor holds the initial state, and burns times count from it. Same field as motion_6dof.t0." },
         "dt_s": { "type": "number", "exclusiveMinimum": 0, "default": 0.01 },
-        "duration_s": { "type": "number", "exclusiveMinimum": 0 },
-        "position": { "$ref": "#/$defs/shot_vector" },
-        "velocity": { "$ref": "#/$defs/shot_vector" },
-        "launch_dir": { "$ref": "#/$defs/shot_vector", "description": "Initial nose/thrust axis (body +Y); default [0,1,0]." },
+        "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Solve length (s). Every step is kept: duration_s/dt_s steps x 152 B must fit the working-memory budget (--mem-mb), the same rule as motion_6dof." },
+        "forward_axis": { "enum": ["-z", "+z", "z", "+x", "x", "-x", "+y", "y", "-y"], "default": "+y", "description": "Body nose and thrust axis. Default +y (motion_6dof defaults to -z)." },
+        "rot_deg": { "$ref": "#/$defs/shot_vector", "description": "Initial attitude, Euler degrees applied Z*Y*X like actor rot_deg (the actor rot_deg fills this). launch_dir, if given, then turns the nose onto it keeping this roll." },
+        "position": { "$ref": "#/$defs/shot_vector", "description": "Start position (m), world axes; the actor offset is added." },
+        "velocity": { "$ref": "#/$defs/shot_vector", "description": "Start velocity (m/s), world." },
+        "launch_dir": { "$ref": "#/$defs/shot_vector", "description": "World direction the nose (forward_axis) points at t=0 and the initial thrust axis; target shooting pitches it. Default: rot_deg applied to forward_axis ([0,1,0] with defaults)." },
         "dry_mass_kg": { "type": "number", "exclusiveMinimum": 0 },
-        "fuel_mass_kg": { "type": "number", "minimum": 0, "default": 0 },
-        "thrust_n": { "type": "number", "minimum": 0, "default": 0 },
+        "fuel_mass_kg": { "type": "number", "minimum": 0, "default": 0, "description": "Propellant (kg) burnt at thrust_n/(isp_s*9.80665) kg/s; thrust_n > 0 needs it > 0." },
+        "thrust_n": { "type": "number", "minimum": 0, "default": 0, "description": "Full-throttle thrust (N) along the nose; needs fuel_mass_kg > 0." },
         "isp_s": { "type": "number", "exclusiveMinimum": 0, "default": 300 },
         "burns": {
           "type": "array",
@@ -15655,26 +15658,26 @@
             "type": "object",
             "required": ["mu"],
             "properties": {
-              "position": { "$ref": "#/$defs/shot_vector" },
+              "position": { "$ref": "#/$defs/shot_vector", "description": "World position (m); the actor offset is added." },
               "mu": { "type": "number", "exclusiveMinimum": 0, "description": "G*M in m^3/s^2." },
               "radius_m": { "type": "number", "minimum": 0 }
             },
             "additionalProperties": false
           }
         },
-        "gravity": { "$ref": "#/$defs/shot_vector", "description": "Uniform gravity field, e.g. [0,-9.81,0]." },
+        "gravity": { "$ref": "#/$defs/shot_vector", "description": "Uniform world gravity (m/s^2), e.g. [0,-9.81,0]; default none." },
         "drag_k": { "type": "number", "minimum": 0, "default": 0 },
         "air_density": { "type": "number", "minimum": 0, "default": 0 },
         "angular_damping": { "type": "number", "minimum": 0, "default": 0 },
-        "inertia": { "$ref": "#/$defs/shot_vector" },
-        "rcs_torque_nm": { "type": "number", "minimum": 0, "default": 0, "description": "0 = ideal attitude (snaps to the command)." },
+        "inertia": { "$ref": "#/$defs/shot_vector", "description": "Principal moments of inertia (kg*m^2) about the body axes." },
+        "rcs_torque_nm": { "type": "number", "minimum": 0, "default": 0, "description": "Per-body-axis torque limit (N*m) of the attitude PD; 0 = ideal attitude (snaps to the command)." },
         "kp": { "type": "number", "minimum": 0, "default": 4 },
         "kd": { "type": "number", "minimum": 0, "default": 3 },
         "target": {
           "type": "object",
           "description": "{position:[x,y,z]} or {periapsis_altitude_m, body}; solved by coarse 3-DOF damped secant/bisection shooting (<= max_shoot_iters) before the full 6-DOF pass.",
           "properties": {
-            "position": { "$ref": "#/$defs/shot_vector" },
+            "position": { "$ref": "#/$defs/shot_vector", "description": "World point (m) the trajectory must pass through; the actor offset is added." },
             "periapsis_altitude_m": { "type": "number" },
             "body": { "type": "integer", "minimum": 0, "default": 0 }
           },
@@ -15686,9 +15689,10 @@
     },
     "solver_6dof": {
       "type": "object",
-      "description": "Omnidirectional 120Hz RK4 6-DOF rigid-body, aerodynamic, orbital, and runway physics solver.",
+      "description": "Omnidirectional 120Hz RK4 6-DOF rigid-body, aerodynamic, orbital, and runway physics solver. As shot motion_6dof it drives the actor like flight_6dof: world = translate(actor offset) * solve(t) * scale(actor scale); the actor rot_deg is the initial attitude (same as rot_deg here; give it once), so world fields stay world axes and the actor offset only translates the whole solve. As clip-edit solve_6dof it drives one bone. A field the chosen kind does not read is an error.",
       "properties": {
         "kind": {
+          "description": "free_6dof: commands drive everything (default). orbital: orbit around body_pos or gravity_bodies[0], attitude from the top-level fields plus optional commands. runway_takeoff, glideslope_landing, reentry: built-in command programs; they take no commands.",
           "enum": [
             "free_6dof",
             "orbital",
@@ -15698,20 +15702,29 @@
           ]
         },
         "mode": {
+          "description": "clip-edit solve_6dof only: replace or compose the bone's pose.",
           "enum": [
             "replace",
             "compose"
           ]
         },
         "bone": {
-          "type": "string"
+          "type": "string",
+          "description": "clip-edit solve_6dof only: bone to drive (default root)."
         },
         "duration_s": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "maximum": 600
+          "description": "Solve length (s). Every 120 Hz step is kept: duration_s*120 steps x 88 B must fit the working-memory budget (--mem-mb), the same rule as flight_6dof."
+        },
+        "t0": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "Actor (or clip) time in s the solve starts at, like beats[].t0; before it the actor holds the initial state, and commands[].t count from it. Same field as flight_6dof.t0."
         },
         "forward_axis": {
+          "description": "Body nose and thrust axis. Default -z (flight_6dof defaults to +y).",
           "enum": [
             "-z",
             "+z",
@@ -15734,7 +15747,8 @@
         },
         "burn_rate": {
           "type": "number",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Propellant flow (kg/s) at |throttle| 1; thrust stops once mass reaches dry_mass. 0 = constant mass."
         },
         "inertia": {
           "type": "array",
@@ -15770,30 +15784,35 @@
           "maxItems": 3
         },
         "pos": {
+          "description": "Start position (m), world axes; as motion_6dof the actor offset is added.",
           "type": "array",
           "items": { "type": "number" },
           "minItems": 3,
           "maxItems": 3
         },
         "vel": {
+          "description": "Start velocity (m/s), world.",
           "type": "array",
           "items": { "type": "number" },
           "minItems": 3,
           "maxItems": 3
         },
         "rot_deg": {
+          "description": "Initial attitude, Euler degrees applied Z*Y*X like actor rot_deg (as motion_6dof the actor rot_deg fills this); overrides the attitude the preset kinds compute.",
           "type": "array",
           "items": { "type": "number" },
           "minItems": 3,
           "maxItems": 3
         },
         "omega_deg_s": {
+          "description": "Initial angular velocity (deg/s) about the body axes.",
           "type": "array",
           "items": { "type": "number" },
           "minItems": 3,
           "maxItems": 3
         },
         "gravity": {
+          "description": "Uniform world gravity (m/s^2).",
           "type": "array",
           "items": { "type": "number" },
           "minItems": 3,
@@ -15805,6 +15824,7 @@
             "type": "object",
             "properties": {
               "pos": {
+                "description": "World position (m).",
                 "type": "array",
                 "items": { "type": "number" },
                 "minItems": 3,
@@ -15841,6 +15861,7 @@
             "rho0": { "type": "number", "minimum": 0 },
             "scale_height": { "type": "number", "exclusiveMinimum": 0 },
             "wind": {
+              "description": "World wind velocity (m/s).",
               "type": "array",
               "items": { "type": "number" },
               "minItems": 3,
@@ -15871,6 +15892,7 @@
         "start_angle_deg": { "type": "number" },
         "retrograde": { "type": "boolean" },
         "attitude_mode": {
+          "description": "free_6dof and orbital: attitude before the first command, which commands keep until they name another (orbital default prograde, free_6dof default free).",
           "enum": [
             "free",
             "prograde",
@@ -15880,9 +15902,16 @@
             "target_dir"
           ]
         },
-        "yaw_deg": { "type": "number" },
-        "bank_deg": { "type": "number" },
-        "alpha_deg": { "type": "number" },
+        "target_dir": {
+          "description": "free_6dof and orbital: world direction the nose (forward_axis) aims in attitude_mode target_dir; default [0,0,-1].",
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "yaw_deg": { "type": "number", "description": "Heading (deg about +Y, 0 = -Z): the preset kinds' heading; free_6dof/orbital horizon-mode yaw." },
+        "bank_deg": { "type": "number", "description": "Bank (deg) about the nose. Read by free_6dof, orbital, runway_takeoff, reentry." },
+        "alpha_deg": { "type": "number", "description": "Angle of attack (deg) for velocity_alpha. Read by free_6dof, orbital, reentry." },
         "vr_m_s": { "type": "number", "minimum": 0 },
         "climb_alpha_deg": { "type": "number" },
         "glideslope_deg": { "type": "number" },
@@ -15900,25 +15929,29 @@
         "entry_angle_deg": { "type": "number" },
         "commands": {
           "type": "array",
+          "description": "free_6dof and orbital only. Keys sorted by t (s from t0). A key changes only the fields it names; omitted fields keep the previous key's value (the first key starts from the top-level attitude_mode, target_dir, yaw_deg, bank_deg, alpha_deg). Numbers and vectors ease (smoothstep) between keys; attitude_mode and on_ground_align switch at the key's t. The first key's values also apply before its t.",
           "items": {
             "type": "object",
             "properties": {
               "t": { "type": "number", "minimum": 0 },
-              "throttle": { "type": "number", "minimum": -1, "maximum": 2 },
+              "throttle": { "type": "number", "minimum": -1, "maximum": 2, "description": "Fraction of max_thrust_n along the nose; negative = reverser." },
               "brake": { "type": "number", "minimum": 0, "maximum": 1 },
               "force_local": {
+                "description": "Force (N) in body axes.",
                 "type": "array",
                 "items": { "type": "number" },
                 "minItems": 3,
                 "maxItems": 3
               },
               "force_world": {
+                "description": "Force (N) in world axes.",
                 "type": "array",
                 "items": { "type": "number" },
                 "minItems": 3,
                 "maxItems": 3
               },
               "torque_local": {
+                "description": "Torque (N*m) in body axes.",
                 "type": "array",
                 "items": { "type": "number" },
                 "minItems": 3,
@@ -15939,6 +15972,7 @@
               "yaw_deg": { "type": "number" },
               "alpha_deg": { "type": "number" },
               "target_dir": {
+                "description": "World direction the nose (forward_axis) aims in attitude_mode target_dir.",
                 "type": "array",
                 "items": { "type": "number" },
                 "minItems": 3,
