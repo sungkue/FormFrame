@@ -72,6 +72,7 @@ uniform vec2 u_size_span;
 uniform float u_near;
 uniform vec4 u_wind_params; // strength, time, gust_speed, height_scale
 uniform vec4 u_crown_ext;   // cx, cy, cz, radius
+uniform vec3 u_render_origin; // instances are world space; everything else is relative to this
 
 out vec2 v_uv0;
 out vec2 v_uv1;
@@ -88,7 +89,7 @@ void main() {
         lp.z += (gust * 0.07) * u_wind_params.x * wf;
     }
     mat4 inst_m = mat4(a_inst_c0, a_inst_c1, a_inst_c2, a_inst_c3);
-    vec3 wp = (inst_m * vec4(lp, 1.0)).xyz;
+    vec3 wp = (inst_m * vec4(lp, 1.0)).xyz - u_render_origin;
     vec3 q = wp - (u_mode == 0 ? vec3(0.0) : u_origin_lo);
     if (u_mode == 0) {
         float px = 2.0 + (dot(wp, u_axis_r) - u_origin_lo.x) * u_scale.x;
@@ -313,6 +314,8 @@ uniform float u_view_focal;
 uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
+// GPU positions (v_world_pos, u_view_eye, lights, shadow frames) are world - u_render_origin
+uniform vec3 u_render_origin;
 
 uniform int u_pbr;
 uniform int u_shading_toon;
@@ -797,6 +800,9 @@ uniform int u_view_ortho;
 uniform vec2 u_view_range;
 uniform float u_view_near;
 uniform float u_depth_bias_m;
+// shortcut: static buffers (terrain, instances) are f32 world, so far from the world origin they keep
+// f32 world precision; upload them relative to a shot origin when large-coordinate terrain is needed
+uniform vec3 u_static_offset; // -render origin for world-space static buffers (terrain), else 0
 
 out vec3 v_world_pos;
 out vec3 v_world_norm;
@@ -808,7 +814,8 @@ out float v_cam_z;
 out vec4 v_crown_info;
 
 void main() {
-    v_world_pos = a_pos;
+    vec3 p = a_pos + u_static_offset;
+    v_world_pos = p;
     v_world_norm = a_norm;
     v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), dot(a_norm, u_view_back));
     v_uv0 = a_uv0;
@@ -816,7 +823,7 @@ void main() {
     v_color = a_color;
     v_crown_info = vec4(0.0);
 
-    vec3 d = a_pos - u_view_eye;
+    vec3 d = p - u_view_eye;
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
     float cz = -dot(d, u_view_back);
@@ -827,19 +834,17 @@ void main() {
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
         float nz = (cz - u_depth_bias_m - 0.001) / span;
-        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+        gl_Position = vec4(nx, ny, ff_ortho_clip_z(nz), 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
-        float far_d = max(u_view_range.y, 1.0);
-        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
         float clip_z;
-        if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
+        if (abs(u_depth_bias_m) > 1e-7 && cz > u_view_near + u_depth_bias_m) {
+            // depth of the biased point, kept at this vertex's w so rasterization stays put
             float cz_d = cz - u_depth_bias_m;
-            float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-            clip_z = clip_z_d * (cz / cz_d);
+            clip_z = ff_clip_z(cz_d, u_view_near) * (cz / cz_d);
         } else {
-            clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+            clip_z = ff_clip_z(cz, u_view_near);
         }
         gl_Position = vec4(nx, ny, clip_z, cz);
     }
@@ -870,6 +875,7 @@ uniform float u_view_near;
 uniform float u_depth_bias_m;
 uniform vec4 u_wind_params; // strength, time, gust_speed, height_scale
 uniform vec4 u_crown_ext;   // cx, cy, cz, radius (>0 enables crown self-shadowing)
+uniform vec3 u_render_origin; // instances are world space; the view is relative to this
 
 out vec3 v_world_pos;
 out vec3 v_world_norm;
@@ -885,7 +891,7 @@ void main() {
     if (u_wind_params.x > 0.0) {
         float wf = smoothstep(0.05, 0.85, max(lp.y, 0.0) / max(u_wind_params.w, 0.4));
         float gust = sin(dot(a_inst_c3.xz, vec2(0.11, 0.07)) - u_wind_params.y * u_wind_params.z + a_inst_tint.a * 6.2831853);
-        float cam_d = length(a_inst_c3.xyz - u_view_eye);
+        float cam_d = length(a_inst_c3.xyz - u_render_origin - u_view_eye);
         float flutter = 0.05 * sin(u_wind_params.y * 4.3 + lp.y * 3.1 + a_inst_tint.a * 17.0) * (1.0 - smoothstep(25.0, 120.0, cam_d));
         lp.x += (gust * 0.14 + flutter) * u_wind_params.x * wf;
         lp.z += (gust * 0.07) * u_wind_params.x * wf;
@@ -897,7 +903,6 @@ void main() {
     mat3 nmat = abs(det) > 1e-12 ? transpose(inverse(m3)) : m3;
     vec3 wn = normalize(nmat * a_norm);
 
-    v_world_pos = wp;
     v_world_norm = wn;
     v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     v_uv0 = a_uv0;
@@ -911,6 +916,8 @@ void main() {
     } else {
         v_crown_info = vec4(0.0);
     }
+    wp -= u_render_origin;
+    v_world_pos = wp;
 
     vec3 d = wp - u_view_eye;
     float cx = dot(d, u_view_right);
@@ -923,19 +930,17 @@ void main() {
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
         float nz = (cz - u_depth_bias_m - 0.001) / span;
-        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+        gl_Position = vec4(nx, ny, ff_ortho_clip_z(nz), 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
-        float far_d = max(u_view_range.y, 1.0);
-        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
         float clip_z;
-        if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
+        if (abs(u_depth_bias_m) > 1e-7 && cz > u_view_near + u_depth_bias_m) {
+            // depth of the biased point, kept at this vertex's w so rasterization stays put
             float cz_d = cz - u_depth_bias_m;
-            float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-            clip_z = clip_z_d * (cz / cz_d);
+            clip_z = ff_clip_z(cz_d, u_view_near) * (cz / cz_d);
         } else {
-            clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+            clip_z = ff_clip_z(cz, u_view_near);
         }
         gl_Position = vec4(nx, ny, clip_z, cz);
     }
@@ -1553,8 +1558,9 @@ void main() {{
         float wetness = u_proc_params1.z;
         float dado = u_proc_params1.w;
         float out_r, out_m; int hm, he; vec3 out_em, out_wn;
+        vec3 proc_p = v_world_pos + u_render_origin;
         surf_base = eval_proc(
-            u_proc_shader, v_world_pos, v_world_pos, wn, surf_base, rough, metal,
+            u_proc_shader, proc_p, proc_p, wn, surf_base, rough, metal,
             strength, scale, wear, wetness, dado, u_proc_sec_color.w > 0.5, u_proc_sec_color.rgb,
             out_r, out_m, hm, out_em, he, out_wn
         ).rgb;
@@ -3388,11 +3394,12 @@ void main() {{
     }}
     vec3 sd = normalize(u_sun_dir);
     vec3 sc = u_sun_color;
-    float c_shad = cloud_shadow_2d(wp.xz, sd, u_atmo_p1.y, u_atmo_p1.z, u_atmo_p1.w, u_cloud_time);
+    vec3 wp_abs = wp + u_render_origin;
+    float c_shad = cloud_shadow_2d(wp_abs.xz, sd, u_atmo_p1.y, u_atmo_p1.z, u_atmo_p1.w, u_cloud_time);
     vec3 em = texelFetch(u_rt5, px, 0).rgb;
     vec3 col = max(c0.rgb - em, vec3(0.0)) * c_shad + em;
 
-    float h_rel = max(wp.y - u_atmo_p0.w, 0.0);
+    float h_rel = max(wp_abs.y - u_atmo_p0.w, 0.0);
     float h_den = u_atmo_p0.y * exp(-h_rel * u_atmo_p0.z);
     float optical = clamp((u_atmo_p0.x + h_den) * d, 0.0, 8.0);
     float fog_t = 1.0 - exp(-optical);
@@ -3515,8 +3522,9 @@ uniform vec3 u_ink_color;
 uniform vec3 u_wash_steps;
 uniform float u_opacity;
 uniform vec2 u_standing_clear;
-uniform float u_floor_y;
+uniform float u_floor_y; // relative to u_render_origin, like v_world_pos
 uniform int u_cover_pass;
+uniform vec3 u_render_origin;
 
 float fl_hash2(vec2 p) {
     return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
@@ -3547,7 +3555,7 @@ void main() {
     if (iz <= opaque) discard;
 
     float gas_r = max(texture(u_gas_tex, v_uv).r, 0.0);
-    float tooth = 0.8 + 0.4 * fl_noise2(v_world_pos.xz * 24.0);
+    float tooth = 0.8 + 0.4 * fl_noise2((v_world_pos.xz + u_render_origin.xz) * 24.0);
     float d = gas_r * tooth;
     float d0 = fl_smoothstep(0.03, 0.30, d);
     float d1 = fl_smoothstep(0.22, 0.38, d);
@@ -3592,12 +3600,12 @@ pub(crate) const CUSTOM_FS_PRELUDE: &str = r#"#version 330 core
 // Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage.
 // main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself.
 // Pass choice is per mesh: the blend pass if blend is alpha or add, the glTF alphaMode is BLEND, an erosion map is set, or material_keys opacity is below 1; otherwise the opaque pass.
-// Opaque pass: depth test LESS, depth write = depth_write (default true for opaque); all six targets are written with alpha 1 and a is ignored, so call discard yourself for cutouts.
-// Blend pass: drawn after all opaque geometry, meshes sorted far to near (per mesh, not per triangle); depth test LEQUAL against the opaque depth; depth write = depth_write (default false for alpha and add).
+// Opaque pass: depth test keeps the nearer fragment (GREATER with result.depth_mode reversed_z, LESS with standard_infinite), depth write = depth_write (default true for opaque); all six targets are written with alpha 1 and a is ignored, so call discard yourself for cutouts.
+// Blend pass: drawn after all opaque geometry, meshes sorted far to near (per mesh, not per triangle); depth test nearer-or-equal (GEQUAL with reversed_z, LEQUAL with standard_infinite) against the opaque depth; depth write = depth_write (default false for alpha and add).
 // The blend pass writes out_rt0 only (no normal, mask, outline or emitter data) and discards fragments with a <= 1e-4.
 // Alpha is straight, not premultiplied: return unpremultiplied rgb. alpha: dst.rgb = rgb*a + dst.rgb*(1-a), dst.a = a + dst.a*(1-a). add: dst.rgb += rgb*a, dst.a unchanged.
 // A blend opaque mesh that lands in the blend pass uses the alpha equation. Back faces are culled unless the glTF material is doubleSided.
-in vec3 v_world_pos; // world space position in world units (the units of job positions), interpolated
+in vec3 v_world_pos; // world space position minus u_render_origin, in world units (the units of job positions), interpolated
 in vec3 v_world_norm; // world space normal, unit per vertex but interpolated: normalize before use; not flipped on back faces (check gl_FrontFacing)
 in vec3 v_view_norm; // the same normal in camera axes (x = u_view_right, y = u_view_up, z = u_view_back, +z faces the camera): normalize before use
 in vec2 v_uv0; // mesh TEXCOORD_0 as stored, (0,0) if absent, not clamped; u_uv_scale and u_uv_offset are not applied
@@ -3615,7 +3623,8 @@ layout(location = 5) out vec4 out_rt5;
 
 uniform float u_time; // seconds: u_frame / fps (output time); with time_scale_keys, the speed-ramped clock that VFX use; hitstops alone do not pause it
 uniform int u_frame; // absolute output frame number (not reset to 0 at the first rendered frame)
-uniform vec3 u_view_eye; // camera position, world space, world units
+uniform vec3 u_view_eye; // camera position minus u_render_origin, world units
+uniform vec3 u_render_origin; // world space, world units: (0,0,0) while the camera is within 2048 of the world origin on every axis, else the camera position rounded to a 4096 grid per axis; add it to v_world_pos for world-anchored patterns
 uniform vec3 u_view_right; // camera x axis, world space, unit length
 uniform vec3 u_view_up; // camera y axis, world space, unit length
 uniform vec3 u_view_back; // camera z axis, world space, unit length, pointing toward the camera (view direction = -u_view_back)
@@ -3623,7 +3632,7 @@ uniform float u_view_focal; // in u_view_size pixels: perspective, pixels per un
 uniform vec2 u_view_size; // render target size in pixels including supersampling (not the output resolution); gl_FragCoord.xy / u_view_size is 0..1
 uniform int u_view_ortho; // 1 = orthographic, 0 = perspective
 uniform vec2 u_view_range; // (near, far) depth span of the shot along the view axis, world units
-uniform float u_view_near; // near clip distance, world units
+uniform float u_view_near; // near clip distance of the projection, world units (there is no far clip plane)
 uniform float u_depth_bias_m; // this material's depth_bias_m, world units, already subtracted from v_cam_z
 uniform float u_glint_cap; // not set for custom_shader: always 0
 
@@ -3741,6 +3750,7 @@ uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
 uniform float u_view_near;
+uniform vec3 u_render_origin;
 
 uniform int u_layers;
 uniform float u_length;
@@ -3808,7 +3818,7 @@ void main() {
     float wmag = length(u_wind);
     if (wmag > 1e-4) {
         vec3 wdir = u_wind / wmag;
-        float spatial_phase = dot(a_pos, wdir) * 5.2 + a_rest_pos.y * 3.1;
+        float spatial_phase = dot(a_pos + u_render_origin, wdir) * 5.2 + a_rest_pos.y * 3.1;
         float omega_t = u_time * u_wind_freq * 6.2831853;
         float gust = 1.0 + u_wind_gust * sin(omega_t * 0.45 - spatial_phase);
         float flutter = 0.24 * u_wind_gust * sin(omega_t * 1.35 + dot(a_rest_pos, vec3(19.3, 27.1, 13.7)));
@@ -3846,14 +3856,11 @@ void main() {
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
         float nz = (cz - 0.001) / span;
-        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+        gl_Position = vec4(nx, ny, ff_ortho_clip_z(nz), 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
-        float far_d = max(u_view_range.y, 1.0);
-        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
-        float clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-        gl_Position = vec4(nx, ny, clip_z, cz);
+        gl_Position = vec4(nx, ny, ff_clip_z(cz, u_view_near), cz);
     }
 }
 "#;
@@ -4060,6 +4067,8 @@ mod tests {
             );
         }
         assert!(glsl.contains("vec4 shade_custom()"));
-        assert!(blend.contains("not premultiplied") && blend.contains("depth test LEQUAL"));
+        assert!(
+            blend.contains("not premultiplied") && blend.contains("depth test nearer-or-equal")
+        );
     }
 }
