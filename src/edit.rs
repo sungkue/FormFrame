@@ -217,7 +217,12 @@ pub fn execute(j: &J) -> R<J> {
         return fail("invalid edit fps");
     }
     let graph = Graph::build(j, &media, w, h, fps)?;
-    let codec = crate::render_types::codec(j["codec"].s().unwrap_or("h264"))?;
+    let codec = crate::render_types::codec_for(
+        j["codec"].s().unwrap_or("h264"),
+        w,
+        h,
+        crate::system::default_renderer() != "cpu",
+    )?;
     let path = j["output"].s()?;
     if j["dry_run"] != J::Bool(true) {
         let out = Output::new(Path::new(path))?;

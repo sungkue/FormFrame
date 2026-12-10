@@ -77,9 +77,15 @@ impl<'j> OutputPlan<'j> {
         Ok(Self { out, frames })
     }
 
-    pub(super) fn codec(&self, j: &J) -> R<&'static [&'static str]> {
+    pub(super) fn codec(&self, j: &J, w: usize, h: usize) -> R<&'static [&'static str]> {
+        let allow_hw = j["renderer"]
+            .s()
+            .unwrap_or(crate::system::default_renderer())
+            != "cpu";
         Ok(match self.frames {
-            Some(Frames::Video(_)) => crate::render_types::codec(j["codec"].s().unwrap_or("h264"))?,
+            Some(Frames::Video(_)) => {
+                crate::render_types::codec_for(j["codec"].s().unwrap_or("h264"), w, h, allow_hw)?
+            }
             Some(_) => &["png"],
             None => &["none"],
         })
