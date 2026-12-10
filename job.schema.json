@@ -8030,7 +8030,14 @@
         },
         "probe_json": {
           "type": "string",
-          "description": "Write per-frame diagnostics of the final rgb frame as JSONL (frame, mean_rgb, highlight_clip_pct, bg_dark_ratio, plume_bright_px, halo_bleed_ratio, purple_ratio, ship_region_contrast)."
+          "description": "Write per-frame diagnostics of the final rgb frame as JSONL (frame, mean_rgb, highlight_clip_pct, bg_dark_ratio, plume_bright_px, ship_region_contrast). Colour skew and halo bleed are judged once, in result.probe."
+        },
+        "intent_allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Probe codes declared intentional, case-insensitive (chromatic_skew, hero_occlusion, skirt_spill_exceeded, isotropic_halo_bleed). result.probe does not report them. The CLI flag --allow adds to this list."
         },
         "follow_damping_s": {
           "type": "number",
@@ -8506,6 +8513,9 @@
         },
         "renderer_fallback": {
           "type": "string"
+        },
+        "probe": {
+          "description": "First-frame probe verdict: \"ok\", or an object mapping each violated code to its score."
         }
       },
       "required": [
