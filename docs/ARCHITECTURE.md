@@ -22,7 +22,6 @@
 | `docs/ai/{modeling,rigging,motion,lookdev,cinematic,pipeline}.md` | AI Agents | One deep-dive per discovery domain; `tool domain <id>` returns the matching path. Open one at a time |
 | [docs/ai/gpu.md](ai/gpu.md), [docs/ai/external-cloth.md](ai/external-cloth.md) | AI Agents | Renderer selection and fallback; optional external cloth tools |
 | `docs/ai/vfx/{GUIDE,recipes,diagnosis}.md` | AI Agents (opt-in) | VFX craft guide, recipes and symptom diagnosis |
-| [docs/ai/craft/INDEX.md](ai/craft/INDEX.md) + 22 cards in 7 folders | AI Agents (opt-in) | Craft playbook; open the one or two cards the index points to |
 | `examples/*.json`, `profiles/*.json` | Users / CI | Runnable batch examples (CI dry-runs two and runs the quickstart); humanoid rig and QA profiles, default thresholds embedded by `src/quality.rs` |
 
 ---

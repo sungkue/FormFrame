@@ -27,7 +27,7 @@
 ---
 
 ## 우주·플라이바이 시네마 결합 규율
-- 행성 스윙바이·발사 영상은 [00-cinema-playbook](../craft/cinematic/00-cinema-playbook.md)의 전체 포스트 체인을 거치고, 카메라는 [camera-and-trailer-direction](../craft/cinematic/camera-and-trailer-direction.md)의 Subject-to-Landmark Alignment를 따른다(로봇식 슬루·피사체 고정 추적 금지).
+- 행성 스윙바이·발사 영상은 `cine_*` 전체 포스트 체인을 거치고, 카메라는 랜드마크 정렬(Subject-to-Landmark Alignment)을 따른다(로봇식 슬루·피사체 고정 추적 금지).
 - 볼류메트릭·플룸·재진입·Max-Q 안티-컷오프: 8~12 m 경계구에서 하드 컷하지 않는다(경계 전에 1% 미만으로 점근 감쇠). Max-Q를 분리된 원뿔 3개로, 핫 스테이징을 고정 방사 막대 루프로 하드코딩하지 않는다. 연속 후류와 노이즈 이류(`vfx_particles`, `vfx_fluid_2d`, `ribbon_trails`)로 이어 붙인다.
 
 ---

@@ -1,7 +1,7 @@
 # FormFrame Domain Guide: `lookdev` (7 ops)
 
 > 렌더·룩 작업 가이드. 세부는 `formframe tool domain lookdev --json`, `formframe tool describe --op <op> --fields look_preset,camera,terrain --json`, 골격은 `formframe tool template cinematic_shot --json`.
-> 필요할 때만 여는 카드: VFX [vfx/GUIDE.md](vfx/GUIDE.md) ([recipes](vfx/recipes.md) · [diagnosis](vfx/diagnosis.md)) · [노화·젖음](craft/surface/pbr-aging-wetness.md) · [털·이끼](craft/surface/fur-rug-moss.md) · [수묵·셀](craft/surface/npr-ink-and-cel.md) · [파편](craft/physics/rigid-debris-and-mass.md) · [연기·물](craft/physics/fluid-smoke-and-water.md) · 영상·트레일러는 [00-cinema-playbook](craft/cinematic/00-cinema-playbook.md) · [포스트·금속](craft/cinematic/post-chain-and-hero-metal.md) · [하늘·대기·월드](craft/cinematic/sky-atmosphere-and-world.md) · [우주 천체](craft/addins/cosmos-astrophysics.md) · [타격 접촉면](craft/addins/terra-2way-fsi.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
+> 필요할 때만 여는 카드: VFX [vfx/GUIDE.md](vfx/GUIDE.md) ([recipes](vfx/recipes.md) · [diagnosis](vfx/diagnosis.md))
 
 ## 소속 명령
 - **`shot`**: 스틸 PNG / MP4 / `png_seq` 렌더러. AOV, `look_preset`/`lens`/`atmosphere`/`terrain`/`instances`, NPR, 120Hz 물리, VFX.

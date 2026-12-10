@@ -1,7 +1,6 @@
 # FormFrame Domain Guide: `modeling` (7 ops)
 
 > **CLI 드릴다운**: `formframe tool domain modeling --json` | `formframe tool describe --op <op> [--fields a,b.c] [--full] --json` | `formframe tool template master_modeling --json`
-> **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [베벨 위계](craft/modeling/hard-surface-bevel.md) · [유기체 비례](craft/modeling/organic-proportion.md) · [리토포·UV 베이크](craft/modeling/retopo-and-uv-bake.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
 
 ## 소속 명령 (7개)
 - **`forma`**: 프로시저럴 3D 모델링·불리언·스윕·`loft`·`revolve`·`subsurf`·`remesh`·`unwrap` (`#include` / `#include_once` 전처리, `compact: true` 권장).
