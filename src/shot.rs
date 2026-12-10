@@ -173,6 +173,8 @@ struct Frame {
     /// `frames_report` pixel slot per sample, row frames only (else empty): 0 nothing opaque, 1..=29 listed actor,
     /// 30 opaque non-actor, 31 actor without a slot.
     actor_slot: Vec<u8>,
+    /// `frames_report` sprite fragments per emitter id (I12), row frames only (else empty: no counting).
+    pub(super) frags: Vec<u32>,
     pub(super) vfx_cover: Vec<u8>,
     pub(super) diag_n: Vec<[f32; 3]>,
     pub(super) diag_curv: Vec<f32>,
@@ -246,6 +248,7 @@ impl Frame {
             hero_mask,
             hero_offset: 0,
             actor_slot: Vec::new(),
+            frags: Vec::new(),
             vfx_cover,
             diag_n,
             diag_curv,
@@ -321,16 +324,34 @@ impl Frame {
                     let uv = (0..3).fold(V::default(), |acc, k| {
                         acc + tri[k].1 * (weights[k] * if view.ortho { 1. } else { depth[k] / d })
                     });
-                    let (color, mut alpha, mut dst) = sprite.shade(uv.0, uv.1);
-                    if alpha <= 0. {
-                        continue;
-                    }
                     let sd = sprite.soft_depth();
-                    if sd > 0. && opaque > 0. {
+                    let soft = sd > 0. && opaque > 0.;
+                    let fade = if soft {
                         let scene_d = 1. / f64::from(opaque);
                         let frag_d = if view.ortho { d } else { 1. / d };
                         let t = ((scene_d - frag_d).max(0.) / sd).clamp(0., 1.);
-                        let fade = t * t * (3. - 2. * t);
+                        t * t * (3. - 2. * t)
+                    } else {
+                        1.
+                    };
+                    // the GPU query's rule: past the depth test and not faded out by soft depth
+                    if fade > 0.
+                        && let Some(n) = self.frags.get_mut(sprite.emitter())
+                    {
+                        *n += 1;
+                    }
+                    // shortcut: lit sprites are shaded flat on the CPU path, build a PixelLight from the stage lights when CPU lit sprites matter
+                    let light = crate::vfx::PixelLight {
+                        irradiance: &|_, _| V(1., 1., 1.),
+                        key_dir: V::Y,
+                        key_radiance: V::default(),
+                        to_eye: V(0., 0., 1.),
+                    };
+                    let (color, mut alpha, mut dst) = sprite.shade(uv.0, uv.1, &light);
+                    if alpha <= 0. {
+                        continue;
+                    }
+                    if soft {
                         alpha *= fade;
                         if !sprite.is_add() {
                             dst = 1. - (1. - dst) * fade;
@@ -3116,7 +3137,9 @@ pub(crate) fn view_from_camera_spec(
     let center = lo.lerp(hi, 0.5);
     let extent = hi - lo;
     let radius = (hi - center).len().max(0.01);
-    let subj = SubjectFrame::from_actor(m, world, crate::math::Tr::default().mat(), lo, hi, None);
+    let body = crate::body::Body::resolve(m, &J::Null, "rig_roles").unwrap_or_default();
+    let subj =
+        SubjectFrame::from_actor(m, &body, world, crate::math::Tr::default().mat(), lo, hi, None);
     let cam = if *cam_spec != J::Null {
         cam_spec.clone()
     } else {
@@ -3139,7 +3162,7 @@ pub(crate) fn view_from_camera_spec(
         ])
     };
     let wrapper = obj([("camera", cam)]);
-    evaluate_camera(&wrapper, 0.0, 30.0, &subj, V::default(), w, h)
+    evaluate_camera(&wrapper, 0.0, 30.0, &subj, V::default(), w, h, None, &[])
 }
 
 pub(crate) struct DiagBuffers {
@@ -3400,6 +3423,14 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         crate::film::fill(j.to_mut(), &stage.fields());
     }
     let j = j.as_ref();
+    let expanded = crate::vfx_presets::expand(j, &|p: &Path| load(p))?;
+    let (j, vfx_effects) = match &expanded {
+        Some((job, table)) => {
+            crate::vfx::check(job)?;
+            (job, Some(table.clone()))
+        }
+        None => (j, None),
+    };
     let inherited = crate::shot_world::inherit_job(j)?;
     let (j, state_in) = match &inherited {
         Some((job, state)) => (job, Some(state)),
@@ -3429,7 +3460,29 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut tracks = Tracks::open(j, &scene)?;
     let subject = Subject::rig(j, &mut scene)?;
     let lighting = Lighting::parse(j)?;
-    let cameras = Views::shoot(j, &scene, &world, rig, &lighting, &subject, &mut tracks)?;
+    let cameras = Views::shoot(
+        j,
+        &scene,
+        &world,
+        rig,
+        &lighting,
+        &subject,
+        &mut tracks,
+        &vfx.effects.kicks,
+    )?;
+    if scene.ui.is_some() {
+        let all: Vec<usize> = (0..scene.actors.len()).collect();
+        let boxes = sensors::screen_boxes(&scene, &world, &cameras.views, &all)?;
+        if let Some(ui) = scene.ui.as_mut() {
+            ui.place(world.start..=world.end, &boxes);
+        }
+    }
+    let ui_report = |m: &crate::ui::UiMeasure, dry: bool| {
+        scene
+            .ui
+            .as_ref()
+            .and_then(|u| crate::ui::report(Some(u), m, &scene.chapters, scene.w, scene.h, dry))
+    };
     let trajectory = j["trajectory_out"]
         .s()
         .ok()
@@ -3457,6 +3510,12 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if let Some(auto) = report::auto(&scene, &cameras) {
             preview["auto"] = auto;
         }
+        if let Some(u) = ui_report(&crate::ui::UiMeasure::default(), true) {
+            preview["ui"] = u;
+        }
+        if let Some(t) = vfx_effects {
+            preview["vfx_effects"] = t;
+        }
         report_look_limits(j, &scene);
         return Ok(preview);
     };
@@ -3466,6 +3525,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if let Some(file) = trajectory {
         track_files.result["trajectory_out"] = st(&file.path.to_string_lossy());
         track_files.sealed.push(file);
+    }
+    if let Some(ui) = &scene.ui {
+        track_files.sealed.extend(ui.write_sidecars()?);
     }
     let rendered = frames::render(
         j,
@@ -3504,6 +3566,12 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let marks = crate::bind::event_rows(&scene.labels, &pairs, &world.clock, scene.fps, window);
     if let Some(m) = marks {
         result["marks"] = m;
+    }
+    if let Some(u) = ui_report(&rendered.ui.unwrap_or_default(), false) {
+        result["ui"] = u;
+    }
+    if let Some(t) = vfx_effects {
+        result["vfx_effects"] = t;
     }
     if let Ok(name) = preset.s() {
         let filled = preset_filled.into_iter().map(st).collect();
@@ -3818,6 +3886,8 @@ fn build_gpu_shot_setup(
         .collect();
 
     let gpu_film = crate::gpu::GpuFilmConfig {
+        fog_height: film.fog_height(),
+        fog_noise: film.fog_noise(),
         shadow: film.shadow,
         ao: film.ao,
         ao_strength: film.ao_strength() as f32,
@@ -4093,6 +4163,8 @@ fn prepare_gpu_frame(
     world_fx: &crate::shot_world::WorldFx,
     dynamic_meshes: &[Vec<bool>],
     ext_passes: &[Arc<dyn crate::ext::PreparedRenderShot>],
+    measure: bool,
+    screen: Vec<(usize, f32, crate::screen_shader::ScreenTo)>,
 ) -> R<(crate::gpu::GpuFrameInput, Option<Image>, [Vec<usize>; 2])> {
     let time = f as f64 / fps;
     // GPU positions are world - origin, subtracted in f64 before every f32 cast below
@@ -4561,6 +4633,14 @@ fn prepare_gpu_frame(
                 erosion,
                 ink_edge,
                 tex_idx,
+                tail_fade: d.tail_fade as f32,
+                emitter: d.emitter as u32,
+                lit: d.lit.map(|l| l.map(|v| v as f32)),
+                axes: d.axes.map(|a| a.a().map(|v| v as f32)),
+                emission: d.emission.a().map(|v| v as f32),
+                occlusion: d.occlusion.map(|o| o as f32),
+                beam: d.beam.map(|v| v as f32),
+                cracks: d.cracks.map(|c| c.map(|v| v as f32)),
                 ..Default::default()
             });
         },
@@ -4657,10 +4737,10 @@ fn prepare_gpu_frame(
                     })
                 })
                 .collect(),
-            measure: false,
-            fog_key: None,
-            bloom_key: None,
-            screen: Vec::new(),
+            measure,
+            fog_key: rig.fog.map(|k| k.map(|v| v as f32)),
+            bloom_key: rig.bloom.map(|k| k.map(|v| v as f32)),
+            screen,
         },
         pose2d_img,
         dropped,
@@ -4700,7 +4780,7 @@ mod tests {
     #[test]
     fn animated_ortho_scale() -> R<()> {
         let j=parse(br#"{"camera":{"projection":"ortho","distance":4},"camera_keys":[{"frame":0,"ortho_scale":2},{"frame":10,"ortho_scale":4}]}"#)?;
-        let view = camera(&j, 5.0, 30.0, V::default(), 1., V::default(), 120, 90)?;
+        let view = camera(&j, 5.0, 30.0, V::default(), 1., V::default(), 120, 90, &[])?;
         assert!(view.ortho);
         assert_eq!(view.focal, 30.);
         assert_eq!(view.project(V(0., 1., 2.)).1, 15.);
@@ -4709,7 +4789,7 @@ mod tests {
     #[test]
     fn unity_handedness_conversion() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[3,4,5],"target":[-2,1,0],"up":[0.2,1,0]}}"#)?;
-        let v = camera(&j, 0.0, 30.0, V::default(), 1., V::default(), 320, 240)?;
+        let v = camera(&j, 0.0, 30.0, V::default(), 1., V::default(), 320, 240, &[])?;
         let row = v.track(0, 0., true);
         assert_eq!(row["pos"].numbers::<3>()?, [3., 4., -5.]);
         let q = Q::from(row["rot_quat"].numbers::<4>()?);
@@ -4722,7 +4802,7 @@ mod tests {
     fn ssr_reflects_bright_source_onto_glossy_floor() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssr":0.9,"quality":"fast","tonemap":true}"#)?;
         let film = Film::new(&j, 16, 16)?;
-        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 16, 16)?;
+        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 16, 16, &[])?;
         let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
         for y in 0..16 {
             for x in 0..16 {
@@ -4751,7 +4831,7 @@ mod tests {
     fn ssgi_bounces_green_floor_onto_matte_wall() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssgi":1.0,"quality":"fast","tonemap":true}"#)?;
         let film = Film::new(&j, 16, 16)?;
-        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 16, 16)?;
+        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 16, 16, &[])?;
         let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
         for y in 0..16 {
             for x in 0..16 {
@@ -4789,7 +4869,7 @@ mod tests {
         }"#,
         )?;
         let film = Film::new(&j, 64, 48)?;
-        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 64, 48)?;
+        let view = camera(&j, 0.0, 30.0, V::default(), 5., V::default(), 64, 48, &[])?;
         let mesh = crate::model::Mesh {
             targets: vec![],
             defaults: vec![],

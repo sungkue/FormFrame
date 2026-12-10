@@ -1,6 +1,6 @@
 # FormFrame
 
-헤드리스 3D 모델링·리깅·모션·렌더 CLI. 요청과 응답은 JSON이고 op는 41개, 순수 Rust(외부 crate 0개).
+헤드리스 3D 모델링·리깅·모션·렌더 CLI. 요청과 응답은 JSON이고 op는 42개, 순수 Rust(외부 crate 0개).
 빌드: `cargo build --release --offline` → `target/release/formframe` (Windows `formframe.exe`).
 
 ## 조회
@@ -15,9 +15,9 @@
 | `formframe tool preset [<family>] [<name>] --json` | 프리셋 목록·내용 | — |
 | `formframe tool shader-prelude` | `custom_shader` 프렐류드 | — |
 | `formframe <op> --schema` | 한 op의 전체 스키마 | — |
-| `job.schema.json` | 요청 검증 스키마 전체(알 수 없는 필드는 거부) | 약 650 KB |
+| `job.schema.json` | 요청 검증 스키마 전체(알 수 없는 필드는 거부) | 약 955 KB |
 
-workflow 템플릿: `master_modeling`, `retopo_bake`, `auto_rig_and_inspect`, `multiview_mocap`, `silhouette_mocap`, `cinematic_shot`, `vfx_action_shot`, `vfx_slash`, `vfx_water_wave`, `vfx_explosion`, `vfx_beam`, `vfx_aura`, `beat_sync_cutscene`, `async_batch`.
+workflow 템플릿: `master_modeling`, `retopo_bake`, `auto_rig_and_inspect`, `multiview_mocap`, `silhouette_mocap`, `cinematic_shot`, `vfx_action_shot`, `vfx_slash`, `vfx_water_wave`, `vfx_explosion`, `vfx_beam`, `vfx_aura`, `beat_sync_cutscene`, `async_batch`, `space_flyby`, `gait_shot`, `vfx_slam`, `dialogue_scene`, `physics_throw`, `end_cutscene`.
 
 ## 도메인
 
@@ -27,7 +27,7 @@ workflow 템플릿: `master_modeling`, `retopo_bake`, `auto_rig_and_inspect`, `m
 | `rigging` | `rig`, `inspect` | [rigging.md](docs/ai/rigging.md) |
 | `motion` | `sync-check`, `triangulate`, `contact-detect`, `mirror-fix`, `game-timing`, `retarget`, `align`, `root-motion`, `clip-edit`, `calibrate-camera`, `silhouette-fit`, `sample`, `undo` | [motion.md](docs/ai/motion.md) |
 | `lookdev` | `shot`, `start`, `sheet`, `motion-sheet`, `compare`, `trails`, `shell` | [lookdev.md](docs/ai/lookdev.md), [gpu.md](docs/ai/gpu.md), [vfx/diagnosis.md](docs/ai/vfx/diagnosis.md) |
-| `cinematic` | `edit`, `framing-qa`, `beat-detect`, `reference`, `overlay` | [cinematic.md](docs/ai/cinematic.md) |
+| `cinematic` | `edit`, `framing-qa`, `beat-detect`, `reference`, `overlay`, `sound` | [cinematic.md](docs/ai/cinematic.md), [ui.md](docs/ai/ui.md) |
 | `pipeline` | `batch`, `score`, `diff`, `job-status`, `job-wait`, `job-cancel`, `job-list` | [pipeline.md](docs/ai/pipeline.md) |
 
 좌표·단위·회전·시간축·렌더 순서·`custom_shader`·응답·바닥·VFX 솔버: [docs/ai/CONTRACT.md](docs/ai/CONTRACT.md).

@@ -122,7 +122,11 @@ pub(super) fn report(
         );
         result["probe"] = r.to_json()["probe"].clone();
     }
-    if let Some(auto) = auto(scene, cameras) {
+    let mut auto = auto(scene, cameras);
+    if let Some(e) = &rendered.exposure {
+        auto.get_or_insert_with(|| obj([]))["exposure"] = e.clone();
+    }
+    if let Some(auto) = auto {
         // a preset's motion blur is not the request's value
         if auto["motion_blur_cut_frames"] != J::Null && j["lens"]["motion_blur"] != J::Null {
             // the count is result.auto.motion_blur_cut_frames
@@ -165,6 +169,39 @@ pub(super) fn report(
             floor_y,
             j,
         )?;
+    }
+    if let Some(cov) = &cameras.coverage {
+        let cast: Vec<crate::acting::CastRef> = actors
+            .iter()
+            .zip(&scene.labels)
+            .map(|(a, label)| crate::acting::CastRef {
+                label: label.as_str(),
+                model: a.model.as_ref(),
+                timeline: &a.timeline,
+            })
+            .collect();
+        result["coverage"] = cov.report(&cameras.views, &cast, clock, start);
+    }
+    // the shot's own model is actor 0 when it has one (`Scene::load`); its fields have no `actors.<k>.` prefix
+    let own = usize::from(scene.specs.first().is_some_and(|s| std::ptr::eq(*s, j)));
+    let mut loco = Vec::new();
+    for (ai, (a, label)) in actors.iter().zip(&scene.labels).enumerate() {
+        let Some((report, rows)) = a.timeline.locomotion() else {
+            continue;
+        };
+        let mut row = report.clone();
+        row["actor"] = st(label);
+        loco.push(row);
+        for (field, got, used, why) in rows {
+            let field = match ai.checked_sub(own) {
+                None => field.clone(),
+                Some(k) => format!("actors.{k}.{field}"),
+            };
+            crate::system::adjusted(&field, got.clone(), used.clone(), why);
+        }
+    }
+    if !loco.is_empty() {
+        result["locomotion_report"] = arr(loco);
     }
     for (k, v) in track_result.obj()? {
         result[k.as_str()] = v.clone();
@@ -264,6 +301,14 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
             out["motion_blur_cut_frames"] = entry(vec![cuts as f64], "camera_cut");
         }
     }
+    if let Some(camera) = &cameras.auto {
+        out["camera"] = camera.clone();
+    }
+    if let Some(stage) = scene.auto.stage {
+        // the start camera sizes the exterior sun and haze (`Film::set_exterior`)
+        let d = views[0].eye - views[0].target;
+        out["stage"] = stage.entry(d.len(), d.0.atan2(d.2).to_degrees());
+    }
     (out != obj([])).then_some(out)
 }
 
@@ -283,7 +328,8 @@ fn subject_defocus(
     }
     let ss = film.ss as f64;
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    let subject = &scene.actors[cameras.subject];
+    // a model-less end card has no subject
+    let subject = scene.actors.get(cameras.subject)?;
     let (start, fps) = (world.start, scene.fps);
     for p in super::actor_samples_at(subject, start, start, fps, &world.clock, 64) {
         let v = view.space(p);

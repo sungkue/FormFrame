@@ -38,11 +38,10 @@ enum Kind {
     DustKick,
     Mist,
     Dissolve,
-    Thrown,
 }
 
 /// Name, kind and its layers in the order they are written (the `tool preset` description).
-const KINDS: [(&str, Kind, &str); 12] = [
+const KINDS: [(&str, Kind, &str); 11] = [
     (
         "impact",
         Kind::Impact,
@@ -86,11 +85,6 @@ const KINDS: [(&str, Kind, &str); 12] = [
         Kind::Dissolve,
         "erosion 0 -> 1 over erosion_noise with a glowing edge per mesh name, motes from the erosion band (emission light)",
     ),
-    (
-        "thrown",
-        Kind::Thrown,
-        "aero sheet flown to target with a trail",
-    ),
 ];
 
 impl Kind {
@@ -111,7 +105,7 @@ impl Kind {
         )
     }
     fn needs_target(self) -> bool {
-        matches!(self, Kind::Beam | Kind::Thrown)
+        matches!(self, Kind::Beam)
     }
 }
 
@@ -152,7 +146,7 @@ pub(crate) fn check(j: &J) -> R<()> {
             }
             (false, true) => {
                 return fail(&format!(
-                    "{path}.target: kind {name} does not read target; read by beam, thrown"
+                    "{path}.target: kind {name} does not read target; read by beam"
                 ));
             }
             _ => {}
@@ -304,7 +298,7 @@ pub(crate) fn expand(j: &J, load: &dyn Fn(&Path) -> R<Arc<Model>>) -> R<Option<(
 }
 
 /// `tool preset vfx_effect <kind>`: the layers at H 1 m, v sqrt(g), at the world origin at t 0
-/// (beam and thrown aim at [3,0,0]; dissolve erodes every mesh name, `*`, of actor 0).
+/// (beam aims at [3,0,0]; dissolve erodes every mesh name, `*`, of actor 0).
 pub(crate) fn fragment(kind: &str) -> R<J> {
     let k = Kind::parse(kind, "kind")?;
     let place = Place {
@@ -1095,28 +1089,6 @@ impl Fx<'_> {
                 ]);
                 motes["light"] = self.emission_light(1.5, 2.);
                 self.add(motes, 0., DISSOLVE_S);
-            }
-            Kind::Thrown => {
-                let flight = 2.5 * self.tt;
-                let sheet = obj([
-                    ("kind", st("mesh")),
-                    ("model", st("builtin:sheet")),
-                    ("unlit", J::Bool(false)),
-                    ("color", pair([0.92, 0.88, 0.75], [0.92, 0.88, 0.75])),
-                    ("scale_range", arr([self.l(0.2), self.l(0.2)])),
-                    ("aero", obj([])),
-                    ("target", nums(self.target.unwrap_or_default())),
-                    ("flight_s", n(flight)),
-                    ("guide", J::Num(1.)),
-                    ("floor_mode", st("slide")),
-                    ("life_s", n(flight + 3. * self.tt)),
-                    (
-                        "trail",
-                        obj([("length_s", self.tm(0.5)), ("width_m", self.l(0.05))]),
-                    ),
-                    ("count", num(1)),
-                ]);
-                self.add(sheet, 0., 0.);
             }
         }
     }

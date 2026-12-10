@@ -2630,6 +2630,55 @@ void main() {
 }
 "#;
 
+/// `fog_share` of film.rs for `fog.height` / `fog.noise`: o -> p is the pixel's view ray, world
+/// values minus the render origin; the noise term scales the optical depth.
+const FOG_LAYER_GLSL: &str = r#"
+uniform vec4 u_fog_layer; // base_y - origin.y, falloff_m, noise scale_m, noise amount
+uniform vec4 u_fog_has_wind; // has height, has noise, (origin.x - wind.x t) / scale_m, (origin.z - wind.z t) / scale_m
+uniform vec3 u_fog_eye;
+uniform vec3 u_fog_right;
+uniform vec3 u_fog_up;
+uniform vec3 u_fog_back;
+
+float ff_fog_layer(float u, float d, float dens) {
+    vec2 s = (gl_FragCoord.xy - 0.5 * u_size) / u_focal;
+    vec3 lat = u_fog_right * s.x + u_fog_up * s.y;
+    vec3 o = u_ortho != 0 ? u_fog_eye + lat : u_fog_eye;
+    vec3 p = u_ortho != 0 ? o - u_fog_back * d : u_fog_eye + (lat - u_fog_back) * d;
+    float n = 1.0;
+    if (u_fog_has_wind.y > 0.5) {
+        vec3 q = vec3(p.x / u_fog_layer.z + u_fog_has_wind.z, 0.0, p.z / u_fog_layer.z + u_fog_has_wind.w);
+        n = 1.0 + u_fog_layer.w * (2.0 * ff_fbm(q) - 1.0);
+    }
+    if (u_fog_has_wind.x > 0.5) {
+        float ho = max((o.y - u_fog_layer.x) / u_fog_layer.y, -40.0);
+        float hp = max((p.y - u_fog_layer.x) / u_fog_layer.y, -40.0);
+        float x = hp - ho;
+        float shape = abs(x) < 1e-4 ? exp(-(ho + hp) * 0.5) : (exp(-ho) - exp(-hp)) / x;
+        return u * (1.0 - exp(-dens * d * shape * n));
+    }
+    float f = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
+    return 1.0 - pow(max(1.0 - f, 0.0), n);
+}
+
+"#;
+
+/// `AO_FOG_FS` with the fog layer of `FOG_LAYER_GLSL`; compiled only for shots with `fog.height` or
+/// `fog.noise`, so `AO_FOG_FS` stays the program of every other shot.
+pub(crate) fn ao_fog_layered_fs() -> String {
+    AO_FOG_FS
+        .replacen(
+            "void main() {",
+            &format!("{GLSL_COMMON_NOISE}{FOG_LAYER_GLSL}void main() {{"),
+            1,
+        )
+        .replacen(
+            "float ft = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;",
+            "float ft = ff_fog_layer(u, d, dens);",
+            1,
+        )
+}
+
 pub(crate) fn outline_fs() -> String {
     format!(
         r#"#version 330 core

@@ -783,7 +783,7 @@ fn apart(
 fn frame_of(c: &CastRef, t: f64) -> SubjectFrame {
     let (w, place) = c.timeline.at(c.model, t);
     let (lo, hi) = mesh_box(c.model, &w, place);
-    SubjectFrame::from_actor(c.model, &w, place, lo, hi, None)
+    SubjectFrame::from_actor(c.model, &c.timeline.body, &w, place, lo, hi, None)
 }
 
 fn mesh_box(m: &Model, w: &World, place: M) -> (V, V) {

@@ -67,7 +67,6 @@ fn a_bare_emitter_kind_still_names_the_emitter_preset() {
 }
 
 #[test]
-#[ignore = "needs R3-09: the vfx_effect discovery family"]
 fn the_effect_preset_shows_its_layers() {
     let out = run_cli(
         &["tool", "preset", "vfx_effect", "slam", "--json"],

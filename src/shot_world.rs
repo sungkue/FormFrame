@@ -858,12 +858,19 @@ pub fn look_goals(
             out.push(None);
             continue;
         }
-        let m = a.model;
-        let roles = crate::pose_synth::RigRoles::resolve(m);
-        let head = roles
-            .head
-            .or(roles.neck)
-            .ok_or("actors[].look_at requires a head or neck bone")?;
+        let forward = match &spec["forward"] {
+            J::Null => None,
+            f => {
+                let v = V::from(f.numbers::<3>()?).unit();
+                if v.len() < 0.5 {
+                    return fail("actors[].look_at.forward cannot be zero");
+                }
+                Some(v)
+            }
+        };
+        let gaze =
+            crate::micro_motion::Gaze::new(a.model, &a.timeline.body, forward, [0.15, 0.35, 0.5])
+                .map_err(|e| format!("actors[].{e}"))?;
         let trigger = spec["on_trigger"]
             .s()
             .ok()
@@ -888,32 +895,32 @@ pub fn look_goals(
         };
         let weight = crate::kinematics::weight(&spec["weight"])?;
         let max_deg = spec["max_deg"].opt_f(75.)?;
+        let max_pitch = spec["max_pitch_deg"].opt_f(max_deg.min(60.))?;
         let delay = spec["delay_s"].opt_f(0.)?;
         let duration = spec["duration_s"].opt_f(0.35)?;
-        if !(0.0..=180.).contains(&max_deg) || delay < 0. || duration < 0. {
-            return fail("look_at needs max_deg in 0..180 and nonnegative delay_s/duration_s");
+        if !(0.0..=180.).contains(&max_deg)
+            || !(0.0..=180.).contains(&max_pitch)
+            || delay < 0.
+            || duration < 0.
+        {
+            return fail(
+                "look_at needs max_deg and max_pitch_deg in 0..180 and nonnegative delay_s/duration_s",
+            );
         }
-        let rest = m.world(&m.rest);
-        let base = roles
-            .chest
-            .or(roles.spine)
-            .or(roles.pelvis)
-            .or(m.parent[head]);
-        let inv = base.map_or(Q::default(), |b| rest[b].decomp().q.inv());
+        let mode = match spec["mode"].s() {
+            Ok("aim") => crate::micro_motion::LookMode::Aim,
+            _ => crate::micro_motion::LookMode::Additive,
+        };
         let fire = trigger.map(|ti| fire_time(ti).unwrap_or(f64::INFINITY));
         out.push(Some(LookGoal {
-            head,
-            neck: roles.neck,
-            chest: roles.chest.or(roles.spine),
-            base,
-            local_fwd: inv.rot(roles.forward).unit(),
-            local_up: inv.rot(V::Y).unit(),
+            gaze,
+            caps: [max_deg, max_pitch],
             target,
             weight,
-            max_deg,
             fire,
             delay,
             duration,
+            mode,
         }));
     }
     Ok(out)
@@ -1055,10 +1062,10 @@ pub fn reports(
                 let t = clock.at(f as f64 / fps);
                 let (w1, _) = a.timeline.at(a.model, t);
                 let (w0, _) = a.timeline.at_raw(a.model, t);
-                let d = w1[l.head]
+                let d = w1[l.gaze.head]
                     .decomp()
                     .q
-                    .dot(w0[l.head].decomp().q)
+                    .dot(w0[l.gaze.head].decomp().q)
                     .abs()
                     .min(1.);
                 let deg = 2. * d.acos().to_degrees();
@@ -1070,7 +1077,7 @@ pub fn reports(
             }
             let mut row = obj([
                 ("actor", st(&a.label)),
-                ("head", st(&a.model.names[l.head])),
+                ("head", st(&a.model.names[l.gaze.head])),
                 ("max_turn_deg", J::Num(peak)),
                 ("end_turn_deg", J::Num(last)),
             ]);

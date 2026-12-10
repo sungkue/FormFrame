@@ -5,10 +5,10 @@ use crate::{
     json::*,
     kinematics::{ReachMiss, axis, ik, pole_local, reach_deficit, turn, vec3, weight},
     math::*,
-    model::{Model, World, side},
+    model::{Model, World},
     timeline::{ease_open, smoothstep},
 };
-use std::{collections::BTreeSet, f64::consts::PI};
+use std::f64::consts::PI;
 
 fn normal(s: &str) -> String {
     s.to_ascii_lowercase()
@@ -16,18 +16,6 @@ fn normal(s: &str) -> String {
         .filter(char::is_ascii_alphanumeric)
         .collect()
 }
-
-/// Name words a limb chain's upper, lower and end bone are picked by (`RigRoles::resolve`).
-const ARM_WORDS: [&[&str]; 3] = [
-    &["upperarm", "frontupper", "foreleg", "shoulder", "arm"],
-    &["forearm", "lowerarm", "frontshin", "elbow"],
-    &["hand", "wrist", "frontpaw", "paw"],
-];
-const LEG_WORDS: [&[&str]; 3] = [
-    &["thigh", "upleg", "upperleg", "hindupper"],
-    &["shin", "calf", "lowerleg", "hindshin", "knee"],
-    &["foot", "ankle", "hindpaw", "paw"],
-];
 
 pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
     if !(0.0..=1.0).contains(&u) {
@@ -88,119 +76,6 @@ pub fn slerp_unclamped(a: Q, b: Q, s: f64) -> Q {
     let ax = dq.0 * (1.0 / sin_h);
     let (sh, ch) = (0.5 * angle * s).sin_cos();
     (a * Q(ax * sh, ch)).unit()
-}
-
-/// The torso and head picks and rest forward of shot `actors[].look_at` (R3-03 moves it to `Body`).
-pub struct RigRoles {
-    pub pelvis: Option<usize>,
-    pub spine: Option<usize>,
-    pub chest: Option<usize>,
-    pub neck: Option<usize>,
-    pub head: Option<usize>,
-    pub forward: V,
-}
-
-impl RigRoles {
-    pub fn resolve(m: &Model) -> Self {
-        let rest = m.world(&m.rest);
-        let skinned: BTreeSet<usize> = m
-            .meshes
-            .iter()
-            .flat_map(|mesh| mesh.binds.iter().map(|p| p.0))
-            .collect();
-        let ids: BTreeSet<usize> = if skinned.is_empty() {
-            (0..m.names.len()).collect()
-        } else {
-            skinned
-        };
-
-        let is_helper = |name: &str| {
-            let n = normal(name);
-            ["twist", "helper", "rollbone", "roll"]
-                .iter()
-                .any(|k| n.contains(k))
-        };
-
-        let is_descendant = |anc: usize, child: usize| -> bool {
-            anc != child
-                && std::iter::successors(m.parent[child], |&p| m.parent[p]).any(|p| p == anc)
-        };
-
-        let pick = |aliases: &[&str], hand: Option<bool>, anc: Option<usize>| -> Option<usize> {
-            let mut best: Option<(usize, usize, usize)> = None;
-            for &i in &ids {
-                if is_helper(&m.names[i]) {
-                    continue;
-                }
-                if hand.is_some() && side(&m.names[i]) != hand {
-                    continue;
-                }
-                if hand.is_none() && side(&m.names[i]).is_some() {
-                    continue;
-                }
-                if let Some(a) = anc
-                    && !is_descendant(a, i)
-                {
-                    continue;
-                }
-                let n = normal(&m.names[i]).replace("left", "").replace("right", "");
-                let rank = aliases.iter().position(|&k| {
-                    n == k
-                        || n == format!("{k}l")
-                        || n == format!("{k}r")
-                        || (k.len() >= 4 && n.contains(k))
-                });
-                if let Some(r) = rank {
-                    let cand = (r, n.len(), i);
-                    if best.is_none_or(|b| cand < b) {
-                        best = Some(cand);
-                    }
-                }
-            }
-            best.map(|x| x.2)
-        };
-
-        let pelvis = pick(&["pelvis", "hips", "pelv", "hip"], None, None);
-        let chest = pick(&["chest", "upperchest", "thorax", "spine2"], None, None);
-        let spine = pick(&["spine", "spine1", "waist", "abdomen"], None, None)
-            .filter(|&i| Some(i) != chest);
-        let neck = pick(&["neck"], None, None);
-        let head = pick(&["head", "skull"], None, None);
-
-        // the upper bone of a limb whose lower and end bones also resolve under it
-        let upper = |left: bool, words: [&[&str]; 3]| {
-            let top = pick(words[0], Some(left), None)?;
-            let lower = pick(words[1], Some(left), Some(top))?;
-            pick(words[2], Some(left), Some(lower)).map(|_| top)
-        };
-
-        let mut lateral = V::default();
-        for pair in [
-            (upper(true, ARM_WORDS), upper(false, ARM_WORDS)),
-            (upper(true, LEG_WORDS), upper(false, LEG_WORDS)),
-        ] {
-            if let (Some(l), Some(r)) = pair {
-                let d = rest[l].1 - rest[r].1;
-                let flat = V(d.0, 0.0, d.2);
-                if flat.len() > 1e-4 {
-                    lateral = flat.unit();
-                    break;
-                }
-            }
-        }
-        if lateral.len() < 0.9 {
-            lateral = V(1.0, 0.0, 0.0);
-        }
-
-        Self {
-            pelvis,
-            spine,
-            chest,
-            neck,
-            head,
-            forward: lateral.cross(V::Y).unit(),
-        }
-    }
 }
 
 #[derive(Clone)]

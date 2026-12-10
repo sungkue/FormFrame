@@ -9167,7 +9167,29 @@
           "description": "Camera shake: today's object (linear fade from frame over duration_f frames), or an array of shake_entry (element 0 may be that object). Entries with t, trigger or curve spring apply after the camera framing-qa and score read.",
           "oneOf": [
             {
-              "type": "object"
+              "type": "object",
+              "properties": {
+                "frame": {
+                  "x-time": "f:world",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "duration_f": {
+                  "x-time": "len:f",
+                  "description": "Shake length in frames from shake.frame; the amplitude fades linearly to 0.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "amplitude": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "frame",
+                "duration_f",
+                "amplitude"
+              ],
+              "additionalProperties": false
             },
             {
               "type": "array",
@@ -9176,29 +9198,7 @@
               },
               "minItems": 1
             }
-          ],
-          "properties": {
-            "frame": {
-              "x-time": "f:world",
-              "type": "integer",
-              "minimum": 0
-            },
-            "duration_f": {
-              "x-time": "len:f",
-              "description": "Shake length in frames from shake.frame; the amplitude fades linearly to 0.",
-              "type": "integer",
-              "minimum": 0
-            },
-            "amplitude": {
-              "type": "number"
-            }
-          },
-          "required": [
-            "frame",
-            "duration_f",
-            "amplitude"
-          ],
-          "additionalProperties": false
+          ]
         },
         "passes": {
           "type": "array",
@@ -17341,7 +17341,7 @@
       "description": "One effect line, sized by Froude similarity from a length H (m): lengths x H, speeds x v (m/s), times x T = sqrt(H / 9.81) s, particle counts x amount only; the impact sparks are scale-free (6-12 m/s, 0.35-0.6 s). Layers, their timing offsets and their values at H 1 m: tool preset vfx_effect <kind>. With at.trigger every layer bursts at each event (offsets between layers apply with t only). Sustained kinds (fire, smoke, aura, mist) emit from t to the shot end (end_frame), else for 12 T. Each layer's seed is seed mixed with the line index and the layer index. Changing a layer: print true returns the entries keyed by the request field they go to (actors[k].material_keys = that actor's list); appended after that field's own entries in place of this line they render the same, except that every later line's index drops by one, which changes its seeds unless its seed is raised by 2246822507 (mod 2^32).",
       "properties": {
         "kind": {
-          "description": "impact: hot sparks, puff, kick. slam: dust ring, column, grit, rock debris, cracks, shock ring, flash light, kick. slash: embers with trails on a 140 deg arc about dir centred on +Z, glints, kick. beam: charge converging over 0.35 T before t, beam bolt with a segment light, impact and cracks at target. fire: flame, embers, smoke, emission light. smoke: lit buoyant smoke. explosion: fireball, smoke, sparks, debris, shock ring, flash light, kick. aura: motes and wisps from the at actor's mesh surface (a 0.5 H sphere for a world pos). dust_kick: slam ring and grit at 0.4 H. mist: lit ground mist in a 4 H x 0.2 H x 4 H box, prewarmed 8 s. dissolve: the at actor's meshes erode 0 -> 1 over 1.5 s (erosion_noise and edge per mesh node name) with motes from the erosion band. thrown: aero sheet flown to target with a trail.",
+          "description": "impact: hot sparks, puff, kick. slam: dust ring, column, grit, rock debris, cracks, shock ring, flash light, kick. slash: embers with trails on a 140 deg arc about dir centred on +Z, glints, kick. beam: charge converging over 0.35 T before t, beam bolt with a segment light, impact and cracks at target. fire: flame, embers, smoke, emission light. smoke: lit buoyant smoke. explosion: fireball, smoke, sparks, debris, shock ring, flash light, kick. aura: motes and wisps from the at actor's mesh surface (a 0.5 H sphere for a world pos). dust_kick: slam ring and grit at 0.4 H. mist: lit ground mist in a 4 H x 0.2 H x 4 H box, prewarmed 8 s. dissolve: the at actor's meshes erode 0 -> 1 over 1.5 s (erosion_noise and edge per mesh node name) with motes from the erosion band.",
           "enum": [
             "impact",
             "slam",
@@ -17353,8 +17353,7 @@
             "aura",
             "dust_kick",
             "mist",
-            "dissolve",
-            "thrown"
+            "dissolve"
           ]
         },
         "at": {
@@ -17419,7 +17418,7 @@
           "$ref": "#/$defs/shot_vector"
         },
         "target": {
-          "description": "End point, world metres: the beam's end (impact and cracks land there), the thrown sheet's landing point. Required by beam and thrown, taken by no other kind.",
+          "description": "End point, world metres: the beam's end (impact and cracks land there). Required by beam, taken by no other kind.",
           "$ref": "#/$defs/shot_vector"
         },
         "seed": {
@@ -19242,39 +19241,7 @@
         },
         "target": {
           "$ref": "#/$defs/shot_vector",
-          "description": "kind bolt: end point, world metres. kind mesh: flight target in world metres, reached after flight_s (guide steers onto it)."
-        },
-        "target_attach": {
-          "description": "kind mesh: flight target on an actor, as attach (in place of target).",
-          "type": "object",
-          "properties": {
-            "actor": {
-              "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
-              "type": "integer",
-              "minimum": 0
-            },
-            "bone": {
-              "description": "Bone (glTF node) name on that actor; omitted: the actor placement origin.",
-              "type": "string",
-              "minLength": 1
-            },
-            "offset": {
-              "$ref": "#/$defs/shot_vector",
-              "description": "Offset in metres in the bone frame (actor-local without bone)."
-            }
-          },
-          "additionalProperties": false
-        },
-        "flight_s": {
-          "description": "kind mesh with target or target_attach: seconds from birth to the target; v0 = (B - A - g T^2 / 2) / T.",
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "guide": {
-          "description": "kind mesh with a target: fraction 0..1 of the steering onto the drag-free arc each step; default 1 with a target.",
-          "type": "number",
-          "minimum": 0,
-          "maximum": 1
+          "description": "kind bolt: end point, world metres."
         },
         "length": {
           "description": "kind bolt: length in metres along dir when target is not given, default 3.",
@@ -19709,81 +19676,6 @@
           "description": "pattern cracks: stretch multiplier of cells along the radius, > -0.5, default 0.6.",
           "type": "number",
           "exclusiveMinimum": -0.5
-        },
-        "flipbook": {
-          "description": "The texture as a cols x rows grid of frames (row 0 at the top), played over life or at fps.",
-          "type": "object",
-          "properties": {
-            "cols": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "Default 1."
-            },
-            "rows": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "Default 1."
-            },
-            "frames": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "Cells used, 1..cols x rows; default cols x rows."
-            },
-            "fps": {
-              "description": "Frames per second of particle age; absent: the frames span the life.",
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "random_start": {
-              "type": "boolean",
-              "description": "Each particle starts at a random frame; default false."
-            },
-            "blend": {
-              "type": "boolean",
-              "description": "Cross-fade neighbouring frames; default true."
-            }
-          },
-          "additionalProperties": false
-        },
-        "aero": {
-          "description": "kind mesh: the model flies as a thin plate in its local XZ plane (normal +Y): quasi-steady drag, lift and centre-of-pressure torque; orientation comes from the plate.",
-          "type": "object",
-          "properties": {
-            "area_density_kg_m2": {
-              "description": "Mass per area, default 0.08.",
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "cd": {
-              "description": "[cd0, cd90] drag coefficients edge-on and face-on, default [0.1, 1.2].",
-              "type": "array",
-              "items": {
-                "type": "number",
-                "minimum": 0
-              },
-              "minItems": 2,
-              "maxItems": 2
-            },
-            "cl": {
-              "description": "Lift coefficient, default 1.2.",
-              "type": "number"
-            },
-            "cp": {
-              "description": "Centre-of-pressure offset as a fraction of the plate length, default 0.25.",
-              "type": "number"
-            },
-            "rot_damping": {
-              "description": "Rotational drag multiplier, default 0.1.",
-              "type": "number",
-              "minimum": 0
-            },
-            "air_density": {
-              "description": "kg per cubic metre, default 1.2.",
-              "type": "number",
-              "minimum": 0
-            }
-          },
-          "additionalProperties": false
         },
         "vortex": {
           "description": "Rankine vortex acceleration around axis through the emitter centre: strength x (axis x r) x min(|r| / radius_m, radius_m / |r|) - pull x r (r the unit radial).",

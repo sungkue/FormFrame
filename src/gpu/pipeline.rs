@@ -75,6 +75,10 @@ pub(crate) struct GpuFilmConfig {
     pub ca: Option<f32>,
     pub sharpen: Option<f32>,
     pub fog: Option<([f32; 3], f32, f32, f32)>,
+    /// `Film::fog_height`: (base_y world m, falloff m).
+    pub fog_height: Option<(f64, f64)>,
+    /// `Film::fog_noise`: (scale m, amount, wind [x, z] m/s).
+    pub fog_noise: Option<(f64, f64, [f64; 2])>,
     pub bloom: Option<(f32, f32, usize)>,
     pub dof: Option<(Option<f32>, f32)>,
     pub balance: Option<[[f32; 3]; 3]>,
@@ -409,6 +413,7 @@ struct Programs {
     bloom_extract: GLuint,
     bloom_blur: GLuint,
     tonemap_grade: GLuint,
+    ao_fog_layered: Option<GLuint>,
     shadow_instanced: Option<GLuint>,
     mesh_instanced: Option<GLuint>,
     fluid: Option<GLuint>,
@@ -465,6 +470,7 @@ impl Programs {
             bloom_extract,
             bloom_blur,
             tonemap_grade,
+            ao_fog_layered: None,
             shadow_instanced: None,
             mesh_instanced: None,
             fluid: None,
@@ -489,6 +495,13 @@ impl Programs {
         })
     }
 
+    fn ao_fog_layered(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        if let Some(id) = self.ao_fog_layered {
+            return Ok(id);
+        }
+        let fs = shaders::ao_fog_layered_fs();
+        lazy_prog(&mut self.ao_fog_layered, gl, shaders::FULLSCREEN_VS, &fs)
+    }
     fn shadow_instanced(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(
             &mut self.shadow_instanced,
@@ -638,6 +651,7 @@ impl Programs {
         gl.delete_program(self.bloom_blur);
         gl.delete_program(self.tonemap_grade);
         for opt in [
+            &mut self.ao_fog_layered,
             &mut self.shadow_instanced,
             &mut self.mesh_instanced,
             &mut self.fluid,
@@ -684,6 +698,8 @@ struct Targets {
     bloom_tmp_tex: [GLuint; 4],
     ldr_fbo: GLuint,
     ldr_tex: GLuint,
+    /// Second display picture (fbo, tex) for screen passes; made by the first shot that has them.
+    ldr2: Option<(GLuint, GLuint)>,
     out_fbo: GLuint,
     out_tex: GLuint,
     dir_shadow_size: usize,
@@ -736,6 +752,10 @@ impl Targets {
         }
         gl.delete_framebuffer(self.ldr_fbo);
         gl.delete_texture(self.ldr_tex);
+        if let Some((f, t)) = self.ldr2.take() {
+            gl.delete_framebuffer(f);
+            gl.delete_texture(t);
+        }
         gl.delete_framebuffer(self.out_fbo);
         gl.delete_texture(self.out_tex);
         gl.delete_framebuffer(self.dir_shadow_fbo);
@@ -843,17 +863,8 @@ impl Targets {
             }
         }
 
-        let make_rgba8 = |tw: usize, th: usize| -> Result<(GLuint, GLuint), String> {
-            let f = gl.gen_framebuffer();
-            let t = Self::new_tex_2d(gl, GL_RGBA8, tw, th, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR);
-            gl.bind_framebuffer(f);
-            gl.fbo_tex_2d(GL_COLOR_ATTACHMENT0, t);
-            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
-            gl.check_framebuffer()?;
-            Ok((f, t))
-        };
-        let (ldr_fbo, ldr_tex) = make_rgba8(w, h)?;
-        let (out_fbo, out_tex) = make_rgba8(w, h)?;
+        let (ldr_fbo, ldr_tex) = Self::rgba8(gl, w, h)?;
+        let (out_fbo, out_tex) = Self::rgba8(gl, w, h)?;
 
         let dir_shadow_size = dir_sz.max(32);
         let dir_shadow_fbo = gl.gen_framebuffer();
@@ -894,6 +905,7 @@ impl Targets {
             bloom_tmp_tex,
             ldr_fbo,
             ldr_tex,
+            ldr2: None,
             out_fbo,
             out_tex,
             dir_shadow_size,
@@ -903,6 +915,17 @@ impl Targets {
             local_shadow_fbo,
             local_shadow_tex,
         })
+    }
+
+    /// An RGBA8 colour target (fbo, tex) of `w` x `h`, LINEAR, CLAMP.
+    fn rgba8(gl: &Gl, w: usize, h: usize) -> Result<(GLuint, GLuint), String> {
+        let f = gl.gen_framebuffer();
+        let t = Self::new_tex_2d(gl, GL_RGBA8, w, h, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR);
+        gl.bind_framebuffer(f);
+        gl.fbo_tex_2d(GL_COLOR_ATTACHMENT0, t);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        gl.check_framebuffer()?;
+        Ok((f, t))
     }
 
     /// FBO and `MAX_SHADOW_LAYERS`-layer depth array of `size`² texels for the local shadow maps.
@@ -1011,6 +1034,79 @@ struct ActiveShot {
     /// for the local-light scatter pass. `None` at `volumetric_scale == 1.0`.
     vol_ext: Option<VolumetricTargets>,
     vol_post: Option<VolumetricTargets>,
+    screen: ScreenRes,
+}
+
+/// GL state of `GpuShotSetup::screen_shaders`: one program and the `textures` per pass (0 = slot
+/// not given), and the `screen_pictures` of `ScreenTo::Image`.
+#[derive(Default)]
+struct ScreenRes {
+    progs: Vec<GLuint>,
+    tex: Vec<[GLuint; 4]>,
+    pictures: Vec<GLuint>,
+}
+
+impl ScreenRes {
+    /// Compiles every pass and uploads its images; on an error frees what it made.
+    fn load(gl: &Gl, setup: &GpuShotSetup) -> R<Self> {
+        let mut res = Self::default();
+        if let Err(e) = res.fill(gl, setup) {
+            res.destroy(gl);
+            return Err(e);
+        }
+        Ok(res)
+    }
+
+    fn fill(&mut self, gl: &Gl, setup: &GpuShotSetup) -> R<()> {
+        // decoded at full size, top row first: t = 0 is the top of the image
+        let image = |path: &str, wrap: usize| -> R<GLuint> {
+            let bytes = std::fs::read(path).map_err(|e| format!("screen_shaders '{path}': {e}"))?;
+            let Some(img) = crate::img_decode::decode_image_rgba(&bytes, 0)? else {
+                return fail(&format!("screen_shaders '{path}': not a PNG or JPEG image"));
+            };
+            Ok(WorkerState::upload_rgba_tex(
+                gl,
+                img.w,
+                img.h,
+                &img.rgba,
+                [wrap, wrap],
+            ))
+        };
+        for (i, spec) in setup.screen_shaders.iter().enumerate() {
+            let (fs, start) = crate::screen_shader::build_screen_fs(spec);
+            let prog = gl
+                .compile_program(shaders::FULLSCREEN_VS, &fs)
+                .map_err(|e| {
+                    format!(
+                        "screen_shaders.{i} '{}': {}",
+                        spec.name,
+                        shaders::user_glsl_lines(&e, start, spec.source.lines().count())
+                    )
+                })?;
+            self.progs.push(prog);
+            self.tex.push([0; 4]);
+            for (slot, path) in spec.textures.iter().enumerate() {
+                if let Some(p) = path {
+                    self.tex[i][slot] = image(p.as_str(), 10497)?;
+                }
+            }
+        }
+        for p in &setup.screen_pictures {
+            self.pictures.push(image(p.as_str(), 33071)?);
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self, gl: &Gl) {
+        for p in self.progs.drain(..) {
+            gl.delete_program(p);
+        }
+        for t in self.tex.drain(..).flatten().chain(self.pictures.drain(..)) {
+            if t != 0 {
+                gl.delete_texture(t);
+            }
+        }
+    }
 }
 
 /// A stream frame read back into PBO `pbo`, collected two frames later.
@@ -1280,6 +1376,7 @@ impl WorkerState {
             for vt in s.vol_ext.iter().chain(&s.vol_post) {
                 vt.destroy(&self.gl);
             }
+            s.screen.destroy(&self.gl);
         }
         // No shot draws now, so resident assets idle past FORMFRAME_CACHE_TTL_S, changed on disk,
         // or least recently used past the byte budget can be freed.
@@ -1471,6 +1568,14 @@ impl WorkerState {
         if setup.stream_readback {
             self.ensure_pbo_size(setup.w * setup.h * 4);
         }
+        if !setup.screen_shaders.is_empty()
+            && let Some(t) = self.targets.as_mut()
+            && t.ldr2.is_none()
+        {
+            t.ldr2 = Some(Targets::rgba8(&self.gl, setup.w, setup.h)?);
+            self.gl.bind_framebuffer(0);
+        }
+        let mut screen = ScreenRes::load(&self.gl, &setup)?;
 
         let now = std::time::Instant::now();
         let mut gltf_tex = BTreeMap::new();
@@ -1689,6 +1794,7 @@ impl WorkerState {
                     self.gl.delete_texture(fluid_tex);
                     self.gl.delete_texture(backdrop_tex);
                     self.gl.delete_texture(env_tex);
+                    screen.destroy(&self.gl);
                     return fail(&format!(
                         "custom_shader '{}': {}",
                         spec.source_path,
@@ -1758,6 +1864,7 @@ impl WorkerState {
             ext_passes,
             vol_ext,
             vol_post,
+            screen,
         });
         Ok(())
     }

@@ -21,6 +21,19 @@ pub fn track_output(j: &J) -> Option<&str> {
     TRACK_OUTPUTS.iter().find_map(|k| j[*k].s().ok())
 }
 
+/// The cast as `acting` reads it, in scene order.
+fn cast<'a>(actors: &'a [super::Actor], labels: &'a [String]) -> Vec<crate::acting::CastRef<'a>> {
+    actors
+        .iter()
+        .zip(labels)
+        .map(|(a, label)| crate::acting::CastRef {
+            label: label.as_str(),
+            model: a.model.as_ref(),
+            timeline: &a.timeline,
+        })
+        .collect()
+}
+
 pub(super) struct World {
     pub(super) clock: crate::vfx::Clock,
     pub(super) start: usize,
@@ -41,6 +54,10 @@ impl World {
             actors,
             specs,
             labels,
+            script,
+            stage_rows,
+            film,
+            lo,
             ..
         } = scene;
         let duration = actors
@@ -65,6 +82,42 @@ impl World {
                 a.timeline.post.fps = fps;
                 a.timeline.post.iks = g;
             }
+        }
+        // Script performances go on after the actors' own IK goals; props follow the final hands.
+        let mut acting = obj([]);
+        if let Some(script) = script.as_mut() {
+            let (perfs, rows) = crate::acting::animate(
+                script,
+                &cast(actors.as_slice(), labels.as_slice()),
+                fps,
+                end,
+            )?;
+            acting = rows;
+            for (a, p) in actors.iter_mut().zip(perfs) {
+                a.timeline.set_performance(p);
+            }
+            let floor_y = film.floor_y.unwrap_or(lo[1]);
+            let (anchors, throws) = crate::acting::handling::install_props(
+                script,
+                &cast(actors.as_slice(), labels.as_slice()),
+                fps,
+                end,
+                floor_y,
+            )?;
+            for (i, anchor) in anchors {
+                actors[i].timeline.anchor_to(anchor);
+            }
+            crate::acting::measure(
+                script,
+                &cast(actors.as_slice(), labels.as_slice()),
+                &mut acting,
+            );
+            if throws != J::Null {
+                acting["throws"] = throws;
+            }
+        }
+        if *stage_rows != J::Null {
+            acting["stage"] = stage_rows.clone();
         }
         if !world_fx.triggers.is_empty() {
             let seeds = state_in.map_or(J::Null, |s| s["triggers"].clone());
@@ -100,13 +153,16 @@ impl World {
                 }
             }
         }
-        let motion_reports = crate::shot_world::reports(
+        let mut motion_reports = crate::shot_world::reports(
             &views_of(&actors, &specs, &labels),
             start,
             end,
             fps,
             &clock,
         );
+        if acting != obj([]) {
+            motion_reports["acting"] = acting;
+        }
         Ok(Self {
             clock,
             start,

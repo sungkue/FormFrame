@@ -47,8 +47,9 @@ impl Renderer {
         // auto waits without limit for a busy GPU when the scene cannot render on CPU; it waits up to
         // FORMFRAME_GPU_WAIT_S (default 60 s) for sequences, videos, 720p+ and heavy scenes, where the
         // CPU fallback costs far more than the wait; a small plain still falls back at once
-        let must_gpu =
-            needs_gpu_custom_shader || scene.actors.iter().any(|a| a.shell_meta.is_some());
+        let must_gpu = needs_gpu_custom_shader
+            || !scene.screen.is_empty()
+            || scene.actors.iter().any(|a| a.shell_meta.is_some());
         let waits_for_gpu = matches!(
             plan.frames,
             Some(Frames::Sequence { .. } | Frames::Video(_))
@@ -119,6 +120,11 @@ impl Renderer {
                 if needs_gpu_custom_shader {
                     return fail(
                         "custom_shader requires GPU renderer (set renderer: \"gpu\" or \"auto\" with an OpenGL 3.3+ GPU)",
+                    );
+                }
+                if !scene.screen.is_empty() {
+                    return fail(
+                        "screen_shaders requires GPU renderer (set renderer: \"gpu\" or \"auto\" with an OpenGL 3.3+ GPU)",
                     );
                 }
             }

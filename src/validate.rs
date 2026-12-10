@@ -678,7 +678,7 @@ fn particle_kind_fields(e: &J) -> R<()> {
             &["decal", "smoke", "ink_puff", "dust", "embers"],
             &["spin_deg_s"],
         ),
-        (&["bolt", "mesh"], &["target"]),
+        (&["bolt"], &["target"]),
         (
             &["bolt"],
             &[

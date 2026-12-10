@@ -1159,7 +1159,7 @@ pub(crate) struct GpuPaintDesc {
 }
 pub struct Materials {
     paints: Vec<Paint>,
-    images: std::sync::Arc<BTreeMap<usize, Texture>>,
+    images: std::sync::Arc<BTreeMap<usize, std::sync::Arc<Texture>>>,
     custom_shaders: Vec<CustomShaderSpec>,
 }
 /// Per-frame material state driven by `material_keys` and `proximity_triggers`.
@@ -1259,7 +1259,7 @@ impl Materials {
         self.paints.get(id)?.uv.get(set).map(Vec::as_slice)
     }
     pub(crate) fn image_entries(&self) -> impl Iterator<Item = (usize, &Texture)> {
-        self.images.iter().map(|(&id, tex)| (id, tex))
+        self.images.iter().map(|(&id, tex)| (id, &**tex))
     }
     /// Lower-cased `[material, node, mesh]` names used by `match` patterns, one row per mesh.
     pub(crate) fn mesh_names(m: &Model) -> Vec<[String; 3]> {
@@ -1369,24 +1369,27 @@ impl Materials {
     }
     /// The job's own model, actor 0 for `material_overrides[].actor`.
     pub fn load(m: &Model, j: &J) -> R<Self> {
-        Self::load_for(m, j, Some(0), 64 << 20, false)
+        Self::load_for(m, j, Some(0), 64 << 20, false, &mut BTreeMap::new())
     }
     /// A model that is no shot actor (particle meshes): rules with `actor` skip it.
     pub fn load_budget(m: &Model, j: &J, remaining: usize) -> R<Self> {
-        Self::load_for(m, j, None, remaining, false)
+        Self::load_for(m, j, None, remaining, false, &mut BTreeMap::new())
     }
     /// A model that is no shot actor (instances, terrain): rules with `actor` skip it.
     pub fn load_budget_opts(m: &Model, j: &J, remaining: usize, need_uv0: bool) -> R<Self> {
-        Self::load_for(m, j, None, remaining, need_uv0)
+        Self::load_for(m, j, None, remaining, need_uv0, &mut BTreeMap::new())
     }
     /// `actor`: the shot actor index this model draws for (top-level model 0, then `actors[]`); `None` for
     /// instances, terrain and particle meshes. A `material_overrides` rule with `actor` reaches only that actor.
+    /// `decoded`: glTF images of `m` already decoded at this `j`'s `texture_max`; reused, and new ones added.
+    /// Budget checks run as if every image were decoded here.
     pub fn load_for(
         m: &Model,
         j: &J,
         actor: Option<usize>,
         remaining: usize,
         need_uv0: bool,
+        decoded: &mut BTreeMap<usize, std::sync::Arc<Texture>>,
     ) -> R<Self> {
         let limit = j["texture_max"].opt_u(TEXTURE_MAX)?;
         crate::validate::texture_limit(limit)?;
@@ -1688,10 +1691,17 @@ impl Materials {
             let count = capacity
                 .min(crate::system::threads())
                 .min(sources.len() - cursor);
+            let shared = &*decoded;
             crate::parallel::ordered(
                 count,
                 limit * limit * 4 + 12_000_000,
-                |i| Texture::decode(sources[cursor + i].1, limit),
+                |i| {
+                    let (id, bytes) = sources[cursor + i];
+                    match shared.get(&id) {
+                        Some(t) => Ok(t.clone()),
+                        None => Texture::decode(bytes, limit).map(std::sync::Arc::new),
+                    }
+                },
                 |i, t| {
                     bytes_used += t.rgba.len();
                     images.insert(sources[cursor + i].0, t);
@@ -1700,8 +1710,13 @@ impl Materials {
             )?;
             cursor += count;
         }
+        decoded.extend(images.iter().map(|(&id, t)| (id, t.clone())));
         let mut extra_budget = remaining.saturating_sub(bytes_used + baked_bytes);
-        images.extend(baked);
+        images.extend(
+            baked
+                .into_iter()
+                .map(|(id, tex)| (id, std::sync::Arc::new(tex))),
+        );
         for (path_str, eid) in extra_paths {
             let tex = Texture::decode_png(
                 std::path::Path::new(&path_str),
@@ -1709,7 +1724,7 @@ impl Materials {
                 &j["texture_max"],
                 &mut extra_budget,
             )?;
-            images.insert(eid, tex);
+            images.insert(eid, std::sync::Arc::new(tex));
         }
         Ok(Self {
             paints,

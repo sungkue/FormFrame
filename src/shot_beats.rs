@@ -322,19 +322,16 @@ impl IkGoal {
 }
 
 pub struct LookGoal {
-    pub head: usize,
-    pub neck: Option<usize>,
-    pub chest: Option<usize>,
-    pub base: Option<usize>,
-    pub local_fwd: V,
-    pub local_up: V,
+    pub(crate) gaze: crate::micro_motion::Gaze,
+    /// [yaw, pitch] limits (deg) in the gaze base frame.
+    pub caps: [f64; 2],
     pub target: Track,
     pub weight: f64,
-    pub max_deg: f64,
     /// Timeline seconds at which the gaze starts turning; `None` means always on.
     pub fire: Option<f64>,
     pub delay: f64,
     pub duration: f64,
+    pub(crate) mode: crate::micro_motion::LookMode,
 }
 impl LookGoal {
     pub fn envelope(&self, t: f64) -> f64 {
@@ -365,7 +362,7 @@ pub struct Post {
     look_unreached: AtomicU64,
 }
 impl Post {
-    /// Largest gaze angle (deg) asked past `look_at.max_deg` or the 60° pitch limit, if any.
+    /// Largest gaze angle (deg) asked past the look caps (`LookGoal.caps`), if any.
     pub fn look_unreached(&self) -> Option<f64> {
         let deg = f64::from_bits(self.look_unreached.load(Ordering::Relaxed));
         (deg > 0.).then_some(deg)
@@ -386,6 +383,8 @@ pub struct Timeline {
     quant: Option<f64>,
     /// Roles and character frame of the actor model, `rig_roles` applied.
     pub(crate) body: crate::body::Body,
+    /// Pelvis, else its top ancestor, else the first node: a boneless model (rocket, prop) keeps a root.
+    root: Option<usize>,
     /// A mesh of the actor model is bound to joints.
     skinned: bool,
     rest_wq: Vec<Q>,
@@ -481,7 +480,7 @@ impl Timeline {
             (V::default(), place.mat())
         };
         let body = crate::body::Body::resolve(m, &j["rig_roles"], "actors[].rig_roles")?;
-        let root = root_bone(&body);
+        let root = root_bone(&body).or_else(|| m.order.first().copied());
         let initial = j["clip"].s().unwrap_or("@rest");
         let mut keys: Vec<(String, String)> = vec![(String::new(), initial.to_owned())];
         let mut travel = [[0.; 3]; 2];
@@ -680,6 +679,7 @@ impl Timeline {
             travel,
             quant,
             body,
+            root,
             skinned: m.meshes.iter().any(|mesh| !mesh.binds.is_empty()),
             rest_wq: rest.iter().map(|w| w.decomp().q).collect(),
             post: Post::default(),
@@ -880,7 +880,7 @@ impl Timeline {
         }
     }
     pub fn root(&self) -> Option<usize> {
-        root_bone(&self.body)
+        self.root
     }
     pub fn rest_q(&self, bone: usize) -> Q {
         self.rest_wq[bone]
@@ -1044,9 +1044,13 @@ impl Timeline {
     }
     /// Local pose, morph weights and full placement (base × beat place) before post-processing.
     fn local_pose(&self, m: &Model, t: f64) -> (Vec<Tr>, BTreeMap<usize, Vec<f64>>, M) {
-        let (mut pose, morph, place) = self.base_pose(m, t);
+        let (mut pose, mut morph, place) = self.base_pose(m, t);
         for layer in &self.additive {
             layer.apply(m, &mut pose, t * self.fps, self.fps);
+        }
+        if let Some(a) = &self.acting {
+            a.apply(m, &mut pose, t);
+            a.morph(t, &mut morph);
         }
         (pose, morph, place)
     }
@@ -1119,21 +1123,27 @@ impl Timeline {
         }
         place
     }
-    /// Pose without IK / gaze post-processing (still honours `sample_fps`).
+    /// Pose without IK / gaze bone post-processing (still honours `sample_fps`; gaze blinks included).
     pub fn at_raw(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
-        let (pose, morph, place) = self.local_pose(m, t);
+        let (pose, mut morph, place) = self.local_pose(m, t);
         let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
+        if let Some(g) = &self.post.gaze {
+            g.morph(t, &mut morph);
+        }
         let mut world = m.world(&pose);
         world.morph = morph;
         (world, place)
     }
     pub fn at(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
-        let (mut pose, morph, place) = self.local_pose(m, t);
+        let (mut pose, mut morph, place) = self.local_pose(m, t);
         let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
-        if !self.post.iks.is_empty() || self.post.look.is_some() {
+        if !self.post.iks.is_empty() || self.post.look.is_some() || self.post.gaze.is_some() {
             self.apply_post(m, t, &mut pose, place);
+        }
+        if let Some(g) = &self.post.gaze {
+            g.morph(t, &mut morph);
         }
         let mut world = m.world(&pose);
         world.morph = morph;
@@ -1159,15 +1169,24 @@ impl Timeline {
                 }
             }
         }
+        if let Some(g) = &self.post.gaze {
+            g.apply(m, pose, t);
+        }
         if let Some(look) = &self.post.look {
             let w = look.envelope(t);
             if w > 0. {
                 let target = to_local(look.target.at(t));
-                if let Some(deg) = crate::micro_motion::look_toward(m, pose, look, target, w) {
-                    // bit order equals value order for the non-negative angles look_toward returns
-                    self.post
-                        .look_unreached
-                        .fetch_max(deg.to_bits(), Ordering::Relaxed);
+                if let Some(want) = look.gaze.want(m, &m.world(pose), target) {
+                    let [yaw, pitch] = look.caps;
+                    let clamped = [want[0].clamp(-yaw, yaw), want[1].clamp(-pitch, pitch)];
+                    look.gaze.turn_to(m, pose, clamped, w, look.mode);
+                    let past = want.iter().zip(look.caps).filter(|(a, c)| a.abs() > *c);
+                    if let Some(deg) = past.map(|(a, _)| a.abs()).reduce(f64::max) {
+                        // bit order equals value order for non-negative angles
+                        self.post
+                            .look_unreached
+                            .fetch_max(deg.to_bits(), Ordering::Relaxed);
+                    }
                 }
             }
         }
