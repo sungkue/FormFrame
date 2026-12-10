@@ -1,15 +1,23 @@
 use crate::{
-    J, R, autostart, autotune, discovery, ext, fail, forma, obj, ops, parse, read_json, server,
-    shell, st, system,
+    J, R, autostart, autotune, buffers, discovery, ext, fail, forma, job_script, num, obj, ops,
+    parse, server, shell, st, system,
 };
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
 
-/// The job and the path notes of `ops::resolve`.
-fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<(J, Vec<J>)> {
-    let (dir, mut j) = if path == Path::new("-") {
+/// The first non-whitespace byte after a BOM is `{`, or there is none: the job is JSON.
+fn json_first(b: &[u8]) -> bool {
+    let text = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+    matches!(text.iter().find(|b| !b.is_ascii_whitespace()), None | Some(b'{'))
+}
+/// A job's request, the folder its relative paths start from, and the script lines of its paths.
+/// The first non-whitespace byte after a BOM decides the form: `{` (or nothing) is JSON, read exactly
+/// as before; anything else is a job script (`docs/ai/script.md`), whose source map is empty for JSON.
+fn load_job(path: &Path, op: Option<&str>) -> R<(PathBuf, J, job_script::SourceMap)> {
+    let stdin = path == Path::new("-");
+    let (dir, b, abs) = if stdin {
         let mut b = vec![];
         std::io::stdin().take((4 << 20) + 1).read_to_end(&mut b)?;
         if b.len() > 4 << 20 {
@@ -18,15 +26,53 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<(J, Vec<J>)> {
         if b.trim_ascii().is_empty() {
             return fail("empty input: expected a JSON job on stdin");
         }
-        (std::env::current_dir()?, parse(&b)?)
+        (std::env::current_dir()?, b, None)
     } else {
         let abs = std::path::absolute(path)?;
-        job_file_guard(&abs, path, operation)?;
-        (
-            abs.parent().ok_or("invalid job path")?.to_owned(),
-            read_json(&abs)?,
-        )
+        // a model or image here gets the job to write, before its size could matter
+        let mut head = [0u8; 512];
+        let n = std::fs::File::open(&abs)
+            .and_then(|mut f| f.read(&mut head))
+            .map_err(|e| format!("{}: {e}", abs.display()))?;
+        if !json_first(&head[..n])
+            && (head[..n].contains(&0)
+                || std::str::from_utf8(&head[..n]).is_err_and(|e| e.error_len().is_some()))
+        {
+            return fail(&input_file_hint(path, op));
+        }
+        let b = buffers::read_file(&abs, 4 << 20)?;
+        (abs.parent().ok_or("invalid job path")?.to_owned(), b, Some(abs))
     };
+    if json_first(&b) {
+        let j = parse(&b).map_err(|e| match &abs {
+            Some(abs) => format!("{}: {e}", abs.display()).into(),
+            None => e,
+        })?;
+        return Ok((dir, j, Default::default()));
+    }
+    let Some(src) = std::str::from_utf8(&b).ok().filter(|s| !s.contains('\0')) else {
+        return fail(&if stdin {
+            "the job on stdin is neither JSON nor a UTF-8 job script".to_owned()
+        } else {
+            input_file_hint(path, op)
+        });
+    };
+    let (j, lines) = job_script::eval(src).map_err(|e| {
+        if stdin || path.extension().is_some_and(|x| x == "ff") {
+            e
+        } else {
+            format!("{e} (read as a job script because it does not start with '{{'; if it is an input file: {})", input_file_hint(path, op))
+        }
+    })?;
+    Ok((dir, j, lines))
+}
+/// The job and the path notes of `ops::resolve`.
+fn read_job(
+    path: &Path,
+    operation: Option<&str>,
+    dry: bool,
+) -> R<(J, Vec<J>, job_script::SourceMap)> {
+    let (dir, mut j, lines) = load_job(path, operation)?;
     if !matches!(j, J::Obj(_)) {
         return fail("job must be a JSON object");
     }
@@ -49,8 +95,9 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<(J, Vec<J>)> {
     if dry {
         j["dry_run"] = J::Bool(true)
     }
-    let notes = ops::resolve(&mut j, &dir)?;
-    Ok((j, notes))
+    let op = j["op"].s().unwrap_or("").to_owned();
+    let notes = ops::resolve(&mut j, &dir).map_err(|e| lines.decorate(&e.to_string(), &op))?;
+    Ok((j, notes, lines))
 }
 /// `ops::resolve` runs in this process, outside the server's `adjusted` meter: its notes join the reply here,
 /// beside `result` only, as the server's rows do.
@@ -62,18 +109,9 @@ fn with_notes(mut response: J, notes: Vec<J>) -> R<J> {
     }
     Ok(response)
 }
-/// The positional argument is the job's JSON file. A model, image or other input there (anything not
-/// starting with `{`) gets the job to write instead of a JSON parser error; JSON mistakes in a real
-/// job still get their line and column from the parser.
-fn job_file_guard(abs: &Path, given: &Path, op: Option<&str>) -> R<()> {
-    let mut head = [0u8; 512];
-    let n = std::fs::File::open(abs)
-        .and_then(|mut f| f.read(&mut head))
-        .map_err(|e| format!("{}: {e}", abs.display()))?;
-    let text = head[..n].strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&head[..n]);
-    if matches!(text.iter().find(|b| !b.is_ascii_whitespace()), None | Some(b'{')) {
-        return Ok(());
-    }
+/// The positional argument is the job file. A model, image or other input there gets the job to
+/// write instead of a parser error.
+fn input_file_hint(given: &Path, op: Option<&str>) -> String {
     let field = op
         .and_then(op_schema)
         .and_then(|s| {
@@ -88,10 +126,10 @@ fn job_file_guard(abs: &Path, given: &Path, op: Option<&str>) -> R<()> {
         .unwrap_or_else(|| "model".into());
     let op = op.unwrap_or("<op>");
     let job = obj([("op", st(op)), (field.as_str(), st(&given.to_string_lossy()))]).dump();
-    fail(&format!(
+    format!(
         "{} is not a job JSON file: the last argument is the path of a job JSON object, and input files go inside the job. Write {job} to job.json and run: formframe {op} --json job.json (or pipe it: formframe submit --json -); fields: formframe tool describe --op {op}",
         given.display()
-    ))
+    )
 }
 /// The schema of a built-in or extension op, for help text and argument guidance.
 fn op_schema(op: &str) -> Option<J> {
@@ -245,7 +283,7 @@ fn entry() -> R<()> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "--schema") {
         if args.first().map(String::as_str) == Some("tool") {
             println!(
-                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] --json\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude [screen]"
+                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude [screen]"
             );
             return Ok(());
         }
@@ -485,7 +523,8 @@ Examples:
         Some("shell")
             if args.len() >= 2
                 && args[1] != "-"
-                && !args[1].to_ascii_lowercase().ends_with(".json") =>
+                && !args[1].to_ascii_lowercase().ends_with(".json")
+                && !args[1].to_ascii_lowercase().ends_with(".ff") =>
         {
             let mut job = shell::parse_cli(&args[1..])?;
             if dry {
@@ -498,16 +537,23 @@ Examples:
         }
         Some(_) if args.len() == 2 || (standalone && args.len() == 1) => {
             let operation = (args.len() == 2 && args[0] != "submit").then(|| args[0].as_str());
-            let (mut job, notes) = read_job(Path::new(args.last().unwrap()), operation, dry)?;
+            let (mut job, notes, lines) =
+                read_job(Path::new(args.last().unwrap()), operation, dry)?;
             with_renderer(&mut job, renderer_flag.as_deref());
             let job_path = Path::new(args.last().unwrap());
+            let op = job["op"].s().unwrap_or("").to_owned();
             let response = autotune::run(
                 &job,
                 (job_path != Path::new("-")).then_some(job_path),
                 &gate,
                 &mut send,
-            )?;
-            server::print_response(&job, with_notes(response, notes)?)
+            )
+            .map_err(|e| lines.decorate(&e.to_string(), &op))?;
+            let mut response = with_notes(response, notes)?;
+            if let Ok(e) = response["error"].s() {
+                response["error"] = st(&lines.decorate(e, &op));
+            }
+            server::print_response(&job, response)
         }
         _ => fail(
             "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | tool index|domain|describe|template | schema",
@@ -609,9 +655,12 @@ fn run_tool(args: &[String]) -> R<()> {
         Some("template") => {
             let mut target: Option<&str> = None;
             let mut minimal = false;
+            let mut script = false;
             for arg in &args[1..] {
                 if arg == "--minimal" {
                     minimal = true;
+                } else if arg == "--script" {
+                    script = true;
                 } else if arg.starts_with('-') {
                     return fail(&format!("unknown tool template flag '{arg}'"));
                 } else if target.is_none() {
@@ -620,7 +669,28 @@ fn run_tool(args: &[String]) -> R<()> {
                     return fail("tool template accepts at most one template name");
                 }
             }
-            println!("{}", discovery::template(target, minimal)?.dump());
+            let template = discovery::template(target, minimal)?;
+            if script {
+                print!("{}", job_script::print(&template));
+            } else {
+                println!("{}", template.dump());
+            }
+            Ok(())
+        }
+        // either form in, the request out: JSON on stdout (sizes on stderr), or script text with --script
+        Some("script") if args.len() == 2 || (args.len() == 3 && args[2] == "--script") => {
+            let (_, request, _) = load_job(Path::new(&args[1]), None)?;
+            if args.len() == 3 {
+                print!("{}", job_script::print(&request));
+                return Ok(());
+            }
+            let text = request.dump();
+            println!("{text}");
+            let mut sizes = obj([("request_bytes", num(text.len()))]);
+            if let Ok(m) = std::fs::metadata(&args[1]) {
+                sizes["input_bytes"] = num(m.len() as usize);
+            }
+            eprintln!("{}", sizes.dump());
             Ok(())
         }
         Some("preset") if args.len() <= 3 => {
@@ -648,7 +718,7 @@ fn run_tool(args: &[String]) -> R<()> {
             Ok(())
         }
         _ => fail(
-            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | template [list|<op|workflow>] [--minimal] | preset [<family>] [<name>] | shader-prelude [screen]]",
+            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | template [list|<op|workflow>] [--minimal] [--script] | script JOB [--script] | preset [<family>] [<name>] | shader-prelude [screen]]",
         ),
     }
 }

@@ -33,6 +33,7 @@ mod grip_qa;
 pub mod image;
 pub mod img_decode;
 mod inspect;
+mod job_script;
 mod jobs;
 pub mod json;
 mod keys;
