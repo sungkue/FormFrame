@@ -779,6 +779,7 @@ fn step_run(
             .collect::<Vec<_>>();
         let q = runtime.jobs.enqueue_after(
             &op,
+            crate::jobs::lane(&step),
             pathval(&product),
             &dep_ids.iter().map(String::as_str).collect::<Vec<_>>(),
             action.footprint()

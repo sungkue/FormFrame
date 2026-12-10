@@ -10,12 +10,18 @@ struct PoolState {
     roots: usize,
     extras: usize,
     jobs: usize,
+    /// Root slots go in ticket order: a lane that just finished a frame queues behind a job that
+    /// was already waiting, instead of taking the slot back before the waiter wakes.
+    tickets: u64,
+    admitted: u64,
 }
 
 static POOL: Mutex<PoolState> = Mutex::new(PoolState {
     roots: 0,
     extras: 0,
     jobs: 0,
+    tickets: 0,
+    admitted: 0,
 });
 static AVAILABLE: Condvar = Condvar::new();
 static CONCURRENT_ACTIVE: AtomicUsize = AtomicUsize::new(1);
@@ -31,12 +37,19 @@ fn sync_concurrent(state: &PoolState) {
 struct Slot;
 impl Slot {
     fn take() -> Self {
-        let guard = POOL.lock().unwrap();
+        let mut guard = POOL.lock().unwrap();
+        let ticket = guard.tickets;
+        guard.tickets += 1;
         let mut state = AVAILABLE
-            .wait_while(guard, |s| s.roots + s.extras >= system::threads())
+            .wait_while(guard, |s| {
+                s.admitted != ticket || s.roots + s.extras >= system::threads()
+            })
             .unwrap();
+        state.admitted += 1;
         state.roots += 1;
         sync_concurrent(&state);
+        // the next ticket may fit as well
+        AVAILABLE.notify_all();
         Self
     }
 }
@@ -104,7 +117,9 @@ pub fn take_extra_permits(max_extra: usize) -> Vec<Permit> {
     let mut state = POOL.lock().unwrap();
     let concurrent = state.roots.max(state.jobs).max(1);
     let fair_extra = total.div_ceil(concurrent).saturating_sub(1);
-    let occupied = concurrent + state.extras;
+    // root slots already waiting come first
+    let waiting = (state.tickets - state.admitted) as usize;
+    let occupied = concurrent + state.extras + waiting;
     let free = total.saturating_sub(occupied);
     let extra = max_extra.min(free).min(fair_extra);
     state.extras += extra;

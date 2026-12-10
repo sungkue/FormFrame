@@ -1,4 +1,5 @@
 use super::*;
+use crate::jobs::{Lane, PerLane};
 #[cfg(any(unix, test))]
 use std::fs;
 #[cfg(windows)]
@@ -399,16 +400,17 @@ impl Cache {
         }
     }
 }
+/// `max` permits per lane: a light request waits only for other light requests.
 struct Slots {
-    used: Mutex<usize>,
+    used: Mutex<PerLane<usize>>,
     available: Condvar,
     max: usize,
 }
-struct Permit(Arc<Slots>);
+struct Permit(Arc<Slots>, Lane);
 impl Slots {
     fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
-            used: Mutex::new(0),
+            used: Default::default(),
             available: Condvar::new(),
             max,
         })
@@ -417,24 +419,25 @@ impl Slots {
         let _guard = self.used.lock().unwrap();
         self.available.notify_all();
     }
-    fn take(self: &Arc<Self>) -> R<Permit> {
+    fn take(self: &Arc<Self>, lane: Lane) -> R<Permit> {
         let start = std::time::Instant::now();
-        let mut n = self
+        let mut used = self
             .available
             .wait_while(self.used.lock().unwrap(), |v| {
-                *v >= self.max && system::check_canceled().is_ok()
+                *v.of(lane) >= self.max && system::check_canceled().is_ok()
             })
             .unwrap();
         system::waited(system::Wait::Queue, start.elapsed());
         system::check_canceled()?;
-        *n += 1;
-        Ok(Permit(self.clone()))
+        *used.of_mut(lane) += 1;
+        Ok(Permit(self.clone(), lane))
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        *self.0.used.lock().unwrap() -= 1;
-        self.0.available.notify_one()
+        *self.0.used.lock().unwrap().of_mut(self.1) -= 1;
+        // waiters of both lanes share the condvar, so one wakeup could reach the wrong lane
+        self.0.available.notify_all()
     }
 }
 #[derive(Clone)]
@@ -491,9 +494,12 @@ impl Runtime {
                     output.s()?
                 ));
             }
-            return self.jobs.enqueue(op, output, job.footprint(), move || {
-                runtime.execute(&job, batch)
-            });
+            let lane = crate::jobs::lane(j);
+            return self
+                .jobs
+                .enqueue(op, lane, output, job.footprint(), move || {
+                    runtime.execute(&job, batch)
+                });
         }
         self.execute(j, batch)
     }
@@ -501,7 +507,7 @@ impl Runtime {
         if batch {
             // Coordinators wait for leaf permits, so they need a separate limit.
             let _batch = (j["dry_run"] != J::Bool(true))
-                .then(|| self.batches.take())
+                .then(|| self.batches.take(crate::jobs::lane(j)))
                 .transpose()?;
             let result = crate::batch::execute(j, self)?;
             if j["async"] == J::Bool(true)
@@ -589,12 +595,15 @@ impl Runtime {
             crate::validate::inputs(job, &Default::default())?;
         }
         let fast = (dry && !dry_trajectory) || def.is_some_and(|d| d.fast);
+        // slots here and the GPU lease further down read the same lane
+        let lane = crate::jobs::lane(job);
+        let _lane = crate::jobs::enter_lane(lane);
         let _permit = if fast {
             None
         } else if uses_render_slot {
-            Some(self.slots.take()?)
+            Some(self.slots.take(lane)?)
         } else {
-            Some(self.compute.take()?)
+            Some(self.compute.take(lane)?)
         };
         let _work = (!fast).then(crate::parallel::enter_job);
         // Forma plans its own dry run
@@ -736,13 +745,49 @@ impl Runtime {
     }
 }
 pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
+    reply(j, runtime, sync_warn_s).0
+}
+/// The reply to `j` and, for a synchronous request, its finished record, off the job list until
+/// `undelivered` puts it back.
+fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::Finished>) {
     let op = j["op"].s().unwrap_or("?");
     let job_control = crate::ops::lookup(op)
         .and_then(|o| o.def())
         .is_some_and(|d| matches!(d.exec, crate::ops::Exec::JobControl));
     let synchronous = !job_control && j["async"] != J::Bool(true);
+    // dry runs and job control get none: a plan carries its own cost
+    let estimated = if job_control || j["dry_run"] == J::Bool(true) {
+        J::Null
+    } else {
+        crate::jobs::cost_plan(j).map_or(J::Null, |p| p["warnings"].clone())
+    };
+    let tracked = synchronous
+        .then(|| {
+            runtime
+                .jobs
+                .track(op, crate::jobs::planned(j).unwrap_or(J::Null))
+        })
+        .flatten();
+    if let Some(t) = &tracked
+        && estimated != J::Null
+    {
+        // before the run: the caller of a synchronous request sees nothing until it ends
+        t.note("metrics", obj([("warnings", estimated.clone())]));
+        let started = obj([
+            ("op", st(op)),
+            ("job_id", t.job_id()),
+            ("status", st("running")),
+            ("warnings", estimated.clone()),
+        ]);
+        eprintln!("{}", started.dump());
+    }
     system::begin(synchronous);
-    let result = runtime.submit(j);
+    // untracked (a full registry) keeps the context of whatever runs it
+    let context = tracked
+        .as_ref()
+        .map(|t| t.context())
+        .or_else(system::context);
+    let result = system::with_context(context, || runtime.submit(j));
     let mut metrics = system::end();
     let mut response = obj([]);
     match result {
@@ -758,14 +803,23 @@ pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
         // Each error message carries its own fix; there is no catch-all hint.
         Err(e) => response["error"] = st(&e.to_string()),
     }
+    // an async submit returns at once, so its caller reads the estimate before the job runs
+    if !synchronous && let Ok(warnings) = estimated.items() {
+        for w in warnings {
+            metrics["warnings"]
+                .push(w.clone())
+                .expect("metrics warnings array");
+        }
+    }
     let mut log = obj([("op", st(op)), ("error", response["error"].clone())]);
     if synchronous
         && sync_warn_s > 0.0
         && let Ok(wall) = metrics["wall_s"].f()
         && wall >= sync_warn_s
     {
+        // a long request holds only its own connection; what it costs is its caller's wait
         let warning = st(&format!(
-            "long synchronous request held pipe for {wall:.2}s; consider async: true or batch"
+            "synchronous request took {wall:.2}s; light requests ran beside it, its caller waited all of it. For long work use async: true and job-wait; a synchronous request whose client timed out still finishes and leaves its result in job-list"
         ));
         metrics["warnings"]
             .push(warning.clone())
@@ -776,7 +830,8 @@ pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
     log["metrics"] = metrics.clone();
     eprintln!("{}", log.dump());
     response["metrics"] = metrics;
-    response
+    let finished = tracked.map(|t| t.finish(&response));
+    (response, finished)
 }
 pub fn serve(
     threads: usize,
@@ -805,7 +860,7 @@ pub fn serve(
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|s| s.is_finite())
-        .unwrap_or(10.0);
+        .unwrap_or(crate::cost::HEAVY_S);
     let connections = Slots::new(threads.saturating_mul(4).clamp(255, 512));
     let runtime = Runtime::new(threads, renders);
     let ttl = crate::gpu::resident_cache::cache_ttl();
@@ -846,17 +901,22 @@ pub fn serve(
             }
             return Err(error.into());
         }
-        let permit = connections.take()?;
+        // the request is not read yet: every connection counts in one lane
+        let permit = connections.take(Lane::Heavy)?;
         let runtime = runtime.clone();
         std::thread::Builder::new().spawn(move || {
             let _permit = permit;
             let mut f = client;
-            let res = match read_frame(&mut f) {
-                Ok(job) => response(&job, &runtime, sync_warn_s),
-                Err(e) => obj([("error", st(&e.to_string()))]),
+            let (res, finished) = match read_frame(&mut f) {
+                Ok(job) => reply(&job, &runtime, sync_warn_s),
+                Err(e) => (obj([("error", st(&e.to_string()))]), None),
             };
-            if let Err(e) = write_frame(&mut f, &res) {
-                let _ = write_frame(&mut f, &obj([("error", st(&e.to_string()))]));
+            if let Err(e) = write_frame(&mut f, &res)
+                && write_frame(&mut f, &obj([("error", st(&e.to_string()))])).is_err()
+                && let Some(finished) = finished
+            {
+                // the client left (timeout, kill): job-list and job-status keep the reply
+                finished.undelivered();
             }
         })?;
     }
@@ -867,16 +927,20 @@ pub fn serve(
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let permit = connections.take()?;
+            let permit = connections.take(Lane::Heavy)?;
             let runtime = runtime.clone();
             std::thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                let res = match read_frame(&mut client) {
-                    Ok(job) => response(&job, &runtime, sync_warn_s),
-                    Err(e) => obj([("error", st(&e.to_string()))]),
+                let (res, finished) = match read_frame(&mut client) {
+                    Ok(job) => reply(&job, &runtime, sync_warn_s),
+                    Err(e) => (obj([("error", st(&e.to_string()))]), None),
                 };
-                if let Err(e) = write_frame(&mut client, &res) {
-                    let _ = write_frame(&mut client, &obj([("error", st(&e.to_string()))]));
+                if let Err(e) = write_frame(&mut client, &res)
+                    && write_frame(&mut client, &obj([("error", st(&e.to_string()))])).is_err()
+                    && let Some(finished) = finished
+                {
+                    // the client left (timeout, kill): job-list and job-status keep the reply
+                    finished.undelivered();
                 }
             })?;
         }
@@ -936,6 +1000,77 @@ mod tests {
                 rt.evaluate(&dry, false)?,
                 parse(br#"{"status":"planned","op":"sample"}"#)?
             );
+            Ok(())
+        })
+    }
+    #[test]
+    fn a_synchronous_request_is_listed_while_it_runs_and_kept_when_its_reply_is_undelivered()
+    -> R<()> {
+        struct Steps;
+        impl crate::ext::CustomOpHandler for Steps {
+            fn spec(&self) -> crate::ext::CustomOpSpec {
+                crate::ext::CustomOpSpec {
+                    op: "steps",
+                    domain: "pipeline",
+                    summary: "",
+                    schema: parse(br#"{"type":"object","required":["steps"],"additionalProperties":false,"properties":{"op":{},"steps":{"type":"integer"}}}"#).unwrap(),
+                    result_schema: None,
+                    uses_render_slot: false,
+                    batch_product: None,
+                }
+            }
+            fn execute(&self, j: &J) -> R<J> {
+                let steps = j["steps"].u()?;
+                for i in 0..steps {
+                    system::progress(i, steps);
+                    system::check_canceled()?;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(st("ran"))
+            }
+        }
+        let mut reg = crate::ext::ExtensionRegistry::new();
+        reg.register_op(Steps);
+        crate::ext::with_test_registry(reg, || -> R<()> {
+            let rt = Runtime::new(1, 1);
+            let jobs = rt.jobs.clone();
+            let control = move |j: &str| jobs.control(&parse(j.as_bytes()).unwrap());
+            let list = control.clone();
+            // another client: finds the running request with its progress, then cancels it
+            let watcher = std::thread::spawn(move || -> R<J> {
+                loop {
+                    let running = list(r#"{"op":"job-list","status":"running"}"#)?;
+                    if let Some(job) = running["jobs"].items()?.first()
+                        && job["progress"] != J::Null
+                    {
+                        let id = job["job_id"].s()?;
+                        list(&format!(r#"{{"op":"job-cancel","job_id":"{id}"}}"#))?;
+                        return Ok(job.clone());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let long = parse(br#"{"op":"steps","steps":100000}"#)?;
+            let (canceled, finished) = reply(&long, &rt, 0.0);
+            let seen = watcher.join().unwrap()?;
+            assert_eq!(seen["op"], st("steps"));
+            assert_ne!(canceled["error"], J::Null, "{}", canceled.dump());
+            // the reply reached its client: nothing is left listed
+            drop(finished);
+            let all = r#"{"op":"job-list"}"#;
+            assert!(control(all)?["jobs"].items()?.is_empty());
+
+            let (done, finished) = reply(&parse(br#"{"op":"steps","steps":1}"#)?, &rt, 0.0);
+            assert_eq!(done["result"], st("ran"));
+            finished
+                .expect("a synchronous request is tracked")
+                .undelivered();
+            let kept = control(all)?;
+            let job = &kept["jobs"].items()?[0];
+            assert_eq!(job["status"], st("done"));
+            let id = job["job_id"].s()?;
+            let status = control(&format!(r#"{{"op":"job-status","job_id":"{id}"}}"#))?;
+            assert_eq!(status["result"], st("ran"));
             Ok(())
         })
     }

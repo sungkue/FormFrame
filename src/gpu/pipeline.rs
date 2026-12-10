@@ -10,7 +10,7 @@ use crate::math::V;
 use crate::{R, fail};
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GpuOutlineConfig {
@@ -336,7 +336,8 @@ impl GpuFrameOutput {
 
 enum WorkerCmd {
     Probe(mpsc::Sender<Result<GpuCaps, String>>),
-    BeginShot(Box<GpuShotSetup>, mpsc::Sender<R<()>>),
+    // shared with the session, which begins the shot again after lending the GPU
+    BeginShot(Arc<GpuShotSetup>, mpsc::Sender<R<()>>),
     RenderFrame(Box<GpuFrameInput>, mpsc::Sender<R<Option<GpuFrameOutput>>>),
     EndShot(mpsc::Sender<R<Vec<GpuFrameOutput>>>),
 }
@@ -902,7 +903,7 @@ struct UploadedInstanceGroup {
 }
 
 struct ActiveShot {
-    setup: GpuShotSetup,
+    setup: Arc<GpuShotSetup>,
     meshes: Vec<UploadedMesh>,
     inst_groups: Vec<UploadedInstanceGroup>,
     gltf_tex: BTreeMap<(usize, usize), (GLuint, bool)>, // (texture, resident-owned)
@@ -1355,7 +1356,7 @@ impl WorkerState {
         }
     }
 
-    fn begin_shot(&mut self, setup: GpuShotSetup) -> R<()> {
+    fn begin_shot(&mut self, setup: Arc<GpuShotSetup>) -> R<()> {
         let _ = self.end_shot();
         self.ensure_targets(setup.w, setup.h, setup.ss, setup.film.shadow)?;
         if setup.stream_readback {
@@ -1825,7 +1826,7 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                         let _ = reply.send(Ok(caps.clone()));
                     }
                     WorkerCmd::BeginShot(setup, reply) => {
-                        let _ = reply.send(state.begin_shot(*setup));
+                        let _ = reply.send(state.begin_shot(setup));
                     }
                     WorkerCmd::RenderFrame(frame, reply) => {
                         let _ = reply.send(state.render_frame(*frame));
@@ -1880,58 +1881,92 @@ pub(crate) fn probe() -> Result<GpuCaps, String> {
         .map_err(|_| "GPU probe response dropped".to_string())?
 }
 
-pub(crate) struct GpuSession {
+/// One shot on the GPU worker while its request holds `lease`. A heavy shot lends the GPU to
+/// waiting light requests between frames: it collects its frames still on the GPU, ends the shot
+/// and begins it again from the same setup afterwards. A frame depends only on that setup and its
+/// own input (environment, sky bake, paint overrides and extension draws are rebuilt from them),
+/// so the frames come out as without the pause.
+pub(crate) struct GpuSession<'l> {
     tx: mpsc::SyncSender<WorkerCmd>,
+    setup: Arc<GpuShotSetup>,
+    lease: &'l super::GpuLease,
     in_flight: VecDeque<mpsc::Receiver<R<Option<GpuFrameOutput>>>>,
+    /// Frames sent since `BeginShot`; the GPU is lent only after one, so the shot always advances.
+    since_begin: usize,
     active: bool,
 }
 
-impl GpuSession {
-    pub(crate) fn start(setup: GpuShotSetup) -> R<Self> {
+impl<'l> GpuSession<'l> {
+    pub(crate) fn start(setup: GpuShotSetup, lease: &'l super::GpuLease) -> R<Self> {
         let w = worker().map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        w.tx.send(WorkerCmd::BeginShot(Box::new(setup), reply_tx))
-            .map_err(|_| "GPU worker channel closed")?;
-        reply_rx.recv().map_err(|_| "GPU init response lost")??;
-        Ok(Self {
+        let mut session = Self {
             tx: w.tx.clone(),
+            setup: Arc::new(setup),
+            lease,
             in_flight: VecDeque::new(),
-            active: true,
-        })
+            since_begin: 0,
+            active: false,
+        };
+        session.begin()?;
+        Ok(session)
     }
 
-    pub(crate) fn submit_frame(&mut self, frame: GpuFrameInput) -> R<Option<GpuFrameOutput>> {
+    fn begin(&mut self) -> R<()> {
+        self.lease.activate();
+        self.active = true;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(WorkerCmd::RenderFrame(Box::new(frame), reply_tx))
+            .send(WorkerCmd::BeginShot(self.setup.clone(), reply_tx))
             .map_err(|_| "GPU worker channel closed")?;
-        self.in_flight.push_back(reply_rx);
-        if self.in_flight.len() >= 2
-            && let Some(prev_rx) = self.in_flight.pop_front()
-        {
-            return prev_rx.recv().map_err(|_| "GPU frame response lost")?;
-        }
-        Ok(None)
+        reply_rx.recv().map_err(|_| "GPU init response lost")??;
+        self.since_begin = 0;
+        Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> R<Vec<GpuFrameOutput>> {
-        self.active = false;
+    /// Outputs of every frame still on the GPU, then the shot ends and the GPU may be lent.
+    fn end(&mut self) -> R<Vec<GpuFrameOutput>> {
         let mut out = Vec::new();
         while let Some(rx) = self.in_flight.pop_front() {
-            if let Some(frame_out) = rx.recv().map_err(|_| "GPU frame response lost")?? {
-                out.push(frame_out);
-            }
+            out.extend(rx.recv().map_err(|_| "GPU frame response lost")??);
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(WorkerCmd::EndShot(reply_tx))
             .map_err(|_| "GPU worker channel closed")?;
         out.extend(reply_rx.recv().map_err(|_| "GPU finish response lost")??);
+        self.active = false;
+        self.lease.deactivate();
         Ok(out)
+    }
+
+    /// Sends `frame`; returns the outputs that are ready, in frame order (none, one, or a few
+    /// after the GPU was lent).
+    pub(crate) fn submit_frame(&mut self, frame: GpuFrameInput) -> R<Vec<GpuFrameOutput>> {
+        let mut out = Vec::new();
+        if self.since_begin > 0 && self.lease.wanted() {
+            out = self.end()?;
+            self.begin()?;
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(WorkerCmd::RenderFrame(Box::new(frame), reply_tx))
+            .map_err(|_| "GPU worker channel closed")?;
+        self.since_begin += 1;
+        self.in_flight.push_back(reply_rx);
+        if self.in_flight.len() >= 2
+            && let Some(prev_rx) = self.in_flight.pop_front()
+        {
+            out.extend(prev_rx.recv().map_err(|_| "GPU frame response lost")??);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn finish(mut self) -> R<Vec<GpuFrameOutput>> {
+        self.end()
     }
 }
 
-impl Drop for GpuSession {
+impl Drop for GpuSession<'_> {
     fn drop(&mut self) {
         if self.active {
             while let Some(rx) = self.in_flight.pop_front() {
@@ -1940,6 +1975,7 @@ impl Drop for GpuSession {
             let (reply_tx, reply_rx) = mpsc::channel();
             let _ = self.tx.send(WorkerCmd::EndShot(reply_tx));
             let _ = reply_rx.recv();
+            self.lease.deactivate();
         }
     }
 }
