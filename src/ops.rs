@@ -615,12 +615,17 @@ pub static OPS: &[OpDef] = &[
     row("job-cancel", "pipeline", Exec::JobControl),
     row("job-list", "pipeline", Exec::JobControl),
 ];
-pub fn find(op: &str) -> Option<&'static OpDef> {
-    OPS.iter().find(|d| d.name == op)
-}
 impl OpDef {
     pub fn is_analysis(&self, mode: &J) -> bool {
         matches!(&self.exec, Exec::Model(m) if m.is_analysis(mode))
+    }
+    pub fn metrics_sidecar(&self, job: &J, inherited_config: &J) -> bool {
+        !self.is_analysis(&job["mode"])
+            && match self.meta.metrics_sidecar {
+                Sidecar::None => false,
+                Sidecar::Always => true,
+                Sidecar::WithConfig => job["config"] != J::Null || *inherited_config != J::Null,
+            }
     }
 }
 pub enum Op {
@@ -634,7 +639,7 @@ pub fn lookup(op: &str) -> Option<Op> {
     {
         return Some(Op::Ext(h.clone()));
     }
-    find(op).map(Op::Builtin)
+    OPS.iter().find(|d| d.name == op).map(Op::Builtin)
 }
 impl Op {
     pub fn def(&self) -> Option<&'static OpDef> {
@@ -656,34 +661,12 @@ impl Op {
             }
         }
     }
-}
-pub fn cameras_out(op: &str) -> CamerasOut {
-    lookup(op)
-        .and_then(|o| o.def())
-        .map_or(CamerasOut::None, |d| d.cameras)
-}
-pub fn meta(op: &str) -> Option<OpMeta> {
-    lookup(op).map(|o| o.meta())
-}
-
-pub fn metrics_sidecar(op: &str, job: &J, inherited_config: &J) -> bool {
-    let Some(def) = lookup(op).and_then(|o| o.def()) else {
-        return false;
-    };
-    !def.is_analysis(&job["mode"])
-        && match def.meta.metrics_sidecar {
-            Sidecar::None => false,
-            Sidecar::Always => true,
-            Sidecar::WithConfig => job["config"] != J::Null || *inherited_config != J::Null,
+    pub fn batch_product(&self, mode: &J) -> Option<(&'static str, &'static str)> {
+        if self.def().is_some_and(|d| d.is_analysis(mode)) {
+            return None;
         }
-}
-
-pub fn batch_product(op: &str, mode: &J) -> Option<(&'static str, &'static str)> {
-    let op = lookup(op)?;
-    if op.def().is_some_and(|d| d.is_analysis(mode)) {
-        return None;
+        self.meta().batch_product
     }
-    op.meta().batch_product
 }
 // Top-level path fields. Inputs first, in the order `validate::inputs` reports a missing one.
 pub(crate) const INPUT_FIELDS: [&str; 17] = [
@@ -938,6 +921,6 @@ mod tests {
             .filter_map(|entry| entry["$ref"].s().ok()?.strip_prefix("#/$defs/op_"))
             .collect();
         assert_eq!(def_ops, oneof_ops, "root oneOf and $defs/op_* drifted");
-        assert!(meta("unknown-operation").is_none());
+        assert!(lookup("unknown-operation").is_none());
     }
 }

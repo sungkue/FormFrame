@@ -428,6 +428,7 @@ impl Runtime {
         crate::validate(j)?;
         let op = j["op"].s()?;
         let exec = crate::ops::lookup(op).and_then(|o| o.def()).map(|d| &d.exec);
+        let batch = matches!(exec, Some(crate::ops::Exec::Batch));
         if matches!(exec, Some(crate::ops::Exec::JobControl)) {
             let result = self.jobs.control(j);
             if op == "job-cancel" {
@@ -439,7 +440,7 @@ impl Runtime {
         }
         if j["async"] == J::Bool(true) {
             crate::validate::async_inputs(j, &Default::default())?;
-            if matches!(exec, Some(crate::ops::Exec::Batch)) {
+            if batch {
                 crate::batch::preflight(j)?;
             }
             let runtime = self.clone();
@@ -454,15 +455,12 @@ impl Runtime {
             }
             return self
                 .jobs
-                .enqueue(op, output, job.footprint(), move || runtime.execute(&job));
+                .enqueue(op, output, job.footprint(), move || runtime.execute(&job, batch));
         }
-        self.execute(j)
+        self.execute(j, batch)
     }
-    fn execute(&self, j: &J) -> R<J> {
-        if matches!(
-            crate::ops::lookup(j["op"].s()?).and_then(|o| o.def()).map(|d| &d.exec),
-            Some(crate::ops::Exec::Batch)
-        ) {
+    fn execute(&self, j: &J, batch: bool) -> R<J> {
+        if batch {
             // Coordinators wait for leaf permits, so they need a separate limit.
             let _batch = (j["dry_run"] != J::Bool(true))
                 .then(|| self.batches.take())
@@ -564,7 +562,7 @@ impl Runtime {
             crate::ops::Op::Ext(handler) => return handler.execute(job),
             crate::ops::Op::Builtin(def) => def,
         };
-        let standalone_score = !in_batch && crate::ops::metrics_sidecar(kind, job, &J::Null);
+        let standalone_score = !in_batch && def.metrics_sidecar(job, &J::Null);
         let score_path = if standalone_score {
             let p = Path::new(job["output"].s()?).with_extension("metrics.json");
             if p.exists() {
@@ -832,38 +830,43 @@ pub fn serve(
 mod tests {
     use super::*;
     #[test]
-    fn extension_ops_share_the_builtin_dispatch_path() -> R<()> {
-        struct Echo;
-        impl crate::ext::CustomOpHandler for Echo {
+    fn an_extension_op_with_a_builtin_name_replaces_the_builtin() -> R<()> {
+        struct Sample;
+        impl crate::ext::CustomOpHandler for Sample {
             fn spec(&self) -> crate::ext::CustomOpSpec {
                 crate::ext::CustomOpSpec {
-                    op: "echo-ext",
+                    op: "sample",
                     domain: "pipeline",
                     summary: "",
-                    schema: parse(br#"{"type":"object","required":[],"properties":{"op":{},"dry_run":{},"output_json":{}}}"#).unwrap(),
-                    result_schema: None,
-                    uses_render_slot: true,
-                    batch_product: Some(("assets", "json")),
+                    schema: parse(br#"{"type":"object","required":["steps"],"additionalProperties":false,"properties":{"op":{},"steps":{"type":"integer"},"dry_run":{}}}"#).unwrap(),
+                    result_schema: Some(parse(br#"{"type":"string"}"#).unwrap()),
+                    uses_render_slot: false,
+                    batch_product: None,
                 }
             }
             fn execute(&self, _: &J) -> R<J> {
-                Ok(st("ran"))
+                Ok(st("extension ran"))
             }
         }
+        let builtin_job = parse(br#"{"op":"sample","model":"a.glb","clip":"idle","bones":["Hips"],"frames":[0]}"#)?;
+        let ext_job = parse(br#"{"op":"sample","steps":3}"#)?;
+        crate::validate::request(&builtin_job)?;
+        assert!(crate::validate::request(&ext_job).is_err());
         let mut reg = crate::ext::ExtensionRegistry::new();
-        reg.register_op(Echo);
+        reg.register_op(Sample);
         crate::ext::with_test_registry(reg, || -> R<()> {
-            assert!(crate::ops::meta("echo-ext").is_some_and(|m| m.uses_render_slot));
-            assert_eq!(crate::ops::batch_product("echo-ext", &J::Null), Some(("assets", "json")));
+            crate::validate::request(&ext_job)?;
+            assert!(crate::validate::request(&builtin_job).is_err());
+            let described = crate::discovery::describe_op("sample", None, true)?;
+            assert_eq!(described["domain"], st("pipeline"));
+            assert_eq!(described["schema"]["required"], parse(br#"["steps"]"#)?);
+            assert_eq!(described["result_schema"], parse(br#"{"type":"string"}"#)?);
             let rt = Runtime::new(1, 1);
-            let dry = rt.evaluate(&parse(br#"{"op":"echo-ext","dry_run":true}"#)?, false)?;
-            assert_eq!(dry, parse(br#"{"status":"planned","op":"echo-ext"}"#)?);
-            let out = std::env::temp_dir().join(format!("formframe-ext-{}.json", std::process::id()));
-            let mut job = parse(br#"{"op":"echo-ext"}"#)?;
-            job["output_json"] = st(&out.to_string_lossy());
-            assert_eq!(rt.evaluate(&job, false)?, st("ran"));
-            // extension results are returned, not written by the server
-            assert!(!out.exists());
+            assert_eq!(rt.evaluate(&ext_job, false)?, st("extension ran"));
+            let mut dry = ext_job.clone();
+            dry["dry_run"] = J::Bool(true);
+            // the built-in would preview by opening job.model
+            assert_eq!(rt.evaluate(&dry, false)?, parse(br#"{"status":"planned","op":"sample"}"#)?);
             Ok(())
         })
     }
