@@ -220,6 +220,17 @@ pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
     Ok((events, qa))
 }
 
+/// Poses for frames 0..=last of every bone fit the clip budget.
+fn pose_budget(last: f64, m: &Model) -> R<()> {
+    let max = crate::validate::MAX_FRAMES;
+    if last > max as f64 || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
+        return fail(&format!(
+            "clip-edit: last frame {last} with {} bones is over the pose budget (last frame <= {max}, frames x bones <= 1000000); shorten the clip or lower fps",
+            m.rest.len()
+        ));
+    }
+    Ok(())
+}
 pub fn edit(m: &Model, j: &J) -> R<J> {
     if m.rest.is_empty() {
         return fail("clip-edit needs at least one node");
@@ -260,9 +271,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             if let Ok(req_n) = j["frames"].u() {
                 last = last.max(req_n.saturating_sub(1) as f64);
             }
-            if last > 36000. || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
-                return fail("clip exceeds pose budget");
-            }
+            pose_budget(last, m)?;
             let bn = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
             Some(
                 (0..bn)
@@ -295,9 +304,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1) as f64);
         }
-        if last > 36000. || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
-            return fail("clip exceeds pose budget");
-        }
+        pose_budget(last, m)?;
         let n = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
         (0..n)
             .map(|i| {
@@ -319,9 +326,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1) as f64);
         }
-        if last > 36000. || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
-            return fail("clip exceeds pose budget");
-        }
+        pose_budget(last, m)?;
         let n = (last as usize).max(1) + 1;
         vec![m.rest.clone(); n]
     };

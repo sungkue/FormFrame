@@ -1,6 +1,6 @@
 use super::{Scene, View, views::Lighting, views_of};
 use crate::{
-    R, fail,
+    R,
     json::*,
     material::Materials,
     model::Model,
@@ -52,9 +52,7 @@ impl World {
         let single = j["frame"].u().ok();
         let start = single.unwrap_or(j["start_frame"].opt_u(0)?);
         let end = single.unwrap_or(j["end_frame"].opt_u((duration * fps).ceil() as usize)?);
-        if end < start || end - start > 36000 {
-            return fail("invalid shot frame range");
-        }
+        crate::validate::frame_span("shot", start, end)?;
         // World continuity: IK goals, proximity triggers and trigger-driven gaze (pre-render, CPU/GPU shared).
         let fx_models: Vec<&Model> = actors.iter().map(|a| a.model.as_ref()).collect();
         let mut world_fx = crate::shot_world::WorldFx::parse(j, labels.clone(), &fx_models)?;

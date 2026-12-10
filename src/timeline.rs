@@ -267,14 +267,15 @@ pub fn time_map(keys: &J, curves: &J, n: usize, source_fps: f64, fps: f64) -> R<
             .collect::<R<Vec<_>>>()?
     };
     if keys.first() != Some(&[0, 0])
-        || keys.last().is_none_or(|k| k[0] != n - 1 || k[1] > 36000)
+        || keys.last().is_none_or(|k| k[0] != n - 1 || k[1] > crate::validate::MAX_FRAMES)
         || keys
             .windows(2)
             .any(|p| p[1][0] <= p[0][0] || p[1][1] <= p[0][1])
     {
-        return fail(
-            "retime must cover source from zero with increasing integer frame anchors (max 36000 output)",
-        );
+        return fail(&format!(
+            "retime must cover source from zero with increasing integer frame anchors (max {} output)",
+            crate::validate::MAX_FRAMES
+        ));
     };
     let mut times = vec![0.];
     let curves = curves.list()?;

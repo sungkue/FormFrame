@@ -53,8 +53,11 @@ fn frame_map(j: &J, pts: &[f64], fps: f64) -> R<Vec<usize>> {
         });
     }
     let end = ((pts[pts.len() - 1] - pts[0]) * fps).round() as usize;
-    if end > 36000 {
-        return fail("video comparison exceeds frame budget");
+    if end > crate::validate::MAX_FRAMES {
+        return fail(&format!(
+            "video comparison: last frame {end} is over the {} frame budget",
+            crate::validate::MAX_FRAMES
+        ));
     }
     Ok((0..=end)
         .map(|i| nearest(pts, pts[0] + i as f64 / fps))
@@ -90,11 +93,14 @@ pub(crate) fn anchor_map<T>(
     }
     if pins.is_empty()
         || pins[0].1 != 0
-        || pins.last().unwrap().1 > 36000
+        || pins.last().unwrap().1 > crate::validate::MAX_FRAMES
         || pins.iter().any(|k| k.0 >= source_len)
         || pins.windows(2).any(|p| p[1].1 <= p[0].1 || p[1].0 < p[0].0)
     {
-        return fail("video keys must advance from output zero within the source video");
+        return fail(&format!(
+            "video keys must advance from output zero within the source video (output frame <= {})",
+            crate::validate::MAX_FRAMES
+        ));
     }
     let mut frames = vec![sample(pins[0].0, pins[0].0, 0.)];
     for pair in pins.windows(2) {

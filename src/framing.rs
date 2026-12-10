@@ -1032,9 +1032,7 @@ pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
             let single = cut["frame"].u().ok();
             let cs = single.unwrap_or(cut["start_frame"].opt_u(0)?);
             let ce = single.unwrap_or(cut["end_frame"].opt_u((duration * fps).ceil() as usize)?);
-            if ce < cs || ce - cs > 36000 {
-                return fail("invalid framing-qa cut frame range");
-            }
+            crate::validate::frame_span(&format!("framing-qa.cuts[{ci}]"), cs, ce)?;
             let (mut samples, _, _, fy) =
                 compute_views_for_spec(&sub, &actors, fps, w, h, &clock, cs, ce)?;
             if global_floor.is_none() {
@@ -1053,9 +1051,7 @@ pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
         let single = j["frame"].u().ok();
         let start = single.unwrap_or(j["start_frame"].opt_u(0)?);
         let end = single.unwrap_or(j["end_frame"].opt_u((duration * fps).ceil() as usize)?);
-        if end < start || end - start > 36000 {
-            return fail("invalid framing-qa frame range");
-        }
+        crate::validate::frame_span("framing-qa", start, end)?;
         let (samples, _, _, fy) =
             compute_views_for_spec(j, &actors, fps, w, h, &clock, start, end)?;
         global_floor = fy;

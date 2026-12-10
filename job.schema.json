@@ -670,12 +670,15 @@
           }
         },
         "spike_distance": {
+          "description": "Spike cleanup distance in source track units (before meters_per_unit): a frame farther than this from both neighbours, whose neighbours are within it of each other, is dropped and refilled. Default 0.12 (auto: 0.10 x stature).",
           "type": "number"
         },
         "fast_speed": {
+          "description": "Speed threshold, two uses: source units/s in smoothing (faster blends 0.08, else 0.28) and m/s (x meters_per_unit) as the auto-contact ankle speed limit. Default 0.6 (auto: 0.5 x stature).",
           "type": "number"
         },
         "contact_height": {
+          "description": "Auto-contact maximum ankle height in metres above that ankle track's lowest Y (x meters_per_unit); used only when tracks carry no contacts mask for that foot. Default 0.035.",
           "type": "number"
         }
       },
@@ -1062,6 +1065,7 @@
                 "type": "string"
               },
               "radius": {
+                "description": "Body capsule radius between body_from and body_to, in model units (penetration depth is reported in cm via unit_scale_to_cm).",
                 "type": "number"
               },
               "body_mesh": {
@@ -1090,6 +1094,7 @@
           "$ref": "#/$defs/marker"
         },
         "event_range": {
+          "description": "[first, last] output clip frames at score fps (default 30), inclusive, searched for the event_marker peak speed. Default the whole clip.",
           "type": "array",
           "items": {
             "type": "integer",
@@ -1504,8 +1509,10 @@
           "type": "string"
         },
         "size": {
+          "description": "Height in px of one view panel (side, q45, front), 32..=2048, default 512; the image is size x passes tall and width defaults to 3 x size.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 2048
         },
         "width": {
           "type": "integer",
@@ -1535,6 +1542,7 @@
           "type": "boolean"
         },
         "height_fraction": {
+          "description": "Target fraction 0..1 of the panel height the model's vertical bounds fill (0.1..=0.98, default 0.70); lowered when the model's half-width would pass 0.49 of the panel width.",
           "type": "number"
         },
         "appearance": {
@@ -1736,6 +1744,7 @@
           ]
         },
         "source_range": {
+          "description": "[first, last] source track rows (frames at source fps from 0), inclusive, kept before cut and retime. Default: the tracks' reliable_range or the auto reliable span (first..last retime anchor when only retime is given).",
           "type": "array",
           "items": {
             "type": "integer",
@@ -2326,6 +2335,7 @@
           "minimum": 0
         },
         "morph_keys": {
+          "description": "Morph target weight tracks, one per node and target index. Weights ease between keys by the entry's curve (default linear); the first key's weight holds before it and the last key's after it.",
           "type": "array",
           "items": {
             "type": "object",
@@ -2338,6 +2348,7 @@
                 "minimum": 0
               },
               "keys": {
+                "description": "[frame, weight] pairs, clip frames at fps, strictly increasing; the weight eases between pairs by the entry's curve (default linear).",
                 "type": "array",
                 "items": {
                   "type": "array",
@@ -2678,6 +2689,7 @@
               "description": "Model-space point."
             },
             "target_keys": {
+              "description": "[frame, x, y, z] model-space look targets, frames strictly increasing from >= 0; linear between keys, the first and last key held outside them.",
               "type": "array",
               "minItems": 1,
               "items": {
@@ -3036,7 +3048,7 @@
             ],
             "additionalProperties": false
           },
-          "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
+          "description": "One anchor per video PTS; curve (default linear) eases the interval after this key. First anchor starts output at zero."
         },
         "clip": {
           "type": "string"
@@ -3151,8 +3163,10 @@
           "minimum": 0
         },
         "size": {
+          "description": "Side in px of each square tile (the video is scaled and letterboxed into size x size), 32..=1024, default 192.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 1024
         },
         "output_json": {
           "type": "string"
@@ -3230,6 +3244,7 @@
           }
         },
         "source_size": {
+          "description": "[width, height] in px of the image the views2d 2D joint coordinates were measured on; scaled by size / max(width, height) and centred.",
           "type": "array",
           "items": {
             "type": "integer",
@@ -3250,8 +3265,10 @@
           "minimum": 0
         },
         "size": {
+          "description": "Side in px of each square tile, 32..=1024, default 192.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 1024
         },
         "output_json": {
           "type": "string"
@@ -3524,7 +3541,7 @@
                               ],
                               "additionalProperties": false
                             },
-                            "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
+                            "description": "One anchor per video PTS; curve (default linear) eases the interval after this key. First anchor starts output at zero."
                           },
                           "curves": {
                             "type": "array",
@@ -3656,7 +3673,7 @@
                       ],
                       "additionalProperties": false
                     },
-                    "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
+                    "description": "One anchor per video PTS; curve (default linear) eases the interval after this key. First anchor starts output at zero."
                   },
                   "curves": {
                     "type": "array",
@@ -3687,8 +3704,10 @@
           "type": "number"
         },
         "size": {
+          "description": "Cell side in px, 32..=2048 and even, default 512: each clip column is size wide and 2 x size tall (game row + side row).",
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 2048
         },
         "front": {
           "type": "array",
@@ -3974,8 +3993,10 @@
           ]
         },
         "size": {
+          "description": "Pose tile side in px, 32..=2048, default 512; tile height = size x passes, sheet width = columns x size.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 2048
         },
         "columns": {
           "type": "integer",
@@ -4139,8 +4160,10 @@
           ]
         },
         "size": {
+          "description": "Side in px of the square output image, 32..=2048, default 512.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 2048
         },
         "skeleton": {
           "type": "boolean"
@@ -4260,7 +4283,7 @@
             ],
             "additionalProperties": false
           },
-          "description": "One anchor per video PTS; curve applies to the interval after this key. First anchor starts output at zero."
+          "description": "One anchor per video PTS; curve (default linear) eases the interval after this key. First anchor starts output at zero."
         },
         "source_frames": {
           "type": "array",
@@ -4885,6 +4908,7 @@
           "type": "string"
         },
         "silhouette_size": {
+          "description": "Side in px of the silhouette QA mask raster, default 96; copied to work_size in the suggested silhouette-fit patch.",
           "type": "integer",
           "minimum": 32,
           "maximum": 512,
@@ -4968,6 +4992,7 @@
           "$ref": "#/$defs/camera_keys_list"
         },
         "fov_deg": {
+          "description": "Default vertical field of view in degrees (frame top to bottom; horizontal = 2*atan(tan(v/2) * width/height)), default 38; camera.fov_deg overrides it.",
           "type": "number"
         },
         "width": {
@@ -4976,11 +5001,13 @@
           "maximum": 8192
         },
         "height": {
+          "description": "Framing-QA frame height in px (default size); read only with framing_qa, camera or camera_keys.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
         },
         "size": {
+          "description": "Framing-QA frame width and height default in px, 1..=8192, default 512 (read only with framing_qa, camera or camera_keys).",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -5180,6 +5207,7 @@
           "default": 3
         },
         "anomaly_crop_size": {
+          "description": "Side in px of each anomaly crop PNG (render_anomaly_crops), default 384, clamped to 128..1024.",
           "type": "integer",
           "minimum": 128,
           "maximum": 1024,
@@ -5750,6 +5778,7 @@
                 ]
               },
               "range": {
+                "description": "[first, last] 2D detection rows (frame indices) of that view, inclusive, searched for the event; default all rows. Setting it turns off the automatic contact heuristic of kind contact.",
                 "type": "array",
                 "items": {
                   "type": "integer",
@@ -6027,9 +6056,11 @@
           "type": "number"
         },
         "height": {
+          "description": "Maximum contact height in metres above ground (up-axis offset x meters_per_unit); ground is given or the point's 5th-percentile height. Default 0.035.",
           "type": "number"
         },
         "speed": {
+          "description": "Maximum contact speed in m/s (frame displacement x fps x meters_per_unit), default 0.6.",
           "type": "number"
         },
         "up_axis": {
@@ -6852,7 +6883,7 @@
     },
     "op_forma": {
       "type": "object",
-      "description": "Run the bundled Forma modeling CLI. args are literal native arguments. Use [\"spec\"] for the modeling language. Supports #include \"path.forma\" and #include_once \"path.forma\" preprocessing before evaluation, and compact: true (or CLI --compact/--summary) to condense multi-part clean stdout into one summary line while preserving full diagnostics on failure. Batch steps produce a referenceable file. Use eval for glb/obj, render for png, draw for svg. Native failures have a nonzero exit_code and diagnostics in stderr or stdout.",
+      "description": "Run the bundled Forma modeling CLI. args are literal native arguments. Use [\"spec\"] for the modeling language. Supports #include \"path.forma\" and #include_once \"path.forma\" preprocessing before evaluation, and compact: true (or CLI --compact/--summary) to condense multi-part clean stdout into one summary line while preserving full diagnostics on failure. Batch steps produce a referenceable file. Use eval for glb/obj, render for png, draw for svg. Native failures have a nonzero exit_code and diagnostics in stderr or stdout. Bundled Forma 0.4.4 (external binary) limit: revolve takes (r, z) points with r >= 0 and closes an open profile through the axis (both ends join r = 0, capped), so a section that does not touch the axis must be a closed loop repeating its first point at the end; without the repeat Forma rejects it as a self-intersecting surface.",
       "properties": {
         "op": {
           "const": "forma"
@@ -7170,6 +7201,7 @@
           "type": "object",
           "properties": {
             "radius": {
+              "description": "Nominal halo radius in output px, 1..=64, default 6; sets the blur pyramid depth, so not an exact pixel radius.",
               "type": "integer",
               "minimum": 1,
               "maximum": 64
@@ -7584,6 +7616,7 @@
                       "type": "string"
                     },
                     "speed": {
+                      "description": "Playback rate: clip seconds per shot second (clip time = clip_t0 + (t - t0) x speed), >= 0, default 1.",
                       "type": "number",
                       "minimum": 0
                     },
@@ -7670,6 +7703,7 @@
           "type": "object",
           "properties": {
             "pos": {
+              "description": "Eye position, world metres; overrides the yaw/pitch/distance orbit (under follow_actor it then moves with the actor).",
               "type": "array",
               "items": {
                 "type": "number"
@@ -7686,6 +7720,7 @@
               "maxItems": 3
             },
             "fov_deg": {
+              "description": "Vertical field of view in degrees (frame top to bottom; horizontal = 2*atan(tan(v/2) * width/height)), 1..179; overrides the top-level fov_deg. Not used by projection ortho (ortho_scale sets the view).",
               "type": "number"
             },
             "up": {
@@ -7708,6 +7743,7 @@
               ]
             },
             "ortho_scale": {
+              "description": "projection ortho only: world height in metres the frame shows (width follows the aspect).",
               "type": "number",
               "exclusiveMinimum": 0
             },
@@ -7718,6 +7754,7 @@
               "type": "number"
             },
             "distance": {
+              "description": "Orbit radius from target to eye in metres (with yaw_deg and pitch_deg), > 0; ignored when pos is set.",
               "type": "number",
               "exclusiveMinimum": 0
             },
@@ -7739,6 +7776,7 @@
               ]
             },
             "screen_offset": {
+              "description": "Where the target lands on screen, [x, y] in half-frame units (NDC -1..1, +x right, +y up), default [0, 0].",
               "type": "array",
               "items": {
                 "type": "number",
@@ -7767,6 +7805,7 @@
               "type": "string"
             },
             "local_offset": {
+              "description": "first_person: eye offset from the attach bone origin in that bone's local frame (scales with the bone and actor).",
               "type": "array",
               "items": {
                 "type": "number"
@@ -7811,6 +7850,7 @@
             "type": "object",
             "properties": {
               "pos": {
+                "description": "Eye position at this key, world metres. Omitted: the previous key's value.",
                 "type": "array",
                 "items": {
                   "type": "number"
@@ -7827,6 +7867,7 @@
                 "maxItems": 3
               },
               "fov_deg": {
+                "description": "Vertical field of view in degrees at this key (frame top to bottom), 1..179. Omitted: the previous key's value; eases to the next key by this key's curve (default linear).",
                 "type": "number"
               },
               "frame": {
@@ -7843,6 +7884,7 @@
                 ]
               },
               "ortho_scale": {
+                "description": "projection ortho only: world height in metres the frame shows at this key.",
                 "type": "number",
                 "exclusiveMinimum": 0
               },
@@ -7853,6 +7895,7 @@
                 "type": "number"
               },
               "distance": {
+                "description": "Orbit radius from target to eye at this key in metres, > 0. Omitted: the previous key's value.",
                 "type": "number",
                 "exclusiveMinimum": 0
               },
@@ -7866,6 +7909,7 @@
                 ]
               },
               "screen_offset": {
+                "description": "Where the target lands on screen at this key, [x, y] in half-frame units (NDC -1..1, +x right, +y up). Omitted: the previous key's value.",
                 "type": "array",
                 "items": {
                   "type": "number",
@@ -7916,6 +7960,7 @@
               "minimum": 0
             },
             "duration_f": {
+              "description": "Shake length in frames from shake.frame; the amplitude fades linearly to 0.",
               "type": "integer",
               "minimum": 0
             },
@@ -7949,14 +7994,17 @@
           "uniqueItems": true
         },
         "frame": {
+          "description": "Render this one frame (shot frame index at fps) as a still; start_frame and end_frame are then ignored.",
           "type": "integer",
           "minimum": 0
         },
         "start_frame": {
+          "description": "First rendered frame (shot frame index at fps, inclusive), default 0. end_frame - start_frame <= 36000 (10 min at 60 fps).",
           "type": "integer",
           "minimum": 0
         },
         "end_frame": {
+          "description": "Last rendered frame (inclusive), default the longest actor clip. end_frame - start_frame <= 36000 (10 min at 60 fps); longer: render several shots and join them with op edit.",
           "type": "integer",
           "minimum": 0
         },
@@ -7964,6 +8012,7 @@
           "type": "number"
         },
         "height": {
+          "description": "Output frame height in px, default size.",
           "type": "integer",
           "minimum": 0
         },
@@ -7972,10 +8021,12 @@
           "minimum": 0
         },
         "size": {
+          "description": "Default output width and height in px when width or height is omitted, default 512 (each 1..=8192, width x height <= 8388608).",
           "type": "integer",
           "minimum": 0
         },
         "fov_deg": {
+          "description": "Default vertical field of view in degrees (frame top to bottom; horizontal = 2*atan(tan(v/2) * width/height)), 1..179, default 38. camera.fov_deg and camera_keys[].fov_deg override it; projection ortho ignores it.",
           "type": "number"
         },
         "codec": {
@@ -8260,6 +8311,7 @@
                 "type": "string"
               },
               "speed": {
+                "description": "Playback rate: clip seconds per shot second (clip time = clip_t0 + (t - t0) x speed), >= 0, default 1.",
                 "type": "number",
                 "minimum": 0
               },
@@ -8329,6 +8381,7 @@
               "type": "object",
               "properties": {
                 "actor": {
+                  "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
                   "type": "integer",
                   "minimum": 0
                 },
@@ -8392,6 +8445,7 @@
                   "maximum": 3
                 },
                 "fov_deg": {
+                  "description": "Vertical field of view in degrees of the chase camera (frame top to bottom), default 32.",
                   "type": "number",
                   "exclusiveMinimum": 1,
                   "exclusiveMaximum": 179
@@ -8451,6 +8505,7 @@
                 ]
               },
               "size": {
+                "description": "Title font height in output px (the subtitle is 3/4 of it), 1..=256, default 24.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 256
@@ -8474,7 +8529,7 @@
           "items": {
             "type": "object",
             "properties": {
-              "actor": {"type": "integer", "minimum": 0},
+              "actor": { "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.", "type": "integer", "minimum": 0},
               "bone": {"type": "string", "minLength": 1},
               "to_bone": {"type": "string", "minLength": 1},
               "base_offset": {"$ref": "#/$defs/shot_vector", "description": "Point in the bone's local frame (scaled with the bone)."},
@@ -8557,6 +8612,7 @@
           "minItems": 0
         },
         "time_scale_keys": {
+          "description": "Speed keys {t in shot seconds, scale, curve}: scale eases from each key to the next by that key's curve (default linear; hold or step keeps it); the first key's scale holds before it and the last key's after. Simulation time integrates the scale.",
           "type": "array",
           "minItems": 0,
           "items": {
@@ -9114,6 +9170,7 @@
           "maximum": 20
         },
         "voxel_size": {
+          "description": "mode voxel: Forma remesh voxel edge in the input mesh's units; 0 (default) lets Forma pick bounds diagonal / 28.",
           "type": "number",
           "minimum": 0
         },
@@ -9263,11 +9320,13 @@
           "uniqueItems": true
         },
         "size": {
+          "description": "Baked texture side in px, 64..=2048, default 512.",
           "type": "integer",
           "minimum": 64,
           "maximum": 2048
         },
         "cage_distance": {
+          "description": "Maximum ray distance along +/- the interpolated low-poly normal, in low-poly model units; default 5% of the low-poly bounds diagonal (a miss falls back to the nearest surface).",
           "type": "number",
           "minimum": 0
         },
@@ -9913,6 +9972,7 @@
           "maximum": 5
         },
         "work_size": {
+          "description": "Side in px of the finest square mask level, default 96 (up to 160: one level; up to 320: 96 and work_size; larger: 96, 256 and work_size); ignored when pyramid is given.",
           "type": "integer",
           "minimum": 32,
           "maximum": 512,
@@ -10134,6 +10194,7 @@
           "minimum": 0
         },
         "video_range": {
+          "description": "[first, last] decoded video frames (from 0), inclusive, fitted in direct mode, one pose per frame. Default all frames.",
           "type": "array",
           "items": {
             "type": "integer",
@@ -10616,6 +10677,7 @@
           "minimum": 0
         },
         "range": {
+          "description": "Cutoff radius in metres (world): the light falls off to zero at this distance; not scaled by attach. Default 5.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -10635,6 +10697,7 @@
           "type": "boolean"
         },
         "shadow_size": {
+          "description": "Shadow map side in texels per cube face, 64..=1024, default 256.",
           "type": "integer",
           "minimum": 64,
           "maximum": 1024
@@ -10649,6 +10712,7 @@
           "description": "Tube light axis: world, or attach-local when attached (turns with the bone)."
         },
         "length": {
+          "description": "Tube light length in metres along axis, centred on pos; 0 (default) = point light.",
           "type": "number",
           "minimum": 0,
           "maximum": 20
@@ -10677,6 +10741,7 @@
           "minimum": 0
         },
         "range": {
+          "description": "Cutoff radius in metres (world): the light falls off to zero at this distance; not scaled by attach. Default 5.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -10714,6 +10779,7 @@
           "type": "boolean"
         },
         "shadow_size": {
+          "description": "Shadow map side in texels, 64..=1024, default 512.",
           "type": "integer",
           "minimum": 64,
           "maximum": 1024
@@ -10741,6 +10807,7 @@
           "minLength": 1
         },
         "pos": {
+          "description": "Position at this key: world, or local to the attach frame when the light is attached (as point_lights[].pos); eases to the next key.",
           "$ref": "#/$defs/shot_vector"
         },
         "color": {
@@ -10752,6 +10819,7 @@
           "minimum": 0
         },
         "range": {
+          "description": "Cutoff radius in metres (world) at this key; eases between keys.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -10759,6 +10827,7 @@
           "type": "boolean"
         },
         "shadow_size": {
+          "description": "Shadow map side in texels at this key, 64..=1024; holds until the next key (no easing).",
           "type": "integer",
           "minimum": 64,
           "maximum": 1024
@@ -10772,6 +10841,7 @@
           "$ref": "#/$defs/shot_vector"
         },
         "length": {
+          "description": "Tube light length in metres at this key; eases between keys.",
           "type": "number",
           "minimum": 0,
           "maximum": 20
@@ -10788,6 +10858,7 @@
           "minLength": 1
         },
         "pos": {
+          "description": "Position at this key: world, or local to the attach frame when the light is attached (as spot_lights[].pos); eases to the next key.",
           "$ref": "#/$defs/shot_vector"
         },
         "color": {
@@ -10799,16 +10870,19 @@
           "minimum": 0
         },
         "range": {
+          "description": "Cutoff radius in metres (world) at this key; eases between keys.",
           "type": "number",
           "exclusiveMinimum": 0
         },
         "dir": {
+          "description": "Cone direction at this key: world, or attach-local when attached; turns (slerp) to the next key.",
           "$ref": "#/$defs/shot_vector"
         },
         "cast_shadows": {
           "type": "boolean"
         },
         "shadow_size": {
+          "description": "Shadow map side in texels at this key, 64..=1024; holds until the next key (no easing).",
           "type": "integer",
           "minimum": 64,
           "maximum": 1024
@@ -10860,6 +10934,7 @@
               "maximum": 1
             },
             "radius": {
+              "description": "Distance from the frame centre where darkening starts, in half-diagonal units (edge midpoint 0.5, corner about 0.71), default 0.55.",
               "type": "number",
               "minimum": 0
             },
@@ -10882,6 +10957,7 @@
           "maximum": 1
         },
         "size": {
+          "description": "Grain cell size in output px (the noise is constant over size x size blocks), default 1.",
           "type": "number",
           "minimum": 1
         }
@@ -10986,6 +11062,7 @@
                   "maxItems": 2
                 },
                 "inner_radius": {
+                  "description": "Unblurred radius around center as a fraction of image height (aspect-corrected circle), 0..=1.5, default 0.",
                   "type": "number",
                   "minimum": 0,
                   "maximum": 1.5
@@ -11074,6 +11151,7 @@
       "type": "object",
       "properties": {
         "match": {
+          "description": "Case-insensitive name pattern tested against each mesh's glTF material name, node name and mesh name (any one matching is enough). Plain text matches as a substring; with * or ? it must match the whole name (glob). Every matching rule applies, in array order (later fields win).",
           "type": "string",
           "minLength": 1
         },
@@ -11145,6 +11223,7 @@
           "maximum": 1
         },
         "dado_height": {
+          "description": "World Y in metres: the weathered_wall paint split line (default 1.12); the terrain shader's snow line (active above 1).",
           "type": "number",
           "minimum": 0
         },
@@ -11228,6 +11307,7 @@
           "minimum": 0
         },
         "match": {
+          "description": "Same rule as material_overrides[].match: case-insensitive, tested against material, node and mesh names; plain text is a substring, * or ? is a whole-name glob.",
           "type": "string",
           "minLength": 1
         },
@@ -11270,6 +11350,7 @@
           "maximum": 1
         },
         "uv_offset": {
+          "description": "Texture UV shift in tiles (1 = one texture repeat): uv' = uv x uv_scale + uv_offset; eases between keys. Default [0, 0].",
           "type": "array",
           "items": {
             "type": "number"
@@ -11340,6 +11421,7 @@
             "type": "object",
             "properties": {
               "match": {
+                "description": "Same rule as material_overrides[].match: case-insensitive, tested against material, node and mesh names; plain text is a substring, * or ? is a whole-name glob.",
                 "type": "string",
                 "minLength": 1
               },
@@ -11430,6 +11512,7 @@
       "type": "object",
       "properties": {
         "vel_n": {
+          "description": "Velocity grid cells per side across size_m, 16..=256, default 64.",
           "type": "integer",
           "minimum": 16,
           "maximum": 256
@@ -11458,6 +11541,7 @@
           "maxItems": 2
         },
         "follow_actor": {
+          "description": "Actor index the fluid plane follows (the top-level model, when set, is 0, then actors[] in order); omitted: fixed at center.",
           "type": "integer",
           "minimum": 0
         },
@@ -11485,6 +11569,7 @@
           "minimum": 0
         },
         "max_speed": {
+          "description": "Fluid velocity cap in m/s in the fluid plane, default 6.",
           "type": "number",
           "minimum": 0
         },
@@ -11548,6 +11633,7 @@
                 "type": "object",
                 "properties": {
                   "actor": {
+                    "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
                     "type": "integer",
                     "minimum": 0
                   },
@@ -11583,6 +11669,7 @@
                 "maximum": 2
               },
               "radius": {
+                "description": "Vent Gaussian radius in metres in the fluid plane, default 0.28 (at least 0.02).",
                 "type": "number",
                 "exclusiveMinimum": 0
               },
@@ -11592,6 +11679,7 @@
                 "maximum": 1
               },
               "height": {
+                "description": "Height in metres above floor_y the vent's ink is laid at; default the vent point's own height above floor_y (at least 0.05).",
                 "type": "number"
               }
             },
@@ -11604,6 +11692,7 @@
             "type": "object",
             "properties": {
               "actor": {
+                "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
                 "type": "integer",
                 "minimum": 0
               },
@@ -11612,6 +11701,7 @@
                 "minLength": 1
               },
               "radius": {
+                "description": "Collider radius in metres in the fluid plane, default 0.36 (at least 0.05).",
                 "type": "number",
                 "exclusiveMinimum": 0
               },
@@ -11620,6 +11710,7 @@
                 "minimum": 0
               },
               "max_speed": {
+                "description": "Cap in m/s on the velocity a collider pushes into the fluid, default 4.",
                 "type": "number",
                 "minimum": 0
               }
@@ -11787,6 +11878,7 @@
           "maximum": 8192
         },
         "height": {
+          "description": "Output video height in px, default the first clip's height.",
           "type": "integer",
           "minimum": 2,
           "maximum": 8192
@@ -11850,9 +11942,9 @@
               "frame": { "type": "integer", "minimum": 0 },
               "kind": { "type": "string", "enum": ["enter", "exit"] },
               "actor": { "type": "string" },
-              "pos": { "$ref": "#/$defs/shot_vector" },
-              "trigger_pos": { "$ref": "#/$defs/shot_vector" },
-              "distance": { "type": "number" }
+              "pos": { "description": "World point in metres sampled on the actor at the event (a shot events record).", "$ref": "#/$defs/shot_vector" },
+              "trigger_pos": { "description": "The trigger's pos, world metres (a shot events record).", "$ref": "#/$defs/shot_vector" },
+              "distance": { "description": "Distance in metres between pos and trigger_pos at the event (a shot events record).", "type": "number" }
             },
             "additionalProperties": false
           }
@@ -11951,6 +12043,7 @@
       "type": "object",
       "properties": {
         "actor": {
+          "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
           "type": "integer",
           "minimum": 0
         },
@@ -12087,10 +12180,12 @@
           ]
         },
         "t0": {
+          "description": "Emission start in seconds of shot time, default 0.",
           "type": "number",
           "minimum": 0
         },
         "t1": {
+          "description": "Emission end in seconds; count particles spawn spread over t0..t1 (default t1 = t0: one burst).",
           "type": "number",
           "minimum": 0
         },
@@ -12102,10 +12197,12 @@
           "type": "object",
           "properties": {
             "actor": {
+              "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
               "type": "integer",
               "minimum": 0
             },
             "bone": {
+              "description": "Bone (glTF node) name on that actor; omitted: the actor's own placement (actor-local).",
               "type": "string",
               "minLength": 1
             },
@@ -12127,6 +12224,7 @@
           "maximum": 10
         },
         "speed": {
+          "description": "Initial speed in m/s along dir (each particle x 0.65..1.35), not scaled by the actor; default by kind: 0 for ring, bolt and decal, 0.55 smoke, 0.95 ink_puff, 0.45 dust, else 2.5.",
           "type": "number",
           "minimum": 0
         },
@@ -12153,6 +12251,7 @@
           "minimum": 0
         },
         "size": {
+          "description": "[start, end] sprite radius in metres (world) over each particle's life (bolt: half width); default by kind.",
           "type": "array",
           "items": {
             "type": "number",
@@ -12227,6 +12326,7 @@
           "description": "Bolt end point, world."
         },
         "length": {
+          "description": "kind bolt: length in metres along dir when target is not given, default 3.",
           "type": "number",
           "exclusiveMinimum": 0,
           "default": 3
@@ -12262,6 +12362,7 @@
           "default": 0
         },
         "taper_over_life": {
+          "description": "kind bolt: fraction 0..0.95 of the width lost by the end of life, default 0.",
           "type": "number",
           "minimum": 0,
           "maximum": 0.95,
@@ -12284,6 +12385,7 @@
           "minLength": 1
         },
         "scale_range": {
+          "description": "kind mesh: [min, max] uniform scale of the particle model, default [0.04, 0.12].",
           "type": "array",
           "items": {
             "type": "number",
@@ -12391,6 +12493,7 @@
           "maximum": 256
         },
         "inherit_velocity": {
+          "description": "Multiplier of the parent particle's velocity at the event added to each child's (0 = none, 1 = full), default 0.",
           "type": "number",
           "minimum": 0,
           "maximum": 1,
@@ -12417,6 +12520,7 @@
           ]
         },
         "actor": {
+          "description": "Actor index (the top-level model, when set, is 0, then actors[] in order); default the actor of the effect it triggers.",
           "type": "integer",
           "minimum": 0
         },
@@ -12440,11 +12544,13 @@
           "type": "number"
         },
         "height": {
+          "description": "on_contact: maximum bone height in metres above ground (the trigger's ground, else that bone's 5th-percentile world Y), default 0.045.",
           "type": "number",
           "minimum": 0,
           "maximum": 5
         },
         "speed": {
+          "description": "on_contact: maximum bone speed in m/s that still counts as contact, default 1.2.",
           "type": "number",
           "minimum": 0,
           "maximum": 50
@@ -12493,6 +12599,7 @@
       "type": "object",
       "properties": {
         "actor": {
+          "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
           "type": "integer",
           "minimum": 0
         },
@@ -12550,6 +12657,7 @@
           "maximum": 1
         },
         "fade_power": {
+          "description": "Exponent of the age fade: alpha = opacity x (1 - age)^fade_power, default 1.4.",
           "type": "number",
           "minimum": 0.1,
           "maximum": 6
@@ -12650,6 +12758,7 @@
           "type": "object",
           "properties": {
             "actor": {
+              "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
               "type": "integer",
               "minimum": 0
             },
@@ -12665,11 +12774,13 @@
           "additionalProperties": false
         },
         "radius_start": {
+          "description": "shockwave_warp: ring radius at the first frame as a fraction of frame height from center, default 0.05.",
           "type": "number",
           "minimum": 0,
           "maximum": 2
         },
         "radius_end": {
+          "description": "shockwave_warp: ring radius at the last frame as a fraction of frame height from center, default 0.65.",
           "type": "number",
           "minimum": 0.01,
           "maximum": 3
@@ -12801,6 +12912,7 @@
           "type": "number"
         },
         "distance": {
+          "description": "Eye-to-target radius in metres held during the arc, default the current distance.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -12886,6 +12998,7 @@
       "type": "object",
       "properties": {
         "pos": {
+          "description": "Eye position, world metres; overrides the yaw/pitch/distance orbit (under follow_actor it then moves with the actor).",
           "type": "array",
           "items": {
             "type": "number"
@@ -12902,6 +13015,7 @@
           "maxItems": 3
         },
         "fov_deg": {
+          "description": "Vertical field of view in degrees (frame top to bottom; horizontal = 2*atan(tan(v/2) * width/height)), 1..179; overrides the top-level fov_deg. Not used by projection ortho (ortho_scale sets the view).",
           "type": "number"
         },
         "up": {
@@ -12924,6 +13038,7 @@
           ]
         },
         "ortho_scale": {
+          "description": "projection ortho only: world height in metres the frame shows (width follows the aspect).",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -12934,6 +13049,7 @@
           "type": "number"
         },
         "distance": {
+          "description": "Orbit radius from target to eye in metres (with yaw_deg and pitch_deg), > 0; ignored when pos is set.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -12955,6 +13071,7 @@
           ]
         },
         "screen_offset": {
+          "description": "Where the target lands on screen, [x, y] in half-frame units (NDC -1..1, +x right, +y up), default [0, 0].",
           "type": "array",
           "items": {
             "type": "number",
@@ -12983,6 +13100,7 @@
           "type": "string"
         },
         "local_offset": {
+          "description": "first_person: eye offset from the attach bone origin in that bone's local frame (scales with the bone and actor).",
           "type": "array",
           "items": {
             "type": "number"
@@ -13028,6 +13146,7 @@
         "type": "object",
         "properties": {
           "pos": {
+            "description": "Eye position at this key, world metres. Omitted: the previous key's value.",
             "type": "array",
             "items": {
               "type": "number"
@@ -13044,6 +13163,7 @@
             "maxItems": 3
           },
           "fov_deg": {
+            "description": "Vertical field of view in degrees at this key (frame top to bottom), 1..179. Omitted: the previous key's value; eases to the next key by this key's curve (default linear).",
             "type": "number"
           },
           "frame": {
@@ -13060,6 +13180,7 @@
             ]
           },
           "ortho_scale": {
+            "description": "projection ortho only: world height in metres the frame shows at this key.",
             "type": "number",
             "exclusiveMinimum": 0
           },
@@ -13070,6 +13191,7 @@
             "type": "number"
           },
           "distance": {
+            "description": "Orbit radius from target to eye at this key in metres, > 0. Omitted: the previous key's value.",
             "type": "number",
             "exclusiveMinimum": 0
           },
@@ -13083,6 +13205,7 @@
             ]
           },
           "screen_offset": {
+            "description": "Where the target lands on screen at this key, [x, y] in half-frame units (NDC -1..1, +x right, +y up). Omitted: the previous key's value.",
             "type": "array",
             "items": {
               "type": "number",
@@ -13125,6 +13248,7 @@
       "type": "object",
       "properties": {
         "actor": {
+          "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
           "type": "integer",
           "minimum": 0
         },
@@ -13460,10 +13584,12 @@
           "minimum": 0
         },
         "start_frame": {
+          "description": "First checked frame (inclusive), default 0. end_frame - start_frame <= 36000 (10 min at 60 fps).",
           "type": "integer",
           "minimum": 0
         },
         "end_frame": {
+          "description": "Last checked frame (inclusive), default the longest actor clip. end_frame - start_frame <= 36000 (10 min at 60 fps).",
           "type": "integer",
           "minimum": 0
         },
@@ -13473,11 +13599,13 @@
           "maximum": 8192
         },
         "height": {
+          "description": "Frame height in px, default size.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
         },
         "size": {
+          "description": "Default frame width and height in px, 1..=8192, default 512.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -13495,6 +13623,7 @@
           "$ref": "#/$defs/camera_keys_list"
         },
         "fov_deg": {
+          "description": "Default vertical field of view in degrees (frame top to bottom; horizontal = 2*atan(tan(v/2) * width/height)), default 38; camera.fov_deg and camera_keys[].fov_deg override it.",
           "type": "number"
         },
         "follow_actor": {
@@ -13580,6 +13709,7 @@
           "$ref": "#/$defs/hitstops"
         },
         "time_scale_keys": {
+          "description": "Speed keys {t in shot seconds, scale, curve}: scale eases from each key to the next by that key's curve (default linear; hold or step keeps it); the first key's scale holds before it and the last key's after. Simulation time integrates the scale.",
           "type": "array",
           "items": {
             "type": "object",
@@ -13623,10 +13753,12 @@
                 "minimum": 0
               },
               "start_frame": {
+                "description": "First frame of this cut (inclusive), default 0. end_frame - start_frame <= 36000 per cut.",
                 "type": "integer",
                 "minimum": 0
               },
               "end_frame": {
+                "description": "Last frame of this cut (inclusive), default the longest actor clip. end_frame - start_frame <= 36000 per cut.",
                 "type": "integer",
                 "minimum": 0
               },
@@ -13637,6 +13769,7 @@
                 "$ref": "#/$defs/camera_keys_list"
               },
               "fov_deg": {
+                "description": "This cut's default vertical field of view in degrees (frame top to bottom), as the top-level fov_deg.",
                 "type": "number"
               },
               "handheld_drift": {
@@ -14006,6 +14139,7 @@
               "maximum": 3
             },
             "distance_falloff": {
+              "description": "Exponent 0..=2, default 0.5: stroke width x clamp((focus distance / pixel depth)^falloff, 0.45, 1.55), so far edges get thinner.",
               "type": "number",
               "minimum": 0,
               "maximum": 2
@@ -14048,6 +14182,7 @@
               "minimum": 0
             },
             "mid_dist": {
+              "description": "Camera depth in metres where fog reaches mid_color (near_start < mid_dist < far_end), default 18.",
               "type": "number",
               "minimum": 0
             },
@@ -14104,6 +14239,7 @@
               "maximum": 1
             },
             "height_falloff": {
+              "description": "Screen-space vertical fade, not world height: fog x exp(-v x falloff), v = 0 at the bottom row to 1 at the top; 0 (default) = off.",
               "type": "number",
               "minimum": 0,
               "maximum": 2
@@ -14158,6 +14294,7 @@
               "maxItems": 3
             },
             "light_pos": {
+              "description": "Screen point the rays radiate from, [x / width, y / height] with top-left origin (y down); default the projected key light.",
               "type": "array",
               "items": {
                 "type": "number"
@@ -14191,16 +14328,19 @@
           "maximum": 0.05
         },
         "height_fog_density": {
+          "description": "Extinction per metre of camera depth at and below height_fog_base_y, 0..=0.1, default 0.0005.",
           "type": "number",
           "minimum": 0,
           "maximum": 0.1
         },
         "height_fog_falloff": {
+          "description": "Per metre: density decays as exp(-(y - height_fog_base_y) x falloff) above the base, default 0.03.",
           "type": "number",
           "minimum": 0.001,
           "maximum": 2
         },
         "height_fog_base_y": {
+          "description": "World Y in metres of the fog base (full density at and below it), default 0.",
           "type": "number"
         },
         "volumetric_scatter": {
@@ -14250,6 +14390,7 @@
                   "type": "number"
                 },
                 "speed": {
+                  "description": "Cloud drift rate: 1 = 18 m/s along world X (features move toward -X), 0..=100, default 0 (still).",
                   "type": "number",
                   "minimum": 0,
                   "maximum": 100
@@ -14279,6 +14420,7 @@
               ]
             },
             "radius": {
+              "description": "Outer radius in metres (world XZ) of the terrain disk around the subject centre, default 2000.",
               "type": "number",
               "minimum": 10,
               "maximum": 30000
@@ -14294,11 +14436,13 @@
               "maximum": 256
             },
             "height": {
+              "description": "Relief amplitude in metres above base_y (peaks reach about 1.06 x height), default 180.",
               "type": "number",
               "minimum": 0,
               "maximum": 4000
             },
             "flat_radius": {
+              "description": "Radius in metres (world XZ) of the flat pad at base_y around the centre, default 10.",
               "type": "number",
               "minimum": 0,
               "maximum": 2000
@@ -14427,11 +14571,13 @@
               "maximum": 50000
             },
             "radius": {
+              "description": "Outer radius in metres (world XZ) of the scatter disk around scatter.center (default the subject centre), default 40.",
               "type": "number",
               "minimum": 0.5,
               "maximum": 20000
             },
             "min_radius": {
+              "description": "Inner exclusion radius in metres (world XZ), 0 <= min_radius < radius, default 0.",
               "type": "number",
               "minimum": 0,
               "maximum": 20000
@@ -14448,6 +14594,7 @@
               "type": "number"
             },
             "scale_range": {
+              "description": "[min, max] uniform scale multiplier per instance, default [0.85, 1.25].",
               "type": "array",
               "items": {
                 "type": "number",
@@ -14479,9 +14626,11 @@
               "maximum": 90
             },
             "min_height": {
+              "description": "World Y in metres of the ground sample (terrain height with align_to_terrain, else 0) below which instances are dropped.",
               "type": "number"
             },
             "max_height": {
+              "description": "World Y in metres of the ground sample above which instances are dropped.",
               "type": "number"
             },
             "tint_lo": {
@@ -14891,6 +15040,7 @@
           "description": "World trigger centre."
         },
         "radius": {
+          "description": "Enter distance in metres (world) between the sampled actor point and pos; exit beyond radius + hysteresis.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -15272,6 +15422,7 @@
           "type": "string"
         },
         "pos": {
+          "description": "World point in metres sampled on the actor at the event frame.",
           "type": "array",
           "items": {
             "type": "number"
@@ -15280,6 +15431,7 @@
           "maxItems": 3
         },
         "trigger_pos": {
+          "description": "The trigger's pos, world metres.",
           "type": "array",
           "items": {
             "type": "number"
@@ -15288,6 +15440,7 @@
           "maxItems": 3
         },
         "distance": {
+          "description": "Distance in metres between pos and trigger_pos at the event frame.",
           "type": "number",
           "minimum": 0
         }
@@ -15562,6 +15715,7 @@
           "type": "string"
         },
         "size": {
+          "description": "Side in px of the square sheet, even, 400..=1024, default 800.",
           "type": "integer",
           "minimum": 400,
           "maximum": 1024
@@ -16053,6 +16207,7 @@
           "default": 45
         },
         "bevel_radius": {
+          "description": "Bevel radius in metres in model (glTF scene) space, > 0; default 0.8% of each mesh's scaled bounds diagonal.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -16080,6 +16235,7 @@
             "type": "object",
             "properties": {
               "match": {
+                "description": "Case-insensitive pattern tested against each primitive's node name, mesh name and glTF material name: a whole-name glob (* and ?) or a substring. Only the last matching rule applies.",
                 "type": "string",
                 "minLength": 1
               },
@@ -16091,6 +16247,7 @@
                 ]
               },
               "bevel_radius": {
+                "description": "Bevel radius in metres (model space) for meshes this rule matches; overrides bevel_radius.",
                 "type": "number",
                 "exclusiveMinimum": 0
               },
@@ -16182,10 +16339,12 @@
                 "description": "Model (glTF scene) space; converted to each node's mesh-local frame."
               },
               "radius": {
+                "description": "collar_groove: distance in metres (model space) from the axis the groove cuts at; omitted: every radius.",
                 "type": "number",
                 "minimum": 0
               },
               "radius_tol": {
+                "description": "collar_groove: accepted radial distance from radius in metres (model space), default 2.5 x width (at least width).",
                 "type": "number",
                 "exclusiveMinimum": 0
               },
@@ -16314,7 +16473,7 @@
     },
     "material_key_grouped": {
       "type": "object",
-      "description": "One key of a grouped material_keys entry. Same fields and rules as a flat key (see material_keys).",
+      "description": "One key of a grouped material_keys entry. Same fields and rules as a flat key (see material_keys): an omitted field holds, curve eases the interval after this key (default linear).",
       "properties": {
         "frame": {
           "type": "integer",
@@ -16334,6 +16493,7 @@
           "maximum": 1
         },
         "uv_offset": {
+          "description": "Texture UV shift in tiles (1 = one texture repeat): uv' = uv x uv_scale + uv_offset; eases between keys. Default [0, 0].",
           "type": "array",
           "items": {
             "type": "number"
@@ -16503,6 +16663,7 @@
           "maximum": 128
         },
         "length": {
+          "description": "Shell (fur, grass) length in model units (m), 0..=4; default a preset fraction of the model bounds diagonal.",
           "type": "number",
           "minimum": 0,
           "maximum": 4
@@ -16642,6 +16803,7 @@
           }
         },
         "size": {
+          "description": "Side in px of each rendered view cell, 128..=768; default 384 (hero 512, fast 256).",
           "type": "integer",
           "minimum": 128,
           "maximum": 768
