@@ -315,7 +315,7 @@ pub fn index() -> R<J> {
     .into_iter()
     .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))
     .collect();
-    Ok(obj([
+    let mut out = obj([
         ("version", s["version"].clone()),
         ("total_ops", num(total_ops)),
         (
@@ -332,7 +332,14 @@ pub fn index() -> R<J> {
         ),
         ("domains", arr(domains)),
         ("routes", J::Obj(routes)),
-    ]))
+    ]);
+    let addins: Vec<String> = crate::ext::missing_addins()
+        .map(|a| format!("{}={} ({})", a.id, a.title, a.domain))
+        .collect();
+    if !addins.is_empty() {
+        out["addins"] = st(&format!("license required: {}", addins.join("; ")));
+    }
+    Ok(out)
 }
 
 /// A family of names that stand for a bundle of values. `names_at` points at the schema enum (the one list of
@@ -451,45 +458,109 @@ fn preset_names(f: &PresetFamily) -> R<Vec<&'static str>> {
     node["enum"].items()?.iter().map(|n| n.s()).collect()
 }
 
+/// A `tool preset` family: built in (names from the schema enum) or registered by an extension.
+enum Family {
+    Core(&'static PresetFamily),
+    Ext(crate::ext::PresetFamilySpec),
+}
+
+impl Family {
+    fn id(&self) -> &str {
+        match self {
+            Family::Core(f) => f.id,
+            Family::Ext(f) => f.id,
+        }
+    }
+    fn names(&self) -> R<Vec<&str>> {
+        match self {
+            Family::Core(f) => preset_names(f),
+            Family::Ext(f) => Ok(f.presets.iter().map(|p| p.name.as_str()).collect()),
+        }
+    }
+    fn card(&self) -> R<J> {
+        let (id, field, summary, bundle, names) = match self {
+            Family::Core(f) => {
+                let names = preset_names(f)?.into_iter().map(|n| match f.expand {
+                    Some(e) => {
+                        let d = e(n).map(|v| v["description"].clone()).unwrap_or(J::Null);
+                        if d == J::Null {
+                            st(n)
+                        } else {
+                            obj([("name", st(n)), ("description", d)])
+                        }
+                    }
+                    None => st(n),
+                });
+                (f.id, f.field, f.summary, f.expand.is_some(), arr(names))
+            }
+            Family::Ext(f) => {
+                let names = f
+                    .presets
+                    .iter()
+                    .map(|p| obj([("name", st(&p.name)), ("description", st(&p.description))]));
+                (f.id, f.field, f.summary, true, arr(names))
+            }
+        };
+        Ok(obj([
+            ("family", st(id)),
+            ("field", st(field)),
+            ("kind", st(if bundle { "bundle" } else { "rule" })),
+            ("summary", st(summary)),
+            ("names", names),
+        ]))
+    }
+    /// What `name` stands for; the caller has checked that the family has it.
+    fn show(&self, name: &str) -> R<J> {
+        let (mut out, id, field) = match self {
+            Family::Core(f) => (
+                match f.expand {
+                    Some(e) => e(name)?,
+                    None => obj([("rule", st(f.summary))]),
+                },
+                f.id,
+                f.field,
+            ),
+            Family::Ext(f) => {
+                let p = f
+                    .presets
+                    .iter()
+                    .find(|p| p.name == name)
+                    .ok_or("preset not in family")?;
+                (
+                    obj([
+                        ("description", st(&p.description)),
+                        ("fields", p.fields.clone()),
+                    ]),
+                    f.id,
+                    f.field,
+                )
+            }
+        };
+        out["family"] = st(id);
+        out["field"] = st(field);
+        out["name"] = st(name);
+        Ok(out)
+    }
+}
+
+/// Built-in families, then the ones registered extension ops add (a clashing id keeps the built-in).
+fn families() -> Vec<Family> {
+    let mut all: Vec<Family> = PRESET_FAMILIES.iter().map(Family::Core).collect();
+    if let Some(reg) = crate::ext::current() {
+        for h in reg.ops() {
+            all.extend(h.presets().into_iter().map(Family::Ext));
+        }
+    }
+    all
+}
+
 /// `tool preset [<family>] [<name>]`: every preset family with its names; one family; or what one name
 /// stands for. A name alone is enough when only one family has it.
 pub fn preset(args: &[&str]) -> R<J> {
-    let family_card = |f: &PresetFamily| -> R<J> {
-        let names = preset_names(f)?.into_iter().map(|n| match f.expand {
-            Some(e) => {
-                let d = e(n).map(|v| v["description"].clone()).unwrap_or(J::Null);
-                if d == J::Null {
-                    st(n)
-                } else {
-                    obj([("name", st(n)), ("description", d)])
-                }
-            }
-            None => st(n),
-        });
-        Ok(obj([
-            ("family", st(f.id)),
-            ("field", st(f.field)),
-            (
-                "kind",
-                st(if f.expand.is_some() { "bundle" } else { "rule" }),
-            ),
-            ("summary", st(f.summary)),
-            ("names", arr(names)),
-        ]))
-    };
-    let shown = |f: &PresetFamily, name: &str| -> R<J> {
-        let mut out = match f.expand {
-            Some(e) => e(name)?,
-            None => obj([("rule", st(f.summary))]),
-        };
-        out["family"] = st(f.id);
-        out["field"] = st(f.field);
-        out["name"] = st(name);
-        Ok(out)
-    };
-    let family = |id: &str| -> R<&'static PresetFamily> {
-        PRESET_FAMILIES.iter().find(|f| f.id == id).ok_or_else(|| {
-            let ids: Vec<&str> = PRESET_FAMILIES.iter().map(|f| f.id).collect();
+    let all = families();
+    let family = |id: &str| -> R<&Family> {
+        all.iter().find(|f| f.id() == id).ok_or_else(|| {
+            let ids: Vec<&str> = all.iter().map(Family::id).collect();
             format!("unknown preset family '{id}'; families: {}", ids.join(", ")).into()
         })
     };
@@ -497,10 +568,7 @@ pub fn preset(args: &[&str]) -> R<J> {
         [] => Ok(obj([
             (
                 "families",
-                arr(PRESET_FAMILIES
-                    .iter()
-                    .map(family_card)
-                    .collect::<R<Vec<_>>>()?),
+                arr(all.iter().map(Family::card).collect::<R<Vec<_>>>()?),
             ),
             (
                 "hint",
@@ -511,43 +579,43 @@ pub fn preset(args: &[&str]) -> R<J> {
         ])),
         [fam, name] => {
             let f = family(fam)?;
-            if !preset_names(f)?.contains(name) {
-                let names = preset_names(f)?;
+            let names = f.names()?;
+            if !names.contains(name) {
                 let mut msg = format!("unknown {fam} preset '{name}'; names: {}", names.join(", "));
                 if let Some(sugg) = suggest_closest(name, names) {
                     msg.push_str(&format!("; did you mean '{sugg}'?"));
                 }
                 return fail(&msg);
             }
-            shown(f, name)
+            f.show(name)
         }
         [one] => {
             if let Ok(f) = family(one) {
-                return family_card(f);
+                return f.card();
             }
             let mut owners = Vec::new();
-            for f in PRESET_FAMILIES {
-                if preset_names(f)?.contains(one) {
+            for f in &all {
+                if f.names()?.contains(one) {
                     owners.push(f);
                 }
             }
             match owners[..] {
-                [f] => shown(f, one),
+                [f] => f.show(one),
                 [] => {
-                    let mut all = Vec::new();
-                    for f in PRESET_FAMILIES {
-                        all.extend(preset_names(f)?);
+                    let mut names = Vec::new();
+                    for f in &all {
+                        names.extend(f.names()?);
                     }
                     let mut msg = format!(
                         "unknown preset or family '{one}'; run: formframe tool preset --json"
                     );
-                    if let Some(sugg) = suggest_closest(one, all) {
+                    if let Some(sugg) = suggest_closest(one, names) {
                         msg.push_str(&format!("; did you mean '{sugg}'?"));
                     }
                     fail(&msg)
                 }
                 _ => {
-                    let ids: Vec<&str> = owners.iter().map(|f| f.id).collect();
+                    let ids: Vec<&str> = owners.iter().map(|f| f.id()).collect();
                     fail(&format!(
                         "'{one}' names a preset in several families ({}); run: formframe tool preset <family> {one}",
                         ids.join(", ")
@@ -753,7 +821,7 @@ pub fn domain(id: &str) -> R<J> {
             ]));
         }
     }
-    Ok(obj([
+    let mut card = obj([
         ("id", st(spec.id)),
         ("title", st(spec.title)),
         ("summary", st(spec.summary)),
@@ -762,7 +830,27 @@ pub fn domain(id: &str) -> R<J> {
         ("pipelines", arr(spec.pipelines.iter().map(|p| st(p)))),
         ("workflows", arr(spec.workflows.iter().map(|w| st(w)))),
         ("ops", arr(ops_arr)),
-    ]))
+    ]);
+    let addins: Vec<J> = crate::ext::missing_addins()
+        .filter(|a| a.domain == spec.id)
+        .map(|a| {
+            obj([
+                ("id", st(a.id)),
+                ("title", st(a.title)),
+                ("license", st("required")),
+                ("enables", st(a.enables)),
+                ("fields", arr(a.fields.iter().map(|f| st(f)))),
+                ("ops", arr(a.ops.iter().map(|o| st(o)))),
+                ("free_alternative", st(a.free_alternative)),
+                ("get_license", st(crate::ext::PRO_PURCHASE)),
+                ("install", st(crate::ext::PRO_INSTALL)),
+            ])
+        })
+        .collect();
+    if !addins.is_empty() {
+        card["addins"] = arr(addins);
+    }
+    Ok(card)
 }
 
 fn collect_refs(val: &J, out: &mut BTreeSet<String>) {
@@ -842,8 +930,8 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
 
 /// L3 discovery: tree-shaken minimal schema for a single op (optionally pruned to --fields).
 pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<J> {
-    if crate::ext::current().is_none() && crate::ext::is_reserved_pro_op(op) {
-        return crate::ext::pro_required_error();
+    if let Some(addin) = crate::ext::missing_addin(op) {
+        return crate::ext::pro_required_error(addin, op);
     }
     let s = schema();
     let all_defs = s["$defs"].obj()?;
@@ -1560,6 +1648,9 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
         .is_some()
     {
         return op_template(target, minimal);
+    }
+    if let Some(addin) = crate::ext::missing_addin(target) {
+        return crate::ext::pro_required_error(addin, target);
     }
     let all_cands: Vec<&str> = workflow_names()
         .chain(crate::ops::OPS.iter().map(|d| d.name))

@@ -29,7 +29,6 @@ use std::{
 };
 
 struct FrameCtx<'a> {
-    j: &'a J,
     scene: &'a Scene<'a>,
     world: &'a World,
     vfx: &'a Vfx,
@@ -37,7 +36,6 @@ struct FrameCtx<'a> {
     lighting: &'a Lighting<'a>,
     out: &'a Path,
     ext_passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>>,
-    ext_physics_hooks: Vec<Arc<dyn crate::ext::PhysicsStepHook>>,
     jsonl: Option<frame_probe::FrameProbe>,
     allow: Vec<String>,
     first_probe: OnceLock<crate::contract_types::ProbeReport>,
@@ -51,6 +49,8 @@ pub(super) struct Rendered {
     pub(super) readabilities: Vec<crate::readability::FrameReadability>,
     pub(super) probe: Option<crate::contract_types::ProbeReport>,
     pub(super) volumetric_scale: f32,
+    /// `(hook name, fragment)` for [`crate::ext::merge_fragment`]: pass reports and physics telemetry.
+    pub(super) ext_fragments: Vec<(String, J)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,7 +95,8 @@ pub(super) fn render(
         fs::create_dir_all(plan.out)?;
     }
     let mut ext_passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>> = Vec::new();
-    let mut ext_physics_hooks = Vec::new();
+    let mut ext_pass_names = Vec::new();
+    let mut ext_fragments = Vec::new();
     if let Some(reg) = crate::ext::current() {
         for hook in reg.render_hooks() {
             if let Some(prepared) = hook.prepare_shot(j)? {
@@ -103,16 +104,20 @@ pub(super) fn render(
                     return fail(&hook.gpu_required_error());
                 }
                 ext_passes.push(Arc::from(prepared));
+                ext_pass_names.push(hook.name().to_owned());
             }
         }
-        for hook in reg.physics_hooks() {
-            ext_physics_hooks.push(hook.clone());
-        }
+        let physics: Vec<_> = reg
+            .physics_hooks()
+            .iter()
+            .filter(|h| h.shot_field().is_none_or(|f| j[f] != J::Null))
+            .cloned()
+            .collect();
+        ext_fragments = step_physics(j, scene, world, &physics)?;
     }
     // full-res body, reduced-res volumetrics; omitted or "auto" halves them at 720p and above
     let volumetric_scale = resolve_volumetric_scale(&j["volumetric_scale"], w, h)?;
     let ctx = FrameCtx {
-        j,
         scene,
         world,
         vfx,
@@ -120,7 +125,6 @@ pub(super) fn render(
         lighting,
         out: plan.out,
         ext_passes,
-        ext_physics_hooks,
         jsonl,
         allow,
         first_probe,
@@ -149,13 +153,70 @@ pub(super) fn render(
         }
         return Err(e);
     }
+    for (name, pass) in ext_pass_names.into_iter().zip(&ctx.ext_passes) {
+        if let Some(report) = pass.report() {
+            ext_fragments.push((name, report));
+        }
+    }
     Ok(Rendered {
         publish_s,
         png_write_s: ctx.png_write_us.into_inner() as f64 / 1e6,
         readabilities,
         probe: ctx.first_probe.into_inner(),
         volumetric_scale: ctx.volumetric_scale,
+        ext_fragments,
     })
+}
+
+/// Steps the physics hooks once per shot frame in time order, before either renderer runs, and
+/// returns each hook's telemetry as `(name, {"telemetry":{<name>:[{"frame","data"}]}})`.
+fn step_physics(
+    j: &J,
+    scene: &Scene,
+    world: &World,
+    hooks: &[Arc<dyn crate::ext::PhysicsStepHook>],
+) -> R<Vec<(String, J)>> {
+    if hooks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut telemetry = vec![J::Null; hooks.len()];
+    let fps = scene.fps;
+    let no_verts: Vec<V> = Vec::new();
+    for f in world.start..=world.end {
+        crate::system::check_canceled()?;
+        let time = f as f64 / fps;
+        let sample = crate::ext::PhysicsFrameSample {
+            frame: f,
+            time_s: time,
+            dt_s: 1.0 / fps.max(1e-6),
+            substep_hz: fps,
+        };
+        let actors: Vec<_> = scene
+            .actors
+            .iter()
+            .zip(&scene.labels)
+            .map(|(a, label)| crate::ext::PhysicsActorState {
+                label,
+                world_verts: &no_verts,
+                rest_verts: &no_verts,
+                root_transform: a.timeline.at(&a.model, world.clock.at(time)).1,
+            })
+            .collect();
+        for (hook, frames) in hooks.iter().zip(&mut telemetry) {
+            if let Some(data) = hook.step(j, &sample, &actors)?.telemetry {
+                frames.push(obj([("frame", num(f)), ("data", data)]))?;
+            }
+        }
+    }
+    Ok(hooks
+        .iter()
+        .zip(telemetry)
+        .filter(|(_, frames)| *frames != J::Null)
+        .map(|(h, frames)| {
+            let name = h.name();
+            (name.to_owned(), obj([("telemetry", obj([(name, frames)]))]))
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -232,6 +293,7 @@ fn render_gpu(
         ref actors,
         ref fp_cfg,
         ref chapters,
+        ref labels,
         ref terrain_built,
         ref instance_groups,
         lo,
@@ -423,6 +485,7 @@ fn render_gpu(
                 actor_motions,
                 local,
                 &actors,
+                &labels,
                 &effects,
                 &fluid_system,
                 &clock,
@@ -643,14 +706,12 @@ fn seq_pngs(
 
 fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     let FrameCtx {
-        j,
         scene,
         world,
         vfx,
         cameras,
         lighting,
         ref ext_passes,
-        ref ext_physics_hooks,
         ..
     } = *ctx;
     let Scene {
@@ -695,6 +756,23 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     let mut frame = Frame::new(&render_names, sw, sh, &film);
     frame.prepare_environment(view, style, &film, time as f32);
     frame.local = lighting.local_at(scene, world, f)?;
+    let sim_t = clock.at(time);
+    // extension passes see every actor's placement, and PreOpaque runs before the actor loop
+    let poses: Vec<_> = actors
+        .iter()
+        .map(|a| a.timeline.at(&a.model, sim_t))
+        .collect();
+    let ext_actors: Vec<(&str, M)> = labels
+        .iter()
+        .zip(&poses)
+        .map(|(l, (_, place))| (l.as_str(), *place))
+        .collect();
+    let sample = crate::ext::FrameSample {
+        frame: f,
+        time_s: sim_t,
+        eye: view.eye,
+        actors: &ext_actors,
+    };
     let run_cpu_ext = |stage: crate::ext::RenderStage, frame: &mut Frame| -> R<()> {
         if ext_passes.is_empty() || frame.hdr.is_empty() {
             return Ok(());
@@ -728,7 +806,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                     rgb_linear: &mut frame.hdr,
                     depth: &mut frame.z,
                 };
-                p.render_cpu(f, &mut ctx)?;
+                p.render_cpu(&sample, &mut ctx)?;
             }
         }
         Ok(())
@@ -746,8 +824,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         .enumerate()
         .map(|(ai, a)| world_fx.paint(ai, f, a.paint.as_ref()))
         .collect();
-    for (ai, a) in actors.iter().enumerate() {
-        let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
+    for (ai, (a, (mut world, place))) in actors.iter().zip(poses).enumerate() {
         let state = a.snapshots.get(i);
         if let Some(state) = state {
             a.physics.pose(state, &mut world, place);
@@ -844,27 +921,6 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         }
         frame.pose(a, &world, place, view);
         node_offset += a.model.names.len()
-    }
-    if !ext_physics_hooks.is_empty() {
-        let sample = crate::ext::PhysicsFrameSample {
-            frame: f,
-            time_s: time,
-            dt_s: 1.0 / fps.max(1e-6),
-            substep_hz: fps,
-        };
-        let mut p_actors = Vec::new();
-        let empty_verts: Vec<V> = Vec::new();
-        for (ai, a) in actors.iter().enumerate() {
-            p_actors.push(crate::ext::PhysicsActorState {
-                label: labels.get(ai).map_or("", String::as_str),
-                world_verts: &empty_verts,
-                rest_verts: &empty_verts,
-                root_transform: a.timeline.at(&a.model, clock.at(time)).1,
-            });
-        }
-        for hook in ext_physics_hooks {
-            let _ = hook.step(j, &sample, &p_actors)?;
-        }
     }
     if names.iter().any(|n| n != "pose2d") {
         let p_node_offset = node_offset.max(1);
