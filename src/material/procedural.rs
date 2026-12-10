@@ -110,39 +110,13 @@ pub(crate) fn validate_custom_uniform_name(name: &str) -> R<()> {
     if name.starts_with("gl_") {
         return fail(&format!("custom uniform '{name}' must not start with gl_"));
     }
-    const RESERVED: &[&str] = &[
-        "u_time",
-        "u_frame",
-        "u_view_eye",
-        "u_view_right",
-        "u_view_up",
-        "u_view_back",
-        "u_view_focal",
-        "u_view_size",
-        "u_view_ortho",
-        "u_view_range",
-        "u_depth_bias_m",
-        "u_mat_opacity",
-        "u_uv_offset",
-        "u_uv_scale",
-        "u_mat_color",
-        "u_mat_emit",
-        "u_base_tex",
-        "u_has_base_tex",
-        "u_tex0",
-        "u_tex1",
-        "u_tex2",
-        "u_tex3",
-        "u_has_custom_tex",
-        "u_scene_rt1",
-        "u_pbr",
-        "u_is_blend",
-        "u_mask_rgb",
-        "u_mask_id",
-        "u_hero_mask",
-        "u_is_emitter",
-    ];
-    if RESERVED.contains(&name) {
+    // every uniform the prelude declares, so a new built-in is reserved with no second list
+    let reserved = crate::gpu::CUSTOM_FS_PRELUDE.lines().any(|l| {
+        l.strip_prefix("uniform ")
+            .and_then(|d| d.split_whitespace().nth(1))
+            .is_some_and(|n| n.split(['[', ';']).next() == Some(name))
+    });
+    if reserved {
         return fail(&format!(
             "custom uniform '{name}' collides with reserved built-in uniform"
         ));
@@ -1879,5 +1853,21 @@ mod tests {
             assert!((g.1 - gy).abs() < 1e-5, "gy={} vs {}", g.1, gy);
             assert!((g.2 - gz).abs() < 1e-5, "gz={} vs {}", g.2, gz);
         }
+    }
+
+    #[test]
+    fn custom_uniforms_cannot_shadow_any_prelude_uniform() {
+        for name in [
+            "u_render_origin",
+            "u_view_near",
+            "u_glint_cap",
+            "u_has_custom_tex",
+            "u_time",
+        ] {
+            let e = validate_custom_uniform_name(name).unwrap_err();
+            assert!(e.to_string().contains("reserved"), "{name}: {e}");
+        }
+        assert!(validate_custom_uniform_name("u_view").is_ok());
+        assert!(validate_custom_uniform_name("u_glow").is_ok());
     }
 }

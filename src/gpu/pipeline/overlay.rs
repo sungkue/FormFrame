@@ -11,7 +11,7 @@ pub(super) fn ext_view_uniforms(f: &FrameCtx) -> crate::ext::RenderViewUniforms 
         width: sw,
         height: sh,
         focal: input.view.focal as f32,
-        near: input.view.near.max(crate::render_types::NEAR) as f32,
+        near: gl_near(f),
         far: input.view.range[1] as f32,
         eye: input.view.eye.a(),
         view_right: input.view.right.a().map(|v| v as f32),
@@ -48,7 +48,7 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     if !input.fluids.is_empty() {
         let fluid_prog = progs.fluid(gl)?;
         gl.use_program(fluid_prog);
-        WorkerState::set_view_uniforms(gl, fluid_prog, &input.view, sw, sh, input.view.focal);
+        WorkerState::set_view_uniforms(gl, fluid_prog, input, sw, sh);
         gl.u1i(fluid_prog, "u_scene_rt1", 0);
         gl.u1i(fluid_prog, "u_scene_rt2", 1);
         gl.u1i(fluid_prog, "u_gas_tex", 2);
@@ -133,7 +133,7 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     if !input.ghosts.is_empty() {
         let ghost_prog = progs.ghost(gl)?;
         gl.use_program(ghost_prog);
-        WorkerState::set_view_uniforms(gl, ghost_prog, &input.view, sw, sh, input.view.focal);
+        WorkerState::set_view_uniforms(gl, ghost_prog, input, sw, sh);
         gl.u1i(ghost_prog, "u_scene_rt1", 0);
         gl.u1i(ghost_prog, "u_scene_rt2", 1);
         gl.active_texture(0);
@@ -205,7 +205,7 @@ pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
         gl.enable(GL_BLEND);
         gl.blend_equation(GL_FUNC_ADD);
         gl.use_program(vfx_prog);
-        WorkerState::set_view_uniforms(gl, vfx_prog, &input.view, sw, sh, input.view.focal);
+        WorkerState::set_view_uniforms(gl, vfx_prog, input, sw, sh);
         gl.u1i(vfx_prog, "u_scene_rt1", 0);
         gl.u1i(vfx_prog, "u_scene_rt2", 1);
         gl.u1i(vfx_prog, "u_tex", 2);
@@ -291,23 +291,19 @@ pub(super) fn vfx_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     Ok(())
 }
 
+/// Projection near of this frame, the `u_view_near` the scene VS used.
+fn gl_near(f: &FrameCtx) -> f32 {
+    let view = &f.input.view;
+    f.gl.depth_mode().near(view.near, view.range[1])
+}
+
 pub(super) fn depth_source(f: &FrameCtx) -> DepthSource {
-    let targets = f.targets;
-    let input = f.input;
-    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
-    let far = (input.view.range[1] as f32).max(1.0);
-    let near = (input.view.near.max(crate::render_types::NEAR) as f32).max(if far > 200.0 {
-        0.05
-    } else {
-        0.001
-    });
     DepthSource {
-        tex: targets.scene_depth,
-        w: sw,
-        h: sh,
-        near,
-        far,
-        ortho: input.view.ortho,
+        tex: f.targets.scene_depth,
+        w: f.shot.setup.sw,
+        h: f.shot.setup.sh,
+        near: gl_near(f),
+        ortho: f.input.view.ortho,
     }
 }
 

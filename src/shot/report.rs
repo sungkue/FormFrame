@@ -64,6 +64,7 @@ pub(super) fn report(
     ]);
     if let Renderer::Gpu { caps, .. } = renderer {
         result["gpu_device"] = st(&format!("{} ({})", caps.renderer, caps.version));
+        result["depth_mode"] = st(caps.depth_mode.name());
     }
     if let Some(ms) = flight_solve_ms {
         result["flight_solve_ms"] = J::Num(ms);
