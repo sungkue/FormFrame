@@ -86,8 +86,9 @@ fn job_file_guard(abs: &Path, given: &Path, op: Option<&str>) -> R<()> {
 fn op_schema(op: &str) -> Option<J> {
     match ops::lookup(op)? {
         ops::Op::Ext(h) => Some(h.spec().schema),
+        // with the extension fields the op takes; an extension op keeps its self-contained schema
         ops::Op::Builtin(_) => {
-            Some(discovery::schema()["$defs"][format!("op_{op}").as_str()].clone())
+            Some(ext::job_schema()["$defs"][format!("op_{op}").as_str()].clone())
         }
     }
 }

@@ -684,6 +684,309 @@
       ],
       "additionalProperties": false
     },
+    "qa_thresholds": {
+      "type": "object",
+      "description": "Inline QA thresholds, the shape of profiles/thresholds.json (the built-in default when thresholds is omitted): metric name -> warn/fail bounds. A measured metric with no entry is reported as unrated.",
+      "properties": {
+        "jitter_m_s2": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "foot_slide_cm": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "bone_length_change_pct": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "joint_limit_excess_deg": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "floor_penetration_cm": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "apparel_penetration_cm": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "hit_error_f": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "tell_hold_frames": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "duration_error_pct": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "reproj_error_px": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "bone_dir_error_deg": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "silhouette_iou_pct": {
+          "$ref": "#/$defs/qa_threshold"
+        },
+        "silhouette_shift_px": {
+          "$ref": "#/$defs/qa_threshold"
+        }
+      }
+    },
+    "qa_threshold": {
+      "type": "object",
+      "description": "Bounds of one QA metric: with direction max a value above warn warns and above fail fails; with direction min the same below. fail must not be on the passing side of warn.",
+      "required": [
+        "warn",
+        "fail"
+      ],
+      "properties": {
+        "warn": {
+          "type": "number"
+        },
+        "fail": {
+          "type": "number"
+        },
+        "direction": {
+          "enum": [
+            "max",
+            "min"
+          ],
+          "default": "max"
+        },
+        "unit": {
+          "type": "string",
+          "description": "label only, copied to the report"
+        }
+      }
+    },
+    "views_2d": {
+      "type": "object",
+      "description": "Inline views manifest: camera panel (view) name -> its 2D track, a .npz or .json track file path or an inline track document. The same map a views .json file holds; paths in that file resolve against the file's folder.",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "path to a .npz or .json 2D track file"
+          },
+          {
+            "$ref": "#/$defs/track_2d_doc"
+          }
+        ]
+      }
+    },
+    "track_2d_doc": {
+      "type": "object",
+      "description": "2D track document, the shape of a .json track file: joints maps each joint name to one [u, v] or [u, v, confidence] (pixels) per frame, null where the joint is not seen.",
+      "required": [
+        "joints"
+      ],
+      "properties": {
+        "joints": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 3
+            }
+          }
+        },
+        "fps": {
+          "type": "number",
+          "description": "frame rate of the track; views of one job must agree"
+        },
+        "meters_per_unit": {
+          "type": "number"
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "cameras_doc": {
+      "type": "object",
+      "description": "Camera calibration document, as written by render and calibrate-camera; read inline or from a cameras.json path.",
+      "properties": {
+        "H": {
+          "type": "number",
+          "description": "Panel height in pixels; silhouette readers need an integer equal to the video height."
+        },
+        "meters_per_unit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "World units to meters; used when the op does not set its own."
+        },
+        "height": {
+          "type": "number",
+          "description": "Subject height in world units; used to derive meters_per_unit when none is given."
+        },
+        "floor": {
+          "type": "number",
+          "description": "Floor level in world units (written by the renderer)."
+        },
+        "ortho_scale": {
+          "type": "number",
+          "description": "Orthographic scale (written by the renderer)."
+        },
+        "matrix_coordinates": {
+          "type": "string",
+          "description": "Free-text note on the matrix conventions (written by the renderer)."
+        },
+        "basis_coordinates": {
+          "type": "string",
+          "description": "Free-text note on the right/up/centre basis (written by the renderer)."
+        },
+        "panels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "One camera panel; its projection is read from P_pixel, else K_ortho + world_to_camera, else right/up/centre/px_per_m/w.",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Panel name; views and overlays pick a panel by this name."
+              },
+              "x0": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Left edge of this panel in the composite image, pixels (default 0)."
+              },
+              "w": {
+                "type": "number",
+                "description": "Panel width in pixels; required by the right/up/centre form and by overlays."
+              },
+              "P_pixel": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 4,
+                  "maxItems": 4
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "3x4 world-to-pixel projection, row-major; wins over the other forms."
+              },
+              "K_ortho": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 4,
+                  "maxItems": 4
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "3x4 orthographic intrinsics; used with world_to_camera."
+              },
+              "world_to_camera": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 4,
+                  "maxItems": 4
+                },
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "4x4 row-major world-to-camera matrix; used with K_ortho."
+              },
+              "right": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Camera right axis, Blender Z-up coordinates."
+              },
+              "up": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Camera up axis, Blender Z-up coordinates."
+              },
+              "centre": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Panel centre point, Blender Z-up coordinates."
+              },
+              "px_per_m": {
+                "type": "number",
+                "description": "Orthographic scale in pixels per world unit."
+              }
+            }
+          },
+          "description": "Camera panels, one per view."
+        }
+      },
+      "required": [
+        "H",
+        "panels"
+      ]
+    },
+    "contacts_doc": {
+      "type": "object",
+      "description": "Contact document, as written by contact-detect; read inline or from a contacts.json path.",
+      "properties": {
+        "contact_spans": {
+          "type": "object",
+          "description": "Map of foot bone or side name to a contact entry.",
+          "additionalProperties": {
+            "$ref": "#/$defs/contact_mask"
+          }
+        },
+        "contacts": {
+          "type": "object",
+          "description": "Map of foot bone or side name to a contact entry.",
+          "additionalProperties": {
+            "$ref": "#/$defs/contact_mask"
+          }
+        },
+        "joints": {
+          "type": "object",
+          "description": "free-form: the tracked joints contact-detect writes next to its contacts; not read here."
+        }
+      }
+    },
+    "contact_mask": {
+      "type": "array",
+      "description": "One contact entry: per-frame booleans (length must equal the clip frame count, else ignored) or inclusive [first,last] frame spans; empty means no contact.",
+      "items": {
+        "oneOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        ]
+      }
+    },
     "quality": {
       "type": "object",
       "properties": {
@@ -1428,7 +1731,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/qa_thresholds"
             }
           ]
         },
@@ -1841,7 +2144,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/qa_thresholds"
             }
           ]
         },
@@ -2143,7 +2446,15 @@
               },
               "bone_rot_deg": {
                 "type": "object",
-                "description": "Bone name -> Euler degrees [x,y,z], R = Rz*Ry*Rx (X first, then Y, then Z, about fixed axes), the rot_deg order. Each is applied after that bone's base rotation, so about the bone's own local axes."
+                "description": "Bone name -> Euler degrees [x,y,z], R = Rz*Ry*Rx (X first, then Y, then Z, about fixed axes), the rot_deg order. Each is applied after that bone's base rotation, so about the bone's own local axes.",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
               },
               "ik": {
                 "type": "array",
@@ -2705,7 +3016,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/qa_thresholds"
             }
           ]
         },
@@ -2839,10 +3150,15 @@
         "views2d": {
           "oneOf": [
             {
-              "type": "string"
+              "type": "string",
+              "description": "path to a views .json manifest, or to one .npz track when cameras has one panel"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/views_2d"
+            },
+            {
+              "$ref": "#/$defs/track_2d_doc",
+              "description": "one panel's track when cameras has a single panel"
             }
           ]
         },
@@ -3800,7 +4116,14 @@
           "type": "boolean"
         },
         "bone_groups": {
-          "type": "object"
+          "type": "object",
+          "description": "Map of custom group name to the bone names it contains.",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
         "groups": {
           "type": "array",
@@ -3829,10 +4152,15 @@
         "views2d": {
           "oneOf": [
             {
-              "type": "string"
+              "type": "string",
+              "description": "path to a views .json manifest, or to one .npz track when cameras has one panel"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/views_2d"
+            },
+            {
+              "$ref": "#/$defs/track_2d_doc",
+              "description": "one panel's track when cameras has a single panel"
             }
           ]
         },
@@ -3978,7 +4306,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/contacts_doc"
             }
           ]
         },
@@ -4443,7 +4771,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/qa_thresholds"
             }
           ]
         },
@@ -4459,10 +4787,15 @@
         "views2d": {
           "oneOf": [
             {
-              "type": "string"
+              "type": "string",
+              "description": "path to a views .json manifest, or to one .npz track when cameras has one panel"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/views_2d"
+            },
+            {
+              "$ref": "#/$defs/track_2d_doc",
+              "description": "one panel's track when cameras has a single panel"
             }
           ]
         },
@@ -4627,7 +4960,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/contacts_doc"
             }
           ]
         },
@@ -5342,7 +5675,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/views_2d"
             }
           ]
         },
@@ -5448,7 +5781,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/cameras_doc"
             }
           ]
         },
@@ -5458,7 +5791,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/views_2d"
             }
           ]
         },
@@ -5613,7 +5946,11 @@
           "type": "string"
         },
         "points": {
-          "type": "object"
+          "type": "object",
+          "description": "Map of contact name to the joint track name that is tested against the ground.",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "ground": {
           "type": "number"
@@ -5791,7 +6128,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/qa_thresholds"
             }
           ]
         },
@@ -6062,7 +6399,7 @@
                     "type": "string"
                   },
                   {
-                    "type": "object"
+                    "$ref": "#/$defs/qa_thresholds"
                   }
                 ]
               },
@@ -9511,7 +9848,7 @@
               "type": "string"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/qa_thresholds"
             }
           ]
         },
@@ -9612,10 +9949,15 @@
         "views2d": {
           "oneOf": [
             {
-              "type": "string"
+              "type": "string",
+              "description": "path to a views .json manifest, or to one .npz track when cameras has one panel"
             },
             {
-              "type": "object"
+              "$ref": "#/$defs/views_2d"
+            },
+            {
+              "$ref": "#/$defs/track_2d_doc",
+              "description": "one panel's track when cameras has a single panel"
             }
           ]
         },
@@ -12676,7 +13018,154 @@
         "actors": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string"
+              },
+              "clip": {
+                "type": "string"
+              },
+              "offset": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Translation of the actor placement T*R*S: p = offset + R(rot_deg) * (scale * p). Beats move the actor within it; for 6-DOF actors see flight_6dof and solver_6dof for how it composes with the solved motion."
+              },
+              "rot_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Euler degrees [x,y,z], R = Rz*Ry*Rx: rotate about X first, then Y, then Z, about fixed axes (same as intrinsic Z, Y', X''); every rot_deg field uses this order. Rotation of the actor placement (see offset)."
+              },
+              "scale": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3,
+                "description": "Per-axis scale along the actor's own axes, applied before rot_deg in the actor placement (see offset)."
+              },
+              "sample_fps": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1000,
+                "description": "Quantize this actor's animation time to floor(t*sample_fps)/sample_fps (stop-motion)."
+              },
+              "inherit_state": {
+                "type": "boolean",
+                "description": "Start where initial_state left this actor (matched by label, else index)."
+              },
+              "bounds_clamp": {
+                "$ref": "#/$defs/bounds_clamp"
+              },
+              "additive_layers": {
+                "$ref": "#/$defs/shot_additive_layers"
+              },
+              "motion_6dof": {
+                "$ref": "#/$defs/solver_6dof"
+              },
+              "flight_6dof": {
+                "$ref": "#/$defs/flight_6dof"
+              },
+              "beats": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "transition_mode": {
+                      "type": "string",
+                      "enum": [
+                        "crossfade",
+                        "inertialize"
+                      ],
+                      "default": "crossfade"
+                    },
+                    "transition_frames": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 120,
+                      "default": 8
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Optional external GLB evaluated by bone-name matching onto the actor skeleton."
+                    },
+                    "chain_root": {
+                      "type": "boolean",
+                      "description": "Continue from the previous beat's final root position and yaw; from/to become relative to that origin."
+                    },
+                    "clip_t0": {
+                      "type": "number",
+                      "minimum": 0,
+                      "default": 0,
+                      "description": "Optional clip playback start offset in seconds."
+                    },
+                    "clip_t1": {
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "Optional clip playback end clamp in seconds."
+                    },
+                    "t0": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "t1": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "clip": {
+                      "type": "string"
+                    },
+                    "speed": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "loop": {
+                      "type": "boolean"
+                    },
+                    "from": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      },
+                      "minItems": 4,
+                      "maxItems": 4
+                    },
+                    "to": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      },
+                      "minItems": 4,
+                      "maxItems": 4
+                    },
+                    "ease": {
+                      "$ref": "#/$defs/curve"
+                    },
+                    "crossfade_s": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "t0",
+                    "t1",
+                    "clip"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "model"
+            ]
           },
           "minItems": 1,
           "maxItems": 16
@@ -12687,7 +13176,88 @@
         "beats": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "transition_mode": {
+                "type": "string",
+                "enum": [
+                  "crossfade",
+                  "inertialize"
+                ],
+                "default": "crossfade"
+              },
+              "transition_frames": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 120,
+                "default": 8
+              },
+              "model": {
+                "type": "string",
+                "description": "Optional external GLB evaluated by bone-name matching onto the actor skeleton."
+              },
+              "chain_root": {
+                "type": "boolean",
+                "description": "Continue from the previous beat's final root position and yaw; from/to become relative to that origin."
+              },
+              "clip_t0": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Optional clip playback start offset in seconds."
+              },
+              "clip_t1": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Optional clip playback end clamp in seconds."
+              },
+              "t0": {
+                "type": "number",
+                "minimum": 0
+              },
+              "t1": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "clip": {
+                "type": "string"
+              },
+              "speed": {
+                "type": "number",
+                "minimum": 0
+              },
+              "loop": {
+                "type": "boolean"
+              },
+              "from": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 4,
+                "maxItems": 4
+              },
+              "to": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 4,
+                "maxItems": 4
+              },
+              "ease": {
+                "$ref": "#/$defs/curve"
+              },
+              "crossfade_s": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "t0",
+              "t1",
+              "clip"
+            ]
           }
         },
         "bounds_clamp": {
@@ -12773,7 +13343,37 @@
               "minimum": 0
             },
             {
-              "type": "object"
+              "type": "object",
+              "properties": {
+                "actor": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "bone": {
+                  "type": "string"
+                },
+                "damping_s": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "axes": {
+                  "type": "array",
+                  "items": {
+                    "type": "boolean"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "offset": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "description": "World-axes camera shift added to the damped follow motion."
+                }
+              }
             }
           ]
         },
@@ -12792,7 +13392,25 @@
           ]
         },
         "shake": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "duration_f": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "amplitude": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "frame",
+            "duration_f",
+            "amplitude"
+          ]
         },
         "handheld_drift": {
           "$ref": "#/$defs/camera_handheld_drift"
@@ -12803,7 +13421,34 @@
         "time_scale_keys": {
           "type": "array",
           "items": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "t": {
+                "type": "number",
+                "minimum": 0
+              },
+              "scale": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d caps one frame's step at 1/15 s."
+              },
+              "curve": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "step",
+                  "ease",
+                  "ease_in",
+                  "ease_out",
+                  "ease_in_out",
+                  "smoothstep"
+                ]
+              }
+            },
+            "required": [
+              "t",
+              "scale"
+            ]
           }
         },
         "cuts": {
