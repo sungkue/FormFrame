@@ -439,6 +439,8 @@ struct Frm {
 struct Info {
     t0: f64,
     t1: f64,
+    /// Seconds turning in place.
+    turn: f64,
     dist: f64,
     gait: Option<usize>,
     src: String,
@@ -476,6 +478,7 @@ impl<'c, 'a> Sim<'c, 'a> {
         let info = c.req.moves.iter().map(|_| Info {
             t0: f64::NAN,
             t1: f64::NAN,
+            turn: 0.,
             dist: 0.,
             gait: None,
             src: "proc".into(),
@@ -1388,6 +1391,7 @@ impl Ctx<'_> {
         });
         if turning {
             sim.used.insert(WALK);
+            sim.info[i].turn += dur;
         }
         sim.mark(i, t0, t0 + dur, 0., turning.then_some(WALK), "proc".into());
         Ok(())
@@ -2036,7 +2040,7 @@ impl Ctx<'_> {
     fn moves_table(&self, sim: &Sim) -> J {
         let u = self.u;
         let cols = [
-            "i", "do", "t0", "t1", "dist_m", "v_mean", "v_peak", "Fr", "gait", "stride_m",
+            "i", "do", "t0", "t1", "turn_s", "dist_m", "v_mean", "v_peak", "Fr", "gait", "stride_m",
             "cad_hz", "duty", "src",
         ];
         let rows = self
@@ -2085,15 +2089,13 @@ impl Ctx<'_> {
                     st(name),
                     rn(t0, 100.),
                     rn(t1, 100.),
+                    rn(inf.turn, 100.),
                     rn(inf.dist * u, 1000.),
-                    rn(
-                        if t1 > t0 {
-                            inf.dist / (t1 - t0) * u
-                        } else {
-                            0.
-                        },
-                        1000.,
-                    ),
+                    if t1 - t0 - inf.turn > 1e-9 {
+                        rn(inf.dist / (t1 - t0 - inf.turn) * u, 1000.)
+                    } else {
+                        J::Null
+                    },
                     rn(peak * u, 1000.),
                     rn(peak * peak / (self.g * self.h), 100.),
                     gait,
@@ -2167,6 +2169,7 @@ impl Ctx<'_> {
             ("limits", limits),
             ("cycle_clips", cycle_clips),
             ("style", style),
+            ("tuning", J::Obj(self.req.tuning.clone())),
         ]))
     }
 }
@@ -2189,7 +2192,6 @@ mod tests {
             left,
             hip_h: h,
             len: h,
-            leg_l: h,
             pole_body: V(0., 0., 1.),
             foot: Foot::Digitigrade,
             neutral,
