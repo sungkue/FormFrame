@@ -1200,6 +1200,13 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
         res.get("auto_corrections").as_arr().len()
     );
     assert_eq!(res.get("gate").get("status").as_str(), "PASS");
+    assert!(
+        !res.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with("auto_apply_safe:")),
+        "{res:?}"
+    );
     let steps = res.get("auto_corrections").as_arr();
     assert!((1..=3).contains(&steps.len()));
     assert!(
@@ -1244,6 +1251,16 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
     assert_eq!(res.get("gate").get("status").as_str(), "FAIL", "{res:?}");
     assert!(
         res.get("auto_corrections").as_arr_or_empty().is_empty(),
+        "{res:?}"
+    );
+    // ... and says the correction stopped short of PASS.
+    assert!(
+        res.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with(
+                "auto_apply_safe: the gate is still FAIL after 0 correction step(s): no "
+            )),
         "{res:?}"
     );
     // Same edit as a batch step: temp attempts stay out of the published outputs.

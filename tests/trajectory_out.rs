@@ -166,4 +166,10 @@ fn a_flight_into_a_body_is_reported_and_warned_by_the_dry_run_and_the_run() {
             "{warnings:?}"
         );
     }
+    // the dry-run plan lists the preview's warnings with its own, so one list is read before running
+    assert_eq!(
+        dry.get("warnings").as_arr()[0],
+        dry.get("preview").get("warnings").as_arr()[0],
+        "{dry:?}"
+    );
 }

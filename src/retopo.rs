@@ -1585,6 +1585,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let (mut after, mut va, mut vb) = (0, 0, 0);
     let mut total_flips = 0usize;
     let mut taubin_iters = 0usize;
+    // triangles left above each part's share of the goal: collapses that would break the mesh
+    let mut over = 0usize;
     let mut vol_before_sum = 0.0;
     let mut vol_after_sum = 0.0;
     let mut group = BTreeMap::<usize, Vec<&Mesh>>::new();
@@ -1631,6 +1633,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     },
                 };
                 let st = g.simplify(&opts)?;
+                over += g.f.len().saturating_sub(target);
                 total_flips += st.edge_flips;
                 taubin_iters = taubin_iters.max(st.taubin_iters);
                 vol_before_sum += st.volume_before;
@@ -1743,7 +1746,23 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ),
         ("mesh_health_before", health_before.to_json()),
         ("mesh_health", health_after.to_json()),
+        ("target_faces", num(goal)),
     ]);
+    // external remeshers aim at a face count rather than hit it, so only the built-in collapse is judged
+    if mode == "skin_aware" {
+        let reach = crate::dynamics::Convergence {
+            error: over as f64,
+            tolerance: 0.,
+        };
+        result["target_reached"] = J::Bool(reach.converged());
+        if let Some(w) = reach.warning(
+            "retopo",
+            "triangles",
+            "every edge left would flip or pinch a face, or sits on an open border, UV seam or non-manifold spot; raise target_faces or ratio, or close holes and weld seams first",
+        ) {
+            result["warnings"] = arr([st(&w)]);
+        }
+    }
     // simplification work follows the input faces; no job field scales it by a fixed ratio
     let cost = crate::cost::entry(
         &[("faces_before", num(before)), ("target_faces", num(goal))],

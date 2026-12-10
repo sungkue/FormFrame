@@ -252,6 +252,8 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     };
 
     let mut applied = vec![];
+    let mut warnings = vec![];
+    let mut keypose_ik_report = vec![];
     let mut poses = if has_keyposes {
         let base_poses = if let Some(ref clip) = src_clip {
             let mut last = (clip.duration * fps).round().max(max_morph_f as f64);
@@ -279,7 +281,9 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         } else {
             None
         };
-        let (syn, sn) = crate::pose_synth::synthesize(m, base_poses.as_deref(), j, fps)?;
+        let (syn, sn, ik_rows) =
+            crate::pose_synth::synthesize(m, base_poses.as_deref(), j, fps, &mut warnings)?;
+        keypose_ik_report = ik_rows;
         if max_morph_f >= sn {
             return fail("morph_keys exceed synthesized keyposes frame range");
         }
@@ -325,7 +329,6 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         poses = retime_poses(m, &poses, &j["retime"])?;
         applied.push(st("retime"));
     }
-    let mut warnings = vec![];
     for entry in j["append_clips"].list()? {
         let clip = m.clip(entry["clip"].s()?)?;
         let count =
@@ -756,11 +759,21 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
                 ("ms", J::Num(attempt_start.elapsed().as_secs_f64() * 1e3)),
             ]));
         }
-        let retry = auto
-            && gate["status"].s().ok() != Some("PASS")
-            && step < 3
-            && patch_reach(&mut spec, &j["reach_ik"], &gate, step + 1)?;
+        let passed = gate["status"].s().ok() == Some("PASS");
+        let retry =
+            auto && !passed && step < 3 && patch_reach(&mut spec, &j["reach_ik"], &gate, step + 1)?;
         if !retry {
+            if auto && !passed {
+                let why = if step < 3 {
+                    "no palm_clearance_cm or elbow_swivel_deg step applies to its failures"
+                } else {
+                    "the 3 correction steps ran out"
+                };
+                warnings.push(st(&format!(
+                    "auto_apply_safe: the gate is still {} after {step} correction step(s): {why}; see gate.failures and suggested_patches",
+                    gate["status"].s().unwrap_or("not PASS")
+                )));
+            }
             if reach.is_some() {
                 applied.push(st("reach_ik"));
             }
@@ -810,6 +823,9 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     }
     if let Some(r) = ik_report {
         res["ik_report"] = r;
+    }
+    if !keypose_ik_report.is_empty() {
+        res["keypose_ik_report"] = arr(keypose_ik_report);
     }
     if let Some(r) = reach {
         if bake_keys {

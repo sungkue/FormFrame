@@ -775,6 +775,92 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
         err_hybrid < 0.12 && err_hybrid <= err_pure + 1e-3,
         "expected hybrid soft anchor to keep occluded hand close to truth: pure={err_pure:.4}, hybrid={err_hybrid:.4}"
     );
+
+    // Cameras shifted 14 px, and cameras shrunk to 0.6x about each panel's centre (P_pixel is in
+    // panel pixels, so the centre is (w/2, H/2)).
+    let half_h = cams.get("H").as_f64() / 2.0;
+    let warp = |name: &str, scale: f64, shift: f64| {
+        let mut out = cams.clone();
+        if let Val::Obj(root) = &mut out
+            && let Some(Val::Arr(panels)) = root.get_mut("panels")
+        {
+            for p in panels {
+                let Val::Obj(p) = p else { continue };
+                let cx = p["w"].as_f64() / 2.0;
+                let Some(Val::Arr(rows)) = p.get_mut("P_pixel") else {
+                    continue;
+                };
+                for (i, c) in [(0, cx), (1, half_h)] {
+                    let Val::Arr(row) = &mut rows[i] else {
+                        continue;
+                    };
+                    for k in 0..3 {
+                        row[k] = Val::Num(row[k].as_f64() * scale);
+                    }
+                    let t = row[3].as_f64();
+                    row[3] = Val::Num(c + scale * (t - c) + if i == 0 { shift } else { 0.0 });
+                }
+            }
+        }
+        fs::write(dir.join(name), val_to_json(&out)).unwrap();
+    };
+    warp("cams_shifted.json", 1.0, 14.0);
+    warp("cams_small.json", 0.6, 0.0);
+    let warned = |r: &Val, prefix: &str| {
+        r.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with(prefix))
+    };
+
+    // silhouette-fit: the Truth pose against its own render clears the IoU bound score warns at;
+    // with the cameras 14 px off, the arm alone cannot line up the torso, and the fit says so.
+    let fit = |clip: &str, cams: &str, out: &str| {
+        let (_, res) = run_cli_parsed(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{"op":"silhouette-fit","model":"occ.gltf","source_clip":"{clip}","video":"ref.mkv","cameras":"{cams}","fps":10,"work_size":96,"keyframes":[0],"bones":["upper_arm.R","forearm.R"],"fit_root":false,"iterations":1,"clip":"{out}","output":"{out}.glb"}}"#
+            ),
+        );
+        res.get("result").clone()
+    };
+    let truth = fit("Truth", "cams.json", "TruthFit");
+    assert!(truth.get("target_reached").as_bool(), "{truth:?}");
+    assert!(!warned(&truth, "silhouette-fit:"), "{truth:?}");
+    let off = fit("Noisy", "cams_shifted.json", "OffFit");
+    assert!(!off.get("target_reached").as_bool(), "{off:?}");
+    assert!(
+        off.get("mean_iou_after_pct").as_f64() < off.get("iou_target_pct").as_f64(),
+        "{off:?}"
+    );
+    assert!(
+        warned(&off, "silhouette-fit: mean silhouette IoU after the fit is"),
+        "{off:?}"
+    );
+
+    // calibrate-camera: a 14 px shift is found and removed; a 0.6x shrink with max_scale_pct 0
+    // cannot be, and each panel left misaligned is named.
+    let calibrate = |cams: &str, extra: &str, out: &str| {
+        let (_, res) = run_cli_parsed(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{"op":"calibrate-camera","model":"occ.gltf","clip":"Truth","fps":10,"video":"ref.mkv","cameras":"{cams}","output":"{out}"{extra}}}"#
+            ),
+        );
+        res.get("result").clone()
+    };
+    let fixed = calibrate("cams_shifted.json", "", "cams_fixed.json");
+    assert!(fixed.get("target_reached").as_bool(), "{fixed:?}");
+    assert!(fixed.get("warnings").as_arr().is_empty(), "{fixed:?}");
+    let stuck = calibrate(
+        "cams_small.json",
+        r#","max_scale_pct":0"#,
+        "cams_stuck.json",
+    );
+    assert!(!stuck.get("target_reached").as_bool(), "{stuck:?}");
+    assert!(warned(&stuck, "calibrate-camera panel '"), "{stuck:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1005,5 +1091,63 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
         max2 < max1 * 0.5,
         "expected pelvis counter-shift patch to cut CoM support drift: before={max1:.3}m, after={max2:.3}m"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn triangulate_flags_rays_that_miss_each_other_past_error_px() {
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_tri_rms_{}", std::process::id())),
+    );
+    // Front and side orthographic cameras, 40 px per unit, both seeing one point move.
+    let cams = r#"{"H":96,"panels":[
+        {"name":"front","x0":0,"w":96,"P_pixel":[[40,0,0,48],[0,-40,0,88],[0,0,0,1]]},
+        {"name":"side","x0":96,"w":96,"P_pixel":[[0,0,40,48],[0,-40,0,88],[0,0,0,1]]}]}"#;
+    let triangulate = |side_v_offset: f64| {
+        let (mut front, mut side) = (vec![], vec![]);
+        for f in 0..6 {
+            let (x, y, z) = (0.1 * f as f64, 1.0 + 0.05 * f as f64, -0.2 * f as f64);
+            front.push(format!("[{},{}]", 48.0 + 40.0 * x, 88.0 - 40.0 * y));
+            side.push(format!(
+                "[{},{}]",
+                48.0 + 40.0 * z,
+                88.0 - 40.0 * y + side_v_offset
+            ));
+        }
+        let (_, res) = run_cli_parsed(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{"op":"triangulate","cameras":{cams},"smooth":false,"views":{{"front":{{"joints":{{"p":[{}]}},"fps":30}},"side":{{"joints":{{"p":[{}]}},"fps":30}}}}}}"#,
+                front.join(","),
+                side.join(",")
+            ),
+        );
+        res.get("result").clone()
+    };
+    let prefix = "triangulate reprojection rms: missed its target by";
+    let warned = |r: &Val| {
+        r.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with(prefix))
+    };
+    // exact projections: the rays meet, so the rms is ~0 px
+    let exact = triangulate(0.0);
+    assert!(exact.get("target_reached").as_bool(), "{exact:?}");
+    assert!(
+        exact.get("reprojection_rms_px").as_f64() < 1e-6,
+        "{exact:?}"
+    );
+    assert!(!warned(&exact), "{exact:?}");
+    // the side view's joint 20 px low: two views cannot outvote each other, so the point sits
+    // between them, 10 px off in each, past the default error_px of 4
+    let off = triangulate(20.0);
+    assert!(!off.get("target_reached").as_bool(), "{off:?}");
+    assert!(
+        (off.get("reprojection_rms_px").as_f64() - 10.0).abs() < 1e-6,
+        "{off:?}"
+    );
+    assert!(warned(&off), "{off:?}");
     let _ = fs::remove_dir_all(&dir);
 }

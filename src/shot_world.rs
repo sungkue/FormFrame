@@ -929,7 +929,7 @@ pub fn reports(
         let post = &a.timeline.post;
         for (gi, g) in post.iks.iter().enumerate() {
             let (mut n, mut max, mut sum) = (0usize, 0f64, 0f64);
-            let (mut deficit, mut short_frames) = (0f64, vec![]);
+            let mut miss = crate::kinematics::ReachMiss::default();
             for f in start..=end {
                 let t = clock.at(f as f64 / fps);
                 let tq = a.timeline.quantize(t);
@@ -940,11 +940,10 @@ pub fn reports(
                 // the chain as the solve sees it: gaze and later goals move it only afterwards
                 let (raw, place) = a.timeline.at_raw(a.model, t);
                 let [x, y, z] = g.ids.map(|i| place.pt(raw[i].1));
-                let d = crate::kinematics::reach_deficit(x, y, z, g.target.at(tq));
-                if d > crate::kinematics::REACH_SLACK_M {
-                    deficit = deficit.max(d);
-                    short_frames.push(f);
-                }
+                miss.add(
+                    f,
+                    crate::kinematics::reach_deficit(x, y, z, g.target.at(tq)),
+                );
                 if weight < 0.999 {
                     continue;
                 }
@@ -965,9 +964,7 @@ pub fn reports(
                 ),
             ]);
             let what = format!("actor '{}' ik_targets[{gi}]", a.label);
-            let unreachable =
-                crate::kinematics::ik_unreachable(&mut row, &what, deficit, &short_frames);
-            warnings.extend(unreachable.map(|w| st(&w)));
+            warnings.extend(miss.report(&mut row, &what).map(|w| st(&w)));
             ik.push(row);
         }
         if let Some(l) = &post.look {

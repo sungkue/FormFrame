@@ -861,3 +861,88 @@ fn skin_aware_retopo_keeps_uv_seams_watertight_and_assemble_mirror_keeps_winding
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn retopo_reports_whether_the_collapse_reached_target_faces() {
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_retopo_target_{}", std::process::id())),
+    );
+    // A closed unit sphere (octahedron split three times, 512 faces): plenty of free collapses.
+    let mut verts: Vec<[f32; 3]> = vec![
+        [1., 0., 0.],
+        [-1., 0., 0.],
+        [0., 1., 0.],
+        [0., -1., 0.],
+        [0., 0., 1.],
+        [0., 0., -1.],
+    ];
+    let mut tris: Vec<[u16; 3]> = vec![
+        [0, 2, 4],
+        [2, 1, 4],
+        [1, 3, 4],
+        [3, 0, 4],
+        [2, 0, 5],
+        [1, 2, 5],
+        [3, 1, 5],
+        [0, 3, 5],
+    ];
+    for _ in 0..3 {
+        let mut mid = std::collections::BTreeMap::new();
+        let mut next = vec![];
+        for [a, b, c] in tris {
+            let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(i, j)| {
+                *mid.entry((i.min(j), i.max(j))).or_insert_with(|| {
+                    let (p, q) = (verts[i as usize], verts[j as usize]);
+                    let s = [0, 1, 2].map(|k| p[k] + q[k]);
+                    let l = s.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    verts.push(s.map(|x| x / l));
+                    (verts.len() - 1) as u16
+                })
+            });
+            next.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+        }
+        tris = next;
+    }
+    write_gltf_mesh(&dir, "sphere.gltf", &verts, &tris, None, None);
+    let half = run_cli(
+        &dir,
+        2,
+        r#"{"op":"retopo","model":"sphere.gltf","output":"sphere_half.glb","ratio":0.5}"#,
+    );
+    let r = half.get("result");
+    assert_eq!(r.get("target_faces").as_f64(), 256.0, "{r:?}");
+    assert!(r.get("target_reached").as_bool(), "{r:?}");
+    assert!(r.get("faces_after").as_f64() <= 256.0, "{r:?}");
+    assert!(
+        !r.get("warnings")
+            .as_arr_or_empty()
+            .iter()
+            .any(|w| w.as_str().starts_with("retopo:")),
+        "{r:?}"
+    );
+    // A tetrahedron: every edge collapse folds two faces onto each other, so it stays at 4.
+    let tet = [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    write_gltf_mesh(
+        &dir,
+        "tet.gltf",
+        &tet,
+        &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        None,
+        None,
+    );
+    let stuck = run_cli(
+        &dir,
+        2,
+        r#"{"op":"retopo","model":"tet.gltf","output":"tet_low.glb","target_faces":1}"#,
+    );
+    let r = stuck.get("result");
+    assert_eq!(r.get("faces_after").as_f64(), 4.0, "{r:?}");
+    assert!(!r.get("target_reached").as_bool(), "{r:?}");
+    assert!(
+        r.get("warnings").as_arr().iter().any(|w| w
+            .as_str()
+            .starts_with("retopo: missed its target by 3 triangles")),
+        "{r:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

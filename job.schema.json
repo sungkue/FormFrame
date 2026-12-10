@@ -1682,6 +1682,29 @@
         "max_contact_error_model_units": {
           "type": "number"
         },
+        "contacts_reached": {
+          "type": "boolean",
+          "description": "Every foot contact lay within its leg's reach after the root shift (two-bone reach: full extension and the fold limit |upper - lower|, 1e-9 slack). False adds a line to warnings; the leg is clamped, never stretched."
+        },
+        "max_contact_deficit_model_units": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Present when contacts_reached is false: how far out of reach the worst foot contact was."
+        },
+        "unreachable_contact_frames": {
+          "type": "string",
+          "description": "Frames with an out-of-reach foot contact, as ranges (e.g. \"5-12,20\"). Present with max_contact_deficit_model_units."
+        },
+        "ik_report": {
+          "$ref": "#/$defs/ik_report",
+          "description": "One row per ik_targets entry: bones, frames [from, to], and the reach deficit when its goal was out of reach."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "quality_file": {
           "type": "string"
         },
@@ -2583,6 +2606,20 @@
         "ik_report": {
           "$ref": "#/$defs/ik_report"
         },
+        "keypose_ik_report": {
+          "type": "array",
+          "description": "One row per keyposes[].ik goal, judged on its key and on every frame eased toward the next key's goal on the same chain.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "keypose": { "type": "integer", "minimum": 0 },
+              "frame": { "type": "integer", "minimum": 0 },
+              "bones": { "type": "array", "items": { "type": "string" } },
+              "unreachable_deficit_m": { "type": "number", "minimum": 0, "description": "Present when the goal lay out of the chain's two-bone reach (full extension or the fold limit |upper - lower|, 1e-9 slack), in model units: the worst overshoot. The chain is clamped (no bone stretch) and warnings gets a keyposes[k].ik[i] line." },
+              "unreachable_frames": { "type": "string", "description": "Frames with an out-of-reach goal, as ranges (e.g. \"5-12,20\"). Present with unreachable_deficit_m." }
+            }
+          }
+        },
         "frames": {
           "type": "integer",
           "minimum": 0
@@ -2614,7 +2651,26 @@
           "type": "string"
         },
         "physics_baked": {
-          "type": "object"
+          "type": "object",
+          "description": "bake_physics report. Guards override the spring math to keep the bake stable; capped and cloth-clamped steps only limit visible bend (the same MaxBendDeg / 45 deg cap the runtime uses), so they are counted, not warned. Non-finite states and anchor resets are warned.",
+          "properties": {
+            "spring_bones": { "type": "integer", "minimum": 0 },
+            "cloth_bones": { "type": "integer", "minimum": 0 },
+            "ticks_120hz": { "type": "integer", "minimum": 0 },
+            "warmup_s": { "type": "number", "minimum": 0 },
+            "stable": { "type": "boolean", "description": "No chain link hit a non-finite spring state (false adds a bake_physics line to warnings)." },
+            "posed_bone_frames": { "type": "integer", "minimum": 0, "description": "Bone x frame poses the springs and cloth actually turned." },
+            "guards": {
+              "type": "object",
+              "properties": {
+                "capped_steps": { "type": "integer", "minimum": 0, "description": "120 Hz steps on which a spring sat at its displacement cap (chain link LeafLen x (1.8 + 0.4 per link), cloth 2x its max)." },
+                "speed_capped_steps": { "type": "integer", "minimum": 0, "description": "Steps on which an anchor moved faster than the 18 m/s (chain) or 25 m/s (cloth) the springs are driven at." },
+                "reset_steps": { "type": "integer", "minimum": 0, "description": "Steps on which an anchor jumped more than 3 m (a cut or teleport), so its springs restarted at rest; warnings names the frames." },
+                "nonfinite_bone_frames": { "type": "integer", "minimum": 0, "description": "Chain bone frames skipped for a non-finite spring state; they keep their animated pose." },
+                "cloth_clamped_bone_frames": { "type": "integer", "minimum": 0, "description": "Cloth bone frames whose turn was held at 45 deg." }
+              }
+            }
+          }
         },
         "checkpoint_id": {
           "type": "string"
@@ -5553,6 +5609,21 @@
         },
         "reprojection": {
           "type": "object"
+        },
+        "reprojection_rms_px": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "RMS reprojection error over every triangulated point and its kept views (null when no point had two rays)."
+        },
+        "target_reached": {
+          "type": ["boolean", "null"],
+          "description": "reprojection_rms_px <= error_px (default 4 px, the bound score warns reproj_error_px at, and the gate outlier views are dropped by). False adds a line to warnings: the kept rays still disagree, so the cameras or the 2D joints' image size are off."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "flagged": {
           "type": "array"
@@ -8714,6 +8785,15 @@
           "type": "integer",
           "minimum": 0
         },
+        "target_faces": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The face count the collapse aimed at (target_faces, or faces_before x ratio)."
+        },
+        "target_reached": {
+          "type": "boolean",
+          "description": "skin_aware only: faces_after <= target_faces (tolerance 0 triangles; the collapse stops only when no edge is left that keeps the mesh valid). False adds a line to warnings. External remeshers aim at the count rather than hit it, so they get no verdict."
+        },
         "verts_before": {
           "type": "integer",
           "minimum": 0
@@ -9721,6 +9801,21 @@
             "type": "integer"
           }
         },
+        "iou_target_pct": {
+          "type": "number",
+          "description": "The silhouette_iou_pct warn bound of profiles/thresholds.json (75), so a reached fit is one score does not flag."
+        },
+        "target_reached": {
+          "type": "boolean",
+          "description": "mean_iou_after_pct >= iou_target_pct. False adds a silhouette-fit line to warnings."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "symmetry_warnings plus the fit verdict line."
+        },
         "matched_source_frames": {
           "type": "array",
           "items": {
@@ -10028,8 +10123,30 @@
               },
               "pitch_delta_deg": {
                 "type": "number"
+              },
+              "target_reached": {
+                "type": "boolean",
+                "description": "shift_after_px <= shift_target_px and iou_after_pct >= iou_target_pct."
               }
             }
+          }
+        },
+        "target_reached": {
+          "type": "boolean",
+          "description": "Every panel reached; each one that did not adds a calibrate-camera line to warnings."
+        },
+        "shift_target_px": {
+          "type": "number",
+          "description": "The silhouette_shift_px warn bound of profiles/thresholds.json (10), so a reached panel is one score does not flag."
+        },
+        "iou_target_pct": {
+          "type": "number",
+          "description": "The silhouette_iou_pct warn bound of profiles/thresholds.json (75)."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         },
         "mean_iou_before_pct": {
@@ -14530,7 +14647,7 @@
           "unreachable_deficit_m": {
             "type": "number",
             "minimum": 0,
-            "description": "Present only when the goal lay out of the chain's reach on some weighted frame: how far past full extension (or inside the fold limit |upper - lower|) it was, at most. The chain is clamped there (no bone stretch) and a line is added to the result warnings. max_error_m alone is no verdict: a later look_at or ease blend also moves the chain end off a reachable goal."
+            "description": "Present only when the goal lay out of the chain's reach on some weighted frame: how far past full extension (or inside the fold limit |upper - lower|) it was, at most, in model units (metres on a metre rig; 1e-9 slack). The chain is clamped there (no bone stretch) and a line is added to the result warnings. max_error_m alone is no verdict: a later look_at or ease blend also moves the chain end off a reachable goal."
           },
           "unreachable_frames": {
             "type": "string",

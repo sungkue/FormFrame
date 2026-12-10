@@ -112,6 +112,24 @@ pub struct Physics {
     // `advance` calls and the seconds spent in them, for the cost report
     steps: usize,
     sim_s: f64,
+    guards: Guards,
+}
+/// What the guards overrode on one step.
+#[derive(Default)]
+struct Held {
+    capped: bool,
+    speed: bool,
+    reset: bool,
+}
+/// 120 Hz steps on which a guard overrode the spring math.
+#[derive(Clone, Copy, Default)]
+struct Guards {
+    /// a spring sat at its displacement cap (chain link leaf x (1.8 + 0.4 per link), cloth 2x max)
+    capped_steps: usize,
+    /// an anchor moved faster than the 18 m/s (chain) or 25 m/s (cloth) the springs are driven by
+    speed_capped_steps: usize,
+    /// an anchor jumped more than 3 m in one step (a cut or teleport), so its springs restarted at rest
+    reset_steps: usize,
 }
 fn ramp(a: f64, b: f64, v: f64) -> f64 {
     crate::timeline::smoothstep(((v - a) / (b - a).max(1e-10)).clamp(0., 1.))
@@ -230,7 +248,7 @@ impl Cloth {
             yaw_max: opt(c, "YawRateMax", 30., 0., 100.)?,
         })
     }
-    fn advance(&mut self, w: &World, p: M, wind: V, s: &mut State) {
+    fn advance(&mut self, w: &World, p: M, wind: V, s: &mut State, held: &mut Held) {
         let [h, el, hl, er, hr] = self.ids;
         let wp = |i: usize| p.pt(w[i].1);
         let pts = [wp(h), wp(el).lerp(wp(hl), 0.65), wp(er).lerp(wp(hr), 0.65)];
@@ -243,7 +261,9 @@ impl Cloth {
         {
             for i in 0..3 {
                 let k = i.min(1);
-                let mut v = cap((pts[i] - prev[i]) * (1. / DT), 25.);
+                let raw = (pts[i] - prev[i]) * (1. / DT);
+                held.speed |= raw.len() > 25.;
+                let mut v = cap(raw, 25.);
                 if i == 0 {
                     v.1 *= 0.5;
                 }
@@ -257,6 +277,7 @@ impl Cloth {
                 );
                 self.vel[i] = v;
                 if self.spring[i].u.len() > 2. * self.max[k] {
+                    held.capped = true;
                     self.spring[i].u = cap(self.spring[i].u, 2. * self.max[k]);
                     self.spring[i].du = V::default();
                 }
@@ -273,6 +294,7 @@ impl Cloth {
             );
             self.rate = rate;
         } else {
+            held.reset |= self.prev.is_some();
             self.vel = [V::default(); 3];
             self.spring = [Spring::default(); 3];
             self.twist = Spring::default();
@@ -371,6 +393,7 @@ impl Physics {
             state: State::default(),
             steps: 0,
             sim_s: 0.0,
+            guards: Guards::default(),
         })
     }
     pub fn active(&self) -> bool {
@@ -418,9 +441,12 @@ impl Physics {
     pub fn advance(&mut self, t: f64, w: &World, p: M) {
         let started = std::time::Instant::now();
         self.state.u.clear();
+        let mut held = Held::default();
         for c in &mut self.chains {
             let probe = p.pt(w[c.anchor].pt(c.probe));
             let delta = c.prev.map(|v| probe - v);
+            held.speed |= delta.is_some_and(|d| d.len() > 18. * DT);
+            held.reset |= delta.is_some_and(|d| d.len() > 3.);
             let v = delta.map_or(V::default(), |d| cap(d * (1. / DT), 18.));
             for (i, link) in c.links.iter_mut().enumerate() {
                 let s = &mut link.spring;
@@ -441,6 +467,7 @@ impl Physics {
                     );
                     let max = c.leaf * (1.8 + i * 0.4);
                     if s.u.len() > max {
+                        held.capped = true;
                         s.u = cap(s.u, max);
                         s.du = s.du * 0.5;
                     }
@@ -457,8 +484,12 @@ impl Physics {
             };
         }
         if let Some(c) = &mut self.cloth {
-            c.advance(w, p, self.wind, &mut self.state);
+            c.advance(w, p, self.wind, &mut self.state, &mut held);
         }
+        let g = &mut self.guards;
+        g.capped_steps += usize::from(held.capped);
+        g.speed_capped_steps += usize::from(held.speed);
+        g.reset_steps += usize::from(held.reset);
         self.steps += 1;
         self.sim_s += started.elapsed().as_secs_f64();
     }
@@ -496,10 +527,13 @@ impl Physics {
             }
         }
     }
-    pub fn apply_to_local_pose(&self, s: &State, m: &Model, pose: &mut [Tr]) -> usize {
+    /// Turns the chain bones of `pose` by the spring state: (bones turned, links skipped for a
+    /// non-finite state, which keep their animated pose).
+    pub fn apply_to_local_pose(&self, s: &State, m: &Model, pose: &mut [Tr]) -> (usize, usize) {
         let mut w = m.world(pose);
         let mut shifts = s.u.iter();
         let mut modified = std::collections::BTreeSet::new();
+        let mut nonfinite = 0;
         for c in &self.chains {
             for (i, l) in c.links.iter().enumerate() {
                 let origin = w[l.id].1;
@@ -513,7 +547,11 @@ impl Physics {
                     continue;
                 }
                 let tip = axis + u;
-                if !tip.len().is_finite() || tip.len() < 1e-10 || !axis.len().is_finite() {
+                if !tip.len().is_finite() || !axis.len().is_finite() {
+                    nonfinite += 1;
+                    continue;
+                }
+                if tip.len() < 1e-10 {
                     continue;
                 }
                 let q = Q::arc(axis, tip);
@@ -528,7 +566,7 @@ impl Physics {
                 }
             }
         }
-        modified.len()
+        (modified.len(), nonfinite)
     }
     pub fn cloth(&self, s: &State, mid: usize, w: &World, p: M, verts: &mut [V]) -> bool {
         let Some(c) = &self.cloth else { return false };
@@ -657,15 +695,18 @@ impl Physics {
         skirt_bones: &[usize],
         sleeve_l: &[usize],
         sleeve_r: &[usize],
-    ) -> usize {
+    ) -> (usize, usize) {
         if self.cloth.is_none() {
-            return 0;
+            return (0, 0);
         }
-        let clamp_turn = |m: &Model, pose: &mut [Tr], bone: usize, q: Q| {
+        // (bones turned, turns held at 45 deg)
+        let mut clamped = 0;
+        let mut clamp_turn = |m: &Model, pose: &mut [Tr], bone: usize, q: Q| {
             let mut q = q.unit();
             let ang = 2.0 * q.1.clamp(-1.0, 1.0).acos();
             let max_rad = 45.0_f64.to_radians();
             if ang > max_rad && ang > 1e-8 {
+                clamped += 1;
                 q = Q::default().slerp(q, max_rad / ang);
             }
             let w = m.world(pose);
@@ -693,7 +734,7 @@ impl Physics {
                 }
             }
         }
-        modified.len()
+        (modified.len(), clamped)
     }
 }
 
@@ -764,9 +805,11 @@ pub fn bake_clip(m: &Model, poses: &mut [Vec<Tr>], fps: f64, spec: &J) -> R<(J, 
         cloth_bones_set.insert(b);
     }
 
+    let (mut posed, mut nonfinite, mut clamped, mut reset_frames) = (0, 0, 0, vec![]);
     for (f, pose) in poses.iter_mut().enumerate() {
         let t = f as f64 / fps;
         let last = (t * 120.0 + 1e-10).floor() as usize;
+        let resets = physics.guards.reset_steps;
         while tick <= last {
             let time = tick as f64 * DT;
             let driven = sample_pose_slice(&input_poses, time, fps);
@@ -774,17 +817,47 @@ pub fn bake_clip(m: &Model, poses: &mut [Vec<Tr>], fps: f64, spec: &J) -> R<(J, 
             physics.advance(time, &world, ident);
             tick += 1;
         }
+        if physics.guards.reset_steps > resets {
+            reset_frames.push(f);
+        }
         let state = physics.snapshot();
-        physics.apply_to_local_pose(&state, m, pose);
-        physics.bake_cloth_to_local_pose(&state, m, pose, &skirt_bones, &sleeve_l, &sleeve_r);
+        let (turned, skipped) = physics.apply_to_local_pose(&state, m, pose);
+        let (cloth_turned, held) =
+            physics.bake_cloth_to_local_pose(&state, m, pose, &skirt_bones, &sleeve_l, &sleeve_r);
+        posed += turned + cloth_turned;
+        nonfinite += skipped;
+        clamped += held;
     }
-
+    if nonfinite > 0 {
+        warnings.push(format!(
+            "bake_physics: {nonfinite} chain bone frames had a non-finite spring state and kept their animated pose; check the clip for a zero-length or NaN bone and lower Hz or Inertia"
+        ));
+    }
+    if !reset_frames.is_empty() {
+        warnings.push(format!(
+            "bake_physics: an anchor jumped more than 3 m within one 120 Hz step on frames {}, so its springs restarted at rest there (a cut or teleport in the clip); bake each side of the cut separately",
+            crate::gate::merge_frames(&reset_frames)
+        ));
+    }
+    let g = physics.guards;
     Ok((
         obj([
             ("spring_bones", num(spring_bones_set.len())),
             ("cloth_bones", num(cloth_bones_set.len())),
             ("ticks_120hz", num(tick)),
             ("warmup_s", J::Num(warmup_s)),
+            ("stable", J::Bool(nonfinite == 0)),
+            ("posed_bone_frames", num(posed)),
+            (
+                "guards",
+                obj([
+                    ("capped_steps", num(g.capped_steps)),
+                    ("speed_capped_steps", num(g.speed_capped_steps)),
+                    ("reset_steps", num(g.reset_steps)),
+                    ("nonfinite_bone_frames", num(nonfinite)),
+                    ("cloth_clamped_bone_frames", num(clamped)),
+                ]),
+            ),
         ]),
         warnings,
     ))

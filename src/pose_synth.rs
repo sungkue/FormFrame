@@ -1,7 +1,7 @@
 use crate::{
     R, fail,
     json::*,
-    kinematics::{axis, ik, pole_local, range, turn, vec3, weight},
+    kinematics::{ReachMiss, axis, ik, pole_local, range, reach_deficit, turn, vec3, weight},
     math::*,
     model::{Model, World, side},
     timeline::{ease, smoothstep},
@@ -285,9 +285,10 @@ struct IkGoalSpec {
     weight: f64,
 }
 
-fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
+/// Solves `g` in place and returns how far its goal lay out of the chain's reach (0 at weight 0).
+fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) -> f64 {
     if g.weight <= 0.0 {
-        return;
+        return 0.;
     }
     let [a, b, c] = g.bones;
     let w0 = m.world(pose);
@@ -308,6 +309,8 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
         }
     };
 
+    // the soft clamp keeps the solved chain just inside reach, so judge the goal before it
+    let mut deficit = reach_deficit(w0[a].1, w0[b].1, w0[c].1, g.goal);
     if g.tip_offset.len() <= 1e-8 {
         let target = clamp_goal(&w0, g.goal);
         ik(m, pose, g.bones, target, pole, true);
@@ -315,7 +318,9 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
         for _ in 0..4 {
             let w = m.world(pose);
             let cur_tip = w[c].pt(g.tip_offset);
-            let wrist_goal = clamp_goal(&w, g.goal - (cur_tip - w[c].1));
+            let raw = g.goal - (cur_tip - w[c].1);
+            deficit = reach_deficit(w[a].1, w[b].1, w[c].1, raw);
+            let wrist_goal = clamp_goal(&w, raw);
             ik(m, pose, g.bones, wrist_goal, pole, true);
             let w2 = m.world(pose);
             let tip_dir = w2[c].pt(g.tip_offset) - w2[c].1;
@@ -330,6 +335,7 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
     for (&id, old_q) in g.bones.iter().zip(prev) {
         pose[id].q = old_q.slerp(pose[id].q, g.weight);
     }
+    deficit
 }
 
 fn parse_ik_spec(m: &Model, roles: &RigRoles, rest_world: &World, spec: &J) -> R<IkGoalSpec> {
@@ -411,7 +417,8 @@ pub fn synthesize(
     base_poses: Option<&[Vec<Tr>]>,
     j: &J,
     fps: f64,
-) -> R<(Vec<Vec<Tr>>, usize)> {
+    warnings: &mut Vec<J>,
+) -> R<(Vec<Vec<Tr>>, usize, Vec<J>)> {
     let _ = fps;
     let items = j["keyposes"].list()?;
     if items.is_empty() {
@@ -428,7 +435,7 @@ pub fn synthesize(
         frame: usize,
         pose: Vec<Tr>,
         curve: J,
-        iks: Vec<IkGoalSpec>,
+        iks: Vec<(IkGoalSpec, ReachMiss)>,
     }
 
     let mut parsed_keys: Vec<(&J, usize)> = Vec::with_capacity(items.len());
@@ -501,8 +508,9 @@ pub fn synthesize(
         let mut iks = Vec::new();
         for ik_j in entry["ik"].list()? {
             let goal_spec = parse_ik_spec(m, &roles, &rest_world, ik_j)?;
-            solve_ik_goal(m, &mut pose, &goal_spec);
-            iks.push(goal_spec);
+            let mut miss = ReachMiss::default();
+            miss.add(f, solve_ik_goal(m, &mut pose, &goal_spec));
+            iks.push((goal_spec, miss));
         }
 
         let _ = eval_action_curve(&entry["curve"], 0.5)?;
@@ -530,9 +538,8 @@ pub fn synthesize(
         *slot = last_pose.clone();
     }
 
-    for pair in built_keys.windows(2) {
-        let ka = &pair[0];
-        let kb = &pair[1];
+    for k in 1..built_keys.len() {
+        let [ka, kb] = built_keys.get_disjoint_mut([k - 1, k]).unwrap();
         let span = (kb.frame - ka.frame) as f64;
         for (f, pose_slot) in poses
             .iter_mut()
@@ -554,8 +561,8 @@ pub fn synthesize(
                 .collect();
 
             // Re-solve IK along interpolated goal for any chain keyed in both endpoints
-            for ia in &ka.iks {
-                if let Some(ib) = kb.iks.iter().find(|x| x.bones == ia.bones) {
+            for (ia, miss) in &mut ka.iks {
+                if let Some((ib, _)) = kb.iks.iter().find(|x| x.0.bones == ia.bones) {
                     let interp = IkGoalSpec {
                         bones: ia.bones,
                         goal: ia.goal + (ib.goal - ia.goal) * s,
@@ -564,7 +571,7 @@ pub fn synthesize(
                         pole_parent: ib.pole_parent.or(ia.pole_parent),
                         weight: ia.weight + (ib.weight - ia.weight) * u,
                     };
-                    solve_ik_goal(m, &mut pose, &interp);
+                    miss.add(f, solve_ik_goal(m, &mut pose, &interp));
                 }
             }
             *pose_slot = pose;
@@ -573,7 +580,20 @@ pub fn synthesize(
 
     // Touch range so clip_edit helpers stay clean even when unused elsewhere
     let _ = range(&J::Null, n);
-    Ok((poses, n))
+    let mut report = vec![];
+    for (k, key) in built_keys.iter().enumerate() {
+        for (i, (g, miss)) in key.iks.iter().enumerate() {
+            let mut row = obj([
+                ("keypose", num(k)),
+                ("frame", num(key.frame)),
+                ("bones", arr(g.bones.map(|b| st(&m.names[b])))),
+            ]);
+            let what = format!("keyposes[{k}].ik[{i}]");
+            warnings.extend(miss.report(&mut row, &what).map(|w| st(&w)));
+            report.push(row);
+        }
+    }
+    Ok((poses, n, report))
 }
 
 #[cfg(test)]
