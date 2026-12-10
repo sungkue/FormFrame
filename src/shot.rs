@@ -3178,13 +3178,21 @@ fn views_of<'a>(
         })
         .collect()
 }
-pub fn batch_path(j: &J, folder: &Path, id: &str) -> PathBuf {
+/// What a shot writes: one PNG still with `frame`, a directory of PNGs for png_seq, otherwise MP4.
+pub(crate) fn output_ext(j: &J) -> Option<&'static str> {
     if j["frame"] != J::Null {
-        folder.join("sheets").join(format!("{id}.png"))
+        Some("png")
     } else if j["format"].s().ok() == Some("png_seq") {
-        folder.join("sheets").join(id)
+        None
     } else {
-        folder.join("video").join(format!("{id}.mp4"))
+        Some("mp4")
+    }
+}
+pub fn batch_path(j: &J, folder: &Path, id: &str) -> PathBuf {
+    match output_ext(j) {
+        Some("mp4") => folder.join("video").join(format!("{id}.mp4")),
+        Some(ext) => folder.join("sheets").join(format!("{id}.{ext}")),
+        None => folder.join("sheets").join(id),
     }
 }
 fn path(out: &Path, name: &str, i: usize) -> R<PathBuf> {

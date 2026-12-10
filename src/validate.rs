@@ -439,6 +439,11 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     }
     let coordinator = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch));
     fields(j, spec, &schema["$defs"], op, allow_refs || coordinator)?;
+    output_extension(
+        op,
+        found.as_ref().and_then(|o| o.batch_product(&j["mode"])).map(|p| p.1),
+        j,
+    )?;
     if let Some(check) = def.and_then(|d| d.check) {
         check(j)?;
     }
@@ -475,6 +480,96 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     }
     Ok(())
 }
+/// The output path must name what the op writes; a shot never guesses a frame or a format.
+fn output_extension(op: &str, product_ext: Option<&str>, j: &J) -> R<()> {
+    let Ok(out) = j["output"].s() else {
+        return Ok(());
+    };
+    if out.starts_with('@') || (op == "shot" && crate::shot::tracks_only(j)) {
+        return Ok(());
+    }
+    let ext = Path::new(out)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    if op != "shot" {
+        return match product_ext {
+            Some(want) if ext.as_deref() != Some(want) => fail(&format!(
+                "{op}: output '{out}' must end in .{want}; {op} writes a .{want} file"
+            )),
+            _ => Ok(()),
+        };
+    }
+    if j["frame"] != J::Null && j["format"] != J::Null {
+        return fail(&format!(
+            "shot: \"frame\" renders one still but \"format\":{} renders video; remove \"format\" for one .png still, or remove \"frame\"",
+            j["format"].dump()
+        ));
+    }
+    match (crate::shot::output_ext(j), ext.as_deref()) {
+        (Some(want), Some(got)) if want == got => Ok(()),
+        (None, None) => Ok(()),
+        (Some("png"), _) => fail(&format!(
+            "output '{out}' must end in .png: \"frame\" renders one still; remove \"frame\" for video (.mp4, or \"format\":\"png_seq\" with a directory)"
+        )),
+        (Some(_), Some("png")) => fail(&format!(
+            "output '{out}' is a still image but no frame was given: add \"frame\": N for one still, or use .mp4 / \"format\":\"png_seq\" for video"
+        )),
+        (Some(_), _) => fail(&format!(
+            "output '{out}' must end in .mp4 for video: use .mp4, add \"frame\": N with a .png path for one still, or \"format\":\"png_seq\" with a directory"
+        )),
+        (None, Some(_)) => fail(&format!(
+            "output '{out}' has a file extension but \"format\":\"png_seq\" writes a directory of rgb_NNNN.png frames: drop the extension, or use \"frame\": N with .png for one still"
+        )),
+    }
+}
+/// Particle fields that only one kind reads (src/vfx.rs); other kinds would silently ignore them.
+fn particle_kind_fields(e: &J) -> R<()> {
+    const ONLY: [(&[&str], &[&str]); 5] = [
+        (&["smoke", "ink_puff"], &["alpha_erosion"]),
+        (&["ink_puff"], &["ink_edge"]),
+        (&["decal"], &["rotation_deg", "spin_deg_s"]),
+        (
+            &["bolt"],
+            &[
+                "target",
+                "length",
+                "branches",
+                "sub_branches",
+                "jitter",
+                "flicker_hz",
+                "min_px_width",
+                "taper_over_life",
+                "sway_amp",
+                "sway_hz",
+            ],
+        ),
+        (
+            &["mesh"],
+            &[
+                "model",
+                "scale_range",
+                "spin_deg",
+                "floor_mode",
+                "splat_scale",
+                "bounce",
+                "align_velocity",
+                "unlit",
+            ],
+        ),
+    ];
+    let kind = e["kind"].s().unwrap_or("");
+    for (kinds, keys) in ONLY {
+        if let Some(k) = keys.iter().find(|&&k| e[k] != J::Null)
+            && !kinds.contains(&kind)
+        {
+            return fail(&format!(
+                "vfx particle kind '{kind}' ignores '{k}' (read only by kind {}); remove it",
+                kinds.join(" or ")
+            ));
+        }
+    }
+    Ok(())
+}
 pub(crate) fn shot_rules(j: &J) -> R<()> {
     let reg = crate::ext::current();
     if let Some(r) = reg.as_ref() {
@@ -502,6 +597,7 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
         if e["kind"].s().ok() == Some("mesh") && e["model"] == J::Null {
             return fail("mesh particle requires model");
         }
+        particle_kind_fields(e)?;
         for sub in e["sub_emitters"].list()? {
             let child = &sub["emitter"];
             if [
@@ -535,6 +631,7 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
                     "sub_emitter emitter cannot use texture, model, mesh, erosion_map, back_texture or custom_shader",
                 );
             }
+            particle_kind_fields(child)?;
             if sub["count"].opt_u(child["count"].opt_u(24)?)? > 256 {
                 return fail("sub_emitter count must be at most 256");
             }
@@ -765,6 +862,99 @@ mod tests {
         )
         .unwrap();
         assert!(request(&bad_bw).is_err());
+    }
+
+    fn shot(extra: &str) -> J {
+        parse(format!(r#"{{"op":"shot","model":"actor.glb"{extra}}}"#).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn shot_output_extension_must_match_frame_and_format() {
+        for (extra, needle) in [
+            (r#","output":"s1.png""#, r#"add "frame": N"#),
+            (r#","output":"s1.mp4","frame":3"#, "must end in .png"),
+            (r#","output":"s1.glb""#, "must end in .mp4"),
+            (r#","output":"seq.png","format":"png_seq""#, "drop the extension"),
+            (r#","output":"s1.png","frame":0,"format":"png_seq""#, "remove \"format\""),
+            (r#","output":"s1.mp4","frame":0,"format":"mp4""#, "remove \"format\""),
+        ] {
+            let err = request(&shot(extra)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        for extra in [
+            r#","output":"s1.png","frame":0"#,
+            r#","output":"S1.PNG","frame":0"#,
+            r#","output":"clip.mp4""#,
+            r#","output":"clip.mp4","format":"mp4""#,
+            r#","output":"seq","format":"png_seq""#,
+            r#","passes":[],"camera_out":"cam.json","output":"ignored.png""#,
+        ] {
+            assert!(request(&shot(extra)).is_ok(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn op_output_extension_must_match_the_file_it_writes() {
+        for (op, want) in [
+            ("edit", ".mp4"),
+            ("reference", ".png"),
+            ("overlay", ".png"),
+            ("sheet", ".png"),
+            ("motion-sheet", ".png"),
+            ("compare", ".mp4"),
+            ("trails", ".png"),
+            ("clip-edit", ".glb"),
+            ("calibrate-camera", ".json"),
+        ] {
+            let mut job = crate::discovery::template(Some(op), true).unwrap();
+            assert!(job["output"].s().unwrap().ends_with(want), "{op} template");
+            job["output"] = st("out.gif");
+            let err = request_template(&job).unwrap_err().to_string();
+            assert!(err.contains(&format!("must end in {want}")), "{op}: {err}");
+        }
+    }
+
+    #[test]
+    fn nested_objects_reject_unknown_fields() {
+        let clip_edit = |extra: &str| {
+            let mut j = crate::discovery::template(Some("clip-edit"), true).unwrap();
+            for (k, v) in parse(extra.as_bytes()).unwrap().obj().unwrap() {
+                j[k.as_str()] = v.clone();
+            }
+            request_template(&j)
+        };
+        for (extra, needle) in [
+            (r#"{"bake_physics":{"spring_chains":[{"Bones":["a"],"hz":9}]}}"#, "'Hz'"),
+            (r#"{"bake_physics":{"cloth_sway":{"material":"m","SkirtHZ":3}}}"#, "'SkirtHz'"),
+            (r#"{"layer":{"clip":"Idle","bones":["chest"],"weigth":0.3}}"#, "'weight'"),
+            (r#"{"deltas":[{"bone":"a","from_frame":0,"to_frame":3,"ease_in":5}]}"#, "'ease_in_f'"),
+        ] {
+            let err = clip_edit(extra).unwrap_err().to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        // the physics reader takes both spellings of the bone list, in shot and clip-edit
+        assert!(clip_edit(r#"{"bake_physics":{"spring_chains":[{"bones":["a"],"Hz":3}]}}"#).is_ok());
+        let spring = r#","output":"s.png","frame":0,"spring_chains":[{"bones":["a"]}]"#;
+        assert!(request(&shot(spring)).is_ok());
+    }
+
+    #[test]
+    fn particle_fields_of_other_kinds_are_rejected() {
+        let particle = |p: &str| {
+            request(&shot(&format!(
+                r#","output":"s.png","frame":0,"vfx_particles":[{{"pos":[0,1,0],{p}}}]"#
+            )))
+        };
+        for p in [
+            r#""kind":"sparks","floor_mode":"bounce""#,
+            r#""kind":"sparks","alpha_erosion":0.4"#,
+            r#""kind":"dust","sub_emitters":[{"on":"expire","emitter":{"kind":"embers","ink_edge":0.5}}]"#,
+        ] {
+            let err = particle(p).unwrap_err().to_string();
+            assert!(err.contains("ignores"), "{p}: {err}");
+        }
+        assert!(particle(r#""kind":"smoke","alpha_erosion":0.4"#).is_ok());
+        assert!(particle(r#""kind":"mesh","model":"rock.glb","floor_mode":"bounce""#).is_ok());
     }
 
     #[test]
