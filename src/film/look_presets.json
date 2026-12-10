@@ -245,6 +245,7 @@
   "cine_golden_hour": {
     "defaults": {
       "quality": "high",
+      "ssaa": 1,
       "lighting": "dramatic",
       "shading": "smooth",
       "tonemap": true,
@@ -263,11 +264,11 @@
       "lens": {
         "motion_blur": {"shutter": 1.0, "samples": 16, "max_px": 48.0},
         "halation": 0.085,
-        "distortion": 0.065,
+        "distortion": 0.035,
         "anamorphic_streaks": 0.085,
         "anamorphic_ghosts": 0.014,
         "dof_anamorphic": 0.60,
-        "edge_blur": 8.5,
+        "edge_blur": 3.5,
         "grade": {
           "split_tone": true,
           "warm_highlights": [1.045, 1.0, 0.91],
@@ -295,6 +296,7 @@
   "cine_anamorphic": {
     "defaults": {
       "quality": "high",
+      "ssaa": 1,
       "lighting": "dramatic",
       "shading": "smooth",
       "tonemap": true,
@@ -313,11 +315,11 @@
       "lens": {
         "motion_blur": {"shutter": 1.0, "samples": 16, "max_px": 56.0},
         "halation": 0.095,
-        "distortion": 0.085,
+        "distortion": 0.045,
         "anamorphic_streaks": 0.14,
         "anamorphic_ghosts": 0.024,
         "dof_anamorphic": 0.58,
-        "edge_blur": 10.5,
+        "edge_blur": 4.5,
         "grade": {
           "split_tone": true,
           "warm_highlights": [1.03, 1.0, 0.94],
@@ -334,6 +336,7 @@
   "cine_storm": {
     "defaults": {
       "quality": "high",
+      "ssaa": 1,
       "lighting": "dramatic",
       "shading": "smooth",
       "tonemap": true,
@@ -352,11 +355,11 @@
       "lens": {
         "motion_blur": {"shutter": 1.25, "samples": 16, "max_px": 64.0},
         "halation": 0.06,
-        "distortion": 0.05,
+        "distortion": 0.03,
         "anamorphic_streaks": 0.07,
         "anamorphic_ghosts": 0.012,
         "dof_anamorphic": 0.65,
-        "edge_blur": 7.0,
+        "edge_blur": 3.5,
         "grade": {
           "split_tone": true,
           "warm_highlights": [1.01, 1.0, 0.96],
@@ -386,6 +389,7 @@
   "cine_epic_exterior": {
     "defaults": {
       "quality": "high",
+      "ssaa": 1,
       "lighting": "dramatic",
       "shading": "smooth",
       "tonemap": true,
@@ -431,11 +435,11 @@
       "lens": {
         "motion_blur": {"shutter": 1.0, "samples": 16, "max_px": 48.0},
         "halation": 0.085,
-        "distortion": 0.065,
+        "distortion": 0.035,
         "anamorphic_streaks": 0.085,
         "anamorphic_ghosts": 0.014,
         "dof_anamorphic": 0.60,
-        "edge_blur": 8.5,
+        "edge_blur": 3.5,
         "grade": {
           "split_tone": true,
           "warm_highlights": [1.045, 1.0, 0.91],
