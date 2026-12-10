@@ -305,9 +305,7 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
         out["camera"] = camera.clone();
     }
     if let Some(stage) = scene.auto.stage {
-        // the start camera sizes the exterior sun and haze (`Film::set_exterior`)
-        let d = views[0].eye - views[0].target;
-        out["stage"] = stage.entry(d.len(), d.0.atan2(d.2).to_degrees());
+        out["stage"] = stage.entry();
     }
     (out != obj([])).then_some(out)
 }
