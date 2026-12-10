@@ -84,7 +84,7 @@ impl ProbeReport {
     pub fn is_ok(&self) -> bool {
         self.violations.is_empty()
     }
-    /// Silent pass: `{"probe":"ok"}`; otherwise violation codes plus at most 2 patches.
+    /// Silent pass: `{"probe":"ok"}`; otherwise `{"probe":{CODE: score}}` plus at most 2 patches when there are any.
     pub fn to_json(&self) -> J {
         if self.is_ok() {
             return obj([("probe", st("ok"))]);
@@ -92,10 +92,11 @@ impl ProbeReport {
         let patch = |p: &SuggestedPatch| {
             obj([("param", st(&p.param)), ("from", J::Num(p.from as f64)), ("to", J::Num(p.to as f64)), ("reason", st(&p.reason))])
         };
-        obj([
-            ("probe", arr(self.violations.iter().map(|v| st(v.code)))),
-            ("suggested_patches", arr(self.suggested_patches.iter().take(2).map(patch))),
-        ])
+        let mut out = obj([("probe", J::Obj(self.violations.iter().map(|v| (v.code.to_owned(), J::Num(v.score as f64))).collect()))]);
+        if !self.suggested_patches.is_empty() {
+            out["suggested_patches"] = arr(self.suggested_patches.iter().take(2).map(patch));
+        }
+        out
     }
 }
 
