@@ -2011,10 +2011,43 @@ fn operation(j: &J) -> R<Operation> {
     Ok(Operation::Simplify)
 }
 
+fn sdf_resolution(j: &J) -> R<usize> {
+    j["sdf_resolution"].opt_u(56)
+}
+/// Polish work is the SDF grid: up to `sdf_resolution` voxels per axis for each part that is
+/// filleted through it (`sdf_parts: None` in a dry run counts one).
+fn polish_cost(sdf_res: usize, sdf_parts: Option<usize>, sim_s: Option<f64>) -> J {
+    let voxels = sdf_res.pow(3);
+    crate::cost::entry(
+        &[
+            ("voxels_per_part", num(voxels)),
+            ("sdf_parts", sdf_parts.map_or(J::Null, num)),
+        ],
+        (voxels * sdf_parts.unwrap_or(1)) as f64,
+        "voxels",
+        &[("sdf_resolution", 0.125)],
+        sim_s,
+    )
+}
+/// Dry-run cost: only `mode: sdf_fillet` sends parts through the SDF before the model is seen;
+/// `part_rules` may still route some elsewhere, so the part count stays unknown.
+pub(crate) fn estimate_cost(j: &J) -> Option<J> {
+    let polish = matches!(operation(j), Ok(Operation::Polish));
+    if !polish || j["mode"].s().ok() != Some("sdf_fillet") {
+        return None;
+    }
+    Some(polish_cost(sdf_resolution(j).ok()?, None, None))
+}
 pub fn execute(m: &Model, j: &J) -> R<J> {
-    match operation(j)? {
-        Operation::Simplify => return crate::mesh_simplify::execute(m, j),
-        Operation::Polish => {}
+    let started = std::time::Instant::now();
+    if let Operation::Simplify = operation(j)? {
+        let mut result = crate::mesh_simplify::execute(m, j)?;
+        let faces: usize = m.meshes.iter().map(|s| s.triangles.len()).sum();
+        let sim_s = started.elapsed().as_secs_f64();
+        let counts = [("faces_before", num(faces))];
+        let cost = crate::cost::entry(&counts, faces as f64, "faces", &[], Some(sim_s));
+        crate::cost::attach(&mut result, vec![("mesh_simplify", cost)]);
+        return Ok(result);
     }
     if m.meshes.is_empty() {
         return fail("mesh-polish requires a model with at least one mesh primitive");
@@ -2037,7 +2070,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         Some(r)
     };
-    let sdf_res = j["sdf_resolution"].opt_u(56)?;
+    let sdf_res = sdf_resolution(j)?;
     let taubin_iters = j["taubin_iters"].opt_u(4)?;
     if !(24..=128).contains(&sdf_res) || taubin_iters > 12 {
         return fail("mesh-polish sdf_resolution must be 24..=128 and taubin_iters <= 12");
@@ -2187,6 +2220,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let mut grooves_applied = 0usize;
     let mut faces_before = 0usize;
     let mut faces_after = 0usize;
+    let mut sdf_parts = 0usize;
 
     for (node_idx, meshes) in group {
         let mid = m.doc["nodes"].items()?[node_idx]["mesh"].u()?;
@@ -2368,6 +2402,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 } else {
                     format!("node_{node_idx}_prim_{pi}")
                 };
+                sdf_parts += usize::from(used_algo == "sdf_fillet");
                 part_reports.push(obj([
                     ("part", st(&label)),
                     ("algorithm", st(used_algo)),
@@ -2480,18 +2515,24 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         sliver * 100.0,
         grooves_applied
     );
+    let with_cost = |mut result: J| {
+        let sim_s = started.elapsed().as_secs_f64();
+        let cost = polish_cost(sdf_res, Some(sdf_parts), Some(sim_s));
+        crate::cost::attach(&mut result, vec![("mesh_polish", cost)]);
+        result
+    };
 
     if j["compact"] == J::Bool(true) {
-        return Ok(obj([
+        return Ok(with_cost(obj([
             ("ok", J::Bool(true)),
             ("op", st("mesh-polish")),
             ("passed", J::Bool(passed)),
             ("summary", st(&summary)),
             ("output", st(&dst.to_string_lossy())),
-        ]));
+        ])));
     }
 
-    Ok(obj([
+    Ok(with_cost(obj([
         ("ok", J::Bool(true)),
         ("op", st("mesh-polish")),
         ("passed", J::Bool(passed)),
@@ -2507,7 +2548,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ("sliver_face_ratio", J::Num(sliver)),
         ("grooves_applied", num(grooves_applied)),
         ("parts", arr(part_reports)),
-    ]))
+    ])))
 }
 
 fn welded_fallback(mesh: &Mesh) -> TriMesh {

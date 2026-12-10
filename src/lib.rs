@@ -11,6 +11,7 @@ mod cli;
 mod clip_edit;
 mod constraints;
 pub mod contract_types;
+pub mod cost;
 pub mod discovery;
 mod dynamics;
 mod edit;

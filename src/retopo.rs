@@ -1542,6 +1542,7 @@ fn mesh_bone_axes(m: &Model, mesh: &Mesh, ws: &[crate::math::M]) -> BTreeMap<usi
 }
 
 pub fn execute(m: &Model, j: &J) -> R<J> {
+    let started = std::time::Instant::now();
     let mode = j["mode"].s().unwrap_or("skin_aware");
     let ratio = j["ratio"].opt_f(0.5)?;
     let protect = j["joint_protect"].opt_f(4.)?;
@@ -1717,7 +1718,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     } else {
         0.0
     };
-    Ok(obj([
+    let mut result = obj([
         ("faces_before", num(before)),
         ("faces_after", num(after)),
         ("verts_before", num(vb)),
@@ -1742,7 +1743,17 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ),
         ("mesh_health_before", health_before.to_json()),
         ("mesh_health", health_after.to_json()),
-    ]))
+    ]);
+    // simplification work follows the input faces; no job field scales it by a fixed ratio
+    let cost = crate::cost::entry(
+        &[("faces_before", num(before)), ("target_faces", num(goal))],
+        before as f64,
+        "faces",
+        &[],
+        Some(started.elapsed().as_secs_f64()),
+    );
+    crate::cost::attach(&mut result, vec![("retopo", cost)]);
+    Ok(result)
 }
 
 #[cfg(test)]
