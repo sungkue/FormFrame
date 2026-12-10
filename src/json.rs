@@ -149,8 +149,9 @@ impl J {
         self.encode(&mut s, false);
         s
     }
-    /// The text of a reply, read by an LLM: a non-integer at 6 significant digits in its shortest
-    /// form (`0.5`, `1.7e-6`), -0 as 0; an integer (id, frame, count, bytes) exact. Under an
+    /// The text of a reply, read by an LLM: a non-integer at 6 significant digits, never coarser than
+    /// 0.001 (a frame time or a far position keeps its value), in its shortest form (`0.5`,
+    /// `1.7e-6`), -0 as 0; an integer (id, frame, count, bytes) exact. Under an
     /// `adjusted` key every number stays exact, so a `got` never prints equal to its `used`.
     pub fn reply_text(&self) -> String {
         let mut s = String::new();
@@ -163,7 +164,8 @@ impl J {
             Self::Null => s.push_str("null"),
             Self::Bool(x) => s.push_str(if *x { "true" } else { "false" }),
             Self::Num(x) if round && x.fract() != 0. => {
-                let x: f64 = format!("{x:.5e}").parse().unwrap_or(*x);
+                let decimals = (5 - x.abs().log10().floor() as i32).max(3) as usize;
+                let x: f64 = format!("{x:.decimals$}").parse().unwrap_or(*x);
                 let (plain, sci) = (format!("{x}"), format!("{x:e}"));
                 s.push_str(if sci.len() < plain.len() { &sci } else { &plain })
             }

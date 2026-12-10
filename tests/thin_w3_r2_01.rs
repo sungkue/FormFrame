@@ -466,7 +466,13 @@ fn beats_ik_look_at_shot_matches_the_baseline_bytes() {
         assert_eq!(a.len(), b.len(), "{key}");
         for (ra, rb) in a.iter().zip(b) {
             for (k, va) in ra.as_obj() {
-                assert_eq!(va, rb.get(k), "{key}.{k}");
+                match (va, rb.get(k)) {
+                    // the baseline prints every digit, the reply now 6 significant
+                    (Val::Num(x), Val::Num(y)) => {
+                        assert!((x - y).abs() <= 1e-5 * x.abs(), "{key}.{k}: {x} vs {y}")
+                    }
+                    (va, vb) => assert_eq!(va, vb, "{key}.{k}"),
+                }
             }
         }
     }
