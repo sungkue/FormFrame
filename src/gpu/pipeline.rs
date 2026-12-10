@@ -879,6 +879,14 @@ struct UploadedMesh {
     paint: Option<GpuPaintDesc>,
     double_sided: bool,
     node: usize,
+    /// Buffer bytes, charged to the resident budget when cached.
+    gpu_bytes: usize,
+}
+
+/// One cached GPU asset of `WorkerState::resident`.
+enum Resident {
+    Mesh(UploadedMesh),
+    Tex(GLuint),
 }
 
 struct UploadedInstanceGroup {
@@ -1054,8 +1062,7 @@ struct WorkerState {
     targets: Option<Targets>,
     cloud_noise_3d: Option<GLuint>,
     shot: Option<ActiveShot>,
-    resident_meshes: ResidentGpuStore<UploadedMesh>,
-    resident_tex: ResidentGpuStore<GLuint>,
+    resident: ResidentGpuStore<Resident>,
 }
 
 impl WorkerState {
@@ -1169,7 +1176,28 @@ impl WorkerState {
                 vt.destroy(&self.gl);
             }
         }
+        // No shot draws now, so resident assets idle past FORMFRAME_CACHE_TTL_S, changed on disk,
+        // or least recently used past the byte budget can be freed.
+        // shortcut: an idle daemon keeps them until the next shot ends or begins.
+        let mut dropped = self
+            .resident
+            .evict(std::time::Instant::now(), resident_cache::cache_ttl());
+        dropped.extend(
+            self.resident
+                .trim(crate::system::cache_budget().gpu_resident),
+        );
+        for r in dropped {
+            Self::release(&self.gl, r);
+        }
+        self.resident.publish();
         Ok(trailing)
+    }
+
+    fn release(gl: &Gl, r: Resident) {
+        match r {
+            Resident::Mesh(m) => Self::free_mesh(gl, &m),
+            Resident::Tex(t) => gl.delete_texture(t),
+        }
     }
 
     fn ensure_cloud_noise_3d(&mut self) -> GLuint {
@@ -1318,6 +1346,11 @@ impl WorkerState {
             paint: sm.paint,
             double_sided: sm.double_sided,
             node: sm.node,
+            // pos+normal and uv0+uv1 per vertex, optional colour and shell data, index + blend index
+            gpu_bytes: n_verts * (24 + 16)
+                + if color_vbo != 0 { n_verts * 16 } else { 0 }
+                + if shell_vbo != 0 { n_verts * 32 } else { 0 }
+                + sm.indices.len() * 8,
         }
     }
 
@@ -1328,32 +1361,27 @@ impl WorkerState {
             self.ensure_pbo_size(setup.w * setup.h * 4);
         }
 
-        // GL-thread eviction of resident assets idle past FORMFRAME_CACHE_TTL_S or changed on disk.
-        // shortcut: runs only when a shot begins; an idle daemon keeps VRAM until the next shot.
         let now = std::time::Instant::now();
-        let ttl = resident_cache::cache_ttl();
-        for m in self.resident_meshes.evict(now, ttl) {
-            Self::free_mesh(&self.gl, &m);
-        }
-        for t in self.resident_tex.evict(now, ttl) {
-            self.gl.delete_texture(t);
-        }
-
         let mut gltf_tex = BTreeMap::new();
         for (actor_idx, tex_id, w, h, rgba, key) in &setup.gltf_textures {
             let upload = |gl: &Gl| Self::upload_rgba_tex(gl, *w, *h, rgba, [10497, 10497]);
             let entry = match key {
                 None => (upload(&self.gl), false),
-                Some(k) => match self.resident_tex.get(k, now) {
-                    Some(&t) => {
+                Some(k) => match self.resident.get(k, now) {
+                    Some(&Resident::Tex(t)) => {
                         resident_cache::record_hit();
                         (t, true)
                     }
-                    None => {
+                    _ => {
                         resident_cache::record_upload();
                         let t = upload(&self.gl);
-                        for old in self.resident_tex.insert(k.clone(), t, now) {
-                            self.gl.delete_texture(old);
+                        // RGBA8, no mipmaps
+                        let bytes = w * h * 4;
+                        for old in self
+                            .resident
+                            .insert(k.clone(), Resident::Tex(t), bytes, now)
+                        {
+                            Self::release(&self.gl, old);
                         }
                         (t, true)
                     }
@@ -1413,7 +1441,7 @@ impl WorkerState {
                 meshes.push(Self::upload_static_mesh(&self.gl, sm, 0));
                 continue;
             };
-            if let Some(um) = self.resident_meshes.get(key, now) {
+            if let Some(Resident::Mesh(um)) = self.resident.get(key, now) {
                 resident_cache::record_hit();
                 // geometry is fingerprinted into the key; paint is per-shot metadata
                 meshes.push(UploadedMesh {
@@ -1427,8 +1455,12 @@ impl WorkerState {
                 resident: true,
                 ..Self::upload_static_mesh(&self.gl, sm, 0)
             };
-            for old in self.resident_meshes.insert(key.clone(), um.clone(), now) {
-                Self::free_mesh(&self.gl, &old);
+            let bytes = um.gpu_bytes;
+            for old in self
+                .resident
+                .insert(key.clone(), Resident::Mesh(um.clone()), bytes, now)
+            {
+                Self::release(&self.gl, old);
             }
             meshes.push(um);
         }
@@ -1784,8 +1816,7 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 targets: None,
                 cloud_noise_3d: None,
                 shot: None,
-                resident_meshes: ResidentGpuStore::default(),
-                resident_tex: ResidentGpuStore::default(),
+                resident: ResidentGpuStore::default(),
             };
             let _ = init_tx.send(Ok(()));
 
@@ -1806,11 +1837,8 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 }
             }
             let _ = state.end_shot();
-            for m in state.resident_meshes.drain() {
-                WorkerState::free_mesh(&state.gl, &m);
-            }
-            for t in state.resident_tex.drain() {
-                state.gl.delete_texture(t);
+            for r in state.resident.drain() {
+                WorkerState::release(&state.gl, r);
             }
             if let Some(mut t) = state.targets.take() {
                 t.destroy(&state.gl);
