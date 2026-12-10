@@ -11,7 +11,7 @@
 | `formframe tool domain <domain> --json` | 도메인 카드 | < 10,000 B |
 | `formframe tool describe --op <op> [--fields a,b.c] --json` | op 필드 요약, `--fields`로 하위 펼침 | `shot` 요약 < 8,000 B |
 | `formframe tool describe --op <op> --full --json` | op 전체 스키마 | `mesh-polish` < 20,000 B |
-| `formframe tool template <op\|workflow> [--minimal] --json` | 실행 가능한 JSON 골격. `tool template list --json`이 이름 목록 | vfx 템플릿 < 3,000 B |
+| `formframe tool template <op\|workflow> [--minimal] [--script] --json` | 실행 가능한 JSON 골격(`--script`는 같은 요청을 스크립트로). `tool template list --json`이 이름 목록 | vfx 템플릿 < 3,000 B |
 | `formframe tool preset [<family>] [<name>] --json` | 프리셋 목록·내용 | — |
 | `formframe tool shader-prelude` | `custom_shader` 프렐류드 | — |
 | `formframe <op> --schema` | 한 op의 전체 스키마 | — |
@@ -35,6 +35,7 @@ workflow 템플릿: `master_modeling`, `retopo_bake`, `auto_rig_and_inspect`, `m
 ## CLI
 
 - 실행: `'<JSON>' | formframe submit [--auto-start] [--json] -`, `formframe <op> [플래그] JOB.json`. `--dry-run`은 실행 없이 계획(`status: "planned"`, `cost`)을 돌려준다.
+- 요청은 JSON이나 잡 스크립트(Python 비슷한 문법, 관례 `.ff`) 어느 쪽으로도 쓴다. 첫 비공백 바이트가 `{`면 JSON이고, 스크립트는 같은 JSON 요청으로 평가된다. `formframe tool script JOB [--script]`가 둘 사이를 바꾼다. 계약은 [docs/ai/script.md](docs/ai/script.md).
 - 연결: `--auto-start`(데몬이 없으면 띄움), `--standalone`(현재 프로세스에서 실행), `--pipe NAME`/`FORMFRAME_PIPE`(NAME은 `[A-Za-z0-9_-]` 1..48자). 이름이 없으면 실행 파일 빌드마다 따로다: Windows `\\.\pipe\formframe-v1.<빌드 태그>`, 그 밖 `<tmp>/ff.<빌드 태그>.sock`. 이름이 있으면 `\\.\pipe\formframe-v1-NAME` / `<tmp>/ff-NAME.sock`.
 - 자원(`--standalone`, `--auto-start`, `serve`에서만 읽음): `--threads N|auto`(기본 `floor(cores×3/4)`를 2..32로, `--cpu-pct`만 주면 `floor(cores×pct/100)`을 1..128로, `auto` = 코어 수 1..256), `--renders N|auto`(기본 = 스레드 수), `--cpu-pct N`(10..100, Windows 기본 80), `--mem-mb N`(256..65536), `--pin`/`--no-pin`.
 - `--renderer auto|gpu|cpu`(기본 `auto`), `--compact`(`compact: true`), `--json`(CLI 오류를 stdout으로).
