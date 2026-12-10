@@ -1,4 +1,7 @@
-use super::Scene;
+use super::{
+    Scene,
+    output_plan::{Frames, OutputPlan},
+};
 use crate::{
     R, fail,
     gpu::{GpuCaps, GpuLease, RendererMode},
@@ -12,7 +15,7 @@ pub(super) enum Renderer {
 }
 
 impl Renderer {
-    pub(super) fn select(j: &J, scene: &Scene) -> R<Self> {
+    pub(super) fn select(j: &J, scene: &Scene, plan: &OutputPlan) -> R<Self> {
         let zero = scene.names.is_empty();
         let (sw, sh) = scene.render_size();
         let requested_renderer = j["renderer"]
@@ -29,9 +32,14 @@ impl Renderer {
                         .any(|(_, sp)| sp.as_ref().is_some_and(|p| p.has_custom_shaders()))
                 })
         });
-        // auto waits for a busy GPU only when the scene cannot render on CPU
-        let needs_gpu =
-            needs_gpu_custom_shader || scene.actors.iter().any(|a| a.shell_meta.is_some());
+        // auto waits for a busy GPU when the scene cannot render on CPU, and for sequences and videos,
+        // where the CPU fallback costs far more than the wait; a still falls back at once
+        let waits_for_gpu = needs_gpu_custom_shader
+            || scene.actors.iter().any(|a| a.shell_meta.is_some())
+            || matches!(
+                plan.frames,
+                Some(Frames::Sequence { .. } | Frames::Video(_))
+            );
         let cpu = |reason: String| Self::Cpu {
             fallback: Some(reason),
         };
@@ -47,7 +55,7 @@ impl Renderer {
             match renderer_mode {
                 RendererMode::Cpu => Self::Cpu { fallback: None },
                 RendererMode::Auto => {
-                    let lease = if needs_gpu {
+                    let lease = if waits_for_gpu {
                         Some(crate::gpu::lease_gpu())
                     } else {
                         crate::gpu::try_lease_gpu()

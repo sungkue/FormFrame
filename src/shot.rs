@@ -3336,7 +3336,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut scene = Scene::load(j, state_in, &load)?;
     let world = World::animate(j, &mut scene, state_in)?;
     let plan = OutputPlan::check(j, &mut scene, &world)?;
-    let renderer = Renderer::select(j, &scene)?;
+    let renderer = Renderer::select(j, &scene, &plan)?;
     let codec = plan.codec(j)?;
     let rig = CameraRig::parse(j, &scene)?;
     let vfx = Vfx::simulate(j, &mut scene, &world, &plan)?;
