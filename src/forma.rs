@@ -15,21 +15,20 @@ pub fn binary() -> R<PathBuf> {
         if p.is_file() {
             return Ok(p);
         }
+        return fail(&format!("FORMFRAME_FORMA_BIN is not a file: {}", p.display()));
     }
     let exe = std::env::current_exe()?;
-    let bin = exe.parent().ok_or("missing FormFrame binary directory")?;
-    let base = bin
-        .parent()
-        .ok_or("missing FormFrame installation directory")?;
-    let root = if base.ends_with("target") {
-        base.parent().unwrap_or(base)
-    } else {
-        base
-    };
     let name = if cfg!(windows) { "forma.exe" } else { "forma" };
-    let p = root.join("tools/forma").join(name);
-    if p.is_file() {
-        return Ok(p);
+    // nearest <ancestor>/tools/forma/<name>: the release bundle keeps it beside the exe,
+    // a cargo build three levels up (<repo>/target/release/formframe)
+    let tried: Vec<PathBuf> = exe
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .map(|dir| dir.join("tools").join("forma").join(name))
+        .collect();
+    if let Some(p) = tried.iter().find(|p| p.is_file()) {
+        return Ok(p.clone());
     }
     if let Some(paths) = std::env::var_os("PATH")
         && let Some(found) = std::env::split_paths(&paths)
@@ -38,9 +37,13 @@ pub fn binary() -> R<PathBuf> {
     {
         return Ok(found);
     }
+    let tried = tried
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     fail(&format!(
-        "Forma is missing; install {name} on PATH, set FORMFRAME_FORMA_BIN, or place it at {}",
-        p.display()
+        "Forma is missing; set FORMFRAME_FORMA_BIN, install {name} on PATH, or place it at one of: {tried}"
     ))
 }
 
@@ -486,6 +489,10 @@ pub fn execute(j: &J) -> R<J> {
 }
 
 pub fn cli(args: &[String]) -> R<()> {
+    // FormFrame's own connection flags are not Forma arguments
+    let mut args = args.to_vec();
+    let pipe = crate::cli::option(&mut args, "--pipe")?;
+    args.retain(|a| a != "--auto-start");
     let compact = args
         .iter()
         .any(|a| matches!(a.as_str(), "--compact" | "--summary"));
@@ -532,7 +539,7 @@ pub fn cli(args: &[String]) -> R<()> {
     {
         j["stdin"] = st(&read_text(std::io::stdin().lock())?);
     }
-    let pipe_setting = crate::cli::setting(None, "FORMFRAME_PIPE")?;
+    let pipe_setting = crate::cli::setting(pipe, "FORMFRAME_PIPE")?;
     let response = server::request(
         &j,
         true,
