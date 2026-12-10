@@ -560,12 +560,20 @@ impl GateAccum {
     }
 }
 
+const THRESHOLDS: &[u8] = include_bytes!("../profiles/thresholds.json");
+
 fn load_thresholds(j: &J) -> R<J> {
     if j["thresholds"] == J::Null {
-        parse(include_bytes!("../profiles/thresholds.json"))
+        parse(THRESHOLDS)
     } else {
         crate::input_doc(j, "thresholds")
     }
+}
+
+/// The bundled `warn` bound of a `score` metric. A solver op judges its own result by it, so what
+/// it reports as reached is what a later `score` passes.
+pub(crate) fn warn_bound(metric: &str) -> R<f64> {
+    parse(THRESHOLDS)?[metric]["warn"].f()
 }
 
 mod score_input;
