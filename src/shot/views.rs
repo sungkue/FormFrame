@@ -1,0 +1,616 @@
+use super::{
+    Scene, SubjectFrame, View, camera, camera::light_track, evaluate_camera, track_vec,
+    world::World,
+};
+use crate::{
+    R, fail,
+    json::*,
+    math::*,
+    output::{Output, Sealed},
+    render_types::{Lights, LocalLight, LocalLights, NEAR, Style},
+};
+use std::{io::Write, path::Path};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowMode {
+    Fixed,
+    /// `follow_bone` without `follow_actor`: a three-frame average around the bone.
+    Legacy,
+    Damped,
+    Chase,
+}
+
+/// `follow_actor` and `dof` focus, parsed before the effects so their errors come first.
+#[derive(Clone, Copy)]
+pub(super) struct CameraRig<'j> {
+    actor: usize,
+    bone: Option<usize>,
+    mode: FollowMode,
+    damping: f64,
+    axes: [bool; 3],
+    offset: V,
+    chase_offset: V,
+    chase_look_offset: V,
+    chase_frame: &'j str,
+    spring_hz: f64,
+    spring_zeta: f64,
+    chase_fov: f64,
+    focus: Option<(usize, Option<usize>)>,
+}
+
+impl<'j> CameraRig<'j> {
+    pub(super) fn parse(j: &'j J, scene: &Scene) -> R<Self> {
+        let actors = &scene.actors;
+        let tracking = &j["follow_actor"];
+        let actor_index = tracking.u().ok().unwrap_or(tracking["actor"].opt_u(0)?);
+        let tracked = actors
+            .get(actor_index)
+            .ok_or("invalid follow_actor index")?;
+        let bone = tracking["bone"]
+            .s()
+            .or_else(|_| j["follow_bone"].s())
+            .ok()
+            .map(|n| tracked.model.id(n))
+            .transpose()?;
+        let following = *tracking != J::Null || bone.is_some();
+        let legacy = bone.is_some() && *tracking == J::Null && j["follow_damping_s"] == J::Null;
+        let damping = tracking["damping_s"].opt_f(j["follow_damping_s"].opt_f(0.15)?)?;
+        if damping < 0. {
+            return fail("negative follow damping");
+        }
+        let mut axes = [true; 3];
+        if tracking["axes"] != J::Null {
+            let values = tracking["axes"].items()?;
+            if values.len() != 3 {
+                return fail("follow_actor axes needs three booleans");
+            }
+            for (a, v) in axes.iter_mut().zip(values) {
+                *a = v.flag()?;
+            }
+        }
+        let offset = if tracking["offset"] == J::Null {
+            V::default()
+        } else {
+            tracking["offset"].numbers::<3>()?.into()
+        };
+        let has_chase = tracking["chase_offset"] != J::Null;
+        let chase_offset: V = if has_chase {
+            tracking["chase_offset"].numbers::<3>()?.into()
+        } else {
+            V::default()
+        };
+        let chase_look_offset: V = if tracking["look_offset"] != J::Null {
+            tracking["look_offset"].numbers::<3>()?.into()
+        } else {
+            V::default()
+        };
+        let chase_frame = tracking["chase_frame"].s().unwrap_or("heading");
+        if has_chase && !matches!(chase_frame, "world" | "heading" | "body") {
+            return fail("follow_actor.chase_frame must be 'world', 'heading', or 'body'");
+        }
+        let spring_hz = tracking["spring_hz"].opt_f(3.5)?;
+        let spring_zeta = tracking["spring_zeta"].opt_f(0.95)?;
+        let chase_fov = tracking["fov_deg"].opt_f(32.0)?;
+        if !(0.1..=30.0).contains(&spring_hz)
+            || !(0.1..=3.0).contains(&spring_zeta)
+            || !(1.0..179.0).contains(&chase_fov)
+        {
+            return fail("invalid follow_actor spring_hz, spring_zeta, or fov_deg");
+        }
+        let dof = &j["dof"];
+        let focus = if dof["focus_actor"] != J::Null || dof["focus_bone"] != J::Null {
+            let id = dof["focus_actor"].opt_u(0)?;
+            Some((id, scene.resolve_bone(id, dof["focus_bone"].s().ok())?))
+        } else {
+            None
+        };
+        let mode = if has_chase {
+            FollowMode::Chase
+        } else if legacy {
+            FollowMode::Legacy
+        } else if following {
+            FollowMode::Damped
+        } else {
+            FollowMode::Fixed
+        };
+        Ok(Self {
+            actor: actor_index,
+            bone,
+            mode,
+            damping,
+            axes,
+            offset,
+            chase_offset,
+            chase_look_offset,
+            chase_frame,
+            spring_hz,
+            spring_zeta,
+            chase_fov,
+            focus,
+        })
+    }
+}
+
+pub(super) struct Tracks<'j> {
+    light_keys: &'j [J],
+    unity: bool,
+    files: Vec<(&'static str, Output)>,
+}
+
+pub(super) struct TrackFiles {
+    pub(super) result: J,
+    pub(super) sealed: Vec<Sealed>,
+}
+
+impl<'j> Tracks<'j> {
+    pub(super) fn open(j: &'j J, scene: &Scene) -> R<Self> {
+        let (w, h, fps) = (scene.w, scene.h, scene.fps);
+        let light_keys = j["light_keys"].list()?;
+        for field in ["camera_keys", "light_keys"] {
+            let mut previous = None;
+            for key in j[field].list()? {
+                let frame = key["frame"].u()?;
+                if previous.is_some_and(|p| p >= frame) {
+                    return fail(&format!("{field} frames must increase"));
+                }
+                previous = Some(frame);
+            }
+        }
+        let space = j["track_space"].s().unwrap_or("gltf");
+        let unity = match space {
+            "unity" => true,
+            "gltf" => false,
+            _ => return fail("track_space must be gltf or unity"),
+        };
+        let mut tracks = Vec::new();
+        for (field, name) in [
+            ("camera_out", "camera_track"),
+            ("light_track_out", "light_track"),
+        ] {
+            if let Ok(p) = j[field].s() {
+                let mut file = Output::new(Path::new(p))?;
+                write!(file.file, "{{\"space\":\"{space}\",\"fps\":{fps},")?;
+                if field == "camera_out" {
+                    write!(file.file, "\"width\":{w},\"height\":{h},")?;
+                }
+                write!(file.file, "\"frames\":[")?;
+                tracks.push((name, file));
+            }
+        }
+        Ok(Self {
+            light_keys,
+            unity,
+            files: tracks,
+        })
+    }
+
+    pub(super) fn close(self, j: &J, views: &[View]) -> R<TrackFiles> {
+        let unity = self.unity;
+        let fov_range = views
+            .iter()
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |r, v| {
+                [r[0].min(v.fov), r[1].max(v.fov)]
+            });
+        let mut track_result = obj([]);
+        let mut staged_tracks = vec![];
+        for (name, mut file) in self.files {
+            write!(file.file, "]}}")?;
+            track_result[name] = st(&file.path.to_string_lossy());
+            file.file.flush()?;
+            staged_tracks.push(file.into_sealed());
+        }
+        if j["camera_out"] != J::Null {
+            track_result["camera_summary"] = obj([
+                ("start_pos", nums(track_vec(views[0].eye, unity).a())),
+                (
+                    "end_pos",
+                    nums(track_vec(views.last().unwrap().eye, unity).a()),
+                ),
+                ("fov_range", nums(fov_range)),
+            ]);
+        }
+        Ok(TrackFiles {
+            result: track_result,
+            sealed: staged_tracks,
+        })
+    }
+}
+
+pub(super) struct Subject {
+    index: usize,
+    fp_rig: Option<(usize, bool, V, V)>,
+}
+
+impl Subject {
+    pub(super) fn rig(j: &J, scene: &mut Scene) -> R<Self> {
+        let Scene { actors, fp_cfg, .. } = scene;
+        let subj_idx = j["camera"]["subject_actor"].opt_u(0)?;
+        if subj_idx >= actors.len() {
+            return fail("camera.subject_actor out of range");
+        }
+        let fp_rig_info = if fp_cfg.active || fp_cfg.show_gizmo || !fp_cfg.hide_meshes.is_empty() {
+            let (fp_bone, fp_is_eye) = camera::resolve_fp_bone(&actors[subj_idx].model, &fp_cfg)?;
+            let (def_fwd, def_up) = camera::fp_default_local_axes(&actors[subj_idx].model, fp_bone);
+            if fp_cfg.active || !fp_cfg.hide_meshes.is_empty() {
+                let (hide_m, filt_t) = camera::compute_fp_cull_masks(
+                    &actors[subj_idx].model,
+                    fp_bone,
+                    fp_cfg.cull_self_head,
+                    &fp_cfg.hide_meshes,
+                );
+                actors[subj_idx].fp_hide_mesh = hide_m;
+                actors[subj_idx].fp_filtered_tris = filt_t;
+            }
+            Some((fp_bone, fp_is_eye, def_fwd, def_up))
+        } else {
+            None
+        };
+        Ok(Self {
+            index: subj_idx,
+            fp_rig: fp_rig_info,
+        })
+    }
+}
+
+pub(super) struct Lighting<'j> {
+    pub(super) style: Style<'j>,
+    local: LocalLights,
+}
+
+impl<'j> Lighting<'j> {
+    pub(super) fn parse(j: &'j J) -> R<Self> {
+        Ok(Self {
+            style: Style::from(j, true),
+            local: LocalLights::parse(j)?,
+        })
+    }
+
+    pub(super) fn local_at(&self, scene: &Scene, world: &World, f: usize) -> R<Vec<LocalLight>> {
+        let (actors, fps, clock) = (&scene.actors, scene.fps, &world.clock);
+        let mut poses = std::collections::BTreeMap::new();
+        let mut lights = self.local.resolve(f, |index, bone| {
+            let actor = actors.get(index).ok_or("light attach_actor out of range")?;
+            let (world, place) = poses
+                .entry(index)
+                .or_insert_with(|| actor.timeline.at(&actor.model, clock.at(f as f64 / fps)));
+            if let Some(bone) = bone {
+                let id = actor.model.id(bone)?;
+                Ok(place.mul(world[id]))
+            } else {
+                Ok(*place)
+            }
+        })?;
+        world.world_fx.apply_lights(f, &mut lights);
+        Ok(lights)
+    }
+}
+
+pub(super) struct Views {
+    pub(super) views: Vec<View>,
+    pub(super) fp_views: Vec<Option<View>>,
+    pub(super) qa_samples: Vec<crate::framing::FrameCameraSample>,
+}
+
+impl Views {
+    pub(super) fn shoot(
+        j: &J,
+        scene: &Scene,
+        world: &World,
+        rig: CameraRig,
+        lighting: &Lighting,
+        subject: &Subject,
+        tracks: &mut Tracks,
+    ) -> R<Self> {
+        let Scene {
+            ref actors,
+            ref film,
+            ref fp_cfg,
+            camera_keys,
+            explicit_camera,
+            fps,
+            lo,
+            hi,
+            env_far,
+            ..
+        } = *scene;
+        let (center, radius) = super::scene::bounds_sphere(lo, hi);
+        let (sw, sh) = scene.render_size();
+        let World {
+            ref clock,
+            start,
+            end,
+            ..
+        } = *world;
+        let has_ramp = clock.has_speed_ramp();
+        let CameraRig {
+            actor: actor_index,
+            bone,
+            mode,
+            damping,
+            axes,
+            offset,
+            chase_offset,
+            chase_look_offset,
+            chase_frame,
+            spring_hz,
+            spring_zeta,
+            chase_fov,
+            focus,
+        } = rig;
+        let (subj_idx, fp_rig_info) = (subject.index, subject.fp_rig);
+        let (style, keys, unity) = (lighting.style, tracks.light_keys, tracks.unity);
+        let tracking = &j["follow_actor"];
+        let alpha = if damping == 0. {
+            1.
+        } else {
+            -(-1. / (fps * damping)).exp_m1()
+        };
+        let mut views = Vec::with_capacity(end - start + 1);
+        let mut fp_views: Vec<Option<View>> = Vec::with_capacity(end - start + 1);
+        let mut qa_samples = Vec::with_capacity(end - start + 1);
+        let mut prev_dir: Option<V> = None;
+        let lo_v = V::from(lo);
+        let hi_v = V::from(hi);
+        let sh_idx_opt = if j["camera"]["shoulder_actor"] != J::Null {
+            let idx = j["camera"]["shoulder_actor"].u()?;
+            if idx >= actors.len() {
+                return fail("camera.shoulder_actor out of range");
+            }
+            Some(idx)
+        } else if actors.len() > 1 && subj_idx == 0 {
+            Some(1)
+        } else if actors.len() > 1 {
+            Some(0)
+        } else {
+            None
+        };
+        let tracked = &actors[actor_index];
+        let position = |f: usize| {
+            let (world, place) = tracked
+                .timeline
+                .at(&tracked.model, clock.at(f as f64 / fps));
+            place.pt(bone.map_or(V::default(), |id| world[id].1))
+        };
+        let origin = if mode != FollowMode::Fixed {
+            position(0)
+        } else {
+            V::default()
+        };
+        let follow_reference = if *tracking != J::Null {
+            camera(j, 0.0, center, radius, V::default(), sw, sh)?.target
+        } else {
+            origin
+        };
+        let mut damped = origin;
+        let chase_desired = |f: usize| -> (V, V) {
+            let (world, place) = tracked
+                .timeline
+                .at(&tracked.model, clock.at(f as f64 / fps));
+            let anchor = place.pt(bone.map_or(V::default(), |id| world[id].1));
+            let q_actor =
+                bone.map_or_else(|| place.decomp().q, |id| place.mul(world[id]).decomp().q);
+            let rot_vec = |v: V| -> V {
+                match chase_frame {
+                    "world" => v,
+                    "body" => q_actor.rot(v),
+                    _ => {
+                        let f_w = q_actor.rot(V(0.0, 0.0, -1.0));
+                        let f_xz = V(f_w.0, 0.0, f_w.2);
+                        let fwd = if f_xz.len() > 1e-4 {
+                            f_xz.unit()
+                        } else {
+                            V(0.0, 0.0, -1.0)
+                        };
+                        let right = fwd.cross(V::Y).unit();
+                        right * v.0 + V::Y * v.1 + (-fwd) * v.2
+                    }
+                }
+            };
+            (
+                anchor + rot_vec(chase_offset),
+                anchor + rot_vec(chase_look_offset),
+            )
+        };
+        let (init_eye, init_tgt) = if mode == FollowMode::Chase {
+            chase_desired(0)
+        } else {
+            (V::default(), V::default())
+        };
+        let mut eye_spring = crate::physics::Spring {
+            u: init_eye,
+            du: V::default(),
+        };
+        let mut tgt_spring = crate::physics::Spring {
+            u: init_tgt,
+            du: V::default(),
+        };
+        for f in (if matches!(mode, FollowMode::Damped | FollowMode::Chase) {
+            0
+        } else {
+            start
+        })..=end
+        {
+            crate::system::check_canceled()?;
+            let eval_f = if has_ramp {
+                clock.at(f as f64 / fps) * fps
+            } else {
+                f as f64
+            };
+            let alpha_f = if has_ramp && f > 0 {
+                let dt_sim = (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0);
+                if damping == 0. {
+                    1.
+                } else {
+                    -(-dt_sim / damping).exp_m1()
+                }
+            } else {
+                alpha
+            };
+            let follow = match mode {
+                FollowMode::Chase => {
+                    if f > 0 {
+                        let (d_eye, d_tgt) = chase_desired(f);
+                        let dt_sim = if has_ramp {
+                            (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0)
+                        } else {
+                            1.0 / fps
+                        };
+                        let steps = (dt_sim / crate::physics::DT).ceil().max(1.0) as usize;
+                        for _ in 0..steps {
+                            eye_spring.drive(d_eye, V::default(), spring_hz, spring_zeta, 0.0);
+                            tgt_spring.drive(
+                                d_tgt,
+                                V::default(),
+                                spring_hz * 1.15,
+                                spring_zeta,
+                                0.0,
+                            );
+                        }
+                    }
+                    V::default()
+                }
+                FollowMode::Legacy => {
+                    (position(f.saturating_sub(1))
+                        + position(f) * 2.
+                        + position(f.saturating_add(1)))
+                        * 0.25
+                        - origin
+                }
+                FollowMode::Damped => {
+                    damped = damped.lerp(position(f), alpha_f);
+                    let delta = (damped - follow_reference).a();
+                    V::from(std::array::from_fn(|k| if axes[k] { delta[k] } else { 0. })) + offset
+                }
+                FollowMode::Fixed => V::default(),
+            };
+            if f < start {
+                continue;
+            }
+            let sim_t_fp = clock.at(f as f64 / fps);
+            let fp_view_opt = if let Some((fp_bone, fp_is_eye, def_fwd, def_up)) = fp_rig_info {
+                let a_subj = &actors[subj_idx];
+                let (mut ws_fp, ps_fp) = a_subj.timeline.at(&a_subj.model, sim_t_fp);
+                if let Some(state) = a_subj.snapshots.get(f - start) {
+                    a_subj.physics.pose(state, &mut ws_fp, ps_fp);
+                }
+                Some(camera::evaluate_first_person(
+                    &ws_fp, ps_fp, fp_bone, fp_is_eye, &fp_cfg, def_fwd, def_up, radius, sw, sh,
+                )?)
+            } else {
+                None
+            };
+            let mut view = if fp_cfg.active {
+                fp_view_opt.unwrap()
+            } else if mode == FollowMode::Chase {
+                camera::look_at(eye_spring.u, tgt_spring.u, V::Y, chase_fov, radius, sw, sh)?
+            } else if !explicit_camera {
+                let sim_t = sim_t_fp;
+                let (ws, ps) = actors[subj_idx].timeline.at(&actors[subj_idx].model, sim_t);
+                let sec = if let Some(s_idx) = sh_idx_opt {
+                    let (w_sh, p_sh) = actors[s_idx].timeline.at(&actors[s_idx].model, sim_t);
+                    let sb_sh = SubjectFrame::from_actor(
+                        &actors[s_idx].model,
+                        &w_sh,
+                        p_sh,
+                        lo_v,
+                        hi_v,
+                        None,
+                    );
+                    let r_s = V::Y.cross(sb_sh.forward).unit();
+                    let sp = sb_sh.chest + r_s * (0.16 * (hi_v.1 - lo_v.1).max(0.25));
+                    let sb_tgt = SubjectFrame::from_actor(
+                        &actors[subj_idx].model,
+                        &ws,
+                        ps,
+                        lo_v,
+                        hi_v,
+                        None,
+                    );
+                    Some((sp, sb_tgt.head))
+                } else {
+                    None
+                };
+                let subj =
+                    SubjectFrame::from_actor(&actors[subj_idx].model, &ws, ps, lo_v, hi_v, sec);
+                evaluate_camera(j, eval_f, fps, &subj, follow, sw, sh)?
+            } else {
+                camera(j, eval_f, center, radius, follow, sw, sh)?
+            };
+            let step_cut = camera_keys
+                .iter()
+                .any(|k| k["frame"].u().ok() == Some(f) && k["curve"].s().ok() == Some("step"))
+                || camera_keys.windows(2).any(|kw| {
+                    kw[0]["curve"].s().ok() == Some("step") && kw[1]["frame"].u().ok() == Some(f)
+                });
+            let cur_dir = (view.target - view.eye).unit();
+            let angle_cut =
+                prev_dir.is_some_and(|pd| pd.dot(cur_dir).clamp(-1.0, 1.0).acos() > 0.61);
+            prev_dir = Some(cur_dir);
+            qa_samples.push(crate::framing::FrameCameraSample {
+                frame: f,
+                view,
+                cut_before: f > start && (step_cut || angle_cut),
+            });
+
+            if let Some((id, bone)) = focus {
+                let a = &actors[id];
+                let (mut world, place) = a.timeline.at(&a.model, clock.at(f as f64 / fps));
+                if let Some(state) = a.snapshots.get(f - start) {
+                    a.physics.pose(state, &mut world, place);
+                }
+                view.focus = view
+                    .space(place.pt(bone.map_or(V::default(), |id| world[id].1)))
+                    .2
+                    .max(NEAR);
+            }
+            let light_f = if has_ramp { eval_f.round() as usize } else { f };
+            let mut rig = Lights::preset(style, film.exposure, view.basis(), film.pbr)
+                .evaluate(keys, light_f)?;
+            if keys.is_empty()
+                && let Some(atmo) = film.atmosphere
+            {
+                rig.dir[0] = V(
+                    f64::from(atmo.sun_dir[0]),
+                    f64::from(atmo.sun_dir[1]),
+                    f64::from(atmo.sun_dir[2]),
+                )
+                .unit();
+                rig.color[0] = V(
+                    f64::from(atmo.sun_color[0]),
+                    f64::from(atmo.sun_color[1]),
+                    f64::from(atmo.sun_color[2]),
+                );
+                rig.intensity[0] = 2.4;
+                view.lights = Some(rig);
+            } else if !keys.is_empty() {
+                view.lights = Some(rig);
+            }
+            for (name, file) in &mut tracks.files {
+                let time = f as f64 / fps;
+                let row = if *name == "camera_track" {
+                    view.track(f, time, unity)
+                } else {
+                    let mut row = light_track(rig, f, time, unity);
+                    LocalLights::write_track(&lighting.local_at(scene, world, f)?, &mut row, unity);
+                    row
+                };
+                write!(
+                    file.file,
+                    "{}{}",
+                    if f == start { "" } else { "," },
+                    row.dump()
+                )?;
+            }
+            if env_far > 0.0 {
+                view.range[1] = view.range[1].max(env_far);
+            }
+            views.push(view);
+            fp_views.push(fp_view_opt);
+        }
+        Ok(Self {
+            views,
+            fp_views,
+            qa_samples,
+        })
+    }
+}

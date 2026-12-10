@@ -1,0 +1,408 @@
+use super::{
+    Actor, MeshSequenceData, SeqMode, camera, dimensions, expand_mesh_sequence, prepare_ext_anchors,
+};
+use crate::{R, fail, film::Film, json::*, material::Materials, math::*, model::Model};
+use std::{path::Path, sync::Arc};
+
+pub(super) struct Scene<'j> {
+    pub(super) w: usize,
+    pub(super) h: usize,
+    pub(super) names: Vec<String>,
+    pub(super) render_names: Vec<String>,
+    pub(super) camera_keys: &'j [J],
+    pub(super) fp_cfg: camera::FirstPersonConfig,
+    pub(super) explicit_camera: bool,
+    pub(super) film: Film,
+    pub(super) fps: f64,
+    pub(super) mem_limit: usize,
+    /// Working-memory estimate so far; later stages keep adding to it.
+    pub(super) budget: usize,
+    pub(super) chapters: Vec<crate::text::Chapter>,
+    pub(super) actors: Vec<Actor>,
+    pub(super) actor_shell_cfgs: Vec<Option<crate::shell::ShellDynamicsConfig>>,
+    pub(super) specs: Vec<&'j J>,
+    pub(super) labels: Vec<String>,
+    pub(super) flight_solve_ms: Option<f64>,
+    pub(super) lo: [f64; 3],
+    pub(super) hi: [f64; 3],
+    pub(super) terrain_built: Option<crate::environment::TerrainBuilt>,
+    pub(super) instance_groups: Vec<crate::environment::InstanceGroupBuilt>,
+    pub(super) env_far: f64,
+}
+
+pub(super) fn bounds_sphere(lo: [f64; 3], hi: [f64; 3]) -> (V, f64) {
+    let center = V::from(lo).lerp(hi.into(), 0.5);
+    (center, (V::from(hi) - center).len().max(0.01))
+}
+
+impl<'j> Scene<'j> {
+    pub(super) fn load(
+        j: &'j J,
+        state_in: Option<&J>,
+        load: &impl Fn(&Path) -> R<Arc<Model>>,
+    ) -> R<Self> {
+        let (w, h) = dimensions(j)?;
+        let names: Vec<String> = if j["passes"] == J::Null {
+            vec!["rgb".into()]
+        } else {
+            j["passes"]
+                .items()?
+                .iter()
+                .map(|v| Ok(v.s()?.to_owned()))
+                .collect::<R<_>>()?
+        };
+        if names.iter().any(|n| {
+            !matches!(
+                n.as_str(),
+                "rgb" | "alpha" | "depth" | "mask" | "normal" | "pose2d" | "zebra" | "curvature"
+            )
+        }) {
+            return fail("unknown shot pass");
+        }
+        if names
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != names.len()
+        {
+            return fail("shot needs distinct passes");
+        }
+        let zero = names.is_empty();
+        let camera_keys = j["camera_keys"].list()?;
+        let complete = |key: &J| {
+            key["target"] != J::Null && (key["pos"] != J::Null || key["distance"] != J::Null)
+        };
+        let has_rig = j["camera"]["shot_size"] != J::Null
+            || j["camera"]["orbit_arc"] != J::Null
+            || j["camera"]["dolly_zoom"] != J::Null
+            || camera_keys.iter().any(|k| k["shot_size"] != J::Null);
+        let fp_cfg = camera::FirstPersonConfig::parse(j)?;
+        let explicit_camera = !fp_cfg.active
+            && !has_rig
+            && j["framing_qa"] != J::Bool(true)
+            && (complete(&j["camera"])
+                || (!camera_keys.is_empty() && camera_keys.iter().all(complete)))
+            && std::iter::once(&j["camera"]).chain(camera_keys).all(|k| {
+                k["projection"].s().ok() != Some("ortho")
+                    || k["ortho_scale"] != J::Null
+                    || j["camera"]["ortho_scale"] != J::Null
+            });
+        let mut film = if zero {
+            Film::new(j, 1, 1)?
+        } else {
+            Film::new(j, w, h)?
+        };
+        let terrain_cfg = crate::environment::TerrainConfig::parse(&j["terrain"])?;
+        if terrain_cfg.is_some() && j["floor"] == J::Null {
+            film.floor = false;
+        }
+        let mut render_names = names.clone();
+        if film.transparent && !names.iter().any(|n| n == "alpha") {
+            render_names.push("alpha".into())
+        }
+        let fps = crate::tracks::rate(&j["fps"], 30.)?;
+        let mem_limit = crate::system::mem_budget_bytes();
+        let mut glyph_budget = mem_limit;
+        let chapters = j["chapters"]
+            .list()?
+            .iter()
+            .map(|j| crate::text::Chapter::new(j, &mut glyph_budget))
+            .collect::<R<Vec<_>>>()?;
+        let mut actors = vec![];
+        let mut actor_shell_cfgs: Vec<Option<crate::shell::ShellDynamicsConfig>> = vec![];
+        let parse_wind3 = |v: &J, d: [f32; 3]| -> R<[f32; 3]> {
+            if *v == J::Null {
+                Ok(d)
+            } else {
+                let n = v.numbers::<3>()?;
+                Ok([n[0] as f32, n[1] as f32, n[2] as f32])
+            }
+        };
+        let shot_wind = parse_wind3(&j["wind"], [0.0; 3])?;
+        let shot_shell_dyn =
+            crate::shell::parse_shell_dynamics(&j["shell_dynamics"], None, shot_wind)?;
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut texture_budget = (mem_limit / 4).max(64 << 20);
+        let mut budget = mem_limit - glyph_budget
+            + if zero {
+                0
+            } else {
+                film.working_bytes(w, h, &render_names)
+            };
+        let specs: Vec<&J> = std::iter::once(j)
+            .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
+            .chain(j["actors"].list()?)
+            .collect();
+        let labels: Vec<String> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
+            .collect();
+        let (mut anchored, flight_solve_ms) = prepare_ext_anchors(j, &specs, &labels, fps)?;
+        let all_anchored = anchored.iter().all(Option::is_some);
+        for (ai, a) in specs.iter().copied().enumerate() {
+            let sequence = if a["mesh_sequence"] != J::Null {
+                let ms = &a["mesh_sequence"];
+                let paths = expand_mesh_sequence(ms)?;
+                let seq_fps = if ms["fps"] != J::Null {
+                    crate::tracks::rate(&ms["fps"], fps)?
+                } else {
+                    fps
+                };
+                let offset_frame = ms["offset_frame"].opt_f(0.0)?.round() as i64;
+                let mode = match ms["mode"].s().unwrap_or("hide") {
+                    "hide" => SeqMode::Hide,
+                    "clamp" => SeqMode::Clamp,
+                    "loop" => SeqMode::Loop,
+                    other => return fail(&format!("unknown mesh_sequence mode '{other}'")),
+                };
+                let need_mat_uv = a["material_keys"] != J::Null;
+                let mut frames = Vec::with_capacity(paths.len());
+                for (fi, p) in paths.iter().enumerate() {
+                    let sm = if zero && explicit_camera && fi > 0 {
+                        continue;
+                    } else if zero && explicit_camera {
+                        Arc::new(Model::rig(p)?)
+                    } else {
+                        load(p)?
+                    };
+                    budget += sm.footprint();
+                    if budget > mem_limit {
+                        return fail("mesh_sequence exceeds working memory estimate");
+                    }
+                    let sp = if !zero && j["appearance"].s().unwrap_or("material") == "material" {
+                        let mat = Materials::load_budget_opts(
+                            &sm,
+                            j,
+                            texture_budget.min(mem_limit - budget),
+                            need_mat_uv,
+                        )?;
+                        texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
+                        budget += mat.footprint();
+                        if budget > mem_limit {
+                            return fail("mesh_sequence textures exceed working memory estimate");
+                        }
+                        Some(mat)
+                    } else {
+                        None
+                    };
+                    frames.push((sm, sp));
+                }
+                Some(MeshSequenceData {
+                    frames,
+                    fps: seq_fps,
+                    offset_frame,
+                    mode,
+                })
+            } else {
+                None
+            };
+            let has_explicit_model = a["model"] != J::Null;
+            let model = if has_explicit_model {
+                let src = Path::new(a["model"].s()?);
+                let m = if zero && explicit_camera {
+                    Arc::new(Model::rig(src)?)
+                } else {
+                    load(src)?
+                };
+                budget +=
+                    m.footprint() + m.meshes.iter().map(|m| m.verts.len() * 96).sum::<usize>();
+                if budget > mem_limit {
+                    return fail("shot exceeds working memory estimate");
+                }
+                m
+            } else {
+                sequence.as_ref().unwrap().frames[0].0.clone()
+            };
+            let mut timeline =
+                crate::shot_beats::Timeline::with_loader(a, &model, &mut |p: &Path| load(p))?;
+            timeline.set_fps(&model, fps);
+            let is_anchored = anchored[ai].is_some();
+            if let Some(anchor) = anchored[ai].take() {
+                timeline.anchor_to(anchor);
+            }
+            if a["inherit_state"] == J::Bool(true) {
+                let state = state_in.ok_or("actors[].inherit_state requires initial_state")?;
+                let (root, yaw, ground) = crate::shot_world::inherit_actor(state, &labels[ai], ai)?;
+                timeline.inherit(&model, root, yaw, ground);
+            }
+            let physics = crate::physics::Physics::new(a, &model)?;
+            let mat_keys = crate::material::MaterialKeys::parse(a, &model)?;
+            let paint = if has_explicit_model
+                && !zero
+                && j["appearance"].s().unwrap_or("material") == "material"
+            {
+                let material = Materials::load_budget_opts(
+                    &model,
+                    j,
+                    texture_budget.min(mem_limit - budget),
+                    !mat_keys.is_empty(),
+                )?;
+                texture_budget = texture_budget.saturating_sub(material.texture_bytes());
+                Some(material)
+            } else {
+                None
+            };
+            budget += paint.as_ref().map_or(0, |p| {
+                p.footprint()
+                    + model
+                        .meshes
+                        .iter()
+                        .enumerate()
+                        .filter(|(id, _)| p.is_blend(*id) || mat_keys.may_blend(*id))
+                        .map(|(_, m)| {
+                            m.triangles.len() * std::mem::size_of::<(f64, usize, usize)>()
+                        })
+                        .sum::<usize>()
+            });
+            if budget > mem_limit {
+                return fail("shot textures exceed working memory estimate");
+            }
+            if !(zero && explicit_camera) && (!is_anchored || all_anchored) {
+                if let Some(ref seq) = sequence {
+                    for (sm, _) in &seq.frames {
+                        let world = sm.world(&sm.rest);
+                        for mesh in &sm.meshes {
+                            for p in mesh.skin(&world) {
+                                timeline.bounds(p, &mut lo, &mut hi);
+                            }
+                        }
+                    }
+                } else {
+                    let world = model.world(&model.rest);
+                    for mesh in &model.meshes {
+                        for p in mesh.skin(&world) {
+                            timeline.bounds(p, &mut lo, &mut hi);
+                        }
+                    }
+                }
+            } else if zero && explicit_camera {
+                lo = [0.; 3];
+                hi = [0.; 3];
+            }
+            let mut joints = std::collections::BTreeSet::new();
+            if names.iter().any(|n| n == "pose2d") {
+                for skin in model.doc["skins"].list()? {
+                    for j in skin["joints"].items()? {
+                        let i = j.u()?;
+                        if i >= model.names.len() {
+                            return fail("invalid skeleton joint");
+                        }
+                        joints.insert(i);
+                    }
+                }
+            }
+            let skeleton = joints
+                .iter()
+                .map(|&i| {
+                    (
+                        i,
+                        std::iter::successors(model.parent[i], |p| model.parent[*p])
+                            .find(|p| joints.contains(p)),
+                    )
+                })
+                .collect();
+            let actor_wind = parse_wind3(&a["wind"], shot_wind)?;
+            let actor_shell_dyn = crate::shell::parse_shell_dynamics(
+                &a["shell_dynamics"],
+                Some(shot_shell_dyn),
+                actor_wind,
+            )?;
+            let raw_shell_meta = crate::shell::parse_shell_asset_meta(&model);
+            let shell_meta = if actor_shell_dyn.enabled {
+                raw_shell_meta
+            } else {
+                None
+            };
+            actor_shell_cfgs.push(shell_meta.map(|_| actor_shell_dyn));
+            actors.push(Actor {
+                skeleton,
+                source: a["model"].s().ok().map(std::path::PathBuf::from),
+                model,
+                timeline,
+                physics,
+                snapshots: vec![],
+                paint,
+                mat_keys,
+                sequence,
+                shell_meta,
+                shell_states: vec![],
+                fp_hide_mesh: vec![],
+                fp_filtered_tris: vec![],
+            });
+        }
+        if !lo[0].is_finite() {
+            return fail("shot requires drawable actors");
+        }
+        let center = bounds_sphere(lo, hi).0;
+        let terrain_sun_dir = film
+            .atmosphere
+            .map_or([-0.55f32, 0.45, -0.70], |a| a.sun_dir);
+        let terrain_built = terrain_cfg.as_ref().map(|t| {
+            crate::environment::build_terrain_mesh(t, [center.0, center.2], terrain_sun_dir)
+        });
+        let instance_groups = if !zero {
+            crate::environment::parse_instance_groups(
+                j,
+                terrain_cfg.as_ref(),
+                [center.0, center.2],
+                &mut |p| load(p),
+                mem_limit,
+                &mut budget,
+                &mut texture_budget,
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut env_far = terrain_cfg.map_or(0.0f64, |t| t.radius * 1.45);
+        for ig in &instance_groups {
+            let sx = f64::from(ig.crown_center_ext[3]) * 2.0 + 50.0;
+            for it in &ig.items {
+                let dx = f64::from(it.mat[12]) - center.0;
+                let dz = f64::from(it.mat[14]) - center.2;
+                env_far = env_far.max((dx * dx + dz * dz).sqrt() + sx);
+            }
+        }
+        Ok(Self {
+            w,
+            h,
+            names,
+            render_names,
+            camera_keys,
+            fp_cfg,
+            explicit_camera,
+            film,
+            fps,
+            mem_limit,
+            budget,
+            chapters,
+            actors,
+            actor_shell_cfgs,
+            specs,
+            labels,
+            flight_solve_ms,
+            lo,
+            hi,
+            terrain_built,
+            instance_groups,
+            env_far,
+        })
+    }
+
+    pub(super) fn render_size(&self) -> (usize, usize) {
+        (self.w * self.film.ss, self.h * self.film.ss)
+    }
+
+    pub(super) fn video_limit(&self) -> usize {
+        self.mem_limit.saturating_add(40 << 20).max(320 << 20)
+    }
+
+    pub(super) fn resolve_bone(&self, actor: usize, name: Option<&str>) -> R<Option<usize>> {
+        let a = self
+            .actors
+            .get(actor)
+            .ok_or("attachment actor out of range")?;
+        name.map(|n| a.model.id(n)).transpose()
+    }
+}
