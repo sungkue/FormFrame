@@ -126,7 +126,7 @@ fn split_list(s: &str) -> Vec<String> {
         .filter(|c| !c.is_empty())
         .collect()
 }
-fn option(args: &mut Vec<String>, flag: &str) -> R<Option<String>> {
+pub(crate) fn option(args: &mut Vec<String>, flag: &str) -> R<Option<String>> {
     let Some(i) = args.iter().position(|s| s == flag) else {
         return Ok(None);
     };
