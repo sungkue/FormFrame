@@ -614,8 +614,11 @@ fn load_views(j: &J) -> R<Views> {
             for key in &keys {
                 let row = d["joints"][key.as_str()].items()?;
                 let n = row.len();
-                if n == 0 || n > 36000 || frames.is_some_and(|v| v != n) {
-                    return fail("views have different frame counts");
+                if n == 0 || n > crate::validate::MAX_FRAMES || frames.is_some_and(|v| v != n) {
+                    return fail(&format!(
+                        "views need the same frame count, 1..={}",
+                        crate::validate::MAX_FRAMES
+                    ));
                 }
                 cells += n;
                 if cells > 1_500_000 {
