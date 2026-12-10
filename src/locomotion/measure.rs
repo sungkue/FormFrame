@@ -1,10 +1,11 @@
 //! `result.locomotion` (p§2.2): measurements of the locomotion output poses at the output fps, before
 //! any later clip-edit stage. Tables are `{cols, rows}`; event tables carry rows only where something
 //! happens. SI units in the reply (`mpu` = 9.81 / g converts model units); positions stay model units.
-use super::{BodyKind, Clips, Foot, Girdle, Kind, LocoBody, Planned, Request, Step};
+use super::{BodyKind, Clips, Foot, Girdle, Kind, LocoBody, LocoLimb, Planned, Request, Step};
 use crate::{
     dynamics::kinetics::convex_hull_xz,
     json::*,
+    kinematics::axis,
     math::{Q, Tr, V},
     model::{Model, World},
 };
@@ -33,6 +34,17 @@ const PEAK_COLS: [&str; 8] = [
     "dLz",
 ];
 const LIMIT_COLS: [&str; 6] = ["what", "field", "t0", "t1", "want", "used"];
+const MOVE_POSE_COLS: [&str; 9] = [
+    "leg_m",
+    "stride_leg",
+    "hip_drop",
+    "hip_drop_at_s",
+    "knee_max_deg",
+    "knee_max_at_s",
+    "root_shift_m",
+    "tilt_max_deg",
+    "end_split_m",
+];
 const SLIDE_COLS: [&str; 3] = ["limb", "td", "slide_cm"];
 const REACH_COLS: [&str; 4] = ["limb", "t0", "t1", "deficit_cm"];
 
@@ -96,7 +108,7 @@ pub(crate) fn report(
         foot_contacts[format!("#{}", limb.contact_node).as_str()] = arr(spans);
     }
 
-    let mut out = obj([("moves", p.moves.clone())]);
+    let mut out = obj([("moves", pose_cols(m, body, p, &worlds, &feet, contact, fps, mpu))]);
     put(&mut out, "limits", &LIMIT_COLS, p.limits.clone());
     put(&mut out, "slide", &SLIDE_COLS, slide);
     put(&mut out, "reach", &REACH_COLS, reach);
@@ -129,6 +141,107 @@ pub(crate) fn report(
         events["hit_s"] = J::Num(f as f64 / fps);
     }
     (out, events)
+}
+
+/// The plan's `moves` table with the columns measured on the output poses (docs/ai/motion.md):
+/// `leg_m` (hip height h the gait scales by), `stride_leg`, `hip_drop` and `hip_drop_at_s` (largest
+/// drop of a hip joint below its rest height, / h, and its time), `knee_max_deg` and `knee_max_at_s`
+/// (largest planted knee flexion beyond rest), `root_shift_m` (largest horizontal distance of the root
+/// from where the planned body path puts it: the COM match), `tilt_max_deg` (largest tilt of the root's
+/// up axis from its rest up: bank and pitch lean), `end_split_m` (at the move's last frame,
+/// the support-foot pair whose horizontal distance most differs from rest: that difference, signed).
+#[allow(clippy::too_many_arguments)]
+fn pose_cols(
+    m: &Model,
+    body: &LocoBody,
+    p: &Planned,
+    worlds: &[World],
+    feet: &[Vec<V>],
+    contact: &[Vec<bool>],
+    fps: f64,
+    mpu: f64,
+) -> J {
+    let rest = m.world(&m.rest);
+    let h = body.hip_h;
+    let flex = |w: &World, l: &LocoLimb| {
+        let [a, b, c] = l.bones.map(|i| w[i].1);
+        (b - a).unit().dot((c - b).unit()).clamp(-1., 1.).acos()
+    };
+    let rest_flex: Vec<f64> = body.limbs.iter().map(|l| flex(&rest, l)).collect();
+    let rest_feet: Vec<V> = body.limbs.iter().map(|l| rest[l.contact_node].1).collect();
+    let root_off = rest[body.root].1 - body.center;
+    let yaw0 = body.forward.0.atan2(body.forward.2);
+    let root_q = rest[body.root].decomp().q;
+    let mut t = p.moves.clone();
+    let mut rows = t["rows"].items().map(<[J]>::to_vec).unwrap_or_default();
+    for (k, row) in rows.iter_mut().enumerate() {
+        let fr: Vec<usize> = (0..worlds.len())
+            .filter(|&f| p.samples.get(f).is_some_and(|s| s.mv == k))
+            .collect();
+        let stride = cell(&p.moves, k, "stride_m");
+        let mut add = vec![r2(h * mpu), stride.map_or(J::Null, |s| r2(s / (h * mpu)))];
+        let Some(&last) = fr.last() else {
+            add.extend((0..7).map(|_| J::Null));
+            if let J::Arr(v) = row {
+                v.extend(add);
+            }
+            continue;
+        };
+        // (value, frame) maxima
+        let (mut drop, mut knee, mut shift, mut tilt) = ((f64::MIN, 0), None::<(f64, usize)>, 0f64, 0f64);
+        for &f in &fr {
+            let (w, s) = (&worlds[f], &p.samples[f]);
+            for (li, l) in body.limbs.iter().enumerate() {
+                let d = (l.hip_h - (w[l.bones[0]].1.1 - body.ground_y)) / h;
+                if d > drop.0 {
+                    drop = (d, f);
+                }
+                let x = flex(w, l) - rest_flex[li];
+                if contact[f][li] && knee.is_none_or(|(y, _)| x > y) {
+                    knee = Some((x, f));
+                }
+            }
+            let planned = s.center + axis(V::Y, (s.yaw - yaw0).to_degrees()).rot(root_off);
+            shift = shift.max(flat(w[body.root].1 - planned));
+            let up = (w[body.root].decomp().q * root_q.inv()).rot(V::Y);
+            tilt = tilt.max(up.1.clamp(-1., 1.).acos());
+        }
+        let mut split = 0f64;
+        for i in 0..rest_feet.len() {
+            for j in i + 1..rest_feet.len() {
+                let d = flat(feet[last][i] - feet[last][j]) - flat(rest_feet[i] - rest_feet[j]);
+                if d.abs() > split.abs() {
+                    split = d;
+                }
+            }
+        }
+        let at = |f: usize| r(f as f64 / fps, 2);
+        add.extend([
+            r2(drop.0),
+            at(drop.1),
+            knee.map_or(J::Null, |x| r2(x.0.to_degrees())),
+            knee.map_or(J::Null, |x| at(x.1)),
+            r2(shift * mpu),
+            r2(tilt.to_degrees()),
+            r2(split * mpu),
+        ]);
+        if let J::Arr(v) = row {
+            v.extend(add);
+        }
+    }
+    let mut cols = t["cols"].items().map(<[J]>::to_vec).unwrap_or_default();
+    cols.extend(MOVE_POSE_COLS.map(st));
+    t["cols"] = J::Arr(cols);
+    t["rows"] = J::Arr(rows);
+    t
+}
+
+/// `x` to 2 significant digits, at most 3 decimals.
+fn r2(x: f64) -> J {
+    if x == 0. {
+        return J::Num(0.);
+    }
+    r(x, (1 - x.abs().log10().floor() as i32).min(3))
 }
 
 /// `balance` and `peaks` rows, one per move that owns output frames.

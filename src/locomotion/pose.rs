@@ -900,14 +900,18 @@ pub(crate) fn synthesize(
             });
         }
         let poles: Vec<V> = body.limbs.iter().map(|l| fr.q.rot(l.pole_body)).collect();
+        // Each COM step re-plants from the unplanted pose: plant only lowers, so a girdle lowered
+        // for an earlier root position would otherwise stay lower than the final one needs.
+        let base = pose.clone();
         plant(m, body, &mut pose, &goals, &poles, drop);
         if !act_move {
+            let (r, mut shift) = (body.root, V::default());
             for _ in 0..k.com_iters {
+                let c = body.mass.com(&m.world(&pose), &[r]);
+                shift = shift + V(s.com.0 - c.0, 0., s.com.2 - c.2);
+                pose = base.clone();
                 let w = m.world(&pose);
-                let c = body.mass.com(&w, &[body.root]);
-                let r = body.root;
-                let to = w[r].1 + V(s.com.0 - c.0, 0., s.com.2 - c.2);
-                set_world(m, &mut pose, &w, r, to, w[r].decomp().q);
+                set_world(m, &mut pose, &w, r, w[r].1 + shift, w[r].decomp().q);
                 plant(m, body, &mut pose, &goals, &poles, drop);
             }
         }
