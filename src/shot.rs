@@ -528,9 +528,7 @@ impl Frame {
                 .lights
                 .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), true));
             self.environment = Some(Environment::new(rig, film.environment_source()));
-            if film.tonemap_sky()
-                && let Some(atmo) = film.atmosphere
-            {
+            if let Some(atmo) = film.sky_atmosphere() {
                 self.hdr = crate::film::atmosphere::render_sky_hdr_cpu(
                     &atmo,
                     &camera_basis(&view, 1),
@@ -3352,6 +3350,7 @@ fn prepare_ext_anchors(
 }
 
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
+    let declared = crate::film::Declared::of(j);
     // extension scene synthesis runs before anything reads terrain/instances/actors
     let synthesized = crate::ext::synthesize_scene(j)?;
     let j = synthesized.as_ref().unwrap_or(j);
@@ -3375,6 +3374,13 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             plan.codec(j, scene.w, scene.h)?,
         ))
     };
+    let ext = match &device {
+        Some((renderer, _)) => frames::ExtPasses::prepare(j, &scene, renderer)?,
+        None => frames::ExtPasses::default(),
+    };
+    scene
+        .film
+        .settle_background(declared, ext.background.as_deref())?;
     let rig = CameraRig::parse(j, &scene)?;
     let vfx = Vfx::simulate(j, &mut scene, &world, &plan)?;
     let mut tracks = Tracks::open(j, &scene)?;
@@ -3412,6 +3418,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &vfx,
         &cameras,
         &lighting,
+        ext,
         track_files.sealed,
     )?;
     let mut result = report::report(
@@ -3468,7 +3475,7 @@ fn build_gpu_shot_setup(
     let has_rgb = passes.iter().any(|n| n == "rgb");
     let stream_readback = video && !seq && passes.len() == 1 && has_rgb && !film.transparent;
 
-    let backdrop_rgba = if has_rgb && !film.transparent && !film.tonemap_sky() {
+    let backdrop_rgba = if has_rgb && film.backplate() {
         if film.pbr {
             let data: Vec<f32> = film
                 .hdr_backdrop(sw, sh)
@@ -3794,6 +3801,7 @@ fn build_gpu_shot_setup(
         grain: film.grain(),
         lens: film.lens,
         atmosphere: film.atmosphere,
+        background_source: film.background_source.clone(),
         shading_flat: style.shading == "flat",
         shading_toon: style.shading == "toon" || style.lighting == "toon",
         lighting_dramatic: style.lighting == "dramatic",

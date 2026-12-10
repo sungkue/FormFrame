@@ -20,11 +20,7 @@ pub(super) fn bake_vol_sky(
 ) -> R<(bool, bool)> {
     let film = &shot.setup.film;
     let use_vol_sky = shot.vol_sky_tex != 0;
-    let has_pre_opaque = shot
-        .ext_passes
-        .iter()
-        .any(|p| p.stage() == crate::ext::RenderStage::PreOpaque);
-    let sky_tonemapped = use_vol_sky || has_pre_opaque;
+    let sky_tonemapped = film.background_source.scene_referred();
     if let Some(atmo) = film.atmosphere
         && use_vol_sky
     {

@@ -6666,6 +6666,7 @@
       }
     },
     "film_background": {
+      "description": "Who draws the background, one rule (result.background_source): a render extension that draws one (cosmos) owns it, and the core sky, backdrop and floor are not drawn under it; otherwise the job's own background or atmosphere beats one a look_preset filled in, and background beats atmosphere when both are the job's own (or both the preset's); otherwise the default grey gradient. Fields the job wrote that are not drawn are warned in metrics.warnings; vacuum next to an extension background is not a conflict, transparent next to one is an error. Fog, haze and film exposure apply to meshes only, never to the background (an extension background brings its own exposure).",
       "oneOf": [
         {
           "enum": [
@@ -8521,6 +8522,10 @@
         "preset_applied": {
           "type": "string",
           "description": "The job's look_preset; its fields were merged under the job's own (see formframe tool preset <name>)."
+        },
+        "background_source": {
+          "type": "string",
+          "description": "Who painted the pixels no mesh covers: extension:<shot field> (a render extension such as cosmos), atmosphere (its physical sky), background:<transparent|vacuum|color|gradient|sky|image>, or default (the core grey gradient). Rule in film_background."
         }
       },
       "required": [

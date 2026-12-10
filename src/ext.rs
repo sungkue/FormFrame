@@ -268,6 +268,7 @@ pub trait PhysicsStepHook: Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderStage {
+    /// Before meshes: the background layer (see [`PreparedRenderShot::draws_background`]).
     PreOpaque,
     PostVfx,
 }
@@ -343,6 +344,14 @@ pub trait PreparedRenderShot: Send + Sync {
     /// (see [`merge_fragment`]: `warnings` append, object values such as `cost` merge one level).
     fn report(&self) -> Option<J> {
         None
+    }
+    /// Whether this pass paints the background: every pixel, scene-referred radiance already
+    /// times `view.exposure`. The first such pass owns the shot background (`result.background_source`
+    /// `extension:<shot field>`): the core sky, backdrop and floor are not drawn, the depth it writes
+    /// still hides meshes behind its solids, and the film treats every pixel no mesh covers as sky
+    /// (tonemapped; no fog, haze, AO or exposure). By default a PreOpaque pass draws the background.
+    fn draws_background(&self) -> bool {
+        self.stage() == RenderStage::PreOpaque
     }
 }
 
