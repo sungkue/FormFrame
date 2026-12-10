@@ -339,6 +339,7 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
             for &i in if stage == Stage::Tail { &tail } else { &bones } {
                 let p =
                     super::raster::Partition::new(&m.parent, &m.order, i, active_meshes, &labels);
+                // a cache budget, not a failure: bones past it rebuild their partition per move
                 if p.bytes() > remaining {
                     break;
                 }
@@ -653,13 +654,18 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         },
     )?;
     let min = |v: &[f64]| v.iter().copied().fold(100., f64::min);
+    let mean_after = mean(&after);
+    // the fit is judged by the bound `score` flags silhouette_iou_pct at, so a reached fit scores clean
+    let iou_target = crate::quality::warn_bound("silhouette_iou_pct")?;
     let mut result = obj([
         ("frames", num(n)),
         ("fps", J::Num(fps)),
         ("fitted_keyframes", arr(keys.into_iter().map(num))),
         ("panels_used", arr(reference.names().map(st))),
         ("mean_iou_before_pct", J::Num(mean(&before))),
-        ("mean_iou_after_pct", J::Num(mean(&after))),
+        ("mean_iou_after_pct", J::Num(mean_after)),
+        ("iou_target_pct", J::Num(iou_target)),
+        ("target_reached", J::Bool(mean_after >= iou_target)),
         ("min_iou_before_pct", J::Num(min(&before))),
         ("min_iou_after_pct", J::Num(min(&after))),
         (
@@ -686,7 +692,13 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
     result["parts_before"] = pre.parts(true);
     result["parts_after"] = post.parts(true);
     result["panel_reliability"] = post.reliability();
-    result["symmetry_warnings"] = arr(warnings);
+    result["symmetry_warnings"] = arr(warnings.clone());
+    if mean_after < iou_target {
+        warnings.push(st(&format!(
+            "silhouette-fit: mean silhouette IoU after the fit is {mean_after:.1} % (score warns below {iou_target} %); posing the chosen bones cannot match the video, so check the cameras (calibrate-camera), source_frames and that the model is the filmed subject, or fit more bones or fit_root"
+        )));
+    }
+    result["warnings"] = arr(warnings);
     result["tail_bones_fitted"] = num(tail.len());
     result["per_frame_shift"] = arr(frame_shifts);
     result["mean_shift_before_px"] = J::Num(mean(&shift_before));

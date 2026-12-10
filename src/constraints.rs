@@ -55,13 +55,15 @@ impl Target {
             weight: weight(&j["weight"])?,
         })
     }
-    pub fn apply(&self, m: &Model, p: &mut [Tr], frame: usize) {
+    /// Solves the goal on `frame` and returns its reach deficit (0 off its frames).
+    pub fn apply(&self, m: &Model, p: &mut [Tr], frame: usize) -> f64 {
         if self.weight == 0. || !(self.frames.0..=self.frames.1).contains(&frame) {
-            return;
+            return 0.;
         }
         let w = m.world(p);
         let goal = self.anchor.map_or(self.point, |i| w[i].pt(self.point));
         let [a, b, c] = self.bones;
+        let deficit = crate::kinematics::reach_deficit(w[a].1, w[b].1, w[c].1, goal);
         let reach = (w[b].1 - w[a].1).len() + (w[c].1 - w[b].1).len();
         let d = goal - w[a].1;
         let soft = reach * 0.001;
@@ -85,6 +87,13 @@ impl Target {
         for (id, q) in self.bones.into_iter().zip(prev) {
             p[id].q = q.slerp(p[id].q, self.weight)
         }
+        deficit
+    }
+    pub fn bones(&self) -> [usize; 3] {
+        self.bones
+    }
+    pub fn frames(&self) -> (usize, usize) {
+        self.frames
     }
 }
 pub fn limit(m: &Model, p: &mut [Tr], i: usize, lo: f64, hi: f64) {

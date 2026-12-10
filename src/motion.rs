@@ -1,7 +1,7 @@
 use crate::buffers::read_file;
 use crate::{R, fail, json::*, math::*, model::*};
 use crate::{
-    kinematics::{ik, pole_local, turn},
+    kinematics::{ReachMiss, ik, pole_local, turn},
     tracks::*,
 };
 use std::path::Path;
@@ -302,8 +302,21 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
             ("contact_ids", arr(span.iter().map(|s| num(s[k])))),
         ])
     }));
-    let (max_lift, residual, contact_frames) = solve_constraints(
-        m, j, &qa_cfg, &chains, &mut poses, &feet, &goals, root_id, automatic, fps, &w, floor,
+    let mut warnings = vec![];
+    let (max_lift, residual, contact_frames, feet_miss, ik_report) = solve_constraints(
+        m,
+        j,
+        &qa_cfg,
+        &chains,
+        &mut poses,
+        &feet,
+        &goals,
+        root_id,
+        automatic,
+        fps,
+        &w,
+        floor,
+        &mut warnings,
     )?;
     let cubic = match j["interpolation"].s().unwrap_or("linear") {
         "linear" => false,
@@ -328,7 +341,6 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         },
     )?;
     // A segment played far slower than the source is a few frames held on screen, not motion.
-    let mut warnings = vec![];
     for p in edit["retime"].list()?.windows(2) {
         let (a, b) = (p[0].items()?, p[1].items()?);
         let (src, out) = (b[0].f()? - a[0].f()?, b[1].f()? - a[1].f()?);
@@ -386,7 +398,15 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         ("contact_samples", num(contact_frames)),
         ("max_floor_lift_model_units", J::Num(max_lift)),
         ("max_contact_error_model_units", J::Num(residual)),
+        ("contacts_reached", J::Bool(feet_miss.frames.is_empty())),
     ]);
+    if let Some(frames) = feet_miss.ranges() {
+        result["max_contact_deficit_model_units"] = J::Num(feet_miss.max);
+        result["unreachable_contact_frames"] = st(&frames);
+    }
+    if !ik_report.is_empty() {
+        result["ik_report"] = arr(ik_report);
+    }
     if events != J::Null {
         result["events"] = events;
     }
@@ -1199,7 +1219,8 @@ fn solve_constraints(
     fps: f64,
     w: &World,
     floor: f64,
-) -> R<(f64, f64, usize)> {
+    warnings: &mut Vec<J>,
+) -> R<(f64, f64, usize, ReachMiss, Vec<J>)> {
     let targets_ik = j["ik_targets"]
         .list()?
         .iter()
@@ -1224,6 +1245,9 @@ fn solve_constraints(
     let mut residual: f64 = 0.;
     let mut contact_frames = 0;
     let mut max_lift = 0f64;
+    // foot contacts the root shift left out of reach, and each ik_targets goal's
+    let mut feet_miss = ReachMiss::default();
+    let mut ik_miss = vec![ReachMiss::default(); targets_ik.len()];
     let blend = (fps * 0.1).round().max(1.) as usize;
     for (frame, p) in poses.iter_mut().enumerate() {
         if let Some(a) = &apparel {
@@ -1262,7 +1286,7 @@ fn solve_constraints(
                 } else {
                     ft.pole
                 };
-                ik(m, p, ft.ids, *goal, pole, ft.local_pole);
+                feet_miss.add(frame, ik(m, p, ft.ids, *goal, pole, ft.local_pole));
             }
         }
         if automatic || qa_cfg["floor_y"] != J::Null {
@@ -1274,8 +1298,8 @@ fn solve_constraints(
                 }
             }
         }
-        for target in &targets_ik {
-            target.apply(m, p, frame)
+        for (target, miss) in targets_ik.iter().zip(&mut ik_miss) {
+            miss.add(frame, target.apply(m, p, frame));
         }
         // IK and authored limits can conflict. Score residuals on the bounded exported pose.
         if !feet.is_empty() || !targets_ik.is_empty() {
@@ -1293,5 +1317,24 @@ fn solve_constraints(
         }
         crate::tick()?
     }
-    Ok((max_lift, residual, contact_frames))
+    if let Some(frames) = feet_miss.ranges() {
+        warnings.push(st(&format!(
+            "retarget foot contacts: out of reach by up to {:.4} model units on frames {frames} even after shifting the root (the contacts lie farther apart than the legs span); the legs were clamped (no bone stretch), so check the foot contacts (source_contact_frames) or the root mapping",
+            feet_miss.max
+        )));
+    }
+    let mut ik_report = vec![];
+    for (i, (target, miss)) in targets_ik.iter().zip(&ik_miss).enumerate() {
+        let (a, b) = target.frames();
+        let mut row = obj([
+            ("bones", arr(target.bones().map(|i| st(&m.names[i])))),
+            ("frames", arr([num(a), num(b)])),
+        ]);
+        warnings.extend(
+            miss.report(&mut row, &format!("ik_targets[{i}]"))
+                .map(|w| st(&w)),
+        );
+        ik_report.push(row);
+    }
+    Ok((max_lift, residual, contact_frames, feet_miss, ik_report))
 }
