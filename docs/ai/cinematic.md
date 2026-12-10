@@ -1,7 +1,7 @@
 # FormFrame Domain Guide: `cinematic` (5 ops)
 
 > **CLI 드릴다운**: `formframe tool domain cinematic --json` | `formframe tool describe --op <op> [--fields a,b.c] [--full] --json` | `formframe tool template beat_sync_cutscene --json`
-> **선택적 Craft 카드(Opt-In)**: 상업급 품질이 필요할 때만 해당 카드 1~2개를 연다 — [렌즈·프레이밍](craft/cinematic/camera-lens-framing.md) · [컷 리듬·음악](craft/cinematic/cut-rhythm-audio.md) · [조명 깊이](craft/cinematic/lighting-depth-mood.md) · [월드 원경](craft/cinematic/world-terrain-atmosphere.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
+> **선택적 Craft 카드(Opt-In)**: 영상·트레일러 제작은 [00-cinema-playbook](craft/cinematic/00-cinema-playbook.md)부터 시작하고, 이어서 필요한 카드 1~2개를 연다 — [포스트·금속](craft/cinematic/post-chain-and-hero-metal.md) · [카메라·트레일러 연출](craft/cinematic/camera-and-trailer-direction.md) · [하늘·대기·월드](craft/cinematic/sky-atmosphere-and-world.md) · [모션 QA·버그](craft/cinematic/motion-qa-ai-loop-and-bugs.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
 
 ## 소속 명령 (5개)
 - **`framing-qa`**: 무렌더 초고속(<5ms) 시네마틱 구도·공간 진단 (`camera`/`camera_keys`/`cuts`, `weapon_tips`, `line_of_action`, `near_clearance`, `framing_margin`, `track_space`) → `out_of_frame_spans`, `mesh_penetration_spans`, `line_of_action_violations`, `suggested_patches` 반환(No Silent Override).
