@@ -270,12 +270,10 @@ fn motion_diff_balance_is_measured_and_judged_only_on_a_given_bound() {
             .all(|p| p.get("issue").as_str() != "com_support_drift"),
         "{md:?}"
     );
-    // the pelvis and both feet are reported; the chest moves with the pelvis and is not
+    // the pelvis is always reported; the planted feet did not move and the chest moves with the
+    // pelvis, so neither takes a row
     let bones: Vec<&str> = md.get("bones").as_arr().iter().map(|b| b.get("bone").as_str()).collect();
-    for b in ["pelvis", "foot.L", "foot.R"] {
-        assert!(bones.contains(&b), "{b} missing from {bones:?}");
-    }
-    assert!(!bones.contains(&"chest"), "{bones:?}");
+    assert_eq!(bones, ["pelvis"]);
 
     let judged = lean_clip(dir, "LeanJudged", r#","thresholds":{"balance_offset_m":0.12}"#);
     assert!(types(&judged).contains(&"balance_instability".to_owned()), "{judged:?}");
