@@ -82,6 +82,7 @@ pub(crate) struct GpuFilmConfig {
     pub grain: Option<[f32; 2]>,
     pub lens: Option<crate::film::LensConfig>,
     pub atmosphere: Option<crate::film::AtmosphereConfig>,
+    pub background_source: crate::film::BackgroundSource,
     pub shading_flat: bool,
     pub shading_toon: bool,
     pub lighting_dramatic: bool,
@@ -1542,9 +1543,7 @@ impl WorkerState {
             }
         }
 
-        let use_vol_sky = setup.film.atmosphere.is_some()
-            && !setup.film.transparent
-            && setup.film.backdrop_rgba.is_none();
+        let use_vol_sky = setup.film.background_source == crate::film::BackgroundSource::Atmosphere;
         let (vol_sky_fbo, vol_sky_tex) = if use_vol_sky {
             let t = Targets::new_tex_2d(
                 &self.gl, GL_RGBA16F, 1024, 512, GL_RGBA, GL_FLOAT, GL_LINEAR,

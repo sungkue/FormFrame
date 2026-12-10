@@ -37,6 +37,22 @@ pub(super) fn ext_pre_opaque(f: &FrameCtx, ext_view: &crate::ext::RenderViewUnif
             pass.draw(gl, ext_view, payload, f.empty_vao);
         }
     }
+    if let crate::film::BackgroundSource::Extension(_) = f.shot.setup.film.background_source {
+        // its depth stays for the z-test, but post effects see what it painted as sky: no rt1 depth
+        gl.bind_framebuffer(f.targets.scene_fbo);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT1]);
+        gl.color_mask(true, true, true, true);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        gl.clear(GL_COLOR_BUFFER_BIT);
+        gl.draw_buffers(&[
+            GL_COLOR_ATTACHMENT0,
+            GL_COLOR_ATTACHMENT1,
+            GL_COLOR_ATTACHMENT2,
+            GL_COLOR_ATTACHMENT3,
+            GL_COLOR_ATTACHMENT4,
+            GL_COLOR_ATTACHMENT5,
+        ]);
+    }
 }
 
 /// 7b. 2.5D Ground Fluid Sheet Pass (after opaque + blend geometry, before ghosts & VFX)
