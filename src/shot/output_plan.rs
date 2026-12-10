@@ -1,0 +1,84 @@
+use super::{Scene, path, world::World};
+use crate::{R, fail, json::*};
+use std::path::{Path, PathBuf};
+
+pub(super) enum Frames {
+    Stills(Vec<PathBuf>),
+    Sequence { new_dir: bool },
+    Video(Vec<PathBuf>),
+}
+
+pub(super) struct OutputPlan<'j> {
+    pub(super) out: &'j Path,
+    /// None when the shot has no passes and writes only tracks and world files.
+    pub(super) frames: Option<Frames>,
+}
+
+impl<'j> OutputPlan<'j> {
+    pub(super) fn check(j: &'j J, scene: &mut Scene, world: &World) -> R<Self> {
+        let World {
+            single, start, end, ..
+        } = *world;
+        let (w, h, mem_limit) = (scene.w, scene.h, scene.mem_limit);
+        let zero = scene.names.is_empty();
+        let out = Path::new(j["output"].s().unwrap_or(""));
+        let seq = !zero && single.is_none() && j["format"].s().ok() == Some("png_seq");
+        let video = !zero && single.is_none() && !seq;
+        if video && scene.film.transparent {
+            return fail("transparent background requires PNG output");
+        }
+        for a in scene.actors.iter().filter(|a| a.physics.active()) {
+            scene.budget = scene
+                .budget
+                .saturating_add(a.physics.snapshot_bytes().saturating_mul(end - start + 1));
+        }
+        if scene.budget > mem_limit {
+            return fail("physics snapshots exceed working memory estimate");
+        }
+        if video
+            && scene.budget + scene.names.len() * (w * h * 12 + (12 << 20)) > scene.video_limit()
+        {
+            return fail(
+                "video encoder working set exceeds budget; use png_seq or reduce dimensions",
+            );
+        }
+        if video && (w % 2 != 0 || h % 2 != 0) {
+            return fail("MP4 needs even dimensions");
+        }
+        if !video && !zero && j["audio"] != J::Null {
+            return fail("audio requires MP4");
+        }
+        let new_dir = seq && !out.exists();
+        let paths = if seq {
+            vec![]
+        } else {
+            scene
+                .names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| path(out, n, i))
+                .collect::<R<Vec<_>>>()?
+        };
+        if paths.iter().any(|p| p.exists()) {
+            return fail("shot output already exists");
+        }
+        let frames = if zero {
+            None
+        } else if seq {
+            Some(Frames::Sequence { new_dir })
+        } else if video {
+            Some(Frames::Video(paths))
+        } else {
+            Some(Frames::Stills(paths))
+        };
+        Ok(Self { out, frames })
+    }
+
+    pub(super) fn codec(&self, j: &J) -> R<&'static [&'static str]> {
+        Ok(match self.frames {
+            Some(Frames::Video(_)) => crate::render_types::codec(j["codec"].s().unwrap_or("h264"))?,
+            Some(_) => &["png"],
+            None => &["none"],
+        })
+    }
+}
