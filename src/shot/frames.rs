@@ -728,7 +728,9 @@ fn render_gpu(
                 if s.is_row(out_frame) {
                     frags.resize(s.source_count(), 0);
                 }
-                s.record(out_frame, image, &gpu_out.slots, &frags)?;
+                // no actor slots: no GPU shader writes the slot bits (pipeline.rs slot_ids reach none), so the
+                // pixel columns stay unmeasured rather than read as 0
+                s.record(out_frame, image, &[], &frags)?;
             }
             deliver_frame(
                 ctx,

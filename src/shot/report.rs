@@ -180,7 +180,16 @@ pub(super) fn report(
                 timeline: &a.timeline,
             })
             .collect();
-        result["coverage"] = cov.report(&cameras.views, &cast, clock, start);
+        // measured on the pose that was rendered (physics, mesh sequence)
+        let drawn = |f: usize| {
+            actors
+                .iter()
+                .map(|a| {
+                    super::actor_framing_at(a, f, start, fps, clock, crate::coverage::MEASURE_SAMPLES)
+                })
+                .collect()
+        };
+        result["coverage"] = cov.report(&cameras.views, &cast, clock, start, &drawn);
     }
     // the shot's own model is actor 0 when it has one (`Scene::load`); its fields have no `actors.<k>.` prefix
     let own = usize::from(scene.specs.first().is_some_and(|s| std::ptr::eq(*s, j)));

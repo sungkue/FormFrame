@@ -14,7 +14,7 @@ use crate::{
     shot::{
         SubjectFrame,
         camera_moves::{CameraMove, MoveKind, apply_moves, default_framing},
-        shot_size_fields,
+        shot_size_fields, sig,
     },
     vfx::Clock,
 };
@@ -52,7 +52,7 @@ const COLS: [&str; 17] = [
 ];
 /// `result.coverage` head_in / h_frac / fg_cover: vertices sampled per mesh, and at most about this many frames per
 /// cut (evenly strided from its first).
-const MEASURE_SAMPLES: usize = 512;
+pub(crate) const MEASURE_SAMPLES: usize = 512;
 const MEASURE_FRAMES: usize = 24;
 
 /// `tool preset coverage_shot <name>`: the default lens of one `LENSES` row.
@@ -503,13 +503,15 @@ impl Coverage {
         Ok(())
     }
 
-    /// `result.coverage`: one row per cut shown in `views` (frames `start..`), measured at the cut's middle frame.
+    /// `result.coverage`: one row per cut shown in `views` (frames `start..`), measured at the cut's middle frame;
+    /// head_in / h_frac / fg_cover at its worst frame (`worst_frame`, `drawn`).
     pub(crate) fn report(
         &self,
         views: &[View],
         cast: &[CastRef],
         clock: &Clock,
         start: usize,
+        drawn: &dyn Fn(usize) -> Vec<Drawn>,
     ) -> J {
         let mut rows = Vec::new();
         let mut flips = Vec::new();
@@ -545,7 +547,7 @@ impl Coverage {
                 _ => cut.subject().map_or(J::Null, |o| st(cast[o].label)),
             };
             let side = cut.side.or_else(|| self.derived.get().map(|d| d.0));
-            let worst = self.worst_frame(cut, &views[i..j], cast, clock, start + i);
+            let worst = self.worst_frame(cut, &views[i..j], start + i, drawn);
             rows.push(arr([
                 num(k),
                 J::Num(round2((start + i) as f64 / self.fps)),
@@ -567,9 +569,9 @@ impl Coverage {
                 }),
                 worst.map_or(J::Null, |w| num(w.0)),
                 worst.map_or(J::Null, |w| nums(w.1.a().map(round2))),
-                worst.and_then(|w| w.2[0]).map_or(J::Null, |x| J::Num(sig2(x))),
-                worst.and_then(|w| w.2[1]).map_or(J::Null, |x| J::Num(sig2(x))),
-                worst.and_then(|w| w.2[2]).map_or(J::Null, |x| J::Num(sig2(x))),
+                worst.and_then(|w| w.2[0]).map_or(J::Null, |x| J::Num(sig(x, 2))),
+                worst.and_then(|w| w.2[1]).map_or(J::Null, |x| J::Num(sig(x, 2))),
+                worst.and_then(|w| w.2[2]).map_or(J::Null, |x| J::Num(sig(x, 2))),
             ]));
             i = j;
         }
@@ -586,16 +588,16 @@ impl Coverage {
         ])
     }
 
-    /// The frame of `views` (output frames `f0..`) whose framing numbers (`framing_numbers`, the worst actor the cut
-    /// shows, every other actor an occluder) are worst: lowest head_in, then highest fg_cover, then lowest h_frac.
-    /// (output frame, eye, numbers); None for an insert.
+    /// The frame of `views` (output frames `f0..`, at most about `MEASURE_FRAMES` of them, evenly strided) whose
+    /// framing numbers (`framing_numbers`, the worst actor the cut shows, every other actor an occluder) are worst:
+    /// lowest head_in, then highest fg_cover, then lowest h_frac. `drawn(f)` = every cast actor's drawn geometry on
+    /// output frame f. (output frame, eye, numbers); None for an insert.
     fn worst_frame(
         &self,
         cut: &Cut,
         views: &[View],
-        cast: &[CastRef],
-        clock: &Clock,
         f0: usize,
+        drawn: &dyn Fn(usize) -> Vec<Drawn>,
     ) -> Option<(usize, V, [Option<f64>; 3])> {
         let shown = match cut.shot {
             Shot::Ots { on, .. } | Shot::Single { on, .. } => vec![on],
@@ -614,28 +616,15 @@ impl Coverage {
             .enumerate()
             .step_by((views.len() / MEASURE_FRAMES).max(1))
             .map(|(k, v)| {
-                let t = clock.at((f0 + k) as f64 / self.fps);
-                let posed: Vec<_> = cast.iter().map(|c| c.timeline.at(c.model, t)).collect();
-                let bodies: Vec<(Vec<V>, Vec<[V; 3]>)> = cast
-                    .iter()
-                    .zip(&posed)
-                    .map(|(c, (w, place))| {
-                        (
-                            samples_n(c.model, w, *place, MEASURE_SAMPLES),
-                            triangles(c.model, w, *place),
-                        )
-                    })
-                    .collect();
+                let cast = drawn(f0 + k);
                 let worst = shown
                     .iter()
                     .map(|&a| {
-                        let (w, place) = &posed[a];
-                        let head = head_points(cast[a].model, &cast[a].timeline.body, w, *place);
-                        let others: Vec<(&[V], &[[V; 3]])> = (0..cast.len())
+                        let others: Vec<&Drawn> = (0..cast.len())
                             .filter(|&b| b != a)
-                            .map(|b| (bodies[b].0.as_slice(), bodies[b].1.as_slice()))
+                            .map(|b| &cast[b])
                             .collect();
-                        framing_numbers(v, &bodies[a].0, &head, &others)
+                        framing_numbers(v, &cast[a], &others)
                     })
                     .reduce(|a, b| if key(&b) < key(&a) { b } else { a })
                     .unwrap_or([None; 3]);
@@ -885,17 +874,12 @@ pub(crate) fn mesh_box(m: &Model, w: &World, place: M) -> (V, V) {
         .unwrap_or((place.1, place.1))
 }
 
-/// Every `BOX_SAMPLES`-th share of each mesh's vertices, posed and placed.
+/// About `BOX_SAMPLES` evenly strided vertices of each mesh, posed and placed.
 fn samples(m: &Model, w: &World, place: M) -> Vec<V> {
-    samples_n(m, w, place, BOX_SAMPLES)
-}
-
-/// About `per_mesh` evenly strided vertices of each mesh, posed and placed.
-fn samples_n(m: &Model, w: &World, place: M, per_mesh: usize) -> Vec<V> {
     m.meshes
         .iter()
         .flat_map(|mesh| {
-            mesh.skin_samples(w, (mesh.verts.len() / per_mesh).max(1))
+            mesh.skin_samples(w, (mesh.verts.len() / BOX_SAMPLES).max(1))
                 .into_iter()
                 .map(move |p| place.pt(p))
         })
@@ -903,8 +887,9 @@ fn samples_n(m: &Model, w: &World, place: M, per_mesh: usize) -> Vec<V> {
 }
 
 /// Head samples: the posed vertices skinned mostly to the head role (else the last neck node) or a node under it
-/// (hair, hat, horns), a mesh without skin by its own node, placed. Empty without a head role.
-pub(crate) fn head_points(m: &Model, body: &crate::body::Body, w: &World, place: M) -> Vec<V> {
+/// (hair, hat, horns), a mesh without skin by its own node, placed; meshes flagged in `hidden` left out. Empty
+/// without a head role.
+fn head_points(m: &Model, body: &crate::body::Body, w: &World, place: M, hidden: &[bool]) -> Vec<V> {
     let Some(head) = body.head.or(body.neck.last().copied()) else {
         return vec![];
     };
@@ -919,7 +904,9 @@ pub(crate) fn head_points(m: &Model, body: &crate::body::Body, w: &World, place:
     };
     m.meshes
         .iter()
-        .flat_map(|mesh| {
+        .enumerate()
+        .filter(|(mid, _)| hidden.get(*mid) != Some(&true))
+        .flat_map(|(_, mesh)| {
             let node = |i: usize| {
                 mesh.weights
                     .get(i)
@@ -940,65 +927,96 @@ pub(crate) fn head_points(m: &Model, body: &crate::body::Body, w: &World, place:
 /// Head box at actor time `t` (`head_points`); `x`'s posed box without head samples.
 fn head_of(c: &CastRef, t: f64, x: &SubjectFrame) -> [V; 2] {
     let (w, place) = c.timeline.at(c.model, t);
-    hull(head_points(c.model, &c.timeline.body, &w, place).into_iter())
+    hull(head_points(c.model, &c.timeline.body, &w, place, &[]).into_iter())
         .map_or([x.lo, x.hi], |(lo, hi)| [lo, hi])
 }
 
-/// Posed, placed triangles of every mesh.
-pub(crate) fn triangles(m: &Model, w: &World, place: M) -> Vec<[V; 3]> {
-    m.meshes
-        .iter()
-        .flat_map(|mesh| {
-            let p: Vec<V> = mesh.skin(w).into_iter().map(|v| place.pt(v)).collect();
-            mesh.triangles.iter().map(move |t| t.map(|i| p[i]))
-        })
-        .collect()
+/// One actor's drawn geometry on one frame, world space, what `framing_numbers` measures.
+#[derive(Default)]
+pub(crate) struct Drawn {
+    pub(crate) body: Vec<V>,
+    pub(crate) head: Vec<V>,
+    pub(crate) tris: Vec<[V; 3]>,
 }
 
-/// Measured framing of one actor through `view` (uv 0..1 across the frame, y down; points behind the eye left out,
-/// boxes clamped to [-1, 2]): [`head_in` share of the 2D box of its head samples inside the frame, times the share of
-/// head samples in front of the eye (None without head samples); `h_frac` its box height over the frame height (None
-/// with no sample in front); `fg_cover` share of the frame (64 x 36 cell centres) inside the projected triangles of
-/// the `others` (samples, triangles) whose samples in front lie nearer on average (None without others or with no
-/// sample in front)].
-pub(crate) fn framing_numbers(
-    view: &View,
-    body: &[V],
-    head: &[V],
-    others: &[(&[V], &[[V; 3]])],
-) -> [Option<f64>; 3] {
-    // (uv box, mean depth, points in front)
+impl Drawn {
+    /// `m` posed by `w` and placed by `place`, meshes flagged in `hidden` left out: about `per_mesh` samples per
+    /// mesh, head samples by `body`'s roles (`head_points`; none without `body`), every triangle.
+    pub(crate) fn of(
+        m: &Model,
+        w: &World,
+        place: M,
+        body: Option<&crate::body::Body>,
+        hidden: &[bool],
+        per_mesh: usize,
+    ) -> Self {
+        let drawn = || {
+            m.meshes
+                .iter()
+                .enumerate()
+                .filter(|(mid, mesh)| !mesh.verts.is_empty() && hidden.get(*mid) != Some(&true))
+                .map(|(_, mesh)| mesh)
+        };
+        Self {
+            body: drawn()
+                .flat_map(|mesh| {
+                    mesh.skin_samples(w, (mesh.verts.len() / per_mesh).max(1))
+                        .into_iter()
+                        .map(move |p| place.pt(p))
+                })
+                .collect(),
+            head: body.map_or_else(Vec::new, |b| head_points(m, b, w, place, hidden)),
+            tris: drawn()
+                .flat_map(|mesh| {
+                    let p: Vec<V> = mesh.skin(w).into_iter().map(|v| place.pt(v)).collect();
+                    mesh.triangles.iter().map(move |t| t.map(|i| p[i]))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Measured framing of `own` through `view` (uv 0..1 across the frame, y down; samples behind the eye left out):
+/// [`head_in` share of the 2D box of its head samples in front that lies inside the frame, times the share of head
+/// samples in front (0 with none in front, None without head samples); `h_frac` the height of the part of its box
+/// inside the frame over the frame height; `fg_cover` share of the frame (64 x 36 cell centres) inside the
+/// projected triangles of the `others` whose samples in front lie nearer on average (None without others)].
+/// `h_frac` and `fg_cover` are None when no sample of `own` is inside the frame.
+pub(crate) fn framing_numbers(view: &View, own: &Drawn, others: &[&Drawn]) -> [Option<f64>; 3] {
+    // (uv box, mean depth, samples in front, samples inside the frame)
     let boxed = |pts: &[V]| {
-        let (mut b, mut depth, mut n) = ([2f64, 2., -1., -1.], 0., 0usize);
+        let inf = f64::INFINITY;
+        let (mut b, mut depth, mut n, mut inside) = ([inf, inf, -inf, -inf], 0., 0usize, 0usize);
         for &p in pts {
             let v = view.space(p);
             if v.2 <= view.near {
                 continue;
             }
             let s = view.project(v);
-            let (u, w) = (
-                (s.0 / view.w as f64).clamp(-1., 2.),
-                (s.1 / view.h as f64).clamp(-1., 2.),
-            );
+            let (u, w) = (s.0 / view.w as f64, s.1 / view.h as f64);
             b = [b[0].min(u), b[1].min(w), b[2].max(u), b[3].max(w)];
             depth += v.2;
             n += 1;
+            // sensors' `in_frame`, so a frames_report row exists exactly when these are measured
+            inside += usize::from((0.0..1.0).contains(&u) && (0.0..1.0).contains(&w));
         }
-        (n > 0).then(|| (b, depth / n as f64, n))
+        (n > 0).then(|| (b, depth / n as f64, n, inside))
     };
     let clip = |b: [f64; 4]| b.map(|x| x.clamp(0., 1.));
     let area = |b: [f64; 4]| (b[2] - b[0]).max(0.) * (b[3] - b[1]).max(0.);
-    let own = boxed(body);
-    let hd = (!head.is_empty()).then(|| {
-        boxed(head).map_or(0., |(b, _, n)| {
+    let hd = (!own.head.is_empty()).then(|| {
+        boxed(&own.head).map_or(0., |(b, _, n, _)| {
             let inside = match area(b) {
                 a if a > 1e-12 => area(clip(b)) / a,
                 _ => f64::from(u8::from(clip(b) == b)),
             };
-            inside * n as f64 / head.len() as f64
+            inside * n as f64 / own.head.len() as f64
         })
     });
-    let fg = own.filter(|_| !others.is_empty()).map(|(_, depth, _)| {
+    let Some((b, depth, ..)) = boxed(&own.body).filter(|o| o.3 > 0) else {
+        return [hd, None, None];
+    };
+    let fg = (!others.is_empty()).then(|| {
         const GW: usize = 64;
         const GH: usize = 36;
         let mut cell = [false; GW * GH];
@@ -1016,10 +1034,10 @@ pub(crate) fn framing_numbers(
         let span = |lo: f64, hi: f64, n: usize| {
             (lo - 0.5).ceil().max(0.) as usize..((hi - 0.5).floor() + 1.).clamp(0., n as f64) as usize
         };
-        let nearer = others.iter().filter(|o| boxed(o.0).is_some_and(|b| b.1 < depth));
+        let nearer = others.iter().filter(|o| boxed(&o.body).is_some_and(|b| b.1 < depth));
         // shortcut: a triangle crossing the near plane is left out; a body straddling the lens reads low
-        for &(_, tris) in nearer {
-            for t in tris {
+        for o in nearer {
+            for t in &o.tris {
                 let [Some(a), Some(b), Some(c)] = t.map(uv) else {
                     continue;
                 };
@@ -1042,7 +1060,8 @@ pub(crate) fn framing_numbers(
         }
         cell.iter().filter(|&&c| c).count() as f64 / (GW * GH) as f64
     });
-    [hd, own.map(|(b, ..)| b[3] - b[1]), fg]
+    let b = clip(b);
+    [hd, Some(b[3] - b[1]), fg]
 }
 
 /// Frame height of a single of `size` on X: the size's share of X's height (`camera.shot_size`), at least X's head
@@ -1184,15 +1203,6 @@ fn insert_dir(n: V) -> V {
 /// Eye distance that fits frame height `fh` in the vertical fov (camera.rs shot_size distance rule).
 fn fit_distance(fh: f64, fov_deg: f64, aspect: f64) -> f64 {
     (fh / (2. * (0.5 * fov_deg.to_radians()).tan()) / aspect.min(1.)).max(0.15)
-}
-
-/// `x` to 2 significant digits (`frames_report` rounding).
-fn sig2(x: f64) -> f64 {
-    if x == 0. {
-        return 0.;
-    }
-    let k = 10f64.powi(1 - x.abs().log10().floor() as i32);
-    (x * k).round() / k + 0.
 }
 
 /// Vertical fov (deg) of a full-frame lens: 2·atan(12 mm / f).
@@ -1557,5 +1567,119 @@ mod tests {
         );
         assert!(err(r#"{"pair":["A","A"]}"#, "").starts_with("coverage.pair"));
         assert!(err(r#"{}"#, "").starts_with("coverage.pair"));
+    }
+
+    /// Eye 5 m out on +Z looking at the origin, 60 deg vfov, 16:9; the half-width and half-height of the frame on
+    /// the plane z = 0.
+    fn front_view() -> (View, f64, f64) {
+        let v = look(V(0., 0., 5.), V::default(), 60., NEAR, 1600, 900).unwrap();
+        let half = |px: usize| 5. * 0.5 * px as f64 / v.focal;
+        let (hw, hh) = (half(v.w), half(v.h));
+        (v, hw, hh)
+    }
+
+    /// The four corners of an axis-aligned square of half-size `r` at (x, y) on the plane z.
+    fn square(x: f64, y: f64, z: f64, r: f64) -> Vec<V> {
+        vec![
+            V(x - r, y - r, z),
+            V(x + r, y - r, z),
+            V(x + r, y + r, z),
+            V(x - r, y + r, z),
+        ]
+    }
+
+    /// A quad [x0, x1] x [y0, y1] on the plane z: its corners and two triangles.
+    fn wall(x: [f64; 2], y: [f64; 2], z: f64) -> Drawn {
+        let c = [V(x[0], y[0], z), V(x[1], y[0], z), V(x[1], y[1], z), V(x[0], y[1], z)];
+        Drawn {
+            body: c.to_vec(),
+            head: vec![],
+            tris: vec![[c[0], c[1], c[2]], [c[0], c[2], c[3]]],
+        }
+    }
+
+    fn actor(body: Vec<V>, head: Vec<V>) -> Drawn {
+        Drawn {
+            body,
+            head,
+            tris: vec![],
+        }
+    }
+
+    #[test]
+    fn head_in_is_the_share_of_the_head_inside_the_frame() {
+        let (v, hw, _) = front_view();
+        let body = square(0., 0., 0., 1.);
+        let n = |head: Vec<V>| framing_numbers(&v, &actor(body.clone(), head), &[])[0].unwrap();
+        assert_eq!(n(square(0., 0., 0., 0.1)), 1.);
+        // centred on the right edge of the frame
+        assert!(near(n(square(hw, 0., 0., 0.1)), 0.5, 0.01));
+        // wholly right of the frame, and behind the eye
+        assert_eq!(n(square(3. * hw, 0., 0., 0.1)), 0.);
+        assert_eq!(n(square(0., 0., 9., 0.1)), 0.);
+        assert_eq!(framing_numbers(&v, &actor(body, vec![]), &[])[0], None, "no head");
+    }
+
+    #[test]
+    fn h_frac_is_the_height_of_the_part_inside_the_frame() {
+        let (v, _, hh) = front_view();
+        // a square and its centre
+        let h = |r: f64| {
+            let mut body = square(0., 0., 0., r);
+            body.push(V::default());
+            framing_numbers(&v, &actor(body, vec![]), &[])[1].unwrap()
+        };
+        // the middle half of the frame height
+        assert!(near(h(0.5 * hh), 0.5, 1e-9));
+        // three frame heights tall: the part inside is the whole height, not 3
+        assert!(near(h(3. * hh), 1., 1e-9));
+    }
+
+    #[test]
+    fn fg_cover_is_the_frame_share_under_a_nearer_actor() {
+        let (v, _, _) = front_view();
+        let own = actor(square(0., 0., 0., 1.), vec![]);
+        // at 2.5 m from the eye, from past the left edge to the centre line, past the top and bottom
+        let left = wall([-9., 0.], [-9., 9.], 2.5);
+        assert_eq!(framing_numbers(&v, &own, &[&left])[2], Some(0.5));
+        // the same wall behind the actor covers nothing in front of it
+        let behind = wall([-9., 0.], [-9., 9.], -3.);
+        assert_eq!(framing_numbers(&v, &own, &[&behind])[2], Some(0.));
+        assert_eq!(framing_numbers(&v, &own, &[])[2], None, "no other actor");
+    }
+
+    #[test]
+    fn an_actor_out_of_view_has_no_height_or_cover_and_its_head_reads_0() {
+        let (v, hw, _) = front_view();
+        let left = wall([-9., 0.], [-9., 9.], 2.5);
+        for (x, z) in [(3. * hw, 0.), (0., 9.)] {
+            let away = actor(square(x, 0., z, 1.), square(x, 0., z, 0.1));
+            assert_eq!(
+                framing_numbers(&v, &away, &[&left]),
+                [Some(0.), None, None],
+                "at x {x}, z {z}"
+            );
+        }
+    }
+
+    #[test]
+    fn worst_frame_is_the_frame_whose_head_is_least_in() {
+        let j = job(r#"{"pair":["A","B"],"cuts":[{"shot":"single","on":"A"}]}"#);
+        let c = Coverage::parse(&j, &labels(), 24.).unwrap().unwrap();
+        let (v, hw, _) = front_view();
+        let views = [v; 4];
+        // A's head: in, half out, a quarter out, in; B stands well right of the frame
+        let head_x = [0., hw, hw - 0.05, 0.];
+        let drawn = |f: usize| {
+            let x = head_x[f - 10];
+            vec![
+                actor(square(0., 0., 0., 1.), square(x, 0., 0., 0.1)),
+                actor(square(3. * hw, 0., 0., 1.), vec![]),
+            ]
+        };
+        let (f, eye, n) = c.worst_frame(&c.cuts[0], &views, 10, &drawn).unwrap();
+        assert_eq!(f, 11);
+        assert_eq!(eye.a(), [0., 0., 5.]);
+        assert!(near(n[0].unwrap(), 0.5, 0.01), "{n:?}");
     }
 }
