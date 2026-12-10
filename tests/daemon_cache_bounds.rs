@@ -124,13 +124,17 @@ fn unique_models_stay_inside_the_cache_budget_and_waits_are_reported() {
             assert!((0.0..=wall).contains(&s), "{wait} {s} vs wall_s {wall}");
         }
         let cache = metrics.get("cache");
+        // the budgets do not change from job to job: `job-list` names them, the reply does not
+        assert_eq!(*cache.get("model_budget_bytes"), Val::Null, "{cache:?}");
+        let list = daemon.submit(r#"{"op":"job-list"}"#);
+        let budgets = list.get("result").get("cache");
         // half of FORMFRAME_CACHE_MB holds parsed models
-        assert_eq!(cache.get("model_budget_bytes").as_f64(), budget / 2.0);
+        assert_eq!(budgets.get("model_budget_bytes").as_f64(), budget / 2.0);
         assert_eq!(
-            cache.get("gpu_resident_budget_bytes").as_f64(),
+            budgets.get("gpu_resident_budget_bytes").as_f64(),
             budget / 4.0
         );
-        assert!(cache.get("job_history_budget_bytes").as_f64() >= budget / 4.0);
+        assert!(budgets.get("job_history_budget_bytes").as_f64() >= budget / 4.0);
         let bytes = cache.get("model_bytes").as_f64();
         assert!(bytes <= budget / 2.0, "model cache {bytes} over its budget");
         assert!(cache.get("model_entries").as_f64() >= 1.0, "{cache:?}");
@@ -172,7 +176,9 @@ fn gpu_resident_assets_of_new_files_do_not_outlive_a_zero_budget() {
             Val::Null => 0.0,
             v => v.as_f64(),
         };
-        assert_eq!(n("gpu_resident_budget_bytes"), 0.0, "{cache:?}");
+        let list = daemon.submit(r#"{"op":"job-list"}"#);
+        let budgets = list.get("result").get("cache");
+        assert_eq!(*budgets.get("gpu_resident_budget_bytes"), Val::Null, "0 is left out");
         // every upload is freed when its shot ends, so nothing stays resident
         assert_eq!(n("gpu_resident_entries"), 0.0, "{cache:?}");
         assert_eq!(n("gpu_resident_bytes"), 0.0, "{cache:?}");
