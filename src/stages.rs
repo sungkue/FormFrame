@@ -263,7 +263,14 @@ pub(crate) fn panel<'a>(cams: &'a J, name: &str) -> R<&'a J> {
         .items()?
         .iter()
         .find(|c| c["name"].s().ok() == Some(name))
-        .ok_or_else(|| format!("unknown camera panel {name}").into())
+        .ok_or_else(|| {
+            let names = cams["panels"].list().unwrap_or(&[]).iter();
+            format!(
+                "unknown camera panel {name}{}",
+                crate::discovery::name_help(name, names.filter_map(|c| c["name"].s().ok()))
+            )
+            .into()
+        })
 }
 pub(crate) fn projection(c: &J, h: f64) -> R<[[f64; 4]; 3]> {
     if c["P_pixel"] != J::Null {

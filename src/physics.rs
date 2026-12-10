@@ -21,7 +21,9 @@ fn soft(v: V, max: f64) -> V {
 fn opt(j: &J, k: &str, default: f64, min: f64, max: f64) -> R<f64> {
     let value = j[k].opt_f(default)?;
     if !(min..=max).contains(&value) {
-        return fail(&format!("invalid physics parameter {k}"));
+        return fail(&format!(
+            "invalid physics parameter {k}: got {value}, allowed {min}..={max}"
+        ));
     }
     Ok(value)
 }

@@ -845,12 +845,19 @@ pub(crate) fn compute_views_for_spec(
     let cam = &j["camera"];
     let subj_idx = cam["subject_actor"].opt_u(0)?;
     if subj_idx >= actors.len() {
-        return fail("camera.subject_actor out of range");
+        return fail(&format!(
+            "camera.subject_actor out of range: got {subj_idx}, the shot has {} actors (0..={})",
+            actors.len(),
+            actors.len().saturating_sub(1)
+        ));
     }
     let sh_idx_opt = if cam["shoulder_actor"] != J::Null {
         let idx = cam["shoulder_actor"].u()?;
         if idx >= actors.len() {
-            return fail("camera.shoulder_actor out of range");
+            return fail(&format!(
+                "camera.shoulder_actor out of range: got {idx}, the shot has {} actors",
+                actors.len()
+            ));
         }
         Some(idx)
     } else if actors.len() > 1 && subj_idx == 0 {

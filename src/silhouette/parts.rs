@@ -81,7 +81,12 @@ impl Anatomy {
             NAMES
                 .iter()
                 .position(|&k| k == s && !s.is_empty())
-                .ok_or_else(|| format!("unknown silhouette part {s}"))
+                .ok_or_else(|| {
+                    format!(
+                        "unknown silhouette part {s}{}",
+                        crate::discovery::name_help(s, NAMES.iter().copied().filter(|n| !n.is_empty()))
+                    )
+                })
         };
         let mut bones = vec![0; m.names.len()];
         if let J::Obj(o) = &j["part_bones"] {

@@ -118,7 +118,12 @@ pub(crate) fn track(t: &Tracks, name: &str, f: f64) -> R<V> {
     for part in name.split('+') {
         let line = t
             .get(part)
-            .ok_or_else(|| format!("missing keypoint {part}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "missing keypoint {part}{}",
+                    crate::discovery::name_help(part, t.keys().map(String::as_str))
+                )
+            })?;
         sum = sum + sample(line, f);
         n += 1
     }
