@@ -1,5 +1,5 @@
 # 유기체 비례: 변곡점 집중과 실루엣 역투영 교정
-> 인체·4족 크리처의 비례를 레퍼런스 실루엣에 맞춘다 | op: `shape-diff`, `shot`, `forma` | 선행 무렌더 게이트: `shape-diff` `output_mode:"gate"` `status` | 경계: `docs/ai/modeling.md`의 5단계 루프는 반복하지 않고 가리키기만 한다.
+> 인체·4족 크리처의 비례를 레퍼런스 실루엣에 맞춘다 | op: `shape-diff`, `shot`, `make-model` | 선행 무렌더 게이트: `shape-diff` `output_mode:"gate"` `status` | 경계: `docs/ai/modeling.md`의 5단계 루프는 반복하지 않고 가리키기만 한다.
 
 계측: H = 모델 높이(`hero_static.glb` 1.70 m, `beast_static.glb` 0.94 m). 레퍼런스는 `shot` `passes:["mask"]` 정사영 640 px(또는 같은 배경 분리가 되는 컨셉 아트). 판정은 `output_mode:"gate"`의 `status`와 `failures[]`(`code`, `max_val`, `focus_pos`)만 쓴다. 수치 처방에 쓰는 `silhouette_iou`, `slice_errors[].width_err_pct`(구간 폭 오차 %), `suggested_patches[].recommended_scale`·`recommended_offset_m`·`span`은 같은 요청을 `output_mode:"advisory"`로 한 번 더 돌려야 나온다. 구간 = 슬라이스 축 방향 실루엣 길이 / `slices`(인체 y: 0.042 * H). 코드 PASS = 평균 IoU ≥ 0.90, chamfer ≤ 4 px, |aspect| ≤ 5%, 최대 |slice| ≤ 8%(`src/shape_diff.rs:715-718`).
 
@@ -11,7 +11,7 @@
 | `[카메라 거리·스케일]` 레퍼런스 해상도 | 마스크 레퍼런스 실루엣 높이 ≥ 540 px, 테두리 여백 ≥ 5%. 해상도가 낮으면 픽셀 양자화가 자기 대조 바닥 오차로 남는다. (키트 실측, 자기 대조 최대 slice: 326 px -16.3% FAIL, 380 px +3.6%, 435 px -6.3%, 489 px -6.6%로 경계 8%까지 여유 1.4%p, 544 px +2.5%.) |
 | `[질량·에너지 등급]` 인체 | `axis:"y"`, 정면+측면. 정면 `axis:"x"`는 auto_align이 팔 폭으로 맞춰 허리 +15%·어깨 +12%·머리 +10%를 모두 PASS로 놓친다. |
 | `[질량·에너지 등급]` 4족 | 측면 `axis:"z"`(몸 길이 축). `axis:"y"`는 앞다리 굵기 +10%를 +0.8% PASS로 놓친다(행마다 앞다리 앞 끝~뒷다리 뒤 끝을 재기 때문). |
-| `[런타임 환경 체크]` Free Core | 기준: 모든 키가 공개 `shape-diff`·`shot`·`forma` 스키마에 있는가. 있음, 애드인 승격점 0개. |
+| `[런타임 환경 체크]` Free Core | 기준: 모든 키가 공개 `shape-diff`·`shot`·`make-model` 스키마에 있는가. 있음, 애드인 승격점 0개. |
 
 ## 2단 — 강약 배분표 (Precision Focus 20% vs Economy & Cheat 80%)
 | 구분 | 대상 | 수치 기준과 수단 |
@@ -48,7 +48,7 @@
 - [축 A] If 허리 프로파일 점 폭 +15% → 점이 위아래 두 구간에 걸쳐 이웃 구간까지 번진다(0.58~0.63 * H +11.3%, 위 구간 +9.6%). IoU 0.981이라 IoU로는 안 보인다(어깨 +12%, 다리 +10%도 IoU 0.957~0.980, slice +9.6~+12.1%) → Must 두 구간에 걸친 점 2개 모두 × `recommended_scale`(허리 0.90, 640 마스크) + 정면·측면 재대조(+3.2% PASS).
 - [축 A] If 끝 파트(머리) 반지름 +10% → H +1.2%라 `auto_align`이 전체를 줄여 인접 구간 부호가 뒤집힌다(640 마스크: -63.8% / 바로 위 +21.0%, 배율 2.76은 쓸 수 없다) → Must 머리 중심을 반지름 증가분만큼 내려 H 고정(오차가 머리 구간 3개에 같은 부호로 모인다: +23.7 / +9.9 / +8.5%, aspect +4.3%) + 머리 반지름을 레퍼런스 값으로 되돌려 재대조.
 - [축 B] If 끝 파트(머리) +20% 과장 → H +2.5%라 `auto_align`이 몸 전체를 줄여 어깨·목 구간까지 부호가 갈린다(사실 레퍼런스 IoU 0.874, 인접 +79.8 / -29.1%) → Must 머리 중심을 반지름 증가분 Δr만큼 내려 H 유지(IoU 0.963, 오차가 0.83 * H 위에 같은 부호로 모임) + 그 대가인 손실 2개를 컨셉 레퍼런스에 그대로 그려 넣고 교체 뒤 다시 잰다: 턱이 2Δr 내려가 목 길이가 2Δr 줄고(머리 반지름 0.065 * H 기준 2Δr = 0.026 * H [1.7m 0.044 m], 측면 목 구간 +23.5%), 측면 깊이가 늘어 aspect가 +4.3 → +8.5%로 코드 한도 5%를 넘는다(`src/shape_diff.rs:717`).
-- [축 A·B] If 전신 단일 메시 접합부를 `mesh-polish` `sdf_fillet`으로 정리 → 1.70 m·`sdf_resolution` 128에서 slice -9.3~-11.0% FAIL, 비다양체도 남음 → Must 접합은 `forma` 소스에서 고친다(전신 `sdf_fillet`은 비례 게이트를 깨므로 쓰지 않는다).
+- [축 A·B] If 전신 단일 메시 접합부를 `mesh-polish` `sdf_fillet`으로 정리 → 1.70 m·`sdf_resolution` 128에서 slice -9.3~-11.0% FAIL, 비다양체도 남음 → Must 접합은 `make-model` 소스에서 고친다(전신 `sdf_fillet`은 비례 게이트를 깨므로 쓰지 않는다).
 
 | 상황 | 규칙 | 키 | 키트 실측 |
 |---|---|---|---|
@@ -82,7 +82,7 @@
 ```
 4족 변형: 앞다리 반지름 +10%와 측면 대조.
 ```json
-{"op":"forma","args":["eval","--no-strict","-","-o","of_qleg.glb"],"compact":true,"stdin":"body = box(0.3, 0.9, 0.3) | align_z0(0.5)\nfl = cyl(0.055, 0.5, segs=12) | align_z0(0.0) | move(0.11,0.35,0)\nfr = cyl(0.055, 0.5, segs=12) | align_z0(0.0) | move(-0.11,0.35,0)\nhl = cyl(0.05, 0.5, segs=12) | align_z0(0.0) | move(0.11,-0.35,0)\nhr = cyl(0.05, 0.5, segs=12) | align_z0(0.0) | move(-0.11,-0.35,0)\nneck = cyl(0.07, 0.25, segs=12, axis=y) | move(0,0.55,0.78)\nhead = box(0.18,0.26,0.18) | move(0,0.72,0.85)\ntail = cyl(0.03, 0.3, segs=8, axis=y) | move(0,-0.6,0.7)\nq = body | add(fl) | add(fr) | add(hl) | add(hr) | add(neck) | add(head) | add(tail) | mat(\"fur\", color=(0.5,0.4,0.3), roughness=0.8)"}
+{"op":"make-model","script":"_body = box(0.3, 0.3, 0.9) | align_ymin(0.5)\n_fl = cyl(0.055, 0.5, segs=12) | align_ymin(0.0) | move(0.11, 0, -0.35)\n_fr = cyl(0.055, 0.5, segs=12) | align_ymin(0.0) | move(-0.11, 0, -0.35)\n_hl = cyl(0.05, 0.5, segs=12) | align_ymin(0.0) | move(0.11, 0, 0.35)\n_hr = cyl(0.05, 0.5, segs=12) | align_ymin(0.0) | move(-0.11, 0, 0.35)\n_neck = cyl(0.07, 0.25, segs=12, axis=\"z\") | move(0, 0.78, -0.55)\n_head = box(0.18, 0.18, 0.26) | move(0, 0.85, -0.72)\n_tail = cyl(0.03, 0.3, segs=8, axis=\"z\") | move(0, 0.7, 0.6)\nq = _body | add(_fl) | add(_fr) | add(_hl) | add(_hr) | add(_neck) | add(_head) | add(_tail) | mat(\"fur\", color=(0.5,0.4,0.3), roughness=0.8)\n","output":"of_qleg.glb","compact":true}
 ```
 ```json patch=shot
 {"model":"beast_static.glb","output":"of_bs.png","camera":{"projection":"ortho","yaw_deg":90,"pitch_deg":0,"ortho_scale":2.0,"distance":4,"target":[0,0.47,-0.05]}}

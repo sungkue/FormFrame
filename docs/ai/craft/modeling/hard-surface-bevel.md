@@ -1,5 +1,5 @@
 # 하드서피스 베벨 위계와 휴식면
-> 무기·소품의 파트별 차등 베벨, 파팅 음각, 칼날 예외 | op: `mesh-polish`, `mesh-qa`, `shot`, `forma` | 선행 무렌더 게이트: `mesh-qa` stage 4 `passed` + `edge_finish.worst_razor_spans[]`(상위 5개만, 3단 사각지대) | 경계: `docs/ai/modeling.md`의 5단계 루프·레시피는 반복하지 않고 가리키기만 한다.
+> 무기·소품의 파트별 차등 베벨, 파팅 음각, 칼날 예외 | op: `mesh-polish`, `mesh-qa`, `shot`, `make-model` | 선행 무렌더 게이트: `mesh-qa` stage 4 `passed` + `edge_finish.worst_razor_spans[]`(상위 5개만, 3단 사각지대) | 경계: `docs/ai/modeling.md`의 5단계 루프·레시피는 반복하지 않고 가리키기만 한다.
 
 `mesh-qa` 실패 시 표준 1회 수정: `formframe mesh-polish --standalone --json polish.json`(`{"op":"mesh-polish","model":"in.glb","output":"in_pol.glb","mode":"auto"}`) → 같은 `stage`·`style`로 `mesh-qa` 재실행. 남은 `failed_checks`는 4단 축 A 첫째 공식(원기둥·원뿔 파트 `sdf_fillet`)으로 간다. (실측 `raw_forma.glb` stage 4: SLIVER 48개·RAZOR·NOISY·UV_OVERLAP → `mode:"auto"` 1회 뒤 RAZOR·NOISY·UV는 풀렸지만 SLIVER는 300개 3.0%로 늘었다.)
 
@@ -13,7 +13,7 @@
 | `[카메라 거리·스케일]` 근접(최근접 컷 bevel_px ≥ 1) | 베벨이 화면 픽셀을 바꾸기 시작하므로 반경을 고른다: 반경 = max(1 px 역산값, `sdf_fillet` 파트는 2.9 vox), 상한 0.25 * T. (키트 실측: 칼날 0.002 m 대 0.0005 m 렌더 차이 픽셀 1 px 630개, 2 px 1198개, 3 px 1872개.) |
 | `[카메라 거리·스케일]` 원경(bevel_px < 1) | 반경은 3단 Locked 하한만 지키고 렌더 확인용 재시도는 하지 않는다(0.38 px에서 s1과 s3 렌더가 눈으로 같다). |
 | `[질량·에너지 등급]` 파트 크기 | 반경 순서 대 > 중 > 칼날: 가드 0.0058 * H [1.7m 기준 0.0099 m] > 폼멜 0.0039 * H [0.0066 m] > 그립 0.0027 * H [0.0046 m] > 칼날 0.0019 * H [0.0033 m]. |
-| `[런타임 환경 체크]` Free Core | 기준: 모든 키가 공개 `mesh-polish`·`mesh-qa`·`shot`·`forma` 스키마에 있는가. 있음, 애드인 승격점 0개. |
+| `[런타임 환경 체크]` Free Core | 기준: 모든 키가 공개 `mesh-polish`·`mesh-qa`·`shot`·`make-model` 스키마에 있는가. 있음, 애드인 승격점 0개. |
 
 ## 2단 — 강약 배분표 (Precision Focus 20% vs Economy & Cheat 80%)
 | 구분 | 대상 | 수치 기준과 수단 |
@@ -54,7 +54,7 @@
 - [축 A] If 넓은 면 파트의 `edge_bevel` 반경 ↑ → 띠 삼각형이 secondary로 세져 rest 하락(랜턴 s2: 0.0034 * H 56% → 0.02 * H 19%, `NOISY_OVERDETAIL`) → Must 원기둥·원뿔 파트 `sdf_fillet` + Locked 격자식(0.0068 * H에서 몸통·뚜껑만 `sdf_fillet`: rest 82%, SLIVER 0.0%).
 - [축 A] If 칼날 `segments` 3(캐치라이트 다단) → 끝·어깨 8개 모서리에 21변 80.6° 별(s2 15변 80.5°), 끝 넓은 면 zebra 끊김 → Must 칼날 `segments` 1 + 반경 0.17 * T 유지로 모따기 띠 폭 확보(스팬 3변 68°, 끝 zebra 연속).
 - [축 A] If `sdf_fillet` 반경 < 2.9 vox(가드 0.004 m = 1.9 vox) → 끝면 세로 필렛에 크리스(`_curvature` 세로 노랑 선과 자홍, guard ≥ 35° 변 13개·최대 56°, zebra 끊김), stage 4는 PASS 그대로 → Must 반경을 2.9 vox 이상(0.006 m: 크리스 사라짐, 2.6 vox는 모서리 자홍 잔존) + 반경을 못 올리면 `sdf_resolution`을 올리되 Locked 격자식 안에서.
-- [축 B] If 칼날을 `preserve_sharp`로 → 길이 1구간 원본이면 rest 28% `NOISY_OVERDETAIL` FAIL → Must 칼날 원본을 `forma` `loft`로 길이 4구간 이상 다시 만든다(rest 65% PASS) + 생짜 능선의 razor 비율 ≤ 0.05 확인(1.8%, 스팬 blade 64변 78°).
+- [축 B] If 칼날을 `preserve_sharp`로 → 길이 1구간 원본이면 rest 28% `NOISY_OVERDETAIL` FAIL → Must 칼날 원본을 `make-model` `loft`로 길이 4구간 이상 다시 만든다(rest 65% PASS) + 생짜 능선의 razor 비율 ≤ 0.05 확인(1.8%, 스팬 blade 64변 78°).
 - [축 B] If 작은 파트의 `sdf_fillet` 반경·해상도 ↑ → 격자 초과로 열림(폼멜 S 0.045 m, r 0.004 m, res 128: 154.8 > 148) → Must `sdf_resolution` ≤ 144 / (1 + 2·r/S) + stage 4 게이트(res 112: 135.9, PASS).
 
 | 상황 | 규칙 | 키 | 키트 실측 |
@@ -98,7 +98,7 @@
 {"model":"hsb_ps.glb"}
 ```
 ```json
-{"op":"forma","args":["eval","--no-strict","--scene","-","-o","sword_l4.glb"],"compact":true,"stdin":"blade = loft([(0.11+0.2*k, [(-0.025,-0.006),(0.025,-0.006),(0.025,0.006),(-0.025,0.006)]) for k in range(5)])\nguard = box(0.2,0.035,0.03) | move(0,0,0.095)\ngrip = cyl(0.016,0.16,segs=16)\npommel = box(0.045,0.035,0.04) | move(0,0,-0.1)"}
+{"op":"make-model","script":"blade = loft([(0.11 + 0.2*k, [(-0.025,-0.006),(0.025,-0.006),(0.025,0.006),(-0.025,0.006)]) for k in range(5)])\nguard = box(0.2, 0.03, 0.035) | move(0, 0.095, 0)\ngrip = cyl(0.016, 0.16, segs=16)\npommel = box(0.045, 0.04, 0.035) | move(0, -0.1, 0)\n","output":"sword_l4.glb","compact":true}
 ```
 ```json patch=mesh-polish
 {"model":"sword_l4.glb","output":"hsb_ps4.glb","part_rules":[{"match":"guard","mode":"sdf_fillet","bevel_radius":0.006},{"match":"pommel","mode":"sdf_fillet","bevel_radius":0.004},{"match":"grip","mode":"sdf_fillet","bevel_radius":0.0028},{"match":"blade","preserve_sharp":true}]}

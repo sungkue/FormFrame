@@ -62,9 +62,9 @@ jobs:
       - name: Verify self-contained examples (dry-run & quickstart)
         shell: pwsh
         run: |
-          .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\quickstart-forma-shot.json
+          .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\quickstart-make-model-shot.json
           .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\cutscene-vfx-batch.json
-          .\target\release\formframe.exe batch --standalone --json .\examples\quickstart-forma-shot.json
+          .\target\release\formframe.exe batch --standalone --json .\examples\quickstart-make-model-shot.json
 
   macos-build-and-test:
     runs-on: macos-latest

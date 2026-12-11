@@ -260,12 +260,6 @@ pub fn print_response(j: &J, res: J) -> R<()> {
         );
     }
     println!("{}", res.dump());
-    if let Ok(code) = res["result"]["exit_code"].u()
-        && j["op"].s().ok() == Some("forma")
-        && code != 0
-    {
-        std::process::exit(code as i32);
-    }
     if res["error"] != J::Null {
         std::process::exit(1);
     }
@@ -451,6 +445,7 @@ impl Runtime {
     }
     fn submit(&self, j: &J) -> R<J> {
         crate::validate(j)?;
+        crate::validate::top_level_files(j)?;
         let op = j["op"].s()?;
         let exec = crate::ops::lookup(op)
             .and_then(|o| o.def())
@@ -563,8 +558,7 @@ impl Runtime {
         };
         let _work = (!fast).then(crate::parallel::enter_job);
         use crate::ops::Exec;
-        // Forma plans its own dry run
-        if dry && !matches!(def.map(|d| &d.exec), Some(Exec::Forma)) {
+        if dry {
             crate::validate::inputs(job, &Default::default())?;
             let mut plan = obj([("status", st("planned")), ("op", st(kind))]);
             let data = match def.map(|d| &d.exec) {
@@ -604,13 +598,6 @@ impl Runtime {
             Exec::Job { run, .. } => run(job)?,
             Exec::Loader(run) => run(job, &load)?,
             Exec::Runtime { run, .. } => run(self, job)?,
-            Exec::Forma => {
-                return if !in_batch && job["async"] == J::Bool(true) && !dry {
-                    crate::forma::async_execute(job)
-                } else {
-                    crate::forma::execute(job)
-                };
-            }
             Exec::Batch | Exec::JobControl => {
                 return fail(&format!("{kind} cannot run as a leaf job"));
             }
@@ -708,20 +695,16 @@ pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
     let mut metrics = system::end();
     let mut response = obj([]);
     match result {
-        Ok(v) => {
-            if op == "forma" && v["exit_code"].u().is_ok_and(|c| c != 0) {
-                response["error"] = st(&format!(
-                    "Forma exited with code {}; see result.stderr or result.stdout",
-                    v["exit_code"].u().unwrap()
-                ));
-            }
-            response["result"] = v;
-        }
+        Ok(v) => response["result"] = v,
         Err(e) => {
             response["error"] = st(&e.to_string());
             response["hint"] = st(
                 "Check the named field, file or index against tool describe and inspect; use a new version for changed outputs.",
             );
+            if let Some(he) = e.downcast_ref::<crate::HintError>() {
+                response["error"] = st(&he.error);
+                response["hint"] = st(&he.hint);
+            }
         }
     }
     let mut log = obj([("op", st(op)), ("error", response["error"].clone())]);

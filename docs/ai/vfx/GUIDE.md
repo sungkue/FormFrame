@@ -57,7 +57,7 @@
 ## 4. 고품질 실전 기법 4가지
 
 1. **형태 vs 질감 분업 (`mesh_sequence` × `custom_shader`)**:
-   - 파도·기둥처럼 **메시 자체가 휘고 말리는 움직임**은 `mesh_sequence` 또는 `forma`+리깅/본으로 만들고, **표면의 Fresnel 반사·2중 코스틱스·국소 색수차·거품 컷아웃**만 GPU `custom_shader`(`shade_custom()`)로 처리한다.
+   - 파도·기둥처럼 **메시 자체가 휘고 말리는 움직임**은 `mesh_sequence` 또는 `make-model`+리깅/본으로 만들고, **표면의 Fresnel 반사·2중 코스틱스·국소 색수차·거품 컷아웃**만 GPU `custom_shader`(`shade_custom()`)로 처리한다.
 2. **예고·박자 애니메이션 (`material_keys` · `light_keys`)**:
    - 정적인 `emissive`/`point_lights` 대신 `frame`별 키프레임(`0 → 피크 → 0`)을 넣어야 발동 직전의 긴장감과 소멸 여운이 산다.
 3. **고주파 디테일 보존 (Cutout vs Motion Blur 트레이드오프)**:

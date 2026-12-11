@@ -1,5 +1,5 @@
 # 의상·갑옷·소품 부착: 휘는 것과 안 휘는 것
-> 유연 의상 `weight_transfer` 대 경질 갑옷·무기 `rigid` 소켓 분기와 관통 면제 | op: `forma`, `assemble`, `clip-edit`, `score`, `sample`, `shot` | 선행 무렌더 게이트: `score` gate `MESH_PEN` + 보조 `mesh_pairs` 게이트 + `sample` 팔 하강각 | 경계: `docs/ai/modeling.md`의 `assemble` 기본 예시, `skeleton-skin-deform.md`의 몸 리그 수정, `craft/physics/cloth-hair-oscillation.md`의 자락 흔들림은 가리키기만 한다.
+> 유연 의상 `weight_transfer` 대 경질 갑옷·무기 `rigid` 소켓 분기와 관통 면제 | op: `make-model`, `assemble`, `clip-edit`, `score`, `sample`, `shot` | 선행 무렌더 게이트: `score` gate `MESH_PEN` + 보조 `mesh_pairs` 게이트 + `sample` 팔 하강각 | 경계: `docs/ai/modeling.md`의 `assemble` 기본 예시, `skeleton-skin-deform.md`의 몸 리그 수정, `craft/physics/cloth-hair-oscillation.md`의 자락 흔들림은 가리키기만 한다.
 
 H = `inspect` `height`(키트 1.70 m). 겨드랑이 높이 = T포즈 팔 단면 아랫면 y(키트 1.327 m), 허벅지 기준 = `sample @rest` `thigh` 머리 y(키트 0.777 m). 관통 = `score` gate `failures[]`의 `pair`·`max_val`(엔진 고정 cm, `min_depth_cm` 기본 0.3, 통과시키려고 올리지 않는다)·`focus_pos`. 팔 하강각 = `sample`의 `upper_arm.L`→`forearm.L` 머리 벡터 Δ의 3D 각 `asin(−Δy/|Δ|)`(수평 아래가 +). 측면 거상의 판 충돌 예측값이고 판정은 gate `mesh_pairs` 몸–판이다(앞으로 든 팔은 하강각이 작아도 판에서 멀어진다). 판 한계각 = 그 몸·판으로 돌린 측면 Z 스윕(5단)의 첫 관통 프레임 하강각 + 2°.
 
@@ -52,7 +52,7 @@ H = `inspect` `height`(키트 1.70 m). 겨드랑이 높이 = T포즈 팔 단면 
 
 1. [축 A] If 아랫단 < y(thigh) + 0.084 * H → 허벅지 굴곡이 앞자락을 뚫고(+0.049 * H에서 0.5 cm), 다리 사이까지 내리면 자락이 좌우 허벅지 가중치로 갈라진다(4.4 cm) → Must 아랫단을 그 높이로 + 그 아래 흔들림은 `cloth_sway`(1단)로 (키트 실측: 0.92 m PASS. 다리별 `weight_transfer` 패널은 Walk 13.8 cm FAIL).
 2. [축 A] If 윗단 > 겨드랑이 − 0.11 * H → 겨드랑이 몸 정점의 상완 가중치를 물려받아 자락이 팔과 들린다(0.7~0.9 cm) → Must 윗단 하향 + 소매는 어깨·팔꿈치를 넘지 않는 상완 띠(반경 = 팔 반경 + 0.009 * H) (키트 실측: 윗단 1.14 m PASS, 상완 띠 단독 Idle·Walk PASS, 어깨–팔꿈치 소매는 0.9~2.3 cm FAIL).
-3. [축 A] If 판 한계각 위로 팔을 드는 클립에 `chest` 부모 판 → 팔이 판을 뚫는다(2단 판 부모) → Must 교정 피벗 몸의 `upper_arm`에 반관(half-tube) 가드(forma: 사각 단면 `revolve` 관을 `cut(box)`로 절반)를 `rigid`로: 안쪽 반경 = 가드 구간 팔 최대 반경 + 0.003 m(0.0018 * H), 두께 0.005 m(0.003 * H), 림 평면이 팔 메시 축을 지나게 `offset` = [−(팔 축 − 본 선 높이), 가드 중심까지 거리, 0], `rot_deg` 0(관 축 = 본 +Y) + F0·F10·F30·F50 근접 컷(반두께 < 0.3 cm라 gate는 셸 사각지대, 3단) (키트 실측 `skeleton-skin-deform.md` 교정 몸: 길이 0.16 m(0.094 * H)·안쪽 0.056 m·`offset` [−0.007, 0.11, 0]에서 거상 클립 gate `MESH_PEN` 0, 계산 틈 0.2~0.5 cm ≤ 두께, 4컷 밀착·뚫림 없음. 돔 판(`rot_deg` [0,0,80])은 림 중심 틈 1.6 cm로 뜬다). 어깨 관절 위는 덮지 못한다: 클래비클이 없어 거상 전 구간에서 어깨를 따라갈 부모 본이 없다(엔진 한계, `skeleton-skin-deform.md` 3단).
+3. [축 A] If 판 한계각 위로 팔을 드는 클립에 `chest` 부모 판 → 팔이 판을 뚫는다(2단 판 부모) → Must 교정 피벗 몸의 `upper_arm`에 반관(half-tube) 가드(make-model: 사각 단면 `revolve` 관을 `cut(box)`로 절반)를 `rigid`로: 안쪽 반경 = 가드 구간 팔 최대 반경 + 0.003 m(0.0018 * H), 두께 0.005 m(0.003 * H), 림 평면이 팔 메시 축을 지나게 `offset` = [−(팔 축 − 본 선 높이), 가드 중심까지 거리, 0], `rot_deg` 0(관 축 = 본 +Y) + F0·F10·F30·F50 근접 컷(반두께 < 0.3 cm라 gate는 셸 사각지대, 3단) (키트 실측 `skeleton-skin-deform.md` 교정 몸: 길이 0.16 m(0.094 * H)·안쪽 0.056 m·`offset` [−0.007, 0.11, 0]에서 거상 클립 gate `MESH_PEN` 0, 계산 틈 0.2~0.5 cm ≤ 두께, 4컷 밀착·뚫림 없음. 돔 판(`rot_deg` [0,0,80])은 림 중심 틈 1.6 cm로 뜬다). 어깨 관절 위는 덮지 못한다: 클래비클이 없어 거상 전 구간에서 어깨를 따라갈 부모 본이 없다(엔진 한계, `skeleton-skin-deform.md` 3단).
 4. [축 B] If 면제 쌍에 몸 메시 이름을 쓴다 → 같은 문자열을 가진 의상–소품 쌍까지 사라진다 → Must 보조 게이트 `mesh_pairs:[["Coat","Sword"],["Coat","Pauldron"]]`(면제 없이) (키트 실측: 손잡이가 코트 벽을 지나는 시험 조립에서 주 게이트는 Coat–grip을 지우고, 보조 게이트는 Coat–grip 0.8 cm FAIL).
 5. [공통] If `pommel` 관통 > 0 → 손잡이 중심이 손 앞에 있다 → Must 관통 1 cm당 `hand` +Y `offset` 1.9~2.7 cm(0.011~0.016 * H) 후 재측정 (키트 실측: offset 0 / 0.04 / 0.07 m → Idle pommel 3.2 / 1.1 / 0 cm. Slash는 모션 문제로 3.7 cm).
 
@@ -77,10 +77,10 @@ H = `inspect` `height`(키트 1.70 m). 겨드랑이 높이 = T포즈 팔 단면 
 
 대표 체인(축 B): 의상·셸 판 모델링 → 부착 → 게이트 → 센서 → 근접 컷.
 ```json
-{"op":"forma","args":["eval","--no-strict","-o","aps_coat.glb","-"],"stdin":"c = revolve([(0.182,0.920),(0.178,0.960),(0.160,1.020),(0.155,1.080),(0.165,1.140),(0.160,1.140),(0.150,1.080),(0.155,1.020),(0.173,0.960),(0.177,0.920),(0.182,0.920)], segs=32) | scale(1,0.62,1) | mat(\"cloth\", color=(0.25,0.32,0.45), roughness=0.85)\nc"}
+{"op":"make-model","script":"c = revolve([(0.182,0.920),(0.178,0.960),(0.160,1.020),(0.155,1.080),(0.165,1.140),(0.160,1.140),(0.150,1.080),(0.155,1.020),(0.173,0.960),(0.177,0.920)], segs=32) | scale(1, 1, 0.62) | mat(\"cloth\", color=(0.25,0.32,0.45), roughness=0.85)\n","output":"aps_coat.glb","compact":true}
 ```
 ```json
-{"op":"forma","args":["eval","--strict","-o","aps_sh.glb","-"],"stdin":"p = sphere(0.09) | scale(1.2,0.9,0.7) | cut(box(0.4,0.4,0.2), at=(0,0,0.1)) | shell(0.004) | rot(180,0,0) | mat(\"steel\", color=(0.6,0.62,0.66), metallic=0.9, roughness=0.3)\np"}
+{"op":"make-model","script":"_outer = sphere(0.09) | scale(1.2, 0.7, 0.9)\n_inner = sphere(0.086) | scale(1.2, 0.7, 0.9)\np = (_outer - _inner) | cut(box(0.4, 0.2, 0.4) | move(0, -0.1, 0)) | mat(\"steel\", color=(0.6,0.62,0.66), metallic=0.9, roughness=0.3)\n","output":"aps_sh.glb","compact":true}
 ```
 ```json
 {"op":"assemble","model":"hero.glb","output":"aps.glb","attach":[{"model":"aps_coat.glb","mode":"weight_transfer","name":"Coat"},{"model":"aps_sh.glb","mode":"rigid","parent_bone":"chest","offset":[0.2,0.12,0],"rot_deg":[0,0,-25],"name":"Pauldron"},{"model":"sword.glb","mode":"rigid","parent_bone":"hand.R","offset":[0,0.07,0],"rot_deg":[90,0,0],"name":"Sword"}]}
@@ -133,4 +133,4 @@ Slash 보조 게이트: 몸 자기관통(Torso↔RightForeArm 5.0 cm)으로 이�
 | 칼날이 손등 쪽을 향함 | `rot_deg` 오류 |
 | 손 조각남, 판 아래 상완의 세로 틈 | `hero.glb` 몸 geodesic 시접(`skeleton-skin-deform.md`). 이 카드 판정에서 빼고, 몸은 2패스 불합격 |
 
-> 검증: 2026-12-09 `forma`·`assemble`·`clip-edit`·`score`·`sample`·`shot`. 대표 Walk gate PASS(그립 면제 1쌍), 보조 `mesh_pairs` Walk PASS, 면제 0개 FAIL(grip 1.5 cm), Slash 보조 FAIL(`omitted_count` 있음). 판 한계각·하강각은 2단 판 부모, 반관 가드는 4단 공식 3. 판 관통 Idle·Walk·Slash 0. `hero.glb` 몸의 손·상완 시접 틈은 판정 제외.
+> 검증: 2026-12-09 절차적 의상·판·`assemble`·`clip-edit`·`score`·`sample`·`shot`. 대표 Walk gate PASS(그립 면제 1쌍), 보조 `mesh_pairs` Walk PASS, 면제 0개 FAIL(grip 1.5 cm), Slash 보조 FAIL(`omitted_count` 있음). 판 한계각·하강각은 2단 판 부모, 반관 가드는 4단 공식 3. 판 관통 Idle·Walk·Slash 0. `hero.glb` 몸의 손·상완 시접 틈은 판정 제외.

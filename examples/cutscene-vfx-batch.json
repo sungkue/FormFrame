@@ -8,9 +8,8 @@
       "steps": [
         {
           "id": "beacon",
-          "op": "forma",
-          "args": ["eval", "--strict", "-"],
-          "stdin": "base = cyl(0.45, 0.18) | align_z0(0)\npillar = cyl(0.16, 1.2) | align_z0(0.18)\ncore = sphere(0.22) | move(0, 0, 1.55)\nscene = (base | add(pillar) | mat(\"obsidian\", color=(0.14, 0.16, 0.2), metallic=0.35, roughness=0.45)) | add(core | mat(\"crystal\", color=(0.3, 0.75, 1.0), metallic=0.1, roughness=0.15))"
+          "op": "make-model",
+          "script": "base = cyl(0.45, 0.18) | align_ymin(0) | mat(\"obsidian\", color=(0.14, 0.16, 0.2), metallic=0.35, roughness=0.45)\npillar = cyl(0.16, 1.2) | align_ymin(0.18) | mat(\"obsidian\", color=(0.14, 0.16, 0.2), metallic=0.35, roughness=0.45)\ncore = sphere(0.22) | move(0, 1.55, 0) | mat(\"crystal\", color=(0.3, 0.75, 1.0), metallic=0.1, roughness=0.15)"
         },
         {
           "id": "shot_a",

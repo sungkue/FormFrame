@@ -98,7 +98,7 @@
 **렌즈 코앞 식생**: 폴리곤이 그대로 보이므로 지오메트리를 늘리지 말고 먼저 심하게 흐린다. `dof` 키는 `aperture`, `focus_actor`, `focus_bone`, `focus_distance`다. 수치는 측정하지 않았고 `explore` 스윕으로 정한다. 키프레임 가능 여부는 확인하지 않았다. 변동이 필요하면 컷 두 개로 나눈다.
 
 ## 6. 실행 가능한 GPU JSON
-`hero.glb`(메인이 `forma`로 만든 것)를 영웅이자 인스턴스 대역(나무 대신)으로 쓴다. 지형은 내장 프리셋이라 추가 파일이 없다. 프리셋의 `atmosphere`, `god_rays`는 그대로 쓴다(최상위에 쓰면 통째로 대체됨).
+`hero.glb`(메인이 `make-model`로 만든 것)를 영웅이자 인스턴스 대역(나무 대신)으로 쓴다. 지형은 내장 프리셋이라 추가 파일이 없다. 프리셋의 `atmosphere`, `god_rays`는 그대로 쓴다(최상위에 쓰면 통째로 대체됨).
 ```json
 {"op":"shot","frame":0,"renderer":"gpu","look_preset":"cine_epic_exterior","model":"hero.glb",
  "width":640,"height":272,"volumetric_scale":0.5,"contact_shadows":false,
@@ -114,4 +114,4 @@
 복합 씬(지형·하늘 + 인물 + VFX)은 `scene.json`을 고치지 않고 요소별로 셀만 패치로 뽑아 한 번에 합친다(Fork-Join, 패치는 `--out-patch`가 만든 `{"params","scope"}` 파일만 받는다):
 `formframe explore <축> --standalone --scope sky --json scene.json`(스윕, 시트) → 같은 명령에 `--pick-cell N --out-patch a.json`(렌더 없이 셀 패치. 같은 `--scope` 스윕이 먼저 없으면 "no explore cell" 오류). 요소마다 `--scope`·패치 이름만 바꿔 b.json → `formframe shot --standalone --scope join --override a.json,b.json,output=join.png --json scene.json`(기존 출력은 덮어쓰지 않으므로 새 `output=`). 결과의 `merge_conflicts`(두 패치가 같은 키를 고침)만 확인한다.
 
-> 검증: 2026-12-10, `26cdde5`, `submit --standalone --renderer gpu`, forma 테스트 `hero.glb`. 위 월드 블록 640×272: gpu(폴백 없음), 지형·구름·박무가 그려짐, `encoder` png, fg 0.044 warn(박무 속 주인공. 엔진 hint `rim_light 1.0..2.0`), 클리핑 0%, 평균 RGB 96/92/82, `probe` ok, 1.31 s. 수정 1건: `"frame": 0` 누락으로 MP4가 `.png`로 저장되던 것을 고침. `contact_shadows` 계단 띠, 망원 패싯, `scatter.count` 순서 보존은 렌더로 확인하지 않음(본문 표기대로).
+> 검증: 2026-12-10, `26cdde5`, `submit --standalone --renderer gpu`, 절차적 테스트 `hero.glb`. 위 월드 블록 640×272: gpu(폴백 없음), 지형·구름·박무가 그려짐, `encoder` png, fg 0.044 warn(박무 속 주인공. 엔진 hint `rim_light 1.0..2.0`), 클리핑 0%, 평균 RGB 96/92/82, `probe` ok, 1.31 s. 수정 1건: `"frame": 0` 누락으로 MP4가 `.png`로 저장되던 것을 고침. `contact_shadows` 계단 띠, 망원 패싯, `scatter.count` 순서 보존은 렌더로 확인하지 않음(본문 표기대로).

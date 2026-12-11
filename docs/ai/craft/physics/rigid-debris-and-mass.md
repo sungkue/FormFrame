@@ -1,5 +1,5 @@
 # 강체 파편의 질량감과 원경 치팅
-> 충격 지점의 메시 파편·칩·먼지 분배와 2차 연쇄 | op: `forma`, `inspect`, `shot`(`vfx_particles` `kind:"mesh"`, `sub_emitters`) | 선행 무렌더 게이트: 없음(파티클은 `score`가 보지 않는다) → `shot` `renderer:"cpu"` 판정 프레임의 `visual_readability` + 렌더 판독 | 경계: `docs/ai/lookdev.md` 4번 `sub_emitters` 설명(자식 이미터 제한 포함)은 반복하지 않고 가리키기만 한다.
+> 충격 지점의 메시 파편·칩·먼지 분배와 2차 연쇄 | op: `make-model`, `inspect`, `shot`(`vfx_particles` `kind:"mesh"`, `sub_emitters`) | 선행 무렌더 게이트: 없음(파티클은 `score`가 보지 않는다) → `shot` `renderer:"cpu"` 판정 프레임의 `visual_readability` + 렌더 판독 | 경계: `docs/ai/lookdev.md` 4번 `sub_emitters` 설명(자식 이미터 제한 포함)은 반복하지 않고 가리키기만 한다.
 
 H = 장면 기준 인물 `inspect` 높이(키트 1.70 m), 30 fps, 파티클 적분 1/120 s(`src/vfx.rs:442`). s = 메시 파편 배율(`scale_range`). r = 파편이 바닥에 놓였을 때 피벗 높이 / s(파편 `inspect` 반축 최소 ~ 최대). 가림 = `shot` 응답 `visual_readability.vfx_occlusion_ratio`. t = 발사(`t0`) 뒤 경과 초.
 
@@ -71,7 +71,7 @@ H = 장면 기준 인물 `inspect` 높이(키트 1.70 m), 30 fps, 파티클 적�
 
 대표 체인: 파편 메시 → 크기 확인 → 판정 프레임(CPU) → 근접 판독 프레임.
 ```json
-{"op":"forma","args":["eval","-","-o","chunk.glb"],"stdin":"c = sphere(0.5, 6) | scale(1, 0.92, 0.9) | mat(\"stone\", color=(0.42,0.4,0.37), roughness=0.9)\nc","compact":true}
+{"op":"make-model","script":"c = sphere(0.5, segs=6, rings=4) | scale(1, 0.9, 0.92) | mat(\"stone\", color=(0.42,0.4,0.37), roughness=0.9)\n","output":"chunk.glb","compact":true}
 ```
 ```json
 {"op":"inspect","model":"chunk.glb","compact":true}

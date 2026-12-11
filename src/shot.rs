@@ -3178,6 +3178,22 @@ fn views_of<'a>(
         })
         .collect()
 }
+/// Output extensions that name one image file, never a video container.
+const STILL_EXTS: [&str; 9] = [
+    "png", "jpg", "jpeg", "exr", "webp", "bmp", "tga", "tif", "tiff",
+];
+
+/// One still frame: `frame` is set, or (no `format`, image passes) `output` is an image file, rendered at frame 0.
+pub fn is_still(j: &J) -> bool {
+    j["frame"] != J::Null
+        || (j["format"] == J::Null
+            && !tracks_only(j)
+            && j["output"]
+                .s()
+                .ok()
+                .and_then(|o| Path::new(o).extension()?.to_str())
+                .is_some_and(|e| STILL_EXTS.iter().any(|s| e.eq_ignore_ascii_case(s))))
+}
 pub fn batch_path(j: &J, folder: &Path, id: &str) -> PathBuf {
     if j["frame"] != J::Null {
         folder.join("sheets").join(format!("{id}.png"))

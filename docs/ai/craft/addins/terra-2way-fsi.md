@@ -1,5 +1,5 @@
 # 타격 접촉면의 유체·구조 연출: 먼지, 파편, 충격
-> 무기가 구조물을 치는 근경 컷(접촉면 먼지, 튀는 파편, 충격 왜곡, 화면 흔들림) | op: `forma`, `sample`, `shot` | 선행 무렌더 게이트: `sample`(콜라이더 뼈의 높이와 수평 최고속, 접촉 프레임) | 경계: `docs/ai/vfx/GUIDE.md`, `docs/ai/vfx/recipes.md`의 VFX 레이어 레시피와 motion_blur 중재는 반복하지 않고 가리키기만 한다.
+> 무기가 구조물을 치는 근경 컷(접촉면 먼지, 튀는 파편, 충격 왜곡, 화면 흔들림) | op: `make-model`, `sample`, `shot` | 선행 무렌더 게이트: `sample`(콜라이더 뼈의 높이와 수평 최고속, 접촉 프레임) | 경계: `docs/ai/vfx/GUIDE.md`, `docs/ai/vfx/recipes.md`의 VFX 레이어 레시피와 motion_blur 중재는 반복하지 않고 가리키기만 한다.
 
 H = 1.70 m(`hero_sword.glb`), 30 fps. 수평 속도 = `sample` 위치 x·z의 프레임 차 × 30(m/s, F−1→F). 피사체 화면 높이 = H ÷ (2 · 카메라-target 거리 · tan(`fov_deg`/2)). 컷 길이 = (`end_frame` − `start_frame`) ÷ fps. 대비 = `shot` `result.visual_readability.min_figure_ground_contrast`(경고 < 0.28). 바닥 MAD = 두 png_seq 아래쪽 44%의 평균 |Δ휘도|(F12~24). 시간 = `metrics.wall_s`, 회마다 ±15% 흔들려 4회 범위로 적는다.
 
@@ -76,19 +76,19 @@ H = 1.70 m(`hero_sword.glb`), 30 fps. 수평 속도 = `sample` 위치 x·z의 �
 
 | 감독 불만 | 센서(호출·필드·임계) | 수치 처방 |
 |---|---|---|
-| "먼지가 기둥을 통과해" | 무렌더: 콜라이더 반지름 < `forma` 구조물 반지름 | 반지름 = 구조물 반지름 + 0.02 m |
+| "먼지가 기둥을 통과해" | 무렌더: 콜라이더 반지름 < `make-model` 구조물 반지름 | 반지름 = 구조물 반지름 + 0.02 m |
 | "손이 허공에서 바닥 먼지를 휘저어" | `sample` 뼈 y > `settle_y`(기본 0.35, `src/fluid2d.rs:896`) + 반지름 | 콜라이더를 접촉점 vent로 |
 | "충격 순간 캐릭터가 뭉개져" | `shot` `min_figure_ground_contrast` < 0.28, `worst_frames`가 충격 3f 안 | `strength` 0.003씩 내림, `radius_end` 0.3 |
 | "튀는 돌이 유령 같아" | `life_s` < 4 × 컷 길이 | `life_s` 4, `opacity` 1 |
 | "타격 자국이 안 보여" | 무렌더: 맞은 면 법선 · 단위(카메라 − 맞은 점) < 0.5 | 카메라를 공격자 쪽으로 |
 | "원경 렌더가 무거워" | 무렌더: 피사체 화면 높이 ≤ 0.25 | `vfx_fluid_2d` [], `impact_flash` 2f |
 
-**[Tier A — Free Core 무에러 최상위 대안]** 대표 체인은 `forma` 구조물, `forma` 파편, `sample`, `shot`(GPU 고정)이다. 명령은 `formframe submit --auto-start --json -`이다.
+**[Tier A — Free Core 무에러 최상위 대안]** 대표 체인은 `make-model` 구조물, `make-model` 파편, `sample`, `shot`(GPU 고정)이다. 명령은 `formframe submit --auto-start --json -`이다.
 ```json
-{"op":"forma","args":["eval","-","-o","pillar.glb"],"compact":true,"stdin":"p = cyl(0.14,1.3,segs=12,z0=0) | mat(\"stone\",color=(0.42,0.39,0.35),roughness=0.9)\n"}
+{"op":"make-model","script":"p = cyl(0.14, 1.3, segs=12) | align_ymin(0) | mat(\"stone\", color=(0.42,0.39,0.35), roughness=0.9)\n","output":"pillar.glb","compact":true}
 ```
 ```json
-{"op":"forma","args":["eval","-","-o","rubble.glb"],"compact":true,"stdin":"r = box(1,0.8,0.7) | intersect(box(1.1,0.9,0.75) | rot(30,20,40)) | intersect(box(1.0,1.0,0.8) | rot(-25,40,-15)) | mat(\"rubble\",color=(0.5,0.46,0.41),roughness=0.9)\n"}
+{"op":"make-model","script":"r = box(1, 0.7, 0.8) | intersect(box(1.1, 0.75, 0.9) | rot(30, 20, 40)) | intersect(box(1.0, 0.8, 1.0) | rot(-25, 40, -15)) | mat(\"rubble\", color=(0.5,0.46,0.41), roughness=0.9)\n","output":"rubble.glb","compact":true}
 ```
 ```json
 {"op":"sample","model":"hero_sword.glb","clip":"Slash","frames":[13,14,15,16,17,18],"bones":["hand.R","foot.L","foot.R"]}
@@ -113,4 +113,4 @@ H = 1.70 m(`hero_sword.glb`), 30 fps. 수평 속도 = `sample` 위치 x·z의 �
 {"camera":{"pos":[-0.25,5.0,0.62],"target":[-0.25,0,0.6],"up":[0,0,1],"fov_deg":40},"output":"fsi_top"}
 ```
 
-> 검증: 2026-12-09 `forma`·`sample`·`shot`(GPU), `score` gate(Slash FOOT_SLIDE FAIL). 손 수평 최고속 8.50 m/s(F16). 대표 `ok` 대비 0.3195, `wall_s` 0.62~0.76 s(4회). 원경 `ok` 0.3729. `terra_fsi` op는 PRO_LICENSE_REQUIRED.
+> 검증: 2026-12-09 절차적 구조물·파편·`sample`·`shot`(GPU), `score` gate(Slash FOOT_SLIDE FAIL). 손 수평 최고속 8.50 m/s(F16). 대표 `ok` 대비 0.3195, `wall_s` 0.62~0.76 s(4회). 원경 `ok` 0.3729. `terra_fsi` op는 PRO_LICENSE_REQUIRED.

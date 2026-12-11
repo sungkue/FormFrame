@@ -1,5 +1,5 @@
 use crate::{
-    J, R, autostart, autotune, discovery, ext, fail, forma, obj, ops, parse, read_json, server,
+    J, R, autostart, autotune, discovery, ext, fail, obj, ops, parse, read_json, server,
     shell, st, system,
 };
 use std::{
@@ -118,26 +118,10 @@ fn entry() -> R<()> {
     {
         return ext::pro_required_error();
     }
-    if args.first().map(String::as_str) == Some("forma")
-        && !matches!(
-            args.get(1).map(String::as_str),
-            Some(
-                "--json"
-                    | "--auto-start"
-                    | "--dry-run"
-                    | "--pipe"
-                    | "--standalone"
-                    | "--threads"
-                    | "--renders"
-                    | "--cpu-pct"
-                    | "--pin"
-                    | "--no-pin"
-                    | "--mem-mb"
-                    | "--renderer"
-            )
-        )
+    if args.first().map(String::as_str) == Some("make-model")
+        && matches!(args.get(1).map(String::as_str), Some("eval" | "spec" | "guide" | "help"))
     {
-        return forma::cli(&args[1..]);
+        return crate::modeler::cli(&args[1..]);
     }
     let ready_event = args
         .iter()
@@ -189,7 +173,7 @@ Examples:
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate: --explore a[,b] --allow codes --final --no-autotune --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_NO_AUTOTUNE=1, FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate: --explore a[,b] --allow codes --final --no-autotune --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_NO_AUTOTUNE=1, FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -518,14 +502,18 @@ pub fn run_cli_with_extensions(registry: Option<ext::ExtensionRegistry>) {
         ext::install_global(reg);
     }
     if let Err(e) = entry() {
-        let msg = obj([
+        let mut msg = obj([
             ("error", st(&e.to_string())),
             (
                 "hint",
                 st("Check command/fields with: formframe tool index | formframe tool describe --op <op>."),
             ),
-        ])
-        .dump();
+        ]);
+        if let Some(he) = e.downcast_ref::<crate::HintError>() {
+            msg["error"] = st(&he.error);
+            msg["hint"] = st(&he.hint);
+        }
+        let msg = msg.dump();
         if std::env::args().any(|a| a == "--json") {
             println!("{msg}");
         } else {

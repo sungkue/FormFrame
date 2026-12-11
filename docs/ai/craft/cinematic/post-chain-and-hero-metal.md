@@ -144,7 +144,7 @@
 - NPR 경로는 glint_cap을 건너뛴다. `material.rs:938`의 `if !self.npr.active()` 안에서만 `glint_cap` 블록(`:965`)이 돌고, GPU도 `!npr_active`일 때만 `:570`이 돈다(`shaders.rs:565`). 금속 재질에 `rim_light`, `cel_ramp`, `ink_wash`, `sss_wrap`을 같이 걸면 캡이 꺼진다. 영웅 금속에는 NPR 키를 붙이지 않는다. 림은 `light_keys`의 `rim_*`로 준다(6절).
 - Three.js의 `envMapIntensity` 같은 환경 반사 배율 키는 FormFrame에 없다. 새틴 광택이 안 보이면 `roughness`를 낮추거나 `glint_cap`을 올려 눈으로 맞춘다. 프리셋은 `ssr` 0.35를 이미 켠다(`look_presets.json:256`).
 - `quality:"high"`의 `ssaa` 2(`film.rs:187`)가 서브픽셀 가장자리 반짝임을 줄인다. 시퀀스에서는 `quality`를 `fast`로 내리지 않는다.
-- 얇은 세로 띠나 깊고 좁은 리브는 해가 닿으면 흰 선이 된다. 모델링 단계(`forma`)에서 피한다.
+- 얇은 세로 띠나 깊고 좁은 리브는 해가 닿으면 흰 선이 된다. 모델링 단계(`make-model`)에서 피한다.
 
 ### 풍화 이음새와 녹: `WeatheredMetal` 셰이더 파라미터
 
@@ -162,7 +162,7 @@
 
 ### 실행 JSON (a): GPU 영웅 금속 정지 컷
 
-`hero.glb`는 `forma`로 먼저 만든다. `camera.pos`/`target`은 `inspect`의 높이 H에 맞춰 조정한다(아래는 자리표시자).
+`hero.glb`는 `make-model`로 먼저 만든다. `camera.pos`/`target`은 `inspect`의 높이 H에 맞춰 조정한다(아래는 자리표시자).
 
 ```json
 {"op":"shot","frame":0,"model":"hero.glb","renderer":"gpu","look_preset":"cine_golden_hour","width":640,"height":272,"camera":{"pos":[2.2,0.9,3.4],"target":[0,0.4,0],"fov_deg":34},"lens":{"motion_blur":{"shutter":1.0,"samples":16,"max_px":48.0},"halation":0.085,"distortion":0.065,"anamorphic_streaks":0.085,"anamorphic_ghosts":0.014,"dof_anamorphic":0.60,"edge_blur":8.5,"grade":{"split_tone":true,"warm_highlights":[1.045,1.0,0.91],"cool_shadows":[0.90,0.985,1.10],"shadow_strength":0.65,"black_lift":0.01,"contrast":0.50,"saturation":1.10}},"material_overrides":[{"match":"*","preset":"hero_metal","glint_cap":3.2}],"output":"out/w2_metal.png"}
@@ -212,4 +212,4 @@
 | 진공 금속이 검게 죽음 | `fill_*`와 `ambient`, `background:"vacuum"` | `exposure` 상승 |
 | 스트릭 깜박임(시퀀스) | 밝은 점 원인(재질, 광원), 평활은 엔진에 없음 | `anamorphic_streaks` 0 |
 
-> 검증: 2026-12-10, `26cdde5`, `submit --standalone --renderer gpu`, forma 테스트 `hero.glb`(박스·원통 5파트). (a) `hero_metal` 640×272: gpu(폴백 없음), fg 0.122 warn, 클리핑 0%, 평균 RGB 34/41/51(쿨 섀도우 쪽 면이 카메라를 향해 어둡다. 키 쪽으로 `camera.pos`를 옮긴다), `probe` ok. (b) 진공 행성광: fg 0.211 warn, 클리핑 0%, 평균 RGB 17/19/23. 수정 1건: 두 블록에 `"frame": 0`이 없어 `.png` 이름에 MP4가 저장됐다(`encoder` h264_mf). 추가 뒤 `encoder` png. 글레어 감소량, 웨더링 육안 차이는 미측정.
+> 검증: 2026-12-10, `26cdde5`, `submit --standalone --renderer gpu`, 절차적 테스트 `hero.glb`(박스·원통 5파트). (a) `hero_metal` 640×272: gpu(폴백 없음), fg 0.122 warn, 클리핑 0%, 평균 RGB 34/41/51(쿨 섀도우 쪽 면이 카메라를 향해 어둡다. 키 쪽으로 `camera.pos`를 옮긴다), `probe` ok. (b) 진공 행성광: fg 0.211 warn, 클리핑 0%, 평균 RGB 17/19/23. 수정 1건: 두 블록에 `"frame": 0`이 없어 `.png` 이름에 MP4가 저장됐다(`encoder` h264_mf). 추가 뒤 `encoder` png. 글레어 감소량, 웨더링 육안 차이는 미측정.

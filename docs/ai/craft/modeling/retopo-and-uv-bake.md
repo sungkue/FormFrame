@@ -27,7 +27,7 @@ H = `inspect` `height`(키트 1.70 m). 감축비 = `faces_after` / 원본 하이
 ## 3단 — 자유도 분리 바닥선 (Locked vs Free DoF & Solver Reality)
 | 대상 | Locked | Free | 솔버 실제 동작 |
 |---|---|---|---|
-| UV 솔기·하드 노멀 정점 | `mesh-polish` `preserve_uv_seams`·`lock_borders`(기본 true, `src/mesh_simplify.rs:419-420`)가 이동을 금지한다. | 나머지 끝점 붕괴 | 분할 노멀 정점은 두 키가 false여도 고정이다(V/T 1.77: 0.25 요청에 0.949). 먼저 forma `smooth`로 용접한다(V/T 0.69). |
+| UV 솔기·하드 노멀 정점 | `mesh-polish` `preserve_uv_seams`·`lock_borders`(기본 true, `src/mesh_simplify.rs:419-420`)가 이동을 금지한다. | 나머지 끝점 붕괴 | 분할 노멀 정점은 두 키가 false여도 고정이다(V/T 1.77: 0.25 요청에 0.949). 먼저 분할 노멀 정점을 용접한다(FormFrame 밖, V/T 0.69). |
 | 이동량 | `max_geometric_error` | 생략 시 무제한 | 누적 반경 상한(`:151-153`). 무제한이면 키트에서 `max_error_used` 1.24 m(0.73 * H). |
 | 관절 정점 | 없음(비용 가중) | 전부 | 줄일 변이 없으면 멈춘다(`src/retopo.rs:1014-1016`): `faces_after` > 목표가 신호. |
 | 볼륨 | Taubin λ 0.50 + 닫힌 메시 부피 복원(`:455-523`) | - | `purify_stats.volume_drift_pct` > 3%면 `smooth_iters` 0(키트 원본 표면 A 옵션 0.20 실측: 5.67 → 1.56%). |
@@ -45,17 +45,16 @@ H = `inspect` `height`(키트 1.70 m). 감축비 = `faces_after` / 원본 하이
 | 감축 op | `retopo` `skin_aware`(최적 위치, 관절 가중) | `mesh-polish` QEM(끝점 붕괴, `optimize_vertex_cache` 기본 true) |
 | 바닥 | 변형 판정(머리말) | `max_geometric_error` ≤ 8 * s |
 | UV | 베이크 검수용 아틀라스(출하 UV는 엔진 밖) | 원본 UV 보존 |
-| 스킨 없는 정적 소품 | 효과 없음 | 용접 후 QEM(키트 `prop_raw` 0.3 요청: 용접 전 1.0, `smooth(angle=180)` 후 0.403·ACMR 1.13 → 1.08) |
+| 스킨 없는 정적 소품 | 효과 없음 | 용접 후 QEM(키트 `prop_raw` 0.3 요청: 용접 전 1.0, 전 정점 용접 후 0.403·ACMR 1.13 → 1.08) |
 
-- [축 A] If 원본 표면 하이(NM 48, 슬리버 13.0%)를 0.20(1,711 tris)으로 감축 → Slash 새 쌍 `Head<->RightUpperArm` 17.3 cm(Walk PASS), `mesh-qa` `NON_MANIFOLD`·`NOT_WATERTIGHT` → Must 소스를 forma `remesh(voxel_size=0.0176 * H)`(0.03 m)로 정화 + 원본 하이에서 노멀 베이크로 세부 복원(키트: 5,472 tris(2,736 사각면) → 1,710, NM 0, Slash 새 쌍 0). 손실: remesh가 겨드랑이를 메운다(`Torso<->RightForeArm` 10.1 → 15.0 cm, cpu Slash F25 쐐기 접힘). voxel 0.0147 * H는 1,710 tris `lt_5` 3.1%, 1,500 tris Walk FAIL 29.5 cm.
+- [축 A] If 원본 표면 하이(NM 48, 슬리버 13.0%)를 0.20(1,711 tris)으로 감축 → Slash 새 쌍 `Head<->RightUpperArm` 17.3 cm(Walk PASS), `mesh-qa` `NON_MANIFOLD`·`NOT_WATERTIGHT` → Must 소스를 복셀 리메시(`0.0176 * H` = 0.03 m, FormFrame 밖에서 한다)로 정화 + 원본 하이에서 노멀 베이크로 세부 복원(키트: 5,472 tris(2,736 사각면) → 1,710, NM 0, Slash 새 쌍 0). 손실: remesh가 겨드랑이를 메운다(`Torso<->RightForeArm` 10.1 → 15.0 cm, cpu Slash F25 쐐기 접힘). voxel 0.0147 * H는 1,710 tris `lt_5` 3.1%, 1,500 tris Walk FAIL 29.5 cm.
 - [축 B] If `simplify_target_ratio` 0.25를 상한 없이 → `achieved_ratio` 0.356, 다리가 붙어 Walk `MESH_PEN` 34.3 cm → Must `max_geometric_error` = `0.01 * H`(0.017 m) + 감축비 0.80 수용(Walk PASS, Slash 쌍 집합·깊이 기준 하이와 동일, ACMR 1.385 → 0.759). 더 줄일 몫은 축 A로 넘긴다.
-- [축 B] If 하이 평면 변 이면각 θ(원통 N분할이면 360/N°) > 1.8° → 곡률 맵이 몸 전체를 볼록으로 칠한다(`src/mesh_qa.rs:336`, `src/bake.rs:438`: curv = 0.5 + 0.5 · θ/45, convex > 0 ⇔ θ > 1.8°. 키트 대표 체인 곡률 p50 0.686, 마모 픽셀 98.6%) → 손실: 진짜 모서리만 닳는 신호가 묻힌다 → Must 하이를 forma `remesh(voxel_size=0.0082 * H)`(0.014 m)로 다시 만들어 θ를 낮춘다(같은 로우에 p50 0.545, 마모 66.8%) + 틴트 `0.55 * strength * convex(p50)` ≤ 0.06이 되게 `strength`를 정한다(convex = (curv − 0.52) / 0.48, `src/bake.rs:555-559`. 키트 0.65 → 0.3: 0.124 → 0.057).
+- [축 B] If 하이 평면 변 이면각 θ(원통 N분할이면 360/N°) > 1.8° → 곡률 맵이 몸 전체를 볼록으로 칠한다(`src/mesh_qa.rs:336`, `src/bake.rs:438`: curv = 0.5 + 0.5 · θ/45, convex > 0 ⇔ θ > 1.8°. 키트 대표 체인 곡률 p50 0.686, 마모 픽셀 98.6%) → 손실: 진짜 모서리만 닳는 신호가 묻힌다 → Must 하이의 θ를 낮춘다: `make-model` 소스면 곡면 `segs`를 늘리고(θ = 360/N°), 외부 하이는 FormFrame 밖에서 복셀 리메시(`0.0082 * H` = 0.014 m)로 다시 만든다(같은 로우에 p50 0.545, 마모 66.8%) + 틴트 `0.55 * strength * convex(p50)` ≤ 0.06이 되게 `strength`를 정한다(convex = (curv − 0.52) / 0.48, `src/bake.rs:555-559`. 키트 0.65 → 0.3: 0.124 → 0.057).
 
 | 상황 | 규칙 | 키 | 키트 실측 |
 |---|---|---|---|
-| 분할 노멀로 V/T가 용접 상태(0.5~0.7)보다 크다 | QEM이 멈춘다. forma `smooth(angle=180)`로 다시 익스포트한다. | `reduction_pct`, `achieved_ratio` | V/T 1.77: `retopo` 감축 15.9%, `mesh-polish` 0.949. V/T 0.69: 정상 |
-| 하드서피스 소품 용접 | `smooth(angle=60)`으로 60° 넘는 모서리만 분할로 남기고 용접한다. 180°는 상자 모서리 음영까지 뭉갠다. | `smooth(angle)` | `prop_raw` 0.3 요청: 60° 0.410(ACMR 1.146 → 1.098), 180° 0.403 |
-| `mode:"voxel"` | 출력이 `(x, z, -y)`로 회전하고 목표를 무시한다(`src/retopo.rs:1270-1350`). 정화는 forma `remesh`로 한다. | `voxel_size` | hero y 0..1.7 → z −1.69..0, 600 tris 고정 |
+| 분할 노멀로 V/T가 용접 상태(0.5~0.7)보다 크다 | QEM이 멈춘다. 분할 노멀 정점을 용접해 다시 익스포트한다(FormFrame 밖에서 한다). | `reduction_pct`, `achieved_ratio` | V/T 1.77: `retopo` 감축 15.9%, `mesh-polish` 0.949. V/T 0.69: 정상 |
+| `mode:"voxel"` | 없는 모드다(스키마가 거부한다). `skin_aware`, 또는 외부 Instant Meshes를 쓰는 `instant_meshes`(`unwrap_uv`는 `skin_aware`와 같은 아틀라스)를 쓰고, 지저분한 소스는 `make-model`로 다시 만든다. | `mode` | — |
 | 다른 표면 하이로 베이크 | 기본 `cage_distance`(대각선 × 0.05, `src/bake.rs:321`)로 굽고 cpu로 판독한다. | `high`, `low`, `renderer` | 정화 로우 + 원본 하이: cpu 매끈, gpu 파편 |
 
 ## 5단 — 감독 피드백 → 센서 처방 → 진단 시트 (Critique → Sensor Fix → Sheet)
@@ -64,19 +63,14 @@ H = `inspect` `height`(키트 1.70 m). 감축비 = `faces_after` / 원본 하이
 | 감독 불만 | 센서: 호출·필드·임계 | 수치 처방 |
 |---|---|---|
 | "겨드랑이에 막" | 판정 클립 `score` full 모드 `mesh_penetrations[].pair`에 기준 하이에 없던 쌍 ≥ 1, 또는 이동 클립 `score` gate `status` FAIL | 삼각형 수 +15%(키트 1,100 → 1,300) |
-| "안 줄어" | `retopo` `faces_after` > 목표 / `mesh-polish` `achieved_ratio` > 요청 | `inspect` V/T 확인 후 forma `smooth(angle=180)` |
+| "안 줄어" | `retopo` `faces_after` > 목표 / `mesh-polish` `achieved_ratio` > 요청 | `inspect` V/T 확인 후 분할 노멀 정점 용접(FormFrame 밖) |
 | "실루엣이 녹았어" | `mesh-polish` `max_error_used` > 8 * s, 또는 `shape-diff` `passed` false(slice 폭 오차 > 8%) | `max_geometric_error` 8 * s |
 | "하얗게 닳았어" | `bake-maps` `export_pngs` 곡률 PNG에서 base_color 합 > 0인 픽셀의 convex p50으로 `0.55 * strength * convex` > 0.06 | `strength` = 0.06 / (0.55 * convex p50) |
-| "텍스처 번짐·구멍" | `mesh-qa` stage 4 `result.gate.failed_checks`에 `TEXEL_DENSITY_CV`·`NON_MANIFOLD`·`NOT_WATERTIGHT` | 소스 forma `remesh(voxel_size=0.0176 * H)` 정화 |
+| "텍스처 번짐·구멍" | `mesh-qa` stage 4 `result.gate.failed_checks`에 `TEXEL_DENSITY_CV`·`NON_MANIFOLD`·`NOT_WATERTIGHT` | 소스를 복셀 리메시(`0.0176 * H`, FormFrame 밖)로 정화하거나 `make-model`로 다시 만든다 |
 
-```json
-{"op":"forma","args":["eval","--no-strict","-o","rt_high.glb","-"],"stdin":"part = load(\"hero_static.glb\") | smooth(angle=180)"}
-```
+`rt_high.glb`(`hero_static.glb`의 전 정점을 용접한 하이)와 `rt_clean.glb`(복셀 리메시 0.03 m로 정화한 하이)는 FormFrame 밖에서 만든다.
 ```json
 {"op":"assemble","model":"hero.glb","output":"rt_skin.glb","hide_meshes":["forma_mesh"],"attach":[{"model":"rt_high.glb","mode":"weight_transfer","name":"body"}]}
-```
-```json
-{"op":"forma","args":["eval","--no-strict","-o","rt_clean.glb","-"],"stdin":"part = load(\"hero_static.glb\") | remesh(voxel_size=0.03) | smooth(angle=180)"}
 ```
 ```json patch=assemble
 {"output":"rt_cskin.glb","attach":[{"model":"rt_clean.glb","mode":"weight_transfer","name":"body"}]}

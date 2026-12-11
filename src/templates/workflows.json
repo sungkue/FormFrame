@@ -5,18 +5,17 @@
         "name": "hero_prop",
         "steps": [
           {
-            "args": ["eval", "--strict", "--scene", "-"],
             "compact": true,
-            "id": "raw_forma",
-            "op": "forma",
-            "stdin": "hilt = cyl(0.022, 0.16, segs=16) | align_z0(0.0)\nblade = box(0.056, 0.016, 0.72) | align_z0(0.16)"
+            "id": "raw_model",
+            "op": "make-model",
+            "script": "hilt = cyl(0.022, 0.16, segs=16) | align_ymin(0.0)\nblade = box(0.056, 0.72, 0.016) | align_ymin(0.16)"
           },
           {
             "angle_deg": 45,
             "bevel_radius": 0.003,
             "id": "polished",
             "mode": "edge_bevel",
-            "model": "@raw_forma",
+            "model": "@raw_model",
             "op": "mesh-polish",
             "segments": 2
           },

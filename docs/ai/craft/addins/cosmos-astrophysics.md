@@ -1,5 +1,5 @@
 # 우주 천체물리 장면: 블랙홀 그림자, 강착원반, 광자 고리
-> 블랙홀 근경 컷 | op: `forma`, `inspect`, `shot` | 선행 무렌더 게이트: `inspect` `result.height`(=H)와 `mesh_nodes[].name`(`match` 대상) | 경계: `docs/ai/vfx/recipes.md` 3절의 `custom_shader` 스타터와 `docs/ai/gpu.md`의 GPU 전용 계약은 반복하지 않고 가리키기만 한다.
+> 블랙홀 근경 컷 | op: `make-model`, `inspect`, `shot` | 선행 무렌더 게이트: `inspect` `result.height`(=H)와 `mesh_nodes[].name`(`match` 대상) | 경계: `docs/ai/vfx/recipes.md` 3절의 `custom_shader` 스타터와 `docs/ai/gpu.md`의 GPU 전용 계약은 반복하지 않고 가리키기만 한다.
 
 H = `inspect` 높이(키트 `bh.glb` 1.36 m). R = 그림자 반지름 0.5 m = 0.37 * H. 휘도 = 0.2126R+0.7152G+0.0722B, lit = 휘도 > 8인 화소 비율. 대비·클리핑 = `shot` `result.visual_readability`의 `min_figure_ground_contrast`(경고 < 0.28), `max_highlight_clipping_pct`(경고 > 5). 클리핑 비 = 클리핑 ÷ lit%. L/R = 높이 42~64% 띠에서 왼쪽 34%(접근 쪽)와 오른쪽 34%의 휘도 > 8 화소 평균의 비. 그림자 판독 영역 = 중심 정수 화소 (W/2, H/2), R_px = R × 초점 화소 ÷ 카메라 거리(초점 화소 = (H/2) ÷ tan(`fov_deg`/2), 키트 69.68 px)일 때 중심 거리 ≤ 0.8 R_px이고 행이 중심보다 0.07 R_px 이상 위인 화소다. 광륜 = 1.0~1.4 R_px 환형에서 행이 중심보다 0.6 R_px 이상 위인 화소의 평균 휘도. 정밀도 MAD = 원점 렌더 대비 |Δ휘도| 평균(원점 렌더의 휘도 > 8 화소만).
 
@@ -76,9 +76,9 @@ H = `inspect` 높이(키트 `bh.glb` 1.36 m). R = 그림자 반지름 0.5 m = 0.
 | "뜨거운 쪽이 날아가" | `shot` `max_highlight_clipping_pct` ÷ lit% > 0.12 | 원반 `u_gain` 0.7, 렌즈 0.4 |
 | "고리가 계단처럼 끊겨" | 무렌더: 고리 σ = 0.03 × `u_r_in` ÷ √2 × px/m < 1.5 px, 또는 피사체 좌표 > 7.4e3 * H. 렌더 뒤: 정밀도 MAD > 1.0 | 카메라를 당기거나 w를 키움, 원점 저작 + `u_center` |
 
-**[Tier A — Free Core 무에러 최상위 대안]** 대표 체인은 `forma`, `inspect`, 미리보기 `shot`(CPU 가능), 셰이더 `shot` 순서다. 명령은 `formframe submit --auto-start --json -`이다.
+**[Tier A — Free Core 무에러 최상위 대안]** 대표 체인은 `make-model`, `inspect`, 미리보기 `shot`(CPU 가능), 셰이더 `shot` 순서다. 명령은 `formframe submit --auto-start --json -`이다.
 ```json
-{"op":"forma","args":["eval","-","--scene","-o","bh.glb"],"compact":true,"stdin":"shadow = sphere(0.5) | mat(\"shadow\",color=(0,0,0))\ndisk = pipe(2.0,0.62,0.004) | mat(\"disk\",color=(1,0.8,0.6))\nlens = sphere(0.68) | mat(\"lens\",color=(1,0.8,0.6))\n"}
+{"op":"make-model","script":"shadow = sphere(0.5) | mat(\"shadow\", color=(0,0,0))\ndisk = ring(2.0, 0.62, 0.004) | mat(\"disk\", color=(1,0.8,0.6))\nlens = sphere(0.68) | mat(\"lens\", color=(1,0.8,0.6))\n","output":"bh.glb","compact":true}
 ```
 ```json
 {"op":"inspect","model":"bh.glb","compact":true}
@@ -125,4 +125,4 @@ vec4 shade_custom() {
 - 카메라는 [camera-and-trailer-direction](../cinematic/camera-and-trailer-direction.md)의 Subject-to-Landmark Alignment를 따른다. 로봇식 슬루나 피사체 고정 추적을 쓰지 않고 행성·지평선 같은 랜드마크에 구도를 맞춘다.
 - 볼류메트릭·플룸·재진입·Max-Q: 8~12 m 같은 좁은 경계구에서 밀도를 하드 컷하지 않는다(경계 전에 1% 미만으로 점근 감쇠). Max-Q를 분리된 원뿔 3개로, 핫 스테이징을 고정 방사 막대 루프로 하드코딩하지 않는다. 연속 후류(wake)와 노이즈 이류(advection)로 잇는다.
 
-> 검증: 2026-12-09 `forma`·`inspect`·`shot`(GPU). 셰이더 컷 `ok` 대비 0.5748, 클리핑 1.9453%, L/R 1.696, lit 20.0%, 그림자 판독 영역 최대 휘도 0, 광륜 121.5. yaw 30° 대비 0.5597. 미리보기 대비 0.6871. `cosmos` op는 PRO_LICENSE_REQUIRED.
+> 검증: 2026-12-09 절차적 모델(`bh.glb`)·`inspect`·`shot`(GPU). 셰이더 컷 `ok` 대비 0.5748, 클리핑 1.9453%, L/R 1.696, lit 20.0%, 그림자 판독 영역 최대 휘도 0, 광륜 121.5. yaw 30° 대비 0.5597. 미리보기 대비 0.6871. `cosmos` op는 PRO_LICENSE_REQUIRED.

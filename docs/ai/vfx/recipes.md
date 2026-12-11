@@ -77,9 +77,9 @@ vec4 shade_custom() {
 
 | 유형 | 5층 FormFrame 조합 (`Core → Body → Accent → Env → Residue`) | 한도·포인트 |
 |---|---|---|
-| **배리어 / 방어막** | `light_keys` 코어 → `forma` 반구 + GPU Fresnel `custom_shader` → 피격 `sparks`(`on_hitstop`) → `shake`/`hitstops` → 지면 `ring` 여운 | 경계만 밝혀 내부 캐릭터 차폐 억제 |
+| **배리어 / 방어막** | `light_keys` 코어 → `make-model` 반구 + GPU Fresnel `custom_shader` → 피격 `sparks`(`on_hitstop`) → `shake`/`hitstops` → 지면 `ring` 여운 | 경계만 밝혀 내부 캐릭터 차폐 억제 |
 | **치유 / 버프** | `light_keys` 코어 → 지면 `ring`(`soft_depth: 0.5`) → 상승 `embers`(`gravity: -1.4`) → `material_keys` 림 발광 → 바닥 은은한 `decal` | 타격감(`hitstops`/`shake`) 대신 `smoothstep` 사용 |
-| **빙결 / 바위 파쇄** | `light_keys` 타격점 → `forma` 얼음/바위 메시 → **`kind: "mesh"` 3D 파편**(`floor_mode: "bounce"`, `align_velocity`) → `hitstops` + `dust` → 바닥 `decal` | 3D 지오메트리 파편과 바닥 반사 결합 |
+| **빙결 / 바위 파쇄** | `light_keys` 타격점 → `make-model` 얼음/바위 메시 → **`kind: "mesh"` 3D 파편**(`floor_mode: "bounce"`, `align_velocity`) → `hitstops` + `dust` → 바닥 `decal` | 3D 지오메트리 파편과 바닥 반사 결합 |
 | **환경 화염 · 안개 · 비** | `point_lights` 화점 → **`vfx_fluid_2d`**(`standing_clear`, `colliders`) → `rain`/`embers` → `atmosphere` 볼류메트릭 → `wet_concrete` 바닥 | `colliders`로 인물이 지날 때 안개가 갈라짐 |
 
 ---

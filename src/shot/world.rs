@@ -37,7 +37,9 @@ impl World {
             .fold(0., f64::max);
         let clock = crate::vfx::Clock::from_job(j)?;
         let duration = clock.duration_checked(duration)?;
-        let single = j["frame"].u().ok();
+        let single = super::is_still(j)
+            .then(|| j["frame"].opt_u(0))
+            .transpose()?;
         let start = single.unwrap_or(j["start_frame"].opt_u(0)?);
         let end = single.unwrap_or(j["end_frame"].opt_u((duration * fps).ceil() as usize)?);
         if end < start || end - start > 36000 {

@@ -93,7 +93,7 @@ Three.js 스킬의 Defaults 표를 FormFrame의 실제 키로 옮긴 것이다. 
   "output": "out/w1_brief.png"
 }
 ```
-`hero.glb`는 `forma`로 먼저 만든다. 태양이 영웅 뒤에 오는지, 헤이즈 색이 맞는지만 본다.
+`hero.glb`는 `make-model`로 먼저 만든다. 태양이 영웅 뒤에 오는지, 헤이즈 색이 맞는지만 본다.
 
 ### 라우팅
 | 지금 할 일 | 카드 |
@@ -106,4 +106,4 @@ Three.js 스킬의 Defaults 표를 FormFrame의 실제 키로 옮긴 것이다. 
 | 룩데브 op 문서 (`shot` 필드) | [../../lookdev.md](../../lookdev.md) |
 | 시네마틱 op 문서 (`edit`, `framing-qa`, `beat-detect`) | [../../cinematic.md](../../cinematic.md) |
 
-> 검증: 2026-12-10, `26cdde5` `bin/formframe.exe`, `submit --standalone --renderer gpu`, `FORMFRAME_NO_AUTOTUNE=1`, forma 테스트 `hero.glb`. 위 룩 브리프 첫 프레임 640×272: `renderer` gpu(폴백 없음), 응답 `encoder` png, fg 0.299, 하이라이트 클리핑 0%, `visual_readability.status` ok, 1.06 s. 신규 5장의 실행 블록 11개 모두 실행 또는 `--dry-run` 통과(키 조각 예시 2개 제외. 수정: 스틸 블록 3개의 `frame` 누락). 구 카드 4장 이름 참조 0건, 상대 링크 깨짐 0건, `tool index`/`tool domain cinematic` 정상.
+> 검증: 2026-12-10, `26cdde5` `bin/formframe.exe`, `submit --standalone --renderer gpu`, `FORMFRAME_NO_AUTOTUNE=1`, 절차적 테스트 `hero.glb`. 위 룩 브리프 첫 프레임 640×272: `renderer` gpu(폴백 없음), 응답 `encoder` png, fg 0.299, 하이라이트 클리핑 0%, `visual_readability.status` ok, 1.06 s. 신규 5장의 실행 블록 11개 모두 실행 또는 `--dry-run` 통과(키 조각 예시 2개 제외. 수정: 스틸 블록 3개의 `frame` 누락). 구 카드 4장 이름 참조 0건, 상대 링크 깨짐 0건, `tool index`/`tool domain cinematic` 정상.
