@@ -873,6 +873,19 @@ impl NprStyle {
     }
 }
 
+pub(crate) fn visible_normal(n: V, geometric: V, eye: V) -> V {
+    let nv = n.dot(eye);
+    if nv >= 0.0 {
+        return n;
+    }
+    let corrected = n + geometric * (-nv / geometric.dot(eye).max(1e-6));
+    if corrected.dot(corrected) > 1e-12 {
+        corrected.unit()
+    } else {
+        geometric
+    }
+}
+
 pub struct Surface {
     pub base: [f64; 3],
     pub rough: f64,
@@ -1369,12 +1382,10 @@ impl Materials {
     pub fn validate_overrides(j: &J) -> R<()> {
         Rule::parse(j).map(|_| ())
     }
-    pub fn procedural(&self, id: usize, p: V, surface: &mut Surface, n: &mut V) -> bool {
+    pub fn procedural(&self, id: usize, p: V, surface: &mut Surface, n: &mut V) {
         if let Some(finish) = &self.paints[id].finish {
             finish.apply(surface, p, n);
-            return true;
         }
-        false
     }
     /// The job's own model, actor 0 for `material_overrides[].actor`.
     pub fn load(m: &Model, j: &J) -> R<Self> {

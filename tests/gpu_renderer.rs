@@ -549,6 +549,46 @@ fn build_normal_mapped_panel_glb(dir: &Path) -> PathBuf {
 }
 
 #[test]
+fn normal_mapped_grazing_surface_faces_view_in_normal_pass() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("grazing_normal");
+    let model = build_normal_mapped_panel_glb(tmp.path());
+    for renderer in ["cpu", "auto"] {
+        let output = tmp.path().join(format!("{renderer}.png"));
+        let receipt = run_json_no_autotune(&format!(
+            r#"{{"op":"shot","model":"{}","renderer":"{renderer}","frame":0,"width":160,"height":160,"floor":false,"shadows":false,"camera":{{"pos":[2.5,0.9,0.3],"target":[0.0,0.9,0.0],"fov_deg":55}},"passes":["rgb","normal"],"output":"{}"}}"#,
+            esc_path(&model), esc_path(&output)
+        ));
+        eprintln!(
+            "grazing normal renderer: {:?}",
+            extract_str(&receipt, "renderer")
+        );
+        let normals = decode_png_rgb24(&tmp.path().join(format!("{renderer}_normal.png")));
+        let focal = 80.0 / (55.0_f64.to_radians() * 0.5).tan();
+        let mut visible = 0;
+        let mut backwards = 0;
+        for (i, p) in normals.chunks_exact(3).enumerate() {
+            if p == [0, 0, 0] {
+                continue;
+            }
+            visible += 1;
+            let x = (80.0 - (i % 160) as f64 - 0.5) / focal;
+            let y = ((i / 160) as f64 + 0.5 - 80.0) / focal;
+            let n = [p[0], p[1], p[2]].map(|c| c as f64 / 127.5 - 1.0);
+            let dot = (n[0] * x + n[1] * y + n[2]) / (x * x + y * y + 1.0).sqrt();
+            if dot < -0.02 {
+                backwards += 1;
+            }
+        }
+        assert!(visible > 100, "surface did not cover enough pixels: {visible}");
+        assert_eq!(
+            backwards, 0,
+            "{renderer}: {backwards} normals face away from the viewer"
+        );
+    }
+}
+
+#[test]
 fn gpu_issue_15_exposure_normal_shadow_and_ortho_ghost_parity() {
     let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("gpu_issue_15");
