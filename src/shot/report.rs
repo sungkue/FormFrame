@@ -185,7 +185,14 @@ pub(super) fn report(
             actors
                 .iter()
                 .map(|a| {
-                    super::actor_framing_at(a, f, start, fps, clock, crate::coverage::MEASURE_SAMPLES)
+                    super::actor_framing_at(
+                        a,
+                        f,
+                        start,
+                        fps,
+                        clock,
+                        crate::coverage::MEASURE_SAMPLES,
+                    )
                 })
                 .collect()
         };

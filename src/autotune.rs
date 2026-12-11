@@ -169,9 +169,7 @@ fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
         .s()
         .ok()
         // shortcut: an async shot returns before it writes, so it keeps the exists-check; upgrade if --final async is needed.
-        .filter(|_| {
-            job["op"].s().ok() == Some("shot") && job["async"] != J::Bool(true)
-        })
+        .filter(|_| job["op"].s().ok() == Some("shot") && job["async"] != J::Bool(true))
         .map(Path::new)
     else {
         return Vec::new();
@@ -264,7 +262,9 @@ fn gate(
                 (_, Some(_)) => {
                     format!("explore cell {cell} unreadable ({}): {e}", src.display())
                 }
-                (_, None) => "no explore sweep for this scene/scope yet; run explore first".to_string(),
+                (_, None) => {
+                    "no explore sweep for this scene/scope yet; run explore first".to_string()
+                }
             }
         })?;
         atomic_write(out, &bytes)?;
@@ -306,9 +306,7 @@ fn tunable_specs(job: &J) -> R<(Vec<ParamSpec>, Vec<String>)> {
             }
             let declared = h.tunable().params();
             let found = match h.glsl_source() {
-                Some(src) if declared.is_empty() => {
-                    shader_contract::infer_params(src, &job[field])
-                }
+                Some(src) if declared.is_empty() => shader_contract::infer_params(src, &job[field]),
                 _ => declared,
             };
             specs.extend(found.into_iter().map(|mut s| {
@@ -612,8 +610,10 @@ mod tests {
 
     #[test]
     fn explore_axes_take_the_callers_values() {
-        let a = parse_axes("bloom.intensity, look_preset=cine_golden_hour:studio_pbr ,exposure=0.5:1:2")
-            .unwrap();
+        let a = parse_axes(
+            "bloom.intensity, look_preset=cine_golden_hour:studio_pbr ,exposure=0.5:1:2",
+        )
+        .unwrap();
         assert_eq!(a.len(), 3);
         assert!(a[0].name == "bloom.intensity" && a[0].values.is_none());
         assert_eq!(a[1].name, "look_preset");
@@ -627,7 +627,8 @@ mod tests {
         );
         assert!(parse_axes("exposure=").is_err());
         // given values need no inferred range: any path the job can take is an axis
-        let j = parse(br#"{"op":"shot","model":"m.glb","output":"o.png","exposure":0.58}"#).unwrap();
+        let j =
+            parse(br#"{"op":"shot","model":"m.glb","output":"o.png","exposure":0.58}"#).unwrap();
         let axes = resolve(&j, &parse_axes("vignette=0:0.5,exposure").unwrap()).unwrap();
         assert_eq!(axes[0].1, vec![J::Num(0.0), J::Num(0.5)]);
         assert!(resolve(&j, &parse_axes("vignette").unwrap()).is_err());
@@ -640,7 +641,10 @@ mod tests {
             .unwrap();
         let axes = resolve(&j, &parse_axes("exposure").unwrap()).unwrap();
         let v: Vec<f64> = axes[0].1.iter().map(|x| x.f().unwrap()).collect();
-        assert!((v[0] - 0.29).abs() < 1e-5 && v[1] == 0.58 && (v[2] - 1.16).abs() < 1e-5, "{v:?}");
+        assert!(
+            (v[0] - 0.29).abs() < 1e-5 && v[1] == 0.58 && (v[2] - 1.16).abs() < 1e-5,
+            "{v:?}"
+        );
     }
 
     #[test]

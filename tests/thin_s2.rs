@@ -71,20 +71,45 @@ fn a_field_that_implies_pbr_is_not_reported() {
     // the caller decides: an explicit pbr is not reported, and pbr false next to a PBR-only field is refused
     let own = shot(tmp.path(), "own", -4.0, r#","vignette":0.3,"pbr":true"#).unwrap();
     assert_eq!(pbr_rows(&own), 0, "{own:?}");
-    let err = shot(tmp.path(), "conflict", -4.0, r#","vignette":0.3,"pbr":false"#).unwrap_err();
-    assert!(err.contains("pbr false") && err.contains("vignette"), "{err}");
+    let err = shot(
+        tmp.path(),
+        "conflict",
+        -4.0,
+        r#","vignette":0.3,"pbr":false"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("pbr false") && err.contains("vignette"),
+        "{err}"
+    );
 
     // pbr false under quality high renders on the legacy path with high's shadows, SSAO and bloom
-    let legacy = shot(tmp.path(), "legacy", -4.0, r#","quality":"high","pbr":false"#).unwrap();
+    let legacy = shot(
+        tmp.path(),
+        "legacy",
+        -4.0,
+        r#","quality":"high","pbr":false"#,
+    )
+    .unwrap();
     assert_eq!(pbr_rows(&legacy), 0, "{legacy:?}");
-    assert_eq!(legacy.get("result").get("outputs").as_arr().len(), 1, "{legacy:?}");
+    assert_eq!(
+        legacy.get("result").get("outputs").as_arr().len(),
+        1,
+        "{legacy:?}"
+    );
 }
 
 #[test]
 fn dense_haze_is_accepted_and_its_optical_depth_cap_is_reported() {
     let tmp = TempDir::new("thin_s2_haze");
     // 0.2 per metre over ~90 m is an optical depth far past the per-pixel cap of 8
-    let r = shot(tmp.path(), "haze", -90.0, r#","atmosphere":{"haze_density":0.2}"#).unwrap();
+    let r = shot(
+        tmp.path(),
+        "haze",
+        -90.0,
+        r#","atmosphere":{"haze_density":0.2}"#,
+    )
+    .unwrap();
     let cap = row(&r, "atmosphere", "optical_depth_cap").unwrap_or_else(|| panic!("{r:?}"));
     assert!(cap.get("got").as_f64() > 8.0, "{r:?}");
     assert_eq!(cap.get("used").as_f64(), 8.0, "{r:?}");

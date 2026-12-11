@@ -550,13 +550,19 @@ pub fn analyze_clip(
     // two delta series within 1 cm (or 10% of the larger peak delta) at every frame: one motion
     let same_motion = |a: &BoneStat, b: &BoneStat| {
         let tol = (0.1 * a.delta_mag.max(b.delta_mag)).max(0.01);
-        a.series.iter().zip(&b.series).all(|(p, q)| (*p - *q).len() <= tol)
+        a.series
+            .iter()
+            .zip(&b.series)
+            .all(|(p, q)| (*p - *q).len() <= tol)
     };
     let kept_bones: Vec<&BoneStat> = if requested {
         stats.iter().collect()
     } else {
-        let of_node: BTreeMap<usize, &BoneStat> =
-            stats.iter().filter(|s| !s.tip).map(|s| (s.node, s)).collect();
+        let of_node: BTreeMap<usize, &BoneStat> = stats
+            .iter()
+            .filter(|s| !s.tip)
+            .map(|s| (s.node, s))
+            .collect();
         let ancestors =
             move |b: usize| std::iter::successors(after_m.parent[b], move |&p| after_m.parent[p]);
         // a node whose motion matches the node standing for its nearest measured ancestor is
@@ -582,7 +588,11 @@ pub fn analyze_clip(
             .collect();
         // chain ends: the topmost hand / foot / head of each chain; the last node of each tail chain
         let mut ends: Vec<usize> = Vec::new();
-        let chains: [&[&str]; 3] = [&["hand", "wrist"], &["foot", "ankle", "paw", "hoof"], &["head"]];
+        let chains: [&[&str]; 3] = [
+            &["hand", "wrist"],
+            &["foot", "ankle", "paw", "hoof"],
+            &["head"],
+        ];
         for terms in chains {
             ends.extend(nodes.iter().copied().filter(|&b| {
                 named(b, terms)
@@ -742,7 +752,10 @@ pub fn analyze_clip(
         let mut best_span: Option<(f64, usize, usize)> = None;
         for fi in 1..n {
             if grounded[fi - 1] && grounded[fi] {
-                let (g0, g1) = (ground(after_worlds[fi - 1][b].1), ground(after_worlds[fi][b].1));
+                let (g0, g1) = (
+                    ground(after_worlds[fi - 1][b].1),
+                    ground(after_worlds[fi][b].1),
+                );
                 let horiz = (g1.0 - g0.0).hypot(g1.1 - g0.1);
                 let h_speed = horiz * eff_fps;
                 if h_speed > 0.35 {
@@ -877,7 +890,12 @@ pub fn analyze_clip(
         support_polys.push(convex_hull_xz(
             feet.iter()
                 .flat_map(|&(x, z)| {
-                    [(x + pad_r, z), (x - pad_r, z), (x, z + pad_r), (x, z - pad_r)]
+                    [
+                        (x + pad_r, z),
+                        (x - pad_r, z),
+                        (x, z + pad_r),
+                        (x, z - pad_r),
+                    ]
                 })
                 .collect(),
         ));

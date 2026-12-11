@@ -182,8 +182,8 @@ pub(super) fn limits(
         groups.push((k, lo, hi, false, vec![st(&m.names[bone])]));
     }
     let table_given = j["auto_limit_table"] != J::Null;
-    let auto = j["auto_limits"] == J::Bool(true)
-        || j["auto_limits"] == J::Null && (direct || table_given);
+    let auto =
+        j["auto_limits"] == J::Bool(true) || j["auto_limits"] == J::Null && (direct || table_given);
     if rules == &J::Null && !auto {
         source = "none";
     }
@@ -284,12 +284,21 @@ pub(super) fn limits(
         }
     }
     if table_given && source != "auto_limit_table" {
-        crate::system::adjusted("auto_limit_table", st("given"), st(source), "limits_from_other_source");
+        crate::system::adjusted(
+            "auto_limit_table",
+            st("given"),
+            st(source),
+            "limits_from_other_source",
+        );
     }
     let mut report = obj([("source", st(source))]);
     if !groups.is_empty() {
         report["by_rule"] = arr(groups.into_iter().map(|(k, lo, hi, hinge, bones)| {
-            let mut g = obj([("rule", num(k)), ("max_deg", J::Num(hi)), ("bones", arr(bones))]);
+            let mut g = obj([
+                ("rule", num(k)),
+                ("max_deg", J::Num(hi)),
+                ("bones", arr(bones)),
+            ]);
             if lo != 0. {
                 g["min_deg"] = J::Num(lo);
             }

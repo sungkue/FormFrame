@@ -84,7 +84,10 @@ impl Anatomy {
                 .ok_or_else(|| {
                     format!(
                         "unknown silhouette part {s}{}",
-                        crate::discovery::name_help(s, NAMES.iter().copied().filter(|n| !n.is_empty()))
+                        crate::discovery::name_help(
+                            s,
+                            NAMES.iter().copied().filter(|n| !n.is_empty())
+                        )
                     )
                 })
         };

@@ -303,9 +303,7 @@ impl Graph {
             "crop" => format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"),
             "stretch" => format!("scale={w}:{h}"),
             other => {
-                return fail(&format!(
-                    "fit: got {other:?}; accepted: pad, crop, stretch"
-                ));
+                return fail(&format!("fit: got {other:?}; accepted: pad, crop, stretch"));
             }
         };
         let mut prev: f64 = 0.;
@@ -622,7 +620,13 @@ pub fn execute(j: &J) -> R<J> {
     let tracks = j["audio_tracks"].list()?;
     let threads = j["threads"].opt_u(1)?.to_string();
     let mut cmd = Command::new(crate::render_types::ffmpeg());
-    cmd.args(["-nostdin", "-v", "error", "-filter_complex_threads", &threads]);
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-filter_complex_threads",
+        &threads,
+    ]);
     let pictures = clips
         .iter()
         .enumerate()
@@ -747,7 +751,9 @@ pub fn execute(j: &J) -> R<J> {
         let res = child_output(
             cmd.arg("-c:v")
                 .args(codec)
-                .args(["-threads", &threads, "-pix_fmt", "yuv420p", "-f", "mp4", "-y"])
+                .args([
+                    "-threads", &threads, "-pix_fmt", "yuv420p", "-f", "mp4", "-y",
+                ])
                 .arg(&out.tmp),
         )?;
         if !res.status.success() {
@@ -884,12 +890,17 @@ mod tests {
         )?;
         let track = parse(br#"{"streams":[{"codec_type":"audio","duration":"2"}]}"#)?;
         let mix = |extra: &str| -> R<String> {
-            let job = parse(format!(r#"{{"clips":[{{}},{{}}],"audio_tracks":[{{}}]{extra}}}"#).as_bytes())?;
+            let job = parse(
+                format!(r#"{{"clips":[{{}},{{}}],"audio_tracks":[{{}}]{extra}}}"#).as_bytes(),
+            )?;
             let media = [clip.clone(), clip.clone(), track.clone()];
             Ok(Graph::build(&job, &media, 64, 64, 30.)?.filters.join(";"))
         };
         let replaced = mix("")?;
-        assert!(!replaced.contains("[a0]") && replaced.contains("[t0]amix=inputs=1:"), "{replaced}");
+        assert!(
+            !replaced.contains("[a0]") && replaced.contains("[t0]amix=inputs=1:"),
+            "{replaced}"
+        );
         let kept = mix(r#","keep_clip_audio":true"#)?;
         assert!(kept.contains("[t0][mix1]amix=inputs=2:"), "{kept}");
         Ok(())
@@ -972,7 +983,11 @@ mod tests {
             .event_sounds
             .iter()
             .map(|e| -> R<(String, f64, String)> {
-                Ok((e["trigger_id"].s()?.into(), e["time_s"].f()?, e["audio"].s()?.into()))
+                Ok((
+                    e["trigger_id"].s()?.into(),
+                    e["time_s"].f()?,
+                    e["audio"].s()?.into(),
+                ))
             })
             .collect::<R<Vec<_>>>()?;
         assert_eq!(

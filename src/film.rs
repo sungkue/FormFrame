@@ -366,9 +366,14 @@ pub(crate) fn quality_fields(name: &str) -> R<J> {
                 ("contact_shadows", st("only with shadows")),
                 (
                     "floor",
-                    st("shadows and lighting studio, dramatic or absent; at the scene's lowest point"),
+                    st(
+                        "shadows and lighting studio, dramatic or absent; at the scene's lowest point",
+                    ),
                 ),
-                ("shading", st("smooth under balanced or high or in shot, else flat")),
+                (
+                    "shading",
+                    st("smooth under balanced or high or in shot, else flat"),
+                ),
             ]),
         ),
     ]))
@@ -381,7 +386,9 @@ fn quality_tier(name: &str) -> R<(bool, bool)> {
         "fast" => Ok((false, false)),
         "balanced" => Ok((true, false)),
         "high" => Ok((true, true)),
-        _ => fail(&format!("quality: got {name:?}, expected fast, balanced or high")),
+        _ => fail(&format!(
+            "quality: got {name:?}, expected fast, balanced or high"
+        )),
     }
 }
 /// Fog share 0..1 at a pixel `d` m deep on the view axis: the `start`..`end` ramp of `ramp`
@@ -1115,7 +1122,12 @@ impl Film {
             let far = views.iter().map(|v| v.range[1]).fold(0., f64::max);
             let optical = f64::from(a.haze_density + a.height_fog_density) * far;
             if optical > 8. {
-                adjusted("atmosphere", J::Num(optical), J::Num(8.), "optical_depth_cap");
+                adjusted(
+                    "atmosphere",
+                    J::Num(optical),
+                    J::Num(8.),
+                    "optical_depth_cap",
+                );
             }
         }
     }
@@ -3037,8 +3049,12 @@ mod tests {
         let explicit =
             Film::new(&parse(br#"{"quality":"high","ssaa":2}"#).unwrap(), 16, 16).unwrap();
         assert_eq!(explicit.ss, 2);
-        let cine =
-            Film::new(&parse(br#"{"look_preset":"cine_golden_hour"}"#).unwrap(), 16, 16).unwrap();
+        let cine = Film::new(
+            &parse(br#"{"look_preset":"cine_golden_hour"}"#).unwrap(),
+            16,
+            16,
+        )
+        .unwrap();
         assert_eq!(cine.ss, 1);
     }
     #[test]
@@ -3052,12 +3068,28 @@ mod tests {
             apply_barrel_distortion(&mut rgb, w, h, k);
             let px = |x: usize, y: usize| &rgb[(y * w + x) * 3..(y * w + x) * 3 + 2];
             for y in [0, h / 2, h - 1] {
-                assert_ne!(px(0, y)[0], px(1, y)[0], "k {k}: left edge smeared, row {y}");
-                assert_ne!(px(w - 1, y)[0], px(w - 2, y)[0], "k {k}: right edge, row {y}");
+                assert_ne!(
+                    px(0, y)[0],
+                    px(1, y)[0],
+                    "k {k}: left edge smeared, row {y}"
+                );
+                assert_ne!(
+                    px(w - 1, y)[0],
+                    px(w - 2, y)[0],
+                    "k {k}: right edge, row {y}"
+                );
             }
             for x in [0, w / 2, w - 1] {
-                assert_ne!(px(x, 0)[1], px(x, 1)[1], "k {k}: top edge smeared, column {x}");
-                assert_ne!(px(x, h - 1)[1], px(x, h - 2)[1], "k {k}: bottom edge, column {x}");
+                assert_ne!(
+                    px(x, 0)[1],
+                    px(x, 1)[1],
+                    "k {k}: top edge smeared, column {x}"
+                );
+                assert_ne!(
+                    px(x, h - 1)[1],
+                    px(x, h - 2)[1],
+                    "k {k}: bottom edge, column {x}"
+                );
             }
         }
     }
@@ -3152,7 +3184,14 @@ mod tests {
             let f = &quality_fields(name).unwrap()["fields"];
             let film = Film::new(&obj([("quality", st(name))]), 16, 16).unwrap();
             let shadows = f["shadows"] == J::Bool(true);
-            assert_eq!(film.shadow, if shadows { f["shadow_size"].u().unwrap() } else { 0 });
+            assert_eq!(
+                film.shadow,
+                if shadows {
+                    f["shadow_size"].u().unwrap()
+                } else {
+                    0
+                }
+            );
             assert_eq!(J::Bool(film.ao), f["ssao"], "{name}");
             assert_eq!(J::Bool(film.contact), f["contact_shadows"], "{name}");
             assert_eq!(J::Bool(film.pbr), f["pbr"], "{name}");
@@ -3177,7 +3216,10 @@ mod tests {
         let legacy = film(r#"{"quality":"high","pbr":false}"#).unwrap();
         assert!(!legacy.pbr && !legacy.tone);
         assert!(film(r#"{"pbr":true}"#).unwrap().pbr);
-        let err = film(r#"{"pbr":false,"vignette":0.3}"#).err().unwrap().to_string();
+        let err = film(r#"{"pbr":false,"vignette":0.3}"#)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("vignette"), "{err}");
     }
 

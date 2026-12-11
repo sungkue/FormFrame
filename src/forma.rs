@@ -15,7 +15,10 @@ pub fn binary() -> R<PathBuf> {
         if p.is_file() {
             return Ok(p);
         }
-        return fail(&format!("FORMFRAME_FORMA_BIN is not a file: {}", p.display()));
+        return fail(&format!(
+            "FORMFRAME_FORMA_BIN is not a file: {}",
+            p.display()
+        ));
     }
     let exe = std::env::current_exe()?;
     let name = if cfg!(windows) { "forma.exe" } else { "forma" };
@@ -532,7 +535,9 @@ pub fn cli(args: &[String]) -> R<()> {
             forwarded[0].as_str(),
             "help" | "version" | "-V" | "--version" | "spec"
         )
-        || forwarded.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+        || forwarded
+            .iter()
+            .any(|a| matches!(a.as_str(), "-h" | "--help"))
     {
         let status = Command::new(binary()?).args(&forwarded).status()?;
         std::process::exit(status.code().unwrap_or(1));

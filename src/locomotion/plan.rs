@@ -2040,8 +2040,8 @@ impl Ctx<'_> {
     fn moves_table(&self, sim: &Sim) -> J {
         let u = self.u;
         let cols = [
-            "i", "do", "t0", "t1", "turn_s", "dist_m", "v_mean", "v_peak", "Fr", "gait", "stride_m",
-            "cad_hz", "duty", "src",
+            "i", "do", "t0", "t1", "turn_s", "dist_m", "v_mean", "v_peak", "Fr", "gait",
+            "stride_m", "cad_hz", "duty", "src",
         ];
         let rows = self
             .req

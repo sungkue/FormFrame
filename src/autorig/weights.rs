@@ -206,7 +206,10 @@ pub fn apply_weight_edit(
 
         // 2. isolate_branches AFTER smoothing so contralateral weights stay clean
         if spec["isolate_branches"] == J::Bool(true) {
-            let rows: Vec<_> = bone_names.iter().map(|n| branch_of(n, branch_map)).collect();
+            let rows: Vec<_> = bone_names
+                .iter()
+                .map(|n| branch_of(n, branch_map))
+                .collect();
             let branches: Vec<&str> = rows.iter().map(|r| r.0).collect();
             branch_source = branch_report(
                 bone_names
@@ -326,8 +329,7 @@ mod tests {
             br#"{"isolate_branches":true,"falloff_curve":{"mode":"sharpen","strength":1.0},"max_influences":4}"#,
         )
         .unwrap();
-        let rep =
-            apply_weight_edit(&mut weights, tris, &names, &parents, &spec, &J::Null).unwrap();
+        let rep = apply_weight_edit(&mut weights, tris, &names, &parents, &spec, &J::Null).unwrap();
         assert_eq!(rep.isolated_verts, 2);
         // Contralateral leg influences removed
         assert!(!weights[0][0].iter().any(|&(b, _)| b == 2 || b == 4));

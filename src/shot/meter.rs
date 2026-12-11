@@ -109,9 +109,11 @@ mod tests {
         assert!(meter(&grey_image(30, 8), &[0; 8], [0.33, 0.65], &film).is_none());
         // the legacy path scales the display-encoded colour: the gain is the display ratio
         let legacy = Film::new(&parse(br#"{"pbr":false}"#).unwrap(), 8, 1).unwrap();
-        let (gain, [_, after]) =
-            meter(&grey_image(30, 8), &[1; 8], [0.33, 0.65], &legacy).unwrap();
-        assert!((gain - 0.33 * 255. / 30.).abs() < 1e-9 && after == 0.33, "{gain} {after}");
+        let (gain, [_, after]) = meter(&grey_image(30, 8), &[1; 8], [0.33, 0.65], &legacy).unwrap();
+        assert!(
+            (gain - 0.33 * 255. / 30.).abs() < 1e-9 && after == 0.33,
+            "{gain} {after}"
+        );
     }
 
     #[test]

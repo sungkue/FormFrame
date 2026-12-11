@@ -1365,7 +1365,11 @@ fn events<'s>(sc: &'s Scene, o: &J, at: &str, gate: f64, out: &mut Vec<Onset<'s>
             "{at}.match: '{pat}' (kind {kind}{}) matches no event; events (name:kind@shot): [{}]{}",
             shot.map_or(String::new(), |s| format!(", shot {s}")),
             names.join(", "),
-            if more > 0 { format!(" and {more} more") } else { String::new() }
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
         ));
     }
     Ok(())

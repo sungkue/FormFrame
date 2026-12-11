@@ -30,8 +30,12 @@ pub(crate) fn attitude(samples: impl Iterator<Item = (f64, Q)>) -> J {
     let (mut prev, mut rate) = (None::<(f64, Q, [f64; 3])>, (0f64, 0f64));
     for (t, q) in samples {
         let (cx, cy, cz) = (q.rot(V(1., 0., 0.)), q.rot(V::Y), q.rot(V(0., 0., 1.)));
-        let mut e = [cy.2.atan2(cz.2), (-cx.2).clamp(-1., 1.).asin(), cx.1.atan2(cx.0)]
-            .map(f64::to_degrees);
+        let mut e = [
+            cy.2.atan2(cz.2),
+            (-cx.2).clamp(-1., 1.).asin(),
+            cx.1.atan2(cx.0),
+        ]
+        .map(f64::to_degrees);
         if let Some((pt, pq, pe)) = prev {
             for (a, p) in e.iter_mut().zip(pe) {
                 *a -= 360. * ((*a - p) / 360.).round();
@@ -51,9 +55,18 @@ pub(crate) fn attitude(samples: impl Iterator<Item = (f64, Q)>) -> J {
         }
         prev = Some((t, q, e));
     }
-    let rows = ["x", "y", "z"].iter().zip(ext).map(|(name, (lo, tl, hi, th))| {
-        arr([st(name), J::Num(sig4(lo)), J::Num(sig4(tl)), J::Num(sig4(hi)), J::Num(sig4(th))])
-    });
+    let rows = ["x", "y", "z"]
+        .iter()
+        .zip(ext)
+        .map(|(name, (lo, tl, hi, th))| {
+            arr([
+                st(name),
+                J::Num(sig4(lo)),
+                J::Num(sig4(tl)),
+                J::Num(sig4(hi)),
+                J::Num(sig4(th)),
+            ])
+        });
     obj([
         (
             "cols",

@@ -170,11 +170,19 @@ impl TerrainConfig {
                 if j["bake_shadows"] != J::Null {
                     cfg.bake_shadows = j["bake_shadows"].flag()?;
                 }
-                if ![cfg.radius, cfg.height, cfg.flat_radius, cfg.base_y, cfg.seed]
-                    .iter()
-                    .all(|v| v.is_finite())
+                if ![
+                    cfg.radius,
+                    cfg.height,
+                    cfg.flat_radius,
+                    cfg.base_y,
+                    cfg.seed,
+                ]
+                .iter()
+                .all(|v| v.is_finite())
                 {
-                    return fail("terrain radius, height, flat_radius, base_y and seed must be finite");
+                    return fail(
+                        "terrain radius, height, flat_radius, base_y and seed must be finite",
+                    );
                 }
                 Ok(Some(cfg))
             }
@@ -641,8 +649,8 @@ fn compose_trs(pos: [f64; 3], rot_deg: [f64; 3], scale: [f64; 3]) -> [f32; 16] {
         s: scale.into(),
     }
     .mat();
-    let cols = [(x, 0.), (y, 0.), (z, 0.), (t, 1.)]
-        .map(|(v, w)| [v.0 as f32, v.1 as f32, v.2 as f32, w]);
+    let cols =
+        [(x, 0.), (y, 0.), (z, 0.), (t, 1.)].map(|(v, w)| [v.0 as f32, v.1 as f32, v.2 as f32, w]);
     std::array::from_fn(|i| cols[i / 4][i % 4])
 }
 
@@ -784,9 +792,8 @@ mod tests {
         )
         .unwrap();
         let items = &groups[0].items;
-        let col = |m: &[f32; 16], c: usize| {
-            V(m[4 * c].into(), m[4 * c + 1].into(), m[4 * c + 2].into())
-        };
+        let col =
+            |m: &[f32; 16], c: usize| V(m[4 * c].into(), m[4 * c + 1].into(), m[4 * c + 2].into());
         // X first, then Z about the fixed axis: local +Y -> +Z (the old YXZ order gave -X).
         assert!((col(&items[0].mat, 1) - V(0., 0., 1.)).len() < 1e-6);
         assert!((col(&items[0].mat, 3) - V(1., 2., 3.)).len() < 1e-6);

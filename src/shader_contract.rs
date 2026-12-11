@@ -840,7 +840,10 @@ mod tests {
         let src = "#define LIT(n) ff_lit(vec3(1.0), 0.5, 0.0, n)\n\
                    // u_in_comment\n/* u_in_block */ float x = 1e4 + 2.5e-3 + v.xyz.x;\n";
         let got: Vec<String> = glsl_identifiers(src).into_iter().collect();
-        assert_eq!(got, ["LIT", "define", "ff_lit", "float", "n", "v", "vec3", "x"]);
+        assert_eq!(
+            got,
+            ["LIT", "define", "ff_lit", "float", "n", "v", "vec3", "x"]
+        );
     }
 
     #[test]

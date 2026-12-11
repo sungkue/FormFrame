@@ -826,7 +826,10 @@ impl Model {
             let a = hits.next().ok_or_else(|| {
                 format!(
                     "missing clip {name}{}",
-                    crate::discovery::name_help(name, list.iter().filter_map(|a| a["name"].s().ok()))
+                    crate::discovery::name_help(
+                        name,
+                        list.iter().filter_map(|a| a["name"].s().ok())
+                    )
                 )
             })?;
             if hits.next().is_some() {

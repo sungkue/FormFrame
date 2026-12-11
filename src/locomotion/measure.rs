@@ -108,7 +108,10 @@ pub(crate) fn report(
         foot_contacts[format!("#{}", limb.contact_node).as_str()] = arr(spans);
     }
 
-    let mut out = obj([("moves", pose_cols(m, body, p, &worlds, &feet, contact, fps, mpu))]);
+    let mut out = obj([(
+        "moves",
+        pose_cols(m, body, p, &worlds, &feet, contact, fps, mpu),
+    )]);
     put(&mut out, "limits", &LIMIT_COLS, p.limits.clone());
     put(&mut out, "slide", &SLIDE_COLS, slide);
     put(&mut out, "reach", &REACH_COLS, reach);
@@ -188,7 +191,8 @@ fn pose_cols(
             continue;
         };
         // (value, frame) maxima
-        let (mut drop, mut knee, mut shift, mut tilt) = ((f64::MIN, 0), None::<(f64, usize)>, 0f64, 0f64);
+        let (mut drop, mut knee, mut shift, mut tilt) =
+            ((f64::MIN, 0), None::<(f64, usize)>, 0f64, 0f64);
         for &f in &fr {
             let (w, s) = (&worlds[f], &p.samples[f]);
             for (li, l) in body.limbs.iter().enumerate() {

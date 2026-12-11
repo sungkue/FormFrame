@@ -759,9 +759,18 @@ fn material_keys_hold_omitted_fields_the_same_in_both_forms() {
                 .iter()
                 .find(|m| m.get("match").as_str() == "lamp_diff_3")
                 .unwrap_or_else(|| panic!("{form} frame {end}: no lamp_diff_3 in {mats:?}"));
-            assert!(dist(m.get("color").v3(), [color; 3]) < 1e-9, "{form} frame {end}: {m:?}");
-            assert!(dist(m.get("emissive").v3(), [0., 1., 0.]) < 1e-9, "{form} frame {end}: {m:?}");
-            assert!((m.get("roughness").as_f64() - 0.3).abs() < 1e-9, "{form} frame {end}: {m:?}");
+            assert!(
+                dist(m.get("color").v3(), [color; 3]) < 1e-9,
+                "{form} frame {end}: {m:?}"
+            );
+            assert!(
+                dist(m.get("emissive").v3(), [0., 1., 0.]) < 1e-9,
+                "{form} frame {end}: {m:?}"
+            );
+            assert!(
+                (m.get("roughness").as_f64() - 0.3).abs() < 1e-9,
+                "{form} frame {end}: {m:?}"
+            );
         }
     }
 }
@@ -834,7 +843,14 @@ fn lamp_luma(dir: &Path, name: &str, actor: &str, actor_keys: &str, shot: &str) 
     lamp_luma_at(dir, name, 0, actor, actor_keys, shot)
 }
 
-fn lamp_luma_at(dir: &Path, name: &str, frame: usize, actor: &str, actor_keys: &str, shot: &str) -> f64 {
+fn lamp_luma_at(
+    dir: &Path,
+    name: &str,
+    frame: usize,
+    actor: &str,
+    actor_keys: &str,
+    shot: &str,
+) -> f64 {
     let out = format!("{name}.png");
     run(
         dir,
@@ -866,7 +882,9 @@ fn material_keys_follow_the_actor_clock() {
     let slow_20 = lamp_luma_at(&dir, "slow_20", 20, lamp, "", &half_speed);
     // At half speed, output frame 10 is clock frame 5 (still white) and output frame 20 is clock frame 10.
     assert!(
-        (slow_10 - slow_0).abs() < 1. && slow_10 - slow_20 > 20. && (slow_20 - normal_10).abs() < 1.,
+        (slow_10 - slow_0).abs() < 1.
+            && slow_10 - slow_20 > 20.
+            && (slow_20 - normal_10).abs() < 1.,
         "material keys must run on the actor clock: slow 0 {slow_0}, slow 10 {slow_10}, slow 20 {slow_20}, normal 10 {normal_10}"
     );
 }
@@ -911,7 +929,9 @@ fn proximity_triggers_events_lights_and_emission() {
     fn same(a: &Val, b: &Val) -> bool {
         match (a, b) {
             (Val::Num(x), Val::Num(y)) => (x - y).abs() <= 1e-5 * x.abs().max(1e-3),
-            (Val::Arr(x), Val::Arr(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
+            (Val::Arr(x), Val::Arr(y)) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
+            }
             (Val::Obj(x), Val::Obj(y)) => {
                 x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q)))
             }
@@ -926,7 +946,11 @@ fn proximity_triggers_events_lights_and_emission() {
     );
     assert_eq!(file.get("start_frame").as_f64(), 0.);
     for e in events {
-        assert_eq!(e.get("video_s"), e.get("time_s"), "a shot from frame 0: {e:?}");
+        assert_eq!(
+            e.get("video_s"),
+            e.get("time_s"),
+            "a shot from frame 0: {e:?}"
+        );
     }
     // The hips pass straight through pos at frame 15 (z = 0.5).
     let rep = &res.get("proximity_report").as_arr()[0];
@@ -948,11 +972,20 @@ fn proximity_triggers_events_lights_and_emission() {
     assert_eq!(ev.len(), 2, "{ev:?}");
     assert_eq!(ev[0].get("frame").as_f64(), 11.);
     assert!((ev[0].get("time_s").as_f64() - 11. / 30.).abs() < 1e-6);
-    assert!((ev[0].get("video_s").as_f64() - 1. / 30.).abs() < 1e-6, "{ev:?}");
-    assert!((ev[1].get("video_s").as_f64() - 12. / 30.).abs() < 1e-6, "{ev:?}");
+    assert!(
+        (ev[0].get("video_s").as_f64() - 1. / 30.).abs() < 1e-6,
+        "{ev:?}"
+    );
+    assert!(
+        (ev[1].get("video_s").as_f64() - 12. / 30.).abs() < 1e-6,
+        "{ev:?}"
+    );
     let late_file = read_json(&dir.join("events_late.json"));
     assert_eq!(late_file.get("start_frame").as_f64(), 10.);
-    assert!(same(late_file.get("events"), late.get("events")), "{late_file:?} vs {late:?}");
+    assert!(
+        same(late_file.get("events"), late.get("events")),
+        "{late_file:?} vs {late:?}"
+    );
 
     // Starting inside the radius fires enter at frame 0 unless ignore_start_inside, which arms
     // the trigger only after the point first leaves (here it never comes back).

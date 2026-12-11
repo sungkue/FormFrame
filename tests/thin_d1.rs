@@ -60,9 +60,15 @@ fn describe_summary_prints_numeric_bounds_and_defaults() {
             assert!(words.contains(&w.as_str()), "{k}: {line:?} lacks {w}");
         }
         bounded += usize::from(!want.is_empty());
-        let default = [field, f].into_iter().map(|n| &n["default"]).find(|d| **d != J::Null);
+        let default = [field, f]
+            .into_iter()
+            .map(|n| &n["default"])
+            .find(|d| **d != J::Null);
         if let Some(d) = default {
-            assert!(words.contains(&format!("={}", d.dump()).as_str()), "{k}: {line:?}");
+            assert!(
+                words.contains(&format!("={}", d.dump()).as_str()),
+                "{k}: {line:?}"
+            );
         }
     }
     assert!(bounded > 0, "no bounded number field on shot");
@@ -172,7 +178,11 @@ fn domain_cards_and_index_state_facts_not_instructions() {
 fn a_domain_card_lists_each_op_field_once() {
     let defs = &discovery::schema()["$defs"];
     let names = |v: &J| -> Vec<String> {
-        v.list().unwrap().iter().map(|s| s.s().unwrap().to_owned()).collect()
+        v.list()
+            .unwrap()
+            .iter()
+            .map(|s| s.s().unwrap().to_owned())
+            .collect()
     };
     for d in discovery::index().unwrap()["domains"].items().unwrap() {
         let card = discovery::domain(d["id"].s().unwrap()).unwrap();
@@ -183,7 +193,10 @@ fn a_domain_card_lists_each_op_field_once() {
             let op = row["op"].s().unwrap();
             assert_ne!(row["description"].s().ok(), Some(""), "{op}");
             let mut listed = names(&row["key_fields"]);
-            for g in groups.iter().filter(|g| names(&g["ops"]).iter().any(|o| o == op)) {
+            for g in groups
+                .iter()
+                .filter(|g| names(&g["ops"]).iter().any(|o| o == op))
+            {
                 listed.extend(names(&g["fields"]));
             }
             listed.sort();
@@ -204,23 +217,37 @@ fn a_domain_card_lists_each_op_field_once() {
 
 #[test]
 fn an_unknown_template_lists_the_names_there_are() {
-    let far = discovery::template(Some("temporal_continuity"), false).unwrap_err().to_string();
-    for name in ["master_modeling", "vfx_aura", "async_batch", "tool template list"] {
+    let far = discovery::template(Some("temporal_continuity"), false)
+        .unwrap_err()
+        .to_string();
+    for name in [
+        "master_modeling",
+        "vfx_aura",
+        "async_batch",
+        "tool template list",
+    ] {
         assert!(far.contains(name), "{far}");
     }
-    let near = discovery::template(Some("vfx_slsh"), false).unwrap_err().to_string();
+    let near = discovery::template(Some("vfx_slsh"), false)
+        .unwrap_err()
+        .to_string();
     assert!(near.contains("did you mean 'vfx_slash'"), "{near}");
 }
 
 fn resolve<'a>(n: &'a J, defs: &'a J) -> &'a J {
-    n["$ref"].s().map_or(n, |r| &defs[r.trim_start_matches("#/$defs/")])
+    n["$ref"]
+        .s()
+        .map_or(n, |r| &defs[r.trim_start_matches("#/$defs/")])
 }
 
 #[test]
 fn a_requested_field_lists_its_sub_fields_enum_values_in_full() {
     let defs = &discovery::schema()["$defs"];
     let keyposes = resolve(&defs["op_clip-edit"]["properties"]["keyposes"], defs);
-    let curve = resolve(&resolve(&keyposes["items"], defs)["properties"]["curve"], defs);
+    let curve = resolve(
+        &resolve(&keyposes["items"], defs)["properties"]["curve"],
+        defs,
+    );
     let values = curve["oneOf"]
         .items()
         .unwrap()
@@ -228,9 +255,17 @@ fn a_requested_field_lists_its_sub_fields_enum_values_in_full() {
         .find_map(|o| o["properties"]["preset"]["enum"].items().ok())
         .unwrap();
     let out = cli_json(&[
-        "tool", "describe", "--op", "clip-edit", "--fields", "keyposes.curve", "--json",
+        "tool",
+        "describe",
+        "--op",
+        "clip-edit",
+        "--fields",
+        "keyposes.curve",
+        "--json",
     ]);
-    let line = out["fields"]["keyposes.curve"]["fields"]["preset"].s().unwrap();
+    let line = out["fields"]["keyposes.curve"]["fields"]["preset"]
+        .s()
+        .unwrap();
     for v in values.iter() {
         assert!(line.contains(v.s().unwrap()), "{line}");
     }
@@ -242,7 +277,14 @@ fn full_describe_of_a_field_path_is_that_subtree_alone() {
     let keyposes = resolve(&defs["op_clip-edit"]["properties"]["keyposes"], defs);
     let curve = &resolve(&keyposes["items"], defs)["properties"]["curve"];
     let out = cli_json(&[
-        "tool", "describe", "--op", "clip-edit", "--fields", "keyposes.curve", "--full", "--json",
+        "tool",
+        "describe",
+        "--op",
+        "clip-edit",
+        "--fields",
+        "keyposes.curve",
+        "--full",
+        "--json",
     ]);
     let props = out["schema"]["properties"].obj().unwrap();
     assert_eq!(props.keys().collect::<Vec<_>>(), ["keyposes.curve"]);
@@ -298,7 +340,12 @@ fn every_template_is_a_valid_request_and_its_sparks_fall() {
         .map(|w| w.s().unwrap().to_owned())
         .collect();
     for ops in list["ops_by_domain"].obj().unwrap().values() {
-        names.extend(ops.items().unwrap().iter().map(|o| o.s().unwrap().to_owned()));
+        names.extend(
+            ops.items()
+                .unwrap()
+                .iter()
+                .map(|o| o.s().unwrap().to_owned()),
+        );
     }
     for name in &names {
         for minimal in [true, false] {
@@ -309,7 +356,11 @@ fn every_template_is_a_valid_request_and_its_sparks_fall() {
             // gravity is the acceleration along world +Y (src/vfx.rs); sparks default to -5
             for p in tpl["vfx_particles"].list().unwrap() {
                 if p["kind"].s().ok() == Some("sparks") {
-                    assert!(p["gravity"].opt_f(-5.0).unwrap() < 0.0, "{name}: {}", p.dump());
+                    assert!(
+                        p["gravity"].opt_f(-5.0).unwrap() < 0.0,
+                        "{name}: {}",
+                        p.dump()
+                    );
                 }
             }
         }

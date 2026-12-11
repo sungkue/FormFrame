@@ -569,9 +569,15 @@ impl Coverage {
                 }),
                 worst.map_or(J::Null, |w| num(w.0)),
                 worst.map_or(J::Null, |w| nums(w.1.a().map(round2))),
-                worst.and_then(|w| w.2[0]).map_or(J::Null, |x| J::Num(sig(x, 2))),
-                worst.and_then(|w| w.2[1]).map_or(J::Null, |x| J::Num(sig(x, 2))),
-                worst.and_then(|w| w.2[2]).map_or(J::Null, |x| J::Num(sig(x, 2))),
+                worst
+                    .and_then(|w| w.2[0])
+                    .map_or(J::Null, |x| J::Num(sig(x, 2))),
+                worst
+                    .and_then(|w| w.2[1])
+                    .map_or(J::Null, |x| J::Num(sig(x, 2))),
+                worst
+                    .and_then(|w| w.2[2])
+                    .map_or(J::Null, |x| J::Num(sig(x, 2))),
             ]));
             i = j;
         }
@@ -889,7 +895,13 @@ fn samples(m: &Model, w: &World, place: M) -> Vec<V> {
 /// Head samples: the posed vertices skinned mostly to the head role (else the last neck node) or a node under it
 /// (hair, hat, horns), a mesh without skin by its own node, placed; meshes flagged in `hidden` left out. Empty
 /// without a head role.
-fn head_points(m: &Model, body: &crate::body::Body, w: &World, place: M, hidden: &[bool]) -> Vec<V> {
+fn head_points(
+    m: &Model,
+    body: &crate::body::Body,
+    w: &World,
+    place: M,
+    hidden: &[bool],
+) -> Vec<V> {
     let Some(head) = body.head.or(body.neck.last().copied()) else {
         return vec![];
     };
@@ -1024,7 +1036,10 @@ pub(crate) fn framing_numbers(view: &View, own: &Drawn, others: &[&Drawn]) -> [O
             let v = view.space(p);
             (v.2 > view.near).then(|| {
                 let s = view.project(v);
-                [s.0 / view.w as f64 * GW as f64, s.1 / view.h as f64 * GH as f64]
+                [
+                    s.0 / view.w as f64 * GW as f64,
+                    s.1 / view.h as f64 * GH as f64,
+                ]
             })
         };
         let edge = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
@@ -1032,9 +1047,12 @@ pub(crate) fn framing_numbers(view: &View, own: &Drawn, others: &[&Drawn]) -> [O
         };
         // cells whose centre index k + 0.5 lies in [lo, hi], within 0..n
         let span = |lo: f64, hi: f64, n: usize| {
-            (lo - 0.5).ceil().max(0.) as usize..((hi - 0.5).floor() + 1.).clamp(0., n as f64) as usize
+            (lo - 0.5).ceil().max(0.) as usize
+                ..((hi - 0.5).floor() + 1.).clamp(0., n as f64) as usize
         };
-        let nearer = others.iter().filter(|o| boxed(&o.body).is_some_and(|b| b.1 < depth));
+        let nearer = others
+            .iter()
+            .filter(|o| boxed(&o.body).is_some_and(|b| b.1 < depth));
         // shortcut: a triangle crossing the near plane is left out; a body straddling the lens reads low
         for o in nearer {
             for t in &o.tris {
@@ -1376,7 +1394,10 @@ mod tests {
                 let c = v.space(p);
                 (c.1.abs() <= tv * c.2).then(|| c.0 / c.2 / v.right.dot(n).signum() / (tv * aspect))
             };
-            let edge = y_pts.iter().filter_map(|&p| x(p)).fold(f64::NEG_INFINITY, f64::max);
+            let edge = y_pts
+                .iter()
+                .filter_map(|&p| x(p))
+                .fold(f64::NEG_INFINITY, f64::max);
             assert!(near(edge, 2. * OTS_Y - 1., 0.01), "Y's inner edge {edge}");
             assert!(near(x(head[0].lerp(head[1], 0.5)).unwrap(), OTS_X, 0.05));
         }
@@ -1590,7 +1611,12 @@ mod tests {
 
     /// A quad [x0, x1] x [y0, y1] on the plane z: its corners and two triangles.
     fn wall(x: [f64; 2], y: [f64; 2], z: f64) -> Drawn {
-        let c = [V(x[0], y[0], z), V(x[1], y[0], z), V(x[1], y[1], z), V(x[0], y[1], z)];
+        let c = [
+            V(x[0], y[0], z),
+            V(x[1], y[0], z),
+            V(x[1], y[1], z),
+            V(x[0], y[1], z),
+        ];
         Drawn {
             body: c.to_vec(),
             head: vec![],
@@ -1617,7 +1643,11 @@ mod tests {
         // wholly right of the frame, and behind the eye
         assert_eq!(n(square(3. * hw, 0., 0., 0.1)), 0.);
         assert_eq!(n(square(0., 0., 9., 0.1)), 0.);
-        assert_eq!(framing_numbers(&v, &actor(body, vec![]), &[])[0], None, "no head");
+        assert_eq!(
+            framing_numbers(&v, &actor(body, vec![]), &[])[0],
+            None,
+            "no head"
+        );
     }
 
     #[test]

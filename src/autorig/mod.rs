@@ -619,12 +619,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 } else {
                     "qa_only"
                 };
-                crate::system::adjusted(
-                    "mode",
-                    st("auto"),
-                    st(used),
-                    "model_already_skinned",
-                );
+                crate::system::adjusted("mode", st("auto"), st(used), "model_already_skinned");
                 used
             } else {
                 "bind"

@@ -85,7 +85,10 @@ pub(crate) fn check(doc: &J, dims: std::ops::RangeInclusive<usize>) -> R<()> {
     doc.obj()
         .map_err(|_| format!("expected an object like {shape}, got {}", doc.got()))?;
     let joints = doc["joints"].obj().map_err(|_| {
-        format!("joints: expected an object like {shape}, got {}", doc["joints"].got())
+        format!(
+            "joints: expected an object like {shape}, got {}",
+            doc["joints"].got()
+        )
     })?;
     for (name, line) in joints {
         let frames = line.items().map_err(|_| {
@@ -101,7 +104,9 @@ pub(crate) fn check(doc: &J, dims: std::ops::RangeInclusive<usize>) -> R<()> {
                     .is_ok_and(|a| dims.contains(&a.len()) && a.iter().all(|x| x.f().is_ok()))
             {
                 let shown: String = p.dump().chars().take(48).collect();
-                return fail(&format!("joints.{name}[{i}]: expected {point} or null, got {shown}"));
+                return fail(&format!(
+                    "joints.{name}[{i}]: expected {point} or null, got {shown}"
+                ));
             }
         }
     }
@@ -156,14 +161,12 @@ pub(crate) fn track(t: &Tracks, name: &str, f: f64) -> R<V> {
     let mut sum = V::default();
     let mut n = 0;
     for part in name.split('+') {
-        let line = t
-            .get(part)
-            .ok_or_else(|| {
-                format!(
-                    "missing keypoint {part}{}",
-                    crate::discovery::name_help(part, t.keys().map(String::as_str))
-                )
-            })?;
+        let line = t.get(part).ok_or_else(|| {
+            format!(
+                "missing keypoint {part}{}",
+                crate::discovery::name_help(part, t.keys().map(String::as_str))
+            )
+        })?;
         sum = sum + sample(line, f);
         n += 1
     }

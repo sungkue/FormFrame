@@ -49,7 +49,10 @@ fn retime_moves_hit_frame() {
         .expect("Slow clip written");
     let events = anim.get("extras").get("formframe_events");
     assert_eq!(events.get("hit_frame").as_f64(), 20., "{events:?}");
-    assert!((events.get("hit_s").as_f64() - 20. / 30.).abs() < 1e-9, "{events:?}");
+    assert!(
+        (events.get("hit_s").as_f64() - 20. / 30.).abs() < 1e-9,
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -64,14 +67,30 @@ fn keypose_rotation_reports_world_facing_and_stage_times() {
         esc_path(&out)
     )));
     let facing = res.get("keypose_facing");
-    let cols: Vec<&str> = facing.get("cols").as_arr().iter().map(Val::as_str).collect();
-    assert_eq!(cols, ["keypose", "frame", "root_yaw_deg", "head_yaw_deg"], "{res:?}");
+    let cols: Vec<&str> = facing
+        .get("cols")
+        .as_arr()
+        .iter()
+        .map(Val::as_str)
+        .collect();
+    assert_eq!(
+        cols,
+        ["keypose", "frame", "root_yaw_deg", "head_yaw_deg"],
+        "{res:?}"
+    );
     let rows = facing.get("rows").as_arr();
-    assert_eq!(rows.len(), 1, "only the keypose that sets a rotation: {res:?}");
+    assert_eq!(
+        rows.len(),
+        1,
+        "only the keypose that sets a rotation: {res:?}"
+    );
     let row = rows[0].as_arr();
     assert_eq!(row[0].as_f64(), 0.);
     assert!((row[2].as_f64() - 90.).abs() < 1e-6, "{res:?}");
     for stage in ["keyposes", "export"] {
-        assert!(res.get("stage_ms").get(stage).as_f64() >= 0., "{stage}: {res:?}");
+        assert!(
+            res.get("stage_ms").get(stage).as_f64() >= 0.,
+            "{stage}: {res:?}"
+        );
     }
 }

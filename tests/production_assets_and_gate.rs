@@ -726,10 +726,17 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
     let (plain, plain_str) = fall_adv("");
     let fall = plain.get("metrics").get("fall");
     assert_eq!(fall.get("status").as_str(), "unrated", "{plain_str}");
-    assert!(fall.get("value").as_f64() > 60.0, "peak spine tilt: {plain_str}");
+    assert!(
+        fall.get("value").as_f64() > 60.0,
+        "peak spine tilt: {plain_str}"
+    );
     let (named, named_str) = fall_adv(r#","thresholds":{"fall":{"warn":0,"fail":0}}"#);
     assert_eq!(named.get("status").as_str(), "fail", "{named_str}");
-    assert_eq!(named.get("metrics").get("fall").get("status").as_str(), "fail", "{named_str}");
+    assert_eq!(
+        named.get("metrics").get("fall").get("status").as_str(),
+        "fail",
+        "{named_str}"
+    );
 }
 
 #[test]
@@ -1280,7 +1287,11 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
         "{waived_s}"
     );
     assert!(
-        waived.get("not_applicable").as_arr().iter().any(|n| n.as_str() == "fall"),
+        waived
+            .get("not_applicable")
+            .as_arr()
+            .iter()
+            .any(|n| n.as_str() == "fall"),
         "{waived_s}"
     );
 

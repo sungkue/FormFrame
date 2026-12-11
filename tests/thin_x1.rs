@@ -46,7 +46,12 @@ fn a_partial_range_draws_particles_a_trigger_fired_before_it() {
         let reply = run_cli_checked(
             dir,
             None,
-            &shot(&glb, &format!(r#""start_frame":{range},"format":"png_seq""#), &out, extra),
+            &shot(
+                &glb,
+                &format!(r#""start_frame":{range},"format":"png_seq""#),
+                &out,
+                extra,
+            ),
         );
         (reply, fs::read(out.join("rgb_0018.png")).unwrap())
     };
@@ -58,9 +63,19 @@ fn a_partial_range_draws_particles_a_trigger_fired_before_it() {
     assert_eq!(full.get("result").get("vfx_triggers"), triggers);
     let fired = triggers.as_arr()[0].get("fired_frames").as_arr();
     assert_eq!(fired.len(), 1);
-    assert_eq!(fired[0].as_f64(), 15.0, "shot-absolute frame of t 0.5 at 30 fps");
-    assert_eq!(full_png, part_png, "frame 18 must not depend on the start frame");
-    assert_ne!(part_png, bare_png, "the particles are on screen at frame 18");
+    assert_eq!(
+        fired[0].as_f64(),
+        15.0,
+        "shot-absolute frame of t 0.5 at 30 fps"
+    );
+    assert_eq!(
+        full_png, part_png,
+        "frame 18 must not depend on the start frame"
+    );
+    assert_ne!(
+        part_png, bare_png,
+        "the particles are on screen at frame 18"
+    );
 }
 
 #[test]
@@ -165,7 +180,10 @@ fn alpha_keys_set_alpha_over_life() {
     let held = render("held", r#","alpha_keys":[[0,1],[1,1]]"#);
     let hidden = render("hidden", r#","alpha_keys":[[0,0],[1,0]]"#);
     assert!(sum(&fading) > sum(&none));
-    assert!(sum(&hidden) < sum(&fading), "alpha 0 over the whole life is darker");
+    assert!(
+        sum(&hidden) < sum(&fading),
+        "alpha 0 over the whole life is darker"
+    );
     assert!(
         sum(&held) > sum(&fading),
         "alpha held at 1 is brighter than 1 - u at u = 0.5"

@@ -561,7 +561,14 @@ impl Sensors {
                     .iter()
                     .map(|&a| {
                         let actor = &scene.actors[a];
-                        super::actor_framing_at(actor, f, world.start, fps, &world.clock, per_mesh(actor))
+                        super::actor_framing_at(
+                            actor,
+                            f,
+                            world.start,
+                            fps,
+                            &world.clock,
+                            per_mesh(actor),
+                        )
                     })
                     .collect();
                 let actors = listed
@@ -608,7 +615,8 @@ impl Sensors {
                     .iter()
                     .map(|&a| {
                         let actor = &scene.actors[a];
-                        let (w, place) = super::actor_pose_at(actor, f, world.start, fps, &world.clock);
+                        let (w, place) =
+                            super::actor_pose_at(actor, f, world.start, fps, &world.clock);
                         let p = match actor.timeline.body.pelvis {
                             Some(i) if actor.sequence.is_none() => place.pt(w[i].1),
                             _ => place.1,
@@ -687,7 +695,7 @@ impl Sensors {
     /// Any thread. `slots` (output res) and `frags` (per emitter id, render res) are empty off-row; `slots` also on
     /// the GPU, whose pixel columns are then unmeasured. `cover` (output res, nonzero = an effect covers the pixel)
     /// is empty without a frame cover.
-pub(super) fn record(
+    pub(super) fn record(
         &self,
         frame: usize,
         rgb: &Image,
@@ -1078,7 +1086,10 @@ pub(super) fn record(
         if !self.labels.is_empty() {
             let mut actors = obj([("cols", arr(["pos_m", "yaw_deg"].map(st)))]);
             for (k, label) in self.labels.iter().enumerate() {
-                let rows = self.rows.iter().map(|r| arr([m(&r.place[k][..3]), deg(r.place[k][3])]));
+                let rows = self
+                    .rows
+                    .iter()
+                    .map(|r| arr([m(&r.place[k][..3]), deg(r.place[k][3])]));
                 actors[label.as_str()] = arr(rows);
             }
             world["actors"] = actors;
@@ -1363,11 +1374,16 @@ impl Sensors {
             return None;
         }
         // the subject box in output px, clipped to the frame
-        let subj = row.actors.first().and_then(Option::as_ref).filter(|_| self.subject).map(|g| {
-            let [x0, y0, x1, y1] = g.proj.bbox;
-            let px = |v: f64, n: usize| (v.clamp(0., 1.) * n as f64).round() as usize;
-            [px(x0, w), px(y0, h), px(x1, w), px(y1, h)]
-        });
+        let subj = row
+            .actors
+            .first()
+            .and_then(Option::as_ref)
+            .filter(|_| self.subject)
+            .map(|g| {
+                let [x0, y0, x1, y1] = g.proj.bbox;
+                let px = |v: f64, n: usize| (v.clamp(0., 1.) * n as f64).round() as usize;
+                [px(x0, w), px(y0, h), px(x1, w), px(y1, h)]
+            });
         let (mut n, mut n_subj, mut white) = (0usize, 0usize, 0usize);
         let mut sum = [0u64; 3];
         for (i, (&c, p)) in cover.iter().zip(rgb.rgb.chunks_exact(3)).enumerate() {
@@ -1380,9 +1396,12 @@ impl Sensors {
                 sum[k] += p[k] as u64;
             }
             let (x, y) = (i % w, i / w);
-            n_subj += usize::from(subj.is_some_and(|b| (b[0]..b[2]).contains(&x) && (b[1]..b[3]).contains(&y)));
+            n_subj += usize::from(
+                subj.is_some_and(|b| (b[0]..b[2]).contains(&x) && (b[1]..b[3]).contains(&y)),
+            );
         }
-        let subj_area = subj.map(|b| (b[2].saturating_sub(b[0]) * b[3].saturating_sub(b[1])) as f64);
+        let subj_area =
+            subj.map(|b| (b[2].saturating_sub(b[0]) * b[3].saturating_sub(b[1])) as f64);
         let covered = (n > 0).then_some(n as f64);
         let fragments = frags.iter().map(|&c| c as f64).sum::<f64>() / (self.ss * self.ss) as f64;
         Some((
@@ -1399,26 +1418,33 @@ impl Sensors {
         if self.effects.is_some() && matches!(mode, Mode::Render { .. }) {
             let rows: Vec<J> = (0..self.rows.len())
                 .map(|r| {
-                    px(r).and_then(|p| p.fx).map_or(J::Null, |(cover, subj, clip, rgb, over)| {
-                        arr([
-                            J::Num(sig(cover, 2)),
-                            n(subj.map(|x| sig(x, 2))),
-                            n(clip.map(|x| sig(x, 2))),
-                            rgb.map_or(J::Null, |c| nums(c.map(|x| dp(x, 2)))),
-                            n(over.map(|x| sig(x, 2))),
-                        ])
-                    })
+                    px(r)
+                        .and_then(|p| p.fx)
+                        .map_or(J::Null, |(cover, subj, clip, rgb, over)| {
+                            arr([
+                                J::Num(sig(cover, 2)),
+                                n(subj.map(|x| sig(x, 2))),
+                                n(clip.map(|x| sig(x, 2))),
+                                rgb.map_or(J::Null, |c| nums(c.map(|x| dp(x, 2)))),
+                                n(over.map(|x| sig(x, 2))),
+                            ])
+                        })
                 })
                 .collect();
             out["fx"] = if rows.iter().all(|r| *r == J::Null) {
                 J::Null
             } else {
-                obj([("cols", arr(FX.map(st))), ("note", st(FX_NOTE)), ("rows", arr(rows))])
+                obj([
+                    ("cols", arr(FX.map(st))),
+                    ("note", st(FX_NOTE)),
+                    ("rows", arr(rows)),
+                ])
             };
         }
         let (cols, keep) = kept(&EMITTER, mode);
         let w = self.size;
-        let mut by_id: BTreeMap<usize, Vec<(usize, &EmitterRow, Option<f64>, Option<f64>)>> = BTreeMap::new();
+        let mut by_id: BTreeMap<usize, Vec<(usize, &EmitterRow, Option<f64>, Option<f64>)>> =
+            BTreeMap::new();
         for (r, row) in self.rows.iter().enumerate() {
             for (k, e) in row.emitters.iter().enumerate() {
                 let [frags, lum] = px(r).map_or([None; 2], |p| p.emitters[k]);
@@ -1438,12 +1464,18 @@ impl Sensors {
                     .iter()
                     .max_by(|a, b| {
                         let key = |s: &(usize, &EmitterRow, Option<f64>, Option<f64>)| {
-                            if measured { s.2.unwrap_or(0.) } else { s.1.alive as f64 }
+                            if measured {
+                                s.2.unwrap_or(0.)
+                            } else {
+                                s.1.alive as f64
+                            }
                         };
                         key(a).total_cmp(&key(b)).then(b.0.cmp(&a.0))
                     })
                     .expect("an emitter row exists for every id seen");
-                let h_px = e.bbox.map(|b| (b[3].min(1.) - b[1].max(0.)).max(0.) * w[1] as f64);
+                let h_px = e
+                    .bbox
+                    .map(|b| (b[3].min(1.) - b[1].max(0.)).max(0.) * w[1] as f64);
                 let subj_h = self.rows[r]
                     .actors
                     .first()
@@ -1471,7 +1503,11 @@ impl Sensors {
             })
             .collect();
         if !rows.is_empty() {
-            out["emitters"] = obj([("cols", cols), ("note", st(EMITTER_NOTE)), ("rows", arr(rows))]);
+            out["emitters"] = obj([
+                ("cols", cols),
+                ("note", st(EMITTER_NOTE)),
+                ("rows", arr(rows)),
+            ]);
         }
     }
 }

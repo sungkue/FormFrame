@@ -75,12 +75,7 @@ const BEVEL: Bevel = Bevel {
     strip_width_diag: 0.14,
 };
 
-fn analyze_welded(
-    m: &Model,
-    world: &World,
-    razor_angle_deg: f64,
-    bevel: Bevel,
-) -> WeldedAnalysis {
+fn analyze_welded(m: &Model, world: &World, razor_angle_deg: f64, bevel: Bevel) -> WeldedAnalysis {
     let mut positions = Vec::with_capacity(m.meshes.len());
     let mut normals = Vec::with_capacity(m.meshes.len());
     let mut lo = [f64::INFINITY; 3];
@@ -235,10 +230,7 @@ fn analyze_welded(
                 } else {
                     0.0
                 };
-                if alt_f > 0.0
-                    && alt_f < bevel.strip_width_diag * diag
-                    && alt_f < 0.45 * edge.len
-                {
+                if alt_f > 0.0 && alt_f < bevel.strip_width_diag * diag && alt_f < 0.45 * edge.len {
                     let has_partner = tri_edges[fi].iter().flatten().any(|&oei| {
                         if oei == ei {
                             return false;
@@ -1081,7 +1073,11 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     if on(
         1,
         true,
-        &["floating_diag_ratio", "floating_area_ratio", "floating_gap_diag"],
+        &[
+            "floating_diag_ratio",
+            "floating_area_ratio",
+            "floating_gap_diag",
+        ],
     ) {
         checks.push((Check::FloatingIslands, 0.0, !floating.is_empty()));
     }
@@ -1091,7 +1087,11 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
     if on(2, false, &["curvature_spike_count"]) {
         let lim = th["curvature_spike_count"].opt_f(spike_default)?;
-        checks.push((Check::CurvatureSpike, lim, curvature_spikes.len() as f64 > lim));
+        checks.push((
+            Check::CurvatureSpike,
+            lim,
+            curvature_spikes.len() as f64 > lim,
+        ));
     }
     if named(&["rest_pct_max"]) {
         let lim = th["rest_pct_max"].f()?;
@@ -1113,8 +1113,18 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         checks.push((Check::NotWatertight, 0.0, !health.watertight));
     }
     for (check, key, default, value) in [
-        (Check::UvOverlap, "uv_overlap_ratio", 0.02, uv_qa.map(|u| u.0)),
-        (Check::TexelDensityCv, "texel_density_cv", 0.35, uv_qa.map(|u| u.1)),
+        (
+            Check::UvOverlap,
+            "uv_overlap_ratio",
+            0.02,
+            uv_qa.map(|u| u.0),
+        ),
+        (
+            Check::TexelDensityCv,
+            "texel_density_cv",
+            0.35,
+            uv_qa.map(|u| u.1),
+        ),
     ] {
         if on(4, false, &[key]) {
             match value {
@@ -1129,9 +1139,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let verdict = !checks.is_empty() || !not_applicable.is_empty();
     let failed: Vec<(Check, f64)> = checks.iter().filter(|c| c.2).map(|c| (c.0, c.1)).collect();
     let passed = failed.is_empty();
-    let floating_judged = checks
-        .iter()
-        .any(|c| matches!(c.0, Check::FloatingIslands));
+    let floating_judged = checks.iter().any(|c| matches!(c.0, Check::FloatingIslands));
     let root = m.names.first().map(|s| s.as_str()).unwrap_or("root");
 
     let wt_str = if health.watertight {
@@ -1191,8 +1199,14 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 }
                 Check::FloatingIslands => issues.extend(floating.iter().map(|&i| {
                     let pos = Some(center_of(comps[i].lo, comps[i].hi));
-                    issue("floating_islands", "debris", 80.0, floating.len() as f64, pos)
-                        .with_threshold(lim)
+                    issue(
+                        "floating_islands",
+                        "debris",
+                        80.0,
+                        floating.len() as f64,
+                        pos,
+                    )
+                    .with_threshold(lim)
                 })),
                 Check::SliverFaces => issues.push(
                     issue(
@@ -1222,11 +1236,23 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 Check::RazorEdges => issues.extend(razor_spans.iter().map(|sp| {
                     let pos = Some(center_of(sp.lo, sp.hi));
                     let sev = razor_edge_ratio * 100.0;
-                    issue("razor_edges", sp.part.as_str(), sev, sp.mean_dihedral_deg, pos)
+                    issue(
+                        "razor_edges",
+                        sp.part.as_str(),
+                        sev,
+                        sp.mean_dihedral_deg,
+                        pos,
+                    )
                 })),
                 Check::ShadingPinch => issues.extend(pinch_regions.iter().map(|pr| {
                     let pos = Some(center_of(pr.lo, pr.hi));
-                    issue("shading_pinch_deg", pr.part.as_str(), pr.max_dev, pr.max_dev, pos)
+                    issue(
+                        "shading_pinch_deg",
+                        pr.part.as_str(),
+                        pr.max_dev,
+                        pr.max_dev,
+                        pos,
+                    )
                 })),
                 Check::NotWatertight => {
                     let n = health.boundary_edges as f64;
@@ -1475,8 +1501,10 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     out["style"] = st(style);
     out["razor_angle_deg"] = J::Num(round2(razor_angle_deg));
     if floating_judged {
-        out["topology"]["floating_islands"]["aabbs"] =
-            arr(floating.iter().take(8).map(|&i| aabb_json(comps[i].lo, comps[i].hi)));
+        out["topology"]["floating_islands"]["aabbs"] = arr(floating
+            .iter()
+            .take(8)
+            .map(|&i| aabb_json(comps[i].lo, comps[i].hi)));
     }
     let ef = &mut out["edge_finish"];
     ef["razor_edge_count"] = num(razor_edge_count);

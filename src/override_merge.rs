@@ -99,7 +99,14 @@ fn keyed_over(job: &J, path: &str) -> Option<String> {
     let segs: Vec<&str> = path.split('.').collect();
     if let ["camera", field] = segs[..] {
         let key = job["camera_keys"].list().ok()?.first()?;
-        let framing = ["pos", "target", "distance", "yaw_deg", "pitch_deg", "fov_deg"];
+        let framing = [
+            "pos",
+            "target",
+            "distance",
+            "yaw_deg",
+            "pitch_deg",
+            "fov_deg",
+        ];
         let by = if key[field] != J::Null {
             field
         } else if key["shot_size"] != J::Null && framing.contains(&field) {
@@ -411,8 +418,12 @@ mod tests {
                 Ok(())
             }
         };
-        let e = check_patch(&cosmos, &one("camera.look_at", st("jupiter")), &parse_cosmos)
-            .unwrap_err();
+        let e = check_patch(
+            &cosmos,
+            &one("camera.look_at", st("jupiter")),
+            &parse_cosmos,
+        )
+        .unwrap_err();
         assert!(e.contains("not both"), "{e}");
     }
 

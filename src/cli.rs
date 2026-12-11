@@ -10,7 +10,10 @@ use std::{
 /// The first non-whitespace byte after a BOM is `{`, or there is none: the job is JSON.
 fn json_first(b: &[u8]) -> bool {
     let text = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
-    matches!(text.iter().find(|b| !b.is_ascii_whitespace()), None | Some(b'{'))
+    matches!(
+        text.iter().find(|b| !b.is_ascii_whitespace()),
+        None | Some(b'{')
+    )
 }
 /// A job's request, the folder its relative paths start from, and the script lines of its paths.
 /// The first non-whitespace byte after a BOM decides the form: `{` (or nothing) is JSON, read exactly
@@ -49,7 +52,11 @@ fn load_job(path: &Path, op: Option<&str>) -> R<(PathBuf, J, job_script::SourceM
                 e
             }
         })?;
-        (abs.parent().ok_or("invalid job path")?.to_owned(), b, Some(abs))
+        (
+            abs.parent().ok_or("invalid job path")?.to_owned(),
+            b,
+            Some(abs),
+        )
     };
     if json_first(&b) {
         let j = parse(&b).map_err(|e| match &abs {
@@ -133,7 +140,11 @@ fn input_file_hint(given: &Path, op: Option<&str>) -> String {
         })
         .unwrap_or_else(|| "model".into());
     let op = op.unwrap_or("<op>");
-    let job = obj([("op", st(op)), (field.as_str(), st(&given.to_string_lossy()))]).dump();
+    let job = obj([
+        ("op", st(op)),
+        (field.as_str(), st(&given.to_string_lossy())),
+    ])
+    .dump();
     format!(
         "{} is not a job JSON file: the last argument is the path of a job JSON object, and input files go inside the job. Write {job} to job.json and run: formframe {op} --json job.json (or pipe it: formframe submit --json -); fields: formframe tool describe --op {op}",
         given.display()
@@ -288,7 +299,11 @@ fn entry() -> R<()> {
         .map(autostart::prepare)
         .transpose()?;
     args.retain(|a| !a.starts_with("--ready-event="));
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "--schema") {
+    if args.is_empty()
+        || args
+            .iter()
+            .any(|a| a == "--help" || a == "-h" || a == "--schema")
+    {
         if args.first().map(String::as_str) == Some("tool") {
             println!(
                 "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude [screen]"
@@ -404,8 +419,15 @@ Examples:
     let auto_start = args.iter().any(|s| s == "--auto-start");
     if !(local || auto_start)
         && let Some(i) = args.iter().position(|a| {
-            ["--threads", "--renders", "--cpu-pct", "--mem-mb", "--pin", "--no-pin"]
-                .contains(&a.as_str())
+            [
+                "--threads",
+                "--renders",
+                "--cpu-pct",
+                "--mem-mb",
+                "--pin",
+                "--no-pin",
+            ]
+            .contains(&a.as_str())
         })
     {
         let given = match args[i].as_str() {

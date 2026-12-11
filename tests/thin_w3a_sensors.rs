@@ -92,7 +92,9 @@ fn png_seq_reports_even_rows_trimmed_columns_spans_and_a_sheet() {
     assert_eq!(
         strs(fr.get("actors").get("cols")),
         // no head_in: the boxes have no head
-        ["x0", "y0", "x1", "y1", "cov", "vis", "face", "h_frac", "fg_cover"]
+        [
+            "x0", "y0", "x1", "y1", "cov", "vis", "face", "h_frac", "fg_cover"
+        ]
     );
     assert_eq!(
         strs(fr.get("frame").get("cols")),
@@ -227,7 +229,9 @@ fn a_dry_run_reports_the_geometric_columns() {
     let fr = r.get("result").get("preview").get("frames_report");
     assert_eq!(
         strs(fr.get("actors").get("cols")),
-        ["x0", "y0", "x1", "y1", "on", "dist", "face", "mv", "h_frac", "fg_cover"],
+        [
+            "x0", "y0", "x1", "y1", "on", "dist", "face", "mv", "h_frac", "fg_cover"
+        ],
         "{fr:?}"
     );
     assert_eq!(fr.get("frame"), &Val::Null);

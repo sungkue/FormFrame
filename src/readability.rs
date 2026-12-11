@@ -399,16 +399,30 @@ pub fn summarize(frames: &[FrameReadability]) -> J {
         ("min_figure_ground_contrast", J::Num(round4(min_fg))),
         (
             "min_figure_ground_contrast_frame",
-            if has_hero { num(worst_contrast_frame) } else { J::Null },
+            if has_hero {
+                num(worst_contrast_frame)
+            } else {
+                J::Null
+            },
         ),
-        ("min_figure_ground_contrast_hero_luma", hero_num(worst_hero_luma)),
-        ("min_figure_ground_contrast_border_luma", hero_num(worst_bg_luma)),
+        (
+            "min_figure_ground_contrast_hero_luma",
+            hero_num(worst_hero_luma),
+        ),
+        (
+            "min_figure_ground_contrast_border_luma",
+            hero_num(worst_bg_luma),
+        ),
         ("luma_contrast_ratio", J::Num(round4(mean_ratio))),
         ("vfx_occlusion_ratio", J::Num(round4(mean_occ))),
         ("max_vfx_occlusion_ratio", J::Num(round4(max_occ))),
         (
             "max_vfx_occlusion_ratio_frame",
-            if has_hero { num(worst_occ_frame) } else { J::Null },
+            if has_hero {
+                num(worst_occ_frame)
+            } else {
+                J::Null
+            },
         ),
         ("highlight_clipping_pct", J::Num(round4(mean_clip))),
         ("max_highlight_clipping_pct", J::Num(round4(max_clip))),

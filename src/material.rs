@@ -266,7 +266,8 @@ impl MatKey {
         if k["uniforms"] != J::Null {
             for (name, v) in k["uniforms"].obj()? {
                 validate_custom_uniform_name(name)?;
-                self.uniforms.insert(name.clone(), CustomUniformVal::parse(v)?);
+                self.uniforms
+                    .insert(name.clone(), CustomUniformVal::parse(v)?);
             }
         }
         Ok(())
@@ -354,9 +355,11 @@ impl MaterialKeys {
         let mut mesh_may_blend = vec![false; m.meshes.len()];
         let mut tracks = vec![];
         for t in found {
-            if !t.keys.states().any(|k| {
-                k.drives_shading() || clay && (k.color.is_some() || k.emissive.is_some())
-            }) {
+            if !t
+                .keys
+                .states()
+                .any(|k| k.drives_shading() || clay && (k.color.is_some() || k.emissive.is_some()))
+            {
                 continue;
             }
             let meshes: Vec<bool> = names
@@ -397,18 +400,24 @@ impl MaterialKeys {
         let lerp = |x: f64, y: f64, u: f64| x + (y - x) * u;
         let lerp2 = |x: [f64; 2], y: [f64; 2], u: f64| [lerp(x[0], y[0], u), lerp(x[1], y[1], u)];
         let lerp3 = |x: [f64; 3], y: [f64; 3], u: f64| std::array::from_fn(|i| lerp(x[i], y[i], u));
-        for tr in self.tracks.iter().filter(|t| t.meshes.get(mid) == Some(&true)) {
+        for tr in self
+            .tracks
+            .iter()
+            .filter(|t| t.meshes.get(mid) == Some(&true))
+        {
             let Some((a, b, u)) = tr.keys.at(eval_frame) else {
                 continue;
             };
             let switch = |x: bool, y: bool, u: f64| if u >= 1.0 { y } else { x };
             out.visible = mix(a.visible, b.visible, u, true, switch).unwrap_or(out.visible);
             out.opacity = mix(a.opacity, b.opacity, u, 1.0, lerp).unwrap_or(out.opacity);
-            out.uv_offset = mix(a.uv_offset, b.uv_offset, u, [0.0; 2], lerp2).unwrap_or(out.uv_offset);
+            out.uv_offset =
+                mix(a.uv_offset, b.uv_offset, u, [0.0; 2], lerp2).unwrap_or(out.uv_offset);
             out.uv_scale = mix(a.uv_scale, b.uv_scale, u, [1.0; 2], lerp2).unwrap_or(out.uv_scale);
             // shortcut: alpha_cutoff and erosion first keyed mid-track blend from 0, not the material's own
             // value (unknown here); pass the paint in when that matters.
-            out.alpha_cutoff = mix(a.alpha_cutoff, b.alpha_cutoff, u, 0.0, lerp).or(out.alpha_cutoff);
+            out.alpha_cutoff =
+                mix(a.alpha_cutoff, b.alpha_cutoff, u, 0.0, lerp).or(out.alpha_cutoff);
             out.erosion = mix(a.erosion, b.erosion, u, 0.0, lerp).or(out.erosion);
             if self.clay {
                 out.color = mix(a.color, b.color, u, Surface::clay().base, lerp3).or(out.color);
@@ -2296,8 +2305,14 @@ mod tests {
         let standard = shader_defaults("standard").unwrap();
         assert_eq!(standard["roughness"], J::Null);
         assert_eq!(standard["bump_strength"], J::Null);
-        assert_eq!(shader_defaults("building_facade").unwrap()["wear"], J::Num(0.15));
-        assert_eq!(shader_defaults("wet_concrete").unwrap()["wetness"], J::Num(0.55));
+        assert_eq!(
+            shader_defaults("building_facade").unwrap()["wear"],
+            J::Num(0.15)
+        );
+        assert_eq!(
+            shader_defaults("wet_concrete").unwrap()["wetness"],
+            J::Num(0.55)
+        );
         assert!(shader_defaults("terrain").is_none() && shader_defaults("nope").is_none());
     }
     #[test]

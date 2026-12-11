@@ -60,7 +60,10 @@ fn emitters_get_one_summary_row_each_named_by_request_path() {
     let em = fr.get("emitters");
     let rows = em.get("rows").as_arr();
     assert_eq!(rows.len(), 2, "one row per emitter, not per frame: {em:?}");
-    assert!(em.get("note").as_str().contains("overlaps counted"), "{em:?}");
+    assert!(
+        em.get("note").as_str().contains("overlaps counted"),
+        "{em:?}"
+    );
     let frames: Vec<f64> = fr.get("f").as_arr().iter().map(Val::as_f64).collect();
     let ring = &rows[0];
     assert_eq!(col(em, ring, "path").as_str(), "vfx_particles[0]");
@@ -93,10 +96,17 @@ fn a_dry_run_keeps_only_geometric_emitter_columns() {
         return;
     }
     let dir = TempDir::new("w4_vfx_dry");
-    let res = shot(dir.path(), "cpu", r#","dry_run":true,"frames_report":{"rows":4}"#);
+    let res = shot(
+        dir.path(),
+        "cpu",
+        r#","dry_run":true,"frames_report":{"rows":4}"#,
+    );
     let em = res.get("preview").get("frames_report").get("emitters");
     let cols: Vec<&str> = em.get("cols").as_arr().iter().map(Val::as_str).collect();
-    assert!(cols.contains(&"peak_h_px") && !cols.contains(&"vis_f0"), "{cols:?}");
+    assert!(
+        cols.contains(&"peak_h_px") && !cols.contains(&"vis_f0"),
+        "{cols:?}"
+    );
 }
 
 #[test]
@@ -124,7 +134,10 @@ fn the_gpu_cover_row_measures_every_effect_together() {
             assert!(cover > 0.001, "frame {f}: {r:?}");
             assert!(col(fx, r, "cover_subj").as_f64() > 0., "frame {f}: {r:?}");
             let rgb = col(fx, r, "rgb").as_arr();
-            assert!(rgb.iter().all(|c| (0. ..=1.).contains(&c.as_f64())), "{r:?}");
+            assert!(
+                rgb.iter().all(|c| (0. ..=1.).contains(&c.as_f64())),
+                "{r:?}"
+            );
             assert!((0. ..=1.).contains(&col(fx, r, "clip").as_f64()));
             assert!(col(fx, r, "overdraw").as_f64() > 0., "sprites only: {r:?}");
         }

@@ -213,7 +213,12 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         out_top.len()
     );
     let top = parse_json(&out_top);
-    assert!(top.get("schema").get("fields").as_obj().contains_key("actors"));
+    assert!(
+        top.get("schema")
+            .get("fields")
+            .as_obj()
+            .contains_key("actors")
+    );
     // a summary line carries the field's bounds
     let frame = top.get("schema").get("fields").get("frame").as_str();
     assert!(frame.starts_with("int 0.."), "{frame}");
@@ -335,16 +340,41 @@ fn unknown_describe_fields_say_where_they_are_and_fail_together() {
 
 #[test]
 fn templates_and_domain_guidance_do_not_prescribe_checks() {
-    for wf in ["master_modeling", "auto_rig_and_inspect", "multiview_mocap", "beat_sync_cutscene", "async_batch"] {
+    for wf in [
+        "master_modeling",
+        "auto_rig_and_inspect",
+        "multiview_mocap",
+        "beat_sync_cutscene",
+        "async_batch",
+    ] {
         let (code, out) = run_cli(&["tool", "template", wf, "--json"], None);
         assert_eq!(code, 0, "template {wf} failed: {out}");
-        for banned in ["only_if_pass", "mesh-qa", "\"score\"", "framing-qa", "rig_qa"] {
-            assert!(!out.contains(banned), "template {wf} still contains {banned}");
+        for banned in [
+            "only_if_pass",
+            "mesh-qa",
+            "\"score\"",
+            "framing-qa",
+            "rig_qa",
+        ] {
+            assert!(
+                !out.contains(banned),
+                "template {wf} still contains {banned}"
+            );
         }
     }
-    let (code, _) = run_cli(&["tool", "template", "async_qa_gated_batch", "--json"], None);
+    let (code, _) = run_cli(
+        &["tool", "template", "async_qa_gated_batch", "--json"],
+        None,
+    );
     assert_ne!(code, 0, "old template name must be gone");
-    for domain in ["modeling", "rigging", "motion", "lookdev", "cinematic", "pipeline"] {
+    for domain in [
+        "modeling",
+        "rigging",
+        "motion",
+        "lookdev",
+        "cinematic",
+        "pipeline",
+    ] {
         let (code, out) = run_cli(&["tool", "domain", domain, "--json"], None);
         assert_eq!(code, 0, "{out}");
         for banned in [
@@ -358,7 +388,10 @@ fn templates_and_domain_guidance_do_not_prescribe_checks() {
             "Preserve combat",
             "\"pipelines\"",
         ] {
-            assert!(!out.contains(banned), "domain {domain} still contains {banned}");
+            assert!(
+                !out.contains(banned),
+                "domain {domain} still contains {banned}"
+            );
         }
     }
 }

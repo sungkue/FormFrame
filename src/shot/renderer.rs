@@ -162,7 +162,10 @@ fn gpu_misfit(scene: &Scene, max: usize) -> Option<String> {
         .iter()
         .enumerate()
         .filter_map(|(gi, g)| Some((format!("instances[{gi}]"), g.paint.as_ref()?)));
-    let terrain = scene.terrain_built.iter().map(|t| ("terrain".to_string(), &t.paint));
+    let terrain = scene
+        .terrain_built
+        .iter()
+        .map(|t| ("terrain".to_string(), &t.paint));
     for (owner, paint) in actors.chain(groups).chain(terrain) {
         for (id, tex) in paint.image_entries() {
             let (w, h, _) = tex.dims_rgba();

@@ -257,7 +257,11 @@ pub fn field_hints(query: &str, node: &J, defs: &J) -> Vec<String> {
         let mut next = vec![];
         for (path, v) in &level {
             for (k, child) in props_of(v, defs, 0) {
-                let p = if path.is_empty() { k.to_owned() } else { format!("{path}.{k}") };
+                let p = if path.is_empty() {
+                    k.to_owned()
+                } else {
+                    format!("{path}.{k}")
+                };
                 let whole = closeness(query, &p).filter(|r| r.0 <= 1);
                 if let Some((class, d)) = closeness(query, k)
                     .into_iter()
@@ -342,39 +346,18 @@ pub fn index() -> R<J> {
         ])
     });
     let routes: BTreeMap<String, J> = [
-        (
-            "master_modeling",
-            "Procedural prop + polish/retopo/bake",
-        ),
+        ("master_modeling", "Procedural prop + polish/retopo/bake"),
         ("retopo_bake", "High-poly -> UV low-poly + PBR bake"),
-        (
-            "auto_rig_and_inspect",
-            "Static GLB auto-rig + skinning",
-        ),
-        (
-            "multiview_mocap",
-            "2D multiview tracks -> 3D clip",
-        ),
-        (
-            "silhouette_mocap",
-            "Video -> 3D silhouette capture",
-        ),
-        (
-            "cinematic_shot",
-            "PBR/cine_*/terrain/clouds render",
-        ),
+        ("auto_rig_and_inspect", "Static GLB auto-rig + skinning"),
+        ("multiview_mocap", "2D multiview tracks -> 3D clip"),
+        ("silhouette_mocap", "Video -> 3D silhouette capture"),
+        ("cinematic_shot", "PBR/cine_*/terrain/clouds render"),
         (
             "vfx_action_shot",
             "Weapon trails, particles, hitstop & ink VFX",
         ),
-        (
-            "beat_sync_cutscene",
-            "Beats -> multi-shot edit",
-        ),
-        (
-            "async_batch",
-            "Async batch DAG + job-wait",
-        ),
+        ("beat_sync_cutscene", "Beats -> multi-shot edit"),
+        ("async_batch", "Async batch DAG + job-wait"),
     ]
     .into_iter()
     .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))
@@ -690,9 +673,7 @@ impl Family {
             Family::Core(f) => (
                 match f.expand {
                     Expand::Bundle(e) => e(name)?,
-                    Expand::Rule(Some(e)) => {
-                        obj([("rule", st(f.summary)), ("values", e(name)?)])
-                    }
+                    Expand::Rule(Some(e)) => obj([("rule", st(f.summary)), ("values", e(name)?)]),
                     Expand::Rule(None) => obj([("rule", st(f.summary))]),
                 },
                 f.id,
@@ -844,9 +825,7 @@ mod preset_tests {
                 let shown = parse(preset(&[f.id, n]).unwrap().dump().as_bytes()).unwrap();
                 assert_eq!(shown["name"].s().unwrap(), n);
                 let has_values = match f.expand {
-                    Expand::Bundle(_) => {
-                        shown["fields"] != J::Null || shown["defaults"] != J::Null
-                    }
+                    Expand::Bundle(_) => shown["fields"] != J::Null || shown["defaults"] != J::Null,
                     Expand::Rule(Some(_)) => shown["values"] != J::Null,
                     Expand::Rule(None) => shown["rule"] != J::Null,
                 };
@@ -917,7 +896,10 @@ mod preset_tests {
         }
         // a shader's defaults are rule fields: written into a rule, the request stays valid
         let shaders = preset_names(fam("shader")).unwrap();
-        assert!(!shaders.contains(&"terrain"), "terrain has no static defaults");
+        assert!(
+            !shaders.contains(&"terrain"),
+            "terrain has no static defaults"
+        );
         for n in shaders {
             let shown = preset(&["shader", n]).unwrap();
             let mut rule = obj([("match", st("*")), ("shader", st(n))]);
@@ -966,9 +948,8 @@ pub fn domain(id: &str) -> R<J> {
         }
     }
     let bytes = |names: &[&str]| names.iter().map(|n| n.len() + 3).sum::<usize>();
-    groups.retain(|by, fields| {
-        (by.len() - 1) * bytes(fields.as_slice()) > bytes(by.as_slice()) + 32
-    });
+    groups
+        .retain(|by, fields| (by.len() - 1) * bytes(fields.as_slice()) > bytes(by.as_slice()) + 32);
     let shared: BTreeSet<&str> = groups.values().flatten().copied().collect();
     let ops_arr: Vec<J> = ops
         .iter()
@@ -981,7 +962,9 @@ pub fn domain(id: &str) -> R<J> {
             };
             let desc = op_def["description"].s().unwrap_or(summary);
             let required = op_def["required"].list().unwrap_or(&[]);
-            let key_fields = op_fields(defs, op).into_iter().filter(|f| !shared.contains(f));
+            let key_fields = op_fields(defs, op)
+                .into_iter()
+                .filter(|f| !shared.contains(f));
             let mut row = obj([
                 ("op", st(op)),
                 ("required", arr(required.iter().cloned())),
@@ -1002,8 +985,14 @@ pub fn domain(id: &str) -> R<J> {
         ("invariants", arr(spec.invariants.iter().map(|i| st(i)))),
         ("workflows", arr(spec.workflows.iter().map(|w| st(w)))),
         ("ops", arr(ops_arr)),
-        ("describe_cmd", st("formframe tool describe --op <op> --json")),
-        ("template_cmd", st("formframe tool template <op> --minimal --json")),
+        (
+            "describe_cmd",
+            st("formframe tool describe --op <op> --json"),
+        ),
+        (
+            "template_cmd",
+            st("formframe tool template <op> --minimal --json"),
+        ),
     ]);
     if !groups.is_empty() {
         let mut groups: Vec<(Vec<&str>, Vec<&str>)> = groups.into_iter().collect();
@@ -1022,7 +1011,12 @@ pub fn domain(id: &str) -> R<J> {
 fn op_fields<'a>(defs: &'a J, op: &str) -> Vec<&'a str> {
     defs[format!("op_{op}").as_str()]["properties"]
         .obj()
-        .map(|m| m.keys().map(String::as_str).filter(|k| *k != "op").collect())
+        .map(|m| {
+            m.keys()
+                .map(String::as_str)
+                .filter(|k| *k != "op")
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1190,7 +1184,11 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         Some(list) if !list.is_empty() => {
             // Only each path's own subtree, keyed by the path: `actors.beats` is the beats schema.
             let nodes = resolve_fields(raw_op, &s["$defs"], op, list)?;
-            let props = list.iter().cloned().zip(nodes.into_iter().cloned()).collect();
+            let props = list
+                .iter()
+                .cloned()
+                .zip(nodes.into_iter().cloned())
+                .collect();
             obj([("type", st("object")), ("properties", J::Obj(props))])
         }
         _ => raw_op.clone(),
@@ -1404,7 +1402,10 @@ fn expand(node: &J, defs: &J, asked: bool) -> J {
     let mut out = BTreeMap::new();
     for k in ["description", "required", "enum"] {
         // A `$ref` field's own description (e.g. a shot_vector's frame) wins over the def's.
-        let v = [node, n, item].into_iter().map(|s| &s[k]).find(|v| **v != J::Null);
+        let v = [node, n, item]
+            .into_iter()
+            .map(|s| &s[k])
+            .find(|v| **v != J::Null);
         if let Some(v) = v {
             out.insert(k.to_owned(), v.clone());
         }
@@ -1599,7 +1600,9 @@ fn doc_of<'a>(op: &str, domain_doc: &'a str, fields: Option<&[String]>) -> J {
         let doc = SHOT_FIELD_DOCS
             .iter()
             .find(|(p, _)| {
-                op == "shot" && f.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('.'))
+                op == "shot"
+                    && f.strip_prefix(p)
+                        .is_some_and(|r| r.is_empty() || r.starts_with('.'))
             })
             .map_or(domain_doc, |(_, d)| d);
         if !docs.contains(&doc) {
@@ -2021,7 +2024,10 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
     if let Some(addin) = crate::ext::missing_addin(target) {
         return crate::ext::pro_required_error(addin, target);
     }
-    let close = suggest(target, workflow_names().chain(crate::ops::OPS.iter().map(|d| d.name)));
+    let close = suggest(
+        target,
+        workflow_names().chain(crate::ops::OPS.iter().map(|d| d.name)),
+    );
     let mut msg = format!("unknown op or workflow '{target}'");
     if !close.is_empty() {
         msg.push_str(&format!("; did you mean '{}'?", close.join("', '")));
@@ -2163,7 +2169,11 @@ mod tests {
             ["bloom.threshold", "light_keys.bloom_threshold"]
         );
         assert_eq!(hints("edit", "event_sfx"), ["event_audio"]);
-        assert!(hints("shot", "focal_length").iter().all(|h| !h.ends_with(".length")));
+        assert!(
+            hints("shot", "focal_length")
+                .iter()
+                .all(|h| !h.ends_with(".length"))
+        );
         for e in [
             describe_op_brief("shot", Some(&["radial_blur".to_owned()]), false),
             describe_op("shot", Some(&["radial_blur".to_owned()]), false),

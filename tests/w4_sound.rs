@@ -57,15 +57,26 @@ fn wav(path: &Path, sr: u32, samples: &[f64]) {
 fn constants_outside_the_synthesis_range_are_refused_with_field_and_range() {
     for (src, field, range) in [
         (r#"{"osc":"pulse","hz":220,"duty":1.7}"#, "duty", "[0, 1]"),
-        (r#"{"osc":"sine","hz":220,"am":{"hz":5,"depth":3}}"#, "am.depth", "[0, 1]"),
+        (
+            r#"{"osc":"sine","hz":220,"am":{"hz":5,"depth":3}}"#,
+            "am.depth",
+            "[0, 1]",
+        ),
         (r#"{"glottal":{"f0":120,"oq":30}}"#, "glottal.oq", "[0, 1]"),
-        (r#"{"glottal":{"f0":120,"sub":-0.5}}"#, "glottal.sub", "[0, 1]"),
+        (
+            r#"{"glottal":{"f0":120,"sub":-0.5}}"#,
+            "glottal.sub",
+            "[0, 1]",
+        ),
         (r#"{"osc":"sine","hz":-50}"#, "hz", ">= 0"),
     ] {
         let e = refused(&format!(
             r#"{{"op":"sound","dry_run":true,"duration_s":0.5,"layers":[{{"id":"p","source":{src}}}]}}"#
         ));
-        assert!(e.contains(&format!("layers[0].{field}")) || e.contains(field), "{e}");
+        assert!(
+            e.contains(&format!("layers[0].{field}")) || e.contains(field),
+            "{e}"
+        );
         assert!(e.contains(range), "{field}: {e}");
     }
     let e = refused(
@@ -99,7 +110,12 @@ fn a_silent_layer_reads_null_not_a_sentinel() {
         r#"{"op":"sound","duration_s":0.5,"layers":[{"id":"p","source":{"osc":"pulse","hz":220,"duty":1}}]}"#,
     );
     let res = r.get("result");
-    let cols: Vec<&str> = res.get("layer_cols").as_arr().iter().map(Val::as_str).collect();
+    let cols: Vec<&str> = res
+        .get("layer_cols")
+        .as_arr()
+        .iter()
+        .map(Val::as_str)
+        .collect();
     let row = res.get("layers").as_arr()[0].as_arr();
     for c in ["peak_db", "lufs_i", "lufs_max_m", "centroid_hz"] {
         let i = cols.iter().position(|x| *x == c).unwrap();
@@ -115,7 +131,12 @@ fn a_silent_layer_reads_null_not_a_sentinel() {
         r#"{"op":"sound","duration_s":0.5,"layers":[{"id":"a","source":{"osc":"sine","hz":1000},"env":{"a":0}}]}"#,
     );
     let res = r.get("result");
-    let cols: Vec<&str> = res.get("layer_cols").as_arr().iter().map(Val::as_str).collect();
+    let cols: Vec<&str> = res
+        .get("layer_cols")
+        .as_arr()
+        .iter()
+        .map(Val::as_str)
+        .collect();
     let row = res.get("layers").as_arr()[0].as_arr();
     let c = row[cols.iter().position(|x| *x == "centroid_hz").unwrap()].as_f64();
     assert!((c - 1000.).abs() < 50., "{c}");
@@ -126,7 +147,10 @@ fn an_on_match_that_matches_no_event_is_refused_with_the_event_names() {
     let e = refused(
         r#"{"op":"sound","dry_run":true,"duration_s":1,"shots":[{"events":[{"name":"hit","t_s":0.2},{"name":"step","t_s":0.5}]}],"layers":[{"id":"w","preset":"impact","on":{"match":"hti"}}]}"#,
     );
-    assert!(e.contains("layers[0].on.match") && e.contains("matches no event"), "{e}");
+    assert!(
+        e.contains("layers[0].on.match") && e.contains("matches no event"),
+        "{e}"
+    );
     assert!(e.contains("hit") && e.contains("step"), "{e}");
 }
 
@@ -167,7 +191,10 @@ fn beat_detect_without_tempo_reads_null_and_a_cut_file_is_reported() {
     let r = run_cli_checked(
         t.path(),
         None,
-        &format!(r#"{{"op":"beat-detect","audio":"{}","fps":30}}"#, esc_path(&silent)),
+        &format!(
+            r#"{{"op":"beat-detect","audio":"{}","fps":30}}"#,
+            esc_path(&silent)
+        ),
     );
     let res = r.get("result");
     for k in ["bpm", "beat_period_s", "confidence"] {
@@ -204,7 +231,10 @@ fn beat_detect_without_tempo_reads_null_and_a_cut_file_is_reported() {
     let r = run_cli_checked(
         t.path(),
         None,
-        &format!(r#"{{"op":"beat-detect","audio":"{}","fps":30}}"#, esc_path(&clicks)),
+        &format!(
+            r#"{{"op":"beat-detect","audio":"{}","fps":30}}"#,
+            esc_path(&clicks)
+        ),
     );
     assert_eq!(rows(&r, "audio").len(), 0);
     assert_eq!(r.get("result").get("duration_s").as_f64(), 3.);
