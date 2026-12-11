@@ -297,44 +297,75 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn extra_permits_respect_thread_cap_and_release() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let _root = Slot::take();
-        let extra = take_extra_permits(system::threads() + 16);
-        assert!(extra.len() <= system::threads().saturating_sub(1));
-        assert!(take_extra_permits(4).is_empty());
-        drop(extra);
-        let again = take_extra_permits(1);
-        assert_eq!(again.len(), usize::from(system::threads() > 1));
+    /// The pool is process-global and other lib tests (film, shot, modeler, server) hold its slots,
+    /// jobs and permits while they run, so a test that needs the pool to itself runs `body` in a
+    /// child process of this test binary that runs only that test.
+    fn alone(name: &str, body: impl FnOnce()) {
+        const ALONE: &str = "FORMFRAME_POOL_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return body();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("parallel::tests::{name}"),
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
-    fn ordered_preserves_order_with_nested_extra_permits() -> R<()> {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let mut out = Vec::new();
-        ordered(
-            32,
-            1024,
-            |i| {
-                let _p = take_extra_permits(4);
-                Ok(i * 3)
-            },
-            |i, v| {
-                assert_eq!(v, i * 3);
-                out.push(v);
-                Ok(())
-            },
-        )?;
-        assert_eq!(out.len(), 32);
-        Ok(())
+    fn extra_permits_respect_thread_cap_and_release() {
+        alone("extra_permits_respect_thread_cap_and_release", || {
+            let _root = Slot::take();
+            let extra = take_extra_permits(system::threads() + 16);
+            assert!(extra.len() <= system::threads().saturating_sub(1));
+            assert!(take_extra_permits(4).is_empty());
+            drop(extra);
+            let again = take_extra_permits(1);
+            assert_eq!(again.len(), usize::from(system::threads() > 1));
+        });
+    }
+
+    #[test]
+    fn ordered_preserves_order_with_nested_extra_permits() {
+        alone("ordered_preserves_order_with_nested_extra_permits", || {
+            let mut out = Vec::new();
+            ordered(
+                32,
+                1024,
+                |i| {
+                    let _p = take_extra_permits(4);
+                    Ok(i * 3)
+                },
+                |i, v| {
+                    assert_eq!(v, i * 3);
+                    out.push(v);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(out.len(), 32);
+        });
     }
 
     #[test]
     fn elastic_permits_scale_down_with_concurrent_jobs_and_expand_when_idle() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        alone(
+            "elastic_permits_scale_down_with_concurrent_jobs_and_expand_when_idle",
+            elastic_permits,
+        );
+    }
+
+    fn elastic_permits() {
         let total = system::threads();
         if total < 4 {
             return;
