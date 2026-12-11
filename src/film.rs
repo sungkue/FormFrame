@@ -142,6 +142,7 @@ pub struct Film {
     pub floor_color: Option<[f64; 3]>,
     pub pbr: bool,
     pub tone: bool,
+    tone_without_atmosphere: bool,
     tone_mode: ToneMode,
     pub exposure: f64,
     pub transparent: bool,
@@ -249,7 +250,7 @@ fn background_owner(
         }
         if atmosphere && declared.atmosphere {
             hidden.push(format!(
-                "atmosphere sky is not drawn: {field} draws the background (the atmosphere still lights and hazes meshes)"
+                "atmosphere sky is not drawn: {field} draws the background (the atmosphere still lights and hazes meshes; extensions may use the same sun direction)"
             ));
         }
         if declared.floor {
@@ -291,10 +292,10 @@ fn color(j: &J, field: &str) -> R<[u8; 3]> {
     Ok(crate::color::parse(j, Space::Srgb8, field)?.map(|x| x.round() as u8))
 }
 pub fn hdr_options(j: &J) -> bool {
-    hdr_trigger(j).is_some()
+    hdr_trigger(j, None).is_some()
 }
-/// The first field that runs only on the PBR path, or None.
-fn hdr_trigger(j: &J) -> Option<&'static str> {
+/// The first field that runs only on the PBR path, or None; `skip` is left out of the search.
+fn hdr_trigger(j: &J, skip: Option<&str>) -> Option<&'static str> {
     const SET: [&str; 6] = [
         "look_preset",
         "tonemap_mode",
@@ -326,7 +327,10 @@ fn hdr_trigger(j: &J) -> Option<&'static str> {
     });
     SET.into_iter()
         .find(|&k| j[k] != J::Null)
-        .or_else(|| ON.into_iter().find(|&k| configured(&j[k]).is_some()))
+        .or_else(|| {
+            ON.into_iter()
+                .find(|&k| Some(k) != skip && configured(&j[k]).is_some())
+        })
         .or((j["contact_shadows"] == J::Bool(true)).then_some("contact_shadows"))
         .or((!j["instances"].list().unwrap_or(&[]).is_empty()).then_some("instances"))
         .or((j["default_lights"] == J::Bool(false)).then_some("default_lights"))
@@ -470,7 +474,7 @@ impl Film {
         };
         // The shading path: `pbr` decides; absent, lighting other than legacy or a field below that asks for
         // it does.
-        let advanced = hdr_trigger(j);
+        let advanced = hdr_trigger(j, None);
         let lit = lighting != "legacy";
         let needs_pbr = (j["tonemap"] == J::Bool(true))
             .then_some("tonemap")
@@ -494,6 +498,12 @@ impl Film {
             pbr
         };
         let tone = flag(&j["tonemap"], pbr && (lit || advanced.is_some()))?;
+        // an extension that draws the background hides the atmosphere sky, so the atmosphere alone does
+        // not turn the tonemap on there (`settle_background`)
+        let tone_without_atmosphere = flag(
+            &j["tonemap"],
+            pbr && (lit || hdr_trigger(j, Some("atmosphere")).is_some()),
+        )?;
         let contact = flag(&j["contact_shadows"], high && shadows)?;
         let exposure = j["exposure"].opt_f(1.)?;
         if exposure < 0. {
@@ -1044,6 +1054,7 @@ impl Film {
             floor_color,
             pbr,
             tone,
+            tone_without_atmosphere,
             tone_mode,
             exposure,
             transparent,
@@ -1092,9 +1103,9 @@ impl Film {
         Ok(film)
     }
     /// Reports what this film changes that depends on the renderer and the scene, once per shot on the job
-    /// thread: DOF on the CPU renderer's 3x3 kernel, and an atmosphere whose optical depth
-    /// `(haze_density + height_fog_density) x depth` passes its per-pixel cap of 8 at the far end of the
-    /// views' depth range.
+    /// thread: DOF on the CPU renderer's 3x3 kernel, and an atmosphere whose optical depth can pass its
+    /// per-pixel cap of 8 at the far end of a view's depth range, with haze and fog at their densest
+    /// altitude that view can see (the lower of the eye and world Y=0).
     pub(crate) fn report_scene(&self, gpu: bool, views: &[crate::render_types::View]) {
         use crate::system::adjusted;
         // coverage cuts carry their own aperture (`View::aperture`); the widest one is the kernel's worst case
@@ -1119,8 +1130,16 @@ impl Film {
             );
         }
         if let Some(a) = self.atmosphere {
-            let far = views.iter().map(|v| v.range[1]).fold(0., f64::max);
-            let optical = f64::from(a.haze_density + a.height_fog_density) * far;
+            let optical = views
+                .iter()
+                .map(|v| {
+                    let low = a.observer_altitude(v.eye.1.min(0.));
+                    let haze = a.haze_density * crate::film::atmosphere::density_terms(low)[0];
+                    let fog = a.height_fog_density
+                        * (-(low - a.height_fog_base_y).max(0.) * a.height_fog_falloff).exp();
+                    f64::from(haze + fog) * v.range[1]
+                })
+                .fold(0., f64::max);
             if optical > 8. {
                 adjusted(
                     "atmosphere",
@@ -1146,6 +1165,7 @@ impl Film {
         }
         if matches!(source, BackgroundSource::Extension(_)) {
             self.floor = false;
+            self.tone = self.tone_without_atmosphere;
         }
         self.background_source = source;
         Ok(())
@@ -2102,27 +2122,26 @@ fn apply_motion_blur(
         for (x, pixel) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let sx = x as f64 + 0.5 - cx;
-            let iz = if actor_active { z[i].abs() } else { z[i] };
-            let d0 = if iz > 0.0 { 1.0 / iz as f64 } else { 1e4 };
-            let wp = if actor_active && cur.ortho {
-                cur.eye + cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back * d0
-            } else if iz > 0.0 {
-                let pc_x = sx * d0 / cur.focal;
-                let pc_y = sy * d0 / cur.focal;
-                cur.eye + cur.right * pc_x + cur.up * pc_y - cur.back * d0
+            let iz = z[i].abs();
+            let d0 = if iz > 0.0 { 1.0 / iz as f64 } else { 1.0 };
+            let ray = if cur.ortho {
+                cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back * d0
             } else {
-                let dir =
-                    (cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back).unit();
-                cur.eye + dir * 1e4
+                (cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back) * d0
             };
-            let mut wp_prev = wp;
+            let mut dp = ray
+                + if iz > 0.0 {
+                    cur.eye - prev.eye
+                } else {
+                    V::default()
+                };
             if actor_active && iz > 0.0 && i < mask_id.len() {
                 let mid = mask_id[i];
                 if mid > 0 {
                     for span in actor_motions {
                         if mid >= span.id_lo && mid <= span.id_hi {
                             let s = mb.actor_scale as f64;
-                            wp_prev = wp
+                            dp = dp
                                 - V(
                                     span.world_delta[0] as f64 * s,
                                     span.world_delta[1] as f64 * s,
@@ -2133,14 +2152,13 @@ fn apply_motion_blur(
                     }
                 }
             }
-            let dp = wp_prev - prev.eye;
             let px = dp.dot(prev.right);
             let py = dp.dot(prev.up);
             let pz = -dp.dot(prev.back);
             let (prev_sx, prev_sy) = if actor_active && prev.ortho {
                 (cx + px * prev.focal, cy - py * prev.focal)
             } else {
-                if pz <= 0.01 {
+                if pz <= if iz > 0.0 { 0.01 } else { 0.0 } {
                     continue;
                 }
                 (cx + px * prev.focal / pz, cy - py * prev.focal / pz)
@@ -2158,7 +2176,6 @@ fn apply_motion_blur(
             }
             let ign =
                 (52.9829189_f64 * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract()).fract();
-            let zc = if iz > 0.0 { d0 } else { 1e6 };
             let mut acc = [0.0f32; 3];
             let mut ws = 0.0f32;
             for s in 0..samples {
@@ -2169,9 +2186,8 @@ fn apply_motion_blur(
                     continue;
                 }
                 let j = sy2 as usize * w + sx2 as usize;
-                let sz = if actor_active { z[j].abs() } else { z[j] };
-                let zs = if sz > 0.0 { 1.0 / sz as f64 } else { 1e6 };
-                if zs < zc * 0.93 {
+                let sz = z[j].abs();
+                if sz > iz / 0.93 {
                     continue;
                 }
                 for ch in 0..3 {
@@ -2443,6 +2459,7 @@ fn apply_outline(
     }
     let has_n = normals.len() == w * h;
     let has_m = mask_id.len() == w * h;
+    let source = hdr.to_vec();
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let dirs = [
         (1.0_f64, 0.0_f64),
@@ -2470,6 +2487,11 @@ fn apply_outline(
             let i = y * w + x;
             let zc = z[i].abs();
             let mc = if has_m { mask_id[i] } else { 0 };
+            let mut light = if zc > 0.0 {
+                source[i].iter().copied().fold(0.0_f32, f32::max)
+            } else {
+                0.0
+            };
             let nc = if zc > 0.0 && has_n {
                 n_at(i)
             } else {
@@ -2530,6 +2552,9 @@ fn apply_outline(
                 }
                 let j = sy as usize * w + sx as usize;
                 let zn = z[j].abs();
+                if zn > 0.0 {
+                    light = light.max(source[j].iter().copied().fold(0.0_f32, f32::max));
+                }
                 let mut e = 0.0_f64;
                 if zc > 0.0 {
                     if zn <= 0.0 || (has_m && mask_id[j] != mc) {
@@ -2582,7 +2607,7 @@ fn apply_outline(
             }
             let a = alpha.clamp(0.0, 1.0) as f32;
             for c in 0..3 {
-                pixel[c] = pixel[c] * (1.0 - a) + ol.color[c] * a;
+                pixel[c] = pixel[c] * (1.0 - a) + ol.color[c] * a * (light * 16.0).min(1.0);
             }
         }
     });

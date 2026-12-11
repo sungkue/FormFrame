@@ -90,17 +90,7 @@ const UNIT_WORDS: &[&str] = &[
 ];
 /// Fields of the 6-DOF solver defs, owned by the sixdof work; shrink-only (each entry must still
 /// lack a unit, so a documented one has to leave the list).
-const PENDING: &[&str] = &[
-    "solver_6dof.gear_height",
-    "solver_6dof.mu_roll",
-    "solver_6dof.body_pos",
-    "solver_6dof.body_radius",
-    "solver_6dof.orbit_radius",
-    "solver_6dof.touchdown_pos",
-    "solver_6dof.gravity_bodies.atmo_height",
-    "solver_6dof.gravity_bodies.scale_height",
-    "solver_6dof.aero.scale_height",
-];
+const PENDING: &[&str] = &["solver_6dof.mu_roll"];
 
 fn resolved(v: &J) -> &J {
     v["$ref"]
@@ -307,4 +297,48 @@ fn key_lists_say_how_values_move_between_keys() {
             "{p}: say how values move between keys (linear, ease, hold, ...)"
         );
     }
+}
+
+/// Every op and every input field shows a summary line where an LLM scans for features: the
+/// domain card gives each op's purpose, and each `tool describe` level (the op, then each field
+/// with sub-fields by `--fields`) gives each field `type | gist`. The `op` constant is exempt.
+#[test]
+fn every_op_and_input_field_has_a_gist() {
+    use formframe::discovery::{describe_op_brief, domain, index};
+    fn walk(op: &str, prefix: &str, fields: &J, missing: &mut Vec<String>) {
+        for (k, line) in fields.obj().unwrap() {
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            let line = line.s().unwrap_or("");
+            if !line.contains(" | ") && path != "op" {
+                missing.push(format!("{op}.{path}"));
+            }
+            // a recursive def (ui nodes in nodes) repeats its fields below this depth
+            if line.contains(" fields)") && path.matches('.').count() < 6 {
+                let sub = describe_op_brief(op, Some(&[path.clone()]), false).unwrap();
+                walk(op, &path, &sub["fields"][path.as_str()]["fields"], missing);
+            }
+        }
+    }
+    let mut missing = vec![];
+    for d in index().unwrap()["domains"].list().unwrap() {
+        let card = domain(d["id"].s().unwrap()).unwrap();
+        for row in card["ops"].list().unwrap() {
+            let op = row["op"].s().unwrap();
+            if row["description"].s().is_err() {
+                missing.push(format!("{op} (op purpose)"));
+            }
+            let brief = describe_op_brief(op, None, false).unwrap();
+            walk(op, "", &brief["schema"]["fields"], &mut missing);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} fields show no gist; give each a description whose first sentence fits 80 bytes, or a title:\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
 }

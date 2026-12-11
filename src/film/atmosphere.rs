@@ -30,6 +30,7 @@ impl Default for CloudConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtmosphereConfig {
+    pub altitude_m: f32,
     pub sun_elevation_deg: f32,
     pub sun_azimuth_deg: f32,
     pub sun_dir: [f32; 3],
@@ -79,6 +80,21 @@ pub fn sun_direction(elev_deg: f32, azim_deg: f32) -> [f32; 3] {
 }
 
 impl AtmosphereConfig {
+    /// Altitude of world Y=0 is `altitude_m`; world coordinates use metres.
+    pub fn observer_altitude(&self, world_y: f64) -> f32 {
+        (f64::from(self.altitude_m) + world_y).max(0.0) as f32
+    }
+
+    pub fn sun_color_at(&self, altitude: f32) -> [f32; 3] {
+        let rayleigh = (-altitude / 8000.0).exp();
+        let mie = (-altitude / 1200.0).exp();
+        let elevation = self.sun_elevation_deg.clamp(0.0, 90.0);
+        let airmass = 1.0
+            / (elevation.to_radians().sin().max(0.02) + 0.15 * (elevation + 3.885).powf(-1.253));
+        let aerosol = ((1.0 - mie) * 0.04 * airmass).exp().min(1.35);
+        self.sun_color.map(|c| c.powf(rayleigh) * aerosol)
+    }
+
     pub fn parse(j: &J) -> R<Option<Self>> {
         let Some(j) = crate::film::configured(j) else {
             return Ok(None);
@@ -88,6 +104,7 @@ impl AtmosphereConfig {
                 "atmosphere must be an object, or false to turn a preset's atmosphere off",
             );
         }
+        let altitude_m = j["altitude_m"].opt_f(0.0)?;
         let sun_elevation_deg = j["sun_elevation_deg"].opt_f(15.0)?;
         let sun_azimuth_deg = j["sun_azimuth_deg"].opt_f(-145.0)?;
         let haze_density = j["haze_density"].opt_f(0.00036)?;
@@ -97,6 +114,7 @@ impl AtmosphereConfig {
         let volumetric_scatter = j["volumetric_scatter"].opt_f(0.45)?;
         let sun_intensity = j["sun_intensity"].opt_f(2.4)?;
         if ![
+            altitude_m,
             sun_elevation_deg,
             sun_azimuth_deg,
             haze_density,
@@ -151,6 +169,7 @@ impl AtmosphereConfig {
         let elev = sun_elevation_deg as f32;
         let azim = sun_azimuth_deg as f32;
         Ok(Some(Self {
+            altitude_m: altitude_m as f32,
             sun_elevation_deg: elev,
             sun_azimuth_deg: azim,
             sun_dir: sun_direction(elev, azim),
@@ -226,6 +245,35 @@ fn hg_phase(cos_t: f32, g: f32) -> f32 {
     let g2 = g * g;
     let denom = (1.0 + g2 - 2.0 * g * cos_t).max(0.01);
     (1.0 - g2) / (4.0 * std::f32::consts::PI * denom * denom.sqrt())
+}
+
+fn mean_density(a: f32, b: f32, scale: f32) -> f32 {
+    let delta = (b - a).abs() / scale;
+    if delta < 0.01 {
+        (-(a + b) * 0.5 / scale).exp()
+    } else {
+        (-a.min(b) / scale).exp() * -(-delta).exp_m1() / delta
+    }
+}
+
+/// Lowest elevation (radians) the equirect sky covers for an observer at `altitude`: an observer above
+/// the cloud base (1200 m) sees the whole lower hemisphere, one below it only down to -0.15.
+pub(crate) fn sky_min_el(altitude: f32) -> f32 {
+    if altitude > 1200.0 {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        -0.15
+    }
+}
+
+pub(crate) fn density_terms(altitude: f32) -> [f32; 3] {
+    let r = 0.35 * (-altitude / 8000.0).exp();
+    let m = 0.65 * (-altitude / 1200.0).exp();
+    [
+        r + m,
+        r / 16000.0 + m / 2400.0,
+        r / (6.0 * 8000.0 * 8000.0) + m / (6.0 * 1200.0 * 1200.0),
+    ]
 }
 
 fn directional_haze_color(rd: [f32; 3], sun_dir: [f32; 3], sun_color: [f32; 3]) -> [f32; 3] {
@@ -471,32 +519,34 @@ fn composite_clouds(
     cos_t: f32,
     cl: CloudConfig,
     time: f32,
+    origin: [f32; 3],
 ) {
-    if rd[1] <= 0.006 {
+    if rd[1].abs() <= 0.006 {
         return;
     }
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let storm = cl.storm;
-    if cl.cirrus > 0.01 {
-        let t = 9500.0 / rd[1].max(0.05);
-        let x = rd[0] * t * 0.00011 + cl.seed * 7.3 + time * cl.speed * 0.002;
-        let z = rd[2] * t * 0.00011 + cl.seed * 3.1;
+    if cl.cirrus > 0.01 && (9500.0 - origin[1]) * rd[1] > 0.0 {
+        let t = (9500.0 - origin[1]) / rd[1];
+        let x = (origin[0] + rd[0] * t) * 0.00011 + cl.seed * 7.3 + time * cl.speed * 0.002;
+        let z = (origin[2] + rd[2] * t) * 0.00011 + cl.seed * 3.1;
         let n = cloud_fbm([x * 2.4, 0.2, z * 0.7]);
         let a = cloud_smooth(0.56 - cl.cirrus * 0.22, 0.84, n)
-            * cloud_smooth(0.01, 0.14, rd[1])
+            * cloud_smooth(0.01, 0.14, rd[1].abs())
             * 0.42
             * (1.0 - storm * 0.5);
         for k in 0..3 {
             sky[k] = mix(sky[k], mix(haze[k], sc[k] * 1.1, 0.55), a);
         }
     }
-    if cl.alto > 0.01 {
-        let t = 5800.0 / rd[1].max(0.05);
-        let x = rd[0] * t * 0.00024 + cl.seed * 19.1 + time * cl.speed * 0.004;
-        let z = rd[2] * t * 0.00024 + cl.seed * 11.7;
+    if cl.alto > 0.01 && (5800.0 - origin[1]) * rd[1] > 0.0 {
+        let t = (5800.0 - origin[1]) / rd[1];
+        let x = (origin[0] + rd[0] * t) * 0.00024 + cl.seed * 19.1 + time * cl.speed * 0.004;
+        let z = (origin[2] + rd[2] * t) * 0.00024 + cl.seed * 11.7;
         let n = cloud_fbm([x, 0.8, z]);
-        let a =
-            cloud_smooth(0.58 - cl.alto * 0.28, 0.82, n) * cloud_smooth(0.01, 0.16, rd[1]) * 0.58;
+        let a = cloud_smooth(0.58 - cl.alto * 0.28, 0.82, n)
+            * cloud_smooth(0.01, 0.16, rd[1].abs())
+            * 0.58;
         for k in 0..3 {
             sky[k] = mix(
                 sky[k],
@@ -514,13 +564,19 @@ fn composite_clouds(
     }
     static NOISE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let tex = NOISE.get_or_init(generate_cloud_noise_3d);
-    let sy = rd[1].max(0.035);
-    let t0 = 1200.0 / sy;
-    let dt = ((2600.0 / sy).min(28000.0) - t0) / 28.0;
+    let a = (1200.0 - origin[1]) / rd[1];
+    let b = (2600.0 - origin[1]) / rd[1];
+    let t0 = a.min(b).max(0.0);
+    let t1 = a.max(b).min(28000.0);
+    if t1 <= t0 {
+        return;
+    }
+    let dt = (t1 - t0) / 28.0;
     let az = rd[0].atan2(rd[2]);
     let el = rd[1].clamp(-1.0, 1.0).asin();
     let gx = ((az / std::f32::consts::TAU + 0.5) * 1024.0).floor() + 0.5;
-    let gy = (((el + 0.15) / (std::f32::consts::FRAC_PI_2 + 0.15)) * 512.0).floor() + 0.5;
+    let min_el = sky_min_el(origin[1]);
+    let gy = (((el - min_el) / (std::f32::consts::FRAC_PI_2 - min_el)) * 512.0).floor() + 0.5;
     let fract = |v: f32| v - v.floor();
     let ign = fract(52.9829189 * fract(0.06711056 * gx + 0.00583715 * gy));
     let mut trans = 1.0;
@@ -530,7 +586,7 @@ fn composite_clouds(
             break;
         }
         let t = t0 + (i as f32 + ign) * dt;
-        let p = rd.map(|v| v * t);
+        let p = std::array::from_fn(|k| origin[k] + rd[k] * t);
         let d = cloud_density(p, cl, time, tex);
         if d <= 0.002 {
             continue;
@@ -560,7 +616,7 @@ fn composite_clouds(
         }
         trans *= ext;
     }
-    let fade = cloud_smooth(0.006, 0.11, rd[1]) * 0.96;
+    let fade = cloud_smooth(0.006, 0.11, rd[1].abs()) * 0.96;
     for k in 0..3 {
         sky[k] = mix(sky[k], acc[k] + sky[k] * trans, fade);
     }
@@ -582,8 +638,14 @@ pub fn render_sky_hdr_cpu(
     let cy = h as f32 * 0.5;
     let focal = cam.focal.max(1.0) as f32;
     let sd = atmo.sun_dir;
-    let sc = atmo.sun_color;
-    let storm = atmo.clouds.map_or(0.0, |c| c.storm);
+    let altitude = atmo.observer_altitude(cam.eye.1);
+    let sc = atmo.sun_color_at(altitude);
+    let rayleigh = (-altitude / 8000.0).exp();
+    let mie_density = (-altitude / 1200.0).exp();
+    let origin = [cam.eye.0 as f32, altitude, cam.eye.2 as f32];
+    let storm = atmo.clouds.map_or(0.0, |c| {
+        c.storm * ((2600.0 - altitude) / 1400.0).clamp(0.0, 1.0)
+    });
     crate::parallel::rows(&mut out, w, |y, row| {
         let sy = cy - (y as f32 + 0.5);
         for (x, dst) in row.iter_mut().enumerate() {
@@ -605,21 +667,43 @@ pub fn render_sky_hdr_cpu(
                 0.52 * (1.0 - storm * 0.30),
             ];
             let mut sky = std::array::from_fn(|k| {
-                haze_col[k] * 0.85 * (1.0 - zenith_t) + zenith_col[k] * zenith_t
+                haze_col[k] * 0.85 * (1.0 - zenith_t) * (0.35 * rayleigh + 0.65 * mie_density)
+                    + zenith_col[k] * zenith_t * rayleigh
             });
             let cos_t = (rd[0] * sd[0] + rd[1] * sd[1] + rd[2] * sd[2]).clamp(-1.0, 1.0);
             let mie = hg_phase(cos_t, 0.72) * 0.65 + hg_phase(cos_t, 0.96) * 0.35;
             for (k, c) in sky.iter_mut().enumerate() {
-                *c += sc[k] * mie * 0.75 * (1.0 - storm * 0.55);
+                *c += sc[k] * mie * 0.75 * (1.0 - storm * 0.55) * mie_density;
             }
-            if cos_t > 0.9992 {
-                let disc = ((cos_t - 0.9992) / 0.0007).clamp(0.0, 1.0);
+            if cos_t > 0.998 {
+                // The GPU samples its equirectangular sky texture bilinearly, including the sun.
+                let min_el = sky_min_el(altitude);
+                let az = rd[0].atan2(rd[2]);
+                let el = rd[1].clamp(-1.0, 1.0).asin();
+                let tx = (az / std::f32::consts::TAU + 0.5) * 1024.0 - 0.5;
+                let ty = ((el - min_el) / (std::f32::consts::FRAC_PI_2 - min_el)).clamp(0.0, 1.0)
+                    * 512.0
+                    - 0.5;
+                let (ix, iy) = (tx.floor(), ty.floor());
+                let (fx, fy) = (tx - ix, ty - iy);
+                let sample = |x: f32, y: f32| {
+                    let az = ((x.rem_euclid(1024.0) + 0.5) / 1024.0 - 0.5) * std::f32::consts::TAU;
+                    let el = min_el
+                        + (y.clamp(0.0, 511.0) + 0.5) / 512.0
+                            * (std::f32::consts::FRAC_PI_2 - min_el);
+                    let ce = el.cos();
+                    let ct = az.sin() * ce * sd[0] + el.sin() * sd[1] + az.cos() * ce * sd[2];
+                    ((ct - 0.9992) / 0.0007).clamp(0.0, 1.0)
+                };
+                let a = sample(ix, iy) * (1.0 - fx) + sample(ix + 1.0, iy) * fx;
+                let b = sample(ix, iy + 1.0) * (1.0 - fx) + sample(ix + 1.0, iy + 1.0) * fx;
+                let disc = a * (1.0 - fy) + b * fy;
                 for (k, c) in sky.iter_mut().enumerate() {
                     *c += sc[k] * disc * 9.0 * (1.0 - storm * 0.8);
                 }
             }
             if let Some(cl) = atmo.clouds {
-                composite_clouds(&mut sky, rd, sd, sc, haze_col, cos_t, cl, time);
+                composite_clouds(&mut sky, rd, sd, sc, haze_col, cos_t, cl, time, origin);
             }
             *dst = clamp_lum(sky, 14.0);
         }
@@ -645,13 +729,14 @@ pub fn apply_atmosphere_cpu(
     let cy = h as f32 * 0.5;
     let focal = cam.focal.max(1.0) as f32;
     let sd = atmo.sun_dir;
-    let sc = atmo.sun_color;
+    let altitude = atmo.observer_altitude(cam.eye.1);
+    let sc = atmo.sun_color_at(altitude);
+    let terms = density_terms(altitude);
     crate::parallel::rows(hdr, w, |y, row| {
         let sy = cy - (y as f32 + 0.5);
         for (x, pixel) in row.iter_mut().enumerate() {
             let i = y * w + x;
             if z[i] <= 0.0 {
-                *pixel = clamp_lum(*pixel, 14.0);
                 continue;
             }
             let d = 1.0 / z[i];
@@ -694,23 +779,36 @@ pub fn apply_atmosphere_cpu(
                     dz / dl,
                 )
             };
-            let c_shad = atmo
-                .clouds
-                .as_ref()
-                .map_or(1.0, |c| cloud_shadow_factor_2d(wx, wz, sd, c, time));
+            let c_shad = atmo.clouds.as_ref().map_or(1.0, |c| {
+                if wy + atmo.altitude_m >= 2600.0 {
+                    1.0
+                } else {
+                    cloud_shadow_factor_2d(wx, wz, sd, c, time)
+                }
+            });
             let em = emission.get(i).copied().unwrap_or([0.0; 3]);
             let mut col = [
                 (pixel[0] - em[0]).max(0.0) * c_shad + em[0],
                 (pixel[1] - em[1]).max(0.0) * c_shad + em[1],
                 (pixel[2] - em[2]).max(0.0) * c_shad + em[2],
             ];
-            let h_rel = (wy - atmo.height_fog_base_y).max(0.0);
+            let h_rel = (wy + atmo.altitude_m - atmo.height_fog_base_y).max(0.0);
             let h_den = atmo.height_fog_density * (-h_rel * atmo.height_fog_falloff).exp();
-            let optical = ((atmo.haze_density + h_den) * d).clamp(0.0, 8.0);
+            let end_altitude = (wy + atmo.altitude_m).max(0.0);
+            let dh = end_altitude - altitude;
+            // The quadratic integral has less than 1e-7 relative error within 12 m.
+            let density = if dh.abs() < 12.0 {
+                terms[0] + dh * (-terms[1] + dh * terms[2])
+            } else {
+                0.35 * mean_density(altitude, end_altitude, 8000.0)
+                    + 0.65 * mean_density(altitude, end_altitude, 1200.0)
+            };
+            let optical = ((atmo.haze_density * density + h_den) * d).clamp(0.0, 8.0);
             let fog_t = 1.0 - (-optical).exp();
             let haze_col = directional_haze_color([rx, ry, rz], sd, sc);
             let cos_t = (rx * sd[0] + ry * sd[1] + rz * sd[2]).clamp(-1.0, 1.0);
             let scatter = atmo.volumetric_scatter
+                * density
                 * (1.0 - (-d * 0.002).exp())
                 * (0.25 + 0.75 * hg_phase(cos_t, 0.65));
             for k in 0..3 {

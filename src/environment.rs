@@ -8,6 +8,15 @@ use crate::{
 use std::path::Path;
 use std::sync::Arc;
 
+/// The relief a terrain preset draws; only `preset` picks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainShape {
+    Alpine,
+    Canyon,
+    Valley,
+    Dunes,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TerrainConfig {
     pub radius: f64,
@@ -23,7 +32,7 @@ pub struct TerrainConfig {
     pub ground_color: [f64; 3],
     pub rock_color: [f64; 3],
     pub bake_shadows: bool,
-    pub dunes: bool,
+    pub shape: TerrainShape,
 }
 
 impl TerrainConfig {
@@ -43,12 +52,12 @@ impl TerrainConfig {
                 ground_color: [0.22, 0.25, 0.16],
                 rock_color: [0.28, 0.27, 0.26],
                 bake_shadows: true,
-                dunes: false,
+                shape: TerrainShape::Alpine,
             }),
             "canyon" => Ok(Self {
                 radius: 2400.0,
-                rings: 76,
-                sectors: 96,
+                rings: 180,
+                sectors: 160,
                 height: 220.0,
                 flat_radius: 12.0,
                 base_y: 0.0,
@@ -59,7 +68,7 @@ impl TerrainConfig {
                 ground_color: [0.42, 0.27, 0.17],
                 rock_color: [0.46, 0.23, 0.14],
                 bake_shadows: true,
-                dunes: false,
+                shape: TerrainShape::Canyon,
             }),
             "valley" => Ok(Self {
                 radius: 2000.0,
@@ -75,7 +84,7 @@ impl TerrainConfig {
                 ground_color: [0.25, 0.27, 0.18],
                 rock_color: [0.34, 0.30, 0.25],
                 bake_shadows: true,
-                dunes: false,
+                shape: TerrainShape::Valley,
             }),
             "dunes" => Ok(Self {
                 radius: 1800.0,
@@ -91,19 +100,20 @@ impl TerrainConfig {
                 ground_color: [0.58, 0.46, 0.30],
                 rock_color: [0.50, 0.38, 0.24],
                 bake_shadows: true,
-                dunes: true,
+                shape: TerrainShape::Dunes,
             }),
             _ => fail("unknown terrain preset; expected alpine, canyon, valley, or dunes"),
         }
     }
 
-    /// The `terrain` fields a preset stands for (`tool preset terrain <name>`). The dunes ripple mode has no
-    /// field of its own: only `preset: "dunes"` turns it on.
+    /// The `terrain` fields a preset stands for (`tool preset terrain <name>`). The relief shape has no field
+    /// of its own: the fields carry `preset`, which picks it.
     pub(crate) fn preset_fields(name: &str) -> R<J> {
         let c = Self::preset(name)?;
         Ok(obj([(
             "fields",
             obj([
+                ("preset", st(name)),
                 ("radius", J::Num(c.radius)),
                 ("rings", num(c.rings)),
                 ("sectors", num(c.sectors)),
@@ -197,28 +207,80 @@ impl TerrainConfig {
         if dist <= self.flat_radius {
             return self.base_y;
         }
-        let bowl = smoothstep(
+        let blend = smoothstep(
             self.flat_radius,
-            (self.radius * 0.62).max(self.flat_radius + 4.0),
+            self.flat_radius
+                + self.radius
+                    * if self.shape == TerrainShape::Alpine {
+                        0.50
+                    } else {
+                        0.35
+                    },
             dist,
         );
-        let s = self.seed * 37.0;
-        let wx = x * 0.0012 + s;
-        let wz = z * 0.0012 - s * 0.6;
-        let warp_x = wx + (fbm2(wx * 1.4 + 3.1, wz * 1.4 - 2.7) - 0.5) * 0.65;
-        let warp_z = wz + (fbm2(wx * 1.4 - 5.2, wz * 1.4 + 4.4) - 0.5) * 0.65;
-        let relief = if self.dunes {
-            let ripple = 0.5 + 0.5 * (warp_x * 9.0 + fbm2(warp_x * 3.0, warp_z * 3.0) * 2.5).sin();
-            ripple.powf(self.ridge_power) * 0.65 + fbm2(warp_x * 2.2, warp_z * 2.2) * 0.35
-        } else {
-            let r0 = ridged_fbm2(warp_x * 1.9, warp_z * 1.9).powf(self.ridge_power);
-            let r1 = fbm2(warp_x * 4.2 + 7.3, warp_z * 4.2 - 1.9);
-            r0 * 0.78 + r1 * 0.22
+        let u = dx / self.radius;
+        let v = dz / self.radius;
+        let seed = self.seed * 0.71;
+        let shape = match self.shape {
+            TerrainShape::Dunes => {
+                let bend = (fbm2(v * 2.0 + seed, u * 0.4 - seed) - 0.5) * 0.22;
+                let cycles = (self.radius * (5.5 * 55.0 / 1800.0) / self.height.max(1.0))
+                    .min(self.sectors as f64 * 0.25);
+                let phase = (u * cycles + bend + seed).rem_euclid(1.0);
+                let rise = 0.72;
+                let dune = if phase < rise {
+                    phase / rise
+                } else {
+                    (1.0 - phase) / (1.0 - rise)
+                };
+                let e = 0.09;
+                let rounded = if dune < e {
+                    let q = dune / e;
+                    e * q * q * (2.0 - q)
+                } else if dune > 1.0 - e {
+                    let q = (1.0 - dune) / e;
+                    1.0 - e * q * q * (2.0 - q)
+                } else {
+                    dune
+                };
+                rounded.powf(self.ridge_power / 1.25)
+            }
+            TerrainShape::Canyon => {
+                let river = 0.08 * (v * 4.0 + seed).sin() - 0.08 * seed.sin();
+                let channel = (u - river).abs();
+                let terraces = 0.06 * smoothstep(0.12, 0.15, channel)
+                    + 0.08 * smoothstep(0.19, 0.22, channel)
+                    + 0.68 * smoothstep(0.30, 0.310, channel);
+                let mx = (u - river - 0.19) / 0.10;
+                let mz = (v - 0.48) / 0.15;
+                let mesa1 = 1.0 - smoothstep(0.72, 1.0, (mx * mx + mz * mz).sqrt());
+                let mx2 = (u - river + 0.19) / 0.10;
+                let mz2 = (v + 0.48) / 0.15;
+                let mesa2 = 1.0 - smoothstep(0.72, 1.0, (mx2 * mx2 + mz2 * mz2).sqrt());
+                let bed = (1.0 - smoothstep(0.030, 0.045, channel)) * 0.08;
+                terraces
+                    .max(0.82 * mesa1.max(mesa2) * (1.0 - smoothstep(0.23, 0.31, channel)))
+                    .clamp(0.0, 1.0)
+                    .powf(self.ridge_power / 1.65)
+                    - bed
+            }
+            TerrainShape::Alpine => {
+                let wx = u * 9.5 + seed;
+                let wz = v * 9.5 - seed * 0.6;
+                let warp_x = wx + (fbm2(wx * 0.7 + 3.1, wz * 0.7 - 2.7) - 0.5) * 0.8;
+                let warp_z = wz + (fbm2(wx * 0.7 - 5.2, wz * 0.7 + 4.4) - 0.5) * 0.8;
+                ridged_fbm2(warp_x, warp_z).powf(self.ridge_power)
+            }
+            TerrainShape::Valley => {
+                let center = 0.08 * (v * 3.0 + seed).sin() - 0.08 * seed.sin();
+                let side = (u - center).abs();
+                let valley = smoothstep(0.06, 0.25, side);
+                let ridges = 0.90
+                    + 0.10 * ridged_fbm2(u * 4.0 + seed, v * 4.0 - seed).powf(self.ridge_power);
+                valley * ridges
+            }
         };
-        let near_bump = fbm2(x * 0.028 + s, z * 0.028 - s)
-            * 0.06
-            * smoothstep(self.flat_radius, self.flat_radius + 45.0, dist);
-        self.base_y + self.height * (bowl * (0.28 + 0.72 * relief) + near_bump)
+        self.base_y + self.height * blend * shape
     }
 
     pub fn normal_at(&self, x: f64, z: f64, center_xz: [f64; 2], eps: f64) -> V {
@@ -296,11 +358,55 @@ pub fn build_terrain_mesh(
     for ri in 1..=rings {
         let u = ri as f64 / rings as f64;
         let r = r_start * ratio.powf(u);
-        let eps = (r * 0.035).clamp(0.5, 16.0);
         for si in 0..sectors {
-            let ang = (si as f64 / sectors as f64) * std::f64::consts::TAU;
-            let x = center_xz[0] + r * ang.cos();
-            let z = center_xz[1] + r * ang.sin();
+            let (x, z, r) = if cfg.shape == TerrainShape::Dunes {
+                let row = (ri - 1) as f64
+                    + if rings % 2 == 1 && ri - 1 == rings / 2 {
+                        0.25
+                    } else {
+                        0.0
+                    };
+                let edge = ri == 1 || ri == rings;
+                let interior_row = if ri == 1 {
+                    1.0
+                } else if ri == rings {
+                    (rings - 2) as f64
+                } else {
+                    row
+                };
+                let inner_x = cfg.radius * (2.0 * interior_row / (rings - 1) as f64 - 1.0);
+                let half = (cfg.radius * cfg.radius - inner_x * inner_x)
+                    .max(0.0)
+                    .sqrt();
+                let col = si as f64
+                    + if sectors % 2 == 1 && si == sectors / 2 {
+                        0.25
+                    } else {
+                        0.0
+                    };
+                let dz = half
+                    * (2.0 * col / (sectors - 1) as f64 - 1.0)
+                    * if edge {
+                        (sectors - 2) as f64 / (sectors - 1) as f64
+                    } else {
+                        1.0
+                    };
+                let dx = if edge {
+                    (cfg.radius * cfg.radius - dz * dz).max(0.0).sqrt()
+                        * if ri == 1 { -1.0 } else { 1.0 }
+                } else {
+                    inner_x
+                };
+                (center_xz[0] + dx, center_xz[1] + dz, dx.hypot(dz))
+            } else {
+                let ang = (si as f64 / sectors as f64) * std::f64::consts::TAU;
+                (
+                    center_xz[0] + r * ang.cos(),
+                    center_xz[1] + r * ang.sin(),
+                    r,
+                )
+            };
+            let eps = (r * 0.035).clamp(0.5, 16.0);
             let y = cfg.height_at(x, z, center_xz);
             verts.push(V(x, y, z));
             normals.push(cfg.normal_at(x, z, center_xz, eps));
@@ -310,23 +416,40 @@ pub fn build_terrain_mesh(
     }
 
     let mut triangles = Vec::with_capacity(sectors + (rings - 1) * sectors * 2);
-    // Center fan (CCW seen from +Y: (x0,z0) -> next sector -> cur sector)
-    for si in 0..sectors {
-        let a = 1 + si;
-        let b = 1 + (si + 1) % sectors;
-        triangles.push([0, b, a]);
-    }
-    for ri in 1..rings {
-        let base0 = 1 + (ri - 1) * sectors;
-        let base1 = 1 + ri * sectors;
+    if cfg.shape == TerrainShape::Dunes {
+        for ri in 1..rings {
+            let base0 = 1 + (ri - 1) * sectors;
+            let base1 = 1 + ri * sectors;
+            for si in 0..sectors - 1 {
+                let a = base0 + si;
+                let b = a + 1;
+                let c = base1 + si;
+                let d = c + 1;
+                if ri == rings / 2 && si == sectors / 2 - 1 {
+                    triangles.extend([[a, b, 0], [b, d, 0], [d, c, 0], [c, a, 0]]);
+                } else {
+                    triangles.extend([[a, b, d], [a, d, c]]);
+                }
+            }
+        }
+    } else {
         for si in 0..sectors {
-            let sn = (si + 1) % sectors;
-            let a = base0 + si;
-            let b = base0 + sn;
-            let c = base1 + si;
-            let d = base1 + sn;
-            triangles.push([a, b, d]);
-            triangles.push([a, d, c]);
+            let a = 1 + si;
+            let b = 1 + (si + 1) % sectors;
+            triangles.push([0, b, a]);
+        }
+        for ri in 1..rings {
+            let base0 = 1 + (ri - 1) * sectors;
+            let base1 = 1 + ri * sectors;
+            for si in 0..sectors {
+                let sn = (si + 1) % sectors;
+                let a = base0 + si;
+                let b = base0 + sn;
+                let c = base1 + si;
+                let d = base1 + sn;
+                triangles.push([a, b, d]);
+                triangles.push([a, d, c]);
+            }
         }
     }
 
@@ -745,6 +868,159 @@ mod tests {
         let min_sh = m.colors.iter().map(|c| c[0]).fold(1.0f32, f32::min);
         let max_sh = m.colors.iter().map(|c| c[0]).fold(0.0f32, f32::max);
         assert!(max_sh > min_sh, "baked shadows should vary across terrain");
+    }
+
+    #[test]
+    fn terrain_mesh_is_deterministic_and_dune_slopes_survive_scale_changes() {
+        use std::hash::Hasher;
+        for name in ["alpine", "canyon", "valley", "dunes"] {
+            let cfg = TerrainConfig::preset(name).unwrap();
+            let digest = || {
+                let built = build_terrain_mesh(&cfg, [0.0, 0.0], [-0.5, 0.25, -0.8]);
+                let mesh = &built.model.meshes[0];
+                assert_eq!(mesh.verts.len(), 1 + cfg.rings * cfg.sectors);
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                for p in mesh.verts.iter().chain(&mesh.normals) {
+                    for value in [p.0, p.1, p.2] {
+                        hash.write(&value.to_le_bytes());
+                    }
+                }
+                for color in &mesh.colors {
+                    for value in color {
+                        hash.write(&value.to_le_bytes());
+                    }
+                }
+                for triangle in &mesh.triangles {
+                    for &index in triangle {
+                        hash.write(&(index as u64).to_le_bytes());
+                    }
+                }
+                hash.finish()
+            };
+            let first = digest();
+            assert_eq!(first, digest(), "{name} mesh changed with the same seed");
+            println!("{name} mesh byte hash {first:016x}");
+        }
+        for (rings, sectors) in [
+            (12, 24),
+            (13, 25),
+            (72, 96),
+            (73, 95),
+            (73, 96),
+            (72, 95),
+            (220, 256),
+        ] {
+            let mut cfg = TerrainConfig::preset("dunes").unwrap();
+            cfg.rings = rings;
+            cfg.sectors = sectors;
+            cfg.bake_shadows = false;
+            let terrain = build_terrain_mesh(&cfg, [0.0, 0.0], [-0.5, 0.25, -0.8]);
+            let mesh = &terrain.model.meshes[0];
+            assert_eq!(mesh.verts.len(), 1 + rings * sectors);
+            for &[a, b, c] in &mesh.triangles {
+                let area = (mesh.verts[b] - mesh.verts[a])
+                    .cross(mesh.verts[c] - mesh.verts[a])
+                    .1;
+                assert!(
+                    area > 1e-9,
+                    "invalid dune triangle at {rings}/{sectors}: {area}"
+                );
+            }
+        }
+        for (radius, height) in [
+            (1800.0, 55.0),
+            (1200.0, 100.0),
+            (2000.0, 180.0),
+            (3000.0, 300.0),
+        ] {
+            let mut cfg = TerrainConfig::preset("dunes").unwrap();
+            cfg.radius = radius;
+            cfg.height = height;
+            let mut slopes = [Vec::new(), Vec::new()];
+            for iz in -32..=32 {
+                for ix in -32..=32 {
+                    let x = radius * f64::from(ix) / 32.0;
+                    let z = radius * f64::from(iz) / 32.0;
+                    let dist = x.hypot(z);
+                    let h = cfg.height_at(x, z, [0.0, 0.0]);
+                    if dist < radius * 0.4 || dist > radius || h < height * 0.2 || h > height * 0.8
+                    {
+                        continue;
+                    }
+                    let dx = cfg.height_at(x + 0.5, z, [0.0, 0.0])
+                        - cfg.height_at(x - 0.5, z, [0.0, 0.0]);
+                    slopes[usize::from(dx < 0.0)].push(dx.abs().atan().to_degrees());
+                }
+            }
+            for side in &mut slopes {
+                side.sort_by(f64::total_cmp);
+                assert!(!side.is_empty());
+            }
+            let windward = slopes[0][slopes[0].len() / 2];
+            let lee = slopes[1][slopes[1].len() / 2];
+            assert!(
+                (10.0..=15.0).contains(&windward),
+                "windward {windward} at {radius}/{height}"
+            );
+            assert!(
+                (30.0..=34.0).contains(&lee),
+                "lee {lee} at {radius}/{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn canyon_has_cliffs_and_an_incised_channel() {
+        let mut cfg = TerrainConfig::preset("canyon").unwrap();
+        cfg.bake_shadows = false;
+        let built = build_terrain_mesh(&cfg, [0.0, 0.0], [-0.5, 0.25, -0.8]);
+        let mesh = &built.model.meshes[0];
+        let mut total = 0.0;
+        let mut steep = 0.0;
+        let mut highest = 0.0_f64;
+        for &[a, b, c] in &mesh.triangles {
+            let cross = (mesh.verts[b] - mesh.verts[a]).cross(mesh.verts[c] - mesh.verts[a]);
+            let area = cross.1.abs();
+            let angle = cross.0.hypot(cross.2).atan2(area).to_degrees();
+            total += area;
+            if angle >= 60.0 {
+                steep += area;
+            }
+            highest = highest.max(angle);
+        }
+        assert!(steep / total > 0.01, "cliff area: {}", steep / total);
+        assert!(highest >= 80.0, "maximum cliff angle: {highest}");
+        for seed in [2.0, 7.0, 17.0, 42.0] {
+            cfg.seed = seed;
+            let phase = seed * 0.71;
+            for i in 0..=40 {
+                let v = 0.4 + 0.4 * f64::from(i) / 40.0;
+                let river = 0.08 * (v * 4.0 + phase).sin() - 0.08 * phase.sin();
+                let x = cfg.radius * river;
+                let z = cfg.radius * v;
+                let bed = cfg.height_at(x, z, [0.0, 0.0]);
+                for side in [-1.0, 1.0] {
+                    let bank = cfg.height_at(x + side * cfg.radius * 0.06, z, [0.0, 0.0]);
+                    assert!(
+                        bank - bed > cfg.height * 0.05,
+                        "channel seed {seed} at {v}: {}",
+                        bank - bed
+                    );
+                }
+            }
+            let v = -0.48;
+            let river = 0.08 * (v * 4.0 + phase).sin() - 0.08 * phase.sin();
+            let x = cfg.radius * (river - 0.19);
+            let z = cfg.radius * v;
+            let top = cfg.height_at(x, z, [0.0, 0.0]);
+            for dx in [-0.01, 0.01] {
+                let nearby = cfg.height_at(x + cfg.radius * dx, z, [0.0, 0.0]);
+                assert!(
+                    (top - nearby).abs() < 1e-6,
+                    "mesa seed {seed}: {top} vs {nearby}"
+                );
+            }
+        }
     }
 
     fn dummy_model() -> Arc<Model> {

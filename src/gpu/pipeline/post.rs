@@ -276,7 +276,15 @@ fn post_atmosphere(
         gl.u1i(atmo_prog, "u_rt5", 2);
         gl.u1i(atmo_prog, "u_dir_shadow_tex", 3);
         gl.u3f(atmo_prog, "u_sun_dir", atmo.sun_dir);
-        gl.u3f(atmo_prog, "u_sun_color", atmo.sun_color);
+        let altitude = atmo.observer_altitude(input.view.eye.1);
+        gl.u3f(atmo_prog, "u_sun_color", atmo.sun_color_at(altitude));
+        gl.u1f(atmo_prog, "u_atmo_altitude", altitude);
+        gl.u1f(atmo_prog, "u_atmo_offset", atmo.altitude_m);
+        gl.u3f(
+            atmo_prog,
+            "u_atmo_density_terms",
+            crate::film::atmosphere::density_terms(altitude),
+        );
         gl.u4f(
             atmo_prog,
             "u_atmo_p0",

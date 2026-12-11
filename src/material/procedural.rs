@@ -210,9 +210,18 @@ impl Shader {
             0.45
         }
     }
+    /// `dado_height` when absent: the weathered_wall paint split; terrain has no snow line.
+    fn default_dado(self) -> f64 {
+        if matches!(self, Self::Terrain) {
+            0.
+        } else {
+            1.12
+        }
+    }
 }
 const DEFAULT_BUMP_SCALE: f64 = 1.;
 const DEFAULT_WETNESS: f64 = 0.55;
+const DEFAULT_TERRAIN_ROCK: [f64; 3] = [0.34, 0.30, 0.25];
 /// The values a built-in `material_overrides[].shader` uses for each field a request can override and
 /// the shader reads (null: the mesh's own glTF value), keyed by request field. `None` for an unknown
 /// name and for `terrain`.
@@ -469,12 +478,12 @@ pub(crate) struct GpuFinishDesc {
     pub rough: Option<f64>,
     pub metal: Option<f64>,
     pub emission: Option<[f64; 3]>,
-    pub strength: Option<f64>,
-    pub scale: Option<f64>,
-    pub sheen: Option<f64>,
-    pub wear: Option<f64>,
-    pub wetness: Option<f64>,
-    pub dado_height: Option<f64>,
+    pub strength: f64,
+    pub scale: f64,
+    pub sheen: f64,
+    pub wear: f64,
+    pub wetness: f64,
+    pub dado_height: f64,
     pub glint_cap: Option<f64>,
     pub npr: NprOverride,
 }
@@ -514,19 +523,22 @@ impl Finish {
             Shader::Terrain => 13,
             Shader::Foliage => 14,
         };
+        let (rough, metal, bump, sheen) = self.shader.defaults();
         GpuFinishDesc {
             shader_id,
             color: self.color,
-            secondary_color: self.secondary_color,
-            rough: self.rough,
-            metal: self.metal,
+            secondary_color: self
+                .secondary_color
+                .or_else(|| matches!(self.shader, Shader::Terrain).then_some(DEFAULT_TERRAIN_ROCK)),
+            rough: self.rough.or(rough),
+            metal: self.metal.or(metal),
             emission: self.emission,
-            strength: self.strength,
-            scale: self.scale,
-            sheen: self.sheen,
-            wear: self.wear,
-            wetness: self.wetness,
-            dado_height: self.dado_height,
+            strength: self.strength.unwrap_or(bump),
+            scale: self.scale.unwrap_or(DEFAULT_BUMP_SCALE),
+            sheen: self.sheen.unwrap_or(sheen),
+            wear: self.wear.unwrap_or(self.shader.default_wear()),
+            wetness: self.wetness.unwrap_or(DEFAULT_WETNESS),
+            dado_height: self.dado_height.unwrap_or(self.shader.default_dado()),
             glint_cap: self.glint_cap,
             npr: self.npr,
         }
@@ -1112,7 +1124,7 @@ impl Finish {
                 };
                 let _ = (fine, grit_w);
                 let flake_signal = macro_peel + (fracture - 0.5) * 0.30 + (chip_teeth - 0.5) * 0.14;
-                let dado_y = self.dado_height.unwrap_or(1.12);
+                let dado_y = self.dado_height.unwrap_or(self.shader.default_dado());
                 let is_dado =
                     self.secondary_color.is_some() && y_w < dado_y + (macro_peel - 0.5) * 0.035;
                 let damp_zone = (1. - smoothstep(0.0, 0.42, y_w.max(0.))) * 0.16
@@ -1161,6 +1173,9 @@ impl Finish {
                         * rising_damp
                         * (1. - 0.34 * undercut);
                     rgb[i] = (coated + (under - coated) * peel).clamp(0., 1.);
+                    if self.color.is_some() {
+                        rgb[i] = rgb[i] * 0.85 + base_color[i] * 0.15;
+                    }
                 }
                 let coat_rough = if is_dado {
                     (base_rough * 0.66).clamp(0.28, 0.88)
@@ -1599,7 +1614,7 @@ impl Finish {
                     base_color[1] * soil_det,
                     base_color[2] * soil_det,
                 ];
-                let rock_src = self.secondary_color.unwrap_or([0.34, 0.30, 0.25]);
+                let rock_src = self.secondary_color.unwrap_or(DEFAULT_TERRAIN_ROCK);
                 let varnish = 1.0
                     - 0.24
                         * smoothstep(0.60, 0.90, steep)
@@ -1609,15 +1624,17 @@ impl Finish {
                             noise(V(world_p.0 * 0.08, world_p.1 * 0.01, world_p.2 * 0.08)),
                         );
                 let rock_rgb = rock_src.map(|c| c * band_mod * varnish);
-                let mut rgb =
-                    std::array::from_fn(|k| soil_rgb[k] + (rock_rgb[k] - soil_rgb[k]) * steep);
+                let mut rgb = std::array::from_fn(|k| {
+                    soil_rgb[k] + (rock_rgb[k] - soil_rgb[k]) * (0.15 + steep * 0.70)
+                });
                 let mut rough_val = base_rough + steep * 0.05;
-                let snow_line = self.dado_height.unwrap_or(0.0);
+                let snow_line = self.dado_height.unwrap_or(self.shader.default_dado());
                 if snow_line > 1.0 {
                     let ragged = (fbm(V(world_p.0 * 0.006, 0.0, world_p.2 * 0.006)) - 0.5) * 45.0;
                     let snow_h = snow_line + ragged;
                     let snow = smoothstep(snow_h - 14.0, snow_h + 18.0, world_p.1)
-                        * smoothstep(0.42, 0.72, orig_n.1);
+                        * smoothstep(0.42, 0.72, orig_n.1)
+                        * 0.5;
                     let snow_col = [0.70, 0.72, 0.76];
                     for (k, c) in rgb.iter_mut().enumerate() {
                         *c = *c + (snow_col[k] - *c) * snow;

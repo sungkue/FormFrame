@@ -2,7 +2,7 @@
 name = "formframe"
 version = "0.2.0"
 edition = "2024"
-description = "Headless pure-Rust 41-op open-core library + CLI (zero external crates, GPU-first auto renderer with deterministic CPU fallback) 3D modeling, high-poly edge polish & grooves, 5-stage modeling QA, auto-rigging, retopology, curvature/cavity PBR baking, silhouette mocap, NPR ink wash, cinematic camera & reference-free motion QA CLI for AI agents and game pipelines"
+description = "Headless pure-Rust 42-op open-core library + CLI (zero external crates, GPU-first auto renderer with deterministic CPU fallback) 3D modeling, high-poly edge polish & grooves, 5-stage modeling QA, auto-rigging, retopology, curvature/cavity PBR baking, silhouette mocap, NPR ink wash, cinematic camera & reference-free motion QA CLI for AI agents and game pipelines"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/sungkue/FormFrame"
 readme = "README.md"

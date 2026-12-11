@@ -93,7 +93,7 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 
 ---
 
-## 41 Operations Map
+## 42 Operations Map
 
 ### A. Procedural Modeling, High-Poly Polish, Auto-Rigging, Retopology & Assembly (6)
 | `op` | Description | Key Options |
@@ -121,11 +121,11 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 | `calibrate-camera` | Auto-calibrate per-panel orthographic cameras (`scale`, center, `yaw`/`pitch`) from 3D rest silhouette | `video`, `cameras`, `clip`, `frame`, `video_frame`, `pyramid`, `bg_mode` (`bilinear`), `shadow_suppress`, `mask_video` |
 | `silhouette-fit` | **Skeleton-free video-to-3D motion capture** (`from_video`) + confidence-weighted `views2d` occlusion soft anchor + 3D Visual Hull IK seeding + 8-part ROI | `from_video`, `source_clip`, `init_clip`, `video_range`, `views2d`, `keypoint_weight`, `keypoint_confidence_min`, `use_hull`, `hull_res`, `auto_limits`, `bg_mode`, `shadow_suppress`, `pyramid`, `part_weights`, `fit_ik`, `fit_tail`, `auto_foot_lock`, `smooth_sigma`, `keep_static_bones` |
 
-### C. CPU/GPU Rendering, Universal VFX, Cutscene Editing & Visual Review (10)
+### C. CPU/GPU Rendering, Universal VFX, Cutscene Editing, Sound & Visual Review (11)
 | `op` | Description | Key Options |
 |---|---|---|
 | `start` | Orthographic 3-view (`side`/`q45`/`front`) reference sheets + `cameras.json` for I2V video generators | `cameras`, `width`, `size`, `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `ao_strength`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows` |
-| `shot` | Perspective & **ortho** cameras + **cinematic rig (`shot_size`, `screen_offset`, `orbit_arc`, `dolly_zoom`, `handheld_drift`)** + **`framing_qa`**, multi-actor **`beats`**, **120 Hz secondary physics** (`spring_chains`/`cloth_sway`/`wind`), **continuous Speed-Ramp (`time_scale_keys` + `hitstops`)**, **local HDR lights** (`point_lights`/`spot_lights`, shadows, scatter, tube lights), **12 procedural shaders & presets** (`material_overrides`), **SSR·SSGI·procedural sky·exp fog·AgX/ACES**, **`look_preset`**, **OpenGL GPU acceleration (`renderer: "cpu"\|"gpu"\|"auto"`)**, **universal VFX**, **chapters**, **6 AOVs**, and **Unity track export** | `renderer` (`"cpu"`/`"gpu"`/`"auto"`), `look_preset`, `actors`, `beats`, `spring_chains`, `cloth_sway`, `wind`, `time_scale_keys`, `hitstops`, `camera`/`camera_keys` (`shot_size`, `screen_offset`, `orbit_arc`, `dolly_zoom`, `handheld_drift`, `orbit`, `projection`, `ortho_scale`, `curve: "step"`), `framing_qa`, `weapon_tips`, `line_of_action`, `follow_actor`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `chapters`, `passes`, `format` (`mp4`/`png_seq`), `quality`, `ssr`, `ssgi`, `ao_strength`, `chromatic_aberration`, `sharpen`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `background` (`horizon`, `clouds`, `stars`), `fog` (`density`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `codec` (`h264`, `h264_nvenc`, `h264_mf`, `h264_videotoolbox`, `libx264`, `mpeg4`) |
+| `shot` | Perspective & **ortho** cameras + **cinematic rig (`shot_size`, `screen_offset`, `orbit_arc`, `dolly_zoom`, `handheld_drift`)** + **`framing_qa`**, multi-actor **`beats`**, **120 Hz secondary physics** (`spring_chains`/`cloth_sway`/`wind`), **continuous Speed-Ramp (`time_scale_keys` + `hitstops`)**, **local HDR lights** (`point_lights`/`spot_lights`, shadows, scatter, tube lights), **procedural shaders & presets** (`material_overrides`; lists: `formframe tool preset shader`, `tool preset material`), **SSR·SSGI·procedural sky·exp fog·AgX/ACES**, **`look_preset`**, **OpenGL GPU acceleration (`renderer: "cpu"\|"gpu"\|"auto"`)**, **universal VFX**, **chapters**, **6 AOVs**, and **Unity track export** | `renderer` (`"cpu"`/`"gpu"`/`"auto"`), `look_preset`, `actors`, `beats`, `spring_chains`, `cloth_sway`, `wind`, `time_scale_keys`, `hitstops`, `camera`/`camera_keys` (`shot_size`, `screen_offset`, `orbit_arc`, `dolly_zoom`, `handheld_drift`, `orbit`, `projection`, `ortho_scale`, `curve: "step"`), `framing_qa`, `weapon_tips`, `line_of_action`, `follow_actor`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `chapters`, `passes`, `format` (`mp4`/`png_seq`), `quality`, `ssr`, `ssgi`, `ao_strength`, `chromatic_aberration`, `sharpen`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `background` (`horizon`, `clouds`, `stars`), `fog` (`density`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `codec` (`h264`, `h264_nvenc`, `h264_mf`, `h264_videotoolbox`, `libx264`, `mpeg4`) |
 | `edit` | **Multi-shot cutscene editor**: stitch MP4 clips with `xfade` transitions and mix multi-track BGM/SFX audio | `clips` (`video`, `trim`, `fade_in_s`, `fade_out_s`, `transition`), `audio_tracks` (`audio`, `start_s`, `trim`, `volume`, `fade_in_s`, `fade_out_s`, `loop`), `width`, `height`, `fps`, `codec` |
 | `compare` | Multi-clip & source-video comparison MP4 with 3D direct reprojection overlay and silhouette diff heatmap | `clips` (`overlay: {video, cameras, panel, alpha, skeleton, diff_silhouette, bg_mode, shadow_suppress}`), `look_preset`, `quality`, `tonemap_mode`, `ssr`, `ssgi`, `chromatic_aberration`, `sharpen`, `codec` |
 | `sheet` | 6 fps + phase key-pose contact sheet PNG | `view`, `phases`, `columns`, `appearance`, `look_preset`, `quality`, `tonemap_mode`, `ssr`, `ssgi` |
@@ -134,6 +134,7 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 | `reference` | Extract key reference frames and PTS timestamps from source video | `video`, `frames`, `columns`, `size` |
 | `overlay` | Render 2D keypoint detection overlay contact sheet | `video`, `views2d`, `edges`, `source_size`, `frames`, `min_confidence` |
 | `shell` | Shell texturing, diagnostic views and optional GLB export | `model`, `preset`, `renderer`, `export` |
+| `sound` | Procedural sound: synthesis, modal impacts, voices, spatial binding to shot tracks, loudness meter | `layers` (`preset`, `source`, `space`), `shots`, `reverbs`, `master` (presets: `formframe tool preset sound`) |
 
 ### D. Inspection, Quantitative QA, DAG Batch & Async Jobs (13)
 | `op` | Description | Key Options |
@@ -190,7 +191,7 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 - `--renderer auto|gpu|cpu` (`FORMFRAME_RENDERER`, default `"auto"`): explicitly supplied flags are forwarded by `--auto-start`; `shot.renderer` overrides selection. Results report actual `renderer`, `gpu_device` on GPU, and `renderer_fallback` when applicable.
 - `--mem-mb 256..=65536` (`FORMFRAME_MEM_MB`) scaling frame buffers, model cache (up to 4 GiB / 128 models), and async history (up to 512 MiB / 4,096 records)
 - `--cpu-pct 10..=100` (`FORMFRAME_CPU_PCT`, default `80`) Windows Job Object hard cap for both daemon (`serve`/`--auto-start`) and `--standalone` (reserves 20% CPU headroom for desktop responsiveness; pass `100` to disable cap). `--standalone` processes share `Local\FormFrameStandalonePool-{pct}`.
-- `FORMFRAME_CACHE_TTL_S` (default `300` seconds, `0` to disable): automatically evicts idle cached models and trims working-set RAM back to Windows.
+- `FORMFRAME_CACHE_TTL_S` (default `1800` seconds, `0` to disable): automatically evicts idle cached models and trims working-set RAM back to Windows.
 - `--pipe NAME` (`FORMFRAME_PIPE`) for isolated daemon instances (Windows named pipe or Unix domain socket); without a name a client reaches only a daemon started from the same executable build, `--standalone` for zero-daemon single-process runs, parallel `png_seq` staging, and `255..=512` concurrent connections.
 
 ### 6. Auto-Rigging, Voxel Geodesic Skinning & Extreme-Angle QA (`rig`)
@@ -248,7 +249,7 @@ cargo build --release --offline
 
 On Windows, run `.\target\release\formframe.exe`; on macOS/Linux, run `./target/release/formframe` (or download pre-built binaries from GitHub Releases).
 
-For module boundaries, the cross-platform 41-op compatibility matrix, and v0.2+ architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For module boundaries, the cross-platform 42-op compatibility matrix, and v0.2+ architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
