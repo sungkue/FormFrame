@@ -64,7 +64,7 @@ pub type Bodies = Vec<(Vec<usize>, Vec<usize>)>;
 pub fn apparel(m: &Model, cfg: &J) -> R<(Capsules, Bodies)> {
     let mut collisions = vec![];
     let mut surfaces = vec![];
-    for c in cfg["apparel"].list()? {
+    for (i, c) in cfg["apparel"].list()?.iter().enumerate() {
         let target = if let Ok(node) = c["mesh"].s() {
             let idx = m.id(node)?;
             m.meshes
@@ -74,7 +74,9 @@ pub fn apparel(m: &Model, cfg: &J) -> R<(Capsules, Bodies)> {
                 .map(|(k, _)| k)
                 .collect::<Vec<_>>()
         } else {
-            vec![c["primitive"].u()?]
+            vec![c["primitive"].u().map_err(|e| {
+                format!("config.apparel[{i}].primitive: supply mesh or a valid primitive: {e}")
+            })?]
         };
         if target.is_empty() || target.iter().any(|k| *k >= m.meshes.len()) {
             return fail("apparel primitive missing");
@@ -800,7 +802,7 @@ pub fn diff(m: &Model, j: &J) -> R<J> {
     ]))
 }
 fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
-    let fps = rate(&j["fps"], 30.)?;
+    let fps = rate(&j["fps"], a.clip.source_fps().unwrap_or(30.))?;
     let end = (a.clip.duration.max(b.clip.duration) * fps).round() as usize;
     let ids = joints(m);
     let rest = m.world(&m.rest);

@@ -94,7 +94,7 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
     if m.meshes.iter().all(|p| p.binds.is_empty()) {
         return fail("mode 'weight_edit' requires an already skinned model");
     }
-    let out_path = j["output"].s()?;
+    let out_path = j["output"].s().map_err(|e| format!("rig.output: {e}"))?;
     let target_indices = resolve_target_meshes(m, j)?;
     let target_set: BTreeSet<usize> = target_indices.iter().copied().collect();
 
@@ -664,7 +664,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
 
     let out_path = j["output"]
         .s()
-        .map_err(|_| "rig bind/auto on static mesh requires 'output' path")?;
+        .map_err(|_| "rig.output: bind/auto on a static mesh requires an output path")?;
 
     let target_indices = resolve_target_meshes(m, j)?;
     let rest_world = m.world(&m.rest);

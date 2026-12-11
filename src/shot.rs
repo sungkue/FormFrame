@@ -3440,6 +3440,50 @@ fn prepare_ext_anchors(
     Ok((anchored, flights, flight_ms))
 }
 
+pub(crate) fn source_fps(
+    j: &J,
+    load: &mut impl FnMut(&Path) -> R<Arc<Model>>,
+) -> R<Option<(f64, bool)>> {
+    let mut common: Option<(f64, bool)> = None;
+    for actor in std::iter::once(j)
+        .filter(|a| a["model"] != J::Null || a["mesh_sequence"] != J::Null)
+        .chain(j["actors"].list()?)
+    {
+        if actor["mesh_sequence"]["fps"] != J::Null {
+            let fps = crate::tracks::rate(&actor["mesh_sequence"]["fps"], 30.)?;
+            if !crate::model::merge_source_fps(&mut common, fps, false) {
+                return Ok(None);
+            }
+        }
+        let Ok(model_path) = actor["model"].s() else {
+            continue;
+        };
+        let sources = std::iter::once((actor["clip"].s().ok(), model_path)).chain(
+            actor["beats"].list()?.iter().map(|beat| {
+                (
+                    beat["clip"].s().ok(),
+                    beat["model"].s().unwrap_or(model_path),
+                )
+            }),
+        );
+        for (name, path) in sources {
+            let Some(name) = name.filter(|name| *name != "@rest") else {
+                continue;
+            };
+            let model = load(Path::new(path))?;
+            let clip = model.clip(name)?;
+            let Some(fps) = clip.source_fps() else {
+                return Ok(None);
+            };
+            let inferred = clip.fps_is_inferred();
+            if !crate::model::merge_source_fps(&mut common, fps, inferred) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(common)
+}
+
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let declared = crate::film::Declared::of(j);
     // what the request wrote decides which `auto` parts are open, not what synthesis or a preset adds
@@ -3467,6 +3511,17 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         Some((job, state)) => (job, Some(state)),
         None => (j, None),
     };
+    let source_rate = source_fps(j, &mut |p| load(p))?;
+    let adjusted = if j["fps"] == J::Null {
+        source_rate.map(|(fps, _)| {
+            let mut job = j.clone();
+            job["fps"] = J::Num(fps);
+            job
+        })
+    } else {
+        None
+    };
+    let j = adjusted.as_ref().unwrap_or(j);
     let mut scene = Scene::load(j, state_in, &load, auto)?;
     let world = World::animate(j, &mut scene, state_in)?;
     let plan = OutputPlan::check(j, &mut scene, &world)?;
@@ -3537,6 +3592,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             preview["trajectory_out"] = st(&file.path.to_string_lossy());
             file.publish()?;
         }
+        preview["source_fps"] = source_rate.map_or(J::Null, |(fps, _)| J::Num(fps));
+        preview["output_fps"] = J::Num(scene.fps);
+        preview["source_fps_inferred"] = J::Bool(source_rate.is_some_and(|(_, inferred)| inferred));
         report::solve_reports(&scene, &world, &mut preview)?;
         if let Some(auto) = report::auto(&scene, &cameras) {
             preview["auto"] = auto;
@@ -3587,6 +3645,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &track_files.result,
         &world_files.result,
     )?;
+    result["source_fps"] = source_rate.map_or(J::Null, |(fps, _)| J::Num(fps));
+    result["output_fps"] = J::Num(scene.fps);
+    result["source_fps_inferred"] = J::Bool(source_rate.is_some_and(|(_, inferred)| inferred));
     // clip-event rows; the server replaces them with its table when the request named marks
     let pairs: Vec<(&Model, &crate::shot_beats::Timeline)> = scene
         .actors

@@ -86,6 +86,67 @@ impl ModelExec {
     }
 }
 
+fn check_clip_edit(j: &J) -> R<()> {
+    if ["source_clip", "keyposes", "solve_6dof", "locomotion"]
+        .iter()
+        .all(|field| j[*field] == J::Null)
+    {
+        return crate::fail("clip-edit: supply source_clip, keyposes, solve_6dof, or locomotion");
+    }
+    if j["reach_ik"].s().is_ok_and(|s| s.starts_with('@')) {
+        return crate::validate::ik_rules(j);
+    }
+    for (i, reach) in j["reach_ik"].list()?.iter().enumerate() {
+        if !crate::batch::dependencies(reach).is_empty() {
+            continue;
+        }
+        if reach["bones"] == J::Null && reach["arm"] == J::Null {
+            return crate::fail(&format!("clip-edit.reach_ik[{i}].arm: supply arm or bones"));
+        }
+        if reach["mode"].s().ok() == Some("prop_to_hand") && reach["grab_frame"] == J::Null {
+            return crate::fail(&format!(
+                "clip-edit.reach_ik[{i}].grab_frame: required for prop_to_hand"
+            ));
+        }
+        let target_fields: &[&str] = if reach["mode"].s().ok() == Some("prop_to_hand") {
+            &["prop", "prop_socket"]
+        } else {
+            &["target_pos", "prop", "prop_socket"]
+        };
+        if target_fields
+            .iter()
+            .filter(|&&field| reach[field] != J::Null)
+            .count()
+            != 1
+        {
+            return crate::fail(&format!(
+                "clip-edit.reach_ik[{i}]: supply exactly one of {}",
+                target_fields.join(", ")
+            ));
+        }
+    }
+    crate::validate::ik_rules(j)
+}
+
+fn check_score(j: &J) -> R<()> {
+    if j["grip_checks"].s().is_ok_and(|s| s.starts_with('@')) {
+        return Ok(());
+    }
+    for (i, grip) in j["grip_checks"].list()?.iter().enumerate() {
+        if !crate::batch::dependencies(grip).is_empty() {
+            continue;
+        }
+        if grip["prop"] == J::Null
+            && (grip["mode"].s().ok() == Some("surface_contact") || grip["prop_socket"] == J::Null)
+        {
+            return crate::fail(&format!(
+                "score.grip_checks[{i}].prop: supply prop or, for non-surface checks, prop_socket"
+            ));
+        }
+    }
+    Ok(())
+}
+
 const fn model(run: fn(&Model, &J) -> R<J>) -> ModelExec {
     ModelExec {
         run,
@@ -357,6 +418,7 @@ pub static OPS: &[OpDef] = &[
             metrics_sidecar: Sidecar::Always,
             ..OpMeta::NONE
         },
+        check: Some(crate::stages::check_root),
         ..row(
             "root-motion",
             "motion",
@@ -375,7 +437,7 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         batch_defaults: &["config", "thresholds"],
-        check: Some(crate::validate::ik_rules),
+        check: Some(check_clip_edit),
         ..row(
             "clip-edit",
             "motion",
@@ -630,6 +692,7 @@ pub static OPS: &[OpDef] = &[
     row("batch", "pipeline", Exec::Batch),
     OpDef {
         batch_defaults: &["config", "thresholds", "output_mode", "max_issues"],
+        check: Some(check_score),
         hook_fields: HookFields::PhysicsScene,
         ..row(
             "score",

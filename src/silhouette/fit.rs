@@ -99,6 +99,7 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         j["source_clip"].s()?
     };
     let mut c = m.clip(source)?;
+    let source_fps = c.source_fps();
     let mut spec = j.clone();
     let (fps, n) = if direct {
         let pts = crate::reference::timestamps(Path::new(j["video"].s()?))?;
@@ -126,13 +127,14 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
             spec["shadow_suppress"] = J::Bool(true)
         }
         let init = j["init_frame"].opt_u(0)?;
-        if init > (c.duration * fps).round() as usize {
+        let init_fps = source_fps.unwrap_or(fps);
+        if init > (c.duration * init_fps).round() as usize {
             return fail("init_frame outside init_clip");
         }
-        c.freeze(init as f64 / fps);
+        c.freeze(init as f64 / init_fps);
         (fps, b - a + 1)
     } else {
-        let fps = crate::tracks::rate(&j["fps"], 30.)?;
+        let fps = crate::tracks::rate(&j["fps"], source_fps.unwrap_or(30.))?;
         (fps, (c.duration * fps).round() as usize + 1)
     };
     // per frame and bone: the fitted pose, its world transform and the export copy

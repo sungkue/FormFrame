@@ -379,6 +379,8 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         ("warnings", arr(warnings)),
         ("frames", num(times.len())),
         ("fps", J::Num(fps)),
+        ("source_fps", J::Num(srcfps)),
+        ("output_fps", J::Num(fps)),
         ("rig", rig_info),
         ("root_scale", J::Num(scale)),
         ("source_event", event),

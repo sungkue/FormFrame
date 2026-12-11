@@ -93,7 +93,6 @@ struct Contact {
 }
 
 pub(crate) fn run(m: &Model, j: &J) -> R<J> {
-    let fps = crate::tracks::rate(&j["fps"], 30.)?;
     let actor = match &j["actor"] {
         J::Null => None,
         a => {
@@ -206,13 +205,18 @@ pub(crate) fn run(m: &Model, j: &J) -> R<J> {
             })
             .collect::<R<_>>()?
     };
-    let motion = match &actor {
+    let (motion, fps) = match &actor {
         Some(a) => {
+            let fps = crate::tracks::rate(&j["fps"], 30.)?;
             let mut tl = Timeline::new(a, m).map_err(|e| format!("sample.actor: {e}"))?;
             tl.set_fps(m, fps);
-            Motion::Actor(tl)
+            (Motion::Actor(tl), fps)
         }
-        None => Motion::Clip(m.clip(j["clip"].s()?)?),
+        None => {
+            let clip = m.clip(j["clip"].s()?)?;
+            let fps = crate::tracks::rate(&j["fps"], clip.source_fps().unwrap_or(30.))?;
+            (Motion::Clip(clip), fps)
+        }
     };
     let frames: Vec<usize> = if j["frames"] == J::Null || j["frames"] == st("all") {
         (0..=(motion.duration() * fps).round() as usize).collect()

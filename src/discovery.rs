@@ -2038,19 +2038,21 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             map.insert(k.to_owned(), synth_value(k, ps, all_defs, 0));
         }
     }
-    if let Ok(alts) = op_def["oneOf"].items()
-        && let Some(first_alt) = alts.first()
-    {
-        for rk in first_alt["required"].list().unwrap_or(&[]) {
-            if let Ok(k) = rk.s()
-                && k != "op"
-                && !map.contains_key(k)
-            {
-                let ps = props
-                    .get(k)
-                    .or_else(|| first_alt["properties"].obj().ok().and_then(|m| m.get(k)))
-                    .unwrap_or(&J::Null);
-                map.insert(k.to_owned(), synth_value(k, ps, all_defs, 0));
+    for alternatives in ["oneOf", "anyOf"] {
+        if let Ok(alts) = op_def[alternatives].items()
+            && let Some(first_alt) = alts.first()
+        {
+            for rk in first_alt["required"].list().unwrap_or(&[]) {
+                if let Ok(k) = rk.s()
+                    && k != "op"
+                    && !map.contains_key(k)
+                {
+                    let ps = props
+                        .get(k)
+                        .or_else(|| first_alt["properties"].obj().ok().and_then(|m| m.get(k)))
+                        .unwrap_or(&J::Null);
+                    map.insert(k.to_owned(), synth_value(k, ps, all_defs, 0));
+                }
             }
         }
     }
@@ -2060,6 +2062,12 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
         && let Some((_, ext)) = crate::ops::lookup(op).and_then(|o| o.batch_product(&J::Null))
     {
         *out = st(&format!("out.{ext}"));
+    }
+    if crate::ops::lookup(op).and_then(|o| o.batch_product(&J::Null)) == Some(("clip", "glb"))
+        && let Some(clip) = map.get_mut("clip")
+        && *clip == st("@rest")
+    {
+        *clip = st("Edited");
     }
 
     // Satisfy cross-field validators cleanly so EVERY op template passes request_template.

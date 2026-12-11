@@ -1026,7 +1026,8 @@ pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
     }
     check(j)?;
     let (w, h) = crate::shot::dimensions(j)?;
-    let fps = crate::tracks::rate(&j["fps"], 30.)?;
+    let source_fps = crate::shot::source_fps(j, &mut load)?;
+    let fps = crate::tracks::rate(&j["fps"], source_fps.map_or(30., |(fps, _)| fps))?;
     let mut actors = Vec::new();
     for a in std::iter::once(j)
         .filter(|j| j["model"] != J::Null)
@@ -1124,7 +1125,11 @@ pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
 
     let actor_refs: Vec<(&Model, &Timeline)> =
         actors.iter().map(|(m, t)| (m.as_ref(), t)).collect();
-    analyze_shot(&actor_refs, &all_samples, fps, &clock, global_floor, j)
+    let mut result = analyze_shot(&actor_refs, &all_samples, fps, &clock, global_floor, j)?;
+    result["source_fps"] = source_fps.map_or(J::Null, |(rate, _)| J::Num(rate));
+    result["source_fps_inferred"] = J::Bool(source_fps.is_some_and(|(_, inferred)| inferred));
+    result["output_fps"] = J::Num(fps);
+    Ok(result)
 }
 
 #[cfg(test)]

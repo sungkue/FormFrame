@@ -293,8 +293,9 @@ pub fn review(j: &J) -> R<J> {
 pub fn align(m: &Model, j: &J) -> R<J> {
     let pts = timestamps(Path::new(j["video"].s()?))?;
     let clip = m.clip(j["source_clip"].s()?)?;
-    let sfps = rate(&j["source_fps"], 30.)?;
-    let fps = rate(&j["fps"], 30.)?;
+    let source_fps = clip.source_fps();
+    let sfps = rate(&j["source_fps"], source_fps.unwrap_or(30.))?;
+    let fps = rate(&j["fps"], sfps)?;
     let mut pins = vec![];
     let mut report = vec![];
     let mut first = 0.;
@@ -362,6 +363,12 @@ pub fn align(m: &Model, j: &J) -> R<J> {
     Ok(obj([
         ("frames", num(count)),
         ("fps", J::Num(fps)),
+        ("source_fps", J::Num(sfps)),
+        (
+            "source_fps_inferred",
+            J::Bool(j["source_fps"] == J::Null && clip.fps_is_inferred()),
+        ),
+        ("output_fps", J::Num(fps)),
         ("anchors", arr(report)),
     ]))
 }

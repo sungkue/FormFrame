@@ -1930,6 +1930,7 @@
           "type": "array",
           "items": {
             "type": "object",
+            "anyOf": [{ "required": ["mesh"] }, { "required": ["primitive"] }],
             "properties": {
               "mesh": {
                 "description": "Node name whose mesh primitives are the apparel. Without it, primitive gives the index.",
@@ -1982,7 +1983,7 @@
         },
         "event_range": {
           "title": "Frame window searched for the event peak",
-          "description": "[first, last] output clip frames at score fps (default 30), inclusive, searched for the event_marker peak speed. Default the whole clip.",
+          "description": "[first, last] output clip frames at score fps, inclusive, searched for the event_marker peak speed. Default the whole clip.",
           "type": "array",
           "items": {
             "type": "integer",
@@ -2283,7 +2284,7 @@
           "description": "Contact rule of summary.contacts (contact-detect's rule, one ground for all bones). Used only with summary true."
         },
         "fps": {
-          "description": "Frame rate that maps frame numbers to clip seconds. Omitted frames sample every frame at this rate.",
+          "description": "Frame rate that maps frame numbers to clip seconds. Omitted frames sample every frame at this rate. Default: the clip's source rate, else 30 (always 30 with actor).",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -2555,7 +2556,7 @@
           "description": "Facing direction of the model in model space; must be horizontal (y = 0). Default: detected from the rig (toes, then head minus hips, else +Z)."
         },
         "fps": {
-          "description": "Frame rate turning frame into clip time; default 30.",
+          "description": "Frame rate turning frame into clip time. Default: the clip's source rate, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -3108,6 +3109,8 @@
         "fps": {
           "type": "number"
         },
+        "source_fps": { "type": "number" },
+        "output_fps": { "type": "number" },
         "contact_samples": {
           "type": "integer",
           "minimum": 0
@@ -3341,7 +3344,7 @@
           "type": "string"
         },
         "fps": {
-          "description": "Sample rate of the output clip; every frame field counts at it. Default 30.",
+          "description": "Sample rate of the output clip; every frame field counts at it. Default: source_clip's rate, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -4310,6 +4313,9 @@
         "fps": {
           "type": "number"
         },
+        "source_fps": { "oneOf": [{"type": "number"}, {"type": "null"}] },
+        "source_fps_inferred": { "type": "boolean" },
+        "output_fps": { "type": "number" },
         "keyframes_before": {
           "type": "integer",
           "minimum": 0
@@ -4457,13 +4463,13 @@
           "type": "string"
         },
         "fps": {
-          "description": "Output clip frame rate; video PTS round to these frames.",
+          "description": "Output clip frame rate; video PTS round to these frames. Default: source_fps.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
         },
         "source_fps": {
-          "description": "Frame rate of clip_frame numbers in source_clip.",
+          "description": "Frame rate of clip_frame numbers in source_clip. Default: the clip's source rate, else 30.",
           "type": "number"
         },
         "output_json": {
@@ -4527,6 +4533,9 @@
         "fps": {
           "type": "number"
         },
+        "source_fps": { "type": "number" },
+        "source_fps_inferred": { "type": "boolean" },
+        "output_fps": { "type": "number" },
         "anchors": {
           "type": "array"
         },
@@ -5209,7 +5218,7 @@
           "type": "string"
         },
         "fps": {
-          "description": "Output frame rate; clips and videos are sampled at it. Default 30.",
+          "description": "Output frame rate; clips and videos are sampled at it. Default: the clips' common source rate when no video is compared, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -5333,6 +5342,9 @@
     "result_compare": {
       "type": "object",
       "properties": {
+        "source_fps": { "oneOf": [{"type": "number"}, {"type": "null"}] },
+        "source_fps_inferred": { "type": "boolean" },
+        "output_fps": { "type": "number" },
         "encoder": {
           "type": "string"
         },
@@ -5547,7 +5559,7 @@
           "type": "string"
         },
         "fps": {
-          "description": "Frame rate numbering clip frames (phase from, tile labels); default 30. Poses are sampled at 6 fps plus the last frame.",
+          "description": "Frame rate numbering clip frames (phase from, tile labels). Default: the clip's source rate, else 30. Poses are sampled at 6 fps plus the last frame.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -5684,7 +5696,6 @@
       "required": [
         "op",
         "model",
-        "clip",
         "output"
       ],
       "additionalProperties": false
@@ -5739,7 +5750,7 @@
           "type": "string"
         },
         "fps": {
-          "description": "Clip sampling rate; one trail point per frame at this rate. Default 30; hit_frame and frame fields count at this rate.",
+          "description": "Clip sampling rate; one trail point per frame at this rate. Default: the clip's source rate, else 30; hit_frame and frame fields count at this rate.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -6349,6 +6360,9 @@
     },
     "grip_check": {
       "type": "object",
+      "anyOf": [{ "required": ["prop"] }, { "required": ["prop_socket"] }],
+      "if": { "properties": { "mode": { "const": "surface_contact" } }, "required": ["mode"] },
+      "then": { "required": ["prop"] },
       "properties": {
         "id": {
           "description": "Row name of this check in the report; default grip_<index>.",
@@ -6515,7 +6529,7 @@
           "type": "string"
         },
         "fps": {
-          "description": "Clip sampling rate for every check, frames/s. Omitted: 30.",
+          "description": "Clip sampling rate for every check, frames/s. Omitted: the clip's source rate, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -8138,7 +8152,7 @@
           ]
         },
         "fps": {
-          "description": "Sampling and output frame rate of the clip. Default 30.",
+          "description": "Sampling and output frame rate of the clip. Default: source_clip's rate, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -8153,7 +8167,7 @@
           "maxItems": 3
         },
         "clip": {
-          "description": "Name of the clip written to output (in_place, keep).",
+          "description": "Name of the clip written to output (in_place, keep). Default: source_clip's name; root_motion when it is @rest or #index.",
           "type": "string"
         },
         "output": {
@@ -8218,6 +8232,28 @@
         },
         "fps": {
           "type": "number"
+        },
+        "source_fps": {
+          "oneOf": [{"type": "number"}, {"type": "null"}],
+          "description": "Source rate when declared or inferable from uniformly spaced keys; null when unknown."
+        },
+        "source_fps_inferred": {
+          "type": "boolean"
+        },
+        "output_fps": {
+          "type": "number"
+        },
+        "correction_node": {
+          "oneOf": [{"type": "string"}, {"type": "null"}]
+        },
+        "clip": { "oneOf": [{"type": "string"}, {"type": "null"}] },
+        "removed_m": {
+          "type": "array",
+          "description": "Final-frame displacement removed from the selected bone in world XYZ; signed along each positive world axis."
+        },
+        "remaining_m": {
+          "type": "array",
+          "description": "Final-frame displacement remaining at the selected bone in world XYZ; signed along each positive world axis."
         },
         "world_displacement": {
           "type": "array"
@@ -10498,7 +10534,7 @@
           "minimum": 0
         },
         "fps": {
-          "description": "Output frame rate; frame-based fields count at it. Default 30.",
+          "description": "Output frame rate; frame-based fields count at it. Default: the actors' common source clip rate (declared, or from evenly spaced keys), else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -12225,6 +12261,9 @@
         "marks": {
           "$ref": "#/$defs/marks_report"
         },
+        "source_fps": { "oneOf": [{"type": "number"}, {"type": "null"}] },
+        "source_fps_inferred": { "type": "boolean" },
+        "output_fps": { "type": "number" },
         "cost": {
           "$ref": "#/$defs/cost_report"
         },
@@ -15707,7 +15746,7 @@
           "type": "string"
         },
         "fps": {
-          "description": "Frame rate of the fitted clip, frames/s. Default: the video's rate in from_video mode, else 30.",
+          "description": "Frame rate of the fitted clip, frames/s. Default: the video's rate in from_video mode, else the init clip's source rate, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -15919,7 +15958,7 @@
           "type": "string"
         },
         "init_frame": {
-          "description": "Frame of init_clip held as the start pose. At fps; must lie inside the clip.",
+          "description": "Frame of init_clip held as the start pose. At the clip's source rate (else fps); must lie inside the clip.",
           "type": "integer",
           "minimum": 0
         },
@@ -21973,6 +22012,8 @@
     },
     "vfx_trigger": {
       "type": "object",
+      "if": { "properties": { "kind": { "const": "bone_speed_above" } }, "required": ["kind"] },
+      "then": { "required": ["threshold"] },
       "properties": {
         "kind": {
           "description": "Fire source: ground contact, hitstop, fast bone, or listed frames. on_contact needs low bone speed; bone_speed_above uses threshold.",
@@ -23551,7 +23592,7 @@
           ]
         },
         "fps": {
-          "description": "Frames per second at which frames are sampled. Default 30.",
+          "description": "Frames per second at which frames are sampled. Default: the actors' common source clip rate, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240
@@ -23900,6 +23941,9 @@
         "marks": {
           "$ref": "#/$defs/marks_report"
         },
+        "source_fps": { "oneOf": [{"type": "number"}, {"type": "null"}] },
+        "source_fps_inferred": { "type": "boolean" },
+        "output_fps": { "type": "number" },
         "status": {
           "description": "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), or a line_of_action_violations entry with line_of_action_rule; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
           "enum": [
@@ -25413,6 +25457,10 @@
     },
     "reach_ik": {
       "type": "object",
+      "anyOf": [{ "required": ["arm"] }, { "required": ["bones"] }],
+      "if": { "properties": { "mode": { "const": "prop_to_hand" } }, "required": ["mode"] },
+      "then": { "required": ["grab_frame"], "oneOf": [{"required": ["prop"]}, {"required": ["prop_socket"]}] },
+      "else": { "oneOf": [{"required": ["target_pos"]}, {"required": ["prop"]}, {"required": ["prop_socket"]}] },
       "description": "Analytical two-bone arm IK (rotation only, bone lengths fixed). hand_to_prop: hand_offset lands on target_pos | prop+prop_anchor | prop_socket; weight eases 0->ik_weight over reach_start..contact_start, holds to contact_end, eases out to release_end (or durations: contact_start = reach_start+blend_in_frames, contact_end = +hold_frames, release_end = +blend_out_frames; do not mix the two forms). Per-bone local slerp(original, IK, ik_weight). prop_to_hand: prop follows hand+hand_offset (+rel_rotation, default locked at grab_frame) on grab_frame..release_frame, blended in over attach_blend_frames before grab. Soft reach above soft_reach*arm length; out-of-reach targets clamp and report unreachable_deficit_cm. finger_overrides always win over grip_pose. Mode-only fields (an entry of the other mode ignores them, as the baseline did, and the response adjusted lists each: field reach_ik.<i>.<field>, why ignored_by_mode; prop_anchor beside prop_socket: why socket_is_anchor): hand_to_prop reads target_pos, target_rotation, palm_clearance_cm, surface_normal, pole_target, soft_reach, clavicle_assist, max_clavicle_deg, elbow_swivel_deg, reach_start, contact_start, contact_end, release_end, blend_in_frames, hold_frames, blend_out_frames; prop_to_hand reads grab_frame, release_frame, attach_blend_frames, after_release, grip_tolerance_deg, and prop_anchor only with prop. result.reach_report[]: max_error_cm / mean_error_cm = solver error before the ik_weight blend, final_max_error_cm / final_mean_error_cm = on the pose after this entry's blend (later entries and bake_physics can still move it), target_reached, and when clamped unreachable_deficit_cm, unreachable_deficit_m (model units), unreachable_frames.",
       "properties": {
         "id": {
@@ -26984,7 +27032,7 @@
           "minimum": 400
         },
         "fps": {
-          "description": "Sampling rate, frames/s; frame numbers count at this rate. Omitted = 30.",
+          "description": "Sampling rate, frames/s; frame numbers count at this rate. Omitted = the clip's source rate, else 30.",
           "type": "number",
           "minimum": 1,
           "maximum": 240

@@ -111,7 +111,7 @@ impl Setup {
             .iter()
             .map(|v| v.s().map(str::to_owned))
             .collect::<R<Vec<_>>>()?;
-        let fps = rate(&j["fps"], 30.)?;
+        let fps = rate(&j["fps"], clip.source_fps().unwrap_or(30.))?;
         let n = (clip.duration * fps).round() as usize + 1;
         // score keeps one world pose per frame; within the old 36001-frame cap it always fit
         if n > 36001 {

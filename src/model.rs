@@ -1078,6 +1078,19 @@ pub struct Clip {
     channels: Vec<Channel>,
     pub duration: f64,
 }
+pub(crate) fn merge_source_fps(common: &mut Option<(f64, bool)>, fps: f64, inferred: bool) -> bool {
+    match common {
+        Some((previous, was_inferred)) if (*previous - fps).abs() < 0.001 => {
+            *was_inferred |= inferred;
+            true
+        }
+        Some(_) => false,
+        None => {
+            *common = Some((fps, inferred));
+            true
+        }
+    }
+}
 impl Channel {
     fn sample(&self, t: f64) -> [f64; 4] {
         let c = self;
@@ -1151,6 +1164,58 @@ impl Clip {
     pub(crate) fn has_keys(&self) -> bool {
         !self.channels.is_empty()
     }
+    /// The rate the clip's `formframe_qa` declares.
+    fn declared_fps(&self) -> Option<f64> {
+        self.qa["fps"].f().ok().filter(|fps| (1.0..=240.0).contains(fps))
+    }
+
+    pub(crate) fn source_fps(&self) -> Option<f64> {
+        if let Some(fps) = self.declared_fps() {
+            return Some(fps);
+        }
+        // glTF stores key times, not an authoritative frame rate. Only infer a
+        // rate from a uniformly sampled channel with at least three keys.
+        self.channels
+            .iter()
+            .filter_map(|channel| {
+                if channel.times.len() < 3 {
+                    return None;
+                }
+                let dt =
+                    (channel.times.last()? - channel.times[0]) / (channel.times.len() - 1) as f64;
+                let measured = 1.0 / dt;
+                let fps = if (measured - measured.round()).abs() < 0.001 {
+                    measured.round()
+                } else {
+                    measured
+                };
+                ((1.0..=240.0).contains(&fps)
+                    && channel
+                        .times
+                        .windows(2)
+                        .all(|w| ((w[1] - w[0]) * fps - 1.0).abs() < 0.001))
+                .then_some(fps)
+            })
+            .max_by(f64::total_cmp)
+    }
+
+    pub(crate) fn fps_is_inferred(&self) -> bool {
+        self.declared_fps().is_none() && self.source_fps().is_some()
+    }
+
+    pub(crate) fn translation_node(&self, m: &Model, bone: usize) -> usize {
+        std::iter::successors(Some(bone), |&node| m.parent[node])
+            .filter(|&node| {
+                self.channels.iter().any(|channel| {
+                    channel.node == node
+                        && channel.path == PathKind::Pos
+                        && channel.values.windows(2).any(|v| v[0] != v[1])
+                })
+            })
+            .last()
+            .unwrap_or(bone)
+    }
+
     pub(crate) fn freeze(&mut self, t: f64) {
         for channel in &mut self.channels {
             let value = channel.sample(t);

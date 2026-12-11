@@ -300,7 +300,6 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         ));
     }
     crate::reach::report_ignored(&j["reach_ik"])?;
-    let fps = rate(&j["fps"], 30.)?;
     let config = crate::input_doc(j, "config")?;
     let mpu = config["meters_per_unit"].opt_f(1.)?;
     let resolve_body = || crate::body::Body::resolve(m, &j["rig_roles"], "rig_roles");
@@ -323,6 +322,8 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     } else {
         (None, None)
     };
+    let source_fps = src_clip.as_ref().and_then(|clip| clip.source_fps());
+    let fps = rate(&j["fps"], source_fps.unwrap_or(30.))?;
 
     let mut applied = vec![];
     let mut warnings = vec![];
@@ -1057,6 +1058,12 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let mut res = obj([
         ("frames", num(n)),
         ("fps", J::Num(fps)),
+        ("source_fps", source_fps.map_or(J::Null, J::Num)),
+        (
+            "source_fps_inferred",
+            J::Bool(src_clip.as_ref().is_some_and(|clip| clip.fps_is_inferred())),
+        ),
+        ("output_fps", J::Num(fps)),
         ("keyframes_before", num(before)),
         ("keyframes_after", num(after)),
         ("warnings", arr(warnings)),

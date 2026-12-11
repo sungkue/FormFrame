@@ -552,10 +552,21 @@ pub fn timing(j: &J) -> R<J> {
         ("game_duration_s", J::Num(hit + recovery)),
     ]))
 }
+pub fn check_root(j: &J) -> R<()> {
+    if matches!(j["mode"].s()?, "in_place" | "keep") {
+        j["output"]
+            .s()
+            .map_err(|e| format!("root-motion.output: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn root(m: &Model, j: &J) -> R<J> {
     let clip = m.clip(j["source_clip"].s()?)?;
-    let fps = rate(&j["fps"], 30.)?;
+    let source_fps = clip.source_fps();
+    let fps = rate(&j["fps"], source_fps.unwrap_or(30.))?;
     let id = m.id(j["bone"].s()?)?;
+    let correction_node = clip.translation_node(m, id);
     let base = m.world(&clip.pose(m, 0.))[id].1;
     let count = (clip.duration * fps).round() as usize + 1;
     // per frame: the sampled pose and its export copy, plus one world_displacement row
@@ -570,8 +581,16 @@ pub fn root(m: &Model, j: &J) -> R<J> {
         return fail("root mode must be in_place, extract or keep");
     }
     let axes = j["axes"].numbers::<3>().unwrap_or([1., 0., 1.]);
+    let source_name = j["source_clip"].s()?;
+    let default_clip = if source_name == "@rest" || source_name.starts_with('#') {
+        "root_motion"
+    } else {
+        source_name
+    };
+    let output_clip = j["clip"].s().unwrap_or(default_clip);
     let mut trajectory = vec![];
     let mut poses = vec![];
+    let mut remaining = V(0., 0., 0.);
     for i in 0..count {
         let mut pose = clip.pose(m, i as f64 / fps);
         let w = m.world(&pose);
@@ -580,16 +599,20 @@ pub fn root(m: &Model, j: &J) -> R<J> {
         trajectory.push(nums(d.a()));
         if mode != "extract" {
             if mode == "in_place" {
-                pose[id].t = pose[id].t - m.parent[id].map_or(d, |p| w[p].inv_dir(d))
+                pose[correction_node].t = pose[correction_node].t
+                    - m.parent[correction_node].map_or(d, |p| w[p].inv_dir(d))
             }
+            remaining = m.world(&pose)[id].1 - base;
             poses.push(pose)
+        } else {
+            remaining = w[id].1 - base;
         }
         crate::tick()?
     }
     if mode != "extract" {
         export(
             m,
-            j["clip"].s()?,
+            output_clip,
             fps,
             &poses,
             false,
@@ -600,6 +623,34 @@ pub fn root(m: &Model, j: &J) -> R<J> {
     Ok(obj([
         ("frames", num(count)),
         ("fps", J::Num(fps)),
+        ("source_fps", source_fps.map_or(J::Null, J::Num)),
+        ("output_fps", J::Num(fps)),
+        (
+            "clip",
+            if mode == "extract" {
+                J::Null
+            } else {
+                st(output_clip)
+            },
+        ),
+        ("source_fps_inferred", J::Bool(clip.fps_is_inferred())),
+        (
+            "correction_node",
+            if mode == "in_place" {
+                st(&m.names[correction_node])
+            } else {
+                J::Null
+            },
+        ),
+        (
+            "removed_m",
+            if mode == "in_place" {
+                trajectory.last().cloned().unwrap_or(J::Null)
+            } else {
+                nums([0., 0., 0.])
+            },
+        ),
+        ("remaining_m", nums(remaining.a())),
         ("world_displacement", arr(trajectory)),
     ]))
 }

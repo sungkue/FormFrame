@@ -945,16 +945,18 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
             .collect();
         crate::coverage::Coverage::parse(j, &labels, crate::tracks::rate(&j["fps"], 30.)?)?;
     }
-    for item in j["vfx_trails"]
-        .list()?
-        .iter()
-        .chain(j["ribbon_trails"].list()?)
-        .chain(j["vfx_particles"].list()?)
-        .chain(j["ghost_trail"].list()?)
-        .chain(j["impact_frames"].list()?)
-    {
-        if item["trigger"] != J::Null && crate::batch::dependencies(&item["trigger"]).is_empty() {
+    for field in [
+        "vfx_trails",
+        "ribbon_trails",
+        "vfx_particles",
+        "ghost_trail",
+        "impact_frames",
+    ] {
+        for (i, item) in j[field].list()?.iter().enumerate() {
             let trig = &item["trigger"];
+            if *trig == J::Null || !crate::batch::dependencies(trig).is_empty() {
+                continue;
+            }
             match trig["kind"].s()? {
                 "on_contact" | "on_hitstop" => {}
                 "at_frames" if trig["frames"] == J::Null => {
@@ -964,7 +966,9 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
                 }
                 "at_frames" => {}
                 "bone_speed_above" => {
-                    let th = trig["threshold"].f()?;
+                    let th = trig["threshold"].f().map_err(|_| {
+                        format!("shot.{field}[{i}].trigger.threshold: required for bone_speed_above")
+                    })?;
                     if !th.is_finite() || th <= 0.0 {
                         return fail("bone_speed_above threshold must be positive");
                     }

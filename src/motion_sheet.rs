@@ -352,7 +352,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     if !(400..=1024).contains(&size) || !size.is_multiple_of(2) {
         return fail("motion-sheet: size must be an even integer in 400..=1024");
     }
-    let fps = rate(&j["fps"], 30.0)?;
     let clip_name = if j["clip"] != J::Null {
         j["clip"].s()?.to_string()
     } else if !m.doc["animations"].list()?.is_empty() {
@@ -360,6 +359,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     } else {
         "@rest".to_string()
     };
+    let fps = rate(&j["fps"], m.clip(&clip_name)?.source_fps().unwrap_or(30.0))?;
 
     let analysis: MotionAnalysis = analyze_clip(None, None, m, &clip_name, fps, j)?;
     if analysis.after_worlds.is_empty() {

@@ -700,7 +700,12 @@ impl Runtime {
         };
         let standalone_score = !in_batch && def.metrics_sidecar(job, &J::Null);
         let score_path = if standalone_score {
-            let p = Path::new(job["output"].s()?).with_extension("metrics.json");
+            let p = Path::new(
+                job["output"]
+                    .s()
+                    .map_err(|e| format!("{kind}.output: {e}"))?,
+            )
+            .with_extension("metrics.json");
             if p.exists() {
                 return fail("quality file already exists; choose a new output stem");
             }
@@ -779,7 +784,14 @@ impl Runtime {
             let scored = (|| -> R<()> {
                 let saved = self.cache.get(output)?;
                 let mut spec = obj([
-                    ("clip", job["clip"].clone()),
+                    (
+                        "clip",
+                        if job["clip"] == J::Null {
+                            result["clip"].clone()
+                        } else {
+                            job["clip"].clone()
+                        },
+                    ),
                     ("config", job["config"].clone()),
                     ("thresholds", job["thresholds"].clone()),
                     ("fps", result["fps"].clone()),

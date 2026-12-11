@@ -337,7 +337,7 @@ pub fn render(m: &Model, j: &J) -> R<J> {
         "@rest".into()
     };
     let clip = m.clip(j["clip"].s().unwrap_or(&default_clip))?;
-    let fps = crate::tracks::rate(&j["fps"], 30.)?;
+    let fps = crate::tracks::rate(&j["fps"], clip.source_fps().unwrap_or(30.))?;
     let w = clip.world(m, j["frame"].opt_u(0)? as f64 / fps);
     let facing = facing(m, &m.world(&m.rest), j)?;
     let points = skin(m, &w);
@@ -1096,6 +1096,20 @@ fn compare(
         None
     };
     let takes = Take::many(m, &rigs, Path::new(j["model"].s()?))?;
+    let mut source_fps = None;
+    if video_columns.is_empty() {
+        for take in &takes {
+            let Some(rate) = take.clip.source_fps() else {
+                source_fps = None;
+                break;
+            };
+            if !crate::model::merge_source_fps(&mut source_fps, rate, take.clip.fps_is_inferred()) {
+                source_fps = None;
+                break;
+            }
+        }
+    }
+    let fps = crate::tracks::rate(&j["fps"], source_fps.map_or(fps, |(rate, _)| rate))?;
     let mut cams = [
         camera("game", s, s, f, points, center),
         camera("side", s, s, f, points, center),
@@ -1397,6 +1411,15 @@ fn compare(
     Ok(obj([
         ("frames", num(frames)),
         ("rendered_frames", num(count)),
+        (
+            "source_fps",
+            source_fps.map_or(J::Null, |(rate, _)| J::Num(rate)),
+        ),
+        (
+            "source_fps_inferred",
+            J::Bool(source_fps.is_some_and(|(_, inferred)| inferred)),
+        ),
+        ("output_fps", J::Num(fps)),
         ("encoder", st(encoder[0])),
         ("replay_bytes", num(replay.bytes as usize)),
         ("width", num(width)),
