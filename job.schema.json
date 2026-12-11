@@ -19284,7 +19284,7 @@
           "$ref": "#/$defs/color_linear"
         },
         "secondary_color": {
-          "description": "Second procedural color, linear >=0 (1 = white; not 0..255).",
+          "description": "Second procedural color, linear >=0 (1 = white; not 0..255). For terrain, this is the rock color; its blend rises from 15% on flat ground to 85% on steep slopes.",
           "$ref": "#/$defs/color_linear"
         },
         "roughness": {
@@ -19333,7 +19333,7 @@
         },
         "dado_height": {
           "title": "World Y, m: wall paint split / snow line",
-          "description": "World Y in metres: the weathered_wall paint split line (default 1.12); the terrain shader's snow line (active above 1).",
+          "description": "World Y in metres: the weathered_wall paint split line (default 1.12); terrain snow line (default 0, disabled; values above 1 enable snow with a ragged transition). Terrain blends at most 50% snow over the underlying ground and rock color.",
           "type": "number",
           "minimum": 0
         },

@@ -1020,7 +1020,7 @@ uniform vec4 u_proc_sec_color; // rgb + has_sec(w > 0.5)
 uniform vec4 u_proc_emit; // rgb + has_emit(w > 0.5)
 uniform vec4 u_proc_params0; // (rough/has, metal/has, strength/has, scale)
 uniform vec4 u_proc_params1; // (sheen, wear, wetness, dado_height)
-uniform ivec4 u_proc_flags; // (has_rough, has_metal, has_strength, has_sheen)
+uniform ivec4 u_proc_flags; // (has_rough, has_metal, unused, unused)
 
 // Combined NPR uniforms (scene + override)
 uniform int u_npr_ramp; // 0=none, 1=cel, 2=ink
@@ -1226,6 +1226,7 @@ vec4 eval_proc(
             + 0.04 * lip * max(paint_rgb, vec3(0.15));
         vec3 under = exposed * m_grit * cr_dark * r_damp * (1.0 - 0.34 * undercut);
         rgb = clamp(mix(coated, under, peel), 0.0, 1.0);
+        if (u_proc_color.w > 0.5) rgb = mix(rgb, base_color, 0.15);
         float coat_r = is_dado ? clamp(base_rough * 0.66, 0.28, 0.88) : base_rough;
         out_rough = clamp(coat_r + (0.94 - coat_r) * peel + 0.12 * (1.0 - drip) + 0.08 * crack, 0.05, 1.0);
         if (need_bump) {{
@@ -1367,9 +1368,9 @@ vec4 eval_proc(
         float seam = clamp(min(ju, jv) / 0.012, 0.0, 1.0);
         float row_id = floor(v / 1.8);
         float below = clamp(v / 1.8 - row_id, 0.0, 1.0);
-        float drip = smoothstep(0.54, 0.80, ff_noise(vec3(u * 4.2, row_id * 2.7, q.z * 0.5))) * smoothstep(0.65, 0.0, below);
-        float rust_run = smoothstep(0.58, 0.78, ff_noise(vec3(u * 1.1, row_id, 0.4))) * smoothstep(0.75, 0.0, below);
-        float rust_bleed = smoothstep(0.62, 0.80, ff_noise(vec3(u * 6.5, v * 2.1, 1.7))) * smoothstep(0.45, 0.0, below);
+        float drip = smoothstep(0.54, 0.80, ff_noise(vec3(u * 4.2, row_id * 2.7, q.z * 0.5))) * (1.0 - smoothstep(0.0, 0.65, below));
+        float rust_run = smoothstep(0.58, 0.78, ff_noise(vec3(u * 1.1, row_id, 0.4))) * (1.0 - smoothstep(0.0, 0.75, below));
+        float rust_bleed = smoothstep(0.62, 0.80, ff_noise(vec3(u * 6.5, v * 2.1, 1.7))) * (1.0 - smoothstep(0.0, 0.45, below));
         float grime = clamp(wear * (0.45 * drip + 0.25 * (1.0 - seam)), 0.0, 0.85);
         float rust = clamp(wear * (0.72 * rust_run + 0.55 * rust_bleed), 0.0, 0.90);
         float dust = orig_n.y > 0.45 ? wear * smoothstep(0.45, 0.75, orig_n.y) * 0.32 : 0.0;
@@ -1393,28 +1394,28 @@ vec4 eval_proc(
             dh_dq = gr.yzw * (0.0012 * 6.0) + (t_ax * ((sp - seam) / eps) + b_ax * ((sb - seam) / eps)) * 0.0024;
         }}
     }} else if (sh == 13) {{
-        // Terrain: bedded strata, footprint-faded sine ledges, desert varnish, ragged snow line
+        // Terrain: bedded strata, sine ledges, desert varnish, ragged snow line
         float steep = smoothstep(0.32, 0.72, 1.0 - orig_n.y);
         float bed_warp = ff_noise(world_p * 0.015) * 6.0;
         float z_bed = world_p.y + 16.0 * sin(world_p.x * 0.0019) + 10.0 * sin(world_p.z * 0.0016) + bed_warp;
         float form = ff_noise(vec3(z_bed * 0.0085, world_p.x * 0.0004, world_p.z * 0.0004));
         float led = 0.5 + 0.5 * sin(6.28318530718 * (z_bed / 28.0 + 0.25 * ff_noise(vec3(world_p.x * 0.003, 0.0, world_p.z * 0.003))));
-        float fade_led = 1.0 - smoothstep(1.5, 4.0, fwidth(world_p.y));
-        float band_mod = (0.88 + 0.18 * form + (0.08 * led - 0.04) * fade_led) * wear + (1.0 - wear);
+        float band_mod = (0.88 + 0.18 * form + (0.08 * led - 0.04)) * wear + (1.0 - wear);
         float soil_det = 0.84 + 0.30 * ff_fbm(world_p * 0.16);
         vec3 soil_rgb = base_color * soil_det;
-        vec3 rock_src = has_sec ? sec_color : vec3(0.34, 0.30, 0.25);
+        vec3 rock_src = sec_color;
         float varnish = 1.0 - 0.24 * smoothstep(0.60, 0.90, steep) * smoothstep(0.45, 0.80, ff_noise(vec3(world_p.x * 0.08, world_p.y * 0.01, world_p.z * 0.08)));
         vec3 rock_rgb = rock_src * band_mod * varnish;
-        rgb = mix(soil_rgb, rock_rgb, steep);
+        rgb = mix(soil_rgb, rock_rgb, 0.15 + steep * 0.70);
         out_rough = base_rough + steep * 0.05;
         if (dado_height > 1.0) {{
             float ragged = (ff_fbm(vec3(world_p.x * 0.006, 0.0, world_p.z * 0.006)) - 0.5) * 45.0;
             float snow_h = dado_height + ragged;
-            float snow = smoothstep(snow_h - 14.0, snow_h + 18.0, world_p.y) * smoothstep(0.42, 0.72, orig_n.y);
+            float snow = smoothstep(snow_h - 14.0, snow_h + 18.0, world_p.y) * smoothstep(0.42, 0.72, orig_n.y) * 0.5;
             rgb = mix(rgb, vec3(0.70, 0.72, 0.76), snow);
             out_rough = mix(out_rough, 0.62, snow);
         }}
+        out_rough = clamp(out_rough, 0.1, 0.98);
         if (need_bump) {{
             vec4 tg = ff_fbm_grad(world_p * 0.24);
             dh_dq = tg.yzw * 0.0018;
@@ -1545,25 +1546,11 @@ void main() {{
     if (u_proc_shader >= 0) {{
         if (u_proc_color.w > 0.5) surf_base = u_proc_color.rgb;
         if (u_proc_emit.w > 0.5) emit = u_proc_emit.rgb;
-        float r_def = rough, m_def = metal, b_def = 0.0, s_def = 0.0;
-        if (u_proc_shader == 4) {{ diel = 0.08; r_def = 0.06; m_def = 0.0; }}
-        else if (u_proc_shader == 5) {{ r_def = 0.025; m_def = 1.0; }}
-        else if (u_proc_shader == 1) {{ r_def = 0.45; b_def = 0.18; }}
-        else if (u_proc_shader == 2) {{ r_def = 0.88; b_def = 0.12; }}
-        else if (u_proc_shader == 3) {{ r_def = 0.90; b_def = 0.28; s_def = 0.35; }}
-        else if (u_proc_shader == 6) {{ r_def = 0.84; b_def = 0.22; }}
-        else if (u_proc_shader == 7) {{ r_def = 0.76; b_def = 0.18; }}
-        else if (u_proc_shader == 8) {{ r_def = 0.82; b_def = 0.24; }}
-        else if (u_proc_shader == 9) {{ r_def = 0.28; m_def = 0.92; b_def = 0.08; }}
-        else if (u_proc_shader == 10) {{ r_def = 0.42; m_def = 0.38; b_def = 0.30; s_def = 0.02; }}
-        else if (u_proc_shader == 11) {{ r_def = 0.88; m_def = 0.04; b_def = 0.30; }}
-        else if (u_proc_shader == 12) {{ r_def = 0.32; m_def = 0.55; b_def = 0.18; }}
-        else if (u_proc_shader == 13) {{ r_def = 0.88; m_def = 0.0; b_def = 0.38; }}
-        else if (u_proc_shader == 14) {{ r_def = 0.58; m_def = 0.0; b_def = 0.08; s_def = 0.15; }}
-        rough = u_proc_flags.x != 0 ? u_proc_params0.x : r_def;
-        metal = u_proc_flags.y != 0 ? u_proc_params0.y : m_def;
-        sheen = u_proc_flags.w != 0 ? u_proc_params1.x : s_def;
-        float strength = u_proc_flags.z != 0 ? u_proc_params0.z : b_def;
+        if (u_proc_shader == 4) diel = 0.08;
+        if (u_proc_flags.x != 0) rough = u_proc_params0.x;
+        if (u_proc_flags.y != 0) metal = u_proc_params0.y;
+        sheen = u_proc_params1.x;
+        float strength = u_proc_params0.z;
         float scale = u_proc_params0.w;
         float wear = u_proc_params1.y;
         float wetness = u_proc_params1.z;
