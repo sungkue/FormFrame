@@ -679,19 +679,18 @@ fn bind_mesh_material(
                 [
                     fin.rough.unwrap_or(0.0) as f32,
                     fin.metal.unwrap_or(0.0) as f32,
-                    fin.strength.unwrap_or(0.0) as f32,
-                    fin.scale.unwrap_or(1.0) as f32,
+                    fin.strength as f32,
+                    fin.scale as f32,
                 ],
             );
-            let default_wear = if fin.shader_id == 11 { 0.15 } else { 0.45 };
             gl.u4f(
                 prog,
                 "u_proc_params1",
                 [
-                    fin.sheen.unwrap_or(0.0) as f32,
-                    fin.wear.unwrap_or(default_wear) as f32,
-                    fin.wetness.unwrap_or(0.55) as f32,
-                    fin.dado_height.unwrap_or(1.12) as f32,
+                    fin.sheen as f32,
+                    fin.wear as f32,
+                    fin.wetness as f32,
+                    fin.dado_height as f32,
                 ],
             );
             gl.u4i(
@@ -700,8 +699,8 @@ fn bind_mesh_material(
                 [
                     i32::from(fin.rough.is_some()),
                     i32::from(fin.metal.is_some()),
-                    i32::from(fin.strength.is_some()),
-                    i32::from(fin.sheen.is_some()),
+                    0,
+                    0,
                 ],
             );
             gl.u1f(prog, "u_glint_cap", fin.glint_cap.unwrap_or(0.0) as f32);
