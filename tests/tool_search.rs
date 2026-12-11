@@ -80,7 +80,10 @@ fn words_no_row_holds_together_fall_back_to_the_rows_holding_most() {
     let (out, v) = search(&["trim", "speed", "zzqxv"]);
     assert!(out.contains("2 of 3"), "{out}");
     assert!(
-        v.get("ops").as_arr().iter().any(|o| o.get("op").as_str() == "clip-edit"),
+        v.get("ops")
+            .as_arr()
+            .iter()
+            .any(|o| o.get("op").as_str() == "clip-edit"),
         "{out}"
     );
 }
@@ -108,7 +111,10 @@ fn one_word_of_three_is_no_answer() {
 fn a_default_inside_parentheses_or_before_a_formula_shows_only_the_value() {
     // "(0.1..=0.98, default 0.70);" and "Default none: v = (v + a dt) exp(-drag dt)."
     let (out, v) = search(&["height", "fraction", "--op", "start"]);
-    assert!(out.contains("(default 0.70)") && !out.contains("0.70))"), "{out}");
+    assert!(
+        out.contains("(default 0.70)") && !out.contains("0.70))"),
+        "{out}"
+    );
     let (out, _) = search(&["particle", "wind", "drag"]);
     assert!(!out.contains("(default none: v ="), "{out}");
     let _ = v;
