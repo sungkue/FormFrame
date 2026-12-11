@@ -21135,6 +21135,7 @@
                       "type": "string"
                     },
                     "speed": {
+                      "description": "Playback rate: clip seconds per shot second (clip time = clip_t0 + (t - t0) x speed), >= 0, default 1.",
                       "type": "number",
                       "minimum": 0
                     },
@@ -21245,6 +21246,7 @@
                 "type": "string"
               },
               "speed": {
+                "description": "Playback rate: clip seconds per shot second (clip time = clip_t0 + (t - t0) x speed), >= 0, default 1.",
                 "type": "number",
                 "minimum": 0
               },
@@ -21381,6 +21383,7 @@
               "type": "object",
               "properties": {
                 "actor": {
+                  "description": "Actor index: the top-level model (when set) is 0, then actors[] in order; default 0.",
                   "type": "integer",
                   "minimum": 0
                 },
@@ -21435,6 +21438,7 @@
               "minimum": 0
             },
             "duration_f": {
+              "description": "Shake length in frames from shake.frame; the amplitude fades linearly to 0.",
               "x-time": "len:f",
               "type": "integer",
               "minimum": 0
