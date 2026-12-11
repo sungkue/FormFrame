@@ -10,7 +10,7 @@ use crate::math::V;
 use crate::{R, fail};
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GpuOutlineConfig {
@@ -59,7 +59,8 @@ pub(crate) struct GpuFilmConfig {
     pub ao_strength: f32,
     pub contact: bool,
     pub floor: bool,
-    pub floor_y: Option<f32>,
+    /// World (absolute); made relative to the render origin per frame.
+    pub floor_y: Option<f64>,
     pub floor_color: Option<[f32; 3]>,
     pub pbr: bool,
     pub tone: bool,
@@ -74,6 +75,10 @@ pub(crate) struct GpuFilmConfig {
     pub ca: Option<f32>,
     pub sharpen: Option<f32>,
     pub fog: Option<([f32; 3], f32, f32, f32)>,
+    /// `Film::fog_height`: (base_y world m, falloff m).
+    pub fog_height: Option<(f64, f64)>,
+    /// `Film::fog_noise`: (scale m, amount, wind [x, z] m/s).
+    pub fog_noise: Option<(f64, f64, [f64; 2])>,
     pub bloom: Option<(f32, f32, usize)>,
     pub dof: Option<(Option<f32>, f32)>,
     pub balance: Option<[[f32; 3]; 3]>,
@@ -81,6 +86,7 @@ pub(crate) struct GpuFilmConfig {
     pub grain: Option<[f32; 2]>,
     pub lens: Option<crate::film::LensConfig>,
     pub atmosphere: Option<crate::film::AtmosphereConfig>,
+    pub background_source: crate::film::BackgroundSource,
     pub shading_flat: bool,
     pub shading_toon: bool,
     pub lighting_dramatic: bool,
@@ -110,6 +116,40 @@ pub(crate) struct GpuLocalLightConfig {
     pub cast_shadows: bool,
     pub shadow_size: usize,
     pub scatter: f32,
+}
+
+impl GpuLocalLightConfig {
+    fn casts_shadow(&self) -> bool {
+        self.cast_shadows && self.intensity > 0.0
+    }
+
+    /// Lists in `adjusted` what the GPU path leaves out of `lights` (the request's point_lights, then
+    /// its spot_lights): the lights past `MAX_LOCAL_LIGHTS` (not drawn at all), and the lights that
+    /// cast shadows but got no shadow layer because `MAX_SHADOW_LAYERS` was full (only with film
+    /// `pbr`, which alone draws them). Job thread only; `adjusted` keeps one row per field and why.
+    fn report_dropped(lights: &[Self], pbr: bool) {
+        use crate::json::J;
+        let points = lights.iter().filter(|l| l.cone.is_none()).count();
+        let field = |i: usize| match i.checked_sub(points) {
+            Some(s) => format!("spot_lights.{s}"),
+            None => format!("point_lights.{i}"),
+        };
+        let starts = lighting::shadow_layer_starts(lights, pbr);
+        for (i, l) in lights.iter().enumerate() {
+            match starts.get(i) {
+                None => {
+                    crate::system::adjusted(&field(i), J::Null, J::Null, "gpu_local_light_limit")
+                }
+                Some(None) if pbr && l.casts_shadow() => crate::system::adjusted(
+                    &format!("{}.cast_shadows", field(i)),
+                    J::Bool(true),
+                    J::Bool(false),
+                    "gpu_shadow_layer_limit",
+                ),
+                Some(_) => {}
+            }
+        }
+    }
 }
 
 pub(crate) struct GpuMeshStatic {
@@ -149,9 +189,10 @@ pub(crate) struct GpuShotSetup {
     pub has_rgb: bool,
     pub stream_readback: bool,
     pub film: GpuFilmConfig,
-    pub center: [f32; 3],
+    /// World (absolute), like `default_floor_y`; made relative to the render origin per frame.
+    pub center: V,
     pub radius: f32,
-    pub default_floor_y: f32,
+    pub default_floor_y: f64,
     pub meshes: Vec<GpuMeshStatic>,
     pub terrain_mesh_ids: Vec<usize>,
     pub instance_groups: Vec<GpuInstanceGroupStatic>,
@@ -161,6 +202,14 @@ pub(crate) struct GpuShotSetup {
     pub ext_passes: Vec<std::sync::Arc<dyn crate::ext::PreparedRenderShot>>,
     /// `volumetric_scale` in `0.25..=1.0`; `1.0` keeps every volumetric pass at full res.
     pub volumetric_scale: f32,
+    /// I13 actor slots: per slot k (0-based) the [first, last] node id of that actor; empty = no slot code.
+    pub slot_ids: Vec<[f32; 2]>,
+    pub actor_id_max: f32,
+    /// `GpuMeshFrame::node_offset` of the hero actor (`u_hero_mask`).
+    pub hero_node_offset: usize,
+    pub screen_shaders: Vec<crate::screen_shader::ScreenShaderSpec>,
+    /// Picture paths of `ScreenTo::Image(k)`.
+    pub screen_pictures: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -216,6 +265,8 @@ pub(crate) struct GpuGhostFrame {
     pub add: bool,
 }
 
+/// One sprite quad; every field added after `tex_idx` defaults to the drawing of the fields before it.
+#[derive(Default)]
 pub(crate) struct GpuVfxQuad {
     pub points: [[f32; 3]; 4],
     pub colors: [[f32; 3]; 2],
@@ -232,6 +283,24 @@ pub(crate) struct GpuVfxQuad {
     pub erosion: f32,
     pub ink_edge: f32,
     pub tex_idx: Option<usize>,
+    /// Lit sprite (w3v §2.5): [wrap, curvature, bump, scatter, scatter_g].
+    pub lit: Option<[f32; 5]>,
+    /// Unit right and up axes of the sprite; the lit normal frame is (right, up, right x up).
+    pub axes: [[f32; 3]; 2],
+    /// Linear rgb added to the colour after lighting, before coverage; beams scale it by the core.
+    pub emission: [f32; 3],
+    /// Premul blend: destination keep = 1 - (1 - keep) x occlusion, on a quad with `add` false.
+    pub occlusion: Option<f32>,
+    /// Alpha x (1 - tail_fade x (1 - v)); v = 0 at the streak tail.
+    pub tail_fade: f32,
+    /// Beam [core width (0 = no core), noise u offset].
+    pub beam: [f32; 2],
+    /// Crack decal [radius m, cell m, crack width, radial]; cellular seed = `seed`.
+    pub cracks: Option<[f32; 4]>,
+    /// Flipbook (cell rect, next cell rect, mix); rect [u0, v0, du, dv] in image uv (v = 0 top).
+    pub cell: Option<([f32; 4], [f32; 4], f32)>,
+    /// Row of `result.vfx_emitters` (I12).
+    pub emitter: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -267,9 +336,14 @@ pub(crate) struct GpuFluidDraw {
 
 pub(crate) type EnvLevels = Vec<(usize, usize, Vec<[f32; 3]>)>;
 
+/// One frame for the GPU worker. Positions in it (`meshes`, `ghosts`, `fluids`, `vfx_quads`,
+/// `local_lights`) are world minus `origin`, cast to f32 after the subtraction; `view` and
+/// `prev_view` stay absolute (f64) and become relative only in uniforms.
 pub(crate) struct GpuFrameInput {
     pub frame: usize,
     pub time: f32,
+    /// Render origin, `gpu::render_origin(view.eye)`.
+    pub origin: V,
     pub view: crate::render_types::View,
     pub prev_view: Option<crate::render_types::View>,
     pub actor_motions: Vec<crate::film::ActorMotionSpan>,
@@ -283,6 +357,12 @@ pub(crate) struct GpuFrameInput {
     pub impact_flash: Option<GpuImpactFlash>,
     pub impact_shock: Option<GpuImpactShock>,
     pub ext_frames: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    /// Sensor row frame (I12/I13): count fragments per emitter and return the actor slot bits.
+    pub measure: bool,
+    pub fog_key: Option<[f32; 3]>,
+    pub bloom_key: Option<[f32; 2]>,
+    /// Screen passes drawn this frame: (index into `GpuShotSetup::screen_shaders`, eased progress, to).
+    pub screen: Vec<(usize, f32, crate::screen_shader::ScreenTo)>,
 }
 
 pub(crate) struct GpuFrameOutput {
@@ -292,35 +372,25 @@ pub(crate) struct GpuFrameOutput {
     pub vfx_cover: Vec<u8>,
     pub z_nonzero: Vec<f32>,
     pub is_impact_flash: bool,
-    pub raw_rgba: Option<(usize, usize, Vec<u8>)>,
+    /// I13 actor slot per output pixel (alpha bits 0-4); empty unless the frame had `measure`.
+    pub slots: Vec<u8>,
+    /// Sprite fragments that passed the depth test per emitter id, at render res; length 1 + the
+    /// largest id drawn, empty unless the frame had `measure` and drew a quad.
+    pub emitter_frags: Vec<u32>,
+    /// Stream pixels not unpacked yet: (w, h, rgba, measure).
+    pub raw_rgba: Option<(usize, usize, Vec<u8>, bool)>,
 }
 
 impl GpuFrameOutput {
-    fn from_raw_rgba(
-        frame: usize,
-        w: usize,
-        h: usize,
-        raw: Vec<u8>,
-        is_impact_flash: bool,
-    ) -> Self {
-        Self {
-            frame,
-            images: Vec::new(),
-            hero_mask: Vec::new(),
-            vfx_cover: Vec::new(),
-            z_nonzero: Vec::new(),
-            is_impact_flash,
-            raw_rgba: Some((w, h, raw)),
-        }
-    }
-
     pub(crate) fn unpack(mut self) -> Self {
-        if let Some((w, h, raw)) = self.raw_rgba.take() {
-            let unpacked = unpack_readback_rgba(self.frame, w, h, &raw, self.is_impact_flash);
+        if let Some((w, h, raw, measure)) = self.raw_rgba.take() {
+            let unpacked =
+                unpack_readback_rgba(self.frame, w, h, &raw, self.is_impact_flash, measure);
             self.images = unpacked.images;
             self.hero_mask = unpacked.hero_mask;
             self.vfx_cover = unpacked.vfx_cover;
             self.z_nonzero = unpacked.z_nonzero;
+            self.slots = unpacked.slots;
         }
         self
     }
@@ -328,7 +398,8 @@ impl GpuFrameOutput {
 
 enum WorkerCmd {
     Probe(mpsc::Sender<Result<GpuCaps, String>>),
-    BeginShot(Box<GpuShotSetup>, mpsc::Sender<R<()>>),
+    // shared with the session, which begins the shot again after lending the GPU
+    BeginShot(Arc<GpuShotSetup>, mpsc::Sender<R<()>>),
     RenderFrame(Box<GpuFrameInput>, mpsc::Sender<R<Option<GpuFrameOutput>>>),
     EndShot(mpsc::Sender<R<Vec<GpuFrameOutput>>>),
 }
@@ -342,11 +413,13 @@ struct Programs {
     bloom_extract: GLuint,
     bloom_blur: GLuint,
     tonemap_grade: GLuint,
+    ao_fog_layered: Option<GLuint>,
     shadow_instanced: Option<GLuint>,
     mesh_instanced: Option<GLuint>,
     fluid: Option<GLuint>,
     ghost: Option<GLuint>,
     vfx: Option<GLuint>,
+    vfx_full: Option<GLuint>,
     ssgi: Option<GLuint>,
     ssr: Option<GLuint>,
     volumetric: Option<GLuint>,
@@ -379,7 +452,8 @@ impl Programs {
         let mesh_fs = shaders::mesh_fs();
         let shadow = gl.compile_program(shaders::SHADOW_VS, shaders::SHADOW_FS)?;
         let backdrop_floor = gl.compile_program(shaders::FULLSCREEN_VS, &bf_fs)?;
-        let mesh = gl.compile_program(shaders::MESH_VS, &mesh_fs)?;
+        let mesh_vs = super::with_depth_glsl(shaders::MESH_VS, gl.depth_mode());
+        let mesh = gl.compile_program(&mesh_vs, &mesh_fs)?;
         let resolve = gl.compile_program(shaders::FULLSCREEN_VS, shaders::RESOLVE_FS)?;
         let ao_fog = gl.compile_program(shaders::FULLSCREEN_VS, shaders::AO_FOG_FS)?;
         let bloom_extract =
@@ -396,11 +470,13 @@ impl Programs {
             bloom_extract,
             bloom_blur,
             tonemap_grade,
+            ao_fog_layered: None,
             shadow_instanced: None,
             mesh_instanced: None,
             fluid: None,
             ghost: None,
             vfx: None,
+            vfx_full: None,
             ssgi: None,
             ssr: None,
             volumetric: None,
@@ -419,6 +495,13 @@ impl Programs {
         })
     }
 
+    fn ao_fog_layered(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        if let Some(id) = self.ao_fog_layered {
+            return Ok(id);
+        }
+        let fs = shaders::ao_fog_layered_fs();
+        lazy_prog(&mut self.ao_fog_layered, gl, shaders::FULLSCREEN_VS, &fs)
+    }
     fn shadow_instanced(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(
             &mut self.shadow_instanced,
@@ -432,12 +515,8 @@ impl Programs {
             return Ok(id);
         }
         let fs = shaders::mesh_fs();
-        lazy_prog(
-            &mut self.mesh_instanced,
-            gl,
-            shaders::MESH_INSTANCED_VS,
-            &fs,
-        )
+        let vs = super::with_depth_glsl(shaders::MESH_INSTANCED_VS, gl.depth_mode());
+        lazy_prog(&mut self.mesh_instanced, gl, &vs, &fs)
     }
     fn fluid(&mut self, gl: &Gl) -> Result<GLuint, String> {
         if let Some(id) = self.fluid {
@@ -449,12 +528,16 @@ impl Programs {
     fn ghost(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(&mut self.ghost, gl, shaders::GHOST_VS, shaders::GHOST_FS)
     }
-    fn vfx(&mut self, gl: &Gl) -> Result<GLuint, String> {
-        if let Some(id) = self.vfx {
+    fn vfx(&mut self, gl: &Gl, program: shaders::VfxProgram) -> Result<GLuint, String> {
+        let slot = match program {
+            shaders::VfxProgram::Base => &mut self.vfx,
+            shaders::VfxProgram::Full => &mut self.vfx_full,
+        };
+        if let Some(id) = *slot {
             return Ok(id);
         }
-        let fs = shaders::vfx_fs();
-        lazy_prog(&mut self.vfx, gl, shaders::VFX_VS, &fs)
+        let fs = shaders::vfx_fs(program);
+        lazy_prog(slot, gl, shaders::VFX_VS, &fs)
     }
     fn ssgi(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(&mut self.ssgi, gl, shaders::FULLSCREEN_VS, shaders::SSGI_FS)
@@ -554,7 +637,8 @@ impl Programs {
             return Ok(id);
         }
         let fs = shaders::shell_scene_fs();
-        lazy_prog(&mut self.shell_scene, gl, shaders::SHELL_SCENE_VS, &fs)
+        let vs = super::with_depth_glsl(shaders::SHELL_SCENE_VS, gl.depth_mode());
+        lazy_prog(&mut self.shell_scene, gl, &vs, &fs)
     }
 
     fn destroy(&mut self, gl: &Gl) {
@@ -567,11 +651,13 @@ impl Programs {
         gl.delete_program(self.bloom_blur);
         gl.delete_program(self.tonemap_grade);
         for opt in [
+            &mut self.ao_fog_layered,
             &mut self.shadow_instanced,
             &mut self.mesh_instanced,
             &mut self.fluid,
             &mut self.ghost,
             &mut self.vfx,
+            &mut self.vfx_full,
             &mut self.ssgi,
             &mut self.ssr,
             &mut self.volumetric,
@@ -612,6 +698,8 @@ struct Targets {
     bloom_tmp_tex: [GLuint; 4],
     ldr_fbo: GLuint,
     ldr_tex: GLuint,
+    /// Second display picture (fbo, tex) for screen passes; made by the first shot that has them.
+    ldr2: Option<(GLuint, GLuint)>,
     out_fbo: GLuint,
     out_tex: GLuint,
     dir_shadow_size: usize,
@@ -664,6 +752,10 @@ impl Targets {
         }
         gl.delete_framebuffer(self.ldr_fbo);
         gl.delete_texture(self.ldr_tex);
+        if let Some((f, t)) = self.ldr2.take() {
+            gl.delete_framebuffer(f);
+            gl.delete_texture(t);
+        }
         gl.delete_framebuffer(self.out_fbo);
         gl.delete_texture(self.out_tex);
         gl.delete_framebuffer(self.dir_shadow_fbo);
@@ -704,7 +796,7 @@ impl Targets {
             let depth = if with_depth {
                 let d = Self::new_tex_2d(
                     gl,
-                    GL_DEPTH_COMPONENT24,
+                    GL_DEPTH_COMPONENT32F,
                     tw,
                     th,
                     GL_DEPTH_COMPONENT,
@@ -771,17 +863,8 @@ impl Targets {
             }
         }
 
-        let make_rgba8 = |tw: usize, th: usize| -> Result<(GLuint, GLuint), String> {
-            let f = gl.gen_framebuffer();
-            let t = Self::new_tex_2d(gl, GL_RGBA8, tw, th, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR);
-            gl.bind_framebuffer(f);
-            gl.fbo_tex_2d(GL_COLOR_ATTACHMENT0, t);
-            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
-            gl.check_framebuffer()?;
-            Ok((f, t))
-        };
-        let (ldr_fbo, ldr_tex) = make_rgba8(w, h)?;
-        let (out_fbo, out_tex) = make_rgba8(w, h)?;
+        let (ldr_fbo, ldr_tex) = Self::rgba8(gl, w, h)?;
+        let (out_fbo, out_tex) = Self::rgba8(gl, w, h)?;
 
         let dir_shadow_size = dir_sz.max(32);
         let dir_shadow_fbo = gl.gen_framebuffer();
@@ -801,31 +884,8 @@ impl Targets {
         gl.check_framebuffer()?;
 
         let local_shadow_size = local_sz.max(64);
-        let local_shadow_fbo = gl.gen_framebuffer();
-        let local_shadow_tex = gl.gen_texture();
-        gl.bind_texture(GL_TEXTURE_2D_ARRAY, local_shadow_tex);
-        unsafe {
-            gl.tex_image_3d(
-                GL_TEXTURE_2D_ARRAY,
-                0,
-                GL_DEPTH_COMPONENT32F,
-                local_shadow_size,
-                local_shadow_size,
-                32,
-                GL_DEPTH_COMPONENT,
-                GL_FLOAT,
-                null(),
-            );
-        }
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl.bind_framebuffer(local_shadow_fbo);
-        gl.fbo_tex_layer(GL_DEPTH_ATTACHMENT, local_shadow_tex, 0);
-        gl.draw_buffers(&[GL_NONE]);
-        gl.read_buffer(GL_NONE);
-        gl.check_framebuffer()?;
+        let (local_shadow_fbo, local_shadow_tex) =
+            Self::local_shadow_array(gl, local_shadow_size)?;
 
         gl.bind_framebuffer(0);
         Ok(Self {
@@ -845,6 +905,7 @@ impl Targets {
             bloom_tmp_tex,
             ldr_fbo,
             ldr_tex,
+            ldr2: None,
             out_fbo,
             out_tex,
             dir_shadow_size,
@@ -854,6 +915,61 @@ impl Targets {
             local_shadow_fbo,
             local_shadow_tex,
         })
+    }
+
+    /// An RGBA8 colour target (fbo, tex) of `w` x `h`, LINEAR, CLAMP.
+    fn rgba8(gl: &Gl, w: usize, h: usize) -> Result<(GLuint, GLuint), String> {
+        let f = gl.gen_framebuffer();
+        let t = Self::new_tex_2d(gl, GL_RGBA8, w, h, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR);
+        gl.bind_framebuffer(f);
+        gl.fbo_tex_2d(GL_COLOR_ATTACHMENT0, t);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        gl.check_framebuffer()?;
+        Ok((f, t))
+    }
+
+    /// FBO and `MAX_SHADOW_LAYERS`-layer depth array of `size`² texels for the local shadow maps.
+    fn local_shadow_array(gl: &Gl, size: usize) -> Result<(GLuint, GLuint), String> {
+        let fbo = gl.gen_framebuffer();
+        let tex = gl.gen_texture();
+        gl.bind_texture(GL_TEXTURE_2D_ARRAY, tex);
+        unsafe {
+            gl.tex_image_3d(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_DEPTH_COMPONENT32F,
+                size,
+                size,
+                shaders::MAX_SHADOW_LAYERS,
+                GL_DEPTH_COMPONENT,
+                GL_FLOAT,
+                null(),
+            );
+        }
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.tex_param_i(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl.bind_framebuffer(fbo);
+        gl.fbo_tex_layer(GL_DEPTH_ATTACHMENT, tex, 0);
+        gl.draw_buffers(&[GL_NONE]);
+        gl.read_buffer(GL_NONE);
+        gl.check_framebuffer()?;
+        Ok((fbo, tex))
+    }
+
+    /// Reallocates the local shadow array when a light asks for more than `local_shadow_size`
+    /// texels per side; it never shrinks, like the directional map.
+    fn grow_local_shadow(&mut self, gl: &Gl, size: usize) -> Result<(), String> {
+        if size <= self.local_shadow_size {
+            return Ok(());
+        }
+        let (fbo, tex) = Self::local_shadow_array(gl, size)?;
+        gl.delete_framebuffer(self.local_shadow_fbo);
+        gl.delete_texture(self.local_shadow_tex);
+        (self.local_shadow_fbo, self.local_shadow_tex, self.local_shadow_size) = (fbo, tex, size);
+        gl.bind_framebuffer(0);
+        Ok(())
     }
 }
 
@@ -874,6 +990,14 @@ struct UploadedMesh {
     paint: Option<GpuPaintDesc>,
     double_sided: bool,
     node: usize,
+    /// Buffer bytes, charged to the resident budget when cached.
+    gpu_bytes: usize,
+}
+
+/// One cached GPU asset of `WorkerState::resident`.
+enum Resident {
+    Mesh(UploadedMesh),
+    Tex(GLuint),
 }
 
 struct UploadedInstanceGroup {
@@ -888,20 +1012,12 @@ struct UploadedInstanceGroup {
 }
 
 struct ActiveShot {
-    setup: GpuShotSetup,
+    setup: Arc<GpuShotSetup>,
     meshes: Vec<UploadedMesh>,
     inst_groups: Vec<UploadedInstanceGroup>,
     gltf_tex: BTreeMap<(usize, usize), (GLuint, bool)>, // (texture, resident-owned)
     vfx_tex: BTreeMap<usize, GLuint>,
-    custom_progs: BTreeMap<
-        (usize, usize),
-        (
-            GLuint,
-            CustomBlend,
-            bool,
-            BTreeMap<String, CustomUniformVal>,
-        ),
-    >,
+    custom_progs: BTreeMap<(usize, usize), CustomProg>,
     fluid_tex: GLuint,
     backdrop_tex: GLuint,
     env_tex: GLuint,
@@ -911,13 +1027,105 @@ struct ActiveShot {
     cloud_noise_tex: GLuint,
     last_lights: Option<GpuLightsConfig>,
     env_max_lod: f32,
-    pending: VecDeque<(usize, usize, bool)>, // (frame_idx, pbo_idx, is_impact_flash)
+    pending: VecDeque<PendingFrame>,
     pbo_idx: usize,
     ext_passes: Vec<Box<dyn crate::ext::GpuRenderPassState>>,
     /// Reduced-res targets: `vol_ext` (sw x sh) for opted-in PostVfx passes, `vol_post` (w x h)
     /// for the local-light scatter pass. `None` at `volumetric_scale == 1.0`.
     vol_ext: Option<VolumetricTargets>,
     vol_post: Option<VolumetricTargets>,
+    screen: ScreenRes,
+}
+
+/// GL state of `GpuShotSetup::screen_shaders`: one program and the `textures` per pass (0 = slot
+/// not given), and the `screen_pictures` of `ScreenTo::Image`.
+#[derive(Default)]
+struct ScreenRes {
+    progs: Vec<GLuint>,
+    tex: Vec<[GLuint; 4]>,
+    pictures: Vec<GLuint>,
+}
+
+impl ScreenRes {
+    /// Compiles every pass and uploads its images; on an error frees what it made.
+    fn load(gl: &Gl, setup: &GpuShotSetup) -> R<Self> {
+        let mut res = Self::default();
+        if let Err(e) = res.fill(gl, setup) {
+            res.destroy(gl);
+            return Err(e);
+        }
+        Ok(res)
+    }
+
+    fn fill(&mut self, gl: &Gl, setup: &GpuShotSetup) -> R<()> {
+        // decoded at full size, top row first: t = 0 is the top of the image
+        let image = |path: &str, wrap: usize| -> R<GLuint> {
+            let bytes = std::fs::read(path).map_err(|e| format!("screen_shaders '{path}': {e}"))?;
+            let Some(img) = crate::img_decode::decode_image_rgba(&bytes, 0)? else {
+                return fail(&format!("screen_shaders '{path}': not a PNG or JPEG image"));
+            };
+            Ok(WorkerState::upload_rgba_tex(
+                gl,
+                img.w,
+                img.h,
+                &img.rgba,
+                [wrap, wrap],
+            ))
+        };
+        for (i, spec) in setup.screen_shaders.iter().enumerate() {
+            let (fs, start) = crate::screen_shader::build_screen_fs(spec);
+            let prog = gl
+                .compile_program(shaders::FULLSCREEN_VS, &fs)
+                .map_err(|e| {
+                    format!(
+                        "screen_shaders.{i} '{}': {}",
+                        spec.name,
+                        shaders::user_glsl_lines(&e, start, spec.source.lines().count())
+                    )
+                })?;
+            self.progs.push(prog);
+            self.tex.push([0; 4]);
+            for (slot, path) in spec.textures.iter().enumerate() {
+                if let Some(p) = path {
+                    self.tex[i][slot] = image(p.as_str(), 10497)?;
+                }
+            }
+        }
+        for p in &setup.screen_pictures {
+            self.pictures.push(image(p.as_str(), 33071)?);
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self, gl: &Gl) {
+        for p in self.progs.drain(..) {
+            gl.delete_program(p);
+        }
+        for t in self.tex.drain(..).flatten().chain(self.pictures.drain(..)) {
+            if t != 0 {
+                gl.delete_texture(t);
+            }
+        }
+    }
+}
+
+/// A stream frame read back into PBO `pbo`, collected two frames later.
+struct PendingFrame {
+    frame: usize,
+    pbo: usize,
+    is_impact_flash: bool,
+    measure: bool,
+    /// `overlay::vfx_pass` queries of the frame and their emitters.
+    frags: Vec<(GLuint, u32)>,
+}
+
+/// A compiled custom_shader program of `ActiveShot::custom_progs`.
+struct CustomProg {
+    prog: GLuint,
+    /// The prelude "Opt-in lighting" group is in: the lighting uniforms are bound per draw.
+    lit: bool,
+    /// Index into `GpuShotSetup::custom_shaders`.
+    spec: usize,
 }
 
 mod geometry;
@@ -977,6 +1185,8 @@ struct FrameCtx<'a> {
     dyn_vao: GLuint,
     dyn_vbo: GLuint,
     dyn_ebo: GLuint,
+    vfx_vao: GLuint,
+    vfx_vbo: GLuint,
     dir_shadow: Option<DirShadow>,
     env_max_lod: f32,
     ll: LocalLightUniforms,
@@ -990,7 +1200,7 @@ impl FrameCtx<'_> {
     fn bind_lighting(&self, prog: GLuint) {
         let (gl, input, setup) = (self.gl, self.input, &self.shot.setup);
         let film = &setup.film;
-        WorkerState::set_view_uniforms(gl, prog, &input.view, setup.sw, setup.sh, input.view.focal);
+        WorkerState::set_view_uniforms(gl, prog, input, setup.sw, setup.sh);
         gl.u1i(prog, "u_pbr", i32::from(film.pbr));
         gl.u1i(prog, "u_shading_toon", i32::from(film.shading_toon));
         gl.u1i(
@@ -1044,13 +1254,17 @@ struct WorkerState {
     dyn_vao: GLuint,
     dyn_vbo: GLuint,
     dyn_ebo: GLuint,
+    vfx_vao: GLuint,
+    vfx_vbo: GLuint,
+    /// Free `GL_SAMPLES_PASSED` queries (I12).
+    queries: Vec<GLuint>,
     pbos: [GLuint; 3],
     pbo_bytes: usize,
     targets: Option<Targets>,
     cloud_noise_3d: Option<GLuint>,
     shot: Option<ActiveShot>,
-    resident_meshes: ResidentGpuStore<UploadedMesh>,
-    resident_tex: ResidentGpuStore<GLuint>,
+    resident: ResidentGpuStore<Resident>,
+    max_tex_size: usize,
 }
 
 impl WorkerState {
@@ -1115,15 +1329,14 @@ impl WorkerState {
         let mut trailing = Vec::new();
         if let Some(mut s) = self.shot.take() {
             if !s.pending.is_empty() {
-                let bytes = s.setup.w * s.setup.h * 4;
                 self.gl.finish();
-                while let Some((f_idx, pbo_i, flash)) = s.pending.pop_front() {
-                    let mut raw = vec![0u8; bytes];
-                    self.gl.bind_buffer(GL_PIXEL_PACK_BUFFER, self.pbos[pbo_i]);
-                    self.gl
-                        .get_buffer_sub_data(GL_PIXEL_PACK_BUFFER, 0, &mut raw);
-                    trailing.push(GpuFrameOutput::from_raw_rgba(
-                        f_idx, s.setup.w, s.setup.h, raw, flash,
+                while let Some(p) = s.pending.pop_front() {
+                    trailing.push(readback::collect(
+                        &self.gl,
+                        &self.pbos,
+                        &mut self.queries,
+                        (s.setup.w, s.setup.h),
+                        p,
                     ));
                 }
                 self.gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -1145,8 +1358,8 @@ impl WorkerState {
             for t in s.vfx_tex.into_values() {
                 self.gl.delete_texture(t);
             }
-            for (prog, _, _, _) in s.custom_progs.into_values() {
-                self.gl.delete_program(prog);
+            for cp in s.custom_progs.into_values() {
+                self.gl.delete_program(cp.prog);
             }
             self.gl.delete_texture(s.fluid_tex);
             self.gl.delete_texture(s.backdrop_tex);
@@ -1163,8 +1376,30 @@ impl WorkerState {
             for vt in s.vol_ext.iter().chain(&s.vol_post) {
                 vt.destroy(&self.gl);
             }
+            s.screen.destroy(&self.gl);
         }
+        // No shot draws now, so resident assets idle past FORMFRAME_CACHE_TTL_S, changed on disk,
+        // or least recently used past the byte budget can be freed.
+        // shortcut: an idle daemon keeps them until the next shot ends or begins.
+        let mut dropped = self
+            .resident
+            .evict(std::time::Instant::now(), resident_cache::cache_ttl());
+        dropped.extend(
+            self.resident
+                .trim(crate::system::cache_budget().gpu_resident),
+        );
+        for r in dropped {
+            Self::release(&self.gl, r);
+        }
+        self.resident.publish();
         Ok(trailing)
+    }
+
+    fn release(gl: &Gl, r: Resident) {
+        match r {
+            Resident::Mesh(m) => Self::free_mesh(gl, &m),
+            Resident::Tex(t) => gl.delete_texture(t),
+        }
     }
 
     fn ensure_cloud_noise_3d(&mut self) -> GLuint {
@@ -1313,42 +1548,56 @@ impl WorkerState {
             paint: sm.paint,
             double_sided: sm.double_sided,
             node: sm.node,
+            // pos+normal and uv0+uv1 per vertex, optional colour and shell data, index + blend index
+            gpu_bytes: n_verts * (24 + 16)
+                + if color_vbo != 0 { n_verts * 16 } else { 0 }
+                + if shell_vbo != 0 { n_verts * 32 } else { 0 }
+                + sm.indices.len() * 8,
         }
     }
 
-    fn begin_shot(&mut self, setup: GpuShotSetup) -> R<()> {
+    fn begin_shot(&mut self, setup: Arc<GpuShotSetup>) -> R<()> {
         let _ = self.end_shot();
+        if setup.film.shadow > self.max_tex_size {
+            return fail(&format!(
+                "shadow_size: got {}, above this GPU's max texture size {} px per side",
+                setup.film.shadow, self.max_tex_size
+            ));
+        }
         self.ensure_targets(setup.w, setup.h, setup.ss, setup.film.shadow)?;
         if setup.stream_readback {
             self.ensure_pbo_size(setup.w * setup.h * 4);
         }
+        if !setup.screen_shaders.is_empty()
+            && let Some(t) = self.targets.as_mut()
+            && t.ldr2.is_none()
+        {
+            t.ldr2 = Some(Targets::rgba8(&self.gl, setup.w, setup.h)?);
+            self.gl.bind_framebuffer(0);
+        }
+        let mut screen = ScreenRes::load(&self.gl, &setup)?;
 
-        // GL-thread eviction of resident assets idle past FORMFRAME_CACHE_TTL_S or changed on disk.
-        // shortcut: runs only when a shot begins; an idle daemon keeps VRAM until the next shot.
         let now = std::time::Instant::now();
-        let ttl = resident_cache::cache_ttl();
-        for m in self.resident_meshes.evict(now, ttl) {
-            Self::free_mesh(&self.gl, &m);
-        }
-        for t in self.resident_tex.evict(now, ttl) {
-            self.gl.delete_texture(t);
-        }
-
         let mut gltf_tex = BTreeMap::new();
         for (actor_idx, tex_id, w, h, rgba, key) in &setup.gltf_textures {
             let upload = |gl: &Gl| Self::upload_rgba_tex(gl, *w, *h, rgba, [10497, 10497]);
             let entry = match key {
                 None => (upload(&self.gl), false),
-                Some(k) => match self.resident_tex.get(k, now) {
-                    Some(&t) => {
+                Some(k) => match self.resident.get(k, now) {
+                    Some(&Resident::Tex(t)) => {
                         resident_cache::record_hit();
                         (t, true)
                     }
-                    None => {
+                    _ => {
                         resident_cache::record_upload();
                         let t = upload(&self.gl);
-                        for old in self.resident_tex.insert(k.clone(), t, now) {
-                            self.gl.delete_texture(old);
+                        // RGBA8, no mipmaps
+                        let bytes = w * h * 4;
+                        for old in self
+                            .resident
+                            .insert(k.clone(), Resident::Tex(t), bytes, now)
+                        {
+                            Self::release(&self.gl, old);
                         }
                         (t, true)
                     }
@@ -1408,7 +1657,7 @@ impl WorkerState {
                 meshes.push(Self::upload_static_mesh(&self.gl, sm, 0));
                 continue;
             };
-            if let Some(um) = self.resident_meshes.get(key, now) {
+            if let Some(Resident::Mesh(um)) = self.resident.get(key, now) {
                 resident_cache::record_hit();
                 // geometry is fingerprinted into the key; paint is per-shot metadata
                 meshes.push(UploadedMesh {
@@ -1422,8 +1671,12 @@ impl WorkerState {
                 resident: true,
                 ..Self::upload_static_mesh(&self.gl, sm, 0)
             };
-            for old in self.resident_meshes.insert(key.clone(), um.clone(), now) {
-                Self::free_mesh(&self.gl, &old);
+            let bytes = um.gpu_bytes;
+            for old in self
+                .resident
+                .insert(key.clone(), Resident::Mesh(um.clone()), bytes, now)
+            {
+                Self::release(&self.gl, old);
             }
             meshes.push(um);
         }
@@ -1494,18 +1747,32 @@ impl WorkerState {
         }
 
         let mut custom_progs = BTreeMap::new();
-        for (actor_idx, sidx, spec) in &setup.custom_shaders {
-            let (fs_src, user_line) = shaders::build_custom_mesh_fs(spec);
-            match self.gl.compile_program(shaders::MESH_VS, &fs_src) {
+        // instanced meshes have no custom_shader draw (shot/renderer.rs reports it): nothing to compile
+        let instanced: Vec<usize> = setup
+            .instance_groups
+            .iter()
+            .flat_map(|ig| ig.meshes.iter().map(|m| m.actor_idx))
+            .collect();
+        for (spec_idx, (actor_idx, sidx, spec)) in setup.custom_shaders.iter().enumerate() {
+            if instanced.contains(actor_idx) {
+                continue;
+            }
+            let (fs_src, user_line, lit) = shaders::build_custom_mesh_fs(spec);
+            let vs_src = super::with_depth_glsl(shaders::MESH_VS, self.gl.depth_mode());
+            match self.gl.compile_program(&vs_src, &fs_src) {
                 Ok(prog) => {
                     custom_progs.insert(
                         (*actor_idx, *sidx),
-                        (prog, spec.blend, spec.depth_write, spec.uniforms.clone()),
+                        CustomProg {
+                            prog,
+                            lit,
+                            spec: spec_idx,
+                        },
                     );
                 }
                 Err(e) => {
-                    for (prog, _, _, _) in custom_progs.into_values() {
-                        self.gl.delete_program(prog);
+                    for cp in custom_progs.into_values() {
+                        self.gl.delete_program(cp.prog);
                     }
                     for m in meshes {
                         Self::delete_uploaded_mesh(&self.gl, m);
@@ -1527,17 +1794,17 @@ impl WorkerState {
                     self.gl.delete_texture(fluid_tex);
                     self.gl.delete_texture(backdrop_tex);
                     self.gl.delete_texture(env_tex);
+                    screen.destroy(&self.gl);
                     return fail(&format!(
-                        "custom_shader '{}' (user code starts at expanded line {}): {e}",
-                        spec.source_path, user_line
+                        "custom_shader '{}': {}",
+                        spec.source_path,
+                        shaders::user_glsl_lines(&e, user_line, spec.source.lines().count())
                     ));
                 }
             }
         }
 
-        let use_vol_sky = setup.film.atmosphere.is_some()
-            && !setup.film.transparent
-            && setup.film.backdrop_rgba.is_none();
+        let use_vol_sky = setup.film.background_source == crate::film::BackgroundSource::Atmosphere;
         let (vol_sky_fbo, vol_sky_tex) = if use_vol_sky {
             let t = Targets::new_tex_2d(
                 &self.gl, GL_RGBA16F, 1024, 512, GL_RGBA, GL_FLOAT, GL_LINEAR,
@@ -1597,29 +1864,29 @@ impl WorkerState {
             ext_passes,
             vol_ext,
             vol_post,
+            screen,
         });
         Ok(())
     }
 
-    fn set_view_uniforms(
-        gl: &Gl,
-        prog: GLuint,
-        view: &crate::render_types::View,
-        w: usize,
-        h: usize,
-        focal: f64,
-    ) {
-        gl.u3f(prog, "u_view_eye", view.eye.a().map(|v| v as f32));
+    fn set_view_uniforms(gl: &Gl, prog: GLuint, input: &GpuFrameInput, w: usize, h: usize) {
+        let view = &input.view;
+        gl.u3f(
+            prog,
+            "u_view_eye",
+            (view.eye - input.origin).a().map(|v| v as f32),
+        );
+        gl.u3f(prog, "u_render_origin", input.origin.a().map(|v| v as f32));
         gl.u3f(prog, "u_view_right", view.right.a().map(|v| v as f32));
         gl.u3f(prog, "u_view_up", view.up.a().map(|v| v as f32));
         gl.u3f(prog, "u_view_back", view.back.a().map(|v| v as f32));
-        gl.u1f(prog, "u_view_focal", focal as f32);
+        gl.u1f(prog, "u_view_focal", view.focal as f32);
         gl.u2f(prog, "u_view_size", [w as f32, h as f32]);
         gl.u1i(prog, "u_view_ortho", i32::from(view.ortho));
         gl.u1f(
             prog,
             "u_view_near",
-            view.near.max(crate::render_types::NEAR) as f32,
+            gl.depth_mode().near(view.near, view.range[1]),
         );
         gl.u2f(
             prog,
@@ -1642,6 +1909,23 @@ impl WorkerState {
         shot: &mut ActiveShot,
         input: GpuFrameInput,
     ) -> R<Option<GpuFrameOutput>> {
+        if let Some(fl) = input.fluids.iter().find(|fl| fl.gas_n > self.max_tex_size) {
+            return fail(&format!(
+                "vfx_fluid_2d gas_n: got {}, above this GPU's max texture size {} px per side (uploaded as a gas_n x gas_n texture)",
+                fl.gas_n, self.max_tex_size
+            ));
+        }
+        let shadow_starts = lighting::shadow_layer_starts(&input.local_lights, shot.setup.film.pbr);
+        let shadow_size = input
+            .local_lights
+            .iter()
+            .zip(&shadow_starts)
+            .filter(|(_, s)| s.is_some())
+            .map(|(l, _)| l.shadow_size)
+            .max();
+        if let (Some(t), Some(size)) = (self.targets.as_mut(), shadow_size) {
+            t.grow_local_shadow(&self.gl, size)?;
+        }
         let gl = &self.gl;
         let progs = &mut self.progs;
         let targets = self.targets.as_ref().ok_or("missing GPU targets")?;
@@ -1654,8 +1938,15 @@ impl WorkerState {
         lighting::upload_env_mips(gl, shot, &input);
         let env_max_lod = shot.env_max_lod;
         let dir_shadow = lighting::dir_shadow_pass(gl, progs, targets, shot, &input, &mut slots)?;
-        let (ls, ll_shadow_start) =
-            lighting::local_shadow_pass(gl, progs, targets, shot, &input, &mut slots);
+        let (ls, ll_shadow_start) = lighting::local_shadow_pass(
+            gl,
+            progs,
+            targets,
+            shot,
+            &input,
+            &mut slots,
+            &shadow_starts,
+        );
         let ll = lighting::local_light_uniforms(&input, &ll_shadow_start);
         let (use_vol_sky, sky_tonemapped) =
             geometry::bake_vol_sky(gl, progs, shot, &input, self.empty_vao)?;
@@ -1669,6 +1960,8 @@ impl WorkerState {
             dyn_vao: self.dyn_vao,
             dyn_vbo: self.dyn_vbo,
             dyn_ebo: self.dyn_ebo,
+            vfx_vao: self.vfx_vao,
+            vfx_vbo: self.vfx_vbo,
             dir_shadow,
             env_max_lod,
             ll,
@@ -1679,16 +1972,31 @@ impl WorkerState {
         geometry::backdrop_floor_pass(&f, progs);
         let ext_view = overlay::ext_view_uniforms(&f);
         overlay::ext_pre_opaque(&f, &ext_view);
-        geometry::opaque_pass(&f, progs, &mut slots)?;
-        geometry::blend_pass(&f, progs.mesh, &mut slots);
+        // clip control is global GL state: scene geometry only, left off on every exit
+        gl.scene_clip(true);
+        let geometry = geometry::opaque_pass(&f, progs, &mut slots)
+            .map(|()| geometry::blend_pass(&f, progs.mesh, &mut slots));
+        gl.scene_clip(false);
+        geometry?;
         overlay::fluid_pass(&f, progs)?;
         overlay::ghost_pass(&f, progs)?;
-        overlay::vfx_pass(&f, progs)?;
+        // shortcut: a later pass failing leaks these queries; repool them if that gets common
+        let frags = overlay::vfx_pass(&f, progs, &mut self.queries)?;
         let depth_src = overlay::depth_source(&f);
         overlay::ext_post_vfx(&f, &ext_view, &depth_src);
         let rts = post::resolve_pass(&f, progs);
         post::post_pass(&f, progs, &rts, &depth_src)?;
-        readback::readback_pass(gl, targets, &self.pbos, progs, shot, &input, rts)
+        readback::readback_pass(
+            gl,
+            targets,
+            &self.pbos,
+            &mut self.queries,
+            progs,
+            shot,
+            &input,
+            rts,
+            frags,
+        )
     }
 }
 
@@ -1698,12 +2006,18 @@ fn unpack_readback_rgba(
     h: usize,
     raw: &[u8],
     is_impact_flash: bool,
+    measure: bool,
 ) -> GpuFrameOutput {
     let n = w * h;
     let mut rgb = vec![0u8; n * 3];
     let mut hero_mask = vec![0u8; n];
     let mut vfx_cover = vec![0u8; n];
     let mut z_nonzero = vec![0.0f32; n];
+    let slots = if measure {
+        raw.as_chunks::<4>().0.iter().map(|px| px[3] & 31).collect()
+    } else {
+        Vec::new()
+    };
     for (i, (px, rgb_out)) in raw
         .as_chunks::<4>()
         .0
@@ -1726,6 +2040,8 @@ fn unpack_readback_rgba(
         vfx_cover,
         z_nonzero,
         is_impact_flash,
+        slots,
+        emitter_frags: Vec::new(),
         raw_rgba: None,
     }
 }
@@ -1760,6 +2076,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             let dyn_vao = gl.gen_vao();
             let dyn_vbo = gl.gen_buffer();
             let dyn_ebo = gl.gen_buffer();
+            let vfx_vao = gl.gen_vao();
+            let vfx_vbo = gl.gen_buffer();
+            overlay::vfx_vertex_layout(&gl, vfx_vao, vfx_vbo);
             let pbos = [gl.gen_buffer(), gl.gen_buffer(), gl.gen_buffer()];
             let mut state = WorkerState {
                 gl,
@@ -1769,13 +2088,16 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 dyn_vao,
                 dyn_vbo,
                 dyn_ebo,
+                vfx_vao,
+                vfx_vbo,
+                queries: Vec::new(),
                 pbos,
                 pbo_bytes: 0,
                 targets: None,
                 cloud_noise_3d: None,
                 shot: None,
-                resident_meshes: ResidentGpuStore::default(),
-                resident_tex: ResidentGpuStore::default(),
+                resident: ResidentGpuStore::default(),
+                max_tex_size: caps.max_tex_size,
             };
             let _ = init_tx.send(Ok(()));
 
@@ -1785,7 +2107,7 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                         let _ = reply.send(Ok(caps.clone()));
                     }
                     WorkerCmd::BeginShot(setup, reply) => {
-                        let _ = reply.send(state.begin_shot(*setup));
+                        let _ = reply.send(state.begin_shot(setup));
                     }
                     WorkerCmd::RenderFrame(frame, reply) => {
                         let _ = reply.send(state.render_frame(*frame));
@@ -1796,11 +2118,8 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 }
             }
             let _ = state.end_shot();
-            for m in state.resident_meshes.drain() {
-                WorkerState::free_mesh(&state.gl, &m);
-            }
-            for t in state.resident_tex.drain() {
-                state.gl.delete_texture(t);
+            for r in state.resident.drain() {
+                WorkerState::release(&state.gl, r);
             }
             if let Some(mut t) = state.targets.take() {
                 t.destroy(&state.gl);
@@ -1813,6 +2132,11 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             state.gl.delete_vao(state.dyn_vao);
             state.gl.delete_buffer(state.dyn_vbo);
             state.gl.delete_buffer(state.dyn_ebo);
+            state.gl.delete_vao(state.vfx_vao);
+            state.gl.delete_buffer(state.vfx_vbo);
+            for &q in &state.queries {
+                state.gl.delete_query(q);
+            }
             for p in state.pbos {
                 state.gl.delete_buffer(p);
             }
@@ -1843,58 +2167,93 @@ pub(crate) fn probe() -> Result<GpuCaps, String> {
         .map_err(|_| "GPU probe response dropped".to_string())?
 }
 
-pub(crate) struct GpuSession {
+/// One shot on the GPU worker while its request holds `lease`. A heavy shot lends the GPU to
+/// waiting light requests between frames: it collects its frames still on the GPU, ends the shot
+/// and begins it again from the same setup afterwards. A frame depends only on that setup and its
+/// own input (environment, sky bake, paint overrides and extension draws are rebuilt from them),
+/// so the frames come out as without the pause.
+pub(crate) struct GpuSession<'l> {
     tx: mpsc::SyncSender<WorkerCmd>,
+    setup: Arc<GpuShotSetup>,
+    lease: &'l super::GpuLease,
     in_flight: VecDeque<mpsc::Receiver<R<Option<GpuFrameOutput>>>>,
+    /// Frames sent since `BeginShot`; the GPU is lent only after one, so the shot always advances.
+    since_begin: usize,
     active: bool,
 }
 
-impl GpuSession {
-    pub(crate) fn start(setup: GpuShotSetup) -> R<Self> {
+impl<'l> GpuSession<'l> {
+    pub(crate) fn start(setup: GpuShotSetup, lease: &'l super::GpuLease) -> R<Self> {
         let w = worker().map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        w.tx.send(WorkerCmd::BeginShot(Box::new(setup), reply_tx))
-            .map_err(|_| "GPU worker channel closed")?;
-        reply_rx.recv().map_err(|_| "GPU init response lost")??;
-        Ok(Self {
+        let mut session = Self {
             tx: w.tx.clone(),
+            setup: Arc::new(setup),
+            lease,
             in_flight: VecDeque::new(),
-            active: true,
-        })
+            since_begin: 0,
+            active: false,
+        };
+        session.begin()?;
+        Ok(session)
     }
 
-    pub(crate) fn submit_frame(&mut self, frame: GpuFrameInput) -> R<Option<GpuFrameOutput>> {
+    fn begin(&mut self) -> R<()> {
+        self.lease.activate();
+        self.active = true;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(WorkerCmd::RenderFrame(Box::new(frame), reply_tx))
+            .send(WorkerCmd::BeginShot(self.setup.clone(), reply_tx))
             .map_err(|_| "GPU worker channel closed")?;
-        self.in_flight.push_back(reply_rx);
-        if self.in_flight.len() >= 2
-            && let Some(prev_rx) = self.in_flight.pop_front()
-        {
-            return prev_rx.recv().map_err(|_| "GPU frame response lost")?;
-        }
-        Ok(None)
+        reply_rx.recv().map_err(|_| "GPU init response lost")??;
+        self.since_begin = 0;
+        Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> R<Vec<GpuFrameOutput>> {
-        self.active = false;
+    /// Outputs of every frame still on the GPU, then the shot ends and the GPU may be lent.
+    fn end(&mut self) -> R<Vec<GpuFrameOutput>> {
         let mut out = Vec::new();
         while let Some(rx) = self.in_flight.pop_front() {
-            if let Some(frame_out) = rx.recv().map_err(|_| "GPU frame response lost")?? {
-                out.push(frame_out);
-            }
+            out.extend(rx.recv().map_err(|_| "GPU frame response lost")??);
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(WorkerCmd::EndShot(reply_tx))
             .map_err(|_| "GPU worker channel closed")?;
         out.extend(reply_rx.recv().map_err(|_| "GPU finish response lost")??);
+        self.active = false;
+        self.lease.deactivate();
         Ok(out)
+    }
+
+    /// Sends `frame`; returns the outputs that are ready, in frame order (none, one, or a few
+    /// after the GPU was lent).
+    pub(crate) fn submit_frame(&mut self, frame: GpuFrameInput) -> R<Vec<GpuFrameOutput>> {
+        GpuLocalLightConfig::report_dropped(&frame.local_lights, self.setup.film.pbr);
+        let mut out = Vec::new();
+        if self.since_begin > 0 && self.lease.wanted() {
+            out = self.end()?;
+            self.begin()?;
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(WorkerCmd::RenderFrame(Box::new(frame), reply_tx))
+            .map_err(|_| "GPU worker channel closed")?;
+        self.since_begin += 1;
+        self.in_flight.push_back(reply_rx);
+        if self.in_flight.len() >= 2
+            && let Some(prev_rx) = self.in_flight.pop_front()
+        {
+            out.extend(prev_rx.recv().map_err(|_| "GPU frame response lost")??);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn finish(mut self) -> R<Vec<GpuFrameOutput>> {
+        self.end()
     }
 }
 
-impl Drop for GpuSession {
+impl Drop for GpuSession<'_> {
     fn drop(&mut self) {
         if self.active {
             while let Some(rx) = self.in_flight.pop_front() {
@@ -1903,6 +2262,7 @@ impl Drop for GpuSession {
             let (reply_tx, reply_rx) = mpsc::channel();
             let _ = self.tx.send(WorkerCmd::EndShot(reply_tx));
             let _ = reply_rx.recv();
+            self.lease.deactivate();
         }
     }
 }

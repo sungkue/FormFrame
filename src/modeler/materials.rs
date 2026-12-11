@@ -1,6 +1,6 @@
 //! Semantic material names: one name means one look. Colors are given in sRGB and stored linear.
 use super::types::ResolvedMaterial;
-use crate::{J, R, discovery::suggest_closest, fail_hint};
+use crate::{J, R, discovery::suggest, fail_hint};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `(name, default sRGB hex, metallic, roughness, wear, nearest shot material preset)`.
@@ -96,9 +96,13 @@ fn vocab(name: &str) -> Option<&'static (&'static str, &'static str, f64, f64, f
 }
 
 fn did_you_mean<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
-    suggest_closest(query, candidates)
-        .map(|c| format!("Did you mean {c:?}? "))
-        .unwrap_or_default()
+    // up to three close names: the shared ranking puts a substring (`lacquer`) before a typo fix (`lacquer_cloth`)
+    let close: Vec<String> = suggest(query, candidates).iter().map(|c| format!("{c:?}")).collect();
+    if close.is_empty() {
+        String::new()
+    } else {
+        format!("Did you mean {}? ", close.join(", "))
+    }
 }
 
 fn unit_number(v: &J, ctx: &str, default: f64) -> R<f64> {

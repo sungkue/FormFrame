@@ -2,7 +2,7 @@ use crate::{
     R, fail,
     json::*,
     material::Materials,
-    math::{Tr, V},
+    math::{M, Q, Tr, V},
     model::{Mesh, Model},
 };
 use std::path::Path;
@@ -97,6 +97,30 @@ impl TerrainConfig {
         }
     }
 
+    /// The `terrain` fields a preset stands for (`tool preset terrain <name>`). The dunes ripple mode has no
+    /// field of its own: only `preset: "dunes"` turns it on.
+    pub(crate) fn preset_fields(name: &str) -> R<J> {
+        let c = Self::preset(name)?;
+        Ok(obj([(
+            "fields",
+            obj([
+                ("radius", J::Num(c.radius)),
+                ("rings", num(c.rings)),
+                ("sectors", num(c.sectors)),
+                ("height", J::Num(c.height)),
+                ("flat_radius", J::Num(c.flat_radius)),
+                ("base_y", J::Num(c.base_y)),
+                ("seed", J::Num(c.seed)),
+                ("ridge_power", J::Num(c.ridge_power)),
+                ("strata", J::Num(c.strata)),
+                ("snow_line", J::Num(c.snow_line.unwrap_or(0.0))),
+                ("ground_color", nums(c.ground_color)),
+                ("rock_color", nums(c.rock_color)),
+                ("bake_shadows", J::Bool(c.bake_shadows)),
+            ]),
+        )]))
+    }
+
     pub fn parse(j: &J) -> R<Option<Self>> {
         match j {
             J::Null | J::Bool(false) => Ok(None),
@@ -138,40 +162,19 @@ impl TerrainConfig {
                     cfg.snow_line = (s > 0.0).then_some(s);
                 }
                 if j["ground_color"] != J::Null {
-                    let c = j["ground_color"].numbers::<3>()?;
-                    if c.iter()
-                        .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-                    {
-                        return fail("terrain.ground_color components must be in 0..=1");
-                    }
-                    cfg.ground_color = c;
+                    cfg.ground_color = j["ground_color"].numbers::<3>()?;
                 }
                 if j["rock_color"] != J::Null {
-                    let c = j["rock_color"].numbers::<3>()?;
-                    if c.iter()
-                        .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-                    {
-                        return fail("terrain.rock_color components must be in 0..=1");
-                    }
-                    cfg.rock_color = c;
+                    cfg.rock_color = j["rock_color"].numbers::<3>()?;
                 }
                 if j["bake_shadows"] != J::Null {
                     cfg.bake_shadows = j["bake_shadows"].flag()?;
                 }
-                if !cfg.radius.is_finite()
-                    || !(10.0..=30000.0).contains(&cfg.radius)
-                    || !(12..=220).contains(&cfg.rings)
-                    || !(24..=256).contains(&cfg.sectors)
-                    || !cfg.height.is_finite()
-                    || !(0.0..=4000.0).contains(&cfg.height)
-                    || !cfg.flat_radius.is_finite()
-                    || !(0.0..=2000.0).contains(&cfg.flat_radius)
-                    || !cfg.base_y.is_finite()
-                    || !cfg.seed.is_finite()
-                    || !(1.0..=4.0).contains(&cfg.ridge_power)
-                    || !(0.0..=1.0).contains(&cfg.strata)
+                if ![cfg.radius, cfg.height, cfg.flat_radius, cfg.base_y, cfg.seed]
+                    .iter()
+                    .all(|v| v.is_finite())
                 {
-                    return fail("terrain parameter out of documented range");
+                    return fail("terrain radius, height, flat_radius, base_y and seed must be finite");
                 }
                 Ok(Some(cfg))
             }
@@ -384,7 +387,15 @@ pub fn parse_instance_groups(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(groups_j.len());
-    for g in groups_j {
+    let over = |what: String, need: usize| {
+        let mb = |b: usize| b as f64 / (1 << 20) as f64;
+        format!(
+            "{what} brings the scene to {:.0} MB, over the {:.0} MB working-memory budget; use a lighter model or raise --mem-mb",
+            mb(need),
+            mb(mem_limit)
+        )
+    };
+    for (gi, g) in groups_j.iter().enumerate() {
         let mpath = Path::new(g["model"].s()?);
         let model = load(mpath)?;
         *budget += model.footprint()
@@ -394,7 +405,10 @@ pub fn parse_instance_groups(
                 .map(|m| m.verts.len() * 64)
                 .sum::<usize>();
         if *budget > mem_limit {
-            return fail("instance group model exceeds working memory budget");
+            return fail(&over(
+                format!("instances[{gi}] model {}", mpath.display()),
+                *budget,
+            ));
         }
 
         let ov_holder = if g["material_overrides"] != J::Null {
@@ -415,7 +429,7 @@ pub fn parse_instance_groups(
             *texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
             *budget += mat.footprint();
             if *budget > mem_limit {
-                return fail("instance group textures exceed working memory budget");
+                return fail(&over(format!("instances[{gi}] textures"), *budget));
             }
             Some(mat)
         } else {
@@ -619,46 +633,17 @@ pub fn parse_instance_groups(
     Ok(out)
 }
 
+/// Column-major instance matrix; `rot_deg` uses the actor convention ([`Q::from_euler_zyx_deg`]).
 fn compose_trs(pos: [f64; 3], rot_deg: [f64; 3], scale: [f64; 3]) -> [f32; 16] {
-    let (rx, ry, rz) = (
-        rot_deg[0].to_radians(),
-        rot_deg[1].to_radians(),
-        rot_deg[2].to_radians(),
-    );
-    let (sx, cx) = rx.sin_cos();
-    let (sy, cy) = ry.sin_cos();
-    let (sz, cz) = rz.sin_cos();
-    // R = R_y * R_x * R_z (intrinsic YXZ, standard Euler order)
-    let m00 = (cy * cz + sy * sx * sz) * scale[0];
-    let m10 = (cx * sz) * scale[0];
-    let m20 = (-sy * cz + cy * sx * sz) * scale[0];
-
-    let m01 = (-cy * sz + sy * sx * cz) * scale[1];
-    let m11 = (cx * cz) * scale[1];
-    let m21 = (sy * sz + cy * sx * cz) * scale[1];
-
-    let m02 = (sy * cx) * scale[2];
-    let m12 = (-sx) * scale[2];
-    let m22 = (cy * cx) * scale[2];
-
-    [
-        m00 as f32,
-        m10 as f32,
-        m20 as f32,
-        0.0,
-        m01 as f32,
-        m11 as f32,
-        m21 as f32,
-        0.0,
-        m02 as f32,
-        m12 as f32,
-        m22 as f32,
-        0.0,
-        pos[0] as f32,
-        pos[1] as f32,
-        pos[2] as f32,
-        1.0,
-    ]
+    let M([x, y, z], t) = Tr {
+        t: pos.into(),
+        q: Q::from_euler_zyx_deg(rot_deg.into()),
+        s: scale.into(),
+    }
+    .mat();
+    let cols = [(x, 0.), (y, 0.), (z, 0.), (t, 1.)]
+        .map(|(v, w)| [v.0 as f32, v.1 as f32, v.2 as f32, w]);
+    std::array::from_fn(|i| cols[i / 4][i % 4])
 }
 
 struct SplitMix(u64);
@@ -754,9 +739,8 @@ mod tests {
         assert!(max_sh > min_sh, "baked shadows should vary across terrain");
     }
 
-    #[test]
-    fn scatter_determinism_and_slope_filter() {
-        let dummy = Arc::new(Model {
+    fn dummy_model() -> Arc<Model> {
+        Arc::new(Model {
             deps: Vec::new(),
             doc: parse(br#"{"nodes":[{"name":"bush","mesh":0}],"meshes":[{"name":"bush"}],"materials":[]}"#).unwrap(),
             bin: Vec::new(),
@@ -779,7 +763,47 @@ mod tests {
                 weights: Vec::new(),
                 binds: Vec::new(),
             }],
-        });
+        })
+    }
+
+    #[test]
+    fn instance_rot_deg_matches_actor_rot_deg() {
+        let req = parse(
+            br#"{"appearance":"clay","instances":[{"model":"bush.glb","transforms":[{"pos":[1,2,3],"rot_deg":[90,0,90]},{"pos":[0,0,0],"rot_deg":[20,30,40],"scale":[1,2,3]}]}]}"#,
+        )
+        .unwrap();
+        let (mut bytes, mut tex) = (0usize, 1usize << 20);
+        let groups = parse_instance_groups(
+            &req,
+            None,
+            [0.0, 0.0],
+            &mut |_| Ok(dummy_model()),
+            1 << 28,
+            &mut bytes,
+            &mut tex,
+        )
+        .unwrap();
+        let items = &groups[0].items;
+        let col = |m: &[f32; 16], c: usize| {
+            V(m[4 * c].into(), m[4 * c + 1].into(), m[4 * c + 2].into())
+        };
+        // X first, then Z about the fixed axis: local +Y -> +Z (the old YXZ order gave -X).
+        assert!((col(&items[0].mat, 1) - V(0., 0., 1.)).len() < 1e-6);
+        assert!((col(&items[0].mat, 3) - V(1., 2., 3.)).len() < 1e-6);
+        // Same rot_deg and scale as an actor give the same basis.
+        let actor = crate::assemble::transform(
+            &parse(br#"{"rot_deg":[20,30,40],"scale":[1,2,3]}"#).unwrap(),
+        )
+        .unwrap()
+        .mat();
+        for (c, axis) in actor.0.iter().enumerate() {
+            assert!((col(&items[1].mat, c) - *axis).len() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn scatter_determinism_and_slope_filter() {
+        let dummy = dummy_model();
         let terrain = TerrainConfig::preset("alpine").unwrap();
         let req = parse(
             br#"{

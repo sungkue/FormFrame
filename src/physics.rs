@@ -4,7 +4,11 @@ use crate::{
     math::*,
     model::{Model, World},
 };
-use std::f64::consts::TAU;
+use std::{
+    collections::BTreeMap,
+    f64::consts::TAU,
+    sync::{Mutex, PoisonError},
+};
 pub const DT: f64 = 1. / 120.;
 fn invertible(m: M) -> bool {
     let [x, y, z] = m.0;
@@ -18,12 +22,67 @@ fn soft(v: V, max: f64) -> V {
     let k = v.len() / max;
     if k < 1e-10 { v } else { v * (k.tanh() / k) }
 }
-fn opt(j: &J, k: &str, default: f64, min: f64, max: f64) -> R<f64> {
+// No upper bounds: Spring::drive is implicit, so no stiffness, damping or gain diverges it.
+fn opt(j: &J, k: &str, default: f64, min: f64) -> R<f64> {
     let value = j[k].opt_f(default)?;
-    if !(min..=max).contains(&value) {
-        return fail(&format!("invalid physics parameter {k}"));
+    if value < min {
+        return fail(&format!(
+            "invalid physics parameter {k}: got {value}, allowed >= {min}"
+        ));
     }
     Ok(value)
+}
+/// `WindMode` of a spring chain or cloth: false = "gain" (wind and anchor velocity scaled by their
+/// own coefficients), true = "relative_air" (the wind coefficient scales wind - anchor velocity, so
+/// the body-motion coefficient `drag` is not read and is rejected when given).
+fn relative_air(c: &J, drag: &str) -> R<bool> {
+    let relative = if c["WindMode"] == J::Null {
+        false
+    } else {
+        match c["WindMode"].s()? {
+            "gain" => false,
+            "relative_air" => true,
+            other => {
+                return fail(&format!(
+                    "WindMode must be gain or relative_air, got '{other}'"
+                ));
+            }
+        }
+    };
+    if relative && c[drag] != J::Null {
+        return fail(&format!(
+            "WindMode relative_air does not read {drag}: its WindDrag coefficient scales wind minus the anchor velocity"
+        ));
+    }
+    Ok(relative)
+}
+/// `spring_chains` item keys: PascalCase and the snake_case spelling.
+const SPRING_KEYS: [(&str, &str); 12] = [
+    ("Bones", "bones"),
+    ("Hz", "hz"),
+    ("Zeta", "zeta"),
+    ("Inertia", "inertia"),
+    ("Drag", "drag"),
+    ("WindDrag", "wind_drag"),
+    ("WindMode", "wind_mode"),
+    ("MaxBendDeg", "max_bend_deg"),
+    ("LeafLen", "leaf_len"),
+    ("SwayAmp", "sway_amp"),
+    ("SwayRate", "sway_rate"),
+    ("Seed", "seed"),
+];
+/// One `spring_chains` item with its snake_case keys read under their PascalCase names.
+fn spring_chain(c: &J, path: &str) -> R<J> {
+    let mut out = c.clone();
+    for (pascal, snake) in SPRING_KEYS {
+        if c[snake] != J::Null {
+            if c[pascal] != J::Null {
+                return fail(&format!("{path}: give {pascal} or {snake}, not both"));
+            }
+            out[pascal] = c[snake].clone();
+        }
+    }
+    Ok(out)
 }
 #[derive(Clone, Copy, Default)]
 pub struct Spring {
@@ -90,7 +149,8 @@ struct Cloth {
     zeta: [f64; 3],
     inertia: [f64; 3],
     max: [f64; 3],
-    drag: f64,
+    /// anchor-velocity coefficient of the skirt and sleeves (sleeves 0 in gain mode)
+    drag: [f64; 2],
     wind: [f64; 2],
     sag: f64,
     yaw_max: f64,
@@ -101,12 +161,45 @@ pub struct State {
     skirt: V,
     sleeves: [V; 2],
     twist: f64,
+    /// the `advance` call this state is the result of (0: none yet)
+    step: usize,
 }
 pub struct Physics {
     chains: Vec<Chain>,
     cloth: Option<Cloth>,
     wind: V,
     state: State,
+    // `advance` calls and the seconds spent in them, for the cost report
+    steps: usize,
+    sim_s: f64,
+    guards: Guards,
+    /// chain links held at MaxBendDeg, by the step of the posed state: a state posed again (for
+    /// another view, from another thread) sets the same entry, so the count follows the simulated
+    /// frames, not the views (a lock: `pose` takes `&self` and the shot poses from several threads)
+    bend_capped: Mutex<BTreeMap<usize, usize>>,
+}
+/// What the guards overrode on one step.
+#[derive(Default)]
+struct Held {
+    capped: bool,
+    speed: bool,
+    reset: bool,
+    yaw: bool,
+    cloth_nonfinite: bool,
+}
+/// 120 Hz steps on which a guard overrode the spring math.
+#[derive(Clone, Copy, Default)]
+struct Guards {
+    /// a spring sat at its displacement cap (chain link leaf x (1.8 + 0.4 per link), cloth 2x max)
+    capped_steps: usize,
+    /// an anchor moved faster than the 18 m/s (chain) or 25 m/s (cloth) the springs are driven by
+    speed_capped_steps: usize,
+    /// an anchor jumped more than 3 m in one step (a cut or teleport), so its springs restarted at rest
+    reset_steps: usize,
+    /// the cloth hips turned faster than YawRateMax, so the twist was driven at YawRateMax
+    yaw_rate_capped_steps: usize,
+    /// a cloth spring state became non-finite, so that spring restarted at rest
+    cloth_nonfinite_steps: usize,
 }
 fn ramp(a: f64, b: f64, v: f64) -> f64 {
     crate::timeline::smoothstep(((v - a) / (b - a).max(1e-10)).clamp(0., 1.))
@@ -131,7 +224,7 @@ impl Cloth {
         if !invertible(rest[hip]) {
             return fail("cloth hips have singular rest transform");
         }
-        let height = rest[hip].1.1 + opt(c, "BeltAboveHips", 0.025, 0., 2.)?;
+        let height = rest[hip].1.1 + opt(c, "BeltAboveHips", 0.025, 0.)?;
         let mut masks = vec![];
         let mut hem = height;
         let mut supported = false;
@@ -193,13 +286,27 @@ impl Cloth {
                 }
             }
         }
-        let triple = |suffix: &str, values: [f64; 3], min, max| -> R<[f64; 3]> {
+        let triple = |suffix: &str, values: [f64; 3], min| -> R<[f64; 3]> {
             Ok([
-                opt(c, &format!("Skirt{suffix}"), values[0], min, max)?,
-                opt(c, &format!("Sleeve{suffix}"), values[1], min, max)?,
-                opt(c, &format!("Twist{suffix}"), values[2], min, max)?,
+                opt(c, &format!("Skirt{suffix}"), values[0], min)?,
+                opt(c, &format!("Sleeve{suffix}"), values[1], min)?,
+                opt(c, &format!("Twist{suffix}"), values[2], min)?,
             ])
         };
+        let wind = [
+            opt(c, "SkirtWindDrag", 0.09, 0.)?,
+            opt(c, "SleeveWindDrag", 0.04, 0.)?,
+        ];
+        let max = triple("Max", [0.38, 0.24, 0.7], 0.0001)?;
+        let sag = opt(c, "SleeveSag", 0.07, 0.)?;
+        // Physics::cloth squares the belt hang and adds up to 1.5 SkirtMax + SleeveMax + SleeveSag
+        // to a vertex: past these the vertex math overflows f64.
+        let offsets = 1.5 * max[0] + max[1] + sag;
+        if height.abs() >= 1e153 || offsets >= 1e300 {
+            return fail(&format!(
+                "cloth_sway needs belt height (hips + BeltAboveHips) below 1e153 m and 1.5 SkirtMax + SleeveMax + SleeveSag below 1e300 m (past them the cloth vertex math overflows f64), got {height} and {offsets}"
+            ));
+        }
         Ok(Self {
             ids,
             masks,
@@ -212,20 +319,21 @@ impl Cloth {
             up: rest[hip].inv_dir(V::Y).unit(),
             forward: rest[hip].inv_dir(V(0., 0., 1.)).unit(),
             belt: rest[hip].inv_dir(V(0., height - rest[hip].1.1, 0.)),
-            hz: triple("Hz", [1.6, 2.6, 1.8], 0.01, 15.)?,
-            zeta: triple("Zeta", [0.22, 0.25, 0.3], 0., 2.)?,
-            inertia: triple("Inertia", [1., 1., 1.1], 0., 10.)?,
-            max: triple("Max", [0.38, 0.24, 0.7], 0.0001, 10.)?,
-            drag: opt(c, "SkirtDrag", 0.04, 0., 5.)?,
-            wind: [
-                opt(c, "SkirtWindDrag", 0.09, 0., 5.)?,
-                opt(c, "SleeveWindDrag", 0.04, 0., 5.)?,
-            ],
-            sag: opt(c, "SleeveSag", 0.07, 0., 2.)?,
-            yaw_max: opt(c, "YawRateMax", 30., 0., 100.)?,
+            hz: triple("Hz", [1.6, 2.6, 1.8], 0.01)?,
+            zeta: triple("Zeta", [0.22, 0.25, 0.3], 0.)?,
+            inertia: triple("Inertia", [1., 1., 1.1], 0.)?,
+            max,
+            drag: if relative_air(c, "SkirtDrag")? {
+                wind
+            } else {
+                [opt(c, "SkirtDrag", 0.04, 0.)?, 0.]
+            },
+            wind,
+            sag,
+            yaw_max: opt(c, "YawRateMax", 30., 0.)?,
         })
     }
-    fn advance(&mut self, w: &World, p: M, wind: V, s: &mut State) {
+    fn advance(&mut self, w: &World, p: M, wind: V, s: &mut State, held: &mut Held) {
         let [h, el, hl, er, hr] = self.ids;
         let wp = |i: usize| p.pt(w[i].1);
         let pts = [wp(h), wp(el).lerp(wp(hl), 0.65), wp(er).lerp(wp(hr), 0.65)];
@@ -238,11 +346,13 @@ impl Cloth {
         {
             for i in 0..3 {
                 let k = i.min(1);
-                let mut v = cap((pts[i] - prev[i]) * (1. / DT), 25.);
+                let raw = (pts[i] - prev[i]) * (1. / DT);
+                held.speed |= raw.len() > 25.;
+                let mut v = cap(raw, 25.);
                 if i == 0 {
                     v.1 *= 0.5;
                 }
-                let target = wind * self.wind[k] - v * if i == 0 { self.drag } else { 0. };
+                let target = wind * self.wind[k] - v * self.drag[k];
                 self.spring[i].drive(
                     target,
                     v - self.vel[i],
@@ -251,14 +361,20 @@ impl Cloth {
                     self.inertia[k],
                 );
                 self.vel[i] = v;
-                if self.spring[i].u.len() > 2. * self.max[k] {
+                let len = self.spring[i].u.len();
+                if !len.is_finite() {
+                    // a target or gain past f64 range: restart at rest instead of writing NaN vertices
+                    held.cloth_nonfinite = true;
+                    self.spring[i] = Spring::default();
+                } else if len > 2. * self.max[k] {
+                    held.capped = true;
                     self.spring[i].u = cap(self.spring[i].u, 2. * self.max[k]);
                     self.spring[i].du = V::default();
                 }
             }
-            let rate = (((yaw - self.yaw + TAU / 2.).rem_euclid(TAU) - TAU / 2.) / DT)
-                .clamp(-self.yaw_max, self.yaw_max)
-                * upright;
+            let spin = ((yaw - self.yaw + TAU / 2.).rem_euclid(TAU) - TAU / 2.) / DT;
+            held.yaw |= spin.abs() > self.yaw_max;
+            let rate = spin.clamp(-self.yaw_max, self.yaw_max) * upright;
             self.twist.drive(
                 V::default(),
                 V(rate - self.rate, 0., 0.),
@@ -266,8 +382,13 @@ impl Cloth {
                 self.zeta[2],
                 self.inertia[2],
             );
+            if !self.twist.u.0.is_finite() {
+                held.cloth_nonfinite = true;
+                self.twist = Spring::default();
+            }
             self.rate = rate;
         } else {
+            held.reset |= self.prev.is_some();
             self.vel = [V::default(); 3];
             self.spring = [Spring::default(); 3];
             self.twist = Spring::default();
@@ -289,17 +410,10 @@ impl Physics {
         let rest = m.world(&m.rest);
         let mut chains = vec![];
         let mut used = std::collections::BTreeSet::new();
-        for c in j["spring_chains"].list()? {
-            if c["Bones"] != J::Null && c["bones"] != J::Null {
-                return fail("specify Bones or bones once");
-            }
-            let bones = if c["Bones"] != J::Null {
-                &c["Bones"]
-            } else {
-                &c["bones"]
-            };
+        for (i, c) in j["spring_chains"].list()?.iter().enumerate() {
+            let c = &spring_chain(c, &format!("spring_chains[{i}]"))?;
             let mut links: Vec<Link> = vec![];
-            for b in bones.items()? {
+            for b in c["Bones"].items()? {
                 let id = m.id(b.s()?)?;
                 if !used.insert(id) || links.last().is_some_and(|l| m.parent[id] != Some(l.id)) {
                     return fail("spring chains need unique bones in parent-child order");
@@ -322,7 +436,8 @@ impl Physics {
             if !invertible(rest[anchor]) {
                 return fail("spring anchor has singular rest transform");
             }
-            let leaf = opt(c, "LeafLen", 0.15, 0.001, 10.)?;
+            let leaf = opt(c, "LeafLen", 0.15, 0.001)?;
+            let wind_drag = opt(c, "WindDrag", 0.05, 0.)?;
             let point = if links.len() > 1 {
                 rest[links[links.len() / 2].id].1
             } else {
@@ -334,15 +449,19 @@ impl Physics {
                 probe: rest[anchor].inv_dir(point - rest[anchor].1),
                 prev: None,
                 v: V::default(),
-                hz: opt(c, "Hz", 2.6, 0.01, 15.)?,
-                zeta: opt(c, "Zeta", 0.22, 0., 2.)?,
-                inertia: opt(c, "Inertia", 1., 0., 10.)?,
-                drag: opt(c, "Drag", 0.04, 0., 5.)?,
-                wind_drag: opt(c, "WindDrag", 0.05, 0., 5.)?,
-                angle: opt(c, "MaxBendDeg", 25., 0., 180.)?.to_radians(),
+                hz: opt(c, "Hz", 2.6, 0.01)?,
+                zeta: opt(c, "Zeta", 0.22, 0.)?,
+                inertia: opt(c, "Inertia", 1., 0.)?,
+                drag: if relative_air(c, "Drag")? {
+                    wind_drag
+                } else {
+                    opt(c, "Drag", 0.04, 0.)?
+                },
+                wind_drag,
+                angle: opt(c, "MaxBendDeg", 25., 0.)?.to_radians(),
                 leaf,
-                amp: opt(c, "SwayAmp", 0., 0., 5.)?,
-                rate: opt(c, "SwayRate", 0.75, 0., 30.)?,
+                amp: opt(c, "SwayAmp", 0., 0.)?,
+                rate: opt(c, "SwayRate", 0.75, 0.)?,
                 seed: u32::try_from(c["Seed"].opt_u(0)?)?,
             });
         }
@@ -364,10 +483,68 @@ impl Physics {
             },
             wind,
             state: State::default(),
+            steps: 0,
+            sim_s: 0.0,
+            guards: Guards::default(),
+            bend_capped: Mutex::default(),
         })
+    }
+    /// Guard counts so far, with the key names of the bake_physics `guards` report: 120 Hz steps on
+    /// which each step guard replaced the spring result, and `bend_capped_bone_frames`, chain links
+    /// held at MaxBendDeg, once per link per simulated step that was posed (however many views or
+    /// threads posed it).
+    pub fn guards(&self) -> J {
+        let g = &self.guards;
+        obj([
+            ("capped_steps", num(g.capped_steps)),
+            ("speed_capped_steps", num(g.speed_capped_steps)),
+            ("reset_steps", num(g.reset_steps)),
+            ("yaw_rate_capped_steps", num(g.yaw_rate_capped_steps)),
+            ("cloth_nonfinite_steps", num(g.cloth_nonfinite_steps)),
+            (
+                "bend_capped_bone_frames",
+                num(self
+                    .bend_capped
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .values()
+                    .sum::<usize>()),
+            ),
+        ])
     }
     pub fn active(&self) -> bool {
         !self.chains.is_empty() || self.cloth.is_some()
+    }
+    /// Measured cost over the actors that simulate (None when none does). Work counts each
+    /// chain link and each cloth rig once per 120 Hz step; steps follow the shot duration.
+    /// `sim_s` is the solver alone; sampling the animated skeleton per step is not in it.
+    pub fn cost<'a>(all: impl Iterator<Item = &'a Physics>) -> Option<J> {
+        let (mut chains, mut links, mut cloth, mut steps, mut work, mut sim_s) =
+            (0, 0, 0, 0, 0, 0.0);
+        for p in all.filter(|p| p.active()) {
+            let chain_links: usize = p.chains.iter().map(|c| c.links.len()).sum();
+            let rigs = usize::from(p.cloth.is_some());
+            chains += p.chains.len();
+            links += chain_links;
+            cloth += rigs;
+            steps += p.steps;
+            work += p.steps * (chain_links + rigs);
+            sim_s += p.sim_s;
+        }
+        (steps > 0).then(|| {
+            crate::cost::entry(
+                &[
+                    ("chains", num(chains)),
+                    ("links", num(links)),
+                    ("cloth", num(cloth)),
+                    ("steps", num(steps)),
+                ],
+                work as f64,
+                "link_steps",
+                &[("frames", 0.5)],
+                Some(sim_s),
+            )
+        })
     }
     pub fn snapshot_bytes(&self) -> usize {
         std::mem::size_of::<State>()
@@ -378,10 +555,14 @@ impl Physics {
                 .sum::<usize>()
     }
     pub fn advance(&mut self, t: f64, w: &World, p: M) {
+        let started = std::time::Instant::now();
         self.state.u.clear();
+        let mut held = Held::default();
         for c in &mut self.chains {
             let probe = p.pt(w[c.anchor].pt(c.probe));
             let delta = c.prev.map(|v| probe - v);
+            held.speed |= delta.is_some_and(|d| d.len() > 18. * DT);
+            held.reset |= delta.is_some_and(|d| d.len() > 3.);
             let v = delta.map_or(V::default(), |d| cap(d * (1. / DT), 18.));
             for (i, link) in c.links.iter_mut().enumerate() {
                 let s = &mut link.spring;
@@ -402,6 +583,7 @@ impl Physics {
                     );
                     let max = c.leaf * (1.8 + i * 0.4);
                     if s.u.len() > max {
+                        held.capped = true;
                         s.u = cap(s.u, max);
                         s.du = s.du * 0.5;
                     }
@@ -418,8 +600,17 @@ impl Physics {
             };
         }
         if let Some(c) = &mut self.cloth {
-            c.advance(w, p, self.wind, &mut self.state);
+            c.advance(w, p, self.wind, &mut self.state, &mut held);
         }
+        let g = &mut self.guards;
+        g.capped_steps += usize::from(held.capped);
+        g.speed_capped_steps += usize::from(held.speed);
+        g.reset_steps += usize::from(held.reset);
+        g.yaw_rate_capped_steps += usize::from(held.yaw);
+        g.cloth_nonfinite_steps += usize::from(held.cloth_nonfinite);
+        self.steps += 1;
+        self.state.step = self.steps;
+        self.sim_s += started.elapsed().as_secs_f64();
     }
     pub fn snapshot(&self) -> State {
         self.state.clone()
@@ -429,6 +620,7 @@ impl Physics {
             return;
         }
         let mut shifts = s.u.iter();
+        let mut bent = 0;
         for c in &self.chains {
             for (i, l) in c.links.iter().enumerate() {
                 let origin = w[l.id].1;
@@ -447,6 +639,7 @@ impl Physics {
                 }
                 let q = Q::arc(axis, tip);
                 let angle = 2. * q.1.clamp(-1., 1.).acos();
+                bent += usize::from(angle > c.angle);
                 let q = Q::default().slerp(q, (c.angle / angle.max(1e-10)).min(1.));
                 let turn = |v| p.inv_dir(q.rot(p.dir(v)));
                 for &n in &l.subtree {
@@ -454,11 +647,25 @@ impl Physics {
                 }
             }
         }
+        self.count_bent(s, bent);
     }
-    pub fn apply_to_local_pose(&self, s: &State, m: &Model, pose: &mut [Tr]) -> usize {
+    fn count_bent(&self, s: &State, bent: usize) {
+        if bent > 0 {
+            let mut held = self
+                .bend_capped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let n = held.entry(s.step).or_default();
+            *n = (*n).max(bent);
+        }
+    }
+    /// Turns the chain bones of `pose` by the spring state: (bones turned, links skipped for a
+    /// non-finite state, which keep their animated pose). Links held at MaxBendDeg count in `guards`.
+    pub fn apply_to_local_pose(&self, s: &State, m: &Model, pose: &mut [Tr]) -> (usize, usize) {
         let mut w = m.world(pose);
         let mut shifts = s.u.iter();
         let mut modified = std::collections::BTreeSet::new();
+        let (mut nonfinite, mut bent) = (0, 0);
         for c in &self.chains {
             for (i, l) in c.links.iter().enumerate() {
                 let origin = w[l.id].1;
@@ -472,11 +679,16 @@ impl Physics {
                     continue;
                 }
                 let tip = axis + u;
-                if !tip.len().is_finite() || tip.len() < 1e-10 || !axis.len().is_finite() {
+                if !tip.len().is_finite() || !axis.len().is_finite() {
+                    nonfinite += 1;
+                    continue;
+                }
+                if tip.len() < 1e-10 {
                     continue;
                 }
                 let q = Q::arc(axis, tip);
                 let angle = 2. * q.1.clamp(-1., 1.).acos();
+                bent += usize::from(angle > c.angle);
                 let q = Q::default().slerp(q, (c.angle / angle.max(1e-10)).min(1.));
                 let parent_q = m.parent[l.id].map_or(Q::default(), |pi| w[pi].decomp().q);
                 pose[l.id].q = (parent_q.inv() * q * parent_q * pose[l.id].q).unit();
@@ -487,7 +699,8 @@ impl Physics {
                 }
             }
         }
-        modified.len()
+        self.count_bent(s, bent);
+        (modified.len(), nonfinite)
     }
     pub fn cloth(&self, s: &State, mid: usize, w: &World, p: M, verts: &mut [V]) -> bool {
         let Some(c) = &self.cloth else { return false };
@@ -616,15 +829,18 @@ impl Physics {
         skirt_bones: &[usize],
         sleeve_l: &[usize],
         sleeve_r: &[usize],
-    ) -> usize {
+    ) -> (usize, usize) {
         if self.cloth.is_none() {
-            return 0;
+            return (0, 0);
         }
-        let clamp_turn = |m: &Model, pose: &mut [Tr], bone: usize, q: Q| {
+        // (bones turned, turns held at 45 deg)
+        let mut clamped = 0;
+        let mut clamp_turn = |m: &Model, pose: &mut [Tr], bone: usize, q: Q| {
             let mut q = q.unit();
             let ang = 2.0 * q.1.clamp(-1.0, 1.0).acos();
             let max_rad = 45.0_f64.to_radians();
             if ang > max_rad && ang > 1e-8 {
+                clamped += 1;
                 q = Q::default().slerp(q, max_rad / ang);
             }
             let w = m.world(pose);
@@ -652,7 +868,7 @@ impl Physics {
                 }
             }
         }
-        modified.len()
+        (modified.len(), clamped)
     }
 }
 
@@ -696,7 +912,7 @@ pub fn bake_clip(m: &Model, poses: &mut [Vec<Tr>], fps: f64, spec: &J) -> R<(J, 
         return fail("bake_physics requires spring_chains or cloth_sway");
     }
 
-    let warmup_s = opt(spec, "warmup_s", 0.0, 0.0, 10.0)?;
+    let warmup_s = opt(spec, "warmup_s", 0.0, 0.0)?;
     if warmup_s > 0.0 && !poses.is_empty() {
         let w0 = m.world(&poses[0]);
         let warm_ticks = (warmup_s * 120.0).round() as usize;
@@ -723,9 +939,11 @@ pub fn bake_clip(m: &Model, poses: &mut [Vec<Tr>], fps: f64, spec: &J) -> R<(J, 
         cloth_bones_set.insert(b);
     }
 
+    let (mut posed, mut nonfinite, mut clamped, mut reset_frames) = (0, 0, 0, vec![]);
     for (f, pose) in poses.iter_mut().enumerate() {
         let t = f as f64 / fps;
         let last = (t * 120.0 + 1e-10).floor() as usize;
+        let resets = physics.guards.reset_steps;
         while tick <= last {
             let time = tick as f64 * DT;
             let driven = sample_pose_slice(&input_poses, time, fps);
@@ -733,17 +951,40 @@ pub fn bake_clip(m: &Model, poses: &mut [Vec<Tr>], fps: f64, spec: &J) -> R<(J, 
             physics.advance(time, &world, ident);
             tick += 1;
         }
+        if physics.guards.reset_steps > resets {
+            reset_frames.push(f);
+        }
         let state = physics.snapshot();
-        physics.apply_to_local_pose(&state, m, pose);
-        physics.bake_cloth_to_local_pose(&state, m, pose, &skirt_bones, &sleeve_l, &sleeve_r);
+        let (turned, skipped) = physics.apply_to_local_pose(&state, m, pose);
+        let (cloth_turned, held) =
+            physics.bake_cloth_to_local_pose(&state, m, pose, &skirt_bones, &sleeve_l, &sleeve_r);
+        posed += turned + cloth_turned;
+        nonfinite += skipped;
+        clamped += held;
     }
-
+    if nonfinite > 0 {
+        warnings.push(format!(
+            "bake_physics: {nonfinite} chain bone frames had a non-finite spring state and kept their animated pose"
+        ));
+    }
+    if !reset_frames.is_empty() {
+        warnings.push(format!(
+            "bake_physics: an anchor jumped more than 3 m within one 120 Hz step on frames {}, so its springs restarted at rest there (a cut or teleport in the clip); bake each side of the cut separately",
+            crate::gate::merge_frames(&reset_frames)
+        ));
+    }
+    let mut guards = physics.guards();
+    guards["nonfinite_bone_frames"] = num(nonfinite);
+    guards["cloth_clamped_bone_frames"] = num(clamped);
     Ok((
         obj([
             ("spring_bones", num(spring_bones_set.len())),
             ("cloth_bones", num(cloth_bones_set.len())),
             ("ticks_120hz", num(tick)),
             ("warmup_s", J::Num(warmup_s)),
+            ("stable", J::Bool(nonfinite == 0)),
+            ("posed_bone_frames", num(posed)),
+            ("guards", guards),
         ]),
         warnings,
     ))

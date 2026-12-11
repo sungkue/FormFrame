@@ -42,7 +42,7 @@ fn sky_fbm4(mut u: f64, mut v: f64) -> f64 {
 impl Sky {
     pub(super) fn parse(b: &J) -> R<Option<Self>> {
         let horizon = if b["horizon"] != J::Null {
-            Some(color(&b["horizon"])?)
+            Some(color(&b["horizon"], "background.horizon")?)
         } else {
             None
         };
@@ -50,12 +50,8 @@ impl Sky {
         let clouds = b["clouds"].opt_f(0.0)?;
         let stars = b["stars"].opt_f(0.0)?;
         let seed = b["seed"].opt_f(0.0)?;
-        if !(0.0..=1.).contains(&horizon_y)
-            || !(0.0..=1.).contains(&clouds)
-            || !(0.0..=1.).contains(&stars)
-            || !seed.is_finite()
-        {
-            return fail("invalid sky parameters");
+        if !seed.is_finite() {
+            return fail("background.seed must be finite");
         }
         if horizon.is_some() || clouds > 0. || stars > 0. {
             Ok(Some(Self {

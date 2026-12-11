@@ -20,11 +20,7 @@ pub(super) fn bake_vol_sky(
 ) -> R<(bool, bool)> {
     let film = &shot.setup.film;
     let use_vol_sky = shot.vol_sky_tex != 0;
-    let has_pre_opaque = shot
-        .ext_passes
-        .iter()
-        .any(|p| p.stage() == crate::ext::RenderStage::PreOpaque);
-    let sky_tonemapped = use_vol_sky || has_pre_opaque;
+    let sky_tonemapped = film.background_source.scene_referred();
     if let Some(atmo) = film.atmosphere
         && use_vol_sky
     {
@@ -84,7 +80,7 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
         GL_COLOR_ATTACHMENT5,
     ]);
     gl.viewport(0, 0, sw as i32, sh as i32);
-    gl.clear_depth(1.0);
+    gl.clear_depth(gl.depth_mode().clear());
     gl.clear(GL_DEPTH_BUFFER_BIT);
     gl.disable(GL_DEPTH_TEST);
     gl.disable(GL_CULL_FACE);
@@ -127,7 +123,7 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
     gl.u1f(
         progs.backdrop_floor,
         "u_floor_y",
-        film.floor_y.unwrap_or(f.shot.setup.default_floor_y),
+        (film.floor_y.unwrap_or(f.shot.setup.default_floor_y) - f.input.origin.1) as f32,
     );
     let fl_lin = film.floor_color.unwrap_or([0.11, 0.12, 0.13]);
     let fl_srgb = film
@@ -137,7 +133,11 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
         });
     gl.u3f(progs.backdrop_floor, "u_floor_color", fl_lin);
     gl.u3f(progs.backdrop_floor, "u_floor_legacy_srgb", fl_srgb);
-    gl.u3f(progs.backdrop_floor, "u_scene_center", f.shot.setup.center);
+    gl.u3f(
+        progs.backdrop_floor,
+        "u_scene_center",
+        (f.shot.setup.center - f.input.origin).a().map(|v| v as f32),
+    );
     gl.u1f(progs.backdrop_floor, "u_scene_radius", f.shot.setup.radius);
 
     gl.bind_vao(f.empty_vao);
@@ -151,7 +151,7 @@ pub(super) fn opaque_pass(f: &FrameCtx, progs: &mut Programs, slots: &mut Stream
     let targets = f.targets;
     let input = f.input;
     gl.enable(GL_DEPTH_TEST);
-    gl.depth_func(GL_LESS);
+    gl.depth_func(gl.depth_mode().nearer());
     gl.depth_mask(true);
     gl.use_program(progs.mesh);
     f.bind_lighting(progs.mesh);
@@ -199,7 +199,7 @@ fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs) -> R<()> {
         f.bind_lighting(shell_prog);
         gl.disable(GL_CULL_FACE);
         gl.enable(GL_DEPTH_TEST);
-        gl.depth_func(GL_LESS);
+        gl.depth_func(gl.depth_mode().nearer());
         gl.depth_mask(true);
         gl.disable(GL_BLEND);
 
@@ -265,7 +265,11 @@ fn draw_dynamic_shells(f: &FrameCtx, progs: &mut Programs) -> R<()> {
             gl.u1f(
                 shell_prog,
                 "u_hero_mask",
-                if mf.node_offset == 0 { 1.0 } else { 0.0 },
+                if mf.node_offset == f.shot.setup.hero_node_offset {
+                    1.0
+                } else {
+                    0.0
+                },
             );
 
             gl.bind_vao(um.vao);
@@ -294,6 +298,12 @@ fn draw_terrain(f: &FrameCtx, mesh_prog: GLuint) {
         gl.enable(GL_CULL_FACE);
         gl.cull_face(GL_BACK);
         gl.front_face(GL_CCW);
+        // terrain buffers are static world positions; everything else in mesh_prog is relative
+        gl.u3f(
+            mesh_prog,
+            "u_static_offset",
+            (-f.input.origin).a().map(|v| v as f32),
+        );
         for &sid in &f.shot.setup.terrain_mesh_ids {
             let um = &f.shot.meshes[sid];
             bind_mesh_material(f, mesh_prog, um, &default_mod, false, [0.0; 3], 0.0, 0.0);
@@ -301,6 +311,7 @@ fn draw_terrain(f: &FrameCtx, mesh_prog: GLuint) {
             gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
             gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
         }
+        gl.u3f(mesh_prog, "u_static_offset", [0.0; 3]);
     }
 }
 
@@ -400,7 +411,7 @@ pub(super) fn blend_pass(f: &FrameCtx, mesh_prog: GLuint, slots: &mut StreamSlot
     if has_blends {
         gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
         gl.depth_mask(false);
-        gl.depth_func(GL_LEQUAL);
+        gl.depth_func(gl.depth_mode().nearer_or_equal());
         gl.enable(GL_BLEND);
         gl.blend_equation(GL_FUNC_ADD);
         gl.blend_func_separate(
@@ -422,7 +433,7 @@ pub(super) fn blend_pass(f: &FrameCtx, mesh_prog: GLuint, slots: &mut StreamSlot
         }
         gl.disable(GL_BLEND);
         gl.depth_mask(true);
-        gl.depth_func(GL_LESS);
+        gl.depth_func(gl.depth_mode().nearer());
     }
 }
 
@@ -534,9 +545,7 @@ fn bind_mesh_material(
             em = fe;
         }
         let emits = (film.ao || film.contact)
-            && (em.iter().any(|&c| c > 0.0)
-                || paint.maps[4].is_some()
-                || mat_mod.emissive.is_some_and(|e| e.iter().any(|&c| c > 0.0)));
+            && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
         gl.u1i(prog, "u_is_emitter", i32::from(emits));
         gl.u1f(
             prog,
@@ -753,7 +762,16 @@ fn draw_mesh(
     let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     slots.upload_pos(gl, &f.shot.meshes, mf_idx, mf);
     let um = &f.shot.meshes[mf.static_id];
-    if um.double_sided {
+    let custom = um
+        .paint
+        .as_ref()
+        .and_then(|p| p.custom_shader_idx)
+        .and_then(|sidx| f.shot.custom_progs.get(&(um.actor_idx, sidx)))
+        .map(|cp| (cp, &f.shot.setup.custom_shaders[cp.spec].2));
+    if custom
+        .and_then(|(_, spec)| spec.double_sided)
+        .unwrap_or(um.double_sided)
+    {
         gl.disable(GL_CULL_FACE);
     } else {
         gl.enable(GL_CULL_FACE);
@@ -767,29 +785,38 @@ fn draw_mesh(
         ((mask_id_raw >> 16) & 0xFF) as f32 / 255.0,
     ];
     let mid_u16 = (((mf.node_offset + um.node) % 65534) + 1) as f32;
-    let mc = mf.mat_mod.color.unwrap_or([0.0; 3]);
-    let me = mf.mat_mod.emissive.unwrap_or([0.0; 3]);
-
     if let Some(ref paint) = um.paint
-        && let Some(sidx) = paint.custom_shader_idx
-        && let Some(&(cprog, cblend, cdepth_write, ref defaults)) =
-            f.shot.custom_progs.get(&(um.actor_idx, sidx))
+        && let Some((cp, spec)) = custom
     {
+        let cprog = cp.prog;
         let mut em = paint.emission;
         if let Some(fin) = paint.finish
             && let Some(fe) = fin.emission
         {
             em = fe;
         }
+        // material_keys / proximity_triggers reach custom shaders through the patched paint; a VFX mesh
+        // instance tint (mat_mod.color) still wins.
+        let driven = mf.paint_override.is_some();
+        let (mc, mc_on) = match mf.mat_mod.color {
+            Some(c) => (c, true),
+            None => (std::array::from_fn(|i| paint.factor[i] as f32), driven),
+        };
+        let me = em.map(|c| c as f32);
         let emits = (film.ao || film.contact)
-            && (em.iter().any(|&c| c > 0.0)
-                || paint.maps[4].is_some()
-                || mf
-                    .mat_mod
-                    .emissive
-                    .is_some_and(|e| e.iter().any(|&c| c > 0.0)));
+            && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
         gl.use_program(cprog);
-        WorkerState::set_view_uniforms(gl, cprog, &input.view, sw, sh, input.view.focal);
+        if cp.lit {
+            f.bind_lighting(cprog);
+            // both geometry passes keep the environment on unit 6 and the local shadow array on 7
+            gl.u1i(cprog, "u_env_tex", 6);
+            gl.u1i(cprog, "u_local_shadow_tex", 7);
+            gl.u1i(cprog, "u_dir_shadow_tex", 8);
+            gl.active_texture(8);
+            gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
+        } else {
+            WorkerState::set_view_uniforms(gl, cprog, input, sw, sh);
+        }
         gl.u1f(cprog, "u_time", input.time);
         gl.u1i(cprog, "u_frame", input.frame as i32);
         gl.u1f(cprog, "u_depth_bias_m", paint.depth_bias_m as f32);
@@ -803,7 +830,7 @@ fn draw_mesh(
                 mc[0],
                 mc[1],
                 mc[2],
-                if mf.mat_mod.color.is_some() { 1.0 } else { 0.0 },
+                if mc_on { 1.0 } else { 0.0 },
             ],
         );
         gl.u4f(
@@ -813,11 +840,7 @@ fn draw_mesh(
                 me[0],
                 me[1],
                 me[2],
-                if mf.mat_mod.emissive.is_some() {
-                    1.0
-                } else {
-                    0.0
-                },
+                if driven { 1.0 } else { 0.0 },
             ],
         );
         gl.u1i(cprog, "u_pbr", i32::from(film.pbr));
@@ -827,7 +850,11 @@ fn draw_mesh(
         gl.u1f(
             cprog,
             "u_hero_mask",
-            if mf.node_offset == 0 { 1.0 } else { 0.0 },
+            if mf.node_offset == f.shot.setup.hero_node_offset {
+                1.0
+            } else {
+                0.0
+            },
         );
         gl.u1i(cprog, "u_is_emitter", i32::from(emits));
 
@@ -864,21 +891,32 @@ fn draw_mesh(
             gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[1]);
         }
 
-        for (uname, uval) in defaults {
+        for (uname, uval) in &spec.uniforms {
             gl.set_custom_uniform(cprog, uname, uval.as_slice());
         }
         for (uname, uval) in &mf.mat_mod.custom_uniforms {
             gl.set_custom_uniform(cprog, uname, uval.as_slice());
         }
 
-        gl.depth_mask(cdepth_write);
-        if is_blend && cblend == CustomBlend::Add {
+        gl.depth_mask(spec.depth_write);
+        if !spec.depth_test {
+            gl.depth_func(GL_ALWAYS);
+        }
+        if is_blend && spec.blend == CustomBlend::Add {
             gl.blend_func_separate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
         }
 
         draw_mesh_indices(gl, um, mf, mf_idx, is_blend, slots);
 
-        if is_blend && cblend == CustomBlend::Add {
+        if !spec.depth_test {
+            let mode = gl.depth_mode();
+            gl.depth_func(if is_blend {
+                mode.nearer_or_equal()
+            } else {
+                mode.nearer()
+            });
+        }
+        if is_blend && spec.blend == CustomBlend::Add {
             gl.blend_func_separate(
                 GL_SRC_ALPHA,
                 GL_ONE_MINUS_SRC_ALPHA,
@@ -901,7 +939,11 @@ fn draw_mesh(
         is_blend,
         mask_rgb,
         mid_u16,
-        if mf.node_offset == 0 { 1.0 } else { 0.0 },
+        if mf.node_offset == f.shot.setup.hero_node_offset {
+            1.0
+        } else {
+            0.0
+        },
     );
 
     draw_mesh_indices(gl, um, mf, mf_idx, is_blend, slots);

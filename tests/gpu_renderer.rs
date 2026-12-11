@@ -4,7 +4,7 @@ use common::{
     fixtures::build_action_gltf,
     glb::{PbrMat, SceneGlbBuilder, build_glb, push_f32, push_pad4, push_u16},
     mae_rgb,
-    png::{decode_png_rgb24, write_png_rgba},
+    png::{decode_png_rgb24, decode_stored_png_rgb, write_png_rgba},
     run_cli, run_json,
 };
 
@@ -776,4 +776,269 @@ fn gpu_issue_15_exposure_normal_shadow_and_ortho_ghost_parity() {
         mae_ortho_ghost < 12.0,
         "15d ortho ghost_trail CPU vs GPU parity diverged: MAE={mae_ortho_ghost:.2}"
     );
+}
+
+/// True when `renderer: auto` picks the GPU; otherwise prints why `test` skips.
+fn gpu_active(dir: &Path, test: &str) -> bool {
+    let glb = dir.join("probe.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0; 3],
+        [1.0; 3],
+        &PbrMat::new("probe", [0.5; 3], 0.0, 0.8),
+    );
+    fs::write(&glb, b.build()).unwrap();
+    let out = run_json_no_autotune(&format!(
+        r#"{{"op":"shot","model":"{}","renderer":"auto","frame":0,"width":32,"height":32,"output":"{}"}}"#,
+        esc_path(&glb),
+        esc_path(&dir.join("probe.png"))
+    ));
+    let gpu = extract_str(&out, "renderer") == Some("gpu");
+    if !gpu {
+        eprintln!("Skipping {test} (no hardware OpenGL GPU active)");
+    }
+    gpu
+}
+
+/// Covered (non-background) pixels of a mask AOV, row-major, with the image width.
+fn mask_cover(path: &Path) -> (usize, Vec<bool>) {
+    let (w, _, px) = decode_stored_png_rgb(path);
+    (w, px.iter().map(|p| *p != [0, 0, 0]).collect())
+}
+
+/// Pixel area of a sphere of radius `r` whose centre is `d` from the eye: π (f r / √(d² − r²))².
+fn sphere_px(focal: f64, r: f64, d: f64) -> f64 {
+    std::f64::consts::PI * (focal * r / (d * d - r * r).sqrt()).powi(2)
+}
+
+/// V1 scene, 256x256 at fov 10°: a 1 m hero 40 m out below the frame (it alone sets the subject
+/// far, about 41 m) and three bodies far behind it, flown by `flight_6dof` so they stay out of the
+/// subject bounds. Returns the job and, per screen column band, the expected sphere area.
+fn far_spheres_job(dir: &Path, renderer: &str) -> (String, [f64; 3]) {
+    let hero = dir.join("hero.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0; 3],
+        [1.0; 3],
+        &PbrMat::new("hero", [0.8, 0.7, 0.6], 0.0, 0.8),
+    );
+    fs::write(&hero, b.build()).unwrap();
+    let sphere = |name: &str, r: f32| {
+        let p = dir.join(name);
+        let mut b = SceneGlbBuilder::new();
+        b.add_sphere(
+            [0.0; 3],
+            r,
+            32,
+            64,
+            &PbrMat::new(name, [0.7, 0.75, 0.8], 0.0, 0.8),
+        );
+        fs::write(&p, b.build()).unwrap();
+        p
+    };
+    let (small, giant) = (sphere("s1e5.glb", 1e5), sphere("s6e6.glb", 6e6));
+    // 0.05 rad left, on axis, 0.05 rad right: one body per column band of `FAR_SPHERE_BANDS`
+    let bodies: [(&PathBuf, [f64; 3], f64); 3] = [
+        (&small, [-250_000.0, 0.0, -5e6], 1e5),
+        (&small, [0.0, 0.0, -1e7], 1e5),
+        (&giant, [1.5e7, 0.0, -3e8], 6e6),
+    ];
+    let focal = 128.0 / 5f64.to_radians().tan();
+    let expect = bodies.map(|(_, p, r)| sphere_px(focal, r, (p[0] * p[0] + p[2] * p[2]).sqrt()));
+    let actors: Vec<String> = bodies
+        .iter()
+        .map(|(m, p, _)| {
+            format!(
+                r#"{{"model":"{}","flight_6dof":{{"duration_s":1,"dry_mass_kg":1000,"position":[{},{},{}]}}}}"#,
+                esc_path(m),
+                p[0],
+                p[1],
+                p[2]
+            )
+        })
+        .collect();
+    let job = format!(
+        r#"{{"op":"shot","renderer":"{renderer}","frame":0,"width":256,"height":256,"floor":false,
+        "background":[0,0,0],"camera":{{"pos":[0,0,0],"target":[0,0,-1],"fov_deg":10}},
+        "passes":["rgb","mask"],"output":"{}",
+        "actors":[{{"model":"{}","offset":[0,-6,-40]}},{}]}}"#,
+        esc_path(&dir.join(format!("{renderer}.png"))),
+        esc_path(&hero),
+        actors.join(",")
+    );
+    (job, expect)
+}
+
+const FAR_SPHERE_BANDS: [std::ops::Range<usize>; 3] = [0..92, 92..165, 165..256];
+
+fn band_counts((w, cover): &(usize, Vec<bool>)) -> [usize; 3] {
+    FAR_SPHERE_BANDS.map(|band| {
+        cover
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| c && band.contains(&(i % w)))
+            .count()
+    })
+}
+
+fn assert_sphere_areas(renderer: &str, counts: [usize; 3], expect: [f64; 3]) {
+    for (i, (n, e)) in counts.into_iter().zip(expect).enumerate() {
+        eprintln!("{renderer} far sphere {i}: {n} px, expected {e:.0}");
+        assert!(
+            (n as f64 / e - 1.0).abs() <= 0.03,
+            "{renderer} far sphere {i}: {n} px, expected {e:.0} ±3%"
+        );
+    }
+}
+
+#[test]
+fn cpu_far_spheres_keep_their_projected_size() {
+    let tmp = TempDir::new("cpu_far_spheres");
+    let (job, expect) = far_spheres_job(tmp.path(), "cpu");
+    let out = run_json_no_autotune(&job);
+    assert!(
+        extract_str(&out, "depth_mode").is_none(),
+        "CPU renders report no depth_mode"
+    );
+    let counts = band_counts(&mask_cover(&tmp.path().join("cpu_mask.png")));
+    assert_sphere_areas("cpu", counts, expect);
+}
+
+#[test]
+fn gpu_far_spheres_are_not_clipped_and_keep_their_projected_size() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("gpu_far_spheres");
+    if !gpu_active(tmp.path(), "GPU far sphere test") {
+        return;
+    }
+    let (cpu_job, _) = far_spheres_job(tmp.path(), "cpu");
+    let (gpu_job, expect) = far_spheres_job(tmp.path(), "gpu");
+    run_json_no_autotune(&cpu_job);
+    let gpu_out = run_json_no_autotune(&gpu_job);
+    let mode = extract_str(&gpu_out, "depth_mode");
+    assert!(
+        matches!(mode, Some("reversed_z" | "standard_infinite")),
+        "GPU result must report depth_mode: {gpu_out}"
+    );
+    let cpu = mask_cover(&tmp.path().join("cpu_mask.png"));
+    let gpu = mask_cover(&tmp.path().join("gpu_mask.png"));
+    assert_sphere_areas("gpu", band_counts(&gpu), expect);
+    let both = cpu.1.iter().zip(&gpu.1).filter(|(a, b)| **a && **b).count();
+    let either = cpu.1.iter().zip(&gpu.1).filter(|(a, b)| **a || **b).count();
+    let iou = both as f64 / either.max(1) as f64;
+    eprintln!("far spheres CPU/GPU mask IoU {iou:.4} ({mode:?})");
+    assert!(iou >= 0.97, "far spheres CPU/GPU mask IoU {iou:.4} < 0.97");
+}
+
+#[test]
+fn gpu_plates_ten_metres_apart_at_1e7_m_keep_their_order() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("gpu_far_plates");
+    if !gpu_active(tmp.path(), "GPU far plate order test") {
+        return;
+    }
+    let plate = |name: &str, color: [f32; 3], side: f32| {
+        let p = tmp.path().join(format!("{name}.glb"));
+        let mut b = SceneGlbBuilder::new();
+        b.add_box(
+            [0.0; 3],
+            [side, side, 1.0],
+            &PbrMat::new(name, color, 0.0, 0.8),
+        );
+        fs::write(&p, b.build()).unwrap();
+        esc_path(&p)
+    };
+    let red = plate("red", [0.9, 0.05, 0.05], 4e6);
+    let blue = plate("blue", [0.05, 0.05, 0.9], 8e6);
+    let out_p = tmp.path().join("plates.png");
+    let out = run_json_no_autotune(&format!(
+        r#"{{"op":"shot","renderer":"gpu","frame":0,"width":128,"height":128,"floor":false,
+        "background":[0,0,0],"camera":{{"pos":[0,0,0],"target":[0,0,-1],"fov_deg":40}},
+        "passes":["rgb"],"output":"{}",
+        "actors":[{{"model":"{red}","offset":[0,0,-10000000]}},{{"model":"{blue}","offset":[0,0,-10000010]}}]}}"#,
+        esc_path(&out_p)
+    ));
+    if extract_str(&out, "depth_mode") == Some("standard_infinite") {
+        eprintln!(
+            "Skipping plate order check: standard_infinite depth cannot separate 10 m at 1e7 m"
+        );
+        return;
+    }
+    // the red plate spans about pixels 29..99 on both axes; sample well inside it
+    let (w, _, px) = decode_stored_png_rgb(&out_p);
+    let inside: Vec<[u8; 3]> = (40..88)
+        .flat_map(|y| (40..88).map(move |x| y * w + x))
+        .map(|i| px[i])
+        .collect();
+    let red_px = inside.iter().filter(|p| p[0] > p[2]).count();
+    let frac = red_px as f64 / inside.len() as f64;
+    eprintln!(
+        "red plate in front at 1e7 m: {:.2}% of its pixels",
+        frac * 100.0
+    );
+    assert!(
+        frac >= 0.999,
+        "the plate 10 m nearer must cover its pixels: {frac:.4}"
+    );
+}
+
+/// V7: a 1e7 m sphere whose near surface recedes from 1e3 m to 1e9 m over 120 frames (24 fps,
+/// `flight_6dof` at constant velocity), 96x96 at fov 10°, mask AOV as a png_seq.
+fn receding_sphere_job(dir: &Path, renderer: &str) -> String {
+    let glb = dir.join("moon.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_sphere(
+        [0.0; 3],
+        1e7,
+        32,
+        64,
+        &PbrMat::new("moon", [0.75; 3], 0.0, 0.8),
+    );
+    fs::write(&glb, b.build()).unwrap();
+    format!(
+        r#"{{"op":"shot","renderer":"{renderer}","width":96,"height":96,"fps":24,"start_frame":0,
+        "end_frame":119,"format":"png_seq","floor":false,"background":[0,0,0],
+        "camera":{{"pos":[0,0,0],"target":[0,0,-1],"fov_deg":10}},"passes":["mask"],"output":"{}",
+        "actors":[{{"model":"{}","flight_6dof":{{"duration_s":5,"dry_mass_kg":1000,
+        "position":[0,0,-10001000],"velocity":[0,0,-{}]}}}}]}}"#,
+        esc_path(&dir.join(renderer)),
+        esc_path(&glb),
+        RECEDE_SPEED
+    )
+}
+
+/// 1e9 m in 119 frames at 24 fps.
+const RECEDE_SPEED: f64 = 1e9 * 24.0 / 119.0;
+
+fn assert_receding_sphere_visible(dir: &Path, renderer: &str) {
+    let focal = 48.0 / 5f64.to_radians().tan();
+    for f in 0..120 {
+        let (w, cover) = mask_cover(&dir.join(renderer).join(format!("mask_{f:04}.png")));
+        let n = cover.iter().filter(|&&c| c).count();
+        let d = 1e7 + 1e3 + RECEDE_SPEED * f as f64 / 24.0;
+        let e = sphere_px(focal, 1e7, d).min((w * w) as f64);
+        assert!(
+            (n as f64 / e - 1.0).abs() <= 0.2,
+            "{renderer} frame {f}: sphere {n} px, expected {e:.0} ±20% (surface {:.3e} m away)",
+            d - 1e7
+        );
+    }
+}
+
+#[test]
+fn cpu_receding_sphere_keeps_its_size_from_1e3_to_1e9_m() {
+    let tmp = TempDir::new("cpu_receding_sphere");
+    run_json_no_autotune(&receding_sphere_job(tmp.path(), "cpu"));
+    assert_receding_sphere_visible(tmp.path(), "cpu");
+}
+
+#[test]
+fn gpu_receding_sphere_stays_visible_from_1e3_to_1e9_m() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("gpu_receding_sphere");
+    if !gpu_active(tmp.path(), "GPU receding sphere test") {
+        return;
+    }
+    run_json_no_autotune(&receding_sphere_job(tmp.path(), "gpu"));
+    assert_receding_sphere_visible(tmp.path(), "gpu");
 }

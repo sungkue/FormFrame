@@ -23,6 +23,10 @@ fn vec3(v: &Val) -> [f64; 3] {
     [a[0].as_f64(), a[1].as_f64(), a[2].as_f64()]
 }
 
+/// Score requests here judge mesh penetration only: the thresholds table merges into the built-in
+/// one key by key, and null leaves a metric unrated.
+const ONLY_PEN: &str = r#""thresholds":{"jitter_m_s2":null,"foot_slide_cm":null,"bone_length_change_pct":null,"joint_limit_excess_deg":null,"floor_penetration_cm":null,"apparel_penetration_cm":null,"grip_failed_frames":null,"fall":null,"popping":null,"floating":null,"com_drift":null}"#;
+
 #[test]
 fn scenario_a_hand_box_partial_dip_then_complete_containment() {
     let tmp = TempDir::new("scen_a");
@@ -124,7 +128,7 @@ fn scenario_a_hand_box_partial_dip_then_complete_containment() {
     fs::write(&glb, build_glb(&doc, &bin)).unwrap();
 
     let gate_str = run_json(&format!(
-        r#"{{"op":"score","model":"{}","clip":"dip","fps":32,"output_mode":"gate","thresholds":{{"jitter_m_s2":{{"warn":50000,"fail":100000,"direction":"max"}}}}}}"#,
+        r#"{{"op":"score","model":"{}","clip":"dip","fps":32,"output_mode":"gate",{ONLY_PEN}}}"#,
         esc_path(&glb)
     ));
     let gate_slice = result_slice(&gate_str);
@@ -168,7 +172,7 @@ fn scenario_a_hand_box_partial_dip_then_complete_containment() {
 
     // Partial-dip-only window still reports the 3.0 cm surface-crossing depth.
     let adv_str = run_json(&format!(
-        r#"{{"op":"score","model":"{}","clip":"dip","fps":32,"mesh_penetration":{{"exclude_pairs":[{{"pair":["RightHandMesh","PropBox"],"frames":[21,25]}}]}},"thresholds":{{"jitter_m_s2":{{"warn":50000,"fail":100000,"direction":"max"}}}}}}"#,
+        r#"{{"op":"score","model":"{}","clip":"dip","fps":32,"mesh_penetration":{{"exclude_pairs":[{{"pair":["RightHandMesh","PropBox"],"frames":[21,25]}}]}},{ONLY_PEN}}}"#,
         esc_path(&glb)
     ));
     let adv = parse_result(&adv_str);
@@ -296,15 +300,9 @@ fn scenario_b_bottle_neck_through_open_shell_mask_4cm() {
         "expected ~4.0 cm depth, got {:?}",
         p
     );
-    // Non-destructive advisory patch: push the bottle back out along the mask's front normal (+Z).
-    let patch = adv
-        .get("suggested_patches")
-        .as_arr()
-        .iter()
-        .find(|p| p.get("issue") == &Val::Str("mesh_penetration".into()))
-        .expect("missing mesh_penetration patch");
-    assert_eq!(patch.get("move").as_str(), "BottleNeckProp");
-    let esc = vec3(patch.get("escape_vector_cm"));
+    // Non-destructive hint on the pair row: push the bottle back out along the mask's front normal (+Z).
+    assert_eq!(p.get("move").as_str(), "BottleNeckProp");
+    let esc = vec3(p.get("escape_vector_cm"));
     assert!(
         (esc[2] - 4.0).abs() <= 0.3 && esc[0].abs() < 0.2 && esc[1].abs() < 0.2,
         "escape {esc:?}"
@@ -600,7 +598,7 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
     }
 
     let self_gate = run_json(&format!(
-        r#"{{"op":"score","model":"{}","clip":"punch_chest","fps":32,"config":{{"floor_y":0.0}},"output_mode":"gate","thresholds":{{"jitter_m_s2":{{"warn":50000,"fail":100000,"direction":"max"}}}}}}"#,
+        r#"{{"op":"score","model":"{}","clip":"punch_chest","fps":32,"config":{{"floor_y":0.0}},"output_mode":"gate",{ONLY_PEN}}}"#,
         esc_path(&self_glb)
     ));
     let sg = parse_result(&self_gate);
@@ -626,7 +624,7 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
 
     // Part C3: allow_self_penetration whitelists the intended RightHand<->Torso contact.
     let allowed_self = run_json(&format!(
-        r#"{{"op":"score","model":"{}","clip":"punch_chest","fps":32,"config":{{"floor_y":0.0}},"output_mode":"gate","mesh_penetration":{{"allow_self_penetration":[["RightHand","Torso"]]}},"thresholds":{{"jitter_m_s2":{{"warn":50000,"fail":100000,"direction":"max"}}}}}}"#,
+        r#"{{"op":"score","model":"{}","clip":"punch_chest","fps":32,"config":{{"floor_y":0.0}},"output_mode":"gate","mesh_penetration":{{"allow_self_penetration":[["RightHand","Torso"]]}},{ONLY_PEN}}}"#,
         esc_path(&self_glb)
     ));
     assert!(
@@ -640,7 +638,7 @@ fn scenario_c_bind_pose_cloth_exemption_and_single_mesh_self_penetration() {
     armor_sword_glb(&stab_glb);
     let stab = |extra: &str| {
         run_json(&format!(
-            r#"{{"op":"score","model":"{}","clip":"stab","fps":32,"config":{{"floor_y":0.0}},"output_mode":"gate"{extra},"thresholds":{{"jitter_m_s2":{{"warn":50000,"fail":100000,"direction":"max"}}}}}}"#,
+            r#"{{"op":"score","model":"{}","clip":"stab","fps":32,"config":{{"floor_y":0.0}},"output_mode":"gate"{extra},{ONLY_PEN}}}"#,
             esc_path(&stab_glb)
         ))
     };
@@ -834,13 +832,14 @@ fn scenario_d_grip_drift_surface_contact_vlm_crops_and_51f_perf() {
     // Rotated 12cm-wide face brings the nearest corner closer than the 3.5 cm centre drift, still > 1.5 cm gap
     assert!(checks[2].get("max_drift_cm").as_f64() > 1.5);
 
-    // Non-destructive suggested_patches: snap vector back onto the anchor and palm clearance delta.
-    let patches = adv.get("suggested_patches").as_arr();
+    // Non-destructive hints as fix on the failed grip_checks rows: snap vector back onto the anchor and
+    // palm clearance delta.
     let patch_for = |id: &str| {
-        patches
+        checks
             .iter()
-            .find(|p| p.get("grip") == &Val::Str(id.into()))
-            .unwrap_or_else(|| panic!("missing grip patch {id}: {adv_str}"))
+            .find(|c| c.get("id") == &Val::Str(id.into()))
+            .map(|c| c.get("fix"))
+            .unwrap_or_else(|| panic!("missing grip check {id}: {adv_str}"))
     };
     let snap = vec3(patch_for("anchor_grip").get("snap_vector_cm"));
     assert!(

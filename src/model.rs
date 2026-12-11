@@ -284,24 +284,45 @@ impl Model {
     pub fn rig(p: &Path) -> R<Self> {
         Self::open(p, false)
     }
+    /// Refuses a load whose read buffers (`raw` bytes) plus the parsed tree of its `json` bytes
+    /// exceed the working-memory budget (`--mem-mb`). The tree estimate is the `J` footprint of
+    /// glTF JSON, mostly short keys and numbers; decoded mesh arrays come after and are not counted.
+    pub(crate) fn check_load_budget(p: &Path, raw: u64, json: u64) -> R<()> {
+        const TREE_BYTES_PER_JSON_BYTE: u64 = 8;
+        let need = raw + json * TREE_BYTES_PER_JSON_BYTE;
+        let budget = crate::system::mem_budget_bytes() as u64;
+        if need > budget {
+            let mb = |b: u64| b as f64 / (1 << 20) as f64;
+            return fail(&format!(
+                "{}: loading needs about {:.0} MB ({raw} B read + {json} B JSON x{TREE_BYTES_PER_JSON_BYTE} parsed), over the {:.0} MB working-memory budget; raise --mem-mb",
+                p.display(),
+                mb(need),
+                mb(budget)
+            ));
+        }
+        Ok(())
+    }
     fn open(p: &Path, mesh: bool) -> R<Self> {
         let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        if f.metadata()?.len() > 128 << 20 {
-            return fail("model exceeds 128 MiB");
-        };
+        let file_len = f.metadata()?.len();
         let mut header = [0; 20];
         f.read_exact(&mut header)?;
         let (mut doc, bin) = if &header[..4] == b"glTF" {
             if u32le(&header[4..]) != 2
-                || u32le(&header[8..]) as u64 != f.metadata()?.len()
+                || u32le(&header[8..]) as u64 != file_len
                 || &header[16..] != b"JSON"
             {
                 return fail("invalid GLB header");
             }
-            let mut jb = vec![0; u32le(&header[12..]).min(16 << 20)];
-            if jb.len() != u32le(&header[12..]) {
-                return fail("GLB JSON too large");
+            let json_len = u32le(&header[12..]);
+            if 20 + json_len as u64 > file_len {
+                return fail(&format!(
+                    "invalid GLB: JSON chunk of {json_len} B, {} B in the file",
+                    file_len - 20
+                ));
             }
+            Self::check_load_budget(p, file_len, json_len as u64)?;
+            let mut jb = vec![0; json_len];
             f.read_exact(&mut jb)?;
             let mut chunk = [0; 8];
             f.read_exact(&mut chunk)?;
@@ -309,14 +330,18 @@ impl Model {
                 return fail("missing GLB BIN");
             }
             let bin_len = u32le(&chunk);
-            if bin_len > (128 << 20) {
-                return fail("GLB BIN exceeds 128 MiB");
+            let left = file_len.saturating_sub(28 + json_len as u64);
+            if bin_len as u64 > left {
+                return fail(&format!(
+                    "invalid GLB: BIN chunk of {bin_len} B, {left} B left in the file"
+                ));
             }
             let mut bin = vec![0u8; bin_len];
             f.read_exact(&mut bin)?;
             (parse(&jb)?, bin)
         } else {
-            (parse(&read_file(p, 16 << 20)?)?, vec![])
+            Self::check_load_budget(p, file_len, file_len)?;
+            (parse(&read_file(p, file_len)?)?, vec![])
         };
         if doc["asset"]["version"].s()? != "2.0" {
             return fail("expected glTF 2.0");
@@ -398,7 +423,11 @@ impl Model {
             return if i < self.names.len() {
                 Ok(i)
             } else {
-                fail("node index out of range")
+                fail(&format!(
+                    "node index {name} out of range: the model has {} nodes (#0..#{})",
+                    self.names.len(),
+                    self.names.len().saturating_sub(1)
+                ))
             };
         }
         let mut it = self
@@ -406,7 +435,15 @@ impl Model {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.as_str() == name);
-        let i = it.next().ok_or_else(|| format!("missing bone {name}"))?.0;
+        let i = it
+            .next()
+            .ok_or_else(|| {
+                format!(
+                    "missing bone {name}{}",
+                    crate::discovery::name_help(name, self.names.iter().map(String::as_str))
+                )
+            })?
+            .0;
         if it.next().is_some() {
             return fail(&format!("ambiguous bone {name}"));
         }
@@ -503,6 +540,7 @@ impl Model {
         }
         let mut vertex_count = 0;
         let mut morph_bytes = 0usize;
+        let budget = crate::system::mem_budget_bytes();
         for (node, n) in self.doc["nodes"].items()?.iter().enumerate() {
             if !visible[node] || n["mesh"] == J::Null {
                 continue;
@@ -661,8 +699,14 @@ impl Model {
                             }
                             morph_bytes =
                                 morph_bytes.saturating_add(a.count * std::mem::size_of::<V>());
-                            if morph_bytes > 96 << 20 {
-                                return fail("decoded morph targets exceed 96 MiB");
+                            // sizes up to the old 96 MiB cap always load; above it the budget decides
+                            if morph_bytes > 96 << 20 && morph_bytes > budget {
+                                let mb = |b: usize| b as f64 / (1 << 20) as f64;
+                                return fail(&format!(
+                                    "decoded morph targets need about {:.0} MB ({morph_bytes} B), over the {:.0} MB working-memory budget; raise --mem-mb",
+                                    mb(morph_bytes),
+                                    mb(budget)
+                                ));
                             }
                             Ok((0..a.count).map(|i| V::from(a.row(i))).collect())
                         };
@@ -771,10 +815,20 @@ impl Model {
         }
         let list = self.doc["animations"].list()?;
         let a = if let Some(i) = index_ref(name) {
-            list.get(i).ok_or("clip index out of range")?
+            list.get(i).ok_or_else(|| {
+                format!(
+                    "clip index {name} out of range: the model has {} clips",
+                    list.len()
+                )
+            })?
         } else {
             let mut hits = list.iter().filter(|a| a["name"].s().ok() == Some(name));
-            let a = hits.next().ok_or_else(|| format!("missing clip {name}"))?;
+            let a = hits.next().ok_or_else(|| {
+                format!(
+                    "missing clip {name}{}",
+                    crate::discovery::name_help(name, list.iter().filter_map(|a| a["name"].s().ok()))
+                )
+            })?;
             if hits.next().is_some() {
                 return fail("duplicate clip name, use #index");
             }
@@ -1054,6 +1108,46 @@ impl Channel {
     }
 }
 impl Clip {
+    /// Linear clip through `poses` (pose k at k / `fps` s): one channel per translation, rotation
+    /// or scale that leaves the rest pose in some frame.
+    pub(crate) fn from_poses(m: &Model, fps: f64, poses: &[Vec<Tr>]) -> Clip {
+        let times: Vec<f64> = (0..poses.len()).map(|k| k as f64 / fps).collect();
+        let parts: [(PathKind, fn(&Tr) -> [f64; 4]); 3] = [
+            (PathKind::Pos, |x: &Tr| {
+                let [a, b, c] = x.t.a();
+                [a, b, c, 0.]
+            }),
+            (PathKind::Rot, |x: &Tr| x.q.a()),
+            (PathKind::Scale, |x: &Tr| {
+                let [a, b, c] = x.s.a();
+                [a, b, c, 0.]
+            }),
+        ];
+        let mut channels = vec![];
+        for (node, rest) in m.rest.iter().enumerate() {
+            for (path, part) in parts {
+                let values: Vec<[f64; 4]> = poses.iter().map(|p| part(&p[node])).collect();
+                if values.iter().any(|v| *v != part(rest)) {
+                    channels.push(Channel {
+                        node,
+                        path,
+                        mode: Mode::Linear,
+                        times: times.clone(),
+                        values,
+                    });
+                }
+            }
+        }
+        Clip {
+            qa: J::Null,
+            channels,
+            duration: times.last().copied().unwrap_or(0.),
+        }
+    }
+    /// The clip moves a bone or a morph weight.
+    pub(crate) fn has_keys(&self) -> bool {
+        !self.channels.is_empty()
+    }
     pub(crate) fn freeze(&mut self, t: f64) {
         for channel in &mut self.channels {
             let value = channel.sample(t);

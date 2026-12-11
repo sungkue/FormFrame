@@ -627,10 +627,11 @@ fn phase2b_mesh_particles_splat_and_mesh_sequence() {
         jstr(&drop_glb),
         jstr(&tmp.path().join("bad.png"))
     );
-    let (ok, _, err) = run_json_res(&bad_job);
+    // with --json the error response is on stdout
+    let (ok, out, _) = run_json_res(&bad_job);
     assert!(!ok, "mesh particle without model must be rejected");
     assert!(
-        err.contains("model") || err.contains("mesh"),
-        "unexpected validation error: {err}"
+        out.contains("model") || out.contains("mesh"),
+        "unexpected validation error: {out}"
     );
 }

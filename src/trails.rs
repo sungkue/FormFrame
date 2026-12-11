@@ -463,7 +463,8 @@ impl Analysis {
         result["arc_metrics"] = dyn_out.arc_metrics_json;
         result["dynamics"] = dyn_out.dynamics_json;
         if !dyn_out.suggested_patches.is_empty() {
-            result["suggested_patches"] = arr(dyn_out.suggested_patches);
+            result["suggested_patches"] =
+                arr(dyn_out.suggested_patches.into_iter().map(|(_, p)| p));
         }
         Ok(())
     }

@@ -139,7 +139,8 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     assert!(shot_props.contains_key("terrain"));
     assert!(!shot_props.contains_key("vfx_fluid_2d"));
 
-    // Default L3 is a one-level summary: nested fields name the dotted path that expands them.
+    // Default L3 is a one-level summary: a nested field names its field count; `more` names the
+    // dotted-path syntax that expands it.
     let (c_act, out_act) = run_cli(
         &[
             "tool", "describe", "--op", "shot", "--fields", "actors", "--json",
@@ -159,7 +160,9 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         .get("fields")
         .get("cloth_sway")
         .as_str();
-    assert!(cloth.contains("see actors.cloth_sway"), "got: {cloth}");
+    assert!(cloth.contains(" fields)"), "got: {cloth}");
+    let more = act.get("more").as_str();
+    assert!(more.contains("--fields <field>[.<sub>]"), "got: {more}");
 
     let (c_sub, out_sub) = run_cli(
         &[
@@ -209,13 +212,11 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         "shot summary too large: {} bytes",
         out_top.len()
     );
-    assert!(
-        parse_json(&out_top)
-            .get("schema")
-            .get("fields")
-            .as_obj()
-            .contains_key("actors")
-    );
+    let top = parse_json(&out_top);
+    assert!(top.get("schema").get("fields").as_obj().contains_key("actors"));
+    // a summary line carries the field's bounds
+    let frame = top.get("schema").get("fields").get("frame").as_str();
+    assert!(frame.starts_with("int 0.."), "{frame}");
 
     let (c_ds, out_ds) = run_cli(
         &["tool", "describe", "--domain", "modeling", "--json"],
@@ -289,4 +290,75 @@ fn typo_and_validation_errors_suggest_closest_field_and_op_command() {
         out.contains("tool describe --op mesh-polish"),
         "missing op-scoped help hint: {out}"
     );
+}
+
+#[test]
+fn unknown_describe_fields_say_where_they_are_and_fail_together() {
+    let (code, out) = run_cli(
+        &[
+            "tool",
+            "describe",
+            "--op",
+            "shot",
+            "--fields",
+            "retopo,shot_size,bevel_radius,camera.fov_dg,camera",
+            "--json",
+        ],
+        None,
+    );
+    assert_ne!(code, 0, "{out}");
+    for hint in [
+        "'retopo' is an op: formframe tool describe --op retopo",
+        "did you mean 'camera.shot_size'",
+        "formframe tool describe --op mesh-polish --fields bevel_radius",
+        "did you mean 'camera.fov_deg'?",
+    ] {
+        assert!(out.contains(hint), "missing {hint}: {out}");
+    }
+    // --full checks the whole dotted path, not only its first segment
+    let (code, out) = run_cli(
+        &[
+            "tool",
+            "describe",
+            "--op",
+            "shot",
+            "--fields",
+            "camera.fov_dg",
+            "--full",
+            "--json",
+        ],
+        None,
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("did you mean 'camera.fov_deg'?"), "{out}");
+}
+
+#[test]
+fn templates_and_domain_guidance_do_not_prescribe_checks() {
+    for wf in ["master_modeling", "auto_rig_and_inspect", "multiview_mocap", "beat_sync_cutscene", "async_batch"] {
+        let (code, out) = run_cli(&["tool", "template", wf, "--json"], None);
+        assert_eq!(code, 0, "template {wf} failed: {out}");
+        for banned in ["only_if_pass", "mesh-qa", "\"score\"", "framing-qa", "rig_qa"] {
+            assert!(!out.contains(banned), "template {wf} still contains {banned}");
+        }
+    }
+    let (code, _) = run_cli(&["tool", "template", "async_qa_gated_batch", "--json"], None);
+    assert_ne!(code, 0, "old template name must be gone");
+    for domain in ["modeling", "rigging", "motion", "lookdev", "cinematic", "pipeline"] {
+        let (code, out) = run_cli(&["tool", "domain", domain, "--json"], None);
+        assert_eq!(code, 0, "{out}");
+        for banned in [
+            "master gate",
+            "Always ",
+            "before final",
+            "async_qa_gated_batch",
+            "Use compact",
+            "during iteration",
+            "Chain >=2",
+            "Preserve combat",
+            "\"pipelines\"",
+        ] {
+            assert!(!out.contains(banned), "domain {domain} still contains {banned}");
+        }
+    }
 }

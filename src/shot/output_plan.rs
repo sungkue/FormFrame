@@ -1,4 +1,4 @@
-use super::{Scene, path, world::World};
+use super::{Scene, path, scene::over_budget, world::World};
 use crate::{R, fail, json::*};
 use std::path::{Path, PathBuf};
 
@@ -16,14 +16,15 @@ pub(super) struct OutputPlan<'j> {
 
 impl<'j> OutputPlan<'j> {
     pub(super) fn check(j: &'j J, scene: &mut Scene, world: &World) -> R<Self> {
-        let World {
-            single, start, end, ..
-        } = *world;
+        let World { start, end, .. } = *world;
         let (w, h, mem_limit) = (scene.w, scene.h, scene.mem_limit);
-        let zero = scene.names.is_empty();
+        // a dry run plans no frames, so an existing output does not block it
+        let zero = scene.names.is_empty() || j["dry_run"] == J::Bool(true);
         let out = Path::new(j["output"].s().unwrap_or(""));
-        let seq = !zero && single.is_none() && j["format"].s().ok() == Some("png_seq");
-        let video = !zero && single.is_none() && !seq;
+        // validate::output_extension has matched the output path to this kind
+        let kind = super::output_ext(j);
+        let seq = !zero && kind.is_none();
+        let video = !zero && kind == Some("mp4");
         if video && scene.film.transparent {
             return fail("transparent background requires PNG output");
         }
@@ -33,23 +34,24 @@ impl<'j> OutputPlan<'j> {
                 .saturating_add(a.physics.snapshot_bytes().saturating_mul(end - start + 1));
         }
         if scene.budget > mem_limit {
-            return fail("physics snapshots exceed working memory estimate");
-        }
-        if video
-            && scene.budget + scene.names.len() * (w * h * 12 + (12 << 20)) > scene.video_limit()
-        {
-            return fail(
-                "video encoder working set exceeds budget; use png_seq or reduce dimensions",
+            return over_budget(
+                &format!("physics snapshots of {} frames", end - start + 1),
+                scene.budget,
+                mem_limit,
             );
         }
-        if video && (w % 2 != 0 || h % 2 != 0) {
-            return fail("MP4 needs even dimensions");
+        let encoder = scene.budget + scene.names.len() * (w * h * 12 + (12 << 20));
+        if video && encoder > scene.video_limit() {
+            return over_budget("the MP4 encoder working set", encoder, scene.video_limit());
+        }
+        if video {
+            crate::validate::mp4_even(w, h)?;
         }
         if !video && !zero && j["audio"] != J::Null {
             return fail("audio requires MP4");
         }
         let new_dir = seq && !out.exists();
-        let paths = if seq {
+        let paths = if seq || zero {
             vec![]
         } else {
             scene
@@ -59,11 +61,8 @@ impl<'j> OutputPlan<'j> {
                 .map(|(i, n)| path(out, n, i))
                 .collect::<R<Vec<_>>>()?
         };
-        if let Some(p) = paths.iter().find(|p| p.exists()) {
-            return fail(&format!(
-                "shot output already exists: {}; pass --final to replace it, or --override output=<new_path>",
-                p.display()
-            ));
+        for p in &paths {
+            crate::validate::new_output(j, p)?;
         }
         let frames = if zero {
             None

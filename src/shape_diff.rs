@@ -216,6 +216,8 @@ struct ViewEval {
     view_name: String,
     iou: f64,
     chamfer_px: f64,
+    /// chamfer_px as % of the image diagonal
+    chamfer_diag_pct: f64,
     aspect_err_pct: f64,
     internal_edge_match: f64,
     slice_errors: Vec<SliceErr>,
@@ -248,9 +250,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         _ => V(0.0, 0.0, 1.0),
     };
     let slices = j["slices"].opt_u(24)?;
-    if !(4..=128).contains(&slices) {
-        return fail("shape-diff slices must be in 4..=128");
-    }
     let auto_align = j["auto_align"] != J::Bool(false);
     let bg_mode = j["bg_mode"].s().unwrap_or("auto");
     let compact = j["compact"] == J::Bool(true);
@@ -266,9 +265,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             });
         }
         J::Arr(items) => {
-            if items.is_empty() {
-                return fail("shape-diff reference array cannot be empty");
-            }
             for item in items {
                 let img_p = item["image"].s()?;
                 let vname = item["view"].s()?;
@@ -563,15 +559,17 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             } else {
                 0.0
             };
+            // an empty band falls back to the reference centroid on the scan's own screen axis
+            let ref_c = if slice_is_vertical { rcx } else { rcy };
             let rc_px = if ref_n > 0 {
                 ref_c_sum / ref_n as f64
             } else {
-                rcx
+                ref_c
             };
             let mc_px = if mod_n > 0 {
                 mod_c_sum / mod_n as f64
             } else {
-                rcx
+                ref_c
             };
             let width_err_pct = if rw_px > 0.5 {
                 (mw_px - rw_px) / rw_px * 100.0
@@ -637,6 +635,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             view_name: rv.name.to_owned(),
             iou: sil_iou,
             chamfer_px,
+            chamfer_diag_pct: chamfer_px / (rw as f64).hypot(rh as f64) * 100.0,
             aspect_err_pct,
             internal_edge_match,
             slice_errors,
@@ -662,6 +661,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let n_views = evals.len().max(1) as f64;
     let avg_iou = evals.iter().map(|e| e.iou).sum::<f64>() / n_views;
     let avg_chamfer = evals.iter().map(|e| e.chamfer_px).sum::<f64>() / n_views;
+    let avg_chamfer_diag_pct = evals.iter().map(|e| e.chamfer_diag_pct).sum::<f64>() / n_views;
     let worst_aspect_err = evals
         .iter()
         .map(|e| e.aspect_err_pct)
@@ -670,12 +670,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let avg_int_edge = evals.iter().map(|e| e.internal_edge_match).sum::<f64>() / n_views;
 
     let mut all_slices: Vec<&SliceErr> = evals.iter().flat_map(|e| e.slice_errors.iter()).collect();
-    let max_slice = all_slices
-        .iter()
-        .copied()
-        .max_by(|a, b| a.width_err_pct.abs().total_cmp(&b.width_err_pct.abs()));
-    let max_abs_slice_pct = max_slice.map_or(0.0, |s| s.width_err_pct.abs());
-
     all_slices.sort_by(|a, b| {
         b.width_err_pct
             .abs()
@@ -683,102 +677,142 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             .then_with(|| a.view.cmp(&b.view))
             .then_with(|| a.span[0].total_cmp(&b.span[0]))
     });
+    // signed error of the slice with the largest |width_err_pct|
+    let worst_slice_pct = all_slices.first().map_or(0.0, |s| s.width_err_pct);
 
-    let mut suggested_patches = Vec::new();
-    for s in all_slices.iter().take(5) {
-        if s.width_err_pct.abs() <= 5.0 && s.center_shift_m.abs() <= 0.015 * model_axis_m {
-            continue;
-        }
-        let kind = if s.width_err_pct > 0.0 {
-            "excess volume"
+    // Verdict only when the request asks for one: a limit named in `thresholds`, or gate output,
+    // whose table keeps the built-in 0.90 / 4 px / 5 % / 8 % for the limits it does not name.
+    let th = &j["thresholds"];
+    let gate = crate::gate::is_gate(j);
+    let limit = |key: &str, gate_default: Option<f64>| -> R<Option<f64>> {
+        if th[key] == J::Null {
+            Ok(gate_default.filter(|_| gate))
         } else {
-            "missing volume"
-        };
-        suggested_patches.push(obj([
-            ("view", st(&s.view)),
-            ("axis", st(axis_str)),
-            ("span", nums(s.span.map(round4))),
-            ("width_err_pct", J::Num(round2(s.width_err_pct))),
-            ("center_shift_m", J::Num(round4(s.center_shift_m))),
-            ("recommended_scale", J::Num(round4(s.recommended_scale))),
-            ("recommended_offset_m", J::Num(round4(s.recommended_offset_m))),
-            (
-                "action",
-                st(&format!(
-                    "Scale cross-section by {:.3}x in {axis_str}=[{:.3}, {:.3}]m ({kind} {:+.1}%, offset {:+.4}m)",
-                    s.recommended_scale, s.span[0], s.span[1], s.width_err_pct, s.recommended_offset_m
-                )),
-            ),
-        ]));
-    }
-
-    let passed = avg_iou >= 0.90
-        && avg_chamfer <= 4.0
-        && worst_aspect_err.abs() <= 5.0
-        && max_abs_slice_pct <= 8.0;
-    let summary = format!(
-        "SHAPE_DIFF={} IOU={:.3} CHAMFER={:.1}px ASPECT={:+.1}% INT_EDGE={:.2} MAX_SLICE={:+.1}%",
-        if passed { "PASS" } else { "FAIL" },
-        avg_iou,
-        avg_chamfer,
-        worst_aspect_err,
-        avg_int_edge,
-        max_slice.map_or(0.0, |s| s.width_err_pct)
+            th[key].f().map(Some)
+        }
+    };
+    let iou_min = limit("silhouette_iou", Some(0.90))?;
+    let chamfer_max = limit("contour_chamfer_px", Some(4.0))?;
+    let chamfer_diag_max = limit("contour_chamfer_diag_pct", None)?;
+    let aspect_max = limit("aspect_ratio_err_pct", Some(5.0))?;
+    let slice_max = limit("slice_width_err_pct", Some(8.0))?;
+    let verdict = [iou_min, chamfer_max, chamfer_diag_max, aspect_max, slice_max]
+        .iter()
+        .any(|l| l.is_some());
+    let passed = iou_min.is_none_or(|v| avg_iou >= v)
+        && chamfer_max.is_none_or(|v| avg_chamfer <= v)
+        && chamfer_diag_max.is_none_or(|v| avg_chamfer_diag_pct <= v)
+        && aspect_max.is_none_or(|v| worst_aspect_err.abs() <= v)
+        && slice_max.is_none_or(|v| worst_slice_pct.abs() <= v);
+    let measured = format!(
+        "IOU={:.3} CHAMFER={:.1}px ASPECT={:+.1}% INT_EDGE={:.2} MAX_SLICE={:+.1}%",
+        avg_iou, avg_chamfer, worst_aspect_err, avg_int_edge, worst_slice_pct
     );
+    let summary = if verdict {
+        format!(
+            "SHAPE_DIFF={} {measured}",
+            if passed { "PASS" } else { "FAIL" }
+        )
+    } else {
+        measured
+    };
+    // Slices past the caller's slice limit, worst first.
+    let over_limit: Vec<&SliceErr> = slice_max.map_or(Vec::new(), |lim| {
+        all_slices
+            .iter()
+            .copied()
+            .take_while(|s| s.width_err_pct.abs() > lim)
+            .collect()
+    });
 
-    if crate::gate::is_gate(j) {
+    if gate {
         let mut issues = Vec::new();
         let axis_center = [
             (lo.0 + hi.0) * 0.5,
             (lo.1 + hi.1) * 0.5,
             (lo.2 + hi.2) * 0.5,
         ];
-        if avg_iou < 0.90 {
-            issues.push(crate::gate::GateIssue::target(
-                "silhouette_iou_pct",
-                "mesh",
-                (1.0 - avg_iou) * 100.0,
-                avg_iou * 100.0,
-                0,
-                vec![0],
-                Some(axis_center),
-            ));
-        }
-        if avg_chamfer > 4.0 {
-            issues.push(crate::gate::GateIssue::target(
-                "contour_chamfer_px",
-                "mesh",
-                avg_chamfer * 5.0,
-                avg_chamfer,
-                0,
-                vec![0],
-                Some(axis_center),
-            ));
-        }
-        if worst_aspect_err.abs() > 5.0 {
-            issues.push(crate::gate::GateIssue::target(
-                "aspect_ratio_err_pct",
-                "mesh",
-                worst_aspect_err.abs(),
-                worst_aspect_err,
-                0,
-                vec![0],
-                Some(axis_center),
-            ));
-        }
-        for s in all_slices.iter() {
-            if s.width_err_pct.abs() > 8.0 {
-                let mut pos = axis_center;
-                pos[axis_idx] = (s.span[0] + s.span[1]) * 0.5;
-                issues.push(crate::gate::GateIssue::target(
-                    "slice_width_err_pct",
-                    &s.view,
-                    s.width_err_pct.abs(),
-                    s.width_err_pct,
+        if let Some(min) = iou_min
+            && avg_iou < min
+        {
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "silhouette_iou_pct",
+                    "mesh",
+                    (1.0 - avg_iou) * 100.0,
+                    avg_iou * 100.0,
                     0,
                     vec![0],
-                    Some(pos),
-                ));
+                    Some(axis_center),
+                )
+                .with_threshold(min * 100.0),
+            );
+        }
+        if let Some(max) = chamfer_max
+            && avg_chamfer > max
+        {
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "contour_chamfer_px",
+                    "mesh",
+                    avg_chamfer * 5.0,
+                    avg_chamfer,
+                    0,
+                    vec![0],
+                    Some(axis_center),
+                )
+                .with_threshold(max),
+            );
+        }
+        if let Some(max) = chamfer_diag_max
+            && avg_chamfer_diag_pct > max
+        {
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "contour_chamfer_diag_pct",
+                    "mesh",
+                    avg_chamfer_diag_pct,
+                    avg_chamfer_diag_pct,
+                    0,
+                    vec![0],
+                    Some(axis_center),
+                )
+                .with_threshold(max),
+            );
+        }
+        if let Some(max) = aspect_max
+            && worst_aspect_err.abs() > max
+        {
+            issues.push(
+                crate::gate::GateIssue::target(
+                    "aspect_ratio_err_pct",
+                    "mesh",
+                    worst_aspect_err.abs(),
+                    worst_aspect_err,
+                    0,
+                    vec![0],
+                    Some(axis_center),
+                )
+                .with_threshold(max),
+            );
+        }
+        // over_limit is empty without a slice limit
+        if let Some(lim) = slice_max {
+            for s in &over_limit {
+                let mut pos = axis_center;
+                pos[axis_idx] = (s.span[0] + s.span[1]) * 0.5;
+                issues.push(
+                    crate::gate::GateIssue::target(
+                        "slice_width_err_pct",
+                        &s.view,
+                        s.width_err_pct.abs(),
+                        s.width_err_pct,
+                        0,
+                        vec![0],
+                        Some(pos),
+                    )
+                    .with_threshold(lim),
+                );
             }
         }
         return Ok(crate::gate::build_gate_report(
@@ -789,18 +823,53 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ));
     }
 
+    let suggested_patches: Vec<J> = over_limit
+        .iter()
+        .take(5)
+        .map(|s| {
+            let kind = if s.width_err_pct > 0.0 {
+                "excess volume"
+            } else {
+                "missing volume"
+            };
+            obj([
+                ("view", st(&s.view)),
+                ("axis", st(axis_str)),
+                ("span", nums(s.span.map(round4))),
+                ("width_err_pct", J::Num(round2(s.width_err_pct))),
+                ("center_shift_m", J::Num(round4(s.center_shift_m))),
+                ("recommended_scale", J::Num(round4(s.recommended_scale))),
+                ("recommended_offset_m", J::Num(round4(s.recommended_offset_m))),
+                (
+                    "action",
+                    st(&format!(
+                        "Scale cross-section by {:.3}x in {axis_str}=[{:.3}, {:.3}]m ({kind} {:+.1}%, offset {:+.4}m)",
+                        s.recommended_scale, s.span[0], s.span[1], s.width_err_pct, s.recommended_offset_m
+                    )),
+                ),
+            ])
+        })
+        .collect();
+
+    // Every number a verdict can be fed by, in every output mode.
+    let mut out = obj([
+        ("ok", J::Bool(true)),
+        ("op", st("shape-diff")),
+        ("summary", st(&summary)),
+        ("silhouette_iou", J::Num(round4(avg_iou))),
+        ("contour_chamfer_px", J::Num(round2(avg_chamfer))),
+        ("contour_chamfer_diag_pct", J::Num(round4(avg_chamfer_diag_pct))),
+        ("aspect_ratio_err_pct", J::Num(round2(worst_aspect_err))),
+        ("slice_width_err_pct", J::Num(round2(worst_slice_pct))),
+    ]);
+    if let Ok(p) = j["output_overlay"].s() {
+        out["output_overlay"] = st(p);
+    }
+    if verdict {
+        out["passed"] = J::Bool(passed);
+    }
     if compact {
-        let mut out = obj([
-            ("ok", J::Bool(true)),
-            ("op", st("shape-diff")),
-            ("passed", J::Bool(passed)),
-            ("summary", st(&summary)),
-            ("silhouette_iou", J::Num(round4(avg_iou))),
-        ]);
-        if let Ok(p) = j["output_overlay"].s() {
-            out["output_overlay"] = st(p);
-        }
-        if !passed {
+        if !suggested_patches.is_empty() {
             out["suggested_patches"] = arr(suggested_patches.into_iter().take(3));
         }
         return Ok(out);
@@ -830,32 +899,23 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
     }
 
-    let mut out = obj([
-        ("ok", J::Bool(true)),
-        ("op", st("shape-diff")),
-        ("passed", J::Bool(passed)),
-        ("summary", st(&summary)),
-        ("axis", st(axis_str)),
-        ("silhouette_iou", J::Num(round4(avg_iou))),
-        ("contour_chamfer_px", J::Num(round2(avg_chamfer))),
-        ("aspect_ratio_err_pct", J::Num(round2(worst_aspect_err))),
-        ("internal_edge_match", J::Num(round4(avg_int_edge))),
-        ("slice_errors", arr(flat_slices)),
-        ("suggested_patches", arr(suggested_patches)),
-    ]);
+    out["axis"] = st(axis_str);
+    out["internal_edge_match"] = J::Num(round4(avg_int_edge));
+    out["slice_errors"] = arr(flat_slices);
+    if verdict {
+        out["suggested_patches"] = arr(suggested_patches);
+    }
     if evals.len() > 1 {
         out["views"] = arr(evals.iter().map(|e| {
             obj([
                 ("view", st(&e.view_name)),
                 ("silhouette_iou", J::Num(round4(e.iou))),
                 ("contour_chamfer_px", J::Num(round2(e.chamfer_px))),
+                ("contour_chamfer_diag_pct", J::Num(round4(e.chamfer_diag_pct))),
                 ("aspect_ratio_err_pct", J::Num(round2(e.aspect_err_pct))),
                 ("internal_edge_match", J::Num(round4(e.internal_edge_match))),
             ])
         }));
-    }
-    if let Ok(p) = j["output_overlay"].s() {
-        out["output_overlay"] = st(p);
     }
     Ok(out)
 }

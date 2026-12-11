@@ -1,5 +1,6 @@
 {
   "studio_pbr": {
+    "description": "Neutral studio PBR: ACES, shadows, contact shadows, SSAO, floor on, no bloom.",
     "defaults": {
       "quality": "high",
       "lighting": "studio",
@@ -16,6 +17,7 @@
     }
   },
   "cinematic_agx": {
+    "description": "Dramatic AgX look: SSR, SSGI, soft bloom and vignette, no floor.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -35,6 +37,7 @@
     }
   },
   "night_interior": {
+    "description": "Low-key AgX interior: dim cool ambient key (shot), bloom, vignette, grain.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -58,6 +61,7 @@
     }
   },
   "daylight_exterior": {
+    "description": "Bright AgX exterior: warm 1.8 sun key (shot), SSGI, light bloom.",
     "defaults": {
       "quality": "high",
       "lighting": "studio",
@@ -78,6 +82,7 @@
     }
   },
   "clay_turntable": {
+    "description": "Balanced-quality clay appearance under studio light with ACES and floor.",
     "defaults": {
       "quality": "balanced",
       "appearance": "clay",
@@ -93,6 +98,7 @@
     }
   },
   "preview_fast": {
+    "description": "Fastest iteration: quality fast, shadows/SSAO/SSR/SSGI/bloom off.",
     "defaults": {
       "quality": "fast",
       "ssaa": 1,
@@ -106,6 +112,7 @@
     }
   },
   "ink_wash_drama": {
+    "description": "NPR ink wash: ink bands, ink outline, warm aerial_fog, no bloom.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -143,6 +150,7 @@
     }
   },
   "stylized_cel": {
+    "description": "NPR cel: 3-band cel ramp, rim light, cel outline, bloom, floor.",
     "defaults": {
       "quality": "high",
       "lighting": "studio",
@@ -162,6 +170,7 @@
     }
   },
   "dark_fantasy_rim": {
+    "description": "Dark AgX: strong cool rim light, dark aerial_fog, cool god_rays, vignette.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -199,6 +208,7 @@
     }
   },
   "modeling_catchlight": {
+    "description": "Modeling review: dark background, 3-point catchlight keys and metal override (shot), rim light.",
     "defaults": {
       "quality": "high",
       "lighting": "dramatic",
@@ -243,6 +253,7 @@
     }
   },
   "cine_golden_hour": {
+    "description": "Hable film look: full lens block (halation, streaks, motion blur, split-tone grade), warm low key (shot). No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -294,6 +305,7 @@
     }
   },
   "cine_anamorphic": {
+    "description": "Hable film look with stronger anamorphic streaks/ghosts and edge blur. No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -334,6 +346,7 @@
     }
   },
   "cine_storm": {
+    "description": "AgX storm look: lens block with cold grade, cold aerial_fog (shot). No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -387,6 +400,7 @@
     }
   },
   "cine_epic_exterior": {
+    "description": "Hable exterior: physical sky atmosphere with clouds, god_rays, full lens block. No dof of its own: a job dof is shaped oval by lens.dof_anamorphic and focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
     "defaults": {
       "quality": "high",
       "ssaa": 1,
@@ -451,6 +465,348 @@
         }
       },
       "floor": false
+    }
+  },
+  "cinematic_agx_v2": {
+    "description": "Supersedes cinematic_agx. Dramatic AgX look: SSR, SSGI, soft bloom and vignette, floor on.",
+    "defaults": {
+      "quality": "high",
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "agx",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.2,
+      "ssr": 0.55,
+      "ssgi": 0.45,
+      "exposure": 1.05,
+      "bloom": {"threshold": 1.1, "intensity": 0.16, "radius": 6},
+      "vignette": {"strength": 0.22, "radius": 0.62, "softness": 0.45},
+      "floor": true
+    }
+  },
+  "night_interior_v2": {
+    "description": "Supersedes night_interior. Low-key AgX interior: dim cool ambient key (shot), bloom, vignette, grain, floor on.",
+    "defaults": {
+      "quality": "high",
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "agx",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.4,
+      "ssr": 0.65,
+      "ssgi": 0.5,
+      "exposure": 1.0,
+      "bloom": {"threshold": 1.0, "intensity": 0.22, "radius": 8},
+      "vignette": {"strength": 0.35, "radius": 0.58, "softness": 0.45},
+      "grain": {"strength": 0.015, "size": 1.0},
+      "floor": true
+    },
+    "shot_defaults": {
+      "light_keys": [{"frame": 0, "ambient": [0.06, 0.07, 0.09], "key_intensity": 0.35}]
+    }
+  },
+  "daylight_exterior_v2": {
+    "description": "Supersedes daylight_exterior. Bright AgX exterior: warm 1.8 sun key (shot), SSGI, light bloom, floor on.",
+    "defaults": {
+      "quality": "high",
+      "lighting": "studio",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "agx",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 0.9,
+      "ssgi": 0.35,
+      "exposure": 1.05,
+      "bloom": {"threshold": 1.4, "intensity": 0.10, "radius": 5},
+      "floor": true
+    },
+    "shot_defaults": {
+      "light_keys": [{"frame": 0, "key_color": [1.0, 0.97, 0.92], "key_intensity": 1.8}]
+    }
+  },
+  "ink_wash_drama_v2": {
+    "description": "Supersedes ink_wash_drama. NPR ink wash: ink bands, ink outline, warm aerial_fog, no bloom, floor on.",
+    "defaults": {
+      "quality": "high",
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "agx",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.2,
+      "exposure": 1.05,
+      "ink_wash": {"bands": 4, "bleed": 0.4, "paper_warmth": 0.16},
+      "sss_wrap": {"strength": 0.32},
+      "outline": {
+        "mode": "ink",
+        "width_px": 2.4,
+        "light_taper": 0.55,
+        "dry_brush": 0.45,
+        "ink_noise": 0.38,
+        "color": [14.0, 14.0, 18.0]
+      },
+      "aerial_fog": {
+        "near_start": 4.0,
+        "mid_dist": 16.0,
+        "far_end": 52.0,
+        "near_color": [238.0, 224.0, 198.0],
+        "mid_color": [166.0, 174.0, 182.0],
+        "far_color": [132.0, 142.0, 152.0],
+        "density": 1.4,
+        "desaturate_mid": 0.35,
+        "desaturate_far": 0.8
+      },
+      "bloom": false,
+      "floor": true
+    }
+  },
+  "dark_fantasy_rim_v2": {
+    "description": "Supersedes dark_fantasy_rim. Dark AgX: strong cool rim light, dark aerial_fog, cool god_rays, vignette, floor on.",
+    "defaults": {
+      "quality": "high",
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "agx",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.35,
+      "exposure": 1.0,
+      "rim_light": {"strength": 1.6, "power": 2.6, "color": [0.65, 0.85, 1.35], "backlit": 0.65},
+      "sss_wrap": {"strength": 0.22},
+      "aerial_fog": {
+        "near_start": 3.5,
+        "mid_dist": 15.0,
+        "far_end": 48.0,
+        "near_color": [42.0, 46.0, 58.0],
+        "mid_color": [64.0, 76.0, 98.0],
+        "far_color": [92.0, 112.0, 142.0],
+        "density": 1.8,
+        "desaturate_mid": 0.45,
+        "desaturate_far": 0.8
+      },
+      "god_rays": {
+        "intensity": 0.55,
+        "decay": 0.94,
+        "density": 0.9,
+        "samples": 32,
+        "threshold": 0.2,
+        "color": [190.0, 215.0, 255.0]
+      },
+      "vignette": {"strength": 0.32, "radius": 0.6, "softness": 0.45},
+      "floor": true
+    }
+  },
+  "cine_golden_hour_v2": {
+    "description": "Supersedes cine_golden_hour. Hable film look: lens block (halation, streaks, ghosts, split-tone grade; no motion blur, edge blur, distortion or oval dof), warm low key from the camera side at front 3/4 with a golden rim from behind (shot), floor on. No dof of its own: a job dof focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
+    "defaults": {
+      "quality": "high",
+      "ssaa": 1,
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "hable",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.15,
+      "ssr": 0.35,
+      "ssgi": 0.40,
+      "exposure": 1.0,
+      "chromatic_aberration": 1.5,
+      "bloom": {"threshold": 1.15, "intensity": 0.14, "radius": 6},
+      "vignette": {"strength": 0.18, "radius": 0.62, "softness": 0.45},
+      "grain": {"strength": 0.045, "size": 1.35},
+      "lens": {
+        "halation": 0.085,
+        "anamorphic_streaks": 0.085,
+        "anamorphic_ghosts": 0.014,
+        "grade": {
+          "split_tone": true,
+          "warm_highlights": [1.045, 1.0, 0.91],
+          "cool_shadows": [0.90, 0.985, 1.10],
+          "shadow_strength": 0.65,
+          "black_lift": 0.01,
+          "contrast": 0.50,
+          "saturation": 1.10
+        }
+      },
+      "floor": true
+    },
+    "shot_defaults": {
+      "light_keys": [
+        {
+          "frame": 0,
+          "ambient": [0.11, 0.13, 0.17],
+          "key_dir": [-0.62, 0.35, 0.70],
+          "key_color": [1.0, 0.84, 0.64],
+          "key_intensity": 2.2,
+          "rim_dir": [0.55, 0.3, -0.78],
+          "rim_color": [1.0, 0.8, 0.55],
+          "rim_intensity": 1.4
+        }
+      ]
+    }
+  },
+  "cine_anamorphic_v2": {
+    "description": "Supersedes cine_anamorphic. Hable film look with stronger anamorphic streaks and ghosts (no motion blur, edge blur, distortion or oval dof), floor on. No dof of its own: a job dof focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
+    "defaults": {
+      "quality": "high",
+      "ssaa": 1,
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "hable",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.2,
+      "ssr": 0.50,
+      "ssgi": 0.40,
+      "exposure": 1.0,
+      "chromatic_aberration": 1.8,
+      "bloom": {"threshold": 1.05, "intensity": 0.16, "radius": 6},
+      "vignette": {"strength": 0.20, "radius": 0.60, "softness": 0.45},
+      "grain": {"strength": 0.04, "size": 1.25},
+      "lens": {
+        "halation": 0.095,
+        "anamorphic_streaks": 0.14,
+        "anamorphic_ghosts": 0.024,
+        "grade": {
+          "split_tone": true,
+          "warm_highlights": [1.03, 1.0, 0.94],
+          "cool_shadows": [0.89, 0.97, 1.10],
+          "shadow_strength": 0.60,
+          "black_lift": 0.009,
+          "contrast": 0.45,
+          "saturation": 1.08
+        }
+      },
+      "floor": true
+    }
+  },
+  "cine_storm_v2": {
+    "description": "Supersedes cine_storm. AgX storm look: lens block with cold grade (no motion blur, edge blur, distortion or oval dof), cold aerial_fog (shot), floor on. No dof of its own: a job dof focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
+    "defaults": {
+      "quality": "high",
+      "ssaa": 1,
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "agx",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.35,
+      "ssr": 0.60,
+      "ssgi": 0.45,
+      "exposure": 0.95,
+      "chromatic_aberration": 1.2,
+      "bloom": {"threshold": 1.15, "intensity": 0.15, "radius": 7},
+      "vignette": {"strength": 0.26, "radius": 0.58, "softness": 0.48},
+      "grain": {"strength": 0.055, "size": 1.4},
+      "lens": {
+        "halation": 0.06,
+        "anamorphic_streaks": 0.07,
+        "anamorphic_ghosts": 0.012,
+        "grade": {
+          "split_tone": true,
+          "warm_highlights": [1.01, 1.0, 0.96],
+          "cool_shadows": [0.84, 0.94, 1.12],
+          "shadow_strength": 0.72,
+          "black_lift": 0.012,
+          "contrast": 0.52,
+          "saturation": 0.96
+        }
+      },
+      "floor": true
+    },
+    "shot_defaults": {
+      "aerial_fog": {
+        "near_start": 5.0,
+        "mid_dist": 22.0,
+        "far_end": 75.0,
+        "near_color": [138.0, 152.0, 174.0],
+        "mid_color": [102.0, 118.0, 144.0],
+        "far_color": [76.0, 92.0, 118.0],
+        "density": 1.5,
+        "desaturate_mid": 0.40,
+        "desaturate_far": 0.75
+      }
+    }
+  },
+  "cine_epic_exterior_v2": {
+    "description": "Supersedes cine_epic_exterior. Hable exterior: physical sky atmosphere with clouds (sun azimuth not set: the atmosphere default applies unless the job sets it), god_rays, lens block (no motion blur, edge blur, distortion or oval dof), floor on. No dof of its own: a job dof focuses at the camera.target distance unless dof.focus_actor or focus_distance is set (result.auto.dof_focus_m).",
+    "defaults": {
+      "quality": "high",
+      "ssaa": 1,
+      "lighting": "dramatic",
+      "shading": "smooth",
+      "tonemap": true,
+      "tonemap_mode": "hable",
+      "shadows": true,
+      "contact_shadows": true,
+      "ssao": true,
+      "ao_strength": 1.15,
+      "ssr": 0.35,
+      "ssgi": 0.40,
+      "exposure": 1.0,
+      "chromatic_aberration": 1.4,
+      "atmosphere": {
+        "sun_elevation_deg": 13.0,
+        "haze_density": 0.00036,
+        "height_fog_density": 0.0006,
+        "height_fog_falloff": 0.03,
+        "height_fog_base_y": 0.0,
+        "volumetric_scatter": 0.55,
+        "clouds": {
+          "coverage": 0.52,
+          "erosion": 0.40,
+          "alto": 0.35,
+          "cirrus": 0.25,
+          "storm": 0.15,
+          "shadow_strength": 0.45,
+          "seed": 1.7,
+          "speed": 0.0
+        }
+      },
+      "god_rays": {
+        "intensity": 0.50,
+        "decay": 0.955,
+        "density": 0.85,
+        "samples": 36,
+        "threshold": 0.8,
+        "color": [255.0, 224.0, 178.0]
+      },
+      "bloom": {"threshold": 1.15, "intensity": 0.14, "radius": 6},
+      "vignette": {"strength": 0.18, "radius": 0.62, "softness": 0.45},
+      "grain": {"strength": 0.045, "size": 1.35},
+      "lens": {
+        "halation": 0.085,
+        "anamorphic_streaks": 0.085,
+        "anamorphic_ghosts": 0.014,
+        "grade": {
+          "split_tone": true,
+          "warm_highlights": [1.045, 1.0, 0.91],
+          "cool_shadows": [0.90, 0.985, 1.10],
+          "shadow_strength": 0.65,
+          "black_lift": 0.01,
+          "contrast": 0.50,
+          "saturation": 1.10
+        }
+      },
+      "floor": true
     }
   }
 }

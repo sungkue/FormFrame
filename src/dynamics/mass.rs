@@ -7,9 +7,128 @@ use crate::{
 use std::{collections::BTreeMap, f64::consts::PI};
 
 const BASE_DENSITY_KG_M3: f64 = 1000.0;
+/// A segment mass from volume x density is clamped into this range (a kg override is not).
+const MASS_RANGE_KG: [f64; 2] = [0.005, 5000.0];
+/// heavy_weapon on a rig without a prop segment: a bare hand stands in for the weapon with at
+/// least this volume (m^3) and squared gyration radius (m^2), its centre of mass this far (m)
+/// down the forearm-to-hand direction.
+const BARE_HAND_WEAPON: [f64; 3] = [0.0025, 0.12, 0.45];
+const PROP_NAMES: &[&str] = &[
+    "sword",
+    "blade",
+    "weapon",
+    "axe",
+    "hammer",
+    "mace",
+    "spear",
+    "staff",
+    "dagger",
+    "katana",
+    "greatsword",
+    "club",
+    "shield",
+    "prop",
+    "halberd",
+    "scythe",
+    "lance",
+];
+const HAND_NAMES: &[&str] = &["hand", "wrist", "grip", "palm"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a density rule matches on a segment's lowercase node name (substring match).
+#[derive(Clone, Copy)]
+enum Match {
+    /// a rigid prop mesh or a PROP_NAMES name
+    Prop,
+    /// a HAND_NAMES name on a rig with no prop segment
+    BareHand,
+    Name(&'static [&'static str]),
+}
+
+/// Density multiplier of BASE_DENSITY_KG_M3 per preset: the first matching rule wins, else 1.
+const DENSITY_RULES: [(MassPreset, &[(Match, f64)]); 4] = [
+    (
+        MassPreset::Unarmed,
+        &[
+            (Match::Prop, 1.2),
+            (
+                Match::Name(&[
+                    "head", "skull", "thigh", "shin", "calf", "leg", "foot", "ankle",
+                ]),
+                1.05,
+            ),
+            (
+                Match::Name(&["arm", "shoulder", "elbow", "wrist", "hand"]),
+                0.95,
+            ),
+        ],
+    ),
+    (
+        MassPreset::LightBlade,
+        &[(Match::Prop, 2.5), (Match::BareHand, 1.8)],
+    ),
+    (
+        MassPreset::HeavyWeapon,
+        &[
+            (Match::Prop, 7.8),
+            (Match::BareHand, 6.0),
+            (Match::Name(&["arm", "shoulder", "elbow"]), 1.15),
+        ],
+    ),
+    (
+        MassPreset::QuadrupedBeast,
+        &[
+            (
+                Match::Name(&[
+                    "head", "skull", "neck", "jaw", "chest", "front", "fore", "withers",
+                ]),
+                1.35,
+            ),
+            (Match::Name(&["tail"]), 0.70),
+            (
+                Match::Name(&["pelvis", "hips", "back", "hind", "rear"]),
+                0.95,
+            ),
+        ],
+    ),
+];
+
+/// The built-in mass model as data: base density, density rules per preset, name lists and
+/// clamps, for discovery to print.
+pub(crate) fn density_table() -> J {
+    let names = |t: &[&str]| arr(t.iter().map(|s| st(s)));
+    let presets = DENSITY_RULES.iter().map(|(preset, rules)| {
+        let rows = arr(rules.iter().map(|&(when, k)| {
+            let mut row = match when {
+                Match::Prop => obj([("when", st("prop"))]),
+                Match::BareHand => obj([("when", st("bare_hand"))]),
+                Match::Name(t) => obj([("when", st("name_contains")), ("names", names(t))]),
+            };
+            row["multiplier"] = J::Num(k);
+            row
+        }));
+        (preset.name().to_owned(), rows)
+    });
+    obj([
+        ("base_density_kg_m3", J::Num(BASE_DENSITY_KG_M3)),
+        ("default_multiplier", J::Num(1.0)),
+        ("rules", J::Obj(presets.collect())),
+        ("prop_names", names(PROP_NAMES)),
+        ("hand_names", names(HAND_NAMES)),
+        ("mass_range_kg", nums(MASS_RANGE_KG)),
+        (
+            "heavy_weapon_bare_hand",
+            obj([
+                ("min_volume_m3", J::Num(BARE_HAND_WEAPON[0])),
+                ("min_gyration_sq_m2", J::Num(BARE_HAND_WEAPON[1])),
+                ("com_offset_m", J::Num(BARE_HAND_WEAPON[2])),
+            ]),
+        ),
+    ])
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MassPreset {
+    #[default]
     Unarmed,
     LightBlade,
     HeavyWeapon,
@@ -68,36 +187,17 @@ fn invertible(m: M) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
-pub fn is_weapon_or_prop_name(name: &str) -> bool {
+fn name_has(name: &str, terms: &[&str]) -> bool {
     let n = name.to_ascii_lowercase();
-    [
-        "sword",
-        "blade",
-        "weapon",
-        "axe",
-        "hammer",
-        "mace",
-        "spear",
-        "staff",
-        "dagger",
-        "katana",
-        "greatsword",
-        "club",
-        "shield",
-        "prop",
-        "halberd",
-        "scythe",
-        "lance",
-    ]
-    .iter()
-    .any(|k| n.contains(k))
+    terms.iter().any(|t| n.contains(t))
+}
+
+pub fn is_weapon_or_prop_name(name: &str) -> bool {
+    name_has(name, PROP_NAMES)
 }
 
 fn is_distal_hand_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    ["hand", "wrist", "grip", "palm"]
-        .iter()
-        .any(|k| n.contains(k))
+    name_has(name, HAND_NAMES)
 }
 
 fn bone_density_multiplier(
@@ -106,56 +206,55 @@ fn bone_density_multiplier(
     is_prop: bool,
     has_any_prop_or_weapon: bool,
 ) -> f64 {
-    let n = name.to_ascii_lowercase();
-    let has = |terms: &[&str]| terms.iter().any(|t| n.contains(t));
-    let weapon_like = is_prop || is_weapon_or_prop_name(&n);
-    match preset {
-        MassPreset::Unarmed => {
-            if weapon_like {
-                1.2
-            } else if has(&[
-                "head", "skull", "thigh", "shin", "calf", "leg", "foot", "ankle",
-            ]) {
-                1.05
-            } else if has(&["arm", "shoulder", "elbow", "wrist", "hand"]) {
-                0.95
-            } else {
-                1.0
+    let rules = DENSITY_RULES
+        .iter()
+        .find(|(p, _)| *p == preset)
+        .map_or(&[][..], |(_, r)| *r);
+    rules
+        .iter()
+        .find(|(when, _)| match when {
+            Match::Prop => is_prop || is_weapon_or_prop_name(name),
+            Match::BareHand => !has_any_prop_or_weapon && is_distal_hand_name(name),
+            Match::Name(terms) => name_has(name, terms),
+        })
+        .map_or(1.0, |&(_, k)| k)
+}
+
+/// The request's mass model choices: `mass_preset`, `density_overrides` (node -> multiplier of
+/// the 1000 kg/m^3 base density) and `mass_overrides_kg` (node -> segment mass in kg, used as is),
+/// each value with the request key that named the node (a name or `#index`).
+#[derive(Clone, Debug, Default)]
+pub struct MassOptions {
+    pub preset: MassPreset,
+    pub density: BTreeMap<usize, (String, f64)>,
+    pub mass_kg: BTreeMap<usize, (String, f64)>,
+}
+
+impl MassOptions {
+    pub fn read(m: &Model, j: &J) -> R<Self> {
+        let by_node = |field: &str| -> R<BTreeMap<usize, (String, f64)>> {
+            let mut out = BTreeMap::new();
+            if j[field] != J::Null {
+                for (name, v) in j[field].obj()? {
+                    out.insert(m.id(name)?, (name.clone(), v.f()?));
+                }
             }
+            Ok(out)
+        };
+        let (density, mass_kg) = (by_node("density_overrides")?, by_node("mass_overrides_kg")?);
+        for (_, (key, v)) in density.iter().filter(|(n, _)| mass_kg.contains_key(n)) {
+            crate::system::adjusted(
+                &format!("density_overrides.{key}"),
+                J::Num(*v),
+                J::Null,
+                "mass_overrides_kg_set",
+            );
         }
-        MassPreset::LightBlade => {
-            if weapon_like {
-                2.5
-            } else if !has_any_prop_or_weapon && is_distal_hand_name(&n) {
-                1.8
-            } else {
-                1.0
-            }
-        }
-        MassPreset::HeavyWeapon => {
-            if weapon_like {
-                7.8
-            } else if !has_any_prop_or_weapon && is_distal_hand_name(&n) {
-                6.0
-            } else if has(&["arm", "shoulder", "elbow"]) {
-                1.15
-            } else {
-                1.0
-            }
-        }
-        MassPreset::QuadrupedBeast => {
-            if has(&[
-                "head", "skull", "neck", "jaw", "chest", "front", "fore", "withers",
-            ]) {
-                1.35
-            } else if has(&["tail"]) {
-                0.70
-            } else if has(&["pelvis", "hips", "back", "hind", "rear"]) {
-                0.95
-            } else {
-                1.0
-            }
-        }
+        Ok(Self {
+            preset: MassPreset::parse(&j["mass_preset"])?,
+            density,
+            mass_kg,
+        })
     }
 }
 
@@ -250,12 +349,8 @@ fn capsule_volume_from_points(pts: &[(V, f64)], axis_hint: V, min_radius: f64) -
     (vol, mean, gyration_sq)
 }
 
-pub fn estimate(
-    m: &Model,
-    rest: &World,
-    preset: MassPreset,
-    overrides: &BTreeMap<usize, f64>,
-) -> MassModel {
+pub fn estimate(m: &Model, rest: &World, opts: &MassOptions) -> MassModel {
+    let preset = opts.preset;
     let n_nodes = m.names.len();
     let mut children = vec![Vec::new(); n_nodes];
     for (i, parent) in m.parent.iter().enumerate().take(n_nodes) {
@@ -479,9 +574,10 @@ pub fn estimate(
         let name = &m.names[node];
         let is_prop = acc.is_prop || is_weapon_or_prop_name(name);
         let mut vol = acc.volume.max(1e-6);
-        let mult = overrides
+        let mult = opts
+            .density
             .get(&node)
-            .copied()
+            .map(|(_, v)| *v)
             .unwrap_or_else(|| bone_density_multiplier(preset, name, is_prop, has_any_prop));
         let density = mult * BASE_DENSITY_KG_M3;
 
@@ -504,18 +600,24 @@ pub fn estimate(
         if preset == MassPreset::HeavyWeapon
             && (is_prop || (!has_any_prop && is_distal_hand_name(name)))
         {
-            vol = vol.max(0.0025);
-            gyration_sq = gyration_sq.max(0.12);
+            vol = vol.max(BARE_HAND_WEAPON[0]);
+            gyration_sq = gyration_sq.max(BARE_HAND_WEAPON[1]);
             if !has_any_prop
                 && is_distal_hand_name(name)
                 && let Some(p) = m.parent[node]
             {
                 let limb = (rest[node].1 - rest[p].1).unit();
-                world_com = rest[node].1 + limb * 0.45;
+                world_com = rest[node].1 + limb * BARE_HAND_WEAPON[2];
             }
         }
 
-        let mass_kg = (vol * density).clamp(0.005, 5000.0);
+        let (mass_kg, density) = match opts.mass_kg.get(&node) {
+            Some(&(_, kg)) => (kg, kg / vol),
+            None => (
+                (vol * density).clamp(MASS_RANGE_KG[0], MASS_RANGE_KG[1]),
+                density,
+            ),
+        };
         let local_com = if invertible(rest[node]) {
             rest[node].inv_dir(world_com - rest[node].1)
         } else {
@@ -541,6 +643,19 @@ pub fn estimate(
             },
         );
     }
+    for (field, by_node) in [
+        ("density_overrides", &opts.density),
+        ("mass_overrides_kg", &opts.mass_kg),
+    ] {
+        for (_, (key, v)) in by_node.iter().filter(|(n, _)| !bones.contains_key(n)) {
+            crate::system::adjusted(
+                &format!("{field}.{key}"),
+                J::Num(*v),
+                J::Null,
+                "no_mass_segment",
+            );
+        }
+    }
 
     MassModel {
         preset,
@@ -552,11 +667,24 @@ pub fn estimate(
 }
 
 impl MassModel {
-    pub fn summary_json(&self, m: &Model) -> J {
-        let mut sorted: Vec<_> = self.bones.values().collect();
-        sorted.sort_by(|a, b| b.mass_kg.total_cmp(&a.mass_kg).then(a.node.cmp(&b.node)));
-        sorted.truncate(6);
-        let top = arr(sorted.into_iter().map(|b| {
+    /// Mass-weighted centre of mass of the pose `w`; with no mass segments, the mean position of
+    /// the `fallback` nodes.
+    pub fn com(&self, w: &World, fallback: &[usize]) -> V {
+        if self.bones.is_empty() {
+            let sum = fallback.iter().fold(V::default(), |s, &b| s + w[b].1);
+            return sum * (1.0 / fallback.len().max(1) as f64);
+        }
+        let sum = self
+            .bones
+            .iter()
+            .fold(V::default(), |s, (&b, bm)| s + w[b].pt(bm.local_com) * bm.mass_kg);
+        sum * (1.0 / self.total_mass_kg.max(1e-6))
+    }
+
+    /// `heaviest_bones`: the 6 heaviest segments; with `detail`, also `segments`: every segment
+    /// in node order.
+    pub fn summary_json(&self, m: &Model, detail: bool) -> J {
+        let row = |b: &BoneMass| {
             obj([
                 ("bone", st(&m.names[b.node])),
                 ("mass_kg", J::Num(b.mass_kg)),
@@ -566,15 +694,22 @@ impl MassModel {
                 ("is_prop", J::Bool(b.is_prop)),
                 ("fallback_used", J::Bool(b.fallback_used)),
             ])
-        }));
-        obj([
+        };
+        let mut sorted: Vec<_> = self.bones.values().collect();
+        sorted.sort_by(|a, b| b.mass_kg.total_cmp(&a.mass_kg).then(a.node.cmp(&b.node)));
+        sorted.truncate(6);
+        let mut out = obj([
             ("preset", st(self.preset.name())),
             ("total_mass_kg", J::Num(self.total_mass_kg)),
             ("prop_mass_kg", J::Num(self.prop_mass_kg)),
             ("bone_count", num(self.bones.len())),
             ("fallback_meshes", num(self.fallback_mesh_count)),
-            ("heaviest_bones", top),
-        ])
+            ("heaviest_bones", arr(sorted.into_iter().map(&row))),
+        ]);
+        if detail {
+            out["segments"] = arr(self.bones.values().map(row));
+        }
+        out
     }
 }
 
@@ -668,11 +803,18 @@ mod tests {
         }
     }
 
+    fn preset(preset: MassPreset) -> MassOptions {
+        MassOptions {
+            preset,
+            ..MassOptions::default()
+        }
+    }
+
     #[test]
     fn closed_cube_volume_is_exact() {
         let m = cube_model(1.0, false, false);
         let rest = m.world(&m.rest);
-        let mm = estimate(&m, &rest, MassPreset::Unarmed, &BTreeMap::new());
+        let mm = estimate(&m, &rest, &MassOptions::default());
         let b = &mm.bones[&0];
         assert!((b.volume_m3 - 1.0).abs() < 1e-6, "vol={}", b.volume_m3);
         assert_eq!(mm.fallback_mesh_count, 0);
@@ -683,7 +825,7 @@ mod tests {
     fn open_mesh_uses_capsule_fallback() {
         let m = cube_model(0.4, true, false);
         let rest = m.world(&m.rest);
-        let mm = estimate(&m, &rest, MassPreset::Unarmed, &BTreeMap::new());
+        let mm = estimate(&m, &rest, &MassOptions::default());
         assert_eq!(mm.fallback_mesh_count, 1);
         assert!(mm.bones[&0].fallback_used);
         assert!(mm.bones[&0].volume_m3 > 0.01 && mm.bones[&0].volume_m3 < 0.07);
@@ -693,15 +835,40 @@ mod tests {
     fn rigid_prop_and_presets_scale_mass_deterministically() {
         let m = cube_model(0.2, false, true);
         let rest = m.world(&m.rest);
-        let unarmed = estimate(&m, &rest, MassPreset::Unarmed, &BTreeMap::new());
-        let light = estimate(&m, &rest, MassPreset::LightBlade, &BTreeMap::new());
-        let heavy = estimate(&m, &rest, MassPreset::HeavyWeapon, &BTreeMap::new());
+        let unarmed = estimate(&m, &rest, &preset(MassPreset::Unarmed));
+        let light = estimate(&m, &rest, &preset(MassPreset::LightBlade));
+        let heavy = estimate(&m, &rest, &preset(MassPreset::HeavyWeapon));
         assert!(unarmed.prop_mass_kg > 0.0);
         assert!(light.prop_mass_kg > unarmed.prop_mass_kg * 1.9);
         assert!(heavy.prop_mass_kg > light.prop_mass_kg * 2.5);
-        let mut overrides = BTreeMap::new();
-        overrides.insert(1usize, 10.0);
-        let custom = estimate(&m, &rest, MassPreset::Unarmed, &overrides);
+        let custom = estimate(
+            &m,
+            &rest,
+            &MassOptions {
+                density: BTreeMap::from([(1usize, ("prop".to_owned(), 10.0))]),
+                ..MassOptions::default()
+            },
+        );
         assert!(custom.prop_mass_kg > heavy.prop_mass_kg);
+        // a kg override is the segment mass as given, past the volume clamp
+        let kg = estimate(
+            &m,
+            &rest,
+            &MassOptions {
+                mass_kg: BTreeMap::from([(1usize, ("prop".to_owned(), 9000.0))]),
+                ..MassOptions::default()
+            },
+        );
+        assert_eq!(kg.bones[&1].mass_kg, 9000.0);
+        assert_eq!(kg.prop_mass_kg, 9000.0);
+    }
+
+    #[test]
+    fn density_table_lists_every_preset() {
+        let t = density_table();
+        for p in ["unarmed", "light_blade", "heavy_weapon", "quadruped_beast"] {
+            assert!(!t["rules"][p].items().unwrap().is_empty(), "{p}");
+        }
+        assert_eq!(t["rules"]["heavy_weapon"].items().unwrap()[0]["multiplier"], J::Num(7.8));
     }
 }
