@@ -773,7 +773,7 @@ impl Views {
             if let Some(atmo) = film.atmosphere {
                 let v = |c: [f32; 3]| V(f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
                 base.dir[0] = v(atmo.sun_dir).unit();
-                base.color[0] = v(atmo.sun_color);
+                base.color[0] = v(atmo.sun_color_at(atmo.observer_altitude(view.eye.1)));
                 base.intensity[0] = atmo.sun_intensity;
             }
             let rig = base.evaluate(keys, light_f)?;

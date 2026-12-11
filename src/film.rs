@@ -142,6 +142,7 @@ pub struct Film {
     pub floor_color: Option<[f64; 3]>,
     pub pbr: bool,
     pub tone: bool,
+    tone_without_atmosphere: bool,
     tone_mode: ToneMode,
     pub exposure: f64,
     pub transparent: bool,
@@ -249,7 +250,7 @@ fn background_owner(
         }
         if atmosphere && declared.atmosphere {
             hidden.push(format!(
-                "atmosphere sky is not drawn: {field} draws the background (the atmosphere still lights and hazes meshes)"
+                "atmosphere sky is not drawn: {field} draws the background (the atmosphere still lights and hazes meshes; extensions may use the same sun direction)"
             ));
         }
         if declared.floor {
@@ -291,10 +292,10 @@ fn color(j: &J, field: &str) -> R<[u8; 3]> {
     Ok(crate::color::parse(j, Space::Srgb8, field)?.map(|x| x.round() as u8))
 }
 pub fn hdr_options(j: &J) -> bool {
-    hdr_trigger(j).is_some()
+    hdr_trigger(j, None).is_some()
 }
-/// The first field that runs only on the PBR path, or None.
-fn hdr_trigger(j: &J) -> Option<&'static str> {
+/// The first field that runs only on the PBR path, or None; `skip` is left out of the search.
+fn hdr_trigger(j: &J, skip: Option<&str>) -> Option<&'static str> {
     const SET: [&str; 6] = [
         "look_preset",
         "tonemap_mode",
@@ -326,7 +327,10 @@ fn hdr_trigger(j: &J) -> Option<&'static str> {
     });
     SET.into_iter()
         .find(|&k| j[k] != J::Null)
-        .or_else(|| ON.into_iter().find(|&k| configured(&j[k]).is_some()))
+        .or_else(|| {
+            ON.into_iter()
+                .find(|&k| Some(k) != skip && configured(&j[k]).is_some())
+        })
         .or((j["contact_shadows"] == J::Bool(true)).then_some("contact_shadows"))
         .or((!j["instances"].list().unwrap_or(&[]).is_empty()).then_some("instances"))
         .or((j["default_lights"] == J::Bool(false)).then_some("default_lights"))
@@ -470,7 +474,7 @@ impl Film {
         };
         // The shading path: `pbr` decides; absent, lighting other than legacy or a field below that asks for
         // it does.
-        let advanced = hdr_trigger(j);
+        let advanced = hdr_trigger(j, None);
         let lit = lighting != "legacy";
         let needs_pbr = (j["tonemap"] == J::Bool(true))
             .then_some("tonemap")
@@ -494,6 +498,12 @@ impl Film {
             pbr
         };
         let tone = flag(&j["tonemap"], pbr && (lit || advanced.is_some()))?;
+        // an extension that draws the background hides the atmosphere sky, so the atmosphere alone does
+        // not turn the tonemap on there (`set_background`)
+        let tone_without_atmosphere = flag(
+            &j["tonemap"],
+            pbr && (lit || hdr_trigger(j, Some("atmosphere")).is_some()),
+        )?;
         let contact = flag(&j["contact_shadows"], high && shadows)?;
         let exposure = j["exposure"].opt_f(1.)?;
         if exposure < 0. {
@@ -1044,6 +1054,7 @@ impl Film {
             floor_color,
             pbr,
             tone,
+            tone_without_atmosphere,
             tone_mode,
             exposure,
             transparent,
@@ -1146,6 +1157,7 @@ impl Film {
         }
         if matches!(source, BackgroundSource::Extension(_)) {
             self.floor = false;
+            self.tone = self.tone_without_atmosphere;
         }
         self.background_source = source;
         Ok(())
