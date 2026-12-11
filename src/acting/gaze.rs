@@ -252,17 +252,19 @@ fn blink_times(
     let mut t = 0.;
     let [talk, idle] = tu.blink_mean_s;
     // a mean that cannot advance time (<= 0, NaN) schedules no interval blinks instead of looping forever
-    while talk > 0. && idle > 0. {
-        let mean = if speaking.iter().any(|(a, b)| (*a..=*b).contains(&t)) {
-            talk
-        } else {
-            idle
-        };
-        t += -mean * (1. - rng.uniform()).ln();
-        if t > t_end {
-            break;
+    if talk > 0. && idle > 0. {
+        loop {
+            let mean = if speaking.iter().any(|(a, b)| (*a..=*b).contains(&t)) {
+                talk
+            } else {
+                idle
+            };
+            t += -mean * (1. - rng.uniform()).ln();
+            if t > t_end {
+                break;
+            }
+            out.push(t);
         }
-        out.push(t);
     }
     out.sort_by(f64::total_cmp);
     let mut kept: Vec<f64> = Vec::new();
