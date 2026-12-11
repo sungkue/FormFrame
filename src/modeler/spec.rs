@@ -224,7 +224,9 @@ fn parse_section2d(u: &UnitContext, j: &J, ctx: &str) -> R<Vec<[f64; 2]>> {
                 "circle" => {
                     if words.len() != 2 {
                         return fail_hint(
-                            format!("{ctx}: 'circle' expects 1 size ('circle <diameter_or_2r>'), got {s:?}"),
+                            format!(
+                                "{ctx}: 'circle' expects 1 size ('circle <diameter_or_2r>'), got {s:?}"
+                            ),
                             "Example: \"circle 3cm\" or {\"kind\": \"circle\", \"r\": \"1.5cm\"}.",
                         );
                     }
@@ -234,7 +236,9 @@ fn parse_section2d(u: &UnitContext, j: &J, ctx: &str) -> R<Vec<[f64; 2]>> {
                 "ellipse" => {
                     if words.len() != 3 {
                         return fail_hint(
-                            format!("{ctx}: 'ellipse' expects 2 sizes ('ellipse <w> <d>'), got {s:?}"),
+                            format!(
+                                "{ctx}: 'ellipse' expects 2 sizes ('ellipse <w> <d>'), got {s:?}"
+                            ),
                             "Example: \"ellipse 2.6cm 1.6cm\".",
                         );
                     }
@@ -256,7 +260,9 @@ fn parse_section2d(u: &UnitContext, j: &J, ctx: &str) -> R<Vec<[f64; 2]>> {
                 "diamond" => {
                     if !(3..=4).contains(&words.len()) {
                         return fail_hint(
-                            format!("{ctx}: 'diamond' expects 2 or 3 sizes ('diamond <w> <d> [fuller]'), got {s:?}"),
+                            format!(
+                                "{ctx}: 'diamond' expects 2 or 3 sizes ('diamond <w> <d> [fuller]'), got {s:?}"
+                            ),
                             "Example: \"diamond 6cm 1.2cm\" or \"diamond 6cm 1.2cm 4mm\".",
                         );
                     }
@@ -277,12 +283,17 @@ fn parse_section2d(u: &UnitContext, j: &J, ctx: &str) -> R<Vec<[f64; 2]>> {
                         );
                     }
                     let r = u.parse_pos_len(&J::Str(words[1].into()), ctx)?;
-                    let sides = words[2].parse::<usize>().ok().filter(|&n| n >= 3).ok_or_else(|| {
-                        Box::new(crate::HintError {
-                            error: format!("{ctx}: regular polygon sides must be integer >= 3"),
-                            hint: "Example: \"regular 3cm 6\".".into(),
-                        }) as Box<dyn std::error::Error + Send + Sync>
-                    })?;
+                    let sides = words[2]
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 3)
+                        .ok_or_else(|| {
+                            Box::new(crate::HintError {
+                                error: format!("{ctx}: regular polygon sides must be integer >= 3"),
+                                hint: "Example: \"regular 3cm 6\".".into(),
+                            })
+                                as Box<dyn std::error::Error + Send + Sync>
+                        })?;
                     Ok(make_regular(r, sides))
                 }
                 other => fail_hint(
@@ -554,7 +565,9 @@ fn parse_sink(u: &UnitContext, v: &J, ctx: &str) -> R<SinkSpec> {
         J::Num(x) if x.is_finite() => Ok(SinkSpec::Fraction(*x)),
         J::Str(_) => Ok(SinkSpec::Meters(u.parse_len(v, ctx)?.0)),
         _ => fail_hint(
-            format!("{ctx}: sink must be a fraction number (e.g. 0.35) or length string (e.g. \"3mm\")"),
+            format!(
+                "{ctx}: sink must be a fraction number (e.g. 0.35) or length string (e.g. \"3mm\")"
+            ),
             "Use 0.35 to sink 35% of item height, or \"3mm\" for an exact depth.",
         ),
     }
@@ -610,7 +623,10 @@ fn parse_shell_opening(u: &UnitContext, v: &J, ctx: &str) -> R<ShellOpening> {
             let anchor = if o["anchor"] == J::Null {
                 None
             } else {
-                Some(parse_anchor_ref(o["anchor"].s()?, &format!("{ctx}.anchor"))?)
+                Some(parse_anchor_ref(
+                    o["anchor"].s()?,
+                    &format!("{ctx}.anchor"),
+                )?)
             };
             Ok(ShellOpening::Box {
                 center,
@@ -640,7 +656,10 @@ fn parse_shell_opening(u: &UnitContext, v: &J, ctx: &str) -> R<ShellOpening> {
             let anchor = if o["anchor"] == J::Null {
                 None
             } else {
-                Some(parse_anchor_ref(o["anchor"].s()?, &format!("{ctx}.anchor"))?)
+                Some(parse_anchor_ref(
+                    o["anchor"].s()?,
+                    &format!("{ctx}.anchor"),
+                )?)
             };
             Ok(ShellOpening::Cyl {
                 center,
@@ -765,7 +784,10 @@ fn parse_part_shape(j: &J, u: &UnitContext, ctx: &str) -> R<ShapeSpec> {
     if found.is_empty() {
         return fail_hint(
             format!("{ctx}: missing shape definition"),
-            format!("Add a shape key ({}) or \"shapes\": [...].", SHAPE_KEYS.join(", ")),
+            format!(
+                "Add a shape key ({}) or \"shapes\": [...].",
+                SHAPE_KEYS.join(", ")
+            ),
         );
     }
     if found.len() == 1 && j["add"] == J::Null {
@@ -833,28 +855,81 @@ fn parse_shape_inner(
 ) -> R<ShapeSpec> {
     let allowed: &[&str] = match kind {
         "socket" => &[],
-        "box" => &["size", "w", "width", "h", "height", "d", "depth", "bevel", "segs", "segments"],
+        "box" => &[
+            "size", "w", "width", "h", "height", "d", "depth", "bevel", "segs", "segments",
+        ],
         "sphere" => &["r", "radius", "scale", "segs", "segments", "rings"],
-        "cyl" | "cone" => &["r", "radius", "r_bottom", "r_top", "h", "height", "len", "length", "axis", "segs", "segments"],
-        "torus" => &["r", "radius", "tube", "axis", "arc_deg", "segs", "segments", "tube_segs"],
-        "ring" => &["r_outer", "r_inner", "h", "height", "len", "length", "axis", "segs", "segments"],
-        "tube" => &["path", "points", "r", "radius", "r_start", "r_end", "segs", "segments", "cap"],
-        "revolve" => &["profile", "points", "axis", "segs", "segments", "angle_deg", "scale"],
+        "cyl" | "cone" => &[
+            "r", "radius", "r_bottom", "r_top", "h", "height", "len", "length", "axis", "segs",
+            "segments",
+        ],
+        "torus" => &[
+            "r",
+            "radius",
+            "tube",
+            "axis",
+            "arc_deg",
+            "segs",
+            "segments",
+            "tube_segs",
+        ],
+        "ring" => &[
+            "r_outer", "r_inner", "h", "height", "len", "length", "axis", "segs", "segments",
+        ],
+        "tube" => &[
+            "path", "points", "r", "radius", "r_start", "r_end", "segs", "segments", "cap",
+        ],
+        "revolve" => &[
+            "profile",
+            "points",
+            "axis",
+            "segs",
+            "segments",
+            "angle_deg",
+            "scale",
+        ],
         "loft" => &["along", "axis", "sections", "closed_caps"],
-        "sweep" => &["profile", "path", "points", "scale_end", "twist_deg", "closed_caps"],
-        "extrude2d" => &["polygon", "points", "profile", "depth", "h", "height", "from", "to", "axis"],
+        "sweep" => &[
+            "profile",
+            "path",
+            "points",
+            "scale_end",
+            "twist_deg",
+            "closed_caps",
+        ],
+        "extrude2d" => &[
+            "polygon", "points", "profile", "depth", "h", "height", "from", "to", "axis",
+        ],
         "skin" => &["radii", "blend", "voxel", "mirror", "max_tris"],
-        "shell" => &["of", "from", "to", "offset", "thickness", "flare", "openings", "voxel", "max_tris"],
+        "shell" => &[
+            "of",
+            "from",
+            "to",
+            "offset",
+            "thickness",
+            "flare",
+            "openings",
+            "voxel",
+            "max_tris",
+        ],
         "pattern" => &["rows", "grid", "along", "item"],
         _ => &[],
     };
     if !allowed.is_empty() || kind == "socket" {
         check_shape_keys(j, allowed, &format!("{ctx}.{kind}"))?;
     }
-    let segs_j = if j["segs"] != J::Null { &j["segs"] } else { &j["segments"] };
+    let segs_j = if j["segs"] != J::Null {
+        &j["segs"]
+    } else {
+        &j["segments"]
+    };
     let segs = segs_j.opt_u(default_segs)?.max(3);
     fn r_field(j: &J) -> &J {
-        if j["r"] != J::Null { &j["r"] } else { &j["radius"] }
+        if j["r"] != J::Null {
+            &j["r"]
+        } else {
+            &j["radius"]
+        }
     }
     fn h_field(j: &J) -> &J {
         if j["h"] != J::Null {
@@ -874,9 +949,17 @@ fn parse_shape_inner(
             let size = if j["size"] != J::Null {
                 u.parse_vec3(&j["size"], &format!("{ctx}.box.size"))?.a()
             } else {
-                let w_j = if j["w"] != J::Null { &j["w"] } else { &j["width"] };
+                let w_j = if j["w"] != J::Null {
+                    &j["w"]
+                } else {
+                    &j["width"]
+                };
                 let h_j = h_field(j);
-                let d_j = if j["d"] != J::Null { &j["d"] } else { &j["depth"] };
+                let d_j = if j["d"] != J::Null {
+                    &j["d"]
+                } else {
+                    &j["depth"]
+                };
                 if *w_j == J::Null || *h_j == J::Null || *d_j == J::Null {
                     return fail_hint(
                         format!("{ctx}.box: missing required 'size' (or w/h/d)"),
@@ -925,7 +1008,9 @@ fn parse_shape_inner(
             if *hj == J::Null {
                 return fail_hint(
                     format!("{ctx}.{kind}: missing required height 'h'"),
-                    format!("Specify explicit height, e.g. \"{kind}\": {{\"r\": \"3cm\", \"h\": \"24cm\"}}."),
+                    format!(
+                        "Specify explicit height, e.g. \"{kind}\": {{\"r\": \"3cm\", \"h\": \"24cm\"}}."
+                    ),
                 );
             }
             let h = u.parse_pos_len(hj, &format!("{ctx}.{kind}.h"))?;
@@ -978,7 +1063,9 @@ fn parse_shape_inner(
             let r_inner = u.parse_nonneg_len(&j["r_inner"], &format!("{ctx}.ring.r_inner"))?;
             if r_inner >= r_outer {
                 return fail_hint(
-                    format!("{ctx}.ring: r_inner ({r_inner}) must be smaller than r_outer ({r_outer})"),
+                    format!(
+                        "{ctx}.ring: r_inner ({r_inner}) must be smaller than r_outer ({r_outer})"
+                    ),
                     "Ensure r_outer > r_inner.",
                 );
             }
@@ -991,7 +1078,11 @@ fn parse_shape_inner(
             }
         }
         "tube" => {
-            let path_j = if j["path"] != J::Null { &j["path"] } else { &j["points"] };
+            let path_j = if j["path"] != J::Null {
+                &j["path"]
+            } else {
+                &j["points"]
+            };
             let path = parse_path3(u, path_j, &format!("{ctx}.tube.path"))?;
             let r_src = if j["r_start"] != J::Null {
                 &j["r_start"]
@@ -1013,7 +1104,11 @@ fn parse_shape_inner(
             }
         }
         "revolve" => {
-            let prof_j = if j["profile"] != J::Null { &j["profile"] } else { &j["points"] };
+            let prof_j = if j["profile"] != J::Null {
+                &j["profile"]
+            } else {
+                &j["points"]
+            };
             let Ok(items) = prof_j.items() else {
                 return fail_hint(
                     format!("{ctx}.revolve: missing 'profile' array"),
@@ -1058,7 +1153,10 @@ fn parse_shape_inner(
             };
             if items.len() < 2 {
                 return fail_hint(
-                    format!("{ctx}.loft: requires at least 2 sections, got {}", items.len()),
+                    format!(
+                        "{ctx}.loft: requires at least 2 sections, got {}",
+                        items.len()
+                    ),
                     "Add at least 2 cross-sections at distinct positions.",
                 );
             }
@@ -1153,7 +1251,9 @@ fn parse_shape_inner(
             if j["radii"] != J::Null {
                 let Ok(ro) = j["radii"].obj() else {
                     return fail_hint(
-                        format!("{ctx}.skin.radii must be an object mapping joint names to lengths"),
+                        format!(
+                            "{ctx}.skin.radii must be an object mapping joint names to lengths"
+                        ),
                         "Example: \"radii\": {\"head\": \"0.5hd\", \"chest\": \"0.95hd\", \"upper_arm.L\": \"0.3hd\"}.",
                     );
                 };
@@ -1181,7 +1281,8 @@ fn parse_shape_inner(
             };
             ShapeSpec::Skin {
                 radii,
-                blend: opt_len(u, &j["blend"], default_blend, &format!("{ctx}.skin.blend"))?.max(0.0),
+                blend: opt_len(u, &j["blend"], default_blend, &format!("{ctx}.skin.blend"))?
+                    .max(0.0),
                 voxel: opt_pos_len(u, &j["voxel"], 0.012, &format!("{ctx}.skin.voxel"))?,
                 max_tris,
             }
@@ -1274,7 +1375,8 @@ fn parse_shape_inner(
                 );
             }
             // Lightweight default for repeated pattern items (10x6 = ~120 tris instead of 32x16 = 1,024 tris!)
-            let item_shape = parse_shape_inner(ik, idata, item_j, u, &format!("{ctx}.item"), 10, 6)?;
+            let item_shape =
+                parse_shape_inner(ik, idata, item_j, u, &format!("{ctx}.item"), 10, 6)?;
             let mode = if j["rows"] != J::Null {
                 let r = &j["rows"];
                 let Ok(on) = r["on"].s() else {
@@ -1460,7 +1562,10 @@ fn parse_slice_op(u: &UnitContext, v: &J, ctx: &str) -> R<SliceOp> {
     };
     let anchor = v["anchor"].s().ok().map(str::to_owned);
     let (normal_dir, normal_vec) = if v["normal"].s().is_ok() {
-        (Some(Dir::parse(v["normal"].s()?, &format!("{ctx}.normal"))?), None)
+        (
+            Some(Dir::parse(v["normal"].s()?, &format!("{ctx}.normal"))?),
+            None,
+        )
     } else if v["normal"].items().is_ok() {
         let n: [f64; 3] = v["normal"].numbers()?;
         let nv = V::from(n);
@@ -1653,7 +1758,10 @@ fn parse_align(j: &J, ctx: &str) -> R<Option<AlignSpec>> {
         let primary_to = Dir::parse(j["to"].s()?, &format!("{ctx}.align.to"))?;
         let secondary = if j["secondary_own"] != J::Null && j["secondary_to"] != J::Null {
             Some((
-                Dir::parse(j["secondary_own"].s()?, &format!("{ctx}.align.secondary_own"))?,
+                Dir::parse(
+                    j["secondary_own"].s()?,
+                    &format!("{ctx}.align.secondary_own"),
+                )?,
                 Dir::parse(j["secondary_to"].s()?, &format!("{ctx}.align.secondary_to"))?,
             ))
         } else {
@@ -1815,7 +1923,11 @@ fn parse_placement(j: &J, u: &UnitContext, ctx: &str) -> R<PlacementSpec> {
             })
         }
     } else {
-        let pos_j = if j["pos"] != J::Null { &j["pos"] } else { &j["move"] };
+        let pos_j = if j["pos"] != J::Null {
+            &j["pos"]
+        } else {
+            &j["move"]
+        };
         Ok(PlacementSpec::Origin {
             pos: opt_vec(pos_j, &format!("{ctx}.pos"))?,
             own: j["own"].s().ok().map(str::to_owned),
@@ -2056,7 +2168,11 @@ fn mirror_part_spec(src: &PartSpec, new_name: String) -> PartSpec {
         crease_deg: src.crease_deg,
         finish: src.finish.clone(),
         mirror_x_applied,
-        canonical_sig: format!("{}|mirror_x={}", src.canonical_sig, usize::from(mirror_x_applied)),
+        canonical_sig: format!(
+            "{}|mirror_x={}",
+            src.canonical_sig,
+            usize::from(mirror_x_applied)
+        ),
     }
 }
 
@@ -2123,9 +2239,10 @@ fn parse_skeleton_spec(j: &J, u: &UnitContext, auto_needed: bool) -> R<Option<Sk
         if *v == J::Null {
             Ok(None)
         } else {
-            Ok(Some(
-                u.parse_pos_len(v, &format!("skeleton.adjust.{path_a}.{path_b}"))?,
-            ))
+            Ok(Some(u.parse_pos_len(
+                v,
+                &format!("skeleton.adjust.{path_a}.{path_b}"),
+            )?))
         }
     };
     let chest_width = opt_adj("chest", "width")?;
@@ -2166,9 +2283,7 @@ fn part_references_skeleton(p: &PartSpec, raw_parts: &BTreeMap<String, PartSpec>
     match &p.placement {
         PlacementSpec::Attach { to, .. } if is_sk(&to.target) => return true,
         PlacementSpec::Between { a, b, .. } if is_sk(&a.target) || is_sk(&b.target) => return true,
-        PlacementSpec::On {
-            near: Some(n), ..
-        } if is_sk(&n.target) => return true,
+        PlacementSpec::On { near: Some(n), .. } if is_sk(&n.target) => return true,
         _ => {}
     }
     let bound_sk = |b: &RegionBound| matches!(b, RegionBound::AnchorOffset { anchor, .. } if is_sk(&anchor.target));
@@ -2396,7 +2511,11 @@ pub fn parse_spec(job: &J) -> R<Spec> {
         };
         let crease_deg = j["crease_deg"].opt_f(default_crease)?;
         let align = parse_align(&j["align"], &pctx)?;
-        let rot_j = if j["rot_deg"] != J::Null { &j["rot_deg"] } else { &j["rot"] };
+        let rot_j = if j["rot_deg"] != J::Null {
+            &j["rot_deg"]
+        } else {
+            &j["rot"]
+        };
         let rot_deg = if *rot_j == J::Null {
             None
         } else {
@@ -2474,12 +2593,16 @@ pub fn parse_spec(job: &J) -> R<Spec> {
             let Some(opp) = opposite_name(&name) else {
                 return fail_hint(
                     format!("parts.{name}: 'mirror: true' requires a side suffix (.L/.R or _L/_R)"),
-                    format!("Rename '{name}' to '{name}.L' so the mirrored twin can be named '{name}.R'."),
+                    format!(
+                        "Rename '{name}' to '{name}.L' so the mirrored twin can be named '{name}.R'."
+                    ),
                 );
             };
             if base_parts.contains_key(&opp) {
                 return fail_hint(
-                    format!("parts.{name}: 'mirror: true' collides with already-defined part '{opp}'"),
+                    format!(
+                        "parts.{name}: 'mirror: true' collides with already-defined part '{opp}'"
+                    ),
                     format!("Either remove explicit '{opp}' or set 'mirror: false' on '{name}'."),
                 );
             }
@@ -2487,9 +2610,7 @@ pub fn parse_spec(job: &J) -> R<Spec> {
         }
     }
 
-    let auto_skel = parts
-        .values()
-        .any(|p| part_references_skeleton(p, &parts));
+    let auto_skel = parts.values().any(|p| part_references_skeleton(p, &parts));
     let skeleton = parse_skeleton_spec(&job["skeleton"], &u, auto_skel)?;
     let resolved_materials = materials::resolve_materials(&J::Obj(merged_materials), &used_mats)?;
     let pivot = if job["pivot"] == J::Null {
@@ -2597,17 +2718,15 @@ mod tests {
 
     #[test]
     fn missing_cyl_height_and_unknown_mat_give_actionable_hints() {
-        let no_h =
-            parse(br#"{"output":"x.glb","parts":{"p":{"cyl":{"r":"3cm"},"mat":"steel"}}}"#)
-                .unwrap();
+        let no_h = parse(br#"{"output":"x.glb","parts":{"p":{"cyl":{"r":"3cm"},"mat":"steel"}}}"#)
+            .unwrap();
         let err = parse_spec(&no_h).unwrap_err();
         let he = err.downcast_ref::<crate::HintError>().expect("HintError");
         assert!(he.hint.contains("\"h\""), "hint: {}", he.hint);
 
-        let bad_mat = parse(
-            br#"{"output":"x.glb","parts":{"p":{"box":{"size":[1,1,1]},"mat":"brss"}}}"#,
-        )
-        .unwrap();
+        let bad_mat =
+            parse(br#"{"output":"x.glb","parts":{"p":{"box":{"size":[1,1,1]},"mat":"brss"}}}"#)
+                .unwrap();
         let err = parse_spec(&bad_mat).unwrap_err();
         let he = err.downcast_ref::<crate::HintError>().expect("HintError");
         assert!(he.hint.contains("brass"), "hint: {}", he.hint);

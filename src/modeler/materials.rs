@@ -83,7 +83,12 @@ pub fn parse_srgb(v: &J, ctx: &str) -> R<([f64; 3], String)> {
         _ => return fail_hint(format!("{ctx}: cannot read color {}", v.dump()), SRGB_HINT),
     };
     let byte = |c: f64| (c * 255.0).round() as u8;
-    let hex = format!("#{:02x}{:02x}{:02x}", byte(rgb[0]), byte(rgb[1]), byte(rgb[2]));
+    let hex = format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(rgb[0]),
+        byte(rgb[1]),
+        byte(rgb[2])
+    );
     Ok((rgb, hex))
 }
 
@@ -97,7 +102,10 @@ fn vocab(name: &str) -> Option<&'static (&'static str, &'static str, f64, f64, f
 
 fn did_you_mean<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
     // up to three close names: the shared ranking puts a substring (`lacquer`) before a typo fix (`lacquer_cloth`)
-    let close: Vec<String> = suggest(query, candidates).iter().map(|c| format!("{c:?}")).collect();
+    let close: Vec<String> = suggest(query, candidates)
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .collect();
     if close.is_empty() {
         String::new()
     } else {
@@ -128,7 +136,10 @@ pub fn resolve_materials(
         J::Obj(o) => o,
         other => {
             return fail_hint(
-                format!("materials must be an object keyed by material name, got {}", other.dump()),
+                format!(
+                    "materials must be an object keyed by material name, got {}",
+                    other.dump()
+                ),
                 "Example: \"materials\": {\"coat\": {\"look\": \"lacquer_cloth\", \"srgb\": \"#7a1a14\"}}",
             );
         }
@@ -172,7 +183,11 @@ fn resolve_def(name: &str, def: &J) -> R<ResolvedMaterial> {
                 };
                 return fail_hint(
                     format!("{ctx}: unknown key {k:?}"),
-                    format!("{extra}{}Allowed keys: {}.", did_you_mean(k, DEF_KEYS), DEF_KEYS.join(", ")),
+                    format!(
+                        "{extra}{}Allowed keys: {}.",
+                        did_you_mean(k, DEF_KEYS),
+                        DEF_KEYS.join(", ")
+                    ),
                 );
             }
             let look = match o.get("look") {
@@ -189,12 +204,18 @@ fn resolve_def(name: &str, def: &J) -> R<ResolvedMaterial> {
         }
         other => {
             return fail_hint(
-                format!("{ctx}: expected an object or a look name, got {}", other.dump()),
+                format!(
+                    "{ctx}: expected an object or a look name, got {}",
+                    other.dump()
+                ),
                 format!("Example: \"{name}\": {{\"look\": \"leather\", \"srgb\": \"#2a1d15\"}}"),
             );
         }
     };
-    let color_val = o.get("srgb").filter(|v| **v != J::Null).or_else(|| o.get("color").filter(|v| **v != J::Null));
+    let color_val = o
+        .get("srgb")
+        .filter(|v| **v != J::Null)
+        .or_else(|| o.get("color").filter(|v| **v != J::Null));
     let look = match (look, vocab(name)) {
         (Some(l), _) => l,
         (None, Some(own)) => own.0,
@@ -202,39 +223,68 @@ fn resolve_def(name: &str, def: &J) -> R<ResolvedMaterial> {
         (None, None) => {
             return fail_hint(
                 format!("{ctx}: missing look or color"),
-                format!("Add \"color\"/\"srgb\" or \"look\": one of {}.", vocab_names().join(", ")),
+                format!(
+                    "Add \"color\"/\"srgb\" or \"look\": one of {}.",
+                    vocab_names().join(", ")
+                ),
             );
         }
     };
     let Some(&(look, hex, metallic, roughness, wear, preset)) = vocab(look) else {
         return fail_hint(
             format!("{ctx}: unknown look {look:?}"),
-            format!("{}Looks: {}.", did_you_mean(look, vocab_names()), vocab_names().join(", ")),
+            format!(
+                "{}Looks: {}.",
+                did_you_mean(look, vocab_names()),
+                vocab_names().join(", ")
+            ),
         );
     };
     let (srgb, srgb_hex) = match color_val {
         None => parse_srgb(&crate::st(hex), &ctx)?,
         Some(c) => parse_srgb(c, &format!("{ctx}.color"))?,
     };
-    let emissive_val = o.get("emissive").filter(|v| **v != J::Null).or_else(|| o.get("emissive_srgb").filter(|v| **v != J::Null));
+    let emissive_val = o
+        .get("emissive")
+        .filter(|v| **v != J::Null)
+        .or_else(|| o.get("emissive_srgb").filter(|v| **v != J::Null));
     let emissive_linear = match emissive_val {
         None => None,
-        Some(c) => Some(parse_srgb(c, &format!("{ctx}.emissive"))?.0.map(srgb_to_linear_channel)),
+        Some(c) => Some(
+            parse_srgb(c, &format!("{ctx}.emissive"))?
+                .0
+                .map(srgb_to_linear_channel),
+        ),
     };
     let double_sided = match o.get("double_sided") {
         None | Some(J::Null) => false,
         Some(J::Bool(b)) => *b,
         Some(other) => {
             return fail_hint(
-                format!("{ctx}.double_sided must be true or false, got {}", other.dump()),
+                format!(
+                    "{ctx}.double_sided must be true or false, got {}",
+                    other.dump()
+                ),
                 "Use true for thin cloth or single-layer shells seen from both sides.",
             );
         }
     };
     let lin = srgb.map(srgb_to_linear_channel);
-    let alpha = unit_number(o.get("alpha").unwrap_or(&J::Null), &format!("{ctx}.alpha"), 1.0)?;
-    let metal_v = o.get("metallic").filter(|v| **v != J::Null).or_else(|| o.get("metal")).unwrap_or(&J::Null);
-    let rough_v = o.get("roughness").filter(|v| **v != J::Null).or_else(|| o.get("rough")).unwrap_or(&J::Null);
+    let alpha = unit_number(
+        o.get("alpha").unwrap_or(&J::Null),
+        &format!("{ctx}.alpha"),
+        1.0,
+    )?;
+    let metal_v = o
+        .get("metallic")
+        .filter(|v| **v != J::Null)
+        .or_else(|| o.get("metal"))
+        .unwrap_or(&J::Null);
+    let rough_v = o
+        .get("roughness")
+        .filter(|v| **v != J::Null)
+        .or_else(|| o.get("rough"))
+        .unwrap_or(&J::Null);
     let grain = match o.get("grain") {
         None | Some(J::Null) => None,
         Some(J::Str(gs)) => {
@@ -262,7 +312,11 @@ fn resolve_def(name: &str, def: &J) -> R<ResolvedMaterial> {
         linear_rgba: [lin[0], lin[1], lin[2], alpha],
         metallic: unit_number(metal_v, &format!("{ctx}.metallic"), metallic)?,
         roughness: unit_number(rough_v, &format!("{ctx}.roughness"), roughness)?,
-        wear: unit_number(o.get("wear").unwrap_or(&J::Null), &format!("{ctx}.wear"), wear)?,
+        wear: unit_number(
+            o.get("wear").unwrap_or(&J::Null),
+            &format!("{ctx}.wear"),
+            wear,
+        )?,
         shot_preset: preset,
         double_sided,
         emissive_linear,
@@ -294,7 +348,10 @@ mod tests {
         let (c, hex) = parse_srgb(&st("#7A1a14"), "t").unwrap();
         assert_eq!(hex, "#7a1a14");
         assert!((c[0] - 122.0 / 255.0).abs() < 1e-12);
-        assert_eq!(parse_srgb(&st("#fff"), "t").unwrap(), ([1.0; 3], "#ffffff".into()));
+        assert_eq!(
+            parse_srgb(&st("#fff"), "t").unwrap(),
+            ([1.0; 3], "#ffffff".into())
+        );
         let (_, hex) = parse_srgb(&parse(b"[0.5, 0.25, 1]").unwrap(), "t").unwrap();
         assert_eq!(hex, "#8040ff");
         let (_, h) = err_parts(parse_srgb(&parse(b"[255, 0, 0]").unwrap(), "t"));
@@ -307,9 +364,15 @@ mod tests {
     fn materials_resolve_to_linear_base_color() {
         let defs = parse(br##"{"coat":{"look":"lacquer_cloth","srgb":"#808080"},"skin":{"srgb":"#b98463"},"trim":"cloth"}"##).unwrap();
         let m = resolve_materials(&defs, &used(&["coat", "brass", "trim"])).unwrap();
-        assert_eq!(m.keys().collect::<Vec<_>>(), ["brass", "coat", "skin", "trim"]);
+        assert_eq!(
+            m.keys().collect::<Vec<_>>(),
+            ["brass", "coat", "skin", "trim"]
+        );
         let coat = &m["coat"];
-        assert_eq!((coat.look.as_str(), coat.shot_preset), ("lacquer_cloth", "matte_fabric"));
+        assert_eq!(
+            (coat.look.as_str(), coat.shot_preset),
+            ("lacquer_cloth", "matte_fabric")
+        );
         assert!((coat.linear_rgba[0] - 0.215_860_500_9).abs() < 1e-9);
         assert_eq!(coat.linear_rgba[3], 1.0);
         assert_eq!(m["skin"].srgb_hex, "#b98463");
@@ -341,7 +404,10 @@ mod tests {
         let defs = parse(br#"{"coat":{"look":"lacquer_clth"}}"#).unwrap();
         let (_, h) = err_parts(resolve_materials(&defs, &used(&["coat"])));
         assert!(h.contains("\"lacquer_cloth\""), "{h}");
-        let defs = parse(br##"{"coat":{"srgb":"#123456"},"alt":{"color":"#abcdef","metal":0.4,"rough":0.3}}"##).unwrap();
+        let defs = parse(
+            br##"{"coat":{"srgb":"#123456"},"alt":{"color":"#abcdef","metal":0.4,"rough":0.3}}"##,
+        )
+        .unwrap();
         let custom = resolve_materials(&defs, &used(&["coat", "alt"])).unwrap();
         assert_eq!(custom["coat"].srgb_hex, "#123456");
         assert_eq!(custom["alt"].srgb_hex, "#abcdef");

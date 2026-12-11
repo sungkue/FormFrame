@@ -1,4 +1,4 @@
-﻿use super::build::merge_raw_meshes;
+use super::build::merge_raw_meshes;
 use super::types::RawMesh;
 use crate::mesh_bvh::{Aabb, FlatBvh};
 use crate::mesh_polish::{TriMesh, build_weighted_normals_and_split_with_map};
@@ -293,7 +293,10 @@ impl Soup {
                 let mut v = [0u32; 3];
                 for k in 0..3 {
                     let i = tri[k] as usize;
-                    let p = *m.pos.get(i).ok_or("boolean: triangle index out of bounds")?;
+                    let p = *m
+                        .pos
+                        .get(i)
+                        .ok_or("boolean: triangle index out of bounds")?;
                     if !(p.0.is_finite() && p.1.is_finite() && p.2.is_finite()) {
                         return Err("boolean: non-finite vertex".into());
                     }
@@ -459,8 +462,16 @@ impl Soup {
         };
         let dir = self.tris[t].n.cross(self.tris[u].n);
         let s = |i: u32| dir.dot(self.pos[i as usize]);
-        let (p0, p1) = if s(p[0]) <= s(p[1]) { (p[0], p[1]) } else { (p[1], p[0]) };
-        let (q0, q1) = if s(q[0]) <= s(q[1]) { (q[0], q[1]) } else { (q[1], q[0]) };
+        let (p0, p1) = if s(p[0]) <= s(p[1]) {
+            (p[0], p[1])
+        } else {
+            (p[1], p[0])
+        };
+        let (q0, q1) = if s(q[0]) <= s(q[1]) {
+            (q[0], q[1])
+        } else {
+            (q[1], q[0])
+        };
         let a = if s(p0) >= s(q0) { p0 } else { q0 };
         let b = if s(p1) <= s(q1) { p1 } else { q1 };
         if a == b || s(b) - s(a) <= EPS * dir.len() {
@@ -583,7 +594,8 @@ impl Soup {
             let f = Frame::of(tri, &self.pos);
             let c = f.corners(tri, &self.pos);
             let q2 = f.p2(q);
-            let g = [0, 1, 2].map(|k| orient(c[k], c[(k + 1) % 3], q2) / len2d(c[k], c[(k + 1) % 3]));
+            let g =
+                [0, 1, 2].map(|k| orient(c[k], c[(k + 1) % 3], q2) / len2d(c[k], c[(k + 1) % 3]));
             if g.iter().any(|&g| g < -EPS) {
                 continue;
             }
@@ -607,7 +619,10 @@ impl Soup {
             let Some(list) = self.edge_pts.get(&edge_key(a, b)) else {
                 return Vec::new();
             };
-            let (pa, ab) = (self.pos[a as usize], self.pos[b as usize] - self.pos[a as usize]);
+            let (pa, ab) = (
+                self.pos[a as usize],
+                self.pos[b as usize] - self.pos[a as usize],
+            );
             let mut on: Vec<(f64, u32)> = list
                 .iter()
                 .map(|&p| ((self.pos[p as usize] - pa).dot(ab) / ab.dot(ab), p))
@@ -621,7 +636,8 @@ impl Soup {
             return None;
         }
         let mut gid: Vec<u32> = tri.v.to_vec();
-        let mut local: HashMap<u32, usize> = tri.v.iter().enumerate().map(|(i, &g)| (g, i)).collect();
+        let mut local: HashMap<u32, usize> =
+            tri.v.iter().enumerate().map(|(i, &g)| (g, i)).collect();
         let mut fresh = |g: u32| match local.entry(g) {
             Entry::Occupied(_) => None,
             Entry::Vacant(slot) => {
@@ -630,9 +646,13 @@ impl Soup {
                 Some(gid.len() - 1)
             }
         };
-        let boundary_local = boundary.map(|list| list.into_iter().filter_map(&mut fresh).collect::<Vec<_>>());
+        let boundary_local =
+            boundary.map(|list| list.into_iter().filter_map(&mut fresh).collect::<Vec<_>>());
         let first_inner = 3 + boundary_local.iter().map(Vec::len).sum::<usize>();
-        for &g in self.inner[t].iter().chain(segs.iter().flat_map(|s| [&s.a, &s.b])) {
+        for &g in self.inner[t]
+            .iter()
+            .chain(segs.iter().flat_map(|s| [&s.a, &s.b]))
+        {
             fresh(g);
         }
         let f = Frame::of(tri, &self.pos);
@@ -683,7 +703,12 @@ impl Soup {
         let c = f.corners(tri, &self.pos);
         let p = f.p2(self.pos[g as usize]);
         let area = orient(c[0], c[1], c[2]);
-        let l = [orient(c[1], c[2], p), orient(c[2], c[0], p), orient(c[0], c[1], p)].map(|x| x / area);
+        let l = [
+            orient(c[1], c[2], p),
+            orient(c[2], c[0], p),
+            orient(c[0], c[1], p),
+        ]
+        .map(|x| x / area);
         let mix = |i: usize| (0..3).map(|k| l[k] * tri.uv[k][i] as f64).sum::<f64>() as f32;
         [mix(0), mix(1)]
     }
@@ -747,7 +772,8 @@ impl Cdt {
 
     fn insert(&mut self, x: usize) {
         let px = self.p[x];
-        let edge_d = |s: &Self, a: usize, b: usize| orient(s.p[a], s.p[b], px) / len2d(s.p[a], s.p[b]);
+        let edge_d =
+            |s: &Self, a: usize, b: usize| orient(s.p[a], s.p[b], px) / len2d(s.p[a], s.p[b]);
         let mut best = (f64::NEG_INFINITY, 0);
         for (i, t) in self.tri.iter().enumerate() {
             let m = (0..3)
@@ -837,7 +863,8 @@ impl Cdt {
         let crosses = |s: &Self, u: usize, v: usize| {
             u != a && u != b && v != a && v != b && {
                 let (pu, pv) = (s.p[u], s.p[v]);
-                orient(pa, pb, pu) * orient(pa, pb, pv) < 0.0 && orient(pu, pv, pa) * orient(pu, pv, pb) < 0.0
+                orient(pa, pb, pu) * orient(pa, pb, pv) < 0.0
+                    && orient(pu, pv, pa) * orient(pu, pv, pb) < 0.0
             }
         };
         let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
@@ -879,8 +906,16 @@ fn in_circle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let (adx, ady) = (a[0] - d[0], a[1] - d[1]);
     let (bdx, bdy) = (b[0] - d[0], b[1] - d[1]);
     let (cdx, cdy) = (c[0] - d[0], c[1] - d[1]);
-    let (ad, bd, cd) = (adx * adx + ady * ady, bdx * bdx + bdy * bdy, cdx * cdx + cdy * cdy);
-    let (x, y, z) = (bdx * cdy - cdx * bdy, cdx * ady - adx * cdy, adx * bdy - bdx * ady);
+    let (ad, bd, cd) = (
+        adx * adx + ady * ady,
+        bdx * bdx + bdy * bdy,
+        cdx * cdx + cdy * cdy,
+    );
+    let (x, y, z) = (
+        bdx * cdy - cdx * bdy,
+        cdx * ady - adx * cdy,
+        adx * bdy - bdx * ady,
+    );
     let det = ad * x + bd * y + cd * z;
     let perm = ad * ((bdx * cdy).abs() + (cdx * bdy).abs())
         + bd * ((cdx * ady).abs() + (adx * cdy).abs())
@@ -959,7 +994,11 @@ fn boolean(a: &RawMesh, b: &RawMesh, op: BoolOp) -> R<RawMesh> {
     }
     let shell_count = soup.assign_shells();
     let solids = [Side::A, Side::B].map(|side| {
-        let tris = soup.tris.iter().filter(|t| t.side == side).map(|t| t.v.map(|i| i as usize));
+        let tris = soup
+            .tris
+            .iter()
+            .filter(|t| t.side == side)
+            .map(|t| t.v.map(|i| i as usize));
         Solid::new(&soup.pos, tris.collect())
     });
 
@@ -980,7 +1019,12 @@ fn boolean(a: &RawMesh, b: &RawMesh, op: BoolOp) -> R<RawMesh> {
 
     // 2. Crossings of the segments inside each triangle, then 3. every point onto every
     // triangle it lies on, so both sides of each seam and edge split at the same vertices.
-    let mut points: Vec<u32> = soup.segs.iter().flatten().flat_map(|s| [s.a, s.b]).collect();
+    let mut points: Vec<u32> = soup
+        .segs
+        .iter()
+        .flatten()
+        .flat_map(|s| [s.a, s.b])
+        .collect();
     for t in 0..soup.tris.len() {
         points.extend(soup.cross_segments(t));
     }
@@ -1042,7 +1086,10 @@ fn boolean(a: &RawMesh, b: &RawMesh, op: BoolOp) -> R<RawMesh> {
     let keep_patch = |(r, i): (f64, usize)| {
         let (v, t) = pieces[i];
         let tri = &soup.tris[t];
-        let c = v.iter().fold(V::default(), |acc, &g| acc + soup.pos[g as usize]) * (1.0 / 3.0);
+        let c = v
+            .iter()
+            .fold(V::default(), |acc, &g| acc + soup.pos[g as usize])
+            * (1.0 / 3.0);
         let c = c - tri.n * tri.dist(c);
         let delta = (0.1 * r).clamp(4.0 * EPS, 1e-5);
         let (front, back) = (c + tri.n * delta, c - tri.n * delta);
@@ -1065,7 +1112,10 @@ fn boolean(a: &RawMesh, b: &RawMesh, op: BoolOp) -> R<RawMesh> {
         if buried || duplicate {
             return false;
         }
-        let (outer, inner) = (other.contains(&soup.pos, front), other.contains(&soup.pos, back));
+        let (outer, inner) = (
+            other.contains(&soup.pos, front),
+            other.contains(&soup.pos, back),
+        );
         match (tri.side, op) {
             (Side::A, BoolOp::Union) => !outer,
             (Side::A, BoolOp::Cut) => !inner,
@@ -1239,7 +1289,11 @@ mod tests {
         // Union: 2*1*1 + 0.5*2*2 - 0.5*1*1 = 3.5. Cutter inside it: x 0.5..1.0 (z 0.75..1.0)
         // -> 0.5*0.5*0.25, plus x 1.0..1.5 (z 0.75..1.5) -> 0.5*0.5*0.75, plus x 1.5..1.75 (z 0.75..1.0).
         let removed = 0.5 * 0.5 * 0.25 + 0.5 * 0.5 * 0.75 + 0.25 * 0.5 * 0.25;
-        assert!((volume(&cut) - (3.5 - removed)).abs() < 1e-9, "volume {}", volume(&cut));
+        assert!(
+            (volume(&cut) - (3.5 - removed)).abs() < 1e-9,
+            "volume {}",
+            volume(&cut)
+        );
         assert_eq!(welded_edge_anomalies(&cut), (0, 0));
     }
 }

@@ -1475,10 +1475,10 @@ pub fn tool_path(j: &J) -> R<PathBuf> {
             base
         };
         root.join("tools").join(if cfg!(windows) {
-                "instant_meshes/Instant Meshes.exe"
-            } else {
-                "instant_meshes/Instant Meshes"
-            })
+            "instant_meshes/Instant Meshes.exe"
+        } else {
+            "instant_meshes/Instant Meshes"
+        })
     })
 }
 fn mesh_bone_axes(m: &Model, mesh: &Mesh, ws: &[crate::math::M]) -> BTreeMap<usize, V> {
@@ -1759,7 +1759,10 @@ mod tests {
 
     #[test]
     fn read_obj_fans_polygons_and_rejects_bad_indices() {
-        let (p, f) = read_obj("# im\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 -1//1\n").unwrap();
+        let (p, f) = read_obj(
+            "# im\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 -1//1\n",
+        )
+        .unwrap();
         assert_eq!(p.len(), 4);
         assert_eq!(f, vec![[0, 1, 2], [0, 2, 3]]);
         assert!(read_obj("v 0 0 0\nf 1 2 3\n").is_err());

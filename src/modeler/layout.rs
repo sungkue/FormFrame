@@ -225,7 +225,10 @@ pub fn build_humanoid_skeleton(
     anchors.insert("head.crown".into(), (head_mid + V(0.0, ry, 0.0), V::Y));
     anchors.insert("head.nose".into(), face_pt(-5.0, 0.0));
     let (nose_p, nose_n) = face_pt(-7.0, 0.0);
-    anchors.insert("head.nose_tip".into(), (nose_p + V(0.0, 0.0, 0.018), nose_n));
+    anchors.insert(
+        "head.nose_tip".into(),
+        (nose_p + V(0.0, 0.0, 0.018), nose_n),
+    );
     anchors.insert("head.mouth".into(), face_pt(-25.0, 0.0));
     anchors.insert("head.chin".into(), face_pt(-46.0, 0.0));
     for (suf, sgn) in [("L", 1.0), ("R", -1.0)] {
@@ -421,10 +424,7 @@ fn local_shape_bounds_and_anchors(
             bb
         }
         ShapeSpec::Sweep { profile, path, .. } => {
-            let r = profile
-                .iter()
-                .map(|p| p[0].hypot(p[1]))
-                .fold(0.0, f64::max);
+            let r = profile.iter().map(|p| p[0].hypot(p[1])).fold(0.0, f64::max);
             let mut bb = Aabb::empty();
             for &p in path {
                 bb.include(p - V(r, r, r));
@@ -488,7 +488,8 @@ fn local_shape_bounds_and_anchors(
             let y0 = resolve_bound_during_layout(from, skel, resolved_parts, &part.name)?;
             let y1 = resolve_bound_during_layout(to, skel, resolved_parts, &part.name)?;
             let (lo, hi) = (y0.min(y1), y0.max(y1));
-            let expand = offset + thickness + flare.map_or(0.0, |f| (f.scale - 1.0).max(0.0) * 0.18);
+            let expand =
+                offset + thickness + flare.map_or(0.0, |f| (f.scale - 1.0).max(0.0) * 0.18);
             extra.insert(
                 "start".into(),
                 (
@@ -614,11 +615,7 @@ fn sample_revolve_radius(profile: &[[f64; 2]], y: f64) -> f64 {
     profile.last().map_or(0.0, |p| p[0])
 }
 
-fn dynamic_part_anchor(
-    part_spec: &PartSpec,
-    lp: &LayoutPart,
-    anchor: &str,
-) -> Option<(V, V)> {
+fn dynamic_part_anchor(part_spec: &PartSpec, lp: &LayoutPart, anchor: &str) -> Option<(V, V)> {
     if let Some(&found) = lp.world_anchors.get(anchor) {
         return Some(found);
     }
@@ -708,8 +705,15 @@ pub fn lookup_world_anchor(
             .map(|s| format!("Did you mean '{s}'? "))
             .unwrap_or_default();
         return fail_hint(
-            format!("{ctx}: part '{}' has no anchor '{}'", aref.target, aref.anchor),
-            format!("{sugg}Available anchors on '{}': [{}].", aref.target, valid.join(", ")),
+            format!(
+                "{ctx}: part '{}' has no anchor '{}'",
+                aref.target, aref.anchor
+            ),
+            format!(
+                "{sugg}Available anchors on '{}': [{}].",
+                aref.target,
+                valid.join(", ")
+            ),
         );
     }
 
@@ -745,8 +749,15 @@ pub fn lookup_world_anchor(
             valid.push("@<0..1>");
             valid.sort_unstable();
             return fail_hint(
-                format!("{ctx}: skeleton joint '{}' has no anchor '{}'", aref.target, aref.anchor),
-                format!("Available anchors on '{}': [{}].", aref.target, valid.join(", ")),
+                format!(
+                    "{ctx}: skeleton joint '{}' has no anchor '{}'",
+                    aref.target, aref.anchor
+                ),
+                format!(
+                    "Available anchors on '{}': [{}].",
+                    aref.target,
+                    valid.join(", ")
+                ),
             );
         }
     }
@@ -760,7 +771,10 @@ pub fn lookup_world_anchor(
         .unwrap_or_default();
     let preview: Vec<&str> = targets.into_iter().take(16).collect();
     fail_hint(
-        format!("{ctx}: unknown target part or skeleton joint '{}'", aref.target),
+        format!(
+            "{ctx}: unknown target part or skeleton joint '{}'",
+            aref.target
+        ),
         format!("{sugg}Known targets: [{}].", preview.join(", ")),
     )
 }
@@ -843,7 +857,10 @@ fn part_dependencies(p: &PartSpec, spec: &Spec, has_skel: bool) -> R<Vec<String>
                 .unwrap_or_default();
             fail_hint(
                 format!("parts.{}.{ctx}: unknown target '{target}'", p.name),
-                format!("{sugg}Available parts: [{}].", spec.parts.keys().cloned().collect::<Vec<_>>().join(", ")),
+                format!(
+                    "{sugg}Available parts: [{}].",
+                    spec.parts.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
             )
         }
     };
@@ -858,7 +875,10 @@ fn part_dependencies(p: &PartSpec, spec: &Spec, has_skel: bool) -> R<Vec<String>
         PlacementSpec::On { surface, near, .. } => {
             if !spec.parts.contains_key(surface) {
                 return fail_hint(
-                    format!("parts.{}.on.surface: unknown surface part '{surface}'", p.name),
+                    format!(
+                        "parts.{}.on.surface: unknown surface part '{surface}'",
+                        p.name
+                    ),
                     format!(
                         "Available surface parts: [{}].",
                         spec.parts.keys().cloned().collect::<Vec<_>>().join(", ")
@@ -1011,11 +1031,7 @@ pub fn compute_layout(spec: &Spec) -> R<LayoutPlan> {
     for name in &order {
         let part = &spec.parts[name];
         let deps = deps_map[name].clone();
-        let wave = deps
-            .iter()
-            .map(|d| parts[d].wave + 1)
-            .max()
-            .unwrap_or(0);
+        let wave = deps.iter().map(|d| parts[d].wave + 1).max().unwrap_or(0);
         while waves.len() <= wave {
             waves.push(Vec::new());
         }
@@ -1081,15 +1097,15 @@ pub fn compute_layout(spec: &Spec) -> R<LayoutPlan> {
                         &parts,
                         &format!("parts.{name}.attach.to"),
                     )?;
-                    let own_s = own
-                        .as_deref()
-                        .or(part.pivot.as_deref())
-                        .unwrap_or("center");
+                    let own_s = own.as_deref().or(part.pivot.as_deref()).unwrap_or("center");
                     relations.push(RelationEdge {
                         part: name.clone(),
                         kind: "attach",
                         target: to.raw.clone(),
-                        target_part: spec.parts.contains_key(&to.target).then(|| to.target.clone()),
+                        target_part: spec
+                            .parts
+                            .contains_key(&to.target)
+                            .then(|| to.target.clone()),
                         own_anchor: own_s.to_owned(),
                         declared_gap_m: *gap,
                     });
@@ -1116,16 +1132,9 @@ pub fn compute_layout(spec: &Spec) -> R<LayoutPlan> {
                         &parts,
                         &format!("parts.{name}.between.b"),
                     )?;
-                    let own_s = own
-                        .as_deref()
-                        .or(part.pivot.as_deref())
-                        .unwrap_or("center");
+                    let own_s = own.as_deref().or(part.pivot.as_deref()).unwrap_or("center");
                     let seg = pb - pa;
-                    let out_n = if seg.len() > 1e-12 {
-                        seg.unit()
-                    } else {
-                        V::Y
-                    };
+                    let out_n = if seg.len() > 1e-12 { seg.unit() } else { V::Y };
                     relations.push(RelationEdge {
                         part: name.clone(),
                         kind: "between",
@@ -1179,10 +1188,7 @@ pub fn compute_layout(spec: &Spec) -> R<LayoutPlan> {
                         query.1.clamp(sbb.min.1, sbb.max.1),
                         query.2.clamp(sbb.min.2, sbb.max.2),
                     );
-                    let own_s = own
-                        .as_deref()
-                        .or(part.pivot.as_deref())
-                        .unwrap_or("bottom");
+                    let own_s = own.as_deref().or(part.pivot.as_deref()).unwrap_or("bottom");
                     relations.push(RelationEdge {
                         part: name.clone(),
                         kind: "on",
@@ -1204,7 +1210,10 @@ pub fn compute_layout(spec: &Spec) -> R<LayoutPlan> {
                     .unwrap_or_default();
                 return fail_hint(
                     format!("parts.{name}: unknown own anchor {own_name:?}"),
-                    format!("{sugg}Available own anchors on '{name}': [{}].", valid.join(", ")),
+                    format!(
+                        "{sugg}Available own anchors on '{name}': [{}].",
+                        valid.join(", ")
+                    ),
                 );
             };
 
@@ -1287,8 +1296,7 @@ pub fn compute_layout(spec: &Spec) -> R<LayoutPlan> {
     // Top-level pivot shift: keep `frame.origin` and `skeleton` unshifted (matching `finish.rs` & `publish.rs`),
     // while shifting `world_anchors` and `approx_bbox` into final GLB coordinate space!
     let world_shift = if let Some(piv) = &spec.pivot {
-        let (p_piv, _) =
-            lookup_world_anchor(piv, spec, skeleton.as_ref(), &parts, "pivot")?;
+        let (p_piv, _) = lookup_world_anchor(piv, spec, skeleton.as_ref(), &parts, "pivot")?;
         -p_piv
     } else {
         V::default()
@@ -1476,9 +1484,7 @@ pub fn preview_json(spec: &Spec, plan: &LayoutPlan) -> J {
                 J::Obj(
                     sk.joints
                         .iter()
-                        .map(|(n, j)| {
-                            (n.clone(), rnum((j.head.1 - ground) / sk.head_unit_m, 1e2))
-                        })
+                        .map(|(n, j)| (n.clone(), rnum((j.head.1 - ground) / sk.head_unit_m, 1e2)))
                         .collect(),
                 ),
             ),
@@ -1514,7 +1520,11 @@ pub fn preview_json(spec: &Spec, plan: &LayoutPlan) -> J {
         ];
         let surf_lm: BTreeMap<String, J> = key_landmarks
             .into_iter()
-            .filter_map(|k| sk.anchors.get(k).map(|(p, _)| (k.to_owned(), v3(*p + plan.world_shift))))
+            .filter_map(|k| {
+                sk.anchors
+                    .get(k)
+                    .map(|(p, _)| (k.to_owned(), v3(*p + plan.world_shift)))
+            })
             .collect();
         if !surf_lm.is_empty() {
             out["surface_landmarks"] = J::Obj(surf_lm);

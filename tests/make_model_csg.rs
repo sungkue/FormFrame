@@ -32,7 +32,11 @@ slab = box(0.06, 0.05, 0.06) - (box(0.08, 0.02, 0.08) | move(0, 0.025, 0))
 "#;
 
 fn eval(dir: &Path, glb: &str) -> Val {
-    let out = run_cli(&["make-model", "eval", "csg.mm", "-o", glb], None, Some(dir));
+    let out = run_cli(
+        &["make-model", "eval", "csg.mm", "-o", glb],
+        None,
+        Some(dir),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -66,11 +70,23 @@ fn csg_differences_are_watertight_and_keep_their_cuts() {
     // which therefore keeps its bounds but gains the groove's faces.
     let close = |got: [[f64; 3]; 2], want: [[f64; 3]; 2]| {
         let diff = (0..2).flat_map(|i| (0..3).map(move |k| (got[i][k] - want[i][k]).abs()));
-        assert!(diff.fold(0.0, f64::max) < 1e-4, "bbox {got:?}, want {want:?}");
+        assert!(
+            diff.fold(0.0, f64::max) < 1e-4,
+            "bbox {got:?}, want {want:?}"
+        );
     };
-    close(bbox(&res, "slab"), [[-0.03, -0.025, -0.03], [0.03, 0.015, 0.03]]);
-    close(bbox(&res, "groove"), [[-0.03, 0.015, -0.03], [0.03, 0.065, 0.03]]);
-    assert!(res.get("parts").get("groove").get("tris").as_f64() > 12.0, "groove was not cut");
+    close(
+        bbox(&res, "slab"),
+        [[-0.03, -0.025, -0.03], [0.03, 0.015, 0.03]],
+    );
+    close(
+        bbox(&res, "groove"),
+        [[-0.03, 0.015, -0.03], [0.03, 0.065, 0.03]],
+    );
+    assert!(
+        res.get("parts").get("groove").get("tris").as_f64() > 12.0,
+        "groove was not cut"
+    );
 }
 
 #[test]
@@ -79,6 +95,12 @@ fn csg_output_is_byte_identical_across_runs() {
     fs::write(tmp.path().join("csg.mm"), CSG_MM).unwrap();
     eval(tmp.path(), "a.glb");
     eval(tmp.path(), "b.glb");
-    let (a, b) = (fs::read(tmp.path().join("a.glb")).unwrap(), fs::read(tmp.path().join("b.glb")).unwrap());
-    assert!(a == b, "two evaluations of the same script wrote different GLBs");
+    let (a, b) = (
+        fs::read(tmp.path().join("a.glb")).unwrap(),
+        fs::read(tmp.path().join("b.glb")).unwrap(),
+    );
+    assert!(
+        a == b,
+        "two evaluations of the same script wrote different GLBs"
+    );
 }

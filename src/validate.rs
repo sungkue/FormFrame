@@ -125,8 +125,14 @@ fn fields(
             .ok()
             .and_then(|got| crate::discovery::suggest_closest(got, names))
             .map_or(String::new(), |c| format!("did you mean '{c}'? "));
-        let why = s["description"].s().map(|d| format!(" ({d})")).unwrap_or_default();
-        errs.push(format!("{name}: {close}choose one of {}{why}", s["enum"].dump()));
+        let why = s["description"]
+            .s()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        errs.push(format!(
+            "{name}: {close}choose one of {}{why}",
+            s["enum"].dump()
+        ));
         return Ok(());
     }
     if let Ok(a) = v.items() {

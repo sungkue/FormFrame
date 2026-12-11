@@ -164,7 +164,13 @@ impl SdfField {
             if j.name == "hand.L" || j.name == "hand.R" {
                 let mid = j.head.lerp(j.tail, 0.5);
                 let len = (j.tail - j.head).len() * 0.55;
-                prims.push(SdfPrim::capsule(j.head, j.tail, ra * 0.85, ra * 0.62, branch));
+                prims.push(SdfPrim::capsule(
+                    j.head,
+                    j.tail,
+                    ra * 0.85,
+                    ra * 0.62,
+                    branch,
+                ));
                 prims.push(SdfPrim::ellipsoid(
                     mid,
                     ra * 0.85,
@@ -187,7 +193,9 @@ impl SdfField {
                 && let Some(p_name) = &j.parent
                 && let Some(pj) = skel.joints.get(p_name)
             {
-                let anchor = pj.head.lerp(pj.tail, if p_name == "chest" { 0.65 } else { 0.25 });
+                let anchor = pj
+                    .head
+                    .lerp(pj.tail, if p_name == "chest" { 0.65 } else { 0.25 });
                 prims.push(SdfPrim::capsule(anchor, j.head, ra * 1.15, ra, branch));
             }
         }
@@ -207,10 +215,29 @@ impl SdfField {
             };
             let t = anchor.target.as_str();
             if t.starts_with("upper_arm.") || t.starts_with("forearm.") || t.starts_with("hand") {
-                if t.ends_with(".L") { 2 } else if t.ends_with(".R") { 4 } else { 6 }
-            } else if t.starts_with("thigh.") || t.starts_with("shin.") || t.starts_with("foot") || t.starts_with("toe") {
-                if t.ends_with(".L") { 8 } else if t.ends_with(".R") { 16 } else { 24 }
-            } else if matches!(t, "pelvis" | "spine" | "chest" | "neck" | "head" | "head_tip") {
+                if t.ends_with(".L") {
+                    2
+                } else if t.ends_with(".R") {
+                    4
+                } else {
+                    6
+                }
+            } else if t.starts_with("thigh.")
+                || t.starts_with("shin.")
+                || t.starts_with("foot")
+                || t.starts_with("toe")
+            {
+                if t.ends_with(".L") {
+                    8
+                } else if t.ends_with(".R") {
+                    16
+                } else {
+                    24
+                }
+            } else if matches!(
+                t,
+                "pelvis" | "spine" | "chest" | "neck" | "head" | "head_tip"
+            ) {
                 1
             } else {
                 0
@@ -457,14 +484,8 @@ pub fn build_skin(
         return crate::fail_hint("empty skeleton", "Provide at least one skeleton joint.");
     }
     let pad = voxel * 2.5;
-    let mesh = eval_grid_and_extract::<fn(V, f32) -> f32>(
-        field.bounds(pad),
-        voxel,
-        &field,
-        pad,
-        2,
-        None,
-    )?;
+    let mesh =
+        eval_grid_and_extract::<fn(V, f32) -> f32>(field.bounds(pad), voxel, &field, pad, 2, None)?;
     Ok((mesh, field))
 }
 
@@ -515,7 +536,8 @@ fn anchor_pos(a: &AnchorRef, skel: Option<&LayoutSkeleton>, plan: &LayoutPlan) -
         }
         if let Some(t_str) = a.anchor.strip_prefix('@')
             && let Ok(t) = t_str.parse::<f64>()
-            && let (Some(bot), Some(top)) = (lp.world_anchors.get("bottom"), lp.world_anchors.get("top"))
+            && let (Some(bot), Some(top)) =
+                (lp.world_anchors.get("bottom"), lp.world_anchors.get("top"))
         {
             return Ok(bot.0.lerp(top.0, t.clamp(0.0, 1.0)) - plan.world_shift);
         }
@@ -704,22 +726,118 @@ mod tests {
         let mut joints = BTreeMap::new();
         for (name, parent, a, b, r) in [
             ("pelvis", None, V(0.0, 0.92, 0.0), V(0.0, 1.08, 0.0), 0.12),
-            ("spine", Some("pelvis"), V(0.0, 1.08, 0.0), V(0.0, 1.32, 0.0), 0.13),
-            ("chest", Some("spine"), V(0.0, 1.32, 0.0), V(0.0, 1.48, 0.0), 0.15),
-            ("neck", Some("chest"), V(0.0, 1.48, 0.0), V(0.0, 1.56, 0.0), 0.055),
-            ("head", Some("neck"), V(0.0, 1.56, 0.0), V(0.0, 1.78, 0.0), 0.105),
-            ("upper_arm.L", Some("chest"), V(0.20, 1.44, 0.0), V(0.42, 1.26, 0.0), 0.058),
-            ("forearm.L", Some("upper_arm.L"), V(0.42, 1.26, 0.0), V(0.60, 1.08, 0.02), 0.048),
-            ("hand.L", Some("forearm.L"), V(0.60, 1.08, 0.02), V(0.69, 0.99, 0.03), 0.042),
-            ("upper_arm.R", Some("chest"), V(-0.20, 1.44, 0.0), V(-0.42, 1.26, 0.0), 0.058),
-            ("forearm.R", Some("upper_arm.R"), V(-0.42, 1.26, 0.0), V(-0.60, 1.08, 0.02), 0.048),
-            ("hand.R", Some("forearm.R"), V(-0.60, 1.08, 0.02), V(-0.69, 0.99, 0.03), 0.042),
-            ("thigh.L", Some("pelvis"), V(0.10, 0.89, 0.0), V(0.11, 0.49, 0.01), 0.082),
-            ("shin.L", Some("thigh.L"), V(0.11, 0.49, 0.01), V(0.11, 0.08, 0.0), 0.060),
-            ("foot.L", Some("shin.L"), V(0.11, 0.08, 0.0), V(0.11, 0.02, 0.13), 0.048),
-            ("thigh.R", Some("pelvis"), V(-0.10, 0.89, 0.0), V(-0.11, 0.49, 0.01), 0.082),
-            ("shin.R", Some("thigh.R"), V(-0.11, 0.49, 0.01), V(-0.11, 0.08, 0.0), 0.060),
-            ("foot.R", Some("shin.R"), V(-0.11, 0.08, 0.0), V(-0.11, 0.02, 0.13), 0.048),
+            (
+                "spine",
+                Some("pelvis"),
+                V(0.0, 1.08, 0.0),
+                V(0.0, 1.32, 0.0),
+                0.13,
+            ),
+            (
+                "chest",
+                Some("spine"),
+                V(0.0, 1.32, 0.0),
+                V(0.0, 1.48, 0.0),
+                0.15,
+            ),
+            (
+                "neck",
+                Some("chest"),
+                V(0.0, 1.48, 0.0),
+                V(0.0, 1.56, 0.0),
+                0.055,
+            ),
+            (
+                "head",
+                Some("neck"),
+                V(0.0, 1.56, 0.0),
+                V(0.0, 1.78, 0.0),
+                0.105,
+            ),
+            (
+                "upper_arm.L",
+                Some("chest"),
+                V(0.20, 1.44, 0.0),
+                V(0.42, 1.26, 0.0),
+                0.058,
+            ),
+            (
+                "forearm.L",
+                Some("upper_arm.L"),
+                V(0.42, 1.26, 0.0),
+                V(0.60, 1.08, 0.02),
+                0.048,
+            ),
+            (
+                "hand.L",
+                Some("forearm.L"),
+                V(0.60, 1.08, 0.02),
+                V(0.69, 0.99, 0.03),
+                0.042,
+            ),
+            (
+                "upper_arm.R",
+                Some("chest"),
+                V(-0.20, 1.44, 0.0),
+                V(-0.42, 1.26, 0.0),
+                0.058,
+            ),
+            (
+                "forearm.R",
+                Some("upper_arm.R"),
+                V(-0.42, 1.26, 0.0),
+                V(-0.60, 1.08, 0.02),
+                0.048,
+            ),
+            (
+                "hand.R",
+                Some("forearm.R"),
+                V(-0.60, 1.08, 0.02),
+                V(-0.69, 0.99, 0.03),
+                0.042,
+            ),
+            (
+                "thigh.L",
+                Some("pelvis"),
+                V(0.10, 0.89, 0.0),
+                V(0.11, 0.49, 0.01),
+                0.082,
+            ),
+            (
+                "shin.L",
+                Some("thigh.L"),
+                V(0.11, 0.49, 0.01),
+                V(0.11, 0.08, 0.0),
+                0.060,
+            ),
+            (
+                "foot.L",
+                Some("shin.L"),
+                V(0.11, 0.08, 0.0),
+                V(0.11, 0.02, 0.13),
+                0.048,
+            ),
+            (
+                "thigh.R",
+                Some("pelvis"),
+                V(-0.10, 0.89, 0.0),
+                V(-0.11, 0.49, 0.01),
+                0.082,
+            ),
+            (
+                "shin.R",
+                Some("thigh.R"),
+                V(-0.11, 0.49, 0.01),
+                V(-0.11, 0.08, 0.0),
+                0.060,
+            ),
+            (
+                "foot.R",
+                Some("shin.R"),
+                V(-0.11, 0.08, 0.0),
+                V(-0.11, 0.02, 0.13),
+                0.048,
+            ),
         ] {
             joints.insert(
                 name.to_owned(),
@@ -749,7 +867,11 @@ mod tests {
             mesh.tris.len()
         );
         assert!(!mesh.is_empty());
-        let limit_ms = if cfg!(debug_assertions) { 2500.0 } else { 400.0 };
+        let limit_ms = if cfg!(debug_assertions) {
+            2500.0
+        } else {
+            400.0
+        };
         assert!(
             ms <= limit_ms,
             "5mm build_skin exceeded {limit_ms} ms: {ms:.2} ms"

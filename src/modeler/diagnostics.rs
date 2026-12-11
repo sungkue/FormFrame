@@ -1,4 +1,4 @@
-﻿use super::publish::RealizedPart;
+use super::publish::RealizedPart;
 use super::types::{Aabb, LayoutPlan, RawMesh, ShapeSpec, Spec};
 use crate::mesh_bvh::FlatBvh;
 use crate::{J, V, arr, num, obj, st};
@@ -161,21 +161,38 @@ fn is_visible_in_local_view(
     let size = target.size();
     let pad = size.0.max(size.1).max(size.2).mul_add(0.35, 0.01);
     let padding = V(pad, pad, pad);
-    let mut window = Aabb { min: target.min - padding, max: target.max + padding };
+    let mut window = Aabb {
+        min: target.min - padding,
+        max: target.max + padding,
+    };
     let global = boxes.iter().copied().reduce(Aabb::union).unwrap();
     match view {
-        0 | 1 => { window.min.2 = global.min.2; window.max.2 = global.max.2; }
-        2 | 3 => { window.min.0 = global.min.0; window.max.0 = global.max.0; }
-        _ => { window.min.1 = global.min.1; window.max.1 = global.max.1; }
+        0 | 1 => {
+            window.min.2 = global.min.2;
+            window.max.2 = global.max.2;
+        }
+        2 | 3 => {
+            window.min.0 = global.min.0;
+            window.max.0 = global.max.0;
+        }
+        _ => {
+            window.min.1 = global.min.1;
+            window.max.1 = global.max.1;
+        }
     }
     let mut subset = Vec::new();
     let mut target_id = 0;
     for (i, (&part, bb)) in parts.iter().zip(boxes).enumerate() {
-        if bb.min.0 <= window.max.0 && bb.max.0 >= window.min.0
-            && bb.min.1 <= window.max.1 && bb.max.1 >= window.min.1
-            && bb.min.2 <= window.max.2 && bb.max.2 >= window.min.2
+        if bb.min.0 <= window.max.0
+            && bb.max.0 >= window.min.0
+            && bb.min.1 <= window.max.1
+            && bb.max.1 >= window.min.1
+            && bb.min.2 <= window.max.2
+            && bb.max.2 >= window.min.2
         {
-            if i == target_idx { target_id = subset.len(); }
+            if i == target_idx {
+                target_id = subset.len();
+            }
             subset.push(part);
         }
     }
@@ -186,13 +203,7 @@ fn is_visible_locally(target_idx: usize, parts: &[&RealizedPart], boxes: &[Aabb]
     (0..5).any(|view| is_visible_in_local_view(target_idx, parts, boxes, view))
 }
 
-fn downsample_ascii(
-    ids_hi: &[u16],
-    hi_w: usize,
-    hi_h: usize,
-    out_w: usize,
-    out_h: usize,
-) -> J {
+fn downsample_ascii(ids_hi: &[u16], hi_w: usize, hi_h: usize, out_w: usize, out_h: usize) -> J {
     arr((0..out_h).map(|oy| {
         let y = (oy * hi_h + hi_h / 2) / out_h;
         let line: String = (0..out_w)
@@ -561,17 +572,38 @@ mod tests {
 
     fn box_part(name: &str, min: V, max: V) -> RealizedPart {
         let pos = vec![
-            V(min.0, min.1, min.2), V(max.0, min.1, min.2),
-            V(max.0, max.1, min.2), V(min.0, max.1, min.2),
-            V(min.0, min.1, max.2), V(max.0, min.1, max.2),
-            V(max.0, max.1, max.2), V(min.0, max.1, max.2),
+            V(min.0, min.1, min.2),
+            V(max.0, min.1, min.2),
+            V(max.0, max.1, min.2),
+            V(min.0, max.1, min.2),
+            V(min.0, min.1, max.2),
+            V(max.0, min.1, max.2),
+            V(max.0, max.1, max.2),
+            V(min.0, max.1, max.2),
         ];
         let tris = vec![
-            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
-            [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
-            [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [3, 7, 6],
+            [3, 6, 2],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
         ];
-        RealizedPart { name: name.to_owned(), mesh: Arc::new(RawMesh { pos, tris, ..Default::default() }), from_cache: false }
+        RealizedPart {
+            name: name.to_owned(),
+            mesh: Arc::new(RawMesh {
+                pos,
+                tris,
+                ..Default::default()
+            }),
+            from_cache: false,
+        }
     }
 
     #[test]

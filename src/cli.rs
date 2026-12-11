@@ -271,7 +271,10 @@ fn entry() -> R<()> {
         return ext::pro_required_error(addin, name);
     }
     if args.first().map(String::as_str) == Some("make-model")
-        && matches!(args.get(1).map(String::as_str), Some("eval" | "spec" | "guide" | "help"))
+        && matches!(
+            args.get(1).map(String::as_str),
+            Some("eval" | "spec" | "guide" | "help")
+        )
     {
         return crate::modeler::cli(&args[1..]);
     }
