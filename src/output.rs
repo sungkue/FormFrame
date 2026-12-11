@@ -107,3 +107,27 @@ impl Drop for Sealed {
 pub(crate) fn tick() -> R<()> {
     system::tick()
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::Output;
+    use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+
+    #[test]
+    fn replacement_failure_preserves_existing_output() {
+        let dir = std::env::temp_dir().join(format!("formframe-replace-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("output.txt");
+        fs::write(&path, b"original").unwrap();
+        let mut output = Output::staged_replace(&path, "part").unwrap();
+        output.file.write_all(b"replacement").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(output.finish_replace().is_err());
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        let mut output = Output::staged_replace(&path, "part").unwrap();
+        output.file.write_all(b"replacement").unwrap();
+        output.finish_replace().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
+}

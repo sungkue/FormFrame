@@ -82,10 +82,6 @@ pub fn publish(tmp: &Path, path: &Path) -> R<()> {
 }
 pub fn publish_replace(tmp: &Path, path: &Path) -> R<()> {
     check_canceled()?;
-    #[cfg(windows)]
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
     std::fs::rename(tmp, path)?;
     Ok(())
 }
