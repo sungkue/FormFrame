@@ -533,7 +533,7 @@ fn physics_baking_matches_runtime_shot_export_parity() {
         &dir,
         Some(1),
         r#"{"op":"clip-edit","model":"sway.glb","source_clip":"Sway","clip":"Cut","output":"baked_cut.glb",
-            "deltas":[{"bone":"pelvis","trans":[0,0,30],"from_frame":10}],
+            "deltas":[{"bone":"pelvis","trans":[0,0,30],"from_frame":10,"to_frame":20}],
             "bake_physics":{"spring_chains":[{"Bones":["cape_01","cape_02"],"Hz":2.4,"Zeta":0.25,"LeafLen":0.4}],"wind":[0,0,-0.8]}}"#,
     );
     let cr = cut.get("result");
