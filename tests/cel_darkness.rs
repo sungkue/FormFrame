@@ -36,13 +36,25 @@ fn all_look_presets_are_black_without_light_on_cpu_and_gpu() {
     );
     assert!(listing.status.success());
     let listing = parse_json(std::str::from_utf8(&listing.stdout).unwrap());
+    let probe = run_cli(
+        &["submit", "--standalone", "--json", "-"],
+        Some(
+            r#"{"op":"shot","model":"scene.glb","renderer":"auto","frame":0,"width":16,"height":16,"output":"probe.png"}"#,
+        ),
+        Some(&dir),
+    );
+    let gpu = String::from_utf8_lossy(&probe.stdout).contains(r#""renderer":"gpu""#);
+    let renderers: &[&str] = if gpu { &["cpu", "gpu"] } else { &["cpu"] };
+    if !gpu {
+        eprintln!("no GPU: checking the CPU renderer only");
+    }
     let mut failures = Vec::new();
     for preset in listing.get("names").as_arr() {
         let name = preset.get("name").as_str();
-        for renderer in ["cpu", "gpu"] {
+        for &renderer in renderers {
             let output = format!("{name}_{renderer}.png");
             let job = format!(
-                r#"{{"op":"shot","model":"scene.glb","frame":0,"width":48,"height":36,"ssaa":1,"look_preset":"{name}","default_lights":false,"atmosphere":false,"aerial_fog":false,"god_rays":false,"lens":false,"grain":false,"vignette":false,"point_lights":[],"spot_lights":[],"light_keys":[{{"frame":0,"ambient":[0,0,0],"key_intensity":0,"fill_intensity":0,"rim_intensity":0}}],"background":[0,0,0],"camera":{{"pos":[2,1.5,4],"target":[0,0,0],"fov_deg":40}},"output":"{output}"}}"#
+                r#"{{"op":"shot","model":"scene.glb","frame":0,"width":48,"height":36,"ssaa":1,"look_preset":"{name}","default_lights":false,"atmosphere":false,"aerial_fog":false,"god_rays":false,"lens":false,"point_lights":[],"spot_lights":[],"light_keys":[{{"frame":0,"ambient":[0,0,0],"key_intensity":0,"fill_intensity":0,"rim_intensity":0}}],"background":[0,0,0],"camera":{{"pos":[2,1.5,4],"target":[0,0,0],"fov_deg":40}},"output":"{output}"}}"#
             );
             let result = run_cli(
                 &[

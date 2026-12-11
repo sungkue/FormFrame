@@ -543,9 +543,16 @@ fn motion_blur_translation_keeps_infinite_background_sharp() {
         let sharp = render("sharp", "{}");
         for (mode, lens) in [
             ("camera", r#"{"motion_blur":{"shutter":1}}"#),
-            ("actor", r#"{"motion_blur":{"shutter":1,"actor_velocity":true}}"#),
+            (
+                "actor",
+                r#"{"motion_blur":{"shutter":1,"actor_velocity":true}}"#,
+            ),
         ] {
-            assert_eq!(render(mode, lens), sharp, "{renderer} {mode}: translation blurred infinite background");
+            assert_eq!(
+                render(mode, lens),
+                sharp,
+                "{renderer} {mode}: translation blurred infinite background"
+            );
         }
     }
 }

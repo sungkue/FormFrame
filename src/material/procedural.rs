@@ -212,7 +212,11 @@ impl Shader {
     }
     /// `dado_height` when absent: the weathered_wall paint split; terrain has no snow line.
     fn default_dado(self) -> f64 {
-        if matches!(self, Self::Terrain) { 0. } else { 1.12 }
+        if matches!(self, Self::Terrain) {
+            0.
+        } else {
+            1.12
+        }
     }
 }
 const DEFAULT_BUMP_SCALE: f64 = 1.;
@@ -523,9 +527,9 @@ impl Finish {
         GpuFinishDesc {
             shader_id,
             color: self.color,
-            secondary_color: self.secondary_color.or_else(|| {
-                matches!(self.shader, Shader::Terrain).then_some(DEFAULT_TERRAIN_ROCK)
-            }),
+            secondary_color: self
+                .secondary_color
+                .or_else(|| matches!(self.shader, Shader::Terrain).then_some(DEFAULT_TERRAIN_ROCK)),
             rough: self.rough.or(rough),
             metal: self.metal.or(metal),
             emission: self.emission,
@@ -1620,15 +1624,17 @@ impl Finish {
                             noise(V(world_p.0 * 0.08, world_p.1 * 0.01, world_p.2 * 0.08)),
                         );
                 let rock_rgb = rock_src.map(|c| c * band_mod * varnish);
-                let mut rgb =
-                    std::array::from_fn(|k| soil_rgb[k] + (rock_rgb[k] - soil_rgb[k]) * (0.15 + steep * 0.70));
+                let mut rgb = std::array::from_fn(|k| {
+                    soil_rgb[k] + (rock_rgb[k] - soil_rgb[k]) * (0.15 + steep * 0.70)
+                });
                 let mut rough_val = base_rough + steep * 0.05;
                 let snow_line = self.dado_height.unwrap_or(self.shader.default_dado());
                 if snow_line > 1.0 {
                     let ragged = (fbm(V(world_p.0 * 0.006, 0.0, world_p.2 * 0.006)) - 0.5) * 45.0;
                     let snow_h = snow_line + ragged;
                     let snow = smoothstep(snow_h - 14.0, snow_h + 18.0, world_p.1)
-                        * smoothstep(0.42, 0.72, orig_n.1) * 0.5;
+                        * smoothstep(0.42, 0.72, orig_n.1)
+                        * 0.5;
                     let snow_col = [0.70, 0.72, 0.76];
                     for (k, c) in rgb.iter_mut().enumerate() {
                         *c = *c + (snow_col[k] - *c) * snow;
