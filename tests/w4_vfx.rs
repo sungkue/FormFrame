@@ -11,6 +11,15 @@ fn p(path: &Path) -> String {
 
 const HERO: &str = "D:/utill/fieldtest/assets/hero.glb";
 
+/// The field-test model is not in the repository: on a machine without it these tests do not run.
+fn hero_missing() -> bool {
+    let missing = !Path::new(HERO).exists();
+    if missing {
+        eprintln!("skipped: {HERO} is not on this machine");
+    }
+    missing
+}
+
 fn result(job: &str) -> Val {
     let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), None);
     let reply = parse_json(&String::from_utf8_lossy(&out.stdout));
@@ -42,6 +51,9 @@ fn col<'a>(table: &'a Val, row: &'a Val, name: &str) -> &'a Val {
 
 #[test]
 fn emitters_get_one_summary_row_each_named_by_request_path() {
+    if hero_missing() {
+        return;
+    }
     let dir = TempDir::new("w4_vfx_rows");
     let res = shot(dir.path(), "cpu", "");
     let fr = res.get("frames_report");
@@ -77,6 +89,9 @@ fn emitters_get_one_summary_row_each_named_by_request_path() {
 
 #[test]
 fn a_dry_run_keeps_only_geometric_emitter_columns() {
+    if hero_missing() {
+        return;
+    }
     let dir = TempDir::new("w4_vfx_dry");
     let res = shot(dir.path(), "cpu", r#","dry_run":true,"frames_report":{"rows":4}"#);
     let em = res.get("preview").get("frames_report").get("emitters");
@@ -86,6 +101,9 @@ fn a_dry_run_keeps_only_geometric_emitter_columns() {
 
 #[test]
 fn the_gpu_cover_row_measures_every_effect_together() {
+    if hero_missing() {
+        return;
+    }
     let dir = TempDir::new("w4_vfx_cover");
     let res = shot(dir.path(), "auto", "");
     let fr = res.get("frames_report");
