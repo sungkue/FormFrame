@@ -1,2 +1,2 @@
 @AGENTS.md
-IMPORTANT: AGENTS.md is ALREADY loaded in your context via @AGENTS.md. Never Read/cat AGENTS.md again.
+AGENTS.md is already loaded via @AGENTS.md, so there is no need to read it again.

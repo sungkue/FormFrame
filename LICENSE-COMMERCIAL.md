@@ -26,10 +26,10 @@ If your use complies fully with all obligations of [`LICENSE`](LICENSE) (`AGPL-3
 ## Clean-Room IP & Forma Subprocess Separation
 
 - **Zero External Crate Dependencies**: FormFrame core is written in pure Rust with **zero external Cargo crate dependencies** (`Cargo.toml`), authored by **sungkue**, with all external contributions governed by [`CLA.md`](CLA.md).
-- **Subprocess Boundary with Forma (`tools/forma/forma.exe`)**:
-  - The open-source repository bundles `tools/forma/forma.exe` (Forma v0.4.4, licensed under `GPL-3.0-or-later`; see [`tools/forma/LICENSE`](tools/forma/LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)), which FormFrame invokes strictly as an isolated external CLI subprocess via standard I/O (`std::process::Command`). FormFrame does not statically or dynamically link Forma source code or libraries.
-  - **Commercial License distributions omit `tools/forma/forma.exe`** so commercial licensees receive a clean binary/source package with zero GPL-3.0 code bundled.
-  - Commercial licensees who still wish to invoke `op: "forma"` or `retopo` `mode: "voxel"` may optionally install Forma separately (via `FORMFRAME_FORMA_BIN` or `PATH`) under Forma's own `GPL-3.0-or-later` terms, or exclude Forma-dependent ops altogether.
+- **Subprocess Boundary with Forma (`forma` / `tools/forma/forma.exe`)**:
+  - `tools/forma/forma.exe` (Forma v0.4.4, licensed under `GPL-3.0-or-later`; see [`tools/forma/LICENSE`](tools/forma/LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)) is **not** committed or bundled in the open-source git repository, and FormFrame invokes it strictly as an isolated external CLI subprocess via standard I/O (`std::process::Command`). FormFrame does not statically or dynamically link Forma source code or libraries.
+  - **Neither the git repository nor Commercial License distributions bundle `tools/forma/forma.exe`**, so commercial licensees receive a clean binary/source package with zero GPL-3.0 code bundled.
+  - Users or commercial licensees who wish to invoke `op: "forma"` or `retopo` `mode: "voxel"` may optionally install Forma v0.4.4 separately (`cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`), place it at `tools/forma/forma.exe`, or configure `FORMFRAME_FORMA_BIN` / `PATH` under Forma's own `GPL-3.0-or-later` terms, or exclude Forma-dependent ops altogether.
 
 ---
 
@@ -62,5 +62,5 @@ Please include:
   - 수정·운영 중인 FormFrame 데몬/바이너리를 서버 뒤에서 구동해 유료 SaaS, AI 영상/3D 생성 웹서비스, 클라우드 API를 제공하면서 소스코드를 AGPL-3.0 제13조에 따라 공개하지 않으려는 경우
   - 사내 비공개 파이프라인, 상용 게임/툴, OEM 제품 등에 소스 공개 의무 없이 임베딩·재배포하려는 경우
   - FormFrame Pro 등 상업용 확장 기능 또는 별도 기술 지원·계약이 필요한 경우
-- **깔끔한 권리 구조 (GPL 분리)**: FormFrame 본체는 외부 Cargo 크레이트 의존성이 **0개**인 순수 Rust 코드베이스이며, 오픈소스 저장소에 동봉된 `tools/forma/forma.exe` (`GPL-3.0-or-later`)는 별도 서브프로세스로만 호출됩니다. **상업용 라이선스 배포판에는 `forma.exe`가 동봉되지 않으므로** GPL-3.0 코드 혼입 없이 단독 상업 라이선스 계약이 가능합니다.
+- **깔끔한 권리 구조 (GPL 분리)**: FormFrame 본체는 외부 Cargo 크레이트 의존성이 **0개**인 순수 Rust 코드베이스이며, 선택적 외부 도구인 Forma v0.4.4 (`GPL-3.0-or-later`, `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`로 별도 설치 후 `PATH`, `FORMFRAME_FORMA_BIN`, 또는 `tools/forma/forma.exe`에 배치)는 별도 서브프로세스로만 호출됩니다. **오픈소스 git 저장소와 상업용 라이선스 배포판 모두에 `tools/forma/forma.exe`가 동봉되지 않으므로** GPL-3.0 코드 혼입 없이 단독 상업 라이선스 계약이 가능합니다.
 - **문의처**: `skue1004@gmail.com` (메일 제목 예: `[FormFrame Commercial License] 회사명/서비스명`) — 배포 형태(SaaS/클라우드, 사내 파이프라인, 제품 임베딩) 및 사용 규모를 함께 보내주세요.

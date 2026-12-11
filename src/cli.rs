@@ -189,7 +189,7 @@ Examples:
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate: --explore a[,b] --allow codes --final --no-autotune --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_NO_AUTOTUNE=1, FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate (opt-in): --autotune --explore a[,b] --allow codes --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE=1 (shot gate on), FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -315,11 +315,12 @@ Examples:
     }
     let dry = args.iter().any(|a| a == "--dry-run");
     gate.is_final = args.iter().any(|a| a == "--final");
-    gate.no_autotune = args.iter().any(|a| a == "--no-autotune");
+    gate.autotune = args.iter().any(|a| a == "--autotune");
     args.retain(|a| {
         a != "--dry-run"
             && a != "--final"
-            && a != "--no-autotune"
+            && a != "--autotune"
+            && a != "--no-autotune" // accepted for old scripts; plain render is the default now
             && a != "--json"
             && a != "--human"
             && a != "--auto-start"

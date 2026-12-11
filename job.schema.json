@@ -6102,7 +6102,7 @@
         },
         "rig_qa": {
           "type": "boolean",
-          "default": true
+          "default": false
         },
         "qa_angles_deg": {
           "type": "array",
@@ -8256,6 +8256,11 @@
         },
         "framing_qa": {
           "type": "boolean"
+        },
+        "readability_report": {
+          "type": "boolean",
+          "default": false,
+          "description": "Compute and return result.visual_readability / metrics.visual_readability (contrast, VFX occlusion, highlight clipping). Off by default."
         },
         "weapon_tips": {
           "type": "array",
@@ -15851,49 +15856,33 @@
   },
   "x-workflows": {
     "master_modeling": {
-      "title": "5-Stage Closed-Loop Master Modeling Workflow",
-      "description": "Quantitative & visual modeling pipeline preventing un-beveled CSG razor edges, boolean pinches, raw part clipping, and uneven texel density.",
+      "title": "Master Modeling Workflow",
+      "description": "Forma blockout to polished, retopologized, PBR-baked prop with look-dev renders. Inspection ops (mesh-qa, shape-diff, framing-qa) exist as standalone tools.",
       "stages": [
         {
           "stage": 1,
-          "name": "Blockout & Silhouette Match",
+          "name": "Blockout",
           "ops": [
-            "forma",
-            "mesh-qa",
-            "shape-diff"
-          ],
-          "pass_criteria": {
-            "watertight": true,
-            "floating_islands": 0,
-            "silhouette_iou": ">= 0.85",
-            "aspect_ratio_err_pct": "<= 12.0"
-          },
-          "action_on_fail": "AdjustFormaProportionsOrWelding"
+            "forma"
+          ]
         },
         {
           "stage": 2,
-          "name": "Secondary Forms, Surface Flow & Proportions",
+          "name": "Secondary Forms & Proportions",
           "ops": [
             "forma",
-            "mesh-qa",
             "shot"
           ],
           "passes": [
             "rgb",
             "zebra"
-          ],
-          "pass_criteria": {
-            "sliver_face_ratio": "<= 0.03",
-            "secondary_plus_micro_pct": ">= 5.0"
-          },
-          "action_on_fail": "AddStructuralBreaksAndEliminateSlivers"
+          ]
         },
         {
           "stage": 3,
-          "name": "High-Poly Edge Polish, Grooves & Catch-Light QA",
+          "name": "High-Poly Edge Polish & Grooves",
           "ops": [
             "mesh-polish",
-            "mesh-qa",
             "shot"
           ],
           "look_preset": "modeling_catchlight",
@@ -15901,21 +15890,14 @@
             "rgb",
             "zebra",
             "curvature"
-          ],
-          "pass_criteria": {
-            "razor_edge_ratio_hard_surface": "<= 0.05",
-            "shading_pinch_count": 0,
-            "rest_pct": ">= 45.0"
-          },
-          "action_on_fail": "Run mesh-polish with part_rules differential bevels & parting grooves"
+          ]
         },
         {
           "stage": 4,
-          "name": "Game-Ready Retopo, UV Unwrap & PBR Texture Baking",
+          "name": "Retopo, UV Unwrap & PBR Baking",
           "ops": [
             "retopo",
-            "bake-maps",
-            "mesh-qa"
+            "bake-maps"
           ],
           "bake_maps": [
             "base_color",
@@ -15923,38 +15905,25 @@
             "ao",
             "curvature",
             "cavity"
-          ],
-          "pass_criteria": {
-            "watertight": true,
-            "uv_overlap_ratio": "<= 0.02",
-            "texel_density_cv": "<= 0.35",
-            "razor_edge_ratio_hard_surface": "<= 0.05"
-          },
-          "action_on_fail": "Increase retopo crease preservation or re-run unwrap_uv + pad_px bake"
+          ]
         },
         {
           "stage": 5,
-          "name": "Final Hero Lighting, Framing & Look-Dev Showcase",
+          "name": "Final Look-Dev Showcase",
           "ops": [
-            "framing-qa",
             "shot"
           ],
           "look_presets": [
             "cinematic_agx",
             "ink_wash_drama"
-          ],
-          "pass_criteria": {
-            "framing_qa_passed": true,
-            "visual_readability_passed": true
-          },
-          "action_on_fail": "Apply framing-qa suggested_patches before final high-quality export"
+          ]
         }
       ],
       "anti_programmer_art_rules": [
-        "Never ship un-beveled 90-degree CSG primitives (enforce Stage 3 razor_edge_ratio <= 5% via mesh-polish).",
-        "Enforce differential bevel hierarchy via part_rules (primary silhouette > secondary housing > preserve_sharp cutting blades).",
-        "Break raw part clipping intersections with procedural parting/collar grooves (plane_ring, collar_groove, line_groove).",
-        "Respect the 70:20:10 detail balance (rest_pct >= 45%) and validate surface continuity via zebra + curvature passes before final AgX/NPR shots."
+        "Bevel 90-degree CSG primitive edges with mesh-polish.",
+        "Differential bevels via part_rules: primary silhouette > secondary housing > preserve_sharp cutting blades.",
+        "Procedural parting/collar grooves (plane_ring, collar_groove, line_groove) break raw part clipping intersections.",
+        "A 70:20:10 primary/secondary/micro detail balance reads well; zebra and curvature passes show surface continuity."
       ]
     }
   },

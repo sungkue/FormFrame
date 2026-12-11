@@ -39,7 +39,7 @@ pub fn binary() -> R<PathBuf> {
         return Ok(found);
     }
     fail(&format!(
-        "Forma is missing; install {name} on PATH, set FORMFRAME_FORMA_BIN, or restore {}",
+        "Forma is missing; install {name} on PATH, set FORMFRAME_FORMA_BIN, or place it at {}",
         p.display()
     ))
 }

@@ -1,52 +1,4 @@
-<div align="center">
-
 # FormFrame
-
-**AI 에이전트 · 자동화 게임 파이프라인 · 시네마틱 물리 렌더링을 위한 무의존성 순수 Rust 헤드리스 3D CLI · 라이브러리**
-
-[![CI](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml/badge.svg)](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#바로-실행-quickstart)
-[![Rust](https://img.shields.io/badge/Rust-2024%20(외부%20크레이트%200개)-DEA584?style=flat-square)](#바로-실행-quickstart)
-[![GPU](https://img.shields.io/badge/Renderer%20Default-auto%20GPU%20%7C%20CPU%20Fallback-2EA44F?style=flat-square)](#문서명령-맵-41개)
-[![License: AGPL-3.0-or-later | Commercial](https://img.shields.io/badge/license-AGPL--3.0--or--later%20%7C%20Commercial-blue?style=flat-square)](LICENSE)
-
-[English (README.md)](README.md) · **한국어** · [AI 라우터 (AGENTS.md)](AGENTS.md) · [바로 실행](#바로-실행-quickstart) · [41개 명령 맵](#문서명령-맵-41개) · [아키텍처](docs/ARCHITECTURE.md)
-
-</div>
-
----
-
-## 대표 쇼케이스: 스타쉽 6-DOF 비행 · 룩뎁 (FormFrame 제작)
-
-절차적 스타쉽/부스터 모델링, **f64 RK4 6-DOF 비행·궤도 물리**, **AgX HDR 톤매핑**, 볼류메트릭 구름, 커스텀 GLSL 셰이더까지 모두 FormFrame 순수 Rust 파이프라인으로 계산·렌더링했다.
-
-| **핫 스테이징 · 단 분리 (`6-DOF`)** | **마하 5.0 재진입 보우 쇼크** | **메카질라 타워 캐치** |
-| :---: | :---: | :---: |
-| ![FormFrame Starship hot staging and booster separation](docs/showcase-starship-staging.gif) | ![FormFrame Starship Mach 5 reentry bow shock](docs/showcase-starship-reentry.gif) | ![FormFrame Super Heavy booster tower catch](docs/showcase-starship-catch.gif) |
-| *20방향 배기 제트 · f64 RK4 플룸 충격량* | *Billig 둔체 보우 쇼크 · ZEM/ZEV 착륙 연소* | *13→3 엔진 전환 · 스프링-댐퍼 타워 캐치* |
-
-### 수 밀리초 ~ 몇 초 만에 끝나는 물리 계산 & GPU 렌더링 속도
-
-외부 크레이트 0개의 순수 Rust 네이티브 엔진으로, 모든 물리 적분과 렌더링 패스가 단 몇 밀리초에서 몇 초 안에 완료된다.
-
-| 워크로드 | 솔버 / 파이프라인 | 실측 소요 시간 |
-| :--- | :--- | ---: |
-| **500초 대기권 6-DOF 비행** (`120,000` RK4 스텝, `dt = 1/240 s`) | `actors[].flight_6dof` (f64 RK4 + 2단계 슈팅) | **`42.68 ms`** (`0.043초`) |
-| **30초 쌍곡선 궤도 근지점 통과** (`2,880` RK4 스텝, `dt = 1/96 s`) | `actors[].flight_6dof` (다체 중력 + 연소) | **`4.42 ms`** (`0.004초`) |
-| **120 Hz 2차 물리 + 120프레임 MP4** (`540×960`, RTX 4070) | `shot --renderer gpu` (`spring_chains` / `cloth_sway` + NVENC) | **`0.61초 – 1.62초`** (CPU 대비 `5.52×`) |
-| **절차적 3D 모델링** (`box` / CSG / 베벨 / `forma eval`) | `forma` + `mesh-polish` | **`< 1 ms – 수 ms`** (전체 VFX 샷 `~1.3초`) |
-| **무렌더 구도 · 메시 QA** (`framing-qa` / `mesh-qa`) | BVH 위상 + 구도 게이트 | **`< 5 ms`** |
-
-### 엔진 기능 쇼케이스 (PBR · 수묵 NPR · 실루엣 모캡)
-
-| **PBR + AgX HDR + VFX 격돌** | **수묵 NPR (`ink_wash_drama` + `ghost_trail`)** | **실루엣 ↔ 3D 리깅 모션 비교** |
-| :---: | :---: | :---: |
-| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
-| *방향광 그림자 · 블룸 · 본 부착 트레일 · OpenGL GPU / CPU 동등성* | *`ink_wash_drama` · `outline.dry_brush` · `ink_puff` · `ghost_trail`* | *실루엣 추출과 120Hz 망토 물리 · 검 트레일 실시간 동기화* |
-
----
-
-## 개요
 
 **Windows x64 · macOS(Apple Silicon/Intel) · Linux를 지원하는 무의존성 순수 Rust(외부 크레이트 0개) 헤드리스 3D CLI · 라이브러리다.**
 
@@ -60,7 +12,10 @@
 
 > **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [GPU 렌더러](docs/ai/gpu.md) · [선택적 VFX 연출 가이드](docs/ai/vfx/GUIDE.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [라이선스 (LICENSE)](LICENSE) · [상업용 라이선스 (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) · [기여자 동의서 (CLA.md)](CLA.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
-
+| **PBR + AgX HDR + VFX 격돌** | **수묵 NPR (`ink_wash_drama` + `ghost_trail`)** | **실루엣 ↔ 3D 리깅 모션 비교** |
+| :---: | :---: | :---: |
+| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
+| *방향광 그림자 · 블룸 · 본 부착 트레일 · OpenGL GPU / CPU 동등성* | *`ink_wash_drama` · `outline.dry_brush` · `ink_puff` · `ghost_trail`* | *실루엣 추출과 120Hz 망토 물리 · 검 트레일 실시간 동기화* |
 
 ## 바로 실행 (Quickstart)
 
@@ -72,9 +27,9 @@ cargo build --release --offline
 echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
 ```
 
-### Windows 자체 데모 (동봉 `tools/forma/forma.exe` 사용)
+### Windows 자체 데모 (외부 Forma CLI 설치 필요)
 
-`examples/`의 3가지 데모 배치는 첫 단계에서 `op: "forma"`를 호출한다. Windows에는 `tools/forma/forma.exe`가 동봉되어 있어 별도 에셋 없이 바로 실행되며, macOS·Linux에서는 `forma` CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN`을 지정하면 동일하게 동작한다. 서버가 꺼져 있으면 첫 요청이 호스트에 맞춰 자동 시작한다.
+`examples/`의 3가지 데모 배치는 첫 단계에서 `op: "forma"`를 호출한다. `tools/forma/forma.exe`는 git 저장소에 커밋·동봉되어 있지 않으므로, 먼저 Forma v0.4.4를 설치(`cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`)해 `PATH`에 두거나, `tools/forma/forma.exe`(macOS·Linux는 `tools/forma/forma`)에 배치하거나, `FORMFRAME_FORMA_BIN`을 지정해 실행한다. 서버가 꺼져 있으면 첫 요청이 호스트에 맞춰 자동 시작한다.
 
 ~~~powershell
 cargo build --release --offline
@@ -174,7 +129,7 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 ```
 
 
-동봉한 [Forma v0.4.4 소스](https://github.com/wrong-nebula/forma/tree/2634f25098eb0bb8e44aa1da95f8e48b66496e2b)의 `forma-cli` 패키지를 Windows에서 `cargo build --locked --release -p forma-cli`로 빌드했다. 실행 파일과 [GPL-3.0-or-later 라이선스](tools/forma/LICENSE)는 `tools/forma`에 있다.
+Forma 실행 파일(`tools/forma/forma.exe`)은 git 저장소에 커밋·동봉되지 않는다([GPL-3.0-or-later 라이선스](tools/forma/LICENSE)만 `tools/forma/LICENSE`에 보관). [Forma v0.4.4 소스](https://github.com/wrong-nebula/forma/tree/2634f25098eb0bb8e44aa1da95f8e48b66496e2b)에서 `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`로 설치해 `PATH`에 두거나, `tools/forma/forma.exe`(Unix는 `tools/forma/forma`)에 직접 배치하거나, `FORMFRAME_FORMA_BIN` 환경변수로 지정한다.
 
 ## 멀티뷰 모션 파이프라인 개요
 
@@ -254,7 +209,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 
 - 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
 - 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 순서대로 CPU 인코더로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
-- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 `ffmpeg`/`ffprobe`(**5.1+**)로 실행한다. macOS·Linux에서 `op: "forma"`를 쓰려면 Forma CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다. Python은 `tests/pipeline.rs` 테스트 입력을 만드는 용도다.
+- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 `ffmpeg`/`ffprobe`(**5.1+**)로 실행한다. 모든 플랫폼에서 `op: "forma"`를 쓰려면 Forma v0.4.4 CLI를 설치(`cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`)해 `PATH`에 두거나 `tools/forma/forma.exe`(`forma`)에 배치하거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다(`tools/forma/forma.exe`는 저장소에 동봉되지 않는다). Python은 `tests/pipeline.rs` 테스트 입력을 만드는 용도다.
 
 ~~~powershell
 cargo fmt --all -- --check
@@ -280,7 +235,7 @@ cargo build --release --offline
 
 `mesh-polish`는 절차적 CSG의 생모서리·생관통을 하이엔드 아티스트 마감 수준으로 다듬는다. `mode: "edge_bevel"`은 평면 평탄도를 100% 보존하면서 날카로운 엣지(`angle_deg` 이상)를 `bevel_radius`·`segments`(`1..=4`)로 모따기하고 가중 노멀을 재계산하며, `mode: "sdf_fillet"`(`"auto"` 포함)은 협대역 복셀 SDF·형태학적 필렛·Surface Nets·체적 보존 Taubin 스무딩으로 복합 접합부를 용접한다. `part_rules`(`*`/`?` 와일드카드·`preserve_sharp`)로 외곽/중간/날카로운 능선의 차등 베벨 위계를 제어하고 `grooves`(`plane_ring`·`collar_groove`·`line_groove`)로 파팅 라인 음각 홈을 판다. 5단계 마스터 모델링 폐쇄 루프(`forma` → `mesh-polish` → `retopo` → `bake-maps` → `mesh-qa`·`shot`) 명세는 `tool describe --json`의 `x-workflows.master_modeling`과 `examples/master-modeling-polish-batch.json`에서 확인할 수 있다.
 
-`retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하며, `align_joint_loops`로 관절 본 축에 직교하는 변형 링을 우선 유지하고 `crease_angle_deg`로 하드서피스 모서리·분리 노멀을 보존한다. QEM 이후에는 UV 심(Seam)·Crease·경계·비다양체·스킨 웨이트를 보호하는 Delaunay 조건 기반 위상 Edge-Flip(`purify_slivers`, `edge_flip_iters`)과 체적 보존 Taubin($\lambda/\mu$) 스무딩으로 바늘형 삼각형을 정화하며, 전후 결과를 `purify_stats`와 `mesh_health_before`/`mesh_health`로 출력한다(`inspect`에서도 `mesh_health` 및 `compact: true` 이상 경고 `mesh_health_warnings`를 제공). `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `mode: "voxel"`은 동봉된 Forma로 형상을 복구하고 UV를 생성한다. `instant_meshes` 모드에서는 `tool_path`로 실행 파일을 지정할 수 있다. 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
+`retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하며, `align_joint_loops`로 관절 본 축에 직교하는 변형 링을 우선 유지하고 `crease_angle_deg`로 하드서피스 모서리·분리 노멀을 보존한다. QEM 이후에는 UV 심(Seam)·Crease·경계·비다양체·스킨 웨이트를 보호하는 Delaunay 조건 기반 위상 Edge-Flip(`purify_slivers`, `edge_flip_iters`)과 체적 보존 Taubin($\lambda/\mu$) 스무딩으로 바늘형 삼각형을 정화하며, 전후 결과를 `purify_stats`와 `mesh_health_before`/`mesh_health`로 출력한다(`inspect`에서도 `mesh_health` 및 `compact: true` 이상 경고 `mesh_health_warnings`를 제공). `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `mode: "voxel"`은 외부 Forma CLI로 형상을 복구하고 UV를 생성한다. `instant_meshes` 모드에서는 `tool_path`로 실행 파일을 지정할 수 있다. 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
 
 `bake-maps`는 바인드 자세에서 정렬한 고해상도 모델을 저해상도 모델의 겹치지 않는 `TEXCOORD_0` 아틀라스에 투영한다. 기본색(`base_color`)·접선 공간 노멀(`normal`)·주변광 차폐(`ao`)뿐 아니라 부호 곡률(`curvature`, 중립 128 · 볼록 >128 · 오목 <128)과 단거리 오목 캐비티(`cavity`) 맵을 PNG로 구워 GLB에 넣는다. `edge_wear`(`strength`, `roughness_delta`, `metallic_delta`, `highlight_tint`, `cavity_occlusion`)를 주면 볼록 베벨 하이라이트/거칠기·금속감 변조와 오목 홈 어둡기, 표준 glTF `metallicRoughnessTexture`를 1스레드/멀티스레드 SHA-256 완전 동일하게 합성한다. `maps`로 맵을 고르고 `size`로 해상도(기본 512), `cage_distance`로 최대 투영 거리, `pad_px`로 경계를 확장할 픽셀 수를 정한다. `export_pngs: true`이면 PNG도 따로 저장한다. 두 작업을 잇는 배치 예제는 `tool describe --json`의 `x-cli.recipes.retopo_bake`에 있다.
 
@@ -470,5 +425,5 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 - **생성 결과물 자유 사용 (인디 게임·상업 영상)**: FormFrame으로 생성한 결과물(3D 모델/GLB, 베이크 텍스처, 렌더링 이미지·영상, 모션·카메라 트랙)에는 AGPL이 적용되지 않으며, 비공개 상업용 게임(스팀·모바일·콘솔)과 상업 영상에 자유롭게 사용할 수 있습니다.
 - **로컬 CLI / 로컬 IPC 호출 경계**: 수정하지 않은 `formframe` 바이너리를 로컬에서 별도 CLI 서브프로세스 또는 로컬 JSON IPC로 호출만 하는 경우(크레이트 링크, 바이너리 재배포, 네트워크/SaaS 노출 제외) 호출 스크립트·도구에는 AGPL-3.0이 확장되지 않으며, 링크·임베딩·재배포·네트워크/SaaS 백엔드 운영은 AGPL-3.0(제13조 포함) 또는 [상업용 라이선스](LICENSE-COMMERCIAL.md) 대상입니다.
 - **오픈소스 (`AGPL-3.0-or-later`)**: 누구나 무료로 사용·수정할 수 있으나, 네트워크/SaaS 서비스 형태로 제공하는 경우에도 제13조에 따라 수정 소스 코드 공개 의무가 적용됩니다.
-- **상업용 라이선스**: 비공개 SaaS/클라우드 서비스 운영이나 사내·상용 제품 내 폐쇄형 임베딩/재배포 등 AGPL-3.0 공개 의무 면제가 필요한 경우 [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)를 확인하거나 `skue1004@gmail.com`으로 문의하세요(상업용 배포판에는 GPL-3.0 `tools/forma/forma.exe`가 동봉되지 않습니다).
+- **상업용 라이선스**: 비공개 SaaS/클라우드 서비스 운영이나 사내·상용 제품 내 폐쇄형 임베딩/재배포 등 AGPL-3.0 공개 의무 면제가 필요한 경우 [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)를 확인하거나 `skue1004@gmail.com`으로 문의하세요(`tools/forma/forma.exe`는 git 저장소와 상업용 배포판 모두에 동봉되지 않습니다).
 - 서드파티 외부 실행 바이너리 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요. 외부 PR 기여 시에는 [CLA.md](CLA.md) 동의가 필요합니다.

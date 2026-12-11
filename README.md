@@ -1,8 +1,4 @@
-<div align="center">
-
 # FormFrame
-
-**Zero-dependency pure-Rust headless 3D CLI & library for AI agents, automated game pipelines, and cinematic physics rendering.**
 
 [![CI](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml/badge.svg)](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#requirements)
@@ -10,43 +6,7 @@
 [![GPU](https://img.shields.io/badge/Renderer%20Default-auto%20GPU%20%7C%20CPU%20Fallback-2EA44F?style=flat-square)](#why-formframe)
 [![License: AGPL-3.0-or-later | Commercial](https://img.shields.io/badge/license-AGPL--3.0--or--later%20%7C%20Commercial-blue?style=flat-square)](LICENSE)
 
-**English** · [한국어 (README.ko.md)](README.ko.md) · [AI Router (AGENTS.md)](AGENTS.md) · [30s Quickstart](#30-second-quickstart) · [41 Ops Map](#41-operations-map) · [Architecture](docs/ARCHITECTURE.md)
-
-</div>
-
----
-
-## Featured Showcase: Starship 6-DOF Flight & Lookdev (Built with FormFrame)
-
-Procedural Starship/Booster models, **f64 RK4 6-DOF flight & orbital physics**, **AgX HDR tonemapping**, volumetric clouds, and custom GLSL shaders — all solved and rendered by FormFrame's pure-Rust pipeline.
-
-| **Hot Staging & Separation (`6-DOF`)** | **Mach 5.0 Re-entry Bow Shock** | **Mechazilla Tower Catch** |
-| :---: | :---: | :---: |
-| ![FormFrame Starship hot staging and booster separation](docs/showcase-starship-staging.gif) | ![FormFrame Starship Mach 5 reentry bow shock](docs/showcase-starship-reentry.gif) | ![FormFrame Super Heavy booster tower catch](docs/showcase-starship-catch.gif) |
-| *20 radial vent jets · f64 RK4 plume impingement* | *Billig blunt-body bow shock · ZEM/ZEV landing burn* | *13→3 engine switch · spring-damper carriage catch* |
-
-### Sub-Second Physics & GPU Render Speed
-
-Every physics solver and rendering pass runs natively in pure Rust with zero external crates — finishing in milliseconds to a few seconds:
-
-| Workload | Solver / Pipeline | Measured Time |
-| :--- | :--- | ---: |
-| **500 s Atmospheric 6-DOF Flight** (`120,000` RK4 steps, `dt = 1/240 s`) | `actors[].flight_6dof` (f64 RK4 + 2-stage shooting) | **`42.68 ms`** (`0.043 s`) |
-| **30 s Hyperbolic Orbital Periapsis** (`2,880` RK4 steps, `dt = 1/96 s`) | `actors[].flight_6dof` (multi-body gravity + burn) | **`4.42 ms`** (`0.004 s`) |
-| **120 Hz Secondary Physics + 120f MP4** (`540×960`, RTX 4070) | `shot --renderer gpu` (`spring_chains` / `cloth_sway` + NVENC) | **`0.61 s – 1.62 s`** (`5.52×` vs CPU) |
-| **Procedural 3D Modeling** (`box` / CSG / bevel / `forma eval`) | `forma` + `mesh-polish` | **`< 1 ms – few ms`** (`~1.3 s` full VFX shot) |
-| **Renderless Framing & Mesh QA** (`framing-qa` / `mesh-qa`) | BVH topology + composition gate | **`< 5 ms`** |
-
-### Engine Capabilities Showcase (PBR · Sumi-e NPR · Silhouette Mocap)
-
-| **PBR + AgX HDR + VFX Clash** | **Sumi-e NPR (`ink_wash_drama` + `ghost_trail`)** | **Silhouette ↔ 3D Rigged Motion Comparison** |
-| :---: | :---: | :---: |
-| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
-| *Directional shadows, bloom, bone-attached ribbons & OpenGL GPU / CPU parity* | *`look_preset: "ink_wash_drama"`, `outline.dry_brush`, `ink_puff` & `ghost_trail`* | *Zero-crate silhouette extraction synced with 120 Hz spring scarf & blade trails* |
-
----
-
-## Overview
+**Zero-dependency pure-Rust headless 3D CLI and library for AI agents, automated game pipelines, and video rendering — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
 FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedural Forma scripts) and outputs rigged, retopologized, texture-baked 3D models, rendered stills/MP4s, multi-shot cutscenes, and quantitative QA reports with SHA-256 receipts — all from a single native binary with zero external Cargo crates.
 
@@ -55,7 +15,12 @@ FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedur
 - **Auto GPU / CPU Rendering & VFX (`shot`, `start`, `shell`, `trails`)**: Default `--renderer auto` probes zero-crate OpenGL 4.3/3.3+ (`WGL`/`EGL`) first and falls back cleanly to bit-deterministic CPU (`--renderer cpu`), with HDR PBR, AgX/ACES/Hable tonemapping, volumetric clouds, terrain, instancing, NPR ink shaders, and 6 AOV passes.
 - **Cutscene Editing & Batch DAG (`edit`, `framing-qa`, `beat-detect`, `batch`)**: Multi-shot `xfade` & multi-track audio editing, renderless composition QA, audio beat sync, and parallel DAG batch execution over a persistent local daemon.
 
-> **Domain Docs**: [modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md) · [GPU renderer](docs/ai/gpu.md) · [VFX Craft Guide](docs/ai/vfx/GUIDE.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE) · [Commercial License](LICENSE-COMMERCIAL.md)
+> **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Router (AGENTS.md)](AGENTS.md) | Domain Modules ([modeling](docs/ai/modeling.md), [rigging](docs/ai/rigging.md), [motion](docs/ai/motion.md), [lookdev](docs/ai/lookdev.md), [cinematic](docs/ai/cinematic.md), [pipeline](docs/ai/pipeline.md)) | [GPU renderer](docs/ai/gpu.md) | [Optional VFX Craft Guide](docs/ai/vfx/GUIDE.md) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md) | [License (LICENSE)](LICENSE) | [Commercial License (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) | [CLA (CLA.md)](CLA.md) | [Third-Party Notices (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
+
+| **PBR + AgX HDR + VFX Clash** | **Sumi-e NPR (`ink_wash_drama` + `ghost_trail`)** | **Silhouette ↔ 3D Rigged Motion Comparison** |
+| :---: | :---: | :---: |
+| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
+| *Directional shadows, bloom, bone-attached ribbons & OpenGL GPU / CPU parity* | *`look_preset: "ink_wash_drama"`, `outline.dry_brush`, `ink_puff` & `ghost_trail`* | *Zero-crate silhouette extraction synced with 120 Hz spring scarf & blade trails* |
 
 ---
 
@@ -73,7 +38,7 @@ FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedur
 ### Requirements
 - **Windows x64**, **macOS** (Apple Silicon & Intel — native CoreText Korean/CJK subtitles + `h264_videotoolbox` support), or **Linux** (build from source with `cargo build --release --offline` or download pre-built archives from GitHub Releases)
 - `ffmpeg` and `ffprobe` (**5.1+**; `edit` supports both `-/filter_complex` on 7.0+ and `-filter_complex_script` on 5.x–6.x; set `FORMFRAME_FFMPEG` to override `PATH` auto-selection) on `PATH`
-- *(Optional on macOS/Linux for `op: "forma"`)* Install [Forma CLI](THIRD_PARTY_NOTICES.md) on `PATH` or set `FORMFRAME_FORMA_BIN` (`tools/forma/forma.exe` is bundled on Windows)
+- *(Optional on all platforms for `op: "forma"` & `retopo` `mode: "voxel"`)* `tools/forma/forma.exe` is **not** committed or bundled in the git repository; install [Forma CLI v0.4.4](THIRD_PARTY_NOTICES.md) via `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli` (puts `forma`/`forma.exe` on `PATH`), place it at `tools/forma/forma.exe` (or `tools/forma/forma`), or set `FORMFRAME_FORMA_BIN`
 - *(For building from source)* Rust Edition 2024 toolchain & Python 3 (for `tests/pipeline.rs` fixtures)
 
 ### Run on macOS / Linux (Apple Silicon, Intel, Ubuntu)
@@ -84,7 +49,9 @@ cargo build --release --offline
 echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
 ```
 
-### Run the Self-Contained Demos (Windows — Uses Bundled `tools/forma/forma.exe`)
+### Run the Self-Contained Demos (Windows — Requires External Forma CLI)
+
+`tools/forma/forma.exe` is not committed or bundled in the git repository. Install Forma v0.4.4 first (`cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`), place it at `tools/forma/forma.exe`, or set `FORMFRAME_FORMA_BIN` / `PATH`.
 
 ```powershell
 cargo build --release --offline
@@ -134,7 +101,7 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 ### A. Procedural Modeling, High-Poly Polish, Auto-Rigging, Retopology & Assembly (6)
 | `op` | Description | Key Options |
 |---|---|---|
-| `forma` | Procedural 3D modeling, CSG booleans, sweep, `subsurf`, `remesh`, `unwrap` via bundled Forma v0.4.4 (`#include` / `#include_once` preprocessing) | `args`, `stdin`, `cwd`, `compact` (`--compact`), `out_format` (`glb`/`png`/`svg`/`obj`) |
+| `forma` | Procedural 3D modeling, CSG booleans, sweep, `subsurf`, `remesh`, `unwrap` via external Forma v0.4.4 CLI (`#include` / `#include_once` preprocessing; not bundled in git) | `args`, `stdin`, `cwd`, `compact` (`--compact`), `out_format` (`glb`/`png`/`svg`/`obj`) |
 | `mesh-polish` | **Pure-Rust high-poly edge polishing & micro-grooves**: planar-preserving `edge_bevel`, narrow-band BVH/morphological `sdf_fillet`, wildcard `part_rules` differential bevel hierarchy (`preserve_sharp`), procedural `grooves` (`plane_ring`/`collar_groove`/`line_groove`), area/angle-weighted normals | `mode` (`auto`/`edge_bevel`/`sdf_fillet`), `angle_deg`, `bevel_radius`, `segments` (`1..=4`), `sdf_resolution`, `taubin_iters`, `part_rules`, `grooves`, `compact` (`--compact`) |
 | `rig` | **Auto-rig static meshes** (`humanoid`/`quadruped`/`custom` + `twist_bones`) with **voxel geodesic LBS weights**, declarative `weight_edit`, and extreme-angle `rig_qa` | `mode` (`auto`/`bind`/`weight_edit`/`qa_only`), `skeleton`, `front`, `landmarks`, `twist_bones`, `binding` (`geodesic`/`euclidean`), `voxel_res`, `weight_edit` (`isolate_branches`, `falloff_curve`, `max_influences`), `rig_qa`, `qa_angles_deg` |
 | `retopo` | Game-ready retopology (`skin_aware` QEM with **joint loop alignment**, **crease preservation**, and **Delaunay Edge-Flip + volume-preserving Taubin sliver purification**, `voxel` Forma remesh + LSCM UV, optional `instant_meshes`) | `mode`, `target_faces`, `ratio`, `joint_protect`, `align_joint_loops`, `crease_angle_deg`, `purify_slivers`, `edge_flip_iters`, `smooth_iters`, `unwrap_uv`, `preserve_skin` |
@@ -294,5 +261,5 @@ For module boundaries, the cross-platform 41-op compatibility matrix, and v0.2+ 
 - **Generated Outputs (Indie Games & Commercial Media)**: Assets and media generated by FormFrame (3D meshes/GLB, baked textures, rendered images/videos, motion & camera tracks) are **not** subject to AGPL-3.0 and may be freely used in closed-source commercial games (Steam, mobile, console) and commercial videos.
 - **Local CLI / Local IPC Boundary**: Invoking an unmodified `formframe` binary locally as a separate CLI subprocess or over local JSON IPC (without linking the crate, redistributing the binary, or exposing it over a network/SaaS) does not extend AGPL-3.0 to the calling script/tool, whereas linking/embedding, redistributing, or operating a network/SaaS backend falls under AGPL-3.0 (including Section 13) or the [Commercial License](LICENSE-COMMERCIAL.md).
 - For proprietary SaaS/cloud deployments, closed-source product embedding, or OEM redistribution without AGPL-3.0 obligations, see [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) or contact `skue1004@gmail.com`.
-- Bundled [`tools/forma/forma.exe`](tools/forma/LICENSE) (**Forma v0.4.4**) is licensed under **GPL-3.0-or-later** and invoked solely as an external CLI subprocess (excluded from commercial distributions; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- Optional external **Forma v0.4.4** CLI ([GPL-3.0-or-later license](tools/forma/LICENSE)) is **not** committed or bundled in this git repository (and is excluded from commercial distributions); install it separately via `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`, place it at `tools/forma/forma.exe`, or set `FORMFRAME_FORMA_BIN` / `PATH`. FormFrame invokes it solely as an external CLI subprocess (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - External pull requests require agreeing to the Contributor License Agreement in [CLA.md](CLA.md).
