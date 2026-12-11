@@ -58,7 +58,8 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     if let Ok(opts) = s["enum"].items()
         && !opts.contains(v)
     {
-        return fail(&format!("{name}: choose one of {}", s["enum"].dump()));
+        let why = s["description"].s().map(|d| format!(" ({d})")).unwrap_or_default();
+        return fail(&format!("{name}: choose one of {}{why}", s["enum"].dump()));
     }
     if let Ok(a) = v.items() {
         if a.len() < s["minItems"].opt_u(0)? || a.len() > s["maxItems"].opt_u(u32::MAX as usize)? {
@@ -128,25 +129,49 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     Ok(())
 }
 
-pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
+/// Top-level input files `(field, path)`; skips `cameras` the op writes and `audio` of a track-only shot.
+fn top_level_inputs(j: &J) -> R<Vec<(&'static str, &str)>> {
     let op = j["op"].s()?;
     let cameras = crate::ops::lookup(op)
         .and_then(|o| o.def())
         .map(|d| d.cameras);
-    let mut paths = Vec::new();
-    for k in crate::ops::INPUT_FIELDS {
-        if (k == "cameras" && cameras == Some(CamerasOut::Field))
-            || (k == "audio" && op == "shot" && crate::shot::tracks_only(j))
-        {
-            continue;
-        }
-        if let Ok(p) = j[k].s() {
-            paths.push((
-                format!("{k}: missing input {p}; provide an existing file"),
-                p.to_owned(),
+    Ok(crate::ops::INPUT_FIELDS
+        .into_iter()
+        .filter(|&k| {
+            !((k == "cameras" && cameras == Some(CamerasOut::Field))
+                || (k == "audio" && op == "shot" && crate::shot::tracks_only(j)))
+        })
+        .filter_map(|k| Some((k, j[k].s().ok()?)))
+        .collect())
+}
+
+fn missing(p: &str, planned: &BTreeSet<String>) -> bool {
+    !p.starts_with('@') && !planned.contains(p) && !Path::new(p).is_file()
+}
+
+/// Request boundary: a missing top-level input fails with its resolved path instead of a bare OS error.
+pub fn top_level_files(j: &J) -> R<()> {
+    let op = j["op"].s()?;
+    for (k, p) in top_level_inputs(j)? {
+        if missing(p, &BTreeSet::new()) {
+            return fail(&format!(
+                "{op}.{k}: file not found: {p} (relative paths in a job file resolve from the job file's folder; stdin '-' resolves from the current folder)"
             ));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
+    let mut paths: Vec<(String, String)> = top_level_inputs(j)?
+        .into_iter()
+        .map(|(k, p)| {
+            (
+                format!("{k}: missing input {p}; provide an existing file"),
+                p.to_owned(),
+            )
+        })
+        .collect();
     if !crate::shot::tracks_only(j)
         && let Ok(p) = j["background"]["image"].s()
     {
@@ -282,7 +307,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
 
 pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
     for (err_msg, p) in collect_input_paths(j)? {
-        if !p.starts_with('@') && !planned.contains(&p) && !Path::new(&p).is_file() {
+        if missing(&p, planned) {
             return fail(&err_msg);
         }
     }
@@ -612,7 +637,7 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
         .all(|k| j[*k].s().is_err())
     {
         let (w, h) = crate::shot::dimensions(j)?;
-        if j["frame"] == J::Null {
+        if !crate::shot::is_still(j) {
             let start = j["start_frame"].u().unwrap_or(0);
             if j["end_frame"]
                 .u()
@@ -633,12 +658,6 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
 pub(crate) fn size_async_rules(j: &J) -> R<()> {
     if j["size"].s().is_err() {
         render_size(j)?;
-    }
-    Ok(())
-}
-pub(crate) fn forma_async_rules(j: &J) -> R<()> {
-    if !Path::new(j["cwd"].s()?).is_dir() {
-        return fail("Forma cwd must be an existing directory");
     }
     Ok(())
 }

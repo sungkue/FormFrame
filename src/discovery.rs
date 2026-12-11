@@ -18,18 +18,18 @@ const DOMAINS: &[DomainSpec] = &[
     DomainSpec {
         id: "modeling",
         title: "Procedural Modeling, Polish, Retopo, Bake & Sculptural QA",
-        summary: "Forma CSG/loft modeling, edge_bevel/sdf_fillet polish, skin-aware retopo, PBR/edge-wear map baking, prop assembly, and quantitative mesh/silhouette QA gates.",
+        summary: "make-model modeling, polish, retopo, PBR baking, assembly and mesh QA.",
         doc: "docs/ai/modeling.md",
         invariants: &[
-            "Forma is Z-up; GLB export converts to Y-up (x_gltf, y_gltf, z_gltf) = (x_forma, z_forma, -y_forma).",
-            "Use compact: true (--compact) on forma and mesh-qa to keep clean results concise.",
+            "make-model is +Y up, +Z front, meters, the same axes as glTF and shot; no axis conversion. Script syntax: formframe make-model spec or docs/ai/make-model.md.",
+            "Use compact: true (--compact) on make-model and mesh-qa to keep clean results concise.",
             "mesh-qa / shape-diff never mutate geometry silently (report metrics, spans, and suggested_patches only).",
-            "Follow 5-stage master gate: forma -> mesh-qa(1..2) -> mesh-polish -> mesh-qa(3) -> retopo(only_if_pass) -> bake-maps -> mesh-qa(4).",
+            "Follow 5-stage master gate: make-model -> mesh-qa(1..2) -> mesh-polish -> mesh-qa(3) -> retopo(only_if_pass) -> bake-maps -> mesh-qa(4).",
             "mesh-polish: simplify_target_ratio or simplify_max_tris, max_geometric_error, lock_borders, preserve_uv_seams, optimize_vertex_cache.",
         ],
         pipelines: &[
-            "forma -> mesh-qa(stage:3) -> mesh-polish -> mesh-qa(stage:3) -> retopo(unwrap_uv:true) -> bake-maps(curvature,cavity,edge_wear) -> mesh-qa(stage:4)",
-            "forma -> shape-diff(reference) -> assemble(attach)",
+            "make-model -> mesh-qa(stage:3) -> mesh-polish -> mesh-qa(stage:3) -> retopo(unwrap_uv:true) -> bake-maps(curvature,cavity,edge_wear) -> mesh-qa(stage:4)",
+            "make-model -> shape-diff(reference) -> assemble(attach)",
         ],
         workflows: &["master_modeling", "retopo_bake"],
     },
@@ -214,6 +214,43 @@ pub fn suggest_closest<'a>(
         }
     }
     best.map(|(_, c)| c).or(substr_match)
+}
+
+/// Lighting guesses whose spelling points nowhere useful (`sun` -> `ssr`).
+const LIGHT_GUESSES: [&str; 8] = [
+    "sun",
+    "sunlight",
+    "key_light",
+    "light",
+    "lights",
+    "sky_light",
+    "ambient",
+    "time_of_day",
+];
+const LIGHT_FIELDS: [&str; 9] = [
+    "look_preset",
+    "lighting",
+    "light_keys",
+    "default_lights",
+    "rim_light",
+    "point_lights",
+    "spot_lights",
+    "background",
+    "aerial_fog",
+];
+
+/// Tail of an unknown `--fields` error: a lighting guess lists the lighting fields `valid` has, else the closest name.
+fn unknown_field_hint(query: &str, valid: &[&str], prefix: &str) -> String {
+    let lights: Vec<String> = LIGHT_FIELDS
+        .into_iter()
+        .filter(|f| valid.contains(f))
+        .map(|f| format!("{prefix}{f}"))
+        .collect();
+    if LIGHT_GUESSES.contains(&query.to_ascii_lowercase().as_str()) && !lights.is_empty() {
+        return format!("; lighting fields: {}", lights.join(", "));
+    }
+    suggest_closest(query, valid.iter().copied())
+        .map_or_else(String::new, |s| format!("; did you mean '{prefix}{s}'?"))
 }
 
 /// L1 discovery: compact (<= 2 KB) overview of the 6 domains, their ops and workflows, and the next commands.
@@ -451,11 +488,11 @@ fn prune_op_fields(op_def: &J, op: &str, fields: &[String]) -> R<J> {
         .collect();
     for &f in &tops {
         if !props.contains_key(f) {
-            let mut msg = format!("{op}: unknown field '{f}' in --fields");
-            if let Some(sugg) = suggest_closest(f, valid_keys.iter().map(String::as_str)) {
-                msg.push_str(&format!("; did you mean '{sugg}'?"));
-            }
-            return fail(&msg);
+            let valid: Vec<&str> = valid_keys.iter().map(String::as_str).collect();
+            return fail(&format!(
+                "{op}: unknown field '{f}' in --fields{}",
+                unknown_field_hint(f, &valid, "")
+            ));
         }
     }
     let wanted: BTreeSet<&str> = tops.into_iter().collect();
@@ -697,11 +734,11 @@ fn field_at<'a>(schema: &'a J, defs: &'a J, op: &str, path: &str) -> R<&'a J> {
     for seg in path.split('.') {
         let props = props_of(node, defs, 0);
         let Some(&next) = props.get(seg) else {
-            let mut msg = format!("{op}: unknown field '{walked}{seg}' in --fields");
-            if let Some(sugg) = suggest_closest(seg, props.keys().copied()) {
-                msg.push_str(&format!("; did you mean '{walked}{sugg}'?"));
-            }
-            return fail(&msg);
+            let valid: Vec<&str> = props.keys().copied().collect();
+            return fail(&format!(
+                "{op}: unknown field '{walked}{seg}' in --fields{}",
+                unknown_field_hint(seg, &valid, &walked)
+            ));
         };
         node = next;
         walked.push_str(seg);
@@ -983,17 +1020,31 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
 
     // Satisfy cross-field validators cleanly so EVERY op template passes request_template.
     match op {
-        "forma" => {
+        "make-model" => {
+            map.insert("output".into(), st("model.glb"));
             map.insert(
-                "args".into(),
-                arr([st("eval"), st("--strict"), st("--scene"), st("-")]),
-            );
-            map.insert(
-                "stdin".into(),
-                st("prop = box(0.2, 0.2, 0.2) | align_z0(0.0)"),
+                "parts".into(),
+                obj([
+                    (
+                        "handle",
+                        obj([
+                            ("cyl", obj([("r", st("1.5cm")), ("h", st("24cm"))])),
+                            ("mat", st("leather")),
+                        ]),
+                    ),
+                    (
+                        "blade",
+                        obj([
+                            ("box", obj([("size", arr([st("5cm"), st("80cm"), st("1cm")])), ("bevel", st("2mm"))])),
+                            ("attach", obj([("to", st("handle.top")), ("own", st("bottom"))])),
+                            ("mat", st("steel")),
+                        ]),
+                    ),
+                ]),
             );
             if !minimal {
                 map.insert("compact".into(), J::Bool(true));
+                map.insert("pivot".into(), st("handle.center"));
             }
         }
         "mesh-polish" => {

@@ -67,7 +67,7 @@ fn detect_symmetry_origin(verts: &[V], lo: V, hi: V, lat: V) -> V {
     mid + lat * best_off
 }
 
-fn opposite_name(name: &str) -> Option<String> {
+pub(crate) fn opposite_name(name: &str) -> Option<String> {
     if let Some(stem) = name.strip_suffix(".L") {
         return Some(format!("{stem}.R"));
     }

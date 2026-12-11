@@ -30,7 +30,7 @@ fn material_winding_and_production_assets() {
 }
 
 #[test]
-fn wave1_forma_assemble_shot() {
+fn wave1_make_model_assemble_shot() {
     run("wave1");
 }
 

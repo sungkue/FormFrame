@@ -78,7 +78,7 @@ fn add_candidate(
         vt: versions[to],
     });
 }
-fn simplify(
+pub(crate) fn simplify(
     p: &[V],
     faces: &[[usize; 3]],
     locked: &[bool],

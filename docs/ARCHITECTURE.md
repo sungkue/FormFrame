@@ -13,9 +13,9 @@
 | [AGENTS.md](../AGENTS.md) | AI Agents | 3-tier discovery protocol (`tool index` → `domain` → `describe`), 6-domain op routing, intent → template table, run conventions, `shot` autotune gate and fork-join lookdev |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, structure audit, staged refactoring and expansion design |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero-crate & clean-room code purity rules, verification workflow, CLA requirement |
-| [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | AGPL-3.0-or-later / Commercial dual-license core, bundled Forma GPL-3.0 subprocess boundary (excluded in commercial builds) & FFmpeg |
+| [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | AGPL-3.0-or-later / Commercial dual-license core & user-installed external tools (FFmpeg, optional Instant Meshes) |
 | [LICENSE](../LICENSE) | All Users | GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`) full text |
-| [LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md) | Commercial / Studio / SaaS | Commercial dual-license terms, SaaS/OEM exemption, generated-output freedom & Forma-free commercial packaging |
+| [LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md) | Commercial / Studio / SaaS | Commercial dual-license terms, SaaS/OEM exemption, generated-output freedom & GPL-free packaging (no bundled third-party binaries) |
 | [CLA.md](../CLA.md) | External Contributors | Contributor License Agreement (`AGPL-3.0-or-later` + Commercial dual-licensing rights) |
 | [job.schema.json](../job.schema.json) | CLI / JSON Contract | Machine-readable schema (`formframe tool describe --json`) |
 | [CHANGELOG.md](../CHANGELOG.md) | All Users | Release history |
@@ -48,13 +48,13 @@
 - `src/batch.rs` + `src/batch/sha256.rs` — DAG-parallel batch execution, `@step_id` substitution, `only_if_pass`, atomic receipts, and zero-dep pure-Rust NIST SHA-256 content hashing.
 
 ### B. Procedural Modeling, Mesh Processing & Assembly
-- `src/forma.rs` — Subprocess bridge to Forma CLI (`FORMFRAME_FORMA_BIN` → `tools/forma/forma[.exe]` → `PATH`), shared `takes_value` CLI flag parser, `#include` / `#include_once` preprocessor, and clean `--compact` / `"compact": true` 1-line summary (preserving full diagnostics on any non-watertight part or error).
+- `src/modeler/` — Built-in `make-model` procedural modeler: `.mm` script interpreter, CSG booleans, automatic UV atlas packing and 4-view preview PNG ([docs/ai/make-model.md](ai/make-model.md)).
 - `src/model.rs`, `src/buffers.rs`, `src/surface.rs`, `src/assemble.rs` — glTF 2.0 / GLB loader & packer, BVH/surface helpers, rigid bone attachment, and weight-transfer apparel skinning.
 - `src/inspect.rs` — `inspect` reporting on a `Model` (full, lightweight, compact and header-only fast path), including the rig map and mesh health summaries.
 - `src/img_decode.rs` — Image decoding for glTF textures, including JPEG.
 - `src/mesh_bvh.rs` — BVH geometry and deformed-mesh collision queries.
 - `src/mesh_simplify.rs` — QEM mesh simplification and cache optimization.
-- `src/retopo.rs`, `src/bake.rs` — Skin-aware QEM decimation, Forma voxel remesh + LSCM unwrap, optional `instant_meshes`, multithreaded normal/AO/albedo baking.
+- `src/retopo.rs`, `src/bake.rs` — Skin-aware QEM decimation, optional external `instant_meshes` remesh (OBJ round trip, shared UV atlas), multithreaded normal/AO/albedo baking.
 - `src/mesh_polish.rs`, `src/mesh_qa.rs`, `src/mesh_health.rs`, `src/shape_diff.rs` — Bevel and groove polish, 5-stage modeling QA, sliver/volume health metrics, silhouette shape diff.
 - `src/rig.rs`, `src/autorig/*` — Humanoid rig-map inference (Mixamo/Unity/Unreal bone names) and auto-rigging: skeleton generation, voxel-geodesic skin binding, weight edits, rig QA.
 
@@ -118,7 +118,7 @@ The default `auto` probes OpenGL 3.3+ and routes unavailable or unsupported GPU 
 | Capability | Windows x64 | macOS (Apple Silicon / Intel) | Linux (x64 / ARM64) | Notes |
 |---|---|---|---|---|
 | **Core 41 Ops (`shot`, `rig`, `edit`, `bake-maps`, `retopo` `skin_aware`, `silhouette-fit`, `framing-qa`, `motion-sheet`, `undo`, `retarget`, `batch`, etc.)** | Full + Optional OpenGL 4.3/3.3+ GPU (`WGL`) | Full on CPU, no GPU backend (CI: `--lib` unit tests + cross-platform integration tests + 11 `pipeline` suites) | Full + Optional OpenGL (`EGL`) (CI: `--lib` unit tests + cross-platform integration tests + 11 `pipeline` suites) | Pure Rust CPU deterministic across platforms |
-| **Procedural Modeling (`op: "forma"` & `retopo` `mode: "voxel"`)** | Full (`tools/forma/forma.exe` bundled) | External (`FORMFRAME_FORMA_BIN` or `forma` on `PATH`) | External (`FORMFRAME_FORMA_BIN` or `forma` on `PATH`) | Built cleanly from upstream Forma v0.4.4 (`GPL-3.0-or-later`); omitted in commercial distributions |
+| **Procedural Modeling (`op: "make-model"`)** | Full | Full | Full | Built-in pure Rust (`src/modeler/`), no external tool |
 | **Daemon IPC Transport** | Named Pipe (`\\.\pipe\formframe-v1.<16hex>`, `--pipe NAME` → `formframe-v1-NAME`) | Unix Domain Socket (`<tmp>/ff.<16hex>.sock`, `--pipe NAME` → `ff-NAME.sock`, `<104B` `sun_path`) | Unix Domain Socket (same naming) | Identical 4-byte LE length-prefixed UTF-8 JSON framing |
 | **H.264 Encoding Priority** | One chain on every OS, first listed encoder that works: `h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4` (`src/gpu/resident_cache.rs`); explicit `--renderer cpu` or frames `< 160×64` use the software chain (`libx264` → `h264_mf` → `mpeg4`) | same | same | Requires `ffmpeg`/`ffprobe` (5.1+) on `PATH`; `edit` selects `-/filter_complex` (7.0+) or `-filter_complex_script` (5.x–6.x) automatically |
 | **Subtitles (`shot.chapters`)** | Win32 `Gdi32` (`GetGlyphOutlineW`) | macOS `CoreText` + `CoreGraphics` (full CJK/Korean anti-aliased) | Minimal ASCII bitmap fallback | Zero external font crates |
@@ -152,7 +152,7 @@ The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the
 ### 4.2 Dependencies
 
 - External crates: 0. Nothing to remove.
-- External programs: `ffmpeg` / `ffprobe` are spawned from 14 call sites in 10 files, each with its own argument list and error text. Forma (`tools/forma/forma.exe`, GPL subprocess) is spawned only from `src/forma.rs`, optional Instant Meshes only from `src/retopo.rs`. Python 3 is needed only by `tests/pipeline.rs`.
+- External programs: `ffmpeg` / `ffprobe` are spawned from 14 call sites in 10 files, each with its own argument list and error text. Optional Instant Meshes is spawned only from `src/retopo.rs`. Python 3 is needed only by `tests/pipeline.rs`.
 - `build.rs` exists to repack `job.schema.json` into a "historical byte layout". No test checks that layout (`tests/verify.py:1736` compares parsed JSON) and the layout already differs whenever extension ops are registered (`discovery::full_schema_json`). The schema is then embedded and parsed separately in `src/discovery.rs:124` and `src/validate.rs:300`.
 - Duplicated helpers: CRC-32 (`src/image.rs:112`, `src/img_decode.rs:112`); four BVH implementations (`src/mesh_bvh.rs:119`, `src/bake.rs:117`, `src/mesh_health.rs:108` and `:264`); about 20 private hash / noise / fbm functions in nine files outside `src/noise/`.
 - Committed build products: `bin/formframe.exe` previously had 17 versions in history (~138 MiB uncompressed). **Now:** `bin/formframe.exe` is untracked and gitignored (`/bin/`); pre-built binaries are produced by `.github/workflows/release.yml`.
@@ -213,7 +213,6 @@ pub enum Exec {
     Runtime { run: fn(&server::Runtime, &J) -> R<J>, preview: bool }, // needs the model cache or the transaction log
     Batch,                                      // run by the server itself
     JobControl,
-    Forma,
 }
 pub struct ModelExec {
     pub run: fn(&Model, &J) -> R<J>,
@@ -241,7 +240,7 @@ pub fn lookup(op: &str) -> Option<Op>; // a registered extension op wins over a 
 ```
 
 - Dispatch (`server::Runtime`), validation, discovery, the CLI and batch planning resolve a name through `ops::lookup` and read the row; `lib::run` and `ops::find` are gone. Built-in and extension ops share one dispatch path.
-- Flags that only some executors can honour live inside those variants, so a row cannot ask for a preview from `Loader`, `Batch` or `Forma`.
+- Flags that only some executors can honour live inside those variants, so a row cannot ask for a preview from `Loader` or `Batch`.
 - `inspect`, `score` and `undo` are ordinary rows with an `Exec::Runtime` function.
 - Rules that were name compares are row fields: camera output (`start`, `calibrate-camera`), the metrics sidecar (`Sidecar::WithConfig` for `clip-edit`), nested-batch detection, batch default inheritance, hook fields.
 - Top-level path fields are listed once (`ops::INPUT_FIELDS`, `OTHER_PATH_FIELDS`) for `ops::resolve` and `validate::collect_input_paths`.
@@ -252,7 +251,7 @@ Checked against the binary built before the refactoring: 452 commands (`--help`,
 
 Left:
 
-- About 35 name compares, each one op's own behaviour in one place, where a row field would not remove a branch: Forma hashing, product, exit code and `cwd` (`batch.rs`, `server.rs`, `jobs.rs`, `ops::resolve`); `shot` product paths, `tracks_only` and `png_seq`; where `score` sits in a batch; `trails`, `beat-detect`, `bake-maps`, `shape-diff` and `undo` special cases; the four job-control ops inside `jobs::Registry::control`. The `shot` ones go away with Stage 3.
+- About 27 name compares, each one op's own behaviour in one place, where a row field would not remove a branch: `shot` product paths, `tracks_only` and `png_seq`; where `score` sits in a batch; `trails`, `beat-detect`, `bake-maps`, `shape-diff` and `undo` special cases; the four job-control ops inside `jobs::Registry::control`. The `shot` ones go away with Stage 3.
 - `ops` ↔ `validate` and `ops` ↔ `server` import each other because rows point at the functions that implement them. Moving each rule function next to its op removes the first pair.
 - Nested path fields (`actors[]`, `clips[]`, VFX lists, `background.image` …) are still walked separately by `ops::resolve` and `validate::collect_input_paths`, and the two disagree on some of them: `resolve` alone handles output fields, `actions[]` and `mesh_sequence.pattern`; `collect_input_paths` alone handles the textures in `clips` / `actors` / `attach` / `cuts` and the media in VFX lists. Marking path fields in the schema (`"x-path": "in" | "out"`) and deriving both walks from the mark would settle it; it adds keys to the public schema, so it was not done here.
 - The index and domain cards list a name once, under the built-in domain, when an extension reuses it.
@@ -310,7 +309,7 @@ pub trait RenderBackend {
 1. `media` module: one owner for ffmpeg / ffprobe lookup, safety flags, encoder choice and child tracking.
 2. Remove `build.rs`: embed `job.schema.json` as written and parse it once in `discovery::schema()`.
 3. Workflow templates and look presets as embedded JSON files: done (`src/templates/workflows.json`, `src/film/look_presets.json`; same output bytes as the code they replaced). Still open: `FORMFRAME_PRESETS_DIR` for user preset packs (carried over). The preset names are still hand-listed in the `job.schema.json` enum, `discovery.rs`, `AGENTS.md` and the READMEs.
-4. Publish per-platform binaries (done for FormFrame via `.github/workflows/release.yml`; Forma for macOS and Linux carried over) as CI release assets and stop committing `bin/formframe.exe` (done: untracked and gitignored).
+4. Publish per-platform binaries (done for FormFrame via `.github/workflows/release.yml`) as CI release assets and stop committing `bin/formframe.exe` (done: untracked and gitignored).
 5. Generate the op tables in `AGENTS.md`, the READMEs and `docs/ai` from `tool index`, or drop the counts from prose.
 
 ### Deliberately not proposed

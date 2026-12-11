@@ -25,7 +25,7 @@
 - **환경 요구**: Windows 64-bit / Blender 5.2 / NVIDIA GeForce RTX 20·30·40·50 시리즈 (현재 α 버전)
 - **사전 체크 & 폴백**:
   1. 호출 전 로컬에 **Blender 5.2**와 **`ac9_cloth_sim` 애드온**이 실제 설치되어 있는지 먼저 확인한다.
-  2. 미설치 상태라면 임의로 설치하려 들지 말고 **FormFrame 내장 방식(`forma`/`retopo`/`assemble`/`cloth_sway`)으로 폴백**하거나 사용자에게 설치 필요성을 안내한다.
+  2. 미설치 상태라면 임의로 설치하려 들지 말고 **FormFrame 내장 방식(`make-model`/`retopo`/`assemble`/`cloth_sway`)으로 폴백**하거나 사용자에게 설치 필요성을 안내한다.
 - **FormFrame 핸드오프**:
   - AC9에서 몸통과 분리된 의상 `.glb`를 출력한 뒤, FormFrame 표준 파이프라인 **`retopo` → `assemble`(`weight_transfer`) → `rig` → `bake-maps` → `shot`**으로 바로 연계한다.
 

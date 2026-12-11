@@ -323,42 +323,6 @@ pub(crate) fn vertex_curvature_markers(
     (vert_curv, tri_masks)
 }
 
-/// Pure signed mean curvature in `[-1.0, 1.0]` per vertex for high-to-low `bake-maps`
-/// (`0.0` flat, `> 0.0` convex bevels, `< 0.0` concave grooves/crevices).
-pub(crate) fn signed_vertex_curvature(m: &Model, world: &World) -> Vec<Vec<f32>> {
-    let wa = analyze_welded(m, world, 179.0);
-    let mut w_sum = vec![0.0f64; wa.welded_pos.len()];
-    let mut w_weight = vec![0.0f64; wa.welded_pos.len()];
-    for e in &wa.edges {
-        if e.angle_deg < 0.5 {
-            continue;
-        }
-        let s_k = e.signed_sign * (e.angle_deg / 45.0).clamp(0.0, 1.0);
-        let wt = e.len.max(1e-6);
-        for v in [e.u, e.v] {
-            w_sum[v] += s_k * wt;
-            w_weight[v] += wt;
-        }
-    }
-    m.meshes
-        .iter()
-        .enumerate()
-        .map(|(mi, mesh)| {
-            wa.welded_verts[mi]
-                .iter()
-                .take(mesh.verts.len())
-                .map(|&wid| {
-                    if w_weight[wid] > 0.0 {
-                        (w_sum[wid] / w_weight[wid]).clamp(-1.0, 1.0) as f32
-                    } else {
-                        0.0
-                    }
-                })
-                .collect()
-        })
-        .collect()
-}
-
 fn vec_aabb_union(pts: impl Iterator<Item = V>) -> ([f64; 3], [f64; 3]) {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];

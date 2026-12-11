@@ -1,0 +1,117 @@
+//! CLI traps LLM agents hit: a missing input names its resolved path, a frameless image output is a
+//! still, and lighting guesses list real lighting fields.
+mod common;
+
+use common::{
+    TempDir,
+    glb::{PbrMat, SceneGlbBuilder},
+    json::{Val, parse_json},
+    run_cli,
+};
+use std::fs;
+
+fn reply(out: &std::process::Output) -> Val {
+    parse_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[test]
+fn missing_relative_model_names_its_resolved_path() {
+    let tmp = TempDir::new("trap_missing");
+    fs::create_dir_all(tmp.path().join("work")).unwrap();
+    fs::write(
+        tmp.path().join("work/shot1.json"),
+        r#"{"op":"shot","model":"out/village.glb","output":"out/village_shot1.png"}"#,
+    )
+    .unwrap();
+    let out = run_cli(
+        &[
+            "shot",
+            "--standalone",
+            "--no-autotune",
+            "--json",
+            "work/shot1.json",
+        ],
+        None,
+        Some(tmp.path()),
+    );
+    assert!(!out.status.success());
+    // Relative paths resolve from the job file's folder, so the model is looked up under work/.
+    let model = std::path::absolute(tmp.path().join("work/out/village.glb")).unwrap();
+    assert_eq!(
+        reply(&out).get("error").as_str(),
+        format!(
+            "shot.model: file not found: {} (relative paths in a job file resolve from the job file's folder; stdin '-' resolves from the current folder)",
+            model.display()
+        )
+    );
+}
+
+#[test]
+fn frameless_image_output_renders_a_png_still() {
+    let tmp = TempDir::new("trap_still");
+    let mut glb = SceneGlbBuilder::new();
+    glb.add_box(
+        [0.0, 0.5, 0.0],
+        [1.0, 1.0, 1.0],
+        &PbrMat::new("clay", [0.7, 0.6, 0.5], 0.0, 0.8),
+    );
+    fs::write(tmp.path().join("box.glb"), glb.build()).unwrap();
+    fs::write(
+        tmp.path().join("shot.json"),
+        r#"{"op":"shot","model":"box.glb","output":"still.png","width":32,"height":32}"#,
+    )
+    .unwrap();
+    let out = run_cli(
+        &[
+            "shot",
+            "--standalone",
+            "--no-autotune",
+            "--renderer",
+            "cpu",
+            "--json",
+            "shot.json",
+        ],
+        None,
+        Some(tmp.path()),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let bytes = fs::read(tmp.path().join("still.png")).unwrap();
+    assert_eq!(&bytes[..4], b"\x89PNG");
+}
+
+#[test]
+fn lighting_guess_lists_real_lighting_fields() {
+    let describe = |op: &str, field: &str| {
+        let out = run_cli(
+            &["tool", "describe", "--op", op, "--fields", field, "--json"],
+            None,
+            None,
+        );
+        assert!(!out.status.success());
+        reply(&out).get("error").as_str().to_owned()
+    };
+    let sun = describe("shot", "sun");
+    for field in [
+        "look_preset",
+        "lighting",
+        "default_lights",
+        "rim_light",
+        "point_lights",
+        "spot_lights",
+        "background",
+        "aerial_fog",
+    ] {
+        assert!(sun.contains(field), "{field} missing: {sun}");
+    }
+    assert!(!sun.contains("ssr"), "{sun}");
+    // Other typos, and ops without lighting fields, keep the closest-name suggestion.
+    assert!(
+        describe("shot", "look_preest").contains("did you mean 'look_preset'?"),
+        "typo hint changed"
+    );
+    assert!(!describe("inspect", "sun").contains("lighting fields"));
+}

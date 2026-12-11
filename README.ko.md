@@ -34,7 +34,7 @@
 | **500초 대기권 6-DOF 비행** (`120,000` RK4 스텝, `dt = 1/240 s`) | `actors[].flight_6dof` (f64 RK4 + 2단계 슈팅) | **`42.68 ms`** (`0.043초`) |
 | **30초 쌍곡선 궤도 근지점 통과** (`2,880` RK4 스텝, `dt = 1/96 s`) | `actors[].flight_6dof` (다체 중력 + 연소) | **`4.42 ms`** (`0.004초`) |
 | **120 Hz 2차 물리 + 120프레임 MP4** (`540×960`, RTX 4070) | `shot --renderer gpu` (`spring_chains` / `cloth_sway` + NVENC) | **`0.61초 – 1.62초`** (CPU 대비 `5.52×`) |
-| **절차적 3D 모델링** (`box` / CSG / 베벨 / `forma eval`) | `forma` + `mesh-polish` | **`< 1 ms – 수 ms`** (전체 VFX 샷 `~1.3초`) |
+| **절차적 3D 모델링** (`box` / CSG / 베벨 / `make-model eval`) | `make-model` + `mesh-polish` | **`~0.05–0.2초`** (전체 VFX 샷 `~1.3초`) |
 | **무렌더 구도 · 메시 QA** (`framing-qa` / `mesh-qa`) | BVH 위상 + 구도 게이트 | **`< 5 ms`** |
 
 ### 엔진 기능 쇼케이스 (PBR · 수묵 NPR · 실루엣 모캡)
@@ -50,9 +50,9 @@
 
 **Windows x64 · macOS(Apple Silicon/Intel) · Linux를 지원하는 무의존성 순수 Rust(외부 크레이트 0개) 헤드리스 3D CLI · 라이브러리다.**
 
-선언형 JSON 잡(과 glTF/GLB 에셋·영상·절차적 Forma 스크립트)을 입력받아 **리깅·폴리싱·텍스처 베이킹된 3D 모델, 스틸/MP4 렌더, 멀티샷 컷신, SHA-256 영수증이 포함된 정량 QA 리포트**를 단일 네이티브 바이너리로 생성한다.
+선언형 JSON 잡(과 glTF/GLB 에셋·영상·절차적 `make-model` 스크립트)을 입력받아 **리깅·폴리싱·텍스처 베이킹된 3D 모델, 스틸/MP4 렌더, 멀티샷 컷신, SHA-256 영수증이 포함된 정량 QA 리포트**를 단일 네이티브 바이너리로 생성한다.
 
-- **모델링 · 정량 QA (`forma`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: 절차적 모델링 연동, 모서리 베벨·음각 홈, QEM 단순화, 곡률/캐비티/마모 PBR 베이킹, 폐쇄 루프 조형 진단.
+- **모델링 · 정량 QA (`make-model`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: 내장 절차적 모델링, 모서리 베벨·음각 홈, QEM 단순화, 곡률/캐비티/마모 PBR 베이킹, 폐쇄 루프 조형 진단.
 - **자동 리깅 · 모션 파이프라인 (`rig`, `retarget`, `clip-edit`, `silhouette-fit`, `score`, `undo`)**: 복셀 측지선 스키닝, 멀티뷰·실루엣 모캡, 120Hz 2차 물리, 무비디오 키포즈 합성, 트랜잭션 롤백.
 - **자동 GPU / CPU 렌더 · VFX (`shot`, `start`, `shell`, `trails`)**: 기본 `--renderer auto`로 무의존성 OpenGL 4.3/3.3+(`WGL`/`EGL`)를 우선 사용하고 불가 시 비트 결정론 CPU(`--renderer cpu`)로 자동 폴백한다. HDR PBR, AgX/ACES/Hable 톤매핑, 볼류메트릭 구름·지형·인스턴싱, 수묵 NPR 셰이더, 6종 AOV 패스를 지원한다.
 - **컷신 편집 · DAG 배치 (`edit`, `framing-qa`, `beat-detect`, `batch`)**: 멀티샷 `xfade`·다중 오디오 믹싱, 무렌더 구도 QA, 비트 검출, 상주 데몬(Named Pipe / Unix 도메인 소켓) 기반 병렬 배치를 제공한다.
@@ -72,21 +72,21 @@ cargo build --release --offline
 echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
 ```
 
-### Windows 자체 데모 (동봉 `tools/forma/forma.exe` 사용)
+### Windows 자체 데모
 
-`examples/`의 3가지 데모 배치는 첫 단계에서 `op: "forma"`를 호출한다. Windows에는 `tools/forma/forma.exe`가 동봉되어 있어 별도 에셋 없이 바로 실행되며, macOS·Linux에서는 `forma` CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN`을 지정하면 동일하게 동작한다. 서버가 꺼져 있으면 첫 요청이 호스트에 맞춰 자동 시작한다.
+`examples/`의 3가지 데모 배치는 첫 단계에서 내장 `op: "make-model"`로 모델을 만든다. 별도 에셋이나 외부 도구 없이 바로 실행된다. 서버가 꺼져 있으면 첫 요청이 호스트에 맞춰 자동 시작한다.
 
 ~~~powershell
 cargo build --release --offline
 .\target\release\formframe.exe --help
-.\target\release\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
-.\target\release\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
+.\target\release\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-make-model-shot.json
+.\target\release\formframe.exe batch --auto-start --json --human .\examples\quickstart-make-model-shot.json
 .\target\release\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
 .\target\release\formframe.exe batch --auto-start --json --human .\examples\cutscene-vfx-batch.json
 ~~~
 
-![Forma 프로시저럴 검 + AgX/HDR 블룸 + 포인트 라이트 + 번개·충격파 링 VFX (auto GPU / CPU 폴백 렌더)](docs/demo-vfx-sword.jpg)
-*`examples/quickstart-forma-shot.json` 실행 결과 (`renderer: "cpu"` 기준 ~1.3초, GPU VRAM 0 bytes, 피크 RAM 60 MB; 기본 `auto`에서는 OpenGL GPU 우선 사용).*
+![make-model 프로시저럴 검 + AgX/HDR 블룸 + 포인트 라이트 + 번개·충격파 링 VFX (auto GPU / CPU 폴백 렌더)](docs/demo-vfx-sword.jpg)
+*`examples/quickstart-make-model-shot.json` 실행 결과 (`renderer: "cpu"` 기준 ~1.3초, GPU VRAM 0 bytes, 피크 RAM 60 MB; 기본 `auto`에서는 OpenGL GPU 우선 사용).*
 
 ## Open-Core 라이브러리와 주요 기능
 
@@ -106,28 +106,26 @@ fn main() {
 
 | 작업 | 명령 | 사용 예와 입력 형식 |
 | --- | --- | --- |
-| 모델링·지오메트리·마감·리깅 (6) | `forma`, `mesh-polish`, `rig`, `retopo`, `bake-maps`, `assemble` | [Forma 모델링](#forma-모델링) · [정적 메시 자동 리깅](#정적-메시-자동-리깅과-복셀-측지선-스키닝-rig) · [모서리 마감·리토폴로지·곡률/마모 베이킹](#메시-단순화-텍스처-베이킹과-얼굴-애니메이션) |
+| 모델링·지오메트리·마감·리깅 (6) | `make-model`, `mesh-polish`, `rig`, `retopo`, `bake-maps`, `assemble` | [make-model 모델링](#make-model-모델링) · [정적 메시 자동 리깅](#정적-메시-자동-리깅과-복셀-측지선-스키닝-rig) · [모서리 마감·리토폴로지·곡률/마모 베이킹](#메시-단순화-텍스처-베이킹과-얼굴-애니메이션) |
 | 모션·캡처·오디오 (12) | `triangulate`, `sync-check`, `contact-detect`, `mirror-fix`, `root-motion`, `game-timing`, `beat-detect`, `retarget`, `align`, `clip-edit`, `calibrate-camera`, `silhouette-fit` | [관절·영상·보간 입력](#관절영상보간-입력) · [클립 마무리 편집](#클립-마무리-편집무비디오-합성물리-베이크-clip-edit) · [실루엣 포즈 보정/캡처](#영상-실루엣으로-포즈-보정하기) |
 | 렌더·VFX·컷신 (10) | `start`, `shot`, `edit`, `compare`, `sheet`, `motion-sheet`, `trails`, `reference`, `overlay`, `shell` | [조립과 촬영](#조립과-촬영) · [CPU / GPU 렌더 품질](#cpu--gpu-렌더-품질---renderer-cpugpuauto) · [비트·물리·직교 카메라](#비트-타임라인2차-물리직교-카메라) · [VFX와 컷신 edit](#액션-이펙트vfx와-멀티샷-컷신edit) |
 | 검사·배치·비동기 (13) | `inspect`, `mesh-qa`, `shape-diff`, `framing-qa`, `sample`, `score`, `diff`, `undo`, `batch`, `job-status`, `job-wait`, `job-cancel`, `job-list` | [모션 편집과 검수](#모션-편집과-검수) · [AI에서 호출](#ai에서-호출) · [비동기·병렬 배치](#비동기-작업과-병렬-배치) |
 
-## Forma 모델링
+## make-model 모델링
 
-FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이전트는 전체 스키마를 한 번에 읽는 대신 `formframe tool index --json` → `tool domain <domain> --json` → `tool describe --op <op> [--fields a,b.c] [--full] --json` 및 `tool template <name> --json`으로 필요한 요약 스키마와 골격만 조회할 수 있다(하위 호환 전체 스키마: `tool describe --json`, `x-cli.forma`). 아래 예제는 새 출력 경로에서 실행한다.
+내장 모델러 `make-model`은 `.mm` 스크립트로 다중 파트 PBR GLB를 만든다. 문법과 예시는 [docs/ai/make-model.md](docs/ai/make-model.md)(같은 내용: `formframe make-model spec`)에 있다. 좌표계는 +Y up, +Z front, 미터이고 glTF·`shot`과 같아서 축 변환이 없다. AI 에이전트는 전체 스키마를 한 번에 읽는 대신 `formframe tool index --json` → `tool domain <domain> --json` → `tool describe --op <op> [--fields a,b.c] [--full] --json` 및 `tool template <name> --json`으로 필요한 요약 스키마와 골격만 조회할 수 있다(하위 호환 전체 스키마: `tool describe --json`). 아래 예제는 새 출력 경로에서 실행한다.
 
 ~~~powershell
-.\target\release\formframe.exe forma --help
-.\target\release\formframe.exe forma spec
-'prop = box(1, 1, 1)' | .\target\release\formframe.exe forma eval --strict --json --out prop.glb -
+.\target\release\formframe.exe make-model help
+.\target\release\formframe.exe make-model spec
+.\target\release\formframe.exe make-model eval work\prop.mm -o out\prop.glb --preview out\prop.png
 ~~~
 
-`eval`, `render`, `draw`는 기존 FormFrame 서버의 작업 큐와 동시 실행 한도를 사용한다. `.forma` 스크립트는 `#include "path.forma"`와 `#include_once "path.forma"` 전처리를 지원하며, `--compact`(또는 JSON `"compact": true`)를 주면 모든 파츠가 정상(`WT=ok NM=0 B=0`)일 때 출력 로그를 1줄 요약으로 줄이고 오류·경고 시에만 전체 진단을 유지한다. 네이티브 명령은 서버를 자동 시작하고 Forma의 표준 출력·오류·종료 코드를 전달한다. 기존 서버에 새 버전을 설치할 때는 작업이 끝난 뒤 서버를 재시작한다. JSON 작업 예시는 아래와 같다.
+JSON 작업 예시는 아래와 같다. 요청 파일을 `formframe submit --auto-start --json JOB.json`에 넣는다. 상대 경로는 요청 파일의 폴더 기준이다. 배치에서는 `make-model` 단계의 출력(`assets/<id>.glb`)을 뒤 단계에서 `@id`로 참조한다.
 
 ~~~json
-{"op":"forma","args":["eval","--strict","--json","--out","prop.glb","-"],"stdin":"prop = box(1, 1, 1)"}
+{"op":"make-model","script":"prop = box(1, 1, 1)","output":"prop.glb","compact":true}
 ~~~
-
-요청 파일을 `formframe submit --auto-start --json JOB.json`에 넣는다. 상대 경로는 요청 파일의 폴더 기준이다. 결과의 `exit_code`, `stdout`, `stderr`가 Forma의 응답이다. 배치에서는 Forma 단계의 출력 파일을 뒤 단계에서 `@id`로 참조한다. Forma v0.4.4의 GLB 내보내기는 Z-up 모델을 glTF Y-up으로 변환한다. 조립과 카메라에는 GLB 좌표를 그대로 사용한다.
 
 ### 조립과 촬영
 
@@ -135,13 +133,13 @@ FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이�
 
 ~~~json
 [
-  {"id":"prop","op":"forma","args":["eval","-"],"stdin":"prop = box(0.1, 0.2, 0.6)"},
+  {"id":"prop","op":"make-model","script":"prop = box(0.1, 0.6, 0.2)"},
   {"id":"hero","op":"assemble","model":"hero.glb","hide_meshes":["OldProp"],"attach":[{"model":"@prop","parent_bone":"Hand.R","name":"new_prop"}]},
   {"id":"still","op":"shot","model":"@hero","clip":"Idle","frame":0,"camera":{"pos":[0,1.5,4],"target":[0,1,0]},"lighting":"studio","passes":["rgb","depth","normal","mask","alpha","pose2d"]}
 ]
 ~~~
 
-Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, SVG는 `draw`와 해당 `out_format`을 쓴다. `assemble`은 부모 로컬 공간의 `offset`, XYZ 순서의 `rot_deg`, 축별 `scale`을 적용한다. 의상에는 `mode: "weight_transfer"`와 선택적 `source_mesh`를 지정한다. 가장 가까운 원본 정점에서 가중치를 가져오므로 얇게 겹친 부위는 원본 메시를 지정하는 편이 좋다. 여러 스킨을 가진 캐릭터는 `source_mesh`로 의상의 기준 스킨을 선택한다. 모프 타깃이 있는 파트는 rigid 모드를 사용한다.
+`make-model` 단계의 기본 출력은 `assets/<id>.glb`다. `assemble`은 부모 로컬 공간의 `offset`, XYZ 순서의 `rot_deg`, 축별 `scale`을 적용한다. 의상에는 `mode: "weight_transfer"`와 선택적 `source_mesh`를 지정한다. 가장 가까운 원본 정점에서 가중치를 가져오므로 얇게 겹친 부위는 원본 메시를 지정하는 편이 좋다. 여러 스킨을 가진 캐릭터는 `source_mesh`로 의상의 기준 스킨을 선택한다. 모프 타깃이 있는 파트는 rigid 모드를 사용한다.
 
 `formframe inspect --compact JOB.json` 또는 `{"op":"inspect","model":"hero.glb","compact":true}`로 크기, 본 ID, 메시와 클립 길이를 확인한다. `shot`에는 단일 모델과 추가 `actors`, 수직 화각 `fov_deg`, 프레임별 `camera_keys`, 첫 배우의 `follow_bone`과 `shake`를 쓸 수 있다. 또한 `shot_size`(`extreme_closeup`·`closeup`·`medium`·`full`·`wide`·`low_angle_hero`·`over_shoulder`), 삼분할 `screen_offset`, 일정 거리 `orbit_arc`, 피사체 크기를 고정하는 `dolly_zoom`, 저주파 결정론적 Perlin 노이즈 `handheld_drift` 시네마틱 카메라 리그(원시 `[x,y,z]` 좌표 병용 및 `camera_out` `gltf`/`unity` 익스포트 지원)와 무렌더 초고속 구도 검증 `framing-qa`(`out_of_frame_spans`·`mesh_penetration_spans`·180° 시선축 역전 검출 및 `suggested_patches`)를 지원한다. `frame`은 PNG 한 장을, `start_frame`과 `end_frame`은 양 끝을 포함하는 영상을 출력한다. 첫 패스는 `output`, 나머지는 같은 이름에 패스 접미사를 붙인다. `format: "png_seq"`에서는 `output`이 디렉터리이며 각 파일명은 `<pass>_<frame:04>.png`다. 깊이는 가까울수록 밝고 법선은 카메라 공간 RGB다. MP4는 기본 H.264이며 우선순위 체인(`h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4`, `FORMFRAME_FFMPEG` 지정 시 해당 바이너리 우선; `--renderer cpu` 0-VRAM 모드 또는 `160×64` 미만 초소형 프레임은 소프트웨어 체인 `libx264` → `h264_mf` → `mpeg4`)에서 동작하는 첫 인코더를 자동 선택한다. 응답의 `encoder`와 `renderer`/`gpu_device`로 실제 백엔드를 확인한다. 첫 패스에 `audio`와 `audio_offset_s`를 적용할 수 있다. 비교 영상은 기존 MPEG-4가 기본이며 `codec: "h264"`로 바꿀 수 있다.
 
@@ -173,8 +171,6 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 {"op":"shot","model":"robot_vacuum.glb","frame":0,"output":"led.png","quality":"high","tonemap_mode":"agx","bloom":{"threshold":1.4,"radius":8,"intensity":0.3},"point_lights":[{"id":"led","attach_actor":0,"offset":[0.1,0.08,0.06],"color":[0.03,1,0.05],"intensity":0.04,"range":0.7}],"material_overrides":[{"match":"vacuum_led","emissive":[0.2,8,0.3]},{"match":"chassis","roughness":0.22,"metallic":0.45}]}
 ```
 
-
-동봉한 [Forma v0.4.4 소스](https://github.com/wrong-nebula/forma/tree/2634f25098eb0bb8e44aa1da95f8e48b66496e2b)의 `forma-cli` 패키지를 Windows에서 `cargo build --locked --release -p forma-cli`로 빌드했다. 실행 파일과 [GPL-3.0-or-later 라이선스](tools/forma/LICENSE)는 `tools/forma`에 있다.
 
 ## 멀티뷰 모션 파이프라인 개요
 
@@ -240,7 +236,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 
 ## 정적 메시 자동 리깅과 복셀 측지선 스키닝 (`rig`)
 
-`rig`는 스켈레톤 없는 정적 GLB(`forma` 또는 외부 3D 생성물)에 대칭면·중심축(Medial Axis) 추출과 선택적 `landmarks`로 휴머노이드(`humanoid`)·4족(`quadruped`)·사용자 지정(`custom`) 골격을 자동 생성하고 표준 glTF 2.0 LBS(`skins` + `inverseBindMatrices` + 선택 `twist_bones`)로 바인딩한다. 기본 `binding: "geodesic"`은 메시 내부 복셀 격자 최단 경로(26-이웃 다익스트라)를 사용해 허벅지 안쪽·겨드랑이의 좌우 웨이트 번짐(Cross-bleed)을 차단하며, AI가 선언적으로 제어하는 `weight_edit`(`isolate_branches`, `falloff_curve` `sharpen`/`smooth`, `max_influences: 4`)과 파일 변형 없이 ±90°~120° 극단 굽힘/비틀림을 스트레스 테스트해 부피 붕괴율·반대 사지 끌림·웨이트 스파이크를 진단하는 `rig_qa`·`suggested_patches`를 제공한다.
+`rig`는 스켈레톤 없는 정적 GLB(`make-model` 또는 외부 3D 생성물)에 대칭면·중심축(Medial Axis) 추출과 선택적 `landmarks`로 휴머노이드(`humanoid`)·4족(`quadruped`)·사용자 지정(`custom`) 골격을 자동 생성하고 표준 glTF 2.0 LBS(`skins` + `inverseBindMatrices` + 선택 `twist_bones`)로 바인딩한다. 기본 `binding: "geodesic"`은 메시 내부 복셀 격자 최단 경로(26-이웃 다익스트라)를 사용해 허벅지 안쪽·겨드랑이의 좌우 웨이트 번짐(Cross-bleed)을 차단하며, AI가 선언적으로 제어하는 `weight_edit`(`isolate_branches`, `falloff_curve` `sharpen`/`smooth`, `max_influences: 4`)과 파일 변형 없이 ±90°~120° 극단 굽힘/비틀림을 스트레스 테스트해 부피 붕괴율·반대 사지 끌림·웨이트 스파이크를 진단하는 `rig_qa`·`suggested_patches`를 제공한다.
 
 ## 관절·영상·보간 입력
 
@@ -254,7 +250,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 
 - 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
 - 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 순서대로 CPU 인코더로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
-- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 `ffmpeg`/`ffprobe`(**5.1+**)로 실행한다. macOS·Linux에서 `op: "forma"`를 쓰려면 Forma CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다. Python은 `tests/pipeline.rs` 테스트 입력을 만드는 용도다.
+- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 `ffmpeg`/`ffprobe`(**5.1+**)로 실행한다. Python은 `tests/pipeline.rs` 테스트 입력을 만드는 용도다.
 
 ~~~powershell
 cargo fmt --all -- --check
@@ -278,9 +274,9 @@ cargo build --release --offline
 
 ### 메시 단순화, 텍스처 베이킹과 얼굴 애니메이션
 
-`mesh-polish`는 절차적 CSG의 생모서리·생관통을 하이엔드 아티스트 마감 수준으로 다듬는다. `mode: "edge_bevel"`은 평면 평탄도를 100% 보존하면서 날카로운 엣지(`angle_deg` 이상)를 `bevel_radius`·`segments`(`1..=4`)로 모따기하고 가중 노멀을 재계산하며, `mode: "sdf_fillet"`(`"auto"` 포함)은 협대역 복셀 SDF·형태학적 필렛·Surface Nets·체적 보존 Taubin 스무딩으로 복합 접합부를 용접한다. `part_rules`(`*`/`?` 와일드카드·`preserve_sharp`)로 외곽/중간/날카로운 능선의 차등 베벨 위계를 제어하고 `grooves`(`plane_ring`·`collar_groove`·`line_groove`)로 파팅 라인 음각 홈을 판다. 5단계 마스터 모델링 폐쇄 루프(`forma` → `mesh-polish` → `retopo` → `bake-maps` → `mesh-qa`·`shot`) 명세는 `tool describe --json`의 `x-workflows.master_modeling`과 `examples/master-modeling-polish-batch.json`에서 확인할 수 있다.
+`mesh-polish`는 절차적 CSG의 생모서리·생관통을 하이엔드 아티스트 마감 수준으로 다듬는다. `mode: "edge_bevel"`은 평면 평탄도를 100% 보존하면서 날카로운 엣지(`angle_deg` 이상)를 `bevel_radius`·`segments`(`1..=4`)로 모따기하고 가중 노멀을 재계산하며, `mode: "sdf_fillet"`(`"auto"` 포함)은 협대역 복셀 SDF·형태학적 필렛·Surface Nets·체적 보존 Taubin 스무딩으로 복합 접합부를 용접한다. `part_rules`(`*`/`?` 와일드카드·`preserve_sharp`)로 외곽/중간/날카로운 능선의 차등 베벨 위계를 제어하고 `grooves`(`plane_ring`·`collar_groove`·`line_groove`)로 파팅 라인 음각 홈을 판다. 5단계 마스터 모델링 폐쇄 루프(`make-model` → `mesh-polish` → `retopo` → `bake-maps` → `mesh-qa`·`shot`) 명세는 `tool describe --json`의 `x-workflows.master_modeling`과 `examples/master-modeling-polish-batch.json`에서 확인할 수 있다.
 
-`retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하며, `align_joint_loops`로 관절 본 축에 직교하는 변형 링을 우선 유지하고 `crease_angle_deg`로 하드서피스 모서리·분리 노멀을 보존한다. QEM 이후에는 UV 심(Seam)·Crease·경계·비다양체·스킨 웨이트를 보호하는 Delaunay 조건 기반 위상 Edge-Flip(`purify_slivers`, `edge_flip_iters`)과 체적 보존 Taubin($\lambda/\mu$) 스무딩으로 바늘형 삼각형을 정화하며, 전후 결과를 `purify_stats`와 `mesh_health_before`/`mesh_health`로 출력한다(`inspect`에서도 `mesh_health` 및 `compact: true` 이상 경고 `mesh_health_warnings`를 제공). `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `mode: "voxel"`은 동봉된 Forma로 형상을 복구하고 UV를 생성한다. `instant_meshes` 모드에서는 `tool_path`로 실행 파일을 지정할 수 있다. 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
+`retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하며, `align_joint_loops`로 관절 본 축에 직교하는 변형 링을 우선 유지하고 `crease_angle_deg`로 하드서피스 모서리·분리 노멀을 보존한다. QEM 이후에는 UV 심(Seam)·Crease·경계·비다양체·스킨 웨이트를 보호하는 Delaunay 조건 기반 위상 Edge-Flip(`purify_slivers`, `edge_flip_iters`)과 체적 보존 Taubin($\lambda/\mu$) 스무딩으로 바늘형 삼각형을 정화하며, 전후 결과를 `purify_stats`와 `mesh_health_before`/`mesh_health`로 출력한다(`inspect`에서도 `mesh_health` 및 `compact: true` 이상 경고 `mesh_health_warnings`를 제공). `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `instant_meshes` 모드는 외부 Instant Meshes로 리메시하며 `tool_path`로 실행 파일을 지정할 수 있다(`unwrap_uv`는 `skin_aware`와 같은 UV 아틀라스). 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
 
 `bake-maps`는 바인드 자세에서 정렬한 고해상도 모델을 저해상도 모델의 겹치지 않는 `TEXCOORD_0` 아틀라스에 투영한다. 기본색(`base_color`)·접선 공간 노멀(`normal`)·주변광 차폐(`ao`)뿐 아니라 부호 곡률(`curvature`, 중립 128 · 볼록 >128 · 오목 <128)과 단거리 오목 캐비티(`cavity`) 맵을 PNG로 구워 GLB에 넣는다. `edge_wear`(`strength`, `roughness_delta`, `metallic_delta`, `highlight_tint`, `cavity_occlusion`)를 주면 볼록 베벨 하이라이트/거칠기·금속감 변조와 오목 홈 어둡기, 표준 glTF `metallicRoughnessTexture`를 1스레드/멀티스레드 SHA-256 완전 동일하게 합성한다. `maps`로 맵을 고르고 `size`로 해상도(기본 512), `cage_distance`로 최대 투영 거리, `pad_px`로 경계를 확장할 픽셀 수를 정한다. `export_pngs: true`이면 PNG도 따로 저장한다. 두 작업을 잇는 배치 예제는 `tool describe --json`의 `x-cli.recipes.retopo_bake`에 있다.
 
@@ -470,5 +466,5 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 - **생성 결과물 자유 사용 (인디 게임·상업 영상)**: FormFrame으로 생성한 결과물(3D 모델/GLB, 베이크 텍스처, 렌더링 이미지·영상, 모션·카메라 트랙)에는 AGPL이 적용되지 않으며, 비공개 상업용 게임(스팀·모바일·콘솔)과 상업 영상에 자유롭게 사용할 수 있습니다.
 - **로컬 CLI / 로컬 IPC 호출 경계**: 수정하지 않은 `formframe` 바이너리를 로컬에서 별도 CLI 서브프로세스 또는 로컬 JSON IPC로 호출만 하는 경우(크레이트 링크, 바이너리 재배포, 네트워크/SaaS 노출 제외) 호출 스크립트·도구에는 AGPL-3.0이 확장되지 않으며, 링크·임베딩·재배포·네트워크/SaaS 백엔드 운영은 AGPL-3.0(제13조 포함) 또는 [상업용 라이선스](LICENSE-COMMERCIAL.md) 대상입니다.
 - **오픈소스 (`AGPL-3.0-or-later`)**: 누구나 무료로 사용·수정할 수 있으나, 네트워크/SaaS 서비스 형태로 제공하는 경우에도 제13조에 따라 수정 소스 코드 공개 의무가 적용됩니다.
-- **상업용 라이선스**: 비공개 SaaS/클라우드 서비스 운영이나 사내·상용 제품 내 폐쇄형 임베딩/재배포 등 AGPL-3.0 공개 의무 면제가 필요한 경우 [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)를 확인하거나 `skue1004@gmail.com`으로 문의하세요(상업용 배포판에는 GPL-3.0 `tools/forma/forma.exe`가 동봉되지 않습니다).
+- **상업용 라이선스**: 비공개 SaaS/클라우드 서비스 운영이나 사내·상용 제품 내 폐쇄형 임베딩/재배포 등 AGPL-3.0 공개 의무 면제가 필요한 경우 [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)를 확인하거나 `skue1004@gmail.com`으로 문의하세요.
 - 서드파티 외부 실행 바이너리 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요. 외부 PR 기여 시에는 [CLA.md](CLA.md) 동의가 필요합니다.

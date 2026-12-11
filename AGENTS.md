@@ -38,7 +38,7 @@ Set-Location <FORMFRAME_DIR>
 
 | 대분류 (`domain`) | 담당 역할 | 소속 소분류 `op` (총 41개) | 도메인 문서 (필요 시만 열기) |
 |---|---|---|---|
-| **`modeling`** (7) | Forma 절차적 모델링 · 베벨/음각 마감 · 리토포 · 마모 베이크 · 조형 QA | `forma`, `mesh-polish`, `retopo`, `bake-maps`, `assemble`, `mesh-qa`, `shape-diff` | [docs/ai/modeling.md](docs/ai/modeling.md) |
+| **`modeling`** (7) | make-model 절차적 모델링 · 베벨/음각 마감 · 리토포 · 마모 베이크 · 조형 QA | `make-model`, `mesh-polish`, `retopo`, `bake-maps`, `assemble`, `mesh-qa`, `shape-diff` | [docs/ai/modeling.md](docs/ai/modeling.md) |
 | **`rigging`** (2) | 정적 메시 자동 골격 · 복셀 측지선 스키닝 · 본 축/헬스 인스펙션 | `rig`, `inspect` | [docs/ai/rigging.md](docs/ai/rigging.md) |
 | **`motion`** (13) | 멀티뷰 삼각측량 · 접지 검출 · 리타겟 · 키포즈/물리 베이크 · 실루엣 모캡 · Undo | `sync-check`, `triangulate`, `contact-detect`, `mirror-fix`, `game-timing`, `retarget`, `align`, `root-motion`, `clip-edit`, `calibrate-camera`, `silhouette-fit`, `sample`, `undo` | [docs/ai/motion.md](docs/ai/motion.md) |
 | **`lookdev`** (7) | CPU/GPU PBR·`cine_*` 렌더 · 대기/구름/지형/인스턴싱 · VFX · 6종 AOV · 비교 | `shot`, `start`, `sheet`, `motion-sheet`, `compare`, `trails`, `shell` | [docs/ai/lookdev.md](docs/ai/lookdev.md) |
@@ -52,7 +52,7 @@ Set-Location <FORMFRAME_DIR>
 | 목표 | 열 도메인 문서 / 명령 | 추천 `tool template` |
 |---|---|---|
 | 모델 구조·본 축·UV 건전성 파악 | `tool describe --op inspect` (`compact: true`) | `inspect` |
-| Forma 무기/소품 → 5단계 베벨·음각·마모 베이크·QA | [docs/ai/modeling.md](docs/ai/modeling.md) | `master_modeling` |
+| make-model 무기/소품 → 5단계 베벨·음각·마모 베이크·QA | [docs/ai/modeling.md](docs/ai/modeling.md) | `master_modeling` |
 | 하이폴 메시 → 리토포 + 5종 PBR 맵 베이크 | [docs/ai/modeling.md](docs/ai/modeling.md) | `retopo_bake` |
 | 정적 메시 자동 리깅 · 측지선 스키닝 · 리깅 QA | [docs/ai/rigging.md](docs/ai/rigging.md) | `auto_rig_and_inspect` |
 | 멀티뷰 2D 관절 → 3D 리타겟 + QA | [docs/ai/motion.md](docs/ai/motion.md) | `multiview_mocap` |
@@ -78,7 +78,7 @@ Set-Location <FORMFRAME_DIR>
 
 ## 4. 5대 토큰·정합성 절대 철칙 & 필수 실행 규약
 
-1. **`compact: true` 우선**: `inspect`, `forma`, `mesh-qa`, `shape-diff`는 항상 `"compact": true`(`--compact`)로 시작한다.
+1. **`compact: true` 우선**: `inspect`, `make-model`, `mesh-qa`, `shape-diff`는 항상 `"compact": true`(`--compact`)로 시작한다.
 2. **비전(PNG/MP4) 전에 JSON 진단 먼저**: `mesh-qa`/`score`/`trails`/`framing-qa`의 `suggested_patches`로 1차 수정을 끝낸 뒤 최종 검수에만 이미지를 연다.
 3. **2단계 이상은 `op: "batch"`**: `@step_id`, `@step_id.cameras`, `@step_id.result.<field>` 참조로 중간 파일을 컨텍스트에 올리지 않는다. 무거운 배치는 `--dry-run --json` 선행.
 4. **프리셋으로 JSON 압축**: `shot`은 `look_preset` (`studio_pbr`, `cinematic_agx`, `cine_golden_hour`, `modeling_catchlight`, `ink_wash_drama`, `preview_fast` 등) + `material_overrides[].preset`을 먼저 지정하고 필요한 필드만 덮어쓴다.
