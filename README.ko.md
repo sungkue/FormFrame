@@ -471,4 +471,5 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 - **로컬 CLI / 로컬 IPC 호출 경계**: 수정하지 않은 `formframe` 바이너리를 로컬에서 별도 CLI 서브프로세스 또는 로컬 JSON IPC로 호출만 하는 경우(크레이트 링크, 바이너리 재배포, 네트워크/SaaS 노출 제외) 호출 스크립트·도구에는 AGPL-3.0이 확장되지 않으며, 링크·임베딩·재배포·네트워크/SaaS 백엔드 운영은 AGPL-3.0(제13조 포함) 또는 [상업용 라이선스](LICENSE-COMMERCIAL.md) 대상입니다.
 - **오픈소스 (`AGPL-3.0-or-later`)**: 누구나 무료로 사용·수정할 수 있으나, 네트워크/SaaS 서비스 형태로 제공하는 경우에도 제13조에 따라 수정 소스 코드 공개 의무가 적용됩니다.
 - **상업용 라이선스**: 비공개 SaaS/클라우드 서비스 운영이나 사내·상용 제품 내 폐쇄형 임베딩/재배포 등 AGPL-3.0 공개 의무 면제가 필요한 경우 [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)를 확인하거나 `skue1004@gmail.com`으로 문의하세요(상업용 배포판에는 GPL-3.0 `tools/forma/forma.exe`가 동봉되지 않습니다).
+- **이전 버전**: `v0.2.0` 태그까지의 커밋은 MIT로, 그 직후 잠시 GPL-3.0-or-later로 공개되었으며 각각 공개 당시의 라이선스를 유지합니다. 자세한 내용은 [Prior Versions](LICENSE-COMMERCIAL.md#prior-versions)를 참고하세요.
 - 서드파티 외부 실행 바이너리 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요. 외부 PR 기여 시에는 [CLA.md](CLA.md) 동의가 필요합니다.
