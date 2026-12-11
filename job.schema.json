@@ -18965,7 +18965,7 @@
       "type": "object",
       "properties": {
         "motion_blur": {
-          "description": "Blur along screen motion since the previous frame; number = shutter.",
+          "description": "Blur along screen motion since the previous frame; number = shutter. Camera reprojection blur; actor_velocity or actor_scale additionally includes actor center motion. Shutter is a multiple of output frame duration, estimated from adjacent output frames; max_px caps the resulting blur length.",
           "oneOf": [{"enum": [false]},
             {
               "type": "number",
@@ -18999,13 +18999,13 @@
                   "minimum": 0,
                   "maximum": 4,
                   "default": 0,
-                  "description": "Optional per-actor velocity motion blur scale (0 = camera-only default, 1 = full actor motion blur)."
+                  "description": "Scale actor center motion added to camera reprojection (0 = camera only, 1 = full actor center displacement)."
                 },
                 "actor_velocity": {
                   "title": "Actor motion blur on (= actor_scale 1)",
                   "type": "boolean",
                   "default": false,
-                  "description": "Enable per-actor screen-space velocity motion blur (shorthand for actor_scale = 1.0)."
+                  "description": "Add actor center motion to camera reprojection (shorthand for actor_scale = 1.0); camera motion remains enabled."
                 }
               },
               "additionalProperties": false
