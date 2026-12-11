@@ -1272,7 +1272,15 @@ fn pack_uniform_uv_atlas(items: &mut [(&mut Geometry, M)]) {
     }
 }
 
-fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, dst: &Path) -> R<()> {
+// Instant Meshes does the remesh; skin weights and attributes move to the nearest source vertex.
+fn instant_meshes(g: &mut Geometry, j: &J, target: usize, dst: &Path) -> R<()> {
+    let path = tool_path(j)?;
+    if !path.is_file() {
+        return fail(&format!(
+            "install Instant Meshes at {} or set tool_path",
+            path.display()
+        ));
+    }
     let mut objfile = crate::Output::staged(dst.with_extension("input.obj").as_path(), "obj")?;
     {
         let mut w = std::io::BufWriter::new(&mut objfile.file);
@@ -1284,86 +1292,31 @@ fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, ds
         }
         w.flush()?
     }
-    let folder = dst.parent().unwrap_or(Path::new("."));
-    let out = crate::Output::staged(&dst.with_extension("mesh.glb"), "glb")?;
-    let intermediate;
-    let mut input = &objfile.tmp;
-    let mut script = String::new();
-    if mode == "instant_meshes" {
-        let path = tool_path(j)?;
-        if !path.is_file() {
-            return fail(&format!(
-                "install Instant Meshes at {} or set tool_path",
-                path.display()
-            ));
-        }
-        intermediate = crate::Output::staged(&dst.with_extension("remesh.obj"), "obj")?;
-        let mut command = Command::new(path);
-        if j["tool_args"] == J::Null {
-            command.args(["-r", "6", "-p", "3"]);
-        } else {
-            for a in j["tool_args"].items()? {
-                command.arg(a.s()?);
-            }
-        }
-        let result = crate::system::child_output(
-            command
-                .args(["-f", &target.to_string(), "-o"])
-                .arg(&intermediate.tmp)
-                .arg(input)
-                .stdin(Stdio::null()),
-        )?;
-        if !result.status.success() {
-            return fail(&format!(
-                "Instant Meshes failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            ));
-        }
-        input = &intermediate.tmp;
+    let remeshed = crate::Output::staged(&dst.with_extension("remesh.obj"), "obj")?;
+    let mut command = Command::new(path);
+    if j["tool_args"] == J::Null {
+        command.args(["-r", "6", "-p", "3"]);
     } else {
-        script = format!(
-            " | remesh(voxel_size={}) | decimate(faces={target})",
-            j["voxel_size"].opt_f(0.)?
-        )
+        for a in j["tool_args"].items()? {
+            command.arg(a.s()?);
+        }
     }
-    if unwrap {
-        script.push_str(" | unwrap()")
+    let result = crate::system::child_output(
+        command
+            .args(["-f", &target.to_string(), "-o"])
+            .arg(&remeshed.tmp)
+            .arg(&objfile.tmp)
+            .stdin(Stdio::null()),
+    )?;
+    if !result.status.success() {
+        return fail(&format!(
+            "Instant Meshes failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        ));
     }
-    if j["smooth_iters"].opt_u(1)? > 0 {
-        script.push_str(" | smooth()")
-    }
-    let job = obj([
-        (
-            "args",
-            arr([
-                st("eval"),
-                st("--strict"),
-                st("--out"),
-                st(&out.tmp.to_string_lossy()),
-                st("-"),
-            ]),
-        ),
-        ("cwd", st(&folder.to_string_lossy())),
-        (
-            "stdin",
-            st(&format!(
-                "part = load({}){script}",
-                st(&input
-                    .file_name()
-                    .ok_or("missing OBJ name")?
-                    .to_string_lossy())
-                .dump()
-            )),
-        ),
-    ]);
-    let result = crate::forma::execute(&job)?;
-    if result["exit_code"].u()? != 0 {
-        return fail(&format!("Forma remesh failed: {}", result.dump()));
-    }
-    let mesh = Model::load(&out.tmp)?;
-    let part = mesh.meshes.first().ok_or("external remesh empty")?;
-    if mesh.meshes.len() != 1 {
-        return fail("external remesh produced multiple primitives");
+    let (p, f) = read_obj(&std::fs::read_to_string(&remeshed.tmp)?)?;
+    if f.is_empty() {
+        return fail("Instant Meshes produced no faces");
     }
     let mut samples: Vec<_> =
         g.p.iter()
@@ -1371,8 +1324,7 @@ fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, ds
             .map(|(vertex, &p)| Sample { p, mesh: 0, vertex })
             .collect();
     tree(&mut samples, 0);
-    let ids: Vec<_> = part
-        .verts
+    let ids: Vec<_> = p
         .iter()
         .map(|&p| {
             let mut best = (f64::INFINITY, samples[0]);
@@ -1381,24 +1333,43 @@ fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, ds
         })
         .collect();
     g.remap(&ids);
-    g.p = part.verts.clone();
-    g.normals = part.normals.clone();
-    g.f = part.triangles.clone();
-    if unwrap {
-        let id = part
-            .uv
-            .iter()
-            .find(|p| p.0 == 0)
-            .ok_or("Forma did not produce UVs")?
-            .1;
-        g.set_uv(
-            mesh.uv(id, g.p.len())?
-                .iter()
-                .map(|uv| [uv[0], uv[1], 0., 0.])
-                .collect(),
-        )
-    }
+    g.p = p;
+    g.f = f;
+    g.normals.clear();
     Ok(())
+}
+// Triangulated OBJ positions and faces; `a/t/n` indices and polygons (fanned) are accepted.
+fn read_obj(text: &str) -> R<(Vec<V>, Vec<[usize; 3]>)> {
+    let (mut p, mut f) = (vec![], vec![]);
+    for line in text.lines() {
+        let mut t = line.split_whitespace();
+        match t.next() {
+            Some("v") => {
+                let c = t.take(3).map(str::parse).collect::<Result<Vec<f64>, _>>()?;
+                let [x, y, z] = c[..] else {
+                    return fail("OBJ vertex needs 3 coordinates");
+                };
+                p.push(V(x, y, z))
+            }
+            Some("f") => {
+                let ids = t
+                    .map(|s| {
+                        let i: i64 = s.split('/').next().unwrap_or("").parse()?;
+                        let id = if i < 0 { p.len() as i64 + i } else { i - 1 };
+                        if !(0..p.len() as i64).contains(&id) {
+                            return fail("OBJ face index out of range");
+                        }
+                        Ok(id as usize)
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                for k in 1..ids.len().saturating_sub(1) {
+                    f.push([ids[0], ids[k], ids[k + 1]])
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((p, f))
 }
 // Rebuild referenced core glTF data. Unknown extensions may address tables by index.
 pub(crate) fn compact_buffers(doc: &mut J, bin: &[u8]) -> R<Vec<u8>> {
@@ -1492,11 +1463,18 @@ pub fn tool_path(j: &J) -> R<PathBuf> {
     Ok(if let Ok(p) = j["tool_path"].s() {
         PathBuf::from(p)
     } else {
-        crate::forma::binary()?
+        // `<root>/bin/formframe` installs and `<root>/target/<profile>/formframe` builds share `<root>/tools`
+        let exe = std::env::current_exe()?;
+        let base = exe
             .parent()
             .and_then(Path::parent)
-            .ok_or("missing tools directory")?
-            .join(if cfg!(windows) {
+            .ok_or("missing FormFrame installation directory")?;
+        let root = if base.ends_with("target") {
+            base.parent().unwrap_or(base)
+        } else {
+            base
+        };
+        root.join("tools").join(if cfg!(windows) {
                 "instant_meshes/Instant Meshes.exe"
             } else {
                 "instant_meshes/Instant Meshes"
@@ -1563,33 +1541,24 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let edge_flip_iters = j["edge_flip_iters"].opt_u(4)?;
     let post_smooth_flip_iters = j["post_smooth_flip_iters"].opt_u(edge_flip_iters.min(2))?;
     let skin = j["preserve_skin"] != J::Bool(false);
-    let unwrap = if j["unwrap_uv"] == J::Null {
-        mode == "voxel"
-    } else {
-        j["unwrap_uv"].flag()?
-    };
+    let unwrap = j["unwrap_uv"] == J::Bool(true);
     // the schema bounds every option (mode enum, ratio > 0, ...); what is left is what a mode ignores
-    const SKIN_AWARE_ONLY: [&str; 6] = [
-        "joint_protect",
-        "align_joint_loops",
-        "crease_angle_deg",
-        "purify_slivers",
-        "edge_flip_iters",
-        "post_smooth_flip_iters",
-    ];
-    let ignored: Vec<&str> = match mode {
-        "skin_aware" => vec!["voxel_size", "tool_path", "tool_args"],
-        "voxel" => [&SKIN_AWARE_ONLY[..], &["tool_path", "tool_args"][..]].concat(),
-        _ => [&SKIN_AWARE_ONLY[..], &["voxel_size"][..]].concat(),
+    let ignored: &[&str] = match mode {
+        "skin_aware" => &["tool_path", "tool_args"],
+        _ => &[
+            "joint_protect",
+            "align_joint_loops",
+            "crease_angle_deg",
+            "purify_slivers",
+            "edge_flip_iters",
+            "post_smooth_flip_iters",
+            "smooth_iters",
+        ],
     };
-    for field in ignored {
+    for &field in ignored {
         if j[field] != J::Null {
             crate::system::adjusted(field, j[field].clone(), J::Null, "not_used_by_mode");
         }
-    }
-    // Forma's smooth() is one normal-smoothing pass, not iterative
-    if mode != "skin_aware" && iters > 1 {
-        crate::system::adjusted("smooth_iters", num(iters), num(1), "forma_smooth_runs_once");
     }
     let before: usize = m.meshes.iter().map(|s| s.triangles.len()).sum();
     if before == 0 {
@@ -1624,7 +1593,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         data: J,
         prims: Vec<(usize, Geometry)>,
     }
-    let grid = (m.meshes.len() as f64).sqrt().ceil() as usize;
     let mut entries = Vec::<NodeEntry>::with_capacity(group.len());
     for (node, meshes) in group {
         let mid = m.doc["nodes"].items()?[node]["mesh"].u()?;
@@ -1659,7 +1627,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 vol_before_sum += st.volume_before;
                 vol_after_sum += st.volume_after;
             } else {
-                external(&mut g, mode, j, target, unwrap, dst)?
+                instant_meshes(&mut g, j, target, dst)?
             }
             if g.f.is_empty() {
                 return fail("empty retopology result");
@@ -1673,7 +1641,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             prims,
         });
     }
-    if mode == "skin_aware" && unwrap {
+    if unwrap {
         let mut pack_items: Vec<(&mut Geometry, M)> = entries
             .iter_mut()
             .flat_map(|e| {
@@ -1683,19 +1651,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             .collect();
         pack_uniform_uv_atlas(&mut pack_items);
     }
-    let mut chart = 0;
     for mut entry in entries {
         if let J::Arr(ps) = &mut entry.data["primitives"] {
-            for (pi, mut g) in entry.prims {
-                if mode != "skin_aware" && unwrap && grid > 1 {
-                    for a in g.attrs.iter_mut().filter(|a| a.name == "TEXCOORD_0") {
-                        for uv in &mut a.values {
-                            uv[0] = (uv[0] + (chart % grid) as f64) / grid as f64;
-                            uv[1] = (uv[1] + (chart / grid) as f64) / grid as f64;
-                        }
-                    }
-                }
-                chart += 1;
+            for (pi, g) in entry.prims {
                 va += g.p.len();
                 after += g.f.len();
                 g.write(&mut doc, &mut bin, &mut ps[pi])?;
@@ -1798,6 +1756,15 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_obj_fans_polygons_and_rejects_bad_indices() {
+        let (p, f) = read_obj("# im\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 -1//1\n").unwrap();
+        assert_eq!(p.len(), 4);
+        assert_eq!(f, vec![[0, 1, 2], [0, 2, 3]]);
+        assert!(read_obj("v 0 0 0\nf 1 2 3\n").is_err());
+        assert!(read_obj("v 0 0\n").is_err());
+    }
 
     #[test]
     fn apply_crease_normals_splits_manifold_and_non_manifold_creases() {

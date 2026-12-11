@@ -25,7 +25,6 @@ pub mod explore;
 pub mod ext;
 pub mod film;
 mod fluid2d;
-mod forma;
 mod framing;
 pub mod gate;
 pub mod gpu;
@@ -49,6 +48,7 @@ mod mesh_qa;
 mod mesh_simplify;
 mod micro_motion;
 pub mod model;
+pub mod modeler;
 mod motion;
 mod motion_diff;
 mod motion_sheet;
@@ -115,6 +115,25 @@ use validate::request as validate;
 pub type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub fn fail<T>(s: &str) -> R<T> {
     Err(s.to_string().into())
+}
+
+#[derive(Debug, Clone)]
+pub struct HintError {
+    pub error: String,
+    pub hint: String,
+}
+impl std::fmt::Display for HintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+impl std::error::Error for HintError {}
+
+pub fn fail_hint<T>(error: impl Into<String>, hint: impl Into<String>) -> R<T> {
+    Err(Box::new(HintError {
+        error: error.into(),
+        hint: hint.into(),
+    }))
 }
 // Every error names the file: `read_file` names it for open and size, these for the JSON.
 pub(crate) fn read_config(p: &Path) -> R<J> {

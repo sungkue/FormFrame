@@ -365,7 +365,7 @@ fn gpu_near_plane_spanning_corridor_not_clipped() {
     let tmp = TempDir::new("gpu_near_clip");
     let glb = tmp.path().join("corridor.glb");
     let mut b = SceneGlbBuilder::new();
-    // Forma Z-up (x, y, z) maps to glTF Y-up (x, z, -y)
+    // Z-up (x, y, z) maps to glTF Y-up (x, z, -y)
     b.add_box(
         [0.0, -0.1, -20.0],
         [3.2, 0.2, 60.0],

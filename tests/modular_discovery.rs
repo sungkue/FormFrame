@@ -306,15 +306,14 @@ fn unknown_describe_fields_say_where_they_are_and_fail_together() {
             "--op",
             "shot",
             "--fields",
-            "forma,retarget,shot_size,bevel_radius,camera.fov_dg,camera",
+            "retopo,shot_size,bevel_radius,camera.fov_dg,camera",
             "--json",
         ],
         None,
     );
     assert_ne!(code, 0, "{out}");
     for hint in [
-        "did you mean 'format'?",
-        "'retarget' is an op: formframe tool describe --op retarget",
+        "'retopo' is an op: formframe tool describe --op retopo",
         "did you mean 'camera.shot_size'",
         "formframe tool describe --op mesh-polish --fields bevel_radius",
         "did you mean 'camera.fov_deg'?",

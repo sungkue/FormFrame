@@ -23,13 +23,11 @@ If your use complies fully with all obligations of [`LICENSE`](LICENSE) (`AGPL-3
 
 ---
 
-## Clean-Room IP & Forma Subprocess Separation
+## Clean-Room IP
 
 - **Zero External Crate Dependencies**: FormFrame core is written in pure Rust with **zero external Cargo crate dependencies** (`Cargo.toml`), authored by **sungkue**, with all external contributions governed by [`CLA.md`](CLA.md).
-- **Subprocess Boundary with Forma (`forma` / `tools/forma/forma.exe`)**:
-  - `tools/forma/forma.exe` (Forma v0.4.4, licensed under `GPL-3.0-or-later`; see [`tools/forma/LICENSE`](tools/forma/LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)) is **not** committed or bundled in the open-source git repository, and FormFrame invokes it strictly as an isolated external CLI subprocess via standard I/O (`std::process::Command`). FormFrame does not statically or dynamically link Forma source code or libraries.
-  - **Neither the git repository nor Commercial License distributions bundle `tools/forma/forma.exe`**, so commercial licensees receive a clean binary/source package with zero GPL-3.0 code bundled.
-  - Users or commercial licensees who wish to invoke `op: "forma"` or `retopo` `mode: "voxel"` may optionally install Forma v0.4.4 separately (`cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`), place it at `tools/forma/forma.exe`, or configure `FORMFRAME_FORMA_BIN` / `PATH` under Forma's own `GPL-3.0-or-later` terms, or exclude Forma-dependent ops altogether.
+- **No Bundled GPL Binaries**: Procedural modeling is done by FormFrame's own built-in modeler (`make-model`). The repository no longer bundles or invokes the third-party Forma binary, so the open-source and commercial distributions ship no GPL-3.0 code.
+- **Optional External Tools**: `retopo` `mode: "instant_meshes"` runs a separately installed Instant Meshes executable as an external subprocess (`tool_path`). It is not bundled; users install it under its own license.
 
 ---
 
@@ -70,6 +68,6 @@ Please include:
   - 수정·운영 중인 FormFrame 데몬/바이너리를 서버 뒤에서 구동해 유료 SaaS, AI 영상/3D 생성 웹서비스, 클라우드 API를 제공하면서 소스코드를 AGPL-3.0 제13조에 따라 공개하지 않으려는 경우
   - 사내 비공개 파이프라인, 상용 게임/툴, OEM 제품 등에 소스 공개 의무 없이 임베딩·재배포하려는 경우
   - FormFrame Pro 등 상업용 확장 기능 또는 별도 기술 지원·계약이 필요한 경우
-- **깔끔한 권리 구조 (GPL 분리)**: FormFrame 본체는 외부 Cargo 크레이트 의존성이 **0개**인 순수 Rust 코드베이스이며, 선택적 외부 도구인 Forma v0.4.4 (`GPL-3.0-or-later`, `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`로 별도 설치 후 `PATH`, `FORMFRAME_FORMA_BIN`, 또는 `tools/forma/forma.exe`에 배치)는 별도 서브프로세스로만 호출됩니다. **오픈소스 git 저장소와 상업용 라이선스 배포판 모두에 `tools/forma/forma.exe`가 동봉되지 않으므로** GPL-3.0 코드 혼입 없이 단독 상업 라이선스 계약이 가능합니다.
+- **깔끔한 권리 구조**: FormFrame 본체는 외부 Cargo 크레이트 의존성이 **0개**인 순수 Rust 코드베이스입니다. 절차적 모델링은 내장 모델러(`make-model`)가 하며, 서드파티 Forma 바이너리는 더 이상 동봉하거나 호출하지 않습니다. 따라서 오픈소스·상업용 배포판 모두 GPL-3.0 코드가 들어 있지 않아 단독 상업 라이선스 계약이 가능합니다. `retopo`의 `instant_meshes` 모드가 쓰는 Instant Meshes는 동봉하지 않으며, 사용자가 별도로 설치합니다.
 - **이전 버전**: 2026-12-07 첫 공개(v0.1.0)부터 `v0.2.0` 태그(`3f0443c`)를 포함해 `c065f39` 직전 커밋까지는 MIT, `c065f39`부터 `7a2d7ec` 직전까지는 GPL-3.0-or-later로 공개되었습니다. 이 안내는 그때 부여된 권리를 줄이지 않으며, 그 커밋과 릴리스의 사본은 각각 공개 당시의 라이선스 조건으로 계속 이용할 수 있습니다. `7a2d7ec` 이후의 변경분은 AGPL-3.0-or-later 또는 상업용 라이선스로만 제공됩니다. 자세한 표는 위 [Prior Versions](#prior-versions)를 참고하세요.
 - **문의처**: `skue1004@gmail.com` (메일 제목 예: `[FormFrame Commercial License] 회사명/서비스명`) — 배포 형태(SaaS/클라우드, 사내 파이프라인, 제품 임베딩) 및 사용 규모를 함께 보내주세요.

@@ -55,22 +55,6 @@ jobs:
         shell: pwsh
         run: cargo build --release --offline
 
-      - name: Setup Forma CLI (cached)
-        id: forma-cache
-        uses: actions/cache@v4
-        with:
-          path: tools/forma/forma.exe
-          key: ${{ runner.os }}-forma-cli-2634f25098eb0bb8e44aa1da95f8e48b66496e2b
-
-      - name: Install Forma CLI on cache miss
-        if: steps.forma-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          $formaRoot = Join-Path $env:RUNNER_TEMP "forma-root"
-          cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked --root $formaRoot forma-cli
-          New-Item -ItemType Directory -Force -Path "tools/forma" | Out-Null
-          Copy-Item (Join-Path $formaRoot "bin\forma.exe") "tools/forma/forma.exe" -Force
-
       - name: Run unit and integration test suites
         shell: pwsh
         run: cargo test --offline --release -- --test-threads=4
@@ -78,9 +62,9 @@ jobs:
       - name: Verify self-contained examples (dry-run & quickstart)
         shell: pwsh
         run: |
-          .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\quickstart-forma-shot.json
+          .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\quickstart-make-model-shot.json
           .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\cutscene-vfx-batch.json
-          .\target\release\formframe.exe batch --standalone --json .\examples\quickstart-forma-shot.json
+          .\target\release\formframe.exe batch --standalone --json .\examples\quickstart-make-model-shot.json
 
   macos-build-and-test:
     runs-on: macos-latest

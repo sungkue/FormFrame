@@ -23,7 +23,7 @@ workflow 템플릿: `master_modeling`, `retopo_bake`, `auto_rig_and_inspect`, `m
 
 | domain | op | 문서 |
 |---|---|---|
-| `modeling` | `forma`, `mesh-polish`, `retopo`, `bake-maps`, `assemble`, `mesh-qa`, `shape-diff` | [modeling.md](docs/ai/modeling.md) |
+| `modeling` | `make-model`, `mesh-polish`, `retopo`, `bake-maps`, `assemble`, `mesh-qa`, `shape-diff` | [modeling.md](docs/ai/modeling.md) |
 | `rigging` | `rig`, `inspect` | [rigging.md](docs/ai/rigging.md) |
 | `motion` | `sync-check`, `triangulate`, `contact-detect`, `mirror-fix`, `game-timing`, `retarget`, `align`, `root-motion`, `clip-edit`, `calibrate-camera`, `silhouette-fit`, `sample`, `undo` | [motion.md](docs/ai/motion.md) |
 | `lookdev` | `shot`, `start`, `sheet`, `motion-sheet`, `compare`, `trails`, `shell` | [lookdev.md](docs/ai/lookdev.md), [gpu.md](docs/ai/gpu.md), [vfx/diagnosis.md](docs/ai/vfx/diagnosis.md) |

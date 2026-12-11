@@ -130,10 +130,7 @@ fn describe_prints_threshold_defaults_and_the_verdict_rule() {
 }
 
 /// Directive words that state a fact where they appear.
-const FACTS: &[&str] = &[
-    // op_forma: Forma rejects an off-axis revolve section that does not repeat its first point
-    "must be a closed loop",
-];
+const FACTS: &[&str] = &[];
 
 fn strings(v: &J, out: &mut String) {
     match v {

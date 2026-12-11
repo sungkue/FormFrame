@@ -37,7 +37,7 @@ impl PolishMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GrooveProfile {
+pub(crate) enum GrooveProfile {
     V,
     U,
     Square,
@@ -78,7 +78,7 @@ impl GrooveProfile {
 }
 
 #[derive(Clone)]
-enum GrooveKind {
+pub(crate) enum GrooveKind {
     PlaneRing {
         point: V,
         normal: V,
@@ -96,12 +96,12 @@ enum GrooveKind {
 }
 
 #[derive(Clone)]
-struct GrooveSpec {
-    kind: GrooveKind,
-    part_pattern: Option<String>,
-    width: f64,
-    depth: f64,
-    profile: GrooveProfile,
+pub(crate) struct GrooveSpec {
+    pub(crate) kind: GrooveKind,
+    pub(crate) part_pattern: Option<String>,
+    pub(crate) width: f64,
+    pub(crate) depth: f64,
+    pub(crate) profile: GrooveProfile,
 }
 
 impl GrooveSpec {
@@ -261,9 +261,9 @@ fn quantize(p: V, scale: f64) -> [i64; 3] {
 }
 
 #[derive(Clone)]
-struct TriMesh {
-    pos: Vec<V>,
-    tris: Vec<[usize; 3]>,
+pub(crate) struct TriMesh {
+    pub(crate) pos: Vec<V>,
+    pub(crate) tris: Vec<[usize; 3]>,
 }
 
 fn weld_positions(verts: &[V], triangles: &[[usize; 3]]) -> TriMesh {
@@ -1172,7 +1172,7 @@ fn edge_bevel_manifold(
     Some((beveled, offsets))
 }
 
-fn compact_tri_mesh(tm: TriMesh) -> TriMesh {
+pub(crate) fn compact_tri_mesh(tm: TriMesh) -> TriMesh {
     let mut remap = vec![usize::MAX; tm.pos.len()];
     let mut pos = Vec::new();
     let mut tris = Vec::with_capacity(tm.tris.len());
@@ -1197,7 +1197,7 @@ fn compact_tri_mesh(tm: TriMesh) -> TriMesh {
 /// Slice a closed manifold TriMesh cleanly along an infinite plane `(p - point) · normal == 0`.
 /// Any edge straddling the plane beyond `snap_eps` is split at the exact intersection point
 /// keyed by sorted `(u, v)` so twin triangles share the exact vertex ID with zero T-junctions.
-fn slice_mesh_by_plane(mut tm: TriMesh, point: V, normal: V, snap_eps: f64) -> TriMesh {
+pub(crate) fn slice_mesh_by_plane(mut tm: TriMesh, point: V, normal: V, snap_eps: f64) -> TriMesh {
     if tm.tris.is_empty() {
         return tm;
     }
@@ -1282,7 +1282,7 @@ fn slice_mesh_by_plane(mut tm: TriMesh, point: V, normal: V, snap_eps: f64) -> T
 /// Engrave procedural grooves into a watertight TriMesh via exact watertight plane-slicing
 /// (for plane_ring / collar_groove) or conformal adaptive bisection (for line_groove),
 /// followed by smooth-normal-aligned inward displacement.
-fn engrave_grooves_manifold(mut tm: TriMesh, grooves: &[GrooveSpec]) -> TriMesh {
+pub(crate) fn engrave_grooves_manifold(mut tm: TriMesh, grooves: &[GrooveSpec]) -> TriMesh {
     if grooves.is_empty() || tm.tris.is_empty() {
         return tm;
     }
@@ -1563,6 +1563,220 @@ fn sdf_fillet_mesh(
         }
     }
 
+    let result = extract_surface_nets_f64(org, vox, [nx, ny, nz], &phi, taubin_iters);
+    Ok(((!result.tris.is_empty()).then_some(result), cropped))
+}
+
+pub(crate) fn extract_surface_nets_f32(
+    org: V,
+    vox: f64,
+    dims: [usize; 3],
+    phi: &[f32],
+    taubin_iters: usize,
+) -> TriMesh {
+    let [nx, ny, nz] = dims;
+    if nx < 2 || ny < 2 || nz < 2 {
+        return TriMesh {
+            pos: Vec::new(),
+            tris: Vec::new(),
+        };
+    }
+    let stride_y = nx;
+    let stride_z = nx * ny;
+    let cx = nx - 1;
+    let cy = ny - 1;
+    let cz = nz - 1;
+    let cell_idx = |x: usize, y: usize, z: usize| (z * cy + y) * cx + x;
+
+    let mut cell_vid = vec![u32::MAX; cx * cy * cz];
+    let mut verts = Vec::<V>::new();
+    let mut active_cells = Vec::<[u32; 3]>::new();
+
+    let corners = [
+        [0, 0, 0],
+        [1, 0, 0],
+        [1, 1, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [1, 0, 1],
+        [1, 1, 1],
+        [0, 1, 1],
+    ];
+    let cube_edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+
+    for z in 0..cz {
+        let z0 = z * stride_z;
+        let z1 = z0 + stride_z;
+        for y in 0..cy {
+            let r00 = &phi[z0 + y * stride_y..z0 + y * stride_y + nx];
+            let r10 = &phi[z0 + (y + 1) * stride_y..z0 + (y + 1) * stride_y + nx];
+            let r01 = &phi[z1 + y * stride_y..z1 + y * stride_y + nx];
+            let r11 = &phi[z1 + (y + 1) * stride_y..z1 + (y + 1) * stride_y + nx];
+            for x in 0..cx {
+                let vals = [
+                    r00[x],
+                    r00[x + 1],
+                    r10[x + 1],
+                    r10[x],
+                    r01[x],
+                    r01[x + 1],
+                    r11[x + 1],
+                    r11[x],
+                ];
+                let s0 = vals[0] < 0.0;
+                if (vals[1] < 0.0) == s0
+                    && (vals[2] < 0.0) == s0
+                    && (vals[3] < 0.0) == s0
+                    && (vals[4] < 0.0) == s0
+                    && (vals[5] < 0.0) == s0
+                    && (vals[6] < 0.0) == s0
+                    && (vals[7] < 0.0) == s0
+                {
+                    continue;
+                }
+                let mut sum = [0.0_f32; 3];
+                let mut cnt = 0u32;
+                for &(e0, e1) in &cube_edges {
+                    let v0 = vals[e0];
+                    let v1 = vals[e1];
+                    if (v0 < 0.0) == (v1 < 0.0) {
+                        continue;
+                    }
+                    let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
+                    let c0 = corners[e0];
+                    let c1 = corners[e1];
+                    sum[0] += c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * t;
+                    sum[1] += c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * t;
+                    sum[2] += c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * t;
+                    cnt += 1;
+                }
+                if cnt > 0 {
+                    let inv = 1.0 / cnt as f64;
+                    let world_p = V(
+                        org.0 + (x as f64 + sum[0] as f64 * inv) * vox,
+                        org.1 + (y as f64 + sum[1] as f64 * inv) * vox,
+                        org.2 + (z as f64 + sum[2] as f64 * inv) * vox,
+                    );
+                    cell_vid[cell_idx(x, y, z)] = verts.len() as u32;
+                    verts.push(world_p);
+                    active_cells.push([x as u32, y as u32, z as u32]);
+                }
+            }
+        }
+    }
+
+    let mut tris = Vec::with_capacity(active_cells.len() * 2);
+    let emit_quad = |tris: &mut Vec<[usize; 3]>, q: [u32; 4], flip: bool| {
+        if q.contains(&u32::MAX) {
+            return;
+        }
+        let q = [q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize];
+        if !flip {
+            tris.push([q[0], q[1], q[2]]);
+            tris.push([q[0], q[2], q[3]]);
+        } else {
+            tris.push([q[0], q[2], q[1]]);
+            tris.push([q[0], q[3], q[2]]);
+        }
+    };
+
+    let val_at = |x: usize, y: usize, z: usize| phi[z * stride_z + y * stride_y + x];
+    for &[xu, yu, zu] in &active_cells {
+        let (x, y, z) = (xu as usize, yu as usize, zu as usize);
+        let s0 = val_at(x, y, z) < 0.0;
+        if y >= 1 && z >= 1 && (val_at(x + 1, y, z) < 0.0) != s0 {
+            let q = [
+                cell_vid[cell_idx(x, y - 1, z - 1)],
+                cell_vid[cell_idx(x, y, z - 1)],
+                cell_vid[cell_idx(x, y, z)],
+                cell_vid[cell_idx(x, y - 1, z)],
+            ];
+            emit_quad(&mut tris, q, !s0);
+        }
+        if x >= 1 && z >= 1 && (val_at(x, y + 1, z) < 0.0) != s0 {
+            let q = [
+                cell_vid[cell_idx(x - 1, y, z - 1)],
+                cell_vid[cell_idx(x - 1, y, z)],
+                cell_vid[cell_idx(x, y, z)],
+                cell_vid[cell_idx(x, y, z - 1)],
+            ];
+            emit_quad(&mut tris, q, !s0);
+        }
+        if x >= 1 && y >= 1 && (val_at(x, y, z + 1) < 0.0) != s0 {
+            let q = [
+                cell_vid[cell_idx(x - 1, y - 1, z)],
+                cell_vid[cell_idx(x, y - 1, z)],
+                cell_vid[cell_idx(x, y, z)],
+                cell_vid[cell_idx(x - 1, y, z)],
+            ];
+            emit_quad(&mut tris, q, !s0);
+        }
+    }
+
+    if tris.is_empty() {
+        return TriMesh {
+            pos: Vec::new(),
+            tris: Vec::new(),
+        };
+    }
+
+    // Zero-BTreeSet flat Taubin smoothing: every manifold interior edge appears twice across `tris`.
+    if taubin_iters > 0 {
+        let n_v = verts.len();
+        let mut sum = vec![V::default(); n_v];
+        let mut deg = vec![0u32; n_v];
+        let mut step_taubin = |verts: &mut [V], lambda: f64| {
+            sum.fill(V::default());
+            deg.fill(0);
+            for &[a, b, c] in &tris {
+                let (pa, pb, pc) = (verts[a], verts[b], verts[c]);
+                sum[a] = sum[a] + pb + pc;
+                sum[b] = sum[b] + pa + pc;
+                sum[c] = sum[c] + pa + pb;
+                deg[a] += 2;
+                deg[b] += 2;
+                deg[c] += 2;
+            }
+            for i in 0..n_v {
+                let d = deg[i];
+                if d > 0 {
+                    let mean = sum[i] * (1.0 / d as f64);
+                    verts[i] = verts[i] + (mean - verts[i]) * lambda;
+                }
+            }
+        };
+        for _ in 0..taubin_iters {
+            step_taubin(&mut verts, 0.50);
+            step_taubin(&mut verts, -0.53);
+        }
+    }
+
+    TriMesh { pos: verts, tris }
+}
+
+fn extract_surface_nets_f64(
+    org: V,
+    vox: f64,
+    dims: [usize; 3],
+    phi: &[f64],
+    taubin_iters: usize,
+) -> TriMesh {
+    let [nx, ny, nz] = dims;
+    let stride_y = nx;
+    let stride_z = nx * ny;
     // 3. Surface Nets dual isosurface extraction (watertight manifold quad -> tri mesh)
     let mut cell_vid = vec![usize::MAX; (nx - 1) * (ny - 1) * (nz - 1)];
     let mut verts = Vec::<V>::new();
@@ -1707,7 +1921,10 @@ fn sdf_fillet_mesh(
     }
 
     if tris.is_empty() {
-        return Ok((None, cropped));
+        return TriMesh {
+            pos: vec![],
+            tris: vec![],
+        };
     }
 
     // 4. Volume-preserving Taubin smoothing
@@ -1737,10 +1954,7 @@ fn sdf_fillet_mesh(
         step_taubin(&mut verts, -0.53);
     }
 
-    Ok((
-        Some(compact_tri_mesh(TriMesh { pos: verts, tris })),
-        cropped,
-    ))
+    compact_tri_mesh(TriMesh { pos: verts, tris })
 }
 
 /// Compute area- and angle-weighted vertex normals, splitting vertices only along intentional creases
@@ -1749,8 +1963,16 @@ fn build_weighted_normals_and_split(
     tm: &TriMesh,
     split_crease_deg: f64,
 ) -> (Vec<V>, Vec<V>, Vec<[usize; 3]>) {
+    let (pos, nrm, tris, _) = build_weighted_normals_and_split_with_map(tm, split_crease_deg);
+    (pos, nrm, tris)
+}
+
+pub(crate) fn build_weighted_normals_and_split_with_map(
+    tm: &TriMesh,
+    split_crease_deg: f64,
+) -> (Vec<V>, Vec<V>, Vec<[usize; 3]>, Vec<usize>) {
     if tm.tris.is_empty() {
-        return (vec![], vec![], vec![]);
+        return (vec![], vec![], vec![], vec![]);
     }
     let tri_n: Vec<V> = tm.tris.iter().map(|&t| tri_normal(&tm.pos, t)).collect();
     let tri_a: Vec<f64> = tm.tris.iter().map(|&t| tri_area(&tm.pos, t)).collect();
@@ -1767,6 +1989,7 @@ fn build_weighted_normals_and_split(
     let seed_cos_thresh = 34.0_f64.to_radians().cos();
     let mut out_pos = Vec::with_capacity(tm.pos.len());
     let mut out_nrm = Vec::with_capacity(tm.pos.len());
+    let mut orig_map = Vec::with_capacity(tm.pos.len());
     let mut out_tris = tm.tris.clone();
 
     for v in 0..tm.pos.len() {
@@ -1845,6 +2068,7 @@ fn build_weighted_normals_and_split(
             };
             let new_vid = out_pos.len();
             out_pos.push(tm.pos[v]);
+            orig_map.push(v);
             out_nrm.push(n);
             for &ti in &grp {
                 for slot in 0..3 {
@@ -1856,7 +2080,7 @@ fn build_weighted_normals_and_split(
         }
     }
 
-    (out_pos, out_nrm, out_tris)
+    (out_pos, out_nrm, out_tris, orig_map)
 }
 
 fn transfer_skin_weights(

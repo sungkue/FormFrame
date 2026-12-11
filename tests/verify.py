@@ -88,7 +88,7 @@ def wave_one(folder, send):
     shot = dict(op="shot", model="@actor", clip="#0", size=96, camera=camera,
                 lighting="studio", shading="smooth", passes=passes)
     batch = dict(op="batch", root_dir="wave", actions=[dict(name="look", version="v1", steps=[
-        dict(id="prop", op="forma", args=["eval", "-"], stdin="prop = box(0.45, 0.4, 1)"),
+        dict(id="prop", op="make-model", script="prop = box(0.45, 1, 0.4)"),
         dict(id="actor", op="assemble", model="creature.gltf", hide_meshes=["#3"], attach=[
             dict(model="@prop", mode="rigid", parent_bone="#0", name="rigid"),
             dict(model="@prop", mode="weight_transfer", offset=[0, 1.2, 0], source_mesh="#3", name="coat")]),
@@ -232,20 +232,18 @@ def wave_one(folder, send):
     send(dict(op="shot",model="fabric.glb",camera=camera,frame=0,size=96,appearance="material",
               texture_max=32,output="fabric-rgb.png"))
     assert any(p[0]>100 and p[0]>p[1]*3 and p[0]>p[2]*3 for p in pixels(folder/"fabric-rgb.png"))
-    native_steps=[]
-    for ext,command in [("obj","eval"),("svg","draw"),("png","render")]:
-        native_steps.append(dict(id=ext,op="forma",out_format=ext,args=[command,"-"],stdin="prop = box(1, 2, 3)"))
-    script=folder/"box with spaces.forma"
+    script=folder/"box with spaces.mm"
     script.write_text("prop = box(1, 2, 3)")
-    native_steps.append(dict(id="explicit",op="forma",args=["eval","--out","explicit.glb",script.name]))
-    native_batch=dict(op="batch",root_dir="wave",actions=[dict(name="formats",version="v1",steps=native_steps)])
-    native_products=send(native_batch)["actions"][0]["steps"]
-    for step in native_products:
+    model_batch=dict(op="batch",root_dir="wave",actions=[dict(name="models",version="v1",steps=[
+        dict(id="inline",op="make-model",script="prop = box(1, 2, 3)"),
+        dict(id="file",op="make-model",script_file=script.name)])])
+    model_products=send(model_batch)["actions"][0]["steps"]
+    for step in model_products:
         assert Path(step["product"]).is_file()
-    script.write_text("prop = box(3, 2, 1)")
-    assert "input changed" in send(native_batch,False)
-    assert send(dict(op="inspect",model="explicit.glb",compact=True))["height"]==3
-    print("PASS Forma products, immutable receipts, rig attachment and deformation, compact inspection, six shot passes, animated camera, audio and "+expected_codec+".")
+        assert abs(send(dict(op="inspect",model=step["product"],compact=True))["height"]-2)<1e-5
+    script.write_text("prop = box(3, 1, 2)")
+    assert "input changed" in send(model_batch,False)
+    print("PASS make-model products, immutable receipts, rig attachment and deformation, compact inspection, six shot passes, animated camera, audio and "+expected_codec+".")
 
 
 def pbr_fixture(folder):
@@ -546,18 +544,7 @@ def wave_four(folder, send, rt):
     doc["animations"]=doc["animations"][:1]
     doc["meshes"]=[dict(primitives=[dict(indices=accessor("I","SCALAR",5125,faces),attributes=dict(POSITION=accessor("3f","VEC3",5126,verts),JOINTS_0=accessor("4B","VEC4",5121,[(0,1,0,0)]*8),WEIGHTS_0=accessor("4f","VEC4",5126,[(.75,.25,0,0)]*8)))])]
     (folder/"dirty.gltf").write_text(json.dumps(doc))
-    healed=send(dict(op="retopo",mode="voxel",model="dirty.gltf",output="voxel.glb",target_faces=120,voxel_size=.1))
-    assert healed["uv_generated"] and healed["skin_preserved"] and weighted("voxel.glb")>0
-    asset=glb("voxel.glb");d=asset[0];prim=d["meshes"][d["nodes"][3]["mesh"]]["primitives"][0]
-    uv=rows(asset,prim["attributes"]["TEXCOORD_0"]);assert all(0<=x<=1 for row in uv for x in row)
-    coords=rows(asset,prim["attributes"]["POSITION"])
-    ix=[r[0] for r in rows(asset,prim["indices"])]
-    edges={}
-    for i in range(0,len(ix),3):
-        tri=[tuple(round(v,5) for v in coords[k]) for k in ix[i:i+3]]
-        for a,b in zip(tri,tri[1:]+tri[:1]):
-            edge=tuple(sorted([a,b]));edges[edge]=edges.get(edge,0)+1
-    assert edges and set(edges.values())=={2}
+    assert "make-model" in send(dict(op="retopo",mode="voxel",model="dirty.gltf",output="voxel.glb"),False)
     assert "missing-tool.exe" in send(dict(op="retopo",model="dirty.gltf",output="optional.glb",mode="instant_meshes",tool_path="missing-tool.exe"),False)
     # Author a pure 90 degree roll, then compare an off-axis wrist marker.
     doc["nodes"][0]["children"].append(4)
@@ -578,7 +565,7 @@ def wave_four(folder, send, rt):
                 ch=next(c for c in anim["channels"] if c["target"]==dict(node=node,path="rotation"))
                 q=rows(asset,anim["samplers"][ch["sampler"]]["output"])[0]
                 assert abs(abs(q[1])-math.sin(math.pi/8))<1e-5,q
-    print("PASS Wave 4 protected collapse, voxel skin transfer, embedded map baking, animated morph silhouette and twist orientation.")
+    print("PASS Wave 4 protected collapse, removed voxel mode, embedded map baking, animated morph silhouette and twist orientation.")
 
 
 def quadruped_suite(folder, submit, suite):
@@ -838,27 +825,22 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
     duplicate=subprocess.run([EXE,"serve"],capture_output=True,timeout=5)
     assert duplicate.returncode!=0
     schema=json.loads(subprocess.check_output([EXE,"tool","describe","--json"]))
-    assert "forma" in schema["x-cli"] and "formframe forma spec" in schema["x-cli"]["forma"]["language"]
-    assert b"forma eval" in subprocess.check_output([EXE,"forma","--help"])
-    assert subprocess.check_output([EXE,"forma","spec"]).strip()
-    recipe=schema["x-cli"]["forma"]["example"]
-    native=send(recipe)
-    assert native["exit_code"]==0 and json.loads(native["stdout"])["ok"]
-    assert send(dict(op="inspect",model="prop.glb"))["primitives"]>=1
-    pretty=folder/"prop with spaces.forma";pretty.write_text(recipe["stdin"])
-    preview=subprocess.run([EXE,"forma","render","--size","128","--out","prop preview.png",pretty.name],cwd=folder,stdin=subprocess.DEVNULL,capture_output=True,timeout=15)
+    assert "op_make-model" in schema["$defs"] and "op_forma" not in schema["$defs"]
+    assert b"make-model eval" in subprocess.check_output([EXE,"--help"])
+    assert subprocess.check_output([EXE,"make-model","spec"]).strip()
+    pretty=folder/"prop with spaces.mm";pretty.write_text("prop = box(1, 1, 1)")
+    preview=subprocess.run([EXE,"make-model","eval",pretty.name,"-o","prop.glb","--preview","prop preview.png"],cwd=folder,stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
     assert preview.returncode==0 and (folder/"prop preview.png").read_bytes()[:8]==b"\x89PNG\r\n\x1a\n",(preview.stdout,preview.stderr)
-    draw=subprocess.run([EXE,"forma","draw","--out","prop.svg","-"],input=recipe["stdin"].encode(),cwd=folder,capture_output=True,timeout=15)
-    assert draw.returncode==0 and "<svg" in (folder/"prop.svg").read_text()
-    invalid=subprocess.run([EXE,"forma","eval","--bad-flag"],cwd=folder,stdin=subprocess.DEVNULL,capture_output=True,timeout=10)
-    assert invalid.returncode==2 and b"unknown flag" in invalid.stderr
+    assert send(dict(op="inspect",model="prop.glb"))["primitives"]>=1
+    invalid=subprocess.run([EXE,"make-model","eval","missing.mm","-o","missing.glb"],cwd=folder,stdin=subprocess.DEVNULL,capture_output=True,timeout=10)
+    assert invalid.returncode!=0 and not (folder/"missing.glb").exists()
     assert len(send({"op":"inspect"})["nodes"])==4
     assert send({"op":"inspect"})["clips"][0]["id"]=="#0"
     s=send({"op":"sample","clip":"#0","fps":30,"frames":[15],"bones":["#0","#2"]})[0]
     assert math.dist(s["#0"],[.75,2,0])<1e-6 and math.dist(s["#2"],[.75,0,0])<1e-6
     assert "ambiguous" in send({"op":"sample","clip":"#0","frames":[0],"bones":["joint"]},False)
     pipeline=dict(op="batch",root_dir="wave",actions=[dict(name="motion",version="v1",steps=[
-        dict(id="piece",op="forma",args=["eval","-"],stdin="p = box(0.1, 0.1, 0.5)"),
+        dict(id="piece",op="make-model",script="p = box(0.1, 0.5, 0.1)"),
         dict(id="assembled",op="assemble",model="creature.gltf",attach=[dict(model="@piece",parent_bone="#2")]),
         dict({k:v for k,v in rt.items() if k!="output"},id="animated",model="@assembled"),
         dict(id="movie",op="compare",model="@animated",clips=["take"],size=64,lighting="dramatic",appearance="material",shading="toon",codec="h264"),
@@ -1063,7 +1045,7 @@ def wave_seven(folder, send, events, rt):
     probe = subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=nb_frames","-of","csv=p=0",folder/"parallel.mp4"])
     assert int(probe) == 30
     assert send(dict(op="job-status",job_id=queued["job_id"]))["status"] == "done"
-    assert "missing input" in send(dict(shot,model="missing.gltf",**background),False)
+    assert "shot.model: file not found" in send(dict(shot,model="missing.gltf",**background),False)
 
     doc, _, _ = pbr_fixture(folder)
     attr = doc["meshes"][0]["primitives"][0]["attributes"]
@@ -1114,7 +1096,7 @@ def wave_seven(folder, send, events, rt):
             assert last["status"] == "queued" and wait(last)["status"] == "done",last
             assert Path(last["receipt"]).is_file() and send(batch)["actions"][0]["steps"][-1]["status"] == "cached"
 
-    chain = [dict(id="asset",op="forma",args=["eval","-"],stdin="mesh = box(1, 1, 1)",**background),
+    chain = [dict(id="asset",op="make-model",script="mesh = box(1, 1, 1)",**background),
              dict(id="probe",op="inspect",model="@asset",compact=True,**background)]
     manifest = dict(op="batch",root_dir="dag",actions=[dict(name="chain",version="v1",steps=chain)],**background)
     invalid = dict(manifest,actions=[dict(name="bad",version="v1",steps=[chain[0],dict(chain[1],**{"async":False})])])
@@ -2022,7 +2004,7 @@ def wave14_parallel_concurrency(folder):
             # Keep the slow job running until the wait-any reply, independent of CPU or disk speed.
             from multiprocessing.connection import Listener
             with Listener(r"\\.\pipe\formframe-fixture-" + token, family="AF_PIPE") as script:
-                slow = submit(dict(op="forma", args=["eval", script.address], **{"async": True}))["result"]["job_id"]
+                slow = submit(dict(op="make-model", script_file=script.address, output="slow.glb", **{"async": True}))["result"]["job_id"]
                 timeout = submit(dict(op="job-wait", job_id=slow, any=True, timeout_ms=0))["result"]
                 assert timeout["timed_out"] and not timeout["all_done"] and not timeout["completed_ids"], timeout
                 fast_job = dict(op="batch", root_dir="fast-metadata", actions=[

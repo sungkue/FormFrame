@@ -7,16 +7,15 @@
       "version": "v1",
       "steps": [
         {
-          "id": "raw_forma",
-          "op": "forma",
-          "args": ["eval", "--strict", "--scene", "-"],
+          "id": "raw_model",
+          "op": "make-model",
           "compact": true,
-          "stdin": "pommel = box(0.056, 0.044, 0.056) | align_z0(-0.04) | mat(\"bronze\", color=(0.76, 0.56, 0.24), metallic=0.88, roughness=0.28)\ngrip = cyl(0.022, 0.16, segs=16) | align_z0(0.0) | mat(\"leather\", color=(0.20, 0.13, 0.09), metallic=0.05, roughness=0.72)\ncollar = cyl(0.028, 0.036, segs=16) | align_z0(0.145) | mat(\"bronze\", color=(0.76, 0.56, 0.24), metallic=0.88, roughness=0.28)\ncrossguard = box(0.24, 0.042, 0.038) | align_z0(0.165) | mat(\"gold\", color=(0.86, 0.68, 0.26), metallic=0.90, roughness=0.24)\nfuller_spine = box(0.024, 0.024, 0.72) | align_z0(0.195) | mat(\"gunmetal\", color=(0.35, 0.38, 0.44), metallic=0.85, roughness=0.32)\nblade = box(0.056, 0.016, 0.88) | align_z0(0.195) | mat(\"steel\", color=(0.82, 0.86, 0.92), metallic=0.92, roughness=0.22)"
+          "script": "pommel = box(0.056, 0.056, 0.044) | align_ymin(-0.04) | mat(\"bronze\", color=(0.76, 0.56, 0.24), metallic=0.88, roughness=0.28)\ngrip = cyl(0.022, 0.16, segs=16) | align_ymin(0.0) | mat(\"leather\", color=(0.20, 0.13, 0.09), metallic=0.05, roughness=0.72)\ncollar = cyl(0.028, 0.036, segs=16) | align_ymin(0.145) | mat(\"bronze\", color=(0.76, 0.56, 0.24), metallic=0.88, roughness=0.28)\ncrossguard = box(0.24, 0.038, 0.042) | align_ymin(0.165) | mat(\"gold\", color=(0.86, 0.68, 0.26), metallic=0.90, roughness=0.24)\nfuller_spine = box(0.024, 0.72, 0.024) | align_ymin(0.195) | mat(\"gunmetal\", color=(0.35, 0.38, 0.44), metallic=0.85, roughness=0.32)\nblade = box(0.056, 0.88, 0.016) | align_ymin(0.195) | mat(\"steel\", color=(0.82, 0.86, 0.92), metallic=0.92, roughness=0.22)"
         },
         {
           "id": "qa_raw",
           "op": "mesh-qa",
-          "model": "@raw_forma",
+          "model": "@raw_model",
           "stage": 3,
           "style": "hard_surface",
           "compact": true
@@ -24,7 +23,7 @@
         {
           "id": "polished",
           "op": "mesh-polish",
-          "model": "@raw_forma",
+          "model": "@raw_model",
           "mode": "edge_bevel",
           "angle_deg": 45.0,
           "bevel_radius": 0.0030,

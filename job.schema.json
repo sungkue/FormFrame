@@ -4,6 +4,9 @@
   "version": 1,
   "oneOf": [
     {
+      "$ref": "#/$defs/op_make-model"
+    },
+    {
       "$ref": "#/$defs/op_inspect"
     },
     {
@@ -62,9 +65,6 @@
     },
     {
       "$ref": "#/$defs/op_batch"
-    },
-    {
-      "$ref": "#/$defs/op_forma"
     },
     {
       "$ref": "#/$defs/op_assemble"
@@ -7583,7 +7583,7 @@
                         "mirror-fix",
                         "root-motion",
                         "game-timing",
-                        "forma",
+                        "make-model",
                         "assemble",
                         "shot",
                         "clip-edit",
@@ -8127,70 +8127,284 @@
         "mode"
       ]
     },
-    "op_forma": {
+    "op_make-model": {
       "type": "object",
-      "description": "Run the bundled Forma modeling CLI. args are literal native arguments. Use [\"spec\"] for the modeling language. Supports #include \"path.forma\" and #include_once \"path.forma\" preprocessing before evaluation, and compact: true (or CLI --compact/--summary) to condense multi-part clean stdout into one summary line while preserving full diagnostics on failure. Batch steps produce a referenceable file. Use eval for glb/obj, render for png, draw for svg. Native failures have a nonzero exit_code and diagnostics in stderr or stdout. Bundled Forma 0.4.4 (external binary) limit: revolve takes (r, z) points with r >= 0 and closes an open profile through the axis (both ends join r = 0, capped), so a section that does not touch the axis must be a closed loop repeating its first point at the end; without the repeat Forma rejects it as a self-intersecting surface.",
+      "description": "Pure-Rust 3D modeler: supports fast Python-like procedural CSG scripts (script_file / script) with ~0.1s 4-view shaded PNG preview, as well as declarative JSON parts.",
       "properties": {
         "op": {
-          "const": "forma"
+          "const": "make-model"
         },
-        "args": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "cwd": {
+        "output": {
           "type": "string",
-          "description": "Working directory relative to the JSON file, defaults to its directory"
+          "description": "Output GLB path (multi-part scene nodes with automatic non-overlapping UV atlas tiles)."
         },
-        "stdin": {
+        "script_file": {
           "type": "string",
-          "description": "UTF-8 Forma script for piped input; maximum 1 MiB"
+          "description": "Path to a .mm procedural modeling script (recommended fast workflow: variables, functions, loops, loft/revolve/sweep/capsule/tube, CSG cut/intersect/add, project_rows, sRGB mat)."
+        },
+        "script": {
+          "type": "string",
+          "description": "Inline procedural modeling script string."
+        },
+        "preview": {
+          "type": "string",
+          "description": "Optional PNG path: renders a 2x2 shaded quad preview (FRONT, ISO 3D, SIDE, auto CLOSEUP) in ~50ms during build, overwriting atomically."
+        },
+        "render": {
+          "type": "string",
+          "description": "Alias for preview PNG path."
+        },
+        "preview_size": {
+          "type": "number",
+          "description": "Quad preview canvas size in pixels (384..1536, default 768)."
+        },
+        "edge_wear": {
+          "description": "Optional one-shot edge wear bake applied directly to the output GLB: a strength 0..1 (0 = none), or a bake-maps edge_wear object.",
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "object",
+              "properties": {
+                "strength": {
+                  "description": "Wear mask scale; default 0.65.",
+                  "type": "number"
+                },
+                "roughness_delta": {
+                  "description": "Roughness added at full wear; default -0.18.",
+                  "type": "number"
+                },
+                "metallic_delta": {
+                  "description": "Metallic added at full wear; default 0.15.",
+                  "type": "number"
+                },
+                "highlight_tint": {
+                  "description": "Linear albedo the worn base color moves toward, 0..1 scale (not 0..255); default [0.92, 0.94, 0.98].",
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "cavity_occlusion": {
+                  "description": "Crevice darkening of the base color and crevice roughness scale; default 0.45.",
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false,
+              "description": "bake-maps edge_wear object; strength defaults to 0.6 here."
+            }
+          ]
+        },
+        "wear": {
+          "type": "number",
+          "description": "Alias for edge_wear strength (0..1)."
+        },
+        "wear_size": {
+          "type": "number",
+          "description": "Texture resolution in pixels for one-shot edge_wear bake (128..2048, default 512)."
+        },
+        "shot": {
+          "type": "string",
+          "description": "Optional hero PBR verification render PNG path generated in the same call."
+        },
+        "shot_preset": {
+          "type": "string",
+          "description": "Look preset for one-shot render (default studio_pbr)."
+        },
+        "shot_width": {
+          "type": "number",
+          "description": "Width of the one-shot render in pixels (default 896)."
+        },
+        "shot_height": {
+          "type": "number",
+          "description": "Height of the one-shot render in pixels (default 1024)."
+        },
+        "shot_camera": {
+          "type": "object",
+          "description": "Free-form: the hero shot's camera object (pos, target, fov_deg, ...), passed to shot as its camera; shot validates it."
+        },
+        "ref_depth": {
+          "type": "string",
+          "description": "Optional front-view reference depth map PNG/JPEG for distortion-corrected closed-loop shape comparison."
+        },
+        "ref_normal": {
+          "type": "string",
+          "description": "Optional front-view reference normal map PNG/JPEG for surface normal & crease comparison."
+        },
+        "ref_diff": {
+          "type": "string",
+          "description": "Optional output PNG path for silhouette + normal-error overlay against reference."
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Atomically overwrite output GLB if it already exists (default false in submit, true in `make-model eval`)."
         },
         "compact": {
-          "type": "boolean",
-          "description": "Condense clean multi-part OK stdout into a single summary line with total vertices, faces, watertight status, and merged bounds; full diagnostics are always preserved on warnings or errors"
+          "type": "boolean"
         },
         "dry_run": {
           "type": "boolean"
         },
-        "out_format": {
-          "enum": [
-            "glb",
-            "png",
-            "svg",
-            "obj"
-          ]
-        },
         "async": {
           "type": "boolean"
+        },
+        "units": {
+          "type": "object",
+          "description": "Character scale and proportions.",
+          "properties": {
+            "H": {
+              "description": "Character height: metres, or a length string such as \"1.78m\".",
+              "type": [
+                "number",
+                "string"
+              ]
+            },
+            "hd": {
+              "description": "Head unit length: metres, or a length string such as \"23.7cm\".",
+              "type": [
+                "number",
+                "string"
+              ]
+            },
+            "proportion": {
+              "description": "Proportion preset; default real_7_5.",
+              "enum": [
+                "real_7_5",
+                "hero_8",
+                "stylized_6",
+                "chibi_3"
+              ]
+            },
+            "heads": {
+              "description": "Number of heads in character height.",
+              "type": "number",
+              "exclusiveMinimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "materials": {
+          "type": "object",
+          "description": "Named material overrides. Keys map to {look?, color/srgb?, metallic?, roughness?, double_sided?}. Built-in looks: brass, gold, steel, iron, iron_dark, bronze, copper, lacquer, lacquer_red, lacquer_cloth, leather, leather_dark, cloth, navy_cloth, silk, skin, hair, wood, dark_wood, stone, jade, gem, bone, ivory. Parts can also set inline color/mat directly.",
+          "additionalProperties": {
+            "type": "object",
+            "description": "Free-form: one material override {look?, color/srgb?, metallic?, roughness?, double_sided?}; make-model validates the keys."
+          }
+        },
+        "skeleton": {
+          "type": "object",
+          "description": "Free-form: optional humanoid skeleton: {preset:'humanoid', pose:'a_pose'|'t_pose'|'stand', ground_y?, adjust?:{chest:{width},pelvis:{width}}, joints?:{<bone>:[x,y,z]}} — emits rig.landmarks and anatomical anchors including head.eye.L/R, head.brow.L/R, head.nose, head.mouth, head.chin, head.ear.L/R, hand.L/R.grip."
+        },
+        "kits": {
+          "type": "object",
+          "description": "JSON macro kits expanded into parts (all generated parts can be overridden in parts). Available kits: sword_hilt, joseon_helm, pedestal_two_tier, human_face.",
+          "additionalProperties": {
+            "type": "object",
+            "description": "Free-form: one kit instance {kit, attach?, ...overrides}; make-model validates it."
+          }
+        },
+        "parts": {
+          "description": "Declarative JSON parts mode (optional when script_file or script is used): an object keyed by part name, or an array of parts named by name/id.",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/modeler_part"
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/modeler_part"
+              }
+            }
+          ]
+        },
+        "pivot": {
+          "description": "Anchor reference (<part>.<anchor> or <part>@<0..1>) moved to the scene origin, e.g. \"handle.center\".",
+          "type": "string"
+        },
+        "measure_contacts": {
+          "description": "Part pairs whose contact gap is measured and reported.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
         }
       },
       "required": [
-        "op",
-        "args"
+        "op"
       ],
       "additionalProperties": false
     },
-    "result_forma": {
+    "result_make-model": {
       "type": "object",
+      "description": "Model output, compact geometry summary, optional 4-view preview path, anomaly alerts, and optional rig landmarks.",
       "properties": {
-        "exit_code": {
-          "type": "integer"
-        },
-        "stdout": {
+        "output": {
           "type": "string"
         },
-        "stderr": {
+        "preview": {
           "type": "string"
+        },
+        "shot": {
+          "type": "string"
+        },
+        "edge_wear_baked": {
+          "type": "number"
+        },
+        "ref_comparison": {
+          "type": "object"
+        },
+        "coords": {
+          "type": "object"
+        },
+        "units": {
+          "type": "object"
+        },
+        "bbox": {
+          "type": "object"
+        },
+        "totals": {
+          "type": "object"
+        },
+        "parts": {
+          "type": "object"
+        },
+        "alerts": {
+          "type": "object",
+          "description": "Present only when non-empty: completely_buried, open_edge_parts, non_manifold_parts."
+        },
+        "relations": {
+          "type": "array"
+        },
+        "contacts": {
+          "type": "array"
+        },
+        "proportions": {
+          "type": "object"
+        },
+        "rig": {
+          "type": "object"
+        },
+        "diagnostics": {
+          "type": "object",
+          "description": "Measurements for inspection, not a pass/fail gate."
         }
-      },
-      "required": [
-        "exit_code",
-        "stdout",
-        "stderr"
-      ]
+      }
+    },
+    "modeler_part": {
+      "description": "Free-form: one part definition or kit shorthand (box, cyl, ... with mat, attach); make-model validates it and names the bad key."
     },
     "op_assemble": {
       "type": "object",
@@ -11401,16 +11615,16 @@
         "mode": {
           "enum": [
             "skin_aware",
-            "voxel",
             "instant_meshes"
-          ]
+          ],
+          "description": "skin_aware is built in; instant_meshes runs Instant Meshes (tool_path). there is no voxel mode and no built-in watertight remesh: use skin_aware on the existing mesh, or rebuild the shape with make-model"
         },
         "joint_protect": {
           "type": "number",
           "minimum": 1
         },
         "smooth_iters": {
-          "description": "mode skin_aware: Taubin smoothing iterations after the collapse. voxel / instant_meshes: any value > 0 runs one Forma smooth() (normal smoothing); a value above 1 is listed in adjusted. Default 1.",
+          "description": "mode skin_aware: Taubin smoothing iterations after the collapse; instant_meshes does not smooth (a value given there is listed in adjusted). Default 1.",
           "type": "integer",
           "minimum": 0
         },
@@ -11435,11 +11649,6 @@
         "post_smooth_flip_iters": {
           "description": "mode skin_aware with purify_slivers and smooth_iters > 0: at most this many edge-flip passes after smoothing; default min(edge_flip_iters, 2).",
           "type": "integer",
-          "minimum": 0
-        },
-        "voxel_size": {
-          "description": "mode voxel: Forma remesh voxel edge in the input mesh's units; 0 (default) lets Forma pick bounds diagonal / 28.",
-          "type": "number",
           "minimum": 0
         },
         "unwrap_uv": {
@@ -26181,20 +26390,20 @@
   "x-workflows": {
     "master_modeling": {
       "title": "Master Modeling Workflow",
-      "description": "Forma blockout to polished, retopologized, PBR-baked prop with look-dev renders. Inspection ops (mesh-qa, shape-diff, framing-qa) exist as standalone tools.",
+      "description": "make-model blockout to polished, retopologized, PBR-baked prop with look-dev renders. Inspection ops (mesh-qa, shape-diff, framing-qa) exist as standalone tools.",
       "stages": [
         {
           "stage": 1,
           "name": "Blockout",
           "ops": [
-            "forma"
+            "make-model"
           ]
         },
         {
           "stage": 2,
           "name": "Secondary Forms & Proportions",
           "ops": [
-            "forma",
+            "make-model",
             "shot"
           ],
           "passes": [
@@ -26414,7 +26623,8 @@
                 "id": "low",
                 "op": "retopo",
                 "model": "high.glb",
-                "mode": "voxel"
+                "mode": "skin_aware",
+                "unwrap_uv": true
               },
               {
                 "id": "baked",
@@ -26446,36 +26656,6 @@
     "video_compare": "Video column: video, panel (side/q45/front/full), optional crop [x0,width], retime [[source_video_frame,output_frame],...] or keys [{video_frame,clip_frame,curve?}]. Clip-frame indices in video columns refer to output fps. source_frames accepts retarget.result.source_frames. Video exposure always averages every original frame; time mapping also locates the hit in that video.",
     "trail_groups": "groups selects names in bone_groups, or legs/tail/head inferred from bone names. rotation_axes draws local bone axes for selected markers at the hit or final pose.",
     "auto": "Omit mapping for joint-name or anatomy and hierarchy matching. Omit explicit source ranges and anchors to retain reliable motion. retarget.timing accepts game seconds and estimates source events from body-relative limb speed. Inspect result.rig, source_event, source_range, and QA before release. NPY has no names; provide joint_names.",
-    "units": "meters_per_unit from input/cameras or subject_height_m establishes physical scale. Legacy unitless cameras use stature-relative contact and panel thresholds.",
-    "forma": {
-      "name": "Forma",
-      "version": "0.4.4",
-      "purpose": "Headless mesh modeling, booleans, modifiers, mesh export and preview",
-      "help": "formframe forma --help",
-      "language": "formframe forma spec",
-      "cli": "formframe forma <native command> [args...]",
-      "commands": [
-        "eval",
-        "render",
-        "draw",
-        "spec",
-        "version"
-      ],
-      "example": {
-        "op": "forma",
-        "args": [
-          "eval",
-          "--strict",
-          "--json",
-          "--out",
-          "prop.glb",
-          "-"
-        ],
-        "stdin": "prop = box(1, 1, 1)"
-      },
-      "json": "formframe submit --auto-start --json JOB.json",
-      "preprocessing": "Supports #include \"path.forma\" and #include_once \"path.forma\" in .forma files and stdin.",
-      "outputs": "Native CLI prints Forma output. compact: true (CLI --compact/--summary) replaces stdout with a 1-line summary (part totals V, F and the union bbox) when Forma exits 0, the first line starts with OK, no line is an ERR/WARN alert and every part line has WT=ok NM=0 B=0; otherwise stdout is kept whole. The JSON envelope result carries exit_code, stdout (Forma JSON with native --json) and stderr."
-    }
+    "units": "meters_per_unit from input/cameras or subject_height_m establishes physical scale. Legacy unitless cameras use stature-relative contact and panel thresholds."
   }
 }
