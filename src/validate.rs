@@ -967,7 +967,9 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
                 "at_frames" => {}
                 "bone_speed_above" => {
                     let th = trig["threshold"].f().map_err(|_| {
-                        format!("shot.{field}[{i}].trigger.threshold: required for bone_speed_above")
+                        format!(
+                            "shot.{field}[{i}].trigger.threshold: required for bone_speed_above"
+                        )
                     })?;
                     if !th.is_finite() || th <= 0.0 {
                         return fail("bone_speed_above threshold must be positive");

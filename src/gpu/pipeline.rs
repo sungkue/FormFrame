@@ -1014,6 +1014,20 @@ struct UploadedInstanceGroup {
     shadow_spheres: Vec<[f32; 4]>,
 }
 
+/// What the volumetric sky texture holds: the first bake fills the whole equirect, later bakes only
+/// the region a view sees, so a new view direction redraws it.
+#[derive(Clone, Copy, PartialEq)]
+enum VolSky {
+    Unbaked,
+    Full {
+        origin: [f32; 3],
+    },
+    Region {
+        origin: [f32; 3],
+        view: ([f64; 3], f64),
+    },
+}
+
 struct ActiveShot {
     setup: Arc<GpuShotSetup>,
     meshes: Vec<UploadedMesh>,
@@ -1026,9 +1040,7 @@ struct ActiveShot {
     env_tex: GLuint,
     vol_sky_fbo: GLuint,
     vol_sky_tex: GLuint,
-    vol_sky_origin: Option<[f32; 3]>,
-    vol_sky_view: Option<([f64; 3], f64)>,
-    vol_sky_full: bool,
+    vol_sky: VolSky,
     cloud_noise_tex: GLuint,
     last_lights: Option<GpuLightsConfig>,
     env_max_lod: f32,
@@ -1860,9 +1872,7 @@ impl WorkerState {
             env_tex,
             vol_sky_fbo,
             vol_sky_tex,
-            vol_sky_origin: None,
-            vol_sky_view: None,
-            vol_sky_full: false,
+            vol_sky: VolSky::Unbaked,
             cloud_noise_tex,
             last_lights: None,
             env_max_lod: 0.0,

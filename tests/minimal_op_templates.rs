@@ -110,12 +110,12 @@ fn lightweight_minimal_templates_execute() {
     let mut batch = formframe::discovery::template(Some("batch"), true).unwrap();
     required_only("batch", &mut batch);
     batch["root_dir"] = st(&batch_dir.to_string_lossy());
-    if let J::Arr(actions) = &mut batch["actions"] {
-        if let J::Arr(steps) = &mut actions[0]["steps"] {
-            steps[0]["model"] = st(&model.to_string_lossy());
-            if let J::Obj(fields) = &mut steps[0] {
-                fields.remove("compact");
-            }
+    if let J::Arr(actions) = &mut batch["actions"]
+        && let J::Arr(steps) = &mut actions[0]["steps"]
+    {
+        steps[0]["model"] = st(&model.to_string_lossy());
+        if let J::Obj(fields) = &mut steps[0] {
+            fields.remove("compact");
         }
     }
     common::run_json(&batch.dump());

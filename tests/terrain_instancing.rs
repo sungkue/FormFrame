@@ -308,8 +308,10 @@ fn terrain_casts_directional_shadows_on_gpu() {
         }
         masks.push(
             frames[0]
-                .chunks_exact(3)
-                .zip(frames[1].chunks_exact(3))
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(frames[1].as_chunks::<3>().0)
                 .map(|(off, on)| {
                     off.iter()
                         .zip(on)
@@ -379,8 +381,10 @@ fn instances_cast_local_shadows_on_gpu() {
         frames.push(decode_png_rgb24(&image));
     }
     let darkened = frames[0]
-        .chunks_exact(3)
-        .zip(frames[1].chunks_exact(3))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(frames[1].as_chunks::<3>().0)
         .filter(|(off, on)| {
             off.iter()
                 .zip(*on)
@@ -409,11 +413,18 @@ fn procedural_override_color_is_visible_on_cpu_and_gpu() {
     let model = glb.to_string_lossy().replace('\\', "\\\\");
     let gpu = has_gpu(tmp.path(), &model);
     for shader in ["terrain", "weathered_wall"] {
-        for renderer in if gpu { &["cpu", "gpu"][..] } else { &["cpu"][..] } {
+        for renderer in if gpu {
+            &["cpu", "gpu"][..]
+        } else {
+            &["cpu"][..]
+        } {
             let mut means = Vec::new();
             for (name, color) in [("green", "[0.08,0.65,0.08]"), ("blue", "[0.08,0.08,0.65]")] {
                 let path = tmp.path().join(format!("{shader}_{renderer}_{name}.png"));
-                let out = run_json(&format!(r#"{{"op":"shot","model":"{model}","renderer":"{renderer}","frame":0,"width":96,"height":96,"floor":false,"quality":"fast","camera":{{"pos":[0,5,5],"target":[0,0,0],"fov_deg":45}},"material_overrides":[{{"match":"ground","shader":"{shader}","color":{color},"secondary_color":[0.4,0.2,0.1]}}],"output":"{}"}}"#, path.to_string_lossy().replace('\\', "\\\\")));
+                let out = run_json(&format!(
+                    r#"{{"op":"shot","model":"{model}","renderer":"{renderer}","frame":0,"width":96,"height":96,"floor":false,"quality":"fast","camera":{{"pos":[0,5,5],"target":[0,0,0],"fov_deg":45}},"material_overrides":[{{"match":"ground","shader":"{shader}","color":{color},"secondary_color":[0.4,0.2,0.1]}}],"output":"{}"}}"#,
+                    path.to_string_lossy().replace('\\', "\\\\")
+                ));
                 assert_eq!(extract_str(&out, "renderer"), Some(*renderer));
                 let rgb = decode_png_rgb24(&path);
                 let mut sum = [0u64; 3];
@@ -427,8 +438,14 @@ fn procedural_override_color_is_visible_on_cpu_and_gpu() {
                 means.push(sum);
             }
             let threshold = if shader == "terrain" { 20 } else { 2 };
-            assert!(means[0][1] > means[1][1] + threshold * 24 * 24, "{shader} {renderer}: {means:?}");
-            assert!(means[1][2] > means[0][2] + threshold * 24 * 24, "{shader} {renderer}: {means:?}");
+            assert!(
+                means[0][1] > means[1][1] + threshold * 24 * 24,
+                "{shader} {renderer}: {means:?}"
+            );
+            assert!(
+                means[1][2] > means[0][2] + threshold * 24 * 24,
+                "{shader} {renderer}: {means:?}"
+            );
         }
     }
 }
@@ -446,11 +463,18 @@ fn terrain_secondary_color_is_visible_on_flat_ground_cpu_and_gpu() {
     fs::write(&glb, b.build()).unwrap();
     let model = glb.to_string_lossy().replace('\\', "\\\\");
     let gpu = has_gpu(tmp.path(), &model);
-    for renderer in if gpu { &["cpu", "gpu"][..] } else { &["cpu"][..] } {
+    for renderer in if gpu {
+        &["cpu", "gpu"][..]
+    } else {
+        &["cpu"][..]
+    } {
         let mut means = Vec::new();
         for (name, color) in [("red", "[0.65,0.08,0.08]"), ("blue", "[0.08,0.08,0.65]")] {
             let path = tmp.path().join(format!("{renderer}_{name}.png"));
-            let out = run_json(&format!(r#"{{"op":"shot","model":"{model}","renderer":"{renderer}","frame":0,"width":96,"height":96,"floor":false,"quality":"fast","camera":{{"pos":[0,5,5],"target":[0,0,0],"fov_deg":45}},"material_overrides":[{{"match":"ground","shader":"terrain","color":[0.08,0.65,0.08],"secondary_color":{color},"dado_height":20}}],"output":"{}"}}"#, path.to_string_lossy().replace('\\', "\\\\")));
+            let out = run_json(&format!(
+                r#"{{"op":"shot","model":"{model}","renderer":"{renderer}","frame":0,"width":96,"height":96,"floor":false,"quality":"fast","camera":{{"pos":[0,5,5],"target":[0,0,0],"fov_deg":45}},"material_overrides":[{{"match":"ground","shader":"terrain","color":[0.08,0.65,0.08],"secondary_color":{color},"dado_height":20}}],"output":"{}"}}"#,
+                path.to_string_lossy().replace('\\', "\\\\")
+            ));
             assert_eq!(extract_str(&out, "renderer"), Some(*renderer));
             let rgb = decode_png_rgb24(&path);
             let mut sum = [0u64; 3];
@@ -463,7 +487,13 @@ fn terrain_secondary_color_is_visible_on_flat_ground_cpu_and_gpu() {
             }
             means.push(sum);
         }
-        assert!(means[0][0] > means[1][0] + 2 * 24 * 24, "{renderer}: {means:?}");
-        assert!(means[1][2] > means[0][2] + 2 * 24 * 24, "{renderer}: {means:?}");
+        assert!(
+            means[0][0] > means[1][0] + 2 * 24 * 24,
+            "{renderer}: {means:?}"
+        );
+        assert!(
+            means[1][2] > means[0][2] + 2 * 24 * 24,
+            "{renderer}: {means:?}"
+        );
     }
 }

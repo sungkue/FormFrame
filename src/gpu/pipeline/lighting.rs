@@ -349,8 +349,11 @@ pub(super) fn shadow_layer_starts(lights: &[GpuLocalLightConfig], pbr: bool) -> 
         .collect()
 }
 
+/// A local light's shadow layers: (start layer or -1, is-point, size scale).
+type ShadowStart = (i32, f32, f32);
+
 /// 4. Local Shadow Map Array (`MAX_SHADOW_LAYERS` layers, `shadow_starts` from
-/// `shadow_layer_starts`); returns the layers and each light's (start layer, is-point, size scale).
+/// `shadow_layer_starts`); returns the layers and each light's `ShadowStart`.
 pub(super) fn local_shadow_pass(
     gl: &Gl,
     progs: &mut Programs,
@@ -359,7 +362,7 @@ pub(super) fn local_shadow_pass(
     input: &GpuFrameInput,
     slots: &mut StreamSlots,
     shadow_starts: &[Option<usize>],
-) -> R<(LocalShadowLayers, Vec<(i32, f32, f32)>)> {
+) -> R<(LocalShadowLayers, Vec<ShadowStart>)> {
     let film = &shot.setup.film;
     let casters = shadow_casters(shot, input);
     let inst_prog = if film.pbr && !casters.instances.is_empty() {
@@ -547,7 +550,7 @@ pub(super) fn local_shadow_pass(
 
 pub(super) fn local_light_uniforms(
     input: &GpuFrameInput,
-    ll_shadow_start: &[(i32, f32, f32)],
+    ll_shadow_start: &[ShadowStart],
 ) -> LocalLightUniforms {
     let num_local = input.local_lights.len().min(shaders::MAX_LOCAL_LIGHTS);
     let mut ll_pos_range = Vec::with_capacity(num_local);

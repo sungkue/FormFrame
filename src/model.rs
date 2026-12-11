@@ -1166,7 +1166,10 @@ impl Clip {
     }
     /// The rate the clip's `formframe_qa` declares.
     fn declared_fps(&self) -> Option<f64> {
-        self.qa["fps"].f().ok().filter(|fps| (1.0..=240.0).contains(fps))
+        self.qa["fps"]
+            .f()
+            .ok()
+            .filter(|fps| (1.0..=240.0).contains(fps))
     }
 
     pub(crate) fn source_fps(&self) -> Option<f64> {

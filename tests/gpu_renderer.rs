@@ -557,7 +557,8 @@ fn normal_mapped_grazing_surface_faces_view_in_normal_pass() {
         let output = tmp.path().join(format!("{renderer}.png"));
         let receipt = run_json_no_autotune(&format!(
             r#"{{"op":"shot","model":"{}","renderer":"{renderer}","frame":0,"width":160,"height":160,"floor":false,"shadows":false,"camera":{{"pos":[2.5,0.9,0.3],"target":[0.0,0.9,0.0],"fov_deg":55}},"passes":["rgb","normal"],"output":"{}"}}"#,
-            esc_path(&model), esc_path(&output)
+            esc_path(&model),
+            esc_path(&output)
         ));
         eprintln!(
             "grazing normal renderer: {:?}",
@@ -567,8 +568,8 @@ fn normal_mapped_grazing_surface_faces_view_in_normal_pass() {
         let focal = 80.0 / (55.0_f64.to_radians() * 0.5).tan();
         let mut visible = 0;
         let mut backwards = 0;
-        for (i, p) in normals.chunks_exact(3).enumerate() {
-            if p == [0, 0, 0] {
+        for (i, p) in normals.as_chunks::<3>().0.iter().enumerate() {
+            if *p == [0, 0, 0] {
                 continue;
             }
             visible += 1;
@@ -580,7 +581,10 @@ fn normal_mapped_grazing_surface_faces_view_in_normal_pass() {
                 backwards += 1;
             }
         }
-        assert!(visible > 100, "surface did not cover enough pixels: {visible}");
+        assert!(
+            visible > 100,
+            "surface did not cover enough pixels: {visible}"
+        );
         assert_eq!(
             backwards, 0,
             "{renderer}: {backwards} normals face away from the viewer"

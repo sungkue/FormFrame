@@ -957,7 +957,11 @@ impl Frame {
                             }
                         };
                         if !blend && !self.normals.is_empty() {
-                            let n = if !film.pbr && normal.2 < 0. { -normal } else { normal };
+                            let n = if !film.pbr && normal.2 < 0. {
+                                -normal
+                            } else {
+                                normal
+                            };
                             self.normals[i] = n.a().map(|v| (127. * v).round() as i8)
                         }
                         if !blend && !self.ssr_surf.is_empty() {
@@ -973,7 +977,11 @@ impl Frame {
                             self.hero_mask[i] = u8::from(node_offset == self.hero_offset);
                         }
                         if !blend && !self.diag_n.is_empty() {
-                            let n_f = if !film.pbr && normal.2 < 0.0 { -normal } else { normal };
+                            let n_f = if !film.pbr && normal.2 < 0.0 {
+                                -normal
+                            } else {
+                                normal
+                            };
                             self.diag_n[i] = [n_f.0 as f32, n_f.1 as f32, n_f.2 as f32];
                         }
                         if !blend {
@@ -2674,7 +2682,11 @@ impl Frame {
                 };
 
                 if let Some(ns_buf) = sw.normals.as_deref_mut() {
-                    let n = if !film.pbr && normal.2 < 0. { -normal } else { normal };
+                    let n = if !film.pbr && normal.2 < 0. {
+                        -normal
+                    } else {
+                        normal
+                    };
                     ns_buf[li] = n.a().map(|v| (127. * v).round() as i8);
                 }
                 if let Some(ssr_buf) = sw.ssr_surf.as_deref_mut() {
@@ -2693,7 +2705,11 @@ impl Frame {
                     s_buf[li] = g.slot;
                 }
                 if let Some(dn_buf) = sw.diag_n.as_deref_mut() {
-                    let n_f = if !film.pbr && normal.2 < 0.0 { -normal } else { normal };
+                    let n_f = if !film.pbr && normal.2 < 0.0 {
+                        -normal
+                    } else {
+                        normal
+                    };
                     dn_buf[li] = [n_f.0 as f32, n_f.1 as f32, n_f.2 as f32];
                 }
                 if let Some(dc_buf) = sw.diag_curv.as_deref_mut() {

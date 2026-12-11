@@ -24501,25 +24501,25 @@
           "description": "In a shot the sun replaces the built-in rig's key light under light_keys: direction toward the sun, the transmittance colour, this intensity, default 2.4."
         },
         "haze_density": {
-          "description": "Extinction per metre of camera depth, default 0.00036. Per pixel, fog = 1 - exp(-min((haze_density + height fog density) x depth, 8)); a scene whose far depth passes optical depth 8 is reported in adjusted (atmosphere, optical_depth_cap).",
+          "description": "Haze extinction per metre of camera depth at sea level, default 0.00036. Per pixel, fog = 1 - exp(-min((haze_density x rho + height fog density) x depth, 8)), where rho is the mean of 0.35 exp(-h/8000) + 0.65 exp(-h/1200) over altitudes h between the observer and the surface; a scene whose far depth passes optical depth 8 is reported in adjusted (atmosphere, optical_depth_cap).",
           "type": "number",
           "minimum": 0
         },
         "height_fog_density": {
           "title": "Fog extinction per metre at/below the base",
-          "description": "Extinction per metre of camera depth at and below height_fog_base_y, default 0.0005.",
+          "description": "Extinction per metre of camera depth where the surface altitude is at or below height_fog_base_y, default 0.0005.",
           "type": "number",
           "minimum": 0
         },
         "height_fog_falloff": {
           "title": "Fog density decay per metre above the base",
-          "description": "Per metre: density decays as exp(-(y - height_fog_base_y) x falloff) above the base, default 0.03.",
+          "description": "Per metre: density decays as exp(-(altitude - height_fog_base_y) x falloff) above the base, where a surface's altitude is altitude_m + its world Y; default 0.03.",
           "type": "number",
           "minimum": 0.001,
           "maximum": 2
         },
         "height_fog_base_y": {
-          "description": "World Y in metres of the fog base (full density at and below it), default 0.",
+          "description": "Altitude in metres of the fog base (full density at and below it), default 0. Altitude is altitude_m + world Y, so with altitude_m 0 it is world Y; to keep fog on the ground at altitude_m A, set it near A.",
           "type": "number"
         },
         "volumetric_scatter": {
@@ -24601,7 +24601,7 @@
           "type": "object",
           "properties": {
             "preset": {
-              "description": "Base parameter set; valley if omitted; dunes adds ripple relief.",
+              "description": "Base parameter set and relief shape; valley if omitted. alpine: warped ridged peaks; canyon: a winding river channel between terraced cliffs and two mesas; valley: a winding valley floor between ridged walls; dunes: parallel wavy dune ridges (long windward rise, steep lee face).",
               "enum": [
                 "alpine",
                 "canyon",
