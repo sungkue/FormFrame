@@ -1530,7 +1530,12 @@ fn hidden_default<'a>(node: &'a J, defs: &'a J, gist: &str) -> Option<&'a str> {
             // drop a trailing aside: `5% of the bounds diagonal (a miss falls back ..)`
             let v = rest.split(" (").next().unwrap_or(rest);
             // `default none: v = ..` -> `none`
-            let v = v.split(": ").next().unwrap_or(v).trim().trim_end_matches('.');
+            let v = v
+                .split(": ")
+                .next()
+                .unwrap_or(v)
+                .trim()
+                .trim_end_matches('.');
             // `(.., default 0.70)`: the clause closes a parenthesis the value did not open
             Some(match v.strip_suffix(')') {
                 Some(inner) if !inner.contains('(') => inner,
@@ -1764,24 +1769,32 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             }
         });
     }
-    let most = found.values().map(|e| e.0).chain(op_rows.iter().map(|r| r.0)).max().unwrap_or(0);
+    let most = found
+        .values()
+        .map(|e| e.0)
+        .chain(op_rows.iter().map(|r| r.0))
+        .max()
+        .unwrap_or(0);
     // one word of three is noise (`tile grid montage` -> any tile field): no answer beats a wrong one
     let best = if most * 2 >= query.len() { most } else { 0 };
     op_rows.retain(|r| r.0 == best);
     let mut rows: Vec<_> = found.into_iter().filter(|(_, e)| e.0 == best).collect();
     rows.sort_by(|((pa, _), a), ((pb, _), b)| (a.1, pa.len(), pa).cmp(&(b.1, pb.len(), pb)));
     let total = rows.len();
-    let fields = rows.into_iter().take(limit).map(|((path, line), (_, _, by, why))| {
-        let line = match why {
-            Some(w) => format!("{line} | matched: {w}"),
-            None => line,
-        };
-        obj([
-            ("ops", arr(by.into_iter().map(st))),
-            ("path", st(&path)),
-            ("line", st(&line)),
-        ])
-    });
+    let fields = rows
+        .into_iter()
+        .take(limit)
+        .map(|((path, line), (_, _, by, why))| {
+            let line = match why {
+                Some(w) => format!("{line} | matched: {w}"),
+                None => line,
+            };
+            obj([
+                ("ops", arr(by.into_iter().map(st))),
+                ("path", st(&path)),
+                ("line", st(&line)),
+            ])
+        });
     let more = if best == 0 {
         "no match; browse instead: formframe tool index --json"
     } else {
@@ -1795,7 +1808,10 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         ("more", st(more)),
     ]);
     if best > 0 && best < query.len() {
-        out["partial"] = st(&format!("no row holds every word; these hold {best} of {}", query.len()));
+        out["partial"] = st(&format!(
+            "no row holds every word; these hold {best} of {}",
+            query.len()
+        ));
     }
     Ok(out)
 }

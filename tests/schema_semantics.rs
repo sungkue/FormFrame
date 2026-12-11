@@ -90,9 +90,7 @@ const UNIT_WORDS: &[&str] = &[
 ];
 /// Fields of the 6-DOF solver defs, owned by the sixdof work; shrink-only (each entry must still
 /// lack a unit, so a documented one has to leave the list).
-const PENDING: &[&str] = &[
-    "solver_6dof.mu_roll",
-];
+const PENDING: &[&str] = &["solver_6dof.mu_roll"];
 
 fn resolved(v: &J) -> &J {
     v["$ref"]
@@ -309,7 +307,11 @@ fn every_op_and_input_field_has_a_gist() {
     use formframe::discovery::{describe_op_brief, domain, index};
     fn walk(op: &str, prefix: &str, fields: &J, missing: &mut Vec<String>) {
         for (k, line) in fields.obj().unwrap() {
-            let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
             let line = line.s().unwrap_or("");
             if !line.contains(" | ") && path != "op" {
                 missing.push(format!("{op}.{path}"));
