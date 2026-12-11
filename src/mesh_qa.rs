@@ -1,5 +1,5 @@
 use crate::{
-    R, fail,
+    R,
     json::*,
     math::V,
     mesh_health::{analyze_model, tri_aspect_ratio, tri_min_angle_rad},
@@ -63,7 +63,24 @@ struct WeldedAnalysis {
     tri_edges: Vec<[Option<usize>; 3]>,
 }
 
-fn analyze_welded(m: &Model, world: &World, razor_angle_deg: f64) -> WeldedAnalysis {
+/// Bevel-strip exemption of the razor classification (request `thresholds.bevel_max_deg`,
+/// `thresholds.bevel_strip_width_diag`).
+#[derive(Clone, Copy)]
+struct Bevel {
+    max_deg: f64,
+    strip_width_diag: f64,
+}
+const BEVEL: Bevel = Bevel {
+    max_deg: 55.0,
+    strip_width_diag: 0.14,
+};
+
+fn analyze_welded(
+    m: &Model,
+    world: &World,
+    razor_angle_deg: f64,
+    bevel: Bevel,
+) -> WeldedAnalysis {
     let mut positions = Vec::with_capacity(m.meshes.len());
     let mut normals = Vec::with_capacity(m.meshes.len());
     let mut lo = [f64::INFINITY; 3];
@@ -195,10 +212,11 @@ fn analyze_welded(m: &Model, world: &World, razor_angle_deg: f64) -> WeldedAnaly
     }
 
     // Second pass: classify razor edges vs smooth bevel strip folds.
-    // An edge with dihedral >= razor_angle_deg is razor UNLESS theta < 55 deg AND
-    // at least one incident face is a narrow bevel strip (min_alt < 0.14*diag and < 0.45*len)
-    // whose other edge on that face (or across a coplanar diagonal on a quad bevel strip)
-    // is also a same-sign fold (10..55 deg).
+    // An edge with dihedral >= razor_angle_deg is razor UNLESS theta < bevel.max_deg AND
+    // at least one incident face is a narrow bevel strip
+    // (min_alt < bevel.strip_width_diag*diag and < 0.45*len) whose other edge on that face
+    // (or across a coplanar diagonal on a quad bevel strip) is also a same-sign fold
+    // (10..bevel.max_deg deg).
     let edge_meta: Vec<(f64, f64, usize, usize)> = edges
         .iter()
         .map(|e| (e.angle_deg, e.signed_sign, e.f0, e.f1))
@@ -209,7 +227,7 @@ fn analyze_welded(m: &Model, world: &World, razor_angle_deg: f64) -> WeldedAnaly
             continue;
         }
         let mut part_of_bevel_strip = false;
-        if edge.angle_deg < 55.0 {
+        if edge.angle_deg < bevel.max_deg {
             for fi in [edge.f0, edge.f1] {
                 let face = &tris[fi];
                 let alt_f = if edge.len > 1e-12 {
@@ -217,20 +235,26 @@ fn analyze_welded(m: &Model, world: &World, razor_angle_deg: f64) -> WeldedAnaly
                 } else {
                     0.0
                 };
-                if alt_f > 0.0 && alt_f < 0.14 * diag && alt_f < 0.45 * edge.len {
+                if alt_f > 0.0
+                    && alt_f < bevel.strip_width_diag * diag
+                    && alt_f < 0.45 * edge.len
+                {
                     let has_partner = tri_edges[fi].iter().flatten().any(|&oei| {
                         if oei == ei {
                             return false;
                         }
                         let (oa, osign, of0, of1) = edge_meta[oei];
-                        if osign == edge.signed_sign && oa >= 10.0 && oa < 55.0 {
+                        if osign == edge.signed_sign && oa >= 10.0 && oa < bevel.max_deg {
                             return true;
                         }
                         if oa < 5.0 {
                             let adj_f = if of0 == fi { of1 } else { of0 };
                             return tri_edges[adj_f].iter().flatten().any(|&nei| {
                                 let (na, nsign, _, _) = edge_meta[nei];
-                                nei != oei && nsign == edge.signed_sign && na >= 10.0 && na < 55.0
+                                nei != oei
+                                    && nsign == edge.signed_sign
+                                    && na >= 10.0
+                                    && na < bevel.max_deg
                             });
                         }
                         false
@@ -271,7 +295,7 @@ pub(crate) fn vertex_curvature_markers(
     world: &World,
     razor_angle_deg: f64,
 ) -> (Vec<Vec<f32>>, Vec<Vec<u8>>) {
-    let wa = analyze_welded(m, world, razor_angle_deg);
+    let wa = analyze_welded(m, world, razor_angle_deg, BEVEL);
     let mut w_sum = vec![0.0f64; wa.welded_pos.len()];
     let mut w_weight = vec![0.0f64; wa.welded_pos.len()];
     let mut w_razor_ang = vec![0.0f64; wa.welded_pos.len()];
@@ -326,7 +350,7 @@ pub(crate) fn vertex_curvature_markers(
 /// Pure signed mean curvature in `[-1.0, 1.0]` per vertex for high-to-low `bake-maps`
 /// (`0.0` flat, `> 0.0` convex bevels, `< 0.0` concave grooves/crevices).
 pub(crate) fn signed_vertex_curvature(m: &Model, world: &World) -> Vec<Vec<f32>> {
-    let wa = analyze_welded(m, world, 179.0);
+    let wa = analyze_welded(m, world, 179.0, BEVEL);
     let mut w_sum = vec![0.0f64; wa.welded_pos.len()];
     let mut w_weight = vec![0.0f64; wa.welded_pos.len()];
     for e in &wa.edges {
@@ -404,30 +428,61 @@ fn part_name(m: &Model, mesh_idx: usize) -> String {
     }
 }
 
+/// The checks a mesh-qa verdict is made of, in report order.
+#[derive(Clone, Copy)]
+enum Check {
+    NonManifold,
+    DegenerateFaces,
+    FloatingIslands,
+    SliverFaces,
+    CurvatureSpike,
+    TooFlat,
+    RazorEdges,
+    ShadingPinch,
+    NoisyOverdetail,
+    NotWatertight,
+    UvOverlap,
+    TexelDensityCv,
+}
+
+impl Check {
+    fn code(self) -> &'static str {
+        match self {
+            Check::NonManifold => "NON_MANIFOLD",
+            Check::DegenerateFaces => "DEGENERATE_FACES",
+            Check::FloatingIslands => "FLOATING_ISLANDS",
+            Check::SliverFaces => "SLIVER_FACES",
+            Check::CurvatureSpike => "CURVATURE_SPIKE",
+            Check::TooFlat => "TOO_FLAT",
+            Check::RazorEdges => "RAZOR_EDGES",
+            Check::ShadingPinch => "SHADING_PINCH",
+            Check::NoisyOverdetail => "NOISY_OVERDETAIL",
+            Check::NotWatertight => "NOT_WATERTIGHT",
+            Check::UvOverlap => "UV_OVERLAP",
+            Check::TexelDensityCv => "TEXEL_DENSITY_CV",
+        }
+    }
+}
+
 pub fn execute(m: &Model, j: &J) -> R<J> {
     let style = j["style"].s().unwrap_or("hard_surface");
-    if !matches!(style, "hard_surface" | "organic" | "stylized") {
-        return fail("mesh-qa style must be hard_surface, organic, or stylized");
-    }
-    let stage = if j["stage"] != J::Null {
-        let s = j["stage"].u()?;
-        if !(1..=4).contains(&s) {
-            return fail("mesh-qa stage must be 1..=4");
-        }
-        Some(s)
-    } else {
+    let stage = if j["stage"] == J::Null {
         None
+    } else {
+        Some(j["stage"].u()?)
     };
+    let th = &j["thresholds"];
     let default_razor = if style == "organic" { 45.0 } else { 35.0 };
     let razor_angle_deg = j["razor_angle_deg"].opt_f(default_razor)?;
-    if !(1.0..=179.0).contains(&razor_angle_deg) {
-        return fail("razor_angle_deg must be in 1..=179");
-    }
+    let bevel = Bevel {
+        max_deg: th["bevel_max_deg"].opt_f(BEVEL.max_deg)?,
+        strip_width_diag: th["bevel_strip_width_diag"].opt_f(BEVEL.strip_width_diag)?,
+    };
     let compact = j["compact"] == J::Bool(true);
 
     let health = analyze_model(m);
     let world = m.world(&m.rest);
-    let wa = analyze_welded(m, &world, razor_angle_deg);
+    let wa = analyze_welded(m, &world, razor_angle_deg, bevel);
 
     // 1. Disconnected parts & floating islands over welded vertices/triangles
     let mut adj = vec![Vec::<usize>::new(); wa.tris.len()];
@@ -449,6 +504,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
 
     struct Comp {
+        tris: usize,
         area: f64,
         diag: f64,
         lo: [f64; 3],
@@ -463,11 +519,13 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         seen_tri[start] = true;
         q.push_back(start);
+        let mut tris = 0usize;
         let mut area = 0.0;
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         while let Some(cur) = q.pop_front() {
             let tri = &wa.tris[cur];
+            tris += 1;
             area += tri.area;
             for &vi in &tri.orig {
                 let p = wa.positions[tri.mesh_idx][vi].a();
@@ -485,6 +543,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         let diag_c = (V::from(hi) - V::from(lo)).len();
         comps.push(Comp {
+            tris,
             area,
             diag: diag_c,
             lo,
@@ -499,23 +558,51 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             .then_with(|| a.lo[2].total_cmp(&b.lo[2]))
     });
     let total_area: f64 = comps.iter().map(|c| c.area).sum();
-    let mut floating_aabbs = Vec::new();
-    if let Some(main) = comps.first() {
-        for c in comps.iter().skip(1) {
-            let dist = aabb_dist(c.lo, c.hi, main.lo, main.hi);
-            if c.diag < 0.08 * main.diag.max(1e-6)
-                && c.area < 0.015 * total_area.max(1e-12)
-                && dist > 0.005 * wa.diag
-            {
-                floating_aabbs.push((c.area, c.lo, c.hi));
-            }
-        }
-    }
-    let floating_count = floating_aabbs.len();
-    let floating_json: Vec<J> = floating_aabbs
-        .into_iter()
-        .take(8)
-        .map(|(_, lo, hi)| aabb_json(lo, hi))
+    // One measured row per component (comps[0] is the largest); rows are listed up to
+    // max_components, so the nearest-gap scan costs max_components x components.
+    let max_components = j["max_components"].opt_u(16)?;
+    let row = |i: usize| {
+        let (c, main) = (&comps[i], &comps[0]);
+        let gap_nearest = comps
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| k != i)
+            .map(|(_, o)| aabb_dist(c.lo, c.hi, o.lo, o.hi))
+            .reduce(f64::min);
+        arr([
+            num(c.tris),
+            J::Num(round4(c.area / total_area.max(1e-12))),
+            J::Num(round4(c.diag / main.diag.max(1e-6))),
+            J::Num(round4(aabb_dist(c.lo, c.hi, main.lo, main.hi) / wa.diag)),
+            gap_nearest.map_or(J::Null, |g| J::Num(round4(g / wa.diag))),
+        ])
+    };
+    let components_json = obj([
+        (
+            "cols",
+            arr([
+                "triangles",
+                "area_ratio",
+                "diag_ratio",
+                "aabb_gap_main_diag",
+                "aabb_gap_nearest_diag",
+            ]
+            .map(st)),
+        ),
+        ("rows", arr((0..comps.len()).take(max_components).map(&row))),
+    ]);
+    // The floating-island classification a verdict judges (thresholds floating_*), as indices
+    // into comps.
+    let floating_diag_ratio = th["floating_diag_ratio"].opt_f(0.08)?;
+    let floating_area_ratio = th["floating_area_ratio"].opt_f(0.015)?;
+    let floating_gap_diag = th["floating_gap_diag"].opt_f(0.005)?;
+    let floating: Vec<usize> = (1..comps.len())
+        .filter(|&i| {
+            let (c, main) = (&comps[i], &comps[0]);
+            c.diag < floating_diag_ratio * main.diag.max(1e-6)
+                && c.area < floating_area_ratio * total_area.max(1e-12)
+                && aabb_dist(c.lo, c.hi, main.lo, main.hi) > floating_gap_diag * wa.diag
+        })
         .collect();
 
     // 2. Edge Finish: razor vs beveled + worst razor spans (connected razor chains per mesh)
@@ -672,8 +759,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             }
         }
     }
-    // Cluster pinch hits spatially per mesh using grid cells of size 0.08 * diag
-    let pinch_cell = (wa.diag * 0.08).max(1e-4);
+    // Cluster pinch hits spatially per mesh using grid cells of size pinch_cell_diag * diag
+    let pinch_cell = (wa.diag * th["pinch_cell_diag"].opt_f(0.08)?).max(1e-4);
     #[derive(Clone)]
     struct PinchRegion {
         part: String,
@@ -897,7 +984,10 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         })
         .collect();
 
-    // 4. Detail Hierarchy (Rest : Secondary : Micro targeting 70 : 20 : 10)
+    // 4. Detail Hierarchy (Rest : Secondary : Micro area shares)
+    let rest_deg = th["rest_dihedral_deg"].opt_f(8.0)?;
+    let secondary_deg = th["secondary_dihedral_deg"].opt_f(28.0)?;
+    let secondary_size = th["secondary_face_size_diag"].opt_f(0.04)?;
     let mut rest_area = 0.0;
     let mut sec_area = 0.0;
     let mut micro_area = 0.0;
@@ -911,9 +1001,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             .map(|&ei| wa.edges[ei].angle_deg)
             .fold(0.0, f64::max);
         let tri_scale = tri.area.sqrt();
-        if max_dih < 8.0 {
+        if max_dih < rest_deg {
             rest_area += tri.area;
-        } else if max_dih < 28.0 || tri_scale >= 0.04 * wa.diag {
+        } else if max_dih < secondary_deg || tri_scale >= secondary_size * wa.diag {
             sec_area += tri.area;
         } else {
             micro_area += tri.area;
@@ -923,13 +1013,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let rest_pct = 100.0 * rest_area / hier_total;
     let secondary_pct = 100.0 * sec_area / hier_total;
     let micro_pct = 100.0 * micro_area / hier_total;
-    let hier_status = if secondary_pct + micro_pct < 5.0 {
-        "too_flat"
-    } else if rest_pct < 45.0 {
-        "noisy_overdetail"
-    } else {
-        "balanced"
-    };
 
     // 5. UV QA (if present)
     let uv_qa = if health.has_uv {
@@ -973,236 +1056,83 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         None
     };
 
-    // 6. Stage Gates & Non-destructive Suggested Patches
-    let mut failed_checks = Vec::<&'static str>::new();
-    let mut suggested_patches = Vec::<J>::new();
-
-    let stage_eff = stage.unwrap_or(0);
-    let razor_limit = match style {
+    // 6. Verdict, produced only when the request asks for one. A check judges when `stage`
+    // reaches it, when `thresholds` names its limit, or (gate output without stage) when it is
+    // in the stage-less gate table. The detail-share checks judge only on a caller limit.
+    let gate = crate::gate::is_gate(j);
+    let named = |keys: &[&str]| keys.iter().any(|k| th[*k] != J::Null);
+    let on = |min_stage: usize, stageless_gate: bool, keys: &[&str]| {
+        named(keys) || stage.map_or(gate && stageless_gate, |s| s >= min_stage)
+    };
+    let razor_default = match style {
         "hard_surface" => 0.05,
         "stylized" => 0.12,
         _ => 0.15,
     };
-    let pinch_limit = if style == "stylized" { 2 } else { 0 };
-    let spike_limit = if style == "organic" { 1 } else { 2 };
-
-    // Always collect advisory patches for real defects; gate decides pass/fail against stage.
-    if health.non_manifold_edges > 0 {
-        if stage_eff >= 1 {
-            failed_checks.push("NON_MANIFOLD");
-        }
-        suggested_patches.push(obj([
-            ("check", st("NON_MANIFOLD")),
-            (
-                "part",
-                st(m.names.first().map(|s| s.as_str()).unwrap_or("root")),
-            ),
-            (
-                "action",
-                st(&format!(
-                    "Fix {} non-manifold edges (merge split edges or separate overlapping faces)",
-                    health.non_manifold_edges
-                )),
-            ),
-        ]));
+    let pinch_default = if style == "stylized" { 2.0 } else { 0.0 };
+    let spike_default = if style == "organic" { 1.0 } else { 2.0 };
+    // (check, limit it is judged against, failed)
+    let mut checks = Vec::<(Check, f64, bool)>::new();
+    let mut not_applicable = Vec::<&'static str>::new();
+    if on(1, true, &[]) {
+        checks.push((Check::NonManifold, 0.0, health.non_manifold_edges > 0));
+        checks.push((Check::DegenerateFaces, 0.0, health.degenerate_triangles > 0));
     }
-    if health.degenerate_triangles > 0 {
-        if stage_eff >= 1 {
-            failed_checks.push("DEGENERATE_FACES");
-        }
-        suggested_patches.push(obj([
-            ("check", st("DEGENERATE_FACES")),
-            (
-                "part",
-                st(m.names.first().map(|s| s.as_str()).unwrap_or("root")),
-            ),
-            (
-                "action",
-                st(&format!(
-                    "Collapse {} zero-area degenerate triangles",
-                    health.degenerate_triangles
-                )),
-            ),
-        ]));
+    if on(
+        1,
+        true,
+        &["floating_diag_ratio", "floating_area_ratio", "floating_gap_diag"],
+    ) {
+        checks.push((Check::FloatingIslands, 0.0, !floating.is_empty()));
     }
-    if floating_count > 0 {
-        if stage_eff >= 1 {
-            failed_checks.push("FLOATING_ISLANDS");
-        }
-        for (_, lo, hi) in comps
-            .iter()
-            .skip(1)
-            .filter_map(|c| {
-                let main = comps.first()?;
-                if c.diag < 0.08 * main.diag.max(1e-6)
-                    && c.area < 0.015 * total_area.max(1e-12)
-                    && aabb_dist(c.lo, c.hi, main.lo, main.hi) > 0.005 * wa.diag
-                {
-                    Some((c.area, c.lo, c.hi))
-                } else {
-                    None
+    if on(2, true, &["sliver_face_ratio"]) {
+        let lim = th["sliver_face_ratio"].opt_f(0.03)?;
+        checks.push((Check::SliverFaces, lim, sliver_face_ratio > lim));
+    }
+    if on(2, false, &["curvature_spike_count"]) {
+        let lim = th["curvature_spike_count"].opt_f(spike_default)?;
+        checks.push((Check::CurvatureSpike, lim, curvature_spikes.len() as f64 > lim));
+    }
+    if named(&["rest_pct_max"]) {
+        let lim = th["rest_pct_max"].f()?;
+        checks.push((Check::TooFlat, lim, rest_pct > lim));
+    }
+    if on(3, true, &["razor_edge_ratio"]) {
+        let lim = th["razor_edge_ratio"].opt_f(razor_default)?;
+        checks.push((Check::RazorEdges, lim, razor_edge_ratio > lim));
+    }
+    if on(3, true, &["shading_pinch_count"]) {
+        let lim = th["shading_pinch_count"].opt_f(pinch_default)?;
+        checks.push((Check::ShadingPinch, lim, shading_pinch_count as f64 > lim));
+    }
+    if named(&["rest_pct_min"]) {
+        let lim = th["rest_pct_min"].f()?;
+        checks.push((Check::NoisyOverdetail, lim, rest_pct < lim));
+    }
+    if on(4, false, &[]) {
+        checks.push((Check::NotWatertight, 0.0, !health.watertight));
+    }
+    for (check, key, default, value) in [
+        (Check::UvOverlap, "uv_overlap_ratio", 0.02, uv_qa.map(|u| u.0)),
+        (Check::TexelDensityCv, "texel_density_cv", 0.35, uv_qa.map(|u| u.1)),
+    ] {
+        if on(4, false, &[key]) {
+            match value {
+                Some(v) => {
+                    let lim = th[key].opt_f(default)?;
+                    checks.push((check, lim, v > lim));
                 }
-            })
-            .take(2)
-        {
-            suggested_patches.push(obj([
-                ("check", st("FLOATING_ISLANDS")),
-                ("part", st("disconnected_debris")),
-                ("aabb", aabb_json(lo, hi)),
-                (
-                    "action",
-                    st("Remove detached floating geometry island or weld to main body"),
-                ),
-            ]));
+                None => not_applicable.push(check.code()),
+            }
         }
     }
-
-    if (stage_eff == 0 || stage_eff >= 2) && sliver_face_ratio > 0.03 {
-        if stage_eff >= 2 {
-            failed_checks.push("SLIVER_FACES");
-        }
-        suggested_patches.push(obj([
-            ("check", st("SLIVER_FACES")),
-            (
-                "part",
-                st(m.names.first().map(|s| s.as_str()).unwrap_or("root")),
-            ),
-            (
-                "action",
-                st(&format!(
-                    "Remesh or split {} sliver triangles (aspect > 15:1 or min_angle < 5°)",
-                    sliver_face_count
-                )),
-            ),
-        ]));
-    }
-    if (stage_eff == 0 || stage_eff >= 2) && curvature_spikes.len() > spike_limit {
-        if stage_eff >= 2 {
-            failed_checks.push("CURVATURE_SPIKE");
-        }
-        if let Some(sp) = curvature_spikes.first() {
-            suggested_patches.push(obj([
-                ("check", st("CURVATURE_SPIKE")),
-                ("part", st(&sp.part)),
-                ("aabb", aabb_json(sp.lo, sp.hi)),
-                (
-                    "action",
-                    st(&format!(
-                        "Smooth abrupt radial curvature kink along {}-axis in [{:.3}, {:.3}]m",
-                        sp.axis, sp.span[0], sp.span[1]
-                    )),
-                ),
-            ]));
-        }
-    }
-    if stage_eff >= 2 && secondary_pct + micro_pct < 5.0 {
-        failed_checks.push("TOO_FLAT");
-        suggested_patches.push(obj([
-            ("check", st("TOO_FLAT")),
-            ("part", st(m.names.first().map(|s| s.as_str()).unwrap_or("root"))),
-            ("action", st("Add secondary structural breaks, chamfers, or silhouette cutouts (secondary+micro < 5%)")),
-        ]));
-    }
-
-    if (stage_eff == 0 || stage_eff >= 3) && razor_edge_ratio > razor_limit {
-        if stage_eff >= 3 {
-            failed_checks.push("RAZOR_EDGES");
-        }
-        for sp in razor_spans.iter().take(2) {
-            suggested_patches.push(obj([
-                ("check", st("RAZOR_EDGES")),
-                ("part", st(&sp.part)),
-                ("aabb", aabb_json(sp.lo, sp.hi)),
-                ("action", st(&format!(
-                    "Add 2-3 segment bevel/chamfer along un-beveled {:.1}° edge chain ({} edges)",
-                    sp.mean_dihedral_deg, sp.edge_count
-                ))),
-            ]));
-        }
-    }
-    if (stage_eff == 0 || stage_eff >= 3) && shading_pinch_count > pinch_limit {
-        if stage_eff >= 3 {
-            failed_checks.push("SHADING_PINCH");
-        }
-        if let Some(pr) = pinch_regions.first() {
-            suggested_patches.push(obj([
-                ("check", st("SHADING_PINCH")),
-                ("part", st(&pr.part)),
-                ("aabb", aabb_json(pr.lo, pr.hi)),
-                ("action", st(&format!(
-                    "Add support edge loop or clean fan poles to fix {:.1}° normal pinching across {} smooth vertices",
-                    pr.max_dev, pr.count
-                ))),
-            ]));
-        }
-    }
-    if stage_eff >= 3 && rest_pct < 45.0 {
-        failed_checks.push("NOISY_OVERDETAIL");
-        suggested_patches.push(obj([
-            ("check", st("NOISY_OVERDETAIL")),
-            ("part", st(m.names.first().map(|s| s.as_str()).unwrap_or("root"))),
-            ("action", st(&format!("Restore clean rest areas (rest surface is {:.1}%, target >= 45% around 70:20:10)", rest_pct))),
-        ]));
-    }
-
-    if stage_eff >= 4 && !health.watertight {
-        failed_checks.push("NOT_WATERTIGHT");
-        suggested_patches.push(obj([
-            ("check", st("NOT_WATERTIGHT")),
-            (
-                "part",
-                st(m.names.first().map(|s| s.as_str()).unwrap_or("root")),
-            ),
-            (
-                "action",
-                st(&format!(
-                    "Cap or bridge {} boundary edges to make mesh watertight",
-                    health.boundary_edges
-                )),
-            ),
-        ]));
-    }
-    if let Some((ov_ratio, td_cv)) = uv_qa {
-        if stage_eff >= 4 && ov_ratio > 0.02 {
-            failed_checks.push("UV_OVERLAP");
-            suggested_patches.push(obj([
-                ("check", st("UV_OVERLAP")),
-                ("part", st("uv0")),
-                (
-                    "action",
-                    st(&format!(
-                        "Repack overlapping UV islands ({:.1}% overlap)",
-                        ov_ratio * 100.0
-                    )),
-                ),
-            ]));
-        }
-        if stage_eff >= 4 && td_cv > 0.35 {
-            failed_checks.push("TEXEL_DENSITY_CV");
-            suggested_patches.push(obj([
-                ("check", st("TEXEL_DENSITY_CV")),
-                ("part", st("uv0")),
-                (
-                    "action",
-                    st(&format!(
-                        "Normalize UV island texel density (CV {:.2} > 0.35)",
-                        td_cv
-                    )),
-                ),
-            ]));
-        }
-    }
-
-    let passed = if stage.is_some() {
-        failed_checks.is_empty()
-    } else {
-        health.non_manifold_edges == 0
-            && health.degenerate_triangles == 0
-            && floating_count == 0
-            && razor_edge_ratio <= razor_limit
-            && shading_pinch_count <= pinch_limit
-            && sliver_face_ratio <= 0.03
-    };
+    let verdict = !checks.is_empty() || !not_applicable.is_empty();
+    let failed: Vec<(Check, f64)> = checks.iter().filter(|c| c.2).map(|c| (c.0, c.1)).collect();
+    let passed = failed.is_empty();
+    let floating_judged = checks
+        .iter()
+        .any(|c| matches!(c.0, Check::FloatingIslands));
+    let root = m.names.first().map(|s| s.as_str()).unwrap_or("root");
 
     let wt_str = if health.watertight {
         "ok".to_string()
@@ -1212,13 +1142,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             health.boundary_edges, health.non_manifold_edges
         )
     };
-    let status_prefix = if let Some(st_num) = stage {
-        format!("STAGE{st_num}={}", if passed { "PASS" } else { "FAIL" })
-    } else {
-        format!("MESH_QA={}", if passed { "PASS" } else { "WARN" })
-    };
-    let summary = format!(
-        "{status_prefix} WT={wt_str} RAZOR={:.1}% PINCH={} SLIVER={:.1}% HIER={:.0}/{:.0}/{:.0}",
+    let measured = format!(
+        "WT={wt_str} RAZOR={:.1}% PINCH={} SLIVER={:.1}% HIER={:.0}/{:.0}/{:.0}",
         razor_edge_ratio * 100.0,
         shading_pinch_count,
         sliver_face_ratio * 100.0,
@@ -1226,9 +1151,14 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         secondary_pct,
         micro_pct
     );
+    let word = if passed { "PASS" } else { "FAIL" };
+    let summary = match (verdict, stage) {
+        (false, _) => measured,
+        (true, Some(s)) => format!("STAGE{s}={word} {measured}"),
+        (true, None) => format!("MESH_QA={word} {measured}"),
+    };
 
-    if crate::gate::is_gate(j) {
-        let mut issues = Vec::new();
+    if gate {
         let center_of = |lo: [f64; 3], hi: [f64; 3]| {
             [
                 (lo[0] + hi[0]) * 0.5,
@@ -1237,130 +1167,90 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             ]
         };
         let main_center = comps.first().map(|c| center_of(c.lo, c.hi));
-        if health.non_manifold_edges > 0 {
-            issues.push(crate::gate::GateIssue::target(
-                "non_manifold_edges",
-                "mesh",
-                100.0 + health.non_manifold_edges as f64,
-                health.non_manifold_edges as f64,
-                0,
-                vec![0],
-                main_center,
-            ));
-        }
-        if health.degenerate_triangles > 0 {
-            issues.push(crate::gate::GateIssue::target(
-                "degenerate_faces",
-                "mesh",
-                90.0 + health.degenerate_triangles as f64,
-                health.degenerate_triangles as f64,
-                0,
-                vec![0],
-                main_center,
-            ));
-        }
-        if floating_count > 0 {
-            for c in comps.iter().skip(1) {
-                if let Some(main) = comps.first()
-                    && c.diag < 0.08 * main.diag.max(1e-6)
-                    && c.area < 0.015 * total_area.max(1e-12)
-                    && aabb_dist(c.lo, c.hi, main.lo, main.hi) > 0.005 * wa.diag
-                {
-                    issues.push(crate::gate::GateIssue::target(
-                        "floating_islands",
-                        "debris",
-                        80.0,
-                        floating_count as f64,
-                        0,
-                        vec![0],
-                        Some(center_of(c.lo, c.hi)),
-                    ));
+        let issue = |metric: &str, target: &str, severity: f64, max_val: f64, pos| {
+            crate::gate::GateIssue::target(metric, target, severity, max_val, 0, vec![0], pos)
+        };
+        let mut issues = Vec::new();
+        // A row carries its bound when its value is the judged quantity; razor, pinch and spike
+        // rows carry a per-span angle or magnitude while the bound is a mesh-wide ratio or count.
+        for &(check, lim) in &failed {
+            match check {
+                Check::NonManifold => {
+                    let n = health.non_manifold_edges as f64;
+                    issues.push(
+                        issue("non_manifold_edges", "mesh", 100.0 + n, n, main_center)
+                            .with_threshold(lim),
+                    );
                 }
-            }
-        }
-        if (stage_eff == 0 || stage_eff >= 2) && sliver_face_ratio > 0.03 {
-            issues.push(crate::gate::GateIssue::target(
-                "sliver_face_pct",
-                m.names.first().map(|s| s.as_str()).unwrap_or("root"),
-                sliver_face_ratio * 100.0 / 3.0,
-                sliver_face_ratio * 100.0,
-                0,
-                vec![0],
-                main_center,
-            ));
-        }
-        if (stage_eff == 0 || stage_eff >= 2) && curvature_spikes.len() > spike_limit {
-            for sp in &curvature_spikes {
-                issues.push(crate::gate::GateIssue::target(
-                    "curvature_spike",
-                    &sp.part,
-                    50.0 + sp.magnitude,
-                    sp.magnitude,
-                    0,
-                    vec![0],
-                    Some(center_of(sp.lo, sp.hi)),
-                ));
-            }
-        }
-        if (stage_eff == 0 || stage_eff >= 3) && razor_edge_ratio > razor_limit {
-            for sp in &razor_spans {
-                issues.push(crate::gate::GateIssue::target(
-                    "razor_edges",
-                    &sp.part,
-                    razor_edge_ratio * 100.0,
-                    sp.mean_dihedral_deg,
-                    0,
-                    vec![0],
-                    Some(center_of(sp.lo, sp.hi)),
-                ));
-            }
-        }
-        if (stage_eff == 0 || stage_eff >= 3) && shading_pinch_count > pinch_limit {
-            for pr in &pinch_regions {
-                issues.push(crate::gate::GateIssue::target(
-                    "shading_pinch_deg",
-                    &pr.part,
-                    pr.max_dev,
-                    pr.max_dev,
-                    0,
-                    vec![0],
-                    Some(center_of(pr.lo, pr.hi)),
-                ));
-            }
-        }
-        if stage_eff >= 4 && !health.watertight {
-            issues.push(crate::gate::GateIssue::target(
-                "boundary_edges",
-                m.names.first().map(|s| s.as_str()).unwrap_or("root"),
-                40.0,
-                health.boundary_edges as f64,
-                0,
-                vec![0],
-                main_center,
-            ));
-        }
-        if let Some((ov_ratio, td_cv)) = uv_qa {
-            if stage_eff >= 4 && ov_ratio > 0.02 {
-                issues.push(crate::gate::GateIssue::target(
-                    "uv_overlap_pct",
-                    "uv0",
-                    ov_ratio * 100.0,
-                    ov_ratio * 100.0,
-                    0,
-                    vec![0],
-                    main_center,
-                ));
-            }
-            if stage_eff >= 4 && td_cv > 0.35 {
-                issues.push(crate::gate::GateIssue::target(
-                    "texel_density_cv",
-                    "uv0",
-                    td_cv * 10.0,
-                    td_cv,
-                    0,
-                    vec![0],
-                    main_center,
-                ));
+                Check::DegenerateFaces => {
+                    let n = health.degenerate_triangles as f64;
+                    issues.push(
+                        issue("degenerate_faces", "mesh", 90.0 + n, n, main_center)
+                            .with_threshold(lim),
+                    );
+                }
+                Check::FloatingIslands => issues.extend(floating.iter().map(|&i| {
+                    let pos = Some(center_of(comps[i].lo, comps[i].hi));
+                    issue("floating_islands", "debris", 80.0, floating.len() as f64, pos)
+                        .with_threshold(lim)
+                })),
+                Check::SliverFaces => issues.push(
+                    issue(
+                        "sliver_face_pct",
+                        root,
+                        sliver_face_ratio * 100.0 / 3.0,
+                        sliver_face_ratio * 100.0,
+                        main_center,
+                    )
+                    .with_threshold(lim * 100.0),
+                ),
+                Check::CurvatureSpike => issues.extend(curvature_spikes.iter().map(|sp| {
+                    let pos = Some(center_of(sp.lo, sp.hi));
+                    let sev = 50.0 + sp.magnitude;
+                    issue("curvature_spike", sp.part.as_str(), sev, sp.magnitude, pos)
+                })),
+                Check::TooFlat | Check::NoisyOverdetail => issues.push(
+                    issue(
+                        "rest_pct",
+                        root,
+                        (rest_pct - lim).abs(),
+                        rest_pct,
+                        main_center,
+                    )
+                    .with_threshold(lim),
+                ),
+                Check::RazorEdges => issues.extend(razor_spans.iter().map(|sp| {
+                    let pos = Some(center_of(sp.lo, sp.hi));
+                    let sev = razor_edge_ratio * 100.0;
+                    issue("razor_edges", sp.part.as_str(), sev, sp.mean_dihedral_deg, pos)
+                })),
+                Check::ShadingPinch => issues.extend(pinch_regions.iter().map(|pr| {
+                    let pos = Some(center_of(pr.lo, pr.hi));
+                    issue("shading_pinch_deg", pr.part.as_str(), pr.max_dev, pr.max_dev, pos)
+                })),
+                Check::NotWatertight => {
+                    let n = health.boundary_edges as f64;
+                    issues.push(
+                        issue("boundary_edges", root, 40.0, n, main_center).with_threshold(lim),
+                    );
+                }
+                Check::UvOverlap => {
+                    if let Some((ov, _)) = uv_qa {
+                        let pct = ov * 100.0;
+                        issues.push(
+                            issue("uv_overlap_pct", "uv0", pct, pct, main_center)
+                                .with_threshold(lim * 100.0),
+                        );
+                    }
+                }
+                Check::TexelDensityCv => {
+                    if let Some((_, cv)) = uv_qa {
+                        issues.push(
+                            issue("texel_density_cv", "uv0", cv * 10.0, cv, main_center)
+                                .with_threshold(lim),
+                        );
+                    }
+                }
             }
         }
         let g_status = if passed {
@@ -1378,29 +1268,148 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ));
     }
 
-    if compact {
-        let mut out = obj([
-            ("ok", J::Bool(true)),
-            ("op", st("mesh-qa")),
-            ("passed", J::Bool(passed)),
-            ("summary", st(&summary)),
+    // Patches only for checks the request asked to judge and that failed.
+    let patch = |check: Check, part: &str, aabb: Option<([f64; 3], [f64; 3])>, action: String| {
+        let mut p = obj([
+            ("check", st(check.code())),
+            ("part", st(part)),
+            ("action", st(&action)),
         ]);
-        if !passed {
-            if !failed_checks.is_empty() {
-                out["failed_checks"] = arr(failed_checks.iter().map(|s| st(s)));
-            }
-            out["suggested_patches"] = arr(suggested_patches.into_iter().take(3));
+        if let Some((lo, hi)) = aabb {
+            p["aabb"] = aabb_json(lo, hi);
         }
-        return Ok(out);
+        p
+    };
+    let mut suggested_patches = Vec::<J>::new();
+    for &(check, lim) in &failed {
+        match check {
+            Check::NonManifold => suggested_patches.push(patch(
+                check,
+                root,
+                None,
+                format!(
+                    "Fix {} non-manifold edges (merge split edges or separate overlapping faces)",
+                    health.non_manifold_edges
+                ),
+            )),
+            Check::DegenerateFaces => suggested_patches.push(patch(
+                check,
+                root,
+                None,
+                format!(
+                    "Collapse {} zero-area degenerate triangles",
+                    health.degenerate_triangles
+                ),
+            )),
+            Check::FloatingIslands => {
+                suggested_patches.extend(floating.iter().take(2).map(|&i| {
+                    patch(
+                        check,
+                        "disconnected_debris",
+                        Some((comps[i].lo, comps[i].hi)),
+                        "Remove detached floating geometry island or weld to main body".into(),
+                    )
+                }))
+            }
+            Check::SliverFaces => suggested_patches.push(patch(
+                check,
+                root,
+                None,
+                format!(
+                    "Remesh or split {} sliver triangles (aspect > 15:1 or min_angle < 5°)",
+                    sliver_face_count
+                ),
+            )),
+            Check::CurvatureSpike => {
+                if let Some(sp) = curvature_spikes.first() {
+                    suggested_patches.push(patch(
+                        check,
+                        sp.part.as_str(),
+                        Some((sp.lo, sp.hi)),
+                        format!(
+                            "Smooth abrupt radial curvature kink along {}-axis in [{:.3}, {:.3}]m",
+                            sp.axis, sp.span[0], sp.span[1]
+                        ),
+                    ));
+                }
+            }
+            Check::TooFlat => suggested_patches.push(patch(
+                check,
+                root,
+                None,
+                format!(
+                    "Add secondary structural breaks, chamfers, or silhouette cutouts (rest surface is {rest_pct:.1}%, limit {lim}%)"
+                ),
+            )),
+            Check::RazorEdges => suggested_patches.extend(razor_spans.iter().take(2).map(|sp| {
+                patch(
+                    check,
+                    sp.part.as_str(),
+                    Some((sp.lo, sp.hi)),
+                    format!(
+                        "Add 2-3 segment bevel/chamfer along un-beveled {:.1}° edge chain ({} edges)",
+                        sp.mean_dihedral_deg, sp.edge_count
+                    ),
+                )
+            })),
+            Check::ShadingPinch => {
+                if let Some(pr) = pinch_regions.first() {
+                    suggested_patches.push(patch(
+                        check,
+                        pr.part.as_str(),
+                        Some((pr.lo, pr.hi)),
+                        format!(
+                            "Add support edge loop or clean fan poles to fix {:.1}° normal pinching across {} smooth vertices",
+                            pr.max_dev, pr.count
+                        ),
+                    ));
+                }
+            }
+            Check::NoisyOverdetail => suggested_patches.push(patch(
+                check,
+                root,
+                None,
+                format!(
+                    "Restore clean rest areas (rest surface is {rest_pct:.1}%, limit {lim}%)"
+                ),
+            )),
+            Check::NotWatertight => suggested_patches.push(patch(
+                check,
+                root,
+                None,
+                format!(
+                    "Cap or bridge {} boundary edges to make mesh watertight",
+                    health.boundary_edges
+                ),
+            )),
+            Check::UvOverlap => {
+                if let Some((ov, _)) = uv_qa {
+                    suggested_patches.push(patch(
+                        check,
+                        "uv0",
+                        None,
+                        format!("Repack overlapping UV islands ({:.1}% overlap)", ov * 100.0),
+                    ));
+                }
+            }
+            Check::TexelDensityCv => {
+                if let Some((_, cv)) = uv_qa {
+                    suggested_patches.push(patch(
+                        check,
+                        "uv0",
+                        None,
+                        format!("Normalize UV island texel density (CV {cv:.2} > {lim})"),
+                    ));
+                }
+            }
+        }
     }
 
+    // Compact keeps every number a verdict can be fed by; the full output adds the lists.
     let mut out = obj([
         ("ok", J::Bool(true)),
         ("op", st("mesh-qa")),
-        ("passed", J::Bool(passed)),
         ("summary", st(&summary)),
-        ("style", st(style)),
-        ("razor_angle_deg", J::Num(round2(razor_angle_deg))),
         (
             "topology",
             obj([
@@ -1409,33 +1418,19 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 ("boundary_edges", num(health.boundary_edges)),
                 ("degenerate_faces", num(health.degenerate_triangles)),
                 ("disconnected_parts", num(comps.len())),
-                (
-                    "floating_islands",
-                    obj([
-                        ("count", num(floating_count)),
-                        ("aabbs", arr(floating_json)),
-                    ]),
-                ),
+                ("components", components_json),
             ]),
         ),
         (
             "edge_finish",
-            obj([
-                ("razor_edge_ratio", J::Num(round4(razor_edge_ratio))),
-                ("razor_edge_count", num(razor_edge_count)),
-                ("beveled_edge_count", num(beveled_edge_count)),
-                ("total_manifold_edges", num(wa.edges.len())),
-                ("worst_razor_spans", arr(worst_razor_json)),
-            ]),
+            obj([("razor_edge_ratio", J::Num(round4(razor_edge_ratio)))]),
         ),
         (
             "surface_flow",
             obj([
                 ("shading_pinch_count", num(shading_pinch_count)),
-                ("worst_pinch_regions", arr(worst_pinch_json)),
                 ("sliver_face_ratio", J::Num(round4(sliver_face_ratio))),
-                ("sliver_face_count", num(sliver_face_count)),
-                ("curvature_spikes", arr(curvature_spikes_json)),
+                ("curvature_spike_count", num(curvature_spikes.len())),
             ]),
         ),
         (
@@ -1444,7 +1439,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 ("rest_pct", J::Num(round2(rest_pct))),
                 ("secondary_pct", J::Num(round2(secondary_pct))),
                 ("micro_pct", J::Num(round2(micro_pct))),
-                ("status", st(hier_status)),
             ]),
         ),
     ]);
@@ -1454,15 +1448,59 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             ("texel_density_cv", J::Num(texel_density_cv)),
         ]);
     }
-    if let Some(st_num) = stage {
-        out["gate"] = obj([
-            ("stage", num(st_num)),
+    if floating_judged {
+        out["topology"]["floating_islands"] = obj([
+            ("count", num(floating.len())),
+            (
+                "rows",
+                arr(floating.iter().take(max_components).map(|&i| row(i))),
+            ),
+        ]);
+    }
+    let failed_checks = arr(failed.iter().map(|(c, _)| st(c.code())));
+    if compact {
+        if verdict {
+            out["passed"] = J::Bool(passed);
+            if !passed {
+                out["failed_checks"] = failed_checks;
+                out["suggested_patches"] = arr(suggested_patches.into_iter().take(3));
+            }
+            if !not_applicable.is_empty() {
+                out["not_applicable"] = arr(not_applicable.iter().map(|s| st(s)));
+            }
+        }
+        return Ok(out);
+    }
+
+    out["style"] = st(style);
+    out["razor_angle_deg"] = J::Num(round2(razor_angle_deg));
+    if floating_judged {
+        out["topology"]["floating_islands"]["aabbs"] =
+            arr(floating.iter().take(8).map(|&i| aabb_json(comps[i].lo, comps[i].hi)));
+    }
+    let ef = &mut out["edge_finish"];
+    ef["razor_edge_count"] = num(razor_edge_count);
+    ef["beveled_edge_count"] = num(beveled_edge_count);
+    ef["total_manifold_edges"] = num(wa.edges.len());
+    ef["worst_razor_spans"] = arr(worst_razor_json);
+    let sf = &mut out["surface_flow"];
+    sf["worst_pinch_regions"] = arr(worst_pinch_json);
+    sf["sliver_face_count"] = num(sliver_face_count);
+    sf["curvature_spikes"] = arr(curvature_spikes_json);
+    if verdict {
+        out["passed"] = J::Bool(passed);
+        let mut g = obj([
             ("passed", J::Bool(passed)),
-            ("failed_checks", arr(failed_checks.iter().map(|s| st(s)))),
+            ("failed_checks", failed_checks),
             ("suggested_patches", arr(suggested_patches)),
         ]);
-    } else if !suggested_patches.is_empty() {
-        out["suggested_patches"] = arr(suggested_patches);
+        if let Some(st_num) = stage {
+            g["stage"] = num(st_num);
+        }
+        if !not_applicable.is_empty() {
+            g["not_applicable"] = arr(not_applicable.iter().map(|s| st(s)));
+        }
+        out["gate"] = g;
     }
     Ok(out)
 }

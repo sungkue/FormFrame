@@ -6,10 +6,7 @@ use crate::{
     math::*,
     model::{Model, World, side},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub struct JerkSpike {
@@ -57,13 +54,40 @@ pub struct KineticChainReport {
     pub pattern: &'static str,
 }
 
+/// What `detect_popping_spans` measured on non-exempt frames, the bound it judged the angular
+/// acceleration by, and the spans past it.
+struct PoppingScan {
+    max_accel_deg_s2: f64,
+    max_step_deg: f64,
+    median_active_accel_deg_s2: f64,
+    bound_deg_s2: f64,
+    spans: Vec<PoppingSpan>,
+}
+
+/// Checks skipped on exempt frames (hitstops, impact_frames, hit_frame, each widened by
+/// impact_margin_frames).
+const EXEMPT_CHECKS: [&str; 9] = [
+    "jerk_spikes",
+    "popping_spans",
+    "fall_frames",
+    "floating_frames",
+    "tipping_frames",
+    "drift_spans",
+    "dash_lean",
+    "follow_through_ms",
+    "arc_kinks",
+];
+
 #[derive(Clone, Debug)]
 pub struct KineticsReport {
-    pub exempt_count: usize,
+    pub exempt_frames: Vec<usize>,
     pub max_linear_speed_m_s: f64,
     pub max_linear_accel_m_s2: f64,
     pub max_angular_speed_deg_s: f64,
     pub max_local_angular_accel_deg_s2: f64,
+    pub max_local_step_deg: f64,
+    pub popping_median_active_accel_deg_s2: f64,
+    pub popping_bound_deg_s2: f64,
     pub max_linear_jerk_m_s3: f64,
     pub max_non_exempt_jerk_m_s3: f64,
     pub jerk_spikes: Vec<JerkSpike>,
@@ -72,6 +96,12 @@ pub struct KineticsReport {
     pub min_floating_clearance_m: f64,
     pub tipping_frames: Vec<(usize, f64)>,
     pub fall_frames: Vec<(usize, f64, f64)>,
+    pub reference_height_m: f64,
+    pub pelvis_stand_height_m: f64,
+    pub max_slow_airborne_clearance_m: f64,
+    pub max_support_margin_m: f64,
+    pub max_spine_tilt_deg: f64,
+    pub max_pelvis_drop_ratio: f64,
     pub up_axis: [f64; 3],
     pub calibrated_floor: f64,
     pub contact_source: &'static str,
@@ -91,7 +121,6 @@ pub struct KineticsReport {
     pub expected_follow_through_ms: f64,
     pub follow_through_ratio: f64,
     pub braking_torque_nm: f64,
-    pub style_hint: &'static str,
 }
 
 pub fn build_exempt_frames(j: &J, cfg: &J, n: usize, fps: f64) -> R<BTreeSet<usize>> {
@@ -100,17 +129,11 @@ pub fn build_exempt_frames(j: &J, cfg: &J, n: usize, fps: f64) -> R<BTreeSet<usi
         return Ok(out);
     }
     let margin = j["impact_margin_frames"].opt_u(2)?;
-    if margin > 10 {
-        return fail("impact_margin_frames must be 0..=10");
-    }
 
     if j["hitstops"] != J::Null {
         for hs in j["hitstops"].items()? {
             let t0 = hs["t"].f()?;
             let dur = hs["duration_s"].f()?;
-            if t0 < 0.0 || dur <= 0.0 {
-                return fail("invalid hitstop interval");
-            }
             let lo = ((t0 - 1.5 / fps) * fps).floor().max(0.0) as usize;
             let hi = ((t0 + dur + 1.5 / fps) * fps).ceil().max(0.0) as usize;
             for f in lo..=hi.min(n - 1) {
@@ -132,7 +155,7 @@ pub fn build_exempt_frames(j: &J, cfg: &J, n: usize, fps: f64) -> R<BTreeSet<usi
     }
     for fi in impacts {
         if fi < n {
-            for f in fi.saturating_sub(margin)..=(fi + margin).min(n - 1) {
+            for f in fi.saturating_sub(margin)..=fi.saturating_add(margin).min(n - 1) {
                 out.insert(f);
             }
         }
@@ -280,6 +303,29 @@ pub(crate) fn nearest_point_on_hull_xz(p: (f64, f64), hull: &[(f64, f64)]) -> (f
             }
         }
     }
+}
+
+/// Support margin of the ground point `p`: how far it lies outside the support polygon, the convex
+/// `hull` of the contact points dilated by `pad` (every contact a disc of that radius), 0 inside;
+/// and the closest hull point.
+pub(crate) fn support_margin(p: (f64, f64), hull: &[(f64, f64)], pad: f64) -> ((f64, f64), f64) {
+    let (x, z, d) = nearest_point_on_hull_xz(p, hull);
+    ((x, z), (d - pad).max(0.0))
+}
+
+/// Two unit axes spanning the ground plane under `up`: world X and Z when `up` is within 26 deg
+/// of +-Y, so ground coordinates of a Y-up rig are its world (x, z).
+pub(crate) fn ground_axes(up: V) -> (V, V) {
+    if up.1.abs() > 0.9 {
+        return (V(1.0, 0.0, 0.0), V(0.0, 0.0, 1.0));
+    }
+    let ref_v = if up.0.abs() < 0.9 {
+        V(1.0, 0.0, 0.0)
+    } else {
+        V::Y
+    };
+    let u = up.cross(ref_v).unit();
+    (u, up.cross(u).unit())
 }
 
 fn sub_frame_peak(v: &[f64]) -> Option<(usize, f64)> {
@@ -498,11 +544,7 @@ fn parse_explicit_contacts(
     };
 
     if j["contacts"] != J::Null {
-        let doc = if let Ok(path) = j["contacts"].s() {
-            crate::read_json(Path::new(path))?
-        } else {
-            j["contacts"].clone()
-        };
+        let doc = crate::input_doc(j, "contacts")?;
         let mut parsed_any_container = false;
         for key in ["contact_spans", "contacts"] {
             if let Ok(map) = doc[key].obj() {
@@ -546,22 +588,33 @@ fn parse_explicit_contacts(
     }
 }
 
+/// `accel_bounds` [low, high] hold the adaptive bound 3.5 x the median active local angular
+/// acceleration; a frame pops past that bound with a local step of at least `min_step_deg`.
 fn detect_popping_spans(
     m: &Model,
     worlds: &[World],
     tracked: &[usize],
     fps: f64,
     exempt: &BTreeSet<usize>,
-) -> (f64, Vec<PoppingSpan>) {
+    accel_bounds: [f64; 2],
+    min_step_deg: f64,
+) -> PoppingScan {
     let n = worlds.len();
     if n < 3 {
-        return (0.0, Vec::new());
+        return PoppingScan {
+            max_accel_deg_s2: 0.0,
+            max_step_deg: 0.0,
+            median_active_accel_deg_s2: 0.0,
+            bound_deg_s2: accel_bounds[0],
+            spans: Vec::new(),
+        };
     }
     let dt = 1.0 / fps.max(1.0);
     let mut per_bone: Vec<(usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<V>)> =
         Vec::with_capacity(tracked.len());
     let mut active_alphas = Vec::new();
     let mut max_local_alpha = 0.0_f64;
+    let mut max_step_deg = 0.0_f64;
 
     for &b in tracked {
         let mut lqs = Vec::with_capacity(n);
@@ -602,6 +655,7 @@ fn detect_popping_spans(
             step_jumps[f] = step_jump_deg;
             if !exempt.contains(&f) {
                 max_local_alpha = max_local_alpha.max(al_deg_s2);
+                max_step_deg = max_step_deg.max(step_jump_deg);
                 if ws[f].len().to_degrees() > 20.0 {
                     active_alphas.push(al_deg_s2);
                 }
@@ -617,12 +671,14 @@ fn detect_popping_spans(
         active_alphas.sort_by(f64::total_cmp);
         active_alphas[active_alphas.len() / 2]
     };
-    let pop_thresh = 4500.0_f64.max(3.5 * median_alpha).min(24000.0);
+    let pop_thresh = accel_bounds[0].max(3.5 * median_alpha).min(accel_bounds[1]);
 
     let mut spans = Vec::new();
     for (b, alphas, step_jumps, om_deg, ws) in per_bone {
         let flagged: Vec<usize> = (1..n.saturating_sub(1))
-            .filter(|&f| !exempt.contains(&f) && alphas[f] > pop_thresh && step_jumps[f] >= 10.0)
+            .filter(|&f| {
+                !exempt.contains(&f) && alphas[f] > pop_thresh && step_jumps[f] >= min_step_deg
+            })
             .collect();
         if flagged.is_empty() {
             continue;
@@ -678,8 +734,18 @@ fn detect_popping_spans(
             .then(a.peak_frame.cmp(&b.peak_frame))
     });
     spans.truncate(6);
-    (max_local_alpha, spans)
+    PoppingScan {
+        max_accel_deg_s2: max_local_alpha,
+        max_step_deg,
+        median_active_accel_deg_s2: median_alpha,
+        bound_deg_s2: pop_thresh,
+        spans,
+    }
 }
+
+/// `thresholds` keys of the popping detection: naming one asks for the patches that answer it
+/// (score's non_hit_angular_pop and abrupt_transition_timing, the clip-edit motion_diff snap patch).
+pub(crate) const POPPING_KEYS: [&str; 3] = ["popping", "popping_accel_deg_s2", "popping_min_deg"];
 
 pub fn analyze_kinetics(
     m: &Model,
@@ -692,6 +758,23 @@ pub fn analyze_kinetics(
 ) -> R<KineticsReport> {
     let n = worlds.len();
     let dt = 1.0 / fps.max(1.0);
+    let th = crate::input_doc(j, "thresholds")?;
+    let popping_accel = if th["popping_accel_deg_s2"] == J::Null {
+        [4500.0, 24000.0]
+    } else {
+        th["popping_accel_deg_s2"].numbers::<2>()?
+    };
+    if popping_accel[0] > popping_accel[1] {
+        return fail(&format!(
+            "thresholds.popping_accel_deg_s2: [{}, {}] has low above high; give [low, high]",
+            popping_accel[0], popping_accel[1]
+        ));
+    }
+    let popping_min_deg = th["popping_min_deg"].opt_f(10.0)?;
+    let floating_ratio = th["floating_height_ratio"].opt_f(0.08)?;
+    let drift_ratio = th["drift_height_ratio"].opt_f(0.10)?;
+    let fall_tilt_deg = th["fall_tilt_deg"].opt_f(60.0)?;
+    let fall_drop_ratio = th["fall_pelvis_drop_ratio"].opt_f(0.35)?;
 
     let tracked: Vec<usize> = if !mass_model.bones.is_empty() {
         mass_model.bones.keys().copied().collect()
@@ -699,7 +782,6 @@ pub fn analyze_kinetics(
         m.order.clone()
     };
 
-    let mut pos: BTreeMap<usize, Vec<V>> = BTreeMap::new();
     let mut vel: BTreeMap<usize, Vec<V>> = BTreeMap::new();
     let mut acc: BTreeMap<usize, Vec<V>> = BTreeMap::new();
     let mut jerk: BTreeMap<usize, Vec<V>> = BTreeMap::new();
@@ -763,7 +845,6 @@ pub fn analyze_kinetics(
             js[f] = (as_vec[f + 1] - as_vec[f - 1]) * (0.5 * fps);
         }
 
-        pos.insert(b, ps);
         vel.insert(b, vs);
         acc.insert(b, as_vec);
         jerk.insert(b, js);
@@ -846,28 +927,18 @@ pub fn analyze_kinetics(
             .then(a.frame.cmp(&b.frame))
     });
     jerk_spikes.truncate(8);
-    let (max_local_angular_accel_deg_s2, popping_spans) =
-        detect_popping_spans(m, worlds, &tracked, fps, exempt);
+    let popping = detect_popping_spans(
+        m,
+        worlds,
+        &tracked,
+        fps,
+        exempt,
+        popping_accel,
+        popping_min_deg,
+    );
 
     // CoM trajectory, support polygon, floating/tipping & dash lean
-    let total_m = mass_model.total_mass_kg.max(1e-6);
-    let mut coms = Vec::with_capacity(n);
-    for (f, w) in worlds.iter().enumerate() {
-        let mut sum = V::default();
-        for (&b, bm) in &mass_model.bones {
-            sum = sum + w[b].pt(bm.local_com) * bm.mass_kg;
-        }
-        let c = if !mass_model.bones.is_empty() {
-            sum * (1.0 / total_m)
-        } else {
-            let mut avg = V::default();
-            for &b in &tracked {
-                avg = avg + pos[&b][f];
-            }
-            avg * (1.0 / tracked.len().max(1) as f64)
-        };
-        coms.push(c);
-    }
+    let coms: Vec<V> = worlds.iter().map(|w| mass_model.com(w, &tracked)).collect();
 
     let mut com_vel = vec![V::default(); n];
     let mut com_acc = vec![V::default(); n];
@@ -886,21 +957,10 @@ pub fn analyze_kinetics(
         }
     }
 
-    let rig = crate::rig::HumanoidRigMap::resolve_for_job(m, j, cfg)?;
+    let body = crate::body::Body::for_job(m, j, cfg)?;
     let rest_w = m.world(&m.rest);
-    let up_axis = crate::rig::HumanoidRigMap::detect_up_axis(m, &rest_w, &rig);
-    let (hu, hv) = if up_axis.1.abs() > 0.9 {
-        (V(1.0, 0.0, 0.0), V(0.0, 0.0, 1.0))
-    } else {
-        let ref_v = if up_axis.0.abs() < 0.9 {
-            V(1.0, 0.0, 0.0)
-        } else {
-            V::Y
-        };
-        let u = up_axis.cross(ref_v).unit();
-        let v = up_axis.cross(u).unit();
-        (u, v)
-    };
+    let up_axis = body.up_axis(&rest_w);
+    let (hu, hv) = ground_axes(up_axis);
 
     let mut y_lo = f64::INFINITY;
     let mut y_hi = f64::NEG_INFINITY;
@@ -916,7 +976,7 @@ pub fn analyze_kinetics(
     // Collect explicit contact masks from j["contacts"] or cfg["feet"], else auto-detect foot bones
     let (foot_masks, contact_source) = parse_explicit_contacts(m, j, cfg, n, &tracked)?;
     let foot_candidates: Vec<usize> = if foot_masks.is_empty() {
-        let mut fc = rig.contact_nodes();
+        let mut fc = body.contact_bones();
         if fc.is_empty() {
             fc = tracked
                 .iter()
@@ -933,8 +993,22 @@ pub fn analyze_kinetics(
     } else {
         vec![]
     };
+    // Without explicit contacts a frame stands on every foot candidate and every chain end (a tracked
+    // node with no tracked descendant: toes, paws, hands, head, tail tip) within contact height of
+    // the floor, so the support polygon follows any body plan, four-legged included.
+    let contact_candidates: Vec<usize> = if foot_masks.is_empty() {
+        let mut inner = BTreeSet::new();
+        for &b in &tracked {
+            inner.extend(std::iter::successors(m.parent[b], |&p| m.parent[p]));
+        }
+        let mut c: BTreeSet<usize> = foot_candidates.iter().copied().collect();
+        c.extend(tracked.iter().copied().filter(|b| !inner.contains(b)));
+        c.into_iter().collect()
+    } else {
+        vec![]
+    };
 
-    let pelvis_node = rig.pelvis.or_else(|| {
+    let pelvis_node = body.pelvis.or_else(|| {
         tracked
             .iter()
             .copied()
@@ -944,12 +1018,12 @@ pub fn analyze_kinetics(
             })
             .or_else(|| tracked.first().copied())
     });
-    let upper_node = rig
+    let upper_node = body
         .chest
-        .or(rig.spine2)
-        .or(rig.neck)
-        .or(rig.spine1)
-        .or(rig.spine)
+        .or(body.spine.get(2).copied())
+        .or(body.neck.first().copied())
+        .or(body.spine.get(1).copied())
+        .or(body.spine.first().copied())
         .or_else(|| {
             tracked
                 .iter()
@@ -972,7 +1046,7 @@ pub fn analyze_kinetics(
         let foot_ref: Vec<usize> = if !all_feet.is_empty() {
             all_feet.clone()
         } else {
-            rig.contact_nodes()
+            body.contact_bones()
         };
         let mut init_foot_h = f64::INFINITY;
         if !foot_ref.is_empty() {
@@ -1014,6 +1088,10 @@ pub fn analyze_kinetics(
 
     let mut floating_frames = Vec::new();
     let mut min_floating_clearance_m = f64::INFINITY;
+    let mut max_slow_airborne_clearance_m = 0.0_f64;
+    let mut max_support_margin_m = 0.0_f64;
+    let mut max_spine_tilt_deg = 0.0_f64;
+    let mut max_pelvis_drop_ratio = 0.0_f64;
     let mut tipping_frames = Vec::new();
     let mut fall_frames = Vec::new();
     let mut drift_points: Vec<RawDriftPoint> = Vec::new();
@@ -1037,7 +1115,7 @@ pub fn analyze_kinetics(
                 }
             }
         } else {
-            for &id in &foot_candidates {
+            for &id in &contact_candidates {
                 let p = w[id].1;
                 let sp = vel.get(&id).map_or(0.0, |v| v[f].len());
                 if (p.dot(up_axis) - floor_y) <= 0.08 * height && sp <= 0.55 {
@@ -1065,8 +1143,12 @@ pub fn analyze_kinetics(
             })
             .unwrap_or(0.0);
 
-        if !exempt.contains(&f) && spine_tilt_deg > 60.0 && pelvis_drop_ratio > 0.35 {
-            fall_frames.push((f, spine_tilt_deg, pelvis_drop_ratio));
+        if !exempt.contains(&f) {
+            max_spine_tilt_deg = max_spine_tilt_deg.max(spine_tilt_deg);
+            max_pelvis_drop_ratio = max_pelvis_drop_ratio.max(pelvis_drop_ratio);
+            if spine_tilt_deg > fall_tilt_deg && pelvis_drop_ratio > fall_drop_ratio {
+                fall_frames.push((f, spine_tilt_deg, pelvis_drop_ratio));
+            }
         }
 
         let a_horiz = com_acc[f] - up_axis * com_acc[f].dot(up_axis);
@@ -1078,7 +1160,10 @@ pub fn analyze_kinetics(
         if !exempt.contains(&f) && (!foot_masks.is_empty() || !foot_candidates.is_empty()) {
             if contacts.is_empty() {
                 let clearance = lowest_y - floor_y;
-                if is_slow && clearance > 0.08 * height {
+                if is_slow {
+                    max_slow_airborne_clearance_m = max_slow_airborne_clearance_m.max(clearance);
+                }
+                if is_slow && clearance > floating_ratio * height {
                     if floating_frames.len() < 8 {
                         floating_frames.push(f);
                     }
@@ -1086,21 +1171,21 @@ pub fn analyze_kinetics(
                 }
             } else if is_grounded_eval {
                 let hull = convex_hull_xz(contacts.clone());
-                let (cx, cz, raw_dist) =
-                    nearest_point_on_hull_xz((coms[f].dot(hu), coms[f].dot(hv)), &hull);
                 let pad = if hull.len() == 1 {
                     0.08 * height
                 } else {
                     0.04 * height
                 };
-                let margin = (raw_dist - pad).max(0.0);
+                let ((cx, cz), margin) =
+                    support_margin((coms[f].dot(hu), coms[f].dot(hv)), &hull, pad);
+                max_support_margin_m = max_support_margin_m.max(margin);
                 if is_slow
                     && margin > 0.12 * height
                     && (spine_tilt_deg > 35.0 || margin > 0.25 * height)
                 {
                     tipping_frames.push((f, margin));
                 }
-                if margin > 0.10 * height {
+                if margin > drift_ratio * height {
                     let hx_avg = hull.iter().map(|c| c.0).sum::<f64>() / hull.len() as f64;
                     let hz_avg = hull.iter().map(|c| c.1).sum::<f64>() / hull.len() as f64;
                     let du = hx_avg - coms[f].dot(hu);
@@ -1344,35 +1429,29 @@ pub fn analyze_kinetics(
     let expected_follow_through_ms = expected_s * 1000.0;
     let follow_through_ratio = (follow_through_ms / 1000.0) / expected_s;
 
-    let heavy_context = mass_model.preset == MassPreset::HeavyWeapon
-        || mass_model.prop_mass_kg >= 3.0
-        || peak_distal_mom >= 12.0
-        || braking_torque_nm >= 180.0;
-    let style_hint = if peak_distal_speed > 1.5
-        && heavy_context
-        && (follow_through_ratio < 0.65 || follow_through_ms < 120.0)
-    {
-        "heavy_follow_through_deficit"
-    } else if peak_distal_speed > 1.0 && peak_distal_mom < 6.0 && follow_through_ms < 130.0 {
-        "snappy_light"
-    } else {
-        "balanced"
-    };
-
     Ok(KineticsReport {
-        exempt_count: exempt.len(),
+        exempt_frames: exempt.iter().copied().collect(),
         max_linear_speed_m_s: max_lin_speed,
         max_linear_accel_m_s2: max_lin_accel,
         max_angular_speed_deg_s: max_ang_speed,
-        max_local_angular_accel_deg_s2,
+        max_local_angular_accel_deg_s2: popping.max_accel_deg_s2,
+        max_local_step_deg: popping.max_step_deg,
+        popping_median_active_accel_deg_s2: popping.median_active_accel_deg_s2,
+        popping_bound_deg_s2: popping.bound_deg_s2,
         max_linear_jerk_m_s3: max_lin_jerk,
         max_non_exempt_jerk_m_s3: max_non_exempt_jerk,
         jerk_spikes,
-        popping_spans,
+        popping_spans: popping.spans,
         floating_frames,
         min_floating_clearance_m,
         tipping_frames,
         fall_frames,
+        reference_height_m: height,
+        pelvis_stand_height_m: pelvis_stand_h,
+        max_slow_airborne_clearance_m,
+        max_support_margin_m,
+        max_spine_tilt_deg,
+        max_pelvis_drop_ratio,
         up_axis: up_axis.a(),
         calibrated_floor: floor_y,
         contact_source,
@@ -1404,14 +1483,13 @@ pub fn analyze_kinetics(
         expected_follow_through_ms,
         follow_through_ratio,
         braking_torque_nm,
-        style_hint,
     })
 }
 
 impl KineticsReport {
     pub fn to_json(&self, mass_json: J) -> J {
         let mut kin = obj([
-            ("exempt_frames_count", num(self.exempt_count)),
+            ("exempt_frames_count", num(self.exempt_frames.len())),
             ("max_linear_speed_m_s", J::Num(self.max_linear_speed_m_s)),
             ("max_linear_accel_m_s2", J::Num(self.max_linear_accel_m_s2)),
             (
@@ -1422,6 +1500,12 @@ impl KineticsReport {
                 "max_local_angular_accel_deg_s2",
                 J::Num(self.max_local_angular_accel_deg_s2),
             ),
+            ("max_local_step_deg", J::Num(self.max_local_step_deg)),
+            (
+                "popping_median_active_accel_deg_s2",
+                J::Num(self.popping_median_active_accel_deg_s2),
+            ),
+            ("popping_bound_deg_s2", J::Num(self.popping_bound_deg_s2)),
             ("max_linear_jerk_m_s3", J::Num(self.max_linear_jerk_m_s3)),
             (
                 "max_non_exempt_jerk_m_s3",
@@ -1430,6 +1514,10 @@ impl KineticsReport {
             ("jerk_spike_count", num(self.jerk_spikes.len())),
             ("popping_span_count", num(self.popping_spans.len())),
         ]);
+        if !self.exempt_frames.is_empty() {
+            kin["exempt_frames"] = st(&crate::gate::merge_frames(&self.exempt_frames));
+            kin["exempt_checks"] = arr(EXEMPT_CHECKS.map(st));
+        }
         if !self.jerk_spikes.is_empty() {
             kin["jerk_spikes"] = arr(self.jerk_spikes.iter().map(|s| {
                 obj([
@@ -1463,6 +1551,15 @@ impl KineticsReport {
             ("floating_count", num(self.floating_frames.len())),
             ("tipping_count", num(self.tipping_frames.len())),
             ("fall_count", num(self.fall_frames.len())),
+            ("reference_height_m", J::Num(self.reference_height_m)),
+            ("pelvis_stand_height_m", J::Num(self.pelvis_stand_height_m)),
+            (
+                "max_slow_airborne_clearance_m",
+                J::Num(self.max_slow_airborne_clearance_m),
+            ),
+            ("max_support_margin_m", J::Num(self.max_support_margin_m)),
+            ("max_spine_tilt_deg", J::Num(self.max_spine_tilt_deg)),
+            ("max_pelvis_drop_ratio", J::Num(self.max_pelvis_drop_ratio)),
             ("up_axis", nums(self.up_axis)),
             ("calibrated_floor", J::Num(self.calibrated_floor)),
             ("contact_source", st(self.contact_source)),
@@ -1561,7 +1658,6 @@ impl KineticsReport {
             ),
             ("follow_through_ratio", J::Num(self.follow_through_ratio)),
             ("braking_torque_nm", J::Num(self.braking_torque_nm)),
-            ("style_hint", st(self.style_hint)),
         ]);
 
         obj([
@@ -1577,6 +1673,7 @@ impl KineticsReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::mass::{MassOptions, estimate};
     use crate::model::{Mesh, Model};
 
     fn arm_chain_model(with_weapon: bool) -> Model {
@@ -1694,7 +1791,7 @@ mod tests {
             })
             .collect();
         let rest = m.world(&m.rest);
-        let mm = crate::dynamics::mass::estimate(&m, &rest, MassPreset::Unarmed, &BTreeMap::new());
+        let mm = estimate(&m, &rest, &MassOptions::default());
         let rep =
             analyze_kinetics(&m, &J::Null, &J::Null, &worlds, fps, &mm, &BTreeSet::new()).unwrap();
         assert!(!rep.jerk_spikes.is_empty());
@@ -1703,10 +1800,11 @@ mod tests {
         let exempt = build_exempt_frames(&job, &J::Null, 30, fps).unwrap();
         let ex_rep = analyze_kinetics(&m, &J::Null, &J::Null, &worlds, fps, &mm, &exempt).unwrap();
         assert!(ex_rep.jerk_spikes.is_empty());
+        assert_eq!(ex_rep.exempt_frames, vec![13, 14, 15, 16, 17]);
     }
 
     #[test]
-    fn heavy_weapon_sudden_stop_triggers_follow_through_deficit() {
+    fn heavy_weapon_sudden_stop_measures_short_follow_through() {
         let m = arm_chain_model(true);
         let fps = 30.0;
         // Wind up, fast slash peak at f=14..15, dead stop at f=16
@@ -1724,11 +1822,18 @@ mod tests {
             })
             .collect();
         let rest = m.world(&m.rest);
-        let mm =
-            crate::dynamics::mass::estimate(&m, &rest, MassPreset::HeavyWeapon, &BTreeMap::new());
+        let heavy = MassOptions {
+            preset: MassPreset::HeavyWeapon,
+            ..MassOptions::default()
+        };
+        let mm = estimate(&m, &rest, &heavy);
         let rep =
             analyze_kinetics(&m, &J::Null, &J::Null, &worlds, fps, &mm, &BTreeSet::new()).unwrap();
-        assert_eq!(rep.style_hint, "heavy_follow_through_deficit");
+        assert!(rep.peak_distal_speed_m_s > 1.5, "{rep:?}");
+        assert!(
+            rep.follow_through_ratio < 0.65 || rep.follow_through_ms < 120.0,
+            "{rep:?}"
+        );
     }
 
     #[test]
@@ -1751,7 +1856,7 @@ mod tests {
             })
             .collect();
         let rest = m.world(&m.rest);
-        let mm = crate::dynamics::mass::estimate(&m, &rest, MassPreset::Unarmed, &BTreeMap::new());
+        let mm = estimate(&m, &rest, &MassOptions::default());
         let stiff = analyze_kinetics(
             &m,
             &J::Null,

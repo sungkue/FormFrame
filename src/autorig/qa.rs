@@ -1,7 +1,8 @@
 use crate::{
     R,
-    autorig::skeleton::{branch_of_bone, branches_incompatible},
+    autorig::skeleton::{BranchFrom, branch_of, branch_report, branches_incompatible},
     fail,
+    gate::GateIssue,
     json::*,
     math::*,
     model::{Model, facing},
@@ -10,11 +11,71 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 struct JointStress {
+    id: usize,
     bone: String,
     angle_deg: f64,
     volume_collapse_pct: f64,
     opposite_limb_pull_verts: usize,
     weight_spike_verts: usize,
+}
+
+/// Mesh-wide measurements a request `thresholds` object may bound, each with the per-joint value
+/// `problem_joints` compares against the same bound.
+const BOUNDED: [(&str, Option<&str>); 4] = [
+    ("total_opposite_pull_verts", Some("opposite_limb_pull_verts")),
+    ("max_volume_collapse_pct", Some("volume_collapse_pct")),
+    ("total_weight_spike_verts", Some("weight_spike_verts")),
+    ("weight_spike_pct", None),
+];
+
+/// (0 within, 1 past warn, 2 past fail, the bound crossed) of one `qa_threshold` (direction max:
+/// above is past).
+fn level(v: f64, t: &J) -> R<(usize, f64)> {
+    let min = t["direction"].s().ok() == Some("min");
+    let past = |b: f64| if min { v < b } else { v > b };
+    let (warn, fail) = (t["warn"].f()?, t["fail"].f()?);
+    Ok(if past(fail) {
+        (2, fail)
+    } else if past(warn) {
+        (1, warn)
+    } else {
+        (0, warn)
+    })
+}
+
+/// Gate-report order: pull first, then collapse, then spikes.
+fn severity(metric: &str, v: f64) -> f64 {
+    match metric {
+        "opposite_limb_pull_verts" | "total_opposite_pull_verts" => 100.0 + v,
+        "volume_collapse_pct" | "max_volume_collapse_pct" => v,
+        _ => v.max(1.0),
+    }
+}
+
+/// `j` with every bound its `thresholds` does not name taken from the built-in gate table
+/// (output_mode gate is a request for a verdict).
+pub(super) fn gate_request(model: &Model, j: &J) -> J {
+    let total_verts: usize = model.meshes.iter().map(|m| m.verts.len()).sum();
+    let t = |warn: f64, fail: f64| obj([("warn", J::Num(warn)), ("fail", J::Num(fail))]);
+    let mut out = j.clone();
+    if out["thresholds"] == J::Null {
+        out["thresholds"] = obj([]);
+    }
+    for (key, bound) in [
+        ("total_opposite_pull_verts", t(0.0, 5.0)),
+        ("max_volume_collapse_pct", t(18.0, 35.0)),
+        // warn-only: no fail bound
+        (
+            "total_weight_spike_verts",
+            t((total_verts / 100).max(8) as f64, f64::INFINITY),
+        ),
+        ("weight_spike_pct", t(5.0, 5.0)),
+    ] {
+        if out["thresholds"][key] == J::Null {
+            out["thresholds"][key] = bound;
+        }
+    }
+    out
 }
 
 fn axis_q(axis: V, deg: f64) -> Q {
@@ -33,12 +94,23 @@ fn local_area(verts: &[V], tris: &[[usize; 3]], active: &[bool]) -> f64 {
     sum
 }
 
-pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
+/// The `rig_qa` measurements and, when `thresholds` bounds them, the gate rows: each value past a
+/// bound with the bound it crossed.
+pub fn run_rig_qa(model: &Model, j: &J) -> R<(J, Vec<GateIssue>)> {
     if model.meshes.iter().all(|m| m.binds.is_empty()) {
         return fail("rig_qa requires a skinned model");
     }
     let rest_world = model.world(&model.rest);
-    let front = facing(model, &rest_world, j).unwrap_or(V(0.0, 0.0, 1.0));
+    // the facing only picks the bend axes, so a vertical `front` falls back as it always did
+    let front = facing(model, &rest_world, j).unwrap_or_else(|_| {
+        crate::system::adjusted(
+            "front",
+            j["front"].clone(),
+            nums([0.0, 0.0, 1.0]),
+            "front_not_horizontal",
+        );
+        V(0.0, 0.0, 1.0)
+    });
     let hints = model.axis_hints(&rest_world, front);
 
     let rest_verts: Vec<Vec<V>> = model.meshes.iter().map(|m| m.skin(&rest_world)).collect();
@@ -47,18 +119,18 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
     let pull_thresh = (0.008 * height).max(0.004);
 
     let mut angles = Vec::new();
-    if j["qa_angles_deg"] != J::Null {
-        for v in j["qa_angles_deg"].items()? {
-            let d = v.f()?;
-            if !(15.0..=150.0).contains(&d) {
-                return fail("qa_angles_deg entries must be 15..=150");
-            }
-            angles.push(d);
-        }
+    for v in j["qa_angles_deg"].list()? {
+        angles.push(v.f()?);
     }
     if angles.is_empty() {
         angles = vec![90.0, 120.0];
     }
+    let twist_deg = j["qa_twist_deg"].opt_f(90.0)?;
+    let branches: Vec<(&str, BranchFrom)> = model
+        .names
+        .iter()
+        .map(|n| branch_of(n, &j["branches"]))
+        .collect();
 
     // Dominant bone + branch per vertex
     let mut total_verts = 0usize;
@@ -185,7 +257,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
     if test_joints.is_empty() {
         test_joints.extend(skinned_joints.iter().copied().take(8));
     }
-    test_joints.truncate(14);
+    test_joints.truncate(j["qa_max_joints"].opt_u(14)?);
 
     // Precompute rest seam areas around each bone's vertices
     let mut stress_results = Vec::new();
@@ -197,7 +269,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
             || (V(1.0, 0.0, 0.0), V::Y),
             |h| (V::from(h.flexion_vec), V::from(h.twist_vec)),
         );
-        let j_branch = branch_of_bone(&model.names[j_id]);
+        let j_branch = branches[j_id].0;
         let child_twists = twist_children.get(&j_id).cloned().unwrap_or_default();
 
         // Build active vertex masks (vertices touching j_id or its direct twist children with >= 0.05 weight)
@@ -235,7 +307,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
                     let posed = mesh.skin(&wp);
                     for vi in 0..posed.len() {
                         if let Some(db) = dom_bone[mi][vi]
-                            && branches_incompatible(j_branch, branch_of_bone(&model.names[db]))
+                            && branches_incompatible(j_branch, branches[db].0)
                             && (posed[vi] - rest_verts[mi][vi]).len() > pull_thresh
                         {
                             pull += 1;
@@ -249,9 +321,8 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
             }
         }
 
-        // 2. Twist sweep (+90 deg around local twist axis — detects candy-wrapper collapse)
+        // 2. Twist sweep (+qa_twist_deg around local twist axis — detects candy-wrapper collapse)
         // Distribute 50% roll across all direct children (including child twist bones + limb chain), matching motion::distribute_twist
-        let twist_deg = 90.0;
         let mut pose = model.rest.clone();
         if !child_twists.is_empty() {
             let half_q = axis_q(twist_v, twist_deg * 0.5);
@@ -315,6 +386,7 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
         total_pull_verts += worst_pull;
 
         stress_results.push(JointStress {
+            id: j_id,
             bone: model.names[j_id].clone(),
             angle_deg: worst_angle,
             volume_collapse_pct: worst_collapse,
@@ -330,131 +402,127 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<J> {
         0.0
     };
 
-    let mut problems: Vec<&JointStress> = stress_results
-        .iter()
-        .filter(|s| {
-            s.opposite_limb_pull_verts > 0
-                || s.volume_collapse_pct > 18.0
-                || s.weight_spike_verts > 8
-        })
-        .collect();
-    problems.sort_by(|a, b| {
+    let thresholds = &j["thresholds"];
+    let bound = |key: &str| Some(&thresholds[key]).filter(|t| **t != J::Null);
+    let judged = *thresholds != J::Null;
+    let measured = [
+        total_pull_verts as f64,
+        max_collapse,
+        total_spike_verts as f64,
+        spike_pct,
+    ];
+    let mut worst = 0;
+    let mut over_all = Vec::new();
+    let mut issues = Vec::new();
+    for (&(key, _), v) in BOUNDED.iter().zip(measured) {
+        if let Some(t) = bound(key) {
+            let (l, crossed) = level(v, t)?;
+            worst = worst.max(l);
+            if l > 0 {
+                over_all.push(st(key));
+                issues.push(
+                    GateIssue::target(key, "mesh", severity(key, v), v, 0, vec![0], None)
+                        .with_threshold(crossed),
+                );
+            }
+        }
+    }
+
+    // Without thresholds every tested joint is listed; with them, those past a warn bound.
+    let mut problems = Vec::new();
+    for s in &stress_results {
+        let per_joint = [
+            s.opposite_limb_pull_verts as f64,
+            s.volume_collapse_pct,
+            s.weight_spike_verts as f64,
+        ];
+        let mut over = Vec::new();
+        for (&(key, joint_key), v) in BOUNDED.iter().zip(per_joint) {
+            if let (Some(t), Some(jk)) = (bound(key), joint_key) {
+                let (l, crossed) = level(v, t)?;
+                // one gate row per joint: the first metric past its bound
+                if l > 0 && over.is_empty() {
+                    let pos = Some(rest_world[s.id].1.a());
+                    issues.push(
+                        GateIssue::target(jk, &s.bone, severity(jk, v), v, 0, vec![0], pos)
+                            .with_threshold(crossed),
+                    );
+                }
+                if l > 0 {
+                    over.push(st(jk));
+                }
+            }
+        }
+        if !judged || !over.is_empty() {
+            problems.push((s, over));
+        }
+    }
+    problems.sort_by(|(a, _), (b, _)| {
         (b.opposite_limb_pull_verts * 100 + b.weight_spike_verts)
             .cmp(&(a.opposite_limb_pull_verts * 100 + a.weight_spike_verts))
             .then(b.volume_collapse_pct.total_cmp(&a.volume_collapse_pct))
             .then(a.bone.cmp(&b.bone))
     });
-    problems.truncate(8);
 
-    let status = if total_pull_verts > 5 || max_collapse > 35.0 || spike_pct > 5.0 {
-        "fail"
-    } else if total_pull_verts > 0
-        || max_collapse > 18.0
-        || total_spike_verts > 8.max(total_verts / 100)
-    {
-        "warn"
-    } else {
-        "pass"
-    };
-
-    let summary = format!(
-        "rig_qa {status}: tested {} joints, max_collapse={max_collapse:.1}%, opposite_pull={total_pull_verts} verts, weight_spikes={total_spike_verts} verts",
+    let status = ["pass", "warn", "fail"][worst];
+    let mut summary = format!(
+        "tested {} joints, max_collapse={max_collapse:.1}%, opposite_pull={total_pull_verts} verts, weight_spikes={total_spike_verts} verts",
         stress_results.len()
     );
-
-    let mut patches = Vec::new();
-    if total_pull_verts > 0 {
-        patches.push(obj([
-            ("op", st("rig")),
-            (
-                "patch",
-                obj([
-                    ("mode", st("weight_edit")),
-                    ("weight_edit", obj([("isolate_branches", J::Bool(true))])),
-                ]),
-            ),
-            (
-                "reason",
-                st(&format!(
-                    "Extreme bend displaced {total_pull_verts} vertices on opposite/incompatible limbs; apply weight_edit with isolate_branches."
-                )),
-            ),
-        ]));
-    }
-    if max_collapse > 18.0 {
-        patches.push(obj([
-            ("op", st("rig")),
-            (
-                "patch",
-                obj([
-                    ("mode", st("bind")),
-                    ("twist_bones", J::Bool(true)),
-                    (
-                        "weight_edit",
-                        obj([(
-                            "falloff_curve",
-                            obj([("mode", st("smooth")), ("strength", J::Num(1.5))]),
-                        )]),
-                    ),
-                ]),
-            ),
-            (
-                "reason",
-                st(&format!(
-                    "Candy-wrapper twist collapse reached {max_collapse:.1}%; rebuild with mode 'bind', twist_bones, and smooth joint falloff."
-                )),
-            ),
-        ]));
-    }
-    if total_spike_verts > 8.max(total_verts / 100) {
-        patches.push(obj([
-            ("op", st("rig")),
-            (
-                "patch",
-                obj([
-                    ("mode", st("weight_edit")),
-                    (
-                        "weight_edit",
-                        obj([
-                            (
-                                "falloff_curve",
-                                obj([("mode", st("smooth")), ("strength", J::Num(1.0))]),
-                            ),
-                            ("max_influences", num(4)),
-                        ]),
-                    ),
-                ]),
-            ),
-            (
-                "reason",
-                st(&format!(
-                    "Detected {total_spike_verts} vertices with abrupt neighboring weight transitions; apply gentle smooth pass."
-                )),
-            ),
-        ]));
+    if judged {
+        summary = format!("rig_qa {status}: {summary}");
     }
 
     let mut out = obj([
-        ("status", st(status)),
         ("summary", st(&summary)),
         ("tested_joints", num(stress_results.len())),
         ("max_volume_collapse_pct", J::Num(max_collapse)),
         ("total_opposite_pull_verts", num(total_pull_verts)),
         ("total_weight_spike_verts", num(total_spike_verts)),
+        ("weight_spike_pct", J::Num(spike_pct)),
     ]);
+    if judged {
+        out["status"] = st(status);
+    }
+    if !over_all.is_empty() {
+        out["over"] = arr(over_all);
+    }
+    let branch_source = branch_report(
+        skinned_joints
+            .iter()
+            .map(|&i| (model.names[i].as_str(), branches[i].1)),
+    );
+    if branch_source != J::Null {
+        out["branch_source"] = branch_source;
+    }
     if !problems.is_empty() {
-        out["problem_joints"] = arr(problems.into_iter().map(|p| {
-            obj([
+        out["problem_joints"] = arr(problems.into_iter().map(|(p, over)| {
+            let mut row = obj([
                 ("bone", st(&p.bone)),
                 ("tested_angle_deg", J::Num(p.angle_deg)),
                 ("volume_collapse_pct", J::Num(p.volume_collapse_pct)),
                 ("opposite_limb_pull_verts", num(p.opposite_limb_pull_verts)),
                 ("weight_spike_verts", num(p.weight_spike_verts)),
-            ])
+            ]);
+            if !over.is_empty() {
+                row["over"] = arr(over);
+            }
+            row
         }));
     }
-    if !patches.is_empty() {
-        out["suggested_patches"] = arr(patches);
+    // Only one patch is offered: smoothing alone would undo branch isolation, and a re-bind
+    // would replace the caller's rig.
+    if let Some(t) = bound("total_opposite_pull_verts")
+        && level(total_pull_verts as f64, t)?.0 > 0
+    {
+        out["suggested_patches"] = arr([obj([
+            ("op", st("rig")),
+            (
+                "patch",
+                obj([("weight_edit", obj([("isolate_branches", J::Bool(true))]))]),
+            ),
+            ("reason", st("total_opposite_pull_verts")),
+        ])]);
     }
-    Ok(out)
+    Ok((out, issues))
 }

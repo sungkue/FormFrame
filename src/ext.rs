@@ -10,22 +10,141 @@ use crate::{
     fail,
     gate::GateIssue,
     gpu::gl::{GLuint, Gl},
-    json::J,
+    json::{J, obj, st},
     math::{M, V},
     model::Model,
+    ops::HookFields,
 };
 use std::{
     any::Any,
     cell::RefCell,
+    collections::BTreeSet,
     path::Path,
     sync::{Arc, OnceLock},
 };
 
-pub const PRO_LICENSE_REQUIRED_MSG: &str =
-    "PRO_LICENSE_REQUIRED: This simulation feature requires FormFrame Pro.";
+/// Where a FormFrame Pro license is bought. One constant: swap in a store URL later.
+pub const PRO_PURCHASE: &str = "skue1004@gmail.com (FormFrame commercial license inquiry)";
+/// How a bought key is installed; the command exists only in the FormFrame Pro build.
+pub const PRO_INSTALL: &str = "formframe auth <KEY>";
 
-pub fn pro_required_error<T>() -> R<T> {
-    fail(PRO_LICENSE_REQUIRED_MSG)
+/// A paid FormFrame Pro add-in as the open-core build describes it.
+#[derive(Debug)]
+pub struct Addin {
+    /// License module id, also the `PRO_LICENSE_REQUIRED[<id>]` tag.
+    pub id: &'static str,
+    pub title: &'static str,
+    /// Discovery domain whose `tool domain` card lists it.
+    pub domain: &'static str,
+    /// What the add-in makes possible, one line.
+    pub enables: &'static str,
+    /// Job fields (shot / score) the add-in owns.
+    pub fields: &'static [&'static str],
+    pub ops: &'static [&'static str],
+    /// Older names that still route to the add-in.
+    pub aliases: &'static [&'static str],
+    /// The closest open-core path, one line.
+    pub free_alternative: &'static str,
+}
+
+pub const ADDINS: &[Addin] = &[
+    Addin {
+        id: "cosmos",
+        title: "Space & astrophysics",
+        domain: "lookdev",
+        enables: "space scenes in shot.cosmos and the cosmos op: f64 N-body orbits and swing-bys, planets and rings, nebulae, black-hole and magnetar optics, with a cosmic QA gate",
+        fields: &["cosmos"],
+        ops: &["cosmos"],
+        aliases: &[],
+        free_alternative: "actors[].flight_6dof or motion_6dof for orbits and launches, background, point_lights and bloom for stars, vfx_particles for exhaust (no N-body or lensing)",
+    },
+    Addin {
+        id: "terra_fsi",
+        title: "Fluid-structure & weather",
+        domain: "motion",
+        enables: "two-way fluid-structure physics in shot.terra_fsi and the terra-fsi op: blast waves, wind and weather, Gerstner and shallow-water oceans, XPBD cloth and cables, fracture, smoke and fire, with an FSI QA gate",
+        fields: &["terra_fsi"],
+        ops: &["terra-fsi"],
+        aliases: &["fsi_2way", "fsi-2way"],
+        free_alternative: "vfx_fluid_2d, vfx_particles, wind, cloth_sway and spring_chains in shot (one-way: the scene does not push back)",
+    },
+    Addin {
+        id: "world",
+        title: "Biomes & crowds",
+        domain: "lookdev",
+        enables: "outdoor worlds from one shot.world block or the world op: eroded terrain with 4-layer splatting, procedural PBR weathering, instanced ecosystems with LODs, NavGrid/ORCA crowds and a biome sky",
+        fields: &["world"],
+        ops: &["world"],
+        aliases: &[],
+        free_alternative: "terrain (with preset), instances and actors[] in shot, atmosphere for the sky (hand-placed, no ecosystem or crowd solver)",
+    },
+];
+
+impl Addin {
+    /// The paragraph a user sees: what the add-in adds, where to buy it, how to install, the free path.
+    /// Pro license errors (`PRO_MODULE_NOT_ENTITLED`, `PRO_LICENSE_EXPIRED`, ...) append the same text.
+    pub fn offer(&self) -> String {
+        format!(
+            "The paid {} add-in ({}, FormFrame Pro) adds {}. Get a license: {PRO_PURCHASE}; install the key with `{PRO_INSTALL}` in the FormFrame Pro build. Free alternative: {}.",
+            self.title, self.id, self.enables, self.free_alternative
+        )
+    }
+    /// Op and field names match in either role (`terra_fsi` as an op, `terra-fsi` as a field).
+    fn owns(&self, name: &str) -> bool {
+        self.fields.contains(&name) || self.ops.contains(&name) || self.aliases.contains(&name)
+    }
+    fn installed(&self, reg: &ExtensionRegistry) -> bool {
+        self.fields.iter().any(|f| reg.allows_extra_field(f))
+            || self.ops.iter().any(|op| reg.find_op(op).is_some())
+    }
+}
+
+/// The add-in that owns a job op or field name (`cosmos`, `terra-fsi`, `fsi_2way`, `world`, ...).
+pub fn addin_for(name: &str) -> Option<&'static Addin> {
+    ADDINS.iter().find(|a| a.owns(name))
+}
+
+/// The add-in behind `name` when this build does not register it.
+pub(crate) fn missing_addin(name: &str) -> Option<&'static Addin> {
+    let a = addin_for(name)?;
+    let reg = current();
+    (!reg.is_some_and(|r| a.installed(&r))).then_some(a)
+}
+
+/// Every add-in this build does not register, in catalog order.
+pub(crate) fn missing_addins() -> impl Iterator<Item = &'static Addin> {
+    let reg = current();
+    ADDINS
+        .iter()
+        .filter(move |a| !reg.as_ref().is_some_and(|r| a.installed(r)))
+}
+
+/// `PRO_LICENSE_REQUIRED[<id>]: ...` for a paid op or field `name` this build cannot run.
+pub fn pro_required_error<T>(addin: &Addin, name: &str) -> R<T> {
+    fail(&format!(
+        "PRO_LICENSE_REQUIRED[{}]: '{name}' needs a FormFrame Pro license. {}",
+        addin.id,
+        addin.offer()
+    ))
+}
+
+/// One extension preset family for `tool preset`, in the bundle shape of the built-in families.
+#[derive(Clone, Debug)]
+pub struct PresetFamilySpec {
+    /// `tool preset <id>`; must differ from the built-in family ids (those win).
+    pub id: &'static str,
+    /// Job field the names go into, e.g. `world.preset`.
+    pub field: &'static str,
+    pub summary: &'static str,
+    pub presets: Vec<PresetSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PresetSpec {
+    pub name: String,
+    pub description: String,
+    /// The fields the name stands for, printed as `fields` by `tool preset <family> <name>`.
+    pub fields: J,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +165,15 @@ pub trait CustomOpHandler: Send + Sync {
         Ok(())
     }
     fn execute(&self, job: &J) -> R<J>;
+    /// Dry-run estimate of this op's job, like [`RenderPassHook::cost`]; it lands in the plan as
+    /// `cost.<op>`, built with [`crate::cost::entry`] for the shared warning rule.
+    fn cost(&self, _job: &J) -> R<Option<J>> {
+        Ok(None)
+    }
+    /// Preset families this module adds to `tool preset` (names, descriptions, expanded fields).
+    fn presets(&self) -> Vec<PresetFamilySpec> {
+        Vec::new()
+    }
 }
 
 /// 2. Expands a shot field into core scene fields (`terrain`, `instances`, `actors`, materials)
@@ -68,7 +196,9 @@ pub trait SceneSynthesisHook: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct PhysicsFrameSample {
     pub frame: usize,
+    /// Shot clock (time_scale_keys and hitstops applied), the time actors move on.
     pub time_s: f64,
+    /// Shot-clock time since the previous frame: 0 during a hitstop, half a frame at scale 0.5.
     pub dt_s: f64,
     pub substep_hz: f64,
 }
@@ -84,20 +214,29 @@ pub struct PhysicsActorState<'a> {
 pub struct PhysicsStepResult {
     /// Per-actor world-space coupling force / impulse `(actor_index, impulse_world)`.
     pub actor_impulses: Vec<(usize, V)>,
+    /// Lands in the shot result as `telemetry.<hook name>[] = {"frame": f, "data": telemetry}`.
     pub telemetry: Option<J>,
 }
 
 pub type WorldTransformFn = Arc<dyn Fn(f64) -> M + Send + Sync>;
 
 /// Solves a declarative `flight_6dof` block in memory (f64 RK4 + 2-stage shooting) and returns
-/// its rigid world transform track plus solve time in ms. Core `actors[].flight_6dof` and Pro
-/// `cosmos.flight` share this one engine; no keyframe files are written.
-pub fn flight_anchor(spec: &J) -> R<(WorldTransformFn, f64)> {
+/// its rigid world transform track, the solved samples (velocity, mass, throttle; read by
+/// `trajectory_out`) and solve time in ms. Core `actors[].flight_6dof` and Pro `cosmos.flight`
+/// share this one engine; no keyframe files are written.
+pub fn flight_anchor(
+    spec: &J,
+) -> R<(
+    WorldTransformFn,
+    Arc<crate::dynamics::flight_trajectory::InMemoryFlightTrack>,
+    f64,
+)> {
     use crate::dynamics::flight_trajectory::{parse_flight_spec, solve_flight_trajectory};
     let t0 = std::time::Instant::now();
-    let track = solve_flight_trajectory(&parse_flight_spec(spec)?)?;
+    let track = Arc::new(solve_flight_trajectory(&parse_flight_spec(spec)?)?);
     let ms = t0.elapsed().as_secs_f64() * 1e3;
-    Ok((Arc::new(move |t| track.transform_at(t)), ms))
+    let anchor = track.clone();
+    Ok((Arc::new(move |t| anchor.transform_at(t)), track, ms))
 }
 
 /// 3. Registers physics substep / 2-Way FSI / floating-origin actor coupling hooks.
@@ -107,6 +246,10 @@ pub trait PhysicsStepHook: Send + Sync {
         None
     }
     fn resolve_fields(&self, _job: &mut J, _dir: &Path) -> R<()> {
+        Ok(())
+    }
+    /// Submit-time check of a shot job this hook steps (`shot_field()` is `None` or set).
+    fn validate(&self, _job: &J) -> R<()> {
         Ok(())
     }
     fn validate_framing(&self, _job: &J) -> R<()> {
@@ -124,6 +267,8 @@ pub trait PhysicsStepHook: Send + Sync {
     ) -> R<Vec<Option<WorldTransformFn>>> {
         Ok(vec![None; actor_labels.len()])
     }
+    /// Called once per shot frame, in frame order, before rendering (GPU and CPU alike), when
+    /// `shot_field()` is `None` or set in the job.
     fn step(
         &self,
         _job: &J,
@@ -136,12 +281,15 @@ pub trait PhysicsStepHook: Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderStage {
+    /// Before meshes: the background layer (see [`PreparedRenderShot::draws_background`]).
     PreOpaque,
     PostVfx,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct RenderViewUniforms {
+    /// VFX clock: time_scale_keys applied, hitstops not (as for vfx_particles); the actors'
+    /// clock is [`PhysicsFrameSample::time_s`].
     pub time: f32,
     pub frame: usize,
     pub width: usize,
@@ -185,6 +333,17 @@ pub struct CpuRenderContext<'a> {
     pub depth: &'a mut [f32],
 }
 
+/// What an extension pass sees of one frame, the same on the GPU and CPU renderers.
+pub struct FrameSample<'a> {
+    pub frame: usize,
+    /// Simulation time `clock.at(frame / fps)`: the clock actors move on, so it follows
+    /// `time_scale_keys` and `hitstops`.
+    pub time_s: f64,
+    pub eye: V,
+    /// `(label, world transform)` of every actor at `time_s`, in `actors[]` order (f64).
+    pub actors: &'a [(&'a str, M)],
+}
+
 pub trait PreparedRenderShot: Send + Sync {
     fn stage(&self) -> RenderStage;
     fn create_gpu_state(
@@ -192,9 +351,22 @@ pub trait PreparedRenderShot: Send + Sync {
         gl: &Gl,
         fullscreen_vs: &str,
     ) -> Result<Box<dyn GpuRenderPassState>, String>;
-    fn prepare_frame(&self, frame: usize, eye: V) -> Box<dyn Any + Send + Sync>;
-    fn render_cpu(&self, _frame: usize, _ctx: &mut CpuRenderContext<'_>) -> R<()> {
+    fn prepare_frame(&self, s: &FrameSample<'_>) -> Box<dyn Any + Send + Sync>;
+    fn render_cpu(&self, _s: &FrameSample<'_>, _ctx: &mut CpuRenderContext<'_>) -> R<()> {
         Ok(())
+    }
+    /// Called once after the shot rendered; the object is merged into the shot result
+    /// (see [`merge_fragment`]: `warnings` append, object values such as `cost` merge one level).
+    fn report(&self) -> Option<J> {
+        None
+    }
+    /// Whether this pass paints the background: every pixel, scene-referred radiance already
+    /// times `view.exposure`. The first such pass owns the shot background (`result.background_source`
+    /// `extension:<shot field>`): the core sky, backdrop and floor are not drawn, the depth it writes
+    /// still hides meshes behind its solids, and the film treats every pixel no mesh covers as sky
+    /// (tonemapped; no fog, haze, AO or exposure). By default a PreOpaque pass draws the background.
+    fn draws_background(&self) -> bool {
+        self.stage() == RenderStage::PreOpaque
     }
 }
 
@@ -214,7 +386,16 @@ pub trait RenderPassHook: Send + Sync {
     fn resolve_fields(&self, _job: &mut J, _dir: &Path) -> R<()> {
         Ok(())
     }
+    /// Submit-time check of `job[shot_field()]` (shot jobs only, field present).
+    fn validate(&self, _job: &J) -> R<()> {
+        Ok(())
+    }
     fn prepare_shot(&self, job: &J) -> R<Option<Box<dyn PreparedRenderShot>>>;
+    /// Dry-run estimate, called only when `job[shot_field()]` is set; it lands in the plan as
+    /// `cost.<name()>`, next to the core entries (e.g. `{"steps":n,"samples":n}`).
+    fn cost(&self, _job: &J) -> R<Option<J>> {
+        Ok(None)
+    }
     /// GLSL this pass compiles, if any; it is shader-checked and reflected before the GPU starts.
     fn glsl_source(&self) -> Option<&str> {
         None
@@ -255,6 +436,8 @@ pub struct ExtensionRegistry {
     renders: Vec<Arc<dyn RenderPassHook>>,
     gates: Vec<Arc<dyn GateScoreHook>>,
     clis: Vec<Arc<dyn CliHook>>,
+    /// [`job_schema`] of this registry, built on first use.
+    schema: OnceLock<Arc<J>>,
 }
 
 impl ExtensionRegistry {
@@ -342,15 +525,214 @@ pub fn with_test_registry<T>(reg: ExtensionRegistry, f: impl FnOnce() -> T) -> T
     f()
 }
 
-pub(crate) fn is_reserved_pro_op(op: &str) -> bool {
-    is_reserved_pro_field(op)
+/// The job schema this build accepts. Validation, `tool describe`, `tool template` and `tool domain`
+/// all read this one schema: the core schema, plus [`merge_schema`] of the registry when there is one.
+pub fn job_schema() -> Arc<J> {
+    match current() {
+        Some(reg) => reg
+            .schema
+            .get_or_init(|| Arc::new(merge_schema(&reg)))
+            .clone(),
+        None => crate::discovery::core_schema().clone(),
+    }
 }
 
-pub(crate) fn is_reserved_pro_field(field: &str) -> bool {
-    matches!(
-        field,
-        "cosmos" | "terra_fsi" | "terra-fsi" | "fsi_2way" | "fsi-2way"
-    )
+/// The core schema plus each extension op as `$defs/op_<op>` (and `result_<op>`, a `oneOf` entry)
+/// with its own `$defs` hoisted as `<op>.<name>` so they never meet a core def and the `dry_run` key
+/// the server plans for every op, then each extension shot field on the core ops whose
+/// [`HookFields`] take it (an existing core field keeps its schema).
+fn merge_schema(reg: &ExtensionRegistry) -> J {
+    let mut s = crate::discovery::schema().clone();
+    for h in reg.ops() {
+        let spec = h.spec();
+        let op = spec.op;
+        let (mut def, mut result) = (spec.schema, spec.result_schema);
+        let own = match &mut def {
+            J::Obj(m) => {
+                if let Some(J::Obj(p)) = m.get_mut("properties") {
+                    p.entry("dry_run".into())
+                        .or_insert_with(|| obj([("type", st("boolean"))]));
+                }
+                m.remove("$defs")
+            }
+            _ => None,
+        };
+        if let Some(J::Obj(own)) = own {
+            let names: BTreeSet<String> = own.keys().cloned().collect();
+            for (name, mut d) in own {
+                rename_refs(&mut d, op, &names);
+                s["$defs"][format!("{op}.{name}").as_str()] = d;
+            }
+            rename_refs(&mut def, op, &names);
+            if let Some(r) = &mut result {
+                rename_refs(r, op, &names);
+            }
+        }
+        s["$defs"][format!("op_{op}").as_str()] = def;
+        if let Some(r) = result {
+            s["$defs"][format!("result_{op}").as_str()] = r;
+        }
+        let entry = obj([("$ref", st(&format!("#/$defs/op_{op}")))]);
+        if let J::Arr(one_of) = &mut s["oneOf"]
+            && !one_of.contains(&entry)
+        {
+            one_of.push(entry);
+        }
+    }
+    let physics: Vec<&str> = reg.physics.iter().filter_map(|h| h.shot_field()).collect();
+    let scene: Vec<&str> = reg.scenes.iter().map(|h| h.shot_field()).collect();
+    let render: Vec<&str> = reg.renders.iter().map(|h| h.shot_field()).collect();
+    let schemas: std::collections::BTreeMap<&str, J> = physics
+        .iter()
+        .chain(&scene)
+        .chain(&render)
+        .map(|&f| (f, field_schema(&s, reg, f)))
+        .collect();
+    for d in crate::ops::OPS {
+        let takes = match d.hook_fields {
+            HookFields::None => continue,
+            HookFields::Physics => physics.clone(),
+            HookFields::PhysicsScene => [&physics[..], &scene[..]].concat(),
+            HookFields::All => [&physics[..], &scene[..], &render[..]].concat(),
+        };
+        // an extension op of the same name replaced this def above
+        if reg.find_op(d.name).is_some() {
+            continue;
+        }
+        if let J::Obj(props) = &mut s["$defs"][format!("op_{}", d.name).as_str()]["properties"] {
+            for f in takes {
+                props
+                    .entry(f.to_owned())
+                    .or_insert_with(|| schemas[f].clone());
+            }
+        }
+    }
+    s
+}
+
+/// What extension shot field `f` takes: the object of the registered op named `f` or of the add-in
+/// that owns `f` (`terra_fsi` -> `terra-fsi`), without what only a standalone job has (`op`,
+/// `dry_run`, `required`); free-form when no op describes it.
+fn field_schema(s: &J, reg: &ExtensionRegistry, f: &str) -> J {
+    let owner = std::iter::once(f)
+        .chain(addin_for(f).map_or(&[][..], |a| a.ops).iter().copied())
+        .find(|op| reg.find_op(op).is_some());
+    let Some(op) = owner else {
+        return obj([(
+            "description",
+            st(&format!(
+                "free-form: read by the extension that registered '{f}', which publishes no schema for it"
+            )),
+        )]);
+    };
+    // shortcut: op-only fields (fps, output_mode, ...) stay listed; upgrade when a hook can publish
+    // the schema of its own field
+    let mut def = s["$defs"][format!("op_{op}").as_str()].clone();
+    if let J::Obj(m) = &mut def {
+        if let Some(J::Obj(p)) = m.get_mut("properties") {
+            p.remove("op");
+            p.remove("dry_run");
+        }
+        m.remove("required");
+        let about = m
+            .get("description")
+            .and_then(|d| d.s().ok())
+            .unwrap_or_default();
+        let about = format!(
+            "{about} The fields of the {op} op without `op`: formframe tool describe --op {op}"
+        );
+        m.insert("description".into(), st(about.trim_start()));
+    }
+    def
+}
+
+/// Points `#/$defs/<name>` at the hoisted `<op>.<name>` for each of the extension's own def names.
+fn rename_refs(v: &mut J, op: &str, names: &BTreeSet<String>) {
+    match v {
+        J::Arr(items) => items.iter_mut().for_each(|x| rename_refs(x, op, names)),
+        J::Obj(m) => {
+            for (k, x) in m.iter_mut() {
+                match x {
+                    J::Str(r) if k == "$ref" => {
+                        if let Some(name) = r.strip_prefix("#/$defs/")
+                            && names.contains(name)
+                        {
+                            let hoisted = format!("#/$defs/{op}.{name}");
+                            *r = hoisted;
+                        }
+                    }
+                    _ => rename_refs(x, op, names),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Folds one extension fragment into a core result object (shot result or dry-run plan):
+/// `warnings` entries append after the core ones, an object merges one level into the core object
+/// of the same key (`cost`, `telemetry`), a new key is added. A key that would replace a core value
+/// is dropped with a warning, so an extension never rewrites what the core reported.
+pub(crate) fn merge_fragment(result: &mut J, source: &str, fragment: J) -> R<()> {
+    let J::Obj(fields) = fragment else {
+        result["warnings"].push(st(&format!(
+            "extension {source}: result fragment is not a JSON object; dropped"
+        )))?;
+        return Ok(());
+    };
+    let mut clashes = Vec::new();
+    for (k, v) in fields {
+        if v == J::Null {
+            continue;
+        }
+        match (k == "warnings", &mut result[k.as_str()], v) {
+            (true, slot @ (J::Null | J::Arr(_)), J::Arr(items)) => {
+                for w in items {
+                    slot.push(w)?;
+                }
+            }
+            (true, _, _) => clashes.push(k),
+            (_, slot @ J::Null, v) => *slot = v,
+            (_, J::Obj(dst), J::Obj(src)) => {
+                for (sk, sv) in src {
+                    if dst.contains_key(&sk) {
+                        clashes.push(format!("{k}.{sk}"));
+                    } else {
+                        dst.insert(sk, sv);
+                    }
+                }
+            }
+            _ => clashes.push(k),
+        }
+    }
+    for c in clashes {
+        result["warnings"].push(st(&format!(
+            "extension {source}: '{c}' would replace a core result value; dropped"
+        )))?;
+    }
+    Ok(())
+}
+
+/// Dry-run `cost` of an extension op's job (`cost.<op>`) and of every render hook whose field is set
+/// (`cost.<hook name>`), merged into `plan`.
+pub(crate) fn merge_hook_costs(job: &J, plan: &mut J) -> R<()> {
+    let Some(reg) = current() else {
+        return Ok(());
+    };
+    if let Some(h) = reg.find_op(job["op"].s()?)
+        && let Some(c) = h.cost(job)?
+    {
+        crate::cost::attach(plan, vec![(h.spec().op, c)]);
+    }
+    for h in reg.render_hooks() {
+        if job[h.shot_field()] != J::Null
+            && let Some(c) = h.cost(job)?
+        {
+            // the core cost format and warning rule apply to extension entries too
+            crate::cost::attach(plan, vec![(h.name(), c)]);
+        }
+    }
+    Ok(())
 }
 
 /// Applies every registered scene hook whose field is set; `None` when nothing was synthesized.
@@ -367,19 +749,20 @@ pub(crate) fn synthesize_scene(j: &J) -> R<Option<J>> {
     Ok(out)
 }
 
+/// Rejects a paid op or field this build does not register, before schema validation can call it
+/// an unknown name.
 pub(crate) fn check_community_pro_request(j: &J) -> R<()> {
-    if current().is_some() {
-        return Ok(());
-    }
     if let Ok(op) = j["op"].s()
-        && is_reserved_pro_op(op)
+        && let Some(a) = missing_addin(op)
     {
-        return pro_required_error();
+        return pro_required_error(a, op);
     }
-    if let Ok(obj) = j.obj() {
-        for (k, v) in obj {
-            if is_reserved_pro_field(k) && *v != J::Null {
-                return pro_required_error();
+    if let Ok(fields) = j.obj() {
+        for (k, v) in fields {
+            if *v != J::Null
+                && let Some(a) = missing_addin(k)
+            {
+                return pro_required_error(a, k);
             }
         }
     }

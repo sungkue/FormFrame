@@ -338,6 +338,7 @@ fn motion_diff_detects_world_direction_ground_penetration_foot_sliding_and_balan
   "clip": "Lean",
   "output": "lean.glb",
   "fps": 30,
+  "thresholds": {"balance_offset_m": 0.12},
   "deltas": [
     {"bone": "Hips", "from_frame": 0, "to_frame": 10, "trans": [0.0, 0.0, 0.55], "ease_in_f": 2},
     {"bone": "LeftThigh", "from_frame": 0, "to_frame": 10, "trans": [0.0, 0.0, -0.55], "ease_in_f": 2},

@@ -1,7 +1,7 @@
 use crate::buffers::read_file;
 use crate::{R, fail, json::*, math::*, model::*};
 use crate::{
-    kinematics::{ik, pole_local, turn},
+    kinematics::{ReachMiss, ik, pole_local, turn},
     tracks::*,
 };
 use std::path::Path;
@@ -124,9 +124,13 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
     if units <= 0. {
         return fail("meters_per_unit must be positive");
     }
-    if times.len().saturating_mul(m.names.len()) > 1_000_000 {
-        return fail("pose data exceeds budget");
-    }
+    // the output poses and their export copy
+    crate::dynamics::check_track_size(
+        "retarget output poses (frames x bones)",
+        times.len() as f64 * m.names.len() as f64,
+        2 * std::mem::size_of::<Tr>(),
+        "shorten the output (source_range, cut, retime or fps)",
+    )?;
     let Calibration {
         fixed,
         swapped,
@@ -217,16 +221,25 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
     let mut poses = forward_poses(
         m, &base, &w, &tracks, &times, root, scale, automatic, &links, &chains,
     )?;
+    let sigma = j["rotation_sigma"].opt_f(if automatic {
+        (fps / 30.)
+            * (kept.len() as f64 / times.len() as f64)
+                .sqrt()
+                .clamp(1., 2.5)
+    } else {
+        0.
+    })?;
+    if j["rotation_sigma"] == J::Null && sigma > 0. {
+        crate::system::adjusted(
+            "rotation_sigma",
+            J::Null,
+            J::Num(sigma),
+            "auto_mapping_smoothing",
+        );
+    }
     crate::timeline::smooth_rotations(
         &mut poses,
-        j["rotation_sigma"].opt_f(if automatic {
-            (fps / 30.)
-                * (kept.len() as f64 / times.len() as f64)
-                    .sqrt()
-                    .clamp(1., 2.5)
-        } else {
-            0.
-        })?,
+        sigma,
         edit["hit_frame"].u().ok(),
         j["hit_protect"].opt_u(if automatic { 0 } else { 1 })?,
     )?;
@@ -241,19 +254,29 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         m, &mut poses, &base, &w, &feet, &markers, root_id, fps, duration, into, from, automatic,
         preserve,
     );
-    let qa_cfg = crate::quality::params(j)?;
-    let floor = qa_cfg["floor_y"].opt_f(lowest(m, &w))?;
+    let qa_cfg = crate::input_doc(j, "config")?;
+    let (floor, floor_rule) = if qa_cfg["floor_y"] == J::Null {
+        (lowest(m, &w), "calibration_pose_mesh_min_y")
+    } else {
+        (qa_cfg["floor_y"].f()?, "config.floor_y")
+    };
     let mut qa = obj([("fps", J::Num(fps)), ("floor_y", J::Num(floor))]);
+    let mut tell_held = None;
     if let Some(count) = tell {
         qa["tell_frames"] = num(count);
         // The game owns the anticipation interval. Keep its authored preparation pose until the strike begins.
-        if count > 0 && count < poses.len() {
+        if count > 0 && count < poses.len() && j["hold_tell_pose"] != J::Bool(false) {
             let ready = poses[count].clone();
             let source = times[count];
             for frame in 0..count {
                 poses[frame].clone_from(&ready);
                 times[frame] = source;
             }
+            let held = arr([num(0), num(count - 1)]);
+            if j["hold_tell_pose"] == J::Null {
+                crate::system::adjusted("hold_tell_pose", J::Null, held.clone(), "tell_pose_held");
+            }
+            tell_held = Some(held);
         }
     }
     if event != J::Null {
@@ -302,8 +325,21 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
             ("contact_ids", arr(span.iter().map(|s| num(s[k])))),
         ])
     }));
-    let (max_lift, residual, contact_frames) = solve_constraints(
-        m, j, &qa_cfg, &chains, &mut poses, &feet, &goals, root_id, automatic, fps, &w, floor,
+    let mut warnings = vec![];
+    let (max_lift, residual, contact_frames, feet_miss, ik_report) = solve_constraints(
+        m,
+        j,
+        &qa_cfg,
+        &chains,
+        &mut poses,
+        &feet,
+        &goals,
+        root_id,
+        automatic,
+        fps,
+        &w,
+        floor,
+        &mut warnings,
     )?;
     let cubic = match j["interpolation"].s().unwrap_or("linear") {
         "linear" => false,
@@ -328,7 +364,6 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         },
     )?;
     // A segment played far slower than the source is a few frames held on screen, not motion.
-    let mut warnings = vec![];
     for p in edit["retime"].list()?.windows(2) {
         let (a, b) = (p[0].items()?, p[1].items()?);
         let (src, out) = (b[0].f()? - a[0].f()?, b[1].f()? - a[1].f()?);
@@ -386,7 +421,21 @@ pub fn retarget(m: &Model, j: &J) -> R<J> {
         ("contact_samples", num(contact_frames)),
         ("max_floor_lift_model_units", J::Num(max_lift)),
         ("max_contact_error_model_units", J::Num(residual)),
+        ("contacts_reached", J::Bool(feet_miss.frames.is_empty())),
+        ("rotation_sigma", J::Num(sigma)),
+        ("floor_y", J::Num(floor)),
+        ("floor_rule", st(floor_rule)),
     ]);
+    if let Some(held) = tell_held {
+        result["tell_held_frames"] = held;
+    }
+    if let Some(frames) = feet_miss.ranges() {
+        result["max_contact_deficit_model_units"] = J::Num(feet_miss.max);
+        result["unreachable_contact_frames"] = st(&frames);
+    }
+    if !ik_report.is_empty() {
+        result["ik_report"] = arr(ik_report);
+    }
     if events != J::Null {
         result["events"] = events;
     }
@@ -403,12 +452,35 @@ struct MotionSource {
     srcfps: f64,
     rig_info: J,
 }
+/// JSON tracks: the documented `{"joints":{..}}` layout, or legacy per-frame rows `[{name:[x,y,z]}, ...]`.
+fn json_tracks(meta: &J) -> R<Tracks> {
+    if let J::Arr(frames) = meta {
+        let mut t = Tracks::new();
+        let first = frames.first().ok_or("empty tracks")?.obj()?;
+        for name in first.keys() {
+            t.insert(
+                name.clone(),
+                frames
+                    .iter()
+                    .map(|fr| point(&fr[name.as_str()]))
+                    .collect::<R<_>>()?,
+            );
+        }
+        return Ok(t);
+    }
+    crate::tracks::check(meta, 3..=3)?;
+    meta["joints"]
+        .obj()?
+        .iter()
+        .map(|(k, v)| Ok((k.clone(), v.items()?.iter().map(point).collect::<R<_>>()?)))
+        .collect()
+}
 fn load_motion(m: &Model, j: &J) -> R<MotionSource> {
     let automatic = j["mapping"] == J::Null;
     let mut cfg = if automatic {
         obj([])
     } else {
-        crate::read_json(Path::new(j["mapping"].s()?))?
+        crate::input_doc(j, "mapping")?
     };
     let path = Path::new(j["tracks"].s()?);
     let bytes = read_file(path, 24 << 20)?;
@@ -425,32 +497,16 @@ fn load_motion(m: &Model, j: &J) -> R<MotionSource> {
             },
         )?
     } else {
-        meta = parse(&bytes)?;
-        if let J::Arr(frames) = &meta {
-            let mut t = Tracks::new();
-            let first = frames.first().ok_or("empty tracks")?.obj()?;
-            for name in first.keys() {
-                t.insert(
-                    name.clone(),
-                    frames
-                        .iter()
-                        .map(|fr| point(&fr[name.as_str()]))
-                        .collect::<R<_>>()?,
-                );
-            }
-            t
-        } else {
-            meta["joints"]
-                .obj()?
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), v.items()?.iter().map(point).collect::<R<_>>()?)))
-                .collect::<R<_>>()?
-        }
+        let named = |e: Box<dyn std::error::Error + Send + Sync>| {
+            format!("tracks: {}: {e}", path.display())
+        };
+        meta = parse(&bytes).map_err(named)?;
+        json_tracks(&meta).map_err(named)?
     };
     drop(bytes);
     let n = tracks.values().next().ok_or("no joints")?.len();
-    if n == 0 || n > 36001 || tracks.values().any(|v| v.len() != n) || meta["frames"].opt_u(n)? != n
-    {
+    // source rows are bounded by the 24 MB read above; output memory is checked against the budget
+    if n == 0 || tracks.values().any(|v| v.len() != n) || meta["frames"].opt_u(n)? != n {
         return fail("inconsistent frame count");
     }
     let srcfps = rate(&meta["fps"], j["source_fps"].opt_f(30.)?)?;
@@ -541,11 +597,7 @@ fn map_time(j: &J, meta: &J, tracks: &Tracks, n: usize, srcfps: f64, fps: f64) -
         if span[1] >= n {
             return fail("source_range outside track");
         }
-        let timing = if let Ok(p) = j["timing"].s() {
-            crate::read_config(Path::new(p))?
-        } else {
-            j["timing"].clone()
-        };
+        let timing = crate::input_doc(j, "timing")?;
         let tell_frames = (timing["tell_s"].f()? * fps).round() as usize;
         tell = Some(tell_frames);
         let (onset, hit, info) = crate::observation::event(
@@ -1196,7 +1248,8 @@ fn solve_constraints(
     fps: f64,
     w: &World,
     floor: f64,
-) -> R<(f64, f64, usize)> {
+    warnings: &mut Vec<J>,
+) -> R<(f64, f64, usize, ReachMiss, Vec<J>)> {
     let targets_ik = j["ik_targets"]
         .list()?
         .iter()
@@ -1221,6 +1274,9 @@ fn solve_constraints(
     let mut residual: f64 = 0.;
     let mut contact_frames = 0;
     let mut max_lift = 0f64;
+    // foot contacts the root shift left out of reach, and each ik_targets goal's
+    let mut feet_miss = ReachMiss::default();
+    let mut ik_miss = vec![ReachMiss::default(); targets_ik.len()];
     let blend = (fps * 0.1).round().max(1.) as usize;
     for (frame, p) in poses.iter_mut().enumerate() {
         if let Some(a) = &apparel {
@@ -1259,7 +1315,7 @@ fn solve_constraints(
                 } else {
                     ft.pole
                 };
-                ik(m, p, ft.ids, *goal, pole, ft.local_pole);
+                feet_miss.add(frame, ik(m, p, ft.ids, *goal, pole, ft.local_pole));
             }
         }
         if automatic || qa_cfg["floor_y"] != J::Null {
@@ -1271,8 +1327,8 @@ fn solve_constraints(
                 }
             }
         }
-        for target in &targets_ik {
-            target.apply(m, p, frame)
+        for (target, miss) in targets_ik.iter().zip(&mut ik_miss) {
+            miss.add(frame, target.apply(m, p, frame));
         }
         // IK and authored limits can conflict. Score residuals on the bounded exported pose.
         if !feet.is_empty() || !targets_ik.is_empty() {
@@ -1290,5 +1346,21 @@ fn solve_constraints(
         }
         crate::tick()?
     }
-    Ok((max_lift, residual, contact_frames))
+    if let Some(frames) = feet_miss.ranges() {
+        warnings.push(st(&format!(
+            "retarget foot contacts: out of reach by up to {:.4} model units on frames {frames} even after shifting the root (the contacts lie farther apart than the legs span); the legs were clamped (no bone stretch), so check the foot contacts (source_contact_frames) or the root mapping",
+            feet_miss.max
+        )));
+    }
+    let mut ik_report = vec![];
+    for (target, miss) in targets_ik.iter().zip(&ik_miss) {
+        let (a, b) = target.frames();
+        let mut row = obj([
+            ("bones", arr(target.bones().map(|i| st(&m.names[i])))),
+            ("frames", arr([num(a), num(b)])),
+        ]);
+        miss.fill(&mut row);
+        ik_report.push(row);
+    }
+    Ok((max_lift, residual, contact_frames, feet_miss, ik_report))
 }

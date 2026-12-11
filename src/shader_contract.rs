@@ -141,7 +141,8 @@ pub fn heuristic(name: &str, initial: Option<f64>) -> ParamSpec {
     let n = name.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| n.contains(k));
     let (min, max, default, jnd, log_scale);
-    if has(&["gain", "intensity", "emission", "density"]) {
+    // multiplicative light scales; `exposure` before the `exp`onent class below, which it would otherwise match
+    if has(&["gain", "intensity", "emission", "density", "exposure"]) {
         default = initial.map_or(1.0, |v| v as f32);
         (min, max, jnd, log_scale) = (0.1, 8.0, 0.1 * default, true);
     } else if has(&["exp", "power", "sharpness", "falloff"]) {
@@ -433,6 +434,260 @@ pub fn shader_check_source(src: &str, init: &J) -> ShaderCheck {
     }
 }
 
+/// What a global GLSL declaration introduces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlslKind {
+    Uniform,
+    In,
+    Out,
+    Variable,
+    Function,
+    Struct,
+}
+
+/// One name declared at global scope (outside every `{}` and `()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlslGlobal {
+    pub kind: GlslKind,
+    /// Type with its array suffix (`vec4`, `float[3]`); a function's return type; empty for a struct.
+    pub ty: String,
+    pub name: String,
+    /// 1-based line in the source.
+    pub line: usize,
+}
+
+impl std::fmt::Display for GlslGlobal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (ty, name) = (&self.ty, &self.name);
+        match self.kind {
+            GlslKind::Uniform => write!(f, "uniform {ty} {name}"),
+            GlslKind::In => write!(f, "in {ty} {name}"),
+            GlslKind::Out => write!(f, "out {ty} {name}"),
+            GlslKind::Variable => write!(f, "global {ty} {name}"),
+            GlslKind::Function => write!(f, "function {ty} {name}()"),
+            GlslKind::Struct => write!(f, "struct {name}"),
+        }
+    }
+}
+
+/// Identifiers, numbers and the punctuation a declaration needs, with lines; `#` lines are skipped
+/// (GLSL has no string literals, quotes only appear in those lines).
+// shortcut: `#if 0`/`#else` branches are read as live code and macros are not expanded (`uniform
+// VEC u_x;` keeps type `VEC`); run a real preprocessor pass if user files start relying on either.
+fn tokens(code: &str) -> Vec<(&str, usize)> {
+    let b = code.as_bytes();
+    let (mut out, mut i, mut line, mut line_start) = (Vec::new(), 0, 1, true);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            (line, line_start, i) = (line + 1, true, i + 1);
+        } else if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'#' && line_start {
+            // to the end of the line; a `\` before the newline continues it
+            let continued = |i: usize| code[..i].trim_end_matches('\r').ends_with('\\');
+            while i < b.len() && (b[i] != b'\n' || continued(i)) {
+                line += usize::from(b[i] == b'\n');
+                i += 1;
+            }
+        } else {
+            line_start = false;
+            let s = i;
+            if c.is_ascii_digit() {
+                while i < b.len() && (is_id(b[i]) || b[i] == b'.') {
+                    i += 1;
+                }
+            } else if is_id(c) {
+                while i < b.len() && is_id(b[i]) {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                if !b";{}()[],=".contains(&c) {
+                    continue;
+                }
+            }
+            out.push((&code[s..i], line));
+        }
+    }
+    out
+}
+
+/// Index after the `)` / `]` closing the bracket at `stmt[open]`.
+fn close(stmt: &[(&str, usize)], open: usize) -> usize {
+    let mut depth = 0i32;
+    for (k, (t, _)) in stmt.iter().enumerate().skip(open) {
+        depth += match *t {
+            "(" | "[" => 1,
+            ")" | "]" => -1,
+            _ => 0,
+        };
+        if depth == 0 {
+            return k + 1;
+        }
+    }
+    stmt.len()
+}
+
+/// `[N]` at `stmt[at]` as text, and the index after it.
+fn array_suffix(stmt: &[(&str, usize)], at: usize) -> (String, usize) {
+    if stmt.get(at).is_none_or(|t| t.0 != "[") {
+        return (String::new(), at);
+    }
+    let end = close(stmt, at);
+    (stmt[at..end].iter().map(|t| t.0).collect(), end)
+}
+
+/// The names one global statement (tokens before its `;` or `{`) declares.
+fn declare(stmt: &[(&str, usize)], out: &mut Vec<GlslGlobal>) {
+    let mut kind = GlslKind::Variable;
+    let mut i = 0;
+    while let Some(&(t, _)) = stmt.get(i) {
+        match t {
+            "precision" => return,
+            "uniform" => kind = GlslKind::Uniform,
+            "in" | "varying" | "attribute" => kind = GlslKind::In,
+            "out" => kind = GlslKind::Out,
+            "layout" => {
+                i = close(stmt, i + 1);
+                continue;
+            }
+            "const" | "flat" | "smooth" | "noperspective" | "centroid" | "sample" | "invariant"
+            | "precise" | "highp" | "mediump" | "lowp" => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    let rest = &stmt[i..];
+    let ident = |at: usize| {
+        rest.get(at).copied().filter(|t| {
+            let c = t.0.as_bytes()[0];
+            c.is_ascii_alphabetic() || c == b'_'
+        })
+    };
+    let mut push = |kind, ty, name: &str, line| {
+        out.push(GlslGlobal {
+            kind,
+            ty,
+            name: name.to_string(),
+            line,
+        })
+    };
+    if rest.first().is_some_and(|t| t.0 == "struct") {
+        if let Some((name, line)) = ident(1) {
+            push(GlslKind::Struct, String::new(), name, line);
+        }
+        return;
+    }
+    let Some((ty, _)) = ident(0) else { return };
+    let (arr, mut j) = array_suffix(rest, 1);
+    let ty = format!("{ty}{arr}");
+    // shortcut: members of a uniform/interface block (`uniform B { .. };`) and the instance names
+    // of `struct S { .. } s;` are not listed; parse them if user files start declaring those.
+    while let Some((name, line)) = ident(j) {
+        if rest.get(j + 1).is_some_and(|t| t.0 == "(") {
+            push(GlslKind::Function, ty, name, line);
+            return;
+        }
+        let (arr, k) = array_suffix(rest, j + 1);
+        push(kind, format!("{ty}{arr}"), name, line);
+        // skip `= init` up to the next declarator of a comma list
+        j = k;
+        let mut depth = 0i32;
+        while let Some(&(t, _)) = rest.get(j) {
+            j += 1;
+            match t {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth -= 1,
+                "," if depth == 0 => break,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Every global declaration of `src`, comments and `#` lines skipped.
+pub fn glsl_globals(src: &str) -> Vec<GlslGlobal> {
+    let sc = scan(src);
+    let (mut out, mut stmt, mut depth) = (Vec::new(), Vec::new(), 0usize);
+    for (t, line) in tokens(&sc.code) {
+        match (depth, t) {
+            (0, ";" | "{") => {
+                declare(&stmt, &mut out);
+                stmt.clear();
+                depth = usize::from(t == "{");
+            }
+            (0, "}") => stmt.clear(),
+            (0, _) => stmt.push((t, line)),
+            (_, "{") => depth += 1,
+            (_, "}") => depth -= 1,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every identifier `src` names outside comments, `#` lines included (a macro body can use a
+/// global); numbers such as `1e4` are not identifiers.
+pub fn glsl_identifiers(src: &str) -> std::collections::BTreeSet<String> {
+    let code = scan(src).code;
+    let b = code.as_bytes();
+    let (mut out, mut i) = (std::collections::BTreeSet::new(), 0);
+    while i < b.len() {
+        let s = i;
+        while i < b.len() && is_id(b[i]) {
+            i += 1;
+        }
+        if i == s {
+            i += 1;
+        } else if !b[s].is_ascii_digit() && (s == 0 || b[s - 1] != b'.') {
+            out.insert(code[s..i].to_string());
+        }
+    }
+    out
+}
+
+/// The one rule for user GLSL the engine compiles between its own source. `engine` is source
+/// always compiled with the file (prelude, main()): the file must not declare any of its global
+/// names. `optional` uniforms `(name, GLSL type)` are declared by the engine only when the file
+/// does not; the file may declare one only as a uniform of that type. `optional_path` names their
+/// JSON object in errors. Line numbers in errors are lines of `user`.
+pub fn check_user_glsl<'a>(
+    user: &str,
+    engine: &[&str],
+    optional: impl IntoIterator<Item = (&'a str, &'a str)>,
+    optional_path: &str,
+) -> R<()> {
+    let user = glsl_globals(user);
+    let engine: Vec<GlslGlobal> = engine.iter().flat_map(|s| glsl_globals(s)).collect();
+    for g in &user {
+        if let Some(e) = engine.iter().find(|e| e.name == g.name) {
+            return crate::fail(&format!(
+                "line {} declares {g}, but the engine already declares {e}; remove or rename it",
+                g.line
+            ));
+        }
+    }
+    for (name, ty) in optional {
+        let Some(g) = user.iter().find(|g| g.name == name) else {
+            continue;
+        };
+        if g.kind != GlslKind::Uniform {
+            return crate::fail(&format!(
+                "{optional_path}.{name} is declared by the engine as uniform {ty}, but line {} of the shader declares {g}; rename one",
+                g.line
+            ));
+        }
+        if g.ty != ty {
+            return crate::fail(&format!(
+                "{optional_path}.{name} is {ty} in JSON but the shader declares it {} (line {})",
+                g.ty, g.line
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +803,85 @@ mod tests {
         let r = shader_check_source(&src, &J::Null);
         assert!(t.elapsed().as_millis() < 50, "took {:?}", t.elapsed());
         assert!(r.errors.is_empty(), "{:?}", r.errors);
+    }
+
+    #[test]
+    fn glsl_globals_lists_global_declarations_only() {
+        let src = "#define K 2 \\\n  uniform float not_a_decl;\n\
+                   // uniform vec4 in_line_comment;\n\
+                   /* uniform vec4 in_block\n comment; */ uniform highp vec4 u_a, u_b[K] = vec4[K](vec4(1.0, 2.0), vec4(0.0));\n\
+                   layout(location = 1) out vec4 o; flat in int v_id;\n\
+                   const float uniformity = 1.0;\n\
+                   struct Light { vec3 dir; };\n\
+                   vec3 f(in vec3 v, out float t) { float local = 1.0; t = local; return v; }\n\
+                   float g(float x);\n\
+                   precision highp float;\n";
+        let got: Vec<String> = glsl_globals(src)
+            .iter()
+            .map(|g| format!("{}@{}", g, g.line))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "uniform vec4 u_a@5",
+                "uniform vec4[K] u_b@5",
+                "out vec4 o@6",
+                "in int v_id@6",
+                "global float uniformity@7",
+                "struct Light@8",
+                "function vec3 f()@9",
+                "function float g()@10",
+            ]
+        );
+    }
+
+    #[test]
+    fn glsl_identifiers_skip_comments_numbers_and_members() {
+        let src = "#define LIT(n) ff_lit(vec3(1.0), 0.5, 0.0, n)\n\
+                   // u_in_comment\n/* u_in_block */ float x = 1e4 + 2.5e-3 + v.xyz.x;\n";
+        let got: Vec<String> = glsl_identifiers(src).into_iter().collect();
+        assert_eq!(got, ["LIT", "define", "ff_lit", "float", "n", "v", "vec3", "x"]);
+    }
+
+    #[test]
+    fn user_glsl_may_declare_an_engine_optional_uniform_only_with_its_type() {
+        let engine = [
+            "uniform float u_time;\nlayout(location = 0) out vec4 out_rt0;\n",
+            "void main() { }\n",
+        ];
+        let opt = [("u_xtra", "vec4")];
+        let check = |user: &str| check_user_glsl(user, &engine, opt, "custom_shader.uniforms");
+        assert!(check("uniform vec4 u_xtra;\nvec4 shade() { return u_xtra; }").is_ok());
+        // a commented-out declaration and a local that shadows an engine name are not declarations
+        assert!(
+            check("// uniform float u_xtra;\nvec4 shade() { float u_time = 1.0; return vec4(u_time); }")
+                .is_ok()
+        );
+        let e = check("\nuniform float u_xtra;").unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "custom_shader.uniforms.u_xtra is vec4 in JSON but the shader declares it float"
+            ) && e.contains("line 2"),
+            "{e}"
+        );
+        let e = check("vec4 u_xtra() { return vec4(0.0); }")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("custom_shader.uniforms.u_xtra") && e.contains("function"),
+            "{e}"
+        );
+        for (user, name) in [
+            ("uniform float u_time;", "u_time"),
+            ("out vec4 out_rt0;", "out_rt0"),
+            ("void main() { }", "main"),
+        ] {
+            let e = check(user).unwrap_err().to_string();
+            assert!(
+                e.contains(name) && e.contains("engine already declares"),
+                "{user}: {e}"
+            );
+        }
     }
 
     #[test]

@@ -1,62 +1,33 @@
-# FormFrame Domain Guide: `pipeline` (7 ops)
+# pipeline
 
-> CLI 드릴다운: `formframe tool domain pipeline --json` | `formframe tool describe --op <op> [--fields a,b.c] [--full] --json`
+op·필드: `formframe tool domain pipeline --json`, `formframe tool describe --op <op> --json`. 응답·종료 코드·출력 보호: [CONTRACT.md](CONTRACT.md).
 
-여러 단계를 한 번에 잇고(`batch`), 오래 걸리는 일을 데몬에서 비동기로 돌리는(`job-*`) 도메인이다. `score`·`diff`는 카탈로그에만 있고 세부는 `tool describe --op <op>`로 본다.
+## `batch` 참조
 
-## 핵심 원칙
-- 2단계 이상이면 `batch`로 묶으면 편하다. 중간 파일을 직접 들고 다니지 않고 `@step_id`로 이어 준다.
-- 서로 의존하지 않는 스텝은 `max_parallel`(1..=256)로 병렬이 된다. 결과는 SHA-256 캐시로 재사용된다.
-- 오래 걸리는 렌더는 `"async": true`로 던지고 `job-wait`로 기다리면 폴링이 필요 없다.
-- `batch`의 조건 실행 기능으로 `only_if_pass`가 있다. 필요할 때만 쓴다.
-- 자원 설정은 대개 기본값이 무난하다. 메모리가 모자랄 때만 `--mem-mb`나 `--renders`를 건드린다.
+| 문자열 | 값 |
+|---|---|
+| `"@id"` | 스텝 `id`의 `product`(주 산출물 경로) |
+| `"@id.a.b"` | 스텝 기록의 경로 `a.b`. 기록 키: `product`, `cameras`, `camera_track`, `light_track`, `result` (예: `@bake.result.source_frames`) |
+| `"@rest"` | 치환하지 않는다(바인드 포즈 이름) |
 
-## `@step_id` 참조
-- `@id`: 그 스텝의 주 산출물 경로(`.glb`/`.png`/`.mp4`/`.json`)
-- `@id.cameras`: `calibrate-camera`가 낸 `cameras.json`
-- `@id.camera_track` / `@id.light_track`: `shot`이 내보낸 트랙 JSON
-- `@id.result.<field>`: 앞 스텝 JSON 응답의 필드(예: `@bake.result.source_frames`)
-- `async: true` 스텝을 참조하는 후속 스텝도 `async: true`로 둔다(엔진 제약).
+값이 없는 참조는 실행 시 `step reference <s> has no value` 오류, `--dry-run`에서는 그대로 둔다. 객체·배열 안의 모든 문자열을 치환한다.
 
-## 비동기 잡
-`job-status`(상태), `job-wait`(`job_ids`, `any: true`, `timeout_ms`), `job-cancel`(즉시 취소), `job-list`(목록 필터). 잡 여러 개를 냈다면 `{"op":"job-wait","job_ids":["...","..."],"any":true}`로 먼저 끝나는 것부터 받으면 편하다.
+## 출력과 캐시
 
-## 병렬·리소스 플래그
-| CLI 플래그 | 환경변수 | 기본값 |
-|---|---|---|
-| `--threads N\|auto` | `FORMFRAME_THREADS` | 생략 시 `floor(cores×3/4)`(`2..=32`), `--cpu-pct`만 주면 `floor(cores×pct/100)`, `auto`=전체 코어(최대 256) |
-| `--renders N\|auto` | `FORMFRAME_RENDERS` | 선택된 `--threads` 수(`1..=256`) |
-| `--cpu-pct N` | `FORMFRAME_CPU_PCT` | 80%(`10..=100`, Windows Job Object 상한. 풀려면 `100`) |
-| `--renderer cpu\|gpu\|auto` | `FORMFRAME_RENDERER` | `auto`(GPU 우선, CPU 폴백). [GPU 가이드](gpu.md) |
-| — | `FORMFRAME_GPU_WAIT_S` | `auto`에서 무거운 샷이 GPU를 기다리는 상한(초, 기본 60) |
-| — | `FORMFRAME_FFMPEG` | `ffmpeg` 경로 직접 지정(없으면 `PATH`에서 `h264_nvenc` → `libx264` 순으로 탐색) |
-| `--mem-mb N` | `FORMFRAME_MEM_MB` | `256..=65536`(생략 시 280 MB 또는 `threads×128 MiB`) |
-| `--pipe NAME` | `FORMFRAME_PIPE` | 데몬 파이프 이름 지정. 없으면 같은 실행 파일 빌드의 데몬에만 연결 |
-| `--standalone` | — | 파이프 없이 현재 프로세스에서 실행 |
+| 항목 | 엔진 동작 |
+|---|---|
+| 출력 폴더 | `<root_dir>/<action name>/<version>` |
+| 같은 action·version 두 번 | 한 요청 안에서는 오류 |
+| 기존 version 재실행 | 입력이 같고 파일이 그대로면 스텝 `"cached"`. 입력이 바뀌면 `input changed; select a new version` 오류. 기록에 없는 파일이 있으면 `unowned or incomplete output exists; select a new version` 오류 |
+| `only_if_pass: "@step"` | 그 스텝 결과의 판정: `status`가 대소문자 무시 `pass`/`ok`이면 통과, `warn`/`warning`/`fail`/`error`면 불통과, `status`가 그 밖이거나 없으면 `passed` true/false. 통과면 실행, 불통과면 `{"status":"skipped","reason":"only_if_pass: <ref> status was <s>"}`. 판정이 없으면 실행하고 `adjusted`에 `steps.<i>.only_if_pass`(`why`: `dependency_has_no_verdict`)를 남긴다. 참조한 스텝이 건너뛰어졌으면 건너뛴다 |
+| `only_if` | `["@id.<경로>", 비교, 숫자]` 하나 또는 그 배열(배열은 AND). 경로는 위 `"@id.a.b"`와 같은 스텝 기록 경로(예: `@qa.result.score_measured_100`). 비교: `<` `<=` `>` `>=` `==` `!=`. 모두 참일 때만 실행, 아니면 `skipped`와 `only_if`(조건별 `ref`, `op`, `value`, `got`, `holds`). 값이 없거나 숫자가 아니면 오류. 참조한 스텝이 건너뛰어졌으면 건너뛴다 |
+| `--dry-run` | `only_if_pass`·`only_if`를 평가하지 않는다. 입력이 모두 있는 스텝은 그 op의 `--dry-run`(shot은 배치가 넣는 `frames_report`로 동작 시뮬레이션까지)과 실행 전 출력 폴더 검사를 그대로 하고 `cost`, `marks`, `adjusted`를 스텝 행에 싣는다. 앞 스텝 산출물을 기다리는 스텝은 확인하지 못한 입력을 `needs`에, 하지 못한 검사를 `unchecked`(`op_dry_run`, `receipt_inputs`)에 적는다. 스텝 오류는 모두 모아 `error`에 한 줄에 하나씩 `<name>/<version>/<id>: <그 스텝의 오류>`로 내고, `result`에는 모든 스텝 행(실패한 스텝은 `status: "error"`와 `error`)이 함께 온다 |
+| action의 `thresholds` | 스텝에 없으면 action 값을 쓰고, 둘 다 객체면 측정값 이름별로 스텝 쪽이 이긴다 |
 
-## 예시: 비동기 비디오 큐
-```json
-{
-  "op": "batch",
-  "root_dir": "./out",
-  "actions": [{
-    "name": "skill_async",
-    "version": "v1",
-    "steps": [
-      { "id": "bake", "op": "retarget", "model": "hero.glb", "tracks": "tracks.json", "clip": "Slash", "keep_static_bones": true },
-      { "id": "video", "op": "compare", "model": "@bake", "clips": ["Slash"], "codec": "h264", "async": true }
-    ]
-  }]
-}
-```
+## `score` 판정
 
-## 자주 만나는 오류
-| 증상 / 오류 | 원인 | 해결 |
-|---|---|---|
-| `shot output already exists: <경로>` | 덮어쓰기 방지 | 확정 재렌더는 `--final`, 아니면 `--override output=<새 경로>`나 새 `batch` `version`. `--scope NAME`이 있으면 출력은 `<stem>.NAME.<ext>`로 자동 분리 |
-| `shot exceeds working memory estimate` | 메모리 예산 초과 | `--mem-mb` 확장(최대 65536) 또는 `--renders` 축소 |
-| `ssaa: 2` 거부 | 2×2 버퍼가 8,388,608픽셀 초과 | 해상도를 낮추거나 `ssaa: 1` |
-| `edit` 전환 오류 | `duration_s`가 인접 클립 길이 이상 | 더 짧은 쪽 클립보다 짧게 |
-| `ambiguous bone ...` | 같은 이름 노드가 2개 이상 | `inspect` 결과의 `"#index"`로 지정 |
-| `metrics.warnings`의 `CPU cap pool unavailable (...)` | Windows `--standalone`이 이미 다른 Job 안에서 실행됨 | 그대로 둬도 된다(자기 프로세스에만 상한이 걸린다). 상한을 끄려면 `--cpu-pct 100` |
-| 재빌드 후 구버전 응답 | 상주 데몬이 옛 바이너리로 남음 | 기존 데몬을 종료하고 `--auto-start`로 재시작 |
+| 항목 | 엔진 동작 |
+|---|---|
+| 임계표 | 내장 표 `profiles/thresholds.json`, 측정값마다 `warn`, 선택 `fail`(없으면 warn까지만), `direction`(`max` 기본 / `min`). 요청 `thresholds`(파일 경로 또는 객체)는 키마다 내장 표의 그 측정값 항목을 통째로 바꾸고, 값이 `null`이면 그 측정값은 `unrated`. `fall`, `popping`, `floating`, `com_drift`, `mesh_penetration_cm`은 내장 항목이 없다: 요청이 이름을 대지 않으면 `unrated`, gate 모드에서는 warn 0(`fall`과 `mesh_penetration_cm`은 fail 0). 동역학 패치는 요청이 이름을 댄 측정값이나 탐지 한계에만 나온다 |
+| 측정값 상태 | `pass`·`warn`·`fail`, `unmeasured`(값 없음), `unrated`(임계 없음), `not_applicable`(면제·해당 없음). `pass`·`warn`·`fail`만 `result.status`(가장 나쁜 값)에 들어간다. 나머지 셋은 판정을 낮추지 않고 `result.unmeasured`·`result.unrated`·`result.not_applicable` 배열에 이름이 나열된다(비면 키 없음) |
+| 종료 코드 | `status`가 `fail`이어도 0 |

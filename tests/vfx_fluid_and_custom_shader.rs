@@ -17,6 +17,16 @@ fn run_json_res(job: &str) -> (bool, String, String) {
     )
 }
 
+/// A call's `error`, read from its `--standalone --json` reply on stdout.
+fn run_err(job: &str) -> (bool, String) {
+    let (ok, stdout, _) = run_json_res(job);
+    let err = formframe::parse(stdout.trim().as_bytes())
+        .ok()
+        .and_then(|r| r["error"].s().ok().map(str::to_owned))
+        .unwrap_or(stdout);
+    (ok, err)
+}
+
 fn run_json(job: &str) -> String {
     let (ok, stdout, stderr) = run_json_res(job);
     assert!(ok, "formframe failed:\nstdout: {stdout}\nstderr: {stderr}");
@@ -223,7 +233,7 @@ fn phase3b_custom_shader_failfast_and_validation() {
 
     // 1. CPU renderer must fail fast when custom_shader is used
     let out_cpu = dir.path().join("cpu_fail.png");
-    let (ok, _, stderr) = run_json_res(&format!(
+    let (ok, err) = run_err(&format!(
         r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}","uniforms":{{"u_age":0.5,"u_tint":[1.0,0.2,0.1]}}}}}}],"output":"{}"}}"#,
         jstr(&quad),
         jstr(&valid_glsl),
@@ -231,8 +241,8 @@ fn phase3b_custom_shader_failfast_and_validation() {
     ));
     assert!(!ok, "renderer: cpu must reject custom_shader");
     assert!(
-        stderr.to_lowercase().contains("gpu"),
-        "expected GPU fail-fast error, got: {stderr}"
+        err.to_lowercase().contains("gpu"),
+        "expected GPU fail-fast error, got: {err}"
     );
 
     // 2. Reject #version directive & missing shade_custom entry
@@ -242,48 +252,84 @@ fn phase3b_custom_shader_failfast_and_validation() {
         "#version 330 core\nvec4 shade_custom() { return vec4(1.0); }\n",
     )
     .unwrap();
-    let (ok, _, stderr) = run_json_res(&format!(
+    let (ok, err) = run_err(&format!(
         r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}"}}}}],"output":"{}"}}"#,
         jstr(&quad),
         jstr(&bad_ver),
         jstr(&out_cpu)
     ));
-    assert!(
-        !ok && stderr.contains("#version"),
-        "unexpected err: {stderr}"
-    );
+    assert!(!ok && err.contains("#version"), "unexpected err: {err}");
 
     let no_entry = dir.path().join("no_entry.glsl");
     fs::write(&no_entry, "vec4 helper() { return vec4(1.0); }\n").unwrap();
-    let (ok, _, stderr) = run_json_res(&format!(
+    let (ok, err) = run_err(&format!(
         r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}"}}}}],"output":"{}"}}"#,
         jstr(&quad),
         jstr(&no_entry),
         jstr(&out_cpu)
     ));
-    assert!(
-        !ok && stderr.contains("shade_custom"),
-        "unexpected err: {stderr}"
-    );
+    assert!(!ok && err.contains("shade_custom"), "unexpected err: {err}");
 
     // 3. Reject reserved built-in / gl_ uniform names in both override & material_keys
-    let (ok, _, stderr) = run_json_res(&format!(
+    let (ok, err) = run_err(&format!(
         r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}","uniforms":{{"u_time":1.0}}}}}}],"output":"{}"}}"#,
         jstr(&quad),
         jstr(&valid_glsl),
         jstr(&out_cpu)
     ));
-    assert!(
-        !ok && stderr.contains("reserved"),
-        "unexpected err: {stderr}"
-    );
+    assert!(!ok && err.contains("reserved"), "unexpected err: {err}");
 
-    let (ok, _, stderr) = run_json_res(&format!(
+    let (ok, err) = run_err(&format!(
         r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"material_keys":[{{"match":"InkQuad","keys":[{{"frame":0,"uniforms":{{"gl_Position":1.0}}}}]}}],"output":"{}"}}"#,
         jstr(&quad),
         jstr(&out_cpu)
     ));
-    assert!(!ok && stderr.contains("gl_"), "unexpected err: {stderr}");
+    assert!(!ok && err.contains("gl_"), "unexpected err: {err}");
+
+    // 4. The file against what the engine declares around it, checked before any GPU work:
+    //    declaring a uniforms key with its JSON type is fine (only the GPU fail-fast remains);
+    //    another type, a prelude name or main() is an error naming the file line.
+    let job = |path: &Path| {
+        format!(
+            r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}","uniforms":{{"u_age":0.5,"u_tint":[1.0,0.2,0.1]}}}}}}],"output":"{}"}}"#,
+            jstr(&quad),
+            jstr(path),
+            jstr(&out_cpu)
+        )
+    };
+    let own = dir.path().join("own_decl.glsl");
+    fs::write(
+        &own,
+        "uniform vec3 u_tint;\nvec4 shade_custom() { return vec4(u_tint * u_age, 1.0); }\n",
+    )
+    .unwrap();
+    let (ok, err) = run_err(&job(&own));
+    assert!(
+        !ok && err.to_lowercase().contains("gpu") && !err.contains("declares"),
+        "own declaration of a uniforms key must pass the file check: {err}"
+    );
+    for (file, glsl, needle) in [
+        (
+            "mismatch.glsl",
+            "\nuniform float u_tint;\nvec4 shade_custom() { return vec4(vec3(u_tint * u_age), 1.0); }\n",
+            "custom_shader.uniforms.u_tint is vec3 in JSON but the shader declares it float (line 2)",
+        ),
+        (
+            "prelude.glsl",
+            "uniform float u_time;\nvec4 shade_custom() { return vec4(u_tint * u_age * u_time, 1.0); }\n",
+            "line 1 declares uniform float u_time, but the engine already declares",
+        ),
+        (
+            "main.glsl",
+            "vec4 shade_custom() { return vec4(u_tint * u_age, 1.0); }\nvoid main() { }\n",
+            "line 2 declares function void main(), but the engine already declares",
+        ),
+    ] {
+        let path = dir.path().join(file);
+        fs::write(&path, glsl).unwrap();
+        let (ok, err) = run_err(&job(&path));
+        assert!(!ok && err.contains(needle), "{file}: unexpected err: {err}");
+    }
 }
 
 #[test]
@@ -363,6 +409,28 @@ vec4 shade_custom() {
         &add_rgb[ac..ac + 3]
     );
 
+    // The file declares the uniforms key itself with the JSON type: compiles (no second engine
+    // declaration) and still receives the JSON value.
+    let own_decl = dir.path().join("own_decl.glsl");
+    fs::write(
+        &own_decl,
+        "uniform vec4 u_xtra;\nvec4 shade_custom() { return vec4(u_xtra.rgb, 1.0); }\n",
+    )
+    .unwrap();
+    let own_out = dir.path().join("own_decl.png");
+    run_json(&format!(
+        r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":64,"height":64,"floor":false,"background":[10,10,10],"camera":{{"pos":[0.0,0.5,2.0],"target":[0.0,0.5,0.0],"fov_deg":45}},"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}","blend":"opaque","uniforms":{{"u_xtra":[0.1,0.9,0.2,1.0]}}}}}}],"output":"{}"}}"#,
+        jstr(&quad),
+        jstr(&own_decl),
+        jstr(&own_out)
+    ));
+    let own_rgb = decode_png_rgb24(&own_out);
+    assert!(
+        own_rgb[ac + 1] > own_rgb[ac] + 30,
+        "u_xtra from JSON should make the centre green: {:?}",
+        &own_rgb[ac..ac + 3]
+    );
+
     let bad_glsl = dir.path().join("compile_err.glsl");
     fs::write(
         &bad_glsl,
@@ -370,7 +438,7 @@ vec4 shade_custom() {
     )
     .unwrap();
     let err_out = dir.path().join("err.png");
-    let (ok, _, stderr) = run_json_res(&format!(
+    let (ok, err) = run_err(&format!(
         r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":64,"height":64,"material_overrides":[{{"match":"InkQuad","custom_shader":{{"glsl":"{}"}}}}],"output":"{}"}}"#,
         jstr(&quad),
         jstr(&bad_glsl),
@@ -378,8 +446,8 @@ vec4 shade_custom() {
     ));
     assert!(!ok, "bad GLSL must fail compilation on GPU");
     assert!(
-        stderr.contains("user code starts at expanded line"),
-        "expected line diagnostic in compile error, got: {stderr}"
+        err.contains("line 1"),
+        "expected the error on line 1 of the user's file, got: {err}"
     );
 }
 

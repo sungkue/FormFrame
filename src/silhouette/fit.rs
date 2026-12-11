@@ -115,8 +115,11 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         } else {
             crate::timeline::pair(&j["video_range"])?
         };
-        if a > b || b >= pts.len() || b - a >= 36001 {
-            return fail("video_range outside video or pose budget");
+        if a > b || b >= pts.len() {
+            return fail(&format!(
+                "video_range [{a},{b}]: expected first <= last < {} decoded frames",
+                pts.len()
+            ));
         }
         spec["source_frames"] = arr((a..=b).map(num));
         if spec["shadow_suppress"] == J::Null {
@@ -132,9 +135,13 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         let fps = crate::tracks::rate(&j["fps"], 30.)?;
         (fps, (c.duration * fps).round() as usize + 1)
     };
-    if n > 36001 || n.saturating_mul(m.rest.len()) > 500_000 {
-        return fail("silhouette clip exceeds pose budget");
-    }
+    // per frame and bone: the fitted pose, its world transform and the export copy
+    crate::dynamics::check_track_size(
+        "silhouette-fit poses (frames x bones)",
+        n as f64 * m.rest.len() as f64,
+        2 * std::mem::size_of::<Tr>() + std::mem::size_of::<M>(),
+        "shorten video_range or the source clip",
+    )?;
     let step = j["keyframe_step"].opt_u(if direct || n <= 32 { 1 } else { 3 })?;
     let mut keys = if j["keyframes"] != J::Null {
         j["keyframes"]
@@ -165,6 +172,17 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
     let levels = pyramid(j)?;
     spec["work_size"] = num(levels[0]);
     let mut reference = Reference::read(&spec, n, fps, auto)?;
+    // one solve renders and scores every panel at the finest level (the workspace estimate below);
+    // sides up to 512 px ran unchecked before, so only the sides opened past 512 are held to the budget
+    let finest = *levels.last().unwrap();
+    if finest > 512 {
+        crate::dynamics::check_track_size(
+            "silhouette-fit work buffers (panels x side^2 px at the finest level)",
+            (reference.panels.len() * finest * finest) as f64,
+            46,
+            "lower work_size or pyramid",
+        )?;
+    }
     if auto {
         reference.align(m, &c, &keys, fps)?;
     }
@@ -297,12 +315,22 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         None
     };
     let meshes = proxies.as_deref().unwrap_or(&m.meshes);
-    let cfg = crate::quality::params(j)?;
-    let limits = super::stabilize::limits(m, j, &cfg, &c, &chosen, &anatomy, root, &rest, direct)?;
+    let cfg = crate::input_doc(j, "config")?;
+    let (limits, limits_report) =
+        super::stabilize::limits(m, j, &cfg, &c, &chosen, &anatomy, root, &rest, direct)?;
     let hull_hits = std::sync::atomic::AtomicUsize::new(0);
     let use_hull = reference.panels.len() >= 2
         && (j["use_hull"] == J::Bool(true) || direct && j["use_hull"] == J::Null);
     let hull_res = j["hull_res"].opt_u(48)?;
+    if use_hull {
+        // two voxel bit sets plus, at worst, one candidate point (32 B) per voxel
+        crate::dynamics::check_track_size(
+            "silhouette-fit hull (hull_res^3 voxels)",
+            (hull_res as f64).powi(3),
+            33,
+            "lower hull_res",
+        )?;
+    }
     let (lo, hi) = bounds(&meshes.iter().map(|p| p.skin(&rest)).collect::<Vec<_>>())?;
     let first = fit_root && j["root_first"] != J::Bool(false);
     let mut schedule = vec![];
@@ -339,6 +367,7 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
             for &i in if stage == Stage::Tail { &tail } else { &bones } {
                 let p =
                     super::raster::Partition::new(&m.parent, &m.order, i, active_meshes, &labels);
+                // a cache budget, not a failure: bones past it rebuild their partition per move
                 if p.bytes() > remaining {
                     break;
                 }
@@ -526,21 +555,28 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         poses.push(pose);
     }
     drop(deltas);
-    crate::timeline::smooth_rotations(
-        &mut poses,
-        j["smooth_sigma"].opt_f(if direct { 0.8 } else { 0. })?,
-        None,
-        0,
-    )?;
-    let locked = if j["auto_foot_lock"] == J::Bool(true) || direct && j["auto_foot_lock"] == J::Null
-    {
+    let smooth_sigma = j["smooth_sigma"].opt_f(if direct { 0.8 } else { 0. })?;
+    crate::timeline::smooth_rotations(&mut poses, smooth_sigma, None, 0)?;
+    // the floor: config.floor_y, else the source clip's qa floor_y, else the rest mesh's lowest point;
+    // the preserve_feet lift below uses only the first two
+    let floor_given = if cfg["floor_y"] != J::Null {
+        Some((cfg["floor_y"].f()?, "config.floor_y"))
+    } else if qa["floor_y"] != J::Null {
+        Some((qa["floor_y"].f()?, "source_clip_qa"))
+    } else {
+        None
+    };
+    let (floor, floor_rule) = floor_given.unwrap_or((lo.1, "rest_mesh_min_y"));
+    let foot_lock =
+        j["auto_foot_lock"] == J::Bool(true) || direct && j["auto_foot_lock"] == J::Null;
+    let locked = if foot_lock {
         super::stabilize::feet(
             m,
             &mut poses,
             &anatomy,
             fps,
             (hi.1 - lo.1).max(1e-6),
-            cfg["floor_y"].opt_f(qa["floor_y"].opt_f(lo.1)?)?,
+            floor,
             &qa,
         )?
     } else {
@@ -557,7 +593,7 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
             foot["contacts"]
                 .items()
                 .is_ok_and(|v| v.get(f) == Some(&J::Bool(true)))
-        }) && let Some(floor) = cfg["floor_y"].f().ok().or_else(|| qa["floor_y"].f().ok())
+        }) && let Some((floor, _)) = floor_given
         {
             let w = c.world_pose(m, t, pose);
             let lift = (floor - crate::motion::lowest(m, &w)).max(0.);
@@ -653,13 +689,17 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         },
     )?;
     let min = |v: &[f64]| v.iter().copied().fold(100., f64::min);
+    let mean_after = mean(&after);
+    // the fit is judged by the bound `score` flags silhouette_iou_pct at (the job's `thresholds` over
+    // the bundled table), so a reached fit scores clean; a metric the job leaves unrated gets no verdict
+    let iou_target = crate::quality::warn_bound_in(j, "silhouette_iou_pct")?;
     let mut result = obj([
         ("frames", num(n)),
         ("fps", J::Num(fps)),
         ("fitted_keyframes", arr(keys.into_iter().map(num))),
         ("panels_used", arr(reference.names().map(st))),
         ("mean_iou_before_pct", J::Num(mean(&before))),
-        ("mean_iou_after_pct", J::Num(mean(&after))),
+        ("mean_iou_after_pct", J::Num(mean_after)),
         ("min_iou_before_pct", J::Num(min(&before))),
         ("min_iou_after_pct", J::Num(min(&after))),
         (
@@ -668,6 +708,10 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         ),
         ("per_frame_iou", arr(after.into_iter().map(J::Num))),
     ]);
+    if let Some(target) = iou_target {
+        result["iou_target_pct"] = J::Num(target);
+        result["target_reached"] = J::Bool(mean_after >= target);
+    }
     let mut warnings = vec![];
     if !crossovers.is_empty() {
         warnings.push(st("Left/right limbs crossed"))
@@ -683,10 +727,25 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
     ]);
     result["hull_seeded_limbs"] = num(hull_hits.load(std::sync::atomic::Ordering::Relaxed));
     result["auto_locked_foot_frames"] = num(locked);
+    // resolved values of the from_video-dependent defaults
+    result["smooth_sigma"] = J::Num(smooth_sigma);
+    result["use_hull"] = J::Bool(use_hull);
+    result["auto_foot_lock"] = J::Bool(foot_lock);
+    result["floor_y"] = J::Num(floor);
+    result["floor_rule"] = st(floor_rule);
+    result["joint_limits"] = limits_report;
     result["parts_before"] = pre.parts(true);
     result["parts_after"] = post.parts(true);
     result["panel_reliability"] = post.reliability();
-    result["symmetry_warnings"] = arr(warnings);
+    result["symmetry_warnings"] = arr(warnings.clone());
+    if let Some(target) = iou_target
+        && mean_after < target
+    {
+        warnings.push(st(&format!(
+            "silhouette-fit: mean silhouette IoU after the fit is {mean_after:.1} %, below the {target} % target"
+        )));
+    }
+    result["warnings"] = arr(warnings);
     result["tail_bones_fitted"] = num(tail.len());
     result["per_frame_shift"] = arr(frame_shifts);
     result["mean_shift_before_px"] = J::Num(mean(&shift_before));

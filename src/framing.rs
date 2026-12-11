@@ -19,6 +19,14 @@ pub enum LandmarkRole {
 }
 
 impl LandmarkRole {
+    const ALL: [Self; 5] = [
+        Self::Head,
+        Self::Hand,
+        Self::Foot,
+        Self::WeaponTip,
+        Self::Body,
+    ];
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Head => "head",
@@ -29,37 +37,79 @@ impl LandmarkRole {
         }
     }
 
+    fn parse(bone: &str, s: &str) -> R<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s).ok_or_else(|| {
+            format!("bone_roles.{bone}: got {s:?}; accepted: head, hand, foot, weapon_tip, body")
+                .into()
+        })
+    }
+
+    /// Role from the words of the bone name (see `name_words`): a word matches an entry whole, as a
+    /// plural, or, for entries of 4+ letters, as the head or tail of a lower-case compound
+    /// ("lefthand", "swordtip"); so "LeftElbow" is not a bow and "Sangun" not a gun.
     fn classify(name: &str, tip_dist: f64) -> Self {
-        let l = name.to_ascii_lowercase();
-        if l.contains("sword")
-            || l.contains("blade")
-            || l.contains("weapon")
-            || l.contains("spear")
-            || l.contains("staff")
-            || l.contains("axe")
-            || l.contains("bow")
-            || l.contains("wand")
-            || l.contains("hammer")
-            || l.contains("gun")
-            || l.contains("tip")
-            || l.contains("prop")
-        {
+        let words = name_words(name);
+        let has = |list: &[&str]| {
+            words.iter().any(|w| {
+                let w = w.strip_suffix('s').unwrap_or(w.as_str());
+                list.iter()
+                    .any(|&k| w == k || (k.len() >= 4 && (w.starts_with(k) || w.ends_with(k))))
+            })
+        };
+        if has(&[
+            "sword", "blade", "weapon", "spear", "staff", "axe", "bow", "wand", "hammer", "gun",
+            "tip", "prop",
+        ]) {
             return Self::WeaponTip;
         }
-        if l.contains("head") || l.contains("skull") || l.contains("jaw") {
+        if has(&["head", "skull", "jaw"]) {
             return Self::Head;
         }
-        if l.contains("hand") || l.contains("wrist") || l.contains("palm") {
+        if has(&["hand", "wrist", "palm"]) {
             if tip_dist > 0.40 {
                 return Self::WeaponTip;
             }
             return Self::Hand;
         }
-        if l.contains("foot") || l.contains("ankle") || l.contains("toe") || l.contains("paw") {
+        if has(&["foot", "ankle", "toe", "paw"]) {
             return Self::Foot;
         }
         Self::Body
     }
+}
+
+/// Lower-case words of a bone name, split at non-alphanumerics, at a lower-to-upper case change
+/// ("LeftElbow"), at a letter/digit change ("Bip01") and before the last capital of a capital run
+/// followed by lower case ("IKHand").
+fn name_words(name: &str) -> Vec<String> {
+    let c: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for (i, &ch) in c.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        // `cur` is non-empty only while c[i - 1] is alphanumeric.
+        if !cur.is_empty() {
+            let p = c[i - 1];
+            if (p.is_lowercase() && ch.is_uppercase())
+                || p.is_numeric() != ch.is_numeric()
+                || (p.is_uppercase()
+                    && ch.is_uppercase()
+                    && c.get(i + 1).is_some_and(|n| n.is_lowercase()))
+            {
+                words.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.extend(ch.to_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }
 
 pub struct BoneProxy {
@@ -84,7 +134,9 @@ pub struct FrameCameraSample {
 }
 
 impl ActorProxy {
-    pub fn from_model(actor_idx: usize, model: &Model, explicit_j: &J) -> R<Self> {
+    /// `roles` is the request's `bone_roles` map (bone name -> role); a named bone takes that role
+    /// instead of the name rule.
+    pub fn from_model(actor_idx: usize, model: &Model, explicit_j: &J, roles: &J) -> R<Self> {
         let n_nodes = model.names.len().max(1);
         let mut lo = vec![V(f64::INFINITY, f64::INFINITY, f64::INFINITY); n_nodes];
         let mut hi = vec![V(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY); n_nodes];
@@ -130,7 +182,10 @@ impl ActorProxy {
         let mut bones = Vec::new();
         for node in 0..model.names.len() {
             let name = &model.names[node];
-            let role = LandmarkRole::classify(name, tip_dist[node].max(0.0));
+            let role = match &roles[name.as_str()] {
+                J::Null => LandmarkRole::classify(name, tip_dist[node].max(0.0)),
+                r => LandmarkRole::parse(name, r.s()?)?,
+            };
             if counts[node] > 0 {
                 bones.push(BoneProxy {
                     node,
@@ -245,10 +300,26 @@ pub fn analyze_shot(
     let margin = j["framing_margin"].opt_f(0.0)?;
     let near_clearance = j["near_clearance"].opt_f(0.12)?;
     let weapon_tips_j = &j["weapon_tips"];
+    let roles = &j["bone_roles"];
+    // A cut that crosses the line of action is a convention, not a fault: it sets status only on request.
+    let loa_rule = j["line_of_action_rule"] == J::Bool(true);
+    // The shot can run this after rendering, so a name no actor has is reported, not rejected.
+    if let J::Obj(map) = roles {
+        for (name, role) in map {
+            if !actors.iter().any(|(m, _)| m.names.contains(name)) {
+                crate::system::adjusted(
+                    &format!("bone_roles.{name}"),
+                    role.clone(),
+                    J::Null,
+                    "no_such_bone",
+                );
+            }
+        }
+    }
 
     let mut proxies = Vec::with_capacity(actors.len());
     for (idx, (m, _)) in actors.iter().enumerate() {
-        proxies.push(ActorProxy::from_model(idx, m, weapon_tips_j)?);
+        proxies.push(ActorProxy::from_model(idx, m, weapon_tips_j, roles)?);
     }
 
     let mut cov_sum = 0.0_f64;
@@ -615,109 +686,7 @@ pub fn analyze_shot(
         ])
     }));
 
-    // Build concrete suggested_patches without modifying the camera silently
-    let mut patches = Vec::new();
-    if !oob_spans.is_empty() {
-        let worst = oob_spans
-            .iter()
-            .max_by(|a, b| a.max_overshoot.total_cmp(&b.max_overshoot))
-            .unwrap();
-        let pull_scale = (1.0 + worst.max_overshoot * 2.1 + 0.12).clamp(1.12, 3.0);
-        let view = &views
-            .iter()
-            .find(|s| s.frame == worst.start)
-            .unwrap_or(&views[0])
-            .view;
-        let cur_dist = view.focus;
-        let cur_fov = view.fov;
-        patches.push(obj([
-            ("op", st("shot")),
-            (
-                "patch",
-                obj([(
-                    "camera",
-                    obj([
-                        ("distance", J::Num(round4(cur_dist * pull_scale))),
-                        (
-                            "fov_deg",
-                            J::Num(round4((cur_fov * pull_scale.sqrt()).min(75.0))),
-                        ),
-                    ]),
-                )]),
-            ),
-            (
-                "reason",
-                st(&format!(
-                    "{} ({}) exited frame {:?} at frames {}..{}; pull back distance x{:.2}",
-                    worst.bone, worst.role, worst.edges, worst.start, worst.end, pull_scale
-                )),
-            ),
-        ]));
-    }
-    if !pen_spans.is_empty() {
-        let first = &pen_spans[0];
-        let floor_hit = first.target == "floor";
-        let patch = if floor_hit {
-            obj([("camera", obj([("pitch_deg", J::Num(8.0))]))])
-        } else {
-            let view = &views
-                .iter()
-                .find(|s| s.frame == first.start)
-                .unwrap_or(&views[0])
-                .view;
-            obj([(
-                "camera",
-                obj([("distance", J::Num(round4(view.focus + 0.8)))]),
-            )])
-        };
-        patches.push(obj([
-            ("op", st("shot")),
-            ("patch", patch),
-            (
-                "reason",
-                st(&format!(
-                    "Camera near plane penetrated {} (clearance {:.3}m < {:.3}m) at frames {}..{}",
-                    first.target, first.min_clearance, near_clearance, first.start, first.end
-                )),
-            ),
-        ]));
-    }
-    if !loa_violations.is_empty() {
-        let (pf, cf, _, _, a, b) = loa_violations[0];
-        let cur_eye = views
-            .iter()
-            .find(|v| v.frame == cf)
-            .map_or(views[0].view.eye, |v| v.view.eye);
-        // Reflect offending XZ position across Line of Action segment (a -> b)
-        let ax = a[0];
-        let az = a[1];
-        let dx = b[0] - ax;
-        let dz = b[1] - az;
-        let d2 = (dx * dx + dz * dz).max(1e-9);
-        let vx = cur_eye.0 - ax;
-        let vz = cur_eye.2 - az;
-        let proj = (vx * dx + vz * dz) / d2;
-        let px = ax + proj * dx;
-        let pz = az + proj * dz;
-        let mirrored_pos = [
-            round4(2.0 * px - cur_eye.0),
-            round4(cur_eye.1),
-            round4(2.0 * pz - cur_eye.2),
-        ];
-        patches.push(obj([
-            ("op", st("shot")),
-            ("frame", num(cf)),
-            ("patch", obj([("camera", obj([("pos", nums(mirrored_pos))]))])),
-            (
-                "reason",
-                st(&format!(
-                    "180-degree Line of Action crossed between frame {pf} and frame {cf}; mirror camera pos to preserve screen direction"
-                )),
-            ),
-        ]));
-    }
-
-    let status = if !pen_spans.is_empty() || !loa_violations.is_empty() {
+    let status = if !pen_spans.is_empty() || (loa_rule && !loa_violations.is_empty()) {
         "fail"
     } else if !oob_spans.is_empty() {
         "warn"
@@ -750,18 +719,28 @@ pub fn analyze_shot(
                 view_pos(s.start),
             ));
         }
+        // score's unit_scale_to_cm adds camera_clearance_cm; shot and framing-qa (glTF metres) keep
+        // the one baseline issue, camera_penetration_cm = clearance x 100 (smaller is closer).
+        let to_cm = match &j["unit_scale_to_cm"] {
+            J::Null => None,
+            v => Some(v.f()?),
+        };
         for s in &pen_spans {
-            issues.push(crate::gate::GateIssue::target(
-                "camera_penetration_cm",
-                &s.target,
-                100.0 - s.min_clearance * 100.0,
-                s.min_clearance * 100.0,
-                s.start,
-                (s.start..=s.end).collect(),
-                eye_pos(s.start),
-            ));
+            for (metric, cm) in std::iter::once(("camera_penetration_cm", s.min_clearance * 100.0))
+                .chain(to_cm.map(|u| ("camera_clearance_cm", s.min_clearance * u)))
+            {
+                issues.push(crate::gate::GateIssue::target(
+                    metric,
+                    &s.target,
+                    100.0 - s.min_clearance * 100.0,
+                    cm,
+                    s.start,
+                    (s.start..=s.end).collect(),
+                    eye_pos(s.start),
+                ));
+            }
         }
-        for &(pf, cf, _, _, a, b) in &loa_violations {
+        for &(pf, cf, _, _, a, b) in loa_violations.iter().filter(|_| loa_rule) {
             let y = views
                 .iter()
                 .find(|v| v.frame == cf)
@@ -815,7 +794,6 @@ pub fn analyze_shot(
         ("out_of_frame_spans", oob_json),
         ("mesh_penetration_spans", pen_json),
         ("line_of_action_violations", loa_json),
-        ("suggested_patches", arr(patches)),
     ]))
 }
 
@@ -845,12 +823,19 @@ pub(crate) fn compute_views_for_spec(
     let cam = &j["camera"];
     let subj_idx = cam["subject_actor"].opt_u(0)?;
     if subj_idx >= actors.len() {
-        return fail("camera.subject_actor out of range");
+        return fail(&format!(
+            "camera.subject_actor out of range: got {subj_idx}, the shot has {} actors (0..={})",
+            actors.len(),
+            actors.len().saturating_sub(1)
+        ));
     }
     let sh_idx_opt = if cam["shoulder_actor"] != J::Null {
         let idx = cam["shoulder_actor"].u()?;
         if idx >= actors.len() {
-            return fail("camera.shoulder_actor out of range");
+            return fail(&format!(
+                "camera.shoulder_actor out of range: got {idx}, the shot has {} actors",
+                actors.len()
+            ));
         }
         Some(idx)
     } else if actors.len() > 1 && subj_idx == 0 {
@@ -904,7 +889,7 @@ pub(crate) fn compute_views_for_spec(
     let origin = if following { position(0) } else { V::default() };
     let follow_reference = if *tracking != J::Null {
         let sb = SubjectFrame::from_bounds(lo_v.lerp(hi_v, 0.5), (hi_v - lo_v).len() * 0.5);
-        evaluate_camera(j, 0.0, fps, &sb, V::default(), w, h)?.target
+        evaluate_camera(j, 0.0, fps, &sb, V::default(), w, h, None, &[])?.target
     } else {
         origin
     };
@@ -916,11 +901,8 @@ pub(crate) fn compute_views_for_spec(
     let mut prev_dir: Option<V> = None;
 
     for f in (if following && !legacy { 0 } else { start })..=end {
-        let eval_f = if has_ramp {
-            clock.at(f as f64 / fps) * fps
-        } else {
-            f as f64
-        };
+        // camera_keys on the clock the shot draws them with (world time: ramp, not hitstops)
+        let eval_f = clock.world_frame(f, fps);
         let alpha_f = if has_ramp && f > 0 {
             let dt_sim = (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0);
             if damping == 0. {
@@ -949,16 +931,33 @@ pub(crate) fn compute_views_for_spec(
         let (ws, ps) = actors[subj_idx].1.at(&actors[subj_idx].0, sim_t);
         let sec = if let Some(s_idx) = sh_idx_opt {
             let (w_sh, p_sh) = actors[s_idx].1.at(&actors[s_idx].0, sim_t);
-            let sb_sh = SubjectFrame::from_actor(&actors[s_idx].0, &w_sh, p_sh, lo_v, hi_v, None);
+            let sb_sh = SubjectFrame::from_actor(
+                &actors[s_idx].0,
+                &actors[s_idx].1.body,
+                &w_sh,
+                p_sh,
+                lo_v,
+                hi_v,
+                None,
+            );
             let r_s = V::Y.cross(sb_sh.forward).unit();
             let sp = sb_sh.chest + r_s * (0.16 * (hi_v.1 - lo_v.1).max(0.25));
-            let sb_tgt = SubjectFrame::from_actor(&actors[subj_idx].0, &ws, ps, lo_v, hi_v, None);
+            let sb_tgt = SubjectFrame::from_actor(
+                &actors[subj_idx].0,
+                &actors[subj_idx].1.body,
+                &ws,
+                ps,
+                lo_v,
+                hi_v,
+                None,
+            );
             Some((sp, sb_tgt.head))
         } else {
             None
         };
-        let subj = SubjectFrame::from_actor(&actors[subj_idx].0, &ws, ps, lo_v, hi_v, sec);
-        let view = evaluate_camera(j, eval_f, fps, &subj, follow, w, h)?;
+        let (m, tl) = &actors[subj_idx];
+        let subj = SubjectFrame::from_actor(m, &tl.body, &ws, ps, lo_v, hi_v, sec);
+        let view = evaluate_camera(j, eval_f, fps, &subj, follow, w, h, None, &[])?;
 
         let step_cut = camera_keys
             .iter()
@@ -980,12 +979,47 @@ pub(crate) fn compute_views_for_spec(
     Ok((out, lo_v, hi_v.1, floor_y))
 }
 
+/// framing-qa request fields this op cannot honour, ignored as before and listed in adjusted
+/// (unsupported_in_framing_qa): a first_person camera mode (this sampler has no first-person eye;
+/// shot with framing_qa: true has one) and show_fp_camera (a render gizmo; framing-qa renders
+/// nothing). `camera.shot_size` first_person stays an unknown shot_size error. Shot never runs this.
+pub(crate) fn check(j: &J) -> R<()> {
+    let cameras: Vec<(String, &J)> = std::iter::once(("camera".to_string(), &j["camera"]))
+        .chain(
+            j["cuts"]
+                .list()?
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (format!("cuts[{i}].camera"), &c["camera"])),
+        )
+        .collect();
+    let modes = std::iter::once(("camera_mode".to_string(), &j["camera_mode"]))
+        .chain(
+            cameras
+                .iter()
+                .map(|&(ref p, c)| (format!("{p}.mode"), &c["mode"])),
+        )
+        .filter(|(_, v)| v.s().ok() == Some("first_person"));
+    let gizmos = std::iter::once(("show_fp_camera".to_string(), &j["show_fp_camera"]))
+        .chain(
+            cameras
+                .iter()
+                .map(|&(ref p, c)| (format!("{p}.show_fp_camera"), &c["show_fp_camera"])),
+        )
+        .filter(|(_, v)| **v != J::Null);
+    for (field, v) in modes.chain(gizmos) {
+        crate::system::adjusted(&field, v.clone(), J::Null, "unsupported_in_framing_qa");
+    }
+    Ok(())
+}
+
 pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
     if let Some(reg) = crate::ext::current() {
         for hook in reg.physics_hooks() {
             hook.validate_framing(j)?;
         }
     }
+    check(j)?;
     let (w, h) = crate::shot::dimensions(j)?;
     let fps = crate::tracks::rate(&j["fps"], 30.)?;
     let mut actors = Vec::new();
@@ -1025,9 +1059,7 @@ pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
             let single = cut["frame"].u().ok();
             let cs = single.unwrap_or(cut["start_frame"].opt_u(0)?);
             let ce = single.unwrap_or(cut["end_frame"].opt_u((duration * fps).ceil() as usize)?);
-            if ce < cs || ce - cs > 36000 {
-                return fail("invalid framing-qa cut frame range");
-            }
+            crate::validate::frame_span(&format!("framing-qa.cuts[{ci}]"), cs, ce)?;
             let (mut samples, _, _, fy) =
                 compute_views_for_spec(&sub, &actors, fps, w, h, &clock, cs, ce)?;
             if global_floor.is_none() {
@@ -1046,9 +1078,7 @@ pub fn execute(j: &J, mut load: impl FnMut(&Path) -> R<Arc<Model>>) -> R<J> {
         let single = j["frame"].u().ok();
         let start = single.unwrap_or(j["start_frame"].opt_u(0)?);
         let end = single.unwrap_or(j["end_frame"].opt_u((duration * fps).ceil() as usize)?);
-        if end < start || end - start > 36000 {
-            return fail("invalid framing-qa frame range");
-        }
+        crate::validate::frame_span("framing-qa", start, end)?;
         let (samples, _, _, fy) =
             compute_views_for_spec(j, &actors, fps, w, h, &clock, start, end)?;
         global_floor = fy;
@@ -1100,9 +1130,25 @@ mod tests {
     fn fast_aabb_projection_and_180_loa_check() {
         let subj = SubjectFrame::from_bounds(V(0., 0.9, 0.), 0.9);
         let j = parse(br#"{"camera":{"shot_size":"full"}}"#).unwrap();
-        let v1 = evaluate_camera(&j, 0.0, 30.0, &subj, V::default(), 320, 180).unwrap();
+        let v1 = evaluate_camera(&j, 0.0, 30.0, &subj, V::default(), 320, 180, None, &[]).unwrap();
         let (u, v, _, ok) = project_norm(&v1, subj.center);
         assert!(ok);
         assert!((u - 0.5).abs() < 0.05 && (v - 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn bone_roles_match_words_plurals_and_long_compound_parts() {
+        use LandmarkRole::*;
+        for (name, role) in [
+            ("SangunTail_01", Body),
+            ("LeftElbow", Body),
+            ("lefthand", Hand),
+            ("LeftToes", Foot),
+            ("swordtip", WeaponTip),
+            ("Heads", Head),
+            ("mixamorig:LeftToeBase", Foot),
+        ] {
+            assert!(LandmarkRole::classify(name, 0.0) == role, "{name}");
+        }
     }
 }

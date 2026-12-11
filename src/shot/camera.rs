@@ -1,3 +1,4 @@
+use super::camera_moves::{CameraMove, Framing, apply_moves, perlin1d};
 use crate::{
     R, fail,
     json::*,
@@ -38,8 +39,10 @@ impl SubjectFrame {
         }
     }
 
+    /// `body` = the actor's resolved body (`Timeline.body`), resolved once per actor per shot.
     pub fn from_actor(
         model: &Model,
+        body: &crate::body::Body,
         world: &[M],
         place: M,
         lo: V,
@@ -49,7 +52,6 @@ impl SubjectFrame {
         let center = lo.lerp(hi, 0.5);
         let radius = (hi - center).len().max(0.01);
         let h = (hi.1 - lo.1).max(0.25);
-        let rig = crate::rig::HumanoidRigMap::resolve_humanoid(model);
         let find_pt = |rig_idx: Option<usize>, pats: &[&str], fallback: V| -> (Option<usize>, V) {
             if let Some(idx) = rig_idx
                 && idx < world.len()
@@ -69,25 +71,46 @@ impl SubjectFrame {
             }
             (None, fallback)
         };
-        let (hips_idx, hips) = find_pt(rig.pelvis, &["hips", "pelvis", "root"], center);
+        let (hips_idx, hips) = find_pt(body.pelvis, &["hips", "pelvis", "root"], center);
         let (_, head) = find_pt(
-            rig.head.or(rig.neck),
+            body.head.or(body.neck.first().copied()),
             &["head", "neck"],
             V(center.0, lo.1 + 0.88 * h, center.2),
         );
+        let spine = |i: usize| body.spine.get(i).copied();
         let (_, chest) = find_pt(
-            rig.chest.or(rig.spine2).or(rig.spine1).or(rig.spine),
+            body.chest.or(spine(2)).or(spine(1)).or(spine(0)),
             &["upperchest", "chest", "spine2", "spine1", "spine"],
             V(center.0, lo.1 + 0.65 * h, center.2),
         );
-        let mut forward = hips_idx
-            .filter(|&idx| idx < world.len())
-            .map_or(V(0., 0., 1.), |idx| place.dir(world[idx].0[2]));
-        forward.1 = 0.;
-        let forward = if forward.len() > 1e-4 {
-            forward.unit()
-        } else {
-            V(0., 0., 1.)
+        // no hips node: the model's +Z front, turned by the actor's placement like any bone axis
+        let hips_z = place.dir(hips_idx.map_or(V(0., 0., 1.), |idx| world[idx].0[2]));
+        let mut old = hips_z;
+        old.1 = 0.;
+        // Default = no labels and no votes: nothing was measured, so the hips axis stays.
+        let measured = (body.frame.src != crate::body::Src::Default)
+            .then(|| {
+                let w = crate::model::World {
+                    nodes: world.to_vec(),
+                    morph: Default::default(),
+                };
+                let mut f = place.dir(body.heading(model, &w)[0]);
+                f.1 = 0.;
+                f
+            })
+            .filter(|f| f.len() > 1e-4)
+            .map(V::unit);
+        // I21: the hips axis is kept when it lies within 60 deg of horizontal (relative, so bone and
+        // actor scale do not count) and within 45 deg of the measured front.
+        let keep_old = |new: V| {
+            old.len() > 1e-4
+                && old.len() >= 0.5 * hips_z.len()
+                && old.unit().dot(new) >= std::f64::consts::FRAC_1_SQRT_2
+        };
+        let forward = match measured {
+            Some(new) if !keep_old(new) => new,
+            _ if old.len() > 1e-4 => old.unit(),
+            _ => V(0., 0., 1.),
         };
         let (shoulder_pos, secondary_target) = if let Some((sp, st_pt)) = secondary {
             (Some(sp), Some(st_pt))
@@ -135,23 +158,6 @@ impl View {
     }
 }
 
-fn perlin1d(x: f64, seed: u32) -> f64 {
-    let grad = |ix: i64| -> f64 {
-        let mut h =
-            (ix as u32).wrapping_mul(0x9e3779b1) ^ seed.wrapping_mul(0x85ebca6b) ^ 0xc2b2ae35;
-        h ^= h >> 16;
-        h = h.wrapping_mul(0x7feb352d);
-        h ^= h >> 15;
-        ((h as f64 / u32::MAX as f64) * 2.0) - 1.0
-    };
-    let i0 = x.floor() as i64;
-    let f = x - i0 as f64;
-    let g0 = grad(i0) * f;
-    let g1 = grad(i0 + 1) * (f - 1.0);
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    ((g0 + (g1 - g0) * u) * 1.9).clamp(-1.0, 1.0)
-}
-
 fn dir_from_angles(yaw_rad: f64, pitch_rad: f64) -> V {
     V(
         yaw_rad.sin() * pitch_rad.cos(),
@@ -168,6 +174,51 @@ fn angles_from_offset(offset: V) -> (f64, f64, f64) {
     (yaw.to_degrees(), pitch.to_degrees(), d)
 }
 
+/// Built-in `shot_size` framings: name; target = anchor `from` lerped toward anchor `to` by `t`
+/// (subject head, chest, hips or center); frame height as a multiple of the subject height (at
+/// least 0.25 m); vertical fov; yaw from the subject's facing; pitch (degrees). The eye distance
+/// is frame height / (2 tan(fov / 2)) / min(width / height, 1), at least 0.15 m.
+/// `over_shoulder` is computed from the shoulder point instead.
+const SHOT_SIZES: [(&str, [&str; 2], f64, f64, f64, f64, f64); 6] = [
+    ("extreme_closeup", ["head", "head"], 0.0, 0.22, 50.0, 0.0, 0.0),
+    ("closeup", ["head", "chest"], 0.25, 0.38, 50.0, 8.0, 2.0),
+    ("medium", ["chest", "hips"], 0.30, 0.72, 42.0, 12.0, 3.0),
+    ("full", ["center", "center"], 0.0, 1.24, 38.0, 15.0, 4.0),
+    ("wide", ["center", "center"], 0.0, 2.15, 32.0, 18.0, 6.0),
+    ("low_angle_hero", ["chest", "hips"], 0.45, 1.32, 34.0, 20.0, -18.0),
+];
+
+/// What `camera.shot_size` `name` stands for (`SHOT_SIZES`), as `tool preset shot_size <name>` shows it.
+pub(crate) fn shot_size_fields(name: &str) -> R<J> {
+    let rule = match name {
+        "over_shoulder" => Some(
+            "eye behind and beside the shoulder of camera.shoulder_actor (side: shoulder_side), aimed at the subject's head",
+        ),
+        "first_person" => Some(
+            "eye at the subject's head or eye bone; camera.attach_bone, local_offset, forward_axis and fov_deg set it",
+        ),
+        _ => None,
+    };
+    if let Some(rule) = rule {
+        return Ok(obj([("rule", st(rule))]));
+    }
+    let &(_, [from, to], t, frame_h, fov, yaw, pitch) = SHOT_SIZES
+        .iter()
+        .find(|s| s.0 == name)
+        .ok_or("unknown shot_size")?;
+    Ok(obj([
+        ("target", obj([("from", st(from)), ("to", st(to)), ("t", J::Num(t))])),
+        ("frame_height_x_subject_height", J::Num(frame_h)),
+        ("fov_deg", J::Num(fov)),
+        ("yaw_from_facing_deg", J::Num(yaw)),
+        ("pitch_deg", J::Num(pitch)),
+        (
+            "distance",
+            st("frame height / (2 tan(fov_deg / 2)) / min(width / height, 1), at least 0.15 m"),
+        ),
+    ]))
+}
+
 fn shot_size_defaults(
     size: &str,
     subject: &SubjectFrame,
@@ -177,30 +228,6 @@ fn shot_size_defaults(
     let h_subj = (subject.hi.1 - subject.lo.1).max(0.25);
     let mut base_yaw = subject.forward.0.atan2(subject.forward.2).to_degrees();
     let (target, fh, fov, rel_yaw, pitch): (V, f64, f64, f64, f64) = match size {
-        "extreme_closeup" => (subject.head, 0.22 * h_subj, 50.0, 0.0, 0.0),
-        "closeup" => (
-            subject.head.lerp(subject.chest, 0.25),
-            0.38 * h_subj,
-            50.0,
-            8.0,
-            2.0,
-        ),
-        "medium" => (
-            subject.chest.lerp(subject.hips, 0.30),
-            0.72 * h_subj,
-            42.0,
-            12.0,
-            3.0,
-        ),
-        "full" => (subject.center, 1.24 * h_subj, 38.0, 15.0, 4.0),
-        "wide" => (subject.center, 2.15 * h_subj, 32.0, 18.0, 6.0),
-        "low_angle_hero" => (
-            subject.chest.lerp(subject.hips, 0.45),
-            1.32 * h_subj,
-            34.0,
-            20.0,
-            -18.0,
-        ),
         "over_shoulder" => {
             let side = if shoulder_side == "left" { -1.0 } else { 1.0 };
             let sp = subject.shoulder_pos.unwrap_or_else(|| {
@@ -228,13 +255,180 @@ fn shot_size_defaults(
             let (yaw_os, pitch_os, d_os) = angles_from_offset(eye_os - tgt);
             return Ok((tgt, d_os.max(0.15), 45.0, yaw_os, pitch_os));
         }
-        other => return fail(&format!("unknown shot_size '{other}'")),
+        other => {
+            let Some(&(_, [from, to], t, frame_h, fov, yaw, pitch)) =
+                SHOT_SIZES.iter().find(|s| s.0 == other)
+            else {
+                return fail(&format!("unknown shot_size '{other}'"));
+            };
+            let anchor = |name: &str| match name {
+                "head" => subject.head,
+                "chest" => subject.chest,
+                "hips" => subject.hips,
+                _ => subject.center,
+            };
+            let target = if from == to {
+                anchor(from)
+            } else {
+                anchor(from).lerp(anchor(to), t)
+            };
+            (target, frame_h * h_subj, fov, yaw, pitch)
+        }
     };
     let d = (fh / (2.0 * (0.5 * fov.to_radians()).tan()) / aspect.min(1.0)).max(0.15);
     base_yaw += rel_yaw;
     Ok((target, d, fov, base_yaw, pitch))
 }
 
+/// `near_clip` of a camera block or key in meters, or `default` when omitted. The floor is the
+/// renderer's own `NEAR`; there is no ceiling because with reversed-Z and an infinite far plane the
+/// near plane only culls and costs no depth precision.
+pub(crate) fn near_clip(j: &J, default: f64) -> R<f64> {
+    let near = j["near_clip"].opt_f(default)?;
+    if near < NEAR {
+        return fail(&format!("near_clip must be at least {NEAR} m, got {near}"));
+    }
+    Ok(near)
+}
+
+/// Where a camera key puts the eye: a world point, or angles and distance around the key's target.
+#[derive(Clone, Copy)]
+enum Eye {
+    At(V),
+    Orbit { yaw: f64, pitch: f64, distance: f64 },
+}
+
+/// Camera values at one key. `camera` is applied to the defaults first, then every key in order,
+/// so a field a key omits keeps the previous key's value.
+#[derive(Clone, Copy)]
+struct CameraState<'j> {
+    target: V,
+    eye: Eye,
+    fov: f64,
+    up: V,
+    roll: f64,
+    ortho_scale: f64,
+    projection: &'j str,
+    screen_offset: [f64; 2],
+    near: f64,
+    shoulder_side: &'j str,
+}
+
+impl<'j> CameraState<'j> {
+    fn eye(self) -> V {
+        match self.eye {
+            Eye::At(p) => p,
+            Eye::Orbit {
+                yaw,
+                pitch,
+                distance,
+            } => self.target + dir_from_angles(yaw.to_radians(), pitch.to_radians()) * distance,
+        }
+    }
+
+    /// `self` with the fields `key` names. `shot_size` first resets target, eye and fov to its framing.
+    fn apply(mut self, key: &'j J, subject: &SubjectFrame, aspect: f64) -> R<Self> {
+        self.shoulder_side = key["shoulder_side"].s().unwrap_or(self.shoulder_side);
+        if let Ok(size) = key["shot_size"].s() {
+            let (target, distance, fov, yaw, pitch) =
+                shot_size_defaults(size, subject, aspect, self.shoulder_side)?;
+            self.target = target;
+            self.eye = Eye::Orbit {
+                yaw,
+                pitch,
+                distance,
+            };
+            self.fov = fov;
+        }
+        let previous_target = self.target;
+        if key["target"] != J::Null {
+            self.target = key["target"].numbers::<3>()?.into();
+        }
+        if key["pos"] != J::Null {
+            self.eye = Eye::At(key["pos"].numbers::<3>()?.into());
+        } else if ["yaw_deg", "pitch_deg", "distance"]
+            .iter()
+            .any(|k| key[*k] != J::Null)
+        {
+            let (yaw, pitch, distance) = match self.eye {
+                Eye::Orbit {
+                    yaw,
+                    pitch,
+                    distance,
+                } => (yaw, pitch, distance),
+                Eye::At(p) => angles_from_offset(p - previous_target),
+            };
+            let distance = key["distance"].opt_f(distance)?;
+            if distance <= 0. {
+                return fail("camera distance must be positive");
+            }
+            self.eye = Eye::Orbit {
+                yaw: key["yaw_deg"].opt_f(yaw)?,
+                pitch: key["pitch_deg"].opt_f(pitch)?,
+                distance,
+            };
+        }
+        self.fov = key["fov_deg"].opt_f(self.fov)?;
+        if key["up"] != J::Null {
+            self.up = key["up"].numbers::<3>()?.into();
+        }
+        self.roll = key["roll_deg"].opt_f(self.roll)?;
+        self.ortho_scale = key["ortho_scale"].opt_f(self.ortho_scale)?;
+        if self.ortho_scale <= 0. {
+            return fail("ortho_scale must be positive");
+        }
+        self.projection = key["projection"].s().unwrap_or(self.projection);
+        if key["screen_offset"] != J::Null {
+            self.screen_offset = key["screen_offset"].numbers::<2>()?;
+        }
+        self.near = near_clip(key, self.near)?;
+        Ok(self)
+    }
+
+    /// The camera `u` of the way from key `self` to key `b`. `orbit` swings the eye through
+    /// angles around the target instead of a straight line; it needs both eyes placed by angles.
+    fn lerp(self, b: Self, u: f64, orbit: bool) -> Self {
+        let mix = |x: f64, y: f64| x + (y - x) * u;
+        let target = self.target.lerp(b.target, u);
+        let eye = match (self.eye, b.eye) {
+            (
+                Eye::Orbit {
+                    yaw: ya,
+                    pitch: pa,
+                    distance: da,
+                },
+                Eye::Orbit {
+                    yaw: yb,
+                    pitch: pb,
+                    distance: db,
+                },
+            ) if orbit => {
+                target
+                    + dir_from_angles(mix(ya, yb).to_radians(), mix(pa, pb).to_radians())
+                        * mix(da, db)
+            }
+            _ => self.eye().lerp(b.eye(), u),
+        };
+        Self {
+            target,
+            eye: Eye::At(eye),
+            fov: mix(self.fov, b.fov),
+            up: Q::default().slerp(Q::arc(self.up, b.up), u).rot(self.up.unit()),
+            roll: mix(self.roll, b.roll),
+            ortho_scale: mix(self.ortho_scale, b.ortho_scale),
+            projection: self.projection,
+            screen_offset: [
+                mix(self.screen_offset[0], b.screen_offset[0]),
+                mix(self.screen_offset[1], b.screen_offset[1]),
+            ],
+            near: mix(self.near, b.near),
+            shoulder_side: self.shoulder_side,
+        }
+    }
+}
+
+/// `auto`: the auto-camera framing that replaces the default start (only when `shot.auto` leaves the camera open).
+/// `moves`: parsed `camera.move` (stage 4b, after `dolly_zoom`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_camera(
     j: &J,
@@ -244,162 +438,63 @@ pub(crate) fn evaluate_camera(
     follow: V,
     w: usize,
     h: usize,
+    auto: Option<&Framing>,
+    moves: &[CameraMove],
 ) -> R<View> {
     let keys = j["camera_keys"].list()?;
     let cam = &j["camera"];
     let aspect = (w.max(1) as f64) / (h.max(1) as f64);
-    let mut target = subject.center;
-    let mut eye = subject.center
-        + V(
-            0.,
-            0.,
-            subject.radius * 3.5 * (h as f64 / w.max(1) as f64).max(1.),
-        );
-    let mut fov = j["fov_deg"].opt_f(38.)?;
-    let mut up = V::Y;
-    let mut screen_offset = [0.0_f64, 0.0_f64];
-    let default_distance = (eye - subject.center).len();
-
-    let cam_shoulder = cam["shoulder_side"].s().unwrap_or("right");
-    let cam_rig = if let Ok(sz) = cam["shot_size"].s() {
-        Some(shot_size_defaults(sz, subject, aspect, cam_shoulder)?)
-    } else {
-        None
+    let mut start = CameraState {
+        target: subject.center,
+        eye: Eye::Orbit {
+            yaw: 0.,
+            pitch: 0.,
+            distance: subject.radius * 3.5 * (h as f64 / w.max(1) as f64).max(1.),
+        },
+        fov: j["fov_deg"].opt_f(38.)?,
+        up: V::Y,
+        roll: 0.,
+        ortho_scale: subject.radius * 2.5,
+        projection: "perspective",
+        screen_offset: [0.; 2],
+        near: NEAR,
+        shoulder_side: "right",
     };
-    if let Some((rt, rd, rfov, ryaw, rpitch)) = cam_rig {
-        target = rt;
-        fov = rfov;
-        eye = target + dir_from_angles(ryaw.to_radians(), rpitch.to_radians()) * rd;
-    }
-
-    type KeyRig = Option<(V, f64, f64, f64, f64)>;
-    let key_rig = |key: &J| -> R<KeyRig> {
-        if let Ok(sz) = key["shot_size"].s() {
-            let side = key["shoulder_side"].s().unwrap_or(cam_shoulder);
-            Ok(Some(shot_size_defaults(sz, subject, aspect, side)?))
-        } else {
-            Ok(cam_rig)
-        }
-    };
-
-    let point = |key: &J, base: V, rig: Option<(V, f64, f64, f64, f64)>| -> R<V> {
-        Ok(if key["target"] != J::Null {
-            key["target"].numbers::<3>()?.into()
-        } else if let Some((rt, _, _, _, _)) = rig {
-            rt
-        } else {
-            base
-        })
-    };
-
-    let position_angles = |key: &J, rig: Option<(V, f64, f64, f64, f64)>| -> R<(f64, f64, f64)> {
-        let (def_yaw, def_pitch, def_dist) = if let Some((_, rd, _, ryaw, rpitch)) = rig {
-            (ryaw, rpitch, rd)
-        } else {
-            (
-                cam["yaw_deg"].opt_f(0.)?,
-                cam["pitch_deg"].opt_f(0.)?,
-                cam["distance"].opt_f(default_distance)?,
-            )
+    if let Some(fr) = auto {
+        start.target = fr.target;
+        start.eye = Eye::Orbit {
+            yaw: fr.yaw_deg,
+            pitch: fr.pitch_deg,
+            distance: fr.distance,
         };
-        let yaw = key["yaw_deg"].opt_f(def_yaw)?;
-        let pitch = key["pitch_deg"].opt_f(def_pitch)?;
-        let distance = key["distance"].opt_f(def_dist)?;
-        if distance <= 0. {
-            return fail("camera distance must be positive");
-        }
-        Ok((yaw, pitch, distance))
-    };
-
-    let position = |key: &J, tgt: V, rig: Option<(V, f64, f64, f64, f64)>| -> R<V> {
-        if key["pos"] != J::Null {
-            return Ok(key["pos"].numbers::<3>()?.into());
-        }
-        let (yaw, pitch, distance) = position_angles(key, rig)?;
-        Ok(tgt + dir_from_angles(yaw.to_radians(), pitch.to_radians()) * distance)
-    };
-
-    let mut projection = cam["projection"].s().unwrap_or("perspective");
-    let mut scale = cam["ortho_scale"].opt_f(subject.radius * 2.5)?;
-    if *cam != J::Null {
-        target = point(cam, target, cam_rig)?;
-        eye = position(cam, target, cam_rig)?;
-        fov = cam["fov_deg"].opt_f(if let Some((_, _, rfov, _, _)) = cam_rig {
-            rfov
-        } else {
-            fov
-        })?;
-        if cam["up"] != J::Null {
-            up = cam["up"].numbers::<3>()?.into();
-        }
-        if cam["screen_offset"] != J::Null {
-            screen_offset = cam["screen_offset"].numbers::<2>()?;
-        }
+        start.fov = fr.fov_deg;
+        start.screen_offset = fr.screen_offset;
     }
-
-    if !keys.is_empty() {
+    let start = start.apply(cam, subject, aspect)?;
+    let now = if keys.is_empty() {
+        start
+    } else {
         let next = keys.partition_point(|k| k["frame"].u().unwrap() as f64 <= frame);
-        let a = &keys[next.saturating_sub(1)];
-        let b = &keys[next.min(keys.len() - 1)];
-        let (l, r) = (a["frame"].u()? as f64, b["frame"].u()? as f64);
+        let (ia, ib) = (next.saturating_sub(1), next.min(keys.len() - 1));
+        let mut a = start;
+        for key in &keys[..=ia] {
+            a = a.apply(key, subject, aspect)?;
+        }
+        let b = if ib > ia {
+            a.apply(&keys[ib], subject, aspect)?
+        } else {
+            a
+        };
+        let (l, r) = (keys[ia]["frame"].u()? as f64, keys[ib]["frame"].u()? as f64);
         let u = if r > l {
-            crate::timeline::ease(&a["curve"], ((frame - l) / (r - l)).clamp(0.0, 1.0))?
+            crate::timeline::ease(&keys[ia]["curve"], ((frame - l) / (r - l)).clamp(0.0, 1.0))?
         } else {
             0.
         };
-        let rig_a = key_rig(a)?;
-        let rig_b = key_rig(b)?;
-        let ta = point(a, target, rig_a)?;
-        let tb = point(b, target, rig_b)?;
-        target = ta.lerp(tb, u);
-
-        let orbit_keys = a["orbit"] == J::Bool(true) && a["pos"] == J::Null && b["pos"] == J::Null;
-        if orbit_keys {
-            let (ya, pa, da) = position_angles(a, rig_a)?;
-            let (yb, pb, db) = position_angles(b, rig_b)?;
-            let yaw = (ya + (yb - ya) * u).to_radians();
-            let pitch = (pa + (pb - pa) * u).to_radians();
-            let dist = da + (db - da) * u;
-            eye = target + dir_from_angles(yaw, pitch) * dist;
-        } else {
-            let key_eye = |key: &J, t: V, rig: Option<(V, f64, f64, f64, f64)>| -> R<V> {
-                if ["pos", "yaw_deg", "pitch_deg", "distance", "shot_size"]
-                    .iter()
-                    .all(|k| key[*k] == J::Null)
-                {
-                    Ok(eye + (t - target))
-                } else {
-                    position(key, t, rig)
-                }
-            };
-            eye = key_eye(a, ta, rig_a)?.lerp(key_eye(b, tb, rig_b)?, u);
-        }
-
-        let sa = a["ortho_scale"].opt_f(scale)?;
-        let sb = b["ortho_scale"].opt_f(scale)?;
-        if sa <= 0. || sb <= 0. {
-            return fail("ortho_scale must be positive");
-        }
-        scale = sa + (sb - sa) * u;
-        projection = a["projection"].s().unwrap_or(projection);
-        let fa_def = rig_a.map_or(fov, |r| r.2);
-        let fb_def = rig_b.map_or(fov, |r| r.2);
-        let fa = a["fov_deg"].opt_f(fa_def)?;
-        let fb = b["fov_deg"].opt_f(fb_def)?;
-        fov = fa + (fb - fa) * u;
-
-        let oa = if a["screen_offset"] != J::Null {
-            a["screen_offset"].numbers::<2>()?
-        } else {
-            screen_offset
-        };
-        let ob = if b["screen_offset"] != J::Null {
-            b["screen_offset"].numbers::<2>()?
-        } else {
-            screen_offset
-        };
-        screen_offset = [oa[0] + (ob[0] - oa[0]) * u, oa[1] + (ob[1] - oa[1]) * u];
-    }
+        a.lerp(b, u, keys[ia]["orbit"] == J::Bool(true))
+    };
+    let (mut target, mut eye, mut fov, mut up) = (now.target, now.eye(), now.fov, now.up);
+    let (scale, projection, screen_offset) = (now.ortho_scale, now.projection, now.screen_offset);
 
     // Stage 3: Parametric spherical orbit_arc
     let oa = &cam["orbit_arc"];
@@ -439,9 +534,6 @@ pub(crate) fn evaluate_camera(
         let u = crate::timeline::ease(&dz["curve"], raw_u)?;
         let fov0 = dz["fov_start_deg"].f()?;
         let fov1 = dz["fov_end_deg"].f()?;
-        if !(1.0..179.0).contains(&fov0) || !(1.0..179.0).contains(&fov1) {
-            return fail("dolly_zoom FOV must be in 1..179 deg");
-        }
         let d0 = (eye - target).len().max(0.05);
         let h_ref = d0 * (0.5 * fov0.to_radians()).tan();
         fov = fov0 + (fov1 - fov0) * u;
@@ -449,8 +541,21 @@ pub(crate) fn evaluate_camera(
         eye = target + (eye - target).unit() * d_new;
     }
 
-    if scale <= 0. || !matches!(projection, "perspective" | "ortho") {
-        return fail("invalid camera projection or ortho_scale");
+    // Stage 4b: camera.move
+    (eye, target) = apply_moves(moves, eye, target, frame, fps, subject)?;
+
+    if !matches!(projection, "perspective" | "ortho") {
+        return fail("camera projection must be 'perspective' or 'ortho'");
+    }
+
+    // roll_deg banks the camera about its view axis: positive tilts its up toward its right
+    if now.roll != 0. {
+        let back0 = (eye - target).unit();
+        let right0 = up.cross(back0).unit();
+        if right0.len() >= 0.99 {
+            let (s, c) = now.roll.to_radians().sin_cos();
+            up = back0.cross(right0) * c + right0 * s;
+        }
     }
 
     // Follow offset applied in world space before framing screen_offset and breathing
@@ -509,8 +614,13 @@ pub(crate) fn evaluate_camera(
         }
     }
 
-    let shake = &j["shake"];
-    if *shake != J::Null {
+    // Today's object and the non-kick array entries; kicks (`Kick::routes`) apply in `Views::shoot`.
+    let shakes: &[J] = match &j["shake"] {
+        J::Arr(entries) => entries.as_slice(),
+        J::Null => &[],
+        one => std::slice::from_ref(one),
+    };
+    for shake in shakes.iter().filter(|s| !crate::vfx::Kick::routes(s)) {
         let t = frame - shake["frame"].u()? as f64;
         let len = shake["duration_f"].u()? as f64;
         if t >= 0. && t < len {
@@ -522,13 +632,20 @@ pub(crate) fn evaluate_camera(
 
     let back = (eye - target).unit();
     let right = up.cross(back).unit();
-    if right.len() < 0.99 || !(1.0..179.0).contains(&fov) {
-        return fail("degenerate camera or invalid vertical FOV");
+    if right.len() < 0.99 {
+        return fail(&format!(
+            "camera at frame {frame} has no view basis: pos {:?}, target {:?}, up {:?} (pos equals target, or up is parallel to target - pos)",
+            eye.a(),
+            target.a(),
+            up.a()
+        ));
     }
-    let near = cam["near_clip"].opt_f(NEAR)?;
-    if !(0.0001..=10.0).contains(&near) {
-        return fail("camera.near_clip must be in 0.0001..=10.0");
+    if !(1.0..179.0).contains(&fov) {
+        return fail(&format!(
+            "camera fov_deg at frame {frame} is {fov}, accepted 1..179 (fov_deg, camera.fov_deg, camera_keys[].fov_deg)"
+        ));
     }
+    let near = now.near;
     let distance = (eye - target).len();
     Ok(View {
         target,
@@ -547,33 +664,40 @@ pub(crate) fn evaluate_camera(
         w,
         h,
         focus: distance,
+        aperture: 0.,
         ortho: projection == "ortho",
         near,
-        range: [
-            (distance - subject.radius * 1.5).max(near),
-            distance + subject.radius * 1.5,
-        ],
-    })
+        // `fit_depth` widens the empty range to the subject's bounds
+        range: [f64::INFINITY, f64::NEG_INFINITY],
+        actor_range: [0.; 2],
+    }
+    .fit_depth(subject.center, subject.radius, 0.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn camera(
     j: &J,
     frame: f64,
+    fps: f64,
     center: V,
     radius: f64,
     follow: V,
     w: usize,
     h: usize,
+    moves: &[CameraMove],
 ) -> R<View> {
     let subject = SubjectFrame::from_bounds(center, radius);
-    evaluate_camera(j, frame, 30.0, &subject, follow, w, h)
+    evaluate_camera(j, frame, fps, &subject, follow, w, h, None, moves)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn look_at(
     eye: V,
     target: V,
     up: V,
     fov: f64,
+    near: f64,
+    center: V,
     radius: f64,
     w: usize,
     h: usize,
@@ -585,8 +709,12 @@ pub(super) fn look_at(
     } else {
         right = right.unit();
     }
-    if right.len() < 0.99 || !(1.0..179.0).contains(&fov) {
-        return fail("degenerate chase camera or invalid vertical FOV");
+    if right.len() < 0.99 {
+        return fail(&format!(
+            "follow_actor chase camera has no view basis: eye {:?} equals its look target {:?} (chase_offset and look_offset give the same point)",
+            eye.a(),
+            target.a()
+        ));
     }
     let distance = (eye - target).len().max(NEAR);
     Ok(View {
@@ -602,10 +730,13 @@ pub(super) fn look_at(
         w,
         h,
         focus: distance,
+        aperture: 0.,
         ortho: false,
-        near: NEAR,
-        range: [(distance - radius * 1.5).max(NEAR), distance + radius * 1.5],
-    })
+        near,
+        range: [f64::INFINITY, f64::NEG_INFINITY],
+        actor_range: [0.; 2],
+    }
+    .fit_depth(center, radius, 0.0))
 }
 
 #[derive(Clone, Debug)]
@@ -686,12 +817,11 @@ impl FirstPersonConfig {
             .or_else(|| j["fov_deg"].f().ok())
             .unwrap_or(70.0);
         if !(1.0..179.0).contains(&fov_deg) {
-            return fail("first_person fov_deg must be in 1..179");
+            return fail(&format!(
+                "first_person fov_deg is {fov_deg}, accepted 1..179 (show_fp_camera.fov_deg, camera.fov_deg, fov_deg)"
+            ));
         }
-        let near_clip = cam["near_clip"].opt_f(if active { 0.04 } else { NEAR })?;
-        if !(0.0001..=10.0).contains(&near_clip) {
-            return fail("camera.near_clip must be in 0.0001..=10.0");
-        }
+        let near_clip = near_clip(cam, if active { 0.04 } else { NEAR })?;
         let cull_self_head = if cam["cull_self_head"] == J::Null {
             active
         } else {
@@ -728,14 +858,14 @@ pub(crate) fn resolve_fp_bone(m: &Model, cfg: &FirstPersonConfig) -> R<(usize, b
         let low = name.to_ascii_lowercase();
         return Ok((id, low.contains("eye")));
     }
-    let rig = crate::rig::HumanoidRigMap::resolve_humanoid(m);
-    if let Some(&eye) = rig.eyes.first() {
+    let body = crate::body::Body::resolve(m, &J::Null, "rig_roles").unwrap_or_default();
+    if let Some(&eye) = body.eyes.iter().flatten().min() {
         return Ok((eye, true));
     }
-    if let Some(head) = rig.head {
+    if let Some(head) = body.head {
         return Ok((head, false));
     }
-    if let Some(neck) = rig.neck {
+    if let Some(&neck) = body.neck.first() {
         return Ok((neck, false));
     }
     let rest = m.world(&m.rest);
@@ -784,6 +914,7 @@ pub(crate) fn evaluate_first_person(
     cfg: &FirstPersonConfig,
     default_local_fwd: V,
     default_local_up: V,
+    center: V,
     radius: f64,
     w: usize,
     h: usize,
@@ -811,7 +942,7 @@ pub(crate) fn evaluate_first_person(
     };
     let target = eye + fwd;
     let far = (radius * 8.0).max(24.0);
-    let near = cfg.near_clip.max(NEAR);
+    let near = cfg.near_clip;
     Ok(View {
         target,
         shake: V::default(),
@@ -825,10 +956,13 @@ pub(crate) fn evaluate_first_person(
         w,
         h,
         focus: 1.0,
+        aperture: 0.,
         ortho: false,
         near,
         range: [near, far],
-    })
+        actor_range: [0.; 2],
+    }
+    .fit_depth(center, radius, 0.0))
 }
 
 pub(crate) fn compute_fp_cull_masks(
@@ -843,17 +977,17 @@ pub(crate) fn compute_fp_cull_masks(
     if !cull_self_head && hide_meshes.is_empty() {
         return (hide_submesh, filtered_tris);
     }
-    let rig = crate::rig::HumanoidRigMap::resolve_humanoid(m);
+    let body = crate::body::Body::resolve(m, &J::Null, "rig_roles").unwrap_or_default();
     let mut head_bones = std::collections::BTreeSet::new();
     if cull_self_head {
         head_bones.insert(attach_bone);
-        if let Some(h) = rig.head {
+        if let Some(h) = body.head {
             head_bones.insert(h);
         }
-        if let Some(nk) = rig.neck {
+        if let Some(&nk) = body.neck.first() {
             head_bones.insert(nk);
         }
-        for &e in &rig.eyes {
+        for &e in body.eyes.iter().flatten() {
             head_bones.insert(e);
         }
         for (idx, name) in m.names.iter().enumerate() {
@@ -868,8 +1002,8 @@ pub(crate) fn compute_fp_cull_masks(
                 head_bones.insert(idx);
             }
         }
-        // Include all descendants of attach_bone and rig.head
-        let roots: Vec<usize> = std::iter::once(attach_bone).chain(rig.head).collect();
+        // Include all descendants of attach_bone and body.head
+        let roots: Vec<usize> = std::iter::once(attach_bone).chain(body.head).collect();
         for &node in &m.order {
             if std::iter::successors(Some(node), |&p| m.parent[p]).any(|p| roots.contains(&p)) {
                 head_bones.insert(node);
@@ -1067,6 +1201,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shot_size_fields_describe_every_size() -> R<()> {
+        for name in [
+            "extreme_closeup",
+            "closeup",
+            "medium",
+            "full",
+            "wide",
+            "low_angle_hero",
+            "over_shoulder",
+            "first_person",
+        ] {
+            shot_size_fields(name)?;
+        }
+        let closeup = shot_size_fields("closeup")?;
+        assert!(closeup["fov_deg"] == J::Num(50.0));
+        assert!(closeup["target"]["to"] == st("chest"));
+        assert!(shot_size_fields("dutch").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn dolly_zoom_preserves_subject_screen_height() -> R<()> {
         let j = parse(
             br#"{
@@ -1079,7 +1234,17 @@ mod tests {
         let subject = SubjectFrame::from_bounds(V(0., 0.9, 0.), 1.0);
         let mut h_refs = Vec::new();
         for f in [0, 5, 10, 15, 20] {
-            let v = evaluate_camera(&j, f as f64, 30.0, &subject, V::default(), 320, 180)?;
+            let v = evaluate_camera(
+                &j,
+                f as f64,
+                30.0,
+                &subject,
+                V::default(),
+                320,
+                180,
+                None,
+                &[],
+            )?;
             let d = (v.eye - v.target).len();
             h_refs.push(d * (0.5 * v.fov.to_radians()).tan());
         }
@@ -1106,7 +1271,17 @@ mod tests {
         )?;
         let subject = SubjectFrame::from_bounds(V(0., 1., 0.), 1.0);
         for f in [0, 10, 20, 30] {
-            let v = evaluate_camera(&j, f as f64, 30.0, &subject, V::default(), 320, 240)?;
+            let v = evaluate_camera(
+                &j,
+                f as f64,
+                30.0,
+                &subject,
+                V::default(),
+                320,
+                240,
+                None,
+                &[],
+            )?;
             let d = (v.eye - V(0., 1., 0.)).len();
             assert!((d - 4.0).abs() < 1e-9, "orbit_arc distance varied: {d}");
             let p_cam = v.space(V(0., 1., 0.));
@@ -1137,9 +1312,10 @@ mod tests {
             }"#,
         )?;
         let subject = SubjectFrame::from_bounds(V(0., 0.9, 0.), 0.9);
-        let v0 = evaluate_camera(&j, 0.0, 30.0, &subject, V::default(), 320, 240)?;
-        let v1 = evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240)?;
-        let v1_repeat = evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240)?;
+        let v0 = evaluate_camera(&j, 0.0, 30.0, &subject, V::default(), 320, 240, None, &[])?;
+        let v1 = evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240, None, &[])?;
+        let v1_repeat =
+            evaluate_camera(&j, 15.0, 30.0, &subject, V::default(), 320, 240, None, &[])?;
         assert_eq!(v1.eye.a(), v1_repeat.eye.a());
         assert!(
             (v0.eye - v1.eye).len() > 1e-4,

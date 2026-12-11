@@ -432,25 +432,22 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         group.entry(mesh.node).or_default().push(mesh);
     }
     let mut after = 0;
+    // triangles left above each part's goal: what no collapse could remove
+    let mut over = 0;
     let mut parts = Vec::new();
     let mut max_used: f64 = 0.0;
     let mut old_misses = 0.0;
     let mut new_misses = 0.0;
-    let mut morph = false;
     let simplified_nodes: BTreeSet<_> = group.keys().copied().collect();
+    let mut dropped = crate::mesh_polish::Dropped::default();
     for (node, meshes) in group {
         let mid = m.doc["nodes"].items()?[node]["mesh"].u()?;
         let mut data = m.doc["meshes"].items()?[mid].clone();
-        if let J::Obj(map) = &mut data
-            && map.remove("weights").is_some()
-        {
-            morph = true;
+        if let J::Obj(map) = &mut data {
+            map.remove("weights");
         }
         if let J::Arr(prims) = &mut data["primitives"] {
             for (mesh, prim) in meshes.iter().zip(prims.iter_mut()) {
-                if prim["targets"] != J::Null {
-                    morph = true;
-                }
                 let mut g = Geometry::read(m, mesh, prim, !mesh.binds.is_empty())?;
                 g.attrs.retain(|a| a.target.is_none());
                 g.normals = mesh.normals.clone();
@@ -495,17 +492,21 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
                 new_misses += ca * g.f.len() as f64;
                 max_used = max_used.max(used);
                 after += g.f.len();
+                over += g.f.len().saturating_sub(goal);
                 parts.push(obj([
                     ("node", num(node)),
                     ("tris_before", num(n)),
+                    ("tris_target", num(goal)),
                     ("tris_after", num(g.f.len())),
                     ("max_error_used", J::Num(used)),
                     ("acmr_before", J::Num(cb)),
                     ("acmr_after", J::Num(ca)),
                 ]));
                 g.compact();
-                if let J::Obj(map) = prim {
-                    map.remove("targets");
+                if let J::Obj(map) = prim
+                    && map.remove("targets").is_some()
+                {
+                    dropped.targets += 1;
                 }
                 g.write(&mut doc, &mut bin, prim)?;
             }
@@ -529,12 +530,14 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
     if let J::Arr(animations) = &mut doc["animations"] {
         for animation in animations {
             if let J::Arr(channels) = &mut animation["channels"] {
+                let before = channels.len();
                 channels.retain(|channel| {
                     channel["target"]["path"].s().ok() != Some("weights")
                         || !channel["target"]["node"]
                             .u()
                             .is_ok_and(|id| simplified_nodes.contains(&id))
                 });
+                dropped.weight_channels += before - channels.len();
             }
             let used: BTreeSet<_> = animation["channels"]
                 .items()?
@@ -556,6 +559,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
             }
         }
     }
+    dropped.report();
     let dst = Path::new(j["output"].s()?);
     let out = crate::model::write_glb(doc, &bin, &[], dst)?;
     Model::load(&out.tmp)?;
@@ -566,11 +570,20 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         old_misses / after as f64,
         new_misses / after as f64
     );
-    let warnings = if morph {
-        vec![st("Morph targets were removed")]
-    } else {
-        vec![]
+    let mut warnings = Vec::<J>::new();
+    let reach = crate::dynamics::Convergence {
+        error: over as f64,
+        tolerance: 0.,
     };
+    warnings.extend(
+        reach
+            .warning(
+                "mesh-polish simplification",
+                "triangles",
+                "max_geometric_error, lock_borders or preserve_uv_seams left no further collapse; raise max_geometric_error or unlock borders and seams",
+            )
+            .map(|w| st(&w)),
+    );
     if j["compact"] == J::Bool(true) {
         return Ok(obj([
             ("ok", J::Bool(true)),
@@ -587,6 +600,8 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         ("output", st(&dst.to_string_lossy())),
         ("faces_before", num(before)),
         ("faces_after", num(after)),
+        ("target_faces", num(target)),
+        ("target_reached", J::Bool(reach.converged())),
         ("achieved_ratio", J::Num(after as f64 / before as f64)),
         ("max_error_used", J::Num(max_used)),
         ("acmr_before", J::Num(old_misses / after as f64)),

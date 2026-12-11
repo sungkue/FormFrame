@@ -28,6 +28,7 @@ struct SimplifyOpts {
     split_creases: bool,
     purify_slivers: bool,
     edge_flip_iters: usize,
+    post_smooth_flip_iters: usize,
     bone_axes: BTreeMap<usize, V>,
 }
 #[derive(Default)]
@@ -1038,7 +1039,7 @@ impl Geometry {
             stats.volume_before = vb;
             stats.volume_after = va;
             if opts.smooth_iters > 0 {
-                let extra = self.purify_edge_flips(crease_cos, opts.edge_flip_iters.min(2));
+                let extra = self.purify_edge_flips(crease_cos, opts.post_smooth_flip_iters);
                 stats.edge_flips += extra;
                 if extra > 0 {
                     let locked = self.taubin_locked_mask(crease_cos);
@@ -1297,9 +1298,17 @@ fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, ds
             ));
         }
         intermediate = crate::Output::staged(&dst.with_extension("remesh.obj"), "obj")?;
+        let mut command = Command::new(path);
+        if j["tool_args"] == J::Null {
+            command.args(["-r", "6", "-p", "3"]);
+        } else {
+            for a in j["tool_args"].items()? {
+                command.arg(a.s()?);
+            }
+        }
         let result = crate::system::child_output(
-            Command::new(path)
-                .args(["-r", "6", "-p", "3", "-f", &target.to_string(), "-o"])
+            command
+                .args(["-f", &target.to_string(), "-o"])
                 .arg(&intermediate.tmp)
                 .arg(input)
                 .stdin(Stdio::null()),
@@ -1542,6 +1551,7 @@ fn mesh_bone_axes(m: &Model, mesh: &Mesh, ws: &[crate::math::M]) -> BTreeMap<usi
 }
 
 pub fn execute(m: &Model, j: &J) -> R<J> {
+    let started = std::time::Instant::now();
     let mode = j["mode"].s().unwrap_or("skin_aware");
     let ratio = j["ratio"].opt_f(0.5)?;
     let protect = j["joint_protect"].opt_f(4.)?;
@@ -1551,31 +1561,41 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let crease_angle_deg = j["crease_angle_deg"].opt_f(45.)?;
     let purify_slivers = j["purify_slivers"] != J::Bool(false);
     let edge_flip_iters = j["edge_flip_iters"].opt_u(4)?;
+    let post_smooth_flip_iters = j["post_smooth_flip_iters"].opt_u(edge_flip_iters.min(2))?;
     let skin = j["preserve_skin"] != J::Bool(false);
     let unwrap = if j["unwrap_uv"] == J::Null {
         mode == "voxel"
     } else {
         j["unwrap_uv"].flag()?
     };
-    if !matches!(mode, "skin_aware" | "instant_meshes" | "voxel")
-        || !(0.05..=1.).contains(&ratio)
-        || protect < 1.
-        || iters > 10
-        || !(0.0..=10.).contains(&align_joint_loops)
-        || !(0.0..=180.).contains(&crease_angle_deg)
-        || edge_flip_iters > 20
-        || j["voxel_size"].opt_f(0.)? < 0.
-    {
-        return fail("invalid retopo options");
+    // the schema bounds every option (mode enum, ratio > 0, ...); what is left is what a mode ignores
+    const SKIN_AWARE_ONLY: [&str; 6] = [
+        "joint_protect",
+        "align_joint_loops",
+        "crease_angle_deg",
+        "purify_slivers",
+        "edge_flip_iters",
+        "post_smooth_flip_iters",
+    ];
+    let ignored: Vec<&str> = match mode {
+        "skin_aware" => vec!["voxel_size", "tool_path", "tool_args"],
+        "voxel" => [&SKIN_AWARE_ONLY[..], &["tool_path", "tool_args"][..]].concat(),
+        _ => [&SKIN_AWARE_ONLY[..], &["voxel_size"][..]].concat(),
+    };
+    for field in ignored {
+        if j[field] != J::Null {
+            crate::system::adjusted(field, j[field].clone(), J::Null, "not_used_by_mode");
+        }
+    }
+    // Forma's smooth() is one normal-smoothing pass, not iterative
+    if mode != "skin_aware" && iters > 1 {
+        crate::system::adjusted("smooth_iters", num(iters), num(1), "forma_smooth_runs_once");
     }
     let before: usize = m.meshes.iter().map(|s| s.triangles.len()).sum();
     if before == 0 {
         return fail("retopo needs triangles");
     }
     let goal = j["target_faces"].opt_u(((before as f64 * ratio).round() as usize).max(1))?;
-    if goal == 0 {
-        return fail("target_faces must be positive");
-    }
     let health_before = crate::mesh_health::analyze_model(m);
     let ws = m.world(&m.rest);
     let dst = Path::new(j["output"].s()?);
@@ -1584,6 +1604,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let (mut after, mut va, mut vb) = (0, 0, 0);
     let mut total_flips = 0usize;
     let mut taubin_iters = 0usize;
+    // triangles left above each part's share of the goal: collapses that would break the mesh
+    let mut over = 0usize;
     let mut vol_before_sum = 0.0;
     let mut vol_after_sum = 0.0;
     let mut group = BTreeMap::<usize, Vec<&Mesh>>::new();
@@ -1623,6 +1645,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     split_creases,
                     purify_slivers,
                     edge_flip_iters,
+                    post_smooth_flip_iters,
                     bone_axes: if align_joint_loops > 0.0 {
                         mesh_bone_axes(m, mesh, &ws)
                     } else {
@@ -1630,6 +1653,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     },
                 };
                 let st = g.simplify(&opts)?;
+                over += g.f.len().saturating_sub(target);
                 total_flips += st.edge_flips;
                 taubin_iters = taubin_iters.max(st.taubin_iters);
                 vol_before_sum += st.volume_before;
@@ -1717,7 +1741,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     } else {
         0.0
     };
-    Ok(obj([
+    let mut result = obj([
         ("faces_before", num(before)),
         ("faces_after", num(after)),
         ("verts_before", num(vb)),
@@ -1742,7 +1766,33 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ),
         ("mesh_health_before", health_before.to_json()),
         ("mesh_health", health_after.to_json()),
-    ]))
+        ("target_faces", num(goal)),
+    ]);
+    // external remeshers aim at a face count rather than hit it, so only the built-in collapse is judged
+    if mode == "skin_aware" {
+        let reach = crate::dynamics::Convergence {
+            error: over as f64,
+            tolerance: 0.,
+        };
+        result["target_reached"] = J::Bool(reach.converged());
+        if let Some(w) = reach.warning(
+            "retopo",
+            "triangles",
+            "every edge left would flip or pinch a face, or sits on an open border, UV seam or non-manifold spot; raise target_faces or ratio, or close holes and weld seams first",
+        ) {
+            result["warnings"] = arr([st(&w)]);
+        }
+    }
+    // simplification work follows the input faces; no job field scales it by a fixed ratio
+    let cost = crate::cost::entry(
+        &[("faces_before", num(before)), ("target_faces", num(goal))],
+        before as f64,
+        "faces",
+        &[],
+        Some(started.elapsed().as_secs_f64()),
+    );
+    crate::cost::attach(&mut result, vec![("retopo", cost)]);
+    Ok(result)
 }
 
 #[cfg(test)]

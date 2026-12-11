@@ -23,7 +23,33 @@ pub struct BuiltSkeleton {
     pub local: Vec<Tr>,
     pub symmetry_x: f64,
     pub front: V,
+    /// "caller" (the request's `front`) or "default" (+Z); the mesh is never read for it.
+    pub front_source: &'static str,
     pub skeleton_kind: String,
+    /// Joint names placed by the mesh estimate (no caller landmark), in build order.
+    pub estimated: Vec<String>,
+    /// Joint names placed by a landmark mirrored from the caller's opposite side.
+    pub mirrored: Vec<String>,
+}
+
+/// Caller landmarks by joint name; records which joints read one and which fell back to the
+/// mesh estimate.
+struct Marks {
+    at: BTreeMap<String, V>,
+    used: BTreeSet<String>,
+    estimated: Vec<String>,
+}
+
+impl Marks {
+    fn get(&mut self, name: &str, estimate: impl FnOnce() -> V) -> V {
+        if let Some(&p) = self.at.get(name) {
+            self.used.insert(name.to_string());
+            p
+        } else {
+            self.estimated.push(name.to_string());
+            estimate()
+        }
+    }
 }
 
 fn horizontal_dir(v: V) -> V {
@@ -83,10 +109,18 @@ fn opposite_name(name: &str) -> Option<String> {
     None
 }
 
-fn parse_landmarks(j: &J, lo: V, hi: V, sym_origin: V, lat: V) -> R<BTreeMap<String, V>> {
+/// Landmark points by name, plus the names added by mirroring a caller landmark.
+fn parse_landmarks(
+    j: &J,
+    lo: V,
+    hi: V,
+    sym_origin: V,
+    lat: V,
+) -> R<(BTreeMap<String, V>, BTreeSet<String>)> {
     let mut out = BTreeMap::new();
+    let mut mirrored = BTreeSet::new();
     if j["landmarks"] == J::Null {
-        return Ok(out);
+        return Ok((out, mirrored));
     }
     let normalized = match j["landmark_space"].s().unwrap_or("normalized") {
         "normalized" => true,
@@ -114,11 +148,12 @@ fn parse_landmarks(j: &J, lo: V, hi: V, sym_origin: V, lat: V) -> R<BTreeMap<Str
                 && !out.contains_key(&opp)
             {
                 let p = out[&k];
-                out.insert(opp, p - lat * (2.0 * (p - sym_origin).dot(lat)));
+                out.insert(opp.clone(), p - lat * (2.0 * (p - sym_origin).dot(lat)));
+                mirrored.insert(opp);
             }
         }
     }
-    Ok(out)
+    Ok((out, mirrored))
 }
 
 fn band_centroid(verts: &[V], y_lo: f64, y_hi: f64, filter: impl Fn(V) -> bool) -> Option<V> {
@@ -181,7 +216,7 @@ fn generate_humanoid(
     hi: V,
     sym_origin: V,
     front: V,
-    landmarks: &BTreeMap<String, V>,
+    landmarks: &mut Marks,
 ) -> Vec<BoneDef> {
     let h = (hi.1 - lo.1).max(1e-4);
     let lat = V::Y.cross(front).unit();
@@ -217,29 +252,17 @@ fn generate_humanoid(
         .map_or_else(|| on_sym_plane(sym_origin, y), |c| on_sym_plane(c, y))
     };
 
-    let pelvis_p = landmarks.get("pelvis").copied().unwrap_or_else(|| {
+    let pelvis_p = landmarks.get("pelvis", || {
         let py = (crotch_y + 0.04 * h).min(lo.1 + 0.55 * h);
         band_centroid(verts, py - 0.04 * h, py + 0.04 * h, |v| {
             (v - sym_origin).dot(lat).abs() <= torso_hw * 1.15
         })
         .map_or_else(|| on_sym_plane(sym_origin, py), |c| on_sym_plane(c, py))
     });
-    let spine_p = landmarks
-        .get("spine")
-        .copied()
-        .unwrap_or_else(|| center_at(0.61, 0.04));
-    let chest_p = landmarks
-        .get("chest")
-        .copied()
-        .unwrap_or_else(|| center_at(0.76, 0.04));
-    let neck_p = landmarks
-        .get("neck")
-        .copied()
-        .unwrap_or_else(|| center_at(0.84, 0.03));
-    let head_p = landmarks
-        .get("head")
-        .copied()
-        .unwrap_or_else(|| center_at(0.90, 0.03));
+    let spine_p = landmarks.get("spine", || center_at(0.61, 0.04));
+    let chest_p = landmarks.get("chest", || center_at(0.76, 0.04));
+    let neck_p = landmarks.get("neck", || center_at(0.84, 0.03));
+    let head_p = landmarks.get("head", || center_at(0.90, 0.03));
     let head_tail = V(head_p.0, hi.1 - 0.01 * h, head_p.2);
 
     let mut bones = vec![
@@ -339,22 +362,10 @@ fn generate_humanoid(
             (sh, el, ha, tip)
         };
 
-        let ua = landmarks
-            .get(&format!("upper_arm.{suf}"))
-            .copied()
-            .unwrap_or(sh_def);
-        let fa = landmarks
-            .get(&format!("forearm.{suf}"))
-            .copied()
-            .unwrap_or(el_def);
-        let ha = landmarks
-            .get(&format!("hand.{suf}"))
-            .copied()
-            .unwrap_or(ha_def);
-        let ha_tail = landmarks
-            .get(&format!("hand_tip.{suf}"))
-            .copied()
-            .unwrap_or(tip_def);
+        let ua = landmarks.get(&format!("upper_arm.{suf}"), || sh_def);
+        let fa = landmarks.get(&format!("forearm.{suf}"), || el_def);
+        let ha = landmarks.get(&format!("hand.{suf}"), || ha_def);
+        let ha_tail = landmarks.get(&format!("hand_tip.{suf}"), || tip_def);
 
         let ua_idx = bones.len();
         bones.push(BoneDef {
@@ -391,22 +402,14 @@ fn generate_humanoid(
             })
             .unwrap_or_else(|| V(pelvis_p.0, y_target, pelvis_p.2) + side_dir * fallback_x)
         };
-        let th = landmarks
-            .get(&format!("thigh.{suf}"))
-            .copied()
-            .unwrap_or_else(|| leg_at(crotch_y - 0.01 * h, 0.07 * h));
-        let sh = landmarks
-            .get(&format!("shin.{suf}"))
-            .copied()
-            .unwrap_or_else(|| leg_at(lo.1 + 0.25 * h, 0.07 * h));
-        let ft = landmarks
-            .get(&format!("foot.{suf}"))
-            .copied()
-            .unwrap_or_else(|| leg_at(lo.1 + 0.045 * h, 0.07 * h));
-        let toe = landmarks
-            .get(&format!("toe.{suf}"))
-            .copied()
-            .unwrap_or_else(|| V(ft.0, lo.1 + 0.015 * h, ft.2) + front * (0.06 * h));
+        let th = landmarks.get(&format!("thigh.{suf}"), || {
+            leg_at(crotch_y - 0.01 * h, 0.07 * h)
+        });
+        let sh = landmarks.get(&format!("shin.{suf}"), || leg_at(lo.1 + 0.25 * h, 0.07 * h));
+        let ft = landmarks.get(&format!("foot.{suf}"), || leg_at(lo.1 + 0.045 * h, 0.07 * h));
+        let toe = landmarks.get(&format!("toe.{suf}"), || {
+            V(ft.0, lo.1 + 0.015 * h, ft.2) + front * (0.06 * h)
+        });
         let toe_tail = toe + front * (0.04 * h);
 
         let th_idx = bones.len();
@@ -455,7 +458,7 @@ fn generate_quadruped(
     hi: V,
     sym_origin: V,
     front: V,
-    landmarks: &BTreeMap<String, V>,
+    landmarks: &mut Marks,
 ) -> Vec<BoneDef> {
     let h = (hi.1 - lo.1).max(1e-4);
     let lat = V::Y.cross(front).unit();
@@ -490,26 +493,11 @@ fn generate_quadruped(
         }
     };
 
-    let pelvis_p = landmarks
-        .get("pelvis")
-        .copied()
-        .unwrap_or_else(|| at_u(0.24, 0.45, 0.90));
-    let spine_p = landmarks
-        .get("spine")
-        .copied()
-        .unwrap_or_else(|| at_u(0.46, 0.45, 0.90));
-    let chest_p = landmarks
-        .get("chest")
-        .copied()
-        .unwrap_or_else(|| at_u(0.68, 0.45, 0.92));
-    let neck_p = landmarks
-        .get("neck")
-        .copied()
-        .unwrap_or_else(|| at_u(0.80, 0.55, 0.98));
-    let head_p = landmarks
-        .get("head")
-        .copied()
-        .unwrap_or_else(|| at_u(0.90, 0.55, 1.0));
+    let pelvis_p = landmarks.get("pelvis", || at_u(0.24, 0.45, 0.90));
+    let spine_p = landmarks.get("spine", || at_u(0.46, 0.45, 0.90));
+    let chest_p = landmarks.get("chest", || at_u(0.68, 0.45, 0.92));
+    let neck_p = landmarks.get("neck", || at_u(0.80, 0.55, 0.98));
+    let head_p = landmarks.get("head", || at_u(0.90, 0.55, 1.0));
     let head_tail = head_p + front * (0.08 * f_len);
 
     let mut bones = vec![
@@ -587,18 +575,11 @@ fn generate_quadruped(
             let up_name = format!("{prefix}_upper_leg.{suf}");
             let mid_name = format!("{prefix}_shin.{suf}");
             let paw_name = format!("{prefix}_paw.{suf}");
-            let up = landmarks
-                .get(&up_name)
-                .copied()
-                .unwrap_or_else(|| side_leg(u, 0.55) + side_dir * (0.02 * h));
-            let mid = landmarks
-                .get(&mid_name)
-                .copied()
-                .unwrap_or_else(|| side_leg(u + if is_front { -0.02 } else { -0.03 }, 0.28));
-            let paw = landmarks
-                .get(&paw_name)
-                .copied()
-                .unwrap_or_else(|| side_leg(u, 0.05));
+            let up = landmarks.get(&up_name, || side_leg(u, 0.55) + side_dir * (0.02 * h));
+            let mid = landmarks.get(&mid_name, || {
+                side_leg(u + if is_front { -0.02 } else { -0.03 }, 0.28)
+            });
+            let paw = landmarks.get(&paw_name, || side_leg(u, 0.05));
             let tail = paw + front * (0.04 * h);
             let i0 = bones.len();
             bones.push(BoneDef {
@@ -630,14 +611,8 @@ fn generate_quadruped(
     }
 
     if pelvis_p.dot(front) - f_min > 0.12 * f_len {
-        let t0 = landmarks
-            .get("tail_0")
-            .copied()
-            .unwrap_or_else(|| at_u(0.12, 0.40, 0.85));
-        let t1 = landmarks
-            .get("tail_1")
-            .copied()
-            .unwrap_or_else(|| at_u(0.03, 0.25, 0.80));
+        let t0 = landmarks.get("tail_0", || at_u(0.12, 0.40, 0.85));
+        let t1 = landmarks.get("tail_1", || at_u(0.03, 0.25, 0.80));
         let t_idx = bones.len();
         bones.push(BoneDef {
             name: "tail_0".into(),
@@ -688,7 +663,12 @@ fn generate_custom(j: &J, span_max: f64) -> R<Vec<BoneDef>> {
         if let Some(pn) = pname {
             let pid = *name_to_idx
                 .get(pn)
-                .ok_or_else(|| format!("unknown parent bone '{pn}'"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "unknown parent bone '{pn}'{}",
+                        crate::discovery::name_help(pn, name_to_idx.keys().map(String::as_str))
+                    )
+                })?;
             if pid == idx {
                 return fail("bone cannot be its own parent");
             }
@@ -851,28 +831,49 @@ pub fn generate(
     let span = hi - lo;
     let span_max = span.0.max(span.1).max(span.2).max(1e-4);
 
-    let front = if j["front"] != J::Null {
+    let (front, front_source) = if j["front"] != J::Null {
         let f = V::from(j["front"].numbers::<3>()?);
         if f.1.abs() > 1e-6 || horizontal_dir(f).len() < 1e-6 {
             return fail("front must be a horizontal non-zero vector");
         }
-        horizontal_dir(f)
+        (horizontal_dir(f), "caller")
     } else {
-        V(0.0, 0.0, 1.0)
+        (V(0.0, 0.0, 1.0), "default")
     };
     let lateral = V::Y.cross(front).unit();
 
     let sym_origin = detect_symmetry_origin(&verts, lo, hi, lateral);
     let sym_x = sym_origin.0;
-    let landmarks = parse_landmarks(j, lo, hi, sym_origin, lateral)?;
+    let (at, mirrored) = parse_landmarks(j, lo, hi, sym_origin, lateral)?;
+    let mut marks = Marks {
+        at,
+        used: BTreeSet::new(),
+        estimated: Vec::new(),
+    };
     let skeleton_kind = j["skeleton"].s().unwrap_or("humanoid").to_string();
 
     let mut bones = match skeleton_kind.as_str() {
-        "humanoid" => generate_humanoid(&verts, lo, hi, sym_origin, front, &landmarks),
-        "quadruped" => generate_quadruped(&verts, lo, hi, sym_origin, front, &landmarks),
+        "humanoid" => generate_humanoid(&verts, lo, hi, sym_origin, front, &mut marks),
+        "quadruped" => generate_quadruped(&verts, lo, hi, sym_origin, front, &mut marks),
         "custom" => generate_custom(j, span_max)?,
         other => return fail(&format!("unknown skeleton kind '{other}'")),
     };
+    if let Ok(given) = j["landmarks"].obj() {
+        for (k, v) in given {
+            if !marks.used.contains(k) {
+                crate::system::adjusted(
+                    &format!("landmarks.{k}"),
+                    v.clone(),
+                    J::Null,
+                    "landmark_not_used",
+                );
+            }
+        }
+    }
+    let mirrored: Vec<String> = mirrored
+        .into_iter()
+        .filter(|k| marks.used.contains(k))
+        .collect();
 
     // Custom skeleton optional twist flag per bone
     if skeleton_kind == "custom"
@@ -935,36 +936,78 @@ pub fn generate(
         local,
         symmetry_x: sym_x,
         front,
+        front_source,
         skeleton_kind,
+        estimated: marks.estimated,
+        mirrored,
     })
 }
 
-pub fn branch_of_bone(name: &str) -> &'static str {
+/// Where a bone's branch label came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BranchFrom {
+    Caller,
+    Name,
+    Fallback,
+}
+
+/// Branch label of a bone: the request's `branches` map (bone name -> label), else name
+/// keywords, else "torso". Two labels are incompatible when they differ and neither is "torso".
+pub fn branch_of<'a>(name: &str, map: &'a J) -> (&'a str, BranchFrom) {
+    if let Ok(b) = map[name].s() {
+        return (b, BranchFrom::Caller);
+    }
     let n = name.to_ascii_lowercase();
     let has = |terms: &[&str]| terms.iter().any(|t| n.contains(t));
+    let named = |b: &'static str| (b, BranchFrom::Name);
     if has(&["tail"]) {
-        return "tail";
+        return named("tail");
     }
     if has(&["head", "neck", "skull", "jaw"]) {
-        return "head";
+        return named("head");
     }
     if let Some(left) = side(name) {
         if has(&["front", "fore"]) {
-            return if left { "arm.L" } else { "arm.R" };
+            return named(if left { "arm.L" } else { "arm.R" });
         }
         if has(&["hind", "back", "rear"]) {
-            return if left { "leg.L" } else { "leg.R" };
+            return named(if left { "leg.L" } else { "leg.R" });
         }
         if has(&["arm", "elbow", "wrist", "hand", "shoulder", "finger"]) {
-            return if left { "arm.L" } else { "arm.R" };
+            return named(if left { "arm.L" } else { "arm.R" });
         }
         if has(&[
             "thigh", "shin", "calf", "leg", "foot", "ankle", "toe", "knee", "paw",
         ]) {
-            return if left { "leg.L" } else { "leg.R" };
+            return named(if left { "leg.L" } else { "leg.R" });
         }
     }
-    "torso"
+    if has(&["pelvis", "hips", "spine", "chest", "torso", "abdomen", "waist", "root"]) {
+        return named("torso");
+    }
+    ("torso", BranchFrom::Fallback)
+}
+
+/// Bones whose branch label came from the caller's map or from the fallback, as
+/// `{"caller":[..],"fallback":[..]}` with empty lists left out; Null when every label came
+/// from a name keyword.
+pub fn branch_report<'n>(rows: impl IntoIterator<Item = (&'n str, BranchFrom)>) -> J {
+    let (mut caller, mut fallback) = (Vec::new(), Vec::new());
+    for (name, from) in rows {
+        match from {
+            BranchFrom::Caller => caller.push(st(name)),
+            BranchFrom::Fallback => fallback.push(st(name)),
+            BranchFrom::Name => {}
+        }
+    }
+    let mut out = obj([]);
+    if !caller.is_empty() {
+        out["caller"] = arr(caller);
+    }
+    if !fallback.is_empty() {
+        out["fallback"] = arr(fallback);
+    }
+    if out == obj([]) { J::Null } else { out }
 }
 
 pub fn branches_incompatible(a: &str, b: &str) -> bool {

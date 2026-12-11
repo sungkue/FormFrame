@@ -20,14 +20,17 @@ pub fn pole_local(j: &J) -> R<bool> {
         },
     }
 }
-pub fn ik(m: &Model, p: &mut [Tr], ids: [usize; 3], goal: V, pole: V, prefer_pole: bool) {
+/// Two-bone solve (rotations only); returns the goal's [`reach_deficit`], how far the chain end
+/// stays off a goal it cannot reach.
+pub fn ik(m: &Model, p: &mut [Tr], ids: [usize; 3], goal: V, pole: V, prefer_pole: bool) -> f64 {
     let [a, b, c] = ids;
     let w = m.world(p);
     let (x, y, z) = (w[a].1, w[b].1, w[c].1);
+    let deficit = reach_deficit(x, y, z, goal);
     let keep = w[c].decomp().q;
     let (l, h) = ((y - x).len(), (z - y).len());
     if l.min(h) < 1e-9 {
-        return;
+        return deficit;
     }
     let mut d = (goal - x).unit();
     if d.len() < 0.5 {
@@ -51,6 +54,48 @@ pub fn ik(m: &Model, p: &mut [Tr], ids: [usize; 3], goal: V, pole: V, prefer_pol
     aim(m, p, b, c, x + d * dist - w[b].1);
     let w = m.world(p);
     turn(m, p, &w, c, keep * w[c].decomp().q.inv());
+    deficit
+}
+
+/// Reach deficits up to this (m) are float noise: [`ik`] stops 1e-10 short of full extension.
+const REACH_SLACK_M: f64 = 1e-9;
+
+/// How far (m) `goal` lies outside what the two-bone chain `root`-`mid`-`end` can reach: past full
+/// extension or inside its fold limit |upper - lower|. [`ik`] clamps there (no bone stretch), so the
+/// chain end misses the goal by this much whatever runs after it.
+pub(crate) fn reach_deficit(root: V, mid: V, end: V, goal: V) -> f64 {
+    let (l, h, d) = ((mid - root).len(), (end - mid).len(), (goal - root).len());
+    (d - (l + h)).max((l - h).abs() - d).max(0.)
+}
+
+/// One IK goal's out-of-reach frames: the worst [`reach_deficit`] and the frames it exceeded
+/// [`REACH_SLACK_M`] on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReachMiss {
+    pub max: f64,
+    pub frames: Vec<usize>,
+}
+impl ReachMiss {
+    pub(crate) fn add(&mut self, frame: usize, deficit: f64) {
+        if deficit > REACH_SLACK_M {
+            self.max = self.max.max(deficit);
+            self.frames.push(frame);
+        }
+    }
+    /// The out-of-reach frames as ranges ("5-12,20"); None when the goal was always in reach.
+    pub(crate) fn ranges(&self) -> Option<String> {
+        (!self.frames.is_empty()).then(|| crate::gate::merge_frames(&self.frames))
+    }
+    /// `target_reached` (no frame clamped) on an `ik_report` row (shot, clip-edit and retarget
+    /// `ik_targets`, clip-edit `keyposes[].ik` and `reach_ik`); when clamped also
+    /// `unreachable_deficit_m` / `unreachable_frames`. Returns the frame ranges when clamped.
+    pub(crate) fn fill(&self, row: &mut J) -> Option<String> {
+        row["target_reached"] = J::Bool(self.frames.is_empty());
+        let frames = self.ranges()?;
+        row["unreachable_deficit_m"] = J::Num(self.max);
+        row["unreachable_frames"] = st(&frames);
+        Some(frames)
+    }
 }
 
 pub(crate) fn weight(v: &J) -> R<f64> {
@@ -78,4 +123,21 @@ pub(crate) fn vec3(v: &J) -> R<V> {
 pub(crate) fn axis(v: V, deg: f64) -> Q {
     let (s, c) = (deg.to_radians() * 0.5).sin_cos();
     Q(v * s, c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_goal_past_full_extension_or_inside_the_fold_limit_is_out_of_reach() {
+        // upper arm 3 along +x, forearm 1 down: reach is 2..4 from the root
+        let (root, mid, end) = (V::default(), V(3., 0., 0.), V(3., -1., 0.));
+        let deficit = |goal| reach_deficit(root, mid, end, goal);
+        assert_eq!(deficit(V(0., 3.5, 0.)), 0.);
+        assert_eq!(deficit(V(0., 0., 2.)), 0.);
+        assert_eq!(deficit(V(0., 0., 4.)), 0.);
+        assert!((deficit(V(5., 0., 0.)) - 1.).abs() < 1e-12);
+        assert!((deficit(V(0., 1.5, 0.)) - 0.5).abs() < 1e-12);
+    }
 }

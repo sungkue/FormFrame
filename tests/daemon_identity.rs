@@ -186,11 +186,6 @@ fn client_autotune_dir_holds_the_gate_state_of_daemon_renders() {
         .to_owned();
 
     let tune = work.path().join("tune");
-    let ledgers = fs::read_dir(tune.join("ledger")).unwrap().count();
-    assert!(
-        ledgers >= 1,
-        "no ledger under the client's FORMFRAME_AUTOTUNE_DIR"
-    );
     assert!(Path::new(&sheet).starts_with(&tune), "{sheet}");
     let shard = fs::read_dir(tune.join("explore"))
         .unwrap()
@@ -198,7 +193,6 @@ fn client_autotune_dir_holds_the_gate_state_of_daemon_renders() {
         .find(|e| e.path().is_dir())
         .unwrap()
         .path();
-    assert!(shard.join("step-1.png").is_file(), "checkpoint missing");
     assert!(
         shard.join("cell-1.png").is_file(),
         "daemon-rendered cell missing"

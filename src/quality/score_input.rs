@@ -1,4 +1,4 @@
-use super::{Bodies, Capsules, Fidelity, apparel, joints, load_thresholds, marker, params};
+use super::{Bodies, Capsules, Fidelity, apparel, joints, load_thresholds, marker};
 use crate::{R, fail, json::*, math::*, model::*, tracks::rate};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +26,9 @@ pub(super) struct Setup {
     pub(super) clip: Clip,
     pub(super) cfg: J,
     pub(super) allow_fall: bool,
+    /// Interpenetration is the intended performance (stab, face buried in hands): pairs stay
+    /// listed in `mesh_penetrations` but are not rated and get no issues or patches.
+    pub(super) allow_penetration: bool,
     allow_bone_stretch: Vec<String>,
     pub(super) fps: f64,
     pub(super) n: usize,
@@ -37,7 +40,7 @@ pub(super) struct Setup {
     pub(super) silhouette: Option<crate::silhouette::Reference>,
     pub(super) frame_parts: bool,
     pub(super) labels: Vec<Vec<u8>>,
-    pub(super) rig: crate::rig::HumanoidRigMap,
+    pub(super) rig: crate::body::Body,
     pub(super) skin_set: BTreeSet<usize>,
     pub(super) pelvis_subtree: BTreeSet<usize>,
     pub(super) up_axis: V,
@@ -58,29 +61,51 @@ pub(super) struct Setup {
 impl Setup {
     pub(super) fn read(m: &Model, j: &J) -> R<Self> {
         let gate_mode = crate::gate::is_gate(j);
-        let thresholds = load_thresholds(j)?;
-        let warn_of = |metric: &str, def: f64| thresholds[metric]["warn"].opt_f(def).unwrap_or(def);
+        let mut thresholds = load_thresholds(j)?;
+        // Detections the bundled table leaves unrated: judged by a built-in bound only where the
+        // gate judged them (mesh penetration also when the request sets mesh_penetration); a
+        // request entry for the key, null included, wins.
+        for (metric, fails) in [
+            ("mesh_penetration_cm", true),
+            ("fall", true),
+            ("popping", false),
+            ("floating", false),
+            ("com_drift", false),
+        ] {
+            let built_in =
+                gate_mode || metric == "mesh_penetration_cm" && j["mesh_penetration"] != J::Null;
+            if built_in && !thresholds.obj()?.contains_key(metric) {
+                let mut bound = obj([("warn", J::Num(0.)), ("direction", st("max"))]);
+                if fails {
+                    bound["fail"] = J::Num(0.);
+                }
+                thresholds[metric] = bound;
+            }
+        }
+        // per-frame gate records start above a metric's warn bound; an unrated metric records none
+        let warn_of = |metric: &str| thresholds[metric]["warn"].opt_f(f64::INFINITY);
         let warn = Warns {
-            jitter: warn_of("jitter_m_s2", 150.0),
-            foot_slide: warn_of("foot_slide_cm", 1.0),
-            bone_length: warn_of("bone_length_change_pct", 1.5),
-            joint_limit: warn_of("joint_limit_excess_deg", 0.0),
-            floor_pen: warn_of("floor_penetration_cm", 1.0),
-            apparel_pen: warn_of("apparel_penetration_cm", 0.5),
-            reproj: warn_of("reproj_error_px", 12.0),
-            bone_dir: warn_of("bone_dir_error_deg", 12.0),
+            jitter: warn_of("jitter_m_s2")?,
+            foot_slide: warn_of("foot_slide_cm")?,
+            bone_length: warn_of("bone_length_change_pct")?,
+            joint_limit: warn_of("joint_limit_excess_deg")?,
+            floor_pen: warn_of("floor_penetration_cm")?,
+            apparel_pen: warn_of("apparel_penetration_cm")?,
+            reproj: warn_of("reproj_error_px")?,
+            bone_dir: warn_of("bone_dir_error_deg")?,
         };
         let clip = m.clip(j["clip"].s()?)?;
         let mut cfg = clip.qa.clone();
         if cfg == J::Null {
             cfg = obj([])
         }
-        if let J::Obj(overrides) = params(j)? {
+        if let J::Obj(overrides) = crate::input_doc(j, "config")? {
             for (k, v) in overrides {
                 cfg[k.as_str()] = v
             }
         }
         let allow_fall = qa_flag(j, &cfg, "allow_fall")?;
+        let allow_penetration = qa_flag(j, &cfg, "allow_penetration")?;
         let allow_bone_stretch = qa_opt(j, &cfg, "allow_bone_stretch")
             .list()?
             .iter()
@@ -88,8 +113,14 @@ impl Setup {
             .collect::<R<Vec<_>>>()?;
         let fps = rate(&j["fps"], 30.)?;
         let n = (clip.duration * fps).round() as usize + 1;
+        // score keeps one world pose per frame; within the old 36001-frame cap it always fit
         if n > 36001 {
-            return fail("clip exceeds QA frame limit");
+            crate::dynamics::check_track_size(
+                "score (one world pose per frame)",
+                n as f64,
+                m.rest.len() * std::mem::size_of::<M>(),
+                "lower fps",
+            )?;
         }
         let units = cfg["meters_per_unit"].opt_f(1.)?;
         if units <= 0. {
@@ -120,10 +151,10 @@ impl Setup {
         } else {
             vec![]
         };
-        let rig = crate::rig::HumanoidRigMap::resolve_for_job(m, j, &cfg)?;
+        let rig = crate::body::Body::for_job(m, j, &cfg)?;
         let skin_set: BTreeSet<usize> = ids.iter().copied().collect();
         let pelvis_subtree = pelvis_subtree(m, &rig);
-        let up_axis = crate::rig::HumanoidRigMap::detect_up_axis(m, &rest, &rig);
+        let up_axis = rig.up_axis(&rest);
         let unit_scale_to_cm = j["unit_scale_to_cm"].opt_f(100.0 * units)?;
         if unit_scale_to_cm <= 0.0 || !unit_scale_to_cm.is_finite() {
             return fail("positive unit_scale_to_cm required");
@@ -163,6 +194,7 @@ impl Setup {
             clip,
             cfg,
             allow_fall,
+            allow_penetration,
             allow_bone_stretch,
             fps,
             n,
@@ -210,14 +242,14 @@ fn qa_opt(j: &J, cfg: &J, k: &str) -> J {
     }
 }
 
-pub(super) fn qa_flag(j: &J, cfg: &J, k: &str) -> R<bool> {
+fn qa_flag(j: &J, cfg: &J, k: &str) -> R<bool> {
     match qa_opt(j, cfg, k) {
         J::Null => Ok(false),
         v => v.flag(),
     }
 }
 
-fn pelvis_subtree(m: &Model, rig: &crate::rig::HumanoidRigMap) -> BTreeSet<usize> {
+fn pelvis_subtree(m: &Model, rig: &crate::body::Body) -> BTreeSet<usize> {
     if let Some(pelvis) = rig.pelvis {
         m.order
             .iter()
@@ -253,7 +285,7 @@ fn read_feet(
     m: &Model,
     cfg: &J,
     clip: &Clip,
-    rig: &crate::rig::HumanoidRigMap,
+    rig: &crate::body::Body,
     n: usize,
     fps: f64,
     warnings: &mut Vec<J>,
@@ -296,7 +328,7 @@ fn read_feet(
         feet.push(Foot { id, mask, spans })
     }
     if feet.is_empty() && cfg["feet"].list()?.is_empty() {
-        for id in rig.foot_nodes() {
+        for id in rig.legs.iter().flatten().map(|l| l.end) {
             feet.push(Foot {
                 id,
                 mask: vec![],
@@ -353,14 +385,14 @@ fn read_markers(
 
 /// Floor = lowest of the frame-0 mesh and the initial foot/toe contact joints, so a
 /// mesh that does not reach the feet (torso-only skin) cannot lift the floor plane.
-fn lowest_point(m: &Model, rig: &crate::rig::HumanoidRigMap, base: &World, up_axis: V) -> f64 {
+fn lowest_point(m: &Model, rig: &crate::body::Body, base: &World, up_axis: V) -> f64 {
     let mut min_h = f64::INFINITY;
     for mesh in &m.meshes {
         for v in mesh.skin(base) {
             min_h = min_h.min(v.dot(up_axis));
         }
     }
-    for id in rig.contact_nodes() {
+    for id in rig.contact_bones() {
         min_h = min_h.min(base[id].1.dot(up_axis));
     }
     if min_h.is_finite() { min_h } else { 0.0 }

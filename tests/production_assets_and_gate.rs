@@ -654,6 +654,8 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
         (adv.get("score_measured_100").as_f64() - 100.0).abs() < 1e-6,
         "expected 100% measured pass on Mixamo crouch+walk: {adv_str}"
     );
+    // the gate below passes the same clip
+    assert_eq!(adv.get("status").as_str(), "pass", "{adv_str}");
     let bl = adv
         .get("metrics")
         .get("bone_length_change_pct")
@@ -711,6 +713,23 @@ fn mixamo_root_motion_crouch_zero_false_alarms_and_real_fall() {
         has_fall,
         "real_fall did not emit fall failure with focus_pos: {fall_gate_str}"
     );
+
+    // advisory mode measures the fall and rates it only when thresholds names it; then it gives
+    // the gate's verdict
+    let fall_adv = |extra: &str| {
+        let s = run_json(&format!(
+            r#"{{"op":"score","model":"{}","clip":"real_fall","fps":30{extra}}}"#,
+            esc_path(&glb)
+        ));
+        (parse_result(&s), s)
+    };
+    let (plain, plain_str) = fall_adv("");
+    let fall = plain.get("metrics").get("fall");
+    assert_eq!(fall.get("status").as_str(), "unrated", "{plain_str}");
+    assert!(fall.get("value").as_f64() > 60.0, "peak spine tilt: {plain_str}");
+    let (named, named_str) = fall_adv(r#","thresholds":{"fall":{"warn":0,"fail":0}}"#);
+    assert_eq!(named.get("status").as_str(), "fail", "{named_str}");
+    assert_eq!(named.get("metrics").get("fall").get("status").as_str(), "fail", "{named_str}");
 }
 
 #[test]
@@ -1244,11 +1263,26 @@ fn allow_fall_passes_real_fall_and_humanoid_rig_overrides_auto_map() {
             esc_path(&glb)
         ))
     };
+    // the drift patch answers a request that names the drift detection
+    const DRIFT: &str = r#","thresholds":{"drift_height_ratio":0.1}"#;
     assert!(
-        adv("").contains("com_support_drift"),
+        adv(DRIFT).contains("com_support_drift"),
         "fixture should trigger a CoM drift patch"
     );
-    assert!(!adv(r#","allow_fall":true"#).contains("com_support_drift"));
+    assert!(!adv("").contains("com_support_drift"));
+    let waived_s = adv(&format!(r#","allow_fall":true{DRIFT}"#));
+    assert!(!waived_s.contains("com_support_drift"));
+    // allow_fall waives the fall rating instead of hiding it
+    let waived = parse_result(&waived_s);
+    assert_eq!(
+        waived.get("metrics").get("fall").get("status").as_str(),
+        "not_applicable",
+        "{waived_s}"
+    );
+    assert!(
+        waived.get("not_applicable").as_arr().iter().any(|n| n.as_str() == "fall"),
+        "{waived_s}"
+    );
 
     // The fall detector itself honours the map: crouch_walk has no fall under the auto map, but a
     // user map whose "spine" axis runs foot->foot (horizontal, near the floor) must read as fallen.

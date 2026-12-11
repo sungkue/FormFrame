@@ -33,7 +33,14 @@ pub const GL_FLOAT: GLenum = 0x1406;
 pub const GL_LESS: GLenum = 0x0201;
 pub const GL_LEQUAL: GLenum = 0x0203;
 pub const GL_GREATER: GLenum = 0x0204;
+pub const GL_GEQUAL: GLenum = 0x0206;
 pub const GL_ALWAYS: GLenum = 0x0207;
+
+pub const GL_LOWER_LEFT: GLenum = 0x8CA1;
+pub const GL_NEGATIVE_ONE_TO_ONE: GLenum = 0x935E;
+pub const GL_ZERO_TO_ONE: GLenum = 0x935F;
+pub const GL_EXTENSIONS: GLenum = 0x1F03;
+pub const GL_NUM_EXTENSIONS: GLenum = 0x821D;
 
 pub const GL_ZERO: GLenum = 0;
 pub const GL_ONE: GLenum = 1;
@@ -104,6 +111,9 @@ pub const GL_STREAM_DRAW: GLenum = 0x88E0;
 pub const GL_STREAM_READ: GLenum = 0x88E1;
 pub const GL_READ_ONLY: GLenum = 0x88B8;
 
+pub const GL_SAMPLES_PASSED: GLenum = 0x8914;
+pub const GL_QUERY_RESULT: GLenum = 0x8866;
+
 pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
 pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
@@ -123,6 +133,88 @@ pub const GL_COLOR_ATTACHMENT4: GLenum = 0x8CE4;
 pub const GL_COLOR_ATTACHMENT5: GLenum = 0x8CE5;
 pub const GL_DEPTH_ATTACHMENT: GLenum = 0x8D00;
 pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+
+/// Scene depth convention, fixed per GL context (`Gl::depth_mode`). Both have no far plane; the
+/// scene depth buffer is D32F. GLSL side: `formframe::gpu::depth_glsl(mode)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepthMode {
+    /// `glClipControl(LOWER_LEFT, ZERO_TO_ONE)` during scene geometry; window depth `near / z`,
+    /// cleared to 0, nearer passes `GREATER`. Relative precision ~2^-23 at any distance.
+    ReversedZ,
+    /// No clip control (pre-4.5 without `GL_ARB_clip_control`): window depth
+    /// `1 - STANDARD_DEPTH_EPS / 2 - near / z`, cleared to 1, nearer passes `LESS`. The epsilon
+    /// keeps the farthest depth below the clear value; far depth order is coarse.
+    StandardInfinite,
+}
+
+/// `StandardInfinite` clip-z shrink (GLSL `ff_clip_z` uses the same literal).
+pub const STANDARD_DEPTH_EPS: f32 = 0.000_000_48;
+
+impl DepthMode {
+    /// `result.depth_mode` value.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReversedZ => "reversed_z",
+            Self::StandardInfinite => "standard_infinite",
+        }
+    }
+    /// Depth clear value (`FF_DEPTH_EMPTY`): no geometry.
+    pub fn clear(self) -> f64 {
+        match self {
+            Self::ReversedZ => 0.0,
+            Self::StandardInfinite => 1.0,
+        }
+    }
+    /// Depth func that keeps the nearer fragment.
+    pub fn nearer(self) -> GLenum {
+        match self {
+            Self::ReversedZ => GL_GREATER,
+            Self::StandardInfinite => GL_LESS,
+        }
+    }
+    /// Depth func that keeps the nearer or equally near fragment (second passes over the same depth).
+    pub fn nearer_or_equal(self) -> GLenum {
+        match self {
+            Self::ReversedZ => GL_GEQUAL,
+            Self::StandardInfinite => GL_LEQUAL,
+        }
+    }
+    /// Projection near (`u_view_near`, `RenderViewUniforms::near`) for the view's near clip and
+    /// its subject far span. Standard Z keeps near >= 0.05 past a 200 m span, since its precision
+    /// is `z^2 / (near * 2^24)`; reversed Z is near-independent, so it keeps the CPU near.
+    pub fn near(self, view_near: f64, subject_far: f64) -> f32 {
+        let near = view_near.max(crate::render_types::NEAR);
+        match self {
+            Self::ReversedZ => near as f32,
+            Self::StandardInfinite if subject_far > 200.0 => near.max(0.05) as f32,
+            Self::StandardInfinite => near as f32,
+        }
+    }
+    /// Window depth of view depth `vz > 0` (CPU mirror of GLSL `ff_depth_encode`).
+    pub fn encode(self, vz: f32, near: f32) -> f32 {
+        match self {
+            Self::ReversedZ => near / vz,
+            Self::StandardInfinite => 1.0 - STANDARD_DEPTH_EPS * 0.5 - near / vz,
+        }
+    }
+    /// View depth of a non-empty window depth (CPU mirror of GLSL `ff_view_z`), e.g. after `glReadPixels`.
+    pub fn view_z(self, d: f32, near: f32) -> f32 {
+        match self {
+            Self::ReversedZ => near / d,
+            Self::StandardInfinite => near / (1.0 - STANDARD_DEPTH_EPS * 0.5 - d),
+        }
+    }
+}
+
+/// Whether the context can take reversed Z: `glClipControl` resolves and the context is GL 4.5+
+/// or lists `GL_ARB_clip_control` (a resolved pointer alone proves nothing on WGL).
+fn clip_control_supported(version: &str, has_ext: bool, has_fn: bool) -> bool {
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|s| s.parse::<u32>().ok());
+    let core_45 = matches!((parts.next(), parts.next()), (Some(Some(major)), Some(Some(minor))) if (major, minor) >= (4, 5));
+    has_fn && (core_45 || has_ext)
+}
 
 pub struct Gl {
     get_error: unsafe extern "system" fn() -> GLenum,
@@ -149,6 +241,11 @@ pub struct Gl {
     draw_elements_instanced:
         unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void, GLsizei),
     draw_buffers: unsafe extern "system" fn(GLsizei, *const GLenum),
+    gen_queries: unsafe extern "system" fn(GLsizei, *mut GLuint),
+    delete_queries: unsafe extern "system" fn(GLsizei, *const GLuint),
+    begin_query: unsafe extern "system" fn(GLenum, GLuint),
+    end_query: unsafe extern "system" fn(GLenum),
+    get_query_object_uiv: unsafe extern "system" fn(GLuint, GLenum, *mut GLuint),
     gen_buffers: unsafe extern "system" fn(GLsizei, *mut GLuint),
     delete_buffers: unsafe extern "system" fn(GLsizei, *const GLuint),
     bind_buffer: unsafe extern "system" fn(GLenum, GLuint),
@@ -259,6 +356,9 @@ pub struct Gl {
         Option<unsafe extern "system" fn(GLuint, GLsizei, *mut GLsizei, *mut GLenum, *mut c_void)>,
     program_binary: Option<unsafe extern "system" fn(GLuint, GLenum, *const c_void, GLsizei)>,
     program_parameter_i: Option<unsafe extern "system" fn(GLuint, GLenum, GLint)>,
+    get_stringi: Option<unsafe extern "system" fn(GLenum, GLuint) -> *const GLubyte>,
+    /// GL 4.5 / ARB_clip_control; `Some` exactly when the context runs `DepthMode::ReversedZ`.
+    clip_control: Option<unsafe extern "system" fn(GLenum, GLenum)>,
     uniform_cache: RefCell<HashMap<(GLuint, &'static str), GLint>>,
     dyn_uniform_cache: RefCell<HashMap<(GLuint, String), GLint>>,
     shader_cache: RefCell<super::shader_cache::ShaderCache>,
@@ -287,8 +387,8 @@ impl Gl {
             let ptr = get_proc(name);
             (!ptr.is_null()).then(|| unsafe { std::mem::transmute_copy(&ptr) })
         }
-        unsafe {
-            Ok(Self {
+        let mut gl = unsafe {
+            Self {
                 get_error: sym(&mut get_proc, "glGetError")?,
                 get_integerv: sym(&mut get_proc, "glGetIntegerv")?,
                 get_string: sym(&mut get_proc, "glGetString")?,
@@ -312,6 +412,11 @@ impl Gl {
                 draw_elements: sym(&mut get_proc, "glDrawElements")?,
                 draw_elements_instanced: sym(&mut get_proc, "glDrawElementsInstanced")?,
                 draw_buffers: sym(&mut get_proc, "glDrawBuffers")?,
+                gen_queries: sym(&mut get_proc, "glGenQueries")?,
+                delete_queries: sym(&mut get_proc, "glDeleteQueries")?,
+                begin_query: sym(&mut get_proc, "glBeginQuery")?,
+                end_query: sym(&mut get_proc, "glEndQuery")?,
+                get_query_object_uiv: sym(&mut get_proc, "glGetQueryObjectuiv")?,
                 gen_buffers: sym(&mut get_proc, "glGenBuffers")?,
                 delete_buffers: sym(&mut get_proc, "glDeleteBuffers")?,
                 bind_buffer: sym(&mut get_proc, "glBindBuffer")?,
@@ -374,10 +479,50 @@ impl Gl {
                 get_program_binary: opt_sym(&mut get_proc, "glGetProgramBinary"),
                 program_binary: opt_sym(&mut get_proc, "glProgramBinary"),
                 program_parameter_i: opt_sym(&mut get_proc, "glProgramParameteri"),
+                get_stringi: opt_sym(&mut get_proc, "glGetStringi"),
+                clip_control: opt_sym(&mut get_proc, "glClipControl"),
                 uniform_cache: RefCell::new(HashMap::new()),
                 dyn_uniform_cache: RefCell::new(HashMap::new()),
                 shader_cache: RefCell::new(super::shader_cache::ShaderCache::default()),
+            }
+        };
+        let has_ext = gl.get_stringi.is_some_and(|f| {
+            (0..gl.get_integer(GL_NUM_EXTENSIONS).max(0) as GLuint).any(|i| {
+                let p = unsafe { f(GL_EXTENSIONS, i) };
+                !p.is_null()
+                    && unsafe { CStr::from_ptr(p.cast()) }.to_bytes() == b"GL_ARB_clip_control"
             })
+        });
+        if !clip_control_supported(
+            &gl.get_string(GL_VERSION),
+            has_ext,
+            gl.clip_control.is_some(),
+        ) {
+            gl.clip_control = None;
+        }
+        Ok(gl)
+    }
+
+    /// Scene depth convention of this context, decided once at load.
+    pub fn depth_mode(&self) -> DepthMode {
+        if self.clip_control.is_some() {
+            DepthMode::ReversedZ
+        } else {
+            DepthMode::StandardInfinite
+        }
+    }
+
+    /// Enters (`true`) or leaves the scene-geometry clip convention. Only `ReversedZ` changes
+    /// state: clip control is global, so every other pass (shadows, overlays, `shell`) must run
+    /// with it left off.
+    pub fn scene_clip(&self, on: bool) {
+        if let Some(f) = self.clip_control {
+            let depth = if on {
+                GL_ZERO_TO_ONE
+            } else {
+                GL_NEGATIVE_ONE_TO_ONE
+            };
+            unsafe { f(GL_LOWER_LEFT, depth) };
         }
     }
 
@@ -467,6 +612,27 @@ impl Gl {
         unsafe { (self.draw_buffers)(bufs.len() as GLsizei, bufs.as_ptr()) };
     }
 
+    pub fn gen_query(&self) -> GLuint {
+        let mut id = 0;
+        unsafe { (self.gen_queries)(1, &mut id) };
+        id
+    }
+    pub fn delete_query(&self, id: GLuint) {
+        unsafe { (self.delete_queries)(1, &id) };
+    }
+    pub fn begin_query(&self, target: GLenum, id: GLuint) {
+        unsafe { (self.begin_query)(target, id) };
+    }
+    pub fn end_query(&self, target: GLenum) {
+        unsafe { (self.end_query)(target) };
+    }
+    /// `GL_QUERY_RESULT` of an ended query; waits until the GPU has it.
+    pub fn query_result(&self, id: GLuint) -> GLuint {
+        let mut val = 0;
+        unsafe { (self.get_query_object_uiv)(id, GL_QUERY_RESULT, &mut val) };
+        val
+    }
+
     pub fn gen_buffer(&self) -> GLuint {
         let mut id = 0;
         unsafe { (self.gen_buffers)(1, &mut id) };
@@ -535,10 +701,16 @@ impl Gl {
             );
         }
     }
-    pub fn vertex_attrib_i32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
+    pub fn vertex_attrib_u32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
         unsafe {
             (self.enable_vertex_attrib_array)(idx);
-            (self.vertex_attrib_i_pointer)(idx, size, GL_INT, stride, offset as *const c_void);
+            (self.vertex_attrib_i_pointer)(
+                idx,
+                size,
+                GL_UNSIGNED_INT,
+                stride,
+                offset as *const c_void,
+            );
         }
     }
     pub fn vertex_attrib_4f(&self, idx: GLuint, v: [GLfloat; 4]) {
@@ -981,5 +1153,72 @@ impl Gl {
                 dst.as_mut_ptr().cast(),
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversed_z_needs_the_function_and_gl45_or_the_extension() {
+        assert!(clip_control_supported("4.6.0 NVIDIA 551.23", false, true));
+        assert!(clip_control_supported(
+            "4.5 (Core Profile) Mesa 23.2.1",
+            false,
+            true
+        ));
+        assert!(clip_control_supported("4.3.0 Build 31.0", true, true));
+        assert!(!clip_control_supported("4.3.0 Build 31.0", false, true));
+        assert!(!clip_control_supported(
+            "3.3 (Core Profile) Mesa",
+            false,
+            true
+        ));
+        assert!(!clip_control_supported("4.6.0", true, false));
+        assert!(!clip_control_supported("", true, false));
+        assert!(!clip_control_supported("10.0", false, false));
+        assert!(clip_control_supported("10.0", false, true));
+    }
+
+    #[test]
+    fn near_rule_per_mode() {
+        use DepthMode::*;
+        // reversed Z keeps the camera near at any span; standard Z lifts it to 5 cm past 200 m
+        assert_eq!(ReversedZ.near(0.001, 1e7), 0.001);
+        assert_eq!(ReversedZ.near(0.0, 50.0), 0.001);
+        assert_eq!(StandardInfinite.near(0.001, 1e7), 0.05);
+        assert_eq!(StandardInfinite.near(0.001, 150.0), 0.001);
+        assert_eq!(StandardInfinite.near(0.3, 1e7), 0.3);
+        assert_eq!(ReversedZ.near(0.3, 1e7), 0.3);
+    }
+
+    #[test]
+    fn depth_encoding_is_monotonic_with_no_far_plane() {
+        for mode in [DepthMode::ReversedZ, DepthMode::StandardInfinite] {
+            let near = mode.near(0.001, 1e7);
+            let mut last = mode.encode(near, near);
+            assert!((mode.view_z(last, near) - near).abs() < near * 1e-5);
+            for vz in [1.0f32, 1e3, 1e5, 5e6, 1e7, 3e8] {
+                let d = mode.encode(vz, near);
+                assert!((0.0..=1.0).contains(&d), "{mode:?} {vz} -> {d}");
+                assert_ne!(
+                    d as f64,
+                    mode.clear(),
+                    "{mode:?}: {vz} m must not read as empty"
+                );
+                // nearer must win the mode's depth test against farther
+                match mode.nearer() {
+                    GL_GREATER => assert!(last > d),
+                    _ => assert!(last <= d),
+                }
+                last = d;
+            }
+        }
+        let n = 0.001;
+        for vz in [0.5f32, 30.0, 1e3, 1e7] {
+            let back = DepthMode::ReversedZ.view_z(DepthMode::ReversedZ.encode(vz, n), n);
+            assert!((back - vz).abs() <= vz * 1e-6, "{vz} -> {back}");
+        }
     }
 }

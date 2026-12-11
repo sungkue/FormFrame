@@ -15,21 +15,23 @@ pub fn binary() -> R<PathBuf> {
         if p.is_file() {
             return Ok(p);
         }
+        return fail(&format!(
+            "FORMFRAME_FORMA_BIN is not a file: {}",
+            p.display()
+        ));
     }
     let exe = std::env::current_exe()?;
-    let bin = exe.parent().ok_or("missing FormFrame binary directory")?;
-    let base = bin
-        .parent()
-        .ok_or("missing FormFrame installation directory")?;
-    let root = if base.ends_with("target") {
-        base.parent().unwrap_or(base)
-    } else {
-        base
-    };
     let name = if cfg!(windows) { "forma.exe" } else { "forma" };
-    let p = root.join("tools/forma").join(name);
-    if p.is_file() {
-        return Ok(p);
+    // nearest <ancestor>/tools/forma/<name>: the release bundle keeps it beside the exe,
+    // a cargo build three levels up (<repo>/target/release/formframe)
+    let tried: Vec<PathBuf> = exe
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .map(|dir| dir.join("tools").join("forma").join(name))
+        .collect();
+    if let Some(p) = tried.iter().find(|p| p.is_file()) {
+        return Ok(p.clone());
     }
     if let Some(paths) = std::env::var_os("PATH")
         && let Some(found) = std::env::split_paths(&paths)
@@ -38,9 +40,13 @@ pub fn binary() -> R<PathBuf> {
     {
         return Ok(found);
     }
+    let tried = tried
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     fail(&format!(
-        "Forma is missing; install {name} on PATH, set FORMFRAME_FORMA_BIN, or place it at {}",
-        p.display()
+        "Forma is missing; set FORMFRAME_FORMA_BIN, install {name} on PATH, or place it at one of: {tried}"
     ))
 }
 
@@ -107,8 +113,11 @@ pub fn publish(job: &J, product: &Path, dispatch: &mut impl FnMut(&J) -> R<J>) -
     out.finish()?;
     Ok(result)
 }
-const TEXT_LIMIT: u64 = 1 << 20;
-const MAX_INCLUDE_DEPTH: usize = 16;
+/// Forma text (scripts, includes, expanded source, pipe output) is held whole in memory, so the
+/// working-memory budget (`--mem-mb`) bounds it.
+fn text_limit() -> u64 {
+    system::mem_budget_bytes() as u64
+}
 
 fn has_bom_or_include(text: &str) -> bool {
     text.starts_with('\u{FEFF}')
@@ -150,10 +159,11 @@ fn parse_include_directive(line: &str) -> R<Option<(bool, &str)>> {
     Ok(Some((once, rel)))
 }
 
+/// `stack` holds the files being expanded, so a file that includes itself through any chain is
+/// refused exactly; nesting depth is otherwise bounded by the number of distinct files.
 fn expand_lines(
     text: &str,
     cur_dir: &Path,
-    depth: usize,
     stack: &mut Vec<PathBuf>,
     seen_once: &mut BTreeSet<PathBuf>,
     out: &mut String,
@@ -161,9 +171,6 @@ fn expand_lines(
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     for line in text.lines() {
         if let Some((once, rel)) = parse_include_directive(line)? {
-            if depth >= MAX_INCLUDE_DEPTH {
-                return fail("Forma include depth exceeds 16");
-            }
             let candidate = if Path::new(rel).is_absolute() {
                 PathBuf::from(rel)
             } else {
@@ -177,18 +184,22 @@ fn expand_lines(
             if once && !seen_once.insert(canon.clone()) {
                 continue;
             }
-            let bytes = crate::buffers::read_file(&canon, TEXT_LIMIT)?;
+            let bytes = crate::buffers::read_file(&canon, text_limit())?;
             let included = String::from_utf8(bytes)
                 .map_err(|e| format!("Forma include '{rel}' is not UTF-8: {e}"))?;
             let next_dir = canon.parent().unwrap_or(cur_dir).to_owned();
             stack.push(canon);
-            expand_lines(&included, &next_dir, depth + 1, stack, seen_once, out)?;
+            expand_lines(&included, &next_dir, stack, seen_once, out)?;
             stack.pop();
         } else {
             out.push_str(line);
             out.push('\n');
-            if out.len() as u64 > TEXT_LIMIT {
-                return fail("expanded Forma script exceeds 1 MiB");
+            // repeated plain #include of one file can multiply the text
+            if out.len() as u64 > text_limit() {
+                return fail(&format!(
+                    "expanded Forma script exceeds the {} B working-memory budget; raise --mem-mb",
+                    text_limit()
+                ));
             }
         }
     }
@@ -202,7 +213,7 @@ pub fn expand_source(source: &str, base_dir: &Path) -> R<Option<String>> {
     let mut out = String::with_capacity(source.len());
     let mut stack = Vec::new();
     let mut seen_once = BTreeSet::new();
-    expand_lines(source, base_dir, 0, &mut stack, &mut seen_once, &mut out)?;
+    expand_lines(source, base_dir, &mut stack, &mut seen_once, &mut out)?;
     Ok(Some(out))
 }
 
@@ -211,7 +222,7 @@ pub fn expand_file(path: &Path) -> R<Option<String>> {
     if raw.starts_with(r"\\.\pipe\") || raw.starts_with(r"\\?\pipe\") || !path.is_file() {
         return Ok(None);
     }
-    let bytes = crate::buffers::read_file(path, TEXT_LIMIT)?;
+    let bytes = crate::buffers::read_file(path, text_limit())?;
     let source = String::from_utf8(bytes)?;
     if !has_bom_or_include(&source) {
         return Ok(None);
@@ -221,7 +232,7 @@ pub fn expand_file(path: &Path) -> R<Option<String>> {
     let mut out = String::with_capacity(source.len());
     let mut stack = vec![canon];
     let mut seen_once = BTreeSet::new();
-    expand_lines(&source, &base_dir, 0, &mut stack, &mut seen_once, &mut out)?;
+    expand_lines(&source, &base_dir, &mut stack, &mut seen_once, &mut out)?;
     Ok(Some(out))
 }
 
@@ -362,10 +373,13 @@ fn find_script_arg_index(args: &[String]) -> Option<usize> {
 }
 
 fn read_text(reader: impl Read) -> R<String> {
+    let limit = text_limit();
     let mut b = vec![];
-    reader.take(TEXT_LIMIT + 1).read_to_end(&mut b)?;
-    if b.len() as u64 > TEXT_LIMIT {
-        return fail("Forma pipe text exceeds 1 MiB; use a file for large assets");
+    reader.take(limit + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > limit {
+        return fail(&format!(
+            "Forma pipe text exceeds the {limit} B working-memory budget; raise --mem-mb"
+        ));
     }
     Ok(String::from_utf8(b)?)
 }
@@ -404,6 +418,20 @@ pub fn async_execute(j: &J) -> R<J> {
     }
     Ok(result)
 }
+/// Limits of the bundled Forma binary (no source here) whose native error does not say the cause,
+/// keyed by a fragment of that error; the note is appended to stderr of the failed run.
+const KNOWN_LIMITS: &[(&str, &str)] = &[(
+    "self-intersecting surface",
+    "formframe: Forma revolve closes an open (r, z) profile through the axis (r = 0); a section off the axis is a closed loop only when its last point repeats its first\n",
+)];
+
+fn known_limit(stdout: &str, stderr: &str) -> Option<&'static str> {
+    KNOWN_LIMITS
+        .iter()
+        .find(|(error, _)| stdout.contains(error) || stderr.contains(error))
+        .map(|(_, note)| *note)
+}
+
 pub fn execute(j: &J) -> R<J> {
     let executable = binary()?;
     let mut args = j["args"]
@@ -419,9 +447,6 @@ pub fn execute(j: &J) -> R<J> {
         return Ok(obj([("status", st("planned")), ("op", st("forma"))]));
     }
     let mut input = j["stdin"].s().unwrap_or("").to_owned();
-    if input.len() as u64 > TEXT_LIMIT {
-        return fail("Forma stdin exceeds 1 MiB; use a .forma file");
-    }
     if let Some(script_idx) = find_script_arg_index(&args) {
         let arg = args[script_idx].as_str();
         if arg != "-" {
@@ -473,6 +498,12 @@ pub fn execute(j: &J) -> R<J> {
         Ok((output?, errors, status))
     })?;
     let code = status.code().unwrap_or(1);
+    let mut errors = errors;
+    if code != 0
+        && let Some(note) = known_limit(&output, &errors)
+    {
+        errors.push_str(note);
+    }
     let output = if code == 0 && j["compact"] == J::Bool(true) {
         summarize_stdout(&output).unwrap_or(output)
     } else {
@@ -486,6 +517,10 @@ pub fn execute(j: &J) -> R<J> {
 }
 
 pub fn cli(args: &[String]) -> R<()> {
+    // FormFrame's own connection flags are not Forma arguments
+    let mut args = args.to_vec();
+    let pipe = crate::cli::option(&mut args, "--pipe")?;
+    args.retain(|a| a != "--auto-start");
     let compact = args
         .iter()
         .any(|a| matches!(a.as_str(), "--compact" | "--summary"));
@@ -494,11 +529,15 @@ pub fn cli(args: &[String]) -> R<()> {
         .filter(|a| !matches!(a.as_str(), "--compact" | "--summary"))
         .cloned()
         .collect();
+    // help anywhere (`forma eval --help`) answers before any stdin is read
     if forwarded.is_empty()
         || matches!(
             forwarded[0].as_str(),
-            "help" | "-h" | "--help" | "version" | "-V" | "--version" | "spec"
+            "help" | "version" | "-V" | "--version" | "spec"
         )
+        || forwarded
+            .iter()
+            .any(|a| matches!(a.as_str(), "-h" | "--help"))
     {
         let status = Command::new(binary()?).args(&forwarded).status()?;
         std::process::exit(status.code().unwrap_or(1));
@@ -530,7 +569,7 @@ pub fn cli(args: &[String]) -> R<()> {
     {
         j["stdin"] = st(&read_text(std::io::stdin().lock())?);
     }
-    let pipe_setting = crate::cli::setting(None, "FORMFRAME_PIPE")?;
+    let pipe_setting = crate::cli::setting(pipe, "FORMFRAME_PIPE")?;
     let response = server::request(
         &j,
         true,
@@ -619,5 +658,13 @@ diff: +wall (vol=1.000); +floor (vol=2.000)
         let code: i32 = -1073741819; // STATUS_ACCESS_VIOLATION (0xC0000005)
         let encoded = num(code as u32 as usize);
         assert_eq!(encoded.u().unwrap(), 0xC000_0005usize);
+    }
+
+    #[test]
+    fn revolve_self_intersection_gets_the_profile_rule() {
+        // forma 0.4.4: revolve of a 12-point off-axis loop without the closing point
+        let native = r#"{"error":"invariant violation on 'a': self-intersecting surface (faces of one shell pass through each other) (auto-rolled back)","ok":false}"#;
+        assert!(known_limit(native, "").is_some_and(|n| n.contains("repeats its first")));
+        assert!(known_limit(r#"{"error":"line 1: unknown function 'revolv'"}"#, "").is_none());
     }
 }

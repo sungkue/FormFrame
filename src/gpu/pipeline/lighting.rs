@@ -64,7 +64,12 @@ pub(super) fn dir_shadow_pass(
         .cross(key)
         .unit();
         let up = key.cross(right);
-        let region = input.view.shadow_region();
+        // meshes are relative to the render origin, so the camera region is built from the relative eye
+        let rel_view = crate::render_types::View {
+            eye: input.view.eye - input.origin,
+            ..input.view
+        };
+        let region = rel_view.shadow_region();
         let mut rlo = [f64::INFINITY; 2];
         let mut rhi = [f64::NEG_INFINITY; 2];
         for (i, axis) in [right, up].iter().enumerate() {
@@ -88,7 +93,7 @@ pub(super) fn dir_shadow_pass(
         }
         for ig in shot.inst_groups.iter().filter(|ig| ig.cast_shadows) {
             for sp in &ig.shadow_spheres {
-                let p = V(f64::from(sp[0]), f64::from(sp[1]), f64::from(sp[2]));
+                let p = V(f64::from(sp[0]), f64::from(sp[1]), f64::from(sp[2])) - input.origin;
                 let rad = f64::from(sp[3]);
                 let x = p.dot(right);
                 let y = p.dot(up);
@@ -179,6 +184,11 @@ pub(super) fn dir_shadow_pass(
             gl.u3f(sh_inst, "u_axis_u", up.a().map(|v| v as f32));
             gl.u3f(sh_inst, "u_axis_k", key.a().map(|v| v as f32));
             gl.u3f(sh_inst, "u_origin_lo", lo.map(|v| v as f32));
+            gl.u3f(
+                sh_inst,
+                "u_render_origin",
+                input.origin.a().map(|v| v as f32),
+            );
             gl.u2f(sh_inst, "u_scale", [scale[0] as f32, scale[1] as f32]);
             gl.u2f(sh_inst, "u_size_span", [sz as f32, z_span as f32]);
             gl.u1i(sh_inst, "u_base_tex", 0);
@@ -245,8 +255,33 @@ pub(super) fn dir_shadow_pass(
     })
 }
 
-/// 4. Local Shadow Map Array (up to 32 layers); returns the layers and each light's
-/// (start layer, is-point, size scale).
+/// A spot light (cos outer angle >= 0.35) gets one perspective shadow layer, every other light six.
+fn is_spot_shadow(light: &GpuLocalLightConfig) -> bool {
+    light.cone.is_some_and(|[_, oc]| oc >= 0.35)
+}
+
+/// First shadow layer of each local light the GPU draws (the first `MAX_LOCAL_LIGHTS`), in list
+/// order: a light that casts shadows gets its 1 or 6 layers while `MAX_SHADOW_LAYERS` has room,
+/// else `None`; all `None` without film pbr, which draws no local shadows.
+pub(super) fn shadow_layer_starts(lights: &[GpuLocalLightConfig], pbr: bool) -> Vec<Option<usize>> {
+    let mut used = 0;
+    lights
+        .iter()
+        .take(shaders::MAX_LOCAL_LIGHTS)
+        .map(|l| {
+            let needed = if is_spot_shadow(l) { 1 } else { 6 };
+            if pbr && l.casts_shadow() && used + needed <= shaders::MAX_SHADOW_LAYERS {
+                used += needed;
+                Some(used - needed)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// 4. Local Shadow Map Array (`MAX_SHADOW_LAYERS` layers, `shadow_starts` from
+/// `shadow_layer_starts`); returns the layers and each light's (start layer, is-point, size scale).
 pub(super) fn local_shadow_pass(
     gl: &Gl,
     progs: &Programs,
@@ -254,13 +289,14 @@ pub(super) fn local_shadow_pass(
     shot: &ActiveShot,
     input: &GpuFrameInput,
     slots: &mut StreamSlots,
+    shadow_starts: &[Option<usize>],
 ) -> (LocalShadowLayers, Vec<(i32, f32, f32)>) {
     let film = &shot.setup.film;
-    let mut ls_right_tan = Vec::with_capacity(32);
-    let mut ls_up_focal = Vec::with_capacity(32);
-    let mut ls_fwd_near = Vec::with_capacity(32);
-    let mut ls_origin_range = Vec::with_capacity(32);
-    let mut ll_shadow_start = vec![(-1i32, 0.0f32, 1.0f32); input.local_lights.len().min(32)];
+    let mut ls_right_tan = Vec::with_capacity(shaders::MAX_SHADOW_LAYERS);
+    let mut ls_up_focal = Vec::with_capacity(shaders::MAX_SHADOW_LAYERS);
+    let mut ls_fwd_near = Vec::with_capacity(shaders::MAX_SHADOW_LAYERS);
+    let mut ls_origin_range = Vec::with_capacity(shaders::MAX_SHADOW_LAYERS);
+    let mut ll_shadow_start = vec![(-1i32, 0.0f32, 1.0f32); shadow_starts.len()];
 
     if film.pbr {
         const CUBE_DIRS: [V; 6] = [
@@ -283,16 +319,13 @@ pub(super) fn local_shadow_pass(
         gl.u1i(progs.shadow, "u_mode", 1);
         gl.u1i(progs.shadow, "u_base_tex", 0);
 
-        for (li, light) in input.local_lights.iter().take(32).enumerate() {
-            if !light.cast_shadows || light.intensity <= 0.0 {
+        for (li, (light, start)) in input.local_lights.iter().zip(shadow_starts).enumerate() {
+            let Some(start_layer) = *start else {
                 continue;
-            }
-            let is_spot = light.cone.is_some_and(|[_, oc]| oc >= 0.35);
-            let needed = if is_spot { 1 } else { 6 };
-            if ls_right_tan.len() + needed > 32 {
-                continue;
-            }
-            let lsz = light.shadow_size.clamp(32, targets.local_shadow_size);
+            };
+            let is_spot = is_spot_shadow(light);
+            // the array was grown to the largest shadow_size drawn (render_frame_inner)
+            let lsz = light.shadow_size;
             let tan_h = if let Some([_, outer_cos]) = light.cone
                 && is_spot
             {
@@ -308,9 +341,8 @@ pub(super) fn local_shadow_pass(
             } else {
                 &CUBE_DIRS
             };
-            let start_layer = ls_right_tan.len() as i32;
             ll_shadow_start[li] = (
-                start_layer,
+                start_layer as i32,
                 if is_spot { 0.0 } else { 1.0 },
                 lsz as f32 / targets.local_shadow_size as f32,
             );
@@ -408,14 +440,14 @@ pub(super) fn local_light_uniforms(
     input: &GpuFrameInput,
     ll_shadow_start: &[(i32, f32, f32)],
 ) -> LocalLightUniforms {
-    let num_local = input.local_lights.len().min(32);
+    let num_local = input.local_lights.len().min(shaders::MAX_LOCAL_LIGHTS);
     let mut ll_pos_range = Vec::with_capacity(num_local);
     let mut ll_color_int = Vec::with_capacity(num_local);
     let mut ll_dir_inner = Vec::with_capacity(num_local);
     let mut ll_axis_len = Vec::with_capacity(num_local);
     let mut ll_shadow_outer = Vec::with_capacity(num_local);
     let mut ll_scatter = Vec::with_capacity(num_local);
-    for (i, l) in input.local_lights.iter().take(32).enumerate() {
+    for (i, l) in input.local_lights.iter().take(num_local).enumerate() {
         ll_pos_range.push([l.pos[0], l.pos[1], l.pos[2], l.range]);
         ll_color_int.push([l.color[0], l.color[1], l.color[2], l.intensity]);
         let [inner, outer] = l.cone.unwrap_or([0.0, -2.0]);
