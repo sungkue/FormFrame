@@ -56,7 +56,8 @@ const DOMAINS: &[DomainSpec] = &[
         doc: "docs/ai/lookdev.md",
         invariants: &[
             "look_preset names and the fields each sets: formframe tool preset look; job fields merge over the preset key by key inside objects, arrays and scalars replace, and false turns a preset block (fog, atmosphere, aerial_fog, god_rays, bloom) off.",
-            "ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
+            "vfx_trails sweep a weapon strip between base and tip bone points (workflow vfx_slash); ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
+            "Compare settings in one sheet: formframe explore a=v1:v2[,b] JOB.json (= shot --explore) renders one cell per combination of the axis values (dotted shot field paths).",
             "renderer defaults to auto (GPU first, CPU fallback with result.renderer_fallback); renderer:'cpu' output is bit-deterministic and uses no VRAM.",
             "zebra and curvature AOV passes are written when passes lists them, under any look_preset.",
         ],
@@ -403,11 +404,10 @@ pub fn index() -> R<J> {
         (
             "next",
             arr([
-                st("formframe tool domain <id> --json (or docs/ai/<id>.md)"),
-                st(
-                    "formframe tool describe --op <op> [--fields a,b.c] [--full] [--with-result] --json",
-                ),
-                st("formframe tool template <op|workflow> [--minimal] --json"),
+                st("formframe tool domain <id> --json"),
+                st("formframe tool describe --op <op> [--fields a,b.c] [--with-result] --json"),
+                st("formframe tool search <words> --json"),
+                st("formframe tool template <op|workflow> --json"),
                 st("formframe tool preset [<family>] [<name>] --json"),
                 st("formframe tool shader-prelude"),
             ]),
@@ -1455,25 +1455,21 @@ fn expand(node: &J, defs: &J, asked: bool) -> J {
         out.insert("type".to_owned(), st(&kind(n, defs, 0)));
         let fields: BTreeMap<String, J> = props
             .into_iter()
-            .map(|(k, v)| {
-                let mut line = brief(v, defs, asked);
-                if let Some(g) = gist(v, defs) {
-                    line.push_str(" | ");
-                    line.push_str(g);
-                }
-                (k.to_owned(), st(&line))
-            })
+            .map(|(k, v)| (k.to_owned(), st(&field_line(v, defs, asked))))
             .collect();
         out.insert("fields".to_owned(), J::Obj(fields));
     }
     J::Obj(out)
 }
 
-/// The first sentence of a field's description when it fits a summary line (80 bytes).
+/// A field's summary line: its `title`, else the first sentence of its description when that fits
+/// (80 bytes).
 fn gist<'a>(node: &'a J, defs: &'a J) -> Option<&'a str> {
-    let d = [node, deref(node, defs)]
-        .into_iter()
-        .find_map(|n| n["description"].s().ok())?;
+    let nodes = [node, deref(node, defs)];
+    if let Some(t) = nodes.into_iter().find_map(|n| n["title"].s().ok()) {
+        return Some(t);
+    }
+    let d = description_of(node, defs)?;
     let end = d
         .match_indices(". ")
         .map(|(i, _)| i)
@@ -1481,6 +1477,68 @@ fn gist<'a>(node: &'a J, defs: &'a J) -> Option<&'a str> {
         .unwrap_or(d.len());
     let s = d[..end].trim_end_matches('.');
     (!s.is_empty() && s.len() <= 80).then_some(s)
+}
+
+/// A field's description: its own (a `$ref` field may carry one), else its def's.
+fn description_of<'a>(node: &'a J, defs: &'a J) -> Option<&'a str> {
+    [node, deref(node, defs)]
+        .into_iter()
+        .find_map(|n| n["description"].s().ok())
+}
+
+/// The one-line field summary of describe and search: `<brief> | <gist>`, plus ` (default <v>)`
+/// when the default is only in a later sentence of the description ([`hidden_default`]).
+fn field_line(node: &J, defs: &J, all_values: bool) -> String {
+    let mut line = brief(node, defs, all_values);
+    let g = gist(node, defs);
+    if let Some(g) = g {
+        line.push_str(" | ");
+        line.push_str(g);
+    }
+    if let Some(v) = hidden_default(node, defs, g.unwrap_or("")) {
+        line.push_str(&format!(" (default {v})"));
+    }
+    line
+}
+
+/// The value of the first description clause starting with `Default`/`Omitted` (`Default 0.02.`,
+/// `; omitted = 8.5`, `, default 512`), up to 40 bytes; none when the line already shows a default (schema
+/// `default`, or "default"/"omitted" in the visible `gist`).
+fn hidden_default<'a>(node: &'a J, defs: &'a J, gist: &str) -> Option<&'a str> {
+    let g = gist.to_ascii_lowercase();
+    if *default_of(node, defs) != J::Null || g.contains("default") || g.contains("omitted") {
+        return None;
+    }
+    description_of(node, defs)?
+        .split("; ")
+        .flat_map(|c| c.split(". "))
+        // `, default 512` mid-clause, without cutting a list value such as `default [90, 120]`
+        .flat_map(|c| {
+            let mut parts = vec![c];
+            for k in [", default ", ", Default ", ", omitted ", ", Omitted "] {
+                parts.extend(c.match_indices(k).map(|(i, _)| &c[i + 2..]));
+            }
+            parts
+        })
+        .find_map(|c| {
+            let rest = ["Default", "default", "Omitted", "omitted"]
+                .into_iter()
+                .find_map(|k| c.trim_start().strip_prefix(k))?;
+            // a whole word only: not `Defaults to`, `Default, up to 6 bones`
+            let rest = rest.strip_prefix([' ', ':', '='])?;
+            let rest = rest.trim_start_matches([' ', ':', '=']);
+            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            // drop a trailing aside: `5% of the bounds diagonal (a miss falls back ..)`
+            let v = rest.split(" (").next().unwrap_or(rest);
+            // `default none: v = ..` -> `none`
+            let v = v.split(": ").next().unwrap_or(v).trim().trim_end_matches('.');
+            // `(.., default 0.70)`: the clause closes a parenthesis the value did not open
+            Some(match v.strip_suffix(')') {
+                Some(inner) if !inner.contains('(') => inner,
+                _ => v,
+            })
+        })
+        .filter(|v| !v.is_empty() && v.len() <= 40)
 }
 
 /// Resolves a dotted `--fields` path; a segment under an array field names an item property.
@@ -1617,6 +1675,151 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
         )),
     );
     Ok(J::Obj(out))
+}
+
+/// `tool search <word>.. [--op <op>] [--limit N]`: the ops and request fields (6 levels deep) whose
+/// path, title, description or enum values hold every word, case and `_` `-` `.` ignored; when none
+/// holds them all, those holding the most words (`partial`), if that is at least half of them. Fields rank by where the words are:
+/// path, then the describe line, then only the rest of the description (the line then shows the
+/// sentence that matched); a line several ops share prints once.
+pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
+    let norm = |t: &str| t.to_lowercase().replace(['_', '-', '.'], " ");
+    let query: Vec<String> = norm(&words.join(" "))
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if query.is_empty() {
+        return fail("usage: formframe tool search <word>... [--op <op>] [--limit N]");
+    }
+    let hits = |t: &str| {
+        let t = norm(t);
+        query.iter().filter(|w| t.contains(w.as_str())).count()
+    };
+    let s = crate::ext::job_schema();
+    let defs = &s["$defs"];
+    let mut ops: Vec<&str> = DOMAINS.iter().flat_map(|d| domain_op_names(d.id)).collect();
+    if let Some(op) = only_op {
+        if !ops.contains(&op) {
+            let mut msg = format!("unknown op '{op}'; run: formframe tool index");
+            if let Some(sugg) = suggest_closest(op, ops) {
+                msg.push_str(&format!("; did you mean '{sugg}'?"));
+            }
+            return fail(&msg);
+        }
+        ops.retain(|o| *o == op);
+    }
+    // (words held, row)
+    let mut op_rows: Vec<(usize, J)> = Vec::new();
+    // (path, line) -> (words held, rank, ops, matched sentence)
+    let mut found: BTreeMap<(String, String), (usize, u8, Vec<&str>, Option<String>)> =
+        BTreeMap::new();
+    for &op in &ops {
+        let op_def = &defs[format!("op_{op}").as_str()];
+        let desc = op_def["description"].s().unwrap_or("");
+        let k = hits(&format!("{op} {desc}"));
+        if k > 0 {
+            op_rows.push((k, obj([("op", st(op)), ("description", st(desc))])));
+        }
+        search_walk(op_def, defs, "", 0, &mut |path, v| {
+            let n = deref(v, defs);
+            let enums: Vec<String> = [&n["enum"], &deref(&n["items"], defs)["enum"]]
+                .into_iter()
+                .flat_map(|e| e.list().unwrap_or(&[]))
+                .map(|e| e.s().map_or_else(|_| e.dump(), str::to_owned))
+                .collect();
+            let title = [v, n].into_iter().find_map(|x| x["title"].s().ok());
+            let desc = description_of(v, defs).unwrap_or("");
+            let hay = format!("{path} {} {desc} {}", title.unwrap_or(""), enums.join(" "));
+            let k = hits(&hay);
+            if k == 0 {
+                return;
+            }
+            let line = field_line(v, defs, false);
+            let rank = if hits(path) == k {
+                0
+            } else if hits(&format!("{path} {line}")) == k {
+                1
+            } else {
+                2
+            };
+            let e = found
+                .entry((path.to_owned(), line))
+                .or_insert_with(|| (k, rank, Vec::new(), None));
+            e.1 = e.1.min(rank);
+            if !e.2.contains(&op) {
+                e.2.push(op);
+            }
+            if rank == 2 && e.3.is_none() {
+                // the sentence (or hidden enum value) that holds the most words, shows why it matched
+                let best = desc
+                    .split(". ")
+                    .chain(enums.iter().map(String::as_str))
+                    .min_by_key(|c| std::cmp::Reverse(hits(c)));
+                if let Some(b) = best {
+                    let mut end = b.len().min(120);
+                    while !b.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    e.3 = Some(b[..end].trim_end_matches('.').to_owned());
+                }
+            }
+        });
+    }
+    let most = found.values().map(|e| e.0).chain(op_rows.iter().map(|r| r.0)).max().unwrap_or(0);
+    // one word of three is noise (`tile grid montage` -> any tile field): no answer beats a wrong one
+    let best = if most * 2 >= query.len() { most } else { 0 };
+    op_rows.retain(|r| r.0 == best);
+    let mut rows: Vec<_> = found.into_iter().filter(|(_, e)| e.0 == best).collect();
+    rows.sort_by(|((pa, _), a), ((pb, _), b)| (a.1, pa.len(), pa).cmp(&(b.1, pb.len(), pb)));
+    let total = rows.len();
+    let fields = rows.into_iter().take(limit).map(|((path, line), (_, _, by, why))| {
+        let line = match why {
+            Some(w) => format!("{line} | matched: {w}"),
+            None => line,
+        };
+        obj([
+            ("ops", arr(by.into_iter().map(st))),
+            ("path", st(&path)),
+            ("line", st(&line)),
+        ])
+    });
+    let more = if best == 0 {
+        "no match; browse instead: formframe tool index --json"
+    } else {
+        "formframe tool describe --op <op> --fields <path>"
+    };
+    let mut out = obj([
+        ("query", arr(query.iter().map(|w| st(w)))),
+        ("ops", arr(op_rows.into_iter().take(limit).map(|r| r.1))),
+        ("fields", arr(fields)),
+        ("total", num(total)),
+        ("more", st(more)),
+    ]);
+    if best > 0 && best < query.len() {
+        out["partial"] = st(&format!("no row holds every word; these hold {best} of {}", query.len()));
+    }
+    Ok(out)
+}
+
+/// Visits every request field under `node` by dotted path, 6 levels deep (defs can recurse); the
+/// top level's `op` is the op name, not a field.
+fn search_walk<'a>(
+    node: &'a J,
+    defs: &'a J,
+    prefix: &str,
+    depth: usize,
+    visit: &mut dyn FnMut(&str, &'a J),
+) {
+    for (k, v) in props_of(node, defs, 0) {
+        if depth == 0 && k == "op" {
+            continue;
+        }
+        let path = format!("{prefix}{k}");
+        visit(&path, v);
+        if depth < 5 {
+            search_walk(v, defs, &format!("{path}."), depth + 1, visit);
+        }
+    }
 }
 
 /// `shot` fields documented outside the lookdev doc, by dotted path (a sub-path goes with its field).
@@ -2157,8 +2360,9 @@ mod tests {
                     "terrain".into(),
                 ]),
                 // shot's result schema carries the growing report set (locomotion, readability,
-                // 6dof, cost, framing-qa); about 46 KB as of 2026-12-11
-                50_000usize,
+                // 6dof, cost, framing-qa); about 46 KB as of 2026-12-11, 51.7 KB once every
+                // input field got a describe gist (2026-12-12)
+                56_000usize,
             ),
             ("batch", None, 120_000usize),
         ] {
