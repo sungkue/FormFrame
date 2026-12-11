@@ -2102,27 +2102,21 @@ fn apply_motion_blur(
         for (x, pixel) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let sx = x as f64 + 0.5 - cx;
-            let iz = if actor_active { z[i].abs() } else { z[i] };
-            let d0 = if iz > 0.0 { 1.0 / iz as f64 } else { 1e4 };
-            let wp = if actor_active && cur.ortho {
-                cur.eye + cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back * d0
-            } else if iz > 0.0 {
-                let pc_x = sx * d0 / cur.focal;
-                let pc_y = sy * d0 / cur.focal;
-                cur.eye + cur.right * pc_x + cur.up * pc_y - cur.back * d0
+            let iz = z[i].abs();
+            let d0 = if iz > 0.0 { 1.0 / iz as f64 } else { 1.0 };
+            let ray = if cur.ortho {
+                cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back * d0
             } else {
-                let dir =
-                    (cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back).unit();
-                cur.eye + dir * 1e4
+                (cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back) * d0
             };
-            let mut wp_prev = wp;
+            let mut dp = ray + if iz > 0.0 { cur.eye - prev.eye } else { V::default() };
             if actor_active && iz > 0.0 && i < mask_id.len() {
                 let mid = mask_id[i];
                 if mid > 0 {
                     for span in actor_motions {
                         if mid >= span.id_lo && mid <= span.id_hi {
                             let s = mb.actor_scale as f64;
-                            wp_prev = wp
+                            dp = dp
                                 - V(
                                     span.world_delta[0] as f64 * s,
                                     span.world_delta[1] as f64 * s,
@@ -2133,14 +2127,13 @@ fn apply_motion_blur(
                     }
                 }
             }
-            let dp = wp_prev - prev.eye;
             let px = dp.dot(prev.right);
             let py = dp.dot(prev.up);
             let pz = -dp.dot(prev.back);
             let (prev_sx, prev_sy) = if actor_active && prev.ortho {
                 (cx + px * prev.focal, cy - py * prev.focal)
             } else {
-                if pz <= 0.01 {
+                if pz <= if iz > 0.0 { 0.01 } else { 0.0 } {
                     continue;
                 }
                 (cx + px * prev.focal / pz, cy - py * prev.focal / pz)
@@ -2158,7 +2151,6 @@ fn apply_motion_blur(
             }
             let ign =
                 (52.9829189_f64 * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract()).fract();
-            let zc = if iz > 0.0 { d0 } else { 1e6 };
             let mut acc = [0.0f32; 3];
             let mut ws = 0.0f32;
             for s in 0..samples {
@@ -2169,9 +2161,8 @@ fn apply_motion_blur(
                     continue;
                 }
                 let j = sy2 as usize * w + sx2 as usize;
-                let sz = if actor_active { z[j].abs() } else { z[j] };
-                let zs = if sz > 0.0 { 1.0 / sz as f64 } else { 1e6 };
-                if zs < zc * 0.93 {
+                let sz = z[j].abs();
+                if sz > iz / 0.93 {
                     continue;
                 }
                 for ch in 0..3 {

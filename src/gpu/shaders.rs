@@ -2938,17 +2938,11 @@ void main() {
     vec2 half_sz = u_size * 0.5;
     float sx = gl_FragCoord.x - half_sz.x;
     float sy = gl_FragCoord.y - half_sz.y;
-    float d0 = iz > 0.0 ? 1.0 / iz : 1e4;
-    vec3 wp;
-    if (u_cur_ortho != 0) {
-        wp = u_cur_eye + u_cur_right * (sx / u_cur_focal) + u_cur_up * (sy / u_cur_focal) - u_cur_back * d0;
-    } else if (iz > 0.0) {
-        wp = u_cur_eye + u_cur_right * (sx * d0 / u_cur_focal) + u_cur_up * (sy * d0 / u_cur_focal) - u_cur_back * d0;
-    } else {
-        vec3 dir = normalize(u_cur_right * (sx / u_cur_focal) + u_cur_up * (sy / u_cur_focal) - u_cur_back);
-        wp = u_cur_eye + dir * 1e4;
-    }
-    vec3 wp_prev = wp;
+    float d0 = iz > 0.0 ? 1.0 / iz : 1.0;
+    vec3 ray = u_cur_ortho != 0
+        ? u_cur_right * (sx / u_cur_focal) + u_cur_up * (sy / u_cur_focal) - u_cur_back * d0
+        : (u_cur_right * (sx / u_cur_focal) + u_cur_up * (sy / u_cur_focal) - u_cur_back) * d0;
+    vec3 dp = ray + (iz > 0.0 ? u_cur_eye - u_prev_eye : vec3(0.0));
     if (u_actor_scale > 0.0 && iz > 0.0 && u_actor_count > 0) {
         int mid = int(round(texelFetch(u_rt4, px, 0).w));
         if (mid > 0) {
@@ -2956,13 +2950,12 @@ void main() {
             for (int k = 0; k < 32; k++) {
                 if (k >= n_act) break;
                 if (mid >= u_actor_id_lo[k] && mid <= u_actor_id_hi[k]) {
-                    wp_prev = wp - u_actor_deltas[k] * u_actor_scale;
+                    dp -= u_actor_deltas[k] * u_actor_scale;
                     break;
                 }
             }
         }
     }
-    vec3 dp = wp_prev - u_prev_eye;
     float px_c = dot(dp, u_prev_right);
     float py_c = dot(dp, u_prev_up);
     float pz_c = -dot(dp, u_prev_back);
@@ -2970,7 +2963,7 @@ void main() {
     if (u_prev_ortho != 0) {
         prev_px = half_sz + vec2(px_c, py_c) * u_prev_focal;
     } else {
-        if (pz_c <= 0.01) {
+        if (pz_c <= (iz > 0.0 ? 0.01 : 0.0)) {
             out_hdr = c0;
             return;
         }
@@ -2986,7 +2979,6 @@ void main() {
         vel *= u_max_px / vlen;
     }
     float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * (u_size.y - 1.0 - float(px.y))));
-    float zc = iz > 0.0 ? d0 : 1e6;
     vec3 acc = vec3(0.0);
     float ws = 0.0;
     int samp = clamp(u_samples, 4, 32);
@@ -2996,8 +2988,7 @@ void main() {
         ivec2 sp = ivec2(floor(gl_FragCoord.xy + vel * t));
         if (sp.x < 0 || sp.y < 0 || sp.x >= int(u_size.x) || sp.y >= int(u_size.y)) continue;
         float siz = abs(texelFetch(u_rt1, sp, 0).w);
-        float zs = siz > 0.0 ? 1.0 / siz : 1e6;
-        if (zs < zc * 0.93) continue;
+        if (siz > iz / 0.93) continue;
         acc += texelFetch(u_hdr, sp, 0).rgb;
         ws += 1.0;
     }
