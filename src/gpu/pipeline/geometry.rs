@@ -10,6 +10,42 @@ pub(super) fn apply_paint_overrides(shot: &mut ActiveShot, input: &GpuFrameInput
     }
 }
 
+fn sky_regions(
+    view: &crate::render_types::View,
+    width: usize,
+    height: usize,
+    altitude: f32,
+) -> Vec<[i32; 4]> {
+    let pi = std::f64::consts::PI;
+    let min_el = if altitude > 1200.0 {
+        -pi / 2.0
+    } else {
+        -0.15
+    };
+    let radius =
+        ((width as f64 * 0.5).hypot(height as f64 * 0.5) / view.focal.max(1e-9)).atan();
+    let elevation = (-view.back.1).clamp(-1.0, 1.0).asin();
+    let row = |el: f64| ((el.clamp(min_el, pi / 2.0) - min_el) / (pi / 2.0 - min_el)) * 512.0;
+    let y0 = ((row(elevation - radius).floor() as i32) - 2).clamp(0, 511);
+    let y1 = ((row(elevation + radius).ceil() as i32) + 2).clamp(1, 512);
+    if elevation.abs() + radius >= pi / 2.0 {
+        return vec![[0, y0, 1024, y1 - y0]];
+    }
+    let azimuth = (-view.back.0).atan2(-view.back.2) / (2.0 * pi) + 0.5;
+    let half = (radius.sin() / elevation.cos()).clamp(0.0, 1.0).asin() / (2.0 * pi);
+    let mut regions = Vec::with_capacity(2);
+    for shift in [-1.0, 0.0, 1.0] {
+        let low = (azimuth - half + shift) * 1024.0;
+        let high = (azimuth + half + shift) * 1024.0;
+        let x0 = (low.floor() as i32 - 2).clamp(0, 1024);
+        let x1 = (high.ceil() as i32 + 2).clamp(0, 1024);
+        if x1 > x0 {
+            regions.push([x0, y0, x1 - x0, y1 - y0]);
+        }
+    }
+    regions
+}
+
 /// 5a. Bake the physical volumetric sky buffer if enabled; returns (use_vol_sky, sky_tonemapped).
 pub(super) fn bake_vol_sky(
     gl: &Gl,
@@ -25,11 +61,21 @@ pub(super) fn bake_vol_sky(
         && use_vol_sky
     {
         let animated_clouds = atmo.clouds.is_some_and(|c| c.speed > 0.0);
-        if !shot.vol_sky_baked || animated_clouds {
+        let altitude = atmo.observer_altitude(input.view.eye.1);
+        let origin = if atmo.clouds.is_some() {
+            [input.view.eye.0 as f32, altitude, input.view.eye.2 as f32]
+        } else {
+            [0.0, altitude, 0.0]
+        };
+        let view_key = (input.view.back.a(), input.view.focal);
+        if shot.vol_sky_origin != Some(origin)
+            || animated_clouds
+            || (!shot.vol_sky_full && shot.vol_sky_view != Some(view_key))
+        {
+            let first = shot.vol_sky_origin.is_none();
             let bake_prog = progs.vol_sky_bake(gl)?;
             gl.bind_framebuffer(shot.vol_sky_fbo);
             gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
-            gl.viewport(0, 0, 1024, 512);
             gl.disable(GL_DEPTH_TEST);
             gl.disable(GL_CULL_FACE);
             gl.disable(GL_BLEND);
@@ -38,7 +84,8 @@ pub(super) fn bake_vol_sky(
             gl.bind_texture(GL_TEXTURE_3D, shot.cloud_noise_tex);
             gl.u1i(bake_prog, "u_cloud_noise_3d", 0);
             gl.u3f(bake_prog, "u_sun_dir", atmo.sun_dir);
-            gl.u3f(bake_prog, "u_sun_color", atmo.sun_color);
+            gl.u3f(bake_prog, "u_sun_color", atmo.sun_color_at(altitude));
+            gl.u3f(bake_prog, "u_atmo_origin", origin);
             if let Some(cl) = atmo.clouds {
                 gl.u1i(bake_prog, "u_has_clouds", 1);
                 gl.u4f(
@@ -57,8 +104,18 @@ pub(super) fn bake_vol_sky(
                 gl.u4f(bake_prog, "u_cloud_p1", [0.0; 4]);
             }
             gl.bind_vao(empty_vao);
-            gl.draw_arrays(GL_TRIANGLES, 0, 3);
-            shot.vol_sky_baked = true;
+            let regions = if first {
+                vec![[0, 0, 1024, 512]]
+            } else {
+                sky_regions(&input.view, shot.setup.sw, shot.setup.sh, altitude)
+            };
+            for [x, y, w, h] in regions {
+                gl.viewport(x, y, w, h);
+                gl.draw_arrays(GL_TRIANGLES, 0, 3);
+            }
+            shot.vol_sky_origin = Some(origin);
+            shot.vol_sky_view = Some(view_key);
+            shot.vol_sky_full = first;
         }
     }
     Ok((use_vol_sky, sky_tonemapped))
@@ -113,6 +170,18 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
         progs.backdrop_floor,
         "u_has_vol_sky",
         i32::from(use_vol_sky),
+    );
+    gl.u1f(
+        progs.backdrop_floor,
+        "u_sky_min_el",
+        if film
+            .atmosphere
+            .is_some_and(|a| a.observer_altitude(f.input.view.eye.1) > 1200.0)
+        {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            -0.15
+        },
     );
     gl.u1i(
         progs.backdrop_floor,

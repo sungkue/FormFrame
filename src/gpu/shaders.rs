@@ -707,6 +707,7 @@ uniform int u_has_backdrop;
 uniform sampler2D u_backdrop_tex;
 uniform int u_has_vol_sky;
 uniform sampler2D u_vol_sky_tex;
+uniform float u_sky_min_el;
 uniform int u_transparent;
 uniform int u_has_floor;
 uniform float u_floor_y;
@@ -731,8 +732,17 @@ void main() {{
             float az = atan(rd.x, rd.z);
             float el = asin(clamp(rd.y, -1.0, 1.0));
             float su = az / 6.28318530718 + 0.5;
-            float sv = clamp((el + 0.15) / (1.57079632679 + 0.15), 0.0, 1.0);
-            bg = vec4(texture(u_vol_sky_tex, vec2(su, sv)).rgb, 0.0);
+            float sv = clamp((el - u_sky_min_el) / (1.57079632679 - u_sky_min_el), 0.0, 1.0);
+            vec2 texel = vec2(su * 1024.0, sv * 512.0) - 0.5;
+            ivec2 p = ivec2(floor(texel));
+            vec2 f = fract(texel);
+            int x0 = (p.x + 1024) % 1024;
+            int x1 = (p.x + 1025) % 1024;
+            int y0 = clamp(p.y, 0, 511);
+            int y1 = clamp(p.y + 1, 0, 511);
+            vec3 a = mix(texelFetch(u_vol_sky_tex, ivec2(x0, y0), 0).rgb, texelFetch(u_vol_sky_tex, ivec2(x1, y0), 0).rgb, f.x);
+            vec3 b = mix(texelFetch(u_vol_sky_tex, ivec2(x0, y1), 0).rgb, texelFetch(u_vol_sky_tex, ivec2(x1, y1), 0).rgb, f.x);
+            bg = vec4(mix(a, b, f.y), 0.0);
         }} else if (u_has_backdrop != 0) {{
             bg = vec4(texture(u_backdrop_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb, 0.0);
         }}
@@ -3308,7 +3318,7 @@ void main() {
         }
         c = clamp(c, 0.0, 1.0);
         c = vec3(srgb_enc(c.r), srgb_enc(c.g), srgb_enc(c.b));
-    } else if (u_tone != 0) {
+    } else if (u_tone != 0 || (u_tonemap_sky != 0 && z <= 0.0)) {
         if (z > 0.0) c = tone_color(c);
         c = clamp(c, 0.0, 1.0);
         c = vec3(srgb_enc(c.r), srgb_enc(c.g), srgb_enc(c.b));
@@ -3440,6 +3450,7 @@ layout(location = 0) out vec4 out_sky;
 uniform sampler3D u_cloud_noise_3d;
 uniform vec3 u_sun_dir;
 uniform vec3 u_sun_color;
+uniform vec3 u_atmo_origin;
 uniform int u_has_clouds;
 uniform vec4 u_cloud_p0; // coverage, erosion, alto, cirrus
 uniform vec4 u_cloud_p1; // storm, shadow_strength, seed, time_offset
@@ -3451,8 +3462,8 @@ float hg_phase(float cos_t, float g) {{
 }}
 
 vec3 dir_haze(vec3 rd, vec3 sd, vec3 sc) {{
-    vec2 h = normalize(vec2(sd.x, sd.z) + vec2(1e-6, 0.0));
-    vec2 r = normalize(vec2(rd.x, rd.z) + vec2(1e-6, 0.0));
+    vec2 h = sd.xz / max(length(sd.xz), 1e-5);
+    vec2 r = rd.xz / max(length(rd.xz), 1e-5);
     float sa = clamp(dot(h, r), 0.0, 1.0);
     return mix(vec3(0.60, 0.67, 0.75), vec3(1.04, 0.935, 0.78) * sc, sa * sa * 0.92);
 }}
@@ -3481,27 +3492,30 @@ float sample_cloud_density(vec3 p, float cov_param, float erosion, float seed, f
 }}
 
 void main() {{
-    float az = (v_uv.x - 0.5) * 6.28318530718;
-    float el = mix(-0.15, 1.57079632679, v_uv.y);
+    float az = (gl_FragCoord.x / 1024.0 - 0.5) * 6.28318530718;
+    float el = mix(u_atmo_origin.y > 1200.0 ? -1.57079632679 : -0.15, 1.57079632679, gl_FragCoord.y / 512.0);
     float ce = cos(el);
     vec3 rd = normalize(vec3(sin(az) * ce, sin(el), cos(az) * ce));
     vec3 sd = normalize(u_sun_dir);
     vec3 sc = u_sun_color;
-    float storm = u_cloud_p1.x;
+    float cloud_storm = u_cloud_p1.x;
+    float storm = cloud_storm * clamp((2600.0 - u_atmo_origin.y) / 1400.0, 0.0, 1.0);
+    float rayleigh = exp(-u_atmo_origin.y / 8000.0);
+    float mie_density = exp(-u_atmo_origin.y / 1200.0);
 
     float zenith_t = pow(clamp(rd.y, 0.0, 1.0), 0.45);
     vec3 haze_col = dir_haze(rd, sd, sc);
     vec3 zenith_col = vec3(0.14 * (1.0 - storm * 0.45), 0.26 * (1.0 - storm * 0.42), 0.52 * (1.0 - storm * 0.30));
-    vec3 sky = mix(haze_col * 0.85, zenith_col, zenith_t);
+    vec3 sky = mix(haze_col * 0.85 * (0.35 * rayleigh + 0.65 * mie_density), zenith_col * rayleigh, zenith_t);
     float cos_t = clamp(dot(rd, sd), -1.0, 1.0);
     float mie = hg_phase(cos_t, 0.72) * 0.65 + hg_phase(cos_t, 0.96) * 0.35;
-    sky += sc * mie * 0.75 * (1.0 - storm * 0.55);
+    sky += sc * mie * 0.75 * (1.0 - storm * 0.55) * mie_density;
     if (cos_t > 0.9992) {{
         float disc = clamp((cos_t - 0.9992) / 0.0007, 0.0, 1.0);
         sky += sc * disc * 9.0 * (1.0 - storm * 0.8);
     }}
 
-    if (u_has_clouds != 0 && rd.y > 0.006) {{
+    if (u_has_clouds != 0 && abs(rd.y) > 0.006) {{
         float cov_p = u_cloud_p0.x;
         float ero_p = u_cloud_p0.y;
         float alto_p = u_cloud_p0.z;
@@ -3510,30 +3524,31 @@ void main() {{
         float t_off = u_cloud_p1.w;
 
         // High cirrus wisps (9.5 km)
-        if (cir_p > 0.01) {{
-            float tc = 9500.0 / max(rd.y, 0.05);
-            vec2 cp = rd.xz * tc * 0.00011 + vec2(seed * 7.3 + t_off * 0.002, seed * 3.1);
+        if (cir_p > 0.01 && (9500.0 - u_atmo_origin.y) * rd.y > 0.0) {{
+            float tc = (9500.0 - u_atmo_origin.y) / rd.y;
+            vec2 cp = (u_atmo_origin.xz + rd.xz * tc) * 0.00011 + vec2(seed * 7.3 + t_off * 0.002, seed * 3.1);
             float cn = ff_fbm(vec3(cp.x * 2.4, 0.2, cp.y * 0.7));
-            float ca = smoothstep(0.56 - cir_p * 0.22, 0.84, cn) * smoothstep(0.01, 0.14, rd.y) * 0.42;
+            float ca = smoothstep(0.56 - cir_p * 0.22, 0.84, cn) * smoothstep(0.01, 0.14, abs(rd.y)) * 0.42;
             vec3 ccol = mix(haze_col, sc * 1.1, 0.55);
-            sky = mix(sky, ccol, ca * (1.0 - storm * 0.5));
+            sky = mix(sky, ccol, ca * (1.0 - cloud_storm * 0.5));
         }}
 
         // Second altocumulus deck (5.8 km)
-        if (alto_p > 0.01) {{
-            float ta = 5800.0 / max(rd.y, 0.05);
-            vec2 ap = rd.xz * ta * 0.00024 + vec2(seed * 19.1 + t_off * 0.004, seed * 11.7);
+        if (alto_p > 0.01 && (5800.0 - u_atmo_origin.y) * rd.y > 0.0) {{
+            float ta = (5800.0 - u_atmo_origin.y) / rd.y;
+            vec2 ap = (u_atmo_origin.xz + rd.xz * ta) * 0.00024 + vec2(seed * 19.1 + t_off * 0.004, seed * 11.7);
             float an = ff_fbm(vec3(ap.x, 0.8, ap.y));
-            float aa = smoothstep(0.58 - alto_p * 0.28, 0.82, an) * smoothstep(0.01, 0.16, rd.y) * 0.58;
-            vec3 acol = mix(vec3(0.24, 0.28, 0.36) * (1.0 - storm * 0.4), sc * 0.95, 0.45 + 0.4 * hg_phase(cos_t, 0.65));
+            float aa = smoothstep(0.58 - alto_p * 0.28, 0.82, an) * smoothstep(0.01, 0.16, abs(rd.y)) * 0.58;
+            vec3 acol = mix(vec3(0.24, 0.28, 0.36) * (1.0 - cloud_storm * 0.4), sc * 0.95, 0.45 + 0.4 * hg_phase(cos_t, 0.65));
             sky = mix(sky, acol, aa);
         }}
 
         // Main raymarched volumetric cumulus (1.2 km .. 2.6 km)
         if (cov_p > 0.01) {{
-            float sy = max(rd.y, 0.035);
-            float t0 = 1200.0 / sy;
-            float t1 = min(2600.0 / sy, 28000.0);
+            float a0 = (1200.0 - u_atmo_origin.y) / rd.y;
+            float a1 = (2600.0 - u_atmo_origin.y) / rd.y;
+            float t0 = max(min(a0, a1), 0.0);
+            float t1 = max(t0, min(max(a0, a1), 28000.0));
             const int STEPS = 28;
             float dt = (t1 - t0) / float(STEPS);
             float ign = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y));
@@ -3542,7 +3557,7 @@ void main() {{
             for (int i = 0; i < STEPS; i++) {{
                 if (trans < 0.02) break;
                 float t = t0 + (float(i) + ign) * dt;
-                vec3 p = rd * t;
+                vec3 p = u_atmo_origin + rd * t;
                 float d = sample_cloud_density(p, cov_p, ero_p, seed, t_off);
                 if (d > 0.002) {{
                     float tau = 0.0;
@@ -3559,14 +3574,14 @@ void main() {{
                     ms /= 2.05;
                     float powder = 1.0 - exp(-d * 4.5);
                     float h_in = clamp((p.y - 1200.0) / 1400.0, 0.0, 1.0);
-                    vec3 amb = mix(vec3(0.30, 0.34, 0.42), vec3(0.84, 0.88, 0.95), h_in) * (1.0 - storm * 0.45);
-                    vec3 light = sc * (1.35 * ms * powder * (1.0 - storm * 0.42)) + amb * 0.45;
+                    vec3 amb = mix(vec3(0.30, 0.34, 0.42), vec3(0.84, 0.88, 0.95), h_in) * (1.0 - cloud_storm * 0.45);
+                    vec3 light = sc * (1.35 * ms * powder * (1.0 - cloud_storm * 0.42)) + amb * 0.45;
                     float step_ext = exp(-d * dt * 0.0032);
                     acc += trans * light * (1.0 - step_ext);
                     trans *= step_ext;
                 }}
             }}
-            float hor_fade = smoothstep(0.006, 0.11, rd.y);
+            float hor_fade = smoothstep(0.006, 0.11, abs(rd.y));
             vec3 cloud_sky = mix(sky, acc + sky * trans, hor_fade);
             sky = mix(sky, cloud_sky, 0.96);
         }}
@@ -3598,6 +3613,9 @@ uniform vec3 u_sun_color;
 uniform vec4 u_atmo_p0; // haze_density, height_fog_density, height_fog_falloff, height_fog_base_y
 uniform vec4 u_atmo_p1; // volumetric_scatter, cloud_cov, shadow_strength, seed
 uniform float u_cloud_time;
+uniform float u_atmo_altitude;
+uniform float u_atmo_offset;
+uniform vec3 u_atmo_density_terms;
 
 float hg_a(float cos_t, float g) {{
     float g2 = g * g;
@@ -3605,9 +3623,15 @@ float hg_a(float cos_t, float g) {{
     return (1.0 - g2) / (12.566370614 * d * sqrt(d));
 }}
 
+float mean_density_a(float a, float b, float scale) {{
+    float delta = abs(b - a) / scale;
+    if (delta < 0.01) return exp(-(a + b) * 0.5 / scale);
+    return exp(-min(a, b) / scale) * (1.0 - exp(-delta)) / delta;
+}}
+
 vec3 dir_haze_a(vec3 rd, vec3 sd, vec3 sc) {{
-    vec2 h = normalize(vec2(sd.x, sd.z) + vec2(1e-6, 0.0));
-    vec2 r = normalize(vec2(rd.x, rd.z) + vec2(1e-6, 0.0));
+    vec2 h = sd.xz / max(length(sd.xz), 1e-5);
+    vec2 r = rd.xz / max(length(rd.xz), 1e-5);
     float sa = clamp(dot(h, r), 0.0, 1.0);
     return mix(vec3(0.60, 0.67, 0.75), vec3(1.04, 0.935, 0.78) * sc, sa * sa * 0.92);
 }}
@@ -3629,8 +3653,7 @@ void main() {{
     vec4 c0 = texelFetch(u_hdr, px, 0);
     float iz = abs(texelFetch(u_rt1, px, 0).w);
     if (iz <= 0.0) {{
-        float pk = max(c0.r, max(c0.g, c0.b));
-        out_hdr = vec4(pk > 14.0 ? c0.rgb * (14.0 / pk) : c0.rgb, c0.a);
+        out_hdr = c0;
         return;
     }}
     float d = 1.0 / iz;
@@ -3649,18 +3672,21 @@ void main() {{
     vec3 sd = normalize(u_sun_dir);
     vec3 sc = u_sun_color;
     vec3 wp_abs = wp + u_render_origin;
-    float c_shad = cloud_shadow_2d(wp_abs.xz, sd, u_atmo_p1.y, u_atmo_p1.z, u_atmo_p1.w, u_cloud_time);
+    float c_shad = wp_abs.y + u_atmo_offset >= 2600.0 ? 1.0 : cloud_shadow_2d(wp_abs.xz, sd, u_atmo_p1.y, u_atmo_p1.z, u_atmo_p1.w, u_cloud_time);
     vec3 em = texelFetch(u_rt5, px, 0).rgb;
     vec3 col = max(c0.rgb - em, vec3(0.0)) * c_shad + em;
 
-    float h_rel = max(wp_abs.y - u_atmo_p0.w, 0.0);
+    float end_altitude = max(wp_abs.y + u_atmo_offset, 0.0);
+    float dh = end_altitude - u_atmo_altitude;
+    float density = abs(dh) < 12.0 ? u_atmo_density_terms.x + dh * (-u_atmo_density_terms.y + dh * u_atmo_density_terms.z) : 0.35 * mean_density_a(u_atmo_altitude, end_altitude, 8000.0) + 0.65 * mean_density_a(u_atmo_altitude, end_altitude, 1200.0);
+    float h_rel = max(wp_abs.y + u_atmo_offset - u_atmo_p0.w, 0.0);
     float h_den = u_atmo_p0.y * exp(-h_rel * u_atmo_p0.z);
-    float optical = clamp((u_atmo_p0.x + h_den) * d, 0.0, 8.0);
+    float optical = clamp((u_atmo_p0.x * density + h_den) * d, 0.0, 8.0);
     float fog_t = 1.0 - exp(-optical);
     vec3 haze_col = dir_haze_a(rd, sd, sc);
     float cos_t = clamp(dot(rd, sd), -1.0, 1.0);
 
-    float vol = u_atmo_p1.x;
+    float vol = u_atmo_p1.x * density;
     vec3 in_scat = vec3(0.0);
     if (vol > 0.0) {{
         float march_d = min(d, 120.0);

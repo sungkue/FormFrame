@@ -13,21 +13,28 @@ use formframe::{
         CpuRenderContext, ExtensionRegistry, FrameSample, GpuRenderPassState, PreparedRenderShot,
         RenderPassHook, RenderStage, RenderViewUniforms, with_test_registry,
     },
-    gpu::gl::{GLuint, Gl},
+    gpu::gl::{GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_BUFFER_BIT, GLuint, Gl},
     json::parse,
     model::Model,
 };
 use std::{any::Any, path::Path, sync::Arc};
 
-/// Paints deep-blue radiance on every pixel and marks it with the "no surface" depth the Pro
+/// Paints HDR blue radiance on every pixel and marks it with the "no surface" depth the Pro
 /// cosmos CPU pass uses, like a starfield background.
 struct SpacePass;
-struct NoGpu;
-impl GpuRenderPassState for NoGpu {
+struct SpaceGpu;
+impl GpuRenderPassState for SpaceGpu {
     fn stage(&self) -> RenderStage {
         RenderStage::PreOpaque
     }
-    fn draw(&self, _: &Gl, _: &RenderViewUniforms, _: Option<&dyn Any>, _: GLuint) {}
+    fn draw(&self, gl: &Gl, _: &RenderViewUniforms, _: Option<&dyn Any>, _: GLuint) {
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        gl.clear_color(0.4, 1.0, 24.0, 1.0);
+        gl.clear(GL_COLOR_BUFFER_BIT);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT1]);
+        gl.clear_color(0.0, 0.0, 0.0, 0.01);
+        gl.clear(GL_COLOR_BUFFER_BIT);
+    }
     fn destroy(&self, _: &Gl) {}
 }
 impl PreparedRenderShot for SpacePass {
@@ -35,13 +42,13 @@ impl PreparedRenderShot for SpacePass {
         RenderStage::PreOpaque
     }
     fn create_gpu_state(&self, _: &Gl, _: &str) -> Result<Box<dyn GpuRenderPassState>, String> {
-        Ok(Box::new(NoGpu))
+        Ok(Box::new(SpaceGpu))
     }
     fn prepare_frame(&self, _: &FrameSample<'_>) -> Box<dyn Any + Send + Sync> {
         Box::new(())
     }
     fn render_cpu(&self, _: &FrameSample<'_>, ctx: &mut CpuRenderContext<'_>) -> R<()> {
-        ctx.rgb_linear.fill([0.0, 0.0, 0.3]);
+        ctx.rgb_linear.fill([0.4, 1.0, 24.0]);
         for z in ctx.depth.iter_mut().filter(|z| **z == 0.) {
             *z = f32::MIN_POSITIVE;
         }
@@ -81,12 +88,16 @@ fn shot(tag: &str, extra: &str) -> (J, Vec<String>, [u8; 3]) {
 }
 
 fn run(tag: &str, extra: &str) -> (R<J>, Vec<String>, Option<[u8; 3]>) {
+    run_renderer(tag, extra, "cpu")
+}
+
+fn run_renderer(tag: &str, extra: &str, renderer: &str) -> (R<J>, Vec<String>, Option<[u8; 3]>) {
     let tmp = TempDir::new(tag);
     let model = write_box(tmp.path());
     let out = tmp.path().join("shot.png");
     let job = parse(
         format!(
-            r#"{{"op":"shot","model":"{model}","frame":0,"width":32,"height":24,"renderer":"cpu",
+            r#"{{"op":"shot","model":"{model}","frame":0,"width":32,"height":24,"renderer":"{renderer}",
             "output":"{}","camera":{{"pos":[0,0.6,3],"target":[0,0.2,0],"fov_deg":40}},{extra}}}"#,
             out.to_string_lossy().replace('\\', "/")
         )
@@ -108,6 +119,54 @@ fn run(tag: &str, extra: &str) -> (R<J>, Vec<String>, Option<[u8; 3]>) {
         .collect();
     let corner = result.is_ok().then(|| decode_stored_png_rgb(&out).2[0]);
     (result, warnings, corner)
+}
+
+#[test]
+fn gpu_extension_depth_is_not_hazed() {
+    for (name, tone) in [
+        ("bare", ""),
+        ("implicit", r#", "exposure":1"#),
+        ("explicit", r#", "tonemap":true"#),
+        ("explicit_off", r#", "tonemap":false, "exposure":1"#),
+    ] {
+        let base = format!(r#""space":{{}}{tone},"floor":false"#);
+        let (plain_result, _, plain) = run_renderer(
+            &format!("bg_gpu_plain_{name}"),
+            &format!(r#"{base},"atmosphere":false"#),
+            "auto",
+        );
+        let plain_result = plain_result.unwrap();
+        if plain_result["renderer"].s().unwrap() != "gpu" {
+            eprintln!("GPU unavailable; extension background GPU case requires hardware");
+            return;
+        }
+        let (result, warnings, covered) = run_renderer(
+            &format!("bg_gpu_haze_{name}"),
+            &format!(r#"{base},"atmosphere":{{"haze_density":0.04}}"#),
+            "gpu",
+        );
+        assert_eq!(result.unwrap()["renderer"].s().unwrap(), "gpu");
+        let (plain, covered) = (plain.unwrap(), covered.unwrap());
+        eprintln!("GPU HDR background {name}: {plain:?} -> {covered:?}");
+        assert_eq!(plain, covered, "{name}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("atmosphere sky is not drawn"))
+        );
+    }
+}
+
+#[test]
+fn cpu_hdr_extension_background_is_not_changed_by_atmosphere() {
+    let base = r#""space":{},"exposure":1,"floor":false"#;
+    let (_, _, plain) = shot("bg_hdr_plain", &format!(r#"{base},"atmosphere":false"#));
+    let (_, _, covered) = shot(
+        "bg_hdr_atmosphere",
+        &format!(r#"{base},"atmosphere":{{"haze_density":0.04}}"#),
+    );
+    eprintln!("CPU HDR background: {plain:?} -> {covered:?}");
+    assert_eq!(plain, covered);
 }
 
 #[test]
@@ -150,6 +209,11 @@ fn fields_the_job_wrote_that_the_extension_hides_are_warned() {
             "{field}: {warnings:?}"
         );
     }
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("extensions may use the same sun direction"))
+    );
 }
 
 #[test]

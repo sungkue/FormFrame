@@ -1026,7 +1026,9 @@ struct ActiveShot {
     env_tex: GLuint,
     vol_sky_fbo: GLuint,
     vol_sky_tex: GLuint,
-    vol_sky_baked: bool,
+    vol_sky_origin: Option<[f32; 3]>,
+    vol_sky_view: Option<([f64; 3], f64)>,
+    vol_sky_full: bool,
     cloud_noise_tex: GLuint,
     last_lights: Option<GpuLightsConfig>,
     env_max_lod: f32,
@@ -1810,7 +1812,7 @@ impl WorkerState {
         let use_vol_sky = setup.film.background_source == crate::film::BackgroundSource::Atmosphere;
         let (vol_sky_fbo, vol_sky_tex) = if use_vol_sky {
             let t = Targets::new_tex_2d(
-                &self.gl, GL_RGBA16F, 1024, 512, GL_RGBA, GL_FLOAT, GL_LINEAR,
+                &self.gl, GL_RGBA32F, 1024, 512, GL_RGBA, GL_FLOAT, GL_LINEAR,
             );
             self.gl.bind_texture(GL_TEXTURE_2D, t);
             self.gl
@@ -1858,7 +1860,9 @@ impl WorkerState {
             env_tex,
             vol_sky_fbo,
             vol_sky_tex,
-            vol_sky_baked: false,
+            vol_sky_origin: None,
+            vol_sky_view: None,
+            vol_sky_full: false,
             cloud_noise_tex,
             last_lights: None,
             env_max_lod: 0.0,

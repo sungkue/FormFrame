@@ -24430,6 +24430,13 @@
     "film_atmosphere": {
       "type": "object",
       "properties": {
+        "altitude_m": {
+          "type": "number",
+          "minimum": -3.4028234663852886e38,
+          "maximum": 3.4028234663852886e38,
+          "default": 0,
+          "description": "Altitude in metres of world Y=0. Observer altitude is max(0, altitude_m + camera world Y); clouds use the same sea-level reference."
+        },
         "sun_elevation_deg": {
           "title": "Sun height above the world XZ plane, deg",
           "type": "number",
