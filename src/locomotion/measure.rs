@@ -576,7 +576,7 @@ fn d2<T: Copy + std::ops::Sub<Output = T> + std::ops::Mul<f64, Output = T>>(
     (0..n)
         .map(|f| {
             if n < 3 {
-                return (x[f] - x[f]) * 0.;
+                return x[f] * 0.;
             }
             let c = f.clamp(1, n - 2);
             ((x[c + 1] - x[c]) - (x[c] - x[c - 1])) * (fps * fps)
