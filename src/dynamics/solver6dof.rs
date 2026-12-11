@@ -1,6 +1,6 @@
 use crate::{
     R,
-    dynamics::arc::analyze_trajectory,
+    dynamics::{BodyPass, arc::analyze_trajectory, body_passes},
     fail,
     json::*,
     math::{M, Q, Tr, V},
@@ -10,19 +10,31 @@ use std::{collections::BTreeSet, f64::consts::TAU};
 
 #[derive(Clone, Debug)]
 pub struct Trajectory6Dof {
+    /// Actor/clip time at which the solve starts (`t0`); `samples` times count from it.
+    pub t0: f64,
     pub duration_s: f64,
     pub samples: Vec<(f64, Tr)>,
     pub bounds_min: V,
     pub bounds_max: V,
     pub report: J,
+    /// Closest pass to each gravity body (`report.bodies`); no surface stops the solve there.
+    pub(crate) bodies: Vec<BodyPass>,
 }
 
 impl Trajectory6Dof {
+    /// Result warnings: one per gravity body the track goes below the surface of.
+    pub(crate) fn warnings(&self, what: &str) -> Vec<String> {
+        let passes = self.bodies.iter().enumerate();
+        passes
+            .filter_map(|(i, p)| p.warning(what, i, self.t0))
+            .collect()
+    }
+    /// Solved transform at actor/clip time `t`: the initial state before `t0`, the final one after the solve.
     pub fn sample(&self, t: f64) -> Tr {
         if self.samples.is_empty() {
             return Tr::default();
         }
-        let tc = t.clamp(0.0, self.duration_s.max(0.0));
+        let tc = (t - self.t0).clamp(0.0, self.duration_s.max(0.0));
         let i = self.samples.partition_point(|(st, _)| *st <= tc);
         if i == 0 {
             return self.samples[0].1;
@@ -128,15 +140,32 @@ struct GroundParams {
     mu_lat: f64,
 }
 
+/// Where the attitude PD aims the body ([`attitude_target`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttitudeMode {
+    /// No control torque.
     Free,
+    /// Damps the body rates and keeps the attitude it settles at.
+    Hold,
     Prograde,
     Retrograde,
+    /// Nose `alpha_deg` above the velocity, toward up.
     VelocityAlpha,
+    /// Nose `alpha_deg` above the reversed velocity: velocity_alpha flown tail first (reentry `retrograde`).
+    RetroAlpha,
+    /// Nose away from `gravity_bodies[0]` (+Y without one).
+    Radial,
+    /// Nose along radial x velocity, the orbit normal.
+    Normal,
     Horizon,
     TargetDir,
 }
+
+/// Speed (m/s) below which the velocity gives no aim: under 1 cm/s a body moves less than 0.5 mm per
+/// 24 fps frame, so its heading is invisible; the velocity modes then hold the attitude.
+const MIN_AIM_SPEED: f64 = 0.01;
+/// Look-ahead (s) along the current motion that measures how fast the aim itself turns.
+const AIM_RATE_DT: f64 = 1e-6;
 
 #[derive(Clone, Debug)]
 struct CommandKey {
@@ -155,6 +184,79 @@ struct CommandKey {
     on_ground_align: bool,
 }
 
+impl CommandKey {
+    /// `prev` with the command fields `j` names replaced; omitted fields keep `prev`'s value.
+    /// `at` is the request path prefix of `j` for errors ("" or "commands[i].").
+    fn patched(j: &J, prev: &Self, at: &str) -> R<Self> {
+        // brake is a fraction of full braking: past 1 the spoiler lift factor 1 - 0.85 brake flips
+        // sign, below 0 the friction and drag terms push the body forward.
+        let brake = j["brake"].opt_f(prev.brake)?;
+        if !(0.0..=1.0).contains(&brake) {
+            return fail(&format!(
+                "6dof {at}brake must be within 0..=1 (fraction of full braking), got {brake}"
+            ));
+        }
+        Ok(Self {
+            t: prev.t,
+            throttle: j["throttle"].opt_f(prev.throttle)?,
+            brake,
+            force_local: opt_v3(j, "force_local", prev.force_local)?,
+            force_world: opt_v3(j, "force_world", prev.force_world)?,
+            torque_local: opt_v3(j, "torque_local", prev.torque_local)?,
+            attitude_mode: parse_attitude_mode(&j["attitude_mode"], prev.attitude_mode)?,
+            pitch_deg: j["pitch_deg"].opt_f(prev.pitch_deg)?,
+            bank_deg: j["bank_deg"].opt_f(prev.bank_deg)?,
+            yaw_deg: j["yaw_deg"].opt_f(prev.yaw_deg)?,
+            alpha_deg: j["alpha_deg"].opt_f(prev.alpha_deg)?,
+            target_dir: opt_v3(j, "target_dir", prev.target_dir)?,
+            on_ground_align: opt_flag(j, "on_ground_align", prev.on_ground_align)?,
+        })
+    }
+}
+
+/// Body nose / thrust axis named by `forward_axis` (shared by `motion_6dof` and `flight_6dof`).
+pub(crate) fn forward_axis(name: &str) -> R<V> {
+    match name {
+        "-z" => Ok(V(0.0, 0.0, -1.0)),
+        "+z" | "z" => Ok(V(0.0, 0.0, 1.0)),
+        "+x" | "x" => Ok(V(1.0, 0.0, 0.0)),
+        "-x" => Ok(V(-1.0, 0.0, 0.0)),
+        "+y" | "y" => Ok(V(0.0, 1.0, 0.0)),
+        "-y" => Ok(V(0.0, -1.0, 0.0)),
+        _ => fail("forward_axis must be one of -z, +z, +x, -x, +y, -y"),
+    }
+}
+
+/// Top-level fields only some kinds read; any other kind rejects them instead of ignoring them.
+const KIND_ONLY_FIELDS: &[(&str, &[&str])] = &[
+    ("attitude_mode", &["free_6dof", "orbital"]),
+    ("target_dir", &["free_6dof", "orbital"]),
+    ("alpha_deg", &["free_6dof", "orbital", "reentry"]),
+    (
+        "bank_deg",
+        &["free_6dof", "orbital", "runway_takeoff", "reentry"],
+    ),
+    ("body_pos", &["orbital"]),
+    ("body_radius", &["orbital"]),
+    ("orbit_radius", &["orbital"]),
+    ("orbit_period_s", &["orbital"]),
+    ("mu", &["orbital"]),
+    ("eccentricity", &["orbital"]),
+    ("inclination_deg", &["orbital"]),
+    ("start_angle_deg", &["orbital"]),
+    ("retrograde", &["orbital", "reentry"]),
+    ("vr_m_s", &["runway_takeoff"]),
+    ("climb_alpha_deg", &["runway_takeoff"]),
+    ("glideslope_deg", &["glideslope_landing"]),
+    ("approach_speed_m_s", &["glideslope_landing"]),
+    ("flare_height_m", &["glideslope_landing"]),
+    ("touchdown_pos", &["glideslope_landing"]),
+    ("approach_alpha_deg", &["glideslope_landing"]),
+    ("flare_alpha_deg", &["glideslope_landing"]),
+    ("entry_speed_m_s", &["reentry"]),
+    ("entry_angle_deg", &["reentry"]),
+];
+
 struct BodyAxes {
     right: V,
     up: V,
@@ -164,15 +266,7 @@ struct BodyAxes {
 
 impl BodyAxes {
     fn from_forward_name(name: &str) -> R<Self> {
-        let fwd = match name {
-            "-z" => V(0.0, 0.0, -1.0),
-            "+z" | "z" => V(0.0, 0.0, 1.0),
-            "+x" | "x" => V(1.0, 0.0, 0.0),
-            "-x" => V(-1.0, 0.0, 0.0),
-            "+y" | "y" => V(0.0, 1.0, 0.0),
-            "-y" => V(0.0, -1.0, 0.0),
-            _ => return fail("forward_axis must be one of -z, +z, +x, -x, +y, -y"),
-        };
+        let fwd = forward_axis(name)?;
         let hint = if fwd.1.abs() < 0.9 {
             V::Y
         } else {
@@ -196,6 +290,19 @@ impl BodyAxes {
             fwd,
             base_rot_t,
         })
+    }
+
+    /// Horizontal heading `yaw_deg`: forward_axis flattened onto the horizontal (-Z for a +-Y nose)
+    /// turned about +Y like rot_deg's Y, so yaw 0 keeps the authored heading. A target, never a rate.
+    fn heading(&self, yaw_deg: f64) -> V {
+        let flat = V(self.fwd.0, 0.0, self.fwd.2);
+        let h = if flat.len() > 0.5 {
+            flat.unit()
+        } else {
+            V(0.0, 0.0, -1.0)
+        };
+        let (s, c) = yaw_deg.to_radians().sin_cos();
+        V(h.0 * c + h.2 * s, 0.0, h.2 * c - h.0 * s)
     }
 
     fn quat_from_world_dir(&self, fwd_world: V, up_hint: V, bank_rad: f64) -> Q {
@@ -256,31 +363,45 @@ fn parse_attitude_mode(j: &J, default: AttitudeMode) -> R<AttitudeMode> {
     }
     match j.s()? {
         "free" => Ok(AttitudeMode::Free),
+        "hold" => Ok(AttitudeMode::Hold),
         "prograde" => Ok(AttitudeMode::Prograde),
         "retrograde" => Ok(AttitudeMode::Retrograde),
         "velocity_alpha" => Ok(AttitudeMode::VelocityAlpha),
+        "radial" => Ok(AttitudeMode::Radial),
+        "normal" => Ok(AttitudeMode::Normal),
         "horizon" => Ok(AttitudeMode::Horizon),
         "target_dir" => Ok(AttitudeMode::TargetDir),
         other => fail(&format!("unknown 6dof attitude_mode '{other}'")),
     }
 }
 
-fn euler_xyz_rad(deg: V) -> Q {
-    let rx = deg.0.to_radians() * 0.5;
-    let ry = deg.1.to_radians() * 0.5;
-    let rz = deg.2.to_radians() * 0.5;
-    let qx = Q(V(rx.sin(), 0.0, 0.0), rx.cos());
-    let qy = Q(V(0.0, ry.sin(), 0.0), ry.cos());
-    let qz = Q(V(0.0, 0.0, rz.sin()), rz.cos());
-    (qz * qy * qx).unit()
-}
-
 fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
     let kind = j["kind"].s().unwrap_or("free_6dof");
-    let duration_s = j["duration_s"].opt_f(fallback_duration_s)?;
-    if !duration_s.is_finite() || duration_s <= 0.0 || duration_s > 600.0 {
-        return fail("6dof duration_s must be in (0, 600]");
+    if let Some((field, kinds)) = KIND_ONLY_FIELDS
+        .iter()
+        .find(|(f, kinds)| j[*f] != J::Null && !kinds.contains(&kind))
+    {
+        return fail(&format!(
+            "6dof kind '{kind}' ignores field '{field}' (read only by {})",
+            kinds.join(", ")
+        ));
     }
+    let user_commands = j["commands"].list()?;
+    if !user_commands.is_empty() && !matches!(kind, "free_6dof" | "orbital") {
+        return fail(&format!(
+            "6dof kind '{kind}' runs its built-in command program and does not take commands; omit commands, or script every key with kind 'free_6dof' (set gravity, aero and ground_y yourself)"
+        ));
+    }
+    let duration_s = j["duration_s"].opt_f(fallback_duration_s)?;
+    if !duration_s.is_finite() || duration_s <= 0.0 {
+        return fail("6dof duration_s must be a finite number > 0");
+    }
+    super::check_track_size(
+        "6dof",
+        (duration_s / DT).ceil() + 1.0,
+        std::mem::size_of::<(f64, Tr)>(),
+        "shorten duration_s",
+    )?;
     let axes = BodyAxes::from_forward_name(j["forward_axis"].s().unwrap_or("-z"))?;
 
     let mass = j["mass"].opt_f(10_000.0)?;
@@ -297,6 +418,11 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
         return fail("6dof inertia components must be positive");
     }
 
+    if j["twr"] != J::Null && j["max_thrust_n"] != J::Null {
+        return fail(
+            "6dof ignores twr when max_thrust_n is given; give one (max_thrust_n = twr * mass * 9.80665)",
+        );
+    }
     let twr = j["twr"].opt_f(1.35)?;
     let max_thrust_n = j["max_thrust_n"].opt_f(mass * 9.80665 * twr)?;
     let kp_att = opt_v3(
@@ -337,7 +463,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             radius,
             atmo_height: b["atmo_height"].opt_f(0.0)?,
             rho0: b["rho0"].opt_f(0.0)?,
-            scale_height: b["scale_height"].opt_f(500.0)?.max(1.0),
+            scale_height: b["scale_height"].opt_f(500.0)?,
         });
     }
 
@@ -365,7 +491,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             V(inertia.0 * 0.6, inertia.1 * 0.6, inertia.2 * 0.6),
         )?,
         rho0: aero_j["rho0"].opt_f(1.225)?,
-        scale_height: aero_j["scale_height"].opt_f(8500.0)?.max(1.0),
+        scale_height: aero_j["scale_height"].opt_f(8500.0)?,
         wind: opt_v3(aero_j, "wind", V::default())?,
     };
 
@@ -390,36 +516,71 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
     let mut initial = State6 {
         pos: opt_v3(j, "pos", V::default())?,
         vel: opt_v3(j, "vel", V::default())?,
-        q: euler_xyz_rad(opt_v3(j, "rot_deg", V::default())?),
+        q: Q::from_euler_zyx_deg(opt_v3(j, "rot_deg", V::default())?),
         omega: opt_v3(j, "omega_deg_s", V::default())? * (std::f64::consts::PI / 180.0),
         mass,
     };
 
-    let mut commands = Vec::new();
-    for ck in j["commands"].list()? {
-        commands.push(CommandKey {
-            t: ck["t"].f()?,
-            throttle: ck["throttle"].opt_f(0.0)?.clamp(-1.0, 2.0),
-            brake: ck["brake"].opt_f(0.0)?.clamp(0.0, 1.0),
-            force_local: opt_v3(ck, "force_local", V::default())?,
-            force_world: opt_v3(ck, "force_world", V::default())?,
-            torque_local: opt_v3(ck, "torque_local", V::default())?,
-            attitude_mode: parse_attitude_mode(&ck["attitude_mode"], AttitudeMode::Free)?,
-            pitch_deg: ck["pitch_deg"].opt_f(0.0)?,
-            bank_deg: ck["bank_deg"].opt_f(0.0)?,
-            yaw_deg: ck["yaw_deg"].opt_f(0.0)?,
-            alpha_deg: ck["alpha_deg"].opt_f(0.0)?,
-            target_dir: opt_v3(ck, "target_dir", V(0.0, 0.0, -1.0))?,
-            on_ground_align: opt_flag(ck, "on_ground_align", false)?,
-        });
+    // free_6dof / orbital: the top-level attitude fields are the key before the first command,
+    // and every command keeps the fields it omits from the key before it.
+    let mut prev = CommandKey::patched(
+        j,
+        &CommandKey {
+            t: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            force_local: V::default(),
+            force_world: V::default(),
+            torque_local: V::default(),
+            attitude_mode: if kind == "orbital" {
+                AttitudeMode::Prograde
+            } else {
+                AttitudeMode::Free
+            },
+            pitch_deg: 0.0,
+            bank_deg: 0.0,
+            yaw_deg: 0.0,
+            alpha_deg: 0.0,
+            target_dir: V(0.0, 0.0, -1.0),
+            on_ground_align: false,
+        },
+        "",
+    )?;
+    let mut commands = Vec::with_capacity(user_commands.len().max(1));
+    for (i, ck) in user_commands.iter().enumerate() {
+        let t = ck["t"].f()?;
+        if !t.is_finite() || t < prev.t {
+            return fail("6dof commands t must be finite, >= 0 and non-decreasing");
+        }
+        prev = CommandKey {
+            t,
+            ..CommandKey::patched(ck, &prev, &format!("commands[{i}]."))?
+        };
+        commands.push(prev.clone());
     }
-    if commands.windows(2).any(|w| w[0].t > w[1].t) {
-        return fail("6dof commands t must be non-decreasing");
+    if commands.is_empty() {
+        commands.push(prev);
     }
 
     match kind {
         "free_6dof" => {}
         "orbital" => {
+            // gravity_bodies[0] is the central body; otherwise mu wins over orbit_period_s.
+            let ignored: &[&str] = if !bodies.is_empty() {
+                &["body_pos", "body_radius", "mu", "orbit_period_s"]
+            } else if j["mu"] != J::Null {
+                &["orbit_period_s"]
+            } else {
+                &[]
+            };
+            if let Some(f) = ignored.iter().find(|f| j[**f] != J::Null) {
+                let by = if bodies.is_empty() {
+                    "mu"
+                } else {
+                    "gravity_bodies"
+                };
+                return fail(&format!("6dof orbital ignores {f} when {by} is given"));
+            }
             uniform_gravity = if j["gravity"] != J::Null {
                 V::from(j["gravity"].numbers::<3>()?)
             } else {
@@ -428,7 +589,19 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             let body_pos = opt_v3(j, "body_pos", V::default())?;
             let radius = j["body_radius"].opt_f(36.0)?;
             let orbit_r = j["orbit_radius"].opt_f(47.0)?;
-            let ecc = j["eccentricity"].opt_f(0.0)?.clamp(0.0, 0.95);
+            let ecc = j["eccentricity"].opt_f(0.0)?;
+            // mu from a period needs a closed orbit: semi-major axis orbit_radius / (1 - e)
+            let mu_from_period = bodies.is_empty() && j["mu"] == J::Null;
+            if ecc < 0.0 || mu_from_period && ecc >= 1.0 {
+                let closed = if mu_from_period {
+                    " and < 1 when mu comes from orbit_period_s or duration_s (an open orbit needs mu or gravity_bodies)"
+                } else {
+                    ""
+                };
+                return fail(&format!(
+                    "6dof orbital eccentricity must be >= 0{closed}, got {ecc}"
+                ));
+            }
             let inc = j["inclination_deg"].opt_f(0.0)?.to_radians();
             let start_ang = j["start_angle_deg"].opt_f(0.0)?.to_radians();
             let retro = opt_flag(j, "retrograde", false)?;
@@ -436,14 +609,9 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                 b0.mu
             } else if j["mu"] != J::Null {
                 j["mu"].f()?
-            } else if j["orbit_period_s"] != J::Null {
-                let period = j["orbit_period_s"].f()?.max(0.1);
-                let a = orbit_r / (1.0 - ecc).max(0.05);
-                (TAU / period).powi(2) * a.powi(3)
             } else {
-                let period = duration_s.max(0.1);
-                let a = orbit_r / (1.0 - ecc).max(0.05);
-                (TAU / period).powi(2) * a.powi(3)
+                let period = j["orbit_period_s"].opt_f(duration_s)?;
+                (TAU / period).powi(2) * (orbit_r / (1.0 - ecc)).powi(3)
             };
             if bodies.is_empty() {
                 bodies.push(GravityBody {
@@ -468,50 +636,17 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                 )
                 .unit()
                     * if retro { -1.0 } else { 1.0 };
-                let speed = (mu * (1.0 + ecc) / orbit_r.max(1e-3)).sqrt();
+                let speed = (mu * (1.0 + ecc) / orbit_r).sqrt();
                 initial.pos = bodies[0].pos + r_rel;
                 initial.vel = tangent * speed;
-            }
-            let att_mode = parse_attitude_mode(&j["attitude_mode"], AttitudeMode::Prograde)?;
-            let bank_deg = j["bank_deg"].opt_f(0.0)?;
-            let alpha_deg = j["alpha_deg"].opt_f(0.0)?;
-            if j["rot_deg"] == J::Null {
-                initial.q = axes.quat_from_world_dir(
-                    initial.vel,
-                    (initial.pos - bodies[0].pos).unit(),
-                    bank_deg.to_radians(),
-                );
-            }
-            if commands.is_empty() {
-                commands.push(CommandKey {
-                    t: 0.0,
-                    throttle: 0.0,
-                    brake: 0.0,
-                    force_local: V::default(),
-                    force_world: V::default(),
-                    torque_local: V::default(),
-                    attitude_mode: att_mode,
-                    pitch_deg: 0.0,
-                    bank_deg,
-                    yaw_deg: 0.0,
-                    alpha_deg,
-                    target_dir: V(0.0, 0.0, -1.0),
-                    on_ground_align: false,
-                });
             }
         }
         "runway_takeoff" => {
             let gy = ground.y.unwrap_or(0.0);
             let yaw_deg = j["yaw_deg"].opt_f(0.0)?;
-            let yr = yaw_deg.to_radians();
-            // Horizontal forward unit direction derived from forward_axis yawed about +Y.
-            let fwd0 = axes.quat_from_world_dir(V(-yr.sin(), 0.0, -yr.cos()), V::Y, 0.0);
-            let fwd_dir = fwd0.rot(axes.fwd);
+            let fwd_dir = axes.heading(yaw_deg);
             if j["pos"] == J::Null {
                 initial.pos = V(0.0, gy + ground.gear_height, 0.0);
-            }
-            if j["rot_deg"] == J::Null {
-                initial.q = axes.quat_from_world_dir(fwd_dir, V::Y, 0.0);
             }
             let vr = j["vr_m_s"].opt_f(38.0)?;
             let climb_alpha = j["climb_alpha_deg"].opt_f(14.0)?;
@@ -520,91 +655,88 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             let t_spool = (duration_s * 0.14).min(1.6);
             let accel_est = (max_thrust_n / mass - ground.mu_roll * 9.80665).max(3.0);
             let t_rot = (vr / accel_est + t_spool * 0.5).clamp(t_spool + 0.5, duration_s * 0.65);
-            if commands.is_empty() {
-                commands = vec![
-                    CommandKey {
-                        t: 0.0,
-                        throttle: 0.25,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::Horizon,
-                        pitch_deg: 0.0,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: 0.0,
-                        target_dir: fwd_dir,
-                        on_ground_align: true,
-                    },
-                    CommandKey {
-                        t: t_spool,
-                        throttle: 1.0,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::Horizon,
-                        pitch_deg: 0.0,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: 0.0,
-                        target_dir: fwd_dir,
-                        on_ground_align: true,
-                    },
-                    CommandKey {
-                        t: t_rot,
-                        throttle: 1.0,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::Horizon,
-                        pitch_deg: 1.5,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: 0.0,
-                        target_dir: fwd_dir,
-                        on_ground_align: true,
-                    },
-                    CommandKey {
-                        t: (t_rot + 1.4).min(duration_s * 0.85),
-                        throttle: 1.0,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::VelocityAlpha,
-                        pitch_deg: climb_alpha,
-                        bank_deg: bank_deg * 0.4,
-                        yaw_deg,
-                        alpha_deg: climb_alpha,
-                        target_dir: fwd_dir,
-                        on_ground_align: false,
-                    },
-                    CommandKey {
-                        t: duration_s,
-                        throttle: 1.0,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::VelocityAlpha,
-                        pitch_deg: climb_alpha,
-                        bank_deg,
-                        yaw_deg,
-                        alpha_deg: climb_alpha,
-                        target_dir: fwd_dir,
-                        on_ground_align: false,
-                    },
-                ];
-            }
+            commands = vec![
+                CommandKey {
+                    t: 0.0,
+                    throttle: 0.25,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::Horizon,
+                    pitch_deg: 0.0,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: 0.0,
+                    target_dir: fwd_dir,
+                    on_ground_align: true,
+                },
+                CommandKey {
+                    t: t_spool,
+                    throttle: 1.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::Horizon,
+                    pitch_deg: 0.0,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: 0.0,
+                    target_dir: fwd_dir,
+                    on_ground_align: true,
+                },
+                CommandKey {
+                    t: t_rot,
+                    throttle: 1.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::Horizon,
+                    pitch_deg: 1.5,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: 0.0,
+                    target_dir: fwd_dir,
+                    on_ground_align: true,
+                },
+                CommandKey {
+                    t: (t_rot + 1.4).min(duration_s * 0.85),
+                    throttle: 1.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::VelocityAlpha,
+                    pitch_deg: climb_alpha,
+                    bank_deg: bank_deg * 0.4,
+                    yaw_deg,
+                    alpha_deg: climb_alpha,
+                    target_dir: fwd_dir,
+                    on_ground_align: false,
+                },
+                CommandKey {
+                    t: duration_s,
+                    throttle: 1.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::VelocityAlpha,
+                    pitch_deg: climb_alpha,
+                    bank_deg,
+                    yaw_deg,
+                    alpha_deg: climb_alpha,
+                    target_dir: fwd_dir,
+                    on_ground_align: false,
+                },
+            ];
         }
         "glideslope_landing" => {
             let gy = ground.y.unwrap_or(0.0);
             let yaw_deg = j["yaw_deg"].opt_f(0.0)?;
-            let yr = yaw_deg.to_radians();
-            let fwd_horiz = V(-yr.sin(), 0.0, -yr.cos()).unit();
+            let fwd_horiz = axes.heading(yaw_deg);
             let glide_rad = j["glideslope_deg"].opt_f(6.0)?.to_radians();
             let speed0 = j["approach_speed_m_s"].opt_f(48.0)?;
             let flare_h = j["flare_height_m"].opt_f(8.5)?;
@@ -621,91 +753,85 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             }
             let init_alpha = j["approach_alpha_deg"].opt_f(4.5)?;
             let flare_alpha = j["flare_alpha_deg"].opt_f(11.5)?;
-            if j["rot_deg"] == J::Null {
-                let nose = (vel_dir + V::Y * init_alpha.to_radians()).unit();
-                initial.q = axes.quat_from_world_dir(nose, V::Y, 0.0);
-            }
             let t_flare = (approach_t - flare_h / (speed0 * glide_rad.sin()).max(2.0))
                 .clamp(0.4, approach_t - 0.3);
-            if commands.is_empty() {
-                commands = vec![
-                    CommandKey {
-                        t: 0.0,
-                        throttle: 0.14,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::VelocityAlpha,
-                        pitch_deg: 0.0,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: init_alpha,
-                        target_dir: fwd_horiz,
-                        on_ground_align: false,
-                    },
-                    CommandKey {
-                        t: t_flare,
-                        throttle: 0.04,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::VelocityAlpha,
-                        pitch_deg: 0.0,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: flare_alpha,
-                        target_dir: fwd_horiz,
-                        on_ground_align: false,
-                    },
-                    CommandKey {
-                        t: approach_t + 0.3,
-                        throttle: -0.25,
-                        brake: 0.75,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::Horizon,
-                        pitch_deg: 3.0,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: 3.0,
-                        target_dir: fwd_horiz,
-                        on_ground_align: true,
-                    },
-                    CommandKey {
-                        t: (approach_t + 1.1).min(duration_s),
-                        throttle: -0.30,
-                        brake: 1.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::Horizon,
-                        pitch_deg: 0.0,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: 0.0,
-                        target_dir: fwd_horiz,
-                        on_ground_align: true,
-                    },
-                    CommandKey {
-                        t: duration_s,
-                        throttle: 0.0,
-                        brake: 1.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::Horizon,
-                        pitch_deg: 0.0,
-                        bank_deg: 0.0,
-                        yaw_deg,
-                        alpha_deg: 0.0,
-                        target_dir: fwd_horiz,
-                        on_ground_align: true,
-                    },
-                ];
-            }
+            commands = vec![
+                CommandKey {
+                    t: 0.0,
+                    throttle: 0.14,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::VelocityAlpha,
+                    pitch_deg: 0.0,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: init_alpha,
+                    target_dir: fwd_horiz,
+                    on_ground_align: false,
+                },
+                CommandKey {
+                    t: t_flare,
+                    throttle: 0.04,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::VelocityAlpha,
+                    pitch_deg: 0.0,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: flare_alpha,
+                    target_dir: fwd_horiz,
+                    on_ground_align: false,
+                },
+                CommandKey {
+                    t: approach_t + 0.3,
+                    throttle: -0.25,
+                    brake: 0.75,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::Horizon,
+                    pitch_deg: 3.0,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: 3.0,
+                    target_dir: fwd_horiz,
+                    on_ground_align: true,
+                },
+                CommandKey {
+                    t: (approach_t + 1.1).min(duration_s),
+                    throttle: -0.30,
+                    brake: 1.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::Horizon,
+                    pitch_deg: 0.0,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: 0.0,
+                    target_dir: fwd_horiz,
+                    on_ground_align: true,
+                },
+                CommandKey {
+                    t: duration_s,
+                    throttle: 0.0,
+                    brake: 1.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode: AttitudeMode::Horizon,
+                    pitch_deg: 0.0,
+                    bank_deg: 0.0,
+                    yaw_deg,
+                    alpha_deg: 0.0,
+                    target_dir: fwd_horiz,
+                    on_ground_align: true,
+                },
+            ];
         }
         "reentry" => {
             if j["gravity"] == J::Null && bodies.is_empty() {
@@ -713,8 +839,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             }
             let speed0 = j["entry_speed_m_s"].opt_f(280.0)?;
             let angle_rad = j["entry_angle_deg"].opt_f(14.0)?.to_radians();
-            let yaw_rad = j["yaw_deg"].opt_f(-35.0)?.to_radians();
-            let horiz = V(-yaw_rad.sin(), 0.0, -yaw_rad.cos()).unit();
+            let horiz = axes.heading(j["yaw_deg"].opt_f(-35.0)?);
             let vel_dir = (horiz * angle_rad.cos() - V::Y * angle_rad.sin()).unit();
             if j["pos"] == J::Null {
                 initial.pos = V(-horiz.0 * 90.0, 22.0, -horiz.2 * 90.0);
@@ -724,64 +849,64 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             }
             let alpha_deg = j["alpha_deg"].opt_f(32.0)?;
             let bank_deg = j["bank_deg"].opt_f(16.0)?;
-            if j["rot_deg"] == J::Null {
-                let nose = (vel_dir + V::Y * alpha_deg.to_radians()).unit();
-                initial.q = axes.quat_from_world_dir(nose, V::Y, bank_deg.to_radians());
-            }
-            if commands.is_empty() {
-                commands = vec![
-                    CommandKey {
-                        t: 0.0,
-                        throttle: 0.0,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::VelocityAlpha,
-                        pitch_deg: 0.0,
-                        bank_deg,
-                        yaw_deg: 0.0,
-                        alpha_deg,
-                        target_dir: V(0.0, 0.0, -1.0),
-                        on_ground_align: false,
-                    },
-                    CommandKey {
-                        t: duration_s * 0.65,
-                        throttle: 0.0,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::VelocityAlpha,
-                        pitch_deg: 0.0,
-                        bank_deg: -bank_deg * 0.6,
-                        yaw_deg: 0.0,
-                        alpha_deg: alpha_deg * 0.78,
-                        target_dir: V(0.0, 0.0, -1.0),
-                        on_ground_align: false,
-                    },
-                    CommandKey {
-                        t: duration_s,
-                        throttle: 0.0,
-                        brake: 0.0,
-                        force_local: V::default(),
-                        force_world: V::default(),
-                        torque_local: V::default(),
-                        attitude_mode: AttitudeMode::VelocityAlpha,
-                        pitch_deg: 0.0,
-                        bank_deg: 0.0,
-                        yaw_deg: 0.0,
-                        alpha_deg: alpha_deg * 0.55,
-                        target_dir: V(0.0, 0.0, -1.0),
-                        on_ground_align: false,
-                    },
-                ];
-            }
+            // retrograde: heat shield first, the same program about the reversed velocity.
+            let attitude_mode = if opt_flag(j, "retrograde", false)? {
+                AttitudeMode::RetroAlpha
+            } else {
+                AttitudeMode::VelocityAlpha
+            };
+            commands = vec![
+                CommandKey {
+                    t: 0.0,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode,
+                    pitch_deg: 0.0,
+                    bank_deg,
+                    yaw_deg: 0.0,
+                    alpha_deg,
+                    target_dir: V(0.0, 0.0, -1.0),
+                    on_ground_align: false,
+                },
+                CommandKey {
+                    t: duration_s * 0.65,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode,
+                    pitch_deg: 0.0,
+                    bank_deg: -bank_deg * 0.6,
+                    yaw_deg: 0.0,
+                    alpha_deg: alpha_deg * 0.78,
+                    target_dir: V(0.0, 0.0, -1.0),
+                    on_ground_align: false,
+                },
+                CommandKey {
+                    t: duration_s,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    force_local: V::default(),
+                    force_world: V::default(),
+                    torque_local: V::default(),
+                    attitude_mode,
+                    pitch_deg: 0.0,
+                    bank_deg: 0.0,
+                    yaw_deg: 0.0,
+                    alpha_deg: alpha_deg * 0.55,
+                    target_dir: V(0.0, 0.0, -1.0),
+                    on_ground_align: false,
+                },
+            ];
         }
         other => return fail(&format!("unknown 6dof kind '{other}'")),
     }
 
-    Ok(SolverConfig {
+    let mut cfg = SolverConfig {
         duration_s,
         dry_mass,
         burn_rate,
@@ -797,27 +922,26 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
         axes,
         commands,
         initial,
-    })
+    };
+    // A preset kind starts at the attitude its first command aims at (orbital: prograde when that
+    // key does not aim), so the solve opens without a turn; rot_deg overrides it.
+    if kind != "free_6dof" && j["rot_deg"] == J::Null {
+        let mut first = eval_command(&cfg.commands, 0.0);
+        if matches!(first.attitude_mode, AttitudeMode::Free | AttitudeMode::Hold) {
+            first.attitude_mode = AttitudeMode::Prograde;
+        }
+        let s = cfg.initial;
+        let grounded = ground_pen(&cfg, s.pos).is_some();
+        if let Some(q) = attitude_target(&cfg, &first, s.pos, s.vel, s.q, grounded) {
+            cfg.initial.q = q;
+        }
+    }
+    Ok(cfg)
 }
 
+/// Command at `t` from non-empty keys: numbers and vectors ease (smoothstep) between keys, target_dir
+/// turning along the great circle; `attitude_mode` and `on_ground_align` switch at the next key's time.
 fn eval_command(keys: &[CommandKey], t: f64) -> CommandKey {
-    if keys.is_empty() {
-        return CommandKey {
-            t,
-            throttle: 0.0,
-            brake: 0.0,
-            force_local: V::default(),
-            force_world: V::default(),
-            torque_local: V::default(),
-            attitude_mode: AttitudeMode::Free,
-            pitch_deg: 0.0,
-            bank_deg: 0.0,
-            yaw_deg: 0.0,
-            alpha_deg: 0.0,
-            target_dir: V(0.0, 0.0, -1.0),
-            on_ground_align: false,
-        };
-    }
     if t <= keys[0].t {
         return keys[0].clone();
     }
@@ -838,19 +962,15 @@ fn eval_command(keys: &[CommandKey], t: f64) -> CommandKey {
         force_local: a.force_local.lerp(b.force_local, s),
         force_world: a.force_world.lerp(b.force_world, s),
         torque_local: a.torque_local.lerp(b.torque_local, s),
-        attitude_mode: if u < 0.5 {
-            a.attitude_mode
-        } else {
-            b.attitude_mode
-        },
+        attitude_mode: a.attitude_mode,
         pitch_deg: lerp_f(a.pitch_deg, b.pitch_deg),
         bank_deg: lerp_f(a.bank_deg, b.bank_deg),
         yaw_deg: lerp_f(a.yaw_deg, b.yaw_deg),
         alpha_deg: lerp_f(a.alpha_deg, b.alpha_deg),
-        target_dir: a.target_dir.lerp(b.target_dir, s).unit(),
-        on_ground_align: a.on_ground_align && b.on_ground_align
-            || (a.on_ground_align && u < 0.5)
-            || (b.on_ground_align && u >= 0.5),
+        target_dir: Q::default()
+            .slerp(Q::arc(a.target_dir, b.target_dir), s)
+            .rot(a.target_dir.unit()),
+        on_ground_align: a.on_ground_align,
     }
 }
 
@@ -878,65 +998,72 @@ fn atmo_density(cfg: &SolverConfig, pos: V) -> f64 {
     rho
 }
 
-fn target_quat(cfg: &SolverConfig, st: &State6, cmd: &CommandKey, on_ground: bool) -> Option<Q> {
-    let up_ref = if let Some(b) = cfg.bodies.first() {
-        let r = st.pos - b.pos;
-        if r.len() > 1e-4 { r.unit() } else { V::Y }
-    } else {
-        V::Y
+/// Depth of the gear below `ground_y`, if it touches.
+fn ground_pen(cfg: &SolverConfig, pos: V) -> Option<f64> {
+    let gy = cfg.ground.y?;
+    let pen = gy - (pos.1 - cfg.ground.gear_height);
+    (pen > 0.0).then_some(pen)
+}
+
+/// The attitude `cmd` aims the body at in state (`pos`, `vel`, attitude `q`); `None` = free (no
+/// control torque). The nose (forward_axis) goes where the mode points and the body up toward up_ref
+/// (away from gravity_bodies[0], else +Y), rolled by bank_deg about the nose; a nose along that up has
+/// no roll reference, so the body turns onto it by the shortest arc from `q`. A velocity mode under
+/// MIN_AIM_SPEED, normal on a radial velocity and a zero target_dir aim nowhere: they hold `q`.
+fn attitude_target(
+    cfg: &SolverConfig,
+    cmd: &CommandKey,
+    pos: V,
+    vel: V,
+    q: Q,
+    on_ground: bool,
+) -> Option<Q> {
+    use AttitudeMode::*;
+    let up_ref = match cfg.bodies.first() {
+        Some(b) if (pos - b.pos).len() > 1e-4 => (pos - b.pos).unit(),
+        _ => V::Y,
     };
-    let bank = cmd.bank_deg.to_radians();
-    match cmd.attitude_mode {
-        AttitudeMode::Free => None,
-        AttitudeMode::Prograde => {
-            if st.vel.len() > 0.25 {
-                Some(cfg.axes.quat_from_world_dir(st.vel, up_ref, bank))
-            } else {
-                None
-            }
-        }
-        AttitudeMode::Retrograde => {
-            if st.vel.len() > 0.25 {
-                Some(cfg.axes.quat_from_world_dir(-st.vel, up_ref, bank))
-            } else {
-                None
-            }
-        }
-        AttitudeMode::VelocityAlpha => {
-            let vdir = if st.vel.len() > 0.5 {
-                st.vel.unit()
-            } else {
-                st.q.rot(cfg.axes.fwd)
-            };
-            let right_h = vdir.cross(up_ref);
-            let up_perp = if right_h.len() > 1e-5 {
-                right_h.unit().cross(vdir).unit()
-            } else {
-                up_ref
-            };
-            let ar = cmd.alpha_deg.to_radians();
-            let nose = (vdir * ar.cos() + up_perp * ar.sin()).unit();
-            Some(cfg.axes.quat_from_world_dir(nose, up_ref, bank))
-        }
-        AttitudeMode::Horizon => {
-            let yr = cmd.yaw_deg.to_radians();
+    let v = (vel.len() >= MIN_AIM_SPEED).then(|| vel.unit());
+    // `line` pitched alpha_deg up, toward up_ref.
+    let tilted = |line: V| {
+        let right = line.cross(up_ref);
+        let up = if right.len() > 1e-5 {
+            right.unit().cross(line).unit()
+        } else {
+            up_ref
+        };
+        let a = cmd.alpha_deg.to_radians();
+        line * a.cos() + up * a.sin()
+    };
+    let (nose, up) = match (cmd.attitude_mode, v) {
+        (Free, _) => return None,
+        (Prograde, Some(v)) => (v, up_ref),
+        (Retrograde, Some(v)) => (-v, up_ref),
+        (VelocityAlpha, Some(v)) => (tilted(v), up_ref),
+        (RetroAlpha, Some(v)) => (tilted(-v), up_ref),
+        (Radial, _) => (up_ref, up_ref),
+        (Normal, Some(v)) if up_ref.cross(v).len() > 1e-6 => (up_ref.cross(v).unit(), up_ref),
+        (Horizon, _) => {
+            let pr = cmd.pitch_deg.to_radians();
             let pr = if on_ground && cmd.on_ground_align {
-                cmd.pitch_deg.to_radians().max(0.0)
+                pr.max(0.0)
             } else {
-                cmd.pitch_deg.to_radians()
+                pr
             };
-            let horiz = V(-yr.sin(), 0.0, -yr.cos()).unit();
-            let nose = (horiz * pr.cos() + V::Y * pr.sin()).unit();
-            Some(cfg.axes.quat_from_world_dir(nose, V::Y, bank))
+            let h = cfg.axes.heading(cmd.yaw_deg);
+            (h * pr.cos() + V::Y * pr.sin(), V::Y)
         }
-        AttitudeMode::TargetDir => {
-            if cmd.target_dir.len() > 1e-6 {
-                Some(cfg.axes.quat_from_world_dir(cmd.target_dir, up_ref, bank))
-            } else {
-                None
-            }
+        (TargetDir, _) if cmd.target_dir.len() > 1e-6 => (cmd.target_dir.unit(), up_ref),
+        (Hold | Prograde | Retrograde | VelocityAlpha | RetroAlpha | Normal | TargetDir, _) => {
+            return Some(q);
         }
-    }
+    };
+    Some(if nose.cross(up).len() > 1e-6 {
+        cfg.axes
+            .quat_from_world_dir(nose, up, cmd.bank_deg.to_radians())
+    } else {
+        Q::arc(q.rot(cfg.axes.fwd), nose) * q
+    })
 }
 
 fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
@@ -951,8 +1078,10 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
         f_world = f_world - r * (body.mu * m / (dist * dist * dist));
     }
 
-    // 2. Engine thrust + omnidirectional local/world forces (reverser clamped smoothly near zero ground speed)
-    let mut throttle_eff = cmd.throttle;
+    // 2. Engine thrust + omnidirectional local/world forces (reverser clamped smoothly near zero ground speed).
+    // With burn_rate > 0 the engine stops once the propellant (mass above dry_mass) is gone.
+    let fueled = cfg.burn_rate <= 0.0 || st.mass > cfg.dry_mass;
+    let mut throttle_eff = if fueled { cmd.throttle } else { 0.0 };
     if throttle_eff < 0.0 && cfg.ground.y.is_some() {
         let f_rot = st.q.rot(cfg.axes.fwd);
         let fwd_xz = V(f_rot.0, 0.0, f_rot.2);
@@ -967,15 +1096,8 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
     f_world = f_world + st.q.rot(thrust_local) + cmd.force_world;
 
     // Ground contact check before aero so spoilers can dump wing lift on weight-on-wheels
-    let mut on_ground = false;
-    let mut ground_pen = 0.0;
-    if let Some(gy) = cfg.ground.y {
-        let bottom_y = st.pos.1 - cfg.ground.gear_height;
-        if bottom_y < gy {
-            on_ground = true;
-            ground_pen = gy - bottom_y;
-        }
-    }
+    let gear_pen = ground_pen(cfg, st.pos);
+    let on_ground = gear_pen.is_some();
 
     // 3. Aerodynamics (lift, drag, side force, dynamic damping, Sutton-Graves heat flux)
     let rho = atmo_density(cfg, st.pos);
@@ -1037,8 +1159,8 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
     }
 
     // 4. Ground / Runway tricycle gear spring-damper contact & rolling/cornering traction
-    if on_ground {
-        let fn_y = (cfg.ground.k_gear * ground_pen - cfg.ground.c_gear * st.vel.1).max(0.0);
+    if let Some(pen) = gear_pen {
+        let fn_y = (cfg.ground.k_gear * pen - cfg.ground.c_gear * st.vel.1).max(0.0);
         f_world.1 += fn_y;
 
         let f_rot = st.q.rot(cfg.axes.fwd);
@@ -1060,15 +1182,31 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
             - fwd_xz * ((v_fwd / 0.15).tanh() * long_mag);
     }
 
-    // 5. Physical PD attitude control torque (integrated via inertia, never snapping orientation)
-    if let Some(q_tgt) = target_quat(cfg, &st, &cmd, on_ground) {
+    // 5. Physical PD attitude control torque (integrated via inertia, never snapping orientation).
+    // The D term damps the rate relative to the aim's own turn, the same aim AIM_RATE_DT later along
+    // the current motion, so an aim that keeps turning (orbit, curved path) is tracked without lag.
+    if let Some(q_tgt) = attitude_target(cfg, &cmd, st.pos, st.vel, st.q, on_ground) {
+        let h = AIM_RATE_DT;
+        let ahead = attitude_target(
+            cfg,
+            &cmd,
+            st.pos + st.vel * h,
+            st.vel + f_world * (h / m),
+            st.q,
+            on_ground,
+        )
+        .unwrap_or(q_tgt);
+        let turn = ahead * q_tgt.inv();
+        let turn_sign = if turn.1 >= 0.0 { 2.0 } else { -2.0 };
+        let aim_rate = st.q.inv().rot(turn.0 * (turn_sign / h));
         let q_err = st.q.inv() * q_tgt;
         let sign = if q_err.1 >= 0.0 { 2.0 } else { -2.0 };
         let err_vec = q_err.0 * sign;
+        let w = st.omega - aim_rate;
         let raw_tau = V(
-            cfg.kp_att.0 * err_vec.0 - cfg.kd_att.0 * st.omega.0,
-            cfg.kp_att.1 * err_vec.1 - cfg.kd_att.1 * st.omega.1,
-            cfg.kp_att.2 * err_vec.2 - cfg.kd_att.2 * st.omega.2,
+            cfg.kp_att.0 * err_vec.0 - cfg.kd_att.0 * w.0,
+            cfg.kp_att.1 * err_vec.1 - cfg.kd_att.1 * w.1,
+            cfg.kp_att.2 * err_vec.2 - cfg.kd_att.2 * w.2,
         );
         tau_body = tau_body
             + V(
@@ -1092,8 +1230,9 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
     );
     let dq_raw = st.q * Q(st.omega, 0.0);
     let dq = Q(dq_raw.0 * 0.5, dq_raw.1 * 0.5);
-    let dmass = if st.mass > cfg.dry_mass {
-        -cfg.burn_rate * cmd.throttle
+    // The reverser (negative throttle) burns propellant too.
+    let dmass = if fueled {
+        -cfg.burn_rate * cmd.throttle.abs()
     } else {
         0.0
     };
@@ -1111,7 +1250,33 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
     )
 }
 
+/// RK4 sub-steps per DT step so that h·λ <= 1 for the stiffest aero rate λ at this state: the
+/// drag/lift rate ρ·|v|·A·(cd + cl)/m (a light plate's drag time constant is shorter than DT) and the
+/// pitch/yaw spring sqrt(q̄·A·|cm|/I). Explicit RK4 diverges past h·λ ≈ 2.8.
+fn substeps(cfg: &SolverConfig, st: &State6) -> usize {
+    const MAX: f64 = 4096.0;
+    let rho = atmo_density(cfg, st.pos);
+    let a = &cfg.aero;
+    let v = (st.vel - a.wind).len();
+    let cl = a.cl0.abs() + a.cl_alpha.abs() * a.stall_rad;
+    let lin = rho * v * a.wing_area * (a.cd0 + a.k_ind * cl * cl + cl + a.cy_beta.abs())
+        / st.mass.max(1e-3);
+    // inertia about a body axis n of the diagonal tensor: pitch turns about `right`, yaw about `up`
+    let about =
+        |n: V| n.0 * n.0 * cfg.inertia.0 + n.1 * n.1 * cfg.inertia.1 + n.2 * n.2 * cfg.inertia.2;
+    let q = 0.5 * rho * v * v * a.wing_area;
+    let rot = (q * a.cm_alpha.abs() / about(cfg.axes.right))
+        .max(q * a.cn_beta.abs() / about(cfg.axes.up))
+        .sqrt();
+    // NaN (a diverged state) takes one step and is reported below
+    ((lin.max(rot) * DT).ceil().clamp(1.0, MAX) as usize).max(1)
+}
+
 pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> {
+    let t0 = j["t0"].opt_f(0.0)?;
+    if !t0.is_finite() || t0 < 0.0 {
+        return fail("6dof t0 must be a finite number >= 0");
+    }
     let cfg = build_config(j, fallback_duration_s)?;
     let steps = (cfg.duration_s / DT).ceil().max(1.0) as usize;
     let mut state = cfg.initial;
@@ -1166,29 +1331,50 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         if h <= 1e-12 {
             break;
         }
-        let s2 = State6::step_combine(state, k1, 0.5 * h);
-        let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * h);
-        let s3 = State6::step_combine(state, k2, 0.5 * h);
-        let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * h);
-        let s4 = State6::step_combine(state, k3, h);
-        let (k4, _, _) = eval_derivs(&cfg, s4, t + h);
+        let n = substeps(&cfg, &state);
+        let h = h / n as f64;
+        for i in 0..n {
+            let t = t + i as f64 * h;
+            let k1 = if i == 0 {
+                k1
+            } else {
+                eval_derivs(&cfg, state, t).0
+            };
+            let s2 = State6::step_combine(state, k1, 0.5 * h);
+            let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * h);
+            let s3 = State6::step_combine(state, k2, 0.5 * h);
+            let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * h);
+            let s4 = State6::step_combine(state, k3, h);
+            let (k4, _, _) = eval_derivs(&cfg, s4, t + h);
 
-        state = State6 {
-            pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
-            vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
-            q: Q(
-                state.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
-                state.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
-            )
-            .unit(),
-            omega: state.omega
-                + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
-            mass: (state.mass
-                + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
-                .max(cfg.dry_mass),
-        };
+            state = State6 {
+                pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
+                vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
+                q: Q(
+                    state.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
+                    state.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
+                )
+                .unit(),
+                omega: state.omega
+                    + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
+                mass: (state.mass
+                    + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
+                    .max(cfg.dry_mass),
+            };
+        }
     }
 
+    // O(1) on success; scans the samples only to name where a run diverged
+    let finite = |p: V, q: Q| p.a().into_iter().chain(q.a()).all(f64::is_finite);
+    if !(finite(state.pos, state.q) && state.vel.a().into_iter().all(f64::is_finite)) {
+        let t = samples
+            .iter()
+            .find(|(_, tr)| !finite(tr.t, tr.q))
+            .map_or(cfg.duration_s, |(t, _)| *t);
+        return fail(&format!(
+            "6dof trajectory became non-finite at t = {t} s: the fixed 1/120 s RK4 step cannot follow it (an orbit period below about 0.02 s, or a force past f64 range)"
+        ));
+    }
     let fps = qa_fps.max(1.0);
     let n_frames = (cfg.duration_s * fps).round().max(1.0) as usize + 1;
     let frame_pts: Vec<V> = (0..n_frames)
@@ -1201,6 +1387,8 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         })
         .collect();
     let arc = analyze_trajectory(&frame_pts, fps, &BTreeSet::new());
+    let bodies: Vec<(V, f64)> = cfg.bodies.iter().map(|b| (b.pos, b.radius)).collect();
+    let passes = body_passes(samples.iter().map(|(t, tr)| (*t, tr.t)), &bodies);
 
     let mut report = obj([
         ("kind", st(j["kind"].s().unwrap_or("free_6dof"))),
@@ -1213,6 +1401,11 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         ("peak_g", J::Num(peak_g)),
         ("peak_heat_flux", J::Num(peak_heat_flux)),
         ("arc_qa", arc.to_json()),
+        ("attitude", super::attitude(samples.iter().map(|(t, tr)| (t0 + t, tr.q)))),
+        (
+            "bodies",
+            arr(passes.iter().enumerate().map(|(i, p)| p.to_json(i, t0))),
+        ),
     ]);
     if let Some(ls) = liftoff_s {
         report["liftoff_s"] = J::Num(ls);
@@ -1224,11 +1417,13 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
     }
 
     Ok(Trajectory6Dof {
+        t0,
         duration_s: cfg.duration_s,
         samples,
         bounds_min: bmin,
         bounds_max: bmax,
         report,
+        bodies: passes,
     })
 }
 
@@ -1257,10 +1452,40 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert!(max_err < 1e-3, "orbit radius drift {max_err}");
         assert_eq!(traj.report["arc_qa"]["kink_count"].u()?, 0);
+        // the 47 m orbit clears the radius-36 body by 11 m all the way round
+        let body = &traj.report["bodies"].items()?[0];
+        assert!(
+            (body["min_altitude_m"].f()? - 11.0).abs() < 0.1,
+            "{}",
+            body.dump()
+        );
+        assert_eq!(body["impact_t_s"], J::Null);
+        assert!(traj.warnings("orbiter").is_empty());
         // Full 360 orbit ends close to initial position.
         let p0 = traj.samples.first().unwrap().1.t;
         let p1 = traj.samples.last().unwrap().1.t;
         assert!((p1 - p0).len() < 1.5, "start {:?} vs end {:?}", p0, p1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_into_a_gravity_body_is_reported_and_warned() -> R<()> {
+        // Thrown at the radius-5 body from 20 m out at 30 m/s: it is below the surface within 0.5 s.
+        let spec = parse(
+            br#"{"kind": "free_6dof", "duration_s": 1, "t0": 2, "pos": [20, 0, 0], "vel": [-30, 0, 0],
+            "gravity_bodies": [{"pos": [0, 0, 0], "mu": 1000, "radius": 5}]}"#,
+        )?;
+        let traj = solve(&spec, 24.0, 1.0)?;
+        let body = &traj.report["bodies"].items()?[0];
+        assert!(body["min_altitude_m"].f()? < 0.);
+        // times are on the actor clock: t0 + solve time
+        let impact = body["impact_t_s"].f()?;
+        assert!(impact > 2.0 && impact < 2.5, "{impact}");
+        let warnings = traj.warnings("actor 'rock' motion_6dof");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with(
+            "actor 'rock' motion_6dof: the track goes below the surface of body 0 (radius 5 m)"
+        ));
         Ok(())
     }
 
@@ -1330,6 +1555,250 @@ mod tests {
         assert!(v1 < v0 * 0.75, "expected drag deceleration: {v0} -> {v1}");
         assert!(traj.report["peak_heat_flux"].f()? > 100.0);
         assert!(!traj.report["arc_qa"]["robotic_linear"].flag()?);
+        Ok(())
+    }
+
+    #[test]
+    fn commands_keep_omitted_fields_and_switch_mode_at_the_key_time() -> R<()> {
+        let spec = parse(
+            br#"{"kind": "free_6dof", "duration_s": 4.0, "mass": 100.0, "commands": [
+                {"t": 0.0, "throttle": 1.0, "attitude_mode": "target_dir", "target_dir": [1.0, 0.0, 0.0]},
+                {"t": 2.0, "attitude_mode": "free"}
+            ]}"#,
+        )?;
+        let cfg = build_config(&spec, 4.0)?;
+        let before = eval_command(&cfg.commands, 1.99);
+        let after = eval_command(&cfg.commands, 2.0);
+        assert_eq!(before.attitude_mode, AttitudeMode::TargetDir);
+        assert_eq!(after.attitude_mode, AttitudeMode::Free);
+        assert_eq!((before.throttle, after.throttle), (1.0, 1.0));
+        assert!((after.target_dir - V(1.0, 0.0, 0.0)).len() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn top_level_attitude_mode_steers_free_6dof() -> R<()> {
+        let spec = parse(
+            br#"{"kind": "free_6dof", "duration_s": 4.0, "mass": 100.0,
+                "attitude_mode": "target_dir", "target_dir": [1.0, 0.0, 0.0]}"#,
+        )?;
+        let nose = solve(&spec, 24.0, 4.0)?
+            .sample(4.0)
+            .q
+            .rot(V(0.0, 0.0, -1.0));
+        assert!(nose.dot(V(1.0, 0.0, 0.0)) > 0.99, "nose {nose:?}");
+        Ok(())
+    }
+
+    fn angle_deg(a: V, b: V) -> f64 {
+        (a.dot(b) / (a.len() * b.len()))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees()
+    }
+
+    #[test]
+    fn velocity_modes_settle_at_their_angle_to_a_straight_velocity() -> R<()> {
+        // Coasting along +X with the nose starting 90 deg off; every mode has settled by t = 4 s.
+        for (mode, extra, speed, want) in [
+            ("prograde", "", 10.0, 0.0),
+            ("retrograde", "", 10.0, 180.0),
+            // slow but moving still aims (under 0.25 m/s it used to get no torque at all)
+            ("retrograde", "", 0.2, 180.0),
+            ("velocity_alpha", r#", "alpha_deg": 20"#, 10.0, 20.0),
+            ("retrograde", r#", "forward_axis": "+y""#, 10.0, 180.0),
+        ] {
+            let json = format!(
+                r#"{{"duration_s": 4, "mass": 100, "vel": [{speed}, 0, 0], "attitude_mode": "{mode}"{extra}}}"#
+            );
+            let spec = parse(json.as_bytes())?;
+            let fwd = forward_axis(spec["forward_axis"].s().unwrap_or("-z"))?;
+            let nose = solve(&spec, 24.0, 4.0)?.sample(4.0).q.rot(fwd);
+            let got = angle_deg(nose, V(1.0, 0.0, 0.0));
+            assert!((got - want).abs() < 0.5, "{json}: {got} deg");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hold_stops_the_spin_and_a_body_at_rest_keeps_its_attitude() -> R<()> {
+        // kd_att damps 30 deg/s about Y with rate 6.5/s: still by t = 3.5 s.
+        let spin = parse(
+            br#"{"duration_s": 4, "mass": 100, "omega_deg_s": [0, 30, 0], "attitude_mode": "hold"}"#,
+        )?;
+        let traj = solve(&spin, 24.0, 4.0)?;
+        let nose = |t: f64| traj.sample(t).q.rot(V(0.0, 0.0, -1.0));
+        assert!(angle_deg(nose(3.5), nose(4.0)) < 0.01);
+        // At rest the velocity has no direction: retrograde holds the rot_deg attitude.
+        let rest = parse(
+            br#"{"duration_s": 2, "mass": 100, "rot_deg": [0, 30, 0], "attitude_mode": "retrograde"}"#,
+        )?;
+        let q0 = Q::from_euler_zyx_deg(V(0.0, 30.0, 0.0));
+        assert!(solve(&rest, 24.0, 2.0)?.sample(2.0).q.dot(q0).abs() > 1.0 - 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn orbit_modes_track_the_turning_aim_without_lag() -> R<()> {
+        // 47 m circular orbit, period 12.5 s: every aim turns at 29 deg/s, which a plain PD trails by
+        // kd/kp * rate (about 14 deg). Once the start transient has decayed the nose holds within 1 deg.
+        for mode in ["prograde", "retrograde", "radial", "normal"] {
+            let json = format!(
+                r#"{{"kind": "orbital", "duration_s": 12.5, "orbit_radius": 47, "orbit_period_s": 12.5, "attitude_mode": "{mode}"}}"#
+            );
+            let traj = solve(&parse(json.as_bytes())?, 24.0, 12.5)?;
+            for i in 0..=16 {
+                let t = 4.0 + 0.5 * i as f64;
+                let r = traj.sample(t).t;
+                let v = traj.sample(t + DT).t - traj.sample(t - DT).t;
+                let want = match mode {
+                    "prograde" => v,
+                    "retrograde" => -v,
+                    "radial" => r,
+                    _ => r.cross(v),
+                };
+                let got = angle_deg(traj.sample(t).q.rot(V(0.0, 0.0, -1.0)), want);
+                assert!(got < 1.0, "{mode} at t={t}: {got} deg off");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preset_kinds_start_at_their_first_aim() -> R<()> {
+        for (json, want) in [
+            (r#"{"kind": "reentry", "duration_s": 9.5}"#, 32.0),
+            (r#"{"kind": "reentry", "duration_s": 9.5, "retrograde": true}"#, 148.0),
+            (r#"{"kind": "orbital", "duration_s": 12.5, "attitude_mode": "retrograde"}"#, 180.0),
+            (r#"{"kind": "glideslope_landing", "duration_s": 10.5}"#, 4.5),
+        ] {
+            let cfg = build_config(&parse(json.as_bytes())?, 10.0)?;
+            let got = angle_deg(cfg.initial.q.rot(cfg.axes.fwd), cfg.initial.vel);
+            assert!((got - want).abs() < 1e-4, "{json}: {got} deg");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retrograde_reentry_never_turns_round() -> R<()> {
+        // Heat shield first: the nose stays alpha_deg (32 -> 17.6) above the reversed velocity.
+        let spec = parse(br#"{"kind": "reentry", "duration_s": 9.5, "retrograde": true}"#)?;
+        let traj = solve(&spec, 24.0, 9.5)?;
+        for w in traj.samples.windows(2) {
+            let nose = w[0].1.q.rot(V(0.0, 0.0, -1.0));
+            let angle = angle_deg(nose, w[1].1.t - w[0].1.t);
+            assert!(angle > 120.0, "t={}: {angle} deg", w[0].0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn horizon_yaw_is_a_held_heading_from_the_authored_nose() -> R<()> {
+        // yaw_deg turns forward_axis about +Y like rot_deg's Y (yaw 0 keeps the authored heading,
+        // QA #AQ saw a +x nose swing about 90 deg onto -Z). It is a target: thrust and gravity move
+        // the body while the nose holds it, settled well inside 0.5 deg from t = 3 s.
+        for (axis, fwd) in [
+            ("-z", V(0.0, 0.0, -1.0)),
+            ("+x", V(1.0, 0.0, 0.0)),
+            ("+z", V(0.0, 0.0, 1.0)),
+        ] {
+            let json = format!(
+                r#"{{"duration_s": 8, "mass": 100, "forward_axis": "{axis}", "gravity": [0, -9.81, 0],
+                "attitude_mode": "horizon", "yaw_deg": 30, "commands": [{{"t": 0, "throttle": 0.3}}]}}"#
+            );
+            let traj = solve(&parse(json.as_bytes())?, 24.0, 8.0)?;
+            let want = Q::from_euler_zyx_deg(V(0.0, 30.0, 0.0)).rot(fwd);
+            for i in 0..=10 {
+                let t = 3.0 + 0.5 * i as f64;
+                let got = angle_deg(traj.sample(t).q.rot(fwd), want);
+                assert!(got < 0.5, "forward_axis {axis} at t={t}: {got} deg off yaw 30");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_dir_turns_between_opposite_keys() -> R<()> {
+        let spec = parse(
+            br#"{"duration_s": 4, "commands": [
+                {"t": 0, "attitude_mode": "target_dir", "target_dir": [1, 0, 0]},
+                {"t": 2, "target_dir": [-1, 0, 0]}]}"#,
+        )?;
+        let cfg = build_config(&spec, 4.0)?;
+        for t in [0.5, 1.0, 1.5] {
+            let d = eval_command(&cfg.commands, t).target_dir;
+            assert!((d.len() - 1.0).abs() < 1e-9, "t={t}: {d:?}");
+        }
+        // halfway through the ease it points 90 deg from both keys
+        let mid = eval_command(&cfg.commands, 1.0).target_dir;
+        assert!(mid.0.abs() < 1e-9, "{mid:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn fields_the_kind_does_not_read_are_rejected() -> R<()> {
+        for (json, needle) in [
+            (
+                r#"{"kind": "free_6dof", "vr_m_s": 40}"#,
+                "ignores field 'vr_m_s'",
+            ),
+            (
+                r#"{"kind": "glideslope_landing", "bank_deg": 5}"#,
+                "ignores field 'bank_deg'",
+            ),
+            (
+                r#"{"kind": "runway_takeoff", "attitude_mode": "free"}"#,
+                "ignores field 'attitude_mode'",
+            ),
+            (
+                r#"{"kind": "runway_takeoff", "commands": [{"t": 0, "throttle": 1}]}"#,
+                "does not take commands",
+            ),
+            (
+                r#"{"kind": "orbital", "body_pos": [0, 0, 0], "gravity_bodies": [{"mu": 1000, "radius": 5}]}"#,
+                "ignores body_pos",
+            ),
+        ] {
+            let e = build_config(&parse(json.as_bytes())?, 4.0)
+                .err()
+                .expect(needle)
+                .to_string();
+            assert!(e.contains(needle), "{e}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duration_is_limited_by_working_memory_not_a_fixed_cap() -> R<()> {
+        assert!(build_config(&parse(br#"{"duration_s": 601}"#)?, 4.0).is_ok());
+        let e = build_config(&parse(br#"{"duration_s": 1000000000}"#)?, 4.0)
+            .err()
+            .expect("over budget")
+            .to_string();
+        assert!(e.contains("working-memory budget"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn t0_delays_the_solve() -> R<()> {
+        let spec = parse(br#"{"t0": 2.0, "duration_s": 2.0, "vel": [1.0, 0.0, 0.0]}"#)?;
+        let traj = solve(&spec, 24.0, 2.0)?;
+        assert!(traj.sample(1.0).t.len() < 1e-12);
+        assert!((traj.sample(3.0).t.0 - 1.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn thrust_stops_when_the_propellant_is_gone() -> R<()> {
+        // 10 kg of propellant at 1 kg/s: the engine runs 10 s, then the body coasts.
+        let spec = parse(
+            br#"{"duration_s": 20.0, "mass": 100.0, "dry_mass": 90.0, "burn_rate": 1.0,
+                "commands": [{"t": 0.0, "throttle": 1.0}]}"#,
+        )?;
+        let traj = solve(&spec, 24.0, 20.0)?;
+        let speed = |t: f64| (traj.sample(t + 1.0).t - traj.sample(t).t).len();
+        assert!(speed(5.0) > 0.0 && speed(12.0) > speed(5.0));
+        assert!((speed(17.0) - speed(12.0)).abs() < 1e-6 * speed(12.0));
         Ok(())
     }
 

@@ -298,6 +298,8 @@ pub(super) struct GeometryScan {
     pub(super) col_cfg: MeshCollisionConfig,
     pub(super) mesh_pen_aggs: Vec<PairAggregate>,
     pub(super) grip_summaries: Vec<crate::grip_qa::GripConstraintSummary>,
+    /// the checks behind grip_summaries, same order
+    pub(super) grip_specs: Vec<crate::grip_qa::GripSpec>,
 }
 
 /// Single-pass skinned-mesh geometry + BVH penetration + hand-prop grip evaluation
@@ -312,11 +314,15 @@ pub(super) fn scan_geometry(
     let grip_set =
         crate::grip_qa::GripConstraintSet::parse(m, j, &s.rig, worlds, s.unit_scale_to_cm)?;
     let col_cfg = MeshCollisionConfig::from_job(j, s.unit_scale_to_cm);
-    let baseline_world = col_cfg
-        .baseline_frame
-        .and_then(|bf| worlds.get(bf))
-        .unwrap_or(&s.rest);
     let col_asset = if (col_cfg.enabled || !grip_set.specs.is_empty()) && !m.meshes.is_empty() {
+        let bind;
+        let baseline_world = match col_cfg.baseline_frame.and_then(|bf| worlds.get(bf)) {
+            Some(w) => w,
+            None => {
+                bind = bind_pose(m, &s.rest);
+                &bind
+            }
+        };
         Some(MeshCollisionAsset::build(
             m,
             &s.rig,
@@ -409,11 +415,73 @@ pub(super) fn scan_geometry(
     });
     let grip_summaries = grip_set.aggregate(&grip_per_frame);
     metrics.set("floor_penetration_cm", mesh_peak);
+    if col_cfg.enabled && col_asset.is_some() {
+        // deepest pair first; 0 when no pair goes past min_depth_cm
+        let deepest = mesh_pen_aggs.first().map_or(Peak::default(), |p| Peak {
+            value: p.max_depth_cm,
+            frame: p.peak_frame,
+        });
+        metrics.set("mesh_penetration_cm", deepest);
+    }
+    if !grip_set.specs.is_empty() {
+        // frames where a check is past its own tolerance, summed over the checks
+        let worst = grip_summaries.iter().max_by_key(|g| g.failed_frames.len());
+        metrics.set(
+            "grip_failed_frames",
+            Peak {
+                value: grip_summaries
+                    .iter()
+                    .map(|g| g.failed_frames.len())
+                    .sum::<usize>() as f64,
+                frame: worst.map_or(0, |g| g.peak_frame),
+            },
+        );
+    }
     Ok(GeometryScan {
         col_cfg,
         mesh_pen_aggs,
         grip_summaries,
+        grip_specs: grip_set.specs,
     })
+}
+
+/// The pose the skinned meshes were authored in, the reference for the overlap a model has before
+/// any animation. In it every skin joint has the same skinning matrix (joint world x inverse bind
+/// matrix), so skinning returns the authored vertices under one transform (an armature scale, say);
+/// that shared matrix is the one of the bound joint nearest the root. A rest pose that differs from
+/// it (an auto-rigged model) bends the mesh before any animation; joints whose rest already is the
+/// bind pose keep the rest matrix exactly.
+fn bind_pose(m: &Model, rest: &World) -> World {
+    let mut w = rest.clone();
+    let close = |a: M, b: M| {
+        let near = |u: V, v: V| (u - v).len() <= 1e-3 * (1. + v.len());
+        (0..3).all(|k| near(a.0[k], b.0[k])) && near(a.1, b.1)
+    };
+    let depth = |mut b: usize| {
+        let mut d = 0;
+        while let Some(p) = m.parent[b] {
+            (b, d) = (p, d + 1);
+        }
+        d
+    };
+    for mesh in &m.meshes {
+        let Some(&(root, root_ibm)) = mesh.binds.iter().min_by_key(|(b, _)| depth(*b)) else {
+            continue;
+        };
+        let shared = rest[root].mul(root_ibm);
+        for &(joint, ibm) in &mesh.binds {
+            let inv = M(
+                [V(1., 0., 0.), V::Y, V(0., 0., 1.)].map(|a| ibm.inv_dir(a)),
+                -ibm.inv_dir(ibm.1),
+            );
+            let bind = shared.mul(inv);
+            let finite = bind.0.iter().chain([&bind.1]).all(|v| v.len().is_finite());
+            if finite && !close(rest[joint].mul(ibm), shared) {
+                w[joint] = bind;
+            }
+        }
+    }
+    w
 }
 
 struct FrameGeoOut {

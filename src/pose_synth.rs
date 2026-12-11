@@ -1,12 +1,14 @@
 use crate::{
-    R, fail,
+    R,
+    body::{Body, turn_q},
+    fail,
     json::*,
-    kinematics::{axis, ik, pole_local, range, turn, vec3, weight},
+    kinematics::{ReachMiss, axis, ik, pole_local, reach_deficit, turn, vec3, weight},
     math::*,
-    model::{Model, World, side},
-    timeline::{ease, smoothstep},
+    model::{Model, World},
+    timeline::{ease_open, smoothstep},
 };
-use std::{collections::BTreeSet, f64::consts::PI};
+use std::f64::consts::PI;
 
 fn normal(s: &str) -> String {
     s.to_ascii_lowercase()
@@ -25,25 +27,18 @@ pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
     let (preset, amount) = if let Ok(s) = spec.s() {
         (s, None)
     } else if spec.items().is_ok() {
-        return ease(spec, u);
+        // a pose curve: Bezier y outside 0..1 overshoots the key
+        return ease_open(spec, u);
     } else {
         let p = spec["preset"].s()?;
         let amt = if spec["amount"] == J::Null {
             None
         } else {
-            let a = spec["amount"].f()?;
-            if !(0.0..=1.0).contains(&a) {
-                return fail("action curve amount must be in 0..=1");
-            }
-            Some(a)
+            Some(spec["amount"].f()?)
         };
         (p, amt)
     };
     match preset {
-        "linear" => Ok(u),
-        "hold" | "step" => Ok(if u >= 1.0 { 1.0 } else { 0.0 }),
-        "ease" | "ease_in_out" => ease(&st("ease_in_out"), u),
-        "ease_in" | "ease_out" => ease(&st(preset), u),
         "anticipation" => {
             let a = amount.unwrap_or(0.18);
             let base = smoothstep(u);
@@ -62,7 +57,9 @@ pub fn eval_action_curve(spec: &J, u: f64) -> R<f64> {
             let osc = a * (-4.0 * u).exp() * (2.5 * PI * u).sin() * (1.0 - u);
             Ok(base + osc)
         }
-        other => fail(&format!("unknown action curve '{other}'")),
+        // linear, hold/step, ease/smoothstep, ease_in/out/in_out: the curves every key array shares
+        other => crate::keys::curve(&st(other), u)
+            .map_err(|_| format!("unknown action curve '{other}'").into()),
     }
 }
 
@@ -81,202 +78,6 @@ pub fn slerp_unclamped(a: Q, b: Q, s: f64) -> Q {
     (a * Q(ax * sh, ch)).unit()
 }
 
-pub struct RigRoles {
-    pub root: Option<usize>,
-    pub pelvis: Option<usize>,
-    pub spine: Option<usize>,
-    pub chest: Option<usize>,
-    pub neck: Option<usize>,
-    pub head: Option<usize>,
-    pub arm_l: Option<[usize; 3]>,
-    pub arm_r: Option<[usize; 3]>,
-    pub shoulder_l: Option<usize>,
-    pub shoulder_r: Option<usize>,
-    pub leg_l: Option<[usize; 3]>,
-    pub leg_r: Option<[usize; 3]>,
-    pub lateral: V,
-    pub forward: V,
-}
-
-impl RigRoles {
-    pub fn resolve(m: &Model) -> Self {
-        let rest = m.world(&m.rest);
-        let skinned: BTreeSet<usize> = m
-            .meshes
-            .iter()
-            .flat_map(|mesh| mesh.binds.iter().map(|p| p.0))
-            .collect();
-        let ids: BTreeSet<usize> = if skinned.is_empty() {
-            (0..m.names.len()).collect()
-        } else {
-            skinned
-        };
-
-        let is_helper = |name: &str| {
-            let n = normal(name);
-            ["twist", "helper", "rollbone", "roll"]
-                .iter()
-                .any(|k| n.contains(k))
-        };
-
-        let is_descendant = |anc: usize, child: usize| -> bool {
-            anc != child
-                && std::iter::successors(m.parent[child], |&p| m.parent[p]).any(|p| p == anc)
-        };
-
-        let pick = |aliases: &[&str], hand: Option<bool>, anc: Option<usize>| -> Option<usize> {
-            let mut best: Option<(usize, usize, usize)> = None;
-            for &i in &ids {
-                if is_helper(&m.names[i]) {
-                    continue;
-                }
-                if hand.is_some() && side(&m.names[i]) != hand {
-                    continue;
-                }
-                if hand.is_none() && side(&m.names[i]).is_some() {
-                    continue;
-                }
-                if let Some(a) = anc
-                    && !is_descendant(a, i)
-                {
-                    continue;
-                }
-                let n = normal(&m.names[i]).replace("left", "").replace("right", "");
-                let rank = aliases.iter().position(|&k| {
-                    n == k
-                        || n == format!("{k}l")
-                        || n == format!("{k}r")
-                        || (k.len() >= 4 && n.contains(k))
-                });
-                if let Some(r) = rank {
-                    let cand = (r, n.len(), i);
-                    if best.is_none_or(|b| cand < b) {
-                        best = Some(cand);
-                    }
-                }
-            }
-            best.map(|x| x.2)
-        };
-
-        let pelvis = pick(&["pelvis", "hips", "pelv", "hip"], None, None);
-        let chest = pick(&["chest", "upperchest", "thorax", "spine2"], None, None);
-        let spine = pick(&["spine", "spine1", "waist", "abdomen"], None, None)
-            .filter(|&i| Some(i) != chest);
-        let neck = pick(&["neck"], None, None);
-        let head = pick(&["head", "skull"], None, None);
-
-        let root = pelvis
-            .and_then(|p| {
-                std::iter::successors(Some(p), |&i| m.parent[i])
-                    .filter(|&i| !ids.contains(&i) || i == p)
-                    .last()
-            })
-            .or_else(|| m.order.first().copied());
-
-        let resolve_chain = |left: bool, arm: bool| -> Option<[usize; 3]> {
-            let a = if arm {
-                pick(
-                    &["upperarm", "frontupper", "foreleg", "shoulder", "arm"],
-                    Some(left),
-                    None,
-                )?
-            } else {
-                pick(
-                    &["thigh", "upleg", "upperleg", "hindupper"],
-                    Some(left),
-                    None,
-                )?
-            };
-            let b = if arm {
-                pick(
-                    &["forearm", "lowerarm", "frontshin", "elbow"],
-                    Some(left),
-                    Some(a),
-                )?
-            } else {
-                pick(
-                    &["shin", "calf", "lowerleg", "hindshin", "knee"],
-                    Some(left),
-                    Some(a),
-                )?
-            };
-            let c = if arm {
-                pick(&["hand", "wrist", "frontpaw", "paw"], Some(left), Some(b))?
-            } else {
-                pick(&["foot", "ankle", "hindpaw", "paw"], Some(left), Some(b))?
-            };
-            Some([a, b, c])
-        };
-
-        let arm_l = resolve_chain(true, true);
-        let arm_r = resolve_chain(false, true);
-        let leg_l = resolve_chain(true, false);
-        let leg_r = resolve_chain(false, false);
-
-        let shoulder_l = pick(&["clavicle", "collar"], Some(true), None).or(arm_l.map(|c| c[0]));
-        let shoulder_r = pick(&["clavicle", "collar"], Some(false), None).or(arm_r.map(|c| c[0]));
-
-        let mut lateral = V::default();
-        for pair in [
-            (arm_l.map(|c| c[0]), arm_r.map(|c| c[0])),
-            (leg_l.map(|c| c[0]), leg_r.map(|c| c[0])),
-        ] {
-            if let (Some(l), Some(r)) = pair {
-                let d = rest[l].1 - rest[r].1;
-                let flat = V(d.0, 0.0, d.2);
-                if flat.len() > 1e-4 {
-                    lateral = flat.unit();
-                    break;
-                }
-            }
-        }
-        if lateral.len() < 0.9 {
-            lateral = V(1.0, 0.0, 0.0);
-        }
-        let forward = lateral.cross(V::Y).unit();
-
-        Self {
-            root,
-            pelvis,
-            spine,
-            chest,
-            neck,
-            head,
-            arm_l,
-            arm_r,
-            shoulder_l,
-            shoulder_r,
-            leg_l,
-            leg_r,
-            lateral,
-            forward,
-        }
-    }
-
-    fn chain_by_name(&self, m: &Model, name: &str) -> R<[usize; 3]> {
-        match name {
-            "arm.L" | "arm_l" => self.arm_l.ok_or_else(|| "arm.L chain not found".into()),
-            "arm.R" | "arm_r" => self.arm_r.ok_or_else(|| "arm.R chain not found".into()),
-            "leg.L" | "leg_l" | "hind_leg.L" => {
-                self.leg_l.ok_or_else(|| "leg.L chain not found".into())
-            }
-            "leg.R" | "leg_r" | "hind_leg.R" => {
-                self.leg_r.ok_or_else(|| "leg.R chain not found".into())
-            }
-            "front_leg.L" => self
-                .arm_l
-                .ok_or_else(|| "front_leg.L chain not found".into()),
-            "front_leg.R" => self
-                .arm_r
-                .ok_or_else(|| "front_leg.R chain not found".into()),
-            other => {
-                let _ = m;
-                fail(&format!("unknown IK chain preset '{other}'"))
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 struct IkGoalSpec {
     bones: [usize; 3],
@@ -287,9 +88,10 @@ struct IkGoalSpec {
     weight: f64,
 }
 
-fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
+/// Solves `g` in place and returns how far its goal lay out of the chain's reach (0 at weight 0).
+fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) -> f64 {
     if g.weight <= 0.0 {
-        return;
+        return 0.;
     }
     let [a, b, c] = g.bones;
     let w0 = m.world(pose);
@@ -310,6 +112,8 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
         }
     };
 
+    // the soft clamp keeps the solved chain just inside reach, so judge the goal before it
+    let mut deficit = reach_deficit(w0[a].1, w0[b].1, w0[c].1, g.goal);
     if g.tip_offset.len() <= 1e-8 {
         let target = clamp_goal(&w0, g.goal);
         ik(m, pose, g.bones, target, pole, true);
@@ -317,7 +121,9 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
         for _ in 0..4 {
             let w = m.world(pose);
             let cur_tip = w[c].pt(g.tip_offset);
-            let wrist_goal = clamp_goal(&w, g.goal - (cur_tip - w[c].1));
+            let raw = g.goal - (cur_tip - w[c].1);
+            deficit = reach_deficit(w[a].1, w[b].1, w[c].1, raw);
+            let wrist_goal = clamp_goal(&w, raw);
             ik(m, pose, g.bones, wrist_goal, pole, true);
             let w2 = m.world(pose);
             let tip_dir = w2[c].pt(g.tip_offset) - w2[c].1;
@@ -332,14 +138,25 @@ fn solve_ik_goal(m: &Model, pose: &mut [Tr], g: &IkGoalSpec) {
     for (&id, old_q) in g.bones.iter().zip(prev) {
         pose[id].q = old_q.slerp(pose[id].q, g.weight);
     }
+    deficit
 }
 
-fn parse_ik_spec(m: &Model, roles: &RigRoles, rest_world: &World, spec: &J) -> R<IkGoalSpec> {
+/// One `keyposes[].ik` goal posed on `pose`; `moved` is its `move_m` in model units; `path` is
+/// its request path.
+fn parse_ik_spec(
+    m: &Model,
+    body: &Body,
+    rest_world: &World,
+    pose: &[Tr],
+    moved: Option<V>,
+    spec: &J,
+    path: &str,
+) -> R<IkGoalSpec> {
     let bones = if let Ok(chain_name) = spec["chain"].s() {
         if spec["bones"] != J::Null {
             return fail("specify IK chain or bones once");
         }
-        roles.chain_by_name(m, chain_name)?
+        body.chain(m, chain_name, &format!("{path}.chain"))?
     } else {
         let ids = spec["bones"]
             .items()?
@@ -353,14 +170,19 @@ fn parse_ik_spec(m: &Model, roles: &RigRoles, rest_world: &World, spec: &J) -> R
         arr
     };
 
-    if (spec["target"] != J::Null) == (spec["offset"] != J::Null) {
-        return fail("keypose ik requires exactly one of target or offset");
+    let forms = usize::from(spec["target"] != J::Null)
+        + usize::from(spec["offset"] != J::Null)
+        + usize::from(moved.is_some());
+    if forms != 1 {
+        return fail(&format!(
+            "{path}: keypose ik requires exactly one of target, offset or move_m"
+        ));
     }
     let tip_offset = vec3(&spec["tip_offset"])?;
-    let goal = if spec["target"] != J::Null {
-        vec3(&spec["target"])?
-    } else {
-        rest_world[bones[2]].pt(tip_offset) + vec3(&spec["offset"])?
+    let goal = match moved {
+        Some(d) => m.world(pose)[bones[2]].pt(tip_offset) + d,
+        None if spec["target"] != J::Null => vec3(&spec["target"])?,
+        None => rest_world[bones[2]].pt(tip_offset) + vec3(&spec["offset"])?,
     };
 
     let local_pole = pole_local(spec)?;
@@ -369,14 +191,13 @@ fn parse_ik_spec(m: &Model, roles: &RigRoles, rest_world: &World, spec: &J) -> R
         let p = vec3(&spec["pole"])?;
         pole_parent.map_or(p, |pi| rest_world[pi].decomp().q.inv().rot(p))
     } else {
-        let is_leg = roles.leg_l == Some(bones)
-            || roles.leg_r == Some(bones)
+        let is_leg = body.legs.iter().flatten().any(|l| l.chain() == Some(bones))
             || normal(&m.names[bones[0]]).contains("thigh")
             || normal(&m.names[bones[0]]).contains("hind");
         let default_pole = if is_leg {
-            roles.forward
+            body.frame.front
         } else {
-            -roles.forward
+            -body.frame.front
         };
         pole_parent.map_or(default_pole, |pi| {
             rest_world[pi].decomp().q.inv().rot(default_pole)
@@ -408,12 +229,38 @@ pub(crate) fn turn_world_axes(
     turn(m, pose, &w, bone, q);
 }
 
+/// Moves `bone` by the model-space vector `d`.
+fn shift(m: &Model, pose: &mut [Tr], bone: usize, d: V) {
+    let w = m.world(pose);
+    pose[bone].t = pose[bone].t + m.parent[bone].map_or(d, |pi| w[pi].inv_dir(d));
+}
+
+/// `{fwd,right,up}` meters along `axes` = [front, right, up], in model units.
+fn along(v: &J, axes: [V; 3], per_m: f64) -> R<V> {
+    let mut out = V::default();
+    for (k, ax) in ["fwd", "right", "up"].into_iter().zip(axes) {
+        out = out + ax * (v[k].opt_f(0.)? * per_m);
+    }
+    Ok(out)
+}
+
+/// Turns `bones` root-most first, each by `ypr` / count about its parent's carried frame.
+fn turn_carried(m: &Model, body: &Body, pose: &mut [Tr], bones: &[usize], ypr: [f64; 3]) {
+    let share = 1. / bones.len() as f64;
+    for &b in bones {
+        let w = m.world(pose);
+        let f = &body.frame;
+        let axes = m.parent[b].map_or([f.front, f.right, f.up], |p| body.carried(m, &w, p));
+        turn(m, pose, &w, b, turn_q(axes, ypr.map(|x| x * share)));
+    }
+}
+
 pub fn synthesize(
     m: &Model,
     base_poses: Option<&[Vec<Tr>]>,
     j: &J,
     fps: f64,
-) -> R<(Vec<Vec<Tr>>, usize)> {
+) -> R<(Vec<Vec<Tr>>, usize, Vec<J>)> {
     let _ = fps;
     let items = j["keyposes"].list()?;
     if items.is_empty() {
@@ -423,14 +270,24 @@ pub fn synthesize(
         return fail("keypose synthesis requires at least one node");
     }
 
-    let roles = RigRoles::resolve(m);
+    let body = Body::resolve(m, &j["rig_roles"], "rig_roles")?;
     let rest_world = m.world(&m.rest);
+    // model units per meter, read only when a key moves in meters
+    let per_m = || -> R<f64> {
+        let mpu = crate::input_doc(j, "config")?["meters_per_unit"].opt_f(1.)?;
+        if mpu <= 0. {
+            return fail(&format!(
+                "config.meters_per_unit {mpu}: move_m needs a positive value"
+            ));
+        }
+        Ok(1. / mpu)
+    };
 
     struct KeyPoseData {
         frame: usize,
         pose: Vec<Tr>,
         curve: J,
-        iks: Vec<IkGoalSpec>,
+        iks: Vec<(IkGoalSpec, ReachMiss)>,
     }
 
     let mut parsed_keys: Vec<(&J, usize)> = Vec::with_capacity(items.len());
@@ -447,66 +304,121 @@ pub fn synthesize(
     let max_kf = parsed_keys.last().map_or(0, |k| k.1);
     let default_n = base_poses.map_or(max_kf + 1, |p| p.len()).max(max_kf + 1);
     let n = j["frames"].opt_u(default_n)?;
-    if n < 2 || n <= max_kf || n > 36000 || n.saturating_mul(m.rest.len()) > 1_000_000 {
-        return fail("invalid keyposes total frames or pose budget exceeded");
+    if n < 2 || n <= max_kf {
+        return fail(&format!(
+            "keyposes frames {n}: need at least 2 frames and more than the last key frame {max_kf}"
+        ));
     }
+    crate::clip_edit::pose_budget(n as f64 - 1., m, j)?;
 
-    let root_id = roles.root.or(roles.pelvis).unwrap_or(0);
+    let root_id = body.legacy_root(m);
+    let (lateral, forward) = body.legacy_axes();
+    let torso_bones: Vec<usize> = body.spine.iter().copied().chain(body.chest).collect();
     let mut built_keys = Vec::with_capacity(parsed_keys.len());
 
-    for (entry, f) in parsed_keys {
+    for (k, (entry, f)) in parsed_keys.into_iter().enumerate() {
         let mut pose = if let Some(base) = base_poses {
             base[f.min(base.len() - 1)].clone()
         } else {
             m.rest.clone()
         };
+        // the key's heading frame: its base pose, before the key's own edits
+        let heading = body.heading(m, &m.world(&pose));
 
         if entry["root_offset"] != J::Null {
-            let off = vec3(&entry["root_offset"])?;
-            let w_cur = m.world(&pose);
-            let local_off = m.parent[root_id].map_or(off, |pi| w_cur[pi].inv_dir(off));
-            pose[root_id].t = pose[root_id].t + local_off;
+            shift(m, &mut pose, root_id, vec3(&entry["root_offset"])?);
         }
         if entry["root_rot_deg"] != J::Null {
-            let r = vec3(&entry["root_rot_deg"])?;
-            let q = axis(V(0.0, 0.0, 1.0), r.2) * axis(V::Y, r.1) * axis(V(1.0, 0.0, 0.0), r.0);
+            let q = Q::from_euler_zyx_deg(vec3(&entry["root_rot_deg"])?);
             pose[root_id].q = (pose[root_id].q * q).unit();
         }
         if entry["torso_tilt_deg"] != J::Null {
             let r = vec3(&entry["torso_tilt_deg"])?;
-            let torso_bones: Vec<usize> =
-                [roles.spine, roles.chest].into_iter().flatten().collect();
             if !torso_bones.is_empty() {
                 let share = 1.0 / torso_bones.len() as f64;
                 for &b in &torso_bones {
-                    turn_world_axes(
-                        m,
-                        &mut pose,
-                        b,
-                        roles.lateral,
-                        V::Y,
-                        roles.forward,
-                        r * share,
-                    );
+                    turn_world_axes(m, &mut pose, b, lateral, V::Y, forward, r * share);
                 }
             } else {
-                turn_world_axes(m, &mut pose, root_id, roles.lateral, V::Y, roles.forward, r);
+                turn_world_axes(m, &mut pose, root_id, lateral, V::Y, forward, r);
             }
         }
         if entry["bone_rot_deg"] != J::Null {
             for (bname, bval) in entry["bone_rot_deg"].obj()? {
-                let bi = m.id(bname)?;
-                let r = vec3(bval)?;
-                let q = axis(V(0.0, 0.0, 1.0), r.2) * axis(V::Y, r.1) * axis(V(1.0, 0.0, 0.0), r.0);
+                let path = format!("keyposes[{k}].bone_rot_deg.{bname}");
+                let bi = body.bone(m, bname, &path)?;
+                let q = Q::from_euler_zyx_deg(vec3(bval)?);
                 pose[bi].q = (pose[bi].q * q).unit();
+            }
+        }
+        if entry["move_m"] != J::Null {
+            shift(
+                m,
+                &mut pose,
+                root_id,
+                along(&entry["move_m"], heading, per_m()?)?,
+            );
+        }
+        if entry["turn_deg"] != J::Null {
+            let ypr = |v: &J| -> R<[f64; 3]> {
+                Ok([
+                    v["yaw"].opt_f(0.)?,
+                    v["pitch"].opt_f(0.)?,
+                    v["roll"].opt_f(0.)?,
+                ])
+            };
+            let turns = entry["turn_deg"].obj()?;
+            if let Some(v) = turns.get("root") {
+                // pivot at the pelvis: turn the root, then put the pelvis back where it was
+                let pivot = body.pelvis.unwrap_or(root_id);
+                let w = m.world(&pose);
+                let before = w[pivot].1;
+                turn(m, &mut pose, &w, root_id, turn_q(heading, ypr(v)?));
+                let after = m.world(&pose)[pivot].1;
+                shift(m, &mut pose, root_id, before - after);
+            }
+            // torso, neck, then single bones in hierarchy order (the object's keys come sorted)
+            let mut parts = vec![];
+            for (key, v) in turns {
+                let path = format!("keyposes[{k}].turn_deg.{key}");
+                let (rank, bones) = match key.as_str() {
+                    "root" => continue,
+                    "torso" if torso_bones.is_empty() => (0, vec![body.bone(m, "chest", &path)?]),
+                    "torso" => (0, torso_bones.clone()),
+                    "neck" => {
+                        let list: Vec<usize> = body.neck.iter().copied().chain(body.head).collect();
+                        if list.is_empty() {
+                            (1, vec![body.bone(m, "head", &path)?])
+                        } else {
+                            (1, list)
+                        }
+                    }
+                    name => {
+                        let b = body.bone(m, name, &path)?;
+                        let at = m.order.iter().position(|&i| i == b);
+                        (2 + at.unwrap_or(m.order.len()), vec![b])
+                    }
+                };
+                parts.push((rank, bones, ypr(v)?));
+            }
+            parts.sort_by_key(|p| p.0);
+            for (_, bones, angles) in parts {
+                turn_carried(m, &body, &mut pose, &bones, angles);
             }
         }
 
         let mut iks = Vec::new();
-        for ik_j in entry["ik"].list()? {
-            let goal_spec = parse_ik_spec(m, &roles, &rest_world, ik_j)?;
-            solve_ik_goal(m, &mut pose, &goal_spec);
-            iks.push(goal_spec);
+        for (i, ik_j) in entry["ik"].list()?.iter().enumerate() {
+            let path = format!("keyposes[{k}].ik[{i}]");
+            let moved = if ik_j["move_m"] != J::Null {
+                Some(along(&ik_j["move_m"], heading, per_m()?)?)
+            } else {
+                None
+            };
+            let goal_spec = parse_ik_spec(m, &body, &rest_world, &pose, moved, ik_j, &path)?;
+            let mut miss = ReachMiss::default();
+            miss.add(f, solve_ik_goal(m, &mut pose, &goal_spec));
+            iks.push((goal_spec, miss));
         }
 
         let _ = eval_action_curve(&entry["curve"], 0.5)?;
@@ -534,9 +446,8 @@ pub fn synthesize(
         *slot = last_pose.clone();
     }
 
-    for pair in built_keys.windows(2) {
-        let ka = &pair[0];
-        let kb = &pair[1];
+    for k in 1..built_keys.len() {
+        let [ka, kb] = built_keys.get_disjoint_mut([k - 1, k]).unwrap();
         let span = (kb.frame - ka.frame) as f64;
         for (f, pose_slot) in poses
             .iter_mut()
@@ -558,8 +469,8 @@ pub fn synthesize(
                 .collect();
 
             // Re-solve IK along interpolated goal for any chain keyed in both endpoints
-            for ia in &ka.iks {
-                if let Some(ib) = kb.iks.iter().find(|x| x.bones == ia.bones) {
+            for (ia, miss) in &mut ka.iks {
+                if let Some((ib, _)) = kb.iks.iter().find(|x| x.0.bones == ia.bones) {
                     let interp = IkGoalSpec {
                         bones: ia.bones,
                         goal: ia.goal + (ib.goal - ia.goal) * s,
@@ -568,16 +479,26 @@ pub fn synthesize(
                         pole_parent: ib.pole_parent.or(ia.pole_parent),
                         weight: ia.weight + (ib.weight - ia.weight) * u,
                     };
-                    solve_ik_goal(m, &mut pose, &interp);
+                    miss.add(f, solve_ik_goal(m, &mut pose, &interp));
                 }
             }
             *pose_slot = pose;
         }
     }
 
-    // Touch range so clip_edit helpers stay clean even when unused elsewhere
-    let _ = range(&J::Null, n);
-    Ok((poses, n))
+    let mut report = vec![];
+    for (k, key) in built_keys.iter().enumerate() {
+        for (g, miss) in &key.iks {
+            let mut row = obj([
+                ("keypose", num(k)),
+                ("frame", num(key.frame)),
+                ("bones", arr(g.bones.map(|b| st(&m.names[b])))),
+            ]);
+            miss.fill(&mut row);
+            report.push(row);
+        }
+    }
+    Ok((poses, n, report))
 }
 
 #[cfg(test)]

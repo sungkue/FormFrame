@@ -39,7 +39,11 @@ mod tests {
             pyramid(&obj([("work_size", num(512))])).unwrap(),
             [96, 256, 512]
         );
-        for invalid in [vec![], vec![31], vec![513], vec![96, 96], vec![256, 96]] {
+        assert_eq!(
+            pyramid(&obj([("pyramid", arr([num(96), num(1024)]))])).unwrap(),
+            [96, 1024]
+        );
+        for invalid in [vec![], vec![31], vec![32768], vec![96, 96], vec![256, 96]] {
             assert!(pyramid(&obj([("pyramid", arr(invalid.into_iter().map(num)))])).is_err())
         }
     }

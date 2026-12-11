@@ -434,7 +434,7 @@ pub fn triangulate(j: &J) -> R<J> {
         anatomy += repair_chains(&mut results, f, index, animal, lr, &mut sign);
         crate::tick()?;
     }
-    let (mut tracks, errs, flags) = reprojection_stats(&keys, results, threshold);
+    let (mut tracks, errs, flags, rms) = reprojection_stats(&keys, results, threshold);
     let reliable = crate::observation::reliable(&tracks, n, fps).ok();
     let mut cal = obj([]);
     let mut cf = vec![];
@@ -502,8 +502,29 @@ pub fn triangulate(j: &J) -> R<J> {
             "reliable window covers {covered} of {n} frames; check that 2D joints use the camera image size (rescale videos resized by the generator) and inspect dropped_frames for a panel whose detector broke"
         )));
     }
+    // the kept points' rms is held to the gate outlier views are dropped by (error_px, default 4 px,
+    // the score reproj_error_px warn bound); no verdict without any measured point
+    let fit = rms.map(|error| crate::dynamics::Convergence {
+        error,
+        tolerance: threshold,
+    });
+    warnings.extend(
+        fit.and_then(|f| {
+            f.warning(
+                "triangulate reprojection rms",
+                "px",
+                "the kept rays still disagree, so check that the cameras (P_pixel) belong to these videos and the 2D joints use the camera image size",
+            )
+        })
+        .map(|w| st(&w)),
+    );
     Ok(obj([
         ("warnings", arr(warnings)),
+        ("reprojection_rms_px", rms.map_or(J::Null, J::Num)),
+        (
+            "target_reached",
+            fit.map_or(J::Null, |f| J::Bool(f.converged())),
+        ),
         ("space", st("gltf_y_up")),
         (
             "tracking_status",
@@ -565,11 +586,7 @@ fn load_views(j: &J) -> R<Views> {
     if !(2..=8).contains(&entries.len()) {
         return fail("triangulate needs 2..8 cameras");
     }
-    let cams = if let Ok(s) = j["cameras"].s() {
-        crate::read_config(Path::new(s))?
-    } else {
-        j["cameras"].clone()
-    };
+    let cams = crate::input_doc(j, "cameras")?;
     let physical = j["meters_per_unit"] != J::Null
         || cams["meters_per_unit"] != J::Null
         || j["subject_height_m"] != J::Null;
@@ -618,12 +635,20 @@ fn load_views(j: &J) -> R<Views> {
             for key in &keys {
                 let row = d["joints"][key.as_str()].items()?;
                 let n = row.len();
-                if n == 0 || n > 36000 || frames.is_some_and(|v| v != n) {
-                    return fail("views have different frame counts");
+                if n == 0 || frames.is_some_and(|v| v != n) {
+                    return fail(&format!(
+                        "view '{name}' joint '{key}': {n} frames; every view and joint needs the same frame count, at least 1"
+                    ));
                 }
                 cells += n;
-                if cells > 1_500_000 {
-                    return fail("triangulation exceeds observation budget");
+                // past the old fixed cap (MAX_FRAMES frames, 1.5e6 observations) they must fit the budget
+                if n > crate::validate::MAX_FRAMES || cells > 1_500_000 {
+                    crate::dynamics::check_track_size(
+                        "triangulate observations",
+                        cells as f64,
+                        std::mem::size_of::<Pixel>(),
+                        "trim frames, joints or views",
+                    )?;
                 }
                 frames = Some(n);
                 pass.push(row.iter().map(points).collect::<R<Vec<_>>>()?)
@@ -796,10 +821,11 @@ fn reprojection_stats(
     keys: &[String],
     results: Vec<Vec<Option<(V, f64)>>>,
     threshold: f64,
-) -> (Tracks, J, Vec<J>) {
+) -> (Tracks, J, Vec<J>, Option<f64>) {
     let mut tracks = Tracks::new();
     let mut errs = obj([]);
     let mut flags = vec![];
+    let (mut all_sq, mut all_n) = (0., 0usize);
 
     for (key, line) in keys.iter().zip(results) {
         let mut sum = 0.;
@@ -830,6 +856,8 @@ fn reprojection_stats(
         }
         values.sort_by(f64::total_cmp);
         let m = values.len();
+        all_sq += sum;
+        all_n += m;
         let stat = |q: usize| {
             values
                 .get(m.saturating_sub(1) * q / 100)
@@ -852,7 +880,8 @@ fn reprojection_stats(
             ("per_frame_px", arr(per)),
         ]);
     }
-    (tracks, errs, flags)
+    let rms = (all_n > 0).then(|| (all_sq / all_n as f64).sqrt());
+    (tracks, errs, flags, rms)
 }
 
 #[cfg(test)]

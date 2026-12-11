@@ -35,7 +35,15 @@ If your use complies fully with all obligations of [`LICENSE`](LICENSE) (`AGPL-3
 
 ## Prior Versions
 
-Commits and releases published prior to the transition to `AGPL-3.0-or-later` remain available under the terms of `GPL-3.0-or-later` as originally distributed at those commits. Current and future releases are governed exclusively by `AGPL-3.0-or-later` or a FormFrame Commercial License.
+FormFrame's license changed twice in its first public week. The license that applies to a given commit is the one in that commit's own `LICENSE` file:
+
+| Published | License | Commits |
+|---|---|---|
+| 2026-12-07 – 2026-12-08 | MIT | `0253cd0` (initial v0.1.0 release) up to the commit before `c065f39`, including the `v0.2.0` tag (`3f0443c`) |
+| 2026-12-08 – 2026-12-09 | GPL-3.0-or-later | `c065f39` up to the commit before `7a2d7ec` |
+| 2026-12-09 onward | AGPL-3.0-or-later, or the FormFrame Commercial License | `7a2d7ec` and later |
+
+This note does not narrow those earlier grants: copies of the commits and releases published under MIT or GPL-3.0-or-later may continue to be used under the license each was published with. Changes made from `7a2d7ec` onward are offered only under `AGPL-3.0-or-later` or a FormFrame Commercial License.
 
 ---
 
@@ -63,4 +71,5 @@ Please include:
   - 사내 비공개 파이프라인, 상용 게임/툴, OEM 제품 등에 소스 공개 의무 없이 임베딩·재배포하려는 경우
   - FormFrame Pro 등 상업용 확장 기능 또는 별도 기술 지원·계약이 필요한 경우
 - **깔끔한 권리 구조 (GPL 분리)**: FormFrame 본체는 외부 Cargo 크레이트 의존성이 **0개**인 순수 Rust 코드베이스이며, 선택적 외부 도구인 Forma v0.4.4 (`GPL-3.0-or-later`, `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`로 별도 설치 후 `PATH`, `FORMFRAME_FORMA_BIN`, 또는 `tools/forma/forma.exe`에 배치)는 별도 서브프로세스로만 호출됩니다. **오픈소스 git 저장소와 상업용 라이선스 배포판 모두에 `tools/forma/forma.exe`가 동봉되지 않으므로** GPL-3.0 코드 혼입 없이 단독 상업 라이선스 계약이 가능합니다.
+- **이전 버전**: 2026-12-07 첫 공개(v0.1.0)부터 `v0.2.0` 태그(`3f0443c`)를 포함해 `c065f39` 직전 커밋까지는 MIT, `c065f39`부터 `7a2d7ec` 직전까지는 GPL-3.0-or-later로 공개되었습니다. 이 안내는 그때 부여된 권리를 줄이지 않으며, 그 커밋과 릴리스의 사본은 각각 공개 당시의 라이선스 조건으로 계속 이용할 수 있습니다. `7a2d7ec` 이후의 변경분은 AGPL-3.0-or-later 또는 상업용 라이선스로만 제공됩니다. 자세한 표는 위 [Prior Versions](#prior-versions)를 참고하세요.
 - **문의처**: `skue1004@gmail.com` (메일 제목 예: `[FormFrame Commercial License] 회사명/서비스명`) — 배포 형태(SaaS/클라우드, 사내 파이프라인, 제품 임베딩) 및 사용 규모를 함께 보내주세요.

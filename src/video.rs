@@ -33,7 +33,6 @@ fn frame_map(j: &J, pts: &[f64], fps: f64) -> R<Vec<usize>> {
             .map(|v| v.f())
             .collect::<R<Vec<_>>>()?;
         if values.is_empty()
-            || values.len() > 36001
             || values.windows(2).any(|p| p[0] > p[1])
             || values
                 .iter()
@@ -53,9 +52,7 @@ fn frame_map(j: &J, pts: &[f64], fps: f64) -> R<Vec<usize>> {
         });
     }
     let end = ((pts[pts.len() - 1] - pts[0]) * fps).round() as usize;
-    if end > 36000 {
-        return fail("video comparison exceeds frame budget");
-    }
+    output_frames("video comparison", end, std::mem::size_of::<usize>())?;
     Ok((0..=end)
         .map(|i| nearest(pts, pts[0] + i as f64 / fps))
         .collect())
@@ -90,12 +87,16 @@ pub(crate) fn anchor_map<T>(
     }
     if pins.is_empty()
         || pins[0].1 != 0
-        || pins.last().unwrap().1 > 36000
         || pins.iter().any(|k| k.0 >= source_len)
         || pins.windows(2).any(|p| p[1].1 <= p[0].1 || p[1].0 < p[0].0)
     {
         return fail("video keys must advance from output zero within the source video");
     }
+    output_frames(
+        "video keys",
+        pins[pins.len() - 1].1,
+        std::mem::size_of::<T>(),
+    )?;
     let mut frames = vec![sample(pins[0].0, pins[0].0, 0.)];
     for pair in pins.windows(2) {
         let (a, x, curve) = pair[0];
@@ -107,6 +108,19 @@ pub(crate) fn anchor_map<T>(
     }
     Ok(frames)
 }
+/// Output frames 0..=`last` held as one `bytes`-sized entry each: refused only past the old
+/// `MAX_FRAMES` cap and then only when they exceed the working-memory budget (--mem-mb).
+fn output_frames(what: &str, last: usize, bytes: usize) -> R<()> {
+    if last <= crate::validate::MAX_FRAMES {
+        return Ok(());
+    }
+    crate::dynamics::check_track_size(
+        &format!("{what} (output frames)"),
+        last as f64 + 1.,
+        bytes,
+        "lower the last output frame",
+    )
+}
 fn nearest(pts: &[f64], t: f64) -> usize {
     let hi = pts.partition_point(|p| *p < t).min(pts.len() - 1);
     if hi > 0 && (pts[hi - 1] - t).abs() <= (pts[hi] - t).abs() {
@@ -115,31 +129,45 @@ fn nearest(pts: &[f64], t: f64) -> usize {
         hi
     }
 }
+/// ffprobe of `path`: `streams[]` with codec_type, width, height, avg_frame_rate, duration and
+/// `format.duration`, as ffprobe's JSON.
+pub(crate) fn probe(path: &Path) -> R<J> {
+    let out = system::child_output(
+        Command::new(crate::render_types::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height,avg_frame_rate,duration:format=duration",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path),
+    )?;
+    if !out.status.success() {
+        return fail(&format!(
+            "ffprobe {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    parse(&out.stdout)
+}
+/// First stream of `kind` ("video", "audio") in a `probe` result.
+pub(crate) fn stream<'a>(info: &'a J, kind: &str) -> Option<&'a J> {
+    info["streams"]
+        .items()
+        .ok()?
+        .iter()
+        .find(|s| s["codec_type"].s().ok() == Some(kind))
+}
 impl Video {
     pub fn dimensions(path: &Path) -> R<(usize, usize)> {
-        let info = crate::system::child_output(
-            Command::new(crate::render_types::ffprobe())
-                .args([
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "stream=width,height",
-                    "-of",
-                    "csv=p=0:s=x",
-                ])
-                .arg(path)
-                .stdin(Stdio::null()),
-        )?;
-        if !info.status.success() {
-            return fail("ffprobe video dimensions failed");
-        }
-        let raw = std::str::from_utf8(&info.stdout)?.trim();
-        let (w, h) = raw
-            .split_once('x')
-            .ok_or("ffprobe missing width x height")?;
-        Ok((w.parse::<usize>()?, h.parse::<usize>()?))
+        let info = probe(path)?;
+        let s = stream(&info, "video")
+            .ok_or_else(|| format!("ffprobe {}: no video stream", path.display()))?;
+        Ok((s["width"].u()?, s["height"].u()?))
     }
     pub fn open(j: &J, size: usize, fps: f64) -> R<Self> {
         Self::open_panel(j, size, fps, None)
@@ -266,7 +294,7 @@ pub fn exposure(j: &J, clip: Image, fps: f64) -> R<(Image, usize)> {
     };
     let mut bounds = None;
     if j["cameras"] != J::Null {
-        let cams = crate::stages::doc(j, "cameras")?;
+        let cams = crate::input_doc(j, "cameras")?;
         let panel = if let Some(name) = j["panel"].s().ok().filter(|s| *s != "full") {
             crate::stages::panel(&cams, name)?
         } else if let [single] = cams["panels"].items()? {

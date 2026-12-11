@@ -376,6 +376,29 @@ fn videoless_keyposes_and_additive_micro_motion() {
             .any(|v| v.as_str() == "keyposes")
     );
 
+    // Keypose IK: a foot planted where it rests is in reach (counted); a hand goal 3 m out gets a row.
+    let (_, keyed) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"clip-edit","model":"rigged.glb","clip":"Reach","output":"reach_keys.glb","frames":11,"fps":30,
+            "keyposes":[{"frame":0,"ik":[{"chain":"leg.L","offset":[0,0,0]},{"chain":"arm.R","target":[3,1.35,0]}]},{"frame":10}]}"#,
+    );
+    let kr = keyed.get("result");
+    let report = kr.get("keypose_ik_report");
+    assert_eq!(report.get("reached").as_f64(), 1.0, "{kr:?}");
+    let rows = report.get("rows").as_arr();
+    assert_eq!(rows.len(), 1, "{kr:?}");
+    let row = rows[0].as_arr();
+    assert_eq!(row[0].as_f64(), 0.0, "{kr:?}");
+    assert_eq!(row[1].as_f64(), 0.0, "{kr:?}");
+    assert!(row[3].as_f64() > 2.0, "{kr:?}");
+    assert_eq!(row[4].as_str(), "0", "{kr:?}");
+    let warnings = kr.get("warnings").as_arr_or_empty();
+    assert!(
+        !warnings.iter().any(|w| w.as_str().starts_with("keyposes[")),
+        "the numbers are on the row: {warnings:?}"
+    );
+
     // Verify anticipation pullback (< 0) at frame 2 and overshoot (> 0.30) at frame 14 on pelvis Z
     let (_, samp) = run_cli(
         &dir,
@@ -493,6 +516,38 @@ fn physics_baking_matches_runtime_shot_export_parity() {
     );
     let br = baked.get("result");
     assert_eq!(br.get("physics_baked").get("spring_bones").as_f64(), 2.0);
+    // A gentle sway drives the springs with no guard stepping in: stable, nothing to warn about.
+    let pb = br.get("physics_baked");
+    assert!(pb.get("stable").as_bool(), "{pb:?}");
+    assert_eq!(pb.get("guards").get("reset_steps").as_f64(), 0.0, "{pb:?}");
+    assert!(
+        !br.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with("bake_physics:")),
+        "{br:?}"
+    );
+    // The same bake with the body teleported 30 m at frame 10 (7.5 m per 120 Hz step): the springs
+    // restart there, and the bake says so.
+    let (_, cut) = run_cli(
+        &dir,
+        Some(1),
+        r#"{"op":"clip-edit","model":"sway.glb","source_clip":"Sway","clip":"Cut","output":"baked_cut.glb",
+            "deltas":[{"bone":"pelvis","trans":[0,0,30],"from_frame":10}],
+            "bake_physics":{"spring_chains":[{"Bones":["cape_01","cape_02"],"Hz":2.4,"Zeta":0.25,"LeafLen":0.4}],"wind":[0,0,-0.8]}}"#,
+    );
+    let cr = cut.get("result");
+    let resets = cr.get("physics_baked").get("guards").get("reset_steps");
+    assert!(resets.as_f64() >= 1.0, "{cr:?}");
+    let cut_warning =
+        "bake_physics: an anchor jumped more than 3 m within one 120 Hz step on frames 10, so";
+    assert!(
+        cr.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with(cut_warning)),
+        "{cr:?}"
+    );
     assert!(
         br.get("applied_edits")
             .as_arr()

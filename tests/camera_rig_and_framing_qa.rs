@@ -404,10 +404,6 @@ fn framing_qa_detects_weapon_tip_crop_and_mesh_penetration_under_5ms() {
         oob.iter().any(|s| s.get("role").as_str() == "weapon_tip"),
         "expected weapon_tip out-of-frame span: {oob:?}"
     );
-    assert!(
-        !r.get("suggested_patches").as_arr().is_empty(),
-        "expected pull-back suggested_patches: {r:?}"
-    );
 
     // 2. shot dry-run (passes: [], framing_qa: true) catching mesh & floor penetration + No Silent Override
     let pen_res = run_cli_checked(
@@ -476,6 +472,7 @@ fn framing_qa_detects_180_degree_line_of_action_violation() {
           ],
           "width": 320,
           "height": 180,
+          "line_of_action_rule": true,
           "cuts": [
             {"start_frame": 0, "end_frame": 5, "camera": {"pos": [0.0, 1.4, 3.2], "target": [0.0, 1.1, 0.0]}},
             {"start_frame": 0, "end_frame": 5, "camera": {"pos": [0.0, 1.4, -3.2], "target": [0.0, 1.1, 0.0]}}
@@ -490,7 +487,6 @@ fn framing_qa_detects_180_degree_line_of_action_violation() {
         loa[0].get("side_before").as_f64(),
         loa[0].get("side_after").as_f64()
     );
-    assert!(!br.get("suggested_patches").as_arr().is_empty());
 
     // 2. Safe multi-cut staying strictly on +Z side -> zero LOA violations
     let good = run_cli_checked(
@@ -589,23 +585,6 @@ fn framing_qa_multicut_uses_source_frames_and_cut_camera_for_patches() {
             .count(),
         1
     );
-
-    let worst = spans
-        .iter()
-        .map(|s| s.get("max_overshoot").as_f64())
-        .fold(0.0_f64, f64::max);
-    let scale = (1.12 + worst * 2.1).clamp(1.12, 3.0);
-    let camera = r.get("suggested_patches").as_arr()[0]
-        .get("patch")
-        .get("camera");
-    assert!(
-        (camera.get("distance").as_f64() - 3.2 * scale).abs() < 0.005,
-        "camera={camera:?}, scale={scale}"
-    );
-    assert!(
-        (camera.get("fov_deg").as_f64() - (35.0 * scale.sqrt()).min(75.0)).abs() < 0.005,
-        "camera={camera:?}, scale={scale}"
-    );
 }
 
 #[test]
@@ -669,14 +648,193 @@ fn framing_qa_multicut_splits_spans_and_uses_penetrating_camera() {
           ]
         }"#,
     );
-    let patches = result.get("result").get("suggested_patches").as_arr();
-    let pen = patches
+    // only the second cut's camera sits inside the head: its output frame is 1
+    let spans = result.get("result").get("mesh_penetration_spans").as_arr();
+    let pen = spans
         .iter()
-        .find(|p| {
-            p.get("reason")
-                .as_str()
-                .contains("Camera near plane penetrated")
-        })
-        .expect("expected penetration patch");
-    assert!((pen.get("patch").get("camera").get("distance").as_f64() - 1.8).abs() < 0.0001);
+        .find(|s| s.get("target").as_str() == "actor_0:head")
+        .expect("expected a head penetration span");
+    assert_eq!(
+        (pen.get("start_frame").as_f64(), pen.get("end_frame").as_f64()),
+        (1.0, 1.0),
+        "{spans:?}"
+    );
+    assert!(pen.get("min_clearance_m").as_f64().is_finite(), "{pen:?}");
+}
+
+fn test_dir(name: &str) -> PathBuf {
+    common::temp_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_camera_rig_and_framing")
+            .join(name),
+    )
+}
+
+fn vec3(v: &common::json::Val) -> [f64; 3] {
+    let a = v.as_arr();
+    [a[0].as_f64(), a[1].as_f64(), a[2].as_f64()]
+}
+
+fn assert_vec3(got: [f64; 3], want: [f64; 3], what: &str) {
+    let err = (0..3).map(|i| (got[i] - want[i]).abs()).fold(0., f64::max);
+    assert!(err < 1e-6, "{what}: got {got:?}, want {want:?}");
+}
+
+/// `camera_out` frames of a tracks-only shot of the fighter from frame 0 to `end`.
+fn camera_track(dir: &Path, name: &str, end: usize, camera: &str) -> Vec<common::json::Val> {
+    run_cli_checked(
+        dir,
+        Some(1),
+        &format!(
+            r#"{{
+              "op": "shot", "model": "fighter.gltf", "fps": 30, "start_frame": 0, "end_frame": {end},
+              "width": 64, "height": 64, "passes": [], "camera_out": "{name}.json", {camera}
+            }}"#
+        ),
+    );
+    parse_json(&fs::read_to_string(dir.join(format!("{name}.json"))).unwrap())
+        .get("frames")
+        .as_arr()
+        .to_vec()
+}
+
+#[test]
+fn camera_keys_keep_omitted_fields_and_key_up_and_roll() {
+    let dir = test_dir("camera_keys_hold");
+    build_sword_fighter_gltf(&dir, "fighter");
+
+    // An omitted field keeps the previous key's value, not the camera block's.
+    let frames = camera_track(
+        &dir,
+        "hold",
+        10,
+        r#""camera": {"pos": [0, 0, 10], "target": [0, 0, 0], "fov_deg": 30},
+           "camera_keys": [{"frame": 0, "fov_deg": 60, "target": [1, 0, 0]}, {"frame": 10, "pos": [0, 2, 10]}]"#,
+    );
+    for (f, pos) in [(0, [0., 0., 10.]), (5, [0., 1., 10.]), (10, [0., 2., 10.])] {
+        let row = &frames[f];
+        assert_vec3(vec3(row.get("pos")), pos, &format!("frame {f} pos"));
+        assert_vec3(vec3(row.get("target")), [1., 0., 0.], &format!("frame {f} target"));
+        assert!((row.get("fov_deg").as_f64() - 60.).abs() < 1e-9, "frame {f} fov");
+    }
+
+    // roll_deg banks toward camera right and holds; an up key turns the same way.
+    let h = 0.5_f64.sqrt();
+    let rolled = camera_track(
+        &dir,
+        "roll",
+        20,
+        r#""camera": {"pos": [0, 0, 10], "target": [0, 0, 0]},
+           "camera_keys": [{"frame": 0}, {"frame": 10, "roll_deg": 90}, {"frame": 20, "fov_deg": 50}]"#,
+    );
+    let upped = camera_track(
+        &dir,
+        "up",
+        10,
+        r#""camera": {"pos": [0, 0, 10], "target": [0, 0, 0]},
+           "camera_keys": [{"frame": 0, "up": [0, 1, 0]}, {"frame": 10, "up": [1, 0, 0]}]"#,
+    );
+    for (f, up) in [(0, [0., 1., 0.]), (5, [h, h, 0.]), (10, [1., 0., 0.])] {
+        assert_vec3(vec3(rolled[f].get("up")), up, &format!("roll frame {f} up"));
+        assert_vec3(vec3(upped[f].get("up")), up, &format!("up key frame {f} up"));
+    }
+    assert_vec3(vec3(rolled[20].get("up")), [1., 0., 0.], "roll held at frame 20");
+    assert!((rolled[20].get("fov_deg").as_f64() - 50.).abs() < 1e-9);
+}
+
+/// Fraction of non-background pixels in a mask render.
+fn mask_coverage(path: &Path) -> f64 {
+    let (_, _, px) = common::png::decode_stored_png_rgb(path);
+    px.iter().filter(|p| **p != [0, 0, 0]).count() as f64 / px.len() as f64
+}
+
+#[test]
+fn chase_and_keyed_cameras_honor_near_clip() {
+    use common::glb::{PbrMat, SceneGlbBuilder};
+    let dir = test_dir("near_clip");
+    // A small subject at the origin and a plate 0.2 m in front of an eye at z = 3 that fills the view.
+    let mat = PbrMat::new("grey", [0.6, 0.6, 0.6], 0.0, 0.8);
+    let mut b = SceneGlbBuilder::new();
+    b.add_box([0., 0., 0.], [0.5, 0.5, 0.5], &mat);
+    b.add_box([0., 0., 2.8], [3., 3., 0.02], &mat);
+    fs::write(dir.join("plate.glb"), b.build()).unwrap();
+
+    let render = |name: &str, renderer: &str, frame: usize, fields: &str| {
+        run_cli_checked(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{
+                  "op": "shot", "model": "plate.glb", "renderer": "{renderer}", "frame": {frame},
+                  "fps": 30, "width": 64, "height": 64, "floor": false, "passes": ["mask"],
+                  "output": "{name}.png", {fields}
+                }}"#
+            ),
+        );
+        mask_coverage(&dir.join(format!("{name}.png")))
+    };
+    let chase = r#""follow_actor": {"actor": 0, "chase_offset": [0, 0, 3], "look_offset": [0, 0, 0], "chase_frame": "world"}"#;
+    let keys = r#""camera_keys": [{"frame": 0, "pos": [0, 0, 3], "target": [0, 0, 0]}, {"frame": 2, "near_clip": 0.3}]"#;
+    for renderer in ["cpu", "auto"] {
+        let plate = render(&format!("chase_{renderer}"), renderer, 0, chase);
+        let clipped = render(
+            &format!("chase_near_{renderer}"),
+            renderer,
+            0,
+            &format!(r#"{chase}, "camera": {{"near_clip": 0.3}}"#),
+        );
+        assert!(plate > 0.95, "{renderer}: plate should fill the chase view: {plate}");
+        assert!(clipped < 0.5, "{renderer}: near_clip 0.3 should cut the plate: {clipped}");
+
+        let first = render(&format!("keys_f0_{renderer}"), renderer, 0, keys);
+        let last = render(&format!("keys_f2_{renderer}"), renderer, 2, keys);
+        assert!(first > 0.95, "{renderer}: default near shows the plate: {first}");
+        assert!(last < 0.5, "{renderer}: keyed near_clip 0.3 should cut the plate: {last}");
+    }
+}
+
+#[test]
+fn light_keys_keep_the_atmosphere_sun() {
+    let dir = test_dir("light_keys_sun");
+    build_sword_fighter_gltf(&dir, "fighter");
+    let key_light = |name: &str, keys: &str| {
+        run_cli_checked(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{
+                  "op": "shot", "model": "fighter.gltf", "frame": 0, "width": 64, "height": 64,
+                  "passes": [], "camera_out": "{name}_cam.json", "light_track_out": "{name}.json",
+                  "camera": {{"pos": [3, 1, 3], "target": [0, 1, 0]}},
+                  "atmosphere": {{"sun_elevation_deg": 10, "sun_azimuth_deg": 90}},
+                  "point_lights": [{{"id": "lamp", "pos": [0, 1, 1], "intensity": 1, "range": 3}}]
+                  {keys}
+                }}"#
+            ),
+        );
+        let track = parse_json(&fs::read_to_string(dir.join(format!("{name}.json"))).unwrap());
+        let row = track.get("frames").as_arr()[0].clone();
+        (
+            vec3(row.get("key_dir")),
+            vec3(row.get("key_color")),
+            row.get("key_intensity").as_f64(),
+        )
+    };
+    let sun = key_light("sun", "");
+    let lamp_only = key_light(
+        "lamp_keyed",
+        r#", "light_keys": [{"frame": 0, "point_lights": [{"id": "lamp", "intensity": 2}]}]"#,
+    );
+    assert_vec3(lamp_only.0, sun.0, "key_dir with lamp-only keys");
+    assert_vec3(lamp_only.1, sun.1, "key_color with lamp-only keys");
+    assert!((lamp_only.2 - sun.2).abs() < 1e-9);
+    // A key that names the key light still overrides the sun.
+    let keyed = key_light(
+        "key_keyed",
+        r#", "light_keys": [{"frame": 0, "key_dir": [0, 2, 0], "key_intensity": 0.5}]"#,
+    );
+    assert_vec3(keyed.0, [0., 1., 0.], "keyed key_dir");
+    assert_vec3(keyed.1, sun.1, "sun color kept when only dir and intensity are keyed");
+    assert!((keyed.2 - 0.5).abs() < 1e-9);
 }

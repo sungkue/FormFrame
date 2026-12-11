@@ -473,10 +473,12 @@ fn mesh_qa_raw_box_vs_beveled_and_compact() {
         "summary={summary}"
     );
     assert!(summary.contains("PINCH=") && summary.contains("SLIVER=") && summary.contains("HIER="));
+    // compact keeps the numbers a verdict is fed by and drops the lists
+    assert_eq!(c_res.get("topology").get("watertight").as_bool(), true);
     assert_eq!(
-        c_res.get("topology"),
+        c_res.get("edge_finish").get("worst_razor_spans"),
         &Val::Null,
-        "compact pass should omit verbose blocks"
+        "compact pass should omit verbose lists"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -523,8 +525,9 @@ fn shape_diff_bulged_slice_overlay_and_batch_dag() {
     );
     let res = diff_env.get("result");
     assert_eq!(res.get("ok").as_bool(), true);
-    assert_eq!(res.get("passed").as_bool(), false);
+    assert_eq!(res.get("passed"), &Val::Null, "no thresholds, no verdict");
     assert!(res.get("silhouette_iou").as_f64() < 0.95);
+    assert!(res.get("slice_width_err_pct").as_f64() > 20.0);
 
     let slices = res.get("slice_errors").as_arr();
     assert!(!slices.is_empty());
@@ -575,7 +578,7 @@ fn shape_diff_bulged_slice_overlay_and_batch_dag() {
 
     // Test compact flag
     let diff_compact = format!(
-        r#"{{"op":"shape-diff","model":"{}","reference":"{}","auto_align":true,"axis":"y","slices":10,"compact":true}}"#,
+        r#"{{"op":"shape-diff","model":"{}","reference":"{}","auto_align":true,"axis":"y","slices":10,"compact":true,"thresholds":{{"silhouette_iou":0.9,"contour_chamfer_px":4,"aspect_ratio_err_pct":5,"slice_width_err_pct":8}}}}"#,
         bulged_glb.to_string_lossy().replace('\\', "\\\\"),
         ref_png.to_string_lossy().replace('\\', "\\\\"),
     );
@@ -587,7 +590,8 @@ fn shape_diff_bulged_slice_overlay_and_batch_dag() {
     let c_res = c_env.get("result");
     assert_eq!(c_res.get("passed").as_bool(), false);
     assert!(c_res.get("summary").as_str().starts_with("SHAPE_DIFF=FAIL"));
-    assert!(c_res.get("suggested_patches").as_arr().len() <= 3);
+    let patches = c_res.get("suggested_patches").as_arr();
+    assert!(!patches.is_empty() && patches.len() <= 3, "{patches:?}");
 
     // Test Batch DAG wiring (`shot` -> `mesh-qa` + `shape-diff` via @id)
     let batch_root = dir.join("batch_out");

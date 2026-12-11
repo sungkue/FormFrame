@@ -1,6 +1,6 @@
-use super::{Scene, views::Lighting, views_of};
+use super::{Scene, View, views::Lighting, views_of};
 use crate::{
-    R, fail,
+    R,
     json::*,
     material::Materials,
     model::Model,
@@ -8,9 +8,34 @@ use crate::{
 };
 use std::{io::Write, path::Path};
 
+/// Files a `passes: []` shot writes instead of frames; the first one set is its batch product.
+pub const TRACK_OUTPUTS: [&str; 5] = [
+    "camera_out",
+    "light_track_out",
+    "trajectory_out",
+    "state_out",
+    "events_out",
+];
+
+pub fn track_output(j: &J) -> Option<&str> {
+    TRACK_OUTPUTS.iter().find_map(|k| j[*k].s().ok())
+}
+
+/// The cast as `acting` reads it, in scene order.
+fn cast<'a>(actors: &'a [super::Actor], labels: &'a [String]) -> Vec<crate::acting::CastRef<'a>> {
+    actors
+        .iter()
+        .zip(labels)
+        .map(|(a, label)| crate::acting::CastRef {
+            label: label.as_str(),
+            model: a.model.as_ref(),
+            timeline: &a.timeline,
+        })
+        .collect()
+}
+
 pub(super) struct World {
     pub(super) clock: crate::vfx::Clock,
-    pub(super) single: Option<usize>,
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) world_fx: crate::shot_world::WorldFx,
@@ -29,6 +54,10 @@ impl World {
             actors,
             specs,
             labels,
+            script,
+            stage_rows,
+            film,
+            lo,
             ..
         } = scene;
         let duration = actors
@@ -40,9 +69,7 @@ impl World {
         let single = j["frame"].u().ok();
         let start = single.unwrap_or(j["start_frame"].opt_u(0)?);
         let end = single.unwrap_or(j["end_frame"].opt_u((duration * fps).ceil() as usize)?);
-        if end < start || end - start > 36000 {
-            return fail("invalid shot frame range");
-        }
+        crate::validate::frame_span("shot", start, end)?;
         // World continuity: IK goals, proximity triggers and trigger-driven gaze (pre-render, CPU/GPU shared).
         let fx_models: Vec<&Model> = actors.iter().map(|a| a.model.as_ref()).collect();
         let mut world_fx = crate::shot_world::WorldFx::parse(j, labels.clone(), &fx_models)?;
@@ -55,6 +82,42 @@ impl World {
                 a.timeline.post.fps = fps;
                 a.timeline.post.iks = g;
             }
+        }
+        // Script performances go on after the actors' own IK goals; props follow the final hands.
+        let mut acting = obj([]);
+        if let Some(script) = script.as_mut() {
+            let (perfs, rows) = crate::acting::animate(
+                script,
+                &cast(actors.as_slice(), labels.as_slice()),
+                fps,
+                end,
+            )?;
+            acting = rows;
+            for (a, p) in actors.iter_mut().zip(perfs) {
+                a.timeline.set_performance(p);
+            }
+            let floor_y = film.floor_y.unwrap_or(lo[1]);
+            let (anchors, throws) = crate::acting::handling::install_props(
+                script,
+                &cast(actors.as_slice(), labels.as_slice()),
+                fps,
+                end,
+                floor_y,
+            )?;
+            for (i, anchor) in anchors {
+                actors[i].timeline.anchor_to(anchor);
+            }
+            crate::acting::measure(
+                script,
+                &cast(actors.as_slice(), labels.as_slice()),
+                &mut acting,
+            );
+            if throws != J::Null {
+                acting["throws"] = throws;
+            }
+        }
+        if *stage_rows != J::Null {
+            acting["stage"] = stage_rows.clone();
         }
         if !world_fx.triggers.is_empty() {
             let seeds = state_in.map_or(J::Null, |s| s["triggers"].clone());
@@ -90,16 +153,18 @@ impl World {
                 }
             }
         }
-        let motion_reports = crate::shot_world::reports(
+        let mut motion_reports = crate::shot_world::reports(
             &views_of(&actors, &specs, &labels),
             start,
             end,
             fps,
             &clock,
         );
+        if acting != obj([]) {
+            motion_reports["acting"] = acting;
+        }
         Ok(Self {
             clock,
-            single,
             start,
             end,
             world_fx,
@@ -115,6 +180,7 @@ impl World {
     ) -> R<WorldOutputs> {
         let World {
             ref clock,
+            start,
             end,
             ref world_fx,
             ..
@@ -129,20 +195,38 @@ impl World {
         let mut world_outputs = vec![];
         let mut world_result = obj([]);
         if !world_fx.triggers.is_empty() {
-            world_result["events"] = world_fx.events_json();
+            world_result["events"] = world_fx.events_json(start, fps);
+            world_result["proximity_report"] = world_fx.proximity_report();
         }
         if let Ok(p) = j["events_out"].s() {
             let mut file = Output::new(Path::new(p))?;
-            let doc = obj([("fps", J::Num(fps)), ("events", world_fx.events_json())]);
-            file.file.write_all(doc.dump().as_bytes())?;
+            let doc = obj([
+                ("fps", J::Num(fps)),
+                ("start_frame", num(start)),
+                ("events", world_fx.events_json(start, fps)),
+            ]);
+            // same number printing as the reply, so a value read from either compares equal
+            file.file.write_all(crate::server::shaped(&doc).dump().as_bytes())?;
             file.file.flush()?;
             world_result["events_out"] = st(&file.path.to_string_lossy());
             world_outputs.push(file.into_sealed());
         }
         if let Ok(p) = j["state_out"].s() {
             let paints: Vec<Option<&Materials>> = actors.iter().map(|a| a.paint.as_ref()).collect();
+            // the pose the last frame renders: spring chains / cloth from the physics bake included
+            let poses: Vec<_> = actors
+                .iter()
+                .map(|a| {
+                    let (mut world, place) = a.timeline.at(&a.model, clock.at(end as f64 / fps));
+                    if let Some(state) = a.snapshots.get(end - self.start) {
+                        a.physics.pose(state, &mut world, place);
+                    }
+                    (world, place)
+                })
+                .collect();
             let snap = crate::shot_world::snapshot(
                 &views_of(&actors, &specs, &labels),
+                &poses,
                 &world_fx,
                 &paints,
                 &lighting.local_at(scene, self, end)?,
@@ -160,5 +244,58 @@ impl World {
             result: world_result,
             files: world_outputs,
         })
+    }
+
+    /// `trajectory_out`: per-frame actor roots and camera from the same timeline and views the
+    /// renderer reads, so the numbers match the rendered frames.
+    pub(super) fn write_trajectory(&self, p: &str, scene: &Scene, views: &[View]) -> R<Sealed> {
+        let fps = scene.fps;
+        let mut file = Output::new(Path::new(p))?;
+        write!(
+            file.file,
+            "{{\"units\":{{\"pos\":\"m\",\"rot\":\"quat_xyzw\",\"up\":\"+Y\",\"time\":\"s\"}},\"space\":\"gltf\",\"fps\":{fps},\"frames\":["
+        )?;
+        for (i, view) in views.iter().enumerate() {
+            let f = self.start + i;
+            let time = f as f64 / fps;
+            let sim_t = self.clock.at(time);
+            let mut actors = obj([]);
+            for (a, label) in scene.actors.iter().zip(&scene.labels) {
+                let place = a.timeline.at(&a.model, sim_t).1;
+                let tr = place.decomp();
+                let mut row = obj([
+                    ("pos", nums(place.1.a())),
+                    ("rot_xyzw", nums(tr.q.a())),
+                    ("scale", nums(tr.s.a())),
+                ]);
+                if let Some(track) = &a.flight {
+                    // the solver state at the time the anchor was sampled (`Timeline::at` quantizes)
+                    let s = track.sample(a.timeline.quantize(sim_t));
+                    row["flight"] = obj([
+                        ("vel_mps", nums(s.vel.a())),
+                        ("mass_kg", J::Num(s.mass)),
+                        ("throttle", J::Num(s.thrust)),
+                        ("rcs", nums(s.rcs_thruster_weights)),
+                    ]);
+                }
+                actors[label.as_str()] = row;
+            }
+            // the camera_out row (one definition of the reported camera), minus its frame keys
+            let mut camera = view.track(f, time, false);
+            if let J::Obj(m) = &mut camera {
+                m.remove("frame");
+                m.remove("time_s");
+            }
+            let row = obj([
+                ("frame", num(f)),
+                ("time_s", J::Num(time)),
+                ("actors", actors),
+                ("camera", camera),
+            ]);
+            write!(file.file, "{}{}", if i == 0 { "" } else { "," }, row.dump())?;
+        }
+        write!(file.file, "]}}")?;
+        file.file.flush()?;
+        Ok(file.into_sealed())
     }
 }

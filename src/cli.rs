@@ -1,27 +1,93 @@
 use crate::{
-    J, R, autostart, autotune, discovery, ext, fail, forma, obj, ops, parse, read_json, server,
-    shell, st, system,
+    J, R, autostart, autotune, buffers, discovery, ext, fail, forma, job_script, num, obj, ops,
+    parse, server, shell, st, system,
 };
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
 
-fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
-    let (dir, mut j) = if path == Path::new("-") {
+/// The first non-whitespace byte after a BOM is `{`, or there is none: the job is JSON.
+fn json_first(b: &[u8]) -> bool {
+    let text = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+    matches!(
+        text.iter().find(|b| !b.is_ascii_whitespace()),
+        None | Some(b'{')
+    )
+}
+/// A job's request, the folder its relative paths start from, and the script lines of its paths.
+/// The first non-whitespace byte after a BOM decides the form: `{` (or nothing) is JSON, read exactly
+/// as before; anything else is a job script (`docs/ai/script.md`), whose source map is empty for JSON.
+fn load_job(path: &Path, op: Option<&str>) -> R<(PathBuf, J, job_script::SourceMap)> {
+    let stdin = path == Path::new("-");
+    let (dir, b, abs) = if stdin {
         let mut b = vec![];
         std::io::stdin().take((4 << 20) + 1).read_to_end(&mut b)?;
         if b.len() > 4 << 20 {
             return fail("job exceeds 4 MiB");
         }
-        (std::env::current_dir()?, parse(&b)?)
+        if b.trim_ascii().is_empty() {
+            return fail("empty input: expected a JSON job on stdin");
+        }
+        (std::env::current_dir()?, b, None)
     } else {
-        let path = std::path::absolute(path)?;
+        let abs = std::path::absolute(path)?;
+        // a model or image here gets the job to write, before its size could matter
+        let mut head = [0u8; 512];
+        let n = std::fs::File::open(&abs)
+            .and_then(|mut f| f.read(&mut head))
+            .map_err(|e| format!("{}: {e}", abs.display()))?;
+        if !json_first(&head[..n])
+            && (head[..n].contains(&0)
+                || std::str::from_utf8(&head[..n]).is_err_and(|e| e.error_len().is_some()))
+        {
+            return fail(&input_file_hint(path, op));
+        }
+        let script = !json_first(&head[..n]);
+        let b = buffers::read_file(&abs, 4 << 20).map_err(|e| {
+            // a large text input file (OBJ, BVH, PLY) here also gets the job to write
+            if script && path.extension().is_none_or(|x| x != "ff") {
+                input_file_hint(path, op).into()
+            } else {
+                e
+            }
+        })?;
         (
-            path.parent().ok_or("invalid job path")?.to_owned(),
-            read_json(&path)?,
+            abs.parent().ok_or("invalid job path")?.to_owned(),
+            b,
+            Some(abs),
         )
     };
+    if json_first(&b) {
+        let j = parse(&b).map_err(|e| match &abs {
+            Some(abs) => format!("{}: {e}", abs.display()).into(),
+            None => e,
+        })?;
+        return Ok((dir, j, Default::default()));
+    }
+    let Some(src) = std::str::from_utf8(&b).ok().filter(|s| !s.contains('\0')) else {
+        return fail(&if stdin {
+            "the job on stdin is neither JSON nor a UTF-8 job script".to_owned()
+        } else {
+            input_file_hint(path, op)
+        });
+    };
+    let (j, lines) = job_script::eval(src).map_err(|e| {
+        if stdin || path.extension().is_some_and(|x| x == "ff") {
+            e
+        } else {
+            format!("{e} (read as a job script because it does not start with '{{'; if it is an input file: {})", input_file_hint(path, op))
+        }
+    })?;
+    Ok((dir, j, lines))
+}
+/// The job and the path notes of `ops::resolve`.
+fn read_job(
+    path: &Path,
+    operation: Option<&str>,
+    dry: bool,
+) -> R<(J, Vec<J>, job_script::SourceMap)> {
+    let (dir, mut j, lines) = load_job(path, operation)?;
     if !matches!(j, J::Obj(_)) {
         return fail("job must be a JSON object");
     }
@@ -44,8 +110,96 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
     if dry {
         j["dry_run"] = J::Bool(true)
     }
-    ops::resolve(&mut j, &dir)?;
-    Ok(j)
+    let op = j["op"].s().unwrap_or("").to_owned();
+    let notes = ops::resolve(&mut j, &dir).map_err(|e| lines.decorate(&e.to_string(), &op))?;
+    Ok((j, notes, lines))
+}
+/// `ops::resolve` runs in this process, outside the server's `adjusted` meter: its notes join the reply here,
+/// beside `result` only, as the server's rows do.
+fn with_notes(mut response: J, notes: Vec<J>) -> R<J> {
+    if response["error"] == J::Null {
+        for n in notes {
+            response["adjusted"].push(n)?;
+        }
+    }
+    Ok(response)
+}
+/// The positional argument is the job file. A model, image or other input there gets the job to
+/// write instead of a parser error.
+fn input_file_hint(given: &Path, op: Option<&str>) -> String {
+    let field = op
+        .and_then(op_schema)
+        .and_then(|s| {
+            s["required"]
+                .list()
+                .ok()?
+                .iter()
+                .filter_map(|k| k.s().ok())
+                .find(|k| ops::INPUT_FIELDS.contains(k))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "model".into());
+    let op = op.unwrap_or("<op>");
+    let job = obj([
+        ("op", st(op)),
+        (field.as_str(), st(&given.to_string_lossy())),
+    ])
+    .dump();
+    format!(
+        "{} is not a job JSON file: the last argument is the path of a job JSON object, and input files go inside the job. Write {job} to job.json and run: formframe {op} --json job.json (or pipe it: formframe submit --json -); fields: formframe tool describe --op {op}",
+        given.display()
+    )
+}
+/// The schema of a built-in or extension op, for help text and argument guidance.
+fn op_schema(op: &str) -> Option<J> {
+    match ops::lookup(op)? {
+        ops::Op::Ext(h) => Some(h.spec().schema),
+        // with the extension fields the op takes; an extension op keeps its self-contained schema
+        ops::Op::Builtin(_) => {
+            Some(ext::job_schema()["$defs"][format!("op_{op}").as_str()].clone())
+        }
+    }
+}
+/// `formframe <op> --help`: what to supply and where the rest is, not the schema.
+fn op_usage(op: &str, schema: &J) -> String {
+    let required: Vec<&str> = schema["required"]
+        .list()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|k| k.s().ok())
+        .filter(|k| *k != "op")
+        .collect();
+    let mut out = format!(
+        "formframe {op} [--auto-start|--standalone] [--dry-run] [--json] JOB.json|-\n  required: {}\n",
+        if required.is_empty() {
+            "(none besides op)".to_owned()
+        } else {
+            required.join(", ")
+        }
+    );
+    if let Ok(example) = discovery::template(Some(op), true) {
+        out.push_str(&format!(
+            "  example:  formframe {op} --json job.json   with job.json = {}\n",
+            example.dump()
+        ));
+    }
+    out.push_str(&format!(
+        "  fields:   formframe tool describe --op {op} --json   (--fields a.b expands one, --full gives all)\n  skeleton: formframe tool template {op} --minimal --json\n  schema:   formframe {op} --schema   (full JSON schema of this op)"
+    ));
+    out
+}
+/// `--renderer` goes into a job whose op schema takes `renderer` and that sets none.
+fn with_renderer(job: &mut J, mode: Option<&str>) {
+    if let Some(mode) = mode
+        && job["renderer"] == J::Null
+        && job["op"]
+            .s()
+            .ok()
+            .and_then(op_schema)
+            .is_some_and(|s| s["properties"]["renderer"] != J::Null)
+    {
+        job["renderer"] = st(mode);
+    }
 }
 fn split_list(s: &str) -> Vec<String> {
     s.split(',')
@@ -53,7 +207,7 @@ fn split_list(s: &str) -> Vec<String> {
         .filter(|c| !c.is_empty())
         .collect()
 }
-fn option(args: &mut Vec<String>, flag: &str) -> R<Option<String>> {
+pub(crate) fn option(args: &mut Vec<String>, flag: &str) -> R<Option<String>> {
     let Some(i) = args.iter().position(|s| s == flag) else {
         return Ok(None);
     };
@@ -111,12 +265,10 @@ fn limit(
 fn entry() -> R<()> {
     const MAX_WORKERS: usize = 256;
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
-    if ext::current().is_none()
-        && args
-            .first()
-            .is_some_and(|a| ext::is_reserved_pro_op(a.as_str()))
+    if let Some(name) = args.first()
+        && let Some(addin) = ext::missing_addin(name)
     {
-        return ext::pro_required_error();
+        return ext::pro_required_error(addin, name);
     }
     if args.first().map(String::as_str) == Some("forma")
         && !matches!(
@@ -147,49 +299,52 @@ fn entry() -> R<()> {
         .map(autostart::prepare)
         .transpose()?;
     args.retain(|a| !a.starts_with("--ready-event="));
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty()
+        || args
+            .iter()
+            .any(|a| a == "--help" || a == "-h" || a == "--schema")
+    {
         if args.first().map(String::as_str) == Some("tool") {
             println!(
-                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] --json"
+                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude [screen]"
             );
             return Ok(());
         }
         if args.first().map(String::as_str) == Some("explore") {
             println!(
-                "formframe explore [--auto-start|--standalone] [--scope NAME] [--allow codes] [--override f.json,k=v] [--json] AXES JOB.json|-
-  (= formframe shot --explore AXES JOB.json): renders a 3x3 (or 1x3) sheet of coarse cells, no cold renders first.
-  AXES          1-2 comma-separated axes (a 3rd is ignored); each is a dotted JSON path into the scene,
-                array items by numeric index (point_lights.0.intensity), hook uniforms as <field>.<uniform>
-  --scope NAME  fork-join worker shard: ledger, sheet and cells are kept per scope
-  --allow codes probe codes you intend (e.g. chromatic_skew,isotropic_halo_bleed)
+                "formframe explore [--auto-start|--standalone] [--scope NAME] [--allow names] [--override f.json,k=v] [--json] AXES JOB.json|-
+  (= formframe shot --explore AXES JOB.json): renders one cell per combination of the axis values, in a sheet whose
+  rows hold the first axis's values; reports each cell's values and probe numbers.
+  AXES          comma-separated axes, each a dotted JSON path into the scene, array items by numeric index
+                (point_lights.0.intensity), hook uniforms as <field>.<uniform>. name=v1:v2:.. sweeps those values
+                (JSON, else a string); a bare name sweeps 3 values around its current number
+  --scope NAME  fork-join worker shard: sheet and cells are kept per scope
+  --allow names probe_thresholds measurements whose codes are dropped
   --auto-start  start the daemon if none is running; --standalone renders in this process instead
 Adopt a cell (no render), with the same --scope:
   formframe shot --scope NAME --pick-cell N --out-patch P JOB.json   N = 1..=cells of the last sweep; writes the cell's fragment to P
 Examples:
-  formframe explore --auto-start point_lights.0.intensity,bloom.intensity --json scene.json
+  formframe explore --auto-start point_lights.0.intensity,bloom.intensity=0.2:0.4:0.8 --json scene.json
   formframe shot --auto-start --scope plume --pick-cell 5 --out-patch tmp/patches/plume.json --json scene.json"
             );
             return Ok(());
         }
         let schema = discovery::schema();
-        if let Some(op) = args.first().filter(|s| !s.starts_with('-')) {
-            match ops::lookup(op) {
-                Some(ops::Op::Ext(h)) => {
-                    println!("{}", h.spec().schema.dump());
-                    return Ok(());
-                }
-                Some(ops::Op::Builtin(_)) => {
-                    println!("{}", schema["$defs"][format!("op_{op}").as_str()].dump());
-                    return Ok(());
-                }
-                None => {}
+        if let Some(op) = args.first().filter(|s| !s.starts_with('-'))
+            && let Some(spec) = op_schema(op)
+        {
+            if args.iter().any(|a| a == "--schema") {
+                println!("{}", spec.dump());
+            } else {
+                println!("{}", op_usage(op, &spec));
             }
+            return Ok(());
         }
         if args.iter().any(|s| s == "--json") {
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot gate (opt-in): --autotune --explore a[,b] --allow codes --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore a[,b] JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE=1 (shot gate on), FORMFRAME_AUTOTUNE_DIR\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -215,6 +370,14 @@ Examples:
             }
         }
     }
+    // without the Pro auth hook `auth <KEY>` would be read as a job file path
+    if args.first().map(String::as_str) == Some("auth") {
+        return fail(&format!(
+            "`{}` installs a FormFrame Pro license key and runs only in the FormFrame Pro build; this build has no paid add-ins (formframe tool index --json lists them). Get a license and the Pro build: {}",
+            ext::PRO_INSTALL,
+            ext::PRO_PURCHASE
+        ));
+    }
     let standalone = args.iter().any(|s| s == "--standalone");
     let pin = if args.iter().any(|s| s == "--no-pin") {
         false
@@ -225,7 +388,7 @@ Examples:
     };
     let pipe = setting(option(&mut args, "--pipe")?, "FORMFRAME_PIPE")?;
     let mut gate = autotune::GateOpts {
-        // Intentional looks exempted from the shot probe, e.g. `--allow chromatic_skew,hero_occlusion`.
+        // Measurements whose probe_thresholds codes a shot drops, e.g. `--allow chroma_skew,hero_occlusion`.
         allow: option(&mut args, "--allow")?
             .map(|s| split_list(&s))
             .unwrap_or_default(),
@@ -236,20 +399,45 @@ Examples:
             .map(|n| {
                 n.parse::<usize>()
                     .ok()
-                    .filter(|n| (1..=9).contains(n))
-                    .ok_or("--pick-cell expects 1..9")
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| format!("--pick-cell {n}: expects a cell number, 1 or more"))
             })
             .transpose()?,
-        explore: option(&mut args, "--explore")?.map(|s| split_list(&s)),
+        explore: option(&mut args, "--explore")?
+            .map(|s| autotune::parse_axes(&s))
+            .transpose()?,
         ..Default::default()
     };
-    let renderer = setting(option(&mut args, "--renderer")?, "FORMFRAME_RENDERER")?;
+    // The flag is per request: it travels in the job, since a running daemon keeps its own default.
+    let renderer_flag = option(&mut args, "--renderer")?;
+    let renderer = setting(renderer_flag.clone(), "FORMFRAME_RENDERER")?;
     if let Some(ref mode) = renderer {
         system::set_default_renderer(mode)?;
     }
     args.retain(|s| s != "--standalone");
     let local = standalone || args.first().is_some_and(|s| s == "serve");
     let auto_start = args.iter().any(|s| s == "--auto-start");
+    if !(local || auto_start)
+        && let Some(i) = args.iter().position(|a| {
+            [
+                "--threads",
+                "--renders",
+                "--cpu-pct",
+                "--mem-mb",
+                "--pin",
+                "--no-pin",
+            ]
+            .contains(&a.as_str())
+        })
+    {
+        let given = match args[i].as_str() {
+            flag @ ("--pin" | "--no-pin") => flag.to_owned(),
+            flag => format!("{flag} {}", args.get(i + 1).map_or("", String::as_str)),
+        };
+        return fail(&format!(
+            "{given}: a process-wide limit, read only by --standalone, --auto-start (when it starts the daemon) or formframe serve; a running daemon keeps the limits it started with"
+        ));
+    }
     let cpu_pct = if local || auto_start {
         limit(&mut args, "--cpu-pct", "FORMFRAME_CPU_PCT", 10, 100)?
     } else {
@@ -315,20 +503,19 @@ Examples:
     }
     let dry = args.iter().any(|a| a == "--dry-run");
     gate.is_final = args.iter().any(|a| a == "--final");
-    gate.autotune = args.iter().any(|a| a == "--autotune");
     args.retain(|a| {
         a != "--dry-run"
             && a != "--final"
-            && a != "--autotune"
-            && a != "--no-autotune" // accepted for old scripts; plain render is the default now
+            && a != "--autotune" // both accepted for old scripts; they change nothing
+            && a != "--no-autotune"
             && a != "--json"
             && a != "--human"
             && a != "--auto-start"
             && a != "--notify-ready"
     });
-    // `formframe explore a[,b] JOB.json` = `formframe shot --explore a[,b] JOB.json`.
+    // `formframe explore AXES JOB.json` = `formframe shot --explore AXES JOB.json`.
     if args.first().map(String::as_str) == Some("explore") && args.len() == 3 {
-        gate.explore = Some(split_list(&args[1]));
+        gate.explore = Some(autotune::parse_axes(&args[1])?);
         args = vec!["shot".into(), args.remove(2)];
     }
     if args.first().map(String::as_str) == Some("tool") {
@@ -366,26 +553,36 @@ Examples:
         Some("shell")
             if args.len() >= 2
                 && args[1] != "-"
-                && !args[1].to_ascii_lowercase().ends_with(".json") =>
+                && !args[1].to_ascii_lowercase().ends_with(".json")
+                && !args[1].to_ascii_lowercase().ends_with(".ff") =>
         {
             let mut job = shell::parse_cli(&args[1..])?;
             if dry {
                 job["dry_run"] = J::Bool(true);
             }
-            ops::resolve(&mut job, &std::env::current_dir()?)?;
+            let notes = ops::resolve(&mut job, &std::env::current_dir()?)?;
+            with_renderer(&mut job, renderer_flag.as_deref());
             let response = autotune::run(&job, None, &gate, &mut send)?;
-            server::print_response(&job, response)
+            server::print_response(&job, with_notes(response, notes)?)
         }
         Some(_) if args.len() == 2 || (standalone && args.len() == 1) => {
             let operation = (args.len() == 2 && args[0] != "submit").then(|| args[0].as_str());
-            let job = read_job(Path::new(args.last().unwrap()), operation, dry)?;
+            let (mut job, notes, lines) =
+                read_job(Path::new(args.last().unwrap()), operation, dry)?;
+            with_renderer(&mut job, renderer_flag.as_deref());
             let job_path = Path::new(args.last().unwrap());
+            let op = job["op"].s().unwrap_or("").to_owned();
             let response = autotune::run(
                 &job,
                 (job_path != Path::new("-")).then_some(job_path),
                 &gate,
                 &mut send,
-            )?;
+            )
+            .map_err(|e| lines.decorate(&e.to_string(), &op))?;
+            let mut response = with_notes(response, notes)?;
+            if let Ok(e) = response["error"].s() {
+                response["error"] = st(&lines.decorate(e, &op));
+            }
             server::print_response(&job, response)
         }
         _ => fail(
@@ -488,9 +685,12 @@ fn run_tool(args: &[String]) -> R<()> {
         Some("template") => {
             let mut target: Option<&str> = None;
             let mut minimal = false;
+            let mut script = false;
             for arg in &args[1..] {
                 if arg == "--minimal" {
                     minimal = true;
+                } else if arg == "--script" {
+                    script = true;
                 } else if arg.starts_with('-') {
                     return fail(&format!("unknown tool template flag '{arg}'"));
                 } else if target.is_none() {
@@ -499,11 +699,56 @@ fn run_tool(args: &[String]) -> R<()> {
                     return fail("tool template accepts at most one template name");
                 }
             }
-            println!("{}", discovery::template(target, minimal)?.dump());
+            let template = discovery::template(target, minimal)?;
+            if script {
+                print!("{}", job_script::print(&template));
+            } else {
+                println!("{}", template.dump());
+            }
+            Ok(())
+        }
+        // either form in, the request out: JSON on stdout (sizes on stderr), or script text with --script
+        Some("script") if args.len() == 2 || (args.len() == 3 && args[2] == "--script") => {
+            let (_, request, _) = load_job(Path::new(&args[1]), None)?;
+            if args.len() == 3 {
+                print!("{}", job_script::print(&request));
+                return Ok(());
+            }
+            let text = request.dump();
+            println!("{text}");
+            let mut sizes = obj([("request_bytes", num(text.len()))]);
+            if let Ok(m) = std::fs::metadata(&args[1]) {
+                sizes["input_bytes"] = num(m.len() as usize);
+            }
+            eprintln!("{}", sizes.dump());
+            Ok(())
+        }
+        Some("preset") if args.len() <= 3 => {
+            println!(
+                "{}",
+                discovery::preset(&args[1..].iter().map(String::as_str).collect::<Vec<_>>())?
+                    .dump()
+            );
+            Ok(())
+        }
+        Some("shader-prelude") if args.len() == 2 && args[1] == "screen" => {
+            print!(
+                "{}// screen_shaders[].uniforms: one `uniform <float|vec2|vec3|vec4> <key>;` line per key your file does not declare\n\n// your .glsl file (line 1 = first line of the file)\n{}",
+                crate::screen_shader::PRELUDE,
+                crate::screen_shader::MAIN
+            );
+            Ok(())
+        }
+        Some("shader-prelude") if args.len() == 1 => {
+            print!(
+                "{}// custom_shader.uniforms: one `uniform <float|vec2|vec3|vec4> <key>;` line per key your file does not declare\n\n// your .glsl file (line 1 = first line of the file)\n{}",
+                crate::gpu::CUSTOM_FS_PRELUDE,
+                crate::gpu::CUSTOM_FS_MAIN
+            );
             Ok(())
         }
         _ => fail(
-            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | template [list|<op|workflow>] [--minimal]]",
+            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | template [list|<op|workflow>] [--minimal] [--script] | script JOB [--script] | preset [<family>] [<name>] | shader-prelude [screen]]",
         ),
     }
 }
@@ -519,14 +764,7 @@ pub fn run_cli_with_extensions(registry: Option<ext::ExtensionRegistry>) {
         ext::install_global(reg);
     }
     if let Err(e) = entry() {
-        let msg = obj([
-            ("error", st(&e.to_string())),
-            (
-                "hint",
-                st("Check command/fields with: formframe tool index | formframe tool describe --op <op>."),
-            ),
-        ])
-        .dump();
+        let msg = obj([("error", st(&e.to_string()))]).dump();
         if std::env::args().any(|a| a == "--json") {
             println!("{msg}");
         } else {

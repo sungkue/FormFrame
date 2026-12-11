@@ -221,13 +221,17 @@ pub fn pack(doc: &mut J, mut binary: Vec<u8>, path: &Path) -> R<(Vec<u8>, Vec<De
 
 pub fn read_file(p: &Path, limit: u64) -> R<Vec<u8>> {
     let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    if f.metadata()?.len() > limit {
-        return fail("input exceeds memory budget");
+    let size = f.metadata()?.len();
+    if size > limit {
+        return fail(&format!(
+            "{}: input exceeds memory budget ({size} bytes, limit {limit})",
+            p.display()
+        ));
     }
     let mut b = vec![];
     f.take(limit + 1).read_to_end(&mut b)?;
     if b.len() as u64 > limit {
-        return fail("input grew beyond limit");
+        return fail(&format!("{}: input grew beyond limit", p.display()));
     }
     Ok(b)
 }

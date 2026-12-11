@@ -3,21 +3,15 @@
 use crate::{
     R, fail,
     json::*,
-    material::{Materials, PaintPatch},
+    keys::mix,
+    material::{MatKey, MatTrack, Materials, PaintPatch, parse_material_keys},
     math::*,
     model::Model,
     render_types::LocalLight,
     shot_beats::{IkGoal, LookGoal, Timeline, Track, heading},
-    timeline::smoothstep,
 };
 use std::path::Path;
 
-fn curve(c: &J, u: f64) -> R<f64> {
-    match c.s() {
-        Ok("smoothstep") | Ok("ease") => Ok(smoothstep(u)),
-        _ => crate::timeline::ease(c, u.clamp(0., 1.)),
-    }
-}
 fn rgb(v: &J, what: &str) -> R<Option<[f64; 3]>> {
     if *v == J::Null {
         return Ok(None);
@@ -30,90 +24,6 @@ fn rgb(v: &J, what: &str) -> R<Option<[f64; 3]>> {
 }
 fn mix3(a: [f64; 3], b: [f64; 3], u: f64) -> [f64; 3] {
     std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * u).max(0.))
-}
-
-struct MatKey {
-    frame: usize,
-    emission: Option<[f64; 3]>,
-    color: Option<[f64; 3]>,
-    rough: Option<f64>,
-    curve: J,
-}
-struct MatGroup {
-    pattern: String,
-    keys: Vec<MatKey>,
-}
-impl MatGroup {
-    fn field<T: Copy>(
-        &self,
-        f: usize,
-        get: impl Fn(&MatKey) -> Option<T>,
-        lerp: impl Fn(T, T, f64) -> T,
-    ) -> Option<T> {
-        let keyed: Vec<&MatKey> = self.keys.iter().filter(|k| get(k).is_some()).collect();
-        let next = keyed.partition_point(|k| k.frame <= f);
-        match (next.checked_sub(1).map(|i| keyed[i]), keyed.get(next)) {
-            (None, None) => None,
-            (None, Some(b)) => get(b),
-            (Some(a), None) => get(a),
-            (Some(a), Some(b)) => {
-                let u = (f - a.frame) as f64 / (b.frame - a.frame) as f64;
-                let u = curve(&a.curve, u).unwrap_or(u);
-                Some(lerp(get(a)?, get(b)?, u))
-            }
-        }
-    }
-    fn eval(&self, f: usize) -> PaintPatch {
-        PaintPatch {
-            emission: self.field(f, |k| k.emission, mix3),
-            color: self.field(f, |k| k.color, mix3),
-            rough: self.field(f, |k| k.rough, |a, b, u| a + (b - a) * u),
-        }
-    }
-}
-fn parse_material_keys(j: &J) -> R<Vec<MatGroup>> {
-    let mut groups: Vec<MatGroup> = vec![];
-    for k in j["material_keys"].list()? {
-        if k["keys"] != J::Null {
-            continue;
-        }
-        let pattern = k["match"].s()?.to_lowercase();
-        if pattern.is_empty() {
-            return fail("material_keys.match must be nonempty");
-        }
-        let rough = if k["roughness"] == J::Null {
-            None
-        } else {
-            let r = k["roughness"].f()?;
-            if !(0.0..=1.).contains(&r) {
-                return fail("material_keys.roughness must be within 0..1");
-            }
-            Some(r)
-        };
-        let key = MatKey {
-            frame: k["frame"].u()?,
-            emission: rgb(&k["emissive"], "material_keys.emissive")?,
-            color: rgb(&k["color"], "material_keys.color")?,
-            rough,
-            curve: k["curve"].clone(),
-        };
-        curve(&key.curve, 0.5).map_err(|e| format!("material_keys.curve: {e}"))?;
-        if key.emission.is_none() && key.color.is_none() && key.rough.is_none() {
-            return fail("material_keys entry needs emissive, color or roughness");
-        }
-        if let Some(g) = groups.iter_mut().find(|g| g.pattern == pattern) {
-            if g.keys.last().is_some_and(|l| l.frame >= key.frame) {
-                return fail("material_keys frames must increase per match");
-            }
-            g.keys.push(key);
-        } else {
-            groups.push(MatGroup {
-                pattern,
-                keys: vec![key],
-            });
-        }
-    }
-    Ok(groups)
 }
 
 struct Action {
@@ -136,6 +46,12 @@ pub struct Trigger {
     attack: f64,
     decay: f64,
     overshoot: f64,
+    /// Share of `attack` spent rising to `overshoot`; the rest settles to 1.
+    overshoot_at: f64,
+    /// Easing of each envelope segment (`keys::curve` spec).
+    curve: J,
+    /// A point within `radius` at frame 0 fires no enter; the trigger arms after it leaves.
+    ignore_start_inside: bool,
     actions: Vec<Action>,
 }
 #[derive(Clone, Copy)]
@@ -145,6 +61,10 @@ enum Phase {
     Fall { t0: f64, l1: f64 },
 }
 impl Trigger {
+    fn ease(&self, u: f64) -> f64 {
+        // `curve` was checked in `WorldFx::parse`; `u` is clamped into the curve's 0..=1 domain
+        crate::keys::curve(&self.curve, u.clamp(0., 1.)).unwrap_or(u)
+    }
     fn level(&self, phase: Phase, t: f64) -> f64 {
         match phase {
             Phase::Off => 0.,
@@ -153,12 +73,13 @@ impl Trigger {
                     return 1.;
                 }
                 let u = (t - t0) / self.attack;
+                let peak = self.overshoot_at;
                 if u >= 1. {
                     1.
-                } else if u < 0.6 {
-                    l0 + (self.overshoot - l0) * smoothstep(u / 0.6)
+                } else if u < peak {
+                    l0 + (self.overshoot - l0) * self.ease(u / peak)
                 } else {
-                    self.overshoot + (1. - self.overshoot) * smoothstep((u - 0.6) / 0.4)
+                    self.overshoot + (1. - self.overshoot) * self.ease((u - peak) / (1. - peak))
                 }
             }
             Phase::Fall { t0, l1 } => {
@@ -168,7 +89,7 @@ impl Trigger {
                 } else if self.decay <= 0. {
                     0.
                 } else {
-                    l1 * (1. - smoothstep(d / self.decay))
+                    l1 * (1. - self.ease(d / self.decay))
                 }
             }
         }
@@ -186,10 +107,13 @@ pub struct Run {
     levels: Vec<f64>,
     inside_end: bool,
     seeded_inside: bool,
+    /// Closest approach over frames `0..=end`: (distance m, frame, tracked world point).
+    closest: (f64, usize, V),
 }
 
 pub struct WorldFx {
-    groups: Vec<MatGroup>,
+    /// Paint-driving material key tracks; `Some(actor)` for an actor's own `material_keys`.
+    groups: Vec<(Option<usize>, MatTrack)>,
     pub triggers: Vec<Trigger>,
     runs: Vec<Run>,
     pub events: Vec<Event>,
@@ -220,7 +144,19 @@ fn light_ids(j: &J) -> R<Vec<String>> {
 }
 impl WorldFx {
     pub fn parse(j: &J, labels: Vec<String>, models: &[&Model]) -> R<Self> {
-        let groups = parse_material_keys(j)?;
+        // labels list the shot's own model first (when it has one), then actors[].
+        let actors = j["actors"].list()?;
+        let first_actor = labels.len() - actors.len();
+        let mut groups: Vec<(Option<usize>, MatTrack)> = parse_material_keys(&j["material_keys"])?
+            .into_iter()
+            .map(|t| (None, t))
+            .collect();
+        for (i, a) in actors.iter().enumerate() {
+            for t in parse_material_keys(&a["material_keys"])? {
+                groups.push((Some(first_actor + i), t));
+            }
+        }
+        groups.retain(|(_, t)| t.keys.states().any(MatKey::drives_paint));
         let ids = light_ids(j)?;
         let mut triggers = vec![];
         for t in j["proximity_triggers"].list()? {
@@ -249,17 +185,26 @@ impl WorldFx {
             let attack = t["attack_s"].opt_f(0.06)?;
             let decay = t["decay_s"].opt_f(0.35)?;
             let overshoot = t["overshoot"].opt_f(1.)?;
+            let overshoot_at = t["overshoot_at"].opt_f(0.6)?;
             if !radius.is_finite()
                 || radius <= 0.
                 || [hysteresis, hold, attack, decay]
                     .iter()
                     .any(|v| !v.is_finite() || *v < 0.)
-                || !(1.0..=4.).contains(&overshoot)
+                || !(0.0..=1.).contains(&overshoot_at)
             {
                 return fail(
-                    "proximity trigger needs radius > 0, nonnegative hysteresis/hold_s/attack_s/decay_s and overshoot in 1..4",
+                    "proximity trigger needs radius > 0, nonnegative hysteresis/hold_s/attack_s/decay_s and overshoot_at in 0..=1",
                 );
             }
+            let curve = match &t["curve"] {
+                J::Null => st("smoothstep"),
+                c => {
+                    crate::keys::curve(c, 0.5)
+                        .map_err(|e| format!("proximity_triggers '{id}'.curve: {e}"))?;
+                    c.clone()
+                }
+            };
             let mut actions = vec![];
             for a in t["actions"].list()? {
                 let light = a["light_id"].s().ok().map(str::to_owned);
@@ -325,6 +270,9 @@ impl WorldFx {
                 attack,
                 decay,
                 overshoot,
+                overshoot_at,
+                curve,
+                ignore_start_inside: t["ignore_start_inside"] == J::Bool(true),
                 actions,
             });
         }
@@ -356,7 +304,7 @@ impl WorldFx {
                 .iter()
                 .find(|s| s["id"].s().ok() == Some(trig.id.as_str()));
             let mut inside = seed.is_some_and(|s| s["inside"] == J::Bool(true));
-            let seed_level = seed.map_or(Ok(0.), |s| s["level"].opt_f(0.))?.clamp(0., 4.);
+            let seed_level = seed.map_or(Ok(0.), |s| s["level"].opt_f(0.))?;
             let mut phase = if inside {
                 Phase::Rise {
                     t0: f64::NEG_INFINITY,
@@ -372,12 +320,23 @@ impl WorldFx {
             };
             let seeded_inside = inside;
             let mut levels = Vec::with_capacity(end + 1);
+            let mut closest = (f64::INFINITY, 0, V::default());
+            // ignore_start_inside: no enter until the point has left radius + hysteresis once
+            let mut wait_exit = false;
             for f in 0..=end {
                 crate::tick()?;
                 let t = f as f64 / fps;
                 let p = sample(trig, f)?;
                 let d = (p - trig.pos).len();
-                if !inside && d <= trig.radius {
+                if d < closest.0 {
+                    closest = (d, f, p);
+                }
+                if f == 0 && trig.ignore_start_inside && !inside && d <= trig.radius {
+                    wait_exit = true;
+                }
+                if wait_exit {
+                    wait_exit = d <= trig.radius + trig.hysteresis;
+                } else if !inside && d <= trig.radius {
                     inside = true;
                     phase = Phase::Rise {
                         t0: t,
@@ -412,6 +371,7 @@ impl WorldFx {
                 levels,
                 inside_end: inside,
                 seeded_inside,
+                closest,
             });
         }
         self.events
@@ -465,9 +425,9 @@ impl WorldFx {
         let Some(names) = self.names.get(actor).and_then(|n| n.get(mid)) else {
             return false;
         };
-        self.groups
-            .iter()
-            .any(|g| Materials::name_matches(&g.pattern, names))
+        self.groups.iter().any(|(scope, g)| {
+            scope.is_none_or(|s| s == actor) && Materials::name_matches(&g.pattern, names)
+        })
             || self.triggers.iter().any(|t| {
                 t.actions.iter().any(|a| {
                     a.material
@@ -481,17 +441,23 @@ impl WorldFx {
         let n = self.names.get(actor).map_or(0, Vec::len);
         (0..n).map(|mid| self.touches(actor, mid)).collect()
     }
-    fn patch(&self, actor: usize, mid: usize, f: usize, paint: &Materials) -> PaintPatch {
+    /// `f`: output frame (trigger levels); `key_frame`: actor-clock frame (material keys).
+    fn patch(&self, actor: usize, mid: usize, f: usize, key_frame: f64, paint: &Materials) -> PaintPatch {
         let names = &self.names[actor][mid];
         let mut patch = PaintPatch::default();
-        for g in &self.groups {
-            if !Materials::name_matches(&g.pattern, names) {
+        let lerp = |x: f64, y: f64, u: f64| x + (y - x) * u;
+        for (scope, g) in &self.groups {
+            if scope.is_some_and(|s| s != actor) || !Materials::name_matches(&g.pattern, names) {
                 continue;
             }
-            let p = g.eval(f);
-            patch.emission = p.emission.or(patch.emission);
-            patch.color = p.color.or(patch.color);
-            patch.rough = p.rough.or(patch.rough);
+            let Some((a, b, u)) = g.keys.at(key_frame) else {
+                continue;
+            };
+            // A later track wins for the fields it keys; a field first keyed at `b` blends from the material.
+            patch.emission =
+                mix(a.emissive, b.emissive, u, paint.base_emission(mid), mix3).or(patch.emission);
+            patch.color = mix(a.color, b.color, u, paint.base_color(mid), mix3).or(patch.color);
+            patch.rough = mix(a.roughness, b.roughness, u, paint.base_rough(mid), lerp).or(patch.rough);
         }
         for (ti, trig) in self.triggers.iter().enumerate() {
             let e = self.level(ti, f);
@@ -519,25 +485,69 @@ impl WorldFx {
         }
         patch
     }
-    /// Per-frame patched materials for one actor, or `None` when nothing changes.
-    pub fn paint(&self, actor: usize, f: usize, paint: Option<&Materials>) -> Option<Materials> {
+    /// Per-frame patched materials for one actor, or `None` when nothing changes. `paint` is the one
+    /// this frame draws (a mesh_sequence frame's or the model's); `key_frame` is the actor-clock frame
+    /// (`keys::frame(clock.at(t), fps)`), the same time `MaterialKeys::evaluate` gets.
+    pub fn paint(
+        &self,
+        actor: usize,
+        f: usize,
+        key_frame: f64,
+        paint: Option<&Materials>,
+    ) -> Option<Materials> {
         let paint = paint?;
         if !self.active() {
             return None;
         }
-        let patches: Vec<(usize, PaintPatch)> = (0..self.names.get(actor).map_or(0, Vec::len))
+        // shortcut: a mesh_sequence frame is matched by the first frame's mesh names; upgrade if
+        // sequences change their mesh layout per frame.
+        let meshes = self.names.get(actor).map_or(0, Vec::len).min(paint.mesh_count());
+        let patches: Vec<(usize, PaintPatch)> = (0..meshes)
             .filter(|&mid| self.touches(actor, mid))
-            .map(|mid| (mid, self.patch(actor, mid, f, paint)))
+            .map(|mid| (mid, self.patch(actor, mid, f, key_frame, paint)))
             .filter(|(_, p)| !p.is_empty())
             .collect();
         (!patches.is_empty()).then(|| paint.patched(&patches))
     }
-    pub fn events_json(&self) -> J {
+    /// Frames (output frames counted from 0) of every `enter` of the trigger `id`, in order, after
+    /// [`Self::run`]; `None` when no trigger has that id. An `initial_state` seed that is already
+    /// inside is not an enter.
+    pub(crate) fn fired_frames(&self, id: &str) -> Option<Vec<usize>> {
+        let ti = self.triggers.iter().position(|t| t.id == id)?;
+        Some(
+            self.events
+                .iter()
+                .filter(|e| e.trigger == ti && e.enter)
+                .map(|e| e.frame)
+                .collect(),
+        )
+    }
+    /// One row per trigger over frames `0..=end`: enter count and the closest approach of the
+    /// tracked point to `pos` (world metres), with its frame and world position.
+    pub(crate) fn proximity_report(&self) -> J {
+        arr(self.triggers.iter().zip(&self.runs).enumerate().map(|(ti, (t, run))| {
+            let (distance, frame, at) = run.closest;
+            obj([
+                ("id", st(&t.id)),
+                (
+                    "enter_count",
+                    num(self.events.iter().filter(|e| e.trigger == ti && e.enter).count()),
+                ),
+                ("min_distance_m", J::Num(distance)),
+                ("min_distance_frame", num(frame)),
+                ("min_distance_pos", nums(at.a())),
+            ])
+        }))
+    }
+    /// `time_s`: output seconds from frame 0; `video_s`: seconds into the rendered video, whose first
+    /// frame is `start` (negative before it).
+    pub fn events_json(&self, start: usize, fps: f64) -> J {
         arr(self.events.iter().map(|e| {
             let t = &self.triggers[e.trigger];
             obj([
                 ("frame", num(e.frame)),
                 ("time_s", J::Num(e.time_s)),
+                ("video_s", J::Num((e.frame as f64 - start as f64) / fps)),
                 ("trigger_id", st(&t.id)),
                 ("kind", st(if e.enter { "enter" } else { "exit" })),
                 ("actor", st(&self.labels[t.actor])),
@@ -571,8 +581,13 @@ impl WorldFx {
             ])
         }))
     }
-    fn material_state(&self, end: usize, paints: &[Option<&Materials>]) -> J {
-        let mut patterns: Vec<String> = self.groups.iter().map(|g| g.pattern.clone()).collect();
+    fn material_state(&self, end: usize, key_frame: f64, paints: &[Option<&Materials>]) -> J {
+        let mut patterns: Vec<String> = vec![];
+        for (_, g) in &self.groups {
+            if !patterns.contains(&g.pattern) {
+                patterns.push(g.pattern.clone());
+            }
+        }
         for t in &self.triggers {
             for a in &t.actions {
                 if let Some(p) = &a.material {
@@ -593,20 +608,27 @@ impl WorldFx {
                     .and_then(|mid| paints.get(ai).copied().flatten().map(|p| (ai, mid, p)))
             });
             if let Some((ai, mid, paint)) = hit {
-                let patch = self.patch(ai, mid, end, paint);
+                let patch = self.patch(ai, mid, end, key_frame, paint);
                 entry["emissive"] = nums(patch.emission.unwrap_or(paint.base_emission(mid)));
                 entry["color"] = nums(patch.color.unwrap_or(paint.base_color(mid)));
                 entry["roughness"] = J::Num(patch.rough.unwrap_or(paint.base_rough(mid)));
-            } else if let Some(g) = self.groups.iter().find(|g| g.pattern == pattern) {
-                let patch = g.eval(end);
-                if let Some(e) = patch.emission {
+            } else if let Some((a, b, u)) = self
+                .groups
+                .iter()
+                .find(|(_, g)| g.pattern == pattern)
+                .and_then(|(_, g)| g.keys.at(key_frame))
+            {
+                // No loaded material: a field not yet keyed at `a` still blends from an unknown value, so
+                // it is left out.
+                let keyed3 = |x: Option<[f64; 3]>, y: Option<[f64; 3]>| x.zip(y).map(|(x, y)| mix3(x, y, u));
+                if let Some(e) = keyed3(a.emissive, b.emissive) {
                     entry["emissive"] = nums(e);
                 }
-                if let Some(c) = patch.color {
+                if let Some(c) = keyed3(a.color, b.color) {
                     entry["color"] = nums(c);
                 }
-                if let Some(r) = patch.rough {
-                    entry["roughness"] = J::Num(r);
+                if let Some((x, y)) = a.roughness.zip(b.roughness) {
+                    entry["roughness"] = J::Num(x + (y - x) * u);
                 }
             }
             out.push(entry);
@@ -620,8 +642,7 @@ pub fn inherit_job(j: &J) -> R<Option<(J, J)>> {
     let Ok(path) = j["initial_state"].s() else {
         return Ok(None);
     };
-    let state =
-        crate::read_json(Path::new(path)).map_err(|e| format!("initial_state {path}: {e}"))?;
+    let state = crate::read_json(Path::new(path)).map_err(|e| format!("initial_state: {e}"))?;
     if state["formframe_state"] == J::Null {
         return fail("initial_state is not a FormFrame shot state_out file");
     }
@@ -677,8 +698,13 @@ pub fn inherit_job(j: &J) -> R<Option<(J, J)>> {
     Ok(Some((job, state)))
 }
 
-/// Root placement an actor inherits from a previous cut (`actors[].inherit_state`).
-pub fn inherit_actor(state: &J, key: &str, index: usize) -> R<(V, f64, f64)> {
+/// Root placement an actor inherits from a previous cut (`actors[].inherit_state`) and the root bone
+/// the state file names.
+pub fn inherit_actor<'s>(
+    state: &'s J,
+    key: &str,
+    index: usize,
+) -> R<(V, f64, f64, Option<&'s str>)> {
     let actors = state["actors"].list()?;
     let s = actors
         .iter()
@@ -688,10 +714,37 @@ pub fn inherit_actor(state: &J, key: &str, index: usize) -> R<(V, f64, f64)> {
     let pos: V = s["pos"].numbers::<3>()?.into();
     if s["root"] != J::Null {
         let r = &s["root"];
-        Ok((r["pos"].numbers::<3>()?.into(), r["yaw_deg"].f()?, pos.1))
+        Ok((
+            r["pos"].numbers::<3>()?.into(),
+            r["yaw_deg"].f()?,
+            pos.1,
+            r["bone"].s().ok(),
+        ))
+    } else if s["rot_xyzw"] != J::Null {
+        Ok((
+            pos,
+            heading(Q::from(s["rot_xyzw"].numbers::<4>()?)),
+            pos.1,
+            None,
+        ))
     } else {
-        Ok((pos, s["rot_deg"].numbers::<3>()?[1], pos.1))
+        // state files written before `rot_xyzw` stored only the heading, as rot_deg[1]
+        Ok((pos, s["rot_deg"].numbers::<3>()?[1], pos.1, None))
     }
+}
+
+/// Inverse of the `actors[].rot_deg` rotation (`assemble::transform`): `[x, y, z]` degrees with
+/// q = Rz(z) * Ry(y) * Rx(x), y in -90..=90.
+fn euler_deg(q: Q) -> [f64; 3] {
+    let (x, y, z) = (q.rot(V(1., 0., 0.)), q.rot(V::Y), q.rot(V(0., 0., 1.)));
+    let sin_y = (-x.2).clamp(-1., 1.);
+    let [rx, rz] = if sin_y.abs() < 1. - 1e-12 {
+        [y.2.atan2(z.2), x.1.atan2(x.0)]
+    } else {
+        // gimbal lock (y = +-90): only x -+ z is defined, so z is folded into x
+        [(-z.1).atan2(y.1), 0.]
+    };
+    [rx, sin_y.asin(), rz].map(f64::to_degrees)
 }
 
 pub struct ActorView<'a> {
@@ -805,12 +858,19 @@ pub fn look_goals(
             out.push(None);
             continue;
         }
-        let m = a.model;
-        let roles = crate::pose_synth::RigRoles::resolve(m);
-        let head = roles
-            .head
-            .or(roles.neck)
-            .ok_or("actors[].look_at requires a head or neck bone")?;
+        let forward = match &spec["forward"] {
+            J::Null => None,
+            f => {
+                let v = V::from(f.numbers::<3>()?).unit();
+                if v.len() < 0.5 {
+                    return fail("actors[].look_at.forward cannot be zero");
+                }
+                Some(v)
+            }
+        };
+        let gaze =
+            crate::micro_motion::Gaze::new(a.model, &a.timeline.body, forward, [0.15, 0.35, 0.5])
+                .map_err(|e| format!("actors[].{e}"))?;
         let trigger = spec["on_trigger"]
             .s()
             .ok()
@@ -835,41 +895,43 @@ pub fn look_goals(
         };
         let weight = crate::kinematics::weight(&spec["weight"])?;
         let max_deg = spec["max_deg"].opt_f(75.)?;
+        let max_pitch = spec["max_pitch_deg"].opt_f(max_deg.min(60.))?;
         let delay = spec["delay_s"].opt_f(0.)?;
         let duration = spec["duration_s"].opt_f(0.35)?;
-        if !(0.0..=180.).contains(&max_deg) || delay < 0. || duration < 0. {
-            return fail("look_at needs max_deg in 0..180 and nonnegative delay_s/duration_s");
+        if !(0.0..=180.).contains(&max_deg)
+            || !(0.0..=180.).contains(&max_pitch)
+            || delay < 0.
+            || duration < 0.
+        {
+            return fail(
+                "look_at needs max_deg and max_pitch_deg in 0..180 and nonnegative delay_s/duration_s",
+            );
         }
-        let rest = m.world(&m.rest);
-        let base = roles
-            .chest
-            .or(roles.spine)
-            .or(roles.pelvis)
-            .or(m.parent[head]);
-        let inv = base.map_or(Q::default(), |b| rest[b].decomp().q.inv());
+        let mode = match spec["mode"].s() {
+            Ok("aim") => crate::micro_motion::LookMode::Aim,
+            _ => crate::micro_motion::LookMode::Additive,
+        };
         let fire = trigger.map(|ti| fire_time(ti).unwrap_or(f64::INFINITY));
         out.push(Some(LookGoal {
-            head,
-            neck: roles.neck,
-            chest: roles.chest.or(roles.spine),
-            base,
-            local_fwd: inv.rot(roles.forward).unit(),
-            local_up: inv.rot(V::Y).unit(),
+            gaze,
+            caps: [max_deg, max_pitch],
             target,
             weight,
-            max_deg,
             fire,
             delay,
             duration,
+            mode,
         }));
     }
     Ok(out)
 }
 
-/// Shot-end world snapshot written by `state_out` and read by `initial_state`.
+/// Shot-end world snapshot written by `state_out` and read by `initial_state`. `poses` are the
+/// rendered actor poses at `end` (physics applied), one per actor.
 #[allow(clippy::too_many_arguments)]
 pub fn snapshot(
     actors: &[ActorView],
+    poses: &[(crate::model::World, M)],
     fx: &WorldFx,
     paints: &[Option<&Materials>],
     lights: &[LocalLight],
@@ -877,16 +939,17 @@ pub fn snapshot(
     fps: f64,
     sim_t: f64,
 ) -> J {
-    let actors_json = arr(actors.iter().enumerate().map(|(i, a)| {
-        let (world, place) = a.timeline.at(a.model, sim_t);
+    let actors_json = arr(actors.iter().zip(poses).enumerate().map(|(i, (a, (world, place)))| {
         let (clip, time) = a.timeline.active_clip(sim_t);
-        let q = place.decomp().q;
+        let Tr { q, s, .. } = place.decomp();
         let mut row = obj([
             ("key", st(&a.label)),
             ("index", num(i)),
             ("model", a.spec["model"].clone()),
             ("pos", nums(place.1.a())),
-            ("rot_deg", nums([0., heading(q), 0.])),
+            ("rot_xyzw", nums(q.a())),
+            ("rot_deg", nums(euler_deg(q))),
+            ("scale", nums(s.a())),
             ("clip", st(&clip)),
             ("clip_time_s", J::Num(time)),
         ]);
@@ -923,12 +986,20 @@ pub fn snapshot(
     }));
     obj([
         ("formframe_state", num(1)),
+        (
+            "units",
+            obj([
+                ("pos", st("m")),
+                ("rot_xyzw", st("quat_xyzw")),
+                ("rot_deg", st("deg [x,y,z], q = Rz(z)*Ry(y)*Rx(x) as actors[].rot_deg")),
+            ]),
+        ),
         ("frame", num(end)),
         ("time_s", J::Num(end as f64 / fps)),
         ("fps", J::Num(fps)),
         ("actors", actors_json),
         ("lights", lights_json),
-        ("materials", fx.material_state(end, paints)),
+        ("materials", fx.material_state(end, crate::keys::frame(sim_t, fps), paints)),
         ("triggers", fx.trigger_state(end)),
     ])
 }
@@ -948,10 +1019,22 @@ pub fn reports(
         let post = &a.timeline.post;
         for g in &post.iks {
             let (mut n, mut max, mut sum) = (0usize, 0f64, 0f64);
+            let mut miss = crate::kinematics::ReachMiss::default();
             for f in start..=end {
                 let t = clock.at(f as f64 / fps);
                 let tq = a.timeline.quantize(t);
-                if g.envelope(tq * post.fps) < 0.999 {
+                let weight = g.envelope(tq * post.fps);
+                if weight <= 0. {
+                    continue;
+                }
+                // the chain as the solve sees it: gaze and later goals move it only afterwards
+                let (raw, place) = a.timeline.at_raw(a.model, t);
+                let [x, y, z] = g.ids.map(|i| place.pt(raw[i].1));
+                miss.add(
+                    f,
+                    crate::kinematics::reach_deficit(x, y, z, g.target.at(tq)),
+                );
+                if weight < 0.999 {
                     continue;
                 }
                 let (world, place) = a.timeline.at(a.model, t);
@@ -960,7 +1043,7 @@ pub fn reports(
                 max = max.max(err);
                 sum += err;
             }
-            ik.push(obj([
+            let mut row = obj([
                 ("actor", st(&a.label)),
                 ("bones", arr(g.ids.iter().map(|&i| st(&a.model.names[i])))),
                 ("frames_checked", num(n)),
@@ -969,7 +1052,9 @@ pub fn reports(
                     "mean_error_m",
                     J::Num(if n > 0 { sum / n as f64 } else { 0. }),
                 ),
-            ]));
+            ]);
+            miss.fill(&mut row);
+            ik.push(row);
         }
         if let Some(l) = &post.look {
             let (mut first, mut peak, mut last) = (None, 0f64, 0f64);
@@ -977,10 +1062,10 @@ pub fn reports(
                 let t = clock.at(f as f64 / fps);
                 let (w1, _) = a.timeline.at(a.model, t);
                 let (w0, _) = a.timeline.at_raw(a.model, t);
-                let d = w1[l.head]
+                let d = w1[l.gaze.head]
                     .decomp()
                     .q
-                    .dot(w0[l.head].decomp().q)
+                    .dot(w0[l.gaze.head].decomp().q)
                     .abs()
                     .min(1.);
                 let deg = 2. * d.acos().to_degrees();
@@ -992,7 +1077,7 @@ pub fn reports(
             }
             let mut row = obj([
                 ("actor", st(&a.label)),
-                ("head", st(&a.model.names[l.head])),
+                ("head", st(&a.model.names[l.gaze.head])),
                 ("max_turn_deg", J::Num(peak)),
                 ("end_turn_deg", J::Num(last)),
             ]);
@@ -1040,8 +1125,9 @@ pub fn validate_ik(g: &J, shot: bool) -> R<()> {
 
 /// Model-free validation of the shot world-continuity fields (run by `validate::request`).
 pub fn validate(j: &J) -> R<()> {
+    // Same actor list as `shot::scene` (the shot's own model or mesh_sequence first).
     let specs: Vec<&J> = std::iter::once(j)
-        .filter(|j| j["model"] != J::Null)
+        .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
         .chain(j["actors"].list()?)
         .collect();
     let labels: Vec<String> = specs
@@ -1087,4 +1173,48 @@ pub fn validate(j: &J) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actor_q(rot_deg: [f64; 3]) -> Q {
+        crate::assemble::transform(&obj([("rot_deg", nums(rot_deg))]))
+            .unwrap()
+            .q
+    }
+
+    #[test]
+    fn euler_deg_inverts_actor_rot_deg() {
+        for r in [
+            [0., 0., 0.],
+            [20., 35., -15.],
+            [-170., 80., 120.],
+            [0., 135., 0.],
+            [10., 90., 30.],
+            [-45., -90., 60.],
+        ] {
+            let q = actor_q(r);
+            let e = euler_deg(q);
+            assert!(e[1].abs() <= 90. + 1e-9, "{r:?} -> {e:?}");
+            assert!(q.dot(actor_q(e)).abs() > 1. - 1e-12, "{r:?} -> {e:?}");
+        }
+    }
+
+    #[test]
+    fn rootless_actor_inherits_heading_beyond_90_deg() {
+        let q = actor_q([0., 135., 0.]);
+        let row = obj([
+            ("key", st("prop")),
+            ("index", num(0)),
+            ("pos", nums([1., 0., 2.])),
+            ("rot_xyzw", nums(q.a())),
+            ("rot_deg", nums(euler_deg(q))),
+        ]);
+        let state = obj([("actors", arr([row]))]);
+        let (pos, yaw, ground, _) = inherit_actor(&state, "prop", 0).unwrap();
+        assert!((yaw - 135.).abs() < 1e-9, "{yaw}");
+        assert_eq!((pos.a(), ground), ([1., 0., 2.], 0.));
+    }
 }

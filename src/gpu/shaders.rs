@@ -72,6 +72,7 @@ uniform vec2 u_size_span;
 uniform float u_near;
 uniform vec4 u_wind_params; // strength, time, gust_speed, height_scale
 uniform vec4 u_crown_ext;   // cx, cy, cz, radius
+uniform vec3 u_render_origin; // instances are world space; everything else is relative to this
 
 out vec2 v_uv0;
 out vec2 v_uv1;
@@ -88,7 +89,7 @@ void main() {
         lp.z += (gust * 0.07) * u_wind_params.x * wf;
     }
     mat4 inst_m = mat4(a_inst_c0, a_inst_c1, a_inst_c2, a_inst_c3);
-    vec3 wp = (inst_m * vec4(lp, 1.0)).xyz;
+    vec3 wp = (inst_m * vec4(lp, 1.0)).xyz - u_render_origin;
     vec3 q = wp - (u_mode == 0 ? vec3(0.0) : u_origin_lo);
     if (u_mode == 0) {
         float px = 2.0 + (dot(wp, u_axis_r) - u_origin_lo.x) * u_scale.x;
@@ -301,6 +302,10 @@ float ff_vnoise2(float x, float y, uint seed) {
 }
 "#;
 
+/// `GLSL_LIGHTING` uniform array sizes (`#define MAX_LOCAL_LIGHTS`, `#define MAX_SHADOW_LAYERS`).
+pub(crate) const MAX_LOCAL_LIGHTS: usize = 32;
+pub(crate) const MAX_SHADOW_LAYERS: usize = 32;
+
 const GLSL_LIGHTING: &str = r#"
 #define MAX_LOCAL_LIGHTS 32
 #define MAX_SHADOW_LAYERS 32
@@ -313,6 +318,8 @@ uniform float u_view_focal;
 uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
+// GPU positions (v_world_pos, u_view_eye, lights, shadow frames) are world - u_render_origin
+uniform vec3 u_render_origin;
 
 uniform int u_pbr;
 uniform int u_shading_toon;
@@ -466,6 +473,13 @@ float local_shadow_vis(int li, vec3 p, vec3 n) {
     return persp_shadow_vis(start_layer + face, p, n, uv_scale);
 }
 
+vec3 ff_env(vec3 dir, float rough) {
+    if (u_has_env == 0) return vec3(0.0);
+    float eu = 0.5 + atan(dir.z, dir.x) / 6.28318530718;
+    float ev = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
+    return textureLod(u_env_tex, vec2(eu, ev), clamp(rough, 0.0, 1.0) * u_env_max_lod).rgb;
+}
+
 vec3 shade_surface(
     vec3 p, vec3 n, vec3 eye,
     vec3 surf_base, float surf_rough, float surf_metal, float surf_ao,
@@ -495,12 +509,7 @@ vec3 shade_surface(
     float denom_d = max(1.0 + nh * nh * (a2 - 1.0), 0.00001);
     float d_ggx = a2 / (denom_d * denom_d);
 
-    vec3 env_col = vec3(0.0);
-    if (u_has_env != 0) {
-        float eu = 0.5 + atan(refl.z, refl.x) / 6.28318530718;
-        float ev = 0.5 - asin(clamp(refl.y, -1.0, 1.0)) / 3.14159265359;
-        env_col = textureLod(u_env_tex, vec2(eu, ev), clamp(surf_rough, 0.0, 1.0) * u_env_max_lod).rgb;
-    }
+    vec3 env_col = ff_env(refl, surf_rough);
 
     vec3 f0 = vec3(surf_diel) + (surf_base - vec3(surf_diel)) * surf_metal;
     float g1 = 1.0 - nv;
@@ -797,6 +806,9 @@ uniform int u_view_ortho;
 uniform vec2 u_view_range;
 uniform float u_view_near;
 uniform float u_depth_bias_m;
+// shortcut: static buffers (terrain, instances) are f32 world, so far from the world origin they keep
+// f32 world precision; upload them relative to a shot origin when large-coordinate terrain is needed
+uniform vec3 u_static_offset; // -render origin for world-space static buffers (terrain), else 0
 
 out vec3 v_world_pos;
 out vec3 v_world_norm;
@@ -808,7 +820,8 @@ out float v_cam_z;
 out vec4 v_crown_info;
 
 void main() {
-    v_world_pos = a_pos;
+    vec3 p = a_pos + u_static_offset;
+    v_world_pos = p;
     v_world_norm = a_norm;
     v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), dot(a_norm, u_view_back));
     v_uv0 = a_uv0;
@@ -816,7 +829,7 @@ void main() {
     v_color = a_color;
     v_crown_info = vec4(0.0);
 
-    vec3 d = a_pos - u_view_eye;
+    vec3 d = p - u_view_eye;
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
     float cz = -dot(d, u_view_back);
@@ -827,19 +840,17 @@ void main() {
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
         float nz = (cz - u_depth_bias_m - 0.001) / span;
-        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+        gl_Position = vec4(nx, ny, ff_ortho_clip_z(nz), 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
-        float far_d = max(u_view_range.y, 1.0);
-        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
         float clip_z;
-        if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
+        if (abs(u_depth_bias_m) > 1e-7 && cz > u_view_near + u_depth_bias_m) {
+            // depth of the biased point, kept at this vertex's w so rasterization stays put
             float cz_d = cz - u_depth_bias_m;
-            float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-            clip_z = clip_z_d * (cz / cz_d);
+            clip_z = ff_clip_z(cz_d, u_view_near) * (cz / cz_d);
         } else {
-            clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+            clip_z = ff_clip_z(cz, u_view_near);
         }
         gl_Position = vec4(nx, ny, clip_z, cz);
     }
@@ -870,6 +881,7 @@ uniform float u_view_near;
 uniform float u_depth_bias_m;
 uniform vec4 u_wind_params; // strength, time, gust_speed, height_scale
 uniform vec4 u_crown_ext;   // cx, cy, cz, radius (>0 enables crown self-shadowing)
+uniform vec3 u_render_origin; // instances are world space; the view is relative to this
 
 out vec3 v_world_pos;
 out vec3 v_world_norm;
@@ -885,7 +897,7 @@ void main() {
     if (u_wind_params.x > 0.0) {
         float wf = smoothstep(0.05, 0.85, max(lp.y, 0.0) / max(u_wind_params.w, 0.4));
         float gust = sin(dot(a_inst_c3.xz, vec2(0.11, 0.07)) - u_wind_params.y * u_wind_params.z + a_inst_tint.a * 6.2831853);
-        float cam_d = length(a_inst_c3.xyz - u_view_eye);
+        float cam_d = length(a_inst_c3.xyz - u_render_origin - u_view_eye);
         float flutter = 0.05 * sin(u_wind_params.y * 4.3 + lp.y * 3.1 + a_inst_tint.a * 17.0) * (1.0 - smoothstep(25.0, 120.0, cam_d));
         lp.x += (gust * 0.14 + flutter) * u_wind_params.x * wf;
         lp.z += (gust * 0.07) * u_wind_params.x * wf;
@@ -897,7 +909,6 @@ void main() {
     mat3 nmat = abs(det) > 1e-12 ? transpose(inverse(m3)) : m3;
     vec3 wn = normalize(nmat * a_norm);
 
-    v_world_pos = wp;
     v_world_norm = wn;
     v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     v_uv0 = a_uv0;
@@ -911,6 +922,8 @@ void main() {
     } else {
         v_crown_info = vec4(0.0);
     }
+    wp -= u_render_origin;
+    v_world_pos = wp;
 
     vec3 d = wp - u_view_eye;
     float cx = dot(d, u_view_right);
@@ -923,19 +936,17 @@ void main() {
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
         float nz = (cz - u_depth_bias_m - 0.001) / span;
-        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+        gl_Position = vec4(nx, ny, ff_ortho_clip_z(nz), 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
-        float far_d = max(u_view_range.y, 1.0);
-        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
         float clip_z;
-        if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
+        if (abs(u_depth_bias_m) > 1e-7 && cz > u_view_near + u_depth_bias_m) {
+            // depth of the biased point, kept at this vertex's w so rasterization stays put
             float cz_d = cz - u_depth_bias_m;
-            float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-            clip_z = clip_z_d * (cz / cz_d);
+            clip_z = ff_clip_z(cz_d, u_view_near) * (cz / cz_d);
         } else {
-            clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+            clip_z = ff_clip_z(cz, u_view_near);
         }
         gl_Position = vec4(nx, ny, clip_z, cz);
     }
@@ -1553,8 +1564,9 @@ void main() {{
         float wetness = u_proc_params1.z;
         float dado = u_proc_params1.w;
         float out_r, out_m; int hm, he; vec3 out_em, out_wn;
+        vec3 proc_p = v_world_pos + u_render_origin;
         surf_base = eval_proc(
-            u_proc_shader, v_world_pos, v_world_pos, wn, surf_base, rough, metal,
+            u_proc_shader, proc_p, proc_p, wn, surf_base, rough, metal,
             strength, scale, wear, wetness, dado, u_proc_sec_color.w > 0.5, u_proc_sec_color.rgb,
             out_r, out_m, hm, out_em, he, out_wn
         ).rgb;
@@ -1603,9 +1615,12 @@ void main() {{
         vec3 leg = u_legacy_factor.rgb;
         if (!gl_FrontFacing && u_has_back_tex != 0) leg *= texture(u_back_tex, sel_uv(0)).rgb;
         else if (u_has_tex[0] != 0) leg *= texture(u_tex[0], sel_uv(u_tex_uv[0])).rgb;
-        if (u_mat_color.w > 0.5) leg = pow(max(u_mat_color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        // exact sRGB encode, as the CPU legacy path (material::encode)
+        vec3 mc = max(u_mat_color.rgb, vec3(0.0));
+        if (u_mat_color.w > 0.5) leg = mix(mc * 12.92, 1.055 * pow(mc, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), mc));
         leg *= v_color.rgb;
-        if (u_erosion_params.w > 0.5 && eb > 0.0) leg = mix(leg, pow(max(u_edge_color, vec3(0.0)), vec3(1.0 / 2.2)), eb);
+        vec3 ec = max(u_edge_color, vec3(0.0));
+        if (u_erosion_params.w > 0.5 && eb > 0.0) leg = mix(leg, mix(ec * 12.92, 1.055 * pow(ec, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), ec)), eb);
         vec3 lit_rgb = (u_proc_shader >= 0)
             ? (u_unlit != 0 ? surf_base : surf_base * irrad * u_exposure) + emit
             : (u_unlit != 0 ? leg + emit : leg * irrad * u_exposure + emit);
@@ -1683,8 +1698,6 @@ void main() {
     float rim = r_dot * r_dot;
     float a = clamp(u_alpha * (0.65 + u_rim_boost * rim), 0.0, 1.0);
     if (u_cover_pass != 0) {
-        float hero = texelFetch(u_scene_rt2, px, 0).b;
-        if (hero < 0.5) discard;
         out_rt0 = vec4(0.0, 0.0, 0.0, a * 0.35);
         return;
     }
@@ -1693,9 +1706,24 @@ void main() {
 }
 "#;
 
+/// Per-quad values come as per-vertex attributes (`overlay::VfxVertex`, one location per field) and
+/// leave as `flat` varyings, so one draw carries many quads with the bits a uniform gave each.
 pub(crate) const VFX_VS: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec2 a_uv;
+layout(location = 2) in uvec4 a_ints;
+layout(location = 3) in vec4 a_shape;
+layout(location = 4) in vec4 a_color0;
+layout(location = 5) in vec4 a_color1;
+layout(location = 6) in vec4 a_ramp;
+layout(location = 7) in vec4 a_edge;
+layout(location = 8) in vec4 a_fx;
+layout(location = 9) in vec4 a_cell;
+layout(location = 10) in vec4 a_cell_next;
+layout(location = 11) in vec4 a_lit;
+layout(location = 12) in vec4 a_axis_r;
+layout(location = 13) in vec4 a_axis_u;
+layout(location = 14) in vec4 a_emission;
 
 uniform vec3 u_view_eye;
 uniform vec3 u_view_right;
@@ -1707,9 +1735,37 @@ uniform int u_view_ortho;
 
 out vec2 v_uv;
 out float v_cam_z;
+out vec3 v_world_pos;
+flat out uvec4 v_ints;
+flat out vec4 v_shape;
+flat out vec4 v_color0;
+flat out vec4 v_color1;
+flat out vec4 v_ramp;
+flat out vec4 v_edge;
+flat out vec4 v_fx;
+flat out vec4 v_cell;
+flat out vec4 v_cell_next;
+flat out vec4 v_lit;
+flat out vec4 v_axis_r;
+flat out vec4 v_axis_u;
+flat out vec4 v_emission;
 
 void main() {
     v_uv = a_uv;
+    v_world_pos = a_pos;
+    v_ints = a_ints;
+    v_shape = a_shape;
+    v_color0 = a_color0;
+    v_color1 = a_color1;
+    v_ramp = a_ramp;
+    v_edge = a_edge;
+    v_fx = a_fx;
+    v_cell = a_cell;
+    v_cell_next = a_cell_next;
+    v_lit = a_lit;
+    v_axis_r = a_axis_r;
+    v_axis_u = a_axis_u;
+    v_emission = a_emission;
     vec3 d = a_pos - u_view_eye;
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
@@ -1720,37 +1776,164 @@ void main() {
 }
 "#;
 
-pub(crate) fn vfx_fs() -> String {
+/// The VFX fragment program a frame draws with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VfxProgram {
+    /// Today's pixel functions: the program of every frame whose quads use none of `Full`'s.
+    Base,
+    /// `Base` plus lit sprites, cracks, flipbook, tail fade, beam core and scroll, emission and
+    /// premul blending (`VFX_FULL_FNS`); compiled the first time a frame has such a quad.
+    Full,
+}
+
+/// `#ifdef VFX_FULL` parts of `vfx_fs`: the per-pixel functions of `crate::vfx_physics`, line by line.
+const VFX_FULL_FNS: &str = r#"
+#define VFX_FULL
+#define VFX_LIT 1u
+#define VFX_CRACKS 2u
+#define VFX_CELL 4u
+#define VFX_PREMUL 8u
+
+in vec3 v_world_pos;
+flat in vec4 v_fx;
+flat in vec4 v_cell;
+flat in vec4 v_cell_next;
+flat in vec4 v_lit;
+flat in vec4 v_axis_r;
+flat in vec4 v_axis_u;
+flat in vec4 v_emission;
+
+// flipbook_cell: cells c and c + 1 share the size v_cell.zw; uv in image coords (v = 0 top)
+vec4 vfx_tex(vec2 uv) {
+    if ((v_ints.w & VFX_CELL) == 0u) return texture(u_tex, uv);
+    vec4 c0 = texture(u_tex, v_cell.xy + uv * v_cell.zw);
+    vec4 c1 = texture(u_tex, v_cell_next.xy + uv * v_cell.zw);
+    return mix(c0, c1, v_cell_next.z);
+}
+
+// cracks_coverage at sprite coords: (coverage, d / w); v_cell_next.w = decal radius / cell_m
+vec2 vfx_cracks(float x, float y) {
+    float rho = length(vec2(x, y));
+    if (rho >= 1.0) return vec2(0.0, 1.0);
+    float k = v_cell_next.w * pow(max(rho, 1e-6), 1.0 / (1.0 + 2.0 * v_emission.w) - 1.0);
+    vec2 f = ff_cellular(u_seed, vec2(x * k, y * k), 1.0);
+    float d = f.y - f.x;
+    float w = v_axis_u.w * pow(1.0 - rho, 0.7) + 0.004;
+    float crater = 0.8 * (1.0 - smoothstep(0.1, 0.25, rho));
+    return vec2(max(1.0 - smoothstep(0.5 * w, w, d), crater), clamp(d / w, 0.0, 1.0));
+}
+
+// the height the lit bump differentiates: the profile's own fbm (cracks: -coverage)
+float vfx_bump(float x, float y) {
+    if ((v_ints.w & VFX_CRACKS) != 0u) return -vfx_cracks(x, y).x;
+    float seed = float(u_seed % 65521u) + (u_kind == 4 ? 0.71 : 0.37);
+    if (u_kind == 3) return ff_fbm(vec3(x * 2.4 + u_age * 0.45, y * 2.4, seed));
+    if (u_kind == 4) {
+        return 0.65 * ff_fbm(vec3(x * 3.1, y * 3.1 + u_age * 0.35, seed))
+            + 0.35 * ff_fbm(vec3(x * 7.5 + 1.3, y * 7.5, seed + 11.0));
+    }
+    return ff_fbm(vec3((x + 1.0) * 3.5, (y + 1.0) * 3.5, seed));
+}
+
+// lit_normal_ts in (right, up, toward camera); v_lit = (wrap, curvature, bump, scatter)
+vec3 vfx_lit_normal(float x, float y) {
+    vec3 n = normalize(vec3(v_lit.y * x, v_lit.y * y, sqrt(max(1.0 - x * x - y * y, 0.0)) + 1e-3));
+    if (v_lit.z == 0.0) return n;
+    float gx = (vfx_bump(x + 0.05, y) - vfx_bump(x - 0.05, y)) / 0.1;
+    float gy = (vfx_bump(x, y + 0.05) - vfx_bump(x, y - 0.05)) / 0.1;
+    return normalize(vec3(n.x - v_lit.z * gx, n.y - v_lit.z * gy, n.z));
+}
+
+// E + S: ambient, wrap_lambert key/fill/rim (key shadowed) and local lights, hg4pi key scatter
+vec3 vfx_light(vec3 p, vec3 n) {
+    float wrap = v_lit.x;
+    float key_vis = dir_shadow_vis(p, n);
+    vec3 e = u_lights_ambient;
+    for (int i = 0; i < 3; i++) {
+        float w = max((dot(n, u_lights_dir[i]) + wrap) / (1.0 + wrap), 0.0);
+        e += u_lights_color[i] * (u_lights_intensity[i] * w * (i == 0 ? key_vis : 1.0));
+    }
+    for (int li = 0; li < u_num_local; li++) {
+        float lint = u_ll_color_int[li].w;
+        if (lint == 0.0) continue;
+        vec3 lp = u_ll_pos_range[li].xyz;
+        float llen = u_ll_axis_len[li].w;
+        if (llen > 0.0) {
+            vec3 ab = u_ll_axis_len[li].xyz * llen;
+            vec3 la = lp - 0.5 * ab;
+            lp = la + ab * clamp(dot(p - la, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
+        }
+        vec3 delta = lp - p;
+        float d2 = dot(delta, delta);
+        float t = d2 / (u_ll_pos_range[li].w * u_ll_pos_range[li].w);
+        if (t >= 1.0 || d2 < 1e-16) continue;
+        vec3 l = delta / sqrt(d2);
+        float att = (1.0 - t * t) * (1.0 - t * t) / max(d2, 1e-4);
+        float outer_c = u_ll_shadow_outer[li].x;
+        if (outer_c > -1.5) {
+            float cs = dot(u_ll_dir_inner[li].xyz, -l);
+            if (cs < outer_c) continue;
+            float inner_c = u_ll_dir_inner[li].w;
+            if (cs < inner_c) {
+                float s = (cs - outer_c) / max(inner_c - outer_c, 1e-6);
+                att *= s * s * (3.0 - 2.0 * s);
+            }
+        }
+        float w = max((dot(n, l) + wrap) / (1.0 + wrap), 0.0);
+        if (w > 0.0) e += u_ll_color_int[li].xyz * (lint * att * w) * local_shadow_vis(li, p, n);
+    }
+    vec3 to_eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - p);
+    float g = v_axis_r.w;
+    float hg = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * dot(-u_lights_dir[0], to_eye), 1.5);
+    return e + u_lights_color[0] * (v_lit.w * u_lights_intensity[0] * key_vis * hg);
+}
+"#;
+
+pub(crate) fn vfx_fs(program: VfxProgram) -> String {
+    let (libs, fns) = match program {
+        VfxProgram::Base => (String::new(), "#define vfx_tex(uv) texture(u_tex, uv)\n"),
+        VfxProgram::Full => (
+            format!("{GLSL_LIGHTING}\n{}", crate::noise::GLSL),
+            VFX_FULL_FNS,
+        ),
+    };
     format!(
         r#"#version 330 core
 in vec2 v_uv;
 in float v_cam_z;
+flat in uvec4 v_ints;
+flat in vec4 v_shape;
+flat in vec4 v_color0;
+flat in vec4 v_color1;
+flat in vec4 v_ramp;
+flat in vec4 v_edge;
 
 layout(location = 0) out vec4 out_rt0;
 
 {GLSL_COMMON_NOISE}
-
+{libs}
 uniform sampler2D u_scene_rt1;
 uniform sampler2D u_scene_rt2;
 uniform int u_cover_pass;
-
-uniform int u_kind; // 0=Ribbon,1=Ring,2=Disc,3=Smoke,4=InkPuff,5=Streak,6=Beam,7=Decal
-uniform float u_streak_r;
-uniform float u_erosion;
-uniform float u_ink_edge;
-uniform vec3 u_color0;
-uniform vec3 u_color1;
-uniform vec2 u_alpha;
-uniform vec2 u_longitudinal;
-uniform int u_add;
-uniform float u_noise;
-uniform vec4 u_edge_color; // rgb + has(w > 0.5)
-uniform float u_age;
-uniform uint u_seed;
-uniform float u_soft_depth;
 uniform int u_has_tex;
 uniform sampler2D u_tex;
 
+// per-quad values under the names they had as uniforms; kind 0=Ribbon,1=Ring,2=Disc,3=Smoke,4=InkPuff,5=Streak,6=Beam,7=Decal
+#define u_kind int(v_ints.x)
+#define u_add int(v_ints.y)
+#define u_seed v_ints.z
+#define u_streak_r v_shape.x
+#define u_erosion v_shape.y
+#define u_ink_edge v_shape.z
+#define u_noise v_shape.w
+#define u_color0 v_color0.rgb
+#define u_age v_color0.w
+#define u_color1 v_color1.rgb
+#define u_soft_depth v_color1.w
+#define u_alpha v_ramp.xy
+#define u_longitudinal v_ramp.zw
+#define u_edge_color v_edge
+{fns}
 void main() {{
     if (v_cam_z < 0.001) discard;
     float iz = 1.0 / v_cam_z;
@@ -1761,6 +1944,9 @@ void main() {{
     float local_u = v_uv.x;
     float v = v_uv.y;
     float opacity = mix(u_alpha.x, u_alpha.y, local_u);
+#ifdef VFX_FULL
+    opacity *= 1.0 - v_fx.w * (1.0 - v);
+#endif
     float u = mix(u_longitudinal.x, u_longitudinal.y, local_u);
     float x = 2.0 * u - 1.0;
     float y = 2.0 * v - 1.0;
@@ -1768,10 +1954,23 @@ void main() {{
     vec3 core = mix(u_color0, u_color1, v);
     float mask = 1.0;
     if (u_has_tex != 0) {{
-        vec4 s = texture(u_tex, vec2(u, 1.0 - v));
+        vec4 s = vfx_tex(vec2(u, 1.0 - v));
         core *= pow(s.rgb, vec3(2.2));
         mask = s.a;
     }}
+#ifdef VFX_FULL
+    vec2 crack = vec2(0.0);
+    if ((v_ints.w & VFX_CRACKS) != 0u) {{
+        crack = vfx_cracks(x, y);
+        core = mix(u_color0, u_color1, crack.y);
+    }}
+    if ((v_ints.w & VFX_LIT) != 0u) {{
+        vec3 nt = vfx_lit_normal(x, y);
+        vec3 n = v_axis_r.xyz * nt.x + v_axis_u.xyz * nt.y + cross(v_axis_r.xyz, v_axis_u.xyz) * nt.z;
+        core *= vfx_light(v_world_pos, n);
+    }}
+    core += v_emission.rgb * (v_fx.x > 0.0 ? exp(-(y / v_fx.x) * (y / v_fx.x)) : 1.0);
+#endif
     float seed = float(u_seed % 65521u) + (u_kind == 4 ? 0.71 : 0.37);
 
     vec3 out_col = vec3(0.0);
@@ -1809,10 +2008,17 @@ void main() {{
         else if (u_kind == 1) field = 1.0 - abs(radius - 0.87) / 0.13;
         else if (u_kind == 5) field = 1.0 - length(vec2(x, max((abs(y) - 1.0 + u_streak_r) / max(u_streak_r, 1e-9), 0.0)));
         else if (u_kind == 7) field = u_has_tex != 0 ? 1.0 - max(abs(x), abs(y)) : 1.0 - radius;
+#ifdef VFX_FULL
+        if (u_kind == 6 && v_fx.x > 0.0) field = exp(-4.0 * y * y);
+#endif
 
         float cov = (u_kind == 0 || (u_kind == 7 && u_has_tex != 0)) ? 1.0 : (u_kind == 7 ? clamp(field * 16.0, 0.0, 1.0) : max(field, 0.0));
         if (u_noise > 0.0) {{
+#ifdef VFX_FULL
+            float n = ff_fbm(vec3((u + v_fx.y) * 7.0, v * 7.0, seed));
+#else
             float n = ff_fbm(vec3(u * 7.0, v * 7.0, seed));
+#endif
             if (u_kind == 0) {{
                 float fib = ff_fbm(vec3(u * 1.8, v * 25.0 + 0.8 * n, seed));
                 field = min(field + u_noise * (n - 0.6) * 0.38, 1.0 - u_noise * (1.75 - 1.8 * fib + (1.0 - u) * 0.45));
@@ -1827,14 +2033,20 @@ void main() {{
             }}
             cov = (u_kind == 0 || u_kind == 7) ? clamp(field * 18.0, 0.0, 1.0) : clamp(field, 0.0, 1.0);
         }}
+#ifdef VFX_FULL
+        if ((v_ints.w & VFX_CRACKS) != 0u) {{
+            field = crack.x;
+            cov = crack.x;
+        }}
+#endif
         float rim = 0.0;
         if (u_edge_color.w > 0.5) {{
             float boundary = min(field, mask);
             if (u_has_tex != 0 && mask > 0.0) {{
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u - 0.025, 1.0 - v)).a);
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u + 0.025, 1.0 - v)).a);
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u, 1.0 - v - 0.025)).a);
-                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u, 1.0 - v + 0.025)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u - 0.025, 1.0 - v)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u + 0.025, 1.0 - v)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u, 1.0 - v - 0.025)).a);
+                boundary = min(boundary, 0.06 + vfx_tex(vec2(u, 1.0 - v + 0.025)).a);
             }}
             float width = u_kind == 6 ? 0.48 : 0.15;
             rim = clamp(boundary * 24.0, 0.0, 1.0) * clamp((width - boundary) * 20.0 + 1.0, 0.0, 1.0) * opacity;
@@ -1852,6 +2064,9 @@ void main() {{
             out_keep = k0;
         }}
     }}
+#ifdef VFX_FULL
+    if ((v_ints.w & VFX_PREMUL) != 0u) out_keep = 1.0 - (1.0 - out_keep) * v_fx.z;
+#endif
 
     float fade = 1.0;
     if (u_soft_depth > 0.0 && opaque > 0.0) {{
@@ -1865,16 +2080,21 @@ void main() {{
             if (out_alpha <= 1e-6) discard;
         }} else {{
             out_col *= fade;
+#ifdef VFX_FULL
+            if (((u_add != 0 || (v_ints.w & VFX_PREMUL) != 0u) ? fade : 1.0 - out_keep) <= 1e-6) discard;
+#else
             if ((u_add != 0 ? fade : 1.0 - out_keep) <= 1e-6) discard;
+#endif
         }}
     }}
 
     if (u_cover_pass != 0) {{
-        float hero = texelFetch(u_scene_rt2, px, 0).b;
-        if (hero < 0.5) discard;
         float a_eff = (u_kind == 3 || u_kind == 4) ? out_alpha : fade;
         vec3 c_eff = (u_kind == 3 || u_kind == 4) ? out_col : (out_col / max(a_eff, 1e-4));
         float lum_cov = u_add != 0 ? clamp(dot(c_eff, vec3(0.2126, 0.7152, 0.0722)) * a_eff, 0.0, 1.0) : clamp(1.0 - out_keep, 0.0, 1.0);
+#ifdef VFX_FULL
+        if ((v_ints.w & VFX_PREMUL) != 0u) lum_cov = max(lum_cov, clamp(dot(c_eff, vec3(0.2126, 0.7152, 0.0722)) * a_eff, 0.0, 1.0));
+#endif
         out_rt0 = vec4(0.0, 0.0, 0.0, lum_cov);
         return;
     }}
@@ -2264,6 +2484,7 @@ uniform vec3 u_view_key;
 uniform int u_has_fog;
 uniform vec4 u_fog_rgb_density;
 uniform vec2 u_fog_range;
+uniform int u_fog_display; // legacy frame: u_hdr holds display sRGB, so fog mixes in linear like the CPU
 uniform int u_has_af;
 uniform vec4 u_af_near;
 uniform vec4 u_af_mid;
@@ -2369,7 +2590,13 @@ void main() {
         float u = clamp((d - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1e-5), 0.0, 1.0);
         float dens = u_fog_rgb_density.w;
         float ft = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
-        res = mix(res, u_fog_rgb_density.rgb, ft);
+        vec3 lin = u_fog_display != 0
+            ? mix(res / 12.92, pow((res + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), res))
+            : res;
+        lin = mix(lin, u_fog_rgb_density.rgb, ft);
+        res = u_fog_display != 0
+            ? mix(lin * 12.92, 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), lin))
+            : lin;
     }
 
     if (u_has_af != 0) {
@@ -2399,6 +2626,55 @@ void main() {
 }
 "#;
 
+/// `fog_share` of film.rs for `fog.height` / `fog.noise`: o -> p is the pixel's view ray, world
+/// values minus the render origin; the noise term scales the optical depth.
+const FOG_LAYER_GLSL: &str = r#"
+uniform vec4 u_fog_layer; // base_y - origin.y, falloff_m, noise scale_m, noise amount
+uniform vec4 u_fog_has_wind; // has height, has noise, (origin.x - wind.x t) / scale_m, (origin.z - wind.z t) / scale_m
+uniform vec3 u_fog_eye;
+uniform vec3 u_fog_right;
+uniform vec3 u_fog_up;
+uniform vec3 u_fog_back;
+
+float ff_fog_layer(float u, float d, float dens) {
+    vec2 s = (gl_FragCoord.xy - 0.5 * u_size) / u_focal;
+    vec3 lat = u_fog_right * s.x + u_fog_up * s.y;
+    vec3 o = u_ortho != 0 ? u_fog_eye + lat : u_fog_eye;
+    vec3 p = u_ortho != 0 ? o - u_fog_back * d : u_fog_eye + (lat - u_fog_back) * d;
+    float n = 1.0;
+    if (u_fog_has_wind.y > 0.5) {
+        vec3 q = vec3(p.x / u_fog_layer.z + u_fog_has_wind.z, 0.0, p.z / u_fog_layer.z + u_fog_has_wind.w);
+        n = 1.0 + u_fog_layer.w * (2.0 * ff_fbm(q) - 1.0);
+    }
+    if (u_fog_has_wind.x > 0.5) {
+        float ho = max((o.y - u_fog_layer.x) / u_fog_layer.y, -40.0);
+        float hp = max((p.y - u_fog_layer.x) / u_fog_layer.y, -40.0);
+        float x = hp - ho;
+        float shape = abs(x) < 1e-4 ? exp(-(ho + hp) * 0.5) : (exp(-ho) - exp(-hp)) / x;
+        return u * (1.0 - exp(-dens * d * shape * n));
+    }
+    float f = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
+    return 1.0 - pow(max(1.0 - f, 0.0), n);
+}
+
+"#;
+
+/// `AO_FOG_FS` with the fog layer of `FOG_LAYER_GLSL`; compiled only for shots with `fog.height` or
+/// `fog.noise`, so `AO_FOG_FS` stays the program of every other shot.
+pub(crate) fn ao_fog_layered_fs() -> String {
+    AO_FOG_FS
+        .replacen(
+            "void main() {",
+            &format!("{GLSL_COMMON_NOISE}{FOG_LAYER_GLSL}void main() {{"),
+            1,
+        )
+        .replacen(
+            "float ft = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;",
+            "float ft = ff_fog_layer(u, d, dens);",
+            1,
+        )
+}
+
 pub(crate) fn outline_fs() -> String {
     format!(
         r#"#version 330 core
@@ -2416,7 +2692,7 @@ uniform vec3 u_color;
 uniform vec4 u_params0; // width_px, depth_thresh, normal_thresh, curv_str
 uniform vec4 u_params1; // dist_falloff, light_taper, dry_brush, ink_noise
 uniform float u_opacity;
-uniform float u_focus;
+uniform float u_center_depth;
 uniform vec3 u_key;
 
 void main() {{
@@ -2433,7 +2709,7 @@ void main() {{
 
     float eff_w = u_params0.x;
     if (zc > 0.0) {{
-        eff_w *= clamp(pow(u_focus * zc, u_params1.x), 0.45, 1.55);
+        eff_w *= clamp(pow(u_center_depth * zc, u_params1.x), 0.45, 1.55);
         if (u_params1.y > 0.0) {{
             float nl = dot(nc, u_key);
             eff_w *= clamp(1.0 + u_params1.y * (-nl), 0.4, 1.8);
@@ -2510,7 +2786,7 @@ void main() {{
         alpha *= (1.0 - u_params1.z) + u_params1.z * brush;
     }}
     if (u_ink != 0 && zc > 0.0) {{
-        alpha *= clamp(u_focus * zc * 1.2, 0.45, 1.0);
+        alpha *= clamp(u_center_depth * zc * 1.2, 0.45, 1.0);
     }}
     out_hdr.rgb = mix(col.rgb, u_color, clamp(alpha, 0.0, 1.0));
 }}
@@ -3089,7 +3365,9 @@ void main() {
     if (abs(u_distortion) > 1e-5) {
         vec2 d = (uv - vec2(0.5)) * 2.0;
         float r2d = d.x * d.x + d.y * d.y * 0.26;
-        base_uv = clamp(vec2(0.5) + (uv - vec2(0.5)) * (1.0 + u_distortion * r2d), 0.0, 1.0);
+        // same corner fit as CPU `apply_barrel_distortion`: k > 0 never samples past the frame
+        float fit = 1.0 + max(u_distortion, 0.0) * 1.26;
+        base_uv = clamp(vec2(0.5) + (uv - vec2(0.5)) * ((1.0 + u_distortion * r2d) / fit), 0.0, 1.0);
     }
     vec3 col = texture(u_tex, base_uv).rgb;
 
@@ -3376,11 +3654,12 @@ void main() {{
     }}
     vec3 sd = normalize(u_sun_dir);
     vec3 sc = u_sun_color;
-    float c_shad = cloud_shadow_2d(wp.xz, sd, u_atmo_p1.y, u_atmo_p1.z, u_atmo_p1.w, u_cloud_time);
+    vec3 wp_abs = wp + u_render_origin;
+    float c_shad = cloud_shadow_2d(wp_abs.xz, sd, u_atmo_p1.y, u_atmo_p1.z, u_atmo_p1.w, u_cloud_time);
     vec3 em = texelFetch(u_rt5, px, 0).rgb;
     vec3 col = max(c0.rgb - em, vec3(0.0)) * c_shad + em;
 
-    float h_rel = max(wp.y - u_atmo_p0.w, 0.0);
+    float h_rel = max(wp_abs.y - u_atmo_p0.w, 0.0);
     float h_den = u_atmo_p0.y * exp(-h_rel * u_atmo_p0.z);
     float optical = clamp((u_atmo_p0.x + h_den) * d, 0.0, 8.0);
     float fog_t = 1.0 - exp(-optical);
@@ -3503,8 +3782,9 @@ uniform vec3 u_ink_color;
 uniform vec3 u_wash_steps;
 uniform float u_opacity;
 uniform vec2 u_standing_clear;
-uniform float u_floor_y;
+uniform float u_floor_y; // relative to u_render_origin, like v_world_pos
 uniform int u_cover_pass;
+uniform vec3 u_render_origin;
 
 float fl_hash2(vec2 p) {
     return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
@@ -3535,7 +3815,7 @@ void main() {
     if (iz <= opaque) discard;
 
     float gas_r = max(texture(u_gas_tex, v_uv).r, 0.0);
-    float tooth = 0.8 + 0.4 * fl_noise2(v_world_pos.xz * 24.0);
+    float tooth = 0.8 + 0.4 * fl_noise2((v_world_pos.xz + u_render_origin.xz) * 24.0);
     float d = gas_r * tooth;
     float d0 = fl_smoothstep(0.03, 0.30, d);
     float d1 = fl_smoothstep(0.22, 0.38, d);
@@ -3562,8 +3842,6 @@ void main() {
     if (a <= 1e-6) discard;
 
     if (u_cover_pass != 0) {
-        float hero = texelFetch(u_scene_rt2, px, 0).b;
-        if (hero < 0.5) discard;
         out_rt0 = vec4(0.0, 0.0, 0.0, a);
         return;
     }
@@ -3574,17 +3852,40 @@ void main() {
     .to_string()
 }
 
-pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize) {
-    let mut src = String::from(
-        r#"#version 330 core
-in vec3 v_world_pos;
-in vec3 v_world_norm;
-in vec3 v_view_norm;
-in vec2 v_uv0;
-in vec2 v_uv1;
-in vec4 v_color;
-in float v_cam_z;
-in vec4 v_crown_info;
+/// Declarations placed before a custom_shader file; `tool shader-prelude` prints this text.
+pub(crate) const CUSTOM_FS_PRELUDE: &str = r#"#version 330 core
+// custom_shader prelude: the engine appends the opt-in groups (below) your file uses, then one uniform line per custom_shader.uniforms key your file does not declare, then your file, then main().
+// Your file must not redeclare a name declared here or define main(); it may declare a custom_shader.uniforms key itself only as a uniform of the key's type (number float, 2-4 numbers vec2-vec4).
+// Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage.
+// main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself.
+// Pass choice is per mesh: the blend pass if blend is alpha or add, the glTF alphaMode is BLEND, an erosion map is set, or material_keys opacity is below 1; otherwise the opaque pass.
+// Opaque pass: depth test keeps the nearer fragment (GREATER with result.depth_mode reversed_z, LESS with standard_infinite), depth write = depth_write (default true for opaque); all six targets are written with alpha 1 and a is ignored, so call discard yourself for cutouts.
+// Blend pass: drawn after all opaque geometry, meshes sorted far to near (per mesh, not per triangle); depth test nearer-or-equal (GEQUAL with reversed_z, LEQUAL with standard_infinite) against the opaque depth; depth write = depth_write (default false for alpha and add).
+// The blend pass writes out_rt0 only (no normal, mask, outline or emitter data) and discards fragments with a <= 1e-4.
+// Alpha is straight, not premultiplied: return unpremultiplied rgb. alpha: dst.rgb = rgb*a + dst.rgb*(1-a), dst.a = a + dst.a*(1-a). add: dst.rgb += rgb*a, dst.a unchanged.
+// A blend opaque mesh that lands in the blend pass uses the alpha equation. Back faces are culled unless double_sided is true, or double_sided is absent and the glTF material is doubleSided. depth_test false (default true) passes every fragment in either pass; depth_write still applies. Meshes of instances[] never run custom_shader: adjusted gets field instances.<i>, why custom_shader_not_drawn_on_instances.
+// Opaque pass out_rt2: r = roughness 0.85, g = F0 0.04 (read by SSR and SSGI) unless your file uses the opt-in rt2 group.
+// Opt-in groups: a group is compiled in when your file uses one of its names without declaring that name (custom_shader.uniforms keys count as declared); then your file must not redeclare a group name, except as a function overload with other parameter types. A file that uses no group name compiles to the same program as without groups.
+// Opt-in rt2: float ff_out_rough = 0.85; float ff_out_f0 = 0.04; globals shade_custom() may assign; in the opaque pass main() writes clamp(ff_out_rough, 0, 1) to out_rt2.r and clamp(ff_out_f0, 0, 1) to out_rt2.g (built-in materials write their roughness and metal-weighted scalar F0 there).
+// Opt-in lighting: the lighting source the built-in meshes compile, bound per draw in both passes; positions are in v_world_pos space (world minus u_render_origin), directions in world space, unit length.
+// vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n): built-in surface shading at v_world_pos (shade_surface, NPR off): key light times dir_shadow_vis, 2 fill lights, ambient, ff_env reflection, each local light times local_shadow_vis; n is normalized and turned to face the camera; ao 1, emission 0, dielectric F0 0.04, sheen 0; linear rgb in the units of shade_custom() rgb.
+// float dir_shadow_vis(vec3 p, vec3 n): key light shadow visibility 0..1 at p (9 taps, offset along n); 1 outside the shadow map and when film shadows are off.
+// float local_shadow_vis(int li, vec3 p, vec3 n): shadow visibility 0..1 of local light li at p; 1 when li has no shadow layers (cast_shadows false, intensity 0, film pbr off, or MAX_SHADOW_LAYERS full: a spot light with cos outer angle >= 0.35 takes 1 layer, other lights 6, given in light order).
+// vec3 ff_env(vec3 dir, float rough): environment radiance along world direction dir (equirect map, mip level clamp(rough, 0, 1) * u_env_max_lod); 0 when u_has_env == 0 (film pbr off).
+// vec3 shade_surface(vec3 p, vec3 n, vec3 eye, vec3 base, float rough, float metal, float ao, vec3 emit, float diel, float sheen, int npr_ramp, float npr_bands, float npr_param1, vec3 npr_tint, float rim_str, float rim_pow, vec3 rim_col, float rim_back, float sss_wrap, vec3 sss_col, float visibility, float glint_cap): the whole built-in surface model; eye = unit vector toward the camera, n unit and facing eye, diel = dielectric F0, npr_ramp 0 none, 1 cel, 2 ink wash; visibility = key light shadow; glint_cap 0 = off.
+// Key and fill lights: vec3 u_lights_dir[3] (unit, toward the light; [0] is the key), vec3 u_lights_color[3] (linear), float u_lights_intensity[3], vec3 u_lights_ambient (linear), float u_pbr_ambient_base, float u_exposure, int u_shading_toon, int u_lighting_dramatic.
+// Local lights (#define MAX_LOCAL_LIGHTS 32; lights past the first 32 are not passed): int u_num_local; for li < u_num_local: vec4 u_ll_pos_range[li] = (position, range), vec4 u_ll_color_int[li] = (linear colour, intensity), vec4 u_ll_dir_inner[li] = (spot direction, cos inner angle), vec4 u_ll_axis_len[li] = (tube axis, tube length; 0 = point), vec4 u_ll_shadow_outer[li] = (cos outer angle, -2 without a cone; first shadow layer, -1 none; 1 = 6 cube layers, 0 = 1 layer; layer size / array size).
+// Shadow maps and environment: sampler2D u_dir_shadow_tex, int u_has_dir_shadow, vec3 u_ds_axis_r, u_ds_axis_u, u_ds_axis_k, u_ds_lo, vec2 u_ds_scale, u_ds_size_span, float u_ds_texel; sampler2DArray u_local_shadow_tex, vec4 u_ls_right_tan[32], u_ls_up_focal[32], u_ls_fwd_near[32], u_ls_origin_range[32] (#define MAX_SHADOW_LAYERS 32); sampler2D u_env_tex, int u_has_env, float u_env_max_lod.
+// Also in the lighting group: float persp_shadow_vis(int layer, vec3 p, vec3 n, float uv_scale), float ff_noise(vec3 p) (value noise 0..1), vec4 ff_noise_grad(vec3 p) (value, gradient), float ff_fbm(vec3 p) and float ff_fbm5(vec3 p) (3 and 5 octaves, 0..1), vec4 ff_fbm_grad(vec3 p), vec4 ff_fbm5_grad(vec3 p), float ff_ridged(vec3 p), vec4 ff_ridged_grad(vec3 p), float ff_ridged_fbm(vec3 p), vec4 ff_ridged_fbm_grad(vec3 p), vec3 ff_warp(vec3 p) (-0.5..0.5 per axis), float ff_vnoise2(float x, float y, uint seed), float ff_hash_u(uint x, uint y, uint z), float ff_cell_hash(int x, int y, int z), float smoothstep_deriv_ff(float e0, float e1, float x).
+// The scene depth is not readable in the opaque pass (it is the target being drawn); the post passes (fog, AO, SSR, SSGI and the rest) run after both passes on the targets main() wrote.
+in vec3 v_world_pos; // world space position minus u_render_origin, in world units (the units of job positions), interpolated
+in vec3 v_world_norm; // world space normal, unit per vertex but interpolated: normalize before use; not flipped on back faces (check gl_FrontFacing)
+in vec3 v_view_norm; // the same normal in camera axes (x = u_view_right, y = u_view_up, z = u_view_back, +z faces the camera): normalize before use
+in vec2 v_uv0; // mesh TEXCOORD_0 as stored, (0,0) if absent, not clamped; u_uv_scale and u_uv_offset are not applied
+in vec2 v_uv1; // mesh TEXCOORD_1, same rules as v_uv0
+in vec4 v_color; // vertex COLOR_0 RGBA as stored, (1,1,1,1) if the mesh has none
+in float v_cam_z; // depth in front of the camera along -u_view_back, world units, minus u_depth_bias_m
+in vec4 v_crown_info; // always vec4(0) for custom_shader (foliage instancing only)
 
 layout(location = 0) out vec4 out_rt0;
 layout(location = 1) out vec4 out_rt1;
@@ -3593,49 +3894,44 @@ layout(location = 3) out vec4 out_rt3;
 layout(location = 4) out vec4 out_rt4;
 layout(location = 5) out vec4 out_rt5;
 
-uniform float u_time;
-uniform int u_frame;
-uniform vec3 u_view_eye;
-uniform vec3 u_view_right;
-uniform vec3 u_view_up;
-uniform vec3 u_view_back;
-uniform float u_view_focal;
-uniform vec2 u_view_size;
-uniform int u_view_ortho;
-uniform vec2 u_view_range;
-uniform float u_view_near;
-uniform float u_depth_bias_m;
-uniform float u_glint_cap;
+uniform float u_time; // seconds: u_frame / fps (output time); with time_scale_keys, the speed-ramped clock that VFX use; hitstops alone do not pause it
+uniform int u_frame; // absolute output frame number (not reset to 0 at the first rendered frame)
+uniform vec3 u_view_eye; // camera position minus u_render_origin, world units
+uniform vec3 u_render_origin; // world space, world units: (0,0,0) while the camera is within 2048 of the world origin on every axis, else the camera position rounded to a 4096 grid per axis; add it to v_world_pos for world-anchored patterns
+uniform vec3 u_view_right; // camera x axis, world space, unit length
+uniform vec3 u_view_up; // camera y axis, world space, unit length
+uniform vec3 u_view_back; // camera z axis, world space, unit length, pointing toward the camera (view direction = -u_view_back)
+uniform float u_view_focal; // in u_view_size pixels: perspective, pixels per unit of x over depth; ortho, pixels per world unit
+uniform vec2 u_view_size; // render target size in pixels including supersampling (not the output resolution); gl_FragCoord.xy / u_view_size is 0..1
+uniform int u_view_ortho; // 1 = orthographic, 0 = perspective
+uniform vec2 u_view_range; // (near, far) depth span of the shot along the view axis, world units
+uniform float u_view_near; // near clip distance of the projection, world units (there is no far clip plane)
+uniform float u_depth_bias_m; // this material's depth_bias_m, world units, already subtracted from v_cam_z
+uniform float u_glint_cap; // not set for custom_shader: always 0
 
-uniform float u_mat_opacity;
-uniform vec2 u_uv_offset;
-uniform vec2 u_uv_scale;
-uniform vec4 u_mat_color;
-uniform vec4 u_mat_emit;
-uniform sampler2D u_base_tex;
-uniform int u_has_base_tex;
-uniform sampler2D u_tex0;
-uniform sampler2D u_tex1;
-uniform sampler2D u_tex2;
-uniform sampler2D u_tex3;
-uniform int u_has_custom_tex[4];
-uniform sampler2D u_scene_rt1;
-uniform int u_pbr;
-uniform int u_is_blend;
-uniform vec3 u_mask_rgb;
-uniform float u_mask_id;
-uniform float u_hero_mask;
-uniform int u_is_emitter;
-"#,
-    );
-    for (uname, uval) in &spec.uniforms {
-        src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
-    }
-    src.push('\n');
-    let user_start_line = src.lines().count() + 1;
-    src.push_str(&spec.source);
-    src.push_str(
-        r#"
+uniform float u_mat_opacity; // material_keys opacity 0..1 (1 unless keyed); main() multiplies your alpha by it
+uniform vec2 u_uv_offset; // material_keys UV offset, default (0,0); built-in materials sample at uv * u_uv_scale + u_uv_offset
+uniform vec2 u_uv_scale; // material_keys UV scale, default (1,1)
+uniform vec4 u_mat_color; // rgb = base colour factor (linear) this frame while material_keys or proximity_triggers drive this mesh, or a VFX mesh instance tint; w = 1 then, else all 0
+uniform vec4 u_mat_emit; // rgb = emission (linear) this frame while material_keys or proximity_triggers drive this mesh; w = 1 then, else all 0
+uniform sampler2D u_base_tex; // glTF baseColorTexture, RGBA8 as stored: sRGB-encoded, not decoded (decode colour yourself); REPEAT wrap
+uniform int u_has_base_tex; // 1 when u_base_tex is bound
+uniform sampler2D u_tex0; // custom_shader.textures slot 0, RGBA8 as stored (no sRGB decode), REPEAT wrap
+uniform sampler2D u_tex1; // textures slot 1, same rules as u_tex0
+uniform sampler2D u_tex2; // textures slot 2, same rules as u_tex0
+uniform sampler2D u_tex3; // textures slot 3, same rules as u_tex0
+uniform int u_has_custom_tex[4]; // 1 for each bound u_texN slot
+uniform sampler2D u_scene_rt1; // valid only when u_is_blend == 1 (another texture is bound in the opaque pass): opaque scene, xyz = view-space normal, w = 1/depth in world units (negative for emitters); read texelFetch(u_scene_rt1, ivec2(gl_FragCoord.xy), 0)
+uniform int u_pbr; // 1 when film pbr is on
+uniform int u_is_blend; // 1 in the blend pass, 0 in the opaque pass (pass rules above)
+uniform vec3 u_mask_rgb; // engine-owned: node id colour that main() writes to the mask target
+uniform float u_mask_id; // engine-owned: node id 1..65534
+uniform float u_hero_mask; // 1 for the hero actor's meshes, else 0
+uniform int u_is_emitter; // 1 when ao or contact shadows are on and the material emits; main() then writes your rgb as emission
+"#;
+
+/// Appended after the custom_shader file: calls the user's `vec4 shade_custom()`.
+pub(crate) const CUSTOM_FS_MAIN: &str = r#"
 
 void main() {
     vec4 res = shade_custom();
@@ -3655,9 +3951,132 @@ void main() {
     out_rt4 = vec4(u_mask_rgb, u_mask_id);
     out_rt5 = vec4(u_is_emitter != 0 ? res.rgb : vec3(0.0), 1.0);
 }
-"#,
+"#;
+
+/// Prelude "Opt-in rt2" group: its globals, and the out_rt2 line of main() it replaces.
+const CUSTOM_FS_RT2: &str = "float ff_out_rough = 0.85;\nfloat ff_out_f0 = 0.04;\n";
+const CUSTOM_FS_RT2_NAMES: [&str; 2] = ["ff_out_rough", "ff_out_f0"];
+const CUSTOM_FS_RT2_DEFAULT: &str = "out_rt2 = vec4(0.85, 0.04, u_hero_mask, 0.0);";
+const CUSTOM_FS_RT2_OPTIN: &str =
+    "out_rt2 = vec4(clamp(ff_out_rough, 0.0, 1.0), clamp(ff_out_f0, 0.0, 1.0), u_hero_mask, 0.0);";
+
+/// Prelude "Opt-in lighting" group after the engine lighting source: the built-in mesh shading of
+/// mesh_fs main() for a caller-given surface.
+const CUSTOM_FS_LIT: &str = r#"
+vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n) {
+    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
+    vec3 nn = normalize(n);
+    if (dot(nn, eye) < 0.0) nn = -nn;
+    return shade_surface(
+        v_world_pos, nn, eye, albedo, rough, metal, 1.0, vec3(0.0), 0.04, 0.0,
+        0, 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0),
+        dir_shadow_vis(v_world_pos, nn), 0.0
     );
-    (src, user_start_line)
+}
+"#;
+
+/// Source and global names of the prelude "Opt-in lighting" group: `GLSL_COMMON_NOISE` and
+/// `GLSL_LIGHTING` (minus the uniforms the prelude already declares), then `CUSTOM_FS_LIT`.
+fn custom_fs_lighting() -> &'static (String, Vec<String>) {
+    static LIT: std::sync::OnceLock<(String, Vec<String>)> = std::sync::OnceLock::new();
+    LIT.get_or_init(|| {
+        let prelude = crate::shader_contract::glsl_globals(CUSTOM_FS_PRELUDE);
+        let lighting: String = GLSL_LIGHTING
+            .lines()
+            .filter(|l| {
+                !(l.starts_with("uniform ")
+                    && crate::shader_contract::glsl_globals(l)
+                        .iter()
+                        .any(|g| prelude.iter().any(|p| p.name == g.name)))
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let src = format!("{GLSL_COMMON_NOISE}{lighting}{CUSTOM_FS_LIT}");
+        let names = crate::shader_contract::glsl_globals(&src)
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        (src, names)
+    })
+}
+
+/// The custom_shader fragment source, the expanded line of the file's first line, and whether the
+/// opt-in lighting group is in (its uniforms are bound per draw only then).
+pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize, bool) {
+    let mut src = String::from(CUSTOM_FS_PRELUDE);
+    // a key the file declares itself (same type: checked when the job was parsed) is not declared twice
+    let own = crate::shader_contract::glsl_globals(&spec.source);
+    let used = crate::shader_contract::glsl_identifiers(&spec.source);
+    let wants = |name: &str| {
+        used.contains(name)
+            && !own.iter().any(|g| g.name == name)
+            && !spec.uniforms.contains_key(name)
+    };
+    let (lit_src, lit_names) = custom_fs_lighting();
+    let lit = lit_names.iter().any(|n| wants(n.as_str()));
+    if lit {
+        src.push_str(lit_src);
+    }
+    let rt2 = CUSTOM_FS_RT2_NAMES.iter().any(|&n| wants(n));
+    if rt2 {
+        src.push_str(CUSTOM_FS_RT2);
+    }
+    for (uname, uval) in &spec.uniforms {
+        if !own.iter().any(|g| g.name == *uname) {
+            src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
+        }
+    }
+    src.push('\n');
+    let user_start_line = src.lines().count() + 1;
+    src.push_str(&spec.source);
+    if rt2 {
+        src.push_str(&CUSTOM_FS_MAIN.replacen(CUSTOM_FS_RT2_DEFAULT, CUSTOM_FS_RT2_OPTIN, 1));
+    } else {
+        src.push_str(CUSTOM_FS_MAIN);
+    }
+    (src, user_start_line, lit)
+}
+
+/// Rewrites the driver's expanded-source line refs (NVIDIA `0(57)`, Mesa/AMD `0:57(`, `0:57:`) in a
+/// custom_shader compile log to lines of the user's file; refs outside it name the engine part. A log
+/// with no recognized ref keeps the expanded-line anchor so the reader can still subtract.
+pub(crate) fn user_glsl_lines(log: &str, user_start: usize, user_lines: usize) -> String {
+    let label = |n: usize| match n.checked_sub(user_start) {
+        Some(i) if i < user_lines => format!("line {}", i + 1),
+        Some(_) => format!("engine main() (expanded line {n})"),
+        None => format!("engine prelude (expanded line {n})"),
+    };
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(at) = rest.find("0(").into_iter().chain(rest.find("0:")).min() {
+        let before_ok = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let tail = &rest[at + 2..];
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let close = tail.as_bytes().get(digits).copied();
+        let paren = rest.as_bytes()[at + 1] == b'(';
+        let ok = before_ok
+            && digits > 0
+            && if paren {
+                close == Some(b')')
+            } else {
+                matches!(close, Some(b'(' | b':'))
+            };
+        if !ok {
+            out.push_str(&rest[..at + 2]);
+            rest = &rest[at + 2..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        out.push_str(&label(tail[..digits].parse().unwrap_or(0)));
+        rest = &tail[digits + usize::from(paren)..];
+    }
+    out.push_str(rest);
+    if out == log {
+        out.push_str(&format!(
+            " (your file starts at expanded line {user_start})"
+        ));
+    }
+    out
 }
 
 pub(crate) const SHELL_SCENE_VS: &str = r#"#version 330 core
@@ -3676,6 +4095,7 @@ uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
 uniform float u_view_near;
+uniform vec3 u_render_origin;
 
 uniform int u_layers;
 uniform float u_length;
@@ -3743,7 +4163,7 @@ void main() {
     float wmag = length(u_wind);
     if (wmag > 1e-4) {
         vec3 wdir = u_wind / wmag;
-        float spatial_phase = dot(a_pos, wdir) * 5.2 + a_rest_pos.y * 3.1;
+        float spatial_phase = dot(a_pos + u_render_origin, wdir) * 5.2 + a_rest_pos.y * 3.1;
         float omega_t = u_time * u_wind_freq * 6.2831853;
         float gust = 1.0 + u_wind_gust * sin(omega_t * 0.45 - spatial_phase);
         float flutter = 0.24 * u_wind_gust * sin(omega_t * 1.35 + dot(a_rest_pos, vec3(19.3, 27.1, 13.7)));
@@ -3781,14 +4201,11 @@ void main() {
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
         float nz = (cz - 0.001) / span;
-        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+        gl_Position = vec4(nx, ny, ff_ortho_clip_z(nz), 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
-        float far_d = max(u_view_range.y, 1.0);
-        float near_d = max(u_view_near, far_d > 200.0 ? 0.05 : 0.001);
-        float clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-        gl_Position = vec4(nx, ny, clip_z, cz);
+        gl_Position = vec4(nx, ny, ff_clip_z(cz, u_view_near), cz);
     }
 }
 "#;
@@ -3887,11 +4304,11 @@ void main() {
     if (v_h > max_h) discard;
 
     float base_r = 0.46 * mix(1.0, 1.32, clump);
-    float radius = max(base_r * (1.0 - clamp(u_taper, 0.0, 0.98) * pow(v_h, 0.75)), 0.035);
+    float radius = max(base_r * (1.0 - u_taper * pow(v_h, 0.75)), 0.035);
     if (dist > radius) discard;
 
     float tone = 0.80 + 0.20 * hash12(ip + vec2(9.2, 4.7));
-    float ao = mix(1.0 - clamp(u_ao, 0.0, 0.95), 1.0, pow(v_h, 0.62));
+    float ao = mix(1.0 - u_ao, 1.0, pow(v_h, 0.62));
     vec3 shell_base = pow(max(u_base_color, vec3(0.0)), vec3(2.2));
     vec3 shell_tip = pow(max(u_tip_color, vec3(0.0)), vec3(2.2));
     vec3 grad = mix(shell_base, shell_tip, pow(v_h, 0.85));
@@ -3924,4 +4341,153 @@ void main() {
 }
 "#
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_shader_compile_log_names_user_file_lines() {
+        // Audit log: user code started at expanded line 53, NVIDIA reported 0(56) -> line 4 of the file.
+        assert_eq!(
+            user_glsl_lines(
+                "GLSL FS compile failed: 0(56) : error C1503: undefined variable \"rim_exp\"",
+                53,
+                5
+            ),
+            "GLSL FS compile failed: line 4 : error C1503: undefined variable \"rim_exp\""
+        );
+        assert_eq!(
+            user_glsl_lines(
+                "0:53(12): error: `x' undeclared\nERROR: 0:54: 'y' : undeclared",
+                53,
+                5
+            ),
+            "line 1(12): error: `x' undeclared\nERROR: line 2: 'y' : undeclared"
+        );
+        let edges = user_glsl_lines("0(3) : error; 0(60) : error; vec4(0.0) C0000: x", 53, 5);
+        assert!(
+            edges.starts_with(
+                "engine prelude (expanded line 3) : error; engine main() (expanded line 60) : error"
+            ),
+            "{edges}"
+        );
+        assert!(edges.ends_with("vec4(0.0) C0000: x"), "{edges}");
+        assert_eq!(
+            user_glsl_lines("ERROR: 56: unknown format", 53, 5),
+            "ERROR: 56: unknown format (your file starts at expanded line 53)"
+        );
+    }
+
+    /// `build_custom_mesh_fs` of `source` with one `u_xtra` vec4 uniforms key.
+    fn custom_fs(source: &str) -> (String, usize, bool) {
+        use crate::material::{CustomBlend, CustomShaderSpec, CustomUniformVal};
+        build_custom_mesh_fs(&CustomShaderSpec {
+            source_path: "x.glsl".into(),
+            source: source.into(),
+            blend: CustomBlend::Alpha,
+            blend_given: true,
+            depth_write: false,
+            double_sided: None,
+            depth_test: true,
+            uniforms: [("u_xtra".to_string(), CustomUniformVal::F4([1.0; 4]))].into(),
+            textures: [None, None, None, None],
+        })
+    }
+
+    #[test]
+    fn custom_shader_without_opt_in_names_compiles_the_plain_source() {
+        // ff_lit only in a comment, ff_out_rough declared by the file itself: no group comes in
+        let source = "// ff_lit(...)\nfloat ff_out_rough = 0.2;\nvec4 shade_custom() { return u_xtra * ff_out_rough; }\n";
+        let (full, user_line, lit) = custom_fs(source);
+        assert!(!lit);
+        assert_eq!(
+            full,
+            format!("{CUSTOM_FS_PRELUDE}uniform vec4 u_xtra;\n\n{source}{CUSTOM_FS_MAIN}")
+        );
+        assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
+    }
+
+    #[test]
+    fn custom_shader_opt_in_groups_come_in_by_use_and_declare_each_name_once() {
+        let source = "vec4 shade_custom() {\n    ff_out_f0 = 0.9;\n    vec3 n = normalize(v_world_norm);\n    return vec4(ff_lit(vec3(0.8), 0.4, 0.0, n) * local_shadow_vis(0, v_world_pos, n), 1.0);\n}\n";
+        let (full, user_line, lit) = custom_fs(source);
+        assert!(lit);
+        assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
+        assert_eq!(CUSTOM_FS_MAIN.matches(CUSTOM_FS_RT2_DEFAULT).count(), 1);
+        assert!(full.ends_with(&CUSTOM_FS_MAIN.replace(CUSTOM_FS_RT2_DEFAULT, CUSTOM_FS_RT2_OPTIN)));
+        let globals = crate::shader_contract::glsl_globals(&full);
+        for g in &globals {
+            assert_eq!(globals.iter().filter(|o| o.name == g.name).count(), 1, "{g} declared twice");
+        }
+        for name in ["ff_lit", "ff_env", "shade_surface", "dir_shadow_vis", "u_num_local", "ff_out_rough"] {
+            assert!(globals.iter().any(|g| g.name == name), "{name} missing");
+        }
+        // the lighting uniforms left out are the prelude's, with the same type
+        let prelude = crate::shader_contract::glsl_globals(CUSTOM_FS_PRELUDE);
+        for g in crate::shader_contract::glsl_globals(GLSL_LIGHTING) {
+            if let Some(p) = prelude.iter().find(|p| p.name == g.name) {
+                assert_eq!(p.ty, g.ty, "{}", g.name);
+            }
+        }
+        assert!(GLSL_LIGHTING.contains(&format!("#define MAX_LOCAL_LIGHTS {MAX_LOCAL_LIGHTS}\n")));
+        assert!(GLSL_LIGHTING.contains(&format!("#define MAX_SHADOW_LAYERS {MAX_SHADOW_LAYERS}\n")));
+    }
+
+    #[test]
+    fn custom_shader_uniform_the_file_declares_is_declared_once() {
+        let shade = "vec4 shade_custom() { return u_xtra; }\n";
+        for source in [
+            format!("uniform vec4 u_xtra;\n{shade}"),
+            format!("// uniform vec4 u_xtra;\n{shade}"),
+        ] {
+            let (full, user_line, _) = custom_fs(&source);
+            let decls: Vec<_> = crate::shader_contract::glsl_globals(&full)
+                .into_iter()
+                .filter(|g| g.name == "u_xtra")
+                .collect();
+            assert_eq!(decls.len(), 1, "{source}");
+            assert_eq!(decls[0].ty, "vec4");
+            // the line the compile log maps to line 1 of the file is the file's first line
+            assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
+        }
+    }
+
+    #[test]
+    fn custom_shader_schema_mirrors_every_prelude_contract() {
+        let schema = crate::discovery::schema();
+        let props = &schema["$defs"]["custom_shader"]["properties"];
+        let glsl = props["glsl"]["description"].s().unwrap();
+        let blend = props["blend"]["description"].s().unwrap();
+        for line in CUSTOM_FS_PRELUDE.lines() {
+            if let Some(rule) = line.strip_prefix("// ") {
+                assert!(
+                    glsl.contains(rule) || blend.contains(rule),
+                    "custom_shader schema misses prelude rule: {rule}"
+                );
+            }
+            let Some(decl) = line
+                .strip_prefix("in ")
+                .or_else(|| line.strip_prefix("uniform "))
+            else {
+                continue;
+            };
+            let (decl, contract) = decl.split_once(';').unwrap();
+            let name = decl.split_whitespace().nth(1).unwrap();
+            let contract = contract.trim().strip_prefix("// ").unwrap_or("");
+            assert!(
+                !contract.is_empty(),
+                "prelude {name} needs a // space, unit or range contract"
+            );
+            assert!(
+                glsl.contains(&format!("{name}: {contract}")),
+                "custom_shader.glsl description misses the contract of {name}"
+            );
+        }
+        assert!(glsl.contains("vec4 shade_custom()"));
+        assert!(
+            blend.contains("not premultiplied") && blend.contains("depth test nearer-or-equal")
+        );
+    }
 }

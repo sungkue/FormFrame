@@ -4,7 +4,14 @@ use crate::{
     math::*,
     model::{Clip, Model, World},
 };
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Name-matched pose transfer from an external GLB skeleton onto the actor skeleton.
 struct Ext {
@@ -17,7 +24,7 @@ struct Ext {
     scale: f64,
 }
 impl Ext {
-    fn new(main: &Model, ext: Arc<Model>) -> R<Self> {
+    fn new(main: &Model, ext: Arc<Model>, main_root: Option<usize>) -> R<Self> {
         let same = ext.names == main.names && ext.parent == main.parent;
         let mut index: BTreeMap<&str, Option<usize>> = BTreeMap::new();
         for (i, n) in ext.names.iter().enumerate() {
@@ -36,7 +43,6 @@ impl Ext {
         }
         let main_rest = main.world(&main.rest);
         let ext_rest = ext.world(&ext.rest);
-        let main_root = root_bone(main);
         let root = main_root.and_then(|r| map[r].map(|k| (r, k)));
         let scale = root
             .map(|(r, k)| {
@@ -316,19 +322,16 @@ impl IkGoal {
 }
 
 pub struct LookGoal {
-    pub head: usize,
-    pub neck: Option<usize>,
-    pub chest: Option<usize>,
-    pub base: Option<usize>,
-    pub local_fwd: V,
-    pub local_up: V,
+    pub(crate) gaze: crate::micro_motion::Gaze,
+    /// [yaw, pitch] limits (deg) in the gaze base frame.
+    pub caps: [f64; 2],
     pub target: Track,
     pub weight: f64,
-    pub max_deg: f64,
     /// Timeline seconds at which the gaze starts turning; `None` means always on.
     pub fire: Option<f64>,
     pub delay: f64,
     pub duration: f64,
+    pub(crate) mode: crate::micro_motion::LookMode,
 }
 impl LookGoal {
     pub fn envelope(&self, t: f64) -> f64 {
@@ -351,20 +354,46 @@ pub struct Post {
     pub fps: f64,
     pub iks: Vec<IkGoal>,
     pub look: Option<LookGoal>,
+    pub(crate) gaze: Option<crate::acting::GazeTrack>,
+    /// Largest gaze angle (deg, as f64 bits) asked past the look limits in any pose evaluated so
+    /// far; poses are evaluated on many threads, and the largest one is the same in any order.
+    // shortcut: also counts poses evaluated outside the rendered range (follow camera before start,
+    // physics ticks), so the angle may not show in an output frame; track per frame if that matters.
+    look_unreached: AtomicU64,
+}
+impl Post {
+    /// Largest gaze angle (deg) asked past the look caps (`LookGoal.caps`), if any.
+    pub fn look_unreached(&self) -> Option<f64> {
+        let deg = f64::from_bits(self.look_unreached.load(Ordering::Relaxed));
+        (deg > 0.).then_some(deg)
+    }
 }
 
 pub struct Timeline {
+    /// Actor offset * rot_deg * scale; scale alone once a 6-DOF solve owns position and attitude.
     base: M,
+    /// `motion_6dof`: world translation of the solve frame (the actor offset).
+    origin: V,
+    /// `flight_6dof`: `(offset, scale)` placement taken on when shot attaches the solved anchor.
+    flight_frame: Option<(V, M)>,
     sources: Vec<Source>,
     beats: Vec<Beat>,
     motion_6dof: Option<crate::dynamics::solver6dof::Trajectory6Dof>,
     travel: [[f64; 3]; 2],
     quant: Option<f64>,
+    /// Roles and character frame of the actor model, `rig_roles` applied.
+    pub(crate) body: crate::body::Body,
+    /// Pelvis, else its top ancestor, else the first node: a boneless model (rocket, prop) keeps a root.
     root: Option<usize>,
+    /// A mesh of the actor model is bound to joints.
+    skinned: bool,
     rest_wq: Vec<Q>,
     pub post: Post,
     anchor: Option<crate::ext::WorldTransformFn>,
     additive: Vec<crate::anim_layers::Additive>,
+    acting: Option<crate::acting::Layer>,
+    /// `locomotion`: the plan report and the caller values it did not reach (`adjusted` rows).
+    loco: Option<(J, Vec<(String, J, J, &'static str)>)>,
     bounds_clamp: Option<BoundsClamp>,
     fps: f64,
 }
@@ -391,27 +420,111 @@ pub fn heading(q: Q) -> f64 {
     let f = q.rot(V(0., 0., 1.));
     f.0.atan2(f.2).to_degrees()
 }
-/// Root/hips bone used for chaining and state snapshots.
-pub fn root_bone(m: &Model) -> Option<usize> {
-    let roles = crate::pose_synth::RigRoles::resolve(m);
-    roles.pelvis.or(roles.root).filter(|&i| i < m.names.len())
+/// Root/hips bone used for chaining, retarget root motion and state snapshots.
+pub(crate) fn root_bone(body: &crate::body::Body) -> Option<usize> {
+    body.pelvis.or(body.root)
 }
 fn default_loader(p: &Path) -> R<Arc<Model>> {
     Ok(Arc::new(Model::load(p)?))
+}
+/// The actor's `key` 6-DOF block with the actor `rot_deg` as its initial attitude: the solve
+/// owns the actor's rotation, so `rot_deg` seeds it instead of turning the solved frame.
+pub(crate) fn solver_spec(actor: &J, key: &str) -> R<J> {
+    let mut spec = actor[key].clone();
+    if actor["rot_deg"] != J::Null {
+        spec.obj()?;
+        if spec["rot_deg"] != J::Null {
+            return fail(&format!(
+                "{key}: give the initial attitude once, as the actor rot_deg or {key}.rot_deg"
+            ));
+        }
+        spec["rot_deg"] = actor["rot_deg"].clone();
+    }
+    Ok(spec)
 }
 impl Timeline {
     pub fn new(j: &J, m: &Model) -> R<Self> {
         Self::with_loader(j, m, &mut default_loader)
     }
     pub fn with_loader(j: &J, m: &Model, load: &mut dyn FnMut(&Path) -> R<Arc<Model>>) -> R<Self> {
-        let base = crate::assemble::transform(j)?.mat();
+        let place = crate::assemble::transform(j)?;
+        let (motion, flight) = (j["motion_6dof"] != J::Null, j["flight_6dof"] != J::Null);
+        if motion && flight {
+            return fail("an actor takes one 6-DOF solve: motion_6dof or flight_6dof, not both");
+        }
+        if (motion || flight) && j["inherit_state"] == J::Bool(true) {
+            return fail(
+                "inherit_state cannot re-anchor a motion_6dof/flight_6dof actor: the solve owns its world placement; copy the inherited root into motion_6dof.pos or flight_6dof.position instead",
+            );
+        }
+        if let Some(f) = ["mode", "bone"]
+            .into_iter()
+            .find(|f| j["motion_6dof"][*f] != J::Null)
+        {
+            return fail(&format!(
+                "motion_6dof.{f} is a clip-edit solve_6dof field; shot actors do not read it"
+            ));
+        }
+        // world = translate(offset) * solve(t) * scale; rot_deg is the solve's initial attitude (solver_spec).
+        let driven = (
+            place.t,
+            Tr {
+                s: place.s,
+                ..Tr::default()
+            }
+            .mat(),
+        );
+        let (origin, base) = if motion {
+            driven
+        } else {
+            (V::default(), place.mat())
+        };
+        let body = crate::body::Body::resolve(m, &j["rig_roles"], "actors[].rig_roles")?;
+        let root = root_bone(&body).or_else(|| m.order.first().copied());
         let initial = j["clip"].s().unwrap_or("@rest");
         let mut keys: Vec<(String, String)> = vec![(String::new(), initial.to_owned())];
-        let mut sources = vec![Source {
-            name: initial.to_owned(),
-            clip: m.clip(initial)?,
-            ext: None,
-        }];
+        let mut travel = [[0.; 3]; 2];
+        let mut loco = None;
+        let base_source = if j["locomotion"] == J::Null {
+            Source {
+                name: initial.to_owned(),
+                clip: m.clip(initial)?,
+                ext: None,
+            }
+        } else {
+            if let Some(f) = ["clip", "beats", "motion_6dof", "flight_6dof"]
+                .into_iter()
+                .find(|f| j[*f] != J::Null)
+            {
+                return fail(&format!(
+                    "locomotion: an actor takes one base-pose source; got locomotion and {f}, accepted: locomotion without clip, beats, motion_6dof, flight_6dof"
+                ));
+            }
+            let fps = j["locomotion"]["fps"].opt_f(60.)?;
+            // bones the spring chains drive stay out of the synthesized pose
+            let mut skip = vec![];
+            for c in j["spring_chains"].list()? {
+                let bones = if c["Bones"] != J::Null {
+                    &c["Bones"]
+                } else {
+                    &c["bones"]
+                };
+                for b in bones.list()? {
+                    skip.push(m.id(b.s()?)?);
+                }
+            }
+            let built = crate::locomotion::build(m, &j["locomotion"], &body, fps, 9.81, &skip)?;
+            let mut clip = Clip::from_poses(m, fps, &built.poses);
+            clip.duration = clip.duration.max(built.duration);
+            travel = built.travel;
+            loco = Some((built.report, built.adjusted));
+            Source {
+                name: "@locomotion".to_owned(),
+                clip,
+                ext: None,
+            }
+        };
+        let mut sources = vec![base_source];
         let mut exts: BTreeMap<String, Arc<Ext>> = BTreeMap::new();
         let mut beats: Vec<Beat> = vec![];
         let mut last = [0.; 4];
@@ -497,7 +610,7 @@ impl Timeline {
                         e.clone()
                     } else {
                         let other = load(Path::new(&model_key))?;
-                        let e = Arc::new(Ext::new(m, other)?);
+                        let e = Arc::new(Ext::new(m, other, root)?);
                         exts.insert(model_key.clone(), e.clone());
                         e
                     };
@@ -537,15 +650,17 @@ impl Timeline {
             None
         } else {
             let s = j["sample_fps"].f()?;
-            if !s.is_finite() || s <= 0. || s > 1000. {
-                return fail("sample_fps must be in (0, 1000]");
+            if !s.is_finite() || s <= 0. {
+                return fail(&format!(
+                    "sample_fps: got {s}, expected a finite number > 0"
+                ));
             }
             Some(s)
         };
-        let motion_6dof = if j["motion_6dof"] != J::Null {
+        let motion_6dof = if motion {
             let fallback_dur = j["motion_6dof"]["duration_s"].opt_f(10.0)?;
             Some(crate::dynamics::solver6dof::solve(
-                &j["motion_6dof"],
+                &solver_spec(j, "motion_6dof")?,
                 24.0,
                 fallback_dur,
             )?)
@@ -553,25 +668,30 @@ impl Timeline {
             None
         };
         let bounds_clamp = BoundsClamp::parse(&j["bounds_clamp"])?;
-        let root = root_bone(m);
         let rest = m.world(&m.rest);
         let mut tl = Self {
             base,
+            origin,
+            flight_frame: flight.then_some(driven),
             sources,
             beats,
             motion_6dof,
-            travel: [[0.; 3]; 2],
+            travel,
             quant,
+            body,
             root,
+            skinned: m.meshes.iter().any(|mesh| !mesh.binds.is_empty()),
             rest_wq: rest.iter().map(|w| w.decomp().q).collect(),
             post: Post::default(),
             anchor: None,
             additive: crate::anim_layers::Additive::parse(m, &j["additive_layers"])?,
+            acting: None,
+            loco,
             bounds_clamp,
             fps: 30.,
         };
         tl.resolve_chains(m);
-        let mut travel = [[0.0_f64; 3]; 2];
+        let mut travel = tl.travel;
         for b in &tl.beats {
             for p in [b.from, b.to] {
                 let p = b.origin.t + b.origin.q.rot(V(p[0], p[1], p[2]));
@@ -609,7 +729,7 @@ impl Timeline {
                 frames as f64 / fps,
             );
             if self.beats[index].chain
-                && let Some(root) = self.root
+                && let Some(root) = self.root()
             {
                 offset.remove_root_motion(m, &next0, root);
             }
@@ -627,7 +747,7 @@ impl Timeline {
             let t = self.beats[k].start;
             // Previous beat (sample index k) evaluated at the start of the chained beat.
             let (src, time, place) = self.sample(k, t);
-            let Some(root) = self.root else {
+            let Some(root) = self.root() else {
                 // No hips/pelvis: continue from the previous beat's placement instead.
                 self.beats[k].origin = place;
                 continue;
@@ -648,12 +768,22 @@ impl Timeline {
         }
     }
     /// Re-anchor the actor so that its root at timeline start continues an inherited world root.
-    pub fn inherit(&mut self, m: &Model, root_pos: V, yaw_deg: f64, ground_y: f64) {
+    /// `bone` is the root bone the state file names; the model's bone of that name is the one that
+    /// continues, so state files written with another root pick still chain.
+    pub fn inherit(
+        &mut self,
+        m: &Model,
+        root_pos: V,
+        yaw_deg: f64,
+        ground_y: f64,
+        bone: Option<&str>,
+    ) {
         let scale = self.base.decomp().s;
         self.base = Tr::default().mat();
         let (pose, _, place) = self.local_pose(m, 0.);
         let w = m.world(&pose);
-        let (p, h) = if let Some(r) = self.root {
+        let root = bone.and_then(|b| m.id(b).ok()).or(self.root());
+        let (p, h) = if let Some(r) = root {
             (
                 place.pt(w[r].1),
                 heading(place.decomp().q * w[r].decomp().q * self.rest_wq[r].inv()),
@@ -671,6 +801,18 @@ impl Timeline {
         .mat();
     }
     pub(crate) fn anchor_to(&mut self, anchor: crate::ext::WorldTransformFn) {
+        // Only shot attaches the solved flight; other ops keep the flight actor's static placement.
+        let anchor: crate::ext::WorldTransformFn = match self.flight_frame.take() {
+            Some((origin, base)) => {
+                self.base = base;
+                Arc::new(move |t| {
+                    let mut solved = anchor(t);
+                    solved.1 = solved.1 + origin;
+                    solved
+                })
+            }
+            None => anchor,
+        };
         self.anchor = Some(anchor);
     }
     fn anchored(&self, t: f64, place: M) -> M {
@@ -678,23 +820,35 @@ impl Timeline {
             .as_ref()
             .map_or(place, |anchor| anchor(t).mul(place))
     }
+    /// `base`, carried by the `motion_6dof` solve frame (translated by the actor offset) if any.
+    fn solved(&self, t: f64) -> M {
+        match &self.motion_6dof {
+            Some(m6) => {
+                let mut frame = m6.sample(t).mat().mul(self.base);
+                frame.1 = frame.1 + self.origin;
+                frame
+            }
+            None => self.base,
+        }
+    }
     pub fn bounds(&self, p: V, lo: &mut [f64; 3], hi: &mut [f64; 3]) {
         // shot.rs skips anchored actors unless every actor is anchored; then their frame-0 pose frames the shot
-        let base = self.anchored(0., self.base);
-        let mut include = |p: V| {
-            for (i, x) in base.pt(p).a().into_iter().enumerate() {
+        let base = self.anchored(0., self.solved(0.));
+        let mut include = |w: V| {
+            for (i, x) in w.a().into_iter().enumerate() {
                 lo[i] = lo[i].min(x);
                 hi[i] = hi[i].max(x);
             }
         };
-        include(p);
+        include(base.pt(p));
         if let Some(ref m6) = self.motion_6dof {
-            let r = p.len();
-            include(m6.bounds_min - V(r, r, r));
-            include(m6.bounds_max + V(r, r, r));
+            // The track box is in the solve frame, which the actor offset only translates.
+            let r = self.base.dir(p).len();
+            include(m6.bounds_min - V(r, r, r) + self.origin);
+            include(m6.bounds_max + V(r, r, r) + self.origin);
         }
         // The swept horizontal circle bounds every intermediate yaw, including crossfades.
-        if self.beats.is_empty() {
+        if self.beats.is_empty() && self.loco.is_none() {
             return;
         }
         let r = p.0.hypot(p.2);
@@ -702,7 +856,7 @@ impl Timeline {
         for x in [a[0] - r, b[0] + r] {
             for y in [a[1], b[1]] {
                 for z in [a[2] - r, b[2] + r] {
-                    include(V(x, p.1 + y, z));
+                    include(base.pt(V(x, p.1 + y, z)));
                 }
             }
         }
@@ -714,7 +868,10 @@ impl Timeline {
             .map_or(self.sources[0].clip.duration, |b| b.end);
         self.motion_6dof
             .as_ref()
-            .map_or(base_dur, |m6| m6.duration_s.max(base_dur))
+            .map_or(base_dur, |m6| (m6.t0 + m6.duration_s).max(base_dur))
+    }
+    pub(crate) fn motion_6dof(&self) -> Option<&crate::dynamics::solver6dof::Trajectory6Dof> {
+        self.motion_6dof.as_ref()
     }
     pub fn quantize(&self, t: f64) -> f64 {
         match self.quant {
@@ -734,6 +891,86 @@ impl Timeline {
         let i = self.beats.partition_point(|b| b.start <= t);
         let (src, time, _) = self.sample(i, t);
         (self.sources[src].name.clone(), time)
+    }
+    /// Timeline seconds, ascending, at which the actor model's clip `clip` (the name as the request
+    /// wrote it) passes its local time `local_s`: the base clip before the first beat, and every
+    /// pass of each beat that plays it at a speed > 0. Beats playing another model's clip are skipped.
+    pub(crate) fn clip_event_times(&self, clip: &str, local_s: f64) -> Vec<f64> {
+        let mut out = vec![];
+        let base = &self.sources[0].clip;
+        let first = self.beats.first().map_or(f64::INFINITY, |b| b.start);
+        if self.sources[0].name == clip && local_s <= base.duration && local_s < first {
+            out.push(local_s);
+        }
+        for b in &self.beats {
+            let s = &self.sources[b.src];
+            let d = s.clip.duration;
+            if s.name != clip || s.ext.is_some() || b.speed <= 0. || d <= 0. {
+                continue;
+            }
+            let eff_end = b.clip_t1.map_or(d, |t1| t1.min(d));
+            if !b.repeat {
+                let t = b.start + (local_s - b.clip_t0) / b.speed;
+                if (b.clip_t0..=eff_end).contains(&local_s) && t < b.end {
+                    out.push(t);
+                }
+                continue;
+            }
+            // the loop window of `sample`: [clip_t0, clip_t1) with clip_t1, else the whole clip
+            let (lo, span) = match b.clip_t1 {
+                Some(_) => (b.clip_t0, eff_end - b.clip_t0),
+                None => (0., d),
+            };
+            if span <= 1e-9 || local_s < lo || local_s >= lo + span {
+                continue;
+            }
+            let mut k = ((b.clip_t0 - local_s) / span).ceil().max(0.);
+            loop {
+                let t = b.start + (local_s - b.clip_t0 + k * span) / b.speed;
+                if t >= b.end {
+                    break;
+                }
+                out.push(t);
+                k += 1.;
+            }
+        }
+        out.sort_by(f64::total_cmp);
+        out
+    }
+    /// `[start, end)` timeline seconds of every beat, in request order.
+    pub(crate) fn beat_spans(&self) -> Vec<(f64, f64)> {
+        self.beats.iter().map(|b| (b.start, b.end)).collect()
+    }
+    /// True when a skinned actor renders its bind pose at `t` because nothing poses it: every clip
+    /// blended there has no keys and no additive layer, acting layer, IK goal, look or gaze is set.
+    pub fn bind_pose_at(&self, t: f64) -> bool {
+        if !self.skinned
+            || !self.additive.is_empty()
+            || self.acting.is_some()
+            || !self.post.iks.is_empty()
+            || self.post.look.is_some()
+            || self.post.gaze.is_some()
+        {
+            return false;
+        }
+        let t = self.quantize(t);
+        let i = self.beats.partition_point(|b| b.start <= t);
+        (self.first_blended(i, t)..=i).all(|k| {
+            let src = if k == 0 { 0 } else { self.beats[k - 1].src };
+            !self.sources[src].clip.has_keys()
+        })
+    }
+    /// `locomotion`: the plan report and the caller values the plan did not reach.
+    pub(crate) fn locomotion(&self) -> Option<&(J, Vec<(String, J, J, &'static str)>)> {
+        self.loco.as_ref()
+    }
+    /// Installs the acting layer, gaze track and IK goals of a script performance; the IK goals
+    /// run after the actor's own `ik_targets`.
+    pub(crate) fn set_performance(&mut self, p: crate::acting::ActorPerf) {
+        self.acting = p.layer;
+        self.post.gaze = p.gaze;
+        self.post.iks.extend(p.ik);
+        self.post.fps = self.fps;
     }
     fn source_pose(&self, m: &Model, src: usize, time: f64) -> Vec<Tr> {
         let s = &self.sources[src];
@@ -792,11 +1029,28 @@ impl Timeline {
             if b.chain { compose(b.origin, rel) } else { rel },
         )
     }
+    /// First sample index blended at `t`, given the active index `i`: crossfades still running
+    /// reach back to the beats they fade from.
+    fn first_blended(&self, i: usize, t: f64) -> usize {
+        let mut first = i;
+        while first > 0 {
+            let b = &self.beats[first - 1];
+            if matches!(b.transition, Transition::Inertialize { .. }) || t >= b.start + b.fade {
+                break;
+            }
+            first -= 1;
+        }
+        first
+    }
     /// Local pose, morph weights and full placement (base × beat place) before post-processing.
     fn local_pose(&self, m: &Model, t: f64) -> (Vec<Tr>, BTreeMap<usize, Vec<f64>>, M) {
-        let (mut pose, morph, place) = self.base_pose(m, t);
+        let (mut pose, mut morph, place) = self.base_pose(m, t);
         for layer in &self.additive {
             layer.apply(m, &mut pose, t * self.fps, self.fps);
+        }
+        if let Some(a) = &self.acting {
+            a.apply(m, &mut pose, t);
+            a.morph(t, &mut morph);
         }
         (pose, morph, place)
     }
@@ -813,25 +1067,10 @@ impl Timeline {
             morph
         };
         if self.beats.is_empty() {
-            let place = if let Some(ref m6) = self.motion_6dof {
-                self.base.mul(m6.sample(t).mat())
-            } else {
-                self.base
-            };
-            return (self.source_pose(m, 0, t), morph_of(0, t), place);
+            return (self.source_pose(m, 0, t), morph_of(0, t), self.solved(t));
         }
         let i = self.beats.partition_point(|b| b.start <= t);
-        let mut first = i;
-        while first > 0 {
-            let b = &self.beats[first - 1];
-            if matches!(b.transition, Transition::Inertialize { .. }) {
-                break;
-            }
-            if t >= b.start + b.fade {
-                break;
-            }
-            first -= 1;
-        }
+        let first = self.first_blended(i, t);
         let (id, time, mut place) = self.sample(first, t);
         let mut pose = self.source_pose(m, id, time);
         if first > 0 {
@@ -846,7 +1085,7 @@ impl Timeline {
         }
         let mut morph = morph_of(id, time);
         if first == i {
-            return (pose, morph, self.base.mul(place.mat()));
+            return (pose, morph, self.solved(t).mul(place.mat()));
         }
         // Compose active fades in time order, in local bone space before forward kinematics.
         for index in first + 1..=i {
@@ -869,16 +1108,11 @@ impl Timeline {
                 }
             }
         }
-        let place_m = if let Some(ref m6) = self.motion_6dof {
-            self.base.mul(m6.sample(t).mat()).mul(place.mat())
-        } else {
-            self.base.mul(place.mat())
-        };
-        (pose, morph, place_m)
+        (pose, morph, self.solved(t).mul(place.mat()))
     }
     fn apply_bounds_clamp(&self, m: &Model, pose: &[Tr], mut place: M) -> M {
         if let Some(ref bc) = self.bounds_clamp {
-            let root_world = if let Some(r) = self.root {
+            let root_world = if let Some(r) = self.root() {
                 let w = m.world(pose);
                 place.pt(w[r].1)
             } else {
@@ -889,21 +1123,27 @@ impl Timeline {
         }
         place
     }
-    /// Pose without IK / gaze post-processing (still honours `sample_fps`).
+    /// Pose without IK / gaze bone post-processing (still honours `sample_fps`; gaze blinks included).
     pub fn at_raw(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
-        let (pose, morph, place) = self.local_pose(m, t);
+        let (pose, mut morph, place) = self.local_pose(m, t);
         let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
+        if let Some(g) = &self.post.gaze {
+            g.morph(t, &mut morph);
+        }
         let mut world = m.world(&pose);
         world.morph = morph;
         (world, place)
     }
     pub fn at(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
-        let (mut pose, morph, place) = self.local_pose(m, t);
+        let (mut pose, mut morph, place) = self.local_pose(m, t);
         let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
-        if !self.post.iks.is_empty() || self.post.look.is_some() {
+        if !self.post.iks.is_empty() || self.post.look.is_some() || self.post.gaze.is_some() {
             self.apply_post(m, t, &mut pose, place);
+        }
+        if let Some(g) = &self.post.gaze {
+            g.morph(t, &mut morph);
         }
         let mut world = m.world(&pose);
         world.morph = morph;
@@ -929,11 +1169,25 @@ impl Timeline {
                 }
             }
         }
+        if let Some(g) = &self.post.gaze {
+            g.apply(m, pose, t);
+        }
         if let Some(look) = &self.post.look {
             let w = look.envelope(t);
             if w > 0. {
                 let target = to_local(look.target.at(t));
-                crate::micro_motion::look_toward(m, pose, look, target, w);
+                if let Some(want) = look.gaze.want(m, &m.world(pose), target) {
+                    let [yaw, pitch] = look.caps;
+                    let clamped = [want[0].clamp(-yaw, yaw), want[1].clamp(-pitch, pitch)];
+                    look.gaze.turn_to(m, pose, clamped, w, look.mode);
+                    let past = want.iter().zip(look.caps).filter(|(a, c)| a.abs() > *c);
+                    if let Some(deg) = past.map(|(a, _)| a.abs()).reduce(f64::max) {
+                        // bit order equals value order for non-negative angles
+                        self.post
+                            .look_unreached
+                            .fetch_max(deg.to_bits(), Ordering::Relaxed);
+                    }
+                }
             }
         }
     }

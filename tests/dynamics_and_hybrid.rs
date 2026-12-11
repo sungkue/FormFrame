@@ -347,6 +347,20 @@ fn write_sword_rig(dir: &Path) -> PathBuf {
     gltf_path
 }
 
+/// Every suggested game-timing patch is a request game-timing accepts (0 <= tell_s <= hit_s).
+fn assert_valid_timing_patches(result: &Val) {
+    for p in result.get("suggested_patches").as_arr_or_empty() {
+        if p.get("op").as_str() == "game-timing" {
+            let t = p.get("patch").get("timing");
+            let (tell, hit) = (t.get("tell_s").as_f64(), t.get("hit_s").as_f64());
+            assert!(
+                (0.0..=hit).contains(&tell),
+                "invalid game-timing patch: {p:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
     let dir = common::temp_dir(
@@ -367,13 +381,7 @@ fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
     );
     assert!(r.get("arc_metrics").get("uniformity_index").as_f64() > 0.85);
     assert!(r.get("arc_metrics").get("peak_to_median_spacing").as_f64() < 1.25);
-    let patches = r.get("suggested_patches").as_arr();
-    assert!(
-        patches
-            .iter()
-            .any(|p| p.get("op").as_str() == "game-timing")
-    );
-    assert!(patches.iter().any(|p| p.get("op").as_str() == "clip-edit"));
+    assert_valid_timing_patches(r);
 
     let (_, smooth_score) = run_cli_parsed(
         &dir,
@@ -432,17 +440,16 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
             .as_f64()
             > 10.0
     );
-    assert_eq!(
-        r.get("dynamics").get("momentum").get("style_hint").as_str(),
-        "heavy_follow_through_deficit"
-    );
-    let patches = r.get("suggested_patches").as_arr();
+    // the measurements stay; no taste verdict or patch is derived from them
+    let momentum = r.get("dynamics").get("momentum");
+    assert!(momentum.get("peak_speed_m_s").as_f64() > 1.5, "{momentum:?}");
     assert!(
-        patches
-            .iter()
-            .any(|p| p.get("op").as_str() == "game-timing")
+        momentum.get("follow_through_ratio").as_f64() < 0.65
+            || momentum.get("follow_through_ms").as_f64() < 120.0,
+        "{momentum:?}"
     );
-    assert!(patches.iter().any(|p| p.get("op").as_str() == "clip-edit"));
+    assert_eq!(momentum.get("style_hint"), &Val::Null);
+    assert_valid_timing_patches(r);
     let spikes_before = r
         .get("dynamics")
         .get("kinematics")
@@ -450,7 +457,8 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
         .as_f64();
     assert!(spikes_before >= 1.0, "expected abrupt stop jerk spike");
 
-    // Verify advisory style_hint never alters score.status or fails the clip when QA metrics don't fail
+    // The mass preset changes masses, never the pose kinematics nor, with com_drift unrated
+    // unless named, the verdict.
     let (_, res_advisory) = run_cli_parsed(
         &dir,
         Some(2),
@@ -461,19 +469,22 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"unarmed","thresholds":{"jitter_m_s2":{"warn":10000,"fail":20000,"direction":"max"}}}"#,
     );
-    assert_eq!(
-        res_advisory
-            .get("result")
-            .get("dynamics")
-            .get("momentum")
-            .get("style_hint")
-            .as_str(),
-        "heavy_follow_through_deficit"
-    );
-    assert_ne!(res_advisory.get("result").get("status").as_str(), "fail");
+    let kin = |r: &Val, k: &str| r.get("result").get("dynamics").get("kinematics").get(k).as_f64();
+    for k in ["max_local_angular_accel_deg_s2", "max_linear_jerk_m_s3", "jerk_spike_count"] {
+        assert_eq!(kin(&res_advisory, k), kin(&res_unarmed_same, k), "{k}");
+    }
     assert_eq!(
         res_advisory.get("result").get("status").as_str(),
         res_unarmed_same.get("result").get("status").as_str()
+    );
+    assert!(
+        res_advisory.get("result").get("dynamics").get("mass_summary").get("total_mass_kg").as_f64()
+            > res_unarmed_same
+                .get("result")
+                .get("dynamics")
+                .get("mass_summary")
+                .get("total_mass_kg")
+                .as_f64()
     );
 
     // Re-run with game-feel hitstops + impact_frames covering frames 14..=20
@@ -775,6 +786,92 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
         err_hybrid < 0.12 && err_hybrid <= err_pure + 1e-3,
         "expected hybrid soft anchor to keep occluded hand close to truth: pure={err_pure:.4}, hybrid={err_hybrid:.4}"
     );
+
+    // Cameras shifted 14 px, and cameras shrunk to 0.6x about each panel's centre (P_pixel is in
+    // panel pixels, so the centre is (w/2, H/2)).
+    let half_h = cams.get("H").as_f64() / 2.0;
+    let warp = |name: &str, scale: f64, shift: f64| {
+        let mut out = cams.clone();
+        if let Val::Obj(root) = &mut out
+            && let Some(Val::Arr(panels)) = root.get_mut("panels")
+        {
+            for p in panels {
+                let Val::Obj(p) = p else { continue };
+                let cx = p["w"].as_f64() / 2.0;
+                let Some(Val::Arr(rows)) = p.get_mut("P_pixel") else {
+                    continue;
+                };
+                for (i, c) in [(0, cx), (1, half_h)] {
+                    let Val::Arr(row) = &mut rows[i] else {
+                        continue;
+                    };
+                    for k in 0..3 {
+                        row[k] = Val::Num(row[k].as_f64() * scale);
+                    }
+                    let t = row[3].as_f64();
+                    row[3] = Val::Num(c + scale * (t - c) + if i == 0 { shift } else { 0.0 });
+                }
+            }
+        }
+        fs::write(dir.join(name), val_to_json(&out)).unwrap();
+    };
+    warp("cams_shifted.json", 1.0, 14.0);
+    warp("cams_small.json", 0.6, 0.0);
+    let warned = |r: &Val, prefix: &str| {
+        r.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with(prefix))
+    };
+
+    // silhouette-fit: the Truth pose against its own render clears the IoU bound score warns at;
+    // with the cameras 14 px off, the arm alone cannot line up the torso, and the fit says so.
+    let fit = |clip: &str, cams: &str, out: &str| {
+        let (_, res) = run_cli_parsed(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{"op":"silhouette-fit","model":"occ.gltf","source_clip":"{clip}","video":"ref.mkv","cameras":"{cams}","fps":10,"work_size":96,"keyframes":[0],"bones":["upper_arm.R","forearm.R"],"fit_root":false,"iterations":1,"clip":"{out}","output":"{out}.glb"}}"#
+            ),
+        );
+        res.get("result").clone()
+    };
+    let truth = fit("Truth", "cams.json", "TruthFit");
+    assert!(truth.get("target_reached").as_bool(), "{truth:?}");
+    assert!(!warned(&truth, "silhouette-fit:"), "{truth:?}");
+    let off = fit("Noisy", "cams_shifted.json", "OffFit");
+    assert!(!off.get("target_reached").as_bool(), "{off:?}");
+    assert!(
+        off.get("mean_iou_after_pct").as_f64() < off.get("iou_target_pct").as_f64(),
+        "{off:?}"
+    );
+    assert!(
+        warned(&off, "silhouette-fit: mean silhouette IoU after the fit is"),
+        "{off:?}"
+    );
+
+    // calibrate-camera: a 14 px shift is found and removed; a 0.6x shrink with max_scale_pct 0
+    // cannot be, and each panel left misaligned is named.
+    let calibrate = |cams: &str, extra: &str, out: &str| {
+        let (_, res) = run_cli_parsed(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{"op":"calibrate-camera","model":"occ.gltf","clip":"Truth","fps":10,"video":"ref.mkv","cameras":"{cams}","output":"{out}"{extra}}}"#
+            ),
+        );
+        res.get("result").clone()
+    };
+    let fixed = calibrate("cams_shifted.json", "", "cams_fixed.json");
+    assert!(fixed.get("target_reached").as_bool(), "{fixed:?}");
+    assert!(fixed.get("warnings").as_arr().is_empty(), "{fixed:?}");
+    let stuck = calibrate(
+        "cams_small.json",
+        r#","max_scale_pct":0"#,
+        "cams_stuck.json",
+    );
+    assert!(!stuck.get("target_reached").as_bool(), "{stuck:?}");
+    assert!(warned(&stuck, "calibrate-camera panel '"), "{stuck:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -831,10 +928,11 @@ fn reference_free_popping_spans_and_clip_edit_smooth_loop() {
         }"#,
     );
 
+    // naming a popping detection limit (here its built-in value) asks for the pop patch
     let (_, score1) = run_cli_parsed(
         &dir,
         Some(1),
-        r#"{"op":"score","model":"pop.glb","clip":"PopTest","fps":30,"impact_frames":[18],"impact_margin_frames":2}"#,
+        r#"{"op":"score","model":"pop.glb","clip":"PopTest","fps":30,"impact_frames":[18],"impact_margin_frames":2,"thresholds":{"popping_min_deg":10}}"#,
     );
     let kin1 = score1.get("result").get("dynamics").get("kinematics");
     let pop_count1 = kin1.get("popping_span_count").as_f64();
@@ -935,6 +1033,7 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
         }"#,
     );
 
+    // naming the drift detection limit (here its built-in value) asks for the drift patch
     let (_, score1) = run_cli_parsed(
         &dir,
         Some(1),
@@ -943,7 +1042,8 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
           "model": "drift.glb",
           "clip": "DriftTest",
           "fps": 30,
-          "contacts": {"foot.L": [[0, 24]], "foot.R": [[0, 24]]}
+          "contacts": {"foot.L": [[0, 24]], "foot.R": [[0, 24]]},
+          "thresholds": {"drift_height_ratio": 0.1}
         }"#,
     );
     let com1 = score1.get("result").get("dynamics").get("com_support");
@@ -1005,5 +1105,63 @@ fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
         max2 < max1 * 0.5,
         "expected pelvis counter-shift patch to cut CoM support drift: before={max1:.3}m, after={max2:.3}m"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn triangulate_flags_rays_that_miss_each_other_past_error_px() {
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_dyn_tri_rms_{}", std::process::id())),
+    );
+    // Front and side orthographic cameras, 40 px per unit, both seeing one point move.
+    let cams = r#"{"H":96,"panels":[
+        {"name":"front","x0":0,"w":96,"P_pixel":[[40,0,0,48],[0,-40,0,88],[0,0,0,1]]},
+        {"name":"side","x0":96,"w":96,"P_pixel":[[0,0,40,48],[0,-40,0,88],[0,0,0,1]]}]}"#;
+    let triangulate = |side_v_offset: f64| {
+        let (mut front, mut side) = (vec![], vec![]);
+        for f in 0..6 {
+            let (x, y, z) = (0.1 * f as f64, 1.0 + 0.05 * f as f64, -0.2 * f as f64);
+            front.push(format!("[{},{}]", 48.0 + 40.0 * x, 88.0 - 40.0 * y));
+            side.push(format!(
+                "[{},{}]",
+                48.0 + 40.0 * z,
+                88.0 - 40.0 * y + side_v_offset
+            ));
+        }
+        let (_, res) = run_cli_parsed(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{"op":"triangulate","cameras":{cams},"smooth":false,"views":{{"front":{{"joints":{{"p":[{}]}},"fps":30}},"side":{{"joints":{{"p":[{}]}},"fps":30}}}}}}"#,
+                front.join(","),
+                side.join(",")
+            ),
+        );
+        res.get("result").clone()
+    };
+    let prefix = "triangulate reprojection rms: missed its target by";
+    let warned = |r: &Val| {
+        r.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with(prefix))
+    };
+    // exact projections: the rays meet, so the rms is ~0 px
+    let exact = triangulate(0.0);
+    assert!(exact.get("target_reached").as_bool(), "{exact:?}");
+    assert!(
+        exact.get("reprojection_rms_px").as_f64() < 1e-6,
+        "{exact:?}"
+    );
+    assert!(!warned(&exact), "{exact:?}");
+    // the side view's joint 20 px low: two views cannot outvote each other, so the point sits
+    // between them, 10 px off in each, past the default error_px of 4
+    let off = triangulate(20.0);
+    assert!(!off.get("target_reached").as_bool(), "{off:?}");
+    assert!(
+        (off.get("reprojection_rms_px").as_f64() - 10.0).abs() < 1e-6,
+        "{off:?}"
+    );
+    assert!(warned(&off), "{off:?}");
     let _ = fs::remove_dir_all(&dir);
 }

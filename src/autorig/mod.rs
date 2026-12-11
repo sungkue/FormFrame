@@ -103,6 +103,7 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
     let mut total_isolated = 0usize;
     let mut total_smoothed = 0usize;
     let mut max_inf = 4usize;
+    let mut branch_source = J::Null;
 
     let mut node_meshes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &mi in &target_indices {
@@ -141,10 +142,16 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
             &local_names,
             &local_parents,
             &j["weight_edit"],
+            &j["branches"],
         )?;
         total_isolated += rep.isolated_verts;
         total_smoothed += rep.smoothed_passes;
         max_inf = rep.max_influences;
+        // shortcut: keeps the last skinned node's report; upgrade to a union if nodes carry
+        // different skins
+        if rep.branch_source != J::Null {
+            branch_source = rep.branch_source;
+        }
 
         let mid = doc["nodes"].items()?[node]["mesh"].u()?;
         let mut mesh_doc = doc["meshes"].items()?[mid].clone();
@@ -171,7 +178,7 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
     let out = write_glb(doc, &bin, &[], Path::new(out_path))?;
     let saved = Model::load(&out.tmp)?;
     let qa_res = if j["rig_qa"] == J::Bool(true) {
-        Some(qa::run_rig_qa(&saved, j)?)
+        Some(qa::run_rig_qa(&saved, j)?.0)
     } else {
         None
     };
@@ -188,6 +195,9 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
             ]),
         ),
     ]);
+    if branch_source != J::Null {
+        res["weight_edit"]["branch_source"] = branch_source;
+    }
     if let Some(mut qa_j) = qa_res {
         if qa_j["suggested_patches"] != J::Null {
             res["suggested_patches"] = qa_j["suggested_patches"].clone();
@@ -200,16 +210,18 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
     Ok(res)
 }
 
+/// Drops the target meshes' old skins and the joint nodes only they used. Returns the node
+/// remap and what was removed or renamed (Null when nothing was).
 fn strip_orphaned_rig(
     m: &Model,
     doc: &mut J,
     target_mesh_nodes: &BTreeSet<usize>,
     new_bone_names: &BTreeSet<String>,
-) -> R<Vec<Option<usize>>> {
+) -> R<(Vec<Option<usize>>, J)> {
     let old_node_count = doc["nodes"].list()?.len();
     let old_skin_count = doc["skins"].list()?.len();
     if old_node_count == 0 || old_skin_count == 0 {
-        return Ok((0..old_node_count).map(Some).collect());
+        return Ok(((0..old_node_count).map(Some).collect(), J::Null));
     }
 
     let mut target_old_skins = BTreeSet::new();
@@ -230,7 +242,7 @@ fn strip_orphaned_rig(
         .copied()
         .collect();
     if dead_skins.is_empty() {
-        return Ok((0..old_node_count).map(Some).collect());
+        return Ok(((0..old_node_count).map(Some).collect(), J::Null));
     }
 
     let skins_slice = doc["skins"].items()?;
@@ -317,6 +329,15 @@ fn strip_orphaned_rig(
         }
     }
 
+    let mut removed = obj([("skins", num(dead_skins.len()))]);
+    let gone: Vec<J> = (0..old_node_count)
+        .filter(|&i| !keep_node[i])
+        .map(|i| nodes_slice[i]["name"].s().map_or_else(|_| num(i), st))
+        .collect();
+    if !gone.is_empty() {
+        removed["nodes"] = arr(gone);
+    }
+
     let mut node_remap = vec![None; old_node_count];
     let mut new_idx = 0usize;
     for (i, &k) in keep_node.iter().enumerate() {
@@ -368,6 +389,7 @@ fn strip_orphaned_rig(
         _ => Vec::new(),
     };
     let mut compacted_nodes = Vec::with_capacity(new_idx);
+    let mut renamed = Vec::new();
     for (old_i, mut n) in old_nodes_vec.into_iter().enumerate() {
         if !keep_node[old_i] {
             continue;
@@ -376,15 +398,16 @@ fn strip_orphaned_rig(
             let rename_to = if candidate_dead_nodes.contains(&old_i) {
                 match o.get("name") {
                     Some(J::Str(name)) if new_bone_names.contains(name) => {
-                        Some(format!("{name}_old_{old_i}"))
+                        Some((name.clone(), format!("{name}_old_{old_i}")))
                     }
                     _ => None,
                 }
             } else {
                 None
             };
-            if let Some(renamed) = rename_to {
-                o.insert("name".into(), st(&renamed));
+            if let Some((was, now)) = rename_to {
+                o.insert("name".into(), st(&now));
+                renamed.push(arr([st(&was), st(&now)]));
             }
 
             let remapped_ch = match o.get("children") {
@@ -426,6 +449,9 @@ fn strip_orphaned_rig(
         compacted_nodes.push(n);
     }
     doc["nodes"] = J::Arr(compacted_nodes);
+    if !renamed.is_empty() {
+        removed["renamed_nodes"] = arr(renamed);
+    }
 
     if let J::Arr(scenes) = &mut doc["scenes"] {
         for sc in scenes {
@@ -443,7 +469,8 @@ fn strip_orphaned_rig(
 
     if let J::Arr(anims) = &mut doc["animations"] {
         let mut kept_anims = Vec::with_capacity(anims.len());
-        for mut anim in std::mem::take(anims) {
+        let (mut dropped_channels, mut dropped_anims) = (0usize, Vec::new());
+        for (ai, mut anim) in std::mem::take(anims).into_iter().enumerate() {
             let mut kept_channels = Vec::new();
             for mut ch in anim["channels"].list()?.iter().cloned() {
                 if ch["target"]["node"] == J::Null {
@@ -453,13 +480,23 @@ fn strip_orphaned_rig(
                     if let Some(nn) = node_remap.get(old_n).and_then(|&x| x) {
                         ch["target"]["node"] = num(nn);
                         kept_channels.push(ch);
+                    } else {
+                        dropped_channels += 1;
                     }
                 }
             }
             if !kept_channels.is_empty() {
                 anim["channels"] = J::Arr(kept_channels);
                 kept_anims.push(anim);
+            } else {
+                dropped_anims.push(anim["name"].s().map_or_else(|_| num(ai), st));
             }
+        }
+        if dropped_channels > 0 {
+            removed["animation_channels"] = num(dropped_channels);
+        }
+        if !dropped_anims.is_empty() {
+            removed["animations"] = arr(dropped_anims);
         }
         if kept_anims.is_empty() {
             if let J::Obj(root) = doc {
@@ -470,7 +507,86 @@ fn strip_orphaned_rig(
         }
     }
 
-    Ok(node_remap)
+    Ok((node_remap, removed))
+}
+
+/// Every key of the request's `branches` map names one of `names`.
+fn check_branch_map(j: &J, names: &[String]) -> R<()> {
+    if let Ok(map) = j["branches"].obj() {
+        for k in map.keys() {
+            if !names.contains(k) {
+                return fail(&format!(
+                    "branches: unknown bone '{k}'{}",
+                    crate::discovery::name_help(k, names.iter().map(String::as_str))
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Skin weights copied by vertex index from a GLB the caller skinned: model primitive `mi` takes
+/// `src` primitive `mi`, each source joint mapped by node name to the bone of that name.
+fn weights_from(
+    m: &Model,
+    targets: &[usize],
+    bone_names: &[String],
+    path: &str,
+) -> R<Vec<Vec<Vec<(usize, f64)>>>> {
+    let src = Model::load(Path::new(path))?;
+    if src.meshes.len() != m.meshes.len() {
+        return fail(&format!(
+            "weights_from {path}: {} mesh primitives, the model has {}",
+            src.meshes.len(),
+            m.meshes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    for &mi in targets {
+        let (from, to) = (&src.meshes[mi], &m.meshes[mi]);
+        if from.verts.len() != to.verts.len() {
+            return fail(&format!(
+                "weights_from {path}: primitive {mi} has {} vertices, the model has {}",
+                from.verts.len(),
+                to.verts.len()
+            ));
+        }
+        if from.binds.is_empty() {
+            return fail(&format!("weights_from {path}: primitive {mi} has no skin"));
+        }
+        // a skin joint with no weight on any vertex (root, IK helper) needs no matching bone
+        let slot_bone: Vec<Option<usize>> = from
+            .binds
+            .iter()
+            .map(|&(node, _)| bone_names.iter().position(|n| *n == src.names[node]))
+            .collect();
+        let mut prim = Vec::with_capacity(from.weights.len());
+        for ws in &from.weights {
+            let mut row = Vec::with_capacity(ws.len());
+            for &(slot, w) in ws {
+                let bone = slot_bone
+                    .get(slot)
+                    .ok_or("weights_from: JOINTS_0 index past the skin's joints")?;
+                match bone {
+                    Some(b) => row.push((*b, w)),
+                    None if w > 0.0 => {
+                        let name = &src.names[from.binds[slot].0];
+                        return fail(&format!(
+                            "weights_from {path}: joint '{name}' is not a rig bone{}",
+                            crate::discovery::name_help(
+                                name,
+                                bone_names.iter().map(String::as_str)
+                            )
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            prim.push(row);
+        }
+        out.push(prim);
+    }
+    Ok(out)
 }
 
 pub fn execute(m: &Model, j: &J) -> R<J> {
@@ -495,57 +611,42 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 && j["skeleton"] == J::Null
                 && j["bones"] == J::Null
                 && j["landmarks"] == J::Null
+                && j["weights_from"] == J::Null
                 && !wants_twist
             {
-                if j["weight_edit"] != J::Null && j["output"] != J::Null {
+                let used = if j["weight_edit"] != J::Null && j["output"] != J::Null {
                     "weight_edit"
                 } else {
                     "qa_only"
-                }
+                };
+                crate::system::adjusted("mode", st("auto"), st(used), "model_already_skinned");
+                used
             } else {
                 "bind"
             }
         }
         other => return fail(&format!("unknown rig mode '{other}'")),
     };
+    if resolved_mode != "bind" {
+        check_branch_map(j, &m.names)?;
+    }
 
     if resolved_mode == "qa_only" {
-        let mut qa_j = qa::run_rig_qa(m, j)?;
-        if crate::gate::is_gate(j) {
-            let rest_world = m.world(&m.rest);
-            let mut issues = Vec::new();
-            if let Ok(items) = qa_j["problem_joints"].items() {
-                for p in items {
-                    let bname = p["bone"].s().unwrap_or("bone");
-                    let collapse = p["volume_collapse_pct"].f().unwrap_or(0.0);
-                    let pull = p["opposite_limb_pull_verts"].u().unwrap_or(0) as f64;
-                    let spikes = p["weight_spike_verts"].u().unwrap_or(0) as f64;
-                    let (metric, val, sev) = if pull > 0.0 {
-                        ("opposite_limb_pull_verts", pull, 100.0 + pull)
-                    } else if collapse > 12.0 {
-                        ("volume_collapse_pct", collapse, collapse)
-                    } else {
-                        ("weight_spike_verts", spikes, spikes.max(1.0))
-                    };
-                    let pos = m.id(bname).ok().map(|id| rest_world[id].1.a());
-                    issues.push(crate::gate::GateIssue::target(
-                        metric,
-                        bname,
-                        sev,
-                        val,
-                        0,
-                        vec![0],
-                        pos,
-                    ));
-                }
+        for field in ["weight_edit", "output"] {
+            if j[field] != J::Null {
+                crate::system::adjusted(field, j[field].clone(), J::Null, "qa_only_mode");
             }
+        }
+        if crate::gate::is_gate(j) {
+            let (qa_j, issues) = qa::run_rig_qa(m, &qa::gate_request(m, j))?;
             return Ok(crate::gate::build_gate_report(
-                qa_j["status"].s().unwrap_or("pass"),
+                qa_j["status"].s()?,
                 [0, 0],
                 issues,
                 crate::gate::max_issues(j),
             ));
         }
+        let (mut qa_j, _) = qa::run_rig_qa(m, j)?;
         let mut res = obj([("mode", st("qa_only"))]);
         if qa_j["suggested_patches"] != J::Null {
             res["suggested_patches"] = qa_j["suggested_patches"].clone();
@@ -578,33 +679,42 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
 
     let built = skeleton::generate(m, &rest_world, &target_indices, j, &mesh_verts_world)?;
+    let bone_names: Vec<String> = built.bones.iter().map(|b| b.name.clone()).collect();
+    check_branch_map(j, &bone_names)?;
     let bind_mode = voxel_geodesic::BindingMode::parse(&j["binding"])?;
     let voxel_res = j["voxel_res"].opt_u(48)?;
     let falloff_power = j["falloff_power"].opt_f(4.0)?;
-    if !(1.0..=12.0).contains(&falloff_power) {
-        return fail("falloff_power must be 1..=12");
-    }
 
-    let grid = if bind_mode == voxel_geodesic::BindingMode::Geodesic {
-        Some(voxel_geodesic::voxelize_meshes(
+    let (grid, mut mesh_weights) = if let Ok(src) = j["weights_from"].s() {
+        for k in ["binding", "voxel_res", "falloff_power"] {
+            if j[k] != J::Null {
+                crate::system::adjusted(k, j[k].clone(), J::Null, "weights_from_given");
+            }
+        }
+        (None, weights_from(m, &target_indices, &bone_names, src)?)
+    } else {
+        let grid = if bind_mode == voxel_geodesic::BindingMode::Geodesic {
+            let fields = built.bones.iter().filter(|b| !b.is_twist).count();
+            Some(voxel_geodesic::voxelize_meshes(
+                &mesh_verts_world,
+                &tris_refs,
+                voxel_res,
+                fields,
+            )?)
+        } else {
+            None
+        };
+        let w = voxel_geodesic::bind_weights(
+            grid.as_ref(),
+            &built.bones,
             &mesh_verts_world,
             &tris_refs,
-            voxel_res,
-        )?)
-    } else {
-        None
+            bind_mode,
+            falloff_power,
+        )?;
+        (grid, w)
     };
 
-    let mut mesh_weights = voxel_geodesic::bind_weights(
-        grid.as_ref(),
-        &built.bones,
-        &mesh_verts_world,
-        &tris_refs,
-        bind_mode,
-        falloff_power,
-    )?;
-
-    let bone_names: Vec<String> = built.bones.iter().map(|b| b.name.clone()).collect();
     let bone_parents: Vec<Option<usize>> = built.bones.iter().map(|b| b.parent).collect();
     let we_rep = weights::apply_weight_edit(
         &mut mesh_weights,
@@ -612,6 +722,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         &bone_names,
         &bone_parents,
         &j["weight_edit"],
+        &j["branches"],
     )?;
 
     // Build updated glTF 2.0 doc + bin
@@ -636,7 +747,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let target_mesh_nodes: BTreeSet<usize> =
         target_indices.iter().map(|&mi| m.meshes[mi].node).collect();
     let new_bone_name_set: BTreeSet<String> = bone_names.iter().cloned().collect();
-    let node_remap = strip_orphaned_rig(m, &mut doc, &target_mesh_nodes, &new_bone_name_set)?;
+    let (node_remap, removed) =
+        strip_orphaned_rig(m, &mut doc, &target_mesh_nodes, &new_bone_name_set)?;
     if doc["skins"] == J::Null {
         doc["skins"] = arr(Vec::<J>::new());
     }
@@ -754,8 +866,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     crate::model::validate_doc_hierarchy(&doc)?;
     let out = write_glb(doc, &bin, &[], Path::new(out_path))?;
     let saved = Model::load(&out.tmp)?;
+    let body = crate::body::Body::resolve(&saved, &J::Null, "rig_roles")?.summary(&saved);
     let qa_res = if j["rig_qa"] == J::Bool(true) {
-        Some(qa::run_rig_qa(&saved, j)?)
+        Some(qa::run_rig_qa(&saved, j)?.0)
     } else {
         None
     };
@@ -771,11 +884,16 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ("joints", arr(bone_names.iter().map(|s| st(s)))),
         ("symmetry_x", J::Num(built.symmetry_x)),
         ("front", nums(built.front.a())),
+        ("front_source", st(built.front_source)),
         (
             "binding",
-            st(match bind_mode {
-                voxel_geodesic::BindingMode::Geodesic => "geodesic",
-                voxel_geodesic::BindingMode::Euclidean => "euclidean",
+            st(if j["weights_from"] != J::Null {
+                "weights_from"
+            } else {
+                match bind_mode {
+                    voxel_geodesic::BindingMode::Geodesic => "geodesic",
+                    voxel_geodesic::BindingMode::Euclidean => "euclidean",
+                }
             }),
         ),
         (
@@ -803,6 +921,20 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             ]),
         ),
     ]);
+    if we_rep.branch_source != J::Null {
+        res["weight_edit"]["branch_source"] = we_rep.branch_source;
+    }
+    if removed != J::Null {
+        res["removed"] = removed;
+    }
+    // without landmarks every joint is estimated, which the request already says
+    if j["landmarks"] != J::Null && !built.estimated.is_empty() {
+        res["estimated_joints"] = arr(built.estimated.iter().map(|s| st(s)));
+    }
+    if !built.mirrored.is_empty() {
+        res["mirrored_landmarks"] = arr(built.mirrored.iter().map(|s| st(s)));
+    }
+    res["body"] = body;
     if let Some(mut qa_j) = qa_res {
         if qa_j["suggested_patches"] != J::Null {
             res["suggested_patches"] = qa_j["suggested_patches"].clone();

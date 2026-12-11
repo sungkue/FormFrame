@@ -1,5 +1,23 @@
 use super::{Frame, NEAR, View};
-use crate::{film::Film, math::V};
+use crate::{film::Film, json::J, math::V};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// Energy caps of the CPU screen-space passes. A cap that lowers a value in a frame is reported
+// once per job as an `adjusted` row (the GPU shaders hard-code their own and do not report).
+const GI_SOURCE_MAX: f64 = 2.2;
+const GI_BOUNCE_MAX: f64 = 2.5;
+const SSR_MAX: f64 = 5.5;
+const GOD_RAY_SOURCE_MAX: f64 = 4.0;
+
+fn capped(field: &str, cap: f64, why: &str) {
+    crate::system::adjusted(field, J::Null, J::Num(cap), why);
+}
+
+/// A requested pass this CPU path skips for the view: reported, then nothing is drawn.
+fn skipped(field: &str, strength: f64, ortho: bool) {
+    let why = if ortho { "unsupported_orthographic" } else { "unsupported_non_pbr" };
+    crate::system::adjusted(field, J::Num(strength), J::Null, why);
+}
 
 impl Frame {
     pub(super) fn add_screen_space_gi(
@@ -13,18 +31,35 @@ impl Frame {
         let Some(gi_strength) = film.ssgi else {
             return;
         };
-        if !film.pbr
-            || gi_strength <= 0.0
+        if gi_strength > 0.0 && (!film.pbr || view.ortho) {
+            skipped("ssgi", gi_strength, view.ortho);
+            return;
+        }
+        if gi_strength <= 0.0
             || self.hdr.is_empty()
             || self.normals.is_empty()
             || self.albedo.is_empty()
-            || view.ortho
             || w == 0
             || h == 0
         {
             return;
         }
-        let gi_src: Vec<[f32; 3]> = self.hdr.iter().map(|c| c.map(|v| v.min(2.2))).collect();
+        let src_max = GI_SOURCE_MAX as f32;
+        let mut src_capped = false;
+        let gi_src: Vec<[f32; 3]> = self
+            .hdr
+            .iter()
+            .map(|c| {
+                c.map(|v| {
+                    src_capped |= v > src_max;
+                    v.min(src_max)
+                })
+            })
+            .collect();
+        if src_capped {
+            capped("ssgi", GI_SOURCE_MAX, "gi_source_capped");
+        }
+        let bounce_capped = AtomicBool::new(false);
         let mips = build_hdr_mips(&gi_src, w, h);
         let focal = view.focal / ss as f64;
         let cx = w as f64 * 0.5;
@@ -54,6 +89,7 @@ impl Frame {
 
         crate::parallel::rows(&mut self.hdr, w, |y, row| {
             let row_off = y * w;
+            let mut row_capped = false;
             for (x, px) in row.iter_mut().enumerate() {
                 let i = row_off + x;
                 let iz = z_buf[i];
@@ -137,11 +173,18 @@ impl Frame {
                 let scale = gi_strength * 0.42 / (hits.max(3) as f64);
                 let alb = albedo[i];
                 for k in 0..3 {
-                    let bounce = sum[k] * scale * (alb[k] as f64 / 255.0);
-                    px[k] += (bounce as f32).min(2.5);
+                    let bounce = (sum[k] * scale * (alb[k] as f64 / 255.0)) as f32;
+                    row_capped |= bounce > GI_BOUNCE_MAX as f32;
+                    px[k] += bounce.min(GI_BOUNCE_MAX as f32);
                 }
             }
+            if row_capped {
+                bounce_capped.store(true, Ordering::Relaxed);
+            }
         });
+        if bounce_capped.into_inner() {
+            capped("ssgi", GI_BOUNCE_MAX, "gi_bounce_capped");
+        }
     }
 
     pub(super) fn add_screen_space_reflections(
@@ -155,17 +198,20 @@ impl Frame {
         let Some(ssr_strength) = film.ssr else {
             return;
         };
-        if !film.pbr
-            || ssr_strength <= 0.0
+        if ssr_strength > 0.0 && (!film.pbr || view.ortho) {
+            skipped("ssr", ssr_strength, view.ortho);
+            return;
+        }
+        if ssr_strength <= 0.0
             || self.hdr.is_empty()
             || self.normals.is_empty()
             || self.ssr_surf.is_empty()
-            || view.ortho
             || w == 0
             || h == 0
         {
             return;
         }
+        let hit_capped = AtomicBool::new(false);
         let focal = view.focal / ss as f64;
         let cx = w as f64 * 0.5;
         let cy = h as f64 * 0.5;
@@ -178,6 +224,7 @@ impl Frame {
 
         crate::parallel::rows(&mut self.hdr, w, |y, row| {
             let row_off = y * w;
+            let mut row_capped = false;
             for (x, px) in row.iter_mut().enumerate() {
                 let i = row_off + x;
                 let iz = z_buf[i];
@@ -285,10 +332,18 @@ impl Frame {
                 let weight =
                     (fres * rough_fade * edge_x * edge_y * dist_fade * ssr_strength * 1.35) as f32;
                 for k in 0..3 {
-                    px[k] += (hit_rgb[k] * weight).min(5.5);
+                    let reflected = hit_rgb[k] * weight;
+                    row_capped |= reflected > SSR_MAX as f32;
+                    px[k] += reflected.min(SSR_MAX as f32);
                 }
             }
+            if row_capped {
+                hit_capped.store(true, Ordering::Relaxed);
+            }
         });
+        if hit_capped.into_inner() {
+            capped("ssr", SSR_MAX, "reflection_capped");
+        }
     }
 
     pub(super) fn add_volumetric_scatter(
@@ -400,7 +455,11 @@ impl Frame {
         let Some(gr) = &film.god_rays else {
             return;
         };
-        if !film.pbr || gr.intensity <= 0.0 || self.hdr.is_empty() || w < 2 || h < 2 {
+        if gr.intensity > 0.0 && !film.pbr {
+            skipped("god_rays", gr.intensity, false);
+            return;
+        }
+        if gr.intensity <= 0.0 || self.hdr.is_empty() || w < 2 || h < 2 {
             return;
         }
         let (lx, ly, facing_gain) = if let Some([nx, ny]) = gr.light_pos {
@@ -420,6 +479,7 @@ impl Frame {
         let hw = (w / 2).max(1);
         let hh = (h / 2).max(1);
         let mut occ = vec![0.0_f32; hw * hh];
+        let mut source_capped = false;
         for hy in 0..hh {
             let y0 = (hy * 2).min(h - 1);
             let y1 = (y0 + 1).min(h - 1);
@@ -444,11 +504,15 @@ impl Frame {
                         } else {
                             0.0
                         };
-                        sum += contrib.min(4.0);
+                        source_capped |= contrib > GOD_RAY_SOURCE_MAX;
+                        sum += contrib.min(GOD_RAY_SOURCE_MAX);
                     }
                 }
                 occ[hy * hw + hx] = (sum * 0.25) as f32;
             }
+        }
+        if source_capped {
+            capped("god_rays", GOD_RAY_SOURCE_MAX, "ray_source_capped");
         }
 
         let sample_occ = |fx: f64, fy: f64| -> f64 {

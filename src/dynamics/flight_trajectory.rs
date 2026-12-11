@@ -1,6 +1,7 @@
 //! In-memory f64 6-DOF flight / orbit integrator: variable-mass burns, point-mass gravity, drag, PD attitude with RCS limits, and 2-stage (3-DOF coarse, then 6-DOF fine) target shooting.
-//! Body frame: +Y is the nose and thrust axis; body rates `w` are in the body frame and `q` rotates body to world (`q_dot = 1/2 q (w, 0)`).
-use crate::json::J;
+//! Body frame: `forward_axis` (default +Y) is the nose and thrust axis; body rates `w` are in the body frame and `q` rotates body to world (`q_dot = 1/2 q (w, 0)`).
+use crate::dynamics::{Convergence, attitude, body_passes, closest_on_segment, finite, short};
+use crate::json::{J, arr, obj};
 use crate::math::{M, Q, Tr, V};
 use crate::{R, fail};
 
@@ -36,10 +37,16 @@ pub enum FlightTarget {
 
 #[derive(Clone, Debug)]
 pub struct FlightTrajectorySpec {
+    /// Actor time at which the solve starts; sample times count from it.
+    pub t0: f64,
     pub dt: f64,
     pub duration: f64,
     pub pos0: V,
     pub vel0: V,
+    /// Body-frame nose / thrust axis (unit).
+    pub nose: V,
+    /// Initial attitude (body to world) before the nose is turned onto `launch_dir`; it fixes the roll.
+    pub attitude: Q,
     /// Initial nose / thrust axis (world, unit); the shooter adjusts its pitch toward the target.
     pub launch_dir: V,
     pub dry_mass: f64,
@@ -61,7 +68,9 @@ pub struct FlightTrajectorySpec {
     pub kp: f64,
     pub kd: f64,
     pub target: FlightTarget,
-    /// Hard cap 64.
+    /// `target.tolerance_m`: how far the solved track may miss the target; None = [`target_tolerance`]'s 1% rule.
+    pub target_tolerance_m: Option<f64>,
+    /// Coarse-shot evaluation budget, >= 1 (checked by [`solve_flight_trajectory`]).
     pub max_shoot_iters: usize,
 }
 
@@ -78,6 +87,7 @@ pub struct FlightSample {
     pub rcs_thruster_weights: [f64; 6],
 }
 
+/// Stage-1 outcome: `miss_m` is the point-mass model's miss, not the solved track's.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShootReport {
     pub iterations: usize,
@@ -88,13 +98,94 @@ pub struct ShootReport {
 
 #[derive(Clone, Debug)]
 pub struct InMemoryFlightTrack {
+    /// The solved spec; `spec.t0` is the actor time of `samples[0]`.
+    pub spec: FlightTrajectorySpec,
     pub samples: Vec<FlightSample>,
+    /// Stage 1 (point-mass coarse shot) only; `report` judges the solved track itself.
     pub shoot: ShootReport,
 }
 
 impl InMemoryFlightTrack {
-    /// O(log N) interpolated state at `t` (clamped to the track; slerp for `rot`).
+    /// The solved track against `target`: its miss measured on `samples` (closest approach for a
+    /// position, osculating periapsis at the end for a periapsis), within [`target_tolerance`].
+    pub(crate) fn target(&self) -> Option<Convergence> {
+        let s = &self.spec;
+        let error = match &s.target {
+            FlightTarget::None => return None,
+            FlightTarget::Position(tgt) => self
+                .samples
+                .windows(2)
+                .map(|w| closest_on_segment(w[0].pos, w[1].pos, *tgt).0)
+                .fold(f64::INFINITY, f64::min),
+            FlightTarget::Periapsis { body, altitude } => {
+                let end = self.samples[self.samples.len() - 1];
+                (periapsis_altitude(&s.bodies[*body], end.pos, end.vel) - altitude).abs()
+            }
+        };
+        Some(Convergence {
+            error,
+            tolerance: target_tolerance(s),
+        })
+    }
+
+    /// `flight_6dof_report` row (`shoot_converged`, `target_miss_m`, ..., `bodies[]`, `attitude`) and its
+    /// result warnings; `what` names the actor's block.
+    pub(crate) fn report(&self, what: &str) -> (J, Vec<String>) {
+        let s = &self.spec;
+        let bodies: Vec<(V, f64)> = s.bodies.iter().map(|b| (b.pos, b.radius)).collect();
+        let passes = body_passes(self.samples.iter().map(|x| (x.t, x.pos)), &bodies);
+        let mut row = obj([
+            (
+                "bodies",
+                arr(passes.iter().enumerate().map(|(i, p)| p.to_json(i, s.t0))),
+            ),
+            (
+                "attitude",
+                attitude(self.samples.iter().map(|x| (s.t0 + x.t, x.rot))),
+            ),
+        ]);
+        let mut warnings = vec![];
+        if let Some(c) = self.target() {
+            let coarse = short(self.shoot.miss_m);
+            let fix = if self.shoot.miss_m > c.tolerance {
+                format!(
+                    "the coarse shot missed by {coarse} m after {} evaluations: it varies only the launch_dir pitch and a 0.05..2x throttle scale of the burns, which cannot reach the target; change launch_dir, velocity, burns or thrust_n, or raise max_shoot_iters",
+                    self.shoot.iterations
+                )
+            } else if s.rcs_torque > 0. {
+                format!(
+                    "the coarse shot (ideal attitude) hit within {coarse} m, but rcs_torque_nm {} turns the nose too slowly to follow it; raise rcs_torque_nm (0 = ideal attitude) or lower inertia",
+                    short(s.rcs_torque)
+                )
+            } else {
+                format!(
+                    "the coarse shot (step {} s) hit within {coarse} m, but the dt_s track drifted from it; the target is that sensitive to the step, so set dt_s to the coarse step",
+                    short(coarse_step(s))
+                )
+            };
+            row["shoot_converged"] = J::Bool(c.converged());
+            row["target_miss_m"] = finite(c.error);
+            row["target_tolerance_m"] = J::Num(c.tolerance);
+            row["shoot_iterations"] = crate::json::num(self.shoot.iterations);
+            row["coarse_miss_m"] = finite(self.shoot.miss_m);
+            warnings.extend(c.warning(what, "m", &fix));
+        }
+        let excess = burn_excess(s);
+        if excess > 0. {
+            row["burn_excess_throttle_s"] = J::Num(excess);
+        }
+        let aim = aims_into(s);
+        for (i, p) in passes.iter().enumerate() {
+            if aim != Some(i) {
+                warnings.extend(p.warning(what, i, s.t0));
+            }
+        }
+        (row, warnings)
+    }
+
+    /// O(log N) interpolated state at actor time `t` (clamped to the track; slerp for `rot`).
     pub fn sample(&self, t: f64) -> FlightSample {
+        let t = t - self.spec.t0;
         let s = &self.samples;
         let i = s.partition_point(|x| x.t <= t);
         if i == 0 {
@@ -154,6 +245,7 @@ fn num(j: &J, k: &str, d: f64, min: f64) -> R<f64> {
 
 /// Parses the declarative `flight_6dof` JSON block (boundary validation lives here).
 pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
+    let t0 = num(j, "t0", 0., 0.)?;
     let dt = num(j, "dt_s", 0.01, 0.)?;
     let duration = j["duration_s"].f()?;
     if dt <= 0. || !duration.is_finite() || duration <= 0. {
@@ -168,7 +260,9 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
     if thrust > 0. && isp <= 0. {
         return fail("flight_6dof isp_s must be > 0 when thrust_n > 0");
     }
-    let launch = v3(j, "launch_dir", [0., 1., 0.])?;
+    let nose = crate::dynamics::solver6dof::forward_axis(j["forward_axis"].s().unwrap_or("+y"))?;
+    let attitude = Q::from_euler_zyx_deg(v3(j, "rot_deg", [0.; 3])?);
+    let launch = v3(j, "launch_dir", attitude.rot(nose).a())?;
     if launch.len() < 1e-9 {
         return fail("flight_6dof launch_dir must be non-zero");
     }
@@ -202,6 +296,17 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         }
         v
     };
+    let fuel_mass = num(j, "fuel_mass_kg", 0., 0.)?;
+    if thrust > 0. && fuel_mass <= 0. {
+        let burn_s: f64 = burns
+            .iter()
+            .map(|b| b.throttle * (b.t_end.min(duration) - b.t_start.max(0.)).max(0.))
+            .sum();
+        return fail(&format!(
+            "flight_6dof thrust_n > 0 burns propellant but fuel_mass_kg is 0, so the engine never fires; the burns need {:.6} kg (thrust_n * burn seconds / (isp_s * 9.80665)). Set fuel_mass_kg, or omit thrust_n for an unpowered flight",
+            thrust * burn_s / (isp * G0)
+        ));
+    }
     let mut bodies = vec![];
     if j["bodies"] != J::Null {
         for b in j["bodies"].items()? {
@@ -220,7 +325,21 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
     if inertia.0 <= 0. || inertia.1 <= 0. || inertia.2 <= 0. {
         return fail("flight_6dof inertia components must be positive");
     }
+    let iters = &j["max_shoot_iters"];
+    let max_shoot_iters = iters.opt_u(64).map_err(|_| {
+        format!(
+            "flight_6dof max_shoot_iters must be an integer >= 1, got {}",
+            iters.got()
+        )
+    })?;
     let tj = &j["target"];
+    let target_tolerance_m = match &tj["tolerance_m"] {
+        J::Null => None,
+        t => match t.f()? {
+            t if t > 0. => Some(t),
+            t => return fail(&format!("flight_6dof target.tolerance_m must be > 0, got {t}")),
+        },
+    };
     let target = if j["target"] == J::Null {
         FlightTarget::None
     } else if tj["position"] != J::Null {
@@ -238,13 +357,16 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         return fail("flight_6dof target needs position or periapsis_altitude_m");
     };
     Ok(FlightTrajectorySpec {
+        t0,
         dt,
         duration,
         pos0: v3(j, "position", [0.; 3])?,
         vel0: v3(j, "velocity", [0.; 3])?,
+        nose,
+        attitude,
         launch_dir: launch.unit(),
         dry_mass,
-        fuel_mass: num(j, "fuel_mass_kg", 0., 0.)?,
+        fuel_mass,
         thrust,
         isp,
         burns,
@@ -258,18 +380,45 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         kp: num(j, "kp", 4., 0.)?,
         kd: num(j, "kd", 3., 0.)?,
         target,
-        max_shoot_iters: (num(j, "max_shoot_iters", 64., 0.)? as usize).clamp(1, 64),
+        target_tolerance_m,
+        max_shoot_iters,
     })
 }
 
-/// Fraction of `[t0, t1]` covered by burn windows, weighted by throttle.
+/// Fraction of `[t0, t1]` covered by burn windows, weighted by throttle; overlapping windows add
+/// up to at most full throttle (what they ask for past it is reported by [`burn_excess`]).
 fn burn_frac(s: &FlightTrajectorySpec, t0: f64, t1: f64) -> f64 {
     let h = t1 - t0;
     s.burns
         .iter()
         .map(|b| b.throttle * (t1.min(b.t_end) - t0.max(b.t_start)).max(0.) / h)
         .sum::<f64>()
-        .clamp(0., 1.)
+        .min(1.)
+}
+
+/// Throttle-seconds the burn plan asks for past full throttle over `[0, duration]`, where windows
+/// overlap: the integral of max(0, summed throttle - 1). The engine gives at most full throttle.
+fn burn_excess(s: &FlightTrajectorySpec) -> f64 {
+    let mut edges: Vec<f64> = s
+        .burns
+        .iter()
+        .flat_map(|b| [b.t_start, b.t_end])
+        .map(|t| t.max(0.).min(s.duration))
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    edges
+        .windows(2)
+        .map(|w| {
+            let mid = 0.5 * (w[0] + w[1]);
+            let sum: f64 = s
+                .burns
+                .iter()
+                .filter(|b| b.t_start <= mid && mid < b.t_end)
+                .map(|b| b.throttle)
+                .sum();
+            (sum - 1.).max(0.) * (w[1] - w[0])
+        })
+        .sum()
 }
 
 /// (thrust N, mass flow kg/s) held constant over `[t0, t0+h]`, limited by the remaining fuel.
@@ -382,9 +531,7 @@ impl Shoot<'_> {
                 let (tgt, u, w) = (*tgt, self.u, self.w);
                 let (mut best, mut cross) = (f64::MAX, None::<V>);
                 sim1(sp, dir, sc, self.hs, |a, b| {
-                    let sg = b - a;
-                    let t = ((tgt - a).dot(sg) / sg.dot(sg).max(1e-30)).clamp(0., 1.);
-                    best = best.min((a + sg * t - tgt).len());
+                    best = best.min(closest_on_segment(a, b, tgt).0);
                     let (da, db) = ((a - tgt).dot(u), (b - tgt).dot(u));
                     if cross.is_none() && da < 0. && db >= 0. {
                         cross = Some(a.lerp(b, -da / (db - da)));
@@ -394,11 +541,7 @@ impl Shoot<'_> {
             }
             FlightTarget::Periapsis { body, altitude } => {
                 let (pe, ve) = sim1(sp, dir, sc, self.hs, |_, _| {});
-                let b = &sp.bodies[*body];
-                let r = pe - b.pos;
-                let h = r.cross(ve);
-                let e = ve.cross(h) * (1. / b.mu) - r * (1. / r.len().max(1e-9));
-                let g = h.dot(h) / (b.mu * (1. + e.len())) - b.radius - altitude;
+                let g = periapsis_altitude(&sp.bodies[*body], pe, ve) - altitude;
                 (g, g.abs())
             }
             FlightTarget::None => (0., 0.),
@@ -462,27 +605,79 @@ impl Shoot<'_> {
     }
 }
 
+/// Osculating periapsis altitude above `b` of the state `(p, v)`.
+fn periapsis_altitude(b: &Attractor, p: V, v: V) -> f64 {
+    let r = p - b.pos;
+    let h = r.cross(v);
+    let e = v.cross(h) * (1. / b.mu) - r * (1. / r.len().max(1e-9));
+    h.dot(h) / (b.mu * (1. + e.len())) - b.radius
+}
+
+/// Stage-1 integration step (s).
+fn coarse_step(s: &FlightTrajectorySpec) -> f64 {
+    s.dt.max(s.duration / 2000.)
+}
+
+/// Stage-1 stop tolerance (m), its numeric resolution: 1e-4 (position) or 1e-6 (periapsis) of
+/// the problem length, plus 1 mm.
+fn stop_tolerance(s: &FlightTrajectorySpec) -> f64 {
+    match &s.target {
+        FlightTarget::None => 0.,
+        FlightTarget::Position(t) => 1e-4 * (*t - s.pos0).len() + 1e-3,
+        FlightTarget::Periapsis { body, .. } => {
+            1e-6 * (s.pos0.len() + s.bodies[*body].radius) + 1e-3
+        }
+    }
+}
+
+/// How far the solved track may miss its target (m): `target_tolerance_m` when given, else 1% of
+/// the length the target sets (the start-to-point distance, or the periapsis altitude), the
+/// accuracy the shooter is held to (its tests: a 4 km lob within 40 m, a 50 km periapsis within
+/// 500 m), never below the stop tolerance.
+pub(crate) fn target_tolerance(s: &FlightTrajectorySpec) -> f64 {
+    if let Some(t) = s.target_tolerance_m {
+        return t;
+    }
+    let len = match &s.target {
+        FlightTarget::None => 0.,
+        FlightTarget::Position(t) => (*t - s.pos0).len(),
+        FlightTarget::Periapsis { altitude, .. } => altitude.abs(),
+    };
+    (0.01 * len).max(stop_tolerance(s))
+}
+
+/// The body whose surface the target lies at or below: reaching that surface is the aim, not a crash.
+fn aims_into(s: &FlightTrajectorySpec) -> Option<usize> {
+    match &s.target {
+        FlightTarget::None => None,
+        FlightTarget::Periapsis { body, altitude } => (*altitude <= 0.).then_some(*body),
+        FlightTarget::Position(p) => {
+            let tol = target_tolerance(s);
+            s.bodies
+                .iter()
+                .position(|b| (*p - b.pos).len() <= b.radius + tol)
+        }
+    }
+}
+
 /// Stage 1: coarse 3-DOF shooting. Position targets solve pitch then throttle scale; periapsis targets solve scale then pitch.
 fn shoot(s: &FlightTrajectorySpec) -> ShootReport {
+    if matches!(s.target, FlightTarget::None) {
+        return ShootReport {
+            iterations: 0,
+            miss_m: 0.,
+            pitch_rad: 0.,
+            dv_scale: 1.,
+        };
+    }
     let (k, u, w) = basis(s);
-    let (scale_len, aim_tol) = match &s.target {
-        FlightTarget::None => {
-            return ShootReport {
-                iterations: 0,
-                miss_m: 0.,
-                pitch_rad: 0.,
-                dv_scale: 1.,
-            };
-        }
-        FlightTarget::Position(t) => ((*t - s.pos0).len(), 1e-4),
-        FlightTarget::Periapsis { body, .. } => (s.pos0.len() + s.bodies[*body].radius, 1e-6),
-    };
     let mut sh = Shoot {
         s,
-        hs: s.dt.max(s.duration / 2000.),
-        cap: s.max_shoot_iters.clamp(1, 64),
+        hs: coarse_step(s),
+        cap: s.max_shoot_iters,
         evals: 0,
-        tol: aim_tol * scale_len + 1e-3,
+        // a tolerance_m tighter than the numeric stop keeps shooting to it (the default never is)
+        tol: stop_tolerance(s).min(target_tolerance(s)),
         k,
         u,
         w,
@@ -533,7 +728,7 @@ struct D2 {
 
 /// PD attitude torque in the body frame, clamped per axis to `rcs_torque` (only called when it is > 0).
 fn torque(sp: &FlightTrajectorySpec, q: Q, w: V, cmd: V) -> V {
-    let nose = q.rot(V::Y);
+    let nose = q.rot(sp.nose);
     let ew = if nose.dot(cmd) < -0.999_999 {
         nose.perp()
     } else {
@@ -549,7 +744,7 @@ fn torque(sp: &FlightTrajectorySpec, q: Q, w: V, cmd: V) -> V {
 
 fn deriv(sp: &FlightTrajectorySpec, s: &S2, f: f64, md: f64, cmd: V) -> D2 {
     let ideal = sp.rcs_torque <= 0.;
-    let nose = if ideal { cmd } else { s.q.rot(V::Y) };
+    let nose = if ideal { cmd } else { s.q.rot(sp.nose) };
     let dv = accel(sp, s.p, s.v, s.m, nose * f);
     if ideal {
         return D2 {
@@ -621,10 +816,17 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
     if !(spec.dt > 0. && spec.dt.is_finite() && spec.duration > 0. && spec.duration.is_finite()) {
         return Err("flight_6dof needs finite dt > 0 and duration > 0".into());
     }
-    let n = (spec.duration / spec.dt).ceil();
-    if n > 20_000_000. {
-        return Err("flight_6dof step count exceeds 20 million".into());
+    if spec.max_shoot_iters == 0 {
+        return Err("flight_6dof max_shoot_iters must be an integer >= 1, got 0".into());
     }
+    let n = (spec.duration / spec.dt).ceil();
+    crate::dynamics::check_track_size(
+        "flight_6dof",
+        n + 1.,
+        std::mem::size_of::<FlightSample>(),
+        "raise dt_s or shorten duration_s",
+    )
+    .map_err(|e| e.to_string())?;
     if let FlightTarget::Periapsis { body, .. } = spec.target
         && body >= spec.bodies.len()
     {
@@ -634,10 +836,12 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
     let shoot = shoot(spec);
     let cmd = pitched(spec, basis(spec).0, shoot.pitch_rad);
     let ideal = spec.rcs_torque <= 0.;
+    let aim = if ideal { cmd } else { spec.launch_dir };
     let mut st = S2 {
         p: spec.pos0,
         v: spec.vel0,
-        q: Q::arc(V::Y, if ideal { cmd } else { spec.launch_dir }),
+        // Turn the nose of the initial attitude onto the aim by the shortest arc, keeping its roll.
+        q: Q::arc(spec.attitude.rot(spec.nose), aim) * spec.attitude,
         w: V::default(),
         m: spec.dry_mass + spec.fuel_mass,
     };
@@ -680,7 +884,11 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
         thrust: thr,
         rcs_thruster_weights: rcs_weights(spec, &st, cmd),
     });
-    Ok(InMemoryFlightTrack { samples, shoot })
+    Ok(InMemoryFlightTrack {
+        spec: spec.clone(),
+        samples,
+        shoot,
+    })
 }
 
 #[cfg(test)]
@@ -689,10 +897,13 @@ mod tests {
 
     fn base() -> FlightTrajectorySpec {
         FlightTrajectorySpec {
+            t0: 0.,
             dt: 0.01,
             duration: 2.,
             pos0: V::default(),
             vel0: V::default(),
+            nose: V::Y,
+            attitude: Q::default(),
             launch_dir: V::Y,
             dry_mass: 1.,
             fuel_mass: 0.,
@@ -709,6 +920,7 @@ mod tests {
             kp: 4.,
             kd: 3.,
             target: FlightTarget::None,
+            target_tolerance_m: None,
             max_shoot_iters: 64,
         }
     }
@@ -778,6 +990,13 @@ mod tests {
             .map(|x| (x.pos - V(4000., 0., 0.)).len())
             .fold(f64::MAX, f64::min);
         assert!(d < 100., "stage-2 closest sample {d}");
+        // the solved track itself is judged: within 1% of the 4 km distance, so no warning
+        let (row, warnings) = tr.report("lob");
+        assert_eq!(row["shoot_converged"], J::Bool(true));
+        assert!((row["target_tolerance_m"].f().unwrap() - 40.).abs() < 1e-9);
+        assert!(row["target_miss_m"].f().unwrap() <= 40.);
+        assert!(row["shoot_iterations"].u().unwrap() <= 64);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -789,6 +1008,16 @@ mod tests {
         };
         let tr = solve_flight_trajectory(&s).unwrap();
         assert!(tr.shoot.iterations <= 20 && tr.shoot.miss_m > 1e5);
+        let (row, warnings) = tr.report("lob");
+        assert_eq!(row["shoot_converged"], J::Bool(false));
+        assert!(row["target_miss_m"].f().unwrap() > 1e5);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("lob: missed its target by")
+                && warnings[0].contains("launch_dir"),
+            "{}",
+            warnings[0]
+        );
     }
 
     #[test]
@@ -821,6 +1050,71 @@ mod tests {
         let tr = solve_flight_trajectory(&s).unwrap();
         assert!(tr.shoot.iterations <= 64);
         assert!(tr.shoot.miss_m < 500., "periapsis miss {}", tr.shoot.miss_m);
+        let (row, warnings) = tr.report("orbiter");
+        assert_eq!(row["shoot_converged"], J::Bool(true));
+        assert!((row["target_tolerance_m"].f().unwrap() - 500.).abs() < 1e-9);
+        let earth = &row["bodies"].items().unwrap()[0];
+        // a 60 s burn from 629 km altitude stays far above the surface
+        assert!(earth["min_altitude_m"].f().unwrap() > 5e5);
+        assert_eq!(earth["impact_t_s"], J::Null);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_lagging_track_that_misses_and_enters_the_body_warns_twice() -> R<()> {
+        // Lunar deorbit aimed at a 4 km periapsis. The coarse shot assumes ideal attitude; 50 N*m of
+        // RCS turns the 5000 kg*m^2 ship too slowly, so the solved track ends up crossing the Moon.
+        let s = spec(
+            r#"{"duration_s": 4000, "dt_s": 0.1, "dry_mass_kg": 1000, "fuel_mass_kg": 400,
+            "thrust_n": 400000, "rcs_torque_nm": 50, "inertia": [5000, 5000, 5000],
+            "position": [1837400, 0, 0], "velocity": [0, 0, 1633.8], "launch_dir": [0, 0, -1],
+            "bodies": [{"mu": 4.9048695e12, "radius_m": 1737400}],
+            "burns": [{"start_s": 0, "end_s": 30}], "target": {"periapsis_altitude_m": 4000}}"#,
+        )?;
+        let tr = solve_flight_trajectory(&s)?;
+        let (row, warnings) = tr.report("actor 'lander' flight_6dof");
+        assert_eq!(row["shoot_converged"], J::Bool(false));
+        assert!(row["target_miss_m"].f()? > 1e5, "{}", row.dump());
+        let moon = &row["bodies"].items()?[0];
+        assert!(moon["min_altitude_m"].f()? < 0., "{}", moon.dump());
+        let impact = moon["impact_t_s"].f()?;
+        assert!(impact > 0. && impact <= 4000., "{impact}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("rcs_torque_nm"), "{}", warnings[0]);
+        assert!(
+            warnings[1].contains("below the surface of body 0"),
+            "{}",
+            warnings[1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn entering_the_body_warns_unless_the_target_is_on_its_surface() {
+        // Radial fall from rest at r = 20 onto a radius-10 body (mu 4000): r0^3/(2 mu) = 1 s, so the
+        // surface (r/r0 = 1/2) is crossed at sqrt(1/4) + acos(sqrt(1/2)) = 1.285 s; the solve stops at r ~ 7.
+        let fall = |target: V| FlightTrajectorySpec {
+            duration: 1.4,
+            pos0: V(0., 20., 0.),
+            bodies: vec![Attractor {
+                pos: V::default(),
+                mu: 4000.,
+                radius: 10.,
+            }],
+            target: FlightTarget::Position(target),
+            ..base()
+        };
+        let landing = solve_flight_trajectory(&fall(V(0., 10., 0.))).unwrap();
+        let (row, warnings) = landing.report("probe");
+        assert_eq!(row["shoot_converged"], J::Bool(true));
+        let impact = row["bodies"].items().unwrap()[0]["impact_t_s"].f().unwrap();
+        assert!((impact - 1.285).abs() < 0.02, "impact at {impact} s");
+        assert!(warnings.is_empty(), "the aim is the surface: {warnings:?}");
+        let (_, warnings) = solve_flight_trajectory(&fall(V(0., 15., 0.)))
+            .unwrap()
+            .report("probe");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("probe: the track goes below the surface of body 0"));
     }
 
     #[test]
@@ -857,6 +1151,89 @@ mod tests {
                 .iter()
                 .all(|w| (0. ..=1.).contains(w))
         }));
+    }
+
+    fn spec(json: &str) -> R<FlightTrajectorySpec> {
+        parse_flight_spec(&crate::json::parse(json.as_bytes())?)
+    }
+
+    #[test]
+    fn thrust_without_fuel_is_rejected_with_the_needed_mass() {
+        let e = spec(r#"{"duration_s": 2, "dry_mass_kg": 1, "thrust_n": 10, "isp_s": 300}"#)
+            .unwrap_err()
+            .to_string();
+        // 10 N for the 2 s default burn at isp 300: 20 / (300 * 9.80665) kg.
+        assert!(e.contains("fuel_mass_kg") && e.contains("0.006798"), "{e}");
+        assert!(spec(r#"{"duration_s": 2, "dry_mass_kg": 1}"#).is_ok());
+    }
+
+    #[test]
+    fn rot_deg_and_forward_axis_set_the_initial_nose() -> R<()> {
+        // Rz(-90) turns the default +Y nose onto +X; thrust then pushes along +X.
+        let s = spec(
+            r#"{"duration_s": 2, "dry_mass_kg": 1, "fuel_mass_kg": 1, "thrust_n": 10, "rot_deg": [0, 0, -90]}"#,
+        )?;
+        assert!(
+            (s.launch_dir - V(1., 0., 0.)).len() < 1e-9,
+            "{:?}",
+            s.launch_dir
+        );
+        let tr = solve_flight_trajectory(&s)?;
+        let first = tr.samples[0].rot.rot(V::Y);
+        let end = tr.samples.last().unwrap().pos;
+        assert!((first - V(1., 0., 0.)).len() < 1e-9, "nose {first:?}");
+        assert!(end.0 > 9.0 && end.1.abs() < 1e-6, "end {end:?}");
+        let z = spec(r#"{"duration_s": 2, "dry_mass_kg": 1, "forward_axis": "-z"}"#)?;
+        assert!((z.launch_dir - V(0., 0., -1.)).len() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_burns_report_the_throttle_past_full() -> R<()> {
+        let row = |burns: &str| -> R<J> {
+            let s = spec(&format!(
+                r#"{{"duration_s": 20, "dt_s": 0.1, "dry_mass_kg": 100, "fuel_mass_kg": 50, "thrust_n": 3000, "burns": {burns}}}"#
+            ))?;
+            Ok(solve_flight_trajectory(&s)?.report("x").0)
+        };
+        // [5, 10] s runs 1 + 0.5: 0.5 throttle past full for 5 s
+        let both = row(r#"[{"start_s": 0, "end_s": 10}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
+        assert!((both["burn_excess_throttle_s"].f()? - 2.5).abs() < 1e-12, "{both:?}");
+        let apart = row(r#"[{"start_s": 0, "end_s": 5}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
+        assert_eq!(apart["burn_excess_throttle_s"], J::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_tolerance_replaces_the_one_percent_rule() -> R<()> {
+        let lob = |tol: &str| {
+            spec(&format!(
+                r#"{{"duration_s": 120, "dt_s": 0.05, "dry_mass_kg": 100, "fuel_mass_kg": 50, "thrust_n": 3000,
+                "burns": [{{"start_s": 0, "end_s": 20}}], "gravity": [0, -9.81, 0],
+                "target": {{"position": [4000, 0, 0]{tol}}}}}"#
+            ))
+        };
+        let tolerance = |tol: &str| -> R<f64> {
+            solve_flight_trajectory(&lob(tol)?)?.report("x").0["target_tolerance_m"].f()
+        };
+        assert!((tolerance("")? - 40.).abs() < 1e-9);
+        assert_eq!(tolerance(r#", "tolerance_m": 0.25"#)?, 0.25);
+        let e = lob(r#", "tolerance_m": 0"#).unwrap_err().to_string();
+        assert!(e.contains("target.tolerance_m must be > 0, got 0"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn t0_holds_the_initial_state_until_the_solve_starts() {
+        let s = FlightTrajectorySpec {
+            t0: 1.5,
+            vel0: V(4., 0., 0.),
+            ..base()
+        };
+        let tr = solve_flight_trajectory(&s).unwrap();
+        assert!(tr.sample(0.).pos.len() < 1e-12);
+        assert!(tr.sample(1.5).pos.len() < 1e-12);
+        assert!((tr.sample(2.5).pos.0 - 4.).abs() < 1e-9);
     }
 
     #[cfg(not(debug_assertions))]

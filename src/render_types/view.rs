@@ -16,9 +16,16 @@ pub struct View {
     pub focal: f64,
     pub w: usize,
     pub h: usize,
+    /// View-axis depth `[near, far]` the shot covers (`View::fit_depth`): it normalizes the depth AOV and bounds the
+    /// ortho depth and extension passes.
     pub range: [f64; 2],
+    /// View-axis depth span the actors' bounds cover (`View::fit_depth`: 1.5 bounds radii around their center),
+    /// before the near clip and terrain or instances.
+    pub actor_range: [f64; 2],
     pub near: f64,
     pub focus: f64,
+    /// This view's depth-of-field aperture (`coverage` sets it per cut); 0 = the shot's `dof.aperture`.
+    pub aperture: f64,
     pub ortho: bool,
 }
 
@@ -66,8 +73,38 @@ impl View {
         V(n.dot(self.right), n.dot(self.up), n.dot(self.back))
     }
 
+    /// Widens `range` and sets `actor_range` to the scene bounds on the view axis: the actors' bounds sphere
+    /// (`center`, `radius`) with 1.5 radii of margin, then terrain or instances reaching `env_far` around the same
+    /// center. Neither the aim point nor the focus plays a part, and a second call with the same bounds changes nothing.
+    pub(crate) fn fit_depth(mut self, center: V, radius: f64, env_far: f64) -> Self {
+        let c = self.space(center).2;
+        let reach = 1.5 * radius;
+        self.actor_range = [c - reach, c + reach];
+        let reach = reach.max(env_far);
+        let near = (c - reach).max(self.near);
+        // a scene wholly behind the eye still leaves a span to normalize by
+        self.range = [
+            self.range[0].min(near),
+            self.range[1].max((c + reach).max(near + reach)),
+        ];
+        self
+    }
+
+    /// Middle of the actors' depth span in front of the eye (their center depth when the eye is outside them):
+    /// outlines keep their `width_px` there.
+    pub(crate) fn center_depth(self) -> f64 {
+        let front = self.actor_range[0].max(self.range[0]);
+        (0.5 * (front + self.actor_range[1])).clamp(self.range[0], self.range[1])
+    }
+
+    /// Depth where the directional shadow fit ends: the far side of the actors' bounds, whose shadows the map holds.
+    /// Stretching it over terrain or instances would spread the same map texels over all of them.
+    pub(crate) fn shadow_far(self) -> f64 {
+        self.actor_range[1].max(NEAR)
+    }
+
     pub(crate) fn shadow_region(self) -> [V; 8] {
-        let far = (2. * self.focus).min(self.range[1]).max(NEAR);
+        let far = self.shadow_far();
         std::array::from_fn(|i| {
             let d = if i & 4 == 0 { NEAR } else { far };
             let scale = if self.ortho { 1. } else { d } / (2. * self.focal);

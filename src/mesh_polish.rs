@@ -414,13 +414,15 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// Returns the beveled mesh and the offset applied to each sharp edge (local units).
 fn edge_bevel_manifold(
     tm: &TriMesh,
     angle_deg: f64,
     bevel_radius: f64,
+    span_fraction: f64,
     segments: usize,
     min_groove_w: f64,
-) -> Option<TriMesh> {
+) -> Option<(TriMesh, Vec<f64>)> {
     if tm.tris.is_empty() {
         return None;
     }
@@ -477,7 +479,7 @@ fn edge_bevel_manifold(
             continue;
         }
         // Check local span along faces on both sides so bevel stays comfortably inside smallest local face span
-        let span_cap = vert_min_edge[u].min(vert_min_edge[v]) * 0.36;
+        let span_cap = vert_min_edge[u].min(vert_min_edge[v]) * span_fraction;
         let offset = bevel_radius.min(span_cap).max(1e-6);
         let strip_w = ((offset * dihedral_rad.max(0.2)) / segments.max(1) as f64).max(1e-5);
         let elen = (tm.pos[v] - tm.pos[u]).len();
@@ -500,8 +502,9 @@ fn edge_bevel_manifold(
     }
 
     if sharp_edges.is_empty() {
-        return Some(tm.clone());
+        return Some((tm.clone(), Vec::new()));
     }
+    let offsets: Vec<f64> = sharp_edges.iter().map(|e| e.offset).collect();
 
     // Build incident triangle list per vertex v
     let mut vert_tris = vec![Vec::<usize>::new(); tm.pos.len()];
@@ -1162,11 +1165,11 @@ fn edge_bevel_manifold(
     }
 
     // Remove unused vertices so vertex pool stays compact
-    compact_tri_mesh(TriMesh {
+    let beveled = compact_tri_mesh(TriMesh {
         pos: sector_positions,
         tris: out_tris,
-    })
-    .into()
+    });
+    Some((beveled, offsets))
 }
 
 fn compact_tri_mesh(tm: TriMesh) -> TriMesh {
@@ -1445,32 +1448,51 @@ fn apply_conformal_edge_splits(
 }
 
 /// Pure-Rust narrow-band voxel SDF + morphological closing/smoothing fillet + Surface Nets isosurface + Taubin smoothing.
+/// The mesh is `None` when no isosurface came out (empty input or no sign change in the grid); the
+/// grid dims are `Some` when the grid was cropped to fit the working-memory budget.
 fn sdf_fillet_mesh(
     tm: &TriMesh,
     bevel_radius: f64,
     sdf_res: usize,
     taubin_iters: usize,
     grooves: &[GrooveSpec],
-) -> TriMesh {
+) -> R<(Option<TriMesh>, Option<[f64; 3]>)> {
+    if tm.tris.is_empty() {
+        return Ok((None, None));
+    }
+    let (lo, hi, diag) = bounds_of(&tm.pos);
+    let span = hi - lo;
+    let max_span = span.0.max(span.1).max(span.2).max(1e-4);
+    let vox = max_span / sdf_res as f64;
+    let pad = (bevel_radius * 2.0 + vox * 3.0).max(vox * 3.0);
+    let org = lo - V(pad, pad, pad);
+    let full = span + V(2.0 * pad, 2.0 * pad, 2.0 * pad);
+    let mut dims = [full.0, full.1, full.2].map(|e| ((e / vox).ceil() + 1.0).max(16.0));
+    let [gx, gy, gz] = dims;
+    // Peak working set: phi plus the three f64 copies each blur pass holds (cell_vid comes after they are freed).
+    let need = gx * gy * gz * 32.0;
+    let budget = crate::system::mem_budget_bytes() as f64;
+    let mut cropped = None;
+    if need > budget {
+        // sdf_resolution up to the old maximum 128 runs as before: each axis cropped to 148 cells (104 MB)
+        if sdf_res > 128 {
+            let mb = |b: f64| b / (1 << 20) as f64;
+            return fail(&format!(
+                "mesh-polish sdf_resolution {sdf_res}: a {gx:.0}x{gy:.0}x{gz:.0} voxel grid x 32 B = {:.0} MB, over the {:.0} MB working-memory budget; lower sdf_resolution or bevel_radius, or raise --mem-mb",
+                mb(need),
+                mb(budget)
+            ));
+        }
+        dims = dims.map(|g| g.min(148.0));
+        cropped = Some(dims);
+    }
     let raw_tris: Vec<[V; 3]> = tm
         .tris
         .iter()
         .map(|&[a, b, c]| [tm.pos[a], tm.pos[b], tm.pos[c]])
         .collect();
-    if raw_tris.is_empty() {
-        return tm.clone();
-    }
     let surf = Surface::build(raw_tris);
-    let (lo, hi, diag) = bounds_of(&tm.pos);
-    let span = hi - lo;
-    let max_span = span.0.max(span.1).max(span.2).max(1e-4);
-    let vox = max_span / (sdf_res.clamp(24, 128) as f64);
-    let pad = (bevel_radius * 2.0 + vox * 3.0).max(vox * 3.0);
-    let org = lo - V(pad, pad, pad);
-    let full = span + V(2.0 * pad, 2.0 * pad, 2.0 * pad);
-    let nx = ((full.0 / vox).ceil() as usize + 1).clamp(16, 148);
-    let ny = ((full.1 / vox).ceil() as usize + 1).clamp(16, 148);
-    let nz = ((full.2 / vox).ceil() as usize + 1).clamp(16, 148);
+    let [nx, ny, nz] = dims.map(|g| g as usize);
     let stride_y = nx;
     let stride_z = nx * ny;
 
@@ -1685,7 +1707,7 @@ fn sdf_fillet_mesh(
     }
 
     if tris.is_empty() {
-        return tm.clone();
+        return Ok((None, cropped));
     }
 
     // 4. Volume-preserving Taubin smoothing
@@ -1715,7 +1737,10 @@ fn sdf_fillet_mesh(
         step_taubin(&mut verts, -0.53);
     }
 
-    compact_tri_mesh(TriMesh { pos: verts, tris })
+    Ok((
+        Some(compact_tri_mesh(TriMesh { pos: verts, tris })),
+        cropped,
+    ))
 }
 
 /// Compute area- and angle-weighted vertex normals, splitting vertices only along intentional creases
@@ -1913,6 +1938,40 @@ fn transfer_skin_weights(
     Ok(Some(rebuilt))
 }
 
+/// Input-model data a remesh does not carry: primitives per dropped vertex attribute, primitives
+/// that had morph targets, removed morph-weight animation channels.
+#[derive(Default)]
+pub(crate) struct Dropped {
+    attributes: BTreeMap<String, usize>,
+    pub(crate) targets: usize,
+    pub(crate) weight_channels: usize,
+}
+
+impl Dropped {
+    /// One `adjusted` row on `model`, none when nothing was dropped.
+    pub(crate) fn report(self) {
+        let mut got = obj([]);
+        if !self.attributes.is_empty() {
+            got["attributes"] = J::Obj(
+                self.attributes
+                    .into_iter()
+                    .map(|(name, prims)| (name, num(prims)))
+                    .collect(),
+            );
+        }
+        if self.targets > 0 {
+            got["targets"] = num(self.targets);
+        }
+        if self.weight_channels > 0 {
+            got["weight_channels"] = num(self.weight_channels);
+        }
+        if got != obj([]) {
+            crate::system::adjusted("model", got, J::Null, "dropped_by_remesh");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_primitive_geometry(
     doc: &mut J,
     bin: &mut Vec<u8>,
@@ -1921,6 +1980,7 @@ fn write_primitive_geometry(
     normals: &[V],
     tris: &[[usize; 3]],
     skin_weights: Option<&[[(u16, f32); 4]]>,
+    dropped: &mut Dropped,
 ) -> R<()> {
     let pos_acc = crate::assemble::vector_accessor(doc, bin, verts, true)?;
     let nrm_acc = crate::assemble::vector_accessor(doc, bin, normals, false)?;
@@ -1958,14 +2018,21 @@ fn write_primitive_geometry(
         attrs["WEIGHTS_0"] =
             crate::assemble::accessor(doc, bin, &weights_bytes, "VEC4", verts.len(), 5126)?;
     }
-    // Drop incompatible TEXCOORD_0 / TANGENT / COLOR_0 from rebuilt high-poly mesh; retopo will re-unwrap cleanly.
+    // The rebuilt surface has new vertices, so per-vertex data other than position, normal and skin is not carried.
+    if let Ok(old) = prim["attributes"].obj() {
+        for name in old.keys().filter(|k| attrs[k.as_str()] == J::Null) {
+            *dropped.attributes.entry(name.clone()).or_default() += 1;
+        }
+    }
     if let J::Obj(p_obj) = prim {
         p_obj.insert("attributes".into(), std::mem::take(&mut attrs));
         p_obj.insert("indices".into(), idx_acc);
         if p_obj.contains_key("mode") {
             p_obj.insert("mode".into(), num(4));
         }
-        p_obj.remove("targets");
+        if p_obj.remove("targets").is_some() {
+            dropped.targets += 1;
+        }
     }
     Ok(())
 }
@@ -1983,6 +2050,7 @@ fn operation(j: &J) -> R<Operation> {
     if (j["mode"] != J::Null && j["mode"].s()? != "auto")
         || [
             "bevel_radius",
+            "bevel_span_fraction",
             "grooves",
             "part_rules",
             "segments",
@@ -1994,15 +2062,6 @@ fn operation(j: &J) -> R<Operation> {
     {
         return fail("mesh-polish simplification cannot be combined with bevel fields");
     }
-    let ratio = j["simplify_target_ratio"].opt_f(1.0)?;
-    let max_error = j["max_geometric_error"].opt_f(0.0)?;
-    if !(0.05..=1.0).contains(&ratio)
-        || !max_error.is_finite()
-        || max_error < 0.0
-        || (j["simplify_max_tris"] != J::Null && j["simplify_max_tris"].u()? == 0)
-    {
-        return fail("invalid mesh-polish simplification options");
-    }
     for key in ["lock_borders", "preserve_uv_seams", "optimize_vertex_cache"] {
         if j[key] != J::Null {
             j[key].flag()?;
@@ -2011,23 +2070,50 @@ fn operation(j: &J) -> R<Operation> {
     Ok(Operation::Simplify)
 }
 
+fn sdf_resolution(j: &J) -> R<usize> {
+    j["sdf_resolution"].opt_u(56)
+}
+/// Polish work is the SDF grid: up to `sdf_resolution` voxels per axis for each part that is
+/// filleted through it (`sdf_parts: None` in a dry run counts one).
+fn polish_cost(sdf_res: usize, sdf_parts: Option<usize>, sim_s: Option<f64>) -> J {
+    let voxels = sdf_res.saturating_pow(3);
+    crate::cost::entry(
+        &[
+            ("voxels_per_part", num(voxels)),
+            ("sdf_parts", sdf_parts.map_or(J::Null, num)),
+        ],
+        voxels.saturating_mul(sdf_parts.unwrap_or(1)) as f64,
+        "voxels",
+        &[("sdf_resolution", 0.125)],
+        sim_s,
+    )
+}
+/// Dry-run cost: only `mode: sdf_fillet` sends parts through the SDF before the model is seen;
+/// `part_rules` may still route some elsewhere, so the part count stays unknown.
+pub(crate) fn estimate_cost(j: &J) -> Option<J> {
+    let polish = matches!(operation(j), Ok(Operation::Polish));
+    if !polish || j["mode"].s().ok() != Some("sdf_fillet") {
+        return None;
+    }
+    Some(polish_cost(sdf_resolution(j).ok()?, None, None))
+}
 pub fn execute(m: &Model, j: &J) -> R<J> {
-    match operation(j)? {
-        Operation::Simplify => return crate::mesh_simplify::execute(m, j),
-        Operation::Polish => {}
+    let started = std::time::Instant::now();
+    if let Operation::Simplify = operation(j)? {
+        let mut result = crate::mesh_simplify::execute(m, j)?;
+        let faces: usize = m.meshes.iter().map(|s| s.triangles.len()).sum();
+        let sim_s = started.elapsed().as_secs_f64();
+        let counts = [("faces_before", num(faces))];
+        let cost = crate::cost::entry(&counts, faces as f64, "faces", &[], Some(sim_s));
+        crate::cost::attach(&mut result, vec![("mesh_simplify", cost)]);
+        return Ok(result);
     }
     if m.meshes.is_empty() {
         return fail("mesh-polish requires a model with at least one mesh primitive");
     }
     let default_mode = PolishMode::parse(j["mode"].s().unwrap_or("auto"))?;
     let default_angle = j["angle_deg"].opt_f(45.0)?;
-    if !(5.0..=170.0).contains(&default_angle) {
-        return fail("mesh-polish angle_deg must be 5..=170");
-    }
     let default_segments = j["segments"].opt_u(2)?;
-    if !(1..=4).contains(&default_segments) {
-        return fail("mesh-polish segments must be 1..=4");
-    }
     let explicit_radius = if j["bevel_radius"] == J::Null {
         None
     } else {
@@ -2037,11 +2123,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         Some(r)
     };
-    let sdf_res = j["sdf_resolution"].opt_u(56)?;
+    let span_fraction = j["bevel_span_fraction"].opt_f(0.36)?;
+    let sdf_res = sdf_resolution(j)?;
     let taubin_iters = j["taubin_iters"].opt_u(4)?;
-    if !(24..=128).contains(&sdf_res) || taubin_iters > 12 {
-        return fail("mesh-polish sdf_resolution must be 24..=128 and taubin_iters <= 12");
-    }
 
     let mut rules = Vec::<PartRule>::new();
     if let Ok(items) = j["part_rules"].items() {
@@ -2064,20 +2148,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             let segments = if r["segments"] == J::Null {
                 None
             } else {
-                let sg = r["segments"].u()?;
-                if !(1..=4).contains(&sg) {
-                    return fail("part_rules segments must be 1..=4");
-                }
-                Some(sg)
+                Some(r["segments"].u()?)
             };
             let angle_deg = if r["angle_deg"] == J::Null {
                 None
             } else {
-                let ag = r["angle_deg"].f()?;
-                if !(5.0..=170.0).contains(&ag) {
-                    return fail("part_rules angle_deg must be 5..=170");
-                }
-                Some(ag)
+                Some(r["angle_deg"].f()?)
             };
             let preserve_sharp = r["preserve_sharp"] == J::Bool(true);
             rules.push(PartRule {
@@ -2120,15 +2196,16 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     if axis_v.len() < 1e-12 {
                         return fail("collar_groove axis cannot be zero");
                     }
+                    // Ranges (radius >= 0, radius_tol > 0) are checked by the request schema.
                     let radius = if g["radius"] == J::Null {
                         None
                     } else {
-                        Some(g["radius"].f()?.max(0.0))
+                        Some(g["radius"].f()?)
                     };
                     let radius_tol = if g["radius_tol"] == J::Null {
                         None
                     } else {
-                        Some(g["radius_tol"].f()?.max(1e-5))
+                        Some(g["radius_tol"].f()?)
                     };
                     GrooveKind::CollarGroove {
                         center,
@@ -2154,15 +2231,13 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
     }
 
-    let before_qa = crate::mesh_qa::execute(
-        m,
-        &obj([
-            ("op", st("mesh-qa")),
-            ("stage", num(3)),
-            ("style", st("hard_surface")),
-            ("razor_angle_deg", J::Num(default_angle)),
-        ]),
-    )?;
+    // Measurement only: the razor/topology/flow numbers do not depend on a stage, so no verdict is requested.
+    let qa_req = obj([
+        ("op", st("mesh-qa")),
+        ("style", st("hard_surface")),
+        ("razor_angle_deg", J::Num(default_angle)),
+    ]);
+    let before_qa = crate::mesh_qa::execute(m, &qa_req)?;
     let razor_before = before_qa["edge_finish"]["razor_edge_ratio"]
         .f()
         .unwrap_or(0.0);
@@ -2187,6 +2262,14 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let mut grooves_applied = 0usize;
     let mut faces_before = 0usize;
     let mut faces_after = 0usize;
+    let mut sdf_parts = 0usize;
+    // Algorithms that actually ran, in part order.
+    let mut algos = Vec::<&str>::new();
+    // Applied bevel radii of every part, world units.
+    let mut applied_all = Vec::<f64>::new();
+    // Radius field -> (requested value, smallest applied radius) where the edge-span cap cut it.
+    let mut capped = BTreeMap::<String, (J, f64)>::new();
+    let mut dropped = Dropped::default();
 
     for (node_idx, meshes) in group {
         let mid = m.doc["nodes"].items()?[node_idx]["mesh"].u()?;
@@ -2209,12 +2292,18 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 let labels = [node_name, mesh_name, mat_name];
 
                 // Last matching rule wins so specific overrides trump wildcards like "*"
-                let matched_rule = rules
+                let rule_at = rules
                     .iter()
-                    .rev()
-                    .find(|r| match_labels(&r.pattern, &labels));
+                    .rposition(|r| match_labels(&r.pattern, &labels));
+                let matched_rule = rule_at.map(|ri| &rules[ri]);
+                // Dotted request path of the field that set `key` for this part.
+                let source = |key: &str, from_rule: bool| match rule_at {
+                    Some(ri) if from_rule => format!("part_rules.{ri}.{key}"),
+                    _ => key.to_owned(),
+                };
 
-                let mut eff_mode = matched_rule.and_then(|r| r.mode).unwrap_or(default_mode);
+                let req_mode = matched_rule.and_then(|r| r.mode).unwrap_or(default_mode);
+                let mode_field = source("mode", matched_rule.is_some_and(|r| r.mode.is_some()));
                 let eff_angle = matched_rule
                     .and_then(|r| r.angle_deg)
                     .unwrap_or(default_angle);
@@ -2272,7 +2361,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 }
                 grooves_applied += active_grooves;
 
-                let used_algo;
+                let mut used_algo: &str;
+                // Bevel offset applied to each beveled edge (one entry for an SDF fillet), local units.
+                let mut offsets = Vec::<f64>::new();
                 let mut polished = if preserve_sharp {
                     used_algo = "preserve_sharp";
                     if local_grooves.is_empty() {
@@ -2281,65 +2372,116 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                         engrave_grooves_manifold(welded, &local_grooves)
                     }
                 } else {
-                    if eff_mode == PolishMode::Auto {
-                        eff_mode = if topo.watertight && !topo.multi_shell {
+                    let mode = match req_mode {
+                        PolishMode::Auto if topo.watertight && !topo.multi_shell => {
                             PolishMode::EdgeBevel
-                        } else {
-                            PolishMode::SdfFillet
-                        };
-                    }
-                    match eff_mode {
-                        PolishMode::EdgeBevel => {
-                            let min_gw = local_grooves
-                                .iter()
-                                .map(|g| g.width)
-                                .fold(f64::INFINITY, f64::min);
-                            if let Some(beveled) = edge_bevel_manifold(
-                                &welded,
-                                eff_angle,
-                                local_radius,
-                                eff_segs,
-                                min_gw,
-                            ) && (!topo.watertight
-                                || inspect_topology(
-                                    &weld_positions(&beveled.pos, &beveled.tris),
-                                    eff_angle,
-                                )
-                                .watertight)
-                            {
-                                used_algo = "edge_bevel";
-                                if local_grooves.is_empty() {
-                                    beveled
-                                } else {
-                                    engrave_grooves_manifold(beveled, &local_grooves)
-                                }
-                            } else {
-                                used_algo = "sdf_fillet";
-                                sdf_fillet_mesh(
-                                    &welded,
-                                    local_radius,
-                                    sdf_res,
-                                    taubin_iters,
-                                    &local_grooves,
-                                )
-                            }
                         }
-                        PolishMode::SdfFillet | PolishMode::Auto => {
-                            used_algo = "sdf_fillet";
-                            sdf_fillet_mesh(
-                                &welded,
-                                local_radius,
-                                sdf_res,
-                                taubin_iters,
-                                &local_grooves,
-                            )
+                        PolishMode::Auto => PolishMode::SdfFillet,
+                        resolved => resolved,
+                    };
+                    let bevel_try = if mode == PolishMode::EdgeBevel {
+                        let min_gw = local_grooves
+                            .iter()
+                            .map(|g| g.width)
+                            .fold(f64::INFINITY, f64::min);
+                        edge_bevel_manifold(
+                            &welded,
+                            eff_angle,
+                            local_radius,
+                            span_fraction,
+                            eff_segs,
+                            min_gw,
+                        )
+                        .filter(|(b, _)| {
+                            !topo.watertight
+                                || inspect_topology(&weld_positions(&b.pos, &b.tris), eff_angle)
+                                    .watertight
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((beveled, applied)) = bevel_try {
+                        used_algo = "edge_bevel";
+                        offsets = applied;
+                        if local_grooves.is_empty() {
+                            beveled
+                        } else {
+                            engrave_grooves_manifold(beveled, &local_grooves)
+                        }
+                    } else {
+                        if mode == PolishMode::EdgeBevel {
+                            crate::system::adjusted(
+                                &mode_field,
+                                st(req_mode.as_str()),
+                                st("sdf_fillet"),
+                                "edge_bevel_failed",
+                            );
+                        }
+                        sdf_parts += 1;
+                        let (filleted, cropped) = sdf_fillet_mesh(
+                            &welded,
+                            local_radius,
+                            sdf_res,
+                            taubin_iters,
+                            &local_grooves,
+                        )?;
+                        if let Some(dims) = cropped {
+                            let from_rule = matched_rule.is_some_and(|r| r.bevel_radius.is_some());
+                            crate::system::adjusted(
+                                &source("bevel_radius", from_rule),
+                                matched_rule
+                                    .and_then(|r| r.bevel_radius)
+                                    .or(explicit_radius)
+                                    .map_or(J::Null, J::Num),
+                                nums(dims),
+                                "sdf_grid_cropped",
+                            );
+                        }
+                        match filleted {
+                            Some(filleted) => {
+                                used_algo = "sdf_fillet";
+                                offsets.push(local_radius);
+                                filleted
+                            }
+                            None => {
+                                used_algo = "unchanged";
+                                welded
+                            }
                         }
                     }
                 };
 
                 if polished.tris.is_empty() {
                     polished = welded_fallback(mesh);
+                    used_algo = "unchanged";
+                    offsets.clear();
                 }
+                if used_algo == "unchanged" {
+                    let (field, got) = if preserve_sharp {
+                        (source("preserve_sharp", true), J::Bool(true))
+                    } else {
+                        (mode_field, st(req_mode.as_str()))
+                    };
+                    crate::system::adjusted(&field, got, st("unchanged"), "no_surface_produced");
+                }
+                if !algos.contains(&used_algo) {
+                    algos.push(used_algo);
+                }
+                let applied: Vec<f64> = offsets.iter().map(|o| o * xf_scale).collect();
+                if offsets.iter().any(|&o| o < local_radius) {
+                    let from_rule = matched_rule.is_some_and(|r| r.bevel_radius.is_some());
+                    let got = matched_rule
+                        .and_then(|r| r.bevel_radius)
+                        .or(explicit_radius)
+                        .map_or(J::Null, J::Num);
+                    let low = applied.iter().copied().fold(f64::INFINITY, f64::min);
+                    let row = capped
+                        .entry(source("bevel_radius", from_rule))
+                        .or_insert((got, low));
+                    row.1 = row.1.min(low);
+                }
+                let (applied_min, applied_mean) = min_mean(&applied);
+                applied_all.extend(applied);
 
                 // Recompute clean area/angle-weighted normals (preserve sharp crease breaks on preserve_sharp parts)
                 let crease_split = if preserve_sharp {
@@ -2359,6 +2501,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     &out_nrm,
                     &out_tris,
                     skin_weights.as_deref(),
+                    &mut dropped,
                 )?;
 
                 let label = if !node_name.is_empty() {
@@ -2372,6 +2515,8 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     ("part", st(&label)),
                     ("algorithm", st(used_algo)),
                     ("bevel_radius", J::Num((world_radius * 1e5).round() / 1e5)),
+                    ("bevel_radius_applied_min", applied_min),
+                    ("bevel_radius_applied_mean", applied_mean),
                     ("preserve_sharp", J::Bool(preserve_sharp)),
                     ("sharp_edges_input", num(topo.sharp_edge_count)),
                     ("grooves_matched", num(active_grooves)),
@@ -2398,16 +2543,23 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
     }
 
+    for (field, (got, used)) in capped {
+        crate::system::adjusted(&field, got, J::Num(used), "capped_by_edge_span");
+    }
+
     let mut remove_empty_animations = false;
     if let J::Arr(animations) = &mut doc["animations"] {
-        for animation in &mut *animations {
+        for animation in animations.iter_mut() {
             if let J::Arr(channels) = &mut animation["channels"] {
+                let before = channels.len();
+                // Morph-weight channels of remeshed nodes; an animation left with 0 channels is removed below.
                 channels.retain(|channel| {
                     channel["target"]["path"].s().ok() != Some("weights")
                         || !channel["target"]["node"]
                             .u()
                             .is_ok_and(|id| polished_nodes.contains(&id))
                 });
+                dropped.weight_channels += before - channels.len();
             }
             let used: BTreeSet<_> = animation["channels"]
                 .items()?
@@ -2431,6 +2583,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         animations.retain(|a| !a["channels"].items().map_or(true, |c| c.is_empty()));
         remove_empty_animations = animations.is_empty();
     }
+    dropped.report();
     if remove_empty_animations && let J::Obj(root) = &mut doc {
         root.remove("animations");
     }
@@ -2446,15 +2599,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let dst = Path::new(j["output"].s()?);
     let out = crate::model::write_glb(doc, &bin, &[], dst)?;
     let reloaded = Model::load(&out.tmp)?;
-    let after_qa = crate::mesh_qa::execute(
-        &reloaded,
-        &obj([
-            ("op", st("mesh-qa")),
-            ("stage", num(3)),
-            ("style", st("hard_surface")),
-            ("razor_angle_deg", J::Num(default_angle)),
-        ]),
-    )?;
+    let after_qa = crate::mesh_qa::execute(&reloaded, &qa_req)?;
     out.finish()?;
 
     let razor_after = after_qa["edge_finish"]["razor_edge_ratio"]
@@ -2467,12 +2612,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let sliver = after_qa["surface_flow"]["sliver_face_ratio"]
         .f()
         .unwrap_or(0.0);
-    let passed = after_qa["passed"] == J::Bool(true);
+    let mode_used = algos.join("+");
+    let (applied_min, applied_mean) = min_mean(&applied_all);
 
     let summary = format!(
-        "POLISH={} MODE={} WT={} RAZOR={:.1}%->{:.1}% PINCH={} SLIVER={:.1}% GROOVES={}",
-        if passed { "PASS" } else { "DONE" },
-        default_mode.as_str(),
+        "POLISH=DONE MODE={} WT={} RAZOR={:.1}%->{:.1}% PINCH={} SLIVER={:.1}% GROOVES={}",
+        mode_used,
         if wt { "ok" } else { "open" },
         razor_before * 100.0,
         razor_after * 100.0,
@@ -2480,23 +2625,32 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         sliver * 100.0,
         grooves_applied
     );
+    let with_cost = |mut result: J| {
+        let sim_s = started.elapsed().as_secs_f64();
+        let cost = polish_cost(sdf_res, Some(sdf_parts), Some(sim_s));
+        crate::cost::attach(&mut result, vec![("mesh_polish", cost)]);
+        result
+    };
 
     if j["compact"] == J::Bool(true) {
-        return Ok(obj([
+        return Ok(with_cost(obj([
             ("ok", J::Bool(true)),
             ("op", st("mesh-polish")),
-            ("passed", J::Bool(passed)),
             ("summary", st(&summary)),
+            ("mode", st(&mode_used)),
+            ("bevel_radius_applied_min", applied_min),
+            ("bevel_radius_applied_mean", applied_mean),
             ("output", st(&dst.to_string_lossy())),
-        ]));
+        ])));
     }
 
-    Ok(obj([
+    Ok(with_cost(obj([
         ("ok", J::Bool(true)),
         ("op", st("mesh-polish")),
-        ("passed", J::Bool(passed)),
         ("summary", st(&summary)),
-        ("mode", st(default_mode.as_str())),
+        ("mode", st(&mode_used)),
+        ("bevel_radius_applied_min", applied_min),
+        ("bevel_radius_applied_mean", applied_mean),
         ("output", st(&dst.to_string_lossy())),
         ("faces_before", num(faces_before)),
         ("faces_after", num(faces_after)),
@@ -2507,7 +2661,16 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ("sliver_face_ratio", J::Num(sliver)),
         ("grooves_applied", num(grooves_applied)),
         ("parts", arr(part_reports)),
-    ]))
+    ])))
+}
+
+/// (min, mean) of the values, both null when there are none.
+fn min_mean(v: &[f64]) -> (J, J) {
+    if v.is_empty() {
+        return (J::Null, J::Null);
+    }
+    let min = v.iter().copied().fold(f64::INFINITY, f64::min);
+    (J::Num(min), J::Num(v.iter().sum::<f64>() / v.len() as f64))
 }
 
 fn welded_fallback(mesh: &Mesh) -> TriMesh {
