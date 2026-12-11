@@ -893,11 +893,10 @@ mod preset_tests {
     fn bundle_presets_expand_to_fields_that_reproduce_them() {
         for n in preset_names(fam("terrain")).unwrap() {
             let fields = &preset(&["terrain", n]).unwrap()["fields"];
-            let mut from_fields = crate::environment::TerrainConfig::parse(fields)
+            let from_fields = crate::environment::TerrainConfig::parse(fields)
                 .unwrap()
                 .unwrap();
             let named = crate::environment::TerrainConfig::preset(n).unwrap();
-            from_fields.dunes = named.dunes;
             assert_eq!(
                 format!("{from_fields:?}"),
                 format!("{named:?}"),
