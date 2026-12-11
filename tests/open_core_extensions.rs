@@ -211,7 +211,7 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
     }
 
     // `auth <KEY>` belongs to the Pro build; here it must not be read as a job file path
-    let (ok_auth, out_a, err_a) = run_cli_raw(&["auth", "FFPRO1.not-a-key"], None);
+    let (ok_auth, out_a, err_a) = run_cli_raw(&["auth", "not-a-key"], None);
     assert!(!ok_auth);
     let auth = format!("{out_a}{err_a}");
     assert!(
