@@ -2443,6 +2443,7 @@ fn apply_outline(
     }
     let has_n = normals.len() == w * h;
     let has_m = mask_id.len() == w * h;
+    let source = hdr.to_vec();
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let dirs = [
         (1.0_f64, 0.0_f64),
@@ -2470,6 +2471,11 @@ fn apply_outline(
             let i = y * w + x;
             let zc = z[i].abs();
             let mc = if has_m { mask_id[i] } else { 0 };
+            let mut light = if zc > 0.0 {
+                source[i].iter().copied().fold(0.0_f32, f32::max)
+            } else {
+                0.0
+            };
             let nc = if zc > 0.0 && has_n {
                 n_at(i)
             } else {
@@ -2530,6 +2536,9 @@ fn apply_outline(
                 }
                 let j = sy as usize * w + sx as usize;
                 let zn = z[j].abs();
+                if zn > 0.0 {
+                    light = light.max(source[j].iter().copied().fold(0.0_f32, f32::max));
+                }
                 let mut e = 0.0_f64;
                 if zc > 0.0 {
                     if zn <= 0.0 || (has_m && mask_id[j] != mc) {
@@ -2582,7 +2591,7 @@ fn apply_outline(
             }
             let a = alpha.clamp(0.0, 1.0) as f32;
             for c in 0..3 {
-                pixel[c] = pixel[c] * (1.0 - a) + ol.color[c] * a;
+                pixel[c] = pixel[c] * (1.0 - a) + ol.color[c] * a * (light * 16.0).min(1.0);
             }
         }
     });

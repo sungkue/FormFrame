@@ -641,6 +641,7 @@ vec3 shade_surface(
         rim = rfres * rmask * npr_rim_str * (0.35 + 0.65 * visibility);
     }
     vec3 key_rgb = u_lights_color[0] * (u_lights_intensity[0] / 1.6);
+    vec3 light_gain = clamp(max(max(max(max(ambient_gain, key_rgb), fill), env_col), local_rgb), 0.0, 1.0);
 
     vec3 shaded_base = vec3(0.0);
     vec3 stylized_spec = vec3(0.0);
@@ -658,7 +659,7 @@ vec3 shade_surface(
         float t = clamp((frac - (0.5 - 0.5 * w)) / w, 0.0, 1.0);
         float q = (base_band + t * t * (3.0 - 2.0 * t)) / nb;
         vec3 lit_col = surf_base * key_rgb * (0.35 + 1.15 * q);
-        vec3 shad_col = surf_base * npr_tint * (0.45 + ambient * ambient_gain);
+        vec3 shad_col = surf_base * npr_tint * (0.45 * light_gain + ambient * ambient_gain);
         shaded_base = shad_col * (1.0 - q) + lit_col * q + surf_base * fill * 0.4;
         float st = clamp((d_ggx * (1.0 - surf_rough * 0.7) - 0.5) * 2.5, 0.0, 1.0);
         stylized_spec = st * st * (3.0 - 2.0 * st) * visibility * key_rgb * (0.15 + 0.45 * f0);
@@ -675,15 +676,15 @@ vec3 shade_surface(
         vec3 ink_col = surf_base * 0.4 + vec3(luma) * 0.6;
         vec3 warm = vec3(1.02, 0.99, 0.92);
         vec3 wash_col = surf_base * (1.0 + npr_tint.x * (warm - 1.0));
-        shaded_base = ink_col * (1.0 - q) * (0.28 + ambient * ambient_gain)
+        shaded_base = ink_col * (1.0 - q) * (0.28 * light_gain + ambient * ambient_gain)
             + wash_col * (0.32 + 1.05 * q) * key_rgb
             + surf_base * fill * 0.25;
     }
 
     vec3 sss_term = surf_base * npr_sss_col * sss_band * key_rgb;
-    vec3 rim_term = rim * npr_rim_col;
+    vec3 rim_term = rim * npr_rim_col * light_gain;
     return shaded_base + stylized_spec + sss_term + rim_term
-        + surf_sheen * grazing * (ambient * ambient_gain + vec3(key_lit))
+        + surf_sheen * grazing * (ambient * ambient_gain + key_lit * key_rgb)
         + local_rgb + surf_emit;
 }
 "#;
@@ -2713,6 +2714,7 @@ void main() {{
 
     float zc = abs(texelFetch(u_rt1, px, 0).w);
     float mc = texelFetch(u_rt4, px, 0).w;
+    float edge_light = zc > 0.0 ? max(col.r, max(col.g, col.b)) : 0.0;
     vec3 nr = texelFetch(u_rt1, px, 0).xyz;
     vec3 nc = zc > 0.0 ? normalize(length(nr) > 1e-6 ? nr : vec3(0.0, 0.0, 1.0)) : vec3(0.0, 0.0, 1.0);
     float ff_y = u_size.y - gl_FragCoord.y;
@@ -2761,6 +2763,10 @@ void main() {{
         ivec2 sx = ivec2(round(float(px.x) + dirs[i].x * step_v), round(float(px.y) - dirs[i].y * step_v));
         if (sx.x < 0 || sx.y < 0 || sx.x >= int(u_size.x) || sx.y >= int(u_size.y)) continue;
         float zn = abs(texelFetch(u_rt1, sx, 0).w);
+        if (zn > 0.0) {{
+            vec3 neighbor = texelFetch(u_hdr, sx, 0).rgb;
+            edge_light = max(edge_light, max(neighbor.r, max(neighbor.g, neighbor.b)));
+        }}
         float e = 0.0;
         if (zc > 0.0) {{
             if (zn <= 0.0 || abs(texelFetch(u_rt4, sx, 0).w - mc) >= 0.5) {{
@@ -2798,7 +2804,7 @@ void main() {{
     if (u_ink != 0 && zc > 0.0) {{
         alpha *= clamp(u_center_depth * zc * 1.2, 0.45, 1.0);
     }}
-    out_hdr.rgb = mix(col.rgb, u_color, clamp(alpha, 0.0, 1.0));
+    out_hdr.rgb = mix(col.rgb, u_color * min(edge_light * 16.0, 1.0), clamp(alpha, 0.0, 1.0));
 }}
 "#
     )

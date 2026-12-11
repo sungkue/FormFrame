@@ -10584,7 +10584,7 @@
           "title": "false = drop implicit key/fill/rim/ambient",
           "type": "boolean",
           "default": true,
-          "description": "When false, disables implicit default key/fill/rim lights and default ambient fill in both CPU and GPU paths."
+          "description": "When false, disables implicit default key/fill/rim lights and ambient fill in both CPU and GPU paths, and suppresses preset light keys. Explicit lights and an atmosphere sun can still illuminate the scene. Backgrounds, emissive or unlit materials, fog, god rays, and color lift can remain visible, so this alone does not guarantee black."
         },
         "shading": {
           "description": "Surface normal style. flat = per-face; smooth = interpolated (shot default); toon = light in 4 steps.",
@@ -23977,7 +23977,7 @@
     },
     "look_preset": {
       "type": "string",
-      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). Includes PBR/diagnostic presets (studio_pbr, cinematic_agx, night_interior, daylight_exterior, clay_turntable, preview_fast, modeling_catchlight), cinematic lens presets (cine_golden_hour, cine_anamorphic, cine_storm), and NPR presets (ink_wash_drama, stylized_cel, dark_fantasy_rim). Names ending _v2 are corrected copies of the same name without it (floor on; cine_* lens without motion blur, edge blur, distortion or oval dof; cine_golden_hour_v2 keys from the camera side with a rim; cine_epic_exterior_v2 leaves the sun azimuth to the atmosphere default); the old names keep their values; in tool preset look each _v2 description starts 'Supersedes <old>.'",
+      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). Includes PBR/diagnostic presets (studio_pbr, cinematic_agx, night_interior, daylight_exterior, clay_turntable, preview_fast, modeling_catchlight), cinematic lens presets (cine_golden_hour, cine_anamorphic, cine_storm, cine_epic_exterior), and NPR presets (ink_wash_drama, stylized_cel, dark_fantasy_rim). Names ending _v2 are corrected copies of the same name without it (floor on; cine_* lens without motion blur, edge blur, distortion or oval dof; cine_golden_hour_v2 keys from the camera side with a rim; cine_epic_exterior_v2 leaves the sun azimuth to the atmosphere default); the old names keep their values; in tool preset look each _v2 description starts 'Supersedes <old>.' Presets can enable atmosphere, fog, god rays, or color lift that remain visible with default_lights:false.",
       "enum": ["studio_pbr", "cinematic_agx", "night_interior", "daylight_exterior", "clay_turntable", "preview_fast", "modeling_catchlight", "cine_golden_hour", "cine_anamorphic", "cine_storm", "cine_epic_exterior", "ink_wash_drama", "stylized_cel", "dark_fantasy_rim", "cinematic_agx_v2", "night_interior_v2", "daylight_exterior_v2", "ink_wash_drama_v2", "dark_fantasy_rim_v2", "cine_golden_hour_v2", "cine_anamorphic_v2", "cine_storm_v2", "cine_epic_exterior_v2"]
     },
     "npr_cel_ramp": {
@@ -24006,7 +24006,7 @@
               "maximum": 0.5
             },
             "shadow_tint": {
-              "description": "Shadow-band multiplier, linear 0..1 (not 0..255).",
+              "description": "Shadow-band multiplier, linear 0..1 (not 0..255). Shadow brightness responds to a capped proxy derived from ambient, directional, reflected environment and local lighting.",
               "oneOf": [
                 {
                   "type": "array",
@@ -24171,7 +24171,7 @@
               ]
             },
             "color": {
-              "description": "Ink color, sRGB 0..255 (display value; not 0..1).",
+              "description": "Ink color, sRGB 0..255 (display value; not 0..1). The ink is modulated by neighboring rendered surface brightness; emissive surfaces and fog can also make it visible.",
               "oneOf": [
                 {
                   "type": "array",
