@@ -807,30 +807,34 @@ impl Frame {
                             let p = verts[tri[0]] * bar.0
                                 + verts[tri[1]] * bar.1
                                 + verts[tri[2]] * bar.2;
-                            let mut wn = view.world_normal(normal);
-                            if let Some((t, b)) = basis {
-                                let t = (t - wn * wn.dot(t)).unit();
-                                let bt = wn.cross(t);
-                                wn = (t * surface.n.0
-                                    + bt * (bt.dot(b).signum() * surface.n.1)
-                                    + wn * surface.n.2)
-                                    .unit();
-                                normal = view.normal(wn)
-                            }
                             let eye = if view.ortho {
                                 view.back
                             } else {
                                 (view.eye - p).unit()
                             };
+                            let mut wn = view.world_normal(normal);
                             if wn.dot(eye) < 0. {
-                                wn = -wn
+                                wn = -wn;
+                            }
+                            let geometric = wn;
+                            if let Some((t, b)) = basis {
+                                let t = (t - wn * wn.dot(t)).unit();
+                                let bt = wn.cross(t);
+                                let mapped = t * surface.n.0
+                                    + bt * (bt.dot(b).signum() * surface.n.1)
+                                    + wn * surface.n.2;
+                                if mapped.dot(mapped) > 1e-12 {
+                                    wn = mapped.unit();
+                                }
                             }
                             if film.npr.active() {
                                 surface.npr = film.npr;
                             }
-                            if paint.is_some_and(|m| m.procedural(mid, p, &mut surface, &mut wn)) {
-                                normal = view.normal(wn);
+                            if let Some(m) = paint {
+                                m.procedural(mid, p, &mut surface, &mut wn);
                             }
+                            wn = crate::material::visible_normal(wn, geometric, eye);
+                            normal = view.normal(wn);
                             if let Some(m) = paint {
                                 m.finalize_surface(mid, mat_mod, vcol, eb, &mut surface);
                             }
@@ -953,7 +957,11 @@ impl Frame {
                             }
                         };
                         if !blend && !self.normals.is_empty() {
-                            let n = if normal.2 < 0. { -normal } else { normal };
+                            let n = if !film.pbr && normal.2 < 0. {
+                                -normal
+                            } else {
+                                normal
+                            };
                             self.normals[i] = n.a().map(|v| (127. * v).round() as i8)
                         }
                         if !blend && !self.ssr_surf.is_empty() {
@@ -969,7 +977,11 @@ impl Frame {
                             self.hero_mask[i] = u8::from(node_offset == self.hero_offset);
                         }
                         if !blend && !self.diag_n.is_empty() {
-                            let n_f = if normal.2 < 0.0 { -normal } else { normal };
+                            let n_f = if !film.pbr && normal.2 < 0.0 {
+                                -normal
+                            } else {
+                                normal
+                            };
                             self.diag_n[i] = [n_f.0 as f32, n_f.1 as f32, n_f.2 as f32];
                         }
                         if !blend {
@@ -2534,30 +2546,34 @@ impl Frame {
                         s
                     };
                     let p = verts[tri[0]] * bar.0 + verts[tri[1]] * bar.1 + verts[tri[2]] * bar.2;
-                    let mut wn = view.world_normal(normal);
-                    if let Some((t, b)) = ct.basis {
-                        let t = (t - wn * wn.dot(t)).unit();
-                        let bt = wn.cross(t);
-                        wn = (t * surface.n.0
-                            + bt * (bt.dot(b).signum() * surface.n.1)
-                            + wn * surface.n.2)
-                            .unit();
-                        normal = view.normal(wn);
-                    }
                     let eye = if view.ortho {
                         view.back
                     } else {
                         (view.eye - p).unit()
                     };
+                    let mut wn = view.world_normal(normal);
                     if wn.dot(eye) < 0. {
                         wn = -wn;
+                    }
+                    let geometric = wn;
+                    if let Some((t, b)) = ct.basis {
+                        let t = (t - wn * wn.dot(t)).unit();
+                        let bt = wn.cross(t);
+                        let mapped = t * surface.n.0
+                            + bt * (bt.dot(b).signum() * surface.n.1)
+                            + wn * surface.n.2;
+                        if mapped.dot(mapped) > 1e-12 {
+                            wn = mapped.unit();
+                        }
                     }
                     if film.npr.active() {
                         surface.npr = film.npr;
                     }
-                    if paint.is_some_and(|m| m.procedural(mid, p, &mut surface, &mut wn)) {
-                        normal = view.normal(wn);
+                    if let Some(m) = paint {
+                        m.procedural(mid, p, &mut surface, &mut wn);
                     }
+                    wn = crate::material::visible_normal(wn, geometric, eye);
+                    normal = view.normal(wn);
                     if let Some(m) = paint {
                         m.finalize_surface(mid, &g.mat_mod, vcol, eb, &mut surface);
                     }
@@ -2666,7 +2682,11 @@ impl Frame {
                 };
 
                 if let Some(ns_buf) = sw.normals.as_deref_mut() {
-                    let n = if normal.2 < 0. { -normal } else { normal };
+                    let n = if !film.pbr && normal.2 < 0. {
+                        -normal
+                    } else {
+                        normal
+                    };
                     ns_buf[li] = n.a().map(|v| (127. * v).round() as i8);
                 }
                 if let Some(ssr_buf) = sw.ssr_surf.as_deref_mut() {
@@ -2685,7 +2705,11 @@ impl Frame {
                     s_buf[li] = g.slot;
                 }
                 if let Some(dn_buf) = sw.diag_n.as_deref_mut() {
-                    let n_f = if normal.2 < 0.0 { -normal } else { normal };
+                    let n_f = if !film.pbr && normal.2 < 0.0 {
+                        -normal
+                    } else {
+                        normal
+                    };
                     dn_buf[li] = [n_f.0 as f32, n_f.1 as f32, n_f.2 as f32];
                 }
                 if let Some(dc_buf) = sw.diag_curv.as_deref_mut() {

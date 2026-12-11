@@ -37,13 +37,20 @@ The request is the value of the last expression statement run outside a function
 There is no file access, import, environment, clock or randomness: the same text always gives the same request.
 
 ## Errors and limits
-- A script error is one line, `script line N: <what>`, and nothing runs.
-- An unsupported construct is named: `import`, `class`, `while`, `lambda`, `try`, `break`, `is` and the other keywords not listed above; slicing; `in`; method calls such as `xs.append(v)` (write `xs += [v]`); item assignment `d["k"] = v`; a `def` inside a `def`; `+=` on a global inside a `def`, or on a list parameter; `*args`; dict comprehensions.
+- A script error is one line, `script line N: <what>`, and nothing runs. One error has no line: `script: the evaluation stopped unexpectedly (out of memory or stack?)`.
+- An unsupported construct is named: `import`, `class`, `while`, `lambda`, `try`, `break`, `is` and the other keywords not listed above; slicing; `in`; method calls such as `xs.append(v)` (write `xs += [v]`); item assignment `d["k"] = v`; a `def` inside a `def`; `+=` on a global inside a `def`, or on a list or dict parameter; `*args`/`**kwargs` in a call (in a `def` header it fails as `expected a name, got '*'`); dict comprehensions; triple-quoted and `r""` strings; `\` line continuation outside brackets; `"a"*3` and `[0]*3`.
 - A math domain error or a non-finite number is an error. No value is ever clamped or rounded.
-- Limits: 20,000,000 evaluation steps (reading a variable, joining lists or strings and `range` count the size they copy or make), 200 nested calls, 101 levels of brackets or request nesting (as the JSON reader), and the 4 MiB request cap on the evaluated request.
-- A request error such as `shot.actors[0]: unknown field 'x'` ends in `(script line N)`, the line that built the closest enclosing object or array.
+- Limits: 20,000,000 evaluation steps (reading a variable, joining lists or strings and `range` count the size they copy or make), 200 nested calls, 200 levels of expression nesting, 101 levels of brackets or request nesting (as the JSON reader), and the 4 MiB request cap on the evaluated request.
+- A request error such as `shot.actors[0]: unknown field 'x'` ends in `(script line N)`: for a scalar value the line that wrote it, else the line that built the closest enclosing object or array. A reply with several errors (`2 errors:\n- …`) carries no line.
 
 ## Differences from Python
+- Syntax also accepted: `;` between statements, `pass`, one-line blocks `if c: x = 1`, unary `+`/`-`, `(a, b) = …` and a trailing comma, `F"…"`, `.5` and `1e3`, escapes `\n \t \xNN \uNNNN \UNNNNNNNN` and octal (an unknown escape keeps its backslash; `\N{}` is an error). A tab counts as 4 columns.
+- f-strings: `{{ }}` for braces; the only format spec is `:.Nf`, N ≤ 100.
+- `for` and comprehensions iterate lists only (not strings or dicts); a comprehension has one `for`, and its variable stays inside it, while a `for` variable outlives the loop.
+- `==` compares lists and dicts deeply, and `True == 1` holds. `<` also compares strings.
+- Functions are not values (`f = sin` is an unknown name). A `def` shadows a builtin or op constructor of the same name. Recursion works. `return` without a value, or no `return`, gives `None`; `return` outside a `def` is an error. Calls check missing, extra and duplicate arguments.
+- Builtins take no keyword arguments: `round(x[, n])` (n −308..308), `log(x[, base])`, `range` 1–3 args, `enumerate(xs[, start])`, `min`/`max` of one list or several values, `zip` of 1+ lists, `len` of a string, list or dict. Whole-number arguments (indexes, `range`, `round`, `enumerate`) are at most 9e15. `int("3.5")` and `smoothstep` with equal edges are errors.
+- Op constructors take keyword arguments only, and no `op=`; registered extension ops are constructors too. Dict keys are strings.
 - One number type, a 64-bit float, which is the JSON number. Whole numbers print without `.0` (`str(10/2)` and `f"{10/2}"` give `"5"`). Numbers never print in exponent form (`str(1e21)` gives 22 digits). Integers beyond 2**53 lose precision. `-0` becomes `0` in the request and in `str()`.
 - Values are copied, never shared: after `b = a`, changing `b` with `+=` leaves `a` as it was.
 

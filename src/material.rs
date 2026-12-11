@@ -873,6 +873,19 @@ impl NprStyle {
     }
 }
 
+pub(crate) fn visible_normal(n: V, geometric: V, eye: V) -> V {
+    let nv = n.dot(eye);
+    if nv >= 0.0 {
+        return n;
+    }
+    let corrected = n + geometric * (-nv / geometric.dot(eye).max(1e-6));
+    if corrected.dot(corrected) > 1e-12 {
+        corrected.unit()
+    } else {
+        geometric
+    }
+}
+
 pub struct Surface {
     pub base: [f64; 3],
     pub rough: f64,
@@ -1065,6 +1078,12 @@ impl Surface {
             let ambient_gain = lights.map_or(1., |l| {
                 l.ambient.a()[i] / crate::render_types::Lights::pbr_ambient(style)
             });
+            let light_gain = ambient_gain
+                .max(key_rgb[i])
+                .max(fill[i])
+                .max(env[i])
+                .max(local_rgb[i])
+                .clamp(0., 1.);
             let (shaded_base, stylized_spec) = match self.npr.ramp {
                 RampMode::None => {
                     let fres = f0[i] + (1. - f0[i]) * grazing;
@@ -1089,7 +1108,9 @@ impl Surface {
                     let w = softness.max(1e-4);
                     let q = (base_band + smooth_step((frac - (0.5 - 0.5 * w)) / w)) / nb;
                     let lit_col = self.base[i] * key_rgb[i] * (0.35 + 1.15 * q);
-                    let shad_col = self.base[i] * shadow_tint[i] * (0.45 + ambient * ambient_gain);
+                    let shad_col = self.base[i]
+                        * shadow_tint[i]
+                        * (0.45 * light_gain + ambient * ambient_gain);
                     let cel_base =
                         shad_col * (1.0 - q) + lit_col * q + self.base[i] * fill[i] * 0.4;
                     let cel_spec = smooth_step((d * (1.0 - self.rough * 0.7) - 0.5) * 2.5)
@@ -1119,18 +1140,19 @@ impl Surface {
                     let ink_col = self.base[i] * 0.4 + luma * 0.6;
                     let warm = [1.02, 0.99, 0.92][i];
                     let wash_col = self.base[i] * (1.0 + paper_warmth * (warm - 1.0));
-                    let combined = ink_col * (1.0 - q) * (0.28 + ambient * ambient_gain)
-                        + wash_col * (0.32 + 1.05 * q) * key_rgb[i];
+                    let combined =
+                        ink_col * (1.0 - q) * (0.28 * light_gain + ambient * ambient_gain)
+                            + wash_col * (0.32 + 1.05 * q) * key_rgb[i];
                     (combined + self.base[i] * fill[i] * 0.25, 0.0)
                 }
             };
             let sss_term = self.base[i] * self.npr.sss_color[i] * sss_band * key_rgb[i];
-            let rim_term = rim * self.npr.rim_color[i];
+            let rim_term = rim * self.npr.rim_color[i] * light_gain;
             (shaded_base
                 + stylized_spec
                 + sss_term
                 + rim_term
-                + self.sheen * grazing * (ambient * ambient_gain + key_lit)
+                + self.sheen * grazing * (ambient * ambient_gain + key_lit * key_rgb[i])
                 + local_rgb[i]
                 + self.emission[i]) as f32
         })
@@ -1369,12 +1391,10 @@ impl Materials {
     pub fn validate_overrides(j: &J) -> R<()> {
         Rule::parse(j).map(|_| ())
     }
-    pub fn procedural(&self, id: usize, p: V, surface: &mut Surface, n: &mut V) -> bool {
+    pub fn procedural(&self, id: usize, p: V, surface: &mut Surface, n: &mut V) {
         if let Some(finish) = &self.paints[id].finish {
             finish.apply(surface, p, n);
-            return true;
         }
-        false
     }
     /// The job's own model, actor 0 for `material_overrides[].actor`.
     pub fn load(m: &Model, j: &J) -> R<Self> {

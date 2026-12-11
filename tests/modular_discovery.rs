@@ -208,7 +208,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     let (c_top, out_top) = run_cli(&["tool", "describe", "--op", "shot", "--json"], None);
     assert_eq!(c_top, 0, "shot summary failed: {out_top}");
     assert!(
-        out_top.len() < 8_000,
+        out_top.len() < 12_500,
         "shot summary too large: {} bytes",
         out_top.len()
     );

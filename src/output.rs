@@ -107,3 +107,36 @@ impl Drop for Sealed {
 pub(crate) fn tick() -> R<()> {
     system::tick()
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::Output;
+    use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+
+    #[test]
+    fn replacement_failure_preserves_existing_output() {
+        let dir = std::env::temp_dir().join(format!("formframe-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("output.txt");
+        fs::write(&path, b"original").unwrap();
+        let mut output = Output::staged_replace(&path, "part").unwrap();
+        output.file.write_all(b"replacement").unwrap();
+        // a reader of the staged file that does not share delete access makes the rename fail
+        // while the existing output stays removable
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&output.tmp)
+            .unwrap();
+        assert!(output.finish_replace().is_err());
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        let mut output = Output::staged_replace(&path, "part").unwrap();
+        output.file.write_all(b"replacement").unwrap();
+        output.finish_replace().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

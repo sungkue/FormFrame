@@ -10,6 +10,37 @@ pub(super) fn apply_paint_overrides(shot: &mut ActiveShot, input: &GpuFrameInput
     }
 }
 
+fn sky_regions(
+    view: &crate::render_types::View,
+    width: usize,
+    height: usize,
+    altitude: f32,
+) -> Vec<[i32; 4]> {
+    let pi = std::f64::consts::PI;
+    let min_el = f64::from(crate::film::atmosphere::sky_min_el(altitude));
+    let radius = ((width as f64 * 0.5).hypot(height as f64 * 0.5) / view.focal.max(1e-9)).atan();
+    let elevation = (-view.back.1).clamp(-1.0, 1.0).asin();
+    let row = |el: f64| ((el.clamp(min_el, pi / 2.0) - min_el) / (pi / 2.0 - min_el)) * 512.0;
+    let y0 = ((row(elevation - radius).floor() as i32) - 2).clamp(0, 511);
+    let y1 = ((row(elevation + radius).ceil() as i32) + 2).clamp(1, 512);
+    if elevation.abs() + radius >= pi / 2.0 {
+        return vec![[0, y0, 1024, y1 - y0]];
+    }
+    let azimuth = (-view.back.0).atan2(-view.back.2) / (2.0 * pi) + 0.5;
+    let half = (radius.sin() / elevation.cos()).clamp(0.0, 1.0).asin() / (2.0 * pi);
+    let mut regions = Vec::with_capacity(2);
+    for shift in [-1.0, 0.0, 1.0] {
+        let low = (azimuth - half + shift) * 1024.0;
+        let high = (azimuth + half + shift) * 1024.0;
+        let x0 = (low.floor() as i32 - 2).clamp(0, 1024);
+        let x1 = (high.ceil() as i32 + 2).clamp(0, 1024);
+        if x1 > x0 {
+            regions.push([x0, y0, x1 - x0, y1 - y0]);
+        }
+    }
+    regions
+}
+
 /// 5a. Bake the physical volumetric sky buffer if enabled; returns (use_vol_sky, sky_tonemapped).
 pub(super) fn bake_vol_sky(
     gl: &Gl,
@@ -25,11 +56,23 @@ pub(super) fn bake_vol_sky(
         && use_vol_sky
     {
         let animated_clouds = atmo.clouds.is_some_and(|c| c.speed > 0.0);
-        if !shot.vol_sky_baked || animated_clouds {
+        let altitude = atmo.observer_altitude(input.view.eye.1);
+        let origin = if atmo.clouds.is_some() {
+            [input.view.eye.0 as f32, altitude, input.view.eye.2 as f32]
+        } else {
+            [0.0, altitude, 0.0]
+        };
+        let view_key = (input.view.back.a(), input.view.focal);
+        let stale = match shot.vol_sky {
+            super::VolSky::Unbaked => true,
+            super::VolSky::Full { origin: o } => o != origin,
+            super::VolSky::Region { origin: o, view } => o != origin || view != view_key,
+        };
+        if stale || animated_clouds {
+            let first = shot.vol_sky == super::VolSky::Unbaked;
             let bake_prog = progs.vol_sky_bake(gl)?;
             gl.bind_framebuffer(shot.vol_sky_fbo);
             gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
-            gl.viewport(0, 0, 1024, 512);
             gl.disable(GL_DEPTH_TEST);
             gl.disable(GL_CULL_FACE);
             gl.disable(GL_BLEND);
@@ -38,7 +81,13 @@ pub(super) fn bake_vol_sky(
             gl.bind_texture(GL_TEXTURE_3D, shot.cloud_noise_tex);
             gl.u1i(bake_prog, "u_cloud_noise_3d", 0);
             gl.u3f(bake_prog, "u_sun_dir", atmo.sun_dir);
-            gl.u3f(bake_prog, "u_sun_color", atmo.sun_color);
+            gl.u3f(bake_prog, "u_sun_color", atmo.sun_color_at(altitude));
+            gl.u3f(bake_prog, "u_atmo_origin", origin);
+            gl.u1f(
+                bake_prog,
+                "u_sky_min_el",
+                crate::film::atmosphere::sky_min_el(altitude),
+            );
             if let Some(cl) = atmo.clouds {
                 gl.u1i(bake_prog, "u_has_clouds", 1);
                 gl.u4f(
@@ -57,8 +106,23 @@ pub(super) fn bake_vol_sky(
                 gl.u4f(bake_prog, "u_cloud_p1", [0.0; 4]);
             }
             gl.bind_vao(empty_vao);
-            gl.draw_arrays(GL_TRIANGLES, 0, 3);
-            shot.vol_sky_baked = true;
+            let regions = if first {
+                vec![[0, 0, 1024, 512]]
+            } else {
+                sky_regions(&input.view, shot.setup.sw, shot.setup.sh, altitude)
+            };
+            for [x, y, w, h] in regions {
+                gl.viewport(x, y, w, h);
+                gl.draw_arrays(GL_TRIANGLES, 0, 3);
+            }
+            shot.vol_sky = if first {
+                super::VolSky::Full { origin }
+            } else {
+                super::VolSky::Region {
+                    origin,
+                    view: view_key,
+                }
+            };
         }
     }
     Ok((use_vol_sky, sky_tonemapped))
@@ -113,6 +177,14 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
         progs.backdrop_floor,
         "u_has_vol_sky",
         i32::from(use_vol_sky),
+    );
+    gl.u1f(
+        progs.backdrop_floor,
+        "u_sky_min_el",
+        crate::film::atmosphere::sky_min_el(
+            film.atmosphere
+                .map_or(0.0, |a| a.observer_altitude(f.input.view.eye.1)),
+        ),
     );
     gl.u1i(
         progs.backdrop_floor,
@@ -677,31 +749,21 @@ fn bind_mesh_material(
                 prog,
                 "u_proc_params0",
                 [
-                    fin.rough.unwrap_or(0.0) as f32,
-                    fin.metal.unwrap_or(0.0) as f32,
-                    fin.strength.unwrap_or(0.0) as f32,
-                    fin.scale.unwrap_or(1.0) as f32,
+                    // -1 = the shader keeps the material's own value
+                    fin.rough.map_or(-1.0, |r| r as f32),
+                    fin.metal.map_or(-1.0, |m| m as f32),
+                    fin.strength as f32,
+                    fin.scale as f32,
                 ],
             );
-            let default_wear = if fin.shader_id == 11 { 0.15 } else { 0.45 };
             gl.u4f(
                 prog,
                 "u_proc_params1",
                 [
-                    fin.sheen.unwrap_or(0.0) as f32,
-                    fin.wear.unwrap_or(default_wear) as f32,
-                    fin.wetness.unwrap_or(0.55) as f32,
-                    fin.dado_height.unwrap_or(1.12) as f32,
-                ],
-            );
-            gl.u4i(
-                prog,
-                "u_proc_flags",
-                [
-                    i32::from(fin.rough.is_some()),
-                    i32::from(fin.metal.is_some()),
-                    i32::from(fin.strength.is_some()),
-                    i32::from(fin.sheen.is_some()),
+                    fin.sheen as f32,
+                    fin.wear as f32,
+                    fin.wetness as f32,
+                    fin.dado_height as f32,
                 ],
             );
             gl.u1f(prog, "u_glint_cap", fin.glint_cap.unwrap_or(0.0) as f32);

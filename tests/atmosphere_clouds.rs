@@ -1,5 +1,36 @@
 mod common;
 
+#[test]
+fn atmosphere_tracks_camera_and_reference_altitude() {
+    let tmp = common::TempDir::new("atmosphere_altitude");
+    let model = build_exterior_scene(tmp.path())
+        .to_string_lossy()
+        .replace('\\', "\\\\");
+    let render = |world_y: i32, reference: i32| {
+        let output = tmp.path().join(format!("sky_{world_y}_{reference}.png"));
+        common::run_json(&format!(
+            r#"{{"op":"shot","model":"{model}","renderer":"cpu","frame":0,"width":64,"height":64,"floor":false,"atmosphere":{{"altitude_m":{reference},"sun_elevation_deg":35,"clouds":false}},"camera":{{"pos":[0,{world_y},3],"target":[0,{},3],"up":[0,0,-1],"fov_deg":60}},"output":"{}"}}"#,
+            world_y + 1,
+            output.to_string_lossy().replace('\\', "\\\\")
+        ));
+        let pixels = common::png::decode_png_rgb24(&output);
+        let i = (32 * 64 + 32) * 3;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+    let ground = render(0, 0);
+    let high = render(12000, 0);
+    let offset = render(0, 12000);
+    let higher = render(30000, 0);
+    let orbit = render(0, 2000000);
+    assert!(ground[2] > ground[0] && high[2] > high[0] && higher[2] > higher[0]);
+    assert!(
+        ground[1] > high[1] && high[1] > higher[1],
+        "{ground:?} {high:?} {higher:?}"
+    );
+    assert_eq!(high, offset);
+    assert_eq!(orbit, [0, 0, 0]);
+}
+
 use common::{
     TempDir, extract_str,
     glb::{PbrMat, SceneGlbBuilder},
@@ -334,6 +365,159 @@ fn cpu_cloud_layers_respond_like_gpu() {
             assert!(
                 delta(&cpu0, &cpu1) * delta(&gpu0, &gpu1) > 0.0,
                 "CPU and GPU respond in opposite directions to {param}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cloud_decks_remain_below_a_high_observer() {
+    let tmp = TempDir::new("high_observer_clouds");
+    let model = build_exterior_scene(tmp.path())
+        .to_string_lossy()
+        .replace('\\', "\\\\");
+    let render = |up: bool, clouds: bool| {
+        let out = tmp.path().join(format!("{up}_{clouds}.png"));
+        let cloud = if clouds {
+            r#"{"coverage":1,"erosion":0,"alto":1,"cirrus":1,"storm":1,"seed":23}"#
+        } else {
+            "false"
+        };
+        run_json(&format!(
+            r#"{{"op":"shot","model":"{model}","renderer":"cpu","frame":0,"width":96,"height":64,"floor":false,"atmosphere":{{"altitude_m":12000,"sun_elevation_deg":45,"clouds":{cloud}}},"camera":{{"pos":[0,0,3],"target":[0,{},3],"up":[0,0,-1],"fov_deg":60}},"output":"{}"}}"#,
+            if up { 1 } else { -1 },
+            out.to_string_lossy().replace('\\', "\\\\")
+        ));
+        decode_png_rgb24(&out)
+    };
+    assert_eq!(render(true, false), render(true, true));
+    assert_ne!(render(false, false), render(false, true));
+}
+
+#[test]
+fn mesh_haze_uses_the_same_absolute_altitude_as_the_camera() {
+    let tmp = TempDir::new("mesh_haze_altitude");
+    let render = |world_y: i32, reference: i32| {
+        let model = tmp.path().join(format!("mesh_{world_y}_{reference}.glb"));
+        let mut b = SceneGlbBuilder::new();
+        b.add_box(
+            [0.0, world_y as f32, -300.0],
+            [180.0, 180.0, 1.0],
+            &PbrMat::new("grey", [0.4, 0.4, 0.4], 0.0, 0.8),
+        );
+        fs::write(&model, b.build()).unwrap();
+        let out = tmp.path().join(format!("mesh_{world_y}_{reference}.png"));
+        run_json(&format!(
+            r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":64,"height":64,"floor":false,"atmosphere":{{"altitude_m":{reference},"sun_elevation_deg":35,"haze_density":0.01,"height_fog_density":0,"volumetric_scatter":0,"clouds":false}},"camera":{{"pos":[0,{world_y},0],"target":[0,{world_y},-300],"fov_deg":45}},"output":"{}"}}"#,
+            model.to_string_lossy().replace('\\', "\\\\"),
+            out.to_string_lossy().replace('\\', "\\\\")
+        ));
+        decode_png_rgb24(&out)
+    };
+    let a = render(0, 12000);
+    let b = render(12000, 0);
+    assert!(
+        common::mae_rgb(&a, &b) < 1.0,
+        "same physical altitude must render the same haze"
+    );
+}
+
+#[test]
+fn moving_gpu_sky_matches_fresh_render_at_seam_and_pole() {
+    let tmp = TempDir::new("sky_region_views");
+    let model = build_exterior_scene(tmp.path());
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    if !has_gpu(tmp.path(), &model_s) {
+        eprintln!("GPU unavailable; sky region comparison requires hardware");
+        return;
+    }
+    for (name, y, target, up, fov) in [
+        ("seam", 3000, [0.01, 3000.0, -1.0], [0.0, 1.0, 0.0], 68),
+        ("pole", 3000, [0.01, 3001.0, -0.01], [0.0, 0.0, -1.0], 68),
+        ("below", 200, [0.1, 199.6, -1.0], [0.0, 1.0, 0.0], 80),
+        ("wide", 3000, [0.4, 3000.1, -1.0], [0.0, 1.0, 0.0], 140),
+    ] {
+        let dir = tmp.path().join(format!("seq_{name}"));
+        let fresh = tmp.path().join(format!("fresh_{name}.png"));
+        let [tx, ty, tz] = target;
+        let [ux, uy, uz] = up;
+        let camera = format!(
+            r#""pos":[0,{y},0],"target":[{tx},{ty},{tz}],"up":[{ux},{uy},{uz}],"fov_deg":{fov}"#
+        );
+        run_json(&format!(
+            r#"{{"op":"shot","model":"{model_s}","renderer":"gpu","format":"png_seq","start_frame":0,"end_frame":1,"width":96,"height":64,"floor":false,"atmosphere":{{"sun_elevation_deg":37,"sun_azimuth_deg":-161,"clouds":false}},"camera":{{{camera}}},"camera_keys":[{{"frame":0,"pos":[0,0,0],"target":[1,0,0]}},{{"frame":1,{camera}}}],"output":"{}"}}"#,
+            dir.to_string_lossy().replace('\\', "\\\\")
+        ));
+        run_json(&format!(
+            r#"{{"op":"shot","model":"{model_s}","renderer":"gpu","frame":0,"width":96,"height":64,"floor":false,"atmosphere":{{"sun_elevation_deg":37,"sun_azimuth_deg":-161,"clouds":false}},"camera":{{{camera}}},"output":"{}"}}"#,
+            fresh.to_string_lossy().replace('\\', "\\\\")
+        ));
+        let actual = decode_png_rgb24(&dir.join("rgb_0001.png"));
+        let expected = decode_png_rgb24(&fresh);
+        let max = actual
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        assert!(
+            max <= 2,
+            "{name}: moving sky differs from a fresh render by {max} RGB levels"
+        );
+    }
+}
+
+#[test]
+fn overhead_sun_haze_matches_cpu_and_gpu() {
+    let tmp = TempDir::new("overhead_sun_haze");
+    let mut bin = Vec::new();
+    let (v, vl) = common::glb::push_f32(
+        &mut bin,
+        &[
+            -7000.0, 0.0, -7000.0, 7000.0, 0.0, -7000.0, 7000.0, 0.0, 7000.0, -7000.0, 0.0, 7000.0,
+        ],
+    );
+    let (i, il) = common::glb::push_u16(&mut bin, &[0, 1, 2, 0, 2, 3]);
+    let gltf = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"material":0}}]}}],"materials":[{{"doubleSided":true,"pbrMetallicRoughness":{{"baseColorFactor":[0,0,0,1],"metallicFactor":0,"roughnessFactor":1}},"emissiveFactor":[0.08,0.08,0.08]}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":{v},"byteLength":{vl}}},{{"buffer":0,"byteOffset":{i},"byteLength":{il}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-7000,0,-7000],"max":[7000,0,7000]}},{{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+        bin.len()
+    );
+    let model = tmp.path().join("ground.glb");
+    fs::write(&model, common::glb::build_glb(&gltf, &bin)).unwrap();
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    if !has_gpu(tmp.path(), &model_s) {
+        eprintln!("GPU unavailable; overhead sun comparison requires hardware");
+        return;
+    }
+    for (name, target, up) in [
+        ("ground", "[0,0,0]", "[0,0,-1]"),
+        ("sky", "[0,12000,-1]", "[0,1,0]"),
+    ] {
+        let render = |renderer: &str| {
+            let out = tmp.path().join(format!("{name}_{renderer}.png"));
+            run_json(&format!(
+                r#"{{"op":"shot","model":"{model_s}","renderer":"{renderer}","frame":0,"width":64,"height":64,"floor":false,"tonemap":false,"background":[0,0,0],"atmosphere":{{"sun_elevation_deg":90,"sun_azimuth_deg":0,"haze_density":0.0001,"height_fog_density":0,"volumetric_scatter":0,"clouds":false}},"camera":{{"pos":[0,12000,0],"target":{target},"up":{up},"fov_deg":45}},"output":"{}"}}"#,
+                out.to_string_lossy().replace('\\', "\\\\")
+            ));
+            decode_png_rgb24(&out)
+        };
+        let cpu = render("cpu");
+        let gpu = render("gpu");
+        if name == "ground" {
+            let i = (32 * 64 + 32) * 3;
+            assert!(
+                cpu[i..i + 3]
+                    .iter()
+                    .zip(&gpu[i..i + 3])
+                    .all(|(&a, &b)| a.abs_diff(b) <= 3),
+                "ground center CPU {:?}, GPU {:?}",
+                &cpu[i..i + 3],
+                &gpu[i..i + 3]
+            );
+        } else {
+            assert!(
+                common::mae_rgb(&cpu[..64 * 16 * 3], &gpu[..64 * 16 * 3]) < 1.0,
+                "sky differs under an overhead sun"
             );
         }
     }

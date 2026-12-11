@@ -514,3 +514,45 @@ fn radial_blur_preserves_inner_radius_and_matches_cpu_gpu() {
         );
     }
 }
+
+#[test]
+fn motion_blur_translation_keeps_infinite_background_sharp() {
+    let tmp = TempDir::new("motion_blur_infinite_background");
+    let model = tmp.path().join("offscreen.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [1000000.0, 0.0, -200000.0],
+        [200000.0, 200000.0, 200000.0],
+        &PbrMat::new("offscreen", [0.5, 0.5, 0.5], 0.0, 0.8),
+    );
+    fs::write(&model, b.build()).unwrap();
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    let gpu = gpu_available(tmp.path(), &model_s);
+    for renderer in ["cpu", "gpu"] {
+        if renderer == "gpu" && !gpu {
+            continue;
+        }
+        let render = |mode: &str, lens: &str| {
+            let out = tmp.path().join(format!("{renderer}_{mode}"));
+            run_json(&format!(
+                r#"{{"op":"shot","model":"{model_s}","renderer":"{renderer}","format":"png_seq","start_frame":0,"end_frame":1,"width":192,"height":108,"floor":false,"tonemap_mode":"hable","background":{{"top":[4,8,18],"bottom":[16,24,42],"horizon":[40,56,82],"horizon_y":0.6,"clouds":0.5,"stars":0.6,"seed":1.2}},"camera_keys":[{{"frame":0,"pos":[-20000,0,0],"target":[-20000,0,-1]}},{{"frame":1,"pos":[0,0,0],"target":[0,0,-1]}}],"lens":{lens},"output":"{}"}}"#,
+                out.to_string_lossy().replace('\\', "\\\\")
+            ));
+            decode_png_rgb24(&out.join("rgb_0001.png"))
+        };
+        let sharp = render("sharp", "{}");
+        for (mode, lens) in [
+            ("camera", r#"{"motion_blur":{"shutter":1}}"#),
+            (
+                "actor",
+                r#"{"motion_blur":{"shutter":1,"actor_velocity":true}}"#,
+            ),
+        ] {
+            assert_eq!(
+                render(mode, lens),
+                sharp,
+                "{renderer} {mode}: translation blurred infinite background"
+            );
+        }
+    }
+}
