@@ -2098,7 +2098,9 @@ mod tests {
                     "camera".into(),
                     "terrain".into(),
                 ]),
-                20_000usize,
+                // shot's result schema carries the growing report set (locomotion, readability,
+                // 6dof, cost, framing-qa); about 46 KB as of 2026-12-11
+                50_000usize,
             ),
             ("batch", None, 120_000usize),
         ] {
