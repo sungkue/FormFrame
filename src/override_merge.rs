@@ -368,7 +368,7 @@ mod tests {
 
     fn shot(extra: &str) -> J {
         parse(
-            format!(r#"{{"op":"shot","model":"m.glb","output":"o.png","bloom":{{"intensity":0.4}}{extra}}}"#)
+            format!(r#"{{"op":"shot","model":"m.glb","output":"o.png","frame":0,"bloom":{{"intensity":0.4}}{extra}}}"#)
                 .as_bytes(),
         )
         .unwrap()
@@ -395,7 +395,7 @@ mod tests {
         assert!(e.contains("camera_keys[0].distance"), "{e}");
         assert!(check_patch(&keyed, &one("camera.yaw_deg", Num(30.)), request).is_ok());
         let lit = shot(
-            r#","frame":0,"exposure":1,
+            r#","exposure":1,
             "point_lights":[{"id":"lamp","pos":[0,1,0],"intensity":2},{"pos":[1,1,0],"intensity":2}],
             "light_keys":[{"frame":0,"exposure":0.5,"point_lights":[{"id":"lamp","intensity":4}]}]"#,
         );
@@ -406,7 +406,7 @@ mod tests {
         assert!(check_patch(&lit, &one("point_lights.1.intensity", Num(1.)), request).is_ok());
         assert!(check_patch(&lit, &one("light_keys.0.exposure", Num(0.4)), request).is_ok());
         // a key after the first rendered frame leaves the static value live until then
-        let later = shot(r#","frame":0,"exposure":1,"light_keys":[{"frame":12,"exposure":0.5}]"#);
+        let later = shot(r#","exposure":1,"light_keys":[{"frame":12,"exposure":0.5}]"#);
         assert!(check_patch(&later, &one("exposure", Num(2.)), request).is_ok());
 
         // an extension passes its own parse, which rules out its own mode conflict

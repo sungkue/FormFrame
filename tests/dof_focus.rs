@@ -193,7 +193,7 @@ fn a_camera_cut_reports_the_frames_left_without_motion_blur() {
             r#"{{"op":"shot","look_preset":"cine_anamorphic","renderer":"cpu","format":"png_seq",
             "start_frame":0,"end_frame":2,"width":64,"height":36,"actors":[{{"model":"box.glb"}}],
             "camera_keys":[{{"frame":0,"yaw_deg":0,"distance":6}},{{"frame":1,"yaw_deg":{yaw},"distance":6}}],
-            "output":"cut_{yaw}.png"}}"#
+            "output":"cut_{yaw}"}}"#
         );
         let r = submit(tmp.path(), &job).unwrap();
         r.get("auto").get("motion_blur_cut_frames").clone()
