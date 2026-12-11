@@ -1028,9 +1028,8 @@ uniform int u_proc_shader; // -1 = none, 0..=11 = procedural
 uniform vec4 u_proc_color; // rgb + has_color(w > 0.5)
 uniform vec4 u_proc_sec_color; // rgb + has_sec(w > 0.5)
 uniform vec4 u_proc_emit; // rgb + has_emit(w > 0.5)
-uniform vec4 u_proc_params0; // (rough/has, metal/has, strength/has, scale)
+uniform vec4 u_proc_params0; // (rough, metal, strength, scale); rough/metal < 0 = keep the material's
 uniform vec4 u_proc_params1; // (sheen, wear, wetness, dado_height)
-uniform ivec4 u_proc_flags; // (has_rough, has_metal, unused, unused)
 
 // Combined NPR uniforms (scene + override)
 uniform int u_npr_ramp; // 0=none, 1=cel, 2=ink
@@ -1557,8 +1556,8 @@ void main() {{
         if (u_proc_color.w > 0.5) surf_base = u_proc_color.rgb;
         if (u_proc_emit.w > 0.5) emit = u_proc_emit.rgb;
         if (u_proc_shader == 4) diel = 0.08;
-        if (u_proc_flags.x != 0) rough = u_proc_params0.x;
-        if (u_proc_flags.y != 0) metal = u_proc_params0.y;
+        if (u_proc_params0.x >= 0.0) rough = u_proc_params0.x;
+        if (u_proc_params0.y >= 0.0) metal = u_proc_params0.y;
         sheen = u_proc_params1.x;
         float strength = u_proc_params0.z;
         float scale = u_proc_params0.w;
@@ -3451,6 +3450,7 @@ uniform sampler3D u_cloud_noise_3d;
 uniform vec3 u_sun_dir;
 uniform vec3 u_sun_color;
 uniform vec3 u_atmo_origin;
+uniform float u_sky_min_el;
 uniform int u_has_clouds;
 uniform vec4 u_cloud_p0; // coverage, erosion, alto, cirrus
 uniform vec4 u_cloud_p1; // storm, shadow_strength, seed, time_offset
@@ -3493,7 +3493,7 @@ float sample_cloud_density(vec3 p, float cov_param, float erosion, float seed, f
 
 void main() {{
     float az = (gl_FragCoord.x / 1024.0 - 0.5) * 6.28318530718;
-    float el = mix(u_atmo_origin.y > 1200.0 ? -1.57079632679 : -0.15, 1.57079632679, gl_FragCoord.y / 512.0);
+    float el = mix(u_sky_min_el, 1.57079632679, gl_FragCoord.y / 512.0);
     float ce = cos(el);
     vec3 rd = normalize(vec3(sin(az) * ce, sin(el), cos(az) * ce));
     vec3 sd = normalize(u_sun_dir);

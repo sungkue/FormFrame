@@ -256,6 +256,16 @@ fn mean_density(a: f32, b: f32, scale: f32) -> f32 {
     }
 }
 
+/// Lowest elevation (radians) the equirect sky covers for an observer at `altitude`: an observer above
+/// the cloud base (1200 m) sees the whole lower hemisphere, one below it only down to -0.15.
+pub(crate) fn sky_min_el(altitude: f32) -> f32 {
+    if altitude > 1200.0 {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        -0.15
+    }
+}
+
 pub(crate) fn density_terms(altitude: f32) -> [f32; 3] {
     let r = 0.35 * (-altitude / 8000.0).exp();
     let m = 0.65 * (-altitude / 1200.0).exp();
@@ -565,11 +575,7 @@ fn composite_clouds(
     let az = rd[0].atan2(rd[2]);
     let el = rd[1].clamp(-1.0, 1.0).asin();
     let gx = ((az / std::f32::consts::TAU + 0.5) * 1024.0).floor() + 0.5;
-    let min_el = if origin[1] > 1200.0 {
-        -std::f32::consts::FRAC_PI_2
-    } else {
-        -0.15
-    };
+    let min_el = sky_min_el(origin[1]);
     let gy = (((el - min_el) / (std::f32::consts::FRAC_PI_2 - min_el)) * 512.0).floor() + 0.5;
     let fract = |v: f32| v - v.floor();
     let ign = fract(52.9829189 * fract(0.06711056 * gx + 0.00583715 * gy));
@@ -671,11 +677,7 @@ pub fn render_sky_hdr_cpu(
             }
             if cos_t > 0.998 {
                 // The GPU samples its equirectangular sky texture bilinearly, including the sun.
-                let min_el = if altitude > 1200.0 {
-                    -std::f32::consts::FRAC_PI_2
-                } else {
-                    -0.15
-                };
+                let min_el = sky_min_el(altitude);
                 let az = rd[0].atan2(rd[2]);
                 let el = rd[1].clamp(-1.0, 1.0).asin();
                 let tx = (az / std::f32::consts::TAU + 0.5) * 1024.0 - 0.5;

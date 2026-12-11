@@ -499,7 +499,7 @@ impl Film {
         };
         let tone = flag(&j["tonemap"], pbr && (lit || advanced.is_some()))?;
         // an extension that draws the background hides the atmosphere sky, so the atmosphere alone does
-        // not turn the tonemap on there (`set_background`)
+        // not turn the tonemap on there (`settle_background`)
         let tone_without_atmosphere = flag(
             &j["tonemap"],
             pbr && (lit || hdr_trigger(j, Some("atmosphere")).is_some()),
@@ -1103,9 +1103,9 @@ impl Film {
         Ok(film)
     }
     /// Reports what this film changes that depends on the renderer and the scene, once per shot on the job
-    /// thread: DOF on the CPU renderer's 3x3 kernel, and an atmosphere whose optical depth
-    /// `(haze_density + height_fog_density) x depth` passes its per-pixel cap of 8 at the far end of the
-    /// views' depth range.
+    /// thread: DOF on the CPU renderer's 3x3 kernel, and an atmosphere whose optical depth can pass its
+    /// per-pixel cap of 8 at the far end of a view's depth range, with haze and fog at their densest
+    /// altitude that view can see (the lower of the eye and world Y=0).
     pub(crate) fn report_scene(&self, gpu: bool, views: &[crate::render_types::View]) {
         use crate::system::adjusted;
         // coverage cuts carry their own aperture (`View::aperture`); the widest one is the kernel's worst case
@@ -1130,8 +1130,16 @@ impl Film {
             );
         }
         if let Some(a) = self.atmosphere {
-            let far = views.iter().map(|v| v.range[1]).fold(0., f64::max);
-            let optical = f64::from(a.haze_density + a.height_fog_density) * far;
+            let optical = views
+                .iter()
+                .map(|v| {
+                    let low = a.observer_altitude(v.eye.1.min(0.));
+                    let haze = a.haze_density * crate::film::atmosphere::density_terms(low)[0];
+                    let fog = a.height_fog_density
+                        * (-(low - a.height_fog_base_y).max(0.) * a.height_fog_falloff).exp();
+                    f64::from(haze + fog) * v.range[1]
+                })
+                .fold(0., f64::max);
             if optical > 8. {
                 adjusted(
                     "atmosphere",
@@ -2121,7 +2129,12 @@ fn apply_motion_blur(
             } else {
                 (cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back) * d0
             };
-            let mut dp = ray + if iz > 0.0 { cur.eye - prev.eye } else { V::default() };
+            let mut dp = ray
+                + if iz > 0.0 {
+                    cur.eye - prev.eye
+                } else {
+                    V::default()
+                };
             if actor_active && iz > 0.0 && i < mask_id.len() {
                 let mid = mask_id[i];
                 if mid > 0 {
