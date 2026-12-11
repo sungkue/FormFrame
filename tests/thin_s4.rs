@@ -51,7 +51,11 @@ fn explicit_camera_drift_follows_fps_like_framing_qa() {
     assert_eq!(shot.len(), 13);
     assert_eq!(shot.len(), qa.len());
     for (f, (s, q)) in shot.iter().zip(&qa).enumerate() {
-        let err = s.iter().zip(q).map(|(a, b)| (a - b).abs()).fold(0., f64::max);
+        let err = s
+            .iter()
+            .zip(q)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f64::max);
         assert!(err < 1e-9, "frame {f}: shot {s:?} vs framing-qa {q:?}");
     }
     assert!(

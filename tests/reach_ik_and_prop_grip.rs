@@ -945,7 +945,10 @@ fn gate_filter_controls() {
     eprintln!("unreachable_deficit_cm = {deficit}");
     assert!(deficit > 0.0);
     // Same clamp through the shared IK report: model units (metres here) and target_reached.
-    assert!((row.get("unreachable_deficit_m").as_f64() * 100. - deficit).abs() < 1e-9, "{row:?}");
+    assert!(
+        (row.get("unreachable_deficit_m").as_f64() * 100. - deficit).abs() < 1e-9,
+        "{row:?}"
+    );
     assert_eq!(row.get("target_reached"), &Val::Bool(false), "{row:?}");
 
     // (b) Source clip with a problem the edit does not own (jitter): plain gate fails on it, the edit's gate passes.
@@ -1213,14 +1216,21 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
     assert_ne!(res.get("gate").get("status").as_str(), "PASS");
     // The suggestion is a clip-edit request path + value: pasting it into reach_ik runs.
     let patch = &res.get("suggested_patches").as_arr()[0];
-    assert_eq!(patch.get("path").as_str(), "reach_ik.0.palm_clearance_cm", "{res:?}");
+    assert_eq!(
+        patch.get("path").as_str(),
+        "reach_ik.0.palm_clearance_cm",
+        "{res:?}"
+    );
     let value = patch.get("value").as_f64();
     assert!(value > 0., "{res:?}");
     delta_edit(
         &src,
         &tmp.path().join("pasted.glb"),
         "Pasted",
-        &reach.replace("\"palm_clearance_cm\":0", &format!("\"palm_clearance_cm\":{value}")),
+        &reach.replace(
+            "\"palm_clearance_cm\":0",
+            &format!("\"palm_clearance_cm\":{value}"),
+        ),
         "",
     );
     assert_eq!(res.get("auto_corrections"), &Val::Null);
@@ -1243,7 +1253,11 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
     assert_eq!(res.get("auto_stop").as_str(), "pass", "{res:?}");
     let steps = res.get("auto_corrections").as_arr();
     assert!((1..=3).contains(&steps.len()));
-    assert_eq!(res.get("auto_best_step").as_f64() as usize, steps.len(), "{res:?}");
+    assert_eq!(
+        res.get("auto_best_step").as_f64() as usize,
+        steps.len(),
+        "{res:?}"
+    );
     assert!(
         steps.last().unwrap().get("entries").as_arr()[0]
             .get("palm_clearance_cm")
@@ -1373,7 +1387,17 @@ fn thin_k1_auto_apply_safe_socket_returns_best_attempt() {
     assert_eq!(res.get("auto_best_step").as_f64(), 0., "{res:?}");
     assert!(res.get("auto_corrections").as_arr().is_empty(), "{res:?}");
     let rejected = res.get("auto_rejected_patches").as_arr();
-    assert_eq!(rejected[0].get("path").as_str(), "reach_ik.0.palm_clearance_cm", "{res:?}");
-    assert!(rejected[0].get("error").as_str().contains("palm_clearance_cm"), "{res:?}");
+    assert_eq!(
+        rejected[0].get("path").as_str(),
+        "reach_ik.0.palm_clearance_cm",
+        "{res:?}"
+    );
+    assert!(
+        rejected[0]
+            .get("error")
+            .as_str()
+            .contains("palm_clearance_cm"),
+        "{res:?}"
+    );
     assert_eq!(res.get("suggested_patches"), &Val::Null, "{res:?}");
 }

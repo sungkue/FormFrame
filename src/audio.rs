@@ -41,7 +41,8 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
     let cap = 60. / (2. * DT);
     if min <= 0. || min >= max || max > cap {
         return fail(&format!(
-            "invalid BPM range: got min_bpm {min}, max_bpm {max}; need 0 < min_bpm < max_bpm <= {}", cap.floor()
+            "invalid BPM range: got min_bpm {min}, max_bpm {max}; need 0 < min_bpm < max_bpm <= {}",
+            cap.floor()
         ));
     }
     let sensitivity = j["sensitivity"].opt_f(1.)?;
@@ -241,7 +242,11 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
     };
     // no tempo found: bpm, beat_period_s and confidence are null, not 0
     let (bpm, beat_period, confidence) = if period > 0. {
-        (sig3(60. / period), ms(period), sig3((winner.1 / norm).clamp(0., 1.)))
+        (
+            sig3(60. / period),
+            ms(period),
+            sig3((winner.1 / norm).clamp(0., 1.)),
+        )
     } else {
         (J::Null, J::Null, J::Null)
     };

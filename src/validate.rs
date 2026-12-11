@@ -1,8 +1,4 @@
-use crate::{
-    R, fail,
-    json::*,
-    ops::CamerasOut,
-};
+use crate::{R, fail, json::*, ops::CamerasOut};
 use std::{collections::BTreeSet, path::Path};
 fn is_type(v: &J, t: &str) -> bool {
     match t {
@@ -69,7 +65,11 @@ fn fields(
         }
     }
     if s["const"] != J::Null && *v != s["const"] {
-        errs.push(format!("{name}: expected {}, got {}", s["const"].dump(), v.got()));
+        errs.push(format!(
+            "{name}: expected {}, got {}",
+            s["const"].dump(),
+            v.got()
+        ));
         return Ok(());
     }
     if !is_type(v, s["type"].s().unwrap_or("")) {
@@ -96,7 +96,11 @@ fn fields(
             (_, Ok(m)) => format!("<= {m}"),
             _ => String::new(),
         };
-        let sep = if low.is_empty() || high.is_empty() { "" } else { " and " };
+        let sep = if low.is_empty() || high.is_empty() {
+            ""
+        } else {
+            " and "
+        };
         errs.push(format!(
             "{name}: value outside documented range: got {n}, expected {low}{sep}{high}"
         ));
@@ -125,7 +129,10 @@ fn fields(
         return Ok(());
     }
     if let Ok(a) = v.items() {
-        let (min, max) = (s["minItems"].opt_u(0)?, s["maxItems"].opt_u(u32::MAX as usize)?);
+        let (min, max) = (
+            s["minItems"].opt_u(0)?,
+            s["maxItems"].opt_u(u32::MAX as usize)?,
+        );
         if a.len() < min || a.len() > max {
             let expected = if min == max {
                 format!("exactly {min}")
@@ -200,7 +207,15 @@ fn fields(
             }
             if *v != J::Null {
                 if *field != J::Null {
-                    fields(v, field, defs, &format!("{name}.{k}"), allow_refs, bound, errs)?;
+                    fields(
+                        v,
+                        field,
+                        defs,
+                        &format!("{name}.{k}"),
+                        allow_refs,
+                        bound,
+                        errs,
+                    )?;
                 } else if s["additionalProperties"].obj().is_ok() {
                     fields(
                         v,
@@ -238,7 +253,9 @@ fn refuse(errs: Vec<String>) -> R<()> {
     }
 }
 fn resolved<'a>(s: &'a J, defs: &'a J) -> &'a J {
-    s["$ref"].s().map_or(s, |k| &defs[k.rsplit('/').next().unwrap_or("")])
+    s["$ref"]
+        .s()
+        .map_or(s, |k| &defs[k.rsplit('/').next().unwrap_or("")])
 }
 /// `s` documents the value's JSON type (through `$ref`, nested `oneOf`, `enum` and `const`); an
 /// option with none of these only adds rules such as `required` to the same value.
@@ -271,11 +288,24 @@ fn shape(s: &J, defs: &J) -> String {
 /// No `oneOf` option took the value. The options of the value's own type are the shapes it was
 /// written for; an object picks the one declaring most of its keys. One such shape: its own errors
 /// (path, unknown key, range). Several: each of their errors. None: the documented shapes.
-fn one_of_error(v: &J, tried: Vec<(&J, Vec<String>)>, defs: &J, name: &str, errs: &mut Vec<String>) {
-    let typed: Vec<_> = tried.iter().filter(|(a, _)| takes_type(v, a, defs)).collect();
+fn one_of_error(
+    v: &J,
+    tried: Vec<(&J, Vec<String>)>,
+    defs: &J,
+    name: &str,
+    errs: &mut Vec<String>,
+) {
+    let typed: Vec<_> = tried
+        .iter()
+        .filter(|(a, _)| takes_type(v, a, defs))
+        .collect();
     if typed.is_empty() {
         let shapes: Vec<String> = tried.iter().map(|(a, _)| shape(a, defs)).collect();
-        errs.push(format!("{name}: expected {}, got {}", shapes.join(" or "), v.got()));
+        errs.push(format!(
+            "{name}: expected {}, got {}",
+            shapes.join(" or "),
+            v.got()
+        ));
         return;
     }
     let declared = |a: &J| {
@@ -286,8 +316,11 @@ fn one_of_error(v: &J, tried: Vec<(&J, Vec<String>)>, defs: &J, name: &str, errs
         })
     };
     let best = typed.iter().map(|(a, _)| declared(a)).max().unwrap_or(0);
-    let mut why: Vec<&Vec<String>> =
-        typed.iter().filter(|(a, _)| declared(a) == best).map(|(_, e)| e).collect();
+    let mut why: Vec<&Vec<String>> = typed
+        .iter()
+        .filter(|(a, _)| declared(a) == best)
+        .map(|(_, e)| e)
+        .collect();
     why.dedup();
     match why.as_slice() {
         [one] => errs.extend(one.iter().cloned()),
@@ -568,10 +601,22 @@ pub fn request_template(j: &J) -> R<()> {
 pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
     let defs = &crate::discovery::schema()["$defs"];
     let spec = &defs[format!("op_{op}").as_str()]["properties"][field];
-    match spec["oneOf"].list()?.iter().find(|s| s["type"] != st("string")) {
+    match spec["oneOf"]
+        .list()?
+        .iter()
+        .find(|s| s["type"] != st("string"))
+    {
         Some(inline) => {
             let mut errs = Vec::new();
-            fields(v, inline, defs, &format!("{op}.{field}"), false, &mut false, &mut errs)?;
+            fields(
+                v,
+                inline,
+                defs,
+                &format!("{op}.{field}"),
+                false,
+                &mut false,
+                &mut errs,
+            )?;
             refuse(errs)
         }
         None => Ok(()),
@@ -655,7 +700,12 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                 })
                 .unwrap_or_default();
             let mut msg = format!("{op}: unknown field '{k}'");
-            msg.push_str(&crate::discovery::field_hint_text(k, spec, &schema["$defs"], ""));
+            msg.push_str(&crate::discovery::field_hint_text(
+                k,
+                spec,
+                &schema["$defs"],
+                "",
+            ));
             let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
             if !preview.is_empty() {
                 msg.push_str(&format!(
@@ -671,7 +721,10 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     refuse(errs)?;
     output_extension(
         op,
-        found.as_ref().and_then(|o| o.batch_product(&j["mode"])).map(|p| p.1),
+        found
+            .as_ref()
+            .and_then(|o| o.batch_product(&j["mode"]))
+            .map(|p| p.1),
         j,
     )?;
     collect_input_paths(j)?;
@@ -993,7 +1046,9 @@ pub const MAX_FRAMES: usize = 36_000;
 /// (shot/views.rs `Views`), and one simulation time per frame from 0 (shot/world.rs `sim_times`).
 pub(crate) fn frame_span(what: &str, start: usize, end: usize) -> R<()> {
     if end < start {
-        return fail(&format!("{what}: end_frame {end} is before start_frame {start}"));
+        return fail(&format!(
+            "{what}: end_frame {end} is before start_frame {start}"
+        ));
     }
     if end - start > MAX_FRAMES {
         use crate::{framing::FrameCameraSample, render_types::View};
@@ -1015,8 +1070,14 @@ pub(crate) fn frame_span(what: &str, start: usize, end: usize) -> R<()> {
 pub(crate) fn mp4_even(w: usize, h: usize) -> R<()> {
     for (side, v) in [("width", w), ("height", h)] {
         if v % 2 != 0 {
-            let fix = if v > 1 { format!("{} or {}", v - 1, v + 1) } else { "2".into() };
-            return fail(&format!("MP4 needs even dimensions: {side} {v} is odd; use {fix}"));
+            let fix = if v > 1 {
+                format!("{} or {}", v - 1, v + 1)
+            } else {
+                "2".into()
+            };
+            return fail(&format!(
+                "MP4 needs even dimensions: {side} {v} is odd; use {fix}"
+            ));
         }
     }
     Ok(())
@@ -1053,7 +1114,12 @@ pub fn texture_limit(limit: usize) -> R<()> {
         return fail("texture_max: got 0, expected >= 1 px");
     }
     let held = format!("one {limit} x {limit} RGBA texture at 4 B/px");
-    fits_memory("texture_max", &held, (limit as f64).powi(2) * 4., "lower texture_max")
+    fits_memory(
+        "texture_max",
+        &held,
+        (limit as f64).powi(2) * 4.,
+        "lower texture_max",
+    )
 }
 /// Tile side of start/sheet/compare/trails (default 512; the schema holds the 32 px floor). One
 /// size x size tile keeps 12 B/px of render buffers (render.rs `workspace`, without the model's
@@ -1061,7 +1127,12 @@ pub fn texture_limit(limit: usize) -> R<()> {
 pub fn render_size(j: &J) -> R<usize> {
     let s = j["size"].opt_u(512)?;
     let held = format!("a {s} x {s} tile at 12 B/px");
-    fits_memory(&format!("{}.size", j["op"].s()?), &held, (s as f64).powi(2) * 12., "lower size")?;
+    fits_memory(
+        &format!("{}.size", j["op"].s()?),
+        &held,
+        (s as f64).powi(2) * 12.,
+        "lower size",
+    )?;
     Ok(s)
 }
 
@@ -1180,9 +1251,18 @@ mod tests {
             (r#","output":"s1.png""#, r#"add "frame": N"#),
             (r#","output":"s1.mp4","frame":3"#, "must end in .png"),
             (r#","output":"s1.glb""#, "must end in .mp4"),
-            (r#","output":"seq.png","format":"png_seq""#, "drop the extension"),
-            (r#","output":"s1.png","frame":0,"format":"png_seq""#, "remove \"format\""),
-            (r#","output":"s1.mp4","frame":0,"format":"mp4""#, "remove \"format\""),
+            (
+                r#","output":"seq.png","format":"png_seq""#,
+                "drop the extension",
+            ),
+            (
+                r#","output":"s1.png","frame":0,"format":"png_seq""#,
+                "remove \"format\"",
+            ),
+            (
+                r#","output":"s1.mp4","frame":0,"format":"mp4""#,
+                "remove \"format\"",
+            ),
         ] {
             let err = request(&shot(extra)).unwrap_err().to_string();
             assert!(err.contains(needle), "{extra}: {err}");
@@ -1212,7 +1292,10 @@ mod tests {
             assert!(request(&shot(&extra)).is_ok(), "{field}");
         }
         let err = request(&shot(r#","passes":[]"#)).unwrap_err().to_string();
-        assert!(err.contains("state_out") && err.contains("framing_qa"), "{err}");
+        assert!(
+            err.contains("state_out") && err.contains("framing_qa"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1246,15 +1329,26 @@ mod tests {
             request_template(&j)
         };
         for (extra, needle) in [
-            (r#"{"bake_physics":{"cloth_sway":{"material":"m","SkirtHZ":3}}}"#, "'SkirtHz'"),
-            (r#"{"layer":{"clip":"Idle","bones":["chest"],"weigth":0.3}}"#, "'weight'"),
-            (r#"{"deltas":[{"bone":"a","from_frame":0,"to_frame":3,"ease_in":5}]}"#, "'ease_in_f'"),
+            (
+                r#"{"bake_physics":{"cloth_sway":{"material":"m","SkirtHZ":3}}}"#,
+                "'SkirtHz'",
+            ),
+            (
+                r#"{"layer":{"clip":"Idle","bones":["chest"],"weigth":0.3}}"#,
+                "'weight'",
+            ),
+            (
+                r#"{"deltas":[{"bone":"a","from_frame":0,"to_frame":3,"ease_in":5}]}"#,
+                "'ease_in_f'",
+            ),
         ] {
             let err = clip_edit(extra).unwrap_err().to_string();
             assert!(err.contains(needle), "{extra}: {err}");
         }
         // the physics reader takes both spellings of every spring_chains key, in shot and clip-edit
-        assert!(clip_edit(r#"{"bake_physics":{"spring_chains":[{"bones":["a"],"Hz":3}]}}"#).is_ok());
+        assert!(
+            clip_edit(r#"{"bake_physics":{"spring_chains":[{"bones":["a"],"Hz":3}]}}"#).is_ok()
+        );
         assert!(
             clip_edit(r#"{"bake_physics":{"spring_chains":[{"Bones":["a"],"hz":9}]}}"#).is_ok()
         );
@@ -1269,7 +1363,10 @@ mod tests {
             request(&parse(job.as_bytes()).unwrap())
         };
         let err = score(r#"{"allow_fal":true}"#).unwrap_err().to_string();
-        assert!(err.contains("unknown field 'allow_fal'") && err.contains("'allow_fall'"), "{err}");
+        assert!(
+            err.contains("unknown field 'allow_fal'") && err.contains("'allow_fall'"),
+            "{err}"
+        );
         // keys the score and retarget readers take from config
         assert!(score(r#"{"humanoid_rig":{"pelvis":"Hips"},"chains":[{"bones":["a"]}]}"#).is_ok());
         assert!(score(r#""qa.json""#).is_ok());
@@ -1284,16 +1381,28 @@ mod tests {
         };
         // false | $ref to a number-or-object oneOf: the object's own range error
         let e = err(r#""vignette":{"strength":9}"#);
-        assert!(e.contains("shot.vignette.strength") && e.contains("<= 1"), "{e}");
+        assert!(
+            e.contains("shot.vignette.strength") && e.contains("<= 1"),
+            "{e}"
+        );
         let e = err(r#""vignette":"x""#);
-        assert!(e.contains("shot.vignette: expected false or number or object, got string"), "{e}");
+        assert!(
+            e.contains("shot.vignette: expected false or number or object, got string"),
+            "{e}"
+        );
         // two object shapes: the one declaring the keys given
         let e = err(r#""background":{"top":[1,2,3],"bottom":[1,2,3],"bogus":1}"#);
         assert!(e.contains("shot.background: unknown field 'bogus'"), "{e}");
         let e = err(r#""volumetric_scale":"fast""#);
-        assert!(e.contains("shot.volumetric_scale") && e.contains(r#""auto""#), "{e}");
+        assert!(
+            e.contains("shot.volumetric_scale") && e.contains(r#""auto""#),
+            "{e}"
+        );
         let e = err(r#""follow_actor":{"actor":0,"fov_deg":179}"#);
-        assert!(e.contains("shot.follow_actor.fov_deg") && e.contains("< 179"), "{e}");
+        assert!(
+            e.contains("shot.follow_actor.fov_deg") && e.contains("< 179"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -1325,12 +1434,16 @@ mod tests {
 
     #[test]
     fn unknown_fields_point_at_the_field_meant() {
-        let e = request(&shot(r#","output":"a.png","frame":0,"radial_blur":{"strength":0.2}"#))
-            .unwrap_err()
-            .to_string();
+        let e = request(&shot(
+            r#","output":"a.png","frame":0,"radial_blur":{"strength":0.2}"#,
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("did you mean 'lens.radial_blur'?"), "{e}");
         let edit = r#"{"op":"edit","clips":[{"video":"a.mp4"}],"output":"o.mp4","event_sfx":[]}"#;
-        let e = request(&parse(edit.as_bytes()).unwrap()).unwrap_err().to_string();
+        let e = request(&parse(edit.as_bytes()).unwrap())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("did you mean 'event_audio'?"), "{e}");
     }
 

@@ -15,7 +15,11 @@ fn capped(field: &str, cap: f64, why: &str) {
 
 /// A requested pass this CPU path skips for the view: reported, then nothing is drawn.
 fn skipped(field: &str, strength: f64, ortho: bool) {
-    let why = if ortho { "unsupported_orthographic" } else { "unsupported_non_pbr" };
+    let why = if ortho {
+        "unsupported_orthographic"
+    } else {
+        "unsupported_non_pbr"
+    };
     crate::system::adjusted(field, J::Num(strength), J::Null, why);
 }
 

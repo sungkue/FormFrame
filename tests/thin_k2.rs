@@ -161,7 +161,11 @@ fn retarget_reports_its_smoothing_sigma_and_look_at_its_clamped_frames() {
         Some(1),
         r#"{"op":"retarget","model":"rigged.glb","tracks":"tracks.json","clip":"Step","output":"off.glb","fps":30,"rotation_sigma":0}"#,
     );
-    assert_eq!(off.get("result").get("rotation_sigma").as_f64(), 0.0, "{off:?}");
+    assert_eq!(
+        off.get("result").get("rotation_sigma").as_f64(),
+        0.0,
+        "{off:?}"
+    );
     assert!(adjusted(&off, "rotation_sigma").is_none(), "{off:?}");
 
     // a target straight above the head asks for ~90 deg pitch, past the default 35 deg, on every frame
@@ -172,8 +176,15 @@ fn retarget_reports_its_smoothing_sigma_and_look_at_its_clamped_frames() {
     );
     let row = adjusted(&look, "look_at.max_pitch_deg").unwrap_or_else(|| panic!("{look:?}"));
     assert_eq!(row.get("used").as_f64(), 35.0, "{row:?}");
-    assert_eq!(row.get("got").get("frames").as_str(), format!("0-{}", frames - 1), "{row:?}");
-    assert!(row.get("got").get("max_requested_deg").as_f64() > 80.0, "{row:?}");
+    assert_eq!(
+        row.get("got").get("frames").as_str(),
+        format!("0-{}", frames - 1),
+        "{row:?}"
+    );
+    assert!(
+        row.get("got").get("max_requested_deg").as_f64() > 80.0,
+        "{row:?}"
+    );
 }
 
 #[test]

@@ -357,7 +357,9 @@ pub(crate) fn follow_track(moves: &[CameraMove], path: &[V], start: usize, fps: 
     let at = |f: f64| (f - start as f64).round().clamp(0., last as f64) as i64;
     let (s, e) = (at(m.frames[0]), at(m.frames[1]));
     let base = smooth(s);
-    (0..=last as i64).map(|i| smooth(i.clamp(s, e)) - base).collect()
+    (0..=last as i64)
+        .map(|i| smooth(i.clamp(s, e)) - base)
+        .collect()
 }
 
 /// 1D gradient noise in -1..1 (the `handheld_drift` noise).
@@ -579,7 +581,10 @@ mod tests {
         // away from the shot ends the window sees no clamped samples: the walk exactly, the sway gone
         for f in 40..=70 {
             let d = track[f] - track[40];
-            assert!((d.2 - 1.5 * (f - 40) as f64 / 30.).abs() < 1e-9, "f{f}: {d:?}");
+            assert!(
+                (d.2 - 1.5 * (f - 40) as f64 / 30.).abs() < 1e-9,
+                "f{f}: {d:?}"
+            );
             assert!(d.0.abs() < 1e-9, "sway left in f{f}: {d:?}");
         }
         assert_eq!(track[110].a(), track[100].a(), "held after the move");

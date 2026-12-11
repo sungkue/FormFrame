@@ -175,7 +175,13 @@ fn spawn_shapes_and_prewarm_place_births() {
     };
     let point = row(r#","pos":[0,1,0]"#, 2);
     let sphere = row(r#","pos":[0,1,0],"spawn":{"shape":"sphere","radius":1}"#, 2);
-    let side = |r: &Val| r.get("box_m").as_arr().iter().map(Val::as_f64).fold(0., f64::max);
+    let side = |r: &Val| {
+        r.get("box_m")
+            .as_arr()
+            .iter()
+            .map(Val::as_f64)
+            .fold(0., f64::max)
+    };
     assert!(side(&point) < 0.1, "{point:?}");
     // a radius-1 sphere of births spans more than 1.2 m on its widest side
     assert!(side(&sphere) > 1.2, "{sphere:?}");
@@ -236,7 +242,12 @@ fn result_rows_report_contact_speed_and_model_size() {
     assert!((0.25..0.5).contains(&model_m), "{mesh:?}");
     let sides = mesh.get("box_m").as_arr();
     // the old diagonal bound 0.5 * 0.1 * 1.4 m, as the side of a cube
-    assert!(sides.iter().all(|x| x.as_f64() >= 0.5 * 0.1 * 1.4 / 3f64.sqrt() - 1e-3), "{mesh:?}");
+    assert!(
+        sides
+            .iter()
+            .all(|x| x.as_f64() >= 0.5 * 0.1 * 1.4 / 3f64.sqrt() - 1e-3),
+        "{mesh:?}"
+    );
     for r in rows {
         assert!(r.get("y_min").as_f64() <= r.get("y_max").as_f64(), "{r:?}");
     }

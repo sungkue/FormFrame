@@ -16,10 +16,18 @@ fn report(solver: &str, block: &str) -> Val {
         r#"{{"op":"shot","passes":[],"trajectory_out":"t.json","fps":24,"start_frame":0,"end_frame":48,
         "actors":[{{"model":"walk.gltf","{solver}":{block}}}]}}"#
     );
-    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(&job), Some(tmp.path()));
+    let out = run_cli(
+        &["submit", "--standalone", "--json", "-"],
+        Some(&job),
+        Some(tmp.path()),
+    );
     let reply = parse_json(&String::from_utf8_lossy(&out.stdout));
     assert!(out.status.success(), "{reply:?}");
-    reply.get("result").get(&format!("{solver}_report")).as_arr()[0].clone()
+    reply
+        .get("result")
+        .get(&format!("{solver}_report"))
+        .as_arr()[0]
+        .clone()
 }
 
 /// (min_deg, min_t_s, max_deg, max_t_s) of one rot_deg axis.
@@ -44,12 +52,18 @@ fn a_free_spin_reports_its_yaw_sweep_and_rate() {
     let att = r.get("attitude");
     let y = axis(att, "y");
     assert!(y[0].abs() < 0.05 && y[1] < 0.05, "{att:?}");
-    assert!((y[2] - 60.).abs() < 0.1 && (y[3] - 2.).abs() < 0.02, "{att:?}");
+    assert!(
+        (y[2] - 60.).abs() < 0.1 && (y[3] - 2.).abs() < 0.02,
+        "{att:?}"
+    );
     for a in ["x", "z"] {
         let v = axis(att, a);
         assert!(v[0].abs() < 0.05 && v[2].abs() < 0.05, "{a}: {att:?}");
     }
-    assert!((att.get("peak_rate_deg_s").as_f64() - 30.).abs() < 0.1, "{att:?}");
+    assert!(
+        (att.get("peak_rate_deg_s").as_f64() - 30.).abs() < 0.1,
+        "{att:?}"
+    );
 }
 
 #[test]
@@ -81,6 +95,9 @@ fn a_flight_report_carries_the_attitude_too() {
     );
     let att = r.get("attitude");
     let z = axis(att, "z");
-    assert!((z[0] + 90.).abs() < 0.05 && (z[2] + 90.).abs() < 0.05, "{att:?}");
+    assert!(
+        (z[0] + 90.).abs() < 0.05 && (z[2] + 90.).abs() < 0.05,
+        "{att:?}"
+    );
     assert!(att.get("peak_rate_deg_s").as_f64() < 0.05, "{att:?}");
 }

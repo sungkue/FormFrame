@@ -60,7 +60,11 @@ fn fluid_shot(dir: &Path, out: &str, start: usize, fluid: bool) {
             r#"{{"op":"shot","model":"box.glb","renderer":"cpu","width":32,"height":32,"fps":24,
             "start_frame":{start},"end_frame":16,"format":"png_seq","passes":["rgb"],"output":"{out}",
             "camera":{{"pos":[0,3,3],"target":[0,0,0.4]}}{}}}"#,
-            if fluid { format!(",{FLUID}") } else { String::new() }
+            if fluid {
+                format!(",{FLUID}")
+            } else {
+                String::new()
+            }
         ),
     );
 }
@@ -104,8 +108,14 @@ fn fluid_floors_are_reported_in_adjusted() {
             .unwrap_or_else(|| panic!("no adjusted row for {field}: {rows:?}"))
     };
     let radius = row("vfx_fluid_2d.0.vents.0.radius");
-    assert!((radius.get("got").as_f64() - 0.01).abs() < 1e-12, "{radius:?}");
-    assert!((radius.get("used").as_f64() - 0.02).abs() < 1e-12, "{radius:?}");
+    assert!(
+        (radius.get("got").as_f64() - 0.01).abs() < 1e-12,
+        "{radius:?}"
+    );
+    assert!(
+        (radius.get("used").as_f64() - 0.02).abs() < 1e-12,
+        "{radius:?}"
+    );
     assert_eq!(radius.get("why").as_str(), "below_minimum");
     // the default cap changes no value the request gave: no row
     assert!(

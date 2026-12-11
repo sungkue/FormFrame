@@ -453,7 +453,10 @@ impl Views {
             let mut moves = super::camera_moves::parse_moves(&j["camera"]["move"], start, end)?;
             // the followed actor (the first auto subject, else camera.subject_actor): its floor path, pelvis else
             // placement, frames start..=end; only an auto camera or a follow move reads it
-            let lead = framed.first().copied().or((!actors.is_empty()).then_some(subj_idx));
+            let lead = framed
+                .first()
+                .copied()
+                .or((!actors.is_empty()).then_some(subj_idx));
             let path: Vec<V> = match lead {
                 Some(s)
                     if !framed.is_empty() || moves.iter().any(|m| m.kind == MoveKind::Follow) =>
@@ -475,7 +478,13 @@ impl Views {
             if let ([s0, ..], true) = (framed.as_slice(), moves.is_empty()) {
                 let travel = path.iter().map(|p| (*p - path[0]).len()).fold(0., f64::max);
                 let (lo, hi) = scene.actor_bounds[*s0];
-                moves.extend(default_move(travel, (hi.1 - lo.1).max(0.25), start, end, fps));
+                moves.extend(default_move(
+                    travel,
+                    (hi.1 - lo.1).max(0.25),
+                    start,
+                    end,
+                    fps,
+                ));
             }
             let track = follow_track(&moves, &path, start, fps);
             let fr = if framed.is_empty() {
@@ -493,10 +502,19 @@ impl Views {
                             let off = track.get(f - start).copied().unwrap_or_default();
                             [lo - off, hi - off]
                         });
-                        let (lo, hi) = crate::coverage::hull(corners).unwrap_or(scene.actor_bounds[s]);
+                        let (lo, hi) =
+                            crate::coverage::hull(corners).unwrap_or(scene.actor_bounds[s]);
                         let (w, place) = pose(s, start);
                         let a = &actors[s];
-                        SubjectFrame::from_actor(&a.model, &a.timeline.body, &w, place, lo, hi, None)
+                        SubjectFrame::from_actor(
+                            &a.model,
+                            &a.timeline.body,
+                            &w,
+                            place,
+                            lo,
+                            hi,
+                            None,
+                        )
                     })
                     .collect();
                 let aspect = sw.max(1) as f64 / sh.max(1) as f64;

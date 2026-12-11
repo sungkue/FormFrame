@@ -884,8 +884,7 @@ impl Targets {
         gl.check_framebuffer()?;
 
         let local_shadow_size = local_sz.max(64);
-        let (local_shadow_fbo, local_shadow_tex) =
-            Self::local_shadow_array(gl, local_shadow_size)?;
+        let (local_shadow_fbo, local_shadow_tex) = Self::local_shadow_array(gl, local_shadow_size)?;
 
         gl.bind_framebuffer(0);
         Ok(Self {
@@ -967,7 +966,11 @@ impl Targets {
         let (fbo, tex) = Self::local_shadow_array(gl, size)?;
         gl.delete_framebuffer(self.local_shadow_fbo);
         gl.delete_texture(self.local_shadow_tex);
-        (self.local_shadow_fbo, self.local_shadow_tex, self.local_shadow_size) = (fbo, tex, size);
+        (
+            self.local_shadow_fbo,
+            self.local_shadow_tex,
+            self.local_shadow_size,
+        ) = (fbo, tex, size);
         gl.bind_framebuffer(0);
         Ok(())
     }

@@ -336,10 +336,7 @@ pub(super) fn contact_issues(
 /// The measurement a failed grip check failed on, its value, the check's own bound for it and the
 /// fix hint: palm_clearance_cm_delta + lifts a buried palm out of the surface, - closes an air
 /// gap; a pure rotation error gets none.
-fn grip_failure(
-    g: &GripConstraintSummary,
-    spec: &GripSpec,
-) -> (&'static str, f64, f64, Option<J>) {
+fn grip_failure(g: &GripConstraintSummary, spec: &GripSpec) -> (&'static str, f64, f64, Option<J>) {
     let (metric, val) =
         if g.failed_pen && (!g.failed_dist || g.max_penetration_cm >= g.max_drift_cm) {
             ("grip_penetration_cm", g.max_penetration_cm)
@@ -350,9 +347,12 @@ fn grip_failure(
         };
     let bound = match (&spec.mode, metric) {
         (_, "grip_angle_deg") => spec.max_angle_deg,
-        (GripMode::SurfaceContact { max_penetration_cm, .. }, "grip_penetration_cm") => {
-            *max_penetration_cm
-        }
+        (
+            GripMode::SurfaceContact {
+                max_penetration_cm, ..
+            },
+            "grip_penetration_cm",
+        ) => *max_penetration_cm,
         (GripMode::SurfaceContact { max_gap_cm, .. }, _) => *max_gap_cm,
         _ => spec.max_distance_cm,
     };
@@ -373,7 +373,10 @@ fn grip_failure(
 /// (0 when nothing was detected): fall = peak spine tilt deg over fall frames, popping = peak step
 /// deg over popping spans, floating = lowest clearance cm over floating frames, com_drift = largest
 /// support margin cm over drift spans.
-pub(super) fn kinetic_peaks(kin: &crate::dynamics::kinetics::KineticsReport, metrics: &mut Metrics) {
+pub(super) fn kinetic_peaks(
+    kin: &crate::dynamics::kinetics::KineticsReport,
+    metrics: &mut Metrics,
+) {
     fn peak(rows: impl Iterator<Item = (f64, usize)>) -> Peak {
         let mut p = Peak::default();
         for (v, f) in rows {
@@ -381,21 +384,34 @@ pub(super) fn kinetic_peaks(kin: &crate::dynamics::kinetics::KineticsReport, met
         }
         p
     }
-    metrics.set("fall", peak(kin.fall_frames.iter().map(|&(f, tilt, _)| (tilt, f))));
+    metrics.set(
+        "fall",
+        peak(kin.fall_frames.iter().map(|&(f, tilt, _)| (tilt, f))),
+    );
     metrics.set(
         "popping",
-        peak(kin.popping_spans.iter().map(|s| (s.peak_delta_deg, s.peak_frame))),
+        peak(
+            kin.popping_spans
+                .iter()
+                .map(|s| (s.peak_delta_deg, s.peak_frame)),
+        ),
     );
     metrics.set(
         "floating",
-        kin.floating_frames.first().map_or(Peak::default(), |&f| Peak {
-            value: kin.min_floating_clearance_m * 100.0,
-            frame: f,
-        }),
+        kin.floating_frames
+            .first()
+            .map_or(Peak::default(), |&f| Peak {
+                value: kin.min_floating_clearance_m * 100.0,
+                frame: f,
+            }),
     );
     metrics.set(
         "com_drift",
-        peak(kin.drift_spans.iter().map(|s| (s.max_margin_m * 100.0, s.peak_frame))),
+        peak(
+            kin.drift_spans
+                .iter()
+                .map(|s| (s.max_margin_m * 100.0, s.peak_frame)),
+        ),
     );
 }
 
@@ -660,14 +676,20 @@ pub(super) fn wants_framing_qa(j: &J) -> bool {
 
 /// The gate report's failures of a framing-qa run in gate mode, as score issues.
 pub(super) fn framing_issues(fqa: &J, issues: &mut Vec<GateIssue>) {
-    let failed = fqa["status"].s().is_ok_and(|s| s.eq_ignore_ascii_case("fail"));
+    let failed = fqa["status"]
+        .s()
+        .is_ok_and(|s| s.eq_ignore_ascii_case("fail"));
     for item in fqa["failures"].list().unwrap_or(&[]) {
         let max_val = item["max_val"].f().unwrap_or(0.0);
         let pk_f = item["peak_frame"].u().unwrap_or(0);
         issues.push(GateIssue::target(
             item["metric"].s().unwrap_or("framing"),
             item["target"].s().unwrap_or("camera"),
-            if failed { 50.0 + max_val } else { 10.0 + max_val },
+            if failed {
+                50.0 + max_val
+            } else {
+                10.0 + max_val
+            },
             max_val,
             pk_f,
             vec![pk_f],
@@ -782,7 +804,10 @@ pub(super) fn advisory_report(j: &J, s: &Setup, a: Advisory) -> R<J> {
             .suggested_patches
             .into_iter()
             .filter(|(metric, _)| {
-                !matches!(results[*metric]["status"].s(), Ok("pass" | "not_applicable"))
+                !matches!(
+                    results[*metric]["status"].s(),
+                    Ok("pass" | "not_applicable")
+                )
             })
             .map(|(_, p)| p),
     );

@@ -178,7 +178,11 @@ fn gpu_resident_assets_of_new_files_do_not_outlive_a_zero_budget() {
         };
         let list = daemon.submit(r#"{"op":"job-list"}"#);
         let budgets = list.get("result").get("cache");
-        assert_eq!(*budgets.get("gpu_resident_budget_bytes"), Val::Null, "0 is left out");
+        assert_eq!(
+            *budgets.get("gpu_resident_budget_bytes"),
+            Val::Null,
+            "0 is left out"
+        );
         // every upload is freed when its shot ends, so nothing stays resident
         assert_eq!(n("gpu_resident_entries"), 0.0, "{cache:?}");
         assert_eq!(n("gpu_resident_bytes"), 0.0, "{cache:?}");

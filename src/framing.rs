@@ -38,10 +38,15 @@ impl LandmarkRole {
     }
 
     fn parse(bone: &str, s: &str) -> R<Self> {
-        Self::ALL.into_iter().find(|r| r.as_str() == s).ok_or_else(|| {
-            format!("bone_roles.{bone}: got {s:?}; accepted: head, hand, foot, weapon_tip, body")
+        Self::ALL
+            .into_iter()
+            .find(|r| r.as_str() == s)
+            .ok_or_else(|| {
+                format!(
+                    "bone_roles.{bone}: got {s:?}; accepted: head, hand, foot, weapon_tip, body"
+                )
                 .into()
-        })
+            })
     }
 
     /// Role from the words of the bone name (see `name_words`): a word matches an entry whole, as a

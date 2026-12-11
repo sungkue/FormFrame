@@ -1540,8 +1540,10 @@ mod tests {
             let cfgs = FluidSystem::parse(&j, &|_, _| Ok(None)).unwrap();
             let clock = Clock::new(&J::Null).unwrap();
             let mut b = 128 << 20;
-            FluidSystem::simulate(cfgs, start, 8, 30.0, &clock, &mut b, |_, _, _, _| V::default())
-                .unwrap()
+            FluidSystem::simulate(cfgs, start, 8, 30.0, &clock, &mut b, |_, _, _, _| {
+                V::default()
+            })
+            .unwrap()
         };
         let (full, part) = (run(0), run(5));
         assert_eq!(part.layers[0].frames.len(), 4);

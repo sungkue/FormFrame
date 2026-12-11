@@ -71,16 +71,22 @@ fn polishing_a_uv_mesh_reports_the_dropped_attribute() {
         path(&output)
     ));
     // one row on the request field the data came from, counting the primitives that lost it
-    let row = adjusted_row(&x, "model")
-        .unwrap_or_else(|| panic!("TEXCOORD_0 drop not reported: {x:?}"));
-    assert_eq!(row["got"]["attributes"]["TEXCOORD_0"], J::Num(1.0), "{row:?}");
+    let row =
+        adjusted_row(&x, "model").unwrap_or_else(|| panic!("TEXCOORD_0 drop not reported: {x:?}"));
+    assert_eq!(
+        row["got"]["attributes"]["TEXCOORD_0"],
+        J::Num(1.0),
+        "{row:?}"
+    );
     assert_eq!(row["got"]["targets"], J::Null, "{row:?}");
     assert_eq!(row["used"], J::Null);
     assert_eq!(row["why"], J::Str("dropped_by_remesh".into()));
     // No style or stage was asked for, so no verdict.
     assert_eq!(x["result"]["passed"], J::Null, "{x:?}");
     let m = Model::load(&output).unwrap();
-    let prim = &m.doc["meshes"].items().unwrap()[0]["primitives"].items().unwrap()[0];
+    let prim = &m.doc["meshes"].items().unwrap()[0]["primitives"]
+        .items()
+        .unwrap()[0];
     assert_eq!(prim["attributes"]["TEXCOORD_0"], J::Null);
 }
 
@@ -105,7 +111,10 @@ fn radius_over_the_edge_span_cap_reports_the_applied_radius() {
     );
     for key in ["bevel_radius_applied_min", "bevel_radius_applied_mean"] {
         assert!((r[key].f().unwrap() - 0.1).abs() < 1e-9, "{key}: {r:?}");
-        assert!((part[key].f().unwrap() - 0.1).abs() < 1e-9, "{key}: {part:?}");
+        assert!(
+            (part[key].f().unwrap() - 0.1).abs() < 1e-9,
+            "{key}: {part:?}"
+        );
     }
     assert_eq!(part["bevel_radius"].f().unwrap(), 0.5);
     let row = adjusted_row(&x, "bevel_radius")
@@ -144,7 +153,8 @@ fn values_past_the_old_caps_run() {
     // Whatever ran is what the result names; a fallback is listed in adjusted.
     assert_eq!(x["result"]["mode"], part["algorithm"], "{x:?}");
     if part["algorithm"] != J::Str("edge_bevel".into()) {
-        let row = adjusted_row(&x, "mode").unwrap_or_else(|| panic!("fallback not reported: {x:?}"));
+        let row =
+            adjusted_row(&x, "mode").unwrap_or_else(|| panic!("fallback not reported: {x:?}"));
         assert_eq!(row["why"], J::Str("edge_bevel_failed".into()), "{x:?}");
     }
     assert!(x["result"]["faces_after"].u().unwrap() > 12, "{x:?}");
@@ -171,11 +181,16 @@ fn sdf_grid_at_an_old_resolution_over_the_budget_is_cropped_and_runs() {
     );
     let x = formframe::parse(&o.stdout).unwrap();
     assert!(o.status.success(), "{x:?}");
-    let row = adjusted_row(&x, "bevel_radius")
-        .unwrap_or_else(|| panic!("crop not reported: {x:?}"));
+    let row =
+        adjusted_row(&x, "bevel_radius").unwrap_or_else(|| panic!("crop not reported: {x:?}"));
     assert_eq!(row["why"], J::Str("sdf_grid_cropped".into()));
     assert_eq!(row["got"], J::Num(0.5));
-    let dims: Vec<f64> = row["used"].items().unwrap().iter().map(|d| d.f().unwrap()).collect();
+    let dims: Vec<f64> = row["used"]
+        .items()
+        .unwrap()
+        .iter()
+        .map(|d| d.f().unwrap())
+        .collect();
     assert_eq!(dims, [148.0, 148.0, 148.0], "{row:?}");
     assert!(output.is_file());
 }

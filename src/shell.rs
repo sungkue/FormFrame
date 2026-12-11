@@ -2005,8 +2005,7 @@ fn check_memory(cfg: &ShellConfig, source_triangles: usize) -> R<()> {
     let baked = if cfg.export_path.is_some() && cfg.export_mode == "baked-submesh" {
         // the most export_baked_submesh keeps: layers cut to max_baked_triangles, at least one layer
         let layers = cfg.layers.saturating_sub(1).max(1) as f64;
-        (source_triangles as f64 * layers)
-            .min(cfg.max_baked_triangles.max(source_triangles) as f64)
+        (source_triangles as f64 * layers).min(cfg.max_baked_triangles.max(source_triangles) as f64)
     } else {
         0.0
     };

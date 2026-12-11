@@ -22,7 +22,10 @@ struct JointStress {
 /// Mesh-wide measurements a request `thresholds` object may bound, each with the per-joint value
 /// `problem_joints` compares against the same bound.
 const BOUNDED: [(&str, Option<&str>); 4] = [
-    ("total_opposite_pull_verts", Some("opposite_limb_pull_verts")),
+    (
+        "total_opposite_pull_verts",
+        Some("opposite_limb_pull_verts"),
+    ),
     ("max_volume_collapse_pct", Some("volume_collapse_pct")),
     ("total_weight_spike_verts", Some("weight_spike_verts")),
     ("weight_spike_pct", None),

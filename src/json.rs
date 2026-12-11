@@ -77,9 +77,7 @@ impl J {
     }
     pub fn u(&self) -> R<usize> {
         match self {
-            Self::Num(x) if *x >= 0. && x.fract() == 0. && *x <= u32::MAX as f64 => {
-                Ok(*x as usize)
-            }
+            Self::Num(x) if *x >= 0. && x.fract() == 0. && *x <= u32::MAX as f64 => Ok(*x as usize),
             _ => self.expected("unsigned integer"),
         }
     }
@@ -167,7 +165,11 @@ impl J {
                 let decimals = (5 - x.abs().log10().floor() as i32).max(3) as usize;
                 let x: f64 = format!("{x:.decimals$}").parse().unwrap_or(*x);
                 let (plain, sci) = (format!("{x}"), format!("{x:e}"));
-                s.push_str(if sci.len() < plain.len() { &sci } else { &plain })
+                s.push_str(if sci.len() < plain.len() {
+                    &sci
+                } else {
+                    &plain
+                })
             }
             Self::Num(x) if round => write!(s, "{}", x + 0.).unwrap(),
             Self::Num(x) => write!(s, "{x}").unwrap(),
@@ -241,7 +243,11 @@ pub fn parse(b: &[u8]) -> R<J> {
     let mut p = Parser(src);
     let parsed = p.value(0).and_then(|j| {
         p.0 = p.0.trim_start();
-        if p.0.is_empty() { Ok(j) } else { fail("trailing JSON") }
+        if p.0.is_empty() {
+            Ok(j)
+        } else {
+            fail("trailing JSON")
+        }
     });
     parsed.map_err(|e| {
         let before = &src[..src.len() - p.0.len()];

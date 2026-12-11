@@ -2634,11 +2634,16 @@ impl<'a> Ctx<'a> {
     /// inside the window; in Plan also pending names (frame null).
     fn table(&self) -> Option<J> {
         let fps = self.fps;
-        let start = self.marks.get("start", 1).map_or(0., |s| frame_of(s.0, fps));
+        let start = self
+            .marks
+            .get("start", 1)
+            .map_or(0., |s| frame_of(s.0, fps));
         let out = |t: f64, c: TimeClock| -> Option<f64> {
             match (c, &self.clock) {
                 (TimeClock::Output, _) => Some(frame_of(t, fps)),
-                (c, Some(k)) => conv(t, c, TimeClock::Output, k).ok().map(|s| frame_of(s, fps)),
+                (c, Some(k)) => conv(t, c, TimeClock::Output, k)
+                    .ok()
+                    .map(|s| frame_of(s, fps)),
                 (_, None) => None,
             }
         };

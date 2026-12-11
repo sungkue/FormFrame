@@ -669,8 +669,14 @@ pub fn score_with_loader(
     // bundled table) and returns a patch only for a key the request names
     let dyn_out = crate::dynamics::analyze(m, j, &s.cfg, &worlds, s.fps, &s.dyn_markers)?;
     score_report::kinetic_peaks(&dyn_out.kinetics, &mut metrics);
-    let (mut status, results, mut patches) =
-        rate_metrics(j, &s, &metrics.peaks, &peak_bones, worst_limit, worst_length)?;
+    let (mut status, results, mut patches) = rate_metrics(
+        j,
+        &s,
+        &metrics.peaks,
+        &peak_bones,
+        worst_limit,
+        worst_length,
+    )?;
     score_report::silhouette_patches(j, &detail, &mut patches)?;
 
     // One issue list for crops and the gate report; an issue is kept only while its metric rates
@@ -744,7 +750,11 @@ pub fn score_with_loader(
             // no entry (unrated unless named) is not counted, as before it was measured
             measured_metrics: {
                 let table = s.thresholds.obj()?;
-                metrics.peaks.keys().filter(|k| table.contains_key(**k)).count()
+                metrics
+                    .peaks
+                    .keys()
+                    .filter(|k| table.contains_key(**k))
+                    .count()
             },
             results,
             detail,
@@ -1182,7 +1192,11 @@ fn rate_metrics(
             let min = rule["direction"].s().unwrap_or("max") == "min";
             let warn = rule["warn"].f()?;
             // an entry without `fail` only warns
-            let fail = rule["fail"].opt_f(if min { f64::NEG_INFINITY } else { f64::INFINITY })?;
+            let fail = rule["fail"].opt_f(if min {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            })?;
             if (min && fail > warn) || (!min && fail < warn) {
                 return crate::fail(&format!(
                     "inverted threshold bounds: thresholds.{name} fail {fail} is on the passing side of warn {warn} (direction {})",

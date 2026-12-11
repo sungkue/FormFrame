@@ -19,7 +19,15 @@ fn write_skinned(
     let local = |v: [f32; 3]| if turned { [v[0], -v[2], v[1]] } else { v };
     let (mut verts, mut jnts, mut weights, mut tris) = (vec![], vec![], vec![], vec![]);
     for (k, &(lo, hi)) in boxes.iter().enumerate() {
-        append_box_bone(&mut verts, &mut jnts, &mut weights, &mut tris, lo, hi, k as u8);
+        append_box_bone(
+            &mut verts,
+            &mut jnts,
+            &mut weights,
+            &mut tris,
+            lo,
+            hi,
+            k as u8,
+        );
     }
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for p in &verts {
@@ -45,9 +53,15 @@ fn write_skinned(
     let flat_ibm: Vec<f32> = joints
         .iter()
         .flat_map(|&(_, _, t)| {
-            let (x, y, z, p) = (local([1., 0., 0.]), local([0., 1., 0.]), local([0., 0., 1.]), local(t));
+            let (x, y, z, p) = (
+                local([1., 0., 0.]),
+                local([0., 1., 0.]),
+                local([0., 0., 1.]),
+                local(t),
+            );
             [
-                x[0], x[1], x[2], 0., y[0], y[1], y[2], 0., z[0], z[1], z[2], 0., -p[0], -p[1], -p[2], 1.,
+                x[0], x[1], x[2], 0., y[0], y[1], y[2], 0., z[0], z[1], z[2], 0., -p[0], -p[1],
+                -p[2], 1.,
             ]
         })
         .collect();
@@ -163,7 +177,10 @@ fn floating_threshold_comes_from_the_request() {
         &format!(r#","thresholds":{{"floating_height_ratio":{ratio}}}"#),
     ));
     assert_eq!(loose.get("floating_count").as_f64(), 0.0, "{loose:?}");
-    assert_eq!(loose.get("max_slow_airborne_clearance_m").as_f64(), clearance);
+    assert_eq!(
+        loose.get("max_slow_airborne_clearance_m").as_f64(),
+        clearance
+    );
 }
 
 #[test]
@@ -182,8 +199,19 @@ fn exempt_frame_ranges_and_mass_detail_are_reported() {
     let kin = r.get("dynamics").get("kinematics");
     assert_eq!(kin.get("exempt_frames").as_str(), "8-32", "{kin:?}");
     assert_eq!(kin.get("exempt_frames_count").as_f64(), 25.0);
-    let checks: Vec<&str> = kin.get("exempt_checks").as_arr().iter().map(Val::as_str).collect();
-    for c in ["jerk_spikes", "fall_frames", "floating_frames", "drift_spans", "dash_lean"] {
+    let checks: Vec<&str> = kin
+        .get("exempt_checks")
+        .as_arr()
+        .iter()
+        .map(Val::as_str)
+        .collect();
+    for c in [
+        "jerk_spikes",
+        "fall_frames",
+        "floating_frames",
+        "drift_spans",
+        "dash_lean",
+    ] {
         assert!(checks.contains(&c), "{c} missing from {checks:?}");
     }
 
@@ -259,10 +287,17 @@ fn motion_diff_balance_is_measured_and_judged_only_on_a_given_bound() {
     assert!(supported >= 40.0, "{bal:?}");
     for kind in ["com", "capture_point"] {
         // held still, so the capture point is the CoM
-        assert_eq!(bal.get(kind).get("frames_outside").as_f64(), supported, "{bal:?}");
+        assert_eq!(
+            bal.get(kind).get("frames_outside").as_f64(),
+            supported,
+            "{bal:?}"
+        );
         assert!(bal.get(kind).get("max_offset_m").as_f64() > 0.3, "{bal:?}");
     }
-    assert!(!types(&md).contains(&"balance_instability".to_owned()), "{md:?}");
+    assert!(
+        !types(&md).contains(&"balance_instability".to_owned()),
+        "{md:?}"
+    );
     assert!(
         md.get("suggested_patches")
             .as_arr_or_empty()
@@ -272,11 +307,23 @@ fn motion_diff_balance_is_measured_and_judged_only_on_a_given_bound() {
     );
     // the pelvis is always reported; the planted feet did not move and the chest moves with the
     // pelvis, so neither takes a row
-    let bones: Vec<&str> = md.get("bones").as_arr().iter().map(|b| b.get("bone").as_str()).collect();
+    let bones: Vec<&str> = md
+        .get("bones")
+        .as_arr()
+        .iter()
+        .map(|b| b.get("bone").as_str())
+        .collect();
     assert_eq!(bones, ["pelvis"]);
 
-    let judged = lean_clip(dir, "LeanJudged", r#","thresholds":{"balance_offset_m":0.12}"#);
-    assert!(types(&judged).contains(&"balance_instability".to_owned()), "{judged:?}");
+    let judged = lean_clip(
+        dir,
+        "LeanJudged",
+        r#","thresholds":{"balance_offset_m":0.12}"#,
+    );
+    assert!(
+        types(&judged).contains(&"balance_instability".to_owned()),
+        "{judged:?}"
+    );
 }
 
 #[test]
@@ -311,7 +358,10 @@ fn support_polygon_spans_every_grounded_chain_end() {
         r#"{"op":"clip-edit","model":"four.glb","clip":"Stand","output":"Stand.glb","frames":21,"fps":30,
         "keyposes":[{"frame":0},{"frame":20}]}"#,
     );
-    let r = score(dir, "Stand", "").get("dynamics").get("com_support").clone();
+    let r = score(dir, "Stand", "")
+        .get("dynamics")
+        .get("com_support")
+        .clone();
     // the centre of mass stands over the middle of the four contacts
     assert_eq!(r.get("max_support_margin_m").as_f64(), 0.0, "{r:?}");
     assert_eq!(r.get("drift_span_count").as_f64(), 0.0, "{r:?}");
@@ -337,9 +387,17 @@ fn floating_patch_lowers_the_pelvis_under_a_turned_parent() {
     assert!(floating("").is_none());
     let patch = floating(r#","thresholds":{"floating_height_ratio":0.08}"#).expect("floating_root");
     let delta = &patch.get("patch").get("deltas").as_arr()[0];
-    let trans: Vec<f64> = delta.get("trans").as_arr().iter().map(Val::as_f64).collect();
+    let trans: Vec<f64> = delta
+        .get("trans")
+        .as_arr()
+        .iter()
+        .map(Val::as_f64)
+        .collect();
     // world down (-Y) is armature -Z
-    assert!(trans[0].abs() < 1e-3 && trans[1].abs() < 1e-3 && trans[2] < -0.1, "{patch:?}");
+    assert!(
+        trans[0].abs() < 1e-3 && trans[1].abs() < 1e-3 && trans[2] < -0.1,
+        "{patch:?}"
+    );
 
     let (_, res) = run_cli_parsed(
         dir,
@@ -364,7 +422,10 @@ fn floating_patch_lowers_the_pelvis_under_a_turned_parent() {
         .unwrap_or_else(|| panic!("pelvis not reported: {md:?}"));
     let d = pelvis.get("delta_m");
     assert!((d.get("up").as_f64() - trans[2]).abs() < 0.02, "{md:?}");
-    assert!(d.get("fwd").as_f64().abs() < 0.02 && d.get("right").as_f64().abs() < 0.02, "{md:?}");
+    assert!(
+        d.get("fwd").as_f64().abs() < 0.02 && d.get("right").as_f64().abs() < 0.02,
+        "{md:?}"
+    );
 }
 
 /// motion_diff on a Z-up rig (up_axis 2): forward comes from the toes in the ground plane, so a
@@ -406,7 +467,12 @@ fn motion_diff_axes_follow_a_z_up_rig() {
     );
     let md = res.get("result").get("motion_diff");
     let axis = |k: &str| -> Vec<f64> {
-        md.get("basis").get(k).as_arr().iter().map(Val::as_f64).collect()
+        md.get("basis")
+            .get(k)
+            .as_arr()
+            .iter()
+            .map(Val::as_f64)
+            .collect()
     };
     assert_eq!(axis("up"), [0.0, 0.0, 1.0], "{md:?}");
     assert_eq!(axis("forward"), [0.0, -1.0, 0.0], "{md:?}");

@@ -206,7 +206,8 @@ impl World {
                 ("events", world_fx.events_json(start, fps)),
             ]);
             // same number printing as the reply, so a value read from either compares equal
-            file.file.write_all(crate::server::shaped(&doc).dump().as_bytes())?;
+            file.file
+                .write_all(crate::server::shaped(&doc).dump().as_bytes())?;
             file.file.flush()?;
             world_result["events_out"] = st(&file.path.to_string_lossy());
             world_outputs.push(file.into_sealed());

@@ -126,7 +126,10 @@ fn fov_deg_out_of_range_is_refused_at_validation_naming_the_field() {
             esc(&dir.join("fov.png"))
         );
         let e = refused(&DRY, &job);
-        assert!(e.contains(field) && e.contains("got 200") && e.contains("< 179"), "{e}");
+        assert!(
+            e.contains(field) && e.contains("got 200") && e.contains("< 179"),
+            "{e}"
+        );
     }
 }
 
@@ -139,7 +142,8 @@ impl Daemon {
     fn cmd() -> Command {
         let mut c = Command::new(bin());
         // FORMFRAME_TEST_NAMESPACE would override --pipe and reach another daemon
-        c.env_remove("FORMFRAME_PIPE").env_remove("FORMFRAME_TEST_NAMESPACE");
+        c.env_remove("FORMFRAME_PIPE")
+            .env_remove("FORMFRAME_TEST_NAMESPACE");
         c
     }
     fn start() -> Self {
