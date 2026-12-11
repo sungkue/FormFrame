@@ -264,3 +264,133 @@ fn explicit_instance_transforms_and_cpu_fallback() {
         assert!(mae < 3.5, "CPU/GPU explicit instances diverged: MAE={mae}");
     }
 }
+
+#[test]
+fn terrain_casts_directional_shadows_on_gpu() {
+    let tmp = TempDir::new("terrain_directional_shadow");
+    let marker = tmp.path().join("marker.glb");
+    let mut builder = SceneGlbBuilder::new();
+    builder.add_box(
+        [0.0, 0.05, 0.0],
+        [0.2, 0.1, 0.2],
+        &PbrMat::new("marker", [0.6, 0.6, 0.6], 0.0, 0.8),
+    );
+    fs::write(&marker, builder.build()).unwrap();
+    let model = marker.to_string_lossy().replace('\\', "\\\\");
+    if !has_gpu(tmp.path(), &model) {
+        eprintln!("Skipping terrain shadow parity test (no hardware OpenGL GPU active)");
+        return;
+    }
+    let mut masks = Vec::new();
+    for renderer in ["cpu", "gpu"] {
+        let mut frames = Vec::new();
+        for shadows in [false, true] {
+            let image = tmp.path().join(format!("{renderer}_{shadows}.png"));
+            let output = image.to_string_lossy().replace('\\', "\\\\");
+            let job = format!(
+                r#"{{"op":"shot","model":"{model}","renderer":"{renderer}","look_preset":"daylight_exterior","terrain":{{"preset":"canyon","radius":500,"height":120,"bake_shadows":false}},"frame":0,"width":320,"height":180,"camera":{{"pos":[150,160,320],"target":[0,15,0]}},"shadows":{shadows},"output":"{output}"}}"#
+            );
+            let result = common::run_cli(
+                &["submit", "--standalone", "--no-autotune", "--json", "-"],
+                Some(&job),
+                None,
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                extract_str(&String::from_utf8_lossy(&result.stdout), "renderer"),
+                Some(renderer)
+            );
+            frames.push(decode_png_rgb24(&image));
+        }
+        masks.push(
+            frames[0]
+                .chunks_exact(3)
+                .zip(frames[1].chunks_exact(3))
+                .map(|(off, on)| {
+                    off.iter()
+                        .zip(on)
+                        .map(|(&a, &b)| i32::from(a).saturating_sub(i32::from(b)).max(0))
+                        .sum::<i32>()
+                        >= 9
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let intersection = masks[0]
+        .iter()
+        .zip(&masks[1])
+        .filter(|(a, b)| **a && **b)
+        .count();
+    let union = masks[0]
+        .iter()
+        .zip(&masks[1])
+        .filter(|(a, b)| **a || **b)
+        .count();
+    assert!(union > 100, "terrain shadow mask is empty: {union}");
+    assert!(
+        intersection as f64 / union as f64 > 0.7,
+        "CPU/GPU terrain shadow masks differ: {intersection}/{union}"
+    );
+}
+
+#[test]
+fn instances_cast_local_shadows_on_gpu() {
+    let tmp = TempDir::new("instances_local_shadow");
+    let marker = build_marker_hero(tmp.path());
+    let cube = tmp.path().join("caster.glb");
+    let mut builder = SceneGlbBuilder::new();
+    builder.add_box(
+        [0.0, 12.0, 0.0],
+        [10.0, 24.0, 10.0],
+        &PbrMat::new("caster", [0.6, 0.6, 0.6], 0.0, 0.8),
+    );
+    fs::write(&cube, builder.build()).unwrap();
+    let model = marker.to_string_lossy().replace('\\', "\\\\");
+    let instance = cube.to_string_lossy().replace('\\', "\\\\");
+    if !has_gpu(tmp.path(), &model) {
+        eprintln!("Skipping local instance shadow test (no hardware OpenGL GPU active)");
+        return;
+    }
+    let mut frames = Vec::new();
+    for cast in [false, true] {
+        let image = tmp.path().join(format!("{cast}.png"));
+        let output = image.to_string_lossy().replace('\\', "\\\\");
+        let job = format!(
+            r#"{{"op":"shot","model":"{model}","renderer":"gpu","look_preset":"daylight_exterior","terrain":{{"preset":"canyon","radius":500,"height":120,"bake_shadows":false}},"frame":0,"width":320,"height":180,"camera":{{"pos":[150,160,320],"target":[0,15,0]}},"shadows":false,"point_lights":[{{"id":"probe","pos":[80,150,40],"color":[1,1,1],"intensity":25000,"range":450,"cast_shadows":true,"shadow_size":512}}],"instances":[{{"model":"{instance}","cast_shadows":{cast},"scatter":{{"count":18,"radius":120,"min_radius":20,"seed":11,"scale_range":[0.7,1.2]}}}}],"output":"{output}"}}"#
+        );
+        let result = common::run_cli(
+            &["submit", "--standalone", "--no-autotune", "--json", "-"],
+            Some(&job),
+            None,
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            extract_str(&String::from_utf8_lossy(&result.stdout), "renderer"),
+            Some("gpu")
+        );
+        frames.push(decode_png_rgb24(&image));
+    }
+    let darkened = frames[0]
+        .chunks_exact(3)
+        .zip(frames[1].chunks_exact(3))
+        .filter(|(off, on)| {
+            off.iter()
+                .zip(*on)
+                .map(|(&a, &b)| (i32::from(a) - i32::from(b)).max(0))
+                .sum::<i32>()
+                >= 9
+        })
+        .count();
+    assert!(
+        darkened > 20,
+        "local instance shadows did not darken the receiver: {darkened} pixels"
+    );
+}

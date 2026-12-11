@@ -1949,7 +1949,7 @@ impl WorkerState {
             &input,
             &mut slots,
             &shadow_starts,
-        );
+        )?;
         let ll = lighting::local_light_uniforms(&input, &ll_shadow_start);
         let (use_vol_sky, sky_tonemapped) =
             geometry::bake_vol_sky(gl, progs, shot, &input, self.empty_vao)?;

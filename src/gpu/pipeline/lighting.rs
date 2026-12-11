@@ -43,6 +43,91 @@ pub(super) fn upload_env_mips(gl: &Gl, shot: &mut ActiveShot, input: &GpuFrameIn
     }
 }
 
+struct ShadowCasters<'a> {
+    meshes: Vec<(usize, &'a GpuMeshFrame)>,
+    terrain: &'a [usize],
+    instances: Vec<&'a UploadedInstanceGroup>,
+}
+
+fn shadow_casters<'a>(shot: &'a ActiveShot, input: &'a GpuFrameInput) -> ShadowCasters<'a> {
+    ShadowCasters {
+        meshes: input
+            .meshes
+            .iter()
+            .enumerate()
+            .filter(|(_, mesh)| mesh.blended_indices.is_none())
+            .collect(),
+        terrain: &shot.setup.terrain_mesh_ids,
+        instances: shot
+            .inst_groups
+            .iter()
+            .filter(|group| group.cast_shadows && group.instance_count > 0)
+            .collect(),
+    }
+}
+
+fn draw_shadow_instances(
+    gl: &Gl,
+    shot: &ActiveShot,
+    input: &GpuFrameInput,
+    casters: &ShadowCasters<'_>,
+    sh_inst: GLuint,
+    local: bool,
+) {
+    for ig in &casters.instances {
+        gl.u4f(
+            sh_inst,
+            "u_wind_params",
+            [
+                ig.wind_sway,
+                input.time,
+                1.8,
+                (ig.crown_center_ext[3] * 2.0).max(0.5),
+            ],
+        );
+        gl.u4f(sh_inst, "u_crown_ext", ig.crown_center_ext);
+        for um in &ig.meshes {
+            if local
+                && um.paint.as_ref().is_some_and(|p| {
+                    p.finish
+                        .and_then(|f| f.emission)
+                        .unwrap_or(p.emission)
+                        .iter()
+                        .any(|&e| e > 0.0)
+                })
+            {
+                continue;
+            }
+            let cut = um.paint.as_ref().map_or(0.0, |p| p.cut as f32);
+            gl.u1f(sh_inst, "u_alpha_cut", cut);
+            if cut > 0.0
+                && let Some(ref paint) = um.paint
+            {
+                gl.u4f(sh_inst, "u_base_factor", paint.factor.map(|v| v as f32));
+                if let Some(m) = paint.maps[0]
+                    && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                {
+                    gl.u1i(sh_inst, "u_has_base_tex", 1);
+                    gl.u1i(sh_inst, "u_base_uv_idx", m.uv as i32);
+                    gl.active_texture(0);
+                    gl.bind_texture(GL_TEXTURE_2D, tid);
+                } else {
+                    gl.u1i(sh_inst, "u_has_base_tex", 0);
+                }
+            } else {
+                gl.u1i(sh_inst, "u_has_base_tex", 0);
+            }
+            gl.bind_vao(um.vao);
+            gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+            gl.draw_elements_instanced_u32(
+                GL_TRIANGLES,
+                um.index_count as i32,
+                ig.instance_count as i32,
+            );
+        }
+    }
+}
+
 /// 3. Directional Shadow Map
 pub(super) fn dir_shadow_pass(
     gl: &Gl,
@@ -53,6 +138,7 @@ pub(super) fn dir_shadow_pass(
     slots: &mut StreamSlots,
 ) -> R<Option<DirShadow>> {
     let film = &shot.setup.film;
+    let casters = shadow_casters(shot, input);
     Ok(if film.shadow > 0 {
         let sz = film.shadow;
         let key = input.view.key();
@@ -81,7 +167,7 @@ pub(super) fn dir_shadow_pass(
         }
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
-        for mf in &input.meshes {
+        for (_, mf) in &casters.meshes {
             for pn in &mf.pos_norms {
                 let p = V(pn[0] as f64, pn[1] as f64, pn[2] as f64);
                 for (i, a) in [right, up, key].iter().enumerate() {
@@ -91,7 +177,19 @@ pub(super) fn dir_shadow_pass(
                 }
             }
         }
-        for ig in shot.inst_groups.iter().filter(|ig| ig.cast_shadows) {
+        for &sid in casters.terrain {
+            if let Some(positions) = &shot.setup.meshes[sid].static_pos_norms {
+                for pn in positions {
+                    let p = V(pn[0] as f64, pn[1] as f64, pn[2] as f64) - input.origin;
+                    for (i, axis) in [right, up, key].iter().enumerate() {
+                        let x = p.dot(*axis);
+                        lo[i] = lo[i].min(x);
+                        hi[i] = hi[i].max(x);
+                    }
+                }
+            }
+        }
+        for ig in &casters.instances {
             for sp in &ig.shadow_spheres {
                 let p = V(f64::from(sp[0]), f64::from(sp[1]), f64::from(sp[2])) - input.origin;
                 let rad = f64::from(sp[3]);
@@ -138,10 +236,7 @@ pub(super) fn dir_shadow_pass(
         gl.u2f(progs.shadow, "u_size_span", [sz as f32, z_span as f32]);
         gl.u1i(progs.shadow, "u_base_tex", 0);
 
-        for (mf_idx, mf) in input.meshes.iter().enumerate() {
-            if mf.blended_indices.is_some() {
-                continue;
-            }
+        for &(mf_idx, mf) in &casters.meshes {
             slots.upload_pos(gl, &shot.meshes, mf_idx, mf);
             let um = &shot.meshes[mf.static_id];
             let cut = mf
@@ -176,7 +271,24 @@ pub(super) fn dir_shadow_pass(
             gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
             gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
         }
-        if shot.inst_groups.iter().any(|ig| ig.cast_shadows) {
+        gl.u1f(progs.shadow, "u_alpha_cut", 0.0);
+        gl.u1i(progs.shadow, "u_has_base_tex", 0);
+        gl.u3f(
+            progs.shadow,
+            "u_origin_lo",
+            [
+                (lo[0] + input.origin.dot(right)) as f32,
+                (lo[1] + input.origin.dot(up)) as f32,
+                (lo[2] + input.origin.dot(key)) as f32,
+            ],
+        );
+        for &sid in casters.terrain {
+            let um = &shot.meshes[sid];
+            gl.bind_vao(um.vao);
+            gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+            gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
+        }
+        if !casters.instances.is_empty() {
             let sh_inst = progs.shadow_instanced(gl)?;
             gl.use_program(sh_inst);
             gl.u1i(sh_inst, "u_mode", 0);
@@ -194,50 +306,7 @@ pub(super) fn dir_shadow_pass(
             gl.u1i(sh_inst, "u_base_tex", 0);
             gl.u2f(sh_inst, "u_uv_offset", [0.0, 0.0]);
             gl.u2f(sh_inst, "u_uv_scale", [1.0, 1.0]);
-            for ig in &shot.inst_groups {
-                if !ig.cast_shadows || ig.instance_count == 0 {
-                    continue;
-                }
-                gl.u4f(
-                    sh_inst,
-                    "u_wind_params",
-                    [
-                        ig.wind_sway,
-                        input.time,
-                        1.8,
-                        (ig.crown_center_ext[3] * 2.0).max(0.5),
-                    ],
-                );
-                gl.u4f(sh_inst, "u_crown_ext", ig.crown_center_ext);
-                for um in &ig.meshes {
-                    let cut = um.paint.as_ref().map_or(0.0, |p| p.cut as f32);
-                    gl.u1f(sh_inst, "u_alpha_cut", cut);
-                    if cut > 0.0
-                        && let Some(ref paint) = um.paint
-                    {
-                        gl.u4f(sh_inst, "u_base_factor", paint.factor.map(|v| v as f32));
-                        if let Some(m) = paint.maps[0]
-                            && let Some(&(tid, _)) = shot.gltf_tex.get(&(um.actor_idx, m.image))
-                        {
-                            gl.u1i(sh_inst, "u_has_base_tex", 1);
-                            gl.u1i(sh_inst, "u_base_uv_idx", m.uv as i32);
-                            gl.active_texture(0);
-                            gl.bind_texture(GL_TEXTURE_2D, tid);
-                        } else {
-                            gl.u1i(sh_inst, "u_has_base_tex", 0);
-                        }
-                    } else {
-                        gl.u1i(sh_inst, "u_has_base_tex", 0);
-                    }
-                    gl.bind_vao(um.vao);
-                    gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
-                    gl.draw_elements_instanced_u32(
-                        GL_TRIANGLES,
-                        um.index_count as i32,
-                        ig.instance_count as i32,
-                    );
-                }
-            }
+            draw_shadow_instances(gl, shot, input, &casters, sh_inst, false);
         }
         gl.color_mask(true, true, true, true);
         Some((
@@ -284,14 +353,20 @@ pub(super) fn shadow_layer_starts(lights: &[GpuLocalLightConfig], pbr: bool) -> 
 /// `shadow_layer_starts`); returns the layers and each light's (start layer, is-point, size scale).
 pub(super) fn local_shadow_pass(
     gl: &Gl,
-    progs: &Programs,
+    progs: &mut Programs,
     targets: &Targets,
     shot: &ActiveShot,
     input: &GpuFrameInput,
     slots: &mut StreamSlots,
     shadow_starts: &[Option<usize>],
-) -> (LocalShadowLayers, Vec<(i32, f32, f32)>) {
+) -> R<(LocalShadowLayers, Vec<(i32, f32, f32)>)> {
     let film = &shot.setup.film;
+    let casters = shadow_casters(shot, input);
+    let inst_prog = if film.pbr && !casters.instances.is_empty() {
+        Some(progs.shadow_instanced(gl)?)
+    } else {
+        None
+    };
     let mut ls_right_tan = Vec::with_capacity(shaders::MAX_SHADOW_LAYERS);
     let mut ls_up_focal = Vec::with_capacity(shaders::MAX_SHADOW_LAYERS);
     let mut ls_fwd_near = Vec::with_capacity(shaders::MAX_SHADOW_LAYERS);
@@ -374,10 +449,7 @@ pub(super) fn local_shadow_pass(
                 gl.u2f(progs.shadow, "u_size_span", [tan_h as f32, light.range]);
                 gl.u1f(progs.shadow, "u_near", near as f32);
 
-                for (mf_idx, mf) in input.meshes.iter().enumerate() {
-                    if mf.blended_indices.is_some() {
-                        continue;
-                    }
+                for &(mf_idx, mf) in &casters.meshes {
                     let um = &shot.meshes[mf.static_id];
                     if um.paint.as_ref().is_some_and(|p| {
                         p.finish
@@ -421,11 +493,48 @@ pub(super) fn local_shadow_pass(
                     gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
                     gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
                 }
+                gl.u1f(progs.shadow, "u_alpha_cut", 0.0);
+                gl.u1i(progs.shadow, "u_has_base_tex", 0);
+                gl.u3f(
+                    progs.shadow,
+                    "u_origin_lo",
+                    [
+                        light.pos[0] + input.origin.0 as f32,
+                        light.pos[1] + input.origin.1 as f32,
+                        light.pos[2] + input.origin.2 as f32,
+                    ],
+                );
+                for &sid in casters.terrain {
+                    let um = &shot.meshes[sid];
+                    gl.bind_vao(um.vao);
+                    gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+                    gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
+                }
+                if let Some(sh_inst) = inst_prog {
+                    gl.use_program(sh_inst);
+                    gl.u1i(sh_inst, "u_mode", 1);
+                    gl.u3f(sh_inst, "u_axis_r", rax.a().map(|v| v as f32));
+                    gl.u3f(sh_inst, "u_axis_u", uax.a().map(|v| v as f32));
+                    gl.u3f(sh_inst, "u_axis_k", fwd.a().map(|v| v as f32));
+                    gl.u3f(sh_inst, "u_origin_lo", light.pos);
+                    gl.u3f(
+                        sh_inst,
+                        "u_render_origin",
+                        input.origin.a().map(|v| v as f32),
+                    );
+                    gl.u2f(sh_inst, "u_size_span", [tan_h as f32, light.range]);
+                    gl.u1f(sh_inst, "u_near", near as f32);
+                    gl.u1i(sh_inst, "u_base_tex", 0);
+                    gl.u2f(sh_inst, "u_uv_offset", [0.0, 0.0]);
+                    gl.u2f(sh_inst, "u_uv_scale", [1.0, 1.0]);
+                    draw_shadow_instances(gl, shot, input, &casters, sh_inst, true);
+                    gl.use_program(progs.shadow);
+                }
             }
         }
         gl.color_mask(true, true, true, true);
     }
-    (
+    Ok((
         LocalShadowLayers {
             right_tan: ls_right_tan,
             up_focal: ls_up_focal,
@@ -433,7 +542,7 @@ pub(super) fn local_shadow_pass(
             origin_range: ls_origin_range,
         },
         ll_shadow_start,
-    )
+    ))
 }
 
 pub(super) fn local_light_uniforms(
