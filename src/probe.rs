@@ -155,8 +155,16 @@ pub fn measure(view: &FrameAovView) -> ProbeReport {
     let white = |i: usize| at(i).iter().all(|&c| c >= CLIP_WHITE);
     let black = |i: usize| lum[i] <= BLACK_LUMA;
 
-    put(&mut out, CLIPPED, share((0..n).filter(|&i| white(i)).count(), n));
-    put(&mut out, BLACK, share((0..n).filter(|&i| black(i)).count(), n));
+    put(
+        &mut out,
+        CLIPPED,
+        share((0..n).filter(|&i| white(i)).count(), n),
+    );
+    put(
+        &mut out,
+        BLACK,
+        share((0..n).filter(|&i| black(i)).count(), n),
+    );
 
     let has_mask = view.mask_id.len() >= n;
     let hero: Vec<usize> = (0..n)
@@ -172,8 +180,16 @@ pub fn measure(view: &FrameAovView) -> ProbeReport {
     };
     if subject.len() >= MIN_REGION_PIXELS {
         let of = subject.len();
-        put(&mut out, SUBJECT_CLIPPED, share(subject.iter().filter(|&&i| white(i)).count(), of));
-        put(&mut out, SUBJECT_BLACK, share(subject.iter().filter(|&&i| black(i)).count(), of));
+        put(
+            &mut out,
+            SUBJECT_CLIPPED,
+            share(subject.iter().filter(|&&i| white(i)).count(), of),
+        );
+        put(
+            &mut out,
+            SUBJECT_BLACK,
+            share(subject.iter().filter(|&&i| black(i)).count(), of),
+        );
     }
 
     let lit = lum.iter().filter(|&&l| l > LIT_FLOOR).count();
@@ -302,9 +318,17 @@ mod tests {
         assert_eq!(judged.unmeasured, [HERO_OCCLUSION]);
         let j = judged.to_json();
         assert_eq!(j["probe"]["codes"].items().unwrap().len(), 2);
-        assert_eq!(j["probe"]["unmeasured"].items().unwrap()[0].s().unwrap(), HERO_OCCLUSION);
+        assert_eq!(
+            j["probe"]["unmeasured"].items().unwrap()[0].s().unwrap(),
+            HERO_OCCLUSION
+        );
         judge(&mut r, &t, &["Chroma_Skew".to_string()]);
-        assert_eq!(r.violations, [ProbeViolation { code: HALO_ANISOTROPY }]);
+        assert_eq!(
+            r.violations,
+            [ProbeViolation {
+                code: HALO_ANISOTROPY
+            }]
+        );
     }
 
     /// A 32x32 frame of `bg` with a 4x4 hero of `fg` (16 px, 1.6% of the frame).
@@ -335,8 +359,16 @@ mod tests {
         // no hero mask: the subject is what a surface covers (depth != 0; the renderers write 0 for sky)
         let (w, h) = (32usize, 32usize);
         let inside = |i: usize| (12..20).contains(&(i % w)) && (12..20).contains(&(i / w));
-        let rgba = frame(w, h, |x, y| if inside(y * w + x) { [0.3; 3] } else { [0.0; 3] });
-        let depth: Vec<f32> = (0..w * h).map(|i| if inside(i) { 1.0 } else { 0.0 }).collect();
+        let rgba = frame(w, h, |x, y| {
+            if inside(y * w + x) {
+                [0.3; 3]
+            } else {
+                [0.0; 3]
+            }
+        });
+        let depth: Vec<f32> = (0..w * h)
+            .map(|i| if inside(i) { 1.0 } else { 0.0 })
+            .collect();
         let lit = measure(&FrameAovView {
             width: w as u32,
             height: h as u32,
@@ -350,7 +382,10 @@ mod tests {
     #[test]
     fn defocus_ratio_is_blur_diameter_over_subject_size() {
         let ratio = |blur, size| defocus(blur, size).unwrap().1;
-        assert_eq!(defocus([16.0, 16.0], [40.0, 40.0]), Some((DEFOCUS_RATIO, 0.8)));
+        assert_eq!(
+            defocus([16.0, 16.0], [40.0, 40.0]),
+            Some((DEFOCUS_RATIO, 0.8))
+        );
         assert!(ratio([16.0, 16.0], [11.0, 11.0]) > 2.0);
         // the thin axis decides: a tall 4 px wide pole under an 8 px blur
         assert_eq!(ratio([8.0, 8.0], [4.0, 300.0]), 4.0);

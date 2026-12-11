@@ -503,8 +503,13 @@ enum Kind {
     Embers,
     Rain,
     Ring,
-    Smoke { alpha_erosion: f64 },
-    InkPuff { alpha_erosion: f64, ink_edge: f64 },
+    Smoke {
+        alpha_erosion: f64,
+    },
+    InkPuff {
+        alpha_erosion: f64,
+        ink_edge: f64,
+    },
     Bolt(Bolt),
     Decal {
         rotation: f64,
@@ -1570,10 +1575,7 @@ pub(crate) fn evaluate_trigger(
                 kind: "bone_speed_above",
                 active_frames,
                 events,
-                measured: vec![
-                    ("peak_speed", J::Num(peak.0)),
-                    ("peak_frame", num(peak.1)),
-                ],
+                measured: vec![("peak_speed", J::Num(peak.0)), ("peak_frame", num(peak.1))],
             })
         }
         other => fail(&format!("unknown VFX trigger kind '{other}'")),
@@ -1688,7 +1690,9 @@ pub(crate) fn check(j: &J) -> R<()> {
         let name = e["kind"].s()?;
         let has = |k: &str| e[k] != J::Null;
         if name == "bolt" && has("target") && (has("dir") || has("length")) {
-            return fail(&format!("{path}: kind bolt takes target or dir/length, not both"));
+            return fail(&format!(
+                "{path}: kind bolt takes target or dir/length, not both"
+            ));
         }
         if name == "mesh" && e["model"].s().is_err() {
             return fail(&format!(
@@ -1782,7 +1786,9 @@ pub(crate) fn check(j: &J) -> R<()> {
         // shortcut: flipbook and plate flight are not built yet; implement them, then accept here
         for k in ["flipbook", "aero", "target_attach", "flight_s", "guide"] {
             if has(k) {
-                return fail(&format!("{path}.{k}: not available in this build; remove it"));
+                return fail(&format!(
+                    "{path}.{k}: not available in this build; remove it"
+                ));
             }
         }
         if name == "mesh" && has("target") {
@@ -1837,7 +1843,9 @@ pub(crate) fn check(j: &J) -> R<()> {
         }
         for field in ["dir", "normal"] {
             if vector(&e[field], V::Y)?.unit().len() < 0.99 {
-                return fail(&format!("{path}.{field}: zero vector; expected a nonzero direction"));
+                return fail(&format!(
+                    "{path}.{field}: zero vector; expected a nonzero direction"
+                ));
             }
         }
         for (fixed, keyed) in [("size", "size_keys"), ("color", "color_keys")] {
@@ -1996,7 +2004,11 @@ impl Effects {
             let base = anchor(
                 &format!(
                     "{path}.{}",
-                    if tr["from_bone"] != J::Null { "from_bone" } else { "bone" }
+                    if tr["from_bone"] != J::Null {
+                        "from_bone"
+                    } else {
+                        "bone"
+                    }
                 ),
                 actor,
                 Some(base_name),
@@ -2006,7 +2018,11 @@ impl Effects {
             let tip = anchor(
                 &format!(
                     "{path}.{}",
-                    if tr["to_bone"] != J::Null { "to_bone" } else { "bone" }
+                    if tr["to_bone"] != J::Null {
+                        "to_bone"
+                    } else {
+                        "bone"
+                    }
                 ),
                 actor,
                 Some(tip_name),
@@ -2037,12 +2053,8 @@ impl Effects {
             } else {
                 None
             };
-            let base_rgb = color::parse_or(
-                &tr["color"],
-                HDR,
-                &format!("{path}.color"),
-                [0.4, 0.85, 1.],
-            )?;
+            let base_rgb =
+                color::parse_or(&tr["color"], HDR, &format!("{path}.color"), [0.4, 0.85, 1.])?;
             let tip_rgb = color::parse_or(
                 &tr["tip_color"],
                 HDR,
@@ -3074,8 +3086,7 @@ impl Effects {
                         let contrast = imp["contrast"].opt_f(2.4)?;
                         let tint = (imp["tint"] != J::Null)
                             .then(|| {
-                                color::parse(&imp["tint"], HDR, "impact_frames.tint")
-                                    .map(V::from)
+                                color::parse(&imp["tint"], HDR, "impact_frames.tint").map(V::from)
                             })
                             .transpose()?;
                         let hero_invert = imp["hero_invert"].flag().unwrap_or(true);
@@ -3499,29 +3510,34 @@ impl Effects {
             .zip(stats)
             .zip(heights)
             .enumerate()
-            .map(|(k, ((e, (alive, frame, frames, extent)), (y_min, y_max)))| {
-                let mut row = obj([
-                    ("path", st(&e.path)),
-                    ("kind", st(e.kind.name())),
-                    ("alive_peak", num(alive)),
-                    (
-                        "alive_peak_frame",
-                        if alive > 0 { num(frame) } else { J::Null },
-                    ),
-                    ("alive_frames", num(frames)),
-                    ("box_m", nums(extent.a().map(|x| (x * 1000.).round() / 1000.))),
-                    ("y_min", height(y_min)),
-                    ("y_max", height(y_max)),
-                ]);
-                if let Kind::Mesh(mp) = e.kind {
-                    row["model_m"] = J::Num(mp.diag * mp.scale_range[1]);
-                }
-                if let Some((f, i)) = self.light_peak(k) {
-                    row["light_peak_f"] = num(start + f);
-                    row["light_peak_intensity"] = J::Num(i);
-                }
-                row
-            })
+            .map(
+                |(k, ((e, (alive, frame, frames, extent)), (y_min, y_max)))| {
+                    let mut row = obj([
+                        ("path", st(&e.path)),
+                        ("kind", st(e.kind.name())),
+                        ("alive_peak", num(alive)),
+                        (
+                            "alive_peak_frame",
+                            if alive > 0 { num(frame) } else { J::Null },
+                        ),
+                        ("alive_frames", num(frames)),
+                        (
+                            "box_m",
+                            nums(extent.a().map(|x| (x * 1000.).round() / 1000.)),
+                        ),
+                        ("y_min", height(y_min)),
+                        ("y_max", height(y_max)),
+                    ]);
+                    if let Kind::Mesh(mp) = e.kind {
+                        row["model_m"] = J::Num(mp.diag * mp.scale_range[1]);
+                    }
+                    if let Some((f, i)) = self.light_peak(k) {
+                        row["light_peak_f"] = num(start + f);
+                        row["light_peak_intensity"] = J::Num(i);
+                    }
+                    row
+                },
+            )
             .collect();
         for tr in &self.trails {
             let sample = |k: usize| &self.points[tr.first + 2 * k];
@@ -3545,7 +3561,14 @@ impl Effects {
                 .count();
             rows.push(obj([
                 ("path", st(&tr.path)),
-                ("kind", st(if tr.ribbon.is_some() { "ribbon" } else { "trail" })),
+                (
+                    "kind",
+                    st(if tr.ribbon.is_some() {
+                        "ribbon"
+                    } else {
+                        "trail"
+                    }),
+                ),
                 ("samples", num(tr.count)),
                 ("frames_with_segments", num(frames)),
                 ("width_max_m", J::Num(width)),
@@ -3902,8 +3925,8 @@ impl Bolt {
             }
             draw(&branch, 0.45);
             for j in 0..self.sub_branches {
-                let sk =
-                    1 + ((j as f64 + random(&mut rng)) * room[1] / self.sub_branches as f64) as usize;
+                let sk = 1
+                    + ((j as f64 + random(&mut rng)) * room[1] / self.sub_branches as f64) as usize;
                 let s_ang = random(&mut rng) * std::f64::consts::TAU;
                 let s_len = span * (0.06 + 0.10 * random(&mut rng));
                 let sb_dir = if b_axis.len() > 0.5 { b_axis } else { axis };
@@ -4245,7 +4268,11 @@ impl<'a> Sprite<'a> {
             let coverage = s * s * (3. - 2. * s);
             let alpha = coverage * mask * opacity;
             let lit = core * (0.82 + 0.28 * (1. - radius).clamp(0., 1.));
-            let keep = if self.paint.add { 1. } else { premul(1. - alpha) };
+            let keep = if self.paint.add {
+                1.
+            } else {
+                premul(1. - alpha)
+            };
             return (lit, alpha, keep);
         }
         if let Profile::InkPuff {
@@ -4267,7 +4294,11 @@ impl<'a> Sprite<'a> {
             let edge_band = (1.0 - ((d - 0.04).abs() / 0.14).clamp(0.0, 1.0)) * ink_edge;
             let ink_pool = core * (1.0 - 0.55 * edge_band);
             let alpha = coverage * mask * opacity;
-            let keep = if self.paint.add { 1. } else { premul(1. - alpha) };
+            let keep = if self.paint.add {
+                1.
+            } else {
+                premul(1. - alpha)
+            };
             return (ink_pool, alpha, keep);
         }
         let mut field = match self.profile {
@@ -4341,7 +4372,11 @@ impl<'a> Sprite<'a> {
             coverage *= ((boundary - width) * 20.).clamp(0., 1.);
         }
         let alpha = coverage * mask * opacity;
-        let keep = if self.paint.add { 1. } else { premul(1. - alpha) };
+        let keep = if self.paint.add {
+            1.
+        } else {
+            premul(1. - alpha)
+        };
         if rim > 0. {
             (
                 core * alpha + self.paint.edge.unwrap_or_default() * (rim * keep),
@@ -4842,7 +4877,10 @@ mod tests {
                 .collect())
         };
         let close = |vs: &[V], want: V| {
-            !vs.is_empty() && vs.iter().all(|v| (v.unit() - want).len() < 1e-9 && v.len() > 1.)
+            !vs.is_empty()
+                && vs
+                    .iter()
+                    .all(|v| (v.unit() - want).len() < 1e-9 && v.len() > 1.)
         };
         // Local +Y under Rx(90) is world +Z.
         assert!(close(&run("")?, V(0., 0., 1.)));

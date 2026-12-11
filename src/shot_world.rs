@@ -427,14 +427,13 @@ impl WorldFx {
         };
         self.groups.iter().any(|(scope, g)| {
             scope.is_none_or(|s| s == actor) && Materials::name_matches(&g.pattern, names)
-        })
-            || self.triggers.iter().any(|t| {
-                t.actions.iter().any(|a| {
-                    a.material
-                        .as_ref()
-                        .is_some_and(|p| Materials::name_matches(p, names))
-                })
+        }) || self.triggers.iter().any(|t| {
+            t.actions.iter().any(|a| {
+                a.material
+                    .as_ref()
+                    .is_some_and(|p| Materials::name_matches(p, names))
             })
+        })
     }
     /// Meshes whose material state may change during the shot (GPU re-uploads these every frame).
     pub fn dynamic(&self, actor: usize) -> Vec<bool> {
@@ -442,7 +441,14 @@ impl WorldFx {
         (0..n).map(|mid| self.touches(actor, mid)).collect()
     }
     /// `f`: output frame (trigger levels); `key_frame`: actor-clock frame (material keys).
-    fn patch(&self, actor: usize, mid: usize, f: usize, key_frame: f64, paint: &Materials) -> PaintPatch {
+    fn patch(
+        &self,
+        actor: usize,
+        mid: usize,
+        f: usize,
+        key_frame: f64,
+        paint: &Materials,
+    ) -> PaintPatch {
         let names = &self.names[actor][mid];
         let mut patch = PaintPatch::default();
         let lerp = |x: f64, y: f64, u: f64| x + (y - x) * u;
@@ -457,7 +463,8 @@ impl WorldFx {
             patch.emission =
                 mix(a.emissive, b.emissive, u, paint.base_emission(mid), mix3).or(patch.emission);
             patch.color = mix(a.color, b.color, u, paint.base_color(mid), mix3).or(patch.color);
-            patch.rough = mix(a.roughness, b.roughness, u, paint.base_rough(mid), lerp).or(patch.rough);
+            patch.rough =
+                mix(a.roughness, b.roughness, u, paint.base_rough(mid), lerp).or(patch.rough);
         }
         for (ti, trig) in self.triggers.iter().enumerate() {
             let e = self.level(ti, f);
@@ -501,7 +508,11 @@ impl WorldFx {
         }
         // shortcut: a mesh_sequence frame is matched by the first frame's mesh names; upgrade if
         // sequences change their mesh layout per frame.
-        let meshes = self.names.get(actor).map_or(0, Vec::len).min(paint.mesh_count());
+        let meshes = self
+            .names
+            .get(actor)
+            .map_or(0, Vec::len)
+            .min(paint.mesh_count());
         let patches: Vec<(usize, PaintPatch)> = (0..meshes)
             .filter(|&mid| self.touches(actor, mid))
             .map(|mid| (mid, self.patch(actor, mid, f, key_frame, paint)))
@@ -525,19 +536,28 @@ impl WorldFx {
     /// One row per trigger over frames `0..=end`: enter count and the closest approach of the
     /// tracked point to `pos` (world metres), with its frame and world position.
     pub(crate) fn proximity_report(&self) -> J {
-        arr(self.triggers.iter().zip(&self.runs).enumerate().map(|(ti, (t, run))| {
-            let (distance, frame, at) = run.closest;
-            obj([
-                ("id", st(&t.id)),
-                (
-                    "enter_count",
-                    num(self.events.iter().filter(|e| e.trigger == ti && e.enter).count()),
-                ),
-                ("min_distance_m", J::Num(distance)),
-                ("min_distance_frame", num(frame)),
-                ("min_distance_pos", nums(at.a())),
-            ])
-        }))
+        arr(self
+            .triggers
+            .iter()
+            .zip(&self.runs)
+            .enumerate()
+            .map(|(ti, (t, run))| {
+                let (distance, frame, at) = run.closest;
+                obj([
+                    ("id", st(&t.id)),
+                    (
+                        "enter_count",
+                        num(self
+                            .events
+                            .iter()
+                            .filter(|e| e.trigger == ti && e.enter)
+                            .count()),
+                    ),
+                    ("min_distance_m", J::Num(distance)),
+                    ("min_distance_frame", num(frame)),
+                    ("min_distance_pos", nums(at.a())),
+                ])
+            }))
     }
     /// `time_s`: output seconds from frame 0; `video_s`: seconds into the rendered video, whose first
     /// frame is `start` (negative before it).
@@ -620,7 +640,8 @@ impl WorldFx {
             {
                 // No loaded material: a field not yet keyed at `a` still blends from an unknown value, so
                 // it is left out.
-                let keyed3 = |x: Option<[f64; 3]>, y: Option<[f64; 3]>| x.zip(y).map(|(x, y)| mix3(x, y, u));
+                let keyed3 =
+                    |x: Option<[f64; 3]>, y: Option<[f64; 3]>| x.zip(y).map(|(x, y)| mix3(x, y, u));
                 if let Some(e) = keyed3(a.emissive, b.emissive) {
                     entry["emissive"] = nums(e);
                 }
@@ -939,41 +960,45 @@ pub fn snapshot(
     fps: f64,
     sim_t: f64,
 ) -> J {
-    let actors_json = arr(actors.iter().zip(poses).enumerate().map(|(i, (a, (world, place)))| {
-        let (clip, time) = a.timeline.active_clip(sim_t);
-        let Tr { q, s, .. } = place.decomp();
-        let mut row = obj([
-            ("key", st(&a.label)),
-            ("index", num(i)),
-            ("model", a.spec["model"].clone()),
-            ("pos", nums(place.1.a())),
-            ("rot_xyzw", nums(q.a())),
-            ("rot_deg", nums(euler_deg(q))),
-            ("scale", nums(s.a())),
-            ("clip", st(&clip)),
-            ("clip_time_s", J::Num(time)),
-        ]);
-        let mut bones = obj([]);
-        for (b, name) in a.model.names.iter().enumerate() {
-            if !name.is_empty() && bones[name.as_str()] == J::Null {
-                bones[name.as_str()] = nums(place.pt(world[b].1).a());
-            }
-        }
-        row["bones"] = bones;
-        if let Some(r) = a.timeline.root() {
-            row["root"] = obj([
-                ("bone", st(&a.model.names[r])),
-                ("pos", nums(place.pt(world[r].1).a())),
-                (
-                    "yaw_deg",
-                    J::Num(heading(
-                        q * world[r].decomp().q * a.timeline.rest_q(r).inv(),
-                    )),
-                ),
+    let actors_json = arr(actors
+        .iter()
+        .zip(poses)
+        .enumerate()
+        .map(|(i, (a, (world, place)))| {
+            let (clip, time) = a.timeline.active_clip(sim_t);
+            let Tr { q, s, .. } = place.decomp();
+            let mut row = obj([
+                ("key", st(&a.label)),
+                ("index", num(i)),
+                ("model", a.spec["model"].clone()),
+                ("pos", nums(place.1.a())),
+                ("rot_xyzw", nums(q.a())),
+                ("rot_deg", nums(euler_deg(q))),
+                ("scale", nums(s.a())),
+                ("clip", st(&clip)),
+                ("clip_time_s", J::Num(time)),
             ]);
-        }
-        row
-    }));
+            let mut bones = obj([]);
+            for (b, name) in a.model.names.iter().enumerate() {
+                if !name.is_empty() && bones[name.as_str()] == J::Null {
+                    bones[name.as_str()] = nums(place.pt(world[b].1).a());
+                }
+            }
+            row["bones"] = bones;
+            if let Some(r) = a.timeline.root() {
+                row["root"] = obj([
+                    ("bone", st(&a.model.names[r])),
+                    ("pos", nums(place.pt(world[r].1).a())),
+                    (
+                        "yaw_deg",
+                        J::Num(heading(
+                            q * world[r].decomp().q * a.timeline.rest_q(r).inv(),
+                        )),
+                    ),
+                ]);
+            }
+            row
+        }));
     let lights_json = arr(lights.iter().enumerate().map(|(i, l)| {
         let mut row = obj([
             ("kind", st(if l.is_spot() { "spot" } else { "point" })),
@@ -991,7 +1016,10 @@ pub fn snapshot(
             obj([
                 ("pos", st("m")),
                 ("rot_xyzw", st("quat_xyzw")),
-                ("rot_deg", st("deg [x,y,z], q = Rz(z)*Ry(y)*Rx(x) as actors[].rot_deg")),
+                (
+                    "rot_deg",
+                    st("deg [x,y,z], q = Rz(z)*Ry(y)*Rx(x) as actors[].rot_deg"),
+                ),
             ]),
         ),
         ("frame", num(end)),
@@ -999,7 +1027,10 @@ pub fn snapshot(
         ("fps", J::Num(fps)),
         ("actors", actors_json),
         ("lights", lights_json),
-        ("materials", fx.material_state(end, crate::keys::frame(sim_t, fps), paints)),
+        (
+            "materials",
+            fx.material_state(end, crate::keys::frame(sim_t, fps), paints),
+        ),
         ("triggers", fx.trigger_state(end)),
     ])
 }

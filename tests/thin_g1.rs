@@ -25,7 +25,11 @@ fn ff(dir: &Path, args: &[&str], job: &str) -> (bool, Val, String) {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    (out.status.success(), parse_json(&stdout), format!("{stdout}{stderr}"))
+    (
+        out.status.success(),
+        parse_json(&stdout),
+        format!("{stdout}{stderr}"),
+    )
 }
 
 fn shot(extra: &str, output: &str) -> String {
@@ -43,14 +47,22 @@ fn scene(tag: &str) -> TempDir {
 #[test]
 fn a_shot_reports_probe_numbers_and_no_codes_unless_asked() {
     let dir = scene("thin_g1_probe");
-    let (ok, res, text) = ff(dir.path(), &["submit", "--standalone", "--json"], &shot("", "out.png"));
+    let (ok, res, text) = ff(
+        dir.path(),
+        &["submit", "--standalone", "--json"],
+        &shot("", "out.png"),
+    );
     assert!(ok, "{text}");
     let probe = res.get("result").get("probe");
     for name in ["clipped", "black"] {
         let v = probe.get(name).as_f64();
         assert!((0.0..=1.0).contains(&v), "{name} is a share: {text}");
     }
-    assert_eq!(probe.get("codes"), &Val::Null, "no thresholds, no codes: {text}");
+    assert_eq!(
+        probe.get("codes"),
+        &Val::Null,
+        "no thresholds, no codes: {text}"
+    );
     assert_eq!(probe.get("ok"), &Val::Null, "no verdict: {text}");
 }
 
@@ -70,7 +82,11 @@ fn request_thresholds_make_codes_and_cli_allow_drops_them() {
         &job,
     );
     assert!(ok, "{text}");
-    assert_eq!(res.get("result").get("probe").get("codes"), &Val::Null, "{text}");
+    assert_eq!(
+        res.get("result").get("probe").get("codes"),
+        &Val::Null,
+        "{text}"
+    );
 }
 
 #[test]
@@ -79,14 +95,21 @@ fn autotune_is_accepted_and_renders_exactly_the_requested_output() {
     for (i, intensity) in [0.4, 0.41, 0.42].into_iter().enumerate() {
         let out = format!("out{i}.png");
         let job = shot("", &out).replace("0.4}", &format!("{intensity}}}"));
-        let (ok, res, text) = ff(dir.path(), &["shot", "--autotune", "--standalone", "--json"], &job);
+        let (ok, res, text) = ff(
+            dir.path(),
+            &["shot", "--autotune", "--standalone", "--json"],
+            &job,
+        );
         assert!(ok, "{text}");
         assert!(dir.path().join(&out).is_file(), "{out} missing: {text}");
         let result = res.get("result");
         assert_eq!(result.get("auto_explore"), &Val::Null, "no sweep: {text}");
         assert_eq!(result.get("locked"), &Val::Null, "no lock: {text}");
     }
-    assert!(!dir.path().join("tune").join("ledger").exists(), "no ledger");
+    assert!(
+        !dir.path().join("tune").join("ledger").exists(),
+        "no ledger"
+    );
 }
 
 #[test]
@@ -94,7 +117,12 @@ fn explore_renders_one_cell_per_listed_value() {
     let dir = scene("thin_g1_explore");
     let (ok, res, text) = ff(
         dir.path(),
-        &["explore", "bloom.intensity=0.2:0.5:0.8:1.1", "--standalone", "--json"],
+        &[
+            "explore",
+            "bloom.intensity=0.2:0.5:0.8:1.1",
+            "--standalone",
+            "--json",
+        ],
         &shot("", "out.png"),
     );
     assert!(ok, "{text}");
@@ -118,7 +146,10 @@ fn an_entry_error_carries_no_generic_hint() {
         .unwrap();
     let reply = parse_json(&String::from_utf8_lossy(&out.stdout));
     assert!(!out.status.success());
-    assert!(reply.get("error").as_str().contains("missing.json"), "{reply:?}");
+    assert!(
+        reply.get("error").as_str().contains("missing.json"),
+        "{reply:?}"
+    );
     assert_eq!(reply.get("hint"), &Val::Null, "{reply:?}");
 }
 

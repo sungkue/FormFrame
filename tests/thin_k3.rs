@@ -12,7 +12,11 @@ use common::{
 use std::{fs, path::Path};
 
 fn submit(dir: &Path, job: &str) -> Result<Val, String> {
-    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), Some(dir));
+    let out = run_cli(
+        &["submit", "--standalone", "--json", "-"],
+        Some(job),
+        Some(dir),
+    );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if out.status.success() {
         Ok(parse_json(&stdout))
@@ -58,7 +62,11 @@ fn springs_past_the_old_caps_bake_finite() {
     assert!(baked.get("ticks_120hz").as_f64() > 300.0, "{baked:?}");
     assert!(baked.get("posed_bone_frames").as_f64() > 0.0, "{baked:?}");
     let guards = baked.get("guards");
-    assert_eq!(guards.get("nonfinite_bone_frames").as_f64(), 0.0, "{baked:?}");
+    assert_eq!(
+        guards.get("nonfinite_bone_frames").as_f64(),
+        0.0,
+        "{baked:?}"
+    );
     // relative_air reads one coefficient for wind and motion, so the body-motion one is refused
     let e = bake(
         tmp.path(),
@@ -67,7 +75,10 @@ fn springs_past_the_old_caps_bake_finite() {
         r#"{"spring_chains":[{"Bones":["hand.R"],"WindMode":"relative_air","Drag":0.04}]}"#,
     )
     .unwrap_err();
-    assert!(e.contains("WindMode relative_air does not read Drag"), "{e}");
+    assert!(
+        e.contains("WindMode relative_air does not read Drag"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -153,7 +164,10 @@ fn trajectory(tag: &str, actors: &str) -> Result<Val, String> {
 }
 
 fn end_pos(t: &Val, label: &str) -> [f64; 3] {
-    v3(t.get("frames").as_arr()[20].get("actors").get(label).get("pos"))
+    v3(t.get("frames").as_arr()[20]
+        .get("actors")
+        .get(label)
+        .get("pos"))
 }
 
 #[test]
@@ -172,14 +186,20 @@ fn six_dof_values_are_used_as_given_or_rejected_by_name() {
     .unwrap();
     let (two, four) = (end_pos(&t, "two"), end_pos(&t, "four"));
     assert!(two[2] < -1.0, "two {two:?}");
-    assert!((four[2] / two[2] - 2.0).abs() < 1e-6, "two {two:?} four {four:?}");
+    assert!(
+        (four[2] / two[2] - 2.0).abs() < 1e-6,
+        "two {two:?} four {four:?}"
+    );
     // a thrust past f64 range is refused by name instead of writing a NaN track
     let e = trajectory(
         "k3_inf_thrust",
         r#"{"model":"@GLB","motion_6dof":{"duration_s":2,"mass":100,"commands":[{"t":0,"throttle":1e308}]}}"#,
     )
     .unwrap_err();
-    assert!(e.contains("6dof trajectory became non-finite at t = "), "{e}");
+    assert!(
+        e.contains("6dof trajectory became non-finite at t = "),
+        "{e}"
+    );
 
     // eccentricity was clamped to 0.95: an open orbit runs with mu given ...
     let open = r#"{"model":"@GLB","label":"comet","motion_6dof":{"kind":"orbital","duration_s":2,

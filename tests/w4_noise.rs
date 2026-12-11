@@ -36,7 +36,8 @@ fn number_tokens(text: &str) -> Vec<&str> {
             }
             b'-' | b'0'..=b'9' => {
                 let start = i;
-                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
                     i += 1;
                 }
                 out.push(&text[start..i]);
@@ -152,15 +153,37 @@ fn cache_budgets_and_job_history_are_named_by_job_list_not_by_every_reply() {
     .unwrap();
     let m = &reply["metrics"];
     assert!(m["wall_s"].f().unwrap() > 0.);
-    for k in ["model_budget_bytes", "gpu_resident_budget_bytes", "job_history_budget_bytes", "job_history_entries"] {
+    for k in [
+        "model_budget_bytes",
+        "gpu_resident_budget_bytes",
+        "job_history_budget_bytes",
+        "job_history_entries",
+    ] {
         assert_eq!(m["cache"][k], J::Null, "{k} in {}", reply.dump());
     }
-    assert_eq!(m["warnings"], J::Null, "no warnings, no key: {}", reply.dump());
+    assert_eq!(
+        m["warnings"],
+        J::Null,
+        "no warnings, no key: {}",
+        reply.dump()
+    );
     let list = parse(submit(r#"{"op":"job-list"}"#).as_bytes()).unwrap();
     let cache = &list["result"]["cache"];
-    assert!(cache["model_budget_bytes"].f().unwrap() > 0., "{}", list.dump());
-    assert!(cache["job_history_budget_bytes"].f().unwrap() > 0., "{}", list.dump());
-    assert_eq!(list["metrics"]["cache"], J::Null, "named once, in the result");
+    assert!(
+        cache["model_budget_bytes"].f().unwrap() > 0.,
+        "{}",
+        list.dump()
+    );
+    assert!(
+        cache["job_history_budget_bytes"].f().unwrap() > 0.,
+        "{}",
+        list.dump()
+    );
+    assert_eq!(
+        list["metrics"]["cache"],
+        J::Null,
+        "named once, in the result"
+    );
 }
 
 #[test]

@@ -22,7 +22,15 @@ fn still_rig(dir: &Path) {
     ];
     let (mut verts, mut joints, mut weights, mut tris) = (vec![], vec![], vec![], vec![]);
     for (k, (lo, hi)) in boxes.into_iter().enumerate() {
-        append_box_bone(&mut verts, &mut joints, &mut weights, &mut tris, lo, hi, k as u8);
+        append_box_bone(
+            &mut verts,
+            &mut joints,
+            &mut weights,
+            &mut tris,
+            lo,
+            hi,
+            k as u8,
+        );
     }
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for p in &verts {
@@ -128,11 +136,22 @@ fn a_partial_thresholds_override_changes_only_its_metric() {
     assert_eq!(jitter.get("status").as_str(), "warn", "{raw}");
     assert_eq!(jitter.get("threshold").get("warn").as_f64(), -1.0);
     for metric in ["floor_penetration_cm", "bone_length_change_pct"] {
-        let (a, b) = (base.get("metrics").get(metric), r.get("metrics").get(metric));
-        assert_eq!(a.get("threshold"), b.get("threshold"), "{metric} built-in bound: {raw}");
+        let (a, b) = (
+            base.get("metrics").get(metric),
+            r.get("metrics").get(metric),
+        );
+        assert_eq!(
+            a.get("threshold"),
+            b.get("threshold"),
+            "{metric} built-in bound: {raw}"
+        );
         assert_eq!(b.get("status").as_str(), "pass", "{metric}: {raw}");
     }
-    assert_eq!(r.get("metrics").get("fall").get("status").as_str(), "unrated", "{raw}");
+    assert_eq!(
+        r.get("metrics").get("fall").get("status").as_str(),
+        "unrated",
+        "{raw}"
+    );
 
     // a null entry turns the metric's rating off; it is listed, and never changes the verdict
     let (raw, off) = score(
@@ -156,7 +175,13 @@ fn a_partial_thresholds_override_changes_only_its_metric() {
 fn new_detections_are_rated_only_when_named_or_in_the_gate() {
     let tmp = TempDir::new("thin_q1_unnamed");
     still_rig(tmp.path());
-    const NEW: [&str; 5] = ["mesh_penetration_cm", "fall", "popping", "floating", "com_drift"];
+    const NEW: [&str; 5] = [
+        "mesh_penetration_cm",
+        "fall",
+        "popping",
+        "floating",
+        "com_drift",
+    ];
     let (raw, r) = score(tmp.path(), "");
     assert_eq!(r.get("status").as_str(), "pass", "{raw}");
     for metric in NEW {
@@ -164,13 +189,22 @@ fn new_detections_are_rated_only_when_named_or_in_the_gate() {
         assert_eq!(m.get("status").as_str(), "unrated", "{metric}: {raw}");
         assert_eq!(m.get("value").as_f64(), 0.0, "{metric}: {raw}");
     }
-    assert!(NEW.iter().all(|k| names(r.get("unrated")).contains(k)), "{raw}");
+    assert!(
+        NEW.iter().all(|k| names(r.get("unrated")).contains(k)),
+        "{raw}"
+    );
     // measured_metrics leaves out the detections without a thresholds entry, as before they were
     // measured (this clip has no not_applicable or null-entry metric)
-    let rated = r.get("metrics").as_obj().values().filter(|m| {
-        matches!(m.get("status").as_str(), "pass" | "warn" | "fail")
-    });
-    assert_eq!(r.get("measured_metrics").as_f64(), rated.count() as f64, "{raw}");
+    let rated = r
+        .get("metrics")
+        .as_obj()
+        .values()
+        .filter(|m| matches!(m.get("status").as_str(), "pass" | "warn" | "fail"));
+    assert_eq!(
+        r.get("measured_metrics").as_f64(),
+        rated.count() as f64,
+        "{raw}"
+    );
 
     let (raw, named) = score(
         tmp.path(),
@@ -179,9 +213,17 @@ fn new_detections_are_rated_only_when_named_or_in_the_gate() {
     for metric in ["mesh_penetration_cm", "fall"] {
         let m = named.get("metrics").get(metric);
         assert_eq!(m.get("status").as_str(), "pass", "{metric}: {raw}");
-        assert_eq!(m.get("threshold").get("fail").as_f64(), 0.0, "{metric}: {raw}");
+        assert_eq!(
+            m.get("threshold").get("fail").as_f64(),
+            0.0,
+            "{metric}: {raw}"
+        );
     }
-    assert_eq!(named.get("metrics").get("popping").get("status").as_str(), "unrated", "{raw}");
+    assert_eq!(
+        named.get("metrics").get("popping").get("status").as_str(),
+        "unrated",
+        "{raw}"
+    );
 
     let (raw, gate) = score(tmp.path(), r#","output_mode":"gate""#);
     assert_eq!(gate.get("status").as_str(), "PASS", "{raw}");
@@ -201,7 +243,12 @@ fn hero_idle_keeps_the_baseline_verdicts() {
     let (raw, r) = score_model(tmp.path(), hero, "idle", "");
     assert_eq!(r.get("status").as_str(), "pass", "{raw}");
     let status = |k: &str| r.get("metrics").get(k).get("status").as_str().to_owned();
-    for k in ["bone_length_change_pct", "floor_penetration_cm", "foot_slide_cm", "jitter_m_s2"] {
+    for k in [
+        "bone_length_change_pct",
+        "floor_penetration_cm",
+        "foot_slide_cm",
+        "jitter_m_s2",
+    ] {
         assert_eq!(status(k), "pass", "{k}: {raw}");
     }
     for k in [
@@ -213,11 +260,20 @@ fn hero_idle_keeps_the_baseline_verdicts() {
     ] {
         assert_eq!(status(k), "unmeasured", "{k}: {raw}");
     }
-    for k in ["mesh_penetration_cm", "fall", "popping", "floating", "com_drift"] {
+    for k in [
+        "mesh_penetration_cm",
+        "fall",
+        "popping",
+        "floating",
+        "com_drift",
+    ] {
         assert_eq!(status(k), "unrated", "{k}: {raw}");
     }
     assert_eq!(r.get("measured_metrics").as_f64(), 4.0, "{raw}");
-    assert!(r.get("suggested_patches").as_arr_or_empty().is_empty(), "{raw}");
+    assert!(
+        r.get("suggested_patches").as_arr_or_empty().is_empty(),
+        "{raw}"
+    );
 }
 
 #[test]

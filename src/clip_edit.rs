@@ -88,9 +88,7 @@ impl Retime {
         } else if p > keys[keys.len() - 1][0] {
             f64::INFINITY
         } else {
-            let idx = keys
-                .partition_point(|k| k[0] < p)
-                .clamp(1, keys.len() - 1);
+            let idx = keys.partition_point(|k| k[0] < p).clamp(1, keys.len() - 1);
             let (a, b) = (keys[idx - 1], keys[idx]);
             a[1] + (b[1] - a[1]) * (p - a[0]) / (b[0] - a[0])
         }
@@ -1112,7 +1110,16 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     }
     if gate != J::Null {
         // The palm_clearance_cm the next auto_apply_safe step would set, as clip-edit request paths.
-        let patches = reach_patches(m, &used_spec, &j["reach_ik"], &gate, 1, n, unit_cm, &mut vec![])?;
+        let patches = reach_patches(
+            m,
+            &used_spec,
+            &j["reach_ik"],
+            &gate,
+            1,
+            n,
+            unit_cm,
+            &mut vec![],
+        )?;
         if !patches.is_empty() {
             res["suggested_patches"] = arr(patches.iter().map(|p| {
                 obj([
@@ -1283,7 +1290,10 @@ fn lap(
 
 /// A table as `{cols, rows}`: the column names once, one array per row.
 fn columns(cols: &[&str], rows: impl IntoIterator<Item = J>) -> J {
-    obj([("cols", arr(cols.iter().map(|c| st(c)))), ("rows", arr(rows))])
+    obj([
+        ("cols", arr(cols.iter().map(|c| st(c)))),
+        ("rows", arr(rows)),
+    ])
 }
 
 /// `keyposes[].ik` rows (one per goal): the count of goals reached on every judged frame, and a
@@ -1296,9 +1306,13 @@ fn keypose_misses(rows: Vec<J>) -> J {
         "unreachable_deficit_m",
         "unreachable_frames",
     ];
-    let (reached, missed): (Vec<J>, Vec<J>) =
-        rows.into_iter().partition(|r| r["target_reached"] == J::Bool(true));
-    let mut out = columns(&COLS, missed.iter().map(|r| arr(COLS.map(|c| r[c].clone()))));
+    let (reached, missed): (Vec<J>, Vec<J>) = rows
+        .into_iter()
+        .partition(|r| r["target_reached"] == J::Bool(true));
+    let mut out = columns(
+        &COLS,
+        missed.iter().map(|r| arr(COLS.map(|c| r[c].clone()))),
+    );
     out["reached"] = num(reached.len());
     out
 }

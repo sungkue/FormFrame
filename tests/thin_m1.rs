@@ -42,7 +42,11 @@ fn mesh_qa_without_stage_or_thresholds_reports_numbers_only() {
         r#"{{"op":"mesh-qa","model":"{model}","compact":true}}"#
     ));
     for verdict in ["passed", "failed_checks", "suggested_patches", "gate"] {
-        assert_eq!(c.get(verdict), &Val::Null, "{verdict} without a request: {c:?}");
+        assert_eq!(
+            c.get(verdict),
+            &Val::Null,
+            "{verdict} without a request: {c:?}"
+        );
     }
     let summary = c.get("summary").as_str();
     assert!(
@@ -76,7 +80,13 @@ fn mesh_qa_without_stage_or_thresholds_reports_numbers_only() {
     for verdict in ["passed", "gate", "suggested_patches"] {
         assert_eq!(full.get(verdict), &Val::Null, "{verdict}: {full:?}");
     }
-    assert!(!full.get("edge_finish").get("worst_razor_spans").as_arr().is_empty());
+    assert!(
+        !full
+            .get("edge_finish")
+            .get("worst_razor_spans")
+            .as_arr()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -107,7 +117,12 @@ fn mesh_qa_stage_gives_a_verdict_without_the_detail_share_rule() {
         r#"{{"op":"mesh-qa","model":"{model}","compact":true,"thresholds":{{"razor_edge_ratio":0.9}}}}"#
     ));
     assert!(razor_only.get("passed").as_bool(), "{razor_only:?}");
-    assert!(razor_only.get("summary").as_str().starts_with("MESH_QA=PASS "));
+    assert!(
+        razor_only
+            .get("summary")
+            .as_str()
+            .starts_with("MESH_QA=PASS ")
+    );
 }
 
 #[test]
@@ -120,7 +135,10 @@ fn mesh_qa_thresholds_change_the_classification() {
     let wide_rest = result(&format!(
         r#"{{"op":"mesh-qa","model":"{model}","compact":true,"thresholds":{{"rest_dihedral_deg":120}}}}"#
     ));
-    assert_eq!(wide_rest.get("detail_hierarchy").get("rest_pct").as_f64(), 100.0);
+    assert_eq!(
+        wide_rest.get("detail_hierarchy").get("rest_pct").as_f64(),
+        100.0
+    );
     // classification settings alone ask for no verdict
     assert_eq!(wide_rest.get("passed"), &Val::Null);
 
@@ -131,19 +149,34 @@ fn mesh_qa_thresholds_change_the_classification() {
         r#"{{"op":"mesh-qa","model":"{model}","stage":1,"compact":true}}"#
     ));
     let topo = staged.get("topology");
-    assert_eq!(topo.get("floating_islands").get("count").as_f64(), 1.0, "{topo:?}");
+    assert_eq!(
+        topo.get("floating_islands").get("count").as_f64(),
+        1.0,
+        "{topo:?}"
+    );
     assert!(codes(staged.get("failed_checks")).contains(&"FLOATING_ISLANDS".into()));
     let rows = topo.get("components").get("rows").as_arr();
     assert_eq!(rows.len(), 2);
     let small = rows[1].as_arr();
-    assert_eq!(small[0].as_f64(), 12.0, "triangles of the 5 cm box: {small:?}");
-    assert!(small[1].as_f64() < 0.01 && small[3].as_f64() > 0.3, "{small:?}");
+    assert_eq!(
+        small[0].as_f64(),
+        12.0,
+        "triangles of the 5 cm box: {small:?}"
+    );
+    assert!(
+        small[1].as_f64() < 0.01 && small[3].as_f64() > 0.3,
+        "{small:?}"
+    );
 
     let wider = result(&format!(
         r#"{{"op":"mesh-qa","model":"{model}","stage":1,"compact":true,"thresholds":{{"floating_area_ratio":0.001}}}}"#
     ));
     assert_eq!(
-        wider.get("topology").get("floating_islands").get("count").as_f64(),
+        wider
+            .get("topology")
+            .get("floating_islands")
+            .get("count")
+            .as_f64(),
         0.0
     );
     assert!(wider.get("passed").as_bool(), "{wider:?}");
@@ -206,5 +239,10 @@ fn shape_diff_of_a_model_against_its_own_render_is_identity() {
         r#"{{"op":"shape-diff","model":"{model}","reference":"{reference}","camera":{camera},"compact":true,"thresholds":{{"silhouette_iou":0.9,"contour_chamfer_px":4,"aspect_ratio_err_pct":5}}}}"#
     ));
     assert!(judged.get("passed").as_bool(), "{judged:?}");
-    assert!(judged.get("summary").as_str().starts_with("SHAPE_DIFF=PASS "));
+    assert!(
+        judged
+            .get("summary")
+            .as_str()
+            .starts_with("SHAPE_DIFF=PASS ")
+    );
 }

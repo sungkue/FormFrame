@@ -27,7 +27,9 @@ fn adjusted_row<'a>(response: &'a Val, field: &str, why: &str) -> &'a Val {
         .get("adjusted")
         .as_arr_or_empty()
         .iter()
-        .find(|r| r.get("field") == &Val::Str(field.into()) && r.get("why") == &Val::Str(why.into()))
+        .find(|r| {
+            r.get("field") == &Val::Str(field.into()) && r.get("why") == &Val::Str(why.into())
+        })
         .unwrap_or_else(|| panic!("no adjusted row {field}/{why} in {response:?}"))
 }
 

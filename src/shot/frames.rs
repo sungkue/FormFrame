@@ -907,11 +907,8 @@ fn render_cpu(
                 if index == 0
                     && let Some((_, rgb_im)) = frame.images.iter().find(|(n, _)| n == "rgb")
                 {
-                    let _ = first_probe.set(frame_probe::report(
-                        rgb_im,
-                        &frame.hero_mask,
-                        &frame.z,
-                    ));
+                    let _ =
+                        first_probe.set(frame_probe::report(rgb_im, &frame.hero_mask, &frame.z));
                 }
                 if let (Some(pr), Some((_, image))) =
                     (&jsonl, frame.images.iter().find(|(n, _)| n == "rgb"))
@@ -1334,7 +1331,13 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         });
         node_offset += 1;
     }
-    push_instances(instance_groups, &ctx.cpu_instance_caps, view, &mut node_offset, &mut geometry);
+    push_instances(
+        instance_groups,
+        &ctx.cpu_instance_caps,
+        view,
+        &mut node_offset,
+        &mut geometry,
+    );
     if let Some(s) = row {
         for g in &mut geometry {
             g.slot = s.slot_of_offset(g.offset);

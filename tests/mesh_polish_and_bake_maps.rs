@@ -740,7 +740,11 @@ fn mesh_polish_preserves_skinning_and_strips_orphaned_morph_metadata() {
         .unwrap_or_else(|| panic!("no model row in adjusted: {bevel_res:?}"))
         .get("got");
     assert_eq!(dropped.get("targets").as_f64(), 1.0, "{bevel_res:?}");
-    assert_eq!(dropped.get("weight_channels").as_f64(), 2.0, "{bevel_res:?}");
+    assert_eq!(
+        dropped.get("weight_channels").as_f64(),
+        2.0,
+        "{bevel_res:?}"
+    );
 
     let sdf_req = format!(
         r#"{{"op":"mesh-polish","model":"{raw_str}","output":"{sdf_str}","mode":"sdf_fillet","bevel_radius":0.025,"sdf_resolution":32,"taubin_iters":3}}"#

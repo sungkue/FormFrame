@@ -46,11 +46,22 @@ fn rig_qa_measures_without_verdict_and_names_branch_sources() {
     let dir = tmp.path();
     let r = pillar(dir);
     // no `front` in the request: the +Z default, not read from the mesh
-    assert_eq!(r.get("result").get("front"), &parse_json("[0,0,1]"), "{r:?}");
-    assert_eq!(r.get("result").get("front_source").as_str(), "default", "{r:?}");
+    assert_eq!(
+        r.get("result").get("front"),
+        &parse_json("[0,0,1]"),
+        "{r:?}"
+    );
+    assert_eq!(
+        r.get("result").get("front_source").as_str(),
+        "default",
+        "{r:?}"
+    );
     let qa = r.get("result").get("rig_qa");
     // numbers only: no thresholds, so no status and no patches
-    assert!(qa.get("total_opposite_pull_verts").as_f64() >= 0.0, "{qa:?}");
+    assert!(
+        qa.get("total_opposite_pull_verts").as_f64() >= 0.0,
+        "{qa:?}"
+    );
     assert!(qa.get("max_volume_collapse_pct").as_f64() >= 0.0, "{qa:?}");
     assert!(qa.get("weight_spike_pct").as_f64() >= 0.0, "{qa:?}");
     assert_eq!(qa.get("status"), &Val::Null, "{qa:?}");
@@ -58,8 +69,16 @@ fn rig_qa_measures_without_verdict_and_names_branch_sources() {
     assert!(!qa.get("problem_joints").as_arr().is_empty(), "{qa:?}");
     // an unreadable bone name is reported as the torso fallback, the mapped one as caller
     let src = qa.get("branch_source");
-    assert_eq!(src.get("fallback").as_arr(), &[Val::Str("zork".into())], "{qa:?}");
-    assert_eq!(src.get("caller").as_arr(), &[Val::Str("blip".into())], "{qa:?}");
+    assert_eq!(
+        src.get("fallback").as_arr(),
+        &[Val::Str("zork".into())],
+        "{qa:?}"
+    );
+    assert_eq!(
+        src.get("caller").as_arr(),
+        &[Val::Str("blip".into())],
+        "{qa:?}"
+    );
 
     // thresholds given: status and the joints past a warn bound
     let (_, judged) = run_cli_parsed(
@@ -70,7 +89,10 @@ fn rig_qa_measures_without_verdict_and_names_branch_sources() {
     let qa = judged.get("result").get("rig_qa");
     assert_eq!(qa.get("status").as_str(), "warn", "{qa:?}");
     for p in qa.get("problem_joints").as_arr() {
-        assert_eq!(p.get("over").as_arr(), &[Val::Str("volume_collapse_pct".into())]);
+        assert_eq!(
+            p.get("over").as_arr(),
+            &[Val::Str("volume_collapse_pct".into())]
+        );
     }
 }
 

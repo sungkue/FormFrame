@@ -385,7 +385,8 @@ impl Meter {
             lufs(mean(&gated))
         };
         // a spectrum of numerical residue has no meaningful centre: None where the peak is
-        let centroid = |c: [f64; 2], peak: Option<f64>| peak.map(|_| c[0] / c[1]).filter(|x| x.is_finite());
+        let centroid =
+            |c: [f64; 2], peak: Option<f64>| peak.map(|_| c[0] / c[1]).filter(|x| x.is_finite());
         let total = self
             .rows
             .iter()
@@ -524,9 +525,21 @@ mod tests {
                     "{sr} {level}: {}",
                     out.lufs_i.unwrap()
                 );
-                assert!((out.lufs_max_m.unwrap() - level).abs() < 0.1, "{:?}", out.lufs_max_m);
-                assert!((out.peak_db.unwrap() - level).abs() < 0.05, "{:?}", out.peak_db);
-                assert!((out.rms_db.unwrap() - (level - 3.01)).abs() < 0.05, "{:?}", out.rms_db);
+                assert!(
+                    (out.lufs_max_m.unwrap() - level).abs() < 0.1,
+                    "{:?}",
+                    out.lufs_max_m
+                );
+                assert!(
+                    (out.peak_db.unwrap() - level).abs() < 0.05,
+                    "{:?}",
+                    out.peak_db
+                );
+                assert!(
+                    (out.rms_db.unwrap() - (level - 3.01)).abs() < 0.05,
+                    "{:?}",
+                    out.rms_db
+                );
             }
         }
     }
@@ -534,7 +547,11 @@ mod tests {
     #[test]
     fn sine_centroid_band_and_clipping() {
         let out = run(48000, &sine(48000, 440., 1., 2.));
-        assert!((out.centroid_hz.unwrap() - 440.).abs() < 5., "{:?}", out.centroid_hz);
+        assert!(
+            (out.centroid_hz.unwrap() - 440.).abs() < 5.,
+            "{:?}",
+            out.centroid_hz
+        );
         assert_eq!(out.rows.len(), 8);
         for r in &out.rows {
             // columns: t, lufs_m, peak, centroid, <60, 60-250, 250-2k, 2k-6k, >6k

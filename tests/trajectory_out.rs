@@ -58,8 +58,14 @@ fn dry_run_trajectory_matches_rendered_flight_6dof_state() {
     let preview = dry.get("preview");
     assert!(preview.get("trajectory_out").as_str().ends_with("dry.json"));
     assert_eq!(preview.get("frames").as_f64(), 13.0);
-    assert!(!dir.join("frames").exists(), "dry run must not render frames");
-    assert!(!dir.join("state.json").exists(), "dry run writes only the trajectory");
+    assert!(
+        !dir.join("frames").exists(),
+        "dry run must not render frames"
+    );
+    assert!(
+        !dir.join("state.json").exists(),
+        "dry run writes only the trajectory"
+    );
     let dry_text = fs::read_to_string(dir.join("dry.json")).unwrap();
     let traj = parse_json(&dry_text);
     let units = traj.get("units");
@@ -70,11 +76,18 @@ fn dry_run_trajectory_matches_rendered_flight_6dof_state() {
     assert_eq!(frames.len(), 13);
     for (i, f) in frames.iter().enumerate() {
         assert_eq!(f.get("frame").as_f64(), i as f64);
-        assert_eq!(f.get("actors").get("ship").get("rot_xyzw").as_arr().len(), 4);
+        assert_eq!(
+            f.get("actors").get("ship").get("rot_xyzw").as_arr().len(),
+            4
+        );
         assert_eq!(f.get("camera").get("pos").as_arr().len(), 3);
     }
     let ship = |i: usize| v3(frames[i].get("actors").get("ship").get("pos"));
-    assert!(ship(0) != ship(12), "the 6-DOF ship should move: {:?}", ship(0));
+    assert!(
+        ship(0) != ship(12),
+        "the 6-DOF ship should move: {:?}",
+        ship(0)
+    );
     for f in frames {
         let cam = f.get("camera");
         assert_eq!(cam.get("up").as_arr().len(), 3);
@@ -87,7 +100,10 @@ fn dry_run_trajectory_matches_rendered_flight_6dof_state() {
     assert_eq!(v3(flight(0).get("vel_mps")), [3., 0., 0.]);
     let mass = |i: usize| flight(i).get("mass_kg").as_f64();
     assert!((mass(0) - 1200.).abs() < 1e-9, "wet mass {}", mass(0));
-    assert!(mass(12) < mass(6) && mass(6) < mass(0) && mass(12) > 1000., "fuel burn");
+    assert!(
+        mass(12) < mass(6) && mass(6) < mass(0) && mass(12) > 1000.,
+        "fuel burn"
+    );
     for i in [0, 6, 12] {
         let throttle = flight(i).get("throttle").as_f64();
         assert!((0. ..=1.).contains(&throttle), "throttle {throttle}");

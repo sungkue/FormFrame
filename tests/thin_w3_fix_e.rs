@@ -11,7 +11,13 @@ use std::{fs, path::Path};
 
 const FPS: f64 = 30.;
 
-fn append_box(verts: &mut Vec<[f32; 3]>, tris: &mut Vec<[u16; 3]>, lo: [f32; 3], hi: [f32; 3], segs: usize) {
+fn append_box(
+    verts: &mut Vec<[f32; 3]>,
+    tris: &mut Vec<[u16; 3]>,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    segs: usize,
+) {
     let [x0, y0, z0] = lo;
     let [x1, y1, z1] = hi;
     let base = verts.len() as u16;
@@ -95,7 +101,11 @@ fn human(dir: &Path) -> String {
 }
 
 fn ok(dir: &Path, job: &str) -> Val {
-    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), Some(dir));
+    let out = run_cli(
+        &["submit", "--standalone", "--json", "-"],
+        Some(job),
+        Some(dir),
+    );
     let v = parse_json(&String::from_utf8_lossy(&out.stdout));
     assert_eq!(v.get("error"), &Val::Null, "{job}\n-> {v:?}");
     v
@@ -112,7 +122,13 @@ fn walk(dir: &Path, clip: &str, loco: &str) -> Val {
     r.get("result").get("locomotion").clone()
 }
 
-fn sample(dir: &Path, model: &str, clip: &str, bones: &[&str], frames: impl Iterator<Item = usize>) -> Vec<Val> {
+fn sample(
+    dir: &Path,
+    model: &str,
+    clip: &str,
+    bones: &[&str],
+    frames: impl Iterator<Item = usize>,
+) -> Vec<Val> {
     let bones: Vec<String> = bones.iter().map(|b| format!("\"{b}\"")).collect();
     let frames: Vec<String> = frames.map(|f| f.to_string()).collect();
     let r = ok(
@@ -133,8 +149,13 @@ fn p3(v: &Val) -> [f64; 3] {
 
 /// Column `name` of `moves` row `i`.
 fn col<'a>(moves: &'a Val, i: usize, name: &str) -> &'a Val {
-    let c = moves.get("cols").as_arr().iter().position(|c| c.as_str() == name);
-    &moves.get("rows").as_arr()[i].as_arr()[c.unwrap_or_else(|| panic!("no column {name} in {moves:?}"))]
+    let c = moves
+        .get("cols")
+        .as_arr()
+        .iter()
+        .position(|c| c.as_str() == name);
+    &moves.get("rows").as_arr()[i].as_arr()
+        [c.unwrap_or_else(|| panic!("no column {name} in {moves:?}"))]
 }
 
 fn f(moves: &Val, i: usize, name: &str) -> f64 {
@@ -162,16 +183,28 @@ fn a_walk_row_reports_leg_length_hip_drop_and_knee_flexion_of_the_posed_skeleton
     let tmp = TempDir::new("fix_e_walk");
     let d = tmp.path();
     human(d);
-    let loco = walk(d, "w", r#"{"moves":[{"do":"walk","dist_m":2},{"do":"stop"}]}"#);
+    let loco = walk(
+        d,
+        "w",
+        r#"{"moves":[{"do":"walk","dist_m":2},{"do":"stop"}]}"#,
+    );
     let m = loco.get("moves");
     let (ground, hip) = rest_hips(d);
     let h = 0.5 * (hip[0] + hip[1]);
     // the gait's leg length is the rig's rest hip height; stride is stated against it
     near2(f(m, 0, "leg_m"), h, "leg_m");
-    near2(f(m, 0, "stride_leg"), f(m, 0, "stride_m") / f(m, 0, "leg_m"), "stride_leg");
+    near2(
+        f(m, 0, "stride_leg"),
+        f(m, 0, "stride_m") / f(m, 0, "leg_m"),
+        "stride_leg",
+    );
     // straight ahead: no turn in place, so the mean speed is over the whole move
     assert_eq!(f(m, 0, "turn_s"), 0.);
-    near2(f(m, 0, "v_mean"), f(m, 0, "dist_m") / (f(m, 0, "t1") - f(m, 0, "t0")), "v_mean");
+    near2(
+        f(m, 0, "v_mean"),
+        f(m, 0, "dist_m") / (f(m, 0, "t1") - f(m, 0, "t0")),
+        "v_mean",
+    );
 
     // hip_drop and knee flexion re-measured on the output clip, frame by frame
     let (t0, t1) = (f(m, 0, "t0"), f(m, 0, "t1"));
@@ -180,9 +213,15 @@ fn a_walk_row_reports_leg_length_hip_drop_and_knee_flexion_of_the_posed_skeleton
     let rest = &sample(d, "human.glb", "@rest", &LEGS, 0..1)[0];
     let flex = |row: &Val, s: &str| {
         let [a, b, c] = ["thigh", "shin", "foot"].map(|n| p3(row.get(&format!("{n}.{s}"))));
-        let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - b[0], c[1] - b[1], c[2] - b[2]]);
+        let (u, v) = (
+            [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+            [c[0] - b[0], c[1] - b[1], c[2] - b[2]],
+        );
         let n = |x: [f64; 3]| (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
-        ((u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / n(u) / n(v)).clamp(-1., 1.).acos().to_degrees()
+        ((u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / n(u) / n(v))
+            .clamp(-1., 1.)
+            .acos()
+            .to_degrees()
     };
     let (mut drop, mut drop_f, mut knee) = (f64::MIN, 0, 0f64);
     for (row, &fi) in fr.iter().zip(&frames) {
@@ -195,12 +234,25 @@ fn a_walk_row_reports_leg_length_hip_drop_and_knee_flexion_of_the_posed_skeleton
         }
     }
     near2(f(m, 0, "hip_drop"), drop, "hip_drop");
-    assert!((f(m, 0, "hip_drop_at_s") - drop_f as f64 / FPS).abs() <= 1.5 / FPS, "hip_drop_at_s {m:?}");
+    assert!(
+        (f(m, 0, "hip_drop_at_s") - drop_f as f64 / FPS).abs() <= 1.5 / FPS,
+        "hip_drop_at_s {m:?}"
+    );
     // planted knees only: never more than the largest flexion of any knee
-    assert!(f(m, 0, "knee_max_deg") <= knee + 1., "knee_max_deg {} > any knee {knee}", f(m, 0, "knee_max_deg"));
+    assert!(
+        f(m, 0, "knee_max_deg") <= knee + 1.,
+        "knee_max_deg {} > any knee {knee}",
+        f(m, 0, "knee_max_deg")
+    );
     let at = f(m, 0, "knee_max_at_s");
-    assert!(at >= t0 - 1e-9 && at <= t1 + 1e-9, "knee_max_at_s {at} outside [{t0}, {t1}]");
-    assert!(f(m, 0, "root_shift_m") >= 0. && f(m, 0, "tilt_max_deg") >= 0., "{m:?}");
+    assert!(
+        at >= t0 - 1e-9 && at <= t1 + 1e-9,
+        "knee_max_at_s {at} outside [{t0}, {t1}]"
+    );
+    assert!(
+        f(m, 0, "root_shift_m") >= 0. && f(m, 0, "tilt_max_deg") >= 0.,
+        "{m:?}"
+    );
 }
 
 #[test]
@@ -209,10 +261,20 @@ fn a_walk_to_a_goal_behind_the_shoulder_reports_its_turn_apart_from_the_travel()
     let d = tmp.path();
     human(d);
     // the rig faces +Z; a goal on +X starts with a 90 degree turn in place
-    let m = walk(d, "side", r#"{"moves":[{"do":"walk","to":[2,0]},{"do":"stop"}]}"#).get("moves").clone();
+    let m = walk(
+        d,
+        "side",
+        r#"{"moves":[{"do":"walk","to":[2,0]},{"do":"stop"}]}"#,
+    )
+    .get("moves")
+    .clone();
     let turn = f(&m, 0, "turn_s");
     // the same turn requested on its own (facing the same goal) takes the same time
-    let alone = walk(d, "turn", r#"{"moves":[{"do":"turn","face":[2,0]},{"do":"walk","dist_m":2},{"do":"stop"}]}"#);
+    let alone = walk(
+        d,
+        "turn",
+        r#"{"moves":[{"do":"turn","face":[2,0]},{"do":"walk","dist_m":2},{"do":"stop"}]}"#,
+    );
     let a = alone.get("moves");
     assert!(turn > 0., "{m:?}");
     assert!(
@@ -241,15 +303,37 @@ fn end_split_is_the_feet_distance_at_the_move_end_minus_the_rest_stance() {
     };
     for (clip, loco) in [
         ("arrive", r#"{"moves":[{"do":"walk","dist_m":2}]}"#),
-        ("stopped", r#"{"moves":[{"do":"walk","dist_m":2},{"do":"stop"}]}"#),
+        (
+            "stopped",
+            r#"{"moves":[{"do":"walk","dist_m":2},{"do":"stop"}]}"#,
+        ),
     ] {
         let m = walk(d, clip, loco).get("moves").clone();
         let last = m.get("rows").as_arr().len() - 1;
         let fe = (f(&m, last, "t1") * FPS).round() as usize;
-        let end = &sample(d, &format!("{clip}.glb"), clip, &["foot.L", "foot.R"], [fe].into_iter())[0];
-        near2(f(&m, last, "end_split_m"), gap(end) - gap(rest), &format!("{clip} end_split_m"));
+        let end = &sample(
+            d,
+            &format!("{clip}.glb"),
+            clip,
+            &["foot.L", "foot.R"],
+            [fe].into_iter(),
+        )[0];
+        near2(
+            f(&m, last, "end_split_m"),
+            gap(end) - gap(rest),
+            &format!("{clip} end_split_m"),
+        );
     }
     // a stop squares the stance: each foot within square_frac (0.15) of a leg length of its spot
-    let m = walk(d, "stopped2", r#"{"moves":[{"do":"walk","dist_m":2},{"do":"stop"}]}"#).get("moves").clone();
-    assert!(f(&m, 1, "end_split_m").abs() <= 0.3 * f(&m, 1, "leg_m"), "{m:?}");
+    let m = walk(
+        d,
+        "stopped2",
+        r#"{"moves":[{"do":"walk","dist_m":2},{"do":"stop"}]}"#,
+    )
+    .get("moves")
+    .clone();
+    assert!(
+        f(&m, 1, "end_split_m").abs() <= 0.3 * f(&m, 1, "leg_m"),
+        "{m:?}"
+    );
 }

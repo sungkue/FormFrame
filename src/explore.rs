@@ -48,7 +48,10 @@ impl ExploreResult {
             ("sheet", st(sheet_path)),
             ("dir", st(dir)),
             ("axes", arr(self.axes.iter().map(|(n, _)| st(n)))),
-            ("grid", arr(self.axes.iter().map(|(_, v)| arr(v.iter().cloned())))),
+            (
+                "grid",
+                arr(self.axes.iter().map(|(_, v)| arr(v.iter().cloned()))),
+            ),
             ("cells", arr(cells)),
         ])
     }
@@ -276,7 +279,10 @@ mod tests {
         let cells = j["cells"].items().unwrap();
         assert_eq!(cells[0]["probe"]["clipped"], J::Num(0.0));
         // a cell carries its own reply's engine changes, and only then
-        assert_eq!(cells[0]["adjusted"].items().unwrap()[0]["field"], st("width"));
+        assert_eq!(
+            cells[0]["adjusted"].items().unwrap()[0]["field"],
+            st("width")
+        );
         assert_eq!(cells[1]["adjusted"], J::Null);
         assert_eq!(j["hint_cell"], J::Null);
     }
@@ -321,13 +327,19 @@ mod tests {
     #[test]
     fn a_rejected_cell_exports_its_reason_and_a_failed_one_its_error() {
         let r = explore(&axes2()[..1], TILE, &mut |n, p| match n {
-            2 => (Outcome::Rejected("gain: light_keys[0].gain overrides it".into()), None),
+            2 => (
+                Outcome::Rejected("gain: light_keys[0].gain overrides it".into()),
+                None,
+            ),
             3 => (Outcome::Failed("render failed".into()), None),
             _ => rendered(n, p),
         });
         let j = r.to_json("s.png", "d");
         let cells = j["cells"].items().unwrap();
-        assert_eq!(cells[1]["rejected"].s().unwrap(), "gain: light_keys[0].gain overrides it");
+        assert_eq!(
+            cells[1]["rejected"].s().unwrap(),
+            "gain: light_keys[0].gain overrides it"
+        );
         assert_eq!(cells[2]["error"].s().unwrap(), "render failed");
         let dir = temp("rejected");
         let paths = r.write_cell_patches(&dir, "sc").unwrap();
@@ -393,12 +405,15 @@ mod tests {
         // exposure (#AN): one stop each way, not 0.145 / 2.12 / 4.10 around 0.58
         let exposure = spec("exposure", 0.1, 8.0, 0.58, 0.058, true);
         let v = axis_values(&exposure, 0.58);
-        assert!((v[0] - 0.29).abs() < 1e-6 && v[1] == 0.58 && (v[2] - 1.16).abs() < 1e-6, "{v:?}");
+        assert!(
+            (v[0] - 0.29).abs() < 1e-6 && v[1] == 0.58 && (v[2] - 1.16).abs() < 1e-6,
+            "{v:?}"
+        );
         let axes = [
             exposure,
             spec("bloom.intensity", 0.1, 8.0, 0.4, 0.04, true),
             spec("point_lights.0.intensity", 0.1, 8.0, 7.9, 0.79, true), // at the top: shifted down
-            spec("glow_gain", 0.01, 10.0, 1.0, 0.5, true),               // coarse JND: 3 JND > 1 stop
+            spec("glow_gain", 0.01, 10.0, 1.0, 0.5, true), // coarse JND: 3 JND > 1 stop
             spec("falloff_exp", 1.0, 12.0, 2.0, 0.4, false),
             spec("bloom.radius", 1.0, 64.0, 64.0, 1.2, false), // at the top
             spec("vignette", 0.0, 1.0, 0.5, 0.0125, false),
@@ -423,7 +438,11 @@ mod tests {
                 a.name
             );
             if log {
-                assert!((1.9999..=4.0001).contains(&step), "{}: {step}x is not 1-2 stops", a.name);
+                assert!(
+                    (1.9999..=4.0001).contains(&step),
+                    "{}: {step}x is not 1-2 stops",
+                    a.name
+                );
             }
             let window_fits_around = (if log {
                 a.default / rule >= a.min && a.default * rule <= a.max
@@ -431,7 +450,11 @@ mod tests {
                 a.default - rule >= a.min && a.default + rule <= a.max
             }) && !whole_range;
             if window_fits_around {
-                assert_eq!(v[1], a.default, "{}: the current value is the centre", a.name);
+                assert_eq!(
+                    v[1], a.default,
+                    "{}: the current value is the centre",
+                    a.name
+                );
             } else {
                 assert!(v.contains(&a.default) || whole_range, "{}: {v:?}", a.name);
             }

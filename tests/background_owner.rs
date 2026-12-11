@@ -154,7 +154,10 @@ fn fields_the_job_wrote_that_the_extension_hides_are_warned() {
 
 #[test]
 fn transparent_and_an_extension_background_is_an_error() {
-    let (result, _, _) = run("bg_transparent", r#""space":{},"exposure":1,"background":"transparent""#);
+    let (result, _, _) = run(
+        "bg_transparent",
+        r#""space":{},"exposure":1,"background":"transparent""#,
+    );
     let err = result.unwrap_err().to_string();
     assert!(
         err.contains("transparent") && err.contains("space"),

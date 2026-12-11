@@ -50,7 +50,10 @@ fn only_if_pass_runs_after_a_clean_framing_qa() {
     let fqa = format!(
         r#"{{"id":"fqa","op":"framing-qa","model":"{model}","clip":"Action","fps":30,"start_frame":0,"end_frame":2,"width":320,"height":180,"camera":{{"pos":[0,1,8],"target":[0,0.9,0]}}}}"#
     );
-    let steps = format!(r#"[{fqa},{}]"#, probe(&model, "after", r#","only_if_pass":"@fqa""#));
+    let steps = format!(
+        r#"[{fqa},{}]"#,
+        probe(&model, "after", r#","only_if_pass":"@fqa""#)
+    );
     let (ok, out) = batch(dir.path(), &steps, false);
     assert!(ok, "{out}");
     let rows = step_records(&out);
@@ -98,7 +101,11 @@ fn only_if_runs_or_skips_on_the_numbers_it_reads() {
     let steps = format!(
         "[{},{},{}]",
         probe(&model, "probe", ""),
-        probe(&model, "met", r#","only_if":["@probe.result.node_count",">",0]"#),
+        probe(
+            &model,
+            "met",
+            r#","only_if":["@probe.result.node_count",">",0]"#
+        ),
         probe(
             &model,
             "unmet",
@@ -114,7 +121,10 @@ fn only_if_runs_or_skips_on_the_numbers_it_reads() {
     assert_eq!(rows[1].get("status").as_str(), "executed", "{out}");
     let unmet = &rows[2];
     assert_eq!(unmet.get("status").as_str(), "skipped", "{out}");
-    assert!(unmet.get("reason").as_str().starts_with("only_if:"), "{out}");
+    assert!(
+        unmet.get("reason").as_str().starts_with("only_if:"),
+        "{out}"
+    );
     let checked = unmet.get("only_if").as_arr();
     assert_eq!(checked.len(), 2, "{out}");
     assert_eq!(checked[0].get("ref").as_str(), "@probe.result.node_count");
@@ -135,7 +145,11 @@ fn only_if_on_a_missing_path_fails_before_the_step_runs() {
     let steps = format!(
         "[{},{}]",
         probe(&model, "probe", ""),
-        probe(&model, "bad", r#","only_if":["@probe.result.no_such_field","<",1]"#)
+        probe(
+            &model,
+            "bad",
+            r#","only_if":["@probe.result.no_such_field","<",1]"#
+        )
     );
     let (ok, out) = batch(dir.path(), &steps, false);
     assert!(!ok, "{out}");
@@ -156,7 +170,11 @@ fn dry_run_checks_only_if_shape_and_reference() {
             probe(&model, "next", &format!(r#","only_if":{cond}"#))
         )
     };
-    let (ok, out) = batch(dir.path(), &job(r#"["@probe.result.node_count",">",0]"#), true);
+    let (ok, out) = batch(
+        dir.path(),
+        &job(r#"["@probe.result.node_count",">",0]"#),
+        true,
+    );
     assert!(ok, "{out}");
     assert!(
         step_records(&out)
@@ -164,8 +182,16 @@ fn dry_run_checks_only_if_shape_and_reference() {
             .all(|s| s.get("status").as_str() == "planned"),
         "{out}"
     );
-    let (ok, out) = batch(dir.path(), &job(r#"["@probe.result.node_count","~",0]"#), true);
+    let (ok, out) = batch(
+        dir.path(),
+        &job(r#"["@probe.result.node_count","~",0]"#),
+        true,
+    );
     assert!(!ok && out.contains("step next: only_if: expected"), "{out}");
-    let (ok, out) = batch(dir.path(), &job(r#"["@nope.result.node_count",">",0]"#), true);
+    let (ok, out) = batch(
+        dir.path(),
+        &job(r#"["@nope.result.node_count",">",0]"#),
+        true,
+    );
     assert!(!ok && out.contains("unknown previous step @nope"), "{out}");
 }

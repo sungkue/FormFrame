@@ -180,12 +180,28 @@ fn angles_from_offset(offset: V) -> (f64, f64, f64) {
 /// is frame height / (2 tan(fov / 2)) / min(width / height, 1), at least 0.15 m.
 /// `over_shoulder` is computed from the shoulder point instead.
 const SHOT_SIZES: [(&str, [&str; 2], f64, f64, f64, f64, f64); 6] = [
-    ("extreme_closeup", ["head", "head"], 0.0, 0.22, 50.0, 0.0, 0.0),
+    (
+        "extreme_closeup",
+        ["head", "head"],
+        0.0,
+        0.22,
+        50.0,
+        0.0,
+        0.0,
+    ),
     ("closeup", ["head", "chest"], 0.25, 0.38, 50.0, 8.0, 2.0),
     ("medium", ["chest", "hips"], 0.30, 0.72, 42.0, 12.0, 3.0),
     ("full", ["center", "center"], 0.0, 1.24, 38.0, 15.0, 4.0),
     ("wide", ["center", "center"], 0.0, 2.15, 32.0, 18.0, 6.0),
-    ("low_angle_hero", ["chest", "hips"], 0.45, 1.32, 34.0, 20.0, -18.0),
+    (
+        "low_angle_hero",
+        ["chest", "hips"],
+        0.45,
+        1.32,
+        34.0,
+        20.0,
+        -18.0,
+    ),
 ];
 
 /// What `camera.shot_size` `name` stands for (`SHOT_SIZES`), as `tool preset shot_size <name>` shows it.
@@ -207,7 +223,10 @@ pub(crate) fn shot_size_fields(name: &str) -> R<J> {
         .find(|s| s.0 == name)
         .ok_or("unknown shot_size")?;
     Ok(obj([
-        ("target", obj([("from", st(from)), ("to", st(to)), ("t", J::Num(t))])),
+        (
+            "target",
+            obj([("from", st(from)), ("to", st(to)), ("t", J::Num(t))]),
+        ),
         ("frame_height_x_subject_height", J::Num(frame_h)),
         ("fov_deg", J::Num(fov)),
         ("yaw_from_facing_deg", J::Num(yaw)),
@@ -413,7 +432,9 @@ impl<'j> CameraState<'j> {
             target,
             eye: Eye::At(eye),
             fov: mix(self.fov, b.fov),
-            up: Q::default().slerp(Q::arc(self.up, b.up), u).rot(self.up.unit()),
+            up: Q::default()
+                .slerp(Q::arc(self.up, b.up), u)
+                .rot(self.up.unit()),
             roll: mix(self.roll, b.roll),
             ortho_scale: mix(self.ortho_scale, b.ortho_scale),
             projection: self.projection,

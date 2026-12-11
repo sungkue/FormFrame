@@ -21,12 +21,22 @@ pub fn curve(spec: &J, u: f64) -> R<f64> {
 /// frame (step curves, `visible`) is reached exactly.
 pub fn frame(t: f64, fps: f64) -> f64 {
     let f = t * fps;
-    if (f - f.round()).abs() < 1e-6 { f.round() } else { f }
+    if (f - f.round()).abs() < 1e-6 {
+        f.round()
+    } else {
+        f
+    }
 }
 
 /// One field between keys `a` and `b` at eased `u`. Under hold a field set at `a` is set at `b`, so `b`
 /// alone says whether the track keys it; a field first set at `b` blends from `base`.
-pub fn mix<T: Copy>(a: Option<T>, b: Option<T>, u: f64, base: T, lerp: impl Fn(T, T, f64) -> T) -> Option<T> {
+pub fn mix<T: Copy>(
+    a: Option<T>,
+    b: Option<T>,
+    u: f64,
+    base: T,
+    lerp: impl Fn(T, T, f64) -> T,
+) -> Option<T> {
     b.map(|y| lerp(a.unwrap_or(base), y, u))
 }
 
@@ -103,7 +113,11 @@ mod tests {
         Ok(())
     }
     fn key(t: f64, curve: &str, a: Option<f64>, b: Option<f64>) -> (f64, J, K) {
-        (t, if curve.is_empty() { J::Null } else { st(curve) }, (a, b))
+        (
+            t,
+            if curve.is_empty() { J::Null } else { st(curve) },
+            (a, b),
+        )
     }
     fn value(tr: &Track<S>, t: f64, field: fn(&S) -> Option<f64>, base: f64) -> Option<f64> {
         let (a, b, u) = tr.at(t).unwrap();
@@ -125,13 +139,29 @@ mod tests {
         let a = |t| value(&tr, t, |s| s.a, -1.);
         let b = |t| value(&tr, t, |s| s.b, 0.);
         // `a` omitted at 10 holds 1; the step curve at 10 holds it until 20.
-        assert_eq!((a(-5.), a(5.), a(10.), a(19.), a(20.), a(30.)), (Some(1.), Some(1.), Some(1.), Some(1.), Some(3.), Some(3.)));
+        assert_eq!(
+            (a(-5.), a(5.), a(10.), a(19.), a(20.), a(30.)),
+            (Some(1.), Some(1.), Some(1.), Some(1.), Some(3.), Some(3.))
+        );
         // `b` is unset before 0 and blends from its base 0 to 5 over 0..10, then holds.
-        assert_eq!((b(-5.), b(5.), b(10.), b(25.)), (None, Some(2.5), Some(5.), Some(5.)));
-        assert_eq!(curve(&st("ease"), 0.25).unwrap(), curve(&st("smoothstep"), 0.25).unwrap());
+        assert_eq!(
+            (b(-5.), b(5.), b(10.), b(25.)),
+            (None, Some(2.5), Some(5.), Some(5.))
+        );
+        assert_eq!(
+            curve(&st("ease"), 0.25).unwrap(),
+            curve(&st("smoothstep"), 0.25).unwrap()
+        );
         // 7 / 25 * 25 is 7.000000000000001 in f64; a key on frame 7 must still be reached.
         assert_eq!((frame(7. / 25., 25.), frame(0.5 / 30., 30.)), (7., 0.5));
-        assert!(Track::build("test", [key(1., "", None, None), key(1., "", None, None)], set).is_err());
+        assert!(
+            Track::build(
+                "test",
+                [key(1., "", None, None), key(1., "", None, None)],
+                set
+            )
+            .is_err()
+        );
         assert!(Track::build("test", [key(1., "wobble", None, None)], set).is_err());
     }
 }

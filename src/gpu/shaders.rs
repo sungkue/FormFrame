@@ -4002,7 +4002,9 @@ fn custom_fs_lighting() -> &'static (String, Vec<String>) {
 
 /// The custom_shader fragment source, the expanded line of the file's first line, and whether the
 /// opt-in lighting group is in (its uniforms are bound per draw only then).
-pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize, bool) {
+pub(crate) fn build_custom_mesh_fs(
+    spec: &crate::material::CustomShaderSpec,
+) -> (String, usize, bool) {
     let mut src = String::from(CUSTOM_FS_PRELUDE);
     // a key the file declares itself (same type: checked when the job was parsed) is not declared twice
     let own = crate::shader_contract::glsl_globals(&spec.source);
@@ -4416,12 +4418,25 @@ mod tests {
         assert!(lit);
         assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
         assert_eq!(CUSTOM_FS_MAIN.matches(CUSTOM_FS_RT2_DEFAULT).count(), 1);
-        assert!(full.ends_with(&CUSTOM_FS_MAIN.replace(CUSTOM_FS_RT2_DEFAULT, CUSTOM_FS_RT2_OPTIN)));
+        assert!(
+            full.ends_with(&CUSTOM_FS_MAIN.replace(CUSTOM_FS_RT2_DEFAULT, CUSTOM_FS_RT2_OPTIN))
+        );
         let globals = crate::shader_contract::glsl_globals(&full);
         for g in &globals {
-            assert_eq!(globals.iter().filter(|o| o.name == g.name).count(), 1, "{g} declared twice");
+            assert_eq!(
+                globals.iter().filter(|o| o.name == g.name).count(),
+                1,
+                "{g} declared twice"
+            );
         }
-        for name in ["ff_lit", "ff_env", "shade_surface", "dir_shadow_vis", "u_num_local", "ff_out_rough"] {
+        for name in [
+            "ff_lit",
+            "ff_env",
+            "shade_surface",
+            "dir_shadow_vis",
+            "u_num_local",
+            "ff_out_rough",
+        ] {
             assert!(globals.iter().any(|g| g.name == name), "{name} missing");
         }
         // the lighting uniforms left out are the prelude's, with the same type
@@ -4432,7 +4447,9 @@ mod tests {
             }
         }
         assert!(GLSL_LIGHTING.contains(&format!("#define MAX_LOCAL_LIGHTS {MAX_LOCAL_LIGHTS}\n")));
-        assert!(GLSL_LIGHTING.contains(&format!("#define MAX_SHADOW_LAYERS {MAX_SHADOW_LAYERS}\n")));
+        assert!(
+            GLSL_LIGHTING.contains(&format!("#define MAX_SHADOW_LAYERS {MAX_SHADOW_LAYERS}\n"))
+        );
     }
 
     #[test]

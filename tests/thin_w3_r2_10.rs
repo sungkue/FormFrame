@@ -137,7 +137,11 @@ fn frame_at(f: &Path, video: &Path, t_s: f64) -> Vec<u8> {
 
 /// The error of `job` piped from `dir` (a piped job has no folder: relative inputs come from `dir`).
 fn refused(dir: &Path, job: &str) -> String {
-    let out = run_cli(&["submit", "--standalone", "--json", "-"], Some(job), Some(dir));
+    let out = run_cli(
+        &["submit", "--standalone", "--json", "-"],
+        Some(job),
+        Some(dir),
+    );
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(!out.status.success(), "{text}");
     parse_json(&text).get("error").as_str().to_owned()

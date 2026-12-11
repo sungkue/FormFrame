@@ -389,7 +389,10 @@ mod tests {
     fn verdict_reads_status_then_passed_and_nothing_else() {
         let v = |s: &str| verdict_of(&crate::json::parse(s.as_bytes()).unwrap());
         assert_eq!(v(r#"{"status":"OK"}"#), Some(Verdict::Pass));
-        assert_eq!(v(r#"{"status":"PASS","passed":false}"#), Some(Verdict::Pass));
+        assert_eq!(
+            v(r#"{"status":"PASS","passed":false}"#),
+            Some(Verdict::Pass)
+        );
         assert_eq!(v(r#"{"status":"warn"}"#), Some(Verdict::Warn));
         assert_eq!(v(r#"{"passed":false}"#), Some(Verdict::Fail));
         assert_eq!(v(r#"{"status":"DONE","passed":true}"#), Some(Verdict::Pass));

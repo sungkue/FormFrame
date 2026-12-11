@@ -5,8 +5,11 @@ use formframe::override_merge::load_overrides;
 /// not a patch file to read.
 #[test]
 fn a_key_value_override_whose_value_ends_in_json_is_a_pair() {
-    let fs = load_overrides("events_out=p1.events.json,trajectory_out = t.traj.json", "inline")
-        .unwrap();
+    let fs = load_overrides(
+        "events_out=p1.events.json,trajectory_out = t.traj.json",
+        "inline",
+    )
+    .unwrap();
     assert_eq!(fs.len(), 1);
     assert_eq!(fs[0].scope, "inline");
     assert_eq!(

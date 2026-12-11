@@ -202,7 +202,12 @@ fn a_motion_check_of_the_single_dry_run_is_reported_by_the_batch_dry_run() {
     let d = hero("fixb_motion");
     // the camera sits on its target: only the motion and camera simulation sees it
     let flat = r#","camera":{"pos":[0,1,0],"target":[0,1,0]}"#;
-    let fields = |extra: &str| shot_fields(d.path(), extra).replace(r#","camera":{"pos":[0,1.2,3.5],"target":[0,1,0],"fov_deg":40}"#, flat);
+    let fields = |extra: &str| {
+        shot_fields(d.path(), extra).replace(
+            r#","camera":{"pos":[0,1.2,3.5],"target":[0,1,0],"fov_deg":40}"#,
+            flat,
+        )
+    };
     // a batch shot samples 3 report rows, so its single twin asks for the same
     let job = format!(
         r#"{{{},"frames_report":{{"rows":3}},"output":"{}"}}"#,
@@ -213,9 +218,16 @@ fn a_motion_check_of_the_single_dry_run_is_reported_by_the_batch_dry_run() {
     assert!(!ok, "{single:?}");
     let expected = single.get("error").as_str();
     assert!(expected.contains("no view basis"), "{expected}");
-    let (ok, reply) = batch(d.path(), &[format!(r#"{{"id":"flat",{}}}"#, fields(""))], true);
+    let (ok, reply) = batch(
+        d.path(),
+        &[format!(r#"{{"id":"flat",{}}}"#, fields(""))],
+        true,
+    );
     assert!(!ok, "{reply:?}");
-    assert_eq!(reply.get("error").as_str(), format!("a/v1/flat: {expected}"));
+    assert_eq!(
+        reply.get("error").as_str(),
+        format!("a/v1/flat: {expected}")
+    );
 }
 
 #[test]
@@ -261,5 +273,8 @@ fn a_real_run_of_a_small_good_batch_still_works() {
     assert!(ok, "{reply:?}");
     let rows = rows(&reply);
     assert_eq!(rows[0].get("status").as_str(), "executed", "{rows:?}");
-    assert!(Path::new(rows[0].get("product").as_str()).is_file(), "{rows:?}");
+    assert!(
+        Path::new(rows[0].get("product").as_str()).is_file(),
+        "{rows:?}"
+    );
 }

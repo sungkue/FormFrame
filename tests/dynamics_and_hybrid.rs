@@ -442,7 +442,10 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
     );
     // the measurements stay; no taste verdict or patch is derived from them
     let momentum = r.get("dynamics").get("momentum");
-    assert!(momentum.get("peak_speed_m_s").as_f64() > 1.5, "{momentum:?}");
+    assert!(
+        momentum.get("peak_speed_m_s").as_f64() > 1.5,
+        "{momentum:?}"
+    );
     assert!(
         momentum.get("follow_through_ratio").as_f64() < 0.65
             || momentum.get("follow_through_ms").as_f64() < 120.0,
@@ -469,8 +472,18 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
         Some(2),
         r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"unarmed","thresholds":{"jitter_m_s2":{"warn":10000,"fail":20000,"direction":"max"}}}"#,
     );
-    let kin = |r: &Val, k: &str| r.get("result").get("dynamics").get("kinematics").get(k).as_f64();
-    for k in ["max_local_angular_accel_deg_s2", "max_linear_jerk_m_s3", "jerk_spike_count"] {
+    let kin = |r: &Val, k: &str| {
+        r.get("result")
+            .get("dynamics")
+            .get("kinematics")
+            .get(k)
+            .as_f64()
+    };
+    for k in [
+        "max_local_angular_accel_deg_s2",
+        "max_linear_jerk_m_s3",
+        "jerk_spike_count",
+    ] {
         assert_eq!(kin(&res_advisory, k), kin(&res_unarmed_same, k), "{k}");
     }
     assert_eq!(
@@ -478,7 +491,12 @@ fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
         res_unarmed_same.get("result").get("status").as_str()
     );
     assert!(
-        res_advisory.get("result").get("dynamics").get("mass_summary").get("total_mass_kg").as_f64()
+        res_advisory
+            .get("result")
+            .get("dynamics")
+            .get("mass_summary")
+            .get("total_mass_kg")
+            .as_f64()
             > res_unarmed_same
                 .get("result")
                 .get("dynamics")

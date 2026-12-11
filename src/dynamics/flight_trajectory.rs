@@ -337,7 +337,11 @@ pub fn parse_flight_spec(j: &J) -> R<FlightTrajectorySpec> {
         J::Null => None,
         t => match t.f()? {
             t if t > 0. => Some(t),
-            t => return fail(&format!("flight_6dof target.tolerance_m must be > 0, got {t}")),
+            t => {
+                return fail(&format!(
+                    "flight_6dof target.tolerance_m must be > 0, got {t}"
+                ));
+            }
         },
     };
     let target = if j["target"] == J::Null {
@@ -1197,9 +1201,14 @@ mod tests {
             Ok(solve_flight_trajectory(&s)?.report("x").0)
         };
         // [5, 10] s runs 1 + 0.5: 0.5 throttle past full for 5 s
-        let both = row(r#"[{"start_s": 0, "end_s": 10}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
-        assert!((both["burn_excess_throttle_s"].f()? - 2.5).abs() < 1e-12, "{both:?}");
-        let apart = row(r#"[{"start_s": 0, "end_s": 5}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
+        let both =
+            row(r#"[{"start_s": 0, "end_s": 10}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
+        assert!(
+            (both["burn_excess_throttle_s"].f()? - 2.5).abs() < 1e-12,
+            "{both:?}"
+        );
+        let apart =
+            row(r#"[{"start_s": 0, "end_s": 5}, {"start_s": 5, "end_s": 15, "throttle": 0.5}]"#)?;
         assert_eq!(apart["burn_excess_throttle_s"], J::Null);
         Ok(())
     }

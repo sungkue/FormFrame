@@ -470,7 +470,10 @@ mod tests {
         let e = resolve(&[&root], &labels, &[]).unwrap_err().to_string();
         assert!(e.starts_with("stage: give the placement once"), "{e}");
         let e = resolve(&[&actor], &labels, &[]).unwrap_err().to_string();
-        assert!(e.starts_with("actors[0].stage: give the placement once"), "{e}");
+        assert!(
+            e.starts_with("actors[0].stage: give the placement once"),
+            "{e}"
+        );
     }
 
     #[test]

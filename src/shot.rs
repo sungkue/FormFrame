@@ -25,7 +25,6 @@ mod views;
 mod world;
 use camera::camera;
 pub use camera::tracks_only;
-pub use world::{TRACK_OUTPUTS, track_output};
 pub(crate) use camera::{SubjectFrame, evaluate_camera, shot_size_fields, track_vec};
 use output_plan::OutputPlan;
 use renderer::Renderer;
@@ -43,6 +42,7 @@ use std::{
 };
 use views::{CameraRig, Lighting, Subject, Tracks, Views};
 use world::World;
+pub use world::{TRACK_OUTPUTS, track_output};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SeqMode {
@@ -3120,7 +3120,17 @@ pub(crate) fn panel_pass(
     draw(
         &mut frame, &geometry, view, style, film, cam.center, radius, ground,
     );
-    frame.resolve(film, view, None, frame_index, 0.0, &geometry, style, &[], false);
+    frame.resolve(
+        film,
+        view,
+        None,
+        frame_index,
+        0.0,
+        &geometry,
+        style,
+        &[],
+        false,
+    );
     frame.images.pop().unwrap().1
 }
 
@@ -3138,8 +3148,15 @@ pub(crate) fn view_from_camera_spec(
     let extent = hi - lo;
     let radius = (hi - center).len().max(0.01);
     let body = crate::body::Body::resolve(m, &J::Null, "rig_roles").unwrap_or_default();
-    let subj =
-        SubjectFrame::from_actor(m, &body, world, crate::math::Tr::default().mat(), lo, hi, None);
+    let subj = SubjectFrame::from_actor(
+        m,
+        &body,
+        world,
+        crate::math::Tr::default().mat(),
+        lo,
+        hi,
+        None,
+    );
     let cam = if *cam_spec != J::Null {
         cam_spec.clone()
     } else {
@@ -3285,7 +3302,13 @@ pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
             paths.push(path(out, n.s()?, i)?)
         }
     }
-    for field in ["camera_track", "light_track", "state_out", "events_out", "trajectory_out"] {
+    for field in [
+        "camera_track",
+        "light_track",
+        "state_out",
+        "events_out",
+        "trajectory_out",
+    ] {
         if let Ok(p) = result[field].s() {
             paths.push(PathBuf::from(p));
         }
@@ -4050,21 +4073,24 @@ fn actor_samples_at(
     clock: &crate::vfx::Clock,
     per_mesh: usize,
 ) -> Vec<V> {
-    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(Vec::new, |(m, world, place, hidden)| {
-        let mut points = Vec::new();
-        for (mid, mesh) in m.meshes.iter().enumerate() {
-            if mesh.verts.is_empty() || hidden.get(mid).copied() == Some(true) {
-                continue;
+    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(
+        Vec::new,
+        |(m, world, place, hidden)| {
+            let mut points = Vec::new();
+            for (mid, mesh) in m.meshes.iter().enumerate() {
+                if mesh.verts.is_empty() || hidden.get(mid).copied() == Some(true) {
+                    continue;
+                }
+                let stride = (mesh.verts.len() / per_mesh).max(1);
+                points.extend(
+                    mesh.skin_samples(&world, stride)
+                        .into_iter()
+                        .map(|p| place.pt(p)),
+                );
             }
-            let stride = (mesh.verts.len() / per_mesh).max(1);
-            points.extend(
-                mesh.skin_samples(&world, stride)
-                    .into_iter()
-                    .map(|p| place.pt(p)),
-            );
-        }
-        points
-    })
+            points
+        },
+    )
 }
 
 /// The model `a` draws on frame `frame_idx` with its world and placement: the mesh sequence's frame model, else
@@ -4120,10 +4146,13 @@ fn actor_framing_at(
     clock: &crate::vfx::Clock,
     per_mesh: usize,
 ) -> crate::coverage::Drawn {
-    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(Default::default, |(m, w, place, hidden)| {
-        let body = a.sequence.is_none().then_some(&a.timeline.body);
-        crate::coverage::Drawn::of(m, &w, place, body, hidden, per_mesh)
-    })
+    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(
+        Default::default,
+        |(m, w, place, hidden)| {
+            let body = a.sequence.is_none().then_some(&a.timeline.body);
+            crate::coverage::Drawn::of(m, &w, place, body, hidden, per_mesh)
+        },
+    )
 }
 
 /// Node offset of each actor's draws (prefix sums of the actors' node counts, in draw order), then the total:
@@ -4970,7 +4999,17 @@ mod tests {
             &film,
             None,
         );
-        seq_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[], false);
+        seq_frame.resolve(
+            &film,
+            view,
+            None,
+            0,
+            0.0,
+            &geom,
+            Style::legacy(),
+            &[],
+            false,
+        );
 
         let mut par_frame = Frame::new(&["rgb".into()], view.w, view.h, &film);
         par_frame.prepare_environment(view, Style::legacy(), &film, 0.0);
@@ -4985,7 +5024,17 @@ mod tests {
             3.,
             0.,
         );
-        par_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[], false);
+        par_frame.resolve(
+            &film,
+            view,
+            None,
+            0,
+            0.0,
+            &geom,
+            Style::legacy(),
+            &[],
+            false,
+        );
 
         let seq_rgb = &seq_frame
             .images

@@ -1401,7 +1401,10 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         ("peak_g", J::Num(peak_g)),
         ("peak_heat_flux", J::Num(peak_heat_flux)),
         ("arc_qa", arc.to_json()),
-        ("attitude", super::attitude(samples.iter().map(|(t, tr)| (t0 + t, tr.q)))),
+        (
+            "attitude",
+            super::attitude(samples.iter().map(|(t, tr)| (t0 + t, tr.q))),
+        ),
         (
             "bodies",
             arr(passes.iter().enumerate().map(|(i, p)| p.to_json(i, t0))),
@@ -1668,8 +1671,14 @@ mod tests {
     fn preset_kinds_start_at_their_first_aim() -> R<()> {
         for (json, want) in [
             (r#"{"kind": "reentry", "duration_s": 9.5}"#, 32.0),
-            (r#"{"kind": "reentry", "duration_s": 9.5, "retrograde": true}"#, 148.0),
-            (r#"{"kind": "orbital", "duration_s": 12.5, "attitude_mode": "retrograde"}"#, 180.0),
+            (
+                r#"{"kind": "reentry", "duration_s": 9.5, "retrograde": true}"#,
+                148.0,
+            ),
+            (
+                r#"{"kind": "orbital", "duration_s": 12.5, "attitude_mode": "retrograde"}"#,
+                180.0,
+            ),
             (r#"{"kind": "glideslope_landing", "duration_s": 10.5}"#, 4.5),
         ] {
             let cfg = build_config(&parse(json.as_bytes())?, 10.0)?;
@@ -1711,7 +1720,10 @@ mod tests {
             for i in 0..=10 {
                 let t = 3.0 + 0.5 * i as f64;
                 let got = angle_deg(traj.sample(t).q.rot(fwd), want);
-                assert!(got < 0.5, "forward_axis {axis} at t={t}: {got} deg off yaw 30");
+                assert!(
+                    got < 0.5,
+                    "forward_axis {axis} at t={t}: {got} deg off yaw 30"
+                );
             }
         }
         Ok(())

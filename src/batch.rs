@@ -1243,9 +1243,8 @@ mod tests {
     }
     #[test]
     fn only_if_takes_one_triple_or_a_list_and_names_the_accepted_shape() -> R<()> {
-        let steps = |c: &str| {
-            parse(format!(r#"[{{"id":"qa"}},{{"id":"x","only_if":{c}}}]"#).as_bytes())
-        };
+        let steps =
+            |c: &str| parse(format!(r#"[{{"id":"qa"}},{{"id":"x","only_if":{c}}}]"#).as_bytes());
         let one = steps(r#"["@qa.result.n","<",3]"#)?;
         let deps = graph(one.items()?)?;
         assert_eq!(
@@ -1276,9 +1275,15 @@ mod tests {
                 .to_string()
         };
         let later = err(br#"[{"id":"qa","input":"@raw"},{"id":"raw"}]"#);
-        assert!(later.contains("defined later") && later.contains("qa"), "{later}");
+        assert!(
+            later.contains("defined later") && later.contains("qa"),
+            "{later}"
+        );
         let typo = err(br#"[{"id":"raw"},{"id":"qa","input":"@rwa"}]"#);
-        assert!(typo.contains("'raw'") && !typo.contains("defined later"), "{typo}");
+        assert!(
+            typo.contains("'raw'") && !typo.contains("defined later"),
+            "{typo}"
+        );
         let dup = err(br#"[{"id":"raw"},{"id":"RAW"}]"#);
         assert!(dup.contains("duplicate step id 'RAW'"), "{dup}");
         Ok(())

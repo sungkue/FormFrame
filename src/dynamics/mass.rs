@@ -674,10 +674,9 @@ impl MassModel {
             let sum = fallback.iter().fold(V::default(), |s, &b| s + w[b].1);
             return sum * (1.0 / fallback.len().max(1) as f64);
         }
-        let sum = self
-            .bones
-            .iter()
-            .fold(V::default(), |s, (&b, bm)| s + w[b].pt(bm.local_com) * bm.mass_kg);
+        let sum = self.bones.iter().fold(V::default(), |s, (&b, bm)| {
+            s + w[b].pt(bm.local_com) * bm.mass_kg
+        });
         sum * (1.0 / self.total_mass_kg.max(1e-6))
     }
 
@@ -869,6 +868,9 @@ mod tests {
         for p in ["unarmed", "light_blade", "heavy_weapon", "quadruped_beast"] {
             assert!(!t["rules"][p].items().unwrap().is_empty(), "{p}");
         }
-        assert_eq!(t["rules"]["heavy_weapon"].items().unwrap()[0]["multiplier"], J::Num(7.8));
+        assert_eq!(
+            t["rules"]["heavy_weapon"].items().unwrap()[0]["multiplier"],
+            J::Num(7.8)
+        );
     }
 }

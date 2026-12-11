@@ -655,7 +655,10 @@ fn framing_qa_multicut_splits_spans_and_uses_penetrating_camera() {
         .find(|s| s.get("target").as_str() == "actor_0:head")
         .expect("expected a head penetration span");
     assert_eq!(
-        (pen.get("start_frame").as_f64(), pen.get("end_frame").as_f64()),
+        (
+            pen.get("start_frame").as_f64(),
+            pen.get("end_frame").as_f64()
+        ),
         (1.0, 1.0),
         "{spans:?}"
     );
@@ -715,8 +718,15 @@ fn camera_keys_keep_omitted_fields_and_key_up_and_roll() {
     for (f, pos) in [(0, [0., 0., 10.]), (5, [0., 1., 10.]), (10, [0., 2., 10.])] {
         let row = &frames[f];
         assert_vec3(vec3(row.get("pos")), pos, &format!("frame {f} pos"));
-        assert_vec3(vec3(row.get("target")), [1., 0., 0.], &format!("frame {f} target"));
-        assert!((row.get("fov_deg").as_f64() - 60.).abs() < 1e-9, "frame {f} fov");
+        assert_vec3(
+            vec3(row.get("target")),
+            [1., 0., 0.],
+            &format!("frame {f} target"),
+        );
+        assert!(
+            (row.get("fov_deg").as_f64() - 60.).abs() < 1e-9,
+            "frame {f} fov"
+        );
     }
 
     // roll_deg banks toward camera right and holds; an up key turns the same way.
@@ -737,9 +747,17 @@ fn camera_keys_keep_omitted_fields_and_key_up_and_roll() {
     );
     for (f, up) in [(0, [0., 1., 0.]), (5, [h, h, 0.]), (10, [1., 0., 0.])] {
         assert_vec3(vec3(rolled[f].get("up")), up, &format!("roll frame {f} up"));
-        assert_vec3(vec3(upped[f].get("up")), up, &format!("up key frame {f} up"));
+        assert_vec3(
+            vec3(upped[f].get("up")),
+            up,
+            &format!("up key frame {f} up"),
+        );
     }
-    assert_vec3(vec3(rolled[20].get("up")), [1., 0., 0.], "roll held at frame 20");
+    assert_vec3(
+        vec3(rolled[20].get("up")),
+        [1., 0., 0.],
+        "roll held at frame 20",
+    );
     assert!((rolled[20].get("fov_deg").as_f64() - 50.).abs() < 1e-9);
 }
 
@@ -784,13 +802,25 @@ fn chase_and_keyed_cameras_honor_near_clip() {
             0,
             &format!(r#"{chase}, "camera": {{"near_clip": 0.3}}"#),
         );
-        assert!(plate > 0.95, "{renderer}: plate should fill the chase view: {plate}");
-        assert!(clipped < 0.5, "{renderer}: near_clip 0.3 should cut the plate: {clipped}");
+        assert!(
+            plate > 0.95,
+            "{renderer}: plate should fill the chase view: {plate}"
+        );
+        assert!(
+            clipped < 0.5,
+            "{renderer}: near_clip 0.3 should cut the plate: {clipped}"
+        );
 
         let first = render(&format!("keys_f0_{renderer}"), renderer, 0, keys);
         let last = render(&format!("keys_f2_{renderer}"), renderer, 2, keys);
-        assert!(first > 0.95, "{renderer}: default near shows the plate: {first}");
-        assert!(last < 0.5, "{renderer}: keyed near_clip 0.3 should cut the plate: {last}");
+        assert!(
+            first > 0.95,
+            "{renderer}: default near shows the plate: {first}"
+        );
+        assert!(
+            last < 0.5,
+            "{renderer}: keyed near_clip 0.3 should cut the plate: {last}"
+        );
     }
 }
 
@@ -835,6 +865,10 @@ fn light_keys_keep_the_atmosphere_sun() {
         r#", "light_keys": [{"frame": 0, "key_dir": [0, 2, 0], "key_intensity": 0.5}]"#,
     );
     assert_vec3(keyed.0, [0., 1., 0.], "keyed key_dir");
-    assert_vec3(keyed.1, sun.1, "sun color kept when only dir and intensity are keyed");
+    assert_vec3(
+        keyed.1,
+        sun.1,
+        "sun color kept when only dir and intensity are keyed",
+    );
     assert!((keyed.2 - 0.5).abs() < 1e-9);
 }

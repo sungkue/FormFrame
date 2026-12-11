@@ -406,7 +406,9 @@ fn generate_humanoid(
             leg_at(crotch_y - 0.01 * h, 0.07 * h)
         });
         let sh = landmarks.get(&format!("shin.{suf}"), || leg_at(lo.1 + 0.25 * h, 0.07 * h));
-        let ft = landmarks.get(&format!("foot.{suf}"), || leg_at(lo.1 + 0.045 * h, 0.07 * h));
+        let ft = landmarks.get(&format!("foot.{suf}"), || {
+            leg_at(lo.1 + 0.045 * h, 0.07 * h)
+        });
         let toe = landmarks.get(&format!("toe.{suf}"), || {
             V(ft.0, lo.1 + 0.015 * h, ft.2) + front * (0.06 * h)
         });
@@ -661,14 +663,12 @@ fn generate_custom(j: &J, span_max: f64) -> R<Vec<BoneDef>> {
     let mut parents = vec![None; raw.len()];
     for (idx, (_, pname, _, _)) in raw.iter().enumerate() {
         if let Some(pn) = pname {
-            let pid = *name_to_idx
-                .get(pn)
-                .ok_or_else(|| {
-                    format!(
-                        "unknown parent bone '{pn}'{}",
-                        crate::discovery::name_help(pn, name_to_idx.keys().map(String::as_str))
-                    )
-                })?;
+            let pid = *name_to_idx.get(pn).ok_or_else(|| {
+                format!(
+                    "unknown parent bone '{pn}'{}",
+                    crate::discovery::name_help(pn, name_to_idx.keys().map(String::as_str))
+                )
+            })?;
             if pid == idx {
                 return fail("bone cannot be its own parent");
             }
@@ -982,7 +982,9 @@ pub fn branch_of<'a>(name: &str, map: &'a J) -> (&'a str, BranchFrom) {
             return named(if left { "leg.L" } else { "leg.R" });
         }
     }
-    if has(&["pelvis", "hips", "spine", "chest", "torso", "abdomen", "waist", "root"]) {
+    if has(&[
+        "pelvis", "hips", "spine", "chest", "torso", "abdomen", "waist", "root",
+    ]) {
         return named("torso");
     }
     ("torso", BranchFrom::Fallback)

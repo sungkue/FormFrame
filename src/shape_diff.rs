@@ -696,9 +696,15 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let chamfer_diag_max = limit("contour_chamfer_diag_pct", None)?;
     let aspect_max = limit("aspect_ratio_err_pct", Some(5.0))?;
     let slice_max = limit("slice_width_err_pct", Some(8.0))?;
-    let verdict = [iou_min, chamfer_max, chamfer_diag_max, aspect_max, slice_max]
-        .iter()
-        .any(|l| l.is_some());
+    let verdict = [
+        iou_min,
+        chamfer_max,
+        chamfer_diag_max,
+        aspect_max,
+        slice_max,
+    ]
+    .iter()
+    .any(|l| l.is_some());
     let passed = iou_min.is_none_or(|v| avg_iou >= v)
         && chamfer_max.is_none_or(|v| avg_chamfer <= v)
         && chamfer_diag_max.is_none_or(|v| avg_chamfer_diag_pct <= v)
@@ -858,7 +864,10 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ("summary", st(&summary)),
         ("silhouette_iou", J::Num(round4(avg_iou))),
         ("contour_chamfer_px", J::Num(round2(avg_chamfer))),
-        ("contour_chamfer_diag_pct", J::Num(round4(avg_chamfer_diag_pct))),
+        (
+            "contour_chamfer_diag_pct",
+            J::Num(round4(avg_chamfer_diag_pct)),
+        ),
         ("aspect_ratio_err_pct", J::Num(round2(worst_aspect_err))),
         ("slice_width_err_pct", J::Num(round2(worst_slice_pct))),
     ]);
@@ -911,7 +920,10 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 ("view", st(&e.view_name)),
                 ("silhouette_iou", J::Num(round4(e.iou))),
                 ("contour_chamfer_px", J::Num(round2(e.chamfer_px))),
-                ("contour_chamfer_diag_pct", J::Num(round4(e.chamfer_diag_pct))),
+                (
+                    "contour_chamfer_diag_pct",
+                    J::Num(round4(e.chamfer_diag_pct)),
+                ),
                 ("aspect_ratio_err_pct", J::Num(round2(e.aspect_err_pct))),
                 ("internal_edge_match", J::Num(round4(e.internal_edge_match))),
             ])

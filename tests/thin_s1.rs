@@ -53,7 +53,10 @@ fn quad_glb(
     let bound = |pick: fn(f32, f32) -> f32, start: f32| -> [f32; 3] {
         std::array::from_fn(|k| corners.iter().map(|c| c[k]).fold(start, pick))
     };
-    let (lo, hi) = (bound(f32::min, f32::INFINITY), bound(f32::max, f32::NEG_INFINITY));
+    let (lo, hi) = (
+        bound(f32::min, f32::INFINITY),
+        bound(f32::max, f32::NEG_INFINITY),
+    );
     let doc = format!(
         r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"Quad"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"materials":[{{"name":"{mat}","doubleSided":true,"pbrMetallicRoughness":{{"baseColorFactor":[0.7,0.65,0.6,1.0],"metallicFactor":0.0,"roughnessFactor":0.6}}{normal_tex}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{views}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":{lo:?},"max":{hi:?}}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}}]{images}}}"#,
         bin.len()
@@ -191,7 +194,10 @@ fn custom_material_double_sided_and_depth_test_fields() {
     let drawn = behind("", "back_default.png");
     let culled = behind(r#","double_sided":false"#, "back_culled.png");
     assert!(drawn[1] > drawn[0] + 60, "back face missing: {drawn:?}");
-    assert!(culled[1] < 60, "double_sided false still drew the back face: {culled:?}");
+    assert!(
+        culled[1] < 60,
+        "double_sided false still drew the back face: {culled:?}"
+    );
 
     // a built-in quad in front, the custom quad 0.5 behind it and drawn after it
     let front = tmp.path().join("front.glb");
@@ -278,8 +284,14 @@ fn grazing_normal_mapped_plane_has_no_black_pixels() {
         let sky = px[0];
         let covered = px.iter().filter(|&&p| p != sky).count();
         let black = px.iter().filter(|&&p| p == [0, 0, 0]).count();
-        assert!(covered > 1500, "{renderer}: plane not in view ({covered} px)");
-        assert_eq!(black, 0, "{renderer}: {black} pure black pixels on the plane");
+        assert!(
+            covered > 1500,
+            "{renderer}: plane not in view ({covered} px)"
+        );
+        assert_eq!(
+            black, 0,
+            "{renderer}: {black} pure black pixels on the plane"
+        );
     }
 }
 
@@ -313,7 +325,12 @@ fn gpu_reports_local_lights_and_shadow_layers_it_drops() {
         .list()
         .unwrap()
         .iter()
-        .map(|r| (r["field"].s().unwrap().to_owned(), r["why"].s().unwrap().to_owned()))
+        .map(|r| {
+            (
+                r["field"].s().unwrap().to_owned(),
+                r["why"].s().unwrap().to_owned(),
+            )
+        })
         .collect();
     let has = |field: &str, why: &str| rows.iter().any(|(f, w)| f == field && w == why);
     for i in 32..40 {
@@ -332,7 +349,9 @@ fn gpu_reports_local_lights_and_shadow_layers_it_drops() {
         );
     }
     assert!(
-        !rows.iter().any(|(f, _)| f == "point_lights.4.cast_shadows" || f == "point_lights.31"),
+        !rows
+            .iter()
+            .any(|(f, _)| f == "point_lights.4.cast_shadows" || f == "point_lights.31"),
         "a light the GPU kept was reported: {rows:?}"
     );
 }

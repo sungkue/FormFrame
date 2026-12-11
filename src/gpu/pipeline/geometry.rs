@@ -544,8 +544,8 @@ fn bind_mesh_material(
         {
             em = fe;
         }
-        let emits = (film.ao || film.contact)
-            && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
+        let emits =
+            (film.ao || film.contact) && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
         gl.u1i(prog, "u_is_emitter", i32::from(emits));
         gl.u1f(
             prog,
@@ -803,8 +803,8 @@ fn draw_mesh(
             None => (std::array::from_fn(|i| paint.factor[i] as f32), driven),
         };
         let me = em.map(|c| c as f32);
-        let emits = (film.ao || film.contact)
-            && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
+        let emits =
+            (film.ao || film.contact) && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
         gl.use_program(cprog);
         if cp.lit {
             f.bind_lighting(cprog);
@@ -826,22 +826,12 @@ fn draw_mesh(
         gl.u4f(
             cprog,
             "u_mat_color",
-            [
-                mc[0],
-                mc[1],
-                mc[2],
-                if mc_on { 1.0 } else { 0.0 },
-            ],
+            [mc[0], mc[1], mc[2], if mc_on { 1.0 } else { 0.0 }],
         );
         gl.u4f(
             cprog,
             "u_mat_emit",
-            [
-                me[0],
-                me[1],
-                me[2],
-                if driven { 1.0 } else { 0.0 },
-            ],
+            [me[0], me[1], me[2], if driven { 1.0 } else { 0.0 }],
         );
         gl.u1i(cprog, "u_pbr", i32::from(film.pbr));
         gl.u1i(cprog, "u_is_blend", i32::from(is_blend));
