@@ -1,6 +1,6 @@
 use crate::{
-    J, R, autostart, autotune, buffers, discovery, ext, fail, forma, job_script, num, obj, ops,
-    parse, server, shell, st, system,
+    J, R, autostart, autotune, buffers, discovery, ext, fail, job_script, num, obj, ops, parse,
+    server, shell, st, system,
 };
 use std::{
     io::Read,
@@ -270,26 +270,10 @@ fn entry() -> R<()> {
     {
         return ext::pro_required_error(addin, name);
     }
-    if args.first().map(String::as_str) == Some("forma")
-        && !matches!(
-            args.get(1).map(String::as_str),
-            Some(
-                "--json"
-                    | "--auto-start"
-                    | "--dry-run"
-                    | "--pipe"
-                    | "--standalone"
-                    | "--threads"
-                    | "--renders"
-                    | "--cpu-pct"
-                    | "--pin"
-                    | "--no-pin"
-                    | "--mem-mb"
-                    | "--renderer"
-            )
-        )
+    if args.first().map(String::as_str) == Some("make-model")
+        && matches!(args.get(1).map(String::as_str), Some("eval" | "spec" | "guide" | "help"))
     {
-        return forma::cli(&args[1..]);
+        return crate::modeler::cli(&args[1..]);
     }
     let ready_event = args
         .iter()
@@ -344,7 +328,7 @@ Examples:
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FORMA_BIN, FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -764,7 +748,11 @@ pub fn run_cli_with_extensions(registry: Option<ext::ExtensionRegistry>) {
         ext::install_global(reg);
     }
     if let Err(e) = entry() {
-        let msg = obj([("error", st(&e.to_string()))]).dump();
+        let mut msg = obj([("error", st(&e.to_string()))]);
+        if let Some(he) = e.downcast_ref::<crate::HintError>() {
+            msg["hint"] = st(&he.hint);
+        }
+        let msg = msg.dump();
         if std::env::args().any(|a| a == "--json") {
             println!("{msg}");
         } else {

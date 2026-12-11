@@ -9,7 +9,8 @@ use std::{
 pub struct OpMeta {
     pub uses_render_slot: bool,
     pub needs_ffmpeg_hash: bool,
-    pub needs_forma_hash: bool,
+    // the op runs an external tool whose binary belongs in the batch cache key
+    pub needs_tool_hash: bool,
     pub batch_product: Option<(&'static str, &'static str)>,
     pub metrics_sidecar: Sidecar,
 }
@@ -41,7 +42,6 @@ pub enum Exec {
     // run by the server itself
     Batch,
     JobControl,
-    Forma,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,7 +114,7 @@ impl OpMeta {
     pub const NONE: OpMeta = OpMeta {
         uses_render_slot: false,
         needs_ffmpeg_hash: false,
-        needs_forma_hash: false,
+        needs_tool_hash: false,
         batch_product: None,
         metrics_sidecar: Sidecar::None,
     };
@@ -144,12 +144,18 @@ const fn row(name: &'static str, domain: &'static str, exec: Exec) -> OpDef {
 pub static OPS: &[OpDef] = &[
     OpDef {
         meta: OpMeta {
-            uses_render_slot: true,
-            needs_forma_hash: true,
+            batch_product: Some(("assets", "glb")),
             ..OpMeta::NONE
         },
-        pre_run_check: Some(crate::validate::forma_async_rules),
-        ..row("forma", "modeling", Exec::Forma)
+        compact_flag: true,
+        ..row(
+            "make-model",
+            "modeling",
+            Exec::Job {
+                run: crate::modeler::execute,
+                preview: true,
+            },
+        )
     },
     OpDef {
         meta: OpMeta {
@@ -167,7 +173,7 @@ pub static OPS: &[OpDef] = &[
     OpDef {
         meta: OpMeta {
             uses_render_slot: true,
-            needs_forma_hash: true,
+            needs_tool_hash: true,
             batch_product: Some(("assets", "glb")),
             ..OpMeta::NONE
         },
@@ -878,13 +884,17 @@ impl Base<'_> {
                 format!("{at}.{k}")
             }
         };
-        if j["op"].s().ok() == Some("forma") {
-            let cwd = if j["cwd"] == J::Null {
-                "."
-            } else {
-                j["cwd"].s()?
-            };
-            j["cwd"] = st(&std::path::absolute(self.dir.join(cwd))?.to_string_lossy());
+        if j["op"].s().ok() == Some("make-model") {
+            for k in ["script_file", "ref_depth", "ref_normal"] {
+                if let Ok(s) = j[k].s() {
+                    j[k] = self.input(&field(k), s)?
+                }
+            }
+            for k in ["preview", "render", "shot", "ref_diff"] {
+                if let Ok(s) = j[k].s() {
+                    j[k] = self.path(s)?
+                }
+            }
         }
         let cameras_written = writes_cameras(j);
         for k in INPUT_FIELDS {

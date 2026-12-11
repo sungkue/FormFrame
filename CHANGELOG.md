@@ -2,6 +2,16 @@
 
 All notable changes to **FormFrame** are documented in this file.
 
+## [Unreleased] - 2026-12-11
+
+### Changed — Built-in modeler replaces Forma
+- **Breaking:** removed `op: "forma"`, the `formframe forma` command, `FORMFRAME_FORMA_BIN`, and the bundled `tools/forma/forma.exe` (GPL-3.0). Procedural modeling is now the built-in `make-model` op (`.mm` scripts; see [docs/ai/make-model.md](docs/ai/make-model.md)).
+- **Breaking:** removed `retopo` `mode: "voxel"`; the schema rejects it and points to `skin_aware` or `make-model`. `instant_meshes` keeps the external Instant Meshes remesh; its post-processing is now built in (`smooth_iters` and the other `skin_aware` fields have no effect there and are listed in `adjusted`, `unwrap_uv` defaults to off).
+- **Breaking (library):** `OpMeta.needs_forma_hash` is renamed `needs_tool_hash`.
+- **Fixed:** batch cache now hashes the `make-model` `script_file` text, so editing a `.mm` file reruns the step instead of reusing the stale GLB.
+- **Fixed:** missing top-level input files report the resolved absolute path and the relative-path rule; `shot` with no `frame` and a `.png` `output` is refused with the fix (`"frame": N`) instead of rendering a video; `tool describe --fields` lists the real lighting fields for guesses like `sun`.
+- Updated AGENTS.md, READMEs, modeling guides, examples, `LICENSE-COMMERCIAL.md` and `THIRD_PARTY_NOTICES.md` for the Forma removal.
+
 ## [Unreleased] - 2026-12-08
 
 ### Changed — Renderer and documentation

@@ -8,9 +8,9 @@
 
 **Zero-dependency pure-Rust headless 3D CLI and library for AI agents, automated game pipelines, and video rendering — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
-FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedural Forma scripts) and outputs rigged, retopologized, texture-baked 3D models, rendered stills/MP4s, multi-shot cutscenes, and quantitative QA reports with SHA-256 receipts — all from a single native binary with zero external Cargo crates.
+FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedural `make-model` scripts) and outputs rigged, retopologized, texture-baked 3D models, rendered stills/MP4s, multi-shot cutscenes, and quantitative QA reports with SHA-256 receipts — all from a single native binary with zero external Cargo crates.
 
-- **Modeling & Quantitative QA (`forma`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: Procedural modeling integration, edge beveling & parting grooves, QEM simplification, PBR map baking, and closed-loop geometry diagnostics.
+- **Modeling & Quantitative QA (`make-model`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: Built-in procedural modeling, edge beveling & parting grooves, QEM simplification, PBR map baking, and closed-loop geometry diagnostics.
 - **Auto-Rigging & Motion Pipelines (`rig`, `retarget`, `clip-edit`, `silhouette-fit`, `score`, `undo`)**: Geodesic voxel skinning, multi-view & skeleton-free video mocap, 120 Hz secondary physics, keypose synthesis, and transactional rollback.
 - **Auto GPU / CPU Rendering & VFX (`shot`, `start`, `shell`, `trails`)**: Default `--renderer auto` probes zero-crate OpenGL 4.3/3.3+ (`WGL`/`EGL`) first and falls back cleanly to bit-deterministic CPU (`--renderer cpu`), with HDR PBR, AgX/ACES/Hable tonemapping, volumetric clouds, terrain, instancing, NPR ink shaders, and 6 AOV passes.
 - **Cutscene Editing & Batch DAG (`edit`, `framing-qa`, `beat-detect`, `batch`)**: Multi-shot `xfade` & multi-track audio editing, renderless composition QA, audio beat sync, and parallel DAG batch execution over a persistent local daemon.
@@ -29,7 +29,7 @@ FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedur
 - **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), single native executable, no Python runtime or Blender installation required.
 - **Auto GPU / CPU Rendering (`--renderer auto|gpu|cpu`)**: Default `auto` probes OpenGL 4.3/3.3+ (`WGL`/`EGL`) first and falls back cleanly to CPU; explicit `cpu` uses 0 bytes VRAM and guarantees 1-thread vs multi-thread bit-identical SHA-256. Hardware H.264 priority (`h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4`, override via `FORMFRAME_FFMPEG`; explicit `--renderer cpu` or `< 160×64` frames use the software chain `libx264` → `h264_mf` → `mpeg4`) cut `540×960` 120-frame MP4 rendering on an RTX 4070 from `8.941s` to **`1.619s` (5.52×)** standalone or **`0.608s–0.619s` (3.26×–3.99×)** warm daemon with **4.8×–6.1× lower RAM** and **`0.17 / 255` RGB MAE** vs CPU.
 - **Cinematic Lookdev & Procedural Worlds**: HDR PBR, directional/local shadow maps, Poisson PCF, SSAO/SSR/SSGI, AgX/ACES/Hable tonemapping, anamorphic lens post chain (`motion_blur`, `halation`, `distortion`, `anamorphic_streaks`), Kasten-Young `atmosphere` + 3D volumetric clouds, procedural `terrain`, GPU `instances` scatter, 14 material presets (`hero_metal`, `foliage`, `ink_wash_drama`), and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`).
-- **Built for AI agents & CI**: Progressive 3-tier JSON discovery (`tool index` → `tool domain` → `tool describe --op <op> [--fields f1,a.b] [--full]`), compact geometry outputs (`compact: true`), `#include` / `#include_once` modular `.forma` preprocessing, atomic non-overwriting outputs, persistent per-build daemon (Windows Named Pipe / Unix Domain Socket), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
+- **Built for AI agents & CI**: Progressive 3-tier JSON discovery (`tool index` → `tool domain` → `tool describe --op <op> [--fields f1,a.b] [--full]`), compact geometry outputs (`compact: true`), atomic non-overwriting outputs, persistent per-build daemon (Windows Named Pipe / Unix Domain Socket), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
 
 ---
 
@@ -38,7 +38,6 @@ FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedur
 ### Requirements
 - **Windows x64**, **macOS** (Apple Silicon & Intel — native CoreText Korean/CJK subtitles + `h264_videotoolbox` support), or **Linux** (build from source with `cargo build --release --offline` or download pre-built archives from GitHub Releases)
 - `ffmpeg` and `ffprobe` (**5.1+**; `edit` supports both `-/filter_complex` on 7.0+ and `-filter_complex_script` on 5.x–6.x; set `FORMFRAME_FFMPEG` to override `PATH` auto-selection) on `PATH`
-- *(Optional on all platforms for `op: "forma"` & `retopo` `mode: "voxel"`)* `tools/forma/forma.exe` is **not** committed or bundled in the git repository; install [Forma CLI v0.4.4](THIRD_PARTY_NOTICES.md) via `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli` (puts `forma`/`forma.exe` on `PATH`), place it at `tools/forma/forma.exe` (or `tools/forma/forma`), or set `FORMFRAME_FORMA_BIN`
 - *(For building from source)* Rust Edition 2024 toolchain & Python 3 (for `tests/pipeline.rs` fixtures)
 
 ### Run on macOS / Linux (Apple Silicon, Intel, Ubuntu)
@@ -49,9 +48,7 @@ cargo build --release --offline
 echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
 ```
 
-### Run the Self-Contained Demos (Windows — Requires External Forma CLI)
-
-`tools/forma/forma.exe` is not committed or bundled in the git repository. Install Forma v0.4.4 first (`cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`), place it at `tools/forma/forma.exe`, or set `FORMFRAME_FORMA_BIN` / `PATH`.
+### Run the Self-Contained Demos (Windows)
 
 ```powershell
 cargo build --release --offline
@@ -63,11 +60,11 @@ cargo build --release --offline
 .\target\release\formframe.exe tool describe --op shot --fields actors.flight_6dof --json
 .\target\release\formframe.exe tool template master_modeling --json
 
-# 2. Procedural sword (Forma) -> Inspect -> AgX/HDR + Lightning/Ring VFX still PNG
-.\target\release\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
-.\target\release\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
+# 2. Procedural sword (make-model) -> Inspect -> AgX/HDR + Lightning/Ring VFX still PNG
+.\target\release\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-make-model-shot.json
+.\target\release\formframe.exe batch --auto-start --json --human .\examples\quickstart-make-model-shot.json
 
-# 3. 5-Stage Master Modeling Gate: Forma -> mesh-polish (differential bevel + grooves) -> retopo -> bake-maps (curvature/cavity/edge_wear) -> mesh-qa Stage 3/4 -> diagnostics & AgX/NPR shots
+# 3. 5-Stage Master Modeling Gate: make-model -> mesh-polish (differential bevel + grooves) -> retopo -> bake-maps (curvature/cavity/edge_wear) -> mesh-qa Stage 3/4 -> diagnostics & AgX/NPR shots
 .\target\release\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
 
 # 4. Procedural beacon -> 2 animated VFX shots (sparks, bolt, ring, rotating decal, step cut) -> multi-shot MP4 edit
@@ -101,10 +98,10 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 ### A. Procedural Modeling, High-Poly Polish, Auto-Rigging, Retopology & Assembly (6)
 | `op` | Description | Key Options |
 |---|---|---|
-| `forma` | Procedural 3D modeling, CSG booleans, sweep, `subsurf`, `remesh`, `unwrap` via external Forma v0.4.4 CLI (`#include` / `#include_once` preprocessing; not bundled in git) | `args`, `stdin`, `cwd`, `compact` (`--compact`), `out_format` (`glb`/`png`/`svg`/`obj`) |
+| `make-model` | Built-in pure-Rust procedural modeler: `.mm` scripts with CSG (`cut`/`intersect`/`add`), loft/revolve/sweep, automatic UV atlas and a 4-view preview PNG ([docs/ai/make-model.md](docs/ai/make-model.md)) | `script_file`, `script`, `output`, `preview`, `compact`, `overwrite` |
 | `mesh-polish` | **Pure-Rust high-poly edge polishing & micro-grooves**: planar-preserving `edge_bevel`, narrow-band BVH/morphological `sdf_fillet`, wildcard `part_rules` differential bevel hierarchy (`preserve_sharp`), procedural `grooves` (`plane_ring`/`collar_groove`/`line_groove`), area/angle-weighted normals | `mode` (`auto`/`edge_bevel`/`sdf_fillet`), `angle_deg`, `bevel_radius`, `segments` (`1..=4`), `sdf_resolution`, `taubin_iters`, `part_rules`, `grooves`, `compact` (`--compact`) |
 | `rig` | **Auto-rig static meshes** (`humanoid`/`quadruped`/`custom` + `twist_bones`) with **voxel geodesic LBS weights**, declarative `weight_edit`, and extreme-angle `rig_qa` | `mode` (`auto`/`bind`/`weight_edit`/`qa_only`), `skeleton`, `front`, `landmarks`, `twist_bones`, `binding` (`geodesic`/`euclidean`), `voxel_res`, `weight_edit` (`isolate_branches`, `falloff_curve`, `max_influences`), `rig_qa`, `qa_angles_deg` |
-| `retopo` | Game-ready retopology (`skin_aware` QEM with **joint loop alignment**, **crease preservation**, and **Delaunay Edge-Flip + volume-preserving Taubin sliver purification**, `voxel` Forma remesh + LSCM UV, optional `instant_meshes`) | `mode`, `target_faces`, `ratio`, `joint_protect`, `align_joint_loops`, `crease_angle_deg`, `purify_slivers`, `edge_flip_iters`, `smooth_iters`, `unwrap_uv`, `preserve_skin` |
+| `retopo` | Game-ready retopology (`skin_aware` QEM with **joint loop alignment**, **crease preservation**, and **Delaunay Edge-Flip + volume-preserving Taubin sliver purification**, optional external `instant_meshes`) | `mode`, `target_faces`, `ratio`, `joint_protect`, `align_joint_loops`, `crease_angle_deg`, `purify_slivers`, `edge_flip_iters`, `smooth_iters`, `unwrap_uv`, `preserve_skin` |
 | `bake-maps` | High-poly → low-poly multithreaded UV texture baking embedded into GLB (`base_color`, `normal`, `ao`, **`curvature`**, **`cavity`** + deterministic **`edge_wear`** `metallic_roughness`/albedo synthesis) | `high`, `low`, `maps`, `size`, `cage_distance`, `ao_samples`, `pad_px`, `edge_wear` (`strength`, `roughness_delta`, `metallic_delta`, `highlight_tint`, `cavity_occlusion`), `export_pngs` |
 | `assemble` | Rigid bone-socket weapon/prop attachment, skinned apparel `weight_transfer`, mesh hiding | `attach` (`model`, `parent_bone`, `offset`, `rot_deg`, `scale`, `mode`, `source_mesh`), `hide_meshes` |
 
@@ -175,7 +172,7 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 - `material_overrides` matching material/node/mesh names (`*`/`?` wildcards) with 12 UV-free world-space procedural shaders (`standard`, `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` with `wear`/`wetness`/`dado_height`/`secondary_color`), `material_overrides[].preset` shorthands (`concrete_dry`, `concrete_wet`, `weathered_plaster`, `plaster_clean`, `brushed_steel`, `painted_steel`, `warm_wood`, `dark_wood`, `clear_glass`, `frosted_glass`, `mirror`, `matte_fabric`), and HDR `emissive`.
 - Declarative `look_preset` (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`, plus NPR presets `ink_wash_drama`, `stylized_cel`, `dark_fantasy_rim`) expanding to full film/lighting defaults with explicit-field overrides and zero render-loop overhead when unused.
 - **Stylized NPR & Atmosphere**: AOV-based variable-width `outline` (distance/light-angle tapering, curvature creases, `dry_brush` & `ink_noise` sumi-e bristles), stylized `cel_ramp` & `ink_wash` ramps, view-dependent `rim_light`, `sss_wrap` subsurface scatter wrap (scene-wide or per-`material_overrides`), color-separated near/mid/far `aerial_fog`, and half-res screen-space `god_rays` — keeping bit-identical pixels across 1-thread and strip-parallel renders.
-- **AI Token-Efficiency Suite**: `forma --compact` / `"compact": true` (1-line summary on clean scenes, full diagnostics on errors/non-watertight parts), `#include` / `#include_once` `.forma` modular preprocessing, `inspect` `"compact": true`, `look_preset`, and `material_overrides[].preset`.
+- **AI Token-Efficiency Suite**: `make-model` / `mesh-qa` `"compact": true`, `inspect` `"compact": true`, `look_preset`, and `material_overrides[].preset`.
 
 ### 3. Skeleton-Free Silhouette Mocap & Hybrid 2D Soft Anchors (`silhouette-fit`)
 - Extract 3D skeletal motion directly from calibrated multi-view video without any 2D pose detector: 3D Visual Hull IK seeding, 5× incremental subtree rasterization, bilinear background modeling (`bg_mode: "bilinear"`), chroma-aware shadow suppression (`shadow_suppress`), auto joint limits, rotation smoothing, and automatic foot locking (`auto_foot_lock`).
@@ -220,7 +217,7 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 ### 10. High-Poly Edge Polishing, Curvature/Cavity Baking & 5-Stage Master Modeling Gate (`mesh-polish`, `bake-maps`, `mesh-qa`, `shape-diff`)
 - **Pure-Rust Edge Polish & Parting Grooves (`mesh-polish`)**: Eliminates raw 90° CSG programmer-art edges via planar-preserving `edge_bevel` (rational circular bevel arcs + dual-zipper sliver-free triangulation + weighted split normals) and narrow-band BVH/morphological `sdf_fillet` (Surface Nets + volume-preserving Taubin smoothing). Wildcard `part_rules` enforce primary/secondary/`preserve_sharp` hierarchies, while `grooves` (`plane_ring`, `collar_groove`, `line_groove`) conformally engrave 3D parting lines.
 - **High-to-Low Curvature/Cavity & Deterministic `edge_wear` (`bake-maps`)**: Bakes signed high-poly `"curvature"` (`128` neutral, `> 128` convex bevel, `< 128` concave crevice) and short-range raycast `"cavity"` alongside `base_color`, `normal`, and `ao` (`1-thread` vs `N-thread` bit-identical SHA-256), and optionally composites convex highlights + crevice darkening + glTF `metallicRoughnessTexture` directly into the baked low-poly GLB.
-- **Built-In 5-Stage Closed-Loop Workflow (`x-workflows.master_modeling`)**: Served in `formframe tool describe --json` and demonstrated end-to-end in [`examples/master-modeling-polish-batch.json`](examples/master-modeling-polish-batch.json) (`forma --scene` → `mesh-polish` → `mesh-qa` Stage 3 → `retopo` → `bake-maps` → `mesh-qa` Stage 4 → `modeling_catchlight`/`zebra`/`curvature` + `cinematic_agx`/`ink_wash_drama` shots).
+- **Built-In 5-Stage Closed-Loop Workflow (`x-workflows.master_modeling`)**: Served in `formframe tool describe --json` and demonstrated end-to-end in [`examples/master-modeling-polish-batch.json`](examples/master-modeling-polish-batch.json) (`make-model` → `mesh-polish` → `mesh-qa` Stage 3 → `retopo` → `bake-maps` → `mesh-qa` Stage 4 → `modeling_catchlight`/`zebra`/`curvature` + `cinematic_agx`/`ink_wash_drama` shots).
 
 ### 11. Single-Command Shell Texturing & Visual Diagnostics (`shell`)
 Single CLI/JSON call computing vertex growth masks, rendering a 2×2 diagnostic grid (`shell_diagnostic_grid.png`) via one instanced OpenGL draw call per view (`0..layers`, deterministic CPU fallback), reporting Advisory Metrics (no Pass/Fail gate), and optionally exporting `.glb`:
@@ -261,6 +258,5 @@ For module boundaries, the cross-platform 41-op compatibility matrix, and v0.2+ 
 - **Generated Outputs (Indie Games & Commercial Media)**: Assets and media generated by FormFrame (3D meshes/GLB, baked textures, rendered images/videos, motion & camera tracks) are **not** subject to AGPL-3.0 and may be freely used in closed-source commercial games (Steam, mobile, console) and commercial videos.
 - **Local CLI / Local IPC Boundary**: Invoking an unmodified `formframe` binary locally as a separate CLI subprocess or over local JSON IPC (without linking the crate, redistributing the binary, or exposing it over a network/SaaS) does not extend AGPL-3.0 to the calling script/tool, whereas linking/embedding, redistributing, or operating a network/SaaS backend falls under AGPL-3.0 (including Section 13) or the [Commercial License](LICENSE-COMMERCIAL.md).
 - For proprietary SaaS/cloud deployments, closed-source product embedding, or OEM redistribution without AGPL-3.0 obligations, see [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) or contact `skue1004@gmail.com`.
-- Optional external **Forma v0.4.4** CLI ([GPL-3.0-or-later license](tools/forma/LICENSE)) is **not** committed or bundled in this git repository (and is excluded from commercial distributions); install it separately via `cargo install --git https://github.com/wrong-nebula/forma --rev 2634f25098eb0bb8e44aa1da95f8e48b66496e2b --locked forma-cli`, place it at `tools/forma/forma.exe`, or set `FORMFRAME_FORMA_BIN` / `PATH`. FormFrame invokes it solely as an external CLI subprocess (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - **Earlier versions**: commits up to the `v0.2.0` tag were published under MIT, and a short span after them under GPL-3.0-or-later; each keeps the license it was published with. See [Prior Versions](LICENSE-COMMERCIAL.md#prior-versions).
 - External pull requests require agreeing to the Contributor License Agreement in [CLA.md](CLA.md).

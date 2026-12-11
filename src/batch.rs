@@ -125,45 +125,17 @@ fn digest(job: &J) -> R<String> {
     }
     let op = job["op"].s()?;
     let metadata = crate::ops::lookup(op).map(|o| o.meta()).unwrap_or_default();
-    if metadata.needs_forma_hash && op == "forma" {
-        hash.add(hash_file(&crate::forma::binary()?)?.as_bytes())?;
-        let cwd = Path::new(job["cwd"].s()?);
-        if let Ok(stdin) = job["stdin"].s()
-            && !stdin.is_empty()
-            && let Some(expanded) = crate::forma::expand_source(stdin, cwd)?
-        {
-            hash.add(expanded.as_bytes())?;
-        }
-        let mut args = job["args"].items()?.iter().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.s()? {
-                "--render" | "--draw" => {
-                    return fail("use a separate batch step for each Forma product");
-                }
-                flag if crate::forma::takes_value(flag) => {
-                    args.next();
-                }
-                path if !path.starts_with('-') => {
-                    let full = cwd.join(path);
-                    if let Some(expanded) = crate::forma::expand_file(&full)? {
-                        hash.add(expanded.as_bytes())?;
-                    } else {
-                        hash.add(hash_file(&full)?.as_bytes())?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    } else {
-        for (_, p) in crate::validate::collect_input_paths(job)? {
-            hash_input_path(&mut hash, &p)?;
-        }
-        if metadata.needs_forma_hash && matches!(job["mode"].s(), Ok("voxel" | "instant_meshes")) {
-            hash.add(hash_file(&crate::forma::binary()?)?.as_bytes())?;
-            if job["mode"].s()? == "instant_meshes" {
-                hash.add(hash_file(&crate::retopo::tool_path(job)?)?.as_bytes())?
-            }
-        }
+    for (_, p) in crate::validate::collect_input_paths(job)? {
+        hash_input_path(&mut hash, &p)?;
+    }
+    if metadata.needs_tool_hash && job["mode"].s().ok() == Some("instant_meshes") {
+        hash.add(hash_file(&crate::retopo::tool_path(job)?)?.as_bytes())?
+    }
+    // script_file is not a validated input (it may be a pipe), but its text decides the GLB.
+    if op == "make-model"
+        && let Ok(p) = job["script_file"].s()
+    {
+        hash_input_path(&mut hash, p)?;
     }
     if job["op"].s()? == "score"
         && job["views2d"].s().is_ok_and(|p| {
@@ -855,9 +827,7 @@ fn step_run(
     substitute(&mut step, &done, dry || (blocked && allow_queue))?;
     let product_dir = found.and_then(|o| o.batch_product(&step["mode"]));
     let receipt = folder.join("steps").join(format!("{id}.receipt.json"));
-    let product = if op == "forma" {
-        crate::forma::batch_output(&mut step, folder, &id)?
-    } else if op == "shot" {
+    let product = if op == "shot" {
         if crate::shot::tracks_only(&step) {
             std::path::PathBuf::from(crate::shot::track_output(&step).ok_or_else(|| {
                 format!(
@@ -993,7 +963,7 @@ fn step_run(
     }
     let lock = (!dry).then(|| target_lock(&receipt));
     let _guard = lock.as_ref().map(|lock| lock.lock().unwrap());
-    let mut dispatch = |j: &J| runtime.evaluate(j, true);
+    let dispatch = |j: &J| runtime.evaluate(j, true);
     let name = action["name"].s()?;
     let version = action["version"].s()?;
     let mut adjusted = Vec::new();
@@ -1115,13 +1085,8 @@ fn step_run(
                         "dependency_has_no_verdict",
                     );
                 }
-                let result = if op == "forma" {
-                    crate::forma::publish(&step, &product, &mut dispatch)
-                } else {
-                    dispatch(&step)
-                };
                 // the stage's meter ends with it, so its rows are taken here
-                result.map(|r| (r, crate::system::take_adjusted()))
+                dispatch(&step).map(|r| (r, crate::system::take_adjusted()))
             });
             crate::system::log_line(&obj([
                 ("op", st(&op)),
@@ -1131,7 +1096,7 @@ fn step_run(
             let (result, rows) = result.map_err(|e| format!("{name}/{version}/{id}: {e}"))?;
             adjusted = rows;
             warnings = resources["warnings"].clone();
-            if !media && op != "forma" && op != "shot" {
+            if !media && op != "shot" {
                 save(&product, &result)?
             }
             if op == "shot" {

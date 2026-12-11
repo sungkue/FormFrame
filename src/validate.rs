@@ -125,7 +125,8 @@ fn fields(
             .ok()
             .and_then(|got| crate::discovery::suggest_closest(got, names))
             .map_or(String::new(), |c| format!("did you mean '{c}'? "));
-        errs.push(format!("{name}: {close}choose one of {}", s["enum"].dump()));
+        let why = s["description"].s().map(|d| format!(" ({d})")).unwrap_or_default();
+        errs.push(format!("{name}: {close}choose one of {}{why}", s["enum"].dump()));
         return Ok(());
     }
     if let Ok(a) = v.items() {
@@ -334,25 +335,52 @@ fn one_of_error(
     }
 }
 
-pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
+/// Top-level input files `(field, path)`; skips `cameras` the op writes and `audio` of a track-only shot.
+fn top_level_inputs(j: &J) -> R<Vec<(&'static str, &str)>> {
     let op = j["op"].s()?;
     let cameras = crate::ops::lookup(op)
         .and_then(|o| o.def())
         .map(|d| d.cameras);
-    let mut paths = Vec::new();
-    for k in crate::ops::INPUT_FIELDS {
-        if (k == "cameras" && cameras == Some(CamerasOut::Field))
-            || (k == "audio" && op == "shot" && crate::shot::tracks_only(j))
-        {
-            continue;
-        }
-        if let Ok(p) = j[k].s() {
-            paths.push((
-                format!("{k}: missing input {p}; provide an existing file"),
-                p.to_owned(),
+    Ok(crate::ops::INPUT_FIELDS
+        .into_iter()
+        .filter(|&k| {
+            !((k == "cameras" && cameras == Some(CamerasOut::Field))
+                || (k == "audio" && op == "shot" && crate::shot::tracks_only(j)))
+        })
+        .filter_map(|k| Some((k, j[k].s().ok()?)))
+        .collect())
+}
+
+fn missing(p: &str, planned: &BTreeSet<String>) -> bool {
+    !p.starts_with('@')
+        && !p.starts_with("builtin:")
+        && !planned.contains(p)
+        && !Path::new(p).is_file()
+}
+
+/// Request boundary: a missing top-level input fails with its resolved path instead of a bare OS error.
+pub fn top_level_files(j: &J) -> R<()> {
+    let op = j["op"].s()?;
+    for (k, p) in top_level_inputs(j)? {
+        if missing(p, &BTreeSet::new()) {
+            return fail(&format!(
+                "{op}.{k}: file not found: {p} (relative paths in a job file resolve from the job file's folder; stdin '-' resolves from the current folder)"
             ));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
+    let mut paths: Vec<(String, String)> = top_level_inputs(j)?
+        .into_iter()
+        .map(|(k, p)| {
+            (
+                format!("{k}: missing input {p}; provide an existing file"),
+                p.to_owned(),
+            )
+        })
+        .collect();
     if !crate::shot::tracks_only(j)
         && let Ok(p) = j["background"]["image"].s()
     {
@@ -518,11 +546,7 @@ fn check_input_path(p: &str) -> R<()> {
 
 pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
     for (err_msg, p) in collect_input_paths(j)? {
-        if !p.starts_with('@')
-            && !p.starts_with("builtin:")
-            && !planned.contains(&p)
-            && !Path::new(&p).is_file()
-        {
+        if missing(&p, planned) {
             return fail(&err_msg);
         }
     }
@@ -539,14 +563,14 @@ pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
 /// (receipts, cached versions). Not checked where the op may leave `output` alone
 /// (`OpDef::may_skip_output`; a shot dry run with `trajectory_out` writes only that file) or
 /// replaces it: a png_seq shot writes into an existing directory, an in-place undo replaces its
-/// model, and forma hands the path to the external tool.
+/// model, and make-model with `overwrite` replaces its output.
 pub fn fresh_output(j: &J) -> R<()> {
     let op = j["op"].s()?;
     let shot = op == "shot";
-    if op == "forma"
-        || (shot && j["format"].s().ok() == Some("png_seq"))
+    if (shot && j["format"].s().ok() == Some("png_seq"))
         || (shot && j["dry_run"] == J::Bool(true) && j["trajectory_out"] != J::Null)
         || (op == "undo" && j["in_place"] == J::Bool(true))
+        || (op == "make-model" && j["overwrite"] == J::Bool(true))
         || crate::ops::lookup(op)
             .and_then(|o| o.def())
             .is_some_and(|d| d.may_skip_output(&j["mode"]))
@@ -1085,12 +1109,6 @@ pub(crate) fn mp4_even(w: usize, h: usize) -> R<()> {
 pub(crate) fn size_async_rules(j: &J) -> R<()> {
     if j["size"].s().is_err() {
         render_size(j)?;
-    }
-    Ok(())
-}
-pub(crate) fn forma_async_rules(j: &J) -> R<()> {
-    if !Path::new(j["cwd"].s()?).is_dir() {
-        return fail("Forma cwd must be an existing directory");
     }
     Ok(())
 }

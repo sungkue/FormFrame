@@ -17,11 +17,10 @@ const DOMAINS: &[DomainSpec] = &[
     DomainSpec {
         id: "modeling",
         title: "Procedural Modeling, Polish, Retopo & Bake",
-        summary: "Forma CSG/loft modeling, edge_bevel/sdf_fillet polish, skin-aware retopo, PBR/edge-wear map baking, prop assembly, plus mesh-qa / shape-diff inspection ops.",
+        summary: "make-model modeling, edge_bevel/sdf_fillet polish, skin-aware retopo, PBR/edge-wear map baking, prop assembly, plus mesh-qa / shape-diff inspection ops.",
         doc: "docs/ai/modeling.md",
         invariants: &[
-            "Forma is Z-up; GLB export converts to Y-up (x_gltf, y_gltf, z_gltf) = (x_forma, z_forma, -y_forma).",
-            "Forma revolve closes an open (r, z) profile through the axis (r = 0); an off-axis ring section is a closed loop that repeats its first point at the end.",
+            "make-model is +Y up, +Z front, meters, the same axes as glTF and shot; no axis conversion. Script syntax: formframe make-model spec or docs/ai/make-model.md.",
             "mesh-qa / shape-diff report metrics and spans without mutating geometry; mesh-qa adds passed, gate, failed_checks and suggested_patches only with stage, a thresholds limit or output_mode gate; shape-diff adds passed only when thresholds names a limit or output_mode is gate (built-in limits silhouette_iou 0.90, contour_chamfer_px 4, aspect_ratio_err_pct 5, slice_width_err_pct 8 for the ones thresholds does not name).",
             "mesh-polish: simplify_target_ratio or simplify_max_tris, max_geometric_error, lock_borders, preserve_uv_seams, optimize_vertex_cache.",
         ],
@@ -288,8 +287,21 @@ pub fn field_hints(query: &str, node: &J, defs: &J) -> Vec<String> {
         .collect()
 }
 
-/// `; did you mean 'a', 'b'?` for [`field_hints`], `prefix` put before each name; empty if none.
+/// `; did you mean 'a', 'b'?` for [`field_hints`] (or the lighting fields for a lighting guess),
+/// `prefix` put before each name; empty if none.
 pub(crate) fn field_hint_text(query: &str, node: &J, defs: &J, prefix: &str) -> String {
+    // a lighting guess spells close to nothing useful (`sun` -> `ssr`): list the lighting fields `node` has
+    if LIGHT_GUESSES.contains(&query.to_ascii_lowercase().as_str()) {
+        let props = props_of(node, defs, 0);
+        let lights: Vec<String> = LIGHT_FIELDS
+            .into_iter()
+            .filter(|f| props.contains_key(f))
+            .map(|f| format!("{prefix}{f}"))
+            .collect();
+        if !lights.is_empty() {
+            return format!("; lighting fields: {}", lights.join(", "));
+        }
+    }
     let hints = field_hints(query, node, defs);
     if hints.is_empty() {
         return String::new();
@@ -322,6 +334,29 @@ pub(crate) fn name_help<'a>(query: &str, names: impl IntoIterator<Item = &'a str
     });
     msg
 }
+
+/// Lighting guesses whose spelling points nowhere useful (`sun` -> `ssr`).
+const LIGHT_GUESSES: [&str; 8] = [
+    "sun",
+    "sunlight",
+    "key_light",
+    "light",
+    "lights",
+    "sky_light",
+    "ambient",
+    "time_of_day",
+];
+const LIGHT_FIELDS: [&str; 9] = [
+    "look_preset",
+    "lighting",
+    "light_keys",
+    "default_lights",
+    "rim_light",
+    "point_lights",
+    "spot_lights",
+    "background",
+    "aerial_fog",
+];
 
 /// L1 discovery: compact (<= 2 KB) overview of the 6 domains, their ops and workflows, and the next commands.
 pub fn index() -> R<J> {
@@ -357,7 +392,7 @@ pub fn index() -> R<J> {
             "Weapon trails, particles, hitstop & ink VFX",
         ),
         ("beat_sync_cutscene", "Beats -> multi-shot edit"),
-        ("async_batch", "Async batch DAG + job-wait"),
+        ("async_batch", "Async DAG + job-wait"),
     ]
     .into_iter()
     .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))
@@ -1827,17 +1862,40 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
 
     // Satisfy cross-field validators cleanly so EVERY op template passes request_template.
     match op {
-        "forma" => {
+        "make-model" => {
+            map.insert("output".into(), st("model.glb"));
             map.insert(
-                "args".into(),
-                arr([st("eval"), st("--strict"), st("--scene"), st("-")]),
-            );
-            map.insert(
-                "stdin".into(),
-                st("prop = box(0.2, 0.2, 0.2) | align_z0(0.0)"),
+                "parts".into(),
+                obj([
+                    (
+                        "handle",
+                        obj([
+                            ("cyl", obj([("r", st("1.5cm")), ("h", st("24cm"))])),
+                            ("mat", st("leather")),
+                        ]),
+                    ),
+                    (
+                        "blade",
+                        obj([
+                            (
+                                "box",
+                                obj([
+                                    ("size", arr([st("5cm"), st("80cm"), st("1cm")])),
+                                    ("bevel", st("2mm")),
+                                ]),
+                            ),
+                            (
+                                "attach",
+                                obj([("to", st("handle.top")), ("own", st("bottom"))]),
+                            ),
+                            ("mat", st("steel")),
+                        ]),
+                    ),
+                ]),
             );
             if !minimal {
                 map.insert("compact".into(), J::Bool(true));
+                map.insert("pivot".into(), st("handle.center"));
             }
         }
         "mesh-polish" => {

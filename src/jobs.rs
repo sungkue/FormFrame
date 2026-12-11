@@ -1,7 +1,6 @@
 use crate::{R, fail, json::*, system};
 use std::{
     collections::VecDeque,
-    path::Path,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -19,15 +18,6 @@ impl<T> PoisonSafe<T> for Mutex<T> {
 }
 
 pub fn planned(job: &J) -> R<J> {
-    if job["op"].s()? == "forma" {
-        for pair in job["args"].items()?.windows(2) {
-            if matches!(pair[0].s(), Ok("-o" | "--out" | "--render" | "--draw")) {
-                return Ok(st(&Path::new(job["cwd"].s()?)
-                    .join(pair[1].s()?)
-                    .to_string_lossy()));
-            }
-        }
-    }
     if crate::shot::tracks_only(job) && job["op"].s()? == "shot" {
         return Ok(crate::shot::track_output(job).map_or(J::Null, st));
     }

@@ -98,7 +98,7 @@
 | op 실패 | `{"error": "...", "metrics": ...}` |
 | CLI 수준 실패(인자, 작업 파일, 연결) | `{"error": "..."}` (`--json`이면 stdout, 아니면 stderr), 종료 코드 1 |
 | `adjusted` | 엔진이 요청과 다르게 실행한 필드(잘라냄, 대체, 무시, 폴백, 버린 데이터)마다 한 행 `{"field": "<점 경로, 배열은 숫자>", "got": <요청 값 또는 null>, "used": <실제 값>, "why": "<snake_case 코드>"}`. (field, why)당 한 번. 비어 있으면 키가 없다. `batch`는 스텝 기록에 그 스텝의 행을 남기고, 캐시 히트도 그 산출물을 만든 실행의 행을 보고한다 |
-| 종료 코드 | 0 = 응답에 `error` 없음(판정이 fail이어도 0). 1 = `error`. `forma`가 0이 아닌 코드로 끝나면 응답에 `error`(`Forma exited with code N`)와 `result`가 함께 있고 프로세스는 그 코드로 끝난다 |
+| 종료 코드 | 0 = 응답에 `error` 없음(판정이 fail이어도 0). 1 = `error`. |
 | 판정 키 | `passed`·`status`는 요청이 판정을 요구했거나(임계값·stage·style·profile) op가 임계표 비교 자체일 때만 나온다. `unmeasured`·`unrated`·`not_applicable`은 판정을 낮추지 않고 따로 나열한다. 내장 임계값은 요청 `thresholds`(측정값 이름 키)로 덮는다 |
 | `thresholds` 병합 | `score`: 요청 표(파일 경로 또는 객체)의 키마다 내장 표의 그 측정값 항목을 통째로 바꾸고, 나머지 측정값은 내장값. 값이 `null`이면 그 측정값은 `unrated`. `mesh-qa`: 키별로 덮고 나머지는 기본값. batch action의 `thresholds`는 스텝에 `thresholds`가 없을 때만 쓴다(스텝 값이 통째로 이긴다) |
 | `only_if_pass`·`only_if` | [pipeline.md](pipeline.md) |

@@ -3,14 +3,13 @@
   "root_dir": "../results/quickstart",
   "actions": [
     {
-      "name": "forma_vfx_demo",
+      "name": "make_model_vfx_demo",
       "version": "v1",
       "steps": [
         {
           "id": "sword",
-          "op": "forma",
-          "args": ["eval", "--strict", "-"],
-          "stdin": "blade = box(0.05, 0.018, 0.95) | align_z0(0.18) | bevel(sharp, 0.004)\nguard = box(0.22, 0.036, 0.032) | align_z0(0.15)\nhilt = cyl(0.018, 0.16) | align_z0(0)\npommel = sphere(0.026) | move(0, 0, -0.01)\npedestal = cyl(0.32, 0.14) | move(0, 0, -0.14)\nweapon = (blade | mat(\"steel\", color=(0.82, 0.86, 0.92), metallic=0.92, roughness=0.2)) | add(guard | mat(\"gold\", color=(0.85, 0.68, 0.25), metallic=0.9, roughness=0.25)) | add(hilt | mat(\"leather\", color=(0.18, 0.12, 0.09), metallic=0.0, roughness=0.75)) | add(pommel | mat(\"gold\", color=(0.85, 0.68, 0.25), metallic=0.9, roughness=0.25)) | add(pedestal | mat(\"stone\", color=(0.24, 0.25, 0.28), metallic=0.0, roughness=0.85))"
+          "op": "make-model",
+          "script": "blade = box(0.05, 0.95, 0.018, bevel=0.004) | align_ymin(0.18) | mat(\"steel\", color=(0.82, 0.86, 0.92), metallic=0.92, roughness=0.2)\nguard = box(0.22, 0.032, 0.036) | align_ymin(0.15) | mat(\"gold\", color=(0.85, 0.68, 0.25), metallic=0.9, roughness=0.25)\nhilt = cyl(0.018, 0.16) | align_ymin(0) | mat(\"leather\", color=(0.18, 0.12, 0.09), metallic=0.0, roughness=0.75)\npommel = sphere(0.026) | move(0, -0.01, 0) | mat(\"gold\", color=(0.85, 0.68, 0.25), metallic=0.9, roughness=0.25)\npedestal = cyl(0.32, 0.14) | align_ymax(-0.03) | mat(\"stone\", color=(0.24, 0.25, 0.28), metallic=0.0, roughness=0.85)"
         },
         {
           "id": "info",
