@@ -41,9 +41,7 @@ const DOMAINS: &[DomainSpec] = &[
             "inspect with compact: true returns a concise GLB summary (bones, clips, materials).",
             "rig mode=auto builds skeleton + geodesic skinning + twist_bones; mode=qa_only checks skin deformations without re-binding; rig_qa:true adds the check to mode=auto.",
         ],
-        pipelines: &[
-            "inspect(compact:true) -> rig(mode:auto, binding:geodesic)",
-        ],
+        pipelines: &["inspect(compact:true) -> rig(mode:auto, binding:geodesic)"],
         workflows: &["auto_rig_and_inspect"],
     },
     DomainSpec {
@@ -97,9 +95,7 @@ const DOMAINS: &[DomainSpec] = &[
             "framing-qa is a zero-render op that reports out-of-frame weapon tips, near-plane clipping, and 180-deg line-of-action flips.",
             "Export Unity camera/light tracks with shot(passes:[], track_space:'unity', camera_out:...) or run beat-detect -> shot -> edit.",
         ],
-        pipelines: &[
-            "beat-detect -> shot(beats, track_space:unity) -> edit(clips, audio_tracks)",
-        ],
+        pipelines: &["beat-detect -> shot(beats, track_space:unity) -> edit(clips, audio_tracks)"],
         workflows: &["beat_sync_cutscene"],
     },
     DomainSpec {
@@ -247,10 +243,7 @@ pub fn index() -> R<J> {
             "auto_rig_and_inspect",
             "Static GLB auto-skeleton + geodesic skinning",
         ),
-        (
-            "multiview_mocap",
-            "2D multiview tracks -> 3D clip retarget",
-        ),
+        ("multiview_mocap", "2D multiview tracks -> 3D clip retarget"),
         (
             "silhouette_mocap",
             "Markerless video -> 3D silhouette capture",
@@ -263,14 +256,8 @@ pub fn index() -> R<J> {
             "vfx_action_shot",
             "Weapon trails, particles, hitstop & ink VFX",
         ),
-        (
-            "beat_sync_cutscene",
-            "Beat detection -> multi-shot edit",
-        ),
-        (
-            "async_batch",
-            "Async batch DAG with job-wait",
-        ),
+        ("beat_sync_cutscene", "Beat detection -> multi-shot edit"),
+        ("async_batch", "Async batch DAG with job-wait"),
     ]
     .into_iter()
     .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))

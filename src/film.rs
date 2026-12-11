@@ -2636,8 +2636,12 @@ mod tests {
         let explicit =
             Film::new(&parse(br#"{"quality":"high","ssaa":2}"#).unwrap(), 16, 16).unwrap();
         assert_eq!(explicit.ss, 2);
-        let cine =
-            Film::new(&parse(br#"{"look_preset":"cine_golden_hour"}"#).unwrap(), 16, 16).unwrap();
+        let cine = Film::new(
+            &parse(br#"{"look_preset":"cine_golden_hour"}"#).unwrap(),
+            16,
+            16,
+        )
+        .unwrap();
         assert_eq!(cine.ss, 1);
     }
 }
