@@ -10,3 +10,8 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 /tmp/
+
+# Paid Playbook Add-ins (keep out of public OSS repo)
+/docs/ai/craft/
+/tools/forma/forma.exe
+/tools/forma/forma

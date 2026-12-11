@@ -16,7 +16,7 @@ fn cmd(exe: &Path, temp: &Path) -> Command {
     c.env_remove("FORMFRAME_PIPE")
         .env_remove("FORMFRAME_TEST_NAMESPACE")
         .env_remove("FORMFRAME_AUTOTUNE_DIR")
-        .env_remove("FORMFRAME_NO_AUTOTUNE")
+        .env_remove("FORMFRAME_AUTOTUNE")
         .env("FORMFRAME_RENDERER", "cpu")
         .env("FORMFRAME_THREADS", "1")
         .env("FORMFRAME_RENDERS", "1")
@@ -172,7 +172,7 @@ fn client_autotune_dir_holds_the_gate_state_of_daemon_renders() {
         );
         parse_json(&stdout)
     };
-    let shot = run(&["shot", "--json"]);
+    let shot = run(&["shot", "--autotune", "--json"]);
     assert_eq!(
         shot.get("metrics").get("server_pid").as_f64() as u32,
         daemon.0.id()

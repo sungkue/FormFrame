@@ -17,33 +17,32 @@ struct DomainSpec {
 const DOMAINS: &[DomainSpec] = &[
     DomainSpec {
         id: "modeling",
-        title: "Procedural Modeling, Polish, Retopo, Bake & Sculptural QA",
-        summary: "Forma CSG/loft modeling, edge_bevel/sdf_fillet polish, skin-aware retopo, PBR/edge-wear map baking, prop assembly, and quantitative mesh/silhouette QA gates.",
+        title: "Procedural Modeling, Polish, Retopo & Bake",
+        summary: "Forma CSG/loft modeling, edge_bevel/sdf_fillet polish, skin-aware retopo, PBR/edge-wear map baking, prop assembly, plus mesh-qa / shape-diff inspection ops.",
         doc: "docs/ai/modeling.md",
         invariants: &[
             "Forma is Z-up; GLB export converts to Y-up (x_gltf, y_gltf, z_gltf) = (x_forma, z_forma, -y_forma).",
             "Use compact: true (--compact) on forma and mesh-qa to keep clean results concise.",
-            "mesh-qa / shape-diff never mutate geometry silently (report metrics, spans, and suggested_patches only).",
-            "Follow 5-stage master gate: forma -> mesh-qa(1..2) -> mesh-polish -> mesh-qa(3) -> retopo(only_if_pass) -> bake-maps -> mesh-qa(4).",
+            "mesh-qa / shape-diff report metrics, spans, and suggested_patches without mutating geometry.",
             "mesh-polish: simplify_target_ratio or simplify_max_tris, max_geometric_error, lock_borders, preserve_uv_seams, optimize_vertex_cache.",
         ],
         pipelines: &[
-            "forma -> mesh-qa(stage:3) -> mesh-polish -> mesh-qa(stage:3) -> retopo(unwrap_uv:true) -> bake-maps(curvature,cavity,edge_wear) -> mesh-qa(stage:4)",
-            "forma -> shape-diff(reference) -> assemble(attach)",
+            "forma -> mesh-polish -> retopo(unwrap_uv:true) -> bake-maps(curvature,cavity,edge_wear)",
+            "forma -> assemble(attach)",
         ],
         workflows: &["master_modeling", "retopo_bake"],
     },
     DomainSpec {
         id: "rigging",
         title: "Auto-Rigging, Geodesic Skinning & Model Inspection",
-        summary: "Automatic humanoid/quadruped skeleton generation, voxel geodesic LBS skinning, declarative weight editing, extreme-angle rig QA, and compact GLB inspection.",
+        summary: "Automatic humanoid/quadruped skeleton generation, voxel geodesic LBS skinning, declarative weight editing, and compact GLB inspection.",
         doc: "docs/ai/rigging.md",
         invariants: &[
-            "Always inspect GLB models with compact: true first before editing rigs, clips, or materials.",
-            "rig mode=auto builds skeleton + geodesic skinning + twist_bones; mode=qa_only verifies skin deformations without re-binding.",
+            "inspect with compact: true returns a concise GLB summary (bones, clips, materials).",
+            "rig mode=auto builds skeleton + geodesic skinning + twist_bones; mode=qa_only checks skin deformations without re-binding; rig_qa:true adds the check to mode=auto.",
         ],
         pipelines: &[
-            "inspect(compact:true) -> rig(mode:auto, binding:geodesic, rig_qa:true) -> inspect(compact:true)",
+            "inspect(compact:true) -> rig(mode:auto, binding:geodesic)",
         ],
         workflows: &["auto_rig_and_inspect"],
     },
@@ -53,31 +52,31 @@ const DOMAINS: &[DomainSpec] = &[
         summary: "2D multiview sync check, triangulation, contact detection, retargeting, keypose synthesis, 120Hz secondary physics bake, camera calibration, silhouette fitting (from_video), and transactional undo.",
         doc: "docs/ai/motion.md",
         invariants: &[
-            "Always resolve bone/root names via inspect(compact:true) rather than guessing skeleton naming.",
+            "Bone and root names come from the model skeleton; inspect(compact:true) lists them.",
             "Preserve combat hit clarity in retarget/clip-edit with hit_frame +/- hit_protect locking.",
             "clip-edit append_clips supports inertialization; additive_layers run before ik_targets and reach_ik.",
             "undo restores bone rest and clip channel delta snapshots without copying heavy mesh buffers.",
         ],
         pipelines: &[
-            "sync-check -> triangulate -> contact-detect -> retarget(timing) -> score",
+            "sync-check -> triangulate -> contact-detect -> retarget(timing)",
             "calibrate-camera -> silhouette-fit(from_video:true, use_hull:true) -> clip-edit(bake_physics)",
         ],
         workflows: &["multiview_mocap", "silhouette_mocap"],
     },
     DomainSpec {
         id: "lookdev",
-        title: "CPU/GPU Rendering, Cinematic Atmosphere, Terrain, VFX & Visual Comparison",
+        title: "CPU/GPU Rendering, Cinematic Atmosphere, Terrain & VFX",
         summary: "Deterministic CPU and OpenGL GPU rendering, cine_* look presets, Hable/AgX film lens chain, volumetric clouds, procedural terrain, GPU instancing, custom shaders, 6 AOV passes, VFX ribbons/particles, and motion trails.",
         doc: "docs/ai/lookdev.md",
         invariants: &[
-            "Start with look_preset (studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight) and override only needed fields.",
+            "look_preset values: studio_pbr, cinematic_agx, cine_golden_hour, ink_wash_drama, modeling_catchlight; explicit fields override the preset.",
             "ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
             "Use quality='fast' or look_preset='preview_fast' during iteration; switch to quality='high' for final renders. renderer defaults to auto (GPU first, CPU fallback with result.renderer_fallback); force renderer:'cpu' for bit-deterministic 0-VRAM output.",
-            "Check zebra and curvature AOV passes with modeling_catchlight before final beauty renders on hard-surface models.",
+            "zebra and curvature AOV passes are available with look_preset modeling_catchlight.",
         ],
         pipelines: &[
             "shot(look_preset:modeling_catchlight, passes:[rgb,zebra,curvature]) -> shot(look_preset:cinematic_agx, quality:high)",
-            "shot(look_preset:cine_golden_hour, renderer:gpu) -> compare(diff_silhouette)",
+            "shot(look_preset:cine_golden_hour, renderer:gpu)",
         ],
         workflows: &[
             "cinematic_shot",
@@ -91,30 +90,30 @@ const DOMAINS: &[DomainSpec] = &[
     },
     DomainSpec {
         id: "cinematic",
-        title: "Cutscene Editing, Framing QA, Audio Beats & Video Reference",
-        summary: "Multi-shot MP4 transitions and audio mixing, zero-render <5ms framing/180-deg LoA QA, BPM/downbeat extraction, and source video frame/overlay sheets.",
+        title: "Cutscene Editing, Audio Beats & Video Reference",
+        summary: "Multi-shot MP4 transitions and audio mixing, zero-render framing-qa, BPM/downbeat extraction, and source video frame/overlay sheets.",
         doc: "docs/ai/cinematic.md",
         invariants: &[
-            "Run framing-qa before heavy video renders to catch out-of-frame weapon tips, near-plane clipping, and 180-deg line-of-action flips.",
+            "framing-qa is a zero-render op that reports out-of-frame weapon tips, near-plane clipping, and 180-deg line-of-action flips.",
             "Export Unity camera/light tracks with shot(passes:[], track_space:'unity', camera_out:...) or run beat-detect -> shot -> edit.",
         ],
         pipelines: &[
-            "beat-detect -> shot(beats, track_space:unity) -> framing-qa -> edit(clips, audio_tracks)",
+            "beat-detect -> shot(beats, track_space:unity) -> edit(clips, audio_tracks)",
         ],
         workflows: &["beat_sync_cutscene"],
     },
     DomainSpec {
         id: "pipeline",
-        title: "Batch DAG Orchestration, Motion Scoring & Async Job Control",
-        summary: "Multi-step SHA-256 cached DAG batch execution with @step_id refs and only_if_pass gates, quantitative motion scoring/diffing, and daemon async job control.",
+        title: "Batch DAG Orchestration & Async Job Control",
+        summary: "Multi-step SHA-256 cached DAG batch execution with @step_id refs, optional only_if_pass conditions, score/diff ops, and daemon async job control.",
         doc: "docs/ai/pipeline.md",
         invariants: &[
             "Chain >=2 operations in op:'batch' with @step_id, @step_id.cameras, and @step_id.result.<field> refs so intermediate artifacts stay off context.",
-            "Always run --dry-run --json before heavy batches; outputs are isolated by action/version and refuse silent overwrites.",
-            "Check score result.status ('pass'|'warn'|'fail') since score exits 0 even when status=='fail'.",
+            "Batch outputs are isolated by action/version and refuse silent overwrites; --dry-run --json previews a batch without running it.",
+            "score result.status is 'pass'|'warn'|'fail' and score exits 0 even when status=='fail'.",
         ],
-        pipelines: &["batch(only_if_pass:'@qa', async:true) -> job-wait(any:true) -> job-status"],
-        workflows: &["async_qa_gated_batch"],
+        pipelines: &["batch(async:true) -> job-wait(any:true) -> job-status"],
+        workflows: &["async_batch"],
     },
 ];
 
@@ -241,7 +240,7 @@ pub fn index() -> R<J> {
     let routes: BTreeMap<String, J> = [
         (
             "master_modeling",
-            "Procedural sword/prop + 5-stage polish/bake QA",
+            "Procedural sword/prop + polish/retopo/bake",
         ),
         ("retopo_bake", "High-poly to UV low-poly + PBR texture bake"),
         (
@@ -250,7 +249,7 @@ pub fn index() -> R<J> {
         ),
         (
             "multiview_mocap",
-            "2D multiview tracks -> 3D clip retarget + score",
+            "2D multiview tracks -> 3D clip retarget",
         ),
         (
             "silhouette_mocap",
@@ -266,11 +265,11 @@ pub fn index() -> R<J> {
         ),
         (
             "beat_sync_cutscene",
-            "Beat detection -> framing QA -> multi-shot edit",
+            "Beat detection -> multi-shot edit",
         ),
         (
-            "async_qa_gated_batch",
-            "Conditional async batch DAG with job-wait",
+            "async_batch",
+            "Async batch DAG with job-wait",
         ),
     ]
     .into_iter()

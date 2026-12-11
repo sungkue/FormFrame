@@ -165,7 +165,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     let (_, euc) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"euclidean.glb","binding":"euclidean","voxel_res":64}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"euclidean.glb","binding":"euclidean","voxel_res":64}"#,
     );
     let euc_r = euc.get("result");
     let euc_pull = euc_r
@@ -188,7 +188,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     let (_, geo) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"geodesic.glb","binding":"geodesic","voxel_res":64}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"geodesic.glb","binding":"geodesic","voxel_res":64}"#,
     );
     let geo_r = geo.get("result");
     let geo_pull = geo_r
@@ -214,7 +214,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     let (_, iso) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"geodesic.glb","output":"isolated.glb","mode":"weight_edit","weight_edit":{"isolate_branches":true,"max_influences":4}}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"geodesic.glb","output":"isolated.glb","mode":"weight_edit","weight_edit":{"isolate_branches":true,"max_influences":4}}"#,
     );
     assert_eq!(
         iso.get("result")
@@ -286,7 +286,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
     let (_, bare) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"bare.glb","binding":"geodesic","voxel_res":52,"twist_bones":false}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"bare.glb","binding":"geodesic","voxel_res":52,"twist_bones":false}"#,
     );
     let bare_collapse = bare
         .get("result")
@@ -297,7 +297,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
     let (_, tw_only) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"tw_only.glb","binding":"geodesic","voxel_res":52,"twist_bones":true}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"tw_only.glb","binding":"geodesic","voxel_res":52,"twist_bones":true}"#,
     );
     assert_eq!(
         tw_only.get("result").get("twist_bones_created").as_f64(),
@@ -316,7 +316,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
     let (_, twisted) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"twisted.glb","binding":"geodesic","voxel_res":52,"twist_bones":true,"weight_edit":{"isolate_branches":true,"falloff_curve":{"mode":"smooth","strength":1.5},"max_influences":4}}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"twisted.glb","binding":"geodesic","voxel_res":52,"twist_bones":true,"weight_edit":{"isolate_branches":true,"falloff_curve":{"mode":"smooth","strength":1.5},"max_influences":4}}"#,
     );
     let tr = twisted.get("result");
     assert_eq!(tr.get("twist_bones_created").as_f64(), 8.0);

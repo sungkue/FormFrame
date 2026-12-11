@@ -266,7 +266,7 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         &dir,
         Some(2),
         r#"{
-          "op": "shot",
+          "op": "shot", "readability_report": true,
           "model": "dark_hero.gltf",
           "clip": "Action",
           "frame": 5,
@@ -318,7 +318,7 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         &dir,
         Some(2),
         r#"{
-          "op": "shot",
+          "op": "shot", "readability_report": true,
           "model": "dark_hero.gltf",
           "clip": "Action",
           "frame": 5,
@@ -351,7 +351,7 @@ fn visual_readability_detects_low_contrast_occlusion_and_clipping_without_overri
         &dir,
         Some(2),
         r#"{
-          "op": "shot",
+          "op": "shot", "readability_report": true,
           "renderer": "cpu",
           "model": "dark_hero.gltf",
           "clip": "Action",
