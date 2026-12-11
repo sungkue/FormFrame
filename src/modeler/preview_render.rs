@@ -1,4 +1,4 @@
-﻿use super::types::{Aabb, RawMesh};
+use super::types::{Aabb, RawMesh};
 use crate::{R, V, image::Image};
 use std::path::Path;
 
@@ -41,10 +41,8 @@ impl Camera {
             for y in [bounds.min.1, bounds.max.1] {
                 for z in [bounds.min.2, bounds.max.2] {
                     let d = V(x, y, z) - center;
-                    distance = distance.max(
-                        d.dot(direction)
-                            + d.dot(right).abs().max(d.dot(up).abs()) / tan,
-                    );
+                    distance = distance
+                        .max(d.dot(direction) + d.dot(right).abs().max(d.dot(up).abs()) / tan);
                 }
             }
         }
@@ -209,10 +207,7 @@ fn draw_triangle(
             rgb[idx] = std::array::from_fn(|c| {
                 let diffuse = base[c]
                     * diff_scale
-                    * (ambient
-                        + diffuse_key * warm[c]
-                        + diffuse_fill * cool[c]
-                        + rim_light);
+                    * (ambient + diffuse_key * warm[c] + diffuse_fill * cool[c] + rim_light);
                 linear_to_srgb(diffuse + spec * refl[c])
             });
             depth[idx] = z as f32;
@@ -276,10 +271,7 @@ fn render_view(items: &[PreviewMesh<'_>], bounds: Aabb, yaw: f64, pitch: f64, q:
                     .get(i)
                     .copied()
                     .filter(|n| {
-                        n.0.is_finite()
-                            && n.1.is_finite()
-                            && n.2.is_finite()
-                            && n.dot(*n) > 1e-24
+                        n.0.is_finite() && n.1.is_finite() && n.2.is_finite() && n.dot(*n) > 1e-24
                     })
                     .unwrap_or(face)
             };
@@ -371,8 +363,8 @@ pub fn render_quad_preview(
     if let Some(bounds) = bounds {
         let extent = bounds.size();
         let center = bounds.center();
-        let thin_weapon = extent.0.min(extent.2) < 0.14 * extent.1
-            && extent.1 > 2.2 * extent.0.max(extent.2);
+        let thin_weapon =
+            extent.0.min(extent.2) < 0.14 * extent.1 && extent.1 > 2.2 * extent.0.max(extent.2);
         let (detail, yaw, pitch, detail_label) = if thin_weapon {
             // Long thin blade/staff: zoom on crossguard / ricasso / fuller junction.
             let h = extent.1 * 0.28;
@@ -455,10 +447,8 @@ pub fn render_quad_preview(
         .file_name()
         .ok_or("preview path has no filename")?
         .to_string_lossy();
-    let stage_target = out_path.with_file_name(format!(
-        ".{fname}.{}.stage.png",
-        std::process::id()
-    ));
+    let stage_target =
+        out_path.with_file_name(format!(".{fname}.{}.stage.png", std::process::id()));
     let mut out = canvas.staged(&stage_target, None)?;
     out.path = out_path.to_path_buf();
     out.finish_replace()

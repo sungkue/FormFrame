@@ -60,10 +60,34 @@ fn relational_placement_gap_and_parent_resize() {
 
     let res1 = submit_ok(&job);
     let r1 = res1.get("result");
-    let ped_top_y = r1.get("parts").get("pedestal").get("anchors").get("top").as_arr()[1].as_f64();
-    let col_bot_y = r1.get("parts").get("column").get("anchors").get("bottom").as_arr()[1].as_f64();
-    let col_top_y = r1.get("parts").get("column").get("anchors").get("top").as_arr()[1].as_f64();
-    let orb_bot_y = r1.get("parts").get("orb").get("anchors").get("bottom").as_arr()[1].as_f64();
+    let ped_top_y = r1
+        .get("parts")
+        .get("pedestal")
+        .get("anchors")
+        .get("top")
+        .as_arr()[1]
+        .as_f64();
+    let col_bot_y = r1
+        .get("parts")
+        .get("column")
+        .get("anchors")
+        .get("bottom")
+        .as_arr()[1]
+        .as_f64();
+    let col_top_y = r1
+        .get("parts")
+        .get("column")
+        .get("anchors")
+        .get("top")
+        .as_arr()[1]
+        .as_f64();
+    let orb_bot_y = r1
+        .get("parts")
+        .get("orb")
+        .get("anchors")
+        .get("bottom")
+        .as_arr()[1]
+        .as_f64();
 
     assert!((ped_top_y - 0.20).abs() < 1e-4, "ped_top_y={ped_top_y}");
     assert!((col_bot_y - ped_top_y).abs() < 1e-4, "0 gap contact failed");
@@ -94,8 +118,16 @@ fn relational_placement_gap_and_parent_resize() {
         "override run failed: {}",
         String::from_utf8_lossy(&out2.stdout)
     );
-    let r2 = parse_json(&String::from_utf8_lossy(&out2.stdout)).get("result").clone();
-    let orb_bot_y2 = r2.get("parts").get("orb").get("anchors").get("bottom").as_arr()[1].as_f64();
+    let r2 = parse_json(&String::from_utf8_lossy(&out2.stdout))
+        .get("result")
+        .clone();
+    let orb_bot_y2 = r2
+        .get("parts")
+        .get("orb")
+        .get("anchors")
+        .get("bottom")
+        .as_arr()[1]
+        .as_f64();
     // Pedestal centered at 0 grew from h=0.40 (top=0.20) to h=0.80 (top=0.40): +0.20m shift!
     assert!(
         ((orb_bot_y2 - orb_bot_y) - 0.20).abs() < 1e-4,
@@ -272,7 +304,12 @@ fn make_model_to_rig_e2e_batch_and_downstream_refs() {
     fs::write(&batch_file, &batch_json).unwrap();
 
     let out = run_cli(
-        &["batch", "--standalone", "--json", &batch_file.to_string_lossy()],
+        &[
+            "batch",
+            "--standalone",
+            "--json",
+            &batch_file.to_string_lossy(),
+        ],
         None,
         None,
     );
@@ -282,7 +319,11 @@ fn make_model_to_rig_e2e_batch_and_downstream_refs() {
         out.status.success(),
         "batch make-model -> rig failed:\nstdout: {stdout}\nstderr: {stderr}"
     );
-    let rigged_glb = root_dir.join("hero_rig").join("v1").join("assets").join("rigged.glb");
+    let rigged_glb = root_dir
+        .join("hero_rig")
+        .join("v1")
+        .join("assets")
+        .join("rigged.glb");
     assert!(rigged_glb.is_file(), "rigged.glb missing");
 }
 
@@ -347,12 +388,18 @@ fn determinism_and_partial_edit_cache_in_daemon() {
 
     // 1. Cold run: all 5 parts recomputed
     let r1 = run_daemon(&make_job(&g1, "3cm", "12cm"));
-    assert_eq!(r1.get("result").get("totals").get("recomputed").as_f64(), 5.0);
+    assert_eq!(
+        r1.get("result").get("totals").get("recomputed").as_f64(),
+        5.0
+    );
     assert_eq!(r1.get("result").get("totals").get("cached").as_f64(), 0.0);
 
     // 2. Identical input -> 0 recomputed, 5 cached, AND 100% byte-identical GLB!
     let r2 = run_daemon(&make_job(&g2, "3cm", "12cm"));
-    assert_eq!(r2.get("result").get("totals").get("recomputed").as_f64(), 0.0);
+    assert_eq!(
+        r2.get("result").get("totals").get("recomputed").as_f64(),
+        0.0
+    );
     assert_eq!(r2.get("result").get("totals").get("cached").as_f64(), 5.0);
     assert_eq!(
         fs::read(&g1).unwrap(),
@@ -362,12 +409,18 @@ fn determinism_and_partial_edit_cache_in_daemon() {
 
     // 3. Edit leaf part `finial` only -> 1 recomputed (`finial`), 4 cached!
     let r3 = run_daemon(&make_job(&g3, "4.5cm", "12cm"));
-    assert_eq!(r3.get("result").get("totals").get("recomputed").as_f64(), 1.0);
+    assert_eq!(
+        r3.get("result").get("totals").get("recomputed").as_f64(),
+        1.0
+    );
     assert_eq!(r3.get("result").get("totals").get("cached").as_f64(), 4.0);
 
     // 4. Edit `bowl` height -> `bowl` changes + `finial` (attached to `bowl.top`, which moved!) + `brim` (attached to `bowl.bottom`, which moved!) = 3 recomputed, 2 cached (`pedestal`, `pillar`)!
     let r4 = run_daemon(&make_job(&g4, "4.5cm", "20cm"));
-    assert_eq!(r4.get("result").get("totals").get("recomputed").as_f64(), 3.0);
+    assert_eq!(
+        r4.get("result").get("totals").get("recomputed").as_f64(),
+        3.0
+    );
     assert_eq!(r4.get("result").get("totals").get("cached").as_f64(), 2.0);
 }
 
@@ -440,7 +493,11 @@ fn actionable_errors_and_hints_on_invalid_inputs() {
             }
         }"#,
     );
-    assert!(!e5.get("hint").as_str().is_empty(), "empty pattern hint: {:?}", e5);
+    assert!(
+        !e5.get("hint").as_str().is_empty(),
+        "empty pattern hint: {:?}",
+        e5
+    );
 }
 
 #[test]
@@ -734,7 +791,9 @@ fn fifty_part_yi_sunsin_builds_under_one_second_in_release() {
     // Warm up daemon once with a tiny dry-run so pipe/daemon is already up
     let _ = run_cli(
         &["submit", "--auto-start", "--pipe", &pipe, "--json", "-"],
-        Some(r#"{"op":"make-model","output":"w.glb","dry_run":true,"parts":{"b":{"box":{"size":[1,1,1]},"mat":"steel"}}}"#),
+        Some(
+            r#"{"op":"make-model","output":"w.glb","dry_run":true,"parts":{"b":{"box":{"size":[1,1,1]},"mat":"steel"}}}"#,
+        ),
         None,
     );
 
@@ -776,7 +835,10 @@ fn script_job(script: &str) -> String {
 
 /// Dry-run report of an inline `.mm` script: per-part `bbox` and `alerts`.
 fn eval_mm(script: &str) -> common::json::Val {
-    submit_ok(&script_job(script)).get("result").get("preview").clone()
+    submit_ok(&script_job(script))
+        .get("result")
+        .get("preview")
+        .clone()
 }
 
 fn bbox_of(rep: &common::json::Val, part: &str) -> ([f64; 3], [f64; 3]) {
@@ -819,16 +881,21 @@ eye_R = sphere(0.012) | move(-0.035, 1.62, 0.2) | snap_to(head, dir="front") | m
         ("stud_side", [0.208, 1.0, 0.0]),
     ] {
         let got = center_of(&rep, part);
-        assert!(near(got, want, 1e-4), "{part}: center {got:?}, want {want:?}");
+        assert!(
+            near(got, want, 1e-4),
+            "{part}: center {got:?}, want {want:?}"
+        );
     }
     // Eyes keep their X/Y and sit in the ellipsoid head (semi-axes 8.6, 10.6, 9.4 cm): the back
     // reaches behind the head surface on the eye's own line (touching), the center stays in front.
     for (eye, x) in [("eye_L", 0.035), ("eye_R", -0.035)] {
         let c = center_of(&rep, eye);
-        assert!(near([c[0], c[1], 0.0], [x, 1.62, 0.0], 1e-4), "{eye} drifted to {c:?}");
+        assert!(
+            near([c[0], c[1], 0.0], [x, 1.62, 0.0], 1e-4),
+            "{eye} drifted to {c:?}"
+        );
         let (lo, _) = bbox_of(&rep, eye);
-        let surface_z =
-            0.094 * (1.0 - (x / 0.086_f64).powi(2) - (0.02 / 0.106_f64).powi(2)).sqrt();
+        let surface_z = 0.094 * (1.0 - (x / 0.086_f64).powi(2) - (0.02 / 0.106_f64).powi(2)).sqrt();
         assert!(
             lo[2] < surface_z && c[2] > surface_z,
             "{eye} z {}..{} vs head surface z {surface_z}",
@@ -837,7 +904,10 @@ eye_R = sphere(0.012) | move(-0.035, 1.62, 0.2) | snap_to(head, dir="front") | m
         );
     }
     let buried = rep.get("alerts").get("completely_buried");
-    assert!(buried.as_arr_or_empty().is_empty(), "completely_buried: {buried:?}");
+    assert!(
+        buried.as_arr_or_empty().is_empty(),
+        "completely_buried: {buried:?}"
+    );
 }
 
 #[test]
@@ -865,7 +935,10 @@ eye = sphere(0.012) | move(1.05, 1.62, 0.3) | snap_to(ball, dir="front") | mat("
     ] {
         let want = [x, 1.0, (0.01 + d - 0.002 * cos30) / cos30];
         let got = center_of(&rep, part);
-        assert!(near(got, want, 2e-5), "{part}: center {got:?}, want {want:?}");
+        assert!(
+            near(got, want, 2e-5),
+            "{part}: center {got:?}, want {want:?}"
+        );
     }
     // The plate's corners miss the knob: its flat back still stops on the knob's front, 2 mm in.
     // (Report bboxes are rounded to 10 um.)
@@ -873,7 +946,8 @@ eye = sphere(0.012) | move(1.05, 1.62, 0.3) | snap_to(ball, dir="front") | mat("
     let (plate_lo, _) = bbox_of(&rep, "plate");
     let plate_c = center_of(&rep, "plate");
     assert!(
-        near(plate_c, [0.0, 0.5, plate_c[2]], 2e-5) && (plate_lo[2] - (knob_hi[2] - 0.002)).abs() < 2e-5,
+        near(plate_c, [0.0, 0.5, plate_c[2]], 2e-5)
+            && (plate_lo[2] - (knob_hi[2] - 0.002)).abs() < 2e-5,
         "plate center {plate_c:?}, back z {} vs knob front z {}",
         plate_lo[2],
         knob_hi[2]
@@ -881,7 +955,10 @@ eye = sphere(0.012) | move(1.05, 1.62, 0.3) | snap_to(ball, dir="front") | mat("
     // Sphere on sphere: first touch when the centers are R + r apart, then 2 mm along z.
     let want_z = ((0.1_f64 + 0.012).powi(2) - 0.05_f64.powi(2) - 0.02_f64.powi(2)).sqrt() - 0.002;
     let eye = center_of(&rep, "eye");
-    assert!(near(eye, [1.05, 1.62, want_z], 2e-4), "eye center {eye:?}, want z {want_z}");
+    assert!(
+        near(eye, [1.05, 1.62, want_z], 2e-4),
+        "eye center {eye:?}, want z {want_z}"
+    );
 }
 
 #[test]
@@ -924,7 +1001,11 @@ rod = capsule((0, 0, 0), (0, 1, 0), 0.1, 0.05) | move(1, 0, 0) | mat("steel")
     );
     let alerts = rep.get("alerts");
     for key in ["non_manifold_parts", "open_edge_parts"] {
-        assert_eq!(*alerts.get(key), common::json::Val::Null, "{key}: {alerts:?}");
+        assert_eq!(
+            *alerts.get(key),
+            common::json::Val::Null,
+            "{key}: {alerts:?}"
+        );
     }
     // Hemispherical caps end ra below `a` and rb above `b`.
     let (lo, hi) = bbox_of(&rep, "rod");

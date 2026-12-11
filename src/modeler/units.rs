@@ -3,7 +3,8 @@
 use super::types::{AlignSpec, Dir, Length, ProportionPreset, UnitContext};
 use crate::{J, Q, R, V, fail_hint};
 
-const LEN_EXAMPLES: &str = "\"0.12H\", \"1.1hd\", \"3cm\", \"8mm\", \"1.5m\" (or a bare number in meters)";
+const LEN_EXAMPLES: &str =
+    "\"0.12H\", \"1.1hd\", \"3cm\", \"8mm\", \"1.5m\" (or a bare number in meters)";
 const DIR_NAMES: &str = "up, down, front, back, left, right, out, in";
 
 /// Length suffix accepted inside unit strings.
@@ -98,7 +99,9 @@ impl ProportionPreset {
 
 /// `units.H` / `units.hd` must be absolute (they define `H` and `hd` themselves).
 fn absolute_len(v: &J, key: &str) -> R<Option<f64>> {
-    let hint = format!("Write units.{key} as an absolute length such as \"1.78m\", \"178cm\" or \"1780mm\".");
+    let hint = format!(
+        "Write units.{key} as an absolute length such as \"1.78m\", \"178cm\" or \"1780mm\"."
+    );
     let m = match v {
         J::Null => return Ok(None),
         J::Num(x) => *x,
@@ -114,7 +117,12 @@ fn absolute_len(v: &J, key: &str) -> R<Option<f64>> {
             }
             None => return fail_hint(format!("units.{key}: cannot read length {s:?}"), hint),
         },
-        other => return fail_hint(format!("units.{key}: expected a length, got {}", json_kind(other)), hint),
+        other => {
+            return fail_hint(
+                format!("units.{key}: expected a length, got {}", json_kind(other)),
+                hint,
+            );
+        }
     };
     if m.is_finite() && m > 0.0 {
         Ok(Some(m))
@@ -148,7 +156,10 @@ impl UnitContext {
             J::Str(s) => ProportionPreset::parse(s)?,
             other => {
                 return fail_hint(
-                    format!("units.proportion: expected a string, got {}", json_kind(other)),
+                    format!(
+                        "units.proportion: expected a string, got {}",
+                        json_kind(other)
+                    ),
                     "Choose proportion from: real_7_5, hero_8, stylized_6, chibi_3 (or set numeric units.heads).",
                 );
             }
@@ -384,7 +395,8 @@ pub fn solve_rotation(align: Option<&AlignSpec>, rot_deg: Option<[f64; 3]>, out_
         }
     }
     if let Some([rx, ry, rz]) = rot_deg {
-        let euler = axis_deg(V(0.0, 0.0, 1.0), rz) * axis_deg(V::Y, ry) * axis_deg(V(1.0, 0.0, 0.0), rx);
+        let euler =
+            axis_deg(V(0.0, 0.0, 1.0), rz) * axis_deg(V::Y, ry) * axis_deg(V(1.0, 0.0, 0.0), rx);
         q = q * euler;
     }
     q.unit()
@@ -428,7 +440,9 @@ pub(crate) mod tests {
         assert_eq!(len("0"), 0.0);
         assert_eq!(len("0.0"), 0.0);
         assert_eq!(u.parse_len(&J::Num(0.25), "t").unwrap().m(), 0.25);
-        let v = u.parse_vec3(&parse(br#"[0, "1m", "-2cm"]"#).unwrap(), "t").unwrap();
+        let v = u
+            .parse_vec3(&parse(br#"[0, "1m", "-2cm"]"#).unwrap(), "t")
+            .unwrap();
         assert!(close(v, V(0.0, 1.0, -0.02)));
     }
 
@@ -450,7 +464,10 @@ pub(crate) mod tests {
     fn bad_lengths_explain_the_fix() {
         let u = units("{}");
         let (e, h) = err_parts(u.parse_len(&st("5"), "parts.a.box.size[0]"));
-        assert!(e.contains("parts.a.box.size[0]") && h.contains("3cm"), "{e} / {h}");
+        assert!(
+            e.contains("parts.a.box.size[0]") && h.contains("3cm"),
+            "{e} / {h}"
+        );
         let (_, h) = err_parts(u.parse_len(&st("0.1H"), "t"));
         assert!(h.contains(r#""units": {"H": "1.78m"}"#), "{h}");
         let (_, h) = err_parts(u.parse_len(&st("2hd"), "t"));
@@ -481,7 +498,10 @@ pub(crate) mod tests {
     fn directions_parse_mirror_and_resolve() {
         assert_eq!(Dir::parse(" Front ", "t").unwrap(), Dir::Front);
         let (_, h) = err_parts(Dir::parse("north", "t"));
-        assert!(h.contains("up, down, front, back, left, right, out, in"), "{h}");
+        assert!(
+            h.contains("up, down, front, back, left, right, out, in"),
+            "{h}"
+        );
         assert_eq!(Dir::Left.mirror_x(), Dir::Right);
         assert_eq!(Dir::Right.mirror_x(), Dir::Left);
         assert_eq!(Dir::Out.mirror_x(), Dir::Out);

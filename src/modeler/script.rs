@@ -125,7 +125,10 @@ fn lex(source: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
         } else if c == '\n' {
             if depth == 0 {
-                if !matches!(out.last().map(|t| &t.0), None | Some(Tok::Newline | Tok::Indent)) {
+                if !matches!(
+                    out.last().map(|t| &t.0),
+                    None | Some(Tok::Newline | Tok::Indent)
+                ) {
                     out.push((Tok::Newline, line));
                 }
                 at_line_start = true;
@@ -491,12 +494,7 @@ impl AstParser {
                 if matches!(op.as_str(), "+=" | "-=" | "*=" | "/=") {
                     self.pos += 2;
                     let rhs = self.parse_expr()?;
-                    return Ok(Stmt::AugAssign(
-                        first,
-                        op[..1].to_owned(),
-                        rhs,
-                        ln,
-                    ));
+                    return Ok(Stmt::AugAssign(first, op[..1].to_owned(), rhs, ln));
                 }
                 if op == "," {
                     let save = self.pos;
@@ -557,7 +555,9 @@ impl AstParser {
             let ln = self.line();
             let cond = self.parse_prec(1)?;
             if !self.eat_name("else") {
-                return Err(format!("line {ln}: expected 'else' in conditional expression"));
+                return Err(format!(
+                    "line {ln}: expected 'else' in conditional expression"
+                ));
             }
             let alt = self.parse_expr()?;
             e = Expr::Ternary(Box::new(cond), Box::new(e), Box::new(alt), ln);
@@ -803,7 +803,11 @@ fn smooth_catmull_rom(pts: &[V], subdiv: usize) -> Vec<V> {
     let n = pts.len();
     let mut out = Vec::with_capacity((n - 1) * subdiv + 1);
     for i in 0..n - 1 {
-        let p0 = if i == 0 { pts[0] * 2.0 - pts[1] } else { pts[i - 1] };
+        let p0 = if i == 0 {
+            pts[0] * 2.0 - pts[1]
+        } else {
+            pts[i - 1]
+        };
         let p1 = pts[i];
         let p2 = pts[i + 1];
         let p3 = if i + 2 >= n {
@@ -887,7 +891,9 @@ fn align_loft_ring(prev: &[[f64; 2]], cur: &[[f64; 2]]) -> Vec<[f64; 2]> {
     }
     // Use normalized directions relative to centroid so differently scaled sections still align by angle!
     let center = |pts: &[[f64; 2]]| -> [f64; 2] {
-        let (sx, sy) = pts.iter().fold((0.0, 0.0), |(ax, ay), p| (ax + p[0], ay + p[1]));
+        let (sx, sy) = pts
+            .iter()
+            .fold((0.0, 0.0), |(ax, ay), p| (ax + p[0], ay + p[1]));
         [sx / n as f64, sy / n as f64]
     };
     let cp = center(prev);
@@ -975,7 +981,11 @@ fn build_capsule_mesh(a: V, b: V, ra: f64, rb: f64, segs: usize) -> Result<RawMe
 }
 
 /// Smooth continuous watertight variable-radius capsule chain along `[(V, r), ...]` with hemispherical end-caps.
-fn build_capsule_chain_mesh(nodes: &[(V, f64)], segs: usize, subdiv: usize) -> Result<RawMesh, String> {
+fn build_capsule_chain_mesh(
+    nodes: &[(V, f64)],
+    segs: usize,
+    subdiv: usize,
+) -> Result<RawMesh, String> {
     if nodes.is_empty() {
         return Err("capsule_chain needs at least 1 point".into());
     }
@@ -1005,7 +1015,10 @@ fn build_capsule_chain_mesh(nodes: &[(V, f64)], segs: usize, subdiv: usize) -> R
         let (p1, r1) = nodes[i];
         let (p2, r2) = nodes[i + 1];
         let (p3, r3) = if i + 2 >= n_ctrl {
-            (nodes[n_ctrl - 1].0 * 2.0 - nodes[n_ctrl - 2].0, nodes[n_ctrl - 1].1)
+            (
+                nodes[n_ctrl - 1].0 * 2.0 - nodes[n_ctrl - 2].0,
+                nodes[n_ctrl - 1].1,
+            )
         } else {
             nodes[i + 2]
         };
@@ -1030,7 +1043,10 @@ fn build_capsule_chain_mesh(nodes: &[(V, f64)], segs: usize, subdiv: usize) -> R
         }
     }
     let last = nodes[n_ctrl - 1];
-    if spine.last().is_none_or(|prev| (*prev - last.0).len() > 1e-7) {
+    if spine
+        .last()
+        .is_none_or(|prev| (*prev - last.0).len() > 1e-7)
+    {
         spine.push(last.0);
         radii.push(last.1.max(1e-4));
     }
@@ -1055,7 +1071,11 @@ fn build_capsule_chain_mesh(nodes: &[(V, f64)], segs: usize, subdiv: usize) -> R
     for i in 1..k {
         let carried = Q::arc(tangents[i - 1], tangents[i]).rot(normals[i - 1]);
         let orth = carried - tangents[i] * carried.dot(tangents[i]);
-        normals.push(if orth.len() > 1e-12 { orth.unit() } else { tangents[i].perp() });
+        normals.push(if orth.len() > 1e-12 {
+            orth.unit()
+        } else {
+            tangents[i].perp()
+        });
     }
     // Right-handed ring frame (b = t x n) so every quad and the accumulated vertex normals face outward.
     let binormals: Vec<V> = (0..k).map(|i| tangents[i].cross(normals[i])).collect();
@@ -1140,7 +1160,8 @@ fn build_capsule_chain_mesh(nodes: &[(V, f64)], segs: usize, subdiv: usize) -> R
             let jm = j % m;
             raw.pos.push(rings[i][jm]);
             let nv = ring_acc[i * m + jm];
-            raw.nrm.push(if nv.len() > 1e-15 { nv.unit() } else { V::Y });
+            raw.nrm
+                .push(if nv.len() > 1e-15 { nv.unit() } else { V::Y });
             raw.uv.push([j as f32 / m as f32, v]);
         }
     }
@@ -1152,7 +1173,11 @@ fn build_capsule_chain_mesh(nodes: &[(V, f64)], segs: usize, subdiv: usize) -> R
             raw.tris.push([r0 + j, r1 + j + 1, r1 + j]);
         }
     }
-    let sn = if start_n.len() > 1e-15 { start_n.unit() } else { -tangents[0] };
+    let sn = if start_n.len() > 1e-15 {
+        start_n.unit()
+    } else {
+        -tangents[0]
+    };
     for j in 0..m as u32 {
         let pid = raw.pos.len() as u32;
         raw.pos.push(start_pole);
@@ -1160,7 +1185,11 @@ fn build_capsule_chain_mesh(nodes: &[(V, f64)], segs: usize, subdiv: usize) -> R
         raw.uv.push([(j as f32 + 0.5) / m as f32, 0.0]);
         raw.tris.push([pid, j + 1, j]);
     }
-    let en = if end_n.len() > 1e-15 { end_n.unit() } else { tangents[k - 1] };
+    let en = if end_n.len() > 1e-15 {
+        end_n.unit()
+    } else {
+        tangents[k - 1]
+    };
     let last_row = ((nr - 1) * cols) as u32;
     for j in 0..m as u32 {
         let pid = raw.pos.len() as u32;
@@ -1202,8 +1231,16 @@ fn build_smooth_blend_mesh(
     let nz = ((size.2 / voxel).ceil() as usize + 1).clamp(4, 112);
     let dims = [nx, ny, nz];
 
-    let ta: Vec<[usize; 3]> = a.tris.iter().map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
-    let tb: Vec<[usize; 3]> = b.tris.iter().map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
+    let ta: Vec<[usize; 3]> = a
+        .tris
+        .iter()
+        .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
+        .collect();
+    let tb: Vec<[usize; 3]> = b
+        .tris
+        .iter()
+        .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
+        .collect();
     let bvh_a = crate::mesh_bvh::FlatBvh::build(&a.pos, &ta);
     let bvh_b = crate::mesh_bvh::FlatBvh::build(&b.pos, &tb);
 
@@ -1271,7 +1308,11 @@ fn build_smooth_blend_mesh(
         pos: tm.pos,
         nrm,
         uv,
-        tris: tm.tris.into_iter().map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect(),
+        tris: tm
+            .tris
+            .into_iter()
+            .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
+            .collect(),
     })
 }
 
@@ -1542,7 +1583,9 @@ impl Env {
                     .get_var(scopes, name)
                     .ok_or_else(|| format!("line {ln}: unknown variable {name:?}")),
             },
-            Expr::Splat(_inner, ln) => Err(format!("line {ln}: '*' unpack is only valid inside [...] or (...)")),
+            Expr::Splat(_inner, ln) => Err(format!(
+                "line {ln}: '*' unpack is only valid inside [...] or (...)"
+            )),
             Expr::List(items, _) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
@@ -2039,8 +2082,16 @@ impl Env {
                 return Ok(wrap_mesh(raw));
             }
             "tube" => {
-                let pts = path3d_list(arg(0, "points").or_else(|| k.get("path")).ok_or("tube needs points=[(x,y,z), ...]")?)?;
-                let r_start = num(1, "r", k.get("r_start").map(number).transpose()?.unwrap_or(0.01))?;
+                let pts = path3d_list(
+                    arg(0, "points")
+                        .or_else(|| k.get("path"))
+                        .ok_or("tube needs points=[(x,y,z), ...]")?,
+                )?;
+                let r_start = num(
+                    1,
+                    "r",
+                    k.get("r_start").map(number).transpose()?.unwrap_or(0.01),
+                )?;
                 let r_end = arg(2, "r_end")
                     .filter(|v| !matches!(v, Value::None))
                     .map(number)
@@ -2061,7 +2112,8 @@ impl Env {
                 return Ok(wrap_mesh(raw));
             }
             "revolve" | "lathe" => {
-                let mut prof = poly2d_list(arg(0, "profile").ok_or("revolve needs profile=[(r, y), ...]")?)?;
+                let mut prof =
+                    poly2d_list(arg(0, "profile").ok_or("revolve needs profile=[(r, y), ...]")?)?;
                 let segs = (num(1, "segs", 36.0)? as usize).max(3);
                 let angle_deg = num(2, "angle_deg", 360.0)?;
                 let axis = parse_axis(arg(3, "axis"))?;
@@ -2072,7 +2124,9 @@ impl Env {
                     .unwrap_or(V(1.0, 1.0, 1.0));
                 if angle_deg.abs() < 359.999
                     && prof.len() > 2
-                    && (prof[0][0] - prof.last().unwrap()[0]).hypot(prof[0][1] - prof.last().unwrap()[1]) < 1e-8
+                    && (prof[0][0] - prof.last().unwrap()[0])
+                        .hypot(prof[0][1] - prof.last().unwrap()[1])
+                        < 1e-8
                 {
                     prof.pop();
                 }
@@ -2105,12 +2159,24 @@ impl Env {
                 return Ok(wrap_mesh(raw));
             }
             "tube_on" => {
-                let target = mesh(arg(0, "target").or_else(|| k.get("on")).ok_or("tube_on needs target mesh")?)?;
+                let target = mesh(
+                    arg(0, "target")
+                        .or_else(|| k.get("on"))
+                        .ok_or("tube_on needs target mesh")?,
+                )?;
                 if target.mesh.is_empty() {
                     return Err("tube_on target mesh is empty".into());
                 }
-                let pts = path3d_list(arg(1, "points").or_else(|| k.get("path")).ok_or("tube_on needs points=[(x,y,z), ...]")?)?;
-                let r_start = num(2, "r", k.get("r_start").map(number).transpose()?.unwrap_or(0.005))?;
+                let pts = path3d_list(
+                    arg(1, "points")
+                        .or_else(|| k.get("path"))
+                        .ok_or("tube_on needs points=[(x,y,z), ...]")?,
+                )?;
+                let r_start = num(
+                    2,
+                    "r",
+                    k.get("r_start").map(number).transpose()?.unwrap_or(0.005),
+                )?;
                 let r_end = arg(3, "r_end")
                     .filter(|v| !matches!(v, Value::None))
                     .map(number)
@@ -2133,7 +2199,11 @@ impl Env {
                     .into_iter()
                     .enumerate()
                     .map(|(i, p)| {
-                        let frac = if n_pts <= 1 { 0.0 } else { i as f64 / (n_pts - 1) as f64 };
+                        let frac = if n_pts <= 1 {
+                            0.0
+                        } else {
+                            i as f64 / (n_pts - 1) as f64
+                        };
                         let r_here = r_start + (r_end - r_start) * frac;
                         let (_, q, sn) = bvh.nearest_surface(p, &target.mesh.pos, &ttris);
                         q + sn * (r_here * (1.0 - 2.0 * sink))
@@ -2216,13 +2286,21 @@ impl Env {
                 return Ok(wrap_mesh(raw));
             }
             "extrude" | "extrude2d" => {
-                let polygon = poly2d_list(arg(0, "polygon").or_else(|| k.get("poly")).ok_or("extrude needs polygon")?)?;
+                let polygon = poly2d_list(
+                    arg(0, "polygon")
+                        .or_else(|| k.get("poly"))
+                        .ok_or("extrude needs polygon")?,
+                )?;
                 let (from, to) = if k.contains_key("from") || k.contains_key("to") {
                     (num(1, "from", -0.05)?, num(2, "to", 0.05)?)
                 } else if a.len() >= 3 && matches!(a.get(2), Some(Value::Num(_))) {
                     (number(&a[1])?, number(&a[2])?)
                 } else {
-                    let depth = num(1, "depth", k.get("h").map(number).transpose()?.unwrap_or(0.05))?;
+                    let depth = num(
+                        1,
+                        "depth",
+                        k.get("h").map(number).transpose()?.unwrap_or(0.05),
+                    )?;
                     (-depth * 0.5, depth * 0.5)
                 };
                 let axis = parse_axis(k.get("axis").or_else(|| {
@@ -2527,12 +2605,11 @@ impl Env {
                 } else {
                     num(1, "y", 0.0)?
                 };
-                let dy = y
-                    - if name == "align_ymax" || name == "below" {
-                        b.max.1
-                    } else {
-                        b.min.1
-                    };
+                let dy = y - if name == "align_ymax" || name == "below" {
+                    b.max.1
+                } else {
+                    b.min.1
+                };
                 for p in &mut m.mesh.pos {
                     p.1 += dy;
                 }
@@ -2590,7 +2667,8 @@ impl Env {
                         i as f64 / (n - 1) as f64
                     };
                     let deg = start_deg + arc_deg * frac;
-                    let q = super::units::solve_rotation(None, Some([0.0, deg, 0.0]), V(0.0, 0.0, 1.0));
+                    let q =
+                        super::units::solve_rotation(None, Some([0.0, deg, 0.0]), V(0.0, 0.0, 1.0));
                     let mut c = m.mesh.clone();
                     for p in &mut c.pos {
                         *p = q.rot(*p + V(r, 0.0, 0.0));
@@ -2660,7 +2738,11 @@ impl Env {
             }
             "project_rows" => {
                 let mut stud = mesh(a.first().ok_or("project_rows needs an item mesh")?)?;
-                let target = mesh(arg(1, "on").or_else(|| k.get("target")).ok_or("project_rows needs target mesh")?)?;
+                let target = mesh(
+                    arg(1, "on")
+                        .or_else(|| k.get("target"))
+                        .ok_or("project_rows needs target mesh")?,
+                )?;
                 let tb = target.mesh.aabb().ok_or("target mesh is empty")?;
                 let y_from = num(2, "y_from", tb.min.1 + 0.04)?;
                 let y_to = num(3, "y_to", tb.max.1 - 0.04)?;
@@ -2696,8 +2778,9 @@ impl Env {
                         RegionBound::AnchorOffset { dy, .. } => Ok(*dy),
                     }
                 };
-                let resolve_anchor =
-                    |_ar: &super::types::AnchorRef| -> R<(V, V)> { Ok((V::default(), V(0.0, 0.0, 1.0))) };
+                let resolve_anchor = |_ar: &super::types::AnchorRef| -> R<(V, V)> {
+                    Ok((V::default(), V(0.0, 0.0, 1.0)))
+                };
                 stud.mesh = build_pattern(
                     &mode,
                     &stud.mesh,
@@ -2710,7 +2793,9 @@ impl Env {
             }
             "project_along" => {
                 let mut stud = mesh(a.first().ok_or("project_along needs an item mesh")?)?;
-                let curve = path3d_list(arg(1, "curve").ok_or("project_along needs curve=[(x,y,z), ...]")?)?;
+                let curve = path3d_list(
+                    arg(1, "curve").ok_or("project_along needs curve=[(x,y,z), ...]")?,
+                )?;
                 let target = arg(2, "on")
                     .filter(|v| !matches!(v, Value::None))
                     .map(mesh)
@@ -2733,8 +2818,9 @@ impl Env {
                     sink: SinkSpec::Fraction(sink_f),
                 };
                 let resolve_y = |_b: &RegionBound| -> R<f64> { Ok(0.0) };
-                let resolve_anchor =
-                    |_ar: &super::types::AnchorRef| -> R<(V, V)> { Ok((V::default(), V(0.0, 0.0, 1.0))) };
+                let resolve_anchor = |_ar: &super::types::AnchorRef| -> R<(V, V)> {
+                    Ok((V::default(), V(0.0, 0.0, 1.0)))
+                };
                 stud.mesh = build_pattern(
                     &mode,
                     &stud.mesh,
@@ -2760,7 +2846,11 @@ impl Env {
             }
             "blend" | "smooth_union" => {
                 let mut m = mesh(a.first().ok_or("blend needs a first mesh")?)?;
-                let b = mesh(arg(1, "other").or_else(|| k.get("b")).ok_or("blend needs a second mesh")?)?;
+                let b = mesh(
+                    arg(1, "other")
+                        .or_else(|| k.get("b"))
+                        .ok_or("blend needs a second mesh")?,
+                )?;
                 let r = num(2, "r", 0.025)?;
                 let voxel = arg(3, "voxel")
                     .filter(|v| !matches!(v, Value::None))
@@ -2771,7 +2861,11 @@ impl Env {
             }
             "snap_to" | "on_surface" => {
                 let mut m = mesh(a.first().ok_or("snap_to needs a mesh")?)?;
-                let target = mesh(arg(1, "target").or_else(|| k.get("on")).ok_or("snap_to needs target mesh")?)?;
+                let target = mesh(
+                    arg(1, "target")
+                        .or_else(|| k.get("on"))
+                        .ok_or("snap_to needs target mesh")?,
+                )?;
                 let mb = m.mesh.aabb().ok_or("snap_to source mesh is empty")?;
                 let tb = target.mesh.aabb().ok_or("snap_to target mesh is empty")?;
                 let mc = mb.center();
@@ -2788,11 +2882,19 @@ impl Env {
                     },
                     Some(v) => {
                         let dv = vec3(v)?;
-                        if dv.len() > 1e-12 { dv.unit() } else { V(0.0, 0.0, 1.0) }
+                        if dv.len() > 1e-12 {
+                            dv.unit()
+                        } else {
+                            V(0.0, 0.0, 1.0)
+                        }
                     }
                     None => {
                         let radial = V(mc.0 - tc.0, (mc.1 - tc.1) * 0.25, mc.2 - tc.2);
-                        if radial.len() > 1e-9 { radial.unit() } else { V(0.0, 0.0, 1.0) }
+                        if radial.len() > 1e-9 {
+                            radial.unit()
+                        } else {
+                            V(0.0, 0.0, 1.0)
+                        }
                     }
                 };
                 let sink = num(3, "sink", 0.002)?;
@@ -2809,7 +2911,8 @@ impl Env {
                     let s = o - p0;
                     let q = s.cross(e1);
                     let (u, v) = (s.dot(h) / det, out_dir.dot(q) / det);
-                    (u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9).then(|| (e2.dot(q) / det, e1.cross(e2)))
+                    (u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9)
+                        .then(|| (e2.dot(q) / det, e1.cross(e2)))
                 };
                 let (tpos, ttris) = (&target.mesh.pos, &target.mesh.tris);
                 // The outermost target face on the part's center line gives the align normal.
@@ -2834,27 +2937,51 @@ impl Env {
                 // between its corners). Only faces/vertices over the part's footprint across out_dir count.
                 // shortcut: brute force O(footprint faces x part vertices), fine for small snapped parts;
                 // use the target's FlatBvh if big parts get snapped onto big targets.
-                let side = out_dir.cross(if out_dir.0.abs() < 0.9 { V(1.0, 0.0, 0.0) } else { V::Y }).unit();
+                let side = out_dir
+                    .cross(if out_dir.0.abs() < 0.9 {
+                        V(1.0, 0.0, 0.0)
+                    } else {
+                        V::Y
+                    })
+                    .unit();
                 let up = out_dir.cross(side);
                 let span = |ps: &[V]| {
-                    ps.iter().fold([f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY], |[a, b, c, d], p| {
-                        let (x, y) = (p.dot(side), p.dot(up));
-                        [a.min(x), b.max(x), c.min(y), d.max(y)]
-                    })
+                    ps.iter().fold(
+                        [
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                        ],
+                        |[a, b, c, d], p| {
+                            let (x, y) = (p.dot(side), p.dot(up));
+                            [a.min(x), b.max(x), c.min(y), d.max(y)]
+                        },
+                    )
                 };
                 let foot = span(&m.mesh.pos);
-                let over = |[a, b, c, d]: [f64; 4]| a <= foot[1] && b >= foot[0] && c <= foot[3] && d >= foot[2];
+                let over = |[a, b, c, d]: [f64; 4]| {
+                    a <= foot[1] && b >= foot[0] && c <= foot[3] && d >= foot[2]
+                };
                 let (pos, tris) = (&m.mesh.pos, &m.mesh.tris);
                 let part_hits = ttris
                     .iter()
                     .map(|t| t.map(|i| tpos[i as usize]))
                     .filter(|c| over(span(c)))
-                    .flat_map(move |c| pos.iter().filter_map(move |&p| cross(p, c)).map(|(t, _)| t));
+                    .flat_map(move |c| {
+                        pos.iter().filter_map(move |&p| cross(p, c)).map(|(t, _)| t)
+                    });
                 let target_hits = tpos
                     .iter()
                     .filter(|q| over(span(&[**q])))
-                    .flat_map(move |&q| tris.iter().filter_map(move |t| cross(q, t.map(|i| pos[i as usize]))).map(|(t, _)| -t));
-                let touch = part_hits.chain(target_hits).fold(f64::NEG_INFINITY, f64::max);
+                    .flat_map(move |&q| {
+                        tris.iter()
+                            .filter_map(move |t| cross(q, t.map(|i| pos[i as usize])))
+                            .map(|(t, _)| -t)
+                    });
+                let touch = part_hits
+                    .chain(target_hits)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 if touch == f64::NEG_INFINITY {
                     return Err(
                         "snap_to: the part never touches target_mesh while sliding along dir; move it so it overlaps the target seen along dir".into(),
@@ -2989,11 +3116,7 @@ impl Env {
             }
             "normals" | "smooth" => {
                 let mut m = mesh(a.first().ok_or("normals needs a mesh")?)?;
-                let crease = num(
-                    1,
-                    "crease_deg",
-                    if name == "smooth" { 179.5 } else { 52.0 },
-                )?;
+                let crease = num(1, "crease_deg", if name == "smooth" { 179.5 } else { 52.0 })?;
                 m.mesh = finalize_part_mesh(
                     m.mesh,
                     &[],
@@ -3025,8 +3148,8 @@ impl Env {
                 {
                     None => None,
                     Some(gv) => {
-                        let gk =
-                            super::grain::GrainKind::parse(string(gv)?).map_err(|e| e.to_string())?;
+                        let gk = super::grain::GrainKind::parse(string(gv)?)
+                            .map_err(|e| e.to_string())?;
                         let gs = k
                             .get("grain_scale")
                             .or_else(|| k.get("bump_scale"))
@@ -3150,10 +3273,7 @@ pub fn eval_script(source: &str) -> R<ScriptScene> {
     let tokens = match lex(source) {
         Ok(t) => t,
         Err(e) => {
-            return crate::fail_hint(
-                e,
-                "Check bracket matching, string quotes, and indentation.",
-            );
+            return crate::fail_hint(e, "Check bracket matching, string quotes, and indentation.");
         }
     };
     let mut parser = AstParser { tokens, pos: 0 };

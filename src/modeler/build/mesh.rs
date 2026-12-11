@@ -426,7 +426,10 @@ fn cap(mb: &mut Mb, loop3: &[V], n: V, rect: Rect) -> R<()> {
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(loop3.len());
     for (i, &p) in loop3.iter().enumerate() {
         let q = [p.dot(e1), p.dot(e2)];
-        if pts.last().is_none_or(|prev| (prev[0] - q[0]).hypot(prev[1] - q[1]) > 1e-11) {
+        if pts
+            .last()
+            .is_none_or(|prev| (prev[0] - q[0]).hypot(prev[1] - q[1]) > 1e-11)
+        {
             pts.push(q);
             order.push(i);
         }

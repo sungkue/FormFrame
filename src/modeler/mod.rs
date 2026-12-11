@@ -118,14 +118,8 @@ fn resolve_on_frame(
     } else {
         V(0.0, 0.0, 1.0)
     };
-    let own_s = own
-        .as_deref()
-        .or(part.pivot.as_deref())
-        .unwrap_or("bottom");
-    let own_pos = lp
-        .local_anchors
-        .get(own_s)
-        .map_or(V::default(), |x| x.0);
+    let own_s = own.as_deref().or(part.pivot.as_deref()).unwrap_or("bottom");
+    let own_pos = lp.local_anchors.get(own_s).map_or(V::default(), |x| x.0);
     let auto_align = (*align_normal && part.align.is_none()).then_some(AlignSpec {
         primary_own: Dir::Up,
         primary_to: Dir::Out,
@@ -204,7 +198,12 @@ fn realize_single_part(
         .iter()
         .filter_map(|d| done.get(d).map(|s| s.geom_hash))
         .collect();
-    let key = cache::part_cache_key(&part.canonical_sig, &frame, plan.world_shift, &upstream_hashes);
+    let key = cache::part_cache_key(
+        &part.canonical_sig,
+        &frame,
+        plan.world_shift,
+        &upstream_hashes,
+    );
 
     if let Some(hit) = cache::get(key) {
         let unshifted = if plan.world_shift.len() > 0.0 {
@@ -388,9 +387,8 @@ fn execute_script_job(job: &J) -> R<J> {
     let source = if let Ok(inline) = job["script"].s() {
         inline.to_owned()
     } else if let Ok(path) = job["script_file"].s() {
-        std::fs::read_to_string(path).map_err(|e| {
-            format!("make-model: failed to read script_file '{path}': {e}")
-        })?
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("make-model: failed to read script_file '{path}': {e}"))?
     } else {
         return fail_hint(
             "make-model: expected 'script' or 'script_file'",
@@ -485,9 +483,7 @@ fn execute_script_job(job: &J) -> R<J> {
     if let Some(rc) = ref_comparison {
         rep["ref_comparison"] = rc;
     }
-    if !dry_run
-        && let Some(out_path) = out_opt
-    {
+    if !dry_run && let Some(out_path) = out_opt {
         apply_optional_wear_and_shot(job, out_path, overwrite, &mut rep)?;
     }
     Ok(rep)
@@ -532,7 +528,10 @@ fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &
             ("size", J::Num(wear_size)),
             // No AO map: the shot's own SSAO already shades contact, and a baked full-range AO
             // would darken whole parts (legs under a coat, studs sunk into it), which is not wear.
-            ("maps", crate::arr([crate::st("base_color"), crate::st("normal")])),
+            (
+                "maps",
+                crate::arr([crate::st("base_color"), crate::st("normal")]),
+            ),
             ("edge_wear", ew_obj),
         ]);
         let bake_res = crate::bake::execute(&bake_job, &loader);
@@ -647,8 +646,8 @@ pub fn execute(job: &J) -> R<J> {
                     .get(&r.name)
                     .and_then(|ps| ps.mat.as_deref())
                     .and_then(|mn| sp.materials.get(mn));
-                let (srgb, metallic, roughness) =
-                    mat_opt.map_or(([0.55, 0.55, 0.56], 0.05, 0.55), |m| {
+                let (srgb, metallic, roughness) = mat_opt
+                    .map_or(([0.55, 0.55, 0.56], 0.05, 0.55), |m| {
                         (m.srgb, m.metallic, m.roughness)
                     });
                 preview_render::PreviewMesh {
@@ -680,7 +679,11 @@ fn help_text(topic: &str) -> String {
     let hits: Vec<&str> = SCRIPT_SPEC_DOC
         .split("\n## ")
         .skip(1)
-        .filter(|s| s.lines().next().is_some_and(|h| h.split('|').any(|n| n.trim() == topic)))
+        .filter(|s| {
+            s.lines()
+                .next()
+                .is_some_and(|h| h.split('|').any(|n| n.trim() == topic))
+        })
         .collect();
     if hits.is_empty() {
         let names: Vec<&str> = SCRIPT_SPEC_DOC
@@ -690,7 +693,9 @@ fn help_text(topic: &str) -> String {
             .collect();
         return format!("no help for `{topic}`. Topics:\n  {}\n", names.join("\n  "));
     }
-    hits.iter().map(|s| format!("## {}\n", s.trim_end())).collect()
+    hits.iter()
+        .map(|s| format!("## {}\n", s.trim_end()))
+        .collect()
 }
 
 pub fn cli(args: &[String]) -> R<()> {
@@ -713,13 +718,19 @@ pub fn cli(args: &[String]) -> R<()> {
                 match args[i].as_str() {
                     "--depth" | "--ref-depth" => {
                         i += 1;
-                        ref_depth =
-                            Some(args.get(i).ok_or("--ref-depth expects an image path")?.clone());
+                        ref_depth = Some(
+                            args.get(i)
+                                .ok_or("--ref-depth expects an image path")?
+                                .clone(),
+                        );
                     }
                     "--normal" | "--ref-normal" => {
                         i += 1;
-                        ref_normal =
-                            Some(args.get(i).ok_or("--ref-normal expects an image path")?.clone());
+                        ref_normal = Some(
+                            args.get(i)
+                                .ok_or("--ref-normal expects an image path")?
+                                .clone(),
+                        );
                     }
                     "-H" | "--height" => {
                         i += 1;
@@ -812,13 +823,19 @@ pub fn cli(args: &[String]) -> R<()> {
                     }
                     "--ref-depth" => {
                         i += 1;
-                        ref_depth =
-                            Some(args.get(i).ok_or("--ref-depth expects an image path")?.clone());
+                        ref_depth = Some(
+                            args.get(i)
+                                .ok_or("--ref-depth expects an image path")?
+                                .clone(),
+                        );
                     }
                     "--ref-normal" => {
                         i += 1;
-                        ref_normal =
-                            Some(args.get(i).ok_or("--ref-normal expects an image path")?.clone());
+                        ref_normal = Some(
+                            args.get(i)
+                                .ok_or("--ref-normal expects an image path")?
+                                .clone(),
+                        );
                     }
                     "--ref-diff" => {
                         i += 1;

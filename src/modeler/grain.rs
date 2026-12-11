@@ -1,6 +1,6 @@
 use crate::{
-    image::{Image, Png},
     R,
+    image::{Image, Png},
 };
 use std::{
     f64::consts::TAU,

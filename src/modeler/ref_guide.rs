@@ -61,7 +61,12 @@ fn load_ref_grid(depth_path: Option<&Path>, normal_path: Option<&Path>) -> R<Ref
         let sx = (x * img.w / w.max(1)).min(img.w.saturating_sub(1));
         let sy = (y * img.h / h.max(1)).min(img.h.saturating_sub(1));
         let o = (sy * img.w + sx) * 4;
-        [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2], img.rgba[o + 3]]
+        [
+            img.rgba[o],
+            img.rgba[o + 1],
+            img.rgba[o + 2],
+            img.rgba[o + 3],
+        ]
     };
 
     let mut fg = vec![false; total];
@@ -233,7 +238,10 @@ pub fn extract_ref_guide(
                 let med = ratios[ratios.len() / 2].clamp(0.06 * h_m, 1.25 * h_m);
                 (med, "normal_slope_calibrated")
             } else {
-                ((fg_w_px * mpp * 0.55).clamp(0.05 * h_m, 0.9 * h_m), "aspect_fallback")
+                (
+                    (fg_w_px * mpp * 0.55).clamp(0.05 * h_m, 0.9 * h_m),
+                    "aspect_fallback",
+                )
             }
         }
         _ => (
@@ -327,7 +335,14 @@ pub fn extract_ref_guide(
             let full_rz = (ref_rx * roll * 0.86)
                 .max(dz_front_m * 1.65)
                 .min(rx_m * 1.15);
-            (if max_runs >= 2 { "split_round" } else { "round" }, full_rz)
+            (
+                if max_runs >= 2 {
+                    "split_round"
+                } else {
+                    "round"
+                },
+                full_rz,
+            )
         };
         let mut row_j = obj([
             ("y_m", rnum(y_world, 1e4)),
@@ -376,7 +391,9 @@ pub fn extract_ref_guide(
         let min_sep_px = ((fg_h_px * 0.05) as usize).max(3);
         let mut peaks: Vec<(f64, usize)> = ((g.v_min + 2)..(g.v_max.saturating_sub(1)))
             .filter(|&y| {
-                row_grad[y] > 0.10 && row_grad[y] >= row_grad[y - 1] && row_grad[y] >= row_grad[y + 1]
+                row_grad[y] > 0.10
+                    && row_grad[y] >= row_grad[y - 1]
+                    && row_grad[y] >= row_grad[y + 1]
             })
             .map(|y| (row_grad[y], y))
             .collect();
@@ -398,7 +415,10 @@ pub fn extract_ref_guide(
     }
     let groove_range = if groove_rows.len() >= 4 {
         let lo = groove_rows.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = groove_rows.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let hi = groove_rows
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
         arr([rnum(lo, 1e4), rnum(hi, 1e4)])
     } else {
         J::Null
@@ -435,7 +455,10 @@ pub fn compare_model_to_ref(
             .flat_map(|it| it.mesh.pos.iter().copied())
             .filter(|p| p.0.is_finite() && p.1.is_finite() && p.2.is_finite()),
     ) else {
-        return fail_hint("model has no vertices to compare", "Add at least one non-empty part.");
+        return fail_hint(
+            "model has no vertices to compare",
+            "Add at least one non-empty part.",
+        );
     };
 
     const S: usize = 256;
@@ -585,7 +608,11 @@ pub fn compare_model_to_ref(
             }
         }
     }
-    let iou = if uni > 0 { inter as f64 / uni as f64 } else { 0.0 };
+    let iou = if uni > 0 {
+        inter as f64 / uni as f64
+    } else {
+        0.0
+    };
     let normal_cos_sim = if g.normal.is_some() && inter > 0 {
         rnum(cos_sum / inter as f64, 1e4)
     } else {
@@ -682,7 +709,8 @@ pub fn compare_model_to_ref(
             .file_name()
             .ok_or("diff_png_out has no filename")?
             .to_string_lossy();
-        let stage_target = out_p.with_file_name(format!(".{fname}.{}.stage.png", std::process::id()));
+        let stage_target =
+            out_p.with_file_name(format!(".{fname}.{}.stage.png", std::process::id()));
         let mut out = canvas.staged(&stage_target, None)?;
         out.path = out_p.to_path_buf();
         out.finish_replace()?;
@@ -728,7 +756,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        rgb_im.staged(&p, Some(&alpha_im)).unwrap().finish().unwrap();
+        rgb_im
+            .staged(&p, Some(&alpha_im))
+            .unwrap()
+            .finish()
+            .unwrap();
         p
     }
 
@@ -773,7 +805,10 @@ mod tests {
         let rx = mid["rx_m"].f().unwrap();
         let rz = mid["rz_m"].f().unwrap();
         assert_eq!(mid["section"], st("round"));
-        assert!(rz >= 0.72 * rx, "anti-distortion should recover 3D cylinder depth: rx={rx}, rz={rz}");
+        assert!(
+            rz >= 0.72 * rx,
+            "anti-distortion should recover 3D cylinder depth: rx={rx}, rz={rz}"
+        );
 
         let g_bl = extract_ref_guide(None, Some(&pb), 1.0, 0.0).unwrap();
         let bmid = &g_bl["height_profile"].items().unwrap()[10];

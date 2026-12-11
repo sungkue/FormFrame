@@ -7,7 +7,12 @@ use std::collections::BTreeMap;
 
 type Obj = BTreeMap<String, J>;
 
-pub const KIT_NAMES: [&str; 4] = ["sword_hilt", "joseon_helm", "pedestal_two_tier", "human_face"];
+pub const KIT_NAMES: [&str; 4] = [
+    "sword_hilt",
+    "joseon_helm",
+    "pedestal_two_tier",
+    "human_face",
+];
 /// Instance keys copied onto the kit's root part (the first generated part).
 const ROOT_KEYS: [&str; 7] = ["attach", "between", "on", "at", "align", "rot_deg", "pivot"];
 /// Instance keys copied onto every generated part.
@@ -39,7 +44,19 @@ fn params(kit: &str) -> &'static [&'static str] {
             "trim_mat",
             "flap_mat",
         ],
-        "human_face" => &["scale", "skin_mat", "eye_mat", "pupil_mat", "hair_mat", "lip_mat", "mustache", "beard", "beard_len", "brows", "ears"],
+        "human_face" => &[
+            "scale",
+            "skin_mat",
+            "eye_mat",
+            "pupil_mat",
+            "hair_mat",
+            "lip_mat",
+            "mustache",
+            "beard",
+            "beard_len",
+            "brows",
+            "ears",
+        ],
         _ => &["r", "h", "top_scale", "top_h_scale", "mat"],
     }
 }
@@ -112,7 +129,11 @@ impl Params<'_> {
         match self.get(key, J::Num(default)) {
             J::Num(x) if x > 0.0 && x <= max => Ok(x),
             other => fail_hint(
-                format!("{}.{key} must be a number in (0, {max}], got {}", self.ctx, other.dump()),
+                format!(
+                    "{}.{key} must be a number in (0, {max}], got {}",
+                    self.ctx,
+                    other.dump()
+                ),
                 format!("Omit it for the kit default {default}."),
             ),
         }
@@ -145,7 +166,11 @@ fn sword_hilt(n: &Names, p: &Params) -> R<Vec<(String, J)>> {
         J::Num(x) if x >= 0.0 && x <= 12.0 && x.fract() == 0.0 => x as usize,
         other => {
             return fail_hint(
-                format!("{}.grooves must be an integer 0..=12, got {}", p.ctx, other.dump()),
+                format!(
+                    "{}.grooves must be an integer 0..=12, got {}",
+                    p.ctx,
+                    other.dump()
+                ),
                 "Number of ring grooves on the grip; omit it for 3.",
             );
         }
@@ -210,7 +235,11 @@ fn sword_hilt(n: &Names, p: &Params) -> R<Vec<(String, J)>> {
                     obj([
                         (
                             "size",
-                            arr([p.len("guard_w", st("16cm"))?, guard_h.clone(), p.len("guard_d", st("2.6cm"))?]),
+                            arr([
+                                p.len("guard_w", st("16cm"))?,
+                                guard_h.clone(),
+                                p.len("guard_d", st("2.6cm"))?,
+                            ]),
                         ),
                         ("bevel", s(&guard_h, 0.3, "guard_h")?),
                     ]),
@@ -231,7 +260,10 @@ fn sword_hilt(n: &Names, p: &Params) -> R<Vec<(String, J)>> {
                             pt(J::Num(0.0), J::Num(0.0)),
                             pt(s(&pommel_r, 0.7, "pommel_r")?, J::Num(0.0)),
                             pt(pommel_r.clone(), s(&pommel_r, 0.6, "pommel_r")?),
-                            pt(s(&pommel_r, 0.75, "pommel_r")?, s(&pommel_r, 1.1, "pommel_r")?),
+                            pt(
+                                s(&pommel_r, 0.75, "pommel_r")?,
+                                s(&pommel_r, 1.1, "pommel_r")?,
+                            ),
                             pt(s(&grip_r, 0.8, "grip_r")?, s(&pommel_r, 1.3, "pommel_r")?),
                             pt(J::Num(0.0), s(&pommel_r, 1.3, "pommel_r")?),
                         ]),
@@ -382,51 +414,174 @@ fn human_face(n: &Names, p: &Params) -> R<Vec<(String, J)>> {
     let flag = |key: &str, default: bool| -> R<bool> {
         match p.get(key, J::Bool(default)) {
             J::Bool(value) => Ok(value),
-            other => fail_hint(format!("{}.{key} must be a boolean, got {}", p.ctx, other.dump()), "Use true or false."),
+            other => fail_hint(
+                format!("{}.{key} must be a boolean, got {}", p.ctx, other.dump()),
+                "Use true or false.",
+            ),
         }
     };
     let eye = n.of("eye.L");
     let mut parts = vec![
-        (eye.clone(), obj([
-            ("sphere", obj([("r", l("1.1cm")?), ("scale", crate::nums([1.25, 0.8, 0.7])), ("segs", J::Num(12.0)), ("rings", J::Num(8.0))])),
-            ("mirror", J::Bool(true)), ("attach", attachment("head.eye.L", "center", "-2mm")?), ("mat", p.get("eye_mat", st("ivory"))),
-        ])),
-        (n.of("pupil.L"), obj([
-            ("sphere", obj([("r", l("5.5mm")?), ("segs", J::Num(10.0)), ("rings", J::Num(6.0))])),
-            ("mirror", J::Bool(true)), ("attach", attachment(&format!("{eye}.front"), "center", "-2.5mm")?), ("mat", p.get("pupil_mat", st("hair"))),
-        ])),
+        (
+            eye.clone(),
+            obj([
+                (
+                    "sphere",
+                    obj([
+                        ("r", l("1.1cm")?),
+                        ("scale", crate::nums([1.25, 0.8, 0.7])),
+                        ("segs", J::Num(12.0)),
+                        ("rings", J::Num(8.0)),
+                    ]),
+                ),
+                ("mirror", J::Bool(true)),
+                ("attach", attachment("head.eye.L", "center", "-2mm")?),
+                ("mat", p.get("eye_mat", st("ivory"))),
+            ]),
+        ),
+        (
+            n.of("pupil.L"),
+            obj([
+                (
+                    "sphere",
+                    obj([
+                        ("r", l("5.5mm")?),
+                        ("segs", J::Num(10.0)),
+                        ("rings", J::Num(6.0)),
+                    ]),
+                ),
+                ("mirror", J::Bool(true)),
+                (
+                    "attach",
+                    attachment(&format!("{eye}.front"), "center", "-2.5mm")?,
+                ),
+                ("mat", p.get("pupil_mat", st("hair"))),
+            ]),
+        ),
     ];
     if flag("brows", true)? {
-        parts.push((n.of("brow.L"), obj([
-            ("box", obj([("size", arr([l("3.2cm")?, l("6mm")?, l("9mm")?])), ("bevel", l("2mm")?)])),
-            ("mirror", J::Bool(true)), ("attach", attachment("head.brow.L", "center", "1mm")?), ("rot_deg", crate::nums([0.0, 0.0, -7.0])), ("mat", p.get("hair_mat", st("hair"))),
-        ])));
+        parts.push((
+            n.of("brow.L"),
+            obj([
+                (
+                    "box",
+                    obj([
+                        ("size", arr([l("3.2cm")?, l("6mm")?, l("9mm")?])),
+                        ("bevel", l("2mm")?),
+                    ]),
+                ),
+                ("mirror", J::Bool(true)),
+                ("attach", attachment("head.brow.L", "center", "1mm")?),
+                ("rot_deg", crate::nums([0.0, 0.0, -7.0])),
+                ("mat", p.get("hair_mat", st("hair"))),
+            ]),
+        ));
     }
-    parts.push((n.of("nose"), obj([
-        ("cone", obj([("r", l("1.3cm")?), ("r_top", l("4mm")?), ("h", l("3.4cm")?), ("axis", st("front")), ("segs", J::Num(12.0))])),
-        ("attach", attachment("head.nose", "center", "3mm")?), ("rot_deg", crate::nums([12.0, 0.0, 0.0])), ("mat", p.get("skin_mat", st("skin"))),
-    ])));
-    parts.push((n.of("lips"), obj([
-        ("box", obj([("size", arr([l("3.2cm")?, l("9mm")?, l("1.0cm")?])), ("bevel", l("3mm")?)])),
-        ("attach", attachment("head.mouth", "center", "1mm")?), ("mat", p.get("lip_mat", st("lacquer_red"))),
-    ])));
+    parts.push((
+        n.of("nose"),
+        obj([
+            (
+                "cone",
+                obj([
+                    ("r", l("1.3cm")?),
+                    ("r_top", l("4mm")?),
+                    ("h", l("3.4cm")?),
+                    ("axis", st("front")),
+                    ("segs", J::Num(12.0)),
+                ]),
+            ),
+            ("attach", attachment("head.nose", "center", "3mm")?),
+            ("rot_deg", crate::nums([12.0, 0.0, 0.0])),
+            ("mat", p.get("skin_mat", st("skin"))),
+        ]),
+    ));
+    parts.push((
+        n.of("lips"),
+        obj([
+            (
+                "box",
+                obj([
+                    ("size", arr([l("3.2cm")?, l("9mm")?, l("1.0cm")?])),
+                    ("bevel", l("3mm")?),
+                ]),
+            ),
+            ("attach", attachment("head.mouth", "center", "1mm")?),
+            ("mat", p.get("lip_mat", st("lacquer_red"))),
+        ]),
+    ));
     if flag("ears", true)? {
-        parts.push((n.of("ear.L"), obj([
-            ("sphere", obj([("r", l("1.8cm")?), ("scale", crate::nums([0.42, 1.05, 0.68])), ("segs", J::Num(12.0)), ("rings", J::Num(8.0))])),
-            ("mirror", J::Bool(true)), ("attach", attachment("head.ear.L", "center", "0mm")?), ("mat", p.get("skin_mat", st("skin"))),
-        ])));
+        parts.push((
+            n.of("ear.L"),
+            obj([
+                (
+                    "sphere",
+                    obj([
+                        ("r", l("1.8cm")?),
+                        ("scale", crate::nums([0.42, 1.05, 0.68])),
+                        ("segs", J::Num(12.0)),
+                        ("rings", J::Num(8.0)),
+                    ]),
+                ),
+                ("mirror", J::Bool(true)),
+                ("attach", attachment("head.ear.L", "center", "0mm")?),
+                ("mat", p.get("skin_mat", st("skin"))),
+            ]),
+        ));
     }
     if flag("mustache", false)? {
-        parts.push((n.of("mustache.L"), obj([
-            ("tube", obj([("path", arr([arr([l("3mm")?, l("0mm")?, l("4mm")?]), arr([l("2.8cm")?, l("-5mm")?, l("2mm")?]), arr([l("5.2cm")?, l("-2.2cm")?, l("-4mm")?])])), ("r_start", l("6mm")?), ("r_end", l("2mm")?), ("segs", J::Num(10.0))])),
-            ("mirror", J::Bool(true)), ("attach", obj([("to", st("head.mouth")), ("own", st("origin")), ("offset", arr([J::Num(0.0), l("7mm")?, l("2mm")?]))])), ("mat", p.get("hair_mat", st("hair"))),
-        ])));
+        parts.push((
+            n.of("mustache.L"),
+            obj([
+                (
+                    "tube",
+                    obj([
+                        (
+                            "path",
+                            arr([
+                                arr([l("3mm")?, l("0mm")?, l("4mm")?]),
+                                arr([l("2.8cm")?, l("-5mm")?, l("2mm")?]),
+                                arr([l("5.2cm")?, l("-2.2cm")?, l("-4mm")?]),
+                            ]),
+                        ),
+                        ("r_start", l("6mm")?),
+                        ("r_end", l("2mm")?),
+                        ("segs", J::Num(10.0)),
+                    ]),
+                ),
+                ("mirror", J::Bool(true)),
+                (
+                    "attach",
+                    obj([
+                        ("to", st("head.mouth")),
+                        ("own", st("origin")),
+                        ("offset", arr([J::Num(0.0), l("7mm")?, l("2mm")?])),
+                    ]),
+                ),
+                ("mat", p.get("hair_mat", st("hair"))),
+            ]),
+        ));
     }
     if flag("beard", false)? {
-        parts.push((n.of("beard"), obj([
-            ("cone", obj([("r", l("2.8cm")?), ("r_top", l("5mm")?), ("h", p.scaled(&p.len("beard_len", st("11cm"))?, scale, "beard_len")?), ("axis", st("down")), ("segs", J::Num(14.0))])),
-            ("attach", attachment("head.chin", "top", "-5mm")?), ("mat", p.get("hair_mat", st("hair"))),
-        ])));
+        parts.push((
+            n.of("beard"),
+            obj([
+                (
+                    "cone",
+                    obj([
+                        ("r", l("2.8cm")?),
+                        ("r_top", l("5mm")?),
+                        (
+                            "h",
+                            p.scaled(&p.len("beard_len", st("11cm"))?, scale, "beard_len")?,
+                        ),
+                        ("axis", st("down")),
+                        ("segs", J::Num(14.0)),
+                    ]),
+                ),
+                ("attach", attachment("head.chin", "top", "-5mm")?),
+                ("mat", p.get("hair_mat", st("hair"))),
+            ]),
+        ));
     }
     Ok(parts)
 }
@@ -443,7 +598,10 @@ pub fn expand_kits(kits_j: &J, parts_obj: &mut BTreeMap<String, J>) -> R<()> {
         }
         other => {
             return fail_hint(
-                format!("kits must be an object keyed by instance name, got {}", other.dump()),
+                format!(
+                    "kits must be an object keyed by instance name, got {}",
+                    other.dump()
+                ),
                 "Example: \"kits\": {\"hilt\": {\"kit\": \"sword_hilt\", \"attach\": {\"to\": \"hand.R.grip\"}}}",
             );
         }
@@ -502,7 +660,10 @@ pub fn expand_kits(kits_j: &J, parts_obj: &mut BTreeMap<String, J>) -> R<()> {
         if wants_mirror && names.side.is_empty() {
             return fail_hint(
                 format!("{ctx}: mirror/flip needs a side-suffixed instance name"),
-                format!("Rename the instance to \"{prefix}.L\"; its parts become {}.", Names::new(&format!("{prefix}.L")).of("<part>")),
+                format!(
+                    "Rename the instance to \"{prefix}.L\"; its parts become {}.",
+                    Names::new(&format!("{prefix}.L")).of("<part>")
+                ),
             );
         }
         let p = Params { o, ctx: &ctx };
@@ -561,13 +722,22 @@ mod tests {
             "{}",
         )
         .unwrap();
-        assert_eq!(p.keys().collect::<Vec<_>>(), ["hilt_ferrule", "hilt_grip", "hilt_guard", "hilt_pommel"]);
+        assert_eq!(
+            p.keys().collect::<Vec<_>>(),
+            ["hilt_ferrule", "hilt_grip", "hilt_guard", "hilt_pommel"]
+        );
         let grip = &p["hilt_grip"];
         assert_eq!(grip["attach"]["to"], st("hand.R.grip"));
         assert_eq!(grip["pivot"], st("center"));
         assert_eq!(grip["finish"].items().unwrap().len(), 3);
-        assert_eq!(grip["finish"].items().unwrap()[1]["groove"]["ring"]["at"], st("0.03H"));
-        assert_eq!(grip["revolve"]["profile"].items().unwrap()[4], arr([J::Num(0.0), st("0.06H")]));
+        assert_eq!(
+            grip["finish"].items().unwrap()[1]["groove"]["ring"]["at"],
+            st("0.03H")
+        );
+        assert_eq!(
+            grip["revolve"]["profile"].items().unwrap()[4],
+            arr([J::Num(0.0), st("0.06H")])
+        );
         assert_eq!(p["hilt_ferrule"]["attach"]["to"], st("hilt_grip.top"));
         assert_eq!(p["hilt_guard"]["attach"]["to"], st("hilt_ferrule.top"));
         assert_eq!(p["hilt_pommel"]["attach"]["own"], st("top"));
@@ -602,17 +772,30 @@ mod tests {
         assert!(p.contains_key("hilt_grip.L"));
         assert_eq!(p["hilt_ferrule.L"]["attach"]["to"], st("hilt_grip.L.top"));
         assert!(p.values().all(|v| v["mirror"] == J::Bool(true)));
-        let (_, h) = err_parts(expand(r#"{"hilt":{"kit":"sword_hilt","mirror":true}}"#, "{}"));
+        let (_, h) = err_parts(expand(
+            r#"{"hilt":{"kit":"sword_hilt","mirror":true}}"#,
+            "{}",
+        ));
         assert!(h.contains("hilt.L"), "{h}");
     }
 
     #[test]
     fn kit_mistakes_explain_the_fix() {
         let (_, h) = err_parts(expand(r#"{"x":{"kit":"sword_hlt"}}"#, "{}"));
-        assert!(h.contains("\"sword_hilt\"") && h.contains("pedestal_two_tier"), "{h}");
-        let p = expand(r#"{"x":{"kit":"pedestal_two_tier"}}"#, r#"{"x_low":{"cyl":{"r":"50cm"}}}"#).unwrap();
+        assert!(
+            h.contains("\"sword_hilt\"") && h.contains("pedestal_two_tier"),
+            "{h}"
+        );
+        let p = expand(
+            r#"{"x":{"kit":"pedestal_two_tier"}}"#,
+            r#"{"x_low":{"cyl":{"r":"50cm"}}}"#,
+        )
+        .unwrap();
         assert_eq!(p["x_low"]["cyl"]["r"], st("50cm"));
-        let (_, h) = err_parts(expand(r#"{"x":{"kit":"pedestal_two_tier","radius":"1m"}}"#, "{}"));
+        let (_, h) = err_parts(expand(
+            r#"{"x":{"kit":"pedestal_two_tier","radius":"1m"}}"#,
+            "{}",
+        ));
         assert!(h.contains("Allowed keys"), "{h}");
         assert!(expand(r#"{"x":{"kit":"pedestal_two_tier","r":"big"}}"#, "{}").is_err());
         assert!(expand(r#"["x"]"#, "{}").is_err());
@@ -620,7 +803,11 @@ mod tests {
 
     #[test]
     fn human_face_expands_and_accepts_overrides() {
-        let p = expand(r#"{"face":{"kit":"human_face","scale":2,"mustache":true,"beard":true,"brows":false}}"#, r#"{"face_eye.L":{"mat":"jade"}}"#).unwrap();
+        let p = expand(
+            r#"{"face":{"kit":"human_face","scale":2,"mustache":true,"beard":true,"brows":false}}"#,
+            r#"{"face_eye.L":{"mat":"jade"}}"#,
+        )
+        .unwrap();
         assert_eq!(p["face_eye.L"]["sphere"]["r"], st("2.2cm"));
         assert_eq!(p["face_eye.L"]["mat"], st("jade"));
         assert_eq!(p["face_pupil.L"]["attach"]["to"], st("face_eye.L.front"));

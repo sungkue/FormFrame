@@ -29,10 +29,15 @@ pub fn publish_glb_and_report_opts(
 ) -> R<J> {
     let meshes: BTreeMap<&str, &RealizedPart> =
         realized.iter().map(|r| (r.name.as_str(), r)).collect();
-    let used_materials: BTreeSet<&str> = spec.parts.values().filter_map(|p| p.mat.as_deref()).collect();
+    let used_materials: BTreeSet<&str> = spec
+        .parts
+        .values()
+        .filter_map(|p| p.mat.as_deref())
+        .collect();
     let mat_index: BTreeMap<&str, usize> = spec
         .materials
-        .keys().filter(|k| used_materials.contains(k.as_str()))
+        .keys()
+        .filter(|k| used_materials.contains(k.as_str()))
         .enumerate()
         .map(|(i, k)| (k.as_str(), i))
         .collect();
@@ -55,7 +60,11 @@ pub fn publish_glb_and_report_opts(
         ),
     ]);
     if !mat_index.is_empty() {
-        doc["materials"] = arr(spec.materials.iter().filter(|(k, _)| used_materials.contains(k.as_str())).map(|(k, m)| material(k, m)));
+        doc["materials"] = arr(spec
+            .materials
+            .iter()
+            .filter(|(k, _)| used_materials.contains(k.as_str()))
+            .map(|(k, m)| material(k, m)));
     }
     let mesh_part_count = spec
         .parts
@@ -139,13 +148,25 @@ pub fn publish_glb_and_report_opts(
         }
         node["extras"] = obj([("formframe_part", tag)]);
         if spec.compact {
-            let selected: BTreeMap<String, J> = lp.world_anchors.iter().filter(|(anchor, _)| {
-                matches!(anchor.as_str(), "center" | "top" | "bottom") || plan.relations.iter().any(|r| {
-                    (r.part == *name && r.own_anchor == **anchor) ||
-                    (r.target_part.as_deref() == Some(name.as_str()) && r.target.strip_prefix(name.as_str()).and_then(|s| s.strip_prefix('.')) == Some(anchor.as_str()))
+            let selected: BTreeMap<String, J> = lp
+                .world_anchors
+                .iter()
+                .filter(|(anchor, _)| {
+                    matches!(anchor.as_str(), "center" | "top" | "bottom")
+                        || plan.relations.iter().any(|r| {
+                            (r.part == *name && r.own_anchor == **anchor)
+                                || (r.target_part.as_deref() == Some(name.as_str())
+                                    && r.target
+                                        .strip_prefix(name.as_str())
+                                        .and_then(|s| s.strip_prefix('.'))
+                                        == Some(anchor.as_str()))
+                        })
                 })
-            }).map(|(k, (p, _))| (k.clone(), v3(*p))).collect();
-            if !selected.is_empty() { entry["anchors"] = J::Obj(selected); }
+                .map(|(k, (p, _))| (k.clone(), v3(*p)))
+                .collect();
+            if !selected.is_empty() {
+                entry["anchors"] = J::Obj(selected);
+            }
         } else {
             entry["anchors"] = anchors;
         }
@@ -201,7 +222,10 @@ pub fn publish_glb_and_report_opts(
             })),
         ),
         ("contacts", contacts(spec, plan, &meshes)),
-        ("diagnostics", super::diagnostics::analyze_model(spec, plan, realized)),
+        (
+            "diagnostics",
+            super::diagnostics::analyze_model(spec, plan, realized),
+        ),
     ]);
     if let Some(b) = total {
         let mut j = bbox(b);
@@ -260,7 +284,11 @@ pub fn publish_glb_and_report_opts(
         ];
         let surf_lm: BTreeMap<String, J> = key_landmarks
             .into_iter()
-            .filter_map(|k| sk.anchors.get(k).map(|(p, _)| (k.to_owned(), v3(*p + plan.world_shift))))
+            .filter_map(|k| {
+                sk.anchors
+                    .get(k)
+                    .map(|(p, _)| (k.to_owned(), v3(*p + plan.world_shift)))
+            })
             .collect();
         if !surf_lm.is_empty() {
             report["surface_landmarks"] = J::Obj(surf_lm);
@@ -269,7 +297,8 @@ pub fn publish_glb_and_report_opts(
     // Written last so a failure above never leaves a published file behind.
     attach_grain_normal_textures(&mut doc, &mut bin, &spec.materials, &used_materials)?;
     if overwrite {
-        crate::model::write_glb_replace(doc, &bin, &[], Path::new(&spec.output))?.finish_replace()?;
+        crate::model::write_glb_replace(doc, &bin, &[], Path::new(&spec.output))?
+            .finish_replace()?;
     } else {
         crate::model::write_glb(doc, &bin, &[], Path::new(&spec.output))?.finish()?;
     }
@@ -315,20 +344,15 @@ fn attach_grain_normal_textures(
                 ("mimeType", st("image/png")),
                 ("name", st(&format!("grain_{}", gk.as_str()))),
             ]))?;
-            let tid = doc["textures"].push(obj([
-                ("source", num(src)),
-                ("sampler", num(sampler)),
-            ]))?;
+            let tid =
+                doc["textures"].push(obj([("source", num(src)), ("sampler", num(sampler))]))?;
             tex_by_kind.insert(gk, tid);
             tid
         };
         if let J::Arr(mat_arr) = &mut doc["materials"]
             && let Some(mat_obj) = mat_arr.get_mut(mat_slot)
         {
-            mat_obj["normalTexture"] = obj([
-                ("index", num(tex_idx)),
-                ("scale", J::Num(gscale)),
-            ]);
+            mat_obj["normalTexture"] = obj([("index", num(tex_idx)), ("scale", J::Num(gscale))]);
         }
     }
     Ok(())
@@ -376,13 +400,11 @@ pub fn publish_script_scene(
         ),
     ]);
     if !mat_index.is_empty() {
-        doc["materials"] = arr(
-            scene
-                .materials
-                .iter()
-                .filter(|(k, _)| used_materials.contains(k.as_str()))
-                .map(|(k, m)| material(k, m)),
-        );
+        doc["materials"] = arr(scene
+            .materials
+            .iter()
+            .filter(|(k, _)| used_materials.contains(k.as_str()))
+            .map(|(k, m)| material(k, m)));
     }
 
     let uv_grid = (non_empty_parts.len() as f64).sqrt().ceil().max(1.0) as usize;
@@ -436,9 +458,7 @@ pub fn publish_script_scene(
         });
     }
 
-    if !dry_run
-        && let Some(out_path) = output
-    {
+    if !dry_run && let Some(out_path) = output {
         attach_grain_normal_textures(&mut doc, &mut bin, &scene.materials, &used_materials)?;
         if overwrite {
             crate::model::write_glb_replace(doc, &bin, &[], Path::new(out_path))?
@@ -649,7 +669,11 @@ impl<'a> Surface<'a> {
     /// Smallest signed distance from sampled `from` vertices to this surface; negative inside it.
     fn gap_from(&self, from: &[V]) -> f64 {
         let bb = self.bvh.root_bb();
-        let samples_cap = if self.exact_closed { CONTACT_SAMPLES } else { 96 };
+        let samples_cap = if self.exact_closed {
+            CONTACT_SAMPLES
+        } else {
+            96
+        };
         let idx: Vec<usize> = if from.len() <= samples_cap {
             (0..from.len()).collect()
         } else {
