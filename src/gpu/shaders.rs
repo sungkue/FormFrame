@@ -502,7 +502,8 @@ vec3 shade_surface(
         fill += u_lights_color[i] * (dt * u_lights_intensity[i]);
     }
     vec3 refl = n * (2.0 * nv) - eye;
-    vec3 h = normalize(eye + key);
+    vec3 h0 = eye + key;
+    vec3 h = h0 * inversesqrt(max(dot(h0, h0), 1e-12));
     float nh = max(dot(n, h), 0.0);
     float r_clamp = max(surf_rough, 0.08);
     float a2 = r_clamp * r_clamp * r_clamp * r_clamp;
@@ -589,7 +590,8 @@ vec3 shade_surface(
         float lvis = local_shadow_vis(li, p, n);
         if (lvis <= 0.0) continue;
 
-        vec3 lh = normalize(eye + l_spec);
+        vec3 lh0 = eye + l_spec;
+        vec3 lh = lh0 * inversesqrt(max(dot(lh0, lh0), 1e-12));
         float lnh = max(dot(n, lh), 0.0);
         float nl_spec = max(dot(n, l_spec), 0.01);
         float d_loc = 1.0 - lnh * lnh + lnh * lnh * a2;
@@ -1454,6 +1456,9 @@ void main() {{
     vec3 vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     if (vn.z < 0.0) vn = -vn;
     wn = u_view_right * vn.x + u_view_up * vn.y + u_view_back * vn.z;
+    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
+    if (dot(wn, eye) < 0.0) wn = -wn;
+    vec3 geometric = wn;
 
     vec4 base = u_base_factor;
     if (!gl_FrontFacing && u_has_back_tex != 0) {{
@@ -1525,14 +1530,13 @@ void main() {{
         vec3 dp1p = cross(wn, dp1);
         vec3 T = dp2p * duv1.x + dp1p * duv2.x;
         vec3 B = dp2p * duv1.y + dp1p * duv2.y;
-        float invm = inversesqrt(max(dot(T, T), dot(B, B)));
         if (dot(T, T) + dot(B, B) > 1e-12) {{
-            wn = normalize(T * (invm * mapn.x) + B * (invm * mapn.y) + wn * mapn.z);
+            float invm = inversesqrt(max(dot(T, T), dot(B, B)));
+            vec3 mapped = T * (invm * mapn.x) + B * (invm * mapn.y) + wn * mapn.z;
+            float mapped_len2 = dot(mapped, mapped);
+            if (mapped_len2 > 1e-12) wn = mapped * inversesqrt(mapped_len2);
         }}
     }}
-
-    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
-    if (dot(wn, eye) < 0.0) wn = -wn;
 
     vec3 surf_base = base.rgb;
     float diel = 0.04;
@@ -1575,12 +1579,18 @@ void main() {{
         if (u_proc_emit.w < 0.5 && he != 0) emit = out_em;
         wn = out_wn;
     }}
+    float nv = dot(wn, eye);
+    if (nv < 0.0) {{
+        vec3 corrected = wn + geometric * (-nv / max(dot(geometric, eye), 1e-6));
+        float len2 = dot(corrected, corrected);
+        wn = len2 > 1e-12 ? corrected * inversesqrt(len2) : geometric;
+    }}
     if (u_mat_color.w > 0.5) surf_base = u_mat_color.rgb;
     if (u_mat_emit.w > 0.5) emit = u_mat_emit.rgb;
     surf_base *= v_color.rgb;
     if (u_erosion_params.w > 0.5 && eb > 0.0) surf_base = mix(surf_base, u_edge_color, eb);
     vec3 final_vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
-    if (final_vn.z < 0.0) final_vn = -final_vn;
+    if (u_pbr == 0 && final_vn.z < 0.0) final_vn = -final_vn;
 
     float vis = dir_shadow_vis(v_world_pos, wn);
     if (v_crown_info.w > 0.5) {{
