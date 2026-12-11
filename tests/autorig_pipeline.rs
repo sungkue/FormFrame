@@ -165,7 +165,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     let (_, euc) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"euclidean.glb","binding":"euclidean","voxel_res":64}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"euclidean.glb","binding":"euclidean","voxel_res":64,"thresholds":{"total_opposite_pull_verts":{"warn":0,"fail":5}}}"#,
     );
     let euc_r = euc.get("result");
     let euc_pull = euc_r
@@ -176,19 +176,25 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
         euc_pull > 50.0,
         "expected euclidean binding to trigger severe opposite limb pull: {euc_r:?}"
     );
-    assert!(
-        euc_r
-            .get("suggested_patches")
-            .as_arr()
-            .iter()
-            .any(|p| p.get("op").as_str() == "rig")
+    // thresholds given: a verdict and the one patch, which edits weights without re-binding
+    assert_eq!(euc_r.get("rig_qa").get("status").as_str(), "fail");
+    let patches = euc_r.get("suggested_patches").as_arr();
+    assert_eq!(patches.len(), 1, "{euc_r:?}");
+    assert_eq!(patches[0].get("op").as_str(), "rig");
+    assert_eq!(patches[0].get("patch").get("mode"), &Val::Null);
+    assert_eq!(
+        patches[0]
+            .get("patch")
+            .get("weight_edit")
+            .get("isolate_branches"),
+        &Val::Bool(true)
     );
 
     // 2. Voxel Geodesic binding blocks the narrow 4 cm air gap bleed cleanly without silent branch isolation
     let (_, geo) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"geodesic.glb","binding":"geodesic","voxel_res":64}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"geodesic.glb","binding":"geodesic","voxel_res":64}"#,
     );
     let geo_r = geo.get("result");
     let geo_pull = geo_r
@@ -214,7 +220,7 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
     let (_, iso) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"geodesic.glb","output":"isolated.glb","mode":"weight_edit","weight_edit":{"isolate_branches":true,"max_influences":4}}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"geodesic.glb","output":"isolated.glb","mode":"weight_edit","weight_edit":{"isolate_branches":true,"max_influences":4}}"#,
     );
     assert_eq!(
         iso.get("result")
@@ -266,6 +272,40 @@ fn geodesic_blocks_inner_thigh_cross_bleed_and_integrates_with_retarget() {
         r#"{"op":"retarget","model":"geodesic.glb","tracks":"tracks.json","clip":"Step","output":"retargeted.glb","fps":30}"#,
     );
     assert_eq!(ret.get("result").get("frames").as_f64(), 2.0);
+    // ik_targets: a goal on the hand itself is in reach; one 5 m out is reported in its row.
+    let ik_job = |out: &str, goal: &str| {
+        format!(
+            r#"{{"op":"retarget","model":"geodesic.glb","tracks":"tracks.json","clip":"Step","output":"{out}","fps":30,
+                "ik_targets":[{{"bones":["upper_arm.L","forearm.L","hand.L"],{goal}}}]}}"#
+        )
+    };
+    let (_, held) = run_cli_parsed(
+        &dir,
+        Some(1),
+        &ik_job("held.glb", r#""target_bone":"hand.L""#),
+    );
+    let r = held.get("result");
+    assert_eq!(
+        r.get("ik_report").as_arr()[0].get("unreachable_deficit_m"),
+        &Val::Null,
+        "{r:?}"
+    );
+    assert!(
+        !r.get("warnings")
+            .as_arr()
+            .iter()
+            .any(|w| w.as_str().starts_with("ik_targets[0]")),
+        "{r:?}"
+    );
+    let (_, far) = run_cli_parsed(
+        &dir,
+        Some(1),
+        &ik_job("far.glb", r#""target_pos":[5,1.4,0]"#),
+    );
+    let r = far.get("result");
+    let row = &r.get("ik_report").as_arr()[0];
+    assert!(row.get("unreachable_deficit_m").as_f64() > 3.0, "{row:?}");
+    assert_eq!(row.get("unreachable_frames").as_str(), "0-1", "{row:?}");
     let (_, sc) = run_cli_parsed(
         &dir,
         Some(1),
@@ -286,7 +326,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
     let (_, bare) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"bare.glb","binding":"geodesic","voxel_res":52,"twist_bones":false}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"bare.glb","binding":"geodesic","voxel_res":52,"twist_bones":false}"#,
     );
     let bare_collapse = bare
         .get("result")
@@ -297,7 +337,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
     let (_, tw_only) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"tw_only.glb","binding":"geodesic","voxel_res":52,"twist_bones":true}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"tw_only.glb","binding":"geodesic","voxel_res":52,"twist_bones":true}"#,
     );
     assert_eq!(
         tw_only.get("result").get("twist_bones_created").as_f64(),
@@ -316,7 +356,7 @@ fn weight_edit_twist_bones_and_qa_only_work_cleanly() {
     let (_, twisted) = run_cli_parsed(
         &dir,
         Some(2),
-        r#"{"op":"rig","model":"static_humanoid.gltf","output":"twisted.glb","binding":"geodesic","voxel_res":52,"twist_bones":true,"weight_edit":{"isolate_branches":true,"falloff_curve":{"mode":"smooth","strength":1.5},"max_influences":4}}"#,
+        r#"{"op":"rig","rig_qa":true,"model":"static_humanoid.gltf","output":"twisted.glb","binding":"geodesic","voxel_res":52,"twist_bones":true,"weight_edit":{"isolate_branches":true,"falloff_curve":{"mode":"smooth","strength":1.5},"max_influences":4}}"#,
     );
     let tr = twisted.get("result");
     assert_eq!(tr.get("twist_bones_created").as_f64(), 8.0);
@@ -449,19 +489,7 @@ fn rebind_and_auto_twist_bones_on_already_skinned_glb_leave_no_duplicate_bones()
         Some(2),
         r#"{"op":"rig","model":"static_humanoid.gltf","output":"first.glb","binding":"euclidean","voxel_res":48,"twist_bones":false}"#,
     );
-    let first_patches = first
-        .get("result")
-        .get("suggested_patches")
-        .as_arr_or_empty();
-    for p in first_patches {
-        let patch = p.get("patch");
-        if patch.get("twist_bones") == &Val::Bool(true) {
-            assert_eq!(patch.get("mode").as_str(), "bind");
-        }
-        if patch.get("weight_edit").get("isolate_branches") == &Val::Bool(true) {
-            assert_eq!(patch.get("mode").as_str(), "weight_edit");
-        }
-    }
+    assert_eq!(first.get("result").get("removed"), &Val::Null);
 
     // 2. Explicit re-bind (mode: "bind") on already-skinned GLB strips old skin & joints cleanly
     let (_, rebound) = run_cli_parsed(
@@ -471,6 +499,17 @@ fn rebind_and_auto_twist_bones_on_already_skinned_glb_leave_no_duplicate_bones()
     );
     let rebound_joints = rebound.get("result").get("joints").as_arr();
     assert!(!rebound_joints.is_empty());
+    // the replaced rig is listed: its skin and the joint nodes only it used
+    let removed = rebound.get("result").get("removed");
+    assert_eq!(removed.get("skins").as_f64(), 1.0, "{removed:?}");
+    assert!(
+        removed
+            .get("nodes")
+            .as_arr()
+            .iter()
+            .any(|n| n.as_str() == "pelvis"),
+        "{removed:?}"
+    );
 
     let loaded = formframe::Model::load(&dir.join("rebound.glb")).unwrap();
     assert_eq!(

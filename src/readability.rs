@@ -1,5 +1,32 @@
-use crate::{image::Image, json::*};
+use crate::{R, fail, image::Image, json::*};
 use std::sync::OnceLock;
+
+/// VFX coverage byte (0..=255) at which a pixel counts as covered by VFX, for occlusion and for the
+/// white-clip rule. The CPU accumulates the byte per pixel; the GPU packs one coverage bit set at
+/// `rt3.a * 255 >= 5.67` and unpacks it as 8, so this is the level both renderers report.
+const VFX_COVERED: u8 = 6;
+
+/// `hero_actor`: the actor whose pixels form the hero mask (visual_readability, impact-frame
+/// `hero_invert`, VFX cover passes), by label or index into the shot's actor list (`labels`: the
+/// shot's own model first when it has one, then `actors[]`); 0 when absent.
+pub(crate) fn hero_actor(j: &J, labels: &[String]) -> R<usize> {
+    match &j["hero_actor"] {
+        J::Null => Ok(0),
+        J::Num(_) => {
+            let i = j["hero_actor"].u()?;
+            if i < labels.len() {
+                Ok(i)
+            } else {
+                fail(&format!(
+                    "hero_actor: {i} is not an actor index (the shot has {} actors)",
+                    labels.len()
+                ))
+            }
+        }
+        v => crate::shot_world::actor_index(labels, v.s()?)
+            .map_err(|e| format!("hero_actor: {e}").into()),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct FrameReadability {
@@ -91,7 +118,7 @@ pub fn analyze_frame(
             if px[0] >= 250
                 && px[1] >= 250
                 && px[2] >= 250
-                && (zi > 0.0 || cov >= 6 || !backdrop_near_white)
+                && (zi > 0.0 || cov >= VFX_COVERED || !backdrop_near_white)
             {
                 clipped_pixels += 1;
             }
@@ -103,7 +130,7 @@ pub fn analyze_frame(
             let luma = pixel_luma_lut(px, lut);
             hero_pixels += 1;
             hero_luma_sum += luma;
-            if cov >= 64 {
+            if cov >= VFX_COVERED {
                 occluded_hero += 1;
             }
 
@@ -248,24 +275,34 @@ pub fn analyze_frame(
     }
 }
 
+/// Numbers only. Impact-flash frames are left out of every value unless all frames are flash frames;
+/// frames without hero silhouette pixels are left out of contrast and occlusion (`*_frame` null when
+/// no frame has them). [`judge`] adds a verdict when the request gives thresholds.
 pub fn summarize(frames: &[FrameReadability]) -> J {
-    let any_non_flash = frames.iter().any(|f| !f.is_impact_flash);
-    let eval: Vec<&FrameReadability> = if any_non_flash {
-        frames.iter().filter(|f| !f.is_impact_flash).collect()
-    } else {
-        frames.iter().collect()
-    };
+    let flash = frames.iter().filter(|f| f.is_impact_flash).count();
+    let excluded_flash = if flash < frames.len() { flash } else { 0 };
+    let eval: Vec<&FrameReadability> = frames
+        .iter()
+        .filter(|f| excluded_flash == 0 || !f.is_impact_flash)
+        .collect();
 
     if eval.is_empty() {
         return obj([
-            ("status", st("ok")),
+            ("frames_measured", num(0)),
+            ("impact_flash_frames_excluded", num(0)),
+            ("frames_without_hero", num(0)),
             ("figure_ground_contrast", J::Num(1.0)),
             ("min_figure_ground_contrast", J::Num(1.0)),
+            ("min_figure_ground_contrast_frame", J::Null),
+            ("min_figure_ground_contrast_hero_luma", J::Null),
+            ("min_figure_ground_contrast_border_luma", J::Null),
             ("luma_contrast_ratio", J::Num(1.0)),
             ("vfx_occlusion_ratio", J::Num(0.0)),
             ("max_vfx_occlusion_ratio", J::Num(0.0)),
+            ("max_vfx_occlusion_ratio_frame", J::Null),
             ("highlight_clipping_pct", J::Num(0.0)),
             ("max_highlight_clipping_pct", J::Num(0.0)),
+            ("max_highlight_clipping_pct_frame", J::Null),
             ("hero_pixel_ratio", J::Num(0.0)),
         ]);
     }
@@ -323,7 +360,7 @@ pub fn summarize(frames: &[FrameReadability]) -> J {
     }
 
     let mut max_occ = 0.0_f64;
-    let mut worst_occ_frame = eval[0].frame;
+    let mut worst_occ_frame = hero_frames.first().map_or(eval[0].frame, |f| f.frame);
     for f in &hero_frames {
         if f.vfx_occlusion_ratio > max_occ {
             max_occ = f.vfx_occlusion_ratio;
@@ -341,58 +378,6 @@ pub fn summarize(frames: &[FrameReadability]) -> J {
     }
     let max_clip = max_clip.max(0.0);
 
-    let mut warnings = Vec::new();
-    let mut hints = Vec::new();
-    let mut worst_frames = Vec::new();
-
-    if has_hero && min_fg < 0.28 {
-        warnings.push(st("low_figure_ground_contrast"));
-        if worst_hero_luma < 0.22 && worst_bg_luma < 0.22 {
-            hints.push(st(
-                "Dark character on dark background: add rim_light (strength 1.0..2.0), outline, or brighter aerial_fog/background to separate silhouette.",
-            ));
-        } else {
-            hints.push(st(
-                "Low silhouette contrast: add rim_light, outline, or adjust aerial_fog/backdrop luminance.",
-            ));
-        }
-        worst_frames.push(obj([
-            ("issue", st("low_figure_ground_contrast")),
-            ("frame", num(worst_contrast_frame)),
-            ("value", J::Num(round4(min_fg))),
-        ]));
-    }
-
-    if has_hero && max_occ > 0.35 {
-        warnings.push(st("high_vfx_silhouette_occlusion"));
-        hints.push(st(
-            "VFX covers >35% of hero silhouette: lower vfx_particles/vfx_trails opacity or intensity, or shift emitter offset/size.",
-        ));
-        worst_frames.push(obj([
-            ("issue", st("high_vfx_silhouette_occlusion")),
-            ("frame", num(worst_occ_frame)),
-            ("value", J::Num(round4(max_occ))),
-        ]));
-    }
-
-    if max_clip > 5.0 {
-        warnings.push(st("hdr_highlight_clipping"));
-        hints.push(st(
-            "HDR highlight clipping >5%: reduce exposure or bloom.intensity, or switch tonemap_mode to 'agx'.",
-        ));
-        worst_frames.push(obj([
-            ("issue", st("hdr_highlight_clipping")),
-            ("frame", num(worst_clip_frame)),
-            ("value", J::Num(round4(max_clip))),
-        ]));
-    }
-
-    if (has_hero && max_occ > 0.35) || max_clip > 5.0 {
-        hints.push(st(
-            "Optional VFX tuning guide: see docs/ai/vfx/diagnosis.md.",
-        ));
-    }
-
     let hero_pixel_ratio = if has_hero {
         let tot_hero: usize = hero_frames.iter().map(|f| f.hero_pixels).sum();
         let tot_bound: usize = hero_frames.iter().map(|f| f.boundary_pixels).sum();
@@ -405,26 +390,79 @@ pub fn summarize(frames: &[FrameReadability]) -> J {
         0.0
     };
 
-    let mut report = obj([
-        (
-            "status",
-            st(if warnings.is_empty() { "ok" } else { "warn" }),
-        ),
+    let hero_num = |v: f64| if has_hero { J::Num(round4(v)) } else { J::Null };
+    obj([
+        ("frames_measured", num(eval.len())),
+        ("impact_flash_frames_excluded", num(excluded_flash)),
+        ("frames_without_hero", num(eval.len() - hero_frames.len())),
         ("figure_ground_contrast", J::Num(round4(mean_fg))),
         ("min_figure_ground_contrast", J::Num(round4(min_fg))),
+        (
+            "min_figure_ground_contrast_frame",
+            if has_hero { num(worst_contrast_frame) } else { J::Null },
+        ),
+        ("min_figure_ground_contrast_hero_luma", hero_num(worst_hero_luma)),
+        ("min_figure_ground_contrast_border_luma", hero_num(worst_bg_luma)),
         ("luma_contrast_ratio", J::Num(round4(mean_ratio))),
         ("vfx_occlusion_ratio", J::Num(round4(mean_occ))),
         ("max_vfx_occlusion_ratio", J::Num(round4(max_occ))),
+        (
+            "max_vfx_occlusion_ratio_frame",
+            if has_hero { num(worst_occ_frame) } else { J::Null },
+        ),
         ("highlight_clipping_pct", J::Num(round4(mean_clip))),
         ("max_highlight_clipping_pct", J::Num(round4(max_clip))),
+        ("max_highlight_clipping_pct_frame", num(worst_clip_frame)),
         ("hero_pixel_ratio", J::Num(round4(hero_pixel_ratio))),
-    ]);
+    ])
+}
+
+/// Verdict on a [`summarize`] report against the request's `readability_thresholds`, keyed by
+/// measurement name: a `min_*` value below its threshold or a `max_*` value above it is a warning.
+/// Adds `status` (ok|warn), `warnings` and `worst_frames`; a threshold whose measurement has no
+/// frame (no hero pixels) is listed in `unmeasured` and does not count. No thresholds: unchanged.
+pub(crate) fn judge(report: &mut J, thresholds: &J) {
+    let J::Obj(limits) = thresholds else {
+        return;
+    };
+    let mut warnings = Vec::new();
+    let mut worst_frames = Vec::new();
+    let mut unmeasured = Vec::new();
+    for (key, issue) in [
+        ("min_figure_ground_contrast", "low_figure_ground_contrast"),
+        ("max_vfx_occlusion_ratio", "high_vfx_silhouette_occlusion"),
+        ("max_highlight_clipping_pct", "hdr_highlight_clipping"),
+    ] {
+        let Some(limit) = limits.get(key).and_then(|v| v.f().ok()) else {
+            continue;
+        };
+        let frame = report[format!("{key}_frame").as_str()].clone();
+        let Ok(value) = report[key].f() else {
+            continue;
+        };
+        if frame == J::Null {
+            unmeasured.push(st(key));
+            continue;
+        }
+        let low = key.starts_with("min_");
+        if (low && value < limit) || (!low && value > limit) {
+            warnings.push(st(issue));
+            worst_frames.push(obj([
+                ("issue", st(issue)),
+                ("frame", frame),
+                ("value", J::Num(value)),
+                ("threshold", J::Num(limit)),
+            ]));
+        }
+    }
+    report["status"] = st(if warnings.is_empty() { "ok" } else { "warn" });
     if !warnings.is_empty() {
         report["warnings"] = arr(warnings);
-        report["hints"] = arr(hints);
         report["worst_frames"] = arr(worst_frames);
     }
-    report
+    if !unmeasured.is_empty() {
+        report["unmeasured"] = arr(unmeasured);
+    }
 }
 
 #[cfg(test)]
@@ -461,53 +499,74 @@ mod tests {
         (img, hero_mask, vfx_cover, z)
     }
 
-    #[test]
-    fn dark_on_dark_triggers_low_contrast_warning() {
-        let (img, hm, vc, z) = make_scene(32, 32, [14, 14, 16], [18, 18, 22], 0);
-        let fr = analyze_frame(0, &img, &hm, &vc, &z, false, false);
-        assert!(fr.figure_ground_contrast < 0.28);
-        let rep = summarize(&[fr]);
-        assert_eq!(rep["status"].s().unwrap(), "warn");
-        let warns = rep["warnings"].items().unwrap();
-        assert!(
-            warns
-                .iter()
-                .any(|w| w.s().unwrap() == "low_figure_ground_contrast")
-        );
+    fn thresholds() -> J {
+        crate::json::parse(
+            br#"{"min_figure_ground_contrast":0.28,"max_vfx_occlusion_ratio":0.35,"max_highlight_clipping_pct":5}"#,
+        )
+        .unwrap()
     }
 
     #[test]
-    fn bright_hero_on_dark_bg_passes_readability() {
+    fn summary_is_numbers_until_thresholds_judge_it() {
+        let (img, hm, vc, z) = make_scene(32, 32, [14, 14, 16], [18, 18, 22], 0);
+        let fr = analyze_frame(0, &img, &hm, &vc, &z, false, false);
+        assert!(fr.figure_ground_contrast < 0.28);
+        let mut rep = summarize(&[fr]);
+        for key in ["status", "warnings", "hints", "worst_frames"] {
+            assert_eq!(rep[key], J::Null, "{key}");
+        }
+        assert_eq!(rep["min_figure_ground_contrast_frame"], num(0));
+        judge(&mut rep, &J::Null);
+        assert_eq!(rep["status"], J::Null);
+        judge(&mut rep, &thresholds());
+        assert_eq!(rep["status"].s().unwrap(), "warn");
+        assert_eq!(rep["warnings"], arr([st("low_figure_ground_contrast")]));
+    }
+
+    #[test]
+    fn bright_hero_on_dark_bg_passes_given_thresholds() {
         let (img, hm, vc, z) = make_scene(32, 32, [18, 20, 26], [210, 175, 130], 0);
         let fr = analyze_frame(0, &img, &hm, &vc, &z, false, false);
         assert!(fr.figure_ground_contrast > 0.7);
-        let rep = summarize(&[fr]);
+        let mut rep = summarize(&[fr]);
+        judge(&mut rep, &thresholds());
         assert_eq!(rep["status"].s().unwrap(), "ok");
         assert_eq!(rep["warnings"], J::Null);
     }
 
     #[test]
-    fn occlusion_and_clipping_trigger_distinct_warnings() {
+    fn occlusion_and_clipping_judged_separately() {
         let (img, hm, vc, z) = make_scene(32, 32, [20, 20, 24], [254, 254, 254], 180);
         let fr = analyze_frame(0, &img, &hm, &vc, &z, false, false);
-        let rep = summarize(&[fr]);
+        let mut rep = summarize(&[fr]);
+        judge(&mut rep, &thresholds());
         assert_eq!(rep["status"].s().unwrap(), "warn");
         let warns = rep["warnings"].items().unwrap();
-        assert!(
-            warns
-                .iter()
-                .any(|w| w.s().unwrap() == "high_vfx_silhouette_occlusion")
-        );
-        assert!(
-            warns
-                .iter()
-                .any(|w| w.s().unwrap() == "hdr_highlight_clipping")
-        );
-        let hints = rep["hints"].items().unwrap();
-        assert!(
-            hints
-                .iter()
-                .any(|h| h.s().unwrap().contains("docs/ai/vfx/diagnosis.md"))
-        );
+        assert!(warns.contains(&st("high_vfx_silhouette_occlusion")));
+        assert!(warns.contains(&st("hdr_highlight_clipping")));
+        assert_eq!(rep["hints"], J::Null);
+    }
+
+    #[test]
+    fn gpu_coverage_bit_counts_as_cpu_coverage() {
+        // the GPU unpacks its one coverage bit as 8; the CPU writes the accumulated byte
+        let (img, hm, gpu, z) = make_scene(32, 32, [20, 20, 24], [120, 120, 120], 8);
+        let (_, _, cpu, _) = make_scene(32, 32, [20, 20, 24], [120, 120, 120], 180);
+        let g = analyze_frame(0, &img, &hm, &gpu, &z, false, false);
+        let c = analyze_frame(0, &img, &hm, &cpu, &z, false, false);
+        assert_eq!(g.vfx_occlusion_ratio, 1.0);
+        assert_eq!(c.vfx_occlusion_ratio, 1.0);
+    }
+
+    #[test]
+    fn flash_and_heroless_frames_are_counted() {
+        let (img, hm, vc, z) = make_scene(16, 16, [20, 20, 24], [200, 200, 200], 0);
+        let hero = analyze_frame(0, &img, &hm, &vc, &z, false, false);
+        let flash = analyze_frame(1, &img, &hm, &vc, &z, false, true);
+        let empty = analyze_frame(2, &img, &vec![0; 256], &vc, &z, false, false);
+        let rep = summarize(&[hero, flash, empty]);
+        assert_eq!(rep["frames_measured"], num(2));
+        assert_eq!(rep["impact_flash_frames_excluded"], num(1));
+        assert_eq!(rep["frames_without_hero"], num(1));
     }
 }

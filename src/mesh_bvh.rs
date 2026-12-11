@@ -1,8 +1,8 @@
 use crate::{
+    body::Body,
     json::J,
     math::V,
     model::{Mesh, Model, World},
-    rig::HumanoidRigMap,
     surface::closest_offset,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -675,6 +675,8 @@ pub struct ActiveCheckPair {
     pub baseline_vert_depth: HashMap<(u8, u32), f64>,
     /// Inclusive frame spans where a directorial override allows this pair to interpenetrate.
     pub allowed_frames: Vec<[usize; 2]>,
+    /// Mesh edges whose two triangles lie one in each part (one continuous surface); 0 for mesh pairs.
+    pub joined_edges: usize,
 }
 
 impl ActiveCheckPair {
@@ -805,6 +807,11 @@ pub struct PairAggregate {
     pub peak_frame: usize,
     pub focus_pos: [f64; 3],
     pub escape_cm: [f64; 3],
+    /// deepest vertex overlap of the pair in the baseline pose (model units), subtracted per vertex
+    /// before max_depth_cm; 0 for pairs of different actors or props
+    pub rest_depth: f64,
+    /// see `ActiveCheckPair::joined_edges`
+    pub joined_edges: usize,
 }
 
 impl PairAggregate {
@@ -826,6 +833,11 @@ impl PairAggregate {
             peak_frame: f,
             focus_pos: hit.focus_pos,
             escape_cm: hit.escape_cm,
+            rest_depth: pair
+                .baseline_vert_depth
+                .values()
+                .fold(0.0, |a, &d| a.max(d)),
+            joined_edges: pair.joined_edges,
         }
     }
 }
@@ -951,9 +963,12 @@ fn build_vert_tri_adj(verts_len: usize, tris: &[[usize; 3]]) -> (Vec<Vec<u32>>, 
     (vert_adj, tri_neighbors)
 }
 
-fn bone_part_group(m: &Model, rig: &HumanoidRigMap, node: usize) -> PartGroup {
-    let is_desc = |mut cur: usize, anc: Option<usize>| -> bool {
-        let Some(target) = anc else { return false };
+fn bone_part_group(m: &Model, body: &Body, node: usize) -> PartGroup {
+    // a helper bone (twist, roll, socket) skins the part of its nearest non-helper ancestor
+    let node = std::iter::successors(Some(node), |&b| m.parent[b])
+        .find(|b| !body.helpers.contains(b))
+        .unwrap_or(node);
+    let is_desc = |mut cur: usize, target: usize| -> bool {
         let mut guard = 0usize;
         while cur != target && guard < 128 {
             if let Some(p) = m.parent.get(cur).copied().flatten() {
@@ -965,50 +980,61 @@ fn bone_part_group(m: &Model, rig: &HumanoidRigMap, node: usize) -> PartGroup {
         }
         cur == target
     };
+    let [arm_l, arm_r] = &body.arms;
+    let [leg_l, leg_r] = &body.legs;
 
-    if rig.left_hand.is_some_and(|h| is_desc(node, Some(h))) {
+    if arm_l.as_ref().is_some_and(|l| is_desc(node, l.end)) {
         return PartGroup::LeftHand;
     }
-    if rig.right_hand.is_some_and(|h| is_desc(node, Some(h))) {
+    if arm_r.as_ref().is_some_and(|l| is_desc(node, l.end)) {
         return PartGroup::RightHand;
     }
-    if Some(node) == rig.left_forearm {
+    if arm_l.as_ref().is_some_and(|l| l.lower == Some(node)) {
         return PartGroup::LeftForeArm;
     }
-    if Some(node) == rig.right_forearm {
+    if arm_r.as_ref().is_some_and(|l| l.lower == Some(node)) {
         return PartGroup::RightForeArm;
     }
-    if Some(node) == rig.left_upper_arm || Some(node) == rig.left_shoulder {
+    if arm_l
+        .as_ref()
+        .is_some_and(|l| l.upper == Some(node) || l.girdle == Some(node))
+    {
         return PartGroup::LeftUpperArm;
     }
-    if Some(node) == rig.right_upper_arm || Some(node) == rig.right_shoulder {
+    if arm_r
+        .as_ref()
+        .is_some_and(|l| l.upper == Some(node) || l.girdle == Some(node))
+    {
         return PartGroup::RightUpperArm;
     }
-    if rig.head.is_some_and(|h| is_desc(node, Some(h))) || Some(node) == rig.neck {
+    if body.head.is_some_and(|h| is_desc(node, h)) || body.neck.contains(&node) {
         return PartGroup::Head;
     }
-    if rig.left_foot.is_some_and(|f| is_desc(node, Some(f))) || Some(node) == rig.left_toe {
+    if leg_l
+        .as_ref()
+        .is_some_and(|l| is_desc(node, l.end) || l.toe == Some(node))
+    {
         return PartGroup::LeftFoot;
     }
-    if rig.right_foot.is_some_and(|f| is_desc(node, Some(f))) || Some(node) == rig.right_toe {
+    if leg_r
+        .as_ref()
+        .is_some_and(|l| is_desc(node, l.end) || l.toe == Some(node))
+    {
         return PartGroup::RightFoot;
     }
-    if Some(node) == rig.left_shin {
+    if leg_l.as_ref().is_some_and(|l| l.lower == Some(node)) {
         return PartGroup::LeftShin;
     }
-    if Some(node) == rig.right_shin {
+    if leg_r.as_ref().is_some_and(|l| l.lower == Some(node)) {
         return PartGroup::RightShin;
     }
-    if Some(node) == rig.left_thigh {
+    if leg_l.as_ref().is_some_and(|l| l.upper == Some(node)) {
         return PartGroup::LeftThigh;
     }
-    if Some(node) == rig.right_thigh {
+    if leg_r.as_ref().is_some_and(|l| l.upper == Some(node)) {
         return PartGroup::RightThigh;
     }
-    if matches!(
-        Some(node),
-        x if x == rig.pelvis || x == rig.spine || x == rig.spine1 || x == rig.spine2 || x == rig.chest
-    ) {
+    if body.is_torso(node) {
         return PartGroup::Torso;
     }
 
@@ -1107,19 +1133,26 @@ fn canonical_group_adjacent(a: PartGroup, b: PartGroup) -> bool {
     )
 }
 
+/// Parts of one skinned mesh, their adjacent pairs, and per part pair the mesh edges joining them.
+#[allow(clippy::type_complexity)]
 fn build_mesh_partitions(
     m: &Model,
     mesh: &Mesh,
-    rig: &HumanoidRigMap,
+    body: &Body,
     rest_verts: &[V],
-) -> (Vec<PartPartition>, HashSet<(usize, usize)>) {
+    tri_neighbors: &[Vec<u32>],
+) -> (
+    Vec<PartPartition>,
+    HashSet<(usize, usize)>,
+    HashMap<(usize, usize), usize>,
+) {
     if mesh.binds.is_empty() || mesh.weights.is_empty() || mesh.triangles.len() < 8 {
-        return (Vec::new(), HashSet::new());
+        return (Vec::new(), HashSet::new(), HashMap::new());
     }
     let bind_groups: Vec<PartGroup> = mesh
         .binds
         .iter()
-        .map(|&(bone_id, _)| bone_part_group(m, rig, bone_id))
+        .map(|&(bone_id, _)| bone_part_group(m, body, bone_id))
         .collect();
     let mut group_tris: BTreeMap<PartGroup, Vec<u32>> = BTreeMap::new();
     for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
@@ -1136,7 +1169,32 @@ fn build_mesh_partitions(
         }
     }
     if group_tris.len() < 2 {
-        return (Vec::new(), HashSet::new());
+        return (Vec::new(), HashSet::new(), HashMap::new());
+    }
+    // part index of each triangle (usize::MAX: no weights); two triangles sharing two vertices
+    // share one mesh edge
+    let mut tri_part = vec![usize::MAX; mesh.triangles.len()];
+    for (pi, ts) in group_tris.values().enumerate() {
+        for &t in ts {
+            tri_part[t as usize] = pi;
+        }
+    }
+    let mut joined: HashMap<(usize, usize), usize> = HashMap::new();
+    for (t, ns) in tri_neighbors.iter().enumerate() {
+        let tv = mesh.triangles[t];
+        for &nt in ns {
+            let (pa, pb) = (tri_part[t], tri_part[nt as usize]);
+            if pa < pb
+                && pb != usize::MAX
+                && mesh.triangles[nt as usize]
+                    .iter()
+                    .filter(|&&v| tv.contains(&v))
+                    .count()
+                    == 2
+            {
+                *joined.entry((pa, pb)).or_default() += 1;
+            }
+        }
     }
     let parts: Vec<PartPartition> = group_tris
         .into_iter()
@@ -1155,11 +1213,20 @@ fn build_mesh_partitions(
         })
         .collect();
 
-    // Direct 1-hop adjacency in both canonical anatomy and actual skeleton parent links
+    // Adjacent: canonical anatomy neighbours, or a bone of one part that is the parent of a bone of
+    // the other or its sibling on the same side (siblings meet at their parent joint: a twist helper
+    // and the shin under the thigh; the left and right thighs under the hips can still cross)
     let mut bone_groups: BTreeMap<PartGroup, BTreeSet<usize>> = BTreeMap::new();
     for (&(bone_id, _), &g) in mesh.binds.iter().zip(&bind_groups) {
         bone_groups.entry(g).or_default().insert(bone_id);
     }
+    let parent = |b: usize| m.parent.get(b).copied().flatten();
+    let side = |b: usize| crate::model::side(m.names.get(b).map_or("", String::as_str));
+    let linked = |a: usize, b: usize| {
+        parent(a) == Some(b)
+            || parent(b) == Some(a)
+            || parent(a).is_some() && parent(a) == parent(b) && side(a) == side(b)
+    };
     let mut adj_pairs = HashSet::new();
     for i in 0..parts.len() {
         for j in (i + 1)..parts.len() {
@@ -1167,23 +1234,14 @@ fn build_mesh_partitions(
             let gb = parts[j].group;
             let mut adj = canonical_group_adjacent(ga, gb);
             if !adj && let (Some(ba), Some(bb)) = (bone_groups.get(&ga), bone_groups.get(&gb)) {
-                'outer: for &ua in ba {
-                    for &ub in bb {
-                        if m.parent.get(ua).copied().flatten() == Some(ub)
-                            || m.parent.get(ub).copied().flatten() == Some(ua)
-                        {
-                            adj = true;
-                            break 'outer;
-                        }
-                    }
-                }
+                adj = ba.iter().any(|&ua| bb.iter().any(|&ub| linked(ua, ub)));
             }
             if adj {
                 adj_pairs.insert((i, j));
             }
         }
     }
-    (parts, adj_pairs)
+    (parts, adj_pairs, joined)
 }
 
 fn shares_skeleton(
@@ -1240,12 +1298,14 @@ fn are_tris_within_2ring(tris_neighbors: &[Vec<u32>], ta: u32, tb: u32) -> bool 
 impl MeshCollisionAsset {
     pub fn build(
         m: &Model,
-        rig: &HumanoidRigMap,
+        body: &Body,
         baseline_world: &World,
         prop_names: &BTreeSet<String>,
         cfg: &MeshCollisionConfig,
     ) -> Self {
         let mut meshes = Vec::with_capacity(m.meshes.len());
+        // per mesh: the mesh edges joining each pair of its parts
+        let mut joined_by_mesh = Vec::with_capacity(m.meshes.len());
         for (idx, mesh) in m.meshes.iter().enumerate() {
             let name = mesh_display_name(m, idx);
             let rest_verts = mesh.skin(baseline_world);
@@ -1259,11 +1319,13 @@ impl MeshCollisionAsset {
             let is_prop = !is_skinned || explicitly_prop || is_prop_name(&name);
             let (is_closed, normal_sign) = check_closed_and_sign(&rest_verts, &mesh.triangles);
             let (vert_adj, tri_neighbors) = build_vert_tri_adj(mesh.verts.len(), &mesh.triangles);
-            let (parts, adjacent_part_pairs) = if cfg.self_collision && is_skinned && !is_prop {
-                build_mesh_partitions(m, mesh, rig, &rest_verts)
-            } else {
-                (Vec::new(), HashSet::new())
-            };
+            let (parts, adjacent_part_pairs, joined) =
+                if cfg.self_collision && is_skinned && !is_prop {
+                    build_mesh_partitions(m, mesh, body, &rest_verts, &tri_neighbors)
+                } else {
+                    (Vec::new(), HashSet::new(), HashMap::new())
+                };
+            joined_by_mesh.push(joined);
             meshes.push(MeshAsset {
                 name,
                 is_skinned,
@@ -1341,6 +1403,7 @@ impl MeshCollisionAsset {
                     baseline_tri_pairs: base_tris,
                     baseline_vert_depth: base_depths,
                     allowed_frames,
+                    joined_edges: 0,
                 });
             }
         }
@@ -1390,6 +1453,7 @@ impl MeshCollisionAsset {
                             baseline_tri_pairs: base_tris,
                             baseline_vert_depth: base_depths,
                             allowed_frames,
+                            joined_edges: joined_by_mesh[mi].get(&(pa, pb)).copied().unwrap_or(0),
                         });
                     }
                 }
@@ -1925,6 +1989,7 @@ mod tests {
             baseline_tri_pairs: HashSet::new(),
             baseline_vert_depth: HashMap::new(),
             allowed_frames: Vec::new(),
+            joined_edges: 0,
         };
         let cfg = MeshCollisionConfig {
             enabled: true,

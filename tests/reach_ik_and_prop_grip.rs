@@ -600,11 +600,14 @@ fn reach_accuracy_and_bone_length() {
     let rep = res.get("reach_report").as_arr();
     assert_eq!(rep.len(), 1);
     assert!(rep[0].get("max_error_cm").as_f64() < 0.05, "{rep:?}");
+    // ik_weight 1: the pose the entry leaves is the solved one.
+    assert!(rep[0].get("final_max_error_cm").as_f64() < 0.05, "{rep:?}");
     // Reported only when the goal was out of reach; the fixture goal is at ~75 % of arm length.
     assert!(
         rep[0].get("unreachable_deficit_cm") == &Val::Null,
         "goal is reachable: {rep:?}"
     );
+    assert_eq!(rep[0].get("target_reached"), &Val::Bool(true), "{rep:?}");
     let g = res.get("gate");
     eprintln!("clip-edit gate: {g:?}");
     assert_eq!(
@@ -778,6 +781,29 @@ fn prop_to_hand_tracking() {
     );
 }
 
+/// thin_k1 B1: a reach_ik field the entry's mode does not read is ignored (the baseline ran such a
+/// request) and listed in `adjusted`.
+#[test]
+fn thin_k1_field_of_the_other_mode_is_ignored_and_reported() {
+    let tmp = TempDir::new("k1_other_mode");
+    let src = write_fixture(&tmp, "bottle.glb", &fx_bottle());
+    let out = tmp.path().join("carry.glb");
+    let s = run_json(&format!(
+        r#"{{"op":"clip-edit","model":"{}","source_clip":"Swing","clip":"Carry","output":"{}","fps":{FPS},"reach_ik":[{{"id":"bottle","arm":"right_arm","mode":"prop_to_hand","prop":"Bottle","prop_anchor":[0,-0.05,0],"hand_offset":[0,-0.08,0.03],"grab_frame":10,"release_frame":40,"palm_clearance_cm":1}}]}}"#,
+        esc_path(&src),
+        esc_path(&out)
+    ));
+    assert!(out.exists(), "{s}");
+    let response = parse_json(&s);
+    assert!(
+        response.get("adjusted").as_arr_or_empty().iter().any(|r| {
+            r.get("field").as_str() == "reach_ik.0.palm_clearance_cm"
+                && r.get("why").as_str() == "ignored_by_mode"
+        }),
+        "{s}"
+    );
+}
+
 fn overlapping(ranges: &str, a: u32, b: u32) -> bool {
     ranges.split(',').any(|r| {
         let mut it = r.trim().split('-');
@@ -879,6 +905,7 @@ fn describe_schema() {
         "\"finger_overrides\"",
         "\"bake_to_clip\"",
         "\"auto_apply_safe\"",
+        "\"grip_tolerance_cm\"",
     ] {
         assert!(s.contains(kw), "clip-edit schema missing {kw}");
     }
@@ -913,11 +940,13 @@ fn gate_filter_controls() {
         "expected a grip_* failure: {g:?}"
     );
     assert!(!has_failure(g, "bone_length_change_pct"), "{g:?}");
-    let deficit = res.get("reach_report").as_arr()[0]
-        .get("unreachable_deficit_cm")
-        .as_f64();
+    let row = &res.get("reach_report").as_arr()[0];
+    let deficit = row.get("unreachable_deficit_cm").as_f64();
     eprintln!("unreachable_deficit_cm = {deficit}");
     assert!(deficit > 0.0);
+    // Same clamp through the shared IK report: model units (metres here) and target_reached.
+    assert!((row.get("unreachable_deficit_m").as_f64() * 100. - deficit).abs() < 1e-9, "{row:?}");
+    assert_eq!(row.get("target_reached"), &Val::Bool(false), "{row:?}");
 
     // (b) Source clip with a problem the edit does not own (jitter): plain gate fails on it, the edit's gate passes.
     let cup = write_fixture(&tmp, "cup.glb", &fx_cup());
@@ -1182,7 +1211,18 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
     let bad = tmp.path().join("bad.glb");
     let res = delta_edit(&src, &bad, "Bad", &reach, r#", "verify_with_gate":true"#);
     assert_ne!(res.get("gate").get("status").as_str(), "PASS");
-    assert!(!res.get("suggested_patches").as_arr().is_empty());
+    // The suggestion is a clip-edit request path + value: pasting it into reach_ik runs.
+    let patch = &res.get("suggested_patches").as_arr()[0];
+    assert_eq!(patch.get("path").as_str(), "reach_ik.0.palm_clearance_cm", "{res:?}");
+    let value = patch.get("value").as_f64();
+    assert!(value > 0., "{res:?}");
+    delta_edit(
+        &src,
+        &tmp.path().join("pasted.glb"),
+        "Pasted",
+        &reach.replace("\"palm_clearance_cm\":0", &format!("\"palm_clearance_cm\":{value}")),
+        "",
+    );
     assert_eq!(res.get("auto_corrections"), &Val::Null);
     assert!(crate_penetration(&score(&bad, "Bad", r#", "mesh_penetration":true"#), 0, 50) > 0.);
     let good = tmp.path().join("good.glb");
@@ -1200,14 +1240,24 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
         res.get("auto_corrections").as_arr().len()
     );
     assert_eq!(res.get("gate").get("status").as_str(), "PASS");
+    assert_eq!(res.get("auto_stop").as_str(), "pass", "{res:?}");
     let steps = res.get("auto_corrections").as_arr();
     assert!((1..=3).contains(&steps.len()));
+    assert_eq!(res.get("auto_best_step").as_f64() as usize, steps.len(), "{res:?}");
     assert!(
         steps.last().unwrap().get("entries").as_arr()[0]
             .get("palm_clearance_cm")
             .as_f64()
             <= 3.
     );
+    // History: what each step changed and the gate failures before / after it.
+    let first = &steps[0];
+    assert_eq!(
+        first.get("changes").as_arr()[0].get("path").as_str(),
+        "reach_ik.0.palm_clearance_cm",
+        "{first:?}"
+    );
+    assert!(!first.get("before").as_arr().is_empty(), "{first:?}");
     assert_eq!(
         crate_penetration(&score(&good, "Good", r#", "mesh_penetration":true"#), 0, 50),
         0.
@@ -1246,10 +1296,13 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
         res.get("auto_corrections").as_arr_or_empty().is_empty(),
         "{res:?}"
     );
+    // ... and says why the loop stopped (as data).
+    assert_eq!(res.get("auto_stop").as_str(), "no_patch", "{res:?}");
+    assert_eq!(res.get("auto_best_step").as_f64(), 0., "{res:?}");
     // Same edit as a batch step: temp attempts stay out of the published outputs.
     let root = tmp.path().join("batch_root");
     let job = format!(
-        r#"{{"op":"batch","root_dir":"{}","actions":[{{"name":"crate","version":"v1","steps":[{{"id":"fix","op":"clip-edit","model":"{}","source_clip":"Idle","clip":"Batch","output":"batch_auto.glb","fps":30,"reach_ik":[{reach}],"verify_with_gate":true,"auto_apply_safe":true,"bake_to_clip":true}}]}}]}}"#,
+        r#"{{"op":"batch","root_dir":"{}","actions":[{{"name":"crate","version":"v1","steps":[{{"id":"fix","op":"clip-edit","model":"{}","source_clip":"Idle","clip":"Batch","fps":30,"reach_ik":[{reach}],"verify_with_gate":true,"auto_apply_safe":true,"bake_to_clip":true}}]}}]}}"#,
         esc_path(&root),
         esc_path(&src)
     );
@@ -1288,7 +1341,7 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
         }
     }
     assert!(
-        // batch renames the product to clip/<step id>.glb; the sidecar follows it.
+        // batch writes the product to clip/<step id>.glb; the sidecar follows it.
         files.iter().any(|f| f == "fix.glb") && files.iter().any(|f| f == "fix.reach_keys.json"),
         "{files:?}"
     );
@@ -1296,4 +1349,31 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
         !files.iter().any(|f| f.contains(".auto")),
         "temp attempts left behind: {files:?}"
     );
+}
+
+/// auto_apply_safe on a prop_socket goal: the palm patch does not parse there (no rigid mesh on the socket
+/// node), so it stays unpatched, the loop stops, and the request's own attempt is published as a result.
+#[test]
+fn thin_k1_auto_apply_safe_socket_returns_best_attempt() {
+    let tmp = TempDir::new("auto_socket");
+    let src = write_fixture(&tmp, "bottle.glb", &fx_bottle());
+    let out = tmp.path().join("sock.glb");
+    let reach = r#"{"id":"sock","arm":"right_arm","prop_socket":"BottleGrip","hand_offset":[0,-0.08,0.03],"reach_start":5,"contact_start":15,"contact_end":40,"release_end":48}"#;
+    let res = delta_edit(
+        &src,
+        &out,
+        "Sock",
+        reach,
+        r#", "verify_with_gate":true,"auto_apply_safe":true"#,
+    );
+    assert!(out.exists());
+    // Fixture self-check: the socket sits inside the bottle and the hand box, so the gate fails on mesh penetration.
+    assert_ne!(res.get("gate").get("status").as_str(), "PASS", "{res:?}");
+    assert_eq!(res.get("auto_stop").as_str(), "no_patch", "{res:?}");
+    assert_eq!(res.get("auto_best_step").as_f64(), 0., "{res:?}");
+    assert!(res.get("auto_corrections").as_arr().is_empty(), "{res:?}");
+    let rejected = res.get("auto_rejected_patches").as_arr();
+    assert_eq!(rejected[0].get("path").as_str(), "reach_ik.0.palm_clearance_cm", "{res:?}");
+    assert!(rejected[0].get("error").as_str().contains("palm_clearance_cm"), "{res:?}");
+    assert_eq!(res.get("suggested_patches"), &Val::Null, "{res:?}");
 }

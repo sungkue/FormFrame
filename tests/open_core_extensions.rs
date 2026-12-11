@@ -3,10 +3,11 @@ mod common;
 use formframe::{
     R, arr,
     ext::{
-        CpuRenderContext, CustomOpHandler, CustomOpSpec, ExtensionRegistry, GateScoreEvent,
-        GateScoreHook, GpuRenderPassState, PRO_LICENSE_REQUIRED_MSG, PhysicsActorState,
-        PhysicsFrameSample, PhysicsStepHook, PhysicsStepResult, PreparedRenderShot, RenderPassHook,
-        RenderStage, RenderViewUniforms, SceneSynthesisHook, with_test_registry,
+        CpuRenderContext, CustomOpHandler, CustomOpSpec, ExtensionRegistry, FrameSample,
+        GateScoreEvent, GateScoreHook, GpuRenderPassState, PRO_INSTALL, PRO_PURCHASE,
+        PhysicsActorState, PhysicsFrameSample, PhysicsStepHook, PhysicsStepResult,
+        PreparedRenderShot, PresetFamilySpec, PresetSpec, RenderPassHook, RenderStage,
+        RenderViewUniforms, SceneSynthesisHook, with_test_registry,
     },
     gate::GateIssue,
     gpu::gl::{GLuint, Gl},
@@ -18,7 +19,7 @@ use std::{
     any::Any,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -100,25 +101,43 @@ fn write_minimal_rig_glb(path: &Path) {
     std::fs::write(path, common::glb::build_glb(&doc, &bin_buf)).unwrap();
 }
 
+/// A paid name in the community build: `PRO_LICENSE_REQUIRED[<module>]`, then what the add-in adds,
+/// where to buy it, how to install the key and the free path.
+fn assert_offer(msg: &str, module: &str) {
+    assert!(
+        msg.contains(&format!("PRO_LICENSE_REQUIRED[{module}]")),
+        "expected PRO_LICENSE_REQUIRED[{module}], got: {msg}"
+    );
+    assert!(msg.contains(PRO_PURCHASE), "no purchase contact: {msg}");
+    assert!(msg.contains(PRO_INSTALL), "no install command: {msg}");
+    assert!(
+        msg.contains("Free alternative:"),
+        "no free alternative: {msg}"
+    );
+    assert!(
+        !msg.contains("did you mean"),
+        "paid name read as a typo: {msg}"
+    );
+}
+
 #[test]
 fn community_binary_rejects_pro_ops_and_fields_cleanly() {
-    assert_eq!(
-        PRO_LICENSE_REQUIRED_MSG,
-        "PRO_LICENSE_REQUIRED: This simulation feature requires FormFrame Pro."
-    );
-    for op in ["cosmos", "terra_fsi", "terra-fsi", "fsi_2way", "fsi-2way"] {
+    for (op, module) in [
+        ("cosmos", "cosmos"),
+        ("terra_fsi", "terra_fsi"),
+        ("terra-fsi", "terra_fsi"),
+        ("fsi_2way", "terra_fsi"),
+        ("fsi-2way", "terra_fsi"),
+        ("world", "world"),
+    ] {
         let job = format!(r#"{{"op":"{op}"}}"#);
         let (ok, stdout, stderr) =
             run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
         assert!(!ok, "community binary should reject pro op {op}");
-        let msg = format!("{stdout}{stderr}");
-        assert!(
-            msg.contains(PRO_LICENSE_REQUIRED_MSG),
-            "expected PRO_LICENSE_REQUIRED for {op}, got: {msg}"
-        );
+        assert_offer(&format!("{stdout}{stderr}"), module);
     }
 
-    for open_op in ["world", "pro-world", "pro_world", "crowd_nav"] {
+    for open_op in ["pro-world", "pro_world", "crowd_nav"] {
         let job = format!(r#"{{"op":"{open_op}"}}"#);
         let (ok, stdout, stderr) =
             run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&job));
@@ -128,7 +147,7 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
         );
         let msg = format!("{stdout}{stderr}");
         assert!(
-            !msg.contains(PRO_LICENSE_REQUIRED_MSG),
+            !msg.contains("PRO_LICENSE_REQUIRED"),
             "{open_op} should not be blocked by PRO_LICENSE_REQUIRED: {msg}"
         );
     }
@@ -144,11 +163,9 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
     let (ok, stdout, stderr) =
         run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(&shot_job));
     assert!(!ok);
-    assert!(
-        format!("{stdout}{stderr}").contains(PRO_LICENSE_REQUIRED_MSG),
-        "shot.cosmos should return PRO_LICENSE_REQUIRED in Community build"
-    );
+    assert_offer(&format!("{stdout}{stderr}"), "cosmos");
 
+    // shot.world used to fail as "unknown field 'world'; did you mean 'wind'?"
     let world_shot = format!(
         r#"{{"op":"shot","model":"{}","world":{{"preset":"meadow"}},"output":"{}"}}"#,
         glb.to_string_lossy().replace('\\', "/"),
@@ -159,24 +176,269 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
         Some(&world_shot),
     );
     assert!(!ok);
-    assert!(
-        !format!("{stdout}{stderr}").contains(PRO_LICENSE_REQUIRED_MSG),
-        "shot.world should not return PRO_LICENSE_REQUIRED in Community build: {stdout}{stderr}"
-    );
+    assert_offer(&format!("{stdout}{stderr}"), "world");
     assert!(!tmp.join("world.png").exists());
 
-    for op in ["cosmos", "terra-fsi"] {
+    for (op, module) in [
+        ("cosmos", "cosmos"),
+        ("terra-fsi", "terra_fsi"),
+        ("world", "world"),
+    ] {
         let (ok_desc, out_d, err_d) =
             run_cli_raw(&["tool", "describe", "--op", op, "--json"], None);
         assert!(!ok_desc);
-        assert!(format!("{out_d}{err_d}").contains(PRO_LICENSE_REQUIRED_MSG));
+        assert_offer(&format!("{out_d}{err_d}"), module);
+        let (ok_tpl, out_t, err_t) = run_cli_raw(&["tool", "template", op, "--json"], None);
+        assert!(!ok_tpl);
+        assert_offer(&format!("{out_t}{err_t}"), module);
     }
 
-    let (ok_world_desc, out_wd, err_wd) =
-        run_cli_raw(&["tool", "describe", "--op", "world", "--json"], None);
-    assert!(!ok_world_desc);
-    assert!(!format!("{out_wd}{err_wd}").contains(PRO_LICENSE_REQUIRED_MSG));
+    // a paid shot field in --fields names its license (summary and --full alike), not "unknown field"
+    for extra in [None, Some("--full")] {
+        let mut args = vec![
+            "tool",
+            "describe",
+            "--op",
+            "shot",
+            "--fields",
+            "material_overrides.match,cosmos.starfield",
+            "--json",
+        ];
+        args.extend(extra);
+        let (ok, out, err) = run_cli_raw(&args, None);
+        assert!(!ok);
+        assert_offer(&format!("{out}{err}"), "cosmos");
+    }
+
+    // `auth <KEY>` belongs to the Pro build; here it must not be read as a job file path
+    let (ok_auth, out_a, err_a) = run_cli_raw(&["auth", "not-a-key"], None);
+    assert!(!ok_auth);
+    let auth = format!("{out_a}{err_a}");
+    assert!(
+        auth.contains("FormFrame Pro build") && auth.contains(PRO_PURCHASE),
+        "{auth}"
+    );
+
+    // discovery shows the add-ins as license required in one index line, which names the command
+    // that prints each one's full offer; domain cards carry no add-in entries
+    let index = formframe::discovery::index().unwrap();
+    let line = index["addins"].s().unwrap();
+    assert!(line.starts_with("license required:"), "{line}");
+    assert!(line.contains("formframe tool describe --op <id>"), "{line}");
+    for id in ["cosmos", "terra_fsi", "world"] {
+        assert!(line.contains(&format!("{id}=")), "{line}");
+        let (ok, out, err) = run_cli_raw(&["tool", "describe", "--op", id, "--json"], None);
+        assert!(!ok);
+        assert_offer(&format!("{out}{err}"), id);
+    }
+    for domain in ["modeling", "lookdev", "motion"] {
+        assert_eq!(
+            formframe::discovery::domain(domain).unwrap()["addins"],
+            formframe::J::Null
+        );
+    }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A paid add-in as the Pro build registers it: an op whose object is also a shot field.
+struct MockAddinOp(&'static str);
+impl CustomOpHandler for MockAddinOp {
+    fn spec(&self) -> CustomOpSpec {
+        let schema = format!(
+            r##"{{"type":"object","required":["op","starfield"],"description":"Mock add-in.","properties":{{
+                "op":{{"const":"{}"}},
+                "starfield":{{"type":"object","properties":{{"seed":{{"type":"integer"}},"tint":{{"$ref":"#/$defs/rgb"}}}},"allOf":[{{"properties":{{"halo":{{"type":"number"}}}}}}]}}}},
+                "$defs":{{"rgb":{{"type":"array","items":{{"type":"number"}},"minItems":3,"maxItems":3}}}}}}"##,
+            self.0
+        );
+        CustomOpSpec {
+            op: self.0,
+            domain: "lookdev",
+            summary: "Mock paid add-in op.",
+            schema: parse(schema.as_bytes()).unwrap(),
+            result_schema: Some(obj([("type", st("object"))])),
+            uses_render_slot: false,
+            batch_product: None,
+        }
+    }
+    fn execute(&self, _job: &formframe::J) -> R<formframe::J> {
+        Ok(obj([]))
+    }
+    fn cost(&self, _job: &formframe::J) -> R<Option<formframe::J>> {
+        Ok(Some(obj([("stars", num(5))])))
+    }
+}
+
+struct MockAddinField(&'static str);
+impl PhysicsStepHook for MockAddinField {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn shot_field(&self) -> Option<&str> {
+        Some(self.0)
+    }
+    fn validate(&self, job: &formframe::J) -> R<()> {
+        if job[self.0]["starfield"]["seed"] == num(13) {
+            return formframe::fail(&format!("{}: seed 13 is reserved", self.0));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn extension_shot_fields_join_describe_template_and_validation() {
+    use formframe::discovery::{describe_op, describe_op_brief};
+    let paths = |p: &[&str]| -> Vec<String> { p.iter().map(|s| s.to_string()).collect() };
+    let t_fields = paths(&["material_overrides.match", "cosmos.starfield"]);
+    // community build: the paid field names its license instead of being an unknown field
+    let e = describe_op_brief("shot", Some(&t_fields), false).unwrap_err();
+    assert_offer(&e.to_string(), "cosmos");
+
+    let mut reg = ExtensionRegistry::new();
+    reg.register_op(MockAddinOp("cosmos"))
+        .register_op(MockAddinOp("terra-fsi"))
+        .register_physics(MockAddinField("cosmos"))
+        .register_physics(MockAddinField("terra_fsi"))
+        .register_physics(MockAddinField("mock_tide"));
+    with_test_registry(reg, || {
+        // shot takes cosmos: --fields expands it next to a core field, in the summary and --full
+        let brief = describe_op_brief("shot", Some(&t_fields), false).unwrap();
+        let star = &brief["fields"]["cosmos.starfield"]["fields"];
+        assert!(
+            star["seed"].s().unwrap().starts_with("int"),
+            "{}",
+            brief.dump()
+        );
+        assert!(
+            star["tint"].s().unwrap().starts_with("array<number>[3]"),
+            "{}",
+            brief.dump()
+        );
+        assert!(brief["fields"]["material_overrides.match"] != formframe::J::Null);
+        // a field declared in an allOf part expands like any other
+        let halo =
+            describe_op_brief("shot", Some(&paths(&["cosmos.starfield.halo"])), false).unwrap();
+        let halo = halo["fields"]["cosmos.starfield.halo"]
+            .s()
+            .unwrap()
+            .to_owned();
+        assert!(halo.starts_with("number"), "{halo}");
+        // --full --fields keys each path's own subtree by the path
+        let whole = describe_op("shot", Some(&paths(&["cosmos"])), false).unwrap();
+        let cosmos = &whole["schema"]["properties"]["cosmos"];
+        assert_eq!(
+            cosmos["properties"]["op"],
+            formframe::J::Null,
+            "the field is the op object without op"
+        );
+        assert_eq!(cosmos["properties"]["dry_run"], formframe::J::Null);
+        assert_eq!(
+            cosmos["required"],
+            formframe::J::Null,
+            "a standalone job's required keys"
+        );
+        assert!(
+            cosmos["description"]
+                .s()
+                .unwrap()
+                .contains("formframe tool describe --op cosmos")
+        );
+        // the op's own defs come along under a name of their own
+        let full = describe_op("shot", Some(&t_fields), false).unwrap();
+        let starfield = &full["schema"]["properties"]["cosmos.starfield"];
+        let tint = &starfield["properties"]["tint"]["$ref"];
+        assert_eq!(tint.s().unwrap(), "#/$defs/cosmos.rgb");
+        assert!(full["$defs"]["cosmos.rgb"].obj().is_ok());
+        // the add-in catalog maps a field to its op: terra_fsi takes the terra-fsi object
+        let t = describe_op_brief("shot", Some(&paths(&["terra_fsi.starfield"])), false).unwrap();
+        assert!(t["fields"]["terra_fsi.starfield"]["fields"]["seed"] != formframe::J::Null);
+        // score takes physics fields too; inspect takes none and points at the op
+        describe_op_brief("score", Some(&paths(&["cosmos.starfield"])), false).unwrap();
+        let e = describe_op_brief("inspect", Some(&paths(&["cosmos"])), false).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("formframe tool describe --op cosmos"),
+            "{e}"
+        );
+        let e = describe_op_brief("shot", Some(&paths(&["starfield"])), false).unwrap_err();
+        assert!(e.to_string().contains("'cosmos.starfield'"), "{e}");
+        // every bad path is named in the one error
+        let e = describe_op(
+            "shot",
+            Some(&paths(&["cosmos.starfeld", "nope_field"])),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("'cosmos.starfield'") && e.contains("'nope_field'"),
+            "{e}"
+        );
+        // a field no op describes is free-form
+        let tide = describe_op_brief("shot", Some(&paths(&["mock_tide"])), false).unwrap();
+        let tide = tide["fields"]["mock_tide"]["description"]
+            .s()
+            .unwrap()
+            .to_owned();
+        assert!(tide.starts_with("free-form"), "{tide}");
+
+        // validation reads the same schema: the field's contents are checked like the op's
+        let shot = |cosmos: &str| {
+            parse(
+                format!(r#"{{"op":"shot","model":"a.glb","frame":0,"output":"a.png","cosmos":{cosmos}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        formframe::validate::request(&shot(r#"{"starfield":{"seed":3}}"#)).unwrap();
+        formframe::validate::request(&shot("{}")).unwrap();
+        let e = formframe::validate::request(&shot(r#"{"starfield":{"seed":"x"}}"#)).unwrap_err();
+        assert!(e.to_string().contains("shot.cosmos.starfield.seed"), "{e}");
+        // the op's own defs resolve in validation too, and the hook checks the field at submit
+        let e = formframe::validate::request(&shot(r#"{"starfield":{"tint":[1,2]}}"#)).unwrap_err();
+        assert!(e.to_string().contains("shot.cosmos.starfield.tint"), "{e}");
+        let e = formframe::validate::request(&shot(r#"{"starfield":{"halo":"x"}}"#)).unwrap_err();
+        assert!(e.to_string().contains("shot.cosmos.starfield.halo"), "{e}");
+        let e = formframe::validate::request(&shot(r#"{"starfield":{"seed":13}}"#)).unwrap_err();
+        assert!(e.to_string().contains("cosmos: seed 13 is reserved"), "{e}");
+        let op_job = parse(br#"{"op":"cosmos","starfield":{"tint":[1,2]}}"#).unwrap();
+        let e = formframe::validate::request(&op_job).unwrap_err();
+        assert!(e.to_string().contains("cosmos.starfield.tint"), "{e}");
+        // an extension op's dry run carries its own cost
+        let dry = parse(br#"{"op":"cosmos","starfield":{"seed":1},"dry_run":true}"#).unwrap();
+        let plan = formframe::server::Runtime::new(1, 1)
+            .evaluate(&dry, false)
+            .unwrap();
+        assert_eq!(plan["cost"]["cosmos"]["stars"], num(5), "{}", plan.dump());
+        let inspect = parse(br#"{"op":"inspect","model":"a.glb","cosmos":{}}"#).unwrap();
+        let e = formframe::validate::request(&inspect).unwrap_err();
+        assert!(e.to_string().contains("unknown field 'cosmos'"), "{e}");
+
+        // tool template, tool domain and tool describe --json read it as well
+        let tpl = formframe::discovery::template(Some("cosmos"), false).unwrap();
+        formframe::validate::request_template(&tpl).unwrap();
+        let card = formframe::discovery::domain("lookdev").unwrap();
+        let shot_card = card["ops"]
+            .items()
+            .unwrap()
+            .iter()
+            .find(|o| o["op"] == st("shot"))
+            .unwrap();
+        assert!(
+            shot_card["key_fields"]
+                .items()
+                .unwrap()
+                .contains(&st("cosmos"))
+        );
+        let all = parse(formframe::discovery::full_schema_json().as_bytes()).unwrap();
+        assert!(
+            all["$defs"]["op_shot"]["properties"]["cosmos"]
+                .obj()
+                .is_ok()
+        );
+        let gaps = formframe::discovery::schema_gaps(&all, |k| k.starts_with("op_"));
+        assert!(gaps.is_empty(), "{gaps:?}");
+    });
 }
 
 struct MockScene {
@@ -284,6 +546,18 @@ impl CustomOpHandler for MockOp {
             batch_product: None,
         }
     }
+    fn presets(&self) -> Vec<PresetFamilySpec> {
+        vec![PresetFamilySpec {
+            id: "mock_biome",
+            field: "mock-pro-sim.biome",
+            summary: "Mock biome bundles.",
+            presets: vec![PresetSpec {
+                name: "mock_meadow".into(),
+                description: "Grass and flowers.".into(),
+                fields: obj([("grass", num(3))]),
+            }],
+        }]
+    }
     fn execute(&self, job: &formframe::J) -> R<formframe::J> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(obj([
@@ -304,11 +578,14 @@ impl PhysicsStepHook for MockPhysics {
     fn step(
         &self,
         _job: &formframe::J,
-        _sample: &PhysicsFrameSample,
+        sample: &PhysicsFrameSample,
         _actors: &[PhysicsActorState<'_>],
     ) -> R<PhysicsStepResult> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(PhysicsStepResult::default())
+        Ok(PhysicsStepResult {
+            telemetry: Some(obj([("seen", num(sample.frame))])),
+            ..Default::default()
+        })
     }
 }
 
@@ -339,15 +616,22 @@ impl PreparedRenderShot for MockPreparedRender {
     ) -> Result<Box<dyn GpuRenderPassState>, String> {
         Ok(Box::new(MockGpuState))
     }
-    fn prepare_frame(&self, _frame: usize, _eye: formframe::V) -> Box<dyn Any + Send + Sync> {
+    fn prepare_frame(&self, _s: &FrameSample<'_>) -> Box<dyn Any + Send + Sync> {
         Box::new(())
     }
-    fn render_cpu(&self, _frame: usize, ctx: &mut CpuRenderContext<'_>) -> R<()> {
+    fn render_cpu(&self, _s: &FrameSample<'_>, ctx: &mut CpuRenderContext<'_>) -> R<()> {
         self.0.store(true, Ordering::Relaxed);
         if let Some(px) = ctx.rgb_linear.first_mut() {
             px[0] = (px[0] + 0.05).min(1.0);
         }
         Ok(())
+    }
+    fn report(&self) -> Option<formframe::J> {
+        Some(obj([
+            ("mock_vol", obj([("layers", num(2))])),
+            ("frames", num(999)),
+            ("warnings", arr([st("mock_vol: thin volume")])),
+        ]))
     }
 }
 
@@ -365,6 +649,15 @@ impl RenderPassHook for MockRender {
         } else {
             Ok(None)
         }
+    }
+    fn cost(&self, _job: &formframe::J) -> R<Option<formframe::J>> {
+        Ok(Some(obj([("samples", num(64))])))
+    }
+    fn validate(&self, job: &formframe::J) -> R<()> {
+        if job["mock_vol"]["layers"] == num(0) {
+            return formframe::fail("mock_vol: layers must be positive");
+        }
+        Ok(())
     }
 }
 
@@ -446,10 +739,60 @@ fn extension_registry_hooks_and_schema_merge() {
         )
         .unwrap();
         formframe::validate::request(&shot_job).unwrap();
-        formframe::shot::execute(&shot_job, |p| Ok(Arc::new(Model::load(p)?))).unwrap();
+        let mut bad_vol = shot_job.clone();
+        bad_vol["mock_vol"] = obj([("layers", num(0))]);
+        let e = formframe::validate::request(&bad_vol).unwrap_err();
+        assert!(
+            e.to_string().contains("mock_vol: layers must be positive"),
+            "{e}"
+        );
+        let mut dry = shot_job.clone();
+        dry["dry_run"] = formframe::J::Bool(true);
+        let plan = rt.evaluate(&dry, false).unwrap();
+        assert_eq!(plan["cost"]["mock_vol"]["samples"].u().unwrap(), 64);
+        assert!(!png.exists(), "a dry run renders nothing");
+
+        let result =
+            formframe::shot::execute(&shot_job, |p| Ok(Arc::new(Model::load(p)?))).unwrap();
         assert!(phys_calls.load(Ordering::Relaxed) >= 1);
         assert!(render_called.load(Ordering::Relaxed));
         assert!(png.is_file());
+        // the pass report joins the result; it cannot rewrite a core value
+        assert_eq!(result["mock_vol"]["layers"].u().unwrap(), 2);
+        assert_eq!(result["frames"].u().unwrap(), 1);
+        let warnings: Vec<&str> = result["warnings"]
+            .items()
+            .unwrap()
+            .iter()
+            .map(|w| w.s().unwrap())
+            .collect();
+        assert!(warnings.contains(&"mock_vol: thin volume"), "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("'frames'") && w.contains("dropped")),
+            "{warnings:?}"
+        );
+        // physics telemetry is no longer thrown away: one entry per shot frame
+        let telemetry = result["telemetry"]["mock_fsi"].items().unwrap();
+        assert_eq!(telemetry.len(), 1);
+        assert_eq!(telemetry[0]["frame"].u().unwrap(), 0);
+        assert_eq!(telemetry[0]["data"]["seen"].u().unwrap(), 0);
+
+        // an extension preset family joins `tool preset`
+        let all = formframe::discovery::preset(&[]).unwrap();
+        assert!(
+            all["families"]
+                .items()
+                .unwrap()
+                .iter()
+                .any(|f| f["family"].s().ok() == Some("mock_biome"))
+        );
+        let shown = formframe::discovery::preset(&["mock_biome", "mock_meadow"]).unwrap();
+        assert_eq!(shown["fields"]["grass"].u().unwrap(), 3);
+        assert_eq!(shown["field"].s().unwrap(), "mock-pro-sim.biome");
+        let by_name = formframe::discovery::preset(&["mock_meadow"]).unwrap();
+        assert_eq!(by_name["family"].s().unwrap(), "mock_biome");
 
         let m = Model::load(&glb).unwrap();
         let gate_job = parse(
@@ -470,5 +813,109 @@ fn extension_registry_hooks_and_schema_merge() {
                 .any(|f| f["metric"].s().ok() == Some("fsi_instability"))
         );
     });
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// One recorded `FrameSample`: frame, sim time, eye and `(label, place)` per actor.
+type Seen = (usize, f64, formframe::V, Vec<(String, formframe::M)>);
+
+struct CtxPass(Arc<Mutex<Vec<Seen>>>);
+impl PreparedRenderShot for CtxPass {
+    fn stage(&self) -> RenderStage {
+        RenderStage::PreOpaque
+    }
+    fn create_gpu_state(
+        &self,
+        _gl: &Gl,
+        _fullscreen_vs: &str,
+    ) -> Result<Box<dyn GpuRenderPassState>, String> {
+        Ok(Box::new(MockGpuState))
+    }
+    fn prepare_frame(&self, _s: &FrameSample<'_>) -> Box<dyn Any + Send + Sync> {
+        Box::new(())
+    }
+    fn render_cpu(&self, s: &FrameSample<'_>, _ctx: &mut CpuRenderContext<'_>) -> R<()> {
+        let actors = s.actors.iter().map(|&(l, m)| (l.to_owned(), m)).collect();
+        self.0
+            .lock()
+            .unwrap()
+            .push((s.frame, s.time_s, s.eye, actors));
+        Ok(())
+    }
+}
+
+struct CtxHook(Arc<Mutex<Vec<Seen>>>);
+impl RenderPassHook for CtxHook {
+    fn name(&self) -> &str {
+        "mock_ctx"
+    }
+    fn shot_field(&self) -> &str {
+        "mock_ctx"
+    }
+    fn prepare_shot(&self, job: &formframe::J) -> R<Option<Box<dyn PreparedRenderShot>>> {
+        Ok((job["mock_ctx"] != formframe::J::Null)
+            .then(|| Box::new(CtxPass(self.0.clone())) as Box<dyn PreparedRenderShot>))
+    }
+}
+
+#[test]
+fn render_passes_see_sim_time_and_actor_places_of_the_flight_track() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = ExtensionRegistry::new();
+    reg.register_render(CtxHook(seen.clone()));
+    let tmp = make_temp_dir("frame_ctx");
+    let glb = tmp.join("rig.glb");
+    write_minimal_rig_glb(&glb);
+    let flight = r#"{"duration_s":1,"dt_s":0.01,"dry_mass_kg":1000,"fuel_mass_kg":200,"thrust_n":30000,"isp_s":300,"gravity":[0,-9.81,0],"velocity":[3,0,0]}"#;
+    let (fps, last) = (24.0, 6usize);
+    let job = parse(
+        format!(
+            r#"{{"op":"shot","width":32,"height":32,"fps":{fps},"start_frame":0,"end_frame":{last},
+            "renderer":"cpu","exposure":1,"format":"png_seq","output":"{}",
+            "camera":{{"pos":[0,2,14],"target":[0,1,0]}},"time_scale_keys":[{{"t":0,"scale":0.5}}],
+            "actors":[{{"model":"{}","label":"ship","flight_6dof":{flight}}}],"mock_ctx":{{}}}}"#,
+            tmp.join("frames").to_string_lossy().replace('\\', "/"),
+            glb.to_string_lossy().replace('\\', "/"),
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    with_test_registry(reg, || {
+        formframe::validate::request(&job).unwrap();
+        formframe::shot::execute(&job, |p| Ok(Arc::new(Model::load(p)?))).unwrap();
+    });
+    let (track, _, _) = formframe::ext::flight_anchor(&parse(flight.as_bytes()).unwrap()).unwrap();
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort_by_key(|s| s.0);
+    assert_eq!(
+        seen.iter().map(|s| s.0).collect::<Vec<_>>(),
+        (0..=last).collect::<Vec<_>>()
+    );
+    let close = |a: formframe::V, b: formframe::V| (a - b).len() < 1e-9;
+    for (frame, time_s, eye, actors) in &seen {
+        // sim time runs on the shot clock: half speed here
+        assert!(
+            (time_s - 0.5 * *frame as f64 / fps).abs() < 1e-12,
+            "{frame}: {time_s}"
+        );
+        assert!(close(*eye, formframe::V(0., 2., 14.)), "{frame}: {eye:?}");
+        let [(label, place)] = &actors[..] else {
+            panic!("one actor expected: {actors:?}")
+        };
+        assert_eq!(label, "ship");
+        // no offset / rot_deg / scale: the actor's world transform is the flight track itself
+        let want = track(*time_s);
+        assert!(close(place.1, want.1), "{frame}: {place:?} vs {want:?}");
+        for c in 0..3 {
+            assert!(
+                close(place.0[c], want.0[c]),
+                "{frame}: {place:?} vs {want:?}"
+            );
+        }
+    }
+    assert!(
+        !close(seen[0].3[0].1.1, seen[last].3[0].1.1),
+        "the flight should move the actor"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

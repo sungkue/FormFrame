@@ -19,13 +19,16 @@ pub fn bin() -> &'static str {
 pub struct TempDir(PathBuf);
 impl TempDir {
     pub fn new(name: &str) -> Self {
+        // the clock alone repeats between tests started in the same tick
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
-            "formframe_{name}_{}_{}",
+            "formframe_{name}_{}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&p).unwrap();
         Self(p)

@@ -6,13 +6,6 @@ use crate::{
     tracks::{self, Tracks, rate},
 };
 use std::{collections::BTreeMap, path::Path};
-pub(crate) fn doc(j: &J, k: &str) -> R<J> {
-    if let Ok(p) = j[k].s() {
-        crate::read_config(Path::new(p))
-    } else {
-        Ok(j[k].clone())
-    }
-}
 pub(crate) fn points(x: &J) -> R<Option<(f64, f64, f64)>> {
     if *x == J::Null {
         return Ok(None);
@@ -28,7 +21,7 @@ pub fn view_sources(j: &J) -> R<J> {
     named_views(j, "views")
 }
 pub(crate) fn named_views(j: &J, key: &str) -> R<J> {
-    let mut rows = doc(j, key)?;
+    let mut rows = crate::input_doc(j, key)?;
     if let Ok(manifest) = j[key].s() {
         let dir = Path::new(manifest)
             .parent()
@@ -70,7 +63,7 @@ pub fn sync(j: &J) -> R<J> {
     if j["events"].items()?.is_empty() {
         return fail("specify at least one sync event");
     }
-    for e in j["events"].items()? {
+    for (ei, e) in j["events"].items()?.iter().enumerate() {
         let mut found = obj([]);
         let mut evidence = obj([]);
         let mut times = vec![];
@@ -160,6 +153,24 @@ pub fn sync(j: &J) -> R<J> {
             let mut airborne = 0;
             let mut armed = false;
             let mut settled = 0;
+            // unset, the settle band scales with the subject's pixel height; a given height_px is used as
+            // is, except that a band <= 0 (it can match no frame) takes 1.2 % of it as the baseline did
+            let near = match e["height_px"].opt_f(f64::max(3., height * 0.012))? {
+                h if h <= 0. && auto_contact => {
+                    let used = h.max(height * 0.012);
+                    crate::system::adjusted(
+                        &format!("events.{ei}.height_px"),
+                        J::Num(h),
+                        J::Num(used),
+                        "nonpositive_band",
+                    );
+                    used
+                }
+                h => h,
+            };
+            if auto_contact {
+                why["height_px_used"] = J::Num(near);
+            }
             for (i, x, y) in track {
                 match e["kind"].s()? {
                     "apex" => {
@@ -170,7 +181,6 @@ pub fn sync(j: &J) -> R<J> {
                     }
                     "contact" => {
                         if auto_contact {
-                            let near = e["height_px"].opt_f(3.)?.max(height * 0.012);
                             let speed = e["speed_px_frame"].opt_f(3.)?;
                             if previous.is_none_or(|(k, _, _)| i != k + 1) {
                                 airborne = 0;
@@ -263,7 +273,14 @@ pub(crate) fn panel<'a>(cams: &'a J, name: &str) -> R<&'a J> {
         .items()?
         .iter()
         .find(|c| c["name"].s().ok() == Some(name))
-        .ok_or_else(|| format!("unknown camera panel {name}").into())
+        .ok_or_else(|| {
+            let names = cams["panels"].list().unwrap_or(&[]).iter();
+            format!(
+                "unknown camera panel {name}{}",
+                crate::discovery::name_help(name, names.filter_map(|c| c["name"].s().ok()))
+            )
+            .into()
+        })
 }
 pub(crate) fn projection(c: &J, h: f64) -> R<[[f64; 4]; 3]> {
     if c["P_pixel"] != J::Null {
@@ -303,7 +320,7 @@ pub(crate) fn projection(c: &J, h: f64) -> R<[[f64; 4]; 3]> {
     ])
 }
 pub fn clean(j: &J) -> R<J> {
-    let mut d = doc(j, "tracks")?;
+    let mut d = crate::input_doc(j, "tracks")?;
     let fps = rate(&d["fps"], 30.)?;
     let units = j["meters_per_unit"].opt_f(d["meters_per_unit"].opt_f(1.)?)?;
     if units <= 0. {
@@ -366,6 +383,7 @@ pub fn clean(j: &J) -> R<J> {
     } else {
         let mut contacts = obj([]);
         let mut spans = obj([]);
+        let mut grounds = obj([]);
         let axis = j["up_axis"].opt_u(if d["space"].s().ok() == Some("gltf_y_up") {
             1
         } else {
@@ -404,20 +422,21 @@ pub fn clean(j: &J) -> R<J> {
         } else {
             &j["points"]
         };
+        let ground = (j["ground"] != J::Null)
+            .then(|| j["ground"].f())
+            .transpose()?;
         for (k, v) in points.obj()? {
             let line = tracks.get(v.s()?).ok_or("missing contact keypoint")?;
-            let floor = j["ground"].opt_f({
-                let mut ys: Vec<_> = line.iter().map(|p| p.a()[axis]).collect();
-                ys.sort_by(f64::total_cmp);
-                ys[(ys.len() - 1) / 20]
-            })?;
+            let heights: Vec<f64> = line.iter().map(|p| p.a()[axis]).collect();
+            let steps: Vec<f64> = (0..n)
+                .map(|i| (line[i] - line[i.saturating_sub(1)]).len())
+                .collect();
+            let (floor, on) = contact_rule(&heights, &steps, fps, ground, height, speed, units);
             let mut active = None;
             let mut intervals = vec![];
             let mut flags = vec![];
-            for i in 0..n {
-                let on = plant
-                    || (line[i].a()[axis] - floor) * units <= height
-                        && (line[i] - line[i.saturating_sub(1)]).len() * fps * units <= speed;
+            for (i, on) in on.into_iter().enumerate() {
+                let on = plant || on;
                 flags.push(J::Bool(on));
                 if on {
                     active.get_or_insert(i);
@@ -429,18 +448,64 @@ pub fn clean(j: &J) -> R<J> {
                 intervals.push(arr([num(start), num(n - 1)]))
             }
             spans[k.as_str()] = arr(intervals);
-            contacts[k.as_str()] = arr(flags)
+            contacts[k.as_str()] = arr(flags);
+            grounds[k.as_str()] = J::Num(floor)
         }
         d["contacts"] = contacts;
-        d["contact_spans"] = spans
+        d["contact_spans"] = spans;
+        // ground per point: the request's `ground`, else the 5th percentile of that point's up coordinate
+        d["contact_ground"] = grounds;
+        d["contact_ground_rule"] = st(if j["ground"] == J::Null {
+            "point_height_p5"
+        } else {
+            "request.ground"
+        })
     }
     for (k, v) in tracks {
         d["joints"][k.as_str()] = arr(v.into_iter().map(|v| nums(v.a())))
     }
     Ok(d)
 }
+/// Contact rule of contact-detect and sample, per point: in contact where the point lies within
+/// `height` of the floor and moves at most `speed` (heights and per-frame steps times `units` are
+/// metres); floor = `ground`, else the 5th percentile of `heights`. Returns (floor, flags).
+fn contact_rule(
+    heights: &[f64],
+    steps: &[f64],
+    fps: f64,
+    ground: Option<f64>,
+    height: f64,
+    speed: f64,
+    units: f64,
+) -> (f64, Vec<bool>) {
+    let floor = ground.unwrap_or_else(|| {
+        let mut ys = heights.to_vec();
+        ys.sort_by(f64::total_cmp);
+        ys[(ys.len() - 1) / 20]
+    });
+    let flags = heights
+        .iter()
+        .zip(steps)
+        .map(|(&h, &s)| (h - floor) * units <= height && s * fps * units <= speed)
+        .collect();
+    (floor, flags)
+}
+
+/// `contact_rule` on heights and steps in metres (`steps_m[i]`: metres moved over the frame
+/// interval ending at sample i).
+pub(crate) fn contact_spans(
+    heights: &[f64],
+    steps_m: &[f64],
+    fps: f64,
+    ground: Option<f64>,
+    height: f64,
+    speed: f64,
+) -> (f64, Vec<bool>) {
+    contact_rule(heights, steps_m, fps, ground, height, speed, 1.)
+}
+
 pub fn timing(j: &J) -> R<J> {
-    let d = doc(j, "timing")?;
+    let d = crate::input_doc(j, "timing")?;
     let fps = rate(&j["fps"], 30.)?;
     let tell = d["tell_s"].f()?;
     let hit = d["hit_s"].f()?;
@@ -493,9 +558,13 @@ pub fn root(m: &Model, j: &J) -> R<J> {
     let id = m.id(j["bone"].s()?)?;
     let base = m.world(&clip.pose(m, 0.))[id].1;
     let count = (clip.duration * fps).round() as usize + 1;
-    if count > 36001 || count * m.names.len() > 1_000_000 {
-        return fail("root clip exceeds pose budget");
-    }
+    // per frame: the sampled pose and its export copy, plus one world_displacement row
+    crate::dynamics::check_track_size(
+        "root-motion frames",
+        count as f64,
+        m.names.len() * 2 * std::mem::size_of::<Tr>() + 256,
+        "lower fps",
+    )?;
     let mode = j["mode"].s()?;
     if !["in_place", "extract", "keep"].contains(&mode) {
         return fail("root mode must be in_place, extract or keep");

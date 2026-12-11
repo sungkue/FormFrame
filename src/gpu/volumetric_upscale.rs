@@ -1,6 +1,6 @@
 //! Reduced-resolution volumetric targets + depth-aware joint bilateral upsample.
 //!
-//! `begin` min/max-checkerboard downsamples the full-res depth into the low-res depth attachment,
+//! `begin` nearest/farthest-checkerboard downsamples the full-res depth into the low-res depth attachment,
 //! volumetric passes draw into the low-res RGBA16F target, and `composite` upsamples it over the
 //! full-res image with depth-weighted taps so silhouettes get no bright halo.
 use super::gl::*;
@@ -14,33 +14,43 @@ pub fn reduced_size(w: usize, h: usize, scale: f32) -> (usize, usize) {
     )
 }
 
-/// Depth source description for the downsample / upsample shaders (hardware depth texture).
+/// Depth source description for the downsample / upsample shaders (hardware depth texture in
+/// the scene convention `Gl::depth_mode`).
 #[derive(Clone, Copy, Debug)]
 pub struct DepthSource {
     pub tex: GLuint,
     pub w: usize,
     pub h: usize,
+    /// Projection near (`u_view_near`).
     pub near: f32,
-    pub far: f32,
     pub ortho: bool,
 }
 
 #[cfg(test)]
-/// CPU mirror of the downsample shader: min depth on even (x+y) texels, max on odd ones.
-pub(crate) fn checkerboard_pick(x: usize, y: usize, quad: [f32; 4]) -> f32 {
+/// View depth the upsample gives empty (sky) texels, farther than any geometry (UP_FS literal).
+const SKY_Z: f32 = 1e20;
+
+#[cfg(test)]
+/// CPU mirror of the downsample shader: nearest depth on even (x+y) texels, farthest on odd ones.
+pub(crate) fn checkerboard_pick(x: usize, y: usize, quad: [f32; 4], mode: DepthMode) -> f32 {
     let lo = quad.iter().copied().fold(f32::INFINITY, f32::min);
     let hi = quad.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if (x + y) & 1 == 0 { lo } else { hi }
+    let (nearest, farthest) = match mode {
+        DepthMode::ReversedZ => (hi, lo),
+        DepthMode::StandardInfinite => (lo, hi),
+    };
+    if (x + y) & 1 == 0 { nearest } else { farthest }
 }
 
 #[cfg(test)]
-/// CPU mirror of the shader `linearize`: hardware depth in 0..1 to view-space distance.
-pub(crate) fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
-    if ortho {
-        return d;
+/// CPU mirror of the shader `linearize`: window depth to view-space distance (ortho: 0..1 span).
+pub(crate) fn linearize_depth(d: f32, near: f32, ortho: bool, mode: DepthMode) -> f32 {
+    match (ortho, mode) {
+        (true, DepthMode::ReversedZ) => 1.0 - d,
+        (true, DepthMode::StandardInfinite) => d,
+        _ if f64::from(d) == mode.clear() => SKY_Z,
+        _ => mode.view_z(d, near),
     }
-    let z_ndc = d * 2.0 - 1.0;
-    2.0 * near * far / (far + near - z_ndc * (far - near))
 }
 
 #[cfg(test)]
@@ -93,7 +103,9 @@ void main() {
     float d = texelFetch(u_depth, min(o + ivec2(1, 1), hi), 0).r;
     float lo = min(min(a, b), min(c, d));
     float mx = max(max(a, b), max(c, d));
-    gl_FragDepth = (((lp.x + lp.y) & 1) == 0) ? lo : mx;
+    // nearest on even texels in both conventions (reversed Z: larger is nearer)
+    bool nearest = (((lp.x + lp.y) & 1) == 0) == (FF_DEPTH_EMPTY > 0.5);
+    gl_FragDepth = nearest ? lo : mx;
 }
 ";
 
@@ -107,14 +119,14 @@ uniform vec2 u_low_size_f;
 #define u_low_size ivec2(u_low_size_f)
 uniform vec2 u_depth_size_f;
 #define u_depth_size ivec2(u_depth_size_f)
-uniform vec2 u_near_far;
+uniform float u_near;
 uniform int u_ortho;
 uniform float u_sigma_rel;
 out vec4 frag;
 float linearize(float d) {
-    if (u_ortho != 0) return d;
-    float zn = d * 2.0 - 1.0;
-    return 2.0 * u_near_far.x * u_near_far.y / (u_near_far.y + u_near_far.x - zn * (u_near_far.y - u_near_far.x));
+    if (u_ortho != 0) return ff_ortho_nz(d);
+    if (d == FF_DEPTH_EMPTY) return 1e20; // SKY_Z
+    return ff_view_z(d, u_near);
 }
 void main() {
     vec2 pos = gl_FragCoord.xy * vec2(u_low_size) / vec2(u_full_size) - 0.5;
@@ -212,7 +224,7 @@ impl VolumetricTargets {
         let color_tex = new_tex(gl, GL_RGBA16F, low_w, low_h, GL_RGBA, GL_LINEAR);
         let depth_tex = new_tex(
             gl,
-            GL_DEPTH_COMPONENT24,
+            GL_DEPTH_COMPONENT32F,
             low_w,
             low_h,
             GL_DEPTH_COMPONENT,
@@ -232,14 +244,15 @@ impl VolumetricTargets {
             cleanup(gl);
             return Err(format!("volumetric low-res FBO incomplete: {e}"));
         }
-        let down_prog = match gl.compile_program(VS, DOWN_FS) {
+        let mode = gl.depth_mode();
+        let down_prog = match gl.compile_program(VS, &super::with_depth_glsl(DOWN_FS, mode)) {
             Ok(p) => p,
             Err(e) => {
                 cleanup(gl);
                 return Err(e);
             }
         };
-        let up_prog = match gl.compile_program(VS, UP_FS) {
+        let up_prog = match gl.compile_program(VS, &super::with_depth_glsl(UP_FS, mode)) {
             Ok(p) => p,
             Err(e) => {
                 cleanup(gl);
@@ -273,7 +286,7 @@ impl VolumetricTargets {
         gl.depth_mask(true);
         gl.color_mask(true, true, true, true);
         gl.clear_color(0.0, 0.0, 0.0, 0.0);
-        gl.clear_depth(1.0);
+        gl.clear_depth(gl.depth_mode().clear());
         gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         gl.enable(GL_DEPTH_TEST);
@@ -320,7 +333,7 @@ impl VolumetricTargets {
         gl.u2f(p, "u_full_size_f", [self.full_w as f32, self.full_h as f32]);
         gl.u2f(p, "u_low_size_f", [self.low_w as f32, self.low_h as f32]);
         gl.u2f(p, "u_depth_size_f", [depth.w as f32, depth.h as f32]);
-        gl.u2f(p, "u_near_far", [depth.near, depth.far]);
+        gl.u1f(p, "u_near", depth.near);
         gl.u1i(p, "u_ortho", depth.ortho as i32);
         gl.u1f(p, "u_sigma_rel", self.sigma_rel);
         gl.bind_vao(empty_vao);
@@ -352,19 +365,41 @@ mod tests {
     }
 
     #[test]
-    fn checkerboard_parity() {
-        let q = [0.4, 0.1, 0.9, 0.5];
-        assert_eq!(checkerboard_pick(0, 0, q), 0.1);
-        assert_eq!(checkerboard_pick(1, 1, q), 0.1);
-        assert_eq!(checkerboard_pick(1, 0, q), 0.9);
-        assert_eq!(checkerboard_pick(0, 3, q), 0.9);
+    fn checkerboard_keeps_nearest_on_even_texels_in_both_conventions() {
+        for mode in [DepthMode::ReversedZ, DepthMode::StandardInfinite] {
+            let n = 0.1;
+            let q = [4.0, 1.0, 9.0, 5.0].map(|vz| mode.encode(vz, n));
+            let pick = |x, y| linearize_depth(checkerboard_pick(x, y, q, mode), n, false, mode);
+            assert!(
+                (pick(0, 0) - 1.0).abs() < 1e-4 && (pick(1, 1) - 1.0).abs() < 1e-4,
+                "{mode:?}"
+            );
+            assert!(
+                (pick(1, 0) - 9.0).abs() < 1e-3 && (pick(0, 3) - 9.0).abs() < 1e-3,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
     fn linearize_endpoints() {
-        assert!((linearize_depth(0.0, 0.1, 100.0, false) - 0.1).abs() < 1e-5);
-        assert!((linearize_depth(1.0, 0.1, 100.0, false) - 100.0).abs() < 1e-2);
-        assert_eq!(linearize_depth(0.3, 0.1, 100.0, true), 0.3);
+        for mode in [DepthMode::ReversedZ, DepthMode::StandardInfinite] {
+            let n = 0.1;
+            // standard Z keeps ~2^-24 absolute window precision, so its far view depths are coarse
+            let far: &[f32] = match mode {
+                DepthMode::ReversedZ => &[1e6, 1e9],
+                DepthMode::StandardInfinite => &[],
+            };
+            for &vz in [0.1f32, 3.0, 1e3].iter().chain(far) {
+                let z = linearize_depth(mode.encode(vz, n), n, false, mode);
+                assert!((z - vz).abs() <= vz * 2e-3, "{mode:?} {vz} -> {z}");
+            }
+            assert_eq!(linearize_depth(mode.clear() as f32, n, false, mode), SKY_Z);
+            // ortho: 0 at near .. 1 at the far span; empty reads as the far span
+            assert!((linearize_depth(mode.clear() as f32, n, true, mode) - 1.0).abs() < 1e-6);
+        }
+        assert!((linearize_depth(0.3, 0.1, true, DepthMode::StandardInfinite) - 0.3).abs() < 1e-6);
+        assert!((linearize_depth(0.3, 0.1, true, DepthMode::ReversedZ) - 0.7).abs() < 1e-6);
     }
 
     #[test]

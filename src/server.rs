@@ -1,4 +1,5 @@
 use super::*;
+use crate::jobs::{Lane, PerLane};
 #[cfg(any(unix, test))]
 use std::fs;
 #[cfg(windows)]
@@ -259,11 +260,30 @@ pub fn print_response(j: &J, res: J) -> R<()> {
                 / 1e6
         );
     }
-    println!("{}", res.dump());
+    println!("{}", res.reply_text());
     if res["error"] != J::Null {
         std::process::exit(1);
     }
     Ok(())
+}
+/// Numbers for a file read back by another op (`events_out`): every number parses back to its own
+/// value (1500000.125, 11/30 as 0.36666666666666664), except a non-integer that is exactly an f32
+/// and that 10 significant digits do not hold, which prints as that f32's shortest form
+/// (2.2199999690055847 -> 2.22); -0 prints as 0. Replies print with `J::reply_text`.
+pub(crate) fn shaped(j: &J) -> J {
+    match j {
+        J::Num(x) if *x == 0. => J::Num(0.),
+        J::Num(x)
+            if x.fract() != 0.
+                && (*x as f32) as f64 == *x
+                && format!("{x:.9e}").parse::<f64>().ok() != Some(*x) =>
+        {
+            J::Num((*x as f32).to_string().parse().unwrap_or(*x))
+        }
+        J::Arr(a) => J::Arr(a.iter().map(shaped).collect()),
+        J::Obj(o) => J::Obj(o.iter().map(|(k, v)| (k.clone(), shaped(v))).collect()),
+        other => other.clone(),
+    }
 }
 struct CacheEntry {
     path: PathBuf,
@@ -273,48 +293,51 @@ struct CacheEntry {
     last_used: std::time::Instant,
     model: Arc<model::Model>,
 }
+/// Parsed models, least recently used at the front; capped by entries and by `CacheBudget::models`.
 struct Cache {
     entries: Mutex<std::collections::VecDeque<CacheEntry>>,
     capacity: usize,
     budget: usize,
+    evictions: std::sync::atomic::AtomicU64,
 }
 impl Cache {
     fn new(threads: usize) -> Self {
         Self {
             entries: Default::default(),
             capacity: threads.clamp(6, 128),
-            budget: if threads <= 2 {
-                256 << 20
-            } else {
-                (system::mem_budget_bytes() / 2).clamp(256 << 20, 4usize << 30)
-            },
+            budget: system::cache_budget().models,
+            evictions: Default::default(),
         }
+    }
+
+    /// The cached model of canonical `p` when the file and its external buffers are unchanged;
+    /// a hit becomes the most recently used entry.
+    fn hit(&self, p: &Path, modified: SystemTime, len: u64) -> Option<Arc<model::Model>> {
+        let model = {
+            let mut entries = self.entries.lock().unwrap();
+            let i = entries
+                .iter()
+                .position(|e| e.path == p && e.modified == modified && e.len == len)?;
+            let mut entry = entries.remove(i).unwrap();
+            entry.last_used = std::time::Instant::now();
+            let model = entry.model.clone();
+            entries.push_back(entry);
+            model
+        };
+        model
+            .deps
+            .iter()
+            .all(|(dp, dt, dn)| {
+                dp.metadata()
+                    .is_ok_and(|s| s.len() == *dn && s.modified().ok() == Some(*dt))
+            })
+            .then_some(model)
     }
 
     fn peek(&self, p: &Path) -> Option<Arc<model::Model>> {
         let p = p.canonicalize().ok()?;
         let meta = p.metadata().ok()?;
-        let time = meta.modified().ok()?;
-        let now = std::time::Instant::now();
-        let hit = {
-            let mut entries = self.entries.lock().unwrap();
-            entries
-                .iter()
-                .position(|e| e.path == p && e.modified == time && e.len == meta.len())
-                .map(|i| {
-                    let mut entry = entries.remove(i).unwrap();
-                    entry.last_used = now;
-                    let model = entry.model.clone();
-                    entries.push_back(entry);
-                    model
-                })
-        };
-        hit.filter(|model| {
-            model.deps.iter().all(|(dp, dt, dn)| {
-                dp.metadata()
-                    .is_ok_and(|s| s.len() == *dn && s.modified().ok() == Some(*dt))
-            })
-        })
+        self.hit(&p, meta.modified().ok()?, meta.len())
     }
 
     fn get(&self, p: &Path) -> R<Arc<model::Model>> {
@@ -326,41 +349,28 @@ impl Cache {
         p: &Path,
         load: impl FnOnce(&Path) -> R<model::Model>,
     ) -> R<Arc<model::Model>> {
-        let p = p.canonicalize()?;
+        let p = p
+            .canonicalize()
+            .map_err(|e| format!("cannot open {}: {e}", p.display()))?;
         let meta = p.metadata()?;
         let time = meta.modified()?;
-        let now = std::time::Instant::now();
-        let hit = {
-            let mut entries = self.entries.lock().unwrap();
-            entries
-                .iter()
-                .position(|e| e.path == p && e.modified == time && e.len == meta.len())
-                .map(|i| {
-                    let mut entry = entries.remove(i).unwrap();
-                    entry.last_used = now;
-                    let model = entry.model.clone();
-                    entries.push_back(entry);
-                    model
-                })
-        };
-        if let Some(model) = hit
-            && model.deps.iter().all(|(p, t, n)| {
-                p.metadata()
-                    .is_ok_and(|s| s.len() == *n && s.modified().ok() == Some(*t))
-            })
-        {
+        if let Some(model) = self.hit(&p, time, meta.len()) {
             return Ok(model);
         }
+        let start = std::time::Instant::now();
         let model = Arc::new(load(&p)?);
+        system::stage_ms("model_load", start);
         let size = model.footprint();
         if size <= self.budget {
             let mut entries = self.entries.lock().unwrap();
+            let before = entries.len();
             entries.retain(|e| e.path != p);
             while entries.len() >= self.capacity
                 || size + entries.iter().map(|e| e.size).sum::<usize>() > self.budget
             {
                 entries.pop_front();
             }
+            self.evicted(before - entries.len());
             entries.push_back(CacheEntry {
                 path: p,
                 modified: time,
@@ -377,26 +387,45 @@ impl Cache {
         let mut entries = self.entries.lock().unwrap();
         let before = entries.len();
         entries.retain(|e| e.last_used.elapsed() < ttl);
-        before - entries.len()
+        self.evicted(before - entries.len())
     }
 
     fn invalidate(&self, p: &Path) {
         if let Ok(canon) = p.canonicalize() {
             let mut entries = self.entries.lock().unwrap();
+            let before = entries.len();
             entries.retain(|e| e.path != canon);
+            self.evicted(before - entries.len());
+        }
+    }
+
+    fn evicted(&self, n: usize) -> usize {
+        self.evictions
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    fn usage(&self) -> system::CacheUsage {
+        let entries = self.entries.lock().unwrap();
+        system::CacheUsage {
+            bytes: entries.iter().map(|e| e.size).sum(),
+            entries: entries.len(),
+            evictions: self.evictions.load(std::sync::atomic::Ordering::Relaxed),
+            budget: self.budget,
         }
     }
 }
+/// `max` permits per lane: a light request waits only for other light requests.
 struct Slots {
-    used: Mutex<usize>,
+    used: Mutex<PerLane<usize>>,
     available: Condvar,
     max: usize,
 }
-struct Permit(Arc<Slots>);
+struct Permit(Arc<Slots>, Lane);
 impl Slots {
     fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
-            used: Mutex::new(0),
+            used: Default::default(),
             available: Condvar::new(),
             max,
         })
@@ -405,22 +434,25 @@ impl Slots {
         let _guard = self.used.lock().unwrap();
         self.available.notify_all();
     }
-    fn take(self: &Arc<Self>) -> R<Permit> {
-        let mut n = self
+    fn take(self: &Arc<Self>, lane: Lane) -> R<Permit> {
+        let start = std::time::Instant::now();
+        let mut used = self
             .available
             .wait_while(self.used.lock().unwrap(), |v| {
-                *v >= self.max && system::check_canceled().is_ok()
+                *v.of(lane) >= self.max && system::check_canceled().is_ok()
             })
             .unwrap();
+        system::waited(system::Wait::Queue, start.elapsed());
         system::check_canceled()?;
-        *n += 1;
-        Ok(Permit(self.clone()))
+        *used.of_mut(lane) += 1;
+        Ok(Permit(self.clone(), lane))
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        *self.0.used.lock().unwrap() -= 1;
-        self.0.available.notify_one()
+        *self.0.used.lock().unwrap().of_mut(self.1) -= 1;
+        // waiters of both lanes share the condvar, so one wakeup could reach the wrong lane
+        self.0.available.notify_all()
     }
 }
 #[derive(Clone)]
@@ -452,7 +484,12 @@ impl Runtime {
             .map(|d| &d.exec);
         let batch = matches!(exec, Some(crate::ops::Exec::Batch));
         if matches!(exec, Some(crate::ops::Exec::JobControl)) {
-            let result = self.jobs.control(j);
+            let mut result = self.jobs.control(j);
+            if op == "job-list"
+                && let Ok(list) = &mut result
+            {
+                list["cache"] = self.cache_metrics(true);
+            }
             if op == "job-cancel" {
                 self.slots.wake();
                 self.compute.wake();
@@ -467,17 +504,14 @@ impl Runtime {
             }
             let runtime = self.clone();
             let job = j.clone();
+            crate::validate::fresh_output(j)?;
             let output = crate::jobs::planned(j)?;
-            if j["dry_run"] != J::Bool(true)
-                && output.s().is_ok_and(|p| Path::new(p).exists())
-                && !(op == "shot" && j["format"].s().ok() == Some("png_seq"))
-                && !(op == "undo" && j["in_place"] == J::Bool(true))
-            {
-                return fail("output already exists");
-            }
-            return self.jobs.enqueue(op, output, job.footprint(), move || {
-                runtime.execute(&job, batch)
-            });
+            let lane = crate::jobs::lane(j);
+            return self
+                .jobs
+                .enqueue(op, lane, output, job.footprint(), move || {
+                    runtime.execute(&job, batch)
+                });
         }
         self.execute(j, batch)
     }
@@ -485,7 +519,7 @@ impl Runtime {
         if batch {
             // Coordinators wait for leaf permits, so they need a separate limit.
             let _batch = (j["dry_run"] != J::Bool(true))
-                .then(|| self.batches.take())
+                .then(|| self.batches.take(crate::jobs::lane(j)))
                 .transpose()?;
             let result = crate::batch::execute(j, self)?;
             if j["async"] == J::Bool(true)
@@ -497,6 +531,33 @@ impl Runtime {
         } else {
             self.evaluate(j, false)
         }
+    }
+    /// Size, entry count and evictions of the model and GPU-resident caches kept between requests
+    /// (`metrics.cache` of every reply); with `daemon` also each byte budget and the job history,
+    /// which do not change from job to job (`result.cache` of `job-list`). A field that is 0 is
+    /// left out.
+    fn cache_metrics(&self, daemon: bool) -> J {
+        let mut out = obj([]);
+        for (name, u) in [
+            ("model", self.cache.usage()),
+            ("gpu_resident", crate::gpu::resident_cache::usage()),
+            ("job_history", self.jobs.usage()),
+        ] {
+            if !daemon && name == "job_history" {
+                continue;
+            }
+            for (field, n) in [
+                ("bytes", u.bytes as f64),
+                ("entries", u.entries as f64),
+                ("evictions", u.evictions as f64),
+                ("budget_bytes", if daemon { u.budget as f64 } else { 0. }),
+            ] {
+                if n != 0. {
+                    out[&format!("{name}_{field}")] = J::Num(n);
+                }
+            }
+        }
+        out
     }
     pub(crate) fn score(&self, job: &J) -> R<J> {
         let m = self.cache.get(Path::new(job["model"].s()?))?;
@@ -518,13 +579,14 @@ impl Runtime {
             J::Bool(b) => Some(*b),
             _ => None,
         };
+        let roles = &job["rig_roles"];
         if let Some(m) = self.cache.peek(src_path) {
             return if deep == Some(false) {
-                m.inspect_lightweight(compact)
+                m.inspect_lightweight(compact, roles)
             } else if compact {
-                m.compact()
+                m.compact(roles)
             } else {
-                m.inspect()
+                m.inspect(roles)
             };
         }
         let use_fast = match deep {
@@ -533,37 +595,78 @@ impl Runtime {
             None => model::Model::inspect_should_fast_path(src_path)?,
         };
         if use_fast {
-            return model::Model::inspect_fast(src_path, compact);
+            return model::Model::inspect_fast(src_path, compact, roles);
         }
         let m = self.cache.get(src_path)?;
-        if compact { m.compact() } else { m.inspect() }
+        if compact {
+            m.compact(roles)
+        } else {
+            m.inspect(roles)
+        }
     }
     pub fn evaluate(&self, job: &J, in_batch: bool) -> R<J> {
         system::check_canceled()?;
         crate::validate(job)?;
         let kind = job["op"].s()?;
         let op = crate::ops::lookup(kind).ok_or("unknown op")?;
+        let dry = job["dry_run"] == J::Bool(true);
+        let load = |p: &Path| self.cache.get(p);
+        // Time expressions, marks and position binds become the plain values the op reads, before
+        // any check reads them. A batch sends a dry step here only once all its inputs exist.
+        let bound = if matches!(op, crate::ops::Op::Builtin(_)) {
+            let start = std::time::Instant::now();
+            let bound = crate::bind::resolve(job, crate::bind::Mode::Full, &load)?;
+            system::stage_ms("bind", start);
+            bound
+        } else {
+            None
+        };
+        // `checked`: the plan's copy with 0 where a value waits for an earlier step
+        let (job, checked, marks) = match &bound {
+            Some((resolved, copy, marks)) => {
+                let checked = copy.as_ref().unwrap_or(resolved);
+                // `validate` left the op checks of a request with expressions to the plain values
+                crate::validate::op_check(checked)?;
+                (resolved, checked, marks.as_ref())
+            }
+            None => (job, job, None),
+        };
+        // a leaf shot dry run with trajectory_out or frames_report simulates motion and camera:
+        // compute, no render
+        let dry_trajectory = dry
+            && kind == "shot"
+            && (job["trajectory_out"] != J::Null
+                || matches!(job["frames_report"], J::Bool(true) | J::Obj(_)));
         let uses_render_slot = (op.meta().uses_render_slot
             || (kind == "score" && job["video"] != J::Null))
-            && !(kind == "shot" && crate::shot::tracks_only(job));
+            && !(kind == "shot" && (crate::shot::tracks_only(job) || dry));
         let def = op.def();
-        let dry = job["dry_run"] == J::Bool(true);
-        let fast = dry || def.is_some_and(|d| d.fast);
+        use crate::ops::Exec;
+        // every op names the missing field before any work
+        crate::validate::inputs(checked, &Default::default())?;
+        crate::validate::pre_run(checked)?;
+        // a batch owns its step outputs (receipts, cached versions); its dry run must not refuse them
+        if !in_batch {
+            crate::validate::fresh_output(job)?;
+        }
+        let fast = (dry && !dry_trajectory) || def.is_some_and(|d| d.fast);
+        // slots here and the GPU lease further down read the same lane
+        let lane = crate::jobs::lane(job);
+        let _lane = crate::jobs::enter_lane(lane);
         let _permit = if fast {
             None
         } else if uses_render_slot {
-            Some(self.slots.take()?)
+            Some(self.slots.take(lane)?)
         } else {
-            Some(self.compute.take()?)
+            Some(self.compute.take(lane)?)
         };
         let _work = (!fast).then(crate::parallel::enter_job);
-        use crate::ops::Exec;
         if dry {
-            crate::validate::inputs(job, &Default::default())?;
             let mut plan = obj([("status", st("planned")), ("op", st(kind))]);
             let data = match def.map(|d| &d.exec) {
                 Some(Exec::Job { run, preview: true }) => Some(run(job)?),
                 Some(Exec::Runtime { run, preview: true }) => Some(run(self, job)?),
+                Some(Exec::Loader(run)) if dry_trajectory => Some(run(job, &load)?),
                 Some(Exec::Model(spec))
                     if spec.preview
                         && (spec.analysis_mode.is_none() || spec.is_analysis(&job["mode"])) =>
@@ -574,9 +677,21 @@ impl Runtime {
                 _ => None,
             };
             if let Some(data) = data {
+                // one list to read before running: the preview's (result-shaped, so it keeps its
+                // own for batch) ahead of the cost lines attached next
+                if let Ok(lines) = data["warnings"].items()
+                    && !lines.is_empty()
+                {
+                    plan["warnings"] = arr(lines.iter().cloned());
+                }
                 plan["preview"] = data
             }
-
+            if let Some(table) = marks {
+                plan["marks"] = table.clone();
+            }
+            crate::cost::attach(&mut plan, crate::cost::estimate(job));
+            // extension costs merge into the core cost object, so they come after it
+            crate::ext::merge_hook_costs(job, &mut plan)?;
             return Ok(plan);
         }
         let def = match op {
@@ -593,7 +708,6 @@ impl Runtime {
         } else {
             None
         };
-        let load = |p: &Path| self.cache.get(p);
         let mut result = match &def.exec {
             Exec::Job { run, .. } => run(job)?,
             Exec::Loader(run) => run(job, &load)?,
@@ -654,6 +768,12 @@ impl Runtime {
                 res
             }
         };
+        // replaces the op's default clip-event rows
+        if let Some(table) = marks
+            && let J::Obj(fields) = &mut result
+        {
+            fields.insert("marks".into(), table.clone());
+        }
         if let Some(p) = score_path {
             let output = Path::new(job["output"].s()?);
             let scored = (|| -> R<()> {
@@ -684,47 +804,104 @@ impl Runtime {
         Ok(result)
     }
 }
+/// The reply to a `--standalone` request: printed once by its caller, no log line.
 pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
+    reply(j, runtime, sync_warn_s).0
+}
+/// The reply to `j` and, for a synchronous request, its finished record, off the job list until
+/// `undelivered` puts it back. The serve loop logs it as JSONL lines on stderr (`system::log_line`).
+fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::Finished>) {
     let op = j["op"].s().unwrap_or("?");
     let job_control = crate::ops::lookup(op)
         .and_then(|o| o.def())
         .is_some_and(|d| matches!(d.exec, crate::ops::Exec::JobControl));
     let synchronous = !job_control && j["async"] != J::Bool(true);
+    // dry runs and job control get none: a plan carries its own cost
+    let estimated = if job_control || j["dry_run"] == J::Bool(true) {
+        J::Null
+    } else {
+        crate::jobs::cost_plan(j).map_or(J::Null, |p| p["warnings"].clone())
+    };
+    let tracked = synchronous
+        .then(|| {
+            runtime
+                .jobs
+                .track(op, crate::jobs::planned(j).unwrap_or(J::Null))
+        })
+        .flatten();
+    if let Some(t) = &tracked
+        && estimated != J::Null
+    {
+        // before the run: the caller of a synchronous request sees nothing until it ends
+        t.note("metrics", obj([("warnings", estimated.clone())]));
+        system::log_line(&obj([
+            ("op", st(op)),
+            ("job_id", t.job_id()),
+            ("status", st("running")),
+            ("warnings", estimated.clone()),
+        ]));
+    }
     system::begin(synchronous);
-    let result = runtime.submit(j);
+    // untracked (a full registry) keeps the context of whatever runs it
+    let context = tracked
+        .as_ref()
+        .map(|t| t.context())
+        .or_else(system::context);
+    let result = system::with_context(context, || runtime.submit(j));
+    let adjusted = system::take_adjusted();
     let mut metrics = system::end();
     let mut response = obj([]);
     match result {
         Ok(v) => response["result"] = v,
+        // Each error message carries its own fix; there is no catch-all hint.
         Err(e) => {
+            if let Some(p) = e.downcast_ref::<crate::batch::PlanErrors>() {
+                response["result"] = p.plan.clone();
+            }
             response["error"] = st(&e.to_string());
-            response["hint"] = st(
-                "Check the named field, file or index against tool describe and inspect; use a new version for changed outputs.",
-            );
             if let Some(he) = e.downcast_ref::<crate::HintError>() {
-                response["error"] = st(&he.error);
                 response["hint"] = st(&he.hint);
             }
         }
     }
-    let mut log = obj([("op", st(op)), ("error", response["error"].clone())]);
+    // an async submit returns at once, so its caller reads the estimate before the job runs
+    if !synchronous && let Ok(warnings) = estimated.items() {
+        for w in warnings {
+            metrics["warnings"]
+                .push(w.clone())
+                .expect("metrics warnings array");
+        }
+    }
+    let cache = runtime.cache_metrics(false);
+    if !job_control && cache != obj([]) {
+        metrics["cache"] = cache;
+    }
+    if metrics["warnings"] == arr([])
+        && let J::Obj(m) = &mut metrics
+    {
+        m.remove("warnings");
+    }
+    let mut line = obj([
+        ("op", st(op)),
+        ("error", response["error"].clone()),
+        ("metrics", metrics.clone()),
+    ]);
+    // the reply carries wall_s; the log names a request that held its caller this long
     if synchronous
         && sync_warn_s > 0.0
         && let Ok(wall) = metrics["wall_s"].f()
         && wall >= sync_warn_s
     {
-        let warning = st(&format!(
-            "long synchronous request held pipe for {wall:.2}s; consider async: true or batch"
-        ));
-        metrics["warnings"]
-            .push(warning.clone())
-            .expect("metrics warnings array");
-        log["warning"] = warning;
+        line["warning"] = st(&format!("synchronous request took {wall:.2}s"));
     }
-    log["metrics"] = metrics.clone();
-    eprintln!("{}", log.dump());
+    system::log_line(&line);
     response["metrics"] = metrics;
-    response
+    // beside `result` only: a failed request replies `{error, metrics}`
+    if response["error"] == J::Null && !adjusted.is_empty() {
+        response["adjusted"] = arr(adjusted);
+    }
+    let finished = tracked.map(|t| t.finish(&response));
+    (response, finished)
 }
 pub fn serve(
     threads: usize,
@@ -753,16 +930,12 @@ pub fn serve(
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|s| s.is_finite())
-        .unwrap_or(10.0);
+        .unwrap_or(crate::cost::HEAVY_S);
     let connections = Slots::new(threads.saturating_mul(4).clamp(255, 512));
     let runtime = Runtime::new(threads, renders);
-    let cache_ttl_s = std::env::var("FORMFRAME_CACHE_TTL_S")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(1800);
-    if cache_ttl_s > 0 {
+    let ttl = crate::gpu::resident_cache::cache_ttl();
+    if !ttl.is_zero() {
         let cache = runtime.cache.clone();
-        let ttl = std::time::Duration::from_secs(cache_ttl_s);
         let interval = ttl.min(std::time::Duration::from_secs(30));
         let _ = std::thread::Builder::new()
             .name("idle-cache-reaper".into())
@@ -786,6 +959,19 @@ pub fn serve(
         name,
         crate::system::job_cpu_cap()
     );
+    system::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
+    // one-time initialisers, so the first shot does not pay for them; a request arriving meanwhile
+    // waits for the same result
+    if system::default_renderer() != "cpu" {
+        let _ = std::thread::Builder::new()
+            .name("warm-up".into())
+            .spawn(|| {
+                let _ = crate::gpu::probe();
+                crate::gpu::resident_cache::resolve_optimal_h264_encoder();
+                #[cfg(windows)]
+                system::warm_gpu_counter();
+            });
+    }
     #[cfg(windows)]
     loop {
         let ok = unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) };
@@ -798,17 +984,22 @@ pub fn serve(
             }
             return Err(error.into());
         }
-        let permit = connections.take()?;
+        // the request is not read yet: every connection counts in one lane
+        let permit = connections.take(Lane::Heavy)?;
         let runtime = runtime.clone();
         std::thread::Builder::new().spawn(move || {
             let _permit = permit;
             let mut f = client;
-            let res = match read_frame(&mut f) {
-                Ok(job) => response(&job, &runtime, sync_warn_s),
-                Err(e) => obj([("error", st(&e.to_string()))]),
+            let (res, finished) = match read_frame(&mut f) {
+                Ok(job) => reply(&job, &runtime, sync_warn_s),
+                Err(e) => (obj([("error", st(&e.to_string()))]), None),
             };
-            if let Err(e) = write_frame(&mut f, &res) {
-                let _ = write_frame(&mut f, &obj([("error", st(&e.to_string()))]));
+            if let Err(e) = write_frame(&mut f, &res)
+                && write_frame(&mut f, &obj([("error", st(&e.to_string()))])).is_err()
+                && let Some(finished) = finished
+            {
+                // the client left (timeout, kill): job-list and job-status keep the reply
+                finished.undelivered();
             }
         })?;
     }
@@ -819,16 +1010,20 @@ pub fn serve(
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let permit = connections.take()?;
+            let permit = connections.take(Lane::Heavy)?;
             let runtime = runtime.clone();
             std::thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                let res = match read_frame(&mut client) {
-                    Ok(job) => response(&job, &runtime, sync_warn_s),
-                    Err(e) => obj([("error", st(&e.to_string()))]),
+                let (res, finished) = match read_frame(&mut client) {
+                    Ok(job) => reply(&job, &runtime, sync_warn_s),
+                    Err(e) => (obj([("error", st(&e.to_string()))]), None),
                 };
-                if let Err(e) = write_frame(&mut client, &res) {
-                    let _ = write_frame(&mut client, &obj([("error", st(&e.to_string()))]));
+                if let Err(e) = write_frame(&mut client, &res)
+                    && write_frame(&mut client, &obj([("error", st(&e.to_string()))])).is_err()
+                    && let Some(finished) = finished
+                {
+                    // the client left (timeout, kill): job-list and job-status keep the reply
+                    finished.undelivered();
                 }
             })?;
         }
@@ -890,6 +1085,92 @@ mod tests {
             );
             Ok(())
         })
+    }
+    #[test]
+    fn a_synchronous_request_is_listed_while_it_runs_and_kept_when_its_reply_is_undelivered()
+    -> R<()> {
+        struct Steps;
+        impl crate::ext::CustomOpHandler for Steps {
+            fn spec(&self) -> crate::ext::CustomOpSpec {
+                crate::ext::CustomOpSpec {
+                    op: "steps",
+                    domain: "pipeline",
+                    summary: "",
+                    schema: parse(br#"{"type":"object","required":["steps"],"additionalProperties":false,"properties":{"op":{},"steps":{"type":"integer"}}}"#).unwrap(),
+                    result_schema: None,
+                    uses_render_slot: false,
+                    batch_product: None,
+                }
+            }
+            fn execute(&self, j: &J) -> R<J> {
+                let steps = j["steps"].u()?;
+                for i in 0..steps {
+                    system::progress(i, steps);
+                    system::check_canceled()?;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(st("ran"))
+            }
+        }
+        let mut reg = crate::ext::ExtensionRegistry::new();
+        reg.register_op(Steps);
+        crate::ext::with_test_registry(reg, || -> R<()> {
+            let rt = Runtime::new(1, 1);
+            let jobs = rt.jobs.clone();
+            let control = move |j: &str| jobs.control(&parse(j.as_bytes()).unwrap());
+            let list = control.clone();
+            // another client: finds the running request with its progress, then cancels it
+            let watcher = std::thread::spawn(move || -> R<J> {
+                loop {
+                    let running = list(r#"{"op":"job-list","status":"running"}"#)?;
+                    if let Some(job) = running["jobs"].items()?.first()
+                        && job["progress"] != J::Null
+                    {
+                        let id = job["job_id"].s()?;
+                        list(&format!(r#"{{"op":"job-cancel","job_id":"{id}"}}"#))?;
+                        return Ok(job.clone());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let long = parse(br#"{"op":"steps","steps":100000}"#)?;
+            let (canceled, finished) = reply(&long, &rt, 0.0);
+            let seen = watcher.join().unwrap()?;
+            assert_eq!(seen["op"], st("steps"));
+            assert_ne!(canceled["error"], J::Null, "{}", canceled.dump());
+            // the reply reached its client: nothing is left listed
+            drop(finished);
+            let all = r#"{"op":"job-list"}"#;
+            assert!(control(all)?["jobs"].items()?.is_empty());
+
+            let (done, finished) = reply(&parse(br#"{"op":"steps","steps":1}"#)?, &rt, 0.0);
+            assert_eq!(done["result"], st("ran"));
+            finished
+                .expect("a synchronous request is tracked")
+                .undelivered();
+            let kept = control(all)?;
+            let job = &kept["jobs"].items()?[0];
+            assert_eq!(job["status"], st("done"));
+            let id = job["job_id"].s()?;
+            let status = control(&format!(r#"{{"op":"job-status","job_id":"{id}"}}"#))?;
+            assert_eq!(status["result"], st("ran"));
+            Ok(())
+        })
+    }
+    #[test]
+    fn printed_numbers_keep_the_precision_they_carry() {
+        let printed = |x: f64| shaped(&J::Num(x)).dump();
+        assert_eq!(printed(2.22f32 as f64), "2.22");
+        assert_eq!(printed((1.0f32 / 3.0) as f64), "0.33333334");
+        assert_eq!(printed(1500000.125), "1500000.125");
+        assert_eq!(printed(1500000.123), "1500000.123");
+        // a time on a frame boundary reads back to the same frame
+        assert_eq!(printed(11.0 / 30.0), "0.36666666666666664");
+        assert_eq!(printed(1.0 / 3.0), "0.3333333333333333");
+        assert_eq!(printed(0.1 + 0.2), "0.30000000000000004");
+        assert_eq!(printed(12345678901234.0), "12345678901234");
+        let nested = parse(br#"{"a":[-0.0,2.5,{"b":-0}]}"#).unwrap();
+        assert_eq!(shaped(&nested).dump(), r#"{"a":[0,2.5,{"b":0}]}"#);
     }
     #[test]
     fn pipe_suffix_validation() {
@@ -957,6 +1238,10 @@ mod tests {
             }
             assert_eq!(cache.evict_expired(std::time::Duration::from_secs(300)), 1);
             assert_eq!(cache.entries.lock().unwrap().len(), 5);
+            // the entry cap, the stale copy of 0.gltf and the idle one
+            let usage = cache.usage();
+            assert_eq!((usage.entries, usage.evictions), (5, 3));
+            assert!(usage.bytes <= usage.budget);
             Ok(())
         })();
         for item in fs::read_dir(&folder)? {

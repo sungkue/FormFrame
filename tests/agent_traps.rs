@@ -1,5 +1,5 @@
-//! CLI traps LLM agents hit: a missing input names its resolved path, a frameless image output is a
-//! still, and lighting guesses list real lighting fields.
+//! CLI traps LLM agents hit: a missing input names its resolved path, a frameless image output is
+//! refused with the field that fixes it, and lighting guesses list real lighting fields.
 mod common;
 
 use common::{
@@ -20,7 +20,7 @@ fn missing_relative_model_names_its_resolved_path() {
     fs::create_dir_all(tmp.path().join("work")).unwrap();
     fs::write(
         tmp.path().join("work/shot1.json"),
-        r#"{"op":"shot","model":"out/village.glb","output":"out/village_shot1.png"}"#,
+        r#"{"op":"shot","model":"out/village.glb","output":"out/village_shot1.png","frame":0}"#,
     )
     .unwrap();
     let out = run_cli(
@@ -47,7 +47,7 @@ fn missing_relative_model_names_its_resolved_path() {
 }
 
 #[test]
-fn frameless_image_output_renders_a_png_still() {
+fn frameless_image_output_is_refused_with_the_frame_fix() {
     let tmp = TempDir::new("trap_still");
     let mut glb = SceneGlbBuilder::new();
     glb.add_box(
@@ -74,13 +74,11 @@ fn frameless_image_output_renders_a_png_still() {
         None,
         Some(tmp.path()),
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let bytes = fs::read(tmp.path().join("still.png")).unwrap();
-    assert_eq!(&bytes[..4], b"\x89PNG");
+    // A shot never guesses a frame: the error names the field that makes one still.
+    assert!(!out.status.success());
+    let error = reply(&out).get("error").as_str().to_owned();
+    assert!(error.contains(r#"add "frame": N"#), "{error}");
+    assert!(!tmp.path().join("still.png").exists());
 }
 
 #[test]

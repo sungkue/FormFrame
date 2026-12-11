@@ -1,11 +1,17 @@
 use crate::render_types::{Environment, Lights, LocalLight, Style};
-use crate::{R, fail, json::*, math::V, model::Model};
+use crate::{
+    R, fail,
+    json::*,
+    keys::{Track, mix},
+    math::V,
+    model::Model,
+};
 mod procedural;
 pub(crate) use procedural::{
-    CustomBlend, CustomShaderSpec, CustomUniformVal, GpuFinishDesc, fbm,
-    validate_custom_uniform_name,
+    CustomBlend, CustomShaderSpec, CustomUniformVal, ErosionNoise, GpuFinishDesc, erosion_field,
+    fbm, material_presets, shader_defaults, validate_custom_uniform_name,
 };
-use procedural::{Finish, Rule};
+use procedural::{ErosionSrc, Finish, Rule};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -17,6 +23,9 @@ pub(crate) fn decode_rgba(bytes: &[u8], limit: usize) -> R<(usize, usize, Vec<u8
     Ok((tex.w, tex.h, tex.rgba))
 }
 
+/// `texture_max` when the request leaves it out: the longest side in px a decoded texture keeps.
+pub(crate) const TEXTURE_MAX: usize = 512;
+
 pub(crate) struct Texture {
     w: usize,
     h: usize,
@@ -25,6 +34,13 @@ pub(crate) struct Texture {
 impl Texture {
     pub(crate) fn dims_rgba(&self) -> (usize, usize, &[u8]) {
         (self.w, self.h, &self.rgba)
+    }
+    /// Lists `texture_max` in the response once when a PNG or JPEG source is larger than `limit` on
+    /// either side (other formats decode through ffmpeg and are not probed).
+    fn note_downsized(bytes: &[u8], limit: usize, got: &J) {
+        if crate::img_decode::probe_image_header(bytes).is_some_and(|(_, w, h)| w.max(h) > limit) {
+            crate::system::adjusted("texture_max", got.clone(), num(limit), "texture_downsized");
+        }
     }
 }
 impl Texture {
@@ -125,7 +141,8 @@ struct Map {
 #[derive(Clone)]
 struct Paint {
     finish: Option<Finish>,
-    blend: bool,
+    /// glTF `alphaMode` is `BLEND`.
+    alpha_blend: bool,
     unlit: bool,
     factor: [f64; 4],
     legacy: [f64; 4],
@@ -139,6 +156,8 @@ struct Paint {
     scale: f64,
     strength: f64,
     erosion_image: Option<usize>,
+    /// The field `erosion_image` was baked from (`erosion_noise`).
+    erosion_noise: Option<ErosionNoise>,
     erosion: f64,
     erosion_softness: f64,
     edge_color: Option<[f64; 3]>,
@@ -181,198 +200,185 @@ impl Default for FrameMatMod {
     }
 }
 
-#[derive(Clone)]
-struct MatKeyState {
-    frame: usize,
-    curve: J,
-    visible: bool,
-    opacity: f64,
-    alpha_cutoff: Option<f64>,
-    uv_offset: [f64; 2],
-    uv_scale: [f64; 2],
-    color: Option<[f64; 3]>,
-    emissive: Option<[f64; 3]>,
-    erosion: Option<f64>,
-    uniforms: BTreeMap<String, CustomUniformVal>,
+/// One `material_keys` state, the same for both forms. `None`: no key up to here sets the field (the
+/// material's own value). Routing, decided here once: color, emissive and roughness drive the material
+/// factors (`shot_world::WorldFx` paint patch: CPU, GPU, trigger blends, state_out); the other fields
+/// drive the per-frame shading mod (`MaterialKeys` → `FrameMatMod`).
+#[derive(Clone, Default)]
+pub(crate) struct MatKey {
+    pub visible: Option<bool>,
+    pub opacity: Option<f64>,
+    pub alpha_cutoff: Option<f64>,
+    pub uv_offset: Option<[f64; 2]>,
+    pub uv_scale: Option<[f64; 2]>,
+    pub color: Option<[f64; 3]>,
+    pub emissive: Option<[f64; 3]>,
+    pub roughness: Option<f64>,
+    pub erosion: Option<f64>,
+    pub uniforms: BTreeMap<String, CustomUniformVal>,
 }
 
-impl Default for MatKeyState {
-    fn default() -> Self {
-        Self {
-            frame: 0,
-            curve: J::Null,
-            visible: true,
-            opacity: 1.0,
-            alpha_cutoff: None,
-            uv_offset: [0.0, 0.0],
-            uv_scale: [1.0, 1.0],
-            color: None,
-            emissive: None,
-            erosion: None,
-            uniforms: BTreeMap::new(),
+impl MatKey {
+    /// Writes the fields key `k` gives; the rest hold the previous key's value.
+    fn set(&mut self, k: &J) -> R<()> {
+        let unit = |name: &str| -> R<Option<f64>> {
+            if k[name] == J::Null {
+                return Ok(None);
+            }
+            let v = k[name].f()?;
+            if !(0.0..=1.0).contains(&v) {
+                return fail(&format!("material_keys {name} must be in 0..=1"));
+            }
+            Ok(Some(v))
+        };
+        let pair = |name: &str| -> R<Option<[f64; 2]>> {
+            if k[name] == J::Null {
+                return Ok(None);
+            }
+            let v = k[name].numbers::<2>()?;
+            if v.iter().any(|x| !x.is_finite()) {
+                return fail(&format!("material_keys {name} must be finite"));
+            }
+            Ok(Some(v))
+        };
+        let rgb = |name: &str| -> R<Option<[f64; 3]>> {
+            if k[name] == J::Null {
+                return Ok(None);
+            }
+            crate::color::parse(
+                &k[name],
+                crate::color::Space::LinearHdr(f64::INFINITY),
+                &format!("material_keys {name}"),
+            )
+            .map(Some)
+        };
+        if k["visible"] != J::Null {
+            self.visible = Some(k["visible"].flag()?);
         }
+        self.opacity = unit("opacity")?.or(self.opacity);
+        self.alpha_cutoff = unit("alpha_cutoff")?.or(self.alpha_cutoff);
+        self.roughness = unit("roughness")?.or(self.roughness);
+        self.erosion = unit("erosion")?.or(self.erosion);
+        self.uv_offset = pair("uv_offset")?.or(self.uv_offset);
+        self.uv_scale = pair("uv_scale")?.or(self.uv_scale);
+        self.color = rgb("color")?.or(self.color);
+        self.emissive = rgb("emissive")?.or(self.emissive);
+        if k["uniforms"] != J::Null {
+            for (name, v) in k["uniforms"].obj()? {
+                validate_custom_uniform_name(name)?;
+                self.uniforms.insert(name.clone(), CustomUniformVal::parse(v)?);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn drives_paint(&self) -> bool {
+        self.color.is_some() || self.emissive.is_some() || self.roughness.is_some()
+    }
+    fn drives_shading(&self) -> bool {
+        self.visible.is_some()
+            || self.opacity.is_some()
+            || self.alpha_cutoff.is_some()
+            || self.uv_offset.is_some()
+            || self.uv_scale.is_some()
+            || self.erosion.is_some()
+            || !self.uniforms.is_empty()
     }
 }
 
+/// The keys of one `match` pattern (lower-cased).
+pub(crate) struct MatTrack {
+    pub pattern: String,
+    pub keys: Track<MatKey>,
+}
+
+/// One level's `material_keys` (shot or actor) in either form: flat `{match, frame, ...}` entries and
+/// grouped `{match, keys: [{frame, ...}]}` entries merge per match in array order, frames strictly
+/// increasing. Model-free, so dry-run validation runs it too.
+pub(crate) fn parse_material_keys(list: &J) -> R<Vec<MatTrack>> {
+    let mut by_match: Vec<(String, Vec<&J>)> = vec![];
+    for item in list.list()? {
+        let pattern = item["match"].s()?.to_lowercase();
+        if pattern.is_empty() {
+            return fail("material_keys match must be nonempty");
+        }
+        let keys: Vec<&J> = if item["keys"] == J::Null {
+            vec![item]
+        } else {
+            let keys = item["keys"].items()?;
+            if keys.is_empty() {
+                return fail("material_keys keys cannot be empty");
+            }
+            keys.iter().collect()
+        };
+        match by_match.iter_mut().find(|(p, _)| *p == pattern) {
+            Some((_, list)) => list.extend(keys),
+            None => by_match.push((pattern, keys)),
+        }
+    }
+    by_match
+        .into_iter()
+        .map(|(pattern, keys)| {
+            let keys = keys
+                .into_iter()
+                .map(|k| Ok((k["frame"].u()? as f64, k["curve"].clone(), k)))
+                .collect::<R<Vec<_>>>()?;
+            let keys = Track::build(&format!("material_keys '{pattern}'"), keys, MatKey::set)?;
+            Ok(MatTrack { pattern, keys })
+        })
+        .collect()
+}
+
 struct MatKeyTrack {
-    keys: Vec<MatKeyState>,
+    keys: Track<MatKey>,
     meshes: Vec<bool>,
 }
 
 pub struct MaterialKeys {
     tracks: Vec<MatKeyTrack>,
     mesh_may_blend: Vec<bool>,
+    /// The actor draws no `Materials` (`appearance: "clay"`), so no paint patch exists: color and
+    /// emissive keys set the clay surface here instead.
+    clay: bool,
 }
 
 impl MaterialKeys {
-    pub fn empty(mesh_count: usize) -> Self {
-        Self {
-            tracks: Vec::new(),
-            mesh_may_blend: vec![false; mesh_count],
+    /// Shading keys of one shot spec: the shot's `material_keys` reach every actor, an actor's own
+    /// `material_keys` reach only that actor (`spec` is `shot` itself for the shot's own model).
+    /// `clay`: the spec draws no `Materials`; color and emissive keys then land here, not in the paint.
+    pub fn parse(shot: &J, spec: &J, m: &Model, clay: bool) -> R<Self> {
+        let mut found = parse_material_keys(&shot["material_keys"])?;
+        if !std::ptr::eq(shot, spec) {
+            found.extend(parse_material_keys(&spec["material_keys"])?);
         }
-    }
-
-    pub fn parse(j: &J, m: &Model) -> R<Self> {
-        let items = j["material_keys"].list()?;
-        if items.is_empty() {
-            return Ok(Self::empty(m.meshes.len()));
-        }
-        let mut by_pattern: BTreeMap<String, Vec<MatKeyState>> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for group in items {
-            if group["keys"] == J::Null && group["frame"] != J::Null {
+        let names = Materials::mesh_names(m);
+        let mut mesh_may_blend = vec![false; m.meshes.len()];
+        let mut tracks = vec![];
+        for t in found {
+            if !t.keys.states().any(|k| {
+                k.drives_shading() || clay && (k.color.is_some() || k.emissive.is_some())
+            }) {
                 continue;
             }
-            let pat = group["match"].s()?.to_lowercase();
-            if pat.is_empty() {
-                return fail("empty material_keys match");
-            }
-            let key_items = group["keys"].items()?;
-            if key_items.is_empty() {
-                return fail("material_keys keys cannot be empty");
-            }
-            let list = by_pattern.entry(pat.clone()).or_insert_with(|| {
-                order.push(pat);
-                Vec::new()
-            });
-            for entry in key_items {
-                let frame = entry["frame"].u()?;
-                if entry["curve"] != J::Null {
-                    crate::timeline::ease(&entry["curve"], 0.5)?;
-                }
-                if let Some(prev) = list.last()
-                    && prev.frame >= frame
-                {
-                    return fail("material_keys frames must increase per match");
-                }
-                let mut st = list.last().cloned().unwrap_or_default();
-                st.frame = frame;
-                st.curve = entry["curve"].clone();
-                if entry["visible"] != J::Null {
-                    st.visible = entry["visible"].flag()?;
-                }
-                if entry["opacity"] != J::Null {
-                    let op = entry["opacity"].f()?;
-                    if !op.is_finite() || !(0.0..=1.0).contains(&op) {
-                        return fail("material_keys opacity must be in 0..=1");
-                    }
-                    st.opacity = op;
-                }
-                if entry["alpha_cutoff"] != J::Null {
-                    let c = entry["alpha_cutoff"].f()?;
-                    if !c.is_finite() || !(0.0..=1.0).contains(&c) {
-                        return fail("material_keys alpha_cutoff must be in 0..=1");
-                    }
-                    st.alpha_cutoff = Some(c);
-                }
-                if entry["uv_offset"] != J::Null {
-                    let v = entry["uv_offset"].numbers::<2>()?;
-                    if v.iter().any(|x| !x.is_finite()) {
-                        return fail("material_keys uv_offset must be finite");
-                    }
-                    st.uv_offset = v;
-                }
-                if entry["uv_scale"] != J::Null {
-                    let v = entry["uv_scale"].numbers::<2>()?;
-                    if v.iter().any(|x| !x.is_finite()) {
-                        return fail("material_keys uv_scale must be finite");
-                    }
-                    st.uv_scale = v;
-                }
-                if entry["color"] != J::Null {
-                    let v = entry["color"].numbers::<3>()?;
-                    if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
-                        return fail("material_keys color must be nonnegative");
-                    }
-                    st.color = Some(v);
-                }
-                if entry["emissive"] != J::Null {
-                    let v = entry["emissive"].numbers::<3>()?;
-                    if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
-                        return fail("material_keys emissive must be nonnegative");
-                    }
-                    st.emissive = Some(v);
-                }
-                if entry["erosion"] != J::Null {
-                    let x = entry["erosion"].f()?;
-                    if !x.is_finite() || !(0.0..=1.0).contains(&x) {
-                        return fail("material_keys erosion must be in 0..=1");
-                    }
-                    st.erosion = Some(x);
-                }
-                if entry["uniforms"] != J::Null {
-                    for (uname, uval) in entry["uniforms"].obj()? {
-                        validate_custom_uniform_name(uname)?;
-                        st.uniforms
-                            .insert(uname.clone(), CustomUniformVal::parse(uval)?);
-                    }
-                }
-                list.push(st);
-            }
-        }
-
-        let nodes = m.doc["nodes"].list()?;
-        let doc_meshes = m.doc["meshes"].list()?;
-        let doc_mats = m.doc["materials"].list()?;
-        let mut tracks = Vec::with_capacity(order.len());
-        let mut mesh_may_blend = vec![false; m.meshes.len()];
-        for pat in order {
-            let keys = by_pattern.remove(&pat).unwrap();
-            let mut matched = vec![false; m.meshes.len()];
-            for (mid, mesh) in m.meshes.iter().enumerate() {
-                let mat_name = mesh
-                    .material
-                    .and_then(|i| doc_mats.get(i))
-                    .and_then(|v| v["name"].s().ok())
-                    .unwrap_or("");
-                let node_name = m.names.get(mesh.node).map(String::as_str).unwrap_or("");
-                let mesh_name = nodes
-                    .get(mesh.node)
-                    .and_then(|n| n["mesh"].u().ok())
-                    .and_then(|i| doc_meshes.get(i))
-                    .and_then(|mm| mm["name"].s().ok())
-                    .unwrap_or("");
-                if [mat_name, node_name, mesh_name]
-                    .iter()
-                    .any(|n| procedural::matches(&pat, &n.to_lowercase()))
-                {
-                    matched[mid] = true;
-                    if keys
-                        .iter()
-                        .any(|k| k.opacity < 0.9999 || k.erosion.is_some_and(|e| e > 0.0))
-                    {
-                        mesh_may_blend[mid] = true;
-                    }
+            let meshes: Vec<bool> = names
+                .iter()
+                .map(|n| Materials::name_matches(&t.pattern, n))
+                .collect();
+            if t.keys.states().any(|k| {
+                k.opacity.is_some_and(|o| o < 0.9999) || k.erosion.is_some_and(|e| e > 0.0)
+            }) {
+                for (blend, &hit) in mesh_may_blend.iter_mut().zip(&meshes) {
+                    *blend |= hit;
                 }
             }
             tracks.push(MatKeyTrack {
-                keys,
-                meshes: matched,
+                keys: t.keys,
+                meshes,
             });
         }
         Ok(Self {
             tracks,
             mesh_may_blend,
+            clay,
         })
     }
 
@@ -384,98 +390,52 @@ impl MaterialKeys {
         self.mesh_may_blend.get(mid).copied().unwrap_or(false)
     }
 
+    /// A later track wins for the fields it keys. color and emissive are set only for `clay` specs;
+    /// otherwise the paint patch (`WorldFx::paint`) carries them.
     pub fn evaluate(&self, mid: usize, eval_frame: f64) -> FrameMatMod {
         let mut out = FrameMatMod::default();
-        if self.tracks.is_empty() {
-            return out;
-        }
-        for tr in &self.tracks {
-            if !tr.meshes.get(mid).copied().unwrap_or(false) || tr.keys.is_empty() {
+        let lerp = |x: f64, y: f64, u: f64| x + (y - x) * u;
+        let lerp2 = |x: [f64; 2], y: [f64; 2], u: f64| [lerp(x[0], y[0], u), lerp(x[1], y[1], u)];
+        let lerp3 = |x: [f64; 3], y: [f64; 3], u: f64| std::array::from_fn(|i| lerp(x[i], y[i], u));
+        for tr in self.tracks.iter().filter(|t| t.meshes.get(mid) == Some(&true)) {
+            let Some((a, b, u)) = tr.keys.at(eval_frame) else {
                 continue;
+            };
+            let switch = |x: bool, y: bool, u: f64| if u >= 1.0 { y } else { x };
+            out.visible = mix(a.visible, b.visible, u, true, switch).unwrap_or(out.visible);
+            out.opacity = mix(a.opacity, b.opacity, u, 1.0, lerp).unwrap_or(out.opacity);
+            out.uv_offset = mix(a.uv_offset, b.uv_offset, u, [0.0; 2], lerp2).unwrap_or(out.uv_offset);
+            out.uv_scale = mix(a.uv_scale, b.uv_scale, u, [1.0; 2], lerp2).unwrap_or(out.uv_scale);
+            // shortcut: alpha_cutoff and erosion first keyed mid-track blend from 0, not the material's own
+            // value (unknown here); pass the paint in when that matters.
+            out.alpha_cutoff = mix(a.alpha_cutoff, b.alpha_cutoff, u, 0.0, lerp).or(out.alpha_cutoff);
+            out.erosion = mix(a.erosion, b.erosion, u, 0.0, lerp).or(out.erosion);
+            if self.clay {
+                out.color = mix(a.color, b.color, u, Surface::clay().base, lerp3).or(out.color);
+                out.emissive = mix(a.emissive, b.emissive, u, [0.0; 3], lerp3).or(out.emissive);
             }
-            let next = tr.keys.partition_point(|k| (k.frame as f64) <= eval_frame);
-            if next == 0 {
-                let k0 = &tr.keys[0];
-                out.visible = k0.visible;
-                out.opacity = k0.opacity;
-                out.alpha_cutoff = k0.alpha_cutoff;
-                out.uv_offset = k0.uv_offset;
-                out.uv_scale = k0.uv_scale;
-                out.color = k0.color;
-                out.emissive = k0.emissive;
-                out.erosion = k0.erosion;
-                out.custom_uniforms = k0.uniforms.clone();
-            } else if next >= tr.keys.len() {
-                let kl = tr.keys.last().unwrap();
-                out.visible = kl.visible;
-                out.opacity = kl.opacity;
-                out.alpha_cutoff = kl.alpha_cutoff;
-                out.uv_offset = kl.uv_offset;
-                out.uv_scale = kl.uv_scale;
-                out.color = kl.color;
-                out.emissive = kl.emissive;
-                out.erosion = kl.erosion;
-                out.custom_uniforms = kl.uniforms.clone();
-            } else {
-                let a = &tr.keys[next - 1];
-                let b = &tr.keys[next];
-                let span = (b.frame - a.frame).max(1) as f64;
-                let raw_t = ((eval_frame - a.frame as f64) / span).clamp(0.0, 1.0);
-                let u = crate::timeline::ease(&a.curve, raw_t).unwrap_or(raw_t);
-                let lerp_f = |x: f64, y: f64| x + (y - x) * u;
-                let lerp2 = |x: [f64; 2], y: [f64; 2]| [lerp_f(x[0], y[0]), lerp_f(x[1], y[1])];
-                let lerp3 = |x: [f64; 3], y: [f64; 3]| {
-                    [lerp_f(x[0], y[0]), lerp_f(x[1], y[1]), lerp_f(x[2], y[2])]
+            for (name, vb) in &b.uniforms {
+                let v = match a.uniforms.get(name) {
+                    Some(va) => va
+                        .lerp(vb, u)
+                        .unwrap_or_else(|| if u >= 1.0 { vb.clone() } else { va.clone() }),
+                    None if u >= 1.0 => vb.clone(),
+                    None => continue,
                 };
-                out.visible = if u >= 1.0 { b.visible } else { a.visible };
-                out.opacity = lerp_f(a.opacity, b.opacity);
-                out.uv_offset = lerp2(a.uv_offset, b.uv_offset);
-                out.uv_scale = lerp2(a.uv_scale, b.uv_scale);
-                out.alpha_cutoff = match (a.alpha_cutoff, b.alpha_cutoff) {
-                    (Some(x), Some(y)) => Some(lerp_f(x, y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => Some(lerp_f(0.0, y)),
-                    (None, None) => None,
-                };
-                out.color = match (a.color, b.color) {
-                    (Some(x), Some(y)) => Some(lerp3(x, y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => (u >= 1.0).then_some(y),
-                    (None, None) => None,
-                };
-                out.emissive = match (a.emissive, b.emissive) {
-                    (Some(x), Some(y)) => Some(lerp3(x, y)),
-                    (Some(x), None) => Some(x),
-                    (None, Some(y)) => Some(lerp3([0.0; 3], y)),
-                    (None, None) => None,
-                };
-                out.erosion = match (a.erosion, b.erosion) {
-                    (Some(x), Some(y)) => Some(lerp_f(x, y)),
-                    (Some(x), None) => Some(lerp_f(x, 0.0)),
-                    (None, Some(y)) => Some(lerp_f(0.0, y)),
-                    (None, None) => None,
-                };
-                for (name, va) in &a.uniforms {
-                    let val = if let Some(vb) = b.uniforms.get(name) {
-                        va.lerp(vb, u)
-                            .unwrap_or_else(|| if u >= 1.0 { vb.clone() } else { va.clone() })
-                    } else {
-                        va.clone()
-                    };
-                    out.custom_uniforms.insert(name.clone(), val);
-                }
-                for (name, vb) in &b.uniforms {
-                    if !a.uniforms.contains_key(name) && u >= 1.0 {
-                        out.custom_uniforms.insert(name.clone(), vb.clone());
-                    }
-                }
+                out.custom_uniforms.insert(name.clone(), v);
             }
         }
         out
     }
 }
 impl Texture {
-    pub(crate) fn decode_png(path: &std::path::Path, limit: usize, budget: &mut usize) -> R<Self> {
+    /// `got`: the request's `texture_max` (null when absent), reported if the image is downsized.
+    pub(crate) fn decode_png(
+        path: &std::path::Path,
+        limit: usize,
+        got: &J,
+        budget: &mut usize,
+    ) -> R<Self> {
         let scratch = 2 * (4 * limit * limit + 1024);
         let available = budget
             .checked_sub(scratch)
@@ -487,6 +447,7 @@ impl Texture {
         {
             return fail("VFX texture must be a PNG");
         }
+        Self::note_downsized(&bytes, limit, got);
         let tex = Self::decode(&bytes, limit)?;
         *budget -= tex.rgba.len();
         Ok(tex)
@@ -515,8 +476,22 @@ impl Texture {
             let size = u32::from_be_bytes(chunks[..4].try_into()?) as usize;
             chunks = chunks.get(size + 12..).ok_or("invalid PNG chunk length")?;
         }
+        // shortcut: the caller passes only the limit, so an explicit texture_max equal to the default
+        // reports got null; pass the request value here when vfx.rs has it at hand.
+        let got = if limit == TEXTURE_MAX {
+            J::Null
+        } else {
+            num(limit)
+        };
+        Self::note_downsized(&bytes, limit, &got);
         let mut tex = Self::decode(&bytes, limit)?;
         if !alpha {
+            crate::system::adjusted(
+                "texture",
+                st(&path.to_string_lossy()),
+                st("luminance"),
+                "png_without_alpha",
+            );
             let linear = srgb_table();
             for pixel in tex.rgba.as_chunks_mut::<4>().0 {
                 let luminance = 0.2126 * linear[pixel[0] as usize]
@@ -575,6 +550,82 @@ impl Texture {
         })
     }
 }
+/// `erosion_field` rasterised into UV space: texel (x, y) holds h at the rest point whose UV is the texel
+/// centre ((x + 0.5) / res, (y + 0.5) / res), wrapped like the REPEAT sampler; empty texels take the mean of
+/// filled neighbours over 4 rings (seams), then 1 (never eroded).
+fn bake_erosion(
+    cfg: &ErosionNoise,
+    res: usize,
+    uv: &[[f64; 2]],
+    rest: &[V],
+    tris: &[[usize; 3]],
+) -> Texture {
+    let n = res as i64;
+    let at = |x: i64, y: i64| (y.rem_euclid(n) * n + x.rem_euclid(n)) as usize;
+    let mut h = vec![f32::NAN; res * res];
+    for t in tris {
+        let [a, b, c] = t.map(|i| uv[i]);
+        let [pa, pb, pc] = t.map(|i| rest[i]);
+        let det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        if det == 0. {
+            continue;
+        }
+        let span = |k: usize| {
+            let lo = (a[k].min(b[k]).min(c[k]) * res as f64 - 0.5).ceil() as i64;
+            let hi = (a[k].max(b[k]).max(c[k]) * res as f64 - 0.5).floor() as i64;
+            // shortcut: a UV triangle wider than one tile is rasterised over its first tile only; tiled
+            // texels are shared anyway, upgrade if a model relies on UV tiling inside one triangle.
+            lo..=hi.min(lo + n - 1)
+        };
+        for y in span(1) {
+            for x in span(0) {
+                let (u, v) = (
+                    (x as f64 + 0.5) / res as f64 - a[0],
+                    (y as f64 + 0.5) / res as f64 - a[1],
+                );
+                let s = (u * (c[1] - a[1]) - (c[0] - a[0]) * v) / det;
+                let r = ((b[0] - a[0]) * v - u * (b[1] - a[1])) / det;
+                if s < -1e-9 || r < -1e-9 || s + r > 1. + 1e-9 {
+                    continue;
+                }
+                h[at(x, y)] = erosion_field(pa + (pb - pa) * s + (pc - pa) * r, cfg) as f32;
+            }
+        }
+    }
+    for _ in 0..4 {
+        let src = h.clone();
+        for y in 0..n {
+            for x in 0..n {
+                if !src[at(x, y)].is_nan() {
+                    continue;
+                }
+                let near = [at(x + 1, y), at(x - 1, y), at(x, y + 1), at(x, y - 1)]
+                    .map(|i| src[i])
+                    .into_iter()
+                    .filter(|v| !v.is_nan());
+                let (sum, count) = near.fold((0., 0), |(s, k), v| (s + v, k + 1));
+                if count > 0 {
+                    h[at(x, y)] = sum / count as f32;
+                }
+            }
+        }
+    }
+    Texture {
+        w: res,
+        h: res,
+        rgba: h
+            .iter()
+            .flat_map(|&v| {
+                let g = if v.is_nan() {
+                    255
+                } else {
+                    (v.clamp(0., 1.) * 255.).round() as u8
+                };
+                [g, g, g, 255]
+            })
+            .collect(),
+    }
+}
 fn srgb_table() -> &'static [f64; 256] {
     static LINEAR: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
     LINEAR.get_or_init(|| std::array::from_fn(|i| decode(i as f64 / 255.)))
@@ -593,13 +644,8 @@ pub(crate) fn encode(x: f64) -> f64 {
         1.055 * x.powf(1. / 2.4) - 0.055
     }
 }
-pub fn display(x: f64, tone: bool) -> u8 {
-    let y = if tone {
-        (x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0., 1.)
-    } else {
-        x.clamp(0., 1.)
-    };
-    (encode(y) * 255.).round() as u8
+pub fn display(x: f64) -> u8 {
+    (encode(x.clamp(0., 1.)) * 255.).round() as u8
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum RampMode {
@@ -678,15 +724,13 @@ impl NprOverride {
                 c @ J::Obj(_) => {
                     let bands = c["bands"].opt_u(3)?;
                     let softness = c["softness"].opt_f(0.08)?;
-                    let shadow_tint = if c["shadow_tint"] == J::Null {
-                        [0.45, 0.48, 0.62]
-                    } else {
-                        c["shadow_tint"].numbers::<3>()?
-                    };
-                    if !(2..=12).contains(&bands)
-                        || !(0.0..=0.5).contains(&softness)
-                        || shadow_tint.iter().any(|&v| !(0.0..=1.0).contains(&v))
-                    {
+                    let shadow_tint = crate::color::parse_or(
+                        &c["shadow_tint"],
+                        crate::color::Space::Unit01,
+                        "cel_ramp.shadow_tint",
+                        [0.45, 0.48, 0.62],
+                    )?;
+                    if !(2..=12).contains(&bands) || !(0.0..=0.5).contains(&softness) {
                         return fail("invalid cel_ramp parameters");
                     }
                     RampMode::Cel {
@@ -740,18 +784,16 @@ impl NprOverride {
                     let c = &j["rim_light"];
                     let s = c["strength"].opt_f(1.0)?;
                     let p = c["power"].opt_f(3.0)?;
-                    let col = if c["color"] == J::Null {
-                        [1.0, 1.0, 1.0]
-                    } else {
-                        c["color"].numbers::<3>()?
-                    };
+                    let col = crate::color::parse_or(
+                        &c["color"],
+                        crate::color::Space::LinearHdr(5.),
+                        "rim_light.color",
+                        [1.0, 1.0, 1.0],
+                    )?;
                     let bl = c["backlit"].opt_f(0.35)?;
                     if !s.is_finite()
                         || !(0.0..=5.0).contains(&s)
                         || !(0.5..=12.0).contains(&p)
-                        || col
-                            .iter()
-                            .any(|&v| !v.is_finite() || !(0.0..=5.0).contains(&v))
                         || !(0.0..=1.0).contains(&bl)
                     {
                         return fail("invalid rim_light parameters");
@@ -774,17 +816,13 @@ impl NprOverride {
                 J::Obj(_) => {
                     let c = &j["sss_wrap"];
                     let s = c["strength"].opt_f(0.4)?;
-                    let col = if c["color"] == J::Null {
-                        [0.95, 0.35, 0.22]
-                    } else {
-                        c["color"].numbers::<3>()?
-                    };
-                    if !s.is_finite()
-                        || !(0.0..=1.0).contains(&s)
-                        || col
-                            .iter()
-                            .any(|&v| !v.is_finite() || !(0.0..=2.0).contains(&v))
-                    {
+                    let col = crate::color::parse_or(
+                        &c["color"],
+                        crate::color::Space::LinearHdr(2.),
+                        "sss_wrap.color",
+                        [0.95, 0.35, 0.22],
+                    )?;
+                    if !s.is_finite() || !(0.0..=1.0).contains(&s) {
                         return fail("invalid sss_wrap parameters");
                     }
                     (s, col)
@@ -1121,7 +1159,7 @@ pub(crate) struct GpuPaintDesc {
 }
 pub struct Materials {
     paints: Vec<Paint>,
-    images: std::sync::Arc<BTreeMap<usize, Texture>>,
+    images: std::sync::Arc<BTreeMap<usize, std::sync::Arc<Texture>>>,
     custom_shaders: Vec<CustomShaderSpec>,
 }
 /// Per-frame material state driven by `material_keys` and `proximity_triggers`.
@@ -1151,7 +1189,7 @@ impl Materials {
         finish.set_terrain(ground, rock, strata, snow_line);
         let make_paint = || Paint {
             finish: Some(finish.clone()),
-            blend: false,
+            alpha_blend: false,
             unlit: false,
             factor: [ground[0], ground[1], ground[2], 1.0],
             legacy: [0.48, 0.48, 0.44, 1.0],
@@ -1165,6 +1203,7 @@ impl Materials {
             scale: 1.0,
             strength: 0.45,
             erosion_image: None,
+            erosion_noise: None,
             erosion: 0.0,
             erosion_softness: 0.05,
             edge_color: None,
@@ -1220,7 +1259,7 @@ impl Materials {
         self.paints.get(id)?.uv.get(set).map(Vec::as_slice)
     }
     pub(crate) fn image_entries(&self) -> impl Iterator<Item = (usize, &Texture)> {
-        self.images.iter().map(|(&id, tex)| (id, tex))
+        self.images.iter().map(|(&id, tex)| (id, &**tex))
     }
     /// Lower-cased `[material, node, mesh]` names used by `match` patterns, one row per mesh.
     pub(crate) fn mesh_names(m: &Model) -> Vec<[String; 3]> {
@@ -1248,6 +1287,9 @@ impl Materials {
     pub(crate) fn name_matches(pattern: &str, names: &[String; 3]) -> bool {
         let p = pattern.to_lowercase();
         names.iter().any(|n| procedural::matches(&p, n))
+    }
+    pub(crate) fn mesh_count(&self) -> usize {
+        self.paints.len()
     }
     pub(crate) fn base_emission(&self, id: usize) -> [f64; 3] {
         let p = &self.paints[id];
@@ -1325,14 +1367,31 @@ impl Materials {
         }
         false
     }
+    /// The job's own model, actor 0 for `material_overrides[].actor`.
     pub fn load(m: &Model, j: &J) -> R<Self> {
-        Self::load_budget_opts(m, j, 64 << 20, false)
+        Self::load_for(m, j, Some(0), 64 << 20, false, &mut BTreeMap::new())
     }
+    /// A model that is no shot actor (particle meshes): rules with `actor` skip it.
     pub fn load_budget(m: &Model, j: &J, remaining: usize) -> R<Self> {
-        Self::load_budget_opts(m, j, remaining, false)
+        Self::load_for(m, j, None, remaining, false, &mut BTreeMap::new())
     }
+    /// A model that is no shot actor (instances, terrain): rules with `actor` skip it.
     pub fn load_budget_opts(m: &Model, j: &J, remaining: usize, need_uv0: bool) -> R<Self> {
-        let limit = j["texture_max"].opt_u(512)?;
+        Self::load_for(m, j, None, remaining, need_uv0, &mut BTreeMap::new())
+    }
+    /// `actor`: the shot actor index this model draws for (top-level model 0, then `actors[]`); `None` for
+    /// instances, terrain and particle meshes. A `material_overrides` rule with `actor` reaches only that actor.
+    /// `decoded`: glTF images of `m` already decoded at this `j`'s `texture_max`; reused, and new ones added.
+    /// Budget checks run as if every image were decoded here.
+    pub fn load_for(
+        m: &Model,
+        j: &J,
+        actor: Option<usize>,
+        remaining: usize,
+        need_uv0: bool,
+        decoded: &mut BTreeMap<usize, std::sync::Arc<Texture>>,
+    ) -> R<Self> {
+        let limit = j["texture_max"].opt_u(TEXTURE_MAX)?;
         crate::validate::texture_limit(limit)?;
         let mut bytes_used = 0;
         let mut images = BTreeMap::new();
@@ -1346,8 +1405,15 @@ impl Materials {
         } else {
             Some(j["override_material"].flag()?)
         };
-        let rules = Rule::parse(j)?;
-        for mesh in &m.meshes {
+        let rules: Vec<Rule> = Rule::parse(j)?
+            .into_iter()
+            .filter(|r| r.actor.is_none() || r.actor == actor)
+            .collect();
+        // (per-mesh rest-pose points, bounds lo, hi), filled when the first `erosion_noise` mesh bakes
+        let mut rest_pose: Option<(Vec<Vec<V>>, V, V)> = None;
+        let mut baked = Vec::new();
+        let mut baked_bytes = 0usize;
+        for (mid, mesh) in m.meshes.iter().enumerate() {
             let mat = if let Some(id) = mesh.material {
                 m.doc["materials"]
                     .items()?
@@ -1403,7 +1469,7 @@ impl Materials {
             };
             let wants_uv0 = need_uv0
                 || finish.as_ref().is_some_and(|f| {
-                    f.erosion_map.is_some() || f.back_texture.is_some() || f.custom_shader.is_some()
+                    f.erosion_src.is_some() || f.back_texture.is_some() || f.custom_shader.is_some()
                 });
             if wants_uv0 && let Some(&(_, acc)) = mesh.uv.iter().find(|p| p.0 == 0) {
                 uv.push(m.uv(acc, mesh.verts.len())?);
@@ -1493,6 +1559,49 @@ impl Materials {
                 });
             }
             let uv0_index = sets.iter().position(|&x| x == 0);
+            let erosion_src = finish.as_ref().and_then(|f| f.erosion_src.as_ref());
+            let (erosion_noise, noise_image) = match erosion_src {
+                Some(ErosionSrc::Noise(spec)) => {
+                    // a UV1-only custom-shader mesh gets a zero UV0 placeholder above; that is no UV0 either
+                    let Some(uv0) = uv0_index.filter(|_| mesh.uv.iter().any(|p| p.0 == 0)) else {
+                        return fail(&format!(
+                            "material_overrides[].erosion_noise: mesh '{}' has no TEXCOORD_0; the field is baked into UV0",
+                            m.names[mesh.node]
+                        ));
+                    };
+                    // while baking: the f32 field, its dilation copy and the RGBA8 result
+                    let need = spec.res.saturating_mul(spec.res).saturating_mul(12);
+                    if baked_bytes.saturating_add(need) > remaining {
+                        return fail(&format!(
+                            "material_overrides[].erosion_noise.res: {} needs {} MiB per mesh, {} MiB already baked, working memory {} MiB",
+                            spec.res,
+                            need >> 20,
+                            baked_bytes >> 20,
+                            remaining >> 20
+                        ));
+                    }
+                    let (points, lo, hi) = match rest_pose.take() {
+                        Some(r) => r,
+                        None => {
+                            let world = m.world(&m.rest);
+                            let points: Vec<Vec<V>> =
+                                m.meshes.iter().map(|me| me.skin(&world)).collect();
+                            let (lo, hi) = crate::model::bounds(&points)?;
+                            (points, lo, hi)
+                        }
+                    };
+                    let noise = spec.resolve(lo, hi);
+                    let tex =
+                        bake_erosion(&noise, spec.res, &uv[uv0], &points[mid], &mesh.triangles);
+                    rest_pose = Some((points, lo, hi));
+                    baked_bytes += tex.rgba.len();
+                    let id = next_extra_id;
+                    next_extra_id += 1;
+                    baked.push((id, tex));
+                    (Some(noise), Some(id))
+                }
+                _ => (None, None),
+            };
             let mut register_extra = |path_opt: Option<&str>| -> R<Option<usize>> {
                 let Some(path_str) = path_opt else {
                     return Ok(None);
@@ -1505,8 +1614,11 @@ impl Materials {
                 extra_paths.insert(path_str.to_owned(), eid);
                 Ok(Some(eid))
             };
-            let erosion_image =
-                register_extra(finish.as_ref().and_then(|f| f.erosion_map.as_deref()))?;
+            let erosion_image = match erosion_src {
+                Some(ErosionSrc::Map(path)) => register_extra(Some(path.as_str()))?,
+                Some(ErosionSrc::Noise(_)) => noise_image,
+                None => None,
+            };
             let back_image =
                 register_extra(finish.as_ref().and_then(|f| f.back_texture.as_deref()))?;
             let mut custom_tex_images = [None; 4];
@@ -1527,10 +1639,6 @@ impl Materials {
             };
             let gltf_unlit = mat["extensions"]["KHR_materials_unlit"] != J::Null;
             let unlit = finish.as_ref().and_then(|f| f.unlit).unwrap_or(gltf_unlit);
-            let cs_blend =
-                custom_shader_idx.is_some_and(|si| custom_shaders[si].blend != CustomBlend::Opaque);
-            let blend =
-                mat["alphaMode"].s().ok() == Some("BLEND") || erosion_image.is_some() || cs_blend;
             let erosion = finish.as_ref().and_then(|f| f.erosion).unwrap_or(0.0);
             let erosion_softness = finish
                 .as_ref()
@@ -1542,7 +1650,7 @@ impl Materials {
             let depth_bias_m = finish.as_ref().and_then(|f| f.depth_bias_m).unwrap_or(0.0);
             paints.push(Paint {
                 finish,
-                blend,
+                alpha_blend: mat["alphaMode"].s().ok() == Some("BLEND"),
                 unlit,
                 factor,
                 legacy,
@@ -1556,6 +1664,7 @@ impl Materials {
                 rough: pbr["roughnessFactor"].opt_f(1.)?,
                 emission: mat["emissiveFactor"].numbers().unwrap_or([0.; 3]),
                 erosion_image,
+                erosion_noise,
                 erosion,
                 erosion_softness,
                 edge_color,
@@ -1568,9 +1677,12 @@ impl Materials {
             })
         }
         let sources = sources.into_iter().collect::<Vec<_>>();
+        for (_, bytes) in &sources {
+            Texture::note_downsized(bytes, limit, &j["texture_max"]);
+        }
         let mut cursor = 0;
         while cursor < sources.len() {
-            let capacity = (remaining - bytes_used) / (4 * limit * limit);
+            let capacity = remaining.saturating_sub(bytes_used + baked_bytes) / (4 * limit * limit);
             if capacity == 0 {
                 return Err(
                     format!("decoded textures exceed {} MiB", (remaining >> 20).max(64)).into(),
@@ -1579,10 +1691,17 @@ impl Materials {
             let count = capacity
                 .min(crate::system::threads())
                 .min(sources.len() - cursor);
+            let shared = &*decoded;
             crate::parallel::ordered(
                 count,
                 limit * limit * 4 + 12_000_000,
-                |i| Texture::decode(sources[cursor + i].1, limit),
+                |i| {
+                    let (id, bytes) = sources[cursor + i];
+                    match shared.get(&id) {
+                        Some(t) => Ok(t.clone()),
+                        None => Texture::decode(bytes, limit).map(std::sync::Arc::new),
+                    }
+                },
                 |i, t| {
                     bytes_used += t.rgba.len();
                     images.insert(sources[cursor + i].0, t);
@@ -1591,11 +1710,21 @@ impl Materials {
             )?;
             cursor += count;
         }
-        let mut extra_budget = remaining.saturating_sub(bytes_used);
+        decoded.extend(images.iter().map(|(&id, t)| (id, t.clone())));
+        let mut extra_budget = remaining.saturating_sub(bytes_used + baked_bytes);
+        images.extend(
+            baked
+                .into_iter()
+                .map(|(id, tex)| (id, std::sync::Arc::new(tex))),
+        );
         for (path_str, eid) in extra_paths {
-            let tex =
-                Texture::decode_png(std::path::Path::new(&path_str), limit, &mut extra_budget)?;
-            images.insert(eid, tex);
+            let tex = Texture::decode_png(
+                std::path::Path::new(&path_str),
+                limit,
+                &j["texture_max"],
+                &mut extra_budget,
+            )?;
+            images.insert(eid, std::sync::Arc::new(tex));
         }
         Ok(Self {
             paints,
@@ -1631,7 +1760,31 @@ impl Materials {
         self.pixel_rgba(id, tri, v, q, shade).map(|(rgb, _)| rgb)
     }
     pub fn is_blend(&self, id: usize) -> bool {
-        self.paints[id].blend
+        let p = &self.paints[id];
+        p.alpha_blend
+            || p.erosion_image.is_some()
+            || p.custom_shader_idx
+                .is_some_and(|si| self.custom_shaders[si].blend != CustomBlend::Opaque)
+    }
+    /// Why mesh `id` draws in the pass `is_blend` picks: a blend reason (custom shader blend, then
+    /// erosion image from `erosion_map` or `erosion_noise`, then glTF alphaMode), else
+    /// `custom_shader_opaque` for an opaque custom shader; `None` for a plain opaque mesh.
+    pub fn pass_why(&self, id: usize) -> Option<&'static str> {
+        let p = &self.paints[id];
+        let cs = p.custom_shader_idx.map(|si| &self.custom_shaders[si]);
+        match cs.map(|c| (c.blend, c.blend_given)) {
+            Some((CustomBlend::Alpha, true)) => Some("custom_shader_alpha"),
+            Some((CustomBlend::Alpha, false)) => Some("custom_shader_default_alpha"),
+            Some((CustomBlend::Add, _)) => Some("custom_shader_add"),
+            _ if p.erosion_image.is_some() => Some("erosion_map"),
+            _ if p.alpha_blend => Some("alpha_mode_blend"),
+            Some((CustomBlend::Opaque, _)) => Some("custom_shader_opaque"),
+            None => None,
+        }
+    }
+    /// The `erosion_noise` field mesh `id`'s erosion image was baked from.
+    pub(crate) fn erosion_noise(&self, id: usize) -> Option<&ErosionNoise> {
+        self.paints[id].erosion_noise.as_ref()
     }
     pub fn depth_bias_m(&self, id: usize) -> f64 {
         self.paints.get(id).map_or(0.0, |p| p.depth_bias_m)
@@ -2098,9 +2251,6 @@ impl Materials {
         if let Some(mc) = mm.color {
             surface.base = mc;
         }
-        if let Some(me) = mm.emissive {
-            surface.emission = me;
-        }
         for i in 0..3 {
             surface.base[i] *= f64::from(vcol[i]);
         }
@@ -2135,6 +2285,20 @@ mod tests {
         let mut d = [0, 100, 200];
         over(&mut d, [240, 90, 0], 0.25);
         assert_eq!(d, [60, 98, 150]);
+    }
+    #[test]
+    fn shader_defaults_list_the_fields_each_shader_reads() {
+        let wood = shader_defaults("wood_plank").unwrap();
+        assert_eq!(wood["roughness"], J::Num(0.45));
+        assert_eq!(wood["bump_strength"], J::Num(0.18));
+        assert_eq!(wood["bump_scale"], J::Num(1.));
+        assert_eq!(wood["wear"], J::Null);
+        let standard = shader_defaults("standard").unwrap();
+        assert_eq!(standard["roughness"], J::Null);
+        assert_eq!(standard["bump_strength"], J::Null);
+        assert_eq!(shader_defaults("building_facade").unwrap()["wear"], J::Num(0.15));
+        assert_eq!(shader_defaults("wet_concrete").unwrap()["wetness"], J::Num(0.55));
+        assert!(shader_defaults("terrain").is_none() && shader_defaults("nope").is_none());
     }
     #[test]
     fn bilinear_wrap_and_color_space() {

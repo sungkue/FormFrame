@@ -88,7 +88,7 @@ pub(super) fn post_pass(
     }
 
     if f.shot.setup.has_rgb {
-        post_ao_fog(f, progs, rts, focal_res, &mut hdr);
+        post_ao_fog(f, progs, rts, focal_res, &mut hdr)?;
         post_outline(f, progs, rts, &mut hdr)?;
         post_dof(f, progs, rts, &mut hdr)?;
         post_motion_blur(f, progs, rts, focal_res, &mut hdr)?;
@@ -358,11 +358,11 @@ fn post_god_rays(
 
 fn post_ao_fog(
     f: &FrameCtx,
-    progs: &Programs,
+    progs: &mut Programs,
     rts: &[GLuint; 6],
     focal_res: f32,
     hdr: &mut HdrChain,
-) {
+) -> R<()> {
     let gl = f.gl;
     let film = &f.shot.setup.film;
     let targets = f.targets;
@@ -378,68 +378,109 @@ fn post_ao_fog(
         || film.lens.is_some();
 
     if need_hdr_fx && (film.ao || film.contact || film.fog.is_some() || film.aerial_fog.is_some()) {
+        let layered = film.fog_height.is_some() || film.fog_noise.is_some();
+        let prog = if layered {
+            progs.ao_fog_layered(gl)?
+        } else {
+            progs.ao_fog
+        };
         let (_, dst_t) = hdr.next(gl, targets);
-        gl.use_program(progs.ao_fog);
+        gl.use_program(prog);
         gl.active_texture(0);
         gl.bind_texture(GL_TEXTURE_2D, hdr.cur);
         gl.active_texture(1);
         gl.bind_texture(GL_TEXTURE_2D, rts[1]);
         gl.active_texture(2);
         gl.bind_texture(GL_TEXTURE_2D, rts[5]);
-        gl.u1i(progs.ao_fog, "u_hdr", 0);
-        gl.u1i(progs.ao_fog, "u_rt1", 1);
-        gl.u1i(progs.ao_fog, "u_rt5", 2);
-        gl.u2f(progs.ao_fog, "u_size", [w as f32, h as f32]);
-        gl.u1i(progs.ao_fog, "u_ao", i32::from(film.ao));
-        gl.u1f(progs.ao_fog, "u_ao_strength", film.ao_strength);
-        gl.u1i(progs.ao_fog, "u_contact", i32::from(film.contact));
-        gl.u1f(progs.ao_fog, "u_focal", focal_res);
-        gl.u1i(progs.ao_fog, "u_ortho", i32::from(input.view.ortho));
+        gl.u1i(prog, "u_hdr", 0);
+        gl.u1i(prog, "u_rt1", 1);
+        gl.u1i(prog, "u_rt5", 2);
+        gl.u2f(prog, "u_size", [w as f32, h as f32]);
+        gl.u1i(prog, "u_ao", i32::from(film.ao));
+        gl.u1f(prog, "u_ao_strength", film.ao_strength);
+        gl.u1i(prog, "u_contact", i32::from(film.contact));
+        gl.u1f(prog, "u_focal", focal_res);
+        gl.u1i(prog, "u_ortho", i32::from(input.view.ortho));
         gl.u3f(
-            progs.ao_fog,
+            prog,
             "u_view_key",
             input.view.normal(input.view.key()).a().map(|v| v as f32),
         );
         if let Some((fc, fa, fb, fd)) = film.fog {
-            gl.u1i(progs.ao_fog, "u_has_fog", 1);
-            gl.u4f(progs.ao_fog, "u_fog_rgb_density", [fc[0], fc[1], fc[2], fd]);
-            gl.u2f(progs.ao_fog, "u_fog_range", [fa, fb]);
+            // a light key's fog values replace the film's ramp for this frame (film.rs post)
+            let [fa, fb, fd] = input.fog_key.unwrap_or([fa, fb, fd]);
+            gl.u1i(prog, "u_has_fog", 1);
+            gl.u1i(prog, "u_fog_display", i32::from(!film.pbr));
+            gl.u4f(prog, "u_fog_rgb_density", [fc[0], fc[1], fc[2], fd]);
+            gl.u2f(prog, "u_fog_range", [fa, fb]);
         } else {
-            gl.u1i(progs.ao_fog, "u_has_fog", 0);
+            gl.u1i(prog, "u_has_fog", 0);
+        }
+        if layered {
+            // world values minus the render origin in f64, so the f32 uniforms keep their precision
+            let (o, view) = (input.origin, &input.view);
+            let (base, falloff) = film.fog_height.unwrap_or((0.0, 1.0));
+            let (scale, amount, wind) = film.fog_noise.unwrap_or((1.0, 0.0, [0.0; 2]));
+            let t = f64::from(input.time);
+            gl.u4f(
+                prog,
+                "u_fog_layer",
+                [
+                    (base - o.1) as f32,
+                    falloff as f32,
+                    scale as f32,
+                    amount as f32,
+                ],
+            );
+            gl.u4f(
+                prog,
+                "u_fog_has_wind",
+                [
+                    if film.fog_height.is_some() { 1.0 } else { 0.0 },
+                    if film.fog_noise.is_some() { 1.0 } else { 0.0 },
+                    ((o.0 - wind[0] * t) / scale) as f32,
+                    ((o.2 - wind[1] * t) / scale) as f32,
+                ],
+            );
+            gl.u3f(prog, "u_fog_eye", (view.eye - o).a().map(|v| v as f32));
+            gl.u3f(prog, "u_fog_right", view.right.a().map(|v| v as f32));
+            gl.u3f(prog, "u_fog_up", view.up.a().map(|v| v as f32));
+            gl.u3f(prog, "u_fog_back", view.back.a().map(|v| v as f32));
         }
         if let Some(af) = film.aerial_fog {
-            gl.u1i(progs.ao_fog, "u_has_af", 1);
+            gl.u1i(prog, "u_has_af", 1);
             gl.u4f(
-                progs.ao_fog,
+                prog,
                 "u_af_near",
                 [af.near_color[0], af.near_color[1], af.near_color[2], 0.0],
             );
             gl.u4f(
-                progs.ao_fog,
+                prog,
                 "u_af_mid",
                 [af.mid_color[0], af.mid_color[1], af.mid_color[2], 0.0],
             );
             gl.u4f(
-                progs.ao_fog,
+                prog,
                 "u_af_far",
                 [af.far_color[0], af.far_color[1], af.far_color[2], 0.0],
             );
             gl.u4f(
-                progs.ao_fog,
+                prog,
                 "u_af_params",
                 [af.near_start, af.mid_dist, af.far_end, af.density],
             );
             gl.u3f(
-                progs.ao_fog,
+                prog,
                 "u_af_mods",
                 [af.desaturate_mid, af.desaturate_far, af.height_falloff],
             );
         } else {
-            gl.u1i(progs.ao_fog, "u_has_af", 0);
+            gl.u1i(prog, "u_has_af", 0);
         }
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
         hdr.cur = dst_t;
     }
+    Ok(())
 }
 
 fn post_outline(
@@ -494,7 +535,7 @@ fn post_outline(
             ],
         );
         gl.u1f(ol_prog, "u_opacity", ol.opacity);
-        gl.u1f(ol_prog, "u_focus", input.view.focus as f32);
+        gl.u1f(ol_prog, "u_center_depth", input.view.center_depth() as f32);
         gl.u3f(
             ol_prog,
             "u_key",
@@ -512,11 +553,16 @@ fn post_dof(f: &FrameCtx, progs: &mut Programs, rts: &[GLuint; 6], hdr: &mut Hdr
     let targets = f.targets;
     let input = f.input;
     let (w, h) = (f.shot.setup.w, f.shot.setup.h);
+    // a view with its own aperture (coverage cut) replaces the film's `dof.aperture`
+    let dof = film.dof.map(|(focus, a)| {
+        let view_a = input.view.aperture as f32;
+        (focus, if view_a > 0.0 { view_a } else { a })
+    });
     if let Some(lens) = film.lens
         && (lens.dof_anamorphic < 0.999 || lens.edge_blur > 0.0)
     {
         let dof_prog = progs.dof_anamorphic(gl)?;
-        let (focus_d, aperture) = match film.dof {
+        let (focus_d, aperture) = match dof {
             Some((focus_opt, ap)) => (focus_opt.unwrap_or(input.view.focus as f32), ap),
             None => (input.view.focus as f32, 0.0),
         };
@@ -537,7 +583,7 @@ fn post_dof(f: &FrameCtx, progs: &mut Programs, rts: &[GLuint; 6], hdr: &mut Hdr
         gl.u2f(dof_prog, "u_size", [w as f32, h as f32]);
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
         hdr.cur = dst_t;
-    } else if let Some((focus_opt, aperture)) = film.dof
+    } else if let Some((focus_opt, aperture)) = dof
         && aperture > 0.0
     {
         let dof_prog = progs.dof(gl)?;
@@ -593,7 +639,9 @@ fn post_motion_blur(
         gl.u1i(mb_prog, "u_rt1", 1);
         gl.u1i(mb_prog, "u_rt4", 2);
         gl.u2f(mb_prog, "u_size", [w as f32, h as f32]);
-        gl.u3f(mb_prog, "u_cur_eye", input.view.eye.a().map(|v| v as f32));
+        // both eyes relative to this frame's render origin: their difference keeps f64 precision
+        let rel = |eye: V| (eye - input.origin).a().map(|v| v as f32);
+        gl.u3f(mb_prog, "u_cur_eye", rel(input.view.eye));
         gl.u3f(
             mb_prog,
             "u_cur_right",
@@ -603,7 +651,7 @@ fn post_motion_blur(
         gl.u3f(mb_prog, "u_cur_back", input.view.back.a().map(|v| v as f32));
         gl.u1f(mb_prog, "u_cur_focal", focal_res);
         gl.u1i(mb_prog, "u_cur_ortho", i32::from(input.view.ortho));
-        gl.u3f(mb_prog, "u_prev_eye", prev_v.eye.a().map(|v| v as f32));
+        gl.u3f(mb_prog, "u_prev_eye", rel(prev_v.eye));
         gl.u3f(mb_prog, "u_prev_right", prev_v.right.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_prev_up", prev_v.up.a().map(|v| v as f32));
         gl.u3f(mb_prog, "u_prev_back", prev_v.back.a().map(|v| v as f32));
@@ -719,7 +767,12 @@ fn post_bloom(f: &FrameCtx, progs: &Programs, rts: &[GLuint; 6], cur_hdr: GLuint
     let input = f.input;
     let (w, h) = (f.shot.setup.w, f.shot.setup.h);
     let halation = film.lens.map_or(0.0f32, |l| l.halation);
-    let bloom_cfg = match film.bloom {
+    // a light key's bloom values replace the film's for this frame (film.rs post)
+    let bloom = film.bloom.map(|(threshold, intensity, radius)| {
+        let [threshold, intensity] = input.bloom_key.unwrap_or([threshold, intensity]);
+        (threshold, intensity, radius)
+    });
+    let bloom_cfg = match bloom {
         Some((threshold, intensity, radius)) if intensity > 0.0 || halation > 0.0 => {
             Some((threshold, intensity, radius))
         }
@@ -840,8 +893,14 @@ fn post_tonemap_final(
         || distortion.abs() > 1e-5
         || input.impact_flash.is_some()
         || input.impact_shock.is_some();
+    // screen passes read the display picture from ldr (ldr2 after final fx); the last one writes out_fbo
+    let ldr2 = if input.screen.is_empty() {
+        None
+    } else {
+        Some(targets.ldr2.ok_or("screen pass target missing")?)
+    };
 
-    gl.bind_framebuffer(if need_final_fx {
+    gl.bind_framebuffer(if need_final_fx || ldr2.is_some() {
         targets.ldr_fbo
     } else {
         targets.out_fbo
@@ -926,7 +985,7 @@ fn post_tonemap_final(
 
     if need_final_fx {
         let final_prog = progs.final_fx(gl)?;
-        gl.bind_framebuffer(targets.out_fbo);
+        gl.bind_framebuffer(ldr2.map_or(targets.out_fbo, |(fbo, _)| fbo));
         gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
         gl.use_program(final_prog);
         gl.active_texture(0);
@@ -967,5 +1026,77 @@ fn post_tonemap_final(
         }
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
     }
+    if let Some(ldr2) = ldr2 {
+        let src = if need_final_fx {
+            ldr2.1
+        } else {
+            targets.ldr_tex
+        };
+        post_screen(f, rts, src, ldr2);
+    }
     Ok(())
+}
+
+/// Screen passes of the frame in request order. Every picture here is display sRGB stored top-down
+/// (texel row 0 = picture top), so a pass samples and writes the same texel; `src` is the picture
+/// under the first pass, passes ping-pong between ldr and `ldr2`, the last writes `out_fbo`.
+fn post_screen(f: &FrameCtx, rts: &[GLuint; 6], mut src: GLuint, ldr2: (GLuint, GLuint)) {
+    let gl = f.gl;
+    let targets = f.targets;
+    let input = f.input;
+    let (w, h) = (f.shot.setup.w, f.shot.setup.h);
+    let res = &f.shot.screen;
+    for (k, &(i, progress, to)) in input.screen.iter().enumerate() {
+        let (dst_fbo, dst_tex) = if k + 1 == input.screen.len() {
+            (targets.out_fbo, targets.out_tex)
+        } else if src == targets.ldr_tex {
+            ldr2
+        } else {
+            (targets.ldr_fbo, targets.ldr_tex)
+        };
+        let prog = res.progs[i];
+        let tex = res.tex[i];
+        let (to_tex, solid, to_rgb) = match to {
+            crate::screen_shader::ScreenTo::From => (src, 0, [0.0; 3]),
+            crate::screen_shader::ScreenTo::Color(c) => (src, 1, c.map(|v| f32::from(v) / 255.0)),
+            crate::screen_shader::ScreenTo::Image(p) => (res.pictures[p], 0, [0.0; 3]),
+        };
+        gl.bind_framebuffer(dst_fbo);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        gl.use_program(prog);
+        gl.active_texture(0);
+        gl.bind_texture(GL_TEXTURE_2D, src);
+        gl.active_texture(1);
+        gl.bind_texture(GL_TEXTURE_2D, to_tex);
+        gl.active_texture(2);
+        gl.bind_texture(GL_TEXTURE_2D, rts[1]);
+        for (slot, &t) in tex.iter().enumerate() {
+            if t != 0 {
+                gl.active_texture(3 + slot as u32);
+                gl.bind_texture(GL_TEXTURE_2D, t);
+            }
+        }
+        gl.u1i(prog, "u_from", 0);
+        gl.u1i(prog, "u_to", 1);
+        gl.u1i(prog, "u_scene_rt1", 2);
+        gl.u1i(prog, "u_tex0", 3);
+        gl.u1i(prog, "u_tex1", 4);
+        gl.u1i(prog, "u_tex2", 5);
+        gl.u1i(prog, "u_tex3", 6);
+        gl.u1iv(prog, "u_has_custom_tex", &tex.map(|t| i32::from(t != 0)));
+        gl.u1i(prog, "ff_to_solid", solid);
+        gl.u3f(prog, "ff_to_rgb", to_rgb);
+        gl.u1f(prog, "progress", progress);
+        gl.u1f(prog, "ratio", w as f32 / h as f32);
+        // shortcut: the frame's world time; it equals output seconds only without time_scale_keys
+        gl.u1f(prog, "u_time", input.time);
+        gl.u2f(prog, "u_resolution", [w as f32, h as f32]);
+        gl.u1i(prog, "ff_has_depth", 1);
+        // programs are shared across shots through the shader cache: set every key on every draw
+        for (name, v) in &f.shot.setup.screen_shaders[i].uniforms {
+            gl.set_custom_uniform(prog, name, v.as_slice());
+        }
+        gl.draw_arrays(GL_TRIANGLES, 0, 3);
+        src = dst_tex;
+    }
 }

@@ -6,7 +6,12 @@ pub fn read(p: &Path, j: &J) -> R<J> {
 }
 pub fn candidates(p: &Path, j: &J, all: bool) -> R<Vec<J>> {
     if !p.extension().is_some_and(|s| s.eq_ignore_ascii_case("npz")) {
-        return Ok(vec![crate::read_config(p)?]);
+        let doc = crate::read_config(p)?;
+        // A views manifest ({panel: path}) comes through here too; only a track document has joints.
+        if doc["joints"] != J::Null || doc.obj().is_err() {
+            crate::tracks::check(&doc, 2..=3).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        return Ok(vec![doc]);
     }
     let bytes = read_file(p, 48 << 20)?;
     let le = |i: usize, n: usize| -> R<usize> {

@@ -73,6 +73,46 @@ pub(crate) fn npy(bytes: &[u8], names: &[J]) -> R<Tracks> {
     }
     Ok(tracks)
 }
+/// Checks a JSON joint-track document where it is read, so a malformed file names the bad value:
+/// `{"joints":{name:[point|null, ...]}, "fps"?, "meters_per_unit"?}` with `dims` numbers per point.
+pub(crate) fn check(doc: &J, dims: std::ops::RangeInclusive<usize>) -> R<()> {
+    let point = if dims == (3..=3) {
+        "[x, y, z]"
+    } else {
+        "[u, v] or [u, v, confidence]"
+    };
+    let shape = format!("{{\"joints\":{{\"<name>\":[{point}, null, ...]}}}}");
+    doc.obj()
+        .map_err(|_| format!("expected an object like {shape}, got {}", doc.got()))?;
+    let joints = doc["joints"].obj().map_err(|_| {
+        format!("joints: expected an object like {shape}, got {}", doc["joints"].got())
+    })?;
+    for (name, line) in joints {
+        let frames = line.items().map_err(|_| {
+            format!(
+                "joints.{name}: expected an array with one {point} or null per frame, got {}",
+                line.got()
+            )
+        })?;
+        for (i, p) in frames.iter().enumerate() {
+            if *p != J::Null
+                && !p
+                    .items()
+                    .is_ok_and(|a| dims.contains(&a.len()) && a.iter().all(|x| x.f().is_ok()))
+            {
+                let shown: String = p.dump().chars().take(48).collect();
+                return fail(&format!("joints.{name}[{i}]: expected {point} or null, got {shown}"));
+            }
+        }
+    }
+    for k in ["fps", "meters_per_unit"] {
+        if doc[k] != J::Null {
+            doc[k].f().map_err(|e| format!("{k}: {e}"))?;
+        }
+    }
+    doc["frames"].opt_u(0).map_err(|e| format!("frames: {e}"))?;
+    Ok(())
+}
 pub(crate) fn point(x: &J) -> R<V> {
     if *x == J::Null {
         return Ok(V(f64::NAN, 0., 0.));
@@ -118,7 +158,12 @@ pub(crate) fn track(t: &Tracks, name: &str, f: f64) -> R<V> {
     for part in name.split('+') {
         let line = t
             .get(part)
-            .ok_or_else(|| format!("missing keypoint {part}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "missing keypoint {part}{}",
+                    crate::discovery::name_help(part, t.keys().map(String::as_str))
+                )
+            })?;
         sum = sum + sample(line, f);
         n += 1
     }

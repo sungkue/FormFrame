@@ -10,7 +10,7 @@ pub(crate) fn is_gate(j: &J) -> bool {
 }
 
 pub(crate) fn max_issues(j: &J) -> usize {
-    j["max_issues"].opt_u(8).unwrap_or(8).clamp(1, 32)
+    j["max_issues"].opt_u(8).unwrap_or(8)
 }
 
 pub(crate) fn round1(v: f64) -> f64 {
@@ -19,6 +19,65 @@ pub(crate) fn round1(v: f64) -> f64 {
     }
     let r = (v * 10.0).round() / 10.0;
     if r == 0.0 { 0.0 } else { r }
+}
+
+/// Unit of a measurement, read from the suffix its name carries (`foot_slide_cm` -> cm).
+fn unit_of(metric: &str) -> Option<&'static str> {
+    // the kinetics detections (score_report::kinetic_peaks) carry no unit suffix
+    match metric {
+        "fall" | "popping" => return Some("deg"),
+        "floating" | "com_drift" => return Some("cm"),
+        _ => {}
+    }
+    [
+        ("_m_s2", "m/s2"),
+        ("_pct", "%"),
+        ("_deg", "deg"),
+        ("_cm", "cm"),
+        ("_mm", "mm"),
+        ("_px", "px"),
+        ("_ms", "ms"),
+        ("_s", "s"),
+        ("_m", "m"),
+        ("_f", "frames"),
+        ("_frames", "frames"),
+    ]
+    .into_iter()
+    .find(|(suffix, _)| metric.ends_with(suffix))
+    .map(|(_, unit)| unit)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl Verdict {
+    /// `pass`/`ok`, `warn`/`warning`, `fail`/`error` in any case. Any other status (unmeasured,
+    /// unrated, inconclusive, done) is no verdict.
+    fn of_status(status: &str) -> Option<Self> {
+        match status.to_ascii_lowercase().as_str() {
+            "pass" | "ok" => Some(Self::Pass),
+            "warn" | "warning" => Some(Self::Warn),
+            "fail" | "error" => Some(Self::Fail),
+            _ => None,
+        }
+    }
+}
+
+/// The judgment a result carries: its `status`, else its `passed`; `None` when it has neither.
+pub(crate) fn verdict_of(result: &J) -> Option<Verdict> {
+    result["status"]
+        .s()
+        .ok()
+        .and_then(Verdict::of_status)
+        .or(match result["passed"] {
+            J::Bool(true) => Some(Verdict::Pass),
+            J::Bool(false) => Some(Verdict::Fail),
+            _ => None,
+        })
 }
 
 pub(crate) fn round1_pos(p: [f64; 3]) -> [f64; 3] {
@@ -56,16 +115,6 @@ pub(crate) fn merge_frames(frames: &[usize]) -> String {
     parts.join(",")
 }
 
-pub(crate) fn normalize_status(status: &str) -> &'static str {
-    if status.eq_ignore_ascii_case("fail") || status.eq_ignore_ascii_case("error") {
-        "FAIL"
-    } else if status.eq_ignore_ascii_case("warn") || status.eq_ignore_ascii_case("warning") {
-        "WARN"
-    } else {
-        "PASS"
-    }
-}
-
 /// Short stable issue code for gate consumers; unknown metrics fall back to upper-case.
 pub(crate) fn issue_code(metric: &str) -> String {
     match metric {
@@ -100,7 +149,11 @@ pub struct GateIssue {
     pub focus_pos: Option<[f64; 3]>,
     pub crop: Option<String>,
     /// Compact non-destructive correction hint (e.g. `{"escape_vector_cm":[0,4,0]}`); never applied.
+    /// A fix that is a job patch (dotted paths -> values, e.g. an extension's `{"camera.look_at": ..}`) is attached
+    /// only after `override_merge::check_patch` accepts it on the job (or extension field) its paths start from.
     pub fix: Option<J>,
+    /// The bound `max_val` was judged against, in the metric's unit; emitted as `threshold`.
+    pub threshold: Option<f64>,
 }
 
 impl GateIssue {
@@ -124,7 +177,13 @@ impl GateIssue {
             focus_pos,
             crop: None,
             fix: None,
+            threshold: None,
         }
+    }
+
+    pub fn with_threshold(mut self, threshold: f64) -> Self {
+        self.threshold = Some(threshold);
+        self
     }
 
     pub fn pair(
@@ -147,6 +206,7 @@ impl GateIssue {
             focus_pos,
             crop: None,
             fix: None,
+            threshold: None,
         }
     }
 
@@ -171,7 +231,14 @@ impl GateIssue {
             out["frames"] = st(&merged);
         }
         out["peak_frame"] = num(self.peak_frame);
+        // clip-edit's gate patches read this rounded value back (clip_edit.rs patch_reach)
         out["max_val"] = J::Num(round1(self.max_val));
+        if let Some(unit) = unit_of(&self.metric) {
+            out["unit"] = st(unit);
+        }
+        if let Some(threshold) = self.threshold.filter(|t| t.is_finite()) {
+            out["threshold"] = J::Num(threshold);
+        }
         if let Some(pos) = self.focus_pos {
             let r = round1_pos(pos);
             out["focus_pos"] = nums([r[0], r[1], r[2]]);
@@ -192,7 +259,12 @@ pub(crate) fn build_gate_report(
     mut issues: Vec<GateIssue>,
     max_issues_limit: usize,
 ) -> J {
-    let norm_status = normalize_status(status);
+    let norm_status = match Verdict::of_status(status) {
+        Some(Verdict::Fail) => "FAIL",
+        Some(Verdict::Warn) => "WARN",
+        // no verdict (unmeasured, unrated) never lowers the report
+        Some(Verdict::Pass) | None => "PASS",
+    };
     let checked = arr(vec![num(frames_checked[0]), num(frames_checked[1])]);
 
     if norm_status == "PASS" && issues.is_empty() {
@@ -207,9 +279,8 @@ pub(crate) fn build_gate_report(
             .then_with(|| a.target.cmp(&b.target))
     });
 
-    let limit = max_issues_limit.clamp(1, 32);
     let total = issues.len();
-    let mut keep = total.min(limit);
+    let mut keep = total.min(max_issues_limit);
     let mut omitted = total.saturating_sub(keep);
 
     loop {
@@ -310,6 +381,38 @@ mod tests {
         assert_eq!(first["metric"], st("bone_length_change_pct"));
         assert_eq!(first["frames"], st("12-15,20"));
         assert_eq!(first["max_val"], J::Num(12.3));
+        assert_eq!(first["unit"], st("%"));
         assert_eq!(first["focus_pos"], nums([0.1, 1.3, -0.3]));
+    }
+
+    #[test]
+    fn verdict_reads_status_then_passed_and_nothing_else() {
+        let v = |s: &str| verdict_of(&crate::json::parse(s.as_bytes()).unwrap());
+        assert_eq!(v(r#"{"status":"OK"}"#), Some(Verdict::Pass));
+        assert_eq!(v(r#"{"status":"PASS","passed":false}"#), Some(Verdict::Pass));
+        assert_eq!(v(r#"{"status":"warn"}"#), Some(Verdict::Warn));
+        assert_eq!(v(r#"{"passed":false}"#), Some(Verdict::Fail));
+        assert_eq!(v(r#"{"status":"DONE","passed":true}"#), Some(Verdict::Pass));
+        assert_eq!(v(r#"{"status":"unmeasured"}"#), None);
+        assert_eq!(v(r#"{"ok":true,"node_count":3}"#), None);
+        let unrated = build_gate_report("unrated", [0, 0], Vec::new(), 8);
+        assert_eq!(unrated["status"], st("PASS"));
+    }
+
+    #[test]
+    fn gate_rows_carry_value_unit_and_threshold() {
+        let issue = GateIssue::target("foot_slide_cm", "foot.L", 2.0, 2.34, 3, vec![3], None)
+            .with_threshold(0.02);
+        let report = build_gate_report("warn", [0, 9], vec![issue], 8);
+        let row = &report["failures"].items().unwrap()[0];
+        assert_eq!(report["status"], st("WARN"));
+        assert_eq!(row["max_val"], J::Num(2.3));
+        assert_eq!(row["unit"], st("cm"));
+        assert_eq!(row["threshold"], J::Num(0.02));
+        let unjudged = GateIssue::target("fall", "root", 1.0, 1.0, 0, vec![0], None);
+        let report = build_gate_report("fail", [0, 9], vec![unjudged], 8);
+        let row = &report["failures"].items().unwrap()[0];
+        // the unit is a fact of the metric; the bound is absent because nothing was judged
+        assert_eq!((&row["unit"], &row["threshold"]), (&st("deg"), &J::Null));
     }
 }

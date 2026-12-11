@@ -28,6 +28,85 @@ pub(super) struct Scene<'j> {
     pub(super) terrain_built: Option<crate::environment::TerrainBuilt>,
     pub(super) instance_groups: Vec<crate::environment::InstanceGroupBuilt>,
     pub(super) env_far: f64,
+    /// `shot.auto` parsed from the job as written (all off without `auto`).
+    pub(super) auto: crate::film::auto::AutoSwitch,
+    /// Actors with motion (`MOTION_FIELDS` or a skinned mesh); every actor when none has motion.
+    pub(super) subjects: Vec<usize>,
+    /// Per actor, its part of `lo`/`hi` (infinite when the actor does not frame the shot).
+    pub(super) actor_bounds: Vec<(V, V)>,
+    pub(super) script: Option<crate::acting::Script>,
+    /// `result.acting.stage` table (J::Null without `stage`).
+    pub(super) stage_rows: J,
+    pub(super) ui: Option<crate::ui::Ui>,
+    /// `screen_shaders`: (pass, [t0, t1] output s, hold, to).
+    pub(super) screen: Vec<(
+        crate::screen_shader::ScreenShaderSpec,
+        [f64; 2],
+        bool,
+        crate::screen_shader::ScreenTo,
+    )>,
+    /// `to` image paths of `screen`; `ScreenTo::Image` indexes them.
+    pub(super) screen_pictures: Vec<String>,
+}
+
+/// Actor fields that move an actor (w3l subject rule); a skinned mesh counts too.
+const MOTION_FIELDS: [&str; 6] = [
+    "clip",
+    "beats",
+    "motion_6dof",
+    "flight_6dof",
+    "ik_targets",
+    "locomotion",
+];
+
+/// The shot's working-memory refusal: `what` brought the estimate to `need` bytes, over `limit` (`--mem-mb`).
+pub(super) fn over_budget<T>(what: &str, need: usize, limit: usize) -> R<T> {
+    let mb = |b: usize| b as f64 / (1 << 20) as f64;
+    fail(&format!(
+        "{what} brings the working-memory estimate to {:.0} MB, over the {:.0} MB working-memory budget; raise --mem-mb",
+        mb(need),
+        mb(limit)
+    ))
+}
+
+/// Charges an actor's model right after it loads: mesh_sequence frame `fi` at its footprint, else
+/// the actor's `model` with its skinning scratch. The staging pre-pass and the actor loop share it,
+/// so each model is charged once, with one estimate and one refusal text.
+fn charge_model(
+    m: &Model,
+    frame: Option<usize>,
+    label: &str,
+    budget: &mut usize,
+    limit: usize,
+) -> R<()> {
+    *budget += m.footprint()
+        + match frame {
+            Some(_) => 0,
+            None => m.meshes.iter().map(|m| m.verts.len() * 96).sum::<usize>(),
+        };
+    if *budget > limit {
+        let what = match frame {
+            Some(fi) => format!("actor {label} mesh_sequence frame {fi}"),
+            None => format!("actor {label} model"),
+        };
+        return over_budget(&what, *budget, limit);
+    }
+    Ok(())
+}
+
+type Decoded = std::collections::BTreeMap<usize, Arc<crate::material::Texture>>;
+
+/// The glTF images this shot already decoded for `m`. The model cache hands one `Arc` per file
+/// (canonical path, mtime, length), so `Arc` identity is file identity; holding it rules out a reused address.
+fn decoded_for<'a>(memo: &'a mut Vec<(Arc<Model>, Decoded)>, m: &Arc<Model>) -> &'a mut Decoded {
+    let i = match memo.iter().position(|(k, _)| Arc::ptr_eq(k, m)) {
+        Some(i) => i,
+        None => {
+            memo.push((m.clone(), Decoded::new()));
+            memo.len() - 1
+        }
+    };
+    &mut memo[i].1
 }
 
 pub(super) fn bounds_sphere(lo: [f64; 3], hi: [f64; 3]) -> (V, f64) {
@@ -40,6 +119,7 @@ impl<'j> Scene<'j> {
         j: &'j J,
         state_in: Option<&J>,
         load: &impl Fn(&Path) -> R<Arc<Model>>,
+        auto: crate::film::auto::AutoSwitch,
     ) -> R<Self> {
         let (w, h) = dimensions(j)?;
         let names: Vec<String> = if j["passes"] == J::Null {
@@ -139,8 +219,68 @@ impl<'j> Scene<'j> {
             .enumerate()
             .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
             .collect();
-        let (mut anchored, flight_solve_ms) = prepare_ext_anchors(j, &specs, &labels, fps)?;
+        let (mut anchored, mut flights, flight_solve_ms) =
+            prepare_ext_anchors(j, &specs, &labels, fps)?;
         let all_anchored = anchored.iter().all(Option::is_some);
+        // One decision for model and mesh_sequence actors: drawn Materials take material_keys color and
+        // emissive as a paint patch, clay surfaces take them as FrameMatMod.
+        let draws_paint = !zero && j["appearance"].s().unwrap_or("material") == "material";
+        // Staging and the script place actors from rest geometry: their full models load and are charged
+        // here, in actor order, and the actor loop reuses them uncharged. Only a timeline reads the
+        // patched spec; other readers keep the request.
+        let (rest_models, timeline_specs, stage_rows, script) =
+            if j["script"] == J::Null && specs.iter().all(|a| a["stage"] == J::Null) {
+                (vec![], vec![], J::Null, None)
+            } else {
+                let models = specs
+                    .iter()
+                    .zip(&labels)
+                    .map(|(a, label)| {
+                        let (m, frame) = match &a["model"] {
+                            J::Null => (
+                                load(&expand_mesh_sequence(&a["mesh_sequence"])?[0])?,
+                                Some(0),
+                            ),
+                            src => (load(Path::new(src.s()?))?, None),
+                        };
+                        charge_model(&m, frame, label, &mut budget, mem_limit)?;
+                        Ok(m)
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                let (mut patched, rows) = crate::staging::resolve(&specs, &labels, &models)?;
+                let places = specs
+                    .iter()
+                    .zip(&patched)
+                    .map(|(a, p)| Ok(crate::assemble::transform(p.as_ref().unwrap_or(*a))?.mat()))
+                    .collect::<R<Vec<M>>>()?;
+                let script = {
+                    let rest: Vec<(&Model, M)> = models
+                        .iter()
+                        .map(|m| &**m)
+                        .zip(places.iter().copied())
+                        .collect();
+                    crate::acting::Script::resolve(j, &labels, &rest, None)?
+                };
+                if let Some(s) = &script {
+                    let mut walks = s.walks();
+                    walks.sort_by_key(|w| w.actor);
+                    for mine in walks.chunk_by(|x, y| x.actor == y.actor) {
+                        let ai = mine[0].actor;
+                        let spec = patched[ai].get_or_insert_with(|| specs[ai].clone());
+                        let locomotion =
+                            crate::staging::walk_spec(mine, places[ai], spec["clip"].s().ok());
+                        spec["locomotion"] = locomotion;
+                        if let J::Obj(o) = spec {
+                            o.remove("clip");
+                        }
+                    }
+                }
+                (models, patched, rows, script)
+            };
+        let mut subjects = vec![];
+        let mut actor_bounds = Vec::with_capacity(specs.len());
+        // actors load one after another here, so a plain local map cannot decode twice
+        let mut decoded: Vec<(Arc<Model>, Decoded)> = vec![];
         for (ai, a) in specs.iter().copied().enumerate() {
             let sequence = if a["mesh_sequence"] != J::Null {
                 let ms = &a["mesh_sequence"];
@@ -157,31 +297,42 @@ impl<'j> Scene<'j> {
                     "loop" => SeqMode::Loop,
                     other => return fail(&format!("unknown mesh_sequence mode '{other}'")),
                 };
-                let need_mat_uv = a["material_keys"] != J::Null;
+                let need_mat_uv = a["material_keys"] != J::Null || j["material_keys"] != J::Null;
                 let mut frames = Vec::with_capacity(paths.len());
                 for (fi, p) in paths.iter().enumerate() {
                     let sm = if zero && explicit_camera && fi > 0 {
                         continue;
-                    } else if zero && explicit_camera {
-                        Arc::new(Model::rig(p)?)
+                    } else if let Some(m) = rest_models
+                        .get(ai)
+                        .filter(|_| fi == 0 && a["model"] == J::Null)
+                    {
+                        m.clone()
                     } else {
-                        load(p)?
+                        let sm = if zero && explicit_camera {
+                            Arc::new(Model::rig(p)?)
+                        } else {
+                            load(p)?
+                        };
+                        charge_model(&sm, Some(fi), &labels[ai], &mut budget, mem_limit)?;
+                        sm
                     };
-                    budget += sm.footprint();
-                    if budget > mem_limit {
-                        return fail("mesh_sequence exceeds working memory estimate");
-                    }
-                    let sp = if !zero && j["appearance"].s().unwrap_or("material") == "material" {
-                        let mat = Materials::load_budget_opts(
+                    let sp = if draws_paint {
+                        let mat = Materials::load_for(
                             &sm,
                             j,
+                            Some(ai),
                             texture_budget.min(mem_limit - budget),
                             need_mat_uv,
+                            decoded_for(&mut decoded, &sm),
                         )?;
                         texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
                         budget += mat.footprint();
                         if budget > mem_limit {
-                            return fail("mesh_sequence textures exceed working memory estimate");
+                            return over_budget(
+                                &format!("actor {} mesh_sequence frame {fi} textures", labels[ai]),
+                                budget,
+                                mem_limit,
+                            );
                         }
                         Some(mat)
                     } else {
@@ -199,24 +350,23 @@ impl<'j> Scene<'j> {
                 None
             };
             let has_explicit_model = a["model"] != J::Null;
-            let model = if has_explicit_model {
+            let model = if let Some(m) = rest_models.get(ai) {
+                m.clone()
+            } else if has_explicit_model {
                 let src = Path::new(a["model"].s()?);
                 let m = if zero && explicit_camera {
                     Arc::new(Model::rig(src)?)
                 } else {
                     load(src)?
                 };
-                budget +=
-                    m.footprint() + m.meshes.iter().map(|m| m.verts.len() * 96).sum::<usize>();
-                if budget > mem_limit {
-                    return fail("shot exceeds working memory estimate");
-                }
+                charge_model(&m, None, &labels[ai], &mut budget, mem_limit)?;
                 m
             } else {
                 sequence.as_ref().unwrap().frames[0].0.clone()
             };
+            let tl_spec = timeline_specs.get(ai).and_then(Option::as_ref).unwrap_or(a);
             let mut timeline =
-                crate::shot_beats::Timeline::with_loader(a, &model, &mut |p: &Path| load(p))?;
+                crate::shot_beats::Timeline::with_loader(tl_spec, &model, &mut |p: &Path| load(p))?;
             timeline.set_fps(&model, fps);
             let is_anchored = anchored[ai].is_some();
             if let Some(anchor) = anchored[ai].take() {
@@ -224,20 +374,20 @@ impl<'j> Scene<'j> {
             }
             if a["inherit_state"] == J::Bool(true) {
                 let state = state_in.ok_or("actors[].inherit_state requires initial_state")?;
-                let (root, yaw, ground) = crate::shot_world::inherit_actor(state, &labels[ai], ai)?;
-                timeline.inherit(&model, root, yaw, ground);
+                let (root, yaw, ground, bone) =
+                    crate::shot_world::inherit_actor(state, &labels[ai], ai)?;
+                timeline.inherit(&model, root, yaw, ground, bone);
             }
             let physics = crate::physics::Physics::new(a, &model)?;
-            let mat_keys = crate::material::MaterialKeys::parse(a, &model)?;
-            let paint = if has_explicit_model
-                && !zero
-                && j["appearance"].s().unwrap_or("material") == "material"
-            {
-                let material = Materials::load_budget_opts(
+            let mat_keys = crate::material::MaterialKeys::parse(j, a, &model, !draws_paint)?;
+            let paint = if has_explicit_model && draws_paint {
+                let material = Materials::load_for(
                     &model,
                     j,
+                    Some(ai),
                     texture_budget.min(mem_limit - budget),
                     !mat_keys.is_empty(),
+                    decoded_for(&mut decoded, &model),
                 )?;
                 texture_budget = texture_budget.saturating_sub(material.texture_bytes());
                 Some(material)
@@ -257,15 +407,17 @@ impl<'j> Scene<'j> {
                         .sum::<usize>()
             });
             if budget > mem_limit {
-                return fail("shot textures exceed working memory estimate");
+                let what = format!("actor {} textures", labels[ai]);
+                return over_budget(&what, budget, mem_limit);
             }
+            let (mut alo, mut ahi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
             if !(zero && explicit_camera) && (!is_anchored || all_anchored) {
                 if let Some(ref seq) = sequence {
                     for (sm, _) in &seq.frames {
                         let world = sm.world(&sm.rest);
                         for mesh in &sm.meshes {
                             for p in mesh.skin(&world) {
-                                timeline.bounds(p, &mut lo, &mut hi);
+                                timeline.bounds(p, &mut alo, &mut ahi);
                             }
                         }
                     }
@@ -273,13 +425,26 @@ impl<'j> Scene<'j> {
                     let world = model.world(&model.rest);
                     for mesh in &model.meshes {
                         for p in mesh.skin(&world) {
-                            timeline.bounds(p, &mut lo, &mut hi);
+                            timeline.bounds(p, &mut alo, &mut ahi);
                         }
                     }
+                }
+                for i in 0..3 {
+                    lo[i] = lo[i].min(alo[i]);
+                    hi[i] = hi[i].max(ahi[i]);
                 }
             } else if zero && explicit_camera {
                 lo = [0.; 3];
                 hi = [0.; 3];
+            }
+            actor_bounds.push((V::from(alo), V::from(ahi)));
+            if MOTION_FIELDS.iter().any(|k| tl_spec[*k] != J::Null)
+                || model
+                    .meshes
+                    .iter()
+                    .any(|m| !m.binds.is_empty() && !m.weights.is_empty())
+            {
+                subjects.push(ai);
             }
             let mut joints = std::collections::BTreeSet::new();
             if names.iter().any(|n| n == "pose2d") {
@@ -326,14 +491,56 @@ impl<'j> Scene<'j> {
                 paint,
                 mat_keys,
                 sequence,
+                flight: flights[ai].take(),
                 shell_meta,
                 shell_states: vec![],
                 fp_hide_mesh: vec![],
                 fp_filtered_tris: vec![],
             });
         }
+        if subjects.is_empty() {
+            subjects = (0..actors.len()).collect();
+        }
+        let ui = if j["ui"] == J::Null {
+            None
+        } else {
+            // I8: the script's `say` lines in output seconds, for `ui.subtitles.from: "script"`
+            let mut said = vec![];
+            for s in &script {
+                for i in s
+                    .items
+                    .iter()
+                    .filter(|i| i.verb == crate::acting::Verb::Say)
+                {
+                    said.push((
+                        labels[i.who].as_str(),
+                        i.spec["say"].s()?,
+                        s.out_s(i.start)?,
+                        s.out_s(i.main_end)?,
+                    ));
+                }
+            }
+            crate::ui::Ui::parse(&j["ui"], w, h, fps, &said)?
+        };
+        let mut screen_pictures = Vec::new();
+        let screen = j["screen_shaders"]
+            .list()?
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                crate::screen_shader::parse_shot(
+                    e,
+                    &format!("screen_shaders.{i}"),
+                    &mut screen_pictures,
+                )
+            })
+            .collect::<R<Vec<_>>>()?;
         if !lo[0].is_finite() {
-            return fail("shot requires drawable actors");
+            // X17: a shot with `ui` and no actor (an end card) frames a unit box at the origin
+            if !specs.is_empty() || ui.is_none() {
+                return fail("shot requires drawable actors");
+            }
+            (lo, hi) = ([-0.5; 3], [0.5; 3]);
         }
         let center = bounds_sphere(lo, hi).0;
         let terrain_sun_dir = film
@@ -387,6 +594,14 @@ impl<'j> Scene<'j> {
             terrain_built,
             instance_groups,
             env_far,
+            auto,
+            subjects,
+            actor_bounds,
+            script,
+            stage_rows,
+            ui,
+            screen,
+            screen_pictures,
         })
     }
 
@@ -398,11 +613,18 @@ impl<'j> Scene<'j> {
         self.mem_limit.saturating_add(40 << 20).max(320 << 20)
     }
 
+    /// `name`: a node name (exact match first, as before), else a body role (`head`, `hand.R`, ...).
     pub(super) fn resolve_bone(&self, actor: usize, name: Option<&str>) -> R<Option<usize>> {
         let a = self
             .actors
             .get(actor)
             .ok_or("attachment actor out of range")?;
-        name.map(|n| a.model.id(n)).transpose()
+        name.map(|n| {
+            a.model.id(n).or_else(|_| {
+                let path = format!("actor {}", self.labels[actor]);
+                a.timeline.body.bone(&a.model, n, &path)
+            })
+        })
+        .transpose()
     }
 }

@@ -289,6 +289,8 @@ fn review_film(
             "fog",
             "bloom",
             "exposure",
+            "pbr",
+            "shadow_size",
         ]
         .iter()
         .any(|&k| j[k] != J::Null)
@@ -360,7 +362,12 @@ pub fn render(m: &Model, j: &J) -> R<J> {
             "side" => "side",
             "front" => "front",
             "game" => "game",
-            _ => return fail("unknown view"),
+            other => {
+                return fail(&format!(
+                    "unknown view '{other}'{}",
+                    crate::discovery::name_help(other, ["side", "front", "game"])
+                ));
+            }
         },
         s,
         s,
@@ -368,8 +375,15 @@ pub fn render(m: &Model, j: &J) -> R<J> {
         &pose.points,
         center,
     );
-    if clip.duration > 600. {
-        return fail("review exceeds 10 minutes");
+    // up to the old 10-minute limit as before; past it only trails holds memory per frame (every
+    // frame's bone transforms), while a sheet streams its rows
+    if op == "trails" && clip.duration > 600. {
+        crate::dynamics::check_track_size(
+            "trails frames x bones",
+            ((clip.duration * fps).round() + 1.) * m.names.len() as f64,
+            std::mem::size_of::<M>(),
+            "shorten the clip or lower fps",
+        )?;
     }
     let review_fps = if op == "sheet" { 6. } else { fps };
     let initial = cam;
@@ -648,7 +662,18 @@ fn render_trails(
                     ],
                     "tail" => &["tail"],
                     "head" => &["head", "neck", "jaw"],
-                    _ => return fail("unknown bone group; define it in bone_groups"),
+                    _ => {
+                        let custom = j["bone_groups"].obj().map(|g| g.keys().map(String::as_str));
+                        return fail(&format!(
+                            "unknown bone group '{name}'; define it in bone_groups{}",
+                            crate::discovery::name_help(
+                                name,
+                                ["legs", "tail", "head"]
+                                    .into_iter()
+                                    .chain(custom.into_iter().flatten())
+                            )
+                        ));
+                    }
                 };
                 for &id in &bones {
                     let n = m.names[id].to_ascii_lowercase();
@@ -997,7 +1022,15 @@ fn compare(
         return fail("compare needs 1..16 clips and even size");
     }
     let width = s * clips.len();
-    dimensions(width, 2 * s)?;
+    // up to the old 8-megapixel frame as before; past it the frame's working memory decides
+    if width * 2 * s > 8_388_608 {
+        crate::dynamics::check_track_size(
+            "compare frame pixels (size x clips x 2 size)",
+            (width * 2 * s) as f64,
+            12,
+            "lower size or the clip count",
+        )?;
+    }
     let mut video_columns = vec![];
     let mut overlays = std::collections::BTreeMap::new();
     let mut rig_columns = vec![];
@@ -1014,7 +1047,7 @@ fn compare(
         } else {
             if item["overlay"] != J::Null {
                 let spec = &item["overlay"];
-                let cams = crate::stages::doc(spec, "cameras")?;
+                let cams = crate::input_doc(spec, "cameras")?;
                 let panel = crate::stages::panel(&cams, spec["panel"].s()?)?;
                 let video = crate::video::Video::open_panel(
                     spec,
@@ -1072,9 +1105,6 @@ fn compare(
         .iter()
         .map(|(_, v)| (v.frames.len() - 1) as f64 / fps)
         .fold(clip_duration, f64::max);
-    if duration > 600. {
-        return fail("comparison exceeds 10 minutes");
-    }
     let count = (duration * fps).round() as usize + 1;
     for take in &takes {
         let initial = cams;

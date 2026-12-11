@@ -34,42 +34,60 @@ impl IndexMut<&str> for J {
     }
 }
 impl J {
+    /// What a value is, for "expected X, got Y" errors: kind plus a short preview of scalars.
+    pub(crate) fn got(&self) -> String {
+        match self {
+            Self::Null => "null".into(),
+            Self::Bool(x) => format!("boolean {x}"),
+            Self::Num(x) => format!("number {x}"),
+            Self::Str(x) if x.chars().count() > 32 => {
+                format!("string {:?}...", x.chars().take(32).collect::<String>())
+            }
+            Self::Str(x) => format!("string {x:?}"),
+            Self::Arr(a) => format!("array of {} items", a.len()),
+            Self::Obj(_) => "object".into(),
+        }
+    }
+    fn expected<T>(&self, what: &str) -> R<T> {
+        fail(&format!("expected {what}, got {}", self.got()))
+    }
     pub fn items(&self) -> R<&[J]> {
         match self {
             Self::Arr(x) => Ok(x),
-            _ => fail("expected array"),
+            _ => self.expected("array"),
         }
     }
     pub fn obj(&self) -> R<&BTreeMap<String, J>> {
         match self {
             Self::Obj(x) => Ok(x),
-            _ => fail("expected object"),
+            _ => self.expected("object"),
         }
     }
     pub fn s(&self) -> R<&str> {
         match self {
             Self::Str(x) => Ok(x),
-            _ => fail("expected string"),
+            _ => self.expected("string"),
         }
     }
     pub fn f(&self) -> R<f64> {
         match self {
             Self::Num(x) => Ok(*x),
-            _ => fail("expected finite number"),
+            _ => self.expected("finite number"),
         }
     }
     pub fn u(&self) -> R<usize> {
-        let x = self.f()?;
-        if x < 0. || x.fract() != 0. || x > u32::MAX as f64 {
-            return fail("expected unsigned integer");
+        match self {
+            Self::Num(x) if *x >= 0. && x.fract() == 0. && *x <= u32::MAX as f64 => {
+                Ok(*x as usize)
+            }
+            _ => self.expected("unsigned integer"),
         }
-        Ok(x as usize)
     }
     pub fn flag(&self) -> R<bool> {
         match self {
             Self::Bool(x) => Ok(*x),
             Self::Num(x) if *x == 0. || *x == 1. => Ok(*x == 1.),
-            _ => fail("expected boolean"),
+            _ => self.expected("boolean"),
         }
     }
     pub fn opt_u(&self, d: usize) -> R<usize> {
@@ -99,7 +117,7 @@ impl J {
     pub fn numbers<const N: usize>(&self) -> R<[f64; N]> {
         let a = self.items()?;
         if a.len() != N {
-            return fail("wrong vector dimension");
+            return fail(&format!("expected {N} numbers, got {} items", a.len()));
         }
         let mut res = [0.; N];
         for (v, x) in res.iter_mut().zip(a) {
@@ -125,16 +143,33 @@ impl J {
             _ => inline,
         }
     }
+    /// Every number as the value it holds: files, IPC frames, hashes.
     pub fn dump(&self) -> String {
         let mut s = String::new();
-        self.encode(&mut s);
+        self.encode(&mut s, false);
         s
     }
-    fn encode(&self, s: &mut String) {
+    /// The text of a reply, read by an LLM: a non-integer at 6 significant digits, never coarser than
+    /// 0.001 (a frame time or a far position keeps its value), in its shortest form (`0.5`,
+    /// `1.7e-6`), -0 as 0; an integer (id, frame, count, bytes) exact. Under an
+    /// `adjusted` key every number stays exact, so a `got` never prints equal to its `used`.
+    pub fn reply_text(&self) -> String {
+        let mut s = String::new();
+        self.encode(&mut s, true);
+        s
+    }
+    fn encode(&self, s: &mut String, round: bool) {
         use std::fmt::Write;
         match self {
             Self::Null => s.push_str("null"),
             Self::Bool(x) => s.push_str(if *x { "true" } else { "false" }),
+            Self::Num(x) if round && x.fract() != 0. => {
+                let decimals = (5 - x.abs().log10().floor() as i32).max(3) as usize;
+                let x: f64 = format!("{x:.decimals$}").parse().unwrap_or(*x);
+                let (plain, sci) = (format!("{x}"), format!("{x:e}"));
+                s.push_str(if sci.len() < plain.len() { &sci } else { &plain })
+            }
+            Self::Num(x) if round => write!(s, "{}", x + 0.).unwrap(),
             Self::Num(x) => write!(s, "{x}").unwrap(),
             Self::Str(x) => {
                 s.push('"');
@@ -157,7 +192,7 @@ impl J {
                     if i > 0 {
                         s.push(',')
                     }
-                    v.encode(s)
+                    v.encode(s, round)
                 }
                 s.push(']')
             }
@@ -167,9 +202,9 @@ impl J {
                     if i > 0 {
                         s.push(',')
                     }
-                    st(k).encode(s);
+                    st(k).encode(s, false);
                     s.push(':');
-                    v.encode(s)
+                    v.encode(s, round && k != "adjusted")
                 }
                 s.push('}')
             }
@@ -192,12 +227,28 @@ pub fn obj<const N: usize>(a: [(&str, J); N]) -> J {
     J::Obj(a.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 pub fn parse(b: &[u8]) -> R<J> {
-    let mut p = Parser(std::str::from_utf8(b)?.trim_start_matches('\u{feff}'));
-    let j = p.value(0)?;
-    if !p.0.trim().is_empty() {
-        return fail("trailing JSON");
+    let src = std::str::from_utf8(b)
+        .map_err(|e| {
+            format!(
+                "not JSON text: invalid UTF-8 at byte {} (a binary file where a JSON file is expected?)",
+                e.valid_up_to()
+            )
+        })?
+        .trim_start_matches('\u{feff}');
+    if src.trim().is_empty() {
+        return fail("empty input: expected a JSON value");
     }
-    Ok(j)
+    let mut p = Parser(src);
+    let parsed = p.value(0).and_then(|j| {
+        p.0 = p.0.trim_start();
+        if p.0.is_empty() { Ok(j) } else { fail("trailing JSON") }
+    });
+    parsed.map_err(|e| {
+        let before = &src[..src.len() - p.0.len()];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        format!("invalid JSON at line {line}, column {column}: {e}").into()
+    })
 }
 struct Parser<'a>(&'a str);
 impl Parser<'_> {
@@ -317,6 +368,12 @@ impl Parser<'_> {
             .0
             .find(|c: char| !matches!(c, '0'..='9' | 'e' | 'E' | '-' | '+' | '.'))
             .unwrap_or(self.0.len());
+        if n == 0 {
+            return match self.0.chars().next() {
+                Some(c) => fail(&format!("unexpected character '{c}'")),
+                None => fail("unexpected end of input"),
+            };
+        }
         let v = self.0[..n].parse::<f64>()?;
         if !v.is_finite() {
             return fail("nonfinite number");

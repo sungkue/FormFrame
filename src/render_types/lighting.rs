@@ -18,6 +18,25 @@ pub struct LocalLight {
 }
 
 impl LocalLight {
+    /// The point light (or, with `segment`, the line light of `length` along `axis` centred on `pos`) an
+    /// effect emitter casts this frame; it is identified by the emitter's request path.
+    pub(crate) fn emitter(l: &crate::vfx::EmitterLight) -> Self {
+        let (axis, length) = l.segment.unwrap_or((V(0., 0., 1.), 0.));
+        Self {
+            id: Some(Arc::from(l.path.as_str())),
+            pos: l.pos,
+            color: l.color,
+            intensity: l.intensity,
+            range: l.range,
+            dir: -V::Y,
+            cone: None,
+            axis,
+            length,
+            cast_shadows: l.cast_shadows,
+            shadow_size: 256,
+            scatter: 0.,
+        }
+    }
     pub fn pos(&self) -> V {
         self.pos
     }
@@ -157,7 +176,7 @@ impl LocalLight {
             || self.axis.len() < 0.99
             || self.range <= 0.
             || self.intensity < 0.
-            || !(0.0..=20.0).contains(&self.length)
+            || self.length < 0.
             || self.color.a().iter().any(|&c| c < 0.)
             || !(64..=1024).contains(&self.shadow_size)
             || !(0.0..=2.0).contains(&self.scatter)

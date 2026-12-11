@@ -1,75 +1,17 @@
-# FormFrame Domain Guide: `lookdev` (7 ops)
+# lookdev
 
-> 렌더·룩 작업 가이드. 세부는 `formframe tool domain lookdev --json`, `formframe tool describe --op <op> --fields look_preset,camera,terrain --json`, 골격은 `formframe tool template cinematic_shot --json`.
-> 필요할 때만 여는 카드: VFX [vfx/GUIDE.md](vfx/GUIDE.md) ([recipes](vfx/recipes.md) · [diagnosis](vfx/diagnosis.md)) · [노화·젖음](craft/surface/pbr-aging-wetness.md) · [털·이끼](craft/surface/fur-rug-moss.md) · [수묵·셀](craft/surface/npr-ink-and-cel.md) · [파편](craft/physics/rigid-debris-and-mass.md) · [연기·물](craft/physics/fluid-smoke-and-water.md) · 영상·트레일러는 [00-cinema-playbook](craft/cinematic/00-cinema-playbook.md) · [포스트·금속](craft/cinematic/post-chain-and-hero-metal.md) · [하늘·대기·월드](craft/cinematic/sky-atmosphere-and-world.md) · [우주 천체](craft/addins/cosmos-astrophysics.md) · [타격 접촉면](craft/addins/terra-2way-fsi.md) · 색인 [craft/INDEX.md](craft/INDEX.md)
+op·필드: `formframe tool domain lookdev --json`, `formframe tool describe --op shot --fields <a,b> --json`, 프리셋 목록과 내용: `formframe tool preset [<family>] [<name>] --json`. 좌표·색 공간·시간축·렌더 순서·VFX 솔버: [CONTRACT.md](CONTRACT.md). 렌더러 선택: [gpu.md](gpu.md).
 
-## 소속 명령
-- **`shot`**: 스틸 PNG / MP4 / `png_seq` 렌더러. AOV, `look_preset`/`lens`/`atmosphere`/`terrain`/`instances`, NPR, 120Hz 물리, VFX.
-- **`start`**: AI 영상 생성(I2V)용 정사영 3면 이미지 + `cameras.json`.
-- **`sheet`**: 6fps 키포즈 접촉 시트 PNG.
-- **`motion-sheet`**: 다각도 모션 궤적 시트 PNG.
-- **`compare`**: 클립/영상 나란히 비교 MP4.
-- **`trails`**: 장노출 모션 궤적 이미지.
-- **`shell`**: Shell Texturing(털·러그·이끼) 마스킹과 GLB 내보내기.
-
-## 핵심 원칙
-- `look_preset`부터 고르고 필요한 필드만 덮어쓰면 JSON이 짧아진다.
-  - 기본: `studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`
-  - 시네마틱: `cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`
-  - 모델링 점검·NPR: `modeling_catchlight`, `ink_wash_drama`, `stylized_cel`, `dark_fantasy_rim`
-- 렌더러는 `renderer: "auto"`(기본)가 무난하다. GPU를 못 쓰면 CPU로 폴백하고 `renderer_fallback`에 이유가 남는다. `"cpu"`는 결정론, `"gpu"`는 GPU가 없으면 오류. 자세한 건 [gpu.md](gpu.md).
-- 시네마틱 룩은 톤맵(`tonemap_mode`: `aces`/`agx`/`hable`), `lens`, `atmosphere`, `terrain`, `instances`, `material_overrides`를 조합한다.
-- 1인칭은 `camera_mode: "first_person"`(`camera.cull_self_head` 기본 true, `show_fp_camera`로 절두체 기즈모).
-
-## 시작값 (출발점, 보면서 조정)
-| 항목 | 키 |
+| 항목 | 엔진 동작 |
 |---|---|
-| 모션 블러 | `lens.motion_blur`: `shutter`, `samples`, `max_px`, 선택 `actor_velocity: true`, `actor_scale: 0..4` |
-| 방사 블러 | `lens.radial_blur`: `strength 0..1`, `center [u,v]`, `inner_radius 0..1.5`, `samples 4..32` |
-| 그 외 렌즈 | `halation`, `distortion`, `anamorphic_streaks`, `anamorphic_ghosts`, `dof_anamorphic`, `edge_blur`, `grade` |
-| 대기 | `atmosphere`: `sun_elevation_deg`, `clouds`, `volumetric_scatter` |
-| 지형 | `terrain.preset`: `alpine`/`canyon`/`valley`/`dunes`, `bake_shadows` |
-| 인스턴싱 | `instances`: `scatter`, `transforms`, `wind_sway`, `crown_shadow` |
-| 재질 | `material_overrides`: `match`(`*`/`?`), `preset`(`hero_metal`, `foliage`, `concrete_wet`, `brushed_steel` 등), `glint_cap`, `emissive`, GPU 전용 `custom_shader` |
-
-- `default_lights`: 기본 `true`. `false`면 CPU·GPU 양쪽에서 암묵적 기본 키/필/림 조명과 기본 앰비언트 필이 모두 꺼지고, 직접 지정한 `point_lights`/`spot_lights`/`light_keys`/`atmosphere`만 씬을 비춘다(완전 암전·호러 연출에 쓴다).
-
-## VFX
-- `vfx_trails[]`(`bone` 또는 `from_bone`+`to_bone`), `vfx_particles[]`(`sparks`, `dust`, `embers`, `rain`, `smoke`, `ink_puff`, `ring`, `bolt`, `decal`, `mesh`), `ghost_trail[]`, `impact_frames[]`(`impact_flash`/`shockwave_warp`), `vfx_fluid_2d`, `custom_shader`.
-- `trigger.kind`: `on_contact`, `on_hitstop`, `bone_speed_above`를 주면 스피드 램프(`time_scale_keys`)와 리타이밍에 자동으로 맞춰진다.
-- `ribbon_trails[]`(검기·잔상): `bone`(+`to_bone`), `base_offset`/`tip_offset` 두 로컬 점의 월드 궤적을 `sample_fps`(기본 shot fps)로 샘플해 Catmull-Rom(`subdivisions` 1~16, 기본 4)으로 잇는다. `lifetime_frames`(기본 8)보다 오래된 구간은 사라지고, `width_curve`/`alpha_curve`(`{"kind":"linear"|"ease_out"|"pow","power"}`)가 나이에 따라 폭과 알파를 줄인다. HDR 색은 `color`/`tip_color` × `intensity`. 기존 `vfx_trails`와 같은 리본 경로라 CPU/GPU 기하가 같다.
-- `vfx_particles[].sub_emitters[]`: `{on: "collision"|"expire", emitter, count?, inherit_velocity?, probability?}`. 부모가 바닥(`floor_y`)이나 `collide_aabb: {min,max}`에 처음 닿을 때, 또는 수명이 끝날 때 2차 파티클을 결정론적으로 1단계만 낸다.
-  - 엔진 제약: 자식 이미터는 `pos`/`attach`/`trigger`/`texture`/`mesh`/중첩 `sub_emitters`를 쓸 수 없다.
-- 번개·레이저·마법진: `bolt`에 푸른 코어 + 어두운 `edge_color` + `noise: 0.75`면 어둠 번개, `jitter=0, branches=0, flicker_hz=0`이면 직선 레이저, `decal` + `noise: 0` + PNG `texture` + `spin_deg_s`면 회전 마법진.
-
-## `shell` 요령
-- 실행: `formframe shell <glb> --preset fur|rug|moss [--fast|--hero] [--exclude-materials eye] [--export out.glb --export-mode engine-ready|baked-submesh] --standalone --json`
-- 주로 만지는 값: `layers`, `length`, `density`, `clump`(0..1), `taper`, `curl`, `flow`/`gravity`, `ao`, `up_min`, `curvature_weight`(`crevice|edge|both`), `exclude_*`.
-- 엔진 제약: 내보내기 `engine-ready`(기본)는 리깅/애니메이션을 보존하고 `_SHELL_MASK` `VEC4` + `extras`/`.shell.json`을 붙인다. `baked-submesh`는 활성 삼각형만 분리해 쌓고 절차적 `MASK` 머티리얼을 쓰며 `--max-baked-triangles` 상한이 있다.
-- `engine-ready` `.glb`를 `shot --renderer gpu`에 넣으면 120Hz 스프링 관성과 바람으로 털이 흔들린다(`shell_dynamics`: `wind`, `wind_gust`, `stiffness_hz`, `damping`, `inertia_scale`, `material_tint`).
-
-## 예시: 다중 AOV + 카메라워크 (`shot`)
-```json
-{
-  "op": "shot",
-  "actors": [
-    { "model": "hero.glb", "clip": "Slash", "offset": [0, 0, 0] },
-    { "model": "env_stage.glb", "offset": [0, 0, 0] }
-  ],
-  "output": "cut01.mp4",
-  "width": 1280,
-  "height": 720,
-  "fps": 30,
-  "quality": "balanced",
-  "look_preset": "cine_golden_hour",
-  "camera_keys": [
-    { "frame": 0, "pos": [2.2, 1.4, 3.0], "target": [0, 1.0, 0], "fov_deg": 38, "curve": "ease_in_out" },
-    { "frame": 29, "pos": [1.0, 1.2, 2.0], "target": [0, 1.0, 0], "fov_deg": 32 }
-  ],
-  "shake": { "frame": 12, "duration_f": 5, "amplitude": 0.04 },
-  "passes": ["rgb", "alpha", "depth", "normal", "mask", "pose2d"],
-  "audio": "slash_sfx.wav",
-  "codec": "h264"
-}
-```
-비트 타임라인·120Hz 물리·정사영 팔로우는 `actors[].beats` + `spring_chains` + `cloth_sway` + `camera: {"projection":"ortho"}` + `follow_actor` + `chapters` 조합이다.
+| 다른 문서의 `shot` 필드 | `script`·`actors[].stage`·`coverage`: [cinematic.md](cinematic.md). `ui`: [ui.md](ui.md) |
+| `look_preset` 병합 | 프리셋의 `defaults`(`shot`이면 `shot_defaults`도)를 요청에 채운다. 요청 값이 없으면 프리셋 값, 둘 다 객체면 키별로 재귀, 그 밖(배열·스칼라·`false`)은 요청 값이 남는다. 효과 블록에 `false`를 주면 그 블록은 꺼진다. `default_lights: false`면 프리셋의 `light_keys`는 채우지 않는다 |
+| `lens.motion_blur` (CPU 경로) | 이전 프레임 카메라와 현재 카메라의 재투영 차이로 번진다. 카메라가 움직이지 않으면 번지지 않고, 정사영 카메라는 액터 벡터가 없으면 건너뛴다. `actor_velocity: true`(그때 `actor_scale` 기본 1) 또는 `actor_scale` > 0이면 액터 움직임 벡터를 더한다 |
+| `look_preset` `_v2` | `<이름>_v2`는 고친 값, 같은 이름의 옛 프리셋은 값이 그대로다 |
+| `shot.auto` | 없거나 `false`면 꺼짐. `true` = `camera`·`stage`·`exposure` 모두, 객체는 구성요소별. 구성요소는 작업이 비워 둔 곳만 채운다: camera = `camera_keys`·`follow_actor`·`follow_bone`·`coverage`·`camera_mode: "first_person"`이 없고 `camera`에 `move`·`handheld_drift` 말고 키가 없을 때, stage = stage가 채우는 필드를 쓰지 않았고 `alpha` 패스가 없을 때, exposure = 작업과 `light_keys` 어디에도 `exposure`가 없을 때. 판정은 `look_preset` 병합 전 요청 기준. 객체로 켰는데 열려 있지 않으면 `adjusted` `auto.<c>`(`<c>_not_open`). 채운 값은 `result.auto` |
+| `auto.stage` | 작업 필드만 채운다(작업에 없는 것만): 둘 다 `quality` balanced, `contact_shadows`, `floor`, studio는 `background`·`floor_color`, exterior는 `atmosphere`(해 고도 35°, 세기 1.8)·`floor_color`. 조명 리그, exterior 해 방위·`aerial_fog`는 적용하지 않고 `adjusted` `auto.stage`(`stage_fields_only`, `not_wired`)를 남긴다. `result.auto.stage`의 `sun_az`(°)·`fog`(m)는 시작 카메라로 계산한 값이며 적용된 값이 아니다 |
+| `auto.exposure` | 측광 프레임(기본 첫 출력 프레임)을 화면 패스 없이 렌더해 주인공 마스크 화소의 디스플레이 휘도(0..1) 중앙값이 `band` 밖이면 이득을 곱한다, 최대 3회. 렌더 결과에만 `result.auto.exposure` `{value: 최종 exposure, meter: [처음 휘도, 마지막 이득 뒤 예측 휘도], frame}`, 처음부터 띠 안이면 없다 |
+| `result.auto` | `auto` 없이도 엔진이 고른 값: `dof_focus_m`, `depth_range_m`, `shadow_far_m`(m), `motion_blur_cut_frames`(컷 수), 각각 `{value, source, range?}`(`range` = 프레임마다 다를 때 [최소, 최대]). `auto`가 채운 것: `camera` `{yaw, pitch, fov(°), dist(m), target(월드 m), subjects(배우 인덱스), peak: [눈 최대 속도 m/s, 최대 회전 °/s], offset?, move?}`, `stage`, `exposure` |
+| `screen_shaders` 창 | `t0`·`t1` = 출력 초(0프레임부터, 프레임 시각 = 프레임/fps) 또는 마크 식, `t1` > `t0`. 진행 = `ease`((t − t0)/(t1 − t0)), 0..1로 자른다. t < `t0`이면 그리지 않는다. t > `t1`이면 `hold`(기본 true)일 때 진행 1로 계속 그리고, 아니면 그리지 않는다. `to` 없음 = 패스 밑 그림, `[r,g,b]` = sRGB 0..255 단색, 문자열 = PNG·JPEG 경로(화면에 늘림). GPU 렌더러만, CPU는 거부. 셰이더 계약: `formframe tool shader-prelude screen` |
+| `screen_shaders` 프리셋 | 방향은 그림 uv((0,0) = 왼쪽 아래). `fold`: 오른쪽 끝에서 왼쪽으로 접혀 `to`가 드러남, `u_back` [1,1,1](접힌 뒷면 색 0..1), `u_shade` 0.25. `page_turn`: 오른쪽 아래에서 왼쪽 위로 넘김, `u_radius` 0.08(그림 높이 비율), `u_back` [0.95,0.94,0.9]. `iris`: `u_center` [0.5,0.5] 원, `u_soft` 0.02(그림 높이), `u_mode` 0 = 닫힘(`from`이 안쪽에서 0으로), 1 = 열림(`to`가 안쪽에서 커짐). `uniforms`가 기본값을 바꾼다 |
+| `shot` `vfx_effects` | `look_preset` 병합 뒤·장면 로드 전에 펼쳐 `vfx_particles`·`shake`(객체였으면 배열 0번이 된다)·`material_overrides`·`material_keys`에 더하고 `vfx_effects`는 지운다. `vfx_sort`가 없으면 `depth`. 크기 H = `size_m`, 없으면 `at.actor` 레스트 높이 × scale y, 없으면 1.7 m. 속도 v 기본 √(9.81·H), T = √(H/9.81). 길이는 ×H, 속도 ×v, 시간 ×T, `amount`는 개수에만 곱한다. 지속 종류의 방출 시간 = shot 끝 − `at.t`, 끝을 모르거나 `trigger`면 12·T. `at.t`는 world 초 또는 마크 식. `dir` = 표면 법선(impact, slam, slash, explosion, dust_kick만 읽는다), `target`은 beam만(필수). dissolve는 `at.t`부터 1.5 s 동안 그 배우의 메시 이름마다 침식 0→1(같은 메시 이름의 다른 배우도 바뀐다). 시드 = `seed` + i·0x85EBCA6B. 층 구성: `tool preset vfx_effect <kind>`. `result.vfx_effects`는 드라이런에도 |

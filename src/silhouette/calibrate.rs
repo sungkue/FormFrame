@@ -11,7 +11,7 @@ pub fn calibrate(m: &Model, j: &J) -> R<J> {
     let (lo, hi) = bounds(&verts)?;
     let center = (lo + hi) * 0.5;
     let (width, h) = Video::dimensions(Path::new(j["video"].s()?))?;
-    let mut cams = crate::stages::doc(j, "cameras")?;
+    let mut cams = crate::input_doc(j, "cameras")?;
     if cams == J::Null {
         let facing = facing(m, &m.world(&m.rest), j)?;
         let mut panels = vec![];
@@ -41,6 +41,14 @@ pub fn calibrate(m: &Model, j: &J) -> R<J> {
     spec["source_frames"] = arr([num(video_frame)]);
     spec["cameras"] = cams.clone();
     let levels = pyramid(j)?;
+    // one panel's raster and score buffers at the finest level (the workspace estimate below)
+    let finest = *levels.last().unwrap();
+    crate::dynamics::check_track_size(
+        "calibrate-camera raster (side^2 px at the finest pyramid level)",
+        (finest * finest) as f64,
+        12,
+        "lower the pyramid sides",
+    )?;
     let mut params = BTreeMap::new();
     let mut reports = obj([]);
     let mut before = vec![];
@@ -220,9 +228,29 @@ pub fn calibrate(m: &Model, j: &J) -> R<J> {
     }
     cams["panels"] = arr(output);
     crate::batch::save(Path::new(j["output"].s()?), &cams)?;
+    // a panel is aligned when `score` would pass it: the silhouette_shift_px and silhouette_iou_pct bounds
+    let shift_target = crate::quality::warn_bound("silhouette_shift_px")?;
+    let iou_target = crate::quality::warn_bound("silhouette_iou_pct")?;
+    let mut warnings = vec![];
+    if let J::Obj(panels) = &mut reports {
+        for (name, r) in panels {
+            let (shift, iou) = (r["shift_after_px"].f()?, r["iou_after_pct"].f()?);
+            let reached = shift <= shift_target && iou >= iou_target;
+            r["target_reached"] = J::Bool(reached);
+            if !reached {
+                warnings.push(st(&format!(
+                    "calibrate-camera panel '{name}': after calibration the silhouette is {shift:.1} px off (score warns above {shift_target} px) with IoU {iou:.1} % (warns below {iou_target} %); the search stopped at max_yaw_deg, max_pitch_deg or max_scale_pct, or video_frame shows a pose the model's clip does not, so widen those limits or pick a matching video_frame"
+                )));
+            }
+        }
+    }
     Ok(obj([
         ("output", j["output"].clone()),
         ("video_frame", num(video_frame)),
+        ("target_reached", J::Bool(warnings.is_empty())),
+        ("shift_target_px", J::Num(shift_target)),
+        ("iou_target_pct", J::Num(iou_target)),
+        ("warnings", arr(warnings)),
         ("panels", reports),
         ("mean_iou_before_pct", J::Num(mean(&before))),
         ("mean_iou_after_pct", J::Num(mean(&after))),
