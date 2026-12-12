@@ -453,15 +453,38 @@ pub(crate) fn estimate(j: &J) -> Vec<(&'static str, J)> {
             out.extend(volumetric_cost(&film, w, h, frames, None));
         }
     }
-    if let Ok(layers) = crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None)) {
+    if let Ok(layers) = crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))
+        && !layers.is_empty()
+    {
         let layers: Vec<_> = layers.iter().collect();
-        // the fluid steps every frame from 0 to the last rendered one
+        // Warm-up starts at zero. Held frames store snapshots without stepping the grid.
         let last = if j["frame"] != J::Null {
             j["frame"].u()
         } else {
             j["end_frame"].u()
         };
-        let sim_frames = last.ok().map(|e| e + 1);
+        let sim_frames = last.ok().and_then(|end| {
+            if j["hitstops"] == J::Null && j["time_scale_keys"] == J::Null {
+                return end.checked_add(1);
+            }
+            let fps = crate::tracks::rate(&j["fps"], 30.).ok()?;
+            let clock = crate::vfx::Clock::from_job(j).ok()?;
+            if clock.stops().is_empty() && clock.scale_bounds().0 > 0. {
+                return end.checked_add(1);
+            }
+            // Never walk an unbounded timeline to estimate a single distant frame.
+            if end > crate::validate::MAX_FRAMES {
+                return None;
+            }
+            let mut previous = 0.;
+            let mut count = 1;
+            for f in 1..=end {
+                let t = clock.at(f as f64 / fps);
+                count += usize::from(t > previous);
+                previous = t;
+            }
+            Some(count)
+        });
         out.extend(crate::fluid2d::cost(&layers, sim_frames, None).map(|e| ("fluid_2d", e)));
     }
     out
