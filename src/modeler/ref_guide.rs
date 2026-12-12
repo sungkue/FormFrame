@@ -448,6 +448,16 @@ pub fn compare_model_to_ref(
     normal_path: Option<&Path>,
     diff_png_out: Option<&Path>,
 ) -> R<J> {
+    compare_model_to_ref_opts(items, depth_path, normal_path, diff_png_out, false)
+}
+
+pub(super) fn compare_model_to_ref_opts(
+    items: &[PreviewMesh<'_>],
+    depth_path: Option<&Path>,
+    normal_path: Option<&Path>,
+    diff_png_out: Option<&Path>,
+    overwrite: bool,
+) -> R<J> {
     let g = load_ref_grid(depth_path, normal_path)?;
     let Some(bounds) = Aabb::from_points(
         items
@@ -702,18 +712,7 @@ pub fn compare_model_to_ref(
         }
         canvas.label(8, 8, "SILHOUETTE DIFF");
         canvas.label(S + 8, 8, "NORMAL DIFF");
-        if let Some(parent) = out_p.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let fname = out_p
-            .file_name()
-            .ok_or("diff_png_out has no filename")?
-            .to_string_lossy();
-        let stage_target =
-            out_p.with_file_name(format!(".{fname}.{}.stage.png", std::process::id()));
-        let mut out = canvas.staged(&stage_target, None)?;
-        out.path = out_p.to_path_buf();
-        out.finish_replace()?;
+        super::preview_render::save_preview(&canvas, out_p, overwrite)?;
     }
 
     let mut res = obj([

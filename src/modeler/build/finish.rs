@@ -5,7 +5,7 @@ use crate::mesh_polish::{
     engrave_grooves_manifold, slice_mesh_by_plane,
 };
 use crate::{R, V};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub fn finalize_part_mesh(
     raw: RawMesh,
@@ -28,6 +28,20 @@ pub fn finalize_part_mesh(
             nrm[ia] = nrm[ia] + fnrm;
             nrm[ib] = nrm[ib] + fnrm;
             nrm[ic] = nrm[ic] + fnrm;
+        }
+        // UV splits duplicate vertices. Share their face sums without welding positions or UVs.
+        let mut first = HashMap::new();
+        let mut copies = Vec::new();
+        for (i, p) in raw.pos.iter().enumerate() {
+            let key = p.a().map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+            let j = *first.entry(key).or_insert(i);
+            if j != i && raw.uv.get(i) != raw.uv.get(j) && nrm[i].dot(nrm[j]) > 0.0 {
+                nrm[j] = nrm[j] + nrm[i];
+                copies.push((i, j));
+            }
+        }
+        for (i, j) in copies {
+            nrm[i] = nrm[j];
         }
         let flip = mirror_x ^ (frame.scale.iter().filter(|&&s| s < 0.0).count() % 2 == 1);
         let identity_xf = !mirror_x
@@ -317,6 +331,34 @@ pub fn finalize_part_mesh(
 mod tests {
     use super::*;
     use crate::modeler::types::{Dir, ShapeSpec, SliceOp};
+
+    #[test]
+    fn periodic_patch_keeps_uv_splits_and_continuous_normals() {
+        let scene = crate::modeler::script::eval_script(
+            "def p(a,b) = ((3+cos(b))*cos(a),(3+cos(b))*sin(a),sin(b))\n\
+             rows = [[p(i*tau/16,j*tau/12) for j in range(12)] for i in range(16)]\n\
+             base = patch(rows+[rows[0]],wrap=True)\n\
+             polished = base | smooth()",
+        )
+        .unwrap();
+        assert_eq!(scene.parts.len(), 2);
+        for part in scene.parts {
+            let m = part.mesh;
+            let check = |a: usize, b: usize| {
+                assert_eq!(m.pos[a].a(), m.pos[b].a());
+                assert_ne!(m.uv[a], m.uv[b]);
+                assert_eq!(m.nrm[a].a(), m.nrm[b].a());
+                assert!(m.nrm[a].len() > 0.999);
+            };
+            for j in 0..=12 {
+                check(j, 16 * 13 + j);
+            }
+            for i in 0..=16 {
+                check(i * 13, i * 13 + 12);
+            }
+        }
+    }
+
     #[test]
     fn slice_and_mirror() {
         let sphere = super::super::mesh::build_analytic_shape(&ShapeSpec::Sphere {

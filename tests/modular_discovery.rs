@@ -2,9 +2,19 @@ mod common;
 use common::json::{Val, parse_json};
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     process::{Command, Stdio},
 };
+
+const REQUIRED_DOMAINS: &[&str] = &[
+    "modeling",
+    "rigging",
+    "motion",
+    "lookdev",
+    "cinematic",
+    "pipeline",
+];
 
 fn run_cli(args: &[&str], stdin_data: Option<&str>) -> (i32, String) {
     let mut cmd = Command::new(common::bin());
@@ -63,18 +73,26 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         out_idx.len()
     );
     let idx = parse_json(&out_idx);
-    // Counts are compared against each other, not against a number, so adding an op needs no test edit.
-    let domains = idx.get("domains").as_arr();
-    assert_eq!(domains.len(), 6);
-    let listed_ops: usize = domains.iter().map(|d| d.get("ops").as_arr().len()).sum();
-    assert_eq!(idx.get("total_ops").as_f64(), listed_ops as f64);
-    let modeling_ops = domains
-        .iter()
-        .find(|d| d.get("id").as_str() == "modeling")
-        .expect("modeling domain in index")
-        .get("ops")
-        .as_arr()
-        .len();
+    let mut domains = BTreeMap::new();
+    let mut listed_ops = BTreeSet::new();
+    for domain in idx.get("domains").as_arr() {
+        let id = domain.get("id").as_str();
+        let ops = domain.get("ops").as_arr();
+        assert!(
+            !id.is_empty() && !ops.is_empty(),
+            "empty domain: {domain:?}"
+        );
+        assert!(domains.insert(id, ops).is_none(), "duplicate domain: {id}");
+        for op in ops {
+            let op = op.as_str();
+            assert!(listed_ops.insert(op), "duplicate op: {op}");
+        }
+    }
+    for &id in REQUIRED_DOMAINS {
+        assert!(domains.contains_key(id), "missing domain: {id}");
+    }
+    assert_eq!(idx.get("total_ops").as_f64(), listed_ops.len() as f64);
+    let modeling_ops = domains["modeling"].len();
 
     let (c_dom, out_dom) = run_cli(&["tool", "domain", "modeling", "--json"], None);
     assert_eq!(c_dom, 0, "tool domain modeling failed: {out_dom}");
@@ -84,7 +102,10 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         out_dom.len()
     );
     let dom = parse_json(&out_dom);
-    assert_eq!(dom.get("doc").as_str(), "docs/ai/modeling.md");
+    assert_eq!(dom.get("doc").as_str(), "formframe make-model spec");
+    let (code, spec) = run_cli(&["make-model", "spec"], None);
+    assert_eq!(code, 0, "{spec}");
+    assert!(spec.contains("box"));
     assert_eq!(dom.get("ops").as_arr().len(), modeling_ops);
 
     let (c_pol, out_pol) = run_cli(
@@ -205,6 +226,38 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         "missing suggestion: {out_typo}"
     );
 
+    let (code, vfx) = run_cli(
+        &[
+            "tool",
+            "describe",
+            "--op",
+            "shot",
+            "--fields",
+            "vfx_combustion,vfx_particles.light,vfx_sort,ribbon_trails.soft_depth,vfx_trails.soft_depth,vfx_particles.soft_depth",
+            "--with-result",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{vfx}");
+    let doc = parse_json(&vfx);
+    assert_eq!(
+        doc.get("doc").as_str(),
+        "formframe tool template vfx_action_shot --json"
+    );
+    let (code, example) = run_cli(&["tool", "template", "vfx_action_shot", "--json"], None);
+    assert_eq!(code, 0, "{example}");
+    assert_eq!(parse_json(&example).get("op").as_str(), "shot");
+    let fields = doc.get("fields");
+    let light = fields.get("vfx_particles.light").get("fields").as_obj();
+    assert!(light.contains_key("scatter") && light.contains_key("reference_energy"));
+    assert!(
+        doc.get("result")
+            .get("fields")
+            .as_obj()
+            .contains_key("vfx_combustion")
+    );
+
     let (c_top, out_top) = run_cli(&["tool", "describe", "--op", "shot", "--json"], None);
     assert_eq!(c_top, 0, "shot summary failed: {out_top}");
     assert!(
@@ -269,7 +322,17 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     let (c_full, out_full) = run_cli(&["tool", "describe", "--json"], None);
     assert_eq!(c_full, 0);
     let full = parse_json(&out_full);
-    assert_eq!(full.get("oneOf").as_arr().len(), listed_ops);
+    let entries = full.get("oneOf").as_arr();
+    assert_eq!(entries.len(), listed_ops.len());
+    let defs = full.get("$defs").as_obj();
+    let mut schema_ops = BTreeSet::new();
+    for entry in entries {
+        let reference = entry.get("$ref").as_str();
+        let key = reference.strip_prefix("#/$defs/").expect("local op schema");
+        let op = defs[key].get("properties").get("op").get("const").as_str();
+        assert!(schema_ops.insert(op), "duplicate schema op: {op}");
+    }
+    assert_eq!(listed_ops, schema_ops);
     assert_eq!(
         full.get("x-workflows")
             .get("master_modeling")
@@ -367,14 +430,7 @@ fn templates_and_domain_guidance_do_not_prescribe_checks() {
         None,
     );
     assert_ne!(code, 0, "old template name must be gone");
-    for domain in [
-        "modeling",
-        "rigging",
-        "motion",
-        "lookdev",
-        "cinematic",
-        "pipeline",
-    ] {
+    for &domain in REQUIRED_DOMAINS {
         let (code, out) = run_cli(&["tool", "domain", domain, "--json"], None);
         assert_eq!(code, 0, "{out}");
         for banned in [

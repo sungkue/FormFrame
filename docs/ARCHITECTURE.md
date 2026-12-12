@@ -10,7 +10,7 @@
 |---|---|---|
 | [README.md](../README.md) | Humans (English) | Overview, 42-op map, cross-platform quickstart, feature highlights |
 | [README.ko.md](../README.ko.md) | Humans (한국어) | 전체 기능 설명, 렌더링·VFX·모션·배치 상세 가이드 |
-| [AGENTS.md](../AGENTS.md) | AI Agents | Discovery commands (`tool index` → `domain` → `describe`, `template`, `preset`) with their size bounds, workflow template names, 6-domain op table with doc links, CLI flags (connection, resources, `shot` explore/override/scope tools), response shape |
+| [AGENTS.md](../AGENTS.md) | AI Agents | Discovery commands (`tool index` → `domain` → `describe`, `template`, `preset`) with their size bounds, workflow lookup, 6-domain op table with built-in commands, CLI flags (connection, resources, `shot` explore/override/scope tools), response shape |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, structure audit, staged refactoring and expansion design |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero-crate & clean-room code purity rules, verification workflow, CLA requirement |
 | [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | AGPL-3.0-or-later / Commercial dual-license core & user-installed external tools (FFmpeg, optional Instant Meshes) |
@@ -19,10 +19,10 @@
 | [CLA.md](../CLA.md) | External Contributors | Contributor License Agreement (`AGPL-3.0-or-later` + Commercial dual-licensing rights) |
 | [job.schema.json](../job.schema.json) | CLI / JSON Contract | Machine-readable schema (`formframe tool describe --json`) |
 | [CHANGELOG.md](../CHANGELOG.md) | All Users | Release history |
-| `docs/ai/{modeling,rigging,motion,lookdev,cinematic,pipeline}.md` | AI Agents | Engine behaviour per discovery domain; `tool domain <id>` returns the matching path |
-| [docs/ai/CONTRACT.md](ai/CONTRACT.md) | AI Agents | Cross-cutting engine contract: coordinates, units and colour spaces, rotation, time bases, render order, `custom_shader`, response shape, floors, VFX solver |
-| [docs/ai/gpu.md](ai/gpu.md), [docs/ai/external-cloth.md](ai/external-cloth.md) | AI Agents | Renderer selection and fallback; optional external cloth tools |
-| [docs/ai/vfx/diagnosis.md](ai/vfx/diagnosis.md) | AI Agents | VFX measurement facts (readability occlusion, trigger evaluation, fired frames) |
+| `formframe tool domain <id> --json` | Job authors | Operations, inputs and workflows by domain |
+| `formframe tool index --op shot --with-result --json` | Job authors | Input names and possible result keys |
+| `formframe tool describe --op shot --fields renderer --json` | Job authors | Renderer selection and fallback |
+| `formframe tool describe --op shot --fields readability_report,frames_report --json` | Job authors | Visibility and frame measurements |
 | `examples/*.json`, `profiles/*.json` | Users / CI | Runnable batch examples (CI dry-runs two and runs the quickstart); humanoid rig and QA profiles, default thresholds embedded by `src/quality.rs` |
 
 ---
@@ -36,7 +36,7 @@
 - `src/output.rs` — Atomic output writer `Output` (temporary file, then rename).
 - `src/ext.rs` — Static extension registry and operation, scene, physics, rendering, gate and CLI hook traits.
 - `src/gate.rs` — Compact bounded gate reports and issue formatting.
-- `src/discovery.rs` — 3-tier tool discovery (`tool index` / `domain` / `describe` / `template`): domain cards (op lists come from `ops::OPS`), schema tree-shaking, op templates, and the 14 workflow templates embedded from `src/templates/workflows.json`.
+- `src/discovery.rs` — 3-tier tool discovery (`tool index` / `domain` / `describe` / `template`): domain cards (op lists come from `ops::OPS`), schema tree-shaking, op templates, and the workflow templates embedded from `src/templates/workflows.json`.
 - `src/autotune.rs`, `src/probe.rs`, `src/explore.rs`, `src/override_merge.rs`, `src/shader_contract.rs`, `src/contract_types.rs` — `shot` CLI layer: `--override` fragments over a read-only scene, `--scope` outputs, `--final`, `--out-patch`, `--allow`, the `explore` sweep sheet with `--pick-cell`; first-frame probe numbers (codes only for limits the request gives in `probe_thresholds`), GLSL uniform reflection and shader check, and the contract types they share.
 - `src/tx.rs` — Motion-edit checkpoints (`DeltaSnapshot`, `TxStore`) and `undo`.
 - `src/json.rs`, `src/math.rs`, `src/image.rs`, `src/tracks.rs`, `src/timeline.rs` — Core value types: JSON `J`, vectors/quaternions/matrices, RGB image and PNG writer, 2D/3D track tables (`.npy`), time maps and easing.
@@ -48,7 +48,7 @@
 - `src/batch.rs` + `src/batch/sha256.rs` — DAG-parallel batch execution, `@step_id` substitution, `only_if_pass`, atomic receipts, and zero-dep pure-Rust NIST SHA-256 content hashing.
 
 ### B. Procedural Modeling, Mesh Processing & Assembly
-- `src/modeler/` — Built-in `make-model` procedural modeler: `.mm` script interpreter, CSG booleans, automatic UV atlas packing and 4-view preview PNG ([docs/ai/make-model.md](ai/make-model.md)).
+- `src/modeler/` — Built-in `make-model` procedural modeler: `.mm` script interpreter, CSG booleans, automatic UV atlas packing and 4-view preview PNG (`formframe make-model spec`).
 - `src/model.rs`, `src/buffers.rs`, `src/surface.rs`, `src/assemble.rs` — glTF 2.0 / GLB loader & packer, BVH/surface helpers, rigid bone attachment, and weight-transfer apparel skinning.
 - `src/inspect.rs` — `inspect` reporting on a `Model` (full, lightweight, compact and header-only fast path), including the rig map and mesh health summaries.
 - `src/img_decode.rs` — Image decoding for glTF textures, including JPEG.
@@ -104,7 +104,7 @@
 
 A separate binary depends on the public `formframe` library, fills `ExtensionRegistry`, and calls `run_cli_with_extensions(Some(registry))`. Hooks participate in the same CLI and pipe protocol; an empty registry behaves like the public `None` entrypoint. `run_cli_with_registry` is a compatibility alias.
 
-The default `auto` probes OpenGL 3.3+ and routes unavailable or unsupported GPU paths to CPU. A process-wide GPU lease (`src/gpu/mod.rs`) keeps one `shot` on the single GL worker at a time: a concurrent `auto` still falls back to CPU ("GPU busy with another shot"), while sequences, videos, shots that need GPU-only features and explicit `gpu` wait for it (`shot/renderer.rs`); `shot` records the reason in `renderer_fallback`. Explicit `gpu` fails when unavailable, and `custom_shader` requires GPU even under `auto`. Explicit `cpu` selects the bit-deterministic CPU path. `shell` reports the selected renderer without a fallback reason. See the [GPU guide](ai/gpu.md).
+The default `auto` probes OpenGL 3.3+ and routes unavailable or unsupported GPU paths to CPU. A process-wide GPU lease (`src/gpu/mod.rs`) keeps one `shot` on the single GL worker at a time: a concurrent `auto` still falls back to CPU ("GPU busy with another shot"), while sequences, videos, shots that need GPU-only features and explicit `gpu` wait for it (`shot/renderer.rs`); `shot` records the reason in `renderer_fallback`. Explicit `gpu` fails when unavailable, and `custom_shader` requires GPU even under `auto`. Explicit `cpu` selects the bit-deterministic CPU path. `shell` reports the selected renderer without a fallback reason. Inspect `formframe tool describe --op shot --fields renderer --json`.
 
 ### E. System & Scheduling Layer
 - `src/parallel.rs` — Elastic work-stealing pool (`enter_job`, fair-share permits, mid-pass `should_yield_worker`) + ordered parallel map.
@@ -175,9 +175,9 @@ The public contract is narrow (CLI, `job.schema.json`, the `ext` traits) and the
 
 ### 4.4 Documentation
 
-- Done in this pass: 44 source files (31,039 lines) missing from the module map were added; the socket path, H.264 chain, CI coverage and the `AGENTS.md` description were corrected; `CHANGELOG.md`, `docs/ai/**`, `examples/` and `profiles/` joined the documentation map. The summary of the first refactoring pass was removed (it is in git, `478b4e4`), as was the "v0.2+" proposal list: none of its four items was implemented, and §5 carries them forward.
+- Done in this pass: 44 source files (31,039 lines) missing from the module map were added; the socket path, H.264 chain, CI coverage and the `AGENTS.md` description were corrected; `CHANGELOG.md`, the former domain guides, `examples/` and `profiles/` joined the documentation map. The summary of the first refactoring pass was removed (it is in git, `478b4e4`), as was the "v0.2+" proposal list: none of its four items was implemented, and §5 carries them forward.
 - Open:
-  - The op list is maintained by hand in four places besides `ops::OPS`: schema descriptions, `docs/ai/<domain>.md`, `AGENTS.md` §2 and both READMEs. The count "41" is written in `Cargo.toml`, `README.md`, `AGENTS.md` and this file.
+  - The op list is maintained by hand outside `ops::OPS` in schema descriptions, `AGENTS.md` §2 and both READMEs. The count "41" is written in `Cargo.toml`, `README.md`, `AGENTS.md` and this file.
   - `README.md` (42 KB) and `README.ko.md` (69 KB) are written separately and differ in sections; only the Korean one documents `profiles/` and two environment variables.
   - `AGENTS.md` lines 30–33 are release notes inside a routing document.
   - `Cargo.toml` still says `0.2.0` (tag `v0.2.0`) although the `release/v0.2.1-*` branch and three later feature branches are merged.
@@ -310,7 +310,7 @@ pub trait RenderBackend {
 2. Remove `build.rs`: embed `job.schema.json` as written and parse it once in `discovery::schema()`.
 3. Workflow templates and look presets as embedded JSON files: done (`src/templates/workflows.json`, `src/film/look_presets.json`; same output bytes as the code they replaced). Still open: `FORMFRAME_PRESETS_DIR` for user preset packs (carried over). The preset names are still hand-listed in the `job.schema.json` enum, `discovery.rs`, `AGENTS.md` and the READMEs.
 4. Publish per-platform binaries (done for FormFrame via `.github/workflows/release.yml`) as CI release assets and stop committing `bin/formframe.exe` (done: untracked and gitignored).
-5. Generate the op tables in `AGENTS.md`, the READMEs and `docs/ai` from `tool index`, or drop the counts from prose.
+5. Generate the op tables in `AGENTS.md` and the READMEs from `tool index`, or drop the counts from prose.
 
 ### Deliberately not proposed
 

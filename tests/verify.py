@@ -2,6 +2,7 @@
 import argparse
 import base64
 import concurrent.futures
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -909,7 +910,11 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
     quality=dict(feet=[{"bone":"#2","contacts":[True]*31}],floor_y=.05,limits=[{"bone":"#1","max_deg":100}],apparel=[dict(primitive=0,body_from="#0",body_to="#2",radius=.5)],event_marker="#0",hit_frame=15,game_duration_s=1.,hold_speed_m_s=.1)
     score=send(dict(op="score",clip="#0",config=quality))
     assert score["measured_metrics"]==9 and score["status"]=="fail"
-    assert any(p["patch"]=={"mode":"plant_all"} for p in score["suggested_patches"])
+    assert any(p["op"]=="contact-detect" and p["patch"]=={"mode":"plant_all"} for p in score["suggested_patches"])
+    partial=dict(quality,feet=[{"bone":"#2","contacts":[True]*30+[False]}])
+    moving=send(dict(op="score",clip="#0",config=partial))
+    assert moving["metrics"]["foot_slide_cm"]["status"]=="fail"
+    assert all(p["patch"]!={"mode":"plant_all"} for p in moving["suggested_patches"])
     passing=send(dict(op="score",clip="#0",config=quality,thresholds={k:dict(warn=1e9,fail=1e10) for k in score["metrics"]}))
     assert passing["status"]=="pass" and passing["suggested_patches"]==[]
     assert abs(score["metrics"]["foot_slide_cm"]["value"]-100)<1e-4
@@ -1746,8 +1751,26 @@ def wave_twelve(folder,send):
 
 
 def wave_thirteen(folder, send):
-    help_schema=json.loads(subprocess.check_output([EXE,"shot","--schema"]))
-    assert help_schema==json.loads((Path(__file__).resolve().parents[1]/"job.schema.json").read_text(encoding="utf8"))["$defs"]["op_shot"]
+    # Compare bounds exactly even when a decimal exponent is printed as a long integer.
+    help_schema=json.loads(subprocess.check_output([EXE,"shot","--schema"]),parse_float=Decimal)
+    defs=json.loads((Path(__file__).resolve().parents[1]/"job.schema.json").read_text(encoding="utf8"),parse_float=Decimal)["$defs"]
+    expected=defs["op_shot"]
+    reached={}
+    def visit(node):
+        if isinstance(node,dict):
+            ref=node.get("$ref","")
+            if ref.startswith("#/$defs/"):
+                name=ref[len("#/$defs/"):]
+                if name not in reached:
+                    reached[name]=defs[name]
+                    visit(defs[name])
+            for child in node.values():
+                visit(child)
+        elif isinstance(node,list):
+            for child in node:
+                visit(child)
+    visit(expected)
+    assert reached and help_schema=={**expected,"$defs":reached}
     def frame(path):
         data = (folder/path).read_bytes()
         width, height = struct.unpack_from(">II", data, 16)
@@ -2157,12 +2180,17 @@ def wave15_perf_and_scale(folder):
             step, = action["steps"]
             assert step["status"] == "executed"
             receipt = json.loads(Path(step["receipt"]).read_text(encoding="utf8"))
-            assert len(receipt["files"]) == 70
-            distinct.append(len(set(receipt["files"].values())))
+            frames = receipt["files"].copy()
+            sheet = Path(step["sheet"])
+            assert sheet == Path(receipt["result"]["sheet"])
+            sheet_digest = frames.pop(step["sheet"])
+            assert hashlib.sha256(sheet.read_bytes()).hexdigest() == sheet_digest
+            assert len(frames) == 70
+            distinct.append(len(set(frames.values())))
             writes.append(receipt["resources"]["png_encode_write_worker_s"])
             hashes.append(receipt["resources"]["receipt_hash_s"])
             publishes.append(receipt["resources"]["png_publish_s"])
-            for path, digest in receipt["files"].items():
+            for path, digest in frames.items():
                 p = Path(path)
                 assert png(p) == (512, 512) and hashlib.sha256(p.read_bytes()).hexdigest() == digest
                 count += 1

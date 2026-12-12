@@ -377,7 +377,6 @@ impl Views {
             end,
             ..
         } = *world;
-        let has_ramp = clock.has_speed_ramp();
         let CameraRig {
             actor: actor_index,
             bone,
@@ -397,11 +396,6 @@ impl Views {
         let (style, keys, unity) = (lighting.style, tracks.light_keys, tracks.unity);
         let tracking = &j["follow_actor"];
         let chase_near = camera::near_clip(&j["camera"], NEAR)?;
-        let alpha = if damping == 0. {
-            1.
-        } else {
-            -(-1. / (fps * damping)).exp_m1()
-        };
         let mut views = Vec::with_capacity(end - start + 1);
         let mut fp_views: Vec<Option<View>> = Vec::with_capacity(end - start + 1);
         let mut qa_samples = Vec::with_capacity(end - start + 1);
@@ -542,6 +536,12 @@ impl Views {
             origin
         };
         let mut damped = origin;
+        let mut prev_follow_frame = 0.;
+        let mut chase_ticks = 0;
+        let lock_axes = |p: V, initial: V| {
+            let (a, b) = (p.a(), initial.a());
+            V::from(std::array::from_fn(|k| if axes[k] { a[k] } else { b[k] }))
+        };
         let chase_desired = |f: usize| -> (V, V) {
             let tracked = &actors[actor_index];
             let (world, place) = tracked
@@ -593,27 +593,15 @@ impl Views {
         {
             crate::system::check_canceled()?;
             let eval_f = clock.world_frame(f, fps);
-            let alpha_f = if has_ramp && f > 0 {
-                let dt_sim = (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0);
-                if damping == 0. {
-                    1.
-                } else {
-                    -(-dt_sim / damping).exp_m1()
-                }
-            } else {
-                alpha
-            };
             let follow = match mode {
                 FollowMode::Chase => {
                     if f > 0 {
                         let (d_eye, d_tgt) = chase_desired(f);
-                        let dt_sim = if has_ramp {
-                            (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0)
-                        } else {
-                            1.0 / fps
-                        };
-                        let steps = (dt_sim / crate::physics::DT).ceil().max(1.0) as usize;
-                        for _ in 0..steps {
+                        // Count whole world-clock ticks once. Rounding each frame up advances
+                        // the spring even at zero speed and adds ticks at fractional rates.
+                        let ticks =
+                            crate::keys::frame(eval_f / fps, 1. / crate::physics::DT) as usize;
+                        for _ in chase_ticks..ticks {
                             eye_spring.drive(d_eye, V::default(), spring_hz, spring_zeta, 0.0);
                             tgt_spring.drive(
                                 d_tgt,
@@ -623,6 +611,7 @@ impl Views {
                                 0.0,
                             );
                         }
+                        chase_ticks = ticks;
                     }
                     V::default()
                 }
@@ -634,9 +623,11 @@ impl Views {
                         - origin
                 }
                 FollowMode::Damped => {
-                    damped = damped.lerp(position(f), alpha_f);
-                    let delta = (damped - follow_reference).a();
-                    V::from(std::array::from_fn(|k| if axes[k] { delta[k] } else { 0. })) + offset
+                    let alpha =
+                        crate::framing::follow_alpha(eval_f - prev_follow_frame, fps, damping);
+                    prev_follow_frame = eval_f;
+                    damped = damped.lerp(position(f), alpha);
+                    lock_axes(damped - follow_reference, V::default()) + offset
                 }
                 FollowMode::Fixed => V::default(),
             };
@@ -682,8 +673,8 @@ impl Views {
                 }
             } else if mode == FollowMode::Chase {
                 camera::look_at(
-                    eye_spring.u,
-                    tgt_spring.u,
+                    lock_axes(eye_spring.u, init_eye),
+                    lock_axes(tgt_spring.u, init_tgt),
                     V::Y,
                     chase_fov,
                     chase_near,

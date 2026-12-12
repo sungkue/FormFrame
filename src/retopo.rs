@@ -1544,8 +1544,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let unwrap = j["unwrap_uv"] == J::Bool(true);
     // the schema bounds every option (mode enum, ratio > 0, ...); what is left is what a mode ignores
     let ignored: &[&str] = match mode {
-        "skin_aware" => &["tool_path", "tool_args"],
+        "skin_aware" => &["tool_path", "tool_args", "voxel_size"],
         _ => &[
+            "voxel_size",
             "joint_protect",
             "align_joint_loops",
             "crease_angle_deg",

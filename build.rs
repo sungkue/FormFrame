@@ -3,6 +3,16 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=job.schema.json");
     let source = fs::read_to_string("job.schema.json").unwrap();
+    // The global command index needs only the version, not a parsed schema.
+    let version: usize = source
+        .lines()
+        .find_map(|line| line.strip_prefix("  \"version\":"))
+        .expect("top-level schema version")
+        .trim()
+        .trim_end_matches(',')
+        .parse()
+        .expect("integer schema version");
+    println!("cargo:rustc-env=FORMFRAME_SCHEMA_VERSION={version}");
     // Preserve the schema command's historical byte layout, including CRLF.
     let mut wire = String::new();
     for line in source.lines() {

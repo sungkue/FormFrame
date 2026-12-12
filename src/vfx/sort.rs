@@ -2,8 +2,8 @@
 use super::Sprite;
 use crate::{R, fail, json::J, math::V};
 
-/// `emission` (default): the order `Effects::draw` builds them. `depth`: coplanar (decal) units first in
-/// emission order, then every other unit far to near, equal depths in emission order.
+/// `emission` (default): the order `Effects::draw` builds them. `depth`: decals first in emission
+/// order, then sprites and strip segments far to near, equal depths in emission order.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Order {
     Emission,
@@ -24,8 +24,12 @@ impl Order {
     }
 }
 
-/// Quad sink of `Effects::draw`. A unit is one sprite or one whole strip (ribbon, trail, bolt), so a
-/// strip stays contiguous; `unit` opens the next one.
+pub(crate) struct Quad {
+    pub points: [V; 4],
+    pub uv: [V; 4],
+}
+const UV: [V; 4] = [V(0., 0., 0.), V(1., 0., 0.), V(1., 1., 0.), V(0., 1., 0.)];
+
 pub(super) enum Sink<'a, F> {
     Emission(F),
     Depth {
@@ -33,11 +37,9 @@ pub(super) enum Sink<'a, F> {
         /// Camera forward (up × right): a larger dot product is farther.
         front: V,
         quads: Vec<([V; 4], Sprite<'a>)>,
-        /// Index of the first quad of each unit.
-        starts: Vec<usize>,
     },
 }
-impl<'a, F: FnMut([V; 4], Sprite<'a>)> Sink<'a, F> {
+impl<'a, F: FnMut(Quad, Sprite<'a>)> Sink<'a, F> {
     pub(super) fn new(order: Order, right: V, up: V, out: F) -> Self {
         match order {
             Order::Emission => Self::Emission(out),
@@ -45,60 +47,123 @@ impl<'a, F: FnMut([V; 4], Sprite<'a>)> Sink<'a, F> {
                 out,
                 front: up.cross(right),
                 quads: Vec::new(),
-                starts: Vec::new(),
             },
         }
     }
-    pub(super) fn unit(&mut self) {
-        if let Self::Depth { quads, starts, .. } = self
-            && starts.last() != Some(&quads.len())
-        {
-            starts.push(quads.len());
-        }
-    }
-    pub(super) fn quad(&mut self, corners: [V; 4], sprite: Sprite<'a>) {
+    pub(super) fn quad(&mut self, points: [V; 4], sprite: Sprite<'a>) {
         match self {
-            Self::Emission(out) => out(corners, sprite),
-            Self::Depth { quads, starts, .. } => {
-                if starts.is_empty() {
-                    starts.push(0);
-                }
-                quads.push((corners, sprite));
-            }
+            Self::Emission(out) => out(Quad { points, uv: UV }, sprite),
+            Self::Depth { quads, .. } => quads.push((points, sprite)),
         }
     }
-    /// Emits the buffered units in depth order (nothing is buffered in emission order).
     pub(super) fn finish(self) {
         let Self::Depth {
             mut out,
             front,
             quads,
-            starts,
         } = self
         else {
             return;
         };
-        let ends = starts.iter().skip(1).copied().chain([quads.len()]);
-        let units: Vec<(usize, usize)> = starts
-            .iter()
-            .copied()
-            .zip(ends)
-            .filter(|(a, b)| a < b)
-            .collect();
-        let keys: Vec<(bool, f64)> = units
-            .iter()
-            .map(|&(a, b)| {
-                let sum = quads[a..b]
-                    .iter()
-                    .flat_map(|(c, _)| c)
-                    .fold(V::default(), |s, &p| s + p);
-                (quads[a].1.coplanar(), sum.dot(front) / (4 * (b - a)) as f64)
+        // Camera-facing sprites are planes of constant view depth. A long segment can cross
+        // one even when the strip has a single sample interval.
+        const EPS: f64 = 1e-9;
+        let depths = |p: [V; 4]| {
+            let z = p.map(|v| v.dot(front));
+            let lo = z.into_iter().fold(f64::INFINITY, f64::min);
+            let hi = z.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            (lo, hi, z.iter().sum::<f64>() * 0.25)
+        };
+        let mut planes = Vec::new();
+        for &(p, s) in &quads {
+            let (lo, hi, mid) = depths(p);
+            if !s.coplanar() && hi - lo <= EPS {
+                planes.push(mid);
+            }
+        }
+        planes.sort_unstable_by(f64::total_cmp);
+        planes.dedup_by(|a, b| (*a - *b).abs() <= EPS);
+
+        let mut keys = Vec::with_capacity(quads.len());
+        let mut pieces = Vec::with_capacity(quads.len());
+        // Bound geometry growth on dense smoke. Sample quantiles when many planes cross
+        // a segment. Keep only intervals until drawing, not copies of the sprite data.
+        let mut remaining = 2048;
+        for (i, &(p, s)) in quads.iter().enumerate() {
+            let (lo, hi, mid) = depths(p);
+            if !s.coplanar() && hi - lo > 2. * EPS && remaining > 0 {
+                let first = planes.partition_point(|&z| z <= lo + EPS);
+                let last = planes.partition_point(|&z| z < hi - EPS);
+                if first < last {
+                    let cuts = &planes[first..last];
+                    let n = cuts.len().min(8).min(remaining);
+                    remaining -= n;
+                    let mut a = lo;
+                    for k in 0..=n {
+                        let b = if k == n {
+                            hi
+                        } else {
+                            cuts[(2 * k + 1) * cuts.len() / (2 * n)]
+                        };
+                        keys.push((false, (a + b) * 0.5));
+                        pieces.push((i, Some([a, b])));
+                        a = b;
+                    }
+                    continue;
+                }
+            }
+            keys.push((s.coplanar(), mid));
+            pieces.push((i, None));
+        }
+        for k in depth_order(&keys) {
+            let (i, interval) = pieces[k];
+            let (points, sprite) = quads[i];
+            if let Some([lo, hi]) = interval {
+                clip_band(points, front, lo, hi, |q| out(q, sprite));
+            } else {
+                out(Quad { points, uv: UV }, sprite);
+            }
+        }
+    }
+}
+
+/// Clip the two original triangles separately so a twisted strip retains its diagonal,
+/// texture and alpha ramp. A triangle between two parallel planes has at most five vertices.
+fn clip_band(points: [V; 4], front: V, lo: f64, hi: f64, mut out: impl FnMut(Quad)) {
+    let z = points.map(|v| v.dot(front));
+    for tri in [[0, 1, 2], [0, 2, 3]] {
+        let mut polygon = [(V::default(), V::default()); 5];
+        let mut n = 0;
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            if (lo..=hi).contains(&z[a]) {
+                polygon[n] = (points[a], UV[a]);
+                n += 1;
+            }
+            // Always interpolate from the shallower endpoint for identical shared edges.
+            let (i, j, cuts) = if z[a] < z[b] {
+                (a, b, [lo, hi])
+            } else {
+                (b, a, [hi, lo])
+            };
+            for cut in cuts {
+                if z[i] < cut && cut < z[j] {
+                    let t = (cut - z[i]) / (z[j] - z[i]);
+                    polygon[n] = (points[i].lerp(points[j], t), UV[i].lerp(UV[j], t));
+                    n += 1;
+                }
+            }
+        }
+        let mut emit = |idx: [usize; 4]| {
+            out(Quad {
+                points: idx.map(|k| polygon[k].0),
+                uv: idx.map(|k| polygon[k].1),
             })
-            .collect();
-        for u in depth_order(&keys) {
-            let (a, b) = units[u];
-            for &(c, s) in &quads[a..b] {
-                out(c, s);
+        };
+        if n >= 3 {
+            emit([0, 1, 2, 3.min(n - 1)]);
+            if n == 5 {
+                emit([0, 3, 4, 4]);
             }
         }
     }
@@ -120,6 +185,25 @@ fn depth_order(units: &[(bool, f64)]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipping_a_twisted_strip_preserves_area_and_uv_across_multiple_planes() {
+        let points = [V(0., 0., -2.), V(1., 0., 0.), V(1., 1., 2.), V(0., 1., 1.)];
+        let mut area = 0.;
+        for (lo, hi) in [(-2., -1.), (-1., 0.75), (0.75, 2.)] {
+            clip_band(points, V(0., 0., 1.), lo, hi, |q| {
+                for (p, uv) in q.points.into_iter().zip(q.uv) {
+                    assert!((lo..=hi).contains(&p.2));
+                    assert_eq!([p.0, p.1], [uv.0, uv.1]);
+                }
+                let [a, b, c, d] = q.points;
+                let twice_area = (c - a).cross(d - b).2;
+                assert!(twice_area > 0.);
+                area += 0.5 * twice_area;
+            });
+        }
+        assert!((area - 1.).abs() < 1e-12);
+    }
 
     #[test]
     fn decals_first_then_far_to_near_and_stable() {

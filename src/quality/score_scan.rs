@@ -26,6 +26,91 @@ pub(super) struct FootTrack {
     anchor: Option<V>,
     pub(super) slide: Peak,
     pub(super) contact_frames: usize,
+    sole: Option<Sole>,
+}
+
+#[derive(Default)]
+struct Sole {
+    patch: Vec<(usize, Vec<usize>)>,
+    anchor: Vec<V>,
+    slide: Peak,
+    penetration: Peak,
+}
+
+impl Sole {
+    // Follow the same vertices after touchdown. Reselecting the lowest point each
+    // frame hides a sole rotating under a stationary ankle.
+    fn at_contact(m: &Model, s: &Setup, w: &World, foot: usize) -> Self {
+        let mut part = vec![false; m.names.len()];
+        for &i in &m.order {
+            part[i] = i == foot || m.parent[i].is_some_and(|p| part[p]);
+        }
+        let mut candidates = vec![];
+        let mut low = f64::INFINITY;
+        for (k, mesh) in m.meshes.iter().enumerate() {
+            let ids: Vec<_> = mesh
+                .weights
+                .iter()
+                .enumerate()
+                .filter_map(|(i, weights)| {
+                    let &(j, weight) = weights.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+                    (weight > 0. && part[mesh.binds.get(j)?.0]).then_some(i)
+                })
+                .collect();
+            if !ids.is_empty() {
+                let points = mesh.skin_indices(w, ids.iter().copied());
+                for p in &points {
+                    low = low.min(p.dot(s.up_axis));
+                }
+                candidates.push((k, ids, points));
+            }
+        }
+        let mut sole = Self::default();
+        for (k, ids, points) in candidates {
+            let patch: Vec<_> = ids
+                .into_iter()
+                .zip(points)
+                .filter_map(|(i, p)| ((p.dot(s.up_axis) - low) * s.units <= 0.005).then_some(i))
+                .collect();
+            if !patch.is_empty() {
+                sole.patch.push((k, patch));
+            }
+        }
+        sole
+    }
+
+    fn observe(&mut self, m: &Model, s: &Setup, w: &World, f: usize, first: bool) {
+        if first {
+            self.anchor.clear();
+        }
+        let points = self
+            .patch
+            .iter()
+            .flat_map(|(k, ids)| m.meshes[*k].skin_indices(w, ids.iter().copied()));
+        for (i, p) in points.enumerate() {
+            if first {
+                self.anchor.push(p);
+            }
+            let d = p - self.anchor[i];
+            let horizontal = d - s.up_axis * d.dot(s.up_axis);
+            self.slide.see(horizontal.len() * s.units * 100., f);
+            self.penetration
+                .see((s.floor - p.dot(s.up_axis)) * s.unit_scale_to_cm, f);
+        }
+    }
+}
+
+impl FootTrack {
+    pub(super) fn sole_report(&self) -> J {
+        match &self.sole {
+            Some(sole) if !sole.anchor.is_empty() => obj([
+                ("vertices", num(sole.anchor.len())),
+                ("slide_cm", sole.slide.report()),
+                ("penetration_cm", sole.penetration.report()),
+            ]),
+            _ => J::Null,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -234,6 +319,12 @@ fn scan_feet(
         }
         if contact {
             track.contact_frames += 1;
+            if !s.gate_mode {
+                track
+                    .sole
+                    .get_or_insert_with(|| Sole::at_contact(m, s, w, i))
+                    .observe(m, s, w, f, track.anchor.is_none());
+            }
             let initial = *track.anchor.get_or_insert(p);
             let delta = p - initial;
             let horiz = delta - up_axis * delta.dot(up_axis);

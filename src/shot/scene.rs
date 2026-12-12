@@ -1,5 +1,5 @@
 use super::{
-    Actor, MeshSequenceData, SeqMode, camera, dimensions, expand_mesh_sequence, prepare_ext_anchors,
+    Actor, MeshSequenceData, SeqMode, camera, dimensions, expand_mesh_sequence, initial_anchors,
 };
 use crate::{R, fail, film::Film, json::*, material::Materials, math::*, model::Model};
 use std::{path::Path, sync::Arc};
@@ -172,6 +172,9 @@ impl<'j> Scene<'j> {
         } else {
             Film::new(j, w, h)?
         };
+        if film.combustion.is_some() && !names.iter().any(|n| n == "rgb") {
+            return fail("vfx_combustion requires the rgb pass");
+        }
         let terrain_cfg = crate::environment::TerrainConfig::parse(&j["terrain"])?;
         if terrain_cfg.is_some() && j["floor"] == J::Null {
             film.floor = false;
@@ -220,7 +223,7 @@ impl<'j> Scene<'j> {
             .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
             .collect();
         let (mut anchored, mut flights, flight_solve_ms) =
-            prepare_ext_anchors(j, &specs, &labels, fps)?;
+            initial_anchors(j, &specs, &labels, fps, false)?;
         let all_anchored = anchored.iter().all(Option::is_some);
         // One decision for model and mesh_sequence actors: drawn Materials take material_keys color and
         // emissive as a paint patch, clay surfaces take them as FrameMatMod.
@@ -520,7 +523,7 @@ impl<'j> Scene<'j> {
                     ));
                 }
             }
-            crate::ui::Ui::parse(&j["ui"], w, h, fps, &said)?
+            crate::ui::Ui::parse(&j["ui"], w, h, fps, &said, j["dry_run"] != J::Bool(true))?
         };
         let mut screen_pictures = Vec::new();
         let screen = j["screen_shaders"]
@@ -536,8 +539,8 @@ impl<'j> Scene<'j> {
             })
             .collect::<R<Vec<_>>>()?;
         if !lo[0].is_finite() {
-            // X17: a shot with `ui` and no actor (an end card) frames a unit box at the origin
-            if !specs.is_empty() || ui.is_none() {
+            // A VFX plate or end card has no actor bounds. Reject empty supplied models.
+            if !specs.is_empty() || (ui.is_none() && !explicit_camera) {
                 return fail("shot requires drawable actors");
             }
             (lo, hi) = ([-0.5; 3], [0.5; 3]);

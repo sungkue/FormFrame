@@ -103,6 +103,8 @@ pub const GL_DEPTH_COMPONENT24: GLenum = 0x81A6;
 pub const GL_DEPTH_COMPONENT32F: GLenum = 0x8CAC;
 
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
+pub const GL_SHADER_STORAGE_BUFFER: GLenum = 0x90D2;
+const GL_COMPUTE_SHADER: GLenum = 0x91B9;
 pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
 pub const GL_STATIC_DRAW: GLenum = 0x88E4;
@@ -249,6 +251,9 @@ pub struct Gl {
     gen_buffers: unsafe extern "system" fn(GLsizei, *mut GLuint),
     delete_buffers: unsafe extern "system" fn(GLsizei, *const GLuint),
     bind_buffer: unsafe extern "system" fn(GLenum, GLuint),
+    bind_buffer_base: Option<unsafe extern "system" fn(GLenum, GLuint, GLuint)>,
+    dispatch_compute: Option<unsafe extern "system" fn(GLuint, GLuint, GLuint)>,
+    memory_barrier: Option<unsafe extern "system" fn(GLbitfield)>,
     buffer_data: unsafe extern "system" fn(GLenum, GLsizeiptr, *const c_void, GLenum),
     buffer_sub_data: unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, *const c_void),
     get_buffer_sub_data: unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, *mut c_void),
@@ -292,6 +297,8 @@ pub struct Gl {
     delete_textures: unsafe extern "system" fn(GLsizei, *const GLuint),
     active_texture: unsafe extern "system" fn(GLenum),
     bind_texture: unsafe extern "system" fn(GLenum, GLuint),
+    copy_tex_image_2d:
+        unsafe extern "system" fn(GLenum, GLint, GLenum, GLint, GLint, GLsizei, GLsizei, GLint),
     tex_image_2d: unsafe extern "system" fn(
         GLenum,
         GLint,
@@ -420,6 +427,9 @@ impl Gl {
                 gen_buffers: sym(&mut get_proc, "glGenBuffers")?,
                 delete_buffers: sym(&mut get_proc, "glDeleteBuffers")?,
                 bind_buffer: sym(&mut get_proc, "glBindBuffer")?,
+                bind_buffer_base: opt_sym(&mut get_proc, "glBindBufferBase"),
+                dispatch_compute: opt_sym(&mut get_proc, "glDispatchCompute"),
+                memory_barrier: opt_sym(&mut get_proc, "glMemoryBarrier"),
                 buffer_data: sym(&mut get_proc, "glBufferData")?,
                 buffer_sub_data: sym(&mut get_proc, "glBufferSubData")?,
                 get_buffer_sub_data: sym(&mut get_proc, "glGetBufferSubData")?,
@@ -461,6 +471,7 @@ impl Gl {
                 delete_textures: sym(&mut get_proc, "glDeleteTextures")?,
                 active_texture: sym(&mut get_proc, "glActiveTexture")?,
                 bind_texture: sym(&mut get_proc, "glBindTexture")?,
+                copy_tex_image_2d: sym(&mut get_proc, "glCopyTexImage2D")?,
                 tex_image_2d: sym(&mut get_proc, "glTexImage2D")?,
                 tex_sub_image_2d: sym(&mut get_proc, "glTexSubImage2D")?,
                 tex_image_3d: sym(&mut get_proc, "glTexImage3D")?,
@@ -526,6 +537,21 @@ impl Gl {
         }
     }
 
+    /// Copy the currently bound read framebuffer to level zero of the bound 2D texture.
+    pub fn copy_frame(&self, internal: GLenum, width: usize, height: usize) {
+        unsafe {
+            (self.copy_tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                internal,
+                0,
+                0,
+                width as GLsizei,
+                height as GLsizei,
+                0,
+            );
+        }
+    }
     pub fn get_error(&self) -> GLenum {
         unsafe { (self.get_error)() }
     }
@@ -735,16 +761,54 @@ impl Gl {
                 return Err(e);
             }
         };
+        self.link_shaders(&[vs, fs])
+    }
+    pub fn supports_compute(&self) -> bool {
+        self.dispatch_compute.is_some()
+            && self.bind_buffer_base.is_some()
+            && self.memory_barrier.is_some()
+            && (self.get_integer(0x821B), self.get_integer(0x821C)) >= (4, 3)
+    }
+    pub fn compile_compute(&self, source: &str) -> Result<GLuint, String> {
+        if !self.supports_compute() {
+            return Err("OpenGL 4.3 compute unavailable".into());
+        }
+        self.link_shaders(&[self.compile_shader(GL_COMPUTE_SHADER, source)?])
+    }
+    /// Consecutive std430 bindings from zero. Writes are visible to the next dispatch and readback.
+    pub fn dispatch(&self, groups: [GLuint; 3], buffers: &[GLuint]) -> Result<(), String> {
+        let (Some(bind), Some(dispatch), Some(barrier)) = (
+            self.bind_buffer_base,
+            self.dispatch_compute,
+            self.memory_barrier,
+        ) else {
+            return Err("OpenGL compute entry points unavailable".into());
+        };
+        unsafe {
+            for (i, &buffer) in buffers.iter().enumerate() {
+                bind(GL_SHADER_STORAGE_BUFFER, i as GLuint, buffer);
+            }
+            dispatch(groups[0], groups[1], groups[2]);
+            barrier(0x2000 | 0x0200); // SHADER_STORAGE | BUFFER_UPDATE
+        }
+        let err = self.get_error();
+        if err == GL_NO_ERROR {
+            Ok(())
+        } else {
+            Err(format!("OpenGL compute error 0x{err:04x}"))
+        }
+    }
+    fn link_shaders(&self, shaders: &[GLuint]) -> Result<GLuint, String> {
         unsafe {
             let prog = (self.create_program)();
-            (self.attach_shader)(prog, vs);
-            (self.attach_shader)(prog, fs);
+            for &shader in shaders {
+                (self.attach_shader)(prog, shader);
+                (self.delete_shader)(shader);
+            }
             if let Some(f) = self.program_parameter_i {
                 f(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE as GLint);
             }
             (self.link_program)(prog);
-            (self.delete_shader)(vs);
-            (self.delete_shader)(fs);
             let mut ok = 0;
             (self.get_program_iv)(prog, GL_LINK_STATUS, &mut ok);
             if ok == 0 {
@@ -778,7 +842,11 @@ impl Gl {
                 (self.get_shader_info_log)(sh, log_len, &mut written, buf.as_mut_ptr().cast());
                 (self.delete_shader)(sh);
                 let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
-                let tag = if kind == GL_VERTEX_SHADER { "VS" } else { "FS" };
+                let tag = match kind {
+                    GL_VERTEX_SHADER => "VS",
+                    GL_COMPUTE_SHADER => "CS",
+                    _ => "FS",
+                };
                 return Err(format!("GLSL {tag} compile failed: {msg}"));
             }
             Ok(sh)

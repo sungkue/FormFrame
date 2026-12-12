@@ -3,7 +3,9 @@ use std::{collections::BTreeSet, path::Path};
 fn is_type(v: &J, t: &str) -> bool {
     match t {
         "string" => v.s().is_ok(),
-        "integer" => v.u().is_ok(),
+        "integer" => v
+            .f()
+            .is_ok_and(|n| n.fract() == 0. && (i32::MIN as f64..=u32::MAX as f64).contains(&n)),
         "number" => v.f().is_ok(),
         "boolean" => matches!(v, J::Bool(_)),
         "array" => v.items().is_ok(),
@@ -387,6 +389,48 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             )
         })
         .collect();
+    if j["op"].s()? == "make-model" && (j["script"] != J::Null || j["script_file"] != J::Null) {
+        for key in ["ref_depth", "ref_normal"] {
+            if let Ok(p) = j[key].s() {
+                paths.push((format!("{key}: missing input {p}"), p.to_owned()));
+            }
+        }
+    }
+    if let Ok(ui) = j["ui"].obj() {
+        if let Ok(p) = j["ui"]["subtitles"]["file"].s() {
+            paths.push((
+                format!("ui.subtitles.file: missing input {p}"),
+                p.to_owned(),
+            ));
+        }
+        fn graphics_inputs(container: &J, paths: &mut Vec<(String, String)>) -> R<()> {
+            for layer in container["layers"].list()? {
+                for (key, file) in [
+                    ("svg", &layer["svg"]),
+                    ("image.file", &layer["image"]["file"]),
+                ] {
+                    if let Ok(p) = file.s() {
+                        paths.push((format!("ui.layers.{key}: missing input {p}"), p.to_owned()));
+                    }
+                }
+                for group in ["group", "mockup"] {
+                    graphics_inputs(&layer[group], paths)?;
+                }
+            }
+            Ok(())
+        }
+        graphics_inputs(&j["ui"], &mut paths)?;
+        if let Some(J::Obj(defs)) = ui.get("defs") {
+            for def in defs.values() {
+                graphics_inputs(def, &mut paths)?;
+            }
+        }
+        for key in ["audio", "words_file", "syllables_file"] {
+            if let Ok(p) = j["ui"]["speech"][key].s() {
+                paths.push((format!("ui.speech.{key}: missing input {p}"), p.to_owned()));
+            }
+        }
+    }
     if !crate::shot::tracks_only(j)
         && let Ok(p) = j["background"]["image"].s()
     {
@@ -530,18 +574,13 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
 /// here, once per job, instead of surfacing later as a missing file. Runs after `ops::resolve` may have
 /// prefixed the job folder, so markers are searched anywhere in the value.
 fn check_input_path(p: &str) -> R<()> {
-    const INLINE: [&str; 9] = [
-        "\n",
-        "\r",
-        "{\"",
-        "\":",
-        "</",
-        "/>",
-        "void ",
-        "vec4 ",
-        "shade_custom(",
-    ];
-    if p.starts_with(['{', '[', '<']) || INLINE.iter().any(|t| p.contains(t)) {
+    const INLINE: [&str; 6] = ["\n", "\r", "{\"", "\":", "</", "/>"];
+    // "void " alone is also the end of ordinary path components such as "avoid collision".
+    let glsl = p.contains(['{', ';'])
+        && ["void ", "vec4 ", "shade_custom("]
+            .iter()
+            .any(|t| p.contains(t));
+    if p.starts_with(['{', '[', '<']) || INLINE.iter().any(|t| p.contains(t)) || glsl {
         let head: String = p.chars().take(48).collect();
         return fail(&format!(
             "expects a file path, got inline source ({head:?}...); write it to a file (.glsl for custom_shader.glsl) and pass that path"
@@ -572,6 +611,9 @@ pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
 /// model, and make-model with `overwrite` replaces its output.
 pub fn fresh_output(j: &J) -> R<()> {
     let op = j["op"].s()?;
+    if op == "make-model" {
+        crate::modeler::check_outputs(j)?;
+    }
     let shot = op == "shot";
     if (shot && j["format"].s().ok() == Some("png_seq"))
         || (shot && j["dry_run"] == J::Bool(true) && j["trajectory_out"] != J::Null)
@@ -596,7 +638,7 @@ pub(crate) fn new_output(j: &J, p: &Path) -> R<()> {
         return Ok(());
     }
     let fix = if j["op"].s().ok() == Some("shot") && j["async"] != J::Bool(true) {
-        "pass --final to replace it, or --override output=<new_path>"
+        "use --override output=<new_path> or replace it with --final during a real render (without --dry-run)"
     } else {
         "choose a new output path"
     };
@@ -987,6 +1029,10 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     {
         crate::material::Materials::validate_overrides(j)?;
     }
+    if j["vfx_combustion"] != J::Null && crate::batch::dependencies(&j["vfx_combustion"]).is_empty()
+    {
+        crate::film::combustion::Combustion::parse(&j["vfx_combustion"])?;
+    }
     if j["vfx_fluid_2d"] != J::Null && crate::batch::dependencies(&j["vfx_fluid_2d"]).is_empty() {
         crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))?;
     }
@@ -1019,13 +1065,23 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     model_or_actors(j, scene_synthesizes)
 }
 pub(crate) fn model_or_actors(j: &J, scene_synthesizes: bool) -> R<()> {
-    // a shot with `ui` and neither renders its background and ui (an end card)
+    // An explicit camera frames a standalone effect and its matching clean plate.
+    let shot = j["op"].s().ok() == Some("shot");
+    let plate = shot
+        && j["camera"]["pos"] != J::Null
+        && j["camera"]["target"] != J::Null
+        && !crate::shot::tracks_only(j)
+        && j["framing_qa"] != J::Bool(true);
     if j["model"] == J::Null
+        && (!shot || j["mesh_sequence"] == J::Null)
         && j["actors"].list()?.is_empty()
         && j["ui"] == J::Null
         && !scene_synthesizes
+        && !plate
     {
-        return fail("shot/framing-qa needs a model or actors (a shot with ui needs neither)");
+        return fail(
+            "shot/framing-qa needs a model or actors (standalone shot: set mesh_sequence, camera.pos and camera.target, or ui)",
+        );
     }
     Ok(())
 }
@@ -1044,15 +1100,44 @@ pub(crate) fn ik_rules(j: &J) -> R<()> {
     Ok(())
 }
 pub(crate) fn shot_async_rules(j: &J) -> R<()> {
+    if j["probe_json"] != J::Null
+        && j["passes"]
+            .items()
+            .is_ok_and(|p| !p.iter().any(|n| n.s().ok() == Some("rgb")))
+    {
+        return fail("probe_json requires the rgb pass");
+    }
+    let mut paths = BTreeSet::new();
+    for path in crate::shot::TRACK_OUTPUTS
+        .into_iter()
+        .chain((!crate::shot::tracks_only(j)).then_some("output"))
+        .filter_map(|k| j[k].s().ok())
+        .chain(crate::shot::sidecars(j))
+        .filter(|p| !p.starts_with('@'))
+    {
+        #[cfg(windows)]
+        let key = path.to_lowercase();
+        #[cfg(not(windows))]
+        let key = path;
+        if !paths.insert(key) {
+            return fail(&format!("shot: duplicate output path: {path}"));
+        }
+    }
+    let video = crate::shot::output_ext(j) == Some("mp4");
+    if !crate::shot::tracks_only(j) {
+        if video && j["background"].s().ok() == Some("transparent") {
+            return fail("transparent background requires PNG output");
+        }
+        if !video && j["audio"] != J::Null {
+            return fail("audio requires MP4");
+        }
+    }
     if ["size", "width", "height"]
         .iter()
         .all(|k| j[*k].s().is_err())
     {
         let (w, h) = crate::shot::dimensions(j)?;
-        if j["frame"] == J::Null
-            && !crate::shot::tracks_only(j)
-            && j["format"].s().ok() != Some("png_seq")
-        {
+        if video && !crate::shot::tracks_only(j) {
             mp4_even(w, h)?;
         }
     }
@@ -1176,6 +1261,11 @@ mod tests {
             .unwrap()
         };
         request(&shot("")).unwrap();
+        for path in ["avoid collision.glb", "D:/avoid collision/vec4 test.glb"] {
+            let mut job = shot("");
+            job["model"] = st(path);
+            request(&job).unwrap();
+        }
         request(&shot(r#","background":{"image":"D:/maps/sky.png"}"#)).unwrap();
         for extra in [
             r#","material_overrides":[{"match":"*","custom_shader":{"glsl":"vec4 shade_custom() { return vec4(1.0); }"}}]"#,
@@ -1267,6 +1357,19 @@ mod tests {
 
     fn shot(extra: &str) -> J {
         parse(format!(r#"{{"op":"shot","model":"actor.glb"{extra}}}"#).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn signed_trigger_offsets_still_require_whole_frames() {
+        let with_offset = |frames: f64| {
+            shot(&format!(
+                r#","output":"s.mp4","impact_frames":[{{"kind":"impact_flash","mode":"invert","trigger":{{"kind":"on_hitstop","offset_frames":{frames}}},"duration_frames":1}}]"#,
+            ))
+        };
+        request(&with_offset(-1.)).unwrap();
+        let error = request(&with_offset(-0.5)).unwrap_err().to_string();
+        assert!(error.contains("offset_frames"), "{error}");
+        assert!(request(&shot(r#","output":"f.png","frame":-1"#)).is_err());
     }
 
     #[test]

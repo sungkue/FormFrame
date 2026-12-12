@@ -309,7 +309,7 @@ fn lum(c: &[u8]) -> f32 {
     0.2126 * lin[c[0] as usize] + 0.7152 * lin[c[1] as usize] + 0.0722 * lin[c[2] as usize]
 }
 /// Contrast ratio of the un-premultiplied fill against the pixel `px`.
-fn ratio(fill: [u8; 4], px: &[u8]) -> f32 {
+pub(super) fn ratio(fill: [u8; 4], px: &[u8]) -> f32 {
     let a = fill[3] as f32;
     let c: [u8; 3] = std::array::from_fn(|k| (fill[k] as f32 * 255. / a).round() as u8);
     let (x, y) = (lum(&c), lum(px));
@@ -346,7 +346,7 @@ impl Default for Hist {
     }
 }
 impl Hist {
-    fn add(&mut self, r: f32) {
+    pub(super) fn add(&mut self, r: f32) {
         let b = ((r.ln() / 21f32.ln() * 64.) as usize).min(63);
         self.n[b] += 1;
         self.s[b] += r as f64;

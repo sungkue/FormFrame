@@ -52,7 +52,7 @@ impl Texture {
                 rgba: img.rgba,
             });
         }
-        let mut child = Command::new(crate::render_types::ffmpeg())
+        let mut child = Command::new(crate::media::ffmpeg())
             .args([
                 "-nostdin",
                 "-v",

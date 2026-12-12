@@ -477,7 +477,6 @@ impl Runtime {
     }
     fn submit(&self, j: &J) -> R<J> {
         crate::validate(j)?;
-        crate::validate::top_level_files(j)?;
         let op = j["op"].s()?;
         let exec = crate::ops::lookup(op)
             .and_then(|o| o.def())
@@ -572,6 +571,9 @@ impl Runtime {
         }
         Ok(res)
     }
+    pub(crate) fn model(&self, path: &Path) -> R<Arc<model::Model>> {
+        self.cache.get(path)
+    }
     pub(crate) fn inspect(&self, job: &J) -> R<J> {
         let src_path = Path::new(job["model"].s()?);
         let compact = job["compact"] == J::Bool(true);
@@ -631,11 +633,21 @@ impl Runtime {
             }
             None => (job, job, None),
         };
+        // A batch plan must leave the trajectory path free for the step that owns it.
+        let mut preview;
+        let job = if dry && in_batch && kind == "shot" && job["trajectory_out"] != J::Null {
+            preview = job.clone();
+            preview["trajectory_out"] = J::Null;
+            &preview
+        } else {
+            job
+        };
         // a leaf shot dry run with trajectory_out or frames_report simulates motion and camera:
         // compute, no render
         let dry_trajectory = dry
             && kind == "shot"
             && (job["trajectory_out"] != J::Null
+                || job["ui"]["report"] != J::Null
                 || matches!(job["frames_report"], J::Bool(true) | J::Obj(_)));
         let uses_render_slot = (op.meta().uses_render_slot
             || (kind == "score" && job["video"] != J::Null))
@@ -967,7 +979,7 @@ pub fn serve(
             .name("warm-up".into())
             .spawn(|| {
                 let _ = crate::gpu::probe();
-                crate::gpu::resident_cache::resolve_optimal_h264_encoder();
+                crate::media::resolve_optimal_h264_encoder();
                 #[cfg(windows)]
                 system::warm_gpu_counter();
             });

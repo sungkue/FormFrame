@@ -328,7 +328,7 @@ fn read_feet(
         feet.push(Foot { id, mask, spans })
     }
     if feet.is_empty() && cfg["feet"].list()?.is_empty() {
-        for id in rig.legs.iter().flatten().map(|l| l.end) {
+        for id in rig.contact_limbs().iter().map(|l| l.end) {
             feet.push(Foot {
                 id,
                 mask: vec![],

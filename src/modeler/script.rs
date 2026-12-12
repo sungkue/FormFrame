@@ -29,6 +29,7 @@ pub struct ScriptScene {
 #[derive(Clone)]
 struct MeshValue {
     mesh: RawMesh,
+    pivot: Option<V>,
     mat: String,
     deform: Option<DeformTag>,
     parent_bone: Option<String>,
@@ -1365,7 +1366,34 @@ fn orient_partial_sector_xz(
     Ok(())
 }
 
+struct Surface {
+    points: Vec<V>,
+    faces: Vec<[usize; 3]>,
+    bvh: crate::mesh_bvh::FlatBvh,
+}
+
+impl Surface {
+    fn load(path: &std::path::Path) -> R<Self> {
+        let model = crate::model::Model::load(path)?;
+        let world = model.world(&model.rest);
+        let mut points = Vec::new();
+        let mut faces = Vec::new();
+        for mesh in &model.meshes {
+            let base = points.len();
+            points.extend(mesh.skin(&world));
+            faces.extend(mesh.triangles.iter().map(|t| t.map(|i| base + i)));
+        }
+        if faces.is_empty() {
+            return crate::fail("--surface has no triangles");
+        }
+        let bvh = crate::mesh_bvh::FlatBvh::build(&points, &faces);
+        Ok(Self { points, faces, bvh })
+    }
+}
+
 struct Env {
+    equalize_uv_density: bool,
+    surface: Option<Surface>,
     globals: BTreeMap<String, Value>,
     var_order: Vec<String>,
     explicit_parts: Vec<(String, MeshValue)>,
@@ -1905,9 +1933,29 @@ impl Env {
                 other => Err(format!("axis must be 'x', 'y', or 'z' (got {other:?})")),
             }
         };
+        // Partial sectors take a positional facing. Keep the older positional axis shorthand.
+        let sector = |index: usize| -> Result<(Dir, Option<&str>), String> {
+            let (axis, facing) = match a.get(index) {
+                Some(Value::Str(s))
+                    if !matches!(s.as_str(), "x" | "X" | "y" | "Y" | "z" | "Z" | "up") =>
+                {
+                    (None, Some(s.as_str()))
+                }
+                axis => (axis, None),
+            };
+            Ok((
+                parse_axis(k.get("axis").or(axis))?,
+                k.get("facing")
+                    .filter(|v| !matches!(v, Value::None))
+                    .map(string)
+                    .transpose()?
+                    .or(facing),
+            ))
+        };
         let wrap_mesh = |raw: RawMesh| -> Value {
             Value::Mesh(MeshValue {
                 mesh: raw,
+                pivot: None,
                 mat: "stone".into(),
                 deform: None,
                 parent_bone: None,
@@ -1971,8 +2019,15 @@ impl Env {
                 return Ok(wrap_mesh(raw));
             }
             "cone" => {
-                let r = num(0, "r", 0.1)?;
-                let (top, h) = if a.len() <= 2 && !k.contains_key("r_top") && !k.contains_key("r2")
+                let r = num(
+                    0,
+                    "r_bottom",
+                    k.get("r").map(number).transpose()?.unwrap_or(0.1),
+                )?;
+                let (top, h) = if a.len() <= 2
+                    && !(a.len() == 2 && k.contains_key("h"))
+                    && !k.contains_key("r_top")
+                    && !k.contains_key("r2")
                 {
                     (0.0, num(1, "h", 0.2)?)
                 } else {
@@ -2040,7 +2095,7 @@ impl Env {
             }
             "torus" => {
                 let arc_deg = num(2, "arc_deg", 360.0)?;
-                let ax = parse_axis(arg(5, "axis"))?;
+                let (ax, facing) = sector(5)?;
                 let mut raw = build_analytic_shape(&ShapeSpec::Torus {
                     r: num(0, "r", 0.1)?,
                     tube: num(1, "tube", 0.02)?,
@@ -2060,11 +2115,6 @@ impl Env {
                         .get("center_deg")
                         .filter(|v| !matches!(v, Value::None))
                         .map(number)
-                        .transpose()?;
-                    let facing = k
-                        .get("facing")
-                        .filter(|v| !matches!(v, Value::None))
-                        .map(string)
                         .transpose()?;
                     orient_partial_sector_xz(&mut raw, arc_deg, start_d, center_d, facing)?;
                 }
@@ -2116,7 +2166,7 @@ impl Env {
                     poly2d_list(arg(0, "profile").ok_or("revolve needs profile=[(r, y), ...]")?)?;
                 let segs = (num(1, "segs", 36.0)? as usize).max(3);
                 let angle_deg = num(2, "angle_deg", 360.0)?;
-                let axis = parse_axis(arg(3, "axis"))?;
+                let (axis, facing) = sector(3)?;
                 let s = k
                     .get("scale")
                     .map(vec3)
@@ -2148,11 +2198,6 @@ impl Env {
                         .get("center_deg")
                         .filter(|v| !matches!(v, Value::None))
                         .map(number)
-                        .transpose()?;
-                    let facing = k
-                        .get("facing")
-                        .filter(|v| !matches!(v, Value::None))
-                        .map(string)
                         .transpose()?;
                     orient_partial_sector_xz(&mut raw, angle_deg, start_d, center_d, facing)?;
                 }
@@ -2219,6 +2264,26 @@ impl Env {
                 .map_err(|e| e.to_string())?;
                 return Ok(wrap_mesh(raw));
             }
+            "equalize_uv_density" => {
+                if !a.is_empty() || !k.is_empty() {
+                    return Err("equalize_uv_density() takes no arguments".into());
+                }
+                self.equalize_uv_density = true;
+                return Ok(Value::None);
+            }
+            "patch" => {
+                let Some(Value::List(rows)) = arg(0, "rows") else {
+                    return Err("patch needs rows of 3D points".into());
+                };
+                let rows = rows
+                    .iter()
+                    .map(path3d_list)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let wrap = arg(1, "wrap").is_some_and(truth);
+                return super::build::mesh::patch(&rows, wrap, self.equalize_uv_density)
+                    .map(wrap_mesh)
+                    .map_err(|e| e.to_string());
+            }
             "loft" => {
                 let sec_val = arg(0, "sections").ok_or("loft needs sections=[(y, poly2d), ...]")?;
                 let Value::List(sec_items) = sec_val else {
@@ -2268,7 +2333,11 @@ impl Env {
                 return Ok(wrap_mesh(raw));
             }
             "sweep" => {
-                let profile = poly2d_list(arg(0, "profile").ok_or("sweep needs profile")?)?;
+                let profile = poly2d_list(
+                    arg(0, "section")
+                        .or_else(|| k.get("profile"))
+                        .ok_or("sweep needs section")?,
+                )?;
                 let pts = path3d_list(arg(1, "path").ok_or("sweep needs path=[(x,y,z), ...]")?)?;
                 let scale_end = num(2, "scale_end", 1.0)?;
                 let twist_deg = num(3, "twist_deg", 0.0)?;
@@ -2289,12 +2358,16 @@ impl Env {
                 let polygon = poly2d_list(
                     arg(0, "polygon")
                         .or_else(|| k.get("poly"))
+                        .or_else(|| k.get("poly2d"))
                         .ok_or("extrude needs polygon")?,
                 )?;
-                let (from, to) = if k.contains_key("from") || k.contains_key("to") {
+                let end = a.get(2).filter(|v| number(v).is_ok());
+                let (from, to) = if k.contains_key("from_v") || k.contains_key("to_v") {
+                    (num(1, "from_v", -0.05)?, num(2, "to_v", 0.05)?)
+                } else if k.contains_key("from") || k.contains_key("to") {
                     (num(1, "from", -0.05)?, num(2, "to", 0.05)?)
-                } else if a.len() >= 3 && matches!(a.get(2), Some(Value::Num(_))) {
-                    (number(&a[1])?, number(&a[2])?)
+                } else if let Some(v) = end {
+                    (number(&a[1])?, number(v)?)
                 } else {
                     let depth = num(
                         1,
@@ -2303,13 +2376,10 @@ impl Env {
                     )?;
                     (-depth * 0.5, depth * 0.5)
                 };
-                let axis = parse_axis(k.get("axis").or_else(|| {
-                    if a.len() >= 3 && matches!(a.get(2), Some(Value::Str(_))) {
-                        a.get(2)
-                    } else {
-                        a.get(3)
-                    }
-                }))?;
+                let axis = match arg(if end.is_some() { 3 } else { 2 }, "axis") {
+                    Some(v) => parse_axis(Some(v))?,
+                    None => Dir::Front,
+                };
                 let raw = build_analytic_shape(&ShapeSpec::Extrude2d {
                     polygon,
                     from,
@@ -2545,7 +2615,7 @@ impl Env {
                 } else {
                     V(num(1, "x", 0.0)?, num(2, "y", 0.0)?, num(3, "z", 0.0)?)
                 };
-                for p in &mut m.mesh.pos {
+                for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     *p = *p + v;
                 }
                 Ok(Value::Mesh(m))
@@ -2575,7 +2645,7 @@ impl Env {
                     };
                     super::units::solve_rotation(None, Some(d), V(0.0, 0.0, 1.0))
                 };
-                for p in &mut m.mesh.pos {
+                for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     *p = q.rot(*p);
                 }
                 for n in &mut m.mesh.nrm {
@@ -2586,9 +2656,16 @@ impl Env {
             "align_ymin" | "align_z0" | "align_ymax" | "on_top_of" | "below" | "center_xz" => {
                 let mut m = mesh(a.first().ok_or("alignment needs a mesh")?)?;
                 let b = m.mesh.aabb().ok_or("mesh has no bounds")?;
+                if name == "align_z0" {
+                    let dz = num(1, "z", 0.0)? - b.min.2;
+                    for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
+                        p.2 += dz;
+                    }
+                    return Ok(Value::Mesh(m));
+                }
                 if name == "center_xz" {
                     let c = b.center();
-                    for p in &mut m.mesh.pos {
+                    for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                         p.0 -= c.0;
                         p.2 -= c.2;
                     }
@@ -2610,7 +2687,7 @@ impl Env {
                 } else {
                     b.min.1
                 };
-                for p in &mut m.mesh.pos {
+                for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     p.1 += dy;
                 }
                 Ok(Value::Mesh(m))
@@ -2634,7 +2711,7 @@ impl Env {
                 if x == 0.0 || y == 0.0 || z == 0.0 {
                     return Err("scale factors must be nonzero".into());
                 }
-                for p in &mut m.mesh.pos {
+                for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     p.0 *= x;
                     p.1 *= y;
                     p.2 *= z;
@@ -2925,7 +3002,7 @@ impl Env {
                     )?;
                 if align_n {
                     let q_rot = Q::arc(V::Y, face_n);
-                    for p in &mut m.mesh.pos {
+                    for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                         *p = mc + q_rot.rot(*p - mc);
                     }
                     for n in &mut m.mesh.nrm {
@@ -2988,7 +3065,7 @@ impl Env {
                     );
                 }
                 let shift = out_dir * (touch - sink);
-                for p in &mut m.mesh.pos {
+                for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     *p = *p + shift;
                 }
                 Ok(Value::Mesh(m))
@@ -3216,12 +3293,50 @@ impl Env {
                 Ok(Value::None)
             }
             "set_pivot" => {
-                self.pivot = Some(if let Some(Value::List(_)) = a.first() {
-                    vec3(&a[0])?
+                let i = usize::from(matches!(a.first(), Some(Value::Mesh(_))));
+                let pivot = if let Some(v @ Value::List(_)) = a.get(i) {
+                    vec3(v)?
                 } else {
-                    V(num(0, "x", 0.0)?, num(1, "y", 0.0)?, num(2, "z", 0.0)?)
-                });
+                    V(
+                        num(i, "x", 0.0)?,
+                        num(i + 1, "y", 0.0)?,
+                        num(i + 2, "z", 0.0)?,
+                    )
+                };
+                if let Some(Value::Mesh(m)) = a.first() {
+                    let mut m = m.clone();
+                    m.pivot = Some(pivot);
+                    return Ok(Value::Mesh(m));
+                }
+                self.pivot = Some(pivot);
                 Ok(Value::None)
+            }
+            "surface_hit" => {
+                let surface = self
+                    .surface
+                    .as_ref()
+                    .ok_or("surface_hit needs --surface BASE.glb")?;
+                let origin = vec3(arg(0, "origin").ok_or("surface_hit needs origin")?)?;
+                let dir = vec3(arg(1, "dir").ok_or("surface_hit needs dir")?)?;
+                if !origin.a().into_iter().all(f64::is_finite)
+                    || !dir.len().is_finite()
+                    || dir.len() < 1e-12
+                {
+                    return Err(
+                        "surface_hit needs finite coordinates and a nonzero direction".into(),
+                    );
+                }
+                let (point, normal) = surface
+                    .bvh
+                    .first_hit(origin, dir.unit(), &surface.points, &surface.faces)
+                    .ok_or_else(|| {
+                        format!(
+                            "surface_hit missed from {:?} along {:?}",
+                            origin.a(),
+                            dir.a()
+                        )
+                    })?;
+                Ok(Value::List(vec![list3(point), list3(normal)]))
             }
             "set_landmark" => {
                 let kname = string(arg(0, "name").ok_or("set_landmark needs name")?)?;
@@ -3241,6 +3356,7 @@ impl Env {
             "humanoid_landmarks" => {
                 let h = num(0, "H", 1.75)?;
                 let gy = num(1, "ground_y", 0.0)?;
+                let mut joints = BTreeMap::new();
                 for (kname, p) in [
                     ("pelvis", V(0.0, gy + 0.53 * h, 0.0)),
                     ("spine", V(0.0, gy + 0.62 * h, 0.0)),
@@ -3261,15 +3377,62 @@ impl Env {
                     ("ankle.R", V(-0.06 * h, gy + 0.045 * h, -0.01 * h)),
                 ] {
                     self.landmarks.entry(kname.to_owned()).or_insert(p);
+                    joints.insert(kname.to_owned(), list3(p));
                 }
-                Ok(Value::None)
+                Ok(Value::Dict(joints))
             }
             _ => Err(format!("unknown function {name:?}")),
         }
     }
 }
 
+fn equalize_uv_density(parts: &mut [ScriptPart]) {
+    let densities: Vec<_> = parts
+        .iter()
+        .map(|part| {
+            let mesh = &part.mesh;
+            if mesh.uv.len() != mesh.pos.len() {
+                return 0.0;
+            }
+            let (mut surface, mut chart) = (0.0, 0.0);
+            for &tri in &mesh.tris {
+                let [a, b, c] = tri.map(|i| mesh.pos[i as usize]);
+                let [u, v, w] = tri.map(|i| mesh.uv[i as usize].map(f64::from));
+                surface += (b - a).cross(c - a).len();
+                chart += ((v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])).abs();
+            }
+            if surface > 0.0 {
+                (chart / surface).sqrt()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    // The least dense part already uses its whole atlas cell. Only shrink other charts.
+    let target = densities
+        .iter()
+        .copied()
+        .filter(|&d| d > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    for (part, density) in parts.iter_mut().zip(densities) {
+        if density > target {
+            let scale = (target / density) as f32;
+            for x in part.mesh.uv.iter_mut().flatten() {
+                *x = 0.5 + (*x - 0.5) * scale;
+            }
+        }
+    }
+}
+
 pub fn eval_script(source: &str) -> R<ScriptScene> {
+    eval_with_surface(source, None, &mut BTreeMap::new())
+}
+
+pub(super) fn eval_with_surface(
+    source: &str,
+    surface: Option<&std::path::Path>,
+    pivots: &mut BTreeMap<String, V>,
+) -> R<ScriptScene> {
     let tokens = match lex(source) {
         Ok(t) => t,
         Err(e) => {
@@ -3287,6 +3450,8 @@ pub fn eval_script(source: &str) -> R<ScriptScene> {
         }
     };
     let mut env = Env {
+        equalize_uv_density: false,
+        surface: surface.map(Surface::load).transpose()?,
         globals: BTreeMap::new(),
         var_order: Vec::new(),
         explicit_parts: Vec::new(),
@@ -3313,6 +3478,9 @@ pub fn eval_script(source: &str) -> R<ScriptScene> {
             && !m.mesh.is_empty()
             && seen.insert(name.clone())
         {
+            if let Some(pivot) = m.pivot {
+                pivots.insert(name.clone(), pivot);
+            }
             parts.push(ScriptPart {
                 name: name.clone(),
                 mesh: m.mesh.clone(),
@@ -3324,6 +3492,11 @@ pub fn eval_script(source: &str) -> R<ScriptScene> {
     }
     for (name, m) in std::mem::take(&mut env.explicit_parts) {
         if !m.mesh.is_empty() {
+            if let Some(pivot) = m.pivot {
+                pivots.insert(name.clone(), pivot);
+            } else {
+                pivots.remove(&name);
+            }
             if let Some(pos) = parts.iter().position(|p| p.name == name) {
                 parts[pos] = ScriptPart {
                     name,
@@ -3344,6 +3517,9 @@ pub fn eval_script(source: &str) -> R<ScriptScene> {
         }
     }
 
+    if env.equalize_uv_density {
+        equalize_uv_density(&mut parts);
+    }
     if parts.iter().any(|p| p.mat == "stone") && !env.materials.contains_key("stone") {
         let _ = env.register_material("stone", None, None, None, false, None);
     }
@@ -3359,6 +3535,50 @@ pub fn eval_script(source: &str) -> R<ScriptScene> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uv_density_follows_strip_and_part_area_without_changing_geometry() {
+        let src = "panel = patch([[(x,y,0) for x in [0,1]] for y in [0,.1,1]])\n\
+                   inset = panel | scale(.5,.5,.5)";
+        let standard = eval_script(src).unwrap();
+        let fitted = eval_script(&format!("equalize_uv_density()\n{src}")).unwrap();
+        for (a, b) in standard.parts.iter().zip(&fitted.parts) {
+            assert_eq!(a.mesh.tris, b.mesh.tris);
+            assert!(
+                a.mesh
+                    .pos
+                    .iter()
+                    .zip(&b.mesh.pos)
+                    .all(|(p, q)| p.a() == q.a())
+            );
+        }
+        assert_eq!(standard.parts[0].mesh.uv[2][1], 0.5);
+        assert_eq!(fitted.parts[0].mesh.uv[2][1], 0.1);
+        assert_eq!(fitted.parts[1].mesh.uv[0], [0.25, 0.25]);
+        assert_eq!(fitted.parts[1].mesh.uv[5], [0.75, 0.75]);
+    }
+
+    #[test]
+    fn patch_keeps_the_grid_and_wraps_only_the_requested_seam() {
+        let scene = eval_script(
+            "tile = patch([[(x,y,x*y) for y in range(2)] for x in range(3)])\nwall = patch([[(cos(a),y,sin(a)) for a in [0,1,3,5]] for y in [0,1]], wrap=True)",
+        ).unwrap();
+        let tile = &scene.parts[0].mesh;
+        assert_eq!(tile.tris.len(), 4);
+        assert!(tile.nrm.iter().all(|n| n.2 > 0.0));
+        let wall = &scene.parts[1].mesh;
+        assert_eq!(wall.tris.len(), 8);
+        assert_eq!(wall.pos[0].a(), wall.pos[4].a());
+        assert_eq!(wall.nrm[0].a(), wall.nrm[4].a());
+        assert_eq!([wall.uv[0][0], wall.uv[4][0]], [0., 1.]);
+        for bad in [
+            "patch([])",
+            "patch([[(0,0,0),(0,1,0)],[(1,0,0)]])",
+            "patch([[(0,0,0),(1,0,0)],[(2,0,0),(3,0,0)]])",
+        ] {
+            assert!(eval_script(bad).is_err());
+        }
+    }
 
     #[test]
     fn script_supports_functions_comprehensions_loft_revolve_and_csg_cut() {

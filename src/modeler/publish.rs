@@ -184,6 +184,26 @@ pub fn publish_glb_and_report_opts(
     if let Some(h) = hd {
         units["hd"] = rnum(h, 1e5);
     }
+    let measure = || contacts(spec, plan, &meshes);
+    let analyze = || super::diagnostics::analyze_model(spec, plan, realized);
+    let (gaps, diagnostics) = if tris > 16_000
+        && let Some(permit) = crate::parallel::take_extra_permits(1).pop()
+    {
+        let ctx = crate::system::worker_context();
+        std::thread::scope(|scope| -> R<_> {
+            let worker = scope.spawn(move || {
+                let _permit = permit;
+                ctx.run(measure)
+            });
+            let diagnostics = analyze();
+            Ok((
+                worker.join().map_err(|_| "contact worker panicked")?,
+                diagnostics,
+            ))
+        })?
+    } else {
+        (measure(), analyze())
+    };
     let mut report = obj([
         ("output", st(&spec.output)),
         (
@@ -221,11 +241,8 @@ pub fn publish_glb_and_report_opts(
                 ])
             })),
         ),
-        ("contacts", contacts(spec, plan, &meshes)),
-        (
-            "diagnostics",
-            super::diagnostics::analyze_model(spec, plan, realized),
-        ),
+        ("contacts", gaps),
+        ("diagnostics", diagnostics),
     ]);
     if let Some(b) = total {
         let mut j = bbox(b);
@@ -365,6 +382,24 @@ pub fn publish_script_scene(
     overwrite: bool,
     preview_written: Option<&str>,
 ) -> R<J> {
+    publish_script_with_pivots(
+        scene,
+        output,
+        dry_run,
+        overwrite,
+        preview_written,
+        &BTreeMap::new(),
+    )
+}
+
+pub(super) fn publish_script_with_pivots(
+    scene: &super::script::ScriptScene,
+    output: Option<&str>,
+    dry_run: bool,
+    overwrite: bool,
+    preview_written: Option<&str>,
+    pivots: &BTreeMap<String, V>,
+) -> R<J> {
     let used_materials: BTreeSet<&str> = scene
         .parts
         .iter()
@@ -422,11 +457,20 @@ pub fn publish_script_scene(
         let mat_idx = mat_index.get(part.mat.as_str()).copied();
         let mut node = obj([("name", st(&part.name))]);
         if !dry_run && output.is_some() {
+            // glTF rotates around the node origin. Keep world geometry and the report unchanged.
+            let local_mesh;
+            let mesh = if let Some(&pivot) = pivots.get(&part.name) {
+                node["translation"] = nums(pivot.a());
+                local_mesh = super::unshift_mesh(&part.mesh, pivot);
+                &local_mesh
+            } else {
+                &part.mesh
+            };
             node["mesh"] = write_mesh(
                 &mut doc,
                 &mut bin,
                 &part.name,
-                &part.mesh,
+                mesh,
                 mat_idx,
                 (uv_slot, uv_grid),
             )?;

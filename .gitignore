@@ -12,6 +12,6 @@ __pycache__/
 /tmp/
 
 # Paid Playbook Add-ins (keep out of public OSS repo)
-/docs/ai/craft/
+/docs/ai/
 /tools/forma/forma.exe
 /tools/forma/forma

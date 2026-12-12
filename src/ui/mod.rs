@@ -3,6 +3,7 @@
 //! and measured into `result.ui` (boxes, wrapped lines, overflow, contrast, reading rate, missing
 //! glyphs). Numbers only: a `pass` column exists only when `ui.thresholds` is given.
 mod layout;
+pub(crate) mod mograph;
 mod paint;
 
 use crate::{
@@ -498,6 +499,7 @@ pub(crate) struct Ui {
     fps: f64,
     safe: [f32; 4],
     items: Vec<Item>,
+    graph: Option<mograph::Graph>,
     cues: Vec<(f64, f64, Option<String>, String)>,
     srt_out: Option<String>,
     vtt_out: Option<String>,
@@ -507,11 +509,12 @@ pub(crate) struct Ui {
 
 /// Contrast histograms of the rows measured in one frame: (item, [over the ui layers below, over the
 /// picture before any ui layer]).
-pub(crate) struct UiFrame(Vec<(usize, [Hist; 2])>);
+pub(crate) struct UiFrame(Vec<(usize, [Hist; 2])>, mograph::Measures);
 #[derive(Default)]
-pub(crate) struct UiMeasure(BTreeMap<usize, [Hist; 2]>);
+pub(crate) struct UiMeasure(BTreeMap<usize, [Hist; 2]>, mograph::Measures);
 impl UiMeasure {
     pub(crate) fn add(&mut self, f: UiFrame) {
+        self.1.merge(f.1);
         for (i, h) in f.0 {
             let e = self.0.entry(i).or_default();
             e[0].merge(&h[0]);
@@ -1130,6 +1133,7 @@ impl Ui {
         h: usize,
         fps: f64,
         said: &[(&str, &str, f64, f64)],
+        raster: bool,
     ) -> R<Option<Ui>> {
         if *j == J::Null {
             return Ok(None);
@@ -1163,6 +1167,7 @@ impl Ui {
             h,
             fps,
             safe,
+            graph: mograph::Graph::parse(j, w, h, fps, safe, raster, cx.left)?,
             items: cx.items,
             cues,
             srt_out: path("srt_out"),
@@ -1183,6 +1188,9 @@ impl Ui {
     pub(crate) fn place(&mut self, frames: RangeInclusive<usize>, boxes: &[Vec<[f32; 4]>]) {
         let (fps, start, end_frame) = (self.fps, *frames.start(), *frames.end());
         self.end = Some(end_frame as f64 / fps);
+        if let Some(g) = &mut self.graph {
+            g.place(start, end_frame);
+        }
         let at = |f: usize| boxes.get(f - start).map_or(&[][..], Vec::as_slice);
         let (w, h) = (self.w as f32, self.h as f32);
         if boxes.iter().all(Vec::is_empty)
@@ -1246,6 +1254,11 @@ impl Ui {
                 }
             }
         }
+        let measured = self
+            .graph
+            .as_ref()
+            .map(|g| g.paint(img, t, target))
+            .unwrap_or_default();
         for &(i, a) in &live {
             let it = &self.items[i];
             match &it.look {
@@ -1256,7 +1269,11 @@ impl Ui {
                 }
             }
         }
-        UiFrame(rows)
+        UiFrame(rows, measured)
+    }
+
+    pub(crate) fn working_bytes(&self) -> usize {
+        self.graph.as_ref().map_or(0, mograph::Graph::bytes)
     }
 
     /// `ui.subtitles.srt_out` / `vtt_out`, staged; the shot publishes them with its outputs.
@@ -1423,9 +1440,13 @@ pub(crate) fn report(
         "subject",
     ];
     let cols = cols.into_iter().chain(limits.map(|_| "pass"));
-    Some(obj([
+    let mut out = obj([
         ("backend", st(crate::text::BACKEND)),
         ("cols", arr(cols.map(st))),
         ("rows", arr(rows)),
-    ]))
+    ]);
+    if let Some(g) = ui.and_then(|u| u.graph.as_ref()) {
+        g.report(&mut out, &m.1, dry);
+    }
+    Some(out)
 }

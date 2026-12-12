@@ -30,3 +30,24 @@ float ff_depth(vec2 uv) {
     float iz = abs(texture(u_scene_rt1, uv).w);
     return iz > 0.0 ? 1.0 / iz : 0.0;
 }
+// Shot camera before lens distortion. A unit of ray parameter is one unit of view depth.
+// For a normalized ray multiply both ff_near and any positive ff_depth by length(ff_ray_vector(uv)).
+uniform vec3 ff_eye;
+uniform vec3 ff_dx;
+uniform vec3 ff_dy;
+uniform vec3 ff_forward;
+uniform int ff_ortho;
+uniform float ff_near;
+vec3 ff_ray_offset(vec2 uv) {
+    vec2 px = (uv - 0.5) * u_resolution;
+    return ff_dx * px.x + ff_dy * px.y;
+}
+vec3 ff_ray_origin(vec2 uv) {
+    return ff_ortho != 0 ? ff_eye + ff_ray_offset(uv) : ff_eye;
+}
+vec3 ff_ray_vector(vec2 uv) {
+    return ff_ortho != 0 ? ff_forward : ff_forward + ff_ray_offset(uv);
+}
+vec3 ff_world_at(vec2 uv, float viewDepth) {
+    return ff_ray_origin(uv) + ff_ray_vector(uv) * viewDepth;
+}

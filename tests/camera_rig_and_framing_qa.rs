@@ -703,6 +703,56 @@ fn camera_track(dir: &Path, name: &str, end: usize, camera: &str) -> Vec<common:
 }
 
 #[test]
+fn follow_uses_world_time_and_locks_chase_axes() {
+    let dir = test_dir("follow_clock");
+    build_sword_fighter_gltf(&dir, "fighter");
+    let moving = r#""renderer":"cpu","camera":{"pos":[0,0,3],"target":[0,0,0]},
+        "beats":[{"t0":0,"t1":2,"clip":"@rest","from":[0,0,0,0],"to":[2,0,0,0]}]"#;
+    let lag = r#""damping_s":0.3"#;
+    let chase = r#""chase_offset":[1,0,3],"spring_hz":1"#;
+    let follow = |name: &str, mode: &str, extra: &str| {
+        camera_track(
+            &dir,
+            name,
+            30,
+            &format!(r#"{moving},"follow_actor":{{"actor":0,{mode}}}{extra}"#),
+        )
+    };
+    for (label, mode) in [("lag", lag), ("chase", chase)] {
+        let stop = r#","hitstops":[{"t":0.4,"duration_s":0.5}]"#;
+        let plain = follow(label, mode, stop);
+        let keyed = follow(
+            &format!("{label}_keyed"),
+            mode,
+            &format!(r#"{stop},"time_scale_keys":[{{"t":0,"scale":1}}]"#),
+        );
+        assert!(vec3(plain[27].get("pos"))[0] > vec3(plain[12].get("pos"))[0]);
+        for (a, b) in plain.iter().zip(&keyed) {
+            for field in ["pos", "target"] {
+                assert_vec3(vec3(a.get(field)), vec3(b.get(field)), label);
+            }
+        }
+    }
+    let locked = follow(
+        "locked",
+        &format!(r#"{chase},"axes":[false,true,true]"#),
+        "",
+    );
+    for row in locked {
+        assert_vec3(vec3(row.get("pos")), [1., 0., 3.], "chase eye");
+        assert_vec3(vec3(row.get("target")), [0., 0., 0.], "chase target");
+    }
+    let frozen = follow(
+        "frozen",
+        chase,
+        r#","time_scale_keys":[{"t":0,"scale":1,"curve":"hold"},{"t":0.4,"scale":0,"curve":"hold"},{"t":0.9,"scale":1}]"#,
+    );
+    for field in ["pos", "target"] {
+        assert_eq!(frozen[12].get(field), frozen[27].get(field));
+    }
+}
+
+#[test]
 fn camera_keys_keep_omitted_fields_and_key_up_and_roll() {
     let dir = test_dir("camera_keys_hold");
     build_sword_fighter_gltf(&dir, "fighter");

@@ -18,6 +18,7 @@ mod sort;
 mod trail;
 pub use kicks::Kick;
 pub use lights::EmitterLight;
+pub(crate) use sort::Quad;
 
 /// Every VFX colour: linear, 1 = white, any finite value >= 0.
 const HDR: Space = Space::LinearHdr(f64::INFINITY);
@@ -200,7 +201,7 @@ impl Clock {
     /// are read. Without a ramp it is `f` exactly; `f / fps * fps` can miss the integer.
     pub fn world_frame(&self, f: usize, fps: f64) -> f64 {
         if self.has_speed_ramp() {
-            self.world_at(f as f64 / fps) * fps
+            crate::keys::frame(self.world_at(f as f64 / fps), fps)
         } else {
             f as f64
         }
@@ -402,6 +403,7 @@ struct Trail {
     first: usize,
     count: usize,
     history: f64,
+    soft_depth: f64,
     paint: Paint,
     ribbon: Option<RibbonParams>,
 }
@@ -2134,6 +2136,7 @@ impl Effects {
                     first,
                     count: (fx.points.len() - first) / 2,
                     history,
+                    soft_depth: tr["soft_depth"].opt_f(0.)?,
                     paint,
                     ribbon,
                 });
@@ -3585,11 +3588,10 @@ impl Effects {
         right: V,
         up: V,
         px_world: impl Fn(V) -> f64,
-        quad: impl FnMut([V; 4], Sprite),
+        quad: impl FnMut(Quad, Sprite),
     ) {
         let mut sink = sort::Sink::new(self.sort, right, up, quad);
         for (row, tr) in self.trails.iter().enumerate() {
-            sink.unit();
             let sample = |k: usize| &self.points[tr.first + k * 2];
             let emitter = (self.emitters.len() + row) as u32;
             if let Some(params) = tr.ribbon {
@@ -3609,7 +3611,7 @@ impl Effects {
                             longitudinal: seg.1,
                             age: 0.,
                             seed: 0,
-                            soft_depth: 0.,
+                            soft_depth: tr.soft_depth,
                             tail_fade: 0.,
                             emitter,
                             extra: Extra::NONE,
@@ -3646,7 +3648,7 @@ impl Effects {
                             .map(|s| (1. - (t - s) / tr.history).clamp(0., 1.)),
                         age: 0.,
                         seed: 0,
-                        soft_depth: 0.,
+                        soft_depth: tr.soft_depth,
                         tail_fade: 0.,
                         emitter,
                         extra: Extra::NONE,
@@ -3658,7 +3660,6 @@ impl Effects {
             let e = &self.emitters[p.emitter];
             if let Some(tr) = e.trail {
                 let (_, c, a) = e.life_sample(p.u);
-                sink.unit();
                 for (corners, longitudinal, fade) in
                     tr.quads(&self.frames, i, p.id, up.cross(right))
                 {
@@ -3676,7 +3677,7 @@ impl Effects {
                             age: p.u,
                             seed: p.seed,
                             texture: None,
-                            soft_depth: 0.,
+                            soft_depth: e.soft_depth,
                             tail_fade: 0.,
                             emitter: p.emitter as u32,
                             extra: Extra::NONE,
@@ -3684,7 +3685,6 @@ impl Effects {
                     );
                 }
             }
-            sink.unit();
             if matches!(e.kind, Kind::Mesh(_)) {
                 continue;
             }
@@ -4804,6 +4804,77 @@ mod tests {
         )?;
         fx.simulate(0, 30, 30., &clock)?;
         Ok(fx)
+    }
+    #[test]
+    fn single_ribbon_segment_crosses_smoke_without_restarting_its_uv() -> R<()> {
+        let mut fx = simulated(
+            r#"{"vfx_sort":"depth","ribbon_trails":[{"bone":"root","t1":0.5,"sample_fps":2,"lifetime_frames":30,"subdivisions":1,"soft_depth":0.4}],
+            "vfx_particles":[{"kind":"smoke","pos":[0,0.45,0],"count":1,"t0":0.5,"size":[1,1]}]}"#,
+        )?;
+        for p in &mut fx.points {
+            let x = 4. * p.t - 1.;
+            p.pos = V(x, p.offset.1, x + 0.5 * (p.offset.1 - 0.45));
+        }
+        let right = V(1., 0., 0.);
+        let mut smoke_seen = false;
+        let mut halves = [false; 2];
+        fx.draw(
+            15,
+            0.5,
+            right,
+            V::Y,
+            |_| 0.01,
+            |q, s| {
+                if s.emitter() == 0 {
+                    assert!(!smoke_seen);
+                    smoke_seen = true;
+                    return;
+                }
+                halves[usize::from(smoke_seen)] = true;
+                assert_eq!(s.soft_depth(), 0.4);
+                assert_eq!(s.gpu_desc().soft_depth, 0.4);
+                for (p, uv) in q.points.into_iter().zip(q.uv) {
+                    assert!(if smoke_seen {
+                        p.2 >= -1e-12
+                    } else {
+                        p.2 <= 1e-12
+                    });
+                    assert!((uv.0 - (p.0 + 1.) * 0.5).abs() < 1e-12);
+                }
+            },
+        );
+        assert_eq!(halves, [true, true]);
+
+        fx.sort = sort::Order::Emission;
+        let mut ids = Vec::new();
+        fx.draw(15, 0.5, right, V::Y, |_| 0.01, |_, s| ids.push(s.emitter()));
+        assert_eq!(ids, [1, 0]);
+        Ok(())
+    }
+    #[test]
+    fn bone_and_particle_trails_forward_soft_depth() -> R<()> {
+        let mut fx = simulated(
+            r#"{"vfx_trails":[{"bone":"root","soft_depth":0.2}],
+            "vfx_particles":[{"kind":"dust","pos":[0,1,0],"count":1,"speed":1,"soft_depth":0.3,"trail":{"length_s":0.1,"width_m":0.2}}]}"#,
+        )?;
+        for p in &mut fx.points {
+            p.pos = p.offset + V(p.t, 0., 0.);
+        }
+        let mut depths = [None; 2];
+        fx.draw(
+            3,
+            0.1,
+            V(1., 0., 0.),
+            V::Y,
+            |_| 0.01,
+            |_, s| {
+                if s.profile == Profile::Ribbon {
+                    depths[s.emitter()] = Some(s.soft_depth());
+                }
+            },
+        );
+        assert_eq!(depths, [Some(0.3), Some(0.2)]);
+        Ok(())
     }
     #[test]
     fn expired_parent_children_survive_single_frame_render() -> R<()> {

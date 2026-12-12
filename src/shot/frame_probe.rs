@@ -1,12 +1,11 @@
 //! Frame inputs for the `probe.rs` numbers (`report`), plus the `probe_json` shot key: per-frame metrics of the
 //! final 8-bit frame, one JSON object per line (JSONL). Chroma skew and halo are measured only by `probe.rs`.
 use crate::{
-    R,
     contract_types::{FrameAovView, ProbeReport},
     image::Image,
     json::{J, obj},
 };
-use std::{fs::File, io::Write, path::Path, sync::Mutex};
+use std::sync::OnceLock;
 
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
@@ -22,14 +21,16 @@ fn srgb_to_linear(c: u8) -> f32 {
 /// on the GPU path); upgrade when a float readback exists on both renderers.
 pub(crate) fn report(rgb: &Image, hero_mask: &[u8], z: &[f32]) -> ProbeReport {
     let n = rgb.w * rgb.h;
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as u8)));
     let lin: Vec<f32> = rgb
         .rgb
         .chunks_exact(3)
         .flat_map(|p| {
             [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
+                lut[p[0] as usize],
+                lut[p[1] as usize],
+                lut[p[2] as usize],
                 1.0,
             ]
         })
@@ -50,19 +51,6 @@ pub(crate) fn report(rgb: &Image, hero_mask: &[u8], z: &[f32]) -> ProbeReport {
     crate::probe::measure(&view)
 }
 
-pub struct FrameProbe(Mutex<File>);
-
-impl FrameProbe {
-    pub fn open(path: &str) -> R<Self> {
-        Ok(Self(Mutex::new(File::create(Path::new(path))?)))
-    }
-    pub fn record(&self, frame: usize, img: &Image) -> R<()> {
-        let line = metrics(frame, img).dump();
-        writeln!(self.0.lock().unwrap_or_else(|p| p.into_inner()), "{line}")?;
-        Ok(())
-    }
-}
-
 fn n(x: f64) -> J {
     J::Num(if x.is_finite() { x } else { 0.0 })
 }
@@ -71,8 +59,6 @@ fn n(x: f64) -> J {
 /// `bright_px`: pixels above luma 0.85; `contrast`: luma standard deviation over its mean, whole frame.
 /// The earlier keys stay: `plume_bright_px` (= `bright_px`) and `ship_region_contrast` (the same ratio over the
 /// central 30 % x 40 % box).
-/// shortcut: the 0.85 level and the regions are fixed: `FrameProbe::open` sees only the path and
-/// `record` no hero mask; open a level and a region (or the hero mask) when frames.rs passes the job and the mask.
 pub fn metrics(frame: usize, img: &Image) -> J {
     let (w, h) = (img.w, img.h);
     let px = (w * h).max(1);
@@ -171,6 +157,18 @@ mod tests {
         assert_eq!(occlusion(false), 0.0);
         // a 16x16 smoke patch over a 32x32 hero
         assert_eq!(occlusion(true), 0.25);
+    }
+
+    #[test]
+    fn clipping_includes_rgb_250_but_requires_all_three_channels() {
+        let img = Image {
+            w: 2,
+            h: 1,
+            rgb: vec![250, 250, 250, 255, 255, 249],
+        };
+        let probe = report(&img, &[], &[]).to_json();
+        assert_eq!(probe["probe"]["clipped"].f().unwrap(), 0.5);
+        assert_eq!(metrics(0, &img)["highlight_clip_pct"].f().unwrap(), 100.0);
     }
 
     #[test]

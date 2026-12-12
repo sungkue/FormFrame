@@ -195,3 +195,140 @@ fn dry_run_checks_only_if_shape_and_reference() {
     );
     assert!(!ok && out.contains("unknown previous step @nope"), "{out}");
 }
+
+#[test]
+fn score_step_thresholds_replace_the_whole_action_table() {
+    let dir = TempDir::new("batch_thresholds");
+    let model = hero(&dir);
+    let job = format!(
+        r#"{{"op":"batch","root_dir":"out","actions":[{{"name":"a","version":"v1",
+            "thresholds":{{"jitter_m_s2":{{"warn":0.01,"fail":0.02}}}},
+            "steps":[
+                {{"id":"inherited","op":"score","model":"{model}","clip":"Action","config":{{}}}},
+                {{"id":"own","op":"score","model":"{model}","clip":"Action","config":{{}},
+                  "thresholds":{{"foot_slide_cm":{{"warn":1,"fail":2}}}}}}
+            ]}}]}}"#
+    );
+    let (out, _) = common::run_cli_parsed(dir.path(), Some(1), &job);
+    let rows = step_records(&out);
+    let threshold = |row: &Val| {
+        let score = parse_json(&fs::read_to_string(row.get("product").as_str()).unwrap());
+        score
+            .get("metrics")
+            .get("jitter_m_s2")
+            .get("threshold")
+            .clone()
+    };
+    assert_eq!(threshold(&rows[0]).get("fail").as_f64(), 0.02);
+    let defaults = parse_json(include_str!("../profiles/thresholds.json"));
+    assert_eq!(&threshold(&rows[1]), defaults.get("jitter_m_s2"));
+}
+
+#[test]
+fn cached_step_reports_only_the_current_condition() {
+    let dir = TempDir::new("batch_condition_cache");
+    let model = hero(&dir);
+    let gate = r#","only_if_pass":"@probe""#;
+    for (status, first, second) in [("executed", gate, ""), ("cached", "", gate)] {
+        let steps = format!(
+            "[{},{},{}]",
+            probe(&model, "probe", ""),
+            probe(&model, "first", first),
+            probe(&model, "second", second)
+        );
+        let (ok, out) = batch(dir.path(), &steps, false);
+        assert!(ok, "{out}");
+        let rows = step_records(&out);
+        for (i, condition) in [(1, first), (2, second)] {
+            assert_eq!(rows[i].get("status").as_str(), status, "{out}");
+            let notes = rows[i].get("adjusted").as_arr_or_empty();
+            if condition.is_empty() {
+                assert!(notes.is_empty(), "{out}");
+            } else {
+                assert_eq!(notes.len(), 1, "{out}");
+                assert_eq!(notes[0].get("why").as_str(), "dependency_has_no_verdict");
+                assert_eq!(
+                    notes[0].get("field").as_str(),
+                    format!("actions.0.steps.{i}.only_if_pass")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shot_state_is_a_planned_input_and_cannot_be_written_twice() {
+    let dir = TempDir::new("batch_state");
+    let model = hero(&dir);
+    let shot = format!(r#""op":"shot","model":"{model}","frame":0,"size":64,"renderer":"cpu""#);
+    let steps = format!(
+        r#"[{{"id":"a",{shot},"state_out":"cut.json"}},
+            {{"id":"b",{shot},"initial_state":"cut.json"}}]"#
+    );
+    let (ok, out) = batch(dir.path(), &steps, true);
+    assert!(ok, "{out}");
+    let rows = step_records(&out);
+    assert_eq!(rows[1].get("status").as_str(), "planned");
+    let needs = rows[1].get("needs").as_arr();
+    assert_eq!(needs.len(), 1);
+    assert!(Path::new(needs[0].as_str()).ends_with("cut.json"));
+    assert_eq!(rows[1].get("unchecked").as_arr()[0].as_str(), "op_dry_run");
+    let conflict = steps.replace("initial_state", "state_out");
+    for dry in [true, false] {
+        let (ok, out) = batch(dir.path(), &conflict, dry);
+        assert!(!ok && out.contains("duplicate output path"), "{out}");
+        assert!(!dir.path().join("cut.json").exists());
+    }
+    for status in ["executed", "cached"] {
+        let (ok, out) = batch(dir.path(), &steps, false);
+        assert!(ok, "{out}");
+        assert!(
+            step_records(&out)
+                .iter()
+                .all(|r| r.get("status").as_str() == status)
+        );
+    }
+}
+
+#[test]
+fn batch_preview_leaves_trajectory_paths_free_for_the_run() {
+    let dir = TempDir::new("batch_trajectory");
+    let model = hero(&dir);
+    let steps = format!(
+        r#"[{{"id":"a","op":"shot","model":"{model}","frame":0,"size":64,"renderer":"cpu","trajectory_out":"a.json"}},
+            {{"id":"b","op":"shot","model":"{model}","frame":0,"passes":[],"renderer":"cpu","trajectory_out":"b.json"}}]"#
+    );
+    for (dry, status) in [(true, "planned"), (false, "executed"), (false, "cached")] {
+        let (ok, out) = batch(dir.path(), &steps, dry);
+        assert!(ok, "{out}");
+        assert!(
+            step_records(&out)
+                .iter()
+                .all(|r| r.get("status").as_str() == status)
+        );
+        for path in ["a.json", "b.json"] {
+            assert_eq!(dir.path().join(path).is_file(), !dry, "{out}");
+        }
+    }
+}
+
+#[test]
+fn changed_contact_sheet_invalidates_a_cached_shot() {
+    let dir = TempDir::new("batch_sheet");
+    let model = hero(&dir);
+    let steps = format!(
+        r#"[{{"id":"a","op":"shot","model":"{model}","format":"png_seq","end_frame":7,"size":64,"renderer":"cpu"}}]"#
+    );
+    let (ok, out) = batch(dir.path(), &steps, false);
+    assert!(ok, "{out}");
+    let rows = step_records(&out);
+    let sheet = rows[0].get("sheet").as_str();
+    assert!(Path::new(sheet).is_file());
+    let receipt = parse_json(&fs::read_to_string(rows[0].get("receipt").as_str()).unwrap());
+    assert_eq!(receipt.get("files").get(sheet).as_str().len(), 64);
+    fs::write(sheet, "changed").unwrap();
+    for dry in [true, false] {
+        let (ok, out) = batch(dir.path(), &steps, dry);
+        assert!(!ok && out.contains("cached output changed"), "{out}");
+    }
+}

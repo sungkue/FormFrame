@@ -390,6 +390,7 @@ pub struct Timeline {
     rest_wq: Vec<Q>,
     pub post: Post,
     anchor: Option<crate::ext::WorldTransformFn>,
+    pub(crate) physics_pose: Option<crate::ext::ActorPoseFn>,
     additive: Vec<crate::anim_layers::Additive>,
     acting: Option<crate::acting::Layer>,
     /// `locomotion`: the plan report and the caller values it did not reach (`adjusted` rows).
@@ -429,7 +430,7 @@ fn default_loader(p: &Path) -> R<Arc<Model>> {
 }
 /// The actor's `key` 6-DOF block with the actor `rot_deg` as its initial attitude: the solve
 /// owns the actor's rotation, so `rot_deg` seeds it instead of turning the solved frame.
-pub(crate) fn solver_spec(actor: &J, key: &str) -> R<J> {
+pub fn solver_spec(actor: &J, key: &str) -> R<J> {
     let mut spec = actor[key].clone();
     if actor["rot_deg"] != J::Null {
         spec.obj()?;
@@ -684,6 +685,7 @@ impl Timeline {
             rest_wq: rest.iter().map(|w| w.decomp().q).collect(),
             post: Post::default(),
             anchor: None,
+            physics_pose: None,
             additive: crate::anim_layers::Additive::parse(m, &j["additive_layers"])?,
             acting: None,
             loco,
@@ -705,7 +707,7 @@ impl Timeline {
         tl.set_fps(m, 30.);
         Ok(tl)
     }
-    pub(crate) fn set_fps(&mut self, m: &Model, fps: f64) {
+    pub fn set_fps(&mut self, m: &Model, fps: f64) {
         self.fps = fps;
         for index in 0..self.beats.len() {
             let frames = match self.beats[index].transition {
@@ -800,7 +802,7 @@ impl Timeline {
         }
         .mat();
     }
-    pub(crate) fn anchor_to(&mut self, anchor: crate::ext::WorldTransformFn) {
+    pub fn anchor_to(&mut self, anchor: crate::ext::WorldTransformFn) {
         // Only shot attaches the solved flight; other ops keep the flight actor's static placement.
         let anchor: crate::ext::WorldTransformFn = match self.flight_frame.take() {
             Some((origin, base)) => {
@@ -814,6 +816,13 @@ impl Timeline {
             None => anchor,
         };
         self.anchor = Some(anchor);
+    }
+    pub(crate) fn apply_correction(&mut self, delta: crate::ext::WorldTransformFn) {
+        let original = self.anchor.take();
+        self.anchor = Some(match original {
+            Some(base) => Arc::new(move |t| delta(t).mul(base(t))),
+            None => delta,
+        });
     }
     fn anchored(&self, t: f64, place: M) -> M {
         self.anchor
@@ -1147,6 +1156,9 @@ impl Timeline {
         }
         let mut world = m.world(&pose);
         world.morph = morph;
+        if let Some(response) = &self.physics_pose {
+            response(t, m, &mut world, place);
+        }
         (world, place)
     }
     fn apply_post(&self, m: &Model, t: f64, pose: &mut [Tr], place: M) {

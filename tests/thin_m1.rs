@@ -90,6 +90,23 @@ fn mesh_qa_without_stage_or_thresholds_reports_numbers_only() {
 }
 
 #[test]
+fn mesh_qa_reports_which_side_of_the_razor_limit_the_box_is_on() {
+    let tmp = TempDir::new("thin_m1_razor_precision");
+    let glb = tmp.path().join("tile.glb");
+    let model = esc_path(&glb);
+    result(&format!(
+        r#"{{"op":"make-model","script":"tile = box(2,4,6) | move(0,7,12)","output":"{model}"}}"#
+    ));
+    for limit in [0.5712, 0.5713, 0.5714] {
+        let r = result(&format!(
+            r#"{{"op":"mesh-qa","model":"{model}","compact":true,"thresholds":{{"razor_edge_ratio":{limit}}}}}"#
+        ));
+        let value = r.get("edge_finish").get("razor_edge_ratio").as_f64();
+        assert_eq!(r.get("passed").as_bool(), value <= limit, "{limit}: {r:?}");
+    }
+}
+
+#[test]
 fn mesh_qa_stage_gives_a_verdict_without_the_detail_share_rule() {
     let tmp = TempDir::new("thin_m1_stage");
     let glb = tmp.path().join("box.glb");
@@ -207,6 +224,61 @@ fn mesh_qa_gate_without_stage_keeps_the_baseline_status() {
         .find(|r| r.get("code").as_str() == "RAZOR_EDGES")
         .unwrap_or_else(|| panic!("no razor row: {g:?}"));
     assert_eq!(razor.get("threshold"), &Val::Null, "{razor:?}");
+}
+
+#[test]
+fn shape_diff_counts_aligned_geometry_outside_the_reference_frame() {
+    let tmp = TempDir::new("shape_diff_extent");
+    let make = |name: &str, size| {
+        let glb = tmp.path().join(name);
+        let mut b = SceneGlbBuilder::new();
+        b.add_box([0.0; 3], size, &GREY);
+        fs::write(&glb, b.build()).unwrap();
+        esc_path(&glb)
+    };
+    for (axis, target, actual) in [
+        ("y", [2.0, 1.0, 0.25], [2.0, 0.25, 1.0]),
+        ("x", [1.0, 2.0, 0.25], [0.25, 2.0, 1.0]),
+    ] {
+        let source = make(&format!("source-{axis}.glb"), target);
+        let model = make(&format!("test-{axis}.glb"), actual);
+        for scale in [2.06, 4.0] {
+            let reference = esc_path(&tmp.path().join(format!("ref-{axis}-{scale}.png")));
+            let camera = format!(
+                r#"{{"projection":"ortho","ortho_scale":{scale},"pos":[0,0,8],"target":[0,0,0]}}"#
+            );
+            run_json(&format!(
+                r#"{{"op":"shot","model":"{source}","frame":0,"output":"{reference}","width":128,"height":128,"renderer":"cpu","background":"transparent","floor":false,"camera":{camera}}}"#
+            ));
+            let request = format!(
+                r#""op":"shape-diff","model":"{model}","reference":"{reference}","camera":{camera},"axis":"{axis}""#
+            );
+            let metrics = result(&format!("{{{request}}}"));
+            assert!(metrics.get("silhouette_iou").as_f64() < 0.30, "{metrics:?}");
+            assert!(
+                metrics.get("slice_width_err_pct").as_f64() > 250.0,
+                "{metrics:?}"
+            );
+            assert!(
+                metrics.get("aspect_ratio_err_pct").as_f64().abs() > 70.0,
+                "{metrics:?}"
+            );
+            let gate = result(&format!(r#"{{{request},"output_mode":"gate"}}"#));
+            assert_eq!(gate.get("status").as_str(), "FAIL", "{gate:?}");
+            if axis == "y" && scale == 2.06 {
+                for (field, limit, pass) in [
+                    ("silhouette_iou", 0.25809, false),
+                    ("contour_chamfer_px", 17.4599, true),
+                ] {
+                    let report = result(&format!(
+                        r#"{{{request},"auto_align":false,"thresholds":{{"{field}":{limit}}}}}"#
+                    ));
+                    assert_eq!(report.get("passed").as_bool(), pass, "{report:?}");
+                    assert!(report.get(field).as_f64() < limit, "{report:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
