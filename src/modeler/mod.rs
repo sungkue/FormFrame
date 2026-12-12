@@ -16,22 +16,54 @@ pub mod units;
 
 use crate::mesh_bvh::FlatBvh;
 use crate::{J, R, V, fail_hint};
-use build::{finish::finalize_part_mesh, mesh::build_analytic_shape, pattern::build_pattern, sdf};
+use build::{
+    finish::finalize_part_mesh, mesh::build_analytic_shape, pattern::build_indexed_pattern, sdf,
+};
 use cache::CachedPart;
 use publish::RealizedPart;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use types::*;
 use units::solve_rotation;
 
 struct WaveState {
     /// Unshifted world-space mesh (before `plan.world_shift`), used by downstream `On` and `Pattern`.
     unshifted_mesh: Arc<RawMesh>,
+    surface_index: OnceLock<SurfaceIndex>,
     /// Final GLB-space mesh (`unshifted_mesh` + `plan.world_shift`).
     final_mesh: Arc<RawMesh>,
     geom_hash: u64,
     from_cache: bool,
     sdf_field: Option<(Arc<sdf::SdfField>, f64)>,
+}
+
+struct SurfaceIndex {
+    tris: Vec<[usize; 3]>,
+    bvh: FlatBvh,
+}
+
+impl SurfaceIndex {
+    fn new(mesh: &RawMesh) -> Self {
+        let tris: Vec<_> = mesh.tris.iter().map(|t| t.map(|i| i as usize)).collect();
+        let bvh = FlatBvh::build(&mesh.pos, &tris);
+        Self { tris, bvh }
+    }
+
+    fn project(&self, mesh: &RawMesh, p: V) -> (V, V) {
+        let (_, q, n) = self.bvh.nearest_surface(p, &mesh.pos, &self.tris);
+        (q, n)
+    }
+}
+
+impl WaveState {
+    // A placement and a pattern may query the same unshifted surface concurrently.
+    fn surface(&self) -> (&RawMesh, &SurfaceIndex) {
+        let mesh = &self.unshifted_mesh;
+        (
+            mesh,
+            self.surface_index.get_or_init(|| SurfaceIndex::new(mesh)),
+        )
+    }
 }
 
 fn shift_mesh(raw: &RawMesh, delta: V) -> RawMesh {
@@ -72,16 +104,10 @@ fn resolve_on_frame(
     let Some(surf_state) = done.get(surface) else {
         return Ok(lp.frame);
     };
-    let surf_mesh = &surf_state.unshifted_mesh;
-    if surf_mesh.is_empty() {
+    if surf_state.unshifted_mesh.is_empty() {
         return Ok(lp.frame);
     }
-    let tris: Vec<[usize; 3]> = surf_mesh
-        .tris
-        .iter()
-        .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
-        .collect();
-    let bvh = FlatBvh::build(&surf_mesh.pos, &tris);
+    let (surf_mesh, index) = surf_state.surface();
     let query = if let Some(p) = at {
         *p
     } else if let Some(nref) = near {
@@ -112,7 +138,7 @@ fn resolve_on_frame(
     } else {
         query
     };
-    let (_, pt, surf_n) = bvh.nearest_surface(probe, &surf_mesh.pos, &tris);
+    let (pt, surf_n) = index.project(surf_mesh, probe);
     let n = if surf_n.len() > 1e-12 {
         surf_n.unit()
     } else {
@@ -184,6 +210,7 @@ fn realize_single_part(
             name.to_owned(),
             WaveState {
                 unshifted_mesh: empty.clone(),
+                surface_index: OnceLock::new(),
                 final_mesh: empty,
                 geom_hash: 0,
                 from_cache: false,
@@ -215,6 +242,7 @@ fn realize_single_part(
             name.to_owned(),
             WaveState {
                 unshifted_mesh: unshifted,
+                surface_index: OnceLock::new(),
                 final_mesh: hit.mesh,
                 geom_hash: hit.geom_hash,
                 from_cache: true,
@@ -307,9 +335,9 @@ fn realize_single_part(
                 PatternMode::Rows { on, .. } | PatternMode::Grid { on, .. } => Some(on.as_str()),
                 PatternMode::Along { on, .. } => on.as_deref(),
             };
-            let target_mesh = target_name
+            let target = target_name
                 .and_then(|tn| done.get(tn))
-                .map(|s| s.unshifted_mesh.as_ref());
+                .map(WaveState::surface);
             let resolve_y = |b: &RegionBound| {
                 layout::resolve_region_y(b, plan, &format!("parts.{name}.pattern"))
             };
@@ -323,7 +351,8 @@ fn realize_single_part(
                 )?;
                 Ok((pw - plan.world_shift, nw))
             };
-            let pat_raw = build_pattern(mode, &item_raw, target_mesh, &resolve_y, &resolve_anchor)?;
+            let pat_raw =
+                build_indexed_pattern(mode, &item_raw, target, &resolve_y, &resolve_anchor)?;
             finalize_part_mesh(
                 pat_raw,
                 &part.finish,
@@ -367,6 +396,7 @@ fn realize_single_part(
         name.to_owned(),
         WaveState {
             unshifted_mesh: unshifted_arc,
+            surface_index: OnceLock::new(),
             final_mesh: final_arc,
             geom_hash,
             from_cache: false,
@@ -383,7 +413,105 @@ fn preview_path_from_job(job: &J) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
-fn execute_script_job(job: &J) -> R<J> {
+/// Compare existing inputs and not-yet-created outputs through the nearest existing ancestor.
+fn path_key(p: &std::path::Path) -> R<std::path::PathBuf> {
+    let absolute = std::path::absolute(p)?;
+    // Canonicalizing a Windows named pipe connects to the sole script reader's endpoint.
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = absolute.components().next()
+        && let std::path::Prefix::DeviceNS(name) | std::path::Prefix::Verbatim(name) = prefix.kind()
+        && name.eq_ignore_ascii_case("pipe")
+    {
+        return Ok(absolute);
+    }
+    for base in absolute.ancestors() {
+        if let Ok(mut key) = base.canonicalize() {
+            for part in absolute.strip_prefix(base)?.components() {
+                if part == std::path::Component::ParentDir {
+                    key.pop();
+                } else {
+                    key.push(part);
+                }
+            }
+            #[cfg(windows)]
+            let key = std::path::PathBuf::from(key.to_string_lossy().to_lowercase());
+            return Ok(key);
+        }
+    }
+    Ok(absolute)
+}
+
+pub(crate) fn check_outputs(job: &J) -> R<()> {
+    let path = |k: &str| job[k].s().ok().map(std::path::Path::new);
+    if path("preview").is_some() && path("render").is_some() {
+        return crate::fail("make-model: render is an alias for preview; supply only one");
+    }
+    let reference = path("ref_depth").is_some() || path("ref_normal").is_some();
+    if path("ref_diff").is_some() && !reference {
+        return crate::fail("make-model: ref_diff requires ref_depth or ref_normal");
+    }
+    if reference && job["script"] == J::Null && job["script_file"] == J::Null {
+        return crate::fail("make-model: ref_depth and ref_normal require script or script_file");
+    }
+    let mut paths = BTreeMap::new();
+    for key in ["script_file", "ref_depth", "ref_normal"] {
+        if let Some(p) = path(key) {
+            paths.insert(path_key(p)?, key);
+        }
+    }
+    for key in ["output", "preview", "render", "ref_diff", "shot"] {
+        let Some(p) = path(key) else { continue };
+        if p.file_name().is_none() || p.is_dir() {
+            return crate::fail(&format!(
+                "make-model.{key}: expected a file path: {}",
+                p.display()
+            ));
+        }
+        let target = path_key(p)?;
+        for (other, field) in &paths {
+            if target.starts_with(other) || other.starts_with(&target) {
+                return crate::fail(&format!(
+                    "make-model.{key}: output path conflicts with {field}: {}",
+                    p.display()
+                ));
+            }
+        }
+        paths.insert(target, key);
+        if job["overwrite"] != J::Bool(true) {
+            crate::validate::new_output(job, p)?;
+        }
+    }
+    Ok(())
+}
+
+fn script_anchor(scene: &script::ScriptScene, pivots: &BTreeMap<String, V>, raw: &str) -> R<V> {
+    let anchor = spec::parse_anchor_ref(raw, "pivot")?;
+    let bb = scene
+        .parts
+        .iter()
+        .find(|p| p.name == anchor.target)
+        .and_then(|p| p.mesh.aabb())
+        .ok_or_else(|| format!("pivot: unknown part '{}'", anchor.target))?;
+    if anchor.anchor == "origin" {
+        return Ok(pivots
+            .get(&anchor.target)
+            .copied()
+            .unwrap_or_else(|| bb.center()));
+    }
+    let anchors = layout::bbox_anchors(bb);
+    if let Some(t) = anchor.anchor.strip_prefix('@')
+        && let Ok(t) = t.parse::<f64>()
+        && (0.0..=1.0).contains(&t)
+    {
+        return Ok(anchors["bottom"].0.lerp(anchors["top"].0, t));
+    }
+    anchors
+        .get(&anchor.anchor)
+        .map(|a| a.0)
+        .ok_or_else(|| format!("pivot: unknown anchor '{raw}'").into())
+}
+
+fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: bool) -> R<J> {
     let source = if let Ok(inline) = job["script"].s() {
         inline.to_owned()
     } else if let Ok(path) = job["script_file"].s() {
@@ -405,8 +533,13 @@ fn execute_script_job(job: &J) -> R<J> {
         );
     }
 
-    let mut scene = script::eval_script(&source)?;
-    if scene.parts.iter().all(|p| p.mesh.is_empty()) {
+    let mut pivots = BTreeMap::new();
+    let mut scene = script::eval_with_surface(&source, surface, &mut pivots)?;
+    let measuring = surface.is_some()
+        && dry_run
+        && !scene.landmarks.is_empty()
+        && preview_path_from_job(job).is_none();
+    if !measuring && scene.parts.iter().all(|p| p.mesh.is_empty()) {
         return fail_hint(
             "make-model: script produced 0 non-empty parts",
             "Assign at least one variable (not starting with '_') to a mesh, e.g. `blade = box(0.05, 1.0, 0.01) | mat(\"steel\")`.",
@@ -423,6 +556,8 @@ fn execute_script_job(job: &J) -> R<J> {
             .filter_map(|p| p.mesh.aabb())
             .reduce(Aabb::union);
         total.map_or(V::default(), |b| -V(b.center().0, b.min.1, b.center().2))
+    } else if let Ok(anchor) = job["pivot"].s() {
+        -script_anchor(&scene, &pivots, anchor)?
     } else if let Ok(arr3) = job["pivot"].numbers::<3>() {
         -V(arr3[0], arr3[1], arr3[2])
     } else {
@@ -437,12 +572,19 @@ fn execute_script_job(job: &J) -> R<J> {
         for lm in scene.landmarks.values_mut() {
             *lm = *lm + pivot_shift;
         }
+        for pivot in pivots.values_mut() {
+            *pivot = *pivot + pivot_shift;
+        }
     }
 
-    let prev_path = preview_path_from_job(job);
+    let write_images = !dry_run || images_only;
+    let prev_path = preview_path_from_job(job).filter(|_| write_images);
     let ref_d = job["ref_depth"].s().ok().filter(|s| !s.trim().is_empty());
     let ref_n = job["ref_normal"].s().ok().filter(|s| !s.trim().is_empty());
-    let ref_diff_out = job["ref_diff"].s().ok().filter(|s| !s.trim().is_empty());
+    let ref_diff_out = job["ref_diff"]
+        .s()
+        .ok()
+        .filter(|s| write_images && !s.trim().is_empty());
     let mut ref_comparison: Option<J> = None;
     if prev_path.is_some() || ref_d.is_some() || ref_n.is_some() {
         let psize = job["preview_size"].opt_f(768.0)?.round() as usize;
@@ -466,20 +608,28 @@ fn execute_script_job(job: &J) -> R<J> {
                 }
             })
             .collect();
-        if let Some(pp) = prev_path {
-            preview_render::render_quad_preview(&items, std::path::Path::new(pp), psize)?;
-        }
         if ref_d.is_some() || ref_n.is_some() {
-            ref_comparison = Some(ref_guide::compare_model_to_ref(
+            ref_comparison = Some(ref_guide::compare_model_to_ref_opts(
                 &items,
                 ref_d.map(std::path::Path::new),
                 ref_n.map(std::path::Path::new),
                 ref_diff_out.map(std::path::Path::new),
+                overwrite,
             )?);
+        }
+        if let Some(pp) = prev_path {
+            preview_render::render_quad_preview_opts(
+                &items,
+                std::path::Path::new(pp),
+                psize,
+                overwrite,
+            )?;
         }
     }
 
-    let mut rep = publish::publish_script_scene(&scene, out_opt, dry_run, overwrite, prev_path)?;
+    let mut rep = publish::publish_script_with_pivots(
+        &scene, out_opt, dry_run, overwrite, prev_path, &pivots,
+    )?;
     if let Some(rc) = ref_comparison {
         rep["ref_comparison"] = rc;
     }
@@ -596,8 +746,12 @@ fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &
 }
 
 pub fn execute(job: &J) -> R<J> {
+    // Batch dry runs check their own receipts and may legitimately name cached outputs.
+    if job["dry_run"] != J::Bool(true) {
+        check_outputs(job)?;
+    }
     if job["script"] != J::Null || job["script_file"] != J::Null {
-        return execute_script_job(job);
+        return execute_script_job(job, None, false);
     }
     let sp = spec::parse_spec(job)?;
     let plan = layout::compute_layout(&sp)?;
@@ -634,7 +788,9 @@ pub fn execute(job: &J) -> R<J> {
             })
         })
         .collect();
+    drop(done);
 
+    let overwrite = job["overwrite"] == J::Bool(true);
     if let Some(pp) = preview_path_from_job(job) {
         let psize = job["preview_size"].opt_f(768.0)?.round() as usize;
         let items: Vec<preview_render::PreviewMesh<'_>> = realized
@@ -659,10 +815,14 @@ pub fn execute(job: &J) -> R<J> {
                 }
             })
             .collect();
-        preview_render::render_quad_preview(&items, std::path::Path::new(pp), psize)?;
+        preview_render::render_quad_preview_opts(
+            &items,
+            std::path::Path::new(pp),
+            psize,
+            overwrite,
+        )?;
     }
 
-    let overwrite = job["overwrite"] == J::Bool(true);
     let mut rep = publish::publish_glb_and_report_opts(&sp, &plan, &realized, overwrite)?;
     if let Some(pp) = preview_path_from_job(job) {
         rep["preview"] = crate::st(pp);
@@ -671,14 +831,133 @@ pub fn execute(job: &J) -> R<J> {
     Ok(rep)
 }
 
-/// Full reference; `make-model help <name>` prints one `## ` section of it.
-const SCRIPT_SPEC_DOC: &str = include_str!("../../docs/ai/make-model-ref.md");
+/// Compact signatures for the .mm builtins. A heading groups aliases or related calls.
+fn script_spec() -> String {
+    let materials = materials::VOCAB.map(|v| v.0).join(", ");
+    r#"FormFrame .mm API. Use make-model help NAME for one topic. Brackets mark optional arguments.
+## eval | cli | run
+formframe make-model eval FILE.mm [-o OUT.glb] [--preview P.png] [--size N] [--shot JOB.json] [--preset NAME] [--surface BASE.glb] [--wear N] [--wear-size N] [--dry-run] [--overwrite]
+No replacement by default. Without -o, only requested images may be written.
+## guide | ref
+formframe make-model guide [--depth D.png] [--normal N.png] [-H METRES] [--ground-y Y] --json
+eval accepts --ref-depth D.png, --ref-normal N.png and --ref-diff DIFF.png. A diff needs a reference.
+## coords | units | language
+Metres, +Y up, +Z front. Indented def/return, for/in, if/else. A | f(x) passes A first.
+base = box(.2,.1,.3) | move(0,.05,0) | mat("steel")
+## export | part | hide | del
+Global meshes export unless prefixed _. export(name,mesh) = part(name,mesh). hide(name,...) = del(name,...).
+## bounds
+mesh.xmin/xmax, ymin/ymax, zmin/zmax, width, height, depth, center, size, top, bottom, front, back, left, right.
+## range | zip | enumerate | len
+range(end), range(start,end,step=1), enumerate(items,start=0), zip(a,b,...), len(items)
+## sin | cos | tan | asin | acos | atan2 | rad | deg | pi | tau
+Trig in radians. atan2(y,x), rad(degrees), deg(radians), pi, tau.
+## sqrt | abs | floor | ceil | round | int | float | min | max | clamp | lerp
+Unary scalar functions, min(a,b,...), max(a,b,...), clamp(x,lo,hi), lerp(a,b,t)
+## circ | circle | ellipse | ngon
+circ(r,segs=24), ellipse(rx,rz,segs=24), ngon(r,sides=6)
+## rect2d | square | diamond2d
+rect2d(w,d,bevel=0), rect2d(w,w) for a square, diamond2d(w,d,fuller=0[,fuller_w])
+## pleated2d | pleated_circ | poly2d
+pleated2d(r,folds=12,depth=.008[,segs,rz]), poly2d([(x,z),...])
+## box
+box(w,h,d,bevel=0,segs=3) or box(size=(w,h,d))
+## sphere
+sphere(r,scale=(1,1,1),segs=24,rings=16)
+## cyl | cone
+cyl(r,h[,r_top,segs,axis]), cone(r_bottom,h) or cone(r_bottom,r_top,h,segs=24,axis="y")
+## capsule | capsule_chain
+capsule(a,b,ra[,rb,segs]), capsule_chain([(x,y,z,r),...],segs=20,smooth=5)
+## torus
+torus(r,tube,arc_deg=360,segs=32,tube_segs=12,axis="y"). Y sectors accept facing, start_deg or center_deg.
+## ring | pipe
+ring(r_outer,r_inner,h,segs=32,axis="y")
+## tube
+tube(points,r[,r_end,segs,smooth,cap]). points = [(x,y,z),...].
+## tube_on
+tube_on(target,points,r[,r_end,sink,segs,smooth,cap]). Default sink=.35.
+## surface_hit | --surface
+surface_hit(origin,dir) returns (point,normal) on --surface BASE.glb. Nonzero dir required. Miss raises an error.
+## revolve | lathe
+revolve([(r,y),...],segs=36,angle_deg=360,axis="y",scale=(1,1,1))
+## patch
+patch(rows,wrap=False). rows is a rectangular grid of (x,y,z) points.
+## loft
+loft([(y,section),...],closed_caps=True,axis="y")
+## sweep
+sweep(section,path,scale_end=1,twist_deg=0,smooth=4,closed_caps=True)
+## extrude | extrude2d
+extrude(polygon,depth,axis="z") or extrude(polygon,from_v,to_v,axis="z")
+## move | translate | at | rot | rot_x | rot_y | rot_z | scale
+move(mesh,x,y,z), rot(mesh,rx,ry,rz), rot_x/y/z(mesh,deg), scale(mesh,sx[,sy,sz]). Rotations in degrees.
+## aim
+aim(mesh,source_vector,target_vector)
+## snap_to | on_surface
+snap_to(mesh,target[,dir,sink,align_normal]). Default sink=.002 m, align_normal=False.
+## align_ymin | align_ymax | align_z0 | on_top_of | below | center_xz
+align_ymin(mesh,y), align_ymax(mesh,y), align_z0(mesh,z=0), on_top_of(mesh,target,gap=0), below(mesh,target,gap=0), center_xz(mesh)
+## mirror_x | mirror_z | flip_x
+mirror_x(mesh,keep=True), mirror_z(mesh,keep=True), flip_x(mesh)
+## radial | linear_array | grid_array
+radial(mesh,n,r,arc_deg=360,start_deg=0), linear_array(mesh,n,dx,dy,dz), grid_array(mesh,nx,nz,dx,dz,centered=True)
+## project_rows
+project_rows(mesh,on[,y_from,y_to,rows,spacing,count,sink,stagger,angle_range])
+## project_along
+project_along(mesh,curve[,on,count,spacing,sink])
+## add | cut | intersect | union_all | merge
+add(a,b), cut(a,b), intersect(a,b) are boolean operations. merge([a,b,...]) and union_all([a,b,...]) concatenate geometry.
+## blend | smooth_union
+blend(mesh,other,r=.025[,voxel])
+## slice
+slice(mesh,normal,point,cap=True)
+## groove_ring | groove_line
+groove_ring(mesh,y,width,depth,profile="v",axis="y"), groove_line(mesh,p0,p1,width,depth,profile="v")
+## normals | smooth
+normals(mesh,crease_deg=52), smooth(mesh,crease_deg=179.5)
+## equalize_uv_density | TEXEL_DENSITY_CV
+equalize_uv_density() requests cross-part UV density scaling.
+## mat | color
+mat(mesh,name[,color,metallic,roughness,double_sided,grain,grain_scale]), color(mesh,color[,metallic,roughness,double_sided])
+Materials: {materials}
+## tag
+tag(mesh,deform,parent_bone). deform accepts "cloth", "skin", "rigid" or None.
+## set_pivot
+set_pivot((x,y,z)) sets the scene pivot. set_pivot(mesh,(x,y,z)) returns a mesh.
+## humanoid_landmarks | set_landmark | set_landmarks
+humanoid_landmarks(H=1.75,ground_y=0), set_landmark(name,pos), set_landmarks({name:pos,...})
+"#
+    .replace("{materials}", &materials)
+}
+const MODEL_FIELDS: &str = "
+## brief
+Inputs: model.mm. Units: metres. Axes: +Y up, +Z front.
+## form
+formframe make-model eval model.mm -o model.glb --no-overwrite
+## evidence
+mesh-qa: passed, gate.failed_checks, topology.part_issues, surface_flow.normal_seams, uv_qa.
+## accept
+Verdict and unavailable checks: result.passed, result.gate.not_applicable.
+## repair
+No edits applied by QA. A new request supplies any changed geometry and output path.";
+pub(crate) const WORKFLOW_CMD: &str = "formframe make-model help workflow --json";
 
 /// Sections of the reference whose `## a | b` header names `topic`, or the list of names when none does.
 fn help_text(topic: &str) -> String {
-    let hits: Vec<&str> = SCRIPT_SPEC_DOC
-        .split("\n## ")
-        .skip(1)
+    if topic == "workflow" {
+        return r#"{"start":"brief","help":"formframe make-model help <step>","steps":{
+            "brief":{"next":"form"},
+            "form":{"run":"formframe make-model eval model.mm -o model.glb --no-overwrite","next":"evidence"},
+            "evidence":{"run":"formframe submit --standalone --json -","jobs":{"mesh":{"op":"mesh-qa","model":"model.glb","stage":4}},"next":"accept"},
+            "accept":{"if_failed":"repair"},
+            "repair":{"next":"form","automatic":false}
+        }}"#.to_owned();
+    }
+    let spec = script_spec();
+    let sections = [spec.as_str(), MODEL_FIELDS]
+        .into_iter()
+        .flat_map(|doc| doc.split("\n## ").skip(1));
+    let hits: Vec<&str> = sections
+        .clone()
         .filter(|s| {
             s.lines()
                 .next()
@@ -686,12 +965,16 @@ fn help_text(topic: &str) -> String {
         })
         .collect();
     if hits.is_empty() {
-        let names: Vec<&str> = SCRIPT_SPEC_DOC
-            .split("\n## ")
-            .skip(1)
-            .filter_map(|s| s.lines().next())
-            .collect();
-        return format!("no help for `{topic}`. Topics:\n  {}\n", names.join("\n  "));
+        let names: Vec<&str> = sections.filter_map(|s| s.lines().next()).collect();
+        let prefix = if topic.is_empty() {
+            String::new()
+        } else {
+            format!("no help for `{topic}`. ")
+        };
+        return format!(
+            "{prefix}{WORKFLOW_CMD}\nTopics:\n  {}\n",
+            names.join("\n  ")
+        );
     }
     hits.iter()
         .map(|s| format!("## {}\n", s.trim_end()))
@@ -705,7 +988,7 @@ pub fn cli(args: &[String]) -> R<()> {
             Ok(())
         }
         Some("spec") => {
-            print!("{SCRIPT_SPEC_DOC}");
+            print!("{}", script_spec());
             Ok(())
         }
         Some("guide") => {
@@ -713,44 +996,29 @@ pub fn cli(args: &[String]) -> R<()> {
             let mut ref_normal: Option<String> = None;
             let mut height: f64 = 1.75;
             let mut ground_y: f64 = 0.0;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
+            let mut flags = args[1..].iter();
+            while let Some(flag) = flags.next() {
+                let mut value = || crate::cli::option_value(flag, flags.next());
+                match flag.as_str() {
                     "--depth" | "--ref-depth" => {
-                        i += 1;
-                        ref_depth = Some(
-                            args.get(i)
-                                .ok_or("--ref-depth expects an image path")?
-                                .clone(),
-                        );
+                        ref_depth = Some(value()?.clone());
                     }
                     "--normal" | "--ref-normal" => {
-                        i += 1;
-                        ref_normal = Some(
-                            args.get(i)
-                                .ok_or("--ref-normal expects an image path")?
-                                .clone(),
-                        );
+                        ref_normal = Some(value()?.clone());
                     }
                     "-H" | "--height" => {
-                        i += 1;
-                        height = args
-                            .get(i)
-                            .ok_or("--height expects meters")?
+                        height = value()?
                             .parse::<f64>()
                             .map_err(|_| "--height must be a number in meters")?;
                     }
                     "--ground-y" => {
-                        i += 1;
-                        ground_y = args
-                            .get(i)
-                            .ok_or("--ground-y expects meters")?
+                        ground_y = value()?
                             .parse::<f64>()
                             .map_err(|_| "--ground-y must be a number in meters")?;
                     }
                     "--json" | "--standalone" | "--auto-start" => {}
                     "--pipe" | "--renderer" => {
-                        i += 1;
+                        value()?;
                     }
                     other => {
                         return fail_hint(
@@ -759,7 +1027,6 @@ pub fn cli(args: &[String]) -> R<()> {
                         );
                     }
                 }
-                i += 1;
             }
             let rep = ref_guide::extract_ref_guide(
                 ref_depth.as_deref().map(std::path::Path::new),
@@ -772,6 +1039,7 @@ pub fn cli(args: &[String]) -> R<()> {
         }
         Some("eval") => {
             let mut file: Option<String> = None;
+            let mut surface = None;
             let mut out: Option<String> = None;
             let mut preview: Option<String> = None;
             let mut shot: Option<String> = None;
@@ -783,82 +1051,63 @@ pub fn cli(args: &[String]) -> R<()> {
             let mut ref_diff: Option<String> = None;
             let mut size: f64 = 768.0;
             let mut dry_run = false;
-            let mut overwrite = true;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
+            let mut overwrite = false;
+            let mut flags = args[1..].iter();
+            while let Some(flag) = flags.next() {
+                let mut value = || crate::cli::option_value(flag, flags.next());
+                match flag.as_str() {
                     "-o" | "--out" | "--output" => {
-                        i += 1;
-                        out = Some(args.get(i).ok_or("--out expects a GLB path")?.clone());
+                        out = Some(value()?.clone());
+                    }
+                    "--surface" => {
+                        surface = Some(std::path::Path::new(value()?));
                     }
                     "--preview" | "--render" => {
-                        i += 1;
-                        preview = Some(args.get(i).ok_or("--preview expects a PNG path")?.clone());
+                        preview = Some(value()?.clone());
                     }
                     "--shot" => {
-                        i += 1;
-                        shot = Some(args.get(i).ok_or("--shot expects a PNG path")?.clone());
+                        shot = Some(value()?.clone());
                     }
                     "--preset" | "--shot-preset" => {
-                        i += 1;
-                        preset = Some(args.get(i).ok_or("--preset expects a look_preset")?.clone());
+                        preset = Some(value()?.clone());
                     }
                     "--wear" | "--edge-wear" => {
-                        i += 1;
                         wear = Some(
-                            args.get(i)
-                                .ok_or("--wear expects strength 0..1")?
+                            value()?
                                 .parse::<f64>()
                                 .map_err(|_| "--wear must be a number in 0..1")?,
                         );
                     }
                     "--wear-size" => {
-                        i += 1;
                         wear_size = Some(
-                            args.get(i)
-                                .ok_or("--wear-size expects pixels")?
+                            value()?
                                 .parse::<f64>()
                                 .map_err(|_| "--wear-size must be a number")?,
                         );
                     }
                     "--ref-depth" => {
-                        i += 1;
-                        ref_depth = Some(
-                            args.get(i)
-                                .ok_or("--ref-depth expects an image path")?
-                                .clone(),
-                        );
+                        ref_depth = Some(value()?.clone());
                     }
                     "--ref-normal" => {
-                        i += 1;
-                        ref_normal = Some(
-                            args.get(i)
-                                .ok_or("--ref-normal expects an image path")?
-                                .clone(),
-                        );
+                        ref_normal = Some(value()?.clone());
                     }
                     "--ref-diff" => {
-                        i += 1;
-                        ref_diff =
-                            Some(args.get(i).ok_or("--ref-diff expects a PNG path")?.clone());
+                        ref_diff = Some(value()?.clone());
                     }
                     "--size" | "--preview-size" => {
-                        i += 1;
-                        size = args
-                            .get(i)
-                            .ok_or("--size expects pixels")?
+                        size = value()?
                             .parse::<f64>()
                             .map_err(|_| "--size must be a number")?;
                     }
                     "--dry-run" => dry_run = true,
                     "--no-overwrite" => overwrite = false,
-                    "--overwrite" | "--scene" | "--strict" | "--json" | "--standalone"
-                    | "--auto-start" => {}
+                    "--overwrite" => overwrite = true,
+                    "--scene" | "--strict" | "--json" | "--standalone" | "--auto-start" => {}
                     "--pipe" | "--view" | "--renderer" => {
-                        i += 1; // gracefully ignore wrapper flags like `--pipe ab-...` or `--view quad`
+                        value()?;
                     }
                     "-h" | "--help" => {
-                        print!("{SCRIPT_SPEC_DOC}");
+                        print!("{}", script_spec());
                         return Ok(());
                     }
                     s if !s.starts_with('-') && file.is_none() => {
@@ -871,12 +1120,10 @@ pub fn cli(args: &[String]) -> R<()> {
                         );
                     }
                 }
-                i += 1;
             }
             let script_file = file.ok_or("make-model eval: missing <script.mm> file path")?;
-            if out.is_none() && preview.is_none() {
-                dry_run = true;
-            }
+            let images_only =
+                !dry_run && out.is_none() && (preview.is_some() || ref_diff.is_some());
             let mut job = crate::obj([
                 ("op", crate::st("make-model")),
                 ("script_file", crate::st(&script_file)),
@@ -913,12 +1160,21 @@ pub fn cli(args: &[String]) -> R<()> {
             if let Some(rdf) = &ref_diff {
                 job["ref_diff"] = crate::st(rdf);
             }
-            let rep = execute(&job)?;
+            if let Some(base) = surface {
+                let source = base.canonicalize()?;
+                for path in [&out, &preview, &shot, &ref_diff].into_iter().flatten() {
+                    if std::fs::canonicalize(path).is_ok_and(|p| p == source) {
+                        return crate::fail("make-model cannot overwrite the reference surface");
+                    }
+                }
+            }
+            check_outputs(&job)?;
+            let rep = execute_script_job(&job, surface, images_only)?;
             println!("{}", rep.dump());
             Ok(())
         }
         _ => {
-            print!("{SCRIPT_SPEC_DOC}");
+            print!("{}", script_spec());
             Ok(())
         }
     }

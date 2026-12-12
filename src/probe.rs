@@ -23,7 +23,7 @@ pub const HALO_ANISOTROPY: &str = "halo_anisotropy";
 pub const DEFOCUS_RATIO: &str = "defocus_ratio";
 
 /// A pixel clips white when all three channels reach 250/255 (sRGB), linearized.
-const CLIP_WHITE: f32 = 0.9560;
+const CLIP_WHITE: f32 = 0.955_973;
 /// A pixel is black at display luma <= 0.03 (`frame_probe::metrics` `bg_dark_ratio`), as linear luminance.
 const BLACK_LUMA: f32 = 0.03 / 12.92;
 /// Below a 1 px radius the DOF passes leave the pixel as it is (they round to whole pixels or skip under 0.35 px).
@@ -58,8 +58,11 @@ fn is_skewed(p: &[f32]) -> bool {
 }
 
 fn median(mut v: Vec<f32>) -> f32 {
-    v.sort_by(f32::total_cmp);
-    v.get(v.len() / 2).copied().unwrap_or(0.0)
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, f32::total_cmp).1
 }
 
 /// Luminance-weighted covariance eigenvalue ratio l1/l2 of pixel coordinates.
@@ -123,6 +126,8 @@ pub fn defocus(blur_px: [f64; 2], size_px: [f64; 2]) -> Option<(&'static str, f6
 /// below `min` or above `max` is a code unless `allow` (`intent_allow` / `--allow`) names it; a bounded name with no
 /// number on this frame is listed in `unmeasured`. Without thresholds nothing is judged.
 pub fn judge(report: &mut ProbeReport, thresholds: &J, allow: &[String]) {
+    report.violations.clear();
+    report.unmeasured.clear();
     let Ok(bounds) = thresholds.obj() else {
         return;
     };
@@ -170,13 +175,12 @@ pub fn measure(view: &FrameAovView) -> ProbeReport {
     let hero: Vec<usize> = (0..n)
         .filter(|&i| has_mask && view.mask_id[i] != 0)
         .collect();
-    let subject: Vec<usize> = if hero.len() >= MIN_REGION_PIXELS {
-        hero.clone()
+    let covered: Vec<usize>;
+    let subject = if hero.len() >= MIN_REGION_PIXELS || view.depth.len() < n {
+        &hero
     } else {
-        let has_depth = view.depth.len() >= n;
-        (0..n)
-            .filter(|&i| has_depth && view.depth[i] != 0.0)
-            .collect()
+        covered = (0..n).filter(|&i| view.depth[i] != 0.0).collect();
+        &covered
     };
     if subject.len() >= MIN_REGION_PIXELS {
         let of = subject.len();
@@ -220,8 +224,8 @@ pub fn measure(view: &FrameAovView) -> ProbeReport {
         .collect();
     if effect.len() >= MIN_REGION_PIXELS {
         let mut el: Vec<f32> = effect.iter().map(|&i| lum[i]).collect();
-        el.sort_by(f32::total_cmp);
-        let p80 = el[((el.len() as f32 * CORE_PERCENTILE) as usize).min(el.len() - 1)];
+        let rank = ((el.len() as f32 * CORE_PERCENTILE) as usize).min(el.len() - 1);
+        let p80 = *el.select_nth_unstable_by(rank, f32::total_cmp).1;
         let core: Vec<usize> = effect.iter().copied().filter(|&i| lum[i] >= p80).collect();
         let core_mean = core.iter().map(|&i| lum[i]).sum::<f32>() / core.len() as f32;
         if core_mean > 0.0 {
@@ -322,6 +326,8 @@ mod tests {
             j["probe"]["unmeasured"].items().unwrap()[0].s().unwrap(),
             HERO_OCCLUSION
         );
+        judge(&mut judged, &J::Null, &[]);
+        assert_eq!(judged, plain);
         judge(&mut r, &t, &["Chroma_Skew".to_string()]);
         assert_eq!(
             r.violations,

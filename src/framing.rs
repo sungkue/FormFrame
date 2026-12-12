@@ -802,6 +802,15 @@ pub fn analyze_shot(
     ]))
 }
 
+// The camera keeps catching up to a stationary subject during an actor hitstop.
+pub(crate) fn follow_alpha(world_frames: f64, fps: f64, damping: f64) -> f64 {
+    if damping == 0. {
+        1.
+    } else {
+        -(-world_frames.max(0.) / (fps * damping)).exp_m1()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_views_for_spec(
     j: &J,
@@ -871,11 +880,6 @@ pub(crate) fn compute_views_for_spec(
     let following = *tracking != J::Null || follow_bone.is_some();
     let legacy = follow_bone.is_some() && *tracking == J::Null && j["follow_damping_s"] == J::Null;
     let damping = tracking["damping_s"].opt_f(j["follow_damping_s"].opt_f(0.15)?)?;
-    let alpha = if damping == 0. {
-        1.0
-    } else {
-        -(-1. / (fps * damping)).exp_m1()
-    };
     let mut axes = [true; 3];
     if tracking["axes"] != J::Null {
         for (a, v) in axes.iter_mut().zip(tracking["axes"].items()?) {
@@ -900,7 +904,7 @@ pub(crate) fn compute_views_for_spec(
     };
 
     let camera_keys = j["camera_keys"].list()?;
-    let has_ramp = clock.has_speed_ramp();
+    let mut prev_follow_frame = 0.;
     let mut damped = origin;
     let mut out = Vec::with_capacity(end - start + 1);
     let mut prev_dir: Option<V> = None;
@@ -908,22 +912,14 @@ pub(crate) fn compute_views_for_spec(
     for f in (if following && !legacy { 0 } else { start })..=end {
         // camera_keys on the clock the shot draws them with (world time: ramp, not hitstops)
         let eval_f = clock.world_frame(f, fps);
-        let alpha_f = if has_ramp && f > 0 {
-            let dt_sim = (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0);
-            if damping == 0. {
-                1.0
-            } else {
-                -(-dt_sim / damping).exp_m1()
-            }
-        } else {
-            alpha
-        };
         let follow = if legacy {
             (position(f.saturating_sub(1)) + position(f) * 2. + position(f.saturating_add(1)))
                 * 0.25
                 - origin
         } else if following {
-            damped = damped.lerp(position(f), alpha_f);
+            let alpha = follow_alpha(eval_f - prev_follow_frame, fps, damping);
+            prev_follow_frame = eval_f;
+            damped = damped.lerp(position(f), alpha);
             let delta = (damped - follow_reference).a();
             V::from(std::array::from_fn(|k| if axes[k] { delta[k] } else { 0. })) + follow_off
         } else {

@@ -8,7 +8,7 @@ const MAX_STEPS: u64 = 20_000_000;
 const MAX_NEST: usize = 100;
 const MAX_CALLS: usize = 200;
 const REQUEST_CAP: usize = 4 << 20;
-const DOC: &str = "docs/ai/script.md";
+const DOC: &str = "formframe tool template shot --minimal --script";
 const WIDTH: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -148,7 +148,7 @@ fn fail_at<T>(line: usize, what: impl Into<String>) -> Res<T> {
     })
 }
 fn unsupported(word: &str) -> String {
-    format!("`{word}` is not supported; the supported constructs are listed in {DOC}")
+    format!("`{word}` is not supported; example: {DOC}")
 }
 
 fn word(s: &str) -> Tok {
@@ -1850,7 +1850,7 @@ impl Env {
         match op {
             Some(None) => fail_at(
                 line,
-                format!("unknown function '{name}' (builtins and op constructors: {DOC})"),
+                format!("unknown function '{name}' (op constructor example: {DOC})"),
             ),
             _ if !a.is_empty() => fail_at(line, format!("{name}() takes keyword arguments only")),
             Some(Some(_)) if k.contains_key("op") => fail_at(

@@ -94,6 +94,27 @@ pub(super) fn report(
             crate::system::adjusted("renderer", st("gpu"), st("cpu"), "renderer_fallback");
         }
     }
+    if let Some(c) = film.combustion
+        && plan.frames.is_some()
+        && names.iter().any(|n| n == "rgb")
+    {
+        let n = c.resolution;
+        result["vfx_combustion"] = obj([
+            ("grid", arr([n, 2 * n, n].map(num))),
+            ("steps", num(c.steps)),
+            ("hz", num(60)),
+        ]);
+    }
+    if !rendered.screen_rows.is_empty() {
+        let rows = rendered
+            .screen_rows
+            .iter()
+            .map(|(i, name, frames)| arr([num(*i), st(name), num(*frames)]));
+        result["screen_shaders"] = obj([
+            ("cols", arr(["i", "name", "frames"].map(st))),
+            ("rows", arr(rows)),
+        ]);
+    }
     film.report_scene(renderer.is_gpu(), &cameras.views);
     if let Some(Frames::Sequence { .. }) = plan.frames {
         crate::system::png_times(rendered.png_write_s, rendered.publish_s);
@@ -111,10 +132,12 @@ pub(super) fn report(
         crate::readability::judge(&mut vr, &j["readability_thresholds"]);
         result["visual_readability"] = vr;
     }
-    if let Some(r) = &rendered.probe {
-        let mut r = r.clone();
-        r.numbers
-            .extend(subject_defocus(scene, world, cameras, renderer.is_gpu()));
+    if rendered.probe.is_some() || j["probe_thresholds"].obj().is_ok_and(|t| !t.is_empty()) {
+        let mut r = rendered.probe.clone().unwrap_or_default();
+        if rendered.probe.is_some() {
+            r.numbers
+                .extend(subject_defocus(scene, world, cameras, renderer.is_gpu()));
+        }
         crate::probe::judge(
             &mut r,
             &j["probe_thresholds"],

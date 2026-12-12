@@ -909,6 +909,13 @@ pub fn analyze_geometry(p: &[V], f: &[[usize; 3]], uv: Option<&[[f64; 2]]>) -> M
 }
 
 pub fn analyze_model(m: &Model) -> MeshHealth {
+    analyze_model_parts(m, &mut |_, _| {})
+}
+
+pub(crate) fn analyze_model_parts(
+    m: &Model,
+    visit: &mut dyn FnMut(usize, &MeshHealth),
+) -> MeshHealth {
     if m.meshes.is_empty() {
         return MeshHealth::default();
     }
@@ -941,6 +948,7 @@ pub fn analyze_model(m: &Model) -> MeshHealth {
             false,
         );
         let h = core.health;
+        visit(idx, &h);
         if h.triangle_count > 0 {
             any_non_empty = true;
             any_watertight &= h.watertight;

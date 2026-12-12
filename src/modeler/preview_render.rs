@@ -345,11 +345,20 @@ fn render_view(items: &[PreviewMesh<'_>], bounds: Aabb, yaw: f64, pitch: f64, q:
 }
 
 /// Renders a 2x2 quad-view (`FRONT`, `3/4 ISO`, `SIDE`, `DETAIL`) shaded preview PNG
-/// directly from in-memory `RawMesh` buffers, overwriting `out_path` atomically.
+/// directly from in-memory `RawMesh` buffers to a new file.
 pub fn render_quad_preview(
     items: &[PreviewMesh<'_>],
     out_path: &Path,
     canvas_size: usize,
+) -> R<()> {
+    render_quad_preview_opts(items, out_path, canvas_size, false)
+}
+
+pub(super) fn render_quad_preview_opts(
+    items: &[PreviewMesh<'_>],
+    out_path: &Path,
+    canvas_size: usize,
+    overwrite: bool,
 ) -> R<()> {
     let size = canvas_size.clamp(384, 1536) & !1;
     let q = size / 2;
@@ -440,8 +449,15 @@ pub fn render_quad_preview(
         }
     }
 
+    save_preview(&canvas, out_path, overwrite)
+}
+
+pub(super) fn save_preview(canvas: &Image, out_path: &Path, overwrite: bool) -> R<()> {
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
+    }
+    if !overwrite {
+        return canvas.staged(out_path, None)?.finish();
     }
     let fname = out_path
         .file_name()

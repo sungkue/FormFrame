@@ -3310,7 +3310,7 @@
           }
         },
         "bake_to_clip": { "title": "Also write <stem>.reach_keys.json of reach poses", "type": "boolean", "default": false, "description": "Also write <output stem>.reach_keys.json: per-frame local TRS of every node reach_ik wrote (chain, fingers, carried prop) + per-entry weights, for 1-frame post-edits. result.baked_keys." },
-        "auto_apply_safe": { "type": "boolean", "default": false, "description": "Needs verify_with_gate. false: one attempt; result.suggested_patches lists the palm_clearance_cm the next step would set. true: up to 3 more attempts. Each step, per hand_to_prop entry with prop or prop_socket: palm_clearance_cm += its grip_penetration_cm (else the deepest mesh_penetration_cm + 0.3), the increment clamped to 0.2..1.5 cm; steps 2 and 3 also set elbow_swivel_deg = request value +5 / -5. A patched entry is parsed before it runs; one that does not parse stays unpatched (result.auto_rejected_patches). Stops at a PASS gate, when no entry can be patched, after step 3, or when an attempt fails (that attempt is dropped, the job still succeeds). Publishes the best attempt: PASS, else fewest gate failures, then smallest summed *_cm max_val, then earliest (result.auto_best_step, auto_stop, auto_corrections). Every field the published attempt changed is listed in the response adjusted (why auto_apply_safe)." },
+        "auto_apply_safe": { "type": "boolean", "const": false, "default": false, "deprecated": true, "description": "Retired. Only false is accepted. Set verify_with_gate:true to measure the requested clip and read gate and suggested_patches. Changes require a new request." },
         "verify_with_gate": {
           "title": "Score-gate the written clip into result.gate",
           "type": "boolean",
@@ -3337,7 +3337,7 @@
           "type": "string"
         },
         "output": {
-          "description": "GLB written: the input model with the edited clip. Must not exist with auto_apply_safe or bake_to_clip.",
+          "description": "GLB written: the input model with the edited clip. Must be a new file.",
           "type": "string"
         },
         "fps": {
@@ -4270,11 +4270,42 @@
           "description": "With look_at (both modes): head_bone, forward (model front used, model space), forward_source (caller, else the body frame source: override | names | hierarchy | geometry | default), head_local_forward (the head-local axis the achieved aim is measured along; mode aim turns it onto the target), and off_spans when some full-weight frame (weight x ease envelope = 1) has an achieved aim more than 0.5 deg off the wanted one (mode additive keeps the clip's own head turn, so a clip that turns the head shows spans): columns from, to, frame (the span's worst frame), wanted_yaw_deg, wanted_pitch_deg, achieved_yaw_deg, achieved_pitch_deg (chest frame, at that frame; pitch positive downward), yaw_limited_frames, pitch_limited_frames."
         },
         "baked_keys": { "type": "object" },
-        "auto_corrections": { "type": "array", "description": "auto_apply_safe steps 1..3: step, changes [{path, from, to, issue}], after = gate failures [{metric, target|pair, max_val}] of the step's own attempt (the next step starts from it); step 1 also has before = those of the request's own attempt, left out when auto_best_step is 0 (then result.gate holds them), gate_status, entries [{id, palm_clearance_cm, elbow_swivel_deg}], ms. A step whose attempt failed has error instead of after, gate_status, entries, ms." },
-        "auto_best_step": { "type": "integer", "minimum": 0, "description": "auto_apply_safe: index of the published attempt (0 = the request's own reach_ik)." },
-        "auto_stop": { "enum": ["pass", "no_patch", "step_limit", "attempt_failed"], "description": "Why the auto_apply_safe loop stopped." },
-        "auto_rejected_patches": { "type": "array", "description": "auto_apply_safe candidate fields whose patched reach_ik entry did not parse (left unpatched): step, path, value, error; one row per field, and an entry rejected once is not patched by later steps." },
-        "suggested_patches": { "type": "array", "description": "From the gate failures: the palm_clearance_cm the next auto_apply_safe step would set, as a clip-edit request path; only entries whose patched form parses.", "items": { "type": "object", "properties": { "op": { "const": "clip-edit" }, "issue": { "type": "string" }, "path": { "type": "string", "description": "reach_ik.<index>.palm_clearance_cm" }, "value": { "type": "number" } } } },
+        "gate": {
+          "type": "object",
+          "description": "With verify_with_gate. Measures the requested poses without changing them. frames_checked gives the inclusive range.",
+          "properties": {
+            "status": { "enum": ["PASS", "WARN", "FAIL"] },
+            "frames_checked": { "type": "array", "items": { "type": "integer" } },
+            "failures": { "type": "array", "items": { "type": "object" } },
+            "omitted_count": { "type": "integer" }
+          }
+        },
+        "reach_report": {
+          "type": "array",
+          "description": "Per reach_ik goal. frames lists ramp start, contact start, contact end and release end. Errors and unreachable deficits are in cm.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "mode": { "type": "string" },
+              "chain": { "type": "array", "items": { "type": "string" } },
+              "frames": { "type": "array", "items": { "type": "integer" } },
+              "hold_frames_checked": { "type": "integer" },
+              "max_error_cm": { "type": "number" },
+              "mean_error_cm": { "type": "number" },
+              "final_max_error_cm": { "type": "number" },
+              "final_mean_error_cm": { "type": "number" },
+              "fingers_posed": { "type": "integer" },
+              "fingers_overridden": { "type": "integer" },
+              "ik_weight": { "type": "number" },
+              "max_clavicle_deg": { "type": "number" },
+              "unreachable_deficit_cm": { "type": "number" }
+            }
+          }
+        },
+        "reach_solve_ms": { "type": "number", "description": "Time spent solving reach_ik in milliseconds." },
+        "auto_rejected_patches": { "type": "array", "description": "Proposed reach_ik values rejected by validation. Each row has op, issue, path, value and error. No edits are applied." },
+        "suggested_patches": { "type": "array", "description": "Candidate palm clearance in cm with op, issue, path and value. Never applied to the output." },
         "total_ms": { "type": "number" },
         "solve_6dof_report": {
           "$ref": "#/$defs/solve_6dof_report"
@@ -4302,7 +4333,7 @@
             "rows": { "type": "array", "items": { "type": "array" } }
           }
         },
-        "stage_ms": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0 }, "description": "Wall milliseconds per stage that ran: source | keyposes (source sampling + synthesis + keypose IK), retime, solve_6dof, ik_targets, reach_ik, bake_physics, export (write + reload check of the glb), gate (verify_with_gate scoring); reach_ik, bake_physics, export and gate summed over auto_apply_safe attempts." },
+        "stage_ms": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0 }, "description": "Elapsed milliseconds for each executed stage including export and optional gate verification." },
         "frames": {
           "type": "integer",
           "minimum": 0
@@ -6817,10 +6848,9 @@
           }
         },
         "unit_scale_to_cm": {
-          "description": "Centimetres per model unit, default 100 (metres). When given, the framing gate adds a camera_clearance_cm issue (a penetration span's camera-eye clearance x unit_scale_to_cm) beside each camera_penetration_cm.",
+          "description": "Centimetres per model unit. Defaults to 100 times config.meters_per_unit (100 for metre models). An explicit value adds camera_clearance_cm beside each camera_penetration_cm in the framing gate.",
           "type": "number",
-          "exclusiveMinimum": 0,
-          "default": 100
+          "exclusiveMinimum": 0
         },
         "mesh_penetration": {
           "description": "Mesh penetration scan options; false = off. Giving it also rates mesh_penetration_cm at warn 0, fail 0.",
@@ -8361,6 +8391,10 @@
       "description": "Run a dependency-linked set of operations and return step results.",
       "type": "object",
       "properties": {
+        "mograph_compare": {
+          "type": "boolean",
+          "description": "Compare motion graphics measurements across batch actions."
+        },
         "op": {
           "const": "batch"
         },
@@ -8524,7 +8558,7 @@
               },
               "thresholds": {
                 "title": "Default thresholds for the action's steps",
-                "description": "Thresholds for the action's steps whose op takes thresholds, and for the score steps batch adds. When these and a step's own thresholds are both objects they merge per metric, the step's entry winning; otherwise a step's own thresholds replace these.",
+                "description": "Thresholds for the action's steps whose op takes thresholds, and for the score steps batch adds. A step with its own thresholds replaces the entire action table, including when both values are objects.",
                 "oneOf": [
                   {
                     "type": "string"
@@ -8584,7 +8618,7 @@
       "properties": {
         "actions": {
           "type": "array",
-          "description": "Per action {name, version, steps}. steps[]: {id, op, status (executed|cached|planned|skipped), product, receipt} (an async step: its job record with id, product, receipt) plus, when present: adjusted (the step's rows), frames_report and sheet (a shot step's result keys), warnings (the step's metrics.warnings), marks (dry run: the step's plan marks, pending rows frame null). A shot step without frames_report runs with frames_report {\"rows\": 3}."
+          "description": "Per action {name, version, steps}. steps[]: {id, op, status (executed|cached|planned|skipped), product, receipt} (an async step: its job record with id, product, receipt) plus, when present: adjusted (the step's rows), frames_report and sheet (a shot step's result keys), warnings (from metrics.warnings and result.warnings), marks (dry run: the step's plan marks, pending rows frame null). A shot step without frames_report runs with frames_report {\"rows\": 3}."
         }
       },
       "required": [
@@ -9053,7 +9087,7 @@
         "preview": {
           "title": "PNG path for a 2x2 shaded preview (front, iso, side, closeup)",
           "type": "string",
-          "description": "Optional PNG path: renders a 2x2 shaded quad preview (FRONT, ISO 3D, SIDE, auto CLOSEUP) in ~50ms during build, overwriting atomically."
+          "description": "Optional PNG path: renders a 2x2 shaded quad preview (FRONT, ISO 3D, SIDE, auto CLOSEUP). Existing files require overwrite:true."
         },
         "render": {
           "type": "string",
@@ -9140,21 +9174,21 @@
         "ref_depth": {
           "title": "Front-view reference depth map for shape comparison",
           "type": "string",
-          "description": "Optional front-view reference depth map PNG/JPEG for distortion-corrected closed-loop shape comparison."
+          "description": "Script mode only. Front-view reference depth PNG/JPEG for shape measurements."
         },
         "ref_normal": {
           "title": "Front-view reference normal map for surface and crease comparison",
           "type": "string",
-          "description": "Optional front-view reference normal map PNG/JPEG for surface normal & crease comparison."
+          "description": "Script mode only. Front-view normal PNG/JPEG for surface and crease measurements."
         },
         "ref_diff": {
           "type": "string",
-          "description": "Optional output PNG path for silhouette + normal-error overlay against reference."
+          "description": "Script mode only. PNG for silhouette and normal error. Requires ref_depth or ref_normal."
         },
         "overwrite": {
-          "title": "Replace an existing output GLB; default false (true in make-model eval)",
+          "title": "Replace existing outputs only on explicit request",
           "type": "boolean",
-          "description": "Atomically overwrite output GLB if it already exists (default false in submit, true in `make-model eval`)."
+          "description": "Default false for GLB, preview, render, ref_diff and shot. Enable with overwrite:true or make-model eval --overwrite."
         },
         "compact": {
           "title": "Anchor lists cut to center/top/bottom and related ones; default true",
@@ -10055,7 +10089,7 @@
           "type": "string"
         },
         "dry_run": {
-          "description": "Validate and plan only; no render, no file written. With trajectory_out or frames_report the motion and camera are still simulated.",
+          "description": "Plan without rendering. A standalone shot can write trajectory_out. Requests for trajectory_out, frames_report or ui.report simulate motion and camera.",
           "type": "boolean"
         },
         "output_json": {
@@ -11449,7 +11483,7 @@
         "probe_json": {
           "title": "JSONL file of per-frame image metrics",
           "type": "string",
-          "description": "Write per-frame numbers of the final rgb frame as JSONL: frame, mean_rgb, highlight_clip_pct (percent of pixels with a channel at 250/255 or above), bg_dark_ratio (share at display luma <= 0.03), bright_px (pixel count above display luma 0.85), contrast (display luma standard deviation over its mean, whole frame). The first frame's probe numbers are in result.probe."
+          "description": "Requires the rgb pass. Output path relative to the job file or stdin working directory. One JSONL row per output frame in frame order. Existing files are refused unless replaced explicitly with --final. Measures the final rgb frame: frame, mean_rgb, highlight_clip_pct (percent of pixels with a channel at 250/255 or above), bg_dark_ratio (share at display luma <= 0.03), bright_px (pixel count above display luma 0.85), contrast (display luma standard deviation over its mean, whole frame). The first frame's probe numbers are in result.probe."
         },
         "intent_allow": {
           "title": "Measurements whose probe_thresholds codes are dropped",
@@ -11495,7 +11529,7 @@
           "additionalProperties": false
         },
         "ui": {
-          "title": "Text, subtitles and cards over the frame",
+          "title": "Motion graphics, text, subtitles and cards",
           "$ref": "#/$defs/ui"
         },
         "follow_damping_s": {
@@ -11613,6 +11647,7 @@
               "opacity": {"description": "Ribbon alpha multiplier; 0 = invisible. Default 0.85.", "type": "number", "minimum": 0, "maximum": 1},
               "blend": {"description": "add (default) adds light like a glow; alpha covers what is behind.", "enum": ["add", "alpha"]},
               "texture": {"description": "Image file path drawn on the ribbon strip; decoded up to texture_max.", "type": "string", "minLength": 1},
+              "soft_depth": {"type": "number", "description": "Fade against opaque scene depth over this many metres. Zero disables fading.", "minimum": 0, "default": 0},
               "width_curve": {"description": "Narrows the base-tip span with sample age. 1 at the newest sample, 0 at the oldest.", "type": "object", "properties": {"kind": {"description": "Taper shape over age u. linear = 1-u, ease_out = (1-u)^2, pow = (1-u)^power; default linear.", "enum": ["linear", "ease_out", "pow"]}, "power": {"description": "Exponent of kind pow; higher = faster narrowing. Default 2.", "type": "number", "minimum": 0.01}}, "required": ["kind"], "additionalProperties": false},
               "alpha_curve": {"description": "Fades ribbon alpha with sample age. 1 at the newest sample, 0 at the oldest.", "type": "object", "properties": {"kind": {"description": "Fade shape over age u. linear = 1-u, ease_out = (1-u)^2, pow = (1-u)^power; default linear.", "enum": ["linear", "ease_out", "pow"]}, "power": {"description": "Exponent of kind pow; higher = faster fade. Default 2.", "type": "number", "minimum": 0.01}}, "required": ["kind"], "additionalProperties": false}
             },
@@ -11629,8 +11664,8 @@
           "minItems": 0
         },
         "vfx_sort": {
-          "title": "Effect draw order: request order or depth",
-          "description": "Draw order of effect sprites and strips: emission (default, request order) or depth (decals first, then far to near along the camera forward).",
+          "title": "Effect order: emission or depth with split strips",
+          "description": "Draw order of effect sprites and strips: emission (default, request order) or depth (decals first, then sprites and split strip sections from far to near).",
           "enum": [
             "emission",
             "depth"
@@ -11652,6 +11687,7 @@
             "$ref": "#/$defs/vfx_effect"
           }
         },
+        "vfx_combustion": {"$ref":"#/$defs/vfx_combustion","description":"3D fire and smoke with depth clipping and spill (GPU, PBR, rgb pass, one volume)."},
         "vfx_fluid_2d": {
           "description": "2D ink fluid simulated and drawn on the XZ floor sheet at floor_y.",
           "type": "array",
@@ -12222,6 +12258,8 @@
     "result_shot": {
       "type": "object",
       "properties": {
+        "physics_guards": { "type": "array", "description": "Per actor, only nonzero guard counts." },
+        "volumetric_scale": { "type": "number", "description": "Reported volumetric resolution scale." },
         "marks": {
           "$ref": "#/$defs/marks_report"
         },
@@ -12304,7 +12342,7 @@
         },
         "coverage": {
           "type": "object",
-          "description": "Only with coverage: rows with cols [cut, from, to, shot, on, side, lens_mm, f_stop, aperture, dist_m, look_x, ab_x], one per cut shown (from/to output seconds, to exclusive; aperture = renderer dof aperture; dist_m = focus distance; look_x = the on actor's head forward along screen right, -1..1; ab_x = sign of screen x of A minus B, measured at the cut middle); side_source request|facing|tie|cuts; eyeline_flips = row indices where consecutive single/ots rows on different actors have look_x signs that do not oppose."
+          "description": "With coverage, one row per cut. cols [cut,from,to,shot,on,side,lens_mm,f_stop,aperture,dist_m,look_x,ab_x]. Output seconds [from,to), DOF aperture, focus distance m. look_x projects on-actor head forward onto screen right (-1..1), ab_x = sign(xA-xB) at mid-cut. side_source request|facing|tie|cuts. eyeline_flips indexes consecutive single/ots cuts across actors without opposite look_x signs."
         },
         "ik_report": {
           "$ref": "#/$defs/ik_report"
@@ -12687,6 +12725,15 @@
         "renderer_fallback": {
           "type": "string"
         },
+        "vfx_combustion": {
+          "type": "object",
+          "description": "GPU combustion settings used for RGB rendering.",
+          "properties": {
+            "grid": {"type": "array", "description": "Voxel counts in XYZ order.", "items": {"type": "integer"}},
+            "steps": {"type": "integer", "description": "Samples per ray inside the visible volume."},
+            "hz": {"type": "integer", "description": "Simulation steps per world second."}
+          }
+        },
         "screen_shaders": {
           "type": "object",
           "description": "Screen passes that drew: cols [i, name, frames]; one row per screen_shaders index that drew at least one frame (name = preset name or glsl file stem, frames = frames drawn). Absent when none drew.",
@@ -12741,11 +12788,11 @@
           "additionalProperties": {
             "type": "number"
           },
-          "description": "First-frame measurements, 4 significant digits. clipped / black: share of the frame with all channels at 250/255 or above / display luma <= 0.03; subject_clipped / subject_black: the same over the subject (the hero mask, else every pixel a surface covers). chroma_skew: share of lit pixels smeared magenta (R and B far above G) or clipped in one channel. hero_occlusion: share of hero pixels brighter than twice the hero median and skewed. The effect is the pixels outside the hero brighter than their median + 0.01, its core the top 20% by luma: skirt_spill = pixels at 5-25% of the core mean luma over core pixels; halo_anisotropy = luma-weighted covariance eigenvalue ratio of the core (1 = round). defocus_ratio: DOF blur diameter at the camera subject's sharpest depth over its on-screen size (with dof). A measurement whose region or buffer is absent is left out. codes / unmeasured: only with probe_thresholds, see there."
+          "description": "First frame, 4 significant digits. clipped = share with all RGB >=250/255, black = share at display luma <=0.03. subject_clipped and subject_black use hero mask or covered pixels. chroma_skew = lit fraction skewed magenta or single-channel clipped. hero_occlusion = hero fraction skewed and >2x hero median. Effect = nonhero luma > nonhero median + 0.01, core = top 20% of effect. skirt_spill = count at 5-25% of core mean / core count. halo_anisotropy = core luma-weighted covariance eigenvalue ratio (1 round). defocus_ratio = DOF blur diameter at sharpest subject depth / screen size. Absent regions or buffers omit metrics. codes and unmeasured require probe_thresholds."
         },
         "auto_explore": {
           "type": "object",
-          "description": "formframe explore / shot --explore: one cell per combination of the axis values, cell n varying axis 0 fastest, each rendered at the output's aspect with a 216 px short edge (a sheet row of the axis 0 values stays near 1568 px). axes: the axis paths; grid: each axis's values, the caller's (name=v1:v2:..) or 3 around the current number (log axes one stop apart, linear axes 4 JND apart). cells: {values, probe, adjusted?} when rendered (adjusted: that cell reply's engine changes), {values, rejected} when the values fail the job's validation (not rendered, no patch), {values, error} when the render failed. sheet: the cells' tiles; dir: cell-N.png and cell-N.patch.json. Any cell may be picked with --pick-cell N --out-patch P."
+          "description": "explore / shot --explore samples the Cartesian grid, axis 0 fastest. axes lists paths. grid uses name=v1:v2:.. or 3 values around the current number (log step 1 stop, linear 4 JND). Cells use output aspect, 216 px short edge, row near 1568 px. Each cells[] row has values plus probe and optional adjusted if rendered, rejected if invalid (no render or patch), or error on render failure. sheet shows tiles. dir holds cell-N.png and cell-N.patch.json. Export a rendered cell with --pick-cell N --out-patch P."
         },
         "look_preset": {
           "type": "object",
@@ -12808,6 +12855,12 @@
             "instant_meshes"
           ],
           "description": "skin_aware is built in; instant_meshes runs Instant Meshes (tool_path). there is no voxel mode and no built-in watertight remesh: use skin_aware on the existing mesh, or rebuild the shape with make-model"
+        },
+        "voxel_size": {
+          "description": "Legacy voxel edge length in meters. Omit it in new jobs. Neither mode uses it. A supplied value is reported in adjusted as not_used_by_mode.",
+          "type": "number",
+          "minimum": 0,
+          "deprecated": true
         },
         "joint_protect": {
           "description": "Collapse-cost multiplier on UV seams and multi-bone-weighted vertices. Higher keeps joint detail; skin_aware only.",
@@ -16372,7 +16425,7 @@
         "meters_per_unit": {
           "description": "Metres per model unit, stored in output cameras. Must be > 0; omitted keeps the cameras value, or 1 for generated panels.",
           "type": "number",
-          "minimum": 0
+          "exclusiveMinimum": 0
         },
         "bg_mode": {
           "description": "flat: one median border colour; bilinear: corner blend.",
@@ -16471,10 +16524,3137 @@
         }
       }
     },
+    "mg_token": {
+      "type": "string",
+      "pattern": "^\\$[A-Za-z0-9_.-]+$",
+      "description": "A $token or $family.token reference, or a typed component parameter."
+    },
+    "mg_number": {
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_integer": {
+      "oneOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_boolean": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_pair": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_scale": {
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_time": {
+      "oneOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    },
+    "mg_color": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/film_color"
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "properties": {
+            "srgb": {
+              "$ref": "#/$defs/film_color",
+              "description": "Display RGB in 0..255."
+            },
+            "linear": {
+              "$ref": "#/$defs/film_linear_rgb",
+              "description": "Linear RGB with 1 as white."
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "srgb"
+              ]
+            },
+            {
+              "required": [
+                "linear"
+              ]
+            }
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "sRGB 0..255 triple, #rrggbb, tagged colour or $token."
+    },
+    "mg_curve": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        {
+          "type": "object",
+          "properties": {
+            "spring": {
+              "type": "object",
+              "properties": {
+                "freq_hz": {
+                  "$ref": "#/$defs/mg_number",
+                  "description": "Natural oscillations per second, 0.01..200."
+                },
+                "damping_ratio": {
+                  "$ref": "#/$defs/mg_number",
+                  "description": "Damping ratio 0..100, 1 is critical damping."
+                }
+              },
+              "required": [
+                "freq_hz",
+                "damping_ratio"
+              ],
+              "additionalProperties": false,
+              "description": "Damped step response evaluated over this interval."
+            }
+          },
+          "required": [
+            "spring"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "Segment easing, cubic [x1,y1,x2,y2] or a physical spring. Names are linear, hold, step, ease_in, ease_out, ease_in_out, ease, smoothstep, smootherstep, spline, expo_out, expo_in_out, anticipate, back_out and bounce_out. The outgoing key owns the curve. Scalar, vector and color tracks accept velocity and acceleration at spline endpoints."
+    },
+    "mg_track": {
+      "type": "object",
+      "properties": {
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "t": {
+                "$ref": "#/$defs/mg_time",
+                "description": "Output seconds or a mark expression, in increasing order."
+              },
+              "v": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/mg_number"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  {
+                    "$ref": "#/$defs/mg_color"
+                  }
+                ],
+                "description": "Property value at this key, with the same units as the property."
+              },
+              "curve": {
+                "$ref": "#/$defs/mg_curve",
+                "description": "Outgoing segment curve, linear by default."
+              },
+              "velocity": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/mg_number"
+                    },
+                    "minItems": 2,
+                    "maxItems": 3
+                  },
+                  {
+                    "$ref": "#/$defs/mg_token"
+                  }
+                ],
+                "description": "Spline velocity in property units per second."
+              },
+              "acceleration": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/mg_number"
+                    },
+                    "minItems": 2,
+                    "maxItems": 3
+                  },
+                  {
+                    "$ref": "#/$defs/mg_token"
+                  }
+                ],
+                "description": "Spline acceleration in property units per second squared."
+              }
+            },
+            "required": [
+              "t",
+              "v"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 4096,
+          "description": "Ordered keys, linear between values unless curve is set."
+        },
+        "loop": {
+          "enum": [
+            "repeat",
+            "pingpong"
+          ],
+          "description": "Replay the span after its last key, optionally in reverse."
+        },
+        "inertia": {
+          "type": "object",
+          "properties": {
+            "delay_s": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Time between lag samples in seconds."
+            },
+            "amount": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Signed strength of the delayed motion."
+            },
+            "decay": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Multiplier applied per successive echo."
+            },
+            "echoes": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Number of lag samples, 1 to 16."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Apply delayed motion after interpolation."
+        }
+      },
+      "required": [
+        "keys"
+      ],
+      "additionalProperties": false
+    },
+    "mg_scalar_track": {
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/mg_track"
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_pair_track": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        {
+          "$ref": "#/$defs/mg_track"
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_scale_track": {
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        {
+          "$ref": "#/$defs/mg_track"
+        },
+        {
+          "$ref": "#/$defs/mg_token"
+        }
+      ]
+    },
+    "mg_color_track": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/mg_color"
+        },
+        {
+          "$ref": "#/$defs/mg_track"
+        }
+      ]
+    },
+    "mg_shape": {
+      "type": "object",
+      "properties": {
+        "rect": {
+          "type": "object",
+          "properties": {
+            "w": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Width as a fraction of frame height (H)."
+            },
+            "h": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Height as a fraction of frame height (H)."
+            },
+            "radius": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Corner radius in H units, up to half the shorter side."
+            }
+          },
+          "required": [
+            "w",
+            "h"
+          ],
+          "additionalProperties": false,
+          "description": "Centred rectangle, optionally rounded."
+        },
+        "ellipse": {
+          "type": "object",
+          "properties": {
+            "w": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Width as a fraction of frame height (H)."
+            },
+            "h": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Height as a fraction of frame height (H)."
+            }
+          },
+          "required": [
+            "w",
+            "h"
+          ],
+          "additionalProperties": false,
+          "description": "Centred ellipse with width and height as diameters."
+        },
+        "polygon": {
+          "type": "object",
+          "properties": {
+            "n": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Number of vertices or outer points, 3..1024."
+            },
+            "r": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Outer radius in local H units."
+            }
+          },
+          "required": [
+            "n",
+            "r"
+          ],
+          "additionalProperties": false,
+          "description": "Regular polygon with a vertex at the top."
+        },
+        "star": {
+          "type": "object",
+          "properties": {
+            "n": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Number of vertices or outer points, 3..1024."
+            },
+            "r": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Outer radius in local H units."
+            },
+            "inner": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Inner radius in H units."
+            }
+          },
+          "required": [
+            "n",
+            "r",
+            "inner"
+          ],
+          "additionalProperties": false,
+          "description": "Alternating outer and inner vertices."
+        },
+        "line": {
+          "type": "object",
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/mg_pair",
+              "description": "Start [x,y] in local H units."
+            },
+            "to": {
+              "$ref": "#/$defs/mg_pair",
+              "description": "End [x,y] in local H units."
+            }
+          },
+          "required": [
+            "from",
+            "to"
+          ],
+          "additionalProperties": false,
+          "description": "Open line segment. Supply a stroke."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "rect"
+          ]
+        },
+        {
+          "required": [
+            "ellipse"
+          ]
+        },
+        {
+          "required": [
+            "polygon"
+          ]
+        },
+        {
+          "required": [
+            "star"
+          ]
+        },
+        {
+          "required": [
+            "line"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "mg_path": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "properties": {
+            "d": {
+              "type": "string",
+              "minLength": 1,
+              "description": "SVG path data in local H units, M L H V C S Q T A Z and lowercase."
+            },
+            "rule": {
+              "enum": [
+                "nonzero",
+                "evenodd"
+              ],
+              "description": "Interior fill rule."
+            }
+          },
+          "required": [
+            "d"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "mg_fill": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/mg_color_track"
+        },
+        {
+          "const": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "linear": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "$ref": "#/$defs/mg_pair",
+                  "description": "Start [x,y] in local H units."
+                },
+                "to": {
+                  "$ref": "#/$defs/mg_pair",
+                  "description": "End [x,y] in local H units."
+                },
+                "stops": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/mg_color"
+                        }
+                      ]
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "minItems": 2,
+                  "maxItems": 256,
+                  "description": "Ordered [position, colour] stops, position a fraction from 0 to 1."
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "stops"
+              ],
+              "additionalProperties": false,
+              "description": "Linear gradient along the local axis from start to end."
+            },
+            "radial": {
+              "type": "object",
+              "properties": {
+                "center": {
+                  "$ref": "#/$defs/mg_pair",
+                  "description": "Centre [x,y] in local H units."
+                },
+                "r": {
+                  "$ref": "#/$defs/mg_number",
+                  "description": "Outer radius in H units."
+                },
+                "stops": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "$ref": "#/$defs/mg_color"
+                        }
+                      ]
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "minItems": 2,
+                  "maxItems": 256,
+                  "description": "Ordered [position, colour] stops, position a fraction from 0 to 1."
+                }
+              },
+              "required": [
+                "center",
+                "r",
+                "stops"
+              ],
+              "additionalProperties": false,
+              "description": "Radial gradient around a local centre."
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "linear"
+              ]
+            },
+            {
+              "required": [
+                "radial"
+              ]
+            }
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "mg_stroke": {
+      "type": "object",
+      "properties": {
+        "color": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Stroke colour in sRGB 0..255, white by default."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Stroke width in H units."
+        },
+        "cap": {
+          "enum": [
+            "butt",
+            "square",
+            "round"
+          ],
+          "description": "Open path and dash endpoint style."
+        },
+        "join": {
+          "enum": [
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "description": "Corner join style."
+        },
+        "dash": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_number"
+              },
+              "minItems": 0,
+              "maxItems": 256
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Alternating ink and gap lengths in H units."
+        },
+        "dash_offset": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Dash phase offset in local H units, static or keyed."
+        }
+      },
+      "required": [
+        "w"
+      ],
+      "additionalProperties": false
+    },
+    "mg_trim": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/mg_scalar_track"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "start": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "First drawn fraction of total path length."
+            },
+            "end": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Last drawn fraction, also the horizontal timing reveal."
+            },
+            "offset": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Cyclic shift as a fraction of path length."
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "mg_mask": {
+      "type": "object",
+      "properties": {
+        "shape": {
+          "$ref": "#/$defs/mg_shape",
+          "description": "Exactly one shape primitive in local H units."
+        },
+        "path": {
+          "$ref": "#/$defs/mg_path",
+          "description": "SVG d string or {d, rule} in local H units."
+        },
+        "anchor": {
+          "$ref": "#/$defs/mg_pair",
+          "description": "Anchor as a fraction of the local rest box, omitted for groups."
+        },
+        "offset": {
+          "$ref": "#/$defs/mg_pair_track",
+          "description": "Local [x,y] displacement in H units, static or keyed."
+        },
+        "scale": {
+          "$ref": "#/$defs/mg_scale_track",
+          "description": "Isotropic multiplier or [x,y] multipliers, static or keyed."
+        },
+        "rotate": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Clockwise degrees, static or keyed."
+        },
+        "skew": {
+          "$ref": "#/$defs/mg_pair_track",
+          "description": "Shear angles [x,y] in degrees, static or keyed."
+        },
+        "opacity": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Opacity fraction clipped to 0..1, static or keyed."
+        },
+        "feather": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Mask edge blur in H units, static or keyed."
+        },
+        "expand": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Signed mask contour offset in H units."
+        },
+        "invert": {
+          "$ref": "#/$defs/mg_boolean",
+          "description": "Keep the outside of the mask."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "shape"
+          ]
+        },
+        {
+          "required": [
+            "path"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "mg_shadow": {
+      "type": "object",
+      "properties": {
+        "color": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Tint in sRGB 0..255."
+        },
+        "offset": {
+          "$ref": "#/$defs/mg_pair",
+          "description": "Screen displacement [x,y] in H units."
+        },
+        "blur": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Blur radius in H units, 0..0.5."
+        },
+        "opacity": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Opacity fraction, default 0.5."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_shutter": {
+      "type": "object",
+      "properties": {
+        "samples": {
+          "$ref": "#/$defs/mg_integer",
+          "description": "Temporal samples per frame, 1..32."
+        },
+        "shutter": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Exposure span as a fraction of one frame, 0..2."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_pose": {
+      "type": "object",
+      "properties": {
+        "offset": {
+          "$ref": "#/$defs/mg_pair",
+          "description": "Displacement [x,y] in H units."
+        },
+        "scale": {
+          "$ref": "#/$defs/mg_scale",
+          "description": "Scale multiplier or [x,y] about the unit centre."
+        },
+        "rotate": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Clockwise rotation in degrees about the unit centre."
+        },
+        "opacity": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Opacity fraction in 0..1."
+        },
+        "color": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Glyph tint in sRGB 0..255."
+        },
+        "blur": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Glyph blur radius in H units, 0..1."
+        },
+        "weight": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Font weight for this pose, 1 to 1000."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_animator": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "Animate clusters, words or lines as units. Values are char, word, line or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "char",
+                "word",
+                "line"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "from": {
+          "$ref": "#/$defs/mg_pose",
+          "description": "Starting pose, defaults to the base state."
+        },
+        "to": {
+          "$ref": "#/$defs/mg_pose",
+          "description": "Ending pose, defaults to the base state."
+        },
+        "delay_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Delay from layer start in seconds."
+        },
+        "dur_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Elapsed duration in seconds."
+        },
+        "curve": {
+          "$ref": "#/$defs/mg_curve",
+          "description": "Interpolation curve per unit."
+        },
+        "stagger_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Delay increment in seconds."
+        },
+        "stagger": {
+          "description": "Delay by unit order or the last cluster index including whitespace. Values are uniform, cluster_index or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "uniform",
+                "cluster_index"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "order": {
+          "description": "Reveal order. Random requires a seed. Values are forward, backward, center, random or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "forward",
+                "backward",
+                "center",
+                "random"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "seed": {
+          "$ref": "#/$defs/mg_integer",
+          "description": "Unsigned seed for deterministic variation."
+        },
+        "mask": {
+          "const": "line",
+          "description": "Clip each unit to its original line band."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_emphasis": {
+      "type": "object",
+      "properties": {
+        "range": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ],
+          "description": "First substring match or a zero-based cluster index range [start,end)."
+        },
+        "color": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Emphasis colour in sRGB 0..255."
+        },
+        "delay_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Delay from layer start in seconds."
+        },
+        "dur_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Elapsed duration in seconds."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_chart": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "bar",
+            "hbar",
+            "line",
+            "area",
+            "scatter",
+            "donut",
+            "pie",
+            "progress"
+          ],
+          "description": "Plot form, default bar."
+        },
+        "values": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_number"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Numeric series, one value for progress, at least two for line or area."
+        },
+        "labels": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Labels in data order, one per value."
+        },
+        "x": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_number"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Horizontal coordinates for line, area or scatter."
+        },
+        "min": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Lower bound in data units, except pie and donut."
+        },
+        "max": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Upper bound in data units, except pie and donut."
+        },
+        "unit": {
+          "type": "string",
+          "description": "Suffix on value labels."
+        },
+        "show_values": {
+          "$ref": "#/$defs/mg_boolean",
+          "description": "Draw numeric values."
+        },
+        "grow_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Reveal duration in seconds from layer start."
+        },
+        "palette": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_color"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Series colours in sRGB."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width as a fraction of frame height (H)."
+        },
+        "h": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Height as a fraction of frame height (H)."
+        },
+        "ink": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Main line or lettering colour in sRGB."
+        },
+        "paper": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Background or panel colour in sRGB."
+        },
+        "accent": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Highlight colour in sRGB."
+        },
+        "stroke_w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Line thickness in H units."
+        },
+        "label_size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Label em height as a fraction of frame height."
+        },
+        "stagger_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Seconds between successive data entrances."
+        },
+        "curve": {
+          "$ref": "#/$defs/mg_curve",
+          "description": "Default data curve without overshoot. Spring and spline are unsupported."
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "t": {
+                "$ref": "#/$defs/mg_time",
+                "description": "Time in seconds or a mark expression."
+              },
+              "values": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/mg_number"
+                    },
+                    "minItems": 1,
+                    "maxItems": 128
+                  },
+                  {
+                    "$ref": "#/$defs/mg_token"
+                  }
+                ],
+                "description": "Numeric series, one value for progress, at least two for line or area."
+              },
+              "kind": {
+                "enum": [
+                  "bar",
+                  "hbar",
+                  "line",
+                  "area",
+                  "scatter",
+                  "donut",
+                  "pie",
+                  "progress"
+                ],
+                "description": "Plot form, default bar."
+              },
+              "curve": {
+                "$ref": "#/$defs/mg_curve",
+                "description": "Outgoing data curve without overshoot. Spring and spline are unsupported."
+              }
+            },
+            "required": [
+              "t",
+              "values"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 32,
+          "description": "Interpolate data and crossfade chart types after grow and stagger. Keep the same series length, at most 1024 values including the initial data."
+        }
+      },
+      "required": [
+        "values"
+      ],
+      "additionalProperties": false
+    },
+    "mg_flow": {
+      "type": "object",
+      "properties": {
+        "nodes": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Unique node identifier."
+                  },
+                  "text": {
+                    "type": "string",
+                    "description": "Label text, defaults to name."
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Diagram nodes, addressable by name or index."
+        },
+        "edges": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "minItems": 0,
+              "maxItems": 128
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Directed [source name,target name] pairs."
+        },
+        "dir": {
+          "enum": [
+            "lr",
+            "tb"
+          ],
+          "description": "Arrange left to right or top to bottom."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width as a fraction of frame height (H)."
+        },
+        "h": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Height as a fraction of frame height (H)."
+        },
+        "ink": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Main line or lettering colour in sRGB."
+        },
+        "paper": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Background or panel colour in sRGB."
+        },
+        "accent": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Highlight colour in sRGB."
+        },
+        "stroke_w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Line thickness in H units."
+        },
+        "label_size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Label em height as a fraction of frame height."
+        }
+      },
+      "required": [
+        "nodes"
+      ],
+      "additionalProperties": false
+    },
+    "mg_gate": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "and",
+            "or",
+            "not",
+            "nand",
+            "nor",
+            "xor",
+            "xnor",
+            "buf",
+            "latch_d",
+            "dff"
+          ],
+          "description": "Logic symbol, default and."
+        },
+        "inputs": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Pin names, e.g. D and CLK for dff."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width as a fraction of frame height (H)."
+        },
+        "h": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Height as a fraction of frame height (H)."
+        },
+        "ink": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Main line or lettering colour in sRGB."
+        },
+        "paper": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Background or panel colour in sRGB."
+        },
+        "accent": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Highlight colour in sRGB."
+        },
+        "stroke_w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Line thickness in H units."
+        },
+        "label_size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Label em height as a fraction of frame height."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_expr": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_expr"
+          },
+          "minItems": 2,
+          "maxItems": 17
+        }
+      ],
+      "description": "Signal name or nested [function,arg,...]. Use not, and, or, xor, nand, nor, xnor. Timing also accepts latch and dff."
+    },
+    "mg_truth_table": {
+      "type": "object",
+      "properties": {
+        "inputs": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "maxItems": 5
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Ordered input names."
+        },
+        "out": {
+          "$ref": "#/$defs/mg_expr",
+          "description": "Boolean expression over input names for the output column."
+        },
+        "rows": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "enum": [
+                        0,
+                        1
+                      ]
+                    }
+                  ]
+                },
+                "minItems": 2,
+                "maxItems": 6
+              },
+              "minItems": 1,
+              "maxItems": 32
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "One bit per input then the output bit for each row."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width as a fraction of frame height (H)."
+        },
+        "h": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Height as a fraction of frame height (H)."
+        },
+        "ink": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Main line or lettering colour in sRGB."
+        },
+        "paper": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Background or panel colour in sRGB."
+        },
+        "accent": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Highlight colour in sRGB."
+        },
+        "stroke_w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Line thickness in H units."
+        },
+        "label_size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Label em height as a fraction of frame height."
+        }
+      },
+      "required": [
+        "inputs"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "out"
+          ]
+        },
+        {
+          "required": [
+            "rows"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "mg_signal": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique signal name."
+        },
+        "clock": {
+          "type": "object",
+          "properties": {
+            "period_s": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Cycle length in seconds."
+            },
+            "duty": {
+              "$ref": "#/$defs/mg_number",
+              "description": "High fraction of the cycle in (0,1)."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Periodic clock starting high."
+        },
+        "bits": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Sequence of 0 and 1 samples."
+        },
+        "step_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Seconds per bit, default 0.5."
+        },
+        "of": {
+          "$ref": "#/$defs/mg_expr",
+          "description": "Expression over earlier signals, including latch and dff."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "clock"
+          ]
+        },
+        {
+          "required": [
+            "bits"
+          ]
+        },
+        {
+          "required": [
+            "of"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "mg_timing": {
+      "type": "object",
+      "properties": {
+        "signals": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_signal"
+              },
+              "minItems": 1,
+              "maxItems": 32
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Clock, bit sequence or computed waveform for each signal."
+        },
+        "x_span_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Horizontal time span in seconds."
+        },
+        "draw_s": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Left-to-right reveal time in seconds, mutually exclusive with trim."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width as a fraction of frame height (H)."
+        },
+        "h": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Height as a fraction of frame height (H)."
+        },
+        "ink": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Main line or lettering colour in sRGB."
+        },
+        "paper": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Background or panel colour in sRGB."
+        },
+        "accent": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Highlight colour in sRGB."
+        },
+        "stroke_w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Line thickness in H units."
+        },
+        "label_size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Label em height as a fraction of frame height."
+        }
+      },
+      "required": [
+        "signals"
+      ],
+      "additionalProperties": false
+    },
+    "mg_icon": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "check",
+                "close",
+                "plus",
+                "minus",
+                "menu",
+                "arrow_right",
+                "arrow_left",
+                "arrow_up",
+                "arrow_down",
+                "chevron",
+                "download",
+                "upload",
+                "refresh",
+                "home",
+                "search",
+                "user",
+                "mail",
+                "chat",
+                "clock",
+                "calendar",
+                "pin",
+                "lock",
+                "shield",
+                "heart",
+                "star",
+                "play",
+                "pause",
+                "volume",
+                "phone",
+                "desktop",
+                "cloud",
+                "bolt",
+                "bulb",
+                "chart",
+                "trend",
+                "card",
+                "cart",
+                "document",
+                "folder",
+                "layers",
+                "cursor",
+                "warning",
+                "bell",
+                "globe",
+                "database",
+                "chip"
+              ],
+              "description": "Built-in symbol name."
+            },
+            "w": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Width as a fraction of frame height (H)."
+            },
+            "h": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Height as a fraction of frame height (H)."
+            },
+            "ink": {
+              "$ref": "#/$defs/mg_color",
+              "description": "Main line or lettering colour in sRGB."
+            },
+            "paper": {
+              "$ref": "#/$defs/mg_color",
+              "description": "Background or panel colour in sRGB."
+            },
+            "accent": {
+              "$ref": "#/$defs/mg_color",
+              "description": "Highlight colour in sRGB."
+            },
+            "stroke_w": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Line thickness in H units."
+            },
+            "label_size": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Label em height as a fraction of frame height."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "mg_mockup": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "phone",
+            "browser",
+            "window",
+            "card",
+            "button",
+            "toggle",
+            "input",
+            "cursor"
+          ],
+          "description": "Device, panel or control."
+        },
+        "title": {
+          "type": "string",
+          "description": "Panel or window title."
+        },
+        "text": {
+          "type": "string",
+          "description": "Body text or control label."
+        },
+        "active": {
+          "$ref": "#/$defs/mg_boolean",
+          "description": "Toggle or pressed state."
+        },
+        "progress": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Progress fraction in 0..1."
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_layer"
+          },
+          "minItems": 0,
+          "maxItems": 256,
+          "description": "Child layers clipped to the device or panel screen."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width as a fraction of frame height (H)."
+        },
+        "h": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Height as a fraction of frame height (H)."
+        },
+        "ink": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Main line or lettering colour in sRGB."
+        },
+        "paper": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Background or panel colour in sRGB."
+        },
+        "accent": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Highlight colour in sRGB."
+        },
+        "stroke_w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Line thickness in H units."
+        },
+        "label_size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Label em height as a fraction of frame height."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_component": {
+      "type": "object",
+      "properties": {
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "enum": [
+              "string",
+              "color",
+              "number",
+              "bool",
+              "array",
+              "object"
+            ]
+          },
+          "description": "Parameter names and required value types."
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_layer"
+          },
+          "minItems": 1,
+          "maxItems": 2048,
+          "description": "Template layers with $parameter and $token substitutions."
+        }
+      },
+      "required": [
+        "layers"
+      ],
+      "additionalProperties": false
+    },
+    "mg_group_style": {
+      "type": "object",
+      "properties": {
+        "font": {
+          "type": "string",
+          "minLength": 1,
+          "description": "OS font family name, no file path."
+        },
+        "weight": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "CSS weight 1..1000. The OS selects a face."
+        },
+        "size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Em height as a fraction of output height, default 0.05."
+        },
+        "color": {
+          "$ref": "#/$defs/mg_color_track",
+          "description": "Text colour or vector fill override in sRGB, static or keyed."
+        },
+        "tracking": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Extra space between clusters in em, -0.5..2."
+        },
+        "wrap": {
+          "description": "Paragraph wrapping algorithm. Values are balanced, greedy, none or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "balanced",
+                "greedy",
+                "none"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "fit": {
+          "description": "Shrink to fit the block or retain the requested em size. Values are shrink, none or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "shrink",
+                "none"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "align": {
+          "description": "Line alignment inside the block. Values are center, left, right or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "center",
+                "left",
+                "right"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "line_height": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Baseline pitch as a multiplier of em height."
+        },
+        "break": {
+          "description": "Break at word boundaries or between any clusters. Values are word, any or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "word",
+                "any"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "max_width": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width limit as a fraction of safe width."
+        },
+        "max_lines": {
+          "$ref": "#/$defs/mg_integer",
+          "description": "Maximum displayed lines after wrapping."
+        },
+        "ink": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Main line or lettering colour in sRGB."
+        },
+        "paper": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Background or panel colour in sRGB."
+        },
+        "accent": {
+          "$ref": "#/$defs/mg_color",
+          "description": "Highlight colour in sRGB."
+        },
+        "stroke_w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Line thickness in H units."
+        },
+        "label_size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Label em height as a fraction of frame height."
+        },
+        "palette": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_color"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ],
+          "description": "Series colours in sRGB."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_layout": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "enum": [
+            "row",
+            "column"
+          ],
+          "description": "Main axis for child layout."
+        },
+        "gap": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Distance between children in H units."
+        },
+        "line_gap": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Distance between wrapped lines in H units."
+        },
+        "w": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Container width in H units."
+        },
+        "h": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Container height in H units."
+        },
+        "padding": {
+          "$ref": "#/$defs/mg_scale",
+          "description": "Inset on both axes or [x,y] in H units."
+        },
+        "align": {
+          "enum": [
+            "center",
+            "start",
+            "end"
+          ],
+          "description": "Cross-axis alignment."
+        },
+        "justify": {
+          "enum": [
+            "center",
+            "start",
+            "end",
+            "space_between",
+            "space_around",
+            "space_evenly"
+          ],
+          "description": "Main-axis alignment and distribution."
+        },
+        "wrap": {
+          "$ref": "#/$defs/mg_boolean",
+          "description": "Wrap children onto additional lines."
+        },
+        "breakpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "direction": {
+                "enum": [
+                  "row",
+                  "column"
+                ],
+                "description": "Main axis for child layout."
+              },
+              "gap": {
+                "$ref": "#/$defs/mg_number",
+                "description": "Distance between children in H units."
+              },
+              "line_gap": {
+                "$ref": "#/$defs/mg_number",
+                "description": "Distance between wrapped lines in H units."
+              },
+              "w": {
+                "$ref": "#/$defs/mg_number",
+                "description": "Container width in H units."
+              },
+              "h": {
+                "$ref": "#/$defs/mg_number",
+                "description": "Container height in H units."
+              },
+              "padding": {
+                "$ref": "#/$defs/mg_scale",
+                "description": "Inset on both axes or [x,y] in H units."
+              },
+              "align": {
+                "enum": [
+                  "center",
+                  "start",
+                  "end"
+                ],
+                "description": "Cross-axis alignment."
+              },
+              "justify": {
+                "enum": [
+                  "center",
+                  "start",
+                  "end",
+                  "space_between",
+                  "space_around",
+                  "space_evenly"
+                ],
+                "description": "Main-axis alignment and distribution."
+              },
+              "wrap": {
+                "$ref": "#/$defs/mg_boolean",
+                "description": "Wrap children onto additional lines."
+              },
+              "style": {
+                "$ref": "#/$defs/mg_group_style",
+                "description": "Inherited text and component defaults for descendants."
+              },
+              "min_aspect": {
+                "$ref": "#/$defs/mg_number",
+                "description": "Minimum viewport width / height ratio, inclusive."
+              },
+              "max_aspect": {
+                "$ref": "#/$defs/mg_number",
+                "description": "Maximum viewport width / height ratio, inclusive."
+              }
+            },
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 64,
+          "description": "Apply matching viewport overrides in request order."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_fx": {
+      "type": "object",
+      "properties": {
+        "center": {
+          "$ref": "#/$defs/mg_pair",
+          "description": "Effect origin as [x,y] frame fractions."
+        },
+        "radius": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Radius in H units."
+        },
+        "mix": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Fraction of processed image to composite."
+        },
+        "twirl": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Rotation at the effect center in degrees."
+        },
+        "mesh": {
+          "type": "object",
+          "properties": {
+            "offsets": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/mg_pair"
+                },
+                "minItems": 2,
+                "maxItems": 32
+              },
+              "minItems": 2,
+              "maxItems": 32,
+              "description": "Grid of local [x,y] offsets in H units."
+            },
+            "to": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/mg_pair"
+                },
+                "minItems": 2,
+                "maxItems": 32
+              },
+              "minItems": 2,
+              "maxItems": 32,
+              "description": "Target offsets in H units with matching grid dimensions."
+            },
+            "progress": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Interpolation fraction between mesh grids."
+            }
+          },
+          "required": [
+            "offsets"
+          ],
+          "additionalProperties": false,
+          "description": "Warp using a rectangular grid of control points."
+        },
+        "displace": {
+          "type": "object",
+          "properties": {
+            "amount": {
+              "$ref": "#/$defs/mg_pair",
+              "description": "Horizontal and vertical displacement in H units."
+            },
+            "frequency": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Spatial frequency in cycles per H unit."
+            },
+            "speed": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Phase advance in cycles per second."
+            },
+            "layer": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Use an earlier sibling layer as the displacement map."
+            },
+            "channels": {
+              "enum": [
+                "rg",
+                "luma",
+                "alpha"
+              ],
+              "description": "Source channels for mapped displacement."
+            },
+            "seed": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Deterministic noise seed."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Warp using procedural noise or a layer map."
+        },
+        "wave": {
+          "type": "object",
+          "properties": {
+            "amount": {
+              "$ref": "#/$defs/mg_pair",
+              "description": "Horizontal and vertical displacement in H units."
+            },
+            "frequency": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Spatial frequency in cycles per H unit."
+            },
+            "speed": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Phase advance in cycles per second."
+            },
+            "phase": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Initial phase in cycles."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Apply an oscillating displacement."
+        },
+        "ripple": {
+          "type": "object",
+          "properties": {
+            "amount": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Radial displacement in H units."
+            },
+            "frequency": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Spatial frequency in cycles per H unit."
+            },
+            "speed": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Phase advance in cycles per second."
+            },
+            "phase": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Initial phase in cycles."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Apply a radial wave."
+        },
+        "lens": {
+          "type": "object",
+          "properties": {
+            "k1": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Quadratic radial distortion coefficient."
+            },
+            "k2": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Quartic radial distortion coefficient."
+            },
+            "tangential": {
+              "$ref": "#/$defs/mg_pair",
+              "description": "Tangential distortion coefficients [p1,p2]."
+            },
+            "chromatic": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Chromatic displacement in H units."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Radial and tangential lens distortion with color separation."
+        },
+        "bloom": {
+          "type": "object",
+          "properties": {
+            "threshold": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Brightness threshold for emissive pixels."
+            },
+            "strength": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Brightness multiplier for the emitted light."
+            },
+            "tint": {
+              "$ref": "#/$defs/mg_color",
+              "description": "Light tint in sRGB 0..255. White leaves every channel unchanged."
+            },
+            "radius": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Radius in H units."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Diffuse light from bright pixels."
+        },
+        "streak": {
+          "type": "object",
+          "properties": {
+            "threshold": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Brightness threshold for emissive pixels."
+            },
+            "strength": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Brightness multiplier for the emitted light."
+            },
+            "tint": {
+              "$ref": "#/$defs/mg_color",
+              "description": "Light tint in sRGB 0..255. White leaves every channel unchanged."
+            },
+            "length": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Streak length in H units."
+            },
+            "angle": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Streak direction in degrees."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Directional light from bright pixels."
+        },
+        "bokeh": {
+          "type": "object",
+          "properties": {
+            "radius": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Radius in H units."
+            },
+            "blades": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Aperture blade count, 0 for circular or 3 to 16."
+            },
+            "samples": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Aperture sample count, 5 to 128."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Defocus with a circular or polygonal aperture."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mg_layer": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Layer name for marks, anchors and earlier-sibling references."
+        },
+        "t0": {
+          "$ref": "#/$defs/mg_time",
+          "description": "Start in output seconds or a mark expression, inherits parent start."
+        },
+        "t1": {
+          "$ref": "#/$defs/mg_time",
+          "description": "End in output seconds or a mark expression, inherits parent end."
+        },
+        "at": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_number"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "$ref": "#/$defs/mg_track"
+            }
+          ],
+          "description": "Safe-area [x,y] fractions, position track or name.anchor."
+        },
+        "anchor": {
+          "$ref": "#/$defs/mg_pair",
+          "description": "Anchor as a fraction of the local rest box, omitted for groups."
+        },
+        "offset": {
+          "$ref": "#/$defs/mg_pair_track",
+          "description": "Local [x,y] displacement in H units, static or keyed."
+        },
+        "scale": {
+          "$ref": "#/$defs/mg_scale_track",
+          "description": "Isotropic multiplier or [x,y] multipliers, static or keyed."
+        },
+        "rotate": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Clockwise degrees, static or keyed."
+        },
+        "skew": {
+          "$ref": "#/$defs/mg_pair_track",
+          "description": "Shear angles [x,y] in degrees, static or keyed."
+        },
+        "opacity": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Opacity fraction clipped to 0..1, static or keyed."
+        },
+        "depth": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Camera parallax multiplier, default 1."
+        },
+        "path_follow": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Earlier sibling vector name."
+            },
+            "u": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Distance as a fraction of path length, static or keyed."
+            },
+            "orient": {
+              "$ref": "#/$defs/mg_boolean",
+              "description": "Rotate along the path tangent."
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "Follow a vector by arc length, mutually exclusive with at."
+        },
+        "shape": {
+          "$ref": "#/$defs/mg_shape",
+          "description": "Exactly one shape primitive in local H units."
+        },
+        "path": {
+          "$ref": "#/$defs/mg_path",
+          "description": "SVG d string or {d, rule} in local H units."
+        },
+        "fill": {
+          "$ref": "#/$defs/mg_fill",
+          "description": "Solid or keyed sRGB, linear or radial gradient, false or none."
+        },
+        "stroke": {
+          "$ref": "#/$defs/mg_stroke",
+          "description": "Path outline, caps, joins and dash pattern."
+        },
+        "trim": {
+          "$ref": "#/$defs/mg_trim",
+          "description": "Reveal by arc length using an end fraction or {start,end,offset}."
+        },
+        "morph": {
+          "type": "object",
+          "properties": {
+            "d": {
+              "type": "string",
+              "minLength": 1,
+              "description": "SVG path data in local H units, M L H V C S Q T A Z and lowercase."
+            },
+            "progress": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Interpolation fraction from original to target, static or keyed."
+            },
+            "via": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 0,
+              "maxItems": 15,
+              "description": "Intermediate SVG paths in interpolation order."
+            },
+            "align": {
+              "enum": [
+                "index",
+                "arc",
+                "nearest"
+              ],
+              "description": "Match path samples by index, arc length or nearest closed seam."
+            },
+            "reverse": {
+              "$ref": "#/$defs/mg_boolean",
+              "description": "Reverse each destination contour before index or arc alignment."
+            }
+          },
+          "required": [
+            "d"
+          ],
+          "additionalProperties": false,
+          "description": "Animate towards matching target contours by arc length."
+        },
+        "round_corners": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Path corner radius in local H units."
+        },
+        "offset_path": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Signed contour offset in local H units."
+        },
+        "repeat": {
+          "type": "object",
+          "properties": {
+            "count": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Instance count including the original, 1..512."
+            },
+            "offset": {
+              "$ref": "#/$defs/mg_pair",
+              "description": "Displacement per copy in local H units."
+            },
+            "scale": {
+              "$ref": "#/$defs/mg_scale",
+              "description": "Scale multiplier per copy."
+            },
+            "rotate": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Rotation per copy in degrees."
+            },
+            "opacity": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Opacity multiplier per copy."
+            }
+          },
+          "required": [
+            "count"
+          ],
+          "additionalProperties": false,
+          "description": "Repeat a vector with a constant transform between copies."
+        },
+        "text": {
+          "type": "string",
+          "description": "Text with paragraph breaks, or a prefix before a counter."
+        },
+        "font": {
+          "type": "string",
+          "minLength": 1,
+          "description": "OS font family name, no file path."
+        },
+        "weight": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "CSS weight 1..1000. The OS selects a face."
+        },
+        "size": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Em height as a fraction of output height, default 0.05."
+        },
+        "color": {
+          "$ref": "#/$defs/mg_color_track",
+          "description": "Text colour or vector fill override in sRGB, static or keyed."
+        },
+        "tracking": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Extra space between clusters in em, -0.5..2."
+        },
+        "max_width": {
+          "$ref": "#/$defs/mg_number",
+          "description": "Width limit as a fraction of safe width."
+        },
+        "max_lines": {
+          "$ref": "#/$defs/mg_integer",
+          "description": "Maximum displayed lines after wrapping."
+        },
+        "wrap": {
+          "description": "Paragraph wrapping algorithm. Values are balanced, greedy, none or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "balanced",
+                "greedy",
+                "none"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "break": {
+          "description": "Break at word boundaries or between any clusters. Values are word, any or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "word",
+                "any"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "align": {
+          "description": "Line alignment inside the block. Values are center, left, right or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "center",
+                "left",
+                "right"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "line_height": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Baseline pitch as a multiplier of em height."
+        },
+        "fit": {
+          "description": "Shrink to fit the block or retain the requested em size. Values are shrink, none or a $token.",
+          "oneOf": [
+            {
+              "enum": [
+                "shrink",
+                "none"
+              ]
+            },
+            {
+              "$ref": "#/$defs/mg_token"
+            }
+          ]
+        },
+        "no_break_before": {
+          "type": "string",
+          "description": "Characters that cannot begin a line."
+        },
+        "no_break_after": {
+          "type": "string",
+          "description": "Characters that cannot end a line."
+        },
+        "animate": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_animator"
+          },
+          "minItems": 0,
+          "maxItems": 16,
+          "description": "Cluster, word and line animators applied in order."
+        },
+        "counter": {
+          "type": "object",
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Initial number, default 0."
+            },
+            "to": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Final number."
+            },
+            "dur_s": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Elapsed duration in seconds."
+            },
+            "format": {
+              "type": "string",
+              "description": "Numeric placeholder with affixes, e.g. {:,.1}%."
+            },
+            "curve": {
+              "$ref": "#/$defs/mg_curve",
+              "description": "Counter interpolation curve."
+            }
+          },
+          "required": [
+            "to"
+          ],
+          "additionalProperties": false,
+          "description": "Count between fixed numeric endpoints in reserved glyph slots."
+        },
+        "highlight": {
+          "$ref": "#/$defs/mg_emphasis",
+          "description": "Draw a highlight band behind a range of text."
+        },
+        "underline": {
+          "$ref": "#/$defs/mg_emphasis",
+          "description": "Draw an underline below a range of text."
+        },
+        "scramble": {
+          "type": "object",
+          "properties": {
+            "dur_s": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Elapsed duration in seconds."
+            },
+            "charset": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Pool of replacement clusters, default A-Z and 0-9."
+            },
+            "seed": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Unsigned seed for deterministic variation."
+            }
+          },
+          "required": [
+            "seed"
+          ],
+          "additionalProperties": false,
+          "description": "Seeded glyph substitution revealing the original text left to right."
+        },
+        "group": {
+          "type": "object",
+          "properties": {
+            "layers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mg_layer"
+              },
+              "minItems": 1,
+              "maxItems": 2048,
+              "description": "Child layers drawn in request order."
+            },
+            "combine": {
+              "enum": [
+                "union",
+                "intersect",
+                "subtract",
+                "xor"
+              ],
+              "description": "Combine child alpha coverage in request order."
+            },
+            "style": {
+              "$ref": "#/$defs/mg_group_style",
+              "description": "Inherited text and component defaults for descendants."
+            },
+            "layout": {
+              "$ref": "#/$defs/mg_layout",
+              "description": "Arrange child layers by measured bounds."
+            }
+          },
+          "required": [
+            "layers"
+          ],
+          "additionalProperties": false,
+          "description": "Nested layers sharing transforms, masks, time and opacity."
+        },
+        "use": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Component name in ui.defs."
+        },
+        "with": {
+          "type": "object",
+          "additionalProperties": {
+            "description": "Free-form value, type checked where substituted."
+          },
+          "description": "Named arguments for the component in use."
+        },
+        "svg": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Local SVG file with supported vector elements."
+        },
+        "image": {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Image file path, maximum 64 MiB."
+            },
+            "w": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Width as a fraction of frame height (H)."
+            },
+            "h": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Height as a fraction of frame height (H)."
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "additionalProperties": false,
+          "description": "Raster image, defaults to the original aspect ratio."
+        },
+        "chart": {
+          "$ref": "#/$defs/mg_chart",
+          "description": "Data chart with value labels, growth and named point anchors."
+        },
+        "flow": {
+          "$ref": "#/$defs/mg_flow",
+          "description": "Directed diagram with node anchors."
+        },
+        "timing": {
+          "$ref": "#/$defs/mg_timing",
+          "description": "Digital timing diagram with rising-edge anchors and marks."
+        },
+        "gate": {
+          "$ref": "#/$defs/mg_gate",
+          "description": "Logic symbol with named input and output pins."
+        },
+        "truth_table": {
+          "$ref": "#/$defs/mg_truth_table",
+          "description": "Truth table from a logic expression or explicit rows."
+        },
+        "icon": {
+          "$ref": "#/$defs/mg_icon",
+          "description": "Built-in vector icon by name or a styled {kind,...} object."
+        },
+        "mockup": {
+          "$ref": "#/$defs/mg_mockup",
+          "description": "UI device, control or card with optional screen content."
+        },
+        "mask": {
+          "$ref": "#/$defs/mg_mask",
+          "description": "Layer-local shape or path mask."
+        },
+        "matte": {
+          "type": "object",
+          "properties": {
+            "layer": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Name of an earlier sibling, consumed as the matte."
+            },
+            "mode": {
+              "enum": [
+                "alpha",
+                "alpha_inv",
+                "luma",
+                "luma_inv"
+              ],
+              "description": "Alpha or luminance coverage, optionally inverted."
+            }
+          },
+          "required": [
+            "layer"
+          ],
+          "additionalProperties": false,
+          "description": "Use another layer as an alpha or luminance matte."
+        },
+        "blend": {
+          "enum": [
+            "normal",
+            "multiply",
+            "screen",
+            "add",
+            "overlay",
+            "soft_light",
+            "hard_light",
+            "darken",
+            "lighten",
+            "difference",
+            "exclusion"
+          ],
+          "description": "Layer blend mode over the current sRGB composite."
+        },
+        "motion_blur": {
+          "$ref": "#/$defs/mg_shutter",
+          "description": "Temporal supersampling for moving layers."
+        },
+        "transition": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "wipe",
+                "iris",
+                "push",
+                "whip",
+                "zoom",
+                "fade"
+              ],
+              "description": "Reveal or exit style."
+            },
+            "dir": {
+              "enum": [
+                "right",
+                "left",
+                "up",
+                "down"
+              ],
+              "description": "Movement direction on screen."
+            },
+            "dur_s": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Transition duration in seconds, default 0.4."
+            },
+            "progress": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Explicit progress fraction 0..1 overrides dur_s."
+            },
+            "exit": {
+              "$ref": "#/$defs/mg_boolean",
+              "description": "Run as an exit instead of an entrance."
+            }
+          },
+          "additionalProperties": false,
+          "description": "In-shot transition, optionally driven by a progress track."
+        },
+        "shadow": {
+          "$ref": "#/$defs/mg_shadow",
+          "description": "Blurred silhouette behind this layer, black by default."
+        },
+        "glow": {
+          "$ref": "#/$defs/mg_shadow",
+          "description": "Light halo behind this layer, white by default."
+        },
+        "texture": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "dots",
+                "grid",
+                "lines"
+              ],
+              "description": "Pattern over the layer."
+            },
+            "pitch": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Pattern spacing in screen H units."
+            },
+            "strength": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Pattern intensity fraction in 0..1."
+            },
+            "seed": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Unsigned seed for deterministic variation."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Procedural screen pattern and grain seed."
+        },
+        "grain": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Noise strength fraction, static or keyed."
+        },
+        "blur": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Layer blur radius in H units, static or keyed."
+        },
+        "audio_react": {
+          "type": "object",
+          "properties": {
+            "prop": {
+              "enum": [
+                "scale",
+                "opacity",
+                "rotate",
+                "y",
+                "blur"
+              ],
+              "description": "Property driven by the audio RMS."
+            },
+            "gain": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Signed response multiplier, -100..100."
+            },
+            "band": {
+              "enum": [
+                "rms",
+                "bass",
+                "mid",
+                "treble"
+              ],
+              "description": "RMS amplitude source, full spectrum by default."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Bind a property to the audio in ui.speech.audio."
+        },
+        "z": {
+          "$ref": "#/$defs/mg_scalar_track",
+          "description": "Root layer depth in H units, positive away from the camera."
+        },
+        "echo": {
+          "type": "object",
+          "properties": {
+            "count": {
+              "$ref": "#/$defs/mg_integer",
+              "description": "Previous samples to composite, 0 to 16."
+            },
+            "delay_s": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Seconds between adjacent samples."
+            },
+            "decay": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Opacity multiplier per sample."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Delayed layer copies with exponential opacity falloff."
+        },
+        "text_path": {
+          "type": "object",
+          "properties": {
+            "d": {
+              "type": "string",
+              "minLength": 1,
+              "description": "One continuous SVG contour in local H units."
+            },
+            "start": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Anchor position as a fraction of arc length, default 0.5."
+            },
+            "orient": {
+              "$ref": "#/$defs/mg_boolean",
+              "description": "Rotate each cluster to follow the local tangent."
+            },
+            "reverse": {
+              "$ref": "#/$defs/mg_boolean",
+              "description": "Traverse the contour from the opposite end."
+            }
+          },
+          "required": [
+            "d"
+          ],
+          "additionalProperties": false,
+          "description": "Place grapheme clusters along a local path."
+        },
+        "fx": {
+          "$ref": "#/$defs/mg_fx",
+          "description": "Post-process layer pixels with distortion, lens and light effects."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "shape"
+          ]
+        },
+        {
+          "required": [
+            "path"
+          ]
+        },
+        {
+          "required": [
+            "text"
+          ]
+        },
+        {
+          "required": [
+            "group"
+          ]
+        },
+        {
+          "required": [
+            "use"
+          ]
+        },
+        {
+          "required": [
+            "svg"
+          ]
+        },
+        {
+          "required": [
+            "image"
+          ]
+        },
+        {
+          "required": [
+            "chart"
+          ]
+        },
+        {
+          "required": [
+            "flow"
+          ]
+        },
+        {
+          "required": [
+            "timing"
+          ]
+        },
+        {
+          "required": [
+            "gate"
+          ]
+        },
+        {
+          "required": [
+            "truth_table"
+          ]
+        },
+        {
+          "required": [
+            "icon"
+          ]
+        },
+        {
+          "required": [
+            "mockup"
+          ]
+        }
+      ],
+      "additionalProperties": false,
+      "description": "One motion graphics layer. Supply exactly one content kind. Numeric tracks take a value or {keys:[{t,v,curve}],loop}. Positions and sizes use H units unless stated. $token and $family.token resolve from ui.style.tokens. Use $$ for a literal leading dollar."
+    },
     "ui": {
       "type": "object",
-      "description": "Text drawn on the final picture: texts, subtitles and cards (title, lines and buttons in rows and columns). Laid out once through the OS text path (result.ui.backend) and composited over the final 8-bit frame after chapters, in the order texts, subtitles, cards (each in request order); on a transparent output the ui coverage is written to the alpha. Units: size and card lengths in H-units = fraction of the output height; outline, shadow and box lengths in em = multiplier of the text px size; at/anchor as fractions. Latin, Hangul and CJK draw as given; scripts that need shaping (Arabic, Hebrew, Indic, Tibetan, Myanmar, Khmer and others) draw unshaped left to right and are reported in adjusted (needs_shaping); chars the face lacks draw as its default glyph (adjusted glyph_missing, result.ui missing). Each drawn element keeps a premultiplied layer of its box (8 B/px, 12 with reveal) out of the job memory budget; past it the request fails naming the element. Measured per element in result.ui.",
+      "description": "Motion graphics layers, then texts, subtitles and cards. See ui.report for sampled layer facts. Text, subtitle and card elements are laid out once through the OS text path (result.ui.backend) and composited over the final 8-bit frame after chapters, in the order texts, subtitles, cards (each in request order); on a transparent output the ui coverage is written to the alpha. Units: size and card lengths in H-units = fraction of the output height; outline, shadow and box lengths in em = multiplier of the text px size; at/anchor as fractions. Latin, Hangul and CJK draw as given; scripts that need shaping (Arabic, Hebrew, Indic, Tibetan, Myanmar, Khmer and others) draw unshaped left to right and are reported in adjusted (needs_shaping); chars the face lacks draw as its default glyph (adjusted glyph_missing, result.ui missing). Each drawn element keeps a premultiplied layer of its box (8 B/px, 12 with reveal) out of the job memory budget; past it the request fails naming the element. Measured per element in result.ui.",
       "properties": {
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_layer"
+          },
+          "minItems": 1,
+          "maxItems": 2048,
+          "description": "Motion graphics layers, drawn before texts, subtitles and cards. H = output height. Choose one content kind per layer and use ui.report to inspect values in a dry-run."
+        },
+        "defs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/mg_component"
+          },
+          "description": "Named components with typed params and reusable layers."
+        },
+        "camera": {
+          "type": "object",
+          "properties": {
+            "pan": {
+              "$ref": "#/$defs/mg_pair_track",
+              "description": "Camera [x,y] shift in local H units, static or keyed."
+            },
+            "zoom": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Zoom multiplier, static or keyed."
+            },
+            "rotate": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Camera angle in degrees, static or keyed."
+            },
+            "focal": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Focal length in H units for perspective projection."
+            },
+            "dolly": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Camera displacement along the depth axis in H units."
+            },
+            "focus": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Depth in H units at which layers are in focus."
+            },
+            "aperture": {
+              "$ref": "#/$defs/mg_scalar_track",
+              "description": "Lens aperture in H units for depth blur."
+            },
+            "track": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Name of an independent root at depth 1 to follow."
+            },
+            "lag_s": {
+              "$ref": "#/$defs/mg_number",
+              "description": "Camera follow delay in seconds, 0..60."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Pan, zoom, rotation, perspective and focus for root layers."
+        },
+        "speech": {
+          "type": "object",
+          "properties": {
+            "words_file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Local JSON [{w,t0,t1}], SRT or WebVTT timing file, seconds."
+            },
+            "audio": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Local audio for 10 ms RMS and pause analysis, up to 600 seconds."
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Transcript for pause-based timing estimates without words_file."
+            },
+            "keywords": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Mark aliases to exact words with optional #n occurrence, starting at 1."
+            },
+            "syllables": {
+              "type": "boolean",
+              "description": "Estimate cluster times within words and define s1, s2 and later marks."
+            },
+            "syllables_file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Timed syllables in JSON, SRT or VTT for explicit s1, s2 and later marks."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Word and syllable marks, aliases or 10 ms audio energy bands."
+        },
+        "report": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "sync",
+              "layout",
+              "motion",
+              "read",
+              "style",
+              "expanded",
+              "sheet",
+              "audio",
+              "exposure",
+              "kinematics",
+              "palette",
+              "effects"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 12,
+          "description": "Measure selected facts in one shot. Exposure reports visible alpha and contrast, palette measures colour and edges, kinematics gives derivatives through jerk, effects lists optical settings per frame. Exposure, palette and sheet require rendering. Read each table using its cols."
+        },
+        "report_at": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mg_time"
+          },
+          "minItems": 1,
+          "description": "Output seconds or marks at which to sample layer facts."
+        },
         "safe": {
           "title": "Safe-area margin, fraction of frame side",
           "type": "number",
@@ -16487,6 +19667,20 @@
           "type": "object",
           "description": "Text style every element inherits; an element's own keys (and a card node's) replace these.",
           "properties": {
+            "tokens": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": {
+                  "description": "Free-form value, type checked where substituted."
+                }
+              },
+              "description": "Token families referenced as $name or $family.name in layers."
+            },
+            "motion_blur": {
+              "$ref": "#/$defs/mg_shutter",
+              "description": "Default temporal sampling for layers."
+            },
             "font": {
               "title": "OS font family name for text",
               "type": "string",
@@ -16638,6 +19832,43 @@
             }
           },
           "additionalProperties": false
+        },
+        "measure": {
+          "type": "object",
+          "properties": {
+            "layers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "maxItems": 16,
+              "description": "Unique layer names or paths to measure, up to 16."
+            },
+            "start_frame": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "First output frame to measure, zero based."
+            },
+            "stride_frames": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Interval between measured output frames."
+            },
+            "frames": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "minItems": 1,
+              "maxItems": 256,
+              "description": "Zero-based frames instead of start_frame and stride_frames."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Select layers and output frames for sampled measurements."
         }
       },
       "additionalProperties": false
@@ -17608,10 +20839,201 @@
       },
       "additionalProperties": false
     },
+    "result_mg_table": {
+      "type": "object",
+      "description": "Sample or request order. Null if unmeasured.",
+      "properties": {
+        "cols": {
+          "type": "array",
+          "description": "Column names.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rows": {
+          "type": "array",
+          "description": "Up to 256 rows.",
+          "items": {
+            "type": "array",
+            "items": {
+              "description": "Free-form cell by column."
+            }
+          }
+        }
+      }
+    },
     "result_ui": {
       "type": "object",
-      "description": "Per element measurements (numbers only; a pass column only with ui.thresholds). Present when the shot has ui or chapters.",
+      "description": "Element facts and ui.report tables. Layer bounds precede occlusion.",
       "properties": {
+        "sampling": {
+          "type": "object",
+          "description": "Measurement scope.",
+          "properties": {
+            "from_s": {
+              "type": "number",
+              "description": "Output start in seconds."
+            },
+            "through_s": {
+              "type": "number",
+              "description": "Last frame in seconds."
+            },
+            "stride_frames": {
+              "type": "integer",
+              "description": "Frame stride."
+            },
+            "layout_s": {
+              "type": "array",
+              "description": "Layout times in seconds.",
+              "items": {
+                "type": "number"
+              }
+            },
+            "geometry": {
+              "type": "string",
+              "description": "Bounds basis."
+            }
+          }
+        },
+        "sync": {
+          "type": "object",
+          "description": "Start, mark, delta (ms), source, end and visibility.",
+          "properties": {
+            "cols": {
+              "type": "array",
+              "description": "Column names.",
+              "items": {
+                "type": "string"
+              }
+            },
+            "rows": {
+              "type": "array",
+              "description": "Up to 256 rows.",
+              "items": {
+                "type": "array",
+                "items": {
+                  "description": "Free-form cell by column."
+                }
+              }
+            },
+            "words": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Word times, aliases and start ref counts."
+            }
+          }
+        },
+        "layout": {
+          "type": "object",
+          "description": "Placement at sample times.",
+          "properties": {
+            "boxes": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Screen bounds (px) and net opacity."
+            },
+            "overlaps": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Intersection (px) and both box fractions."
+            },
+            "gaps": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Nearest gap in frame heights."
+            },
+            "safe": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Safe-edge overflow in px."
+            },
+            "anchors": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Named anchors in screen px."
+            },
+            "camera": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Pan (H), zoom, rotation (degrees)."
+            }
+          }
+        },
+        "motion": {
+          "type": "object",
+          "description": "Animation timing.",
+          "properties": {
+            "tracks": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Axis range, peak speed, overshoot, end jump, settling."
+            },
+            "busy": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Concurrent layer spans and IDs."
+            },
+            "stagger": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Unit count, timing and order."
+            },
+            "paths": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "Length and local bounds (H)."
+            }
+          }
+        },
+        "read": {
+          "$ref": "#/$defs/result_mg_table",
+          "description": "Counts, still time, contrast, layout and ink."
+        },
+        "style": {
+          "$ref": "#/$defs/result_mg_table",
+          "description": "Paths, tokens and resolved values."
+        },
+        "expanded": {
+          "$ref": "#/$defs/result_mg_table",
+          "description": "Internal rows in main column order."
+        },
+        "audio": {
+          "type": "object",
+          "description": "Energy and pauses in ui.speech.audio.",
+          "properties": {
+            "duration_s": {
+              "type": "number",
+              "description": "Decoded seconds."
+            },
+            "hop_s": {
+              "type": "number",
+              "description": "RMS window in seconds."
+            },
+            "peak_rms": {
+              "type": "number",
+              "description": "Peak window RMS."
+            },
+            "threshold_rms": {
+              "type": "number",
+              "description": "Pause threshold."
+            },
+            "pause_min_s": {
+              "type": "number",
+              "description": "Minimum pause in seconds."
+            },
+            "pauses": {
+              "type": "array",
+              "description": "Pauses (seconds) including both ends.",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
+            "speech_spans": {
+              "type": "integer",
+              "description": "Spans between pauses."
+            },
+            "phrases": {
+              "type": "integer",
+              "description": "Phrases used for estimated timing."
+            },
+            "samples": {
+              "$ref": "#/$defs/result_mg_table",
+              "description": "10 ms RMS, null beyond audio."
+            }
+          }
+        },
         "backend": {
           "type": "string",
           "description": "Text path: gdi, coretext, or boxes (placeholder boxes, no font: widths and missing are not real)."
@@ -17621,7 +21043,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Row columns: id, t, box, px, lines, over, clip, contrast, bg_contrast, cps, missing, hits, subject, then pass with ui.thresholds."
+          "description": "Row columns are id, t, box, px, lines, over, clip, contrast, bg_contrast, cps, missing, hits and subject. ui.thresholds adds pass for legacy elements. Motion graphics append name and kind to all rows."
         },
         "rows": {
           "type": "array",
@@ -17631,7 +21053,7 @@
               "description": "One cell, free-form: its meaning is its column's."
             }
           },
-          "description": "One row per chapter (chapters.<i>: box, over, clip, missing), text (ui.texts.<i>), subtitle line (ui.subtitles.lines|file|from.<i>) and card node that draws (ui.cards.<i>[.row|col.<j>...]). id; t = [t0, t1] output seconds (t1 = the output end when open); box = painted extent [x0, y0, x1, y1) in output px (outline, shadow and box included); px = drawn em height in px (after shrink); lines = the wrapped lines when more than one; over = px past the safe area [left, top, right, bottom] (null inside; a 5th value = lines dropped by max_lines); clip = px past the frame, same order; contrast = 10th percentile WCAG ratio (1..21) of the fill against the pixels right under it (ui layers below included: its own outline, shadow, box), over the frames where it is fully faded in; bg_contrast = the same against the picture before any ui; cps = non-space clusters (label included) per second of t1 - t0; missing = chars the face has no glyph for; hits = ids of other elements whose boxes overlap it while both show (a node's own ancestors and descendants excluded); subject = the largest fraction of the box covered by actor screen boxes over its frames (8x8 samples), null when never covered; pass = false when contrast < contrast_min, cps > cps_max or the largest over value > over_px_max (unmeasured values never fail). contrast and bg_contrast are null when no RGB frame painted it fully faded in."
+          "description": "Motion graphics rows use request paths, first and last sampled seconds, union bounds in px, line counts and sampled overlaps. For legacy elements the following rules apply. One row per chapter (chapters.<i>: box, over, clip, missing), text (ui.texts.<i>), subtitle line (ui.subtitles.lines|file|from.<i>) and card node that draws (ui.cards.<i>[.row|col.<j>...]). id; t = [t0, t1] output seconds (t1 = the output end when open); box = painted extent [x0, y0, x1, y1) in output px (outline, shadow and box included); px = drawn em height in px (after shrink); lines = the wrapped lines when more than one; over = px past the safe area [left, top, right, bottom] (null inside; a 5th value = lines dropped by max_lines); clip = px past the frame, same order; contrast = 10th percentile WCAG ratio (1..21) of the fill against the pixels right under it (ui layers below included: its own outline, shadow, box), over the frames where it is fully faded in; bg_contrast = the same against the picture before any ui; cps = non-space clusters (label included) per second of t1 - t0; missing = chars the face has no glyph for; hits = ids of other elements whose boxes overlap it while both show (a node's own ancestors and descendants excluded); subject = the largest fraction of the box covered by actor screen boxes over its frames (8x8 samples), null when never covered; pass = false when contrast < contrast_min, cps > cps_max or the largest over value > over_px_max (unmeasured values never fail). contrast and bg_contrast are null when no RGB frame painted it fully faded in."
         }
       }
     },
@@ -19839,6 +23261,25 @@
       ],
       "additionalProperties": false
     },
+    "vfx_combustion": {
+      "type": "object",
+      "description": "GPU 3D combustion with fuel, heat, soot and buoyant flow. Requires an RGB pass and PBR. Up to three seconds of cooling after t1.",
+      "additionalProperties": false,
+      "required": ["pos"],
+      "properties": {
+        "pos": {"type": "array", "description": "World XYZ in metres at the base of the plume.", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -10000000, "maximum": 10000000}},
+        "width": {"type": "number", "description": "Box width and depth in metres (height = 2 x width).", "minimum": 0.01, "maximum": 1000, "default": 2},
+        "resolution": {"type": "integer", "description": "Grid cells across X and Z (Y = 2 x resolution).", "minimum": 32, "maximum": 128, "default": 64},
+        "steps": {"type": "integer", "description": "Ray samples across the visible volume. Default twice resolution.", "minimum": 32, "maximum": 384},
+        "t0": {"type": "number", "description": "Fuel starts at this world second.", "x-time": "s:world", "minimum": 0, "default": 0},
+        "t1": {"type": "number", "description": "Fuel ends at this world second. Default t0 + 2, at most 60 s after t0.", "x-time": "s:world", "minimum": 0},
+        "fuel": {"type": "number", "description": "Fuel feed multiplier. Zero disables the plume.", "minimum": 0, "maximum": 4, "default": 1},
+        "smoke": {"type": "number", "description": "Soot production multiplier. Zero leaves only the flame.", "minimum": 0, "maximum": 8, "default": 1},
+        "wind": {"type": "array", "description": "World velocity in metres per second, XYZ. Default still air.", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -100, "maximum": 100}},
+        "turbulence": {"type": "number", "description": "Vortex forcing multiplier. Zero gives a smooth plume.", "minimum": 0, "maximum": 3, "default": 1},
+        "light": {"type": "number", "description": "Diffuse spill on opaque surfaces from the simulated reaction. Zero disables spill.", "minimum": 0, "maximum": 20, "default": 1}
+      }
+    },
     "vfx_fluid_2d": {
       "type": "object",
       "description": "2D ink fluid on the XZ floor sheet at floor_y. Stepped on the actor clock (time_scale_keys) from frame 0 even when start_frame is later, so a render from start_frame shows what a render from 0 shows at the same frame. Frame 0 takes one step of 1/max(fps, 30) s; each later frame takes substeps steps of min(frame time, max_frame_dt) / substeps, so the result depends on fps. vel_n, gas_n and rows have no upper bound: the job fails naming the MB needed and left when the grids exceed the --mem-mb working memory estimate.",
@@ -20800,6 +24241,7 @@
       ],
       "type": "object",
       "properties": {
+        "soft_depth": {"type": "number", "description": "Fade against opaque scene depth over this many metres. Zero disables fading.", "minimum": 0, "default": 0},
         "mark": {
           "title": "Name for <mark> and <mark>:end time refs",
           "type": "string",
@@ -21598,6 +25040,8 @@
               "type": "number",
               "minimum": 0
             },
+            "scatter": {"type": "number", "description": "Air scattering from this emitter on CPU and GPU, 0 disables scattering.", "minimum": 0, "maximum": 2, "default": 0},
+            "reference_energy": {"type": "number", "description": "For follow=emission, fixed divisor for sum(luma * alpha * radius^2). Omit to normalize by the peak of the rendered range.", "exclusiveMinimum": 0},
             "range": {
               "description": "Falloff range in metres, default 5.",
               "type": "number",
@@ -21795,7 +25239,7 @@
           "maximum": 1
         },
         "soft_depth": {
-          "description": "Distance (m) over which sprites fade into the surface behind; 0 = hard edge.",
+          "description": "Fade distance in metres for sprites and their trails against opaque surfaces. Zero gives a hard edge.",
           "type": "number",
           "minimum": 0
         },
@@ -22199,7 +25643,7 @@
         },
         "t0": {
           "title": "Start time, output seconds",
-          "x-time": "s:world",
+          "x-time": "s:output",
           "description": "Start in output seconds: the effect starts on output frame round(t0 x fps); time_scale_keys do not move it (vfx_particles t0 is world seconds).",
           "type": "number",
           "minimum": 0
@@ -28163,6 +31607,41 @@
         }
       },
       "additionalProperties": false
+    },
+    "result_shell": {
+      "type": "object",
+      "description": "Shell diagnostic grid, resolved parameters and measured or estimated coverage.",
+      "properties": {
+        "op": {"const": "shell", "description": "Operation name."},
+        "renderer_used": {"type": "string", "description": "Renderer that produced the grid."},
+        "mode": {"type": "string", "description": "Quality mode used."},
+        "preset": {"type": ["string", "null"], "description": "Selected preset, null when absent."},
+        "grid_image": {"type": "string", "description": "Path of the diagnostic PNG."},
+        "resolved_params": {"type": "object", "description": "Evaluated layer count, length, density, shaping, flow, gravity, colour and mask settings."},
+        "mask_summary": {"type": "object", "description": "UV presence, active mask area ratio and excluded vertex ratio."},
+        "advisory_metrics": {
+          "type": "object",
+          "description": "Geometry counts, mask ratios and shell diagnostics.",
+          "properties": {
+            "layer_step_world": {"type": "number", "description": "Spacing between layers in world units."},
+            "layer_step_px_est": {"type": "number", "description": "Estimated layer spacing in pixels."},
+            "stratification_risk_index": {"type": "number", "description": "Layer separation risk index."},
+            "stratification_risk_band": {"type": "string", "description": "Risk band derived from the index."},
+            "active_mask_area_ratio": {"type": "number", "description": "Share of active mask area."},
+            "excluded_vertex_ratio": {"type": "number", "description": "Share of vertices excluded by the mask."},
+            "overdraw_factor_est": {"type": "number", "description": "Estimated overdraw multiplier."},
+            "silhouette_expansion_ratio": {"type": "number", "description": "Relative change in silhouette coverage."},
+            "base_silhouette_px": {"type": "integer", "description": "Base silhouette pixel count."},
+            "shell_silhouette_px": {"type": "integer", "description": "Shell silhouette pixel count."},
+            "vertex_count": {"type": "integer", "description": "Input vertex count."},
+            "triangle_count": {"type": "integer", "description": "Input triangle count."},
+            "instanced_draw_calls": {"type": "integer", "description": "Instanced draw count reported for the grid."}
+          }
+        },
+        "advisory_notes": {"type": "array", "items": {"type": "string"}, "description": "Diagnostic notes."},
+        "export": {"type": "object", "description": "Export report when an export path was requested."},
+        "cost": {"type": "object", "description": "Shell triangle draws and timing."}
+      }
     },
     "op_shell": {
       "type": "object",

@@ -408,7 +408,7 @@ mod win {
         QUERY.get_or_init(|| Mutex::new(Gpu::open()));
     }
     /// `None` while the counter is still opening: a sample never waits for it.
-    pub fn gpu_sample(children: &[(OwnedHandle, String)]) -> Option<usize> {
+    pub fn gpu_sample(children: &[(OwnedHandle, Option<String>)]) -> Option<usize> {
         let Some(query) = QUERY.get() else {
             static OPENING: std::sync::Once = std::sync::Once::new();
             OPENING.call_once(|| {
@@ -442,7 +442,7 @@ mod win {
                 })
             }
         }
-        fn read(&self, children: &[(OwnedHandle, String)]) -> Option<usize> {
+        fn read(&self, children: &[(OwnedHandle, Option<String>)]) -> Option<usize> {
             unsafe {
                 if PdhCollectQueryData(self.query) != 0 {
                     return None;
@@ -480,7 +480,9 @@ mod win {
                     }
                     let name = String::from_utf16_lossy(std::slice::from_raw_parts(i.name, n));
                     if name.starts_with(&self.prefix)
-                        || children.iter().any(|(_, p)| name.starts_with(p))
+                        || children
+                            .iter()
+                            .any(|(_, p)| p.as_ref().is_some_and(|prefix| name.starts_with(prefix)))
                     {
                         if i.value.status > 1 {
                             return None;
@@ -590,7 +592,8 @@ pub use unix::{init, job_cpu_cap, trim_working_set};
 pub use win::{init, job_cpu_cap, trim_working_set, warm_gpu_counter};
 
 #[cfg(windows)]
-type ChildMeters = Arc<Mutex<Vec<(OwnedHandle, String)>>>;
+// CPU-only encoders still count toward memory and CPU usage but have no GPU counter prefix.
+type ChildMeters = Arc<Mutex<Vec<(OwnedHandle, Option<String>)>>>;
 #[cfg(unix)]
 type ChildMeters = Arc<Mutex<Vec<u32>>>;
 
@@ -837,6 +840,12 @@ pub fn begin(full: bool) {
     sample_meter()
 }
 pub fn encoder(child: &std::process::Child) -> R<()> {
+    track_child(child, true)
+}
+
+pub(crate) fn track_child(child: &std::process::Child, may_use_gpu: bool) -> R<()> {
+    #[cfg(unix)]
+    let _ = may_use_gpu;
     if let Some(c) = context() {
         let mut children = c.children.lock().unwrap();
         check_canceled()?;
@@ -857,7 +866,7 @@ pub fn encoder(child: &std::process::Child) -> R<()> {
         #[cfg(windows)]
         m.lock().unwrap().push((
             child.as_handle().try_clone_to_owned()?,
-            format!("pid_{}_", child.id()),
+            may_use_gpu.then(|| format!("pid_{}_", child.id())),
         ));
         #[cfg(unix)]
         m.lock().unwrap().push(child.id());
@@ -920,7 +929,7 @@ fn sample(m: &mut Meter, last: bool) {
         }
         if m.gpu {
             let children = m.children.lock().unwrap();
-            if m.gpu_active || force_gpu_sample() || !children.is_empty() {
+            if m.gpu_active || force_gpu_sample() || children.iter().any(|(_, p)| p.is_some()) {
                 m.gpu_peak = m.gpu_peak.active(win::gpu_sample(&children));
             } else if m.gpu_peak == GpuPeak::Unsampled {
                 m.gpu_peak = GpuPeak::Idle;

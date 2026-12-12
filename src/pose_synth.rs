@@ -309,7 +309,7 @@ pub fn synthesize(
             "keyposes frames {n}: need at least 2 frames and more than the last key frame {max_kf}"
         ));
     }
-    crate::clip_edit::pose_budget(n as f64 - 1., m, j)?;
+    crate::clip_edit::pose_budget(n as f64 - 1., m)?;
 
     let root_id = body.legacy_root(m);
     let (lateral, forward) = body.legacy_axes();

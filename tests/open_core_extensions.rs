@@ -269,6 +269,65 @@ impl CustomOpHandler for MockAddinOp {
     }
 }
 
+#[test]
+fn discovery_lists_overrides_once_in_the_dispatch_domain() {
+    use formframe::discovery::{describe_domain, domain, index, template};
+
+    let base = index().unwrap()["total_ops"].u().unwrap();
+    let mut reg = ExtensionRegistry::new();
+    reg.register_op(MockAddinOp("shot"))
+        .register_op(MockAddinOp("inspect"))
+        .register_op(MockAddinOp("mock-pro-sim"))
+        .register_op(MockOp {
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+    with_test_registry(reg, || {
+        let idx = index().unwrap();
+        let templates = template(None, false).unwrap();
+        let job = template(Some("mock-pro-sim"), true).unwrap();
+        assert!(job["starfield"].obj().is_ok());
+        formframe::validate::request(&job).unwrap();
+        let mut listed = 0;
+        for d in idx["domains"].items().unwrap() {
+            let id = d["id"].s().unwrap();
+            let names = d["ops"].items().unwrap();
+            listed += names.len();
+            let card = domain(id).unwrap();
+            let schema = describe_domain(id, false).unwrap();
+            assert_eq!(templates["ops_by_domain"][id], d["ops"]);
+            assert_eq!(
+                arr(card["ops"]
+                    .items()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["op"].clone())),
+                d["ops"]
+            );
+            assert_eq!(
+                arr(schema["oneOf"]
+                    .items()
+                    .unwrap()
+                    .iter()
+                    .map(|row| st(row["$ref"]
+                        .s()
+                        .unwrap()
+                        .strip_prefix("#/$defs/op_")
+                        .unwrap()))),
+                d["ops"]
+            );
+            for op in ["shot", "inspect", "mock-pro-sim"] {
+                assert_eq!(
+                    names.iter().filter(|name| name.s().unwrap() == op).count(),
+                    usize::from(id == "lookdev"),
+                    "{op} in {id}"
+                );
+            }
+        }
+        assert_eq!(listed, base + 1);
+        assert_eq!(idx["total_ops"].u().unwrap(), listed);
+    });
+}
+
 struct MockAddinField(&'static str);
 impl PhysicsStepHook for MockAddinField {
     fn name(&self) -> &str {
@@ -856,6 +915,77 @@ impl RenderPassHook for CtxHook {
         Ok((job["mock_ctx"] != formframe::J::Null)
             .then(|| Box::new(CtxPass(self.0.clone())) as Box<dyn PreparedRenderShot>))
     }
+}
+
+#[test]
+fn contact_impulses_move_skinned_vertices_and_the_exported_actor() {
+    struct Anchors;
+    impl PhysicsStepHook for Anchors {
+        fn name(&self) -> &str {
+            "anchors"
+        }
+        fn anchors_only(&self) -> bool {
+            true
+        }
+        fn step(
+            &self,
+            _: &formframe::J,
+            _: &PhysicsFrameSample,
+            _: &[PhysicsActorState<'_>],
+        ) -> R<PhysicsStepResult> {
+            panic!("anchor providers must skip the skinning pass")
+        }
+    }
+    struct Contact;
+    impl PhysicsStepHook for Contact {
+        fn name(&self) -> &str {
+            "contact"
+        }
+        fn mass_kg(&self, _: usize) -> f64 {
+            2.
+        }
+        fn step(
+            &self,
+            _: &formframe::J,
+            sample: &PhysicsFrameSample,
+            actors: &[PhysicsActorState<'_>],
+        ) -> R<PhysicsStepResult> {
+            let actor = &actors[0];
+            assert!(!actor.world_verts.is_empty());
+            assert_eq!(actor.rest_verts.len(), actor.world_verts.len());
+            let dx = actor.world_verts[0].0 - actor.rest_verts[0].0;
+            assert!((dx - actor.root_transform.1.0).abs() < 1e-7);
+            Ok(PhysicsStepResult {
+                actor_impulses: if sample.frame == 0 {
+                    vec![(0, formframe::V(4., 0., 0.))]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            })
+        }
+    }
+    let tmp = make_temp_dir("coupled_impulse");
+    let glb = tmp.join("rig.glb");
+    let track = tmp.join("motion.json");
+    write_minimal_rig_glb(&glb);
+    let mut reg = ExtensionRegistry::new();
+    reg.register_physics(Anchors);
+    reg.register_physics(Contact);
+    let mut job = parse(br#"{"op":"shot","dry_run":true,"format":"png_seq","width":32,"height":32,"start_frame":0,"end_frame":12,"fps":24,"time_scale_keys":[{"t":0,"scale":0.5}],"camera":{"pos":[0,1,8],"target":[0,1,0]},"actors":[{"label":"piece"}]}"#).unwrap();
+    let path = |p: &Path| st(&p.to_string_lossy().replace('\\', "/"));
+    job["output"] = path(&tmp.join("frames"));
+    job["trajectory_out"] = path(&track);
+    if let formframe::J::Arr(actors) = &mut job["actors"] {
+        actors[0]["model"] = path(&glb);
+    }
+    with_test_registry(reg, || {
+        formframe::shot::execute(&job, |p| Ok(Arc::new(Model::load(p)?))).unwrap();
+    });
+    let output = parse(&std::fs::read(track).unwrap()).unwrap();
+    let last = output["frames"].items().unwrap().last().unwrap();
+    let pos = last["actors"]["piece"]["pos"].numbers::<3>().unwrap();
+    assert!((pos[0] - 0.5).abs() < 1e-7, "{pos:?}");
 }
 
 #[test]

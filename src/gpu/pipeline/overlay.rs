@@ -314,17 +314,9 @@ fn vfx_vertices(q: &GpuVfxQuad) -> [VfxVertex; 6] {
         axis_u: [u[0], u[1], u[2], crack_width],
         emission: [m[0], m[1], m[2], crack_radial],
     };
-    [
-        (0, [0.0, 0.0]),
-        (1, [1.0, 0.0]),
-        (2, [1.0, 1.0]),
-        (0, [0.0, 0.0]),
-        (2, [1.0, 1.0]),
-        (3, [0.0, 1.0]),
-    ]
-    .map(|(corner, uv)| VfxVertex {
+    [0, 1, 2, 0, 2, 3].map(|corner| VfxVertex {
         pos: q.points[corner],
-        uv,
+        uv: q.uv[corner],
         ..quad
     })
 }

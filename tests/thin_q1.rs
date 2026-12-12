@@ -105,6 +105,35 @@ fn names(list: &Val) -> Vec<&str> {
 const JITTER_WARNS: &str = r#","thresholds":{"jitter_m_s2":{"warn":-1,"fail":1000000}}"#;
 
 #[test]
+fn score_tracks_the_sole_even_when_the_ankle_does_not_move() {
+    let tmp = TempDir::new("sole_slide");
+    still_rig(tmp.path());
+    run_cli_parsed(
+        tmp.path(),
+        Some(1),
+        r#"{"op":"clip-edit","model":"rig.glb","clip":"Pivot","output":"pivot.glb","fps":30,
+        "keyposes":[{"frame":0},{"frame":1,"bone_rot_deg":{"foot.L":[0,90,0]}},
+        {"frame":3,"bone_rot_deg":{"foot.L":[0,180,0]}}]}"#,
+    );
+    let (raw, result) = score_model(
+        tmp.path(),
+        Path::new("pivot.glb"),
+        "Pivot",
+        r#","config":{"feet":[{"bone":"foot.L","contacts":[true,true,false,true]},{"bone":"foot.R","contacts":[false,false,false,false]}]}"#,
+    );
+    let feet = result.get("detail").get("feet").as_arr();
+    let sole = feet[0].get("sole");
+    assert!(feet[0].get("slide").get("value").as_f64() < 1e-4, "{raw}");
+    let expected = (2.0_f64 * (6.0 * 6.0 + 14.0 * 14.0)).sqrt();
+    assert!(
+        (sole.get("slide_cm").get("value").as_f64() - expected).abs() < 1e-3,
+        "{raw}"
+    );
+    assert_eq!(sole.get("slide_cm").get("frame").as_f64(), 1.);
+    assert_eq!(feet[1].get("sole"), &Val::Null);
+}
+
+#[test]
 fn a_clip_without_apparel_or_limits_passes_and_lists_what_was_not_measured() {
     let tmp = TempDir::new("thin_q1_unmeasured");
     still_rig(tmp.path());

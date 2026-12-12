@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod vfx_review;
+
 /// The first non-whitespace byte after a BOM is `{`, or there is none: the job is JSON.
 fn json_first(b: &[u8]) -> bool {
     let text = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
@@ -17,7 +19,7 @@ fn json_first(b: &[u8]) -> bool {
 }
 /// A job's request, the folder its relative paths start from, and the script lines of its paths.
 /// The first non-whitespace byte after a BOM decides the form: `{` (or nothing) is JSON, read exactly
-/// as before; anything else is a job script (`docs/ai/script.md`), whose source map is empty for JSON.
+/// as before; anything else is a job script, whose source map is empty for JSON.
 fn load_job(path: &Path, op: Option<&str>) -> R<(PathBuf, J, job_script::SourceMap)> {
     let stdin = path == Path::new("-");
     let (dir, b, abs) = if stdin {
@@ -169,8 +171,13 @@ fn op_usage(op: &str, schema: &J) -> String {
         .filter_map(|k| k.s().ok())
         .filter(|k| *k != "op")
         .collect();
+    let dry = if schema["properties"]["dry_run"] != J::Null {
+        " [--dry-run]"
+    } else {
+        ""
+    };
     let mut out = format!(
-        "formframe {op} [--auto-start|--standalone] [--dry-run] [--json] JOB.json|-\n  required: {}\n",
+        "formframe {op} [--auto-start|--standalone]{dry} [--json] JOB.json|-\n  required: {}\n",
         if required.is_empty() {
             "(none besides op)".to_owned()
         } else {
@@ -207,13 +214,21 @@ fn split_list(s: &str) -> Vec<String> {
         .filter(|c| !c.is_empty())
         .collect()
 }
+pub(crate) fn option_value<'a>(flag: &str, value: Option<&'a String>) -> R<&'a String> {
+    value
+        .filter(|s| {
+            !s.trim().is_empty()
+                && !s.starts_with("--")
+                && !matches!(s.as_str(), "-" | "-o" | "-H" | "-h")
+        })
+        .ok_or_else(|| format!("missing {flag} value").into())
+}
+
 pub(crate) fn option(args: &mut Vec<String>, flag: &str) -> R<Option<String>> {
     let Some(i) = args.iter().position(|s| s == flag) else {
         return Ok(None);
     };
-    if i + 1 == args.len() {
-        return Err(format!("missing {flag} value").into());
-    }
+    option_value(flag, args.get(i + 1))?;
     Ok(args.drain(i..=i + 1).nth(1))
 }
 pub(crate) fn setting(cli: Option<String>, env: &str) -> R<Option<String>> {
@@ -293,7 +308,7 @@ fn entry() -> R<()> {
     {
         if args.first().map(String::as_str) == Some("tool") {
             println!(
-                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json\n  formframe tool search <word>... [--op <op>] [--limit N] --json   (fields and ops holding every word, else the most words)\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool shader-prelude [screen]"
+                "FormFrame Progressive Tool Discovery:\n  formframe tool index [--op <op> [--fields path] [--with-result]] --json   (names only)\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json   (arrays: actors.beats, maps: reverbs.*.rt60_s)\n  formframe tool search <word>... [--op <op>] [--limit N] --json   (fields and ops holding every word, else the most words)\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool vfx-review BASE EFFECT --json   (PNG files or png_seq folders)\n  formframe tool shader-prelude [screen]"
             );
             return Ok(());
         }
@@ -318,9 +333,16 @@ Examples:
         }
         let schema = discovery::schema();
         if let Some(op) = args.first().filter(|s| !s.starts_with('-'))
-            && let Some(spec) = op_schema(op)
+            && let Some(mut spec) = op_schema(op)
         {
             if args.iter().any(|a| a == "--schema") {
+                if spec["$defs"] == J::Null {
+                    let schema = ext::job_schema();
+                    let defs = discovery::shake_defs(&[&spec], schema["$defs"].obj()?);
+                    if !defs.obj()?.is_empty() {
+                        spec["$defs"] = defs;
+                    }
+                }
                 println!("{}", spec.dump());
             } else {
                 println!("{}", op_usage(op, &spec));
@@ -331,7 +353,7 @@ Examples:
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool search <word>... --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index [--op <op>] --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool search <word>... --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -559,12 +581,18 @@ Examples:
             with_renderer(&mut job, renderer_flag.as_deref());
             let job_path = Path::new(args.last().unwrap());
             let op = job["op"].s().unwrap_or("").to_owned();
-            let response = autotune::run(
-                &job,
-                (job_path != Path::new("-")).then_some(job_path),
-                &gate,
-                &mut send,
-            )
+            let file = (job_path != Path::new("-")).then_some(job_path);
+            let response = autotune::run(&job, file, &gate, &mut |resolved| {
+                // Only a job file has a directory to explain. Check its paths after overrides.
+                if file.is_some() {
+                    let (check, metrics) =
+                        system::stage(|| crate::validate::top_level_files(resolved));
+                    if let Err(e) = check {
+                        return Ok(obj([("error", st(&e.to_string())), ("metrics", metrics)]));
+                    }
+                }
+                send(resolved)
+            })
             .map_err(|e| lines.decorate(&e.to_string(), &op))?;
             let mut response = with_notes(response, notes)?;
             if let Ok(e) = response["error"].s() {
@@ -591,67 +619,65 @@ fn run_tool(args: &[String]) -> R<()> {
             println!("{}", discovery::full_schema_json());
             Ok(())
         }
-        Some("describe") => {
-            let mut op: Option<String> = None;
-            let mut domain: Option<String> = None;
-            let mut fields: Option<Vec<String>> = None;
+        Some(cmd @ ("describe" | "index")) => {
+            let mut op = None;
+            let mut domain = None;
+            let mut fields = Vec::new();
             let mut with_result = false;
             let mut full = false;
-            let mut i = 1;
-            while i < args.len() {
-                let flag = args[i].as_str();
-                if flag == "--with-result" {
-                    with_result = true;
-                    i += 1;
-                } else if flag == "--full" {
-                    full = true;
-                    i += 1;
-                } else if let Some(val) = flag.strip_prefix("--op=") {
-                    op = Some(val.to_owned());
-                    i += 1;
-                } else if flag == "--op" {
-                    i += 1;
-                    op = Some(args.get(i).ok_or("missing --op value")?.clone());
-                    i += 1;
-                } else if let Some(val) = flag.strip_prefix("--domain=") {
-                    domain = Some(val.to_owned());
-                    i += 1;
-                } else if flag == "--domain" {
-                    i += 1;
-                    domain = Some(args.get(i).ok_or("missing --domain value")?.clone());
-                    i += 1;
-                } else if let Some(val) = flag.strip_prefix("--fields=") {
-                    fields = Some(
-                        val.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    );
-                    i += 1;
-                } else if flag == "--fields" {
-                    i += 1;
-                    let val = args.get(i).ok_or("missing --fields value")?;
-                    fields = Some(
-                        val.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    );
-                    i += 1;
-                } else {
-                    return fail(&format!("unknown tool describe argument '{flag}'"));
+            let mut args = args[1..].iter();
+            while let Some(arg) = args.next() {
+                let (flag, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+                match flag {
+                    "--with-result" if inline.is_none() => with_result = true,
+                    "--full" if inline.is_none() && cmd == "describe" => full = true,
+                    "--op" | "--domain" | "--fields" => {
+                        let value = match inline {
+                            Some(v) if !v.trim().is_empty() => v,
+                            Some(_) => return fail(&format!("missing {flag} value")),
+                            None => option_value(flag, args.next())?.as_str(),
+                        };
+                        if flag == "--fields" {
+                            for path in value.split(',').map(str::trim) {
+                                if path.is_empty() {
+                                    return fail("empty path in --fields");
+                                }
+                                if !fields.iter().any(|p| p == path) {
+                                    fields.push(path.to_owned());
+                                }
+                            }
+                        } else {
+                            let slot = if flag == "--op" { &mut op } else { &mut domain };
+                            if slot.replace(value).is_some() {
+                                return fail(&format!("duplicate {flag}"));
+                            }
+                        }
+                    }
+                    _ => return fail(&format!("unknown tool {cmd} argument '{arg}'")),
                 }
+            }
+            let fields = (!fields.is_empty()).then_some(fields.as_slice());
+            if cmd == "index" {
+                if domain.is_some() {
+                    return fail("use tool domain <id> for a domain");
+                }
+                let op = op.ok_or("tool index --fields and --with-result require --op")?;
+                println!(
+                    "{}",
+                    discovery::field_index(op, fields, with_result)?.dump()
+                );
+                return Ok(());
             }
             if op.is_some() && domain.is_some() {
                 return fail("cannot combine --op and --domain in tool describe");
             }
             if let Some(op_name) = op {
                 let res = if full {
-                    discovery::describe_op(&op_name, fields.as_deref(), with_result)?
+                    discovery::describe_op(op_name, fields, with_result)?
                 } else {
-                    discovery::describe_op_brief(&op_name, fields.as_deref(), with_result)?
+                    discovery::describe_op_brief(op_name, fields, with_result)?
                 };
                 println!("{}", res.dump());
                 Ok(())
@@ -659,7 +685,7 @@ fn run_tool(args: &[String]) -> R<()> {
                 if fields.is_some() {
                     return fail("--fields requires --op");
                 }
-                let res = discovery::describe_domain(&dom, with_result)?;
+                let res = discovery::describe_domain(dom, with_result)?;
                 println!("{}", res.dump());
                 Ok(())
             } else if with_result || fields.is_some() {
@@ -757,6 +783,11 @@ fn run_tool(args: &[String]) -> R<()> {
             );
             Ok(())
         }
+        Some("vfx-review") if args.len() == 3 => {
+            let report = vfx_review::review(Path::new(&args[1]), Path::new(&args[2]))?;
+            println!("{}", report.dump());
+            Ok(())
+        }
         Some("shader-prelude") if args.len() == 2 && args[1] == "screen" => {
             print!(
                 "{}// screen_shaders[].uniforms: one `uniform <float|vec2|vec3|vec4> <key>;` line per key your file does not declare\n\n// your .glsl file (line 1 = first line of the file)\n{}",
@@ -774,7 +805,7 @@ fn run_tool(args: &[String]) -> R<()> {
             Ok(())
         }
         _ => fail(
-            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | search <word>... [--op <op>] [--limit N] | template [list|<op|workflow>] [--minimal] [--script] | script JOB [--script] | preset [<family>] [<name>] | shader-prelude [screen]]",
+            "usage: formframe tool [index [--op <op> [--fields path] [--with-result]] | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | search <word>... [--op <op>] [--limit N] | template [list|<op|workflow>] [--minimal] [--script] | script JOB [--script] | vfx-review BASE EFFECT | preset [<family>] [<name>] | shader-prelude [screen]]",
         ),
     }
 }

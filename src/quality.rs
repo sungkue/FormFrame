@@ -615,14 +615,30 @@ mod score_report;
 mod score_scan;
 
 pub fn score(m: &Model, j: &J) -> R<J> {
-    let load = |p: &Path| -> R<std::sync::Arc<Model>> { Ok(std::sync::Arc::new(Model::load(p)?)) };
-    score_with_loader(m, j, &load)
+    score_impl(m, j, &load_model, false)
+}
+
+fn load_model(p: &Path) -> R<std::sync::Arc<Model>> {
+    Ok(std::sync::Arc::new(Model::load(p)?))
+}
+
+pub(crate) fn reach_gate(m: &Model, j: &J) -> R<J> {
+    score_impl(m, j, &load_model, true)
 }
 
 pub fn score_with_loader(
     m: &Model,
     j: &J,
     load: &dyn Fn(&Path) -> R<std::sync::Arc<Model>>,
+) -> R<J> {
+    score_impl(m, j, load, false)
+}
+
+fn score_impl(
+    m: &Model,
+    j: &J,
+    load: &dyn Fn(&Path) -> R<std::sync::Arc<Model>>,
+    reach_only: bool,
 ) -> R<J> {
     if let Some(reg) = crate::ext::current() {
         for hook in reg.physics_hooks() {
@@ -702,6 +718,25 @@ pub fn score_with_loader(
     let rendered_crops =
         score_report::render_anomaly_crops(m, j, &s, &worlds, &mut gate_issues, load)?;
     gate_issues.retain_mut(|i| score_report::rate_issue(&results, &s.thresholds, i));
+    if reach_only {
+        // Filter before sorting or truncation. Other clip metrics must not hide or escalate a contact.
+        let metrics = [
+            "grip_failed_frames",
+            "bone_length_change_pct",
+            "mesh_penetration_cm",
+        ];
+        gate_issues
+            .retain(|i| i.metric.starts_with("grip_") || metrics.contains(&i.metric.as_str()));
+        let status = metrics.into_iter().fold("pass", |level, k| {
+            worse(level, results[k]["status"].s().unwrap_or(""))
+        });
+        return Ok(crate::gate::build_gate_report(
+            status,
+            [0, s.n.saturating_sub(1)],
+            gate_issues,
+            crate::gate::max_issues(j),
+        ));
+    }
     let framing = if score_report::wants_framing_qa(j) {
         let f = score_report::framing_qa(m, j, s.fps, s.n)?;
         // framing-qa says ok (advisory) or PASS (gate) when clean; only warn and fail, in any case,
@@ -1298,6 +1333,21 @@ fn rate_metrics(
                     J::Num(1.5),
                     format!("Smooth rotation around acceleration peak at frame {frame}"),
                 )),
+                "foot_slide_cm"
+                    if !s.feet.is_empty()
+                        && s.feet.iter().all(|f| {
+                            !f.mask.is_empty() && f.mask.iter().all(|&v| v) && f.spans.is_empty()
+                        }) =>
+                {
+                    Some((
+                        "contact-detect",
+                        "mode",
+                        st("plant_all"),
+                        format!(
+                            "Keep the requested full-clip contacts when regenerating the masks. Check root motion at frame {frame} for the slide."
+                        ),
+                    ))
+                }
                 "floor_penetration_cm" if from_retarget => Some((
                     "retarget",
                     "config",
