@@ -574,6 +574,12 @@ fn local_shape_bounds_and_anchors(
         }
     };
 
+    let mut anchors = bbox_anchors(bb);
+    anchors.extend(extra);
+    Ok((bb, anchors))
+}
+
+pub(super) fn bbox_anchors(bb: Aabb) -> BTreeMap<String, (V, V)> {
     let c = bb.center();
     let grip_y = bb.min.1 + (bb.max.1 - bb.min.1) * 0.14;
     let mut a = BTreeMap::new();
@@ -593,10 +599,7 @@ fn local_shape_bounds_and_anchors(
     ] {
         a.insert(name.into(), (pos, n));
     }
-    for (k, v) in extra {
-        a.insert(k, v);
-    }
-    Ok((bb, a))
+    a
 }
 
 fn sample_revolve_radius(profile: &[[f64; 2]], y: f64) -> f64 {

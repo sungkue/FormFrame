@@ -1,9 +1,10 @@
 use crate::{
     R,
+    anim_layers::rotation_vector,
     body::Body,
     fail,
     json::*,
-    math::{M, Tr, V},
+    math::{M, Q, Tr, V},
     model::{Clip, Model, World},
     shot_beats::Timeline,
     tick,
@@ -21,8 +22,20 @@ const NOT_EVALUATED: [&str; 9] = [
     "gaze",
     "stage",
 ];
-const SUMMARY_COLS: [&str; 9] = [
-    "b", "min", "max", "path_m", "peak_mps", "peak_f", "low_y", "low_f", "contacts",
+const SUMMARY_COLS: [&str; 13] = [
+    "b",
+    "min",
+    "max",
+    "path_m",
+    "peak_mps",
+    "peak_f",
+    "low_y",
+    "low_f",
+    "contacts",
+    "seam_m",
+    "seam_deg",
+    "seam_dv_mps",
+    "seam_dw_deg_s",
 ];
 
 #[derive(Clone, Copy)]
@@ -242,7 +255,8 @@ pub(crate) fn run(m: &Model, j: &J) -> R<J> {
     let half = 0.5 / fps;
     let mut rows = vec![];
     let mut tracks = vec![Vec::with_capacity(frames.len()); bones.len()];
-    for &f in &frames {
+    let mut ends = vec![Vec::new(); bones.len()];
+    for (i, &f) in frames.iter().enumerate() {
         let t = f as f64 / fps;
         let (w, place) = motion.at(m, t);
         let pos: Vec<V> = bones.iter().map(|&(_, id)| place.pt(w[id].1)).collect();
@@ -266,6 +280,9 @@ pub(crate) fn run(m: &Model, j: &J) -> R<J> {
         for (b, &(_, id)) in bones.iter().enumerate() {
             if summary.is_some() {
                 tracks[b].push(pos[b]);
+                if i < 2 || i + 2 >= frames.len() {
+                    ends[b].push(place.mul(w[id]).decomp().q);
+                }
             }
             if channels.is_empty() {
                 continue;
@@ -312,7 +329,7 @@ pub(crate) fn run(m: &Model, j: &J) -> R<J> {
         out["rows"] = arr(rows);
     }
     if let Some(c) = &summary {
-        out["summary"] = summarize(&tracks, &frames, fps, c);
+        out["summary"] = summarize(&tracks, &ends, &frames, fps, c);
     }
     Ok(out)
 }
@@ -346,8 +363,33 @@ fn ypr(body: &Body, [f, r, u]: [V; 3]) -> [f64; 3] {
     .map(f64::to_degrees)
 }
 
+/// Compare signed velocities in the same space, including reversals at equal speed.
+fn seam(p: &[V], q: &[Q], frames: &[usize], fps: f64) -> [J; 4] {
+    let n = p.len() - 1;
+    let k = q.len() - 1;
+    if n == 0 {
+        return [const { J::Null }; 4];
+    }
+    let deg = |v: V| fixed(v.len().to_degrees(), 1e3);
+    let mut gaps = [
+        fixed((p[n] - p[0]).len(), 1e6),
+        deg(rotation_vector(q[k] * q[0].inv())),
+        J::Null,
+        J::Null,
+    ];
+    if n >= 2 {
+        let a = fps / (frames[1] - frames[0]) as f64;
+        let b = fps / (frames[n] - frames[n - 1]) as f64;
+        gaps[2] = fixed(((p[1] - p[0]) * a - (p[n] - p[n - 1]) * b).len(), 1e5);
+        gaps[3] = deg(
+            rotation_vector(q[1] * q[0].inv()) * a - rotation_vector(q[k] * q[k - 1].inv()) * b
+        );
+    }
+    gaps
+}
+
 /// One row per bone over the sampled frames (increasing, at least one).
-fn summarize(tracks: &[Vec<V>], frames: &[usize], fps: f64, c: &Contact) -> J {
+fn summarize(tracks: &[Vec<V>], ends: &[Vec<Q>], frames: &[usize], fps: f64, c: &Contact) -> J {
     // metres per frame interval ending at each sample; the first sample has none
     let steps: Vec<Vec<f64>> = tracks
         .iter()
@@ -392,7 +434,7 @@ fn summarize(tracks: &[Vec<V>], frames: &[usize], fps: f64, c: &Contact) -> J {
             .zip(contact(b, Some(ground)).1)
             .filter_map(|(&f, on)| on.then_some(f))
             .collect();
-        arr([
+        let row = [
             num(b),
             bound(f64::min),
             bound(f64::max),
@@ -402,7 +444,8 @@ fn summarize(tracks: &[Vec<V>], frames: &[usize], fps: f64, c: &Contact) -> J {
             fixed(p[low].1, 1e3),
             num(frames[low]),
             st(&crate::gate::merge_frames(&touching)),
-        ])
+        ];
+        arr(row.into_iter().chain(seam(p, &ends[b], frames, fps)))
     });
     obj([
         ("cols", arr(SUMMARY_COLS.map(st))),
@@ -445,6 +488,24 @@ mod tests {
         assert!(close(turned(V::Y, 30., &body), [30., 0., 0.]));
         assert!(close(turned(V(-1., 0., 0.), 20., &body), [0., 20., 0.]));
         assert!(close(turned(V(0., 0., 1.), 10., &body), [0., 0., 10.]));
+    }
+
+    #[test]
+    fn seam_distinguishes_a_closed_pose_from_a_smooth_return() {
+        let id = Q::default();
+        let turn = Q::from_euler_zyx_deg(V(0., 30., 0.));
+        let same = Q(-id.0, -id.1);
+        let pos = [V::default(), V::Y, V::default()];
+        let rot = [id, turn, same];
+        let gaps = seam(&pos, &rot, &[0, 2, 6], 4.);
+        assert_eq!(gaps, [J::Num(0.), J::Num(0.), J::Num(3.), J::Num(90.)]);
+        let pair = seam(&pos[..2], &rot[..2], &[0, 2], 4.);
+        assert_eq!(pair, [J::Num(1.), J::Num(30.), J::Null, J::Null]);
+        assert!(
+            seam(&pos[..1], &rot[..1], &[0], 4.)
+                .iter()
+                .all(|v| *v == J::Null)
+        );
     }
 
     #[test]

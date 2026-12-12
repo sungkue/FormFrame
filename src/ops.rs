@@ -763,7 +763,7 @@ pub(crate) const ITEM_INPUT_FIELDS: [&str; 9] = [
     "trajectory",
 ];
 // Top-level paths that never fall back to the cwd: outputs, and `humanoid_rig`.
-const OTHER_PATH_FIELDS: [&str; 11] = [
+const OTHER_PATH_FIELDS: [&str; 12] = [
     "output",
     "output_overlay",
     "output_json",
@@ -775,6 +775,7 @@ const OTHER_PATH_FIELDS: [&str; 11] = [
     "state_out",
     "events_out",
     "trajectory_out",
+    "probe_json",
 ];
 /// Relative paths resolve against `dir`: the job file's folder, or the cwd for stdin. When `dir` is not the
 /// cwd, an input missing in `dir` and present in the cwd is taken from the cwd (`resolved_from_cwd`), and one
@@ -850,6 +851,7 @@ impl Base<'_> {
         }
         let mut used = std::path::absolute(self.dir.join(s))?;
         if let Some((cwd, written)) = &self.fallback
+            && !Path::new(s).is_absolute()
             && !written.iter().any(|w| used.starts_with(w))
         {
             let alt = std::path::absolute(cwd.join(s))?;
@@ -966,6 +968,20 @@ impl Base<'_> {
                 }
             }
         }
+        if let Some(ui @ J::Obj(_)) = fields.get_mut("ui") {
+            if ui["speech"] != J::Null
+                && let J::Obj(speech) = &mut ui["speech"]
+            {
+                for k in ["audio", "words_file", "syllables_file"] {
+                    if let Some(v) = speech.get_mut(k)
+                        && let Ok(s) = v.s()
+                    {
+                        *v = self.input(&field(&format!("ui.speech.{k}")), s)?;
+                    }
+                }
+            }
+            self.graphics_files(ui, &field("ui"))?;
+        }
         if let Some(J::Obj(ui)) = fields.get_mut("ui")
             && let Some(sub) = ui.get_mut("subtitles")
         {
@@ -1063,6 +1079,32 @@ impl Base<'_> {
         Ok(())
     }
     // path fields of one `PATH_ITEM_ARRAYS` item, `layer` or `look_at.target_actor`
+    fn graphics_files(&mut self, j: &mut J, field: &str) -> R<()> {
+        match j {
+            J::Obj(m) => {
+                for (k, v) in m {
+                    let key = format!("{field}.{k}");
+                    if (k == "svg" || k == "file" && field.ends_with(".image"))
+                        && let Ok(s) = v.s()
+                    {
+                        *v = self.input(&key, s)?;
+                    } else if matches!(k.as_str(), "layers" | "group" | "mockup" | "defs" | "image")
+                        || field.ends_with(".defs")
+                    {
+                        self.graphics_files(v, &key)?;
+                    }
+                }
+            }
+            J::Arr(a) => {
+                for (i, v) in a.iter_mut().enumerate() {
+                    self.graphics_files(v, &format!("{field}.{i}"))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn item(&mut self, c: &mut J, at: &str) -> R<()> {
         for k in ITEM_INPUT_FIELDS {
             if let Ok(s) = c[k].s() {

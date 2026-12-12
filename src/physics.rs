@@ -165,6 +165,7 @@ pub struct State {
     step: usize,
 }
 pub struct Physics {
+    pub(crate) coupled_air: Option<crate::ext::AirFlowFn>,
     chains: Vec<Chain>,
     cloth: Option<Cloth>,
     wind: V,
@@ -476,6 +477,7 @@ impl Physics {
         }
         Ok(Self {
             chains,
+            coupled_air: None,
             cloth: if j["cloth_sway"] == J::Null {
                 None
             } else {
@@ -556,6 +558,10 @@ impl Physics {
     }
     pub fn advance(&mut self, t: f64, w: &World, p: M) {
         let started = std::time::Instant::now();
+        let wind = self
+            .coupled_air
+            .as_ref()
+            .map_or(self.wind, |sample| sample(t, p.1));
         self.state.u.clear();
         let mut held = Held::default();
         for c in &mut self.chains {
@@ -575,7 +581,7 @@ impl Physics {
                         noise(phase + 3.7, c.seed.wrapping_add(997)),
                     ) * c.amp;
                     s.drive(
-                        (self.wind * c.wind_drag - v * c.drag) * (1. + i * 0.25) + breeze,
+                        (wind * c.wind_drag - v * c.drag) * (1. + i * 0.25) + breeze,
                         v - c.v,
                         c.hz,
                         c.zeta,
@@ -600,7 +606,7 @@ impl Physics {
             };
         }
         if let Some(c) = &mut self.cloth {
-            c.advance(w, p, self.wind, &mut self.state, &mut held);
+            c.advance(w, p, wind, &mut self.state, &mut held);
         }
         let g = &mut self.guards;
         g.capped_steps += usize::from(held.capped);

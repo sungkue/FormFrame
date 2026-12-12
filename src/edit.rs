@@ -619,7 +619,7 @@ pub fn execute(j: &J) -> R<J> {
     let clips = j["clips"].items()?;
     let tracks = j["audio_tracks"].list()?;
     let threads = j["threads"].opt_u(1)?.to_string();
-    let mut cmd = Command::new(crate::render_types::ffmpeg());
+    let mut cmd = Command::new(crate::media::ffmpeg());
     cmd.args([
         "-nostdin",
         "-v",
@@ -696,7 +696,7 @@ pub fn execute(j: &J) -> R<J> {
         // a file without a duration still plays; its audio_sources length is unknown (null)
         file_s.push(trim(&J::Null, &info, "audio", path).ok().map(|t| t.1));
     }
-    let codec = crate::render_types::codec_for(
+    let codec = crate::media::codec_for(
         j["codec"].s().unwrap_or("h264"),
         w,
         h,
@@ -740,7 +740,7 @@ pub fn execute(j: &J) -> R<J> {
         let mut script = Output::staged(Path::new(path), "graph")?;
         script.file.write_all(graph.filters.join(";").as_bytes())?;
         script.file.flush()?;
-        cmd.arg(crate::render_types::ffmpeg_filter_complex_file_flag())
+        cmd.arg(crate::media::ffmpeg_filter_complex_file_flag())
             .arg(&script.tmp)
             .args(["-map", &format!("[{}]", graph.video)]);
         if let Some(label) = &graph.audio {
@@ -757,7 +757,7 @@ pub fn execute(j: &J) -> R<J> {
                 .arg(&out.tmp),
         )?;
         if !res.status.success() {
-            crate::render_types::invalidate_encoder_cache();
+            crate::media::invalidate_encoder_cache();
             return fail(&format!(
                 "edit encoding failed: {}",
                 String::from_utf8_lossy(&res.stderr)
@@ -765,7 +765,7 @@ pub fn execute(j: &J) -> R<J> {
         }
         out.finish()?;
         if j["audio_meter"] == J::Bool(true) && graph.audio.is_some() {
-            let res = child_output(Command::new(crate::render_types::ffmpeg()).args([
+            let res = child_output(Command::new(crate::media::ffmpeg()).args([
                 "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "2", "-ar", "48000",
                 "-f", "f32le", "pipe:1",
             ]))?;
@@ -1020,7 +1020,7 @@ mod tests {
         let clip_path = clip.to_str().ok_or("invalid path")?;
         let sound_path = sound.to_str().ok_or("invalid path")?;
         let output_path = output.to_str().ok_or("invalid path")?;
-        let mk_clip = child_output(Command::new(crate::render_types::ffmpeg()).args([
+        let mk_clip = child_output(Command::new(crate::media::ffmpeg()).args([
             "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x64", "-r",
             "30", "-i", raw_path, "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-y", clip_path,
         ]))?;
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(result["event_sfx"], num(1));
         assert!(output.is_file());
         assert!(stream(&probe(Path::new(output_path))?, "audio").is_some());
-        let decoded = child_output(Command::new(crate::render_types::ffmpeg()).args([
+        let decoded = child_output(Command::new(crate::media::ffmpeg()).args([
             "-nostdin",
             "-v",
             "error",

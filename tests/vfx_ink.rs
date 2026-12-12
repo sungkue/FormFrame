@@ -487,6 +487,34 @@ fn phase2a_erosion_back_texture_and_depth_bias() {
 }
 
 #[test]
+fn mesh_sequence_alone_and_as_an_actor_obeys_hitstops() {
+    let tmp = TempDir::new("sequence_clock");
+    for (i, color) in [[1., 0., 0., 1.], [0., 0., 1., 1.]].into_iter().enumerate() {
+        let path = tmp.path().join(format!("seq_{i}.glb"));
+        write_quad_glb(&path, 0.2, color, None, true, true);
+    }
+    let pattern = jstr(&tmp.path().join("seq_{frame}.glb"));
+    let seq = format!(r#""mesh_sequence":{{"pattern":"{pattern}","start":0,"end":1}}"#);
+    let nested = format!(r#""actors":[{{{seq}}}]"#);
+    let render = |name: &str, actor: &str, frame: usize, extra: &str| {
+        let out = tmp.path().join(format!("{name}.png"));
+        run_json(&format!(
+            r#"{{"op":"shot","renderer":"cpu",{actor},"fps":10,"frame":{frame},
+                "width":64,"height":64,"floor":false,"output":"{}"{extra}}}"#,
+            jstr(&out)
+        ));
+        decode_png_rgb24(&out)
+    };
+    let first = render("first", &nested, 0, "");
+    assert!(first == render("standalone", &seq, 0, ""));
+    assert!(first != render("next", &nested, 1, ""));
+    let stop = r#","hitstops":[{"t":0,"duration_s":0.5}]"#;
+    assert!(first == render("held", &nested, 1, stop));
+    let keyed = format!(r#"{stop},"time_scale_keys":[{{"t":0,"scale":1}}]"#);
+    assert!(first == render("keyed", &seq, 1, &keyed));
+}
+
+#[test]
 fn phase2b_mesh_particles_splat_and_mesh_sequence() {
     let tmp = TempDir::new("phase2b");
     let drop_glb = tmp.path().join("drop.glb");

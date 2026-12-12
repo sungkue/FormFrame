@@ -191,7 +191,12 @@ fn script_errors_are_one_line_with_the_line_number() {
         assert!(e.starts_with(want) && !e.contains('\n'), "{file}: {e}");
     }
     let e = error(&dry(dir, "submit", "while.ff"));
-    assert!(e.contains("docs/ai/script.md"), "{e}");
+    assert!(
+        e.contains("formframe tool template shot --minimal --script"),
+        "{e}"
+    );
+    let (example, _, ok) = cli(dir, &["tool", "template", "shot", "--minimal", "--script"]);
+    assert!(ok && example.starts_with("shot("), "{example}");
 }
 
 #[test]

@@ -89,6 +89,13 @@ impl Aabb {
         let mut tmin = 0.0f64;
         let mut tmax = f64::INFINITY;
         for k in 0..3 {
+            // An axis-parallel ray on a slab boundary would multiply zero by infinity.
+            if inv_dir[k].is_infinite() {
+                if orig[k] < self.lo[k] || orig[k] > self.hi[k] {
+                    return false;
+                }
+                continue;
+            }
             let t0 = (self.lo[k] - orig[k]) * inv_dir[k];
             let t1 = (self.hi[k] - orig[k]) * inv_dir[k];
             let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
@@ -375,9 +382,46 @@ impl FlatBvh {
 
     /// Sorted, de-duplicated ray parameters `t` (> 0) where `p + t * dir` crosses the surface.
     fn ray_crossings(&self, p: V, dir: V, verts: &[V], tris: &[[usize; 3]]) -> Vec<f64> {
+        let mut crossings = Vec::with_capacity(16);
+        self.visit_ray(p, dir, verts, tris, |t, _| crossings.push(t));
+        crossings.sort_by(f64::total_cmp);
+        crossings.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        crossings
+    }
+
+    pub(crate) fn first_hit(
+        &self,
+        p: V,
+        dir: V,
+        verts: &[V],
+        tris: &[[usize; 3]],
+    ) -> Option<(V, V)> {
+        let mut best = f64::INFINITY;
+        let mut hit = None;
+        self.visit_ray(p, dir, verts, tris, |t, i| {
+            if t < best {
+                let [a, b, c] = tris[i].map(|j| verts[j]);
+                let n = (b - a).cross(c - a).unit();
+                hit = Some((p + dir * t, if dir.dot(n) > 0.0 { -n } else { n }));
+                best = t;
+            }
+        });
+        hit
+    }
+
+    fn visit_ray(
+        &self,
+        p: V,
+        dir: V,
+        verts: &[V],
+        tris: &[[usize; 3]],
+        mut visit: impl FnMut(f64, usize),
+    ) {
+        if self.is_empty() {
+            return;
+        }
         let orig = p.a();
         let inv_dir = [1.0 / dir.0, 1.0 / dir.1, 1.0 / dir.2];
-        let mut crossings: Vec<f64> = Vec::with_capacity(16);
         let mut stack = [0u32; 128];
         let mut sp = 1usize;
         stack[0] = 0;
@@ -419,7 +463,7 @@ impl FlatBvh {
                     }
                     let t = e2.dot(q) * inv_det;
                     if t > 1e-10 {
-                        crossings.push(t);
+                        visit(t, ti as usize);
                     }
                 }
             } else {
@@ -433,9 +477,6 @@ impl FlatBvh {
                 }
             }
         }
-        crossings.sort_by(f64::total_cmp);
-        crossings.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-        crossings
     }
 
     pub fn signed_distance(

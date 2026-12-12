@@ -1,4 +1,142 @@
 {
+  "mograph_compare": {
+    "op": "batch",
+    "root_dir": "results/mograph_compare",
+    "mograph_compare": true,
+    "actions": [
+      {
+        "name": "motion",
+        "version": "v1",
+        "steps": [
+          {
+            "id": "smooth",
+            "op": "shot",
+            "width": 640,
+            "height": 360,
+            "fps": 24,
+            "start_frame": 0,
+            "end_frame": 23,
+            "frames_report": false,
+            "ui": {
+              "report": ["motion", "kinematics", "exposure", "palette"],
+              "measure": {"layers": ["dot"], "frames": [0, 6, 12, 18, 23]},
+              "layers": [
+                {"name": "dot", "shape": {"ellipse": {"w": 0.23, "h": 0.23}}, "fill": "#74DECA", "offset": {"keys": [{"t": 0, "v": [-0.4, 0], "curve": "smootherstep"}, {"t": 0.75, "v": [0.4, 0]}]}}
+              ]
+            }
+          },
+          {
+            "id": "spring",
+            "op": "shot",
+            "width": 640,
+            "height": 360,
+            "fps": 24,
+            "start_frame": 0,
+            "end_frame": 23,
+            "frames_report": false,
+            "ui": {
+              "report": ["motion", "kinematics", "exposure", "palette"],
+              "measure": {"layers": ["dot"], "frames": [0, 6, 12, 18, 23]},
+              "layers": [
+                {"name": "dot", "shape": {"ellipse": {"w": 0.23, "h": 0.23}}, "fill": "#74DECA", "offset": {"keys": [{"t": 0, "v": [-0.4, 0], "curve": {"spring": {"freq_hz": 2, "damping_ratio": 0.68}}}, {"t": 0.75, "v": [0.4, 0]}]}}
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "mograph": {
+    "op": "shot",
+    "renderer": "cpu",
+    "width": 960,
+    "height": 540,
+    "start_frame": 0,
+    "end_frame": 89,
+    "fps": 30,
+    "output": "mograph.mp4",
+    "marks": {
+      "title": 0.2
+    },
+    "ui": {
+      "style": {
+        "tokens": {
+          "color": {
+            "accent": "#C6F96F"
+          }
+        }
+      },
+      "layers": [
+        {
+          "shape": {
+            "rect": {
+              "w": 1.8,
+              "h": 1.02
+            }
+          },
+          "fill": "#16213D"
+        },
+        {
+          "name": "headline",
+          "text": "한눈에 보는 변화",
+          "at": [
+            0.5,
+            0.18
+          ],
+          "size": 0.066,
+          "color": "$accent",
+          "t0": "title",
+          "animate": [
+            {
+              "by": "word",
+              "from": {
+                "offset": [
+                  0,
+                  0.05
+                ],
+                "opacity": 0
+              },
+              "dur_s": 0.38,
+              "stagger_s": 0.08,
+              "curve": "expo_out"
+            }
+          ]
+        },
+        {
+          "name": "trend",
+          "chart": {
+            "kind": "line",
+            "values": [
+              4,
+              6,
+              5,
+              9,
+              12
+            ],
+            "ink": "#FFFFFF",
+            "accent": "$accent",
+            "grow_s": 1.15,
+            "show_values": true
+          },
+          "at": [
+            0.5,
+            0.62
+          ],
+          "t0": "layer:headline+0.25s"
+        }
+      ],
+      "report": [
+        "layout",
+        "motion",
+        "read",
+        "sync"
+      ],
+      "report_at": [
+        "title+0.6s",
+        1.8
+      ]
+    }
+  },
   "master_modeling": {
     "actions": [
       {

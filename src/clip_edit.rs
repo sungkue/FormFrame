@@ -263,23 +263,25 @@ fn retimed_metadata(
     Ok((events, qa))
 }
 
-/// Poses for frames 0..=last of every bone fit the job's working-memory budget: the base clip, the
-/// attempt being solved and its export copy, plus the best attempt kept under auto_apply_safe. Sizes
-/// within the old fixed cap (last frame <= MAX_FRAMES, frames x bones <= 1e6) always run.
-pub(crate) fn pose_budget(last: f64, m: &Model, j: &J) -> R<()> {
+/// Reserve the solved poses and their export copy. Small clips always fit the historical allowance.
+pub(crate) fn pose_budget(last: f64, m: &Model) -> R<()> {
     let bones = m.rest.len();
     if last <= crate::validate::MAX_FRAMES as f64 && (last + 1.) * bones as f64 <= 1e6 {
         return Ok(());
     }
-    let copies = 3 + usize::from(j["auto_apply_safe"] == J::Bool(true));
     crate::dynamics::check_track_size(
         "clip-edit poses",
         last + 1.,
-        copies * bones * std::mem::size_of::<Tr>(),
+        2 * bones * std::mem::size_of::<Tr>(),
         "shorten the clip or lower fps",
     )
 }
 pub fn edit(m: &Model, j: &J) -> R<J> {
+    if j["auto_apply_safe"] == J::Bool(true) {
+        return fail(
+            "auto_apply_safe is retired; use verify_with_gate and submit any chosen changes explicitly",
+        );
+    }
     if m.rest.is_empty() {
         return fail("clip-edit needs at least one node");
     }
@@ -347,7 +349,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1));
         }
-        pose_budget(last as f64, m, j)?;
+        pose_budget(last as f64, m)?;
         let hold = poses[poses.len() - 1].clone();
         poses.resize(last + 1, hold);
         applied.push(st("locomotion"));
@@ -359,7 +361,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             if let Ok(req_n) = j["frames"].u() {
                 last = last.max(req_n.saturating_sub(1) as f64);
             }
-            pose_budget(last, m, j)?;
+            pose_budget(last, m)?;
             let bn = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
             Some(
                 (0..bn)
@@ -392,7 +394,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1) as f64);
         }
-        pose_budget(last, m, j)?;
+        pose_budget(last, m)?;
         let n = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
         (0..n)
             .map(|i| {
@@ -414,7 +416,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if let Ok(req_n) = j["frames"].u() {
             last = last.max(req_n.saturating_sub(1) as f64);
         }
-        pose_budget(last, m, j)?;
+        pose_budget(last, m)?;
         let n = (last as usize).max(1) + 1;
         vec![m.rest.clone(); n]
     };
@@ -429,7 +431,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     let retime = if j["retime"] != J::Null {
         let t = std::time::Instant::now();
         let r = Retime::parse(&j["retime"], poses.len())?;
-        pose_budget(r.last_out(), m, j)?;
+        pose_budget(r.last_out(), m)?;
         poses = retime_poses(m, &poses, &r);
         applied.push(st("retime"));
         lap(&mut stage_ms, "retime", t);
@@ -449,7 +451,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             continue;
         }
         let total = poses.len().saturating_add(count - usize::from(inertialize));
-        pose_budget(total as f64 - 1., m, j)?;
+        pose_budget(total as f64 - 1., m)?;
         let mut appended: Vec<_> = (0..count)
             .map(|i| clip.pose(m, (i as f64 / fps).min(clip.duration)))
             .collect();
@@ -728,15 +730,10 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         applied.push(st("loop_blend"));
     }
     let unit_cm = 100. * mpu;
-    let auto = j["auto_apply_safe"] == J::Bool(true);
     let bake_keys = j["bake_to_clip"] == J::Bool(true);
-    if auto && j["verify_with_gate"] != J::Bool(true) {
-        return fail("auto_apply_safe requires verify_with_gate");
-    }
     if bake_keys && j["reach_ik"].list()?.is_empty() {
         return fail("bake_to_clip requires non-empty reach_ik");
     }
-    let base = poses;
     let tolerance = if j["compress_tol_deg"] != J::Null {
         let deg = j["compress_tol_deg"].f()?;
         let meters = j["compress_tol_m"].opt_f(0.001)?;
@@ -805,7 +802,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         applied.push(st("morph_keys"))
     }
     let output = Path::new(j["output"].s()?);
-    if (auto || bake_keys) && output.exists() {
+    if output.exists() {
         return fail(&format!(
             "output already exists: {}; choose a new output path",
             output.display()
@@ -818,206 +815,50 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         ));
     }
     let total_start = std::time::Instant::now();
-    let mut temporary = TempAttempts(Vec::new());
-    let mut attempt = |spec: &J, step: usize| -> R<Attempt> {
-        let mut poses = base.clone();
-        let reach_t0 = std::time::Instant::now();
-        let reach = crate::reach::apply_reach(m, &mut poses, spec, unit_cm)?;
-        let reach_ms = reach_t0.elapsed().as_secs_f64() * 1e3;
-        if reach.is_some() {
-            lap(&mut stage_ms, "reach_ik", reach_t0);
-        }
-        let physics = if j["bake_physics"] != J::Null {
-            let t = std::time::Instant::now();
-            let baked = crate::physics::bake_clip(m, &mut poses, fps, &j["bake_physics"])?;
-            lap(&mut stage_ms, "bake_physics", t);
-            Some(baked)
-        } else {
-            None
-        };
-        let path = if auto {
-            let stem = output
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or("invalid output filename")?;
-            let path =
-                output.with_file_name(format!(".{stem}.{}.auto{step}.glb", std::process::id()));
-            if path.exists() {
-                return fail("auto correction temporary output already exists");
-            }
-            path
-        } else {
-            output.to_path_buf()
-        };
-        let t = std::time::Instant::now();
-        let keys = export_animation(
-            m,
-            j["clip"].s()?,
-            fps,
-            &poses,
-            j["interpolation"].s().ok() == Some("bezier"),
-            &path,
-            AnimationOptions {
-                keep_static_bones: j["keep_static_bones"] == J::Bool(true),
-                qa: (qa != J::Null).then_some(&qa),
-                events: (events != J::Null).then_some(&events),
-                tolerance,
-                source: src_anim,
-                morph: morph.clone(),
-            },
-        )?;
-        lap(&mut stage_ms, "export", t);
-        if auto {
-            temporary.0.push(path.clone());
-        }
-        let (gate, rank) = if j["verify_with_gate"] == J::Bool(true) {
-            let t = std::time::Instant::now();
-            let mut gate_job = j.clone();
-            gate_job["output"] = st(path.to_str().ok_or("invalid output path")?);
-            let gate = verify_gate(
-                &gate_job,
-                fps,
-                reach.as_ref().map_or_else(Vec::new, |r| r.checks.clone()),
-            )?;
-            lap(&mut stage_ms, "gate", t);
-            gate
-        } else {
-            (J::Null, Default::default())
-        };
-        Ok(Attempt {
-            spec: spec.clone(),
-            reach,
-            reach_ms,
-            physics,
-            keys,
-            gate,
-            rank,
-            poses,
-            path,
-        })
-    };
-    let mut spec = j["reach_ik"].clone();
-    // Only the best attempt so far and the one being made stay in memory.
-    let mut best = attempt(&spec, 0)?;
-    let mut best_step = 0;
-    let mut corrections = Vec::new();
-    let mut rejected = Vec::new();
-    let stop = if auto {
-        // the latest attempt's gate: the next step patches from it
-        let mut gate = best.gate.clone();
-        let mut step = 0;
-        loop {
-            if gate["status"].s().ok() == Some("PASS") {
-                break "pass";
-            }
-            step += 1;
-            if step > 3 {
-                break "step_limit";
-            }
-            let patches = reach_patches(
-                m,
-                &spec,
-                &j["reach_ik"],
-                &gate,
-                step,
-                n,
-                unit_cm,
-                &mut rejected,
-            )?;
-            if patches.is_empty() {
-                break "no_patch";
-            }
-            let entries = spec.items()?;
-            let mut row = obj([
-                ("step", num(step)),
-                (
-                    "changes",
-                    arr(patches.iter().map(|p| {
-                        obj([
-                            ("path", st(&format!("reach_ik.{}.{}", p.entry, p.field))),
-                            ("from", entries[p.entry][p.field].clone()),
-                            ("to", J::Num(p.to)),
-                            ("issue", st(p.issue)),
-                        ])
-                    })),
-                ),
-            ]);
-            // a later step starts from the previous step's `after`
-            if step == 1 {
-                row["before"] = measured(&gate)?;
-            }
-            if let J::Arr(entries) = &mut spec {
-                for p in &patches {
-                    entries[p.entry][p.field] = J::Num(p.to);
-                }
-            }
-            let t0 = std::time::Instant::now();
-            match attempt(&spec, step) {
-                Ok(a) => {
-                    let mut entries = Vec::new();
-                    for entry in spec.list()? {
-                        if entry["mode"].s().unwrap_or("hand_to_prop") == "hand_to_prop"
-                            && (entry["prop"] != J::Null || entry["prop_socket"] != J::Null)
-                        {
-                            entries.push(obj([
-                                ("id", st(entry["id"].s().unwrap_or(""))),
-                                (
-                                    "palm_clearance_cm",
-                                    J::Num(entry["palm_clearance_cm"].opt_f(0.)?),
-                                ),
-                                (
-                                    "elbow_swivel_deg",
-                                    J::Num(entry["elbow_swivel_deg"].opt_f(0.)?),
-                                ),
-                            ]));
-                        }
-                    }
-                    row["entries"] = arr(entries);
-                    row["gate_status"] = a.gate["status"].clone();
-                    row["ms"] = J::Num(t0.elapsed().as_secs_f64() * 1e3);
-                    row["after"] = measured(&a.gate)?;
-                    corrections.push(row);
-                    gate = a.gate.clone();
-                    // a tie keeps the earlier attempt
-                    let (x, y) = (a.rank, best.rank);
-                    if x.0
-                        .cmp(&y.0)
-                        .then(x.1.cmp(&y.1))
-                        .then(x.2.total_cmp(&y.2))
-                        .is_lt()
-                    {
-                        best = a;
-                        best_step = step;
-                    }
-                }
-                // A later attempt never fails the job: the best attempt so far is returned.
-                Err(e) => {
-                    row["error"] = st(&e.to_string());
-                    corrections.push(row);
-                    break "attempt_failed";
-                }
-            }
-        }
-    } else {
-        ""
-    };
-    // the published request's own attempt: its failures are the reply's gate.failures
-    if best_step == 0
-        && let Some(J::Obj(first)) = corrections.first_mut()
-    {
-        first.remove("before");
+    let reach_t0 = std::time::Instant::now();
+    let reach = crate::reach::apply_reach(m, &mut poses, &j["reach_ik"], unit_cm)?;
+    let reach_ms = reach_t0.elapsed().as_secs_f64() * 1e3;
+    if reach.is_some() {
+        lap(&mut stage_ms, "reach_ik", reach_t0);
     }
-    let Attempt {
-        spec: used_spec,
-        reach,
-        reach_ms,
-        physics,
-        keys: (before, after),
-        gate,
-        poses: winner_poses,
-        path: winner_path,
-        ..
-    } = best;
+    let physics = if j["bake_physics"] != J::Null {
+        let t = std::time::Instant::now();
+        let baked = crate::physics::bake_clip(m, &mut poses, fps, &j["bake_physics"])?;
+        lap(&mut stage_ms, "bake_physics", t);
+        Some(baked)
+    } else {
+        None
+    };
+    let t = std::time::Instant::now();
+    let (before, after) = export_animation(
+        m,
+        j["clip"].s()?,
+        fps,
+        &poses,
+        j["interpolation"].s().ok() == Some("bezier"),
+        output,
+        AnimationOptions {
+            keep_static_bones: j["keep_static_bones"] == J::Bool(true),
+            qa: (qa != J::Null).then_some(&qa),
+            events: (events != J::Null).then_some(&events),
+            tolerance,
+            source: src_anim,
+            morph,
+        },
+    )?;
+    lap(&mut stage_ms, "export", t);
+    let gate = if j["verify_with_gate"] == J::Bool(true) {
+        let t = std::time::Instant::now();
+        let gate = verify_gate(
+            j,
+            fps,
+            reach.as_ref().map_or_else(Vec::new, |r| r.checks.clone()),
+        )?;
+        lap(&mut stage_ms, "gate", t);
+        gate
+    } else {
+        J::Null
+    };
     if reach.is_some() {
         applied.push(st("reach_ik"));
     }
@@ -1034,26 +875,6 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         warnings.extend(ws.iter().map(|w| st(w)));
     }
     let total_ms = total_start.elapsed().as_secs_f64() * 1e3;
-    if auto {
-        crate::system::publish(&winner_path, output)?;
-        for (i, (got, used)) in j["reach_ik"]
-            .list()?
-            .iter()
-            .zip(used_spec.list()?)
-            .enumerate()
-        {
-            for field in ["palm_clearance_cm", "elbow_swivel_deg"] {
-                if got[field] != used[field] {
-                    crate::system::adjusted(
-                        &format!("reach_ik.{i}.{field}"),
-                        got[field].clone(),
-                        used[field].clone(),
-                        "auto_apply_safe",
-                    );
-                }
-            }
-        }
-    }
     let mut res = obj([
         ("frames", num(n)),
         ("fps", J::Num(fps)),
@@ -1095,40 +916,18 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     }
     if let Some(r) = reach {
         if bake_keys {
-            res["baked_keys"] = write_reach_keys(m, &winner_poses, &r, output, &j["clip"], fps, n)?;
+            res["baked_keys"] = write_reach_keys(m, &poses, &r, output, &j["clip"], fps, n)?;
         }
         res["reach_report"] = r.report;
         res["reach_solve_ms"] = J::Num(reach_ms);
     }
-    if auto {
-        res["auto_corrections"] = arr(corrections);
-        res["auto_best_step"] = num(best_step);
-        res["auto_stop"] = st(stop);
-        if !rejected.is_empty() {
-            res["auto_rejected_patches"] = arr(rejected.into_iter().map(|(_, row)| row));
-        }
-    }
     if gate != J::Null {
-        // The palm_clearance_cm the next auto_apply_safe step would set, as clip-edit request paths.
-        let patches = reach_patches(
-            m,
-            &used_spec,
-            &j["reach_ik"],
-            &gate,
-            1,
-            n,
-            unit_cm,
-            &mut vec![],
-        )?;
-        if !patches.is_empty() {
-            res["suggested_patches"] = arr(patches.iter().map(|p| {
-                obj([
-                    ("op", st("clip-edit")),
-                    ("issue", st(p.issue)),
-                    ("path", st(&format!("reach_ik.{}.{}", p.entry, p.field))),
-                    ("value", J::Num(p.to)),
-                ])
-            }));
+        let (suggestions, rejected) = reach_candidates(m, &j["reach_ik"], &gate, n, unit_cm)?;
+        if !suggestions.is_empty() {
+            res["suggested_patches"] = arr(suggestions);
+        }
+        if !rejected.is_empty() {
+            res["auto_rejected_patches"] = arr(rejected);
         }
         res["gate"] = gate;
     }
@@ -1178,44 +977,8 @@ fn write_reach_keys(
     ]))
 }
 
-/// One reach_ik solve, physics bake and export (+ gate) of the clip; `auto_apply_safe` keeps the
-/// best attempt and publishes it.
-struct Attempt {
-    spec: J,
-    reach: Option<crate::reach::ReachOut>,
-    reach_ms: f64,
-    physics: Option<(J, Vec<String>)>,
-    keys: (usize, usize),
-    gate: J,
-    rank: Rank,
-    poses: Vec<Vec<Tr>>,
-    path: std::path::PathBuf,
-}
-
-/// One `reach_ik` field an `auto_apply_safe` step (or a suggested patch) sets.
-struct Patch {
-    entry: usize,
-    field: &'static str,
-    to: f64,
-    issue: &'static str,
-}
-
-/// `auto_apply_safe` step `step` (1..=3) from the gate of the clip `spec` made, per hand_to_prop
-/// prop / prop_socket entry: palm_clearance_cm += its grip penetration, else the deepest mesh
-/// penetration + 0.3 cm, by 0.2..1.5 cm; from step 2 also elbow_swivel_deg = the request value +5
-/// (step 2) or -5 (step 3). An entry whose patched form does not parse stays unpatched, is listed
-/// in `rejected` (entry index, row) and skipped by later steps.
-#[allow(clippy::too_many_arguments)]
-fn reach_patches(
-    m: &Model,
-    spec: &J,
-    original: &J,
-    gate: &J,
-    step: usize,
-    n: usize,
-    unit_cm: f64,
-    rejected: &mut Vec<(usize, J)>,
-) -> R<Vec<Patch>> {
+/// Validate a proposed value against a copy. The exported clip always uses the request as supplied.
+fn reach_candidates(m: &Model, spec: &J, gate: &J, n: usize, unit_cm: f64) -> R<(Vec<J>, Vec<J>)> {
     let failures = gate["failures"].list()?;
     let max_val = |metric: &str, target: Option<&str>| {
         failures
@@ -1227,11 +990,11 @@ fn reach_patches(
             .and_then(|f| f["max_val"].f().ok())
     };
     let mesh = max_val("mesh_penetration_cm", None).map(|v| v + 0.3);
+    let mut rejected = vec![];
     let mut out = vec![];
     for (i, entry) in spec.list()?.iter().enumerate() {
         if entry["mode"].s().unwrap_or("hand_to_prop") != "hand_to_prop"
             || (entry["prop"] == J::Null && entry["prop_socket"] == J::Null)
-            || rejected.iter().any(|(e, _)| *e == i)
         {
             continue;
         }
@@ -1243,43 +1006,26 @@ fn reach_patches(
             (None, Some(d)) => ("mesh_penetration_cm", d),
             (None, None) => continue,
         };
-        let mut fields = vec![(
-            "palm_clearance_cm",
-            entry["palm_clearance_cm"].opt_f(0.)? + delta.clamp(0.2, 1.5),
-        )];
-        if step >= 2 {
-            let base = original.items()?[i]["elbow_swivel_deg"].opt_f(0.)?;
-            fields.push((
-                "elbow_swivel_deg",
-                (base + if step == 2 { 5. } else { -5. }).clamp(-180., 180.),
-            ));
-        }
-        let mut patched = entry.clone();
-        for &(field, to) in &fields {
-            patched[field] = J::Num(to);
-        }
-        match crate::reach::check_entry(m, &patched, n, unit_cm) {
-            Ok(()) => out.extend(fields.into_iter().map(|(field, to)| Patch {
-                entry: i,
-                field,
-                to,
-                issue,
-            })),
-            Err(e) => rejected.extend(fields.into_iter().map(|(field, to)| {
-                let row = obj([
-                    ("step", num(step)),
-                    ("path", st(&format!("reach_ik.{i}.{field}"))),
-                    ("value", J::Num(to)),
-                    ("error", st(&e.to_string())),
-                ]);
-                (i, row)
-            })),
+        let value = entry["palm_clearance_cm"].opt_f(0.)? + delta.clamp(0.2, 1.5);
+        let mut candidate = entry.clone();
+        candidate["palm_clearance_cm"] = J::Num(value);
+        let mut row = obj([
+            ("op", st("clip-edit")),
+            ("issue", st(issue)),
+            ("path", st(&format!("reach_ik.{i}.palm_clearance_cm"))),
+            ("value", J::Num(value)),
+        ]);
+        match crate::reach::check_entry(m, &candidate, n, unit_cm) {
+            Ok(()) => out.push(row),
+            Err(e) => {
+                row["error"] = st(&e.to_string());
+                rejected.push(row);
+            }
         }
     }
-    Ok(out)
+    Ok((out, rejected))
 }
 
-/// Adds the milliseconds since `since` to `stage` of the result's `stage_ms`.
 fn lap(
     stages: &mut std::collections::BTreeMap<&'static str, f64>,
     stage: &'static str,
@@ -1354,43 +1100,13 @@ fn facing(m: &Model, body: &crate::body::Body, keyposes: &J, poses: &[Vec<Tr>]) 
     )))
 }
 
-/// The gate's failing measurements: metric, target or pair, max_val.
-fn measured(gate: &J) -> R<J> {
-    Ok(arr(gate["failures"].list()?.iter().map(|f| {
-        let mut row = obj([
-            ("metric", f["metric"].clone()),
-            ("max_val", f["max_val"].clone()),
-        ]);
-        for k in ["target", "pair"] {
-            if f[k] != J::Null {
-                row[k] = f[k].clone();
-            }
-        }
-        row
-    })))
-}
-
-struct TempAttempts(Vec<std::path::PathBuf>);
-impl Drop for TempAttempts {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// How an attempt's gate ranks, smaller first: not PASS, then the count of failures reach owns, then
-/// their summed `_cm` values, both before the reply's max_issues cut.
-type Rank = (bool, usize, f64);
-
-/// Stage 2 numeric gate on the written clip: bone length, mesh overlap and the auto grip checks.
-fn verify_gate(j: &J, fps: f64, checks: Vec<J>) -> R<(J, Rank)> {
+fn verify_gate(j: &J, fps: f64, checks: Vec<J>) -> R<J> {
     let out = Model::load(Path::new(j["output"].s()?))?;
     let mut q = obj([
         ("clip", j["clip"].clone()),
         ("fps", J::Num(fps)),
         ("output_mode", st("gate")),
-        ("max_issues", num(32)),
+        ("max_issues", num(crate::gate::max_issues(j))),
     ]);
     if !checks.is_empty() {
         q["grip_checks"] = arr(checks);
@@ -1400,42 +1116,7 @@ fn verify_gate(j: &J, fps: f64, checks: Vec<J>) -> R<(J, Rank)> {
             q[k] = j[k].clone();
         }
     }
-    let mut g = crate::quality::score(&out, &q)?;
-    // shortcut: drops metrics reach does not own (jitter, foot slide of the source clip) but keeps the
-    // overall status of kept issues, so a WARN-level kept issue may read FAIL; upgrade when gate
-    // issues carry their own severity.
-    let owned: Vec<J> = g["failures"]
-        .list()?
-        .iter()
-        .filter(|f| {
-            f["metric"].s().is_ok_and(|s| {
-                s.starts_with("grip_")
-                    || s == "bone_length_change_pct"
-                    || s == "mesh_penetration_cm"
-            })
-        })
-        .cloned()
-        .collect();
-    let cm: f64 = owned
-        .iter()
-        .filter(|f| f["metric"].s().is_ok_and(|s| s.ends_with("_cm")))
-        .map(|f| f["max_val"].f().unwrap_or(0.))
-        .sum();
-    let count = owned.len();
-    if let J::Obj(o) = &mut g {
-        o.remove("omitted_count");
-        if owned.is_empty() {
-            o.remove("failures");
-            o.insert("status".into(), st("PASS"));
-        } else {
-            o.insert(
-                "failures".into(),
-                arr(owned.into_iter().take(crate::gate::max_issues(j))),
-            );
-        }
-    }
-    let rank = (g["status"].s().ok() != Some("PASS"), count, cm);
-    Ok((g, rank))
+    crate::quality::reach_gate(&out, &q)
 }
 
 #[cfg(test)]

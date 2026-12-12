@@ -146,7 +146,7 @@ pub(crate) fn report(
     (out, events)
 }
 
-/// The plan's `moves` table with the columns measured on the output poses (docs/ai/motion.md):
+/// The plan's `moves` table with the columns measured on the output poses:
 /// `leg_m` (hip height h the gait scales by), `stride_leg`, `hip_drop` and `hip_drop_at_s` (largest
 /// drop of a hip joint below its rest height, / h, and its time), `knee_max_deg` and `knee_max_at_s`
 /// (largest planted knee flexion beyond rest), `root_shift_m` (largest horizontal distance of the root

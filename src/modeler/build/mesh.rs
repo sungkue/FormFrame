@@ -273,8 +273,20 @@ impl Lathe<'_> {
         let cols = if self.closed { m + 1 } else { m };
         let pt = |i: usize, j: usize| self.rings[i][j % m];
         // Area-weighted normals keyed by ring point, so seam copies share one smooth normal.
+        let looped = nr > 3
+            && self.rings[0]
+                .iter()
+                .zip(&self.rings[nr - 1])
+                .all(|(a, b)| a.a() == b.a());
+        let key = |i: usize, j: usize| {
+            let row = if looped && i == nr - 1 { 0 } else { i };
+            row * m + j % m
+        };
         let mut acc = vec![V::default(); nr * m];
-        let mut add = |i: usize, j: usize, n: V| acc[i * m + j % m] = acc[i * m + j % m] + n;
+        let mut add = |i: usize, j: usize, n: V| {
+            let k = key(i, j);
+            acc[k] = acc[k] + n;
+        };
         for i in 0..nr - 1 {
             for j in 0..cols - 1 {
                 let (a, b, c, d) = (pt(i, j), pt(i + 1, j), pt(i, j + 1), pt(i + 1, j + 1));
@@ -313,7 +325,7 @@ impl Lathe<'_> {
             for j in 0..cols {
                 mb.vert(
                     pt(i, j),
-                    acc[i * m + j % m],
+                    acc[key(i, j)],
                     self.rect.at(self.u[i][j], self.v[i]),
                 );
             }
@@ -527,6 +539,60 @@ fn circle(r: f64, y: f64, m: usize, arc: f64, closed: bool) -> Vec<V> {
             V(r * th.cos(), y, r * th.sin())
         })
         .collect()
+}
+
+pub(crate) fn patch(rows: &[Vec<V>], wrap: bool, area_uv: bool) -> R<RawMesh> {
+    let n = rows.len();
+    let m = rows.first().map_or(0, Vec::len);
+    if n < 2 || m < if wrap { 3 } else { 2 } || rows.iter().any(|r| r.len() != m) {
+        return crate::fail("patch needs equal-length rows, at least 2x2 (2x3 with wrap)");
+    }
+    if rows
+        .iter()
+        .flatten()
+        .any(|p| !p.a().into_iter().all(f64::is_finite))
+    {
+        return crate::fail("patch coordinates must be finite");
+    }
+    let mut mb = Mb::default();
+    Lathe {
+        rings: rows,
+        u: &uniform_u(if wrap { m } else { m - 1 }, n),
+        v: &(0..n)
+            .map(|i| i as f64 / (n - 1) as f64)
+            .collect::<Vec<_>>(),
+        closed: wrap,
+        start_pole: None,
+        end_pole: None,
+        rect: Rect::FULL,
+    }
+    .emit(&mut mb);
+    if area_uv {
+        // The emitted grid still has its original stride here, including unused pole copies.
+        let stride = m + usize::from(wrap);
+        let mut bands = vec![(0.0, 0usize); n - 1];
+        for &tri in &mb.0.tris {
+            let [a, b, c] = tri.map(|i| mb.0.pos[i as usize]);
+            let band = &mut bands[*tri.iter().min().unwrap() as usize / stride];
+            band.0 += (b - a).cross(c - a).len();
+            band.1 += 1;
+        }
+        let mut v = vec![0.0; n];
+        for (i, (area, count)) in bands.into_iter().enumerate() {
+            if count == 0 || !area.is_finite() || area <= 0.0 {
+                return crate::fail("patch has an empty or collapsed UV band");
+            }
+            v[i + 1] = v[i] + area / count as f64;
+        }
+        for (i, uv) in mb.0.uv.iter_mut().enumerate() {
+            uv[1] = (v[i / stride] / v[n - 1]) as f32;
+        }
+    }
+    let mesh = mb.done();
+    if mesh.tris.is_empty() || mesh.nrm.iter().any(|v| v.len() < 0.5) {
+        return crate::fail("patch has collapsed or folded cells, check point order");
+    }
+    Ok(mesh)
 }
 
 fn uniform_u(m: usize, rings: usize) -> Vec<Vec<f64>> {

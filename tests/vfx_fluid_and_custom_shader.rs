@@ -471,3 +471,62 @@ fn noise_glsl_compiles() {
     ));
     assert!(output.exists());
 }
+
+#[test]
+fn combustion_validates_and_replays_at_the_same_depth_and_time() {
+    let tmp = TempDir::new("combustion");
+    let dir = tmp.path();
+    let panel = dir.join("panel.glb");
+    write_quad_glb(&panel, 0., 0.5, 1.1, 2., [0.3, 0.3, 0.3, 1.], "Panel");
+    let shot = |name: &str, renderer: &str, frames: &str, z: f32, end: f32| {
+        format!(
+            r#"{{
+                "op":"shot","renderer":"{renderer}","model":"{}","output":"{}",
+                "width":96,"height":96,"floor":false,"fps":10,{frames},
+                "camera":{{"pos":[0,0.5,4],"target":[0,0.5,0],"fov_deg":45}},
+                "vfx_combustion":{{"pos":[0,0,{z}],"width":1,"resolution":32,"light":0,"t0":0.1,"t1":{end}}}
+            }}"#,
+            jstr(&panel),
+            jstr(&dir.join(name))
+        )
+    };
+    let still = r#""frame":5"#;
+    let (ok, error) = run_err(&shot("late.png", "gpu", still, 2., 0.05));
+    assert!(!ok && error.contains("vfx_combustion.t1"), "{error}");
+    let (ok, error) = run_err(&shot("cpu.png", "cpu", still, 2., 1.));
+    assert!(
+        !ok && error.contains("vfx_combustion") && error.contains("GPU"),
+        "{error}"
+    );
+    if !has_gpu(dir) {
+        return;
+    }
+    let seq = r#""format":"png_seq","start_frame":0,"end_frame":5"#;
+    let reply = run_json(&shot("seq", "gpu", seq, 2., 1.));
+    assert!(reply.contains(r#""grid":[32,64,32]"#), "{reply}");
+    run_json(&shot("still.png", "gpu", still, 2., 1.));
+    run_json(&shot("hidden.png", "gpu", still, 0., 1.));
+    let pixels = |file: &str| decode_png_rgb24(&dir.join(file));
+    let cold = pixels("seq/rgb_0000.png");
+    let hot = pixels("seq/rgb_0005.png");
+    assert!(pixels("hidden.png") == cold, "fire leaked through panel");
+    assert!(pixels("still.png") == hot, "single-frame warmup diverged");
+    assert!(cold != pixels("seq/rgb_0003.png") && hot != pixels("seq/rgb_0003.png"));
+    assert!(
+        hot.chunks_exact(3)
+            .zip(cold.chunks_exact(3))
+            .any(|(a, b)| a[0].saturating_sub(b[0]) > 30)
+    );
+    // An empty background exercises the alpha readback rather than mesh coverage.
+    run_json(&format!(
+        r#"{{
+            "op":"shot","renderer":"gpu","format":"png_seq","start_frame":5,"end_frame":5,
+            "passes":["rgb","alpha"],"background":"transparent","floor":false,"fps":10,
+            "width":96,"height":96,"camera":{{"pos":[0,0.5,3],"target":[0,0.5,0],"fov_deg":45}},
+            "vfx_combustion":{{"pos":[0,0,0],"width":1,"resolution":32}},"output":"{}"
+        }}"#,
+        jstr(&dir.join("layers"))
+    ));
+    let alpha = pixels("layers/alpha_0005.png");
+    assert!(alpha.contains(&0) && alpha.iter().any(|a| (1..255).contains(a)));
+}

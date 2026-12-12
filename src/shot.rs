@@ -11,6 +11,7 @@ use crate::{
 };
 mod camera;
 pub(crate) mod camera_moves;
+mod coupled;
 mod frame_probe;
 mod frames;
 mod meter;
@@ -264,9 +265,9 @@ impl Frame {
             z: vec![0.; w * h],
         }
     }
-    fn effect_quad(&mut self, points: [V; 4], sprite: crate::vfx::Sprite, view: View) {
-        let uv = [V(0., 0., 0.), V(1., 0., 0.), V(1., 1., 0.), V(0., 1., 0.)];
-        let corners = points.map(|p| view.space(p));
+    fn effect_quad(&mut self, quad: crate::vfx::Quad, sprite: crate::vfx::Sprite, view: View) {
+        let uv = quad.uv;
+        let corners = quad.points.map(|p| view.space(p));
         let mut clipped = [(V::default(), V::default()); 6];
         let mut n = 0;
         for i in 0..4 {
@@ -3312,6 +3313,13 @@ fn path(out: &Path, name: &str, i: usize) -> R<PathBuf> {
         ))
     })
 }
+pub(crate) fn sidecars(j: &J) -> impl Iterator<Item = &str> {
+    let sub = &j["ui"]["subtitles"];
+    [&j["probe_json"], &sub["srt_out"], &sub["vtt_out"]]
+        .into_iter()
+        .filter_map(|p| p.s().ok())
+}
+
 pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
     let mut paths = vec![];
     if j["frame"] == J::Null && j["format"].s().ok() == Some("png_seq") {
@@ -3332,11 +3340,13 @@ pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
         "state_out",
         "events_out",
         "trajectory_out",
+        "sheet",
     ] {
         if let Ok(p) = result[field].s() {
             paths.push(PathBuf::from(p));
         }
     }
+    paths.extend(sidecars(j).map(PathBuf::from));
     Ok(paths)
 }
 struct Movie {
@@ -3351,9 +3361,17 @@ impl Drop for Movie {
     }
 }
 impl Movie {
-    fn open(p: &Path, j: &J, w: usize, h: usize, fps: f64, audio: bool, codec: &[&str]) -> R<Self> {
+    fn open(
+        p: &Path,
+        j: &J,
+        w: usize,
+        h: usize,
+        fps: f64,
+        audio_frames: Option<usize>,
+        codec: &[&str],
+    ) -> R<Self> {
         let out = Output::new(p)?;
-        let mut cmd = Command::new(crate::render_types::ffmpeg());
+        let mut cmd = Command::new(crate::media::ffmpeg());
         cmd.args([
             "-nostdin",
             "-v",
@@ -3369,7 +3387,9 @@ impl Movie {
             "-i",
             "pipe:0",
         ]);
-        if audio && let Ok(file) = j["audio"].s() {
+        if let Some(frames) = audio_frames
+            && let Ok(file) = j["audio"].s()
+        {
             cmd.args([
                 "-itsoffset",
                 &j["audio_offset_s"].opt_f(0.)?.to_string(),
@@ -3381,7 +3401,8 @@ impl Movie {
                 "1:a:0",
                 "-af",
                 "apad",
-                "-shortest",
+                "-t",
+                &(frames as f64 / fps).to_string(),
                 "-c:a",
                 "aac",
             ]);
@@ -3401,7 +3422,7 @@ impl Movie {
             child,
             out: Some(out),
         };
-        crate::system::encoder(&movie.child)?;
+        crate::system::track_child(&movie.child, !matches!(codec[0], "libx264" | "mpeg4"))?;
         Ok(movie)
     }
 }
@@ -3419,11 +3440,25 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
 }
 type FlightTrack = Arc<crate::dynamics::flight_trajectory::InMemoryFlightTrack>;
 #[allow(clippy::type_complexity)]
-fn prepare_ext_anchors(
+pub(crate) fn prepare_ext_anchors(
     j: &J,
     specs: &[&J],
     labels: &[String],
     fps: f64,
+) -> R<(
+    Vec<Option<crate::ext::WorldTransformFn>>,
+    Vec<Option<FlightTrack>>,
+    Option<f64>,
+)> {
+    initial_anchors(j, specs, labels, fps, true)
+}
+
+fn initial_anchors(
+    j: &J,
+    specs: &[&J],
+    labels: &[String],
+    fps: f64,
+    binding: bool,
 ) -> R<(
     Vec<Option<crate::ext::WorldTransformFn>>,
     Vec<Option<FlightTrack>>,
@@ -3443,9 +3478,33 @@ fn prepare_ext_anchors(
     }
     if let Some(reg) = crate::ext::current() {
         for hook in reg.physics_hooks() {
+            if (hook.uses_motion() && !binding)
+                || hook.shot_field().is_some_and(|k| j[k] == J::Null)
+            {
+                continue;
+            }
             let hook_anchors = hook.prepare_actor_anchors(j, specs, labels, fps)?;
-            for ((dst, flight), src) in anchored.iter_mut().zip(&mut flights).zip(hook_anchors) {
-                if src.is_some() {
+            for (i, ((dst, flight), src)) in anchored
+                .iter_mut()
+                .zip(&mut flights)
+                .zip(hook_anchors)
+                .enumerate()
+            {
+                if hook.uses_motion() {
+                    if let Some(delta) = src {
+                        let base = dst.take();
+                        let offset = if flight.is_some() && specs[i]["offset"] != J::Null {
+                            V::from(specs[i]["offset"].numbers::<3>()?)
+                        } else {
+                            V::default()
+                        };
+                        *dst = Some(Arc::new(move |t| {
+                            let mut x = delta(t);
+                            x.1 = x.1 + x.dir(offset) - offset;
+                            base.as_ref().map_or(x, |base| x.mul(base(t)))
+                        }));
+                    }
+                } else if src.is_some() {
                     *dst = src;
                     // the hook's anchor now moves the actor, not the flight solve
                     *flight = None;
@@ -3496,7 +3555,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         ))
     };
     let ext = match &device {
-        Some((renderer, _)) => frames::ExtPasses::prepare(j, &scene, renderer)?,
+        Some((renderer, _)) => frames::ExtPasses::prepare(j, &scene, &world, renderer)?,
         None => frames::ExtPasses::default(),
     };
     scene
@@ -3535,9 +3594,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .ok()
         .map(|p| world.write_trajectory(p, &scene, &cameras.views))
         .transpose()?;
-    let Some((renderer, codec)) = device else {
+    let Some((mut renderer, codec)) = device else {
         let wants_report = matches!(j["frames_report"], J::Bool(true) | J::Obj(_));
-        if trajectory.is_none() && !wants_report {
+        if trajectory.is_none() && !wants_report && j["ui"]["report"] == J::Null {
             return fail("a shot dry run evaluates only with trajectory_out or frames_report");
         }
         let frames_report = if wants_report {
@@ -3582,7 +3641,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &world,
         &plan,
         codec,
-        &renderer,
+        &mut renderer,
         &vfx,
         &cameras,
         &lighting,
@@ -4041,6 +4100,7 @@ fn build_gpu_shot_setup(
             slot_ids: Vec::new(),
             actor_id_max: 0.0,
             hero_node_offset: 0,
+            combustion: film.combustion,
             screen_shaders: Vec::new(),
             screen_pictures: Vec::new(),
         },
@@ -4129,11 +4189,7 @@ fn actor_drawn_at<'a>(
 ) -> Option<(&'a Model, crate::model::World, M, &'a [bool])> {
     let t = clock.at(frame_idx as f64 / fps);
     let (world, place) = actor_pose_at(a, frame_idx, start, fps, clock);
-    let eval_f = if clock.has_speed_ramp() {
-        t * fps
-    } else {
-        frame_idx as f64
-    };
+    let eval_f = crate::keys::frame(t, fps);
     match a.sequence {
         Some(ref seq) => seq.resolve_index(eval_f, fps).map(|sf| {
             let sm = &*seq.frames[sf].0;
@@ -4241,7 +4297,6 @@ fn prepare_gpu_frame(
     effects: &crate::vfx::Effects,
     fluid_system: &crate::fluid2d::FluidSystem,
     clock: &crate::vfx::Clock,
-    has_ramp: bool,
     static_map: &ShotStaticMap,
     need_pose2d: bool,
     world_fx: &crate::shot_world::WorldFx,
@@ -4295,12 +4350,7 @@ fn prepare_gpu_frame(
         h,
         rgb: vec![0; w * h * 3],
     });
-    let eval_frame = if has_ramp {
-        clock.at(time) * fps
-    } else {
-        f as f64
-    };
-    // Material keys follow the actor clock (clips, beats, hitstops), in both paint and shading paths.
+    // The mesh and its material keys both follow the actor clock, including hitstops.
     let key_frame = crate::keys::frame(clock.at(time), fps);
     let push_gpu_mesh =
         |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
@@ -4380,7 +4430,7 @@ fn prepare_gpu_frame(
         // Keys patch the paint this frame draws: the mesh_sequence frame's when the actor has one.
         let drawn = match &a.sequence {
             Some(seq) => seq
-                .resolve_index(eval_frame, fps)
+                .resolve_index(key_frame, fps)
                 .and_then(|sf| seq.frames[sf].1.as_ref()),
             None => a.paint.as_ref(),
         };
@@ -4390,7 +4440,7 @@ fn prepare_gpu_frame(
             a.physics.pose(state, &mut world, place);
         }
         if let Some(ref seq) = a.sequence {
-            if let Some(sf) = seq.resolve_index(eval_frame, fps) {
+            if let Some(sf) = seq.resolve_index(key_frame, fps) {
                 let (ref sm, ref sp) = seq.frames[sf];
                 let sworld = sm.world(&sm.rest);
                 let seq_paint = frame_paint.as_ref().or(sp.as_ref());
@@ -4702,7 +4752,8 @@ fn prepare_gpu_frame(
                 }
             });
             vfx_quads.push(crate::gpu::GpuVfxQuad {
-                points: quad.map(|p| (p - origin).a().map(|v| v as f32)),
+                points: quad.points.map(|p| (p - origin).a().map(|v| v as f32)),
+                uv: quad.uv.map(|v| [v.0 as f32, v.1 as f32]),
                 colors: d.colors.map(|c| c.a().map(|v| v as f32)),
                 add: d.add,
                 noise: d.noise as f32,
@@ -4797,6 +4848,7 @@ fn prepare_gpu_frame(
         crate::gpu::GpuFrameInput {
             frame: f,
             time: vfx_t as f32,
+            combustion_tick: film.combustion.and_then(|c| c.tick(vfx_t)),
             origin,
             view,
             prev_view,

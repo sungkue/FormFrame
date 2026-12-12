@@ -151,6 +151,7 @@ impl J {
     /// 0.001 (a frame time or a far position keeps its value), in its shortest form (`0.5`,
     /// `1.7e-6`), -0 as 0; an integer (id, frame, count, bytes) exact. Under an
     /// `adjusted` key every number stays exact, so a `got` never prints equal to its `used`.
+    /// Executable loop beats keep their timing and playback rate in phase when reused as input.
     pub fn reply_text(&self) -> String {
         let mut s = String::new();
         self.encode(&mut s, true);
@@ -200,13 +201,18 @@ impl J {
             }
             Self::Obj(a) => {
                 s.push('{');
+                let cycle = round
+                    && a.get("loop") == Some(&Self::Bool(true))
+                    && a.contains_key("clip")
+                    && a.contains_key("speed");
                 for (i, (k, v)) in a.iter().enumerate() {
                     if i > 0 {
                         s.push(',')
                     }
                     st(k).encode(s, false);
                     s.push(':');
-                    v.encode(s, round && k != "adjusted")
+                    let timing = cycle && matches!(k.as_str(), "t0" | "t1" | "speed");
+                    v.encode(s, round && k != "adjusted" && !timing)
                 }
                 s.push('}')
             }

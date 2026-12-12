@@ -37,7 +37,7 @@ fn probe_times(path: &Path, packets: bool) -> R<Option<Vec<f64>>> {
     } else {
         ("-show_frames", "frame=best_effort_timestamp_time")
     };
-    let mut p = Command::new(crate::render_types::ffprobe())
+    let mut p = Command::new(crate::media::ffprobe())
         .args(["-v", "error", "-select_streams", "v:0", section])
         .args(["-show_entries", entries, "-of", "csv=p=0"])
         .arg(path)
@@ -169,7 +169,7 @@ pub fn review(j: &J) -> R<J> {
     let rows = selected.len().div_ceil(cols);
     let mut png = Png::new(Path::new(j["output"].s()?), cols * side, rows * side)?;
     // the decoder's own thread count (bit-exact at any count); scaling stays single-threaded
-    let mut proc=Command::new(crate::render_types::ffmpeg()).args(["-hide_banner","-loglevel","error","-nostdin","-i"]).arg(path).args(["-map","0:v:0","-an","-sn","-vf",&format!("scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2"),"-filter_threads","1","-threads","1","-fps_mode","passthrough","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let mut proc=Command::new(crate::media::ffmpeg()).args(["-hide_banner","-loglevel","error","-nostdin","-i"]).arg(path).args(["-map","0:v:0","-an","-sn","-vf",&format!("scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2"),"-filter_threads","1","-threads","1","-fps_mode","passthrough","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let decoded = (|| -> R<(Vec<J>, Vec<J>)> {
         crate::system::encoder(&proc)?;
         let mut reader = BufReader::new(proc.stdout.take().ok_or("ffmpeg output")?);

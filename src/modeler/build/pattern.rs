@@ -1,6 +1,6 @@
 use super::super::types::{AnchorRef, PatternMode, RawMesh, RegionBound, SinkSpec};
 use super::{merge_raw_meshes, orient_from_y};
-use crate::mesh_bvh::FlatBvh;
+use crate::modeler::SurfaceIndex;
 use crate::{Q, R, V};
 
 pub fn build_pattern(
@@ -10,24 +10,24 @@ pub fn build_pattern(
     resolve_y: &dyn Fn(&RegionBound) -> R<f64>,
     resolve_anchor: &dyn Fn(&AnchorRef) -> R<(V, V)>,
 ) -> R<RawMesh> {
-    let tris: Vec<[usize; 3]> = target_mesh
-        .map(|m| {
-            m.tris
-                .iter()
-                .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
-                .collect()
-        })
-        .unwrap_or_default();
-    let bvh = target_mesh.map(|m| FlatBvh::build(&m.pos, &tris));
-    let project = |p: V| -> (V, V) {
-        match (target_mesh, &bvh) {
-            (Some(m), Some(b)) if !b.is_empty() => {
-                let (_, q, n) = b.nearest_surface(p, &m.pos, &tris);
-                (q, n)
-            }
-            _ => (p, V::Y),
-        }
-    };
+    let index = target_mesh.map(SurfaceIndex::new);
+    build_indexed_pattern(
+        mode,
+        item_mesh,
+        target_mesh.zip(index.as_ref()),
+        resolve_y,
+        resolve_anchor,
+    )
+}
+
+pub(in crate::modeler) fn build_indexed_pattern(
+    mode: &PatternMode,
+    item_mesh: &RawMesh,
+    surface: Option<(&RawMesh, &SurfaceIndex)>,
+    resolve_y: &dyn Fn(&RegionBound) -> R<f64>,
+    resolve_anchor: &dyn Fn(&AnchorRef) -> R<(V, V)>,
+) -> R<RawMesh> {
+    let project = |p: V| surface.map_or((p, V::Y), |(mesh, index)| index.project(mesh, p));
     let mut points = Vec::new();
     let sink = match mode {
         PatternMode::Rows {
@@ -41,7 +41,7 @@ pub fn build_pattern(
             angle_range_deg,
             ..
         } => {
-            let Some(target) = target_mesh else {
+            let Some((target, _)) = surface else {
                 return crate::fail_hint(
                     "rows needs a target mesh",
                     "provide the surface named by on",
@@ -62,12 +62,18 @@ pub fn build_pattern(
                 let center = V(bb.center().0, y, bb.center().2);
                 let radius = bb.size().0.max(bb.size().2) * 1.5;
                 let samples = 360usize;
-                let path: Vec<V> = (0..=samples)
-                    .map(|i| {
-                        let a = (a0 + (a1 - a0) * i as f64 / samples as f64).to_radians();
-                        project(center + V(a.cos() * radius, 0.0, a.sin() * radius)).0
-                    })
-                    .collect();
+                let mut path = vec![V::default(); samples + 1];
+                let sample = |start, points: &mut [V]| {
+                    for (i, p) in points.iter_mut().enumerate() {
+                        let a = (a0 + (a1 - a0) * (start + i) as f64 / samples as f64).to_radians();
+                        *p = project(center + V(a.cos() * radius, 0.0, a.sin() * radius)).0;
+                    }
+                };
+                if target.tris.len() > 16_000 {
+                    crate::parallel::bands(&mut path, 1, &sample);
+                } else {
+                    sample(0, &mut path);
+                }
                 let mut lengths = vec![0.0; path.len()];
                 for i in 1..path.len() {
                     lengths[i] = lengths[i - 1] + (path[i] - path[i - 1]).len();

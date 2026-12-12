@@ -14,6 +14,116 @@ fn esc(p: &std::path::Path) -> String {
 }
 
 #[test]
+fn malformed_options_and_overrides_never_turn_a_plan_into_a_write() {
+    let dir = TempDir::new("plan_options");
+    let wd = dir.path();
+    fs::write(
+        wd.join("shot.json"),
+        r#"{"op":"shot","renderer":"cpu","frame":0,"width":64,"height":64,"ui":{"layers":[{"shape":{"rect":{"w":0.35,"h":0.6}}}]},"output":"frame.png"}"#,
+    )
+    .unwrap();
+    let check = |flags: &[&str], expected: &str| {
+        let mut args = vec!["shot", "--standalone", "--json"];
+        args.extend_from_slice(flags);
+        args.push("shot.json");
+        let out = run_cli(&args, None, Some(wd));
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), expected == "planned", "{message}");
+        assert!(message.contains(expected), "{args:?}: {message}");
+        assert_eq!(fs::read_dir(wd).unwrap().count(), 1, "{args:?}");
+    };
+    check(&["--dry-run"], "planned");
+    for option in ["--scope", "--pipe", "--allow", "--out-patch", "--override"] {
+        check(&[option, "--dry-run"], &format!("missing {option} value"));
+    }
+    check(
+        &["--dry-run", "--override", "dry_run=false"],
+        "cannot disable dry_run",
+    );
+    check(
+        &["--override", "op=make-model"],
+        "cannot change the operation",
+    );
+    check(
+        &["--dry-run", "--pick-cell", "1", "--out-patch", "pick.json"],
+        "cannot be combined with dry_run",
+    );
+    fs::write(wd.join("frame.png"), b"original").unwrap();
+    let out = run_cli(
+        &[
+            "shot",
+            "--standalone",
+            "--json",
+            "--dry-run",
+            "--final",
+            "shot.json",
+        ],
+        None,
+        Some(wd),
+    );
+    assert!(!out.status.success());
+    let reply = formframe::parse(&out.stdout).unwrap();
+    let error = reply["error"].s().unwrap();
+    assert!(
+        error.contains("--override output=") && error.contains("real render"),
+        "{error}"
+    );
+    assert_eq!(fs::read(wd.join("frame.png")).unwrap(), b"original");
+    assert_eq!(fs::read_dir(wd).unwrap().count(), 2);
+}
+
+#[test]
+fn help_and_standalone_schema_match_supported_options() {
+    for op in ["job-list", "job-wait", "job-cancel", "job-status", "shot"] {
+        let help = run_cli(&[op, "--help"], None, None);
+        assert!(help.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&help.stdout).contains("--dry-run"),
+            op == "shot",
+            "{op}"
+        );
+    }
+    let out = run_cli(&["shot", "--schema"], None, None);
+    assert!(out.status.success());
+    let schema = formframe::parse(&out.stdout).unwrap();
+    let defs = schema["$defs"].obj().unwrap();
+    assert!(!defs.is_empty());
+    for tail in std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .split("#/$defs/")
+        .skip(1)
+    {
+        let name = tail.split('"').next().unwrap();
+        assert!(defs.contains_key(name), "missing definition {name}");
+    }
+}
+
+#[test]
+fn shot_plans_reject_incompatible_output_formats() {
+    for (fields, expected) in [
+        (
+            r#""output":"movie.mp4","background":"transparent""#,
+            "transparent background requires PNG",
+        ),
+        (
+            r#""output":"still.png","frame":0,"audio":"a.wav""#,
+            "audio requires MP4",
+        ),
+    ] {
+        let job = formframe::parse(
+            format!(r#"{{"op":"shot","dry_run":true,"model":"hero.glb",{fields}}}"#).as_bytes(),
+        )
+        .unwrap();
+        let error = formframe::validate::pre_run(&job).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn real_run_names_missing_input_field_and_path_without_fixed_hint() {
     let dir = TempDir::new("err_inputs");
     let high = dir.path().join("high.glb");

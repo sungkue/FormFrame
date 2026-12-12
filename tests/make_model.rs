@@ -24,6 +24,187 @@ fn submit_err(job: &str) -> common::json::Val {
 }
 
 #[test]
+fn modeling_workflow_is_discoverable_and_reports_a_failed_mesh_check() {
+    let tmp = TempDir::new("mm_workflow");
+    let run = |cmd: &str, input: Option<&str>| {
+        let args: Vec<_> = cmd.split_whitespace().collect();
+        assert_eq!(args[0], "formframe");
+        let out = run_cli(&args[1..], input, Some(tmp.path()));
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let spec = run("formframe make-model spec", None);
+    for (name, signature) in [
+        ("box", "box(w,h,d"),
+        ("lathe", "revolve("),
+        ("mat", "steel"),
+    ] {
+        let topic = run(&format!("formframe make-model help {name}"), None);
+        assert!(topic.contains(signature) && spec.contains(topic.trim()));
+        assert!(!topic.contains("## eval"));
+    }
+    let card = run("formframe tool domain modeling --json", None);
+    let card = formframe::parse(card.as_bytes()).unwrap();
+    let cmd = card["workflow_cmd"].s().unwrap();
+    assert!(run("formframe make-model help", None).contains(cmd));
+    let workflow = formframe::parse(run(cmd, None).as_bytes()).unwrap();
+    let steps = &workflow["steps"];
+    assert_eq!(workflow["start"].s().unwrap(), "brief");
+    for name in steps.obj().unwrap().keys() {
+        let cmd = workflow["help"].s().unwrap().replace("<step>", name);
+        assert!(run(&cmd, None).starts_with(&format!("## {name}")));
+    }
+    fs::write(
+        tmp.path().join("model.mm"),
+        "_a = patch([[(0,0,0),(0,1,0)],[(1,0,0),(1,1,0)]])\n\
+         _b = patch([[(1,0,0),(1,1,0)],[(2,0,.1),(2,1,.1)]])\n\
+         panel = merge([_a,_b])",
+    )
+    .unwrap();
+    run(steps["form"]["run"].s().unwrap(), None);
+    let evidence = &steps["evidence"];
+    let qa = run(
+        evidence["run"].s().unwrap(),
+        Some(&evidence["jobs"]["mesh"].dump()),
+    );
+    let result = parse_json(&qa);
+    let result = result.get("result");
+    assert!(!result.get("passed").as_bool());
+    let issue = &result.get("topology").get("part_issues").as_arr()[0];
+    assert_eq!(issue.get("part").as_str(), "panel");
+    let seam = result.get("surface_flow").get("normal_seams");
+    assert_eq!(seam.get("checked_edges").as_f64(), 1.0);
+    assert_eq!(seam.get("split_edges").as_f64(), 1.0);
+    assert_eq!(seam.get("max_angle_deg").as_f64(), 5.71);
+    assert_eq!(seam.get("worst").get("part").as_str(), "panel");
+    assert_eq!(steps["accept"]["if_failed"].s().unwrap(), "repair");
+    assert_eq!(steps["repair"]["next"].s().unwrap(), "form");
+}
+
+#[test]
+fn mesh_qa_reports_the_affected_parts_instead_of_the_first_node() {
+    let tmp = TempDir::new("mm_parts");
+    let code = "base = box(1,1,1)\n\
+                panel = patch([[(0,0,1),(0,1,1)],[(1,0,1),(1,1,1)]])\n\
+                spark = sphere(1,scale=(.0054,.0054,.003),segs=36,rings=24) | move(.09,.766,1.243)";
+    fs::write(tmp.path().join("parts.mm"), code).unwrap();
+    let built = run_cli(
+        &["make-model", "eval", "parts.mm", "-o", "parts.glb"],
+        None,
+        Some(tmp.path()),
+    );
+    assert!(built.status.success(), "{built:?}");
+    let output = submit_ok(&format!(
+        r#"{{"op":"mesh-qa","model":{},"stage":4}}"#,
+        json_quote(&tmp.path().join("parts.glb").to_string_lossy())
+    ));
+    let result = output.get("result");
+    let topology = result.get("topology");
+    let parts = topology.get("part_issues").as_arr();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    let panel = parts
+        .iter()
+        .find(|p| p.get("part").as_str() == "panel")
+        .unwrap();
+    assert_eq!(panel.get("boundary_edges").as_f64(), 4.0);
+    let spark = parts
+        .iter()
+        .find(|p| p.get("part").as_str() == "spark")
+        .unwrap();
+    let count = spark.get("non_manifold_edges").as_f64();
+    assert!(count > 0.0);
+    assert_eq!(topology.get("non_manifold_edges").as_f64(), count);
+    let fixes = result.get("gate").get("suggested_patches").as_arr();
+    for (check, part) in [("NON_MANIFOLD", "spark"), ("NOT_WATERTIGHT", "panel")] {
+        let fix = fixes
+            .iter()
+            .find(|p| p.get("check").as_str() == check)
+            .unwrap();
+        assert_eq!(fix.get("part").as_str(), part);
+    }
+}
+
+#[test]
+fn surface_hit_measures_layers_and_builds_details_without_copying_the_base() {
+    let tmp = TempDir::new("mm_surface");
+    let eval = |code: &str, flags: &[&str]| {
+        fs::write(tmp.path().join("part.mm"), code).unwrap();
+        let mut args = vec!["make-model", "eval", "part.mm"];
+        args.extend_from_slice(flags);
+        run_cli(&args, None, Some(tmp.path()))
+    };
+    let base = eval(
+        "back = box(2,2,2)\nfront = box(1,1,0.5) | move(0,0,1.5)",
+        &["-o", "base.glb"],
+    );
+    assert!(base.status.success(), "{base:?}");
+    let original = fs::read(tmp.path().join("base.glb")).unwrap();
+    let flags = ["--surface", "base.glb"];
+    let code =
+        "p,n = surface_hit((0,0,3),(0,0,-2))\nset_landmark('tip',p)\nset_landmark('normal',n)";
+    let report = eval(code, &flags);
+    assert!(report.status.success(), "{report:?}");
+    let doc = parse_json(std::str::from_utf8(&report.stdout).unwrap());
+    let marks = doc.get("rig").get("landmarks");
+    assert_eq!(marks.get("tip").as_arr()[2].as_f64(), 1.75);
+    assert_eq!(marks.get("normal").as_arr()[2].as_f64(), 1.0);
+    let detail = eval(
+        &format!("{code}\nstud = sphere(0.05) | move(p)"),
+        &["--surface", "base.glb", "-o", "detail.glb"],
+    );
+    assert!(detail.status.success(), "{detail:?}");
+    let doc = parse_json(std::str::from_utf8(&detail.stdout).unwrap());
+    assert_eq!(doc.get("totals").get("parts").as_f64(), 1.0);
+    assert!(tmp.path().join("detail.glb").is_file());
+    for invalid in [
+        "surface_hit((2,0,3),(0,0,-1))",
+        "surface_hit((0,0,3),(0,0,0))",
+        "surface_hit((0,0,3),(0,0,1))",
+    ] {
+        let out = eval(
+            &format!("p,n = {invalid}\na = sphere(0.1) | move(p)"),
+            &flags,
+        );
+        assert!(!out.status.success());
+        assert!(format!("{out:?}").contains("surface_hit"));
+    }
+    let write = eval(
+        "a = box(1,1,1)",
+        &["--surface", "base.glb", "-o", "./base.glb"],
+    );
+    assert!(!write.status.success());
+    assert_eq!(fs::read(tmp.path().join("base.glb")).unwrap(), original);
+}
+
+#[test]
+fn dense_surface_placement_and_pattern_match_across_thread_counts() {
+    let tmp = TempDir::new("mm_dense_surface");
+    let job = r#"{
+        "op":"make-model", "output":"model.glb", "overwrite":true,
+        "parts":{
+            "orb":{"sphere":{"r":0.4,"segs":128,"rings":80},"mat":"stone"},
+            "badge":{"sphere":{"r":0.02},"on":{"surface":"orb","near":"orb.front"},"mat":"gold"},
+            "studs":{"pattern":{"rows":{"on":"orb","from":-0.1,"to":0.1,"rows":2,"count_per_row":8}},
+                     "item":{"sphere":{"r":0.01,"segs":8,"rings":4}},"mat":"brass"}
+        }
+    }"#;
+    let run = |threads| {
+        let reply = common::run_cli_checked(tmp.path(), Some(threads), job);
+        let result = reply.get("result");
+        assert!(result.get("parts").get("orb").get("tris").as_f64() > 16_000.0);
+        assert_eq!(result.get("contacts").as_arr().len(), 2);
+        (
+            result.clone(),
+            fs::read(tmp.path().join("model.glb")).unwrap(),
+        )
+    };
+    let (serial, glb) = run(1);
+    let (parallel, other) = run(4);
+    assert_eq!(serial, parallel);
+    assert!(glb == other, "parallel projection changed the GLB");
+}
+
+#[test]
 fn relational_placement_gap_and_parent_resize() {
     let tmp = TempDir::new("mm_rel");
     let glb1 = tmp.path().join("rel1.glb");
@@ -857,6 +1038,156 @@ fn center_of(rep: &common::json::Val, part: &str) -> [f64; 3] {
 
 fn near(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
     a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= tol)
+}
+
+#[test]
+fn script_dimensions_follow_named_parameters_and_default_axes() {
+    let rep = eval_mm(
+        r#"
+cone_named = cone(r_bottom=0.5, r_top=0.05, h=1)
+cone_pos = cone(0.5, 0.05, 1)
+cone_mixed = cone(0.5, 0.05, h=1)
+tile = extrude(rect2d(2,1), 0.25)
+tile_y = extrude(rect2d(2,1), 0.25, axis="y")
+panel = extrude(poly2d=rect2d(2,1), from_v=-0.25, to_v=0.5)
+panel_cm = extrude(rect2d(2,1), "-25cm", "50cm")
+back = box(2,4,6) | move(0,7,12) | align_z0()
+loop_pos = torus(1,0.05,90,16,8,"back")
+loop_kw = torus(1,0.05,90,16,8,facing="back")
+arc_pos = revolve([(1,0),(1,2)],16,90,"back")
+arc_kw = revolve([(1,0),(1,2)],16,90,facing="back")
+"#,
+    );
+    let bb = |name| bbox_of(&rep, name);
+    assert_eq!(bb("cone_named"), ([-0.5; 3], [0.5; 3]));
+    assert_eq!(bb("cone_named"), bb("cone_pos"));
+    assert_eq!(bb("cone_mixed"), bb("cone_pos"));
+    assert_eq!(bb("tile").1, [1.0, 0.5, 0.125]);
+    assert_eq!(bb("tile_y").1, [1.0, 0.125, 0.5]);
+    assert_eq!(bb("panel"), ([-1.0, -0.5, -0.25], [1.0, 0.5, 0.5]));
+    assert_eq!(bb("panel"), bb("panel_cm"));
+    assert_eq!(bb("back"), ([-1.0, 5.0, 0.0], [1.0, 9.0, 6.0]));
+    assert_eq!(bb("loop_pos"), bb("loop_kw"));
+    assert_eq!(bb("arc_pos"), bb("arc_kw"));
+    assert!(bb("loop_pos").1[2] < 0.0 && bb("arc_pos").0[2] < 0.0);
+}
+
+#[test]
+fn script_pivots_preserve_part_geometry_and_shift_the_scene_once() {
+    let tmp = TempDir::new("mm_pivot");
+    let path = tmp.path().join("part.glb");
+    let script = json_quote(
+        "tile = box(2,4,6) | set_pivot(0,2,3) | move(0,7,12)\nset_landmark('tip',tile.top)",
+    );
+    let report = submit_ok(&format!(
+        r#"{{"op":"make-model","script":{script},"pivot":"tile.center","output":{}}}"#,
+        json_quote(&path.to_string_lossy())
+    ));
+    let result = report.get("result");
+    assert_eq!(center_of(result, "tile"), [0.0; 3]);
+    assert_eq!(
+        result.get("rig").get("landmarks").get("tip"),
+        &parse_json("[0,2,0]")
+    );
+    let (doc, bin) = read_glb(&path);
+    let node = &doc.get("nodes").as_arr()[0];
+    assert_eq!(node.get("translation"), &parse_json("[0,2,3]"));
+    let prim = &doc.get("meshes").as_arr()[0].get("primitives").as_arr()[0];
+    let pos = accessor(
+        &doc,
+        &bin,
+        prim.get("attributes").get("POSITION").as_f64() as usize,
+    );
+    let min = [0, 1, 2].map(|i| pos.iter().map(|v| v[i]).fold(f64::INFINITY, f64::min));
+    assert_eq!(min, [-1.0, -4.0, -6.0]);
+    let plan = |pivot| {
+        format!(r#"{{"op":"make-model","script":{script},"pivot":"{pivot}","dry_run":true}}"#)
+    };
+    let positioned = submit_ok(&plan("tile@0.25"));
+    assert_eq!(
+        center_of(positioned.get("result").get("preview"), "tile"),
+        [0.0, 1.0, 0.0]
+    );
+    for invalid in ["tile.missing", "missing.top", "tile@1.5"] {
+        assert!(
+            submit_err(&plan(invalid))
+                .get("error")
+                .as_str()
+                .contains("pivot")
+        );
+    }
+    let shifted = eval_mm("tile = box(2,4,6)\nset_pivot(0,2,3)");
+    assert_eq!(center_of(&shifted, "tile"), [0.0, -2.0, -3.0]);
+}
+
+#[test]
+fn script_landmarks_can_place_a_mesh_and_retain_explicit_overrides() {
+    let rep = eval_mm(
+        r#"
+set_landmark("wrist.R", (0,1,0))
+joints = humanoid_landmarks(H=2)
+tile = box(1,1,1) | move(joints["pelvis"])
+rail = sweep(section=rect2d(0.1,0.1), path=[(0,0,0),(0,1,0)])
+"#,
+    );
+    assert_eq!(center_of(&rep, "tile"), [0.0, 1.06, 0.0]);
+    assert_eq!(
+        rep.get("rig").get("landmarks").get("wrist.R"),
+        &parse_json("[0,1,0]")
+    );
+    assert_eq!(bbox_of(&rep, "rail").1[1], 1.0);
+}
+
+#[test]
+fn dry_script_never_writes_previews_but_eval_can_preview_without_a_glb() {
+    let tmp = TempDir::new("mm_preview_plan");
+    let png = tmp.path().join("quad.png");
+    let script = "tile = box(2,4,6)";
+    let response = submit_ok(&format!(
+        r#"{{"op":"make-model","script":{},"preview":{},"dry_run":true}}"#,
+        json_quote(script),
+        json_quote(&png.to_string_lossy())
+    ));
+    assert_eq!(response.get("result").get("status").as_str(), "planned");
+    assert!(!png.exists());
+    fs::write(tmp.path().join("tile.mm"), script).unwrap();
+    for flag in [
+        "--preview",
+        "--shot",
+        "--pipe",
+        "--preset",
+        "--renderer",
+        "-o",
+    ] {
+        let bad = run_cli(
+            &[
+                "make-model",
+                "eval",
+                "tile.mm",
+                "-o",
+                "tile.glb",
+                flag,
+                "--dry-run",
+            ],
+            None,
+            Some(tmp.path()),
+        );
+        assert!(!bad.status.success(), "{flag}: {bad:?}");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "{flag}");
+    }
+    let mut args = vec![
+        "make-model",
+        "eval",
+        "tile.mm",
+        "--preview",
+        "quad.png",
+        "--dry-run",
+    ];
+    let dry = run_cli(&args, None, Some(tmp.path()));
+    assert!(dry.status.success() && !png.exists(), "{dry:?}");
+    args.pop();
+    let real = run_cli(&args, None, Some(tmp.path()));
+    assert!(real.status.success() && png.is_file(), "{real:?}");
 }
 
 #[test]

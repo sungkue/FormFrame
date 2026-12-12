@@ -124,6 +124,25 @@ fn named_times_render_like_their_numbers() {
     assert!(has(plan.get("result").get("marks"), "hit", 30.), "{plan:?}");
 }
 
+#[test]
+fn impact_time_is_in_output_seconds_even_with_a_speed_ramp() {
+    let dir = TempDir::new("w3b_impact_clock");
+    hero(dir.path());
+    let render = |name: &str, t0: &str| {
+        let job = format!(
+            r#"{{"op":"shot","model":"hero.gltf","clip":"Action","frame":10,"fps":10,{VIEW},"output":"{name}.png",
+                "marks":{{"cue":1}},"time_scale_keys":[{{"t":0,"scale":0.5}}],
+                "impact_frames":[{{"kind":"impact_flash","mode":"invert","t0":{t0},"duration_frames":1,"strength":1}}]}}"#
+        );
+        run(dir.path(), &job, false);
+        fs::read(dir.path().join(format!("{name}.png"))).unwrap()
+    };
+    let numeric = render("numeric", "1");
+    assert!(numeric != render("earlier", "0.5"));
+    assert!(numeric == render("literal", r#""1s""#));
+    assert!(numeric == render("named", r#""cue""#));
+}
+
 /// A clip event plays once per pass of its clip: the base clip at 0.4 s, the beat from 0.5 s at
 /// 0.9 s (actor clock). A hitstop at 0.2 s for 0.1 s moves both 0.1 s later on the output clock; a
 /// hitstop named at the second event starts there (1.0 s); an offset that lands between frames

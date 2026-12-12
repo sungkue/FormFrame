@@ -66,6 +66,25 @@ fn mask_bbox(mask: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, us
     })
 }
 
+fn pad_reference<T: Copy + Default>(
+    data: Vec<T>,
+    width: usize,
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+) -> Vec<T> {
+    if width == w && data.len() == w * h {
+        return data;
+    }
+    let mut padded = vec![T::default(); w * h];
+    for (row, src) in data.chunks_exact(width).enumerate() {
+        let i = (row + y) * w + x;
+        padded[i..i + width].copy_from_slice(src);
+    }
+    padded
+}
+
 fn extract_boundary(mask: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut edge = vec![0u8; w * h];
     for y in 0..h {
@@ -329,15 +348,15 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     s,
                     rcx,
                     mcx,
-                    0.5 * (ry0 + ry1) as f64,
-                    0.5 * (my0 + my1) as f64,
+                    0.5 * (ry0 + ry1 - 1) as f64,
+                    0.5 * (my0 + my1 - 1) as f64,
                 )
             } else {
                 let s = rw_fg / mw_fg.max(1.0);
                 (
                     s,
-                    0.5 * (rx0 + rx1) as f64,
-                    0.5 * (mx0 + mx1) as f64,
+                    0.5 * (rx0 + rx1 - 1) as f64,
+                    0.5 * (mx0 + mx1 - 1) as f64,
                     rcy,
                     mcy,
                 )
@@ -346,6 +365,27 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             (1.0, 0.0, 0.0, 0.0, 0.0)
         };
 
+        // Aligned geometry outside the reference still counts as excess. Transform pixel
+        // boundaries, then pad the comparison only, leaving the requested overlay at its input size.
+        let extent = |lo: usize, hi: usize, src: f64, dst: f64, size: usize| {
+            let edge = |v: usize| ((v as f64 - 0.5 - src) * scale + dst).ceil();
+            let before = (-edge(lo)).max(0.0) as usize;
+            (before, before + size.max(edge(hi) as usize))
+        };
+        let (width, height) = (rw, rh);
+        let (dx, rw) = extent(mx0, mx1, mod_ax, ref_ax, width);
+        let (dy, rh) = extent(my0, my1, mod_oy, ref_oy, height);
+        // Distance maps use u16. Budget for masks, normals, luminance, gradients and distance maps.
+        if rw + rh > u16::MAX as usize || rw * rh > crate::system::mem_budget_bytes() / 64 {
+            return fail(
+                "shape-diff aligned silhouette too large; reduce reference size or use auto_align=false",
+            );
+        }
+        let ref_mask = pad_reference(ref_mask, width, rw, rh, dx, dy);
+        let ref_luma = pad_reference(ref_luma, width, rw, rh, dx, dy);
+        let (rx0, rx1, ry0, ry1) = (rx0 + dx, rx1 + dx, ry0 + dy, ry1 + dy);
+        let (rcx, rcy) = (rcx + dx as f64, rcy + dy as f64);
+        let (ref_ax, ref_oy) = (ref_ax + dx as f64, ref_oy + dy as f64);
         let mut mod_mask = vec![0u8; rw * rh];
         let mut mod_norm = vec![[0.0f32; 3]; rw * rh];
         let mut mod_curv = vec![0.0f32; rw * rh];
@@ -355,7 +395,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             } else {
                 y as f64
             };
-            if src_y_f < 0.0 || src_y_f >= rh as f64 {
+            if src_y_f < 0.0 || src_y_f >= height as f64 {
                 continue;
             }
             let sy = src_y_f as usize;
@@ -365,11 +405,11 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 } else {
                     x as f64
                 };
-                if src_x_f < 0.0 || src_x_f >= rw as f64 {
+                if src_x_f < 0.0 || src_x_f >= width as f64 {
                     continue;
                 }
                 let sx = src_x_f as usize;
-                let si = sy * rw + sx;
+                let si = sy * width + sx;
                 let di = y * rw + x;
                 mod_mask[di] = bufs.mask[si];
                 mod_norm[di] = bufs.normals[si];
@@ -383,7 +423,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         let amw = (amx1 - amx0) as f64;
         let amh = (amy1 - amy0) as f64;
         let ref_ar = rw_fg / rh_fg.max(1.0);
-        let mod_ar = amw / amh.max(1.0);
+        let mod_ar = mw_fg / mh_fg.max(1.0);
         let aspect_err_pct = (mod_ar - ref_ar) / ref_ar.max(1e-6) * 100.0;
 
         let sil_iou = iou(&packed(&ref_mask), &packed(&mod_mask));
@@ -597,8 +637,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
 
         let overlay = want_overlay.then(|| {
-            let mut img = Image::new(rw, rh);
-            for i in 0..rw * rh {
+            let mut img = Image::new(width, height);
+            for (pixel, rgb) in img.rgb.chunks_exact_mut(3).enumerate() {
+                let i = (pixel / width + dy) * rw + pixel % width + dx;
                 let r_fg = ref_mask[i] != 0;
                 let m_fg = mod_mask[i] != 0;
                 let base = ref_luma[i];
@@ -626,7 +667,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                         [g, g, g]
                     }
                 };
-                img.rgb[3 * i..3 * i + 3].copy_from_slice(&color);
+                rgb.copy_from_slice(&color);
             }
             img
         });
@@ -635,7 +676,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             view_name: rv.name.to_owned(),
             iou: sil_iou,
             chamfer_px,
-            chamfer_diag_pct: chamfer_px / (rw as f64).hypot(rh as f64) * 100.0,
+            chamfer_diag_pct: chamfer_px / (width as f64).hypot(height as f64) * 100.0,
             aspect_err_pct,
             internal_edge_match,
             slice_errors,
@@ -842,7 +883,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 ("view", st(&s.view)),
                 ("axis", st(axis_str)),
                 ("span", nums(s.span.map(round4))),
-                ("width_err_pct", J::Num(round2(s.width_err_pct))),
+                ("width_err_pct", J::Num(s.width_err_pct)),
                 ("center_shift_m", J::Num(round4(s.center_shift_m))),
                 ("recommended_scale", J::Num(round4(s.recommended_scale))),
                 ("recommended_offset_m", J::Num(round4(s.recommended_offset_m))),
@@ -862,14 +903,11 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ("ok", J::Bool(true)),
         ("op", st("shape-diff")),
         ("summary", st(&summary)),
-        ("silhouette_iou", J::Num(round4(avg_iou))),
-        ("contour_chamfer_px", J::Num(round2(avg_chamfer))),
-        (
-            "contour_chamfer_diag_pct",
-            J::Num(round4(avg_chamfer_diag_pct)),
-        ),
-        ("aspect_ratio_err_pct", J::Num(round2(worst_aspect_err))),
-        ("slice_width_err_pct", J::Num(round2(worst_slice_pct))),
+        ("silhouette_iou", J::Num(avg_iou)),
+        ("contour_chamfer_px", J::Num(avg_chamfer)),
+        ("contour_chamfer_diag_pct", J::Num(avg_chamfer_diag_pct)),
+        ("aspect_ratio_err_pct", J::Num(worst_aspect_err)),
+        ("slice_width_err_pct", J::Num(worst_slice_pct)),
     ]);
     if let Ok(p) = j["output_overlay"].s() {
         out["output_overlay"] = st(p);
@@ -891,7 +929,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             ("span", nums(s.span.map(round4))),
             ("ref_width_px", J::Num(round2(s.ref_width_px))),
             ("model_width_px", J::Num(round2(s.model_width_px))),
-            ("width_err_pct", J::Num(round2(s.width_err_pct))),
+            ("width_err_pct", J::Num(s.width_err_pct)),
             ("center_shift_m", J::Num(round4(s.center_shift_m))),
             ("recommended_scale", J::Num(round4(s.recommended_scale))),
             (

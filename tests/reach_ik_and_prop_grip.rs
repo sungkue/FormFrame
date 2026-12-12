@@ -1204,7 +1204,7 @@ fn finger_override_beats_box_support_preset() {
 }
 
 #[test]
-fn auto_apply_safe_fixes_penetration_only_when_enabled() {
+fn verification_preserves_the_pose_until_the_caller_applies_a_candidate() {
     let tmp = TempDir::new("auto_delta");
     let src = write_fixture(&tmp, "crate.glb", &fx_crate());
     let reach = format!(
@@ -1235,43 +1235,43 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
     );
     assert_eq!(res.get("auto_corrections"), &Val::Null);
     assert!(crate_penetration(&score(&bad, "Bad", r#", "mesh_penetration":true"#), 0, 50) > 0.);
+    let unverified = tmp.path().join("unverified.glb");
+    delta_edit(&src, &unverified, "Bad", &reach, "");
+    assert_eq!(fs::read(&bad).unwrap(), fs::read(&unverified).unwrap());
+    assert!(!res.get("gate").get("failures").as_arr().is_empty());
+    let retired = tmp.path().join("retired.glb");
+    let request = format!(
+        r#"{{"op":"clip-edit","model":"{}","source_clip":"Idle","clip":"Invalid","output":"{}","fps":30,"reach_ik":[{reach}],"verify_with_gate":true,"auto_apply_safe":true}}"#,
+        esc_path(&src),
+        esc_path(&retired)
+    );
+    for args in [
+        vec!["submit", "--standalone", "--json", "-"],
+        vec!["submit", "--standalone", "--dry-run", "--json", "-"],
+    ] {
+        let output = run_cli(&args, Some(&request), None);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("auto_apply_safe"));
+        assert!(!retired.exists());
+    }
     let good = tmp.path().join("good.glb");
+    assert!(value <= 3.);
+    let selected = reach.replace(
+        "\"palm_clearance_cm\":0",
+        &format!("\"palm_clearance_cm\":{value}"),
+    );
     let res = delta_edit(
         &src,
         &good,
         "Good",
-        &reach,
-        r#", "verify_with_gate":true,"auto_apply_safe":true"#,
+        &selected,
+        r#", "verify_with_gate":true,"auto_apply_safe":false"#,
     );
-    eprintln!(
-        "auto_apply_safe 51 frames: total_ms {:.1} (reach_solve_ms {:.2}), {} correction step(s)",
-        res.get("total_ms").as_f64(),
-        res.get("reach_solve_ms").as_f64(),
-        res.get("auto_corrections").as_arr().len()
-    );
-    assert_eq!(res.get("gate").get("status").as_str(), "PASS");
-    assert_eq!(res.get("auto_stop").as_str(), "pass", "{res:?}");
-    let steps = res.get("auto_corrections").as_arr();
-    assert!((1..=3).contains(&steps.len()));
-    assert_eq!(
-        res.get("auto_best_step").as_f64() as usize,
-        steps.len(),
-        "{res:?}"
-    );
-    assert!(
-        steps.last().unwrap().get("entries").as_arr()[0]
-            .get("palm_clearance_cm")
-            .as_f64()
-            <= 3.
-    );
-    // History: what each step changed and the gate failures before / after it.
-    let first = &steps[0];
-    assert_eq!(
-        first.get("changes").as_arr()[0].get("path").as_str(),
-        "reach_ik.0.palm_clearance_cm",
-        "{first:?}"
-    );
-    assert!(!first.get("before").as_arr().is_empty(), "{first:?}");
+    assert_eq!(res.get("gate").get("status").as_str(), "PASS", "{res:?}");
+    assert_eq!(res.get("auto_corrections"), &Val::Null);
+    assert_eq!(res.get("auto_best_step"), &Val::Null);
+    assert_eq!(res.get("auto_stop"), &Val::Null);
+    assert!(crate_penetration(&score(&bad, "Bad", r#", "mesh_penetration":true"#), 0, 50) > 0.);
     assert_eq!(
         crate_penetration(&score(&good, "Good", r#", "mesh_penetration":true"#), 0, 50),
         0.
@@ -1296,27 +1296,27 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
         esc_path(&src),
         esc_path(&tmp.path().join("stray.glb"))
     ));
-    // A failure no micro step can fix (unreachable cup, no penetration) must not burn retries.
+    // An unreachable cup has no valid clearance candidate.
     let far = write_fixture(&tmp, "far.glb", &fx_cup_at([0.35, 1.05, 1.40]));
     let res = delta_edit(
         &far,
         &tmp.path().join("far_auto.glb"),
         "FarAuto",
         &cup_reach(10, 20),
-        r#", "verify_with_gate":true,"auto_apply_safe":true"#,
+        r#", "verify_with_gate":true,"auto_apply_safe":false"#,
     );
     assert_eq!(res.get("gate").get("status").as_str(), "FAIL", "{res:?}");
     assert!(
         res.get("auto_corrections").as_arr_or_empty().is_empty(),
         "{res:?}"
     );
-    // ... and says why the loop stopped (as data).
-    assert_eq!(res.get("auto_stop").as_str(), "no_patch", "{res:?}");
-    assert_eq!(res.get("auto_best_step").as_f64(), 0., "{res:?}");
+    assert_eq!(res.get("suggested_patches"), &Val::Null);
+    assert_eq!(res.get("auto_stop"), &Val::Null);
+    assert_eq!(res.get("auto_best_step"), &Val::Null);
     // Same edit as a batch step: temp attempts stay out of the published outputs.
     let root = tmp.path().join("batch_root");
     let job = format!(
-        r#"{{"op":"batch","root_dir":"{}","actions":[{{"name":"crate","version":"v1","steps":[{{"id":"fix","op":"clip-edit","model":"{}","source_clip":"Idle","clip":"Batch","fps":30,"reach_ik":[{reach}],"verify_with_gate":true,"auto_apply_safe":true,"bake_to_clip":true}}]}}]}}"#,
+        r#"{{"op":"batch","root_dir":"{}","actions":[{{"name":"crate","version":"v1","steps":[{{"id":"fix","op":"clip-edit","model":"{}","source_clip":"Idle","clip":"Batch","fps":30,"reach_ik":[{reach}],"verify_with_gate":true,"auto_apply_safe":false,"bake_to_clip":true}}]}}]}}"#,
         esc_path(&root),
         esc_path(&src)
     );
@@ -1365,10 +1365,9 @@ fn auto_apply_safe_fixes_penetration_only_when_enabled() {
     );
 }
 
-/// auto_apply_safe on a prop_socket goal: the palm patch does not parse there (no rigid mesh on the socket
-/// node), so it stays unpatched, the loop stops, and the request's own attempt is published as a result.
+/// A socket with no rigid mesh cannot accept the palm-clearance candidate.
 #[test]
-fn thin_k1_auto_apply_safe_socket_returns_best_attempt() {
+fn socket_reports_invalid_candidate_without_changing_the_clip() {
     let tmp = TempDir::new("auto_socket");
     let src = write_fixture(&tmp, "bottle.glb", &fx_bottle());
     let out = tmp.path().join("sock.glb");
@@ -1378,14 +1377,14 @@ fn thin_k1_auto_apply_safe_socket_returns_best_attempt() {
         &out,
         "Sock",
         reach,
-        r#", "verify_with_gate":true,"auto_apply_safe":true"#,
+        r#", "verify_with_gate":true,"auto_apply_safe":false"#,
     );
     assert!(out.exists());
     // Fixture self-check: the socket sits inside the bottle and the hand box, so the gate fails on mesh penetration.
     assert_ne!(res.get("gate").get("status").as_str(), "PASS", "{res:?}");
-    assert_eq!(res.get("auto_stop").as_str(), "no_patch", "{res:?}");
-    assert_eq!(res.get("auto_best_step").as_f64(), 0., "{res:?}");
-    assert!(res.get("auto_corrections").as_arr().is_empty(), "{res:?}");
+    assert_eq!(res.get("auto_stop"), &Val::Null);
+    assert_eq!(res.get("auto_best_step"), &Val::Null);
+    assert_eq!(res.get("auto_corrections"), &Val::Null);
     let rejected = res.get("auto_rejected_patches").as_arr();
     assert_eq!(
         rejected[0].get("path").as_str(),

@@ -11,7 +11,6 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
@@ -355,7 +354,9 @@ impl Marks {
         match self.map.get_mut(&name) {
             Some((at, None)) if from.is_none() => {
                 at.push((t, clock));
-                at.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if at.len() > 1 && at[at.len() - 2].0 > t {
+                    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
                 Ok(())
             }
             Some((_, old)) => {
@@ -510,6 +511,57 @@ pub fn table_rows(v: &J, field: &str) -> R<Vec<(String, f64)>> {
         }
     }
     Ok(out)
+}
+
+fn event_name(name: &str) -> bool {
+    let code = name.split(':').next().unwrap_or_default();
+    code.contains('_')
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub(crate) fn time_name(expr: &str) -> Option<&str> {
+    if let Base::Name(..) = parse(expr).ok()?.base {
+        // The sync report's reference time must keep #n when stripping a layer offset.
+        Some(&expr[..name_at(expr, 0).ok()?.2])
+    } else {
+        None
+    }
+}
+
+fn graphics_slots(v: &J, path: &mut Vec<Seg>, timed: bool, found: &mut Found) {
+    match v {
+        J::Str(expr) if timed => found.slots.push(Slot::field(
+            path.clone(),
+            false,
+            expr,
+            Kind::At(TimeClock::Output, Unit::S),
+        )),
+        J::Obj(map) => {
+            for (k, value) in map {
+                if k == "with" {
+                    continue;
+                }
+                path.push(Seg::K(k.clone()));
+                graphics_slots(
+                    value,
+                    path,
+                    matches!(k.as_str(), "t0" | "t1" | "t" | "_base"),
+                    found,
+                );
+                path.pop();
+            }
+        }
+        J::Arr(list) => {
+            for (i, value) in list.iter().enumerate() {
+                path.push(Seg::I(i));
+                graphics_slots(value, path, timed, found);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
 }
 
 /// An `s:edit` time: number = edit seconds, literals, `<mark>[#n][+-<n>s|f]` over `marks` (edit
@@ -1116,7 +1168,6 @@ struct Ctx<'a> {
     proximity: bool,
     script_ran: bool,
     state: Option<J>,
-    anchored: OnceCell<Vec<bool>>,
     load: &'a dyn Fn(&Path) -> R<Arc<Model>>,
 }
 
@@ -1134,9 +1185,25 @@ pub fn resolve(
     if matches!(op, "batch" | "edit" | "sound") {
         return Ok(None);
     }
+    let prepared = if matches!(mode, Mode::Full) {
+        crate::ui::mograph::prepare(j)?
+    } else {
+        None
+    };
+    let j = prepared.as_ref().unwrap_or(j);
     let (spec, defs) = crate::validate::op_schema(op)?;
     let mut found = Found::default();
     walk(j, spec, defs, &mut vec![], &mut found);
+    if prepared.is_some() {
+        for key in ["layers", "camera", "report_at"] {
+            graphics_slots(
+                &j["ui"][key],
+                &mut vec![Seg::K("ui".into()), Seg::K(key.into())],
+                key == "report_at",
+                &mut found,
+            );
+        }
+    }
     let script = j["script"].list().unwrap_or(&[]);
     let full = matches!(mode, Mode::Full);
     if !full {
@@ -1170,6 +1237,7 @@ pub fn resolve(
         && !list_marks
         && !script_named
         && j["marks"] == J::Null
+        && prepared.is_none()
     {
         return Ok(None);
     }
@@ -1271,7 +1339,6 @@ impl<'a> Ctx<'a> {
             proximity: false,
             script_ran: false,
             state,
-            anchored: OnceCell::new(),
             load,
         };
         for s in &mut cx.slots {
@@ -1286,6 +1353,12 @@ impl<'a> Ctx<'a> {
         }
         if let Ok(m) = j["marks"].obj() {
             for (name, v) in m {
+                check_name(name, &format!("marks.{name}"))?;
+                cx.request_mark(name, v)?;
+            }
+        }
+        if let Ok(m) = j["ui"]["_marks"].obj() {
+            for (name, v) in m {
                 cx.request_mark(name, v)?;
             }
         }
@@ -1294,7 +1367,6 @@ impl<'a> Ctx<'a> {
 
     fn request_mark(&mut self, name: &str, v: &J) -> R<()> {
         let field = format!("marks.{name}");
-        check_name(name, &field)?;
         let at = if v["trigger"] != J::Null {
             if !self.engine {
                 return fail(&format!(
@@ -1367,8 +1439,19 @@ impl<'a> Ctx<'a> {
     }
 
     fn run(&mut self, script_named: bool) -> R<()> {
+        let mut physics_checked = false;
         loop {
             let mut progress = self.step_slots()?;
+            if self.job["ui"]["layers"] != J::Null && self.full
+                && self.slots.iter().any(|s| matches!(&s.need, Some(Need::Name(n)) if n.starts_with("layer:") && n.contains(":edge")))
+            {
+                for (name,t) in crate::ui::mograph::edges(&self.job["ui"]["layers"], 0.)? {
+                    if self.marks.get(&name, 1).is_none() {
+                        self.marks.define(name, t, TimeClock::Output)?;
+                        progress = true;
+                    }
+                }
+            }
             progress |= self.step_lists()?;
             if self.clock.is_none()
                 && !self
@@ -1391,6 +1474,12 @@ impl<'a> Ctx<'a> {
             if progress {
                 continue;
             }
+            if self.engine && self.full && !physics_checked {
+                physics_checked = true;
+                if self.physics_marks()? {
+                    continue;
+                }
+            }
             let wants_script = script_named
                 || self
                     .slots
@@ -1408,6 +1497,83 @@ impl<'a> Ctx<'a> {
             }
             return Ok(());
         }
+    }
+
+    // Resolve only unclaimed event names, after ordinary marks, triggers and timelines settle.
+    fn physics_marks(&mut self) -> R<bool> {
+        let Some(reg) = crate::ext::current() else {
+            return Ok(false);
+        };
+        let mut wanted = BTreeSet::new();
+        let mut request = |name: &str| {
+            if event_name(name)
+                && !wanted.contains(name)
+                && self.marks.get(name, 1).is_none()
+                && matches!(self.provider(name), Step::Stop(Stop::Unknown(_)))
+            {
+                wanted.insert(name.to_owned());
+            }
+        };
+        for slot in &self.slots {
+            if let Some(Need::Name(name)) = &slot.need {
+                request(name);
+            }
+        }
+        // A frozen bind may still be waiting on the timeline, hiding its own time dependency.
+        let times = self.pos.iter().map(|(p, _)| &get(&self.job, p)["at"]);
+        let script = self.job["script"]
+            .list()?
+            .iter()
+            .flat_map(|s| [&s["at"], &s["on"]]);
+        for value in times.chain(script) {
+            if let Ok(e) = value.s()
+                && let Ok(Expr {
+                    base: Base::Name(n, _) | Base::AfterName(n, _),
+                    ..
+                }) = parse(e)
+            {
+                request(n);
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(false);
+        }
+        // A hitstop triggered by an event can shorten the actor clock only after that event.
+        // Preview the actor range with known pauses and keep the original job for final timing.
+        let mut preview = Cow::Borrowed(&self.job);
+        if self.slots.iter().any(|s| s.is_at("hitstops", "t"))
+            && let J::Arr(stops) = &mut preview.to_mut()["hitstops"]
+        {
+            stops.retain(|s| s["t"].f().is_ok());
+        }
+        let mut added = false;
+        for hook in reg.physics_hooks() {
+            if let Some(field) = hook.shot_field() {
+                if self.job[field] == J::Null {
+                    continue;
+                }
+                if let Some(input) = self.slots.iter().find(|s| s.under(field)) {
+                    return fail(&format!(
+                        "{}: physics event depends on unresolved simulation input",
+                        input.label()
+                    ));
+                }
+            }
+            for (name, t) in hook.event_marks(&preview, self.fps)? {
+                if wanted.contains(&name) {
+                    if !t.is_finite() || t < 0. {
+                        return fail(&format!(
+                            "{}: invalid physics event time for '{name}'",
+                            hook.name()
+                        ));
+                    }
+                    self.events.insert(name.clone());
+                    self.marks.add(name, t, TimeClock::Actor, None)?;
+                    added = true;
+                }
+            }
+        }
+        Ok(added)
     }
 
     fn step_slots(&mut self) -> R<bool> {
@@ -1761,6 +1927,27 @@ impl<'a> Ctx<'a> {
             progress = true;
         }
         if !self.world && self.end.is_some() && !self.slots.iter().any(|s| s.has("ik_targets")) {
+            if !self.actors.is_empty()
+                && (!self.sensors.is_empty()
+                    || self
+                        .pos
+                        .iter()
+                        .any(|(path, _)| get(&self.job, path)["at"] != J::Null)
+                    || self.wants_proximity())
+            {
+                let specs: Vec<_> = (0..self.actors.len()).map(|i| self.spec(i)).collect();
+                let (anchors, _, _) = crate::shot::prepare_ext_anchors(
+                    &self.job,
+                    &specs,
+                    &self.marks.labels,
+                    self.fps,
+                )?;
+                for (actor, anchor) in self.actors.iter_mut().zip(anchors) {
+                    if let (Some(tl), Some(anchor)) = (&mut actor.tl, anchor) {
+                        tl.anchor_to(anchor);
+                    }
+                }
+            }
             self.install_ik()?;
             self.world = true;
             progress = true;
@@ -1864,34 +2051,6 @@ impl<'a> Ctx<'a> {
         Ok(progress)
     }
 
-    /// Actors an extension places (flight_6dof, physics hooks): boundary poses miss the anchor.
-    fn anchored(&self, a: usize) -> R<bool> {
-        if let Some(v) = self.anchored.get() {
-            return Ok(v[a]);
-        }
-        let specs: Vec<&J> = (0..self.actors.len()).map(|a| self.spec(a)).collect();
-        let mut v: Vec<bool> = specs.iter().map(|s| s["flight_6dof"] != J::Null).collect();
-        if let Some(reg) = crate::ext::current() {
-            for hook in reg.physics_hooks() {
-                let anchors =
-                    hook.prepare_actor_anchors(&self.job, &specs, &self.marks.labels, self.fps)?;
-                for (x, h) in v.iter_mut().zip(anchors) {
-                    *x |= h.is_some();
-                }
-            }
-        }
-        let flag = v[a];
-        let _ = self.anchored.set(v);
-        Ok(flag)
-    }
-
-    fn extension_placed<T>(&self, field: &str, a: usize) -> R<T> {
-        fail(&format!(
-            "{field}: actor {} is placed by an extension; bind it live or give world coordinates",
-            self.marks.labels[a]
-        ))
-    }
-
     /// Request marks `{trigger, n}`: frame of the n-th event over frames 0..=end (output clock).
     fn step_sensors(&mut self) -> R<bool> {
         if !self.world || self.sensors.is_empty() {
@@ -1934,10 +2093,6 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let trig = &self.job["marks"][name.as_str()]["trigger"];
-            let actor = trig["actor"].opt_u(0)?;
-            if actor < actors.len() && self.anchored(actor)? {
-                return self.extension_placed(&format!("{field}.trigger"), actor);
-            }
             let res = crate::vfx::evaluate_trigger(
                 trig,
                 &field,
@@ -1986,19 +2141,29 @@ impl<'a> Ctx<'a> {
             .collect()
     }
 
-    /// Proximity marks `<id>` (enter), `<id>:exit` (output clock); run only when a time names one.
-    fn step_proximity(&mut self) -> R<bool> {
-        if self.proximity || !self.world {
-            return Ok(false);
-        }
+    fn wants_proximity(&self) -> bool {
         let ids = self.trigger_ids();
-        let head = |n: &str| n.split(':').next().unwrap_or("").to_owned();
-        let wanted = self
-            .slots
+        if ids.is_empty() {
+            return false;
+        }
+        self.slots
             .iter()
             .map(|s| &s.need)
             .chain(self.pos.iter().map(|p| &p.1))
-            .any(|n| matches!(n, Some(Need::Name(x)) if ids.contains(&head(x))));
+            .any(|n| {
+                let Some(Need::Name(name)) = n else {
+                    return false;
+                };
+                let head = name.split(':').next().unwrap_or_default();
+                ids.iter().any(|id| id == head)
+            })
+    }
+
+    /// Proximity marks `<id>` (enter), `<id>:exit` (output clock); run only when a time names one.
+    fn step_proximity(&mut self) -> R<bool> {
+        if self.proximity || !self.world || !self.wants_proximity() {
+            return Ok(false);
+        }
         let pending = self.slots.iter().any(|s| s.has("proximity_triggers"))
             || self
                 .pos
@@ -2007,7 +2172,7 @@ impl<'a> Ctx<'a> {
         let (Some(clock), Some(end)) = (&self.clock, self.end) else {
             return Ok(false);
         };
-        if !wanted || pending {
+        if pending {
             return Ok(false);
         }
         let fps = self.fps;
@@ -2030,11 +2195,6 @@ impl<'a> Ctx<'a> {
             ("actors", arr((0..actors).map(|_| obj([])))),
         ]);
         let mut fx = crate::shot_world::WorldFx::parse(&zones, self.marks.labels.clone(), &models)?;
-        for (i, t) in fx.triggers.iter().enumerate() {
-            if self.anchored(t.actor)? {
-                return self.extension_placed(&format!("proximity_triggers[{i}]"), t.actor);
-            }
-        }
         let seeds = self
             .state
             .as_ref()
@@ -2179,9 +2339,6 @@ impl<'a> Ctx<'a> {
             Some(t) => {
                 if !self.world {
                     return Ok(Some(Need::World));
-                }
-                if self.anchored(actor)? {
-                    return self.extension_placed(&field, actor);
                 }
                 let Some(clock) = &self.clock else {
                     return Ok(Some(Need::Clock));
@@ -2508,6 +2665,17 @@ impl<'a> Ctx<'a> {
                 (true, false) => Step::Next(Node::Proximity),
             };
         }
+        if !self.full
+            && event_name(n)
+            && crate::ext::current().is_some_and(|reg| {
+                reg.physics_hooks().iter().any(|h| {
+                    h.shot_field()
+                        .is_none_or(|field| self.job[field] != J::Null)
+                })
+            })
+        {
+            return Step::Stop(Stop::Pending);
+        }
         Step::Stop(Stop::Unknown(n.to_owned()))
     }
 
@@ -2687,6 +2855,107 @@ mod tests {
 
     fn job(s: &str) -> J {
         crate::json::parse(s.as_bytes()).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Physics(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::ext::PhysicsStepHook for Physics {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        fn shot_field(&self) -> Option<&str> {
+            Some("mock")
+        }
+        fn event_marks(&self, j: &J, _: f64) -> R<Vec<(String, f64)>> {
+            Clock::from_job(j)?;
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![
+                ("JOINT_BREAK:hinge".into(), 0.2),
+                ("JOINT_BREAK:hinge".into(), 0.5),
+                ("JOINT_BREAK".into(), 0.2),
+            ])
+        }
+        fn prepare_actor_anchors(
+            &self,
+            _: &J,
+            _: &[&J],
+            labels: &[String],
+            _: f64,
+        ) -> R<Vec<Option<crate::ext::WorldTransformFn>>> {
+            let anchor: crate::ext::WorldTransformFn = Arc::new(|s| {
+                Tr {
+                    t: V(s, 1. - s, 0.),
+                    ..Tr::default()
+                }
+                .mat()
+            });
+            Ok(vec![Some(anchor); labels.len()])
+        }
+    }
+
+    #[test]
+    fn physics_marks_are_lazy_and_sync_the_requested_occurrence() {
+        let hook = Physics::default();
+        let calls = hook.0.clone();
+        let mut reg = crate::ext::ExtensionRegistry::new();
+        reg.register_physics(hook);
+        crate::ext::with_test_registry(reg, || {
+            let load = |_: &Path| unreachable!();
+            let plan = job(r#"{"op":"shot","mock":{},"marks":{"hit":"JOINT_BREAK"}}"#);
+            resolve(&plan, Mode::Plan, &load).unwrap().unwrap();
+            let own =
+                job(r#"{"op":"shot","mock":{},"marks":{"JOINT_BREAK":0.1,"hit":"JOINT_BREAK"}}"#);
+            resolve(&own, Mode::Full, &load).unwrap().unwrap();
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            let j = job(r#"{"op":"shot","mock":{},"fps":10,"end_frame":15,
+                "hitstops":[{"t":"JOINT_BREAK:hinge+1f","duration_s":0.1}],
+                "marks":{"JOINT_BREAK":0.1},
+                "ui":{"layers":[{"text":"x","t0":"JOINT_BREAK:hinge#2+1f","t1":1.1},
+                                {"text":"y","t0":"JOINT_BREAK","t1":1.0}]}}"#);
+            let (j, _, _) = resolve(&j, Mode::Full, &load).unwrap().unwrap();
+            assert!((j["hitstops"].items().unwrap()[0]["t"].f().unwrap() - 0.3).abs() < 1e-8);
+            let layers = j["ui"]["layers"].items().unwrap();
+            assert_eq!(layers[0]["_mark"], st("JOINT_BREAK:hinge#2"));
+            assert!((layers[0]["_base"].f().unwrap() - 0.6).abs() < 1e-8);
+            assert!((layers[0]["t0"].f().unwrap() - 0.7).abs() < 1e-8);
+            assert_eq!(layers[1]["t0"], J::Num(0.1));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn extension_anchors_drive_sensor_proximity_and_frozen_bind() {
+        let mut reg = crate::ext::ExtensionRegistry::new();
+        reg.register_physics(Physics::default());
+        crate::ext::with_test_registry(reg, || {
+            let model = Arc::new(Model {
+                deps: vec![],
+                doc: J::Null,
+                bin: vec![],
+                names: vec!["root".into()],
+                parent: vec![None],
+                order: vec![0],
+                rest: vec![Tr::default()],
+                meshes: vec![],
+            });
+            let j = job(
+                r#"{"op":"shot","model":"root.gltf","fps":10,"end_frame":12,"mock":{},
+                "marks":{"touch":{"trigger":{"kind":"on_contact","bone":"root","ground":0,
+                                             "height":0.01,"speed":2}},"in_zone":"zone"},
+                "proximity_triggers":[{"id":"zone","actor":0,"pos":[0.5,0.5,0],"radius":0.01}],
+                "point_lights":[{"pos":{"actor":0,"at":"zone"}}],
+                "ui":{"layers":[{"text":"touch","t0":"touch"}]}}"#,
+            );
+            let (j, _, _) = resolve(&j, Mode::Full, &|_| Ok(model.clone()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(j["ui"]["layers"].items().unwrap()[0]["t0"], J::Num(1.));
+            assert_eq!(
+                j["point_lights"].items().unwrap()[0]["pos"],
+                nums([0.5, 0.5, 0.])
+            );
+        });
     }
 
     #[test]

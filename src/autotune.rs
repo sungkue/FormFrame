@@ -108,7 +108,18 @@ pub(crate) fn run(
         Some(list) => load_overrides(list, opts.scope.as_deref().unwrap_or("inline"))?,
         None => Vec::new(),
     };
-    let (mut job, conflicts) = overlay(job, &fragments);
+    let (patched, conflicts) = overlay(job, &fragments);
+    if patched["op"] != job["op"] {
+        return fail("--override cannot change the operation");
+    }
+    if job["dry_run"] == J::Bool(true) && patched["dry_run"] != J::Bool(true) {
+        return fail("--override cannot disable dry_run");
+    }
+    let dry = patched["dry_run"] == J::Bool(true);
+    if dry && opts.pick_cell.is_some() {
+        return fail("--pick-cell writes a patch and cannot be combined with dry_run");
+    }
+    let mut job = patched;
     // Fork workers and the join share one scene.json: a scoped shot writes `<stem>.<scope>.<ext>` unless output was overridden.
     let explicit_output = fragments
         .iter()
@@ -131,7 +142,7 @@ pub(crate) fn run(
             let _ = job["intent_allow"].push(st(code));
         }
     }
-    let moved = if opts.is_final {
+    let moved = if opts.is_final && !dry && opts.pick_cell.is_none() && opts.explore.is_none() {
         move_aside(&job)
     } else {
         Vec::new()
@@ -185,15 +196,11 @@ fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
         .skip(1)
         .filter_map(|n| n.s().ok())
         .map(|n| out.with_file_name(format!("{stem}_{n}.{ext}")));
-    let side_files = [
-        "camera_out",
-        "light_track_out",
-        "events_out",
-        "state_out",
-        "trajectory_out",
-    ]
-    .iter()
-    .filter_map(|f| job[*f].s().ok().map(PathBuf::from));
+    let side_files = crate::shot::TRACK_OUTPUTS
+        .into_iter()
+        .filter_map(|f| job[f].s().ok())
+        .chain(crate::shot::sidecars(job))
+        .map(PathBuf::from);
     // a png_seq output is a folder; its sheet sits beside it
     let sheet = crate::shot::sheet_path(out, job["format"].s().ok() == Some("png_seq"));
     let mut moved = Vec::new();
@@ -283,7 +290,9 @@ fn gate(
         return run_explore(job, &dir, &sheet_path(root, &shard), &scope, axes, send);
     }
     let mut res = send(job)?;
-    if let Some(out) = &opts.out_patch {
+    if let Some(out) = &opts.out_patch
+        && res["error"] == J::Null
+    {
         let frag = PatchFragment {
             scope,
             params: worker_params,
@@ -513,6 +522,16 @@ fn run_explore(
     axes: &[Axis],
     send: &mut dyn FnMut(&J) -> R<J>,
 ) -> R<J> {
+    if let Some(path) = crate::shot::TRACK_OUTPUTS
+        .into_iter()
+        .filter_map(|k| job[k].s().ok())
+        .chain(crate::shot::sidecars(job))
+        .next()
+    {
+        return fail(&format!(
+            "explore cells would share output {path}; remove track, probe_json and subtitle output paths for the sweep"
+        ));
+    }
     let axes = resolve(job, axes)?;
     // An earlier sweep's cells would trip the shot's exists-check and leave stale patches for --pick-cell.
     let _ = std::fs::remove_dir_all(dir);

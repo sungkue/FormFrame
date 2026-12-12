@@ -11,6 +11,7 @@ use std::{
     path::Path,
     sync::{Mutex, OnceLock},
 };
+mod mograph;
 pub(crate) mod sha256;
 use sha256::{Hash, file_hashes, hash_file};
 pub fn save(p: &Path, j: &J) -> R<()> {
@@ -35,17 +36,23 @@ fn part(s: &str) -> R<&str> {
 }
 /// What `@id` (the step's product) or `@id.a.b` names in a finished step's record; null if absent.
 fn referenced<'a>(s: &str, done: &'a Done) -> R<&'a J> {
-    let mut path = s[1..].split('.');
+    let mut path = s[1..].split('.').peekable();
     let id = path.next().unwrap();
     let mut value = done
         .get(id)
         .ok_or_else(|| format!("unknown previous step @{id}"))?;
-    let tail = path.collect::<Vec<_>>();
-    if tail.is_empty() {
+    if path.peek().is_none() {
         return Ok(&value["product"]);
     }
-    for k in tail {
-        value = &value[k]
+    for k in path {
+        value = match value {
+            J::Arr(items) => k
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| items.get(i))
+                .unwrap_or(&J::Null),
+            _ => &value[k],
+        }
     }
     Ok(value)
 }
@@ -87,7 +94,8 @@ fn digest(job: &J) -> R<String> {
     hash.add(engine.as_bytes())?;
     hash.add(job.dump().as_bytes())?;
     fn hash_input_path(h: &mut Hash, p: &str) -> R<()> {
-        if p.starts_with('@') {
+        // Built-in meshes are part of the executable already hashed above.
+        if p.starts_with('@') || p.starts_with("builtin:") {
             return Ok(());
         }
         let path = Path::new(p);
@@ -125,8 +133,13 @@ fn digest(job: &J) -> R<String> {
     }
     let op = job["op"].s()?;
     let metadata = crate::ops::lookup(op).map(|o| o.meta()).unwrap_or_default();
+    // Multiple actors can use the same file. The job hash already records all their paths.
+    let mut seen = std::collections::BTreeSet::new();
     for (_, p) in crate::validate::collect_input_paths(job)? {
-        hash_input_path(&mut hash, &p)?;
+        if !seen.contains(&p) {
+            hash_input_path(&mut hash, &p)?;
+            seen.insert(p);
+        }
     }
     if metadata.needs_tool_hash && job["mode"].s().ok() == Some("instant_meshes") {
         hash.add(hash_file(&crate::retopo::tool_path(job)?)?.as_bytes())?
@@ -166,12 +179,12 @@ fn digest(job: &J) -> R<String> {
         && !shot_still_without_ffmpeg
         && (op != "trails" || job["video"] != J::Null)
     {
-        let ffprobe = (op != "beat-detect").then(crate::render_types::ffprobe);
-        for exe in std::iter::once(crate::render_types::ffmpeg()).chain(ffprobe) {
+        let ffprobe = (op != "beat-detect").then(crate::media::ffprobe);
+        for exe in std::iter::once(crate::media::ffmpeg()).chain(ffprobe) {
             // a bare "ffmpeg" fallback (none on PATH) is not a file and adds nothing;
             // metadata, not content: hashing a 227 MB ffmpeg build costs ~1 s per batch
             if exe.is_file() {
-                hash.add(crate::render_types::exe_identity(exe)?.as_bytes())?
+                hash.add(crate::media::exe_identity(exe)?.as_bytes())?
             }
         }
     }
@@ -254,6 +267,7 @@ fn shape_error(got: &J) -> String {
 /// Per step: the ids it waits for and its parsed `only_if`.
 fn graph(steps: &[J]) -> R<Vec<(std::collections::BTreeSet<String>, Vec<Condition>)>> {
     let mut seen = BTreeMap::new();
+    let mut writers = BTreeMap::<&str, &str>::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut graph = Vec::new();
     for s in steps {
@@ -264,6 +278,22 @@ fn graph(steps: &[J]) -> R<Vec<(std::collections::BTreeSet<String>, Vec<Conditio
             ));
         }
         let mut deps = dependencies(s);
+        // A literal path to a preceding step's side output also orders the steps. Input errors
+        // are reported by the step itself, alongside the other errors of a dry run.
+        if !writers.is_empty()
+            && let Ok(inputs) = crate::validate::collect_input_paths(s)
+        {
+            for (_, path) in inputs {
+                if let Some(&writer) = writers.get(path.as_str()) {
+                    deps.insert(writer.to_owned());
+                }
+            }
+        }
+        for path in side_outputs(s) {
+            if !path.starts_with('@') {
+                writers.insert(path, id);
+            }
+        }
         if s["only_if_pass"] != J::Null {
             deps.insert(
                 part(
@@ -309,6 +339,7 @@ fn graph(steps: &[J]) -> R<Vec<(std::collections::BTreeSet<String>, Vec<Conditio
 }
 fn unique_actions(j: &J) -> R<&[J]> {
     let mut actions = std::collections::BTreeSet::new();
+    let mut writers = BTreeMap::new();
     for action in j["actions"].items()? {
         let key = (
             part(action["name"].s()?)?.to_lowercase(),
@@ -320,6 +351,24 @@ fn unique_actions(j: &J) -> R<&[J]> {
                 action["name"].s()?,
                 action["version"].s()?
             ));
+        }
+        // Separate actions can run concurrently, so check before any lane starts writing.
+        for step in action["steps"].items()? {
+            for path in side_outputs(step) {
+                if path.starts_with('@') {
+                    continue;
+                }
+                let id = step["id"].s()?;
+                #[cfg(windows)]
+                let key = path.to_lowercase();
+                #[cfg(not(windows))]
+                let key = path;
+                if let Some(first) = writers.insert(key, id) {
+                    return fail(&format!(
+                        "step {id}: duplicate output path: {path} (already written by step {first})"
+                    ));
+                }
+            }
         }
     }
     j["actions"].items()
@@ -343,6 +392,7 @@ pub fn preflight(j: &J) -> R<()> {
     for action in actions(j)? {
         let steps = action["steps"].items()?;
         graph(steps)?;
+        let mut planned = std::collections::BTreeSet::new();
         for s in steps {
             let mut spec = s.clone();
             if let J::Obj(m) = &mut spec {
@@ -368,16 +418,47 @@ pub fn preflight(j: &J) -> R<()> {
                 spec["cameras"] = st("@planned");
             }
             crate::validate::request_template(&spec)?;
-            crate::validate::async_inputs(&spec, &Default::default())?;
+            crate::validate::async_inputs(&spec, &planned)?;
+            planned.extend(side_outputs(&spec).into_iter().map(str::to_owned));
         }
     }
     Ok(())
+}
+fn side_outputs(step: &J) -> Vec<&str> {
+    let mut paths = Vec::new();
+    match step["op"].s().ok() {
+        Some("shot") => {
+            paths.extend(
+                crate::shot::TRACK_OUTPUTS
+                    .into_iter()
+                    .filter_map(|k| step[k].s().ok()),
+            );
+            paths.extend(crate::shot::sidecars(step));
+        }
+        Some("make-model") => {
+            paths.extend(step["preview"].s().or_else(|_| step["render"].s()).ok());
+            paths.extend(step["shot"].s().ok());
+            if (step["script"] != J::Null || step["script_file"] != J::Null)
+                && (step["ref_depth"] != J::Null || step["ref_normal"] != J::Null)
+            {
+                paths.extend(step["ref_diff"].s().ok());
+            }
+        }
+        Some("shape-diff") => paths.extend(step["output_overlay"].s().ok()),
+        _ => {}
+    }
+    paths
 }
 /// Batch writes step products itself; a step that names one would be silently redirected.
 fn owned_outputs(step: &J, id: &str, assigns_output: bool) -> R<()> {
     if assigns_output && step["output"] != J::Null {
         return fail(&format!(
             "batch assigns step outputs; remove \"output\" from step {id}; the path is in steps[].product"
+        ));
+    }
+    if step["op"].s().ok() == Some("start") && step["cameras"] != J::Null {
+        return fail(&format!(
+            "batch assigns step cameras; remove \"cameras\" from step {id}; use @{id}.cameras"
         ));
     }
     if step["output_json"] != J::Null {
@@ -446,7 +527,9 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
     } else {
         crate::system::threads().saturating_mul(2)
     });
-    let run = |a: usize, action: &J| run_action(a, action, root, dry, &extra_steps, runtime);
+    let compare = j["mograph_compare"] == J::Bool(true);
+    let run =
+        |a: usize, action: &J| run_action(a, action, root, dry, &extra_steps, runtime, compare);
     let results = if lanes == 1 {
         actions
             .iter()
@@ -491,7 +574,10 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
     };
     let (results, errors): (Vec<J>, Vec<Vec<String>>) = results.into_iter().unzip();
     let errors = errors.concat();
-    let reply = obj([("actions", arr(results))]);
+    let mut reply = obj([("actions", arr(results))]);
+    if compare {
+        mograph::compare(&mut reply);
+    }
     if !errors.is_empty() {
         return Err(Box::new(PlanErrors {
             lines: errors,
@@ -525,6 +611,7 @@ fn run_action(
     dry: bool,
     extra_steps: &StepBudget,
     runtime: &crate::server::Runtime,
+    compare: bool,
 ) -> R<(J, Vec<String>)> {
     let name = action["name"].s()?;
     let version = action["version"].s()?;
@@ -612,11 +699,8 @@ fn run_action(
                     .collect::<Done>();
                 let only_if = deps[i].1.clone();
                 let ctx = crate::system::worker_context();
-                let paths = if dry {
-                    planned.clone()
-                } else {
-                    Default::default()
-                };
+                // A dry run visits one step at a time. Live workers never populate this set.
+                let mut paths = std::mem::take(&mut planned);
                 let send = send.clone();
                 let folder = &folder;
                 scope.spawn(move || {
@@ -628,7 +712,7 @@ fn run_action(
                                 action,
                                 folder,
                                 inputs,
-                                &paths,
+                                &mut paths,
                                 dry,
                                 first_score == Some(i),
                                 runtime,
@@ -639,10 +723,11 @@ fn run_action(
                         })
                     }))
                     .unwrap_or_else(|_| fail("batch worker panicked"));
-                    let _ = send.send((i, result));
+                    let _ = send.send((i, result, paths));
                 });
             }
-            let (i, result) = recv.recv()?;
+            let (i, result, paths) = recv.recv()?;
+            planned = paths;
             active -= 1;
             let (entry, outcome) = match result {
                 // an empty record: steps reading this one stay pending and list it in `needs`
@@ -662,17 +747,15 @@ fn run_action(
                 }
                 result => result?,
             };
-            for k in ["product", "cameras", "camera_track", "light_track"] {
-                if let Ok(path) = entry[k].s() {
-                    planned.insert(path.to_owned());
-                }
-            }
             done.insert(steps[i]["id"].s()?.to_owned(), entry);
             ordered[i] = outcome;
         }
         Ok(())
     })?;
 
+    if compare {
+        mograph::retain(&mut ordered, &mut done);
+    }
     Ok((
         obj([
             ("name", st(name)),
@@ -689,7 +772,7 @@ fn step_run(
     action: &J,
     folder: &Path,
     mut done: Done,
-    planned: &std::collections::BTreeSet<String>,
+    planned: &mut std::collections::BTreeSet<String>,
     dry: bool,
     first_score: bool,
     runtime: &crate::server::Runtime,
@@ -698,13 +781,17 @@ fn step_run(
     // the step's request path, `actions.N.steps.M`
     at: String,
 ) -> R<(J, J)> {
-    let original = step.clone();
     let id = part(step["id"].s()?)?.to_owned();
     let op = step["op"].s()?.to_owned();
     let background = step["async"] == J::Bool(true);
+    let original = if allow_queue && background && !dry {
+        step.clone()
+    } else {
+        J::Null
+    };
     let blocked = done.values().any(|d| d["job_id"] != J::Null);
     if !allow_queue {
-        for dep in done.values_mut().filter(|d| d["job_id"] != J::Null) {
+        for (name, dep) in done.iter_mut().filter(|(_, d)| d["job_id"] != J::Null) {
             let waited = runtime.jobs.control(&obj([
                 ("op", st("job-wait")),
                 ("job_id", dep["job_id"].clone()),
@@ -714,6 +801,11 @@ fn step_run(
                 return fail("async prerequisite did not complete");
             }
             dep["result"] = snap["result"].clone();
+            // A queued rig auto cannot choose GLB vs QA JSON until its input exists.
+            if dep["product"] == J::Null && dep["result"]["status"].s().ok() != Some("skipped") {
+                let receipt = folder.join("steps").join(format!("{name}.receipt.json"));
+                dep["product"] = crate::read_config(&receipt)?["product"].clone();
+            }
         }
     }
     // the only_if_pass reference when its step carries no verdict: this step runs and says so
@@ -825,7 +917,21 @@ fn step_run(
     }
     let cameras = def.map_or(CamerasOut::None, |d| d.cameras);
     substitute(&mut step, &done, dry || (blocked && allow_queue))?;
-    let product_dir = found.and_then(|o| o.batch_product(&step["mode"]));
+    let mut product_dir = found.and_then(|o| o.batch_product(&step["mode"]));
+    let render = op == "shot" && !crate::shot::tracks_only(&step);
+    owned_outputs(&step, &id, product_dir.is_some() || render)?;
+    // A skinned model can make rig auto a read-only QA step with a JSON product.
+    let auto_rig =
+        def.is_some_and(|d| d.name == "rig") && step["mode"].s().unwrap_or("auto") == "auto";
+    if auto_rig
+        && !(blocked && allow_queue)
+        && let Ok(path) = step["model"].s()
+        && Path::new(path).is_file()
+        && crate::autorig::auto_mode(runtime.model(Path::new(path))?.as_ref(), &step, true)
+            == "qa_only"
+    {
+        product_dir = None;
+    }
     let receipt = folder.join("steps").join(format!("{id}.receipt.json"));
     let product = if op == "shot" {
         if crate::shot::tracks_only(&step) {
@@ -852,8 +958,15 @@ fn step_run(
         }
     }
     let media = product_dir.is_some();
-    let assigned = media || (op == "shot" && !crate::shot::tracks_only(&step));
-    owned_outputs(&step, &id, assigned)?;
+    let assigned = media || render;
+    // For a tracks-only shot the first track is already the product.
+    let skip = usize::from(op == "shot" && !assigned);
+    for p in side_outputs(&step).into_iter().skip(skip) {
+        if files.iter().any(|f| f == Path::new(p)) {
+            return fail(&format!("step {id}: duplicate output path: {p}"));
+        }
+        files.push(p.into());
+    }
     if assigned {
         step["output"] = pathval(&product)
     }
@@ -861,11 +974,6 @@ fn step_run(
         let p = folder.join("sheets").join(format!("{id}.cameras.json"));
         step["cameras"] = pathval(&p);
         files.push(p)
-    }
-    if op == "shape-diff" && step["output_overlay"] != J::Null {
-        if let Ok(ov_p) = step["output_overlay"].s() {
-            files.push(std::path::PathBuf::from(ov_p));
-        }
     }
     let checked = if dry || (blocked && allow_queue) {
         crate::validate::request_template(&step)
@@ -916,10 +1024,13 @@ fn step_run(
             .values()
             .filter_map(|d| d["job_id"].s().ok().map(str::to_owned))
             .collect::<Vec<_>>();
+        if auto_rig && blocked {
+            entry["product"] = J::Null;
+        }
         let q = runtime.jobs.enqueue_after(
             &op,
             crate::jobs::lane(&step),
-            pathval(&product),
+            entry["product"].clone(),
             &dep_ids.iter().map(String::as_str).collect::<Vec<_>>(),
             action.footprint()
                 + original.footprint()
@@ -930,7 +1041,7 @@ fn step_run(
                     &action,
                     &folder,
                     done,
-                    &Default::default(),
+                    &mut Default::default(),
                     false,
                     first_score,
                     &rt,
@@ -957,7 +1068,7 @@ fn step_run(
         entry["job_id"] = q["job_id"].clone();
         let mut out = q;
         out["id"] = st(&id);
-        out["product"] = pathval(&product);
+        out["product"] = entry["product"].clone();
         out["receipt"] = pathval(&receipt);
         return Ok((entry, out));
     }
@@ -967,7 +1078,7 @@ fn step_run(
     let name = action["name"].s()?;
     let version = action["version"].s()?;
     let mut adjusted = Vec::new();
-    let warnings;
+    let mut warnings;
     let mut marks = J::Null;
     let mut cost = J::Null;
     // the inputs a dry run cannot check yet: `@` references and files earlier steps write
@@ -976,7 +1087,7 @@ fn step_run(
     let mut unchecked = vec![];
     // What a run checks in the step folder before any work. Some: an earlier run's record for
     // these inputs (`signature`; None skips that comparison) whose files are unchanged.
-    let prior = |signature: Option<&str>, files: &mut Vec<std::path::PathBuf>| -> R<Option<J>> {
+    let prior = |signature: Option<&str>, files: &[std::path::PathBuf]| -> R<Option<J>> {
         if !receipt.is_file() {
             if files.iter().any(|p| p.exists()) {
                 return fail(&format!(
@@ -993,9 +1104,13 @@ fn step_run(
                 "{name}/{version}/{id}: input changed; select a new version"
             ));
         }
-        if op == "shot" {
-            *files = crate::shot::products(&product, &step, &r["result"])?
-        }
+        let shot_files;
+        let files = if op == "shot" {
+            shot_files = crate::shot::products(&product, &step, &r["result"])?;
+            shot_files.as_slice()
+        } else {
+            files
+        };
         if files.iter().any(|p| !p.is_file()) {
             return fail(&format!(
                 "{id}: cached output changed; select a new version"
@@ -1011,6 +1126,12 @@ fn step_run(
         Ok(Some(r))
     };
     let status = if dry {
+        for path in &files {
+            let p = path.to_string_lossy();
+            if planned.contains(p.as_ref()) {
+                return fail(&format!("step {id}: duplicate output path: {p}"));
+            }
+        }
         crate::validate::inputs(&step, planned)?;
         fn pending(
             v: &J,
@@ -1043,7 +1164,7 @@ fn step_run(
             unchecked.push("op_dry_run");
             let mut plan = obj([]);
             crate::cost::attach(&mut plan, crate::cost::estimate(&step));
-            let load = |p: &Path| crate::model::Model::load(p).map(std::sync::Arc::new);
+            let load = |p: &Path| runtime.model(p);
             if dependencies(&step).is_empty()
                 && let Some((_, _, Some(table))) =
                     crate::bind::resolve(&step, crate::bind::Mode::Plan, &load)?
@@ -1063,11 +1184,12 @@ fn step_run(
             }
             (false, _) => None,
         };
-        prior(signature.as_deref(), &mut files)?;
+        prior(signature.as_deref(), &files)?;
+        planned.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
         "planned"
     } else {
         let signature = digest(&step)?;
-        if let Some(r) = prior(Some(&signature), &mut files)? {
+        if let Some(r) = prior(Some(&signature), &files)? {
             entry["result"] = r["result"].clone();
             adjusted = r["adjusted"].list()?.to_vec();
             warnings = r["resources"]["warnings"].clone();
@@ -1077,14 +1199,6 @@ fn step_run(
                 fs::create_dir_all(folder.join(d))?
             }
             let (result, mut resources) = crate::system::stage(|| {
-                if let Some(reference) = &no_verdict {
-                    crate::system::adjusted(
-                        &format!("{at}.only_if_pass"),
-                        st(reference),
-                        J::Null,
-                        "dependency_has_no_verdict",
-                    );
-                }
                 // the stage's meter ends with it, so its rows are taken here
                 dispatch(&step).map(|r| (r, crate::system::take_adjusted()))
             });
@@ -1128,6 +1242,15 @@ fn step_run(
         }
     };
 
+    // The condition is evaluated for this request, even when the product came from a receipt.
+    if let Some(reference) = no_verdict {
+        adjusted.push(obj([
+            ("field", st(&format!("{at}.only_if_pass"))),
+            ("got", st(&reference)),
+            ("used", J::Null),
+            ("why", st("dependency_has_no_verdict")),
+        ]));
+    }
     let mut outcome = obj([
         ("id", st(&id)),
         ("op", st(&op)),
@@ -1142,6 +1265,12 @@ fn step_run(
     for k in ["frames_report", "sheet"] {
         if entry["result"][k] != J::Null {
             outcome[k] = entry["result"][k].clone();
+        }
+    }
+    // Dry plans already include solver warnings. Preserve those same measurements on a cache hit.
+    if !dry && let Ok(lines) = entry["result"]["warnings"].items() {
+        for line in lines {
+            warnings.push(line.clone())?;
         }
     }
     if warnings.list().is_ok_and(|w| !w.is_empty()) {

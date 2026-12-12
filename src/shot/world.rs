@@ -35,6 +35,7 @@ fn cast<'a>(actors: &'a [super::Actor], labels: &'a [String]) -> Vec<crate::acti
 }
 
 pub(super) struct World {
+    pub(super) physics: super::coupled::Output,
     pub(super) clock: crate::vfx::Clock,
     pub(super) start: usize,
     pub(super) end: usize,
@@ -119,6 +120,7 @@ impl World {
         if *stage_rows != J::Null {
             acting["stage"] = stage_rows.clone();
         }
+        let physics = super::coupled::solve(j, actors, specs, labels, fps, &clock, start..=end)?;
         if !world_fx.triggers.is_empty() {
             let seeds = state_in.map_or(J::Null, |s| s["triggers"].clone());
             let actors_ref = &actors;
@@ -164,6 +166,7 @@ impl World {
             motion_reports["acting"] = acting;
         }
         Ok(Self {
+            physics,
             clock,
             start,
             end,

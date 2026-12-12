@@ -83,7 +83,7 @@ impl<'j> OutputPlan<'j> {
             != "cpu";
         Ok(match self.frames {
             Some(Frames::Video(_)) => {
-                crate::render_types::codec_for(j["codec"].s().unwrap_or("h264"), w, h, allow_hw)?
+                crate::media::codec_for(j["codec"].s().unwrap_or("h264"), w, h, allow_hw)?
             }
             Some(_) => &["png"],
             None => &["none"],

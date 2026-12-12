@@ -277,7 +277,7 @@ pub fn execute(j: &J) -> R<J> {
     }
     let path = j["audio"].s()?;
     // one hop past the cap tells whether the file goes on
-    let mut child = Command::new(crate::render_types::ffmpeg())
+    let mut child = Command::new(crate::media::ffmpeg())
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(Path::new(path))
         .args([

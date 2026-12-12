@@ -14,6 +14,7 @@ pub(super) fn contact_detail(s: &Setup, feet: &[FootTrack], limits: LimitScan) -
             ("node", num(foot.id)),
             ("contact_frames", num(t.contact_frames)),
             ("slide", t.slide.report()),
+            ("sole", t.sole_report()),
         ])
     }));
     detail["joint_limit_violations"] = num(limits.count);

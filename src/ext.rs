@@ -219,6 +219,51 @@ pub struct PhysicsStepResult {
 }
 
 pub type WorldTransformFn = Arc<dyn Fn(f64) -> M + Send + Sync>;
+pub type ActorPoseFn = Arc<dyn Fn(f64, &Model, &mut crate::model::World, M) + Send + Sync>;
+pub type AirFlowFn = Arc<dyn Fn(f64, V) -> V + Send + Sync>;
+
+/// Actor-clock samples after staging, animation, script, IK and secondary motion.
+pub struct PhysicsMotion {
+    pub model: Arc<Model>,
+    pub frames: Vec<(crate::model::World, M)>,
+    pub skin: Vec<Vec<V>>,
+}
+
+#[derive(Default)]
+pub struct PhysicsBinding {
+    pub correction: Option<WorldTransformFn>,
+    pub pose: Option<ActorPoseFn>,
+    pub air: Option<AirFlowFn>,
+}
+
+#[derive(Default)]
+pub struct PreparedMotion {
+    pub actors: Vec<PhysicsBinding>,
+    pub render: Option<Arc<dyn PreparedRenderShot>>,
+}
+
+thread_local! {
+    static MOTION: RefCell<Option<Vec<Arc<PhysicsMotion>>>> = const { RefCell::new(None) };
+}
+
+pub fn physics_motion(index: usize) -> Option<Arc<PhysicsMotion>> {
+    MOTION.with_borrow(|cast| cast.as_ref()?.get(index).cloned())
+}
+
+pub(crate) fn with_motion<T>(cast: Vec<Arc<PhysicsMotion>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<Arc<PhysicsMotion>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOTION.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(MOTION.replace(Some(cast)));
+    f()
+}
+
+pub fn actor_time(job: &J, output_s: f64) -> R<f64> {
+    Ok(crate::vfx::Clock::from_job(job)?.at(output_s))
+}
 
 /// Solves a declarative `flight_6dof` block in memory (f64 RK4 + 2-stage shooting) and returns
 /// its rigid world transform track, the solved samples (velocity, mass, throttle; read by
@@ -242,6 +287,28 @@ pub fn flight_anchor(
 /// 3. Registers physics substep / 2-Way FSI / floating-origin actor coupling hooks.
 pub trait PhysicsStepHook: Send + Sync {
     fn name(&self) -> &str;
+    /// Baked events in actor seconds, named CODE or CODE:target.
+    fn event_marks(&self, _job: &J, _fps: f64) -> R<Vec<(String, f64)>> {
+        Ok(Vec::new())
+    }
+    /// Full-motion solvers run once after pose evaluation instead of stepping again on output frames.
+    fn uses_motion(&self) -> bool {
+        false
+    }
+    /// Anchor providers can skip the full per-frame skinning and step pass.
+    fn anchors_only(&self) -> bool {
+        false
+    }
+    fn skin_budget(&self, _job: &J, _actor: usize) -> usize {
+        0
+    }
+    fn prepare_motion(&self, _job: &J, _labels: &[String], _fps: f64) -> R<PreparedMotion> {
+        Ok(PreparedMotion::default())
+    }
+    /// Per-actor mass for a returned world impulse in N·s. The default is a unit-mass actor.
+    fn mass_kg(&self, _actor: usize) -> f64 {
+        1.
+    }
     fn shot_field(&self) -> Option<&str> {
         None
     }
@@ -475,6 +542,14 @@ impl ExtensionRegistry {
     pub fn find_op(&self, name: &str) -> Option<&Arc<dyn CustomOpHandler>> {
         self.ops.iter().find(|h| h.spec().op == name)
     }
+    /// Discovery and validation must use the first registration, just like find_op.
+    pub(crate) fn op_specs(&self) -> impl Iterator<Item = CustomOpSpec> + '_ {
+        let mut seen = BTreeSet::new();
+        self.ops
+            .iter()
+            .map(|h| h.spec())
+            .filter(move |spec| seen.insert(spec.op))
+    }
     pub fn scene_hooks(&self) -> &[Arc<dyn SceneSynthesisHook>] {
         &self.scenes
     }
@@ -543,8 +618,7 @@ pub fn job_schema() -> Arc<J> {
 /// [`HookFields`] take it (an existing core field keeps its schema).
 fn merge_schema(reg: &ExtensionRegistry) -> J {
     let mut s = crate::discovery::schema().clone();
-    for h in reg.ops() {
-        let spec = h.spec();
+    for spec in reg.op_specs() {
         let op = spec.op;
         let (mut def, mut result) = (spec.schema, spec.result_schema);
         let own = match &mut def {

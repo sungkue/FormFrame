@@ -352,9 +352,9 @@ fn curve(mode: &J, u: f64, overshoot: bool) -> R<f64> {
     };
     // x is time and must stay monotone; y is the value
     let [x1, y1, x2, y2] = handles;
-    if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) || x1 > x2 {
+    if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
         return fail(&format!(
-            "Bezier handles [{x1},{y1},{x2},{y2}]: expected 0 <= x1 <= x2 <= 1"
+            "Bezier handles [{x1},{y1},{x2},{y2}]: expected both x handles in 0..1"
         ));
     }
     if !overshoot && [y1, y2].iter().any(|y| !(0.0..=1.0).contains(y)) {

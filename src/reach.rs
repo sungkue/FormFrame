@@ -68,7 +68,7 @@ pub(crate) fn report_ignored(spec: &J) -> R<()> {
     Ok(())
 }
 
-/// Whether one `reach_ik` entry parses on a clip of `n` frames (the auto loop's patch check).
+/// Whether one `reach_ik` entry parses on a clip of `n` frames (candidate validation only).
 pub(crate) fn check_entry(m: &Model, g: &J, n: usize, unit_cm: f64) -> R<()> {
     let body = Body::resolve(m, &J::Null, "rig_roles")?;
     parse_reach(m, &body, &m.world(&m.rest), g, n, unit_cm).map(|_| ())
