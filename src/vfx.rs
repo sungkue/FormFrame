@@ -76,6 +76,11 @@ pub struct Clock {
     scales: Vec<ScaleKey>,
 }
 
+// Decimal endpoints can differ by a few ulps after subtracting earlier pauses.
+pub(crate) fn time_before(a: f64, b: f64) -> bool {
+    b - a > 8. * f64::EPSILON * a.abs().max(b.abs()).max(1.)
+}
+
 impl Clock {
     pub fn new(j: &J) -> R<Self> {
         Self::from_parts(j, &J::Null)
@@ -93,7 +98,9 @@ impl Clock {
             .collect::<R<Vec<_>>>()?;
         stops.sort_by(|a, b| a.0.total_cmp(&b.0));
         if stops.iter().any(|&(s, d)| s < 0. || d <= 0.)
-            || stops.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0)
+            || stops
+                .windows(2)
+                .any(|w| time_before(w[1].0, w[0].0 + w[0].1))
         {
             return fail("hitstops must be positive and non-overlapping");
         }
@@ -167,10 +174,10 @@ impl Clock {
         if self.scales.is_empty() {
             let mut held = 0.;
             for &(s, d) in &self.stops {
-                if t < s {
+                if time_before(t, s) {
                     break;
                 }
-                if t < s + d {
+                if !time_before(s + d, t) {
                     return s - held;
                 }
                 held += d
@@ -179,10 +186,15 @@ impl Clock {
         }
         let mut paused = 0.0;
         for &(s, d) in &self.stops {
-            if t <= s {
+            if time_before(t, s) {
                 break;
             }
-            paused += self.raw_integral(t.min(s + d)) - self.raw_integral(s);
+            let start = self.raw_integral(s);
+            // Reusing the boundary time avoids a tiny positive dt on a held physics frame.
+            if !time_before(s + d, t) {
+                return (start - paused).max(0.);
+            }
+            paused += self.raw_integral(s + d) - start;
         }
         (self.raw_integral(t) - paused).max(0.0)
     }
@@ -216,10 +228,13 @@ impl Clock {
         let mut paused = 0.0;
         for &(s, d) in &self.stops {
             let (a, b) = (self.raw_integral(s), self.raw_integral(s + d));
-            if w <= a {
+            if time_before(w, a) {
                 break;
             }
-            paused += w.min(b) - a;
+            if !time_before(b, w) {
+                return (a - paused).max(0.);
+            }
+            paused += b - a;
         }
         (w - paused).max(0.0)
     }
@@ -228,7 +243,7 @@ impl Clock {
         if self.scales.is_empty() {
             let mut t = sim_dur;
             for &(s, d) in &self.stops {
-                if s > t {
+                if time_before(t, s) {
                     break;
                 }
                 t += d
@@ -4523,6 +4538,22 @@ mod tests {
         for t in [0.5, 1.25, 2.] {
             assert!((half.world_at(t) - 0.5 * t).abs() < 1e-12);
             assert!((half.world_to_actor(half.world_at(t)) - half.at(t)).abs() < 1e-12);
+        }
+        let ramp = Clock::from_job(&parse(
+            br#"{"hitstops":[{"t":0.1,"duration_s":0.4}],"time_scale_keys":[{"t":0,"scale":0.7}]}"#,
+        )?)?;
+        for f in 3..=15 {
+            let t = f as f64 / 30.;
+            assert_eq!(ramp.at(t), ramp.at(0.1));
+            assert_eq!(ramp.world_to_actor(ramp.world_at(t)), ramp.at(0.1));
+        }
+        let mut decimal = parse(br#"{"hitstops":[{"t":0.3,"duration_s":0.6}]}"#)?;
+        for keys in [J::Null, parse(br#"[{"t":0,"scale":0.7}]"#)?] {
+            decimal["time_scale_keys"] = keys;
+            let clock = Clock::from_job(&decimal)?;
+            assert_eq!(clock.at(0.3), clock.at(27. / 30.));
+            assert_eq!(clock.at(0.3), clock.world_to_actor(clock.world_at(0.9)));
+            assert!(clock.at(0.9 + 1e-10) > clock.at(0.3));
         }
         Ok(())
     }
