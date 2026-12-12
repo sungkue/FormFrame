@@ -1,0 +1,104 @@
+{
+  "op": "shot",
+  "renderer": "cpu",
+  "width": 960,
+  "height": 540,
+  "fps": 24,
+  "start_frame": 0,
+  "end_frame": 155,
+  "output": "mograph-studio.mp4",
+  "marks": {"raise": 2.7, "settled": 4.1},
+  "ui": {
+    "report": ["sync", "read", "layout", "motion", "style", "kinematics", "exposure", "palette", "effects"],
+    "report_at": [1.5, 3.5, 5.5],
+    "measure": {"layers": ["plan", "balance", "cashflow", "pin"], "frames": [12, 36, 60, 84, 108, 132, 150]},
+    "style": {
+      "tokens": {
+        "color": {"night": "#0B101B", "card": "#131F31", "line": "#293A50", "mist": "#ABBDD2", "ice": "#F2F7FE", "mint": "#65F8CF", "blue": "#739BFF"},
+        "size": {"caption": 0.027, "body": 0.035, "headline": 0.061, "number": 0.12},
+        "curve": {"land": [0.2, 0.88, 0.25, 1]}
+      }
+    },
+    "camera": {
+      "pan": {"keys": [{"t": 0, "v": [-0.02, 0], "curve": "$land"}, {"t": 1.2, "v": [0, 0]}, {"t": 2.4, "v": [0, 0], "curve": "ease_in_out"}, {"t": 3.75, "v": [0.018, -0.012], "curve": "ease_in_out"}, {"t": 5, "v": [0, 0]}]},
+      "zoom": {"keys": [{"t": 0, "v": 0.96, "curve": "$land"}, {"t": 1.2, "v": 1}, {"t": 2.4, "v": 1, "curve": "ease_in_out"}, {"t": 3.75, "v": 1.04, "curve": "ease_in_out"}, {"t": 5, "v": 1}]}
+    },
+    "layers": [
+      {"shape": {"rect": {"w": 1.8, "h": 1.02}}, "depth": 0, "fill": "$night"},
+      {
+        "depth": 0,
+        "group": {"layers": [
+          {"path": "M-0.763 -0.382 L-0.742 -0.423 L-0.721 -0.423 L-0.742 -0.382 Z", "fill": "$mint", "repeat": {"count": 2, "offset": [0.029, 0]}},
+          {"text": "모음", "color": "$ice", "size": 0.041, "offset": [-0.621, -0.403]},
+          {"text": "저축 시뮬레이션", "color": "$mist", "size": "$caption", "offset": [0.653, -0.401], "tracking": 0.06},
+          {"path": "M-0.762 -0.332 L0.762 -0.332", "stroke": {"color": "$line", "w": 0.002}},
+          {"path": "M-0.762 -0.332 L0.762 -0.332", "stroke": {"color": "$mint", "w": 0.002},
+           "trim": {"keys": [{"t": 0, "v": 0}, {"t": 6.45, "v": 1}]}}
+        ]}
+      },
+      {
+        "name": "plan",
+        "offset": [-0.463, -0.145],
+        "group": {"layers": [
+          {"text": "매달 2만 원씩", "t1": "raise", "size": "$headline", "color": "$ice",
+           "tracking": {"keys": [{"t": 0, "v": 0.12, "curve": "$land"}, {"t": 0.86, "v": -0.034}]},
+           "animate": [{"by": "word", "from": {"offset": [0, 0.07], "opacity": 0}, "stagger_s": 0.07, "mask": "line", "dur_s": 0.42, "curve": "$land"}],
+           "opacity": {"keys": [{"t": 2.5, "v": 1}, {"t": "raise", "v": 0}]}},
+          {"text": "매달 4만 원씩", "t0": "raise", "size": "$headline", "color": "$ice",
+           "tracking": {"keys": [{"t": "raise", "v": 0.07, "curve": "$land"}, {"t": 3.38, "v": -0.034}]},
+           "animate": [{"by": "word", "from": {"offset": [0, 0.065], "opacity": 0}, "dur_s": 0.39, "stagger_s": 0.052, "mask": "line", "curve": "$land"}]}
+        ]}
+      },
+      {"text": "6개월 뒤 모이는 원금", "color": "$mist", "size": "$body", "weight": 400, "offset": [-0.463, -0.051],
+       "t0": 0.24, "transition": {"kind": "fade", "dur_s": 0.32}},
+      {"text": "12만 원", "size": "$number", "color": "$mint", "tracking": -0.048, "offset": [-0.463, 0.086],
+       "t0": 0.4, "t1": "raise", "transition": {"kind": "zoom", "dur_s": 0.36}},
+      {"name": "balance", "text": "", "counter": {"from": 12, "to": 24, "dur_s": 1.4, "format": "{}만 원", "curve": "ease_in_out"},
+       "size": "$number", "color": "$mint", "tracking": -0.048, "offset": [-0.463, 0.086], "t0": "raise"},
+      {"name": "delta", "offset": [-0.463, 0.246], "t0": "settled", "transition": {"kind": "fade", "dur_s": 0.28},
+       "group": {
+         "style": {"size": "$body", "ink": "$mint", "color": "$ice"},
+         "layout": {"direction": "row", "w": 0.56, "h": 0.1, "gap": 0.019, "align": "center", "justify": "center", "wrap": true,
+                    "breakpoints": [{"max_aspect": 1, "direction": "column", "h": 0.22, "style": {"size": "$caption"}}]},
+         "layers": [
+           {"icon": {"kind": "trend", "w": 0.048, "stroke_w": 0.004}},
+           {"text": "처음 계획보다", "weight": 400, "color": "$mist"},
+           {"text": "12만 원 더", "color": "$mint"}
+         ]
+       }},
+      {"shape": {"rect": {"w": 0.872, "h": 0.604, "radius": 0.032}}, "fill": "$card", "offset": [0.326, 0.017],
+       "transition": {"kind": "fade", "dur_s": 0.35}},
+      {"text": "월별 누적 원금", "size": "$body", "offset": [0.072, -0.219], "color": "$ice", "t0": 0.2,
+       "transition": {"kind": "fade", "dur_s": 0.19}},
+      {"text": "단위  만 원", "size": "$caption", "offset": [0.632, -0.216], "color": "$mist", "t0": 0.2,
+       "transition": {"kind": "fade", "dur_s": 0.19}},
+      {"path": "M-0.042 -0.133 L0.694 -0.133", "stroke": {"color": "$line", "w": 0.0017, "dash": [0.008, 0.01]},
+       "repeat": {"count": 4, "offset": [0, 0.089]}, "t0": 0.27, "transition": {"kind": "fade", "dur_s": 0.4}},
+      {"name": "cashflow", "t0": 0.39, "offset": [0.326, 0.045], "transition": {"kind": "wipe", "dur_s": 0.76, "dir": "right"},
+       "chart": {
+         "kind": "area", "w": 0.736, "h": 0.356, "min": 0, "max": 27, "stroke_w": 0.005,
+         "ink": "$ice", "accent": "$mint", "label_size": 0.026, "show_values": true,
+         "labels": ["1개월", "2개월", "3개월", "4개월", "5개월", "6개월"],
+         "values": [2, 4, 6, 8, 10, 12],
+         "keys": [
+           {"t": "raise", "values": [2, 4, 6, 8, 10, 12], "curve": "ease_in_out"},
+           {"t": "settled", "values": [4, 8, 12, 16, 20, 24]}
+         ]
+       }},
+      {"name": "pin", "at": "cashflow.point5", "t0": 1.06,
+       "shape": {"ellipse": {"w": 0.028, "h": 0.028}},
+       "fill": "$night", "stroke": {"color": "$mint", "w": 0.006},
+       "scale": {"keys": [{"t": 1.06, "v": 0, "curve": "back_out"}, {"t": 1.34, "v": 1}]},
+       "echo": {"count": 3, "delay_s": 0.05, "decay": 0.31},
+       "fx": {"radius": 0.028, "lens": {"k1": 0.035, "chromatic": 0.0007}}},
+      {"shape": {"ellipse": {"w": 0.042, "h": 0.042}}, "at": "cashflow.point5", "t0": "settled", "t1": 4.84,
+       "stroke": {"color": "$mint", "w": 0.002},
+       "opacity": {"keys": [{"t": "settled", "v": 0.84}, {"t": 4.84, "v": 0}]},
+       "scale": {"keys": [{"t": "settled", "v": 1, "curve": "ease_out"}, {"t": 4.84, "v": 2.7}]}},
+      {"depth": 0, "text": "이자를 제외한 예시입니다.", "weight": 400, "size": "$caption", "color": "$mist", "offset": [0.604, 0.405]},
+      {"depth": 0, "offset": [-0.653, 0.405],
+       "group": {"layout": {"gap": 0.017, "w": 0.24, "h": 0.06}, "style": {"color": "$mist", "ink": "$blue", "size": "$caption"},
+                 "layers": [{"icon": {"kind": "calendar", "w": 0.038}}, {"text": "매월 자동 저축"}]}}
+    ]
+  }
+}

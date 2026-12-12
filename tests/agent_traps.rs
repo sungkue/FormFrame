@@ -44,6 +44,29 @@ fn missing_relative_model_names_its_resolved_path() {
             model.display()
         )
     );
+
+    let failed = run_cli(
+        &[
+            "submit",
+            "--standalone",
+            "--out-patch",
+            "fragment.json",
+            "work/shot1.json",
+        ],
+        None,
+        Some(tmp.path()),
+    );
+    assert!(!failed.status.success());
+    let error = reply(&failed);
+    assert_eq!(error.get("error"), reply(&out).get("error"));
+    assert!(
+        error
+            .get("metrics")
+            .get("process_lifetime_peak_bytes")
+            .as_f64()
+            > 0.
+    );
+    assert!(!tmp.path().join("fragment.json").exists());
 }
 
 #[test]

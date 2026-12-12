@@ -1024,23 +1024,35 @@ fn attitude_target(
         _ => V::Y,
     };
     let v = (vel.len() >= MIN_AIM_SPEED).then(|| vel.unit());
-    // `line` pitched alpha_deg up, toward up_ref.
     let tilted = |line: V| {
-        let right = line.cross(up_ref);
-        let up = if right.len() > 1e-5 {
-            right.unit().cross(line).unit()
-        } else {
-            up_ref
-        };
-        let a = cmd.alpha_deg.to_radians();
-        line * a.cos() + up * a.sin()
+        let (s, c) = cmd.alpha_deg.to_radians().sin_cos();
+        let mut right = line.cross(up_ref);
+        // Forward flight stays upright relative to the horizon, even in a steep climb.
+        if cmd.attitude_mode == VelocityAlpha && right.len() > 1e-5 {
+            let up = right.unit().cross(line).unit();
+            return (line * c + up * s, up_ref);
+        }
+        // Pitch both axes in a tail-first descent. Rebuilding up from the
+        // pitched nose would roll the target by half a turn at the vertical.
+        if right.len() <= s.abs().max(1e-6) {
+            // Inside the pitch cone the heading is ambiguous. Transport the
+            // unbanked right axis instead of chasing a vanishing horizontal speed.
+            let (sb, cb) = cmd.bank_deg.to_radians().sin_cos();
+            let prev = q.rot(cfg.axes.right * cb + cfg.axes.up * sb);
+            right = prev - line * prev.dot(line);
+            if right.len() < 1e-6 {
+                right = line.perp();
+            }
+        }
+        let up = right.unit().cross(line);
+        (line * c + up * s, up * c - line * s)
     };
     let (nose, up) = match (cmd.attitude_mode, v) {
         (Free, _) => return None,
         (Prograde, Some(v)) => (v, up_ref),
         (Retrograde, Some(v)) => (-v, up_ref),
-        (VelocityAlpha, Some(v)) => (tilted(v), up_ref),
-        (RetroAlpha, Some(v)) => (tilted(-v), up_ref),
+        (VelocityAlpha, Some(v)) => tilted(v),
+        (RetroAlpha, Some(v)) => tilted(-v),
         (Radial, _) => (up_ref, up_ref),
         (Normal, Some(v)) if up_ref.cross(v).len() > 1e-6 => (up_ref.cross(v).unit(), up_ref),
         (Horizon, _) => {
@@ -1130,7 +1142,13 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
             let drag = v_dir * (-q_bar * cfg.aero.wing_area * cd);
 
             let wing_r = st.q.rot(cfg.axes.right);
-            let lift_raw = wing_r.cross(v_dir);
+            // A tail-first aim measures pitch against reversed flow. A freely
+            // tumbling plate has no such aim: keep its lift continuous through broadside.
+            let reverse = matches!(
+                cmd.attitude_mode,
+                AttitudeMode::Retrograde | AttitudeMode::RetroAlpha
+            ) && u_fwd < 0.0;
+            let lift_raw = wing_r.cross(if reverse { -v_dir } else { v_dir });
             let lift_dir = if lift_raw.len() > 1e-5 {
                 lift_raw.unit()
             } else {
@@ -1684,6 +1702,21 @@ mod tests {
             let cfg = build_config(&parse(json.as_bytes())?, 10.0)?;
             let got = angle_deg(cfg.initial.q.rot(cfg.axes.fwd), cfg.initial.vel);
             assert!((got - want).abs() < 1e-4, "{json}: {got} deg");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vertical_entry_keeps_the_commanded_pitch() -> R<()> {
+        for reverse in [true, false] {
+            let json = format!(
+                r#"{{"kind":"reentry","duration_s":9.5,"entry_angle_deg":90,"retrograde":{reverse}}}"#
+            );
+            let cfg = build_config(&parse(json.as_bytes())?, 10.0)?;
+            let nose = cfg.initial.q.rot(cfg.axes.fwd);
+            let line = cfg.initial.vel * if reverse { -1.0 } else { 1.0 };
+            let got = angle_deg(nose, line);
+            assert!((got - 32.0).abs() < 1e-4, "{json}: {got} deg");
         }
         Ok(())
     }

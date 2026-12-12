@@ -1,0 +1,127 @@
+{
+  "op": "shot",
+  "renderer": "cpu",
+  "width": 960,
+  "height": 540,
+  "fps": 24,
+  "start_frame": 0,
+  "end_frame": 191,
+  "output": "mograph-explainer.mp4",
+  "marks": {"notice": 2.25, "tap": 4.1, "week": 5.1},
+  "ui": {
+    "style": {
+      "tokens": {
+        "color": {"ink": "#172348", "milk": "#FFF9EC", "lime": "#CAFA67", "coral": "#FF795C", "mist": "#ACBFF2", "white": "#FFFFFF"},
+        "size": {"title": 0.087, "body": 0.037, "caption": 0.028},
+        "curve": {"enter": [0.19, 1, 0.22, 1], "pop": {"spring": {"freq_hz": 2.35, "damping_ratio": 0.66}}}
+      }
+    },
+    "defs": {
+      "brand": {
+        "params": {"tone": "color", "dot": "color"},
+        "layers": [
+          {"shape": {"rect": {"w": 0.012, "h": 0.048, "radius": 0.006}}, "rotate": 26, "fill": "$tone", "repeat": {"count": 3, "offset": [0.019, -0.009]}},
+          {"shape": {"ellipse": {"w": 0.014, "h": 0.014}}, "offset": [0.052, 0.017], "fill": "$dot"},
+          {"text": "틈", "offset": [0.103, 0], "size": 0.049, "color": "$tone"}
+        ]
+      }
+    },
+    "report": ["sync", "layout", "read", "motion"],
+    "report_at": [1.6, 3.65, 4.75, 7.4],
+    "layers": [
+      {"shape": {"rect": {"w": 1.8, "h": 1.02}}, "fill": "$ink"},
+      {
+        "name": "vacancy",
+        "t1": 2.72,
+        "group": {"layers": [
+          {"use": "brand", "with": {"tone": "$milk", "dot": "$lime"}, "offset": [-0.741, -0.376]},
+          {"text": "01   /   예약 취소", "color": "$mist", "size": "$caption", "offset": [0.633, -0.376]},
+          {"name": "question", "text": "취소된 한 자리,", "size": "$title", "tracking": -0.045, "color": "$milk", "offset": [-0.416, -0.112],
+           "animate": [{"by": "word", "from": {"opacity": 0, "offset": [0, 0.085]}, "mask": "line", "stagger_s": 0.072, "dur_s": 0.4, "curve": "$enter"}]},
+          {"text": "누가 채울까요?", "t0": 0.26, "size": "$title", "tracking": -0.045, "color": "$lime", "offset": [-0.416, 0.015],
+           "animate": [{"by": "word", "from": {"offset": [0, 0.1]}, "mask": "line", "stagger_s": 0.072, "dur_s": 0.46, "curve": "$enter"}]},
+          {"path": "M -0.704 0.103 Q -0.482 0.078 -0.156 0.111", "stroke": {"w": 0.0075, "color": "$coral", "cap": "round"},
+           "trim": {"keys": [{"t": 0.72, "v": 0, "curve": "ease_out"}, {"t": 1.12, "v": 1}]}},
+          {"shape": {"ellipse": {"w": 0.661, "h": 0.661}}, "offset": [0.398, 0.04], "fill": "#243564", "texture": {"kind": "dots", "pitch": 0.024, "strength": 0.25}},
+          {
+            "name": "ticket",
+            "offset": [0.39, 0.037],
+            "rotate": {"keys": [{"t": 0, "v": -14, "curve": "$enter"}, {"t": 0.85, "v": 8, "curve": "ease_in_out"}, {"t": 2.25, "v": 3}]},
+            "scale": {"keys": [{"t": 0, "v": 0.68, "curve": "$pop"}, {"t": 0.7, "v": 1}]},
+            "group": {"layers": [
+              {"shape": {"rect": {"w": 0.495, "h": 0.446, "radius": 0.04}}, "fill": "$ink", "offset": [0.018, 0.023]},
+              {"shape": {"rect": {"w": 0.495, "h": 0.446, "radius": 0.04}}, "fill": "$milk"},
+              {"shape": {"rect": {"w": 0.495, "h": 0.125, "radius": 0.04}}, "fill": "$coral", "offset": [0, -0.16]},
+              {"shape": {"rect": {"w": 0.495, "h": 0.049}}, "fill": "$coral", "offset": [0, -0.121]},
+              {"shape": {"rect": {"w": 0.026, "h": 0.092, "radius": 0.013}}, "fill": "$mist", "offset": [-0.142, -0.221], "repeat": {"count": 2, "offset": [0.284, 0]}},
+              {"text": "오늘  ·  도예 수업", "color": "$ink", "offset": [0, -0.141], "size": "$body"},
+              {"text": "15:00", "color": "$ink", "offset": [0, 0.014], "size": 0.126, "tracking": -0.045},
+              {"path": "M -0.22 0.108 L 0.22 0.108", "stroke": {"color": "$mist", "w": 0.004, "dash": [0.012, 0.01]}},
+              {"text": "예약 1건 취소", "color": "$ink", "offset": [0, 0.158], "size": "$body"}
+            ]}
+          },
+          {"shape": {"ellipse": {"w": 0.16, "h": 0.16}}, "fill": "$lime", "offset": [0.641, 0.211], "t0": 1.08, "t1": 2.25,
+           "scale": {"keys": [{"t": 1.08, "v": 0.5, "curve": "back_out"}, {"t": 1.36, "v": 1}]}},
+          {"name": "alert", "icon": {"kind": "bell", "w": 0.092, "ink": "$ink"}, "offset": [0.641, 0.211], "t0": 1.12, "t1": 2.25,
+           "rotate": {"keys": [{"t": 1.12, "v": -18, "curve": "ease_in_out"}, {"t": 1.34, "v": 18, "curve": "ease_in_out"}, {"t": 1.55, "v": -12, "curve": "ease_in_out"}, {"t": 1.8, "v": 0}]}}
+        ]}
+      },
+      {
+        "name": "booking",
+        "t0": "notice",
+        "t1": 5.58,
+        "transition": {"kind": "wipe", "dir": "up", "dur_s": 0.4},
+        "group": {"layers": [
+          {"shape": {"rect": {"w": 1.8, "h": 1.02}}, "fill": "$milk"},
+          {"use": "brand", "with": {"tone": "$ink", "dot": "$coral"}, "offset": [-0.741, -0.376]},
+          {"text": "02   /   대기 알림", "color": "$ink", "size": "$caption", "offset": [0.633, -0.376]},
+          {"shape": {"ellipse": {"w": 0.69, "h": 0.69}}, "fill": "$lime", "offset": [-0.406, 0.03]},
+          {"text": "기다리던 분께", "t0": 2.6, "size": "$title", "color": "$ink", "tracking": -0.04, "offset": [0.406, -0.113],
+           "animate": [{"by": "word", "from": {"offset": [0, 0.1]}, "dur_s": 0.43, "stagger_s": 0.085, "curve": "$enter", "mask": "line"}]},
+          {"text": "바로 알려요.", "t0": 2.82, "size": "$title", "color": "$ink", "tracking": -0.04, "offset": [0.406, 0.009],
+           "animate": [{"by": "word", "from": {"offset": [0, 0.1]}, "dur_s": 0.43, "stagger_s": 0.085, "curve": "$enter", "mask": "line"}]},
+          {"text": "알림을 누르면 예약 끝!", "size": "$body", "color": "$ink", "offset": [0.406, 0.158], "t0": 3.35,
+           "transition": {"kind": "fade", "dur_s": 0.25}},
+          {"name": "phone", "t0": 2.46,
+           "offset": {"keys": [{"t": 2.46, "v": [-0.406, 0.66], "curve": "$enter"}, {"t": 3.05, "v": [-0.406, 0.034]}]},
+           "mockup": {"kind": "phone", "w": 0.382, "h": 0.736, "ink": "$ink", "paper": "#E5EBFD",
+             "layers": [
+               {"text": "14:37", "size": 0.069, "offset": [0, -0.191], "color": "$ink", "tracking": -0.04},
+               {"text": "오늘", "size": "$caption", "offset": [0, -0.132], "color": "$ink"},
+               {"shape": {"rect": {"w": 0.306, "h": 0.245, "radius": 0.029}}, "fill": "$white", "offset": [0, 0.056], "t0": 2.97, "transition": {"kind": "fade", "dur_s": 0.18}},
+               {"icon": {"kind": "bell", "w": 0.042, "ink": "$coral"}, "offset": [-0.109, -0.023], "t0": 3.15},
+               {"text": "빈자리 알림", "size": "$caption", "offset": [0.003, -0.025], "color": "$ink", "t0": 3.15},
+               {"text": "도예 수업  ·  15:00", "size": 0.026, "offset": [0, 0.032], "color": "$ink", "t0": 3.2},
+               {"mockup": {"kind": "button", "w": 0.258, "h": 0.071, "text": "예약하기", "paper": "$white", "accent": "$ink", "label_size": 0.031}, "offset": [0, 0.11], "t0": 3.25, "t1": "tap"},
+               {"mockup": {"kind": "button", "w": 0.258, "h": 0.071, "text": "예약 완료", "paper": "$ink", "accent": "$lime", "label_size": 0.031}, "offset": [0, 0.11], "t0": "tap",
+                "scale": {"keys": [{"t": "tap", "v": 0.88, "curve": "back_out"}, {"t": 4.45, "v": 1}]}}
+             ]
+           }},
+          {"shape": {"ellipse": {"w": 0.3, "h": 0.3}}, "stroke": {"color": "$coral", "w": 0.008}, "offset": [-0.333, 0.15], "t0": "tap", "t1": 4.65,
+           "scale": {"keys": [{"t": "tap", "v": 0.05, "curve": "ease_out"}, {"t": 4.65, "v": 1.28}]},
+           "opacity": {"keys": [{"t": "tap", "v": 1}, {"t": 4.65, "v": 0}]}},
+          {"mockup": {"kind": "cursor", "w": 0.088, "h": 0.088, "ink": "$ink", "paper": "$white", "stroke_w": 0.004}, "t0": 3.44,
+           "offset": {"keys": [{"t": 3.44, "v": [-0.028, 0.57], "curve": "ease_in_out"}, {"t": 4.02, "v": [-0.304, 0.187]}, {"t": 4.22, "v": [-0.304, 0.187], "curve": "ease_in_out"}, {"t": 4.83, "v": [-0.176, 0.57]}]}}
+        ]}
+      },
+      {
+        "name": "rebooked",
+        "t0": "week",
+        "transition": {"kind": "wipe", "dir": "left", "dur_s": 0.39},
+        "group": {"layers": [
+          {"shape": {"rect": {"w": 1.8, "h": 1.02}}, "fill": "$ink"},
+          {"use": "brand", "with": {"tone": "$milk", "dot": "$lime"}, "offset": [-0.741, -0.376]},
+          {"text": "03   /   주간 기록", "color": "$mist", "size": "$caption", "offset": [0.633, -0.376]},
+          {"text": "이번 주 다시 찬 자리", "size": 0.054, "tracking": -0.04, "color": "$milk", "offset": [-0.429, -0.171], "t0": 5.46,
+           "animate": [{"by": "word", "from": {"offset": [0, 0.052], "opacity": 0}, "stagger_s": 0.043, "dur_s": 0.35, "curve": "$enter"}]},
+          {"name": "weekly_count", "text": "", "counter": {"from": 0, "to": 12, "format": "{}석", "dur_s": 1.15}, "size": 0.194, "color": "$lime", "tracking": -0.055, "offset": [-0.429, 0.026], "t0": 5.63},
+          {"text": "월요일부터 금요일까지", "size": "$body", "color": "$mist", "offset": [-0.429, 0.211]},
+          {"name": "weekday", "t0": 5.63, "offset": [0.355, 0.013],
+           "chart": {"kind": "bar", "w": 0.76, "h": 0.415, "values": [1, 2, 1, 3, 5], "labels": ["월", "화", "수", "목", "금"], "show_values": true,
+             "label_size": 0.033, "grow_s": 1.15, "palette": ["$mist", "$mist", "$mist", "$mist", "$lime"], "ink": "$milk"}},
+          {"text": "예시 데이터", "color": "$mist", "size": "$caption", "offset": [0.662, 0.384]}
+        ]}
+      }
+    ]
+  }
+}

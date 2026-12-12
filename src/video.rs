@@ -133,7 +133,7 @@ fn nearest(pts: &[f64], t: f64) -> usize {
 /// `format.duration`, as ffprobe's JSON.
 pub(crate) fn probe(path: &Path) -> R<J> {
     let out = system::child_output(
-        Command::new(crate::render_types::ffprobe())
+        Command::new(crate::media::ffprobe())
             .args([
                 "-v",
                 "error",
@@ -212,7 +212,7 @@ impl Video {
             "crop={cw}:{h}:{x}:0:exact=1,scale={sw}:{sh},format=rgb24,pad={size}:{size}:{}:{}",
             pad.0, pad.1
         );
-        let mut process = Command::new(crate::render_types::ffmpeg())
+        let mut process = Command::new(crate::media::ffmpeg())
             .args([
                 "-nostdin",
                 "-v",

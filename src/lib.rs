@@ -41,6 +41,7 @@ mod landmarks;
 mod locomotion;
 mod material;
 pub mod math;
+mod media;
 mod mesh_bvh;
 mod mesh_health;
 mod mesh_polish;

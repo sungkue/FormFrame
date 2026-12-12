@@ -13,14 +13,17 @@ struct DomainSpec {
     workflows: &'static [&'static str],
 }
 
+const DIALOGUE_TEMPLATE: &str = "formframe tool template dialogue_scene --json";
+const VFX_TEMPLATE: &str = "formframe tool template vfx_action_shot --json";
+
 const DOMAINS: &[DomainSpec] = &[
     DomainSpec {
         id: "modeling",
         title: "Procedural Modeling, Polish, Retopo & Bake",
         summary: "make-model modeling, edge_bevel/sdf_fillet polish, skin-aware retopo, PBR/edge-wear map baking, prop assembly, plus mesh-qa / shape-diff inspection ops.",
-        doc: "docs/ai/modeling.md",
+        doc: "formframe make-model spec",
         invariants: &[
-            "make-model is +Y up, +Z front, meters, the same axes as glTF and shot; no axis conversion. Script syntax: formframe make-model spec or docs/ai/make-model.md.",
+            "make-model is +Y up, +Z front, meters, the same axes as glTF and shot; no axis conversion. Script syntax: formframe make-model spec.",
             "mesh-qa / shape-diff report metrics and spans without mutating geometry; mesh-qa adds passed, gate, failed_checks and suggested_patches only with stage, a thresholds limit or output_mode gate; shape-diff adds passed only when thresholds names a limit or output_mode is gate (built-in limits silhouette_iou 0.90, contour_chamfer_px 4, aspect_ratio_err_pct 5, slice_width_err_pct 8 for the ones thresholds does not name).",
             "mesh-polish: simplify_target_ratio or simplify_max_tris, max_geometric_error, lock_borders, preserve_uv_seams, optimize_vertex_cache.",
         ],
@@ -30,7 +33,7 @@ const DOMAINS: &[DomainSpec] = &[
         id: "rigging",
         title: "Auto-Rigging, Geodesic Skinning & Model Inspection",
         summary: "Automatic humanoid/quadruped skeleton generation, voxel geodesic LBS skinning, declarative weight editing, and compact GLB inspection.",
-        doc: "docs/ai/rigging.md",
+        doc: "formframe tool template auto_rig_and_inspect --json",
         invariants: &[
             "inspect with compact: true returns a concise GLB summary (bones, clips, materials).",
             "rig mode=auto builds skeleton + geodesic skinning + twist_bones; mode=qa_only checks skin deformations without re-binding; rig_qa:true adds the check to mode=auto.",
@@ -41,7 +44,7 @@ const DOMAINS: &[DomainSpec] = &[
         id: "motion",
         title: "Multiview Triangulation, Mocap, Retargeting & Clip Editing",
         summary: "2D multiview sync check, triangulation, contact detection, retargeting, keypose synthesis, 120Hz secondary physics bake, camera calibration, silhouette fitting (from_video), and transactional undo.",
-        doc: "docs/ai/motion.md",
+        doc: "formframe tool template gait_shot --json",
         invariants: &[
             "Bone and root names come from the model skeleton; inspect(compact:true) lists them.",
             "clip-edit append_clips supports inertialization; additive_layers run before ik_targets and reach_ik.",
@@ -53,7 +56,7 @@ const DOMAINS: &[DomainSpec] = &[
         id: "lookdev",
         title: "CPU/GPU Rendering, Cinematic Atmosphere, Terrain & VFX",
         summary: "Deterministic CPU and OpenGL GPU rendering, cine_* look presets, Hable/AgX film lens chain, volumetric clouds, procedural terrain, GPU instancing, custom shaders, 6 AOV passes, VFX ribbons/particles, and motion trails.",
-        doc: "docs/ai/lookdev.md",
+        doc: "formframe tool template cinematic_shot --json",
         invariants: &[
             "look_preset names and the fields each sets: formframe tool preset look; job fields merge over the preset key by key inside objects, arrays and scalars replace, and false turns a preset block (fog, atmosphere, aerial_fog, god_rays, bloom) off.",
             "vfx_trails sweep a weapon strip between base and tip bone points (workflow vfx_slash); ribbon_trails sample bones at sample_fps and interpolate subdivisions; width_curve and alpha_curve fade by age.",
@@ -78,18 +81,24 @@ const DOMAINS: &[DomainSpec] = &[
         id: "cinematic",
         title: "Cutscene Editing, Audio Beats & Video Reference",
         summary: "Multi-shot MP4 transitions and audio mixing, zero-render framing-qa, BPM/downbeat extraction, source video frame/overlay sheets, and the sound op: procedural sound (synthesis, modal impacts, voices, spatial binding to shot tracks, loudness meter; tool preset sound).",
-        doc: "docs/ai/cinematic.md",
+        doc: DIALOGUE_TEMPLATE,
         invariants: &[
             "framing-qa is a zero-render op that reports out-of-frame weapon tips, near-plane clipping, and 180-deg line-of-action flips.",
             "shot camera_out writes the per-frame camera track; track_space unity mirrors Z.",
         ],
-        workflows: &["beat_sync_cutscene", "dialogue_scene", "end_cutscene"],
+        workflows: &[
+            "beat_sync_cutscene",
+            "dialogue_scene",
+            "end_cutscene",
+            "mograph",
+            "mograph_compare",
+        ],
     },
     DomainSpec {
         id: "pipeline",
         title: "Batch DAG Orchestration & Async Job Control",
         summary: "Multi-step SHA-256 cached DAG batch execution with @step_id refs, optional only_if_pass conditions, score/diff ops, and daemon async job control.",
-        doc: "docs/ai/pipeline.md",
+        doc: "formframe tool template async_batch --json",
         invariants: &[
             "batch steps name earlier steps' outputs with @step_id, @step_id.cameras and @step_id.result.<field> refs.",
             "only_if_pass '@id' runs the step when step id's result passed (status pass/ok, else passed true), skips it on warn/fail (passed false) or when step id was skipped, and runs it with an adjusted row (why dependency_has_no_verdict) when the result has no verdict; only_if ['@id.<record path>', '<'|'<='|'>'|'>='|'=='|'!=', number] (or a list of them) runs it when every comparison holds, and a missing or non-number value is an error; a dry run evaluates neither.",
@@ -130,18 +139,24 @@ fn domain_ops(id: &str) -> impl Iterator<Item = &'static str> + '_ {
         .map(|op| op.name)
 }
 
-/// A domain's built-in ops, then the registered extension ops of that domain.
-fn domain_op_names(id: &str) -> Vec<&'static str> {
-    let mut ops: Vec<&'static str> = domain_ops(id).collect();
+/// Keep built-in order and let the first registered handler own its name, as in ops::lookup.
+fn domain_op_names() -> BTreeMap<&'static str, Vec<&'static str>> {
+    let mut groups: BTreeMap<_, Vec<_>> = DOMAINS
+        .iter()
+        .map(|d| (d.id, domain_ops(d.id).collect()))
+        .collect();
     if let Some(reg) = crate::ext::current() {
-        for h in reg.ops() {
-            let spec = h.spec();
-            if spec.domain == id && !ops.contains(&spec.op) {
-                ops.push(spec.op);
+        for spec in reg.op_specs() {
+            for (&id, names) in &mut groups {
+                if id != spec.domain {
+                    names.retain(|&op| op != spec.op);
+                } else if !names.contains(&spec.op) {
+                    names.push(spec.op);
+                }
             }
         }
     }
-    ops
+    groups
 }
 
 fn find_domain(id: &str) -> Option<&'static DomainSpec> {
@@ -359,69 +374,86 @@ const LIGHT_FIELDS: [&str; 9] = [
     "aerial_fog",
 ];
 
+/// Names only, including the same nested paths and map keys as describe.
+pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool) -> R<J> {
+    let schema = crate::ext::job_schema();
+    let defs = &schema["$defs"];
+    let (request, _) = request_schema(op, defs.obj()?)?;
+    let names = |node: &J| arr(selectable(node, defs).into_keys().map(st));
+    let fields = if let Some(paths) = paths {
+        let nodes = resolve_fields(request, defs, op, paths)?;
+        J::Obj(
+            paths
+                .iter()
+                .cloned()
+                .zip(nodes.into_iter().map(names))
+                .collect(),
+        )
+    } else {
+        names(request)
+    };
+    let mut index = obj([
+        ("op", st(op)),
+        ("required", request["required"].clone()),
+        ("fields", fields),
+    ]);
+    if with_result && let Some(result) = defs.obj()?.get(&format!("result_{op}")) {
+        index["result"] = names(result);
+    }
+    Ok(index)
+}
+
 /// L1 discovery: compact (<= 2 KB) overview of the 6 domains, their ops and workflows, and the next commands.
 pub fn index() -> R<J> {
-    let s = schema();
-    let reg = crate::ext::current();
-    let ext_ops: Vec<crate::ext::CustomOpSpec> = reg
-        .as_ref()
-        .map(|r| r.ops().iter().map(|h| h.spec()).collect())
-        .unwrap_or_default();
-    let total_ops = crate::ops::OPS.len() + ext_ops.len();
+    let groups = domain_op_names();
+    let total_ops = groups.values().map(Vec::len).sum::<usize>();
     let domains = DOMAINS.iter().map(|d| {
-        let mut ops: Vec<J> = domain_ops(d.id).map(st).collect();
-        for eo in &ext_ops {
-            if eo.domain == d.id && !domain_ops(d.id).any(|op| op == eo.op) {
-                ops.push(st(eo.op));
-            }
-        }
         obj([
             ("id", st(d.id)),
-            ("ops", arr(ops)),
+            ("ops", arr(groups[d.id].iter().copied().map(st))),
             ("workflows", arr(d.workflows.iter().map(|w| st(w)))),
         ])
     });
     let routes: BTreeMap<String, J> = [
-        ("master_modeling", "Procedural prop + polish/retopo/bake"),
-        ("retopo_bake", "High-poly -> UV low-poly + PBR bake"),
-        ("auto_rig_and_inspect", "Static GLB auto-rig + skinning"),
-        ("multiview_mocap", "2D multiview tracks -> 3D clip"),
-        ("silhouette_mocap", "Video -> 3D silhouette capture"),
-        ("cinematic_shot", "PBR/cine_*/terrain/clouds render"),
-        (
-            "vfx_action_shot",
-            "Weapon trails, particles, hitstop & ink VFX",
-        ),
-        ("beat_sync_cutscene", "Beats -> multi-shot edit"),
-        ("async_batch", "Async DAG + job-wait"),
+        ("master_modeling", "Model + polish"),
+        ("retopo_bake", "Retopo + bake"),
+        ("auto_rig_and_inspect", "Rig a GLB"),
+        ("multiview_mocap", "2D to 3D"),
+        ("silhouette_mocap", "Video to 3D"),
+        ("cinematic_shot", "PBR + sky"),
+        ("vfx_action_shot", "Trails + VFX"),
+        ("beat_sync_cutscene", "Beat cut"),
+        ("async_batch", "Async batch"),
     ]
     .into_iter()
     .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))
     .collect();
     let mut out = obj([
-        ("version", s["version"].clone()),
+        ("version", num(env!("FORMFRAME_SCHEMA_VERSION").parse()?)),
         ("total_ops", num(total_ops)),
         (
             "next",
             arr([
-                st("formframe tool domain <id> --json"),
-                st("formframe tool describe --op <op> [--fields a,b.c] [--with-result] --json"),
-                st("formframe tool search <words> --json"),
-                st("formframe tool template <op|workflow> --json"),
-                st("formframe tool preset [<family>] [<name>] --json"),
-                st("formframe tool shader-prelude"),
+                st("formframe tool domain <id>"),
+                st("formframe tool index --op <op> [--fields path] [--with-result]"),
+                st("formframe tool describe --op <op> --fields a,b.c [--with-result]"),
+                st("formframe tool search <words> [--op name]"),
+                st("formframe tool template <op|workflow> [--minimal]"),
+                st("formframe tool preset [family] [name]"),
+                st("formframe tool --help"),
+                st("formframe submit --standalone --dry-run --json -"),
             ]),
         ),
         ("domains", arr(domains)),
         ("routes", J::Obj(routes)),
     ]);
     let addins: Vec<String> = crate::ext::missing_addins()
-        .map(|a| format!("{}={} ({})", a.id, a.title, a.domain))
+        .map(|a| format!("{}={}", a.id, a.title))
         .collect();
     if !addins.is_empty() {
         // the full offer (enables, core alternative) would exceed the 2 KB index; describe prints it
         out["addins"] = st(&format!(
-            "license required: {}; what each adds, core alternative: formframe tool describe --op <id>",
+            "license required: {}; formframe tool describe --op <id>",
             addins.join("; ")
         ));
     }
@@ -966,11 +998,12 @@ pub fn domain(id: &str) -> R<J> {
     };
     let s = crate::ext::job_schema();
     let defs = &s["$defs"];
-    let ops = domain_op_names(spec.id);
+    let groups = domain_op_names();
+    let ops = &groups[spec.id];
     // A set of fields several ops take (the look fields of the lookdev ops) prints once, with the
     // ops that take it, when that is shorter than repeating it under each op.
     let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for &op in &ops {
+    for &op in ops {
         for f in op_fields(defs, op) {
             owners.entry(f).or_default().push(op);
         }
@@ -990,11 +1023,12 @@ pub fn domain(id: &str) -> R<J> {
         .map(|&op| {
             let op_def = &defs[format!("op_{op}").as_str()];
             let res_def = &defs[format!("result_{op}").as_str()];
-            let summary = match crate::ops::lookup(op) {
-                Some(crate::ops::Op::Ext(h)) => h.spec().summary,
-                _ => "",
-            };
-            let desc = op_def["description"].s().unwrap_or(summary);
+            let desc = op_def["description"]
+                .s()
+                .unwrap_or_else(|_| match crate::ops::lookup(op) {
+                    Some(crate::ops::Op::Ext(h)) => h.spec().summary,
+                    _ => "",
+                });
             let required = op_def["required"].list().unwrap_or(&[]);
             let key_fields = op_fields(defs, op)
                 .into_iter()
@@ -1028,6 +1062,9 @@ pub fn domain(id: &str) -> R<J> {
             st("formframe tool template <op> --minimal --json"),
         ),
     ]);
+    if spec.id == "modeling" {
+        card["workflow_cmd"] = st(crate::modeler::WORKFLOW_CMD);
+    }
     if !groups.is_empty() {
         let mut groups: Vec<(Vec<&str>, Vec<&str>)> = groups.into_iter().collect();
         groups.sort_by_key(|(by, _)| std::cmp::Reverse(by.len()));
@@ -1075,7 +1112,7 @@ fn collect_refs(val: &J, out: &mut BTreeSet<String>) {
     }
 }
 
-fn shake_defs(roots: &[&J], all_defs: &BTreeMap<String, J>) -> J {
+pub(crate) fn shake_defs(roots: &[&J], all_defs: &BTreeMap<String, J>) -> J {
     let mut visited = BTreeSet::<String>::new();
     let mut frontier = BTreeSet::<String>::new();
     for root in roots {
@@ -1198,13 +1235,13 @@ fn gap_walk(n: &J, at: &str, defs: &BTreeMap<String, J>, gaps: &mut Vec<String>)
     }
 }
 
-/// L3 discovery: tree-shaken minimal schema for a single op (optionally pruned to --fields).
-pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<J> {
+fn request_schema<'a>(
+    op: &str,
+    all_defs: &'a BTreeMap<String, J>,
+) -> R<(&'a J, Option<&'static DomainSpec>)> {
     if let Some(addin) = crate::ext::missing_addin(op) {
         return crate::ext::pro_required_error(addin, op);
     }
-    let s = crate::ext::job_schema();
-    let all_defs = s["$defs"].obj()?;
     let found = crate::ops::lookup(op);
     let Some(raw_op) = found.as_ref().and(all_defs.get(&format!("op_{op}"))) else {
         let all_ops = all_defs.keys().filter_map(|k| k.strip_prefix("op_"));
@@ -1214,6 +1251,14 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         }
         return fail(&msg);
     };
+    Ok((raw_op, found.as_ref().and_then(domain_of)))
+}
+
+/// L3 discovery: tree-shaken minimal schema for a single op (optionally pruned to --fields).
+pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<J> {
+    let s = crate::ext::job_schema();
+    let all_defs = s["$defs"].obj()?;
+    let (raw_op, dom) = request_schema(op, all_defs)?;
     let op_spec = match fields {
         Some(list) if !list.is_empty() => {
             // Only each path's own subtree, keyed by the path: `actors.beats` is the beats schema.
@@ -1237,7 +1282,6 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         roots.push(rs);
     }
     let minimal_defs = shake_defs(&roots, all_defs);
-    let dom = found.as_ref().and_then(domain_of);
     let mut out = BTreeMap::new();
     out.insert("$schema".into(), s["$schema"].clone());
     out.insert("title".into(), st(&format!("FormFrame op schema: {op}")));
@@ -1263,29 +1307,31 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
 /// Follows `#/$defs/` refs; a missing def yields `null`.
 fn deref<'a>(mut node: &'a J, defs: &'a J) -> &'a J {
     for _ in 0..8 {
-        match node["$ref"]
-            .s()
-            .ok()
-            .and_then(|r| r.strip_prefix("#/$defs/"))
-        {
-            Some(k) => node = &defs[k],
-            None => break,
-        }
+        let J::Str(r) = &node["$ref"] else { break };
+        let Some(k) = r.strip_prefix("#/$defs/") else {
+            break;
+        };
+        node = &defs[k];
     }
     node
+}
+
+fn item_or_self<'a>(n: &'a J, defs: &'a J) -> &'a J {
+    if matches!(&n["type"], J::Str(t) if t == "array") {
+        deref(&n["items"], defs)
+    } else {
+        n
+    }
 }
 
 /// Properties of an object, of array items, or merged across oneOf/anyOf variants and allOf parts.
 fn props_of<'a>(node: &'a J, defs: &'a J, depth: usize) -> BTreeMap<&'a str, &'a J> {
     let mut out = BTreeMap::new();
-    let mut n = deref(node, defs);
     if depth > 4 {
         return out;
     }
-    if n["type"].s().ok() == Some("array") {
-        n = deref(&n["items"], defs);
-    }
-    if let Ok(m) = n["properties"].obj() {
+    let n = item_or_self(deref(node, defs), defs);
+    if let J::Obj(m) = &n["properties"] {
         out.extend(m.iter().map(|(k, v)| (k.as_str(), v)));
     }
     for key in ["oneOf", "anyOf", "allOf"] {
@@ -1296,6 +1342,16 @@ fn props_of<'a>(node: &'a J, defs: &'a J, depth: usize) -> BTreeMap<&'a str, &'a
         }
     }
     out
+}
+
+/// A named map has a value schema, not a literal field called '*'. Only discovery uses this path.
+fn selectable<'a>(node: &'a J, defs: &'a J) -> BTreeMap<&'a str, &'a J> {
+    let n = deref(node, defs);
+    let mut props = props_of(n, defs, 0);
+    if let item @ J::Obj(_) = &n["additionalProperties"] {
+        props.entry("*").or_insert(item);
+    }
+    props
 }
 
 /// A number node's bounds, `lo..hi` inclusive and `>lo` / `<hi` exclusive: ` 1..179`, ` 0..`,
@@ -1387,6 +1443,10 @@ fn brief(node: &J, defs: &J, all_values: bool) -> String {
             format!("{{{} values}}", vals.len())
         });
     }
+    with_default(s, node, defs)
+}
+
+fn with_default(mut s: String, node: &J, defs: &J) -> String {
     let default = default_of(node, defs);
     if *default != J::Null {
         s.push_str(" =");
@@ -1428,11 +1488,7 @@ fn threshold_defaults(node: &J, defs: &J) -> BTreeMap<String, J> {
 /// field the caller `asked` for lists its sub-fields' enum values in full.
 fn expand(node: &J, defs: &J, asked: bool) -> J {
     let n = deref(node, defs);
-    let item = if n["type"].s().ok() == Some("array") {
-        deref(&n["items"], defs)
-    } else {
-        n
-    };
+    let item = item_or_self(n, defs);
     let mut out = BTreeMap::new();
     for k in ["description", "required", "enum"] {
         // A `$ref` field's own description (e.g. a shot_vector's frame) wins over the def's.
@@ -1444,17 +1500,25 @@ fn expand(node: &J, defs: &J, asked: bool) -> J {
             out.insert(k.to_owned(), v.clone());
         }
     }
-    let props = props_of(n, defs, 0);
+    let props = selectable(n, defs);
     if props.is_empty() {
+        // The enum is already present as a structured list on the selected field.
+        let ty = st(&with_default(kind(node, defs, 0), node, defs));
         if out.is_empty() {
-            return st(&brief(node, defs, asked));
+            return ty;
         }
-        out.insert("type".to_owned(), st(&brief(node, defs, asked)));
+        out.insert("type".to_owned(), ty);
     } else {
         out.insert("type".to_owned(), st(&kind(n, defs, 0)));
         let fields: BTreeMap<String, J> = props
             .into_iter()
-            .map(|(k, v)| (k.to_owned(), st(&field_line(v, defs, asked))))
+            .map(|(k, v)| {
+                let mut line = field_line(v, defs, asked);
+                if k == "*" && !line.contains(" | ") {
+                    line.push_str(" | value per map key");
+                }
+                (k.to_owned(), J::Str(line))
+            })
             .collect();
         out.insert("fields".to_owned(), J::Obj(fields));
     }
@@ -1550,8 +1614,14 @@ fn field_at<'a>(schema: &'a J, defs: &'a J, op: &str, path: &str) -> R<&'a J> {
     let mut node = schema;
     let mut walked = String::new();
     for seg in path.split('.') {
-        let props = props_of(node, defs, 0);
-        let Some(&next) = props.get(seg) else {
+        let n = deref(node, defs);
+        // Most paths use a direct lookup; arrays and alternatives share the search traversal.
+        let next = match &n["properties"] {
+            J::Obj(props) => props.get(seg),
+            _ => None,
+        }
+        .or_else(|| selectable(n, defs).get(seg).copied());
+        let Some(next) = next else {
             if walked.is_empty() {
                 return not_a_field(op, seg, node, defs);
             }
@@ -1626,16 +1696,15 @@ fn not_a_field<T>(op: &str, seg: &str, node: &J, defs: &J) -> R<T> {
 
 /// L3 default: one-level summary of an op's fields (or of each dotted `--fields` path); `--full` uses [`describe_op`].
 pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool) -> R<J> {
-    let full = describe_op(op, None, with_result)?;
-    let (schema, defs) = (&full["schema"], &full["$defs"]);
+    // A summary borrows only the requested nodes. Only --full needs a copy of reachable defs.
+    let s = crate::ext::job_schema();
+    let defs = &s["$defs"];
+    let (schema, domain) = request_schema(op, defs.obj()?)?;
     let mut out = BTreeMap::new();
-    for k in ["op", "domain"] {
-        if full[k] != J::Null {
-            out.insert(k.to_owned(), full[k].clone());
-        }
-    }
-    if let Ok(doc) = full["doc"].s() {
-        out.insert("doc".to_owned(), doc_of(op, doc, fields));
+    out.insert("op".to_owned(), st(op));
+    if let Some(d) = domain {
+        out.insert("domain".to_owned(), st(d.id));
+        out.insert("doc".to_owned(), doc_of(op, d.doc, fields));
     }
     match fields {
         Some(list) if !list.is_empty() => {
@@ -1666,22 +1735,19 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
             }
         }
     }
-    if full["result_schema"] != J::Null {
-        out.insert(
-            "result".to_owned(),
-            expand(&full["result_schema"], defs, false),
-        );
+    if with_result && let Some(res) = defs.obj()?.get(&format!("result_{op}")) {
+        out.insert("result".to_owned(), expand(res, defs, false));
     }
     out.insert(
         "more".to_owned(),
         st(&format!(
-            "a field with (N fields) expands by its dotted path: formframe tool describe --op {op} --fields <field>[.<sub>] | --full"
+            "formframe tool describe --op {op} --fields <field>[.<sub>] [--full] (* = map key)"
         )),
     );
     Ok(J::Obj(out))
 }
 
-/// `tool search <word>.. [--op <op>] [--limit N]`: the ops and request fields (6 levels deep) whose
+/// `tool search <word>.. [--op <op>] [--limit N]`: the ops and request fields whose
 /// path, title, description or enum values hold every word, case and `_` `-` `.` ignored; when none
 /// holds them all, those holding the most words (`partial`), if that is at least half of them. Fields rank by where the words are:
 /// path, then the describe line, then only the rest of the description (the line then shows the
@@ -1701,7 +1767,11 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     };
     let s = crate::ext::job_schema();
     let defs = &s["$defs"];
-    let mut ops: Vec<&str> = DOMAINS.iter().flat_map(|d| domain_op_names(d.id)).collect();
+    let groups = domain_op_names();
+    let mut ops: Vec<&str> = DOMAINS
+        .iter()
+        .flat_map(|d| groups[d.id].iter().copied())
+        .collect();
     if let Some(op) = only_op {
         if !ops.contains(&op) {
             let mut msg = format!("unknown op '{op}'; run: formframe tool index");
@@ -1714,9 +1784,9 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     }
     // (words held, row)
     let mut op_rows: Vec<(usize, J)> = Vec::new();
-    // (path, line) -> (words held, rank, ops, matched sentence)
-    let mut found: BTreeMap<(String, String), (usize, u8, Vec<&str>, Option<String>)> =
-        BTreeMap::new();
+    // Only group equal matches: two ops can share a short line but differ in the full description.
+    let mut found: BTreeMap<(String, String), (usize, u8, Vec<&str>)> = BTreeMap::new();
+    let mut most = 0;
     for &op in &ops {
         let op_def = &defs[format!("op_{op}").as_str()];
         let desc = op_def["description"].s().unwrap_or("");
@@ -1724,7 +1794,8 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         if k > 0 {
             op_rows.push((k, obj([("op", st(op)), ("description", st(desc))])));
         }
-        search_walk(op_def, defs, "", 0, &mut |path, v| {
+        most = most.max(k);
+        let mut visit = |path: &str, v: &J| {
             let n = deref(v, defs);
             let enums: Vec<String> = [&n["enum"], &deref(&n["items"], defs)["enum"]]
                 .into_iter()
@@ -1735,10 +1806,11 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             let desc = description_of(v, defs).unwrap_or("");
             let hay = format!("{path} {} {desc} {}", title.unwrap_or(""), enums.join(" "));
             let k = hits(&hay);
-            if k == 0 {
+            if k < most || k * 2 < query.len() {
                 return;
             }
-            let line = field_line(v, defs, false);
+            most = k;
+            let mut line = field_line(v, defs, false);
             let rank = if hits(path) == k {
                 0
             } else if hits(&format!("{path} {line}")) == k {
@@ -1746,14 +1818,7 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             } else {
                 2
             };
-            let e = found
-                .entry((path.to_owned(), line))
-                .or_insert_with(|| (k, rank, Vec::new(), None));
-            e.1 = e.1.min(rank);
-            if !e.2.contains(&op) {
-                e.2.push(op);
-            }
-            if rank == 2 && e.3.is_none() {
+            if rank == 2 {
                 // the sentence (or hidden enum value) that holds the most words, shows why it matched
                 let best = desc
                     .split(". ")
@@ -1764,17 +1829,18 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
                     while !b.is_char_boundary(end) {
                         end -= 1;
                     }
-                    e.3 = Some(b[..end].trim_end_matches('.').to_owned());
+                    line.push_str(" | matched: ");
+                    line.push_str(b[..end].trim_end_matches('.'));
                 }
             }
-        });
+            let e = found.entry((path.to_owned(), line)).or_default();
+            if k > e.0 {
+                *e = (k, rank, Vec::new());
+            }
+            e.2.push(op);
+        };
+        search_walk(op_def, defs, &mut String::new(), &mut vec![], &mut visit);
     }
-    let most = found
-        .values()
-        .map(|e| e.0)
-        .chain(op_rows.iter().map(|r| r.0))
-        .max()
-        .unwrap_or(0);
     // one word of three is noise (`tile grid montage` -> any tile field): no answer beats a wrong one
     let best = if most * 2 >= query.len() { most } else { 0 };
     op_rows.retain(|r| r.0 == best);
@@ -1784,11 +1850,7 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     let fields = rows
         .into_iter()
         .take(limit)
-        .map(|((path, line), (_, _, by, why))| {
-            let line = match why {
-                Some(w) => format!("{line} | matched: {w}"),
-                None => line,
-            };
+        .map(|((path, line), (_, _, by))| {
             obj([
                 ("ops", arr(by.into_iter().map(st))),
                 ("path", st(&path)),
@@ -1816,33 +1878,48 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     Ok(out)
 }
 
-/// Visits every request field under `node` by dotted path, 6 levels deep (defs can recurse); the
-/// top level's `op` is the op name, not a field.
+/// Only stop at a cycle on this path. A shared definition can occur under several field names.
 fn search_walk<'a>(
     node: &'a J,
     defs: &'a J,
-    prefix: &str,
-    depth: usize,
+    path: &mut String,
+    ancestors: &mut Vec<&'a J>,
     visit: &mut dyn FnMut(&str, &'a J),
 ) {
-    for (k, v) in props_of(node, defs, 0) {
-        if depth == 0 && k == "op" {
+    let n = deref(node, defs);
+    // Distinct arrays can refer to the same recursive item (e.g. UI layers in groups).
+    let item = item_or_self(n, defs);
+    if ancestors.iter().any(|&a| std::ptr::eq(a, item)) {
+        return;
+    }
+    ancestors.push(item);
+    let start = path.len();
+    for (k, v) in selectable(n, defs) {
+        if start == 0 && k == "op" {
             continue;
         }
-        let path = format!("{prefix}{k}");
-        visit(&path, v);
-        if depth < 5 {
-            search_walk(v, defs, &format!("{path}."), depth + 1, visit);
+        if start > 0 {
+            path.push('.');
         }
+        path.push_str(k);
+        visit(path, v);
+        search_walk(v, defs, path, ancestors, visit);
+        path.truncate(start);
     }
+    ancestors.pop();
 }
 
-/// `shot` fields documented outside the lookdev doc, by dotted path (a sub-path goes with its field).
-const SHOT_FIELD_DOCS: [(&str, &str); 4] = [
-    ("script", "docs/ai/cinematic.md"),
-    ("actors.stage", "docs/ai/cinematic.md"),
-    ("coverage", "docs/ai/cinematic.md"),
-    ("ui", "docs/ai/ui.md"),
+/// Built-in examples for shot fields outside the default lookdev workflow.
+const SHOT_FIELD_DOCS: &[(&str, &str)] = &[
+    ("script", DIALOGUE_TEMPLATE),
+    ("actors.stage", DIALOGUE_TEMPLATE),
+    ("coverage", DIALOGUE_TEMPLATE),
+    ("ui", "formframe tool template mograph --json"),
+    ("vfx_combustion", VFX_TEMPLATE),
+    ("vfx_particles", VFX_TEMPLATE),
+    ("vfx_sort", VFX_TEMPLATE),
+    ("vfx_trails", VFX_TEMPLATE),
+    ("ribbon_trails", VFX_TEMPLATE),
 ];
 
 /// The doc of `op`'s asked `fields`: `domain_doc` without fields, else the distinct docs of the fields in order (one:
@@ -1878,7 +1955,7 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
     let all_defs = s["$defs"].obj()?;
     let mut root_keys = Vec::new();
     let mut op_refs = Vec::new();
-    for op in domain_op_names(spec.id) {
+    for &op in &domain_op_names()[spec.id] {
         let ok = format!("op_{op}");
         op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
         root_keys.push(ok);
@@ -2262,8 +2339,8 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
     let target = name.unwrap_or("list");
     if target == "list" {
         let mut by_dom = BTreeMap::new();
-        for d in DOMAINS {
-            by_dom.insert(d.id.to_owned(), arr(domain_ops(d.id).map(st)));
+        for (id, names) in domain_op_names() {
+            by_dom.insert(id.to_owned(), arr(names.into_iter().map(st)));
         }
         return Ok(obj([
             ("workflows", arr(workflow_names().map(st))),

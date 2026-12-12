@@ -836,15 +836,17 @@ impl Body {
         self.pelvis == Some(node) || self.chest == Some(node) || self.spine.contains(&node)
     }
 
-    /// The rest-pose axis from the feet (else pelvis) to the head (else neck, chest, spine) when
-    /// it is clearly Z or X, else +Y.
+    /// A quadruped's hind foot to head vector mostly points forward. Measure to the hip instead.
     pub fn up_axis(&self, rest: &World) -> V {
-        let top = self
-            .head
-            .or(self.neck.first().copied())
-            .or(self.chest)
-            .or(self.spine.get(2).copied())
-            .or(self.spine.first().copied());
+        let top = if self.plan == Plan::Quadruped {
+            self.pelvis
+        } else {
+            self.head
+                .or(self.neck.first().copied())
+                .or(self.chest)
+                .or(self.spine.get(2).copied())
+                .or(self.spine.first().copied())
+        };
         let end = |l: &Option<Limb>| l.as_ref().map(|l| l.end);
         let bot = end(&self.legs[0]).or(end(&self.legs[1])).or(self.pelvis);
         if let (Some(t), Some(b)) = (top, bot)
@@ -987,7 +989,7 @@ impl Body {
     fn limbs(&self, arm: bool) -> &[Option<Limb>; 2] {
         if arm { &self.arms } else { &self.legs }
     }
-    fn contact_limbs(&self) -> Vec<&Limb> {
+    pub(crate) fn contact_limbs(&self) -> Vec<&Limb> {
         let arms: &[Option<Limb>] = if self.plan == Plan::Quadruped {
             &self.arms
         } else {
@@ -1658,6 +1660,20 @@ mod tests {
         // RigRoles' lateral/forward: the labels' left and left x up
         let (lat, fwd) = b.legacy_axes();
         assert!(close(lat, V(-1., 0., 0.)) && close(fwd, V(0., 0., -1.)));
+    }
+
+    #[test]
+    fn long_quadruped_measures_up_from_hind_foot_to_pelvis() {
+        let m = quad();
+        let b = Body::resolve(&m, &J::Null, "rig_roles").unwrap();
+        let mut rest = m.world(&m.rest);
+        rest[b.head.unwrap()].1 = V(0., 0.45, -1.2);
+        assert!(close(b.up_axis(&rest), V::Y));
+        for joint in rest.iter_mut() {
+            let V(x, y, z) = joint.1;
+            joint.1 = V(x, -z, y);
+        }
+        assert!(close(b.up_axis(&rest), V(0., 0., 1.)));
     }
 
     #[test]

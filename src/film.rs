@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 
 pub mod atmosphere;
 pub(crate) mod auto;
+pub(crate) mod combustion;
 mod presets;
 mod sky;
 pub use atmosphere::AtmosphereConfig;
@@ -141,6 +142,7 @@ pub struct Film {
     pub floor_y: Option<f64>,
     pub floor_color: Option<[f64; 3]>,
     pub pbr: bool,
+    pub(crate) combustion: Option<combustion::Combustion>,
     pub tone: bool,
     tone_without_atmosphere: bool,
     tone_mode: ToneMode,
@@ -296,7 +298,8 @@ pub fn hdr_options(j: &J) -> bool {
 }
 /// The first field that runs only on the PBR path, or None; `skip` is left out of the search.
 fn hdr_trigger(j: &J, skip: Option<&str>) -> Option<&'static str> {
-    const SET: [&str; 6] = [
+    const SET: [&str; 7] = [
+        "vfx_combustion",
         "look_preset",
         "tonemap_mode",
         "color_balance",
@@ -325,6 +328,11 @@ fn hdr_trigger(j: &J, skip: Option<&str>) -> Option<&'static str> {
         keys.iter()
             .any(|k| k["point_lights"] != J::Null || k["spot_lights"] != J::Null)
     });
+    // Keep legacy sprite jobs on their chosen path unless they request calibrated light or haze.
+    let emitter_light = |e: &J| {
+        let l = &e["light"];
+        l["reference_energy"] != J::Null || matches!(l["scatter"], J::Num(v) if v > 0.)
+    };
     SET.into_iter()
         .find(|&k| j[k] != J::Null)
         .or_else(|| {
@@ -335,6 +343,19 @@ fn hdr_trigger(j: &J, skip: Option<&str>) -> Option<&'static str> {
         .or((!j["instances"].list().unwrap_or(&[]).is_empty()).then_some("instances"))
         .or((j["default_lights"] == J::Bool(false)).then_some("default_lights"))
         .or(local_keys.then_some("light_keys"))
+        .or_else(|| {
+            j["vfx_particles"]
+                .list()
+                .ok()?
+                .iter()
+                .any(|e| {
+                    emitter_light(e)
+                        || e["sub_emitters"]
+                            .list()
+                            .is_ok_and(|subs| subs.iter().any(|s| emitter_light(&s["emitter"])))
+                })
+                .then_some("vfx_particles")
+        })
 }
 /// What `quality` stands for when no other field is set (`tool preset`): film defaults the other fields
 /// override. `conditional` lists defaults that also depend on other fields.
@@ -530,7 +551,7 @@ impl Film {
             }
             c @ J::Arr(_) => gradient = Some([color(c, "background")?; 2]),
             b @ J::Obj(_) if b["image"] != J::Null => {
-                let mut child = Command::new(crate::render_types::ffmpeg())
+                let mut child = Command::new(crate::media::ffmpeg())
                     .args([
                         "-nostdin",
                         "-v",
@@ -1053,6 +1074,7 @@ impl Film {
             floor_y: j["floor_y"].f().ok(),
             floor_color,
             pbr,
+            combustion: combustion::Combustion::parse(&j["vfx_combustion"])?,
             tone,
             tone_without_atmosphere,
             tone_mode,
@@ -3246,6 +3268,22 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("vignette"), "{err}");
+    }
+
+    #[test]
+    fn calibrated_and_scattering_emitters_request_pbr() {
+        let pbr = |s: &str| {
+            Film::new(&parse(s.as_bytes()).unwrap(), 16, 16)
+                .unwrap()
+                .pbr
+        };
+        assert!(!pbr(r#"{"vfx_particles":[{"light":{"intensity":1}}]}"#));
+        assert!(pbr(
+            r#"{"vfx_particles":[{"light":{"reference_energy":1}}]}"#
+        ));
+        assert!(pbr(
+            r#"{"vfx_particles":[{"sub_emitters":[{"emitter":{"light":{"scatter":0.5}}}]}]}"#
+        ));
     }
 
     #[test]

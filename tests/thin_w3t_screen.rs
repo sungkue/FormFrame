@@ -280,3 +280,44 @@ fn the_screen_prelude_is_printed() {
         assert!(text.contains(name), "{name}");
     }
 }
+
+#[test]
+fn world_rays_hit_box_at_pixel_centers_in_both_projections() {
+    let tmp = TempDir::new("screen_world_ray");
+    let dir = tmp.path();
+    scene(dir);
+    if !gpu(dir, "screen_world_ray") {
+        return;
+    }
+    let shader = file(
+        dir,
+        "ray.glsl",
+        r#"vec4 transition(vec2 uv) {
+    float d = ff_depth(uv);
+    if (d == 0.0) return vec4(0.0);
+    vec3 p = ff_world_at(uv, d);
+    return vec4(p.xy + 0.5, p.z, 1.0);
+}"#,
+    );
+    // The front face lies at z=0.5, 3.5 metres from the camera. Both lenses span
+    // 3.5 metres vertically there, at different supersampling rates.
+    for (projection, ssaa) in [("perspective", 1), ("ortho", 2)] {
+        let extra = format!(
+            r#","floor":false,"ssaa":{ssaa},"camera":{{"pos":[0,0,4],"target":[0,0,0],"projection":"{projection}","fov_deg":53.130102,"ortho_scale":3.5}},"screen_shaders":[{{"glsl":"{shader}","t0":0,"t1":1}}]"#
+        );
+        let name = format!("{projection}.png");
+        ok(still(dir, &name, 0, "gpu", &extra));
+        let rgb = pixels(dir, &name);
+        assert_eq!(rgb[0], [0; 3]);
+        for (x, y) in [(W / 2 + 8, H / 2 - 12), (W / 2 - 9, H / 2 + 11)] {
+            let scale = 3.5 / H as f64;
+            let u = (x as f64 + 0.5 - W as f64 / 2.) * scale;
+            let v = (H as f64 / 2. - y as f64 - 0.5) * scale;
+            let expected = [u + 0.5, v + 0.5, 0.5].map(|c| (c * 255.).round() as u8);
+            let got = rgb[y * W + x];
+            for (a, b) in got.into_iter().zip(expected) {
+                assert!(a.abs_diff(b) <= 1, "{projection} {got:?} vs {expected:?}");
+            }
+        }
+    }
+}

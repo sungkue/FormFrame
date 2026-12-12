@@ -2,7 +2,7 @@ use crate::{
     R,
     json::*,
     math::V,
-    mesh_health::{analyze_model, tri_aspect_ratio, tri_min_angle_rad},
+    mesh_health::{analyze_model_parts, tri_aspect_ratio, tri_min_angle_rad},
     model::{Model, World},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -339,6 +339,33 @@ pub(crate) fn vertex_curvature_markers(
     (vert_curv, tri_masks)
 }
 
+// Compare duplicated endpoints across a smooth edge, excluding nearby but separate surfaces.
+fn seam_angle(wa: &WeldedAnalysis, e: &ManifoldEdge) -> Option<f64> {
+    let (a, b) = (&wa.tris[e.f0], &wa.tris[e.f1]);
+    if a.mesh_idx != b.mesh_idx {
+        return None;
+    }
+    let pos = &wa.positions[a.mesh_idx];
+    let normals = &wa.normals[a.mesh_idx];
+    let mut gap = None;
+    for w in [e.u, e.v] {
+        let i = a.orig[a.w.iter().position(|&v| v == w)?];
+        let j = b.orig[b.w.iter().position(|&v| v == w)?];
+        if pos[i].a() != pos[j].a() {
+            return None;
+        }
+        if i != j {
+            let (n, m) = (*normals.get(i)?, *normals.get(j)?);
+            if n.len() < 0.5 || m.len() < 0.5 {
+                return None;
+            }
+            let angle = n.unit().dot(m.unit()).clamp(-1.0, 1.0).acos().to_degrees();
+            gap = Some(angle.max(gap.unwrap_or(0.0)));
+        }
+    }
+    gap
+}
+
 fn vec_aabb_union(pts: impl Iterator<Item = V>) -> ([f64; 3], [f64; 3]) {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -436,7 +463,25 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     };
     let compact = j["compact"] == J::Bool(true);
 
-    let health = analyze_model(m);
+    let mut parts = Vec::new();
+    let health = analyze_model_parts(m, &mut |index, h| {
+        let counts = [
+            h.non_manifold_edges,
+            h.degenerate_triangles,
+            h.boundary_edges,
+        ];
+        if counts != [0; 3] {
+            parts.push((index, counts));
+        }
+    });
+    let worst_part = |column: usize| {
+        parts
+            .iter()
+            .filter(|(_, counts)| counts[column] > 0)
+            .max_by_key(|(_, counts)| counts[column])
+            .map(|&(index, _)| part_name(m, index))
+            .unwrap_or_else(|| "model".to_owned())
+    };
     let world = m.world(&m.rest);
     let wa = analyze_welded(m, &world, razor_angle_deg, bevel);
 
@@ -657,10 +702,29 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     // 3. Surface Flow: shading pinches, sliver faces, curvature spikes
     // First compute welded face-normal consistency + vertex normal spread on smooth regions.
     let mut welded_smooth_edge = vec![false; wa.welded_pos.len()];
+    let mut seam_edges = 0;
+    let mut seam_breaks = 0;
+    let mut max_seam_angle = 0.0;
+    let mut worst_seam = J::Null;
     for e in &wa.edges {
         if !e.is_razor && e.angle_deg < 15.0 {
             welded_smooth_edge[e.u] = true;
             welded_smooth_edge[e.v] = true;
+            if !compact && let Some(angle) = seam_angle(&wa, e) {
+                seam_edges += 1;
+                let angle = round2(angle);
+                seam_breaks += usize::from(angle > 0.0);
+                if angle > max_seam_angle {
+                    max_seam_angle = angle;
+                    let mi = wa.tris[e.f0].mesh_idx;
+                    let mid = (wa.welded_pos[e.u] + wa.welded_pos[e.v]) * 0.5;
+                    worst_seam = obj([
+                        ("mesh_index", num(mi)),
+                        ("part", st(&part_name(m, mi))),
+                        ("midpoint_m", nums(mid.a().map(round4))),
+                    ]);
+                }
+            }
         }
     }
     struct PinchHit {
@@ -1275,19 +1339,19 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         match check {
             Check::NonManifold => suggested_patches.push(patch(
                 check,
-                root,
+                &worst_part(0),
                 None,
                 format!(
-                    "Fix {} non-manifold edges (merge split edges or separate overlapping faces)",
+                    "Fix {} non-manifold edges across the model, starting with this part",
                     health.non_manifold_edges
                 ),
             )),
             Check::DegenerateFaces => suggested_patches.push(patch(
                 check,
-                root,
+                &worst_part(1),
                 None,
                 format!(
-                    "Collapse {} zero-area degenerate triangles",
+                    "Collapse {} zero-area degenerate triangles across the model, starting with this part",
                     health.degenerate_triangles
                 ),
             )),
@@ -1365,10 +1429,10 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             )),
             Check::NotWatertight => suggested_patches.push(patch(
                 check,
-                root,
+                &worst_part(2),
                 None,
                 format!(
-                    "Cap or bridge {} boundary edges to make mesh watertight",
+                    "Cap or bridge {} boundary edges across the model, starting with this part",
                     health.boundary_edges
                 ),
             )),
@@ -1413,20 +1477,20 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ),
         (
             "edge_finish",
-            obj([("razor_edge_ratio", J::Num(round4(razor_edge_ratio)))]),
+            obj([("razor_edge_ratio", J::Num(razor_edge_ratio))]),
         ),
         (
             "surface_flow",
             obj([
                 ("shading_pinch_count", num(shading_pinch_count)),
-                ("sliver_face_ratio", J::Num(round4(sliver_face_ratio))),
+                ("sliver_face_ratio", J::Num(sliver_face_ratio)),
                 ("curvature_spike_count", num(curvature_spikes.len())),
             ]),
         ),
         (
             "detail_hierarchy",
             obj([
-                ("rest_pct", J::Num(round2(rest_pct))),
+                ("rest_pct", J::Num(rest_pct)),
                 ("secondary_pct", J::Num(round2(secondary_pct))),
                 ("micro_pct", J::Num(round2(micro_pct))),
             ]),
@@ -1463,6 +1527,15 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
 
     out["style"] = st(style);
+    out["topology"]["part_issues"] = arr(parts.iter().map(|&(index, counts)| {
+        obj([
+            ("mesh_index", num(index)),
+            ("part", st(&part_name(m, index))),
+            ("non_manifold_edges", num(counts[0])),
+            ("degenerate_faces", num(counts[1])),
+            ("boundary_edges", num(counts[2])),
+        ])
+    }));
     out["razor_angle_deg"] = J::Num(round2(razor_angle_deg));
     if floating_judged {
         out["topology"]["floating_islands"]["aabbs"] = arr(floating
@@ -1476,6 +1549,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     ef["total_manifold_edges"] = num(wa.edges.len());
     ef["worst_razor_spans"] = arr(worst_razor_json);
     let sf = &mut out["surface_flow"];
+    sf["normal_seams"] = obj([
+        ("checked_edges", num(seam_edges)),
+        ("split_edges", num(seam_breaks)),
+        ("max_angle_deg", J::Num(max_seam_angle)),
+        ("worst", worst_seam),
+    ]);
     sf["worst_pinch_regions"] = arr(worst_pinch_json);
     sf["sliver_face_count"] = num(sliver_face_count);
     sf["curvature_spikes"] = arr(curvature_spikes_json);

@@ -589,14 +589,33 @@ fn weights_from(
     Ok(out)
 }
 
+fn wants_twist(j: &J) -> bool {
+    j["twist_bones"] != J::Null
+        && j["twist_bones"] != J::Bool(false)
+        && !j["twist_bones"].items().is_ok_and(|a| a.is_empty())
+}
+
+pub(crate) fn auto_mode(m: &Model, j: &J, has_output: bool) -> &'static str {
+    if m.meshes.iter().any(|p| !p.binds.is_empty())
+        && j["skeleton"] == J::Null
+        && j["bones"] == J::Null
+        && j["landmarks"] == J::Null
+        && j["weights_from"] == J::Null
+        && !wants_twist(j)
+    {
+        if j["weight_edit"] != J::Null && has_output {
+            "weight_edit"
+        } else {
+            "qa_only"
+        }
+    } else {
+        "bind"
+    }
+}
+
 pub fn execute(m: &Model, j: &J) -> R<J> {
     let mode = j["mode"].s().unwrap_or("auto");
-    let has_skin = m.meshes.iter().any(|p| !p.binds.is_empty());
-    let wants_twist = j["twist_bones"] != J::Null
-        && j["twist_bones"] != J::Bool(false)
-        && !j["twist_bones"].items().is_ok_and(|a| a.is_empty());
-
-    if mode == "weight_edit" && wants_twist {
+    if mode == "weight_edit" && wants_twist(j) {
         return fail(
             "mode 'weight_edit' cannot add twist_bones; use mode 'bind' or 'auto' to rebuild skeleton with twist bones",
         );
@@ -607,23 +626,11 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         "weight_edit" => "weight_edit",
         "bind" => "bind",
         "auto" => {
-            if has_skin
-                && j["skeleton"] == J::Null
-                && j["bones"] == J::Null
-                && j["landmarks"] == J::Null
-                && j["weights_from"] == J::Null
-                && !wants_twist
-            {
-                let used = if j["weight_edit"] != J::Null && j["output"] != J::Null {
-                    "weight_edit"
-                } else {
-                    "qa_only"
-                };
+            let used = auto_mode(m, j, j["output"] != J::Null);
+            if used != "bind" {
                 crate::system::adjusted("mode", st("auto"), st(used), "model_already_skinned");
-                used
-            } else {
-                "bind"
             }
+            used
         }
         other => return fail(&format!("unknown rig mode '{other}'")),
     };

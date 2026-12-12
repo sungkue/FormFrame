@@ -207,6 +207,7 @@ pub(crate) struct GpuShotSetup {
     pub actor_id_max: f32,
     /// `GpuMeshFrame::node_offset` of the hero actor (`u_hero_mask`).
     pub hero_node_offset: usize,
+    pub combustion: Option<crate::film::combustion::Combustion>,
     pub screen_shaders: Vec<crate::screen_shader::ScreenShaderSpec>,
     /// Picture paths of `ScreenTo::Image(k)`.
     pub screen_pictures: Vec<String>,
@@ -269,6 +270,7 @@ pub(crate) struct GpuGhostFrame {
 #[derive(Default)]
 pub(crate) struct GpuVfxQuad {
     pub points: [[f32; 3]; 4],
+    pub uv: [[f32; 2]; 4],
     pub colors: [[f32; 3]; 2],
     pub add: bool,
     pub noise: f32,
@@ -342,6 +344,7 @@ pub(crate) type EnvLevels = Vec<(usize, usize, Vec<[f32; 3]>)>;
 pub(crate) struct GpuFrameInput {
     pub frame: usize,
     pub time: f32,
+    pub combustion_tick: Option<usize>,
     /// Render origin, `gpu::render_origin(view.eye)`.
     pub origin: V,
     pub view: crate::render_types::View,
@@ -398,6 +401,7 @@ impl GpuFrameOutput {
 
 enum WorkerCmd {
     Probe(mpsc::Sender<Result<GpuCaps, String>>),
+    Compute(Box<dyn FnOnce(&Gl) + Send>),
     // shared with the session, which begins the shot again after lending the GPU
     BeginShot(Arc<GpuShotSetup>, mpsc::Sender<R<()>>),
     RenderFrame(Box<GpuFrameInput>, mpsc::Sender<R<Option<GpuFrameOutput>>>),
@@ -1051,6 +1055,7 @@ struct ActiveShot {
     /// for the local-light scatter pass. `None` at `volumetric_scale == 1.0`.
     vol_ext: Option<VolumetricTargets>,
     vol_post: Option<VolumetricTargets>,
+    plume: Option<combustion::Volume>,
     screen: ScreenRes,
 }
 
@@ -1145,6 +1150,7 @@ struct CustomProg {
     spec: usize,
 }
 
+mod combustion;
 mod geometry;
 mod lighting;
 mod overlay;
@@ -1392,6 +1398,9 @@ impl WorkerState {
             }
             for vt in s.vol_ext.iter().chain(&s.vol_post) {
                 vt.destroy(&self.gl);
+            }
+            if let Some(v) = s.plume {
+                v.destroy(&self.gl);
             }
             s.screen.destroy(&self.gl);
         }
@@ -1881,6 +1890,7 @@ impl WorkerState {
             ext_passes,
             vol_ext,
             vol_post,
+            plume: None,
             screen,
         });
         Ok(())
@@ -1947,6 +1957,22 @@ impl WorkerState {
         let progs = &mut self.progs;
         let targets = self.targets.as_ref().ok_or("missing GPU targets")?;
 
+        if shot.setup.has_rgb
+            && let Some(c) = shot.setup.combustion
+            && let Some(tick) = input.combustion_tick
+        {
+            if shot.plume.is_none() {
+                shot.plume = Some(combustion::Volume::new(
+                    gl,
+                    c.resolution,
+                    self.max_tex_size,
+                )?);
+            }
+            shot.plume
+                .as_mut()
+                .unwrap()
+                .advance(gl, self.empty_vao, c, tick);
+        }
         geometry::apply_paint_overrides(shot, &input);
         let mut slots = StreamSlots {
             pos: vec![usize::MAX; shot.meshes.len()],
@@ -2001,8 +2027,12 @@ impl WorkerState {
         let frags = overlay::vfx_pass(&f, progs, &mut self.queries)?;
         let depth_src = overlay::depth_source(&f);
         overlay::ext_post_vfx(&f, &ext_view, &depth_src);
-        let rts = post::resolve_pass(&f, progs);
-        post::post_pass(&f, progs, &rts, &depth_src)?;
+        let mut rts = post::resolve_pass(&f, progs);
+        let hdr = post::post_pass(&f, progs, &rts, &depth_src)?;
+        if input.combustion_tick.is_some() {
+            // Alpha AOV reads coverage before grading repacks alpha as readability flags.
+            rts[0] = hdr;
+        }
         readback::readback_pass(
             gl,
             targets,
@@ -2123,6 +2153,7 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                     WorkerCmd::Probe(reply) => {
                         let _ = reply.send(Ok(caps.clone()));
                     }
+                    WorkerCmd::Compute(run) => run(&state.gl),
                     WorkerCmd::BeginShot(setup, reply) => {
                         let _ = reply.send(state.begin_shot(setup));
                     }
@@ -2173,6 +2204,24 @@ fn worker() -> Result<&'static GpuWorkerHandle, String> {
         Ok(w) => Ok(w),
         Err(e) => Err(e.clone()),
     }
+}
+
+/// Submit an extension's compute pass to the existing render context. Buffer names stay valid
+/// across calls. Never wait for a nested command from inside a render pass.
+pub fn with_compute<T: Send + 'static>(
+    run: impl FnOnce(&Gl) -> T + Send + 'static,
+) -> Result<T, String> {
+    if std::thread::current().name() == Some("formframe-gpu") {
+        return Err("nested GPU dispatch".into());
+    }
+    let (tx, rx) = mpsc::channel();
+    worker()?
+        .tx
+        .send(WorkerCmd::Compute(Box::new(move |gl| {
+            let _ = tx.send(run(gl));
+        })))
+        .map_err(|_| "GPU worker unavailable")?;
+    rx.recv().map_err(|_| "GPU compute response dropped".into())
 }
 
 pub(crate) fn probe() -> Result<GpuCaps, String> {

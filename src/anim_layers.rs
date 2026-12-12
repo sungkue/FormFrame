@@ -5,7 +5,7 @@ use crate::{
     model::{Clip, Model},
 };
 
-fn rotation_vector(mut q: Q) -> V {
+pub(crate) fn rotation_vector(mut q: Q) -> V {
     q = q.unit();
     if q.1 < 0. {
         q = Q(-q.0, -q.1);

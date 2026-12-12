@@ -329,7 +329,7 @@ fn eval_prims_f32(
     d
 }
 
-fn eval_grid_and_extract<F>(
+fn eval_grid_and_extract<F, G>(
     bb: Aabb,
     voxel: f64,
     field: &SdfField,
@@ -338,7 +338,8 @@ fn eval_grid_and_extract<F>(
     post: Option<F>,
 ) -> R<RawMesh>
 where
-    F: Fn(V, f32) -> f32 + Sync,
+    F: Fn(f64) -> G + Sync,
+    G: Fn(V, f32) -> f32,
 {
     if voxel <= 0.0 || !voxel.is_finite() || field.prims.is_empty() {
         return crate::fail_hint(
@@ -407,8 +408,9 @@ where
         let ix0 = (((x_lo - min_x) * inv_vox).floor() as isize).clamp(0, nx as isize - 1) as usize;
         let ix1 = (((x_hi - min_x) * inv_vox).ceil() as isize).clamp(0, nx as isize - 1) as usize;
 
-        if let Some(ref post_fn) = post {
+        if let Some(ref prepare_row) = post {
             let py64 = bb.min.1 + iy as f64 * voxel;
+            let post_fn = prepare_row(py64);
             let pz64 = bb.min.2 + iz as f64 * voxel;
             let skip_band = 5.5 * vox_f;
             let mut dx = 0usize;
@@ -484,8 +486,14 @@ pub fn build_skin(
         return crate::fail_hint("empty skeleton", "Provide at least one skeleton joint.");
     }
     let pad = voxel * 2.5;
-    let mesh =
-        eval_grid_and_extract::<fn(V, f32) -> f32>(field.bounds(pad), voxel, &field, pad, 2, None)?;
+    let mesh = eval_grid_and_extract::<fn(f64) -> fn(V, f32) -> f32, _>(
+        field.bounds(pad),
+        voxel,
+        &field,
+        pad,
+        2,
+        None,
+    )?;
     Ok((mesh, field))
 }
 
@@ -671,6 +679,7 @@ pub fn build_shell(
     let half_t = (eff_thickness * 0.5) as f32;
     let inv_h = 1.0 / (hi - lo).max(1e-9);
     let down_is_end = y_to <= y_from;
+    let cuts = cuts.as_slice();
 
     let mesh = eval_grid_and_extract(
         bb,
@@ -678,39 +687,42 @@ pub fn build_shell(
         base,
         expansion,
         2,
-        Some(|p: V, d_base: f32| -> f32 {
-            // Progress t_prog runs from `y_from` (0.0) to `y_to` (1.0)
-            let t_up = ((p.1 - lo) * inv_h).clamp(0.0, 1.0);
+        Some(|y: f64| {
+            // The flare and height limits are constant along a voxel row.
+            let t_up = ((y - lo) * inv_h).clamp(0.0, 1.0);
             let t_prog = if down_is_end { 1.0 - t_up } else { t_up };
             let extra = flare.map_or(0.0_f32, |f| {
                 let tf = if f.at_end { t_prog } else { 1.0 - t_prog };
                 ((f.scale - 1.0) * tf.powf(f.power) * 0.42 * max_span) as f32
             });
-            let mut val = (d_base - (mid_offset + extra)).abs() - half_t;
-            val = val.max((lo - p.1) as f32).max((p.1 - hi) as f32);
-            for &(kind, a, b, c) in &cuts {
-                let cut = match kind {
-                    0 => {
-                        let forward = p.dot(a);
-                        let side = V(a.2, 0.0, -a.0);
-                        (p.dot(side).abs() - b.0 * 0.5)
-                            .max(b.1.min(b.2) - p.1)
-                            .max(p.1 - b.1.max(b.2))
-                            .max(-forward) as f32
-                    }
-                    1 => {
-                        let q = p - a;
-                        (q.0.abs() - b.0).max(q.1.abs() - b.1).max(q.2.abs() - b.2) as f32
-                    }
-                    _ => {
-                        let q = p - a;
-                        let axial = q.dot(b);
-                        (((q - b * axial).len() - c.0).max(axial.abs() - c.1)) as f32
-                    }
-                };
-                val = val.max(-cut);
+            let mid = mid_offset + extra;
+            let height_limit = ((lo - y) as f32).max((y - hi) as f32);
+            move |p: V, d_base: f32| {
+                let mut val = ((d_base - mid).abs() - half_t).max(height_limit);
+                for &(kind, a, b, c) in cuts {
+                    let cut = match kind {
+                        0 => {
+                            let forward = p.dot(a);
+                            let side = V(a.2, 0.0, -a.0);
+                            (p.dot(side).abs() - b.0 * 0.5)
+                                .max(b.1.min(b.2) - p.1)
+                                .max(p.1 - b.1.max(b.2))
+                                .max(-forward) as f32
+                        }
+                        1 => {
+                            let q = p - a;
+                            (q.0.abs() - b.0).max(q.1.abs() - b.1).max(q.2.abs() - b.2) as f32
+                        }
+                        _ => {
+                            let q = p - a;
+                            let axial = q.dot(b);
+                            (((q - b * axial).len() - c.0).max(axial.abs() - c.1)) as f32
+                        }
+                    };
+                    val = val.max(-cut);
+                }
+                val
             }
-            val
         }),
     )?;
     Ok((mesh, outer))

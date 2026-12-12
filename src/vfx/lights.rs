@@ -10,6 +10,7 @@ pub struct EmitterLight {
     pub color: V,
     pub intensity: f64,
     pub range: f64,
+    pub scatter: f64,
     /// Line light: unit axis and length in metres, centred on `pos`.
     pub segment: Option<(V, f64)>,
     pub cast_shadows: bool,
@@ -21,7 +22,7 @@ pub struct EmitterLight {
 enum Follow {
     /// At each burst origin: I = intensity·exp(−age/decay_s).
     Flash { decay_s: f64 },
-    /// E(f) = Σ_alive luma(rgb)·alpha·r²; I = intensity·E(f)/max_f E at the E-weighted centroid.
+    /// E(f) = Σ_alive luma(rgb)·alpha·r²; normalize by a fixed reference or the simulated peak.
     Emission,
     /// Bolt: a line light from start to end, I = intensity·alpha.
     Segment,
@@ -31,6 +32,8 @@ enum Follow {
 pub(super) struct LightSpec {
     intensity: f64,
     range: f64,
+    scatter: f64,
+    reference_energy: Option<f64>,
     follow: Follow,
     /// None: the particles' colour scaled to max channel 1.
     color: Option<V>,
@@ -100,6 +103,23 @@ impl LightSpec {
         if range <= 0. {
             return fail(&format!("{at}.range: {range}; expected > 0 metres"));
         }
+        let scatter = j["scatter"].opt_f(0.)?;
+        if !(0.0..=2.0).contains(&scatter) {
+            return fail(&format!("{at}.scatter: {scatter}; expected 0..=2"));
+        }
+        let reference_energy = match &j["reference_energy"] {
+            J::Null => None,
+            _ if !matches!(follow, Follow::Emission) => {
+                return fail(&format!("{at}.reference_energy: requires follow emission"));
+            }
+            v => {
+                let energy = v.f()?;
+                if energy <= 0. {
+                    return fail(&format!("{at}.reference_energy: {energy}; expected > 0"));
+                }
+                Some(energy)
+            }
+        };
         let color = match &j["color"] {
             J::Null => None,
             c => Some(V::from(color::parse(c, HDR, &format!("{at}.color"))?)),
@@ -107,6 +127,8 @@ impl LightSpec {
         Ok(Some(Self {
             intensity,
             range,
+            scatter,
+            reference_energy,
             follow,
             color,
             cast_shadows: match &j["cast_shadows"] {
@@ -165,6 +187,7 @@ impl Effects {
                                 color: spec.color.unwrap_or(color),
                                 intensity,
                                 range: spec.range,
+                                scatter: spec.scatter,
                                 segment,
                                 cast_shadows: spec.cast_shadows,
                                 path: e.path.clone(),
@@ -186,21 +209,28 @@ impl Effects {
                     }
                 }
                 Follow::Emission => {
-                    // shortcut: max_f E spans the simulated frames only, so a partial render (still,
-                    // sub-range) normalizes to its own peak; upgrade with a whole-shot pre-pass if needed.
                     let sums: Vec<Option<(f64, V, V)>> = self
                         .frames
                         .iter()
-                        .map(|ps| emission(e, ps.iter().filter(|p| p.emitter == k)))
+                        .zip(&times)
+                        .map(|(ps, &time)| {
+                            emission(
+                                e,
+                                ps.iter().filter(|p| p.emitter == k),
+                                spec.reference_energy.map(|_| time),
+                            )
+                        })
                         .collect();
-                    let peak = sums.iter().flatten().map(|s| s.0).fold(0., f64::max);
+                    let reference = spec
+                        .reference_energy
+                        .unwrap_or_else(|| sums.iter().flatten().map(|s| s.0).fold(0., f64::max));
                     for (i, s) in sums.into_iter().enumerate() {
                         if let Some((energy, centroid, rgb)) = s {
                             put(
                                 i,
                                 centroid,
                                 max_one(rgb),
-                                spec.intensity * energy / peak,
+                                spec.intensity * energy / reference,
                                 None,
                             );
                         }
@@ -214,7 +244,7 @@ impl Effects {
                                     .target
                                     .map_or_else(|| p.pos + V::from(bolt.direction), V::from);
                                 let d = end - p.pos;
-                                let (_, c, alpha) = look(e, p);
+                                let (_, c, alpha) = look(e, p, None);
                                 put(
                                     i,
                                     (p.pos + end) * 0.5,
@@ -282,21 +312,29 @@ impl Effects {
     }
 }
 
-/// Drawn radius, colour (intensity applied) and alpha of a particle, as `Effects::draw` paints it.
-fn look(e: &Emitter, p: &Particle) -> (f64, V, f64) {
-    let (r, c, a) = e.life_sample(p.u);
+/// Fixed-reference lights use the sprite's jitter and world-time fade. Legacy lights sample life only.
+fn look(e: &Emitter, p: &Particle, time: Option<f64>) -> (f64, V, f64) {
+    let (r, c, a) = if time.is_some() {
+        e.sample(p)
+    } else {
+        e.life_sample(p.u)
+    };
     let r = match e.kind {
         Kind::Mesh(mp) => mp.scale_range[0] + (mp.scale_range[1] - mp.scale_range[0]) * p.scale_u,
         _ => r,
     };
-    (r, c, e.paint.opacity * a)
+    (r, c, e.paint.opacity * a * time.map_or(1., |t| e.fade(t)))
 }
 
 /// (Σw, w-weighted centroid, w-weighted rgb) with w = luma(rgb)·alpha·r²; None when nothing emits.
-fn emission<'p>(e: &Emitter, ps: impl Iterator<Item = &'p Particle>) -> Option<(f64, V, V)> {
+fn emission<'p>(
+    e: &Emitter,
+    ps: impl Iterator<Item = &'p Particle>,
+    time: Option<f64>,
+) -> Option<(f64, V, V)> {
     let (mut sum, mut at, mut rgb) = (0., V::default(), V::default());
     for p in ps {
-        let (r, c, alpha) = look(e, p);
+        let (r, c, alpha) = look(e, p, time);
         let w = (0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2) * alpha * r * r;
         sum += w;
         at = at + p.pos * w;
@@ -397,6 +435,7 @@ mod tests {
         };
         let spec = parse(r#"{"light":{}}"#)?.ok_or("light")?;
         assert!(matches!(spec.follow, Follow::Emission));
+        assert_eq!((spec.reference_energy, spec.scatter), (None, 0.));
         assert_eq!(
             (spec.intensity, spec.range, spec.cast_shadows),
             (1., 5., false)
@@ -411,6 +450,21 @@ mod tests {
                 .starts_with("vfx_particles[2].light.follow: segment")
         );
         assert!(err(r#"{"light":{"range":0}}"#).starts_with("vfx_particles[2].light.range: 0"));
+        for light in [r#"{"scatter":-1}"#, r#"{"scatter":2.01}"#] {
+            assert!(
+                err(&format!(r#"{{"light":{light}}}"#))
+                    .starts_with("vfx_particles[2].light.scatter:")
+            );
+        }
+        for light in [
+            r#"{"reference_energy":0}"#,
+            r#"{"follow":"flash","reference_energy":1}"#,
+        ] {
+            assert!(
+                err(&format!(r#"{{"light":{light}}}"#))
+                    .starts_with("vfx_particles[2].light.reference_energy:")
+            );
+        }
         assert!(
             err(r#"{"light":{"follow":"flash","decay_s":0}}"#)
                 .starts_with("vfx_particles[2].light.decay_s: 0")

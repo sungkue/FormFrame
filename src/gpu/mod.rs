@@ -24,6 +24,7 @@ mod shaders;
 pub(crate) use shaders::{CUSTOM_FS_MAIN, CUSTOM_FS_PRELUDE, MAX_LOCAL_LIGHTS};
 pub(crate) mod shell;
 pub(crate) mod volumetric_upscale;
+pub use pipeline::with_compute;
 
 pub(crate) use pipeline::{
     GpuAerialFogConfig, GpuFilmConfig, GpuFluidDraw, GpuFrameInput, GpuFrameOutput, GpuGhostFrame,
@@ -117,6 +118,14 @@ mod tests {
         let glsl = depth_glsl(gl::DepthMode::StandardInfinite);
         assert!(glsl.contains(&format!("1.0 - {eps}")), "{glsl}");
         assert!(glsl.contains(&format!("1.0 - {} -", eps * 0.5)), "{glsl}");
+    }
+
+    #[test]
+    fn a_denied_request_cannot_release_the_current_gpu_lease() {
+        let _holder = lease_gpu();
+        assert!(try_lease_gpu().is_none());
+        assert!(lease_gpu_within(Duration::ZERO).is_none());
+        assert!(try_lease_gpu().is_none());
     }
 
     #[test]
@@ -334,7 +343,8 @@ fn acquire(patience: Patience) -> Option<GpuLease> {
     if !matches!(patience, Patience::Never) {
         crate::system::waited(crate::system::Wait::Gpu, start.elapsed());
     }
-    granted.then_some(GpuLease { lane })
+    // A temporary guard on denial would drop the current holder's lease.
+    granted.then(|| GpuLease { lane })
 }
 
 pub(crate) fn lease_gpu() -> GpuLease {

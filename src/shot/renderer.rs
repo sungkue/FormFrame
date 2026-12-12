@@ -8,11 +8,15 @@ use crate::{
     json::*,
 };
 
-/// A fallback reason exists only on CPU; the GPU lease is held until the shot is done and lent
-/// by the GPU session between frames.
+/// Video shots release the lease after readback and keep the device details for reporting.
 pub(super) enum Renderer {
-    Cpu { fallback: Option<String> },
-    Gpu { caps: GpuCaps, lease: GpuLease },
+    Cpu {
+        fallback: Option<String>,
+    },
+    Gpu {
+        caps: GpuCaps,
+        lease: Option<GpuLease>,
+    },
 }
 
 impl Renderer {
@@ -48,6 +52,7 @@ impl Renderer {
         // FORMFRAME_GPU_WAIT_S (default 60 s) for sequences, videos, 720p+ and heavy scenes, where the
         // CPU fallback costs far more than the wait; a small plain still falls back at once
         let must_gpu = needs_gpu_custom_shader
+            || scene.film.combustion.is_some()
             || !scene.screen.is_empty()
             || scene.actors.iter().any(|a| a.shell_meta.is_some());
         let waits_for_gpu = matches!(
@@ -89,7 +94,10 @@ impl Renderer {
                         None => cpu("GPU busy with another shot".into()),
                         Some((lease, Ok(caps))) => match gpu_misfit(scene, caps.max_tex_size) {
                             Some(reason) => cpu(reason),
-                            None => Self::Gpu { caps, lease },
+                            None => Self::Gpu {
+                                caps,
+                                lease: Some(lease),
+                            },
                         },
                         Some((_, Err(reason))) => cpu(reason),
                     }
@@ -104,7 +112,10 @@ impl Renderer {
                     if let Some(reason) = gpu_misfit(scene, caps.max_tex_size) {
                         return fail(&reason);
                     }
-                    Self::Gpu { caps, lease }
+                    Self::Gpu {
+                        caps,
+                        lease: Some(lease),
+                    }
                 }
             }
         };
@@ -121,6 +132,9 @@ impl Renderer {
                     return fail(
                         "custom_shader requires GPU renderer (set renderer: \"gpu\" or \"auto\" with an OpenGL 3.3+ GPU)",
                     );
+                }
+                if scene.film.combustion.is_some() {
+                    return fail("vfx_combustion requires GPU renderer (gpu or auto)");
                 }
                 if !scene.screen.is_empty() {
                     return fail(

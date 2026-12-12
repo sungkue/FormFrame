@@ -66,7 +66,7 @@ pub(super) fn post_pass(
     progs: &mut Programs,
     rts: &[GLuint; 6],
     depth_src: &DepthSource,
-) -> R<()> {
+) -> R<GLuint> {
     let gl = f.gl;
     let film = &f.shot.setup.film;
     let input = f.input;
@@ -85,6 +85,13 @@ pub(super) fn post_pass(
         post_local_scatter(f, progs, rts, focal_res, depth_src, &mut hdr)?;
         post_atmosphere(f, progs, rts, focal_res, &mut hdr)?;
         post_god_rays(f, progs, rts, focal_res, &mut hdr)?;
+        if let (Some(volume), Some(c)) = (&f.shot.plume, f.shot.setup.combustion)
+            && input.combustion_tick.is_some()
+        {
+            let (_, dst) = hdr.next(gl, f.targets);
+            volume.composite(f, c, hdr.cur, rts);
+            hdr.cur = dst;
+        }
     }
 
     if f.shot.setup.has_rgb {
@@ -97,7 +104,7 @@ pub(super) fn post_pass(
         let bloom = post_bloom(f, progs, rts, hdr.cur);
         post_tonemap_final(f, progs, rts, hdr.cur, &bloom)?;
     }
-    Ok(())
+    Ok(hdr.cur)
 }
 
 fn gen_mips(gl: &Gl, tex: GLuint) {
@@ -1100,6 +1107,14 @@ fn post_screen(f: &FrameCtx, rts: &[GLuint; 6], mut src: GLuint, ldr2: (GLuint, 
         gl.u1f(prog, "u_time", input.time);
         gl.u2f(prog, "u_resolution", [w as f32, h as f32]);
         gl.u1i(prog, "ff_has_depth", 1);
+        let v = &input.view;
+        let pixel = f.shot.setup.ss as f64 / v.focal;
+        gl.u3f(prog, "ff_eye", v.eye.a().map(|x| x as f32));
+        gl.u3f(prog, "ff_dx", (v.right * pixel).a().map(|x| x as f32));
+        gl.u3f(prog, "ff_dy", (v.up * pixel).a().map(|x| x as f32));
+        gl.u3f(prog, "ff_forward", v.back.a().map(|x| -x as f32));
+        gl.u1i(prog, "ff_ortho", i32::from(v.ortho));
+        gl.u1f(prog, "ff_near", v.near as f32);
         // programs are shared across shots through the shader cache: set every key on every draw
         for (name, v) in &f.shot.setup.screen_shaders[i].uniforms {
             gl.set_custom_uniform(prog, name, v.as_slice());

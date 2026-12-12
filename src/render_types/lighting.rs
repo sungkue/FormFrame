@@ -34,7 +34,7 @@ impl LocalLight {
             length,
             cast_shadows: l.cast_shadows,
             shadow_size: 256,
-            scatter: 0.,
+            scatter: l.scatter,
         }
     }
     pub fn pos(&self) -> V {
