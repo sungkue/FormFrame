@@ -1033,8 +1033,21 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     {
         crate::film::combustion::Combustion::parse(&j["vfx_combustion"])?;
     }
+    // A scene hook may add actors. The shot resolves attachments again after synthesis.
+    let scene_synthesizes = reg
+        .as_ref()
+        .is_some_and(|r| r.scene_hooks().iter().any(|s| j[s.shot_field()] != J::Null));
     if j["vfx_fluid_2d"] != J::Null && crate::batch::dependencies(&j["vfx_fluid_2d"]).is_empty() {
-        crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))?;
+        let count = usize::from(j["model"] != J::Null || j["mesh_sequence"] != J::Null)
+            + j["actors"].list()?.len();
+        crate::fluid2d::FluidSystem::parse(j, &|actor, _| {
+            if !scene_synthesizes && actor >= count {
+                return fail(&format!(
+                    "attachment actor {actor} out of range ({count} actors)"
+                ));
+            }
+            Ok(None)
+        })?;
     }
     if [
         "material_keys",
@@ -1058,10 +1071,6 @@ pub(crate) fn shot_rules(j: &J) -> R<()> {
     } else if j["output"] == J::Null {
         return fail("shot requires output");
     }
-    // a set scene field may synthesize the actors (checked again by shot::execute after synthesis)
-    let scene_synthesizes = reg
-        .as_ref()
-        .is_some_and(|r| r.scene_hooks().iter().any(|s| j[s.shot_field()] != J::Null));
     model_or_actors(j, scene_synthesizes)
 }
 pub(crate) fn model_or_actors(j: &J, scene_synthesizes: bool) -> R<()> {
