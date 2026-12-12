@@ -7,6 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod camera_motion;
+mod reel;
+mod region;
+mod screening;
 mod vfx_review;
 
 /// The first non-whitespace byte after a BOM is `{`, or there is none: the job is JSON.
@@ -307,9 +311,20 @@ fn entry() -> R<()> {
             .any(|a| a == "--help" || a == "-h" || a == "--schema")
     {
         if args.first().map(String::as_str) == Some("tool") {
+            if args.iter().any(|a| a == "--json")
+                && let Some(tool) = discovery::MEASUREMENTS
+                    .iter()
+                    .find(|m| args.get(1).is_some_and(|a| a == m.name))
+            {
+                println!("{}", tool.help().dump());
+                return Ok(());
+            }
             println!(
-                "FormFrame Progressive Tool Discovery:\n  formframe tool index [--op <op> [--fields path] [--with-result]] --json   (names only)\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json   (arrays: actors.beats, maps: reverbs.*.rt60_s)\n  formframe tool search <word>... [--op <op>] [--limit N] --json   (fields and ops holding every word, else the most words)\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool vfx-review BASE EFFECT --json   (PNG files or png_seq folders)\n  formframe tool shader-prelude [screen]"
+                "FormFrame Progressive Tool Discovery:\n  formframe tool index [--op <op> [--fields path] [--with-result]] --json   (names only)\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json   (arrays: actors.beats, maps: reverbs.*.rt60_s)\n  formframe tool search <word>... [--op <op>] [--limit N] --json   (fields and ops holding every word, else the most words)\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool vfx-review BASE EFFECT --json   (PNG files or png_seq folders)\n  formframe tool shader-prelude [screen]\n  formframe tool <measurement> --help --json"
             );
+            for tool in discovery::MEASUREMENTS {
+                println!("  {}", tool.usage());
+            }
             return Ok(());
         }
         if args.first().map(String::as_str) == Some("explore") {
@@ -353,7 +368,12 @@ Examples:
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index [--op <op>] --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool search <word>... --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index [--op <op>] --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--full] --json  |  formframe tool search <word>... --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]  |  {}\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 1800, 0=off), FORMFRAME_CACHE_MB (MiB a daemon keeps between requests, least recently used dropped first: models 1/2, GPU-resident meshes and textures 1/4, job records 1/4 but at least 64; default = 500 MB minus the --mem-mb working-memory budget on a 1-2 worker daemon at the default budget, else max(2 x budget, 500 MB) minus the budget; 0 = no model or GPU caching), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json",
+                discovery::MEASUREMENTS
+                    .iter()
+                    .map(|m| m.usage())
+                    .collect::<Vec<_>>()
+                    .join("  |  ")
             );
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
@@ -607,6 +627,23 @@ Examples:
 }
 fn run_tool(args: &[String]) -> R<()> {
     match args.first().map(String::as_str) {
+        Some("camera-motion") => {
+            println!("{}", camera_motion::report(&args[1..])?.dump());
+            Ok(())
+        }
+        Some("region") => {
+            println!("{}", region::report(&args[1..])?.dump());
+            Ok(())
+        }
+        Some("screening") => {
+            println!("{}", screening::report(&args[1..])?.dump());
+            Ok(())
+        }
+        Some("reel") => {
+            let result = reel::report(&args[1..], crate::media::ffmpeg())?;
+            println!("{}", result.dump());
+            Ok(())
+        }
         Some("index") if args.len() == 1 => {
             println!("{}", discovery::index()?.dump());
             Ok(())
@@ -805,7 +842,7 @@ fn run_tool(args: &[String]) -> R<()> {
             Ok(())
         }
         _ => fail(
-            "usage: formframe tool [index [--op <op> [--fields path] [--with-result]] | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | search <word>... [--op <op>] [--limit N] | template [list|<op|workflow>] [--minimal] [--script] | script JOB [--script] | vfx-review BASE EFFECT | preset [<family>] [<name>] | shader-prelude [screen]]",
+            "usage: formframe tool [index [--op <op> [--fields path] [--with-result]] | domain <domain> | describe [--op <op> [--fields a,b.c] [--full]] [--domain <domain>] [--with-result] | search <word>... [--op <op>] [--limit N] | template [list|<op|workflow>] [--minimal] [--script] | script JOB [--script] | vfx-review BASE EFFECT | preset [<family>] [<name>] | shader-prelude [screen] | <measurement> --help --json]. See formframe tool --help",
         ),
     }
 }
