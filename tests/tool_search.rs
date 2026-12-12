@@ -27,6 +27,47 @@ fn search(words: &[&str]) -> (String, Val) {
 }
 
 #[test]
+fn measurements_are_discoverable_separately_from_job_ops() {
+    let (code, index) = run_cli(&["tool", "index", "--json"]);
+    assert_eq!(code, 0);
+    let index = parse_json(&index);
+    for name in ["camera-motion", "reel", "region", "screening"] {
+        assert!(
+            index
+                .get("next")
+                .as_arr()
+                .iter()
+                .any(|v| v.as_str().contains(name))
+        );
+        let (_, found) = search(&[name]);
+        let tool = found
+            .get("tools")
+            .as_arr()
+            .iter()
+            .find(|m| m.get("tool").as_str() == name)
+            .unwrap();
+        let (code, report) = run_cli(&["tool", name, "--help", "--json"]);
+        assert_eq!(code, 0);
+        let help = parse_json(&report);
+        assert_eq!(help.get("tool").as_str(), name);
+        assert_eq!(help.get("usage"), tool.get("usage"));
+        assert!(help.get("usage").as_str().contains("--frames first,last"));
+        assert!(help.get("frames").as_str().to_lowercase().contains("null"));
+        let (code, err) = run_cli(&["tool", "describe", "--op", name, "--json"]);
+        assert_ne!(code, 0);
+        assert!(err.contains(&format!("tool {name} --help --json")));
+    }
+    let (_, found) = search(&["edge_shimmer"]);
+    assert_eq!(
+        found.get("tools").as_arr()[0].get("tool").as_str(),
+        "screening"
+    );
+    assert!(found.get("more").as_str().contains("--help --json"));
+    let (_, scoped) = search(&["screening", "--op", "shot"]);
+    assert_eq!(scoped.get("tools"), &Val::Null);
+}
+
+#[test]
 fn motion_blur_finds_the_lens_field_in_a_small_answer() {
     let (out, v) = search(&["motion", "blur"]);
     assert!(out.len() < 3_000, "{} bytes: {out}", out.len());

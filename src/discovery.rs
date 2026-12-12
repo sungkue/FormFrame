@@ -403,6 +403,71 @@ pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool)
     Ok(index)
 }
 
+pub(crate) struct Measurement {
+    pub name: &'static str,
+    args: &'static str,
+    summary: &'static str,
+    frames: &'static str,
+    basis: &'static str,
+}
+
+pub(crate) const MEASUREMENTS: &[Measurement] = &[
+    Measurement {
+        name: "camera-motion",
+        args: "TRACK.json [--cuts 12,48] [--frames first,last]",
+        summary: "Perspective camera_out track. Per shot distance_m, entry/exit m/s and peak speed, acceleration, rotation and FOV rates.",
+        frames: "fps and frames[] with frame, time_s, is_cut, speed_m_s, accel_m_s2, rotation_deg_s and fov_deg_s. Rates end at frame, acceleration is centered. Null for missing neighbors within a shot.",
+        basis: "Absolute track frame, time_s = frame / fps. The first frame can be nonzero.",
+    },
+    Measurement {
+        name: "reel",
+        args: "VIDEO [--cuts 24,72] [--frames first,last]",
+        summary: "64x36 gray. Cut pairs, up to five largest positive uncut changes, darkest and brightest mean luma, longest identical run within a shot.",
+        frames: "total_frames and frames[] with frame, is_cut, luma and mad (mean absolute pixel difference to preceding frame, including cuts, null at frame 0). Grayscale units 0..255.",
+        basis: "First video stream, zero-based decoded frame.",
+    },
+    Measurement {
+        name: "screening",
+        args: "VIDEO [--cuts 24,72] [--frames first,last]",
+        summary: "Video interval extrema (ms), per-shot peak pumping and edge_shimmer (null without positive excursion). Whole first audio stream: integrated LUFS, true peak dBTP, channel RMS dBFS, stereo balance dB and audio minus video offsets (ms). Null audio means no stream, null level means unavailable.",
+        frames: "Whole video/audio metadata and frames[] with frame, time_s (PTS), is_cut, pumping (mean gray excursion beyond neighbors), edge_shimmer (mean adjacent-pixel difference of signed excursions). Centered triplets within a shot, null without both neighbors, zero for no change.",
+        basis: "First video stream, zero-based decoded frame. Gray levels 0..255.",
+    },
+    Measurement {
+        name: "region",
+        args: "VIDEO --rect x,y,w,h --frames first,last",
+        summary: "Fixed pixel rectangle from top left. First video stream, 8-bit Y luma.",
+        frames: "rect and frames[] with frame, luma (mean Y), mad (mean absolute pixel difference to previous frame in range, null on first row).",
+        basis: "Zero-based decoded frame. No tracking or cut reset.",
+    },
+];
+
+impl Measurement {
+    pub fn usage(&self) -> String {
+        format!("formframe tool {} {} --json", self.name, self.args)
+    }
+
+    pub fn help(&self) -> J {
+        let mut card = obj([
+            ("tool", st(self.name)),
+            ("usage", st(&self.usage())),
+            ("basis", st(self.basis)),
+            ("summary", st(self.summary)),
+            ("frames", st(self.frames)),
+            (
+                "range",
+                st("Inclusive first,last (1..36000 frames). Original frame numbers."),
+            ),
+        ]);
+        if self.args.contains("--cuts") {
+            card["cuts"] = st(
+                "Increasing first frames of subsequent shots in the full input. A range limits returned rows, not neighbor measurements.",
+            );
+        }
+        card
+    }
+}
+
 /// L1 discovery: compact (<= 2 KB) overview of the 6 domains, their ops and workflows, and the next commands.
 pub fn index() -> R<J> {
     let groups = domain_op_names();
@@ -441,6 +506,14 @@ pub fn index() -> R<J> {
                 st("formframe tool template <op|workflow> [--minimal]"),
                 st("formframe tool preset [family] [name]"),
                 st("formframe tool --help"),
+                st(&format!(
+                    "formframe tool <{}> --help --json",
+                    MEASUREMENTS
+                        .iter()
+                        .map(|m| m.name)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                )),
                 st("formframe submit --standalone --dry-run --json -"),
             ]),
         ),
@@ -1244,6 +1317,11 @@ fn request_schema<'a>(
     }
     let found = crate::ops::lookup(op);
     let Some(raw_op) = found.as_ref().and(all_defs.get(&format!("op_{op}"))) else {
+        if MEASUREMENTS.iter().any(|m| m.name == op) {
+            return fail(&format!(
+                "'{op}' is a CLI tool. See formframe tool {op} --help --json"
+            ));
+        }
         let all_ops = all_defs.keys().filter_map(|k| k.strip_prefix("op_"));
         let mut msg = format!("unknown op '{op}'; run: formframe tool index");
         if let Some(sugg) = suggest_closest(op, all_ops) {
@@ -1786,7 +1864,12 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     let mut op_rows: Vec<(usize, J)> = Vec::new();
     // Only group equal matches: two ops can share a short line but differ in the full description.
     let mut found: BTreeMap<(String, String), (usize, u8, Vec<&str>)> = BTreeMap::new();
-    let mut most = 0;
+    let tools: Vec<_> = MEASUREMENTS
+        .iter()
+        .filter(|_| only_op.is_none())
+        .filter(|m| hits(&format!("{} {} {}", m.name, m.summary, m.frames)) == query.len())
+        .collect();
+    let mut most = if tools.is_empty() { 0 } else { query.len() };
     for &op in &ops {
         let op_def = &defs[format!("op_{op}").as_str()];
         let desc = op_def["description"].s().unwrap_or("");
@@ -1857,7 +1940,9 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
                 ("line", st(&line)),
             ])
         });
-    let more = if best == 0 {
+    let more = if !tools.is_empty() && total == 0 && op_rows.is_empty() {
+        "formframe tool <tool> --help --json"
+    } else if best == 0 {
         "no match; browse instead: formframe tool index --json"
     } else {
         "formframe tool describe --op <op> --fields <path>"
@@ -1869,6 +1954,12 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         ("total", num(total)),
         ("more", st(more)),
     ]);
+    if !tools.is_empty() {
+        out["tools"] = arr(tools
+            .into_iter()
+            .take(limit)
+            .map(|m| obj([("tool", st(m.name)), ("usage", st(&m.usage()))])));
+    }
     if best > 0 && best < query.len() {
         out["partial"] = st(&format!(
             "no row holds every word; these hold {best} of {}",
