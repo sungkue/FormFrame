@@ -67,6 +67,14 @@ impl AutoSwitch {
     /// A component the object names (not false) that is not open is listed as `adjusted("auto.<component>", given,
     /// false, "<component>_not_open")`. Job thread.
     pub(crate) fn parse(j: &J) -> R<Self> {
+        Self::resolve(j, true)
+    }
+
+    pub(crate) fn estimate_stage(j: &J) -> R<Option<StageKind>> {
+        Ok(Self::resolve(j, false)?.stage)
+    }
+
+    fn resolve(j: &J, report: bool) -> R<Self> {
         let auto = &j["auto"];
         let (camera, stage, exposure) = match auto {
             J::Null | J::Bool(false) => return Ok(Self::default()),
@@ -132,7 +140,7 @@ impl AutoSwitch {
                 .iter()
                 .any(|k| k["exposure"] != J::Null);
         let open = |name: &str, given: &J, is_open: bool| {
-            if !is_open && *given != J::Null {
+            if report && !is_open && *given != J::Null {
                 crate::system::adjusted(
                     &format!("auto.{name}"),
                     given.clone(),

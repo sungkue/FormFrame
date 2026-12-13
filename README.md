@@ -6,7 +6,7 @@
 [![GPU](https://img.shields.io/badge/Renderer%20Default-auto%20GPU%20%7C%20CPU%20Fallback-2EA44F?style=flat-square)](#why-formframe)
 [![License: AGPL-3.0-or-later | Commercial](https://img.shields.io/badge/license-AGPL--3.0--or--later%20%7C%20Commercial-blue?style=flat-square)](LICENSE)
 
-**Zero-dependency pure-Rust headless 3D CLI and library for AI agents, automated game pipelines, and video rendering — Windows, macOS (Apple Silicon & Intel), and Linux.**
+**Pure-Rust headless 3D CLI and library for AI agents, automated game pipelines, and video rendering — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
 FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedural `make-model` scripts) and outputs rigged, retopologized, texture-baked 3D models, rendered stills/MP4s, multi-shot cutscenes, and quantitative QA reports with SHA-256 receipts — all from a single native binary with zero external Cargo crates.
 
@@ -26,26 +26,29 @@ FormFrame takes declarative JSON jobs (plus glTF/GLB assets, videos, or procedur
 
 ## Why FormFrame?
 
-- **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), single native executable, no Python runtime or Blender installation required.
+- **Pure Rust, zero external Cargo crates**: Offline builds (`cargo build --release --offline`), single native executable, no Python runtime or Blender installation required.
 - **Auto GPU / CPU Rendering (`--renderer auto|gpu|cpu`)**: Default `auto` probes OpenGL 4.3/3.3+ (`WGL`/`EGL`) first and falls back cleanly to CPU; explicit `cpu` uses 0 bytes VRAM and guarantees 1-thread vs multi-thread bit-identical SHA-256. Hardware H.264 priority (`h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4`, override via `FORMFRAME_FFMPEG`; explicit `--renderer cpu` or `< 160×64` frames use the software chain `libx264` → `h264_mf` → `mpeg4`) cut `540×960` 120-frame MP4 rendering on an RTX 4070 from `8.941s` to **`1.619s` (5.52×)** standalone or **`0.608s–0.619s` (3.26×–3.99×)** warm daemon with **4.8×–6.1× lower RAM** and **`0.17 / 255` RGB MAE** vs CPU.
-- **Cinematic Lookdev & Procedural Worlds**: HDR PBR, directional/local shadow maps, Poisson PCF, SSAO/SSR/SSGI, AgX/ACES/Hable tonemapping, anamorphic lens post chain (`motion_blur`, `halation`, `distortion`, `anamorphic_streaks`), Kasten-Young `atmosphere` + 3D volumetric clouds, procedural `terrain`, GPU `instances` scatter, 14 material presets (`hero_metal`, `foliage`, `ink_wash_drama`), and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`).
+- **Cinematic Lookdev & Procedural Worlds**: HDR PBR, directional/local shadow maps, Poisson PCF, SSAO/SSR/SSGI, AgX/ACES/Hable tonemapping, anamorphic lens post chain (`motion_blur`, `halation`, `distortion`, `anamorphic_streaks`), Kasten-Young `atmosphere` + 3D volumetric clouds, procedural `terrain`, GPU `instances` scatter, material presets (`hero_metal`, `foliage`) and look presets (`ink_wash_drama`), and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`).
 - **Built for AI agents & CI**: JSON discovery (`tool index` → `tool index --op shot --with-result --json` → `tool describe --op shot --fields camera.fov_deg --json`), compact geometry outputs (`compact: true`), atomic non-overwriting outputs, persistent per-build daemon (Windows Named Pipe / Unix Domain Socket), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
 
 ---
 
-## 30-Second Quickstart
+## Quickstart
+
+Run these examples from the repository root using the binary built from the same checkout. For a [release binary](https://github.com/sungkue/FormFrame/releases), use the README and examples from its matching tag. For example, [v0.2.0](https://github.com/sungkue/FormFrame/tree/v0.2.0) uses Forma and predates `tool index` and the built-in `make-model` command.
 
 ### Requirements
-- **Windows x64**, **macOS** (Apple Silicon & Intel — native CoreText Korean/CJK subtitles + `h264_videotoolbox` support), or **Linux** (build from source with `cargo build --release --offline` or download pre-built archives from GitHub Releases)
-- `ffmpeg` and `ffprobe` (**5.1+**; `edit` supports both `-/filter_complex` on 7.0+ and `-filter_complex_script` on 5.x–6.x; set `FORMFRAME_FFMPEG` to override `PATH` auto-selection) on `PATH`
-- *(For building from source)* Rust Edition 2024 toolchain & Python 3 (for `tests/pipeline.rs` fixtures)
+- Build on Windows x64, macOS (Apple Silicon or Intel) or Linux with a Rust toolchain supporting the 2024 edition. The build uses no external Cargo crates.
+- For video and audio processing, including the MP4 cutscene demo, install `ffmpeg` and `ffprobe` 5.1+ on `PATH`. To select a specific pair, set `FORMFRAME_FFMPEG` to the `ffmpeg` executable with `ffprobe` alongside it.
+- The `retopo` mode `instant_meshes` requires a separate Instant Meshes executable (`tool_path`). The default `skin_aware` mode is built in.
+- The integration tests in `tests/pipeline.rs` also require Python 3.
 
 ### Run on macOS / Linux (Apple Silicon, Intel, Ubuntu)
 
 ```bash
 cargo build --release --offline
 ./target/release/formframe tool index --json
-echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
+./target/release/formframe batch --standalone --json ./examples/quickstart-make-model-shot.json
 ```
 
 ### Run the Self-Contained Demos (Windows)
@@ -89,7 +92,7 @@ fn main() {
 
 The registry supports `CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`, `RenderPassHook`, `GateScoreHook`, and `CliHook`. Built-in capabilities include glTF JPEG/PBR textures, Mixamo/Unity/Unreal rig recognition, `score` fall/stretch controls, deformed-skin BVH penetration and grip QA, anomaly crops and compact gate output, `inspect.deep`, first-person `shot` cameras, `clip-edit.reach_ik` grip/prop locking, QEM `mesh-polish`, `clip-edit.append_clips`, inertial transitions and additive layers, `shot` ribbon trails and particle sub-emitters, and `formframe::noise` with GLSL 330.
 
-Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when the GPU is unavailable (or the frame exceeds its max texture size, `zebra`/`curvature` passes are requested, or, for a small plain still, another concurrent shot already holds the single GPU worker; sequences, videos, `720p+`, `atmosphere`, `terrain`, `instances`, and `vfx_particles` stills wait up to `FORMFRAME_GPU_WAIT_S` seconds, default `60`, while `custom_shader` and dynamic `shell` scenes wait unbounded); `shot` reports the reason in `renderer_fallback` (`"GPU busy with another shot"` or `"GPU busy for {N} s"`). `gpu` fails when unavailable; `custom_shader` requires GPU even in `auto`. Explicit `cpu` provides bit-deterministic CPU rendering. The `shell` operation falls back without `renderer_fallback` and reports its actual renderer. Inspect `formframe tool describe --op shot --fields renderer --json`.
+Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when the GPU is unavailable (or the frame exceeds its max texture size, `zebra`/`curvature` passes are requested, or, for a small plain still, another concurrent shot already holds the single GPU worker; sequences, videos, `720p+`, `atmosphere`, `terrain`, `instances`, and `vfx_particles` stills wait up to `FORMFRAME_GPU_WAIT_S` seconds, default `60`, while `custom_shader`, `screen_shaders` and dynamic `shell` scenes wait without a timeout); `shot` reports the reason in `renderer_fallback` (`"GPU busy with another shot"` or `"GPU busy for {N} s"`). `gpu` fails when unavailable; `custom_shader` and `screen_shaders` require a GPU even in `auto`. Explicit `cpu` provides bit-deterministic CPU rendering. The `shell` operation falls back without `renderer_fallback` and reports its actual renderer. Inspect `formframe tool describe --op shot --fields renderer --json`.
 
 ---
 
@@ -247,9 +250,9 @@ cargo test --offline --release
 cargo build --release --offline
 ```
 
-On Windows, run `.\target\release\formframe.exe`; on macOS/Linux, run `./target/release/formframe` (or download pre-built binaries from GitHub Releases).
+After building from source, run `.\target\release\formframe.exe` on Windows or `./target/release/formframe` on macOS and Linux.
 
-For module boundaries, the cross-platform 42-op compatibility matrix, and v0.2+ architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For module boundaries, the cross-platform compatibility matrix, and the refactoring plan, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 

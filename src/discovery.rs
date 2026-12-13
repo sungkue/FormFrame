@@ -413,6 +413,13 @@ pub(crate) struct Measurement {
 
 pub(crate) const MEASUREMENTS: &[Measurement] = &[
     Measurement {
+        name: "beat-review",
+        args: "JOB.json",
+        summary: "Read-only GLB motion and VFX timing. Peak bone speed/acceleration, projected path, planted foot slide, ballistic error and RGB peak offset from hit. See docs/ai/beat-review.md.",
+        frames: "JSON {model,fps,meters_per_unit,view_deg:[yaw,pitch],pin_xz:bone,beats:[{clip,hit_f,range:[first,last],track:[bone],plants:[[bone,first,last]],flight:[bone,first,last,gravity_m_s2],vfx:[base_dir,effect_dir]}]}. Optional fps (60), pin_xz (subtract pivot XZ), plants, flight, vfx. Null if no visible effect or no acceleration sample.",
+        basis: "Y-up model space, orthographic view from +Z at yaw 0. Absolute clip frames. Matched rgb_NNNN.png pairs on the same clock. Paths relative to JOB.",
+    },
+    Measurement {
         name: "camera-motion",
         args: "TRACK.json [--cuts 12,48] [--frames first,last]",
         summary: "Perspective camera_out track. Per shot distance_m, entry/exit m/s and peak speed, acceleration, rotation and FOV rates.",
@@ -456,7 +463,11 @@ impl Measurement {
             ("frames", st(self.frames)),
             (
                 "range",
-                st("Inclusive first,last (1..36000 frames). Original frame numbers."),
+                st(if self.name == "beat-review" {
+                    "Inclusive first,last (2..36000 frames). Original clip frame numbers."
+                } else {
+                    "Inclusive first,last (1..36000 frames). Original frame numbers."
+                }),
             ),
         ]);
         if self.args.contains("--cuts") {
@@ -480,9 +491,9 @@ pub fn index() -> R<J> {
         ])
     });
     let routes: BTreeMap<String, J> = [
-        ("master_modeling", "Model + polish"),
+        ("master_modeling", "Model"),
         ("retopo_bake", "Retopo + bake"),
-        ("auto_rig_and_inspect", "Rig a GLB"),
+        ("auto_rig_and_inspect", "Rig"),
         ("multiview_mocap", "2D to 3D"),
         ("silhouette_mocap", "Video to 3D"),
         ("cinematic_shot", "PBR + sky"),
@@ -503,17 +514,18 @@ pub fn index() -> R<J> {
                 st("formframe tool index --op <op> [--fields path] [--with-result]"),
                 st("formframe tool describe --op <op> --fields a,b.c [--with-result]"),
                 st("formframe tool search <words> [--op name]"),
+                st("formframe tool controls [--op name] [--fields path]"),
                 st("formframe tool template <op|workflow> [--minimal]"),
                 st("formframe tool preset [family] [name]"),
-                st("formframe tool --help"),
                 st(&format!(
-                    "formframe tool <{}> --help --json",
+                    "formframe tool [{}] --help --json",
                     MEASUREMENTS
                         .iter()
                         .map(|m| m.name)
                         .collect::<Vec<_>>()
                         .join("|")
                 )),
+                st("formframe stream --help"),
                 st("formframe submit --standalone --dry-run --json -"),
             ]),
         ),
@@ -639,16 +651,14 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
         field: "clip-edit hand_poses[].preset",
         names: Names::Schema("$defs/op_clip-edit/properties/hand_poses/items/properties/preset"),
         summary: "Rule: finger curl angles applied to bones whose names match finger patterns.",
-        // PENDING(lead): the hand pose presets (motion worker) -> Expand::Rule(Some(..)).
-        expand: Expand::Rule(None),
+        expand: Expand::Rule(Some(crate::reach::finger_pose_table)),
     },
     PresetFamily {
         id: "grip_pose",
         field: "reach_ik.grip_pose.preset",
         names: Names::Schema("$defs/reach_ik/properties/grip_pose/properties/preset"),
         summary: "Rule: finger curl angles for a held prop.",
-        // PENDING(lead): the grip pose presets (motion worker) -> Expand::Rule(Some(..)).
-        expand: Expand::Rule(None),
+        expand: Expand::Rule(Some(crate::reach::finger_pose_table)),
     },
     PresetFamily {
         id: "curve",
@@ -1825,6 +1835,167 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
     Ok(J::Obj(out))
 }
 
+pub(crate) fn controls(op: &str, fields: Option<&[String]>) -> R<J> {
+    let s = crate::ext::job_schema();
+    let defs = &s["$defs"];
+    let (schema, _) = request_schema(op, defs.obj()?)?;
+    let mut out = obj([("op", st(op))]);
+    let mut switches = obj([]);
+    let paths = match fields {
+        Some(paths) => paths.iter().map(String::as_str).collect::<Vec<_>>(),
+        None if op == "shot" => vec![
+            "",
+            "direct",
+            "direct.camera",
+            "direct.physics",
+            "lens",
+            "material_overrides",
+        ],
+        None => vec![""],
+    };
+    for path in paths {
+        let node = if path.is_empty() {
+            schema
+        } else {
+            field_at(schema, defs, op, path)?
+        };
+        let mut values = BTreeMap::new();
+        for (k, n) in selectable(node, defs) {
+            let ty = kind(n, defs, 0);
+            if ty.split('|').any(|s| s == "boolean") && crate::validate::accepts_switch(n, defs) {
+                values.insert(k.to_string(), st(&ty));
+            }
+        }
+        switches[if path.is_empty() { "$" } else { path }] = J::Obj(values);
+    }
+    out["switches"] = switches;
+    if fields.is_none() && op == "shot" {
+        let mut ext = obj([]);
+        for addon in crate::ext::ADDINS {
+            let mut info = obj([(
+                "registered",
+                J::Bool(crate::ext::missing_addin(addon.id).is_none()),
+            )]);
+            if info["registered"] == J::Bool(false) {
+                info["error"] = st("PRO_LICENSE_REQUIRED");
+            } else {
+                info["fields"] = arr(addon
+                    .fields
+                    .iter()
+                    .filter(|&&k| schema["properties"][k] != J::Null)
+                    .map(|k| st(k)));
+            }
+            ext[addon.id] = info;
+        }
+        out["addins"] = ext;
+        out["read"] = st(
+            "applied:true -> applied or preview.applied. Types accept both booleans. Omit to inherit. Dependencies still apply.",
+        );
+    }
+    Ok(out)
+}
+
+fn search_route(input: &str) -> Option<&'static str> {
+    match input.trim() {
+        "입체 도형" | "금속 상자" | "gpu 유리" | "gpu solid" | "둥근 상자" => {
+            Some("screen_shaders.preset")
+        }
+        "ff_trace" | "ff_particles" | "다중 반사" | "ff_lit" | "ff_lit_at" | "ff_env"
+        | "ff_glass" | "ff_film" | "박막" | "ff_display" | "ff_round_box" | "ff_capsule"
+        | "ff_tag" | "ff_hologram" | "ff_crystal" | "홀로그램" | "결정 성장" | "화면 셰이더" => {
+            Some("screen_shaders")
+        }
+        "자석" | "부착" | "충돌 회피" | "회전" | "이동" | "magnet" | "snap" => {
+            Some("direct.motion")
+        }
+        "립싱크" | "입모양" | "lip sync" => Some("direct.lips"),
+        "모션" | "부품 이동" => Some("direct.motion"),
+        "광원" | "조명" => Some("lighting"),
+        "점광원" => Some("point_lights"),
+        "스포트라이트" => Some("spot_lights"),
+        "모션그래픽" => Some("ui.layers"),
+        "충돌음" | "impact sound" => Some("layers.impact_ref_ns"),
+        "물리 엔진" | "물리엔진" | "강체" => Some("direct.physics"),
+        "중력" | "gravity" => Some("direct.physics.gravity"),
+        "충돌" | "접촉" | "collision" | "contact" => Some("direct.physics"),
+        "고정 충돌체" | "충돌체" | "collider" => Some("direct.physics.colliders"),
+        "마찰" | "friction" => Some("direct.physics.friction"),
+        "반발" | "탄성" | "반발계수" | "restitution" => Some("direct.physics.restitution"),
+        "점성" | "점도" | "viscosity" => Some("direct.physics.viscosity"),
+        "응집력" => Some("direct.physics.cohesion"),
+        "밀도" | "질량" => Some("direct.physics.density"),
+        "유체" | "평면 유체" => Some("vfx_fluid_2d"),
+        "초점" | "피사계심도" | "피사계 심도" | "심도" | "depth of field" => {
+            Some("dof")
+        }
+        "초점거리" | "초점 거리" => Some("direct.camera.focal_mm"),
+        "조리개" | "f-stop" => Some("direct.camera.f_number"),
+        "셔터" | "셔터각" => Some("direct.camera.shutter_deg"),
+        "모션 블러" | "모션블러" => Some("lens.motion_blur"),
+        "렌즈 심도" | "물리 심도" | "thin lens" => Some("direct.camera.dof"),
+        "색수차" => Some("chromatic_aberration"),
+        "안개" => Some("fog"),
+        "대기" => Some("atmosphere"),
+        "바람" => Some("wind"),
+        "접촉 그림자" => Some("contact_shadows"),
+        "간접광" | "간접 조명" => Some("ssgi"),
+        "굴절" | "광학" | "빛 굴절" | "유리 굴절" | "전반사" | "프레넬" | "refraction"
+        | "fresnel" => Some("material_overrides.optics"),
+        "굴절률" => Some("material_overrides.optics.ior"),
+        "분산" | "색분산" => Some("material_overrides.optics.dispersion"),
+        "박막 간섭" => Some("material_overrides.optics.film_nm"),
+        "물리 재질" | "통합 재질" | "physical material" => Some("physical_material"),
+        "적용값" | "적용 상태" | "적용 결과" | "실제 적용" => Some("applied"),
+        "음향 차폐" | "소리 차폐" | "장애물 감쇠" | "audio occlusion" => {
+            Some("layers.space.occluders")
+        }
+        "음속" => Some("layers.space.speed_of_sound_mps"),
+        "거리 감쇠" => Some("layers.space.rolloff"),
+        "공기 흡수" => Some("layers.space.air_k"),
+        "상태 저장" => Some("state_out"),
+        "상태 복원" => Some("initial_state"),
+        "구 충돌" | "구체 충돌" | "solid sphere" => Some("direct.physics.sphere_radius_m"),
+        "액체" | "액체 입자" => Some("direct.physics.liquid_radius_m"),
+        "렌즈" | "물리 카메라" => Some("direct.camera"),
+        "색보정" | "색 보정" | "3d lut" => Some("direct.lut"),
+        "측정 파일" | "측정 비교" => Some("facts_out"),
+        "지도" | "지리" | "geojson" => Some("ui.layers.path.geojson"),
+        "배광" | "배광 파일" | "ies" => Some("spot_lights.ies"),
+        "d flip flop" | "d flip-flop" | "dff" | "플립플롭" | "타이밍도" | "파형" => {
+            Some("ui.layers.timing")
+        }
+        "진리표" => Some("ui.layers.truth_table"),
+        "논리게이트" => Some("ui.layers.gate"),
+        "조립" | "분해" | "explode" | "assembly" | "reassemble" => Some("direct.motion"),
+        "초점 이동" | "rack focus" => Some("dof.focus_keys"),
+        "시네마" | "카메라 이동" => Some("camera.move"),
+        "반사" | "빛 반사" => Some("ssr"),
+        "금속" | "유리" | "재질" => Some("material_overrides"),
+        "음악 반응" | "오디오 반응" => Some("ui.layers.audio_react"),
+        "계측" | "전수 측정" => Some("ui.measure"),
+        _ => None,
+    }
+}
+
+// Resolve an exact synonym directly instead of walking the full schema per term.
+pub(crate) fn compact_route(term: &str, only_op: Option<&str>) -> Option<J> {
+    let input = term.to_lowercase();
+    let (op, path) = match input.as_str() {
+        "배선" | "우회배선" | "압출" | "글자압출" => ("make-model", "parts"),
+        _ => match search_route(&input)? {
+            p if p.starts_with("layers.") => ("sound", p),
+            p => ("shot", p),
+        },
+    };
+    if only_op.is_some_and(|s| s != op) {
+        return None;
+    }
+    let schema = crate::ext::job_schema();
+    let defs = &schema["$defs"];
+    field_at(&defs[format!("op_{op}").as_str()], defs, op, path).ok()?;
+    Some(arr([st(&format!("{op}.{path}"))]))
+}
+
 /// `tool search <word>.. [--op <op>] [--limit N]`: the ops and request fields whose
 /// path, title, description or enum values hold every word, case and `_` `-` `.` ignored; when none
 /// holds them all, those holding the most words (`partial`), if that is at least half of them. Fields rank by where the words are:
@@ -1832,7 +2003,36 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
 /// sentence that matched); a line several ops share prints once.
 pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     let norm = |t: &str| t.to_lowercase().replace(['_', '-', '.'], " ");
-    let query: Vec<String> = norm(&words.join(" "))
+    let input = words.join(" ").to_lowercase();
+    let route = search_route(&input);
+    let terms = input
+        .split_whitespace()
+        .map(|w| match w {
+            "압출" | "글자압출" => "extrude2d",
+            "배선" | "우회배선" => "tube avoid",
+            "모따기" => "bevel",
+            "카메라" => "camera",
+            "물리" => "physics",
+            "그림자" => "shadow",
+            "조명" | "광원" => "light",
+            "마스크" => "mask",
+            "질감" => "texture",
+            "아이콘" => "icon",
+            "목업" => "mockup",
+            "차트" => "chart",
+            "효과음" => "sound",
+            "자막" => "subtitles",
+            "글자" => "text",
+            "전환" => "transition",
+            "파티클" | "입자" => "particles",
+            "반사" => "reflection",
+            "노출" => "exposure",
+            "모션블러" => "motion blur",
+            _ => w,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query: Vec<String> = norm(route.unwrap_or(&terms))
         .split_whitespace()
         .map(str::to_owned)
         .collect();
@@ -1895,13 +2095,13 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             most = k;
             let mut line = field_line(v, defs, false);
             let rank = if hits(path) == k {
-                0
-            } else if hits(&format!("{path} {line}")) == k {
                 1
-            } else {
+            } else if hits(&format!("{path} {line}")) == k {
                 2
+            } else {
+                3
             };
-            if rank == 2 {
+            if rank == 3 {
                 // the sentence (or hidden enum value) that holds the most words, shows why it matched
                 let best = desc
                     .split(". ")
@@ -1916,9 +2116,13 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
                     line.push_str(b[..end].trim_end_matches('.'));
                 }
             }
+            // A literal identifier should outrank incidental matches of its parts.
+            let exact = path == input
+                || path.rsplit('.').next() == Some(input.as_str())
+                || enums.iter().any(|s| s.eq_ignore_ascii_case(&input));
             let e = found.entry((path.to_owned(), line)).or_default();
             if k > e.0 {
-                *e = (k, rank, Vec::new());
+                *e = (k, if exact { 0 } else { rank }, Vec::new());
             }
             e.2.push(op);
         };
@@ -1965,6 +2169,22 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             "no row holds every word; these hold {best} of {}",
             query.len()
         ));
+    }
+    if let Some(path) = route
+        && out["fields"]
+            .items()?
+            .iter()
+            .any(|e| e["path"].s().ok() == Some(path))
+    {
+        out["matched_path"] = st(path);
+        if path == "screen_shaders" {
+            out["screen"] = st(
+                "ff_lit_at(worldPoint,albedo,rough,metal,normal), ff_lit(albedo,rough,metal,normal), ff_env(dir,rough), ff_glass(incident,normal,iorRGB,rough), ff_film(cosIncident,filmIOR,baseIOR,thicknessNm), ff_display(linearRGB), ff_round_box(p,halfSize,bevel), ff_capsule(p,a,b,r), ff_crystal(p,r,h,growth), ff_hologram(p,n,viewDir,pitch,speed), ff_tag(objectId,materialId,depthM) for facts_out, ff_particles(p,radius,blend) on first 64 actor roots. Define float ff_sdf(vec3 p) for ff_trace(uv,farM,albedo,rough,metal,bounces0to4). Reads shadows, no depth/ID/SSR writes.",
+            );
+            out["mesh"] = st(
+                "material_overrides.custom_shader: ff_lit(albedo,rough,metal,normal), ff_env(dir,rough)",
+            );
+        }
     }
     Ok(out)
 }
@@ -2013,9 +2233,11 @@ const SHOT_FIELD_DOCS: &[(&str, &str)] = &[
     ("ribbon_trails", VFX_TEMPLATE),
 ];
 
-/// The doc of `op`'s asked `fields`: `domain_doc` without fields, else the distinct docs of the fields in order (one:
-/// a string, several: an array).
+/// Link to the operation itself unless a more specific example is available.
 fn doc_of<'a>(op: &str, domain_doc: &'a str, fields: Option<&[String]>) -> J {
+    if !matches!(op, "shot" | "make-model" | "batch") {
+        return st(&format!("formframe tool template {op} --minimal --json"));
+    }
     let mut docs: Vec<&'a str> = Vec::new();
     for f in fields.unwrap_or_default() {
         let doc = SHOT_FIELD_DOCS
@@ -2404,6 +2626,25 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             // trails needs markers, groups or the whole skeleton to draw anything
             map.insert("skeleton".into(), J::Bool(true));
         }
+        "edit" => {
+            map.insert("width".into(), num(640));
+            map.insert("height".into(), num(360));
+            map.insert(
+                "clips".into(),
+                arr([obj([
+                    ("color", arr([num(24), num(36), num(56)])),
+                    ("duration_s", num(1)),
+                ])]),
+            );
+        }
+        "sound" => {
+            map.insert("output".into(), st("out.wav"));
+            map.insert("duration_s".into(), num(1));
+            map.insert(
+                "layers".into(),
+                arr([obj([("id", st("cue")), ("preset", st("impact"))])]),
+            );
+        }
         "batch" => {
             map.insert("root_dir".into(), st("results"));
         }
@@ -2568,9 +2809,30 @@ mod tests {
     }
 
     #[test]
+    fn media_templates_run_without_external_assets() {
+        for minimal in [true, false] {
+            for op in ["edit", "sound"] {
+                let mut job = template(Some(op), minimal).unwrap();
+                job["dry_run"] = J::Bool(true);
+                if op == "edit" {
+                    crate::edit::execute(&job).unwrap();
+                } else {
+                    assert_eq!(job["output"], st("out.wav"));
+                    crate::sound::execute(&job).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_op_and_workflow_template_passes_validation() {
         for d in DOMAINS {
             for op in domain_ops(d.id) {
+                if !matches!(op, "shot" | "make-model" | "batch") {
+                    let doc = doc_of(op, d.doc, None);
+                    let name = doc.s().unwrap().split_whitespace().nth(3).unwrap();
+                    assert_eq!(template(Some(name), true).unwrap()["op"], st(op));
+                }
                 for minimal in [true, false] {
                     let tpl = template(Some(op), minimal).unwrap();
                     crate::validate::request_template(&tpl).unwrap_or_else(|e| {

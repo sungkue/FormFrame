@@ -51,13 +51,13 @@ pub fn fingerprint(bytes: &[u8]) -> u64 {
     const K1: u64 = 0xe703_7ed1_a0b4_28db;
     const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
     let mut h = K0 ^ (bytes.len() as u64).wrapping_mul(K2);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
         h = mix(h ^ w, K1);
     }
     let mut tail = 0u64;
-    for (i, &b) in chunks.remainder().iter().enumerate() {
+    for (i, &b) in remainder.iter().enumerate() {
         tail |= (b as u64) << (8 * i);
     }
     h = mix(h ^ tail, K2);

@@ -105,6 +105,7 @@ pub(crate) struct GpuLightsConfig {
 
 #[derive(Clone, Copy)]
 pub(crate) struct GpuLocalLightConfig {
+    pub ies: Option<[f32; 16]>,
     pub pos: [f32; 3],
     pub color: [f32; 3],
     pub intensity: f32,
@@ -179,6 +180,8 @@ pub(crate) struct GpuInstanceGroupStatic {
     pub crown_center_ext: [f32; 4],
 }
 
+type GltfTexture = (usize, usize, usize, usize, Vec<u8>, Option<AssetKey>);
+
 pub(crate) struct GpuShotSetup {
     pub w: usize,
     pub h: usize,
@@ -196,7 +199,7 @@ pub(crate) struct GpuShotSetup {
     pub meshes: Vec<GpuMeshStatic>,
     pub terrain_mesh_ids: Vec<usize>,
     pub instance_groups: Vec<GpuInstanceGroupStatic>,
-    pub gltf_textures: Vec<(usize, usize, usize, usize, Vec<u8>, Option<AssetKey>)>,
+    pub gltf_textures: Vec<GltfTexture>,
     pub vfx_textures: Vec<(usize, usize, usize, Vec<u8>)>,
     pub custom_shaders: Vec<(usize, usize, CustomShaderSpec)>,
     pub ext_passes: Vec<std::sync::Arc<dyn crate::ext::PreparedRenderShot>>,
@@ -366,6 +369,7 @@ pub(crate) struct GpuFrameInput {
     pub bloom_key: Option<[f32; 2]>,
     /// Screen passes drawn this frame: (index into `GpuShotSetup::screen_shaders`, eased progress, to).
     pub screen: Vec<(usize, f32, crate::screen_shader::ScreenTo)>,
+    pub screen_roots: Vec<[f32; 3]>,
 }
 
 pub(crate) struct GpuFrameOutput {
@@ -1003,7 +1007,7 @@ struct UploadedMesh {
 
 /// One cached GPU asset of `WorkerState::resident`.
 enum Resident {
-    Mesh(UploadedMesh),
+    Mesh(Box<UploadedMesh>),
     Tex(GLuint),
 }
 
@@ -1081,11 +1085,22 @@ impl ScreenRes {
 
     fn fill(&mut self, gl: &Gl, setup: &GpuShotSetup) -> R<()> {
         // decoded at full size, top row first: t = 0 is the top of the image
-        let image = |path: &str, wrap: usize| -> R<GLuint> {
-            let bytes = std::fs::read(path).map_err(|e| format!("screen_shaders '{path}': {e}"))?;
-            let Some(img) = crate::img_decode::decode_image_rgba(&bytes, 0)? else {
+        let mut budget = crate::system::mem_budget_bytes();
+        let max_side = gl.get_integer(GL_MAX_TEXTURE_SIZE).max(0) as usize;
+        let mut image = |path: &str, wrap: usize| -> R<GLuint> {
+            let bytes = crate::buffers::read_file(std::path::Path::new(path), budget as u64)
+                .map_err(|e| format!("screen_shaders '{path}': {e}"))?;
+            let available = budget.saturating_sub(bytes.capacity());
+            let Some(img) = crate::img_decode::decode_image_rgba_budget(&bytes, available)? else {
                 return fail(&format!("screen_shaders '{path}': not a PNG or JPEG image"));
             };
+            if img.w.max(img.h) > max_side {
+                return fail(&format!(
+                    "screen_shaders '{path}': image {}x{} px exceeds GPU max texture size {max_side} px",
+                    img.w, img.h
+                ));
+            }
+            budget -= img.rgba.len();
             Ok(WorkerState::upload_rgba_tex(
                 gl,
                 img.w,
@@ -1190,6 +1205,7 @@ struct LocalShadowLayers {
 
 /// One entry per local light, at most 32 (`u_ll_*` uniform arrays).
 struct LocalLightUniforms {
+    ies: Vec<[f32; 4]>,
     pos_range: Vec<[f32; 4]>,
     color_int: Vec<[f32; 4]>,
     dir_inner: Vec<[f32; 4]>,
@@ -1259,6 +1275,10 @@ impl FrameCtx<'_> {
             gl.u4fv(prog, "u_ll_dir_inner", &self.ll.dir_inner);
             gl.u4fv(prog, "u_ll_axis_len", &self.ll.axis_len);
             gl.u4fv(prog, "u_ll_shadow_outer", &self.ll.shadow_outer);
+            gl.u1i(prog, "u_ies_count", (self.ll.ies.len() / 4) as i32);
+            if !self.ll.ies.is_empty() {
+                gl.u4fv(prog, "u_ies", &self.ll.ies);
+            }
         }
         if !self.ls.right_tan.is_empty() {
             gl.u4fv(prog, "u_ls_right_tan", &self.ls.right_tan);
@@ -1688,7 +1708,7 @@ impl WorkerState {
                 // geometry is fingerprinted into the key; paint is per-shot metadata
                 meshes.push(UploadedMesh {
                     paint: sm.paint,
-                    ..um.clone()
+                    ..um.as_ref().clone()
                 });
                 continue;
             }
@@ -1698,10 +1718,12 @@ impl WorkerState {
                 ..Self::upload_static_mesh(&self.gl, sm, 0)
             };
             let bytes = um.gpu_bytes;
-            for old in self
-                .resident
-                .insert(key.clone(), Resident::Mesh(um.clone()), bytes, now)
-            {
+            for old in self.resident.insert(
+                key.clone(),
+                Resident::Mesh(Box::new(um.clone())),
+                bytes,
+                now,
+            ) {
                 Self::release(&self.gl, old);
             }
             meshes.push(um);

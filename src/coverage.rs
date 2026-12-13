@@ -1311,8 +1311,8 @@ mod tests {
             chest: at + V(0., 0.72 * h, 0.),
             hips,
             forward,
-            shoulder_pos: None,
-            secondary_target: None,
+            shoulder_span: None,
+            scene_frame: None,
         }
     }
 

@@ -12,6 +12,8 @@ use crate::{
 mod camera;
 pub(crate) mod camera_moves;
 mod coupled;
+pub(crate) mod direct;
+pub(crate) mod facts;
 mod frame_probe;
 mod frames;
 mod meter;
@@ -34,6 +36,7 @@ use scene::Scene;
 pub(crate) use sensors::{sheet_path, sig};
 use simulate::Vfx;
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -138,7 +141,7 @@ struct Actor {
     shell_meta: Option<crate::shell::ShellAssetMeta>,
     shell_states: Vec<crate::shell::ShellFrameState>,
     fp_hide_mesh: Vec<bool>,
-    fp_filtered_tris: Vec<Option<Vec<[usize; 3]>>>,
+    fp_filtered_tris: camera::FilteredTriangles,
 }
 fn interp_vcol(mesh: &crate::model::Mesh, tri: [usize; 3], bar: V) -> [f32; 4] {
     if mesh.colors.len() != mesh.verts.len() {
@@ -410,12 +413,8 @@ impl Frame {
         let w_f = view.w as f64;
         let h_f = view.h as f64;
 
-        for tri_idx in indices.chunks_exact(3) {
-            let vtx = [
-                verts[tri_idx[0] as usize],
-                verts[tri_idx[1] as usize],
-                verts[tri_idx[2] as usize],
-            ];
+        for tri_idx in indices.as_chunks::<3>().0 {
+            let vtx = tri_idx.map(|i| verts[i as usize]);
             let corners =
                 vtx.map(|v| view.space(V(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))));
             let uvs = vtx.map(|v| V(f64::from(v[3]), f64::from(v[4]), 0.0));
@@ -521,8 +520,7 @@ impl Frame {
                         };
                         let alpha = crate::fluid2d::eval_wash_alpha(
                             gas_r,
-                            wp.0,
-                            wp.2,
+                            [wp.0, wp.2],
                             cfg.wash_steps,
                             cfg.opacity,
                             cfg.standing_clear,
@@ -2103,6 +2101,7 @@ impl Frame {
         radius: f64,
         film: &Film,
         shadow: Option<&Shadow>,
+        optical_scene: Option<&crate::material::OpticalScene>,
     ) {
         const STRIP_H: usize = 16;
         let w = view.w;
@@ -2157,10 +2156,11 @@ impl Frame {
             let paint = g.paint;
             let mid = g.mid;
             let camera: Vec<_> = verts.iter().map(|&p| view.space(p)).collect();
+            let refracting = paint.is_some_and(|m| m.optics(mid).is_some());
             let emitter =
                 film.occludes() && !self.hdr.is_empty() && paint.is_some_and(|m| m.emits(mid));
             let alpha_test = paint.is_some_and(|m| {
-                m.alpha_test(mid) || g.mat_mod.alpha_cutoff.is_some_and(|c| c > 0.0)
+                refracting || m.alpha_test(mid) || g.mat_mod.alpha_cutoff.is_some_and(|c| c > 0.0)
             });
             let id = (1 + g.offset + g.mesh.node).wrapping_mul(0x9e3779);
             let mask = [0, 8, 16].map(|s| (id >> s) as u8);
@@ -2208,7 +2208,9 @@ impl Frame {
                     let proj = clip.map(|v| view.project(v.p));
                     let [pa, pb, pc] = proj;
                     let area = edge(pb - pa, pc - pa);
-                    if area.abs() < 1e-10 || (!g.mesh.double_sided && area * g.winding >= 0.) {
+                    if area.abs() < 1e-10
+                        || (!refracting && !g.mesh.double_sided && area * g.winding >= 0.)
+                    {
                         continue;
                     }
                     let (xmin, xmax) = (
@@ -2477,6 +2479,10 @@ impl Frame {
                                 vcol[2] *= t[2];
                             }
                             if !m.opaque_eval(g.mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front)
+                                || (m.optics(g.mid).is_some()
+                                    && m.surface_alpha_eval(
+                                        g.mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front,
+                                    ) == 0.)
                             {
                                 continue;
                             }
@@ -2524,13 +2530,15 @@ impl Frame {
                 }
                 let rgb = if film.pbr {
                     let mut eb = 0.0;
+                    let mut coverage = 1.;
                     let mut surface = if let Some(m) = paint {
-                        let Some((s, _, edge_b)) =
+                        let Some((s, alpha, edge_b)) =
                             m.surface_eval(mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front)
                         else {
                             continue;
                         };
                         eb = edge_b;
+                        coverage = alpha;
                         s
                     } else {
                         let mut s = Surface::clay();
@@ -2579,18 +2587,50 @@ impl Frame {
                         m.finalize_surface(mid, &g.mat_mod, vcol, eb, &mut surface);
                     }
                     if let (Some(env), Some(hdr)) = (env_ref, sw.hdr.as_deref_mut()) {
-                        hdr[li] = surface.shade(
-                            p,
-                            wn,
-                            eye,
-                            key,
-                            shadow.map_or(1., |s| s.visibility(p, wn)),
-                            style,
-                            view.lights,
-                            local_ref,
-                            local_shadows_ref,
-                            env,
-                        );
+                        let shade = |surface: &Surface| {
+                            surface.shade(
+                                p,
+                                wn,
+                                eye,
+                                key,
+                                shadow.map_or(1., |s| s.visibility(p, wn)),
+                                style,
+                                view.lights,
+                                local_ref,
+                                local_shadows_ref,
+                                env,
+                            )
+                        };
+                        hdr[li] = if let Some(scene) = optical_scene
+                            && let Some(o) = paint.and_then(|m| m.optics(mid))
+                        {
+                            // Unit reflectance reuses the PBR light + environment calculation.
+                            // The optical interface applies its own Fresnel weighting per channel.
+                            let mut mirror = Surface::clay();
+                            mirror.base = [0.; 3];
+                            mirror.rough = surface.rough;
+                            mirror.dielectric = 1.;
+                            mirror.ao = surface.ao;
+                            mirror.glint_cap = surface.glint_cap;
+                            let color = scene.shade(
+                                o,
+                                crate::material::OpticalHit {
+                                    origin: sw.y0 * w + li,
+                                    entering: ct.front,
+                                    p,
+                                    n: wn,
+                                    surface: &surface,
+                                    reflected: shade(&mirror),
+                                    coverage,
+                                },
+                            );
+                            surface.base = [0.; 3];
+                            surface.metal = 0.;
+                            surface.dielectric = ((o.ior - 1.) / (o.ior + 1.)).powi(2);
+                            color
+                        } else {
+                            shade(&surface)
+                        };
                     }
                     let avg_base = (surface.base[0] + surface.base[1] + surface.base[2]) / 3.0;
                     let f0 = surface.dielectric + (avg_base - surface.dielectric) * surface.metal;
@@ -2926,7 +2966,10 @@ fn draw(
         let run_task = |task: ShadowTask<'_>| match task {
             ShadowTask::Dir(map) => {
                 for g in geometry {
-                    if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
+                    if g.paint
+                        .is_some_and(|p| p.is_blend(g.mid) || p.optics(g.mid).is_some())
+                        || g.mat_mod.opacity < 1.0
+                    {
                         continue;
                     }
                     map.caster(&g.positions, g.tris(), g.paint, g.mid);
@@ -2934,8 +2977,9 @@ fn draw(
             }
             ShadowTask::Local(face) => {
                 for g in geometry {
-                    if g.paint.is_some_and(|p| p.is_blend(g.mid) || p.emits(g.mid))
-                        || g.mat_mod.opacity < 1.0
+                    if g.paint.is_some_and(|p| {
+                        p.is_blend(g.mid) || p.emits(g.mid) || p.optics(g.mid).is_some()
+                    }) || g.mat_mod.opacity < 1.0
                     {
                         continue;
                     }
@@ -3004,10 +3048,15 @@ fn draw(
     }
 
     let mut opaque_indices = Vec::with_capacity(geometry.len());
+    let mut glass_indices = Vec::new();
     let mut blended = Vec::new();
     let mut blended_camera: Vec<Option<Vec<V>>> = vec![None; geometry.len()];
     for (index, g) in geometry.iter().enumerate() {
-        if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
+        if g.paint.is_some_and(|p| p.optics(g.mid).is_some()) {
+            if g.mat_mod.opacity > 0. {
+                glass_indices.push(index);
+            }
+        } else if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
             let depth_bias_m = g.paint.map_or(0.0, |p| p.depth_bias_m(g.mid));
             let cam_verts: Vec<V> = g
                 .positions
@@ -3036,7 +3085,26 @@ fn draw(
         radius,
         film,
         shadows.as_ref(),
+        None,
     );
+    if !glass_indices.is_empty() {
+        let scene = (!frame.hdr.is_empty()).then(|| crate::material::OpticalScene {
+            hdr: frame.hdr.clone(),
+            depth: frame.z.clone(),
+            view,
+        });
+        frame.draw_opaque_parallel(
+            geometry,
+            &glass_indices,
+            view,
+            style,
+            ground,
+            radius,
+            film,
+            shadows.as_ref(),
+            scene.as_ref(),
+        );
+    }
 
     blended.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     for (i, (_, index, k)) in blended.into_iter().enumerate() {
@@ -3163,8 +3231,7 @@ pub(crate) fn view_from_camera_spec(
     m: &Model,
     world: &crate::model::World,
     cam_spec: &J,
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     view_name: &str,
     lo: V,
     hi: V,
@@ -3315,9 +3382,14 @@ fn path(out: &Path, name: &str, i: usize) -> R<PathBuf> {
 }
 pub(crate) fn sidecars(j: &J) -> impl Iterator<Item = &str> {
     let sub = &j["ui"]["subtitles"];
-    [&j["probe_json"], &sub["srt_out"], &sub["vtt_out"]]
-        .into_iter()
-        .filter_map(|p| p.s().ok())
+    [
+        &j["probe_json"],
+        &j["facts_out"],
+        &sub["srt_out"],
+        &sub["vtt_out"],
+    ]
+    .into_iter()
+    .filter_map(|p| p.s().ok())
 }
 
 pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
@@ -3403,16 +3475,12 @@ impl Movie {
                 "apad",
                 "-t",
                 &(frames as f64 / fps).to_string(),
-                "-c:a",
-                "aac",
-            ]);
+            ])
+            .args(crate::media::AAC);
         } else {
             cmd.arg("-an");
         }
         cmd.args(["-filter_threads", "1", "-c:v"]).args(codec);
-        if codec[0] == "libx264" {
-            cmd.args(["-tune", "zerolatency"]);
-        }
         let child = cmd
             .args(["-threads", "1", "-pix_fmt", "yuv420p", "-f", "mp4", "-y"])
             .arg(&out.tmp)
@@ -3430,26 +3498,22 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
     let s = j["size"].opt_u(512)?;
     let w = j["width"].opt_u(s)?;
     let h = j["height"].opt_u(s)?;
-    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
-        return fail(&format!(
-            "shot dimensions out of range: got {w}x{h}; width and height must be 1..=8192"
-        ));
-    }
     crate::render_types::dimensions(w, h)?;
     Ok((w, h))
 }
 type FlightTrack = Arc<crate::dynamics::flight_trajectory::InMemoryFlightTrack>;
-#[allow(clippy::type_complexity)]
+type ActorAnchors = (
+    Vec<Option<crate::ext::WorldTransformFn>>,
+    Vec<Option<FlightTrack>>,
+    Option<f64>,
+);
+
 pub(crate) fn prepare_ext_anchors(
     j: &J,
     specs: &[&J],
     labels: &[String],
     fps: f64,
-) -> R<(
-    Vec<Option<crate::ext::WorldTransformFn>>,
-    Vec<Option<FlightTrack>>,
-    Option<f64>,
-)> {
+) -> R<ActorAnchors> {
     initial_anchors(j, specs, labels, fps, true)
 }
 
@@ -3459,11 +3523,7 @@ fn initial_anchors(
     labels: &[String],
     fps: f64,
     binding: bool,
-) -> R<(
-    Vec<Option<crate::ext::WorldTransformFn>>,
-    Vec<Option<FlightTrack>>,
-    Option<f64>,
-)> {
+) -> R<ActorAnchors> {
     let mut anchored: Vec<Option<crate::ext::WorldTransformFn>> = vec![None; labels.len()];
     let mut flights: Vec<Option<FlightTrack>> = vec![None; labels.len()];
     let mut flight_ms = None;
@@ -3515,19 +3575,28 @@ fn initial_anchors(
     Ok((anchored, flights, flight_ms))
 }
 
-pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
-    let declared = crate::film::Declared::of(j);
-    // what the request wrote decides which `auto` parts are open, not what synthesis or a preset adds
-    let auto = crate::film::auto::AutoSwitch::parse(j)?;
-    let preset_filled = crate::film::auto::preset_filled(j)?;
-    // extension scene synthesis runs before anything reads terrain/instances/actors
-    let synthesized = crate::ext::synthesize_scene(j)?;
-    let j = synthesized.as_ref().unwrap_or(j);
-    let preset = j["look_preset"].clone();
-    let mut j = crate::film::apply_look_preset(j)?;
-    if let Some(stage) = auto.stage {
+fn prepare_look(j: &mut Cow<'_, J>, stage: Option<crate::film::auto::StageKind>) -> R<()> {
+    crate::film::fill_look_preset(j)?;
+    if let Some(stage) = stage {
         crate::film::fill(j.to_mut(), &stage.fields());
     }
+    direct::switches(j);
+    Ok(())
+}
+
+pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
+    let mut j = direct::camera(j)?;
+    let declared = crate::film::Declared::of(&j);
+    // what the request wrote decides which `auto` parts are open, not what synthesis or a preset adds
+    let auto = crate::film::auto::AutoSwitch::parse(&j)?;
+    let preset_filled = crate::film::auto::preset_filled(&j)?;
+    // extension scene synthesis runs before anything reads terrain/instances/actors
+    if let Some(scene) = crate::ext::synthesize_scene(&j)? {
+        j = Cow::Owned(scene);
+    }
+    let preset = j["look_preset"].clone();
+    prepare_look(&mut j, auto.stage)?;
+    direct::physical_materials(&mut j)?;
     let j = j.as_ref();
     let expanded = crate::vfx_presets::expand(j, &|p: &Path| load(p))?;
     let (j, vfx_effects) = match &expanded {
@@ -3549,10 +3618,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let device = if j["dry_run"] == J::Bool(true) {
         None
     } else {
-        Some((
-            Renderer::select(j, &scene, &plan)?,
-            plan.codec(j, scene.w, scene.h)?,
-        ))
+        Some((Renderer::select(j, &scene, &plan)?, plan.codec))
     };
     let ext = match &device {
         Some((renderer, _)) => frames::ExtPasses::prepare(j, &scene, &world, renderer)?,
@@ -3566,21 +3632,27 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut tracks = Tracks::open(j, &scene)?;
     let subject = Subject::rig(j, &mut scene)?;
     let lighting = Lighting::parse(j)?;
-    let cameras = Views::shoot(
+    let mut cameras = Views::shoot(
         j,
         &scene,
         &world,
-        rig,
+        (rig, subject),
         &lighting,
-        &subject,
         &mut tracks,
         &vfx.effects.kicks,
+    )?;
+    direct::thin_lens(
+        j,
+        &scene,
+        &mut cameras,
+        device.as_ref().is_some_and(|(r, _)| r.is_gpu()),
     )?;
     if scene.ui.is_some() {
         let all: Vec<usize> = (0..scene.actors.len()).collect();
         let boxes = sensors::screen_boxes(&scene, &world, &cameras.views, &all)?;
         if let Some(ui) = scene.ui.as_mut() {
             ui.place(world.start..=world.end, &boxes);
+            ui.check_samples()?;
         }
     }
     let ui_report = |m: &crate::ui::UiMeasure, dry: bool| {
@@ -3593,10 +3665,16 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .s()
         .ok()
         .map(|p| world.write_trajectory(p, &scene, &cameras.views))
-        .transpose()?;
+        .transpose()?
+        .flatten();
     let Some((mut renderer, codec)) = device else {
         let wants_report = matches!(j["frames_report"], J::Bool(true) | J::Obj(_));
-        if trajectory.is_none() && !wants_report && j["ui"]["report"] == J::Null {
+        if j["trajectory_out"] == J::Null
+            && !wants_report
+            && j["applied"] != J::Bool(true)
+            && j["ui"]["report"] == J::Null
+            && j["ui"]["measure"]["all"] != J::Bool(true)
+        {
             return fail("a shot dry run evaluates only with trajectory_out or frames_report");
         }
         let frames_report = if wants_report {
@@ -3611,13 +3689,17 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if let Some(file) = trajectory {
             preview["trajectory_out"] = st(&file.path.to_string_lossy());
             file.publish()?;
+        } else if j["trajectory_out"] != J::Null {
+            preview["trajectory_out"] = j["trajectory_out"].clone();
+            preview["trajectory_reused"] = J::Bool(true);
         }
         report::solve_reports(&scene, &world, &mut preview)?;
         if let Some(auto) = report::auto(&scene, &cameras) {
             preview["auto"] = auto;
         }
+        report::applied(j, &scene, &cameras, &mut preview, 1.);
         if let Some(u) = ui_report(&crate::ui::UiMeasure::default(), true) {
-            preview["ui"] = u;
+            preview["ui"] = facts::reply(j, u);
         }
         if let Some(t) = vfx_effects {
             preview["vfx_effects"] = t;
@@ -3631,6 +3713,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if let Some(file) = trajectory {
         track_files.result["trajectory_out"] = st(&file.path.to_string_lossy());
         track_files.sealed.push(file);
+    } else if j["trajectory_out"] != J::Null {
+        track_files.result["trajectory_out"] = j["trajectory_out"].clone();
+        track_files.result["trajectory_reused"] = J::Bool(true);
     }
     if let Some(ui) = &scene.ui {
         track_files.sealed.extend(ui.write_sidecars()?);
@@ -3663,6 +3748,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &world_files.result,
     )?;
     // clip-event rows; the server replaces them with its table when the request named marks
+    report::applied(j, &scene, &cameras, &mut result, rendered.exposure_gain);
     let pairs: Vec<(&Model, &crate::shot_beats::Timeline)> = scene
         .actors
         .iter()
@@ -3673,8 +3759,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if let Some(m) = marks {
         result["marks"] = m;
     }
-    if let Some(u) = ui_report(&rendered.ui.unwrap_or_default(), false) {
-        result["ui"] = u;
+    if let Some(u) = rendered.ui {
+        let key = if scene.ui.is_some() { "ui" } else { "facts" };
+        result[key] = facts::reply(j, u);
     }
     if let Some(t) = vfx_effects {
         result["vfx_effects"] = t;
@@ -4330,6 +4417,7 @@ fn prepare_gpu_frame(
     let local_lights = local
         .iter()
         .map(|l| crate::gpu::GpuLocalLightConfig {
+            ies: l.ies,
             pos: (l.pos() - origin).a().map(|v| v as f32),
             color: l.color().a().map(|v| v as f32),
             intensity: l.intensity() as f32,
@@ -4846,6 +4934,15 @@ fn prepare_gpu_frame(
 
     Ok((
         crate::gpu::GpuFrameInput {
+            screen_roots: if screen.is_empty() {
+                vec![]
+            } else {
+                ext_actors
+                    .iter()
+                    .take(64)
+                    .map(|(_, m)| m.1.a().map(|x| x as f32))
+                    .collect()
+            },
             frame: f,
             time: vfx_t as f32,
             combustion_tick: film.combustion.and_then(|c| c.tick(vfx_t)),

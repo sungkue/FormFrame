@@ -287,13 +287,7 @@ impl Drop for Video {
     }
 }
 pub fn exposure(j: &J, clip: Image, fps: f64) -> R<(Image, usize)> {
-    let mut ds = if let Ok(p) = j["views2d"].s() {
-        crate::landmarks::read(Path::new(p), j)?
-    } else {
-        j["views2d"].clone()
-    };
-    let mut bounds = None;
-    if j["cameras"] != J::Null {
+    let (ds, bounds) = if j["cameras"] != J::Null {
         let cams = crate::input_doc(j, "cameras")?;
         let panel = if let Some(name) = j["panel"].s().ok().filter(|s| *s != "full") {
             crate::stages::panel(&cams, name)?
@@ -302,22 +296,13 @@ pub fn exposure(j: &J, clip: Image, fps: f64) -> R<(Image, usize)> {
         } else {
             return fail("select a camera panel for video exposure");
         };
-        bounds = Some([panel["x0"].opt_u(0)?, panel["w"].u()?]);
-        if ds["joints"] == J::Null {
-            let name = panel["name"].s()?;
-            let source = &ds[name];
-            ds = if let Ok(path) = source.s() {
-                let base = j["views2d"]
-                    .s()
-                    .ok()
-                    .and_then(|p| Path::new(p).parent())
-                    .unwrap_or(Path::new(""));
-                crate::landmarks::read(&base.join(path), j)?
-            } else {
-                source.clone()
-            };
-        }
-    }
+        (
+            crate::landmarks::video_track(j, panel["name"].s().ok())?,
+            Some([panel["x0"].opt_u(0)?, panel["w"].u()?]),
+        )
+    } else {
+        (crate::landmarks::video_track(j, None)?, None)
+    };
     let mut v = Video::open_panel(j, clip.w, fps, bounds)?;
     let joints = ds["joints"].obj()?;
     let names = if j["video_joints"] == J::Null {

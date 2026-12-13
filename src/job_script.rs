@@ -441,10 +441,8 @@ fn lex(source: &str, first_line: usize) -> Res<Vec<(Tok, usize)>> {
                         );
                     }
                 }
-                Sym::RParen | Sym::RBrack | Sym::RBrace => {
-                    if open.pop().is_none() {
-                        return fail_at(line, format!("unexpected closing '{text}'"));
-                    }
+                Sym::RParen | Sym::RBrack | Sym::RBrace if open.pop().is_none() => {
+                    return fail_at(line, format!("unexpected closing '{text}'"));
                 }
                 _ => {}
             }
@@ -512,6 +510,8 @@ struct Expr {
     line: usize,
     kind: X,
 }
+type KeywordArgs = Vec<(String, Expr)>;
+
 enum X {
     Lit(Value),
     FStr(Vec<FPiece>),
@@ -527,7 +527,7 @@ enum X {
     Unary(UnOp, Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
-    Call(String, Vec<Expr>, Vec<(String, Expr)>),
+    Call(String, Vec<Expr>, KeywordArgs),
     Index(Box<Expr>, Box<Expr>),
 }
 
@@ -795,7 +795,7 @@ impl AstParser {
         };
         Ok(Stmt { line, kind })
     }
-    fn call_args(&mut self) -> Res<(Vec<Expr>, Vec<(String, Expr)>)> {
+    fn call_args(&mut self) -> Res<(Vec<Expr>, KeywordArgs)> {
         let (mut args, mut kwargs) = (vec![], vec![]);
         while !self.sym(Sym::RParen) {
             if let (Tok::Name(n), Some(Tok::Sym(Sym::Assign))) = (self.peek().clone(), self.peek2())

@@ -11,14 +11,20 @@ pub(crate) fn look_presets() -> &'static J {
 }
 
 pub fn apply_look_preset(j: &J) -> R<Cow<'_, J>> {
+    let mut out = Cow::Borrowed(j);
+    fill_look_preset(&mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn fill_look_preset(j: &mut Cow<'_, J>) -> R<()> {
     if j["look_preset"] == J::Null {
-        return Ok(Cow::Borrowed(j));
+        return Ok(());
     }
     let preset = &look_presets()[j["look_preset"].s()?];
     if *preset == J::Null {
         return fail("unknown look_preset; check tool describe");
     }
-    let mut out = j.clone();
+    let out = j.to_mut();
     out["look_preset"] = J::Null;
     let groups: &[&str] = if out["op"].s().ok() == Some("shot") {
         &["defaults", "shot_defaults"]
@@ -36,7 +42,7 @@ pub fn apply_look_preset(j: &J) -> R<Cow<'_, J>> {
             }
         }
     }
-    Ok(Cow::Owned(out))
+    Ok(())
 }
 
 /// The job's value wins: objects merge key by key, a null slot takes the preset value, and anything

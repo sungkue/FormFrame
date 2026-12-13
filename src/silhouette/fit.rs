@@ -89,6 +89,12 @@ pub(super) fn proxy(mesh: &Mesh, target: usize) -> Mesh {
 pub fn fit(m: &Model, j: &J) -> R<J> {
     let direct = j["from_video"] == J::Bool(true)
         || (j["from_video"] == J::Null && j["source_clip"] == J::Null);
+    let use_pts = j["use_video_pts"] == J::Bool(true);
+    if use_pts && !direct {
+        return fail("use_video_pts requires from_video mode");
+    }
+    let mut key_times = None;
+    let mut timing = None;
     let inferred;
     let source = if direct && j["init_clip"] != J::Null {
         j["init_clip"].s()?
@@ -121,6 +127,30 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
                 pts.len()
             ));
         }
+        let mut worst = (0., a);
+        let mut last = 0.;
+        let mut keys = use_pts.then(|| Vec::with_capacity(b - a + 1));
+        for (i, &t) in pts[a..=b].iter().enumerate() {
+            let rel = t - pts[a];
+            let key = if use_pts { rel } else { i as f64 / fps } as f32;
+            if let Some(keys) = &mut keys {
+                keys.push(key);
+            }
+            last = key as f64;
+            let delta = (last - rel).abs();
+            if delta > worst.0 {
+                worst = (delta, a + i);
+            }
+        }
+        timing = Some(obj([
+            ("basis", st(if use_pts { "video_pts" } else { "fps" })),
+            ("source_start_s", J::Num(pts[a])),
+            ("source_span_s", J::Num(pts[b] - pts[a])),
+            ("key_span_s", J::Num(last)),
+            ("max_abs_delta_s", J::Num(worst.0)),
+            ("worst_source_frame", num(worst.1)),
+        ]));
+        key_times = keys;
         spec["source_frames"] = arr((a..=b).map(num));
         if spec["shadow_suppress"] == J::Null {
             spec["shadow_suppress"] = J::Bool(true)
@@ -651,10 +681,10 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         shift_after.push(d);
         fitted_worlds.push(w);
     }
-    export_animation(
+    export_animation_timed(
         m,
         j["clip"].s()?,
-        fps,
+        (fps, key_times.as_deref()),
         &poses,
         false,
         Path::new(j["output"].s()?),
@@ -708,6 +738,9 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         ),
         ("per_frame_iou", arr(after.into_iter().map(J::Num))),
     ]);
+    if let Some(timing) = timing {
+        result["timing"] = timing;
+    }
     if let Some(target) = iou_target {
         result["iou_target_pct"] = J::Num(target);
         result["target_reached"] = J::Bool(mean_after >= target);

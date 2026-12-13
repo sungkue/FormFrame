@@ -116,9 +116,11 @@ enum SourceLen {
     File(String),
 }
 
+type Marks = Vec<(String, f64)>;
+
 /// An events source, inline or the path of a JSON file. A marks table (a shot's `result.marks`)
 /// becomes `{name, video_s}` rows and also comes back as its (name, video_s) rows.
-fn events_doc(source: &J, field: &str) -> R<(J, Option<Vec<(String, f64)>>)> {
+fn events_doc(source: &J, field: &str) -> R<(J, Option<Marks>)> {
     let doc = match source {
         J::Str(path) => crate::read_config(Path::new(path))?,
         _ => source.clone(),
@@ -268,7 +270,7 @@ struct Graph {
     sources: Vec<Source>,
     /// Rows of the clips' marks tables inside the clip trims, in output seconds, in edit order;
     /// None when no clip gave a marks table.
-    marks: Option<Vec<(String, f64)>>,
+    marks: Option<Marks>,
 }
 impl Graph {
     fn build(j: &J, media: &[J], w: usize, h: usize, fps: f64) -> R<Self> {
@@ -744,7 +746,8 @@ pub fn execute(j: &J) -> R<J> {
             .arg(&script.tmp)
             .args(["-map", &format!("[{}]", graph.video)]);
         if let Some(label) = &graph.audio {
-            cmd.args(["-map", &format!("[{label}]"), "-c:a", "aac"]);
+            cmd.args(["-map", &format!("[{label}]")])
+                .args(crate::media::AAC);
         } else {
             cmd.arg("-an");
         }
@@ -777,8 +780,10 @@ pub fn execute(j: &J) -> R<J> {
             }
             let samples: Vec<f32> = res
                 .stdout
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
                 .collect();
             audio_meter = crate::sound::meter::measure(&samples, 2, 48000);
         }

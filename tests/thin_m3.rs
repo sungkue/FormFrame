@@ -79,6 +79,34 @@ fn write_skinned_box(path: &Path) {
 }
 
 #[test]
+fn uv_only_retopology_keeps_authored_normals_at_each_corner() {
+    let tmp = TempDir::new("thin_m3_uv_normals");
+    let src = tmp.path().join("box.glb");
+    let dst = tmp.path().join("atlas.glb");
+    write_skinned_box(&src);
+    ok(
+        &[],
+        &format!(
+            r#"{{"op":"retopo","model":"{}","output":"{}","ratio":1,"unwrap_uv":true,"smooth_iters":0,"purify_slivers":false}}"#,
+            esc_path(&src),
+            esc_path(&dst)
+        ),
+    );
+    let corners = |path: &Path| {
+        let model = formframe::Model::load(path).unwrap();
+        let mesh = &model.meshes[0];
+        mesh.triangles
+            .iter()
+            .flatten()
+            .map(|&i| (mesh.verts[i].a(), mesh.normals[i].a()))
+            .collect::<Vec<_>>()
+    };
+    let expected = corners(&src);
+    assert_eq!(expected.len(), 36);
+    assert_eq!(corners(&dst), expected);
+}
+
+#[test]
 fn bake_size_past_the_old_cap_plans_and_only_memory_refuses_a_size() {
     let tmp = TempDir::new("thin_m3_bake_size");
     let dir = tmp.path();

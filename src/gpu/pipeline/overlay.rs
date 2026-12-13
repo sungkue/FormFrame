@@ -333,8 +333,8 @@ fn needs_full(q: &GpuVfxQuad) -> bool {
 }
 
 /// 9. VFX Quads Pass: one vertex buffer per frame and one draw per run of quads with the same
-/// texture (and, on `measure` frames, the same emitter), in quad order, so every target sees the
-/// primitives of a draw per quad. Returns each `measure` run's `GL_SAMPLES_PASSED` query and emitter.
+///    texture (and, on `measure` frames, the same emitter), in quad order, so every target sees the
+///    primitives of a draw per quad. Returns each `measure` run's `GL_SAMPLES_PASSED` query and emitter.
 pub(super) fn vfx_pass(
     f: &FrameCtx,
     progs: &mut Programs,

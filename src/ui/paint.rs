@@ -334,7 +334,7 @@ fn over_white(px: &mut [u8], a: f32) {
 /// Contrast ratios in 64 bins over ln(ratio) / ln(21), with the sum per bin.
 #[derive(Clone)]
 pub(super) struct Hist {
-    n: [u32; 64],
+    n: [u64; 64],
     s: [f64; 64],
 }
 impl Default for Hist {
@@ -359,11 +359,11 @@ impl Hist {
     }
     /// 10th percentile: the mean ratio of the bin that holds it; None when nothing was measured.
     pub(super) fn p10(&self) -> Option<f64> {
-        let total: u64 = self.n.iter().map(|&n| n as u64).sum();
+        let total: u64 = self.n.iter().sum();
         let want = (total as f64 * 0.1).ceil().max(1.) as u64;
         let mut seen = 0u64;
         (0..64).find_map(|b| {
-            seen += self.n[b] as u64;
+            seen += self.n[b];
             (seen >= want && self.n[b] > 0).then(|| self.s[b] / self.n[b] as f64)
         })
     }
@@ -465,7 +465,7 @@ impl Layer {
 /// Full-frame colour at alpha `a` (white on the alpha image).
 pub(super) fn backdrop(img: &mut Image, c: [u8; 3], a: f32, target: Target) {
     let c = if target == Target::Alpha { [255; 3] } else { c };
-    for px in img.rgb.chunks_exact_mut(3) {
+    for px in img.rgb.as_chunks_mut::<3>().0 {
         for k in 0..3 {
             px[k] = (c[k] as f32 * a + px[k] as f32 * (1. - a)).round() as u8;
         }

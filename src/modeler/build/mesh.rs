@@ -6,10 +6,13 @@ use super::super::types::{Dir, RawMesh, ShapeSpec};
 use super::orient_from_y;
 use crate::{R, V};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
+mod relief;
+pub(crate) use relief::extrude_layer;
 
 pub fn build_analytic_shape(shape: &ShapeSpec) -> R<RawMesh> {
     Ok(match shape {
         ShapeSpec::Socket => RawMesh::default(),
+        ShapeSpec::Relief(mesh) => (**mesh).clone(),
         ShapeSpec::Box { size, bevel, segs } => box_mesh(*size, *bevel, *segs),
         ShapeSpec::Sphere {
             r,

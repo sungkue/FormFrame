@@ -1908,6 +1908,7 @@ impl Effects {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         j: &J,
+        (labels, impacts): (&[String], &[J]),
         start: usize,
         end: usize,
         fps: f64,
@@ -1943,7 +1944,7 @@ impl Effects {
         let mut particle_model_map: std::collections::BTreeMap<String, (usize, V)> =
             std::collections::BTreeMap::new();
         let mut textures = std::collections::BTreeMap::new();
-        let limit = j["texture_max"].opt_u(crate::material::TEXTURE_MAX)?;
+        let limit = crate::material::texture_cap(j)?;
         for c in j["vfx_trails"]
             .list()?
             .iter()
@@ -2775,23 +2776,57 @@ impl Effects {
                 continue;
             }
             let bursts: Vec<(f64, Option<V>, u32)> = if has_trig {
-                let res = evaluate_trigger(
-                    &e["trigger"],
-                    &path,
-                    attached.as_ref().map_or(0, |a| a.actor),
-                    attached.as_ref().and_then(|a| a.bone),
-                    // the trigger samples bones with offsets in bone axes
-                    attached
-                        .as_ref()
-                        .filter(|a| matches!(a.space, crate::bind::Space::Bone))
-                        .map_or(V::default(), |a| a.offset),
-                    end,
-                    fps,
-                    clock,
-                    &resolve,
-                    &sample_world,
-                    &auto_bones,
-                )?;
+                let res = if e["trigger"]["kind"].s()? == "on_impact" {
+                    let filter = &e["trigger"]["actor"];
+                    let mut events = Vec::new();
+                    let actor = if *filter == J::Null {
+                        None
+                    } else {
+                        Some(
+                            labels
+                                .get(filter.u()?)
+                                .ok_or_else(|| format!("{path}.trigger.actor out of range"))?,
+                        )
+                    };
+                    for impact in impacts {
+                        if let Some(label) = actor
+                            && impact["actor"].s()? != label
+                            && impact["other"].s()? != label
+                        {
+                            continue;
+                        }
+                        events.push(TriggerEvent {
+                            frame: impact["frame"].u()?,
+                            vfx_t: impact["time_s"].f()?,
+                            pos: Some(V::from(impact["pos"].numbers()?)),
+                            bone: None,
+                        });
+                    }
+                    ResolvedTrigger {
+                        kind: "on_impact",
+                        active_frames: vec![],
+                        events,
+                        measured: vec![],
+                    }
+                } else {
+                    evaluate_trigger(
+                        &e["trigger"],
+                        &path,
+                        attached.as_ref().map_or(0, |a| a.actor),
+                        attached.as_ref().and_then(|a| a.bone),
+                        // the trigger samples bones with offsets in bone axes
+                        attached
+                            .as_ref()
+                            .filter(|a| matches!(a.space, crate::bind::Space::Bone))
+                            .map_or(V::default(), |a| a.offset),
+                        end,
+                        fps,
+                        clock,
+                        &resolve,
+                        &sample_world,
+                        &auto_bones,
+                    )?
+                };
                 let fired_frames: Vec<usize> = res.events.iter().map(|ev| ev.frame).collect();
                 fx.trigger_records.push(TriggerRecord {
                     source: "vfx_particle",
@@ -3252,7 +3287,6 @@ impl Effects {
                         &auto_bones,
                     )?;
                     fx.kicks.extend(res.events.iter().map(|ev| Kick {
-                        shake: k,
                         t_world: ev.vfx_t,
                         curve,
                     }));
@@ -3274,11 +3308,7 @@ impl Effects {
                         }
                         t => t.f().map_err(|e| format!("{path}.t: {e}"))?,
                     };
-                    fx.kicks.push(Kick {
-                        shake: k,
-                        t_world,
-                        curve,
-                    });
+                    fx.kicks.push(Kick { t_world, curve });
                 }
             }
         }
@@ -4207,10 +4237,6 @@ impl<'a> Sprite<'a> {
     pub fn emitter(self) -> usize {
         self.emitter as usize
     }
-    /// True when `shade` reads its `PixelLight` (`shading: "lit"`).
-    pub fn lit(self) -> bool {
-        self.extra.lit.is_some()
-    }
     pub fn coplanar(self) -> bool {
         self.profile == Profile::Decal
     }
@@ -4221,7 +4247,7 @@ impl<'a> Sprite<'a> {
         self.paint.add
     }
     /// Source color, source weight and destination transmission (including the alpha rim);
-    /// `light` is read only when `lit()`. Order as in `vfx_fs`: tail fade, texture, crack colour,
+    /// `light` is read only for lit sprites. Order as in `vfx_fs`: tail fade, texture, crack colour,
     /// lighting, emission, kind field, noise, crack coverage, rim, premul.
     pub fn shade(self, local_u: f64, v: f64, light: &PixelLight) -> (V, f64, f64) {
         let opacity = (self.alpha[0] + (self.alpha[1] - self.alpha[0]) * local_u)
@@ -4766,6 +4792,7 @@ mod tests {
             let mut budget = 16 << 20;
             Effects::new(
                 &parse(json_str.as_bytes())?,
+                (&[], &[]),
                 0,
                 10,
                 30.,
@@ -4823,6 +4850,7 @@ mod tests {
         let mut budget = 64 << 20;
         let mut fx = Effects::new(
             &parse(json.as_bytes())?,
+            (&[], &[]),
             0,
             30,
             30.,
@@ -4915,6 +4943,7 @@ mod tests {
             let mut budget = 64 << 20;
             let mut fx = Effects::new(
                 &parse(json.as_bytes())?,
+                (&[], &[]),
                 start,
                 end,
                 30.,
@@ -4953,6 +4982,7 @@ mod tests {
             let mut budget = 64 << 20;
             let mut fx = Effects::new(
                 &parse(json.as_bytes())?,
+                (&[], &[]),
                 0,
                 30,
                 30.,

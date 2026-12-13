@@ -1,6 +1,6 @@
 //! The link to the picture: shot trajectories, events and VFX trigger frames in; source geometry
 //! relative to the camera of the active shot out (distance, delay, air, pan, Doppler, breaks).
-use super::{CTL, Notes, Sig, Signal, dsp, fnum, opt, vec3};
+use super::{CTL, Notes, Ramp, Sig, Signal, dsp, fnum, from_db, opt, vec3};
 use crate::{R, fail, json::*, math::V};
 use std::{f64::consts::FRAC_PI_2, path::Path};
 
@@ -23,6 +23,65 @@ pub(super) struct Space {
     pub(super) c: f64,
     pan_scale: f64,
     xfade_s: f64,
+    occluders: Vec<Occluder>,
+}
+
+struct Occluder {
+    bounds: (V, V),
+    loss_db: f64,
+    lowpass_hz: f64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Hit {
+    boxes: usize,
+    loss_db: f64,
+    hz: Option<f64>,
+}
+
+#[derive(Default)]
+pub(super) struct OcclusionMeter {
+    tested: usize,
+    blocked: usize,
+    missing: usize,
+    first: Option<usize>,
+    last: Option<usize>,
+    peak: Hit,
+}
+
+impl OcclusionMeter {
+    pub(super) fn row(&self, id: &str) -> J {
+        arr([
+            st(id),
+            num(self.tested),
+            num(self.blocked),
+            num(self.missing),
+            self.first.map_or(J::Null, num),
+            self.last.map_or(J::Null, num),
+            num(self.peak.boxes),
+            J::Num(self.peak.loss_db),
+            self.peak.hz.map_or(J::Null, J::Num),
+        ])
+    }
+
+    fn observe(&mut self, hit: Option<Hit>, sample: usize) {
+        let Some(h) = hit else {
+            self.missing += 1;
+            return;
+        };
+        self.tested += 1;
+        if h.boxes == 0 {
+            return;
+        }
+        self.blocked += 1;
+        self.first = Some(self.first.map_or(sample, |a| a.min(sample)));
+        self.last = Some(self.last.map_or(sample, |a| a.max(sample)));
+        self.peak.boxes = self.peak.boxes.max(h.boxes);
+        self.peak.loss_db = self.peak.loss_db.max(h.loss_db);
+        if let Some(hz) = h.hz {
+            self.peak.hz = Some(self.peak.hz.map_or(hz, |a| a.min(hz)));
+        }
+    }
 }
 
 /// A source spatialised once: constant delay, gain, air low-pass and pan.
@@ -33,6 +92,7 @@ pub(super) struct Fixed {
     gain: f64,
     air_hz: Option<f64>,
     pan: f64,
+    hit: Hit,
 }
 
 pub(super) enum Place {
@@ -43,7 +103,35 @@ pub(super) enum Place {
 }
 
 impl Space {
-    pub(super) fn parse(v: &J, at: &str) -> R<Self> {
+    pub(super) fn parse(v: &J, at: &str, sr: f64) -> R<Self> {
+        let boxes = v["occluders"].list()?;
+        if boxes.len() > 64 {
+            return fail(&format!("{at}.occluders: at most 64 boxes"));
+        }
+        let mut occluders = Vec::with_capacity(boxes.len());
+        for (i, b) in boxes.iter().enumerate() {
+            let path = format!("{at}.occluders[{i}]");
+            let lo = vec3(&b["min"], &format!("{path}.min"))?;
+            let hi = vec3(&b["max"], &format!("{path}.max"))?;
+            if (0..3).any(|k| lo.a()[k] >= hi.a()[k]) {
+                return fail(&format!("{path}: min must be below max on all axes"));
+            }
+            let loss_db = opt(&b["loss_db"], &format!("{path}.loss_db"), 12.)?;
+            let lowpass_hz = opt(&b["lowpass_hz"], &format!("{path}.lowpass_hz"), 1500.)?;
+            if !(0. ..=120.).contains(&loss_db) {
+                return fail(&format!("{path}.loss_db: expected 0..120"));
+            }
+            if lowpass_hz != 0. && !(1. ..=0.45 * sr).contains(&lowpass_hz) {
+                return fail(&format!(
+                    "{path}.lowpass_hz: expected 0 or 1..0.45 * sample_rate"
+                ));
+            }
+            occluders.push(Occluder {
+                bounds: (lo, hi),
+                loss_db,
+                lowpass_hz,
+            });
+        }
         let f = |k: &str, d: f64| opt(&v[k], &format!("{at}.{k}"), d);
         let delay = match v["delay"].s().unwrap_or("full") {
             "full" => Delay::Full,
@@ -69,11 +157,33 @@ impl Space {
             c: f("speed_of_sound_mps", 343.)?,
             pan_scale: f("pan_scale", 1.)?,
             xfade_s: f("cut_xfade_s", 0.01)?,
+            occluders,
         })
     }
 
+    pub(super) fn has_occluders(&self) -> bool {
+        !self.occluders.is_empty()
+    }
+
+    fn trace(&self, listener: V, source: V) -> Hit {
+        let mut h = Hit::default();
+        if !self.has_occluders() || (source - listener).len() == 0. {
+            return h;
+        }
+        for b in &self.occluders {
+            if crate::modeler::spec::route::hits(listener, source, &b.bounds) {
+                h.boxes += 1;
+                h.loss_db += b.loss_db;
+                if b.lowpass_hz > 0. {
+                    h.hz = Some(h.hz.map_or(b.lowpass_hz, |v| v.min(b.lowpass_hz)));
+                }
+            }
+        }
+        h
+    }
+
     /// Constant spatialisation of a source `dist` metres away at camera-space pan `pan`.
-    fn fixed(&self, dist: f64, pan: f64) -> Fixed {
+    fn fixed(&self, dist: f64, pan: f64, hit: Hit) -> Fixed {
         Fixed {
             // a constant delay keeps no Doppler; `doppler` subtracts it
             tau: if self.delay == Delay::Full {
@@ -85,6 +195,7 @@ impl Space {
             gain: self.gain(dist),
             air_hz: self.air(dist),
             pan: pan * self.pan_scale,
+            hit,
         }
     }
 
@@ -104,11 +215,16 @@ impl Space {
             self.azimuth_deg.to_radians(),
             self.elevation_deg.to_radians(),
         );
-        Some(self.fixed(d, (az.sin() * el.cos()).atan2(az.cos() * el.cos()).sin()))
+        let dir = V(az.sin() * el.cos(), el.sin(), az.cos() * el.cos());
+        Some(self.fixed(
+            d,
+            dir.0.atan2(dir.2).sin(),
+            self.trace(V::default(), dir * d),
+        ))
     }
 
     pub(super) fn place(&self, g: &Geo) -> Fixed {
-        self.fixed(g.dist, g.pan)
+        self.fixed(g.dist, g.pan, self.trace(g.listener, g.source))
     }
 }
 
@@ -234,6 +350,7 @@ impl Traj {
 
 /// One row of `events`, `vfx_triggers` or a mark export, on the sound timeline.
 pub(super) struct Event {
+    pub(super) impact: Option<(String, f64)>,
     pub(super) name: String,
     pub(super) kind: Option<String>,
     pub(super) t: f64,
@@ -261,6 +378,8 @@ fn doc(v: &J, at: &str) -> R<J> {
 
 /// Listener-relative geometry of a source.
 pub(super) struct Geo {
+    listener: V,
+    source: V,
     pub(super) dist: f64,
     pub(super) tau: f64,
     pan: f64,
@@ -289,6 +408,8 @@ fn geo(tr: &Traj, shot: usize, src: (V, Option<V>, f64), t: f64, tau: f64) -> Ge
     let d = p - lp;
     let dir = d.unit();
     Geo {
+        listener: lp,
+        source: p,
         dist: d.len(),
         tau,
         pan: dir.dot(right).atan2(dir.dot(fwd)).sin(),
@@ -371,6 +492,18 @@ impl Scene {
                     continue;
                 };
                 sc.events.push(Event {
+                    impact: if e["kind"].s().ok() == Some("impact") && e["impulse_ns"] != J::Null {
+                        let impulse = f("impulse_ns")?;
+                        if impulse < 0. {
+                            return fail("negative impulse_ns");
+                        }
+                        Some((
+                            e["impact_preset"].s().unwrap_or("impact").to_owned(),
+                            impulse,
+                        ))
+                    } else {
+                        None
+                    },
                     name: name.into(),
                     kind: e["kind"].s().ok().map(str::to_owned),
                     t: offset + t,
@@ -389,6 +522,7 @@ impl Scene {
             if table {
                 for (name, t) in crate::bind::table_rows(&evs, &format!("{at}.events"))? {
                     sc.events.push(Event {
+                        impact: None,
                         name,
                         kind: None,
                         t: offset + t,
@@ -413,6 +547,7 @@ impl Scene {
                         - need(start, "start_frame", &row)?)
                         / need(fps, "fps", &row)?;
                     sc.events.push(Event {
+                        impact: None,
                         name: format!("vfx.{i}"),
                         kind: kind.clone(),
                         t: offset + t,
@@ -611,12 +746,58 @@ enum Kind<'a> {
     },
 }
 
+struct Occlusion {
+    hit: Option<Hit>,
+    gain: Ramp,
+    wet: Ramp,
+    filters: [dsp::OnePole; 2],
+}
+
+impl Occlusion {
+    fn new(hit: Option<Hit>, sr: f64) -> Self {
+        let mut oc = Self {
+            hit: None,
+            gain: Ramp::new(f64::NAN),
+            wet: Ramp::new(f64::NAN),
+            filters: Default::default(),
+        };
+        oc.target(hit, sr);
+        oc
+    }
+
+    fn target(&mut self, hit: Option<Hit>, sr: f64) {
+        let h = hit.unwrap_or_default();
+        if hit != self.hit
+            && let Some(hz) = h.hz
+        {
+            for f in &mut self.filters {
+                f.set(hz, sr);
+            }
+        }
+        self.hit = hit;
+        self.gain.to(from_db(-h.loss_db));
+        self.wet.to(if h.hz.is_some() { 1. } else { 0. });
+    }
+
+    fn apply(&mut self, samples: &mut [f64]) {
+        let gain = self.gain.next();
+        let wet = self.wet.next();
+        for (f, x) in self.filters.iter_mut().zip(samples) {
+            if wet > 0. {
+                *x += wet * (f.lp(*x) - *x);
+            }
+            *x *= gain;
+        }
+    }
+}
+
 /// Per-voice spatial stage: propagation delay (Doppler), air low-pass, distance gain, pan.
 pub(super) struct Ear<'a> {
     kind: Kind<'a>,
     space: &'a Space,
     air: Vec<dsp::OnePole>,
     air_on: bool,
+    occlusion: Option<Box<Occlusion>>,
     gain: f64,
     dgain: f64,
     /// geometric pan x `pan_scale` for the current control block
@@ -638,13 +819,16 @@ impl<'a> Ear<'a> {
             space,
             air: (0..ch).map(|_| dsp::OnePole::default()).collect(),
             air_on: false,
+            occlusion: None,
             gain: 1.,
             dgain: 0.,
             pan: 0.,
             sr,
         };
+        let mut hit = None;
         match (place, follow) {
             (Place::Fixed(f), _) => {
+                hit = Some(f.hit);
                 ear.set_air(f.air_hz);
                 ear.gain = f.gain;
                 ear.pan = f.pan;
@@ -659,6 +843,7 @@ impl<'a> Ear<'a> {
                 };
                 let (mut d, mut gain) = (0., 0.);
                 if let Some(g) = scene.heard(&path.label, 0., space.c) {
+                    hit = Some(space.trace(g.listener, g.source));
                     d = path.applied(0, g.tau) * sr;
                     gain = space.gain(g.dist);
                     ear.set_air(space.air(g.dist));
@@ -677,7 +862,16 @@ impl<'a> Ear<'a> {
             }
             _ => {}
         }
+        if space.has_occluders() {
+            ear.occlusion = Some(Box::new(Occlusion::new(hit, sr)));
+        }
         ear
+    }
+
+    pub(super) fn measure(&self, meter: &mut OcclusionMeter, sample: usize) {
+        if let Some(oc) = &self.occlusion {
+            meter.observe(oc.hit, sample);
+        }
     }
 
     fn set_air(&mut self, hz: Option<f64>) {
@@ -721,6 +915,9 @@ impl<'a> Ear<'a> {
                 sig[s as usize] = None;
             }
             self.dgain = -self.gain / n;
+            if let Some(oc) = &mut self.occlusion {
+                oc.target(None, sr);
+            }
             return;
         };
         g.signals(sig);
@@ -735,6 +932,9 @@ impl<'a> Ear<'a> {
         let air = self.space.air(g.dist);
         self.dgain = (self.space.gain(g.dist) - self.gain) / n;
         self.pan = g.pan * self.space.pan_scale;
+        if let Some(oc) = &mut self.occlusion {
+            oc.target(Some(self.space.trace(g.listener, g.source)), sr);
+        }
         self.set_air(air);
     }
 
@@ -773,6 +973,10 @@ impl<'a> Ear<'a> {
             }
         }
         let send = if ch == 2 { 0.5 * (y[0] + y[1]) } else { y[0] };
+        // The diffuse reverb tap remains independent of direct-path obstructions.
+        if let Some(oc) = &mut self.occlusion {
+            oc.apply(&mut y[..ch]);
+        }
         let g = self.gain;
         self.gain += self.dgain;
         ([y[0] * g, y[1] * g], send)

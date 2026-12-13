@@ -4,13 +4,7 @@ use crate::{
     json::*,
     ops::CamerasOut,
 };
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::Path,
-    sync::{Mutex, OnceLock},
-};
+use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::Mutex};
 mod mograph;
 pub(crate) mod sha256;
 use sha256::{Hash, file_hashes, hash_file};
@@ -81,17 +75,17 @@ fn substitute(j: &mut J, done: &Done, dry: bool) -> R<()> {
     }
     Ok(())
 }
-fn digest(job: &J) -> R<String> {
-    static ENGINE: OnceLock<String> = OnceLock::new();
+pub(crate) fn digest(job: &J) -> R<String> {
+    static ENGINE: Mutex<Option<String>> = Mutex::new(None);
     let mut hash = Hash::new()?;
-    let engine = if let Some(s) = ENGINE.get() {
-        s.clone()
-    } else {
-        let s = hash_file(&std::env::current_exe()?)?;
-        let _ = ENGINE.set(s.clone());
-        s
-    };
-    hash.add(engine.as_bytes())?;
+    // Concurrent first steps share one read. A canceled hash leaves the next caller free to retry.
+    {
+        let mut engine = ENGINE.lock().unwrap();
+        if engine.is_none() {
+            *engine = Some(hash_file(&std::env::current_exe()?)?);
+        }
+        hash.add(engine.as_ref().unwrap().as_bytes())?;
+    }
     hash.add(job.dump().as_bytes())?;
     fn hash_input_path(h: &mut Hash, p: &str) -> R<()> {
         // Built-in meshes are part of the executable already hashed above.
@@ -150,7 +144,7 @@ fn digest(job: &J) -> R<String> {
     {
         hash_input_path(&mut hash, p)?;
     }
-    if job["op"].s()? == "score"
+    if matches!(op, "score" | "overlay" | "trails")
         && job["views2d"].s().is_ok_and(|p| {
             !Path::new(p)
                 .extension()
@@ -194,6 +188,7 @@ fn pathval(p: &Path) -> J {
     st(&p.to_string_lossy())
 }
 type Done = BTreeMap<String, J>;
+type ActionResult = (J, Vec<String>);
 pub(crate) fn dependencies(step: &J) -> std::collections::BTreeSet<String> {
     fn walk(j: &J, out: &mut std::collections::BTreeSet<String>) {
         match j {
@@ -209,7 +204,8 @@ pub(crate) fn dependencies(step: &J) -> std::collections::BTreeSet<String> {
     walk(step, &mut out);
     out
 }
-const COMPARISONS: [(&str, fn(&f64, &f64) -> bool); 6] = [
+type Comparison = fn(&f64, &f64) -> bool;
+const COMPARISONS: [(&str, Comparison); 6] = [
     ("<", f64::lt),
     ("<=", f64::le),
     (">", f64::gt),
@@ -222,7 +218,7 @@ const COMPARISONS: [(&str, fn(&f64, &f64) -> bool); 6] = [
 struct Condition {
     path: String,
     op: &'static str,
-    holds: fn(&f64, &f64) -> bool,
+    holds: Comparison,
     value: f64,
 }
 /// `only_if` is one `[reference, comparison, number]` triple or an array of them.
@@ -424,7 +420,7 @@ pub fn preflight(j: &J) -> R<()> {
     }
     Ok(())
 }
-fn side_outputs(step: &J) -> Vec<&str> {
+pub(crate) fn side_outputs(step: &J) -> Vec<&str> {
     let mut paths = Vec::new();
     match step["op"].s().ok() {
         Some("shot") => {
@@ -538,14 +534,14 @@ pub fn execute(j: &J, runtime: &crate::server::Runtime) -> R<J> {
             .collect::<R<Vec<_>>>()?
     } else {
         let pending = Mutex::new(actions.iter().enumerate());
-        std::thread::scope(|scope| -> R<Vec<(J, Vec<String>)>> {
+        std::thread::scope(|scope| -> R<Vec<ActionResult>> {
             let mut workers = Vec::new();
             for _ in 0..lanes {
                 let ctx = crate::system::worker_context();
                 let pending = &pending;
                 workers.push(scope.spawn(move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ctx.run(|| -> R<Vec<(usize, (J, Vec<String>))>> {
+                        ctx.run(|| -> R<Vec<(usize, ActionResult)>> {
                             let mut results = Vec::new();
                             loop {
                                 let Some((i, action)) = pending.lock().unwrap().next() else {
@@ -612,7 +608,7 @@ fn run_action(
     extra_steps: &StepBudget,
     runtime: &crate::server::Runtime,
     compare: bool,
-) -> R<(J, Vec<String>)> {
+) -> R<ActionResult> {
     let name = action["name"].s()?;
     let version = action["version"].s()?;
     let folder = root.join(name).join(version);
@@ -671,9 +667,13 @@ fn run_action(
         let (send, recv) = std::sync::mpsc::channel();
         let mut launched = vec![false; steps.len()];
         let mut active = 0;
+        let mut first_pending = 0;
         while done.len() < steps.len() {
             crate::system::check_canceled()?;
-            for (i, step) in steps.iter().enumerate() {
+            while first_pending < steps.len() && launched[first_pending] {
+                first_pending += 1;
+            }
+            for (i, step) in steps.iter().enumerate().skip(first_pending) {
                 if dry && active >= 1 {
                     break;
                 }
@@ -698,33 +698,37 @@ fn run_action(
                     .map(|id| (id.clone(), done[id].clone()))
                     .collect::<Done>();
                 let only_if = deps[i].1.clone();
-                let ctx = crate::system::worker_context();
                 // A dry run visits one step at a time. Live workers never populate this set.
                 let mut paths = std::mem::take(&mut planned);
                 let send = send.clone();
                 let folder = &folder;
-                scope.spawn(move || {
+                let work = move || {
                     let _permit = step_permit;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ctx.run(|| {
-                            step_run(
-                                step.clone(),
-                                action,
-                                folder,
-                                inputs,
-                                &mut paths,
-                                dry,
-                                first_score == Some(i),
-                                runtime,
-                                true,
-                                only_if,
-                                format!("actions.{a}.steps.{i}"),
-                            )
-                        })
+                        step_run(
+                            step.clone(),
+                            action,
+                            folder,
+                            inputs,
+                            &mut paths,
+                            dry,
+                            first_score == Some(i),
+                            runtime,
+                            true,
+                            compare,
+                            only_if,
+                            format!("actions.{a}.steps.{i}"),
+                        )
                     }))
                     .unwrap_or_else(|_| fail("batch worker panicked"));
                     let _ = send.send((i, result, paths));
-                });
+                };
+                if dry || steps.len() == 1 {
+                    work();
+                } else {
+                    let ctx = crate::system::worker_context();
+                    scope.spawn(move || ctx.run(work));
+                }
             }
             let (i, result, paths) = recv.recv()?;
             planned = paths;
@@ -777,6 +781,7 @@ fn step_run(
     first_score: bool,
     runtime: &crate::server::Runtime,
     allow_queue: bool,
+    compare: bool,
     only_if: Vec<Condition>,
     // the step's request path, `actions.N.steps.M`
     at: String,
@@ -917,6 +922,16 @@ fn step_run(
     }
     let cameras = def.map_or(CamerasOut::None, |d| d.cameras);
     substitute(&mut step, &done, dry || (blocked && allow_queue))?;
+    // Comparison needs sample rows. Without a sidecar the receipt must keep them
+    // too, while @step.result still exposes the requested compact fields.
+    let compare_compact = compare
+        && op == "shot"
+        && step["compact"] == J::Bool(true)
+        && step["ui"] != J::Null
+        && (dry || !background);
+    if compare_compact && step["facts_out"] == J::Null {
+        step["compact"] = J::Bool(false);
+    }
     let mut product_dir = found.and_then(|o| o.batch_product(&step["mode"]));
     let render = op == "shot" && !crate::shot::tracks_only(&step);
     owned_outputs(&step, &id, product_dir.is_some() || render)?;
@@ -1046,6 +1061,7 @@ fn step_run(
                     first_score,
                     &rt,
                     false,
+                    false,
                     only_if,
                     at,
                 )?;
@@ -1152,6 +1168,9 @@ fn step_run(
             // the step's own dry run, as a single `<op> --dry-run` makes it
             let mut preview = step.clone();
             preview["dry_run"] = J::Bool(true);
+            if compare_compact {
+                preview["compact"] = J::Bool(false);
+            }
             let (plan, _) = crate::system::stage(|| {
                 dispatch(&preview).map(|p| (p, crate::system::take_adjusted()))
             });
@@ -1258,6 +1277,15 @@ fn step_run(
         ("product", pathval(&product)),
         ("receipt", pathval(&receipt)),
     ]);
+    if compare_compact && entry["result"]["ui"] != J::Null {
+        let ui = &mut entry["result"]["ui"];
+        outcome["_mograph"] = if !dry && let Ok(path) = step["facts_out"].s() {
+            crate::read_config(Path::new(path))?
+        } else {
+            let summary = crate::shot::facts::summarize(ui)?;
+            std::mem::replace(ui, summary)
+        };
+    }
     if !adjusted.is_empty() {
         outcome["adjusted"] = arr(adjusted);
     }
@@ -1312,6 +1340,30 @@ mod tests {
                 .to_string()
                 .contains("duplicate action/version")
         );
+        Ok(())
+    }
+    #[test]
+    fn compact_plan_compares_all_samples_in_action_order() -> R<()> {
+        let rt = crate::server::Runtime::new(2, 1);
+        let mut spec =
+            parse(br#"{"root_dir":".","dry_run":true,"max_parallel":2,"mograph_compare":true}"#)?;
+        let shot = parse(br#"{"id":"test","op":"shot","width":96,"height":54,"end_frame":2,"compact":true,"frames_report":false,"ui":{"report":["kinematics"],"measure":{"all":true},"layers":[{"name":"dot","shape":{"ellipse":{"w":0.2,"h":0.2}}}]}}"#)?;
+        spec["actions"] = arr(["second", "first"].map(|name| {
+            let mut step = shot.clone();
+            if name == "first" {
+                step["facts_out"] = st("comparison.facts.json");
+            }
+            obj([
+                ("name", st(name)),
+                ("version", st("v1")),
+                ("steps", arr([step])),
+            ])
+        }));
+        let result = execute(&spec, &rt)?;
+        let rows = result["mograph_compare"]["kinematics"]["rows"].items()?;
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].items()?[0], st("second"));
+        assert_eq!(rows[3].items()?[0], st("first"));
         Ok(())
     }
     #[test]

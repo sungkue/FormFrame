@@ -6,12 +6,9 @@ use crate::{film::Film, image::Image};
 const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
 /// The gain is searched in 2^-4 ..= 2^4.
 const MAX_STOPS: f64 = 4.0;
-/// Pixel weights of the slot pool: subject actors outweigh set pieces, so a bright wall does not set the exposure.
-const SUBJECT_WEIGHT: u8 = 3;
-const SET_WEIGHT: u8 = 1;
 
 /// The exposure gain that brings the weighted median display luma Y (0..1) of `rgb` into `band`. `weight` holds one
-/// weight per pixel (0 = not pooled): the readback `hero_mask` as is, or `slot_weights`. The gain puts Y on the
+/// weight per pixel (0 = not pooled) from the readback `hero_mask`. The gain puts Y on the
 /// nearer band edge: on the PBR path (exposure scales scene light before the display curve) Y and the edge are
 /// inverted to scene grey through `Film::display_luma` (bisection on log2); on the legacy path (exposure scales the
 /// display-encoded colour) the gain is their ratio. The gain is clamped to 2^-4 ..= 2^4. Returns `(gain, [Y, Y
@@ -23,7 +20,7 @@ pub(super) fn meter(
     film: &Film,
 ) -> Option<(f64, [f64; 2])> {
     let mut hist = [0u64; 256];
-    for (px, &w) in rgb.rgb.chunks_exact(3).zip(weight) {
+    for (px, &w) in rgb.rgb.as_chunks::<3>().0.iter().zip(weight) {
         if w > 0 {
             let y: f64 = px.iter().zip(LUMA).map(|(&c, k)| f64::from(c) * k).sum();
             hist[y.round() as usize] += u64::from(w);
@@ -71,7 +68,10 @@ pub(super) fn meter(
 /// Meter weights from I13 slot bytes (bits 0-4): listed actor slot k (1..=29) weighs `SUBJECT_WEIGHT` when
 /// `subject[k - 1]`, else `SET_WEIGHT`; an actor without a slot (31) `SET_WEIGHT`; no actor (0) and opaque non-actor
 /// geometry (30) are not pooled.
-pub(super) fn slot_weights(slots: &[u8], subject: &[bool]) -> Vec<u8> {
+#[cfg(test)]
+fn slot_weights(slots: &[u8], subject: &[bool]) -> Vec<u8> {
+    const SUBJECT_WEIGHT: u8 = 3;
+    const SET_WEIGHT: u8 = 1;
     slots
         .iter()
         .map(|&s| match s & 31 {

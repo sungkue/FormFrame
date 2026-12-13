@@ -18,7 +18,7 @@ impl Vfx {
             end,
             ..
         } = *world;
-        let (w, h, fps, mem_limit) = (scene.w, scene.h, scene.fps, scene.mem_limit);
+        let (fps, mem_limit) = (scene.fps, scene.mem_limit);
         let zero = scene.names.is_empty();
         let video = matches!(plan.frames, Some(Frames::Video(_)));
         let actors = &scene.actors;
@@ -93,27 +93,25 @@ impl Vfx {
                 start,
                 end,
                 fps,
-                &clock,
+                clock,
                 &mut remaining,
                 sample_world,
             )?
         };
         let mut effects = crate::vfx::Effects::new(
             j,
+            (&scene.labels, &world.impacts),
             start,
             end,
             fps,
-            &clock,
+            clock,
             &mut remaining,
             resolve_bone,
             sample_world,
             auto_bones,
             surface,
         )?;
-        if video
-            && mem_limit - remaining + scene.names.len() * (w * h * 12 + (12 << 20))
-                > scene.video_limit()
-        {
+        if video && mem_limit - remaining + plan.encoder_bytes > scene.video_limit() {
             return fail("VFX and encoder exceed working memory estimate");
         }
         bake_physics(&mut scene.actors, &mut effects, start, end, fps, clock)?;
@@ -123,13 +121,12 @@ impl Vfx {
                 let (Some(meta), Some(dyn_cfg)) = (a.shell_meta, dyn_cfg_opt) else {
                     continue;
                 };
-                let clock_ref = &clock;
                 a.shell_states = crate::shell::simulate_shell_dynamics(
                     &a.model,
                     &meta,
                     dyn_cfg,
                     |t| {
-                        let (world, place) = a.timeline.at(&a.model, clock_ref.at(t));
+                        let (world, place) = a.timeline.at(&a.model, clock.at(t));
                         if let Some(fm) = a.model.meshes.first() {
                             place.mul(world[fm.node])
                         } else {
@@ -140,7 +137,7 @@ impl Vfx {
                 );
             }
         }
-        effects.simulate(start, end, fps, &clock)?;
+        effects.simulate(start, end, fps, clock)?;
         effects.light_budget(j["point_lights"].list()?.len() + j["spot_lights"].list()?.len());
         Ok(Self {
             fluid: fluid_system,

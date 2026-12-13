@@ -180,6 +180,8 @@ enum Sheet {
         cell: [usize; 2],
     },
 }
+type FxMetrics = (f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>);
+
 /// Pixel numbers of one row frame.
 struct Pixels {
     /// mean, p5, p95, black, white, hf.
@@ -193,7 +195,7 @@ struct Pixels {
     /// frags, lum per emitter row.
     emitters: Vec<[Option<f64>; 2]>,
     /// cover, cover_subj, clip, rgb, overdraw; None without a frame cover (CPU compositor).
-    fx: Option<(f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>)>,
+    fx: Option<FxMetrics>,
     cell: Option<Image>,
 }
 #[derive(Default)]
@@ -728,9 +730,8 @@ impl Sensors {
 
     /// The report and the staged sheet. Job thread, after the last `record`.
     pub(super) fn finish(mut self) -> R<(J, Option<(String, Sealed)>)> {
-        let State { coarse, rows } =
-            std::mem::take(self.state.get_mut().unwrap_or_else(PoisonError::into_inner));
-        let report = self.report(Some((rows.as_slice(), coarse.as_slice())));
+        let state = std::mem::take(self.state.get_mut().unwrap_or_else(PoisonError::into_inner));
+        let report = self.report(Some(&state));
         let Sheet::On {
             ref path,
             cols,
@@ -746,7 +747,7 @@ impl Sensors {
             rgb: vec![0; w * h * 3],
         };
         let height = (ch / 12).max(12);
-        for (k, (row, pixels)) in self.rows.iter().zip(&rows).enumerate() {
+        for (k, (row, pixels)) in self.rows.iter().zip(&state.rows).enumerate() {
             let (x, y) = (k % cols * cw, k / cols * ch);
             if let Some(cell) = pixels.as_ref().and_then(|p| p.cell.as_ref()) {
                 sheet.paste(x, y, cell);
@@ -807,11 +808,12 @@ impl Sensors {
 
     fn measure(&self, row: &Row, rgb: &Image, slots: &[u8], frags: &[u32], cover: &[u8]) -> Pixels {
         let (w, h) = (rgb.w, rgb.h);
-        let luma: Vec<u8> = rgb.rgb.chunks_exact(3).map(luma8).collect();
+        let (pixels, _) = rgb.rgb.as_chunks::<3>();
+        let luma: Vec<u8> = pixels.iter().map(|p| luma8(p)).collect();
         let total = luma.len().max(1) as f64;
         let mut hist = [0usize; 256];
         let (mut black, mut white) = (0usize, 0usize);
-        for (p, &l) in rgb.rgb.chunks_exact(3).zip(&luma) {
+        for (p, &l) in pixels.iter().zip(&luma) {
             hist[l as usize] += 1;
             black += usize::from(weighted(p) <= BLACK);
             white += usize::from(p.iter().all(|&c| c >= WHITE));
@@ -960,12 +962,12 @@ impl Sensors {
     }
 
     /// The report; `pixels` (row pixels, per-frame coarse luma) only after a render.
-    fn report(&self, pixels: Option<(&[Option<Pixels>], &[Option<[f64; 2]>])>) -> J {
+    fn report(&self, pixels: Option<&State>) -> J {
         let mode = match pixels {
             Some(_) => Mode::Render { full: self.full },
             None => Mode::Dry,
         };
-        let px = |k: usize| pixels.and_then(|(p, _)| p[k].as_ref());
+        let px = |k: usize| pixels.and_then(|p| p.rows[k].as_ref());
         let mut out = obj([
             ("f", arr(self.rows.iter().map(|r| num(r.f)))),
             (
@@ -1095,7 +1097,7 @@ impl Sensors {
             world["actors"] = actors;
         }
         out["world"] = world;
-        if let Some((rows, _)) = pixels {
+        if let Some(State { rows, .. }) = pixels {
             let mut occ = Vec::new();
             for (row, p) in self.rows.iter().zip(rows) {
                 for &(k, by, frac) in p.iter().flat_map(|p| &p.occ) {
@@ -1111,7 +1113,7 @@ impl Sensors {
                 out["occ"] = arr(occ);
             }
         }
-        self.effect_tables(&mut out, mode, |r| px(r));
+        self.effect_tables(&mut out, mode, px);
         if !self.point_ids.is_empty() {
             let mut points = obj([("cols", arr(["u", "v", "depth"].map(st)))]);
             for (k, id) in self.point_ids.iter().enumerate() {
@@ -1125,7 +1127,7 @@ impl Sensors {
             out["blend"] = b.clone();
         }
         let mut span = obj([]);
-        if let Some((_, coarse)) = pixels {
+        if let Some(State { coarse, .. }) = pixels {
             let mut ext: [Option<(f64, usize)>; 3] = [None; 3];
             for (i, c) in coarse.iter().enumerate() {
                 let Some([m, hf]) = *c else { continue };
@@ -1360,14 +1362,7 @@ fn emitter_rows(view: &View, sources: Vec<(u32, V, f64)>, size: [usize; 2]) -> V
 
 impl Sensors {
     /// cover, cover_subj, clip, rgb, overdraw of one row frame from its cover (see `FX_NOTE`).
-    #[allow(clippy::type_complexity)]
-    fn fx(
-        &self,
-        row: &Row,
-        rgb: &Image,
-        frags: &[u32],
-        cover: &[u8],
-    ) -> Option<(f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>)> {
+    fn fx(&self, row: &Row, rgb: &Image, frags: &[u32], cover: &[u8]) -> Option<FxMetrics> {
         let sprites_only = self.effects?;
         let [w, h] = self.size;
         if cover.len() != w * h {
@@ -1386,7 +1381,7 @@ impl Sensors {
             });
         let (mut n, mut n_subj, mut white) = (0usize, 0usize, 0usize);
         let mut sum = [0u64; 3];
-        for (i, (&c, p)) in cover.iter().zip(rgb.rgb.chunks_exact(3)).enumerate() {
+        for (i, (&c, p)) in cover.iter().zip(rgb.rgb.as_chunks::<3>().0).enumerate() {
             if c == 0 {
                 continue;
             }
@@ -1443,8 +1438,8 @@ impl Sensors {
         }
         let (cols, keep) = kept(&EMITTER, mode);
         let w = self.size;
-        let mut by_id: BTreeMap<usize, Vec<(usize, &EmitterRow, Option<f64>, Option<f64>)>> =
-            BTreeMap::new();
+        type EmitterSample<'a> = (usize, &'a EmitterRow, Option<f64>, Option<f64>);
+        let mut by_id: BTreeMap<usize, Vec<EmitterSample<'_>>> = BTreeMap::new();
         for (r, row) in self.rows.iter().enumerate() {
             for (k, e) in row.emitters.iter().enumerate() {
                 let [frags, lum] = px(r).map_or([None; 2], |p| p.emitters[k]);
@@ -1463,7 +1458,7 @@ impl Sensors {
                 let &(r, e, frags, lum) = seen
                     .iter()
                     .max_by(|a, b| {
-                        let key = |s: &(usize, &EmitterRow, Option<f64>, Option<f64>)| {
+                        let key = |s: &EmitterSample<'_>| {
                             if measured {
                                 s.2.unwrap_or(0.)
                             } else {
@@ -1688,6 +1683,7 @@ fn coarse(img: &Image) -> [f64; 2] {
 
 /// Box average of the source pixels into a `cw` x `ch` cell (`cw <= img.w`, `ch <= img.h`).
 fn downscale(img: &Image, cw: usize, ch: usize) -> Image {
+    let (pixels, _) = img.rgb.as_chunks::<3>();
     let mut out = Image {
         w: cw,
         h: ch,
@@ -1699,7 +1695,7 @@ fn downscale(img: &Image, cw: usize, ch: usize) -> Image {
             let (x0, x1) = (cx * img.w / cw, (cx + 1) * img.w / cw);
             let mut sum = [0u32; 3];
             for y in y0..y1 {
-                for p in img.rgb[(y * img.w + x0) * 3..(y * img.w + x1) * 3].chunks_exact(3) {
+                for p in &pixels[y * img.w + x0..y * img.w + x1] {
                     for c in 0..3 {
                         sum[c] += p[c] as u32;
                     }

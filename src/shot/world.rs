@@ -6,7 +6,28 @@ use crate::{
     model::Model,
     output::{Output, Sealed},
 };
-use std::{io::Write, path::Path};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Write},
+    path::Path,
+};
+
+// Compare a preview as it is regenerated. Never stage, replace or own an existing file.
+struct Preview(BufReader<File>);
+impl Write for Preview {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let prior = self.0.fill_buf()?;
+        let n = prior.len().min(bytes.len());
+        if n == 0 && !bytes.is_empty() || prior[..n] != bytes[..n] {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        self.0.consume(n);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Files a `passes: []` shot writes instead of frames; the first one set is its batch product.
 pub const TRACK_OUTPUTS: [&str; 5] = [
@@ -40,6 +61,7 @@ pub(super) struct World {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) world_fx: crate::shot_world::WorldFx,
+    pub(super) impacts: Vec<J>,
     pub(super) motion_reports: J,
 }
 
@@ -50,6 +72,7 @@ pub(super) struct WorldOutputs {
 
 impl World {
     pub(super) fn animate(j: &J, scene: &mut Scene, state_in: Option<&J>) -> R<Self> {
+        let (direct_duration, impacts) = super::direct::animate(j, scene)?;
         let fps = scene.fps;
         let Scene {
             actors,
@@ -64,7 +87,7 @@ impl World {
         let duration = actors
             .iter()
             .map(|a| a.timeline.duration())
-            .fold(0., f64::max);
+            .fold(direct_duration, f64::max);
         let clock = crate::vfx::Clock::from_job(j)?;
         let duration = clock.duration_checked(duration)?;
         let single = j["frame"].u().ok();
@@ -77,8 +100,7 @@ impl World {
         drop(fx_models);
         let sim_times: Vec<f64> = (0..=end + 1).map(|f| clock.at(f as f64 / fps)).collect();
         if specs.iter().any(|a| a["ik_targets"] != J::Null) {
-            let goals =
-                crate::shot_world::ik_goals(&views_of(&actors, &specs, &labels), &sim_times)?;
+            let goals = crate::shot_world::ik_goals(&views_of(actors, specs, labels), &sim_times)?;
             for (a, g) in actors.iter_mut().zip(goals) {
                 a.timeline.post.fps = fps;
                 a.timeline.post.iks = g;
@@ -139,7 +161,7 @@ impl World {
         }
         if specs.iter().any(|a| a["look_at"] != J::Null) {
             let looks = crate::shot_world::look_goals(
-                &views_of(&actors, &specs, &labels),
+                &views_of(actors, specs, labels),
                 &sim_times,
                 &world_fx,
                 |ti| match world_fx.fire(ti) {
@@ -155,13 +177,8 @@ impl World {
                 }
             }
         }
-        let mut motion_reports = crate::shot_world::reports(
-            &views_of(&actors, &specs, &labels),
-            start,
-            end,
-            fps,
-            &clock,
-        );
+        let mut motion_reports =
+            crate::shot_world::reports(&views_of(actors, specs, labels), start, end, fps, &clock);
         if acting != obj([]) {
             motion_reports["acting"] = acting;
         }
@@ -171,6 +188,7 @@ impl World {
             start,
             end,
             world_fx,
+            impacts,
             motion_reports,
         })
     }
@@ -197,8 +215,23 @@ impl World {
         } = *scene;
         let mut world_outputs = vec![];
         let mut world_result = obj([]);
+        let mut events = world_fx.events_json(start, fps);
+        for impact in &self.impacts {
+            if (start..=end).contains(&impact["frame"].u()?) {
+                let mut e = impact.clone();
+                e["video_s"] = J::Num(e["time_s"].f()? - start as f64 / fps);
+                events.push(e)?;
+            }
+        }
+        if !world_fx.triggers.is_empty() || !self.impacts.is_empty() {
+            if let J::Arr(rows) = &mut events
+                && !self.impacts.is_empty()
+            {
+                rows.sort_by_key(|e| e["frame"].u().unwrap_or_default());
+            }
+            world_result["events"] = events.clone();
+        }
         if !world_fx.triggers.is_empty() {
-            world_result["events"] = world_fx.events_json(start, fps);
             world_result["proximity_report"] = world_fx.proximity_report();
         }
         if let Ok(p) = j["events_out"].s() {
@@ -206,7 +239,7 @@ impl World {
             let doc = obj([
                 ("fps", J::Num(fps)),
                 ("start_frame", num(start)),
-                ("events", world_fx.events_json(start, fps)),
+                ("events", events),
             ]);
             // same number printing as the reply, so a value read from either compares equal
             file.file
@@ -229,9 +262,9 @@ impl World {
                 })
                 .collect();
             let snap = crate::shot_world::snapshot(
-                &views_of(&actors, &specs, &labels),
+                &views_of(actors, specs, labels),
                 &poses,
-                &world_fx,
+                world_fx,
                 &paints,
                 &lighting.local_at(scene, self, end)?,
                 end,
@@ -252,11 +285,37 @@ impl World {
 
     /// `trajectory_out`: per-frame actor roots and camera from the same timeline and views the
     /// renderer reads, so the numbers match the rendered frames.
-    pub(super) fn write_trajectory(&self, p: &str, scene: &Scene, views: &[View]) -> R<Sealed> {
+    pub(super) fn write_trajectory(
+        &self,
+        p: &str,
+        scene: &Scene,
+        views: &[View],
+    ) -> R<Option<Sealed>> {
+        let path = Path::new(p);
+        if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let mut prior = Preview(BufReader::new(File::open(path)?));
+            self.encode_trajectory(&mut prior, scene, views)
+                .map_err(|e| {
+                    format!(
+                        "trajectory_out already exists: {p}; cannot reuse ({e}), choose a new path"
+                    )
+                })?;
+            if !prior.0.fill_buf()?.is_empty() {
+                return crate::fail(&format!(
+                    "trajectory_out already exists: {p}; content differs, choose a new path"
+                ));
+            }
+            return Ok(None);
+        }
+        let mut file = Output::new(path)?;
+        self.encode_trajectory(&mut file.file, scene, views)?;
+        Ok(Some(file.seal_buffered()?))
+    }
+
+    fn encode_trajectory(&self, file: &mut dyn Write, scene: &Scene, views: &[View]) -> R<()> {
         let fps = scene.fps;
-        let mut file = Output::new(Path::new(p))?;
         write!(
-            file.file,
+            file,
             "{{\"units\":{{\"pos\":\"m\",\"rot\":\"quat_xyzw\",\"up\":\"+Y\",\"time\":\"s\"}},\"space\":\"gltf\",\"fps\":{fps},\"frames\":["
         )?;
         for (i, view) in views.iter().enumerate() {
@@ -296,10 +355,9 @@ impl World {
                 ("actors", actors),
                 ("camera", camera),
             ]);
-            write!(file.file, "{}{}", if i == 0 { "" } else { "," }, row.dump())?;
+            write!(file, "{}{}", if i == 0 { "" } else { "," }, row.dump())?;
         }
-        write!(file.file, "]}}")?;
-        file.file.flush()?;
-        Ok(file.into_sealed())
+        write!(file, "]}}")?;
+        Ok(())
     }
 }

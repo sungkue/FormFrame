@@ -131,11 +131,7 @@ pub fn review(j: &J) -> R<J> {
         ));
     }
     let overlay = if j["op"].s()? == "overlay" {
-        let d = if let Ok(s) = j["views2d"].s() {
-            crate::landmarks::read(Path::new(s), j)?
-        } else {
-            j["views2d"].clone()
-        };
+        let d = crate::landmarks::video_track(j, None)?;
         let [w, h] = j["source_size"].numbers::<2>()?;
         if w <= 0. || h <= 0. {
             return fail("source_size must be positive");
@@ -150,8 +146,15 @@ pub fn review(j: &J) -> R<J> {
             let a = e[0].s()?.to_owned();
             let b = e[1].s()?.to_owned();
             for k in [&a, &b] {
-                if d["joints"][k.as_str()].items()?.len() != pts.len() {
-                    return fail("overlay detection and decoded video length differ");
+                let count = d["joints"][k.as_str()]
+                    .items()
+                    .map_err(|_| format!("overlay: missing views2d joint {k}"))?
+                    .len();
+                if count != pts.len() {
+                    return fail(&format!(
+                        "overlay: joint {k} has {count} frames, video has {}",
+                        pts.len()
+                    ));
                 }
             }
             edges.push((a, b))
@@ -166,6 +169,12 @@ pub fn review(j: &J) -> R<J> {
     } else {
         None
     };
+    if j["dry_run"] == J::Bool(true) {
+        return Ok(obj([
+            ("source_frames", num(pts.len())),
+            ("selected_frames", num(selected.len())),
+        ]));
+    }
     let rows = selected.len().div_ceil(cols);
     let mut png = Png::new(Path::new(j["output"].s()?), cols * side, rows * side)?;
     // the decoder's own thread count (bit-exact at any count); scaling stays single-threaded
@@ -201,24 +210,22 @@ pub fn review(j: &J) -> R<J> {
                 if let Some((d, edges, k, ox, oy)) = &overlay {
                     for (a, b) in edges {
                         let pt = |key: &str| -> R<Option<(f64, f64)>> {
-                            let row = &d["joints"][key].items()?[i];
-                            if *row == J::Null {
-                                return Ok(None);
-                            }
-                            let v = row.items()?;
-                            if v.len() < 2 || v.len() > 3 {
-                                return fail("bad overlay pixel point");
-                            }
-                            if v.len() == 3 && v[2].f()? <= 0. {
-                                return Ok(None);
-                            }
-                            Ok(Some((ox + k * v[0].f()?, oy + k * v[1].f()?)))
+                            Ok(crate::stages::points(&d["joints"][key].items()?[i])?
+                                .map(|(x, y, _)| (ox + k * x, oy + k * y)))
                         };
                         if let (Some(a), Some(b)) = (pt(a)?, pt(b)?) {
                             frame.line(a, b, [51, 244, 186]);
                             for o in -1..=1 {
-                                frame.put(a.0 as i32 + o, a.1 as i32, [255, 100, 54]);
-                                frame.put(a.0 as i32, a.1 as i32 + o, [255, 100, 54])
+                                frame.put(
+                                    (a.0 as i32).saturating_add(o),
+                                    a.1 as i32,
+                                    [255, 100, 54],
+                                );
+                                frame.put(
+                                    a.0 as i32,
+                                    (a.1 as i32).saturating_add(o),
+                                    [255, 100, 54],
+                                )
                             }
                         }
                     }

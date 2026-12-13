@@ -579,6 +579,7 @@ fn shape_tag(s: &ShapeSpec) -> &'static str {
         ShapeSpec::Loft { .. } => "loft",
         ShapeSpec::Sweep { .. } => "sweep",
         ShapeSpec::Extrude2d { .. } => "extrude2d",
+        ShapeSpec::Relief(_) => "extrude2d",
         ShapeSpec::Skin { .. } => "skin",
         ShapeSpec::Shell { .. } => "shell",
         ShapeSpec::Pattern { .. } => "pattern",
@@ -1068,7 +1069,7 @@ mod tests {
         let mesh = |name: &str| m.meshes.iter().find(|x| m.names[x.node] == name).unwrap();
         let base = mesh("base");
         assert_eq!((base.verts.len(), base.triangles.len()), (24, 12));
-        let (lo, hi) = crate::model::bounds(&[base.verts.clone()]).unwrap();
+        let (lo, hi) = crate::model::bounds(std::slice::from_ref(&base.verts)).unwrap();
         assert!(
             close(lo, V(-0.2, 0., -0.2)) && close(hi, V(0.2, 0.04, 0.2)),
             "world-space vertices"

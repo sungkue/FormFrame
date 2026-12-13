@@ -7,10 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod beat_review;
 mod camera_motion;
+mod frame_cache;
 mod reel;
 mod region;
 mod screening;
+mod stream;
 mod vfx_review;
 
 /// The first non-whitespace byte after a BOM is `{`, or there is none: the job is JSON.
@@ -284,6 +287,11 @@ fn limit(
 fn entry() -> R<()> {
     const MAX_WORKERS: usize = 256;
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    let streaming = args.first().is_some_and(|s| s == "stream");
+    if streaming && args.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
+        println!("{}", stream::help().dump());
+        return Ok(());
+    }
     if let Some(name) = args.first()
         && let Some(addin) = ext::missing_addin(name)
     {
@@ -320,7 +328,7 @@ fn entry() -> R<()> {
                 return Ok(());
             }
             println!(
-                "FormFrame Progressive Tool Discovery:\n  formframe tool index [--op <op> [--fields path] [--with-result]] --json   (names only)\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json   (arrays: actors.beats, maps: reverbs.*.rt60_s)\n  formframe tool search <word>... [--op <op>] [--limit N] --json   (fields and ops holding every word, else the most words)\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool vfx-review BASE EFFECT --json   (PNG files or png_seq folders)\n  formframe tool shader-prelude [screen]\n  formframe tool <measurement> --help --json"
+                "FormFrame Progressive Tool Discovery:\n  formframe tool controls [--op shot] [--fields direct.physics,lens] --json   (switches and registered add-ins)\n  formframe tool index [--op <op> [--fields path] [--with-result]] --json   (names only)\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2.sub] [--full] [--with-result] --json   (arrays: actors.beats, maps: reverbs.*.rt60_s)\n  formframe tool search <word>... [--op <op>] [--limit N] [--compact] --json   (comma separates queries, e.g. ff_lit,dff,reflection)\n  formframe tool facts FILE [table [first:last [id]]] [--diff OLD] --json   (shot facts_out, inclusive frames)\n  formframe shot --compact JOB   (UI extrema, ui.measure.all for every frame)\n  formframe shot --frame-cache DIR JOB   (UI png_seq with end_frame and frames_report:false)\n  formframe tool template [list|<op>|<workflow>] [--minimal] [--script] --json\n  formframe tool script JOB [--script]   (the request a job script or JSON job gives, as JSON; --script prints it as a script)\n  formframe tool preset [<family>] [<name>] --json\n  formframe tool vfx-review BASE EFFECT --json   (PNG files or png_seq folders)\n  formframe tool shader-prelude [screen]\n  formframe tool <measurement> --help --json"
             );
             for tool in discovery::MEASUREMENTS {
                 println!("  {}", tool.usage());
@@ -375,6 +383,7 @@ Examples:
                     .collect::<Vec<_>>()
                     .join("  |  ")
             );
+            println!("  {}", schema["x-cli"]["stream"].s()?);
             let mut cmds: Vec<String> = schema["$defs"]
                 .obj()?
                 .keys()
@@ -415,7 +424,11 @@ Examples:
             || (std::env::var("FORMFRAME_PIN").as_deref() == Ok("1")
                 && std::env::var("FORMFRAME_NO_PIN").as_deref() != Ok("1"))
     };
-    let pipe = setting(option(&mut args, "--pipe")?, "FORMFRAME_PIPE")?;
+    let pipe = option(&mut args, "--pipe")?;
+    if streaming && pipe.is_some() {
+        return fail("stream runs locally and does not accept --pipe");
+    }
+    let pipe = setting(pipe, "FORMFRAME_PIPE")?;
     let mut gate = autotune::GateOpts {
         // Measurements whose probe_thresholds codes a shot drops, e.g. `--allow chroma_skew,hero_occlusion`.
         allow: option(&mut args, "--allow")?
@@ -444,7 +457,7 @@ Examples:
         system::set_default_renderer(mode)?;
     }
     args.retain(|s| s != "--standalone");
-    let local = standalone || args.first().is_some_and(|s| s == "serve");
+    let local = standalone || streaming || args.first().is_some_and(|s| s == "serve");
     let auto_start = args.iter().any(|s| s == "--auto-start");
     if !(local || auto_start)
         && let Some(i) = args.iter().position(|a| {
@@ -550,7 +563,33 @@ Examples:
     if args.first().map(String::as_str) == Some("tool") {
         return run_tool(&args[1..]);
     }
+    if streaming {
+        if args.len() != 1
+            || auto_start
+            || gate.is_final
+            || gate.explore.is_some()
+            || gate.overrides.is_some()
+            || gate.scope.is_some()
+            || gate.out_patch.is_some()
+            || gate.pick_cell.is_some()
+            || !gate.allow.is_empty()
+        {
+            return fail("stream accepts local resource options only, see stream --help");
+        }
+        let (threads, renders) = limits.unwrap();
+        system::init(threads, pin, cpu_pct, true, mem_mb)?;
+        return stream::run(
+            &server::Runtime::new(threads, renders),
+            dry,
+            renderer_flag.as_deref(),
+        );
+    }
     // One runtime per standalone process, reused when the autotune gate renders explore cells.
+    let cache_dir = if matches!(args.first().map(String::as_str), Some("shot" | "submit")) {
+        option(&mut args, "--frame-cache")?
+    } else {
+        None
+    };
     let mut runtime = None;
     let mut send = |j: &J| -> R<J> {
         if !standalone {
@@ -611,7 +650,11 @@ Examples:
                         return Ok(obj([("error", st(&e.to_string())), ("metrics", metrics)]));
                     }
                 }
-                send(resolved)
+                if let Some(folder) = &cache_dir {
+                    frame_cache::run(resolved, Path::new(folder), &mut send)
+                } else {
+                    send(resolved)
+                }
             })
             .map_err(|e| lines.decorate(&e.to_string(), &op))?;
             let mut response = with_notes(response, notes)?;
@@ -625,38 +668,12 @@ Examples:
         ),
     }
 }
-fn run_tool(args: &[String]) -> R<()> {
+fn tool_value(args: &[String]) -> R<J> {
     match args.first().map(String::as_str) {
-        Some("camera-motion") => {
-            println!("{}", camera_motion::report(&args[1..])?.dump());
-            Ok(())
-        }
-        Some("region") => {
-            println!("{}", region::report(&args[1..])?.dump());
-            Ok(())
-        }
-        Some("screening") => {
-            println!("{}", screening::report(&args[1..])?.dump());
-            Ok(())
-        }
-        Some("reel") => {
-            let result = reel::report(&args[1..], crate::media::ffmpeg())?;
-            println!("{}", result.dump());
-            Ok(())
-        }
-        Some("index") if args.len() == 1 => {
-            println!("{}", discovery::index()?.dump());
-            Ok(())
-        }
-        Some("domain") if args.len() == 2 => {
-            println!("{}", discovery::domain(&args[1])?.dump());
-            Ok(())
-        }
-        Some("describe") if args.len() == 1 => {
-            println!("{}", discovery::full_schema_json());
-            Ok(())
-        }
-        Some(cmd @ ("describe" | "index")) => {
+        Some("facts") => crate::shot::facts::query(&args[1..]),
+        Some("index") if args.len() == 1 => discovery::index(),
+        Some("domain") if args.len() == 2 => discovery::domain(&args[1]),
+        Some(cmd @ ("describe" | "index" | "controls")) => {
             let mut op = None;
             let mut domain = None;
             let mut fields = Vec::new();
@@ -696,46 +713,44 @@ fn run_tool(args: &[String]) -> R<()> {
                 }
             }
             let fields = (!fields.is_empty()).then_some(fields.as_slice());
+            if cmd == "controls" {
+                if domain.is_some() || with_result {
+                    return fail("tool controls takes --op and --fields");
+                }
+                return discovery::controls(op.unwrap_or("shot"), fields);
+            }
             if cmd == "index" {
                 if domain.is_some() {
                     return fail("use tool domain <id> for a domain");
                 }
                 let op = op.ok_or("tool index --fields and --with-result require --op")?;
-                println!(
-                    "{}",
-                    discovery::field_index(op, fields, with_result)?.dump()
-                );
-                return Ok(());
+                return discovery::field_index(op, fields, with_result);
             }
             if op.is_some() && domain.is_some() {
                 return fail("cannot combine --op and --domain in tool describe");
             }
             if let Some(op_name) = op {
-                let res = if full {
-                    discovery::describe_op(op_name, fields, with_result)?
+                if full {
+                    discovery::describe_op(op_name, fields, with_result)
                 } else {
-                    discovery::describe_op_brief(op_name, fields, with_result)?
-                };
-                println!("{}", res.dump());
-                Ok(())
+                    discovery::describe_op_brief(op_name, fields, with_result)
+                }
             } else if let Some(dom) = domain {
                 if fields.is_some() {
                     return fail("--fields requires --op");
                 }
-                let res = discovery::describe_domain(dom, with_result)?;
-                println!("{}", res.dump());
-                Ok(())
+                discovery::describe_domain(dom, with_result)
             } else if with_result || fields.is_some() {
                 fail("--fields and --with-result require --op (or --domain for --with-result)")
             } else {
-                println!("{}", discovery::full_schema_json());
-                Ok(())
+                Ok((*crate::ext::job_schema()).clone())
             }
         }
         Some("search") => {
             let mut words: Vec<String> = Vec::new();
             let mut op: Option<String> = None;
-            let mut limit = 20;
+            let compact = args.iter().any(|s| s == "--compact");
+            let mut limit = if compact { 1 } else { 20 };
             let mut i = 1;
             while i < args.len() {
                 let flag = args[i].as_str();
@@ -759,27 +774,65 @@ fn run_tool(args: &[String]) -> R<()> {
                         .map_err(|_| format!("--limit takes a count, got '{v}'"))?;
                     i += step;
                 } else if flag.starts_with('-') {
-                    return fail(&format!("unknown tool search flag '{flag}'"));
+                    if flag != "--compact" {
+                        return fail(&format!("unknown tool search flag '{flag}'"));
+                    }
+                    i += 1;
                 } else {
                     words.push(flag.to_owned());
                     i += 1;
                 }
             }
-            println!(
-                "{}",
-                discovery::search(&words, op.as_deref(), limit)?.dump()
-            );
-            Ok(())
+            let input = words.join(" ");
+            let result = if input.contains(',') || compact {
+                let mut rows = std::collections::BTreeMap::new();
+                for term in input.split(',').map(str::trim) {
+                    if rows.contains_key(term) {
+                        continue;
+                    }
+                    if compact
+                        && limit == 1
+                        && let Some(route) = discovery::compact_route(term, op.as_deref())
+                    {
+                        rows.insert(term.to_owned(), route);
+                        continue;
+                    }
+                    let mut found = discovery::search(&[term.to_owned()], op.as_deref(), limit)?;
+                    if compact {
+                        let mut paths = vec![];
+                        for field in found["fields"].items()? {
+                            for name in field["ops"].items()? {
+                                paths.push(st(&format!("{}.{}", name.s()?, field["path"].s()?)));
+                            }
+                        }
+                        if paths.is_empty() {
+                            for item in found["ops"].items()? {
+                                paths.push(item["op"].clone());
+                            }
+                        }
+                        let partial = found["partial"] != J::Null;
+                        found = crate::arr(paths);
+                        if partial {
+                            found = obj([("partial", found)]);
+                        }
+                    }
+                    rows.insert(term.to_owned(), found);
+                }
+                J::Obj(rows)
+            } else {
+                discovery::search(&words, op.as_deref(), limit)?
+            };
+            Ok(result)
+        }
+        Some("preset") if args.len() <= 3 => {
+            discovery::preset(&args[1..].iter().map(String::as_str).collect::<Vec<_>>())
         }
         Some("template") => {
-            let mut target: Option<&str> = None;
+            let mut target = None;
             let mut minimal = false;
-            let mut script = false;
             for arg in &args[1..] {
                 if arg == "--minimal" {
                     minimal = true;
-                } else if arg == "--script" {
-                    script = true;
                 } else if arg.starts_with('-') {
                     return fail(&format!("unknown tool template flag '{arg}'"));
                 } else if target.is_none() {
@@ -788,11 +841,59 @@ fn run_tool(args: &[String]) -> R<()> {
                     return fail("tool template accepts at most one template name");
                 }
             }
-            let template = discovery::template(target, minimal)?;
-            if script {
-                print!("{}", job_script::print(&template));
+            discovery::template(target, minimal)
+        }
+        _ => fail("expected index, controls, domain, describe, search, facts, template or preset"),
+    }
+}
+fn run_tool(args: &[String]) -> R<()> {
+    match args.first().map(String::as_str) {
+        Some("beat-review") => {
+            let [_, file] = args else {
+                return fail("usage: formframe tool beat-review JOB.json --json");
+            };
+            println!("{}", beat_review::report(Path::new(file))?.reply_text());
+            Ok(())
+        }
+        Some("camera-motion") => {
+            println!("{}", camera_motion::report(&args[1..])?.dump());
+            Ok(())
+        }
+        Some("region") => {
+            println!("{}", region::report(&args[1..])?.dump());
+            Ok(())
+        }
+        Some("screening") => {
+            println!("{}", screening::report(&args[1..])?.dump());
+            Ok(())
+        }
+        Some("reel") => {
+            let result = reel::report(&args[1..], crate::media::ffmpeg())?;
+            println!("{}", result.dump());
+            Ok(())
+        }
+        Some("describe") if args.len() == 1 => {
+            println!("{}", discovery::full_schema_json());
+            Ok(())
+        }
+        Some("facts" | "index" | "controls" | "describe" | "search") => {
+            println!("{}", tool_value(args)?.dump());
+            Ok(())
+        }
+        Some("domain") if args.len() == 2 => {
+            println!("{}", tool_value(args)?.dump());
+            Ok(())
+        }
+        Some("template") => {
+            if args.iter().any(|a| a == "--script") {
+                let args = args
+                    .iter()
+                    .filter(|a| *a != "--script")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                print!("{}", job_script::print(&tool_value(&args)?));
             } else {
-                println!("{}", template.dump());
+                println!("{}", tool_value(args)?.dump());
             }
             Ok(())
         }
@@ -813,11 +914,7 @@ fn run_tool(args: &[String]) -> R<()> {
             Ok(())
         }
         Some("preset") if args.len() <= 3 => {
-            println!(
-                "{}",
-                discovery::preset(&args[1..].iter().map(String::as_str).collect::<Vec<_>>())?
-                    .dump()
-            );
+            println!("{}", tool_value(args)?.dump());
             Ok(())
         }
         Some("vfx-review") if args.len() == 3 => {

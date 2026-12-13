@@ -11,10 +11,32 @@ mod surface;
 mod typography;
 mod vector;
 
+pub(crate) fn alpha_mask(layer: &J, n: usize, t: f64) -> R<Vec<u8>> {
+    let job = obj([
+        ("op", st("shot")),
+        ("frame", num(0)),
+        ("output", st("layer.png")),
+        ("ui", obj([("layers", arr([layer.clone()]))])),
+    ]);
+    crate::validate(&job)?;
+    let job = prepare(&job)?.ok_or("expected a UI layer")?;
+    let mut graph = super::Ui::parse(&job["ui"], n, n, 30., &[], true)?.ok_or("empty layer")?;
+    let frame = (t * 30.).round() as usize;
+    graph.place(frame..=frame, &[vec![]]);
+    let mut img = Image {
+        w: n,
+        h: n,
+        rgb: vec![0; n * n],
+    };
+    graph.paint(&mut img, frame, Target::Alpha);
+    Ok(img.rgb)
+}
+
 use super::{Hist, Image, Target, rgb};
 use crate::{R, fail, json::*};
 use motion::{Curve, Props};
 pub(crate) use prepare::{edges, prepare};
+pub(crate) use speech::jaw_envelope;
 use std::collections::{BTreeMap, BTreeSet};
 use surface::{Affine, Surface};
 use typography::Typography;
@@ -166,6 +188,8 @@ pub(super) struct Graph {
     track: Option<usize>,
     lag: f64,
     sampling: analysis::Sampling,
+    map_only: Vec<bool>,
+    layout_runs: report::LayoutRuns,
     roots: Vec<usize>,
     nodes: Vec<Layer>,
     reports: BTreeSet<String>,
@@ -284,10 +308,13 @@ impl Graph {
             }
         }
         let mut reports = BTreeSet::new();
+        if ui["measure"]["all"] == J::Bool(true) && ui["report"] == J::Null {
+            reports.extend(["kinematics", "exposure", "layout"].map(str::to_owned));
+        }
         for r in ui["report"].list()? {
             reports.insert(choice(
                 r,
-                "sync layout motion read style expanded sheet audio kinematics exposure palette effects",
+                "sync layout layout_runs motion read style expanded sheet audio kinematics exposure palette effects",
             )?);
         }
         let mut g = Self {
@@ -299,6 +326,8 @@ impl Graph {
             lag: bounded(&ui["camera"]["lag_s"], 0., 0., 60.)?,
             track: None,
             sampling: Default::default(),
+            map_only: vec![],
+            layout_runs: Default::default(),
             roots: vec![],
             nodes: vec![],
             reports,
@@ -338,6 +367,18 @@ impl Graph {
                 return fail("camera.track requires an independent depth=1 root");
             }
             g.track = Some(i);
+        }
+        // Map-only groups paint their children into a source, never into the scene.
+        g.map_only = vec![false; g.nodes.len()];
+        for (i, layer) in g.nodes.iter().enumerate() {
+            g.map_only[i] |= layer.source;
+            if g.map_only[i]
+                && let Content::Group(children) = &layer.content
+            {
+                for &child in children {
+                    g.map_only[child] = true;
+                }
+            }
         }
         g.sampling = analysis::Sampling::parse(&ui["measure"], &g)?;
         g.workspace = w
@@ -400,6 +441,7 @@ impl Graph {
         if depth > 24 || self.nodes.len() + items.len() > 8192 {
             return fail("ui.layers: expanded layer limit");
         }
+        vector::check_radii(items, path)?;
         let mut out = vec![];
         let mut names = BTreeMap::new();
         for (i, j) in items.iter().enumerate() {
@@ -559,11 +601,8 @@ impl Graph {
             "image" => {
                 let im = &j["image"];
                 check(im, "file w h")?;
-                let file = im["file"].s()?;
-                if std::fs::metadata(file)?.len() > 64 << 20 {
-                    return fail("image exceeds 64 MiB");
-                }
-                let (w, h, pixels) = crate::material::decode_rgba(&std::fs::read(file)?, 8192)?;
+                let file = std::path::Path::new(im["file"].s()?);
+                let (w, h, pixels) = crate::material::decode_rgba(file, cx.left)?;
                 cx.left = cx
                     .left
                     .checked_sub(pixels.len())
@@ -904,6 +943,19 @@ impl Graph {
             .unwrap_or(0.)
             * l.gain
     }
+    fn measured_states(&self, t: f64) -> Vec<State> {
+        let mut states = self.states(t);
+        // Groups precede their children. A child cannot extend beyond a clipped
+        // ancestor's box. Keep the original work surfaces for rasterization.
+        for (i, layer) in self.nodes.iter().enumerate() {
+            if let Content::Group(children) = &layer.content {
+                for &k in children {
+                    states[k].b = intersect(states[k].b, states[i].b);
+                }
+            }
+        }
+        states
+    }
     fn states(&self, t: f64) -> Vec<State> {
         let mut states = vec![State::default(); self.nodes.len()];
         for &i in &self.roots {
@@ -1168,8 +1220,8 @@ impl Graph {
             },
             (target == Target::Rgb).then_some(&mut stats),
         );
-        stats.1.finish(self, &dst);
         dst.finish(img, target);
+        stats.1.finish(self, &dst, img);
         stats
     }
     fn stack(
@@ -1263,6 +1315,7 @@ impl Graph {
                 mattes.insert(i, s);
                 continue;
             }
+            let mut underlay = Vec::new();
             if let Some(data) = stats.as_deref_mut()
                 && (l.kind == "text"
                     || self.reports.contains("read")
@@ -1270,7 +1323,16 @@ impl Graph {
                 && (valid(states[i].b) || states[i].temporal)
             {
                 let row = data.0.entry(i).or_default();
-                let (n, a, b) = s.measure(dst, ancestors, img, &mut row.hist);
+                let expose = data.1.active()
+                    && self.reports.contains("exposure")
+                    && self.sampling.ids.contains(&i);
+                let (n, a, b) = s.measure(
+                    dst,
+                    ancestors,
+                    img,
+                    &mut row.hist,
+                    expose.then_some(&mut underlay),
+                );
                 row.area += a;
                 row.count += n;
                 row.frames += 1;
@@ -1279,7 +1341,7 @@ impl Graph {
                 }
             }
             if let Some(data) = stats.as_deref_mut() {
-                data.1.record(self, i, &s, combine, data.0.get(&i));
+                data.1.record(self, i, &s, combine, underlay);
             }
             dst.composite(
                 &s,

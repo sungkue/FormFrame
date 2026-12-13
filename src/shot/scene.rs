@@ -27,6 +27,7 @@ pub(super) struct Scene<'j> {
     pub(super) hi: [f64; 3],
     pub(super) terrain_built: Option<crate::environment::TerrainBuilt>,
     pub(super) instance_groups: Vec<crate::environment::InstanceGroupBuilt>,
+    pub(super) has_optics: bool,
     pub(super) env_far: f64,
     /// `shot.auto` parsed from the job as written (all off without `auto`).
     pub(super) auto: crate::film::auto::AutoSwitch,
@@ -34,10 +35,12 @@ pub(super) struct Scene<'j> {
     pub(super) subjects: Vec<usize>,
     /// Per actor, its part of `lo`/`hi` (infinite when the actor does not frame the shot).
     pub(super) actor_bounds: Vec<(V, V)>,
+    pub(super) physics_facts: J,
     pub(super) script: Option<crate::acting::Script>,
     /// `result.acting.stage` table (J::Null without `stage`).
     pub(super) stage_rows: J,
     pub(super) ui: Option<crate::ui::Ui>,
+    pub(super) lut: Option<super::direct::Lut>,
     /// `screen_shaders`: (pass, [t0, t1] output s, hold, to).
     pub(super) screen: Vec<(
         crate::screen_shader::ScreenShaderSpec,
@@ -157,7 +160,9 @@ impl<'j> Scene<'j> {
             || j["camera"]["dolly_zoom"] != J::Null
             || camera_keys.iter().any(|k| k["shot_size"] != J::Null);
         let fp_cfg = camera::FirstPersonConfig::parse(j)?;
-        let explicit_camera = !fp_cfg.active
+        let explicit_camera = j["direct"]["physics"] == J::Null
+            && j["direct"]["motion"] == J::Null
+            && !fp_cfg.active
             && !has_rig
             && j["framing_qa"] != J::Bool(true)
             && (complete(&j["camera"])
@@ -193,17 +198,7 @@ impl<'j> Scene<'j> {
             .collect::<R<Vec<_>>>()?;
         let mut actors = vec![];
         let mut actor_shell_cfgs: Vec<Option<crate::shell::ShellDynamicsConfig>> = vec![];
-        let parse_wind3 = |v: &J, d: [f32; 3]| -> R<[f32; 3]> {
-            if *v == J::Null {
-                Ok(d)
-            } else {
-                let n = v.numbers::<3>()?;
-                Ok([n[0] as f32, n[1] as f32, n[2] as f32])
-            }
-        };
-        let shot_wind = parse_wind3(&j["wind"], [0.0; 3])?;
-        let shot_shell_dyn =
-            crate::shell::parse_shell_dynamics(&j["shell_dynamics"], None, shot_wind)?;
+        let shot_shell_dyn = crate::shell::parse_shell_dynamics(j, None)?;
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         let mut texture_budget = (mem_limit / 4).max(64 << 20);
@@ -213,6 +208,9 @@ impl<'j> Scene<'j> {
             } else {
                 film.working_bytes(w, h, &render_names)
             };
+        if budget > mem_limit {
+            return over_budget("the frame buffers and glyphs", budget, mem_limit);
+        }
         let specs: Vec<&J> = std::iter::once(j)
             .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
             .chain(j["actors"].list()?)
@@ -228,6 +226,12 @@ impl<'j> Scene<'j> {
         // One decision for model and mesh_sequence actors: drawn Materials take material_keys color and
         // emissive as a paint patch, clay surfaces take them as FrameMatMod.
         let draws_paint = !zero && j["appearance"].s().unwrap_or("material") == "material";
+        // Validate every rule once, including those targeting another actor.
+        let rules = if draws_paint {
+            crate::material::Rule::parse(j)?
+        } else {
+            vec![]
+        };
         // Staging and the script place actors from rest geometry: their full models load and are charged
         // here, in actor order, and the actor loop reuses them uncharged. Only a timeline reads the
         // patched spec; other readers keep the request.
@@ -320,13 +324,14 @@ impl<'j> Scene<'j> {
                         sm
                     };
                     let sp = if draws_paint {
-                        let mat = Materials::load_for(
+                        let mat = Materials::load_with_rules(
                             &sm,
                             j,
                             Some(ai),
                             texture_budget.min(mem_limit - budget),
                             need_mat_uv,
                             decoded_for(&mut decoded, &sm),
+                            &rules,
                         )?;
                         texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
                         budget += mat.footprint();
@@ -384,13 +389,14 @@ impl<'j> Scene<'j> {
             let physics = crate::physics::Physics::new(a, &model)?;
             let mat_keys = crate::material::MaterialKeys::parse(j, a, &model, !draws_paint)?;
             let paint = if has_explicit_model && draws_paint {
-                let material = Materials::load_for(
+                let material = Materials::load_with_rules(
                     &model,
                     j,
                     Some(ai),
                     texture_budget.min(mem_limit - budget),
                     !mat_keys.is_empty(),
                     decoded_for(&mut decoded, &model),
+                    &rules,
                 )?;
                 texture_budget = texture_budget.saturating_sub(material.texture_bytes());
                 Some(material)
@@ -471,15 +477,9 @@ impl<'j> Scene<'j> {
                     )
                 })
                 .collect();
-            let actor_wind = parse_wind3(&a["wind"], shot_wind)?;
-            let actor_shell_dyn = crate::shell::parse_shell_dynamics(
-                &a["shell_dynamics"],
-                Some(shot_shell_dyn),
-                actor_wind,
-            )?;
-            let raw_shell_meta = crate::shell::parse_shell_asset_meta(&model);
+            let actor_shell_dyn = crate::shell::parse_shell_dynamics(a, Some(shot_shell_dyn))?;
             let shell_meta = if actor_shell_dyn.enabled {
-                raw_shell_meta
+                crate::shell::parse_shell_asset_meta(&model)
             } else {
                 None
             };
@@ -509,7 +509,7 @@ impl<'j> Scene<'j> {
         } else {
             // I8: the script's `say` lines in output seconds, for `ui.subtitles.from: "script"`
             let mut said = vec![];
-            for s in &script {
+            if let Some(s) = &script {
                 for i in s
                     .items
                     .iter()
@@ -565,6 +565,22 @@ impl<'j> Scene<'j> {
         } else {
             Vec::new()
         };
+        let has_optics = actors.iter().any(|a| {
+            a.paint.as_ref().is_some_and(Materials::has_optics)
+                || a.sequence.as_ref().is_some_and(|s| {
+                    s.frames
+                        .iter()
+                        .any(|(_, p)| p.as_ref().is_some_and(Materials::has_optics))
+                })
+        }) || instance_groups
+            .iter()
+            .any(|g| g.paint.as_ref().is_some_and(Materials::has_optics));
+        if has_optics && !zero && render_names.iter().any(|name| name == "rgb") {
+            budget = budget.saturating_add(w * h * film.ss * film.ss * 16);
+            if budget > mem_limit {
+                return over_budget("the optical HDR and depth buffers", budget, mem_limit);
+            }
+        }
         let mut env_far = terrain_cfg.map_or(0.0f64, |t| t.radius * 1.45);
         for ig in &instance_groups {
             let sx = f64::from(ig.crown_center_ext[3]) * 2.0 + 50.0;
@@ -596,12 +612,19 @@ impl<'j> Scene<'j> {
             hi,
             terrain_built,
             instance_groups,
+            has_optics,
             env_far,
             auto,
             subjects,
             actor_bounds,
+            physics_facts: J::Null,
             script,
             stage_rows,
+            lut: j["direct"]["lut"]
+                .s()
+                .ok()
+                .map(super::direct::Lut::load)
+                .transpose()?,
             ui,
             screen,
             screen_pictures,

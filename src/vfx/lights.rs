@@ -393,9 +393,10 @@ mod tests {
     #[test]
     fn thirty_three_lights_drop_the_weakest_one() {
         let frame: Vec<(usize, f64)> = (0..33).map(|k| (k, 1. + k as f64)).collect();
-        assert_eq!(over_budget(&[frame.clone()], 32), [0]);
-        assert_eq!(over_budget(&[frame.clone()], 31), [0, 1]);
-        assert!(over_budget(&[frame], 33).is_empty());
+        let frames = [frame];
+        assert_eq!(over_budget(&frames, 32), [0]);
+        assert_eq!(over_budget(&frames, 31), [0, 1]);
+        assert!(over_budget(&frames, 33).is_empty());
     }
 
     #[test]

@@ -65,6 +65,22 @@ struct Energy {
     pauses: Vec<Span>,
     spans: Vec<Span>,
 }
+pub(crate) fn jaw_envelope(file: &str) -> R<Vec<f64>> {
+    let data = Energy::decode(Path::new(file))?;
+    let peak = data.rms.iter().copied().fold(0., f64::max);
+    let mut y = 0.;
+    let mut out = Vec::with_capacity(data.rms.len());
+    for x in data.rms {
+        let opening = if x > data.threshold {
+            (x / peak).sqrt()
+        } else {
+            0.
+        };
+        y += (opening - y) * if opening > y { 0.65 } else { 0.32 };
+        out.push(y);
+    }
+    Ok(out)
+}
 impl Energy {
     fn measure(mut stream: impl Read) -> R<Self> {
         let mut bytes = [0; WINDOW * 4];

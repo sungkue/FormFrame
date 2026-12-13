@@ -97,12 +97,14 @@ fn sample_hz(duration: f64, pose_at: impl Fn(f64) -> Vec<Tr>) -> Vec<Vec<Tr>> {
         .collect()
 }
 
+type Stepping = (Vec<f64>, Vec<f64>, f64, Vec<f64>);
+
 /// Stepping of one loop of `tracks` (per limb, the forward contact coordinate per sample, the seam
 /// sample excluded): touchdown = most forward sample (AEP), liftoff = most backward (PEP).
 /// Returns per-limb offsets and duties (cycle fractions, limb 0 touching down at 0), the loop
 /// fraction at which limb 0 touches down, and per-limb stance speed (travel / stance time).
 /// None when some limb's contact never moves fore and aft.
-fn stepping(tracks: &[Vec<f64>], period: f64) -> Option<(Vec<f64>, Vec<f64>, f64, Vec<f64>)> {
+fn stepping(tracks: &[Vec<f64>], period: f64) -> Option<Stepping> {
     let (mut td, mut duty, mut speed) = (vec![], vec![], vec![]);
     for s in tracks {
         let n = s.len() as f64;
@@ -631,6 +633,8 @@ fn plant(m: &Model, body: &LocoBody, pose: &mut [Tr], goals: &[Goal], poles: &[V
     }
 }
 
+type PosesAndContacts = (Vec<Vec<Tr>>, Vec<Vec<bool>>);
+
 pub(crate) fn synthesize(
     m: &Model,
     body: &LocoBody,
@@ -639,7 +643,7 @@ pub(crate) fn synthesize(
     p: &Planned,
     fps: f64,
     skip_bones: &[usize],
-) -> R<(Vec<Vec<Tr>>, Vec<Vec<bool>>)> {
+) -> R<PosesAndContacts> {
     let n = p.samples.len();
     if n == 0 {
         return Ok((vec![], vec![]));

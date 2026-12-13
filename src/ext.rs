@@ -176,9 +176,7 @@ pub trait CustomOpHandler: Send + Sync {
     }
 }
 
-/// 2. Expands a shot field into core scene fields (`terrain`, `instances`, `actors`, materials)
-/// before any frame is evaluated: procedural outdoor terrain, instanced ecosystems,
-/// procedural PBR looks and multi-actor crowd trajectories.
+/// 2. Expands a shot field into core scene fields (`terrain`, `instances`, `actors`, materials) before any frame is evaluated.
 pub trait SceneSynthesisHook: Send + Sync {
     fn name(&self) -> &str;
     fn shot_field(&self) -> &str;
@@ -769,10 +767,13 @@ pub(crate) fn merge_fragment(result: &mut J, source: &str, fragment: J) -> R<()>
             (_, slot @ J::Null, v) => *slot = v,
             (_, J::Obj(dst), J::Obj(src)) => {
                 for (sk, sv) in src {
-                    if dst.contains_key(&sk) {
-                        clashes.push(format!("{k}.{sk}"));
-                    } else {
-                        dst.insert(sk, sv);
+                    match dst.entry(sk) {
+                        std::collections::btree_map::Entry::Occupied(entry) => {
+                            clashes.push(format!("{k}.{}", entry.key()));
+                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(sv);
+                        }
                     }
                 }
             }

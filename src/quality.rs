@@ -875,11 +875,11 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     };
     let [[bone_warn, bone_fail], [mark_warn, mark_fail]] = bounds;
     let severity = |v: f64, warn: f64| if warn > 0. { v / warn } else { v };
-    let mut gate_bones: Vec<(usize, Vec<usize>, Peak, [f64; 3])> = ids
+    let mut gate_bones: Vec<_> = ids
         .iter()
         .map(|&id| (id, Vec::new(), Peak::default(), [0.0; 3]))
         .collect();
-    let mut gate_marks: Vec<((usize, V), Vec<usize>, Peak, [f64; 3])> = marks
+    let mut gate_marks: Vec<_> = marks
         .iter()
         .map(|&mk| (mk, Vec::new(), Peak::default(), [0.0; 3]))
         .collect();

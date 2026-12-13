@@ -110,6 +110,11 @@ def wave_one(folder, send):
     n, = struct.unpack_from("<I", data, 12)
     doc = json.loads(data[20:20+n])
     assert "mesh" not in doc["nodes"][3] and len(doc["animations"]) == 1
+    for node in doc["nodes"]:
+        assert all(node[k] is not None for k in ("camera","skin","children") if k in node),node
+    for mesh in doc["meshes"]:
+        for prim in mesh["primitives"]:
+            assert all(prim[k] is not None for k in ("indices","material","targets") if k in prim),prim
     coat = next(node for node in doc["nodes"] if node.get("name","").startswith("coat/"))
     attrs = doc["meshes"][coat["mesh"]]["primitives"][0]["attributes"]
     assert coat["skin"] == 0
@@ -389,7 +394,7 @@ def wave2(folder, send, rt):
     doc["nodes"].append(dict(mesh=1,name="Body"))
     (folder/"surface.gltf").write_text(json.dumps(doc))
     def saved_score(result):
-        return json.loads(Path(result["quality_file"]).read_text())
+        return json.loads(Path(result["quality_file"]).read_bytes())
     (folder/"static-map.json").write_text(json.dumps(dict(bones=[])))
     static={**rt,"model":"sides.gltf","mapping":"static-map.json","interpolation":"linear"}
     cfg=dict(limits=[dict(bone="#1",min_deg=15,max_deg=25)],apparel=[dict(primitive=0,body_from="bodyA",body_to="bodyB",radius=.24)])
@@ -439,7 +444,10 @@ def wave_four(folder, send, rt):
     def glb(path):
         raw = (folder/path).read_bytes()
         size, = struct.unpack_from("<I", raw, 12)
-        return json.loads(raw[20:20+size]), raw[28+size:]
+        doc=json.loads(raw[20:20+size])
+        assert all(doc[k] is not None for k in ("animations","images","skins") if k in doc),path
+        assert all(p.get("targets",[]) is not None for m in doc["meshes"] for p in m["primitives"]),path
+        return doc, raw[28+size:]
     def rows(asset, index):
         doc, binary = asset
         acc = doc["accessors"][index]
@@ -928,6 +936,22 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
     assert [round(x["#0"][0],3) for x in held]==[0,0,.75,1]
     send(dict(op="overlay",video="compare.mp4",source_size=[128,128],views2d={"joints":{"p":[[25,25]]*38,"q":[[80,80]]*38}},edges=[["p","q"]],frames=[0,6,12],output="overlay.png",size=64))
     assert png(folder/"overlay.png")==png(folder/"ref.png") and (folder/"overlay.png").read_bytes()!=(folder/"ref.png").read_bytes()
+    track={"joints":{"p":[[25,25]]*38,"q":[[80,80]]*38}}
+    (folder/"views").mkdir(exist_ok=True)
+    (folder/"views/track.json").write_text(json.dumps(track))
+    (folder/"views/panels.json").write_text(json.dumps({"main":"track.json"}))
+    overlay_job=dict(op="overlay",video="compare.mp4",source_size=[128,128],edges=[["p","q"]],frames=[0,6,12],size=64)
+    for i,views in enumerate([{"main":track},{"main":"views/track.json"},"views/track.json","views/panels.json"]):
+        dest=f"overlay-{i}.png"
+        job=dict(overlay_job,views2d=views,output=dest)
+        assert send(dict(job,dry_run=True))["preview"]["source_frames"]==38 and not (folder/dest).exists()
+        send(job)
+        assert (folder/dest).read_bytes()==(folder/"overlay.png").read_bytes()
+    for dry in [True,False]:
+        job=dict(overlay_job,output="ambiguous.png",dry_run=dry)
+        assert "one panel" in send(dict(job,views2d={"a":track,"b":track}),False)
+        assert "missing views2d joint q" in send(dict(job,views2d={"joints":{"p":[None]*38}}),False)
+        assert not (folder/"ambiguous.png").exists()
     assert send(dict(op="trails",clip="#0",skeleton=True,hit_frame=15,size=64,output="bones.png"))["skeleton_edges"]==2
     manifest=dict(op="batch",root_dir="versioned",actions=[dict(name="alien",version="v1",steps=[dict(id="export",**{k:v for k,v in rt.items() if k!="output"},model="creature.gltf"),dict(id="poses",op="sheet",model="@export",clip="take",size=64,phases=[{"from":0,"name":"예고"}])])])
     plan=send({**manifest,"dry_run":True});assert not (folder/"versioned").exists()
@@ -1732,6 +1756,19 @@ def wave_twelve(folder,send):
     subprocess.run(["ffmpeg","-nostdin","-v","error","-f","rawvideo","-pixel_format","gray","-video_size",f"{size*3}x{size}","-framerate",str(fps),"-i","pipe:0","-c:v","ffv1",str(folder/"motion.mkv")],input=b"".join(frames),check=True)
     result=send(dict(op="silhouette-fit",model=model,video="motion.mkv",cameras="cams.json",clip="capture",output="motion.glb",from_video=True,bg_mode="bilinear",shadow_suppress=True,use_hull=True,auto_limits=True,auto_foot_lock=True,smooth_sigma=.6,pyramid=[80,160]))
     mem=send.metrics.copy()
+    assert result["timing"]["basis"]=="fps"
+    source=dict(op="silhouette-fit",model=model,video="motion.mkv",cameras="cams.json",clip="pts",output="pts.glb",from_video=True,video_range=[1,3],fps=fps*2,use_video_pts=True,iterations=1,pyramid=[80])
+    timing=send(source)["timing"]
+    assert timing["basis"]=="video_pts" and timing["max_abs_delta_s"]<1e-6,timing
+    data=(folder/"pts.glb").read_bytes()
+    n,=struct.unpack_from("<I",data,12)
+    doc=json.loads(data[20:20+n])
+    animation=next(a for a in doc["animations"] if a["name"]=="pts")
+    for sampler in animation["samplers"]:
+        accessor=doc["accessors"][sampler["input"]]
+        view=doc["bufferViews"][accessor["bufferView"]]
+        times=struct.unpack_from("<3f",data,28+n+view.get("byteOffset",0)+accessor.get("byteOffset",0))
+        assert times[0]==0 and 0<times[1]<times[2] and abs(times[2]-2/fps)<0.0011,times
     poses=send(dict(op="sample",model="motion.glb",clip="capture",fps=fps,frames=list(range(len(frames))),bones=["left_hand","right_foot","pelvis"]))
     errors=[math.dist(p["left_hand"],v) for p,v in zip(poses,truth)]
     slide=max(math.dist(p["right_foot"],poses[0]["right_foot"]) for p in poses)

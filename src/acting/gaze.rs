@@ -149,6 +149,7 @@ impl Shift {
             chest_at: t0 + tu.chest_lag_s,
         }
     }
+    #[cfg(test)]
     fn done(&self, t: f64) -> bool {
         t >= (self.t0 + self.de)
             .max(self.head_at + self.dh)
@@ -355,7 +356,7 @@ fn blink_morph(m: &Model) -> Option<(usize, usize)> {
                 .list()
                 .ok()?
                 .iter()
-                .position(|v| v.s().is_ok_and(|s| named(s)))?;
+                .position(|v| v.s().is_ok_and(&named))?;
             Some((x.node, k))
         })
 }

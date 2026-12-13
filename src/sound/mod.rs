@@ -1333,6 +1333,17 @@ fn events<'s>(sc: &'s Scene, o: &J, at: &str, gate: f64, out: &mut Vec<Onset<'s>
     };
     let before = out.len();
     for e in &sc.events {
+        let gain = if let Ok(preset) = o["_impact"].s() {
+            let Some((material, impulse)) = &e.impact else {
+                continue;
+            };
+            if material != preset {
+                continue;
+            }
+            (impulse / o["_ref_ns"].f()?).min(1.).sqrt()
+        } else {
+            1.
+        };
         let k = e.kind.as_deref();
         if glob(pat.as_bytes(), e.name.as_bytes())
             && shot.is_none_or(|s| s == e.shot)
@@ -1342,7 +1353,7 @@ fn events<'s>(sc: &'s Scene, o: &J, at: &str, gate: f64, out: &mut Vec<Onset<'s>
                 t: e.t + delay,
                 src: e.name.clone(),
                 gate,
-                vel: 1.,
+                vel: gain,
                 note: None,
                 ev: Some(e),
             });
@@ -1552,8 +1563,10 @@ fn locate(
     }
 }
 
+type ReverbSends = Vec<(usize, f64)>;
+
 /// `layers[i]` after the preset merge; also returns its sends (reverb, level) and `modal` rows.
-fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f64)>, Vec<J>)> {
+fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, ReverbSends, Vec<J>)> {
     let at = format!("layers[{i}]");
     let id = c.ids[i];
     let ts = positive_or(&l["time_scale"], &format!("{at}.time_scale"), 1.)?;
@@ -1576,7 +1589,7 @@ fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f
     };
     let pitch_st = cx.field(l, &at, "pitch_st", Some(0.))?;
     cx.pitch_hi = 2f64.powf((pitch_st.range()[1] + vary[0] / 100.) / 12.);
-    let space = Space::parse(&l["space"], &format!("{at}.space"))?;
+    let space = Space::parse(&l["space"], &format!("{at}.space"), c.sr)?;
     let trig: Vec<&str> = TRIGGERS.into_iter().filter(|k| l[*k] != J::Null).collect();
     if trig.len() > 1 {
         return fail(&format!(
@@ -1798,6 +1811,11 @@ fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f
             &at,
             l["space"] != J::Null,
         );
+        if space.has_occluders() && matches!(place, Place::Off) {
+            return fail(&format!(
+                "{at}.space.occluders: provide distance_m or a source position and shot trajectory"
+            ));
+        }
         if let Some(v) = o.ev.and_then(|e| e.speed) {
             sig[Signal::Speed as usize] = Some(v);
         }
@@ -2059,6 +2077,46 @@ fn plan(j: &J) -> R<Plan> {
     }
     let mut merged = Vec::with_capacity(raws.len());
     for (i, raw) in raws.iter().enumerate() {
+        if raw["impact_ref_ns"] != J::Null {
+            let reference = positive(&raw["impact_ref_ns"], "impact_ref_ns")?;
+            if ["preset", "parts", "source", "at_s", "seq", "on"]
+                .iter()
+                .any(|k| raw[k] != J::Null)
+            {
+                return fail("impact_ref_ns replaces preset, source, parts and triggers");
+            }
+            let mut materials = std::collections::BTreeSet::new();
+            for (preset, _) in scene.events.iter().filter_map(|e| e.impact.as_ref()) {
+                if !matches!(
+                    preset.as_str(),
+                    "impact" | "impact_glass" | "impact_stone" | "impact_wood"
+                ) {
+                    return fail("unknown impact_preset");
+                }
+                materials.insert(preset);
+            }
+            if materials.is_empty() {
+                return fail("impact_ref_ns needs shots[].events with impact and impulse_ns");
+            }
+            for material in materials {
+                let mut l = raw.clone();
+                l["id"] = st(&format!("{}_{}", raw["id"].s()?, material));
+                let mut base = presets::preset(material)?;
+                if let J::Obj(b) = &mut base {
+                    for k in TRIGGERS {
+                        b.remove(k);
+                    }
+                }
+                crate::film::fill(&mut l, &base);
+                l["on"] = obj([
+                    ("match", st("*")),
+                    ("_impact", st(material)),
+                    ("_ref_ns", J::Num(reference)),
+                ]);
+                merged.push(l);
+            }
+            continue;
+        }
         let mut l = raw.clone();
         if raw["preset"] != J::Null {
             let a = format!("layers[{i}].preset");
@@ -2890,7 +2948,13 @@ impl<'p> Voice<'p> {
     }
 
     /// Adds the voice into `out` (direct) and `send` (reverb tap) from its current sample on.
-    fn run(&mut self, out: &mut [[f64; 2]], send: &mut [f64], sr: f64) {
+    fn run(
+        &mut self,
+        out: &mut [[f64; 2]],
+        send: &mut [f64],
+        sr: f64,
+        occlusion: &mut bind::OcclusionMeter,
+    ) {
         let ch = self.lay.ch;
         for (o, s) in out.iter_mut().zip(send.iter_mut()) {
             if self.pos.is_multiple_of(CTL) {
@@ -2898,6 +2962,7 @@ impl<'p> Voice<'p> {
                 if self.done {
                     return;
                 }
+                self.ear.measure(occlusion, self.spec.at + self.pos);
             }
             let mut x = [0.; 2];
             for p in &mut self.parts {
@@ -2946,6 +3011,7 @@ enum Pass {
 /// One layer during a render pass.
 struct Lr<'p> {
     live: Vec<Voice<'p>>,
+    occlusion: bind::OcclusionMeter,
     next: usize,
     out: Vec<[f64; 2]>,
     send: Vec<f64>,
@@ -2985,6 +3051,7 @@ impl Sink {
 }
 
 struct LayerRun {
+    occlusion: bind::OcclusionMeter,
     meter: MeterOut,
     first: Option<usize>,
     last: Option<usize>,
@@ -3039,6 +3106,7 @@ fn render(
         .iter()
         .map(|l| Lr {
             live: vec![],
+            occlusion: Default::default(),
             next: 0,
             out: vec![[0.; 2]; BLOCK],
             send: vec![0.; BLOCK],
@@ -3102,7 +3170,12 @@ fn render(
             }
             for v in &mut l.live {
                 let i0 = v.spec.at.saturating_sub(b);
-                v.run(&mut l.out[i0..len], &mut l.send[i0..len], sr);
+                v.run(
+                    &mut l.out[i0..len],
+                    &mut l.send[i0..len],
+                    sr,
+                    &mut l.occlusion,
+                );
             }
             let peaks = &mut l.peaks;
             l.live.retain(|v| {
@@ -3174,6 +3247,7 @@ fn render(
         layers: ls
             .into_iter()
             .map(|l| LayerRun {
+                occlusion: l.occlusion,
                 meter: l.meter.finish(),
                 first: l.first,
                 last: l.last,
@@ -3264,6 +3338,36 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
     let db = |x: f64| J::Num(round1(x));
     let odb = |x: Option<f64>| x.map_or(J::Null, db);
     res["layer_cols"] = arr(LAYER_COLS.map(st));
+    if p.layers.iter().any(|l| l.space.has_occluders()) {
+        res["occlusion"] = obj([
+            ("method", st("segment_open_aabb")),
+            ("block_samples", num(CTL)),
+            (
+                "cols",
+                arr([
+                    "layer",
+                    "tested_blocks",
+                    "blocked_blocks",
+                    "missing_blocks",
+                    "first_blocked_sample",
+                    "last_blocked_sample",
+                    "max_boxes",
+                    "max_loss_db",
+                    "min_lowpass_hz",
+                ]
+                .map(st)),
+            ),
+            (
+                "rows",
+                arr(p
+                    .layers
+                    .iter()
+                    .zip(&run.layers)
+                    .filter(|(l, _)| l.space.has_occluders())
+                    .map(|(l, r)| r.occlusion.row(&l.id))),
+            ),
+        ]);
+    }
     res["layers"] = arr(p
         .layers
         .iter()
@@ -3366,6 +3470,63 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_occlusion_respects_segment_bounds_and_filters_the_rendered_signal() -> R<()> {
+        let sine = |boxes: &str| -> R<J> {
+            execute(&parse(
+                format!(
+                    r#"{{"op":"sound","dry_run":true,"duration_s":0.5,"sample_rate":48000,
+                "layers":[{{"id":"probe","gain_db":-20,"source":{{"osc":"sine","hz":5000}},
+                "space":{{"distance_m":4,"air_k":0,"rolloff":0,"delay":"none"{boxes}}}}}]}}"#
+                )
+                .as_bytes(),
+            )?)
+        };
+        let base = sine("")?;
+        assert_eq!(base["occlusion"], J::Null);
+        let clear = sine(
+            r#","occluders":[{"min":[0,-1,1],"max":[1,1,3]},{"min":[-1,-1,4],"max":[1,1,5]}]"#,
+        )?;
+        assert_eq!(base["total"], clear["total"]);
+        assert_eq!(clear["occlusion"]["rows"].items()?[0].items()?[2], num(0));
+        let muted =
+            sine(r#","occluders":[{"min":[-1,-1,1],"max":[1,1,2],"loss_db":12,"lowpass_hz":0}]"#)?;
+        let rms = |r: &J| r["total"]["rms_db"].f().unwrap();
+        assert!((rms(&base) - rms(&muted) - 12.).abs() < 0.2);
+        let filtered = sine(
+            r#","occluders":[{"min":[-1,-1,1],"max":[1,1,2],"loss_db":5},{"min":[-1,-1,2],"max":[1,1,3],"loss_db":7,"lowpass_hz":500}]"#,
+        )?;
+        assert!(rms(&filtered) < rms(&muted) - 18.);
+        let row = filtered["occlusion"]["rows"].items()?[0].items()?;
+        assert_eq!(row[1], num(750));
+        assert_eq!(row[1], row[2]);
+        assert_eq!(row[4], num(0));
+        assert_eq!(row[5], num(24000 - CTL));
+        assert_eq!(&row[6..], &[num(2), num(12), num(500)]);
+        assert!(sine(r#","occluders":[{"min":[1,0,0],"max":[0,1,1]}]"#).is_err());
+        assert!(
+            sine(r#","occluders":[{"min":[0,0,0],"max":[1,1,1],"lowpass_hz":25000}]"#).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn followed_source_crosses_world_box_only_during_part_of_the_shot() -> R<()> {
+        let j = parse(br#"{"op":"sound","dry_run":true,"duration_s":1,"sample_rate":16000,
+            "shots":[{"trajectory":{"fps":1,"frames":[
+                {"camera":{"pos":[10,0,0],"target":[10,0,1]},"actors":{"test":{"pos":[6,0,4]}}},
+                {"camera":{"pos":[10,0,0],"target":[10,0,1]},"actors":{"test":{"pos":[14,0,4]}}}]}}],
+            "layers":[{"id":"signal","follow":"test","source":{"osc":"sine","hz":440},
+                "space":{"occluders":[{"min":[9.5,-1,1.5],"max":[10.5,1,2.5]}]}}]}"#)?;
+        let report = execute(&j)?;
+        let row = report["occlusion"]["rows"].items()?[0].items()?;
+        assert_eq!(row[1], num(500));
+        assert!(row[2].u()? > 0 && row[2].u()? < row[1].u()?);
+        assert_eq!(row[3], num(0));
+        assert!(row[4].u()? > 0 && row[4].u()? < 8000 && row[5].u()? > 8000 && row[5].u()? < 15968);
+        Ok(())
+    }
 
     #[test]
     fn a_source_343_m_away_starts_one_second_late() -> R<()> {

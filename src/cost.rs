@@ -123,6 +123,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shot_cost_resolves_switches_and_exterior_stage() {
+        let mut shot =
+            parse(br#"{"op":"shot","width":160,"height":96,"frame":0,"ssaa":2}"#).unwrap();
+        for (key, value) in [
+            ("fog", true),
+            ("exposure", true),
+            ("sharpen", false),
+            ("chromatic_aberration", true),
+            ("lens", true),
+        ] {
+            shot[key] = J::Bool(value);
+            let mut out = obj([]);
+            attach(&mut out, estimate(&shot));
+            assert_eq!(out["cost"]["render"]["work"], num(160 * 96 * 4), "{key}");
+        }
+        shot["auto"] = obj([("stage", st("exterior"))]);
+        let mut out = obj([]);
+        // An explicit fog setting closes the automatic stage.
+        attach(&mut out, estimate(&shot));
+        assert_eq!(out["cost"]["atmosphere"], J::Null);
+        shot["fog"] = J::Null;
+        attach(&mut out, estimate(&shot));
+        assert_eq!(out["cost"]["atmosphere"]["work"], num(160 * 96));
+    }
+
+    #[test]
     fn measured_entry_over_the_limit_warns_with_halving_ratios() {
         let mut out = obj([]);
         let slow = entry(

@@ -18,7 +18,13 @@ pub fn transform(a: &J) -> R<Tr> {
 }
 fn shift(v: &mut J, by: usize) -> R<()> {
     if *v != J::Null {
-        *v = num(v.u()? + by)
+        *v = num(v.u()?.checked_add(by).ok_or("glTF index overflow")?)
+    }
+    Ok(())
+}
+fn shift_field(v: &mut J, key: &str, by: usize) -> R<()> {
+    if let Some(index) = v.get_mut(key) {
+        shift(index, by)?;
     }
     Ok(())
 }
@@ -54,10 +60,10 @@ fn resources(doc: &mut J, bin: &mut Vec<u8>, prop: &Model) -> R<(usize, usize)> 
             let mut v = item.clone();
             match key {
                 "bufferViews" => v["byteOffset"] = num(v["byteOffset"].opt_u(0)? + offset),
-                "accessors" | "images" => shift(&mut v["bufferView"], views)?,
+                "accessors" | "images" => shift_field(&mut v, "bufferView", views)?,
                 "textures" => {
-                    shift(&mut v["source"], images)?;
-                    shift(&mut v["sampler"], samplers)?
+                    shift_field(&mut v, "source", images)?;
+                    shift_field(&mut v, "sampler", samplers)?
                 }
                 "materials" => textures(&mut v, tex)?,
                 _ => {}
@@ -358,7 +364,7 @@ impl<'a> Transfer<'a> {
             }
         }
         let count = mesh.verts.len();
-        if let J::Arr(ts) = &mut prim["targets"] {
+        if let Some(J::Arr(ts)) = prim.get_mut("targets") {
             for (target, (dp, dn)) in ts.iter_mut().zip(deltas) {
                 for (key, values) in [("POSITION", dp), ("NORMAL", dn)] {
                     if !values.is_empty() {
@@ -486,7 +492,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             }
             if let J::Arr(cs) = &mut anim["channels"] {
                 for c in cs {
-                    shift(&mut c["target"]["node"], start)?;
+                    shift_field(&mut c["target"], "node", start)?;
                 }
             }
             doc["animations"].push(anim)?;
@@ -499,8 +505,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if transfer.is_none() {
             for src in prop.doc["skins"].list()? {
                 let mut skin = src.clone();
-                shift(&mut skin["inverseBindMatrices"], acc)?;
-                shift(&mut skin["skeleton"], start)?;
+                shift_field(&mut skin, "inverseBindMatrices", acc)?;
+                shift_field(&mut skin, "skeleton", start)?;
                 if let J::Arr(js) = &mut skin["joints"] {
                     for j in js {
                         shift(j, start)?
@@ -511,12 +517,12 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         }
         for (i, src) in prop.doc["nodes"].items()?.iter().enumerate() {
             let mut node = src.clone();
-            shift(&mut node["camera"], cameras)?;
+            shift_field(&mut node, "camera", cameras)?;
             if transfer.is_none() {
-                shift(&mut node["skin"], skins)?
+                shift_field(&mut node, "skin", skins)?
             }
             node["name"] = st(&format!("{prefix}/{}", prop.names[i]));
-            if let J::Arr(cs) = &mut node["children"] {
+            if let Some(J::Arr(cs)) = node.get_mut("children") {
                 for c in cs {
                     shift(c, start)?
                 }
@@ -529,14 +535,14 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     .clone();
                 if let J::Arr(ps) = &mut mesh["primitives"] {
                     for (k, p) in ps.iter_mut().enumerate() {
-                        shift(&mut p["indices"], acc)?;
-                        shift(&mut p["material"], mat)?;
+                        shift_field(p, "indices", acc)?;
+                        shift_field(p, "material", mat)?;
                         if let J::Obj(attrs) = &mut p["attributes"] {
                             for v in attrs.values_mut() {
                                 shift(v, acc)?
                             }
                         }
-                        if let J::Arr(ts) = &mut p["targets"] {
+                        if let Some(J::Arr(ts)) = p.get_mut("targets") {
                             for target in ts {
                                 if let J::Obj(attrs) = target {
                                     for v in attrs.values_mut() {

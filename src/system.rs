@@ -592,8 +592,13 @@ pub use unix::{init, job_cpu_cap, trim_working_set};
 pub use win::{init, job_cpu_cap, trim_working_set, warm_gpu_counter};
 
 #[cfg(windows)]
-// CPU-only encoders still count toward memory and CPU usage but have no GPU counter prefix.
-type ChildMeters = Arc<Mutex<Vec<(OwnedHandle, Option<String>)>>>;
+#[derive(Default)]
+struct ChildSamples {
+    handles: Vec<(OwnedHandle, Option<String>)>,
+    cpu_at_join: f64,
+}
+#[cfg(windows)]
+type ChildMeters = Arc<Mutex<ChildSamples>>;
 #[cfg(unix)]
 type ChildMeters = Arc<Mutex<Vec<u32>>>;
 
@@ -672,6 +677,7 @@ struct Meter {
     initial: f64,
     last: f64,
     peak: f64,
+    peak_window_s: f64,
     ram: usize,
     os_peak: usize,
     gpu: bool,
@@ -829,6 +835,7 @@ pub fn begin(full: bool) {
             initial: c,
             last: c,
             peak: 0.,
+            peak_window_s: 0.,
             ram: 0,
             os_peak: 0,
             gpu: full,
@@ -855,39 +862,43 @@ pub(crate) fn track_child(child: &std::process::Child, may_use_gpu: bool) -> R<(
         children.push(child.id());
     }
     let parent = M
-        .with(|v| {
-            v.borrow_mut().as_mut().map(|m| {
-                sample(m, true);
-                m.children.clone()
-            })
-        })
+        .with(|v| v.borrow().as_ref().map(|m| m.children.clone()))
         .or_else(|| INHERITED.with(|v| v.borrow().as_ref().map(|i| i.0.clone())));
     if let Some(m) = parent {
         #[cfg(windows)]
-        m.lock().unwrap().push((
-            child.as_handle().try_clone_to_owned()?,
-            may_use_gpu.then(|| format!("pid_{}_", child.id())),
-        ));
+        {
+            let handle = child.as_handle().try_clone_to_owned()?;
+            let mut children = m.lock().unwrap();
+            children.cpu_at_join += win::process_cpu(handle.as_raw_handle());
+            children
+                .handles
+                .push((handle, may_use_gpu.then(|| format!("pid_{}_", child.id()))));
+        }
         #[cfg(unix)]
         m.lock().unwrap().push(child.id());
+        M.with(|v| {
+            if let Some(m) = v.borrow_mut().as_mut() {
+                sample(m, true);
+            }
+        });
     }
     Ok(())
 }
-fn total_cpu(m: &Meter) -> f64 {
+fn total_cpu(m: &Meter) -> (f64, f64) {
     #[cfg(windows)]
     {
-        win::cpu()
-            + m.children
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(c, _)| win::process_cpu(c.as_raw_handle()))
-                .sum::<f64>()
+        let children = m.children.lock().unwrap();
+        let cpu = children
+            .handles
+            .iter()
+            .map(|(c, _)| win::process_cpu(c.as_raw_handle()))
+            .sum::<f64>();
+        (win::cpu() + cpu, children.cpu_at_join)
     }
     #[cfg(unix)]
     {
         let _ = m;
-        unix::cpu()
+        (unix::cpu(), 0.)
     }
 }
 #[cfg(windows)]
@@ -900,18 +911,29 @@ fn force_gpu_sample() -> bool {
     })
 }
 
+fn record_cpu(m: &mut Meter, (cpu, at_join): (f64, f64), t: Instant) {
+    let dt = t.duration_since(m.previous).as_secs_f64();
+    // Forced memory samples at child registration and shutdown can be closer than
+    // one Windows CPU accounting tick. Keep those deltas in the next CPU window.
+    if dt >= 0.1 {
+        // Only the first window can contain all work done before registration.
+        // Later windows measure increments since each child joined the meter.
+        let observed = cpu - at_join;
+        let c = if m.previous == m.start { cpu } else { observed };
+        let rate = (c - m.last) * 100. / dt;
+        if rate > m.peak {
+            m.peak = rate;
+            m.peak_window_s = dt;
+        }
+        m.previous = t;
+        m.last = observed;
+    }
+}
 fn sample(m: &mut Meter, last: bool) {
-    let dt = m.previous.elapsed().as_secs_f64();
-    if !last && dt < 0.1 {
+    if !last && m.previous.elapsed().as_secs_f64() < 0.1 {
         return;
     }
-    let c = total_cpu(m);
-    let t = Instant::now();
-    if dt > 0.01 {
-        m.peak = m.peak.max((c - m.last) * 100. / dt);
-        m.previous = t;
-        m.last = c
-    }
+    record_cpu(m, total_cpu(m), Instant::now());
     #[cfg(windows)]
     {
         unsafe {
@@ -920,7 +942,7 @@ fn sample(m: &mut Meter, last: bool) {
             if win::K32GetProcessMemoryInfo(win::GetCurrentProcess(), &mut mem, mem.size) != 0 {
                 m.ram = m.ram.max(mem.current);
                 m.os_peak = mem.peak;
-                for (c, _) in m.children.lock().unwrap().iter() {
+                for (c, _) in &m.children.lock().unwrap().handles {
                     if win::K32GetProcessMemoryInfo(c.as_raw_handle(), &mut mem, mem.size) != 0 {
                         m.child_ram = m.child_ram.max(mem.peak)
                     }
@@ -929,8 +951,9 @@ fn sample(m: &mut Meter, last: bool) {
         }
         if m.gpu {
             let children = m.children.lock().unwrap();
-            if m.gpu_active || force_gpu_sample() || children.iter().any(|(_, p)| p.is_some()) {
-                m.gpu_peak = m.gpu_peak.active(win::gpu_sample(&children));
+            let handles = &children.handles;
+            if m.gpu_active || force_gpu_sample() || handles.iter().any(|(_, p)| p.is_some()) {
+                m.gpu_peak = m.gpu_peak.active(win::gpu_sample(handles));
             } else if m.gpu_peak == GpuPeak::Unsampled {
                 m.gpu_peak = GpuPeak::Idle;
             }
@@ -978,8 +1001,10 @@ pub fn end() -> J {
             return J::Null;
         };
         sample(&mut m, true);
+        let (cpu, _) = total_cpu(&m);
         let dt = m.start.elapsed().as_secs_f64();
-        let avg = (total_cpu(&m) - m.initial) * 100. / dt.max(1e-6);
+        let avg = (cpu - m.initial) * 100. / dt.max(1e-6);
+        let window = if m.peak > avg { m.peak_window_s } else { dt };
         // CPU, RAM and GPU are the numbers below (GPU null: no counter), not threshold lines
         let mut warnings: Vec<J> = CAP_WARNING.get().map(|w| st(w)).into_iter().collect();
         warnings.extend(m.input_warnings.iter().map(|w| st(w)));
@@ -990,8 +1015,13 @@ pub fn end() -> J {
             ("gpu_wait_s", J::Num(m.gpu_wait_s)),
             ("server_pid", num(std::process::id() as usize)),
             ("encoder_peak_bytes", num(m.child_ram)),
+            #[cfg(windows)]
+            ("cpu_scope", st("process+registered_children")),
+            #[cfg(unix)]
+            ("cpu_scope", st("process+waited_children")),
             ("cpu_avg_core_pct", J::Num(avg)),
             ("cpu_peak_sample_core_pct", J::Num(m.peak.max(avg))),
+            ("cpu_peak_window_s", J::Num(window)),
             ("working_set_sample_peak_bytes", num(m.ram)),
             ("process_lifetime_peak_bytes", num(m.os_peak)),
             ("gpu_dedicated_sample_peak_bytes", m.gpu_peak.reply()),
@@ -1036,6 +1066,50 @@ pub fn child_output(cmd: &mut std::process::Command) -> R<std::process::Output> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_samples_accumulate_until_a_full_cpu_window() {
+        use std::time::Duration;
+        begin(false);
+        let mut m = M.with(|v| v.borrow_mut().take().unwrap());
+        let start = m.start;
+        let initial = m.initial;
+        record_cpu(
+            &mut m,
+            (initial + 0.015625, 0.),
+            start + Duration::from_millis(11),
+        );
+        assert_eq!(m.previous, start);
+        record_cpu(
+            &mut m,
+            (initial + 0.09375, 0.),
+            start + Duration::from_millis(100),
+        );
+        assert!((m.peak - 93.75).abs() < 1e-6);
+        assert_eq!(m.peak_window_s, 0.1);
+    }
+
+    #[test]
+    fn cpu_before_child_registration_does_not_jump_into_a_later_sample() {
+        use std::time::Duration;
+        begin(false);
+        let mut m = M.with(|v| v.borrow_mut().take().unwrap());
+        let start = m.start;
+        let initial = m.initial;
+        record_cpu(&mut m, (initial, 0.), start + Duration::from_millis(250));
+        record_cpu(
+            &mut m,
+            (initial + 0.35, 0.35),
+            start + Duration::from_millis(350),
+        );
+        assert!(m.peak < 1e-6);
+        record_cpu(
+            &mut m,
+            (initial + 0.65, 0.35),
+            start + Duration::from_millis(650),
+        );
+        assert!((m.peak - 100.).abs() < 1e-6);
+    }
 
     #[test]
     fn renderer_defaults_to_auto() {

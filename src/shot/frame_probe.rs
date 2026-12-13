@@ -25,7 +25,9 @@ pub(crate) fn report(rgb: &Image, hero_mask: &[u8], z: &[f32]) -> ProbeReport {
     let lut = LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as u8)));
     let lin: Vec<f32> = rgb
         .rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .flat_map(|p| {
             [
                 lut[p[0] as usize],
@@ -64,7 +66,8 @@ pub fn metrics(frame: usize, img: &Image) -> J {
     let px = (w * h).max(1);
     let (mut sum, mut clip, mut dark, mut bright) = ([0u64; 3], 0usize, 0usize, 0usize);
     let (mut ls, mut ls2) = (0u64, 0u64);
-    for p in img.rgb.chunks_exact(3).take(px) {
+    let (pixels, _) = img.rgb.as_chunks::<3>();
+    for p in pixels.iter().take(px) {
         let (r, g, b) = (p[0] as u32, p[1] as u32, p[2] as u32);
         let l = 54 * r + 183 * g + 19 * b; // 0..=65280, luma * 255 * 256
         sum[0] += r as u64;
@@ -87,7 +90,7 @@ pub fn metrics(frame: usize, img: &Image) -> J {
     let (bx0, bx1, by0, by1) = (w * 35 / 100, w * 65 / 100, h * 30 / 100, h * 70 / 100);
     let (mut s, mut s2, mut k) = (0f64, 0f64, 0usize);
     for y in by0..by1 {
-        for p in img.rgb[(y * w + bx0) * 3..(y * w + bx1) * 3].chunks_exact(3) {
+        for p in &pixels[y * w + bx0..y * w + bx1] {
             let l = ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32) >> 8) as f64 / 255.0;
             s += l;
             s2 += l * l;

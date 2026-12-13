@@ -116,7 +116,7 @@ impl Spectrum {
     fn power(&mut self, older: &[f64], newer: &[f64], out: &mut [f64]) {
         self.x[..older.len()].copy_from_slice(older);
         self.x[older.len()..].copy_from_slice(newer);
-        for (i, pair) in self.x.chunks_exact(2).enumerate() {
+        for (i, pair) in self.x.as_chunks::<2>().0.iter().enumerate() {
             self.z[self.rev[i]] = (pair[0] * self.hann[2 * i], pair[1] * self.hann[2 * i + 1]);
         }
         let mut half = 1;
@@ -562,7 +562,7 @@ mod tests {
             assert!((v(3) - 440.).abs() < 5., "{r:?}");
         }
         assert_eq!(out.clip_n, 0);
-        assert_eq!(run(48000, &sine(48000, 440., 1.5, 1.)).clip_n > 0, true);
+        assert!(run(48000, &sine(48000, 440., 1.5, 1.)).clip_n > 0);
         let j = out.json();
         assert_eq!(
             j["meter_cols"].dump(),

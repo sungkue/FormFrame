@@ -473,7 +473,7 @@ struct Row {
 }
 enum Look {
     Backdrop([u8; 3], f32),
-    Layer(Layer, Row),
+    Layer(Box<Layer>, Row),
 }
 /// Subtitle with `place: auto`: `dy` px moves it from the bottom to the top position.
 struct Auto {
@@ -493,6 +493,8 @@ struct Limits {
     over_px_max: Option<f64>,
 }
 
+type SubtitleCue = (f64, f64, Option<String>, String);
+
 pub(crate) struct Ui {
     w: usize,
     h: usize,
@@ -500,7 +502,7 @@ pub(crate) struct Ui {
     safe: [f32; 4],
     items: Vec<Item>,
     graph: Option<mograph::Graph>,
-    cues: Vec<(f64, f64, Option<String>, String)>,
+    cues: Vec<SubtitleCue>,
     srt_out: Option<String>,
     vtt_out: Option<String>,
     limits: Option<Limits>,
@@ -655,7 +657,7 @@ impl Ctx {
         self.items.push(Item {
             t,
             fade: st.fade,
-            look: Look::Layer(layer, row),
+            look: Look::Layer(Box::new(layer), row),
             auto: None,
         });
         Ok(())
@@ -668,7 +670,7 @@ impl Ctx {
         s: &J,
         base: &J,
         said: &[(&str, &str, f64, f64)],
-    ) -> R<Vec<(f64, f64, Option<String>, String)>> {
+    ) -> R<Vec<SubtitleCue>> {
         let field = "ui.subtitles";
         let st = Style::parse(&merged(base, s, field)?, Use::Subtitle)?;
         struct Src {
@@ -807,7 +809,7 @@ impl Ctx {
             self.items.push(Item {
                 t: [l.t0, t1],
                 fade: st.fade,
-                look: Look::Layer(layer, row),
+                look: Look::Layer(Box::new(layer), row),
                 auto,
             });
         }
@@ -917,7 +919,7 @@ impl Ctx {
             self.items.push(Item {
                 t,
                 fade,
-                look: Look::Layer(layer, row),
+                look: Look::Layer(Box::new(layer), row),
                 auto: None,
             });
         }
@@ -1181,6 +1183,12 @@ impl Ui {
         }))
     }
 
+    pub(crate) fn check_samples(&mut self) -> R<()> {
+        if let Some(g) = &mut self.graph {
+            g.check_samples()?;
+        }
+        Ok(())
+    }
     /// Before frames: the output end (`end_frame`, for open t1), subtitles `place: auto` (top when the
     /// subject boxes cover more than `avoid_overlap` of the bottom box on more than half of the line's
     /// frames), and each row's `subject`. `frames` = the rendered output frames (World start..=end);

@@ -39,6 +39,9 @@ struct FrameCtx<'a> {
     out: &'a Path,
     ext_passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>>,
     jsonl: Option<crate::Output>,
+    facts: Option<crate::Output>,
+    changes: std::sync::Mutex<super::facts::Changes>,
+    tags: crate::screen_shader::Tags,
     first_probe: OnceLock<crate::contract_types::ProbeReport>,
     png_write_us: AtomicU64,
     volumetric_scale: f32,
@@ -146,6 +149,8 @@ impl ExtPasses {
     }
 }
 
+type FramesReport = (J, Option<String>);
+
 pub(super) struct Rendered {
     pub(super) publish_s: f64,
     pub(super) png_write_s: f64,
@@ -155,11 +160,12 @@ pub(super) struct Rendered {
     /// `(hook name, fragment)` for [`crate::ext::merge_fragment`]: pass reports and physics telemetry.
     pub(super) ext_fragments: Vec<(String, J)>,
     /// `result.frames_report` and the contact sheet path when one was written.
-    pub(super) sensors: Option<(J, Option<String>)>,
+    pub(super) sensors: Option<FramesReport>,
     /// `result.auto.exposure` when the meter changed the exposure.
     pub(super) exposure: Option<J>,
-    /// Contrast measured while painting `ui` (None without `ui`).
-    pub(super) ui: Option<crate::ui::UiMeasure>,
+    pub(super) exposure_gain: f64,
+    /// Full UI report, including measurements collected during painting.
+    pub(super) ui: Option<J>,
     /// `(pass, name, frames drawn)` of every screen pass that drew.
     pub(super) screen_rows: Vec<(usize, String, usize)>,
 }
@@ -215,6 +221,13 @@ pub(super) fn render(
         out: plan.out,
         ext_passes,
         jsonl,
+        changes: Default::default(),
+        tags: Default::default(),
+        facts: j["facts_out"]
+            .s()
+            .ok()
+            .map(|p| crate::Output::new(Path::new(p)))
+            .transpose()?,
         first_probe,
         png_write_us: AtomicU64::new(0),
         volumetric_scale,
@@ -272,6 +285,7 @@ pub(super) fn render(
         })
         .collect();
     Ok(Rendered {
+        exposure_gain: ctx.exposure_gain,
         publish_s,
         png_write_s: ctx.png_write_us.into_inner() as f64 / 1e6,
         readabilities,
@@ -280,7 +294,7 @@ pub(super) fn render(
         ext_fragments,
         sensors,
         exposure,
-        ui: scene.ui.as_ref().map(|_| ui),
+        ui,
         screen_rows,
     })
 }
@@ -297,7 +311,7 @@ fn write_shot(
     files: &mut Vec<std::path::PathBuf>,
     readabilities: &mut Vec<crate::readability::FrameReadability>,
     publish_s: &mut f64,
-) -> R<(Option<(J, Option<String>)>, crate::ui::UiMeasure, Option<J>)> {
+) -> R<(Option<FramesReport>, Option<J>, Option<J>)> {
     let mut pending = Vec::new();
     let mut ui = crate::ui::UiMeasure::default();
     let mut exposure = None;
@@ -321,6 +335,24 @@ fn write_shot(
         {
             drop(lease.take());
         }
+    }
+    let scene = ctx.scene;
+    let mut ui = scene
+        .ui
+        .as_ref()
+        .and_then(|u| crate::ui::report(Some(u), &ui, &scene.chapters, scene.w, scene.h, false));
+    if let Some(mut file) = ctx.facts.take() {
+        let report = ui.get_or_insert_with(|| obj([]));
+        let scope = &mut report["sampling"];
+        if *scope == J::Null {
+            *scope = obj([]);
+        }
+        scope["fps"] = J::Num(scene.fps);
+        scope["window"] = arr([num(ctx.world.start), num(ctx.world.end)]);
+        std::mem::take(ctx.changes.get_mut().unwrap()).finish(report, scene.fps);
+        ctx.tags.finish(report);
+        file.file.write_all(report.dump().as_bytes())?;
+        pending.push(file.seal()?);
     }
     if let Some(probe) = ctx.jsonl.take() {
         pending.push(probe.seal()?);
@@ -462,6 +494,13 @@ fn gpu_setup(ctx: &FrameCtx, frames: &Frames) -> (crate::gpu::GpuShotSetup, Shot
         (setup.slot_ids, setup.actor_id_max) = s.slot_ids();
     }
     setup.screen_shaders = scene.screen.iter().map(|s| s.0.clone()).collect();
+    if ctx.facts.is_some() {
+        for spec in &mut setup.screen_shaders {
+            if spec.source.contains("ff_tag") || spec.source.contains("ff_trace") {
+                spec.tags = Some(ctx.tags.clone());
+            }
+        }
+    }
     setup.screen_pictures = scene.screen_pictures.clone();
     (setup, static_map)
 }
@@ -568,6 +607,11 @@ fn gpu_frame(
 /// `ui` over the delivered rgb (and alpha when the film is transparent) of output frame `f`, after
 /// the chapters: one contrast measure per painted image. Empty without `ui`.
 fn paint_ui(scene: &Scene, images: &mut [(String, Image)], f: usize) -> Vec<crate::ui::UiFrame> {
+    if let Some(lut) = &scene.lut {
+        for (_, img) in images.iter_mut().filter(|(name, _)| name == "rgb") {
+            lut.apply(&mut img.rgb);
+        }
+    }
     let Some(ui) = &scene.ui else {
         return Vec::new();
     };
@@ -812,7 +856,7 @@ fn render_cpu(
     }
     let World { start, end, .. } = *world;
     let count = end - start + 1;
-    let frame_workspace = (film.working_bytes(w, h, &render_names)
+    let frame_workspace = (film.working_bytes(w, h, render_names)
         + scene.ui.as_ref().map_or(0, crate::ui::Ui::working_bytes)
         + actors
             .iter()
@@ -825,7 +869,7 @@ fn render_cpu(
             })
             .sum::<usize>())
     .max(1);
-    if let Frames::Sequence { .. } = frames {
+    if matches!(frames, Frames::Sequence { .. }) && ctx.facts.is_none() {
         let completed = std::sync::Mutex::new(0);
         for (handles, vr, ui, line) in crate::parallel::collect(count, frame_workspace, |i| {
             let mut rendered = cpu_frame(ctx, i)?;
@@ -921,6 +965,13 @@ fn deliver_frame(
     pending: &mut Vec<Sealed>,
 ) -> R<()> {
     let passes = ctx.scene.names.len();
+    if ctx.facts.is_some() {
+        let (_, image) = images
+            .iter()
+            .find(|(n, _)| n == "rgb")
+            .ok_or("facts_out requires RGB")?;
+        ctx.changes.lock().unwrap().push(f, &image.rgb);
+    }
     match frames {
         Frames::Sequence { .. } => pending.extend(seq_pngs(ctx, f, images, alpha)?),
         Frames::Video(_) => {
@@ -1040,14 +1091,14 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             ..rig
         });
     }
-    let mut frame = Frame::new(&render_names, sw, sh, &film);
+    let mut frame = Frame::new(render_names, sw, sh, film);
     frame.hero_offset = ctx.hero_offset;
     let row = ctx.sensors.as_ref().filter(|s| s.is_row(f));
     if let Some(s) = row {
         frame.actor_slot = vec![0; sw * sh];
         frame.frags = vec![0; s.source_count()];
     }
-    frame.prepare_environment(view, style, &film, time as f32);
+    frame.prepare_environment(view, style, film, time as f32);
     frame.local = ctx.local_lights(i)?;
     let sim_t = clock.at(time);
     // extension passes see every actor's placement, and PreOpaque runs before the actor loop
@@ -1307,7 +1358,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     }
     if !geometry.is_empty() {
         draw(
-            &mut frame, &geometry, view, style, &film, center, radius, lo[1],
+            &mut frame, &geometry, view, style, film, center, radius, lo[1],
         )
     } else if film.floor {
         // A model-free effects shot still has a light receiver, with no mesh shadow casters.
@@ -1321,7 +1372,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             }
         }
     }
-    frame.draw_ghost_trails(&actors, &effects, view, f, start, fps, &clock);
+    frame.draw_ghost_trails(actors, effects, view, f, start, fps, clock);
     let vfx_t = clock.world_at(time);
     effects.draw(
         i,
@@ -1340,7 +1391,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         None
     };
     if film.has_actor_motion_blur() {
-        frame.actor_motions = compute_actor_motion_spans(&actors, f, start, fps, &clock, is_cut);
+        frame.actor_motions = compute_actor_motion_spans(actors, f, start, fps, clock, is_cut);
     }
     run_cpu_ext(crate::ext::RenderStage::PostVfx, &mut frame)?;
     if let Some(bz) = background_z {
@@ -1357,7 +1408,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         }
     }
     frame.resolve(
-        &film,
+        film,
         view,
         prev_view,
         f,
@@ -1508,8 +1559,12 @@ fn push_instances<'g>(
 
 pub(super) fn resolve_volumetric_scale(v: &J, w: usize, h: usize) -> R<f32> {
     match v {
-        J::Null => Ok(if w * h >= 1280 * 720 { 0.5 } else { 1.0 }),
-        val if val.s().ok() == Some("auto") => Ok(if w * h >= 1280 * 720 { 0.5 } else { 1.0 }),
+        J::Null => Ok(1.0),
+        val if val.s().ok() == Some("auto") => Ok(if w.saturating_mul(h) >= 1280 * 720 {
+            0.5
+        } else {
+            1.0
+        }),
         val => match val.f()? {
             s if (0.25..=1.0).contains(&s) => Ok(s as f32),
             _ => fail("volumetric_scale must be in 0.25..=1.0 or \"auto\""),
@@ -1523,9 +1578,18 @@ mod tests {
     use crate::json::{J, parse};
 
     #[test]
-    fn volumetric_scale_defaults_to_auto_by_resolution() {
+    fn volumetric_scale_preserves_native_resolution_unless_requested() {
         assert_eq!(resolve_volumetric_scale(&J::Null, 640, 272).unwrap(), 1.0);
-        assert_eq!(resolve_volumetric_scale(&J::Null, 1600, 682).unwrap(), 0.5);
+        assert_eq!(resolve_volumetric_scale(&J::Null, 1600, 682).unwrap(), 1.0);
+        assert_eq!(resolve_volumetric_scale(&J::Null, 7680, 4320).unwrap(), 1.0);
+        assert_eq!(
+            resolve_volumetric_scale(&parse(br#""auto""#).unwrap(), 1600, 682).unwrap(),
+            0.5
+        );
+        assert_eq!(
+            resolve_volumetric_scale(&parse(br#""auto""#).unwrap(), 640, 272).unwrap(),
+            1.0
+        );
         assert_eq!(
             resolve_volumetric_scale(&parse(br#""auto""#).unwrap(), 1280, 720).unwrap(),
             0.5

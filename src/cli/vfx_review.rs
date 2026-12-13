@@ -45,7 +45,7 @@ fn frames(dir: &Path) -> R<BTreeMap<usize, PathBuf>> {
 fn png(path: &Path) -> R<DecodedImage> {
     let bytes = buffers::read_file(path, 256 << 20)?;
     let img = decode_png_rgba(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    if img.rgba.chunks_exact(4).any(|p| p[3] != 255) {
+    if img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
         return fail(&format!(
             "{}: compare opaque RGB renders over the same backdrop",
             path.display()
@@ -105,8 +105,10 @@ pub(super) fn review(base: &Path, effect: &Path) -> R<J> {
         let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
         for (i, (a, b)) in bg
             .rgba
-            .chunks_exact(4)
-            .zip(fx.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(fx.rgba.as_chunks::<4>().0)
             .enumerate()
         {
             let d: Delta = std::array::from_fn(|k| b[k] as i16 - a[k] as i16);

@@ -353,7 +353,7 @@ pub(super) fn shadow_layer_starts(lights: &[GpuLocalLightConfig], pbr: bool) -> 
 type ShadowStart = (i32, f32, f32);
 
 /// 4. Local Shadow Map Array (`MAX_SHADOW_LAYERS` layers, `shadow_starts` from
-/// `shadow_layer_starts`); returns the layers and each light's `ShadowStart`.
+///    `shadow_layer_starts`); returns the layers and each light's `ShadowStart`.
 pub(super) fn local_shadow_pass(
     gl: &Gl,
     progs: &mut Programs,
@@ -559,7 +559,14 @@ pub(super) fn local_light_uniforms(
     let mut ll_axis_len = Vec::with_capacity(num_local);
     let mut ll_shadow_outer = Vec::with_capacity(num_local);
     let mut ll_scatter = Vec::with_capacity(num_local);
+    let mut ies = vec![];
     for (i, l) in input.local_lights.iter().take(num_local).enumerate() {
+        if let Some(values) = l.ies {
+            ies.resize(i * 4, [-1.; 4]);
+            for k in 0..4 {
+                ies.push(std::array::from_fn(|j| values[4 * k + j]));
+            }
+        }
         ll_pos_range.push([l.pos[0], l.pos[1], l.pos[2], l.range]);
         ll_color_int.push([l.color[0], l.color[1], l.color[2], l.intensity]);
         let [inner, outer] = l.cone.unwrap_or([0.0, -2.0]);
@@ -570,6 +577,7 @@ pub(super) fn local_light_uniforms(
         ll_scatter.push(l.scatter);
     }
     LocalLightUniforms {
+        ies,
         pos_range: ll_pos_range,
         color_int: ll_color_int,
         dir_inner: ll_dir_inner,

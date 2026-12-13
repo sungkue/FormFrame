@@ -703,6 +703,66 @@ fn camera_track(dir: &Path, name: &str, end: usize, camera: &str) -> Vec<common:
 }
 
 #[test]
+fn camera_presets_frame_the_subject_and_apply_shoulder_keys() {
+    let dir = test_dir("preset_subject");
+    build_sword_fighter_gltf(&dir, "fighter");
+    let actor = r#""actors":[{"model":"fighter.gltf","offset":[20,10,0]}]"#;
+    for preset in ["full", "closeup"] {
+        let cam = format!(r#""camera":{{"shot_size":"{preset}","subject_actor":0}}"#);
+        for follow in [false, true] {
+            let cam = if follow {
+                format!(r#"{cam},"follow_actor":0"#)
+            } else {
+                cam.clone()
+            };
+            let a = camera_track(&dir, &format!("solo_{preset}_{follow}"), 1, &cam);
+            let b = camera_track(
+                &dir,
+                &format!("pair_{preset}_{follow}"),
+                1,
+                &format!("{cam},{actor}"),
+            );
+            for field in ["pos", "target"] {
+                assert_vec3(vec3(b[0].get(field)), vec3(a[0].get(field)), preset);
+            }
+        }
+    }
+    let base = camera_track(&dir, "scene", 1, actor);
+    let late = camera_track(
+        &dir,
+        "later",
+        1,
+        &format!(
+            r#"{actor},"camera_keys":[{{"frame":0,"curve":"step"}},{{"frame":1,"shot_size":"full"}}]"#
+        ),
+    );
+    assert_vec3(
+        vec3(late[0].get("pos")),
+        vec3(base[0].get("pos")),
+        "before preset",
+    );
+    let ots = r#""actors":[{"model":"fighter.gltf","offset":[0,0,-4]}],"camera":{"shot_size":"over_shoulder","shoulder_side":"right","fov_deg":54}"#;
+    let key = camera_track(
+        &dir,
+        "switch",
+        1,
+        &format!(r#"{ots},"camera_keys":[{{"frame":0}},{{"frame":1,"shoulder_side":"left"}}]"#),
+    );
+    let left = camera_track(&dir, "left", 1, &ots.replace("right", "left"));
+    assert_ne!(vec3(key[0].get("pos")), vec3(key[1].get("pos")));
+    assert_vec3(vec3(key[1].get("pos")), vec3(left[1].get("pos")), "left");
+    let explicit = camera_track(
+        &dir,
+        "position",
+        1,
+        &format!(
+            r#"{ots},"camera_keys":[{{"frame":0,"pos":[1,2,3]}},{{"frame":1,"shoulder_side":"left"}}]"#
+        ),
+    );
+    assert_vec3(vec3(explicit[1].get("pos")), [1., 2., 3.], "explicit eye");
+}
+
+#[test]
 fn follow_uses_world_time_and_locks_chase_axes() {
     let dir = test_dir("follow_clock");
     build_sword_fighter_gltf(&dir, "fighter");

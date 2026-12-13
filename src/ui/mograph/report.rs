@@ -1,19 +1,27 @@
 use super::*;
+mod intervals;
+pub(super) use intervals::LayoutRuns;
 
 #[derive(Default)]
 pub(super) struct Table {
     rows: Vec<J>,
     count: usize,
+    full: bool,
 }
 impl Table {
+    pub(super) fn sample(&mut self, row: J) {
+        self.count += 1;
+        self.rows.push(row);
+    }
     pub(super) fn push(&mut self, row: J) {
         self.count += 1;
-        if self.rows.len() < 256 {
+        if self.full || self.rows.len() < 256 {
             self.rows.push(row)
         }
     }
     pub(super) fn finish(self, path: &str, cols: &str) -> J {
-        if self.rows.len() < self.count {
+        let truncated = self.rows.len() < self.count;
+        if truncated {
             crate::system::adjusted(
                 &format!("ui.report.{path}"),
                 num(self.count),
@@ -21,10 +29,14 @@ impl Table {
                 "report_truncated",
             )
         }
-        obj([
+        let mut data = obj([
             ("cols", arr(cols.split_ascii_whitespace().map(st))),
             ("rows", arr(self.rows)),
-        ])
+        ]);
+        if truncated && path.starts_with("layout.") {
+            data["total_rows"] = num(self.count);
+        }
+        data
     }
 }
 struct Summary {
@@ -43,8 +55,11 @@ fn bounds(b: Rect) -> J {
     if valid(b) { nums(b) } else { J::Null }
 }
 fn beyond(b: Rect, safe: Rect) -> J {
+    overflow(b, safe).map_or(J::Null, nums)
+}
+fn overflow(b: Rect, safe: Rect) -> Option<Rect> {
     if !valid(b) {
-        return J::Null;
+        return None;
     }
     let d = [
         safe[0] - b[0],
@@ -53,9 +68,9 @@ fn beyond(b: Rect, safe: Rect) -> J {
         b[3] - safe[3],
     ];
     if d.iter().any(|x| *x > 0.) {
-        nums(d.map(|v| v.max(0.)))
+        Some(d.map(|v| v.max(0.)))
     } else {
-        J::Null
+        None
     }
 }
 fn finite(x: f64) -> J {
@@ -66,24 +81,29 @@ fn area(b: Rect) -> f64 {
 }
 fn sort(times: &mut Vec<f64>) {
     times.sort_by(f64::total_cmp);
-    times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    times.dedup();
 }
 fn nested(a: &str, b: &str) -> bool {
     a.strip_prefix(b).is_some_and(|v| v.starts_with('.'))
 }
+fn peers(a: &str, b: &str) -> bool {
+    !nested(a, b) && !nested(b, a)
+}
 impl Graph {
+    fn layout_nodes(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| !l.expanded && !self.map_only[*i])
+            .map(|(i, _)| i)
+            .collect()
+    }
     pub(in crate::ui) fn report(&self, out: &mut J, measures: &Measures, dry: bool) {
         let wants = |s: &str| self.reports.contains(s);
         let start = self.start as f64 / self.fps;
         let last = self.end as f64 / self.fps;
         let end = (self.end + 1) as f64 / self.fps;
-        let requested: Vec<_> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.expanded)
-            .map(|(i, _)| i)
-            .collect();
+        let requested = self.layout_nodes();
         let mut timeline = vec![start, last];
         let mut default_at = vec![start, last];
         let mut busy_times = vec![start, end];
@@ -175,12 +195,24 @@ impl Graph {
             self.at.clone()
         };
         sort(&mut at);
+        let all = self.sampling.all && wants("layout");
+        if all {
+            if self.at.is_empty() {
+                at.clear();
+            }
+            at.extend((self.start..=self.end).map(|i| i as f64 / self.fps));
+            sort(&mut at);
+        }
         let original = at.len();
-        if original > 256 {
+        if !all && original > 256 {
             at.truncate(256);
             crate::system::adjusted("ui.report_at", num(original), num(256), "report_truncated")
         }
-        let step = (self.end - self.start + 1).div_ceil(1200);
+        let step = if self.sampling.all {
+            1
+        } else {
+            (self.end - self.start + 1).div_ceil(1200)
+        };
         timeline.extend(
             (self.start..=self.end)
                 .step_by(step)
@@ -208,6 +240,16 @@ impl Graph {
         let mut safe = Table::default();
         let mut anchors = Table::default();
         let mut camera = Table::default();
+        for t in [
+            &mut boxes,
+            &mut overlaps,
+            &mut safe,
+            &mut gaps,
+            &mut anchors,
+            &mut camera,
+        ] {
+            t.full = all;
+        }
         let mut audio = Table::default();
         let mut type_samples = Table::default();
         let mut legacy = vec![];
@@ -220,8 +262,8 @@ impl Graph {
         }
         let mut old_hits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (ti, &t) in timeline.iter().enumerate() {
-            let s = self.states(t);
-            let selected = at.iter().any(|&u| (u - t).abs() < 1e-8);
+            let s = self.measured_states(t);
+            let selected = at.get(at.partition_point(|u| *u < t)) == Some(&t);
             let duration =
                 (timeline.get(ti + 1).copied().unwrap_or(end).min(end) - t.max(start)).max(0.);
             if selected && wants("layout") && !self.camera.0.is_empty() {
@@ -266,7 +308,7 @@ impl Graph {
                         r.still += duration
                     }
                 }
-                if !selected || l.expanded || l.source {
+                if !selected || l.expanded || self.map_only[i] {
                     continue;
                 }
                 if wants("read")
@@ -314,12 +356,7 @@ impl Graph {
                 for &k in &requested {
                     let other = &self.nodes[k];
                     let ob = s[k].b;
-                    if i == k
-                        || other.source
-                        || !valid(ob)
-                        || nested(&other.id, &l.id)
-                        || nested(&l.id, &other.id)
-                    {
+                    if i == k || !valid(ob) || !peers(&other.id, &l.id) {
                         continue;
                     }
                     let x = intersect(ob, b);
@@ -505,12 +542,18 @@ impl Graph {
             }
         }
         out["sampling"] = obj([
+            ("fps", J::Num(self.fps)),
+            ("window", arr([num(self.start), num(self.end)])),
+            ("layout_all", J::Bool(all)),
             ("from_s", J::Num(start)),
             ("through_s", J::Num(last)),
             ("stride_frames", num(step)),
             ("layout_s", nums(at.iter().copied())),
             ("geometry", st("transformed bounds before occlusion")),
         ]);
+        if wants("layout_runs") {
+            out["layout_runs"] = self.layout_runs.report(self);
+        }
         self.sample_report(out, measures, dry);
         if wants("expanded") {
             out["expanded"] = obj([

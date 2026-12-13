@@ -527,7 +527,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
             }
         }
     }
-    if let J::Arr(animations) = &mut doc["animations"] {
+    if let Some(J::Arr(animations)) = doc.get_mut("animations") {
         for animation in animations {
             if let J::Arr(channels) = &mut animation["channels"] {
                 let before = channels.len();

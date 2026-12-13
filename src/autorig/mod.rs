@@ -467,7 +467,7 @@ fn strip_orphaned_rig(
         }
     }
 
-    if let J::Arr(anims) = &mut doc["animations"] {
+    if let Some(J::Arr(anims)) = doc.get_mut("animations") {
         let mut kept_anims = Vec::with_capacity(anims.len());
         let (mut dropped_channels, mut dropped_anims) = (0usize, Vec::new());
         for (ai, mut anim) in std::mem::take(anims).into_iter().enumerate() {
@@ -532,7 +532,7 @@ fn weights_from(
     targets: &[usize],
     bone_names: &[String],
     path: &str,
-) -> R<Vec<Vec<Vec<(usize, f64)>>>> {
+) -> R<Vec<Vec<voxel_geodesic::VertexBoneWeights>>> {
     let src = Model::load(Path::new(path))?;
     if src.meshes.len() != m.meshes.len() {
         return fail(&format!(

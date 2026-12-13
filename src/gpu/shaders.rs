@@ -350,6 +350,8 @@ uniform vec4 u_ll_pos_range[MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_color_int[MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_dir_inner[MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_axis_len[MAX_LOCAL_LIGHTS];
+uniform int u_ies_count;
+uniform vec4 u_ies[4*MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_shadow_outer[MAX_LOCAL_LIGHTS]; // x: outer_cos, y: shadow_start_layer (-1 none), z: is_point (1/0), w: layer_uv_scale
 
 uniform sampler2DArray u_local_shadow_tex;
@@ -587,6 +589,12 @@ vec3 shade_surface(
 
         float nll = dot(n, l_diff);
         if (nll <= 0.0) continue;
+        if (li < u_ies_count && u_ies[li*4].x >= 0.0) {
+            float x = degrees(acos(clamp(dot(ldir,-l_diff),0.0,1.0)))/6.0;
+            int a = min(int(x),14);
+            int b = a+1;
+            radiance *= mix(u_ies[li*4+a/4][a%4],u_ies[li*4+b/4][b%4],x-float(a));
+        }
         float lvis = local_shadow_vis(li, p, n);
         if (lvis <= 0.0) continue;
 
@@ -3955,17 +3963,27 @@ const CUSTOM_FS_RT2_OPTIN: &str =
 /// Prelude "Opt-in lighting" group after the engine lighting source: the built-in mesh shading of
 /// mesh_fs main() for a caller-given surface.
 const CUSTOM_FS_LIT: &str = r#"
-vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n) {
-    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
+vec3 ff_surface_at(vec3 p, vec3 albedo, float rough, float metal, vec3 n) {
+    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - p);
     vec3 nn = normalize(n);
     if (dot(nn, eye) < 0.0) nn = -nn;
     return shade_surface(
-        v_world_pos, nn, eye, albedo, rough, metal, 1.0, vec3(0.0), 0.04, 0.0,
+        p, nn, eye, albedo, rough, metal, 1.0, vec3(0.0), 0.04, 0.0,
         0, 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0),
-        dir_shadow_vis(v_world_pos, nn), 0.0
+        dir_shadow_vis(p, nn), 0.0
     );
 }
 "#;
+
+pub(crate) fn screen_lighting() -> &'static str {
+    static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SRC.get_or_init(|| {
+        format!(
+            "{GLSL_COMMON_NOISE}{GLSL_LIGHTING}{CUSTOM_FS_LIT}{}",
+            include_str!("screen/surface.glsl")
+        )
+    })
+}
 
 /// Source and global names of the prelude "Opt-in lighting" group: `GLSL_COMMON_NOISE` and
 /// `GLSL_LIGHTING` (minus the uniforms the prelude already declares), then `CUSTOM_FS_LIT`.
@@ -3983,7 +4001,13 @@ fn custom_fs_lighting() -> &'static (String, Vec<String>) {
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        let src = format!("{GLSL_COMMON_NOISE}{lighting}{CUSTOM_FS_LIT}");
+        let src = format!(
+            "{GLSL_COMMON_NOISE}{lighting}{CUSTOM_FS_LIT}
+vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n) {{
+    return ff_surface_at(v_world_pos, albedo, rough, metal, n);
+}}
+"
+        );
         let names = crate::shader_contract::glsl_globals(&src)
             .into_iter()
             .map(|g| g.name)

@@ -242,6 +242,8 @@ fn lex(source: &str) -> Result<Vec<(Tok, usize)>, String> {
     Ok(out)
 }
 
+type KeywordArgs = Vec<(String, Expr)>;
+
 #[allow(dead_code)]
 #[derive(Clone)]
 enum Expr {
@@ -263,8 +265,8 @@ enum Expr {
     Unary(String, Box<Expr>, usize),
     Binary(String, Box<Expr>, Box<Expr>, usize),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>, usize),
-    Pipe(Box<Expr>, String, Vec<Expr>, Vec<(String, Expr)>, usize),
-    Call(String, Vec<Expr>, Vec<(String, Expr)>, usize),
+    Pipe(Box<Expr>, String, Vec<Expr>, KeywordArgs, usize),
+    Call(String, Vec<Expr>, KeywordArgs, usize),
     Attr(Box<Expr>, String, usize),
     Index(Box<Expr>, Box<Expr>, usize),
 }
@@ -485,45 +487,45 @@ impl AstParser {
             return Ok(Stmt::Expr(Expr::None(ln), ln));
         }
         // Check assignment / unpack assignment / augmented assignment
-        if let Tok::Name(first) = self.peek().clone() {
-            if let Some(Tok::Sym(op)) = self.peek_n(1).cloned() {
-                if op == "=" {
-                    self.pos += 2;
-                    let rhs = self.parse_expr()?;
-                    return Ok(Stmt::Assign(vec![first], rhs, ln));
-                }
-                if matches!(op.as_str(), "+=" | "-=" | "*=" | "/=") {
-                    self.pos += 2;
-                    let rhs = self.parse_expr()?;
-                    return Ok(Stmt::AugAssign(first, op[..1].to_owned(), rhs, ln));
-                }
-                if op == "," {
-                    let save = self.pos;
-                    let mut names = vec![first];
-                    self.pos += 1;
-                    let mut ok_unpack = true;
-                    while self.sym(",") {
-                        if let Tok::Name(n) = self.peek().clone() {
-                            names.push(n);
-                            self.pos += 1;
-                        } else {
-                            ok_unpack = false;
-                            break;
-                        }
+        if let Tok::Name(first) = self.peek().clone()
+            && let Some(Tok::Sym(op)) = self.peek_n(1).cloned()
+        {
+            if op == "=" {
+                self.pos += 2;
+                let rhs = self.parse_expr()?;
+                return Ok(Stmt::Assign(vec![first], rhs, ln));
+            }
+            if matches!(op.as_str(), "+=" | "-=" | "*=" | "/=") {
+                self.pos += 2;
+                let rhs = self.parse_expr()?;
+                return Ok(Stmt::AugAssign(first, op[..1].to_owned(), rhs, ln));
+            }
+            if op == "," {
+                let save = self.pos;
+                let mut names = vec![first];
+                self.pos += 1;
+                let mut ok_unpack = true;
+                while self.sym(",") {
+                    if let Tok::Name(n) = self.peek().clone() {
+                        names.push(n);
+                        self.pos += 1;
+                    } else {
+                        ok_unpack = false;
+                        break;
                     }
-                    if ok_unpack && self.sym("=") {
-                        let rhs = self.parse_expr()?;
-                        return Ok(Stmt::Assign(names, rhs, ln));
-                    }
-                    self.pos = save;
                 }
+                if ok_unpack && self.sym("=") {
+                    let rhs = self.parse_expr()?;
+                    return Ok(Stmt::Assign(names, rhs, ln));
+                }
+                self.pos = save;
             }
         }
         let e = self.parse_expr()?;
         Ok(Stmt::Expr(e, ln))
     }
 
-    fn parse_call_args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), String> {
+    fn parse_call_args(&mut self) -> Result<(Vec<Expr>, KeywordArgs), String> {
         let mut args = Vec::new();
         let mut kwargs = Vec::new();
         if self.sym(")") {
@@ -1512,10 +1514,11 @@ impl Env {
                             break;
                         }
                     }
-                    if !matched && !else_body.is_empty() {
-                        if let Some(ret) = self.exec_block(else_body, scopes)? {
-                            return Ok(Some(ret));
-                        }
+                    if !matched
+                        && !else_body.is_empty()
+                        && let Some(ret) = self.exec_block(else_body, scopes)?
+                    {
+                        return Ok(Some(ret));
                     }
                 }
                 Stmt::Return(expr, ln) => {

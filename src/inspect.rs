@@ -8,6 +8,9 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
+
+type BinChunk = (File, u64);
+
 impl Model {
     pub fn compact(&self, rig_roles: &J) -> R<J> {
         let world = self.world(&self.rest);
@@ -256,7 +259,7 @@ impl Model {
         Ok(arr(clips))
     }
 
-    fn peek_doc(p: &Path) -> R<(J, Option<(File, u64)>, u64)> {
+    fn peek_doc(p: &Path) -> R<(J, Option<BinChunk>, u64)> {
         let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let file_len = f.metadata()?.len();
         let mut header = [0; 20];
@@ -303,6 +306,10 @@ impl Model {
 
     pub fn inspect_should_fast_path(p: &Path) -> R<bool> {
         let (doc, _, file_len) = Self::peek_doc(p)?;
+        Self::fast_inspection(&doc, file_len)
+    }
+
+    pub(crate) fn fast_inspection(doc: &J, file_len: u64) -> R<bool> {
         if file_len > 512 * 1024 || !doc["images"].list()?.is_empty() {
             return Ok(true);
         }
@@ -315,13 +322,13 @@ impl Model {
                     && let Some(a) = accs.get(pi)
                 {
                     let vc = a["count"].opt_u(0)?;
-                    total_verts += vc;
+                    total_verts = total_verts.saturating_add(vc);
                     if let Ok(ii) = prim["indices"].u()
                         && let Some(ia) = accs.get(ii)
                     {
-                        total_tris += ia["count"].opt_u(0)? / 3;
+                        total_tris = total_tris.saturating_add(ia["count"].opt_u(0)? / 3);
                     } else {
-                        total_tris += vc / 3;
+                        total_tris = total_tris.saturating_add(vc / 3);
                     }
                 }
             }
@@ -330,7 +337,25 @@ impl Model {
     }
 
     pub fn inspect_fast(p: &Path, compact: bool, rig_roles: &J) -> R<J> {
-        let (doc, mut bin_info, _) = Self::peek_doc(p)?;
+        let (doc, bin_info, _) = Self::peek_doc(p)?;
+        Self::inspect_doc(p, compact, rig_roles, doc, bin_info)
+    }
+
+    pub(crate) fn inspect_auto(p: &Path, compact: bool, rig_roles: &J) -> R<Option<J>> {
+        let (doc, bin_info, len) = Self::peek_doc(p)?;
+        if !Self::fast_inspection(&doc, len)? {
+            return Ok(None);
+        }
+        Self::inspect_doc(p, compact, rig_roles, doc, bin_info).map(Some)
+    }
+
+    fn inspect_doc(
+        p: &Path,
+        compact: bool,
+        rig_roles: &J,
+        doc: J,
+        mut bin_info: Option<BinChunk>,
+    ) -> R<J> {
         if doc["asset"]["version"].s()? != "2.0" {
             return fail("expected glTF 2.0");
         }

@@ -72,6 +72,16 @@ impl Renderer {
         };
         let mut renderer = if zero {
             Self::Cpu { fallback: None }
+        } else if scene.has_optics {
+            if matches!(renderer_mode, RendererMode::Gpu) || must_gpu {
+                return fail(
+                    "material_overrides.optics requires CPU rendering. Use renderer cpu or auto without GPU-only features",
+                );
+            }
+            Self::Cpu {
+                fallback: matches!(renderer_mode, RendererMode::Auto)
+                    .then(|| "material_overrides.optics requires CPU".into()),
+            }
         } else if has_diag_pass {
             Self::Cpu {
                 fallback: (!matches!(renderer_mode, RendererMode::Cpu)).then(|| {

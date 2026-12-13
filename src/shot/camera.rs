@@ -17,8 +17,8 @@ pub struct SubjectFrame {
     pub chest: V,
     pub hips: V,
     pub forward: V,
-    pub shoulder_pos: Option<V>,
-    pub secondary_target: Option<V>,
+    pub shoulder_span: Option<(V, V)>,
+    pub scene_frame: Option<(V, f64)>,
 }
 
 impl SubjectFrame {
@@ -34,8 +34,8 @@ impl SubjectFrame {
             chest: center + V(0., 0.14 * h, 0.),
             hips: center,
             forward: V(0., 0., 1.),
-            shoulder_pos: None,
-            secondary_target: None,
+            shoulder_span: None,
+            scene_frame: None,
         }
     }
 
@@ -47,7 +47,7 @@ impl SubjectFrame {
         place: M,
         lo: V,
         hi: V,
-        secondary: Option<(V, V)>,
+        shoulder: Option<&Self>,
     ) -> Self {
         let center = lo.lerp(hi, 0.5);
         let radius = (hi - center).len().max(0.01);
@@ -112,11 +112,6 @@ impl SubjectFrame {
             _ if old.len() > 1e-4 => old.unit(),
             _ => V(0., 0., 1.),
         };
-        let (shoulder_pos, secondary_target) = if let Some((sp, st_pt)) = secondary {
-            (Some(sp), Some(st_pt))
-        } else {
-            (None, None)
-        };
         Self {
             center,
             radius,
@@ -126,9 +121,49 @@ impl SubjectFrame {
             chest,
             hips,
             forward,
-            shoulder_pos,
-            secondary_target,
+            shoulder_span: shoulder.map(Self::shoulders),
+            scene_frame: None,
         }
+    }
+
+    fn shoulders(&self) -> (V, V) {
+        let half = 0.16 * (self.hi.1 - self.lo.1).max(0.25);
+        (self.chest, V::Y.cross(self.forward).unit() * half)
+    }
+
+    pub(crate) fn at<'a>(
+        j: &J,
+        subject: usize,
+        shoulder: Option<usize>,
+        t: f64,
+        bounds: &[(V, V)],
+        scene: (V, V),
+        actor: impl Fn(usize) -> (&'a Model, &'a crate::shot_beats::Timeline),
+    ) -> R<Self> {
+        let cam = &j["camera"];
+        let selected = cam["subject_actor"] != J::Null || cam["shot_size"] != J::Null;
+        let preset = selected
+            || j["camera_keys"]
+                .list()?
+                .iter()
+                .any(|k| k["shot_size"] != J::Null);
+        let frame = |i: usize, other: Option<&Self>| {
+            let (model, timeline) = actor(i);
+            let (world, place) = timeline.at(model, t);
+            let (lo, hi) = bounds
+                .get(i)
+                .copied()
+                .filter(|(lo, hi)| preset && lo.0.is_finite() && hi.0.is_finite())
+                .unwrap_or(scene);
+            Self::from_actor(model, &timeline.body, &world, place, lo, hi, other)
+        };
+        let other = shoulder.map(|i| frame(i, None));
+        let mut result = frame(subject, other.as_ref());
+        // A later preset must not reframe earlier keys with no subject selection.
+        if preset && !selected {
+            result.scene_frame = Some(super::scene::bounds_sphere(scene.0.a(), scene.1.a()));
+        }
+        Ok(result)
     }
 }
 
@@ -174,12 +209,14 @@ fn angles_from_offset(offset: V) -> (f64, f64, f64) {
     (yaw.to_degrees(), pitch.to_degrees(), d)
 }
 
+type ShotSize = (&'static str, [&'static str; 2], f64, f64, f64, f64, f64);
+
 /// Built-in `shot_size` framings: name; target = anchor `from` lerped toward anchor `to` by `t`
 /// (subject head, chest, hips or center); frame height as a multiple of the subject height (at
 /// least 0.25 m); vertical fov; yaw from the subject's facing; pitch (degrees). The eye distance
 /// is frame height / (2 tan(fov / 2)) / min(width / height, 1), at least 0.15 m.
 /// `over_shoulder` is computed from the shoulder point instead.
-const SHOT_SIZES: [(&str, [&str; 2], f64, f64, f64, f64, f64); 6] = [
+const SHOT_SIZES: [ShotSize; 6] = [
     (
         "extreme_closeup",
         ["head", "head"],
@@ -249,11 +286,9 @@ fn shot_size_defaults(
     let (target, fh, fov, rel_yaw, pitch): (V, f64, f64, f64, f64) = match size {
         "over_shoulder" => {
             let side = if shoulder_side == "left" { -1.0 } else { 1.0 };
-            let sp = subject.shoulder_pos.unwrap_or_else(|| {
-                let r_s = V::Y.cross(subject.forward).unit();
-                subject.chest + r_s * (side * 0.16 * h_subj)
-            });
-            let tgt = subject.secondary_target.unwrap_or(subject.head);
+            let (chest, half) = subject.shoulder_span.unwrap_or_else(|| subject.shoulders());
+            let sp = chest + half * side;
+            let tgt = subject.head;
             let fwd = {
                 let d = tgt - sp;
                 if d.len() > 1e-4 {
@@ -331,6 +366,7 @@ struct CameraState<'j> {
     screen_offset: [f64; 2],
     near: f64,
     shoulder_side: &'j str,
+    shoulder_orbit: Option<[bool; 3]>,
 }
 
 impl<'j> CameraState<'j> {
@@ -347,17 +383,42 @@ impl<'j> CameraState<'j> {
 
     /// `self` with the fields `key` names. `shot_size` first resets target, eye and fov to its framing.
     fn apply(mut self, key: &'j J, subject: &SubjectFrame, aspect: f64) -> R<Self> {
-        self.shoulder_side = key["shoulder_side"].s().unwrap_or(self.shoulder_side);
-        if let Ok(size) = key["shot_size"].s() {
-            let (target, distance, fov, yaw, pitch) =
+        let previous_side = self.shoulder_side;
+        self.shoulder_side = key["shoulder_side"].s().unwrap_or(previous_side);
+        let preset = key["shot_size"].s().ok();
+        let switch_side = self.shoulder_orbit.is_some() && self.shoulder_side != previous_side;
+        if preset.is_some() || switch_side {
+            let size = preset.unwrap_or("over_shoulder");
+            let (target, mut distance, fov, mut yaw, mut pitch) =
                 shot_size_defaults(size, subject, aspect, self.shoulder_side)?;
-            self.target = target;
+            if preset.is_some() {
+                self.target = target;
+                self.fov = fov;
+                self.shoulder_orbit = (size == "over_shoulder").then_some([false; 3]);
+            } else if let (
+                Some(keep),
+                Eye::Orbit {
+                    yaw: y,
+                    pitch: p,
+                    distance: d,
+                },
+            ) = (self.shoulder_orbit, self.eye)
+            {
+                if keep[0] {
+                    yaw = y;
+                }
+                if keep[1] {
+                    pitch = p;
+                }
+                if keep[2] {
+                    distance = d;
+                }
+            }
             self.eye = Eye::Orbit {
                 yaw,
                 pitch,
                 distance,
             };
-            self.fov = fov;
         }
         let previous_target = self.target;
         if key["target"] != J::Null {
@@ -365,6 +426,7 @@ impl<'j> CameraState<'j> {
         }
         if key["pos"] != J::Null {
             self.eye = Eye::At(key["pos"].numbers::<3>()?.into());
+            self.shoulder_orbit = None;
         } else if ["yaw_deg", "pitch_deg", "distance"]
             .iter()
             .any(|k| key[*k] != J::Null)
@@ -377,6 +439,11 @@ impl<'j> CameraState<'j> {
                 } => (yaw, pitch, distance),
                 Eye::At(p) => angles_from_offset(p - previous_target),
             };
+            if let Some(keep) = &mut self.shoulder_orbit {
+                for (i, name) in ["yaw_deg", "pitch_deg", "distance"].iter().enumerate() {
+                    keep[i] |= key[*name] != J::Null;
+                }
+            }
             let distance = key["distance"].opt_f(distance)?;
             if distance <= 0. {
                 return fail("camera distance must be positive");
@@ -444,6 +511,7 @@ impl<'j> CameraState<'j> {
             ],
             near: mix(self.near, b.near),
             shoulder_side: self.shoulder_side,
+            shoulder_orbit: self.shoulder_orbit,
         }
     }
 }
@@ -465,21 +533,25 @@ pub(crate) fn evaluate_camera(
     let keys = j["camera_keys"].list()?;
     let cam = &j["camera"];
     let aspect = (w.max(1) as f64) / (h.max(1) as f64);
+    let (center, radius) = subject
+        .scene_frame
+        .unwrap_or((subject.center, subject.radius));
     let mut start = CameraState {
-        target: subject.center,
+        target: center,
         eye: Eye::Orbit {
             yaw: 0.,
             pitch: 0.,
-            distance: subject.radius * 3.5 * (h as f64 / w.max(1) as f64).max(1.),
+            distance: radius * 3.5 * (h as f64 / w.max(1) as f64).max(1.),
         },
         fov: j["fov_deg"].opt_f(38.)?,
         up: V::Y,
         roll: 0.,
-        ortho_scale: subject.radius * 2.5,
+        ortho_scale: radius * 2.5,
         projection: "perspective",
         screen_offset: [0.; 2],
         near: NEAR,
         shoulder_side: "right",
+        shoulder_orbit: None,
     };
     if let Some(fr) = auto {
         start.target = fr.target;
@@ -986,12 +1058,14 @@ pub(crate) fn evaluate_first_person(
     .fit_depth(center, radius, 0.0))
 }
 
+pub(super) type FilteredTriangles = Vec<Option<Vec<[usize; 3]>>>;
+
 pub(crate) fn compute_fp_cull_masks(
     m: &Model,
     attach_bone: usize,
     cull_self_head: bool,
     hide_meshes: &[String],
-) -> (Vec<bool>, Vec<Option<Vec<[usize; 3]>>>) {
+) -> (Vec<bool>, FilteredTriangles) {
     let n_meshes = m.meshes.len();
     let mut hide_submesh = vec![false; n_meshes];
     let mut filtered_tris = vec![None; n_meshes];

@@ -1047,7 +1047,7 @@ fn post_tonemap_final(
         } else {
             targets.ldr_tex
         };
-        post_screen(f, rts, src, ldr2);
+        post_screen(f, rts, src, ldr2)?;
     }
     Ok(())
 }
@@ -1055,7 +1055,7 @@ fn post_tonemap_final(
 /// Screen passes of the frame in request order. Every picture here is display sRGB stored top-down
 /// (texel row 0 = picture top), so a pass samples and writes the same texel; `src` is the picture
 /// under the first pass, passes ping-pong between ldr and `ldr2`, the last writes `out_fbo`.
-fn post_screen(f: &FrameCtx, rts: &[GLuint; 6], mut src: GLuint, ldr2: (GLuint, GLuint)) {
+fn post_screen(f: &FrameCtx, rts: &[GLuint; 6], mut src: GLuint, ldr2: (GLuint, GLuint)) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
@@ -1077,7 +1077,25 @@ fn post_screen(f: &FrameCtx, rts: &[GLuint; 6], mut src: GLuint, ldr2: (GLuint, 
             crate::screen_shader::ScreenTo::Image(p) => (res.pictures[p], 0, [0.0; 3]),
         };
         gl.bind_framebuffer(dst_fbo);
-        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        let tags = f.shot.setup.screen_shaders[i].tags.as_ref();
+        let attachment = if tags.is_some() {
+            gl.active_texture(0);
+            let t = Targets::new_tex_2d(gl, GL_RGBA32F, w, h, GL_RGBA, GL_FLOAT, GL_NEAREST);
+            gl.fbo_tex_2d(GL_COLOR_ATTACHMENT1, t);
+            if let Err(e) = gl.check_framebuffer() {
+                gl.fbo_tex_2d(GL_COLOR_ATTACHMENT1, 0);
+                gl.delete_texture(t);
+                return Err(e.into());
+            }
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT1]);
+            gl.clear_color(0., 0., 0., 0.);
+            gl.clear(GL_COLOR_BUFFER_BIT);
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1]);
+            t
+        } else {
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+            0
+        };
         gl.use_program(prog);
         gl.active_texture(0);
         gl.bind_texture(GL_TEXTURE_2D, src);
@@ -1094,6 +1112,27 @@ fn post_screen(f: &FrameCtx, rts: &[GLuint; 6], mut src: GLuint, ldr2: (GLuint, 
         gl.u1i(prog, "u_from", 0);
         gl.u1i(prog, "u_to", 1);
         gl.u1i(prog, "u_scene_rt1", 2);
+        if f.shot.setup.screen_shaders[i].lighting {
+            f.bind_lighting(prog);
+            gl.u1i(prog, "ff_actor_count", input.screen_roots.len() as i32);
+            if !input.screen_roots.is_empty() {
+                gl.u3fv(prog, "ff_roots", &input.screen_roots);
+            }
+            for (unit, name, kind, texture) in [
+                (7, "u_dir_shadow_tex", GL_TEXTURE_2D, targets.dir_shadow_tex),
+                (8, "u_env_tex", GL_TEXTURE_2D, f.shot.env_tex),
+                (
+                    9,
+                    "u_local_shadow_tex",
+                    GL_TEXTURE_2D_ARRAY,
+                    targets.local_shadow_tex,
+                ),
+            ] {
+                gl.active_texture(unit);
+                gl.bind_texture(kind, texture);
+                gl.u1i(prog, name, unit as i32);
+            }
+        }
         gl.u1i(prog, "u_tex0", 3);
         gl.u1i(prog, "u_tex1", 4);
         gl.u1i(prog, "u_tex2", 5);
@@ -1120,6 +1159,18 @@ fn post_screen(f: &FrameCtx, rts: &[GLuint; 6], mut src: GLuint, ldr2: (GLuint, 
             gl.set_custom_uniform(prog, name, v.as_slice());
         }
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
+        if let Some(tags) = tags {
+            let mut raw = vec![0; w * h * 16];
+            gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+            gl.read_buffer(GL_COLOR_ATTACHMENT1);
+            gl.read_pixels_slice(w, h, GL_RGBA, GL_FLOAT, &mut raw);
+            gl.read_buffer(GL_COLOR_ATTACHMENT0);
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+            gl.fbo_tex_2d(GL_COLOR_ATTACHMENT1, 0);
+            gl.delete_texture(attachment);
+            tags.record(i, input.frame, w, &raw)?;
+        }
         src = dst_tex;
     }
+    Ok(())
 }

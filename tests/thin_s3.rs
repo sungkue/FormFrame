@@ -34,22 +34,147 @@ fn adjusted_row<'a>(response: &'a Val, field: &str, why: &str) -> &'a Val {
 }
 
 #[test]
-fn texture_larger_than_default_texture_max_is_reported() {
+fn texture_preserves_source_unless_a_cap_is_requested() {
     let tmp = TempDir::new("thin_s3_texmax");
     let model = tmp.path().join("box.glb");
     write_box(&model);
     let tex = tmp.path().join("big.png");
     write_png_rgba(&tex, 1024, 1024, &vec![200u8; 1024 * 1024 * 4]);
-    let out = run_json(&format!(
-        r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":32,"height":32,"output":"{}","material_overrides":[{{"match":"box","back_texture":"{}"}}]}}"#,
-        esc_path(&model),
-        esc_path(&tmp.path().join("frame.png")),
-        esc_path(&tex)
+    let small = tmp.path().join("small-source.png");
+    write_png_rgba(&small, 8, 4, &[200; 8 * 4 * 4]);
+    for (name, source, cap, resized) in [
+        ("native", &tex, "", false),
+        ("material", &tex, r#","texture_max":512"#, true),
+        ("sprite", &tex, r#","texture_max":512"#, true),
+        ("small", &small, r#","texture_max":8192"#, false),
+    ] {
+        let texture_field = if name == "sprite" {
+            format!(
+                r#""vfx_particles":[{{"kind":"dust","pos":[0,0.5,0],"texture":"{}"}}]"#,
+                esc_path(source)
+            )
+        } else {
+            format!(
+                r#""material_overrides":[{{"match":"box","back_texture":"{}"}}]"#,
+                esc_path(source)
+            )
+        };
+        let path = tmp.path().join(format!("{name}.png"));
+        let job = format!(
+            r#"{{"op":"shot","model":"{}","renderer":"cpu","frame":0,"width":32,"height":32,"output":"{}",{texture_field}{cap}}}"#,
+            esc_path(&model),
+            esc_path(&path)
+        );
+        let out = run_cli(
+            &["submit", "--standalone", "--mem-mb", "256", "--json", "-"],
+            Some(&job),
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && path.exists(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reply = parse_json(&stdout);
+        if resized {
+            let row = adjusted_row(&reply, "texture_max", "texture_downsized");
+            assert_eq!(row.get("got").as_f64(), 512.0, "{row:?}");
+            assert_eq!(row.get("used").as_f64(), 512.0, "{row:?}");
+        } else {
+            assert!(!stdout.contains("texture_downsized"), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn image_layers_and_shape_diff_preserve_source_dimensions() {
+    let tmp = TempDir::new("thin_s3_native_image");
+    let wide = tmp.path().join("wide.png");
+    write_png_rgba(&wide, 9000, 8, &vec![200; 9000 * 8 * 4]);
+    let dry = run_json(&format!(
+        r#"{{"op":"shot","renderer":"cpu","width":64,"height":64,"frame":0,"output":"unused.png","dry_run":true,"ui":{{"layers":[{{"name":"wide","image":{{"file":"{}","h":0.01}}}}],"report":["layout"],"report_at":[0]}}}}"#,
+        esc_path(&wide),
     ));
-    let reply = parse_json(&out);
-    let row = adjusted_row(&reply, "texture_max", "texture_downsized");
-    assert_eq!(row.get("got"), &Val::Null, "{row:?}");
-    assert_eq!(row.get("used").as_f64(), 512.0, "{row:?}");
+    let response = parse_json(&dry);
+    let row = response
+        .get("result")
+        .get("preview")
+        .get("ui")
+        .get("layout")
+        .get("boxes")
+        .get("rows")
+        .as_arr()[0]
+        .as_arr();
+    let width = row[4].as_f64() - row[2].as_f64();
+    assert!((width - 720.0).abs() < 0.01, "{row:?}");
+
+    let model = tmp.path().join("box.glb");
+    write_box(&model);
+    let reference = tmp.path().join("ref.png");
+    let overlay = tmp.path().join("overlay.png");
+    let model = esc_path(&model);
+    let ref_path = esc_path(&reference);
+    let camera = r#"{"projection":"ortho","ortho_scale":1.75,"yaw_deg":0,"pitch_deg":0,"distance":4.0,"target":[0,0.5,0]}"#;
+    run_json(&format!(
+        r#"{{"op":"shot","model":"{model}","renderer":"cpu","frame":0,"width":1280,"height":192,"background":"transparent","camera":{camera},"output":"{ref_path}"}}"#,
+    ));
+    run_json(&format!(
+        r#"{{"op":"shape-diff","model":"{model}","reference":"{ref_path}","camera":{camera},"output_overlay":"{}"}}"#,
+        esc_path(&overlay),
+    ));
+    assert_eq!(
+        formframe::img_decode::probe_image_header(&fs::read(overlay).unwrap()),
+        Some(("image/png", 1280, 192))
+    );
+}
+
+#[test]
+fn bake_map_size_does_not_cap_the_source_texture() {
+    let tmp = TempDir::new("thin_s3_bake_source_texture");
+    let source = tmp.path().join("source.png");
+    write_png_rgba(&source, 64, 16, &vec![100; 64 * 16 * 4]);
+    let image_bytes = fs::read(source).unwrap();
+    let mut g = Gltf {
+        bin: vec![],
+        bvs: vec![],
+        accs: vec![],
+    };
+    let pos = g.f32s(
+        &[-1., -1., 0., 1., -1., 0., 1., 1., 0., -1., 1., 0.],
+        "VEC3",
+        4,
+        Some(([-1., -1., 0.], [1., 1., 0.])),
+    );
+    let normal = g.f32s(&[0., 0., 1.].repeat(4), "VEC3", 4, None);
+    let uv = g.f32s(&[0., 0., 1., 0., 1., 1., 0., 1.], "VEC2", 4, None);
+    let indices = g.u16s(&[0, 1, 2, 0, 2, 3], "SCALAR", 6);
+    let offset = g.bin.len();
+    g.bin.extend_from_slice(&image_bytes);
+    let image = g.view((offset, image_bytes.len()));
+    let doc = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":{pos},"NORMAL":{normal},"TEXCOORD_0":{uv}}},"indices":{indices},"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"images":[{{"bufferView":{image},"mimeType":"image/png"}}],"textures":[{{"source":0}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        g.bin.len(),
+        g.bvs.join(","),
+        g.accs.join(",")
+    );
+    let input = tmp.path().join("quad.glb");
+    fs::write(&input, build_glb(&doc, &g.bin)).unwrap();
+    let output = tmp.path().join("baked.glb");
+    let input = esc_path(&input);
+    let reply = run_json(&format!(
+        r#"{{"op":"bake-maps","high":"{input}","low":"{input}","output":"{}","maps":["base_color"],"size":16,"export_pngs":true}}"#,
+        esc_path(&output),
+    ));
+    assert!(!reply.contains("texture_downsized"), "{reply}");
+    let response = parse_json(&reply);
+    let result = response.get("result");
+    assert!(result.get("coverage_pct").as_f64() > 0.0, "{reply}");
+    let png_outputs = result.get("png_outputs").as_arr();
+    assert_eq!(
+        formframe::img_decode::probe_image_header(&fs::read(png_outputs[0].as_str()).unwrap()),
+        Some(("image/png", 16, 16))
+    );
 }
 
 #[test]

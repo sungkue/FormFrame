@@ -474,8 +474,10 @@ fn thumb(res: &J) -> Option<Image> {
     let mut img = Image::new(d.w, d.h);
     img.rgb = d
         .rgba
-        .chunks_exact(4)
-        .flat_map(|p| [p[0], p[1], p[2]])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, _]| [r, g, b])
         .collect();
     Some(img)
 }

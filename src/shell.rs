@@ -882,7 +882,7 @@ fn cpu_render_single_view(
             inst as f32 / (layer_count - 1) as f32
         };
 
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let mut sx = [0.0f32; 3];
             let mut sy = [0.0f32; 3];
             let mut sz = [0.0f32; 3];
@@ -1657,7 +1657,7 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
 
     // Extract ONLY active triangles (skip zero-mask excluded areas completely)
     let mut active_tris = Vec::new();
-    for tri in geom.indices.chunks_exact(3) {
+    for tri in geom.indices.as_chunks::<3>().0 {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
@@ -2447,6 +2447,27 @@ mod tests {
     }
 
     #[test]
+    fn shell_wind_inherits_until_overridden() {
+        let wind = |x| nums([x, 0., 0.]);
+        let shot = obj([
+            ("wind", wind(1.)),
+            ("shell_dynamics", obj([("wind", wind(2.))])),
+        ]);
+        let base = parse_shell_dynamics(&shot, None).unwrap();
+        let actor = |spec| parse_shell_dynamics(&spec, Some(base)).unwrap().wind;
+        assert_eq!(actor(obj([])), [2., 0., 0.]);
+        assert_eq!(actor(obj([("wind", wind(0.))])), [0.; 3]);
+        assert_eq!(
+            actor(obj([
+                ("wind", wind(0.)),
+                ("shell_dynamics", obj([("wind", wind(3.))]))
+            ])),
+            [3., 0., 0.]
+        );
+        assert!(parse_shell_dynamics(&obj([("wind", wind(1e100))]), None).is_err());
+    }
+
+    #[test]
     fn shell_dynamics_spring_opposes_acceleration_and_settles() {
         let mut rest_doc = parse(
             br#"{
@@ -2493,7 +2514,7 @@ mod tests {
         };
 
         let meta = parse_shell_asset_meta(&m).expect("engine-ready meta");
-        let cfg = parse_shell_dynamics(&J::Null, None, [0.0; 3]).unwrap();
+        let cfg = parse_shell_dynamics(&J::Null, None).unwrap();
         let frame_times = [0.0, 0.10, 0.25, 0.60, 1.80];
 
         // Smooth jump upward (+Y) + forward surge (+Z) + right yaw spin (-Y around Y), then rest.
@@ -2670,9 +2691,8 @@ pub(crate) struct ShellDynamicsConfig {
 }
 
 pub(crate) fn parse_shell_dynamics(
-    j: &J,
+    spec: &J,
     base: Option<ShellDynamicsConfig>,
-    fallback_wind: [f32; 3],
 ) -> R<ShellDynamicsConfig> {
     let mut cfg = base.unwrap_or(ShellDynamicsConfig {
         enabled: true,
@@ -2681,13 +2701,30 @@ pub(crate) fn parse_shell_dynamics(
         inertia_scale: 1.0,
         ang_inertia_scale: 0.75,
         max_bend: 1.15,
-        wind: fallback_wind,
+        wind: [0.; 3],
         wind_gust: 0.35,
         wind_freq: 2.0,
         material_tint: 0.45,
         layers: None,
     });
+    let j = &spec["shell_dynamics"];
+    // At each level, shell-specific wind takes priority over the general wind.
+    let wind = if j["wind"] == J::Null {
+        &spec["wind"]
+    } else {
+        &j["wind"]
+    };
+    if *wind != J::Null {
+        cfg.wind = wind.numbers::<3>()?.map(|v| v as f32);
+        if !cfg.wind.into_iter().all(f32::is_finite) {
+            return fail("shell wind exceeds numeric range");
+        }
+    }
     if *j == J::Null {
+        return Ok(cfg);
+    }
+    if let J::Bool(enabled) = j {
+        cfg.enabled = *enabled;
         return Ok(cfg);
     }
     if j["enabled"] != J::Null {
@@ -2707,10 +2744,6 @@ pub(crate) fn parse_shell_dynamics(
     }
     if j["max_bend"] != J::Null {
         cfg.max_bend = j["max_bend"].f()? as f32;
-    }
-    if j["wind"] != J::Null {
-        let w = j["wind"].numbers::<3>()?;
-        cfg.wind = [w[0] as f32, w[1] as f32, w[2] as f32];
     }
     if j["wind_gust"] != J::Null {
         cfg.wind_gust = j["wind_gust"].f()? as f32;

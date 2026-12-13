@@ -4,6 +4,36 @@ pub const MEDIAPIPE: &str = "nose eye_inner.L eye.L eye_outer.L eye_inner.R eye.
 pub fn read(p: &Path, j: &J) -> R<J> {
     Ok(candidates(p, j, false)?.remove(0))
 }
+pub(crate) fn video_track(j: &J, panel: Option<&str>) -> R<J> {
+    let doc = &j["views2d"];
+    if let Ok(p) = doc.s()
+        && Path::new(p)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("npz"))
+    {
+        return read(Path::new(p), j);
+    }
+    let mut track = crate::stages::named_views(j, "views2d")?;
+    if track["joints"] == J::Null {
+        let J::Obj(mut views) = track else {
+            return fail("views2d must be a track or a map of camera panels");
+        };
+        track = match panel {
+            Some(name) => views
+                .remove(name)
+                .ok_or_else(|| format!("views2d missing panel {name}"))?,
+            None if views.len() == 1 => views.pop_first().unwrap().1,
+            None => {
+                return fail("views2d needs exactly one panel for a single video; pass one track");
+            }
+        };
+        if let Ok(p) = track.s() {
+            return read(Path::new(p), j);
+        }
+    }
+    crate::tracks::check(&track, 2..=3)?;
+    Ok(track)
+}
 pub fn candidates(p: &Path, j: &J, all: bool) -> R<Vec<J>> {
     if !p.extension().is_some_and(|s| s.eq_ignore_ascii_case("npz")) {
         let doc = crate::read_config(p)?;

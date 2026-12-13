@@ -1,8 +1,63 @@
 use super::*;
 use std::{collections::BTreeSet, sync::Arc};
 
+// Normalize a rotationally symmetric Type C luminaire. The authored intensity
+// remains the peak. CPU and GPU interpolate the same six-degree samples.
+fn read_ies(file: &str) -> R<[f32; 16]> {
+    if std::fs::metadata(file)?.len() > 2 << 20 {
+        return fail("IES file exceeds 2 MiB");
+    }
+    let text = std::fs::read_to_string(file)?;
+    let mut lines = text.lines();
+    if !lines.any(|s| s.trim().eq_ignore_ascii_case("TILT=NONE")) {
+        return fail("IES requires TILT=NONE");
+    }
+    let values = lines
+        .flat_map(|line| line.split(|c: char| c == ',' || c.is_ascii_whitespace()))
+        .filter(|v| !v.is_empty())
+        .map(str::parse::<f64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    if values.len() < 18
+        || !values.iter().all(|x| x.is_finite())
+        || values[2] <= 0.
+        || values[4] != 1.
+        || values[5] != 1.
+        || values[3].fract() != 0.
+        || !(2.0..=4096.0).contains(&values[3])
+    {
+        return fail(
+            "IES requires one Type C horizontal plane, positive multiplier and 2..4096 vertical angles",
+        );
+    }
+    let n = values[3] as usize;
+    if values.len() != 14 + 2 * n || values[13 + n] != 0. {
+        return fail("IES expected one horizontal angle at 0 degrees and one candela column");
+    }
+    let a = &values[13..13 + n];
+    let c = &values[14 + n..];
+    let peak = c.iter().copied().fold(0., f64::max);
+    if a[0] != 0.
+        || a[n - 1] < 90.
+        || a[n - 1] > 180.
+        || a.windows(2).any(|w| w[0] >= w[1])
+        || peak == 0.
+        || c.iter().any(|&x| x < 0.)
+    {
+        return fail(
+            "IES needs increasing angles spanning 0..90 and nonnegative candela with a positive peak",
+        );
+    }
+    Ok(std::array::from_fn(|i| {
+        let deg = 6. * i as f64;
+        let b = a.partition_point(|&v| v < deg).max(1);
+        let t = (deg - a[b - 1]) / (a[b] - a[b - 1]);
+        ((c[b - 1] * (1. - t) + c[b] * t) / peak) as f32
+    }))
+}
+
 #[derive(Clone)]
 pub struct LocalLight {
+    pub(crate) ies: Option<[f32; 16]>,
     id: Option<Arc<str>>,
     pos: V,
     color: V,
@@ -23,6 +78,7 @@ impl LocalLight {
     pub(crate) fn emitter(l: &crate::vfx::EmitterLight) -> Self {
         let (axis, length) = l.segment.unwrap_or((V(0., 0., 1.), 0.));
         Self {
+            ies: None,
             id: Some(Arc::from(l.path.as_str())),
             pos: l.pos,
             color: l.color,
@@ -149,6 +205,12 @@ impl LocalLight {
                 attenuation *= u * u * (3. - 2. * u);
             }
         }
+        if let Some(samples) = self.ies {
+            let x = self.dir.dot(-l).clamp(0., 1.).acos().to_degrees() / 6.;
+            let i = (x as usize).min(14);
+            let t = x - i as f64;
+            attenuation *= samples[i] as f64 * (1. - t) + samples[i + 1] as f64 * t;
+        }
         Some((l, self.color * (self.intensity * attenuation)))
     }
     fn patch(&mut self, j: &J) -> R<()> {
@@ -219,9 +281,14 @@ impl LocalLights {
                     }
                     Some(Arc::from(id))
                 };
+                let ies = entry["ies"].s().ok().map(read_ies).transpose()?;
                 let cone = if kind == 1 {
-                    let outer = entry["outer_deg"].opt_f(35.)?;
-                    let inner = entry["inner_deg"].opt_f(outer.min(20.))?;
+                    let outer = entry["outer_deg"].opt_f(if ies.is_some() { 90. } else { 35. })?;
+                    let inner = entry["inner_deg"].opt_f(if ies.is_some() {
+                        outer
+                    } else {
+                        outer.min(20.)
+                    })?;
                     if !(0.0..=90.).contains(&outer)
                         || outer == 0.
                         || !(0.0..=outer).contains(&inner)
@@ -235,6 +302,7 @@ impl LocalLights {
                     None
                 };
                 let mut light = LocalLight {
+                    ies,
                     id,
                     pos: V::default(),
                     color: [1.; 3].into(),

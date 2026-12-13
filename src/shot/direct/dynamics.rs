@@ -1,0 +1,817 @@
+use super::*;
+
+struct Material {
+    name: &'static str,
+    preset: &'static str,
+    surface: &'static str,
+    density: f64,
+    friction: f64,
+    restitution: f64,
+}
+
+fn material(j: &J, actor: &J) -> R<Material> {
+    // Nominal animation coefficients. Keep legacy dynamics for unassigned actors.
+    let (name, preset, surface, density, friction, restitution) = match actor["physical_material"]
+        .s()
+        .or_else(|_| j["physical_material"].s())
+        .ok()
+    {
+        Some("steel") => ("steel", "brushed_steel", "metal", 7850., 0.4, 0.5),
+        Some("glass") => ("glass", "clear_glass", "glass", 2500., 0.3, 0.6),
+        Some("wood") => ("wood", "warm_wood", "wood", 650., 0.5, 0.3),
+        Some("stone") => ("stone", "rough_stone", "stone", 2700., 0.6, 0.2),
+        Some("concrete") => ("concrete", "concrete_dry", "stone", 2400., 0.7, 0.15),
+        None => ("", "", "metal", 1000., 0.2, 0.35),
+        _ => return fail("unknown physical_material"),
+    };
+    Ok(Material {
+        name,
+        preset,
+        surface,
+        density,
+        friction,
+        restitution,
+    })
+}
+
+pub(in crate::shot) fn physical_materials(job: &mut std::borrow::Cow<'_, J>) -> R<()> {
+    let j = job.as_ref();
+    let actors = j["actors"].list()?;
+    if j["physical_material"] == J::Null && actors.iter().all(|a| a["physical_material"] == J::Null)
+    {
+        return Ok(());
+    }
+    let root = j["model"] != J::Null || j["mesh_sequence"] != J::Null;
+    if !root && actors.is_empty() {
+        return fail("physical_material requires a shot model or actors");
+    }
+    let mut rules = Vec::new();
+    for (id, a) in root.then_some(j).into_iter().chain(actors).enumerate() {
+        let m = material(j, a)?;
+        if !m.preset.is_empty() {
+            rules.push(obj([
+                ("actor", num(id)),
+                ("match", st("*")),
+                ("preset", st(m.preset)),
+            ]));
+        }
+    }
+    // Later rules override individual fields while preserving the remaining defaults.
+    let overrides = &mut job.to_mut()["material_overrides"];
+    if let J::Arr(old) = overrides {
+        rules.append(old);
+    }
+    *overrides = J::Arr(rules);
+    Ok(())
+}
+
+fn coefficient(value: &J, default: f64) -> R<f64> {
+    match value {
+        J::Bool(false) => Ok(0.),
+        J::Bool(true) | J::Null => Ok(default),
+        _ => value.f(),
+    }
+}
+
+struct Body<'a> {
+    id: usize,
+    pos: V,
+    half: V,
+    v: V,
+    mass: f64,
+    surface: &'a str,
+    material: Material,
+    track: Vec<V>,
+}
+
+pub(super) fn collider_bounds(c: &J) -> R<(V, V)> {
+    let lo = V::from(c["min"].numbers()?);
+    let hi = V::from(c["max"].numbers()?);
+    let half = (hi - lo) * 0.5;
+    if !half.a().into_iter().all(|x| x.is_finite() && x > 0.) {
+        return fail("direct.physics.colliders requires finite min < max on all axes");
+    }
+    Ok((lo + half, half))
+}
+
+fn friction(v: V, n: V, dv: f64, mu: f64) -> V {
+    let tangent = v - n * v.dot(n);
+    n * dv - tangent.unit() * (mu * dv).min(tangent.len())
+}
+
+fn contact(a: &Body, b: &Body, spherical: bool) -> Option<(V, f64)> {
+    let d = b.pos - a.pos;
+    let h = a.half + b.half;
+    if spherical {
+        let r = d.len();
+        return (r <= h.0).then(|| (if r > 1e-10 { d.unit() } else { V::Y }, h.0 - r));
+    }
+    box_contact(d, h)
+}
+
+fn box_contact(d: V, h: V) -> Option<(V, f64)> {
+    let depths = std::array::from_fn::<_, 3, _>(|k| h.a()[k] - d.a()[k].abs());
+    if depths.iter().any(|&v| v < 0.) {
+        return None;
+    }
+    let k = (0..3)
+        .min_by(|&i, &j| depths[i].total_cmp(&depths[j]))
+        .unwrap();
+    let mut normal = [0.; 3];
+    normal[k] = d.a()[k].signum();
+    Some((V::from(normal), depths[k]))
+}
+
+fn static_contact(b: &Body, center: V, half: V, radius: Option<f64>) -> Option<(V, f64)> {
+    let d = b.pos - center;
+    if let Some(r) = radius {
+        let near = V::from(std::array::from_fn(|i| {
+            d.a()[i].clamp(-half.a()[i], half.a()[i])
+        }));
+        let delta = d - near;
+        let length = delta.len();
+        if length > 1e-10 {
+            return (length <= r).then(|| (delta.unit(), r - length));
+        }
+    }
+    box_contact(d, half + b.half)
+}
+
+// Each face crossing changes which coordinates contribute to the squared
+// distance to the box. Between crossings that distance is a quadratic.
+fn sweep_box(start: V, step: V, half: V, radius: f64) -> Option<(f64, V)> {
+    let mut cuts = [0.; 8];
+    cuts[1] = 1.;
+    let mut len = 2;
+    for ((x, dx), h) in start.a().into_iter().zip(step.a()).zip(half.a()) {
+        if x.min(x + dx) > h + radius || x.max(x + dx) < -h - radius {
+            return None;
+        }
+        if dx != 0. {
+            for t in [(-h - x) / dx, (h - x) / dx] {
+                if t > 0. && t < 1. {
+                    cuts[len] = t;
+                    len += 1;
+                }
+            }
+        }
+    }
+    cuts[..len].sort_unstable_by(f64::total_cmp);
+    for pair in cuts[..len].windows(2) {
+        let (lo, hi) = (pair[0], pair[1]);
+        let mid = start + step * ((lo + hi) * 0.5);
+        let mut offset = [0.; 3];
+        let mut velocity = [0.; 3];
+        for i in 0..3 {
+            let x = mid.a()[i];
+            if x.abs() > half.a()[i] {
+                offset[i] = start.a()[i] + step.a()[i] * lo - x.signum() * half.a()[i];
+                velocity[i] = step.a()[i];
+            }
+        }
+        let (d, v) = (V::from(offset), V::from(velocity));
+        let toward = -d.dot(v);
+        if toward <= 0. {
+            continue;
+        }
+        let c = d.dot(d) - radius * radius;
+        // Keep long steps out of the subtraction and reject roundoff at tangency.
+        let cross = d.cross(v);
+        let scale = v.dot(v) * radius * radius;
+        let disc = scale - cross.dot(cross);
+        if disc <= 16. * f64::EPSILON * scale {
+            continue;
+        }
+        let t = c.max(0.) / (toward + disc.sqrt());
+        if lo + t < hi {
+            let delta = d + v * t;
+            return Some((lo + t, delta * (1. / delta.len())));
+        }
+    }
+    None
+}
+
+impl Body<'_> {
+    fn bounce(&mut self, normal: V, gravity: V, dt: f64) -> Option<(f64, f64)> {
+        let speed = -self.v.dot(normal);
+        if speed <= 0. {
+            return None;
+        }
+        let fall = (-gravity.dot(normal)).max(0.) * dt;
+        let dv = if speed < fall * 1.5 {
+            speed
+        } else {
+            (1. + self.material.restitution) * speed
+        };
+        self.v = self.v + friction(self.v, normal, dv, self.material.friction);
+        (speed > fall * 1.01).then_some((speed, self.mass * dv))
+    }
+}
+
+struct StaticSweep<'a> {
+    boxes: &'a [(V, V, String, &'a str)],
+    floor: Option<(f64, &'a str)>,
+    gravity: V,
+    dt: f64,
+}
+
+impl StaticSweep<'_> {
+    fn advance(
+        &self,
+        b: &mut Body,
+        (frame, end_time): (usize, f64),
+        fixed: &mut [bool],
+        grounded: &mut bool,
+        impacts: &mut ImpactLog,
+    ) -> R<usize> {
+        let mut remaining = self.dt;
+        let mut contacts = 0;
+        let radius = b.half.0;
+        for hit in 0..=8 {
+            let step = b.v * remaining;
+            let mut first = None;
+            if let Some((floor, surface)) = self.floor {
+                let gap = b.pos.1 - radius - floor;
+                if step.1 < 0. && gap < -step.1 {
+                    first = Some((gap.max(0.) / -step.1, V::Y, None, "floor", surface));
+                }
+            }
+            for (i, (center, half, name, surface)) in self.boxes.iter().enumerate() {
+                if let Some((frac, n)) = sweep_box(b.pos - *center, step, *half, radius)
+                    && first.is_none_or(|(t, ..)| frac < t)
+                {
+                    first = Some((frac, n, Some(i), name.as_str(), *surface));
+                }
+            }
+            let Some((frac, n, index, name, surface)) = first else {
+                b.pos = b.pos + step;
+                return Ok(contacts);
+            };
+            if hit == 8 {
+                return fail(
+                    "direct.physics.sweep_static exceeds 8 hits per step; increase substeps",
+                );
+            }
+            b.pos = b.pos + step * frac;
+            remaining *= 1. - frac;
+            let active = match index {
+                Some(i) => &mut fixed[i],
+                None => &mut *grounded,
+            };
+            let entering = !*active || (hit > 0 && frac > 0.);
+            *active = true;
+            contacts += usize::from(entering);
+            if let Some((speed, impulse)) = b.bounce(n, self.gravity, self.dt)
+                && entering
+            {
+                impacts.emit(
+                    (frame, (end_time - remaining).max(0.)),
+                    b,
+                    (name, surface),
+                    b.pos - n * radius,
+                    speed,
+                    impulse,
+                )?;
+            }
+        }
+        unreachable!()
+    }
+}
+
+// Short-range, pairwise cohesion and viscosity. Equal and opposite accelerations
+// conserve momentum for equal-volume particles. Contacts supply the pressure floor.
+fn fluid(
+    bodies: &mut [Body],
+    radius: f64,
+    cohesion: f64,
+    viscosity: f64,
+    dt: f64,
+    forces: &mut [V],
+) {
+    forces.fill(V::default());
+    for (i, a) in bodies.iter().enumerate() {
+        for (k, b) in bodies.iter().enumerate().skip(i + 1) {
+            let d = b.pos - a.pos;
+            let q = d.len() / (4. * radius);
+            if q >= 1. {
+                continue;
+            }
+            let force = (d.unit() * (cohesion * 9.81 * (2. * q - 1.))
+                + (b.v - a.v) * (viscosity * 20.))
+                * (1. - q);
+            forces[i] = forces[i] + force;
+            forces[k] = forces[k] - force;
+        }
+    }
+    for (b, &force) in bodies.iter_mut().zip(forces.iter()) {
+        b.v = b.v + force * dt;
+    }
+}
+
+fn build_bodies<'a>(
+    j: &'a J,
+    scene: &Scene,
+    moved: &[bool],
+    ids: &[usize],
+    radius: Option<f64>,
+    v: V,
+    end: usize,
+) -> R<Vec<Body<'a>>> {
+    let p = &j["direct"]["physics"];
+    let surfaces = p["surfaces"].list()?;
+    let mut bodies = Vec::with_capacity(ids.len());
+    for (index, &id) in ids.iter().enumerate() {
+        let (a, b) = scene.actor_bounds[id];
+        if moved[id]
+            || [
+                "beats",
+                "motion_6dof",
+                "flight_6dof",
+                "mesh_sequence",
+                "locomotion",
+                "bounds_clamp",
+            ]
+            .iter()
+            .any(|k| scene.specs[id][k] != J::Null)
+        {
+            return fail(&format!(
+                "direct.physics actor {id} has another motion source"
+            ));
+        }
+        let half = radius.map_or((b - a) * 0.5, |r| V(r, r, r));
+        if !half.a().iter().all(|h| h.is_finite() && *h > 0.) {
+            return fail("direct.physics needs finite 3D actor bounds");
+        }
+        let pos = (a + b) * 0.5;
+        if !pos.a().into_iter().all(f64::is_finite) {
+            return fail("direct.physics needs finite actor positions");
+        }
+        let mut track = Vec::with_capacity(end + 1);
+        track.push(pos);
+        let mut material = material(j, scene.specs[id])?;
+        material.friction = coefficient(&p["friction"], material.friction)?;
+        material.restitution = coefficient(&p["restitution"], material.restitution)?;
+        material.density = p["density"].opt_f(material.density)?;
+        let mass = radius.map_or(8. * half.0 * half.1 * half.2, |r| {
+            4. * std::f64::consts::PI * r.powi(3) / 3.
+        }) * material.density;
+        if !mass.is_finite() || mass < 1e-12 {
+            return fail("direct.physics invalid mass");
+        }
+        bodies.push(Body {
+            id,
+            pos,
+            half,
+            v,
+            mass,
+            surface: surfaces.get(index).map_or(Ok(material.surface), J::s)?,
+            material,
+            track,
+        });
+    }
+    Ok(bodies)
+}
+
+struct ImpactLog<'a> {
+    labels: &'a [String],
+    threshold: f64,
+    event: &'a str,
+    rows: Vec<J>,
+}
+
+impl ImpactLog<'_> {
+    fn emit(
+        &mut self,
+        (frame, time): (usize, f64),
+        a: &Body,
+        (other, surface): (&str, &str),
+        position: V,
+        speed: f64,
+        impulse: f64,
+    ) -> R<()> {
+        if speed < self.threshold || speed <= 0. {
+            return Ok(());
+        }
+        if !speed.is_finite()
+            || !impulse.is_finite()
+            || !position.a().into_iter().all(f64::is_finite)
+        {
+            return fail("direct.physics non-finite impact");
+        }
+        if self.rows.len() >= 16384 {
+            return fail("direct.physics exceeds 16384 impact events; increase min_speed");
+        }
+        let pair = [a.surface, surface];
+        let preset = if pair.contains(&"glass") {
+            "impact_glass"
+        } else if pair.contains(&"metal") {
+            "impact"
+        } else if pair.contains(&"wood") {
+            "impact_wood"
+        } else {
+            "impact_stone"
+        };
+        self.rows.push(obj([
+            ("surfaces", arr(pair.into_iter().map(st))),
+            ("impact_preset", st(preset)),
+            ("trigger_id", st(self.event)),
+            ("kind", st("impact")),
+            ("actor", st(&self.labels[a.id])),
+            ("other", st(other)),
+            ("frame", num(frame)),
+            ("time_s", J::Num(time)),
+            ("speed_mps", J::Num(speed)),
+            ("impulse_ns", J::Num(impulse)),
+            ("pos", nums(position.a())),
+        ]));
+        Ok(())
+    }
+}
+
+fn contact_onset(
+    active: &mut bool,
+    hit: Option<(V, f64)>,
+    iteration: usize,
+) -> Option<(V, f64, bool)> {
+    let Some((n, depth)) = hit else {
+        if iteration == 0 {
+            *active = false;
+        }
+        return None;
+    };
+    if depth == 0. {
+        return None;
+    }
+    Some((n, depth, !std::mem::replace(active, true)))
+}
+
+pub(super) fn solve(j: &J, scene: &mut Scene, moved: &[bool], span: f64) -> R<(f64, Vec<J>)> {
+    let p = &j["direct"]["physics"];
+    let ids = selection(p, scene.actors.len())?;
+    let fps = scene.fps;
+    let end = j["frame"]
+        .u()
+        .or_else(|_| j["end_frame"].opt_u((fps * span.max(2.)).ceil() as usize))?;
+    let steps = p["substeps"].opt_u(4)?;
+    let dt = 1. / (fps * steps as f64);
+    let gravity = match &p["gravity"] {
+        J::Bool(false) => V::default(),
+        J::Bool(true) | J::Null => V(0., -9.81, 0.),
+        a => V::from(a.numbers()?),
+    };
+    let v = V::from(p["velocity"].numbers().unwrap_or([0.; 3]));
+    let floor = p["floor_y"].opt_f(scene.film.floor_y.unwrap_or(0.))?;
+    let floor_enabled = p["floor"] != J::Bool(false);
+    let contacts_enabled = p["contacts"] != J::Bool(false);
+    let liquid = p["liquid_radius_m"].f().ok();
+    let radius = liquid.or_else(|| p["sphere_radius_m"].f().ok());
+    let cohesion = p["cohesion"].opt_f(0.12)?;
+    let viscosity = p["viscosity"].opt_f(0.08)?;
+    let count = ids.len();
+    let boxes = if contacts_enabled {
+        p["colliders"].list()?
+    } else {
+        &[]
+    };
+    let colliders = boxes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let (center, half) = collider_bounds(c)?;
+            Ok((
+                center,
+                half,
+                format!("collider:{i}"),
+                c["surface"].s().unwrap_or("stone"),
+            ))
+        })
+        .collect::<R<Vec<_>>>()?;
+    let ground = p["floor_surface"].s().unwrap_or("stone");
+    let sweep = (p["sweep_static"] == J::Bool(true)).then_some(StaticSweep {
+        boxes: &colliders,
+        floor: floor_enabled.then_some((floor, ground)),
+        gravity,
+        dt,
+    });
+    if scene.script.is_some() || j["terra_fsi"] != J::Null {
+        return fail("direct.physics requires unbound actors");
+    }
+    let ticks = end
+        .saturating_mul(steps)
+        .saturating_add(steps.saturating_sub(usize::from(sweep.is_none())));
+    let work = ticks
+        .saturating_mul(count)
+        .saturating_mul(count + colliders.len());
+    if count > 512 || end > 65536 || work > 120_000_000 || steps == 0 {
+        return fail("direct.physics exceeds 512 bodies, 65536 frames or 120M pair steps");
+    }
+    let mut bodies = build_bodies(j, scene, moved, &ids, radius, v, end)?;
+    let mut impacts = ImpactLog {
+        labels: &scene.labels,
+        threshold: p["min_speed"].opt_f(0.1)?,
+        event: p["event"].s().unwrap_or("impact"),
+        rows: Vec::new(),
+    };
+    let start = j["frame"].u().or_else(|_| j["start_frame"].opt_u(0))?;
+    let mut contacts = 0usize;
+    let measure = j["applied"] == J::Bool(true);
+    let mut peak_step_sq = 0.;
+    let mut peak_step_at = None;
+    // The final frame's impact window extends beyond its sampled pose. Frame 0 uses v.
+    let mut last_velocity = vec![v; count];
+    let pair_count = if contacts_enabled { count } else { 0 };
+    let iterations = if contacts_enabled {
+        3
+    } else {
+        usize::from(floor_enabled)
+    };
+    let mut forces = vec![V::default(); count];
+    // Resting contacts and repeated solver corrections are not new impacts.
+    // The diagonal stores floor contacts. All bodies start at the same velocity.
+    let mut touching = vec![false; count * count];
+    let mut fixed = vec![false; count * colliders.len()];
+    for (k, b) in bodies.iter().enumerate() {
+        let check_start = |surface: &str, depth: f64| -> R<()> {
+            if sweep.is_some() && depth > 1e-9 * b.half.0 {
+                return fail(&format!(
+                    "direct.physics.sweep_static: actor {} starts inside {surface} by {depth} m",
+                    b.id
+                ));
+            }
+            Ok(())
+        };
+        for (i, &(center, half, _, _)) in colliders.iter().enumerate() {
+            if let Some((n, depth)) = static_contact(b, center, half, radius) {
+                check_start(&colliders[i].2, depth)?;
+                fixed[k * colliders.len() + i] = b.v.dot(n) >= 0.;
+            }
+        }
+        if floor_enabled {
+            check_start("floor", floor + b.half.1 - b.pos.1)?;
+        }
+        touching[k * count + k] = floor_enabled && b.pos.1 - b.half.1 <= floor && b.v.1 >= 0.;
+        if !contacts_enabled {
+            continue;
+        }
+        for (i, a) in bodies[..k].iter().enumerate() {
+            touching[k * count + i] = contact(a, b, radius.is_some()).is_some();
+        }
+    }
+    // A frame owns [frame/fps, (frame+1)/fps). Finish its substeps even
+    // on the final frame, but only record poses at frame boundaries.
+    for frame in 0..=end {
+        crate::system::check_canceled()?;
+        let last_window = sweep.is_some() && frame == end;
+        for s in usize::from(frame == 0)..steps + usize::from(last_window) {
+            let time = (frame as f64 + s as f64 / steps as f64) / fps;
+            let at = (frame, time);
+            let step_frame = frame - usize::from(sweep.is_some() && s == 0);
+            if let Some(r) = liquid {
+                fluid(&mut bodies, r, cohesion, viscosity, dt, &mut forces);
+            }
+            for (k, b) in bodies.iter_mut().enumerate() {
+                b.v = b.v + gravity * dt;
+                let step = b.v * dt;
+                if measure && step_frame >= start {
+                    let d2 = step.dot(step);
+                    if !d2.is_finite() {
+                        return fail("direct.physics non-finite step distance");
+                    }
+                    if d2 > peak_step_sq {
+                        peak_step_sq = d2;
+                        peak_step_at = Some((step_frame, b.id));
+                    }
+                }
+                if let Some(sweep) = &sweep {
+                    let hits = sweep.advance(
+                        b,
+                        (step_frame, time),
+                        &mut fixed[k * colliders.len()..(k + 1) * colliders.len()],
+                        &mut touching[k * count + k],
+                        &mut impacts,
+                    )?;
+                    if step_frame >= start {
+                        contacts += hits;
+                    }
+                } else {
+                    b.pos = b.pos + step;
+                }
+            }
+            if s == steps {
+                // Only the swept interval belongs to the last frame, not its right endpoint.
+                break;
+            }
+            for iteration in 0..iterations {
+                for k in 0..pair_count {
+                    let (left, right) = bodies.split_at_mut(k);
+                    let b = &mut right[0];
+                    for (i, a) in left.iter_mut().enumerate() {
+                        let active = &mut touching[k * count + i];
+                        let hit = contact(a, b, radius.is_some());
+                        let Some((n, depth, entering)) = contact_onset(active, hit, iteration)
+                        else {
+                            continue;
+                        };
+                        contacts += usize::from(entering && frame >= start);
+                        let share = b.mass / (a.mass + b.mass);
+                        a.pos = a.pos - n * (depth * share);
+                        b.pos = b.pos + n * (depth * (1. - share));
+                        let v = b.v - a.v;
+                        let speed = -v.dot(n);
+                        if speed > 0. {
+                            let bounce = a.material.restitution.min(b.material.restitution);
+                            let mu = (a.material.friction * b.material.friction).sqrt();
+                            let dv = (1. + bounce) * speed;
+                            let impulse = friction(v, n, dv, mu);
+                            a.v = a.v - impulse * share;
+                            b.v = b.v + impulse * (1. - share);
+                            if entering {
+                                impacts.emit(
+                                    at,
+                                    a,
+                                    (&scene.labels[b.id], b.surface),
+                                    a.pos + (b.pos - a.pos) * 0.5,
+                                    speed,
+                                    a.mass * share * dv,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                for (k, b) in bodies.iter_mut().enumerate() {
+                    let mut resolve = |b: &mut Body,
+                                       active: &mut bool,
+                                       hit: Option<(V, f64)>,
+                                       label: &str,
+                                       surface: &str|
+                     -> R<()> {
+                        let Some((n, depth, entering)) = contact_onset(active, hit, iteration)
+                        else {
+                            return Ok(());
+                        };
+                        contacts += usize::from(entering && frame >= start);
+                        b.pos = b.pos + n * depth;
+                        if let Some((speed, impulse)) = b.bounce(n, gravity, dt)
+                            && entering
+                        {
+                            let extent = radius.unwrap_or_else(|| n.dot(b.half).abs());
+                            impacts.emit(
+                                at,
+                                b,
+                                (label, surface),
+                                b.pos - n * extent,
+                                speed,
+                                impulse,
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    for (i, (center, half, name, surface)) in colliders.iter().enumerate() {
+                        let hit = static_contact(b, *center, *half, radius);
+                        resolve(b, &mut fixed[k * colliders.len() + i], hit, name, surface)?;
+                    }
+                    if floor_enabled {
+                        let depth = floor + b.half.1 - b.pos.1;
+                        resolve(
+                            b,
+                            &mut touching[k * count + k],
+                            (depth >= 0.).then_some((V::Y, depth)),
+                            "floor",
+                            ground,
+                        )?;
+                    }
+                }
+            }
+            if s == 0 {
+                for (i, b) in bodies.iter_mut().enumerate() {
+                    if !b.pos.len().is_finite() {
+                        return fail("direct.physics non-finite position");
+                    }
+                    if frame == end {
+                        last_velocity[i] = b.v;
+                    }
+                    b.track.push(b.pos);
+                }
+            }
+        }
+    }
+    let mut events = impacts.rows;
+    if sweep.is_some() {
+        events.sort_by(|a, b| {
+            a["time_s"]
+                .f()
+                .unwrap()
+                .total_cmp(&b["time_s"].f().unwrap())
+        });
+    }
+    if measure {
+        let mut kinetic = Vec::with_capacity(count);
+        for (b, v) in bodies.iter().zip(&last_velocity) {
+            let energy = 0.5 * b.mass * v.dot(*v);
+            if !energy.is_finite() {
+                return fail("direct.physics non-finite kinetic energy");
+            }
+            kinetic.push(J::Num(energy));
+        }
+        let impacts = events
+            .iter()
+            .filter(|e| e["frame"].u().is_ok_and(|f| f >= start))
+            .count();
+        let rows = arr(bodies.iter().map(|b| {
+            let m = &b.material;
+            arr([
+                num(b.id),
+                if m.name.is_empty() {
+                    J::Null
+                } else {
+                    st(m.name)
+                },
+                st(b.surface),
+                J::Num(m.density),
+                J::Num(b.mass),
+                J::Num(m.friction),
+                J::Num(m.restitution),
+            ])
+        }));
+        scene.physics_facts = obj([
+            (
+                "method",
+                st(if liquid.is_some() {
+                    "sphere_particles"
+                } else if radius.is_some() {
+                    "sphere"
+                } else {
+                    "aabb"
+                }),
+            ),
+            (
+                "limits",
+                st(if sweep.is_some() {
+                    "linear sphere sweeps against static geometry, discrete body pairs, no rotation"
+                } else {
+                    "discrete translation only, no rotation or swept contacts, proxy volume"
+                }),
+            ),
+            ("frames", arr([num(start), num(end)])),
+            ("substeps", num(steps)),
+            ("step_s", J::Num(dt)),
+            ("max_step_m", J::Num(peak_step_sq.sqrt())),
+            ("gravity", nums(gravity.a())),
+            ("floor_enabled", J::Bool(floor_enabled)),
+            ("contacts_enabled", J::Bool(contacts_enabled)),
+            ("sweep_static", J::Bool(sweep.is_some())),
+            ("floor_y", J::Num(floor)),
+            ("floor_surface", st(ground)),
+            ("colliders", num(colliders.len())),
+            ("contacts", num(contacts)),
+            ("impacts", num(impacts)),
+            (
+                "columns",
+                arr([
+                    "actor",
+                    "material",
+                    "surface",
+                    "density_kg_m3",
+                    "mass_kg",
+                    "friction",
+                    "restitution",
+                ]
+                .map(st)),
+            ),
+            ("bodies", rows),
+            (
+                "last_velocity_mps",
+                arr(last_velocity.iter().map(|v| nums(v.a()))),
+            ),
+            ("last_kinetic_j", J::Arr(kinetic)),
+        ]);
+        if let Some(r) = radius {
+            scene.physics_facts["radius_m"] = J::Num(r);
+        }
+        if let Some((frame, id)) = peak_step_at {
+            scene.physics_facts["max_step_frame"] = num(frame);
+            scene.physics_facts["max_step_actor"] = num(id);
+        }
+    }
+    for b in bodies {
+        let origin = b.track[0];
+        let (lo, hi) = scene.actor_bounds[b.id];
+        for pos in &b.track {
+            extend(scene, b.id, lo + (*pos - origin), hi + (*pos - origin));
+        }
+        let track = b.track;
+        scene.actors[b.id]
+            .timeline
+            .apply_correction(Arc::new(move |t| {
+                let f = (t * fps).clamp(0., end as f64);
+                let a = f.floor() as usize;
+                let delta = track[a].lerp(track[(a + 1).min(end)], f - a as f64) - origin;
+                Tr {
+                    t: delta,
+                    ..Tr::default()
+                }
+                .mat()
+            }));
+    }
+    Ok((end as f64 / fps, events))
+}

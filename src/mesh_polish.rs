@@ -377,9 +377,9 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
         let mut piv = col;
         let mut best = a[col][col].abs();
-        for r in col + 1..3 {
-            if a[r][col].abs() > best {
-                best = a[r][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            if row[col].abs() > best {
+                best = row[col].abs();
                 piv = r;
             }
         }
@@ -807,13 +807,13 @@ fn edge_bevel_manifold(
         grid[0] = arc_u.clone();
         grid[k_long] = arc_v.clone();
 
-        for i in 1..k_long {
+        for (i, row) in grid.iter_mut().enumerate().take(k_long).skip(1) {
             let t = i as f64 / k_long as f64;
             for s in 0..=segments {
                 let p = sector_positions[arc_u[s]].lerp(sector_positions[arc_v[s]], t);
                 let id = sector_positions.len();
                 sector_positions.push(p);
-                grid[i][s] = id;
+                row[s] = id;
             }
         }
 
@@ -2083,12 +2083,14 @@ pub(crate) fn build_weighted_normals_and_split_with_map(
     (out_pos, out_nrm, out_tris, orig_map)
 }
 
+type VertexWeights = [(u16, f32); 4];
+
 fn transfer_skin_weights(
     m: &Model,
     mesh: &Mesh,
     prim: &J,
     out_pos: &[V],
-) -> R<Option<Vec<[(u16, f32); 4]>>> {
+) -> R<Option<Vec<VertexWeights>>> {
     if mesh.binds.is_empty() {
         return Ok(None);
     }
@@ -2203,7 +2205,7 @@ fn write_primitive_geometry(
     verts: &[V],
     normals: &[V],
     tris: &[[usize; 3]],
-    skin_weights: Option<&[[(u16, f32); 4]]>,
+    skin_weights: Option<&[VertexWeights]>,
     dropped: &mut Dropped,
 ) -> R<()> {
     let pos_acc = crate::assemble::vector_accessor(doc, bin, verts, true)?;
@@ -2772,7 +2774,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
 
     let mut remove_empty_animations = false;
-    if let J::Arr(animations) = &mut doc["animations"] {
+    if let Some(J::Arr(animations)) = doc.get_mut("animations") {
         for animation in animations.iter_mut() {
             if let J::Arr(channels) = &mut animation["channels"] {
                 let before = channels.len();

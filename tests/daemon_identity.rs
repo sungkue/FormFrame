@@ -186,7 +186,14 @@ fn client_autotune_dir_holds_the_gate_state_of_daemon_renders() {
         .to_owned();
 
     let tune = work.path().join("tune");
-    assert!(Path::new(&sheet).starts_with(&tune), "{sheet}");
+    // macOS exposes the same temporary directory as both /var and /private/var.
+    assert!(
+        Path::new(&sheet)
+            .canonicalize()
+            .unwrap()
+            .starts_with(tune.canonicalize().unwrap()),
+        "{sheet}"
+    );
     let shard = fs::read_dir(tune.join("explore"))
         .unwrap()
         .flatten()

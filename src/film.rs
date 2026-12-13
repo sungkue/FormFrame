@@ -8,7 +8,7 @@ mod presets;
 mod sky;
 pub use atmosphere::AtmosphereConfig;
 pub use presets::apply_look_preset;
-pub(crate) use presets::{fill, look_presets};
+pub(crate) use presets::{fill, fill_look_preset, look_presets};
 use sky::Sky;
 pub struct OutlineConfig {
     pub ink: bool,
@@ -499,7 +499,7 @@ impl Film {
         let lit = lighting != "legacy";
         let needs_pbr = (j["tonemap"] == J::Bool(true))
             .then_some("tonemap")
-            .or((j["exposure"] != J::Null).then_some("exposure"))
+            .or(configured(&j["exposure"]).map(|_| "exposure"))
             .or(advanced);
         let pbr = if j["pbr"] == J::Null {
             lit || needs_pbr.is_some()
@@ -526,7 +526,10 @@ impl Film {
             pbr && (lit || hdr_trigger(j, Some("atmosphere")).is_some()),
         )?;
         let contact = flag(&j["contact_shadows"], high && shadows)?;
-        let exposure = j["exposure"].opt_f(1.)?;
+        let exposure = configured(&j["exposure"])
+            .map(J::f)
+            .transpose()?
+            .unwrap_or(1.);
         if exposure < 0. {
             return fail("exposure must be nonnegative");
         }
@@ -668,7 +671,9 @@ impl Film {
         }
         // keyed bloom without a bloom starts from no halo (intensity 0) at radius 6
         .or_else(|| keyed(&crate::render_types::BLOOM_KEYS).map(|_| (0.85, 0., 6)));
-        let dof = if j["dof"] != J::Null {
+        let dof = if j["dof"] == J::Bool(false) {
+            None
+        } else if j["dof"] != J::Null {
             let d = &j["dof"];
             let on_actor = d["focus_actor"] != J::Null || d["focus_bone"] != J::Null;
             if on_actor && d["focus_distance"] != J::Null {
@@ -882,6 +887,12 @@ impl Film {
                 return fail("lens must be an object");
             }
             let motion_blur = match &l["motion_blur"] {
+                J::Bool(true) => Some(MotionBlurConfig {
+                    shutter: 0.5,
+                    samples: 16,
+                    max_px: 56.,
+                    actor_scale: 0.,
+                }),
                 J::Null | J::Bool(false) => None,
                 J::Num(v) => {
                     if !v.is_finite() || !(0.0..=8.0).contains(v) {
@@ -1285,8 +1296,19 @@ impl Film {
     /// DOF blur radius `[x, y]` in output pixels at `depth_m` with focus at `focus_m`, by the pass this film runs on
     /// that renderer: the lens pass (`apply_anamorphic_dof`, DOF_ANAMORPHIC_FS) and GPU DOF_FS scale the defocus by
     /// 8, the CPU 3x3 pass below does not. None without `dof`.
-    pub(crate) fn dof_blur_px(&self, focus_m: f64, depth_m: f64, gpu: bool) -> Option<[f64; 2]> {
+    pub(crate) fn dof_blur_px(
+        &self,
+        focus_m: f64,
+        depth_m: f64,
+        gpu: bool,
+        view_aperture: f64,
+    ) -> Option<[f64; 2]> {
         let (_, aperture) = self.dof?;
+        let aperture = if view_aperture > 0. {
+            view_aperture
+        } else {
+            aperture
+        };
         let defocus = (depth_m - focus_m).abs() / depth_m.max(0.1) * aperture;
         let lens = self
             .lens
@@ -1299,6 +1321,17 @@ impl Film {
             None if gpu => [(defocus * 8.0).min(16.0); 2],
             None => [defocus.min(12.0); 2],
         })
+    }
+    pub(crate) fn dof_scale(&self, gpu: bool) -> f64 {
+        if gpu
+            || self
+                .lens
+                .is_some_and(|l| l.dof_anamorphic < 0.999 || l.edge_blur > 0.)
+        {
+            8.
+        } else {
+            1.
+        }
     }
     pub(crate) fn balance(&self) -> Option<[[f32; 3]; 3]> {
         self.balance
@@ -2069,7 +2102,7 @@ fn apply_anamorphic_dof(
     let src = hdr.to_vec();
     let max_rad = if edge_blur > 0.0 { 24.0 } else { 16.0 };
     const SAMPLES: usize = 32;
-    const GOLDEN_ANGLE: f64 = 2.39996322972865332;
+    const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653_5;
     crate::parallel::rows(hdr, w, |y, row| {
         let ny = 2.0 * (y as f64 + 0.5) / h as f64 - 1.0;
         for (x, pixel) in row.iter_mut().enumerate() {

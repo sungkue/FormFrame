@@ -817,7 +817,7 @@ pub fn analyze_clip(
     // the snap patch is score's non_hit_angular_pop: only when thresholds names popping
     let asks_popping = POPPING_KEYS.iter().any(|k| th[*k] != J::Null);
     let mut support_polys = Vec::with_capacity(n);
-    let mut worst_bal: Option<(f64, usize, [f64; 3], bool, [f64; 3])> = None;
+    let mut worst_bal = None;
     let mut worst_capture: Option<(f64, usize)> = None;
     let mut frames_supported = 0usize;
     // [CoM, capture point]: (largest offset outside the polygon m, its frame, frames outside)

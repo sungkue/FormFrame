@@ -1398,7 +1398,7 @@ pub(crate) fn compact_buffers(doc: &mut J, bin: &[u8]) -> R<Vec<u8>> {
                             keep(a)?
                         }
                     }
-                    if let J::Arr(ts) = &mut p["targets"] {
+                    if let Some(J::Arr(ts)) = p.get_mut("targets") {
                         for t in ts {
                             if let J::Obj(attrs) = t {
                                 for a in attrs.values_mut() {
@@ -1414,14 +1414,14 @@ pub(crate) fn compact_buffers(doc: &mut J, bin: &[u8]) -> R<Vec<u8>> {
             }
         }
     }
-    if let J::Arr(ss) = &mut doc["skins"] {
+    if let Some(J::Arr(ss)) = doc.get_mut("skins") {
         for skin in ss {
             if skin["inverseBindMatrices"] != J::Null {
                 keep(&mut skin["inverseBindMatrices"])?
             }
         }
     }
-    if let J::Arr(animations) = &mut doc["animations"] {
+    if let Some(J::Arr(animations)) = doc.get_mut("animations") {
         for a in animations {
             if let J::Arr(ss) = &mut a["samplers"] {
                 for s in ss {
@@ -1438,7 +1438,7 @@ pub(crate) fn compact_buffers(doc: &mut J, bin: &[u8]) -> R<Vec<u8>> {
     for a in &mut acc {
         view(&mut a["bufferView"])?
     }
-    if let J::Arr(images) = &mut doc["images"] {
+    if let Some(J::Arr(images)) = doc.get_mut("images") {
         for image in images {
             if image["bufferView"] != J::Null {
                 view(&mut image["bufferView"])?
@@ -1605,6 +1605,16 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             let target = ((goal as f64 * g.f.len() as f64 / before as f64).round() as usize).max(1);
             vb += g.p.len();
             if mode == "skin_aware" {
+                // UV seams duplicate corners. Keep authored shading when only the atlas changes.
+                if unwrap
+                    && target >= g.f.len()
+                    && iters == 0
+                    && !split_creases
+                    && (!purify_slivers || edge_flip_iters == 0)
+                    && prim["attributes"]["NORMAL"] != J::Null
+                {
+                    g.normals.clone_from(&mesh.normals);
+                }
                 let opts = SimplifyOpts {
                     target,
                     protect,

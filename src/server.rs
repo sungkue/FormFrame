@@ -334,10 +334,11 @@ impl Cache {
             .then_some(model)
     }
 
-    fn peek(&self, p: &Path) -> Option<Arc<model::Model>> {
+    fn peek(&self, p: &Path) -> Option<(Arc<model::Model>, u64)> {
         let p = p.canonicalize().ok()?;
         let meta = p.metadata().ok()?;
         self.hit(&p, meta.modified().ok()?, meta.len())
+            .map(|m| (m, meta.len()))
     }
 
     fn get(&self, p: &Path) -> R<Arc<model::Model>> {
@@ -527,8 +528,13 @@ impl Runtime {
                 crate::batch::save(Path::new(p), &result)?;
             }
             Ok(result)
-        } else {
+        } else if j["async"] == J::Bool(true) {
+            // Worker and submitter keep separate adjustment reports.
             self.evaluate(j, false)
+        } else {
+            // The synchronous request is unchanged since submit validated it.
+            system::check_canceled()?;
+            self.evaluate_validated(j, false)
         }
     }
     /// Size, entry count and evictions of the model and GPU-resident caches kept between requests
@@ -582,24 +588,23 @@ impl Runtime {
             _ => None,
         };
         let roles = &job["rig_roles"];
-        if let Some(m) = self.cache.peek(src_path) {
-            return if deep == Some(false) {
-                m.inspect_lightweight(compact, roles)
-            } else if compact {
-                m.compact(roles)
-            } else {
-                m.inspect(roles)
-            };
-        }
-        let use_fast = match deep {
-            Some(false) => true,
-            Some(true) => false,
-            None => model::Model::inspect_should_fast_path(src_path)?,
-        };
-        if use_fast {
+        // Inspection fields must not depend on whether a previous job loaded the mesh.
+        if deep == Some(false) {
             return model::Model::inspect_fast(src_path, compact, roles);
         }
-        let m = self.cache.get(src_path)?;
+        let m = if let Some((m, len)) = self.cache.peek(src_path) {
+            if deep.is_none() && model::Model::fast_inspection(&m.doc, len)? {
+                return model::Model::inspect_fast(src_path, compact, roles);
+            }
+            m
+        } else {
+            if deep.is_none()
+                && let Some(result) = model::Model::inspect_auto(src_path, compact, roles)?
+            {
+                return Ok(result);
+            }
+            self.cache.get(src_path)?
+        };
         if compact {
             m.compact(roles)
         } else {
@@ -609,6 +614,9 @@ impl Runtime {
     pub fn evaluate(&self, job: &J, in_batch: bool) -> R<J> {
         system::check_canceled()?;
         crate::validate(job)?;
+        self.evaluate_validated(job, in_batch)
+    }
+    fn evaluate_validated(&self, job: &J, in_batch: bool) -> R<J> {
         let kind = job["op"].s()?;
         let op = crate::ops::lookup(kind).ok_or("unknown op")?;
         let dry = job["dry_run"] == J::Bool(true);
@@ -647,7 +655,9 @@ impl Runtime {
         let dry_trajectory = dry
             && kind == "shot"
             && (job["trajectory_out"] != J::Null
+                || job["applied"] == J::Bool(true)
                 || job["ui"]["report"] != J::Null
+                || job["ui"]["measure"]["all"] == J::Bool(true)
                 || matches!(job["frames_report"], J::Bool(true) | J::Obj(_)));
         let uses_render_slot = (op.meta().uses_render_slot
             || (kind == "score" && job["video"] != J::Null))

@@ -256,6 +256,7 @@ pub(crate) fn shader_defaults(name: &str) -> Option<J> {
 #[derive(Clone, Default)]
 pub(super) struct Finish {
     shader: Shader,
+    pub(super) optics: Option<super::optics::Optics>,
     pub(super) color: Option<[f64; 3]>,
     secondary_color: Option<[f64; 3]>,
     pub(super) rough: Option<f64>,
@@ -411,7 +412,8 @@ pub(crate) fn erosion_field(p_rest: V, cfg: &ErosionNoise) -> f64 {
     };
     (1. - cfg.dir_weight) * n + cfg.dir_weight * ramp
 }
-pub(super) struct Rule<'a> {
+#[derive(Clone)]
+pub(crate) struct Rule<'a> {
     pattern: String,
     fields: &'a J,
     preset_default: bool,
@@ -419,7 +421,7 @@ pub(super) struct Rule<'a> {
     pub(super) actor: Option<usize>,
 }
 impl<'a> Rule<'a> {
-    pub(super) fn parse(j: &'a J) -> R<Vec<Self>> {
+    pub(crate) fn parse(j: &'a J) -> R<Vec<Self>> {
         j["material_overrides"]
             .list()?
             .iter()
@@ -588,6 +590,9 @@ impl Finish {
         }
         if j["shader"] != J::Null {
             self.shader = Shader::parse(j["shader"].s()?).ok_or("unknown material shader")?;
+        }
+        if j["optics"] != J::Null {
+            self.optics = super::optics::Optics::parse(&j["optics"])?;
         }
         for (key, slot) in [
             ("roughness", &mut self.rough),

@@ -163,11 +163,11 @@ fn resolve_on_frame(
     Ok(f)
 }
 
-fn find_base_sdf<'a>(
+fn find_base_sdf(
     of: &str,
     spec: &Spec,
     plan: &LayoutPlan,
-    done: &'a BTreeMap<String, WaveState>,
+    done: &BTreeMap<String, WaveState>,
 ) -> R<(Arc<sdf::SdfField>, f64)> {
     if let Some(st) = done.get(of)
         && let Some((f, off)) = &st.sdf_field
@@ -300,8 +300,7 @@ fn realize_single_part(
             let eff_voxel = match *max_tris {
                 Some(mt) if mt > 0 => {
                     let h_span = (y_to - y_from).abs().max(0.1);
-                    let est_v = (h_span / (mt as f64 / 120.0).sqrt()).clamp(*voxel, 0.022);
-                    est_v
+                    (h_span / (mt as f64 / 120.0).sqrt()).clamp(*voxel, 0.022)
                 }
                 _ => *voxel,
             };
@@ -684,7 +683,7 @@ fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &
             ),
             ("edge_wear", ew_obj),
         ]);
-        let bake_res = crate::bake::execute(&bake_job, &loader);
+        let bake_res = crate::bake::execute(&bake_job, loader);
         let _ = std::fs::remove_file(&raw_tmp);
         bake_res?;
         crate::system::publish_replace(&baked_tmp, out_p)?;
@@ -730,7 +729,7 @@ fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &
         if job["shot_camera"] != J::Null {
             shot_job["camera"] = job["shot_camera"].clone();
         }
-        let sres = crate::shot::execute(&shot_job, &loader);
+        let sres = crate::shot::execute(&shot_job, loader);
         if let Some(tmp) = target_shot {
             if sres.is_err() {
                 let _ = std::fs::remove_file(&tmp);

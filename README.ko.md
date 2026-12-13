@@ -1,6 +1,6 @@
 # FormFrame
 
-**Windows x64 · macOS(Apple Silicon/Intel) · Linux를 지원하는 무의존성 순수 Rust(외부 크레이트 0개) 헤드리스 3D CLI · 라이브러리다.**
+**Windows x64 · macOS(Apple Silicon/Intel) · Linux를 지원하는 순수 Rust(외부 크레이트 0개) 헤드리스 3D CLI · 라이브러리다.**
 
 선언형 JSON 잡(과 glTF/GLB 에셋·영상·절차적 `make-model` 스크립트)을 입력받아 **리깅·폴리싱·텍스처 베이킹된 3D 모델, 스틸/MP4 렌더, 멀티샷 컷신, SHA-256 영수증이 포함된 정량 QA 리포트**를 단일 네이티브 바이너리로 생성한다.
 
@@ -8,7 +8,7 @@
 - **자동 리깅 · 모션 파이프라인 (`rig`, `retarget`, `clip-edit`, `silhouette-fit`, `score`, `undo`)**: 복셀 측지선 스키닝, 멀티뷰·실루엣 모캡, 120Hz 2차 물리, 무비디오 키포즈 합성, 트랜잭션 롤백.
 - **자동 GPU / CPU 렌더 · VFX (`shot`, `start`, `shell`, `trails`)**: 기본 `--renderer auto`로 무의존성 OpenGL 4.3/3.3+(`WGL`/`EGL`)를 우선 사용하고 불가 시 비트 결정론 CPU(`--renderer cpu`)로 자동 폴백한다. HDR PBR, AgX/ACES/Hable 톤매핑, 볼류메트릭 구름·지형·인스턴싱, 수묵 NPR 셰이더, 6종 AOV 패스를 지원한다.
 - **컷신 편집 · DAG 배치 (`edit`, `framing-qa`, `beat-detect`, `batch`)**: 멀티샷 `xfade`·다중 오디오 믹싱, 무렌더 구도 QA, 비트 검출, 상주 데몬(Named Pipe / Unix 도메인 소켓) 기반 병렬 배치를 제공한다.
-- **빌드 · 미디어 요구사항**: `cargo build --release --offline`으로 즉시 빌드되며(GitHub Releases 릴리스 아티팩트 제공), 영상/오디오 인코딩·디코딩에는 `PATH`의 `ffmpeg`/`ffprobe`(**5.1+**; `FORMFRAME_FFMPEG`로 경로 지정 가능)를 사용한다(`edit`는 7.0+ `-/filter_complex`와 5.x–6.x `-filter_complex_script`를 자동 판별).
+- Rust 2024 에디션을 지원하는 도구 체인으로 오프라인 빌드할 수 있다. MP4 컷신 예제를 포함한 영상·오디오 처리에는 `PATH`의 `ffmpeg`와 `ffprobe` 5.1 이상이 필요하다. 실행 파일을 직접 지정하려면 `FORMFRAME_FFMPEG`에 `ffmpeg` 경로를 설정하고 `ffprobe`를 같은 폴더에 둔다.
 
 > **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · `formframe tool index --json` · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [라이선스 (LICENSE)](LICENSE) · [상업용 라이선스 (LICENSE-COMMERCIAL.md)](LICENSE-COMMERCIAL.md) · [기여자 동의서 (CLA.md)](CLA.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
@@ -19,17 +19,19 @@
 
 ## 바로 실행 (Quickstart)
 
+아래 예제는 저장소 루트에서 같은 소스로 빌드한 실행 파일을 사용한다. [배포 실행 파일](https://github.com/sungkue/FormFrame/releases)을 받았다면 해당 태그의 README와 예제를 사용한다. 예를 들어 [v0.2.0](https://github.com/sungkue/FormFrame/tree/v0.2.0)은 Forma를 사용하며 `tool index`와 내장 `make-model`을 지원하지 않는다.
+
 ### macOS / Linux (Apple Silicon, Intel, Ubuntu)
 
 ```bash
 cargo build --release --offline
 ./target/release/formframe tool index --json
-echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
+./target/release/formframe batch --standalone --json ./examples/quickstart-make-model-shot.json
 ```
 
 ### Windows 자체 데모
 
-`examples/`의 3가지 데모 배치는 첫 단계에서 내장 `op: "make-model"`로 모델을 만든다. 별도 에셋이나 외부 도구 없이 바로 실행된다. 서버가 꺼져 있으면 첫 요청이 호스트에 맞춰 자동 시작한다.
+`examples/`의 3가지 데모 배치는 첫 단계에서 내장 `op: "make-model"`로 모델을 만든다. 별도 모델 파일은 필요 없으며 `cutscene-vfx-batch.json`은 FFmpeg로 영상을 만든다. 서버가 꺼져 있으면 첫 요청이 호스트에 맞춰 자동 시작한다.
 
 ~~~powershell
 cargo build --release --offline
@@ -102,7 +104,7 @@ JSON 작업 예시는 아래와 같다. 요청 파일을 `formframe submit --aut
 
 `shot`, `start`, `compare`, `sheet`에서 `quality`를 선택할 수 있다. 기본값과 `fast`는 기존 조명 경로와 원래 해상도를 사용한다. `balanced`는 선형 HDR PBR, ACES, 카메라 주변에 맞춘 512² 방향광 그림자와 Poisson PCF를 사용한다. `high`는 1024² 그림자, 접촉 그림자, 깊이·법선 기반 SSAO, 2×2 슈퍼샘플링과 블룸을 적용한다. `contact_shadows`로 화면 공간 접촉 그림자를 켜거나 끈다. `ssaa: 2`에서는 가로·세로를 각각 두 배로 키운 작업 화면이 8,388,608픽셀을 넘으면 요청을 거부한다.
 
-`shot` 기본값 `auto`는 GPU를 먼저 탐지하고 사용할 수 없으면 CPU로 폴백한다. 다른 동시 샷이 GPU를 쓰는 중이면 시퀀스·영상 및 `720p+`·`atmosphere`·`terrain`·`instances`·`vfx_particles` 스틸은 `FORMFRAME_GPU_WAIT_S`(기본 60초)까지 GPU를 기다린 뒤 CPU로 폴백하고(`"GPU busy for {N} s"`), 소형 일반 스틸만 즉시 CPU로 폴백한다(`"GPU busy with another shot"`). `custom_shader`와 동적 `shell` 씬은 제한 없이 대기한다. 실제 백엔드는 `renderer`, 폴백 이유는 `renderer_fallback`, GPU 장치는 `gpu_device`로 확인한다. `--renderer auto|gpu|cpu`, `FORMFRAME_RENDERER` 또는 `shot.renderer`로 선택하며 명시적 `cpu`는 VRAM 0B와 비트 결정론 경로를 제공한다. `gpu`는 사용 불가 시 오류이며 `custom_shader`는 `auto`에서도 GPU가 필요하다. `shell` 폴백은 이유 문자열 없이 실제 `renderer`만 보고한다. `formframe tool describe --op shot --fields renderer --json`으로 설정을 확인한다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
+`shot` 기본값 `auto`는 GPU를 먼저 탐지하고 사용할 수 없으면 CPU로 폴백한다. 다른 동시 샷이 GPU를 쓰는 중이면 시퀀스·영상 및 `720p+`·`atmosphere`·`terrain`·`instances`·`vfx_particles` 스틸은 `FORMFRAME_GPU_WAIT_S`(기본 60초)까지 GPU를 기다린 뒤 CPU로 폴백하고(`"GPU busy for {N} s"`), 소형 일반 스틸만 즉시 CPU로 폴백한다(`"GPU busy with another shot"`). `custom_shader`, `screen_shaders` 또는 동적 `shell`을 쓰는 장면은 제한 없이 대기한다. 실제 백엔드는 `renderer`, 폴백 이유는 `renderer_fallback`, GPU 장치는 `gpu_device`로 확인한다. `--renderer auto|gpu|cpu`, `FORMFRAME_RENDERER` 또는 `shot.renderer`로 선택하며 명시적 `cpu`는 VRAM 0B와 비트 결정론 경로를 제공한다. `gpu`는 사용 불가 시 오류이며 `custom_shader`와 `screen_shaders`는 `auto`에서도 GPU가 필요하다. `shell` 폴백은 이유 문자열 없이 실제 `renderer`만 보고한다. `formframe tool describe --op shot --fields renderer --json`으로 설정을 확인한다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
 
 `appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max` 기본값은 512이며 한 변당 최대 8192이다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
 
@@ -120,7 +122,7 @@ JSON 작업 예시는 아래와 같다. 요청 파일을 `formframe submit --aut
 
 `attach_actor`는 0부터 시작하며 최상위 `model`이 있으면 그 모델이 0번이다. `attach_bone`만 주면 0번 배우를 사용한다. 부착한 광원의 `pos + offset`과 `dir`은 배우 또는 본의 로컬 좌표다. `light_keys` 안의 광원 배열은 같은 종류의 기본 광원을 `id`로 찾고, ID가 없으면 배열 순서로 찾는다. `pos`, `color`, `intensity`, `range`와 방향 기반 스폿의 `dir`을 보간한다. `light_track_out`은 부착과 보간을 적용한 위치와 방향을 저장한다.
 
-`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` 등 셰이더와 재질 `preset`을 지원하며(전체 목록 `formframe tool preset shader`, `tool preset material`), 비실사(NPR) 쉐이딩(`cel_ramp`, `ink_wash`, `rim_light`, `sss_wrap`)·가변 AOV 외곽선/수묵 갈필(`outline`: `mode`, `dry_brush`, `ink_noise`)·색분리 공기원근(`aerial_fog`)·화면 공간 빛내림(`god_rays`) 및 분위기 프리셋 `look_preset`(`studio_pbr`/`cinematic_agx`/`night_interior`/`daylight_exterior`/`clay_turntable`/`preview_fast` + NPR 3종 `ink_wash_drama`/`stylized_cel`/`dark_fantasy_rim`)으로 JSON 입력을 압축할 수 있다(미사용 시 렌더 오버헤드 0%, 1스레드 vs 멀티스레드 픽셀 SHA-256 완전 일치). 또한 `vfx_particles`(`smoke`/`ink_puff` 알파 침식 및 소프트 뎁스 페이드)·`ghost_trail`(스키닝 잔상)·`impact_frames`(`impact_flash`/`shockwave_warp`)와 모션/물리 이벤트 `trigger`(`on_contact`/`on_hitstop`/`bone_speed_above`), 그리고 무음 보정 없이 실루엣 대비·VFX 차폐·하이라이트 백화를 리포트하는 `metrics.visual_readability` 센서를 지원한다. `ssr`·`ssgi`·`ao_strength`도 함께 쓸 수 있으며 모든 불투명 지오메트리는 16행 수평 스트립 Visibility Buffer와 병렬 그림자 맵 빌더로 결정론적으로 렌더링한다.
+`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` 등 셰이더와 재질 `preset`을 지원하며(전체 목록 `formframe tool preset shader`, `tool preset material`), 비실사(NPR) 쉐이딩(`cel_ramp`, `ink_wash`, `rim_light`, `sss_wrap`)·가변 AOV 외곽선/수묵 갈필(`outline`: `mode`, `dry_brush`, `ink_noise`)·색분리 공기원근(`aerial_fog`)·화면 공간 빛내림(`god_rays`) 및 분위기 프리셋 `look_preset`(`studio_pbr`/`cinematic_agx`/`night_interior`/`daylight_exterior`/`clay_turntable`/`preview_fast` + NPR 3종 `ink_wash_drama`/`stylized_cel`/`dark_fantasy_rim`)으로 JSON 입력을 압축할 수 있다(미사용 시 렌더 오버헤드 0%, 1스레드 vs 멀티스레드 픽셀 SHA-256 완전 일치). 또한 `vfx_particles`(`smoke`/`ink_puff` 알파 침식 및 소프트 뎁스 페이드)·`ghost_trail`(스키닝 잔상)·`impact_frames`(`impact_flash`/`shockwave_warp`)와 모션/물리 이벤트 `trigger`(`on_contact`/`on_hitstop`/`bone_speed_above`), 그리고 무음 보정 없이 실루엣 대비·VFX 차폐·하이라이트 백화를 리포트하는 `result.visual_readability` 센서를 지원한다. `ssr`·`ssgi`·`ao_strength`도 함께 쓸 수 있으며 모든 불투명 지오메트리는 16행 수평 스트립 Visibility Buffer와 병렬 그림자 맵 빌더로 결정론적으로 렌더링한다.
 
 ```json
 {"op":"shot","model":"robot_vacuum.glb","frame":0,"output":"led.png","quality":"high","tonemap_mode":"agx","bloom":{"threshold":1.4,"radius":8,"intensity":0.3},"point_lights":[{"id":"led","attach_actor":0,"offset":[0.1,0.08,0.06],"color":[0.03,1,0.05],"intensity":0.04,"range":0.7}],"material_overrides":[{"match":"vacuum_led","emissive":[0.2,8,0.3]},{"match":"chassis","roughness":0.22,"metallic":0.45}]}
@@ -204,8 +206,8 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 ## 실행 범위와 재검증
 
 - 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
-- 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 순서대로 CPU 인코더로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
-- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 `ffmpeg`/`ffprobe`(**5.1+**)로 실행한다. Python은 `tests/pipeline.rs` 테스트 입력을 만드는 용도다.
+- 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 선택한 인코더에 순서대로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
+- 전체 테스트에는 빌드 도구와 `ffmpeg`/`ffprobe` 5.1 이상이 필요하다. `tests/pipeline.rs`는 Python 3으로 `tests/verify.py`를 실행한다.
 
 ~~~powershell
 cargo fmt --all -- --check
@@ -244,10 +246,10 @@ cargo build --release --offline
 자동 리타기팅은 `back_middle` 관절과 중간 척추 본이 모두 있으면 둘을 연결한다. 좌우 허벅지와 귀 또는 눈의 위치로 몸통과 머리의 축 회전을 제한한다. `root.scale_pairs`는 보정 프레임에서 구간별 길이 비율의 중앙값을 구하고, 다시 구간 사이의 중앙값을 취한다. 추정한 본 매핑은 `rig.mapping`, 실제 적용한 배율은 `root_scale`에서 확인한다. 자동 매핑한 발은 `pole_space: "local"`을 사용하므로 보정 자세의 무릎 방향이 부모 본과 함께 회전한다. 직접 지정한 매핑의 기본값은 월드 좌표다.
 
 ```json
-{"op":"score","model":"turn.glb","clip":"Turn","tracks":"tracks.json","views2d":"views.json","cameras":"cameras.json","source_frames":"@bake.result.source_frames"}
+{"op":"score","model":"turn.glb","clip":"Turn","tracks":"tracks.json","views2d":"views.json","cameras":"cameras.json"}
 ```
 
-`fps`에는 구워 낸 클립의 프레임률을 넣는다. 배치에서 위 예제의 `source_frames` 참조는 출력 샘플별 원본 프레임 번호로 바뀐다. 소수 프레임에서는 두 관측 사이를 보간한다. 직접 작성한 `mapping`으로 자동 매핑을 대체할 수 있다. 모델·카메라 보정값·참조 관측은 같은 월드 좌표계와 배율을 사용해야 한다. `metrics.bone_dir_error_deg`와 `metrics.reproj_error_px`는 최대 오차를, `detail`은 평균·최대·샘플 수를 제공한다. `detail.worst_frames`는 각도 10도 또는 영상 거리 4픽셀을 한 단위로 환산해 오차가 큰 서로 다른 클립 프레임을 최대 다섯 개 표시한다. 가려진 관측은 집계에서 제외한다.
+`fps`에는 구워 낸 클립의 프레임률을 넣는다. 단독 요청의 `source_frames`에는 출력 샘플별 원본 프레임 번호를 배열로 넣는다. 배치에서만 앞 단계 `bake`의 결과를 `"source_frames":"@bake.result.source_frames"`로 참조할 수 있다. 소수 프레임에서는 두 관측 사이를 보간한다. 직접 작성한 `mapping`으로 자동 매핑을 대체할 수 있다. 모델·카메라 보정값·참조 관측은 같은 월드 좌표계와 배율을 사용해야 한다. `metrics.bone_dir_error_deg`와 `metrics.reproj_error_px`는 최대 오차를, `detail`은 평균·최대·샘플 수를 제공한다. `detail.worst_frames`는 각도 10도 또는 영상 거리 4픽셀을 한 단위로 환산해 오차가 큰 서로 다른 클립 프레임을 최대 다섯 개 표시한다. 가려진 관측은 집계에서 제외한다.
 
 ```json
 {"op":"compare","model":"turn.glb","clips":[{"clip":"Turn","overlay":{"video":"source.mp4","cameras":"cameras.json","panel":"front","alpha":0.55,"skeleton":true}},"Turn"],"output":"review.mp4"}

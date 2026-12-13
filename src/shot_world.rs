@@ -107,6 +107,8 @@ pub struct Run {
     levels: Vec<f64>,
     inside_end: bool,
     seeded_inside: bool,
+    first_enter: Option<usize>,
+    enter_count: usize,
     /// Closest approach over frames `0..=end`: (distance m, frame, tracked world point).
     closest: (f64, usize, V),
 }
@@ -319,6 +321,8 @@ impl WorldFx {
                 Phase::Off
             };
             let seeded_inside = inside;
+            let mut first_enter = None;
+            let mut enter_count = 0;
             let mut levels = Vec::with_capacity(end + 1);
             let mut closest = (f64::INFINITY, 0, V::default());
             // ignore_start_inside: no enter until the point has left radius + hysteresis once
@@ -338,6 +342,8 @@ impl WorldFx {
                     wait_exit = d <= trig.radius + trig.hysteresis;
                 } else if !inside && d <= trig.radius {
                     inside = true;
+                    first_enter.get_or_insert(f);
+                    enter_count += 1;
                     phase = Phase::Rise {
                         t0: t,
                         l0: trig.level(phase, t),
@@ -371,6 +377,8 @@ impl WorldFx {
                 levels,
                 inside_end: inside,
                 seeded_inside,
+                first_enter,
+                enter_count,
                 closest,
             });
         }
@@ -387,13 +395,11 @@ impl WorldFx {
     }
     /// Frame of the first `enter`, `Some(None)` when inherited already inside, `None` if never.
     pub fn fire(&self, trigger: usize) -> Option<Option<usize>> {
-        if self.runs.get(trigger).is_some_and(|r| r.seeded_inside) {
+        let run = self.runs.get(trigger)?;
+        if run.seeded_inside {
             return Some(None);
         }
-        self.events
-            .iter()
-            .find(|e| e.trigger == trigger && e.enter)
-            .map(|e| Some(e.frame))
+        run.first_enter.map(Some)
     }
     pub fn trigger_index(&self, id: &str) -> R<usize> {
         self.triggers
@@ -520,44 +526,19 @@ impl WorldFx {
             .collect();
         (!patches.is_empty()).then(|| paint.patched(&patches))
     }
-    /// Frames (output frames counted from 0) of every `enter` of the trigger `id`, in order, after
-    /// [`Self::run`]; `None` when no trigger has that id. An `initial_state` seed that is already
-    /// inside is not an enter.
-    pub(crate) fn fired_frames(&self, id: &str) -> Option<Vec<usize>> {
-        let ti = self.triggers.iter().position(|t| t.id == id)?;
-        Some(
-            self.events
-                .iter()
-                .filter(|e| e.trigger == ti && e.enter)
-                .map(|e| e.frame)
-                .collect(),
-        )
-    }
     /// One row per trigger over frames `0..=end`: enter count and the closest approach of the
     /// tracked point to `pos` (world metres), with its frame and world position.
     pub(crate) fn proximity_report(&self) -> J {
-        arr(self
-            .triggers
-            .iter()
-            .zip(&self.runs)
-            .enumerate()
-            .map(|(ti, (t, run))| {
-                let (distance, frame, at) = run.closest;
-                obj([
-                    ("id", st(&t.id)),
-                    (
-                        "enter_count",
-                        num(self
-                            .events
-                            .iter()
-                            .filter(|e| e.trigger == ti && e.enter)
-                            .count()),
-                    ),
-                    ("min_distance_m", J::Num(distance)),
-                    ("min_distance_frame", num(frame)),
-                    ("min_distance_pos", nums(at.a())),
-                ])
-            }))
+        arr(self.triggers.iter().zip(&self.runs).map(|(t, run)| {
+            let (distance, frame, at) = run.closest;
+            obj([
+                ("id", st(&t.id)),
+                ("enter_count", num(run.enter_count)),
+                ("min_distance_m", J::Num(distance)),
+                ("min_distance_frame", num(frame)),
+                ("min_distance_pos", nums(at.a())),
+            ])
+        }))
     }
     /// `time_s`: output seconds from frame 0; `video_s`: seconds into the rendered video, whose first
     /// frame is `start` (negative before it).
@@ -586,18 +567,9 @@ impl WorldFx {
                 ("level", J::Num(self.level(ti, end))),
                 (
                     "fired",
-                    J::Bool(
-                        run.seeded_inside || self.events.iter().any(|e| e.trigger == ti && e.enter),
-                    ),
+                    J::Bool(run.seeded_inside || run.first_enter.is_some()),
                 ),
-                (
-                    "enter_count",
-                    num(self
-                        .events
-                        .iter()
-                        .filter(|e| e.trigger == ti && e.enter)
-                        .count()),
-                ),
+                ("enter_count", num(run.enter_count)),
             ])
         }))
     }

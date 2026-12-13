@@ -514,9 +514,7 @@ fn parse_contact_entry(val: &J, n: usize) -> R<Option<Vec<bool>>> {
         for span in items {
             let [a, b] = crate::timeline::pair(span)?;
             if a < n {
-                for f in a..=b.min(n - 1) {
-                    flags[f] = true;
-                }
+                flags[a..=b.min(n - 1)].fill(true);
             }
         }
         return Ok(Some(flags));
@@ -524,13 +522,15 @@ fn parse_contact_entry(val: &J, n: usize) -> R<Option<Vec<bool>>> {
     Ok(None)
 }
 
+type ContactMasks = Vec<(usize, Vec<bool>)>;
+
 fn parse_explicit_contacts(
     m: &Model,
     j: &J,
     cfg: &J,
     n: usize,
     tracked: &[usize],
-) -> R<(Vec<(usize, Vec<bool>)>, &'static str)> {
+) -> R<(ContactMasks, &'static str)> {
     let mut by_bone: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
     let merge_mask = |by_bone: &mut BTreeMap<usize, Vec<bool>>, bone_id: usize, mask: Vec<bool>| {
         by_bone
@@ -610,8 +610,7 @@ fn detect_popping_spans(
         };
     }
     let dt = 1.0 / fps.max(1.0);
-    let mut per_bone: Vec<(usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<V>)> =
-        Vec::with_capacity(tracked.len());
+    let mut per_bone = Vec::with_capacity(tracked.len());
     let mut active_alphas = Vec::new();
     let mut max_local_alpha = 0.0_f64;
     let mut max_step_deg = 0.0_f64;

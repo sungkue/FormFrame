@@ -649,7 +649,7 @@ impl Model {
                         _ => return fail("COLOR_0 must be VEC3 or VEC4"),
                     };
                     let mut c = self.acc(id, dim)?;
-                    if matches!(c.ct, 5120 | 5121 | 5122 | 5123) {
+                    if matches!(c.ct, 5120..=5123) {
                         c.norm = true;
                     }
                     if c.count != pos.count {
@@ -1081,6 +1081,13 @@ pub struct Clip {
 impl Channel {
     fn sample(&self, t: f64) -> [f64; 4] {
         let c = self;
+        // glTF stores STEP key times as float32. Compare on that clock so a
+        // frame such as 1/30 s reaches the key encoded from the same time.
+        let t = if c.mode == Mode::Step {
+            t as f32 as f64
+        } else {
+            t
+        };
         let hi = c.times.partition_point(|v| *v <= t).min(c.times.len() - 1);
         let lo = if t >= c.times[hi] {
             hi
@@ -1110,12 +1117,29 @@ impl Channel {
         }
     }
 }
+#[test]
+fn step_samples_reach_float32_keys_including_the_last_frame() {
+    let c = Channel {
+        node: 0,
+        path: PathKind::Pos,
+        mode: Mode::Step,
+        times: (0..=6).map(|i| (i as f64 / 30.) as f32 as f64).collect(),
+        values: (0..=6).map(|i| [i as f64; 4]).collect(),
+    };
+    for i in 1..=6 {
+        let previous = f32::from_bits((c.times[i] as f32).to_bits() - 1);
+        assert_eq!(c.sample(previous as f64)[0], (i - 1) as f64);
+        assert_eq!(c.sample(i as f64 / 30.)[0], i as f64);
+    }
+}
+
 impl Clip {
     /// Linear clip through `poses` (pose k at k / `fps` s): one channel per translation, rotation
     /// or scale that leaves the rest pose in some frame.
     pub(crate) fn from_poses(m: &Model, fps: f64, poses: &[Vec<Tr>]) -> Clip {
         let times: Vec<f64> = (0..poses.len()).map(|k| k as f64 / fps).collect();
-        let parts: [(PathKind, fn(&Tr) -> [f64; 4]); 3] = [
+        type Component = fn(&Tr) -> [f64; 4];
+        let parts: [(PathKind, Component); 3] = [
             (PathKind::Pos, |x: &Tr| {
                 let [a, b, c] = x.t.a();
                 [a, b, c, 0.]
@@ -1350,6 +1374,18 @@ pub fn export_animation(
     dst: &Path,
     options: AnimationOptions<'_>,
 ) -> R<(usize, usize)> {
+    export_animation_timed(m, clip, (fps, None), poses, cubic, dst, options)
+}
+
+pub(crate) fn export_animation_timed(
+    m: &Model,
+    clip: &str,
+    (fps, times): (f64, Option<&[f32]>),
+    poses: &[Vec<Tr>],
+    cubic: bool,
+    dst: &Path,
+    options: AnimationOptions<'_>,
+) -> R<(usize, usize)> {
     validate_pose_integrity(m, poses)?;
     let AnimationOptions {
         qa,
@@ -1405,9 +1441,25 @@ pub fn export_animation(
         }
         doc["accessors"].push(a)
     };
-    let ts = (0..poses.len())
-        .map(|i| (i as f64 / fps) as f32)
-        .collect::<Vec<_>>();
+    let uniform;
+    let ts = if let Some(times) = times {
+        if cubic
+            || tolerance.is_some()
+            || times.len() != poses.len()
+            || times.first() != Some(&0.)
+            || times.windows(2).any(|v| !v[1].is_finite() || v[1] <= v[0])
+        {
+            return fail(
+                "video PTS must give strictly increasing finite glTF key times for each linear pose",
+            );
+        }
+        times
+    } else {
+        uniform = (0..poses.len())
+            .map(|i| (i as f64 / fps) as f32)
+            .collect::<Vec<_>>();
+        &uniform
+    };
     let mut time_inputs = std::collections::BTreeMap::new();
     let mut channels = arr([]);
     let mut samplers = arr([]);
@@ -1510,7 +1562,7 @@ pub fn export_animation(
         }
     }
     for (&node, data) in &morph {
-        let ti = add(&ts, 1, "SCALAR", true)?;
+        let ti = add(ts, 1, "SCALAR", true)?;
         let out = add(data, 1, "SCALAR", false)?;
         let sid = samplers.push(obj([("input", num(ti)), ("output", num(out))]))?;
         channels.push(obj([
@@ -1602,7 +1654,10 @@ pub fn export_animation(
     let saved = Model::load(&f.tmp)?;
     let animation = saved.clip(clip)?;
     for (frame, expected) in poses.iter().enumerate() {
-        let decoded = animation.pose(&saved, frame as f64 / fps);
+        let decoded = animation.pose(
+            &saved,
+            times.map_or(frame as f64 / fps, |t| t[frame] as f64),
+        );
         for (want, got) in expected.iter().zip(decoded) {
             let bad = |a: V, b: V| (a - b).len() > 2e-5 * (1. + a.len());
             let (deg, meters) = tolerance.unwrap_or_default();

@@ -9,6 +9,202 @@ use super::{
 };
 use crate::{R, film::Film, json::*, model::Model};
 
+// Compact applied values share the same extrema as the named auto measurements.
+fn measurement(mut values: impl Iterator<Item = f64>, source: Option<&str>) -> J {
+    let Some(first) = values.next() else {
+        return J::Null;
+    };
+    let (lo, hi) = values.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let Some(source) = source else {
+        return if lo == hi {
+            J::Num(first)
+        } else {
+            nums([lo, hi])
+        };
+    };
+    let mut entry = obj([("value", J::Num(first)), ("source", st(source))]);
+    if hi > lo {
+        entry["range"] = nums([lo, hi]);
+    }
+    entry
+}
+
+pub(super) fn applied(j: &J, scene: &Scene, cameras: &Views, result: &mut J, gain: f64) {
+    if j["applied"] != J::Bool(true) {
+        return;
+    }
+    let f = &scene.film;
+    let dry = j["dry_run"] == J::Bool(true);
+    let rgb = !dry && scene.names.iter().any(|n| n == "rgb");
+    let gpu = result["renderer"].s().ok() == Some("gpu");
+    let views = &cameras.views;
+    let mut a = obj([
+        (
+            "stage",
+            st(if dry {
+                "preview"
+            } else if rgb {
+                "rgb"
+            } else {
+                "non_rgb"
+            }),
+        ),
+        ("frames", num(views.len())),
+        ("pbr", J::Bool(f.pbr)),
+        ("tonemap", J::Bool(f.tone)),
+        ("shadow_px", num(f.shadow)),
+        ("contact_shadows", J::Bool(f.contact())),
+        ("floor", J::Bool(f.floor)),
+        ("ssaa", num(f.ss)),
+        ("bloom", J::Bool(f.bloom().is_some())),
+        ("aerial_fog", J::Bool(f.aerial_fog.is_some())),
+        ("god_rays", J::Bool(f.god_rays.is_some())),
+        ("ao", J::Num(if f.ao { f.ao_strength() } else { 0. })),
+        ("ssr", J::Num(f.ssr.unwrap_or(0.))),
+        ("ssgi", J::Num(f.ssgi.unwrap_or(0.))),
+        (
+            "exposure",
+            measurement(
+                views
+                    .iter()
+                    .map(|v| v.lights.map_or(f.exposure, |l| l.exposure) * gain),
+                None,
+            ),
+        ),
+        ("fov_deg", measurement(views.iter().map(|v| v.fov), None)),
+        ("atmosphere", J::Bool(f.atmosphere.is_some())),
+        ("background", st(&f.background_source.label())),
+        ("chromatic_aberration", J::Num(f.ca().unwrap_or(0.))),
+        ("sharpen", J::Num(f.sharpen().unwrap_or(0.))),
+        ("grain", J::Num(f.grain().map_or(0., |v| v[0] as f64))),
+        ("vignette", J::Num(f.vignette().map_or(0., |v| v[0] as f64))),
+        ("lens", J::Bool(f.lens.is_some())),
+        ("fog", J::Bool(false)),
+        ("dof", J::Bool(false)),
+        ("motion_blur", J::Bool(false)),
+        ("physics", J::Bool(false)),
+    ]);
+    if !dry {
+        a["renderer"] = result["renderer"].clone();
+    }
+    if f.floor {
+        a["floor_y"] = f.floor_y.map_or_else(|| st("geometry_min"), J::Num);
+    }
+    if j["physical_material"] != J::Null
+        || scene
+            .specs
+            .iter()
+            .any(|v| v["physical_material"] != J::Null)
+    {
+        a["material_defaults"] = arr(scene.specs.iter().map(|v| {
+            if v["physical_material"] == J::Null {
+                j["physical_material"].clone()
+            } else {
+                v["physical_material"].clone()
+            }
+        }));
+    }
+    if result["renderer_fallback"] != J::Null {
+        a["fallback"] = result["renderer_fallback"].clone();
+    }
+    if dry && scene.auto.exposure.is_some() {
+        a["metered"] = J::Bool(false);
+    }
+    if f.ssr.is_some() || f.ssgi.is_some() {
+        a["ssr_ssgi_method"] = st("screen_space");
+    }
+    if let Some((_, start, end, density)) = f.fog() {
+        a["fog"] = obj([
+            ("start_m", J::Num(start)),
+            ("end_m", J::Num(end)),
+            ("density", J::Num(density)),
+        ]);
+    }
+    if let Some((fixed, aperture)) = f.dof() {
+        let thin = j["direct"]["camera"]["dof"] == J::Bool(true);
+        let mut d = obj([
+            (
+                "method",
+                st(if thin {
+                    "thin_lens_screen_space"
+                } else {
+                    "screen_space"
+                }),
+            ),
+            (
+                "focus_m",
+                measurement(views.iter().map(|v| fixed.unwrap_or(v.focus)), None),
+            ),
+            (
+                "source",
+                st(if fixed.is_some() {
+                    "focus_distance"
+                } else {
+                    cameras.focus_source.name()
+                }),
+            ),
+        ]);
+        if thin || rgb {
+            let scale = f.dof_scale(gpu);
+            let radii = views.iter().map(|v| {
+                scale
+                    * if v.aperture > 0. {
+                        v.aperture
+                    } else {
+                        aperture
+                    }
+            });
+            d["uncapped_radius_at_infinity_px"] = measurement(radii, None);
+            if rgb {
+                d["cap_px"] = num(if f.lens.is_some_and(|l| l.edge_blur > 0.) {
+                    24
+                } else if scale == 8. {
+                    16
+                } else {
+                    12
+                });
+            }
+        } else {
+            d["aperture"] = J::Num(aperture);
+        }
+        a["dof"] = d;
+    }
+    if let Some(m) = f.lens.and_then(|l| l.motion_blur) {
+        a["motion_blur"] = obj([
+            ("method", st("reprojection")),
+            ("shutter_frames", J::Num(m.shutter as f64)),
+            ("max_px", J::Num(m.max_px as f64)),
+            ("samples", num(m.samples)),
+            ("actor_scale", J::Num(m.actor_scale as f64)),
+        ]);
+        if result["auto"]["motion_blur_cut_frames"]["value"] != J::Null {
+            a["motion_blur"]["cut_frames"] =
+                result["auto"]["motion_blur_cut_frames"]["value"].clone();
+        }
+    }
+    if scene.physics_facts != J::Null {
+        a["physics"] = scene.physics_facts.clone();
+    }
+    if let Some(mut optics) = crate::material::optics_report(j) {
+        if !dry {
+            optics["matched"] = J::Bool(scene.has_optics);
+        }
+        a["optics"] = optics;
+    }
+    if j["wind"] != J::Null {
+        a["wind"] = j["wind"].clone();
+    }
+    if j["shell_dynamics"] != J::Null || scene.actor_shell_cfgs.iter().any(Option::is_some) {
+        a["shell_actors"] = arr(scene
+            .actor_shell_cfgs
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_some_and(|cfg| cfg.enabled))
+            .map(|(i, _)| num(i)));
+    }
+    result["applied"] = a;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn report(
     j: &J,
@@ -184,14 +380,8 @@ pub(super) fn report(
             .iter()
             .map(|a| (a.model.as_ref(), &a.timeline))
             .collect();
-        result["framing_qa"] = crate::framing::analyze_shot(
-            &actor_refs,
-            &cameras.qa_samples,
-            fps,
-            &clock,
-            floor_y,
-            j,
-        )?;
+        result["framing_qa"] =
+            crate::framing::analyze_shot(&actor_refs, &cameras.qa_samples, fps, clock, floor_y, j)?;
     }
     if let Some(cov) = &cameras.coverage {
         let cast: Vec<crate::acting::CastRef> = actors
@@ -291,18 +481,6 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
     if views.is_empty() {
         return None;
     }
-    let entry = |values: Vec<f64>, source: &str| {
-        let (lo, hi) = values
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
-                (lo.min(v), hi.max(v))
-            });
-        let mut e = obj([("value", J::Num(values[0])), ("source", st(source))]);
-        if hi > lo {
-            e["range"] = nums([lo, hi]);
-        }
-        e
-    };
     let view_source = cameras.focus_source.name();
     let mut out = obj([]);
     if let Some((distance, _)) = film.dof() {
@@ -311,8 +489,8 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
         } else {
             view_source
         };
-        let focus = views.iter().map(|v| distance.unwrap_or(v.focus)).collect();
-        out["dof_focus_m"] = entry(focus, source);
+        let focus = views.iter().map(|v| distance.unwrap_or(v.focus));
+        out["dof_focus_m"] = measurement(focus, Some(source));
     }
     if !scene.names.is_empty() {
         let first = views[0].range;
@@ -326,8 +504,8 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
         out["depth_range_m"] = e;
     }
     if film.shadow > 0 {
-        let far = views.iter().map(|v| v.shadow_far()).collect();
-        out["shadow_far_m"] = entry(far, "scene_bounds");
+        let far = views.iter().map(|v| v.shadow_far());
+        out["shadow_far_m"] = measurement(far, Some("scene_bounds"));
     }
     // a frame cut from the one before renders without motion blur
     if film.lens.is_some_and(|l| l.motion_blur.is_some()) {
@@ -337,7 +515,8 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
             .filter(|v| super::is_camera_cut(&v[0], &v[1], radius))
             .count();
         if cuts > 0 {
-            out["motion_blur_cut_frames"] = entry(vec![cuts as f64], "camera_cut");
+            out["motion_blur_cut_frames"] =
+                obj([("value", num(cuts)), ("source", st("camera_cut"))]);
         }
     }
     if let Some(camera) = &cameras.auto {
@@ -388,7 +567,7 @@ fn subject_defocus(
         return None;
     }
     let focus = distance.unwrap_or(view.focus);
-    let blur = film.dof_blur_px(focus, focus.clamp(lo[2], hi[2]), gpu)?;
+    let blur = film.dof_blur_px(focus, focus.clamp(lo[2], hi[2]), gpu, view.aperture)?;
     crate::probe::defocus(blur, size)
 }
 
@@ -431,6 +610,17 @@ pub(super) fn solve_reports(scene: &Scene, world: &World, out: &mut J) -> R<()> 
     Ok(())
 }
 
+fn estimate_film(j: &J, w: usize, h: usize) -> R<Film> {
+    let mut job = super::direct::camera(j)?;
+    let stage = crate::film::auto::AutoSwitch::estimate_stage(&job)?;
+    super::prepare_look(&mut job, stage)?;
+    // Never decode the background image when estimating work.
+    if job["background"] != J::Null {
+        job.to_mut()["background"] = J::Null;
+    }
+    Film::new(&job, w, h)
+}
+
 /// Dry-run entries: what the job fields fix before any model loads (see `crate::cost`).
 pub(crate) fn estimate(j: &J) -> Vec<(&'static str, J)> {
     let frames = if j["frame"] != J::Null {
@@ -444,48 +634,31 @@ pub(crate) fn estimate(j: &J) -> Vec<(&'static str, J)> {
     };
     let mut out = Vec::new();
     let renders = j["passes"].items().map_or(true, |p| !p.is_empty());
-    if renders && let Ok((w, h)) = super::dimensions(j) {
-        // a background image is decoded by ffmpeg and does not change the cost
-        let mut film_j = j.clone();
-        film_j["background"] = J::Null;
-        if let Ok(film) = Film::new(&film_j, w, h) {
-            out.push(("render", render_cost(w, h, film.ss, frames)));
-            out.extend(volumetric_cost(&film, w, h, frames, None));
-        }
+    if renders
+        && let Ok((w, h)) = super::dimensions(j)
+        && let Ok(film) = estimate_film(j, w, h)
+    {
+        out.push(("render", render_cost(w, h, film.ss, frames)));
+        out.extend(volumetric_cost(&film, w, h, frames, None));
     }
     if let Ok(layers) = crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))
         && !layers.is_empty()
     {
-        let layers: Vec<_> = layers.iter().collect();
-        // Warm-up starts at zero. Held frames store snapshots without stepping the grid.
         let last = if j["frame"] != J::Null {
             j["frame"].u()
         } else {
             j["end_frame"].u()
         };
-        let sim_frames = last.ok().and_then(|end| {
-            if j["hitstops"] == J::Null && j["time_scale_keys"] == J::Null {
-                return end.checked_add(1);
-            }
-            let fps = crate::tracks::rate(&j["fps"], 30.).ok()?;
-            let clock = crate::vfx::Clock::from_job(j).ok()?;
-            if clock.stops().is_empty() && clock.scale_bounds().0 > 0. {
-                return end.checked_add(1);
-            }
-            // Never walk an unbounded timeline to estimate a single distant frame.
-            if end > crate::validate::MAX_FRAMES {
-                return None;
-            }
-            let mut previous = 0.;
-            let mut count = 1;
-            for f in 1..=end {
-                let t = clock.at(f as f64 / fps);
-                count += usize::from(t > previous);
-                previous = t;
-            }
-            Some(count)
-        });
-        out.extend(crate::fluid2d::cost(&layers, sim_frames, None).map(|e| ("fluid_2d", e)));
+        let cost = (|| {
+            let fps = crate::tracks::rate(&j["fps"], 30.0)?;
+            let clock = crate::vfx::Clock::from_job(j)?;
+            crate::fluid2d::estimate_cost(&layers, last.ok(), fps, &clock)
+        })();
+        match cost {
+            Ok(Some(entry)) => out.push(("fluid_2d", entry)),
+            Ok(None) => {}
+            Err(err) => out.push(("fluid_2d", obj([("error", st(&err.to_string()))]))),
+        }
     }
     out
 }

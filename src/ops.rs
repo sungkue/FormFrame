@@ -447,6 +447,7 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         check: Some(crate::validate::shot_rules),
+        compact_flag: true,
         pre_run_check: Some(crate::validate::shot_async_rules),
         hook_fields: HookFields::All,
         ..row(
@@ -623,7 +624,7 @@ pub static OPS: &[OpDef] = &[
             "cinematic",
             Exec::Job {
                 run: crate::reference::review,
-                preview: false,
+                preview: true,
             },
         )
     },
@@ -763,7 +764,8 @@ pub(crate) const ITEM_INPUT_FIELDS: [&str; 9] = [
     "trajectory",
 ];
 // Top-level paths that never fall back to the cwd: outputs, and `humanoid_rig`.
-const OTHER_PATH_FIELDS: [&str; 12] = [
+const OTHER_PATH_FIELDS: [&str; 13] = [
+    "facts_out",
     "output",
     "output_overlay",
     "output_json",
@@ -808,14 +810,14 @@ fn writes_cameras(j: &J) -> bool {
         .is_some_and(|d| d.cameras == CamerasOut::Field)
 }
 // The paths a request and its batch steps write, as `Base::path` resolves them.
-fn writes(j: &J, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
-    for k in OTHER_PATH_FIELDS
+pub(crate) fn writes(j: &J, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
+    for s in OTHER_PATH_FIELDS
         .into_iter()
         .chain(writes_cameras(j).then_some("cameras"))
+        .filter_map(|k| j[k].s().ok())
+        .chain(crate::batch::side_outputs(j))
     {
-        if let Ok(s) = j[k].s()
-            && is_path(s)
-        {
+        if is_path(s) {
             out.push(std::path::absolute(dir.join(s))?);
         }
     }
@@ -913,12 +915,25 @@ impl Base<'_> {
                 j[k] = self.path(s)?
             }
         }
+        if let Ok(s) = j["direct"]["lips"]["audio"].s() {
+            j["direct"]["lips"]["audio"] = self.input(&field("direct.lips.audio"), s)?;
+        }
+        if let Ok(s) = j["direct"]["lut"].s() {
+            j["direct"]["lut"] = self.input(&field("direct.lut"), s)?;
+        }
         if let Ok(s) = j["background"]["image"].s() {
             j["background"]["image"] = self.input(&field("background.image"), s)?;
         }
         let J::Obj(fields) = j else {
             return crate::fail("expected job object");
         };
+        if let Some(J::Arr(spots)) = fields.get_mut("spot_lights") {
+            for (i, l) in spots.iter_mut().enumerate() {
+                if let Ok(s) = l["ies"].s() {
+                    l["ies"] = self.input(&field(&format!("spot_lights.{i}.ies")), s)?;
+                }
+            }
+        }
         if let Some(ref_val) = fields.get_mut("reference") {
             match ref_val {
                 J::Str(s) => {
