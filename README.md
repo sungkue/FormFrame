@@ -168,6 +168,7 @@ Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when
 - **Visual Readability Sensor (`result.visual_readability`)**: Measures hero-silhouette boundary `figure_ground_contrast`, `vfx_occlusion_ratio`, and HDR `highlight_clipping_pct` without silently overriding lighting or VFX intensities (adds `status` and `warnings` only when the request gives `readability_thresholds`).
 - **`hitstops[]`**: Freeze actor animation and secondary physics during impact frames while particles and camera keep moving.
 - **Cutscene `edit`**: Stitch multiple rendered `shot` MP4s with `xfade` transitions (`fadeblack`, `dissolve`, etc.) and multi-track BGM/SFX mixing (`loop`, `volume`, `start_s`, fades).
+- **MP4 encoding** on `shot` and `edit` defaults to `"encoding_profile": "quality"`. Use `"encoding_profile": "legacy"` to reproduce earlier video and AAC settings. Byte comparisons require the same encoder, FFmpeg build and inputs. Legacy `shot` uses FFmpeg’s `-shortest`, which can vary the AAC end time between runs even with identical inputs.
 
 ### 2. Local HDR Lighting, Procedural Materials, Reflections & AgX Film Grading
 - **Parallel Strip Visibility-Buffer Rasterizer**: Zero-overdraw 16-row horizontal strip visibility buffer + range-culled parallel shadow map building across CPU cores (100% deterministic between 1 thread and multi-thread).

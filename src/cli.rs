@@ -601,7 +601,8 @@ Examples:
             }
             let (threads, renders) = limits.unwrap();
             system::init(threads, pin, cpu_pct, standalone, mem_mb)?;
-            runtime = Some(server::Runtime::new(threads, renders));
+            crate::discovery::standalone_input(j);
+            runtime = Some(server::Runtime::standalone(threads, renders));
         }
         let rt = runtime.as_ref().unwrap();
         let response = server::response(j, rt, 0.0);
@@ -805,8 +806,11 @@ fn tool_value(args: &[String]) -> R<J> {
                                 paths.push(st(&format!("{}.{}", name.s()?, field["path"].s()?)));
                             }
                         }
-                        if paths.is_empty() {
-                            for item in found["ops"].items()? {
+                        let fields_empty = paths.is_empty();
+                        let addin = crate::ext::addin_for(&term.to_lowercase());
+                        for item in found["ops"].items()? {
+                            let name = item["op"].s()?;
+                            if fields_empty || addin.is_some_and(|a| a.ops.contains(&name)) {
                                 paths.push(item["op"].clone());
                             }
                         }

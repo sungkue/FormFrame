@@ -442,9 +442,38 @@ impl Sensors {
             })
             .collect();
 
-        // geometry of every frame: off-screen and bind-pose spans, screen motion, the extremes
-        let pre: Vec<Vec<(Option<Proj>, bool)>> =
-            crate::parallel::collect(count, listed.len().max(1) * SAMPLES * 64, |i| {
+        let framing = |f| {
+            listed
+                .iter()
+                .map(|&a| {
+                    let actor = &scene.actors[a];
+                    super::actor_framing_at(actor, f, start, fps, clock, per_mesh(actor))
+                })
+                .collect::<Vec<_>>()
+        };
+        // A still always has one report row. Drawn.body uses the same visible meshes,
+        // stride and placement as samples(), so that row can also supply the projection.
+        let mut still = None;
+        let workspace = listed.len().max(1) * SAMPLES * 64;
+        let pre: Vec<Vec<(Option<Proj>, bool)>> = if count == 1 {
+            let mut row = Vec::with_capacity(listed.len());
+            crate::parallel::ordered(
+                1,
+                workspace,
+                |_| Ok(framing(start)),
+                |_, drawn| {
+                    let t = clock.at(start as f64 / fps);
+                    for (&a, pose) in listed.iter().zip(&drawn) {
+                        let proj = project(&views[0], &pose.geometry.body);
+                        row.push((proj, scene.actors[a].timeline.bind_pose_at(t)));
+                    }
+                    still = Some(drawn);
+                    Ok(())
+                },
+            )?;
+            vec![row]
+        } else {
+            crate::parallel::collect(count, workspace, |i| {
                 let f = start + i;
                 let t = clock.at(f as f64 / fps);
                 Ok(listed
@@ -455,7 +484,8 @@ impl Sensors {
                         (proj, actor.timeline.bind_pose_at(t))
                     })
                     .collect())
-            })?;
+            })?
+        };
         let (_, radius) = bounds_sphere(scene.lo, scene.hi);
         let cuts: Vec<bool> = (0..count)
             .map(|i| i > 0 && is_camera_cut(&views[i - 1], &views[i], radius))
@@ -557,22 +587,7 @@ impl Sensors {
             .into_iter()
             .map(|(f, src)| {
                 let (i, view) = (f - start, &views[f - start]);
-                let t = clock.at(f as f64 / fps);
-                // the rendered pose (physics, mesh sequence), the samples of `pre`
-                let drawn: Vec<crate::coverage::Drawn> = listed
-                    .iter()
-                    .map(|&a| {
-                        let actor = &scene.actors[a];
-                        super::actor_framing_at(
-                            actor,
-                            f,
-                            world.start,
-                            fps,
-                            &world.clock,
-                            per_mesh(actor),
-                        )
-                    })
-                    .collect();
+                let drawn = still.take().unwrap_or_else(|| framing(f));
                 let actors = listed
                     .iter()
                     .zip(&pre[i])
@@ -580,21 +595,25 @@ impl Sensors {
                     .map(|(k, (&a, &(proj, _)))| {
                         // no sample inside the frame (beside, behind or far off): no row, as `span.off`
                         let proj = proj.filter(|p| p.on > 0.)?;
-                        let (_, place) = scene.actors[a].timeline.at(&scene.actors[a].model, t);
+                        let place = drawn[k].place;
                         // the eye in the actor root frame
                         let c = place.inv_dir(view.eye - place.1);
                         let right = V::Y.cross(front[a]);
                         let others: Vec<&crate::coverage::Drawn> = (0..listed.len())
                             .filter(|&b| b != k)
-                            .map(|b| &drawn[b])
+                            .map(|b| &drawn[b].geometry)
                             .collect();
                         Some(ActorRow {
                             proj,
                             dist: (view.eye - proj.centroid).len(),
                             face: c.dot(right).atan2(c.dot(front[a])).to_degrees(),
                             mv: mv(i, k),
-                            px: on_screen(view, &drawn[k].body, size),
-                            framing: crate::coverage::framing_numbers(view, &drawn[k], &others),
+                            px: on_screen(view, &drawn[k].geometry.body, size),
+                            framing: crate::coverage::framing_numbers(
+                                view,
+                                &drawn[k].geometry,
+                                &others,
+                            ),
                         })
                     })
                     .collect();
@@ -615,15 +634,10 @@ impl Sensors {
                 };
                 let place = listed
                     .iter()
-                    .map(|&a| {
-                        let actor = &scene.actors[a];
-                        let (w, place) =
-                            super::actor_pose_at(actor, f, world.start, fps, &world.clock);
-                        let p = match actor.timeline.body.pelvis {
-                            Some(i) if actor.sequence.is_none() => place.pt(w[i].1),
-                            _ => place.1,
-                        };
-                        let h = place.dir(front[a]);
+                    .zip(&drawn)
+                    .map(|(&a, pose)| {
+                        let p = pose.anchor;
+                        let h = pose.place.dir(front[a]);
                         [p.0, p.1, p.2, h.0.atan2(h.2).to_degrees()]
                     })
                     .collect();
@@ -1516,12 +1530,7 @@ fn point_at(scene: &Scene, world: &World, at: &At, f: usize) -> V {
             offset,
         } => {
             let a = &scene.actors[actor];
-            let (mut pose, place) = a
-                .timeline
-                .at(&a.model, world.clock.at(f as f64 / scene.fps));
-            if let Some(state) = a.snapshots.get(f - world.start) {
-                a.physics.pose(state, &mut pose, place);
-            }
+            let (pose, place) = super::actor_pose_at(a, f, world.start, scene.fps, &world.clock);
             place.pt(bone
                 .or(a.timeline.root())
                 .map_or(offset, |b| pose[b].pt(offset)))

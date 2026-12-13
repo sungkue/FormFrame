@@ -328,6 +328,48 @@ fn discovery_lists_overrides_once_in_the_dispatch_domain() {
     });
 }
 
+#[test]
+fn templates_and_results_follow_the_first_override() {
+    use formframe::discovery::{describe_op, describe_op_brief, template};
+
+    struct ShotWithoutResult;
+    impl CustomOpHandler for ShotWithoutResult {
+        fn spec(&self) -> CustomOpSpec {
+            CustomOpSpec {
+                result_schema: None,
+                ..MockAddinOp("shot").spec()
+            }
+        }
+        fn execute(&self, _: &formframe::J) -> R<formframe::J> {
+            unreachable!()
+        }
+    }
+
+    let mut reg = ExtensionRegistry::new();
+    reg.register_op(ShotWithoutResult)
+        .register_op(MockAddinOp("shot"))
+        .register_op(MockAddinOp("inspect"));
+    with_test_registry(reg, || {
+        for op in ["shot", "inspect"] {
+            for minimal in [true, false] {
+                let job = template(Some(op), minimal).unwrap();
+                assert_eq!(job["op"], st(op));
+                formframe::validate::request_template(&job).unwrap();
+            }
+        }
+        let full = describe_op("shot", None, true).unwrap();
+        let brief = describe_op_brief("shot", None, true).unwrap();
+        assert!(!full.obj().unwrap().contains_key("result_schema"));
+        assert!(!brief.obj().unwrap().contains_key("result"));
+        let domain = formframe::discovery::domain("lookdev").unwrap();
+        let ops = domain["ops"].items().unwrap();
+        let shot = ops.iter().find(|row| row["op"] == st("shot")).unwrap();
+        assert!(!shot["has_result_schema"].flag().unwrap());
+        let inspect = describe_op("inspect", None, true).unwrap();
+        assert_eq!(inspect["result_schema"], obj([("type", st("object"))]));
+    });
+}
+
 struct MockAddinField(&'static str);
 impl PhysicsStepHook for MockAddinField {
     fn name(&self) -> &str {
@@ -341,6 +383,56 @@ impl PhysicsStepHook for MockAddinField {
             return formframe::fail(&format!("{}: seed 13 is reserved", self.0));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn alias_search_lists_only_registered_addin_paths() {
+    let search = |op| formframe::discovery::search(&["fsi_2way".into()], op, 10).unwrap();
+    let mut reg = ExtensionRegistry::new();
+    reg.register_op(MockAddinOp("terra-fsi"));
+    with_test_registry(reg, || {
+        let found = search(None);
+        let ops = found["ops"].items().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["op"], st("terra-fsi"));
+        assert_eq!(found["fields"], arr([]));
+    });
+    let mut reg = ExtensionRegistry::new();
+    reg.register_physics(MockAddinField("terra_fsi"));
+    with_test_registry(reg, || {
+        assert_eq!(search(None)["ops"], arr([]));
+        for op in ["shot", "score"] {
+            let found = search(Some(op));
+            let fields = found["fields"].items().unwrap();
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0]["ops"], arr([st(op)]));
+            assert_eq!(fields[0]["path"], st("terra_fsi"));
+        }
+    });
+}
+
+#[test]
+fn community_controls_report_unregistered_addins() {
+    let world = formframe::discovery::search(&["world".into()], Some("rig"), 10).unwrap();
+    assert!(
+        world["fields"]
+            .items()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == st("landmark_space"))
+    );
+    let result = formframe::discovery::search(&["terra_fsi".into()], None, 10).unwrap();
+    assert_eq!(result["fields"], arr([]));
+    assert_eq!(result["ops"], arr([]));
+    assert!(result["more"].s().unwrap().contains("one-way"));
+    let (ok, out, err) = run_cli_raw(&["tool", "controls", "--json"], None);
+    assert!(ok, "{out}{err}");
+    let controls = parse(out.as_bytes()).unwrap();
+    for addon in formframe::ext::ADDINS {
+        let info = &controls["addins"][addon.id];
+        assert!(!info["registered"].flag().unwrap());
+        assert_eq!(info["error"], st("PRO_LICENSE_REQUIRED"));
     }
 }
 

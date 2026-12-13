@@ -287,6 +287,8 @@ pub(crate) fn shaped(j: &J) -> J {
 }
 struct CacheEntry {
     path: PathBuf,
+    digest: String,
+    raw_bin: Option<std::ops::Range<usize>>,
     modified: SystemTime,
     len: u64,
     size: usize,
@@ -313,25 +315,34 @@ impl Cache {
     /// The cached model of canonical `p` when the file and its external buffers are unchanged;
     /// a hit becomes the most recently used entry.
     fn hit(&self, p: &Path, modified: SystemTime, len: u64) -> Option<Arc<model::Model>> {
-        let model = {
-            let mut entries = self.entries.lock().unwrap();
-            let i = entries
+        let (model, digest, raw_bin) = {
+            let entries = self.entries.lock().unwrap();
+            let entry = entries
                 .iter()
-                .position(|e| e.path == p && e.modified == modified && e.len == len)?;
-            let mut entry = entries.remove(i).unwrap();
-            entry.last_used = std::time::Instant::now();
-            let model = entry.model.clone();
-            entries.push_back(entry);
-            model
+                .find(|e| e.path == p && e.modified == modified && e.len == len)?;
+            (
+                entry.model.clone(),
+                entry.digest.clone(),
+                entry.raw_bin.clone(),
+            )
         };
-        model
-            .deps
-            .iter()
-            .all(|(dp, dt, dn)| {
-                dp.metadata()
-                    .is_ok_and(|s| s.len() == *dn && s.modified().ok() == Some(*dt))
-            })
-            .then_some(model)
+        let unchanged = if let Some(raw) = raw_bin {
+            raw.end as u64 == len && model.matches_glb(p, raw, &digest).ok()?
+        } else if model.deps.is_empty() {
+            model::Model::digest_sources(p, &J::Null).ok()? == digest
+        } else {
+            // Re-resolve external URIs outside the LRU lock, including replaced symlinks.
+            model::Model::source_digest(p).ok()? == digest
+        };
+        if !unchanged {
+            return None;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        let i = entries.iter().position(|e| Arc::ptr_eq(&e.model, &model))?;
+        let mut entry = entries.remove(i)?;
+        entry.last_used = std::time::Instant::now();
+        entries.push_back(entry);
+        Some(model)
     }
 
     fn peek(&self, p: &Path) -> Option<(Arc<model::Model>, u64)> {
@@ -342,13 +353,13 @@ impl Cache {
     }
 
     fn get(&self, p: &Path) -> R<Arc<model::Model>> {
-        self.get_with(p, model::Model::load)
+        self.get_with(p, |p| model::Model::load_cached(p, true))
     }
 
     fn get_with(
         &self,
         p: &Path,
-        load: impl FnOnce(&Path) -> R<model::Model>,
+        load: impl FnOnce(&Path) -> R<model::CachedModel>,
     ) -> R<Arc<model::Model>> {
         let p = p
             .canonicalize()
@@ -358,10 +369,19 @@ impl Cache {
         if let Some(model) = self.hit(&p, time, meta.len()) {
             return Ok(model);
         }
+        system::check_canceled()?;
         let start = std::time::Instant::now();
-        let model = Arc::new(load(&p)?);
+        let (model, digest, raw_bin) = load(&p)?;
+        system::check_canceled()?;
+        if let Some(raw) = &raw_bin {
+            let current = p.metadata()?;
+            if current.len() != raw.end as u64 || current.modified()? != time {
+                return fail("model changed while loading");
+            }
+        }
+        let model = Arc::new(model);
         system::stage_ms("model_load", start);
-        let size = model.footprint();
+        let size = model.footprint() + std::mem::size_of_val(&raw_bin);
         if size <= self.budget {
             let mut entries = self.entries.lock().unwrap();
             let before = entries.len();
@@ -374,6 +394,8 @@ impl Cache {
             self.evicted(before - entries.len());
             entries.push_back(CacheEntry {
                 path: p,
+                digest,
+                raw_bin,
                 modified: time,
                 len: meta.len(),
                 size,
@@ -467,6 +489,12 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(threads: usize, renders: usize) -> Self {
+        let runtime = Self::standalone(threads, renders);
+        runtime.jobs.start_workers();
+        runtime
+    }
+    // One-shot synchronous jobs never enqueue work. Async batches still start both lanes.
+    pub(crate) fn standalone(threads: usize, renders: usize) -> Self {
         Self {
             cache: Arc::new(Cache::new(threads)),
             compute: Slots::new(threads),
@@ -598,6 +626,7 @@ impl Runtime {
             }
             m
         } else {
+            system::check_canceled()?;
             if deep.is_none()
                 && let Some(result) = model::Model::inspect_auto(src_path, compact, roles)?
             {
@@ -737,58 +766,7 @@ impl Runtime {
             Exec::Batch | Exec::JobControl => {
                 return fail(&format!("{kind} cannot run as a leaf job"));
             }
-            Exec::Model(spec) => {
-                let src_path = Path::new(job["model"].s()?);
-                let m = self.cache.get(src_path)?;
-                let motion = spec.motion;
-                let is_motion_mut =
-                    motion != crate::ops::MotionEdit::None && !spec.is_analysis(&job["mode"]);
-                let snap = if is_motion_mut && let Ok(out_s) = job["output"].s() {
-                    let out_p = Path::new(out_s);
-                    let mut store = self.tx.lock().unwrap();
-                    let parent_cp = store.latest_checkpoint_for(src_path);
-                    let seq = store.next_seq_for(out_p.parent());
-                    Some(crate::tx::DeltaSnapshot::capture(
-                        &m, src_path, out_p, kind, parent_cp, seq,
-                    )?)
-                } else {
-                    None
-                };
-
-                let mut res = (spec.run)(&m, job)?;
-
-                if let Some(snap) = snap {
-                    let cp_id = self.tx.lock().unwrap().commit(snap, m.clone());
-                    res["checkpoint_id"] = st(&cp_id);
-                }
-                if is_motion_mut && let Ok(out_s) = job["output"].s() {
-                    let saved = self.cache.get(Path::new(out_s))?;
-                    let before_clip = if motion == crate::ops::MotionEdit::FromSourceClip {
-                        job["source_clip"].s().ok()
-                    } else {
-                        None
-                    };
-                    let after_clip = job["clip"]
-                        .s()
-                        .ok()
-                        .or_else(|| res["clip"].s().ok())
-                        .unwrap_or("#0");
-                    let fps = res["fps"]
-                        .f()
-                        .or_else(|_| job["fps"].opt_f(30.0))
-                        .unwrap_or(30.0);
-                    let analysis = crate::motion_diff::analyze_clip(
-                        Some(&m),
-                        before_clip,
-                        &saved,
-                        after_clip,
-                        fps,
-                        job,
-                    )?;
-                    res["motion_diff"] = analysis.diff_json;
-                }
-                res
-            }
+            Exec::Model(spec) => self.evaluate_model(spec, kind, job)?,
         };
         // replaces the op's default clip-event rows
         if let Some(table) = marks
@@ -824,6 +802,53 @@ impl Runtime {
             crate::batch::save(Path::new(path), &result)?;
         }
         Ok(result)
+    }
+
+    fn evaluate_model(&self, spec: &crate::ops::ModelExec, kind: &str, job: &J) -> R<J> {
+        let src_path = Path::new(job["model"].s()?);
+        let m = self.cache.get(src_path)?;
+        let motion = spec.motion;
+        let pending = if motion != crate::ops::MotionEdit::None
+            && !spec.is_analysis(&job["mode"])
+            && let Ok(output) = job["output"].s()
+        {
+            let out_p = Path::new(output);
+            let mut store = self.tx.lock().unwrap();
+            let parent_cp = store.latest_checkpoint_for(src_path);
+            let seq = store.next_seq_for(out_p.parent());
+            let snap =
+                crate::tx::DeltaSnapshot::capture(&m, src_path, out_p, kind, parent_cp, seq)?;
+            Some((out_p, snap))
+        } else {
+            None
+        };
+
+        let mut res = (spec.run)(&m, job)?;
+        let Some((out_p, snap)) = pending else {
+            return Ok(res);
+        };
+        // The edit is already on disk. Keep it undoable even if comparison fails.
+        let cp_id = self.tx.lock().unwrap().commit(snap, m.clone());
+        res["checkpoint_id"] = st(&cp_id);
+        let saved = self.cache.get(out_p)?;
+        let before_clip = if motion == crate::ops::MotionEdit::FromSourceClip {
+            job["source_clip"].s().ok()
+        } else {
+            None
+        };
+        let after_clip = job["clip"]
+            .s()
+            .ok()
+            .or_else(|| res["clip"].s().ok())
+            .unwrap_or("#0");
+        let fps = res["fps"]
+            .f()
+            .or_else(|_| job["fps"].opt_f(30.0))
+            .unwrap_or(30.0);
+        let analysis =
+            crate::motion_diff::analyze_clip(Some(&m), before_clip, &saved, after_clip, fps, job)?;
+        res["motion_diff"] = analysis.diff_json;
+        Ok(res)
     }
 }
 /// The reply to a `--standalone` request: printed once by its caller, no log line.
@@ -1210,6 +1235,37 @@ mod tests {
         assert!(tag.len() == 16 && tag.bytes().all(|c| c.is_ascii_hexdigit()));
     }
     #[test]
+    fn cache_checks_glb_prefix_and_entire_bin_with_restored_mtime() -> R<()> {
+        let path = std::env::temp_dir().join("formframe-cache-bin.glb");
+        let doc =
+            parse(br#"{"asset":{"version":"2.0"},"buffers":[{}],"nodes":[{"name":"reed"}]}"#)?;
+        let file = model::write_glb_replace(doc, &vec![0; (256 << 10) + 4], &[], &path)?;
+        let p = &file.tmp;
+        let stamp = p.metadata()?.modified()?;
+        let cache = Cache::new(2);
+        let first = cache.get(p)?;
+        assert!(cache.entries.lock().unwrap()[0].raw_bin.is_some());
+        assert!(Arc::ptr_eq(&first, &cache.get(p)?));
+        let rewrite = |bytes: &[u8]| -> R<()> {
+            fs::write(p, bytes)?;
+            fs::File::options()
+                .write(true)
+                .open(p)?
+                .set_modified(stamp)?;
+            assert_eq!(p.metadata()?.modified()?, stamp);
+            Ok(())
+        };
+        let mut bytes = fs::read(p)?;
+        *bytes.last_mut().unwrap() = 1;
+        rewrite(&bytes)?;
+        assert_eq!(cache.get(p)?.bin.last(), Some(&1));
+        let pos = bytes.windows(4).position(|w| w == b"reed").unwrap();
+        bytes[pos..pos + 4].copy_from_slice(b"beam");
+        rewrite(&bytes)?;
+        assert_eq!(cache.get(p)?.names[0], "beam");
+        Ok(())
+    }
+    #[test]
     fn cache_promotes_hits_and_invalidates_external_buffers() -> R<()> {
         let folder = std::env::temp_dir().join(format!("formframe-cache-{}", std::process::id()));
         fs::create_dir(&folder)?;
@@ -1229,7 +1285,7 @@ mod tests {
                     cache.entries.try_lock().is_ok(),
                     "model loading held the LRU mutex"
                 );
-                model::Model::load(path)
+                model::Model::load_cached(path, true)
             })?;
             for i in 1..6 {
                 cache.get(&path(i))?;
@@ -1245,6 +1301,29 @@ mod tests {
                     .iter()
                     .any(|e| e.path.ends_with("1.gltf"))
             );
+            let stamp = buffer.metadata()?.modified()?;
+            fs::write(&buffer, [4])?;
+            fs::File::options()
+                .write(true)
+                .open(&buffer)?
+                .set_modified(stamp)?;
+            assert!(cache.peek(&path(0)).is_none());
+            fs::write(&buffer, [1])?;
+            fs::File::options()
+                .write(true)
+                .open(&buffer)?
+                .set_modified(stamp)?;
+            assert!(Arc::ptr_eq(&first, &cache.get(&path(0))?));
+            let file = path(0);
+            let stamp = file.metadata()?.modified()?;
+            let updated = fs::read_to_string(&file)?.replace("2.0", "1.0");
+            fs::write(&file, &updated)?;
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(stamp)?;
+            assert!(cache.get(&file).is_err());
+            fs::write(&file, updated.replace("1.0", "2.0"))?;
             fs::write(buffer, [2, 3])?;
             let fresh = cache.get(&path(0))?;
             assert!(!Arc::ptr_eq(&first, &fresh));

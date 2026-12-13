@@ -1,12 +1,5 @@
 use crate::R;
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::SystemTime,
-};
+use std::{fs::File, io::Read, path::Path};
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -108,6 +101,24 @@ impl Hash {
         Ok(())
     }
 
+    // Fingerprint the bytes actually decoded, without reopening the model on a cache miss.
+    pub(crate) fn add_source(&mut self, parts: &[&[u8]]) -> R<()> {
+        #[cfg(windows)]
+        if parts.iter().map(|p| p.len()).sum::<usize>() >= CNG_MIN
+            && let Some(mut h) = cng::Sha256::new()
+        {
+            for part in parts {
+                h.add(part)?;
+            }
+            return self.add(h.finish()?.as_bytes());
+        }
+        let mut h = Self::new()?;
+        for part in parts {
+            h.add(part)?;
+        }
+        self.add(h.finish()?.as_bytes())
+    }
+
     pub(crate) fn finish(mut self) -> R<String> {
         let bits = self.total_len.wrapping_mul(8);
         self.add(&[0x80])?;
@@ -129,6 +140,10 @@ impl Hash {
         Ok(out)
     }
 }
+
+// For small inputs the first CNG call can cost more than hashing the whole model.
+#[cfg(windows)]
+const CNG_MIN: usize = 8 << 10;
 
 // CNG dispatches to the host's accelerated SHA-256 implementation. Older
 // Windows versions can reject the pseudo-handle and use the portable path.
@@ -203,9 +218,9 @@ mod cng {
     }
 }
 
-fn stream_digest(mut file: impl Read, len: u64) -> R<String> {
+pub(crate) fn stream_digest(mut file: impl Read, len: u64) -> R<String> {
     #[cfg(windows)]
-    let mut fast = cng::Sha256::new();
+    let mut fast = (len >= CNG_MIN as u64).then(cng::Sha256::new).flatten();
     let mut hash = Hash::new()?;
     let mut buf = vec![0u8; len.clamp(4096, 256 << 10) as usize];
     loop {
@@ -228,43 +243,11 @@ fn stream_digest(mut file: impl Read, len: u64) -> R<String> {
     hash.finish()
 }
 
-type FileHashCache = OnceLock<Mutex<BTreeMap<(PathBuf, Option<SystemTime>, u64), String>>>;
-
-pub(super) fn hash_file(p: &Path) -> R<String> {
-    static CACHE: FileHashCache = OnceLock::new();
-    let meta = std::fs::metadata(p)?;
-    let len = meta.len();
-    let modified = meta.modified().ok();
-    let can_cache = len >= 16384
-        || modified
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|d| d.as_millis() >= 100);
-    let key = if can_cache {
-        Some((p.to_path_buf(), modified, len))
-    } else {
-        None
-    };
-    if let Some(ref k) = key {
-        let map = CACHE
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap();
-        if let Some(digest) = map.get(k) {
-            return Ok(digest.clone());
-        }
-    }
-    let digest = stream_digest(File::open(p)?, len)?;
-    if let Some(k) = key {
-        let mut map = CACHE
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap();
-        if map.len() >= 4096 {
-            map.clear();
-        }
-        map.insert(k, digest.clone());
-    }
-    Ok(digest)
+// Content identity must survive replacements that preserve size and timestamps.
+pub(crate) fn hash_file(p: &Path) -> R<String> {
+    let file = File::open(p)?;
+    let len = file.metadata()?.len();
+    stream_digest(file, len)
 }
 
 pub(super) fn file_hashes(files: &[std::path::PathBuf]) -> R<Vec<String>> {
@@ -298,11 +281,17 @@ mod tests {
     #[test]
     fn streamed_file_digest_matches_portable_hash() -> R<()> {
         let bytes: Vec<_> = (0..(512 << 10) + 37).map(|i| i as u8).collect();
-        for n in [0, 3, 55, 56, 64, 4096, 256 << 10, bytes.len()] {
+        for n in [0, 3, 55, 56, 64, 4096, 8191, 8192, 256 << 10, bytes.len()] {
             let data = &bytes[..n];
             let mut hash = Hash::new()?;
             hash.add(data)?;
-            assert_eq!(stream_digest(data, n as u64)?, hash.finish()?);
+            let digest = hash.finish()?;
+            assert_eq!(stream_digest(data, n as u64)?, digest);
+            let mut source = Hash::new()?;
+            source.add_source(&[&data[..n / 2], &data[n / 2..]])?;
+            let mut expected = Hash::new()?;
+            expected.add(digest.as_bytes())?;
+            assert_eq!(source.finish()?, expected.finish()?);
         }
         Ok(())
     }

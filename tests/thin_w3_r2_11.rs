@@ -126,53 +126,55 @@ fn a_body_role_name_resolves_where_no_node_has_that_name() {
     assert!(error.contains("no_such_bone"), "{error}");
 }
 
-/// A shot over `--mem-mb` is refused at its first actor's model line whether or not `stage` places
-/// the actors, and staging loads no later model first (`metrics.cache.model_entries` of a fresh
-/// standalone process).
+/// Both placements stop as soon as the frame buffers or the first model exceed the budget.
 #[test]
 fn a_staged_shot_over_the_memory_budget_is_refused_like_an_unstaged_one() {
     let (Some(hero), Some(grunt)) = (asset("hero.glb"), asset("grunt.glb")) else {
         return;
     };
     let tmp = TempDir::new("thin_w3_r2_11_mem");
-    // 2880x2880 with five passes: the film alone is over 256 MB, so the first model line refuses
-    let job = |place: &str| {
-        format!(
-            r#"{{"op":"shot","renderer":"cpu","width":2880,"height":2880,"frame":0,"passes":["rgb","depth","normal","mask","curvature"],"actors":[{{"label":"A","model":"{}"}},{{"label":"B","model":"{}",{place}}}],"output":"{}"}}"#,
+    let refusal = |height: usize, place: &str| {
+        let job = format!(
+            r#"{{"op":"shot","renderer":"cpu","width":2880,"height":{height},"frame":0,"passes":["rgb","depth","normal","mask","curvature"],"actors":[{{"label":"A","model":"{}"}},{{"label":"B","model":"{}",{place}}}],"output":"{}"}}"#,
             esc_path(&hero),
             esc_path(&grunt),
             esc_path(&tmp.path().join("mem.png"))
-        )
-    };
-    let refusal = |place: &str| {
+        );
         let out = run_cli(
             &["submit", "--standalone", "--mem-mb", "256", "--json", "-"],
-            Some(&job(place)),
+            Some(&job),
             None,
         );
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(!out.status.success(), "{text}");
+        assert!(tmp.path().read_dir().unwrap().next().is_none(), "{text}");
         let response = parse_json(&text);
         let loaded = response
             .get("metrics")
+            .as_obj()
             .get("cache")
-            .get("model_entries")
-            .as_f64();
+            .map(|cache| cache.get("model_entries").as_f64());
         (response.get("error").as_str().to_owned(), loaded)
     };
-    let unstaged = refusal(r#""offset":[2.4,0,0]"#);
     // CONTRACT 6: an explicit --mem-mb is floored at 280 MB; the message counts MiB
     let budget = format!(
         "over the {:.0} MB working-memory budget; raise --mem-mb",
         (256usize << 20).max(280_000_000) as f64 / (1 << 20) as f64
     );
-    assert!(
-        unstaged
-            .0
-            .contains("actor A model brings the working-memory estimate to ")
-            && unstaged.0.contains(&budget),
-        "{unstaged:?}"
-    );
-    assert_eq!(unstaged.1, 1.0, "only actor A's model loads");
-    assert_eq!(refusal(r#""stage":{"from":"A"}"#), unstaged);
+    // At 36 bytes per pixel the shorter frame leaves only 64,000 bytes for actor A.
+    for (height, source, loaded) in [
+        (2880, "the frame buffers and glyphs", None),
+        (2700, "actor A model", Some(1.0)),
+    ] {
+        let unstaged = refusal(height, r#""offset":[2.4,0,0]"#);
+        assert!(
+            unstaged
+                .0
+                .starts_with(&format!("{source} brings the working-memory estimate to "))
+                && unstaged.0.ends_with(&budget),
+            "{unstaged:?}"
+        );
+        assert_eq!(unstaged.1, loaded, "height {height}");
+        assert_eq!(refusal(height, r#""stage":{"from":"A"}"#), unstaged);
+    }
 }

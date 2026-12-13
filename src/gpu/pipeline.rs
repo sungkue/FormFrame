@@ -389,8 +389,17 @@ pub(crate) struct GpuFrameOutput {
 }
 
 impl GpuFrameOutput {
-    pub(crate) fn unpack(mut self) -> Self {
-        if let Some((w, h, raw, measure)) = self.raw_rgba.take() {
+    pub(crate) fn unpack(mut self, need_masks: bool) -> Self {
+        if let Some((w, h, mut raw, measure)) = self.raw_rgba.take() {
+            if !need_masks && !measure {
+                // Compact in place. Each RGB destination precedes the next RGBA source.
+                for i in 1..w * h {
+                    raw.copy_within(4 * i..4 * i + 3, 3 * i);
+                }
+                raw.truncate(3 * w * h);
+                self.images.push(("rgb".into(), Image { w, h, rgb: raw }));
+                return self;
+            }
             let unpacked =
                 unpack_readback_rgba(self.frame, w, h, &raw, self.is_impact_flash, measure);
             self.images = unpacked.images;
@@ -2462,4 +2471,35 @@ fn generate_cloud_noise_3d() -> Vec<u8> {
         }
     });
     out
+}
+
+#[test]
+fn streamed_rgb_matches_full_readback_for_all_mask_bits() {
+    let frame = |measure| GpuFrameOutput {
+        frame: 7,
+        images: vec![],
+        hero_mask: vec![],
+        vfx_cover: vec![],
+        z_nonzero: vec![],
+        is_impact_flash: false,
+        slots: vec![],
+        emitter_frags: vec![9],
+        raw_rgba: Some((
+            16,
+            16,
+            (0u8..=255).flat_map(|b| [b, !b, b ^ 85, b]).collect(),
+            measure,
+        )),
+    };
+    let rgb = frame(false).unpack(false);
+    let full = frame(false).unpack(true);
+    assert_eq!(rgb.images[0].1.rgb, full.images[0].1.rgb);
+    assert!(rgb.hero_mask.is_empty() && rgb.vfx_cover.is_empty() && rgb.z_nonzero.is_empty());
+    assert_eq!(full.hero_mask[128], 1);
+    assert_eq!(full.vfx_cover[32], 8);
+    assert_eq!(full.z_nonzero[64], 1.);
+    let measured = frame(true).unpack(false);
+    assert_eq!(measured.hero_mask, full.hero_mask);
+    assert_eq!(measured.slots[255], 31);
+    assert_eq!(measured.emitter_frags, [9]);
 }

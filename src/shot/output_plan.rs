@@ -50,13 +50,16 @@ impl<'j> OutputPlan<'j> {
                 .s()
                 .unwrap_or(crate::system::default_renderer())
                 != "cpu";
-            codec = crate::media::codec_for(j["codec"].s().unwrap_or("h264"), w, h, allow_hw)?;
+            let profile = crate::media::EncodingProfile::from_job(j);
+            codec =
+                crate::media::codec_for(j["codec"].s().unwrap_or("h264"), w, h, allow_hw, profile)?;
             // The slow x264 preset buffers up to 50 lookahead frames plus references.
-            let buffered = if codec[0] == "libx264" {
-                (end - start + 1).min(56)
-            } else {
-                0
-            };
+            let buffered =
+                if codec[0] == "libx264" && profile == crate::media::EncodingProfile::Quality {
+                    (end - start + 1).min(56)
+                } else {
+                    0
+                };
             encoder_bytes = scene.names.len() * (w * h * (12 + 3 * buffered) + (12 << 20));
             if scene.budget + encoder_bytes > scene.video_limit() {
                 return over_budget(

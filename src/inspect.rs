@@ -304,6 +304,32 @@ impl Model {
         }
     }
 
+    /// SHA-256 over the ordered file digests of the model and its external buffers and images.
+    pub fn source_digest(p: &Path) -> R<String> {
+        let (doc, _, _) = Self::peek_doc(p)?;
+        Self::digest_sources(p, &doc)
+    }
+
+    pub(crate) fn digest_sources(p: &Path, doc: &J) -> R<String> {
+        use crate::batch::sha256::{Hash, hash_file};
+        let mut h = Hash::new()?;
+        h.add(hash_file(p)?.as_bytes())?;
+        let mut parent = None;
+        for source in doc["buffers"].list()?.iter().chain(doc["images"].list()?) {
+            if let Ok(uri) = source["uri"].s()
+                && !uri.starts_with("data:")
+            {
+                let dir = match &parent {
+                    Some(dir) => dir,
+                    None => parent.insert(crate::buffers::resource_dir(p)?),
+                };
+                let dep = crate::buffers::external_path(dir, uri)?;
+                h.add(hash_file(&dep)?.as_bytes())?;
+            }
+        }
+        h.finish()
+    }
+
     pub fn inspect_should_fast_path(p: &Path) -> R<bool> {
         let (doc, _, file_len) = Self::peek_doc(p)?;
         Self::fast_inspection(&doc, file_len)
@@ -562,7 +588,7 @@ impl Model {
         }
 
         // Probe image headers without decoding pixels
-        let parent_dir = p.parent().unwrap_or_else(|| Path::new("."));
+        let mut parent_dir = None;
         let mut tex_meta = Vec::new();
         for (idx, img) in m.doc["images"].list()?.iter().enumerate() {
             let mut probed: Option<(&'static str, usize, usize)> = None;
@@ -597,8 +623,13 @@ impl Model {
                         }
                     }
                 } else {
-                    let ext_p = parent_dir.join(uri_s);
-                    if let Ok(mut ef) = File::open(&ext_p) {
+                    let dir = match &parent_dir {
+                        Some(dir) => dir,
+                        None => parent_dir.insert(crate::buffers::resource_dir(p)?),
+                    };
+                    if let Ok(ext_p) = crate::buffers::external_path(dir, uri_s)
+                        && let Ok(mut ef) = File::open(ext_p)
+                    {
                         byte_len = ef.metadata().map(|md| md.len() as usize).unwrap_or(0);
                         let mut hdr_buf = vec![0u8; byte_len.min(64 * 1024)];
                         if ef.read_exact(&mut hdr_buf).is_ok() {

@@ -114,20 +114,70 @@ pub fn schema() -> &'static J {
     core_schema()
 }
 
+const WIRE: &str = include_str!(concat!(env!("OUT_DIR"), "/job.schema.json"));
+static SCHEMA: OnceLock<Arc<J>> = OnceLock::new();
+
 pub(crate) fn core_schema() -> &'static Arc<J> {
-    static SCHEMA: OnceLock<Arc<J>> = OnceLock::new();
     SCHEMA.get_or_init(|| {
-        Arc::new(
-            parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json")))
-                .expect("embedded job.schema.json must parse"),
-        )
+        Arc::new(parse(WIRE.as_bytes()).expect("embedded job.schema.json must parse"))
     })
+}
+
+const DEFINITION_INDEX: &[(&str, usize, usize)] =
+    include!(concat!(env!("OUT_DIR"), "/schema_index.rs"));
+
+fn indexed_definition(name: &str) -> Option<J> {
+    let i = DEFINITION_INDEX
+        .binary_search_by_key(&name, |&(k, _, _)| k)
+        .ok()?;
+    let (_, start, end) = DEFINITION_INDEX[i];
+    parse(WIRE.as_bytes().get(start..end)?).ok()
+}
+
+fn input_subset(key: &str) -> Option<J> {
+    let mut defs = BTreeMap::new();
+    let mut pending = BTreeSet::from([key.to_owned()]);
+    while let Some(name) = pending.pop_first() {
+        if let std::collections::btree_map::Entry::Vacant(entry) = defs.entry(name) {
+            let def = indexed_definition(entry.key())?;
+            collect_refs(&def, &mut pending);
+            entry.insert(def);
+        }
+    }
+    Some(J::Obj(defs))
+}
+
+// Select the CLI's single operation here, but keep parsing inside request validation.
+// Long-lived runtimes and extension registries use the shared full schema.
+static STANDALONE_OP: OnceLock<&'static str> = OnceLock::new();
+
+pub(crate) fn standalone_input(job: &J) {
+    if crate::ext::current().is_none()
+        && let Ok(op) = job["op"].s()
+        && op != "batch"
+        && let Some(def) = crate::ops::OPS.iter().find(|d| d.name == op)
+    {
+        let _ = STANDALONE_OP.set(def.name);
+    }
+}
+
+pub(crate) fn single_input_defs(op: &str) -> Option<&'static J> {
+    static INPUT: OnceLock<Option<J>> = OnceLock::new();
+    if STANDALONE_OP.get().copied() != Some(op)
+        || SCHEMA.get().is_some()
+        || crate::ext::current().is_some()
+    {
+        return None;
+    }
+    INPUT
+        .get_or_init(|| input_subset(&format!("op_{op}")))
+        .as_ref()
 }
 
 /// `tool describe --json`: the embedded file as is, or the merged schema when extensions are registered.
 pub fn full_schema_json() -> String {
     match crate::ext::current() {
-        None => include_str!(concat!(env!("OUT_DIR"), "/job.schema.json")).to_owned(),
+        None => WIRE.to_owned(),
         Some(_) => crate::ext::job_schema().dump(),
     }
 }
@@ -374,6 +424,15 @@ const LIGHT_FIELDS: [&str; 9] = [
     "aerial_fog",
 ];
 
+// Other results can still reference the built-in definition after an op is replaced.
+fn result_def<'a>(defs: &'a BTreeMap<String, J>, op: &str) -> Option<&'a J> {
+    let result = defs.get(&format!("result_{op}"))?;
+    if crate::ext::extension_has_result(op) == Some(false) {
+        return None;
+    }
+    Some(result)
+}
+
 /// Names only, including the same nested paths and map keys as describe.
 pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool) -> R<J> {
     let schema = crate::ext::job_schema();
@@ -397,7 +456,7 @@ pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool)
         ("required", request["required"].clone()),
         ("fields", fields),
     ]);
-    if with_result && let Some(result) = defs.obj()?.get(&format!("result_{op}")) {
+    if with_result && let Some(result) = result_def(defs.obj()?, op) {
         index["result"] = names(result);
     }
     Ok(index)
@@ -1101,11 +1160,12 @@ pub fn domain(id: &str) -> R<J> {
     groups
         .retain(|by, fields| (by.len() - 1) * bytes(fields.as_slice()) > bytes(by.as_slice()) + 32);
     let shared: BTreeSet<&str> = groups.values().flatten().copied().collect();
+    let definitions = defs.obj()?;
     let ops_arr: Vec<J> = ops
         .iter()
         .map(|&op| {
             let op_def = &defs[format!("op_{op}").as_str()];
-            let res_def = &defs[format!("result_{op}").as_str()];
+            let res_def = result_def(definitions, op);
             let desc = op_def["description"]
                 .s()
                 .unwrap_or_else(|_| match crate::ops::lookup(op) {
@@ -1120,7 +1180,7 @@ pub fn domain(id: &str) -> R<J> {
                 ("op", st(op)),
                 ("required", arr(required.iter().cloned())),
                 ("key_fields", arr(key_fields.map(st))),
-                ("has_result_schema", J::Bool(*res_def != J::Null)),
+                ("has_result_schema", J::Bool(res_def.is_some())),
             ]);
             if !desc.is_empty() {
                 row["description"] = st(desc);
@@ -1361,7 +1421,7 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         _ => raw_op.clone(),
     };
     let res_spec = if with_result {
-        all_defs.get(&format!("result_{op}")).cloned()
+        result_def(all_defs, op).cloned()
     } else {
         None
     };
@@ -1823,7 +1883,7 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
             }
         }
     }
-    if with_result && let Some(res) = defs.obj()?.get(&format!("result_{op}")) {
+    if with_result && let Some(res) = result_def(defs.obj()?, op) {
         out.insert("result".to_owned(), expand(res, defs, false));
     }
     out.insert(
@@ -1841,9 +1901,10 @@ pub(crate) fn controls(op: &str, fields: Option<&[String]>) -> R<J> {
     let (schema, _) = request_schema(op, defs.obj()?)?;
     let mut out = obj([("op", st(op))]);
     let mut switches = obj([]);
+    let core_shot = op == "shot" && crate::ext::extension_has_result(op).is_none();
     let paths = match fields {
         Some(paths) => paths.iter().map(String::as_str).collect::<Vec<_>>(),
-        None if op == "shot" => vec![
+        None if core_shot => vec![
             "",
             "direct",
             "direct.camera",
@@ -1888,9 +1949,14 @@ pub(crate) fn controls(op: &str, fields: Option<&[String]>) -> R<J> {
             ext[addon.id] = info;
         }
         out["addins"] = ext;
-        out["read"] = st(
-            "applied:true -> applied or preview.applied. Types accept both booleans. Omit to inherit. Dependencies still apply.",
-        );
+        let evidence = if core_shot {
+            "applied:true -> applied or preview.applied. "
+        } else {
+            ""
+        };
+        out["read"] = st(&format!(
+            "{evidence}Types accept both booleans. Omit to inherit. Dependencies still apply. registered means at least one op or field. fields lists shot fields only. License and device unchecked. Use tool search <id> --json for paths."
+        ));
     }
     Ok(out)
 }
@@ -2060,20 +2126,32 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         }
         ops.retain(|o| *o == op);
     }
+    // Multi-word add-in names are identifiers (terra_fsi must not match terrain).
+    // Single words such as world are also valid enum values in the core.
+    let addin = crate::ext::addin_for(&input);
+    let exact_addin = addin.filter(|_| query.len() > 1);
     // (words held, row)
     let mut op_rows: Vec<(usize, J)> = Vec::new();
     // Only group equal matches: two ops can share a short line but differ in the full description.
     let mut found: BTreeMap<(String, String), (usize, u8, Vec<&str>)> = BTreeMap::new();
     let tools: Vec<_> = MEASUREMENTS
         .iter()
-        .filter(|_| only_op.is_none())
+        .filter(|_| only_op.is_none() && exact_addin.is_none())
         .filter(|m| hits(&format!("{} {} {}", m.name, m.summary, m.frames)) == query.len())
         .collect();
     let mut most = if tools.is_empty() { 0 } else { query.len() };
     for &op in &ops {
         let op_def = &defs[format!("op_{op}").as_str()];
         let desc = op_def["description"].s().unwrap_or("");
-        let k = hits(&format!("{op} {desc}"));
+        let k = if let Some(module) = exact_addin {
+            if module.ops.contains(&op) {
+                query.len()
+            } else {
+                0
+            }
+        } else {
+            hits(&format!("{op} {desc}"))
+        };
         if k > 0 {
             op_rows.push((k, obj([("op", st(op)), ("description", st(desc))])));
         }
@@ -2088,13 +2166,17 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             let title = [v, n].into_iter().find_map(|x| x["title"].s().ok());
             let desc = description_of(v, defs).unwrap_or("");
             let hay = format!("{path} {} {desc} {}", title.unwrap_or(""), enums.join(" "));
-            let k = hits(&hay);
+            let k = if exact_addin.is_some() {
+                query.len()
+            } else {
+                hits(&hay)
+            };
             if k < most || k * 2 < query.len() {
                 return;
             }
             most = k;
             let mut line = field_line(v, defs, false);
-            let rank = if hits(path) == k {
+            let rank = if exact_addin.is_some() || hits(path) == k {
                 1
             } else if hits(&format!("{path} {line}")) == k {
                 2
@@ -2126,11 +2208,23 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             }
             e.2.push(op);
         };
-        search_walk(op_def, defs, &mut String::new(), &mut vec![], &mut visit);
+        if let Some(module) = exact_addin {
+            for &path in module.fields {
+                let v = &op_def["properties"][path];
+                if *v != J::Null {
+                    visit(path, v);
+                }
+            }
+        } else {
+            search_walk(op_def, defs, &mut String::new(), &mut vec![], &mut visit);
+        }
     }
     // one word of three is noise (`tile grid montage` -> any tile field): no answer beats a wrong one
     let best = if most * 2 >= query.len() { most } else { 0 };
     op_rows.retain(|r| r.0 == best);
+    if let Some(module) = addin {
+        op_rows.sort_by_key(|(_, row)| !module.ops.contains(&row["op"].s().unwrap_or("")));
+    }
     let mut rows: Vec<_> = found.into_iter().filter(|(_, e)| e.0 == best).collect();
     rows.sort_by(|((pa, _), a), ((pb, _), b)| (a.1, pa.len(), pa).cmp(&(b.1, pb.len(), pb)));
     let total = rows.len();
@@ -2158,6 +2252,20 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         ("total", num(total)),
         ("more", st(more)),
     ]);
+    if let Some(module) = addin {
+        if crate::ext::missing_addin(&input).is_some() {
+            out["more"] = st(&format!(
+                "{} add-in not registered in this build (PRO_LICENSE_REQUIRED). Core alternative: {}",
+                module.id, module.free_alternative
+            ));
+        } else if best == 0 {
+            out["more"] = st("No registered path in this scope. Search without --op.");
+        } else {
+            out["more"] = st(
+                "Registration does not verify license, device or assets. formframe tool describe --op <op> [--fields <path>] --with-result --json",
+            );
+        }
+    }
     if !tools.is_empty() {
         out["tools"] = arr(tools
             .into_iter()
@@ -2272,7 +2380,7 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
         let ok = format!("op_{op}");
         op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
         root_keys.push(ok);
-        if with_result {
+        if with_result && result_def(all_defs, op).is_some() {
             root_keys.push(format!("result_{op}"));
         }
     }
@@ -2468,6 +2576,9 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
         *out = st(&format!("out.{ext}"));
     }
 
+    if crate::ext::extension_has_result(op).is_some() {
+        return Ok(J::Obj(map));
+    }
     // Satisfy cross-field validators cleanly so EVERY op template passes request_template.
     match op {
         "make-model" => {
@@ -2737,6 +2848,23 @@ mod tests {
                 defs.contains_key(&r),
                 "dangling $ref '#/$defs/{r}' missing from shaken $defs"
             );
+        }
+    }
+
+    #[test]
+    fn input_subsets_match_every_operation_and_all_its_references() {
+        let defs = schema()["$defs"].obj().unwrap();
+        assert_eq!(DEFINITION_INDEX.len(), defs.len());
+        for (key, def) in defs {
+            assert_eq!(indexed_definition(key).as_ref(), Some(def), "{key}");
+        }
+        for (name, spec) in defs.iter().filter(|(k, _)| k.starts_with("op_")) {
+            let subset = input_subset(name).unwrap();
+            let J::Obj(mut expected) = shake_defs(&[spec], defs) else {
+                unreachable!()
+            };
+            expected.insert(name.clone(), spec.clone());
+            assert_eq!(subset, J::Obj(expected), "{name}");
         }
     }
 

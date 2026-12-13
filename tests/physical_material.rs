@@ -63,6 +63,27 @@ fn physical_defaults_reach_render_and_preserve_explicit_rules() {
 }
 
 #[test]
+fn repeated_actor_models_are_loaded_once_per_shot() {
+    let dir = cube("physical_shared_model");
+    let job = parse(
+        br#"{"op":"shot","renderer":"cpu","actors":[{"label":"A","model":"cube.glb","clip":"@rest","offset":[0,2,0]},{"label":"B","model":"cube.glb","clip":"@rest","offset":[3,2,0]}],"passes":[],"fps":12,"end_frame":24,"applied":true,"framing_qa":true,"direct":{"physics":{"restitution":false}}}"#,
+    )
+    .unwrap();
+    let calls = std::cell::Cell::new(0);
+    for shot in 1..=2 {
+        let result = formframe::shot::execute(&job, |path| {
+            calls.set(calls.get() + 1);
+            Ok(std::sync::Arc::new(formframe::Model::load(
+                &dir.path().join(path),
+            )?))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), shot);
+        assert_eq!(result["applied"]["physics"]["contacts"], num(2));
+    }
+}
+
+#[test]
 fn material_inheritance_mass_and_impact_surface_match() {
     let dir = cube("physical_defaults");
     let result = submit(

@@ -406,6 +406,7 @@ pub(super) fn report(
                         clock,
                         crate::coverage::MEASURE_SAMPLES,
                     )
+                    .geometry
                 })
                 .collect()
         };

@@ -506,10 +506,31 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
     if cp == out {
         return fail("distinct camera and PNG outputs required");
     }
-    let mut f = Output::new(cp)?;
-    f.file.write_all(doc.dump().as_bytes())?;
-    sheet.save(out)?;
-    if let Err(e) = f.finish() {
+    let calibration = || {
+        let mut f = Output::new(cp)?;
+        f.file.write_all(doc.dump().as_bytes())?;
+        f.seal()
+    };
+    let image = || sheet.staged(out, None)?.seal();
+    // Stage both files independently. Only the caller publishes, in PNG then JSON order.
+    let (cameras, png) = if let Some(_permit) = crate::parallel::take_extra_permits(1).pop() {
+        std::thread::scope(|scope| -> R<_> {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, calibration) else {
+                return Ok((calibration()?, image()?));
+            };
+            let png = image();
+            Ok((
+                worker
+                    .join()
+                    .map_err(|_| "camera output worker panicked")??,
+                png?,
+            ))
+        })?
+    } else {
+        (calibration()?, image()?)
+    };
+    png.publish()?;
+    if let Err(e) = cameras.publish() {
         let _ = std::fs::remove_file(out);
         return Err(e);
     }
@@ -1160,6 +1181,7 @@ fn compare(
         width,
         2 * s,
         crate::system::default_renderer() != "cpu",
+        crate::media::EncodingProfile::Quality,
     )?;
     let mut enc = Command::new(crate::media::ffmpeg())
         .args([

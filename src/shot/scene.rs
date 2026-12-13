@@ -232,6 +232,16 @@ impl<'j> Scene<'j> {
         } else {
             vec![]
         };
+        // Share one full model per exact path in this scene. Memory is still charged per actor.
+        let mut models = std::collections::BTreeMap::new();
+        let mut actor_model = |src: &'j str| -> R<Arc<Model>> {
+            if let Some(model) = models.get(src) {
+                return Ok(Arc::clone(model));
+            }
+            let model = load(Path::new(src))?;
+            models.insert(src, model.clone());
+            Ok(model)
+        };
         // Staging and the script place actors from rest geometry: their full models load and are charged
         // here, in actor order, and the actor loop reuses them uncharged. Only a timeline reads the
         // patched spec; other readers keep the request.
@@ -248,7 +258,7 @@ impl<'j> Scene<'j> {
                                 load(&expand_mesh_sequence(&a["mesh_sequence"])?[0])?,
                                 Some(0),
                             ),
-                            src => (load(Path::new(src.s()?))?, None),
+                            src => (actor_model(src.s()?)?, None),
                         };
                         charge_model(&m, frame, label, &mut budget, mem_limit)?;
                         Ok(m)
@@ -361,11 +371,11 @@ impl<'j> Scene<'j> {
             let model = if let Some(m) = rest_models.get(ai) {
                 m.clone()
             } else if has_explicit_model {
-                let src = Path::new(a["model"].s()?);
+                let src = a["model"].s()?;
                 let m = if zero && explicit_camera {
-                    Arc::new(Model::rig(src)?)
+                    Arc::new(Model::rig(Path::new(src))?)
                 } else {
-                    load(src)?
+                    actor_model(src)?
                 };
                 charge_model(&m, None, &labels[ai], &mut budget, mem_limit)?;
                 m

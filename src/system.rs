@@ -72,13 +72,28 @@ pub fn check_canceled() -> R<()> {
     }
     Ok(())
 }
-pub fn publish(tmp: &Path, path: &Path) -> R<()> {
-    check_canceled()?;
-    std::fs::hard_link(tmp, path)?;
+fn record_output(path: &Path) {
     if let Some(c) = context() {
         c.outputs.lock().unwrap().push(path.to_owned());
     }
+}
+pub fn publish(tmp: &Path, path: &Path) -> R<()> {
+    check_canceled()?;
+    std::fs::hard_link(tmp, path)?;
+    record_output(path);
     Ok(())
+}
+pub(crate) fn publish_staged(tmp: &mut std::path::PathBuf, path: &Path) -> R<()> {
+    #[cfg(windows)]
+    {
+        check_canceled()?;
+        if win::move_new(tmp, path) {
+            tmp.clear();
+            record_output(path);
+            return Ok(());
+        }
+    }
+    publish(tmp, path)
 }
 pub fn publish_replace(tmp: &Path, path: &Path) -> R<()> {
     check_canceled()?;
@@ -186,6 +201,19 @@ mod win {
         ptr::{null, null_mut},
     };
     pub type Handle = *mut c_void;
+
+    // Both paths are siblings. Flags zero forbids replacement and cross-volume copying.
+    pub(super) fn move_new(tmp: &Path, path: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let from = wide(tmp);
+        let to = wide(path);
+        if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+            return false;
+        }
+        unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) != 0 }
+    }
+
     #[repr(C)]
     struct Limits {
         a: i64,
@@ -224,6 +252,7 @@ mod win {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
         pub fn TerminateProcess(p: Handle, code: u32) -> i32;
         pub fn WaitForSingleObject(p: Handle, ms: u32) -> u32;
         fn CreateJobObjectW(sec: Handle, name: *const u16) -> Handle;

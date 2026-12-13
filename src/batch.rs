@@ -96,17 +96,16 @@ pub(crate) fn digest(job: &J) -> R<String> {
         if !path.is_file() {
             return fail(&format!("missing input: {p}"));
         }
-        h.add(hash_file(path)?.as_bytes())?;
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
-        {
-            let m = crate::model::Model::rig(path)?;
-            for (dep, _, _) in &m.deps {
-                h.add(hash_file(dep)?.as_bytes())?
-            }
-        }
-        Ok(())
+        let ext = path.extension().unwrap_or_default();
+        let digest = if ext.eq_ignore_ascii_case("gltf") {
+            // Keep the existing rig validation, including short buffers and required extensions.
+            crate::model::Model::load_cached(path, false)?.1
+        } else if ext.eq_ignore_ascii_case("glb") {
+            crate::model::Model::source_digest(path)?
+        } else {
+            hash_file(path)?
+        };
+        h.add(digest.as_bytes())
     }
     fn walk_view_paths(h: &mut Hash, j: &J) -> R<()> {
         match j {
@@ -133,6 +132,14 @@ pub(crate) fn digest(job: &J) -> R<String> {
         if !seen.contains(&p) {
             hash_input_path(&mut hash, &p)?;
             seen.insert(p);
+        }
+    }
+    if let Some(guard) = crate::ext::current().and_then(|reg| reg.batch_guard) {
+        for path in guard(job, None)? {
+            if !seen.contains(&path) {
+                hash_input_path(&mut hash, &path)?;
+                seen.insert(path);
+            }
         }
     }
     if metadata.needs_tool_hash && job["mode"].s().ok() == Some("instant_meshes") {
@@ -397,20 +404,11 @@ pub fn preflight(j: &J) -> R<()> {
                 }
             }
             let op = s["op"].s()?;
-            let found = crate::ops::lookup(op);
-            let product = found
-                .as_ref()
-                .and_then(|o| o.batch_product(&spec["mode"]))
-                .is_some();
-            let assigned = product || (op == "shot" && !crate::shot::tracks_only(&spec));
-            owned_outputs(&spec, s["id"].s()?, assigned)?;
-            if op == "shot" || product {
+            let outputs = owned_outputs(&spec, s["id"].s()?, op, crate::ops::lookup(op))?;
+            if op == "shot" || outputs.product_dir.is_some() {
                 spec["output"] = st("@planned");
             }
-            if found
-                .and_then(|o| o.def())
-                .is_some_and(|d| d.cameras == CamerasOut::Field)
-            {
+            if outputs.cameras == CamerasOut::Field {
                 spec["cameras"] = st("@planned");
             }
             crate::validate::request_template(&spec)?;
@@ -445,9 +443,24 @@ pub(crate) fn side_outputs(step: &J) -> Vec<&str> {
     }
     paths
 }
-/// Batch writes step products itself; a step that names one would be silently redirected.
-fn owned_outputs(step: &J, id: &str, assigns_output: bool) -> R<()> {
-    if assigns_output && step["output"] != J::Null {
+struct StepOutputs {
+    product_dir: Option<(&'static str, &'static str)>,
+    render: bool,
+    cameras: CamerasOut,
+}
+impl StepOutputs {
+    fn assigns_output(&self) -> bool {
+        self.product_dir.is_some() || self.render
+    }
+}
+/// Check ownership before rig auto can resolve to a read-only step.
+fn owned_outputs(step: &J, id: &str, op: &str, found: Option<crate::ops::Op>) -> R<StepOutputs> {
+    let outputs = StepOutputs {
+        product_dir: found.as_ref().and_then(|o| o.batch_product(&step["mode"])),
+        render: op == "shot" && !crate::shot::tracks_only(step),
+        cameras: crate::ops::camera_role(found.as_ref()),
+    };
+    if outputs.assigns_output() && step["output"] != J::Null {
         return fail(&format!(
             "batch assigns step outputs; remove \"output\" from step {id}; the path is in steps[].product"
         ));
@@ -460,7 +473,7 @@ fn owned_outputs(step: &J, id: &str, assigns_output: bool) -> R<()> {
     if step["output_json"] != J::Null {
         return fail("batch assigns intermediate output paths");
     }
-    Ok(())
+    Ok(outputs)
 }
 fn target_lock(path: &Path) -> std::sync::Arc<Mutex<()>> {
     use std::sync::{Arc, Weak};
@@ -920,7 +933,6 @@ fn step_run(
     if def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch)) {
         return fail("nested batches unsupported");
     }
-    let cameras = def.map_or(CamerasOut::None, |d| d.cameras);
     substitute(&mut step, &done, dry || (blocked && allow_queue))?;
     // Comparison needs sample rows. Without a sidecar the receipt must keep them
     // too, while @step.result still exposes the requested compact fields.
@@ -932,9 +944,7 @@ fn step_run(
     if compare_compact && step["facts_out"] == J::Null {
         step["compact"] = J::Bool(false);
     }
-    let mut product_dir = found.and_then(|o| o.batch_product(&step["mode"]));
-    let render = op == "shot" && !crate::shot::tracks_only(&step);
-    owned_outputs(&step, &id, product_dir.is_some() || render)?;
+    let mut outputs = owned_outputs(&step, &id, &op, found)?;
     // A skinned model can make rig auto a read-only QA step with a JSON product.
     let auto_rig =
         def.is_some_and(|d| d.name == "rig") && step["mode"].s().unwrap_or("auto") == "auto";
@@ -945,11 +955,11 @@ fn step_run(
         && crate::autorig::auto_mode(runtime.model(Path::new(path))?.as_ref(), &step, true)
             == "qa_only"
     {
-        product_dir = None;
+        outputs.product_dir = None;
     }
     let receipt = folder.join("steps").join(format!("{id}.receipt.json"));
     let product = if op == "shot" {
-        if crate::shot::tracks_only(&step) {
+        if !outputs.render {
             std::path::PathBuf::from(crate::shot::track_output(&step).ok_or_else(|| {
                 format!(
                     "a shot step with empty passes needs one of {}",
@@ -959,7 +969,7 @@ fn step_run(
         } else {
             crate::shot::batch_path(&step, folder, &id)
         }
-    } else if let Some((dir, ext)) = product_dir {
+    } else if let Some((dir, ext)) = outputs.product_dir {
         folder.join(dir).join(format!("{id}.{ext}"))
     } else if op == "score" && first_score {
         folder.join("metrics.json")
@@ -972,8 +982,7 @@ fn step_run(
             files.push(crate::bake::png_path(&product, map));
         }
     }
-    let media = product_dir.is_some();
-    let assigned = media || render;
+    let assigned = outputs.assigns_output();
     // For a tracks-only shot the first track is already the product.
     let skip = usize::from(op == "shot" && !assigned);
     for p in side_outputs(&step).into_iter().skip(skip) {
@@ -985,7 +994,7 @@ fn step_run(
     if assigned {
         step["output"] = pathval(&product)
     }
-    if cameras == CamerasOut::Field {
+    if outputs.cameras == CamerasOut::Field {
         let p = folder.join("sheets").join(format!("{id}.cameras.json"));
         step["cameras"] = pathval(&p);
         files.push(p)
@@ -1004,7 +1013,7 @@ fn step_run(
         ("product", pathval(&product)),
         (
             "cameras",
-            match cameras {
+            match outputs.cameras {
                 CamerasOut::None => J::Null,
                 CamerasOut::Field => step["cameras"].clone(),
                 CamerasOut::Product => pathval(&product),
@@ -1209,6 +1218,17 @@ fn step_run(
     } else {
         let signature = digest(&step)?;
         if let Some(r) = prior(Some(&signature), &files)? {
+            if let Some(reg) = crate::ext::current() {
+                if let Some(guard) = reg.batch_guard {
+                    guard(&step, Some(&r["result"]))?;
+                } else if reg.find_op(&op).is_some()
+                    || step.obj()?.keys().any(|key| reg.allows_extra_field(key))
+                {
+                    return fail(&format!(
+                        "{id}: cannot verify extension reuse; select a new version"
+                    ));
+                }
+            }
             entry["result"] = r["result"].clone();
             adjusted = r["adjusted"].list()?.to_vec();
             warnings = r["resources"]["warnings"].clone();
@@ -1229,7 +1249,7 @@ fn step_run(
             let (result, rows) = result.map_err(|e| format!("{name}/{version}/{id}: {e}"))?;
             adjusted = rows;
             warnings = resources["warnings"].clone();
-            if !media && op != "shot" {
+            if outputs.product_dir.is_none() && op != "shot" {
                 save(&product, &result)?
             }
             if op == "shot" {
@@ -1479,6 +1499,64 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn cached_step_rechecks_permission_and_extension_files() -> R<()> {
+        use crate::ext::{ExtensionRegistry, with_test_registry};
+
+        let dir = std::env::temp_dir().join(format!("batch-guard-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let input = dir.join("external.bin");
+        fs::write(&input, [1])?;
+        let mut job = parse(br#"{"op":"batch","max_parallel":1,"actions":[{"name":"check","version":"v1","steps":[{"id":"cube","op":"make-model","script":"part = box(1,1,1)"}]}]}"#)?;
+        job["root_dir"] = pathval(&dir);
+        let rt = crate::server::Runtime::standalone(1, 1);
+        let run = |allow: bool, dry: bool| -> R<String> {
+            let mut reg = ExtensionRegistry::new();
+            fn files(job: &J, _: Option<&J>) -> R<Vec<String>> {
+                assert_eq!(job["op"].s()?, "make-model");
+                let root = std::env::temp_dir().join(format!("batch-guard-{}", std::process::id()));
+                Ok(vec![
+                    root.join("external.bin").to_string_lossy().into_owned(),
+                ])
+            }
+            reg.register_batch_guard(if allow {
+                files
+            } else {
+                |job, result| {
+                    if result.is_some() {
+                        return fail("permission denied on cache hit");
+                    }
+                    files(job, result)
+                }
+            });
+            let mut request = job.clone();
+            request["dry_run"] = J::Bool(dry);
+            let reply = with_test_registry(reg, || execute(&request, &rt))?;
+            Ok(reply["actions"].items()?[0]["steps"].items()?[0]["status"]
+                .s()?
+                .to_owned())
+        };
+        assert_eq!(run(true, false)?, "executed");
+        assert_eq!(run(true, false)?, "cached");
+        assert_eq!(run(false, true)?, "planned");
+        assert!(
+            run(false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("permission denied on cache hit")
+        );
+        assert_eq!(run(true, false)?, "cached");
+        fs::write(input, [2])?;
+        assert!(
+            run(true, false)
+                .unwrap_err()
+                .to_string()
+                .contains("input changed")
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn digest_ignores_non_file_strings_and_hashes_relative_inputs() -> R<()> {
         let dir =
             std::env::temp_dir().join(format!("formframe-digest-test-{}", std::process::id()));
@@ -1501,6 +1579,22 @@ mod tests {
             let d1 = digest(&step)?;
             let d1_cached = digest(&step)?;
             assert_eq!(d1, d1_cached);
+
+            let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86400);
+            let replace = |byte| -> R<()> {
+                fs::write(&vid, [byte; 16384])?;
+                fs::File::options()
+                    .write(true)
+                    .open(&vid)?
+                    .set_modified(stamp)?;
+                Ok(())
+            };
+            replace(1)?;
+            let original = digest(&step)?;
+            let outputs = file_hashes(std::slice::from_ref(&vid))?;
+            replace(2)?;
+            assert_ne!(original, digest(&step)?);
+            assert_ne!(outputs, file_hashes(std::slice::from_ref(&vid))?);
 
             // Relative input path must still be hashed and reflect content changes
             let rel_name = format!("rel_clip_{}.mp4", std::process::id());

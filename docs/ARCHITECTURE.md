@@ -12,6 +12,7 @@
 | [README.ko.md](../README.ko.md) | Humans (한국어) | 전체 기능 설명, 렌더링·VFX·모션·배치 상세 가이드 |
 | [AGENTS.md](../AGENTS.md) | AI Agents | Discovery commands (`tool index` → `domain` → `describe`, `template`, `preset`) with their size bounds, workflow lookup, 6-domain op table with built-in commands, CLI flags (connection, resources, `shot` explore/override/scope tools), response shape |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, structure audit, staged refactoring and expansion design |
+| [측정 사전](measurements.md) | AI operators (한국어) | 결과 경로, 측정 조건과 단위, 누락 사유, 보존된 결과 조회 및 대조 사례 |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero-crate & clean-room code purity rules, verification workflow, CLA requirement |
 | [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | AGPL-3.0-or-later / Commercial dual-license core & user-installed external tools (FFmpeg, optional Instant Meshes) |
 | [LICENSE](../LICENSE) | All Users | GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`) full text |

@@ -1,4 +1,4 @@
-use crate::{R, fail, json::*, ops::CamerasOut};
+use crate::{R, fail, json::*};
 use std::{collections::BTreeSet, path::Path};
 pub(crate) fn accepts_switch(node: &J, defs: &J) -> bool {
     [false, true].into_iter().all(|b| {
@@ -380,13 +380,11 @@ fn one_of_error(
 /// Top-level input files `(field, path)`; skips `cameras` the op writes and `audio` of a track-only shot.
 fn top_level_inputs(j: &J) -> R<Vec<(&'static str, &str)>> {
     let op = j["op"].s()?;
-    let cameras = crate::ops::lookup(op)
-        .and_then(|o| o.def())
-        .map(|d| d.cameras);
+    let cameras_written = crate::ops::writes_cameras(op);
     Ok(crate::ops::INPUT_FIELDS
         .into_iter()
         .filter(|&k| {
-            !((k == "cameras" && cameras == Some(CamerasOut::Field))
+            !((k == "cameras" && cameras_written)
                 || (k == "audio" && op == "shot" && crate::shot::tracks_only(j)))
         })
         .filter_map(|k| Some((k, j[k].s().ok()?)))
@@ -461,7 +459,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
                         paths.push((format!("ui.layers.{key}: missing input {p}"), p.to_owned()));
                     }
                 }
-                for group in ["group", "mockup"] {
+                for group in crate::ops::UI_GROUPS {
                     graphics_inputs(&layer[group], paths)?;
                 }
             }
@@ -473,7 +471,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
                 graphics_inputs(def, &mut paths)?;
             }
         }
-        for key in ["audio", "words_file", "syllables_file"] {
+        for key in crate::ops::SPEECH_INPUT_FIELDS {
             if let Ok(p) = j["ui"]["speech"][key].s() {
                 paths.push((format!("ui.speech.{key}: missing input {p}"), p.to_owned()));
             }
@@ -516,17 +514,24 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             }
         }
     }
-    let mut items: Vec<&J> = Vec::new();
-    for k in crate::ops::PATH_ITEM_ARRAYS {
-        items.extend(j[k].list()?);
+    fn textures(tex: &J, label: &str, paths: &mut Vec<(String, String)>) {
+        let add = |v: &J| {
+            if let Ok(p) = v.s() {
+                paths.push((format!("{label} missing: {p}"), p.to_owned()));
+            }
+        };
+        match tex {
+            J::Arr(a) => a.iter().for_each(add),
+            J::Obj(m) => m.values().for_each(add),
+            _ => {}
+        }
     }
-    items.extend([&j["layer"], &j["look_at"]["target_actor"]]);
-    for c in items {
+    let mut collect_item = |c: &J| {
         let overlay = &c["overlay"];
         for (src, key) in crate::ops::ITEM_INPUT_FIELDS
             .map(|k| (c, k))
             .into_iter()
-            .chain([(overlay, "video"), (overlay, "cameras")])
+            .chain(crate::ops::OVERLAY_INPUT_FIELDS.map(|k| (overlay, k)))
         {
             if let Ok(p) = src[key].s() {
                 paths.push((format!("comparison {key} missing: {p}"), p.to_owned()));
@@ -537,46 +542,24 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             if let Ok(p) = cs["glsl"].s() {
                 paths.push((format!("custom_shader.glsl missing: {p}"), p.to_owned()));
             }
-            match &cs["textures"] {
-                J::Arr(arr) => {
-                    for v in arr {
-                        if let Ok(p) = v.s() {
-                            paths.push((
-                                format!("custom_shader texture missing: {p}"),
-                                p.to_owned(),
-                            ));
-                        }
-                    }
-                }
-                J::Obj(map) => {
-                    for v in map.values() {
-                        if let Ok(p) = v.s() {
-                            paths.push((
-                                format!("custom_shader texture missing: {p}"),
-                                p.to_owned(),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
+            textures(&cs["textures"], "custom_shader texture", &mut paths);
+        }
+    };
+    for k in crate::ops::PATH_ITEM_ARRAYS {
+        for item in j[k].list()? {
+            collect_item(item);
         }
     }
+    collect_item(&j["layer"]);
+    collect_item(&j["look_at"]["target_actor"]);
     for p in j["screen_shaders"].list()? {
-        let tex = match &p["textures"] {
-            J::Arr(a) => a.iter().collect::<Vec<_>>(),
-            J::Obj(m) => m.values().collect(),
-            _ => Vec::new(),
-        };
         // `to` as an array is a colour, as a string a picture path
-        for (what, v) in [("glsl", &p["glsl"]), ("to", &p["to"])]
-            .into_iter()
-            .chain(tex.into_iter().map(|v| ("textures", v)))
-        {
-            if let Ok(s) = v.s() {
+        for what in crate::ops::SCREEN_INPUT_FIELDS {
+            if let Ok(s) = p[what].s() {
                 paths.push((format!("screen_shaders.{what} missing: {s}"), s.to_owned()));
             }
         }
+        textures(&p["textures"], "screen_shaders.textures", &mut paths);
     }
     if let J::Obj(ea) = &j["event_audio"] {
         if let Some(ev) = ea.get("events")
@@ -638,9 +621,11 @@ fn check_input_path(p: &str) -> R<()> {
 }
 
 pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
-    for (err_msg, p) in collect_input_paths(j)? {
-        if missing(&p, planned) {
-            return fail(&err_msg);
+    let paths = collect_input_paths(j)?;
+    let mut checked = BTreeSet::new();
+    for (err_msg, p) in &paths {
+        if checked.insert(p) && missing(p, planned) {
+            return fail(err_msg);
         }
     }
     Ok(())
@@ -716,10 +701,14 @@ pub fn request_template(j: &J) -> R<()> {
     request_inner(j, true)
 }
 
+fn core_input_defs(op: &str) -> &'static J {
+    crate::discovery::single_input_defs(op).unwrap_or_else(|| &crate::discovery::schema()["$defs"])
+}
+
 /// The content of a file named by `op`'s `field` meets the shape documented for the inline form,
 /// with errors named as inline (`retarget.timing.tell_s`). A path-only field has no shape to check.
 pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
-    let defs = &crate::discovery::schema()["$defs"];
+    let defs = core_input_defs(op);
     let spec = &defs[format!("op_{op}").as_str()]["properties"][field];
     match spec["oneOf"]
         .list()?
@@ -750,7 +739,7 @@ pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
 /// `op`'s request schema and the `$defs` it refers to, from the core schema (extension ops and
 /// extension fields carry no `x-time` or `x-pos` nodes).
 pub(crate) fn op_schema(op: &str) -> R<(&'static J, &'static J)> {
-    let defs = &crate::discovery::schema()["$defs"];
+    let defs = core_input_defs(op);
     match &defs[format!("op_{op}").as_str()] {
         J::Null => fail(&format!(
             "unknown operation '{op}'; run: formframe tool index"
@@ -772,9 +761,14 @@ pub(crate) fn op_check(j: &J) -> R<()> {
 
 fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     crate::ext::check_community_pro_request(j)?;
-    let merged = crate::ext::job_schema();
-    let schema = &*merged;
     let op = j["op"].s()?;
+    let merged;
+    let defs = if let Some(defs) = crate::discovery::single_input_defs(op) {
+        defs
+    } else {
+        merged = crate::ext::job_schema();
+        &merged["$defs"]
+    };
     let mut errs = Vec::new();
     if let Some(v) = j.obj()?.get("async")
         && !matches!(v, J::Bool(_))
@@ -785,14 +779,11 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     let def = found.as_ref().and_then(|o| o.def());
     // built-in and extension ops alike, with the extension fields the op takes
     let spec = match &found {
-        Some(_) => &schema["$defs"][format!("op_{op}").as_str()],
+        Some(_) => &defs[format!("op_{op}").as_str()],
         None => &J::Null,
     };
     if *spec == J::Null {
-        let all_ops = schema["$defs"]
-            .obj()?
-            .keys()
-            .filter_map(|k| k.strip_prefix("op_"));
+        let all_ops = defs.obj()?.keys().filter_map(|k| k.strip_prefix("op_"));
         let mut msg = format!("unknown operation '{op}'; run: formframe tool index");
         if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops) {
             msg.push_str(&format!("; did you mean '{sugg}'?"));
@@ -804,7 +795,7 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     fields(
         j,
         spec,
-        &schema["$defs"],
+        defs,
         op,
         allow_refs || coordinator,
         &mut bound,
@@ -824,12 +815,7 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                 })
                 .unwrap_or_default();
             let mut msg = format!("{op}: unknown field '{k}'");
-            msg.push_str(&crate::discovery::field_hint_text(
-                k,
-                spec,
-                &schema["$defs"],
-                "",
-            ));
+            msg.push_str(&crate::discovery::field_hint_text(k, spec, defs, ""));
             let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
             if !preview.is_empty() {
                 msg.push_str(&format!(
@@ -952,6 +938,11 @@ fn particle_kind_fields(e: &J) -> R<()> {
 }
 pub(crate) fn shot_rules(j: &J) -> R<()> {
     crate::shot::direct::check(j)?;
+    if j["encoding_profile"] != J::Null
+        && (crate::shot::tracks_only(j) || crate::shot::output_ext(j) != Some("mp4"))
+    {
+        return fail("encoding_profile requires MP4 output");
+    }
     if j["facts_out"] != J::Null
         && (crate::shot::tracks_only(j)
             || j["passes"].items().is_ok_and(|p| !p.contains(&st("rgb"))))
@@ -1321,6 +1312,47 @@ pub fn render_size(j: &J) -> R<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_inputs_keep_camera_roles_and_nested_file_order() -> R<()> {
+        let dir = std::env::current_dir()?;
+        let check = |src: &[u8], names: &[&str]| -> R<()> {
+            let mut job = parse(src)?;
+            crate::ops::resolve(&mut job, &dir)?;
+            let paths = collect_input_paths(&job)?;
+            assert_eq!(paths.len(), names.len(), "{paths:?}");
+            for ((_, path), name) in paths.iter().zip(names) {
+                assert_eq!(Path::new(path), dir.join(name));
+            }
+            Ok(())
+        };
+        check(
+            br#"{"op":"start","model":"a.glb","cameras":"c.json","output":"o.png"}"#,
+            &["a.glb"],
+        )?;
+        check(
+            br#"{"op":"calibrate-camera","model":"a.glb","video":"v.mp4","cameras":"c.json","output":"o.json"}"#,
+            &["a.glb", "c.json", "v.mp4"],
+        )?;
+        check(
+            br#"{"op":"compare","model":"a.glb","output":"o.mp4","clips":[
+                {"clip":"Walk","overlay":{"video":"v.mp4","panel":"front","cameras":"c.json"}}]}"#,
+            &["a.glb", "v.mp4", "c.json"],
+        )?;
+        check(
+            br#"{"op":"shot","frame":0,"output":"o.png",
+                "actors":[{"model":"a.glb","beats":[{"model":"b.glb","clip":"Walk","t0":0,"t1":1}]}],
+                "ui":{"speech":{"words_file":"w.json"},"subtitles":{"file":"s.srt","srt_out":"out.srt"},
+                    "defs":{"d":{"layers":[{"svg":"d.svg"}]}},
+                    "layers":[{"use":"d"},{"group":{"layers":[{"mockup":{"layers":[{"image":{"file":"i.png"}}]}}]}}]},
+                "material_overrides":[{"match":"*","custom_shader":{"glsl":"m.glsl","textures":{"u_tex1":"z.png","u_tex0":"a.png"}}}],
+                "screen_shaders":[{"preset":"fold","t0":0,"t1":1,"to":[0,0,0]},{"glsl":"s.glsl","t0":1,"textures":["t.png"]}]}"#,
+            &[
+                "s.srt", "i.png", "d.svg", "w.json", "b.glb", "a.glb", "m.glsl", "a.png", "z.png",
+                "s.glsl", "t.png",
+            ],
+        )
+    }
 
     #[test]
     fn input_path_fields_refuse_inline_source() {

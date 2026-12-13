@@ -698,11 +698,13 @@ pub fn execute(j: &J) -> R<J> {
         // a file without a duration still plays; its audio_sources length is unknown (null)
         file_s.push(trim(&J::Null, &info, "audio", path).ok().map(|t| t.1));
     }
+    let profile = crate::media::EncodingProfile::from_job(j);
     let codec = crate::media::codec_for(
         j["codec"].s().unwrap_or("h264"),
         w,
         h,
         crate::system::default_renderer() != "cpu",
+        profile,
     )?;
     let path = j["output"].s()?;
     let mut audio_meter = J::Null;
@@ -747,7 +749,7 @@ pub fn execute(j: &J) -> R<J> {
             .args(["-map", &format!("[{}]", graph.video)]);
         if let Some(label) = &graph.audio {
             cmd.args(["-map", &format!("[{label}]")])
-                .args(crate::media::AAC);
+                .args(profile.aac());
         } else {
             cmd.arg("-an");
         }
@@ -760,7 +762,7 @@ pub fn execute(j: &J) -> R<J> {
                 .arg(&out.tmp),
         )?;
         if !res.status.success() {
-            crate::media::invalidate_encoder_cache();
+            crate::media::invalidate_encoder_cache(profile);
             return fail(&format!(
                 "edit encoding failed: {}",
                 String::from_utf8_lossy(&res.stderr)

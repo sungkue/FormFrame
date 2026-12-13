@@ -624,6 +624,44 @@ fn cache_reuses_only_inactive_windows_and_matches_clean_render() {
         assert_eq!(read("edit"), read("clean"));
         assert_eq!(read("edit") != read("first"), (6..18).contains(&f));
     }
+    // The key includes both edges of a range. Moving either edge also splits
+    // the adjacent inactive range; moving both leaves no original range intact.
+    for (name, start, end, reused, fresh) in [
+        ("later", 9, 18, 6, "[[0,8],[9,17]]"),
+        ("earlier", 6, 15, 6, "[[6,14],[15,23]]"),
+        ("wider", 3, 21, 0, "[[0,2],[3,20],[21,23]]"),
+    ] {
+        let job = edit
+            .replace("edit", name)
+            .replace("\"t0\":0.5", &format!("\"t0\":{}", start as f64 / 12.))
+            .replace("\"t1\":1.5", &format!("\"t1\":{}", end as f64 / 12.));
+        let r = cached(&job);
+        assert_eq!(r["cached_frames"], num(reused), "{name}");
+        assert_eq!(
+            r["rendered_ranges"],
+            parse(fresh.as_bytes()).unwrap(),
+            "{name}"
+        );
+        let clean = format!("{name}_clean");
+        let repeat = format!("{name}_repeat");
+        submit(&dir, &job.replace(name, &clean));
+        let hit = cached(&job.replace(name, &repeat));
+        assert_eq!(hit["cached_frames"], num(24));
+        assert_eq!(hit["rendered_ranges"], arr([]));
+        for f in 0..24 {
+            let read = |folder: &str| {
+                fs::read(dir.path().join(folder).join(format!("rgb_{f:04}.png"))).unwrap()
+            };
+            let expected = read(&clean);
+            assert_eq!(read(name), expected, "{name} frame {f}");
+            assert_eq!(read(&repeat), expected, "{repeat} frame {f}");
+            assert_eq!(
+                expected != read("edit"),
+                (6..18).contains(&f) != (start..end).contains(&f),
+                "{name} frame {f}"
+            );
+        }
+    }
     let pins = r#"{"op":"shot","format":"png_seq","end_frame":23,"fps":12,"width":160,"height":90,"renderer":"cpu","frames_report":false,"output":"pins","ui":{"layers":[{"gate":{"kind":"and","inputs":["a","b"]},"name":"g","offset":[0.32,0],"t0":0.5,"t1":1.5},{"shape":{"ellipse":{"w":0.023,"h":0.023}},"at":"g.pin.a","fill":[30,95,220],"t0":0.25,"t1":1.75}]}}"#;
     assert_eq!(
         cached(pins)["rendered_ranges"],

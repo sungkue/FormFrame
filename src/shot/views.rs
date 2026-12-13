@@ -660,13 +660,8 @@ impl Views {
             if f < start {
                 continue;
             }
-            let sim_t_fp = clock.at(f as f64 / fps);
             let fp_view_opt = if let Some((fp_bone, fp_is_eye, def_fwd, def_up)) = fp_rig_info {
-                let a_subj = &actors[subj_idx];
-                let (mut ws_fp, ps_fp) = a_subj.timeline.at(&a_subj.model, sim_t_fp);
-                if let Some(state) = a_subj.snapshots.get(f - start) {
-                    a_subj.physics.pose(state, &mut ws_fp, ps_fp);
-                }
+                let (ws_fp, ps_fp) = super::actor_pose_at(&actors[subj_idx], f, start, fps, clock);
                 Some(camera::evaluate_first_person(
                     &ws_fp, ps_fp, fp_bone, fp_is_eye, fp_cfg, def_fwd, def_up, center, radius, sw,
                     sh,
@@ -710,7 +705,7 @@ impl Views {
                     sh,
                 )?
             } else if !explicit_camera && !actors.is_empty() {
-                let subj = subject_at(sim_t_fp)?;
+                let subj = subject_at(clock.at(f as f64 / fps))?;
                 let auto = auto_frame.as_ref().map(|(fr, _)| fr);
                 evaluate_camera(j, eval_f, fps, &subj, follow, sw, sh, auto, &moves)?
                     .fit_depth(center, radius, 0.)
@@ -741,11 +736,7 @@ impl Views {
             }
 
             if let Some((id, bone)) = focus {
-                let a = &actors[id];
-                let (mut world, place) = a.timeline.at(&a.model, clock.at(f as f64 / fps));
-                if let Some(state) = a.snapshots.get(f - start) {
-                    a.physics.pose(state, &mut world, place);
-                }
+                let (world, place) = super::actor_pose_at(&actors[id], f, start, fps, clock);
                 view.focus = view
                     .space(place.pt(bone.map_or(V::default(), |id| world[id].1)))
                     .2

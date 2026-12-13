@@ -143,6 +143,45 @@ struct Actor {
     fp_hide_mesh: Vec<bool>,
     fp_filtered_tris: camera::FilteredTriangles,
 }
+impl Actor {
+    // The snapshot index is relative to the shot, even when the actor clock is held.
+    fn apply_snapshot(
+        &self,
+        i: usize,
+        world: &mut crate::model::World,
+        place: M,
+    ) -> Option<&crate::physics::State> {
+        let state = self.snapshots.get(i)?;
+        self.physics.pose(state, world, place);
+        Some(state)
+    }
+
+    // Only the actor's own meshes use the rig's visibility and cloth state.
+    fn drawn_mesh(
+        &self,
+        mid: usize,
+        key_frame: f64,
+        world: &crate::model::World,
+        place: M,
+        state: Option<&crate::physics::State>,
+    ) -> Option<(crate::material::FrameMatMod, Vec<V>)> {
+        if self.fp_hide_mesh.get(mid).copied() == Some(true) {
+            return None;
+        }
+        let mat_mod = self.mat_keys.evaluate(mid, key_frame);
+        if !mat_mod.visible {
+            return None;
+        }
+        let mut positions = self.model.meshes[mid].skin(world);
+        for p in &mut positions {
+            *p = place.pt(*p);
+        }
+        if let Some(state) = state {
+            self.physics.cloth(state, mid, world, place, &mut positions);
+        }
+        Some((mat_mod, positions))
+    }
+}
 fn interp_vcol(mesh: &crate::model::Mesh, tri: [usize; 3], bar: V) -> [f32; 4] {
     if mesh.colors.len() != mesh.verts.len() {
         return [1.0; 4];
@@ -3424,6 +3463,7 @@ pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
 struct Movie {
     child: Child,
     out: Option<Output>,
+    profile: crate::media::EncodingProfile,
 }
 impl Drop for Movie {
     fn drop(&mut self) {
@@ -3442,6 +3482,7 @@ impl Movie {
         audio_frames: Option<usize>,
         codec: &[&str],
     ) -> R<Self> {
+        let profile = crate::media::EncodingProfile::from_job(j);
         let out = Output::new(p)?;
         let mut cmd = Command::new(crate::media::ffmpeg());
         cmd.args([
@@ -3473,14 +3514,20 @@ impl Movie {
                 "1:a:0",
                 "-af",
                 "apad",
-                "-t",
-                &(frames as f64 / fps).to_string(),
-            ])
-            .args(crate::media::AAC);
+            ]);
+            if profile == crate::media::EncodingProfile::Legacy {
+                cmd.arg("-shortest");
+            } else {
+                cmd.args(["-t", &(frames as f64 / fps).to_string()]);
+            }
+            cmd.args(profile.aac());
         } else {
             cmd.arg("-an");
         }
         cmd.args(["-filter_threads", "1", "-c:v"]).args(codec);
+        if profile == crate::media::EncodingProfile::Legacy && codec[0] == "libx264" {
+            cmd.args(["-tune", "zerolatency"]);
+        }
         let child = cmd
             .args(["-threads", "1", "-pix_fmt", "yuv420p", "-f", "mp4", "-y"])
             .arg(&out.tmp)
@@ -3489,6 +3536,7 @@ impl Movie {
         let movie = Self {
             child,
             out: Some(out),
+            profile,
         };
         crate::system::track_child(&movie.child, !matches!(codec[0], "libx264" | "mpeg4"))?;
         Ok(movie)
@@ -4244,46 +4292,46 @@ fn actor_samples_at(
     clock: &crate::vfx::Clock,
     per_mesh: usize,
 ) -> Vec<V> {
-    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(
-        Vec::new,
-        |(m, world, place, hidden)| {
-            let mut points = Vec::new();
-            for (mid, mesh) in m.meshes.iter().enumerate() {
-                if mesh.verts.is_empty() || hidden.get(mid).copied() == Some(true) {
-                    continue;
-                }
-                let stride = (mesh.verts.len() / per_mesh).max(1);
-                points.extend(
-                    mesh.skin_samples(&world, stride)
-                        .into_iter()
-                        .map(|p| place.pt(p)),
-                );
+    let (place, drawn) = actor_drawn_at(a, frame_idx, start, fps, clock);
+    drawn.map_or_else(Vec::new, |(m, world, hidden)| {
+        let mut points = Vec::new();
+        for (mid, mesh) in m.meshes.iter().enumerate() {
+            if mesh.verts.is_empty() || hidden.get(mid).copied() == Some(true) {
+                continue;
             }
-            points
-        },
-    )
+            let stride = (mesh.verts.len() / per_mesh).max(1);
+            points.extend(
+                mesh.skin_samples(&world, stride)
+                    .into_iter()
+                    .map(|p| place.pt(p)),
+            );
+        }
+        points
+    })
 }
 
-/// The model `a` draws on frame `frame_idx` with its world and placement: the mesh sequence's frame model, else
-/// its own posed (pose, physics), and the meshes hidden in first person (empty for a sequence). None when the
-/// sequence has no frame there.
+type DrawnModel<'a> = (&'a Model, crate::model::World, &'a [bool]);
+
+/// The root placement remains available even if a sequence has no mesh at this time.
 fn actor_drawn_at<'a>(
     a: &'a Actor,
     frame_idx: usize,
     start: usize,
     fps: f64,
     clock: &crate::vfx::Clock,
-) -> Option<(&'a Model, crate::model::World, M, &'a [bool])> {
-    let t = clock.at(frame_idx as f64 / fps);
+) -> (M, Option<DrawnModel<'a>>) {
     let (world, place) = actor_pose_at(a, frame_idx, start, fps, clock);
-    let eval_f = crate::keys::frame(t, fps);
-    match a.sequence {
-        Some(ref seq) => seq.resolve_index(eval_f, fps).map(|sf| {
-            let sm = &*seq.frames[sf].0;
-            (sm, sm.world(&sm.rest), place, &[][..])
-        }),
-        None => Some((&*a.model, world, place, a.fp_hide_mesh.as_slice())),
-    }
+    let drawn = match &a.sequence {
+        Some(seq) => {
+            let eval_f = crate::keys::frame(clock.at(frame_idx as f64 / fps), fps);
+            seq.resolve_index(eval_f, fps).map(|sf| {
+                let sm = &*seq.frames[sf].0;
+                (sm, sm.world(&sm.rest), &[][..])
+            })
+        }
+        None => Some((&*a.model, world, a.fp_hide_mesh.as_slice())),
+    };
+    (place, drawn)
 }
 
 /// `a`'s own model posed on frame `frame_idx` (timeline, then physics) and its placement.
@@ -4295,16 +4343,19 @@ fn actor_pose_at(
     clock: &crate::vfx::Clock,
 ) -> (crate::model::World, M) {
     let (mut world, place) = a.timeline.at(&a.model, clock.at(frame_idx as f64 / fps));
-    if frame_idx >= start
-        && let Some(state) = a.snapshots.get(frame_idx - start)
-    {
-        a.physics.pose(state, &mut world, place);
+    if frame_idx >= start {
+        a.apply_snapshot(frame_idx - start, &mut world, place);
     }
     (world, place)
 }
 
-/// `a`'s drawn geometry on frame `frame_idx` for `coverage::framing_numbers` (`actor_drawn_at`): about `per_mesh`
-/// samples per mesh, head samples (none for a mesh sequence, whose nodes are not the rig's), every triangle.
+struct FramingPose {
+    geometry: crate::coverage::Drawn,
+    place: M,
+    anchor: V,
+}
+
+/// Keep only the geometry and transforms needed by one measurement row.
 fn actor_framing_at(
     a: &Actor,
     frame_idx: usize,
@@ -4312,14 +4363,21 @@ fn actor_framing_at(
     fps: f64,
     clock: &crate::vfx::Clock,
     per_mesh: usize,
-) -> crate::coverage::Drawn {
-    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(
-        Default::default,
-        |(m, w, place, hidden)| {
-            let body = a.sequence.is_none().then_some(&a.timeline.body);
-            crate::coverage::Drawn::of(m, &w, place, body, hidden, per_mesh)
-        },
-    )
+) -> FramingPose {
+    let (place, drawn) = actor_drawn_at(a, frame_idx, start, fps, clock);
+    let mut anchor = place.1;
+    let geometry = drawn.map_or_else(Default::default, |(m, w, hidden)| {
+        let body = a.sequence.is_none().then_some(&a.timeline.body);
+        if let Some(i) = body.and_then(|b| b.pelvis) {
+            anchor = place.pt(w[i].1);
+        }
+        crate::coverage::Drawn::of(m, &w, place, body, hidden, per_mesh)
+    });
+    FramingPose {
+        geometry,
+        place,
+        anchor,
+    }
 }
 
 /// Node offset of each actor's draws (prefix sums of the actors' node counts, in draw order), then the total:
@@ -4439,7 +4497,8 @@ fn prepare_gpu_frame(
         rgb: vec![0; w * h * 3],
     });
     // The mesh and its material keys both follow the actor clock, including hitstops.
-    let key_frame = crate::keys::frame(clock.at(time), fps);
+    let sim_t = clock.at(time);
+    let key_frame = crate::keys::frame(sim_t, fps);
     let push_gpu_mesh =
         |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
          static_id: usize,
@@ -4513,7 +4572,7 @@ fn prepare_gpu_frame(
     let mut node_offset = 0usize;
     let mut ext_actors: Vec<(&str, M)> = Vec::with_capacity(actors.len());
     for ((actor_idx, a), label) in actors.iter().enumerate().zip(labels) {
-        let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
+        let (mut world, place) = a.timeline.at(&a.model, sim_t);
         ext_actors.push((label.as_str(), place));
         // Keys patch the paint this frame draws: the mesh_sequence frame's when the actor has one.
         let drawn = match &a.sequence {
@@ -4523,10 +4582,7 @@ fn prepare_gpu_frame(
             None => a.paint.as_ref(),
         };
         let frame_paint = world_fx.paint(actor_idx, f, key_frame, drawn);
-        let state = a.snapshots.get(i);
-        if let Some(state) = state {
-            a.physics.pose(state, &mut world, place);
-        }
+        let state = a.apply_snapshot(i, &mut world, place);
         if let Some(ref seq) = a.sequence {
             if let Some(sf) = seq.resolve_index(key_frame, fps) {
                 let (ref sm, ref sp) = seq.frames[sf];
@@ -4574,18 +4630,10 @@ fn prepare_gpu_frame(
             }
         } else {
             for (mid, mesh) in a.model.meshes.iter().enumerate() {
-                if a.fp_hide_mesh.get(mid).copied() == Some(true) {
+                let Some((mat_mod, positions)) = a.drawn_mesh(mid, key_frame, &world, place, state)
+                else {
                     continue;
-                }
-                let mat_mod = a.mat_keys.evaluate(mid, key_frame);
-                if !mat_mod.visible {
-                    continue;
-                }
-                let mut positions: Vec<V> =
-                    mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
-                if let Some(state) = state {
-                    a.physics.cloth(state, mid, &world, place, &mut positions);
-                }
+                };
                 let normals: Vec<V> = mesh
                     .skin_normals(&world)
                     .into_iter()
@@ -4964,7 +5012,7 @@ fn prepare_gpu_frame(
                 .map(|p| {
                     p.prepare_frame(&crate::ext::FrameSample {
                         frame: f,
-                        time_s: clock.at(time),
+                        time_s: sim_t,
                         eye: view.eye,
                         actors: &ext_actors,
                     })

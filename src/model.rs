@@ -3,8 +3,12 @@ use crate::{R, fail, json::*, math::*};
 use std::{
     fs::File,
     io::{Read, Write},
+    ops::Range,
     path::Path,
 };
+const CACHE_CHUNK: usize = 256 << 10;
+// A resident mesh can supply the original BIN bytes. Batch signatures always hash all bytes.
+pub(crate) type CachedModel = (Model, String, Option<Range<usize>>);
 pub(crate) fn u32le(a: &[u8]) -> usize {
     u32::from_le_bytes(a[..4].try_into().unwrap()) as usize
 }
@@ -279,10 +283,35 @@ impl Model {
                 .sum::<usize>()
     }
     pub fn load(p: &Path) -> R<Self> {
-        Self::open(p, true)
+        Self::open(p, true, None).map(|(m, _)| m)
+    }
+    pub(crate) fn load_cached(p: &Path, mesh: bool) -> R<CachedModel> {
+        let mut digest = crate::batch::sha256::Hash::new()?;
+        let (model, raw_bin) = Self::open(p, mesh, Some(&mut digest))?;
+        Ok((model, digest.finish()?, raw_bin))
     }
     pub fn rig(p: &Path) -> R<Self> {
-        Self::open(p, false)
+        Self::open(p, false, None).map(|(m, _)| m)
+    }
+    pub(crate) fn matches_glb(&self, p: &Path, raw: Range<usize>, digest: &str) -> R<bool> {
+        let mut file = File::open(p)?;
+        let mut buf = vec![0; CACHE_CHUNK];
+        let mut prefix = crate::batch::sha256::Hash::new()?;
+        file.read_exact(&mut buf[..raw.start])?;
+        prefix.add_source(&[&buf[..raw.start]])?;
+        if prefix.finish()? != digest {
+            return Ok(false);
+        }
+        // Packing sparse accessors can append to the BIN. Compare only the original bytes.
+        for chunk in self.bin[..raw.len()].chunks(CACHE_CHUNK) {
+            crate::system::check_canceled()?;
+            file.read_exact(&mut buf[..chunk.len()])?;
+            if &buf[..chunk.len()] != chunk {
+                return Ok(false);
+            }
+        }
+        crate::system::check_canceled()?;
+        Ok(file.read(&mut buf[..1])? == 0)
     }
     /// Refuses a load whose read buffers (`raw` bytes) plus the parsed tree of its `json` bytes
     /// exceed the working-memory budget (`--mem-mb`). The tree estimate is the `J` footprint of
@@ -302,11 +331,17 @@ impl Model {
         }
         Ok(())
     }
-    fn open(p: &Path, mesh: bool) -> R<Self> {
-        let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let file_len = f.metadata()?.len();
+    fn open(
+        p: &Path,
+        mesh: bool,
+        mut digest: Option<&mut crate::batch::sha256::Hash>,
+    ) -> R<(Self, Option<Range<usize>>)> {
+        let file = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let file_len = file.metadata()?.len();
+        let mut f = std::io::BufReader::new(file);
         let mut header = [0; 20];
         f.read_exact(&mut header)?;
+        let mut raw_bin = None;
         let (mut doc, bin) = if &header[..4] == b"glTF" {
             if u32le(&header[4..]) != 2
                 || u32le(&header[8..]) as u64 != file_len
@@ -338,15 +373,45 @@ impl Model {
             }
             let mut bin = vec![0u8; bin_len];
             f.read_exact(&mut bin)?;
-            (parse(&jb)?, bin)
+            let doc = parse(&jb)?;
+            if let Some(h) = digest.as_deref_mut() {
+                if bin_len as u64 != left {
+                    // Bind trailing chunks to the same open file as the decoded bytes.
+                    let bytes = header
+                        .as_slice()
+                        .chain(jb.as_slice())
+                        .chain(chunk.as_slice())
+                        .chain(bin.as_slice())
+                        .chain(f);
+                    h.add(crate::batch::sha256::stream_digest(bytes, file_len)?.as_bytes())?;
+                } else if mesh
+                    && bin_len >= CACHE_CHUNK
+                    && 28 + json_len <= CACHE_CHUNK
+                    && doc["buffers"]
+                        .list()?
+                        .iter()
+                        .chain(doc["images"].list()?)
+                        .all(|s| s["uri"] == J::Null)
+                {
+                    h.add_source(&[&header, &jb, &chunk])?;
+                    raw_bin = Some(28 + json_len..file_len as usize);
+                } else {
+                    h.add_source(&[&header, &jb, &chunk, &bin])?;
+                }
+            }
+            (doc, bin)
         } else {
             Self::check_load_budget(p, file_len, file_len)?;
-            (parse(&read_file(p, file_len)?)?, vec![])
+            let data = read_file(p, file_len)?;
+            if let Some(h) = digest.as_deref_mut() {
+                h.add_source(&[&data])?;
+            }
+            (parse(&data)?, vec![])
         };
         if doc["asset"]["version"].s()? != "2.0" {
             return fail("expected glTF 2.0");
         }
-        let (bin, deps) = crate::buffers::pack(&mut doc, bin, p)?;
+        let (bin, deps) = crate::buffers::pack(&mut doc, bin, p, digest)?;
         if doc["extensionsRequired"]
             .list()?
             .iter()
@@ -416,7 +481,7 @@ impl Model {
         if mesh {
             m.meshes = m.geometry()?;
         }
-        Ok(m)
+        Ok((m, raw_bin))
     }
     pub fn id(&self, name: &str) -> R<usize> {
         if let Some(i) = index_ref(name) {

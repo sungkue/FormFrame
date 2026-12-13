@@ -10389,6 +10389,7 @@
           "oneOf": [{"type":"boolean"}, {"type": "number", "minimum": 0, "maximum": 1}]
         },
         "tonemap": {
+          "title": "HDR via tonemap_mode, false clips",
           "description": "Compress HDR to display range with tonemap_mode; false = clip. Omitted: on for PBR with non-legacy lighting; true forces the PBR path.",
           "type": "boolean"
         },
@@ -10448,6 +10449,7 @@
           "$ref": "#/$defs/npr_sss_wrap"
         },
         "bloom": {
+          "title": "Glow above threshold, false disables",
           "description": "Glow around pixels brighter than threshold; false = off. Omitted: on under quality high.",
           "$ref": "#/$defs/film_bloom"
         },
@@ -10548,6 +10550,7 @@
           "minItems": 1
         },
         "camera": {
+          "title": "Eye, target, lens, preset and moves",
           "description": "Explicit camera: eye, target, lens, framing preset and moves. Omitted: auto orbit framing of the subject.",
           "type": "object",
           "properties": {
@@ -10992,6 +10995,11 @@
           "type": "number",
           "minimum": 1,
           "exclusiveMaximum": 179
+        },
+        "encoding_profile": {
+          "enum": ["quality", "legacy"],
+          "default": "quality",
+          "description": "MP4 encoding settings. quality keeps the current video and AAC defaults. legacy requests the earlier video and AAC settings for compatibility."
         },
         "codec": {
           "title": "MP4 encoder; h264 (default) picks hardware or CPU",
@@ -11961,6 +11969,7 @@
           "$ref": "#/$defs/ui"
         },
         "follow_damping_s": {
+          "title": "Exponential follow lag in s, 0 = rigid",
           "description": "Seconds of exponential lag as the camera follows the actor; 0 = rigid. Default 0.15; follow_actor.damping_s wins.",
           "type": "number",
           "minimum": 0
@@ -20150,7 +20159,7 @@
           },
           "minItems": 1,
           "maxItems": 13,
-          "description": "layout_runs scans every output frame for boxes, safe, clip and overlaps before occlusion, including dry runs. Read layout_runs.<table>.rows or just n, groups, longest_frames. Intervals are inclusive. For chart labels request expanded and read. Sync first/last_sample_s includes subframe times. Exposure compares composited RGB to the underlay at visible alpha >=0.99. Visibility is null under overlapping non-normal blends. Read measures source ink before later occlusion. Palette measures colour and edges, kinematics gives derivatives through jerk, effects lists optical settings per frame. Exposure, palette and sheet require rendering. Read each table using its cols."
+          "description": "Select the UI reports to include. layout_runs scans every output frame for boxes, safe, clip and overlaps before occlusion, including dry runs. Read layout_runs.<table>.rows or just n, groups, longest_frames. Intervals are inclusive. For chart labels request expanded and read. Sync first/last_sample_s includes subframe times. Exposure compares composited RGB to the underlay at visible alpha >=0.99. Visibility is null under overlapping non-normal blends. Read measures source ink before later occlusion. Palette measures colour and edges, kinematics gives derivatives through jerk, effects lists optical settings per frame. Exposure, palette and sheet require rendering. Read each table using its cols."
         },
         "report_at": {
           "type": "array",
@@ -20363,7 +20372,7 @@
             "stride_frames": {
               "type": "integer",
               "minimum": 1,
-              "description": "Interval in output frames, anchored at measure.start_frame even when the output window starts later."
+              "description": "Sampling interval in output frames. A later output window keeps the anchor at measure.start_frame."
             },
             "frames": {
               "type": "array",
@@ -24443,6 +24452,11 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "Output frames per second, default the first clip's frame rate; 30 when the first clip is an image or color."
+        },
+        "encoding_profile": {
+          "enum": ["quality", "legacy"],
+          "default": "quality",
+          "description": "MP4 encoding settings. quality keeps the current video and AAC defaults. legacy requests the earlier video and AAC settings for compatibility."
         },
         "codec": {
           "description": "h264 auto-picks a GPU or CPU encoder; other names force that ffmpeg encoder. A missing encoder is an error.",

@@ -373,7 +373,7 @@ fn write_shot(
         drop(m.child.stdin.take());
         if !m.child.wait()?.success() {
             // a stale cached hardware encoder must not fail every later run
-            crate::media::invalidate_encoder_cache();
+            crate::media::invalidate_encoder_cache(m.profile);
             return fail(
                 "shot encoding failed; check codec and audio availability (encoder cache cleared, retry re-probes)",
             );
@@ -434,7 +434,7 @@ fn meter_exposure(
                 let out = outs
                     .pop()
                     .ok_or("auto.exposure: the GPU returned no meter frame")?
-                    .unpack();
+                    .unpack(true);
                 (out.images, out.hero_mask)
             }
             None => {
@@ -670,8 +670,8 @@ fn render_gpu(
     let mut ui_measure = crate::ui::UiMeasure::default();
     let mut flush_gpu_output =
         |gpu_out: crate::gpu::GpuFrameOutput, pose2d: Option<Image>| -> R<()> {
-            let gpu_out = gpu_out.unpack();
             let out_frame = gpu_out.frame;
+            let gpu_out = gpu_out.unpack(out_frame == start || readability);
             let time = out_frame as f64 / fps;
             if readability && (gpu_out.is_impact_flash || !gpu_out.hero_mask.is_empty()) {
                 let has_rgb_img = gpu_out
@@ -1182,10 +1182,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         })
         .collect();
     for (ai, (a, (mut world, place))) in actors.iter().zip(poses).enumerate() {
-        let state = a.snapshots.get(i);
-        if let Some(state) = state {
-            a.physics.pose(state, &mut world, place);
-        }
+        let state = a.apply_snapshot(i, &mut world, place);
         if names.iter().any(|n| n != "pose2d") {
             if let Some(ref seq) = a.sequence {
                 if let Some(sf) = seq.resolve_index(key_frame, fps) {
@@ -1234,21 +1231,11 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                 let diag = (!frame.diag_curv.is_empty())
                     .then(|| crate::mesh_qa::vertex_curvature_markers(&a.model, &world, 35.0));
                 for (mid, mesh) in a.model.meshes.iter().enumerate() {
-                    if a.fp_hide_mesh.get(mid).copied() == Some(true) {
+                    let Some((mat_mod, positions)) =
+                        a.drawn_mesh(mid, key_frame, &world, place, state)
+                    else {
                         continue;
-                    }
-                    let mat_mod = a.mat_keys.evaluate(mid, key_frame);
-                    if !mat_mod.visible {
-                        continue;
-                    }
-                    let mut positions = mesh
-                        .skin(&world)
-                        .into_iter()
-                        .map(|p| place.pt(p))
-                        .collect::<Vec<_>>();
-                    if let Some(state) = state {
-                        a.physics.cloth(state, mid, &world, place, &mut positions);
-                    }
+                    };
                     let normals = mesh
                         .skin_normals(&world)
                         .into_iter()

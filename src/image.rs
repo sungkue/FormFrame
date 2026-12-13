@@ -131,13 +131,13 @@ impl Png {
         Self::with_color(p, w, h, 2)
     }
     fn with_color(p: &Path, w: usize, h: usize, kind: u8) -> R<Self> {
-        let mut out = Output::new(p)?;
-        out.file.write_all(b"\x89PNG\r\n\x1a\n")?;
+        let out = Output::new(p)?;
+        let mut encoded = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut hdr = vec![];
         hdr.extend((w as u32).to_be_bytes());
         hdr.extend((h as u32).to_be_bytes());
         hdr.extend([8, kind, 0, 0, 0]);
-        chunk(&mut out.file, b"IHDR", &hdr)?;
+        chunk(&mut encoded, b"IHDR", &hdr)?;
 
         Ok(Self {
             out,
@@ -146,7 +146,7 @@ impl Png {
             w,
             remaining: h,
             pending: Vec::new(),
-            encoded: vec![0, 0, 0, 0, b'I', b'D', b'A', b'T', 0x78, 1],
+            encoded,
         })
     }
     pub fn rows(&mut self, img: &Image) -> R<()> {
@@ -173,6 +173,12 @@ impl Png {
             self.a %= 65521;
             self.b %= 65521;
         }
+        // Keep the signature and IHDR with the first IDAT, and IEND with the last.
+        let idat = self.encoded.len();
+        self.encoded.extend([0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+        if idat != 0 {
+            self.encoded.extend([0x78, 1]);
+        }
         let mut blocks = self.pending.chunks(u16::MAX as usize).peekable();
         while let Some(block) = blocks.next() {
             self.encoded
@@ -185,13 +191,16 @@ impl Png {
         if self.remaining == 0 {
             self.encoded.extend(((self.b << 16) | self.a).to_be_bytes());
         }
-        let len = (self.encoded.len() - 8) as u32;
-        self.encoded[..4].copy_from_slice(&len.to_be_bytes());
-        self.encoded
-            .extend(crc(self.encoded[4..].iter()).to_be_bytes());
-        self.out.file.write_all(&self.encoded)?;
+        let data = &mut self.encoded[idat..];
+        let len = (data.len() - 8) as u32;
+        data[..4].copy_from_slice(&len.to_be_bytes());
+        let checksum = crc(data[4..].iter());
+        self.encoded.extend(checksum.to_be_bytes());
+        if self.remaining != 0 {
+            self.out.file.write_all(&self.encoded)?;
+            self.encoded.clear();
+        }
         self.pending.clear();
-        self.encoded.truncate(8);
         Ok(())
     }
     pub fn finish(self) -> R<()> {
@@ -201,7 +210,8 @@ impl Png {
         if self.remaining != 0 {
             return crate::fail("incomplete PNG");
         }
-        chunk(&mut self.out.file, b"IEND", &[])?;
+        chunk(&mut self.encoded, b"IEND", &[])?;
+        self.out.file.write_all(&self.encoded)?;
         self.out.file.flush()?;
         Ok(self.out)
     }

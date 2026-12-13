@@ -261,3 +261,58 @@ not-json
     assert_eq!(rows[13]["retained_previous"], J::Bool(true));
     assert_eq!(rows[14]["result"]["preview"]["duration_s"].u().unwrap(), 3);
 }
+
+#[test]
+fn retained_shot_distinguishes_occlusion_offscreen_and_missing_measurements() {
+    let dir = TempDir::new("stream_visibility");
+    let input = r#"{"jobs":[{"op":"make-model","parts":{"body":{"mat":"steel","box":{"size":[1,1,1]}}},"output":"box.glb"},{"op":"make-model","parts":{"body":{"mat":"steel","box":{"size":[3,3,0.2]}}},"output":"wall.glb"}],"pick":["bbox.size_m"]}
+{"jobs":[{"op":"shot","renderer":"cpu","width":160,"height":90,"fps":24,"frame":0,"floor":false,"passes":["rgb"],"camera":{"pos":[0,0,5],"target":[0,0,0],"fov_deg":60},"actors":[{"model":"box.glb","label":"box"},{"model":"box.glb","label":"far","offset":[1000,0,0]},{"model":"wall.glb","label":"wall","offset":[0,0,2.5]}],"frames_report":{"subject":"box","actors":["far","wall"]},"output":"shot.png"}],"pick":["frames_report.f","frames_report.actors.cols","frames_report.actors.box.0","frames_report.actors.far.0","frames_report.occ"]}
+{"get":0,"pick":["frames_report.world.actors.far.0","frames_report.span.far","preview.frames_report"]}
+{"get":0}
+"#;
+    let out = run_cli(
+        &["stream", "--threads", "2", "--json"],
+        Some(input),
+        Some(dir.path()),
+    );
+    assert!(out.status.success());
+    let rows: Vec<_> = out
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter(|s| !s.is_empty())
+        .map(|s| parse(s).unwrap())
+        .collect();
+    let shot = &rows[1]["rows"].items().unwrap()[0];
+    let picked = &shot["result"];
+    let cols = picked["frames_report.actors.cols"].items().unwrap();
+    for name in ["cov", "vis"] {
+        let col = cols.iter().position(|v| *v == st(name)).unwrap();
+        assert_eq!(
+            picked["frames_report.actors.box.0"].items().unwrap()[col],
+            J::Num(0.)
+        );
+    }
+    assert_eq!(
+        picked["frames_report.occ"].dump(),
+        r#"[[0,"box","wall",1]]"#
+    );
+    assert_eq!(
+        picked.obj().unwrap().get("frames_report.actors.far.0"),
+        Some(&J::Null)
+    );
+    assert_eq!(
+        rows[2]["result"]["frames_report.span.far"]["off"].dump(),
+        "[[0,0]]"
+    );
+    assert_eq!(
+        rows[2]["result"]["frames_report.world.actors.far.0"].dump(),
+        "[[1000,0,0],0]"
+    );
+    assert_eq!(rows[2]["missing"].dump(), r#"["preview.frames_report"]"#);
+    assert_eq!(
+        rows[3]["result"]["frames_report"]["f"],
+        picked["frames_report.f"]
+    );
+    assert_eq!(rows[3]["ms"], shot["ms"]);
+    assert!(rows[3]["metrics"]["wall_s"].f().is_ok());
+}

@@ -250,16 +250,10 @@ impl World {
         }
         if let Ok(p) = j["state_out"].s() {
             let paints: Vec<Option<&Materials>> = actors.iter().map(|a| a.paint.as_ref()).collect();
-            // the pose the last frame renders: spring chains / cloth from the physics bake included
+            // Final bone transforms include the baked spring chains.
             let poses: Vec<_> = actors
                 .iter()
-                .map(|a| {
-                    let (mut world, place) = a.timeline.at(&a.model, clock.at(end as f64 / fps));
-                    if let Some(state) = a.snapshots.get(end - self.start) {
-                        a.physics.pose(state, &mut world, place);
-                    }
-                    (world, place)
-                })
+                .map(|a| super::actor_pose_at(a, end, start, fps, clock))
                 .collect();
             let snap = crate::shot_world::snapshot(
                 &views_of(actors, specs, labels),

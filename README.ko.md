@@ -395,6 +395,8 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 
 `hitstops` 동안 배우와 2차 물리는 멈추고 파티클과 카메라는 계속 움직인다. `trail_s`는 검 궤적이 남는 시간이며, 파티클의 `size`는 시작·끝 반지름(m)이다. `gravity`는 Y축 가속도(m/s²)다. 전환은 들어오는 클립에 지정하며 양쪽 클립보다 짧아야 한다. `audio_tracks`를 생략하면 원본 클립의 소리를 유지하고 빈 배열을 주면 무음으로 출력한다.
 
+`shot`과 `edit`의 MP4 출력은 기본적으로 `"encoding_profile": "quality"`를 사용한다. 이전 영상과 AAC 인코딩 설정을 재현하려면 `"encoding_profile": "legacy"`를 지정한다. 바이트 단위로 비교하려면 인코더, FFmpeg 빌드와 입력이 같아야 한다. 이전 설정에서 `shot`은 FFmpeg의 `-shortest`를 사용하므로 같은 입력에서도 실행할 때마다 AAC 종료 시점이 달라질 수 있다.
+
 ### 트레일과 파티클의 윤곽·텍스처
 
 `vfx_trails[]`와 `vfx_particles[]`에서 `noise`(0~1)는 가장자리와 투명도를 흐트러뜨린다. 트레일에서는 진행 방향으로 가는 결이 이어지고 오래된 부분부터 끊어진다. `edge_color`는 0~1 RGB로 지정하며, 코어의 `intensity`와 별개로 알파 합성한다. 푸른 가산 코어에 어두운 윤곽을 더하면 어둠 번개(다크 라이트닝), 주황 코어에 붉은 윤곽과 노이즈를 더하면 불꽃 꼬리가 된다.
