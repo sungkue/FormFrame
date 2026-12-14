@@ -3,6 +3,7 @@ pub mod json;
 #[path = "../src/cli/reel.rs"]
 mod reel;
 
+use formframe::system;
 use json::{J, num, obj, st};
 use std::{env, path::Path, process::ExitCode};
 
