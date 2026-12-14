@@ -928,7 +928,10 @@ impl Runtime {
         };
         // The edit is already on disk. Keep it undoable even if comparison fails.
         let cp_id = self.tx.lock().unwrap().commit(snap).map_err(|e| {
-            format!("edit saved to {}, but undo journal failed: {e}", out_p.display())
+            format!(
+                "edit saved to {}, but undo journal failed: {e}",
+                out_p.display()
+            )
         })?;
         res["checkpoint_id"] = st(&cp_id);
         let saved = self.cache.get(out_p)?;

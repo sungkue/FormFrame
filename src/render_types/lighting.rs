@@ -241,7 +241,10 @@ impl LocalLight {
             g.obj()?;
             let radius = g["radius"].opt_f(1.35)?;
             let gain = g["intensity"].opt_f(0.51)?;
-            if self.cone.is_some() || !(0.001..=100.).contains(&radius) || !(0.0..=16.).contains(&gain) {
+            if self.cone.is_some()
+                || !(0.001..=100.).contains(&radius)
+                || !(0.0..=16.).contains(&gain)
+            {
                 return fail("point_lights.glow requires radius 0.001..100 m, intensity 0..16");
             }
             self.glow = [radius, gain];
@@ -689,7 +692,10 @@ mod tests {
     #[test]
     fn point_glow_is_independent_and_bounded() {
         let j = parse(br#"{"point_lights":[{"intensity":0,"glow":{}},{}]}"#).unwrap();
-        let lights = LocalLights::parse(&j).unwrap().resolve(0, |_, _| unreachable!()).unwrap();
+        let lights = LocalLights::parse(&j)
+            .unwrap()
+            .resolve(0, |_, _| unreachable!())
+            .unwrap();
         assert_eq!(lights[0].glow, [1.35, 0.51]);
         assert_eq!(lights[1].glow[1], 0.);
         let bad = parse(br#"{"point_lights":[{"glow":{"radius":0}}]}"#).unwrap();

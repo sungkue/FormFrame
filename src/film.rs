@@ -3555,10 +3555,34 @@ mod tests {
     #[test]
     fn height_fog_thins_with_altitude_and_keys_override_the_ramp() {
         let level = |y: f64| Some((V(0., 0., 0.), V(0., y, -8.)));
-        let at_base = fog_share(false, [0., 4., 0.5], 8., Some((0., 1.)), None, level(0.), 0.);
+        let at_base = fog_share(
+            false,
+            [0., 4., 0.5],
+            8.,
+            Some((0., 1.)),
+            None,
+            level(0.),
+            0.,
+        );
         assert!((at_base - (1. - (-0.5f64 * 8.).exp())).abs() < 1e-9);
-        let up = fog_share(false, [0., 4., 0.5], 8., Some((0., 1.)), None, level(3.), 0.);
-        let down = fog_share(false, [0., 4., 0.5], 8., Some((0., 1.)), None, level(-3.), 0.);
+        let up = fog_share(
+            false,
+            [0., 4., 0.5],
+            8.,
+            Some((0., 1.)),
+            None,
+            level(3.),
+            0.,
+        );
+        let down = fog_share(
+            false,
+            [0., 4., 0.5],
+            8.,
+            Some((0., 1.)),
+            None,
+            level(-3.),
+            0.,
+        );
         assert!(up < at_base && at_base < down && down <= 1.);
         // far below the layer and no density: finite, no fog
         let deep = Some((V(0., -900., 0.), V(0., -900., -8.)));
@@ -3575,7 +3599,10 @@ mod tests {
             level(0.),
             2.,
         );
-        assert_eq!(calm, fog_share(false, [0., 4., 0.5], 2., None, None, None, 0.));
+        assert_eq!(
+            calm,
+            fog_share(false, [0., 4., 0.5], 2., None, None, None, 0.)
+        );
 
         let f = Film::new(
             &parse(br#"{"tonemap":false,"fog":{"color":[255,255,255],"start":0,"end":10}}"#)

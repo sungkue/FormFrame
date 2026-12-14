@@ -637,7 +637,8 @@ impl Model {
                 let a = &p["attributes"];
                 let pos = self.acc(a["POSITION"].u()?, 3)?;
                 let mut verts = Vec::new();
-                verts.try_reserve_exact(pos.count)
+                verts
+                    .try_reserve_exact(pos.count)
                     .map_err(|_| format!("could not allocate {} mesh positions", pos.count))?;
                 verts.extend((0..pos.count).map(|i| V::from(pos.row(i))));
                 let mut weights = if binds.is_empty() {

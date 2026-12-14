@@ -42,7 +42,9 @@ fn string<'a>(j: &'a J, key: &str, default: &'a str) -> R<&'a str> {
     }
     let s = j[key].s().map_err(|e| format!("{key}: {e}"))?;
     if s.chars().count() > 4096 {
-        return fail(&format!("{key}: string exceeds the 4096-character text layer limit"));
+        return fail(&format!(
+            "{key}: string exceeds the 4096-character text layer limit"
+        ));
     }
     Ok(s)
 }

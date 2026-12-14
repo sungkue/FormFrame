@@ -322,7 +322,10 @@ mod tests {
     fn parallel_lanes_use_the_configured_work_budget() {
         let budget = system::mem_budget_bytes();
         assert_eq!(lane_budget(8, budget), (budget, 1));
-        assert_eq!(lane_budget(8, budget / 2), (budget, 2.min(system::threads())));
+        assert_eq!(
+            lane_budget(8, budget / 2),
+            (budget, 2.min(system::threads()))
+        );
     }
 
     #[test]

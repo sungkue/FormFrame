@@ -639,7 +639,9 @@ Examples:
             || gate.pick_cell.is_some()
             || !gate.allow.is_empty()
         {
-            return fail("stream supports --prefer but not --override or shot gates, see stream --help");
+            return fail(
+                "stream supports --prefer but not --override or shot gates, see stream --help",
+            );
         }
         return stream::run(
             launch_opts,
