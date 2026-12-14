@@ -3636,6 +3636,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let declared = crate::film::Declared::of(&j);
     // what the request wrote decides which `auto` parts are open, not what synthesis or a preset adds
     let auto = crate::film::auto::AutoSwitch::parse(&j)?;
+    direct::clarity(&mut j)?;
     let preset_filled = crate::film::auto::preset_filled(&j)?;
     // extension scene synthesis runs before anything reads terrain/instances/actors
     if let Some(scene) = crate::ext::synthesize_scene(&j)? {

@@ -75,6 +75,7 @@ pub(super) fn applied(j: &J, scene: &Scene, cameras: &Views, result: &mut J, gai
         ("atmosphere", J::Bool(f.atmosphere.is_some())),
         ("background", st(&f.background_source.label())),
         ("chromatic_aberration", J::Num(f.ca().unwrap_or(0.))),
+        ("clarity", J::Bool(j["clarity"] == J::Bool(true))),
         ("sharpen", J::Num(f.sharpen().unwrap_or(0.))),
         ("grain", J::Num(f.grain().map_or(0., |v| v[0] as f64))),
         ("vignette", J::Num(f.vignette().map_or(0., |v| v[0] as f64))),
@@ -734,6 +735,7 @@ fn summarize_rows(rows: &J, width: usize, axis: &[J]) -> Option<J> {
 fn estimate_film(j: &J, w: usize, h: usize) -> R<Film> {
     let mut job = super::direct::camera(j)?;
     let stage = crate::film::auto::AutoSwitch::estimate_stage(&job)?;
+    super::direct::clarity(&mut job)?;
     super::prepare_look(&mut job, stage)?;
     // Never decode the background image when estimating work.
     if job["background"] != J::Null {
@@ -745,7 +747,7 @@ fn estimate_film(j: &J, w: usize, h: usize) -> R<Film> {
     Film::new(&job, w, h)
 }
 
-/// Tune sampling and encoding without changing lighting, camera or effect selection.
+/// Tune sampling, detail preservation and encoding without replacing authored controls.
 pub(crate) fn recommendations(j: &J) -> R<J> {
     let (w, h) = super::dimensions(j)?;
     let mut film = estimate_film(j, w, h)?;
@@ -798,6 +800,13 @@ pub(crate) fn recommendations(j: &J) -> R<J> {
         .any(|&k| j[k] != J::Null)
     {
         speed["texture_max"] = num(if cap == 0 { 1024 } else { cap.min(1024) });
+        if j["clarity"] == J::Null
+            && film.pbr
+            && matches!(film.npr.ramp, crate::material::RampMode::None)
+            && passes.iter().any(|p| p == "rgb")
+        {
+            quality["clarity"] = J::Bool(true);
+        }
     }
     // Frame-buffer estimate only. Assets and GPU capacity still need validation.
     film.ss = 2;
@@ -807,6 +816,40 @@ pub(crate) fn recommendations(j: &J) -> R<J> {
         quality["ssaa"] = num(2);
     }
     Ok(obj([("quality", quality), ("speed", speed)]))
+}
+
+#[test]
+fn clarity_preserves_authored_controls_and_uses_final_sampling() -> R<()> {
+    let mut j =
+        parse(br#"{"op":"shot","model":"a.glb","pbr":true,"look_preset":"cine_epic_exterior"}"#)?;
+    let options = recommendations(&j)?;
+    assert_eq!(options["quality"]["clarity"], J::Bool(true));
+    assert_eq!(options["speed"]["clarity"], J::Null);
+    j["passes"] = arr([st("depth")]);
+    assert_eq!(recommendations(&j)?["quality"]["clarity"], J::Null);
+    j["passes"] = arr([st("rgb")]);
+    j["clarity"] = J::Bool(false);
+    assert_eq!(recommendations(&j)?["quality"]["clarity"], J::Null);
+    assert!(estimate_film(&j, 64, 64)?.lens.unwrap().distortion > 0.);
+    j["clarity"] = J::Bool(true);
+    j["ssaa"] = num(1);
+    let one = estimate_film(&j, 64, 64)?;
+    assert!(one.grain().is_none() && one.ca().is_none());
+    let lens = one.lens.as_ref().unwrap();
+    assert_eq!(lens.distortion, 0.);
+    assert_eq!(lens.edge_blur, 0.);
+    assert!(lens.motion_blur.is_none());
+    assert_eq!(lens.grade.as_ref().unwrap().black_lift, 0.);
+    j["ssaa"] = num(2);
+    assert!(estimate_film(&j, 64, 64)?.sharpen() > one.sharpen());
+    j["lens"] = parse(br#"{"distortion":0.04,"grade":{"black_lift":0.1}}"#)?;
+    j["sharpen"] = J::Bool(false);
+    let custom = estimate_film(&j, 64, 64)?;
+    assert_eq!(custom.sharpen(), None);
+    let lens = custom.lens.unwrap();
+    assert_eq!(lens.distortion, 0.04);
+    assert_eq!(lens.grade.unwrap().black_lift, 0.1);
+    Ok(())
 }
 
 /// Dry-run entries: what the job fields fix before any model loads (see `crate::cost`).

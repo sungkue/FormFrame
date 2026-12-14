@@ -248,6 +248,34 @@ pub(super) fn camera(j: &J) -> R<Cow<'_, J>> {
     Ok(out)
 }
 
+// Fill before the look, so authored settings (including false and zero) always win.
+pub(super) fn clarity(job: &mut Cow<'_, J>) -> R<()> {
+    if job["clarity"] == J::Null || !job["clarity"].flag()? {
+        return Ok(());
+    }
+    let j = job.to_mut();
+    crate::film::fill(&mut j["grain"], &J::Bool(false));
+    crate::film::fill(&mut j["chromatic_aberration"], &num(0));
+    if let Ok(name) = j["look_preset"].s() {
+        let lens = &crate::film::look_presets()[name]["defaults"]["lens"];
+        if matches!(lens, J::Obj(_)) {
+            let mut clean = obj([
+                ("motion_blur", J::Bool(false)),
+                ("edge_blur", num(0)),
+                ("distortion", num(0)),
+                ("anamorphic_streaks", num(0)),
+                ("anamorphic_ghosts", num(0)),
+                ("halation", num(0)),
+            ]);
+            if matches!(lens["grade"], J::Obj(_)) {
+                clean["grade"] = obj([("black_lift", num(0))]);
+            }
+            crate::film::fill(&mut j["lens"], &clean);
+        }
+    }
+    Ok(())
+}
+
 // Expand after preset merge so a boolean replaces the entire preset block.
 pub(super) fn switches(job: &mut Cow<'_, J>) {
     for key in [

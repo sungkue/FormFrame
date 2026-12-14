@@ -871,6 +871,8 @@ impl Film {
             _ => return fail("invalid chromatic_aberration value"),
         };
         let sharpen = match &j["sharpen"] {
+            // Scale the standard half-strength gain by the linear sampling improvement.
+            J::Null if j["clarity"] == J::Bool(true) => Some(0.5 * (ss as f64).sqrt()),
             J::Null => None,
             J::Num(v) => (*v != 0.).then_some(*v),
             _ => return fail("invalid sharpen value"),
@@ -2117,9 +2119,18 @@ impl Film {
                     let xm = x.saturating_sub(1);
                     let xp = (x + 1).min(w - 1);
                     let lc = lum(y * w + x);
-                    let avg = 0.25
-                        * (lum(ym * w + x) + lum(yp * w + x) + lum(y * w + xm) + lum(y * w + xp));
-                    let delta = ((lc - avg) * gain).clamp(-28.0, 28.0);
+                    let n = [
+                        lum(ym * w + x),
+                        lum(yp * w + x),
+                        lum(y * w + xm),
+                        lum(y * w + xp),
+                    ];
+                    let avg = 0.25 * n.iter().sum::<f32>();
+                    let lo = n.into_iter().fold(lc, f32::min);
+                    let hi = n.into_iter().fold(lc, f32::max);
+                    let delta = ((lc - avg) * gain)
+                        .clamp(-28.0, 28.0)
+                        .clamp(lo - lc, hi - lc);
                     for ch in 0..3 {
                         dst[ch] = (src[(y * w + x) * 3 + ch] as f32 + delta)
                             .round()
@@ -2595,6 +2606,13 @@ fn apply_anamorphic_streaks(
     });
 }
 
+// Same bounded Catmull-Rom reconstruction as gpu/reconstruct.glsl.
+fn cubic_axis([a, b, c, d]: [f64; 4], t: f64) -> f64 {
+    let v =
+        b + 0.5 * t * ((c - a) + t * ((2. * a - 5. * b + 4. * c - d) + t * (3. * (b - c) + d - a)));
+    v.clamp(b.min(c), b.max(c))
+}
+
 fn apply_barrel_distortion(rgb: &mut [u8], w: usize, h: usize, k: f64) {
     let src = rgb.to_vec();
     let cx = w as f64 * 0.5;
@@ -2612,18 +2630,24 @@ fn apply_barrel_distortion(rgb: &mut [u8], w: usize, h: usize, k: f64) {
             let fy = (cy + dy * scale * cy - 0.5).clamp(0.0, (h - 1) as f64);
             let x0 = fx.floor() as usize;
             let y0 = fy.floor() as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let y1 = (y0 + 1).min(h - 1);
+            let xs = [
+                x0.saturating_sub(1),
+                x0,
+                (x0 + 1).min(w - 1),
+                (x0 + 2).min(w - 1),
+            ];
+            let ys = [
+                y0.saturating_sub(1),
+                y0,
+                (y0 + 1).min(h - 1),
+                (y0 + 2).min(h - 1),
+            ];
             let tx = fx - x0 as f64;
             let ty = fy - y0 as f64;
             for ch in 0..3 {
-                let c00 = src[(y0 * w + x0) * 3 + ch] as f64;
-                let c10 = src[(y0 * w + x1) * 3 + ch] as f64;
-                let c01 = src[(y1 * w + x0) * 3 + ch] as f64;
-                let c11 = src[(y1 * w + x1) * 3 + ch] as f64;
-                let v =
-                    (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty) + (c01 * (1.0 - tx) + c11 * tx) * ty;
-                dst[ch] = v.round().clamp(0.0, 255.0) as u8;
+                let rows =
+                    ys.map(|iy| cubic_axis(xs.map(|ix| src[(iy * w + ix) * 3 + ch] as f64), tx));
+                dst[ch] = cubic_axis(rows, ty).round() as u8;
             }
         }
     });
@@ -3312,6 +3336,17 @@ mod tests {
         .unwrap();
         assert_eq!(cine.ss, 1);
     }
+    #[test]
+    fn cubic_reconstruction_keeps_edges_without_ringing() {
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.;
+            assert_eq!(cubic_axis([0., 1., 1., 0.], t), 1.);
+            assert_eq!(cubic_axis([1., 0., 0., 1.], t), 0.);
+            assert_eq!(cubic_axis([0., 1., 2., 3.], t), 1. + t);
+        }
+        assert!(cubic_axis([0., 0., 1., 1.], 0.25) < 0.25);
+    }
+
     #[test]
     fn barrel_distortion_never_smears_frame_edges() {
         // R ramps along x, G along y: a clamped (smeared) edge repeats the same value

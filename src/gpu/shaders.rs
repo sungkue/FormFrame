@@ -3478,7 +3478,10 @@ void main() {
 "#
 );
 
-pub(crate) const FINAL_FX_FS: &str = r#"#version 330 core
+pub(crate) const FINAL_FX_FS: &str = concat!(
+    "#version 330 core\n",
+    include_str!("reconstruct.glsl"),
+    r#"
 in vec2 v_uv;
 layout(location = 0) out vec4 out_rgba;
 
@@ -3516,7 +3519,7 @@ void main() {
         float fit = 1.0 + max(u_distortion, 0.0) * 1.26;
         base_uv = clamp(vec2(0.5) + (uv - vec2(0.5)) * ((1.0 + u_distortion * r2d) / fit), 0.0, 1.0);
     }
-    vec3 col = texture(u_tex, base_uv).rgb;
+    vec3 col = abs(u_distortion) > 1e-5 ? ff_cubic_rgb(u_tex, base_uv) : texture(u_tex, base_uv).rgb;
 
     if (u_ca > 0.0) {
         vec2 ff_uv = vec2(v_uv.x, 1.0 - v_uv.y);
@@ -3538,7 +3541,9 @@ void main() {
         float l2 = dot(texture(u_tex, clamp(base_uv - vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
         float l3 = dot(texture(u_tex, clamp(base_uv + vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
         float delta = clamp((lc - 0.25 * (l0 + l1 + l2 + l3)) * gain, -28.0 / 255.0, 28.0 / 255.0);
-        col = clamp(col + delta, 0.0, 1.0);
+        float lo = min(min(l0,l1), min(l2,l3));
+        float hi = max(max(l0,l1), max(l2,l3));
+        col = clamp(col + clamp(delta, min(lo-lc,0.), max(hi-lc,0.)), 0.0, 1.0);
     }
 
     if (u_has_shock != 0) {
@@ -3580,7 +3585,8 @@ void main() {
 
     out_rgba = vec4(col, texture(u_tex, base_uv).a);
 }
-"#;
+"#
+);
 
 pub(crate) fn vol_sky_bake_fs() -> String {
     format!(
