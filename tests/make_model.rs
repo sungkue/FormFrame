@@ -511,7 +511,7 @@ fn make_model_to_rig_e2e_batch_and_downstream_refs() {
 #[test]
 fn determinism_and_partial_edit_cache_in_daemon() {
     let tmp = TempDir::new("mm_cache_det");
-    let pipe = format!("mmtest{}", std::process::id());
+    let daemon = common::TestDaemon::start(None);
     let g1 = tmp.path().join("run1.glb");
     let g2 = tmp.path().join("run2.glb");
     let g3 = tmp.path().join("run3_leaf.glb");
@@ -553,11 +553,7 @@ fn determinism_and_partial_edit_cache_in_daemon() {
     };
 
     let run_daemon = |job: &str| -> common::json::Val {
-        let out = run_cli(
-            &["submit", "--auto-start", "--pipe", &pipe, "--json", "-"],
-            Some(job),
-            None,
-        );
+        let out = daemon.submit(job, None);
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(
@@ -968,22 +964,9 @@ fn fifty_part_yi_sunsin_builds_under_one_second_in_release() {
 
     // Measure via warm persistent daemon (true engine modeling time without OS process spawn overhead)
     // AND standalone CLI!
-    let pipe = format!("mmperf{}", std::process::id());
-    // Warm up daemon once with a tiny dry-run so pipe/daemon is already up
-    let _ = run_cli(
-        &["submit", "--auto-start", "--pipe", &pipe, "--json", "-"],
-        Some(
-            r#"{"op":"make-model","output":"w.glb","dry_run":true,"parts":{"b":{"box":{"size":[1,1,1]},"mat":"steel"}}}"#,
-        ),
-        None,
-    );
-
+    let daemon = common::TestDaemon::start(None);
     let t0 = Instant::now();
-    let out = run_cli(
-        &["submit", "--auto-start", "--pipe", &pipe, "--json", "-"],
-        Some(&job),
-        None,
-    );
+    let out = daemon.submit(&job, None);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();

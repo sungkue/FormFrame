@@ -14,9 +14,8 @@ const AXIS_FREQ: [f64; 3] = [1., 0.87, 1.13];
 const AXIS_ROT: [f64; 3] = [1., 0.6, 0.35];
 const SPRING_ONLY: [&str; 5] = ["rot_deg", "freq_hz", "decay_s", "zoom", "seed"];
 
-/// One fired kick: entry `shake[shake]` starting at world second `t_world`.
+/// One fired kick starting at world second `t_world`.
 pub struct Kick {
-    pub shake: usize,
     pub t_world: f64,
     pub(super) curve: Curve,
 }

@@ -570,11 +570,12 @@ pub(super) fn render_anomaly_crops(
         return Ok(rendered_crops);
     }
     let (fps, up_axis) = (s.fps, s.up_axis);
-    let crop_limit = j["anomaly_crop_limit"].opt_u(3).unwrap_or(3).clamp(1, 8);
-    let crop_size = j["anomaly_crop_size"]
-        .opt_u(384)
-        .unwrap_or(384)
-        .clamp(128, 1024);
+    let crop_limit = j["anomaly_crop_limit"].opt_u(3)?;
+    let crop_size = j["anomaly_crop_size"].opt_u(384)?;
+    if crop_limit == 0 || crop_size < 128 {
+        return fail("anomaly_crop_limit must be positive and anomaly_crop_size at least 128");
+    }
+    crate::render_types::dimensions(crop_size, crop_size)?;
     let base_dir = if let Ok(cd) = j["anomaly_crop_dir"].s() {
         std::path::PathBuf::from(cd)
     } else {
@@ -601,6 +602,7 @@ pub(super) fn render_anomaly_crops(
             })
     });
     for (slot_idx, &gi) in order.iter().take(crop_limit).enumerate() {
+        crate::system::check_canceled()?;
         let pf = gate_issues[gi]
             .peak_frame
             .min(worlds.len().saturating_sub(1));
@@ -677,12 +679,25 @@ pub(super) fn wants_framing_qa(j: &J) -> bool {
 
 /// The gate report's failures of a framing-qa run in gate mode, as score issues.
 pub(super) fn framing_issues(fqa: &J, issues: &mut Vec<GateIssue>) {
+    let last_frame = fqa["frames_checked"]
+        .items()
+        .ok()
+        .and_then(|a| a.last())
+        .and_then(|v| v.u().ok());
     let failed = fqa["status"]
         .s()
         .is_ok_and(|s| s.eq_ignore_ascii_case("fail"));
     for item in fqa["failures"].list().unwrap_or(&[]) {
         let max_val = item["max_val"].f().unwrap_or(0.0);
         let pk_f = item["peak_frame"].u().unwrap_or(0);
+        // Framing emits one contiguous span per issue, starting at peak_frame.
+        let end = item["frames"]
+            .s()
+            .ok()
+            .and_then(|frames| frames.split_once('-'))
+            .and_then(|(_, end)| end.parse::<usize>().ok())
+            .filter(|&end| end >= pk_f && end <= last_frame.unwrap_or(pk_f))
+            .unwrap_or(pk_f);
         issues.push(GateIssue::target(
             item["metric"].s().unwrap_or("framing"),
             item["target"].s().unwrap_or("camera"),
@@ -693,7 +708,7 @@ pub(super) fn framing_issues(fqa: &J, issues: &mut Vec<GateIssue>) {
             },
             max_val,
             pk_f,
-            vec![pk_f],
+            (pk_f..=end).collect(),
             item["focus_pos"].numbers::<3>().ok(),
         ));
     }
@@ -912,4 +927,26 @@ pub(super) fn advisory_report(j: &J, s: &Setup, a: Advisory) -> R<J> {
         }));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_gate_preserves_the_full_framing_span() {
+        let issue = GateIssue::target(
+            "out_of_frame_pct",
+            "head",
+            1.,
+            2.,
+            7,
+            (7..=99).collect(),
+            None,
+        );
+        let report = crate::gate::build_gate_report("warn", [0, 100], vec![issue], 1);
+        let mut issues = Vec::new();
+        framing_issues(&report, &mut issues);
+        assert_eq!(issues[0].frames, (7..=99).collect::<Vec<_>>());
+    }
 }

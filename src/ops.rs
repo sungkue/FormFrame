@@ -447,6 +447,7 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         check: Some(crate::validate::shot_rules),
+        compact_flag: true,
         pre_run_check: Some(crate::validate::shot_async_rules),
         hook_fields: HookFields::All,
         ..row(
@@ -623,7 +624,7 @@ pub static OPS: &[OpDef] = &[
             "cinematic",
             Exec::Job {
                 run: crate::reference::review,
-                preview: false,
+                preview: true,
             },
         )
     },
@@ -738,9 +739,10 @@ pub(crate) const INPUT_FIELDS: [&str; 18] = [
 ];
 // Arrays whose items carry path fields; `layer` and `look_at.target_actor` are such items too.
 // `resolve` and `validate::collect_input_paths` walk the same lists.
-pub(crate) const PATH_ITEM_ARRAYS: [&str; 10] = [
+pub(crate) const PATH_ITEM_ARRAYS: [&str; 11] = [
     "clips",
     "actors",
+    "instances",
     "audio_tracks",
     "vfx_trails",
     "ribbon_trails",
@@ -762,8 +764,13 @@ pub(crate) const ITEM_INPUT_FIELDS: [&str; 9] = [
     "events",
     "trajectory",
 ];
+pub(crate) const OVERLAY_INPUT_FIELDS: [&str; 2] = ["video", "cameras"];
+pub(crate) const SPEECH_INPUT_FIELDS: [&str; 3] = ["audio", "words_file", "syllables_file"];
+pub(crate) const UI_GROUPS: [&str; 2] = ["group", "mockup"];
+pub(crate) const SCREEN_INPUT_FIELDS: [&str; 2] = ["glsl", "to"];
 // Top-level paths that never fall back to the cwd: outputs, and `humanoid_rig`.
-const OTHER_PATH_FIELDS: [&str; 12] = [
+const OTHER_PATH_FIELDS: [&str; 13] = [
+    "facts_out",
     "output",
     "output_overlay",
     "output_json",
@@ -798,24 +805,23 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<Vec<J>> {
     base.job(j, "")?;
     Ok(base.notes)
 }
-// `cameras` is written, not read, by a `CamerasOut::Field` op.
-fn writes_cameras(j: &J) -> bool {
-    j["op"]
-        .s()
-        .ok()
-        .and_then(lookup)
-        .and_then(|o| o.def())
-        .is_some_and(|d| d.cameras == CamerasOut::Field)
+pub(crate) fn camera_role(found: Option<&Op>) -> CamerasOut {
+    found
+        .and_then(Op::def)
+        .map_or(CamerasOut::None, |d| d.cameras)
+}
+pub(crate) fn writes_cameras(op: &str) -> bool {
+    camera_role(lookup(op).as_ref()) == CamerasOut::Field
 }
 // The paths a request and its batch steps write, as `Base::path` resolves them.
-fn writes(j: &J, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
-    for k in OTHER_PATH_FIELDS
+pub(crate) fn writes(j: &J, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
+    for s in OTHER_PATH_FIELDS
         .into_iter()
-        .chain(writes_cameras(j).then_some("cameras"))
+        .chain(j["op"].s().is_ok_and(writes_cameras).then_some("cameras"))
+        .filter_map(|k| j[k].s().ok())
+        .chain(crate::batch::side_outputs(j))
     {
-        if let Ok(s) = j[k].s()
-            && is_path(s)
-        {
+        if is_path(s) {
             out.push(std::path::absolute(dir.join(s))?);
         }
     }
@@ -898,7 +904,7 @@ impl Base<'_> {
                 }
             }
         }
-        let cameras_written = writes_cameras(j);
+        let cameras_written = j["op"].s().is_ok_and(writes_cameras);
         for k in INPUT_FIELDS {
             if let Ok(s) = j[k].s() {
                 j[k] = if k == "cameras" && cameras_written {
@@ -913,12 +919,28 @@ impl Base<'_> {
                 j[k] = self.path(s)?
             }
         }
+        if let Ok(s) = j["direct"]["lips"]["audio"].s() {
+            j["direct"]["lips"]["audio"] = self.input(&field("direct.lips.audio"), s)?;
+        }
+        if let Ok(s) = j["direct"]["lut"].s() {
+            j["direct"]["lut"] = self.input(&field("direct.lut"), s)?;
+        }
+        if let Ok(s) = j["hdri"]["path"].s() {
+            j["hdri"]["path"] = self.input(&field("hdri.path"), s)?;
+        }
         if let Ok(s) = j["background"]["image"].s() {
             j["background"]["image"] = self.input(&field("background.image"), s)?;
         }
         let J::Obj(fields) = j else {
             return crate::fail("expected job object");
         };
+        if let Some(J::Arr(spots)) = fields.get_mut("spot_lights") {
+            for (i, l) in spots.iter_mut().enumerate() {
+                if let Ok(s) = l["ies"].s() {
+                    l["ies"] = self.input(&field(&format!("spot_lights.{i}.ies")), s)?;
+                }
+            }
+        }
         if let Some(ref_val) = fields.get_mut("reference") {
             match ref_val {
                 J::Str(s) => {
@@ -956,7 +978,7 @@ impl Base<'_> {
             for (i, pass) in passes.iter_mut().enumerate() {
                 let at = field(&format!("screen_shaders.{i}"));
                 // `to` is a picture path or a colour
-                for k in ["glsl", "to"] {
+                for k in SCREEN_INPUT_FIELDS {
                     if let Ok(s) = pass[k].s() {
                         pass[k] = self.input(&format!("{at}.{k}"), s)?
                     }
@@ -972,7 +994,7 @@ impl Base<'_> {
             if ui["speech"] != J::Null
                 && let J::Obj(speech) = &mut ui["speech"]
             {
-                for k in ["audio", "words_file", "syllables_file"] {
+                for k in SPEECH_INPUT_FIELDS {
                     if let Some(v) = speech.get_mut(k)
                         && let Ok(s) = v.s()
                     {
@@ -1036,6 +1058,14 @@ impl Base<'_> {
             if let Some(J::Arr(cs)) = fields.get_mut(key) {
                 for (i, c) in cs.iter_mut().enumerate() {
                     self.item(c, &field(&format!("{key}.{i}")))?;
+                    if key == "instances"
+                        && let J::Obj(group) = c
+                        && let Some(J::Arr(overrides)) = group.get_mut("material_overrides")
+                    {
+                        for (n, entry) in overrides.iter_mut().enumerate() {
+                            self.item(entry, &field(&format!("{key}.{i}.material_overrides.{n}")))?;
+                        }
+                    }
                 }
             }
         }
@@ -1078,7 +1108,6 @@ impl Base<'_> {
         }
         Ok(())
     }
-    // path fields of one `PATH_ITEM_ARRAYS` item, `layer` or `look_at.target_actor`
     fn graphics_files(&mut self, j: &mut J, field: &str) -> R<()> {
         match j {
             J::Obj(m) => {
@@ -1088,7 +1117,8 @@ impl Base<'_> {
                         && let Ok(s) = v.s()
                     {
                         *v = self.input(&key, s)?;
-                    } else if matches!(k.as_str(), "layers" | "group" | "mockup" | "defs" | "image")
+                    } else if matches!(k.as_str(), "layers" | "defs" | "image")
+                        || UI_GROUPS.contains(&k.as_str())
                         || field.ends_with(".defs")
                     {
                         self.graphics_files(v, &key)?;
@@ -1105,6 +1135,7 @@ impl Base<'_> {
         Ok(())
     }
 
+    // path fields of one `PATH_ITEM_ARRAYS` item, `layer` or `look_at.target_actor`
     fn item(&mut self, c: &mut J, at: &str) -> R<()> {
         for k in ITEM_INPUT_FIELDS {
             if let Ok(s) = c[k].s() {
@@ -1114,7 +1145,7 @@ impl Base<'_> {
         if let Ok(s) = c["camera_out"].s() {
             c["camera_out"] = self.path(s)?
         }
-        for k in ["video", "cameras"] {
+        for k in OVERLAY_INPUT_FIELDS {
             if let Ok(s) = c["overlay"][k].s() {
                 c["overlay"][k] = self.input(&format!("{at}.overlay.{k}"), s)?
             }

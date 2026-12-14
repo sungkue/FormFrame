@@ -160,39 +160,27 @@ fn values_past_the_old_caps_run() {
     assert!(x["result"]["faces_after"].u().unwrap() > 12, "{x:?}");
 }
 
-/// A resolution the old schema allowed (<= 128) whose grid passes the budget runs as on the
-/// baseline: the grid is cropped to 148 cells per axis and the crop is listed.
+/// A low resolution with a large padded extent must never silently crop the mesh.
 #[test]
-fn sdf_grid_at_an_old_resolution_over_the_budget_is_cropped_and_runs() {
+fn sdf_grid_over_budget_is_not_cropped_at_low_resolution() {
     let tmp = TempDir::new("thin_m2_crop");
     let input = tmp.path().join("cube.glb");
     let output = tmp.path().join("out.glb");
     uv_cube(&input);
-    // 1 m cube, radius 0.5: 391 cells per axis x 32 B = 1.9 GB, over the 280 MB budget
+    // 1 m cube, radius 0.5: 391 cells per axis x 32 B = 1.9 GB, over the 256 MiB budget
     let job = format!(
         r#"{{"op":"mesh-polish","model":"{}","output":"{}","mode":"sdf_fillet","sdf_resolution":128,"bevel_radius":0.5,"compact":true}}"#,
         path(&input),
         path(&output)
     );
-    let o = common::run_cli(
-        &["submit", "--standalone", "--mem-mb", "256", "--json", "-"],
-        Some(&job),
-        None,
-    );
+    let o = common::TestDaemon::with_limits(None, Some(256)).submit(&job, None);
     let x = formframe::parse(&o.stdout).unwrap();
-    assert!(o.status.success(), "{x:?}");
-    let row =
-        adjusted_row(&x, "bevel_radius").unwrap_or_else(|| panic!("crop not reported: {x:?}"));
-    assert_eq!(row["why"], J::Str("sdf_grid_cropped".into()));
-    assert_eq!(row["got"], J::Num(0.5));
-    let dims: Vec<f64> = row["used"]
-        .items()
-        .unwrap()
-        .iter()
-        .map(|d| d.f().unwrap())
-        .collect();
-    assert_eq!(dims, [148.0, 148.0, 148.0], "{row:?}");
-    assert!(output.is_file());
+    let err = x["error"].s().unwrap();
+    assert!(!o.status.success() && !output.exists(), "{x:?}");
+    assert!(
+        err.contains("sdf_resolution 128") && err.contains("working-memory budget"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -276,6 +276,8 @@ struct Soup {
     edge_pts: HashMap<[u32; 2], Vec<u32>>,
 }
 
+type Subdivision = (Vec<[u32; 3]>, Vec<[u32; 2]>);
+
 impl Soup {
     fn new(a: &RawMesh, b: &RawMesh) -> R<Self> {
         let mut s = Soup {
@@ -612,7 +614,7 @@ impl Soup {
     /// Constrained triangulation of `t` over the points located on it and its cut segments.
     /// Adds no vertex, so the pieces meet their neighbours exactly at shared ids. Returns
     /// `None` when nothing touches `t`, otherwise its pieces and the cut edges between them.
-    fn subdivide(&self, t: usize) -> Option<(Vec<[u32; 3]>, Vec<[u32; 2]>)> {
+    fn subdivide(&self, t: usize) -> Option<Subdivision> {
         let tri = &self.tris[t];
         let boundary: [Vec<u32>; 3] = std::array::from_fn(|k| {
             let (a, b) = (tri.v[k], tri.v[(k + 1) % 3]);
@@ -1072,8 +1074,8 @@ fn boolean(a: &RawMesh, b: &RawMesh, op: BoolOp) -> R<RawMesh> {
         }
     }
     let mut widest: Vec<Option<(f64, usize)>> = vec![None; pieces.len()];
-    for i in 0..pieces.len() {
-        let [p0, p1, p2] = pieces[i].0.map(|g| soup.pos[g as usize]);
+    for (i, (v, _)) in pieces.iter().enumerate() {
+        let [p0, p1, p2] = v.map(|g| soup.pos[g as usize]);
         let perimeter = (p1 - p0).len() + (p2 - p1).len() + (p0 - p2).len();
         let r = (p1 - p0).cross(p2 - p0).len() / perimeter; // inradius
         let root = dsu.find(i);

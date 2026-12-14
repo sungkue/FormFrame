@@ -4,7 +4,10 @@ use crate::{
     math::*,
     model::{Model, World, side},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug)]
 pub struct BoneDef {
@@ -30,6 +33,7 @@ pub struct BuiltSkeleton {
     pub estimated: Vec<String>,
     /// Joint names placed by a landmark mirrored from the caller's opposite side.
     pub mirrored: Vec<String>,
+    unused: Vec<String>,
 }
 
 /// Caller landmarks by joint name; records which joints read one and which fell back to the
@@ -56,32 +60,56 @@ fn horizontal_dir(v: V) -> V {
     V(v.0, 0.0, v.2).unit()
 }
 
-fn detect_symmetry_origin(verts: &[V], lo: V, hi: V, lat: V) -> V {
+fn detect_symmetry_origin(verts: &mut [V], lo: V, hi: V, lat: V) -> V {
     let mid = (lo + hi) * 0.5;
     let span = hi - lo;
     let span_lat = (span.0 * lat.0.abs() + span.2 * lat.2.abs()).max(1e-4);
     if verts.len() < 4 {
         return mid;
     }
-    let step = (verts.len() / 256).max(1);
-    let sample: Vec<V> = verts.iter().copied().step_by(step).take(256).collect();
+    // Reuse the vertex buffer as a balanced k-d tree so all vertices contribute
+    // without a quadratic mirror search or a bias towards early mesh indices.
+    fn partition(points: &mut [V], axis: usize) {
+        if points.len() <= 1 {
+            return;
+        }
+        let (left, _, right) = points
+            .select_nth_unstable_by(points.len() / 2, |a, b| a.a()[axis].total_cmp(&b.a()[axis]));
+        partition(left, (axis + 1) % 3);
+        partition(right, (axis + 1) % 3);
+    }
+    fn nearest(points: &[V], p: V, axis: usize, mut best: f64) -> f64 {
+        if points.is_empty() {
+            return best;
+        }
+        let (left, rest) = points.split_at(points.len() / 2);
+        let d = p - rest[0];
+        best = best.min(d.dot(d));
+        let offset = d.a()[axis];
+        let (near, far) = if offset < 0. {
+            (left, &rest[1..])
+        } else {
+            (&rest[1..], left)
+        };
+        let next = (axis + 1) % 3;
+        if best > 0. {
+            best = nearest(near, p, next, best);
+        }
+        if offset * offset < best {
+            best = nearest(far, p, next, best);
+        }
+        best
+    }
+    partition(verts, 0);
     let mut best_off = 0.0_f64;
     let mut best_score = f64::INFINITY;
     for k in -5i32..=5 {
         let off = (k as f64) * 0.015 * span_lat;
         let origin = mid + lat * off;
         let mut err = 0.0;
-        for &p in &sample {
+        for &p in verts.iter() {
             let mirrored = p - lat * (2.0 * (p - origin).dot(lat));
-            let mut min_d2 = f64::INFINITY;
-            for &q in &sample {
-                let d = q - mirrored;
-                let d2 = d.dot(d);
-                if d2 < min_d2 {
-                    min_d2 = d2;
-                }
-            }
-            err += min_d2.sqrt();
+            err += nearest(verts, mirrored, 0, f64::INFINITY).sqrt();
         }
         if err + 1e-9 < best_score
             || ((err - best_score).abs() <= 1e-9 && off.abs() < best_off.abs())
@@ -807,11 +835,78 @@ pub fn generate(
     mesh_indices: &[usize],
     j: &J,
     mesh_verts_world: &[Vec<V>],
-) -> R<BuiltSkeleton> {
+) -> R<Arc<BuiltSkeleton>> {
     if mesh_indices.is_empty() {
         return fail("rig requires at least one mesh primitive");
     }
     let _ = rest_world;
+    // Only the sequence of world-space points and the skeleton controls affect
+    // inference. Skin edits, materials and output paths can share the result.
+    type Key = (Vec<[u64; 3]>, [String; 7]);
+    static CACHE: crate::bake_cache::BakeCache<Key, BuiltSkeleton> =
+        crate::bake_cache::BakeCache::new();
+    let limit = crate::system::cache_budget().shared;
+    let key = if limit == 0 {
+        Key::default()
+    } else {
+        (
+            mesh_verts_world
+                .iter()
+                .flatten()
+                .map(|v| v.a().map(f64::to_bits))
+                .collect(),
+            [
+                "skeleton",
+                "bones",
+                "front",
+                "landmarks",
+                "landmark_space",
+                "mirror_landmarks",
+                "twist_bones",
+            ]
+            .map(|k| j[k].dump()),
+        )
+    };
+    let (built, hit) = CACHE.get_or_bake(
+        key,
+        limit,
+        || build(j, mesh_verts_world),
+        |(verts, spec), b| {
+            let strings = |v: &Vec<String>| {
+                v.capacity() * size_of::<String>() + v.iter().map(String::capacity).sum::<usize>()
+            };
+            verts.capacity() * size_of::<[u64; 3]>()
+                + spec.iter().map(String::capacity).sum::<usize>()
+                + b.bones.capacity() * size_of::<BoneDef>()
+                + b.bones
+                    .iter()
+                    .map(|bone| bone.name.capacity())
+                    .sum::<usize>()
+                + b.world.capacity() * size_of::<M>()
+                + b.local.capacity() * size_of::<Tr>()
+                + b.skeleton_kind.capacity()
+                + strings(&b.estimated)
+                + strings(&b.mirrored)
+                + strings(&b.unused)
+        },
+    )?;
+    crate::system::cache_event(if hit {
+        "rig_skeleton_hit"
+    } else {
+        "rig_skeleton_miss"
+    });
+    for k in &built.unused {
+        crate::system::adjusted(
+            &format!("landmarks.{k}"),
+            j["landmarks"][k.as_str()].clone(),
+            J::Null,
+            "landmark_not_used",
+        );
+    }
+    Ok(built)
+}
+
+fn build(j: &J, mesh_verts_world: &[Vec<V>]) -> R<BuiltSkeleton> {
     let mut verts = Vec::new();
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for mv in mesh_verts_world {
@@ -842,7 +937,7 @@ pub fn generate(
     };
     let lateral = V::Y.cross(front).unit();
 
-    let sym_origin = detect_symmetry_origin(&verts, lo, hi, lateral);
+    let sym_origin = detect_symmetry_origin(&mut verts, lo, hi, lateral);
     let sym_x = sym_origin.0;
     let (at, mirrored) = parse_landmarks(j, lo, hi, sym_origin, lateral)?;
     let mut marks = Marks {
@@ -858,15 +953,11 @@ pub fn generate(
         "custom" => generate_custom(j, span_max)?,
         other => return fail(&format!("unknown skeleton kind '{other}'")),
     };
+    let mut unused = Vec::new();
     if let Ok(given) = j["landmarks"].obj() {
-        for (k, v) in given {
+        for k in given.keys() {
             if !marks.used.contains(k) {
-                crate::system::adjusted(
-                    &format!("landmarks.{k}"),
-                    v.clone(),
-                    J::Null,
-                    "landmark_not_used",
-                );
+                unused.push(k.clone());
             }
         }
     }
@@ -940,6 +1031,7 @@ pub fn generate(
         skeleton_kind,
         estimated: marks.estimated,
         mirrored,
+        unused,
     })
 }
 
@@ -1028,6 +1120,14 @@ mod tests {
     use crate::model::{Mesh, Model};
 
     #[test]
+    fn symmetry_uses_both_ends_of_a_511_vertex_mesh() {
+        let mut verts: Vec<_> = (-255..=255).map(|x| V(x as f64, 0., 0.)).collect();
+        let hi = V(255., 0., 0.);
+        let origin = detect_symmetry_origin(&mut verts, hi * -1., hi, V(1., 0., 0.));
+        assert_eq!(origin.0, 0.);
+    }
+
+    #[test]
     fn humanoid_skeleton_has_consistent_bone_roll_and_twist_bones() {
         let mut verts = Vec::new();
         // Simple humanoid point cloud centered at x = 0.0
@@ -1077,7 +1177,17 @@ mod tests {
         };
         let rw = m.world(&m.rest);
         let j = parse(br#"{"skeleton":"humanoid","twist_bones":true}"#).unwrap();
-        let sk = generate(&m, &rw, &[0], &j, &[verts]).unwrap();
+        let meshes = [verts];
+        let sk = generate(&m, &rw, &[0], &j, &meshes).unwrap();
+        let mut revision = j.clone();
+        revision["weight_edit"] = obj([("max_influences", num(2))]);
+        let again = generate(&m, &rw, &[0], &revision, &meshes).unwrap();
+        if crate::system::cache_budget().shared >= 1 << 20 {
+            assert!(Arc::ptr_eq(&sk, &again));
+        }
+        revision["twist_bones"] = J::Bool(false);
+        let plain = generate(&m, &rw, &[0], &revision, &meshes).unwrap();
+        assert!(plain.bones.iter().all(|b| !b.is_twist));
         assert!(sk.symmetry_x.abs() < 0.04, "sym={}", sk.symmetry_x);
         assert!(sk.bones.iter().any(|b| b.name == "thigh.L"));
         assert!(sk.bones.iter().any(|b| b.name == "forearm_twist.L"));

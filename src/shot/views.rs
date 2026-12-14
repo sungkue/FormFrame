@@ -11,10 +11,6 @@ use crate::{
 };
 use std::{io::Write, path::Path};
 
-/// Posed frames the auto framing boxes per subject (plus the last): each poses the whole mesh, so the cost stays
-/// flat on long shots while a gait cycle (about 1 s) still gets several samples on shots up to ~10 s.
-const AUTO_BOX_FRAMES: usize = 48;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FollowMode {
     Fixed,
@@ -243,7 +239,7 @@ impl Subject {
             ));
         }
         let fp_rig_info = if first_person {
-            let (fp_bone, fp_is_eye) = camera::resolve_fp_bone(&actors[subj_idx].model, &fp_cfg)?;
+            let (fp_bone, fp_is_eye) = camera::resolve_fp_bone(&actors[subj_idx].model, fp_cfg)?;
             let (def_fwd, def_up) = camera::fp_default_local_axes(&actors[subj_idx].model, fp_bone);
             if fp_cfg.active || !fp_cfg.hide_meshes.is_empty() {
                 let (hide_m, filt_t) = camera::compute_fp_cull_masks(
@@ -322,6 +318,7 @@ pub(super) struct Views {
 /// What set `View::focus`, the DOF focus unless `dof.focus_distance` is given. Reported in `result.auto.dof_focus_m`.
 #[derive(Clone, Copy)]
 pub(super) enum FocusSource {
+    Track,
     /// Distance from the eye to the point it aims at: `camera.target`, or the auto-framing target.
     CameraTarget,
     /// Distance to the `follow_actor.look_offset` point of the chase camera.
@@ -338,6 +335,7 @@ impl FocusSource {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::CameraTarget => "camera.target",
+            Self::Track => "focus_keys",
             Self::FollowActor => "follow_actor",
             Self::FirstPerson => "first_person",
             Self::FocusActor => "focus_actor",
@@ -351,9 +349,8 @@ impl Views {
         j: &J,
         scene: &Scene,
         world: &World,
-        rig: CameraRig,
+        (rig, subject): (CameraRig, Subject),
         lighting: &Lighting,
-        subject: &Subject,
         tracks: &mut Tracks,
         kicks: &[crate::vfx::Kick],
     ) -> R<Self> {
@@ -392,6 +389,7 @@ impl Views {
             chase_fov,
             focus,
         } = rig;
+        let keys_focus = j["dof"]["focus_keys"].list()?;
         let (subj_idx, fp_rig_info) = (subject.index, subject.fp_rig);
         let (style, keys, unity) = (lighting.style, tracks.light_keys, tracks.unity);
         let tracking = &j["follow_actor"];
@@ -400,8 +398,7 @@ impl Views {
         let mut fp_views: Vec<Option<View>> = Vec::with_capacity(end - start + 1);
         let mut qa_samples = Vec::with_capacity(end - start + 1);
         let mut prev_dir: Option<V> = None;
-        let lo_v = V::from(lo);
-        let hi_v = V::from(hi);
+        let scene_bounds = (V::from(lo), V::from(hi));
         let sh_idx_opt = if j["camera"]["shoulder_actor"] != J::Null {
             let idx = j["camera"]["shoulder_actor"].u()?;
             if idx >= actors.len() {
@@ -486,21 +483,26 @@ impl Views {
             } else {
                 let fov = j["fov_deg"].opt_f(38.)?;
                 // each subject's posed box over the shot's frames, in the frame the follow carries
-                let step = ((end - start) / AUTO_BOX_FRAMES).max(1);
                 let frames: Vec<SubjectFrame> = framed
                     .iter()
                     .map(|&s| {
-                        let corners = (start..=end).step_by(step).chain([end]).flat_map(|f| {
+                        let mut bounds = None;
+                        for f in start..=end {
+                            crate::system::check_canceled()?;
                             let (w, place) = pose(s, f);
                             let (lo, hi) = crate::coverage::mesh_box(&actors[s].model, &w, place);
                             let off = track.get(f - start).copied().unwrap_or_default();
-                            [lo - off, hi - off]
-                        });
-                        let (lo, hi) =
-                            crate::coverage::hull(corners).unwrap_or(scene.actor_bounds[s]);
+                            bounds = crate::coverage::hull(
+                                bounds
+                                    .into_iter()
+                                    .flat_map(|(a, b)| [a, b])
+                                    .chain([lo - off, hi - off]),
+                            );
+                        }
+                        let (lo, hi) = bounds.unwrap_or(scene.actor_bounds[s]);
                         let (w, place) = pose(s, start);
                         let a = &actors[s];
-                        SubjectFrame::from_actor(
+                        Ok(SubjectFrame::from_actor(
                             &a.model,
                             &a.timeline.body,
                             &w,
@@ -508,9 +510,9 @@ impl Views {
                             lo,
                             hi,
                             None,
-                        )
+                        ))
                     })
-                    .collect();
+                    .collect::<R<_>>()?;
                 let aspect = sw.max(1) as f64 / sh.max(1) as f64;
                 Some(default_framing(&frames, aspect, fov, None))
             };
@@ -523,18 +525,43 @@ impl Views {
                 .zip(&scene.labels)
                 .map(|(a, label)| crate::acting::CastRef {
                     label: label.as_str(),
-                    model: &*a.model,
+                    model: &a.model,
                     timeline: &a.timeline,
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let follow_reference = if *tracking != J::Null {
-            camera(j, 0.0, fps, center, radius, V::default(), sw, sh, &moves)?.target
-        } else {
-            origin
+        let subject_at = |t| {
+            SubjectFrame::at(
+                j,
+                subj_idx,
+                sh_idx_opt,
+                t,
+                &scene.actor_bounds,
+                scene_bounds,
+                |i| (&actors[i].model, &actors[i].timeline),
+            )
         };
+        let follow_reference =
+            if *tracking != J::Null && !explicit_camera && mode == FollowMode::Damped {
+                evaluate_camera(
+                    j,
+                    0.,
+                    fps,
+                    &subject_at(clock.at(0.))?,
+                    V::default(),
+                    sw,
+                    sh,
+                    None,
+                    &moves,
+                )?
+                .target
+            } else if *tracking != J::Null {
+                camera(j, 0.0, fps, center, radius, V::default(), sw, sh, &moves)?.target
+            } else {
+                origin
+            };
         let mut damped = origin;
         let mut prev_follow_frame = 0.;
         let mut chase_ticks = 0;
@@ -634,16 +661,11 @@ impl Views {
             if f < start {
                 continue;
             }
-            let sim_t_fp = clock.at(f as f64 / fps);
             let fp_view_opt = if let Some((fp_bone, fp_is_eye, def_fwd, def_up)) = fp_rig_info {
-                let a_subj = &actors[subj_idx];
-                let (mut ws_fp, ps_fp) = a_subj.timeline.at(&a_subj.model, sim_t_fp);
-                if let Some(state) = a_subj.snapshots.get(f - start) {
-                    a_subj.physics.pose(state, &mut ws_fp, ps_fp);
-                }
+                let (ws_fp, ps_fp) = super::actor_pose_at(&actors[subj_idx], f, start, fps, clock);
                 Some(camera::evaluate_first_person(
-                    &ws_fp, ps_fp, fp_bone, fp_is_eye, &fp_cfg, def_fwd, def_up, center, radius,
-                    sw, sh,
+                    &ws_fp, ps_fp, fp_bone, fp_is_eye, fp_cfg, def_fwd, def_up, center, radius, sw,
+                    sh,
                 )?)
             } else {
                 None
@@ -684,39 +706,10 @@ impl Views {
                     sh,
                 )?
             } else if !explicit_camera && !actors.is_empty() {
-                let sim_t = sim_t_fp;
-                let (ws, ps) = actors[subj_idx].timeline.at(&actors[subj_idx].model, sim_t);
-                let sec = if let Some(s_idx) = sh_idx_opt {
-                    let (w_sh, p_sh) = actors[s_idx].timeline.at(&actors[s_idx].model, sim_t);
-                    let sb_sh = SubjectFrame::from_actor(
-                        &actors[s_idx].model,
-                        &actors[s_idx].timeline.body,
-                        &w_sh,
-                        p_sh,
-                        lo_v,
-                        hi_v,
-                        None,
-                    );
-                    let r_s = V::Y.cross(sb_sh.forward).unit();
-                    let sp = sb_sh.chest + r_s * (0.16 * (hi_v.1 - lo_v.1).max(0.25));
-                    let sb_tgt = SubjectFrame::from_actor(
-                        &actors[subj_idx].model,
-                        &actors[subj_idx].timeline.body,
-                        &ws,
-                        ps,
-                        lo_v,
-                        hi_v,
-                        None,
-                    );
-                    Some((sp, sb_tgt.head))
-                } else {
-                    None
-                };
-                let a = &actors[subj_idx];
-                let subj =
-                    SubjectFrame::from_actor(&a.model, &a.timeline.body, &ws, ps, lo_v, hi_v, sec);
+                let subj = subject_at(clock.at(f as f64 / fps))?;
                 let auto = auto_frame.as_ref().map(|(fr, _)| fr);
                 evaluate_camera(j, eval_f, fps, &subj, follow, sw, sh, auto, &moves)?
+                    .fit_depth(center, radius, 0.)
             } else {
                 camera(j, eval_f, fps, center, radius, follow, sw, sh, &moves)?
             };
@@ -744,15 +737,14 @@ impl Views {
             }
 
             if let Some((id, bone)) = focus {
-                let a = &actors[id];
-                let (mut world, place) = a.timeline.at(&a.model, clock.at(f as f64 / fps));
-                if let Some(state) = a.snapshots.get(f - start) {
-                    a.physics.pose(state, &mut world, place);
-                }
+                let (world, place) = super::actor_pose_at(&actors[id], f, start, fps, clock);
                 view.focus = view
                     .space(place.pt(bone.map_or(V::default(), |id| world[id].1)))
                     .2
                     .max(NEAR);
+            }
+            if !keys_focus.is_empty() {
+                view.focus = super::direct::focus(keys_focus, f)?;
             }
             let light_f = eval_f.round() as usize;
             let mut base = if lighting.default_lights {
@@ -795,7 +787,9 @@ impl Views {
             fp_views.push(fp_view_opt);
         }
         // the same precedence as the view choice above, with the focus actor applied last
-        let focus_source = if coverage.is_some() {
+        let focus_source = if !keys_focus.is_empty() {
+            FocusSource::Track
+        } else if coverage.is_some() {
             FocusSource::Coverage
         } else if focus.is_some() {
             FocusSource::FocusActor

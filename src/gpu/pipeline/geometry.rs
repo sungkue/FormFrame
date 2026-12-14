@@ -106,7 +106,8 @@ pub(super) fn bake_vol_sky(
                 gl.u4f(bake_prog, "u_cloud_p1", [0.0; 4]);
             }
             gl.bind_vao(empty_vao);
-            let regions = if first {
+            // The mirrored frustum can see sky outside the main view.
+            let regions = if first || shot.setup.film.planar_reflection.is_some() {
                 vec![[0, 0, 1024, 512]]
             } else {
                 sky_regions(&input.view, shot.setup.sw, shot.setup.sh, altitude)
@@ -128,22 +129,209 @@ pub(super) fn bake_vol_sky(
     Ok((use_vol_sky, sky_tonemapped))
 }
 
+/// Shot-local linear reflection buffer. No second G-buffer or CPU readback.
+pub(super) struct MirrorTarget {
+    fbo: GLuint,
+    color: GLuint,
+    depth: GLuint,
+    w: usize,
+    h: usize,
+}
+
+impl MirrorTarget {
+    pub(super) fn create(gl: &Gl, setup: &GpuShotSetup, scale: f64) -> R<Self> {
+        let extent = |v: usize| (v as f64 * scale).round().max(1.) as usize;
+        let (w, h) = (extent(setup.w), extent(setup.h));
+        let color = Targets::new_tex_2d(gl, GL_RGBA16F, w, h, GL_RGBA, GL_FLOAT, GL_LINEAR);
+        gl.tex_param_i(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MIN_FILTER,
+            GL_LINEAR_MIPMAP_LINEAR,
+        );
+        let depth = Targets::new_tex_2d(
+            gl,
+            GL_DEPTH_COMPONENT32F,
+            w,
+            h,
+            GL_DEPTH_COMPONENT,
+            GL_FLOAT,
+            GL_NEAREST,
+        );
+        let fbo = gl.gen_framebuffer();
+        gl.bind_framebuffer(fbo);
+        gl.fbo_tex_2d(GL_COLOR_ATTACHMENT0, color);
+        gl.fbo_tex_2d(GL_DEPTH_ATTACHMENT, depth);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        let result = gl.check_framebuffer();
+        gl.bind_framebuffer(0);
+        let target = Self {
+            fbo,
+            color,
+            depth,
+            w,
+            h,
+        };
+        if let Err(e) = result {
+            target.destroy(gl);
+            return Err(e.into());
+        }
+        Ok(target)
+    }
+
+    pub(super) fn destroy(self, gl: &Gl) {
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_texture(self.color);
+        gl.delete_texture(self.depth);
+    }
+}
+
+impl FrameCtx<'_> {
+    fn bind_planar(&self, prog: GLuint) {
+        let gl = self.gl;
+        let config = self
+            .shot
+            .setup
+            .film
+            .planar_reflection
+            .filter(|m| self.shot.mirror.is_some() && self.input.view.eye.1 > m.y);
+        let Some(m) = config else {
+            // The mesh program persists across shots.
+            gl.u1i(prog, "u_planar_pass", 0);
+            gl.u1i(prog, "u_planar_aa", 0);
+            gl.u1i(prog, "u_wet_film", 0);
+            gl.u1f(prog, "u_planar_stretch", 0.);
+            return;
+        };
+        gl.u1i(
+            prog,
+            "u_planar_pass",
+            if self.reflected.is_some() { 1 } else { 2 },
+        );
+        gl.u4f(
+            prog,
+            "u_planar",
+            [
+                (m.y - self.input.origin.1) as f32,
+                m.strength as f32,
+                m.roughness_cutoff as f32,
+                m.tolerance as f32,
+            ],
+        );
+        gl.u1i(prog, "u_planar_tex", 10);
+        gl.u1i(prog, "u_wet_film", i32::from(m.wet_film));
+        gl.u1f(prog, "u_planar_stretch", m.stretch as f32);
+        let aa = if m.antialias {
+            self.shot.setup.ss as i32
+        } else {
+            0
+        };
+        gl.u1i(prog, "u_planar_aa", aa);
+    }
+}
+
+// Negating reflected up restores a right-handed camera without changing front-face
+// winding. Sampling flips screen Y back. This also preserves off-axis camera roll.
+fn reflect_axes(right: V, up: V, back: V) -> (V, V, V) {
+    let flip = |v: V| V(v.0, -v.1, v.2);
+    (flip(right), -flip(up), flip(back))
+}
+
+#[test]
+fn reflected_camera_preserves_winding_and_flips_screen_y() {
+    let back = V(0.3, 0.5, 0.9).unit();
+    let right = V(-0.5, 0.7, 0.1).cross(back).unit();
+    let up = back.cross(right);
+    let (r, u, b) = reflect_axes(right, up, back);
+    let d = V(0.4, -1.2, -3.0);
+    let reflected = V(d.0, -d.1, d.2);
+    assert!((r.cross(u) - b).len() < 1e-12);
+    assert_eq!(r.dot(reflected), right.dot(d));
+    assert_eq!(u.dot(reflected), -up.dot(d));
+    assert_eq!(b.dot(reflected), back.dot(d));
+}
+
+/// Reuse the current frame's geometry, lights, shadow maps, sky and origin.
+/// Only draw opaque meshes here; no nested reflection, overlays, shell or post passes.
+pub(super) fn mirror_pass(
+    f: &mut FrameCtx,
+    progs: &mut Programs,
+    slots: &mut StreamSlots,
+) -> R<()> {
+    let (Some(target), Some(config)) = (&f.shot.mirror, f.shot.setup.film.planar_reflection) else {
+        return Ok(());
+    };
+    let mut view = f.input.view;
+    if view.eye.1 <= config.y {
+        return Ok(());
+    }
+    view.eye.1 = 2. * config.y - view.eye.1;
+    (view.right, view.up, view.back) = reflect_axes(view.right, view.up, view.back);
+    view.focal *= target.h as f64 / f.shot.setup.sh as f64;
+    (view.w, view.h) = (target.w, target.h);
+    f.reflected = Some(view);
+
+    let gl = f.gl;
+    backdrop_floor_pass(f, progs);
+    gl.scene_clip(true);
+    let result = opaque_pass(f, progs, slots);
+    gl.scene_clip(false);
+    // A halo belongs to the reflected view too. Sample its own depth before mip generation.
+    if result.is_ok() && f.input.local_lights.iter().any(|l| l.glow[1] > 0.) {
+        let prog = progs.volumetric(gl)?;
+        gl.bind_framebuffer(target.fbo);
+        gl.fbo_tex_2d(GL_DEPTH_ATTACHMENT, 0);
+        gl.disable(GL_DEPTH_TEST);
+        gl.disable(GL_CULL_FACE);
+        gl.enable(GL_BLEND);
+        gl.blend_func_separate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+        gl.use_program(prog);
+        f.bind_lighting(prog);
+        gl.active_texture(1);
+        gl.bind_texture(GL_TEXTURE_2D, target.depth);
+        gl.u1i(prog, "u_hdr", 1);
+        gl.u1i(prog, "u_rt1", 1);
+        gl.u1i(prog, "u_local_shadow_tex", 7);
+        gl.u3fv(prog, "u_ll_scatter_glow", &f.ll.scatter_glow);
+        gl.u1i(prog, "u_mode", 3);
+        gl.u2f(prog, "u_px_scale", [1., 1.]);
+        gl.bind_vao(f.empty_vao);
+        gl.draw_arrays(GL_TRIANGLES, 0, 3);
+        gl.disable(GL_BLEND);
+        gl.bind_texture(GL_TEXTURE_2D, 0);
+        gl.fbo_tex_2d(GL_DEPTH_ATTACHMENT, target.depth);
+    }
+    gl.bind_framebuffer(0);
+    f.reflected = None;
+    result?;
+    gl.active_texture(10);
+    gl.bind_texture(GL_TEXTURE_2D, target.color);
+    gl.generate_mipmap(GL_TEXTURE_2D);
+    Ok(())
+}
+
 /// 5. Scene FBO (sw x sh): Backdrop + Analytical Floor
 pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
     let gl = f.gl;
     let film = &f.shot.setup.film;
     let targets = f.targets;
-    let (sw, sh, use_vol_sky) = (f.shot.setup.sw, f.shot.setup.sh, f.use_vol_sky);
-    gl.bind_framebuffer(targets.scene_fbo);
-    gl.draw_buffers(&[
-        GL_COLOR_ATTACHMENT0,
-        GL_COLOR_ATTACHMENT1,
-        GL_COLOR_ATTACHMENT2,
-        GL_COLOR_ATTACHMENT3,
-        GL_COLOR_ATTACHMENT4,
-        GL_COLOR_ATTACHMENT5,
-    ]);
-    gl.viewport(0, 0, sw as i32, sh as i32);
+    let use_vol_sky = f.use_vol_sky;
+    if let Some(view) = f.reflected {
+        gl.bind_framebuffer(f.shot.mirror.as_ref().unwrap().fbo);
+        gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+        gl.viewport(0, 0, view.w as i32, view.h as i32);
+    } else {
+        gl.bind_framebuffer(targets.scene_fbo);
+        gl.draw_buffers(&[
+            GL_COLOR_ATTACHMENT0,
+            GL_COLOR_ATTACHMENT1,
+            GL_COLOR_ATTACHMENT2,
+            GL_COLOR_ATTACHMENT3,
+            GL_COLOR_ATTACHMENT4,
+            GL_COLOR_ATTACHMENT5,
+        ]);
+        gl.viewport(0, 0, f.shot.setup.sw as i32, f.shot.setup.sh as i32);
+    }
+    gl.depth_mask(true);
     gl.clear_depth(gl.depth_mode().clear());
     gl.clear(GL_DEPTH_BUFFER_BIT);
     gl.disable(GL_DEPTH_TEST);
@@ -152,6 +340,14 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
 
     gl.use_program(progs.backdrop_floor);
     f.bind_lighting(progs.backdrop_floor);
+    gl.u1f(
+        progs.backdrop_floor,
+        "u_hdri_sky_gain",
+        film.hdri
+            .as_ref()
+            .filter(|h| h.background)
+            .map_or(-1., |h| h.background_intensity as f32),
+    );
     gl.u1i(progs.backdrop_floor, "u_backdrop_tex", 0);
     gl.u1i(progs.backdrop_floor, "u_dir_shadow_tex", 1);
     gl.u1i(progs.backdrop_floor, "u_env_tex", 2);
@@ -191,7 +387,11 @@ pub(super) fn backdrop_floor_pass(f: &FrameCtx, progs: &Programs) {
         "u_transparent",
         i32::from(film.transparent),
     );
-    gl.u1i(progs.backdrop_floor, "u_has_floor", i32::from(film.floor));
+    gl.u1i(
+        progs.backdrop_floor,
+        "u_has_floor",
+        i32::from(film.floor && f.reflected.is_none()),
+    );
     gl.u1f(
         progs.backdrop_floor,
         "u_floor_y",
@@ -227,6 +427,19 @@ pub(super) fn opaque_pass(f: &FrameCtx, progs: &mut Programs, slots: &mut Stream
     gl.depth_mask(true);
     gl.use_program(progs.mesh);
     f.bind_lighting(progs.mesh);
+    f.bind_planar(progs.mesh);
+    // A PreOpaque extension may have rebound this unit after the mirror pass.
+    if let Some(target) = &f.shot.mirror {
+        gl.active_texture(10);
+        gl.bind_texture(
+            GL_TEXTURE_2D,
+            if f.reflected.is_some() {
+                0
+            } else {
+                target.color
+            },
+        );
+    }
     gl.vertex_attrib_4f(4, [1.0, 1.0, 1.0, 1.0]);
     gl.u1iv(progs.mesh, "u_tex", &[0, 1, 2, 3, 4]);
     gl.u1i(progs.mesh, "u_dir_shadow_tex", 5);
@@ -248,7 +461,9 @@ pub(super) fn opaque_pass(f: &FrameCtx, progs: &mut Programs, slots: &mut Stream
         }
         draw_mesh(f, mesh_prog, slots, mf_idx, mf, false);
     }
-    draw_dynamic_shells(f, progs)?;
+    if f.reflected.is_none() {
+        draw_dynamic_shells(f, progs)?;
+    }
     draw_terrain(f, mesh_prog);
     draw_instance_groups(f, progs)
 }
@@ -413,6 +628,7 @@ fn draw_instance_groups(f: &FrameCtx, progs: &mut Programs) -> R<()> {
         };
         gl.use_program(inst_prog);
         f.bind_lighting(inst_prog);
+        f.bind_planar(inst_prog);
         gl.vertex_attrib_4f(4, [1.0, 1.0, 1.0, 1.0]);
         gl.u1iv(inst_prog, "u_tex", &[0, 1, 2, 3, 4]);
         gl.u1i(inst_prog, "u_dir_shadow_tex", 5);
@@ -821,7 +1037,6 @@ fn draw_mesh(
     let film = &f.shot.setup.film;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     slots.upload_pos(gl, &f.shot.meshes, mf_idx, mf);
     let um = &f.shot.meshes[mf.static_id];
     let custom = um
@@ -877,8 +1092,9 @@ fn draw_mesh(
             gl.active_texture(8);
             gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
         } else {
-            WorkerState::set_view_uniforms(gl, cprog, input, sw, sh);
+            f.set_view_uniforms(cprog);
         }
+        f.bind_planar(cprog);
         gl.u1f(cprog, "u_time", input.time);
         gl.u1i(cprog, "u_frame", input.frame as i32);
         gl.u1f(cprog, "u_depth_bias_m", paint.depth_bias_m as f32);

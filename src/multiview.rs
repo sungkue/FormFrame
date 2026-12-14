@@ -357,7 +357,12 @@ pub fn triangulate(j: &J) -> R<J> {
     }) {
         body.clear()
     }
-    if panels.iter().map(|p| p.passes.len()).product::<usize>() > 729 {
+    // Guard exponential search independently from the size of each camera track.
+    if panels
+        .iter()
+        .try_fold(1usize, |n, p| n.checked_mul(p.passes.len()))
+        .is_none_or(|n| n > 729)
+    {
         return fail("too many simultaneous detection candidates; choose detection_pass");
     }
     let lr = if j["left_axis"] != J::Null {
@@ -393,6 +398,7 @@ pub fn triangulate(j: &J) -> R<J> {
     let mut swaps = 0;
     let mut anatomy = 0;
     for f in 0..n {
+        crate::system::check_canceled()?;
         let pick = pick(&mut panels, f, &body, gate / units);
         let ray = |pi: usize, k: usize| {
             let p = &panels[pi];
@@ -640,16 +646,13 @@ fn load_views(j: &J) -> R<Views> {
                         "view '{name}' joint '{key}': {n} frames; every view and joint needs the same frame count, at least 1"
                     ));
                 }
-                cells += n;
-                // past the old fixed cap (MAX_FRAMES frames, 1.5e6 observations) they must fit the budget
-                if n > crate::validate::MAX_FRAMES || cells > 1_500_000 {
-                    crate::dynamics::check_track_size(
-                        "triangulate observations",
-                        cells as f64,
-                        std::mem::size_of::<Pixel>(),
-                        "trim frames, joints or views",
-                    )?;
-                }
+                cells = cells.saturating_add(n);
+                crate::dynamics::check_track_size(
+                    "triangulate observations",
+                    cells as f64,
+                    std::mem::size_of::<Pixel>(),
+                    "trim frames, joints or views",
+                )?;
                 frames = Some(n);
                 pass.push(row.iter().map(points).collect::<R<Vec<_>>>()?)
             }

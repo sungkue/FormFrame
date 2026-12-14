@@ -258,9 +258,9 @@ pub fn run_rig_qa(model: &Model, j: &J) -> R<(J, Vec<GateIssue>)> {
         }
     }
     if test_joints.is_empty() {
-        test_joints.extend(skinned_joints.iter().copied().take(8));
+        test_joints.extend(skinned_joints.iter().copied());
     }
-    test_joints.truncate(j["qa_max_joints"].opt_u(14)?);
+    test_joints.truncate(j["qa_max_joints"].opt_u(test_joints.len())?);
 
     // Precompute rest seam areas around each bone's vertices
     let mut stress_results = Vec::new();

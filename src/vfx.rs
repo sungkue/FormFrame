@@ -25,10 +25,10 @@ const HDR: Space = Space::LinearHdr(f64::INFINITY);
 /// XOR on a particle seed that starts the second random stream: draws for fields added after the
 /// first stream's order was fixed (`random` on the seed itself stays as it was).
 const SEED2: u32 = 0x68E3_1DA4;
-/// Life samples (u = k/16) of the temperature and emission tracks.
+/// Baseline life samples for nonlinear emission. Keep every authored key too.
 const TRACK: usize = 17;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ScaleCurve {
     Linear,
     Step,
@@ -64,13 +64,14 @@ impl ScaleCurve {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ScaleKey {
     t: f64,
     scale: f64,
     curve: ScaleCurve,
 }
 
+#[derive(Debug)]
 pub struct Clock {
     stops: Vec<(f64, f64)>,
     scales: Vec<ScaleKey>,
@@ -452,7 +453,7 @@ struct RibbonParams {
     alpha: RibbonCurve,
 }
 /// `floor_mode` at height `y` (emitter `floor_y`, else the shot's, else 0).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Floor {
     None,
     /// Normal velocity × −restitution; `keep`: fraction of the horizontal velocity and of the spin.
@@ -554,7 +555,7 @@ struct Lit {
 }
 /// `vortex`: a = strength·(axis × r̂)·min(|r|/radius, radius/|r|) − pull·r̂, r the offset from the
 /// axis through the birth's emitter centre.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Vortex {
     axis: V,
     strength: f64,
@@ -649,9 +650,9 @@ struct Emitter {
     stretch: f64,
     /// `opacity_keys` (world seconds, factor), linear between keys, held outside.
     opacity_keys: Vec<(f64, f64)>,
-    /// Temperature emission rgb at life u = k/16 (`emission` gain applied): replaces the colour of
+    /// Temperature emission rgb over life (`emission` gain applied): replaces the colour of
     /// additive emitters, adds to the others.
-    emission: Option<[V; TRACK]>,
+    emission: Option<Vec<(f64, V)>>,
     floor: Floor,
     /// `light` (lights.rs).
     light: Option<lights::LightSpec>,
@@ -666,12 +667,6 @@ struct Emitter {
 fn looks(seed: u32) -> [f64; 4] {
     let mut s = seed ^ SEED2;
     [(); 4].map(|_| random(&mut s))
-}
-/// Value at life `u` of a track sampled at u = k/16.
-fn track_at<T: Copy>(track: &[T; TRACK], u: f64, lerp: impl Fn(T, T, f64) -> T) -> T {
-    let x = u.clamp(0., 1.) * (TRACK - 1) as f64;
-    let k = (x as usize).min(TRACK - 2);
-    lerp(track[k], track[k + 1], x - k as f64)
 }
 impl Emitter {
     /// `opacity_keys` factor at world second `t`.
@@ -718,7 +713,7 @@ impl Emitter {
         let Some(track) = &self.emission else {
             return V::default();
         };
-        track_at(track, p.u, V::lerp) * (1. + self.jitter[1] * (2. * looks(p.seed)[1] - 1.))
+        at_life(track, p.u, V::lerp) * (1. + self.jitter[1] * (2. * looks(p.seed)[1] - 1.))
     }
     /// Sprite radius, colour (intensity and emission applied) and alpha factor at normalized life `u`.
     fn life_sample(&self, u: f64) -> (f64, V, f64) {
@@ -733,8 +728,8 @@ impl Emitter {
             at_life(&self.life_color, u, V::lerp)
         };
         let c = match &self.emission {
-            Some(track) if self.paint.add => track_at(track, u, V::lerp),
-            Some(track) => c + track_at(track, u, V::lerp),
+            Some(track) if self.paint.add => at_life(track, u, V::lerp),
+            Some(track) => c + at_life(track, u, V::lerp),
             None => c,
         };
         let a = if self.life_alpha.is_empty() {
@@ -746,7 +741,7 @@ impl Emitter {
     }
 }
 /// Accelerations on a particle, world frame.
-#[derive(Clone, Copy)]
+#[derive(Debug)]
 struct Forces {
     /// m/s².
     gravity: V,
@@ -758,17 +753,17 @@ struct Forces {
     vortex: Option<Vortex>,
 }
 /// Boussinesq lift of a hot particle: a_y += k·max(T − ambient, 0)/T, T at its life fraction.
-#[derive(Clone, Copy)]
+#[derive(Debug)]
 struct Buoyancy {
     /// `buoyancy`·9.81 m/s².
     k: f64,
     /// `ambient_k`.
     ambient: f64,
-    /// Temperature in kelvin at life u = k/16.
-    temps: [f64; TRACK],
+    /// Kelvin at normalized life keys.
+    temps: Vec<(f64, f64)>,
 }
 /// Curl-noise acceleration field.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Turbulence {
     /// m/s² per unit curl.
     strength: f64,
@@ -788,7 +783,7 @@ impl Turbulence {
         V::from(crate::noise::Node::Perlin.curl3(self.seed, q, 1e-3)) * self.strength
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SubOn {
     Collision,
     Expire,
@@ -803,7 +798,7 @@ impl SubOn {
     }
 }
 /// A child emitter spawned from a parent particle event; depth is one level only.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SubEmitter {
     on: SubOn,
     emitter: usize,
@@ -820,11 +815,12 @@ struct SubEmitter {
     life_jitter: f64,
 }
 /// Floor plane plus optional box a parent particle can hit once.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Collision {
     floor_y: f64,
     aabb: Option<[V; 2]>,
 }
+#[derive(Clone, Copy)]
 struct Hit {
     time: f64,
     pos: V,
@@ -864,6 +860,7 @@ enum Fate {
     Killed,
 }
 /// Fixed-step (120 Hz) particle integrator state.
+#[derive(Clone, Copy)]
 struct Motion {
     p: V,
     v: V,
@@ -894,8 +891,8 @@ impl Motion {
                 if let Some(turbulence) = forces.turbulence {
                     accel = accel + turbulence.accel(self.p, b.time + self.tick as f64 * dt);
                 }
-                if let Some(lift) = forces.buoyancy {
-                    let t = track_at(&lift.temps, self.tick as f64 * dt / b.life, lerp);
+                if let Some(lift) = &forces.buoyancy {
+                    let t = at_life(&lift.temps, self.tick as f64 * dt / b.life, lerp);
                     accel.1 += lift.k * (t - lift.ambient).max(0.) / t;
                 }
                 if let Some(vortex) = forces.vortex {
@@ -1046,7 +1043,7 @@ struct TriggerRecord {
     frames: Vec<usize>,
     measured: Vec<(&'static str, J)>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Particle {
     pos: V,
     vel: V,
@@ -1075,6 +1072,127 @@ struct Birth {
     /// The `vortex` axis point when unattached (attached: the attach point); zero without vortex.
     centre: V,
 }
+// Keep the state *before* finding terminal events. Appending frames may bring
+// more parents and change the draw IDs of every child.
+type ParentState = (Motion, Option<Hit>);
+struct ParticleBake {
+    parents: Vec<Option<ParentState>>,
+    frames: Arc<Vec<Vec<Particle>>>,
+    born: usize,
+}
+
+impl ParticleBake {
+    fn bytes(&self, k: &ParticleKey) -> usize {
+        k.bytes()
+            + self.parents.capacity() * size_of::<Option<ParentState>>()
+            + self.frames.capacity() * size_of::<Vec<Particle>>()
+            + self
+                .frames
+                .iter()
+                .map(|v| v.capacity() * size_of::<Particle>())
+                .sum::<usize>()
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct ParticleKey {
+    end: usize,
+    solver: String,
+    initial: Vec<u64>,
+    samples: Vec<u64>,
+}
+
+impl ParticleKey {
+    fn new(
+        fx: &Effects,
+        births: &[Birth],
+        start: usize,
+        end: usize,
+        fps: f64,
+        clock: &Clock,
+        limit: usize,
+    ) -> Option<Self> {
+        // The actor bake has already resolved every attachment. Include point
+        // indices, inherited motion samples, local direction axes and the entire
+        // bolt path; actor name or spawn position alone is insufficient.
+        let points = if births.iter().any(|b| b.origin.is_some()) {
+            fx.points.as_slice()
+        } else {
+            &[]
+        };
+        let words = births
+            .len()
+            .saturating_mul(21)
+            .saturating_add(points.len().saturating_mul(13));
+        if births.is_empty() || words.saturating_mul(size_of::<u64>()) > limit {
+            return None;
+        }
+        use std::fmt::Write;
+        let mut solver = format!("{start}:{fps:?}:{clock:?}");
+        for e in &fx.emitters {
+            write!(
+                solver,
+                "|{:?}",
+                (
+                    &e.forces,
+                    e.floor,
+                    e.collision,
+                    &e.subs,
+                    e.inherit,
+                    e.dir_space == DirSpace::Attach,
+                    matches!(e.kind, Kind::Bolt(_))
+                )
+            )
+            .unwrap();
+        }
+        if solver.capacity().saturating_add(words * size_of::<u64>()) > limit {
+            return None;
+        }
+        let mut samples = Vec::with_capacity(13 * points.len());
+        for p in points {
+            samples.push(p.t.to_bits());
+            samples.extend(p.pos.a().map(f64::to_bits));
+            for axis in p.frame.0 {
+                samples.extend(axis.a().map(f64::to_bits));
+            }
+        }
+        let mut initial = Vec::with_capacity(21 * births.len());
+        for b in births {
+            initial.extend([
+                b.time.to_bits(),
+                b.life.to_bits(),
+                b.scale_u.to_bits(),
+                b.emitter as u64,
+                b.seed as u64,
+                b.origin.unwrap_or(usize::MAX) as u64,
+            ]);
+            for v in [b.pos.a(), b.velocity.a(), b.rot, b.rot_vel, b.centre.a()] {
+                initial.extend(v.map(f64::to_bits));
+            }
+        }
+        Some(Self {
+            end,
+            solver,
+            initial,
+            samples,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.solver.capacity()
+            + (self.initial.capacity() + self.samples.capacity()) * size_of::<u64>()
+            + 5 * size_of::<usize>()
+    }
+
+    fn extends(&self, old: &Self) -> bool {
+        old.end < self.end
+            && self.solver == old.solver
+            && self.initial.starts_with(&old.initial)
+            && self.samples.starts_with(&old.samples)
+    }
+}
+
 pub struct Effects {
     pub points: Vec<Request>,
     pub ghost_trails: Vec<GhostTrail>,
@@ -1084,7 +1202,7 @@ pub struct Effects {
     trails: Vec<Trail>,
     emitters: Vec<Emitter>,
     births: Vec<Birth>,
-    frames: Vec<Vec<Particle>>,
+    frames: Arc<Vec<Vec<Particle>>>,
     /// World seconds of each simulated frame (index like `frames`), set by `simulate`.
     times: Vec<f64>,
     trigger_records: Vec<TriggerRecord>,
@@ -1613,9 +1731,8 @@ fn key_alpha(v: &J) -> R<f64> {
     }
     Ok(a)
 }
-/// `temperature` [start, end] (linear over life) or `temperature_keys` [[u, K]] sampled at life
-/// u = k/16, kelvin > 0; None without either.
-fn temperatures(e: &J, path: &str) -> R<Option<[f64; TRACK]>> {
+/// Retain narrow temperature peaks between the uniform samples.
+fn temperatures(e: &J, path: &str) -> R<Option<Vec<(f64, f64)>>> {
     let kelvin = |t: f64| -> R<f64> {
         if t > 0. {
             Ok(t)
@@ -1630,10 +1747,25 @@ fn temperatures(e: &J, path: &str) -> R<Option<[f64; TRACK]>> {
             .numbers::<2>()
             .and_then(|t| Ok([kelvin(t[0])?, kelvin(t[1])?]))
             .map_err(|err| format!("{at}: {err}"))?;
-        return Ok(Some(std::array::from_fn(|k| lerp(a, b, u(k)))));
+        return Ok(Some((0..TRACK).map(|k| (u(k), lerp(a, b, u(k)))).collect()));
     }
     let keys = life_keys(e, path, "temperature_keys", |v| kelvin(v.f()?))?;
-    Ok((!keys.is_empty()).then(|| std::array::from_fn(|k| at_life(&keys, u(k), lerp))))
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let mut samples = Vec::with_capacity(keys.len() + TRACK);
+    let mut next = 0;
+    for k in 0..TRACK {
+        let t = u(k);
+        while next < keys.len() && keys[next].0 <= t {
+            samples.push(keys[next]);
+            next += 1;
+        }
+        if next == 0 || keys[next - 1].0 != t {
+            samples.push((t, at_life(&keys, t, lerp)));
+        }
+    }
+    Ok(Some(samples))
 }
 /// `j[key]` as `[[t, factor], ...]`: world seconds strictly increasing, factor >= 0; empty when absent.
 fn time_keys(j: &J, path: &str, key: &str) -> R<Vec<(f64, f64)>> {
@@ -1908,6 +2040,7 @@ impl Effects {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         j: &J,
+        (labels, impacts): (&[String], &[J]),
         start: usize,
         end: usize,
         fps: f64,
@@ -1919,6 +2052,7 @@ impl Effects {
         // (actor, mesh `match`, world s, seed) -> a surface point: (pos, unit normal, erosion height
         // h, the material's keyed erosion cut-off th); None when no mesh of the actor matches.
         surface: impl Fn(usize, Option<&str>, f64, u32) -> Option<(V, V, f64, f64)>,
+        load: crate::ops::Load<'_>,
     ) -> R<Self> {
         check(j)?;
         let mut fx = Self {
@@ -1930,7 +2064,7 @@ impl Effects {
             trails: vec![],
             emitters: vec![],
             births: vec![],
-            frames: vec![],
+            frames: Arc::default(),
             times: vec![],
             trigger_records: vec![],
             lights: Default::default(),
@@ -1943,7 +2077,7 @@ impl Effects {
         let mut particle_model_map: std::collections::BTreeMap<String, (usize, V)> =
             std::collections::BTreeMap::new();
         let mut textures = std::collections::BTreeMap::new();
-        let limit = j["texture_max"].opt_u(crate::material::TEXTURE_MAX)?;
+        let limit = crate::material::texture_cap(j)?;
         for c in j["vfx_trails"]
             .list()?
             .iter()
@@ -2217,19 +2351,23 @@ impl Effects {
                     let (model_idx, extent) = if let Some(&found) = particle_model_map.get(mpath) {
                         found
                     } else {
-                        let model = Arc::new(match mpath.strip_prefix("builtin:") {
-                            Some(n) => crate::vfx_physics::builtin_model(n)
-                                .map_err(|err| format!("{path}.model: {err}"))?,
-                            None => crate::model::Model::load(std::path::Path::new(mpath))?,
-                        });
+                        let model = match mpath.strip_prefix("builtin:") {
+                            Some(n) => Arc::new(
+                                crate::vfx_physics::builtin_model(n)
+                                    .map_err(|err| format!("{path}.model: {err}"))?,
+                            ),
+                            None => load(std::path::Path::new(mpath))?,
+                        };
                         reserve(budget, model.footprint())?;
                         let rest = model.world(&model.rest);
                         let skinned: Vec<Vec<V>> =
                             model.meshes.iter().map(|m| m.skin(&rest)).collect();
                         let extent =
                             crate::model::bounds(&skinned).map_or(V::default(), |(lo, hi)| hi - lo);
+                        drop(skinned);
+                        drop(rest);
                         let paint = if j["appearance"].s().unwrap_or("material") == "material" {
-                            let m = Materials::load_budget(&model, j, (*budget / 2).min(64 << 20))?;
+                            let m = Materials::load_budget(&model, j, *budget)?;
                             reserve(budget, m.footprint())?;
                             Some(m)
                         } else {
@@ -2569,7 +2707,7 @@ impl Effects {
             } else {
                 temperatures(e, &path)?
             };
-            let emission = match temps {
+            let emission = match &temps {
                 Some(temps) => {
                     let gain = e["emission"].opt_f(1.)?;
                     let t_ref = e["t_ref_k"].opt_f(1500.)?;
@@ -2578,9 +2716,23 @@ impl Effects {
                     } else {
                         EmissionCurve::T4
                     };
-                    Some(temps.map(|t| {
-                        V::from(blackbody_rgb(t)) * (gain * blackbody_gain(t, t_ref, curve))
-                    }))
+                    reserve(
+                        budget,
+                        temps.capacity() * size_of::<(f64, f64)>()
+                            + temps.len() * size_of::<(f64, V)>(),
+                    )?;
+                    Some(
+                        temps
+                            .iter()
+                            .map(|&(u, t)| {
+                                (
+                                    u,
+                                    V::from(blackbody_rgb(t))
+                                        * (gain * blackbody_gain(t, t_ref, curve)),
+                                )
+                            })
+                            .collect(),
+                    )
                 }
                 None => None,
             };
@@ -2775,23 +2927,57 @@ impl Effects {
                 continue;
             }
             let bursts: Vec<(f64, Option<V>, u32)> = if has_trig {
-                let res = evaluate_trigger(
-                    &e["trigger"],
-                    &path,
-                    attached.as_ref().map_or(0, |a| a.actor),
-                    attached.as_ref().and_then(|a| a.bone),
-                    // the trigger samples bones with offsets in bone axes
-                    attached
-                        .as_ref()
-                        .filter(|a| matches!(a.space, crate::bind::Space::Bone))
-                        .map_or(V::default(), |a| a.offset),
-                    end,
-                    fps,
-                    clock,
-                    &resolve,
-                    &sample_world,
-                    &auto_bones,
-                )?;
+                let res = if e["trigger"]["kind"].s()? == "on_impact" {
+                    let filter = &e["trigger"]["actor"];
+                    let mut events = Vec::new();
+                    let actor = if *filter == J::Null {
+                        None
+                    } else {
+                        Some(
+                            labels
+                                .get(filter.u()?)
+                                .ok_or_else(|| format!("{path}.trigger.actor out of range"))?,
+                        )
+                    };
+                    for impact in impacts {
+                        if let Some(label) = actor
+                            && impact["actor"].s()? != label
+                            && impact["other"].s()? != label
+                        {
+                            continue;
+                        }
+                        events.push(TriggerEvent {
+                            frame: impact["frame"].u()?,
+                            vfx_t: impact["time_s"].f()?,
+                            pos: Some(V::from(impact["pos"].numbers()?)),
+                            bone: None,
+                        });
+                    }
+                    ResolvedTrigger {
+                        kind: "on_impact",
+                        active_frames: vec![],
+                        events,
+                        measured: vec![],
+                    }
+                } else {
+                    evaluate_trigger(
+                        &e["trigger"],
+                        &path,
+                        attached.as_ref().map_or(0, |a| a.actor),
+                        attached.as_ref().and_then(|a| a.bone),
+                        // the trigger samples bones with offsets in bone axes
+                        attached
+                            .as_ref()
+                            .filter(|a| matches!(a.space, crate::bind::Space::Bone))
+                            .map_or(V::default(), |a| a.offset),
+                        end,
+                        fps,
+                        clock,
+                        &resolve,
+                        &sample_world,
+                        &auto_bones,
+                    )?
+                };
                 let fired_frames: Vec<usize> = res.events.iter().map(|ev| ev.frame).collect();
                 fx.trigger_records.push(TriggerRecord {
                     source: "vfx_particle",
@@ -2980,7 +3166,7 @@ impl Effects {
                         None => bpos_opt.unwrap_or_default(),
                     };
                     let centre = match &spawn {
-                        _ if forces.vortex.is_none() => V::default(),
+                        _ if fx.emitters[emitter].forces.vortex.is_none() => V::default(),
                         // a bones or mesh spawn turns about its actor's placement origin
                         Some(Spawn::Bones { actor, .. } | Spawn::Mesh { actor, .. }) => {
                             sample_world(*actor, None, V::default(), clock.world_to_actor(time))
@@ -3211,7 +3397,7 @@ impl Effects {
         }
         if !fx.births.is_empty() {
             reserve(budget, (end - start + 1) * size_of::<Vec<Particle>>())?;
-            fx.frames.resize_with(end - start + 1, Vec::new);
+            Arc::make_mut(&mut fx.frames).resize_with(end - start + 1, Vec::new);
             for b in &fx.births {
                 if let Some((first, last)) = if clock.has_speed_ramp() {
                     clock.active_frames(start, end, fps, b.time, b.time + b.life)
@@ -3252,7 +3438,6 @@ impl Effects {
                         &auto_bones,
                     )?;
                     fx.kicks.extend(res.events.iter().map(|ev| Kick {
-                        shake: k,
                         t_world: ev.vfx_t,
                         curve,
                     }));
@@ -3274,34 +3459,136 @@ impl Effects {
                         }
                         t => t.f().map_err(|e| format!("{path}.t: {e}"))?,
                     };
-                    fx.kicks.push(Kick {
-                        shake: k,
-                        t_world,
-                        curve,
-                    });
+                    fx.kicks.push(Kick { t_world, curve });
                 }
             }
         }
         Ok(fx)
     }
     pub fn simulate(&mut self, start: usize, end: usize, fps: f64, clock: &Clock) -> R<()> {
+        self.simulate_with_limit(start, end, fps, clock, crate::system::cache_budget().shared)
+    }
+
+    fn simulate_with_limit(
+        &mut self,
+        start: usize,
+        end: usize,
+        fps: f64,
+        clock: &Clock,
+        limit: usize,
+    ) -> R<()> {
         let started = std::time::Instant::now();
         self.times = (start..=end)
             .map(|f| clock.world_at(f as f64 / fps))
             .collect();
         let births = std::mem::take(&mut self.births);
-        let mut children = Vec::new();
-        self.born = births.len();
-        for (id, b) in births.iter().enumerate() {
-            crate::tick()?;
-            self.run_birth(b, id as u32, start, end, fps, clock, Some(&mut children));
-        }
-        // Children never spawn further sub-emitters, so one extra bounded pass suffices.
-        for (k, b) in children.iter().enumerate() {
-            crate::tick()?;
-            self.run_birth(b, (self.born + k) as u32, start, end, fps, clock, None);
-        }
-        self.born += children.len();
+        static CACHE: crate::bake_cache::BakeCache<Arc<ParticleKey>, ParticleBake> =
+            crate::bake_cache::BakeCache::new();
+        let key = ParticleKey::new(self, &births, start, end, fps, clock, limit).map(Arc::new);
+        let parent_bytes = births
+            .len()
+            .saturating_mul(size_of::<Option<ParentState>>());
+        let keep_parents = key
+            .as_ref()
+            .is_some_and(|k| k.bytes().saturating_add(parent_bytes) <= limit);
+        let mut frames = std::mem::take(&mut self.frames);
+        let compute = || -> R<ParticleBake> {
+            let prior = key.as_ref().and_then(|k| {
+                CACHE.get_matching(|old, bake| {
+                    if !bake.parents.is_empty() && k.extends(old) {
+                        old.end + 1
+                    } else {
+                        0
+                    }
+                })
+            });
+            let out = Arc::make_mut(&mut frames);
+            let mut parents = Vec::with_capacity(if keep_parents { births.len() } else { 0 });
+            if let Some(old) = &prior {
+                // Older rows are in increasing ID order. Child IDs depend on
+                // the final number of parents, so regenerate them in birth order.
+                for (row, previous) in out.iter_mut().zip(old.frames.iter()) {
+                    crate::tick()?;
+                    let count = previous.partition_point(|p| (p.id as usize) < old.parents.len());
+                    row.extend_from_slice(&previous[..count]);
+                }
+                crate::system::cache_event("particles_resume");
+            }
+            let mut children = Vec::new();
+            self.born = births.len();
+            for (id, b) in births.iter().enumerate() {
+                crate::tick()?;
+                let resume = prior.as_ref().and_then(|old| {
+                    old.parents
+                        .get(id)
+                        .copied()
+                        .flatten()
+                        .map(|state| (start + old.frames.len(), state))
+                });
+                let state = self.run_birth(
+                    out,
+                    b,
+                    id as u32,
+                    start,
+                    end,
+                    fps,
+                    clock,
+                    Some(&mut children),
+                    resume,
+                );
+                if keep_parents {
+                    parents.push(state);
+                }
+            }
+            // Children never spawn further sub-emitters, so one extra bounded pass suffices.
+            for (k, b) in children.iter().enumerate() {
+                crate::tick()?;
+                self.run_birth(
+                    out,
+                    b,
+                    (self.born + k) as u32,
+                    start,
+                    end,
+                    fps,
+                    clock,
+                    None,
+                    None,
+                );
+            }
+            self.born += children.len();
+
+            let mut bake = ParticleBake {
+                parents,
+                frames,
+                born: self.born,
+            };
+            // Prefer a full result hit over retaining optional continuation state.
+            if keep_parents
+                && let Some(k) = &key
+                && bake.bytes(k)
+                    + size_of::<Arc<ParticleKey>>()
+                    + size_of::<ParticleBake>()
+                    + 12 * size_of::<usize>()
+                    > limit
+            {
+                bake.parents = Vec::new();
+            }
+            Ok(bake)
+        };
+        let bake = if let Some(key) = key.as_ref() {
+            let (bake, hit) = CACHE.get_or_bake(key.clone(), limit, compute, |k, b| b.bytes(k))?;
+            crate::system::cache_event(if hit {
+                "particles_hit"
+            } else {
+                "particles_miss"
+            });
+            bake
+        } else {
+            Arc::new(compute()?)
+        };
+        self.frames = bake.frames.clone();
+        self.born = bake.born;
+        // Lights and paint are view/job dependent, even on a trajectory hit.
         self.bake_lights(start, fps, clock);
         self.sim_s = started.elapsed().as_secs_f64();
         Ok(())
@@ -3330,7 +3617,8 @@ impl Effects {
     /// when the particle's life ends at or before the last simulated frame.
     #[allow(clippy::too_many_arguments)]
     fn run_birth(
-        &mut self,
+        &self,
+        out: &mut [Vec<Particle>],
         b: &Birth,
         id: u32,
         start: usize,
@@ -3338,21 +3626,20 @@ impl Effects {
         fps: f64,
         clock: &Clock,
         spawn: Option<&mut Vec<Birth>>,
-    ) {
+        resume: Option<(usize, ParentState)>,
+    ) -> Option<ParentState> {
         let history_start = if spawn.is_some() && !self.emitters[b.emitter].subs.is_empty() {
             0
         } else {
             start
         };
-        let Some((first, last)) = (if clock.has_speed_ramp() {
+        let (first, last) = (if clock.has_speed_ramp() {
             clock.active_frames(history_start, end, fps, b.time, b.time + b.life)
         } else {
             let first = history_start.max((b.time * fps).ceil() as usize);
             let last = end.min(((b.time + b.life) * fps).floor() as usize);
             (first <= last).then_some((first, last))
-        }) else {
-            return;
-        };
+        })?;
         let (subs, collision) = match spawn {
             Some(_) => {
                 let e = &self.emitters[b.emitter];
@@ -3362,7 +3649,7 @@ impl Effects {
         };
         let (forces, inherit, floor, dir_space) = {
             let e = &self.emitters[b.emitter];
-            (e.forces, e.inherit, e.floor, e.dir_space)
+            (&e.forces, e.inherit, e.floor, e.dir_space)
         };
         // Lengths stay as given; only directions follow the attach frame.
         let turn = |i: usize, x: V| match dir_space {
@@ -3380,7 +3667,7 @@ impl Effects {
                 v = v + (now.pos - other.pos) * (inherit / dt);
             }
         }
-        let mut m = Motion {
+        let initial = Motion {
             // an attached birth's `pos` is its spawn offset from the attach point
             p: b.origin.map_or(b.pos, |i| {
                 if b.pos.len() > 0. {
@@ -3397,13 +3684,13 @@ impl Effects {
             tick: 0,
             centre: b.origin.map_or(b.centre, |i| self.points[i].pos),
         };
-        let mut hit = None;
+        let (next, (mut m, mut hit)) = resume.unwrap_or((first, (initial, None)));
         let sample = |f: usize| clock.world_at(f as f64 / fps);
-        for f in first..=last {
+        for f in first.max(next)..=last {
             let age = (sample(f) - b.time).max(0.);
             hit = hit.or(m.advance(
                 b,
-                &forces,
+                forces,
                 (age * 120.).floor() as usize,
                 collision.as_ref(),
                 floor,
@@ -3414,7 +3701,7 @@ impl Effects {
             if f < start {
                 continue;
             }
-            self.frames[f - start].push(Particle {
+            out[f - start].push(Particle {
                 pos: if let Some(index) = b.origin
                     && matches!(self.emitters[b.emitter].kind, Kind::Bolt(_))
                 {
@@ -3432,17 +3719,16 @@ impl Effects {
                 id,
             });
         }
-        let Some(children) = spawn else {
-            return;
-        };
+        let children = spawn?;
+        let checkpoint = Some((m, hit));
         if subs.is_empty() {
-            return;
+            return checkpoint;
         }
         // Run the particle on to the end of its life to find a late collision and the death point.
         if b.time + b.life <= sample(end) + 1e-9 {
             hit = hit.or(m.advance(
                 b,
-                &forces,
+                forces,
                 (b.life * 120.).floor() as usize,
                 collision.as_ref(),
                 floor,
@@ -3461,6 +3747,7 @@ impl Effects {
         if let Some(hit) = hit {
             spawn_children(&subs, SubOn::Collision, &hit, b, children);
         }
+        checkpoint
     }
     pub fn trigger_summary(&self) -> Option<J> {
         if self.trigger_records.is_empty() {
@@ -4207,10 +4494,6 @@ impl<'a> Sprite<'a> {
     pub fn emitter(self) -> usize {
         self.emitter as usize
     }
-    /// True when `shade` reads its `PixelLight` (`shading: "lit"`).
-    pub fn lit(self) -> bool {
-        self.extra.lit.is_some()
-    }
     pub fn coplanar(self) -> bool {
         self.profile == Profile::Decal
     }
@@ -4221,7 +4504,7 @@ impl<'a> Sprite<'a> {
         self.paint.add
     }
     /// Source color, source weight and destination transmission (including the alpha rim);
-    /// `light` is read only when `lit()`. Order as in `vfx_fs`: tail fade, texture, crack colour,
+    /// `light` is read only for lit sprites. Order as in `vfx_fs`: tail fade, texture, crack colour,
     /// lighting, emission, kind field, noise, crack coverage, rim, premul.
     pub fn shade(self, local_u: f64, v: f64, light: &PixelLight) -> (V, f64, f64) {
         let opacity = (self.alpha[0] + (self.alpha[1] - self.alpha[0]) * local_u)
@@ -4558,6 +4841,16 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn preserves_temperature_spike_between_uniform_samples() -> R<()> {
+        let j = parse(br#"{"temperature_keys":[[0,300],[0.01,3100],[0.02,300],[1,300]]}"#)?;
+        let t = temperatures(&j, "test")?.unwrap();
+        assert_eq!(at_life(&t, 0.01, lerp), 3100.);
+        assert_eq!(at_life(&t, 0.02, lerp), 300.);
+        assert!(t.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        Ok(())
+    }
+
+    #[test]
     fn seeded_sparks() {
         let run = |mut s| aim(V::Y, 0.8, 2., [0.65, 0.7], velocity_draws(&mut s)).a();
         assert_eq!(run(0), run(0));
@@ -4766,6 +5059,7 @@ mod tests {
             let mut budget = 16 << 20;
             Effects::new(
                 &parse(json_str.as_bytes())?,
+                (&[], &[]),
                 0,
                 10,
                 30.,
@@ -4775,6 +5069,7 @@ mod tests {
                 sample,
                 auto_bones,
                 |_, _, _, _| None,
+                &|_| unreachable!(),
             )
         };
 
@@ -4823,6 +5118,7 @@ mod tests {
         let mut budget = 64 << 20;
         let mut fx = Effects::new(
             &parse(json.as_bytes())?,
+            (&[], &[]),
             0,
             30,
             30.,
@@ -4832,6 +5128,7 @@ mod tests {
             |_, _, offset, _| offset,
             |_| vec![],
             |_, _, _, _| None,
+            &|_| unreachable!(),
         )?;
         fx.simulate(0, 30, 30., &clock)?;
         Ok(fx)
@@ -4915,6 +5212,7 @@ mod tests {
             let mut budget = 64 << 20;
             let mut fx = Effects::new(
                 &parse(json.as_bytes())?,
+                (&[], &[]),
                 start,
                 end,
                 30.,
@@ -4924,6 +5222,7 @@ mod tests {
                 |_, _, offset, _| offset,
                 |_| vec![],
                 |_, _, _, _| None,
+                &|_| unreachable!(),
             )?;
             fx.simulate(start, end, 30., &clock)?;
             Ok(fx)
@@ -4953,6 +5252,7 @@ mod tests {
             let mut budget = 64 << 20;
             let mut fx = Effects::new(
                 &parse(json.as_bytes())?,
+                (&[], &[]),
                 0,
                 30,
                 30.,
@@ -4962,6 +5262,7 @@ mod tests {
                 |_, _, offset, _| offset,
                 |_| vec![],
                 |_, _, _, _| None,
+                &|_| unreachable!(),
             )?;
             // The frame bake_physics resolves for an actor turned 90 degrees about X.
             let turned = Tr {
@@ -5016,6 +5317,80 @@ mod tests {
         format!(r#"{{"vfx_particles":[{FALLING_SPARK}{subs}}}]}}"#)
     }
     const DUST_ON_COLLISION: &str = r#","sub_emitters":[{"on":"collision","emitter":{"kind":"dust","count":5,"life_s":0.3,"speed":0.5}}]"#;
+    #[test]
+    fn attached_particle_resume_preserves_collisions_children_and_bolt_paths() -> R<()> {
+        let clock = Clock::new(&J::Null)?;
+        let job = parse(
+            br#"{"vfx_particles":[
+            {"kind":"sparks","attach":{"actor":0,"inherit_velocity":0.5},
+             "dir":[0,-1,0],"spread_deg":0,"speed":2,"count":2,"life_s":0.8,"floor_y":0.2,
+             "sub_emitters":[
+                 {"on":"collision","emitter":{"kind":"dust","count":3,"life_s":0.7,"speed":0.5}},
+                 {"on":"expire","emitter":{"kind":"dust","count":2,"life_s":0.3,"speed":0.1}}
+             ]},
+            {"kind":"bolt","attach":{"actor":0},"count":1,"life_s":1.2}
+        ]}"#,
+        )?;
+        let run = |end, delta: f64, limit| -> R<Effects> {
+            let mut budget = 64 << 20;
+            let mut fx = Effects::new(
+                &job,
+                (&[], &[]),
+                0,
+                end,
+                30.,
+                &clock,
+                &mut budget,
+                |_, _| Ok(None),
+                |_, _, offset, _| offset,
+                |_| vec![],
+                |_, _, _, _| None,
+                &|_| unreachable!(),
+            )?;
+            for p in &mut fx.points {
+                p.pos = V(p.t + if p.t > 0.2 { delta } else { 0. }, 1., 0.);
+            }
+            fx.simulate_with_limit(0, end, 30., &clock, limit)?;
+            Ok(fx)
+        };
+        let limit = 16 << 20;
+        let short = run(15, 0., limit)?;
+        assert!(!emitter_particles(&short, 1).is_empty());
+        let (resumed, metrics) = crate::system::stage(|| run(30, 0., limit));
+        let full = resumed?;
+        assert_eq!(metrics["cache_events"]["particles_resume"].u()?, 1);
+        assert!(!emitter_particles(&full, 2).is_empty());
+        let clean = run(30, 0., 0)?;
+        assert_eq!(format!("{:?}", full.frames), format!("{:?}", clean.frames));
+        assert_eq!(full.born, clean.born);
+        assert!(Arc::ptr_eq(&full.frames, &run(30, 0., limit)?.frames));
+        let changed = run(30, 1., limit)?;
+        assert!(!Arc::ptr_eq(&full.frames, &changed.frames));
+        assert_ne!(emitter_particles(&full, 3), emitter_particles(&changed, 3));
+        assert_eq!(
+            format!("{:?}", changed.frames),
+            format!("{:?}", run(30, 1., 0)?.frames)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn particle_bake_reuses_display_edits_but_checks_emission_and_collision() -> R<()> {
+        let source = falling_with(DUST_ON_COLLISION);
+        let first = simulated(&source)?;
+        let restyled =
+            simulated(&source.replace(r#""kind":"sparks""#, r#""kind":"sparks","opacity":0.8"#))?;
+        if crate::system::cache_budget().shared > 1 << 20 {
+            assert!(Arc::ptr_eq(&first.frames, &restyled.frames));
+        }
+        assert_eq!(first.born, restyled.born);
+        let raised = simulated(&source.replace("0.2", "0.7"))?;
+        let faster = simulated(&source.replace(r#""speed":2"#, r#""speed":4"#))?;
+        assert!(!Arc::ptr_eq(&first.frames, &raised.frames));
+        assert!(!Arc::ptr_eq(&first.frames, &faster.frames));
+        Ok(())
+    }
+
     #[test]
     fn collision_sub_emitter_spawns_children_at_the_floor() -> R<()> {
         let fx = simulated(&falling_with(DUST_ON_COLLISION))?;

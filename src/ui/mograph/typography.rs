@@ -70,6 +70,7 @@ impl Glyph {
 
 #[derive(Default)]
 struct Atlas {
+    budget: usize,
     glyphs: BTreeMap<String, Glyph>,
     bytes: usize,
 }
@@ -86,8 +87,8 @@ impl Atlas {
         let (w, h) = (run.w, run.h);
         let bytes = (w + 1) * (h + 1) * size_of::<f64>();
         self.bytes += bytes;
-        if self.bytes > 64 * 1024 * 1024 {
-            return fail("text glyph atlas exceeds 64 MiB");
+        if self.bytes > self.budget {
+            return fail("text glyph atlas exceeds the remaining UI memory budget");
         }
         let mut area = vec![];
         if raster {
@@ -713,6 +714,7 @@ impl Weights {
                 None
             } else {
                 let mut alt = Atlas {
+                    budget: main.budget,
                     bytes: main.bytes,
                     ..Default::default()
                 };
@@ -808,6 +810,7 @@ fn layout_block(text: &str, style: &Style, h: f32, width: f32, tracking: f32) ->
 }
 
 impl Typography {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn parse(
         j: &J,
         style: &J,
@@ -816,6 +819,7 @@ impl Typography {
         raster: bool,
         field: &str,
         t0: f64,
+        budget: usize,
     ) -> R<Self> {
         let base = ui::merged(&obj([]), style, "ui.style")?;
         let mut sj = ui::merged(&base, j, field)?;
@@ -910,7 +914,10 @@ impl Typography {
         let h = h as f64;
         let [w, hh] = b.size().map(|v| v as f64 / h);
         let rest = [-w * 0.5, -hh * 0.5, w * 0.5, hh * 0.5];
-        let mut atlas = Atlas::default();
+        let mut atlas = Atlas {
+            budget,
+            ..Default::default()
+        };
         let mut cells: Vec<Cell> = vec![];
         let mut word = 0;
         let mut line = 0;
@@ -1259,13 +1266,23 @@ mod tests {
             raster,
             "ui.layers.0",
             0.,
+            crate::system::mem_budget_bytes(),
         )
     }
     #[test]
     fn spacing_and_path_follow_outgoing_time_keys() -> R<()> {
         let j = r#"{"text":"AB\nCD","tracking":{"keys":[{"t":2,"v":0},{"t":3,"v":0.2}]},"line_height":{"keys":[{"t":2,"v":1},{"t":3,"v":1.5}]},"weight":{"keys":[{"t":2,"v":400},{"t":3,"v":700}]}}"#;
         let spec = parse(j.as_bytes())?;
-        let label = Typography::parse(&spec, &obj([]), 480, 840., false, "ui.layers.0", 2.)?;
+        let label = Typography::parse(
+            &spec,
+            &obj([]),
+            480,
+            840.,
+            false,
+            "ui.layers.0",
+            2.,
+            crate::system::mem_budget_bytes(),
+        )?;
         let half = label.spacing(0.5);
         let v = half.items()?;
         assert!((v[0].f()? - 0.1).abs() < 1e-8);

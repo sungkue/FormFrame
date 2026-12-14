@@ -512,14 +512,12 @@ fn cloud_density(p: [f32; 3], cl: CloudConfig, time: f32, tex: &[u8]) -> f32 {
 
 fn composite_clouds(
     sky: &mut [f32; 3],
-    rd: [f32; 3],
-    sd: [f32; 3],
-    sc: [f32; 3],
+    (origin, rd): ([f32; 3], [f32; 3]),
+    (sd, sc): ([f32; 3], [f32; 3]),
     haze: [f32; 3],
     cos_t: f32,
     cl: CloudConfig,
     time: f32,
-    origin: [f32; 3],
 ) {
     if rd[1].abs() <= 0.006 {
         return;
@@ -578,7 +576,7 @@ fn composite_clouds(
     let min_el = sky_min_el(origin[1]);
     let gy = (((el - min_el) / (std::f32::consts::FRAC_PI_2 - min_el)) * 512.0).floor() + 0.5;
     let fract = |v: f32| v - v.floor();
-    let ign = fract(52.9829189 * fract(0.06711056 * gx + 0.00583715 * gy));
+    let ign = fract(52.982_918 * fract(0.06711056 * gx + 0.00583715 * gy));
     let mut trans = 1.0;
     let mut acc = [0.0; 3];
     for i in 0..28 {
@@ -703,7 +701,7 @@ pub fn render_sky_hdr_cpu(
                 }
             }
             if let Some(cl) = atmo.clouds {
-                composite_clouds(&mut sky, rd, sd, sc, haze_col, cos_t, cl, time, origin);
+                composite_clouds(&mut sky, (origin, rd), (sd, sc), haze_col, cos_t, cl, time);
             }
             *dst = clamp_lum(sky, 14.0);
         }

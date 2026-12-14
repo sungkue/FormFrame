@@ -163,7 +163,7 @@ fn sword_hilt(n: &Names, p: &Params) -> R<Vec<(String, J)>> {
     let pommel_r = p.len("pommel_r", st("2.2cm"))?;
     let guard_h = p.len("guard_h", st("1.2cm"))?;
     let grooves = match p.get("grooves", J::Num(3.0)) {
-        J::Num(x) if x >= 0.0 && x <= 12.0 && x.fract() == 0.0 => x as usize,
+        J::Num(x) if (0.0..=12.0).contains(&x) && x.fract() == 0.0 => x as usize,
         other => {
             return fail_hint(
                 format!(

@@ -581,8 +581,7 @@ mod unix_text {
         out.width = pen;
         out
     }
-    /// The placeholder box of each char (no font is read): ascent one em, descent 0, nothing
-    /// reported missing.
+    /// Placeholder boxes use no font. Report non-space glyphs as missing.
     pub(super) fn lay(text: &str, f: &FontReq, _raster: bool) -> crate::R<Laid> {
         let px = f.px.round().max(1.) as usize;
         let mut buf = [0u8; 4];
@@ -601,7 +600,7 @@ mod unix_text {
             ascent: px as f32,
             descent: 0.,
             weight: f.weight,
-            missing: vec![false; text.chars().count()],
+            missing: text.chars().map(|c| !c.is_whitespace()).collect(),
         })
     }
 }

@@ -130,6 +130,12 @@ struct Lights {
     rim: V,
 }
 
+struct Material {
+    diffuse: [f64; 3],
+    reflectance: [f64; 3],
+    shininess: f64,
+}
+
 fn draw_triangle(
     rgb: &mut [[u8; 3]],
     depth: &mut [f32],
@@ -137,9 +143,7 @@ fn draw_triangle(
     camera: &Camera,
     lights: &Lights,
     tri: [Vertex; 3],
-    base: [f64; 3],
-    metal: f64,
-    shininess: f64,
+    material: &Material,
 ) {
     let p = tri.map(|v| camera.project(v, size));
     let area = edge(p[0], p[1], p[2]);
@@ -161,12 +165,7 @@ fn draw_triangle(
     let inv_area = 1.0 / area;
     let warm = [1., 0.98, 0.94];
     let cool = [0.82, 0.90, 1.];
-    let refl = [
-        0.04 * (1. - metal) + base[0] * metal,
-        0.04 * (1. - metal) + base[1] * metal,
-        0.04 * (1. - metal) + base[2] * metal,
-    ];
-    let diff_scale = 1. - metal * 0.65;
+    let shininess = material.shininess;
 
     for y in min_y..=max_y {
         let py = y as f64 + 0.5;
@@ -205,10 +204,9 @@ fn draw_triangle(
             let spec = n.dot((lights.key + view).unit()).max(0.).powf(shininess) * diffuse_key
                 + n.dot((lights.fill + view).unit()).max(0.).powf(shininess) * diffuse_fill;
             rgb[idx] = std::array::from_fn(|c| {
-                let diffuse = base[c]
-                    * diff_scale
+                let diffuse = material.diffuse[c]
                     * (ambient + diffuse_key * warm[c] + diffuse_fill * cool[c] + rim_light);
-                linear_to_srgb(diffuse + spec * refl[c])
+                linear_to_srgb(diffuse + spec * material.reflectance[c])
             });
             depth[idx] = z as f32;
         }
@@ -244,7 +242,11 @@ fn render_view(items: &[PreviewMesh<'_>], bounds: Aabb, yaw: f64, pitch: f64, q:
         } else {
             0.5
         };
-        let shininess = 2f64.powf(10. * (1. - rough));
+        let material = Material {
+            diffuse: base.map(|c| c * (1. - metal * 0.65)),
+            reflectance: base.map(|c| 0.04 * (1. - metal) + c * metal),
+            shininess: 2f64.powf(10. * (1. - rough)),
+        };
         for indices in &item.mesh.tris {
             let [a, b, c] = indices.map(|i| i as usize);
             let (Some(&pa), Some(&pb), Some(&pc)) = (
@@ -291,9 +293,7 @@ fn render_view(items: &[PreviewMesh<'_>], bounds: Aabb, yaw: f64, pitch: f64, q:
                     &camera,
                     &lights,
                     [poly[0], poly[i], poly[i + 1]],
-                    base,
-                    metal,
-                    shininess,
+                    &material,
                 );
             }
         }
@@ -360,7 +360,15 @@ pub(super) fn render_quad_preview_opts(
     canvas_size: usize,
     overwrite: bool,
 ) -> R<()> {
-    let size = canvas_size.clamp(384, 1536) & !1;
+    let size = canvas_size.max(384) & !1;
+    // Four supersampled RGB/depth views plus canvas, reduced views and PNG encoding.
+    let pixels = size.saturating_mul(size);
+    if pixels > crate::system::mem_budget_bytes() / 40 {
+        return crate::fail_hint(
+            "preview exceeds working-memory budget",
+            "reduce preview_size or raise --mem-mb",
+        );
+    }
     let q = size / 2;
     let mut canvas = Image::new(size, size);
     let bounds = Aabb::from_points(
@@ -424,7 +432,7 @@ pub(super) fn render_quad_preview_opts(
             (0, q, bounds, 88., 5., "SIDE"),
             (q, q, detail, yaw, pitch, detail_label),
         ];
-        let rendered: Vec<Image> = crate::parallel::collect(4, 2 << 20, |idx| {
+        let rendered: Vec<Image> = crate::parallel::collect(4, pixels * 8, |idx| {
             let (_, _, b, yw, pt, _) = views[idx];
             Ok(render_view(items, b, yw, pt, q))
         })?;

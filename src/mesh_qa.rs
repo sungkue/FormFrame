@@ -879,7 +879,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         let o1 = (axis_idx + 1) % 3;
         let o2 = (axis_idx + 2) % 3;
-        let mut radii = vec![None::<f64>; BINS];
+        let mut radii = [None::<f64>; BINS];
         let tris_mi = &m.meshes[mi].triangles;
         if tris_mi.len() >= 4 {
             // Exact triangle-edge plane cross-sections prevent uneven vertex spacing from biasing radial max
@@ -892,7 +892,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     }
                 }
             }
-            for b in 0..BINS {
+            for (b, radius) in radii.iter_mut().enumerate() {
                 let x_b = lo[axis_idx] + axis_len * ((b as f64 + 0.5) / BINS as f64);
                 let mut ring = Vec::new();
                 for &(p0, p1) in &edges_mi {
@@ -916,13 +916,13 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                         .iter()
                         .map(|p| (p[0] - c1).hypot(p[1] - c2))
                         .fold(0.0, f64::max);
-                    radii[b] = Some(r_max);
+                    *radius = Some(r_max);
                 }
             }
         } else {
-            let mut sum_o1 = vec![0.0; BINS];
-            let mut sum_o2 = vec![0.0; BINS];
-            let mut counts = vec![0usize; BINS];
+            let mut sum_o1 = [0.0; BINS];
+            let mut sum_o2 = [0.0; BINS];
+            let mut counts = [0usize; BINS];
             let mut bin_pts: Vec<Vec<[f64; 3]>> = vec![Vec::new(); BINS];
             for &p in pts {
                 let a = p.a();

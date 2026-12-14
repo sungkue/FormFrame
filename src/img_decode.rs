@@ -61,22 +61,38 @@ pub fn probe_image_header(bytes: &[u8]) -> Option<(&'static str, usize, usize)> 
 }
 
 pub fn decode_image_rgba(bytes: &[u8], limit: usize) -> R<Option<DecodedImage>> {
-    let decoded = if bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg_rgba(bytes)?
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png_rgba(bytes)?
-    } else {
+    let Some(decoded) = decode_image_rgba_budget(bytes, usize::MAX)? else {
         return Ok(None);
     };
     let (w, h, rgba) = downscale_rgba(decoded.w, decoded.h, decoded.rgba, limit);
     Ok(Some(DecodedImage { w, h, rgba }))
 }
 
-pub fn downscale_rgba(w: usize, h: usize, rgba: Vec<u8>, limit: usize) -> (usize, usize, Vec<u8>) {
-    if limit == 0 || (w <= limit && h <= limit) {
-        return (w, h, rgba);
+pub(crate) fn decode_image_rgba_budget(bytes: &[u8], budget: usize) -> R<Option<DecodedImage>> {
+    let decoded = if bytes.starts_with(&[0xFF, 0xD8]) {
+        decode_jpeg_rgba_budget(bytes, budget)?
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png_rgba_budget(bytes, budget)?
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(decoded))
+}
+
+pub(crate) fn check_working_bytes(w: usize, h: usize, need: usize, budget: usize) -> R<()> {
+    if need > budget {
+        return fail(&format!(
+            "texture {w}x{h} px needs {need} bytes, exceeds working-memory budget of {budget} bytes"
+        ));
     }
-    let (nw, nh) = if w >= h {
+    Ok(())
+}
+
+pub(crate) fn scaled_dimensions(w: usize, h: usize, limit: usize) -> (usize, usize) {
+    if limit == 0 || (w <= limit && h <= limit) {
+        return (w, h);
+    }
+    if w >= h {
         (
             limit,
             ((h as f64 * limit as f64) / w as f64).round().max(1.0) as usize,
@@ -86,7 +102,14 @@ pub fn downscale_rgba(w: usize, h: usize, rgba: Vec<u8>, limit: usize) -> (usize
             ((w as f64 * limit as f64) / h as f64).round().max(1.0) as usize,
             limit,
         )
-    };
+    }
+}
+
+pub fn downscale_rgba(w: usize, h: usize, rgba: Vec<u8>, limit: usize) -> (usize, usize, Vec<u8>) {
+    let (nw, nh) = scaled_dimensions(w, h, limit);
+    if (nw, nh) == (w, h) {
+        return (w, h, rgba);
+    }
     let mut out = vec![0u8; nw * nh * 4];
     for y in 0..nh {
         let sy = (y as f64 + 0.5) * (h as f64 / nh as f64) - 0.5;
@@ -443,9 +466,14 @@ fn unfilter_png(raw: &[u8], row_bytes: usize, h: usize, bpp: usize) -> R<Vec<u8>
 }
 
 pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
+    decode_png_rgba_budget(bytes, usize::MAX)
+}
+
+fn decode_png_rgba_budget(bytes: &[u8], budget: usize) -> R<DecodedImage> {
     if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return fail("invalid PNG signature");
     }
+    let (_, iw, ih) = probe_image_header(bytes).ok_or("invalid PNG dimensions")?;
     let mut pos = 8usize;
     let mut w = 0usize;
     let mut h = 0usize;
@@ -469,7 +497,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
         let _ = expected_crc;
         match kind {
             b"IHDR" => {
-                if len != 13 {
+                if len != 13 || seen_ihdr {
                     return fail("invalid PNG IHDR");
                 }
                 w = u32::from_be_bytes(payload[0..4].try_into()?) as usize;
@@ -483,18 +511,26 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
                 seen_ihdr = true;
             }
             b"PLTE" => {
-                if len % 3 != 0 {
+                let (colors, remainder) = payload.as_chunks::<3>();
+                if !remainder.is_empty() || colors.len() > 256 {
                     return fail("invalid PNG PLTE");
                 }
-                plte = payload
-                    .chunks_exact(3)
-                    .map(|c| [c[0], c[1], c[2]])
-                    .collect();
+                plte = colors.to_vec();
             }
             b"tRNS" => {
+                if payload.len() > 256 {
+                    return fail("invalid PNG tRNS");
+                }
                 trns = payload.to_vec();
             }
-            b"IDAT" => idat.extend_from_slice(payload),
+            b"IDAT" => {
+                let new_len = idat.len().saturating_add(payload.len());
+                if new_len > idat.capacity() {
+                    let new_cap = new_len.max(idat.capacity().saturating_mul(2)).max(8);
+                    check_working_bytes(iw, ih, idat.capacity().saturating_add(new_cap), budget)?;
+                }
+                idat.extend_from_slice(payload);
+            }
             b"IEND" => break,
             _ => {}
         }
@@ -516,7 +552,13 @@ pub fn decode_png_rgba(bytes: &[u8]) -> R<DecodedImage> {
     }
     let bits_per_px = channels * bit_depth as usize;
     let bpp = bits_per_px.div_ceil(8);
-    let max_raw = h.saturating_mul(w.saturating_mul(bits_per_px).div_ceil(8) + 1) + 1024;
+    let row_bytes = (w * bits_per_px).div_ceil(8);
+    let max_raw = h * (row_bytes + 1) + 1024;
+    // The inflater can grow its buffer, then scanline reconstruction also holds RGBA output.
+    let working = idat
+        .capacity()
+        .saturating_add(max_raw * 2 + h * row_bytes + w * h * 4);
+    check_working_bytes(w, h, working, budget)?;
     let raw = inflate_zlib(&idat, max_raw)?;
     let mut rgba = vec![255u8; w * h * 4];
 
@@ -872,8 +914,8 @@ struct JpegComp {
 fn idct_8x8(block: &[i32; 64], qt: &[u16; 64], out: &mut [u8; 64]) {
     let mut ws = [0f32; 64];
     const C1: f32 = 0.98078528;
-    const C2: f32 = 0.92387953;
-    const C3: f32 = 0.83146961;
+    const C2: f32 = 0.923_879_5;
+    const C3: f32 = 0.831_469_6;
     const C4: f32 = std::f32::consts::FRAC_1_SQRT_2;
     const C5: f32 = 0.55557023;
     const C6: f32 = 0.38268343;
@@ -957,6 +999,10 @@ fn idct_8x8(block: &[i32; 64], qt: &[u16; 64], out: &mut [u8; 64]) {
 }
 
 pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
+    decode_jpeg_rgba_budget(bytes, usize::MAX)
+}
+
+fn decode_jpeg_rgba_budget(bytes: &[u8], budget: usize) -> R<DecodedImage> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return fail("invalid JPEG SOI");
     }
@@ -1077,7 +1123,7 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                     adobe_transform = Some(seg[11]);
                 }
             }
-            0xC0 | 0xC1 | 0xC2 => {
+            0xC0..=0xC2 => {
                 // SOF0 / SOF1 / SOF2
                 if seg.len() < 6 {
                     return fail("truncated JPEG SOF");
@@ -1121,6 +1167,10 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                 }
                 let mcu_w = w.div_ceil(max_h * 8);
                 let mcu_h = h.div_ceil(max_v * 8);
+                // Coefficients (64 i32s) and the reconstructed plane (64 bytes) share the peak.
+                let blocks: usize = comps.iter().map(|c| mcu_w * c.h * mcu_h * c.v).sum();
+                let working = blocks.saturating_mul(320).saturating_add(w * h * 4);
+                check_working_bytes(w, h, working, budget)?;
                 for c in &mut comps {
                     c.blocks_w = mcu_w * c.h;
                     c.blocks_h = mcu_h * c.v;
@@ -1154,8 +1204,8 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                 let ss = seg[1 + ns * 2] as usize;
                 let se = seg[2 + ns * 2] as usize;
                 let ah_al = seg[3 + ns * 2];
-                let ah = (ah_al >> 4) as u8;
-                let al = (ah_al & 0x0F) as u8;
+                let ah = ah_al >> 4;
+                let al = ah_al & 0x0F;
                 let mut br = JpegBitReader::new(bytes, pos);
                 for c in &mut comps {
                     c.dc_pred = 0;
@@ -1169,7 +1219,7 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                         for mx in 0..mcu_w {
                             if restart_interval > 0
                                 && mcu_idx > 0
-                                && mcu_idx % restart_interval == 0
+                                && mcu_idx.is_multiple_of(restart_interval)
                             {
                                 br.consume_rst_if_needed()?;
                                 for c in &mut comps {
@@ -1225,7 +1275,7 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                         for mx in 0..mcu_w {
                             if restart_interval > 0
                                 && mcu_idx > 0
-                                && mcu_idx % restart_interval == 0
+                                && mcu_idx.is_multiple_of(restart_interval)
                             {
                                 br.consume_rst_if_needed()?;
                                 for c in &mut comps {
@@ -1273,7 +1323,10 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> R<DecodedImage> {
                     let m1 = (-1i32) << al;
                     for by in 0..blocks_y {
                         for bx in 0..blocks_x {
-                            if restart_interval > 0 && b_cnt > 0 && b_cnt % restart_interval == 0 {
+                            if restart_interval > 0
+                                && b_cnt > 0
+                                && b_cnt.is_multiple_of(restart_interval)
+                            {
                                 br.consume_rst_if_needed()?;
                                 eobrun = 0;
                             }

@@ -1,5 +1,5 @@
 use super::publish::RealizedPart;
-use super::types::{Aabb, LayoutPlan, RawMesh, ShapeSpec, Spec};
+use super::types::{Aabb, LayoutPlan, RawMesh, Spec};
 use crate::mesh_bvh::FlatBvh;
 use crate::{J, V, arr, num, obj, st};
 use std::collections::{BTreeMap, BTreeSet};
@@ -280,7 +280,11 @@ fn point_key(p: V) -> PointKey {
 }
 
 /// Zero-tree-allocation edge topology check using flat `Vec` + `sort_unstable`.
-fn edge_counts(mesh: &RawMesh) -> (usize, usize) {
+fn edge_counts(mesh: &RawMesh) -> Option<(usize, usize)> {
+    if mesh.tris.len() > crate::system::mem_budget_bytes() / (3 * size_of::<(PointKey, PointKey)>())
+    {
+        return None;
+    }
     let n_pos = mesh.pos.len();
     let mut raw_edges = Vec::with_capacity(mesh.tris.len() * 3);
     for &[i0, i1, i2] in &mesh.tris {
@@ -314,7 +318,7 @@ fn edge_counts(mesh: &RawMesh) -> (usize, usize) {
         }
         idx = end;
     }
-    (open, nm)
+    Some((open, nm))
 }
 
 struct FastSurface<'a> {
@@ -363,7 +367,7 @@ fn near(a: Aabb, b: Aabb) -> bool {
         && a.max.2 + 0.02 >= b.min.2 - 0.02
 }
 
-pub fn analyze_model(spec: &Spec, plan: &LayoutPlan, realized: &[RealizedPart]) -> J {
+pub fn analyze_model(_spec: &Spec, plan: &LayoutPlan, realized: &[RealizedPart]) -> J {
     let mut parts: Vec<&RealizedPart> = realized.iter().filter(|p| !p.mesh.is_empty()).collect();
     parts.sort_by(|a, b| a.name.cmp(&b.name));
     let boxes: Vec<Aabb> = parts.iter().map(|p| p.mesh.aabb().unwrap()).collect();
@@ -373,13 +377,7 @@ pub fn analyze_model(spec: &Spec, plan: &LayoutPlan, realized: &[RealizedPart]) 
     let mut facts = BTreeMap::new();
     for (part, &bb) in parts.iter().zip(&boxes) {
         let tris = part.mesh.tris.len();
-        let is_sdf_or_pat = spec.parts.get(&part.name).is_some_and(|ps| {
-            matches!(
-                ps.shape,
-                ShapeSpec::Skin { .. } | ShapeSpec::Shell { .. } | ShapeSpec::Pattern { .. }
-            )
-        });
-        let edges = (!is_sdf_or_pat && tris <= 8_000).then(|| edge_counts(&part.mesh));
+        let edges = edge_counts(&part.mesh);
         facts.insert(
             part.name.clone(),
             obj([
@@ -520,16 +518,21 @@ pub fn compact_alerts(realized: &[RealizedPart]) -> Option<J> {
     let mut alert_map = BTreeMap::new();
     let mut open_map = BTreeMap::new();
     let mut nm_map = BTreeMap::new();
+    let mut unchecked = Vec::new();
     for p in &parts {
-        if p.mesh.tris.len() <= 12_000 {
-            let (op, nm) = edge_counts(&p.mesh);
+        if let Some((op, nm)) = edge_counts(&p.mesh) {
             if op > 0 {
                 open_map.insert(p.name.clone(), num(op));
             }
             if nm > 0 {
                 nm_map.insert(p.name.clone(), num(nm));
             }
+        } else {
+            unchecked.push(st(&p.name));
         }
+    }
+    if !unchecked.is_empty() {
+        alert_map.insert("edge_checks_over_budget".to_owned(), arr(unchecked));
     }
     if !open_map.is_empty() {
         alert_map.insert("open_edge_parts".to_owned(), J::Obj(open_map));

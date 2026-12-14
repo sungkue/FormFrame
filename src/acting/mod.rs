@@ -831,13 +831,13 @@ fn parse_entries<'a>(list: &'a [J], stage: &Stage, specs: &[&J]) -> R<Vec<Entry<
             J::Null => None,
             v => Some(stage.actor(v.s()?, &format!("{f}.prop"))?),
         };
-        if verb == Verb::Approach {
-            if let Some(&a) = who.iter().find(|&&a| specs[a]["locomotion"] != J::Null) {
-                return fail(&format!(
-                    "{f}: actor {} has locomotion; approach would replace it",
-                    stage.labels[a]
-                ));
-            }
+        if verb == Verb::Approach
+            && let Some(&a) = who.iter().find(|&&a| specs[a]["locomotion"] != J::Null)
+        {
+            return fail(&format!(
+                "{f}: actor {} has locomotion; approach would replace it",
+                stage.labels[a]
+            ));
         }
         out.push(Entry {
             k,

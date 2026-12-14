@@ -277,10 +277,17 @@ impl Surface {
         ancestors: &[&Self],
         img: &Image,
         hist: &mut [super::super::Hist; 2],
+        mut underlay: Option<&mut Vec<[u8; 3]>>,
     ) -> (usize, f64, Rect) {
+        if let Some(values) = &mut underlay {
+            values.resize(self.p.len(), [0; 3]);
+        }
         let mut count = 0;
         let mut area = 0.;
         let mut bx = EMPTY;
+        let mut last = None;
+        let mut ratios = [0.; 2];
+        let mut dst = [0; 3];
         for (i, p) in self.p.iter().enumerate() {
             if p[3] < 0.5 / 255. {
                 continue;
@@ -308,12 +315,24 @@ impl Surface {
                     under[c] += remain * behind[c];
                 }
             }
-            let dst: [u8; 3] = std::array::from_fn(|c| {
-                (under[c] * 255. + bg[c] as f32 * (1. - under[3])).round() as u8
-            });
-            let fill = p.map(|v| (v * 255.).round() as u8);
-            hist[0].add(super::super::paint::ratio(fill, &dst));
-            hist[1].add(super::super::paint::ratio(fill, bg));
+            // Reuse contrast across flat fills, keeping every sample in order.
+            let colors = (*p, under, bg);
+            if last != Some(colors) {
+                dst = std::array::from_fn(|c| {
+                    (under[c] * 255. + bg[c] as f32 * (1. - under[3])).round() as u8
+                });
+                let fill = p.map(|v| (v * 255.).round() as u8);
+                ratios = [
+                    super::super::paint::ratio(fill, &dst),
+                    super::super::paint::ratio(fill, bg),
+                ];
+                last = Some(colors);
+            }
+            if let Some(values) = &mut underlay {
+                values[i] = dst;
+            }
+            hist[0].add(ratios[0]);
+            hist[1].add(ratios[1]);
         }
         (count, area, bx)
     }
@@ -399,6 +418,42 @@ fn blend(d: &mut Pixel, s: Pixel, mode: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contrast_counts_survive_more_than_four_billion_opaque_pixels() {
+        let mut hist = Hist::default();
+        hist.add(3.);
+        for _ in 0..32 {
+            hist.merge(&hist.clone());
+        }
+        assert_eq!(hist.p10(), Some(3.));
+    }
+
+    #[test]
+    fn contrast_tracks_changes_in_fill_underlay_and_picture() {
+        let layer = || Surface::new([0., 0., 10., 1.], 10, 1);
+        let mut ink = layer();
+        ink.p.fill([1.; 4]);
+        let mut base = layer();
+        base.p.fill([0., 0., 0., 1.]);
+        let mut image = Image::new(10, 1);
+        image.rgb.fill(0);
+        let measure = |s: &Surface, b: &Surface, img: &Image| {
+            let mut hist = [Hist::default(), Hist::default()];
+            let (count, area, _) = s.measure(b, &[], img, &mut hist, None);
+            assert_eq!((count, area), (10, 10.));
+            hist.map(|h| h.p10().unwrap())
+        };
+        let high = super::super::super::paint::ratio([255; 4], &[0; 3]) as f64;
+        assert_eq!(measure(&ink, &base, &image), [high, high]);
+        image.put(9, 0, [255; 3]);
+        assert_eq!(measure(&ink, &base, &image), [high, 1.]);
+        base.p[9] = [1.; 4];
+        assert_eq!(measure(&ink, &base, &image), [1., 1.]);
+        ink.p[9] = [0., 0., 0., 1.];
+        assert_eq!(measure(&ink, &base, &image), [high, high]);
+    }
+
     #[test]
     fn premultiplied_blends_and_mattes() {
         let mut p = [0.25, 0.25, 0.25, 0.5];

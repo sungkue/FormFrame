@@ -149,7 +149,7 @@ pub(crate) struct BodyPass {
 
 impl BodyPass {
     /// Result row; times are `t0` + solve time (the actor or clip time the solve runs on).
-    pub(crate) fn to_json(&self, body: usize, t0: f64) -> J {
+    pub(crate) fn to_json(self, body: usize, t0: f64) -> J {
         obj([
             ("body", num(body)),
             ("radius_m", J::Num(self.radius)),

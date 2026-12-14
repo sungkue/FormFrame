@@ -239,11 +239,7 @@ pub fn bands<T: Send>(out: &mut [T], width: usize, visit: &(dyn Fn(usize, &mut [
 
 fn lane_budget(count: usize, workspace: usize) -> (usize, usize) {
     let threads = system::threads();
-    let budget = if threads <= 2 {
-        (36_000_000usize.saturating_mul(threads)).clamp(72_000_000, 288_000_000)
-    } else {
-        system::mem_budget_bytes().max(64_000_000usize.saturating_mul(threads))
-    };
+    let budget = system::mem_budget_bytes();
     (
         budget,
         count.min(threads).min((budget / workspace.max(1)).max(1)),
@@ -319,6 +315,16 @@ mod tests {
             out.status.success() && stdout.contains("1 passed"),
             "{stdout}{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn parallel_lanes_use_the_configured_work_budget() {
+        let budget = system::mem_budget_bytes();
+        assert_eq!(lane_budget(8, budget), (budget, 1));
+        assert_eq!(
+            lane_budget(8, budget / 2),
+            (budget, 2.min(system::threads()))
         );
     }
 

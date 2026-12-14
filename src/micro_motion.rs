@@ -426,12 +426,12 @@ fn wrap(deg: f64) -> f64 {
     (deg + 180.).rem_euclid(360.) - 180.
 }
 
+type AimRow = (usize, [f64; 2], [f64; 2], [bool; 2]);
+
 /// Spans of frames whose achieved aim is more than 0.5 deg off the wanted one, with the values of
 /// each span's worst frame; rows are (frame, wanted, achieved, [yaw, pitch] limited) in frame order.
-pub(crate) fn off_spans(rows: &[(usize, [f64; 2], [f64; 2], [bool; 2])]) -> Option<J> {
-    let off = |r: &(usize, [f64; 2], [f64; 2], [bool; 2])| {
-        wrap(r.1[0] - r.2[0]).abs().max((r.1[1] - r.2[1]).abs())
-    };
+pub(crate) fn off_spans(rows: &[AimRow]) -> Option<J> {
+    let off = |r: &AimRow| wrap(r.1[0] - r.2[0]).abs().max((r.1[1] - r.2[1]).abs());
     let tenth = |x: f64| J::Num((x * 10.).round() / 10.);
     let mut cols: [Vec<J>; 9] = Default::default();
     for span in rows.chunk_by(|x, y| (off(x) > 0.5) == (off(y) > 0.5)) {
@@ -440,7 +440,7 @@ pub(crate) fn off_spans(rows: &[(usize, [f64; 2], [f64; 2], [bool; 2])]) -> Opti
         }
         let worst = span
             .iter()
-            .max_by(|x, y| off(*x).total_cmp(&off(*y)))
+            .max_by(|x, y| off(x).total_cmp(&off(y)))
             .unwrap();
         let limited = |k: usize| num(span.iter().filter(|r| r.3[k]).count());
         let values = [

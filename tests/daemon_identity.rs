@@ -1,4 +1,4 @@
-//! Unnamed daemons are bound to one executable build, and the shot gate keeps its state in the client's
+//! Compatible clients share one daemon, and the shot gate keeps its state in the client's
 //! `FORMFRAME_AUTOTUNE_DIR` even when the render runs in the daemon.
 mod common;
 
@@ -10,11 +10,21 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-/// Every child sees the default pipe (no name, no test namespace) and a private temp folder.
+/// One isolated endpoint per test, independent of client path, temp folder and pipe alias.
 fn cmd(exe: &Path, temp: &Path) -> Command {
     let mut c = Command::new(exe);
     c.env_remove("FORMFRAME_PIPE")
-        .env_remove("FORMFRAME_TEST_NAMESPACE")
+        .env(
+            "FORMFRAME_TEST_NAMESPACE",
+            format!(
+                "{:016x}{:016x}",
+                std::process::id(),
+                u64::from(
+                    temp.file_name().unwrap() == "client-tmp"
+                        || temp.file_name().unwrap() == "daemon-tmp"
+                )
+            ),
+        )
         .env_remove("FORMFRAME_AUTOTUNE_DIR")
         .env_remove("FORMFRAME_AUTOTUNE")
         .env("FORMFRAME_RENDERER", "cpu")
@@ -87,7 +97,7 @@ fn submit(exe: &Path, temp: &Path, args: &[&str], job: &str) -> Result<u32, Stri
 const PING: &str = r#"{"op":"job-list"}"#;
 
 #[test]
-fn unnamed_daemon_answers_only_its_own_build() {
+fn concurrent_aliases_and_copies_share_one_daemon() {
     let (a, b, temp) = (
         TempDir::new("ident_a"),
         TempDir::new("ident_b"),
@@ -104,37 +114,83 @@ fn unnamed_daemon_answers_only_its_own_build() {
         let shouted = PathBuf::from(exe_a.to_string_lossy().to_uppercase());
         assert_eq!(submit(&shouted, tmp, &[], PING), Ok(pid));
     }
-    let other =
-        submit(&exe_b, tmp, &[], PING).expect_err("a copy elsewhere must not reach A's daemon");
-    assert!(
-        other.contains("start formframe serve or use --auto-start"),
-        "{other}"
+    std::thread::scope(|scope| {
+        for i in 0..12 {
+            let exe = &exe_b;
+            scope.spawn(move || {
+                let alias = format!("agent-{i}");
+                if i % 3 == 0 {
+                    let mut client = cmd(exe, tmp)
+                        .args(["stream", "--pipe", &alias, "--threads", "3"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    writeln!(
+                        client.stdin.take().unwrap(),
+                        r#"{{"jobs":[{PING},{PING}]}}"#
+                    )
+                    .unwrap();
+                    let out = client.wait_with_output().unwrap();
+                    assert!(out.status.success());
+                    let rows = parse_json(&String::from_utf8(out.stdout).unwrap());
+                    let rows = rows.get("rows").as_arr();
+                    assert_eq!(rows.len(), 2);
+                    for row in rows {
+                        assert_eq!(row.get("metrics").get("server_pid").as_f64() as u32, pid);
+                    }
+                } else {
+                    let flag = if i % 3 == 1 {
+                        "--standalone"
+                    } else {
+                        "--auto-start"
+                    };
+                    assert_eq!(submit(exe, tmp, &["--pipe", &alias, flag], PING), Ok(pid));
+                }
+            });
+        }
+    });
+    // A shared daemon outlives its clients, so EOF must explicitly drain this stream's jobs.
+    for mode in ["stream", "submit"] {
+        let mut command = cmd(&exe_b, tmp);
+        command.current_dir(tmp).arg(mode).arg("--json");
+        if mode == "submit" {
+            command.args(["--standalone", "-"]);
+        }
+        let mut client = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(client.stdin.take().unwrap(),
+            r#"{{"op":"sound","async":true,"duration_s":1,"layers":[{{"id":"cue","preset":"impact"}}],"output":"{mode}.wav"}}"#
+        ).unwrap();
+        let out = client.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{text}");
+        let reply = parse_json(&text);
+        let row = if mode == "stream" {
+            &reply.get("rows").as_arr()[0]
+        } else {
+            &reply
+        };
+        assert_eq!(row.get("metrics").get("server_pid").as_f64() as u32, pid);
+        assert!(tmp.join(format!("{mode}.wav")).is_file(), "{text}");
+    }
+    let mut other = Daemon(
+        cmd(&exe_b, tmp)
+            .args(["serve", "--pipe", "other"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
     );
-
-    // Rebuilt in place: same path, new mtime. A running image can be renamed but not overwritten on Windows.
-    let old = a.path().join("previous.bin");
-    fs::rename(&exe_a, &old).unwrap();
-    fs::copy(&old, &exe_a).unwrap();
-    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-    fs::File::options()
-        .write(true)
-        .open(&exe_a)
-        .unwrap()
-        .set_modified(later)
+    let mut first = String::new();
+    BufReader::new(other.0.stderr.take().unwrap())
+        .read_line(&mut first)
         .unwrap();
-    assert!(
-        submit(&exe_a, tmp, &[], PING).is_err(),
-        "a rebuilt executable must not reach the old daemon"
-    );
-    drop(daemon);
-
-    // An explicit name is shared on purpose, across builds.
-    let name = format!("ident-{}", std::process::id());
-    let named = serve(&exe_a, tmp, &["--pipe", &name]);
-    assert_eq!(
-        submit(&exe_b, tmp, &["--pipe", &name], PING),
-        Ok(named.0.id())
-    );
+    assert!(!first.starts_with("ready "), "second daemon started");
+    assert!(!other.0.wait().unwrap().success());
+    assert_eq!(submit(&exe_b, tmp, &[], PING), Ok(pid));
 }
 
 #[test]
@@ -186,7 +242,14 @@ fn client_autotune_dir_holds_the_gate_state_of_daemon_renders() {
         .to_owned();
 
     let tune = work.path().join("tune");
-    assert!(Path::new(&sheet).starts_with(&tune), "{sheet}");
+    // macOS exposes the same temporary directory as both /var and /private/var.
+    assert!(
+        Path::new(&sheet)
+            .canonicalize()
+            .unwrap()
+            .starts_with(tune.canonicalize().unwrap()),
+        "{sheet}"
+    );
     let shard = fs::read_dir(tune.join("explore"))
         .unwrap()
         .flatten()

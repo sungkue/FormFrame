@@ -1,17 +1,21 @@
 use super::report::Table;
 use super::*;
 
+pub(super) const MAX_LAYER_FRAMES: usize = 65_536;
+const MAX_PALETTES: usize = 8192;
+
 #[derive(Default)]
 pub(super) struct Sampling {
     pub(super) ids: Vec<usize>,
     start: Option<usize>,
     stride: Option<usize>,
+    pub(super) all: bool,
     frames: BTreeSet<usize>,
 }
 impl Sampling {
     pub(super) fn parse(j: &J, g: &Graph) -> R<Self> {
         if *j != J::Null {
-            check(j, "layers start_frame stride_frames frames")?
+            check(j, "layers start_frame stride_frames frames all")?
         }
         let mut ids = vec![];
         for n in j["layers"].list()? {
@@ -21,29 +25,29 @@ impl Sampling {
                 .iter()
                 .enumerate()
                 .filter(|(_, l)| !name.is_empty() && (l.id == name || l.name == name));
-            let (i, l) = it
+            let (i, _) = it
                 .next()
                 .ok_or_else(|| format!("ui.measure.layers: unknown '{name}'"))?;
-            if it.next().is_some() || ids.contains(&i) || l.source {
+            if it.next().is_some() || ids.contains(&i) || g.map_only[i] {
                 return fail(&format!(
                     "ui.measure.layers: ambiguous, repeated or map-only '{name}'"
                 ));
             }
             ids.push(i);
         }
-        if ids.len() > 16 {
-            return fail("ui.measure.layers: at most 16");
-        }
-        if ids.is_empty() {
+        if ids.is_empty()
+            && ["kinematics", "effects", "exposure", "palette"]
+                .iter()
+                .any(|r| g.reports.contains(*r))
+        {
             ids = g
                 .nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, l)| {
-                    !l.expanded && !l.source && (!l.name.is_empty() || l.kind == "text")
+                .filter(|(i, l)| {
+                    !l.expanded && !g.map_only[*i] && (!l.name.is_empty() || l.kind == "text")
                 })
                 .map(|(i, _)| i)
-                .take(16)
                 .collect();
             if ids.is_empty() {
                 ids = g
@@ -51,7 +55,6 @@ impl Sampling {
                     .iter()
                     .copied()
                     .filter(|&i| !g.nodes[i].source)
-                    .take(16)
                     .collect()
             }
         }
@@ -70,16 +73,16 @@ impl Sampling {
         } else {
             Some(j["stride_frames"].u()?)
         };
-        if stride == Some(0)
-            || frames.len() > 256
-            || (!frames.is_empty() && (start.is_some() || stride.is_some()))
-        {
-            return fail(
-                "ui.measure: specify up to 256 frames or start_frame and positive stride_frames",
-            );
+        let all = j["all"] == J::Bool(true);
+        if all && (!frames.is_empty() || stride.is_some() || start.is_some()) {
+            return fail("ui.measure.all replaces frames, start_frame and stride_frames");
+        }
+        if stride == Some(0) || (!frames.is_empty() && (start.is_some() || stride.is_some())) {
+            return fail("ui.measure: specify frames or start_frame and positive stride_frames");
         }
         Ok(Self {
             ids,
+            all,
             start,
             stride,
             frames,
@@ -87,42 +90,49 @@ impl Sampling {
     }
     pub(super) fn bytes_per_pixel(&self, g: &Graph) -> usize {
         if g.reports.contains("exposure") {
-            4 * (self.ids.len() + 1)
+            7 * self.ids.len() + 4
         } else {
             0
         }
     }
     fn range(&self, g: &Graph) -> (usize, usize) {
-        let start = self.start.unwrap_or(g.start).max(g.start);
-        let rows_per_frame = if ["exposure", "effects", "kinematics"]
-            .iter()
-            .any(|s| g.reports.contains(*s))
-        {
-            self.ids.len().max(1)
-        } else {
+        let origin = self.start.unwrap_or(g.start);
+        let start = origin.max(g.start);
+        let mut max_frames = MAX_LAYER_FRAMES / self.ids.len().max(1);
+        if g.reports.contains("palette") {
+            max_frames = max_frames.min(MAX_PALETTES);
+        }
+        let stride = if self.all {
             1
+        } else {
+            self.stride.unwrap_or_else(|| {
+                (g.end + 1)
+                    .saturating_sub(start)
+                    .div_ceil(max_frames.max(1))
+                    .max(1)
+            })
         };
-        let stride = self.stride.unwrap_or_else(|| {
-            (g.end + 1)
-                .saturating_sub(start)
-                .div_ceil(256 / rows_per_frame)
-                .max(1)
-        });
-        (start, stride)
+        let first = if self.stride.is_some() && origin < start {
+            let skipped = (start - origin).div_ceil(stride);
+            origin.saturating_add(skipped.saturating_mul(stride))
+        } else {
+            start
+        };
+        (first, stride)
     }
     fn includes(&self, g: &Graph, f: usize) -> bool {
         if !self.frames.is_empty() {
             return self.frames.contains(&f);
         }
         let (start, stride) = self.range(g);
-        f >= start && (f - start).is_multiple_of(stride) && (f - start) / stride < 256
+        f >= start && f <= g.end && (f - start).is_multiple_of(stride)
     }
     fn selected(&self, g: &Graph) -> Vec<usize> {
         if !self.frames.is_empty() {
             return self.frames.range(g.start..=g.end).copied().collect();
         }
         let (start, stride) = self.range(g);
-        (start..=g.end).step_by(stride).take(256).collect()
+        (start..=g.end).step_by(stride).collect()
     }
 }
 
@@ -169,7 +179,7 @@ impl Alpha {
 struct Ink {
     i: usize,
     src: f64,
-    contrast: Option<f64>,
+    underlay: Vec<[u8; 3]>,
     visible: Alpha,
     blockers: Vec<J>,
     extra: usize,
@@ -224,7 +234,7 @@ impl Frames {
         i: usize,
         s: &Surface,
         combine: &str,
-        p: Option<&Pixels>,
+        underlay: Vec<[u8; 3]>,
     ) {
         if !self.active() || !g.reports.contains("exposure") {
             return;
@@ -277,6 +287,10 @@ impl Frames {
                 }
             });
             if area > 0. {
+                // Blend modes can carry the backdrop through an opaque foreground.
+                if l.blend != "normal" || !combine.is_empty() {
+                    a.supported = false;
+                }
                 if a.blockers.len() < 32 {
                     a.blockers.push(arr([st(&l.id), num(pixels), J::Num(area)]))
                 } else {
@@ -290,7 +304,7 @@ impl Frames {
             self.ink.push(Ink {
                 i,
                 src,
-                contrast: p.and_then(|m| m.hist[0].p10()),
+                underlay,
                 visible,
                 blockers: vec![],
                 extra: 0,
@@ -298,7 +312,7 @@ impl Frames {
             });
         }
     }
-    pub(super) fn finish(&mut self, g: &Graph, dst: &Surface) {
+    pub(super) fn finish(&mut self, g: &Graph, dst: &Surface, img: &Image) {
         let Some(f) = self.current.take() else { return };
         let t = f as f64 / g.fps;
         if g.reports.contains("exposure") {
@@ -307,6 +321,7 @@ impl Frames {
                 let l = &g.nodes[*i];
                 let ink = self.ink.iter().find(|a| a.i == *i);
                 let mut visible = J::Null;
+                let mut contrast = Hist::default();
                 let mut ratio = J::Null;
                 let mut bbox = J::Null;
                 let mut blockers = J::Null;
@@ -324,6 +339,16 @@ impl Frames {
                         total += v as f64;
                         let x = x0 as f64 + (index % w) as f64;
                         let y = y0 as f64 + (index / w) as f64;
+                        if v >= 0.99
+                            && let Some(under) = a.underlay.get(index)
+                        {
+                            let j = 3 * (y as usize * img.w + x as usize);
+                            let rgb = &img.rgb[j..j + 3];
+                            contrast.add(super::super::paint::ratio(
+                                [rgb[0], rgb[1], rgb[2], 255],
+                                under,
+                            ));
+                        }
                         b = union(b, [x, y, x + 1., y + 1.]);
                     }
                     if valid(b) {
@@ -343,7 +368,7 @@ impl Frames {
                     visible,
                     ratio,
                     bbox,
-                    ink.and_then(|a| a.contrast).map_or(J::Null, J::Num),
+                    contrast.p10().map_or(J::Null, J::Num),
                     blockers,
                     ink.filter(|a| a.supported)
                         .map_or(J::Null, |a| num(a.extra)),
@@ -408,6 +433,23 @@ fn scene(g: &Graph, dst: &Surface) -> Scene {
     }
 }
 impl Graph {
+    pub(in crate::ui) fn check_samples(&mut self) -> R<()> {
+        let (start, stride) = self.sampling.range(self);
+        let count = if self.sampling.frames.is_empty() {
+            (self.end + 1).saturating_sub(start).div_ceil(stride)
+        } else {
+            self.sampling.frames.range(self.start..=self.end).count()
+        };
+        let layers = self.sampling.ids.len().max(1);
+        if count.saturating_mul(layers) > MAX_LAYER_FRAMES
+            || (self.reports.contains("palette") && count > MAX_PALETTES)
+        {
+            return fail(&format!(
+                "ui.measure: {count} samples x {layers} layers exceeds 65536 layer-frames or 8192 palettes; use stride_frames or split the range"
+            ));
+        }
+        self.check_layout()
+    }
     pub(super) fn sample_report(&self, out: &mut J, m: &Measures, dry: bool) {
         let wants = |s: &str| self.reports.contains(s);
         if !["exposure", "palette", "kinematics", "effects"]
@@ -418,20 +460,40 @@ impl Graph {
         }
         let frames = self.sampling.selected(self);
         let ids = &self.sampling.ids;
+        let requested = &self.sampling.frames;
+        let stride = if requested.is_empty() {
+            num(self.sampling.range(self).1)
+        } else if frames.len() >= 2
+            && frames
+                .windows(2)
+                .all(|w| w[1] - w[0] == frames[1] - frames[0])
+        {
+            num(frames[1] - frames[0])
+        } else {
+            J::Null
+        };
+        if stride != out["sampling"]["stride_frames"] {
+            out["sampling"]["timeline_stride_frames"] = out["sampling"]["stride_frames"].clone();
+            out["sampling"]["stride_frames"] = stride;
+        }
+        if requested.len() > frames.len() {
+            let window = self.start..=self.end;
+            out["sampling"]["outside_window"] = arr(requested
+                .iter()
+                .copied()
+                .filter(|f| !window.contains(f))
+                .map(num));
+            crate::system::adjusted(
+                "ui.measure.frames",
+                num(requested.len()),
+                num(frames.len()),
+                "outside_output_window",
+            );
+        }
         out["sampling"]["frames"] = arr(frames.iter().copied().map(num));
         out["sampling"]["layer_ids"] = arr(ids.iter().map(|&i| st(&self.nodes[i].id)));
-        if self.sampling.frames.is_empty() {
-            let (start, stride) = self.sampling.range(self);
-            let total = (self.end + 1).saturating_sub(start).div_ceil(stride);
-            if total > 256 {
-                crate::system::adjusted(
-                    "ui.measure.frames",
-                    num(total),
-                    num(256),
-                    "report_truncated",
-                )
-            }
-        }
+        out["sampling"]["window"] = arr([num(self.start), num(self.end)]);
+        out["sampling"]["all_frames"] = J::Bool(frames.len() == self.end - self.start + 1);
         if wants("exposure") || wants("palette") {
             out["sampling"]["pixel_source"] = if dry {
                 J::Null
@@ -442,7 +504,7 @@ impl Graph {
         if wants("exposure") && !dry {
             let mut data = Table::default();
             for row in m.1.exposure.values().flatten() {
-                data.push(row.clone())
+                data.sample(row.clone())
             }
             out["exposure"]=data.finish("exposure","id frame t_s alpha_px visible_alpha_px visible_fraction visible_box_px contrast_p10 blockers blockers_omitted");
         }
@@ -463,7 +525,7 @@ impl Graph {
                 let shift = prev
                     .and_then(|(_, p)| p.center.zip(s.center))
                     .map_or(J::Null, |(a, b)| nums([b[0] - a[0], b[1] - a[1]]));
-                data.push(arr([
+                data.sample(arr([
                     num(f),
                     J::Num(f as f64 / self.fps),
                     nums(s.rgb),
@@ -495,7 +557,7 @@ impl Graph {
             for n in first..=f {
                 cache
                     .entry(n)
-                    .or_insert_with(|| self.states(n as f64 / self.fps));
+                    .or_insert_with(|| self.measured_states(n as f64 / self.fps));
             }
             for &i in ids {
                 let l = &self.nodes[i];
@@ -509,7 +571,7 @@ impl Graph {
                     } else {
                         J::Null
                     };
-                    fx.push(arr([
+                    fx.sample(arr([
                         st(&l.id),
                         num(f),
                         J::Num(t),
@@ -552,7 +614,7 @@ impl Graph {
                         J::Null
                     });
                     values.push(J::Num(state.total));
-                    ks.push(arr(values));
+                    ks.sample(arr(values));
                 }
             }
         }
@@ -568,5 +630,42 @@ impl Graph {
                 "id frame t_s z_h defocus_px blur_px echoes shutter_samples fx",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sample_all_eligible_layers_and_requested_frames() -> R<()> {
+        let layers = arr((0..65).map(|i| {
+            obj([
+                ("name", st(&format!("square_{i}"))),
+                ("fill", nums([255.; 3])),
+                (
+                    "shape",
+                    obj([("rect", obj([("w", J::Num(0.1)), ("h", J::Num(0.1))]))]),
+                ),
+            ])
+        }));
+        let ui = obj([("layers", layers), ("report", arr([st("kinematics")]))]);
+        let mut g = Graph::parse(
+            &ui,
+            128,
+            128,
+            30.,
+            [0., 0., 128., 128.],
+            false,
+            crate::system::mem_budget_bytes(),
+        )?
+        .unwrap();
+        g.place(0, 256);
+        assert_eq!(g.sampling.ids.len(), 65);
+        assert_eq!(g.sampling.selected(&g).len(), 257);
+        let selection = obj([("frames", arr((0..257).map(num)))]);
+        g.sampling = Sampling::parse(&selection, &g)?;
+        g.check_samples()?;
+        assert_eq!(g.sampling.selected(&g).last(), Some(&256));
+        Ok(())
     }
 }

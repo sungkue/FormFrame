@@ -116,7 +116,7 @@ impl Spectrum {
     fn power(&mut self, older: &[f64], newer: &[f64], out: &mut [f64]) {
         self.x[..older.len()].copy_from_slice(older);
         self.x[older.len()..].copy_from_slice(newer);
-        for (i, pair) in self.x.chunks_exact(2).enumerate() {
+        for (i, pair) in self.x.as_chunks::<2>().0.iter().enumerate() {
             self.z[self.rev[i]] = (pair[0] * self.hann[2 * i], pair[1] * self.hann[2 * i + 1]);
         }
         let mut half = 1;
@@ -477,24 +477,68 @@ impl MeterOut {
 
 /// Meter of decoded audio with the default rows, bands and silence rule. One channel is measured
 /// as the same signal in left and right; past two, the first two channels.
-pub(crate) fn measure(interleaved: &[f32], channels: usize, sr: u32) -> J {
-    let duration_s = (interleaved.len() / channels) as f64 / f64::from(sr);
-    let mut m = Meter::new(
-        sr,
-        default_hop_s(duration_s),
-        &BANDS_HZ,
-        SILENCE_DB,
-        SILENCE_MIN_S,
-    );
-    for c in interleaved.chunks_exact(channels) {
-        m.push([c[0], c[channels.min(2) - 1]]);
+pub(crate) fn measure_pcm(pcm: &[u8], channels: usize, sr: u32) -> crate::R<J> {
+    static CACHE: crate::bake_cache::BakeCache<(String, usize, u32), J> =
+        crate::bake_cache::BakeCache::new();
+    let stride = channels * 4;
+    if stride == 0 || !pcm.len().is_multiple_of(stride) {
+        return crate::fail("incomplete audio_meter frame");
     }
-    m.finish().json()
+    let run = || {
+        let duration_s = (pcm.len() / stride) as f64 / f64::from(sr);
+        let mut m = Meter::new(
+            sr,
+            default_hop_s(duration_s),
+            &BANDS_HZ,
+            SILENCE_DB,
+            SILENCE_MIN_S,
+        );
+        for block in pcm.chunks(stride * 8192) {
+            crate::system::check_canceled()?;
+            for frame in block.chunks_exact(stride) {
+                let samples = frame.as_chunks::<4>().0;
+                let sample = |i: usize| f32::from_le_bytes(samples[i]);
+                m.push([sample(0), sample(channels.min(2) - 1)]);
+            }
+        }
+        Ok(m.finish().json())
+    };
+    let limit = crate::system::cache_budget().shared;
+    if limit == 0 {
+        return run();
+    }
+    let key = crate::batch::sha256::stream_digest(pcm, pcm.len() as u64)?;
+    let (meter, hit) = CACHE.get_or_bake((key, channels, sr), limit, run, |k, m| {
+        k.0.capacity() + m.footprint()
+    })?;
+    crate::system::cache_event(if hit {
+        "audio_meter_hit"
+    } else {
+        "audio_meter_miss"
+    });
+    Ok((*meter).clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edited_pcm_reuses_only_matching_meter_inputs() -> crate::R<()> {
+        let frames = sine(48000, 440., 0.7, 0.5);
+        let mut bytes: Vec<u8> = frames
+            .iter()
+            .flatten()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let expected = run(48000, &frames).json();
+        assert_eq!(measure_pcm(&bytes, 2, 48000)?, expected);
+        assert_eq!(measure_pcm(&bytes, 2, 48000)?, expected);
+        bytes.fill(0);
+        assert_ne!(measure_pcm(&bytes, 2, 48000)?, expected);
+        assert!(measure_pcm(&bytes[1..], 2, 48000).is_err());
+        Ok(())
+    }
 
     fn sine(sr: u32, hz: f64, amp: f64, s: f64) -> Vec<[f32; 2]> {
         let n = (s * f64::from(sr)) as usize;
@@ -562,7 +606,7 @@ mod tests {
             assert!((v(3) - 440.).abs() < 5., "{r:?}");
         }
         assert_eq!(out.clip_n, 0);
-        assert_eq!(run(48000, &sine(48000, 440., 1.5, 1.)).clip_n > 0, true);
+        assert!(run(48000, &sine(48000, 440., 1.5, 1.)).clip_n > 0);
         let j = out.json();
         assert_eq!(
             j["meter_cols"].dump(),

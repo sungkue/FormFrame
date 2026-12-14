@@ -157,11 +157,11 @@ impl Line {
                     r.word_open = false;
                     r.phrase_first = true;
                     let last = r.line.words.len().checked_sub(1);
-                    if let Some(i) = last.filter(|_| matches!(c, '!' | '！')) {
-                        if boosted != Some(i) {
-                            r.line.words[i].1 *= 1.5;
-                            boosted = Some(i);
-                        }
+                    if let Some(i) = last.filter(|_| matches!(c, '!' | '！'))
+                        && boosted != Some(i)
+                    {
+                        r.line.words[i].1 *= 1.5;
+                        boosted = Some(i);
                     }
                 }
                 Char::Space => r.word_open = false,

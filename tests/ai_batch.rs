@@ -97,6 +97,19 @@ fn deferred_rig_auto_resolves_the_product_before_dependents_read_it() {
         .as_arr();
     assert!(steps.iter().all(|s| s.get("status").as_str() == "queued"));
     assert_eq!(steps[2].get("product"), &common::json::Val::Null);
+    // Shared standalone requests return as soon as the chain is queued.
+    let wait = format!(
+        r#"{{"op":"job-wait","job_id":{},"timeout_ms":30000}}"#,
+        common::json_quote(steps[2].get("job_id").as_str())
+    );
+    let waited = common::run_cli_checked(dir, None, &wait);
+    assert_eq!(
+        waited.get("result").get("jobs").as_arr()[0]
+            .get("status")
+            .as_str(),
+        "done",
+        "{waited:?}"
+    );
     let report = dir.join("out/a/v1/steps/qa.json");
     let qa = parse_json(&fs::read_to_string(&report).unwrap());
     assert_eq!(qa.get("mode").as_str(), "qa_only");

@@ -467,7 +467,7 @@ fn strip_orphaned_rig(
         }
     }
 
-    if let J::Arr(anims) = &mut doc["animations"] {
+    if let Some(J::Arr(anims)) = doc.get_mut("animations") {
         let mut kept_anims = Vec::with_capacity(anims.len());
         let (mut dropped_channels, mut dropped_anims) = (0usize, Vec::new());
         for (ai, mut anim) in std::mem::take(anims).into_iter().enumerate() {
@@ -532,7 +532,7 @@ fn weights_from(
     targets: &[usize],
     bone_names: &[String],
     path: &str,
-) -> R<Vec<Vec<Vec<(usize, f64)>>>> {
+) -> R<Vec<Vec<voxel_geodesic::VertexBoneWeights>>> {
     let src = Model::load(Path::new(path))?;
     if src.meshes.len() != m.meshes.len() {
         return fail(&format!(
@@ -700,26 +700,15 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         (None, weights_from(m, &target_indices, &bone_names, src)?)
     } else {
-        let grid = if bind_mode == voxel_geodesic::BindingMode::Geodesic {
-            let fields = built.bones.iter().filter(|b| !b.is_twist).count();
-            Some(voxel_geodesic::voxelize_meshes(
-                &mesh_verts_world,
-                &tris_refs,
-                voxel_res,
-                fields,
-            )?)
-        } else {
-            None
-        };
-        let w = voxel_geodesic::bind_weights(
-            grid.as_ref(),
+        std::sync::Arc::unwrap_or_clone(voxel_geodesic::cached_binding(
             &built.bones,
             &mesh_verts_world,
             &tris_refs,
             bind_mode,
+            voxel_res,
             falloff_power,
-        )?;
-        (grid, w)
+            j["weight_edit"] != J::Null,
+        )?)
     };
 
     let bone_parents: Vec<Option<usize>> = built.bones.iter().map(|b| b.parent).collect();
@@ -909,12 +898,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         ),
         (
             "surface_voxels",
-            grid.as_ref().map_or(J::Null, |g| num(g.surface_voxels)),
+            grid.as_ref().map_or(J::Null, |g| num(g[0])),
         ),
-        (
-            "solid_voxels",
-            grid.as_ref().map_or(J::Null, |g| num(g.solid_voxels)),
-        ),
+        ("solid_voxels", grid.as_ref().map_or(J::Null, |g| num(g[1]))),
         (
             "weight_edit",
             obj([

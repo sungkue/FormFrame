@@ -50,6 +50,15 @@ unsafe extern "system" {
         len: *mut u32,
     ) -> i32;
 }
+/// Compatible clients share one endpoint; another edition, version or schema gets its own.
+fn endpoint_id(name: Option<&str>, namespace: &str, identity: u64) -> R<String> {
+    // Only test harnesses get private engines. Legacy pipe names are aliases.
+    Ok(match namespace {
+        "pipes" => format!("test-{}", name.ok_or("test pipe required")?),
+        id if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) => format!("test.{id}"),
+        _ => format!("shared-{identity:016x}"),
+    })
+}
 pub fn pipe_name(name: Option<&str>) -> R<String> {
     if let Some(name) = name
         && (name.is_empty()
@@ -60,57 +69,47 @@ pub fn pipe_name(name: Option<&str>) -> R<String> {
     {
         return fail("pipe name must be 1..=48 ASCII letters, digits, - or _");
     }
-    let namespace = std::env::var("FORMFRAME_TEST_NAMESPACE")
-        .ok()
-        .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()));
-    // An unnamed daemon belongs to one executable build; '.' never appears in a --pipe NAME, so the two cannot collide.
+    let namespace = std::env::var("FORMFRAME_TEST_NAMESPACE").unwrap_or_default();
+    let id = endpoint_id(name, &namespace, identity())?;
     #[cfg(windows)]
-    {
-        Ok(match (namespace, name) {
-            (Some(id), _) => format!("{PIPE}-test-{id}"),
-            (None, Some(id)) => format!("{PIPE}-{id}"),
-            (None, None) => format!("{PIPE}.{}", exe_tag()?),
-        })
-    }
+    return Ok(format!("{PIPE}.{id}"));
     #[cfg(unix)]
     {
-        // Keep Unix domain socket path well below macOS's 104-byte sun_path limit.
-        let base = {
-            let tmp = std::env::temp_dir();
-            if tmp.as_os_str().len() <= 32 {
-                tmp
-            } else {
-                PathBuf::from("/tmp")
-            }
-        };
-        let file = match (namespace, name) {
-            (Some(id), _) => format!("ff-t-{id}.sock"),
-            (None, Some(id)) => format!("ff-{id}.sock"),
-            (None, None) => format!("ff.{}.sock", exe_tag()?),
-        };
-        Ok(base.join(file).to_string_lossy().into_owned())
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        let uid = unsafe { geteuid() };
+        let dir = PathBuf::from(format!("/tmp/ff-{uid}"));
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return fail("unsafe FormFrame socket directory");
+        }
+        Ok(dir
+            .join(format!("{id}.sock"))
+            .to_string_lossy()
+            .into_owned())
     }
 }
-/// 16 hex of the canonical executable path, size and mtime: the same file under any spelling (relative, 8.3,
-/// letter case) gives the same tag, another copy or a rebuild gives a new one. Computed once per process.
-fn exe_tag() -> R<&'static str> {
-    static TAG: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
-    let tag = TAG.get_or_init(|| {
-        let identify = || -> std::io::Result<String> {
-            let path = std::env::current_exe()?.canonicalize()?;
-            let meta = path.metadata()?;
-            let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let mut key = path.into_os_string().into_encoded_bytes();
-            key.extend(meta.len().to_le_bytes());
-            key.extend(mtime.as_nanos().to_le_bytes());
-            Ok(format!("{:016x}", crate::contract_types::fnv1a64(&key)))
-        };
-        identify().map_err(|e| {
-            format!("cannot identify this executable for the default daemon pipe ({e}); pass --pipe NAME or set FORMFRAME_PIPE")
-        })
-    });
-    tag.as_deref().map_err(|e| e.as_str().into())
+
+fn lock_file(name: &str, kind: &str) -> R<std::fs::File> {
+    #[cfg(windows)]
+    let path = std::env::temp_dir().join(format!("formframe{}.{}", &name[PIPE.len()..], kind));
+    #[cfg(unix)]
+    let path = Path::new(name).with_extension(kind);
+    Ok(std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?)
 }
+
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -151,11 +150,13 @@ fn pipe(name: &str, first: bool) -> R<File> {
         Ok(File::from_raw_handle(h))
     }
 }
+pub(crate) const MAX_IPC_BYTES: usize = 8 << 20;
+
 fn read_frame<T: Read>(f: &mut T) -> R<J> {
     let mut header = [0; 4];
     f.read_exact(&mut header)?;
     let n = u32::from_le_bytes(header) as usize;
-    if n > 8 << 20 {
+    if n > MAX_IPC_BYTES {
         return fail("IPC frame exceeds 8 MiB");
     }
     let mut b = vec![0; n];
@@ -164,7 +165,7 @@ fn read_frame<T: Read>(f: &mut T) -> R<J> {
 }
 fn write_frame<T: Write>(f: &mut T, j: &J) -> R<()> {
     let s = j.dump();
-    if s.len() > 8 << 20 {
+    if s.len() > MAX_IPC_BYTES {
         return fail("IPC response exceeds 8 MiB");
     }
     f.write_all(&(s.len() as u32).to_le_bytes())?;
@@ -172,77 +173,100 @@ fn write_frame<T: Write>(f: &mut T, j: &J) -> R<()> {
     Ok(())
 }
 #[cfg(windows)]
-pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
-    let name = pipe_name(opts.pipe)?;
-    let mut conn = None;
-    let mut denied = 0;
-    for _ in 0..=64 {
-        match OpenOptions::new().read(true).write(true).open(&name) {
-            Ok(f) => {
-                conn = Some(f);
-                break;
-            }
-            // ACCESS_DENIED shows up briefly while the server is creating its next pipe instance.
-            Err(e) if e.raw_os_error() == Some(5) && denied < 16 => {
+fn connect(name: &str) -> R<Option<File>> {
+    for retry in 0..=64 {
+        match OpenOptions::new().read(true).write(true).open(name) {
+            Ok(f) => return Ok(Some(f)),
+            Err(e) if e.raw_os_error() == Some(2) => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(5) && retry < 16 => {
                 std::thread::sleep(std::time::Duration::from_millis(
-                    crate::contract_types::backoff_ms(denied),
+                    crate::contract_types::backoff_ms(retry),
                 ));
-                denied += 1;
             }
             Err(e) if e.raw_os_error() == Some(231) => {
-                if unsafe { WaitNamedPipeW(wide(&name).as_ptr(), 30000) } == 0 {
+                if unsafe { WaitNamedPipeW(wide(name).as_ptr(), 30000) } == 0 {
                     return fail("worker pipe busy or offline");
                 }
             }
-            Err(e) if e.raw_os_error() == Some(2) && can_start => {
-                can_start = false;
-                crate::autostart::launch(opts)?;
-            }
-            Err(e) => return Err(format!("start formframe serve or use --auto-start: {e}").into()),
+            Err(e) => return Err(e.into()),
         }
     }
-    let mut f = conn.ok_or("worker pipe busy")?;
-    write_frame(&mut f, j)?;
-    read_frame(&mut f)
+    fail("worker pipe busy")
 }
 #[cfg(unix)]
-pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
+fn connect(name: &str) -> R<Option<std::os::unix::net::UnixStream>> {
     use std::io::ErrorKind;
-    use std::os::unix::net::UnixStream;
-    let name = pipe_name(opts.pipe)?;
-    let mut conn = None;
-    let mut launched = false;
-    for _ in 0..=64 {
-        match UnixStream::connect(&name) {
-            Ok(s) => {
-                conn = Some(s);
-                break;
+    loop {
+        match std::os::unix::net::UnixStream::connect(name) {
+            Ok(s) => return Ok(Some(s)),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                return Ok(None);
             }
-            Err(e)
-                if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
-                    && can_start =>
-            {
-                can_start = false;
-                launched = true;
-                crate::autostart::launch(opts)?;
-            }
-            Err(e)
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
-                    || (launched
-                        && matches!(
-                            e.kind(),
-                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                        )) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("start formframe serve or use --auto-start: {e}").into()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
     }
-    let mut s = conn.ok_or("worker pipe busy")?;
-    write_frame(&mut s, j)?;
-    read_frame(&mut s)
 }
+
+// Do not silently run a Pro or different-schema job on an incompatible engine.
+fn identity() -> u64 {
+    crate::contract_types::fnv1a64(
+        concat!(
+            env!("CARGO_PKG_VERSION"),
+            "/",
+            env!("FORMFRAME_SCHEMA_VERSION")
+        )
+        .as_bytes(),
+    ) ^ u64::from(crate::ext::current().is_some())
+}
+
+fn read_request(f: &mut impl Read) -> R<J> {
+    let mut header = [0; 8];
+    f.read_exact(&mut header)?;
+    let job = read_frame(f)?;
+    if u64::from_le_bytes(header) != identity() {
+        return fail(
+            "incompatible FormFrame daemon version, schema or edition; restart it after active jobs finish",
+        );
+    }
+    Ok(job)
+}
+
+pub fn request(j: &J, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
+    let name = pipe_name(opts.pipe)?;
+    let mut conn = if let Some(conn) = connect(&name)? {
+        conn
+    } else {
+        // Serialize cold starts only. Recheck after waiting and release before sending work.
+        let startup = lock_file(&name, "startup")?;
+        startup.lock()?;
+        if let Some(conn) = connect(&name)? {
+            conn
+        } else {
+            crate::autostart::launch(opts)?;
+            connect(&name)?.ok_or("daemon startup failed; inspect formframe-server.jsonl")?
+        }
+    };
+    conn.write_all(&identity().to_le_bytes())?;
+    write_frame(&mut conn, j)?;
+    read_frame(&mut conn)
+}
+/// Only the requesting client waits. Other clients may still have work in flight.
+pub fn wait_for(id: &str, opts: crate::autostart::LaunchOptions<'_>) -> R<()> {
+    let wait = obj([("op", st("job-wait")), ("job_id", st(id))]);
+    let reply = request(&wait, opts)?;
+    if let Ok(error) = reply["error"].s() {
+        // A finished record can leave the history before a long stream reaches EOF.
+        let same_daemon = reply["metrics"]["server_pid"]
+            .u()
+            .is_ok_and(|pid| id.starts_with(&format!("j-{pid:x}-")));
+        if !same_daemon || error != format!("unknown job {id}") {
+            return fail(error);
+        }
+    }
+    Ok(())
+}
+
 pub fn print_response(j: &J, res: J) -> R<()> {
     if std::env::args().any(|a| a == "--human") {
         eprintln!(
@@ -287,67 +311,82 @@ pub(crate) fn shaped(j: &J) -> J {
 }
 struct CacheEntry {
     path: PathBuf,
+    digest: String,
+    raw_bin: Option<std::ops::Range<usize>>,
     modified: SystemTime,
     len: u64,
-    size: usize,
     last_used: std::time::Instant,
-    model: Arc<model::Model>,
+    model: crate::retention::Ticket<Arc<model::Model>>,
 }
-/// Parsed models, least recently used at the front; capped by entries and by `CacheBudget::models`.
+/// Local source validation index. The shared pool owns the parsed models.
 struct Cache {
     entries: Mutex<std::collections::VecDeque<CacheEntry>>,
-    capacity: usize,
-    budget: usize,
-    evictions: std::sync::atomic::AtomicU64,
+    loading: Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+    events: Mutex<std::collections::BTreeMap<&'static str, u64>>,
 }
 impl Cache {
-    fn new(threads: usize) -> Self {
+    fn new() -> Self {
         Self {
             entries: Default::default(),
-            capacity: threads.clamp(6, 128),
-            budget: system::cache_budget().models,
-            evictions: Default::default(),
+            loading: Default::default(),
+            events: Default::default(),
         }
     }
 
     /// The cached model of canonical `p` when the file and its external buffers are unchanged;
     /// a hit becomes the most recently used entry.
     fn hit(&self, p: &Path, modified: SystemTime, len: u64) -> Option<Arc<model::Model>> {
-        let model = {
-            let mut entries = self.entries.lock().unwrap();
-            let i = entries
+        let (model, digest, raw_bin) = {
+            let entries = self.entries.lock().unwrap();
+            let entry = entries
                 .iter()
-                .position(|e| e.path == p && e.modified == modified && e.len == len)?;
-            let mut entry = entries.remove(i).unwrap();
-            entry.last_used = std::time::Instant::now();
-            let model = entry.model.clone();
-            entries.push_back(entry);
-            model
+                .find(|e| e.path == p && e.modified == modified && e.len == len)?;
+            (
+                entry.model.peek()?.as_ref().clone(),
+                entry.digest.clone(),
+                entry.raw_bin.clone(),
+            )
         };
-        model
-            .deps
-            .iter()
-            .all(|(dp, dt, dn)| {
-                dp.metadata()
-                    .is_ok_and(|s| s.len() == *dn && s.modified().ok() == Some(*dt))
-            })
-            .then_some(model)
+        let unchanged = if let Some(raw) = raw_bin {
+            raw.end as u64 == len && model.matches_glb(p, raw, &digest).ok()?
+        } else if model.deps.is_empty() {
+            model::Model::digest_sources(p, &J::Null).ok()? == digest
+        } else {
+            // Re-resolve external URIs outside the LRU lock, including replaced symlinks.
+            model::Model::source_digest(p).ok()? == digest
+        };
+        if !unchanged {
+            return None;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        let i = entries.iter().position(|e| {
+            e.model
+                .peek()
+                .is_some_and(|v| Arc::ptr_eq(v.as_ref(), &model))
+        })?;
+        let mut entry = entries.remove(i)?;
+        entry.model.touch();
+        entry.last_used = std::time::Instant::now();
+        entries.push_back(entry);
+        self.event("model_hit");
+        Some(model)
     }
 
-    fn peek(&self, p: &Path) -> Option<Arc<model::Model>> {
+    fn peek(&self, p: &Path) -> Option<(Arc<model::Model>, u64)> {
         let p = p.canonicalize().ok()?;
         let meta = p.metadata().ok()?;
         self.hit(&p, meta.modified().ok()?, meta.len())
+            .map(|m| (m, meta.len()))
     }
 
     fn get(&self, p: &Path) -> R<Arc<model::Model>> {
-        self.get_with(p, model::Model::load)
+        self.get_with(p, |p| model::Model::load_cached(p, true))
     }
 
     fn get_with(
         &self,
         p: &Path,
-        load: impl FnOnce(&Path) -> R<model::Model>,
+        load: impl FnOnce(&Path) -> R<model::CachedModel>,
     ) -> R<Arc<model::Model>> {
         let p = p
             .canonicalize()
@@ -357,37 +396,91 @@ impl Cache {
         if let Some(model) = self.hit(&p, time, meta.len()) {
             return Ok(model);
         }
-        let start = std::time::Instant::now();
-        let model = Arc::new(load(&p)?);
-        system::stage_ms("model_load", start);
-        let size = model.footprint();
-        if size <= self.budget {
-            let mut entries = self.entries.lock().unwrap();
-            let before = entries.len();
-            entries.retain(|e| e.path != p);
-            while entries.len() >= self.capacity
-                || size + entries.iter().map(|e| e.size).sum::<usize>() > self.budget
-            {
-                entries.pop_front();
+        // Only misses on this path wait. Never hold the shared map during I/O.
+        let gate = {
+            let mut loading = self.loading.lock().unwrap();
+            loading.retain(|_, weak| weak.strong_count() > 0);
+            let slot = loading.entry(p.clone()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _loading = match gate.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let start = std::time::Instant::now();
+                self.event("model_wait");
+                let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                system::stage_ms("model_wait", start);
+                guard
             }
-            self.evicted(before - entries.len());
+        };
+        system::check_canceled()?;
+        let meta = p.metadata()?;
+        let time = meta.modified()?;
+        if let Some(model) = self.hit(&p, time, meta.len()) {
+            return Ok(model);
+        }
+        let start = std::time::Instant::now();
+        self.event("model_load");
+        let (model, digest, raw_bin) = load(&p)?;
+        system::check_canceled()?;
+        if let Some(raw) = &raw_bin {
+            let current = p.metadata()?;
+            if current.len() != raw.end as u64 || current.modified()? != time {
+                return fail("model changed while loading");
+            }
+        }
+        let model = Arc::new(model);
+        system::stage_ms("model_load", start);
+        let size = model
+            .footprint()
+            .saturating_add(size_of::<CacheEntry>() + p.as_os_str().len() + digest.len());
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(i) = entries.iter().position(|e| e.path == p) {
+            entries.remove(i);
+            self.event("model_evict_changed");
+        }
+        if let Some(ticket) = crate::retention::Ticket::new(model.clone(), size, start.elapsed()) {
+            crate::model::register_motion_source(&model);
             entries.push_back(CacheEntry {
                 path: p,
+                digest,
+                raw_bin,
                 modified: time,
                 len: meta.len(),
-                size,
                 last_used: std::time::Instant::now(),
-                model: model.clone(),
+                model: ticket,
             });
+        } else {
+            self.event("model_oversize");
         }
+        self.prune(&mut entries);
         Ok(model)
+    }
+
+    fn prune(&self, entries: &mut std::collections::VecDeque<CacheEntry>) {
+        entries.retain(|e| {
+            if e.model.live() {
+                return true;
+            }
+            self.event("model_evict_bytes");
+            false
+        });
     }
 
     fn evict_expired(&self, ttl: std::time::Duration) -> usize {
         let mut entries = self.entries.lock().unwrap();
         let before = entries.len();
         entries.retain(|e| e.last_used.elapsed() < ttl);
-        self.evicted(before - entries.len())
+        let expired = before - entries.len();
+        for _ in 0..expired {
+            self.event("model_evict_idle");
+        }
+        expired
     }
 
     fn invalidate(&self, p: &Path) {
@@ -395,23 +488,32 @@ impl Cache {
             let mut entries = self.entries.lock().unwrap();
             let before = entries.len();
             entries.retain(|e| e.path != canon);
-            self.evicted(before - entries.len());
+            if before != entries.len() {
+                self.event("model_evict_invalidated");
+            }
         }
     }
 
-    fn evicted(&self, n: usize) -> usize {
-        self.evictions
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        n
+    fn event(&self, name: &'static str) {
+        system::cache_event(name);
+        *self.events.lock().unwrap().entry(name).or_default() += 1;
     }
 
     fn usage(&self) -> system::CacheUsage {
-        let entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
+        self.prune(&mut entries);
         system::CacheUsage {
-            bytes: entries.iter().map(|e| e.size).sum(),
+            bytes: entries.iter().map(|e| e.model.bytes()).sum(),
             entries: entries.len(),
-            evictions: self.evictions.load(std::sync::atomic::Ordering::Relaxed),
-            budget: self.budget,
+            evictions: self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k.starts_with("model_evict_"))
+                .map(|(_, v)| *v)
+                .sum(),
+            budget: system::cache_budget().shared,
         }
     }
 }
@@ -466,8 +568,14 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(threads: usize, renders: usize) -> Self {
+        let runtime = Self::standalone(threads, renders);
+        runtime.jobs.start_workers();
+        runtime
+    }
+    // One-shot synchronous jobs never enqueue work. Async batches still start both lanes.
+    pub(crate) fn standalone(threads: usize, renders: usize) -> Self {
         Self {
-            cache: Arc::new(Cache::new(threads)),
+            cache: Arc::new(Cache::new()),
             compute: Slots::new(threads),
             batches: Slots::new(threads.max(renders).saturating_mul(2).clamp(8, 512)),
             slots: Slots::new(renders),
@@ -527,8 +635,13 @@ impl Runtime {
                 crate::batch::save(Path::new(p), &result)?;
             }
             Ok(result)
-        } else {
+        } else if j["async"] == J::Bool(true) {
+            // Worker and submitter keep separate adjustment reports.
             self.evaluate(j, false)
+        } else {
+            // The synchronous request is unchanged since submit validated it.
+            system::check_canceled()?;
+            self.evaluate_validated(j, false)
         }
     }
     /// Size, entry count and evictions of the model and GPU-resident caches kept between requests
@@ -537,14 +650,26 @@ impl Runtime {
     /// left out.
     fn cache_metrics(&self, daemon: bool) -> J {
         let mut out = obj([]);
-        for (name, u) in [
-            ("model", self.cache.usage()),
-            ("gpu_resident", crate::gpu::resident_cache::usage()),
-            ("job_history", self.jobs.usage()),
-        ] {
-            if !daemon && name == "job_history" {
-                continue;
+        let (shared, hits, saved_us) = crate::retention::metrics();
+        if daemon {
+            out["shared_hits"] = J::Num(hits as f64);
+            out["shared_saved_us"] = J::Num(saved_us as f64);
+            out["model_events"] = J::Obj(
+                self.cache
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(&k, &v)| (k.to_owned(), J::Num(v as f64)))
+                    .collect(),
+            );
+            if let Some(bytes) = crate::gpu::resident_cache::last_limit() {
+                out["gpu_last_limit_bytes"] = J::Num(bytes as f64);
             }
+            out["motion"] = crate::model::motion_cache_metrics();
+            out["physics_budget_bytes"] = J::Num(shared.budget as f64);
+        }
+        let mut report = |name: &str, u: system::CacheUsage| {
             for (field, n) in [
                 ("bytes", u.bytes as f64),
                 ("entries", u.entries as f64),
@@ -555,6 +680,13 @@ impl Runtime {
                     out[&format!("{name}_{field}")] = J::Num(n);
                 }
             }
+        };
+        report("shared", shared);
+        report("model", self.cache.usage());
+        report("gpu_resident", crate::gpu::resident_cache::usage());
+        if daemon {
+            report("job_history", self.jobs.usage());
+            report("parts", crate::modeler::cache::usage());
         }
         out
     }
@@ -582,24 +714,24 @@ impl Runtime {
             _ => None,
         };
         let roles = &job["rig_roles"];
-        if let Some(m) = self.cache.peek(src_path) {
-            return if deep == Some(false) {
-                m.inspect_lightweight(compact, roles)
-            } else if compact {
-                m.compact(roles)
-            } else {
-                m.inspect(roles)
-            };
-        }
-        let use_fast = match deep {
-            Some(false) => true,
-            Some(true) => false,
-            None => model::Model::inspect_should_fast_path(src_path)?,
-        };
-        if use_fast {
+        // Inspection fields must not depend on whether a previous job loaded the mesh.
+        if deep == Some(false) {
             return model::Model::inspect_fast(src_path, compact, roles);
         }
-        let m = self.cache.get(src_path)?;
+        let m = if let Some((m, len)) = self.cache.peek(src_path) {
+            if deep.is_none() && model::Model::fast_inspection(&m.doc, len)? {
+                return model::Model::inspect_fast(src_path, compact, roles);
+            }
+            m
+        } else {
+            system::check_canceled()?;
+            if deep.is_none()
+                && let Some(result) = model::Model::inspect_auto(src_path, compact, roles)?
+            {
+                return Ok(result);
+            }
+            self.cache.get(src_path)?
+        };
         if compact {
             m.compact(roles)
         } else {
@@ -609,6 +741,9 @@ impl Runtime {
     pub fn evaluate(&self, job: &J, in_batch: bool) -> R<J> {
         system::check_canceled()?;
         crate::validate(job)?;
+        self.evaluate_validated(job, in_batch)
+    }
+    fn evaluate_validated(&self, job: &J, in_batch: bool) -> R<J> {
         let kind = job["op"].s()?;
         let op = crate::ops::lookup(kind).ok_or("unknown op")?;
         let dry = job["dry_run"] == J::Bool(true);
@@ -647,7 +782,9 @@ impl Runtime {
         let dry_trajectory = dry
             && kind == "shot"
             && (job["trajectory_out"] != J::Null
+                || job["applied"] == J::Bool(true)
                 || job["ui"]["report"] != J::Null
+                || job["ui"]["measure"]["all"] == J::Bool(true)
                 || matches!(job["frames_report"], J::Bool(true) | J::Obj(_)));
         let uses_render_slot = (op.meta().uses_render_slot
             || (kind == "score" && job["video"] != J::Null))
@@ -702,6 +839,7 @@ impl Runtime {
                 plan["marks"] = table.clone();
             }
             crate::cost::attach(&mut plan, crate::cost::estimate(job));
+            plan["recommendations"] = crate::recommend::choices(job);
             // extension costs merge into the core cost object, so they come after it
             crate::ext::merge_hook_costs(job, &mut plan)?;
             return Ok(plan);
@@ -727,58 +865,7 @@ impl Runtime {
             Exec::Batch | Exec::JobControl => {
                 return fail(&format!("{kind} cannot run as a leaf job"));
             }
-            Exec::Model(spec) => {
-                let src_path = Path::new(job["model"].s()?);
-                let m = self.cache.get(src_path)?;
-                let motion = spec.motion;
-                let is_motion_mut =
-                    motion != crate::ops::MotionEdit::None && !spec.is_analysis(&job["mode"]);
-                let snap = if is_motion_mut && let Ok(out_s) = job["output"].s() {
-                    let out_p = Path::new(out_s);
-                    let mut store = self.tx.lock().unwrap();
-                    let parent_cp = store.latest_checkpoint_for(src_path);
-                    let seq = store.next_seq_for(out_p.parent());
-                    Some(crate::tx::DeltaSnapshot::capture(
-                        &m, src_path, out_p, kind, parent_cp, seq,
-                    )?)
-                } else {
-                    None
-                };
-
-                let mut res = (spec.run)(&m, job)?;
-
-                if let Some(snap) = snap {
-                    let cp_id = self.tx.lock().unwrap().commit(snap, m.clone());
-                    res["checkpoint_id"] = st(&cp_id);
-                }
-                if is_motion_mut && let Ok(out_s) = job["output"].s() {
-                    let saved = self.cache.get(Path::new(out_s))?;
-                    let before_clip = if motion == crate::ops::MotionEdit::FromSourceClip {
-                        job["source_clip"].s().ok()
-                    } else {
-                        None
-                    };
-                    let after_clip = job["clip"]
-                        .s()
-                        .ok()
-                        .or_else(|| res["clip"].s().ok())
-                        .unwrap_or("#0");
-                    let fps = res["fps"]
-                        .f()
-                        .or_else(|_| job["fps"].opt_f(30.0))
-                        .unwrap_or(30.0);
-                    let analysis = crate::motion_diff::analyze_clip(
-                        Some(&m),
-                        before_clip,
-                        &saved,
-                        after_clip,
-                        fps,
-                        job,
-                    )?;
-                    res["motion_diff"] = analysis.diff_json;
-                }
-                res
-            }
+            Exec::Model(spec) => self.evaluate_model(spec, kind, job)?,
         };
         // replaces the op's default clip-event rows
         if let Some(table) = marks
@@ -815,10 +902,58 @@ impl Runtime {
         }
         Ok(result)
     }
-}
-/// The reply to a `--standalone` request: printed once by its caller, no log line.
-pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
-    reply(j, runtime, sync_warn_s).0
+
+    fn evaluate_model(&self, spec: &crate::ops::ModelExec, kind: &str, job: &J) -> R<J> {
+        let src_path = Path::new(job["model"].s()?);
+        let m = self.cache.get(src_path)?;
+        let motion = spec.motion;
+        let pending = if motion != crate::ops::MotionEdit::None
+            && !spec.is_analysis(&job["mode"])
+            && let Ok(output) = job["output"].s()
+        {
+            let out_p = Path::new(output);
+            let mut store = self.tx.lock().unwrap();
+            let parent_cp = store.latest_checkpoint_for(src_path)?;
+            let seq = store.next_seq_for(out_p)?;
+            let snap =
+                crate::tx::DeltaSnapshot::capture(&m, src_path, out_p, kind, parent_cp, seq)?;
+            Some((out_p, snap))
+        } else {
+            None
+        };
+
+        let mut res = (spec.run)(&m, job)?;
+        let Some((out_p, snap)) = pending else {
+            return Ok(res);
+        };
+        // The edit is already on disk. Keep it undoable even if comparison fails.
+        let cp_id = self.tx.lock().unwrap().commit(snap).map_err(|e| {
+            format!(
+                "edit saved to {}, but undo journal failed: {e}",
+                out_p.display()
+            )
+        })?;
+        res["checkpoint_id"] = st(&cp_id);
+        let saved = self.cache.get(out_p)?;
+        let before_clip = if motion == crate::ops::MotionEdit::FromSourceClip {
+            job["source_clip"].s().ok()
+        } else {
+            None
+        };
+        let after_clip = job["clip"]
+            .s()
+            .ok()
+            .or_else(|| res["clip"].s().ok())
+            .unwrap_or("#0");
+        let fps = res["fps"]
+            .f()
+            .or_else(|_| job["fps"].opt_f(30.0))
+            .unwrap_or(30.0);
+        let analysis =
+            crate::motion_diff::analyze_clip(Some(&m), before_clip, &saved, after_clip, fps, job)?;
+        res["motion_diff"] = analysis.diff_json;
+        Ok(res)
+    }
 }
 /// The reply to `j` and, for a synchronous request, its finished record, off the job list until
 /// `undelivered` puts it back. The serve loop logs it as JSONL lines on stderr (`system::log_line`).
@@ -925,6 +1060,12 @@ pub fn serve(
     #[cfg(windows)]
     let mut next = pipe(&name, true)?;
     #[cfg(unix)]
+    let owner = lock_file(&name, "owner")?;
+    #[cfg(unix)]
+    owner
+        .try_lock()
+        .map_err(|e| format!("daemon already running or unavailable: {e}"))?;
+    #[cfg(unix)]
     let listener = {
         use std::os::unix::{
             fs::PermissionsExt,
@@ -935,7 +1076,7 @@ pub fn serve(
         }
         let _ = fs::remove_file(&name);
         let l = UnixListener::bind(&name).map_err(|e| format!("local motion pipe: {e}"))?;
-        let _ = fs::set_permissions(&name, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(&name, fs::Permissions::from_mode(0o600))?;
         l
     };
     let sync_warn_s = std::env::var("FORMFRAME_SYNC_WARN_S")
@@ -1002,7 +1143,7 @@ pub fn serve(
         std::thread::Builder::new().spawn(move || {
             let _permit = permit;
             let mut f = client;
-            let (res, finished) = match read_frame(&mut f) {
+            let (res, finished) = match read_request(&mut f) {
                 Ok(job) => reply(&job, &runtime, sync_warn_s),
                 Err(e) => (obj([("error", st(&e.to_string()))]), None),
             };
@@ -1026,7 +1167,7 @@ pub fn serve(
             let runtime = runtime.clone();
             std::thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                let (res, finished) = match read_frame(&mut client) {
+                let (res, finished) = match read_request(&mut client) {
                     Ok(job) => reply(&job, &runtime, sync_warn_s),
                     Err(e) => (obj([("error", st(&e.to_string()))]), None),
                 };
@@ -1091,10 +1232,12 @@ mod tests {
             let mut dry = ext_job.clone();
             dry["dry_run"] = J::Bool(true);
             // the built-in would preview by opening job.model
-            assert_eq!(
-                rt.evaluate(&dry, false)?,
-                parse(br#"{"status":"planned","op":"sample"}"#)?
-            );
+            let preview = rt.evaluate(&dry, false)?;
+            assert_eq!(preview["status"], st("planned"));
+            assert_eq!(preview["op"], st("sample"));
+            for mode in ["speed", "quality"] {
+                assert_eq!(preview["recommendations"][mode], parse(b"{}")?);
+            }
             Ok(())
         })
     }
@@ -1192,19 +1335,97 @@ mod tests {
         for name in ["alpha-1_B", &"x".repeat(48)] {
             assert!(pipe_name(Some(name)).is_ok());
         }
-        // Unix domain socket sun_path cap on macOS is 104 bytes; "/tmp/ff-<48>.sock" is 61 bytes.
-        assert!(format!("/tmp/ff-{}.sock", "x".repeat(48)).len() < 104);
-        // Default per-build socket under the longest accepted base (32 bytes).
-        assert!(format!("{}/ff.{}.sock", "x".repeat(32), "0".repeat(16)).len() < 104);
-        let tag = exe_tag().unwrap();
-        assert!(tag.len() == 16 && tag.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(pipe_name(Some(&"x".repeat(48))).unwrap().len() < 104);
     }
+    #[test]
+    fn incompatible_editions_get_their_own_default_endpoint() -> R<()> {
+        let community = identity();
+        let pro = crate::ext::with_test_registry(crate::ext::ExtensionRegistry::new(), identity);
+        let shared = endpoint_id(None, "", community)?;
+        assert_eq!(shared, format!("shared-{community:016x}"));
+        assert_ne!(shared, endpoint_id(None, "", pro)?);
+        // `--pipe` stays an alias, and a malformed namespace is not a private engine.
+        assert_eq!(shared, endpoint_id(Some("agent-1"), "", community)?);
+        assert_eq!(shared, endpoint_id(None, "nope", community)?);
+        // Test namespaces do not depend on the edition.
+        let hex = "0123456789abcdef0123456789ABCDEF";
+        for id in [community, pro] {
+            assert_eq!(endpoint_id(Some("a"), hex, id)?, format!("test.{hex}"));
+            assert_eq!(endpoint_id(Some("a"), "pipes", id)?, "test-a");
+        }
+        assert!(endpoint_id(None, "pipes", community).is_err());
+        // macOS limits a socket path to 104 bytes, NUL included.
+        let path = format!(
+            "/tmp/ff-{}/{}.sock",
+            u32::MAX,
+            endpoint_id(None, "", u64::MAX)?
+        );
+        assert!(path.len() < 104, "{path}");
+        Ok(())
+    }
+    #[test]
+    fn cache_checks_glb_prefix_and_entire_bin_with_restored_mtime() -> R<()> {
+        let path = std::env::temp_dir().join("formframe-cache-bin.glb");
+        let doc =
+            parse(br#"{"asset":{"version":"2.0"},"buffers":[{}],"nodes":[{"name":"reed"}]}"#)?;
+        let file = model::write_glb_replace(doc, &vec![0; (256 << 10) + 4], &[], &path)?;
+        let p = &file.tmp;
+        let stamp = p.metadata()?.modified()?;
+        let cache = Cache::new();
+        let first = cache.get(p)?;
+        assert!(cache.entries.lock().unwrap()[0].raw_bin.is_some());
+        assert!(Arc::ptr_eq(&first, &cache.get(p)?));
+        let rewrite = |bytes: &[u8]| -> R<()> {
+            fs::write(p, bytes)?;
+            fs::File::options()
+                .write(true)
+                .open(p)?
+                .set_modified(stamp)?;
+            assert_eq!(p.metadata()?.modified()?, stamp);
+            Ok(())
+        };
+        let mut bytes = fs::read(p)?;
+        *bytes.last_mut().unwrap() = 1;
+        rewrite(&bytes)?;
+        assert_eq!(cache.get(p)?.bin.last(), Some(&1));
+        let pos = bytes.windows(4).position(|w| w == b"reed").unwrap();
+        bytes[pos..pos + 4].copy_from_slice(b"beam");
+        rewrite(&bytes)?;
+        assert_eq!(cache.get(p)?.names[0], "beam");
+        Ok(())
+    }
+    #[test]
+    fn simultaneous_misses_load_one_model() -> R<()> {
+        let path = std::env::temp_dir().join("formframe-shared.glb");
+        let doc = parse(br#"{"asset":{"version":"2.0"},"buffers":[{}],"nodes":[{}]}"#)?;
+        let file = model::write_glb_replace(doc, &[0; 4], &[], &path)?;
+        let cache = Cache::new();
+        let barrier = std::sync::Barrier::new(8);
+        let loads = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    cache
+                        .get_with(&file.tmp, |path| {
+                            loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            model::Model::load_cached(path, true)
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(loads.into_inner(), 1);
+        Ok(())
+    }
+
     #[test]
     fn cache_promotes_hits_and_invalidates_external_buffers() -> R<()> {
         let folder = std::env::temp_dir().join(format!("formframe-cache-{}", std::process::id()));
         fs::create_dir(&folder)?;
         let outcome = (|| -> R<()> {
-            let cache = Cache::new(2);
+            let cache = Cache::new();
             let path = |i: usize| folder.join(format!("{i}.gltf"));
             let buffer = folder.join("source.bin");
             fs::write(&buffer, [1])?;
@@ -1219,22 +1440,45 @@ mod tests {
                     cache.entries.try_lock().is_ok(),
                     "model loading held the LRU mutex"
                 );
-                model::Model::load(path)
+                model::Model::load_cached(path, true)
             })?;
             for i in 1..6 {
                 cache.get(&path(i))?;
             }
             assert!(Arc::ptr_eq(&first, &cache.get(&path(0))?));
             cache.get(&path(6))?;
-            assert_eq!(cache.entries.lock().unwrap().len(), 6);
+            assert_eq!(cache.entries.lock().unwrap().len(), 7);
             assert!(
-                !cache
+                cache
                     .entries
                     .lock()
                     .unwrap()
                     .iter()
                     .any(|e| e.path.ends_with("1.gltf"))
             );
+            let stamp = buffer.metadata()?.modified()?;
+            fs::write(&buffer, [4])?;
+            fs::File::options()
+                .write(true)
+                .open(&buffer)?
+                .set_modified(stamp)?;
+            assert!(cache.peek(&path(0)).is_none());
+            fs::write(&buffer, [1])?;
+            fs::File::options()
+                .write(true)
+                .open(&buffer)?
+                .set_modified(stamp)?;
+            assert!(Arc::ptr_eq(&first, &cache.get(&path(0))?));
+            let file = path(0);
+            let stamp = file.metadata()?.modified()?;
+            let updated = fs::read_to_string(&file)?.replace("2.0", "1.0");
+            fs::write(&file, &updated)?;
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(stamp)?;
+            assert!(cache.get(&file).is_err());
+            fs::write(&file, updated.replace("1.0", "2.0"))?;
             fs::write(buffer, [2, 3])?;
             let fresh = cache.get(&path(0))?;
             assert!(!Arc::ptr_eq(&first, &fresh));
@@ -1249,10 +1493,10 @@ mod tests {
                 }
             }
             assert_eq!(cache.evict_expired(std::time::Duration::from_secs(300)), 1);
-            assert_eq!(cache.entries.lock().unwrap().len(), 5);
-            // the entry cap, the stale copy of 0.gltf and the idle one
+            assert_eq!(cache.entries.lock().unwrap().len(), 6);
+            // The stale copy of 0.gltf and the idle one.
             let usage = cache.usage();
-            assert_eq!((usage.entries, usage.evictions), (5, 3));
+            assert_eq!((usage.entries, usage.evictions), (6, 2));
             assert!(usage.bytes <= usage.budget);
             Ok(())
         })();

@@ -35,46 +35,14 @@ fn fft(a: &mut [(f64, f64); N]) {
     }
 }
 
-fn analyze(mut reader: impl Read, j: &J) -> R<J> {
-    let fps = crate::tracks::rate(&j["fps"], 30.)?;
-    let (min, max) = (j["min_bpm"].opt_f(60.)?, j["max_bpm"].opt_f(200.)?);
-    let cap = 60. / (2. * DT);
-    if min <= 0. || min >= max || max > cap {
-        return fail(&format!(
-            "invalid BPM range: got min_bpm {min}, max_bpm {max}; need 0 < min_bpm < max_bpm <= {}",
-            cap.floor()
-        ));
-    }
-    let sensitivity = j["sensitivity"].opt_f(1.)?;
-    let (prior, prior_bpm) = (
-        j["tempo_prior_weight"].opt_f(0.12)?,
-        j["tempo_prior_bpm"].opt_f(120.)?,
-    );
-    let peak_ratio = j["energy_peak_ratio"].opt_f(0.55)?;
-    let bar = j["beats_per_bar"].opt_u(4)?;
+fn spectrum(pcm: &[u8]) -> R<(Vec<f64>, Vec<f64>)> {
     let window: [f64; N] =
         std::array::from_fn(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / N as f64).cos());
     let mut samples = [0.; N];
     let mut previous = [0.; 6];
     let (mut flux, mut energy) = (Vec::new(), Vec::new());
-    let mut count = 0;
-    loop {
+    for bytes in pcm.chunks(HOP * 4) {
         crate::system::check_canceled()?;
-        let mut bytes = [0u8; HOP * 4];
-        let mut n = 0;
-        while n < bytes.len() {
-            let read = reader.read(&mut bytes[n..])?;
-            if read == 0 {
-                break;
-            }
-            n += read;
-        }
-        if n == 0 {
-            break;
-        }
-        if n % 4 != 0 {
-            return fail("incomplete PCM sample");
-        }
         samples.copy_within(HOP.., 0);
         let mut power = 0.;
         for (dst, &b) in samples[HOP..]
@@ -87,7 +55,6 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
             }
             power += *dst * *dst;
         }
-        count += n / 4;
         let mut spectrum = std::array::from_fn(|i| (samples[i] * window[i], 0.));
         fft(&mut spectrum);
         let mut bands = [0.; 6];
@@ -103,7 +70,91 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
         previous = bands;
         energy.push(power);
     }
-    let duration = count as f64 / RATE as f64;
+    Ok((flux, energy))
+}
+
+// Each flux value depends on two overlapping FFTs. Include the two preceding
+// hops in the content key so an edit invalidates the correct boundary.
+fn features(mut reader: impl Read, limit: usize) -> R<(Vec<f64>, Vec<f64>, f64)> {
+    static CACHE: crate::bake_cache::BakeCache<String, (Vec<f64>, Vec<f64>)> =
+        crate::bake_cache::BakeCache::new();
+    const PREFIX: usize = N * 4;
+    let mut buffer = vec![0u8; PREFIX + HOP * 4 * 256];
+    let (mut flux, mut energy) = (Vec::new(), Vec::new());
+    let mut count = 0usize;
+    // Two feature tracks, peak/tempo work vectors and up to eight JSON output tracks.
+    let bytes_per_hop = 12 * size_of::<f64>() + 8 * size_of::<J>();
+    let max_hops = crate::system::mem_budget_bytes() / bytes_per_hop;
+    loop {
+        crate::system::check_canceled()?;
+        let bytes = &mut buffer[PREFIX..];
+        let mut n = 0;
+        while n < bytes.len() {
+            let read = reader.read(&mut bytes[n..])?;
+            if read == 0 {
+                break;
+            }
+            n += read;
+        }
+        if n == 0 {
+            break;
+        }
+        if n % 4 != 0 {
+            return fail("incomplete PCM sample");
+        }
+        count = count.saturating_add(n / 4);
+        if count.div_ceil(HOP) > max_hops {
+            return fail(
+                "beat-detect exceeds working memory, set max_duration_s or increase --mem-mb",
+            );
+        }
+        let pcm = &buffer[..PREFIX + n];
+        let key = if limit == 0 {
+            String::new()
+        } else {
+            crate::batch::sha256::stream_digest(pcm, pcm.len() as u64)?
+        };
+        let (data, hit) = CACHE.get_or_bake(
+            key,
+            limit,
+            || spectrum(pcm),
+            |k, d| k.capacity() + (d.0.capacity() + d.1.capacity()) * size_of::<f64>(),
+        )?;
+        crate::system::cache_event(if hit { "beat_fft_hit" } else { "beat_fft_miss" });
+        flux.extend_from_slice(&data.0[2..]);
+        energy.extend_from_slice(&data.1[2..]);
+        buffer.copy_within(n..n + PREFIX, 0);
+    }
+    Ok((flux, energy, count as f64 / RATE as f64))
+}
+
+fn analyze(reader: impl Read, j: &J) -> R<J> {
+    let fps = j["fps"].opt_f(30.)?;
+    if !fps.is_finite() || fps < 1. {
+        return fail("fps must be at least 1");
+    }
+    let (min, max) = (j["min_bpm"].opt_f(60.)?, j["max_bpm"].opt_f(200.)?);
+    let cap = 60. / (2. * DT);
+    if min <= 0. || min >= max || max > cap {
+        return fail(&format!(
+            "invalid BPM range: got min_bpm {min}, max_bpm {max}; need 0 < min_bpm < max_bpm <= {}",
+            cap.floor()
+        ));
+    }
+    let sensitivity = j["sensitivity"].opt_f(1.)?;
+    let (prior, prior_bpm) = (
+        j["tempo_prior_weight"].opt_f(0.12)?,
+        j["tempo_prior_bpm"].opt_f(120.)?,
+    );
+    let peak_ratio = j["energy_peak_ratio"].opt_f(0.55)?;
+    let bar = j["beats_per_bar"].opt_u(4)?;
+    if bar < 2 {
+        return fail("beats_per_bar must be at least 2");
+    }
+    let (flux, energy, duration) = features(reader, crate::system::cache_budget().shared)?;
+    if duration * fps > u32::MAX as f64 {
+        return fail("beat-detect frame number exceeds the supported integer range");
+    }
     let len = flux.len();
     let mut peaks: Vec<usize> = vec![];
     for i in 0..len {
@@ -203,11 +254,12 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
             t += period;
         }
     }
-    let mut strength = vec![0.; bar];
+    // Empty beat phases need no storage, even when the requested bar outlasts the clip.
+    let mut strength = vec![0.; bar.min(beats.len().max(1))];
     for (i, a) in accents.iter().enumerate() {
         strength[i % bar] += a;
     }
-    let offset = (0..bar)
+    let offset = (0..strength.len())
         .max_by(|&a, &b| {
             (strength[a] / beats.len().saturating_sub(a).div_ceil(bar).max(1) as f64).total_cmp(
                 &(strength[b] / beats.len().saturating_sub(b).div_ceil(bar).max(1) as f64),
@@ -271,31 +323,26 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
     Ok(result)
 }
 pub fn execute(j: &J) -> R<J> {
-    let duration = j["max_duration_s"].opt_f(600.)?;
-    if duration <= 0. {
-        return fail("max_duration_s must be positive");
+    let duration = j["max_duration_s"].opt_f(0.)?;
+    if !duration.is_finite() || duration < 0. {
+        return fail("max_duration_s must be nonnegative");
     }
     let path = j["audio"].s()?;
-    // one hop past the cap tells whether the file goes on
-    let mut child = Command::new(crate::media::ffmpeg())
+    let mut command = Command::new(crate::media::ffmpeg());
+    command
         .args(["-nostdin", "-v", "error", "-i"])
-        .arg(Path::new(path))
-        .args([
-            "-t",
-            &(duration + DT).to_string(),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "22050",
-            "-f",
-            "f32le",
-            "pipe:1",
-        ])
+        .arg(Path::new(path));
+    let mut bytes = u64::MAX;
+    if duration > 0. {
+        // Decode one extra hop so a real cut still appears in adjusted.
+        bytes = ((duration * RATE as f64).round() as u64).saturating_mul(4);
+        command.arg("-t").arg((duration + DT).to_string());
+    }
+    let mut child = command
+        .args(["-vn", "-ac", "1", "-ar", "22050", "-f", "f32le", "pipe:1"])
         .stdout(Stdio::piped())
         .spawn()?;
-    let mut capped = BufReader::new(child.stdout.take().unwrap())
-        .take((duration * RATE as f64).round() as u64 * 4);
+    let mut capped = BufReader::new(child.stdout.take().unwrap()).take(bytes);
     let result = crate::system::encoder(&child).and_then(|_| {
         let r = analyze(&mut capped, j)?;
         let mut rest = capped.into_inner();
@@ -336,6 +383,21 @@ mod tests {
             pcm[start..start + 4]
                 .copy_from_slice(&(if i % 4 == 0 { 1f32 } else { 0.5 }).to_le_bytes());
         }
+        // Changing the final sample before a chunk boundary also changes
+        // the first spectrum after it. Compare against an unsplit FFT pass.
+        for sample in [0.0f32, 0.25] {
+            let at = HOP * 4 * 256 - 4;
+            pcm[at..at + 4].copy_from_slice(&sample.to_le_bytes());
+            let (flux, energy, _) = features(pcm.as_slice(), 1 << 20)?;
+            assert_eq!((flux, energy), spectrum(&pcm)?);
+        }
+        pcm[HOP * 4 * 256 - 4..HOP * 4 * 256].fill(0);
+        let high = analyze(
+            pcm.as_slice(),
+            &obj([("fps", num(480)), ("beats_per_bar", num(16))]),
+        )?;
+        assert_eq!(high["fps"].u()?, 480);
+        assert_eq!(high["downbeats_s"].items()?.len(), 1);
         let r = analyze(pcm.as_slice(), &obj([]))?;
         assert!((r["bpm"].f()? - 120.).abs() < 1.5);
         for (k, step, n) in [("beats_s", 0.5, 16), ("downbeats_s", 2., 4)] {

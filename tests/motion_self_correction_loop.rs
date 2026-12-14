@@ -454,6 +454,70 @@ fn transactional_undo_restores_exact_state_and_bounds_snapshot_size() {
 }
 
 #[test]
+fn a_saved_edit_can_be_undone_after_motion_diff_fails() {
+    let tmp = common::TempDir::new("motion_diff_failure");
+    let dir = tmp.path();
+    write_humanoid_rig_gltf(dir, "base.gltf");
+    fs::write(dir.join("bad.json"), "[").unwrap();
+    // Cache size is daemon-wide. Keep the entire edit and undo in one owned daemon.
+    let daemon = common::TestDaemon::start(Some(2));
+    let submit = |job: &str| {
+        let out = daemon.submit(job, Some(dir));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{text}");
+        parse_json(&text)
+    };
+    let reject = |job: &str, expected: &str, models: f64| {
+        let out = daemon.submit(job, Some(dir));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!out.status.success(), "{text}");
+        let reply = parse_json(&text);
+        assert!(reply.get("error").as_str().contains(expected), "{text}");
+        assert_eq!(
+            reply
+                .get("metrics")
+                .get("cache")
+                .get("model_entries")
+                .as_f64(),
+            models
+        );
+    };
+    let sample = |model: &str| {
+        let job = format!(
+            r#"{{"op":"sample","model":"{model}","clip":"Idle","bones":["RightHand"],"frames":[0,5,10]}}"#
+        );
+        submit(&job).get("result").clone()
+    };
+    let original = sample("base.gltf");
+    let edit = |bone: &str| {
+        format!(
+            r#"{{"op":"clip-edit","model":"base.gltf","source_clip":"Idle","clip":"Idle",
+        "output":"edit.glb","thresholds":"bad.json",
+        "deltas":[{{"bone":"{bone}","from_frame":0,"to_frame":10,"trans":[0,0.3,0.45]}}]}}"#
+        )
+    };
+    reject(&edit("absent"), "missing bone absent", 1.0);
+    assert!(!dir.join("edit.glb").exists());
+
+    // Motion comparison reads thresholds after publishing the GLB and recording its checkpoint.
+    reject(&edit("RightHand"), "thresholds:", 2.0);
+    assert_ne!(sample("edit.glb"), original);
+    let saved = fs::read(dir.join("edit.glb")).unwrap();
+    reject(
+        r#"{"op":"undo","model":"edit.glb","steps":2,"output":"too-many.glb"}"#,
+        "history only has 1 step",
+        2.0,
+    );
+    assert!(!dir.join("too-many.glb").exists());
+    assert_eq!(fs::read(dir.join("edit.glb")).unwrap(), saved);
+
+    let undo = submit(r#"{"op":"undo","model":"edit.glb","output":"restored.glb"}"#);
+    assert!(undo.get("result").get("restored").as_bool());
+    assert_eq!(sample("restored.glb"), original);
+    assert_eq!(sample("base.gltf"), original);
+}
+
+#[test]
 fn motion_sheet_renders_all_four_viewports_with_velocity_trails() {
     let dir = common::temp_dir(
         std::env::temp_dir().join(format!("ff_self_corr_motion_sheet_{}", std::process::id())),

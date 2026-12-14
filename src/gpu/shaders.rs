@@ -344,12 +344,16 @@ uniform float u_ds_texel;
 uniform int u_has_env;
 uniform sampler2D u_env_tex;
 uniform float u_env_max_lod;
+uniform float u_hdri_gain; // Negative for the original studio/gradient environment.
+uniform vec3 u_hdri_sh[9];
 
 uniform int u_num_local;
 uniform vec4 u_ll_pos_range[MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_color_int[MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_dir_inner[MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_axis_len[MAX_LOCAL_LIGHTS];
+uniform int u_ies_count;
+uniform vec4 u_ies[4*MAX_LOCAL_LIGHTS];
 uniform vec4 u_ll_shadow_outer[MAX_LOCAL_LIGHTS]; // x: outer_cos, y: shadow_start_layer (-1 none), z: is_point (1/0), w: layer_uv_scale
 
 uniform sampler2DArray u_local_shadow_tex;
@@ -473,11 +477,24 @@ float local_shadow_vis(int li, vec3 p, vec3 n) {
     return persp_shadow_vis(start_layer + face, p, n, uv_scale);
 }
 
-vec3 ff_env(vec3 dir, float rough) {
-    if (u_has_env == 0) return vec3(0.0);
+vec3 ff_env_raw(vec3 dir, float rough) {
     float eu = 0.5 + atan(dir.z, dir.x) / 6.28318530718;
     float ev = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
     return textureLod(u_env_tex, vec2(eu, ev), clamp(rough, 0.0, 1.0) * u_env_max_lod).rgb;
+}
+
+vec3 ff_env(vec3 dir, float rough) {
+    if (u_has_env == 0) return vec3(0.0);
+    vec3 radiance = ff_env_raw(dir, rough);
+    return u_hdri_gain < 0.0 ? radiance : radiance * u_hdri_gain;
+}
+
+// Cosine-convolved SH coefficients store irradiance divided by pi.
+vec3 ff_hdri_diffuse(vec3 n) {
+    vec3 e = u_hdri_sh[0] + u_hdri_sh[1]*n.x + u_hdri_sh[2]*n.y + u_hdri_sh[3]*n.z
+        + u_hdri_sh[4]*(n.x*n.y) + u_hdri_sh[5]*(n.y*n.z) + u_hdri_sh[6]*(n.z*n.x)
+        + u_hdri_sh[7]*(n.x*n.x - n.y*n.y) + u_hdri_sh[8]*(3.0*n.z*n.z - 1.0);
+    return max(e, vec3(0.0)) * u_hdri_gain;
 }
 
 vec3 shade_surface(
@@ -510,7 +527,48 @@ vec3 shade_surface(
     float denom_d = max(1.0 + nh * nh * (a2 - 1.0), 0.00001);
     float d_ggx = a2 / (denom_d * denom_d);
 
-    vec3 env_col = ff_env(refl, surf_rough);
+    // Rough HDR lobes see the hemisphere above the surface, not just the
+    // horizon along the ideal mirror ray. Keep the studio lookup unchanged.
+    vec3 env_dir = u_hdri_gain < 0.0 ? refl : normalize(mix(refl, n, surf_rough * surf_rough));
+    vec3 env_col = ff_env(env_dir, surf_rough);
+#ifdef FF_PLANAR_RECEIVER
+    vec3 film_radiance = vec3(0.0);
+    if (ff_planar_weight > 0.0) {
+        // The mirror camera keeps the reflected right axis and negates the reflected up axis.
+        vec2 uv = gl_FragCoord.xy / u_view_size;
+        uv.y = 1.0 - uv.y;
+        // The mirror focal length scales with height. Rounded target widths
+        // can change the aspect ratio, especially on downscaled previews.
+        vec2 mirror_size = vec2(textureSize(u_planar_tex, 0));
+        float aspect_scale = (u_view_size.x * mirror_size.y) / (u_view_size.y * mirror_size.x);
+        uv.x = 0.5 + (uv.x - 0.5) * aspect_scale;
+        // A level water film covers the substrate. Its colour and grit must
+        // never steer the reflected camera ray as the eye moves.
+        if (u_wet_film == 0) {
+            vec2 tilt = vec2(dot(n.xz, u_view_right.xz), -dot(n.xz, u_view_up.xz));
+            uv += tilt * (0.08 * surf_rough);
+        }
+        float radius = 0.035 * surf_rough * surf_rough;
+        float height = mirror_size.y;
+        float lod = log2(1.0 + radius * height);
+        vec3 mirror;
+        if (u_planar_stretch > 0.0) {
+            // Nine equal taps, centred on the projection. A wider mip bridges
+            // the sample gaps when the streak spans many mirror texels.
+            vec2 delta = vec2(0.001, 0.012) * (surf_rough * u_planar_stretch);
+            lod = max(lod, log2(max(delta.y * height, 1.0)));
+            mirror = vec3(0.0);
+            for (int i = -4; i <= 4; ++i)
+                mirror += textureLod(u_planar_tex, uv + float(i) * delta, lod).rgb;
+            mirror *= 1.0 / 9.0;
+        } else {
+            mirror = textureLod(u_planar_tex, uv, lod).rgb;
+        }
+        mirror *= max(1.0, u_planar.y);
+        env_col = mix(env_col, mirror, ff_planar_weight);
+        film_radiance = mirror * ff_planar_weight;
+    }
+#endif
 
     vec3 f0 = vec3(surf_diel) + (surf_base - vec3(surf_diel)) * surf_metal;
     float g1 = 1.0 - nv;
@@ -587,6 +645,12 @@ vec3 shade_surface(
 
         float nll = dot(n, l_diff);
         if (nll <= 0.0) continue;
+        if (li < u_ies_count && u_ies[li*4].x >= 0.0) {
+            float x = degrees(acos(clamp(dot(ldir,-l_diff),0.0,1.0)))/6.0;
+            int a = min(int(x),14);
+            int b = a+1;
+            radiance *= mix(u_ies[li*4+a/4][a%4],u_ies[li*4+b/4][b%4],x-float(a));
+        }
         float lvis = local_shadow_vis(li, p, n);
         if (lvis <= 0.0) continue;
 
@@ -606,11 +670,34 @@ vec3 shade_surface(
     vec3 ambient_gain = u_lights_ambient / max(u_pbr_ambient_base, 1e-5);
     float ambient = (0.17 + 0.16 * (1.0 + n.y)) * surf_ao * (u_lighting_dramatic != 0 ? 0.45 : 1.0);
 
+    vec3 ambient_light = ambient * ambient_gain;
+    if (u_hdri_gain > 0.0) ambient_light += ff_hdri_diffuse(n) * surf_ao;
+
     if (!npr_active) {
         vec3 fres = f0 + (1.0 - f0) * grazing;
         vec3 direct = visibility * nl * (u_lights_intensity[0] / 1.6) * u_lights_color[0];
         vec3 dir_spec = fres * (direct * d_ggx / (4.0 * max(nv + nl - nv * nl, 0.03)));
-        vec3 ind_spec = fres * (env_col * surf_ao);
+        vec3 env_fres = fres;
+        if (u_hdri_gain >= 0.0) {
+            // Karis' analytic split-sum GGX fit. Schlick alone makes even
+            // rough dielectrics reflect the full panorama at grazing angles.
+            float smoothness = 1.0 - surf_rough;
+            float a = smoothness * min(smoothness * smoothness, exp2(-9.28 * nv));
+            float bias = 1.04 * (a + 0.0425 - 0.0275 * surf_rough);
+            env_fres = max(vec3(0.0), f0 * (1.04 - 0.572 * surf_rough - bias)
+                + (bias + 0.022 * surf_rough - 0.04));
+        }
+        vec3 ind_spec = env_fres * (env_col * surf_ao);
+#ifdef FF_PLANAR_RECEIVER
+        if (ff_planar_weight > 0.0 && u_planar_stretch > 0.0) {
+            // Replace only the mirror's Fresnel term with a thin wet film's.
+            // Use the horizontal plane normal so grain cannot flicker in the highlight.
+            float g = 1.0 - clamp(eye.y, 0.0, 1.0);
+            float film_fres = 0.085 + 0.85 * g * g * g * g;
+            float film = min(u_planar_stretch, 1.0) * (1.0 - surf_metal);
+            ind_spec += (film_fres - env_fres) * film_radiance * (surf_ao * film);
+        }
+#endif
         if (glint_cap > 0.0) {
             float hs = max(dir_spec.r, max(dir_spec.g, dir_spec.b));
             float knee = 1.0 / (1.0 + hs / glint_cap);
@@ -618,11 +705,18 @@ vec3 shade_surface(
             dir_spec *= knee * mix(0.30, 1.0, nv_s);
             ind_spec *= mix(0.45, 1.0, nv_s);
         }
-        return surf_base * (1.0 - surf_metal) * (ambient * ambient_gain + direct * 1.6 + fill)
+        vec3 lit = surf_base * (1.0 - surf_metal) * (ambient_light + direct * 1.6 + fill)
             + dir_spec + ind_spec
-            + surf_sheen * grazing * (ambient * ambient_gain + direct)
+            + surf_sheen * grazing * (ambient_light + direct)
             + local_rgb
             + surf_emit;
+#ifdef FF_PLANAR_RECEIVER
+        if (u_wet_film != 0 && ff_planar_weight > 0.0) {
+            float wet = (1.0 - smoothstep(0.1125 * u_planar.z, u_planar.z, surf_rough)) * (1.0 - surf_metal);
+            lit -= (lit - ind_spec) * (0.58 * wet * min(u_planar.y, 1.0));
+        }
+#endif
+        return lit;
     }
 
     float raw_nl = dot(n, key);
@@ -648,7 +742,7 @@ vec3 shade_surface(
     if (npr_ramp_mode == 0) {
         vec3 fres = f0 + (1.0 - f0) * grazing;
         vec3 direct = visibility * eff_nl * key_rgb;
-        shaded_base = surf_base * (1.0 - surf_metal) * (ambient * ambient_gain + direct * 1.6 + fill);
+        shaded_base = surf_base * (1.0 - surf_metal) * (ambient_light + direct * 1.6 + fill);
         stylized_spec = fres * (env_col * surf_ao + direct * d_ggx / (4.0 * max(nv + eff_nl - nv * eff_nl, 0.03)));
     } else if (npr_ramp_mode == 1) {
         float nb = max(npr_bands, 2.0);
@@ -659,7 +753,7 @@ vec3 shade_surface(
         float t = clamp((frac - (0.5 - 0.5 * w)) / w, 0.0, 1.0);
         float q = (base_band + t * t * (3.0 - 2.0 * t)) / nb;
         vec3 lit_col = surf_base * key_rgb * (0.35 + 1.15 * q);
-        vec3 shad_col = surf_base * npr_tint * (0.45 * light_gain + ambient * ambient_gain);
+        vec3 shad_col = surf_base * npr_tint * (0.45 * light_gain + ambient_light);
         shaded_base = shad_col * (1.0 - q) + lit_col * q + surf_base * fill * 0.4;
         float st = clamp((d_ggx * (1.0 - surf_rough * 0.7) - 0.5) * 2.5, 0.0, 1.0);
         stylized_spec = st * st * (3.0 - 2.0 * st) * visibility * key_rgb * (0.15 + 0.45 * f0);
@@ -676,7 +770,7 @@ vec3 shade_surface(
         vec3 ink_col = surf_base * 0.4 + vec3(luma) * 0.6;
         vec3 warm = vec3(1.02, 0.99, 0.92);
         vec3 wash_col = surf_base * (1.0 + npr_tint.x * (warm - 1.0));
-        shaded_base = ink_col * (1.0 - q) * (0.28 * light_gain + ambient * ambient_gain)
+        shaded_base = ink_col * (1.0 - q) * (0.28 * light_gain + ambient_light)
             + wash_col * (0.32 + 1.05 * q) * key_rgb
             + surf_base * fill * 0.25;
     }
@@ -684,7 +778,7 @@ vec3 shade_surface(
     vec3 sss_term = surf_base * npr_sss_col * sss_band * key_rgb;
     vec3 rim_term = rim * npr_rim_col * light_gain;
     return shaded_base + stylized_spec + sss_term + rim_term
-        + surf_sheen * grazing * (ambient * ambient_gain + key_lit * key_rgb)
+        + surf_sheen * grazing * (ambient_light + key_lit * key_rgb)
         + local_rgb + surf_emit;
 }
 "#;
@@ -695,7 +789,7 @@ pub(crate) fn backdrop_floor_fs() -> String {
 in vec2 v_uv;
 layout(location = 0) out vec4 out_rt0; // hdr rgb + scene alpha
 layout(location = 1) out vec4 out_rt1; // view normal + inv_z
-layout(location = 2) out vec4 out_rt2; // rough, f0, hero_mask, unused
+layout(location = 2) out vec4 out_rt2; // rough, f0, hero_mask, planar reflection weight
 layout(location = 3) out vec4 out_rt3; // albedo, vfx_cover
 layout(location = 4) out vec4 out_rt4; // mask rgb + mask_id
 layout(location = 5) out vec4 out_rt5; // emission
@@ -705,6 +799,7 @@ layout(location = 5) out vec4 out_rt5; // emission
 
 uniform int u_has_backdrop;
 uniform sampler2D u_backdrop_tex;
+uniform float u_hdri_sky_gain;
 uniform int u_has_vol_sky;
 uniform sampler2D u_vol_sky_tex;
 uniform float u_sky_min_el;
@@ -727,7 +822,9 @@ void main() {{
 
     vec4 bg = vec4(0.0, 0.0, 0.0, 0.0);
     if (u_transparent == 0) {{
-        if (u_has_vol_sky != 0) {{
+        if (u_hdri_sky_gain >= 0.0) {{
+            bg = vec4(ff_env_raw(normalize(ray), 0.0) * u_hdri_sky_gain, 0.0);
+        }} else if (u_has_vol_sky != 0) {{
             vec3 rd = normalize(ray);
             float az = atan(rd.x, rd.z);
             float el = asin(clamp(rd.y, -1.0, 1.0));
@@ -969,6 +1066,14 @@ void main() {
 pub(crate) fn mesh_fs() -> String {
     format!(
         r#"#version 330 core
+#define FF_PLANAR_RECEIVER
+uniform int u_planar_pass; // 0 off, 1 mirrored view, 2 main view
+uniform int u_planar_aa; // 0 off, otherwise samples per output axis
+uniform vec4 u_planar; // relative plane height, strength, roughness cutoff, tolerance
+uniform float u_planar_stretch;
+uniform int u_wet_film;
+uniform sampler2D u_planar_tex;
+float ff_planar_weight = 0.0;
 in vec3 v_world_pos;
 in vec3 v_world_norm;
 in vec3 v_view_norm;
@@ -1458,6 +1563,7 @@ vec4 eval_proc(
 }}
 
 void main() {{
+    if (u_planar_pass == 1 && v_world_pos.y <= u_planar.x + u_planar.w) discard;
     vec3 wn = v_world_norm;
     if (u_flat_shading != 0) {{
         wn = normalize(cross(dFdx(v_world_pos), dFdy(v_world_pos)));
@@ -1470,13 +1576,22 @@ void main() {{
     vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
     if (dot(wn, eye) < 0.0) wn = -wn;
     vec3 geometric = wn;
+    bool ff_planar_surface = u_planar_pass == 2 && u_is_blend == 0 && geometric.y > 0.98
+        && abs(v_world_pos.y - u_planar.x) <= u_planar.w;
+    bool filter_spec = ff_planar_surface && u_planar_aa > 0 && u_pbr != 0 && u_unlit == 0;
+    // Expand texture derivatives to one output pixel before nonlinear shading.
+    // Specular maps get a wider footprint near grazing angles.
+    float footprint = float(max(u_planar_aa, 1));
+    float spec_scale = footprint * mix(1.25, 2.25, 1.0 - abs(eye.y));
 
     vec4 base = u_base_factor;
     if (!gl_FrontFacing && u_has_back_tex != 0) {{
         vec4 s = texture(u_back_tex, sel_uv(0));
         base *= vec4(srgb_dec(s.rgb), s.a);
     }} else if (u_has_tex[0] != 0) {{
-        vec4 s = texture(u_tex[0], sel_uv(u_tex_uv[0]));
+        vec4 s = filter_spec ? textureGrad(u_tex[0], sel_uv(u_tex_uv[0]),
+            dFdx(sel_uv(u_tex_uv[0])) * footprint * 1.25, dFdy(sel_uv(u_tex_uv[0])) * footprint * 1.25)
+            : texture(u_tex[0], sel_uv(u_tex_uv[0]));
         base *= vec4(srgb_dec(s.rgb), s.a);
     }}
     float alpha = base.a * v_color.a * u_mat_opacity;
@@ -1516,7 +1631,9 @@ void main() {{
     float rough = u_rough;
     float metal = u_metallic;
     if (u_has_tex[2] != 0) {{
-        vec4 mr = texture(u_tex[2], sel_uv(u_tex_uv[2]));
+        vec4 mr = filter_spec ? textureGrad(u_tex[2], sel_uv(u_tex_uv[2]),
+            dFdx(sel_uv(u_tex_uv[2])) * spec_scale, dFdy(sel_uv(u_tex_uv[2])) * spec_scale)
+            : texture(u_tex[2], sel_uv(u_tex_uv[2]));
         rough *= mr.g;
         metal *= mr.b;
     }}
@@ -1531,8 +1648,12 @@ void main() {{
     }}
     if (u_has_tex[1] != 0) {{
         vec2 nuv = sel_uv(u_tex_uv[1]);
-        vec3 mapn = texture(u_tex[1], nuv).xyz * 2.0 - 1.0;
+        vec3 mapn = (filter_spec ? textureGrad(u_tex[1], nuv,
+            dFdx(nuv) * spec_scale, dFdy(nuv) * spec_scale)
+            : texture(u_tex[1], nuv)).xyz * 2.0 - 1.0;
         mapn.xy *= u_norm_scale;
+        // A thin pool hides the aggregate below it; retain relief on dry patches.
+        if (filter_spec) mapn.xy *= smoothstep(0.045, 0.32, rough);
         vec3 dp1 = dFdx(v_world_pos);
         vec3 dp2 = dFdy(v_world_pos);
         vec2 duv1 = dFdx(nuv);
@@ -1605,6 +1726,10 @@ void main() {{
         if (u_unlit != 0) {{
             rgb = surf_base + emit;
         }} else {{
+            if (ff_planar_surface && rough < u_planar.z) {{
+                ff_planar_weight = min(u_planar.y, 1.0)
+                    * (1.0 - smoothstep((u_wet_film != 0 ? 0.1125 : 0.35) * u_planar.z, u_planar.z, rough));
+            }}
             rgb = shade_surface(
                 v_world_pos, wn, eye, surf_base, rough, metal, ao, emit, diel, sheen,
                 u_npr_ramp, u_npr_bands, u_npr_param1, u_npr_tint,
@@ -1645,7 +1770,7 @@ void main() {{
 
     out_rt0 = vec4(rgb, 1.0);
     out_rt1 = vec4(final_vn, u_is_emitter != 0 ? -inv_z : inv_z);
-    out_rt2 = vec4(clamp(rough, 0.0, 1.0), clamp(f0_avg, 0.0, 1.0), u_hero_mask, 0.0);
+    out_rt2 = vec4(clamp(rough, 0.0, 1.0), clamp(f0_avg, 0.0, 1.0), u_hero_mask, ff_planar_weight);
     out_rt3 = vec4(clamp(surf_base, 0.0, 1.0), 0.0);
     out_rt4 = vec4(u_mask_rgb, u_mask_id);
     out_rt5 = vec4(u_is_emitter != 0 ? emit : vec3(0.0), 1.0);
@@ -2247,9 +2372,9 @@ void main() {
     float iz = abs(texelFetch(u_rt1, px, 0).w);
     if (iz <= 0.0 || u_strength <= 0.0) return;
 
-    vec2 surf = texelFetch(u_rt2, px, 0).rg;
+    vec4 surf = texelFetch(u_rt2, px, 0);
     float rough = surf.x;
-    if (rough >= 0.55) return;
+    if (rough >= 0.55 || surf.a >= 1.0) return;
     float f0 = surf.y;
 
     float depth = 1.0 / iz;
@@ -2321,7 +2446,7 @@ void main() {
     float ex = clamp(min(best.x, u_size.x - best.x) / (u_size.x * 0.08), 0.0, 1.0);
     float ey = clamp(min(best.y, u_size.y - best.y) / (u_size.y * 0.08), 0.0, 1.0);
     float df = clamp(1.0 - best.z / 16.0, 0.2, 1.0);
-    float w = fres * rf * ex * ey * df * u_strength * 1.35;
+    float w = fres * rf * ex * ey * df * u_strength * 1.35 * (1.0 - surf.a);
     out_hdr.rgb += min(hit_rgb * w, vec3(5.5));
 }
 "#;
@@ -2337,16 +2462,34 @@ layout(location = 0) out vec4 out_hdr;
 
 uniform sampler2D u_hdr;
 uniform sampler2D u_rt1;
-uniform float u_ll_scatter[MAX_LOCAL_LIGHTS];
+uniform vec3 u_ll_scatter_glow[MAX_LOCAL_LIGHTS]; // scatter, halo radius in metres, gain
+uniform float u_view_near;
+
+float glowVisibility(float iz, float z, float radius) {{
+    if (iz <= 0.0) return 1.0;
+    // A bulb may sit inside its own luminous housing.
+    float bias = min(0.35, radius * 0.3);
+    return smoothstep(z - bias, z - bias * 0.45, 1.0 / iz);
+}}
 // volumetric_scale: 0 = hdr + scatter, 1 = scatter only (reduced-res target), 2 = copy hdr
 uniform int u_mode;
 uniform vec2 u_px_scale; // full-res px per target px (1 at full res)
+
+float glowInverseDepth(ivec2 px) {{
+    vec4 sampleZ = texelFetch(u_rt1, px, 0);
+    if (u_mode != 3) return abs(sampleZ.w);
+    if (sampleZ.r == FF_DEPTH_EMPTY) return 0.0;
+    float z = u_view_ortho != 0
+        ? ff_ortho_nz(sampleZ.r) * max(u_view_range.y * 2.0, 100.0) + 0.001
+        : ff_view_z(sampleZ.r, u_view_near);
+    return 1.0 / max(z, 0.00001);
+}}
 
 void main() {{
     vec2 fc = gl_FragCoord.xy * u_px_scale;
     ivec2 px = ivec2(fc);
     vec4 c0 = texelFetch(u_hdr, px, 0);
-    out_hdr = u_mode == 1 ? vec4(0.0) : c0;
+    out_hdr = (u_mode == 1 || u_mode == 3) ? vec4(0.0) : c0;
     if (u_mode == 2) return;
 
     float ff_x = fc.x;
@@ -2359,7 +2502,7 @@ void main() {{
     float rlen = length(ray);
     vec3 rdir = ray / max(rlen, 1e-6);
 
-    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    float iz = glowInverseDepth(px);
     float d_surf = iz > 0.0 ? (1.0 / iz) * rlen : 40.0;
     float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * ff_y));
     float G = 0.55;
@@ -2367,10 +2510,28 @@ void main() {{
     float inv4pi = 1.0 / (4.0 * 3.14159265359);
 
     for (int li = 0; li < u_num_local; li++) {{
-        float scat = u_ll_scatter[li];
+        vec3 params = u_ll_scatter_glow[li];
+        vec3 lpos = u_ll_pos_range[li].xyz;
+        if (params.z > 0.0) {{
+            vec3 q = lpos - u_view_eye;
+            float z = dot(q, -u_view_back);
+            float d = length(lpos - origin - ray * z);
+            if (z > u_view_near && d < params.y) {{
+                vec2 center = u_view_size * 0.5 + vec2(dot(q, u_view_right), dot(q, u_view_up))
+                    * (u_view_focal / (u_view_ortho != 0 ? 1.0 : z));
+                if (all(greaterThanEqual(center, vec2(0.0))) && all(lessThan(center, u_view_size))) {{
+                    float front = glowInverseDepth(ivec2(center));
+                    float visibility = glowVisibility(front, z, params.y) * glowVisibility(iz, z, params.y);
+                    float falloff = 1.0 - d / params.y;
+                    falloff *= falloff;
+                    out_hdr.rgb += u_ll_color_int[li].rgb * (params.z * visibility * falloff * falloff);
+                }}
+            }}
+        }}
+        if (u_mode == 3) continue;
+        float scat = params.x;
         float lint = u_ll_color_int[li].w;
         if (scat <= 0.0 || lint <= 0.0) continue;
-        vec3 lpos = u_ll_pos_range[li].xyz;
         float range = u_ll_pos_range[li].w;
         vec3 oc = origin - lpos;
         float b = dot(oc, rdir);
@@ -2488,7 +2649,7 @@ uniform int u_contact;
 uniform float u_focal;
 uniform int u_ortho;
 uniform vec3 u_view_key;
-uniform int u_has_fog;
+uniform int u_has_fog; // 0 off, 1 ramp, 2 exp2
 uniform vec4 u_fog_rgb_density;
 uniform vec2 u_fog_range;
 uniform int u_fog_display; // legacy frame: u_hdr holds display sRGB, so fog mixes in linear like the CPU
@@ -2596,7 +2757,15 @@ void main() {
     if (u_has_fog != 0) {
         float u = clamp((d - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1e-5), 0.0, 1.0);
         float dens = u_fog_rgb_density.w;
+#ifdef FF_LAYERED_FOG
+        float ft = ff_fog_layer(u, d, dens);
+#else
         float ft = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
+        if (u_has_fog == 2) {
+            float tau = dens * clamp(d - u_fog_range.x, 0.0, u_fog_range.y - u_fog_range.x);
+            ft = 1.0 - exp(-tau * tau);
+        }
+#endif
         vec3 lin = u_fog_display != 0
             ? mix(res / 12.92, pow((res + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), res))
             : res;
@@ -2636,6 +2805,7 @@ void main() {
 /// `fog_share` of film.rs for `fog.height` / `fog.noise`: o -> p is the pixel's view ray, world
 /// values minus the render origin; the noise term scales the optical depth.
 const FOG_LAYER_GLSL: &str = r#"
+#define FF_LAYERED_FOG
 uniform vec4 u_fog_layer; // base_y - origin.y, falloff_m, noise scale_m, noise amount
 uniform vec4 u_fog_has_wind; // has height, has noise, (origin.x - wind.x t) / scale_m, (origin.z - wind.z t) / scale_m
 uniform vec3 u_fog_eye;
@@ -2653,12 +2823,18 @@ float ff_fog_layer(float u, float d, float dens) {
         vec3 q = vec3(p.x / u_fog_layer.z + u_fog_has_wind.z, 0.0, p.z / u_fog_layer.z + u_fog_has_wind.w);
         n = 1.0 + u_fog_layer.w * (2.0 * ff_fbm(q) - 1.0);
     }
+    float layer = 1.0;
     if (u_fog_has_wind.x > 0.5) {
         float ho = max((o.y - u_fog_layer.x) / u_fog_layer.y, -40.0);
         float hp = max((p.y - u_fog_layer.x) / u_fog_layer.y, -40.0);
         float x = hp - ho;
         float shape = abs(x) < 1e-4 ? exp(-(ho + hp) * 0.5) : (exp(-ho) - exp(-hp)) / x;
-        return u * (1.0 - exp(-dens * d * shape * n));
+        if (u_has_fog != 2) return u * (1.0 - exp(-dens * d * shape * n));
+        layer = shape;
+    }
+    if (u_has_fog == 2) {
+        float tau = dens * clamp(d - u_fog_range.x, 0.0, u_fog_range.y - u_fog_range.x) * layer * n;
+        return 1.0 - exp(-tau * tau);
     }
     float f = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
     return 1.0 - pow(max(1.0 - f, 0.0), n);
@@ -2669,17 +2845,11 @@ float ff_fog_layer(float u, float d, float dens) {
 /// `AO_FOG_FS` with the fog layer of `FOG_LAYER_GLSL`; compiled only for shots with `fog.height` or
 /// `fog.noise`, so `AO_FOG_FS` stays the program of every other shot.
 pub(crate) fn ao_fog_layered_fs() -> String {
-    AO_FOG_FS
-        .replacen(
-            "void main() {",
-            &format!("{GLSL_COMMON_NOISE}{FOG_LAYER_GLSL}void main() {{"),
-            1,
-        )
-        .replacen(
-            "float ft = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;",
-            "float ft = ff_fog_layer(u, d, dens);",
-            1,
-        )
+    AO_FOG_FS.replacen(
+        "void main() {",
+        &format!("{GLSL_COMMON_NOISE}{FOG_LAYER_GLSL}void main() {{"),
+        1,
+    )
 }
 
 pub(crate) fn outline_fs() -> String {
@@ -2869,8 +3039,10 @@ void main() {
     vec4 c0 = texelFetch(u_hdr, px, 0);
     vec2 p = (gl_FragCoord.xy / u_size) * 2.0 - 1.0;
     float r2_e = p.x * p.x + p.y * p.y * 0.26;
-    float edge_coc = u_edge_blur * smoothstep(0.28, 1.22, r2_e);
     float iz = abs(texelFetch(u_rt1, px, 0).w);
+    // Match apply_anamorphic_dof: no extra softness in front of the focus plane.
+    float far_weight = smoothstep(0.0, 1.0, 1.0 - u_focus * iz);
+    float edge_coc = u_edge_blur * smoothstep(0.28, 1.22, r2_e) * far_weight;
     float d0 = iz > 0.0 ? 1.0 / iz : 1e6;
     float dof_coc = (iz > 0.0 && u_aperture > 0.0)
         ? abs(d0 - u_focus) * u_aperture * 8.0 / max(d0, 0.1)
@@ -3858,6 +4030,7 @@ pub(crate) const CUSTOM_FS_PRELUDE: &str = r#"#version 330 core
 // A blend opaque mesh that lands in the blend pass uses the alpha equation. Back faces are culled unless double_sided is true, or double_sided is absent and the glTF material is doubleSided. depth_test false (default true) passes every fragment in either pass; depth_write still applies. Meshes of instances[] never run custom_shader: adjusted gets field instances.<i>, why custom_shader_not_drawn_on_instances.
 // Opaque pass out_rt2: r = roughness 0.85, g = F0 0.04 (read by SSR and SSGI) unless your file uses the opt-in rt2 group.
 // Opt-in groups: a group is compiled in when your file uses one of its names without declaring that name (custom_shader.uniforms keys count as declared); then your file must not redeclare a group name, except as a function overload with other parameter types. A file that uses no group name compiles to the same program as without groups.
+// Opt-in rt1: assign vec3 ff_out_normal in shade_custom() the same world-space normal passed to ff_lit. Opaque only. The engine normalizes it, faces it toward the eye and converts it to view space for the normal pass, SSR, SSAO and SSGI. Zero or unset keeps the mesh normal.
 // Opt-in rt2: float ff_out_rough = 0.85; float ff_out_f0 = 0.04; globals shade_custom() may assign; in the opaque pass main() writes clamp(ff_out_rough, 0, 1) to out_rt2.r and clamp(ff_out_f0, 0, 1) to out_rt2.g (built-in materials write their roughness and metal-weighted scalar F0 there).
 // Opt-in lighting: the lighting source the built-in meshes compile, bound per draw in both passes; positions are in v_world_pos space (world minus u_render_origin), directions in world space, unit length.
 // vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n): built-in surface shading at v_world_pos (shade_surface, NPR off): key light times dir_shadow_vis, 2 fill lights, ambient, ff_env reflection, each local light times local_shadow_vis; n is normalized and turned to face the camera; ao 1, emission 0, dielectric F0 0.04, sheen 0; linear rgb in the units of shade_custom() rgb.
@@ -3924,8 +4097,11 @@ uniform int u_is_emitter; // 1 when ao or contact shadows are on and the materia
 
 /// Appended after the custom_shader file: calls the user's `vec4 shade_custom()`.
 pub(crate) const CUSTOM_FS_MAIN: &str = r#"
+uniform int u_planar_pass;
+uniform vec4 u_planar;
 
 void main() {
+    if (u_planar_pass == 1 && v_world_pos.y <= u_planar.x + u_planar.w) discard;
     vec4 res = shade_custom();
     float a = clamp(res.a * u_mat_opacity, 0.0, 1.0);
     if (u_is_blend != 0) {
@@ -3945,6 +4121,15 @@ void main() {
 }
 "#;
 
+/// Opaque only. Keep the original view normal when a shader assigns only on some branches.
+const CUSTOM_FS_RT1_OPTIN: &str = r#"if (dot(ff_out_normal, ff_out_normal) > 1e-12) {
+        vec3 n = normalize(ff_out_normal);
+        vec3 eye = u_view_ortho != 0 ? u_view_back : u_view_eye - v_world_pos;
+        if (dot(n, eye) < 0.0) n = -n;
+        vn = vec3(dot(n, u_view_right), dot(n, u_view_up), dot(n, u_view_back));
+    }
+    "#;
+
 /// Prelude "Opt-in rt2" group: its globals, and the out_rt2 line of main() it replaces.
 const CUSTOM_FS_RT2: &str = "float ff_out_rough = 0.85;\nfloat ff_out_f0 = 0.04;\n";
 const CUSTOM_FS_RT2_NAMES: [&str; 2] = ["ff_out_rough", "ff_out_f0"];
@@ -3955,17 +4140,27 @@ const CUSTOM_FS_RT2_OPTIN: &str =
 /// Prelude "Opt-in lighting" group after the engine lighting source: the built-in mesh shading of
 /// mesh_fs main() for a caller-given surface.
 const CUSTOM_FS_LIT: &str = r#"
-vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n) {
-    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
+vec3 ff_surface_at(vec3 p, vec3 albedo, float rough, float metal, vec3 n) {
+    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - p);
     vec3 nn = normalize(n);
     if (dot(nn, eye) < 0.0) nn = -nn;
     return shade_surface(
-        v_world_pos, nn, eye, albedo, rough, metal, 1.0, vec3(0.0), 0.04, 0.0,
+        p, nn, eye, albedo, rough, metal, 1.0, vec3(0.0), 0.04, 0.0,
         0, 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0), 0.0, 0.0, vec3(0.0),
-        dir_shadow_vis(v_world_pos, nn), 0.0
+        dir_shadow_vis(p, nn), 0.0
     );
 }
 "#;
+
+pub(crate) fn screen_lighting() -> &'static str {
+    static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SRC.get_or_init(|| {
+        format!(
+            "{GLSL_COMMON_NOISE}{GLSL_LIGHTING}{CUSTOM_FS_LIT}{}",
+            include_str!("screen/surface.glsl")
+        )
+    })
+}
 
 /// Source and global names of the prelude "Opt-in lighting" group: `GLSL_COMMON_NOISE` and
 /// `GLSL_LIGHTING` (minus the uniforms the prelude already declares), then `CUSTOM_FS_LIT`.
@@ -3983,7 +4178,13 @@ fn custom_fs_lighting() -> &'static (String, Vec<String>) {
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        let src = format!("{GLSL_COMMON_NOISE}{lighting}{CUSTOM_FS_LIT}");
+        let src = format!(
+            "{GLSL_COMMON_NOISE}{lighting}{CUSTOM_FS_LIT}
+vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n) {{
+    return ff_surface_at(v_world_pos, albedo, rough, metal, n);
+}}
+"
+        );
         let names = crate::shader_contract::glsl_globals(&src)
             .into_iter()
             .map(|g| g.name)
@@ -4011,6 +4212,10 @@ pub(crate) fn build_custom_mesh_fs(
     if lit {
         src.push_str(lit_src);
     }
+    let rt1 = wants("ff_out_normal");
+    if rt1 {
+        src.push_str("vec3 ff_out_normal = vec3(0.0);\n");
+    }
     let rt2 = CUSTOM_FS_RT2_NAMES.iter().any(|&n| wants(n));
     if rt2 {
         src.push_str(CUSTOM_FS_RT2);
@@ -4023,10 +4228,15 @@ pub(crate) fn build_custom_mesh_fs(
     src.push('\n');
     let user_start_line = src.lines().count() + 1;
     src.push_str(&spec.source);
+    let main_start = src.len();
     if rt2 {
         src.push_str(&CUSTOM_FS_MAIN.replacen(CUSTOM_FS_RT2_DEFAULT, CUSTOM_FS_RT2_OPTIN, 1));
     } else {
         src.push_str(CUSTOM_FS_MAIN);
+    }
+    if rt1 {
+        let offset = src[main_start..].find("out_rt1 =").unwrap();
+        src.insert_str(main_start + offset, CUSTOM_FS_RT1_OPTIN);
     }
     (src, user_start_line, lit)
 }
@@ -4401,6 +4611,23 @@ mod tests {
             format!("{CUSTOM_FS_PRELUDE}uniform vec4 u_xtra;\n\n{source}{CUSTOM_FS_MAIN}")
         );
         assert_eq!(full.lines().nth(user_line - 1), source.lines().next());
+    }
+
+    #[test]
+    fn custom_shader_normal_is_opt_in_independent_of_lighting_and_rt2() {
+        let (plain, _, _) = custom_fs("vec3 ff_out_normal; vec4 shade_custom(){ return u_xtra; }");
+        assert!(plain.ends_with(CUSTOM_FS_MAIN));
+        for extra in ["", "ff_out_rough = 0.2;"] {
+            let source = format!(
+                "vec4 shade_custom(){{ ff_out_normal = v_world_norm; {extra} return u_xtra; }}"
+            );
+            let (full, line, lit) = custom_fs(&source);
+            assert!(!lit);
+            assert_eq!(full.lines().nth(line - 1), Some(source.as_str()));
+            assert_eq!(full.matches("vec3 ff_out_normal =").count(), 1);
+            assert!(full.contains(CUSTOM_FS_RT1_OPTIN));
+            assert_eq!(full.contains(CUSTOM_FS_RT2_OPTIN), !extra.is_empty());
+        }
     }
 
     #[test]

@@ -224,12 +224,15 @@ mod tests {
             }
             assert_eq!(raw.len(), N * (1 + 3 * N));
             let mut rgb = Vec::with_capacity(N * N * 3);
-            for row in raw.chunks_exact(1 + 3 * N) {
+            for row in raw.as_chunks::<{ 1 + 3 * N }>().0 {
                 assert_eq!(row[0], 0);
                 rgb.extend_from_slice(&row[1..]);
             }
             assert!(
-                rgb.chunks_exact(3).any(|pixel| pixel != [128, 128, 255]),
+                rgb.as_chunks::<3>()
+                    .0
+                    .iter()
+                    .any(|&pixel| pixel != [128, 128, 255]),
                 "{kind:?}"
             );
             for horizontal in [true, false] {

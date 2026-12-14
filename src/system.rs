@@ -72,13 +72,28 @@ pub fn check_canceled() -> R<()> {
     }
     Ok(())
 }
-pub fn publish(tmp: &Path, path: &Path) -> R<()> {
-    check_canceled()?;
-    std::fs::hard_link(tmp, path)?;
+fn record_output(path: &Path) {
     if let Some(c) = context() {
         c.outputs.lock().unwrap().push(path.to_owned());
     }
+}
+pub fn publish(tmp: &Path, path: &Path) -> R<()> {
+    check_canceled()?;
+    std::fs::hard_link(tmp, path)?;
+    record_output(path);
     Ok(())
+}
+pub(crate) fn publish_staged(tmp: &mut std::path::PathBuf, path: &Path) -> R<()> {
+    #[cfg(windows)]
+    {
+        check_canceled()?;
+        if win::move_new(tmp, path) {
+            tmp.clear();
+            record_output(path);
+            return Ok(());
+        }
+    }
+    publish(tmp, path)
 }
 pub fn publish_replace(tmp: &Path, path: &Path) -> R<()> {
     check_canceled()?;
@@ -115,32 +130,23 @@ pub fn threads() -> usize {
     CPU_LIMIT.load(std::sync::atomic::Ordering::Relaxed).max(1)
 }
 pub fn mem_budget_bytes() -> usize {
-    MEM_BUDGET
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .max(DEFAULT_MEM_BUDGET)
+    MEM_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
 }
-/// Byte shares of what a resident process keeps between requests. The total is `FORMFRAME_CACHE_MB`
-/// (MiB), else the room between one job's working-memory budget (`--mem-mb`) and `ram_line_bytes`,
-/// so full caches plus a job at its budget reach that line and no further: the budget
-/// itself above two workers, 220 MB on a default one- or two-worker daemon. Each cache drops its least
-/// recently used (job records: oldest finished) entries to stay inside its share.
+/// Per-daemon retention budget, independent of per-job working memory.
+/// FORMFRAME_CACHE_MB overrides the default quarter of physical RAM.
 pub struct CacheBudget {
-    pub models: usize,
+    pub shared: usize,
     pub gpu_resident: usize,
-    pub job_history: usize,
 }
 pub fn cache_budget() -> CacheBudget {
-    let total = std::env::var("FORMFRAME_CACHE_MB")
+    let shared = std::env::var("FORMFRAME_CACHE_MB")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .map_or_else(
-            || ram_line_bytes().saturating_sub(mem_budget_bytes()),
-            |mb| mb.saturating_mul(1 << 20),
-        );
+        .map_or_else(default_cache_bytes, |mb| mb.saturating_mul(1 << 20));
+    // VRAM has its own pressure and device limits in gpu::resident_cache.
     CacheBudget {
-        models: total / 2,
-        gpu_resident: total / 4,
-        job_history: total / 4,
+        shared,
+        gpu_resident: shared,
     }
 }
 /// One cache's state, reported as `metrics.cache.<name>_{bytes,entries,evictions}` (budgets in `job-list`);
@@ -151,27 +157,88 @@ pub struct CacheUsage {
     pub evictions: u64,
     pub budget: usize,
 }
-/// Process RAM that full caches plus one job at its working-memory budget fill to.
-fn ram_line_bytes() -> usize {
-    let mem_limit = mem_budget_bytes();
-    if threads() <= 2 && mem_limit <= DEFAULT_MEM_BUDGET {
-        500_000_000
-    } else {
-        mem_limit.saturating_mul(2).max(500_000_000)
-    }
+fn default_cache_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        // Keep the former small-daemon budget if the OS cannot report RAM.
+        physical_ram_bytes()
+            .filter(|&bytes| bytes > 0)
+            .map_or(220_000_000, |bytes| {
+                (bytes / 4).min(usize::MAX as u64) as usize
+            })
+    })
 }
+
+#[cfg(windows)]
+fn physical_ram_bytes() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        remaining: [u64; 6],
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.total_phys)
+}
+
+#[cfg(target_os = "macos")]
+fn physical_ram_bytes() -> Option<u64> {
+    use std::ffi::{c_char, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            old: *mut c_void,
+            len: *mut usize,
+            new: *mut c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of_val(&bytes);
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of_val(&bytes)).then_some(bytes)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn physical_ram_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
 pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
     match mem_mb {
-        Some(mb) => mb.saturating_mul(1 << 20).max(DEFAULT_MEM_BUDGET),
-        None if threads <= 2 => DEFAULT_MEM_BUDGET,
+        Some(mb) => mb.max(256).saturating_mul(1 << 20),
+        // Keep room for other jobs and retained assets on small hosts.
         None => threads
             .saturating_mul(128 << 20)
-            .clamp(512 << 20, 8usize << 30),
+            .min(default_cache_bytes())
+            .max(DEFAULT_MEM_BUDGET),
     }
 }
-/// Set once by a standalone init that could not share the CPU cap pool; reported in metrics.warnings.
-#[allow(dead_code)]
-static CAP_WARNING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 #[allow(dead_code)]
 pub fn effective_cpu_cap(cpu_pct: Option<usize>) -> Option<usize> {
     Some(cpu_pct.unwrap_or(DEFAULT_CPU_PCT)).filter(|pct| *pct < 100)
@@ -186,6 +253,19 @@ mod win {
         ptr::{null, null_mut},
     };
     pub type Handle = *mut c_void;
+
+    // Both paths are siblings. Flags zero forbids replacement and cross-volume copying.
+    pub(super) fn move_new(tmp: &Path, path: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let from = wide(tmp);
+        let to = wide(path);
+        if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+            return false;
+        }
+        unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) != 0 }
+    }
+
     #[repr(C)]
     struct Limits {
         a: i64,
@@ -224,6 +304,7 @@ mod win {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
         pub fn TerminateProcess(p: Handle, code: u32) -> i32;
         pub fn WaitForSingleObject(p: Handle, ms: u32) -> u32;
         fn CreateJobObjectW(sec: Handle, name: *const u16) -> Handle;
@@ -287,13 +368,7 @@ mod win {
         };
         (ok != 0 && rate[0] & 5 == 5).then_some(rate[1] / 100)
     }
-    pub fn init(
-        threads: usize,
-        pin: bool,
-        cpu_pct: Option<usize>,
-        standalone: bool,
-        mem_mb: Option<usize>,
-    ) -> R<()> {
+    pub fn init(threads: usize, pin: bool, cpu_pct: Option<usize>, mem_mb: Option<usize>) -> R<()> {
         MEM_BUDGET.store(compute_mem_budget(threads, mem_mb), Ordering::Relaxed);
         unsafe {
             let p = GetCurrentProcess();
@@ -340,35 +415,18 @@ mod win {
             }
         }
         let cap = effective_cpu_cap(cpu_pct);
-        if !standalone {
-            return join_job(None, true, cap).map_err(Into::into);
-        }
-        let Some(pct) = cap else { return Ok(()) };
-        // A process already inside another job cannot join a pool whose members live outside that
-        // job's hierarchy (AssignProcessToJobObject: access denied), so the pool is best effort.
-        let pool = format!("Local\\FormFrameStandalonePool-{pct}");
-        if let Err(pool) = join_job(Some(&pool), false, cap) {
-            let _ = CAP_WARNING.set(match join_job(None, false, cap) {
-                Ok(()) => format!(
-                    "CPU cap pool unavailable ({pool}); capped this process alone at {pct}%"
-                ),
-                Err(own) => format!("CPU cap not applied ({pool}; {own}); running uncapped"),
-            });
-        }
-        Ok(())
+        join_job(cap).map_err(Into::into)
     }
-    /// Creates or opens the job, applies its limits and puts this process in it; the error names the failed call.
-    fn join_job(name: Option<&str>, kill_on_close: bool, cap: Option<usize>) -> Result<(), String> {
+    fn join_job(cap: Option<usize>) -> Result<(), String> {
         use std::os::windows::io::FromRawHandle;
         let step = |call: &str| format!("{call}: {}", std::io::Error::last_os_error());
-        let name = name.map(|n| format!("{n}\0").encode_utf16().collect::<Vec<_>>());
         unsafe {
-            let j = CreateJobObjectW(null_mut(), name.as_ref().map_or(null(), |n| n.as_ptr()));
+            let j = CreateJobObjectW(null_mut(), null());
             if j.is_null() {
                 return Err(step("CreateJobObjectW"));
             }
             let handle = OwnedHandle::from_raw_handle(j);
-            if kill_on_close {
+            {
                 let mut info: Extended = zeroed();
                 info.basic.flags = 0x2000;
                 if SetInformationJobObject(
@@ -547,7 +605,6 @@ mod unix {
         threads: usize,
         _pin: bool,
         _cpu_pct: Option<usize>,
-        _standalone: bool,
         mem_mb: Option<usize>,
     ) -> R<()> {
         if threads == 0 {
@@ -592,8 +649,13 @@ pub use unix::{init, job_cpu_cap, trim_working_set};
 pub use win::{init, job_cpu_cap, trim_working_set, warm_gpu_counter};
 
 #[cfg(windows)]
-// CPU-only encoders still count toward memory and CPU usage but have no GPU counter prefix.
-type ChildMeters = Arc<Mutex<Vec<(OwnedHandle, Option<String>)>>>;
+#[derive(Default)]
+struct ChildSamples {
+    handles: Vec<(OwnedHandle, Option<String>)>,
+    cpu_at_join: f64,
+}
+#[cfg(windows)]
+type ChildMeters = Arc<Mutex<ChildSamples>>;
 #[cfg(unix)]
 type ChildMeters = Arc<Mutex<Vec<u32>>>;
 
@@ -672,11 +734,13 @@ struct Meter {
     initial: f64,
     last: f64,
     peak: f64,
+    peak_window_s: f64,
     ram: usize,
     os_peak: usize,
     gpu: bool,
     gpu_active: bool,
     gpu_peak: GpuPeak,
+    cache_events: std::collections::BTreeMap<&'static str, usize>,
     stages: std::collections::BTreeMap<&'static str, f64>,
 }
 /// What the GPU memory counter told the job meter (`metrics.gpu_dedicated_sample_peak_bytes`).
@@ -714,6 +778,14 @@ pub(crate) fn stage_ms(stage: &'static str, since: Instant) {
     M.with(|v| {
         if let Some(m) = v.borrow_mut().as_mut() {
             *m.stages.entry(stage).or_default() += since.elapsed().as_secs_f64() * 1e3;
+        }
+    });
+}
+/// Per-request counts include operations too brief to appear in stages_ms.
+pub fn cache_event(name: &'static str) {
+    M.with(|v| {
+        if let Some(m) = v.borrow_mut().as_mut() {
+            *m.cache_events.entry(name).or_default() += 1;
         }
     });
 }
@@ -795,7 +867,7 @@ pub fn set_gpu_cache(counters: J) {
 /// Set by `server::serve`: the process is the daemon, whose stderr is its JSONL log.
 pub(crate) static SERVING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-/// One JSON line on stderr while the process serves as the daemon; nothing in a standalone run.
+/// Only the daemon logs request metrics to stderr.
 pub(crate) fn log_line(v: &J) {
     if SERVING.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("{}", v.dump());
@@ -829,11 +901,13 @@ pub fn begin(full: bool) {
             initial: c,
             last: c,
             peak: 0.,
+            peak_window_s: 0.,
             ram: 0,
             os_peak: 0,
             gpu: full,
             gpu_active: false,
             gpu_peak: GpuPeak::Unsampled,
+            cache_events: Default::default(),
             stages: Default::default(),
         })
     });
@@ -855,39 +929,43 @@ pub(crate) fn track_child(child: &std::process::Child, may_use_gpu: bool) -> R<(
         children.push(child.id());
     }
     let parent = M
-        .with(|v| {
-            v.borrow_mut().as_mut().map(|m| {
-                sample(m, true);
-                m.children.clone()
-            })
-        })
+        .with(|v| v.borrow().as_ref().map(|m| m.children.clone()))
         .or_else(|| INHERITED.with(|v| v.borrow().as_ref().map(|i| i.0.clone())));
     if let Some(m) = parent {
         #[cfg(windows)]
-        m.lock().unwrap().push((
-            child.as_handle().try_clone_to_owned()?,
-            may_use_gpu.then(|| format!("pid_{}_", child.id())),
-        ));
+        {
+            let handle = child.as_handle().try_clone_to_owned()?;
+            let mut children = m.lock().unwrap();
+            children.cpu_at_join += win::process_cpu(handle.as_raw_handle());
+            children
+                .handles
+                .push((handle, may_use_gpu.then(|| format!("pid_{}_", child.id()))));
+        }
         #[cfg(unix)]
         m.lock().unwrap().push(child.id());
+        M.with(|v| {
+            if let Some(m) = v.borrow_mut().as_mut() {
+                sample(m, true);
+            }
+        });
     }
     Ok(())
 }
-fn total_cpu(m: &Meter) -> f64 {
+fn total_cpu(m: &Meter) -> (f64, f64) {
     #[cfg(windows)]
     {
-        win::cpu()
-            + m.children
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(c, _)| win::process_cpu(c.as_raw_handle()))
-                .sum::<f64>()
+        let children = m.children.lock().unwrap();
+        let cpu = children
+            .handles
+            .iter()
+            .map(|(c, _)| win::process_cpu(c.as_raw_handle()))
+            .sum::<f64>();
+        (win::cpu() + cpu, children.cpu_at_join)
     }
     #[cfg(unix)]
     {
         let _ = m;
-        unix::cpu()
+        (unix::cpu(), 0.)
     }
 }
 #[cfg(windows)]
@@ -900,18 +978,29 @@ fn force_gpu_sample() -> bool {
     })
 }
 
+fn record_cpu(m: &mut Meter, (cpu, at_join): (f64, f64), t: Instant) {
+    let dt = t.duration_since(m.previous).as_secs_f64();
+    // Forced memory samples at child registration and shutdown can be closer than
+    // one Windows CPU accounting tick. Keep those deltas in the next CPU window.
+    if dt >= 0.1 {
+        // Only the first window can contain all work done before registration.
+        // Later windows measure increments since each child joined the meter.
+        let observed = cpu - at_join;
+        let c = if m.previous == m.start { cpu } else { observed };
+        let rate = (c - m.last) * 100. / dt;
+        if rate > m.peak {
+            m.peak = rate;
+            m.peak_window_s = dt;
+        }
+        m.previous = t;
+        m.last = observed;
+    }
+}
 fn sample(m: &mut Meter, last: bool) {
-    let dt = m.previous.elapsed().as_secs_f64();
-    if !last && dt < 0.1 {
+    if !last && m.previous.elapsed().as_secs_f64() < 0.1 {
         return;
     }
-    let c = total_cpu(m);
-    let t = Instant::now();
-    if dt > 0.01 {
-        m.peak = m.peak.max((c - m.last) * 100. / dt);
-        m.previous = t;
-        m.last = c
-    }
+    record_cpu(m, total_cpu(m), Instant::now());
     #[cfg(windows)]
     {
         unsafe {
@@ -920,7 +1009,7 @@ fn sample(m: &mut Meter, last: bool) {
             if win::K32GetProcessMemoryInfo(win::GetCurrentProcess(), &mut mem, mem.size) != 0 {
                 m.ram = m.ram.max(mem.current);
                 m.os_peak = mem.peak;
-                for (c, _) in m.children.lock().unwrap().iter() {
+                for (c, _) in &m.children.lock().unwrap().handles {
                     if win::K32GetProcessMemoryInfo(c.as_raw_handle(), &mut mem, mem.size) != 0 {
                         m.child_ram = m.child_ram.max(mem.peak)
                     }
@@ -929,8 +1018,9 @@ fn sample(m: &mut Meter, last: bool) {
         }
         if m.gpu {
             let children = m.children.lock().unwrap();
-            if m.gpu_active || force_gpu_sample() || children.iter().any(|(_, p)| p.is_some()) {
-                m.gpu_peak = m.gpu_peak.active(win::gpu_sample(&children));
+            let handles = &children.handles;
+            if m.gpu_active || force_gpu_sample() || handles.iter().any(|(_, p)| p.is_some()) {
+                m.gpu_peak = m.gpu_peak.active(win::gpu_sample(handles));
             } else if m.gpu_peak == GpuPeak::Unsampled {
                 m.gpu_peak = GpuPeak::Idle;
             }
@@ -978,11 +1068,12 @@ pub fn end() -> J {
             return J::Null;
         };
         sample(&mut m, true);
+        let (cpu, _) = total_cpu(&m);
         let dt = m.start.elapsed().as_secs_f64();
-        let avg = (total_cpu(&m) - m.initial) * 100. / dt.max(1e-6);
+        let avg = (cpu - m.initial) * 100. / dt.max(1e-6);
+        let window = if m.peak > avg { m.peak_window_s } else { dt };
         // CPU, RAM and GPU are the numbers below (GPU null: no counter), not threshold lines
-        let mut warnings: Vec<J> = CAP_WARNING.get().map(|w| st(w)).into_iter().collect();
-        warnings.extend(m.input_warnings.iter().map(|w| st(w)));
+        let warnings = m.input_warnings.iter().map(|w| st(w));
         let mut metrics = obj([
             ("wall_s", J::Num(dt)),
             // slot and GPU waits fall inside wall_s; an async job's pool wait comes before it
@@ -990,8 +1081,13 @@ pub fn end() -> J {
             ("gpu_wait_s", J::Num(m.gpu_wait_s)),
             ("server_pid", num(std::process::id() as usize)),
             ("encoder_peak_bytes", num(m.child_ram)),
+            #[cfg(windows)]
+            ("cpu_scope", st("process+registered_children")),
+            #[cfg(unix)]
+            ("cpu_scope", st("process+waited_children")),
             ("cpu_avg_core_pct", J::Num(avg)),
             ("cpu_peak_sample_core_pct", J::Num(m.peak.max(avg))),
+            ("cpu_peak_window_s", J::Num(window)),
             ("working_set_sample_peak_bytes", num(m.ram)),
             ("process_lifetime_peak_bytes", num(m.os_peak)),
             ("gpu_dedicated_sample_peak_bytes", m.gpu_peak.reply()),
@@ -1003,6 +1099,14 @@ pub fn end() -> J {
         }
         if let Some(counters) = m.gpu_cache {
             metrics["gpu_cache"] = counters;
+        }
+        if !m.cache_events.is_empty() {
+            metrics["cache_events"] = J::Obj(
+                m.cache_events
+                    .into_iter()
+                    .map(|(name, n)| (name.to_owned(), J::Num(n as f64)))
+                    .collect(),
+            );
         }
         let stages: std::collections::BTreeMap<String, J> = m
             .stages
@@ -1038,6 +1142,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forced_samples_accumulate_until_a_full_cpu_window() {
+        use std::time::Duration;
+        begin(false);
+        let mut m = M.with(|v| v.borrow_mut().take().unwrap());
+        let start = m.start;
+        let initial = m.initial;
+        record_cpu(
+            &mut m,
+            (initial + 0.015625, 0.),
+            start + Duration::from_millis(11),
+        );
+        assert_eq!(m.previous, start);
+        record_cpu(
+            &mut m,
+            (initial + 0.09375, 0.),
+            start + Duration::from_millis(100),
+        );
+        assert!((m.peak - 93.75).abs() < 1e-6);
+        assert_eq!(m.peak_window_s, 0.1);
+    }
+
+    #[test]
+    fn cpu_before_child_registration_does_not_jump_into_a_later_sample() {
+        use std::time::Duration;
+        begin(false);
+        let mut m = M.with(|v| v.borrow_mut().take().unwrap());
+        let start = m.start;
+        let initial = m.initial;
+        record_cpu(&mut m, (initial, 0.), start + Duration::from_millis(250));
+        record_cpu(
+            &mut m,
+            (initial + 0.35, 0.35),
+            start + Duration::from_millis(350),
+        );
+        assert!(m.peak < 1e-6);
+        record_cpu(
+            &mut m,
+            (initial + 0.65, 0.35),
+            start + Duration::from_millis(650),
+        );
+        assert!((m.peak - 100.).abs() < 1e-6);
+    }
+
+    #[test]
     fn renderer_defaults_to_auto() {
         assert_eq!(
             crate::gpu::parse_renderer_mode(default_renderer()).unwrap(),
@@ -1046,13 +1194,24 @@ mod tests {
     }
 
     #[test]
+    fn default_cache_uses_one_quarter_of_physical_ram() {
+        let ram = physical_ram_bytes().expect("physical RAM");
+        assert!(ram > 0);
+        assert_eq!(
+            default_cache_bytes() as u64,
+            (ram / 4).min(usize::MAX as u64)
+        );
+    }
+
+    #[test]
     fn memory_budget_scales_with_threads_and_override() {
         assert_eq!(compute_mem_budget(1, None), DEFAULT_MEM_BUDGET);
         assert_eq!(compute_mem_budget(2, None), DEFAULT_MEM_BUDGET);
-        assert_eq!(compute_mem_budget(24, None), 24 * (128 << 20));
-        assert_eq!(compute_mem_budget(48, None), 48 * (128 << 20));
+        let auto = compute_mem_budget(128, None);
+        assert!(auto <= default_cache_bytes().max(DEFAULT_MEM_BUDGET));
+        assert!(auto >= compute_mem_budget(48, None));
         assert_eq!(compute_mem_budget(2, Some(2048)), 2048 << 20);
-        assert_eq!(compute_mem_budget(8, Some(128)), DEFAULT_MEM_BUDGET);
+        assert_eq!(compute_mem_budget(8, Some(256)), 256 << 20);
     }
 
     #[test]

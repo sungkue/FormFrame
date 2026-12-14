@@ -144,7 +144,11 @@ impl Track {
                 _ if j["loop"] == J::Null => None,
                 _ => return fail("loop expects repeat or pingpong"),
             };
-            for (i, k) in j["keys"].items()?.iter().enumerate() {
+            let input = j["keys"].items()?;
+            if input.len().saturating_mul(size_of::<Key>()) > crate::system::mem_budget_bytes() {
+                return fail("animation keys exceed the working memory budget");
+            }
+            for (i, k) in input.iter().enumerate() {
                 check(k, "t v curve velocity acceleration")?;
                 let derivative = |j: &J| -> R<Option<[f64; 3]>> {
                     if *j == J::Null {
@@ -170,8 +174,8 @@ impl Track {
                     curve: Curve::parse(&k["curve"])?,
                 });
             }
-            if keys.is_empty() || keys.len() > 4096 || cycle.is_some() && keys.len() < 2 {
-                return fail("expected 1..4096 keys (loop needs at least 2)");
+            if keys.is_empty() || cycle.is_some() && keys.len() < 2 {
+                return fail("expected at least one key (loop needs at least 2)");
             }
         } else {
             keys.push(Key {
@@ -378,7 +382,7 @@ impl Track {
                 },
                 if range == 0. { J::Null } else { J::Num(jump) },
                 J::Num(clamped),
-                arr(self.keys.iter().take(16.min(self.keys.len() - 1)).map(|k| {
+                arr(self.keys.iter().take(self.keys.len() - 1).map(|k| {
                     if k.curve.0 == J::Null {
                         st("linear")
                     } else {
@@ -476,6 +480,15 @@ impl Props {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_track_reports_every_transition() -> R<()> {
+        let keys = arr((0..4097).map(|i| obj([("t", J::Num(i as f64 / 100.)), ("v", num(i % 2))])));
+        let tr = Track::parse(&obj([("keys", keys)]), 1, None, false)?;
+        let report = tr.rows("a", "x");
+        assert_eq!(report[0].items()?[10].items()?.len(), 4096);
+        Ok(())
+    }
+
     #[test]
     fn continuous_keys_and_secondary_action() -> R<()> {
         let tr=Track::parse(&parse(br#"{"keys":[{"t":0,"v":0,"curve":"spline"},{"t":1,"v":1,"curve":"spline","velocity":2,"acceleration":3},{"t":2.4,"v":3}]}"#)?,1,None,false)?;

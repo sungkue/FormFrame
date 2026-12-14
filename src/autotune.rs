@@ -71,6 +71,7 @@ pub(crate) fn parse_axes(list: &str) -> R<Vec<Axis>> {
 /// CLI options of the layer.
 #[derive(Default)]
 pub(crate) struct GateOpts {
+    pub prefer: Option<String>,
     /// `--final`: replace the shot's existing output (moved aside until the render succeeds).
     pub is_final: bool,
     /// `--allow a,b`: added to a shot's `intent_allow`.
@@ -108,7 +109,15 @@ pub(crate) fn run(
         Some(list) => load_overrides(list, opts.scope.as_deref().unwrap_or("inline"))?,
         None => Vec::new(),
     };
-    let (patched, conflicts) = overlay(job, &fragments);
+    let mut preferred;
+    let base = if let Some(name) = opts.prefer.as_deref() {
+        preferred = job.clone();
+        crate::recommend::apply(&mut preferred, name)?;
+        &preferred
+    } else {
+        job
+    };
+    let (patched, conflicts) = overlay(base, &fragments);
     if patched["op"] != job["op"] {
         return fail("--override cannot change the operation");
     }
@@ -474,8 +483,10 @@ fn thumb(res: &J) -> Option<Image> {
     let mut img = Image::new(d.w, d.h);
     img.rgb = d
         .rgba
-        .chunks_exact(4)
-        .flat_map(|p| [p[0], p[1], p[2]])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, _]| [r, g, b])
         .collect();
     Some(img)
 }

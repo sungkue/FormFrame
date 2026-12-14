@@ -43,8 +43,79 @@ impl Drop for TempDir {
     }
 }
 
+// Own the server so a failed assertion also reaps it.
+pub struct TestDaemon(std::process::Child, String);
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl TestDaemon {
+    pub fn start(threads: Option<usize>) -> Self {
+        Self::with_limits(threads, None)
+    }
+
+    pub fn with_limits(threads: Option<usize>, mem_mb: Option<usize>) -> Self {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let pipe = format!(
+            "test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut cmd = Command::new(bin());
+        cmd.arg("serve");
+        if let Some(n) = threads {
+            cmd.args(["--threads", &n.to_string()]);
+        }
+        if let Some(mb) = mem_mb {
+            cmd.args(["--mem-mb", &mb.to_string()]);
+        }
+        let child = cmd
+            .env("FORMFRAME_TEST_NAMESPACE", "pipes")
+            .args(["--pipe", &pipe, "--notify-ready", "--no-pin"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut daemon = Self(child, pipe);
+        let mut ready = String::new();
+        std::io::BufReader::new(daemon.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        daemon
+    }
+
+    pub fn submit(&self, job: &str, cwd: Option<&Path>) -> Output {
+        let mut cmd = Command::new(bin());
+        cmd.env("FORMFRAME_TEST_NAMESPACE", "pipes");
+        let out = run_command(
+            cmd,
+            &["submit", "--standalone", "--pipe", &self.1, "--json", "-"],
+            Some(job),
+            cwd,
+        );
+        if out.status.success() {
+            let reply = json::parse_json(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(
+                reply.get("metrics").get("server_pid").as_f64() as u32,
+                self.0.id()
+            );
+        }
+        out
+    }
+}
+
 pub fn run_cli(args: &[&str], stdin: Option<&str>, cwd: Option<&Path>) -> Output {
-    let mut cmd = Command::new(bin());
+    run_command(Command::new(bin()), args, stdin, cwd)
+}
+
+fn run_command(mut cmd: Command, args: &[&str], stdin: Option<&str>, cwd: Option<&Path>) -> Output {
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
@@ -135,12 +206,16 @@ pub fn run_cli_parsed(dir: &Path, threads: Option<usize>, job_json: &str) -> (St
 }
 
 pub fn run_cli_checked(cwd: &Path, threads: Option<usize>, json: &str) -> json::Val {
-    let thread_count = threads.map(|t| t.to_string());
-    let mut args = vec!["submit", "--standalone", "--json", "-"];
-    if let Some(ref t) = thread_count {
-        args.extend(["--threads", t.as_str()]);
-    }
-    let out = run_cli(&args, Some(json), Some(cwd));
+    // Worker limits belong to a daemon. Compare cold caches when testing thread counts.
+    let out = if threads.is_some() {
+        TestDaemon::start(threads).submit(json, Some(cwd))
+    } else {
+        run_cli(
+            &["submit", "--standalone", "--json", "-"],
+            Some(json),
+            Some(cwd),
+        )
+    };
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     let code = out.status.code().unwrap_or(1);

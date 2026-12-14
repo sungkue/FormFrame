@@ -1,12 +1,5 @@
 use crate::R;
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::SystemTime,
-};
+use std::{fs::File, io::Read, path::Path};
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -108,6 +101,24 @@ impl Hash {
         Ok(())
     }
 
+    // Fingerprint the bytes actually decoded, without reopening the model on a cache miss.
+    pub(crate) fn add_source(&mut self, parts: &[&[u8]]) -> R<()> {
+        #[cfg(windows)]
+        if parts.iter().map(|p| p.len()).sum::<usize>() >= CNG_MIN
+            && let Some(mut h) = cng::Sha256::new()
+        {
+            for part in parts {
+                h.add(part)?;
+            }
+            return self.add(h.finish()?.as_bytes());
+        }
+        let mut h = Self::new()?;
+        for part in parts {
+            h.add(part)?;
+        }
+        self.add(h.finish()?.as_bytes())
+    }
+
     pub(crate) fn finish(mut self) -> R<String> {
         let bits = self.total_len.wrapping_mul(8);
         self.add(&[0x80])?;
@@ -130,54 +141,113 @@ impl Hash {
     }
 }
 
-type FileHashCache = OnceLock<Mutex<BTreeMap<(PathBuf, Option<SystemTime>, u64), String>>>;
+// For small inputs the first CNG call can cost more than hashing the whole model.
+#[cfg(windows)]
+const CNG_MIN: usize = 8 << 10;
 
-pub(super) fn hash_file(p: &Path) -> R<String> {
-    static CACHE: FileHashCache = OnceLock::new();
-    let meta = std::fs::metadata(p)?;
-    let len = meta.len();
-    let modified = meta.modified().ok();
-    let can_cache = len >= 16384
-        || modified
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|d| d.as_millis() >= 100);
-    let key = if can_cache {
-        Some((p.to_path_buf(), modified, len))
-    } else {
-        None
-    };
-    if let Some(ref k) = key {
-        let map = CACHE
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap();
-        if let Some(digest) = map.get(k) {
-            return Ok(digest.clone());
+// CNG dispatches to the host's accelerated SHA-256 implementation. Older
+// Windows versions can reject the pseudo-handle and use the portable path.
+#[cfg(windows)]
+mod cng {
+    use crate::R;
+    use std::ptr::null_mut;
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptCreateHash(
+            alg: usize,
+            hash: *mut usize,
+            object: *mut u8,
+            object_len: u32,
+            secret: *const u8,
+            secret_len: u32,
+            flags: u32,
+        ) -> i32;
+        fn BCryptHashData(hash: usize, data: *const u8, len: u32, flags: u32) -> i32;
+        fn BCryptFinishHash(hash: usize, out: *mut u8, len: u32, flags: u32) -> i32;
+        fn BCryptDestroyHash(hash: usize) -> i32;
+    }
+
+    pub(super) struct Sha256(usize);
+    impl Sha256 {
+        pub fn new() -> Option<Self> {
+            const BCRYPT_SHA256_ALG_HANDLE: usize = 0x41;
+            let mut h = 0;
+            // CNG owns the state buffer until BCryptDestroyHash.
+            let status = unsafe {
+                BCryptCreateHash(
+                    BCRYPT_SHA256_ALG_HANDLE,
+                    &mut h,
+                    null_mut(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            };
+            if status < 0 { None } else { Some(Self(h)) }
+        }
+        pub fn add(&mut self, data: &[u8]) -> R<()> {
+            let len = u32::try_from(data.len())?;
+            let status = unsafe { BCryptHashData(self.0, data.as_ptr(), len, 0) };
+            if status < 0 {
+                return Err(format!("BCryptHashData failed: {status:#x}").into());
+            }
+            Ok(())
+        }
+        pub fn finish(self) -> R<String> {
+            let mut out = [0u8; 32];
+            let status = unsafe { BCryptFinishHash(self.0, out.as_mut_ptr(), out.len() as u32, 0) };
+            if status < 0 {
+                return Err(format!("BCryptFinishHash failed: {status:#x}").into());
+            }
+            use std::fmt::Write;
+            let mut hex = String::with_capacity(64);
+            for byte in out {
+                write!(&mut hex, "{byte:02x}")?;
+            }
+            Ok(hex)
         }
     }
-    let mut f = File::open(p)?;
+    impl Drop for Sha256 {
+        fn drop(&mut self) {
+            unsafe {
+                BCryptDestroyHash(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn stream_digest(mut file: impl Read, len: u64) -> R<String> {
+    #[cfg(windows)]
+    let mut fast = (len >= CNG_MIN as u64).then(cng::Sha256::new).flatten();
     let mut hash = Hash::new()?;
-    let mut buf = vec![0u8; 256 << 10];
+    let mut buf = vec![0u8; len.clamp(4096, 256 << 10) as usize];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         crate::system::check_canceled()?;
+        #[cfg(windows)]
+        if let Some(h) = &mut fast {
+            h.add(&buf[..n])?;
+            continue;
+        }
         hash.add(&buf[..n])?
     }
-    let digest = hash.finish()?;
-    if let Some(k) = key {
-        let mut map = CACHE
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap();
-        if map.len() >= 4096 {
-            map.clear();
-        }
-        map.insert(k, digest.clone());
+    #[cfg(windows)]
+    if let Some(h) = fast {
+        return h.finish();
     }
-    Ok(digest)
+    hash.finish()
+}
+
+// Content identity must survive replacements that preserve size and timestamps.
+pub(crate) fn hash_file(p: &Path) -> R<String> {
+    let file = File::open(p)?;
+    let len = file.metadata()?.len();
+    stream_digest(file, len)
 }
 
 pub(super) fn file_hashes(files: &[std::path::PathBuf]) -> R<Vec<String>> {
@@ -205,6 +275,24 @@ mod tests {
             h.finish()?,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_file_digest_matches_portable_hash() -> R<()> {
+        let bytes: Vec<_> = (0..(512 << 10) + 37).map(|i| i as u8).collect();
+        for n in [0, 3, 55, 56, 64, 4096, 8191, 8192, 256 << 10, bytes.len()] {
+            let data = &bytes[..n];
+            let mut hash = Hash::new()?;
+            hash.add(data)?;
+            let digest = hash.finish()?;
+            assert_eq!(stream_digest(data, n as u64)?, digest);
+            let mut source = Hash::new()?;
+            source.add_source(&[&data[..n / 2], &data[n / 2..]])?;
+            let mut expected = Hash::new()?;
+            expected.add(digest.as_bytes())?;
+            assert_eq!(source.finish()?, expected.finish()?);
+        }
         Ok(())
     }
 }

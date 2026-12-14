@@ -141,6 +141,21 @@ impl Expr<'_> {
     fn offset(&self, fps: f64) -> f64 {
         self.off[0] + self.off[1] / fps
     }
+
+    fn at(&self, base: f64, fps: f64) -> f64 {
+        if self.off == [0., 0.] {
+            return base;
+        }
+        let t = base + self.offset(fps);
+        // Only absorb arithmetic roundoff at a frame edge, including cancellation.
+        let edge = (t * fps).round() / fps;
+        let scale = base.abs() + self.off[0].abs() + (self.off[1] / fps).abs();
+        if (t - edge).abs() <= 2. * f64::EPSILON * scale {
+            edge
+        } else {
+            t
+        }
+    }
 }
 
 fn unexpected(e: &str, i: usize) -> String {
@@ -276,7 +291,7 @@ fn length(e: &str, fps: f64, field: &str) -> R<f64> {
                 base: Base::Lit(n, u),
                 ..
             },
-        ) => Ok(u.secs(n, fps) + x.offset(fps)),
+        ) => Ok(x.at(u.secs(n, fps), fps)),
         Ok(_) => fail(&format!("{field}: {}", not_length(e))),
         Err(why) => fail(&format!("{field}: {}", not_time(e, &why))),
     }
@@ -309,11 +324,13 @@ fn check_name(n: &str, field: &str) -> R<()> {
     }
 }
 
+type MarkEntry = (Vec<(f64, TimeClock)>, Option<String>);
+
 /// Named times: name -> occurrences on one clock, and who declared it (None: an engine mark,
 /// which may occur several times). Actor labels share the namespace.
 #[derive(Default)]
 pub struct Marks {
-    map: BTreeMap<String, (Vec<(f64, TimeClock)>, Option<String>)>,
+    map: BTreeMap<String, MarkEntry>,
     labels: Vec<String>,
 }
 
@@ -482,8 +499,8 @@ pub fn try_time(
             None => return Ok(None),
         },
     };
-    let t = conv(t, c, TimeClock::Actor, clock).map_err(|err| format!("{field}: {err}"))?
-        + x.offset(fps);
+    let t = conv(t, c, TimeClock::Actor, clock).map_err(|err| format!("{field}: {err}"))?;
+    let t = x.at(t, fps);
     if t < -1e-9 {
         return fail(&format!(
             "{field}: '{e}' resolves to {t:.3} s, before frame 0"
@@ -593,7 +610,7 @@ pub fn edit_time(v: &J, marks: &[(String, f64)], fps: f64, field: &str) -> R<f64
             ));
         }
     };
-    let t = base + x.offset(fps);
+    let t = x.at(base, fps);
     if t < -1e-9 {
         return fail(&format!("{field}: '{e}' resolves to {t:.3} s, before 0"));
     }
@@ -828,7 +845,7 @@ fn note<'a>(s: &'a J, defs: &'a J, k: &str) -> &'a J {
 }
 
 fn deref<'a>(mut s: &'a J, defs: &'a J) -> &'a J {
-    while let Ok(r) = s["$ref"].s() {
+    while let J::Str(r) = &s["$ref"] {
         s = &defs[r.rsplit('/').next().unwrap_or("")];
     }
     s
@@ -1012,8 +1029,8 @@ fn span(path: &[Seg], it: &J, defs: &J) -> Option<List> {
 /// Collects, guided by the request's own keys: strings at `x-time` fields, objects at `x-pos`
 /// fields, `x-span` lists, span fills.
 fn walk(v: &J, s: &J, defs: &J, path: &mut Vec<Seg>, f: &mut Found) {
-    if let Ok(k) = note(s, defs, "x-time").s() {
-        if let (Ok(e), Some(kind)) = (v.s(), parse_kind(k))
+    if let J::Str(k) = note(s, defs, "x-time") {
+        if let (J::Str(e), Some(kind)) = (v, parse_kind(k))
             && kind != Kind::Edit
         {
             let int = deref(s, defs)["type"].s().ok() == Some("integer");
@@ -1171,15 +1188,13 @@ struct Ctx<'a> {
     load: &'a dyn Fn(&Path) -> R<Arc<Model>>,
 }
 
+type ResolvedJob = (J, Option<J>, Option<J>);
+
 /// Rewrites every time expression, request/list/script mark and bind of `j` into today's plain
 /// forms. None = nothing to do (the job runs unchanged). Some((job, plan copy, marks table)):
 /// `job` to run; the copy (Plan only) has pending instants and lengths 0 and pending binds
 /// `[0,0,0]` for validators; the table is `result.marks` / `plan.marks`.
-pub fn resolve(
-    j: &J,
-    mode: Mode,
-    load: &dyn Fn(&Path) -> R<Arc<Model>>,
-) -> R<Option<(J, Option<J>, Option<J>)>> {
+pub fn resolve(j: &J, mode: Mode, load: &dyn Fn(&Path) -> R<Arc<Model>>) -> R<Option<ResolvedJob>> {
     let op = j["op"].s()?;
     // batch merges its marks into each step; edit and sound resolve names against marks tables
     if matches!(op, "batch" | "edit" | "sound") {
@@ -1709,7 +1724,7 @@ impl<'a> Ctx<'a> {
             }
         };
         Ok(Ok(Val {
-            t: t + x.offset(self.fps),
+            t: x.at(t, self.fps),
             clock: to,
             name: b.name,
         }))
@@ -2260,7 +2275,7 @@ impl<'a> Ctx<'a> {
             }
             (None, _) => return Ok(Err(Need::Clock)),
         };
-        Ok(Ok(t + x.offset(self.fps)))
+        Ok(Ok(x.at(t, self.fps)))
     }
 
     fn actor_list(&self) -> String {
@@ -2760,7 +2775,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn finish(self, script_named: bool) -> R<Option<(J, Option<J>, Option<J>)>> {
+    fn finish(self, script_named: bool) -> R<Option<ResolvedJob>> {
         let starts = (0..self.slots.len())
             .map(Node::Slot)
             .chain((0..self.pos.len()).map(Node::Pos));

@@ -11,10 +11,7 @@ pub(super) struct Metrics {
 
 impl Metrics {
     fn see(&mut self, key: &'static str, val: f64, f: usize) {
-        self.peaks
-            .entry(key)
-            .or_insert_with(Peak::default)
-            .see(val, f);
+        self.peaks.entry(key).or_default().see(val, f);
     }
     pub(super) fn set(&mut self, key: &'static str, peak: Peak) {
         self.peaks.insert(key, peak);

@@ -349,8 +349,14 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let t0 = Instant::now();
     let dst = Path::new(j["output"].s()?);
     let size = j["size"].opt_u(800)?;
-    if !(400..=1024).contains(&size) || !size.is_multiple_of(2) {
-        return fail("motion-sheet: size must be an even integer in 400..=1024");
+    if size < 400 || !size.is_multiple_of(2) {
+        return fail("motion-sheet: size must be an even integer >= 400");
+    }
+    let rgb_bytes = size.saturating_mul(size).saturating_mul(3);
+    if rgb_bytes > crate::system::mem_budget_bytes() {
+        return fail(
+            "motion-sheet: image exceeds the working-memory budget, lower size or raise --mem-mb",
+        );
     }
     let fps = rate(&j["fps"], 30.0)?;
     let clip_name = if j["clip"] != J::Null {
@@ -362,27 +368,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     };
 
     let analysis: MotionAnalysis = analyze_clip(None, None, m, &clip_name, fps, j)?;
-    if analysis.after_worlds.is_empty() {
-        return fail("motion-sheet: empty clip");
-    }
-
-    let start_f = j["start_frame"].opt_u(0)?;
-    let max_f = analysis.frame_count.saturating_sub(1);
-    let end_f = j["end_frame"].opt_u(max_f)?.min(max_f);
-    if start_f > end_f {
-        return fail("motion-sheet: start_frame must be <= end_frame");
-    }
-
-    let slice_indices: Vec<usize> = analysis
-        .sampled_frames
-        .iter()
-        .enumerate()
-        .filter(|&(_, &orig)| orig >= start_f && orig <= end_f)
-        .map(|(si, _)| si)
-        .collect();
-    if slice_indices.is_empty() {
-        return fail("motion-sheet: no frames in selected range");
-    }
+    let start_f = analysis.sampled_frames[0];
+    let end_f = *analysis.sampled_frames.last().unwrap();
+    let n = analysis.sampled_frames.len();
 
     // Determine tracked bones
     let tracked: Vec<(String, usize, V)> = if j["bones"] != J::Null {
@@ -411,17 +399,31 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             .collect()
     };
 
-    // Determine onion frames (frame numbers + index into slice_indices)
-    let hero_slice_pos = {
-        let mut best_pos = slice_indices.len() / 2;
+    let track_bytes = n
+        .saturating_mul(tracked.len())
+        .saturating_mul(size_of::<(V, f64)>());
+    let world_bytes = n
+        .saturating_mul(m.rest.len())
+        .saturating_mul(size_of::<crate::math::M>());
+    if rgb_bytes
+        .saturating_add(track_bytes)
+        .saturating_add(world_bytes)
+        > crate::system::mem_budget_bytes()
+    {
+        return fail(
+            "motion-sheet: tracks and image exceed the working-memory budget, shorten the range or raise --mem-mb",
+        );
+    }
+
+    // Select the frame with the greatest summed displacement.
+    let hero_si = {
+        let mut best_pos = n / 2;
         let mut best_v = -1.0;
-        for k in 1..slice_indices.len() {
-            let s0 = slice_indices[k - 1];
-            let s1 = slice_indices[k];
+        for k in 1..n {
             let mut sum = 0.0;
             for (_, b, off) in &tracked {
-                sum += (analysis.after_worlds[s1][*b].pt(*off)
-                    - analysis.after_worlds[s0][*b].pt(*off))
+                sum += (analysis.after_worlds[k][*b].pt(*off)
+                    - analysis.after_worlds[k - 1][*b].pt(*off))
                 .len();
             }
             if sum > best_v {
@@ -432,42 +434,36 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         best_pos
     };
 
-    let onion_slice_indices: Vec<usize> = if j["onion_frames"] != J::Null {
+    let onion_indices: Vec<usize> = if j["onion_frames"] != J::Null {
         let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         for item in j["onion_frames"].items()? {
-            let target_f = item.u()?;
-            if let Some(&closest_si) = slice_indices
-                .iter()
-                .min_by_key(|&&si| analysis.sampled_frames[si].abs_diff(target_f))
-                && !out.contains(&closest_si)
-            {
-                out.push(closest_si);
+            let si = item.u()?.clamp(start_f, end_f) - start_f;
+            if seen.insert(si) {
+                out.push(si);
             }
         }
         out
     } else {
-        let m_len = slice_indices.len();
-        let picks = [0, m_len / 4, hero_slice_pos, (3 * m_len) / 4, m_len - 1];
+        let picks = [0, n / 4, hero_si, (3 * n) / 4, n - 1];
         let mut out = Vec::new();
-        for idx in picks {
-            let si = slice_indices[idx.min(m_len - 1)];
+        for si in picks {
             if !out.contains(&si) {
                 out.push(si);
             }
         }
         out
     };
-    let hero_si = slice_indices[hero_slice_pos];
     let hero_f = analysis.sampled_frames[hero_si];
 
-    let tick_step = j["tick_step"].opt_u(if slice_indices.len() <= 45 { 1 } else { 2 })?;
-    if tick_step == 0 || tick_step > 30 {
-        return fail("motion-sheet: tick_step must be in 1..=30");
+    let tick_step = j["tick_step"].opt_u(if n <= 45 { 1 } else { 2 })?;
+    if tick_step == 0 {
+        return fail("motion-sheet: tick_step must be positive");
     }
 
     // Bounding volume across selected slice
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for &si in &slice_indices {
+    for si in 0..n {
         let w = &analysis.after_worlds[si];
         for i in 0..m.rest.len() {
             for (k, v) in w[i].1.a().into_iter().enumerate() {
@@ -580,22 +576,20 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     };
 
     // Precompute tracked bone speeds and v_max
-    let dt_scale = fps
-        / ((analysis.sampled_frames.get(1).copied().unwrap_or(1) - analysis.sampled_frames[0])
-            .max(1) as f64);
     let mut track_pts = Vec::with_capacity(tracked.len());
     let mut v_max = 0.25_f64;
     for (_, b_id, off) in &tracked {
-        let pts: Vec<V> = slice_indices
+        let pts: Vec<V> = analysis
+            .after_worlds
             .iter()
-            .map(|&si| analysis.after_worlds[si][*b_id].pt(*off))
+            .map(|w| w[*b_id].pt(*off))
             .collect();
         let mut speeds = Vec::with_capacity(pts.len());
         for i in 0..pts.len() {
             let sp = if i == 0 {
                 0.0
             } else {
-                (pts[i] - pts[i - 1]).len() * dt_scale
+                (pts[i] - pts[i - 1]).len() * fps
             };
             v_max = v_max.max(sp);
             speeds.push(sp);
@@ -633,7 +627,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
 
         // Onion-skinning ghosts (past cold blue -> future warm orange -> hero crisp ivory)
-        for &osi in &onion_slice_indices {
+        for &osi in &onion_indices {
             if osi == hero_si {
                 continue;
             }
@@ -728,7 +722,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     img.save(dst)?;
 
     let render_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
-    let onion_list = arr(onion_slice_indices
+    let onion_list = arr(onion_indices
         .iter()
         .map(|&si| num(analysis.sampled_frames[si])));
     let mut res = obj([
@@ -739,7 +733,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             "views",
             arr([st("FRONT"), st("RIGHT"), st("TOP"), st("ISO")]),
         ),
-        ("frames", num(slice_indices.len())),
+        ("frames", num(n)),
         ("hero_frame", num(hero_f)),
         (
             "tracked_bones",

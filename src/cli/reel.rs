@@ -25,10 +25,29 @@ pub(super) fn numbers<const N: usize>(text: &str, flag: &str) -> R<[usize; N]> {
 
 pub(super) fn frame_range(text: &str) -> R<[usize; 2]> {
     let [first, last] = numbers(text, "--frames")?;
-    if first > last || last - first >= 36_000 {
-        return fail("--frames expects an ordered interval of 1 to 36000 frames");
+    if first > last {
+        return fail("--frames expects an ordered interval");
+    }
+    // Allow space for the decoded per-frame statistics, report and serialized output.
+    let row = obj([
+        ("frame", num(last)),
+        ("is_cut", J::Null),
+        ("luma", J::Null),
+        ("mad", J::Null),
+    ]);
+    let bytes = (last - first)
+        .saturating_add(1)
+        .saturating_mul(row.footprint() * 3);
+    if bytes > crate::system::mem_budget_bytes() {
+        return fail("--frames report exceeds working memory, split the interval");
     }
     Ok([first, last])
+}
+
+#[test]
+fn ranges_use_report_memory_instead_of_a_fixed_duration() {
+    assert_eq!(frame_range("1,36001").unwrap(), [1, 36001]);
+    assert!(frame_range("0,4294967295").is_err());
 }
 
 fn cuts(value: &str) -> R<Vec<usize>> {

@@ -242,6 +242,8 @@ fn lex(source: &str) -> Result<Vec<(Tok, usize)>, String> {
     Ok(out)
 }
 
+type KeywordArgs = Vec<(String, Expr)>;
+
 #[allow(dead_code)]
 #[derive(Clone)]
 enum Expr {
@@ -263,8 +265,8 @@ enum Expr {
     Unary(String, Box<Expr>, usize),
     Binary(String, Box<Expr>, Box<Expr>, usize),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>, usize),
-    Pipe(Box<Expr>, String, Vec<Expr>, Vec<(String, Expr)>, usize),
-    Call(String, Vec<Expr>, Vec<(String, Expr)>, usize),
+    Pipe(Box<Expr>, String, Vec<Expr>, KeywordArgs, usize),
+    Call(String, Vec<Expr>, KeywordArgs, usize),
     Attr(Box<Expr>, String, usize),
     Index(Box<Expr>, Box<Expr>, usize),
 }
@@ -485,45 +487,45 @@ impl AstParser {
             return Ok(Stmt::Expr(Expr::None(ln), ln));
         }
         // Check assignment / unpack assignment / augmented assignment
-        if let Tok::Name(first) = self.peek().clone() {
-            if let Some(Tok::Sym(op)) = self.peek_n(1).cloned() {
-                if op == "=" {
-                    self.pos += 2;
-                    let rhs = self.parse_expr()?;
-                    return Ok(Stmt::Assign(vec![first], rhs, ln));
-                }
-                if matches!(op.as_str(), "+=" | "-=" | "*=" | "/=") {
-                    self.pos += 2;
-                    let rhs = self.parse_expr()?;
-                    return Ok(Stmt::AugAssign(first, op[..1].to_owned(), rhs, ln));
-                }
-                if op == "," {
-                    let save = self.pos;
-                    let mut names = vec![first];
-                    self.pos += 1;
-                    let mut ok_unpack = true;
-                    while self.sym(",") {
-                        if let Tok::Name(n) = self.peek().clone() {
-                            names.push(n);
-                            self.pos += 1;
-                        } else {
-                            ok_unpack = false;
-                            break;
-                        }
+        if let Tok::Name(first) = self.peek().clone()
+            && let Some(Tok::Sym(op)) = self.peek_n(1).cloned()
+        {
+            if op == "=" {
+                self.pos += 2;
+                let rhs = self.parse_expr()?;
+                return Ok(Stmt::Assign(vec![first], rhs, ln));
+            }
+            if matches!(op.as_str(), "+=" | "-=" | "*=" | "/=") {
+                self.pos += 2;
+                let rhs = self.parse_expr()?;
+                return Ok(Stmt::AugAssign(first, op[..1].to_owned(), rhs, ln));
+            }
+            if op == "," {
+                let save = self.pos;
+                let mut names = vec![first];
+                self.pos += 1;
+                let mut ok_unpack = true;
+                while self.sym(",") {
+                    if let Tok::Name(n) = self.peek().clone() {
+                        names.push(n);
+                        self.pos += 1;
+                    } else {
+                        ok_unpack = false;
+                        break;
                     }
-                    if ok_unpack && self.sym("=") {
-                        let rhs = self.parse_expr()?;
-                        return Ok(Stmt::Assign(names, rhs, ln));
-                    }
-                    self.pos = save;
                 }
+                if ok_unpack && self.sym("=") {
+                    let rhs = self.parse_expr()?;
+                    return Ok(Stmt::Assign(names, rhs, ln));
+                }
+                self.pos = save;
             }
         }
         let e = self.parse_expr()?;
         Ok(Stmt::Expr(e, ln))
     }
 
-    fn parse_call_args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), String> {
+    fn parse_call_args(&mut self) -> Result<(Vec<Expr>, KeywordArgs), String> {
         let mut args = Vec::new();
         let mut kwargs = Vec::new();
         if self.sym(")") {
@@ -938,7 +940,8 @@ fn align_loft_ring(prev: &[[f64; 2]], cur: &[[f64; 2]]) -> Vec<[f64; 2]> {
 fn build_capsule_mesh(a: V, b: V, ra: f64, rb: f64, segs: usize) -> Result<RawMesh, String> {
     let ra = ra.max(1e-5);
     let rb = rb.max(1e-5);
-    let segs = segs.clamp(6, 256);
+    let segs = segs.max(6);
+    super::build::check_grid(segs.saturating_add(1), (segs / 2).saturating_add(8))?;
     let len = (b - a).len();
     if len <= 1e-7 {
         return build_analytic_shape(&ShapeSpec::Sphere {
@@ -949,7 +952,7 @@ fn build_capsule_mesh(a: V, b: V, ra: f64, rb: f64, segs: usize) -> Result<RawMe
         })
         .map_err(|e| e.to_string());
     }
-    let hemi_rings = (segs / 4).clamp(3, 16);
+    let hemi_rings = (segs / 4).max(3);
     let mut profile = Vec::with_capacity(hemi_rings * 2 + 2);
     // Radius = R * sin(angle from the pole), so both poles are exactly r = 0 and `revolve` closes them
     // with an apex (`R * cos(pi/2)` ~ 1e-18 made a micro-ring + flat cap that welds non-manifold).
@@ -991,20 +994,23 @@ fn build_capsule_chain_mesh(
         return Err("capsule_chain needs at least 1 point".into());
     }
     if nodes.len() == 1 {
+        super::build::check_grid(segs.saturating_add(1), (segs / 2).saturating_add(8))?;
         return build_analytic_shape(&ShapeSpec::Sphere {
             r: nodes[0].1.max(1e-4),
             scale: [1.0, 1.0, 1.0],
-            segs: segs.clamp(6, 256),
-            rings: (segs / 2).clamp(4, 128),
+            segs: segs.max(6),
+            rings: (segs / 2).max(4),
         })
         .map_err(|e| e.to_string());
     }
     if nodes.len() == 2 {
         return build_capsule_mesh(nodes[0].0, nodes[1].0, nodes[0].1, nodes[1].1, segs);
     }
-    let m = segs.clamp(6, 256);
-    let sub = subdiv.clamp(1, 16);
+    let m = segs.max(6);
+    let sub = subdiv.max(1);
     let n_ctrl = nodes.len();
+    let rows = (n_ctrl - 1).saturating_mul(sub).saturating_add(m);
+    super::build::check_grid(m.saturating_add(1), rows)?;
     let mut spine = Vec::with_capacity((n_ctrl - 1) * sub + 1);
     let mut radii = Vec::with_capacity((n_ctrl - 1) * sub + 1);
     for i in 0..n_ctrl - 1 {
@@ -1082,7 +1088,7 @@ fn build_capsule_chain_mesh(
     let binormals: Vec<V> = (0..k).map(|i| tangents[i].cross(normals[i])).collect();
 
     // Build profile rings: start hemi rings + spine rings + end hemi rings, bounded by start_pole and end_pole!
-    let cap_steps = 3usize;
+    let cap_steps = (m / 4).max(3);
     let mut rings: Vec<Vec<V>> = Vec::with_capacity(k + 2 * (cap_steps - 1));
     let r_start = radii[0];
     for step in (1..cap_steps).rev() {
@@ -1220,17 +1226,13 @@ fn build_smooth_blend_mesh(
     let k = blend_r.max(1e-4);
     let mut bb = bb_a.union(bb_b);
     let diag = bb.size().len().max(0.02);
-    let voxel = voxel_opt
-        .unwrap_or((diag / 52.0).max(0.0025))
-        .clamp(diag / 96.0, diag / 16.0);
+    let voxel = voxel_opt.unwrap_or((diag / 52.0).max(0.0025).min(diag / 16.0));
     let pad = k + voxel * 2.5;
     bb.min = bb.min - V(pad, pad, pad);
     bb.max = bb.max + V(pad, pad, pad);
     let size = bb.size();
-    let nx = ((size.0 / voxel).ceil() as usize + 1).clamp(4, 112);
-    let ny = ((size.1 / voxel).ceil() as usize + 1).clamp(4, 112);
-    let nz = ((size.2 / voxel).ceil() as usize + 1).clamp(4, 112);
-    let dims = [nx, ny, nz];
+    let (dims, count) = super::build::sdf::grid_dims(size, voxel)?;
+    let [nx, ny, _] = dims;
 
     let ta: Vec<[usize; 3]> = a
         .tris
@@ -1245,7 +1247,7 @@ fn build_smooth_blend_mesh(
     let bvh_a = crate::mesh_bvh::FlatBvh::build(&a.pos, &ta);
     let bvh_b = crate::mesh_bvh::FlatBvh::build(&b.pos, &tb);
 
-    let mut phi = vec![(voxel * 4.0) as f32; nx * ny * nz];
+    let mut phi = vec![(voxel * 4.0) as f32; count];
     let skip = voxel * 3.5;
     crate::parallel::rows(&mut phi, nx, |row, values| {
         let iy = row % ny;
@@ -1512,10 +1514,11 @@ impl Env {
                             break;
                         }
                     }
-                    if !matched && !else_body.is_empty() {
-                        if let Some(ret) = self.exec_block(else_body, scopes)? {
-                            return Ok(Some(ret));
-                        }
+                    if !matched
+                        && !else_body.is_empty()
+                        && let Some(ret) = self.exec_block(else_body, scopes)?
+                    {
+                        return Ok(Some(ret));
                     }
                 }
                 Stmt::Return(expr, ln) => {
@@ -2090,7 +2093,7 @@ impl Env {
                     }
                 }
                 let segs = (num(1, "segs", 20.0)? as usize).max(6);
-                let smooth = (num(2, "smooth", 5.0)? as usize).clamp(1, 16);
+                let smooth = (num(2, "smooth", 5.0)? as usize).max(1);
                 return Ok(wrap_mesh(build_capsule_chain_mesh(&nodes, segs, smooth)?));
             }
             "torus" => {
@@ -2730,14 +2733,13 @@ impl Env {
                 Ok(Value::Mesh(m))
             }
             "radial" => {
-                let m = mesh(a.first().ok_or("radial needs a mesh")?)?;
-                let n = (num(1, "n", 6.0)?.round() as usize).clamp(1, 512);
+                let mut m = mesh(a.first().ok_or("radial needs a mesh")?)?;
+                let n = num(1, "n", 6.0)?.round() as usize;
                 let r = num(2, "r", 0.0)?;
                 let arc_deg = num(3, "arc_deg", 360.0)?;
                 let start_deg = num(4, "start_deg", 0.0)?;
                 let full_circle = (arc_deg.abs() - 360.0).abs() < 1e-4;
-                let mut copies = Vec::with_capacity(n);
-                for i in 0..n {
+                m.mesh = super::build::copies(&m.mesh, n, |i, positions, normals| {
                     let frac = if full_circle || n <= 1 {
                         i as f64 / n as f64
                     } else {
@@ -2746,45 +2748,35 @@ impl Env {
                     let deg = start_deg + arc_deg * frac;
                     let q =
                         super::units::solve_rotation(None, Some([0.0, deg, 0.0]), V(0.0, 0.0, 1.0));
-                    let mut c = m.mesh.clone();
-                    for p in &mut c.pos {
+                    for p in positions {
                         *p = q.rot(*p + V(r, 0.0, 0.0));
                     }
-                    for nm in &mut c.nrm {
+                    for nm in normals {
                         *nm = q.rot(*nm);
                     }
-                    copies.push(c);
-                }
-                let mut out = m;
-                out.mesh = merge_raw_meshes(&copies);
-                Ok(Value::Mesh(out))
+                })?;
+                Ok(Value::Mesh(m))
             }
             "linear_array" => {
-                let m = mesh(a.first().ok_or("linear_array needs a mesh")?)?;
-                let n = (num(1, "n", 2.0)?.round() as usize).clamp(1, 512);
+                let mut m = mesh(a.first().ok_or("linear_array needs a mesh")?)?;
+                let n = num(1, "n", 2.0)?.round() as usize;
                 let step = if let Some(Value::List(_)) = a.get(2) {
                     vec3(&a[2])?
                 } else {
                     V(num(2, "dx", 0.0)?, num(3, "dy", 0.0)?, num(4, "dz", 0.0)?)
                 };
-                let copies: Vec<RawMesh> = (0..n)
-                    .map(|i| {
-                        let d = step * (i as f64);
-                        let mut c = m.mesh.clone();
-                        for p in &mut c.pos {
-                            *p = *p + d;
-                        }
-                        c
-                    })
-                    .collect();
-                let mut out = m;
-                out.mesh = merge_raw_meshes(&copies);
-                Ok(Value::Mesh(out))
+                m.mesh = super::build::copies(&m.mesh, n, |i, positions, _| {
+                    let d = step * (i as f64);
+                    for p in positions {
+                        *p = *p + d;
+                    }
+                })?;
+                Ok(Value::Mesh(m))
             }
             "grid_array" => {
-                let m = mesh(a.first().ok_or("grid_array needs a mesh")?)?;
-                let nx = (num(1, "nx", 2.0)?.round() as usize).clamp(1, 128);
-                let nz = (num(2, "nz", 2.0)?.round() as usize).clamp(1, 128);
+                let mut m = mesh(a.first().ok_or("grid_array needs a mesh")?)?;
+                let nx = num(1, "nx", 2.0)?.round() as usize;
+                let nz = num(2, "nz", 2.0)?.round() as usize;
                 let dx = num(3, "dx", 0.05)?;
                 let dz = num(4, "dz", 0.05)?;
                 let centered = arg(5, "centered").map(truth).unwrap_or(true);
@@ -2798,20 +2790,15 @@ impl Env {
                 } else {
                     0.0
                 };
-                let mut copies = Vec::with_capacity(nx * nz);
-                for ix in 0..nx {
-                    for iz in 0..nz {
-                        let d = V(ox + ix as f64 * dx, 0.0, oz + iz as f64 * dz);
-                        let mut c = m.mesh.clone();
-                        for p in &mut c.pos {
-                            *p = *p + d;
-                        }
-                        copies.push(c);
+                let count = nx.checked_mul(nz).ok_or("grid_array count overflow")?;
+                m.mesh = super::build::copies(&m.mesh, count, |i, positions, _| {
+                    let (ix, iz) = (i / nz, i % nz);
+                    let d = V(ox + ix as f64 * dx, 0.0, oz + iz as f64 * dz);
+                    for p in positions {
+                        *p = *p + d;
                     }
-                }
-                let mut out = m;
-                out.mesh = merge_raw_meshes(&copies);
-                Ok(Value::Mesh(out))
+                })?;
+                Ok(Value::Mesh(m))
             }
             "project_rows" => {
                 let mut stud = mesh(a.first().ok_or("project_rows needs an item mesh")?)?;
@@ -2823,13 +2810,16 @@ impl Env {
                 let tb = target.mesh.aabb().ok_or("target mesh is empty")?;
                 let y_from = num(2, "y_from", tb.min.1 + 0.04)?;
                 let y_to = num(3, "y_to", tb.max.1 - 0.04)?;
-                let rows = (num(4, "rows", 6.0)?.round() as usize).clamp(1, 128);
-                let spacing = num(5, "spacing", 0.045)?.max(0.003);
+                let rows = num(4, "rows", 6.0)?.round() as usize;
+                let spacing = num(5, "spacing", 0.045)?;
                 let count_per_row = arg(6, "count")
                     .filter(|v| !matches!(v, Value::None))
                     .map(number)
                     .transpose()?
-                    .map(|c| (c.round() as usize).max(1));
+                    .map(|c| c.round() as usize);
+                if count_per_row.is_none() && (!spacing.is_finite() || spacing <= 0.) {
+                    return Err("project_rows spacing must be positive".into());
+                }
                 let sink_f = num(7, "sink", 0.35)?;
                 let stagger = arg(8, "stagger").map(truth).unwrap_or(true);
                 let angle_range_deg = match k.get("angle_range") {
@@ -3535,6 +3525,29 @@ pub(super) fn eval_with_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrays_preserve_requested_counts_and_guard_large_allocations() {
+        for (expr, count) in [
+            ("linear_array(box(1,1,1),513,2,0,0)", 513),
+            ("grid_array(box(1,1,1),129,2,2,2)", 258),
+            ("radial(box(1,1,1),513,100)", 513),
+            (
+                "project_rows(box(.1,.1,.1),box(2,2,2),rows=129,count=1)",
+                129,
+            ),
+        ] {
+            let scene = eval_script(&format!("row = {expr}")).unwrap();
+            assert_eq!(scene.parts[0].mesh.tris.len(), count * 12);
+        }
+        for expr in [
+            "grid_array(box(1,1,1),10000000000,10000000000)",
+            "linear_array(box(1,1,1),1000000000)",
+            "project_rows(box(1,1,1),box(2,2,2),rows=1,count=1000000000)",
+        ] {
+            assert!(eval_script(&format!("row = {expr}")).is_err());
+        }
+    }
 
     #[test]
     fn uv_density_follows_strip_and_part_area_without_changing_geometry() {

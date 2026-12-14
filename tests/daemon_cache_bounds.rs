@@ -13,9 +13,8 @@ const PAD: usize = 200 << 10;
 
 fn cmd(cache_mb: usize, renderer: &str) -> Command {
     let mut c = Command::new(bin());
-    // FORMFRAME_TEST_NAMESPACE would override --pipe and reach another daemon.
     c.env_remove("FORMFRAME_PIPE")
-        .env_remove("FORMFRAME_TEST_NAMESPACE")
+        .env("FORMFRAME_TEST_NAMESPACE", "pipes")
         .env_remove("FORMFRAME_CACHE_TTL_S")
         .env("FORMFRAME_CACHE_MB", cache_mb.to_string())
         .env("FORMFRAME_RENDERER", renderer)
@@ -91,12 +90,12 @@ impl Drop for Daemon {
     }
 }
 
-/// A one-node GLB whose binary chunk is `PAD` bytes, so every file costs the model cache ~200 KiB.
-fn padded_glb(path: &Path, salt: usize) {
+/// A one-node GLB with a known minimum retained size.
+fn padded_glb(path: &Path, salt: usize, bytes: usize) {
     let doc = format!(
-        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{PAD}}}],"nodes":[{{"name":"v{salt}"}}]}}"#
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{bytes}}}],"nodes":[{{"name":"v{salt}"}}]}}"#
     );
-    let mut bin = vec![0u8; PAD];
+    let mut bin = vec![0u8; bytes];
     bin[0] = salt as u8;
     std::fs::write(path, build_glb(&doc, &bin)).unwrap();
 }
@@ -112,7 +111,7 @@ fn unique_models_stay_inside_the_cache_budget_and_waits_are_reported() {
     for v in 0..versions {
         // a new file per version, as a client exporting a temporary GLB per revision does
         let model = work.path().join(format!("rev{v}.glb"));
-        padded_glb(&model, v);
+        padded_glb(&model, v, PAD);
         let res = daemon.submit(&format!(
             r#"{{"op":"inspect","model":{},"deep":true,"compact":true}}"#,
             json_quote(&model.to_string_lossy())
@@ -128,26 +127,99 @@ fn unique_models_stay_inside_the_cache_budget_and_waits_are_reported() {
         assert_eq!(*cache.get("model_budget_bytes"), Val::Null, "{cache:?}");
         let list = daemon.submit(r#"{"op":"job-list"}"#);
         let budgets = list.get("result").get("cache");
-        // half of FORMFRAME_CACHE_MB holds parsed models
-        assert_eq!(budgets.get("model_budget_bytes").as_f64(), budget / 2.0);
-        assert_eq!(
-            budgets.get("gpu_resident_budget_bytes").as_f64(),
-            budget / 4.0
-        );
-        assert!(budgets.get("job_history_budget_bytes").as_f64() >= budget / 4.0);
+        assert_eq!(budgets.get("shared_budget_bytes").as_f64(), budget);
+        assert_eq!(budgets.get("model_budget_bytes").as_f64(), budget);
+        assert_eq!(budgets.get("gpu_resident_budget_bytes").as_f64(), budget);
+        assert!(budgets.get("job_history_budget_bytes").as_f64() >= (64 << 20) as f64);
         let bytes = cache.get("model_bytes").as_f64();
-        assert!(bytes <= budget / 2.0, "model cache {bytes} over its budget");
+        let shared = budgets.get("shared_bytes").as_f64();
+        assert!(bytes <= shared && shared <= budget, "{budgets:?}");
         assert!(cache.get("model_entries").as_f64() >= 1.0, "{cache:?}");
-        last = Some(cache.clone());
+        last = Some(budgets.clone());
     }
     let cache = last.unwrap();
-    // two ~200 KiB models fit in 512 KiB, so all the others were dropped, well before the
-    // six-entry cap of a one-worker daemon
-    assert!(cache.get("model_entries").as_f64() <= 2.0, "{cache:?}");
-    assert!(
-        cache.get("model_evictions").as_f64() >= (versions - 2) as f64,
-        "{cache:?}"
+    let entries = cache.get("model_entries").as_f64() as usize;
+    assert!((3..=5).contains(&entries), "{cache:?}");
+    assert_eq!(
+        cache.get("shared_evictions").as_f64() as usize,
+        versions - entries
     );
+}
+
+#[test]
+fn a_large_model_can_displace_cached_parts_and_be_reused() {
+    let work = TempDir::new("cache_shared");
+    let daemon = Daemon::start("shared", 1, "cpu");
+    let make = |file: &str, radius: f64| {
+        let output = json_quote(&work.path().join(file).to_string_lossy());
+        let res = daemon.submit(&format!(
+            r#"{{"op":"make-model","output":{output},"parts":{{"orb":{{"sphere":{{"r":{radius},"segs":64,"rings":48}},"mat":"stone"}}}}}}"#
+        ));
+        res.get("result").get("totals").get("cached").as_f64()
+    };
+    assert_eq!(make("first.glb", 0.4), 0.0);
+    assert_eq!(make("copy.glb", 0.4), 1.0);
+    assert_eq!(make("edited.glb", 0.5), 0.0);
+    let list = daemon.submit(r#"{"op":"job-list"}"#);
+    let cache = list.get("result").get("cache");
+    assert!(cache.get("parts_bytes").as_f64() > (128 << 10) as f64);
+    let hits = cache.get("shared_hits").as_f64();
+    assert!(hits >= 1.0);
+
+    // A single model larger than the old model allowance needs space held by parts.
+    let path = work.path().join("large.glb");
+    padded_glb(&path, 7, 896 << 10);
+    let inspect = format!(
+        r#"{{"op":"inspect","model":{},"deep":true,"compact":true}}"#,
+        json_quote(&path.to_string_lossy())
+    );
+    for event in ["model_load", "model_hit"] {
+        let res = daemon.submit(&inspect);
+        assert_eq!(
+            res.get("metrics").get("cache_events").get(event).as_f64(),
+            1.0
+        );
+    }
+    let list = daemon.submit(r#"{"op":"job-list"}"#);
+    let cache = list.get("result").get("cache");
+    assert!(cache.get("shared_hits").as_f64() > hits);
+    assert!(cache.get("shared_evictions").as_f64() >= 1.0);
+    assert!(cache.get("model_bytes").as_f64() >= (896 << 10) as f64);
+    assert!(cache.get("shared_bytes").as_f64() <= (1 << 20) as f64);
+    assert_eq!(*cache.get("parts_entries"), Val::Null, "{cache:?}");
+    assert_eq!(make("again.glb", 0.4), 0.0);
+}
+
+#[test]
+fn a_single_worker_reuses_twenty_four_models_and_reloads_one_change() {
+    let work = TempDir::new("cache_reuse");
+    let daemon = Daemon::start("reuse", 1024, "cpu");
+    for pass in 0..2 {
+        for i in 0..24 {
+            let model = work.path().join(format!("tile{i}.glb"));
+            if pass == 0 || i == 13 {
+                padded_glb(&model, i + pass * 24, PAD);
+            }
+            let res = daemon.submit(&format!(
+                r#"{{"op":"inspect","model":{},"deep":true,"compact":true}}"#,
+                json_quote(&model.to_string_lossy())
+            ));
+            let events = res.get("metrics").get("cache_events");
+            let event = if pass == 0 || i == 13 {
+                "model_load"
+            } else {
+                "model_hit"
+            };
+            assert_eq!(events.get(event).as_f64(), 1.0, "{res:?}");
+        }
+    }
+    let list = daemon.submit(r#"{"op":"job-list"}"#);
+    let cache = list.get("result").get("cache");
+    assert_eq!(cache.get("model_entries").as_f64(), 24.0);
+    let events = cache.get("model_events");
+    assert_eq!(events.get("model_load").as_f64(), 25.0);
+    assert_eq!(events.get("model_hit").as_f64(), 23.0);
+    assert_eq!(events.get("model_evict_changed").as_f64(), 1.0);
 }
 
 #[test]
@@ -164,6 +236,11 @@ fn gpu_resident_assets_of_new_files_do_not_outlive_a_zero_budget() {
             json_quote(&model.to_string_lossy()),
             json_quote(&out.to_string_lossy())
         ));
+        let list = daemon.submit(r#"{"op":"job-list"}"#);
+        let budgets = list.get("result").get("cache");
+        for key in ["shared_bytes", "shared_entries", "model_entries"] {
+            assert_eq!(*budgets.get(key), Val::Null, "{budgets:?}");
+        }
         let result = res.get("result");
         if result.get("renderer") != &Val::Str("gpu".into()) {
             eprintln!("Skipping GPU resident cache bound (no hardware OpenGL GPU active)");
@@ -176,8 +253,6 @@ fn gpu_resident_assets_of_new_files_do_not_outlive_a_zero_budget() {
             Val::Null => 0.0,
             v => v.as_f64(),
         };
-        let list = daemon.submit(r#"{"op":"job-list"}"#);
-        let budgets = list.get("result").get("cache");
         assert_eq!(
             *budgets.get("gpu_resident_budget_bytes"),
             Val::Null,
@@ -192,7 +267,5 @@ fn gpu_resident_assets_of_new_files_do_not_outlive_a_zero_budget() {
             n("gpu_resident_evictions") >= uploads,
             "{cache:?} vs {uploads} uploads"
         );
-        // with nothing cached there is nothing to pay for in the model cache either
-        assert_eq!(n("model_entries"), 0.0, "{cache:?}");
     }
 }

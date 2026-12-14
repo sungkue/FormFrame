@@ -114,20 +114,46 @@ pub fn schema() -> &'static J {
     core_schema()
 }
 
+const WIRE: &str = include_str!(concat!(env!("OUT_DIR"), "/job.schema.json"));
+static SCHEMA: OnceLock<Arc<J>> = OnceLock::new();
+
 pub(crate) fn core_schema() -> &'static Arc<J> {
-    static SCHEMA: OnceLock<Arc<J>> = OnceLock::new();
     SCHEMA.get_or_init(|| {
-        Arc::new(
-            parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json")))
-                .expect("embedded job.schema.json must parse"),
-        )
+        Arc::new(parse(WIRE.as_bytes()).expect("embedded job.schema.json must parse"))
     })
+}
+
+#[cfg(test)]
+const DEFINITION_INDEX: &[(&str, usize, usize)] =
+    include!(concat!(env!("OUT_DIR"), "/schema_index.rs"));
+
+#[cfg(test)]
+fn indexed_definition(name: &str) -> Option<J> {
+    let i = DEFINITION_INDEX
+        .binary_search_by_key(&name, |&(k, _, _)| k)
+        .ok()?;
+    let (_, start, end) = DEFINITION_INDEX[i];
+    parse(WIRE.as_bytes().get(start..end)?).ok()
+}
+
+#[cfg(test)]
+fn input_subset(key: &str) -> Option<J> {
+    let mut defs = BTreeMap::new();
+    let mut pending = BTreeSet::from([key.to_owned()]);
+    while let Some(name) = pending.pop_first() {
+        if let std::collections::btree_map::Entry::Vacant(entry) = defs.entry(name) {
+            let def = indexed_definition(entry.key())?;
+            collect_refs(&def, &mut pending);
+            entry.insert(def);
+        }
+    }
+    Some(J::Obj(defs))
 }
 
 /// `tool describe --json`: the embedded file as is, or the merged schema when extensions are registered.
 pub fn full_schema_json() -> String {
     match crate::ext::current() {
-        None => include_str!(concat!(env!("OUT_DIR"), "/job.schema.json")).to_owned(),
+        None => WIRE.to_owned(),
         Some(_) => crate::ext::job_schema().dump(),
     }
 }
@@ -374,6 +400,15 @@ const LIGHT_FIELDS: [&str; 9] = [
     "aerial_fog",
 ];
 
+// Other results can still reference the built-in definition after an op is replaced.
+fn result_def<'a>(defs: &'a BTreeMap<String, J>, op: &str) -> Option<&'a J> {
+    let result = defs.get(&format!("result_{op}"))?;
+    if crate::ext::extension_has_result(op) == Some(false) {
+        return None;
+    }
+    Some(result)
+}
+
 /// Names only, including the same nested paths and map keys as describe.
 pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool) -> R<J> {
     let schema = crate::ext::job_schema();
@@ -397,7 +432,7 @@ pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool)
         ("required", request["required"].clone()),
         ("fields", fields),
     ]);
-    if with_result && let Some(result) = defs.obj()?.get(&format!("result_{op}")) {
+    if with_result && let Some(result) = result_def(defs.obj()?, op) {
         index["result"] = names(result);
     }
     Ok(index)
@@ -412,6 +447,13 @@ pub(crate) struct Measurement {
 }
 
 pub(crate) const MEASUREMENTS: &[Measurement] = &[
+    Measurement {
+        name: "beat-review",
+        args: "JOB.json",
+        summary: "Read-only GLB motion and VFX timing. Peak bone speed/acceleration, projected path, planted foot slide, ballistic error and RGB peak offset from hit. See docs/ai/beat-review.md.",
+        frames: "JSON {model,fps,meters_per_unit,view_deg:[yaw,pitch],pin_xz:bone,beats:[{clip,hit_f,range:[first,last],track:[bone],plants:[[bone,first,last]],flight:[bone,first,last,gravity_m_s2],vfx:[base_dir,effect_dir]}]}. Optional fps (60), pin_xz (subtract pivot XZ), plants, flight, vfx. Null if no visible effect or no acceleration sample.",
+        basis: "Y-up model space, orthographic view from +Z at yaw 0. Absolute clip frames. Matched rgb_NNNN.png pairs on the same clock. Paths relative to JOB.",
+    },
     Measurement {
         name: "camera-motion",
         args: "TRACK.json [--cuts 12,48] [--frames first,last]",
@@ -456,7 +498,11 @@ impl Measurement {
             ("frames", st(self.frames)),
             (
                 "range",
-                st("Inclusive first,last (1..36000 frames). Original frame numbers."),
+                st(if self.name == "beat-review" {
+                    "Inclusive first,last (2..36000 frames). Original clip frame numbers."
+                } else {
+                    "Inclusive first,last within report memory. Original frame numbers."
+                }),
             ),
         ]);
         if self.args.contains("--cuts") {
@@ -480,9 +526,9 @@ pub fn index() -> R<J> {
         ])
     });
     let routes: BTreeMap<String, J> = [
-        ("master_modeling", "Model + polish"),
+        ("master_modeling", "Model"),
         ("retopo_bake", "Retopo + bake"),
-        ("auto_rig_and_inspect", "Rig a GLB"),
+        ("auto_rig_and_inspect", "Rig"),
         ("multiview_mocap", "2D to 3D"),
         ("silhouette_mocap", "Video to 3D"),
         ("cinematic_shot", "PBR + sky"),
@@ -500,22 +546,27 @@ pub fn index() -> R<J> {
             "next",
             arr([
                 st("formframe tool domain <id>"),
-                st("formframe tool index --op <op> [--fields path] [--with-result]"),
-                st("formframe tool describe --op <op> --fields a,b.c [--with-result]"),
-                st("formframe tool search <words> [--op name]"),
-                st("formframe tool template <op|workflow> [--minimal]"),
-                st("formframe tool preset [family] [name]"),
-                st("formframe tool --help"),
+                st("formframe tool index --op <op>"),
+                st("formframe tool describe --op <op> --fields a,b.c"),
+                st("formframe tool search <words>"),
+                st("formframe tool controls"),
+                st("formframe tool template <name> --minimal"),
+                st("formframe tool preset"),
                 st(&format!(
-                    "formframe tool <{}> --help --json",
+                    "formframe tool [{}] --help --json",
                     MEASUREMENTS
                         .iter()
                         .map(|m| m.name)
                         .collect::<Vec<_>>()
                         .join("|")
                 )),
-                st("formframe submit --standalone --dry-run --json -"),
+                st("formframe stream --help"),
+                st("formframe submit --dry-run --json -"),
             ]),
+        ),
+        (
+            "shot",
+            st("camera, lights, materials, physics, particles, VFX, UI, text, vector, audio"),
         ),
         ("domains", arr(domains)),
         ("routes", J::Obj(routes)),
@@ -639,16 +690,14 @@ const PRESET_FAMILIES: &[PresetFamily] = &[
         field: "clip-edit hand_poses[].preset",
         names: Names::Schema("$defs/op_clip-edit/properties/hand_poses/items/properties/preset"),
         summary: "Rule: finger curl angles applied to bones whose names match finger patterns.",
-        // PENDING(lead): the hand pose presets (motion worker) -> Expand::Rule(Some(..)).
-        expand: Expand::Rule(None),
+        expand: Expand::Rule(Some(crate::reach::finger_pose_table)),
     },
     PresetFamily {
         id: "grip_pose",
         field: "reach_ik.grip_pose.preset",
         names: Names::Schema("$defs/reach_ik/properties/grip_pose/properties/preset"),
         summary: "Rule: finger curl angles for a held prop.",
-        // PENDING(lead): the grip pose presets (motion worker) -> Expand::Rule(Some(..)).
-        expand: Expand::Rule(None),
+        expand: Expand::Rule(Some(crate::reach::finger_pose_table)),
     },
     PresetFamily {
         id: "curve",
@@ -1091,11 +1140,12 @@ pub fn domain(id: &str) -> R<J> {
     groups
         .retain(|by, fields| (by.len() - 1) * bytes(fields.as_slice()) > bytes(by.as_slice()) + 32);
     let shared: BTreeSet<&str> = groups.values().flatten().copied().collect();
+    let definitions = defs.obj()?;
     let ops_arr: Vec<J> = ops
         .iter()
         .map(|&op| {
             let op_def = &defs[format!("op_{op}").as_str()];
-            let res_def = &defs[format!("result_{op}").as_str()];
+            let res_def = result_def(definitions, op);
             let desc = op_def["description"]
                 .s()
                 .unwrap_or_else(|_| match crate::ops::lookup(op) {
@@ -1110,7 +1160,7 @@ pub fn domain(id: &str) -> R<J> {
                 ("op", st(op)),
                 ("required", arr(required.iter().cloned())),
                 ("key_fields", arr(key_fields.map(st))),
-                ("has_result_schema", J::Bool(*res_def != J::Null)),
+                ("has_result_schema", J::Bool(res_def.is_some())),
             ]);
             if !desc.is_empty() {
                 row["description"] = st(desc);
@@ -1351,7 +1401,7 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         _ => raw_op.clone(),
     };
     let res_spec = if with_result {
-        all_defs.get(&format!("result_{op}")).cloned()
+        result_def(all_defs, op).cloned()
     } else {
         None
     };
@@ -1564,7 +1614,7 @@ fn threshold_defaults(node: &J, defs: &J) -> BTreeMap<String, J> {
 
 /// One level of a field: its description/required/enum plus a [`brief`] line per sub-field; a
 /// field the caller `asked` for lists its sub-fields' enum values in full.
-fn expand(node: &J, defs: &J, asked: bool) -> J {
+fn expand(node: &J, defs: &J, asked: bool, compact: bool) -> J {
     let n = deref(node, defs);
     let item = item_or_self(n, defs);
     let mut out = BTreeMap::new();
@@ -1587,11 +1637,33 @@ fn expand(node: &J, defs: &J, asked: bool) -> J {
         }
         out.insert("type".to_owned(), ty);
     } else {
-        out.insert("type".to_owned(), st(&kind(n, defs, 0)));
+        let mut ty = kind(n, defs, 0);
+        if compact {
+            ty = with_default(ty, node, defs);
+            // Keep selected leaf descriptions intact. For groups, retain short rules and units.
+            if let Some(J::Str(d)) = out.get_mut("description")
+                && d.len() > 240
+            {
+                *d = d
+                    .split(". ")
+                    .filter(|s| {
+                        ["Units:", "Default ", "Omitted:", "Requires "]
+                            .into_iter()
+                            .any(|key| s.starts_with(key))
+                            || s.contains(" must ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(". ");
+                if d.is_empty() {
+                    out.remove("description");
+                }
+            }
+        }
+        out.insert("type".to_owned(), st(&ty));
         let fields: BTreeMap<String, J> = props
             .into_iter()
             .map(|(k, v)| {
-                let mut line = field_line(v, defs, asked);
+                let mut line = field_line(v, defs, asked, compact);
                 if k == "*" && !line.contains(" | ") {
                     line.push_str(" | value per map key");
                 }
@@ -1629,9 +1701,9 @@ fn description_of<'a>(node: &'a J, defs: &'a J) -> Option<&'a str> {
 
 /// The one-line field summary of describe and search: `<brief> | <gist>`, plus ` (default <v>)`
 /// when the default is only in a later sentence of the description ([`hidden_default`]).
-fn field_line(node: &J, defs: &J, all_values: bool) -> String {
+fn field_line(node: &J, defs: &J, all_values: bool, compact: bool) -> String {
     let mut line = brief(node, defs, all_values);
-    let g = gist(node, defs);
+    let g = gist(node, defs).filter(|g| !compact || has_field_rule(g));
     if let Some(g) = g {
         line.push_str(" | ");
         line.push_str(g);
@@ -1640,6 +1712,28 @@ fn field_line(node: &J, defs: &J, all_values: bool) -> String {
         line.push_str(&format!(" (default {v})"));
     }
     line
+}
+
+/// ponytail: prose cues are approximate until the schema has structured units. A selected
+/// leaf still shows its full text.
+fn has_field_rule(gist: &str) -> bool {
+    gist.contains(['=', '<', '>', '%'])
+        || gist.contains("..")
+        || gist
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| {
+                ["m", "metre", "metres", "meter", "meters", "cm", "mm", "km"].contains(&w)
+                    || [
+                        "s", "ms", "second", "seconds", "hz", "fps", "frame", "frames",
+                    ]
+                    .contains(&w)
+                    || ["deg", "degree", "degrees", "rad", "radian", "radians"].contains(&w)
+                    || ["px", "pixel", "pixels", "texel", "texels", "em", "ndc"].contains(&w)
+                    || ["fraction", "ratio", "multiplier", "units", "world", "local"].contains(&w)
+                    || ["srgb", "linear", "hdr", "default", "omitted", "absent"].contains(&w)
+                    || ["must", "only", "requires", "unique", "required"].contains(&w)
+            })
 }
 
 /// The value of the first description clause starting with `Default`/`Omitted` (`Default 0.02.`,
@@ -1774,6 +1868,15 @@ fn not_a_field<T>(op: &str, seg: &str, node: &J, defs: &J) -> R<T> {
 
 /// L3 default: one-level summary of an op's fields (or of each dotted `--fields` path); `--full` uses [`describe_op`].
 pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool) -> R<J> {
+    describe_op_summary(op, fields, with_result, false)
+}
+
+pub(crate) fn describe_op_summary(
+    op: &str,
+    fields: Option<&[String]>,
+    with_result: bool,
+    compact: bool,
+) -> R<J> {
     // A summary borrows only the requested nodes. Only --full needs a copy of reachable defs.
     let s = crate::ext::job_schema();
     let defs = &s["$defs"];
@@ -1788,7 +1891,7 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
         Some(list) if !list.is_empty() => {
             let mut picked = BTreeMap::new();
             for (path, node) in list.iter().zip(resolve_fields(schema, defs, op, list)?) {
-                picked.insert(path.clone(), expand(node, defs, true));
+                picked.insert(path.clone(), expand(node, defs, true, compact));
             }
             if schema["required"] != J::Null {
                 out.insert("required".to_owned(), schema["required"].clone());
@@ -1796,7 +1899,7 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
             out.insert("fields".to_owned(), J::Obj(picked));
         }
         _ => {
-            out.insert("schema".to_owned(), expand(schema, defs, false));
+            out.insert("schema".to_owned(), expand(schema, defs, false, compact));
             // A QA op's built-in thresholds and the rule that turns them into a verdict.
             let t = &schema["properties"]["thresholds"];
             let d = threshold_defaults(t, defs);
@@ -1813,8 +1916,8 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
             }
         }
     }
-    if with_result && let Some(res) = defs.obj()?.get(&format!("result_{op}")) {
-        out.insert("result".to_owned(), expand(res, defs, false));
+    if with_result && let Some(res) = result_def(defs.obj()?, op) {
+        out.insert("result".to_owned(), expand(res, defs, false, compact));
     }
     out.insert(
         "more".to_owned(),
@@ -1825,6 +1928,173 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
     Ok(J::Obj(out))
 }
 
+pub(crate) fn controls(op: &str, fields: Option<&[String]>) -> R<J> {
+    let s = crate::ext::job_schema();
+    let defs = &s["$defs"];
+    let (schema, _) = request_schema(op, defs.obj()?)?;
+    let mut out = obj([("op", st(op))]);
+    let mut switches = obj([]);
+    let core_shot = op == "shot" && crate::ext::extension_has_result(op).is_none();
+    let paths = match fields {
+        Some(paths) => paths.iter().map(String::as_str).collect::<Vec<_>>(),
+        None if core_shot => vec![
+            "",
+            "direct",
+            "direct.camera",
+            "direct.physics",
+            "lens",
+            "material_overrides",
+        ],
+        None => vec![""],
+    };
+    for path in paths {
+        let node = if path.is_empty() {
+            schema
+        } else {
+            field_at(schema, defs, op, path)?
+        };
+        let mut values = BTreeMap::new();
+        for (k, n) in selectable(node, defs) {
+            let ty = kind(n, defs, 0);
+            if ty.split('|').any(|s| s == "boolean") && crate::validate::accepts_switch(n, defs) {
+                values.insert(k.to_string(), st(&ty));
+            }
+        }
+        switches[if path.is_empty() { "$" } else { path }] = J::Obj(values);
+    }
+    out["switches"] = switches;
+    if fields.is_none() && op == "shot" {
+        let mut ext = obj([]);
+        for addon in crate::ext::ADDINS {
+            let mut info = obj([(
+                "registered",
+                J::Bool(crate::ext::missing_addin(addon.id).is_none()),
+            )]);
+            if info["registered"] == J::Bool(false) {
+                info["error"] = st("PRO_LICENSE_REQUIRED");
+            } else {
+                info["fields"] = arr(addon
+                    .fields
+                    .iter()
+                    .filter(|&&k| schema["properties"][k] != J::Null)
+                    .map(|k| st(k)));
+            }
+            ext[addon.id] = info;
+        }
+        out["addins"] = ext;
+        let evidence = if core_shot {
+            "applied:true -> applied or preview.applied. "
+        } else {
+            ""
+        };
+        out["read"] = st(&format!(
+            "{evidence}Types accept both booleans. Omit to inherit. Dependencies still apply. registered means at least one op or field. fields lists shot fields only. License and device unchecked. Use tool search <id> --json for paths."
+        ));
+    }
+    Ok(out)
+}
+
+fn search_route(input: &str) -> Option<&'static str> {
+    match input.trim() {
+        "입체 도형" | "금속 상자" | "gpu 유리" | "gpu solid" | "둥근 상자" => {
+            Some("screen_shaders.preset")
+        }
+        "ff_trace" | "ff_particles" | "다중 반사" | "ff_lit" | "ff_lit_at" | "ff_env"
+        | "ff_glass" | "ff_film" | "박막" | "ff_display" | "ff_round_box" | "ff_capsule"
+        | "ff_tag" | "ff_hologram" | "ff_crystal" | "홀로그램" | "결정 성장" | "화면 셰이더" => {
+            Some("screen_shaders")
+        }
+        "자석" | "부착" | "충돌 회피" | "회전" | "이동" | "magnet" | "snap" => {
+            Some("direct.motion")
+        }
+        "립싱크" | "입모양" | "lip sync" => Some("direct.lips"),
+        "모션" | "부품 이동" => Some("direct.motion"),
+        "광원" | "조명" => Some("lighting"),
+        "점광원" => Some("point_lights"),
+        "스포트라이트" => Some("spot_lights"),
+        "모션그래픽" => Some("ui.layers"),
+        "충돌음" | "impact sound" => Some("layers.impact_ref_ns"),
+        "물리 엔진" | "물리엔진" | "강체" => Some("direct.physics"),
+        "중력" | "gravity" => Some("direct.physics.gravity"),
+        "충돌" | "접촉" | "collision" | "contact" => Some("direct.physics"),
+        "고정 충돌체" | "충돌체" | "collider" => Some("direct.physics.colliders"),
+        "마찰" | "friction" => Some("direct.physics.friction"),
+        "반발" | "탄성" | "반발계수" | "restitution" => Some("direct.physics.restitution"),
+        "점성" | "점도" | "viscosity" => Some("direct.physics.viscosity"),
+        "응집력" => Some("direct.physics.cohesion"),
+        "밀도" | "질량" => Some("direct.physics.density"),
+        "유체" | "평면 유체" => Some("vfx_fluid_2d"),
+        "초점" | "피사계심도" | "피사계 심도" | "심도" | "depth of field" => {
+            Some("dof")
+        }
+        "초점거리" | "초점 거리" => Some("direct.camera.focal_mm"),
+        "조리개" | "f-stop" => Some("direct.camera.f_number"),
+        "셔터" | "셔터각" => Some("direct.camera.shutter_deg"),
+        "모션 블러" | "모션블러" => Some("lens.motion_blur"),
+        "렌즈 심도" | "물리 심도" | "thin lens" => Some("direct.camera.dof"),
+        "색수차" => Some("chromatic_aberration"),
+        "안개" => Some("fog"),
+        "대기" => Some("atmosphere"),
+        "바람" => Some("wind"),
+        "접촉 그림자" => Some("contact_shadows"),
+        "간접광" | "간접 조명" => Some("ssgi"),
+        "굴절" | "광학" | "빛 굴절" | "유리 굴절" | "전반사" | "프레넬" | "refraction"
+        | "fresnel" => Some("material_overrides.optics"),
+        "굴절률" => Some("material_overrides.optics.ior"),
+        "분산" | "색분산" => Some("material_overrides.optics.dispersion"),
+        "박막 간섭" => Some("material_overrides.optics.film_nm"),
+        "물리 재질" | "통합 재질" | "physical material" => Some("physical_material"),
+        "적용값" | "적용 상태" | "적용 결과" | "실제 적용" => Some("applied"),
+        "음향 차폐" | "소리 차폐" | "장애물 감쇠" | "audio occlusion" => {
+            Some("layers.space.occluders")
+        }
+        "음속" => Some("layers.space.speed_of_sound_mps"),
+        "거리 감쇠" => Some("layers.space.rolloff"),
+        "공기 흡수" => Some("layers.space.air_k"),
+        "상태 저장" => Some("state_out"),
+        "상태 복원" => Some("initial_state"),
+        "구 충돌" | "구체 충돌" | "solid sphere" => Some("direct.physics.sphere_radius_m"),
+        "액체" | "액체 입자" => Some("direct.physics.liquid_radius_m"),
+        "렌즈" | "물리 카메라" => Some("direct.camera"),
+        "색보정" | "색 보정" | "3d lut" => Some("direct.lut"),
+        "측정 파일" | "측정 비교" => Some("facts_out"),
+        "지도" | "지리" | "geojson" => Some("ui.layers.path.geojson"),
+        "배광" | "배광 파일" | "ies" => Some("spot_lights.ies"),
+        "d flip flop" | "d flip-flop" | "dff" | "플립플롭" | "타이밍도" | "파형" => {
+            Some("ui.layers.timing")
+        }
+        "진리표" => Some("ui.layers.truth_table"),
+        "논리게이트" => Some("ui.layers.gate"),
+        "조립" | "분해" | "explode" | "assembly" | "reassemble" => Some("direct.motion"),
+        "초점 이동" | "rack focus" => Some("dof.focus_keys"),
+        "시네마" | "카메라 이동" => Some("camera.move"),
+        "반사" | "빛 반사" => Some("ssr"),
+        "금속" | "유리" | "재질" => Some("material_overrides"),
+        "음악 반응" | "오디오 반응" => Some("ui.layers.audio_react"),
+        "계측" | "전수 측정" => Some("ui.measure"),
+        _ => None,
+    }
+}
+
+// Resolve an exact synonym directly instead of walking the full schema per term.
+pub(crate) fn compact_route(term: &str, only_op: Option<&str>) -> Option<J> {
+    let input = term.to_lowercase();
+    let (op, path) = match input.as_str() {
+        "배선" | "우회배선" | "압출" | "글자압출" => ("make-model", "parts"),
+        _ => match search_route(&input)? {
+            p if p.starts_with("layers.") => ("sound", p),
+            p => ("shot", p),
+        },
+    };
+    if only_op.is_some_and(|s| s != op) {
+        return None;
+    }
+    let schema = crate::ext::job_schema();
+    let defs = &schema["$defs"];
+    field_at(&defs[format!("op_{op}").as_str()], defs, op, path).ok()?;
+    Some(arr([st(&format!("{op}.{path}"))]))
+}
+
 /// `tool search <word>.. [--op <op>] [--limit N]`: the ops and request fields whose
 /// path, title, description or enum values hold every word, case and `_` `-` `.` ignored; when none
 /// holds them all, those holding the most words (`partial`), if that is at least half of them. Fields rank by where the words are:
@@ -1832,7 +2102,36 @@ pub fn describe_op_brief(op: &str, fields: Option<&[String]>, with_result: bool)
 /// sentence that matched); a line several ops share prints once.
 pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     let norm = |t: &str| t.to_lowercase().replace(['_', '-', '.'], " ");
-    let query: Vec<String> = norm(&words.join(" "))
+    let input = words.join(" ").to_lowercase();
+    let route = search_route(&input);
+    let terms = input
+        .split_whitespace()
+        .map(|w| match w {
+            "압출" | "글자압출" => "extrude2d",
+            "배선" | "우회배선" => "tube avoid",
+            "모따기" => "bevel",
+            "카메라" => "camera",
+            "물리" => "physics",
+            "그림자" => "shadow",
+            "조명" | "광원" => "light",
+            "마스크" => "mask",
+            "질감" => "texture",
+            "아이콘" => "icon",
+            "목업" => "mockup",
+            "차트" => "chart",
+            "효과음" => "sound",
+            "자막" => "subtitles",
+            "글자" => "text",
+            "전환" => "transition",
+            "파티클" | "입자" => "particles",
+            "반사" => "reflection",
+            "노출" => "exposure",
+            "모션블러" => "motion blur",
+            _ => w,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query: Vec<String> = norm(route.unwrap_or(&terms))
         .split_whitespace()
         .map(str::to_owned)
         .collect();
@@ -1860,20 +2159,32 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         }
         ops.retain(|o| *o == op);
     }
+    // Multi-word add-in names are identifiers (terra_fsi must not match terrain).
+    // Single words such as world are also valid enum values in the core.
+    let addin = crate::ext::addin_for(&input);
+    let exact_addin = addin.filter(|_| query.len() > 1);
     // (words held, row)
     let mut op_rows: Vec<(usize, J)> = Vec::new();
     // Only group equal matches: two ops can share a short line but differ in the full description.
     let mut found: BTreeMap<(String, String), (usize, u8, Vec<&str>)> = BTreeMap::new();
     let tools: Vec<_> = MEASUREMENTS
         .iter()
-        .filter(|_| only_op.is_none())
+        .filter(|_| only_op.is_none() && exact_addin.is_none())
         .filter(|m| hits(&format!("{} {} {}", m.name, m.summary, m.frames)) == query.len())
         .collect();
     let mut most = if tools.is_empty() { 0 } else { query.len() };
     for &op in &ops {
         let op_def = &defs[format!("op_{op}").as_str()];
         let desc = op_def["description"].s().unwrap_or("");
-        let k = hits(&format!("{op} {desc}"));
+        let k = if let Some(module) = exact_addin {
+            if module.ops.contains(&op) {
+                query.len()
+            } else {
+                0
+            }
+        } else {
+            hits(&format!("{op} {desc}"))
+        };
         if k > 0 {
             op_rows.push((k, obj([("op", st(op)), ("description", st(desc))])));
         }
@@ -1888,20 +2199,24 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             let title = [v, n].into_iter().find_map(|x| x["title"].s().ok());
             let desc = description_of(v, defs).unwrap_or("");
             let hay = format!("{path} {} {desc} {}", title.unwrap_or(""), enums.join(" "));
-            let k = hits(&hay);
+            let k = if exact_addin.is_some() {
+                query.len()
+            } else {
+                hits(&hay)
+            };
             if k < most || k * 2 < query.len() {
                 return;
             }
             most = k;
-            let mut line = field_line(v, defs, false);
-            let rank = if hits(path) == k {
-                0
-            } else if hits(&format!("{path} {line}")) == k {
+            let mut line = field_line(v, defs, false, false);
+            let rank = if exact_addin.is_some() || hits(path) == k {
                 1
-            } else {
+            } else if hits(&format!("{path} {line}")) == k {
                 2
+            } else {
+                3
             };
-            if rank == 2 {
+            if rank == 3 {
                 // the sentence (or hidden enum value) that holds the most words, shows why it matched
                 let best = desc
                     .split(". ")
@@ -1916,17 +2231,33 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
                     line.push_str(b[..end].trim_end_matches('.'));
                 }
             }
+            // A literal identifier should outrank incidental matches of its parts.
+            let exact = path == input
+                || path.rsplit('.').next() == Some(input.as_str())
+                || enums.iter().any(|s| s.eq_ignore_ascii_case(&input));
             let e = found.entry((path.to_owned(), line)).or_default();
             if k > e.0 {
-                *e = (k, rank, Vec::new());
+                *e = (k, if exact { 0 } else { rank }, Vec::new());
             }
             e.2.push(op);
         };
-        search_walk(op_def, defs, &mut String::new(), &mut vec![], &mut visit);
+        if let Some(module) = exact_addin {
+            for &path in module.fields {
+                let v = &op_def["properties"][path];
+                if *v != J::Null {
+                    visit(path, v);
+                }
+            }
+        } else {
+            search_walk(op_def, defs, &mut String::new(), &mut vec![], &mut visit);
+        }
     }
     // one word of three is noise (`tile grid montage` -> any tile field): no answer beats a wrong one
     let best = if most * 2 >= query.len() { most } else { 0 };
     op_rows.retain(|r| r.0 == best);
+    if let Some(module) = addin {
+        op_rows.sort_by_key(|(_, row)| !module.ops.contains(&row["op"].s().unwrap_or("")));
+    }
     let mut rows: Vec<_> = found.into_iter().filter(|(_, e)| e.0 == best).collect();
     rows.sort_by(|((pa, _), a), ((pb, _), b)| (a.1, pa.len(), pa).cmp(&(b.1, pb.len(), pb)));
     let total = rows.len();
@@ -1954,6 +2285,20 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         ("total", num(total)),
         ("more", st(more)),
     ]);
+    if let Some(module) = addin {
+        if crate::ext::missing_addin(&input).is_some() {
+            out["more"] = st(&format!(
+                "{} add-in not registered in this build (PRO_LICENSE_REQUIRED). Core alternative: {}",
+                module.id, module.free_alternative
+            ));
+        } else if best == 0 {
+            out["more"] = st("No registered path in this scope. Search without --op.");
+        } else {
+            out["more"] = st(
+                "Registration does not verify license, device or assets. formframe tool describe --op <op> [--fields <path>] --with-result --json",
+            );
+        }
+    }
     if !tools.is_empty() {
         out["tools"] = arr(tools
             .into_iter()
@@ -1965,6 +2310,22 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             "no row holds every word; these hold {best} of {}",
             query.len()
         ));
+    }
+    if let Some(path) = route
+        && out["fields"]
+            .items()?
+            .iter()
+            .any(|e| e["path"].s().ok() == Some(path))
+    {
+        out["matched_path"] = st(path);
+        if path == "screen_shaders" {
+            out["screen"] = st(
+                "ff_lit_at(worldPoint,albedo,rough,metal,normal), ff_lit(albedo,rough,metal,normal), ff_env(dir,rough), ff_glass(incident,normal,iorRGB,rough), ff_film(cosIncident,filmIOR,baseIOR,thicknessNm), ff_display(linearRGB), ff_round_box(p,halfSize,bevel), ff_capsule(p,a,b,r), ff_crystal(p,r,h,growth), ff_hologram(p,n,viewDir,pitch,speed), ff_tag(objectId,materialId,depthM) for facts_out, ff_particles(p,radius,blend) on first 64 actor roots. Define float ff_sdf(vec3 p) for ff_trace(uv,farM,albedo,rough,metal,bounces0to4). Reads shadows, no depth/ID/SSR writes.",
+            );
+            out["mesh"] = st(
+                "material_overrides.custom_shader: ff_lit(albedo,rough,metal,normal), ff_env(dir,rough)",
+            );
+        }
     }
     Ok(out)
 }
@@ -2013,9 +2374,11 @@ const SHOT_FIELD_DOCS: &[(&str, &str)] = &[
     ("ribbon_trails", VFX_TEMPLATE),
 ];
 
-/// The doc of `op`'s asked `fields`: `domain_doc` without fields, else the distinct docs of the fields in order (one:
-/// a string, several: an array).
+/// Link to the operation itself unless a more specific example is available.
 fn doc_of<'a>(op: &str, domain_doc: &'a str, fields: Option<&[String]>) -> J {
+    if !matches!(op, "shot" | "make-model" | "batch") {
+        return st(&format!("formframe tool template {op} --minimal --json"));
+    }
     let mut docs: Vec<&'a str> = Vec::new();
     for f in fields.unwrap_or_default() {
         let doc = SHOT_FIELD_DOCS
@@ -2050,7 +2413,7 @@ pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
         let ok = format!("op_{op}");
         op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
         root_keys.push(ok);
-        if with_result {
+        if with_result && result_def(all_defs, op).is_some() {
             root_keys.push(format!("result_{op}"));
         }
     }
@@ -2246,6 +2609,9 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
         *out = st(&format!("out.{ext}"));
     }
 
+    if crate::ext::extension_has_result(op).is_some() {
+        return Ok(J::Obj(map));
+    }
     // Satisfy cross-field validators cleanly so EVERY op template passes request_template.
     match op {
         "make-model" => {
@@ -2404,6 +2770,25 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             // trails needs markers, groups or the whole skeleton to draw anything
             map.insert("skeleton".into(), J::Bool(true));
         }
+        "edit" => {
+            map.insert("width".into(), num(640));
+            map.insert("height".into(), num(360));
+            map.insert(
+                "clips".into(),
+                arr([obj([
+                    ("color", arr([num(24), num(36), num(56)])),
+                    ("duration_s", num(1)),
+                ])]),
+            );
+        }
+        "sound" => {
+            map.insert("output".into(), st("out.wav"));
+            map.insert("duration_s".into(), num(1));
+            map.insert(
+                "layers".into(),
+                arr([obj([("id", st("cue")), ("preset", st("impact"))])]),
+            );
+        }
         "batch" => {
             map.insert("root_dir".into(), st("results"));
         }
@@ -2500,6 +2885,23 @@ mod tests {
     }
 
     #[test]
+    fn input_subsets_match_every_operation_and_all_its_references() {
+        let defs = schema()["$defs"].obj().unwrap();
+        assert_eq!(DEFINITION_INDEX.len(), defs.len());
+        for (key, def) in defs {
+            assert_eq!(indexed_definition(key).as_ref(), Some(def), "{key}");
+        }
+        for (name, spec) in defs.iter().filter(|(k, _)| k.starts_with("op_")) {
+            let subset = input_subset(name).unwrap();
+            let J::Obj(mut expected) = shake_defs(&[spec], defs) else {
+                unreachable!()
+            };
+            expected.insert(name.clone(), spec.clone());
+            assert_eq!(subset, J::Obj(expected), "{name}");
+        }
+    }
+
+    #[test]
     fn every_schema_op_belongs_to_exactly_one_domain() {
         let s = schema();
         let schema_ops: BTreeSet<&str> = s["$defs"]
@@ -2568,9 +2970,30 @@ mod tests {
     }
 
     #[test]
+    fn media_templates_run_without_external_assets() {
+        for minimal in [true, false] {
+            for op in ["edit", "sound"] {
+                let mut job = template(Some(op), minimal).unwrap();
+                job["dry_run"] = J::Bool(true);
+                if op == "edit" {
+                    crate::edit::execute(&job).unwrap();
+                } else {
+                    assert_eq!(job["output"], st("out.wav"));
+                    crate::sound::execute(&job).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_op_and_workflow_template_passes_validation() {
         for d in DOMAINS {
             for op in domain_ops(d.id) {
+                if !matches!(op, "shot" | "make-model" | "batch") {
+                    let doc = doc_of(op, d.doc, None);
+                    let name = doc.s().unwrap().split_whitespace().nth(3).unwrap();
+                    assert_eq!(template(Some(name), true).unwrap()["op"], st(op));
+                }
                 for minimal in [true, false] {
                     let tpl = template(Some(op), minimal).unwrap();
                     crate::validate::request_template(&tpl).unwrap_or_else(|e| {

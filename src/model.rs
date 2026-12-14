@@ -3,8 +3,15 @@ use crate::{R, fail, json::*, math::*};
 use std::{
     fs::File,
     io::{Read, Write},
+    ops::Range,
     path::Path,
+    sync::{Arc, Weak},
 };
+mod motion_cache;
+pub(crate) use motion_cache::{motion_cache_metrics, register_motion_source};
+const CACHE_CHUNK: usize = 256 << 10;
+// A resident mesh can supply the original BIN bytes. Batch signatures always hash all bytes.
+pub(crate) type CachedModel = (Model, String, Option<Range<usize>>);
 pub(crate) fn u32le(a: &[u8]) -> usize {
     u32::from_le_bytes(a[..4].try_into().unwrap()) as usize
 }
@@ -279,10 +286,35 @@ impl Model {
                 .sum::<usize>()
     }
     pub fn load(p: &Path) -> R<Self> {
-        Self::open(p, true)
+        Self::open(p, true, None).map(|(m, _)| m)
+    }
+    pub(crate) fn load_cached(p: &Path, mesh: bool) -> R<CachedModel> {
+        let mut digest = crate::batch::sha256::Hash::new()?;
+        let (model, raw_bin) = Self::open(p, mesh, Some(&mut digest))?;
+        Ok((model, digest.finish()?, raw_bin))
     }
     pub fn rig(p: &Path) -> R<Self> {
-        Self::open(p, false)
+        Self::open(p, false, None).map(|(m, _)| m)
+    }
+    pub(crate) fn matches_glb(&self, p: &Path, raw: Range<usize>, digest: &str) -> R<bool> {
+        let mut file = File::open(p)?;
+        let mut buf = vec![0; CACHE_CHUNK];
+        let mut prefix = crate::batch::sha256::Hash::new()?;
+        file.read_exact(&mut buf[..raw.start])?;
+        prefix.add_source(&[&buf[..raw.start]])?;
+        if prefix.finish()? != digest {
+            return Ok(false);
+        }
+        // Packing sparse accessors can append to the BIN. Compare only the original bytes.
+        for chunk in self.bin[..raw.len()].chunks(CACHE_CHUNK) {
+            crate::system::check_canceled()?;
+            file.read_exact(&mut buf[..chunk.len()])?;
+            if &buf[..chunk.len()] != chunk {
+                return Ok(false);
+            }
+        }
+        crate::system::check_canceled()?;
+        Ok(file.read(&mut buf[..1])? == 0)
     }
     /// Refuses a load whose read buffers (`raw` bytes) plus the parsed tree of its `json` bytes
     /// exceed the working-memory budget (`--mem-mb`). The tree estimate is the `J` footprint of
@@ -302,11 +334,17 @@ impl Model {
         }
         Ok(())
     }
-    fn open(p: &Path, mesh: bool) -> R<Self> {
-        let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let file_len = f.metadata()?.len();
+    fn open(
+        p: &Path,
+        mesh: bool,
+        mut digest: Option<&mut crate::batch::sha256::Hash>,
+    ) -> R<(Self, Option<Range<usize>>)> {
+        let file = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let file_len = file.metadata()?.len();
+        let mut f = std::io::BufReader::new(file);
         let mut header = [0; 20];
         f.read_exact(&mut header)?;
+        let mut raw_bin = None;
         let (mut doc, bin) = if &header[..4] == b"glTF" {
             if u32le(&header[4..]) != 2
                 || u32le(&header[8..]) as u64 != file_len
@@ -338,15 +376,45 @@ impl Model {
             }
             let mut bin = vec![0u8; bin_len];
             f.read_exact(&mut bin)?;
-            (parse(&jb)?, bin)
+            let doc = parse(&jb)?;
+            if let Some(h) = digest.as_deref_mut() {
+                if bin_len as u64 != left {
+                    // Bind trailing chunks to the same open file as the decoded bytes.
+                    let bytes = header
+                        .as_slice()
+                        .chain(jb.as_slice())
+                        .chain(chunk.as_slice())
+                        .chain(bin.as_slice())
+                        .chain(f);
+                    h.add(crate::batch::sha256::stream_digest(bytes, file_len)?.as_bytes())?;
+                } else if mesh
+                    && bin_len >= CACHE_CHUNK
+                    && 28 + json_len <= CACHE_CHUNK
+                    && doc["buffers"]
+                        .list()?
+                        .iter()
+                        .chain(doc["images"].list()?)
+                        .all(|s| s["uri"] == J::Null)
+                {
+                    h.add_source(&[&header, &jb, &chunk])?;
+                    raw_bin = Some(28 + json_len..file_len as usize);
+                } else {
+                    h.add_source(&[&header, &jb, &chunk, &bin])?;
+                }
+            }
+            (doc, bin)
         } else {
             Self::check_load_budget(p, file_len, file_len)?;
-            (parse(&read_file(p, file_len)?)?, vec![])
+            let data = read_file(p, file_len)?;
+            if let Some(h) = digest.as_deref_mut() {
+                h.add_source(&[&data])?;
+            }
+            (parse(&data)?, vec![])
         };
         if doc["asset"]["version"].s()? != "2.0" {
             return fail("expected glTF 2.0");
         }
-        let (bin, deps) = crate::buffers::pack(&mut doc, bin, p)?;
+        let (bin, deps) = crate::buffers::pack(&mut doc, bin, p, digest)?;
         if doc["extensionsRequired"]
             .list()?
             .iter()
@@ -416,7 +484,7 @@ impl Model {
         if mesh {
             m.meshes = m.geometry()?;
         }
-        Ok(m)
+        Ok((m, raw_bin))
     }
     pub fn id(&self, name: &str) -> R<usize> {
         if let Some(i) = index_ref(name) {
@@ -538,7 +606,6 @@ impl Model {
                 }
             }
         }
-        let mut vertex_count = 0;
         let mut morph_bytes = 0usize;
         let budget = crate::system::mem_budget_bytes();
         for (node, n) in self.doc["nodes"].items()?.iter().enumerate() {
@@ -569,11 +636,11 @@ impl Model {
                 let mode = p["mode"].opt_u(4)?;
                 let a = &p["attributes"];
                 let pos = self.acc(a["POSITION"].u()?, 3)?;
-                vertex_count += pos.count;
-                if vertex_count > 750_000 {
-                    return fail("mesh exceeds 750000 vertex memory budget");
-                };
-                let verts = (0..pos.count).map(|i| V::from(pos.row(i))).collect();
+                let mut verts = Vec::new();
+                verts
+                    .try_reserve_exact(pos.count)
+                    .map_err(|_| format!("could not allocate {} mesh positions", pos.count))?;
+                verts.extend((0..pos.count).map(|i| V::from(pos.row(i))));
                 let mut weights = if binds.is_empty() {
                     vec![]
                 } else {
@@ -649,7 +716,7 @@ impl Model {
                         _ => return fail("COLOR_0 must be VEC3 or VEC4"),
                     };
                     let mut c = self.acc(id, dim)?;
-                    if matches!(c.ct, 5120 | 5121 | 5122 | 5123) {
+                    if matches!(c.ct, 5120..=5123) {
                         c.norm = true;
                     }
                     if c.count != pos.count {
@@ -842,12 +909,16 @@ impl Model {
     pub fn clip(&self, name: &str) -> R<Clip> {
         if name == "@rest" {
             return Ok(Clip {
-                channels: vec![],
+                channels: Arc::default(),
+                poses: Weak::new(),
                 qa: J::Null,
                 duration: 0.,
             });
         }
         let a = self.animation(name)?;
+        motion_cache::clip(self, a)
+    }
+    fn decode_clip(&self, a: &J) -> R<Clip> {
         let mut channels = vec![];
         let mut duration: f64 = 0.;
         for c in a["channels"].items()? {
@@ -915,7 +986,8 @@ impl Model {
             }
         }
         Ok(Clip {
-            channels,
+            channels: Arc::new(channels),
+            poses: Weak::new(),
             duration,
             qa: a["extras"]["formframe_qa"].clone(),
         })
@@ -1075,12 +1147,20 @@ struct Channel {
 }
 pub struct Clip {
     pub qa: J,
-    channels: Vec<Channel>,
+    channels: Arc<Vec<Channel>>,
+    poses: Weak<motion_cache::Poses>,
     pub duration: f64,
 }
 impl Channel {
     fn sample(&self, t: f64) -> [f64; 4] {
         let c = self;
+        // glTF stores STEP key times as float32. Compare on that clock so a
+        // frame such as 1/30 s reaches the key encoded from the same time.
+        let t = if c.mode == Mode::Step {
+            t as f32 as f64
+        } else {
+            t
+        };
         let hi = c.times.partition_point(|v| *v <= t).min(c.times.len() - 1);
         let lo = if t >= c.times[hi] {
             hi
@@ -1110,12 +1190,29 @@ impl Channel {
         }
     }
 }
+#[test]
+fn step_samples_reach_float32_keys_including_the_last_frame() {
+    let c = Channel {
+        node: 0,
+        path: PathKind::Pos,
+        mode: Mode::Step,
+        times: (0..=6).map(|i| (i as f64 / 30.) as f32 as f64).collect(),
+        values: (0..=6).map(|i| [i as f64; 4]).collect(),
+    };
+    for i in 1..=6 {
+        let previous = f32::from_bits((c.times[i] as f32).to_bits() - 1);
+        assert_eq!(c.sample(previous as f64)[0], (i - 1) as f64);
+        assert_eq!(c.sample(i as f64 / 30.)[0], i as f64);
+    }
+}
+
 impl Clip {
     /// Linear clip through `poses` (pose k at k / `fps` s): one channel per translation, rotation
     /// or scale that leaves the rest pose in some frame.
     pub(crate) fn from_poses(m: &Model, fps: f64, poses: &[Vec<Tr>]) -> Clip {
         let times: Vec<f64> = (0..poses.len()).map(|k| k as f64 / fps).collect();
-        let parts: [(PathKind, fn(&Tr) -> [f64; 4]); 3] = [
+        type Component = fn(&Tr) -> [f64; 4];
+        let parts: [(PathKind, Component); 3] = [
             (PathKind::Pos, |x: &Tr| {
                 let [a, b, c] = x.t.a();
                 [a, b, c, 0.]
@@ -1143,7 +1240,8 @@ impl Clip {
         }
         Clip {
             qa: J::Null,
-            channels,
+            channels: Arc::new(channels),
+            poses: Weak::new(),
             duration: times.last().copied().unwrap_or(0.),
         }
     }
@@ -1152,16 +1250,24 @@ impl Clip {
         !self.channels.is_empty()
     }
     pub(crate) fn freeze(&mut self, t: f64) {
-        for channel in &mut self.channels {
-            let value = channel.sample(t);
-            channel.values = vec![value];
-            channel.times = vec![0.];
-            channel.mode = Mode::Step;
-        }
+        // A still must never edit keyframes shared with another shot.
+        self.poses = Weak::new();
+        self.channels = Arc::new(
+            self.channels
+                .iter()
+                .map(|c| Channel {
+                    node: c.node,
+                    path: c.path,
+                    mode: Mode::Step,
+                    times: vec![0.],
+                    values: vec![c.sample(t)],
+                })
+                .collect(),
+        );
     }
     pub fn weights(&self, node: usize, t: f64, defaults: &[f64]) -> Vec<f64> {
         let mut ws = defaults.to_vec();
-        for c in &self.channels {
+        for c in self.channels.iter() {
             if c.node == node
                 && let PathKind::Weight(k) = c.path
             {
@@ -1185,8 +1291,14 @@ impl Clip {
         w
     }
     pub fn pose(&self, m: &Model, t: f64) -> Vec<Tr> {
+        if let Some(poses) = self.poses.upgrade() {
+            return poses.sample(self, m, t);
+        }
+        self.sample_pose(m, t)
+    }
+    fn sample_pose(&self, m: &Model, t: f64) -> Vec<Tr> {
         let mut p = m.rest.clone();
-        for c in &self.channels {
+        for c in self.channels.iter() {
             if matches!(c.path, PathKind::Weight(_)) {
                 continue;
             }
@@ -1350,6 +1462,18 @@ pub fn export_animation(
     dst: &Path,
     options: AnimationOptions<'_>,
 ) -> R<(usize, usize)> {
+    export_animation_timed(m, clip, (fps, None), poses, cubic, dst, options)
+}
+
+pub(crate) fn export_animation_timed(
+    m: &Model,
+    clip: &str,
+    (fps, times): (f64, Option<&[f32]>),
+    poses: &[Vec<Tr>],
+    cubic: bool,
+    dst: &Path,
+    options: AnimationOptions<'_>,
+) -> R<(usize, usize)> {
     validate_pose_integrity(m, poses)?;
     let AnimationOptions {
         qa,
@@ -1405,9 +1529,25 @@ pub fn export_animation(
         }
         doc["accessors"].push(a)
     };
-    let ts = (0..poses.len())
-        .map(|i| (i as f64 / fps) as f32)
-        .collect::<Vec<_>>();
+    let uniform;
+    let ts = if let Some(times) = times {
+        if cubic
+            || tolerance.is_some()
+            || times.len() != poses.len()
+            || times.first() != Some(&0.)
+            || times.windows(2).any(|v| !v[1].is_finite() || v[1] <= v[0])
+        {
+            return fail(
+                "video PTS must give strictly increasing finite glTF key times for each linear pose",
+            );
+        }
+        times
+    } else {
+        uniform = (0..poses.len())
+            .map(|i| (i as f64 / fps) as f32)
+            .collect::<Vec<_>>();
+        &uniform
+    };
     let mut time_inputs = std::collections::BTreeMap::new();
     let mut channels = arr([]);
     let mut samplers = arr([]);
@@ -1510,7 +1650,7 @@ pub fn export_animation(
         }
     }
     for (&node, data) in &morph {
-        let ti = add(&ts, 1, "SCALAR", true)?;
+        let ti = add(ts, 1, "SCALAR", true)?;
         let out = add(data, 1, "SCALAR", false)?;
         let sid = samplers.push(obj([("input", num(ti)), ("output", num(out))]))?;
         channels.push(obj([
@@ -1602,7 +1742,10 @@ pub fn export_animation(
     let saved = Model::load(&f.tmp)?;
     let animation = saved.clip(clip)?;
     for (frame, expected) in poses.iter().enumerate() {
-        let decoded = animation.pose(&saved, frame as f64 / fps);
+        let decoded = animation.pose(
+            &saved,
+            times.map_or(frame as f64 / fps, |t| t[frame] as f64),
+        );
         for (want, got) in expected.iter().zip(decoded) {
             let bad = |a: V, b: V| (a - b).len() > 2e-5 * (1. + a.len());
             let (deg, meters) = tolerance.unwrap_or_default();

@@ -768,12 +768,19 @@ fn score_impl(
             score_report::framing_issues(f, &mut gate_issues);
         }
         gate_issues.extend(hook_issues);
-        return Ok(crate::gate::build_gate_report(
+        let mut report = crate::gate::build_gate_report(
             status,
             [0, s.n.saturating_sub(1)],
             gate_issues,
             crate::gate::max_issues(j),
-        ));
+        );
+        if let Some(f) = &framing {
+            let omitted = f["omitted_count"].opt_u(0)?;
+            if omitted > 0 {
+                report["omitted_count"] = num(report["omitted_count"].opt_u(0)? + omitted);
+            }
+        }
+        return Ok(report);
     }
     let mut out = score_report::advisory_report(
         j,
@@ -816,17 +823,26 @@ fn score_impl(
 }
 pub fn diff(m: &Model, j: &J) -> R<J> {
     let cs = j["clips"].items()?;
-    if !(2..=16).contains(&cs.len()) {
-        return fail("diff needs a reference and 1..15 comparison clips");
+    if cs.len() < 2 {
+        return fail("diff needs a reference and at least one comparison clip");
     }
-    let takes = Take::many(m, cs, Path::new(j["model"].s()?))?;
+    let path = Path::new(j["model"].s()?);
     if cs.len() == 2 {
+        let takes = Take::many(m, cs, path)?;
         return diff_pair(m, j, &takes[0], &takes[1]);
     }
+    // Only the reference and the current candidate need to stay resident.
+    let reference = Take::many(m, &cs[..1], path)?;
     let mut comparisons = vec![];
-    for (i, t) in takes.iter().enumerate().skip(1) {
-        let mut row = diff_pair(m, j, &takes[0], t)?;
-        row["candidate"] = cs[i].clone();
+    let mut remaining = crate::server::MAX_IPC_BYTES.saturating_sub(cs[0].dump().len());
+    for candidate in &cs[1..] {
+        crate::system::check_canceled()?;
+        let take = Take::many(m, std::slice::from_ref(candidate), path)?;
+        let mut row = diff_pair(m, j, &reference[0], &take[0])?;
+        row["candidate"] = candidate.clone();
+        remaining = remaining
+            .checked_sub(row.dump().len() + 1)
+            .ok_or("diff result exceeds IPC capacity; split the comparison clips")?;
         comparisons.push(row)
     }
     Ok(obj([
@@ -875,11 +891,11 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     };
     let [[bone_warn, bone_fail], [mark_warn, mark_fail]] = bounds;
     let severity = |v: f64, warn: f64| if warn > 0. { v / warn } else { v };
-    let mut gate_bones: Vec<(usize, Vec<usize>, Peak, [f64; 3])> = ids
+    let mut gate_bones: Vec<_> = ids
         .iter()
         .map(|&id| (id, Vec::new(), Peak::default(), [0.0; 3]))
         .collect();
-    let mut gate_marks: Vec<((usize, V), Vec<usize>, Peak, [f64; 3])> = marks
+    let mut gate_marks: Vec<_> = marks
         .iter()
         .map(|&mk| (mk, Vec::new(), Peak::default(), [0.0; 3]))
         .collect();

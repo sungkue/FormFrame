@@ -473,7 +473,7 @@ struct Row {
 }
 enum Look {
     Backdrop([u8; 3], f32),
-    Layer(Layer, Row),
+    Layer(Box<Layer>, Row),
 }
 /// Subtitle with `place: auto`: `dy` px moves it from the bottom to the top position.
 struct Auto {
@@ -493,6 +493,8 @@ struct Limits {
     over_px_max: Option<f64>,
 }
 
+type SubtitleCue = (f64, f64, Option<String>, String);
+
 pub(crate) struct Ui {
     w: usize,
     h: usize,
@@ -500,7 +502,7 @@ pub(crate) struct Ui {
     safe: [f32; 4],
     items: Vec<Item>,
     graph: Option<mograph::Graph>,
-    cues: Vec<(f64, f64, Option<String>, String)>,
+    cues: Vec<SubtitleCue>,
     srt_out: Option<String>,
     vtt_out: Option<String>,
     limits: Option<Limits>,
@@ -655,7 +657,7 @@ impl Ctx {
         self.items.push(Item {
             t,
             fade: st.fade,
-            look: Look::Layer(layer, row),
+            look: Look::Layer(Box::new(layer), row),
             auto: None,
         });
         Ok(())
@@ -668,7 +670,7 @@ impl Ctx {
         s: &J,
         base: &J,
         said: &[(&str, &str, f64, f64)],
-    ) -> R<Vec<(f64, f64, Option<String>, String)>> {
+    ) -> R<Vec<SubtitleCue>> {
         let field = "ui.subtitles";
         let st = Style::parse(&merged(base, s, field)?, Use::Subtitle)?;
         struct Src {
@@ -807,7 +809,7 @@ impl Ctx {
             self.items.push(Item {
                 t: [l.t0, t1],
                 fade: st.fade,
-                look: Look::Layer(layer, row),
+                look: Look::Layer(Box::new(layer), row),
                 auto,
             });
         }
@@ -917,7 +919,7 @@ impl Ctx {
             self.items.push(Item {
                 t,
                 fade,
-                look: Look::Layer(layer, row),
+                look: Look::Layer(Box::new(layer), row),
                 auto: None,
             });
         }
@@ -1098,24 +1100,46 @@ impl Parts {
     }
 }
 
-/// Fraction of box `b` (px) inside the union of uv boxes, on an 8x8 grid of sample points.
+/// Exact fraction of a subtitle box covered by the union of subject rectangles.
 fn covered(b: [i32; 4], boxes: &[[f32; 4]], w: f32, h: f32) -> f32 {
     if boxes.is_empty() || b[2] <= b[0] || b[3] <= b[1] {
         return 0.;
     }
-    let mut n = 0;
-    for i in 0..64 {
-        let x = (b[0] as f32 + (b[2] - b[0]) as f32 * ((i % 8) as f32 + 0.5) / 8.) / w;
-        let y = (b[1] as f32 + (b[3] - b[1]) as f32 * ((i / 8) as f32 + 0.5) / 8.) / h;
-        if boxes
-            .iter()
-            .any(|q| x >= q[0] && x <= q[2] && y >= q[1] && y <= q[3])
-        {
-            n += 1;
+    let [l, t, r, bottom] = b.map(f64::from);
+    let (w, h) = (f64::from(w), f64::from(h));
+    let mut rects = Vec::new();
+    let mut xs = Vec::new();
+    for q in boxes {
+        let [x0, y0, x1, y1] = q.map(f64::from);
+        let (x0, x1) = (l.max(x0 * w), r.min(x1 * w));
+        let (y0, y1) = (t.max(y0 * h), bottom.min(y1 * h));
+        if x0 < x1 && y0 < y1 {
+            rects.push((x0, y0, x1, y1));
+            xs.extend([x0, x1]);
         }
     }
-    n as f32 / 64.
+    xs.sort_unstable_by(f64::total_cmp);
+    xs.dedup();
+    rects.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let mut area = 0.;
+    for x in xs.windows(2) {
+        let mut end = t;
+        for &(x0, y0, x1, y1) in &rects {
+            if x0 <= x[0] && x1 >= x[1] && y1 > end {
+                area += (x[1] - x[0]) * (y1 - y0.max(end));
+                end = y1;
+            }
+        }
+    }
+    (area / ((r - l) * (bottom - t))).clamp(0., 1.) as f32
 }
+
+#[test]
+fn thin_subjects_and_overlapping_boxes_are_measured_once() {
+    let boxes = [[0., 0., 0.01, 1.], [0., 0.5, 0.02, 1.]];
+    assert!((covered([0, 0, 100, 100], &boxes, 100., 100.) - 0.015).abs() < 1e-6);
+}
+
 /// Element alpha at `t`: smoothstep of the nearer edge over its fade (chapters' curve, in and out apart).
 fn fade(t: f64, span: [f64; 2], fade: [f64; 2]) -> f64 {
     if t < span[0] || t > span[1] {
@@ -1181,6 +1205,12 @@ impl Ui {
         }))
     }
 
+    pub(crate) fn check_samples(&mut self) -> R<()> {
+        if let Some(g) = &mut self.graph {
+            g.check_samples()?;
+        }
+        Ok(())
+    }
     /// Before frames: the output end (`end_frame`, for open t1), subtitles `place: auto` (top when the
     /// subject boxes cover more than `avoid_overlap` of the bottom box on more than half of the line's
     /// frames), and each row's `subject`. `frames` = the rendered output frames (World start..=end);

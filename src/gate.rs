@@ -1,7 +1,5 @@
 use crate::json::{J, arr, num, nums, obj, st};
 
-pub(crate) const GATE_MAX_BYTES: usize = 1800;
-
 pub(crate) fn is_gate(j: &J) -> bool {
     j["output_mode"]
         .s()
@@ -210,7 +208,7 @@ impl GateIssue {
         }
     }
 
-    fn to_json(&self, frame_str_override: Option<&str>) -> J {
+    fn to_json(&self) -> J {
         let mut out = obj([]);
         out["code"] = st(&issue_code(&self.metric));
         // `metric` stays for batch/clip-edit consumers and Stage 2/3 callers.
@@ -223,10 +221,7 @@ impl GateIssue {
             };
             out[key] = st(&self.target);
         }
-        let merged = match frame_str_override {
-            Some(s) => s.to_string(),
-            None => merge_frames(&self.frames),
-        };
+        let merged = merge_frames(&self.frames);
         if !merged.is_empty() {
             out["frames"] = st(&merged);
         }
@@ -279,61 +274,24 @@ pub(crate) fn build_gate_report(
             .then_with(|| a.target.cmp(&b.target))
     });
 
-    let total = issues.len();
-    let mut keep = total.min(max_issues_limit);
-    let mut omitted = total.saturating_sub(keep);
-
-    loop {
-        let items: Vec<J> = issues[..keep].iter().map(|i| i.to_json(None)).collect();
-        let mut candidate = obj([
-            ("status", st(norm_status)),
-            ("frames_checked", checked.clone()),
-        ]);
-        if !items.is_empty() {
-            candidate["failures"] = arr(items);
-        }
-        if omitted > 0 {
-            candidate["omitted_count"] = num(omitted);
-        }
-        if candidate.dump().len() <= GATE_MAX_BYTES {
-            return candidate;
-        }
-        if keep > 1 {
-            keep -= 1;
-            omitted += 1;
-        } else {
-            // Even a single entry exceeded the byte budget (e.g., dense alternating frame list).
-            let mut single = issues[0].clone();
-            let mut merged = merge_frames(&single.frames);
-            if merged.len() > 96 {
-                merged.truncate(93);
-                if let Some(idx) = merged.rfind(',') {
-                    merged.truncate(idx);
-                }
-                merged.push_str(",...");
-            }
-            if single.target.len() > 64 {
-                let mut cut = 61;
-                while !single.target.is_char_boundary(cut) {
-                    cut -= 1; // non-ASCII (VRM/MMD) bone names
-                }
-                single.target.truncate(cut);
-                single.target.push_str("...");
-            }
-            if single.crop.as_ref().is_some_and(|c| c.len() > 160) {
-                single.crop = None;
-            }
-            let mut candidate = obj([
-                ("status", st(norm_status)),
-                ("frames_checked", checked),
-                ("failures", arr(vec![single.to_json(Some(&merged))])),
-            ]);
-            if omitted > 0 {
-                candidate["omitted_count"] = num(omitted);
-            }
-            return candidate;
-        }
+    let mut report = obj([("status", st(norm_status)), ("frames_checked", checked)]);
+    let mut rows = Vec::new();
+    let mut remaining = crate::server::MAX_IPC_BYTES;
+    for issue in issues.iter().take(max_issues_limit) {
+        let row = issue.to_json();
+        let Some(left) = remaining.checked_sub(row.dump().len() + 1) else {
+            break;
+        };
+        remaining = left;
+        rows.push(row);
     }
+    if rows.len() < issues.len() {
+        report["omitted_count"] = num(issues.len() - rows.len());
+    }
+    if !rows.is_empty() {
+        report["failures"] = arr(rows);
+    }
+    report
 }
 
 #[cfg(test)]
@@ -348,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_report_pass_is_minimal_and_caps_many_failures_under_budget() {
+    fn gate_report_keeps_whole_rows_up_to_requested_count() {
         let pass = build_gate_report("pass", [0, 59], Vec::new(), 8);
         assert_eq!(pass["status"], st("PASS"));
         assert_eq!(pass["frames_checked"], arr(vec![num(0), num(59)]));
@@ -367,19 +325,22 @@ mod tests {
                 Some([0.149, 1.26, -0.34]),
             ));
         }
-        let fail = build_gate_report("fail", [0, 120], many, 8);
-        let serialized = fail.dump();
-        assert!(
-            serialized.len() <= GATE_MAX_BYTES,
-            "gate report exceeded {GATE_MAX_BYTES} bytes: {}",
-            serialized.len()
-        );
+        let target = "joint".repeat(60);
+        let crop = "long-path/".repeat(20) + "crop.png";
+        many[0].target = target.clone();
+        many[0].crop = Some(crop.clone());
+        many[0].frames = (0..2000).step_by(2).collect();
+        let expected_frames = merge_frames(&many[0].frames);
+        let fail = build_gate_report("fail", [0, 2000], many, 12);
+        assert_eq!(fail["failures"].items().unwrap().len(), 12);
         assert_eq!(fail["status"], st("FAIL"));
-        assert!(fail["omitted_count"].u().unwrap() >= 32);
+        assert_eq!(fail["omitted_count"], num(28));
         let first = &fail["failures"].items().unwrap()[0];
+        assert_eq!(first["pair"], st(&target));
+        assert_eq!(first["crop"], st(&crop));
         assert_eq!(first["code"], st("BONE_STRETCH"));
         assert_eq!(first["metric"], st("bone_length_change_pct"));
-        assert_eq!(first["frames"], st("12-15,20"));
+        assert_eq!(first["frames"], st(&expected_frames));
         assert_eq!(first["max_val"], J::Num(12.3));
         assert_eq!(first["unit"], st("%"));
         assert_eq!(first["focus_pos"], nums([0.1, 1.3, -0.3]));

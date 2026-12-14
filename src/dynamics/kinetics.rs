@@ -514,9 +514,7 @@ fn parse_contact_entry(val: &J, n: usize) -> R<Option<Vec<bool>>> {
         for span in items {
             let [a, b] = crate::timeline::pair(span)?;
             if a < n {
-                for f in a..=b.min(n - 1) {
-                    flags[f] = true;
-                }
+                flags[a..=b.min(n - 1)].fill(true);
             }
         }
         return Ok(Some(flags));
@@ -524,13 +522,15 @@ fn parse_contact_entry(val: &J, n: usize) -> R<Option<Vec<bool>>> {
     Ok(None)
 }
 
+type ContactMasks = Vec<(usize, Vec<bool>)>;
+
 fn parse_explicit_contacts(
     m: &Model,
     j: &J,
     cfg: &J,
     n: usize,
     tracked: &[usize],
-) -> R<(Vec<(usize, Vec<bool>)>, &'static str)> {
+) -> R<(ContactMasks, &'static str)> {
     let mut by_bone: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
     let merge_mask = |by_bone: &mut BTreeMap<usize, Vec<bool>>, bone_id: usize, mask: Vec<bool>| {
         by_bone
@@ -610,8 +610,7 @@ fn detect_popping_spans(
         };
     }
     let dt = 1.0 / fps.max(1.0);
-    let mut per_bone: Vec<(usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<V>)> =
-        Vec::with_capacity(tracked.len());
+    let mut per_bone = Vec::with_capacity(tracked.len());
     let mut active_alphas = Vec::new();
     let mut max_local_alpha = 0.0_f64;
     let mut max_step_deg = 0.0_f64;
@@ -661,8 +660,11 @@ fn detect_popping_spans(
                 }
             }
         }
-        let om_deg: Vec<f64> = ws.iter().map(|v| v.len().to_degrees()).collect();
-        per_bone.push((b, alphas, step_jumps, om_deg, ws));
+        let max_om = ws
+            .iter()
+            .map(|v| v.len().to_degrees())
+            .fold(0.0_f64, f64::max);
+        per_bone.push((b, alphas, step_jumps, max_om, ws));
     }
 
     let median_alpha = if active_alphas.is_empty() {
@@ -674,7 +676,7 @@ fn detect_popping_spans(
     let pop_thresh = accel_bounds[0].max(3.5 * median_alpha).min(accel_bounds[1]);
 
     let mut spans = Vec::new();
-    for (b, alphas, step_jumps, om_deg, ws) in per_bone {
+    for (b, alphas, step_jumps, max_om, ws) in per_bone {
         let flagged: Vec<usize> = (1..n.saturating_sub(1))
             .filter(|&f| {
                 !exempt.contains(&f) && alphas[f] > pop_thresh && step_jumps[f] >= min_step_deg
@@ -710,7 +712,6 @@ fn detect_popping_spans(
             let reverses = prev_w.len() > 1e-4
                 && next_w.len() > 1e-4
                 && prev_w.unit().dot(next_w.unit()) < -0.25;
-            let max_om = om_deg.iter().copied().fold(0.0_f64, f64::max);
             let cause_hint = if !reverses && (hi - lo + 1) <= 3 && max_om >= 120.0 {
                 "abrupt_transition_timing"
             } else {
@@ -733,7 +734,6 @@ fn detect_popping_spans(
             .total_cmp(&a.peak_angular_accel_deg_s2)
             .then(a.peak_frame.cmp(&b.peak_frame))
     });
-    spans.truncate(6);
     PoppingScan {
         max_accel_deg_s2: max_local_alpha,
         max_step_deg,
@@ -926,7 +926,6 @@ pub fn analyze_kinetics(
             .total_cmp(&a.linear_jerk_m_s3)
             .then(a.frame.cmp(&b.frame))
     });
-    jerk_spikes.truncate(8);
     let popping = detect_popping_spans(
         m,
         worlds,
@@ -1241,7 +1240,6 @@ pub fn analyze_kinetics(
         }
     }
     tipping_frames.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    tipping_frames.truncate(8);
 
     let mut drift_groups: Vec<Vec<RawDriftPoint>> = Vec::new();
     for pt in drift_points {
@@ -1291,7 +1289,6 @@ pub fn analyze_kinetics(
             .total_cmp(&a.max_margin_m)
             .then(a.peak_frame.cmp(&b.peak_frame))
     });
-    drift_spans.truncate(6);
     if !min_floating_clearance_m.is_finite() {
         min_floating_clearance_m = 0.0;
     }
@@ -1801,6 +1798,35 @@ mod tests {
         let ex_rep = analyze_kinetics(&m, &J::Null, &J::Null, &worlds, fps, &mm, &exempt).unwrap();
         assert!(ex_rep.jerk_spikes.is_empty());
         assert_eq!(ex_rep.exempt_frames, vec![13, 14, 15, 16, 17]);
+    }
+
+    #[test]
+    fn report_counts_all_repeated_spikes() {
+        let m = arm_chain_model(false);
+        let worlds = (0..120)
+            .map(|f| {
+                let angle = if (f / 10) % 2 == 0 { 0. } else { 120. };
+                world_from_angles(&m, &[0., 0., angle, 0., 0.])
+            })
+            .collect::<Vec<_>>();
+        let mass = estimate(&m, &m.world(&m.rest), &MassOptions::default());
+        let report = analyze_kinetics(
+            &m,
+            &J::Null,
+            &J::Null,
+            &worlds,
+            30.,
+            &mass,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(report.jerk_spikes.len() > 8);
+        assert!(report.popping_spans.len() > 6);
+        let json = report.to_json(J::Null);
+        assert_eq!(
+            json["kinematics"]["jerk_spike_count"],
+            num(report.jerk_spikes.len())
+        );
     }
 
     #[test]

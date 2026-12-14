@@ -2,6 +2,7 @@ use crate::{
     Output, R, fail,
     image::{Image, Png},
     json::*,
+    material::Materials,
     math::*,
     model::*,
 };
@@ -69,7 +70,7 @@ fn surface_tile(
     m: &Model,
     p: &[Vec<V>],
     cam: &Camera,
-    materials: Option<&crate::material::Materials>,
+    materials: Option<&Materials>,
     world: &World,
     style: Style,
 ) -> Image {
@@ -247,15 +248,16 @@ fn review_passes(j: &J) -> R<Vec<String>> {
     Ok(out)
 }
 
-fn review_film(
+fn review_assets(
     j: &J,
     w: usize,
     h: usize,
     m: &Model,
     passes: &[String],
-) -> R<Option<crate::film::Film>> {
+    output_pixels: usize,
+) -> R<(Option<crate::film::Film>, Option<Materials>)> {
     let has_diag = passes.iter().any(|p| p != "rgb");
-    if has_diag
+    let film = if has_diag
         || matches!(j["quality"].s(), Ok("high" | "balanced"))
         || j["lighting"].s().is_ok_and(|s| s != "legacy")
         || [
@@ -299,20 +301,37 @@ fn review_film(
         if film.transparent {
             return fail("transparent background requires shot PNG output");
         }
-        if m.footprint() + film.working_bytes(w, h, passes) + w * h * 24 > 275_000_000 {
-            return fail("review panel exceeds working memory budget");
-        }
-        Ok(Some(film))
+        Some(film)
     } else {
-        Ok(None)
-    }
+        None
+    };
+    let used = m.footprint()
+        + output_pixels * 3
+        + w * h * 24
+        + film.as_ref().map_or(0, |f| f.working_bytes(w, h, passes));
+    let remaining = crate::system::mem_budget_bytes()
+        .checked_sub(used)
+        .ok_or("review panel exceeds working memory budget")?;
+    let materials = if j["appearance"].s().unwrap_or("material") == "material" {
+        Some(Materials::load_for(
+            m,
+            j,
+            Some(0),
+            remaining,
+            false,
+            &mut Default::default(),
+        )?)
+    } else {
+        None
+    };
+    Ok((film, materials))
 }
 #[allow(clippy::too_many_arguments)]
 fn review_tile(
     m: &Model,
     points: &[Vec<V>],
     cam: &Camera,
-    materials: Option<&crate::material::Materials>,
+    materials: Option<&Materials>,
     world: &crate::model::World,
     style: Style,
     film: Option<&crate::film::Film>,
@@ -427,13 +446,13 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
         center,
     } = pose;
     let tw = j["width"].opt_u(3 * s)?;
-    if !(3 * 32..=6144).contains(&tw) {
+    if tw < 3 * 32 {
         return fail("invalid composite width");
     }
     let passes = review_passes(j)?;
     let th = s * passes.len();
     dimensions(tw, th)?;
-    let film = review_film(j, tw.div_ceil(3), s, m, &passes)?;
+    let (film, materials) = review_assets(j, tw.div_ceil(3), s, m, &passes, tw * th)?;
     let mut sheet = Image::new(tw, th);
     let mut panels = vec![];
     let mut cams = vec![];
@@ -455,11 +474,6 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
             .fold(1e-8, f64::max);
         ppm = ppm.min(c.w as f64 * 0.49 / half)
     }
-    let materials = if j["appearance"].s().unwrap_or("material") == "material" {
-        Some(crate::material::Materials::load(m, j)?)
-    } else {
-        None
-    };
     let mut x = 0;
     for mut c in cams {
         c.ppm = ppm;
@@ -506,10 +520,31 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
     if cp == out {
         return fail("distinct camera and PNG outputs required");
     }
-    let mut f = Output::new(cp)?;
-    f.file.write_all(doc.dump().as_bytes())?;
-    sheet.save(out)?;
-    if let Err(e) = f.finish() {
+    let calibration = || {
+        let mut f = Output::new(cp)?;
+        f.file.write_all(doc.dump().as_bytes())?;
+        f.seal()
+    };
+    let image = || sheet.staged(out, None)?.seal();
+    // Stage both files independently. Only the caller publishes, in PNG then JSON order.
+    let (cameras, png) = if let Some(_permit) = crate::parallel::take_extra_permits(1).pop() {
+        std::thread::scope(|scope| -> R<_> {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, calibration) else {
+                return Ok((calibration()?, image()?));
+            };
+            let png = image();
+            Ok((
+                worker
+                    .join()
+                    .map_err(|_| "camera output worker panicked")??,
+                png?,
+            ))
+        })?
+    } else {
+        (calibration()?, image()?)
+    };
+    png.publish()?;
+    if let Err(e) = cameras.publish() {
         let _ = std::fs::remove_file(out);
         return Err(e);
     }
@@ -551,21 +586,21 @@ fn render_sheet(
     let frames = frames.into_iter().collect::<Vec<_>>();
     let count = frames.len();
     let cols = j["columns"].opt_u(6)?.min(count);
-    if cols == 0 || cols > 32 {
-        return fail("columns range 1..32");
+    if cols == 0 {
+        return fail("columns must be positive");
     }
     let passes = review_passes(j)?;
     let tile_h = s * passes.len();
-    dimensions(cols * s, tile_h)?;
+    let width = cols.checked_mul(s).ok_or("sheet width overflow")?;
+    dimensions(width, tile_h)?;
     let rows = count.div_ceil(cols);
-    let materials = if j["appearance"].s().unwrap_or("material") == "material" {
-        Some(crate::material::Materials::load(m, j)?)
-    } else {
-        None
-    };
-    let film = review_film(j, s, s, m, &passes)?;
-    let mut png = Png::new(out, cols * s, rows * tile_h)?;
-    let mut band = Image::new(cols * s, tile_h);
+    let (film, materials) = review_assets(j, s, s, m, &passes, width * tile_h)?;
+    let height = rows.checked_mul(tile_h).ok_or("sheet height overflow")?;
+    if height > i32::MAX as usize {
+        return fail("sheet exceeds PNG height limit");
+    }
+    let mut png = Png::new(out, width, height)?;
+    let mut band = Image::new(width, tile_h);
     crate::parallel::ordered(
         count,
         workspace(m, 1, s) + film.as_ref().map_or(0, |f| f.working_bytes(s, s, &passes)),
@@ -605,7 +640,7 @@ fn render_sheet(
             if col + 1 == cols || i + 1 == count {
                 png.rows(&band)?;
                 if i + 1 < count {
-                    band = Image::new(cols * s, tile_h)
+                    band = Image::new(width, tile_h)
                 }
             }
             Ok(())
@@ -1089,12 +1124,7 @@ fn compare(
         }
     }
     let passes = review_passes(j)?;
-    let film = review_film(j, s, s, m, &passes)?;
-    let materials = if j["appearance"].s().unwrap_or("material") == "material" {
-        Some(crate::material::Materials::load(m, j)?)
-    } else {
-        None
-    };
+    let (film, materials) = review_assets(j, s, s, m, &passes, width * 2 * s)?;
     let takes = Take::many(m, &rigs, Path::new(j["model"].s()?))?;
     let mut cams = [
         camera("game", s, s, f, points, center),
@@ -1160,6 +1190,7 @@ fn compare(
         width,
         2 * s,
         crate::system::default_renderer() != "cpu",
+        crate::media::EncodingProfile::Quality,
     )?;
     let mut enc = Command::new(crate::media::ffmpeg())
         .args([

@@ -74,16 +74,16 @@ impl Expand<'_> {
         stack: &mut Vec<String>,
         depth: usize,
     ) -> R<()> {
-        if depth > 16 {
-            return fail(&format!("{path}: layer nesting exceeds 16"));
+        if depth > MAX_DEPTH {
+            return fail(&format!("{path}: layer nesting exceeds {MAX_DEPTH}"));
         }
         let J::Arr(layers) = list else {
             return fail(&format!("{path}: expected layer array"));
         };
         for (i, j) in layers.iter_mut().enumerate() {
             self.count += 1;
-            if self.count > 2048 {
-                return fail("ui.layers: more than 2048 layers after component expansion");
+            if self.count > MAX_NODES {
+                return fail("ui.layers: more than 8192 layers after component expansion");
             }
             let field = format!("{path}.{i}");
             j.obj()?;
@@ -177,8 +177,8 @@ impl Expand<'_> {
                     }
                 }
                 self.bytes = self.bytes.saturating_add(def.footprint());
-                if self.bytes > 32 * 1024 * 1024 {
-                    return fail("ui.defs: expanded components exceed 32 MiB");
+                if self.bytes > crate::system::mem_budget_bytes() {
+                    return fail("ui.defs: expanded components exceed the working memory budget");
                 }
                 j["_layers"] = def["layers"].clone();
                 stack.push(name);

@@ -1,5 +1,5 @@
 mod common;
-use common::glb::{Gltf, append_box_bone, build_glb, mat4_trans};
+use common::glb::{Gltf, append_box_bone, build_glb};
 use common::json::Val;
 use common::{TempDir, run_cli_parsed};
 use std::{fs, path::Path};

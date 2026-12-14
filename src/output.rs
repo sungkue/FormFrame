@@ -92,8 +92,8 @@ pub(crate) struct Sealed {
     tmp: PathBuf,
 }
 impl Sealed {
-    pub(crate) fn publish(self) -> R<()> {
-        system::publish(&self.tmp, &self.path)
+    pub(crate) fn publish(mut self) -> R<()> {
+        system::publish_staged(&mut self.tmp, &self.path)
     }
     fn publish_replace(self) -> R<()> {
         system::publish_replace(&self.tmp, &self.path)
@@ -101,7 +101,9 @@ impl Sealed {
 }
 impl Drop for Sealed {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.tmp);
+        if !self.tmp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.tmp);
+        }
     }
 }
 pub(crate) fn tick() -> R<()> {
@@ -112,6 +114,22 @@ pub(crate) fn tick() -> R<()> {
 mod tests {
     use super::Output;
     use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+
+    #[test]
+    fn staged_publication_does_not_overwrite_a_late_arrival() {
+        let dir = std::env::temp_dir().join(format!("formframe-publish-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("output.txt");
+        let mut output = Output::new(&path).unwrap();
+        output.file.write_all(b"candidate").unwrap();
+        let sealed = output.seal().unwrap();
+        let tmp = sealed.tmp.clone();
+        fs::write(&path, b"original").unwrap();
+        assert!(sealed.publish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert!(!tmp.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn replacement_failure_preserves_existing_output() {

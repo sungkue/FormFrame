@@ -2,7 +2,7 @@ use crate::{R, fail, json::*, system};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Once,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -203,12 +203,15 @@ pub struct Registry {
     entries: Mutex<VecDeque<Arc<Mutex<Entry>>>>,
     changed: Condvar,
     /// `workers` threads per lane, so a light job never waits for a heavy one to finish.
+    workers: usize,
+    started: Once,
     pool: Arc<PerLane<Pool>>,
 }
 impl Registry {
     pub fn new(workers: usize) -> Arc<Self> {
         let capacity = workers.saturating_mul(32).clamp(1024, 4096);
-        let history_bytes = system::cache_budget().job_history.max(HISTORY_BYTES);
+        // Async receipts must remain available even when the reusable cache is disabled.
+        let history_bytes = system::mem_budget_bytes().max(HISTORY_BYTES);
         Self::bounded_with(workers, capacity, history_bytes)
     }
     #[cfg(test)]
@@ -216,21 +219,26 @@ impl Registry {
         Self::bounded_with(workers, capacity, HISTORY_BYTES)
     }
     fn bounded_with(workers: usize, capacity: usize, history_bytes: usize) -> Arc<Self> {
-        let pool = Arc::new(PerLane::<Pool>::default());
-        for lane in [Lane::Light, Lane::Heavy] {
-            for _ in 0..workers {
-                let p = pool.clone();
-                std::thread::spawn(move || p.of(lane).worker());
-            }
-        }
         Arc::new(Self {
             capacity,
             history_bytes,
             evictions: AtomicU64::new(0),
             entries: Default::default(),
             changed: Condvar::new(),
-            pool,
+            workers,
+            started: Once::new(),
+            pool: Arc::default(),
         })
+    }
+    pub(crate) fn start_workers(&self) {
+        self.started.call_once(|| {
+            for lane in [Lane::Light, Lane::Heavy] {
+                for _ in 0..self.workers {
+                    let p = self.pool.clone();
+                    std::thread::spawn(move || p.of(lane).worker());
+                }
+            }
+        });
     }
     pub(crate) fn enqueue(
         self: &Arc<Self>,
@@ -251,6 +259,7 @@ impl Registry {
         bytes: usize,
         run: impl FnOnce() -> R<J> + Send + 'static,
     ) -> R<J> {
+        self.start_workers();
         let (id, entry) = record(op, "queued", output, bytes);
         let (info, ctx) = {
             let e = entry.held();
@@ -403,15 +412,6 @@ impl Registry {
             evictions: self.evictions.load(Ordering::Relaxed),
             budget: self.history_bytes,
         }
-    }
-    pub fn wait_until_idle(&self) {
-        drop(
-            self.changed
-                .wait_while(self.entries.held(), |jobs| {
-                    jobs.iter().any(|job| job.held().elapsed.is_none())
-                })
-                .unwrap_or_else(|e| e.into_inner()),
-        );
     }
     pub fn control(&self, j: &J) -> R<J> {
         let mut entries = self.entries.held();
@@ -769,6 +769,7 @@ mod tests {
     #[test]
     fn a_light_job_runs_while_every_heavy_worker_is_busy() -> R<()> {
         let r = Registry::bounded(1, 8);
+        assert!(!r.started.is_completed());
         let (ready, started) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
         let heavy = r.enqueue("shot", Lane::Heavy, J::Null, 0, move || {
@@ -778,6 +779,7 @@ mod tests {
         })?;
         started.recv_timeout(Duration::from_secs(5))?;
         let behind = r.enqueue("shot", Lane::Heavy, J::Null, 0, || Ok(J::Null))?;
+        assert!(r.started.is_completed());
         let light = r.enqueue("shot", Lane::Light, J::Null, 0, || Ok(num(1)))?;
         let wait = |j: &J| {
             r.control(&obj([

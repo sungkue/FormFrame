@@ -483,9 +483,11 @@ fn load_motion(m: &Model, j: &J) -> R<MotionSource> {
         crate::input_doc(j, "mapping")?
     };
     let path = Path::new(j["tracks"].s()?);
-    let bytes = read_file(path, 24 << 20)?;
+    let bytes = read_file(path, crate::system::mem_budget_bytes() as u64)?;
     let mut meta = J::Null;
     let tracks = if bytes.starts_with(b"\x93NUMPY") {
+        // f32 coordinates expand to f64 while the source buffer is still live.
+        Model::check_load_budget(path, bytes.len() as u64 * 3, 0)?;
         npy(
             &bytes,
             if automatic {
@@ -500,12 +502,12 @@ fn load_motion(m: &Model, j: &J) -> R<MotionSource> {
         let named = |e: Box<dyn std::error::Error + Send + Sync>| {
             format!("tracks: {}: {e}", path.display())
         };
+        Model::check_load_budget(path, bytes.len() as u64, bytes.len() as u64)?;
         meta = parse(&bytes).map_err(named)?;
         json_tracks(&meta).map_err(named)?
     };
     drop(bytes);
     let n = tracks.values().next().ok_or("no joints")?.len();
-    // source rows are bounded by the 24 MB read above; output memory is checked against the budget
     if n == 0 || tracks.values().any(|v| v.len() != n) || meta["frames"].opt_u(n)? != n {
         return fail("inconsistent frame count");
     }

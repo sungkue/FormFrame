@@ -50,10 +50,8 @@ const COLS: [&str; 17] = [
     "cut", "from", "to", "shot", "on", "side", "lens_mm", "f_stop", "aperture", "dist_m", "look_x",
     "ab_x", "f", "eye_m", "head_in", "h_frac", "fg_cover",
 ];
-/// `result.coverage` head_in / h_frac / fg_cover: vertices sampled per mesh, and at most about this many frames per
-/// cut (evenly strided from its first).
+/// `result.coverage` head_in / h_frac / fg_cover: vertices sampled per mesh on each output frame.
 pub(crate) const MEASURE_SAMPLES: usize = 512;
-const MEASURE_FRAMES: usize = 24;
 
 /// `tool preset coverage_shot <name>`: the default lens of one `LENSES` row.
 pub(crate) fn shot_preset(name: &str) -> Option<J> {
@@ -594,7 +592,7 @@ impl Coverage {
         ])
     }
 
-    /// The frame of `views` (output frames `f0..`, at most about `MEASURE_FRAMES` of them, evenly strided) whose
+    /// The frame of `views` (output frames `f0..`) whose
     /// framing numbers (`framing_numbers`, the worst actor the cut shows, every other actor an occluder) are worst:
     /// lowest head_in, then highest fg_cover, then lowest h_frac. `drawn(f)` = every cast actor's drawn geometry on
     /// output frame f. (output frame, eye, numbers); None for an insert.
@@ -620,7 +618,6 @@ impl Coverage {
         views
             .iter()
             .enumerate()
-            .step_by((views.len() / MEASURE_FRAMES).max(1))
             .map(|(k, v)| {
                 let cast = drawn(f0 + k);
                 let worst = shown
@@ -1032,15 +1029,12 @@ pub(crate) fn framing_numbers(view: &View, own: &Drawn, others: &[&Drawn]) -> [O
         const GW: usize = 64;
         const GH: usize = 36;
         let mut cell = [false; GW * GH];
-        let uv = |p: V| {
-            let v = view.space(p);
-            (v.2 > view.near).then(|| {
-                let s = view.project(v);
-                [
-                    s.0 / view.w as f64 * GW as f64,
-                    s.1 / view.h as f64 * GH as f64,
-                ]
-            })
+        let uv = |v: V| {
+            let s = view.project(v);
+            [
+                s.0 / view.w as f64 * GW as f64,
+                s.1 / view.h as f64 * GH as f64,
+            ]
         };
         let edge = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
             (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
@@ -1053,24 +1047,39 @@ pub(crate) fn framing_numbers(view: &View, own: &Drawn, others: &[&Drawn]) -> [O
         let nearer = others
             .iter()
             .filter(|o| boxed(&o.body).is_some_and(|b| b.1 < depth));
-        // shortcut: a triangle crossing the near plane is left out; a body straddling the lens reads low
         for o in nearer {
             for t in &o.tris {
-                let [Some(a), Some(b), Some(c)] = t.map(uv) else {
-                    continue;
-                };
-                let area = edge(a, b, c);
-                if area.abs() < 1e-12 {
-                    continue;
+                // Clip before projection, as in the renderer. A triangle can become a quad.
+                let points = t.map(|p| view.space(p));
+                let mut poly = [V::default(); 4];
+                let mut n = 0usize;
+                for i in 0..3 {
+                    let (a, b) = (points[(i + 2) % 3], points[i]);
+                    if (a.2 < view.near) != (b.2 < view.near) {
+                        poly[n] = a.lerp(b, (view.near - a.2) / (b.2 - a.2));
+                        poly[n].2 = view.near;
+                        n += 1;
+                    }
+                    if b.2 >= view.near {
+                        poly[n] = b;
+                        n += 1;
+                    }
                 }
-                for y in span(a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]), GH) {
-                    for x in span(a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]), GW) {
-                        let p = [x as f64 + 0.5, y as f64 + 0.5];
-                        if [edge(a, b, p), edge(b, c, p), edge(c, a, p)]
-                            .iter()
-                            .all(|e| e * area >= 0.)
-                        {
-                            cell[y * GW + x] = true;
+                for i in 2..n {
+                    let [a, b, c] = [poly[0], poly[i - 1], poly[i]].map(uv);
+                    let area = edge(a, b, c);
+                    if area.abs() < 1e-12 {
+                        continue;
+                    }
+                    for y in span(a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]), GH) {
+                        for x in span(a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]), GW) {
+                            let p = [x as f64 + 0.5, y as f64 + 0.5];
+                            if [edge(a, b, p), edge(b, c, p), edge(c, a, p)]
+                                .iter()
+                                .all(|e| e * area >= 0.)
+                            {
+                                cell[y * GW + x] = true;
+                            }
                         }
                     }
                 }
@@ -1311,8 +1320,8 @@ mod tests {
             chest: at + V(0., 0.72 * h, 0.),
             hips,
             forward,
-            shoulder_pos: None,
-            secondary_target: None,
+            shoulder_span: None,
+            scene_frame: None,
         }
     }
 
@@ -1676,6 +1685,18 @@ mod tests {
         let behind = wall([-9., 0.], [-9., 9.], -3.);
         assert_eq!(framing_numbers(&v, &own, &[&behind])[2], Some(0.));
         assert_eq!(framing_numbers(&v, &own, &[])[2], None, "no other actor");
+        // Both triangles cross the near plane, but the visible part still covers the left half.
+        let mut crossing = wall([-9., 0.], [-9., 9.], 2.5);
+        for p in crossing
+            .body
+            .iter_mut()
+            .chain(crossing.tris.iter_mut().flatten())
+        {
+            if p.0 < 0. {
+                p.2 = 6.;
+            }
+        }
+        assert_eq!(framing_numbers(&v, &own, &[&crossing])[2], Some(0.5));
     }
 
     #[test]
@@ -1697,9 +1718,10 @@ mod tests {
         let j = job(r#"{"pair":["A","B"],"cuts":[{"shot":"single","on":"A"}]}"#);
         let c = Coverage::parse(&j, &labels(), 24.).unwrap().unwrap();
         let (v, hw, _) = front_view();
-        let views = [v; 4];
-        // A's head: in, half out, a quarter out, in; B stands well right of the frame
-        let head_x = [0., hw, hw - 0.05, 0.];
+        let views = [v; 240];
+        // Only the very last frame has a cropped head.
+        let mut head_x = [0.; 240];
+        head_x[239] = hw;
         let drawn = |f: usize| {
             let x = head_x[f - 10];
             vec![
@@ -1708,7 +1730,7 @@ mod tests {
             ]
         };
         let (f, eye, n) = c.worst_frame(&c.cuts[0], &views, 10, &drawn).unwrap();
-        assert_eq!(f, 11);
+        assert_eq!(f, 249);
         assert_eq!(eye.a(), [0., 0., 5.]);
         assert!(near(n[0].unwrap(), 0.5, 0.01), "{n:?}");
     }

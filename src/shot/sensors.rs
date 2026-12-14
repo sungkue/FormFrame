@@ -180,6 +180,8 @@ enum Sheet {
         cell: [usize; 2],
     },
 }
+type FxMetrics = (f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>);
+
 /// Pixel numbers of one row frame.
 struct Pixels {
     /// mean, p5, p95, black, white, hf.
@@ -193,7 +195,7 @@ struct Pixels {
     /// frags, lum per emitter row.
     emitters: Vec<[Option<f64>; 2]>,
     /// cover, cover_subj, clip, rgb, overdraw; None without a frame cover (CPU compositor).
-    fx: Option<(f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>)>,
+    fx: Option<FxMetrics>,
     cell: Option<Image>,
 }
 #[derive(Default)]
@@ -440,9 +442,38 @@ impl Sensors {
             })
             .collect();
 
-        // geometry of every frame: off-screen and bind-pose spans, screen motion, the extremes
-        let pre: Vec<Vec<(Option<Proj>, bool)>> =
-            crate::parallel::collect(count, listed.len().max(1) * SAMPLES * 64, |i| {
+        let framing = |f| {
+            listed
+                .iter()
+                .map(|&a| {
+                    let actor = &scene.actors[a];
+                    super::actor_framing_at(actor, f, start, fps, clock, per_mesh(actor))
+                })
+                .collect::<Vec<_>>()
+        };
+        // A still always has one report row. Drawn.body uses the same visible meshes,
+        // stride and placement as samples(), so that row can also supply the projection.
+        let mut still = None;
+        let workspace = listed.len().max(1) * SAMPLES * 64;
+        let pre: Vec<Vec<(Option<Proj>, bool)>> = if count == 1 {
+            let mut row = Vec::with_capacity(listed.len());
+            crate::parallel::ordered(
+                1,
+                workspace,
+                |_| Ok(framing(start)),
+                |_, drawn| {
+                    let t = clock.at(start as f64 / fps);
+                    for (&a, pose) in listed.iter().zip(&drawn) {
+                        let proj = project(&views[0], &pose.geometry.body);
+                        row.push((proj, scene.actors[a].timeline.bind_pose_at(t)));
+                    }
+                    still = Some(drawn);
+                    Ok(())
+                },
+            )?;
+            vec![row]
+        } else {
+            crate::parallel::collect(count, workspace, |i| {
                 let f = start + i;
                 let t = clock.at(f as f64 / fps);
                 Ok(listed
@@ -453,7 +484,8 @@ impl Sensors {
                         (proj, actor.timeline.bind_pose_at(t))
                     })
                     .collect())
-            })?;
+            })?
+        };
         let (_, radius) = bounds_sphere(scene.lo, scene.hi);
         let cuts: Vec<bool> = (0..count)
             .map(|i| i > 0 && is_camera_cut(&views[i - 1], &views[i], radius))
@@ -555,22 +587,7 @@ impl Sensors {
             .into_iter()
             .map(|(f, src)| {
                 let (i, view) = (f - start, &views[f - start]);
-                let t = clock.at(f as f64 / fps);
-                // the rendered pose (physics, mesh sequence), the samples of `pre`
-                let drawn: Vec<crate::coverage::Drawn> = listed
-                    .iter()
-                    .map(|&a| {
-                        let actor = &scene.actors[a];
-                        super::actor_framing_at(
-                            actor,
-                            f,
-                            world.start,
-                            fps,
-                            &world.clock,
-                            per_mesh(actor),
-                        )
-                    })
-                    .collect();
+                let drawn = still.take().unwrap_or_else(|| framing(f));
                 let actors = listed
                     .iter()
                     .zip(&pre[i])
@@ -578,21 +595,25 @@ impl Sensors {
                     .map(|(k, (&a, &(proj, _)))| {
                         // no sample inside the frame (beside, behind or far off): no row, as `span.off`
                         let proj = proj.filter(|p| p.on > 0.)?;
-                        let (_, place) = scene.actors[a].timeline.at(&scene.actors[a].model, t);
+                        let place = drawn[k].place;
                         // the eye in the actor root frame
                         let c = place.inv_dir(view.eye - place.1);
                         let right = V::Y.cross(front[a]);
                         let others: Vec<&crate::coverage::Drawn> = (0..listed.len())
                             .filter(|&b| b != k)
-                            .map(|b| &drawn[b])
+                            .map(|b| &drawn[b].geometry)
                             .collect();
                         Some(ActorRow {
                             proj,
                             dist: (view.eye - proj.centroid).len(),
                             face: c.dot(right).atan2(c.dot(front[a])).to_degrees(),
                             mv: mv(i, k),
-                            px: on_screen(view, &drawn[k].body, size),
-                            framing: crate::coverage::framing_numbers(view, &drawn[k], &others),
+                            px: on_screen(view, &drawn[k].geometry.body, size),
+                            framing: crate::coverage::framing_numbers(
+                                view,
+                                &drawn[k].geometry,
+                                &others,
+                            ),
                         })
                     })
                     .collect();
@@ -613,15 +634,10 @@ impl Sensors {
                 };
                 let place = listed
                     .iter()
-                    .map(|&a| {
-                        let actor = &scene.actors[a];
-                        let (w, place) =
-                            super::actor_pose_at(actor, f, world.start, fps, &world.clock);
-                        let p = match actor.timeline.body.pelvis {
-                            Some(i) if actor.sequence.is_none() => place.pt(w[i].1),
-                            _ => place.1,
-                        };
-                        let h = place.dir(front[a]);
+                    .zip(&drawn)
+                    .map(|(&a, pose)| {
+                        let p = pose.anchor;
+                        let h = pose.place.dir(front[a]);
                         [p.0, p.1, p.2, h.0.atan2(h.2).to_degrees()]
                     })
                     .collect();
@@ -728,9 +744,8 @@ impl Sensors {
 
     /// The report and the staged sheet. Job thread, after the last `record`.
     pub(super) fn finish(mut self) -> R<(J, Option<(String, Sealed)>)> {
-        let State { coarse, rows } =
-            std::mem::take(self.state.get_mut().unwrap_or_else(PoisonError::into_inner));
-        let report = self.report(Some((rows.as_slice(), coarse.as_slice())));
+        let state = std::mem::take(self.state.get_mut().unwrap_or_else(PoisonError::into_inner));
+        let report = self.report(Some(&state));
         let Sheet::On {
             ref path,
             cols,
@@ -746,7 +761,7 @@ impl Sensors {
             rgb: vec![0; w * h * 3],
         };
         let height = (ch / 12).max(12);
-        for (k, (row, pixels)) in self.rows.iter().zip(&rows).enumerate() {
+        for (k, (row, pixels)) in self.rows.iter().zip(&state.rows).enumerate() {
             let (x, y) = (k % cols * cw, k / cols * ch);
             if let Some(cell) = pixels.as_ref().and_then(|p| p.cell.as_ref()) {
                 sheet.paste(x, y, cell);
@@ -807,11 +822,12 @@ impl Sensors {
 
     fn measure(&self, row: &Row, rgb: &Image, slots: &[u8], frags: &[u32], cover: &[u8]) -> Pixels {
         let (w, h) = (rgb.w, rgb.h);
-        let luma: Vec<u8> = rgb.rgb.chunks_exact(3).map(luma8).collect();
+        let (pixels, _) = rgb.rgb.as_chunks::<3>();
+        let luma: Vec<u8> = pixels.iter().map(|p| luma8(p)).collect();
         let total = luma.len().max(1) as f64;
         let mut hist = [0usize; 256];
         let (mut black, mut white) = (0usize, 0usize);
-        for (p, &l) in rgb.rgb.chunks_exact(3).zip(&luma) {
+        for (p, &l) in pixels.iter().zip(&luma) {
             hist[l as usize] += 1;
             black += usize::from(weighted(p) <= BLACK);
             white += usize::from(p.iter().all(|&c| c >= WHITE));
@@ -960,12 +976,12 @@ impl Sensors {
     }
 
     /// The report; `pixels` (row pixels, per-frame coarse luma) only after a render.
-    fn report(&self, pixels: Option<(&[Option<Pixels>], &[Option<[f64; 2]>])>) -> J {
+    fn report(&self, pixels: Option<&State>) -> J {
         let mode = match pixels {
             Some(_) => Mode::Render { full: self.full },
             None => Mode::Dry,
         };
-        let px = |k: usize| pixels.and_then(|(p, _)| p[k].as_ref());
+        let px = |k: usize| pixels.and_then(|p| p.rows[k].as_ref());
         let mut out = obj([
             ("f", arr(self.rows.iter().map(|r| num(r.f)))),
             (
@@ -1095,7 +1111,7 @@ impl Sensors {
             world["actors"] = actors;
         }
         out["world"] = world;
-        if let Some((rows, _)) = pixels {
+        if let Some(State { rows, .. }) = pixels {
             let mut occ = Vec::new();
             for (row, p) in self.rows.iter().zip(rows) {
                 for &(k, by, frac) in p.iter().flat_map(|p| &p.occ) {
@@ -1111,7 +1127,7 @@ impl Sensors {
                 out["occ"] = arr(occ);
             }
         }
-        self.effect_tables(&mut out, mode, |r| px(r));
+        self.effect_tables(&mut out, mode, px);
         if !self.point_ids.is_empty() {
             let mut points = obj([("cols", arr(["u", "v", "depth"].map(st)))]);
             for (k, id) in self.point_ids.iter().enumerate() {
@@ -1125,7 +1141,7 @@ impl Sensors {
             out["blend"] = b.clone();
         }
         let mut span = obj([]);
-        if let Some((_, coarse)) = pixels {
+        if let Some(State { coarse, .. }) = pixels {
             let mut ext: [Option<(f64, usize)>; 3] = [None; 3];
             for (i, c) in coarse.iter().enumerate() {
                 let Some([m, hf]) = *c else { continue };
@@ -1360,14 +1376,7 @@ fn emitter_rows(view: &View, sources: Vec<(u32, V, f64)>, size: [usize; 2]) -> V
 
 impl Sensors {
     /// cover, cover_subj, clip, rgb, overdraw of one row frame from its cover (see `FX_NOTE`).
-    #[allow(clippy::type_complexity)]
-    fn fx(
-        &self,
-        row: &Row,
-        rgb: &Image,
-        frags: &[u32],
-        cover: &[u8],
-    ) -> Option<(f64, Option<f64>, Option<f64>, Option<[f64; 3]>, Option<f64>)> {
+    fn fx(&self, row: &Row, rgb: &Image, frags: &[u32], cover: &[u8]) -> Option<FxMetrics> {
         let sprites_only = self.effects?;
         let [w, h] = self.size;
         if cover.len() != w * h {
@@ -1386,7 +1395,7 @@ impl Sensors {
             });
         let (mut n, mut n_subj, mut white) = (0usize, 0usize, 0usize);
         let mut sum = [0u64; 3];
-        for (i, (&c, p)) in cover.iter().zip(rgb.rgb.chunks_exact(3)).enumerate() {
+        for (i, (&c, p)) in cover.iter().zip(rgb.rgb.as_chunks::<3>().0).enumerate() {
             if c == 0 {
                 continue;
             }
@@ -1443,8 +1452,8 @@ impl Sensors {
         }
         let (cols, keep) = kept(&EMITTER, mode);
         let w = self.size;
-        let mut by_id: BTreeMap<usize, Vec<(usize, &EmitterRow, Option<f64>, Option<f64>)>> =
-            BTreeMap::new();
+        type EmitterSample<'a> = (usize, &'a EmitterRow, Option<f64>, Option<f64>);
+        let mut by_id: BTreeMap<usize, Vec<EmitterSample<'_>>> = BTreeMap::new();
         for (r, row) in self.rows.iter().enumerate() {
             for (k, e) in row.emitters.iter().enumerate() {
                 let [frags, lum] = px(r).map_or([None; 2], |p| p.emitters[k]);
@@ -1463,7 +1472,7 @@ impl Sensors {
                 let &(r, e, frags, lum) = seen
                     .iter()
                     .max_by(|a, b| {
-                        let key = |s: &(usize, &EmitterRow, Option<f64>, Option<f64>)| {
+                        let key = |s: &EmitterSample<'_>| {
                             if measured {
                                 s.2.unwrap_or(0.)
                             } else {
@@ -1521,12 +1530,7 @@ fn point_at(scene: &Scene, world: &World, at: &At, f: usize) -> V {
             offset,
         } => {
             let a = &scene.actors[actor];
-            let (mut pose, place) = a
-                .timeline
-                .at(&a.model, world.clock.at(f as f64 / scene.fps));
-            if let Some(state) = a.snapshots.get(f - world.start) {
-                a.physics.pose(state, &mut pose, place);
-            }
+            let (pose, place) = super::actor_pose_at(a, f, world.start, scene.fps, &world.clock);
             place.pt(bone
                 .or(a.timeline.root())
                 .map_or(offset, |b| pose[b].pt(offset)))
@@ -1688,6 +1692,7 @@ fn coarse(img: &Image) -> [f64; 2] {
 
 /// Box average of the source pixels into a `cw` x `ch` cell (`cw <= img.w`, `ch <= img.h`).
 fn downscale(img: &Image, cw: usize, ch: usize) -> Image {
+    let (pixels, _) = img.rgb.as_chunks::<3>();
     let mut out = Image {
         w: cw,
         h: ch,
@@ -1699,7 +1704,7 @@ fn downscale(img: &Image, cw: usize, ch: usize) -> Image {
             let (x0, x1) = (cx * img.w / cw, (cx + 1) * img.w / cw);
             let mut sum = [0u32; 3];
             for y in y0..y1 {
-                for p in img.rgb[(y * img.w + x0) * 3..(y * img.w + x1) * 3].chunks_exact(3) {
+                for p in &pixels[y * img.w + x0..y * img.w + x1] {
                     for c in 0..3 {
                         sum[c] += p[c] as u32;
                     }

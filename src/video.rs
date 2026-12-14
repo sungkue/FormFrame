@@ -1,15 +1,21 @@
 use crate::{
-    R, fail, image::Image, json::*, math::V, reference::timestamps, system, timeline::ease,
+    R, bake_cache::BakeCache, fail, image::Image, json::*, math::V, reference::timestamps, system,
+    timeline::ease,
 };
 use std::{
     io::Read,
-    path::Path,
-    process::{Child, ChildStdout, Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::Arc,
 };
 pub struct Video {
-    process: Child,
-    stream: ChildStdout,
-    pub image: Image,
+    decoder: Command,
+    process: Option<Child>,
+    _decoder_permits: Vec<crate::parallel::Permit>,
+    decoded: usize,
+    image: Option<Arc<Image>>,
+    size: usize,
+    key: Option<Arc<DecodeKey>>,
     pub frames: Vec<usize>,
     pub count: usize,
     next: usize,
@@ -129,16 +135,117 @@ fn nearest(pts: &[f64], t: f64) -> usize {
         hi
     }
 }
+// Streams and source timestamps are independent of cut points. A decoded
+// frame additionally depends on the decoder and the exact crop/scale filter.
+#[derive(Eq, PartialEq, Hash)]
+struct Source {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    len: u64,
+    digest: String,
+    probe: String,
+}
+impl Source {
+    fn key(path: &Path) -> Option<Arc<Self>> {
+        let file = path.metadata().ok()?;
+        // The digest streams through a bounded buffer even for multi-GB inputs.
+        if !file.is_file() || path.to_str()?.contains('%') {
+            return None;
+        }
+        Some(Arc::new(Self {
+            path: path.to_owned(),
+            modified: file.modified().ok()?,
+            len: file.len(),
+            probe: crate::media::exe_identity(crate::media::ffprobe()).ok()?,
+            digest: crate::batch::sha256::hash_file(path).ok()?,
+        }))
+    }
+    fn check(&self) -> R<()> {
+        let file = self.path.metadata()?;
+        if file.modified()? != self.modified || file.len() != self.len {
+            return fail("media input changed during processing");
+        }
+        Ok(())
+    }
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.path.capacity() + self.digest.capacity() + self.probe.capacity()
+    }
+}
+#[derive(Eq, PartialEq, Hash)]
+struct DecodeKey {
+    source: Arc<Source>,
+    decoder: String,
+    filter: String,
+    threads: usize,
+}
+
+fn inspect(path: &Path) -> R<(J, Option<Arc<Source>>)> {
+    static CACHE: BakeCache<Arc<Source>, (Vec<u8>, bool)> = BakeCache::new();
+    let limit = system::cache_budget().shared;
+    let Some(key) = (limit != 0).then(|| Source::key(path)).flatten() else {
+        return Ok((parse(&probe_bytes(path)?)?, None));
+    };
+    let (cached, hit) = CACHE.get_or_bake(
+        key.clone(),
+        limit,
+        || {
+            let bytes = probe_bytes(path)?;
+            let info = parse(&bytes)?;
+            // A playlist can be unchanged even though its segments have changed.
+            let standalone = matches!(
+                info["format"]["format_name"].s().ok(),
+                Some(
+                    "mov,mp4,m4a,3gp,3g2,mj2"
+                        | "matroska,webm"
+                        | "avi"
+                        | "flac"
+                        | "wav"
+                        | "mp3"
+                        | "ogg"
+                        | "png_pipe"
+                        | "jpeg_pipe"
+                        | "webp_pipe"
+                        | "yuv4mpegpipe"
+                        | "gif"
+                )
+            );
+            key.check()?;
+            Ok((bytes, standalone))
+        },
+        |k, (data, standalone)| {
+            if *standalone {
+                k.bytes() + data.capacity()
+            } else {
+                usize::MAX
+            }
+        },
+    )?;
+    if hit {
+        key.check()?;
+    }
+    if cached.1 {
+        system::cache_event(if hit {
+            "media_probe_hit"
+        } else {
+            "media_probe_miss"
+        });
+    }
+    Ok((parse(&cached.0)?, cached.1.then_some(key)))
+}
+
 /// ffprobe of `path`: `streams[]` with codec_type, width, height, avg_frame_rate, duration and
 /// `format.duration`, as ffprobe's JSON.
 pub(crate) fn probe(path: &Path) -> R<J> {
+    Ok(inspect(path)?.0)
+}
+fn probe_bytes(path: &Path) -> R<Vec<u8>> {
     let out = system::child_output(
         Command::new(crate::media::ffprobe())
             .args([
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type,width,height,avg_frame_rate,duration:format=duration",
+                "stream=codec_type,width,height,avg_frame_rate,duration:format=duration,format_name",
                 "-of",
                 "json",
                 "-i",
@@ -152,7 +259,7 @@ pub(crate) fn probe(path: &Path) -> R<J> {
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    parse(&out.stdout)
+    Ok(out.stdout)
 }
 /// First stream of `kind` ("video", "audio") in a `probe` result.
 pub(crate) fn stream<'a>(info: &'a J, kind: &str) -> Option<&'a J> {
@@ -164,8 +271,10 @@ pub(crate) fn stream<'a>(info: &'a J, kind: &str) -> Option<&'a J> {
 }
 impl Video {
     pub fn dimensions(path: &Path) -> R<(usize, usize)> {
-        let info = probe(path)?;
-        let s = stream(&info, "video")
+        Self::dimensions_of(path, &probe(path)?)
+    }
+    fn dimensions_of(path: &Path, info: &J) -> R<(usize, usize)> {
+        let s = stream(info, "video")
             .ok_or_else(|| format!("ffprobe {}: no video stream", path.display()))?;
         Ok((s["width"].u()?, s["height"].u()?))
     }
@@ -174,9 +283,30 @@ impl Video {
     }
     pub fn open_panel(j: &J, size: usize, fps: f64, panel: Option<[usize; 2]>) -> R<Self> {
         let path = Path::new(j["video"].s()?);
-        let pts = timestamps(path)?;
+        static TIMES: BakeCache<Arc<Source>, Vec<f64>> = BakeCache::new();
+        let (info, source) = inspect(path)?;
+        let pts = if let Some(key) = &source {
+            let (pts, hit) = TIMES.get_or_bake(
+                key.clone(),
+                system::cache_budget().shared,
+                || {
+                    let pts = timestamps(path)?;
+                    key.check()?;
+                    Ok(pts)
+                },
+                |k, v| k.bytes() + v.capacity() * size_of::<f64>(),
+            )?;
+            system::cache_event(if hit {
+                "media_times_hit"
+            } else {
+                "media_times_miss"
+            });
+            pts
+        } else {
+            Arc::new(timestamps(path)?)
+        };
         let frames = frame_map(j, &pts, fps)?;
-        let (w, h) = Self::dimensions(path)?;
+        let (w, h) = Self::dimensions_of(path, &info)?;
         let panel = panel.map(|[x, width]| [if w == width { 0 } else { x }, width]);
         let crop = if j["crop"] != J::Null {
             let a = j["crop"].items()?;
@@ -212,13 +342,20 @@ impl Video {
             "crop={cw}:{h}:{x}:0:exact=1,scale={sw}:{sh},format=rgb24,pad={size}:{size}:{}:{}",
             pad.0, pad.1
         );
-        let mut process = Command::new(crate::media::ffmpeg())
+        let mut decoder = Command::new(crate::media::ffmpeg());
+        // Cooperate with other panels and jobs. Each added decoder lane
+        // must have room for a source frame and conversion workspace.
+        let frame_bytes = w.saturating_mul(h).saturating_mul(8).max(1);
+        let lanes = system::mem_budget_bytes() / frame_bytes;
+        let permits = crate::parallel::take_extra_permits(lanes.saturating_sub(1));
+        let threads = permits.len() + 1;
+        decoder
             .args([
                 "-nostdin",
                 "-v",
                 "error",
                 "-threads",
-                &system::threads().min(4).to_string(),
+                &threads.to_string(),
                 "-noautorotate",
                 "-i",
             ])
@@ -243,13 +380,23 @@ impl Video {
                 "pipe:1",
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stream = process.stdout.take().ok_or("missing decoder pipe")?;
-        let mut v = Self {
-            process,
-            stream,
-            image: Image::new(size, size),
+            .stdout(Stdio::piped());
+        let key = source.and_then(|source| {
+            Some(Arc::new(DecodeKey {
+                source,
+                decoder: crate::media::exe_identity(crate::media::ffmpeg()).ok()?,
+                filter,
+                threads,
+            }))
+        });
+        Ok(Self {
+            decoder,
+            process: None,
+            _decoder_permits: permits,
+            decoded: 0,
+            image: None,
+            size,
+            key,
             frames,
             count: pts.len(),
             next: 0,
@@ -257,43 +404,83 @@ impl Video {
             scale: (sw as f64 / cw as f64, sh as f64 / h as f64),
             scaled: (sw, sh),
             pad,
-        };
-        if let Err(e) = system::encoder(&v.process) {
-            let _ = v.process.kill();
-            return Err(e);
+        })
+    }
+    fn decode(&mut self, source: usize) -> R<Image> {
+        if self.process.is_none() {
+            self.process = Some(self.decoder.spawn()?);
+            system::encoder(self.process.as_ref().unwrap())?;
         }
-        Ok(v)
+        let process = self.process.as_mut().unwrap();
+        let stream = process.stdout.as_mut().ok_or("missing decoder pipe")?;
+        let mut image = self
+            .image
+            .take()
+            .and_then(Arc::into_inner)
+            .unwrap_or_else(|| Image::new(self.size, self.size));
+        while self.decoded <= source {
+            stream
+                .read_exact(&mut image.rgb)
+                .map_err(|e| format!("video decode frame {}: {e}", self.decoded))?;
+            self.decoded += 1;
+        }
+        if self.decoded == self.count && !process.wait()?.success() {
+            return fail("video decoder failed");
+        }
+        Ok(image)
     }
     pub fn at(&mut self, source: usize) -> R<&Image> {
+        static FRAMES: BakeCache<(Arc<DecodeKey>, usize), Image> = BakeCache::new();
         if source >= self.count || source + 1 < self.next {
             return fail("video sample outside monotone decode");
         }
-        while self.next <= source {
-            self.stream
-                .read_exact(&mut self.image.rgb)
-                .map_err(|e| format!("video decode frame {}: {e}", self.next))?;
-            self.next += 1;
+        if source >= self.next {
+            // Spawn FFmpeg only on the first miss. A later miss still reads
+            // from the real decoder cursor, including any skipped cache hits.
+            let frame = if let Some(key) = self.key.clone() {
+                let (frame, hit) = FRAMES.get_or_bake(
+                    (key.clone(), source),
+                    system::cache_budget().shared,
+                    || {
+                        let frame = self.decode(source)?;
+                        key.source.check()?;
+                        Ok(frame)
+                    },
+                    |(k, _), frame| {
+                        size_of::<DecodeKey>()
+                            + k.source.bytes()
+                            + k.filter.capacity()
+                            + k.decoder.capacity()
+                            + frame.rgb.capacity()
+                    },
+                )?;
+                system::cache_event(if hit {
+                    "media_frame_hit"
+                } else {
+                    "media_frame_miss"
+                });
+                frame
+            } else {
+                Arc::new(self.decode(source)?)
+            };
+            self.image = Some(frame);
+            self.next = source + 1;
         }
-        if self.next == self.count && !self.process.wait()?.success() {
-            return fail("video decoder failed");
-        }
-        Ok(&self.image)
+        self.image
+            .as_deref()
+            .ok_or_else(|| "missing decoded video frame".into())
     }
 }
 impl Drop for Video {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        if let Some(process) = &mut self.process {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
     }
 }
 pub fn exposure(j: &J, clip: Image, fps: f64) -> R<(Image, usize)> {
-    let mut ds = if let Ok(p) = j["views2d"].s() {
-        crate::landmarks::read(Path::new(p), j)?
-    } else {
-        j["views2d"].clone()
-    };
-    let mut bounds = None;
-    if j["cameras"] != J::Null {
+    let (ds, bounds) = if j["cameras"] != J::Null {
         let cams = crate::input_doc(j, "cameras")?;
         let panel = if let Some(name) = j["panel"].s().ok().filter(|s| *s != "full") {
             crate::stages::panel(&cams, name)?
@@ -302,22 +489,13 @@ pub fn exposure(j: &J, clip: Image, fps: f64) -> R<(Image, usize)> {
         } else {
             return fail("select a camera panel for video exposure");
         };
-        bounds = Some([panel["x0"].opt_u(0)?, panel["w"].u()?]);
-        if ds["joints"] == J::Null {
-            let name = panel["name"].s()?;
-            let source = &ds[name];
-            ds = if let Ok(path) = source.s() {
-                let base = j["views2d"]
-                    .s()
-                    .ok()
-                    .and_then(|p| Path::new(p).parent())
-                    .unwrap_or(Path::new(""));
-                crate::landmarks::read(&base.join(path), j)?
-            } else {
-                source.clone()
-            };
-        }
-    }
+        (
+            crate::landmarks::video_track(j, panel["name"].s().ok())?,
+            Some([panel["x0"].opt_u(0)?, panel["w"].u()?]),
+        )
+    } else {
+        (crate::landmarks::video_track(j, None)?, None)
+    };
     let mut v = Video::open_panel(j, clip.w, fps, bounds)?;
     let joints = ds["joints"].obj()?;
     let names = if j["video_joints"] == J::Null {
@@ -387,4 +565,56 @@ pub fn exposure(j: &J, clip: Image, fps: f64) -> R<(Image, usize)> {
     both.paste(0, 0, &avg);
     both.paste(sz, 0, &clip);
     Ok((both, samples.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_frames_survive_retiming_but_not_replacement() -> R<()> {
+        let path = std::env::temp_dir().join(format!(
+            "formframe-video-{}-{}.y4m",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        // Three raw YUV frames. The replacement preserves both size and mtime.
+        let write = |middle| {
+            let mut bytes = b"YUV4MPEG2 W16 H16 F24:1 Ip A1:1 C420jpeg\n".to_vec();
+            for gray in [24, middle, 200] {
+                bytes.extend_from_slice(b"FRAME\n");
+                bytes.extend([gray; 256]);
+                bytes.extend([128; 128]);
+            }
+            std::fs::write(&path, bytes)
+        };
+        write(92)?;
+        let modified = path.metadata()?.modified()?;
+        let mut job = obj([("video", st(path.to_str().unwrap()))]);
+        let first = Video::open(&job, 16, 24.)?.at(1)?.rgb.clone();
+        job["source_frames"] = arr([num(1), num(2)]);
+        {
+            let mut cached = Video::open(&job, 16, 24.)?;
+            assert_eq!(cached.at(1)?.rgb, first);
+            if cached.key.is_some() && system::cache_budget().shared > 1 << 20 {
+                assert!(
+                    cached.process.is_none(),
+                    "unchanged frame should skip decode"
+                );
+            }
+            assert!(cached.at(2)?.rgb[0] > first[0] + 50);
+            assert!(cached.at(1).is_err());
+        }
+        write(32)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        let replaced = Video::open(&job, 16, 24.)?.at(1)?.rgb.clone();
+        std::fs::remove_file(path)?;
+        assert_ne!(replaced, first);
+        Ok(())
+    }
 }

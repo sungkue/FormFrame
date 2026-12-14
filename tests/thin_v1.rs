@@ -86,6 +86,47 @@ fn a_dry_run_that_writes_only_its_trajectory_ignores_an_existing_output() {
 }
 
 #[test]
+fn a_render_reuses_only_an_identical_preview_trajectory() {
+    let tmp = TempDir::new("thin_v1_replay");
+    let dir = tmp.path();
+    build_action_gltf(dir, "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
+    let track = dir.join("track.json");
+    let job = |name: &str| {
+        format!(
+            r#"{{"op":"shot","renderer":"cpu","model":"{}","frame":0,"width":32,"height":32,"output":"{}","trajectory_out":"{}"}}"#,
+            esc(&dir.join("hero.gltf")),
+            esc(&dir.join(name)),
+            esc(&track)
+        )
+    };
+    planned(&job("render.png"));
+    let prior = fs::read(&track).unwrap();
+    let modified = track.metadata().unwrap().modified().unwrap();
+    planned(&job("render.png"));
+    assert!(!dir.join("render.png").exists());
+    let out = run_cli(&RUN, Some(&job("render.png")), None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(dir.join("render.png").is_file());
+    assert_eq!(fs::read(&track).unwrap(), prior);
+    assert_eq!(track.metadata().unwrap().modified().unwrap(), modified);
+    for changed in [
+        prior[1..].to_vec(),
+        prior[..prior.len() - 1].to_vec(),
+        [prior.as_slice(), b" "].concat(),
+    ] {
+        fs::write(&track, &changed).unwrap();
+        assert!(refused(&DRY, &job("other.png")).contains("trajectory_out already exists"));
+        assert!(refused(&RUN, &job("other.png")).contains("trajectory_out already exists"));
+        assert_eq!(fs::read(&track).unwrap(), changed);
+        assert!(!dir.join("other.png").exists());
+    }
+}
+
+#[test]
 fn a_particle_field_its_kind_does_not_draw_is_not_refused() {
     let tmp = TempDir::new("thin_v1_particle");
     let dir = tmp.path();
@@ -141,9 +182,8 @@ struct Daemon {
 impl Daemon {
     fn cmd() -> Command {
         let mut c = Command::new(bin());
-        // FORMFRAME_TEST_NAMESPACE would override --pipe and reach another daemon
         c.env_remove("FORMFRAME_PIPE")
-            .env_remove("FORMFRAME_TEST_NAMESPACE");
+            .env("FORMFRAME_TEST_NAMESPACE", "pipes");
         c
     }
     fn start() -> Self {
@@ -202,6 +242,27 @@ fn an_async_job_keeps_its_adjusted_rows() {
     assert!(
         rows.iter().any(|r| r.get("field").as_str() == "voxel_size"
             && r.get("why").as_str() == "not_used_by_mode"),
+        "{job:?}"
+    );
+    // A simple dry run never renders the coverage, so only validation reports this adjustment.
+    let model = esc(&dir.join("hero.gltf"));
+    let queued = daemon.submit(&format!(
+        r#"{{"op":"shot","actors":[{{"label":"A","model":"{model}"}},{{"label":"B","model":"{model}"}}],
+            "coverage":{{"pair":["A","B"],"cuts":[{{"shot":"master","size":"medium"}}]}},
+            "output":"{}","format":"png_seq","end_frame":2,"dry_run":true,"async":true}}"#,
+        esc(&dir.join("coverage"))
+    ));
+    let id = queued.get("result").get("job_id").as_str();
+    let waited = daemon.submit(&format!(
+        r#"{{"op":"job-wait","job_id":"{id}","timeout_ms":300000}}"#
+    ));
+    let job = &waited.get("result").get("jobs").as_arr()[0];
+    assert!(
+        job.get("adjusted")
+            .as_arr()
+            .iter()
+            .any(|r| r.get("field").as_str() == "coverage.cuts.0.size"
+                && r.get("why").as_str() == "not_used_by_shot"),
         "{job:?}"
     );
 }

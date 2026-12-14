@@ -62,6 +62,50 @@ fn cli(args: &[&str]) -> J {
 }
 
 #[test]
+fn compact_groups_keep_paths_units_bounds_defaults_and_required_keys() {
+    let mut args = vec![
+        "tool",
+        "describe",
+        "--op=shot",
+        "--fields=camera,actors.beats,ui,fps",
+        "--json",
+    ];
+    let normal = cli(&args);
+    args.push("--compact");
+    let short = cli(&args);
+    assert!(short.dump().len() * 5 < normal.dump().len() * 4);
+    assert_eq!(short["required"], normal["required"]);
+    assert_eq!(short["fields"]["fps"], normal["fields"]["fps"]);
+    assert!(short["more"].s().unwrap().contains("--full"));
+    for path in ["camera", "actors.beats", "ui"] {
+        let group = &short["fields"][path];
+        let original = &normal["fields"][path];
+        assert_eq!(group["required"], original["required"]);
+        assert!(
+            group["fields"]
+                .obj()
+                .unwrap()
+                .keys()
+                .eq(original["fields"].obj().unwrap().keys())
+        );
+    }
+    let camera = &short["fields"]["camera"]["fields"];
+    assert!(camera["pos"].s().unwrap().contains("world m"));
+    assert!(camera["fov_deg"].s().unwrap().contains("1.. <179"));
+    let beats = &short["fields"]["actors.beats"]["fields"];
+    assert!(beats["t0"].s().unwrap().contains("actor-clock seconds"));
+    assert!(
+        beats["transition_mode"]
+            .s()
+            .unwrap()
+            .contains("{crossfade|inertialize} =\"crossfade\"")
+    );
+    assert!(beats["speed"].s().unwrap().contains("(default 1)"));
+    args.push("--full");
+    assert!(!common::run_cli(&args, None, None).status.success());
+}
+
+#[test]
 fn names_index_matches_each_registered_operation_and_result() {
     let schema = formframe::discovery::schema();
     let catalog = cli(&["tool", "index", "--json"]);

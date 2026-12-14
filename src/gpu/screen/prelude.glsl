@@ -7,6 +7,11 @@
 // Shot order: tonemap -> final fx -> screen passes in request order (each reads the previous one's output) -> readback -> chapters -> ui.
 in vec2 v_uv; // 0..1 over the target; v_uv.y = 0 is row 0, the top of the picture
 layout(location = 0) out vec4 out_rgba;
+layout(location = 1) out vec4 ff_object;
+// With facts_out, record this pass's foremost object/material and view depth in metres.
+void ff_tag(int objectId,int materialId,float depthM) {
+    ff_object=vec4(float(objectId),float(materialId),depthM,1.0);
+}
 uniform sampler2D u_from; // the picture under this pass, display sRGB RGBA8, stored top-down (row 0 = top); read it with getFromColor
 uniform sampler2D u_to; // the `to` image stretched to the frame, stored like u_from; without `to` the same picture as u_from; read it with getToColor
 uniform int ff_to_solid; // 1 when `to` is a colour: getToColor returns ff_to_rgb
@@ -31,6 +36,49 @@ float ff_depth(vec2 uv) {
     return iz > 0.0 ? 1.0 / iz : 0.0;
 }
 // Shot camera before lens distortion. A unit of ray parameter is one unit of view depth.
+// Optional linear mesh lighting: ff_lit_at(worldPoint,albedo,rough,metal,normal), ff_lit(albedo,rough,metal,normal) at the underlying pixel (background depth 1), ff_env(dir,rough).
+// ff_particles(p,radius,blend) is a smooth union of spheres on the first 64 actor roots. For procedural reflections define float ff_sdf(vec3 p) in world metres and return ff_trace(uv,farM,albedo,rough,metal,reflections) with 0..4 bounces.
+// ff_glass(incident,normal,iorRGB,rough) samples environment refraction and reflection. ff_display(linearRGB) encodes sRGB. These passes read scene shadows but do not write scene depth, IDs or SSR.
+// Unpolarized, non-absorbing film on a dielectric in air. Samples R/G/B at 650/550/450 nm.
+vec3 ff_film(float cosIncident, float filmIOR, float baseIOR, float thicknessNm) {
+    float a=clamp(abs(cosIncident),0.00001,1.0);
+    float n=max(1.0,filmIOR), m=max(1.0,baseIOR);
+    float b=sqrt(max(1e-10,1.0-(1.0-a*a)/(n*n)));
+    float c=sqrt(max(1e-10,1.0-(1.0-a*a)/(m*m)));
+    vec2 r=vec2((a-n*b)/(a+n*b),(n*a-b)/(n*a+b));
+    vec2 s=vec2((n*b-m*c)/(n*b+m*c),(m*b-n*c)/(m*b+n*c));
+    vec3 phase=cos(12.566370614*n*b*max(0.0,thicknessNm)/vec3(650.,550.,450.));
+    vec3 power=vec3(0.0);
+    for(int i=0;i<2;++i) {
+        vec3 crossTerm=2.0*r[i]*s[i]*phase;
+        power+=0.5*(r[i]*r[i]+s[i]*s[i]+crossTerm)/(1.0+r[i]*r[i]*s[i]*s[i]+crossTerm);
+    }
+    return clamp(power,0.0,1.0);
+}
+float ff_round_box(vec3 p, vec3 halfSize, float bevel) {
+    float r = clamp(bevel, 0.0, min(halfSize.x, min(halfSize.y, halfSize.z)));
+    vec3 q = abs(p) - halfSize + r;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+}
+float ff_capsule(vec3 p, vec3 a, vec3 b, float radius) {
+    vec3 d = b - a;
+    return length(p - a - d * clamp(dot(p-a,d) / max(dot(d,d),1e-20),0.0,1.0)) - radius;
+}
+// Six-sided prism with a pyramidal tip, growing from y=0.
+float ff_crystal(vec3 p,float radius,float height,float growth) {
+    float h=height*clamp(growth,0.0,1.0);
+    if (h<=0.0) return 1e15;
+    vec2 d=abs(p.xz);
+    float face=max(d.x,dot(d,vec2(.5,.8660254)));
+    return max(max(face-radius,-p.y),(face+p.y-h)*.70710678);
+}
+// Scan and rim mask for a surface. Line pitch and scroll speed are m and m/s.
+float ff_hologram(vec3 p,vec3 n,vec3 viewDir,float pitch,float speed) {
+    float phase=(p.y-speed*u_time)/max(abs(pitch),1e-6);
+    float scan=0.5+0.5*cos(6.2831853*phase)*(1.0-smoothstep(.15,.5,fwidth(phase)));
+    float rim=1.0-clamp(abs(dot(normalize(n),normalize(viewDir))),0.0,1.0);
+    return mix(scan,1.0,rim*rim);
+}
 // For a normalized ray multiply both ff_near and any positive ff_depth by length(ff_ray_vector(uv)).
 uniform vec3 ff_eye;
 uniform vec3 ff_dx;

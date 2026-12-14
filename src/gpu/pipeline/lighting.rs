@@ -1,10 +1,12 @@
 //! Passes 2-4: environment mips, directional shadow map, local shadow map array.
 use super::*;
 
-/// 2. Upload Environment mip pyramid (64x32 RGB32F) only when lights change
+/// 2. Static HDR panoramas upload once per shot, studio mips only when lights change.
 pub(super) fn upload_env_mips(gl: &Gl, shot: &mut ActiveShot, input: &GpuFrameInput) {
-    if shot.last_lights != Some(input.lights) {
-        if let Some(ref levels) = input.env_levels
+    let hdri = shot.setup.film.hdri.as_ref();
+    if shot.last_lights.is_none() || (hdri.is_none() && shot.last_lights != Some(input.lights)) {
+        let levels = hdri.map(|h| &h.image.levels).or(input.env_levels.as_ref());
+        if let Some(levels) = levels
             && !levels.is_empty()
         {
             gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
@@ -353,7 +355,7 @@ pub(super) fn shadow_layer_starts(lights: &[GpuLocalLightConfig], pbr: bool) -> 
 type ShadowStart = (i32, f32, f32);
 
 /// 4. Local Shadow Map Array (`MAX_SHADOW_LAYERS` layers, `shadow_starts` from
-/// `shadow_layer_starts`); returns the layers and each light's `ShadowStart`.
+///    `shadow_layer_starts`); returns the layers and each light's `ShadowStart`.
 pub(super) fn local_shadow_pass(
     gl: &Gl,
     progs: &mut Programs,
@@ -559,7 +561,14 @@ pub(super) fn local_light_uniforms(
     let mut ll_axis_len = Vec::with_capacity(num_local);
     let mut ll_shadow_outer = Vec::with_capacity(num_local);
     let mut ll_scatter = Vec::with_capacity(num_local);
+    let mut ies = vec![];
     for (i, l) in input.local_lights.iter().take(num_local).enumerate() {
+        if let Some(values) = l.ies {
+            ies.resize(i * 4, [-1.; 4]);
+            for k in 0..4 {
+                ies.push(std::array::from_fn(|j| values[4 * k + j]));
+            }
+        }
         ll_pos_range.push([l.pos[0], l.pos[1], l.pos[2], l.range]);
         ll_color_int.push([l.color[0], l.color[1], l.color[2], l.intensity]);
         let [inner, outer] = l.cone.unwrap_or([0.0, -2.0]);
@@ -567,14 +576,15 @@ pub(super) fn local_light_uniforms(
         ll_axis_len.push([l.axis[0], l.axis[1], l.axis[2], l.length]);
         let (sl, ip, sc) = ll_shadow_start[i];
         ll_shadow_outer.push([outer, sl as f32, ip, sc]);
-        ll_scatter.push(l.scatter);
+        ll_scatter.push([l.scatter, l.glow[0], l.glow[1]]);
     }
     LocalLightUniforms {
+        ies,
         pos_range: ll_pos_range,
         color_int: ll_color_int,
         dir_inner: ll_dir_inner,
         axis_len: ll_axis_len,
         shadow_outer: ll_shadow_outer,
-        scatter: ll_scatter,
+        scatter_glow: ll_scatter,
     }
 }

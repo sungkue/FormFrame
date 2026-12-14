@@ -165,13 +165,15 @@ pub fn axis_values(spec: &ParamSpec, cur: f32) -> [f32; 3] {
         .map_or([lo, mid, hi], |w| w.map(|x| x.clamp(lo, hi)))
 }
 
+type CellEvaluator<'a> = dyn FnMut(usize, &[(String, J)]) -> (Outcome, Option<Image>) + 'a;
+
 /// Evaluates every combination of `axes` (cell n gets `eval(n, params)`, axis 0 varying fastest) and lays the cells
 /// out as `tile` (= `cell_size`) sheet tiles, one row per combination of the other axes. `eval` returns the cell's
 /// outcome and its frame (None leaves the tile black).
 pub fn explore(
     axes: &[(String, Vec<J>)],
     tile: (usize, usize),
-    eval: &mut dyn FnMut(usize, &[(String, J)]) -> (Outcome, Option<Image>),
+    eval: &mut CellEvaluator<'_>,
 ) -> ExploreResult {
     let count: usize = axes.iter().map(|(_, v)| v.len()).product();
     let cols = axes.first().map_or(1, |(_, v)| v.len()).max(1);

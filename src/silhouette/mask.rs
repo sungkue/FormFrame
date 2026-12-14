@@ -484,12 +484,30 @@ impl Reference {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.panels.iter().map(|p| p.name.as_str())
     }
+    pub(super) fn mask_bytes(&self) -> usize {
+        self.panels
+            .iter()
+            .map(|p| {
+                p.frames.capacity() * size_of::<Vec<u64>>()
+                    + p.frames
+                        .iter()
+                        .map(|frame| frame.capacity() * size_of::<u64>())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
     pub(super) fn align(&mut self, m: &Model, c: &Clip, keys: &[usize], fps: f64) -> R<()> {
         let count = self.panels[0].frames.len();
-        if keys.len().saturating_mul(count) > 8_000_000 {
-            return fail("silhouette alignment exceeds timing budget");
-        }
-        let mut back = Vec::new();
+        let workspace = self
+            .mask_bytes()
+            .saturating_add(m.footprint())
+            .saturating_add(self.panels.len().saturating_mul(self.size * self.size * 2));
+        check_alignment(
+            keys.len(),
+            count,
+            crate::system::mem_budget_bytes().saturating_sub(workspace),
+        )?;
+        let mut back = Vec::with_capacity(keys.len());
         let mut prev = vec![0.; count];
         for &f in keys {
             crate::system::check_canceled()?;
@@ -535,6 +553,21 @@ impl Reference {
         Ok(())
     }
 }
+fn check_alignment(keys: usize, count: usize, budget: usize) -> R<()> {
+    let row = count
+        .saturating_mul(size_of::<u32>())
+        .saturating_add(size_of::<Vec<u32>>() + size_of::<usize>());
+    let bytes = keys
+        .saturating_mul(row)
+        .saturating_add(count.saturating_mul(2 * size_of::<f64>()));
+    if count == 0 || count > u32::MAX as usize || bytes > budget {
+        return fail(
+            "silhouette alignment exceeds frame index or working-memory budget; shorten the clip or raise --mem-mb",
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn bracket(keys: &[usize], f: usize) -> (usize, usize, f64) {
     let b = keys.partition_point(|&k| k < f).min(keys.len() - 1);
     let a = if keys[b] <= f { b } else { b.saturating_sub(1) };
@@ -556,6 +589,12 @@ pub(super) fn mean(xs: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::silhouette::raster::Partition;
+    #[test]
+    fn alignment_uses_available_memory_instead_of_frame_product() {
+        assert!(check_alignment(3000, 3000, 40 << 20).is_ok());
+        assert!(check_alignment(3000, 3000, 32 << 20).is_err());
+        assert!(check_alignment(usize::MAX, 10, 40 << 20).is_err());
+    }
     #[test]
     fn shadow_suppress_removes_floor_shadow_keeps_dark_object() {
         let mut img = Image::new(64, 64);

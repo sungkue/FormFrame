@@ -369,7 +369,10 @@ impl Post {
     }
 }
 
+type LocomotionReport = (J, Vec<(String, J, J, &'static str)>);
+
 pub struct Timeline {
+    pub(crate) lips: Option<crate::shot::direct::Lips>,
     /// Actor offset * rot_deg * scale; scale alone once a 6-DOF solve owns position and attitude.
     base: M,
     /// `motion_6dof`: world translation of the solve frame (the actor offset).
@@ -394,7 +397,7 @@ pub struct Timeline {
     additive: Vec<crate::anim_layers::Additive>,
     acting: Option<crate::acting::Layer>,
     /// `locomotion`: the plan report and the caller values it did not reach (`adjusted` rows).
-    loco: Option<(J, Vec<(String, J, J, &'static str)>)>,
+    loco: Option<LocomotionReport>,
     bounds_clamp: Option<BoundsClamp>,
     fps: f64,
 }
@@ -685,6 +688,7 @@ impl Timeline {
             rest_wq: rest.iter().map(|w| w.decomp().q).collect(),
             post: Post::default(),
             anchor: None,
+            lips: None,
             physics_pose: None,
             additive: crate::anim_layers::Additive::parse(m, &j["additive_layers"])?,
             acting: None,
@@ -970,7 +974,7 @@ impl Timeline {
         })
     }
     /// `locomotion`: the plan report and the caller values the plan did not reach.
-    pub(crate) fn locomotion(&self) -> Option<&(J, Vec<(String, J, J, &'static str)>)> {
+    pub(crate) fn locomotion(&self) -> Option<&LocomotionReport> {
         self.loco.as_ref()
     }
     /// Installs the acting layer, gaze track and IK goals of a script performance; the IK goals
@@ -1060,6 +1064,9 @@ impl Timeline {
         if let Some(a) = &self.acting {
             a.apply(m, &mut pose, t);
             a.morph(t, &mut morph);
+        }
+        if let Some(lips) = &self.lips {
+            lips.apply(t, &mut morph);
         }
         (pose, morph, place)
     }

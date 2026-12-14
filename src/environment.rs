@@ -511,7 +511,6 @@ pub fn parse_instance_groups(
     load: &mut impl FnMut(&Path) -> R<Arc<Model>>,
     mem_limit: usize,
     budget: &mut usize,
-    texture_budget: &mut usize,
 ) -> R<Vec<InstanceGroupBuilt>> {
     let groups_j = j["instances"].list()?;
     if groups_j.is_empty() {
@@ -551,13 +550,7 @@ pub fn parse_instance_groups(
         };
         let mat_src = ov_holder.as_ref().unwrap_or(j);
         let paint = if j["appearance"].s().unwrap_or("material") == "material" {
-            let mat = Materials::load_budget_opts(
-                &model,
-                mat_src,
-                (*texture_budget).min(mem_limit - *budget),
-                false,
-            )?;
-            *texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
+            let mat = Materials::load_budget(&model, mat_src, mem_limit - *budget)?;
             *budget += mat.footprint();
             if *budget > mem_limit {
                 return fail(&over(format!("instances[{gi}] textures"), *budget));
@@ -607,8 +600,24 @@ pub fn parse_instance_groups(
             g["cast_shadows"].flag()?
         };
 
-        let mut items = Vec::new();
-        for tr in g["transforms"].list()? {
+        let transforms = g["transforms"].list()?;
+        let scatter_count = if g["scatter"] == J::Null {
+            0
+        } else {
+            let count = g["scatter"]["count"].u()?;
+            if count == 0 {
+                return fail("instances.scatter.count must be positive");
+            }
+            count
+        };
+        let target = transforms.len().saturating_add(scatter_count);
+        let bytes = target.saturating_mul(size_of::<InstanceItem>());
+        *budget = budget.saturating_add(bytes);
+        if *budget > mem_limit {
+            return fail(&over(format!("instances[{gi}] transforms"), *budget));
+        }
+        let mut items = Vec::with_capacity(target);
+        for tr in transforms {
             let pos = tr["pos"].numbers::<3>()?;
             let rot_deg = if tr["rot_deg"] == J::Null {
                 [0.0; 3]
@@ -637,10 +646,6 @@ pub fn parse_instance_groups(
 
         if g["scatter"] != J::Null {
             let sc = &g["scatter"];
-            let count = sc["count"].u()?;
-            if !(1..=50_000).contains(&count) {
-                return fail("instances.scatter.count must be 1..=50000");
-            }
             let radius = sc["radius"].opt_f(40.0)?;
             let min_radius = sc["min_radius"].opt_f(0.0)?;
             if !radius.is_finite()
@@ -694,9 +699,12 @@ pub fn parse_instance_groups(
             let mut rng = SplitMix::new(seed_f.to_bits() ^ 0x9e37_79b9_7f4a_7c15);
             let r0_2 = min_radius * min_radius;
             let r1_2 = radius * radius;
-            let max_attempts = count.saturating_mul(6);
+            let max_attempts = scatter_count.saturating_mul(6);
             let mut attempts = 0usize;
-            while items.len() < count && attempts < max_attempts {
+            while items.len() < target && attempts < max_attempts {
+                if attempts % 1024 == 0 {
+                    crate::tick()?;
+                }
                 attempts += 1;
                 let u_r = rng.f64();
                 let u_a = rng.f64();
@@ -1056,7 +1064,7 @@ mod tests {
             br#"{"appearance":"clay","instances":[{"model":"bush.glb","transforms":[{"pos":[1,2,3],"rot_deg":[90,0,90]},{"pos":[0,0,0],"rot_deg":[20,30,40],"scale":[1,2,3]}]}]}"#,
         )
         .unwrap();
-        let (mut bytes, mut tex) = (0usize, 1usize << 20);
+        let mut bytes = 0usize;
         let groups = parse_instance_groups(
             &req,
             None,
@@ -1064,7 +1072,6 @@ mod tests {
             &mut |_| Ok(dummy_model()),
             1 << 28,
             &mut bytes,
-            &mut tex,
         )
         .unwrap();
         let items = &groups[0].items;
@@ -1085,6 +1092,28 @@ mod tests {
     }
 
     #[test]
+    fn scatter_adds_to_explicit_transforms_within_the_working_budget() {
+        let model = dummy_model();
+        let req = parse(
+            br#"{"appearance":"clay","instances":[{"model":"bush.glb",
+                  "transforms":[{"pos":[0,0,0]}],"scatter":{"count":50001}}]}"#,
+        )
+        .unwrap();
+        let build = |limit| {
+            parse_instance_groups(
+                &req,
+                None,
+                [0.0, 0.0],
+                &mut |_| Ok(Arc::clone(&model)),
+                limit,
+                &mut 0,
+            )
+        };
+        assert_eq!(build(1 << 28).unwrap()[0].items.len(), 50002);
+        assert!(build(1 << 20).is_err());
+    }
+
+    #[test]
     fn scatter_determinism_and_slope_filter() {
         let dummy = dummy_model();
         let terrain = TerrainConfig::preset("alpine").unwrap();
@@ -1102,7 +1131,6 @@ mod tests {
         )
         .unwrap();
         let mut b1 = 0usize;
-        let mut tb1 = 1usize << 20;
         let g1 = parse_instance_groups(
             &req,
             Some(&terrain),
@@ -1110,11 +1138,9 @@ mod tests {
             &mut |_| Ok(Arc::clone(&dummy)),
             1 << 28,
             &mut b1,
-            &mut tb1,
         )
         .unwrap();
         let mut b2 = 0usize;
-        let mut tb2 = 1usize << 20;
         let g2 = parse_instance_groups(
             &req,
             Some(&terrain),
@@ -1122,7 +1148,6 @@ mod tests {
             &mut |_| Ok(Arc::clone(&dummy)),
             1 << 28,
             &mut b2,
-            &mut tb2,
         )
         .unwrap();
         assert_eq!(g1.len(), 1);

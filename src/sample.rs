@@ -79,7 +79,7 @@ impl Channel {
 /// Where poses come from: the model's clip in model space, or a shot actor in world space.
 enum Motion {
     Clip(Clip),
-    Actor(Timeline),
+    Actor(Box<Timeline>),
 }
 
 impl Motion {
@@ -223,7 +223,7 @@ pub(crate) fn run(m: &Model, j: &J) -> R<J> {
         Some(a) => {
             let mut tl = Timeline::new(a, m).map_err(|e| format!("sample.actor: {e}"))?;
             tl.set_fps(m, fps);
-            Motion::Actor(tl)
+            Motion::Actor(Box::new(tl))
         }
         None => Motion::Clip(m.clip(j["clip"].s()?)?),
     };

@@ -1,19 +1,35 @@
 use super::*;
+mod intervals;
+pub(super) use intervals::LayoutRuns;
 
 #[derive(Default)]
-pub(super) struct Table {
+pub(super) struct Table<'a> {
+    left: Option<&'a std::cell::Cell<usize>>,
     rows: Vec<J>,
     count: usize,
+    full: bool,
 }
-impl Table {
+impl Table<'_> {
+    pub(super) fn sample(&mut self, row: J) {
+        self.count += 1;
+        self.rows.push(row);
+    }
     pub(super) fn push(&mut self, row: J) {
         self.count += 1;
-        if self.rows.len() < 256 {
-            self.rows.push(row)
+        if !self.full
+            && let Some(left) = self.left
+        {
+            let Some(bytes) = left.get().checked_sub(row.footprint()) else {
+                left.set(0);
+                return;
+            };
+            left.set(bytes);
         }
+        self.rows.push(row)
     }
     pub(super) fn finish(self, path: &str, cols: &str) -> J {
-        if self.rows.len() < self.count {
+        let truncated = self.rows.len() < self.count;
+        if truncated {
             crate::system::adjusted(
                 &format!("ui.report.{path}"),
                 num(self.count),
@@ -21,10 +37,14 @@ impl Table {
                 "report_truncated",
             )
         }
-        obj([
+        let mut data = obj([
             ("cols", arr(cols.split_ascii_whitespace().map(st))),
             ("rows", arr(self.rows)),
-        ])
+        ]);
+        if truncated {
+            data["total_rows"] = num(self.count);
+        }
+        data
     }
 }
 struct Summary {
@@ -43,8 +63,11 @@ fn bounds(b: Rect) -> J {
     if valid(b) { nums(b) } else { J::Null }
 }
 fn beyond(b: Rect, safe: Rect) -> J {
+    overflow(b, safe).map_or(J::Null, nums)
+}
+fn overflow(b: Rect, safe: Rect) -> Option<Rect> {
     if !valid(b) {
-        return J::Null;
+        return None;
     }
     let d = [
         safe[0] - b[0],
@@ -53,9 +76,9 @@ fn beyond(b: Rect, safe: Rect) -> J {
         b[3] - safe[3],
     ];
     if d.iter().any(|x| *x > 0.) {
-        nums(d.map(|v| v.max(0.)))
+        Some(d.map(|v| v.max(0.)))
     } else {
-        J::Null
+        None
     }
 }
 fn finite(x: f64) -> J {
@@ -66,29 +89,40 @@ fn area(b: Rect) -> f64 {
 }
 fn sort(times: &mut Vec<f64>) {
     times.sort_by(f64::total_cmp);
-    times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    times.dedup();
 }
 fn nested(a: &str, b: &str) -> bool {
     a.strip_prefix(b).is_some_and(|v| v.starts_with('.'))
 }
+fn peers(a: &str, b: &str) -> bool {
+    !nested(a, b) && !nested(b, a)
+}
 impl Graph {
+    fn layout_nodes(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| !l.expanded && !self.map_only[*i])
+            .map(|(i, _)| i)
+            .collect()
+    }
     pub(in crate::ui) fn report(&self, out: &mut J, measures: &Measures, dry: bool) {
         let wants = |s: &str| self.reports.contains(s);
         let start = self.start as f64 / self.fps;
         let last = self.end as f64 / self.fps;
         let end = (self.end + 1) as f64 / self.fps;
-        let requested: Vec<_> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.expanded)
-            .map(|(i, _)| i)
-            .collect();
+        let requested = self.layout_nodes();
         let mut timeline = vec![start, last];
         let mut default_at = vec![start, last];
         let mut busy_times = vec![start, end];
-        let mut tracks = Table::default();
-        let mut stagger = Table::default();
+        // Full layout and sampled rows have separate preflight checks.
+        let left = std::cell::Cell::new(crate::system::mem_budget_bytes());
+        let table = || Table {
+            left: Some(&left),
+            ..Default::default()
+        };
+        let mut tracks = table();
+        let mut stagger = table();
         let mut moving = vec![];
         let mut sample_track = |id: &str, k: &str, tr: &motion::Track| {
             if !tr.animated() {
@@ -96,7 +130,7 @@ impl Graph {
             }
             default_at.extend(tr.times());
             if wants("motion") {
-                if tracks.count < 256 {
+                if left.get() > 0 {
                     for row in tr.rows(id, k) {
                         tracks.push(row)
                     }
@@ -169,25 +203,42 @@ impl Graph {
         }
         default_at.retain(|&t| t >= start && t <= last);
         sort(&mut default_at);
+        // Spread large sets of inferred times across the whole shot, retaining both ends.
+        let budget = (analysis::MAX_LAYER_FRAMES / self.nodes.len().max(1)).max(2);
+        if !self.sampling.all && default_at.len() > budget {
+            let n = default_at.len();
+            default_at = (0..budget)
+                .map(|i| default_at[i * (n - 1) / (budget - 1)])
+                .collect();
+            crate::system::adjusted("ui.inferred_times", num(n), num(budget), "sample_budget");
+        }
         let mut at = if self.at.is_empty() {
             default_at.clone()
         } else {
             self.at.clone()
         };
         sort(&mut at);
-        let original = at.len();
-        if original > 256 {
-            at.truncate(256);
-            crate::system::adjusted("ui.report_at", num(original), num(256), "report_truncated")
+        let all = self.sampling.all && wants("layout");
+        if all {
+            if self.at.is_empty() {
+                at.clear();
+            }
+            at.extend((self.start..=self.end).map(|i| i as f64 / self.fps));
+            sort(&mut at);
         }
-        let step = (self.end - self.start + 1).div_ceil(1200);
+        let step = if self.sampling.all {
+            1
+        } else {
+            (self.end - self.start + 1)
+                .div_ceil((analysis::MAX_LAYER_FRAMES / self.nodes.len().max(1)).max(1))
+        };
         timeline.extend(
             (self.start..=self.end)
                 .step_by(step)
                 .map(|i| i as f64 / self.fps),
         );
         timeline.extend(at.iter().copied());
-        timeline.extend(default_at.into_iter().take(2048));
+        timeline.extend(default_at);
         sort(&mut timeline);
         let mut summary: Vec<_> = self
             .nodes
@@ -202,14 +253,24 @@ impl Graph {
                 full: l.full,
             })
             .collect();
-        let mut boxes = Table::default();
-        let mut overlaps = Table::default();
-        let mut gaps = Table::default();
-        let mut safe = Table::default();
-        let mut anchors = Table::default();
-        let mut camera = Table::default();
-        let mut audio = Table::default();
-        let mut type_samples = Table::default();
+        let mut boxes = table();
+        let mut overlaps = table();
+        let mut gaps = table();
+        let mut safe = table();
+        let mut anchors = table();
+        let mut camera = table();
+        for t in [
+            &mut boxes,
+            &mut overlaps,
+            &mut safe,
+            &mut gaps,
+            &mut anchors,
+            &mut camera,
+        ] {
+            t.full = all;
+        }
+        let mut audio = table();
+        let mut type_samples = table();
         let mut legacy = vec![];
         for row in out["rows"].items().unwrap() {
             let a = row.items().unwrap();
@@ -220,8 +281,8 @@ impl Graph {
         }
         let mut old_hits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (ti, &t) in timeline.iter().enumerate() {
-            let s = self.states(t);
-            let selected = at.iter().any(|&u| (u - t).abs() < 1e-8);
+            let s = self.measured_states(t);
+            let selected = at.get(at.partition_point(|u| *u < t)) == Some(&t);
             let duration =
                 (timeline.get(ti + 1).copied().unwrap_or(end).min(end) - t.max(start)).max(0.);
             if selected && wants("layout") && !self.camera.0.is_empty() {
@@ -266,7 +327,7 @@ impl Graph {
                         r.still += duration
                     }
                 }
-                if !selected || l.expanded || l.source {
+                if !selected || l.expanded || self.map_only[i] {
                     continue;
                 }
                 if wants("read")
@@ -314,12 +375,7 @@ impl Graph {
                 for &k in &requested {
                     let other = &self.nodes[k];
                     let ob = s[k].b;
-                    if i == k
-                        || other.source
-                        || !valid(ob)
-                        || nested(&other.id, &l.id)
-                        || nested(&l.id, &other.id)
-                    {
+                    if i == k || !valid(ob) || !peers(&other.id, &l.id) {
                         continue;
                     }
                     let x = intersect(ob, b);
@@ -367,12 +423,12 @@ impl Graph {
         for k in ["name", "kind"] {
             out["cols"].push(st(k)).unwrap();
         }
-        let mut expanded = Table::default();
-        let mut sync = Table::default();
-        let mut read = Table::default();
-        let mut paths = Table::default();
+        let mut expanded = table();
+        let mut sync = table();
+        let mut read = table();
+        let mut paths = table();
         let mut wordrefs = BTreeMap::new();
-        let mut syllables = Table::default();
+        let mut syllables = table();
         let mut syllable_sources = BTreeMap::new();
         for row in self.energy["syllables"].list().unwrap_or_default() {
             let a = row.items().unwrap();
@@ -505,25 +561,29 @@ impl Graph {
             }
         }
         out["sampling"] = obj([
+            ("fps", J::Num(self.fps)),
+            ("window", arr([num(self.start), num(self.end)])),
+            ("layout_all", J::Bool(all)),
             ("from_s", J::Num(start)),
             ("through_s", J::Num(last)),
             ("stride_frames", num(step)),
             ("layout_s", nums(at.iter().copied())),
             ("geometry", st("transformed bounds before occlusion")),
         ]);
+        if wants("layout_runs") {
+            out["layout_runs"] = self.layout_runs.report(self);
+        }
         self.sample_report(out, measures, dry);
         if wants("expanded") {
-            out["expanded"] = obj([
-                ("cols", out["cols"].clone()),
-                ("rows", expanded.finish("expanded", "")["rows"].clone()),
-            ])
+            out["expanded"] = expanded.finish("expanded", "");
+            out["expanded"]["cols"] = out["cols"].clone();
         }
         if wants("sync") {
             out["sync"] = sync.finish(
                 "sync",
                 "id name mark t full_t mark_t d_ms src first_sample_s last_sample_s",
             );
-            let mut words = Table::default();
+            let mut words = table();
             for row in self.words.list().unwrap_or_default() {
                 let a = row.items().unwrap();
                 let names = a[4].items().unwrap();
@@ -567,7 +627,7 @@ impl Graph {
             }
         }
         if wants("style") {
-            let mut style = Table::default();
+            let mut style = table();
             for r in self.style.list().unwrap_or_default() {
                 style.push(r.clone())
             }
@@ -584,7 +644,7 @@ impl Graph {
             out["audio"] = energy;
         }
         if wants("motion") {
-            let mut busy = Table::default();
+            let mut busy = table();
             sort(&mut busy_times);
             for pair in busy_times.windows(2) {
                 let ids: Vec<_> = moving
@@ -603,11 +663,31 @@ impl Graph {
                 ]))
             }
             out["motion"]=obj([
-                ("tracks",tracks.finish("motion.tracks","id prop t0 t1 t99 range peak overshoot_pct end_jump clamped_s curves_first16 intervals keys")),
+                ("tracks",tracks.finish("motion.tracks","id prop t0 t1 t99 range peak overshoot_pct end_jump clamped_s curves intervals keys")),
                 ("busy",busy.finish("motion.busy","t0 t1 n ids")),
                 ("stagger",stagger.finish("motion.stagger","id by units stagger_s span_s delay_s dur_s order")),
                 ("paths",paths.finish("motion.paths","id length_h local_bounds_h"))
             ])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn report_rows_share_memory_instead_of_cutting_at_256() -> R<()> {
+        let left = std::cell::Cell::new(num(1).footprint() * 257);
+        let mut table = Table {
+            left: Some(&left),
+            ..Default::default()
+        };
+        for i in 0..258 {
+            table.push(num(i));
+        }
+        let result = table.finish("motion", "n");
+        assert_eq!(result["rows"].items()?.len(), 257);
+        assert_eq!(result["total_rows"].u()?, 258);
+        Ok(())
     }
 }
