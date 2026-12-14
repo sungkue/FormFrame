@@ -14,9 +14,8 @@ use std::{
 
 fn cmd(renderer: &str) -> Command {
     let mut c = Command::new(bin());
-    // FORMFRAME_TEST_NAMESPACE would override --pipe and reach another daemon.
     c.env_remove("FORMFRAME_PIPE")
-        .env_remove("FORMFRAME_TEST_NAMESPACE")
+        .env("FORMFRAME_TEST_NAMESPACE", "pipes")
         .env_remove("FORMFRAME_LIGHT_FRAMES")
         .env("FORMFRAME_RENDERER", renderer)
         // one render slot and one root thread: before lanes every light request queued behind

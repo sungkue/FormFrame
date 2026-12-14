@@ -6,9 +6,9 @@ use crate::{
     math::*,
     surface::{Surface, closest_offset},
 };
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BindingMode {
     Geodesic,
     Euclidean,
@@ -47,6 +47,10 @@ impl VoxelGrid {
     }
 
     fn nearest_solid(&self, p: V) -> Option<usize> {
+        self.nearest(p, true)
+    }
+
+    fn nearest(&self, p: V, global_fallback: bool) -> Option<usize> {
         let [nx, ny, nz] = self.dims;
         let gx = ((p.0 - self.origin.0) / self.cell).floor() as isize;
         let gy = ((p.1 - self.origin.1) / self.cell).floor() as isize;
@@ -57,7 +61,11 @@ impl VoxelGrid {
             for dz in -rad..=rad {
                 for dy in -rad..=rad {
                     for dx in -rad..=rad {
-                        let (x, y, z) = (gx + dx, gy + dy, gz + dz);
+                        let (x, y, z) = (
+                            gx.saturating_add(dx),
+                            gy.saturating_add(dy),
+                            gz.saturating_add(dz),
+                        );
                         if x >= 0
                             && (x as usize) < nx
                             && y >= 0
@@ -81,6 +89,9 @@ impl VoxelGrid {
             if best.is_some() {
                 return best;
             }
+        }
+        if !global_fallback {
+            return None;
         }
         // Global deterministic fallback over all solid voxels
         for z in 0..nz {
@@ -146,17 +157,22 @@ pub fn voxelize_meshes(
     let cell = max_ext / (voxel_res as f64);
 
     let pad = 2usize;
-    let cap = (voxel_res + 6).max(8);
+    let cap = voxel_res.saturating_add(6).max(8);
     let dims = [
-        ((ext[0] / cell).ceil() as usize + 2 * pad).clamp(8, cap),
-        ((ext[1] / cell).ceil() as usize + 2 * pad).clamp(8, cap),
-        ((ext[2] / cell).ceil() as usize + 2 * pad).clamp(8, cap),
+        ((ext[0] / cell).ceil() as usize)
+            .saturating_add(2 * pad)
+            .clamp(8, cap),
+        ((ext[1] / cell).ceil() as usize)
+            .saturating_add(2 * pad)
+            .clamp(8, cap),
+        ((ext[2] / cell).ceil() as usize)
+            .saturating_add(2 * pad)
+            .clamp(8, cap),
     ];
     let cells = dims.iter().map(|&d| d as f64).product::<f64>();
-    let need = fields as f64 * cells * 8.0;
+    let need = fields.max(1) as f64 * cells * 8.0;
     let budget = crate::system::mem_budget_bytes() as f64;
-    // voxel_res up to the old maximum 96 is admitted as before; above it the estimate decides
-    if voxel_res > 96 && need > budget {
+    if need > budget {
         let mb = |b: f64| b / (1 << 20) as f64;
         return fail(&format!(
             "voxel_res {voxel_res}: {fields} bone fields x {cells:.0} cells x 8 B = {:.0} MB, over the {:.0} MB working-memory budget; lower voxel_res or raise --mem-mb",
@@ -463,11 +479,30 @@ fn bone_geodesic_field(grid: &VoxelGrid, bone: &BoneDef) -> Vec<f64> {
     let mut dist = vec![f64::INFINITY; total];
     let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
 
-    // Seed 17 samples along bone segment (head..tail), only accepting interior voxels close to the bone
+    // Clip the seed interval to the grid, including the 1.5-cell tolerance.
+    // A custom bone extending far outside the model must not drive the loop count.
+    let dir = bone.tail - bone.head;
+    let (mut start, mut end) = (0.0_f64, 1.0_f64);
+    for (i, d) in dir.a().into_iter().enumerate() {
+        if d != 0. {
+            let low = grid.origin.a()[i] - bone.head.a()[i];
+            let a = (low - 1.5 * grid.cell) / d;
+            let b = (low + (grid.dims[i] as f64 + 1.5) * grid.cell) / d;
+            start = start.max(a.min(b));
+            end = end.min(a.max(b));
+        }
+    }
+    let steps = ((dir.len() * (end - start) / grid.cell).ceil() as usize)
+        .clamp(16, grid.dims.iter().sum::<usize>() + 9);
     let mut seeded = false;
-    for k in 0..=16 {
-        let p = bone.head.lerp(bone.tail, k as f64 / 16.0);
-        if let Some(vx) = grid.nearest_solid(p) {
+    for k in 0..=steps {
+        if start > end {
+            break;
+        }
+        let p = bone
+            .head
+            .lerp(bone.tail, start + (end - start) * (k as f64 / steps as f64));
+        if let Some(vx) = grid.nearest(p, false) {
             let [nx, ny, _] = grid.dims;
             let x = vx % nx;
             let y = (vx / nx) % ny;
@@ -552,6 +587,121 @@ fn bone_geodesic_field(grid: &VoxelGrid, bone: &BoneDef) -> Vec<f64> {
 
 pub type VertexBoneWeights = Vec<(usize, f64)>;
 
+// Keep raw weights immutable. Each job edits its own copy before writing the skin.
+type Binding = (Option<[usize; 2]>, Vec<Vec<VertexBoneWeights>>);
+
+pub(super) fn cached_binding(
+    bones: &[BoneDef],
+    verts: &[Vec<V>],
+    tris: &[&[[usize; 3]]],
+    mode: BindingMode,
+    resolution: usize,
+    falloff: f64,
+    editing: bool,
+) -> R<Arc<Binding>> {
+    use crate::{bake_cache::BakeCache, system};
+    // Include the admission parameters so a cache hit cannot bypass the working
+    // memory check on large voxel grids. Keep primitive boundaries in the key.
+    type GridKey = (Arc<Vec<u64>>, usize, usize, usize);
+    type BoneKey = ([u64; 3], [u64; 3], bool, Option<usize>);
+    type WeightKey = (GridKey, Vec<BoneKey>, BindingMode, u64, bool);
+    static GRIDS: BakeCache<GridKey, VoxelGrid> = BakeCache::new();
+    static WEIGHTS: BakeCache<WeightKey, Binding> = BakeCache::new();
+    let limit = system::cache_budget().shared;
+    if editing {
+        // Editable candidates and the immutable cache copy can coexist.
+        let count = verts.iter().map(Vec::len).sum::<usize>();
+        crate::dynamics::check_track_size(
+            "rig weight candidates",
+            count as f64,
+            2 * (size_of::<VertexBoneWeights>() + bones.len() * size_of::<(usize, f64)>()),
+            "reduce the mesh or skeleton",
+        )?;
+    }
+    let mut geometry = Vec::new();
+    if limit != 0 {
+        geometry.reserve_exact(
+            verts
+                .iter()
+                .zip(tris)
+                .map(|(vs, ts)| 2 + 3 * (vs.len() + ts.len()))
+                .sum(),
+        );
+        for (vs, ts) in verts.iter().zip(tris) {
+            geometry.extend([vs.len() as u64, ts.len() as u64]);
+            geometry.extend(vs.iter().flat_map(|v| v.a().map(f64::to_bits)));
+            geometry.extend(ts.iter().flatten().map(|&i| i as u64));
+        }
+    }
+    let fields = bones.iter().filter(|b| !b.is_twist).count();
+    let res = if mode == BindingMode::Geodesic {
+        resolution
+    } else {
+        0
+    };
+    let grid_key = (Arc::new(geometry), res, fields, system::mem_budget_bytes());
+    let segments = bones
+        .iter()
+        .map(|b| {
+            (
+                b.head.a().map(f64::to_bits),
+                b.tail.a().map(f64::to_bits),
+                b.is_twist,
+                b.twist_source,
+            )
+        })
+        .collect();
+    let grid_bytes = |k: &GridKey| {
+        k.0.capacity() * size_of::<u64>() + size_of::<Vec<u64>>() + 2 * size_of::<usize>()
+    };
+    let (result, hit) = WEIGHTS.get_or_bake(
+        (grid_key.clone(), segments, mode, falloff.to_bits(), editing),
+        limit,
+        || {
+            let grid = if mode == BindingMode::Geodesic {
+                let (g, hit) = GRIDS.get_or_bake(
+                    grid_key,
+                    limit,
+                    || voxelize_meshes(verts, tris, resolution, fields),
+                    |key, g| {
+                        grid_bytes(key)
+                            + g.solid.capacity()
+                            + g.passable.capacity() * size_of::<u32>()
+                    },
+                )?;
+                system::cache_event(if hit { "rig_grid_hit" } else { "rig_grid_miss" });
+                Some(g)
+            } else {
+                None
+            };
+            let weights =
+                bind_weights(grid.as_deref(), bones, verts, tris, mode, falloff, editing)?;
+            Ok((grid.map(|g| [g.surface_voxels, g.solid_voxels]), weights))
+        },
+        |(key, segments, ..), (_, weights)| {
+            grid_bytes(key)
+                + segments.capacity() * size_of::<BoneKey>()
+                + weights.capacity() * size_of::<Vec<VertexBoneWeights>>()
+                + weights
+                    .iter()
+                    .map(|mesh| {
+                        mesh.capacity() * size_of::<VertexBoneWeights>()
+                            + mesh
+                                .iter()
+                                .map(|v| v.capacity() * size_of::<(usize, f64)>())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+        },
+    )?;
+    system::cache_event(if hit {
+        "rig_weights_hit"
+    } else {
+        "rig_weights_miss"
+    });
+    Ok(result)
+}
+
 pub fn bind_weights(
     grid: Option<&VoxelGrid>,
     bones: &[BoneDef],
@@ -559,6 +709,7 @@ pub fn bind_weights(
     tris_per_mesh: &[&[[usize; 3]]],
     mode: BindingMode,
     falloff_power: f64,
+    editing: bool,
 ) -> R<Vec<Vec<VertexBoneWeights>>> {
     let primary_indices: Vec<usize> = bones
         .iter()
@@ -709,7 +860,12 @@ pub fn bind_weights(
 
             raw.retain(|x| x.1 > 0.0);
             raw.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            raw.truncate(8);
+            // Edits may promote any bone before the final JOINTS_0 selection.
+            if !editing {
+                // Keep the historic normalization window for unedited four-slot exports.
+                raw.truncate(8);
+            }
+            raw.shrink_to_fit();
             let sum: f64 = raw.iter().map(|x| x.1).sum();
             for x in &mut raw {
                 x.1 /= sum;
@@ -754,6 +910,68 @@ mod tests {
             [1, 6, 5],
         ];
         (verts, tris)
+    }
+
+    #[test]
+    fn small_grids_also_check_the_field_budget() {
+        let (verts, tris) = box_geom([0.; 3], [1.; 3]);
+        assert!(voxelize_meshes(&[verts], &[&tris], 12, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn cached_skin_is_immutable_and_tracks_geometry_and_binding() -> R<()> {
+        let (verts, mut tris) = box_geom([0.; 3], [1.; 3]);
+        let bone = |x| BoneDef {
+            name: format!("bone{x}"),
+            parent: None,
+            head: V(x, 0., 0.5),
+            tail: V(x, 1., 0.5),
+            is_twist: false,
+            twist_source: None,
+        };
+        let mut meshes = [verts];
+        let bones: Vec<_> = (0..10).map(|i| bone(i as f64 / 10.)).collect();
+        for editing in [false, true] {
+            let binding = cached_binding(
+                &bones,
+                &meshes,
+                &[&tris],
+                BindingMode::Euclidean,
+                12,
+                2.,
+                editing,
+            )?;
+            if editing {
+                assert_eq!(binding.1[0][0].len(), 10);
+            }
+        }
+        let bind = |vs: &[Vec<V>], ts: &[[usize; 3]], x, power| {
+            cached_binding(
+                &[bone(0.2), bone(x)],
+                vs,
+                &[ts],
+                BindingMode::Geodesic,
+                12,
+                power,
+                false,
+            )
+        };
+        let base = bind(&meshes, &tris, 0.8, 4.)?;
+        let mut edited = Arc::unwrap_or_clone(base.clone());
+        edited.1[0][0].clear();
+        let same = bind(&meshes, &tris, 0.8, 4.)?;
+        assert!(!same.1[0][0].is_empty());
+        if crate::system::cache_budget().shared >= 1 << 20 {
+            assert!(Arc::ptr_eq(&base, &same));
+        }
+        assert_ne!(base.1, bind(&meshes, &tris, 0.8, 2.)?.1);
+        assert_ne!(base.1, bind(&meshes, &tris, 0.6, 4.)?.1);
+        meshes[0][0].0 = 0.01;
+        assert!(!Arc::ptr_eq(&base, &bind(&meshes, &tris, 0.8, 4.)?));
+        meshes[0][0].0 = 0.;
+        tris.clear();
+        assert!(bind(&meshes, &tris, 0.8, 4.).is_err());
+        Ok(())
     }
 
     #[test]
@@ -811,6 +1029,7 @@ mod tests {
             &[&tris],
             BindingMode::Euclidean,
             4.0,
+            false,
         )
         .unwrap();
         let geo = bind_weights(
@@ -820,6 +1039,7 @@ mod tests {
             &[&tris],
             BindingMode::Geodesic,
             4.0,
+            false,
         )
         .unwrap();
 

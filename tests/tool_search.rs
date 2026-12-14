@@ -27,6 +27,18 @@ fn search(words: &[&str]) -> (String, Val) {
 }
 
 #[test]
+fn exact_trigger_identifier_beats_substrings_of_its_parts() {
+    let (out, v) = search(&["on_impact", "--op", "shot", "--limit", "1"]);
+    let fields = v.get("fields").as_arr();
+    assert_eq!(fields.len(), 1, "{out}");
+    assert_eq!(
+        fields[0].get("path").as_str(),
+        "vfx_particles.trigger.kind",
+        "{out}"
+    );
+}
+
+#[test]
 fn measurements_are_discoverable_separately_from_job_ops() {
     let (code, index) = run_cli(&["tool", "index", "--json"]);
     assert_eq!(code, 0);

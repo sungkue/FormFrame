@@ -89,6 +89,12 @@ pub(super) fn proxy(mesh: &Mesh, target: usize) -> Mesh {
 pub fn fit(m: &Model, j: &J) -> R<J> {
     let direct = j["from_video"] == J::Bool(true)
         || (j["from_video"] == J::Null && j["source_clip"] == J::Null);
+    let use_pts = j["use_video_pts"] == J::Bool(true);
+    if use_pts && !direct {
+        return fail("use_video_pts requires from_video mode");
+    }
+    let mut key_times = None;
+    let mut timing = None;
     let inferred;
     let source = if direct && j["init_clip"] != J::Null {
         j["init_clip"].s()?
@@ -121,6 +127,30 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
                 pts.len()
             ));
         }
+        let mut worst = (0., a);
+        let mut last = 0.;
+        let mut keys = use_pts.then(|| Vec::with_capacity(b - a + 1));
+        for (i, &t) in pts[a..=b].iter().enumerate() {
+            let rel = t - pts[a];
+            let key = if use_pts { rel } else { i as f64 / fps } as f32;
+            if let Some(keys) = &mut keys {
+                keys.push(key);
+            }
+            last = key as f64;
+            let delta = (last - rel).abs();
+            if delta > worst.0 {
+                worst = (delta, a + i);
+            }
+        }
+        timing = Some(obj([
+            ("basis", st(if use_pts { "video_pts" } else { "fps" })),
+            ("source_start_s", J::Num(pts[a])),
+            ("source_span_s", J::Num(pts[b] - pts[a])),
+            ("key_span_s", J::Num(last)),
+            ("max_abs_delta_s", J::Num(worst.0)),
+            ("worst_source_frame", num(worst.1)),
+        ]));
+        key_times = keys;
         spec["source_frames"] = arr((a..=b).map(num));
         if spec["shadow_suppress"] == J::Null {
             spec["shadow_suppress"] = J::Bool(true)
@@ -172,17 +202,15 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
     let levels = pyramid(j)?;
     spec["work_size"] = num(levels[0]);
     let mut reference = Reference::read(&spec, n, fps, auto)?;
-    // one solve renders and scores every panel at the finest level (the workspace estimate below);
-    // sides up to 512 px ran unchecked before, so only the sides opened past 512 are held to the budget
     let finest = *levels.last().unwrap();
-    if finest > 512 {
-        crate::dynamics::check_track_size(
-            "silhouette-fit work buffers (panels x side^2 px at the finest level)",
-            (reference.panels.len() * finest * finest) as f64,
-            46,
-            "lower work_size or pyramid",
-        )?;
-    }
+    let panel_count = reference.panels.len();
+    let pixel_bytes = |side: usize| panel_count.saturating_mul(side * side).saturating_mul(46);
+    crate::dynamics::check_track_size(
+        "silhouette-fit work buffers (panels x side^2 px at the finest level)",
+        pixel_bytes(finest) as f64,
+        1,
+        "lower work_size or pyramid",
+    )?;
     if auto {
         reference.align(m, &c, &keys, fps)?;
     }
@@ -346,6 +374,17 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         schedule.push((Stage::Tail, *levels.last().unwrap(), 0))
     }
     let iterations = j["iterations"].opt_u(2)?;
+    let delta_bytes = keys
+        .len()
+        .saturating_mul(m.rest.len())
+        .saturating_mul(size_of::<Tr>());
+    crate::dynamics::check_track_size(
+        "silhouette-fit keyframe transforms",
+        delta_bytes as f64,
+        1,
+        "reduce keyframes",
+    )?;
+    let model_bytes = m.footprint();
     let mut deltas = vec![vec![Tr::default(); m.rest.len()]; keys.len()];
     for (stage, size, level) in schedule {
         if reference.size != size {
@@ -363,15 +402,20 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         let labels = anatomy.labels(active_meshes);
         let mut partitions = BTreeMap::new();
         if stage != Stage::Root {
-            let mut remaining = 32_000_000;
+            let mut remaining = crate::system::mem_budget_bytes()
+                .saturating_sub(pixel_bytes(size))
+                .saturating_sub(delta_bytes)
+                .saturating_sub(model_bytes)
+                .saturating_sub(reference.mask_bytes());
             for &i in if stage == Stage::Tail { &tail } else { &bones } {
                 let p =
                     super::raster::Partition::new(&m.parent, &m.order, i, active_meshes, &labels);
-                // a cache budget, not a failure: bones past it rebuild their partition per move
-                if p.bytes() > remaining {
-                    break;
+                // A smaller later partition can still fit. Misses rebuild per move.
+                let bytes = p.bytes() + size_of_val(&p) + size_of::<usize>();
+                if bytes > remaining {
+                    continue;
                 }
-                remaining -= p.bytes();
+                remaining -= bytes;
                 partitions.insert(i, p);
             }
         }
@@ -651,10 +695,10 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         shift_after.push(d);
         fitted_worlds.push(w);
     }
-    export_animation(
+    export_animation_timed(
         m,
         j["clip"].s()?,
-        fps,
+        (fps, key_times.as_deref()),
         &poses,
         false,
         Path::new(j["output"].s()?),
@@ -708,6 +752,9 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         ),
         ("per_frame_iou", arr(after.into_iter().map(J::Num))),
     ]);
+    if let Some(timing) = timing {
+        result["timing"] = timing;
+    }
     if let Some(target) = iou_target {
         result["iou_target_pct"] = J::Num(target);
         result["target_reached"] = J::Bool(mean_after >= target);

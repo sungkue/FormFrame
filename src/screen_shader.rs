@@ -11,14 +11,17 @@ pub(crate) const PRELUDE: &str = include_str!("gpu/screen/prelude.glsl");
 /// Appended after the file: calls `transition` and keeps the alpha byte of `u_from` (readback bits).
 pub(crate) const MAIN: &str = include_str!("gpu/screen/main.glsl");
 /// Built-in passes, written in the same contract as user files.
-pub(crate) const PRESETS: [(&str, &str); 3] = [
+pub(crate) const PRESETS: [(&str, &str); 4] = [
     ("fold", include_str!("gpu/screen/fold.glsl")),
     ("page_turn", include_str!("gpu/screen/page_turn.glsl")),
     ("iris", include_str!("gpu/screen/iris.glsl")),
+    ("solid", include_str!("gpu/screen/solid.glsl")),
 ];
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScreenShaderSpec {
+    pub tags: Option<Tags>,
+    pub lighting: bool,
     /// Preset name or the file stem.
     pub name: String,
     pub source: String,
@@ -114,12 +117,54 @@ pub(crate) fn parse(j: &J, field: &str) -> R<ScreenShaderSpec> {
             uniform_key(key, field)?;
             let v =
                 CustomUniformVal::parse(v).map_err(|e| format!("{field}.uniforms.{key}: {e}"))?;
+            if j["preset"].s().ok() == Some("solid") {
+                let valid = uniforms
+                    .get(key)
+                    .is_some_and(|d| d.glsl_type() == v.glsl_type())
+                    && v.as_slice().iter().all(|&x| {
+                        x.is_finite()
+                            && match key.as_str() {
+                                "size" => x > 0.,
+                                "bevel" => x >= 0.,
+                                "albedo" | "metallic" | "roughness" => (0.0..=1.).contains(&x),
+                                "bounces" => x.fract() == 0. && (0.0..=4.).contains(&x),
+                                "glass" => x == 0. || x == 1.,
+                                "ior_rgb" => x >= 1.,
+                                _ => true,
+                            }
+                    });
+                if !valid {
+                    return fail(&format!(
+                        "{field}.uniforms.{key}: invalid solid parameter, see screen_shaders.preset"
+                    ));
+                }
+            }
             uniforms.insert(key.clone(), v);
         }
     }
+    let ids = crate::shader_contract::glsl_identifiers(&source);
+    let lighting = [
+        "ff_lit",
+        "ff_lit_at",
+        "ff_env",
+        "ff_glass",
+        "ff_display",
+        "ff_particles",
+        "ff_trace",
+    ]
+    .iter()
+    .any(|&id| {
+        ids.contains(id)
+            && !uniforms.contains_key(id)
+            && !glsl_globals(&source).iter().any(|g| g.name == id)
+    });
+    let mut engine = vec![PRELUDE, MAIN];
+    if lighting {
+        engine.push(crate::gpu::screen_lighting());
+    }
     crate::shader_contract::check_user_glsl(
         &source,
-        &[PRELUDE, MAIN],
+        &engine,
         uniforms.iter().map(|(n, v)| (n.as_str(), v.glsl_type())),
         &format!("{field}.uniforms"),
     )
@@ -128,12 +173,96 @@ pub(crate) fn parse(j: &J, field: &str) -> R<ScreenShaderSpec> {
     })?;
     crate::timeline::ease(&j["ease"], 0.5).map_err(|e| format!("{field}.ease: {e}"))?;
     Ok(ScreenShaderSpec {
+        tags: None,
+        lighting,
         name,
         source,
         uniforms,
         textures: textures(&j["textures"], field)?,
         ease: Ease(j["ease"].clone()),
     })
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Tags(std::sync::Arc<std::sync::Mutex<Vec<J>>>);
+
+impl Tags {
+    pub(crate) fn record(&self, pass: usize, frame: usize, width: usize, raw: &[u8]) -> R<()> {
+        use crate::json::{arr, num, st};
+        // Nine JSON values, the row and pass/object/material string, plus map storage.
+        let row_bytes = 10 * size_of::<J>() + 48;
+        let cell_bytes =
+            size_of::<((u32, u32), (usize, usize, usize, usize, usize, f32, f32))>() * 2;
+        let budget = crate::system::mem_budget_bytes();
+        let mut cells = BTreeMap::new();
+        for (i, px) in raw.as_chunks::<16>().0.iter().enumerate() {
+            let read = |k: usize| f32::from_ne_bytes(px[k..k + 4].try_into().unwrap());
+            if read(12) == 0. {
+                continue;
+            }
+            let (object, mat, z) = (read(0), read(4), read(8));
+            if !(0.0..=16777215.0).contains(&object)
+                || !(0.0..=16777215.0).contains(&mat)
+                || !z.is_finite()
+                || z < 0.
+            {
+                return fail(
+                    "ff_tag requires nonnegative 24-bit IDs and finite nonnegative view depth",
+                );
+            }
+            let (x, y) = (i % width, i / width);
+            let entry = cells
+                .entry((object as u32, mat as u32))
+                .or_insert((0usize, x, y, x, y, z, z));
+            entry.0 += 1;
+            entry.1 = entry.1.min(x);
+            entry.2 = entry.2.min(y);
+            entry.3 = entry.3.max(x);
+            entry.4 = entry.4.max(y);
+            entry.5 = entry.5.min(z);
+            entry.6 = entry.6.max(z);
+            if cells.len() > budget / (row_bytes + cell_bytes) {
+                return fail("ff_tag coverage exceeds working memory");
+            }
+        }
+        let mut rows = self.0.lock().unwrap();
+        if rows.len() > (budget - cells.len() * (row_bytes + cell_bytes)) / row_bytes {
+            return fail("shader_objects exceeds working memory, split the range");
+        }
+        for ((o, m), (n, x0, y0, x1, y1, lo, hi)) in cells {
+            rows.push(arr([
+                num(frame),
+                st(&format!("{pass}/{o}/{m}")),
+                num(n),
+                num(x0),
+                num(y0),
+                num(x1),
+                num(y1),
+                J::Num(lo as f64),
+                J::Num(hi as f64),
+            ]));
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(&self, data: &mut J) {
+        use crate::json::{arr, obj, st};
+        let rows = std::mem::take(&mut *self.0.lock().unwrap());
+        if !rows.is_empty() {
+            data["shader_objects"] = obj([
+                (
+                    "cols",
+                    arr([
+                        "frame", "id", "px", "x0", "y0", "x1", "y1", "z_min_m", "z_max_m",
+                    ]
+                    .map(st)),
+                ),
+                ("rows", arr(rows)),
+            ]);
+            data["shader_scope"] = st(
+                "pass/object/material. Inclusive top-left bounds before later passes, chapters and UI",
+            );
+        }
+    }
 }
 
 /// One shot `screen_shaders` item: the shader, the window `[t0, t1]` in output seconds from frame 0
@@ -184,14 +313,27 @@ pub(crate) fn progress(window: [f64; 2], hold: bool, ease: &Ease, t: f64) -> Opt
 pub(crate) fn build_screen_fs(spec: &ScreenShaderSpec) -> (String, usize) {
     let own = glsl_globals(&spec.source);
     let mut src = String::from(PRELUDE);
+    if spec.lighting {
+        src.push_str(crate::gpu::screen_lighting());
+    }
     for (name, v) in &spec.uniforms {
         if !own.iter().any(|g| g.name == *name) {
             src.push_str(&format!("uniform {} {name};\n", v.glsl_type()));
         }
     }
     src.push('\n');
+    let trace = spec.lighting
+        && crate::shader_contract::glsl_identifiers(&spec.source).contains("ff_trace")
+        && !own.iter().any(|g| g.name == "ff_trace");
+    if trace {
+        src.push_str("vec4 ff_trace(vec2,float,vec3,float,float,int);\n");
+    }
     let start = src.lines().count() + 1;
     src.push_str(&spec.source);
+    if trace {
+        src.push('\n');
+        src.push_str(include_str!("gpu/screen/trace.glsl"));
+    }
     src.push_str(MAIN);
     (src, start)
 }
@@ -321,6 +463,17 @@ fn textures(v: &J, field: &str) -> R<[Option<String>; 4]> {
 mod tests {
     use super::*;
     use crate::json::{nums, obj, st};
+
+    #[test]
+    fn tags_keep_more_than_1024_visible_objects() {
+        let tags = Tags::default();
+        let raw = (0..1025)
+            .flat_map(|id| [id as f32, 0., 1., 1.])
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        tags.record(0, 0, 1025, &raw).unwrap();
+        assert_eq!(tags.0.lock().unwrap().len(), 1025);
+    }
 
     fn preset(name: &str) -> J {
         obj([("preset", st(name))])

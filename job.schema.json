@@ -473,11 +473,19 @@
         }
       }
     },
+    "physical_material": {
+      "title": "Appearance, density, friction, bounce and impact defaults",
+      "enum": ["steel", "glass", "wood", "stone", "concrete"],
+      "description": "Shot default for all actors. Per-actor physical_material replaces it. Explicit material_overrides and physics fields take precedence. Coefficients are approximate."
+    },
     "shot_actor": {
             "type": "object",
             "properties": {
+              "physical_material": {
+                "title": "Material override","$ref": "#/$defs/physical_material"},
               "additive_layers": { "$ref": "#/$defs/shot_additive_layers" },
               "ik_targets": {
+                "title": "Two-bone IK point or bone",
                 "description": "Two-bone IK goals: [upper, lower, end] reach a point or a bone. Target: target_pos, or target_actor/target_bone, plus target_offset.",
                 "type": "array",
                 "items": {
@@ -494,6 +502,7 @@
                 "description": "Quantize this actor's animation time to floor(t*sample_fps)/sample_fps (stop-motion)."
               },
               "inherit_state": {
+                "title": "Resume by label or index",
                 "type": "boolean",
                 "description": "Start where initial_state left this actor (matched by label, else index)."
               },
@@ -509,6 +518,7 @@
                 "$ref": "#/$defs/flight_6dof"
               },
               "model": {
+                "title": "Actor GLB/glTF",
                 "description": "GLB/glTF file drawn and animated as this actor.",
                 "type": "string"
               },
@@ -517,6 +527,7 @@
                 "type": "string"
               },
               "label": {
+                "title": "Actor identifier",
                 "description": "Actor name other fields refer to (target_actor, script who). Default: the actor index.",
                 "type": "string"
               },
@@ -566,6 +577,7 @@
                 "$ref": "#/$defs/shot_gaze"
               },
               "beats": {
+                "title": "Root motion clip segments",
                 "description": "Timed clip segments with root moves; each holds after its t1. Before the first beat the base clip plays; a later beat takes over.",
                 "type": "array",
                 "items": {
@@ -675,30 +687,26 @@
                 }
               },
               "cloth_sway": {
-                "title": "Skirt/sleeve spring sway; oversize values refused",
+                "title": "NeDO cloth simulation by material",
                 "$ref": "#/$defs/cloth_sway"
               },
               "wind": {
-                "type": "array",
-                "items": {
-                  "type": "number"
-                },
-                "minItems": 3,
-                "maxItems": 3,
-                "description": "Per-actor wind, world axes. This actor's spring_chains and cloth_sway read only this field (absent = [0,0,0]; the shot-level wind is not used for them), with the unit and formula of their WindMode; its shell_dynamics falls back to the shot-level wind."
+                "title": "Wind, true = [1,0,0], false = still",
+                "description": "Per-actor wind, world axes. This actor's spring_chains and cloth_sway read only this field (absent = [0,0,0]; the shot-level wind is not used for them), with the unit and formula of their WindMode; its shell_dynamics falls back to the shot-level wind.",
+                "oneOf": [{"type":"boolean"}, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]
               },
               "material_keys": {
                 "title": "Keyed material colour, emissive, roughness",
                 "$ref": "#/$defs/material_keys"
               },
               "mesh_sequence": {
-                "title": "Per-frame model files played in turn as this actor's mesh",
+                "title": "Per-frame meshes",
                 "description": "Per-frame model files (pattern, start..end) shown in turn as this actor's mesh. fps, offset_frame and mode set playback; without model, frame 0 is the rig.",
                 "$ref": "#/$defs/mesh_sequence"
               },
               "shell_dynamics": {
-                "title": "Shell fur inertia and wind for engine-ready .glb",
-                "$ref": "#/$defs/shell_dynamics"
+                "title": "Shell inertia and wind",
+                "oneOf": [{"type":"boolean"}, {"$ref": "#/$defs/shell_dynamics"}]
               }
             },
             "anyOf": [
@@ -959,135 +967,75 @@
     },
     "cloth_sway": {
       "type": "object",
-      "description": "Belt height (hips + BeltAboveHips) must be below 1e153 m and 1.5 SkirtMax + SleeveMax + SleeveSag below 1e300 m (past them the cloth vertex math overflows f64); larger is refused by name. A cloth spring state that goes non-finite (a gain past f64 range) restarts at rest, counted in bake_physics guards.cloth_nonfinite_steps.",
+      "description": "NeDO cloth on one glTF material. Requires the NeDO runtime and a CUDA GPU. Skin weights guide the attachment of each panel. Unweighted panels attach at the upper edge. Explicit bone names must exist. Omit cloth_sway to skip the solver.",
       "properties": {
         "material": {
-          "description": "glTF material whose primitives sway as skirt and sleeves. Vertices group by skin weight to hips and to each forearm/hand.",
+          "description": "Named glTF material with cloth triangles. Other materials on this model supply body triangles for contact.",
           "type": "string"
         },
         "hips": {
-          "description": "Hips bone driving skirt sway and twist; default 'hips'.",
+          "description": "Bone defining the skirt belt. Uses 'hips' when present.",
           "type": "string"
         },
         "forearm_l": {
-          "description": "Left forearm bone; sleeve point is 65% toward hand_l. Default 'forearm.L'.",
+          "description": "Left sleeve forearm. Uses 'forearm.L' when present.",
           "type": "string"
         },
         "forearm_r": {
-          "description": "Right forearm bone; sleeve point is 65% toward hand_r. Default 'forearm.R'.",
+          "description": "Right sleeve forearm. Uses 'forearm.R' when present.",
           "type": "string"
         },
         "hand_l": {
-          "description": "Left hand bone; with forearm_l sets the left sleeve point. Default 'hand.L'.",
+          "description": "Left sleeve hand. Uses 'hand.L' when present.",
           "type": "string"
         },
         "hand_r": {
-          "description": "Right hand bone; with forearm_r sets the right sleeve point. Default 'hand.R'.",
+          "description": "Right sleeve hand. Uses 'hand.R' when present.",
           "type": "string"
         },
-        "SkirtHz": {
-          "description": "Skirt spring frequency (Hz); higher = stiffer, quicker sway. Default 1.6.",
-          "type": "number",
-          "minimum": 0.01
-        },
-        "SkirtZeta": {
-          "description": "Skirt spring damping ratio; higher = less bounce. Default 0.22.",
-          "type": "number",
-          "minimum": 0
-        },
-        "SkirtInertia": {
-          "description": "Gain of the skirt's kick from hips velocity change. Default 1.",
-          "type": "number",
-          "minimum": 0
-        },
-        "SkirtMax": {
-          "description": "Soft limit of skirt sway offset (m); spring held at 2x. Default 0.38.",
-          "type": "number",
-          "minimum": 0.0001
-        },
-        "SleeveHz": {
-          "description": "Sleeve spring frequency (Hz); higher = stiffer, quicker sway. Default 2.6.",
-          "type": "number",
-          "minimum": 0.01
-        },
-        "SleeveZeta": {
-          "description": "Sleeve spring damping ratio; higher = less bounce. Default 0.25.",
-          "type": "number",
-          "minimum": 0
-        },
-        "SleeveInertia": {
-          "description": "Gain of each sleeve's kick from sleeve-point velocity change. Default 1.",
-          "type": "number",
-          "minimum": 0
-        },
-        "SleeveMax": {
-          "description": "Soft limit of sleeve sway offset (m); spring held at 2x. Default 0.24.",
-          "type": "number",
-          "minimum": 0.0001
-        },
-        "TwistHz": {
-          "description": "Skirt twist spring frequency (Hz), driven by hips yaw rate. Default 1.8.",
-          "type": "number",
-          "minimum": 0.01
-        },
-        "TwistZeta": {
-          "description": "Skirt twist spring damping ratio; higher = less bounce. Default 0.3.",
-          "type": "number",
-          "minimum": 0
-        },
-        "TwistInertia": {
-          "description": "Gain of the twist kick from hips yaw-rate change. Default 1.1.",
-          "type": "number",
-          "minimum": 0
-        },
-        "TwistMax": {
-          "description": "Soft limit of skirt twist about up, rad (tanh). Default 0.7.",
-          "type": "number",
-          "minimum": 0.0001
-        },
         "BeltAboveHips": {
-          "description": "Belt height above the hips bone (m); skirt sway grows belt to hem. Default 0.025.",
+          "description": "Height of the skirt belt above the hips (m).",
           "type": "number",
-          "minimum": 0
+          "minimum": 0,
+          "default": 0.025
+        },
+        "gravity": {
+          "description": "Downward acceleration (m/s²) for NeDO cloth.",
+          "type": "number",
+          "minimum": 0,
+          "default": 9.81
         },
         "SkirtDrag": {
-          "title": "Hips velocity to skirt offset gain (s)",
+          "description": "Skirt drag from animated vertex velocity (1/s). Only valid with WindMode gain.",
           "type": "number",
           "minimum": 0,
-          "description": "Gain (s) from the hips velocity (m/s) to the skirt spring offset (m); WindMode gain only, see WindMode."
+          "default": 0.04
         },
         "SkirtWindDrag": {
-          "title": "Wind to skirt offset gain (s)",
+          "description": "Skirt wind drag coefficient (1/s).",
           "type": "number",
           "minimum": 0,
-          "description": "Gain (s) from wind to the skirt spring offset (m); with WindMode relative_air also from the hips velocity."
+          "default": 0.09
         },
         "SleeveWindDrag": {
-          "title": "Wind to sleeve offset gain (s)",
+          "description": "Sleeve wind drag coefficient (1/s).",
           "type": "number",
           "minimum": 0,
-          "description": "Gain (s) from wind to each sleeve spring offset (m); with WindMode relative_air also from the sleeve point velocity."
+          "default": 0.04
         },
         "WindMode": {
           "enum": ["gain", "relative_air"],
           "default": "gain",
-          "description": "How wind and body motion set the cloth spring offsets (m) every 120 Hz step. Skirt v: hips velocity (m/s, capped at 25, v.y halved); sleeve v: velocity of the point 65% from forearm to hand (m/s, capped at 25). gain: skirt wind x SkirtWindDrag - v x SkirtDrag, sleeve wind x SleeveWindDrag. relative_air: wind is the air velocity (m/s); skirt (wind - v) x SkirtWindDrag, sleeve (wind - v) x SleeveWindDrag; SkirtDrag is not read and giving it is an error."
-        },
-        "SleeveSag": {
-          "description": "Sleeve droop (m) pulled down across the forearm. Default 0.07.",
-          "type": "number",
-          "minimum": 0
-        },
-        "YawRateMax": {
-          "title": "Hips yaw-rate cap (rad/s) driving the twist",
-          "type": "number",
-          "minimum": 0,
-          "description": "Largest hips yaw rate (rad/s) that drives the twist spring; a faster turn drives it at YawRateMax (bake_physics counts the steps in guards.yaw_rate_capped_steps)."
+          "description": "Wind and animated vertex velocity v are in m/s. In gain mode, skirt acceleration is wind × SkirtWindDrag − v × SkirtDrag. Sleeves use wind × SleeveWindDrag. In relative_air mode each uses (wind − v) × its wind drag coefficient. Omit SkirtDrag in relative_air mode."
         }
       },
       "required": [
         "material"
       ],
+      "not": {
+        "required": ["WindMode", "SkirtDrag"],
+        "properties": { "WindMode": { "const": "relative_air" } }
+      },
       "additionalProperties": false
     },
     "marker": {
@@ -2608,7 +2556,7 @@
         },
         "texture_max": {
           "title": "Max decoded texture side, px; larger downsized",
-          "description": "Longest side in px each decoded texture image keeps (glTF images, material_overrides texture files and, in shot, VFX textures); a larger image is resized, aspect kept, so its longer side equals texture_max. Default 512; 8192 keeps every image whose longer side is at most 8192 px. Each resize of a PNG or JPEG source is listed once in the response adjusted array (field texture_max, why texture_downsized). Decoding reserves texture_max x texture_max x 4 B per image from the texture memory budget (--mem-mb).",
+          "description": "Maximum retained texture side in px. Omit to preserve source dimensions for glTF, material and VFX images. Explicit limits resize only larger textures, keeping aspect. Decoding must fit --mem-mb. See adjusted for texture_downsized.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -4106,7 +4054,7 @@
           "$ref": "#/$defs/solver_6dof"
         },
         "bake_physics": {
-          "description": "Bake spring-chain and cloth secondary motion into the clip.",
+          "description": "Bake spring chains and NeDO cloth motion to bone keyframes. Cloth requires skirt or sleeve bones for the bake.",
           "type": "object",
           "properties": {
             "spring_chains": {
@@ -4117,7 +4065,7 @@
               }
             },
             "cloth_sway": {
-              "title": "Skirt/sleeve cloth sway; overflow sizes refused",
+              "title": "NeDO cloth simulation by material",
               "$ref": "#/$defs/cloth_sway"
             },
             "wind": {
@@ -4366,10 +4314,11 @@
         },
         "physics_baked": {
           "type": "object",
-          "description": "bake_physics report. guards counts each place a fixed limit replaced the spring result (displacement and anchor-speed caps, YawRateMax, MaxBendDeg, the 45 deg cloth bone turn, anchor resets, non-finite states); non-finite states and anchor resets also add a line to warnings.",
+          "description": "bake_physics report. guards counts spring-chain limits, anchor resets, non-finite states and cloth bone rotation limits. Non-finite states and anchor resets also add a line to warnings.",
           "properties": {
             "spring_bones": { "type": "integer", "minimum": 0 },
             "cloth_bones": { "type": "integer", "minimum": 0 },
+            "cloth_backend": { "enum": ["nedo", null], "description": "NeDO simulation when cloth_sway is active, otherwise null." },
             "ticks_120hz": { "type": "integer", "minimum": 0 },
             "warmup_s": { "type": "number", "minimum": 0 },
             "stable": { "type": "boolean", "description": "No chain link hit a non-finite spring state (false adds a bake_physics line to warnings)." },
@@ -4377,13 +4326,11 @@
             "guards": {
               "type": "object",
               "properties": {
-                "capped_steps": { "type": "integer", "minimum": 0, "description": "120 Hz steps on which a spring sat at its displacement cap (chain link LeafLen x (1.8 + 0.4 per link), cloth 2x its max)." },
-                "speed_capped_steps": { "type": "integer", "minimum": 0, "description": "Steps on which an anchor moved faster than the 18 m/s (chain) or 25 m/s (cloth) the springs are driven at." },
+                "capped_steps": { "type": "integer", "minimum": 0, "description": "120 Hz steps on which a chain spring reached its displacement cap (LeafLen x (1.8 + 0.4 per link))." },
+                "speed_capped_steps": { "type": "integer", "minimum": 0, "description": "Steps on which a chain anchor moved faster than the 18 m/s spring speed limit." },
                 "reset_steps": { "type": "integer", "minimum": 0, "description": "Steps on which an anchor jumped more than 3 m (a cut or teleport), so its springs restarted at rest; warnings names the frames." },
                 "nonfinite_bone_frames": { "type": "integer", "minimum": 0, "description": "Chain bone frames skipped for a non-finite spring state; they keep their animated pose." },
-                "yaw_rate_capped_steps": { "type": "integer", "minimum": 0, "description": "120 Hz steps on which the cloth hips turned faster than cloth_sway.YawRateMax, so the twist spring was driven at YawRateMax." },
                 "bend_capped_bone_frames": { "type": "integer", "minimum": 0, "description": "Chain bone frames whose spring turn was held at the chain's MaxBendDeg." },
-                "cloth_nonfinite_steps": { "type": "integer", "minimum": 0, "description": "120 Hz steps on which a cloth spring state became non-finite (a gain such as SkirtHz past f64 range), so that spring restarted at rest." },
                 "cloth_clamped_bone_frames": { "type": "integer", "minimum": 0, "description": "Cloth bone frames whose turn was held at 45 deg." }
               }
             }
@@ -4598,6 +4545,7 @@
         "frames": {
           "description": "Video frame indices to tile, increasing. Default 12 evenly spaced frames.",
           "type": "array",
+          "minItems": 1,
           "items": {
             "type": "integer",
             "minimum": 0
@@ -4606,14 +4554,13 @@
         "columns": {
           "description": "Tiles per sheet row; default 4, capped at frame count.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 1
         },
         "size": {
           "title": "Square tile side per frame, px",
-          "description": "Side in px of each square tile (the video is scaled and letterboxed into size x size), 32..=1024, default 192.",
+          "description": "Side in px of each square tile (the video is scaled and letterboxed into size x size), minimum 32 subject to working memory and PNG dimensions, default 192.",
           "type": "integer",
-          "minimum": 0,
-          "maximum": 1024
+          "minimum": 32
         },
         "output_json": {
           "description": "Also save the result JSON to this path (not inside a batch).",
@@ -4646,6 +4593,7 @@
           "minimum": 0
         },
         "motion_peaks": {
+          "description": "RGB mean absolute change peaks above 0.1, separated by at least 0.10 s, strongest first.",
           "type": "array"
         }
       },
@@ -4712,21 +4660,21 @@
         "frames": {
           "description": "Video frame indices to tile, increasing. Omit = 12 evenly spaced frames.",
           "type": "array",
+          "minItems": 1,
           "items": {
             "type": "integer",
             "minimum": 0
           }
         },
         "columns": {
-          "description": "Tiles per contact-sheet row (1..16); default 4.",
+          "description": "Tiles per contact-sheet row; default 4.",
           "type": "integer",
-          "minimum": 0
+          "minimum": 1
         },
         "size": {
-          "description": "Side in px of each square tile, 32..=1024, default 192.",
+          "description": "Square tile side in pixels, minimum 32, default 192. Subject to working memory and PNG dimensions.",
           "type": "integer",
-          "minimum": 0,
-          "maximum": 1024
+          "minimum": 32
         },
         "output_json": {
           "description": "Also save the result JSON to this path (not inside a batch).",
@@ -4782,6 +4730,7 @@
           "minimum": 0
         },
         "motion_peaks": {
+          "description": "RGB mean absolute change peaks above 0.1, separated by at least 0.10 s, strongest first.",
           "type": "array"
         }
       },
@@ -4911,7 +4860,7 @@
           "$ref": "#/$defs/film_outline"
         },
         "aerial_fog": {
-          "description": "Distance haze blending near, mid and far colours by camera depth. true = defaults (4, 18, 65 m).",
+          "description": "Distance haze blending near, mid and far colours by camera depth. True fits the range to the view.",
           "$ref": "#/$defs/film_aerial_fog"
         },
         "god_rays": {
@@ -5294,7 +5243,7 @@
         },
         "texture_max": {
           "title": "Max decoded texture side px; larger downscaled",
-          "description": "Longest side in px each decoded texture image keeps (glTF images, material_overrides texture files and, in shot, VFX textures); a larger image is resized, aspect kept, so its longer side equals texture_max. Default 512; 8192 keeps every image whose longer side is at most 8192 px. Each resize of a PNG or JPEG source is listed once in the response adjusted array (field texture_max, why texture_downsized). Decoding reserves texture_max x texture_max x 4 B per image from the texture memory budget (--mem-mb).",
+          "description": "Maximum retained texture side in px. Omit to preserve source dimensions for glTF, material and VFX images. Explicit limits resize only larger textures, keeping aspect. Decoding must fit --mem-mb. See adjusted for texture_downsized.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -5674,7 +5623,7 @@
         },
         "texture_max": {
           "title": "Max decoded texture side, px; larger downsized",
-          "description": "Longest side in px each decoded texture image keeps (glTF images, material_overrides texture files and, in shot, VFX textures); a larger image is resized, aspect kept, so its longer side equals texture_max. Default 512; 8192 keeps every image whose longer side is at most 8192 px. Each resize of a PNG or JPEG source is listed once in the response adjusted array (field texture_max, why texture_downsized). Decoding reserves texture_max x texture_max x 4 B per image from the texture memory budget (--mem-mb).",
+          "description": "Maximum retained texture side in px. Omit to preserve source dimensions for glTF, material and VFX images. Explicit limits resize only larger textures, keeping aspect. Decoding must fit --mem-mb. See adjusted for texture_downsized.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -6489,13 +6438,13 @@
           "const": "score"
         },
         "output_mode": {
-          "title": "gate: <=1800 B PASS/FAIL/WARN failure list",
+          "title": "gate: PASS/FAIL/WARN failure list",
           "type": "string",
           "enum": [
             "advisory",
             "gate"
           ],
-          "description": "gate: <=1800 B {status PASS|FAIL|WARN, frames_checked, failures[{code, metric, target|pair, frames \"12-18,24\", peak_frame, max_val, focus_pos, fix?}], omitted_count}. fix is an advisory hint: mesh_penetration_cm {move, escape_vector_cm:[dx,dy,dz]}; grip {snap_vector_cm:[dx,dy,dz]} or {palm_clearance_cm_delta}."
+          "description": "gate: {status PASS|FAIL|WARN, frames_checked, failures[{code, metric, target|pair, frames \"12-18,24\", peak_frame, max_val, focus_pos, fix?}], omitted_count}. fix is an advisory hint: mesh_penetration_cm {move, escape_vector_cm:[dx,dy,dz]}; grip {snap_vector_cm:[dx,dy,dz]} or {palm_clearance_cm_delta}."
         },
         "max_issues": {
           "description": "Most issue rows the reply lists.",
@@ -6766,7 +6715,7 @@
         },
         "size": {
           "title": "Framing-QA frame width/height default, px",
-          "description": "Framing-QA frame width and height default in px, 1..=8192, default 512 (read only with framing_qa, camera or camera_keys).",
+          "description": "Framing-QA frame width and height default in px, positive, default 512 (read only with framing_qa, camera or camera_keys).",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -7007,15 +6956,13 @@
           "description": "Max crops rendered, most severe issues first.",
           "type": "integer",
           "minimum": 1,
-          "maximum": 8,
           "default": 3
         },
         "anomaly_crop_size": {
           "title": "Anomaly crop PNG side, px",
-          "description": "Side in px of each anomaly crop PNG (render_anomaly_crops), default 384, clamped to 128..1024.",
+          "description": "Side in px of each anomaly crop PNG (render_anomaly_crops), default 384, minimum 128 subject to image and memory checks.",
           "type": "integer",
           "minimum": 128,
-          "maximum": 1024,
           "default": 384
         },
         "marks": {
@@ -7511,13 +7458,12 @@
           "type": "string"
         },
         "clips": {
-          "description": "Reference take first, then 1..15 takes compared against it.",
+          "description": "Reference take first, then one or more takes compared against it.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/take"
           },
-          "minItems": 2,
-          "maxItems": 16
+          "minItems": 2
         },
         "fps": {
           "description": "Sampling rate for the comparison; default 30.",
@@ -7795,7 +7741,7 @@
           "type": "boolean"
         },
         "detection_pass": {
-          "description": "NPZ detection pass to read, by index; default 0.",
+          "description": "NPZ pass index. Omit to evaluate all passes subject to combination costs.",
           "type": "integer",
           "minimum": 0
         },
@@ -8435,6 +8381,10 @@
                 "description": "Action version; second folder level; name/version pair is unique.",
                 "type": "string"
               },
+              "reuse_from": {
+                "description": "Optional earlier version of this action. Copy verified, unchanged single-file shot, sound, edit and clip-edit steps by id into the new version. Changed inputs or missing products run normally.",
+                "type": "string"
+              },
               "steps": {
                 "description": "Op jobs run in dependency order; later steps cite earlier as @id.",
                 "type": "array",
@@ -8907,8 +8857,7 @@
           "title": "Most joints the rig QA tests",
           "type": "integer",
           "minimum": 1,
-          "default": 14,
-          "description": "Most joints the rig QA tests, in node order: skinned joints with a skinned child or a major limb/spine/head name, twist/roll/toe excluded."
+          "description": "Omit to test all eligible joints. If none qualify, test skinned joints subject to the same option."
         },
         "thresholds": {
           "type": "object",
@@ -9095,7 +9044,7 @@
         },
         "preview_size": {
           "type": "number",
-          "description": "Quad preview canvas size in pixels (384..1536, default 768)."
+          "description": "Even preview canvas size in pixels, minimum 384, default 768. Subject to working memory."
         },
         "edge_wear": {
           "title": "Edge wear baked into the output GLB: strength 0..1 or an edge_wear object",
@@ -9146,9 +9095,9 @@
           "description": "Alias for edge_wear strength (0..1)."
         },
         "wear_size": {
-          "title": "Edge wear bake texture side, px (128..2048, default 512)",
+          "title": "Edge wear bake texture side, px (minimum 128 subject to bake memory checks, default 512)",
           "type": "number",
-          "description": "Texture resolution in pixels for one-shot edge_wear bake (128..2048, default 512)."
+          "description": "Texture resolution in pixels for one-shot edge_wear bake (minimum 128 subject to bake memory checks, default 512)."
         },
         "shot": {
           "type": "string",
@@ -9261,7 +9210,7 @@
         },
         "parts": {
           "title": "Declarative parts by name (optional with script_file or script)",
-          "description": "Declarative JSON parts mode (optional when script_file or script is used): an object keyed by part name, or an array of parts named by name/id.",
+          "description": "Declarative JSON parts mode (optional when script_file or script is used): an object keyed by part name, or an array of parts named by name/id. extrude2d: {layer,depth,canvas_h?,resolution?:>=16,time_s?} turns a square UI alpha mask into a solid. tube: {path,r,avoid?:[[minXYZ,maxXYZ],...],clearance?} routes around obstacle boxes within the routing work budget inflated by radius and clearance.",
           "oneOf": [
             {
               "type": "object",
@@ -9621,27 +9570,33 @@
     "film_fog": {
       "type": "object",
       "properties": {
+        "mode": {
+          "description": "ramp requires start and end. exp2 uses 1 - exp(-(density * distance)^2) for a clear foreground and a hazy distance.",
+          "type": "string",
+          "enum": ["ramp", "exp2"],
+          "default": "ramp"
+        },
         "color": {
           "$ref": "#/$defs/color_srgb255"
         },
         "start": {
-          "description": "View-axis depth (m) where fog begins.",
+          "description": "View-axis depth (m) where fog begins. Required for ramp, default 0 for exp2.",
           "type": "number"
         },
         "end": {
-          "description": "View-axis depth (m) where the fog ramp is full; must exceed start.",
+          "description": "View-axis depth (m) where the ramp is full or exp2 distance is capped. Must exceed start. Required for ramp, default 1000000 for exp2.",
           "type": "number"
         },
         "density": {
           "type": "number",
           "minimum": 0,
           "maximum": 8,
-          "description": "Flat fog: shape of the start..end ramp (0 = linear). With height: extinction per metre at base_y, default 3/(end - start)."
+          "description": "exp2: inverse metres, default 0.017. Flat ramp: shape of the start..end ramp (0 = linear). Ramp with height: extinction per metre at base_y, default 3/(end - start)."
         },
         "height": {
           "title": "Height layer: thick below base_y, thin above",
           "type": "object",
-          "description": "Height layer: tau = density x depth x (e^-h(eye) - e^-h(p)) / (h(p) - h(eye)) (e^-h when equal), h(y) = max((y - base_y) / falloff_m, -40), p the fogged point; fog = ramp(start, end) x (1 - e^-tau). Thick below base_y, thin above.",
+          "description": "Height layer for ramp mode: tau = density x depth x (e^-h(eye) - e^-h(p)) / (h(p) - h(eye)) (e^-h when equal), h(y) = max((y - base_y) / falloff_m, -40), p the fogged point; fog = ramp(start, end) x (1 - e^-tau). Thick below base_y, thin above.",
           "properties": {
             "base_y": {
               "type": "number",
@@ -9684,11 +9639,9 @@
           "additionalProperties": false
         }
       },
-      "required": [
-        "color",
-        "start",
-        "end"
-      ],
+      "required": ["color"],
+      "if": {"properties": {"mode": {"const": "ramp"}}},
+      "then": {"required": ["start", "end"]},
       "additionalProperties": false
     },
     "film_bloom": {
@@ -9810,6 +9763,398 @@
       "description": "Render a scene to an image, image sequence or video: actors, camera, lights, look, VFX, UI, 6-DOF physics.",
       "type": "object",
       "properties": {
+        "physical_material": {"$ref": "#/$defs/physical_material"},
+        "applied": {"type":"boolean","title":"Resolve settings + limits","description":"Opt in to result.applied (dry run: result.preview.applied). Resolved controls and ranges, not pixel measurements."},
+        "direct": {
+          "type": "object",
+          "title": "Motion, physics and optics",
+          "properties": {
+            "lut": {
+              "type": "string",
+              "title": "3D .cube grading after chapters and before UI",
+              "description": "Local RGB .cube file, red fastest, resolution 2..65. Trilinear display RGB lookup."
+            },
+            "lips": {
+              "type": "object",
+              "title": "Audio amplitude and timed viseme morphs",
+              "properties": {
+                "actor": {
+                  "type": "integer",
+                  "title": "Actor index, default 0",
+                  "description": "Actor index. A top-level model is 0, followed by actors in order.",
+                  "minimum": 0
+                },
+                "node": {
+                  "type": "string",
+                  "title": "Mesh node name"
+                },
+                "open": {
+                  "type": "integer",
+                  "title": "Jaw-open morph target index",
+                  "minimum": 0
+                },
+                "audio": {
+                  "type": "string",
+                  "title": "Local mono or mixed speech audio"
+                },
+                "t0": {
+                  "type": "number",
+                  "title": "Audio offset in actor seconds",
+                  "minimum": 0
+                },
+                "gain": {
+                  "type": "number",
+                  "title": "Opening multiplier",
+                  "minimum": 0,
+                  "maximum": 10
+                },
+                "visemes": {
+                  "type": "array",
+                  "title": "Timed viseme morphs, seconds relative to audio start",
+                  "items": {
+                    "type": "object",
+                    "title": "Mouth pose",
+                    "properties": {
+                      "target": {
+                        "type": "integer",
+                        "title": "Mesh morph target index",
+                        "minimum": 0
+                      },
+                      "t0": {
+                        "type": "number",
+                        "title": "Start, s",
+                        "minimum": 0
+                      },
+                      "t1": {
+                        "type": "number",
+                        "title": "End, s",
+                        "exclusiveMinimum": 0
+                      },
+                      "weight": {
+                        "type": "number",
+                        "title": "Peak weight",
+                        "minimum": 0,
+                        "maximum": 1
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "target",
+                      "t0",
+                      "t1"
+                    ]
+                  },
+                  "maxItems": 65536
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "node",
+                "audio",
+                "open"
+              ]
+            },
+            "motion": {
+              "type": "array",
+              "title": "World-space part animations in actor time",
+              "items": {
+                "type": "object",
+                "title": "Actor move",
+                "properties": {
+                  "kind": {
+                    "title": "Disassemble, reassemble, translate, spin, attract or seat",
+                    "enum": [
+                      "explode",
+                      "assemble",
+                      "move",
+                      "magnet",
+                      "snap",
+                      "rotate"
+                    ]
+                  },
+                  "target": {
+                    "type":"integer","minimum":0,"title":"Target actor index for magnet or snap",
+                    "description":"Static rest bounds. Magnet aligns centres. Snap aligns face centres, from the target toward the moving part."
+                  },
+                  "face": {
+                    "enum":["+X","-X","+Y","-Y","+Z","-Z"],
+                    "title":"Target face for snap, default nearest axis"
+                  },
+                  "avoid": {
+                    "type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
+                    "items":{"type":"integer","minimum":0,"title":"Obstacle actor index"},
+                    "title":"Move around static actor boxes",
+                    "description":"Move, snap or magnet with rest bounds. Constant distance along a corner path before easing. Only a first translation is supported."
+                  },
+                  "clearance_m":{"type":"number","minimum":0,"title":"Gap in metres for snap and obstacle avoidance"},
+                  "actors": {
+                    "type": "array",
+                    "title": "Actor indices in stagger order, default all",
+                    "items": {
+                      "type": "integer",
+                      "title": "Actor index",
+                      "minimum": 0
+                    },
+                    "minItems": 1,
+                    "uniqueItems": true
+                  },
+                  "t0": {
+                    "type": "number",
+                    "title": "Start in seconds, default 0",
+                    "minimum": 0
+                  },
+                  "t1": {
+                    "type": "number",
+                    "title": "End in seconds for first actor",
+                    "exclusiveMinimum": 0
+                  },
+                  "stagger_s": {
+                    "type": "number",
+                    "title": "Delay per actor",
+                    "minimum": 0
+                  },
+                  "by": {
+                    "type": "array",
+                    "title": "Translation in metres, or XYZ degrees for rotation",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "center": {
+                    "type": "array",
+                    "title": "Explosion centre, magnet goal or rotation pivot, world metres",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  },
+                  "distance_m": {
+                    "type": "number",
+                    "title": "Radial travel if by omitted, default 1 m",
+                    "minimum": 0
+                  },
+                  "ease": {
+                    "$ref": "#/$defs/curve",
+                    "title": "Timing curve, default linear"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "t1"
+                ]
+              },
+              "maxItems": 512,
+              "minItems": 1
+            },
+            "camera": {
+              "title": "Photographic calibration",
+              "oneOf": [{"type":"boolean"}, {
+                "type": "object",
+                "properties": {
+                  "exposure": {"type":"boolean","title":"Link ISO, aperture and shutter to gain, default true"},
+                  "motion_blur": {"type":"boolean","title":"Link shutter angle to blur, default true"},
+                  "dof": {"type": "boolean", "title": "Thin-lens blur, default false", "description": "Uses sensor height, vertical FOV, f-number and per-frame focus. Radius limited by renderer. Incompatible with coverage, ortho and explicit dof.aperture."},
+                  "iso": {
+                    "type": "number",
+                    "title": "Sensitivity, default 100",
+                    "exclusiveMinimum": 0
+                  },
+                  "f_number": {
+                    "type": "number",
+                    "title": "Exposure f-number, default 4",
+                    "exclusiveMinimum": 0
+                  },
+                  "shutter_deg": {
+                    "type": "number",
+                    "title": "Shutter angle, also sets motion blur, default 180",
+                    "exclusiveMinimum": 0,
+                    "maximum": 360
+                  },
+                  "reference_ev100": {
+                    "type": "number",
+                    "title": "EV100 for gain 1, default 10"
+                  },
+                  "focal_mm": {
+                    "type": "number",
+                    "title": "Focal length for vertical FOV",
+                    "exclusiveMinimum": 0
+                  },
+                  "sensor_h_mm": {
+                    "type": "number",
+                    "title": "Sensor height, default 24 mm",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "additionalProperties": false
+              }]
+            },
+            "physics": {
+              "title": "Gravity and contacts. Default mass and collisions use AABB bounds; sphere_radius_m for solid spheres",
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "object",
+                  "title": "World Y-up, metres and seconds",
+                  "properties": {
+                    "actors": {
+                      "type": "array",
+                      "title": "Actor indices in stagger order, default all",
+                      "items": {
+                        "type": "integer",
+                        "title": "Actor index",
+                        "minimum": 0
+                      },
+                      "minItems": 1,
+                      "uniqueItems": true
+                    },
+                    "gravity": {
+                      "title": "m/s^2, true/default [0,-9.81,0], false zero",
+                      "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/shot_vector"}]
+                    },
+                    "floor": {
+                      "type": "boolean",
+                      "title": "Ground contacts at floor_y, default true. Independent of visible floor."
+                    },
+                    "contacts": {
+                      "type": "boolean",
+                      "title": "Actor and static box contacts, default true. Independent of floor.",
+                      "description": "False bypasses actor collisions and static boxes. Particle cohesion and viscosity remain independent."
+                    },
+                    "floor_y": {
+                      "type": "number",
+                      "title": "Ground level, default 0 m"
+                    },
+                    "velocity": {
+                      "type": "array",
+                      "title": "Initial velocity, m/s",
+                      "description": "Initial world-space velocity in m/s.",
+                      "items": {
+                        "type": "number"
+                      },
+                      "minItems": 3,
+                      "maxItems": 3
+                    },
+                    "restitution": {
+                      "title": "Bounce, true/default material or 0.35, false zero",
+                      "oneOf": [{"type":"boolean"}, {"type":"number","minimum":0,"maximum":1}]
+                    },
+                    "friction": {
+                      "title": "Friction, true/default material or 0.2, false zero",
+                      "oneOf": [{"type":"boolean"}, {"type":"number","minimum":0,"maximum":1}]
+                    },
+                    "density": {
+                      "type": "number",
+                      "title": "Density kg/m3, default material or 1000",
+                      "exclusiveMinimum": 0
+                    },
+                    "substeps": {
+                      "type": "integer",
+                      "title": "Substeps per frame, default 4",
+                      "description": "Discrete contacts. For fast motion, compare applied.physics.max_step_m with the body and obstacle dimensions. More substeps reduce travel per test. Tracks, contact states and impact logs must fit the working-memory budget.",
+                      "minimum": 1,
+                      "maximum": 4096
+                    },
+                    "sphere_radius_m": {
+                      "type": "number",
+                      "title": "Solid sphere radius in metres for every selected actor, mass = density × 4πr³/3. No fluid forces or rotation. Excludes liquid_radius_m.",
+                      "exclusiveMinimum": 0
+                    },
+                    "sweep_static": {
+                      "type": "boolean",
+                      "title": "Continuous solid sphere vs fixed boxes and floor, default false. Requires sphere_radius_m.",
+                      "description": "Tests the straight path after each velocity update and advances the remaining time after impact. Dynamic pairs stay discrete. Up to 8 static hits per body per substep."
+                    },
+                    "liquid_radius_m": {
+                      "type": "number",
+                      "title": "Enable 3D fluid particles with this radius",
+                      "exclusiveMinimum": 0
+                    },
+                    "cohesion": {
+                      "type": "number",
+                      "title": "Particle cohesion, default 0.12",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "viscosity": {
+                      "type": "number",
+                      "title": "Particle velocity smoothing, default 0.08",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "surfaces": {
+                      "type": "array",
+                      "title": "Contact material per selected actor in order",
+                      "items": {
+                        "title": "Contact material",
+                        "enum": [
+                          "metal",
+                          "wood",
+                          "stone",
+                          "glass"
+                        ]
+                      },
+                      "minItems": 1
+                    },
+                    "colliders": {
+                      "title": "Static collision boxes, not rendered",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "title": "World AABB in metres, other=collider:index",
+                        "properties": {
+                          "min": {"$ref": "#/$defs/shot_vector", "description": "Minimum corner, world metres."},
+                          "max": {"$ref": "#/$defs/shot_vector", "description": "Maximum corner, world metres. Each coordinate must exceed min."},
+                          "surface": {"title":"Impact sound surface, default stone","enum":["metal","wood","stone","glass"]}
+                        },
+                        "required": ["min", "max"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "floor_surface": {
+                      "title": "Contact material",
+                      "enum": [
+                        "metal",
+                        "wood",
+                        "stone",
+                        "glass"
+                      ]
+                    },
+                    "event": {
+                      "type": "string",
+                      "title": "Collision trigger name for events_out, default impact",
+                      "minLength": 1
+                    },
+                    "min_speed": {
+                      "type": "number",
+                      "title": "Minimum impact speed to emit, default 0.1 m/s",
+                      "description": "Minimum relative normal speed in m/s to emit an impact event.",
+                      "minimum": 0
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "compact": {
+          "type": "boolean",
+          "title": "UI extrema with frame numbers",
+          "description": "Summarize sampled UI tables. With facts_out, use tool facts to query details without rendering."
+        },
+        "facts_out": {
+          "type": "string",
+          "minLength": 1,
+          "title": "Frame measurements JSON path",
+          "description": "Full UI report, pixel_changes (final RGB8 before encoding) and shader_objects for ff_tag or ff_trace. No file on dry run. tool facts FILE [table [first:last [id]]] [--diff OLD]."
+        },
         "auto": {
           "$ref": "#/$defs/shot_auto"
         },
@@ -9920,7 +10265,7 @@
         },
         "pbr": {
           "type": "boolean",
-          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set. tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
+          "description": "Shading path. true: linear HDR PBR shading with image-based reflections (tonemapped when tonemap is true); false: legacy display-referred shading. Absent: true when lighting is not legacy (quality balanced/high default it to studio), tonemap is true, exposure is set, or any of look_preset, tonemap_mode, color_balance, material_overrides, point_lights, spot_lights, contact_shadows true, planar_reflection, hdri, ssr, ssgi, bloom, outline, atmosphere, lens, grain, vignette, aerial_fog, god_rays, terrain, instances, cel_ramp, ink_wash, rim_light, sss_wrap, default_lights false or light_keys with point_lights/spot_lights is set. tonemap, when absent, is on when pbr is on and lighting is not legacy or one of the listed fields is set. false next to tonemap true, exposure or one of the listed fields is an error."
         },
         "ssaa": {
           "description": "Supersampling: 2 renders at twice width and height, then downsamples.",
@@ -9951,6 +10296,41 @@
           "maximum": 3,
           "description": "SSAO darkening, default 1, 0 = off; w, h = frame size in px, r = tap radius in px, each tap compares the pixel's normal with its 3D offset to a neighbour (len, depth in px via the focal length; facing = cosine). Exactly 1 (|ao_strength - 1| < 1e-6): 8 fixed taps at r = clamp(0.013 x min(w, h), 2, 16), visibility -= 0.085 x max(facing - 0.12, 0) x max(1 - len / 4r, 0) each, no floor. Any other value: 12 taps, 6 at clamp(0.008 x min(w, h), 2, 10) and 6 at clamp(0.026 x min(w, h), 5, 34), rotated per pixel by interleaved gradient noise, visibility -= 0.055 x ao_strength x max(facing - 0.10, 0) x max(1 - len / 4r, 0) each, then clamped to 0.14..=1. Same on CPU and GPU."
         },
+        "planar_reflection": {
+          "title": "Horizontal mirror for GPU PBR surfaces",
+          "description": "Render one reflected camera view in linear HDR. Use on an opaque horizontal PBR road, floor or water surface at world Y. true uses defaults, false disables. The pass adds draw and texture cost. See roughness_cutoff and tolerance.",
+          "oneOf": [
+            {"type": "boolean"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "y": {"type": "number", "minimum": -3.4028234663852886e38, "maximum": 3.4028234663852886e38, "default": 0, "description": "Reflecting plane height, world metres."},
+                "strength": {"type": "number", "minimum": 0, "maximum": 4, "default": 1, "description": "Reflected radiance gain, zero disables the pass."},
+                "scale": {"type": "number", "minimum": 0.125, "maximum": 1, "default": 0.5, "description": "Resolution multiplier for each reflection axis."},
+                "antialias": {"type": "boolean", "default": false, "description": "Filter wet surfaces at output pixel scale to reduce motion sparkle."},
+                "stretch": {"type": "number", "minimum": 0, "maximum": 4, "default": 0, "description": "Vertical spread of reflected highlights on wet surfaces. Try 1 for wet streets, 0 for a mirror."},
+                "wet_film": {"type": "boolean", "default": false, "description": "Keep the reflection centred on the horizontal water plane independently of substrate colour and bumps. Roughness controls blur. Darken diffuse light on wet surfaces. Combine with antialias, stretch 1 and roughness_cutoff 0.8."},
+                "roughness_cutoff": {"type": "number", "minimum": 0.01, "maximum": 1, "default": 0.65, "description": "Surfaces rougher than this no longer receive the planar reflection."},
+                "tolerance": {"type": "number", "minimum": 0.00001, "maximum": 1, "default": 0.01, "description": "Allowed distance from the plane, world metres."}
+              }
+            }
+          ]
+        },
+        "hdri": {
+          "title": "Radiance HDR environment for GPU PBR",
+          "description": "Equirectangular lighting and reflections. Omit atmosphere. Set background false to keep a separate backdrop.",
+          "type": "object",
+          "required": ["path"],
+          "additionalProperties": false,
+          "properties": {
+            "path": {"type": "string", "minLength": 1, "description": "Radiance RGBE .hdr panorama file relative to this job."},
+            "rotation_deg": {"type": "number", "default": 0, "description": "Environment yaw around world Y in degrees."},
+            "intensity": {"type": "number", "minimum": 0, "maximum": 1000, "default": 1, "description": "Environment lighting gain."},
+            "background": {"type": "boolean", "default": true, "description": "Show the panorama where no geometry is visible."},
+            "background_intensity": {"type": "number", "minimum": 0, "maximum": 1000, "default": 1, "description": "Visible sky gain, independent of intensity."}
+          }
+        },
         "ssr": {
           "title": "Screen-space reflection strength",
           "oneOf": [
@@ -9978,25 +10358,24 @@
           "description": "Screen-space indirect light strength (true = 0.75, 0 = off): the gathered bounce x albedo x strength x 0.42 / max(hits, 3) is added, with a per-channel cap."
         },
         "chromatic_aberration": {
+          "title": "Fringe, true = 1, false = 0",
           "description": "Red/blue fringe toward frame edges; 0 = off. Shift in px = value x 1.4 x r^3 (r = 1 at the edge midpoint).",
-          "type": "number",
-          "minimum": 0,
-          "maximum": 5
+          "oneOf": [{"type":"boolean"}, {"type": "number", "minimum": 0, "maximum": 5}]
         },
         "sharpen": {
+          "title": "Sharpen, true = 0.5, false = 0",
           "description": "Luma sharpening of the final display frame; 0 = off. Adds (luma - 4-neighbour mean) x 0.85 x value, capped at 28/255.",
-          "type": "number",
-          "minimum": 0,
-          "maximum": 1
+          "oneOf": [{"type":"boolean"}, {"type": "number", "minimum": 0, "maximum": 1}]
         },
         "tonemap": {
+          "title": "HDR via tonemap_mode, false clips",
           "description": "Compress HDR to display range with tonemap_mode; false = clip. Omitted: on for PBR with non-legacy lighting; true forces the PBR path.",
           "type": "boolean"
         },
         "exposure": {
+          "title": "Gain, true = EV100, false = unity",
           "description": "Linear multiplier on rendered geometry before tonemap; 1 = unchanged. Forces the PBR path; light_keys exposure can key it.",
-          "type": "number",
-          "minimum": 0
+          "oneOf": [{"type":"boolean"}, {"type": "number", "minimum": 0}]
         },
         "floor": {
           "description": "Draw a ground plane at floor_y that receives shadows. Omitted: on when shadows are on and lighting is studio or dramatic.",
@@ -10016,14 +10395,14 @@
           "$ref": "#/$defs/film_background"
         },
         "fog": {
-          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_fog"}], "description": "object, or false to turn a look_preset's fog off"
+          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/film_fog"}], "description": "true = grey, 0..20 m; false blocks preset"
         },
         "outline": {
           "description": "Edge lines where depth or normal jumps; true = thin dark cel lines. Object mode ink gives wider, tapered, dry-brush strokes.",
           "$ref": "#/$defs/film_outline"
         },
         "aerial_fog": {
-          "description": "Depth haze toward near/mid/far colours, desaturating. Distances in m; true = warm near, cool far over 4..65 m.",
+          "description": "Depth haze. True or omitted distance fields fit one range per shot from median focus and projected scene extent. Any explicit distance selects metre-based controls. With applied:true see aerial_fog_range_m.",
           "$ref": "#/$defs/film_aerial_fog"
         },
         "god_rays": {
@@ -10049,37 +10428,72 @@
           "$ref": "#/$defs/npr_sss_wrap"
         },
         "bloom": {
+          "title": "Glow above threshold, false disables",
           "description": "Glow around pixels brighter than threshold; false = off. Omitted: on under quality high.",
           "$ref": "#/$defs/film_bloom"
         },
         "dof": {
-          "type": "object",
+          "title": "Focus blur, true = aperture 2",
           "description": "Depth-of-field blur by distance from the focus plane. Focus, first that applies: focus_distance; focus_actor/focus_bone; else the distance from the eye to camera.target (the auto-framing target without a camera, the follow_actor look point for a chase camera, 1 m for first_person). A camera.target placed only to aim (e.g. 1 m ahead) therefore focuses there and blurs a far subject away; to focus on the subject set focus_actor (its camera.subject_actor index). result.auto.dof_focus_m reports the focus used and its source; result.probe SUBJECT_DEFOCUSED flags a subject blurred past its own size.",
-          "properties": {
-            "focus_distance": {
-              "type": "number",
-              "exclusiveMinimum": 0,
-              "description": "Fixed focus distance from the eye, metres. Not with focus_actor/focus_bone."
+          "oneOf": [{"type":"boolean"}, {
+            "type": "object",
+            "properties": {
+              "focus_keys": {
+                "type": "array",
+                "title": "Rack focus by output frame, hold outside the track",
+                "description": "Interpolate depth in metres by outgoing ease, linear by default. Hold outside the keys.",
+                "items": {
+                  "type": "object",
+                  "title": "Focus key",
+                  "properties": {
+                    "frame": {
+                      "type": "integer",
+                      "title": "Absolute output frame",
+                      "minimum": 0
+                    },
+                    "m": {
+                      "type": "number",
+                      "title": "Focus plane depth in metres",
+                      "exclusiveMinimum": 0
+                    },
+                    "ease": {
+                      "$ref": "#/$defs/curve",
+                      "title": "Timing curve, default linear"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "frame",
+                    "m"
+                  ]
+                },
+                "minItems": 1
+              },
+              "focus_distance": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Fixed focus distance from the eye, metres. Not with focus_actor/focus_bone."
+              },
+              "aperture": {
+                "title": "Depth-of-field blur strength; 0 = none",
+                "type": "number",
+                "minimum": 0,
+                "description": "Blur strength (default 2, 0 = none): the blur radius in pixels grows with |depth - focus| / depth x aperture, up to a fixed cap (lens.dof_anamorphic shapes it into an oval)."
+              },
+              "focus_actor": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Focus every frame at this actor's depth: its origin, or focus_bone. Default 0 when only focus_bone is given."
+              },
+              "focus_bone": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Bone of focus_actor to focus on."
+              }
             },
-            "aperture": {
-              "title": "Depth-of-field blur strength; 0 = none",
-              "type": "number",
-              "minimum": 0,
-              "description": "Blur strength (default 2, 0 = none): the blur radius in pixels grows with |depth - focus| / depth x aperture, up to a fixed cap (lens.dof_anamorphic shapes it into an oval)."
-            },
-            "focus_actor": {
-              "type": "integer",
-              "minimum": 0,
-              "description": "Focus every frame at this actor's depth: its origin, or focus_bone. Default 0 when only focus_bone is given."
-            },
-            "focus_bone": {
-              "type": "string",
-              "minLength": 1,
-              "description": "Bone of focus_actor to focus on."
-            }
-          },
-          "required": [],
-          "additionalProperties": false
+            "required": [],
+            "additionalProperties": false
+          }]
         },
         "op": {
           "const": "shot"
@@ -10115,6 +10529,7 @@
           "minItems": 1
         },
         "camera": {
+          "title": "Eye, target, lens, preset and moves",
           "description": "Explicit camera: eye, target, lens, framing preset and moves. Omitted: auto orbit framing of the subject.",
           "type": "object",
           "properties": {
@@ -10549,7 +10964,7 @@
         },
         "size": {
           "title": "Default output width and height, px",
-          "description": "Default output width and height in px when width or height is omitted, default 512 (each 1..=8192, width x height <= 8388608).",
+          "description": "Default side in px for omitted width or height, 512. Positive dimensions must fit working memory (--mem-mb) and the selected backend.",
           "type": "integer",
           "minimum": 0
         },
@@ -10559,6 +10974,11 @@
           "type": "number",
           "minimum": 1,
           "exclusiveMaximum": 179
+        },
+        "encoding_profile": {
+          "enum": ["quality", "legacy"],
+          "default": "quality",
+          "description": "MP4 encoding settings. quality keeps the current video and AAC defaults. legacy requests the earlier video and AAC settings for compatibility."
         },
         "codec": {
           "title": "MP4 encoder; h264 (default) picks hardware or CPU",
@@ -10584,7 +11004,7 @@
         },
         "format": {
           "title": "mp4 video, or png_seq: a directory of <pass>_<frame>.png",
-          "description": "mp4 = one video; png_seq = a directory of <pass>_<frame>.png files. Ignored with frame (one PNG).",
+          "description": "mp4 = one video; png_seq = a directory of <pass>_<frame>.png files. Omit format when using frame for a single PNG.",
           "enum": [
             "mp4",
             "png_seq"
@@ -10630,7 +11050,7 @@
         },
         "texture_max": {
           "title": "Max side of each decoded texture, px",
-          "description": "Longest side in px each decoded texture image keeps (glTF images, material_overrides texture files and, in shot, VFX textures); a larger image is resized, aspect kept, so its longer side equals texture_max. Default 512; 8192 keeps every image whose longer side is at most 8192 px. Each resize of a PNG or JPEG source is listed once in the response adjusted array (field texture_max, why texture_downsized). Decoding reserves texture_max x texture_max x 4 B per image from the texture memory budget (--mem-mb).",
+          "description": "Maximum retained texture side in px. Omit to preserve source dimensions for glTF, material and VFX images. Explicit limits resize only larger textures, keeping aspect. Decoding must fit --mem-mb. See adjusted for texture_downsized.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -10830,24 +11250,23 @@
           "$ref": "#/$defs/film_color_balance"
         },
         "vignette": {
-          "title": "Darkened frame edges; false turns a look_preset's vignette off",
-          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_vignette"}], "description": "object, or false to turn a look_preset's vignette off"
+          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/film_vignette"}], "description": "true = strength 0.3; false blocks preset"
         },
         "grain": {
-          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_grain"}], "description": "object, or false to turn a look_preset's grain off"
+          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/film_grain"}], "description": "true = strength 0.02; false blocks preset"
         },
         "lens": {
-          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_lens"}], "description": "object, or false to turn a look_preset's lens off"
+          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/film_lens"}], "description": "true = 180 degree motion blur; false blocks preset"
         },
         "atmosphere": {
-          "oneOf": [{"enum": [false]}, {"$ref": "#/$defs/film_atmosphere"}], "description": "object, or false to turn a look_preset's atmosphere off"
+          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/film_atmosphere"}], "description": "true = default sky; false blocks preset"
         },
         "contact_shadows": {
           "description": "Depth-buffer rays toward the key light darken contact spots. Omitted: on under quality high when shadows are on.",
           "type": "boolean"
         },
         "point_lights": {
-          "description": "Omni lights at world points or riding a bone. Light falls to 0 at range (m); forces the PBR path.",
+          "description": "Omni lights at world points or riding a bone. Light falls to 0 at range (m). Forces PBR. For visible lamp halos, set glow on individual GPU point lights.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/point_light"
@@ -10985,21 +11404,17 @@
           }
         },
         "cloth_sway": {
-          "title": "Skirt and sleeve cloth springs on the body",
+          "title": "NeDO cloth simulation by material",
           "$ref": "#/$defs/cloth_sway"
         },
         "wind": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          },
-          "minItems": 3,
-          "maxItems": 3,
-          "description": "Wind, world axes, not turned by actor rotation. Read by the top-level model's spring_chains and cloth_sway (unit and formula: their WindMode; actors[] spring_chains and cloth_sway read only actors[].wind) and as every actor's default shell_dynamics wind."
+          "title": "Wind, true = [1,0,0], false = still",
+          "description": "Wind, world axes, not turned by actor rotation. Read by the top-level model's spring_chains and cloth_sway (unit and formula: their WindMode; actors[] spring_chains and cloth_sway read only actors[].wind) and as every actor's default shell_dynamics wind.",
+          "oneOf": [{"type":"boolean"}, {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}]
         },
         "shell_dynamics": {
-          "title": "Spring/wind motion of engine-ready shell layers",
-          "$ref": "#/$defs/shell_dynamics"
+          "title": "Shell inertia and wind",
+          "oneOf": [{"type":"boolean"}, {"$ref": "#/$defs/shell_dynamics"}]
         },
         "follow_actor": {
           "description": "Camera moves with this actor's motion. An index, or an object with bone, lag, axes or a spring chase offset.",
@@ -11533,13 +11948,14 @@
           "$ref": "#/$defs/ui"
         },
         "follow_damping_s": {
+          "title": "Exponential follow lag in s, 0 = rigid",
           "description": "Seconds of exponential lag as the camera follows the actor; 0 = rigid. Default 0.15; follow_actor.damping_s wins.",
           "type": "number",
           "minimum": 0
         },
         "volumetric_scale": {
           "title": "Resolution fraction for volumetric passes",
-          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default \"auto\" (0.5 at 1280x720 and above, else 1.0); set 1.0 to force full-res bypass.",
+          "description": "Native resolution (1.0) by default. Explicit 0.25..1 scales local-light scatter and opted-in GPU passes only. Explicit \"auto\" uses 0.5 at >=921600 pixels, else 1. Smaller targets use depth-aware bilateral upsampling.",
           "oneOf": [
             { "type": "number", "minimum": 0.25, "maximum": 1 },
             { "const": "auto" }
@@ -11767,7 +12183,7 @@
                 "title": "Simulation speed multiplier at this key",
                 "type": "number",
                 "minimum": 0,
-                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d steps one frame at most its max_frame_dt (default 1/15 s)."
+                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d follows the full clock unless max_frame_dt is set."
               },
               "curve": {
                 "description": "How scale moves to the next key. linear; hold/step keeps it; ease_* and smoothstep ease it. Default linear.",
@@ -12083,7 +12499,7 @@
         "trajectory_out": {
           "title": "JSON per-frame actor and camera trajectory",
           "type": "string",
-          "description": "JSON path; per-frame actor pos (world, m), rot_xyzw (quaternion [x,y,z,w]), scale (flight_6dof actors add flight: vel_mps, mass_kg, throttle 0..1, rcs weights +X,-X,+Y,-Y,+Z,-Z) and the camera as in camera_out (pos, target, up, rot_quat, fov_deg, shake_offset). Written while rendering, with passes: [], or alone with --dry-run."
+          "description": "JSON path; per-frame actor pos (world, m), rot_xyzw (quaternion [x,y,z,w]), scale (flight_6dof actors add flight: vel_mps, mass_kg, throttle 0..1, rcs weights +X,-X,+Y,-Y,+Z,-Z) and the camera as in camera_out (pos, target, up, rot_quat, fov_deg, shake_offset). Written while rendering, with passes: [], or alone with --dry-run. Repeated previews and renders can reuse a byte-identical trajectory without overwriting it."
         },
         "marks": {
           "$ref": "#/$defs/marks"
@@ -12258,8 +12674,11 @@
     "result_shot": {
       "type": "object",
       "properties": {
+        "trajectory_reused": {"type":"boolean","description":"True when an existing trajectory was verified byte for byte and left untouched."},
+        "applied": {"type":"object","description":"Resolved camera, effects, solver facts and method limits on request."},
+        "facts": { "$ref": "#/$defs/result_ui" },
         "physics_guards": { "type": "array", "description": "Per actor, only nonzero guard counts." },
-        "volumetric_scale": { "type": "number", "description": "Reported volumetric resolution scale." },
+        "volumetric_scale": { "type": "number", "description": "Selected scale for GPU passes that opt into reduced resolution. Other passes stay native." },
         "marks": {
           "$ref": "#/$defs/marks_report"
         },
@@ -12271,7 +12690,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Computed outcomes to act on: heavy cost entries, a solve that missed its target (ik_targets out of reach, flight_6dof target missed), a 6-DOF track below a body's surface, extension notes. A --dry-run with trajectory_out returns the solver ones in preview.warnings. Advice about input values goes to metrics.warnings."
+          "description": "Heavy cost, unreachable IK, missed flight target, subsurface 6-DOF or extension notes. Dry trajectory_out puts solve warnings in preview.warnings. Input advice uses metrics.warnings."
         },
         "flight_solve_ms": {
           "type": "number",
@@ -12342,7 +12761,7 @@
         },
         "coverage": {
           "type": "object",
-          "description": "With coverage, one row per cut. cols [cut,from,to,shot,on,side,lens_mm,f_stop,aperture,dist_m,look_x,ab_x]. Output seconds [from,to), DOF aperture, focus distance m. look_x projects on-actor head forward onto screen right (-1..1), ab_x = sign(xA-xB) at mid-cut. side_source request|facing|tie|cuts. eyeline_flips indexes consecutive single/ots cuts across actors without opposite look_x signs."
+          "description": "Per cut [from,to) output s. See cols for lens, DOF aperture, focus dist_m. Mid-cut look_x=head forward dot screen right (-1..1), ab_x=sign(xA-xB). side_source=request|facing|tie|cuts. eyeline_flips indexes consecutive single/ots across actors without opposite look_x signs."
         },
         "ik_report": {
           "$ref": "#/$defs/ik_report"
@@ -12453,7 +12872,7 @@
         },
         "auto": {
           "type": "object",
-          "description": "Values the shot derived instead of reading them from a field, so a field set for another reason (camera.target placed only to aim) does not change them unseen. Only the ones in use appear.",
+          "description": "Only derived values in use. Check for implicit changes from other fields such as camera.target.",
           "properties": {
             "dof_focus_m": {
               "$ref": "#/$defs/auto_value",
@@ -12461,7 +12880,7 @@
             },
             "depth_range_m": {
               "type": "object",
-              "description": "[near, far] view depth the depth AOV spans, also the ortho depth span and the extension passes' far: the actors' bounds sphere 1.5 radii either side of its center depth, widened by terrain or instances, near at least camera.near_clip. camera.target and the focus play no part. source: scene_bounds.",
+              "description": "Depth AOV/ortho [near,far], far for extensions. Actor depth +/-1.5 radii widened for terrain/instances, near >= camera.near_clip. Independent of target/focus. Source scene_bounds.",
               "properties": {
                 "value": {
                   "type": "array",
@@ -12494,11 +12913,11 @@
             },
             "shadow_far_m": {
               "$ref": "#/$defs/auto_value",
-              "description": "Depth where the directional shadow map stops covering the view (with shadows): the far side of the actors' bounds sphere, 1.5 radii past its center depth. camera.target and the focus play no part. Surfaces farther away get no directional shadow. source: scene_bounds."
+              "description": "Directional shadow limit at actor center depth +1.5 radii, independent of target/focus. Source scene_bounds."
             },
             "motion_blur_cut_frames": {
               "$ref": "#/$defs/auto_value",
-              "description": "With lens.motion_blur: how many frames render without motion blur because the camera cut from the frame before (view direction turned past ~32 deg, eye jumped past max(2.5 scene radii, 8 m), or projection switched). Absent without such frames; with them the response also lists an adjusted row {field: \"lens.motion_blur\", why: \"camera_cut\"}. source: camera_cut."
+              "description": "Count skipping lens.motion_blur on camera cuts (>~32 deg, jump >max(2.5 scene radii,8 m) or projection change). Omitted if zero. adjusted field lens.motion_blur, why/source camera_cut."
             },
             "camera": {
               "type": "object",
@@ -12590,14 +13009,14 @@
         },
         "frames_report": {
           "type": "object",
-          "description": "Present when frames_report is on: f (row frames), src (one letter per row: e even, c cut, i impact, t trigger, p proximity, k requested, s smallest footprint, m largest motion), subject, frame {cols: mean, black, white, hf (+ p5, p95, s_mean, s_sharp with full); luma 0..1, black/white = fraction of pixels at or below luma 0.03 / with every channel >= 250, hf = mean |4-neighbour Laplacian| of 8-bit luma}, cam (full: rows where the camera moved), actors {cols, <label>: one row per f, null when no sample point is in front of the eye; x0 y0 x1 y1 uv box, cov = fraction of frame pixels showing the actor, vis = fraction of its on-screen sample points drawn, face = degrees from the actor's front to the camera about +Y, dist m, mv output px since the previous frame}, occ [f, actor, occluder (label, env, other, empty), fraction of on-screen points], emitters {cols: path (vfx_emitters path), vis_f0, vis_f1, peak_f, peak_frag_px, peak_frag_share, peak_h_px, peak_h_subj (full adds peak_alive, peak_box, peak_lum), note: one summary row per emitter over the row frames}, fx {cols: cover, cover_subj, clip, rgb, overdraw, note; one row per row frame, all effect layers together, GPU only (null on the CPU renderer)}, points {cols: u, v, depth}, blend (meshes in the blend pass or with a custom shader: actor, pass, why, meshes, first names), span {luma [min, f, max, f], hf [max, f], <label>: off/rest [[first, last]] frame ranges off screen / in bind pose}, actors_omitted, slots_omitted (listed actors with no pixel columns: more than 29 or node ids past 65534), sheet_skip."
+          "description": "f=sample frames. src e=even c=cut i=impact t=trigger p=proximity k=request s=min footprint m=max motion. frame mean luma 0..1, black Y<=.03 and white all channels>=250 shares, hf=mean absolute 4-neighbor Laplacian of Y8. Full adds p5/p95/s_mean/s_sharp and cam moves. actors by label per f (null if all points behind eye) give UV box, cov=frame pixel share, vis=drawn/on-screen points, face=deg front to camera about +Y, dist m, mv px since previous frame. occ=[f,actor,occluder(label/env/other/empty),on-screen fraction]. emitters per path over samples report visible range and peaks (full adds peak_alive/box/lum). fx per f covers all effects (GPU only, CPU null). points=[u,v,depth]. blend lists blended/custom meshes by actor, pass, reason, count and first names. span luma=[min,f,max,f], hf=[max,f], off/rest=inclusive offscreen/bind ranges per label. actors_omitted, slots_omitted (no pixel columns past 29 actors or node 65534), sheet_skip."
         },
         "sheet": {
           "type": "string",
           "description": "Path of the contact sheet written by frames_report."
         },
         "vfx_triggers": {
-          "description": "One row per triggered effect. Every frame number is a shot-absolute output frame (frame f is output time f / fps); triggers are evaluated from frame 0 whatever start_frame is.",
+          "description": "One row per triggered effect. Absolute output frame f means f/fps seconds. Evaluation starts at 0 even for a crop.",
           "type": "array",
           "items": {
             "type": "object",
@@ -12645,7 +13064,7 @@
           }
         },
         "vfx_emitters": {
-          "description": "One row per vfx_particles emitter (request order, each followed by its sub_emitters' emitters) and per drawn span of vfx_trails and ribbon_trails, measured over the rendered frames. Frame numbers are shot-absolute output frames.",
+          "description": "One row per vfx_particles emitter (request order, then its sub_emitters) or drawn vfx_trails/ribbon_trails span. Rendered range, absolute output frames.",
           "type": "array",
           "items": {
             "type": "object",
@@ -12792,7 +13211,7 @@
         },
         "auto_explore": {
           "type": "object",
-          "description": "explore / shot --explore samples the Cartesian grid, axis 0 fastest. axes lists paths. grid uses name=v1:v2:.. or 3 values around the current number (log step 1 stop, linear 4 JND). Cells use output aspect, 216 px short edge, row near 1568 px. Each cells[] row has values plus probe and optional adjusted if rendered, rejected if invalid (no render or patch), or error on render failure. sheet shows tiles. dir holds cell-N.png and cell-N.patch.json. Export a rendered cell with --pick-cell N --out-patch P."
+          "description": "--explore Cartesian grid, axis 0 fastest. axes=paths, grid=name=v1:v2:.. or 3 values near current (1 stop or 4 JND). Tiles keep aspect, short edge 216 px, row ~1568 px. cells[] give values and probe/adjusted, rejected (no render/patch) or error. sheet and dir/cell-N.png, cell-N.patch.json. Export with --pick-cell N --out-patch P."
         },
         "look_preset": {
           "type": "object",
@@ -13661,8 +14080,7 @@
             "max_event_rows": {
               "type": "integer",
               "minimum": 0,
-              "default": 64,
-              "description": "Event rows listed; the rest are counted in events_omitted."
+              "description": "By default list all triggered events. A row limit counts remaining events in events_omitted."
             },
             "per_layer": {
               "title": "Add a LUFS column per layer to the meter",
@@ -14796,6 +15214,22 @@
       "type": "object",
       "description": "Spatial rendering, applied when the layer has a position (follow, an event pos, or distance_m). Listener = the active shot's camera: forward = target - pos, right = forward x up.",
       "properties": {
+        "occluders": {
+          "title": "Direct sound occlusion by axis-aligned boxes",
+          "description": "Static boxes in world metres for follow and positioned events. With distance_m use listener coordinates (+X right, +Y up, +Z forward). Only crossings of the open interior count. Losses add in dB and the lowest enabled cutoff wins. Direct path only, after the reverb send. Continuous follow updates every 32 samples, triggered voices use their onset position. No mesh tracing or diffraction.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["min", "max"],
+            "additionalProperties": false,
+            "properties": {
+              "min": { "title": "Lower corner [x, y, z] in metres", "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+              "max": { "title": "Upper corner [x, y, z] in metres, above min on each axis", "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+              "loss_db": { "title": "Direct level loss per intersected box in dB", "type": "number", "minimum": 0, "maximum": 120, "default": 12 },
+              "lowpass_hz": { "title": "One-pole cutoff in Hz, 0 bypasses filtering", "description": "Either 0 or 1 to 0.45 times the sample rate in Hz.", "type": "number", "minimum": 0, "default": 1500 }
+            }
+          }
+        },
         "distance_m": {
           "type": "number",
           "minimum": 0,
@@ -14993,6 +15427,12 @@
           "type": "string",
           "minLength": 1,
           "description": "Unique layer name (duck.by, result rows)."
+        },
+        "impact_ref_ns": {
+          "type": "number",
+          "title": "Bind material impacts at this reference impulse in N s",
+          "exclusiveMinimum": 0,
+          "description": "From shots[].events impacts, expand to metal, wood, stone and glass layers. Voice gain is sqrt(min(1,impulse_ns/impact_ref_ns)). Replaces source, preset and trigger."
         },
         "preset": {
           "title": "Built-in layer preset; own fields override it",
@@ -15284,6 +15724,16 @@
       "type": "object",
       "description": "Measurements of the mix: dB to 0.1, Hz to 1, s to 0.01; every dB value floors at -120 (silence). Keys after total, layers and meter appear only when non-empty.",
       "properties": {
+        "occlusion": {
+          "type": "object",
+          "description": "Only for layers with occluders. Counts control blocks per rendered voice, including quiet blocks. Overlapping voices count separately. Times are zero-based output sample indices at the start of the first and last blocked blocks. Loss and cutoff are direct path targets before gain ramps, separate from air and distance. Null times mean no blocking, null cutoff means no blocking filter.",
+          "properties": {
+            "method": { "const": "segment_open_aabb", "description": "Source-to-listener segment against open axis-aligned boxes." },
+            "block_samples": { "type": "integer", "description": "Control block length in samples." },
+            "cols": { "type": "array", "items": { "type": "string" }, "description": "layer, tested_blocks, blocked_blocks, missing_blocks, first_blocked_sample, last_blocked_sample, max_boxes, max_loss_db, min_lowpass_hz." },
+            "rows": { "type": "array", "items": { "type": "array", "description": "Free-form row in cols order." }, "description": "One row per configured layer. Missing blocks have no source in the active shot." }
+          }
+        },
         "output": {
           "type": "string"
         },
@@ -15419,8 +15869,7 @@
           "description": "Frame rate for the *_frames outputs: times x fps, rounded.",
           "type": "number",
           "default": 30,
-          "minimum": 1,
-          "maximum": 240
+          "minimum": 1
         },
         "min_bpm": {
           "description": "Slowest tempo searched; also the longest allowed beat period.",
@@ -15465,14 +15914,13 @@
           "description": "Beats per bar; every Nth beat from the strongest phase is a downbeat.",
           "type": "integer",
           "minimum": 2,
-          "maximum": 12,
           "default": 4
         },
         "max_duration_s": {
-          "description": "Seconds of audio analysed; longer input is cut and noted in adjusted.",
+          "description": "By default or at zero analyse the whole input. A positive duration in seconds cuts longer input and reports the cut in adjusted.",
           "type": "number",
           "minimum": 0,
-          "default": 600
+          "default": 0
         },
         "async": {
           "description": "Queue on the daemon and reply at once with job_id; poll job-status or job-wait.",
@@ -15954,6 +16402,11 @@
           "description": "Fit every video frame from a held start pose. false refines source_clip motion; default true when source_clip is omitted.",
           "type": "boolean"
         },
+        "use_video_pts": {
+          "description": "Keep variable frame rate (VFR) presentation times for from_video keys. The first selected frame is time zero. Default false uses frame index / fps. Fitting and smoothing still operate on frame indices.",
+          "type": "boolean",
+          "default": false
+        },
         "auto_limits": {
           "title": "Use auto joint limits when none are given",
           "type": "boolean",
@@ -16080,6 +16533,18 @@
     "result_silhouette-fit": {
       "type": "object",
       "properties": {
+        "timing": {
+          "description": "Direct video only. Relative key times and presentation timestamp (PTS) differences in seconds, measured at the first and last selected samples and the worst frame.",
+          "type": "object",
+          "properties": {
+            "basis": {"enum":["video_pts","fps"]},
+            "source_start_s": {"type":"number"},
+            "source_span_s": {"type":"number"},
+            "key_span_s": {"type":"number"},
+            "max_abs_delta_s": {"type":"number"},
+            "worst_source_frame": {"type":"integer"}
+          }
+        },
         "frames": {
           "type": "integer"
         },
@@ -17009,6 +17474,29 @@
     "mg_path": {
       "oneOf": [
         {
+          "type":"object",
+          "properties":{
+            "geojson":{
+              "type":"object",
+              "title":"Inline GeoJSON geometry, Feature or FeatureCollection",
+              "description":"Longitude and latitude in degrees. Unwrap each contour around the centre.",
+              "properties":{
+                "type":{"enum":["Point","MultiPoint","LineString","MultiLineString","Polygon","MultiPolygon","Feature","FeatureCollection"],"title":"GeoJSON object kind"},
+                "coordinates":{"type":"array","minItems":1,"items":{"oneOf":[{"type":"number"},{"type":"array","items":{"description":"Free-form nested positions, checked by geometry type."}}]},"title":"Point or nested arrays of positions in degrees"},
+                "geometry":{"type":"object","properties":{"type":{"enum":["Point","MultiPoint","LineString","MultiLineString","Polygon","MultiPolygon"],"title":"Geometry type"}},"required":["type"],"title":"Feature geometry"},
+                "features":{"type":"array","minItems":1,"items":{"type":"object","properties":{"type":{"const":"Feature","title":"GeoJSON feature type"}},"required":["type"]},"title":"GeoJSON features"}
+              },
+              "required":["type"]
+            },
+            "projection":{"enum":["mercator","equirectangular"],"title":"Map projection, default mercator"},
+            "center_deg":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"[Longitude,latitude] at local origin in degrees, default [0,0]."},
+            "world_h":{"type":"number","exclusiveMinimum":0,"title":"World circumference in height units, default 1 H"},
+            "point_r":{"type":"number","exclusiveMinimum":0,"title":"Point radius in height units, default 0.005 H"},
+            "rule":{"enum":["nonzero","evenodd"],"title":"Polygon interior fill rule"}
+          },
+          "required":["geojson"],"additionalProperties":false
+        },
+        {
           "type": "string",
           "minLength": 1
         },
@@ -17232,7 +17720,7 @@
         },
         "path": {
           "$ref": "#/$defs/mg_path",
-          "description": "SVG d string or {d, rule} in local H units."
+          "description": "SVG or projected GeoJSON path in local H units."
         },
         "anchor": {
           "$ref": "#/$defs/mg_pair",
@@ -17550,7 +18038,7 @@
         },
         "show_values": {
           "$ref": "#/$defs/mg_boolean",
-          "description": "Draw numeric values."
+          "description": "Draw numeric values. During grow_s these are the target values. Use keys for changing data."
         },
         "grow_s": {
           "$ref": "#/$defs/mg_number",
@@ -18862,7 +19350,7 @@
         },
         "path": {
           "$ref": "#/$defs/mg_path",
-          "description": "SVG d string or {d, rule} in local H units."
+          "description": "SVG or projected GeoJSON path in local H units."
         },
         "fill": {
           "$ref": "#/$defs/mg_fill",
@@ -18930,7 +19418,7 @@
           "properties": {
             "count": {
               "$ref": "#/$defs/mg_integer",
-              "description": "Instance count including the original, 1..512."
+              "description": "Instance count including the original, positive and subject to working memory."
             },
             "offset": {
               "$ref": "#/$defs/mg_pair",
@@ -19137,7 +19625,7 @@
                 "$ref": "#/$defs/mg_layer"
               },
               "minItems": 1,
-              "maxItems": 2048,
+              "maxItems": 8192,
               "description": "Child layers drawn in request order."
             },
             "combine": {
@@ -19532,7 +20020,7 @@
             "$ref": "#/$defs/mg_layer"
           },
           "minItems": 1,
-          "maxItems": 2048,
+          "maxItems": 8192,
           "description": "Motion graphics layers, drawn before texts, subtitles and cards. H = output height. Choose one content kind per layer and use ui.report to inspect values in a dry-run."
         },
         "defs": {
@@ -19597,7 +20085,7 @@
             "audio": {
               "type": "string",
               "minLength": 1,
-              "description": "Local audio for 10 ms RMS and pause analysis, up to 600 seconds."
+              "description": "Local audio for 10 ms RMS and pause analysis, subject to working memory."
             },
             "text": {
               "type": "string",
@@ -19631,6 +20119,7 @@
             "enum": [
               "sync",
               "layout",
+              "layout_runs",
               "motion",
               "read",
               "style",
@@ -19644,8 +20133,8 @@
             ]
           },
           "minItems": 1,
-          "maxItems": 12,
-          "description": "Measure selected facts in one shot. Exposure reports visible alpha and contrast, palette measures colour and edges, kinematics gives derivatives through jerk, effects lists optical settings per frame. Exposure, palette and sheet require rendering. Read each table using its cols."
+          "maxItems": 13,
+          "description": "Select the UI reports to include. layout_runs scans every output frame for boxes, safe, clip and overlaps before occlusion, including dry runs. Read layout_runs.<table>.rows or just n, groups, longest_frames. Intervals are inclusive. For chart labels request expanded and read. Sync first/last_sample_s includes subframe times. Exposure compares composited RGB to the underlay at visible alpha >=0.99. Visibility is null under overlapping non-normal blends. Read measures source ink before later occlusion. Palette measures colour and edges, kinematics gives derivatives through jerk, effects lists optical settings per frame. Exposure, palette and sheet require rendering. Read each table using its cols."
         },
         "report_at": {
           "type": "array",
@@ -19653,7 +20142,7 @@
             "$ref": "#/$defs/mg_time"
           },
           "minItems": 1,
-          "description": "Output seconds or marks at which to sample layer facts."
+          "description": "Output seconds or marks for layout and other time tables. Independent of layout_runs and measure.frames."
         },
         "safe": {
           "title": "Safe-area margin, fraction of frame side",
@@ -19836,6 +20325,10 @@
         "measure": {
           "type": "object",
           "properties": {
+            "all": {
+              "type": "boolean",
+              "description": "Sample all frames for exposure, effects, kinematics, layout and palette. Max 65536 layer-frames, 8192 palettes and 300000 layout rows. For intervals use report [\"layout_runs\"] alone. Replaces frames, start_frame and stride_frames."
+            },
             "layers": {
               "type": "array",
               "items": {
@@ -19843,8 +20336,7 @@
                 "minLength": 1
               },
               "minItems": 1,
-              "maxItems": 16,
-              "description": "Unique layer names or paths to measure, up to 16."
+              "description": "Layer names or paths for exposure, effects and kinematics. Defaults to all eligible named and text layers. Layout and layout_runs cover all authored non-map layers."
             },
             "start_frame": {
               "type": "integer",
@@ -19854,7 +20346,7 @@
             "stride_frames": {
               "type": "integer",
               "minimum": 1,
-              "description": "Interval between measured output frames."
+              "description": "Sampling interval in output frames. A later output window keeps the anchor at measure.start_frame."
             },
             "frames": {
               "type": "array",
@@ -19863,8 +20355,7 @@
                 "minimum": 0
               },
               "minItems": 1,
-              "maxItems": 256,
-              "description": "Zero-based frames instead of start_frame and stride_frames."
+              "description": "Zero-based frames instead of start_frame and stride_frames. Samples outside the output window are listed in sampling.outside_window."
             }
           },
           "additionalProperties": false,
@@ -20841,8 +21332,12 @@
     },
     "result_mg_table": {
       "type": "object",
-      "description": "Sample or request order. Null if unmeasured.",
+      "description": "Columns and ordered rows. Null cells are unmeasured.",
       "properties": {
+        "total_rows": { "type": "integer", "description": "Layout source row count before truncation, if truncated." },
+        "n": { "type": "integer", "description": "For layout_runs, the sum of interval lengths in frames." },
+        "groups": { "type": "integer", "description": "For layout_runs, number of distinct active IDs or pairs in this table." },
+        "longest_frames": { "type": "integer", "description": "For layout_runs, longest inclusive interval length, zero if empty." },
         "cols": {
           "type": "array",
           "description": "Column names.",
@@ -20852,7 +21347,7 @@
         },
         "rows": {
           "type": "array",
-          "description": "Up to 256 rows.",
+          "description": "Values in column order.",
           "items": {
             "type": "array",
             "items": {
@@ -20866,6 +21361,34 @@
       "type": "object",
       "description": "Element facts and ui.report tables. Layer bounds precede occlusion.",
       "properties": {
+        "exposure": {
+          "type": "object",
+          "title": "Alpha, visibility and contrast"
+        },
+        "kinematics": {
+          "type": "object",
+          "title": "Position and motion derivatives"
+        },
+        "palette": {
+          "type": "object",
+          "title": "Palette and histogram distance"
+        },
+        "effects": {
+          "type": "object",
+          "title": "Effect parameters per layer"
+        },
+        "facts_out": {
+          "type": "string",
+          "title": "Detailed report path when compact"
+        },
+        "extrema": {
+          "type": "string",
+          "title": "Column order of compact extrema"
+        },
+        "shader_objects": { "type": "object", "title": "Tagged screen pass object coverage and depth" },
+        "shader_scope": { "type": "string", "title": "Shader coverage scope" },
+        "pixel_changes": { "type": "object", "title": "Final RGB8 frame deltas" },
+        "pixels": { "type": "object", "title": "Longest exactly unchanged RGB8 run" },
         "sampling": {
           "type": "object",
           "description": "Measurement scope.",
@@ -20879,8 +21402,8 @@
               "description": "Last frame in seconds."
             },
             "stride_frames": {
-              "type": "integer",
-              "description": "Frame stride."
+              "type": ["integer", "null"],
+              "description": "Sample stride or null if indeterminate. timeline_stride_frames separates timeline sampling when different."
             },
             "layout_s": {
               "type": "array",
@@ -20897,7 +21420,7 @@
         },
         "sync": {
           "type": "object",
-          "description": "Start, mark, delta (ms), source, end and visibility.",
+          "description": "Start, mark, delta ms and source. First/last samples can be between frames.",
           "properties": {
             "cols": {
               "type": "array",
@@ -20908,7 +21431,7 @@
             },
             "rows": {
               "type": "array",
-              "description": "Up to 256 rows.",
+              "description": "Rows subject to report memory budget. Truncation reports total_rows.",
               "items": {
                 "type": "array",
                 "items": {
@@ -20920,6 +21443,19 @@
               "$ref": "#/$defs/result_mg_table",
               "description": "Word times, aliases and start ref counts."
             }
+          }
+        },
+        "layout_runs": {
+          "type": "object",
+          "description": "Inclusive pre-occlusion frame spans, independent of report_at/measure. Max 65536 layer-frames, 300000 spans. n=layer/pair-frames, groups=distinct IDs/pairs. First tied peak wins.",
+          "properties": {
+            "window": { "type": "array", "items": { "type": "integer" }, "description": "First and last output frame, inclusive." },
+            "fps": { "type": "number", "description": "Output frames per second." },
+            "geometry": { "type": "string", "description": "Bounds basis and units." },
+            "boxes": { "$ref": "#/$defs/result_mg_table", "description": "Active transformed bounds by id, first, last." },
+            "safe": { "$ref": "#/$defs/result_mg_table", "description": "Safe overflow, peak frame and largest edge excess in px." },
+            "clip": { "$ref": "#/$defs/result_mg_table", "description": "Canvas overflow, peak frame and largest edge excess in px." },
+            "overlaps": { "$ref": "#/$defs/result_mg_table", "description": "a,b,first,last,peak frame,max intersection px^2. No ancestors." }
           }
         },
         "layout": {
@@ -21053,7 +21589,7 @@
               "description": "One cell, free-form: its meaning is its column's."
             }
           },
-          "description": "Motion graphics rows use request paths, first and last sampled seconds, union bounds in px, line counts and sampled overlaps. For legacy elements the following rules apply. One row per chapter (chapters.<i>: box, over, clip, missing), text (ui.texts.<i>), subtitle line (ui.subtitles.lines|file|from.<i>) and card node that draws (ui.cards.<i>[.row|col.<j>...]). id; t = [t0, t1] output seconds (t1 = the output end when open); box = painted extent [x0, y0, x1, y1) in output px (outline, shadow and box included); px = drawn em height in px (after shrink); lines = the wrapped lines when more than one; over = px past the safe area [left, top, right, bottom] (null inside; a 5th value = lines dropped by max_lines); clip = px past the frame, same order; contrast = 10th percentile WCAG ratio (1..21) of the fill against the pixels right under it (ui layers below included: its own outline, shadow, box), over the frames where it is fully faded in; bg_contrast = the same against the picture before any ui; cps = non-space clusters (label included) per second of t1 - t0; missing = chars the face has no glyph for; hits = ids of other elements whose boxes overlap it while both show (a node's own ancestors and descendants excluded); subject = the largest fraction of the box covered by actor screen boxes over its frames (8x8 samples), null when never covered; pass = false when contrast < contrast_min, cps > cps_max or the largest over value > over_px_max (unmeasured values never fail). contrast and bg_contrast are null when no RGB frame painted it fully faded in."
+          "description": "Motion layers use request IDs, first/last sample seconds, union px bounds and sampled overlaps. Legacy IDs follow chapters, ui.texts, ui.subtitles.lines|file|from or drawn ui.cards row/col nodes. Chapters give box/over/clip/missing. Legacy t=[start,end] output s (open to output end), box=[x0,y0,x1,y1) px incl outline/shadow/box, px=em after shrink, lines if wrapped, over/clip=safe/frame overflow LTRB px (null inside, over[4]=dropped lines). contrast/bg_contrast=WCAG p10 (1..21) vs underlay incl own decoration/pre-UI picture, null without fully faded-in RGB. cps=nonspace clusters incl label/duration, missing=absent glyphs, hits=overlapping visible IDs except ancestors/descendants, subject=max actor box coverage (8x8, null if none). pass fails only measured contrast<contrast_min, cps>cps_max or max(over)>over_px_max."
         }
       }
     },
@@ -22038,6 +22574,27 @@
           "minimum": 64,
           "maximum": 1024
         },
+        "glow": {
+          "description": "GPU only. Draw a depth-occluded halo in the point light's colour at its position. Omit to disable. Its brightness is independent of the light's illumination intensity.",
+          "type": "object",
+          "properties": {
+            "radius": {
+              "description": "Halo radius in world metres.",
+              "type": "number",
+              "minimum": 0.001,
+              "maximum": 100,
+              "default": 1.35
+            },
+            "intensity": {
+              "description": "Halo brightness multiplier. Zero suppresses the halo.",
+              "type": "number",
+              "minimum": 0,
+              "maximum": 16,
+              "default": 0.51
+            }
+          },
+          "additionalProperties": false
+        },
         "scatter": {
           "description": "Volumetric in-air glow around the light; 0 = none, PBR only.",
           "type": "number",
@@ -22127,6 +22684,10 @@
               "$ref": "#/$defs/bind"
             }
           ]
+        },
+        "ies": {
+          "type":"string","minLength":1,"title":"Rotationally symmetric IES photometric profile",
+          "description":"Local Type C file, TILT=NONE, one horizontal angle at 0. Surface lighting uses peak-normalized 6 degree samples from 0 to 90 degrees. With ies both cone limits default to 90 degrees. Does not shape volumetric scatter."
         },
         "inner_deg": {
           "description": "Half-angle from the cone axis at full brightness; light fades to outer_deg. Default min(outer_deg, 20).",
@@ -22387,8 +22948,9 @@
       "type": "object",
       "properties": {
         "motion_blur": {
-          "description": "Blur along screen motion since the previous frame; number = shutter. Camera reprojection blur; actor_velocity or actor_scale additionally includes actor center motion. Shutter is a multiple of output frame duration, estimated from adjacent output frames; max_px caps the resulting blur length.",
-          "oneOf": [{"enum": [false]},
+          "title": "Previous-frame motion blur, true = half a frame",
+          "description": "Blur along screen motion since the previous frame; true = half frame, number = shutter. Camera reprojection blur; actor_velocity or actor_scale additionally includes actor center motion. Shutter is a multiple of output frame duration, estimated from adjacent output frames; max_px caps the resulting blur length.",
+          "oneOf": [{"type": "boolean"},
             {
               "type": "number",
               "minimum": 0,
@@ -22510,7 +23072,7 @@
           "maximum": 1
         },
         "edge_blur": {
-          "description": "Extra defocus radius toward frame edges, px; 0 = off.",
+          "description": "Maximum extra blur toward frame edges in px, 0 = off. Only behind the focus plane, fading in by relative inverse depth (1 - focus / depth). Uses camera target distance unless focus is specified. Intentional DOF still applies in front.",
           "type": "number",
           "minimum": 0,
           "maximum": 24
@@ -22680,6 +23242,24 @@
         "preset": {
           "title": "PBR preset; explicit fields override it",
           "$ref": "#/$defs/material_preset"
+        },
+        "optics": {
+          "title": "Glass refraction over opaque scene (CPU)",
+          "description": "true = defaults, false = off. Nearest interface in HDR, before blended layers. Surface tint multiplies transmission. Uses authored thickness along normal, Fresnel, exit TIR, optional RGB dispersion and thin film. No glass stacks, caustics or offscreen rays. auto selects CPU. Incompatible with GPU-only features.",
+          "oneOf": [
+            {"type":"boolean"},
+            {
+              "type":"object",
+              "properties":{
+                "ior":{"type":"number","minimum":1,"maximum":4,"description":"Green index of refraction, default 1.5."},
+                "thickness_m":{"type":"number","exclusiveMinimum":0,"maximum":1000,"description":"Optical depth along surface normal in metres, default 0.01."},
+                "dispersion":{"type":"number","minimum":0,"maximum":1,"description":"Blue minus red IOR, centered on ior, default 0. Red IOR must be >=1."},
+                "film_nm":{"type":"number","minimum":0,"maximum":10000,"description":"Thin film thickness in nm, 0 = none (default)."},
+                "film_ior":{"type":"number","minimum":1,"maximum":4,"description":"Thin film refractive index, default 1.38."}
+              },
+              "additionalProperties":false
+            }
+          ]
         },
         "shader": {
           "description": "Procedural surface drawn on matched meshes. standard, glass, mirror set only roughness/metallic/sheen; the others add a colour and bump pattern.",
@@ -23074,7 +23654,7 @@
         "glsl": {
           "title": "Path to GLSL file defining shade_custom()",
           "type": "string",
-          "description": "Path to a GLSL fragment file, not inline source (relative to the job file; UTF-8, <= 256 KiB, no #version). custom_shader prelude: the engine appends the opt-in groups (below) your file uses, then one uniform line per custom_shader.uniforms key your file does not declare, then your file, then main(). Your file must not redeclare a name declared here or define main(); it may declare a custom_shader.uniforms key itself only as a uniform of the key's type (number float, 2-4 numbers vec2-vec4). Both are checked before the GPU starts, comments ignored. Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage. main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself. Opaque pass out_rt2: r = roughness 0.85, g = F0 0.04 (read by SSR and SSGI) unless your file uses the opt-in rt2 group. Opt-in groups: a group is compiled in when your file uses one of its names without declaring that name (custom_shader.uniforms keys count as declared); then your file must not redeclare a group name, except as a function overload with other parameter types. A file that uses no group name compiles to the same program as without groups. Opt-in rt2: float ff_out_rough = 0.85; float ff_out_f0 = 0.04; globals shade_custom() may assign; in the opaque pass main() writes clamp(ff_out_rough, 0, 1) to out_rt2.r and clamp(ff_out_f0, 0, 1) to out_rt2.g (built-in materials write their roughness and metal-weighted scalar F0 there). Opt-in lighting: the lighting source the built-in meshes compile, bound per draw in both passes; positions are in v_world_pos space (world minus u_render_origin), directions in world space, unit length. vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n): built-in surface shading at v_world_pos (shade_surface, NPR off): key light times dir_shadow_vis, 2 fill lights, ambient, ff_env reflection, each local light times local_shadow_vis; n is normalized and turned to face the camera; ao 1, emission 0, dielectric F0 0.04, sheen 0; linear rgb in the units of shade_custom() rgb. float dir_shadow_vis(vec3 p, vec3 n): key light shadow visibility 0..1 at p (9 taps, offset along n); 1 outside the shadow map and when film shadows are off. float local_shadow_vis(int li, vec3 p, vec3 n): shadow visibility 0..1 of local light li at p; 1 when li has no shadow layers (cast_shadows false, intensity 0, film pbr off, or MAX_SHADOW_LAYERS full: a spot light with cos outer angle >= 0.35 takes 1 layer, other lights 6, given in light order). vec3 ff_env(vec3 dir, float rough): environment radiance along world direction dir (equirect map, mip level clamp(rough, 0, 1) * u_env_max_lod); 0 when u_has_env == 0 (film pbr off). vec3 shade_surface(vec3 p, vec3 n, vec3 eye, vec3 base, float rough, float metal, float ao, vec3 emit, float diel, float sheen, int npr_ramp, float npr_bands, float npr_param1, vec3 npr_tint, float rim_str, float rim_pow, vec3 rim_col, float rim_back, float sss_wrap, vec3 sss_col, float visibility, float glint_cap): the whole built-in surface model; eye = unit vector toward the camera, n unit and facing eye, diel = dielectric F0, npr_ramp 0 none, 1 cel, 2 ink wash; visibility = key light shadow; glint_cap 0 = off. Key and fill lights: vec3 u_lights_dir[3] (unit, toward the light; [0] is the key), vec3 u_lights_color[3] (linear), float u_lights_intensity[3], vec3 u_lights_ambient (linear), float u_pbr_ambient_base, float u_exposure, int u_shading_toon, int u_lighting_dramatic. Local lights (#define MAX_LOCAL_LIGHTS 32; lights past the first 32 are not passed): int u_num_local; for li < u_num_local: vec4 u_ll_pos_range[li] = (position, range), vec4 u_ll_color_int[li] = (linear colour, intensity), vec4 u_ll_dir_inner[li] = (spot direction, cos inner angle), vec4 u_ll_axis_len[li] = (tube axis, tube length; 0 = point), vec4 u_ll_shadow_outer[li] = (cos outer angle, -2 without a cone; first shadow layer, -1 none; 1 = 6 cube layers, 0 = 1 layer; layer size / array size). Shadow maps and environment: sampler2D u_dir_shadow_tex, int u_has_dir_shadow, vec3 u_ds_axis_r, u_ds_axis_u, u_ds_axis_k, u_ds_lo, vec2 u_ds_scale, u_ds_size_span, float u_ds_texel; sampler2DArray u_local_shadow_tex, vec4 u_ls_right_tan[32], u_ls_up_focal[32], u_ls_fwd_near[32], u_ls_origin_range[32] (#define MAX_SHADOW_LAYERS 32); sampler2D u_env_tex, int u_has_env, float u_env_max_lod. Also in the lighting group: float persp_shadow_vis(int layer, vec3 p, vec3 n, float uv_scale), float ff_noise(vec3 p) (value noise 0..1), vec4 ff_noise_grad(vec3 p) (value, gradient), float ff_fbm(vec3 p) and float ff_fbm5(vec3 p) (3 and 5 octaves, 0..1), vec4 ff_fbm_grad(vec3 p), vec4 ff_fbm5_grad(vec3 p), float ff_ridged(vec3 p), vec4 ff_ridged_grad(vec3 p), float ff_ridged_fbm(vec3 p), vec4 ff_ridged_fbm_grad(vec3 p), vec3 ff_warp(vec3 p) (-0.5..0.5 per axis), float ff_vnoise2(float x, float y, uint seed), float ff_hash_u(uint x, uint y, uint z), float ff_cell_hash(int x, int y, int z), float smoothstep_deriv_ff(float e0, float e1, float x). The scene depth is not readable in the opaque pass (it is the target being drawn); the post passes (fog, AO, SSR, SSGI and the rest) run after both passes on the targets main() wrote. Print the full source with formframe tool shader-prelude. Inputs and uniforms: in vec3 v_world_pos: world space position minus u_render_origin, in world units (the units of job positions), interpolated; in vec3 v_world_norm: world space normal, unit per vertex but interpolated: normalize before use; not flipped on back faces (check gl_FrontFacing); in vec3 v_view_norm: the same normal in camera axes (x = u_view_right, y = u_view_up, z = u_view_back, +z faces the camera): normalize before use; in vec2 v_uv0: mesh TEXCOORD_0 as stored, (0,0) if absent, not clamped; u_uv_scale and u_uv_offset are not applied; in vec2 v_uv1: mesh TEXCOORD_1, same rules as v_uv0; in vec4 v_color: vertex COLOR_0 RGBA as stored, (1,1,1,1) if the mesh has none; in float v_cam_z: depth in front of the camera along -u_view_back, world units, minus u_depth_bias_m; in vec4 v_crown_info: always vec4(0) for custom_shader (foliage instancing only); float u_time: seconds: u_frame / fps (output time); with time_scale_keys, the speed-ramped clock that VFX use; hitstops alone do not pause it; int u_frame: absolute output frame number (not reset to 0 at the first rendered frame); vec3 u_view_eye: camera position minus u_render_origin, world units; vec3 u_render_origin: world space, world units: (0,0,0) while the camera is within 2048 of the world origin on every axis, else the camera position rounded to a 4096 grid per axis; add it to v_world_pos for world-anchored patterns; vec3 u_view_right: camera x axis, world space, unit length; vec3 u_view_up: camera y axis, world space, unit length; vec3 u_view_back: camera z axis, world space, unit length, pointing toward the camera (view direction = -u_view_back); float u_view_focal: in u_view_size pixels: perspective, pixels per unit of x over depth; ortho, pixels per world unit; vec2 u_view_size: render target size in pixels including supersampling (not the output resolution); gl_FragCoord.xy / u_view_size is 0..1; int u_view_ortho: 1 = orthographic, 0 = perspective; vec2 u_view_range: (near, far) depth span of the shot along the view axis, world units; float u_view_near: near clip distance of the projection, world units (there is no far clip plane); float u_depth_bias_m: this material's depth_bias_m, world units, already subtracted from v_cam_z; float u_glint_cap: not set for custom_shader: always 0; float u_mat_opacity: material_keys opacity 0..1 (1 unless keyed); main() multiplies your alpha by it; vec2 u_uv_offset: material_keys UV offset, default (0,0); built-in materials sample at uv * u_uv_scale + u_uv_offset; vec2 u_uv_scale: material_keys UV scale, default (1,1); vec4 u_mat_color: rgb = base colour factor (linear) this frame while material_keys or proximity_triggers drive this mesh, or a VFX mesh instance tint; w = 1 then, else all 0; vec4 u_mat_emit: rgb = emission (linear) this frame while material_keys or proximity_triggers drive this mesh; w = 1 then, else all 0; sampler2D u_base_tex: glTF baseColorTexture, RGBA8 as stored: sRGB-encoded, not decoded (decode colour yourself); REPEAT wrap; int u_has_base_tex: 1 when u_base_tex is bound; sampler2D u_tex0: custom_shader.textures slot 0, RGBA8 as stored (no sRGB decode), REPEAT wrap; sampler2D u_tex1: textures slot 1, same rules as u_tex0; sampler2D u_tex2: textures slot 2, same rules as u_tex0; sampler2D u_tex3: textures slot 3, same rules as u_tex0; int u_has_custom_tex[4]: 1 for each bound u_texN slot; sampler2D u_scene_rt1: valid only when u_is_blend == 1 (another texture is bound in the opaque pass): opaque scene, xyz = view-space normal, w = 1/depth in world units (negative for emitters); read texelFetch(u_scene_rt1, ivec2(gl_FragCoord.xy), 0); int u_pbr: 1 when film pbr is on; int u_is_blend: 1 in the blend pass, 0 in the opaque pass (pass rules above); vec3 u_mask_rgb: engine-owned: node id colour that main() writes to the mask target; float u_mask_id: engine-owned: node id 1..65534; float u_hero_mask: 1 for the hero actor's meshes, else 0; int u_is_emitter: 1 when ao or contact shadows are on and the material emits; main() then writes your rgb as emission. Compile errors name lines of this file. GPU renderer only.",
+          "description": "Path to a GLSL fragment file, not inline source (relative to the job file; UTF-8, <= 256 KiB, no #version). custom_shader prelude: the engine appends the opt-in groups (below) your file uses, then one uniform line per custom_shader.uniforms key your file does not declare, then your file, then main(). Your file must not redeclare a name declared here or define main(); it may declare a custom_shader.uniforms key itself only as a uniform of the key's type (number float, 2-4 numbers vec2-vec4). Both are checked before the GPU starts, comments ignored. Define vec4 shade_custom(): rgb = final linear colour (no engine lighting is applied; the colour target is float, not clamped), a = coverage. main() multiplies a by u_mat_opacity and clamps it to 0..1; it writes out_rt0..out_rt5, so do not write them yourself. Opaque pass out_rt2: r = roughness 0.85, g = F0 0.04 (read by SSR and SSGI) unless your file uses the opt-in rt2 group. Opt-in groups: a group is compiled in when your file uses one of its names without declaring that name (custom_shader.uniforms keys count as declared); then your file must not redeclare a group name, except as a function overload with other parameter types. A file that uses no group name compiles to the same program as without groups. Opt-in rt1: assign vec3 ff_out_normal in shade_custom() the same world-space normal passed to ff_lit. Opaque only. The engine normalizes it, faces it toward the eye and converts it to view space for the normal pass, SSR, SSAO and SSGI. Zero or unset keeps the mesh normal. Opt-in rt2: float ff_out_rough = 0.85; float ff_out_f0 = 0.04; globals shade_custom() may assign; in the opaque pass main() writes clamp(ff_out_rough, 0, 1) to out_rt2.r and clamp(ff_out_f0, 0, 1) to out_rt2.g (built-in materials write their roughness and metal-weighted scalar F0 there). Opt-in lighting: the lighting source the built-in meshes compile, bound per draw in both passes; positions are in v_world_pos space (world minus u_render_origin), directions in world space, unit length. vec3 ff_lit(vec3 albedo, float rough, float metal, vec3 n): built-in surface shading at v_world_pos (shade_surface, NPR off): key light times dir_shadow_vis, 2 fill lights, ambient, ff_env reflection, each local light times local_shadow_vis; n is normalized and turned to face the camera; ao 1, emission 0, dielectric F0 0.04, sheen 0; linear rgb in the units of shade_custom() rgb. float dir_shadow_vis(vec3 p, vec3 n): key light shadow visibility 0..1 at p (9 taps, offset along n); 1 outside the shadow map and when film shadows are off. float local_shadow_vis(int li, vec3 p, vec3 n): shadow visibility 0..1 of local light li at p; 1 when li has no shadow layers (cast_shadows false, intensity 0, film pbr off, or MAX_SHADOW_LAYERS full: a spot light with cos outer angle >= 0.35 takes 1 layer, other lights 6, given in light order). vec3 ff_env(vec3 dir, float rough): environment radiance along world direction dir (equirect map, mip level clamp(rough, 0, 1) * u_env_max_lod); 0 when u_has_env == 0 (film pbr off). vec3 shade_surface(vec3 p, vec3 n, vec3 eye, vec3 base, float rough, float metal, float ao, vec3 emit, float diel, float sheen, int npr_ramp, float npr_bands, float npr_param1, vec3 npr_tint, float rim_str, float rim_pow, vec3 rim_col, float rim_back, float sss_wrap, vec3 sss_col, float visibility, float glint_cap): the whole built-in surface model; eye = unit vector toward the camera, n unit and facing eye, diel = dielectric F0, npr_ramp 0 none, 1 cel, 2 ink wash; visibility = key light shadow; glint_cap 0 = off. Key and fill lights: vec3 u_lights_dir[3] (unit, toward the light; [0] is the key), vec3 u_lights_color[3] (linear), float u_lights_intensity[3], vec3 u_lights_ambient (linear), float u_pbr_ambient_base, float u_exposure, int u_shading_toon, int u_lighting_dramatic. Local lights (#define MAX_LOCAL_LIGHTS 32; lights past the first 32 are not passed): int u_num_local; for li < u_num_local: vec4 u_ll_pos_range[li] = (position, range), vec4 u_ll_color_int[li] = (linear colour, intensity), vec4 u_ll_dir_inner[li] = (spot direction, cos inner angle), vec4 u_ll_axis_len[li] = (tube axis, tube length; 0 = point), vec4 u_ll_shadow_outer[li] = (cos outer angle, -2 without a cone; first shadow layer, -1 none; 1 = 6 cube layers, 0 = 1 layer; layer size / array size). Shadow maps and environment: sampler2D u_dir_shadow_tex, int u_has_dir_shadow, vec3 u_ds_axis_r, u_ds_axis_u, u_ds_axis_k, u_ds_lo, vec2 u_ds_scale, u_ds_size_span, float u_ds_texel; sampler2DArray u_local_shadow_tex, vec4 u_ls_right_tan[32], u_ls_up_focal[32], u_ls_fwd_near[32], u_ls_origin_range[32] (#define MAX_SHADOW_LAYERS 32); sampler2D u_env_tex, int u_has_env, float u_env_max_lod. Also in the lighting group: float persp_shadow_vis(int layer, vec3 p, vec3 n, float uv_scale), float ff_noise(vec3 p) (value noise 0..1), vec4 ff_noise_grad(vec3 p) (value, gradient), float ff_fbm(vec3 p) and float ff_fbm5(vec3 p) (3 and 5 octaves, 0..1), vec4 ff_fbm_grad(vec3 p), vec4 ff_fbm5_grad(vec3 p), float ff_ridged(vec3 p), vec4 ff_ridged_grad(vec3 p), float ff_ridged_fbm(vec3 p), vec4 ff_ridged_fbm_grad(vec3 p), vec3 ff_warp(vec3 p) (-0.5..0.5 per axis), float ff_vnoise2(float x, float y, uint seed), float ff_hash_u(uint x, uint y, uint z), float ff_cell_hash(int x, int y, int z), float smoothstep_deriv_ff(float e0, float e1, float x). The scene depth is not readable in the opaque pass (it is the target being drawn); the post passes (fog, AO, SSR, SSGI and the rest) run after both passes on the targets main() wrote. Print the full source with formframe tool shader-prelude. Inputs and uniforms: in vec3 v_world_pos: world space position minus u_render_origin, in world units (the units of job positions), interpolated; in vec3 v_world_norm: world space normal, unit per vertex but interpolated: normalize before use; not flipped on back faces (check gl_FrontFacing); in vec3 v_view_norm: the same normal in camera axes (x = u_view_right, y = u_view_up, z = u_view_back, +z faces the camera): normalize before use; in vec2 v_uv0: mesh TEXCOORD_0 as stored, (0,0) if absent, not clamped; u_uv_scale and u_uv_offset are not applied; in vec2 v_uv1: mesh TEXCOORD_1, same rules as v_uv0; in vec4 v_color: vertex COLOR_0 RGBA as stored, (1,1,1,1) if the mesh has none; in float v_cam_z: depth in front of the camera along -u_view_back, world units, minus u_depth_bias_m; in vec4 v_crown_info: always vec4(0) for custom_shader (foliage instancing only); float u_time: seconds: u_frame / fps (output time); with time_scale_keys, the speed-ramped clock that VFX use; hitstops alone do not pause it; int u_frame: absolute output frame number (not reset to 0 at the first rendered frame); vec3 u_view_eye: camera position minus u_render_origin, world units; vec3 u_render_origin: world space, world units: (0,0,0) while the camera is within 2048 of the world origin on every axis, else the camera position rounded to a 4096 grid per axis; add it to v_world_pos for world-anchored patterns; vec3 u_view_right: camera x axis, world space, unit length; vec3 u_view_up: camera y axis, world space, unit length; vec3 u_view_back: camera z axis, world space, unit length, pointing toward the camera (view direction = -u_view_back); float u_view_focal: in u_view_size pixels: perspective, pixels per unit of x over depth; ortho, pixels per world unit; vec2 u_view_size: render target size in pixels including supersampling (not the output resolution); gl_FragCoord.xy / u_view_size is 0..1; int u_view_ortho: 1 = orthographic, 0 = perspective; vec2 u_view_range: (near, far) depth span of the shot along the view axis, world units; float u_view_near: near clip distance of the projection, world units (there is no far clip plane); float u_depth_bias_m: this material's depth_bias_m, world units, already subtracted from v_cam_z; float u_glint_cap: not set for custom_shader: always 0; float u_mat_opacity: material_keys opacity 0..1 (1 unless keyed); main() multiplies your alpha by it; vec2 u_uv_offset: material_keys UV offset, default (0,0); built-in materials sample at uv * u_uv_scale + u_uv_offset; vec2 u_uv_scale: material_keys UV scale, default (1,1); vec4 u_mat_color: rgb = base colour factor (linear) this frame while material_keys or proximity_triggers drive this mesh, or a VFX mesh instance tint; w = 1 then, else all 0; vec4 u_mat_emit: rgb = emission (linear) this frame while material_keys or proximity_triggers drive this mesh; w = 1 then, else all 0; sampler2D u_base_tex: glTF baseColorTexture, RGBA8 as stored: sRGB-encoded, not decoded (decode colour yourself); REPEAT wrap; int u_has_base_tex: 1 when u_base_tex is bound; sampler2D u_tex0: custom_shader.textures slot 0, RGBA8 as stored (no sRGB decode), REPEAT wrap; sampler2D u_tex1: textures slot 1, same rules as u_tex0; sampler2D u_tex2: textures slot 2, same rules as u_tex0; sampler2D u_tex3: textures slot 3, same rules as u_tex0; int u_has_custom_tex[4]: 1 for each bound u_texN slot; sampler2D u_scene_rt1: valid only when u_is_blend == 1 (another texture is bound in the opaque pass): opaque scene, xyz = view-space normal, w = 1/depth in world units (negative for emitters); read texelFetch(u_scene_rt1, ivec2(gl_FragCoord.xy), 0); int u_pbr: 1 when film pbr is on; int u_is_blend: 1 in the blend pass, 0 in the opaque pass (pass rules above); vec3 u_mask_rgb: engine-owned: node id colour that main() writes to the mask target; float u_mask_id: engine-owned: node id 1..65534; float u_hero_mask: 1 for the hero actor's meshes, else 0; int u_is_emitter: 1 when ao or contact shadows are on and the material emits; main() then writes your rgb as emission. Compile errors name lines of this file. GPU renderer only.",
           "minLength": 1
         },
         "blend": {
@@ -23165,9 +23745,10 @@
           "enum": [
             "fold",
             "page_turn",
-            "iris"
+            "iris",
+            "solid"
           ],
-          "description": "Built-in pass in the same contract (uniforms override its `// = ` defaults). fold: the picture folds like a sheet from the right edge to the left; crease at x = 1 - progress (picture uv), to shows right of it, the flap [2c - 1, c] shows u_back (vec3, default [1,1,1]) darkened by up to u_shade (default 0.25) toward its free edge, and casts a shadow on the picture left of it. page_turn: a straight curl line moves from the bottom-right to the top-left corner along normalize(-ratio, 1) in aspect space; to shows behind it under a soft shadow, a band u_radius wide (picture heights, default 0.08) ahead of it shows the page back u_back (default [0.95,0.94,0.9]). iris: a circle around u_center (picture uv, default [0.5,0.5]) in aspect space; u_mode 0 (default) closes with from inside, 1 opens with to inside; u_soft = edge half-width in picture heights (default 0.02). Every preset shows exactly from at progress 0 and to at progress 1. Exactly one of glsl or preset."
+          "description": "Built-in pass in the same contract (uniforms override its `// = ` defaults). fold: the picture folds like a sheet from the right edge to the left; crease at x = 1 - progress (picture uv), to shows right of it, the flap [2c - 1, c] shows u_back (vec3, default [1,1,1]) darkened by up to u_shade (default 0.25) toward its free edge, and casts a shadow on the picture left of it. page_turn: a straight curl line moves from the bottom-right to the top-left corner along normalize(-ratio, 1) in aspect space; to shows behind it under a soft shadow, a band u_radius wide (picture heights, default 0.08) ahead of it shows the page back u_back (default [0.95,0.94,0.9]). iris: a circle around u_center (picture uv, default [0.5,0.5]) in aspect space; u_mode 0 (default) closes with from inside, 1 opens with to inside; u_soft = edge half-width in picture heights (default 0.02). These transitions show from at progress 0 and to at 1. solid draws a lit rounded box at all progress values, clipped by opaque depth. Uniforms in world metres: center, size (full XYZ), bevel, travel (XYZ over the window), yaw_deg, spin_deg, plus linear albedo, roughness, metallic, bounces (0..4), glass (0 or 1, environment refraction), ior_rgb. Does not cast shadows or write scene depth. Exactly one of glsl or preset."
         },
         "uniforms": {
           "title": "Float/vec uniform values set every draw",
@@ -23282,7 +23863,7 @@
     },
     "vfx_fluid_2d": {
       "type": "object",
-      "description": "2D ink fluid on the XZ floor sheet at floor_y. Stepped on the actor clock (time_scale_keys) from frame 0 even when start_frame is later, so a render from start_frame shows what a render from 0 shows at the same frame. Frame 0 takes one step of 1/max(fps, 30) s; each later frame takes substeps steps of min(frame time, max_frame_dt) / substeps, so the result depends on fps. vel_n, gas_n and rows have no upper bound: the job fails naming the MB needed and left when the grids exceed the --mem-mb working memory estimate.",
+      "description": "2D ink fluid on the XZ floor sheet at floor_y. Stepped on the actor clock (time_scale_keys) from frame 0 even when start_frame is later, so a render from start_frame shows what a render from 0 shows at the same frame. Frame 0 takes one step of 1/max(fps, 30) s; later frames integrate the full actor interval in equal slices up to 1/15 s, each with substeps grid steps, unless max_frame_dt is set. vel_n, gas_n and rows have no upper bound: the job fails naming the MB needed and left when the grids exceed the --mem-mb working memory estimate.",
       "properties": {
         "vel_n": {
           "description": "Velocity grid cells per side across size_m, default 64.",
@@ -23331,13 +23912,13 @@
           "minimum": 1
         },
         "substeps": {
-          "description": "Grid steps per frame after frame 0, default 2.",
+          "description": "Grid steps per time slice after frame 0, default 2.",
           "type": "integer",
           "minimum": 1
         },
         "max_frame_dt": {
           "title": "Max simulated seconds per frame",
-          "description": "Longest frame time in seconds one frame steps the fluid, default 1/15; a longer frame (low fps, time_scale_keys above 1) steps only this much. Not a stability limit: raise it to keep the fluid in step with fast clocks.",
+          "description": "Optional cap in seconds per frame after frame 0. Setting it uses one slice and reports discarded time in adjusted. Omit to integrate all actor time.",
           "type": "number",
           "exclusiveMinimum": 0
         },
@@ -23866,6 +24447,11 @@
           "exclusiveMinimum": 0,
           "description": "Output frames per second, default the first clip's frame rate; 30 when the first clip is an image or color."
         },
+        "encoding_profile": {
+          "enum": ["quality", "legacy"],
+          "default": "quality",
+          "description": "MP4 encoding settings. quality keeps the current video and AAC defaults. legacy requests the earlier video and AAC settings for compatibility."
+        },
         "codec": {
           "description": "h264 auto-picks a GPU or CPU encoder; other names force that ffmpeg encoder. A missing encoder is an error.",
           "enum": [
@@ -23913,8 +24499,7 @@
           "title": "ffmpeg thread count; 0 = ffmpeg chooses",
           "type": "integer",
           "minimum": 0,
-          "default": 1,
-          "description": "ffmpeg -threads for every input and the encoder, and -filter_complex_threads; 0 lets ffmpeg choose."
+          "description": "Omit to share daemon thread capacity across inputs, filters and the encoder. Zero lets ffmpeg choose."
         },
         "audio_filter": {
           "title": "Raw ffmpeg filters on the final audio mix",
@@ -25032,7 +25617,7 @@
         },
         "light": {
           "title": "Emitter as a local light",
-          "description": "The emitter as a local light (at most 32 local lights in all; the weakest drop, adjusted light_cap).",
+          "description": "The emitter as a local light. Auto uses CPU if a frame exceeds GPU light capacity and the shot can render on CPU.",
           "type": "object",
           "properties": {
             "intensity": {
@@ -25269,8 +25854,36 @@
           "minimum": 0
         },
         "trigger": {
-          "description": "One burst per trigger event instead of at t0. Births at the event point when no pos/attach.",
-          "$ref": "#/$defs/vfx_trigger"
+          "description": "Burst on a physics collision (on_impact) or animation event. One burst per event instead of at t0. Omit pos and attach to use the event point.",
+          "properties": {
+            "kind": {
+              "description": "on_impact uses direct.physics collision times and positions. Set only kind and optionally actor for on_impact. on_contact samples bone height and speed.",
+              "enum": ["on_contact", "on_hitstop", "bone_speed_above", "at_frames", "on_impact"]
+            },
+            "actor": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Actor index. For on_impact, match either side or omit for all impacts. Otherwise the effect's actor is used when omitted. The top-level model, if present, is 0, followed by actors[] in order.",
+              "title": "Actor index. Omit for all on_impact events or the effect's actor otherwise"
+            }
+          },
+          "oneOf": [
+            {"$ref": "#/$defs/vfx_trigger"},
+            {
+              "type": "object",
+              "description": "Use direct.physics impacts at their actual substep times and positions. Includes both sides of a body pair. Omit actor for all impacts.",
+              "required": ["kind"],
+              "properties": {
+                "kind": {"const": "on_impact"},
+                "actor": {
+                  "description": "Actor index on either side of the impact. Top-level model first if set, then actors[] in order. Omit for all impacts.",
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
         },
         "collide_aabb": {
           "title": "Box for on=collision sub_emitters",
@@ -26040,8 +26653,11 @@
               "default": "studio"
             },
             "exposure": {
-              "description": "One per-shot gain bringing the subjects' median display luma into band. Skipped if the job or light_keys set exposure.",
+              "description": "Subject median metering skips explicit exposure. Temporal mode instead adapts over GPU RGB frames using prior whole-frame readbacks, treating explicit exposure as the starting value. The first frame is unchanged.",
               "oneOf": [
+                {
+                  "const": "temporal"
+                },
                 {
                   "type": "boolean"
                 },
@@ -26103,7 +26719,7 @@
             "amount": {
               "title": "Move extent; unit depends on kind",
               "type": "number",
-              "description": "push_in/pull_out: fraction of the eye-target distance (0.15); orbit: deg about the target's vertical (30); crane_up/crane_down: deg of pitch (15), the target rises/sinks 0.25 x subject height; truck: subject heights along camera right (0.5); handheld: drift scale (1 = 0.004 m per metre of distance at 0.42 Hz); follow: spring Hz (1.2), > 0."
+              "description": "Defaults in parentheses. push_in/pull_out fraction of eye-target distance (0.15), orbit deg about target vertical (30), crane_up/crane_down pitch deg (15) with target ±0.25 subject heights, truck subject heights camera-right (0.5), handheld drift (1 = 0.004 m/m at 0.42 Hz), follow spring Hz > 0 (1.2)."
             },
             "start_frame": {
               "type": "integer",
@@ -26148,7 +26764,7 @@
               "amount": {
                 "title": "Move size: dist fraction, deg, heights or Hz",
                 "type": "number",
-                "description": "push_in/pull_out: fraction of the eye-target distance (0.15); orbit: deg about the target's vertical (30); crane_up/crane_down: deg of pitch (15), the target rises/sinks 0.25 x subject height; truck: subject heights along camera right (0.5); handheld: drift scale (1 = 0.004 m per metre of distance at 0.42 Hz); follow: spring Hz (1.2), > 0."
+                "description": "Defaults in parentheses. push_in/pull_out fraction of eye-target distance (0.15), orbit deg about target vertical (30), crane_up/crane_down pitch deg (15) with target ±0.25 subject heights, truck subject heights camera-right (0.5), handheld drift (1 = 0.004 m/m at 0.42 Hz), follow spring Hz > 0 (1.2)."
               },
               "start_frame": {
                 "type": "integer",
@@ -27031,7 +27647,7 @@
           "maximum": 8192
         },
         "size": {
-          "description": "Default frame width and height in px, 1..=8192, default 512.",
+          "description": "Default frame width and height in px, positive, default 512.",
           "type": "integer",
           "minimum": 1,
           "maximum": 8192
@@ -27116,7 +27732,7 @@
         },
         "volumetric_scale": {
           "title": "Not read: framing-qa does not render",
-          "description": "Render heavy volumetric passes (local-light scatter, opted-in extension PostVfx passes such as plume/steam/cloud raymarches) at this fraction of the output size and depth-aware bilateral-upsample them; the opaque body stays full-res. \"auto\" = 0.5 at 1280x720 and above, else 1.0. Default \"auto\" (0.5 at 1280x720 and above, else 1.0); set 1.0 to force full-res bypass.",
+          "description": "Native resolution (1.0) by default. Explicit 0.25..1 scales local-light scatter and opted-in GPU passes only. Explicit \"auto\" uses 0.5 at >=921600 pixels, else 1. Smaller targets use depth-aware bilateral upsampling.",
           "oneOf": [
             { "type": "number", "minimum": 0.25, "maximum": 1 },
             { "const": "auto" }
@@ -27174,7 +27790,7 @@
                 "title": "Time speed multiplier at this key",
                 "type": "number",
                 "minimum": 0,
-                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d steps one frame at most its max_frame_dt (default 1/15 s)."
+                "description": "Simulation speed multiplier (>= 0), no upper limit: physics, cloth and particles still step at 120 Hz of simulated time, so their cost grows with the integrated simulated time; vfx_fluid_2d follows the full clock unless max_frame_dt is set."
               },
               "curve": {
                 "description": "Ease from this key's scale to the next; hold/step keep it until the next key.",
@@ -27693,6 +28309,7 @@
       ]
     },
     "film_aerial_fog": {
+      "description": "True or a colour/density object without distances fits haze to the scene. On shots the start is the median focus distance, the end is the median projected scene extent (at least twice focus), and the middle is their geometric mean. Explicit distances in metres keep manual control. False disables haze.",
       "oneOf": [
         {
           "type": "boolean"
@@ -28167,7 +28784,7 @@
         },
         "cpu_max_instances": {
           "title": "CPU renderer instance cap; thins the group",
-          "description": "CPU renderer only: draws every (instance count / cpu_max_instances)-th instance of this group, at most cpu_max_instances; default 256. A thinned group is listed in the response adjusted array (why cpu_instance_cap). The GPU draws every instance.",
+          "description": "CPU draws all instances by default. An explicit positive cap thins the group for previews and reports cpu_instance_cap in adjusted. GPU draws all instances.",
           "type": "integer",
           "minimum": 1
         },
@@ -28185,8 +28802,7 @@
             "count": {
               "description": "Target instance count; rejected samples can leave fewer. At most count x 6 tries.",
               "type": "integer",
-              "minimum": 1,
-              "maximum": 50000
+              "minimum": 1
             },
             "radius": {
               "title": "Scatter disk outer radius, world XZ m",
@@ -30105,128 +30721,37 @@
         "moves": {
           "type": "object",
           "description": "One row per move (plan): times s, speeds m/s, src proc or clip:<name>. Columns: i, do, t0, t1, dist_m, v_mean, v_peak, Fr, gait, stride_m, cad_hz, duty, src.",
-          "properties": {
-            "cols": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            }
-          }
+          "$ref": "#/$defs/result_mg_table"
         },
         "steps": {
           "type": "object",
           "description": "One row per footfall of the plan: touchdown and liftoff s, foothold [x, z] model space. Columns: limb, td, lo, x, z.",
-          "properties": {
-            "cols": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            }
-          }
+          "$ref": "#/$defs/result_mg_table"
         },
         "balance": {
           "type": "object",
           "description": "One row per move. ZMP p = c_h - (c_y - ground) c''_h / (c''_y + g) from central differences of the posed COM; capture point c_h + c'_h sqrt((c_y - ground)/g); support polygon = convex hull of the planted contact nodes padded by tuning foot_pad h; out = distance outside it; flight_s = time with no planted contact; margin_min_cm = smallest ZMP distance inside the edge (negative = outside), null when the move is all flight. Columns: i, zmp_out_cm, zmp_out_s, cp_out_cm, flight_s, margin_min_cm.",
-          "properties": {
-            "cols": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            }
-          }
+          "$ref": "#/$defs/result_mg_table"
         },
         "peaks": {
           "type": "object",
           "description": "One row per move: peak |COM acceleration| horizontal and vertical (m/s^2, posed COM), planned jerk (m/s^3), body yaw rate and acceleration (deg/s, deg/s^2; rig forward carried by the root), vertical angular momentum about the COM sum m[(r - c) x (v - v_c)]_y + m k^2 w_y and its rate (kg m^2/s, kg m^2/s^2). Columns: i, a_h, a_v, jerk_plan, yaw_dps, yaw_acc_dps2, Lz, dLz.",
-          "properties": {
-            "cols": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            }
-          }
+          "$ref": "#/$defs/result_mg_table"
         },
         "limits": {
           "type": "object",
           "description": "Rows where a limit shaped the plan (corner, accel, yaw, reach ...), field = the request path that sets it. Columns: what, field, t0, t1, want, used.",
-          "properties": {
-            "cols": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            }
-          }
+          "$ref": "#/$defs/result_mg_table"
         },
         "slide": {
           "type": "object",
           "description": "Rows per stance whose contact node moved horizontally while planted: largest distance from its first planted position (cm), td = stance start s. Columns: limb, td, slide_cm.",
-          "properties": {
-            "cols": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            }
-          }
+          "$ref": "#/$defs/result_mg_table"
         },
         "reach": {
           "type": "object",
           "description": "Rows per stance where the limb's two-bone chain sat at full extension or its fold limit: first and last such s, deficit_cm = largest contact node height above ground on those frames. Columns: limb, t0, t1, deficit_cm.",
-          "properties": {
-            "cols": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "rows": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            }
-          }
+          "$ref": "#/$defs/result_mg_table"
         }
       }
     },
@@ -30301,8 +30826,7 @@
         "steps": {
           "description": "Recorded edits to revert, newest first. Ignored when checkpoint_id is set.",
           "type": "integer",
-          "minimum": 1,
-          "maximum": 24
+          "minimum": 1
         },
         "checkpoint_id": {
           "description": "Revert back through the edit that returned this id. Overrides steps.",
@@ -30449,8 +30973,7 @@
           "items": {
             "type": "string"
           },
-          "minItems": 1,
-          "maxItems": 16
+          "minItems": 1
         },
         "onion_frames": {
           "description": "Frames drawn as ghost poses, snapped to nearest sample. Omitted = start, 1/4, peak motion, 3/4, end.",
@@ -30459,14 +30982,12 @@
             "type": "integer",
             "minimum": 0
           },
-          "minItems": 1,
-          "maxItems": 12
+          "minItems": 1
         },
         "tick_step": {
           "description": "Draws a speed-coloured dot every Nth sampled frame on trails. Omitted = 1, or 2 past 45 frames.",
           "type": "integer",
-          "minimum": 1,
-          "maximum": 30
+          "minimum": 1
         },
         "floor_y": {
           "title": "Floor height of drawn grid and motion_diff, m",
@@ -31149,7 +31670,7 @@
           "default": 2
         },
         "sdf_resolution": {
-          "description": "sdf_fillet voxels along a part's longest axis. A part whose grid (cells x 32 B) exceeds the working-memory budget (--mem-mb) is rejected above 128; at 128 or less its grid is cropped to 148 cells per axis from the low corner and listed in adjusted (sdf_grid_cropped, used = the cell counts).",
+          "description": "sdf_fillet voxels along a part's longest axis. The full padded grid (32 bytes per voxel) must fit the working-memory budget (--mem-mb).",
           "type": "integer",
           "minimum": 1,
           "default": 56
@@ -31840,7 +32361,7 @@
           }
         },
         "size": {
-          "description": "Side in px of each rendered view cell, >= 128; default 384 (hero 512, fast 256). No upper cap: size x size x 32 B (four views, the 2x2 grid, one view's work buffers) plus baked triangles x 312 B must fit the working-memory budget (--mem-mb), else the run is rejected before rendering with the numbers; the estimate applies only when size > 768 or max_baked_triangles > 5000000. renderer gpu also needs size <= the GPU's texture limit (auto then draws on the CPU).",
+          "description": "Side in px of each rendered view cell, minimum 128. Default 384 (hero 512, fast 256). The views at 32 B per pixel of one cell, active face list and baked triangles at 312 B each must fit working memory. GPU texture dimensions apply when using the GPU.",
           "type": "integer",
           "minimum": 128
         },
@@ -31868,7 +32389,7 @@
         },
         "max_baked_triangles": {
           "title": "Triangle cap for baked-submesh export",
-          "description": "export_mode baked-submesh: most triangles the baked shells may hold; when active triangles x (layers - 1) is larger, the baked layer count drops to max(1, max_baked_triangles / active triangles) and the export warnings list baked_layers_clamped_to_max_triangles. Default 250000. No upper cap: when size > 768 or max_baked_triangles > 5000000, baked triangles x 312 B (plus the views, see size) must fit the working-memory budget (--mem-mb).",
+          "description": "Optional cap for baked-submesh export. Defaults to all requested layers subject to working memory. An explicit cap reduces whole layers with a warning. A cap below one active layer is rejected.",
           "type": "integer",
           "minimum": 100
         },
@@ -32361,6 +32882,8 @@
     }
   },
   "x-cli": {
+    "job_preferences": "All jobs support --prefer quality or --prefer speed via submit, direct commands and stream. Dry-run shows recommendations per job and batch step. Empty patches preserve settings. --override wins.",
+    "shot_preferences": "submit --dry-run returns result.recommendations. Use --prefer speed --scope preview for review, --prefer quality for delivery. Explicit --override wins. Omit --prefer to keep the original settings.",
     "world": "shot state_out writes the end-frame world (actors/lights/materials/triggers); the next cut reads it with initial_state (+ actors[].inherit_state). material_keys and proximity_triggers drive lights/emission per frame on CPU and GPU; events_out/result.events give enter/exit frames for SFX/subtitle sync.",
     "recipes": {
       "temporal_continuity": {
@@ -32540,6 +33063,7 @@
     "describe": "formframe tool index --json (~1.8 KB) | formframe tool domain <domain> --json | formframe tool describe --op <op> --json (one-level field summary; --fields a.b expands a sub-field; --full restores the full op schema) | formframe tool template <op|workflow> --json (full legacy schema: formframe tool describe --json without --op)",
     "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
     "dry_run": "formframe batch --dry-run --json manifest.json",
+    "stream": "formframe stream --help (shared daemon, per-client JSONL, save/use, unset/splice/patch, pick/get)",
     "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--pin|--no-pin] [--pipe NAME]",
     "output": "{result,metrics,adjusted?} or {error,metrics,adjusted?}; a CLI-level failure (arguments, job file, connection) prints {error} and exits 1. Synchronous result schemas are result_<op>. Async submission returns result_queued. Read the completed operation result with job-status or job-wait. Relative paths resolve at the manifest. IDs use #index.",
     "batch": "@id is the previous product; @id.cameras the cameras path; @id.result.field selects receipt JSON. Outputs isolated by action/version.",

@@ -1,5 +1,5 @@
 use super::super::types::{AnchorRef, PatternMode, RawMesh, RegionBound, SinkSpec};
-use super::{merge_raw_meshes, orient_from_y};
+use super::{check_copies, copies, orient_from_y};
 use crate::modeler::SurfaceIndex;
 use crate::{Q, R, V};
 
@@ -53,6 +53,12 @@ pub(in crate::modeler) fn build_indexed_pattern(
             let y0 = resolve_y(from)?;
             let y1 = resolve_y(to)?;
             let [a0, a1] = angle_range_deg.unwrap_or([0.0, 360.0]);
+            // Explicit counts are known up front. For spacing-driven patterns check each
+            // projected row before appending it, including all earlier placements.
+            if *rows == 0 || *count_per_row == Some(0) {
+                return crate::fail_hint("pattern produced no instances", "increase count or rows");
+            }
+            check_copies(item_mesh, rows.saturating_mul(count_per_row.unwrap_or(1)))?;
             for row in 0..*rows {
                 let y = if *rows == 1 {
                     (y0 + y1) * 0.5
@@ -86,6 +92,9 @@ pub(in crate::modeler) fn build_indexed_pattern(
                         0
                     }
                 });
+                if count != 0 {
+                    check_copies(item_mesh, points.len().saturating_add(count))?;
+                }
                 for i in 0..count {
                     let s = total
                         * ((i as f64 + if *stagger && row % 2 == 1 { 0.5 } else { 0.0 })
@@ -116,6 +125,7 @@ pub(in crate::modeler) fn build_indexed_pattern(
             };
             let u = orient_from_y(V(1.0, 0.0, 0.0), *up);
             let v = orient_from_y(V(0.0, 0.0, 1.0), *up);
+            check_copies(item_mesh, u_count.saturating_mul(*v_count))?;
             for i in 0..*u_count {
                 for j in 0..*v_count {
                     points.push(project(
@@ -142,8 +152,9 @@ pub(in crate::modeler) fn build_indexed_pattern(
                 let n = count.unwrap_or_else(|| {
                     spacing
                         .filter(|s| *s > 0.0)
-                        .map_or(0, |s| (total / s).floor() as usize + 1)
+                        .map_or(0, |s| ((total / s).floor() as usize).saturating_add(1))
                 });
+                check_copies(item_mesh, n)?;
                 if curve.len() >= 2 {
                     for i in 0..n {
                         let s = if n == 1 {
@@ -172,22 +183,17 @@ pub(in crate::modeler) fn build_indexed_pattern(
         SinkSpec::Meters(x) => *x,
         SinkSpec::Fraction(x) => item_mesh.aabb().map_or(0.0, |b| b.size().1) * x,
     };
-    let parts: Vec<RawMesh> = points
-        .into_iter()
-        .map(|(p, n)| {
-            let n = if n.len() > 1e-12 { n.unit() } else { V::Y };
-            let q = Q::arc(V::Y, n);
-            let mut m = item_mesh.clone();
-            for v in &mut m.pos {
-                *v = q.rot(*v) + p - n * depth;
-            }
-            for v in &mut m.nrm {
-                *v = q.rot(*v);
-            }
-            m
-        })
-        .collect();
-    Ok(merge_raw_meshes(&parts))
+    Ok(copies(item_mesh, points.len(), |i, positions, normals| {
+        let (p, n) = points[i];
+        let n = if n.len() > 1e-12 { n.unit() } else { V::Y };
+        let q = Q::arc(V::Y, n);
+        for v in positions {
+            *v = q.rot(*v) + p - n * depth;
+        }
+        for v in normals {
+            *v = q.rot(*v);
+        }
+    })?)
 }
 
 #[cfg(test)]

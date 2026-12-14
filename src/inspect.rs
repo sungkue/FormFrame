@@ -8,6 +8,9 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
+
+type BinChunk = (File, u64);
+
 impl Model {
     pub fn compact(&self, rig_roles: &J) -> R<J> {
         let world = self.world(&self.rest);
@@ -256,7 +259,7 @@ impl Model {
         Ok(arr(clips))
     }
 
-    fn peek_doc(p: &Path) -> R<(J, Option<(File, u64)>, u64)> {
+    fn peek_doc(p: &Path) -> R<(J, Option<BinChunk>, u64)> {
         let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let file_len = f.metadata()?.len();
         let mut header = [0; 20];
@@ -301,8 +304,38 @@ impl Model {
         }
     }
 
+    /// SHA-256 over the ordered file digests of the model and its external buffers and images.
+    pub fn source_digest(p: &Path) -> R<String> {
+        let (doc, _, _) = Self::peek_doc(p)?;
+        Self::digest_sources(p, &doc)
+    }
+
+    pub(crate) fn digest_sources(p: &Path, doc: &J) -> R<String> {
+        use crate::batch::sha256::{Hash, hash_file};
+        let mut h = Hash::new()?;
+        h.add(hash_file(p)?.as_bytes())?;
+        let mut parent = None;
+        for source in doc["buffers"].list()?.iter().chain(doc["images"].list()?) {
+            if let Ok(uri) = source["uri"].s()
+                && !uri.starts_with("data:")
+            {
+                let dir = match &parent {
+                    Some(dir) => dir,
+                    None => parent.insert(crate::buffers::resource_dir(p)?),
+                };
+                let dep = crate::buffers::external_path(dir, uri)?;
+                h.add(hash_file(&dep)?.as_bytes())?;
+            }
+        }
+        h.finish()
+    }
+
     pub fn inspect_should_fast_path(p: &Path) -> R<bool> {
         let (doc, _, file_len) = Self::peek_doc(p)?;
+        Self::fast_inspection(&doc, file_len)
+    }
+
+    pub(crate) fn fast_inspection(doc: &J, file_len: u64) -> R<bool> {
         if file_len > 512 * 1024 || !doc["images"].list()?.is_empty() {
             return Ok(true);
         }
@@ -315,13 +348,13 @@ impl Model {
                     && let Some(a) = accs.get(pi)
                 {
                     let vc = a["count"].opt_u(0)?;
-                    total_verts += vc;
+                    total_verts = total_verts.saturating_add(vc);
                     if let Ok(ii) = prim["indices"].u()
                         && let Some(ia) = accs.get(ii)
                     {
-                        total_tris += ia["count"].opt_u(0)? / 3;
+                        total_tris = total_tris.saturating_add(ia["count"].opt_u(0)? / 3);
                     } else {
-                        total_tris += vc / 3;
+                        total_tris = total_tris.saturating_add(vc / 3);
                     }
                 }
             }
@@ -330,7 +363,25 @@ impl Model {
     }
 
     pub fn inspect_fast(p: &Path, compact: bool, rig_roles: &J) -> R<J> {
-        let (doc, mut bin_info, _) = Self::peek_doc(p)?;
+        let (doc, bin_info, _) = Self::peek_doc(p)?;
+        Self::inspect_doc(p, compact, rig_roles, doc, bin_info)
+    }
+
+    pub(crate) fn inspect_auto(p: &Path, compact: bool, rig_roles: &J) -> R<Option<J>> {
+        let (doc, bin_info, len) = Self::peek_doc(p)?;
+        if !Self::fast_inspection(&doc, len)? {
+            return Ok(None);
+        }
+        Self::inspect_doc(p, compact, rig_roles, doc, bin_info).map(Some)
+    }
+
+    fn inspect_doc(
+        p: &Path,
+        compact: bool,
+        rig_roles: &J,
+        doc: J,
+        mut bin_info: Option<BinChunk>,
+    ) -> R<J> {
         if doc["asset"]["version"].s()? != "2.0" {
             return fail("expected glTF 2.0");
         }
@@ -537,7 +588,7 @@ impl Model {
         }
 
         // Probe image headers without decoding pixels
-        let parent_dir = p.parent().unwrap_or_else(|| Path::new("."));
+        let mut parent_dir = None;
         let mut tex_meta = Vec::new();
         for (idx, img) in m.doc["images"].list()?.iter().enumerate() {
             let mut probed: Option<(&'static str, usize, usize)> = None;
@@ -572,8 +623,13 @@ impl Model {
                         }
                     }
                 } else {
-                    let ext_p = parent_dir.join(uri_s);
-                    if let Ok(mut ef) = File::open(&ext_p) {
+                    let dir = match &parent_dir {
+                        Some(dir) => dir,
+                        None => parent_dir.insert(crate::buffers::resource_dir(p)?),
+                    };
+                    if let Ok(ext_p) = crate::buffers::external_path(dir, uri_s)
+                        && let Ok(mut ef) = File::open(ext_p)
+                    {
                         byte_len = ef.metadata().map(|md| md.len() as usize).unwrap_or(0);
                         let mut hdr_buf = vec![0u8; byte_len.min(64 * 1024)];
                         if ef.read_exact(&mut hdr_buf).is_ok() {

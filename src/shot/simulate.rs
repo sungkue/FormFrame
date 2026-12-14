@@ -11,14 +11,20 @@ pub(super) struct Vfx {
 }
 
 impl Vfx {
-    pub(super) fn simulate(j: &J, scene: &mut Scene, world: &World, plan: &OutputPlan) -> R<Self> {
+    pub(super) fn simulate(
+        j: &J,
+        scene: &mut Scene,
+        world: &World,
+        plan: &OutputPlan,
+        load: crate::ops::Load<'_>,
+    ) -> R<Self> {
         let World {
             ref clock,
             start,
             end,
             ..
         } = *world;
-        let (w, h, fps, mem_limit) = (scene.w, scene.h, scene.fps, scene.mem_limit);
+        let (fps, mem_limit) = (scene.fps, scene.mem_limit);
         let zero = scene.names.is_empty();
         let video = matches!(plan.frames, Some(Frames::Video(_)));
         let actors = &scene.actors;
@@ -93,27 +99,26 @@ impl Vfx {
                 start,
                 end,
                 fps,
-                &clock,
+                clock,
                 &mut remaining,
                 sample_world,
             )?
         };
         let mut effects = crate::vfx::Effects::new(
             j,
+            (&scene.labels, &world.impacts),
             start,
             end,
             fps,
-            &clock,
+            clock,
             &mut remaining,
             resolve_bone,
             sample_world,
             auto_bones,
             surface,
+            load,
         )?;
-        if video
-            && mem_limit - remaining + scene.names.len() * (w * h * 12 + (12 << 20))
-                > scene.video_limit()
-        {
+        if video && mem_limit - remaining + plan.encoder_bytes > scene.video_limit() {
             return fail("VFX and encoder exceed working memory estimate");
         }
         bake_physics(&mut scene.actors, &mut effects, start, end, fps, clock)?;
@@ -123,13 +128,12 @@ impl Vfx {
                 let (Some(meta), Some(dyn_cfg)) = (a.shell_meta, dyn_cfg_opt) else {
                     continue;
                 };
-                let clock_ref = &clock;
                 a.shell_states = crate::shell::simulate_shell_dynamics(
                     &a.model,
                     &meta,
                     dyn_cfg,
                     |t| {
-                        let (world, place) = a.timeline.at(&a.model, clock_ref.at(t));
+                        let (world, place) = a.timeline.at(&a.model, clock.at(t));
                         if let Some(fm) = a.model.meshes.first() {
                             place.mul(world[fm.node])
                         } else {
@@ -137,11 +141,11 @@ impl Vfx {
                         }
                     },
                     &frame_times,
-                );
+                )?;
             }
         }
-        effects.simulate(start, end, fps, &clock)?;
-        effects.light_budget(j["point_lights"].list()?.len() + j["spot_lights"].list()?.len());
+        effects.simulate(start, end, fps, clock)?;
+        scene.budget = mem_limit - remaining;
         Ok(Self {
             fluid: fluid_system,
             effects,
@@ -205,7 +209,7 @@ fn bake_physics(
                     crate::tick()?;
                     let time = tick as f64 * crate::physics::DT;
                     let (world, place) = a.timeline.at(&a.model, time);
-                    a.physics.advance(time, &world, place);
+                    a.physics.advance(time, &world, place, &a.model)?;
                     tick += 1;
                 }
             }

@@ -819,25 +819,37 @@ fn first_person_camera_cull_self_head_and_third_person_gizmo_cpu_and_gpu() {
     fs::write(&glb, build_glb(&doc, &bin)).unwrap();
 
     for (tag, renderer_flag) in [("cpu", "cpu"), ("auto", "auto")] {
-        let fp_png = tmp.path().join(format!("fp_{tag}.png"));
-        run_json(&format!(
-            r#"{{"op":"shot","model":"{}","renderer":"{renderer_flag}","camera_mode":"first_person","camera":{{"fov_deg":60,"near_clip":0.04,"cull_self_head":true,"forward_axis":[0,0,1]}},"floor":false,"frame":0,"width":96,"height":96,"output":"{}"}}"#,
-            esc_path(&glb),
-            esc_path(&fp_png)
-        ));
-        let raw = decode_png_rgb24(&fp_png);
-        let (mut red_px, mut blue_px) = (0usize, 0usize);
-        for px in raw.chunks_exact(3) {
-            if px[0] > px[2] + 50 && px[0] > 120 {
-                red_px += 1;
+        let fp_pixels = |name: &str, extra: &str| {
+            let fp_png = tmp.path().join(format!("{name}_{tag}.png"));
+            run_json(&format!(
+                r#"{{"op":"shot","model":"{}","renderer":"{renderer_flag}","camera_mode":"first_person","camera":{{"fov_deg":60,"near_clip":0.04,"cull_self_head":true,"forward_axis":[0,0,1]}},"floor":false,"frame":0,"width":96,"height":96{extra},"output":"{}"}}"#,
+                esc_path(&glb),
+                esc_path(&fp_png)
+            ));
+            let raw = decode_png_rgb24(&fp_png);
+            let (mut red_px, mut blue_px) = (0usize, 0usize);
+            for px in raw.chunks_exact(3) {
+                if px[0] > px[2] + 50 && px[0] > 120 {
+                    red_px += 1;
+                }
+                if px[2] > px[0] + 50 && px[2] > 120 {
+                    blue_px += 1;
+                }
             }
-            if px[2] > px[0] + 50 && px[2] > 120 {
-                blue_px += 1;
-            }
-        }
+            (red_px, blue_px)
+        };
+        let (red_px, blue_px) = fp_pixels("fp", "");
         assert!(
             red_px > 400 && blue_px < 10,
             "{tag}: self-head helmet blocked FP lens or red target missing (red={red_px}, blue={blue_px})"
+        );
+        let (red_px, blue_px) = fp_pixels(
+            "fp_hidden",
+            r#","material_keys":[{"frame":0,"match":"TargetRed","visible":false}]"#,
+        );
+        assert!(
+            red_px < 10 && blue_px < 10,
+            "{tag}: hidden target or self-head visible (red={red_px}, blue={blue_px})"
         );
 
         // 3rd person view without vs with show_fp_camera gizmo

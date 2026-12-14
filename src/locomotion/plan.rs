@@ -890,10 +890,9 @@ impl Ctx<'_> {
 
     /// Path from `p0` heading `y0`; `by` offsets are in the frame of the facing `yf` (the facing
     /// before any pre-turn).
-    fn path(&self, legs: &[Leg], p0: P, y0: f64, yf: f64, last: bool) -> R<(Path, Vec<f64>, f64)> {
+    fn path(&self, legs: &[Leg], p0: P, y0: f64, yf: f64, last: bool) -> R<(Path, Vec<f64>)> {
         let (mut pc, mut bounds) = (vec![], vec![]);
         let (mut p, mut h, mut fy) = (p0, y0, yf);
-        let mut total = 0.;
         for (l, leg) in legs.iter().enumerate() {
             let mv = &self.req.moves[leg.i];
             let gp = &self.gps[leg.gait];
@@ -947,8 +946,7 @@ impl Ctx<'_> {
                 }
                 Geometry::InPlace => {}
             }
-            total = pc.iter().map(|q| q.len).sum::<f64>();
-            bounds.push(total);
+            bounds.push(pc.iter().map(|q| q.len).sum());
             fy = match &mv.face {
                 Face::Path => h,
                 Face::Keep => fy,
@@ -969,7 +967,7 @@ impl Ctx<'_> {
                 arc: false,
             });
         }
-        Ok((Path::new(pc, p0, y0), bounds, total))
+        Ok((Path::new(pc, p0, y0), bounds))
     }
 
     /// Speed over the chain: forward/backward passes under accel/decel and the curvature cap
@@ -980,7 +978,6 @@ impl Ctx<'_> {
         legs: &[Leg],
         path: &Path,
         bounds: &[f64],
-        real: f64,
         caps: &[f64],
         ka: f64,
         last: bool,
@@ -1066,7 +1063,11 @@ impl Ctx<'_> {
             end: 0.,
             dur: (total - 1) as f64 * DT,
         };
-        p.end = if last { p.cross(real) } else { p.dur };
+        p.end = if last {
+            p.cross(bounds.last().copied().unwrap_or_default())
+        } else {
+            p.dur
+        };
         p.tb = bounds.iter().map(|&b| p.cross(b)).collect();
         if let Some(x) = p.tb.last_mut() {
             *x = p.end;
@@ -1110,7 +1111,7 @@ impl Ctx<'_> {
                 s: mv.s,
             });
         }
-        let (mut path, mut bounds, mut real) = self.path(&legs, p0, y0, yf, last)?;
+        let (mut path, mut bounds) = self.path(&legs, p0, y0, yf, last)?;
         // "move" with only `s`: the gait follows the Froude number of the length it must cover in
         // s.
         let mut again = false;
@@ -1127,7 +1128,7 @@ impl Ctx<'_> {
             }
         }
         if again {
-            (path, bounds, real) = self.path(&legs, p0, y0, yf, last)?;
+            (path, bounds) = self.path(&legs, p0, y0, yf, last)?;
         }
         let mut caps: Vec<f64> = legs.iter().map(|l| l.v).collect();
         let mut ka = 1.;
@@ -1137,7 +1138,7 @@ impl Ctx<'_> {
                 let span = |caps: &[f64], x: f64, ka: f64| {
                     let mut c2 = caps.to_vec();
                     c2[l] = x;
-                    let p = self.speeds(&legs, &path, &bounds, real, &c2, ka, last);
+                    let p = self.speeds(&legs, &path, &bounds, &c2, ka, last);
                     let (a, b) = p.leg_span(l);
                     b - a
                 };
@@ -1170,7 +1171,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let prof = self.speeds(&legs, &path, &bounds, real, &caps, ka, last);
+        let prof = self.speeds(&legs, &path, &bounds, &caps, ka, last);
         let t0 = sim.t;
         if ka > 1. + 1e-9 {
             let acc = self.gps[legs[0].gait].lim.acc;

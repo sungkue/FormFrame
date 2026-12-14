@@ -51,13 +51,13 @@ pub fn fingerprint(bytes: &[u8]) -> u64 {
     const K1: u64 = 0xe703_7ed1_a0b4_28db;
     const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
     let mut h = K0 ^ (bytes.len() as u64).wrapping_mul(K2);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
         h = mix(h ^ w, K1);
     }
     let mut tail = 0u64;
-    for (i, &b) in chunks.remainder().iter().enumerate() {
+    for (i, &b) in remainder.iter().enumerate() {
         tail |= (b as u64) << (8 * i);
     }
     h = mix(h ^ tail, K2);
@@ -85,6 +85,7 @@ pub fn fingerprint_f32s<const N: usize>(d: &[[f32; N]]) -> u64 {
 pub struct ResidentStats {
     pub hits: u64,
     pub uploads: u64,
+    pub combustion_restores: u64,
 }
 
 struct Slot<V> {
@@ -164,8 +165,22 @@ impl<V> ResidentGpuStore<V> {
             .collect();
         self.remove_all(dead)
     }
+    pub fn trim_after_shot(&mut self, vram: Option<(usize, usize)>, field_bytes: usize) -> Vec<V> {
+        let limit = retention_limit(
+            crate::system::cache_budget().gpu_resident,
+            self.bytes.saturating_add(field_bytes),
+            vram,
+        )
+        .saturating_sub(field_bytes);
+        LAST_LIMIT.store(limit as u64, Ordering::Relaxed);
+        self.trim(limit)
+    }
+
     /// Removes least recently used entries until the rest hold at most `budget` bytes.
     pub fn trim(&mut self, budget: usize) -> Vec<V> {
+        if self.bytes <= budget {
+            return Vec::new();
+        }
         let mut by_age: Vec<(Instant, AssetKey)> = self
             .entries
             .iter()
@@ -195,15 +210,34 @@ impl<V> ResidentGpuStore<V> {
     }
 }
 
-/// `FORMFRAME_CACHE_TTL_S` (default 1800 s), shared with the server's model cache.
+/// `FORMFRAME_CACHE_TTL_S` (default off), shared with the server's model cache.
 pub fn cache_ttl() -> Duration {
     let s = std::env::var("FORMFRAME_CACHE_TTL_S")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(1800);
+        .unwrap_or(0);
     Duration::from_secs(s)
 }
 
+// Retain at most a quarter of dedicated VRAM. Under pressure, release enough
+// idle assets to leave an eighth free for the next shot and other applications.
+fn retention_limit(configured: usize, retained: usize, vram: Option<(usize, usize)>) -> usize {
+    let Some((total, free)) = vram else {
+        return configured;
+    };
+    configured
+        .min(total / 4)
+        .min(retained.saturating_add(free).saturating_sub(total / 8))
+}
+static LAST_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+pub fn last_limit() -> Option<u64> {
+    let bytes = LAST_LIMIT.load(Ordering::Relaxed);
+    (bytes != u64::MAX).then_some(bytes)
+}
+static COMBUSTION_RESTORES: AtomicU64 = AtomicU64::new(0);
+pub fn restored_combustion() {
+    COMBUSTION_RESTORES.fetch_add(1, Ordering::Relaxed);
+}
 static HITS: AtomicU64 = AtomicU64::new(0);
 static UPLOADS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -212,6 +246,7 @@ static EVICTIONS: AtomicU64 = AtomicU64::new(0);
 
 pub fn stats() -> ResidentStats {
     ResidentStats {
+        combustion_restores: COMBUSTION_RESTORES.load(Ordering::Relaxed),
         hits: HITS.load(Ordering::Relaxed),
         uploads: UPLOADS.load(Ordering::Relaxed),
     }
@@ -233,6 +268,15 @@ pub fn record_upload() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_retention_honors_pressure_and_the_configured_ceiling() {
+        use super::retention_limit as limit;
+        assert_eq!(limit(2048, 512, None), 2048);
+        assert_eq!(limit(2048, 512, Some((4096, 3000))), 1024);
+        assert_eq!(limit(2048, 512, Some((4096, 128))), 128);
+        assert_eq!(limit(2048, 100, Some((4096, 0))), 0);
+        assert_eq!(limit(0, 512, Some((4096, 3000))), 0);
+    }
     use super::*;
     use std::sync::atomic::AtomicUsize;
 

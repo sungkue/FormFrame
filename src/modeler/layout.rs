@@ -279,12 +279,14 @@ fn orient_aabb(min_y: V, max_y: V, axis: Dir) -> Aabb {
     bb
 }
 
+type Anchors = BTreeMap<String, (V, V)>;
+
 fn local_shape_bounds_and_anchors(
     part: &PartSpec,
     skel: Option<&LayoutSkeleton>,
     resolved_parts: &BTreeMap<String, LayoutPart>,
-) -> R<(Aabb, BTreeMap<String, (V, V)>)> {
-    let mut extra = BTreeMap::<String, (V, V)>::new();
+) -> R<(Aabb, Anchors)> {
+    let mut extra = Anchors::new();
     let bb = match &part.shape {
         ShapeSpec::Socket => Aabb {
             min: V::default(),
@@ -436,6 +438,7 @@ fn local_shape_bounds_and_anchors(
             }
             bb
         }
+        ShapeSpec::Relief(mesh) => mesh.aabb().ok_or("empty extruded layer")?,
         ShapeSpec::Extrude2d {
             polygon,
             from,
@@ -579,7 +582,7 @@ fn local_shape_bounds_and_anchors(
     Ok((bb, anchors))
 }
 
-pub(super) fn bbox_anchors(bb: Aabb) -> BTreeMap<String, (V, V)> {
+pub(super) fn bbox_anchors(bb: Aabb) -> Anchors {
     let c = bb.center();
     let grip_y = bb.min.1 + (bb.max.1 - bb.min.1) * 0.14;
     let mut a = BTreeMap::new();
@@ -1246,7 +1249,7 @@ pub fn compute_layout(spec: &Spec) -> R<LayoutPlan> {
             f
         };
 
-        let world_anchors: BTreeMap<String, (V, V)> = local_anchors
+        let world_anchors: Anchors = local_anchors
             .iter()
             .map(|(k, (p, n))| {
                 (

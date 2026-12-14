@@ -5,6 +5,7 @@ use crate::discovery::suggest_closest;
 use crate::{J, R, V, fail_hint};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
+pub(crate) mod route;
 
 const SHAPE_KEYS: [&str; 15] = [
     "box",
@@ -877,7 +878,17 @@ fn parse_shape_inner(
             "r_outer", "r_inner", "h", "height", "len", "length", "axis", "segs", "segments",
         ],
         "tube" => &[
-            "path", "points", "r", "radius", "r_start", "r_end", "segs", "segments", "cap",
+            "path",
+            "points",
+            "r",
+            "radius",
+            "r_start",
+            "r_end",
+            "segs",
+            "segments",
+            "cap",
+            "avoid",
+            "clearance",
         ],
         "revolve" => &[
             "profile",
@@ -898,7 +909,19 @@ fn parse_shape_inner(
             "closed_caps",
         ],
         "extrude2d" => &[
-            "polygon", "points", "profile", "depth", "h", "height", "from", "to", "axis",
+            "polygon",
+            "points",
+            "profile",
+            "depth",
+            "h",
+            "height",
+            "from",
+            "to",
+            "axis",
+            "layer",
+            "resolution",
+            "canvas_h",
+            "time_s",
         ],
         "skin" => &["radii", "blend", "voxel", "mirror", "max_tris"],
         "shell" => &[
@@ -986,7 +1009,7 @@ fn parse_shape_inner(
                 },
                 &format!("{ctx}.box.bevel"),
             )?;
-            let b_segs = if *segs_j == J::Null { 3 } else { segs.min(16) };
+            let b_segs = if *segs_j == J::Null { 3 } else { segs };
             ShapeSpec::Box {
                 size,
                 bevel,
@@ -1094,6 +1117,18 @@ fn parse_shape_inner(
                 r_start
             } else {
                 u.parse_nonneg_len(&j["r_end"], &format!("{ctx}.tube.r_end"))?
+            };
+            let path = if j["avoid"] != J::Null {
+                let gap = if j["clearance"] == J::Null {
+                    0.
+                } else {
+                    u.parse_nonneg_len(&j["clearance"], ctx)?
+                };
+                route::detour(u, path, &j["avoid"], r_start.max(r_end) + gap)?
+            } else if j["clearance"] != J::Null {
+                return crate::fail("tube.clearance needs avoid boxes");
+            } else {
+                path
             };
             ShapeSpec::Tube {
                 path,
@@ -1214,6 +1249,38 @@ fn parse_shape_inner(
             }
         }
         "extrude2d" => {
+            if j["layer"] != J::Null {
+                if [
+                    "polygon", "points", "profile", "from", "to", "axis", "h", "height",
+                ]
+                .iter()
+                .any(|k| j[k] != J::Null)
+                {
+                    return crate::fail(
+                        "extrude2d.layer uses depth, canvas_h and resolution on XY, not polygon or axis",
+                    );
+                }
+                let depth = u.parse_pos_len(&j["depth"], ctx)?;
+                let h = if j["canvas_h"] == J::Null {
+                    1.
+                } else {
+                    u.parse_pos_len(&j["canvas_h"], ctx)?
+                };
+                let mesh = super::build::mesh::extrude_layer(
+                    &j["layer"],
+                    j["resolution"].opt_u(128)?,
+                    j["time_s"].opt_f(0.)?,
+                    h,
+                    depth,
+                )?;
+                return Ok(ShapeSpec::Relief(std::sync::Arc::new(mesh)));
+            }
+            if ["resolution", "canvas_h", "time_s"]
+                .iter()
+                .any(|k| j[k] != J::Null)
+            {
+                return crate::fail("resolution, canvas_h and time_s require extrude2d.layer");
+            }
             let poly_j = if j["polygon"] != J::Null {
                 &j["polygon"]
             } else {

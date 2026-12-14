@@ -67,6 +67,7 @@ pub(crate) struct GpuFilmConfig {
     pub tone_mode: i32,
     pub transparent: bool,
     pub ssr: Option<f32>,
+    pub planar_reflection: Option<crate::film::PlanarReflection>,
     pub ssgi: Option<f32>,
     pub npr: crate::material::NprStyle,
     pub outline: Option<GpuOutlineConfig>,
@@ -75,6 +76,7 @@ pub(crate) struct GpuFilmConfig {
     pub ca: Option<f32>,
     pub sharpen: Option<f32>,
     pub fog: Option<([f32; 3], f32, f32, f32)>,
+    pub fog_exp2: bool,
     /// `Film::fog_height`: (base_y world m, falloff m).
     pub fog_height: Option<(f64, f64)>,
     /// `Film::fog_noise`: (scale m, amount, wind [x, z] m/s).
@@ -86,6 +88,7 @@ pub(crate) struct GpuFilmConfig {
     pub grain: Option<[f32; 2]>,
     pub lens: Option<crate::film::LensConfig>,
     pub atmosphere: Option<crate::film::AtmosphereConfig>,
+    pub hdri: Option<crate::film::Hdri>,
     pub background_source: crate::film::BackgroundSource,
     pub shading_flat: bool,
     pub shading_toon: bool,
@@ -105,6 +108,7 @@ pub(crate) struct GpuLightsConfig {
 
 #[derive(Clone, Copy)]
 pub(crate) struct GpuLocalLightConfig {
+    pub ies: Option<[f32; 16]>,
     pub pos: [f32; 3],
     pub color: [f32; 3],
     pub intensity: f32,
@@ -116,6 +120,7 @@ pub(crate) struct GpuLocalLightConfig {
     pub cast_shadows: bool,
     pub shadow_size: usize,
     pub scatter: f32,
+    pub glow: [f32; 2],
 }
 
 impl GpuLocalLightConfig {
@@ -179,6 +184,8 @@ pub(crate) struct GpuInstanceGroupStatic {
     pub crown_center_ext: [f32; 4],
 }
 
+type GltfTexture = (usize, usize, usize, usize, Vec<u8>, Option<AssetKey>);
+
 pub(crate) struct GpuShotSetup {
     pub w: usize,
     pub h: usize,
@@ -196,7 +203,7 @@ pub(crate) struct GpuShotSetup {
     pub meshes: Vec<GpuMeshStatic>,
     pub terrain_mesh_ids: Vec<usize>,
     pub instance_groups: Vec<GpuInstanceGroupStatic>,
-    pub gltf_textures: Vec<(usize, usize, usize, usize, Vec<u8>, Option<AssetKey>)>,
+    pub gltf_textures: Vec<GltfTexture>,
     pub vfx_textures: Vec<(usize, usize, usize, Vec<u8>)>,
     pub custom_shaders: Vec<(usize, usize, CustomShaderSpec)>,
     pub ext_passes: Vec<std::sync::Arc<dyn crate::ext::PreparedRenderShot>>,
@@ -366,6 +373,7 @@ pub(crate) struct GpuFrameInput {
     pub bloom_key: Option<[f32; 2]>,
     /// Screen passes drawn this frame: (index into `GpuShotSetup::screen_shaders`, eased progress, to).
     pub screen: Vec<(usize, f32, crate::screen_shader::ScreenTo)>,
+    pub screen_roots: Vec<[f32; 3]>,
 }
 
 pub(crate) struct GpuFrameOutput {
@@ -385,8 +393,17 @@ pub(crate) struct GpuFrameOutput {
 }
 
 impl GpuFrameOutput {
-    pub(crate) fn unpack(mut self) -> Self {
-        if let Some((w, h, raw, measure)) = self.raw_rgba.take() {
+    pub(crate) fn unpack(mut self, need_masks: bool) -> Self {
+        if let Some((w, h, mut raw, measure)) = self.raw_rgba.take() {
+            if !need_masks && !measure {
+                // Compact in place. Each RGB destination precedes the next RGBA source.
+                for i in 1..w * h {
+                    raw.copy_within(4 * i..4 * i + 3, 3 * i);
+                }
+                raw.truncate(3 * w * h);
+                self.images.push(("rgb".into(), Image { w, h, rgb: raw }));
+                return self;
+            }
             let unpacked =
                 unpack_readback_rgba(self.frame, w, h, &raw, self.is_impact_flash, measure);
             self.images = unpacked.images;
@@ -553,7 +570,7 @@ impl Programs {
         if let Some(id) = self.volumetric {
             return Ok(id);
         }
-        let fs = shaders::volumetric_fs();
+        let fs = super::with_depth_glsl(&shaders::volumetric_fs(), gl.depth_mode());
         lazy_prog(&mut self.volumetric, gl, shaders::FULLSCREEN_VS, &fs)
     }
     fn god_rays(&mut self, gl: &Gl) -> Result<GLuint, String> {
@@ -1003,7 +1020,7 @@ struct UploadedMesh {
 
 /// One cached GPU asset of `WorkerState::resident`.
 enum Resident {
-    Mesh(UploadedMesh),
+    Mesh(Box<UploadedMesh>),
     Tex(GLuint),
 }
 
@@ -1033,6 +1050,7 @@ enum VolSky {
 }
 
 struct ActiveShot {
+    mirror: Option<geometry::MirrorTarget>,
     setup: Arc<GpuShotSetup>,
     meshes: Vec<UploadedMesh>,
     inst_groups: Vec<UploadedInstanceGroup>,
@@ -1081,11 +1099,22 @@ impl ScreenRes {
 
     fn fill(&mut self, gl: &Gl, setup: &GpuShotSetup) -> R<()> {
         // decoded at full size, top row first: t = 0 is the top of the image
-        let image = |path: &str, wrap: usize| -> R<GLuint> {
-            let bytes = std::fs::read(path).map_err(|e| format!("screen_shaders '{path}': {e}"))?;
-            let Some(img) = crate::img_decode::decode_image_rgba(&bytes, 0)? else {
+        let mut budget = crate::system::mem_budget_bytes();
+        let max_side = gl.get_integer(GL_MAX_TEXTURE_SIZE).max(0) as usize;
+        let mut image = |path: &str, wrap: usize| -> R<GLuint> {
+            let bytes = crate::buffers::read_file(std::path::Path::new(path), budget as u64)
+                .map_err(|e| format!("screen_shaders '{path}': {e}"))?;
+            let available = budget.saturating_sub(bytes.capacity());
+            let Some(img) = crate::img_decode::decode_image_rgba_budget(&bytes, available)? else {
                 return fail(&format!("screen_shaders '{path}': not a PNG or JPEG image"));
             };
+            if img.w.max(img.h) > max_side {
+                return fail(&format!(
+                    "screen_shaders '{path}': image {}x{} px exceeds GPU max texture size {max_side} px",
+                    img.w, img.h
+                ));
+            }
+            budget -= img.rgba.len();
             Ok(WorkerState::upload_rgba_tex(
                 gl,
                 img.w,
@@ -1190,16 +1219,18 @@ struct LocalShadowLayers {
 
 /// One entry per local light, at most 32 (`u_ll_*` uniform arrays).
 struct LocalLightUniforms {
+    ies: Vec<[f32; 4]>,
     pos_range: Vec<[f32; 4]>,
     color_int: Vec<[f32; 4]>,
     dir_inner: Vec<[f32; 4]>,
     axis_len: Vec<[f32; 4]>,
     shadow_outer: Vec<[f32; 4]>,
-    scatter: Vec<f32>,
+    scatter_glow: Vec<[f32; 3]>,
 }
 
 /// Per-frame state shared by the passes from the scene FBO on, built once after the shadow maps.
 struct FrameCtx<'a> {
+    reflected: Option<crate::render_types::View>,
     gl: &'a Gl,
     targets: &'a Targets,
     input: &'a GpuFrameInput,
@@ -1219,11 +1250,41 @@ struct FrameCtx<'a> {
 }
 
 impl FrameCtx<'_> {
+    fn set_view_uniforms(&self, prog: GLuint) {
+        let (gl, input, setup) = (self.gl, self.input, &self.shot.setup);
+        let (view, w, h) = match &self.reflected {
+            Some(v) => (v, v.w, v.h),
+            None => (&input.view, setup.sw, setup.sh),
+        };
+        gl.u3f(
+            prog,
+            "u_view_eye",
+            (view.eye - input.origin).a().map(|v| v as f32),
+        );
+        gl.u3f(prog, "u_render_origin", input.origin.a().map(|v| v as f32));
+        gl.u3f(prog, "u_view_right", view.right.a().map(|v| v as f32));
+        gl.u3f(prog, "u_view_up", view.up.a().map(|v| v as f32));
+        gl.u3f(prog, "u_view_back", view.back.a().map(|v| v as f32));
+        gl.u1f(prog, "u_view_focal", view.focal as f32);
+        gl.u2f(prog, "u_view_size", [w as f32, h as f32]);
+        gl.u1i(prog, "u_view_ortho", i32::from(view.ortho));
+        gl.u1f(
+            prog,
+            "u_view_near",
+            gl.depth_mode().near(view.near, view.range[1]),
+        );
+        gl.u2f(
+            prog,
+            "u_view_range",
+            [view.range[0] as f32, view.range[1] as f32],
+        );
+    }
+
     /// Shared lighting uniforms (view, key lights, shadows, environment, local lights).
     fn bind_lighting(&self, prog: GLuint) {
         let (gl, input, setup) = (self.gl, self.input, &self.shot.setup);
         let film = &setup.film;
-        WorkerState::set_view_uniforms(gl, prog, input, setup.sw, setup.sh);
+        self.set_view_uniforms(prog);
         gl.u1i(prog, "u_pbr", i32::from(film.pbr));
         gl.u1i(prog, "u_shading_toon", i32::from(film.shading_toon));
         gl.u1i(
@@ -1250,7 +1311,20 @@ impl FrameCtx<'_> {
         } else {
             gl.u1i(prog, "u_has_dir_shadow", 0);
         }
-        gl.u1i(prog, "u_has_env", i32::from(input.env_levels.is_some()));
+        let hdri = film.hdri.as_ref();
+        gl.u1i(
+            prog,
+            "u_has_env",
+            i32::from(input.env_levels.is_some() || hdri.is_some()),
+        );
+        gl.u1f(
+            prog,
+            "u_hdri_gain",
+            hdri.map_or(-1., |h| h.intensity as f32),
+        );
+        if let Some(h) = hdri {
+            gl.u3fv(prog, "u_hdri_sh", &h.image.sh);
+        }
         gl.u1f(prog, "u_env_max_lod", self.env_max_lod);
         gl.u1i(prog, "u_num_local", self.ll.pos_range.len() as i32);
         if !self.ll.pos_range.is_empty() {
@@ -1259,6 +1333,10 @@ impl FrameCtx<'_> {
             gl.u4fv(prog, "u_ll_dir_inner", &self.ll.dir_inner);
             gl.u4fv(prog, "u_ll_axis_len", &self.ll.axis_len);
             gl.u4fv(prog, "u_ll_shadow_outer", &self.ll.shadow_outer);
+            gl.u1i(prog, "u_ies_count", (self.ll.ies.len() / 4) as i32);
+            if !self.ll.ies.is_empty() {
+                gl.u4fv(prog, "u_ies", &self.ll.ies);
+            }
         }
         if !self.ls.right_tan.is_empty() {
             gl.u4fv(prog, "u_ls_right_tan", &self.ls.right_tan);
@@ -1286,8 +1364,28 @@ struct WorkerState {
     targets: Option<Targets>,
     cloud_noise_3d: Option<GLuint>,
     shot: Option<ActiveShot>,
+    combustion: Option<combustion::Checkpoint>,
     resident: ResidentGpuStore<Resident>,
     max_tex_size: usize,
+}
+
+fn rgba8_mip_bytes(mut w: usize, mut h: usize) -> usize {
+    let mut bytes = 0;
+    loop {
+        bytes += w * h * 4;
+        if w <= 1 && h <= 1 {
+            return bytes;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+}
+
+#[test]
+fn material_cache_counts_all_levels_including_thin_textures() {
+    assert_eq!(rgba8_mip_bytes(1, 1), 4);
+    assert_eq!(rgba8_mip_bytes(4, 4), (16 + 4 + 1) * 4);
+    assert_eq!(rgba8_mip_bytes(3, 9), (27 + 4 + 2 + 1) * 4);
 }
 
 impl WorkerState {
@@ -1387,6 +1485,9 @@ impl WorkerState {
             self.gl.delete_texture(s.fluid_tex);
             self.gl.delete_texture(s.backdrop_tex);
             self.gl.delete_texture(s.env_tex);
+            if let Some(mirror) = s.mirror {
+                mirror.destroy(&self.gl);
+            }
             if s.vol_sky_fbo != 0 {
                 self.gl.delete_framebuffer(s.vol_sky_fbo);
             }
@@ -1399,8 +1500,14 @@ impl WorkerState {
             for vt in s.vol_ext.iter().chain(&s.vol_post) {
                 vt.destroy(&self.gl);
             }
-            if let Some(v) = s.plume {
-                v.destroy(&self.gl);
+            if let (Some(volume), Some(config)) = (s.plume, s.setup.combustion) {
+                if let Some(old) = self.combustion.replace(combustion::Checkpoint {
+                    config,
+                    volume,
+                    stored: std::time::Instant::now(),
+                }) {
+                    old.volume.destroy(&self.gl);
+                }
             }
             s.screen.destroy(&self.gl);
         }
@@ -1410,10 +1517,22 @@ impl WorkerState {
         let mut dropped = self
             .resident
             .evict(std::time::Instant::now(), resident_cache::cache_ttl());
-        dropped.extend(
-            self.resident
-                .trim(crate::system::cache_budget().gpu_resident),
-        );
+        let vram = self.gl.video_memory();
+        let ttl = resident_cache::cache_ttl();
+        if let Some(field) = self.combustion.take() {
+            let budget = crate::system::cache_budget();
+            let bytes = field.bytes();
+            if bytes <= budget.gpu_resident
+                && (ttl.is_zero() || field.stored.elapsed() < ttl)
+                && vram.is_none_or(|(total, free)| free >= total / 8 && bytes <= total / 4)
+            {
+                self.combustion = Some(field);
+            } else {
+                field.volume.destroy(&self.gl);
+            }
+        }
+        let bytes = self.combustion.as_ref().map_or(0, |field| field.bytes());
+        dropped.extend(self.resident.trim_after_shot(vram, bytes));
         for r in dropped {
             Self::release(&self.gl, r);
         }
@@ -1606,7 +1725,11 @@ impl WorkerState {
         let now = std::time::Instant::now();
         let mut gltf_tex = BTreeMap::new();
         for (actor_idx, tex_id, w, h, rgba, key) in &setup.gltf_textures {
-            let upload = |gl: &Gl| Self::upload_rgba_tex(gl, *w, *h, rgba, [10497, 10497]);
+            let upload = |gl: &Gl| {
+                let tex = Self::upload_rgba_tex(gl, *w, *h, rgba, [10497, 10497]);
+                gl.filter_material_texture();
+                tex
+            };
             let entry = match key {
                 None => (upload(&self.gl), false),
                 Some(k) => match self.resident.get(k, now) {
@@ -1617,8 +1740,7 @@ impl WorkerState {
                     _ => {
                         resident_cache::record_upload();
                         let t = upload(&self.gl);
-                        // RGBA8, no mipmaps
-                        let bytes = w * h * 4;
+                        let bytes = rgba8_mip_bytes(*w, *h);
                         for old in self
                             .resident
                             .insert(k.clone(), Resident::Tex(t), bytes, now)
@@ -1688,7 +1810,7 @@ impl WorkerState {
                 // geometry is fingerprinted into the key; paint is per-shot metadata
                 meshes.push(UploadedMesh {
                     paint: sm.paint,
-                    ..um.clone()
+                    ..um.as_ref().clone()
                 });
                 continue;
             }
@@ -1698,10 +1820,12 @@ impl WorkerState {
                 ..Self::upload_static_mesh(&self.gl, sm, 0)
             };
             let bytes = um.gpu_bytes;
-            for old in self
-                .resident
-                .insert(key.clone(), Resident::Mesh(um.clone()), bytes, now)
-            {
+            for old in self.resident.insert(
+                key.clone(),
+                Resident::Mesh(Box::new(um.clone())),
+                bytes,
+                now,
+            ) {
                 Self::release(&self.gl, old);
             }
             meshes.push(um);
@@ -1870,6 +1994,7 @@ impl WorkerState {
         };
         let vol_post = VolumetricTargets::create(&self.gl, setup.w, setup.h, scale)?;
         self.shot = Some(ActiveShot {
+            mirror: None,
             setup,
             meshes,
             inst_groups,
@@ -1896,37 +2021,16 @@ impl WorkerState {
         Ok(())
     }
 
-    fn set_view_uniforms(gl: &Gl, prog: GLuint, input: &GpuFrameInput, w: usize, h: usize) {
-        let view = &input.view;
-        gl.u3f(
-            prog,
-            "u_view_eye",
-            (view.eye - input.origin).a().map(|v| v as f32),
-        );
-        gl.u3f(prog, "u_render_origin", input.origin.a().map(|v| v as f32));
-        gl.u3f(prog, "u_view_right", view.right.a().map(|v| v as f32));
-        gl.u3f(prog, "u_view_up", view.up.a().map(|v| v as f32));
-        gl.u3f(prog, "u_view_back", view.back.a().map(|v| v as f32));
-        gl.u1f(prog, "u_view_focal", view.focal as f32);
-        gl.u2f(prog, "u_view_size", [w as f32, h as f32]);
-        gl.u1i(prog, "u_view_ortho", i32::from(view.ortho));
-        gl.u1f(
-            prog,
-            "u_view_near",
-            gl.depth_mode().near(view.near, view.range[1]),
-        );
-        gl.u2f(
-            prog,
-            "u_view_range",
-            [view.range[0] as f32, view.range[1] as f32],
-        );
-    }
-
     fn render_frame(&mut self, input: GpuFrameInput) -> R<Option<GpuFrameOutput>> {
         let Some(mut shot) = self.shot.take() else {
             return fail("GPU worker has no active shot");
         };
         let res = self.render_frame_inner(&mut shot, input);
+        if res.is_err()
+            && let Some(volume) = shot.plume.take()
+        {
+            volume.destroy(&self.gl);
+        }
         self.shot = Some(shot);
         res
     }
@@ -1961,6 +2065,16 @@ impl WorkerState {
             && let Some(c) = shot.setup.combustion
             && let Some(tick) = input.combustion_tick
         {
+            if shot.plume.is_none()
+                && let Some(field) = self.combustion.take()
+            {
+                if field.reusable(c, tick) {
+                    resident_cache::restored_combustion();
+                    shot.plume = Some(field.volume);
+                } else {
+                    field.volume.destroy(gl);
+                }
+            }
             if shot.plume.is_none() {
                 shot.plume = Some(combustion::Volume::new(
                     gl,
@@ -1994,7 +2108,15 @@ impl WorkerState {
         let (use_vol_sky, sky_tonemapped) =
             geometry::bake_vol_sky(gl, progs, shot, &input, self.empty_vao)?;
 
-        let f = FrameCtx {
+        if shot.mirror.is_none()
+            && let Some(m) = shot.setup.film.planar_reflection
+            && m.strength > 0.0
+            && input.view.eye.1 > m.y
+        {
+            shot.mirror = Some(geometry::MirrorTarget::create(gl, &shot.setup, m.scale)?);
+        }
+        let mut f = FrameCtx {
+            reflected: None,
             gl,
             targets,
             input: &input,
@@ -2012,6 +2134,7 @@ impl WorkerState {
             use_vol_sky,
             sky_tonemapped,
         };
+        geometry::mirror_pass(&mut f, progs, &mut slots)?;
         geometry::backdrop_floor_pass(&f, progs);
         let ext_view = overlay::ext_view_uniforms(&f);
         overlay::ext_pre_opaque(&f, &ext_view);
@@ -2143,6 +2266,7 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 targets: None,
                 cloud_noise_3d: None,
                 shot: None,
+                combustion: None,
                 resident: ResidentGpuStore::default(),
                 max_tex_size: caps.max_tex_size,
             };
@@ -2166,6 +2290,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 }
             }
             let _ = state.end_shot();
+            if let Some(field) = state.combustion.take() {
+                field.volume.destroy(&state.gl);
+            }
             for r in state.resident.drain() {
                 WorkerState::release(&state.gl, r);
             }
@@ -2440,4 +2567,35 @@ fn generate_cloud_noise_3d() -> Vec<u8> {
         }
     });
     out
+}
+
+#[test]
+fn streamed_rgb_matches_full_readback_for_all_mask_bits() {
+    let frame = |measure| GpuFrameOutput {
+        frame: 7,
+        images: vec![],
+        hero_mask: vec![],
+        vfx_cover: vec![],
+        z_nonzero: vec![],
+        is_impact_flash: false,
+        slots: vec![],
+        emitter_frags: vec![9],
+        raw_rgba: Some((
+            16,
+            16,
+            (0u8..=255).flat_map(|b| [b, !b, b ^ 85, b]).collect(),
+            measure,
+        )),
+    };
+    let rgb = frame(false).unpack(false);
+    let full = frame(false).unpack(true);
+    assert_eq!(rgb.images[0].1.rgb, full.images[0].1.rgb);
+    assert!(rgb.hero_mask.is_empty() && rgb.vfx_cover.is_empty() && rgb.z_nonzero.is_empty());
+    assert_eq!(full.hero_mask[128], 1);
+    assert_eq!(full.vfx_cover[32], 8);
+    assert_eq!(full.z_nonzero[64], 1.);
+    let measured = frame(true).unpack(false);
+    assert_eq!(measured.hero_mask, full.hero_mask);
+    assert_eq!(measured.slots[255], 31);
+    assert_eq!(measured.emitter_frags, [9]);
 }

@@ -128,7 +128,8 @@ fn extract_ref_mask(
     let mut luma = Vec::with_capacity(rw * rh);
     let mut rgb = Vec::with_capacity(rw * rh * 3);
     let mut has_alpha = false;
-    for px in rgba.chunks_exact(4) {
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for px in pixels {
         if px[3] < 250 {
             has_alpha = true;
         }
@@ -144,9 +145,7 @@ fn extract_ref_mask(
     };
 
     let mask = if use_alpha {
-        rgba.chunks_exact(4)
-            .map(|px| u8::from(px[3] >= 128))
-            .collect()
+        pixels.iter().map(|px| u8::from(px[3] >= 128)).collect()
     } else {
         let img = Image { w: rw, h: rh, rgb };
         let mut cfg = obj([]);
@@ -311,13 +310,26 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let axis_max = hi.a()[axis_idx];
     let model_axis_m = (axis_max - axis_min).max(1e-5);
 
+    let memory = crate::system::mem_budget_bytes().saturating_sub(m.footprint());
+    let mut overlay_bytes = 0usize;
     let mut evals = Vec::with_capacity(refs.len());
     for rv in refs {
-        let bytes = std::fs::read(Path::new(rv.image_path))?;
-        let (rw, rh, rgba) = decode_rgba(&bytes, 1024)?;
+        let available = memory.saturating_sub(overlay_bytes);
+        let (rw, rh, rgba) = decode_rgba(Path::new(rv.image_path), available)?;
         if rw < 8 || rh < 8 {
             return fail("reference image too small for shape-diff");
         }
+        // Masks, normals, luminance, gradients and distance maps share the working budget.
+        let fit = |w: usize, h: usize| -> R<()> {
+            let needed = w.saturating_mul(h).saturating_mul(64);
+            if w.saturating_add(h) > u16::MAX as usize || needed > available {
+                return fail(&format!(
+                    "shape-diff {w}x{h} px needs {needed} bytes with a {available}-byte working-memory budget and a u16 distance map"
+                ));
+            }
+            Ok(())
+        };
+        fit(rw, rh)?;
         let (ref_mask, ref_luma) = extract_ref_mask(&rgba, rw, rh, bg_mode, j)?;
         let Some((rx0, rx1, ry0, ry1, rcx, rcy)) = mask_bbox(&ref_mask, rw, rh) else {
             return fail("reference image foreground mask is empty");
@@ -325,7 +337,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         let rw_fg = (rx1 - rx0) as f64;
         let rh_fg = (ry1 - ry0) as f64;
 
-        let view = view_from_camera_spec(m, &world, rv.camera, rw, rh, rv.name, lo, hi)?;
+        let view = view_from_camera_spec(m, &world, rv.camera, (rw, rh), rv.name, lo, hi)?;
         let bufs = render_diagnostic_buffers(m, &world, view, center, radius)?;
         let Some((mx0, mx1, my0, my1, mcx, mcy)) = mask_bbox(&bufs.mask, rw, rh) else {
             return fail("model rendered silhouette is empty in reference view");
@@ -370,17 +382,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         let extent = |lo: usize, hi: usize, src: f64, dst: f64, size: usize| {
             let edge = |v: usize| ((v as f64 - 0.5 - src) * scale + dst).ceil();
             let before = (-edge(lo)).max(0.0) as usize;
-            (before, before + size.max(edge(hi) as usize))
+            (before, before.saturating_add(size.max(edge(hi) as usize)))
         };
         let (width, height) = (rw, rh);
         let (dx, rw) = extent(mx0, mx1, mod_ax, ref_ax, width);
         let (dy, rh) = extent(my0, my1, mod_oy, ref_oy, height);
-        // Distance maps use u16. Budget for masks, normals, luminance, gradients and distance maps.
-        if rw + rh > u16::MAX as usize || rw * rh > crate::system::mem_budget_bytes() / 64 {
-            return fail(
-                "shape-diff aligned silhouette too large; reduce reference size or use auto_align=false",
-            );
-        }
+        fit(rw, rh)?;
         let ref_mask = pad_reference(ref_mask, width, rw, rh, dx, dy);
         let ref_luma = pad_reference(ref_luma, width, rw, rh, dx, dy);
         let (rx0, rx1, ry0, ry1) = (rx0 + dx, rx1 + dx, ry0 + dy, ry1 + dy);
@@ -638,7 +645,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
 
         let overlay = want_overlay.then(|| {
             let mut img = Image::new(width, height);
-            for (pixel, rgb) in img.rgb.chunks_exact_mut(3).enumerate() {
+            for (pixel, rgb) in img.rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let i = (pixel / width + dy) * rw + pixel % width + dx;
                 let r_fg = ref_mask[i] != 0;
                 let m_fg = mod_mask[i] != 0;
@@ -671,6 +678,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             }
             img
         });
+        overlay_bytes += overlay.as_ref().map_or(0, |img| img.rgb.len());
 
         evals.push(ViewEval {
             view_name: rv.name.to_owned(),
@@ -689,6 +697,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         if !overlays.is_empty() {
             let total_w: usize = overlays.iter().map(|i| i.w).sum();
             let max_h: usize = overlays.iter().map(|i| i.h).max().unwrap_or(1);
+            let needed = total_w.saturating_mul(max_h).saturating_mul(3);
+            if needed > memory.saturating_sub(overlay_bytes) {
+                return fail(&format!(
+                    "shape-diff overlay {total_w}x{max_h} px needs {needed} bytes, exceeds the remaining working-memory budget"
+                ));
+            }
             let mut combined = Image::new(total_w, max_h);
             let mut x = 0usize;
             for ov in overlays {
@@ -872,7 +886,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
 
     let suggested_patches: Vec<J> = over_limit
         .iter()
-        .take(5)
+        .take(if compact { 3 } else { over_limit.len() })
         .map(|s| {
             let kind = if s.width_err_pct > 0.0 {
                 "excess volume"
@@ -917,7 +931,10 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
     if compact {
         if !suggested_patches.is_empty() {
-            out["suggested_patches"] = arr(suggested_patches.into_iter().take(3));
+            if over_limit.len() > suggested_patches.len() {
+                out["suggested_patches_omitted"] = num(over_limit.len() - suggested_patches.len());
+            }
+            out["suggested_patches"] = arr(suggested_patches);
         }
         return Ok(out);
     }

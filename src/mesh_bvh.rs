@@ -716,8 +716,6 @@ pub struct ActiveCheckPair {
     pub baseline_vert_depth: HashMap<(u8, u32), f64>,
     /// Inclusive frame spans where a directorial override allows this pair to interpenetrate.
     pub allowed_frames: Vec<[usize; 2]>,
-    /// Mesh edges whose two triangles lie one in each part (one continuous surface); 0 for mesh pairs.
-    pub joined_edges: usize,
 }
 
 impl ActiveCheckPair {
@@ -851,8 +849,6 @@ pub struct PairAggregate {
     /// deepest vertex overlap of the pair in the baseline pose (model units), subtracted per vertex
     /// before max_depth_cm; 0 for pairs of different actors or props
     pub rest_depth: f64,
-    /// see `ActiveCheckPair::joined_edges`
-    pub joined_edges: usize,
 }
 
 impl PairAggregate {
@@ -878,7 +874,6 @@ impl PairAggregate {
                 .baseline_vert_depth
                 .values()
                 .fold(0.0, |a, &d| a.max(d)),
-            joined_edges: pair.joined_edges,
         }
     }
 }
@@ -1174,21 +1169,15 @@ fn canonical_group_adjacent(a: PartGroup, b: PartGroup) -> bool {
     )
 }
 
-/// Parts of one skinned mesh, their adjacent pairs, and per part pair the mesh edges joining them.
-#[allow(clippy::type_complexity)]
+/// Parts of one skinned mesh and their adjacent pairs.
 fn build_mesh_partitions(
     m: &Model,
     mesh: &Mesh,
     body: &Body,
     rest_verts: &[V],
-    tri_neighbors: &[Vec<u32>],
-) -> (
-    Vec<PartPartition>,
-    HashSet<(usize, usize)>,
-    HashMap<(usize, usize), usize>,
-) {
+) -> (Vec<PartPartition>, HashSet<(usize, usize)>) {
     if mesh.binds.is_empty() || mesh.weights.is_empty() || mesh.triangles.len() < 8 {
-        return (Vec::new(), HashSet::new(), HashMap::new());
+        return (Vec::new(), HashSet::new());
     }
     let bind_groups: Vec<PartGroup> = mesh
         .binds
@@ -1210,32 +1199,7 @@ fn build_mesh_partitions(
         }
     }
     if group_tris.len() < 2 {
-        return (Vec::new(), HashSet::new(), HashMap::new());
-    }
-    // part index of each triangle (usize::MAX: no weights); two triangles sharing two vertices
-    // share one mesh edge
-    let mut tri_part = vec![usize::MAX; mesh.triangles.len()];
-    for (pi, ts) in group_tris.values().enumerate() {
-        for &t in ts {
-            tri_part[t as usize] = pi;
-        }
-    }
-    let mut joined: HashMap<(usize, usize), usize> = HashMap::new();
-    for (t, ns) in tri_neighbors.iter().enumerate() {
-        let tv = mesh.triangles[t];
-        for &nt in ns {
-            let (pa, pb) = (tri_part[t], tri_part[nt as usize]);
-            if pa < pb
-                && pb != usize::MAX
-                && mesh.triangles[nt as usize]
-                    .iter()
-                    .filter(|&&v| tv.contains(&v))
-                    .count()
-                    == 2
-            {
-                *joined.entry((pa, pb)).or_default() += 1;
-            }
-        }
+        return (Vec::new(), HashSet::new());
     }
     let parts: Vec<PartPartition> = group_tris
         .into_iter()
@@ -1282,7 +1246,7 @@ fn build_mesh_partitions(
             }
         }
     }
-    (parts, adj_pairs, joined)
+    (parts, adj_pairs)
 }
 
 fn shares_skeleton(
@@ -1345,8 +1309,6 @@ impl MeshCollisionAsset {
         cfg: &MeshCollisionConfig,
     ) -> Self {
         let mut meshes = Vec::with_capacity(m.meshes.len());
-        // per mesh: the mesh edges joining each pair of its parts
-        let mut joined_by_mesh = Vec::with_capacity(m.meshes.len());
         for (idx, mesh) in m.meshes.iter().enumerate() {
             let name = mesh_display_name(m, idx);
             let rest_verts = mesh.skin(baseline_world);
@@ -1360,13 +1322,11 @@ impl MeshCollisionAsset {
             let is_prop = !is_skinned || explicitly_prop || is_prop_name(&name);
             let (is_closed, normal_sign) = check_closed_and_sign(&rest_verts, &mesh.triangles);
             let (vert_adj, tri_neighbors) = build_vert_tri_adj(mesh.verts.len(), &mesh.triangles);
-            let (parts, adjacent_part_pairs, joined) =
-                if cfg.self_collision && is_skinned && !is_prop {
-                    build_mesh_partitions(m, mesh, body, &rest_verts, &tri_neighbors)
-                } else {
-                    (Vec::new(), HashSet::new(), HashMap::new())
-                };
-            joined_by_mesh.push(joined);
+            let (parts, adjacent_part_pairs) = if cfg.self_collision && is_skinned && !is_prop {
+                build_mesh_partitions(m, mesh, body, &rest_verts)
+            } else {
+                (Vec::new(), HashSet::new())
+            };
             meshes.push(MeshAsset {
                 name,
                 is_skinned,
@@ -1444,7 +1404,6 @@ impl MeshCollisionAsset {
                     baseline_tri_pairs: base_tris,
                     baseline_vert_depth: base_depths,
                     allowed_frames,
-                    joined_edges: 0,
                 });
             }
         }
@@ -1494,7 +1453,6 @@ impl MeshCollisionAsset {
                             baseline_tri_pairs: base_tris,
                             baseline_vert_depth: base_depths,
                             allowed_frames,
-                            joined_edges: joined_by_mesh[mi].get(&(pa, pb)).copied().unwrap_or(0),
                         });
                     }
                 }
@@ -2030,7 +1988,6 @@ mod tests {
             baseline_tri_pairs: HashSet::new(),
             baseline_vert_depth: HashMap::new(),
             allowed_frames: Vec::new(),
-            joined_edges: 0,
         };
         let cfg = MeshCollisionConfig {
             enabled: true,

@@ -2,7 +2,9 @@
 //! GLSL in `vfx_fs` mirrors the per-pixel ones (`hg4pi`, `lit_normal_ts`, `wrap_lambert`,
 //! `cracks_coverage`, `flipbook_cell`, `streak_tail`) line by line.
 use crate::json::*;
-use crate::math::{Q, Tr, V};
+#[cfg(test)]
+use crate::math::Q;
+use crate::math::{Tr, V};
 use crate::model::{Mesh, Model};
 use crate::{R, fail};
 use std::f64::consts::TAU;
@@ -78,6 +80,7 @@ pub(crate) fn lit_normal_ts(
 }
 
 /// Wrapped Lambert: max((n.l + wrap) / (1 + wrap), 0); wrap > -1.
+#[cfg(test)]
 pub(crate) fn wrap_lambert(n_dot_l: f64, wrap: f64) -> f64 {
     ((n_dot_l + wrap) / (1. + wrap)).max(0.)
 }
@@ -116,6 +119,7 @@ pub(crate) fn cracks_coverage(
 
 /// Flipbook in image coords (v = 0 is the top row): c = floor(phi) mod frames, cell uv =
 /// ((c mod cols + u) / cols, (floor(c / cols) + v) / rows); returns (uv of c, uv of c + 1 mod frames, fract(phi)).
+#[cfg(test)]
 pub(crate) fn flipbook_cell(
     u: f64,
     v: f64,
@@ -297,6 +301,7 @@ pub(crate) fn spawn_local(
 }
 
 /// Thin flat plate: body plane XZ, normal +Y, `size_m` = [x width, z length] in metres.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Plate {
     pub(crate) area_density: f64,
@@ -308,6 +313,7 @@ pub(crate) struct Plate {
     pub(crate) size_m: [f64; 2],
 }
 
+#[cfg(test)]
 impl Plate {
     /// The `aero` object: area_density_kg_m2 (> 0, 0.08), cd [cd0, cd90] (>= 0, [0.1, 1.2]), cl (1.2), cp (0.25),
     /// rot_damping (>= 0, 0.1), air_density (>= 0 kg/m3, 1.2).
@@ -357,6 +363,7 @@ impl Plate {
 /// L = longest side; plus gravity g. Advances v, q, w by dt in substeps h <= 0.25 / (fastest rate of drag, rotational
 /// drag, pitch stiffness, |w|): v += (drag/m + g) h after the lift turn; world angular momentum += torque h; q turns
 /// by w h. The caller moves the position with the new v.
+#[cfg(test)]
 pub(crate) fn plate_step(
     p: &Plate,
     v: &mut [f64; 3],
@@ -514,18 +521,10 @@ fn rock_faces() -> Vec<[V; 3]> {
 pub(crate) fn builtin_model(name: &str) -> R<Model> {
     let f = |x: f64| f64::from(x as f32);
     let r32 = |p: V| V(f(p.0), f(p.1), f(p.2));
-    let (verts, normals, uvs, triangles, color, roughness, double_sided): (
-        Vec<V>,
-        Vec<V>,
-        Vec<[f64; 2]>,
-        Vec<[usize; 3]>,
-        [f64; 4],
-        f64,
-        bool,
-    ) = match name {
+    let (verts, normals, uvs, triangles, color, roughness, double_sided) = match name {
         "rock" => {
             let faces = rock_faces();
-            let verts = faces.iter().flatten().map(|p| r32(*p)).collect();
+            let verts: Vec<_> = faces.iter().flatten().map(|p| r32(*p)).collect();
             let normals = faces
                 .iter()
                 .flat_map(|[a, b, c]| [r32((*b - *a).cross(*c - *a).unit()); 3])

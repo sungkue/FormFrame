@@ -60,11 +60,10 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     if !input.fluids.is_empty() {
         let fluid_prog = progs.fluid(gl)?;
         gl.use_program(fluid_prog);
-        WorkerState::set_view_uniforms(gl, fluid_prog, input, sw, sh);
+        f.set_view_uniforms(fluid_prog);
         gl.u1i(fluid_prog, "u_scene_rt1", 0);
         gl.u1i(fluid_prog, "u_scene_rt2", 1);
         gl.u1i(fluid_prog, "u_gas_tex", 2);
@@ -145,11 +144,10 @@ pub(super) fn ghost_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     if !input.ghosts.is_empty() {
         let ghost_prog = progs.ghost(gl)?;
         gl.use_program(ghost_prog);
-        WorkerState::set_view_uniforms(gl, ghost_prog, input, sw, sh);
+        f.set_view_uniforms(ghost_prog);
         gl.u1i(ghost_prog, "u_scene_rt1", 0);
         gl.u1i(ghost_prog, "u_scene_rt2", 1);
         gl.active_texture(0);
@@ -333,8 +331,8 @@ fn needs_full(q: &GpuVfxQuad) -> bool {
 }
 
 /// 9. VFX Quads Pass: one vertex buffer per frame and one draw per run of quads with the same
-/// texture (and, on `measure` frames, the same emitter), in quad order, so every target sees the
-/// primitives of a draw per quad. Returns each `measure` run's `GL_SAMPLES_PASSED` query and emitter.
+///    texture (and, on `measure` frames, the same emitter), in quad order, so every target sees the
+///    primitives of a draw per quad. Returns each `measure` run's `GL_SAMPLES_PASSED` query and emitter.
 pub(super) fn vfx_pass(
     f: &FrameCtx,
     progs: &mut Programs,
@@ -343,7 +341,6 @@ pub(super) fn vfx_pass(
     let gl = f.gl;
     let targets = f.targets;
     let input = f.input;
-    let (sw, sh) = (f.shot.setup.sw, f.shot.setup.sh);
     let quads = &input.vfx_quads;
     if quads.is_empty() {
         return Ok(Vec::new());
@@ -361,7 +358,7 @@ pub(super) fn vfx_pass(
     gl.blend_equation(GL_FUNC_ADD);
     gl.use_program(vfx_prog);
     match program {
-        shaders::VfxProgram::Base => WorkerState::set_view_uniforms(gl, vfx_prog, input, sw, sh),
+        shaders::VfxProgram::Base => f.set_view_uniforms(vfx_prog),
         shaders::VfxProgram::Full => {
             f.bind_lighting(vfx_prog);
             gl.u1i(vfx_prog, "u_dir_shadow_tex", 3);

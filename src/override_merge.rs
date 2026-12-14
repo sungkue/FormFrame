@@ -34,6 +34,8 @@ fn reachable(j: &J, segs: &[&str]) -> bool {
     match j {
         J::Null => true,
         J::Obj(m) => m.get(*s).is_none_or(|c| reachable(c, rest)),
+        // Conflict checks compare paths as strings. An array slot must have one spelling.
+        J::Arr(_) if s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) => false,
         J::Arr(a) => s
             .parse::<usize>()
             .ok()

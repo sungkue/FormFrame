@@ -330,7 +330,7 @@ pub fn parse_config(j: &J, diag: f64) -> R<ShellConfig> {
         Err(_) if j["export_mode"] == J::Null => "engine-ready".to_owned(),
         Err(e) => return Err(e),
     };
-    let max_baked_triangles = j["max_baked_triangles"].opt_u(250_000)?;
+    let max_baked_triangles = j["max_baked_triangles"].opt_u(usize::MAX)?;
 
     Ok(ShellConfig {
         preset,
@@ -882,7 +882,7 @@ fn cpu_render_single_view(
             inst as f32 / (layer_count - 1) as f32
         };
 
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let mut sx = [0.0f32; 3];
             let mut sy = [0.0f32; 3];
             let mut sz = [0.0f32; 3];
@@ -1649,15 +1649,9 @@ fn build_procedural_fiber_png(cfg: &ShellConfig, dst: &Path) -> R<Vec<u8>> {
     Ok(bytes)
 }
 
-fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst: &Path) -> R<J> {
-    let mut doc = m.doc.clone();
-    let mut extra = Vec::new();
-    let base_aligned = m.bin.len().next_multiple_of(4);
-    let mut warnings = Vec::new();
-
+fn active_triangles(geom: &ShellGeometry) -> impl Iterator<Item = [usize; 3]> + '_ {
     // Extract ONLY active triangles (skip zero-mask excluded areas completely)
-    let mut active_tris = Vec::new();
-    for tri in geom.indices.chunks_exact(3) {
+    geom.indices.as_chunks::<3>().0.iter().filter_map(|tri| {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
@@ -1665,18 +1659,31 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
         let v1 = geom.verts[i1];
         let v2 = geom.verts[i2];
         if v0.mask <= 0.05 && v1.mask <= 0.05 && v2.mask <= 0.05 {
-            continue;
+            return None;
         }
         let p0 = V(v0.pos[0] as f64, v0.pos[1] as f64, v0.pos[2] as f64);
         let p1 = V(v1.pos[0] as f64, v1.pos[1] as f64, v1.pos[2] as f64);
         let p2 = V(v2.pos[0] as f64, v2.pos[1] as f64, v2.pos[2] as f64);
         if (p1 - p0).cross(p2 - p0).len() <= 1e-14 {
-            continue;
+            return None;
         }
-        active_tris.push([i0, i1, i2]);
-    }
+        Some([i0, i1, i2])
+    })
+}
 
-    let active_src_tris = active_tris.len();
+fn export_baked_submesh(
+    m: &Model,
+    geom: &ShellGeometry,
+    cfg: &ShellConfig,
+    dst: &Path,
+    active_src_tris: usize,
+    effective_layers: usize,
+) -> R<J> {
+    let mut doc = m.doc.clone();
+    let mut extra = Vec::new();
+    let base_aligned = m.bin.len().next_multiple_of(4);
+    let mut warnings = Vec::new();
+
     let total_src_tris = geom.indices.len() / 3;
     let meta = shell_export_metadata(cfg, geom, "baked-submesh");
     attach_shell_extras(&mut doc, meta);
@@ -1696,14 +1703,11 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
         ]));
     }
 
-    let requested_layers = cfg.layers.saturating_sub(1).max(1);
-    let max_tris = cfg.max_baked_triangles.max(1);
-    let effective_layers = if active_src_tris * requested_layers > max_tris {
+    let mut active_tris = Vec::with_capacity(active_src_tris);
+    active_tris.extend(active_triangles(geom));
+    if effective_layers < cfg.layers.saturating_sub(1) {
         warnings.push(st("baked_layers_clamped_to_max_triangles"));
-        (max_tris / active_src_tris).max(1)
-    } else {
-        requested_layers
-    };
+    }
     let baked_triangles = active_src_tris * effective_layers;
     if baked_triangles > 100_000 {
         warnings.push(st("high_baked_triangle_count"));
@@ -1756,7 +1760,7 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
     let mut pos_min = [f32::INFINITY; 3];
     let mut pos_max = [f32::NEG_INFINITY; 3];
 
-    let uv_scale = (cfg.density / 16.0).clamp(1.0, 24.0);
+    let uv_scale = cfg.density / 16.0;
     let coord_scale = (1.0 / geom.diag.max(1e-4)) as f32;
     let ao_strength = cfg.ao;
     let tip_alpha = (0.53 + (1.0 - cfg.taper) * 0.34).clamp(0.52, 0.90);
@@ -1990,39 +1994,45 @@ fn export_baked_submesh(m: &Model, geom: &ShellGeometry, cfg: &ShellConfig, dst:
     ]))
 }
 
-/// `size` and `max_baked_triangles` have no fixed cap: past the old caps (768, 5,000,000) the run
-/// must fit the working-memory budget (`--mem-mb`). Per px of size²: four kept RGB views and the
-/// 2x2 RGB grid, plus one view's colour, depth and coverage buffers while it is drawn. Per baked
-/// triangle: 3 vertices x (position 12 + normal 12 + uv 8 + colour 16 + index 4 B), held in the
-/// attribute arrays and again in the GLB.
-fn check_memory(cfg: &ShellConfig, source_triangles: usize) -> R<()> {
+/// Preflight exactly the complete layers that will be exported, excluding masked faces.
+fn check_memory(cfg: &ShellConfig, active: usize) -> R<usize> {
     const VIEW_BYTES_PER_PX: f64 = (4 * 3 + 4 * 3 + 8) as f64;
+    // Position, normal, UV, colour and index in both attribute arrays and GLB.
     const BYTES_PER_BAKED_TRIANGLE: f64 = (2 * 3 * 52) as f64;
-    // within the old caps every request ran before the estimate existed: keep running them
-    if cfg.cell_size <= 768 && cfg.max_baked_triangles <= 5_000_000 {
-        return Ok(());
-    }
-    let baked = if cfg.export_path.is_some() && cfg.export_mode == "baked-submesh" {
-        // the most export_baked_submesh keeps: layers cut to max_baked_triangles, at least one layer
-        let layers = cfg.layers.saturating_sub(1).max(1) as f64;
-        (source_triangles as f64 * layers).min(cfg.max_baked_triangles.max(source_triangles) as f64)
+    let layers = if active == 0 {
+        0
     } else {
-        0.0
+        if cfg.max_baked_triangles < active {
+            return fail(&format!(
+                "shell: max_baked_triangles {} cannot fit a single active layer of {active} triangles",
+                cfg.max_baked_triangles
+            ));
+        }
+        cfg.layers
+            .saturating_sub(1)
+            .max(1)
+            .min(cfg.max_baked_triangles / active)
     };
+    let baked = (active * layers) as f64;
+    if baked * (3 * 52) as f64 > u32::MAX as f64 {
+        return fail("shell: baked vertex data exceeds the GLB 32-bit length field");
+    }
     let px = cfg.cell_size as f64 * cfg.cell_size as f64;
-    let need = px * VIEW_BYTES_PER_PX + baked * BYTES_PER_BAKED_TRIANGLE;
+    let need = px * VIEW_BYTES_PER_PX
+        + baked * BYTES_PER_BAKED_TRIANGLE
+        + active as f64 * size_of::<[usize; 3]>() as f64;
     let budget = system::mem_budget_bytes() as f64;
     if need > budget {
         let mb = |b: f64| b / (1 << 20) as f64;
         return fail(&format!(
-            "shell: size {} px x {} px x {VIEW_BYTES_PER_PX} B + {baked:.0} baked triangles x {BYTES_PER_BAKED_TRIANGLE} B = {:.0} MB, over the {:.0} MB working-memory budget; lower size or max_baked_triangles, or raise --mem-mb",
+            "shell: size {} px x {} px x {VIEW_BYTES_PER_PX} B + {baked:.0} baked triangles x {BYTES_PER_BAKED_TRIANGLE} B + active faces = {:.0} MB, over the {:.0} MB working-memory budget; lower size or max_baked_triangles, or raise --mem-mb",
             cfg.cell_size,
             cfg.cell_size,
             mb(need),
             mb(budget)
         ));
     }
-    Ok(())
+    Ok(layers)
 }
 
 pub fn execute(m: &Model, j: &J) -> R<J> {
@@ -2033,7 +2043,12 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let diag = (hi - lo).len().max(1e-4);
     let cfg = parse_config(j, diag)?;
     let geom = build_shell_geometry(m, &cfg)?;
-    check_memory(&cfg, geom.indices.len() / 3)?;
+    let active = if cfg.export_path.is_some() && cfg.export_mode == "baked-submesh" {
+        active_triangles(&geom).count()
+    } else {
+        0
+    };
+    let baked_layers = check_memory(&cfg, active)?;
     let (views, cam_meta) = build_diagnostic_views(&geom, &cfg);
 
     let uniforms = ShellUniforms {
@@ -2122,7 +2137,14 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     let export_report = match cfg.export_path.as_deref() {
         Some(dst) => {
             if cfg.export_mode == "baked-submesh" {
-                Some(export_baked_submesh(m, &geom, &cfg, dst)?)
+                Some(export_baked_submesh(
+                    m,
+                    &geom,
+                    &cfg,
+                    dst,
+                    active,
+                    baked_layers,
+                )?)
             } else {
                 Some(export_engine_ready(m, &geom, &cfg, dst)?)
             }
@@ -2417,6 +2439,21 @@ mod tests {
     }
 
     #[test]
+    fn shell_bake_respects_whole_layers_and_active_memory() {
+        let mut cfg = parse_config(&obj([("layers", num(5))]), 1.).unwrap();
+        assert_eq!(check_memory(&cfg, 70_000).unwrap(), 4);
+        cfg.max_baked_triangles = 120;
+        assert_eq!(check_memory(&cfg, 50).unwrap(), 2);
+        assert!(check_memory(&cfg, 121).is_err());
+        assert_eq!(check_memory(&cfg, 0).unwrap(), 0);
+        cfg.layers = 128;
+        cfg.max_baked_triangles = 5_000_000;
+        if system::mem_budget_bytes() < 1_500_000_000 {
+            assert!(check_memory(&cfg, 40_000).is_err());
+        }
+    }
+
+    #[test]
     fn cli_parses_export_flags_and_defaults() {
         let j = parse_cli(&[
             "beast.glb".into(),
@@ -2443,7 +2480,77 @@ mod tests {
         .unwrap();
         let default_cfg = parse_config(&default_j, 2.0).unwrap();
         assert_eq!(default_cfg.export_mode, "engine-ready");
-        assert_eq!(default_cfg.max_baked_triangles, 250_000);
+        assert_eq!(default_cfg.max_baked_triangles, usize::MAX);
+    }
+
+    #[test]
+    fn shell_wind_inherits_until_overridden() {
+        let wind = |x| nums([x, 0., 0.]);
+        let shot = obj([
+            ("wind", wind(1.)),
+            ("shell_dynamics", obj([("wind", wind(2.))])),
+        ]);
+        let base = parse_shell_dynamics(&shot, None).unwrap();
+        let actor = |spec| parse_shell_dynamics(&spec, Some(base)).unwrap().wind;
+        assert_eq!(actor(obj([])), [2., 0., 0.]);
+        assert_eq!(actor(obj([("wind", wind(0.))])), [0.; 3]);
+        assert_eq!(
+            actor(obj([
+                ("wind", wind(0.)),
+                ("shell_dynamics", obj([("wind", wind(3.))]))
+            ])),
+            [3., 0., 0.]
+        );
+        assert!(parse_shell_dynamics(&obj([("wind", wind(1e100))]), None).is_err());
+    }
+
+    #[test]
+    fn shell_resume_matches_cold_after_motion_edit_and_duration_change() {
+        let mut cfg = parse_shell_dynamics(&J::Null, None).unwrap();
+        let times = [0., 0.17, 0.38, 0.52, 0.9, 1.1];
+        let run = |cfg: &ShellDynamicsConfig, edited: bool, count: usize, limit: usize| {
+            system::begin(false);
+            let frames = shell_frames(
+                V(1.23, 0.7, 0.51),
+                cfg,
+                17,
+                |t| {
+                    let shift = if edited && t > 0.4 {
+                        (t - 0.4) * 0.2
+                    } else {
+                        0.
+                    };
+                    Tr {
+                        t: V(t * t, shift, t),
+                        q: Q(V(0., t.sin(), 0.), t.cos()),
+                        ..Default::default()
+                    }
+                    .mat()
+                },
+                &times[..count],
+                limit,
+            )
+            .unwrap();
+            (frames, system::end()["cache_events"].clone())
+        };
+        let limit = 1 << 20;
+        let short = run(&cfg, false, 3, limit).0;
+        let (full, events) = run(&cfg, false, 6, limit);
+        assert_eq!(events["shell_resume"], num(1));
+        assert_eq!(&full[..3], short.as_slice());
+        assert_eq!(full, run(&cfg, false, 6, 0).0);
+        let (changed, events) = run(&cfg, true, 6, limit);
+        assert_eq!(events["shell_resume"], num(1));
+        assert_eq!(changed, run(&cfg, true, 6, 0).0);
+        assert_ne!(changed[3].inertia_lin, full[3].inertia_lin);
+        cfg.material_tint = 0.7;
+        let (tinted, events) = run(&cfg, true, 6, limit);
+        assert_eq!(events["shell_hit"], num(1));
+        assert_eq!(tinted, run(&cfg, true, 6, 0).0);
+        cfg.damping = 0.65;
+        let (damped, events) = run(&cfg, true, 6, limit);
+        assert_eq!(events["shell_miss"], num(1));
+        assert_eq!(damped, run(&cfg, true, 6, 0).0);
     }
 
     #[test]
@@ -2493,7 +2600,7 @@ mod tests {
         };
 
         let meta = parse_shell_asset_meta(&m).expect("engine-ready meta");
-        let cfg = parse_shell_dynamics(&J::Null, None, [0.0; 3]).unwrap();
+        let cfg = parse_shell_dynamics(&J::Null, None).unwrap();
         let frame_times = [0.0, 0.10, 0.25, 0.60, 1.80];
 
         // Smooth jump upward (+Y) + forward surge (+Z) + right yaw spin (-Y around Y), then rest.
@@ -2519,7 +2626,7 @@ mod tests {
             .mat()
         };
 
-        let states = simulate_shell_dynamics(&m, &meta, &cfg, sample, &frame_times);
+        let states = simulate_shell_dynamics(&m, &meta, &cfg, sample, &frame_times).unwrap();
         assert_eq!(states.len(), frame_times.len());
 
         // Rest at t=0 has near-zero bend
@@ -2615,9 +2722,7 @@ pub(crate) fn parse_shell_asset_meta(m: &Model) -> Option<ShellAssetMeta> {
             1.0
         }
     };
-    // The asset's extras skip the request schema and no request field overrides them: the ranges
-    // shots always applied to them stay (length and density narrower than the shell op's), and a
-    // value outside them is clamped and listed in the response.
+    // Asset extras bypass validation. Match the authoring schema when loading them.
     let ranged = |k: &str, d: f32, lo: f32, hi: f32| -> f32 {
         let v = num_f(k, d);
         let used = v.clamp(lo, hi);
@@ -2638,8 +2743,8 @@ pub(crate) fn parse_shell_asset_meta(m: &Model) -> Option<ShellAssetMeta> {
 
     Some(ShellAssetMeta {
         layers,
-        length: ranged("length", 0.055, 1e-4, 2.0),
-        density: ranged("density", 110.0, 4.0, 512.0),
+        length: ranged("length", 0.055, 0.0, 4.0),
+        density: ranged("density", 110.0, 2.0, 512.0),
         clump: ranged("clump", 0.45, 0.0, 1.0),
         taper: ranged("taper", 0.88, 0.0, 0.99),
         curl: ranged("curl", 0.22, -6.0, 6.0),
@@ -2670,9 +2775,8 @@ pub(crate) struct ShellDynamicsConfig {
 }
 
 pub(crate) fn parse_shell_dynamics(
-    j: &J,
+    spec: &J,
     base: Option<ShellDynamicsConfig>,
-    fallback_wind: [f32; 3],
 ) -> R<ShellDynamicsConfig> {
     let mut cfg = base.unwrap_or(ShellDynamicsConfig {
         enabled: true,
@@ -2681,13 +2785,30 @@ pub(crate) fn parse_shell_dynamics(
         inertia_scale: 1.0,
         ang_inertia_scale: 0.75,
         max_bend: 1.15,
-        wind: fallback_wind,
+        wind: [0.; 3],
         wind_gust: 0.35,
         wind_freq: 2.0,
         material_tint: 0.45,
         layers: None,
     });
+    let j = &spec["shell_dynamics"];
+    // At each level, shell-specific wind takes priority over the general wind.
+    let wind = if j["wind"] == J::Null {
+        &spec["wind"]
+    } else {
+        &j["wind"]
+    };
+    if *wind != J::Null {
+        cfg.wind = wind.numbers::<3>()?.map(|v| v as f32);
+        if !cfg.wind.into_iter().all(f32::is_finite) {
+            return fail("shell wind exceeds numeric range");
+        }
+    }
     if *j == J::Null {
+        return Ok(cfg);
+    }
+    if let J::Bool(enabled) = j {
+        cfg.enabled = *enabled;
         return Ok(cfg);
     }
     if j["enabled"] != J::Null {
@@ -2708,10 +2829,6 @@ pub(crate) fn parse_shell_dynamics(
     if j["max_bend"] != J::Null {
         cfg.max_bend = j["max_bend"].f()? as f32;
     }
-    if j["wind"] != J::Null {
-        let w = j["wind"].numbers::<3>()?;
-        cfg.wind = [w[0] as f32, w[1] as f32, w[2] as f32];
-    }
     if j["wind_gust"] != J::Null {
         cfg.wind_gust = j["wind_gust"].f()? as f32;
     }
@@ -2727,7 +2844,7 @@ pub(crate) fn parse_shell_dynamics(
     Ok(cfg)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ShellFrameState {
     pub pivot: [f32; 3],
     pub rot_cols: [[f32; 3]; 3],
@@ -2750,86 +2867,76 @@ fn clamp_v_len(v: V, max_len: f64) -> V {
     }
 }
 
-pub(crate) fn simulate_shell_dynamics(
-    m: &Model,
-    meta: &ShellAssetMeta,
-    cfg: &ShellDynamicsConfig,
-    sample_pose: impl Fn(f64) -> M,
-    frame_times: &[f64],
-) -> Vec<ShellFrameState> {
-    let layers = cfg.layers.unwrap_or(meta.layers).clamp(1, 128);
-    if frame_times.is_empty() {
-        return Vec::new();
-    }
-    let local_center = {
-        let mut pts = Vec::new();
-        for mesh in &m.meshes {
-            pts.extend(mesh.verts.iter().copied());
-        }
-        if let Ok((lo, hi)) = bounds(&[pts]) {
-            lo.lerp(hi, 0.5)
-        } else {
-            V::default()
-        }
-    };
+// Full precision integrator state. Render uniforms are rounded to f32 and cannot be resumed.
+#[derive(Clone, Copy, Default)]
+struct ShellCheckpoint {
+    p: V,
+    q: Q,
+    velocity: V,
+    lin: V,
+    lin_du: V,
+    ang: V,
+    ang_du: V,
+}
 
-    const DT: f64 = 1.0 / 120.0;
+#[derive(PartialEq, Eq, Hash)]
+struct ShellInputs {
+    initial: [[u64; 3]; 7],
+    initial_w: u64,
+    spring: [u32; 5],
+    // Resolved world pivot, rotation and timestep of every integration step.
+    samples: Vec<[u64; 8]>,
+    ends: Vec<usize>,
+}
+
+impl ShellInputs {
+    fn shared_frames(&self, prior: &Self) -> usize {
+        if self.initial != prior.initial
+            || self.initial_w != prior.initial_w
+            || self.spring != prior.spring
+        {
+            return 0;
+        }
+        let shared = self
+            .samples
+            .iter()
+            .zip(&prior.samples)
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.ends
+            .iter()
+            .zip(&prior.ends)
+            .take_while(|(a, b)| a == b && **a <= shared)
+            .count()
+    }
+}
+
+fn integrate_shell(
+    cfg: &ShellDynamicsConfig,
+    initial: ShellCheckpoint,
+    input: &ShellInputs,
+    mut frames: Vec<ShellCheckpoint>,
+) -> R<Vec<ShellCheckpoint>> {
     let w = std::f64::consts::TAU * (cfg.stiffness_hz as f64);
     let zeta = cfg.damping as f64;
     let max_lin = cfg.max_bend as f64;
     let max_ang = max_lin * 1.5;
-
-    let t0 = frame_times[0];
-    let place0 = sample_pose(t0);
-    let mut p_prev = place0.pt(local_center);
-    let mut q_prev = place0.decomp().q;
-    let mut v_prev = V::default();
-    let mut lin_u = V::default();
-    let mut lin_du = V::default();
-    let mut ang_u = V::default();
-    let mut ang_du = V::default();
-
-    let make_state = |place: M, lin: V, ang: V, t: f64| -> ShellFrameState {
-        let q = place.decomp().q;
-        let rx = q.rot(V(1.0, 0.0, 0.0));
-        let ry = q.rot(V(0.0, 1.0, 0.0));
-        let rz = q.rot(V(0.0, 0.0, 1.0));
-        let pv = place.pt(local_center);
-        ShellFrameState {
-            pivot: [pv.0 as f32, pv.1 as f32, pv.2 as f32],
-            rot_cols: [
-                [rx.0 as f32, rx.1 as f32, rx.2 as f32],
-                [ry.0 as f32, ry.1 as f32, ry.2 as f32],
-                [rz.0 as f32, rz.1 as f32, rz.2 as f32],
-            ],
-            inertia_lin: [lin.0 as f32, lin.1 as f32, lin.2 as f32],
-            inertia_ang: [ang.0 as f32, ang.1 as f32, ang.2 as f32],
-            wind: cfg.wind,
-            wind_gust: cfg.wind_gust,
-            wind_freq: cfg.wind_freq,
-            time: t as f32,
-            material_tint: cfg.material_tint,
-            layers,
-        }
-    };
-
-    let mut out = Vec::with_capacity(frame_times.len());
-    out.push(make_state(place0, lin_u, ang_u, t0));
-    if frame_times.len() == 1 {
-        return out;
-    }
-
-    let mut sim_t = t0;
-    for &target_t in &frame_times[1..] {
-        let end_t = target_t.max(sim_t);
-        let steps = (((end_t - sim_t) / DT).round() as usize).max(1);
-        let h_dt = (end_t - sim_t) / (steps as f64);
-        for s in 1..=steps {
-            let t = sim_t + (s as f64) * h_dt;
-            let place = sample_pose(t);
-            let p_now = place.pt(local_center);
-            let q_now = place.decomp().q;
-
+    let ShellCheckpoint {
+        p: mut p_prev,
+        q: mut q_prev,
+        velocity: mut v_prev,
+        lin: mut lin_u,
+        mut lin_du,
+        ang: mut ang_u,
+        mut ang_du,
+    } = frames.last().copied().unwrap_or(initial);
+    let mut first = input.ends[..frames.len()].last().copied().unwrap_or(0);
+    for &end in &input.ends[frames.len()..] {
+        system::check_canceled()?;
+        for sample in &input.samples[first..end] {
+            let [x, y, z, qx, qy, qz, qw, h_dt] = sample.map(f64::from_bits);
+            let p_now = V(x, y, z);
+            let q_now = Q(V(qx, qy, qz), qw);
             let v_now = clamp_v_len((p_now - p_prev) * (1.0 / h_dt.max(1e-5)), 30.0);
             let a_now = clamp_v_len((v_now - v_prev) * (1.0 / h_dt.max(1e-5)), 80.0);
 
@@ -2858,10 +2965,182 @@ pub(crate) fn simulate_shell_dynamics(
             q_prev = q_now;
             v_prev = v_now;
         }
-        sim_t = end_t;
-        let place_end = sample_pose(end_t);
-        out.push(make_state(place_end, lin_u, ang_u, end_t));
-    }
 
-    out
+        first = end;
+        frames.push(ShellCheckpoint {
+            p: p_prev,
+            q: q_prev,
+            velocity: v_prev,
+            lin: lin_u,
+            lin_du,
+            ang: ang_u,
+            ang_du,
+        });
+    }
+    Ok(frames)
+}
+
+pub(crate) fn simulate_shell_dynamics(
+    m: &Model,
+    meta: &ShellAssetMeta,
+    cfg: &ShellDynamicsConfig,
+    sample_pose: impl Fn(f64) -> M,
+    frame_times: &[f64],
+) -> R<Vec<ShellFrameState>> {
+    let layers = cfg.layers.unwrap_or(meta.layers).clamp(1, 128);
+    if frame_times.is_empty() {
+        return Ok(Vec::new());
+    }
+    let local_center = {
+        let mut pts = Vec::new();
+        for mesh in &m.meshes {
+            pts.extend(mesh.verts.iter().copied());
+        }
+        if let Ok((lo, hi)) = bounds(&[pts]) {
+            lo.lerp(hi, 0.5)
+        } else {
+            V::default()
+        }
+    };
+
+    shell_frames(
+        local_center,
+        cfg,
+        layers,
+        sample_pose,
+        frame_times,
+        system::cache_budget().shared,
+    )
+}
+
+fn shell_frames(
+    local_center: V,
+    cfg: &ShellDynamicsConfig,
+    layers: usize,
+    sample_pose: impl Fn(f64) -> M,
+    frame_times: &[f64],
+    limit: usize,
+) -> R<Vec<ShellFrameState>> {
+    let t0 = frame_times[0];
+    let place0 = sample_pose(t0);
+    let mut state = ShellCheckpoint {
+        p: place0.pt(local_center),
+        q: place0.decomp().q,
+        ..Default::default()
+    };
+    let make_state = |place: M, lin: V, ang: V, t: f64| -> ShellFrameState {
+        let q = place.decomp().q;
+        let rx = q.rot(V(1.0, 0.0, 0.0));
+        let ry = q.rot(V(0.0, 1.0, 0.0));
+        let rz = q.rot(V(0.0, 0.0, 1.0));
+        let pv = place.pt(local_center);
+        ShellFrameState {
+            pivot: [pv.0 as f32, pv.1 as f32, pv.2 as f32],
+            rot_cols: [
+                [rx.0 as f32, rx.1 as f32, rx.2 as f32],
+                [ry.0 as f32, ry.1 as f32, ry.2 as f32],
+                [rz.0 as f32, rz.1 as f32, rz.2 as f32],
+            ],
+            inertia_lin: [lin.0 as f32, lin.1 as f32, lin.2 as f32],
+            inertia_ang: [ang.0 as f32, ang.1 as f32, ang.2 as f32],
+            wind: cfg.wind,
+            wind_gust: cfg.wind_gust,
+            wind_freq: cfg.wind_freq,
+            time: t as f32,
+            material_tint: cfg.material_tint,
+            layers,
+        }
+    };
+
+    let mut out = Vec::with_capacity(frame_times.len());
+    out.push(make_state(place0, state.lin, state.ang, t0));
+    let mut sim_t = t0;
+    static CACHE: crate::bake_cache::BakeCache<std::sync::Arc<ShellInputs>, Vec<ShellCheckpoint>> =
+        crate::bake_cache::BakeCache::new();
+    // Bound temporary pose samples even for long shots. Rendering attributes are applied afresh.
+    for chunk in frame_times[1..].chunks(256) {
+        let mut inputs = ShellInputs {
+            initial: [
+                state.p,
+                state.q.0,
+                state.velocity,
+                state.lin,
+                state.lin_du,
+                state.ang,
+                state.ang_du,
+            ]
+            .map(|v| v.a().map(f64::to_bits)),
+            initial_w: state.q.1.to_bits(),
+            spring: [
+                cfg.stiffness_hz,
+                cfg.damping,
+                cfg.inertia_scale,
+                cfg.ang_inertia_scale,
+                cfg.max_bend,
+            ]
+            .map(f32::to_bits),
+            samples: Vec::new(),
+            ends: Vec::with_capacity(chunk.len()),
+        };
+        let mut places = Vec::with_capacity(chunk.len());
+        for &target_t in chunk {
+            system::check_canceled()?;
+            let end_t = target_t.max(sim_t);
+            let steps = (((end_t - sim_t) / crate::physics::DT).round() as usize).max(1);
+            let h = (end_t - sim_t) / steps as f64;
+            for i in 1..=steps {
+                let place = sample_pose(sim_t + i as f64 * h);
+                let V(x, y, z) = place.pt(local_center);
+                let Q(V(qx, qy, qz), qw) = place.decomp().q;
+                inputs
+                    .samples
+                    .push([x, y, z, qx, qy, qz, qw, h].map(f64::to_bits));
+            }
+            inputs.ends.push(inputs.samples.len());
+            places.push((sample_pose(end_t), end_t));
+            sim_t = end_t;
+        }
+        let key = std::sync::Arc::new(inputs);
+        let mut resumed = false;
+        let (frames, hit) = CACHE.get_or_bake(
+            key.clone(),
+            limit,
+            || {
+                let mut frames = Vec::with_capacity(key.ends.len());
+                if limit > 0 {
+                    let shared = std::cell::Cell::new(0);
+                    if let Some(prev) = CACHE.get_matching(|k, _| {
+                        let n = key.shared_frames(k);
+                        shared.set(n.max(shared.get()));
+                        n
+                    }) {
+                        frames.extend_from_slice(&prev[..shared.get()]);
+                        resumed = true;
+                    }
+                }
+                integrate_shell(cfg, state, &key, frames)
+            },
+            |key, frames| {
+                size_of::<ShellInputs>()
+                    + 2 * size_of::<usize>()
+                    + key.samples.capacity() * size_of::<[u64; 8]>()
+                    + key.ends.capacity() * size_of::<usize>()
+                    + frames.capacity() * size_of::<ShellCheckpoint>()
+            },
+        )?;
+        if limit > 0 {
+            system::cache_event(if hit {
+                "shell_hit"
+            } else if resumed {
+                "shell_resume"
+            } else {
+                "shell_miss"
+            });
+        }
+        for ((place, t), frame) in places.into_iter().zip(frames.iter()) {
+            out.push(make_state(place, frame.lin, frame.ang, t));
+            state = *frame;
+        }
+    }
+    Ok(out)
 }

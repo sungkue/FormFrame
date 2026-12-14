@@ -8,7 +8,7 @@ use crate::{
     math::{M, Q, V},
     model::{Model, World, side},
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct WorldBasis {
@@ -105,7 +105,6 @@ pub struct RedMarker {
 pub struct MotionAnalysis {
     pub basis: WorldBasis,
     pub floor_y: f64,
-    pub frame_count: usize,
     pub sampled_frames: Vec<usize>,
     pub after_worlds: Vec<World>,
     pub com_positions: Vec<V>,
@@ -309,6 +308,16 @@ pub fn collect_markers(m: &Model, rest_world: &World, j: &J) -> Vec<MarkerPoint>
     out
 }
 
+fn analysis_range(last: usize, sheet: Option<&J>) -> R<std::ops::RangeInclusive<usize>> {
+    let Some(j) = sheet else { return Ok(0..=last) };
+    let start = j["start_frame"].opt_u(0)?;
+    let end = j["end_frame"].opt_u(last)?.min(last);
+    if start > end {
+        return crate::fail("motion-sheet: start_frame must be <= end_frame within the clip");
+    }
+    Ok(start..=end)
+}
+
 pub fn analyze_clip(
     before_m: Option<&Model>,
     before_clip: Option<&str>,
@@ -334,19 +343,34 @@ pub fn analyze_clip(
     } else {
         (0.0, "assumed")
     };
-    let total_frames = ((after_clip.duration * fps).round() as usize).max(1) + 1;
-    let stride = (total_frames / 300).max(1);
-    let eff_fps = fps / stride as f64;
-    let frame_indices: Vec<usize> = (0..total_frames).step_by(stride).collect();
-    let n = frame_indices.len();
-
-    let mut after_poses = Vec::with_capacity(n);
+    let last_frame = ((after_clip.duration * fps).round() as usize).max(1);
+    let range = analysis_range(last_frame, before_m.is_none().then_some(j))?;
+    let n = (range.end() - range.start()).saturating_add(1);
+    // Retain all requested frames. Budget the two worlds, rotation history,
+    // marker series, per-frame analysis scratch and support polygons before allocating.
+    let nodes = after_m.rest.len();
+    let baseline = before_m.map_or(0, |m| m.rest.len());
+    let markers = j["motion_diff_bones"].list()?.len().max(nodes);
+    let step_bytes = (nodes + baseline) * size_of::<M>()
+        + nodes * (size_of::<Q>() + size_of::<(f64, f64)>())
+        + (markers + 5) * size_of::<V>()
+        + 2 * size_of::<World>()
+        + 2 * size_of::<Vec<V>>()
+        + size_of::<usize>();
+    crate::dynamics::check_track_size(
+        "motion analysis",
+        n as f64,
+        step_bytes,
+        "shorten the clip or lower fps",
+    )?;
+    let frame_indices: Vec<usize> = range.collect();
+    let mut rotations = Vec::with_capacity(n);
     let mut after_worlds = Vec::with_capacity(n);
     for &f in &frame_indices {
         let t = (f as f64 / fps).min(after_clip.duration);
         let p = after_clip.pose(after_m, t);
         let w = after_m.world(&p);
-        after_poses.push(p);
+        rotations.push(p.iter().map(|tr| tr.q).collect::<Vec<_>>());
         after_worlds.push(w);
     }
 
@@ -362,8 +386,7 @@ pub fn analyze_clip(
             })
             .collect()
     } else {
-        let rw = before_m.map_or_else(|| rest_world.clone(), |bm| bm.world(&bm.rest));
-        vec![rw; n]
+        before_m.map_or_else(Vec::new, |bm| vec![bm.world(&bm.rest); n])
     };
 
     let node_count = after_m.rest.len();
@@ -461,7 +484,7 @@ pub fn analyze_clip(
         for w in &after_worlds {
             pts.push(w[mk.node].pt(mk.offset));
         }
-        let mut peak_f = 0usize;
+        let mut peak_f = frame_indices[0];
         let mut max_delta = 0.0;
         let mut best_d = V::default();
         let mut series = Vec::with_capacity(n);
@@ -488,7 +511,7 @@ pub fn analyze_clip(
         for i in 1..n {
             let ds = (pts[i] - pts[i - 1]).len();
             arc_m += ds;
-            let vel = (pts[i] - pts[i - 1]) * eff_fps;
+            let vel = (pts[i] - pts[i - 1]) * fps;
             let sp = vel.len();
             if sp > peak_vel {
                 peak_vel = sp;
@@ -498,7 +521,7 @@ pub fn analyze_clip(
         }
         let mut peak_acc = 0.0;
         for i in 1..vels.len() {
-            let acc = (vels[i] - vels[i - 1]) * eff_fps;
+            let acc = (vels[i] - vels[i - 1]) * fps;
             let mag = acc.len();
             if mag > peak_acc {
                 peak_acc = mag;
@@ -509,7 +532,7 @@ pub fn analyze_clip(
         let mut max_jerk = 0.0;
         let mut max_jerk_f = frame_indices[0];
         for i in 1..accs.len() {
-            let jmag = (accs[i] - accs[i - 1]).len() * eff_fps;
+            let jmag = (accs[i] - accs[i - 1]).len() * fps;
             if jmag > max_jerk {
                 max_jerk = jmag;
                 max_jerk_f = frame_indices[(i + 1).min(n - 1)];
@@ -757,7 +780,7 @@ pub fn analyze_clip(
                     ground(after_worlds[fi][b].1),
                 );
                 let horiz = (g1.0 - g0.0).hypot(g1.1 - g0.1);
-                let h_speed = horiz * eff_fps;
+                let h_speed = horiz * fps;
                 if h_speed > 0.35 {
                     cur_dist += horiz;
                     let s = *cur_start.get_or_insert(frame_indices[fi - 1]);
@@ -817,7 +840,7 @@ pub fn analyze_clip(
     // the snap patch is score's non_hit_angular_pop: only when thresholds names popping
     let asks_popping = POPPING_KEYS.iter().any(|k| th[*k] != J::Null);
     let mut support_polys = Vec::with_capacity(n);
-    let mut worst_bal: Option<(f64, usize, [f64; 3], bool, [f64; 3])> = None;
+    let mut worst_bal = None;
     let mut worst_capture: Option<(f64, usize)> = None;
     let mut frames_supported = 0usize;
     // [CoM, capture point]: (largest offset outside the polygon m, its frame, frames outside)
@@ -833,8 +856,8 @@ pub fn analyze_clip(
             let com = com_positions[fi];
             let com_g = ground(com);
             let (prev, next) = (fi.saturating_sub(1), (fi + 1).min(n - 1));
-            let com_vel = (com_positions[next] - com_positions[prev])
-                * (eff_fps / (next - prev).max(1) as f64);
+            let com_vel =
+                (com_positions[next] - com_positions[prev]) * (fps / (next - prev).max(1) as f64);
             let height = (com.dot(up) - floor_y).max(0.0);
             let capture = ground(com + com_vel * (height / 9.81).sqrt());
             let ((near_x, near_z), offset) = support_margin(com_g, &hull, pad_r);
@@ -858,7 +881,7 @@ pub fn analyze_clip(
                 let cz = hull.iter().map(|c| c.1).sum::<f64>() * inv;
                 let lean = basis.project_delta(hu * (com_g.0 - cx) + hv * (com_g.1 - cz));
                 let com_speed = if fi > 0 {
-                    (com_positions[fi] - com_positions[fi - 1]).len() * eff_fps
+                    (com_positions[fi] - com_positions[fi - 1]).len() * fps
                 } else {
                     0.0
                 };
@@ -901,7 +924,6 @@ pub fn analyze_clip(
         ));
     }
     let mut suggested_patches = Vec::new();
-    let last_frame = total_frames.saturating_sub(1);
     if let Some((offset_m, f, lean, is_static, trans_local)) = worst_bal {
         warnings.push(obj([
             ("type", st("balance_instability")),
@@ -975,44 +997,34 @@ pub fn analyze_clip(
 
     // 4. self_collision_or_hyperextension (<1 ms bone-capsule distance + quat flip/snap)
     let m_nodes = after_m.rest.len();
-    let mut adj = vec![Vec::<usize>::new(); m_nodes];
     let mut capsules = Vec::new();
     for c in 0..m_nodes {
         if let Some(p) = after_m.parent[c]
             && p < m_nodes
         {
-            adj[p].push(c);
-            adj[c].push(p);
             let len = (rest_world[c].1 - rest_world[p].1).len();
             if len > 0.04 && measured[p] && measured[c] {
                 capsules.push((p, c, (0.14 * len).clamp(0.02, 0.10)));
             }
         }
     }
-    let mut gdist = vec![vec![usize::MAX; m_nodes]; m_nodes];
-    for (s, row) in gdist.iter_mut().enumerate() {
-        row[s] = 0;
-        let mut q = VecDeque::new();
-        q.push_back(s);
-        while let Some(u) = q.pop_front() {
-            for &v in &adj[u] {
-                if row[v] == usize::MAX {
-                    row[v] = row[u] + 1;
-                    q.push_back(v);
-                }
-            }
-        }
-    }
+    // A parent tree has only three ways for distinct nodes to be within
+    // two hops: parent/child, grandparent/child or siblings.
+    let parent = |b: usize| after_m.parent[b];
+    let near = |a, b| {
+        a == b
+            || parent(a) == Some(b)
+            || parent(b) == Some(a)
+            || parent(a).and_then(parent) == Some(b)
+            || parent(b).and_then(parent) == Some(a)
+            || (parent(a).is_some() && parent(a) == parent(b))
+    };
 
     let mut worst_col: Option<(String, String, f64, usize)> = None;
     for i in 0..capsules.len() {
         let (a0, a1, ra) = capsules[i];
         for &(b0, b1, rb) in &capsules[i + 1..] {
-            let hop = gdist[a0][b0]
-                .min(gdist[a0][b1])
-                .min(gdist[a1][b0])
-                .min(gdist[a1][b1]);
-            if hop < 3 {
+            if near(a0, b0) || near(a0, b1) || near(a1, b0) || near(a1, b1) {
                 continue;
             }
             for (fi, &orig_f) in frame_indices.iter().enumerate() {
@@ -1043,8 +1055,8 @@ pub fn analyze_clip(
     let mut worst_snap: Option<(usize, String, f64, usize, bool)> = None;
     for fi in 1..n {
         for b in (0..m_nodes).filter(|&b| measured[b]) {
-            let q0 = after_poses[fi - 1][b].q;
-            let q1 = after_poses[fi][b].q;
+            let q0 = rotations[fi - 1][b];
+            let q1 = rotations[fi][b];
             let raw_dot = q0.dot(q1);
             let deg = 2.0 * raw_dot.abs().min(1.0).acos().to_degrees();
             if (raw_dot < -0.1 && deg > 60.0) || deg > 115.0 {
@@ -1181,9 +1193,6 @@ pub fn analyze_clip(
         ("floor_height_m", J::Num(floor_y)),
         ("floor_source", st(floor_source)),
     ]);
-    if stride > 1 {
-        diff_json["sample_stride_frames"] = num(stride);
-    }
     if let Some(b) = balance_json {
         diff_json["balance"] = b;
     }
@@ -1198,7 +1207,6 @@ pub fn analyze_clip(
     Ok(MotionAnalysis {
         basis,
         floor_y,
-        frame_count: total_frames,
         sampled_frames: frame_indices,
         after_worlds,
         com_positions,
@@ -1213,6 +1221,14 @@ pub fn analyze_clip(
 mod tests {
     use super::*;
     use crate::math::{M, Q, Tr};
+
+    #[test]
+    fn long_clips_keep_odd_frames_and_single_frame_sheets() {
+        assert_eq!(analysis_range(2999, None).unwrap().count(), 3000);
+        let j = obj([("start_frame", num(1001)), ("end_frame", num(1001))]);
+        assert_eq!(analysis_range(2999, Some(&j)).unwrap(), 1001..=1001);
+        assert!(analysis_range(1000, Some(&j)).is_err());
+    }
 
     #[test]
     fn seg_seg_dist_handles_crossing_and_parallel_segments() {

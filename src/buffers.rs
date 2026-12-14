@@ -6,7 +6,12 @@ use std::{
 };
 pub type Dependency = (PathBuf, SystemTime, u64);
 const LIMIT: usize = 128 << 20;
-fn uri(parent: &Path, s: &str, deps: &mut Vec<Dependency>) -> R<Vec<u8>> {
+fn uri(
+    parent: &Path,
+    s: &str,
+    deps: &mut Vec<Dependency>,
+    digest: Option<&mut crate::batch::sha256::Hash>,
+) -> R<Vec<u8>> {
     if let Some(data) = s.strip_prefix("data:") {
         let (media, enc) = data.split_once(',').ok_or("invalid data URI")?;
         if !media.to_ascii_lowercase().ends_with(";base64") {
@@ -36,6 +41,25 @@ fn uri(parent: &Path, s: &str, deps: &mut Vec<Dependency>) -> R<Vec<u8>> {
         }
         return Ok(out);
     }
+    let file = external_path(parent, s)?;
+    let stat = file.metadata()?;
+    deps.push((file.clone(), stat.modified()?, stat.len()));
+    let data = read_file(&file, LIMIT as u64)?;
+    if let Some(hash) = digest {
+        hash.add_source(&[&data])?;
+    }
+    Ok(data)
+}
+
+pub(crate) fn resource_dir(path: &Path) -> R<PathBuf> {
+    Ok(path
+        .canonicalize()?
+        .parent()
+        .ok_or("missing model parent")?
+        .to_owned())
+}
+
+pub(crate) fn external_path(parent: &Path, s: &str) -> R<PathBuf> {
     let mut bytes = vec![];
     let mut i = 0;
     while i < s.len() {
@@ -52,9 +76,7 @@ fn uri(parent: &Path, s: &str, deps: &mut Vec<Dependency>) -> R<Vec<u8>> {
     if !file.starts_with(parent) {
         return fail("resource outside model directory");
     }
-    let stat = file.metadata()?;
-    deps.push((file.clone(), stat.modified()?, stat.len()));
-    read_file(&file, LIMIT as u64)
+    Ok(file)
 }
 pub fn append(bin: &mut Vec<u8>, data: &[u8]) -> R<usize> {
     let n = bin.len().next_multiple_of(4);
@@ -65,13 +87,21 @@ pub fn append(bin: &mut Vec<u8>, data: &[u8]) -> R<usize> {
     bin.extend_from_slice(data);
     Ok(n)
 }
-pub fn pack(doc: &mut J, mut binary: Vec<u8>, path: &Path) -> R<(Vec<u8>, Vec<Dependency>)> {
-    let dir = path
-        .canonicalize()?
-        .parent()
-        .ok_or("missing model parent")?
-        .to_owned();
+pub fn pack(
+    doc: &mut J,
+    mut binary: Vec<u8>,
+    path: &Path,
+    mut digest: Option<&mut crate::batch::sha256::Hash>,
+) -> R<(Vec<u8>, Vec<Dependency>)> {
+    let mut dir = None;
     let mut deps = vec![];
+    let mut read_uri = |s: &str| {
+        let parent = match &dir {
+            Some(parent) => parent,
+            None => dir.insert(resource_dir(path)?),
+        };
+        uri(parent, s, &mut deps, digest.as_deref_mut())
+    };
     let mut offsets = vec![];
     for (i, b) in doc["buffers"].items()?.iter().enumerate() {
         let len = b["byteLength"].u()?;
@@ -81,7 +111,7 @@ pub fn pack(doc: &mut J, mut binary: Vec<u8>, path: &Path) -> R<(Vec<u8>, Vec<De
             }
             offsets.push(0)
         } else {
-            let data = uri(&dir, b["uri"].s()?, &mut deps)?;
+            let data = read_uri(b["uri"].s()?)?;
             if data.len() < len {
                 return fail("short external buffer");
             }
@@ -98,7 +128,7 @@ pub fn pack(doc: &mut J, mut binary: Vec<u8>, path: &Path) -> R<(Vec<u8>, Vec<De
     for i in 0..doc["images"].list()?.len() {
         let image = &doc["images"].items()?[i];
         let Ok(s) = image["uri"].s() else { continue };
-        let data = uri(&dir, s, &mut deps)?;
+        let data = read_uri(s)?;
         let mime = if data.starts_with(b"\x89PNG") {
             "image/png"
         } else if data.starts_with(&[255, 216, 255]) {

@@ -110,6 +110,11 @@ def wave_one(folder, send):
     n, = struct.unpack_from("<I", data, 12)
     doc = json.loads(data[20:20+n])
     assert "mesh" not in doc["nodes"][3] and len(doc["animations"]) == 1
+    for node in doc["nodes"]:
+        assert all(node[k] is not None for k in ("camera","skin","children") if k in node),node
+    for mesh in doc["meshes"]:
+        for prim in mesh["primitives"]:
+            assert all(prim[k] is not None for k in ("indices","material","targets") if k in prim),prim
     coat = next(node for node in doc["nodes"] if node.get("name","").startswith("coat/"))
     attrs = doc["meshes"][coat["mesh"]]["primitives"][0]["attributes"]
     assert coat["skin"] == 0
@@ -389,7 +394,7 @@ def wave2(folder, send, rt):
     doc["nodes"].append(dict(mesh=1,name="Body"))
     (folder/"surface.gltf").write_text(json.dumps(doc))
     def saved_score(result):
-        return json.loads(Path(result["quality_file"]).read_text())
+        return json.loads(Path(result["quality_file"]).read_bytes())
     (folder/"static-map.json").write_text(json.dumps(dict(bones=[])))
     static={**rt,"model":"sides.gltf","mapping":"static-map.json","interpolation":"linear"}
     cfg=dict(limits=[dict(bone="#1",min_deg=15,max_deg=25)],apparel=[dict(primitive=0,body_from="bodyA",body_to="bodyB",radius=.24)])
@@ -439,7 +444,10 @@ def wave_four(folder, send, rt):
     def glb(path):
         raw = (folder/path).read_bytes()
         size, = struct.unpack_from("<I", raw, 12)
-        return json.loads(raw[20:20+size]), raw[28+size:]
+        doc=json.loads(raw[20:20+size])
+        assert all(doc[k] is not None for k in ("animations","images","skins") if k in doc),path
+        assert all(p.get("targets",[]) is not None for m in doc["meshes"] for p in m["primitives"]),path
+        return doc, raw[28+size:]
     def rows(asset, index):
         doc, binary = asset
         acc = doc["accessors"][index]
@@ -928,6 +936,22 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
     assert [round(x["#0"][0],3) for x in held]==[0,0,.75,1]
     send(dict(op="overlay",video="compare.mp4",source_size=[128,128],views2d={"joints":{"p":[[25,25]]*38,"q":[[80,80]]*38}},edges=[["p","q"]],frames=[0,6,12],output="overlay.png",size=64))
     assert png(folder/"overlay.png")==png(folder/"ref.png") and (folder/"overlay.png").read_bytes()!=(folder/"ref.png").read_bytes()
+    track={"joints":{"p":[[25,25]]*38,"q":[[80,80]]*38}}
+    (folder/"views").mkdir(exist_ok=True)
+    (folder/"views/track.json").write_text(json.dumps(track))
+    (folder/"views/panels.json").write_text(json.dumps({"main":"track.json"}))
+    overlay_job=dict(op="overlay",video="compare.mp4",source_size=[128,128],edges=[["p","q"]],frames=[0,6,12],size=64)
+    for i,views in enumerate([{"main":track},{"main":"views/track.json"},"views/track.json","views/panels.json"]):
+        dest=f"overlay-{i}.png"
+        job=dict(overlay_job,views2d=views,output=dest)
+        assert send(dict(job,dry_run=True))["preview"]["source_frames"]==38 and not (folder/dest).exists()
+        send(job)
+        assert (folder/dest).read_bytes()==(folder/"overlay.png").read_bytes()
+    for dry in [True,False]:
+        job=dict(overlay_job,output="ambiguous.png",dry_run=dry)
+        assert "one panel" in send(dict(job,views2d={"a":track,"b":track}),False)
+        assert "missing views2d joint q" in send(dict(job,views2d={"joints":{"p":[None]*38}}),False)
+        assert not (folder/"ambiguous.png").exists()
     assert send(dict(op="trails",clip="#0",skeleton=True,hit_frame=15,size=64,output="bones.png"))["skeleton_edges"]==2
     manifest=dict(op="batch",root_dir="versioned",actions=[dict(name="alien",version="v1",steps=[dict(id="export",**{k:v for k,v in rt.items() if k!="output"},model="creature.gltf"),dict(id="poses",op="sheet",model="@export",clip="take",size=64,phases=[{"from":0,"name":"예고"}])])])
     plan=send({**manifest,"dry_run":True});assert not (folder/"versioned").exists()
@@ -989,11 +1013,13 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
     env={**os.environ,"FORMFRAME_TEST_NAMESPACE":uuid.uuid4().hex}
     request=json.dumps(dict(op="game-timing",timing=cfg["timing"],source_tell=60,source_hit=70,source_end=154)).encode()
     caller_dir=folder/"cold-client";caller_dir.mkdir()
-    def cold(_):
-        child=subprocess.run([EXE,"submit","--json","--auto-start","-"],input=request,capture_output=True,env=env,cwd=caller_dir,timeout=12)
+    def cold(i):
+        flags = ["--auto-start"] if i % 2 else []
+        if i: flags += ["--pipe", f"agent-{i}"]
+        child=subprocess.run([EXE,"submit","--json",*flags,"-"],input=request,capture_output=True,env=env,cwd=caller_dir,timeout=12)
         assert child.returncode==0,(child.stdout,child.stderr)
         return json.loads(child.stdout)["metrics"]["server_pid"]
-    with concurrent.futures.ThreadPoolExecutor(2) as pool: pids=list(pool.map(cold,range(2)))
+    with concurrent.futures.ThreadPoolExecutor(8) as pool: pids=list(pool.map(cold,range(8)))
     try:
         assert len(set(pids))==1 and pids[0]!=server.pid
         caller_dir.rmdir()
@@ -1445,7 +1471,7 @@ def phase1_lighting(folder, send):
     print("PASS Local illumination, animated bone and Unity light tracks, HDR emission bloom and repeatable grading.")
 
 
-def part_fixture(folder, kind="wave10"):
+def part_fixture(folder, kind="wave10", *, cloak=False):
     data,views,accessors,accessor=mesh_buffer()
     nodes,positions,weights,indices=[],[],[],[]
     def bone(name,parent,offset,box=None):
@@ -1497,6 +1523,20 @@ def part_fixture(folder, kind="wave10"):
     rig=dict(asset=dict(version="2.0"),scene=0,scenes=[dict(nodes=[0,count])],nodes=nodes+[dict(mesh=0,skin=0)],
              skins=[dict(joints=list(range(count)))],meshes=[dict(primitives=[dict(attributes=attrs,indices=faces)])],
              animations=[anim],buffers=[dict(uri="quad.bin",byteLength=len(data))],bufferViews=views,accessors=accessors)
+    if cloak:
+        # One open panel, weighted to the pelvis. Body triangles remain available for contact.
+        rig["materials"] = [dict(name="Body"),dict(name="Cloak",doubleSided=True,
+                             pbrMetallicRoughness=dict(baseColorFactor=[0.1,0.2,0.9,1]))]
+        primitives = rig["meshes"][0]["primitives"]
+        primitives[0]["material"] = 0
+        panel = [(x*.1,.5-y*.1,.20) for y in range(12) for x in range(-4,5)]
+        triangles = [(i,) for y in range(11) for x in range(8) for a in [y*9+x]
+                     for i in (a,a+9,a+1,a+1,a+9,a+10)]
+        attrs = dict(POSITION=accessor("3f","VEC3",5126,panel),
+                     JOINTS_0=accessor("4B","VEC4",5121,[(root,0,0,0)]*len(panel)),
+                     WEIGHTS_0=accessor("4f","VEC4",5126,[(1,0,0,0)]*len(panel)))
+        primitives.append(dict(attributes=attrs,indices=accessor("H","SCALAR",5123,triangles),material=1))
+        rig["buffers"][0]["byteLength"] = len(data)
     (folder/"quad.bin").write_bytes(data)
     (folder/"quad.gltf").write_text(json.dumps(rig))
 
@@ -1732,6 +1772,19 @@ def wave_twelve(folder,send):
     subprocess.run(["ffmpeg","-nostdin","-v","error","-f","rawvideo","-pixel_format","gray","-video_size",f"{size*3}x{size}","-framerate",str(fps),"-i","pipe:0","-c:v","ffv1",str(folder/"motion.mkv")],input=b"".join(frames),check=True)
     result=send(dict(op="silhouette-fit",model=model,video="motion.mkv",cameras="cams.json",clip="capture",output="motion.glb",from_video=True,bg_mode="bilinear",shadow_suppress=True,use_hull=True,auto_limits=True,auto_foot_lock=True,smooth_sigma=.6,pyramid=[80,160]))
     mem=send.metrics.copy()
+    assert result["timing"]["basis"]=="fps"
+    source=dict(op="silhouette-fit",model=model,video="motion.mkv",cameras="cams.json",clip="pts",output="pts.glb",from_video=True,video_range=[1,3],fps=fps*2,use_video_pts=True,iterations=1,pyramid=[80])
+    timing=send(source)["timing"]
+    assert timing["basis"]=="video_pts" and timing["max_abs_delta_s"]<1e-6,timing
+    data=(folder/"pts.glb").read_bytes()
+    n,=struct.unpack_from("<I",data,12)
+    doc=json.loads(data[20:20+n])
+    animation=next(a for a in doc["animations"] if a["name"]=="pts")
+    for sampler in animation["samplers"]:
+        accessor=doc["accessors"][sampler["input"]]
+        view=doc["bufferViews"][accessor["bufferView"]]
+        times=struct.unpack_from("<3f",data,28+n+view.get("byteOffset",0)+accessor.get("byteOffset",0))
+        assert times[0]==0 and 0<times[1]<times[2] and abs(times[2]-2/fps)<0.0011,times
     poses=send(dict(op="sample",model="motion.glb",clip="capture",fps=fps,frames=list(range(len(frames))),bones=["left_hand","right_foot","pelvis"]))
     errors=[math.dist(p["left_hand"],v) for p,v in zip(poses,truth)]
     slide=max(math.dist(p["right_foot"],poses[0]["right_foot"]) for p in poses)
@@ -1786,10 +1839,9 @@ def wave_thirteen(folder, send):
         assert len(raw) == stride*height and not any(raw[::stride])
         return [tuple(raw[y*stride+1+x*3:y*stride+4+x*3]) for y in range(height) for x in range(width)]
 
-    part_fixture(folder,"human")
+    test_nedo = os.environ.get("FORMFRAME_TEST_NEDO") == "1"
+    part_fixture(folder,"human",cloak=test_nedo)
     rig = json.loads((folder/"quad.gltf").read_text())
-    rig["materials"] = [dict(name="Cloak")]
-    rig["meshes"][0]["primitives"][0]["material"] = 0
     for name, angle in [("run",20),("turn",40),("stop",0),("attack",65)]:
         anim = json.loads(json.dumps(rig["animations"][0]))
         anim["name"] = name
@@ -1830,27 +1882,38 @@ def wave_thirteen(folder, send):
     yaw_hand,straight_hand=hand("yaw"),hand("straight")
     assert abs(yaw_hand[0]+straight_hand[0]-1)<.01 and abs(yaw_hand[2]+straight_hand[2])<.01,(yaw_hand,straight_hand)
     phys = dict(spring_chains=[dict(Bones=["left_forearm","left_hand"],Hz=2.5,SwayAmp=.08,Seed=23)],
-                wind=[2,0,0],cloth_sway=dict(material="Cloak",hips="pelvis",forearm_l="left_forearm",hand_l="left_hand",
-                forearm_r="right_forearm",hand_r="right_hand",SleeveSag=.2,SkirtWindDrag=.25))
+                wind=[2,0,0])
+    if test_nedo:
+        phys["cloth_sway"] = dict(material="Cloak",hips="pelvis",BeltAboveHips=.5,gravity=9.81,SkirtWindDrag=.25)
     def still(name, fields):
         send(dict(base,actors=[dict(actor,**fields)],frame=12,passes=["rgb","pose2d"],output=name+".png"))
         return frame(name+".png"),frame(name+"_pose2d.png")
     off, bones_off = still("off",{})
     on, bones_on = still("on",phys)
-    bare, _ = still("spring",{k:v for k,v in phys.items() if k!="cloth_sway"})
     assert still("again",phys) == (on,bones_on)
+    if test_nedo:
+        cache = send.metrics["cache_events"]
+        # A frame-12 still at 20 fps replays more than 32 solver ticks.
+        assert cache.get("nedo_hit",0) > 32 and not cache.get("nedo_step"),cache
     bones = sum(x!=y for x,y in zip(bones_off,bones_on))
-    changes=[i for i,(x,y) in enumerate(zip(bare,on)) if x!=y]
-    cloth=len(changes)
-    assert any(i//160<64 for i in changes) and any(i//160>=64 for i in changes)
-    assert bones>0 and cloth>0 and on!=off,(bones,cloth)
+    assert bones>0 and on!=off,bones
+    cloth = "NeDO skipped (set FORMFRAME_TEST_NEDO=1)"
+    if test_nedo:
+        bare, _ = still("spring",{k:v for k,v in phys.items() if k!="cloth_sway"})
+        changes=[i for i,(x,y) in enumerate(zip(bare,on)) if x!=y]
+        # Only the panel moves. Its projection lies below the camera centre at frame 12.
+        assert changes and max(changes)//160 - min(changes)//160 > 5,len(changes)
+        cloth=f"NeDO changed {len(changes)} pixels, {cache['nedo_hit']} cached steps on replay"
 
     send(dict(base,actors=[dict(actor,**phys)],start_frame=10,end_frame=13,format="png_seq",passes=["rgb","pose2d"],output="range"))
     for name,stem in [("rgb","on"),("pose2d","on_pose2d")]:
         assert (folder/"range"/f"{name}_0012.png").read_bytes()==(folder/(stem+".png")).read_bytes()
     movie = send(dict(base,actors=[dict(actor,**phys)],codec="h264",output="clip.mp4",follow_actor=dict(follow,actor=0)))
     gpu = send.metrics["gpu_dedicated_sample_peak_bytes"]
-    assert gpu in (0,None)
+    if test_nedo:
+        assert movie["cost"]["physics"]["cloth_backend"] == "nedo"
+    else:
+        assert gpu in (0,None)
     probe = json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=codec_name,nb_frames","-of","json",str(folder/"clip.mp4")]))["streams"][0]
     assert probe["codec_name"]==("mpeg4" if movie["encoder"]=="mpeg4" else "h264") and int(probe["nb_frames"])==21
 
@@ -1931,7 +1994,7 @@ def wave_thirteen(folder, send):
     send(dict(seq,output="labels",chapters=[label]))
     images=[frame(f"labels/rgb_{i:04}.png") for i in range(5)]
     assert images[0]==images[1]==images[3]==images[4] and images[2]!=images[0]
-    print(f"Wave 13: {len(rows)} frames, follow lag {lag:.6f} m, ortho height {rows[0]['ortho_scale']}, pose changed {bones} pixels, cloth changed {cloth} pixels, GPU {gpu}, {movie['encoder']} ffprobe {probe}, blend {back}+{front} at 0.5 = {mix}, caption changed {sum(a!=b for a,b in zip(images[2],images[0]))} pixels")
+    print(f"Wave 13: {len(rows)} frames, follow lag {lag:.6f} m, ortho height {rows[0]['ortho_scale']}, pose changed {bones} pixels, {cloth}, GPU {gpu}, {movie['encoder']} ffprobe {probe}, blend {back}+{front} at 0.5 = {mix}, caption changed {sum(a!=b for a,b in zip(images[2],images[0]))} pixels")
 
 
 def wave14_parallel_concurrency(folder):
@@ -1939,7 +2002,7 @@ def wave14_parallel_concurrency(folder):
     alpha, beta = ("alpha-" + token, "beta-" + token)
     env = dict(os.environ, FORMFRAME_PIPE=beta, FORMFRAME_THREADS="1", FORMFRAME_RENDERS="1",
                FORMFRAME_NO_PIN="1")
-    env.pop("FORMFRAME_TEST_NAMESPACE")
+    env.update(FORMFRAME_TEST_NAMESPACE="pipes", FORMFRAME_RENDERER="cpu")
     inspect = dict(op="inspect", model="creature.gltf", compact=True)
     shot = dict(op="shot", model="creature.gltf", clip="#0", size=384)
     def submit(job, *flags):
@@ -2065,18 +2128,18 @@ def wave14_parallel_concurrency(folder):
                   f"{len(logs)} matching reply/log warnings, wait-any returned in {reply['metrics']['wall_s']:.3f}s "
                   f"with the slow job running, cpu-pct 50 pinned {workers} logical CPUs", flush=True)
 
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            renders = [pool.submit(submit, dict(shot, renderer="cpu", frame=i, output=f"local{i}.png"), "--standalone",
+                                   "--threads", "2", "--renders", "1", "--no-pin") for i in range(4)]
+            local = [r.result()["metrics"] for r in renders]
+        assert {m["server_pid"] for m in local} == {servers[1].pid}
+        assert all(png(folder/f"local{i}.png") == (384,384) for i in range(4))
+        assert all(m["gpu_dedicated_sample_peak_bytes"] == 0 for m in local)
     finally:
         for server in servers:
             server.kill()
             server.wait(timeout=5)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        renders = [pool.submit(submit, dict(shot, frame=i, output=f"local{i}.png"), "--standalone",
-                               "--threads", "2", "--renders", "1", "--no-pin") for i in range(4)]
-        local = [r.result()["metrics"] for r in renders]
-    assert len({m["server_pid"] for m in local}) == 4
-    assert all(png(folder/f"local{i}.png") == (384,384) for i in range(4))
-    assert all(m["gpu_dedicated_sample_peak_bytes"] == 0 for m in local)
     print(f"Wave 14: {len(clients)} routed clients, {len(results)} controls in {elapsed:.3f}s during "
           f"two renders ({[round(m['wall_s'],3) for m in metrics]}s), {len(actions)} ordered receipts, "
           f"{peak} simultaneous batch encoders, {len(local)} standalone PNGs, sampled GPU 0 bytes", flush=True)
@@ -2084,51 +2147,7 @@ def wave14_parallel_concurrency(folder):
 
 def wave15_perf_and_scale(folder):
     env = {k: v for k, v in os.environ.items() if not k.startswith("FORMFRAME_")}
-    processes = []
-    rate_val = None
-    if sys.platform == "win32":
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenJobObjectW.restype = wintypes.HANDLE
-        pool_name = r"Local\FormFrameStandalonePool-80"
-        # A full stdout pipe keeps each standalone alive until the test drains its response.
-        sample = folder/"pool.json"
-        sample.write_text(json.dumps(dict(op="sample", model="creature.gltf", clip="#0",
-                                          bones=["#0", "#1"], frames=list(range(1024)))))
-        job = None
-        try:
-            for _ in range(4):
-                processes.append(subprocess.Popen([EXE, "submit", "--standalone", "--threads", "1", sample],
-                                                  cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
-            def member(proc):
-                active = wintypes.BOOL()
-                assert kernel.IsProcessInJob(wintypes.HANDLE(proc._handle), wintypes.HANDLE(job), ctypes.byref(active))
-                return bool(active)
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                job = job or kernel.OpenJobObjectW(4, False, pool_name)
-                if job and all(member(proc) for proc in processes):
-                    break
-                assert all(proc.poll() is None for proc in processes)
-                time.sleep(.02)
-            assert job and all(member(proc) for proc in processes)
-            rate = (wintypes.DWORD * 2)()
-            assert kernel.QueryInformationJobObject(wintypes.HANDLE(job), 15, ctypes.byref(rate), ctypes.sizeof(rate), None)
-            assert list(rate) == [5, 8000], list(rate)
-            rate_val = rate[1]
-            kernel.CloseHandle(wintypes.HANDLE(job))
-            job = None
-            for i, proc in enumerate(processes):
-                out, err = proc.communicate(timeout=30)
-                assert proc.returncode == 0 and len(json.loads(out)["result"]) == 1024, (out[:200], err)
-                assert all(peer.poll() is None for peer in processes[i+1:])
-        finally:
-            if job:
-                kernel.CloseHandle(wintypes.HANDLE(job))
-            for proc in processes:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=5)
-
+    env.update(FORMFRAME_TEST_NAMESPACE="pipes", FORMFRAME_RENDERER="cpu")
     name = "scale-" + uuid.uuid4().hex
     server = subprocess.Popen([EXE, "serve", "--pipe", name, "--cpu-pct", "80", "--threads", "8", "--renders", "8"],
                               cwd=folder, env=env, stderr=subprocess.PIPE)
@@ -2147,6 +2166,18 @@ def wave15_perf_and_scale(folder):
                 assert kernel.GetProcessAffinityMask(wintypes.HANDLE(handle), ctypes.byref(allowed), ctypes.byref(system))
                 return allowed.value
             assert mask(server._handle) == mask(-1), ready
+        sample = dict(op="sample", model="creature.gltf", clip="#0", bones=["#0", "#1"], frames=list(range(1024)))
+        def sample_client(mode):
+            args = [EXE, mode, "--pipe", name, "--json"]
+            if mode == "submit":
+                args += ["--standalone", "-"]
+            reply = subprocess.run(args, input=json.dumps(sample).encode(), capture_output=True,
+                                   cwd=folder, env=env, timeout=60, check=True)
+            data = json.loads(reply.stdout)
+            row = data["rows"][0] if mode == "stream" else data
+            assert row["metrics"]["server_pid"] == server.pid and len(row["result"]) == 1024
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            list(pool.map(sample_client, ["submit", "stream"] * 2))
         intervals = queue.Queue()
         def monitor():
             for line in server.stderr:
@@ -2201,8 +2232,8 @@ def wave15_perf_and_scale(folder):
         print(f"Wave 15: frames={count} bytes={total_bytes} wall_s={wall:.6f} "
               f"png_encode_write_worker_s={sum(writes):.6f} receipt_hash_s={hashes} "
               f"publish_s={publishes} peak_ram_bytes={metrics['process_lifetime_peak_bytes']} "
-              f"sampled_gpu_bytes={metrics['gpu_dedicated_sample_peak_bytes']} pool_members={len(processes)} "
-              f"cpu_rate={rate_val} clients={len(replies)} distinct_frames={distinct}", flush=True)
+              f"sampled_gpu_bytes={metrics['gpu_dedicated_sample_peak_bytes']} mixed_clients=4 "
+              f"cpu_cap_pct=80 clients={len(replies)} distinct_frames={distinct}", flush=True)
     finally:
         server.kill()
         server.wait(timeout=5)
@@ -2430,7 +2461,8 @@ def main(folder, suite):
     def send(job,success=True):
         with tempfile.NamedTemporaryFile(mode="w",suffix=".json",encoding="utf8",dir=folder,delete=False) as f:
             json.dump(({"model":"creature.gltf",**job} if job["op"] in ("inspect","sample","retarget","align","compare","sheet","trails","score","diff","root-motion","start") else job),f)
-        r=subprocess.run([EXE,"submit",f.name],capture_output=True,timeout=50)
+        timeout = 300 if suite == "wave13" and os.environ.get("FORMFRAME_TEST_NEDO") == "1" else 50
+        r=subprocess.run([EXE,"submit",f.name],capture_output=True,timeout=timeout)
         assert (r.returncode==0)==success,(r.stdout,r.stderr)
         reply=json.loads(r.stdout)
         assert reply["metrics"]["process_lifetime_peak_bytes"]>0

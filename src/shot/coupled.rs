@@ -37,7 +37,7 @@ fn sample(a: &Actor, spec: &J, fps: f64, count: usize, budget: usize) -> R<Physi
             while tick as f64 * crate::physics::DT <= t + 1e-10 {
                 let at = tick as f64 * crate::physics::DT;
                 let (w, p) = a.timeline.at(&model, at);
-                s.advance(at, &w, p);
+                s.advance(at, &w, p, &model)?;
                 tick += 1;
             }
             let state = s.snapshot();
@@ -141,13 +141,12 @@ pub(super) fn solve(
         })?;
     }
     if !live.is_empty() {
-        step(&mut out, j, actors, labels, fps, clock, range, &live)?;
+        out.telemetry = step(j, actors, labels, fps, clock, range, &live)?;
     }
     Ok(out)
 }
 
 fn step(
-    out: &mut Output,
     j: &J,
     actors: &mut [Actor],
     labels: &[String],
@@ -155,7 +154,7 @@ fn step(
     clock: &Clock,
     range: RangeInclusive<usize>,
     hooks: &[&Arc<dyn PhysicsStepHook>],
-) -> R<()> {
+) -> R<Vec<(String, J)>> {
     let mut telemetry = vec![J::Null; hooks.len()];
     let rest: Vec<Vec<V>> = actors
         .iter()
@@ -248,11 +247,15 @@ fn step(
             .mat()
         }));
     }
-    for (h, rows) in hooks.iter().zip(telemetry).filter(|(_, v)| *v != J::Null) {
-        out.telemetry.push((
-            h.name().to_owned(),
-            obj([("telemetry", obj([(h.name(), rows)]))]),
-        ));
-    }
-    Ok(())
+    Ok(hooks
+        .iter()
+        .zip(telemetry)
+        .filter(|(_, v)| *v != J::Null)
+        .map(|(h, rows)| {
+            (
+                h.name().to_owned(),
+                obj([("telemetry", obj([(h.name(), rows)]))]),
+            )
+        })
+        .collect())
 }

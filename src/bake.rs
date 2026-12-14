@@ -447,10 +447,16 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let (size, samples, pad) = raster(j, work_maps.len())?;
     let high = load(Path::new(j["high"].s()?))?;
     let low = load(Path::new(j["low"].s()?))?;
-    let mat = Materials::load(
-        &high,
-        &obj([("quality", st("balanced")), ("texture_max", num(size))]),
-    )?;
+    let raster_bytes = size * size * (1 + 3 * work_maps.len());
+    let model_bytes = high.footprint()
+        + if Arc::ptr_eq(&high, &low) {
+            0
+        } else {
+            low.footprint()
+        };
+    let texture_budget =
+        crate::system::mem_budget_bytes().saturating_sub(raster_bytes.saturating_add(model_bytes));
+    let mat = Materials::load_budget(&high, &obj([("quality", st("balanced"))]), texture_budget)?;
     let lw = low.world(&low.rest);
     let positions: Vec<_> = low.meshes.iter().map(|m| m.skin(&lw)).collect();
     let (lo, hi) = crate::model::bounds(&positions)?;
@@ -596,7 +602,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                             };
                             for (map, img) in work_maps.iter().zip(images.iter_mut()) {
                                 let rgb = match *map {
-                                    "base_color" => paint.base.map(|x| display(x)),
+                                    "base_color" => paint.base.map(display),
                                     "normal" => {
                                         let (t, b) = basis(n, lt, lb);
                                         [detail.dot(t), detail.dot(b), detail.dot(n)]

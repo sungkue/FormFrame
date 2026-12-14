@@ -12,6 +12,8 @@ pub(super) struct OutputPlan<'j> {
     pub(super) out: &'j Path,
     /// None when the shot has no passes and writes only tracks and world files.
     pub(super) frames: Option<Frames>,
+    pub(super) encoder_bytes: usize,
+    pub(super) codec: &'static [&'static str],
 }
 
 impl<'j> OutputPlan<'j> {
@@ -40,12 +42,32 @@ impl<'j> OutputPlan<'j> {
                 mem_limit,
             );
         }
-        let encoder = scene.budget + scene.names.len() * (w * h * 12 + (12 << 20));
-        if video && encoder > scene.video_limit() {
-            return over_budget("the MP4 encoder working set", encoder, scene.video_limit());
-        }
+        let mut encoder_bytes = 0;
+        let mut codec: &[&str] = if zero { &["none"] } else { &["png"] };
         if video {
             crate::validate::mp4_even(w, h)?;
+            let allow_hw = j["renderer"]
+                .s()
+                .unwrap_or(crate::system::default_renderer())
+                != "cpu";
+            let profile = crate::media::EncodingProfile::from_job(j);
+            codec =
+                crate::media::codec_for(j["codec"].s().unwrap_or("h264"), w, h, allow_hw, profile)?;
+            // The slow x264 preset buffers up to 50 lookahead frames plus references.
+            let buffered =
+                if codec[0] == "libx264" && profile == crate::media::EncodingProfile::Quality {
+                    (end - start + 1).min(56)
+                } else {
+                    0
+                };
+            encoder_bytes = scene.names.len() * (w * h * (12 + 3 * buffered) + (12 << 20));
+            if scene.budget + encoder_bytes > scene.video_limit() {
+                return over_budget(
+                    "the MP4 encoder working set",
+                    scene.budget + encoder_bytes,
+                    scene.video_limit(),
+                );
+            }
         }
         if !video && !zero && j["audio"] != J::Null {
             return fail("audio requires MP4");
@@ -73,20 +95,11 @@ impl<'j> OutputPlan<'j> {
         } else {
             Some(Frames::Stills(paths))
         };
-        Ok(Self { out, frames })
-    }
-
-    pub(super) fn codec(&self, j: &J, w: usize, h: usize) -> R<&'static [&'static str]> {
-        let allow_hw = j["renderer"]
-            .s()
-            .unwrap_or(crate::system::default_renderer())
-            != "cpu";
-        Ok(match self.frames {
-            Some(Frames::Video(_)) => {
-                crate::media::codec_for(j["codec"].s().unwrap_or("h264"), w, h, allow_hw)?
-            }
-            Some(_) => &["png"],
-            None => &["none"],
+        Ok(Self {
+            out,
+            frames,
+            encoder_bytes,
+            codec,
         })
     }
 }

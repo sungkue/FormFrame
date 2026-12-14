@@ -1,5 +1,5 @@
 //! custom_shader opt-in engine lighting and rt2, custom material double_sided / depth_test,
-//! grazing normal maps, and the GPU local light limits in `adjusted`.
+//! grazing normal maps, and local light capacity fallback.
 mod common;
 use common::{
     TempDir, esc_path, extract_str,
@@ -127,6 +127,42 @@ fn custom_shader_calls_engine_lighting_and_shadow_lookups() {
     assert!(
         p.iter().map(|&c| u32::from(c)).sum::<u32>() > 60,
         "ff_lit frame is black at the centre: {p:?}"
+    );
+}
+
+#[test]
+fn custom_shader_normal_reaches_the_opaque_normal_pass() {
+    let tmp = TempDir::new("s1_custom_normal");
+    if !gpu(tmp.path()) {
+        return;
+    }
+    let quad = tmp.path().join("quad.glb");
+    quad_glb(&quad, FRONT, [0.0, 0.0, 1.0], "InkQuad", None, 1.0);
+    let render = |name: &str, normal: &str| {
+        let glsl = tmp.path().join(format!("{name}.glsl"));
+        fs::write(
+            &glsl,
+            format!("vec4 shade_custom() {{ {normal} return vec4(1.0); }}"),
+        )
+        .unwrap();
+        let out = tmp.path().join(format!("{name}.png"));
+        run_json(&custom_shot(
+            &esc_path(&quad),
+            &glsl,
+            "",
+            r#","passes":["rgb","normal"]"#,
+            &out,
+        ));
+        centre(&tmp.path().join(format!("{name}_normal.png")))
+    };
+    let plain = render("plain", "");
+    assert_eq!(render("zero", "ff_out_normal = vec3(0.0);"), plain);
+    // The back-facing vector is normalized and flipped to (0.6, 0, 0.8).
+    let tilted = render("tilted", "ff_out_normal = vec3(-3.0, 0.0, -4.0);");
+    assert!(plain[0] < 131 && plain[2] > 250, "{plain:?}");
+    assert!(
+        tilted[0].abs_diff(204) < 3 && tilted[2].abs_diff(230) < 3,
+        "{tilted:?}"
     );
 }
 
@@ -296,62 +332,32 @@ fn grazing_normal_mapped_plane_has_no_black_pixels() {
 }
 
 #[test]
-fn gpu_reports_local_lights_and_shadow_layers_it_drops() {
+fn auto_keeps_all_lights_and_shadow_layers_even_when_the_gpu_cannot() {
     let tmp = TempDir::new("s1_lights");
-    if !gpu(tmp.path()) {
-        return;
-    }
     let quad = tmp.path().join("quad.glb");
     quad_glb(&quad, FRONT, [0.0, 0.0, 1.0], "InkQuad", None, 1.0);
-    // 40 point lights; the first 7 cast shadows: 5 cube maps fill 30 of the 32 layers
-    let lights: Vec<String> = (0..40)
-        .map(|i| {
+    for (count, shadows, reason) in [
+        (40, false, "40 local lights"),
+        (6, true, "36 local shadow layers"),
+    ] {
+        let lights = vec![
             format!(
-                r#"{{"pos":[{:.2},0.5,0.8],"range":2.0,"intensity":0.2,"cast_shadows":{}}}"#,
-                -1.0 + 0.05 * i as f64,
-                i < 7
+                r#"{{"pos":[0,0.5,0.8],"range":2.0,"intensity":0.2,"cast_shadows":{shadows}}}"#
+            );
+            count
+        ]
+        .join(",");
+        let job = |renderer: &str| {
+            format!(
+                r#"{{"op":"shot","model":"{}","renderer":"{renderer}","frame":0,"width":48,"height":48,"lighting":"studio","point_lights":[{lights}],"output":"{}"}}"#,
+                esc_path(&quad),
+                esc_path(&tmp.path().join(format!("{renderer}{count}.png")))
             )
-        })
-        .collect();
-    let out = tmp.path().join("lights.png");
-    let stdout = run_json(&format!(
-        r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":48,"height":48,"lighting":"studio","point_lights":[{}],"output":"{}"}}"#,
-        esc_path(&quad),
-        lights.join(","),
-        esc_path(&out)
-    ));
-    let res = formframe::parse(stdout.trim().as_bytes()).unwrap();
-    let rows: Vec<(String, String)> = res["adjusted"]
-        .list()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            (
-                r["field"].s().unwrap().to_owned(),
-                r["why"].s().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    let has = |field: &str, why: &str| rows.iter().any(|(f, w)| f == field && w == why);
-    for i in 32..40 {
-        assert!(
-            has(&format!("point_lights.{i}"), "gpu_local_light_limit"),
-            "point_lights.{i} drop not reported: {rows:?}"
-        );
+        };
+        let stdout = run_json(&job("auto"));
+        assert_eq!(extract_str(&stdout, "renderer"), Some("cpu"));
+        assert!(stdout.contains(reason), "{stdout}");
+        let (ok, out, err) = common::run_json_res(&job("gpu"));
+        assert!(!ok && format!("{out}{err}").contains(reason), "{out} {err}");
     }
-    for i in [5, 6] {
-        assert!(
-            has(
-                &format!("point_lights.{i}.cast_shadows"),
-                "gpu_shadow_layer_limit"
-            ),
-            "point_lights.{i} shadow drop not reported: {rows:?}"
-        );
-    }
-    assert!(
-        !rows
-            .iter()
-            .any(|(f, _)| f == "point_lights.4.cast_shadows" || f == "point_lights.31"),
-        "a light the GPU kept was reported: {rows:?}"
-    );
 }

@@ -6,25 +6,35 @@ use crate::{
     math::V,
     model::Model,
 };
+mod optics;
+pub(crate) use optics::{OpticalHit, OpticalScene, optics_report};
 mod procedural;
+pub(crate) use procedural::Rule;
 pub(crate) use procedural::{
     CustomBlend, CustomShaderSpec, CustomUniformVal, ErosionNoise, GpuFinishDesc, erosion_field,
     fbm, material_presets, shader_defaults, validate_custom_uniform_name,
 };
-use procedural::{ErosionSrc, Finish, Rule};
+use procedural::{ErosionSrc, Finish};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     process::{Command, Stdio},
 };
 
-pub(crate) fn decode_rgba(bytes: &[u8], limit: usize) -> R<(usize, usize, Vec<u8>)> {
-    let tex = Texture::decode(bytes, limit)?;
+pub(crate) fn decode_rgba(path: &std::path::Path, budget: usize) -> R<(usize, usize, Vec<u8>)> {
+    let bytes = crate::buffers::read_file(path, budget as u64)?;
+    let tex = Texture::decode(&bytes, 0, budget.saturating_sub(bytes.capacity()), false)?;
     Ok((tex.w, tex.h, tex.rgba))
 }
 
-/// `texture_max` when the request leaves it out: the longest side in px a decoded texture keeps.
-pub(crate) const TEXTURE_MAX: usize = 512;
+pub(crate) fn texture_cap(j: &J) -> R<usize> {
+    let value = &j["texture_max"];
+    let cap = value.opt_u(0)?;
+    if cap == 0 && *value != J::Null {
+        return fail("texture_max: got 0, expected >= 1 px");
+    }
+    Ok(cap)
+}
 
 pub(crate) struct Texture {
     w: usize,
@@ -35,42 +45,61 @@ impl Texture {
     pub(crate) fn dims_rgba(&self) -> (usize, usize, &[u8]) {
         (self.w, self.h, &self.rgba)
     }
-    /// Lists `texture_max` in the response once when a PNG or JPEG source is larger than `limit` on
-    /// either side (other formats decode through ffmpeg and are not probed).
-    fn note_downsized(bytes: &[u8], limit: usize, got: &J) {
-        if crate::img_decode::probe_image_header(bytes).is_some_and(|(_, w, h)| w.max(h) > limit) {
-            crate::system::adjusted("texture_max", got.clone(), num(limit), "texture_downsized");
-        }
-    }
-}
-impl Texture {
-    fn decode(bytes: &[u8], limit: usize) -> R<Self> {
-        if let Some(img) = crate::img_decode::decode_image_rgba(bytes, limit)? {
-            return Ok(Self {
+    fn decode(bytes: &[u8], limit: usize, budget: usize, record_resize: bool) -> R<Self> {
+        use crate::img_decode::{
+            check_working_bytes, decode_image_rgba_budget, downscale_rgba, scaled_dimensions,
+        };
+        let source = if let Some(img) = decode_image_rgba_budget(bytes, budget)? {
+            Self {
                 w: img.w,
                 h: img.h,
                 rgba: img.rgba,
-            });
+            }
+        } else {
+            Self::decode_ffmpeg(bytes, budget)?
+        };
+        let (w, h) = scaled_dimensions(source.w, source.h, limit);
+        if (w, h) == (source.w, source.h) {
+            return Ok(source);
+        }
+        check_working_bytes(source.w, source.h, source.rgba.len() + w * h * 4, budget)?;
+        let (w, h, rgba) = downscale_rgba(source.w, source.h, source.rgba, limit);
+        if record_resize {
+            crate::system::adjusted(
+                "texture_max",
+                num(limit),
+                num(w.max(h)),
+                "texture_downsized",
+            );
+        }
+        Ok(Self { w, h, rgba })
+    }
+
+    fn decode_ffmpeg(bytes: &[u8], budget: usize) -> R<Self> {
+        // Allow decoder planes, RGBA conversion and the bounded PAM pipe to share the budget.
+        let max_pixels = (budget.saturating_sub(1024) / 24).min(i32::MAX as usize);
+        if max_pixels == 0 {
+            return fail("texture decoder exceeds available working-memory budget");
         }
         let mut child = Command::new(crate::media::ffmpeg())
             .args([
                 "-nostdin",
                 "-v",
                 "error",
+                "-max_alloc",
+                &budget.to_string(),
                 "-threads",
                 "1",
                 "-max_pixels",
-                "16777216",
+                &max_pixels.to_string(),
+                "-protocol_whitelist",
+                "pipe",
                 "-i",
                 "pipe:0",
                 "-frames:v",
                 "1",
                 "-filter_threads",
                 "1",
-                "-vf",
-                &format!(
-                    "scale='min({limit},iw)':'min({limit},ih)':force_original_aspect_ratio=decrease"
-                ),
                 "-pix_fmt",
                 "rgba",
                 "-threads",
@@ -92,7 +121,7 @@ impl Texture {
                 let send = scope.spawn(move || input.write_all(bytes));
                 let mut pam = Vec::new();
                 output
-                    .take((limit * limit * 4 + 1024) as u64)
+                    .take((max_pixels as u64) * 4 + 1024)
                     .read_to_end(&mut pam)?;
                 send.join().map_err(|_| "texture input failed")??;
                 Ok(pam)
@@ -105,7 +134,7 @@ impl Texture {
         let pam = result?;
         if !status.success() {
             return fail(
-                "material image decoding failed; check image encoding or use appearance=clay",
+                "material image decoding failed; check image encoding or the working-memory budget",
             );
         }
         let end = pam
@@ -122,7 +151,8 @@ impl Texture {
                 .parse()?)
         };
         let (w, h) = (dim("WIDTH ")?, dim("HEIGHT ")?);
-        if !(1..=limit).contains(&w) || !(1..=limit).contains(&h) || pam.len() - end != w * h * 4 {
+        let pixels = w.checked_mul(h).filter(|&n| (1..=max_pixels).contains(&n));
+        if pixels.and_then(|n| n.checked_mul(4)) != Some(pam.len() - end) {
             return fail("invalid RGBA texture dimensions");
         }
         Ok(Self {
@@ -438,41 +468,25 @@ impl MaterialKeys {
     }
 }
 impl Texture {
-    /// `got`: the request's `texture_max` (null when absent), reported if the image is downsized.
-    pub(crate) fn decode_png(
-        path: &std::path::Path,
-        limit: usize,
-        got: &J,
-        budget: &mut usize,
-    ) -> R<Self> {
-        let scratch = 2 * (4 * limit * limit + 1024);
-        let available = budget
-            .checked_sub(scratch)
-            .ok_or("VFX texture exceeds working memory estimate")?;
-        let bytes = crate::buffers::read_file(path, available.min(64 << 20) as u64)?;
+    fn png_input(path: &std::path::Path, budget: usize) -> R<Vec<u8>> {
+        let bytes = crate::buffers::read_file(path, budget as u64)?;
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
             || bytes.get(12..16) != Some(b"IHDR")
             || bytes.len() < 33
         {
             return fail("VFX texture must be a PNG");
         }
-        Self::note_downsized(&bytes, limit, got);
-        let tex = Self::decode(&bytes, limit)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn decode_png(path: &std::path::Path, limit: usize, budget: &mut usize) -> R<Self> {
+        let bytes = Self::png_input(path, *budget)?;
+        let tex = Self::decode(&bytes, limit, budget.saturating_sub(bytes.capacity()), true)?;
         *budget -= tex.rgba.len();
         Ok(tex)
     }
     pub(crate) fn sprite(path: &std::path::Path, limit: usize, budget: &mut usize) -> R<Self> {
-        let scratch = 2 * (4 * limit * limit + 1024);
-        let available = budget
-            .checked_sub(scratch)
-            .ok_or("VFX texture exceeds working memory estimate")?;
-        let bytes = crate::buffers::read_file(path, available.min(64 << 20) as u64)?;
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-            || bytes.get(12..16) != Some(b"IHDR")
-            || bytes.len() < 33
-        {
-            return fail("VFX texture must be a PNG");
-        }
+        let bytes = Self::png_input(path, *budget)?;
         // PAM always has four channels. Preserve the input mask semantics, including PNG tRNS.
         let mut alpha = matches!(bytes[25], 4 | 6);
         let mut chunks = &bytes[8..];
@@ -485,15 +499,7 @@ impl Texture {
             let size = u32::from_be_bytes(chunks[..4].try_into()?) as usize;
             chunks = chunks.get(size + 12..).ok_or("invalid PNG chunk length")?;
         }
-        // shortcut: the caller passes only the limit, so an explicit texture_max equal to the default
-        // reports got null; pass the request value here when vfx.rs has it at hand.
-        let got = if limit == TEXTURE_MAX {
-            J::Null
-        } else {
-            num(limit)
-        };
-        Self::note_downsized(&bytes, limit, &got);
-        let mut tex = Self::decode(&bytes, limit)?;
+        let mut tex = Self::decode(&bytes, limit, budget.saturating_sub(bytes.capacity()), true)?;
         if !alpha {
             crate::system::adjusted(
                 "texture",
@@ -1396,17 +1402,9 @@ impl Materials {
             finish.apply(surface, p, n);
         }
     }
-    /// The job's own model, actor 0 for `material_overrides[].actor`.
-    pub fn load(m: &Model, j: &J) -> R<Self> {
-        Self::load_for(m, j, Some(0), 64 << 20, false, &mut BTreeMap::new())
-    }
     /// A model that is no shot actor (particle meshes): rules with `actor` skip it.
     pub fn load_budget(m: &Model, j: &J, remaining: usize) -> R<Self> {
         Self::load_for(m, j, None, remaining, false, &mut BTreeMap::new())
-    }
-    /// A model that is no shot actor (instances, terrain): rules with `actor` skip it.
-    pub fn load_budget_opts(m: &Model, j: &J, remaining: usize, need_uv0: bool) -> R<Self> {
-        Self::load_for(m, j, None, remaining, need_uv0, &mut BTreeMap::new())
     }
     /// `actor`: the shot actor index this model draws for (top-level model 0, then `actors[]`); `None` for
     /// instances, terrain and particle meshes. A `material_overrides` rule with `actor` reaches only that actor.
@@ -1420,9 +1418,19 @@ impl Materials {
         need_uv0: bool,
         decoded: &mut BTreeMap<usize, std::sync::Arc<Texture>>,
     ) -> R<Self> {
-        let limit = j["texture_max"].opt_u(TEXTURE_MAX)?;
-        crate::validate::texture_limit(limit)?;
-        let mut bytes_used = 0;
+        Self::load_with_rules(m, j, actor, remaining, need_uv0, decoded, &Rule::parse(j)?)
+    }
+    pub(crate) fn load_with_rules(
+        m: &Model,
+        j: &J,
+        actor: Option<usize>,
+        remaining: usize,
+        need_uv0: bool,
+        decoded: &mut BTreeMap<usize, std::sync::Arc<Texture>>,
+        parsed: &[Rule],
+    ) -> R<Self> {
+        let limit = texture_cap(j)?;
+        let mut bytes_used = 0usize;
         let mut images = BTreeMap::new();
         let mut sources = BTreeMap::new();
         let mut extra_paths: BTreeMap<String, usize> = BTreeMap::new();
@@ -1434,9 +1442,10 @@ impl Materials {
         } else {
             Some(j["override_material"].flag()?)
         };
-        let rules: Vec<Rule> = Rule::parse(j)?
-            .into_iter()
+        let rules: Vec<Rule> = parsed
+            .iter()
             .filter(|r| r.actor.is_none() || r.actor == actor)
+            .cloned()
             .collect();
         // (per-mesh rest-pose points, bounds lo, hi), filled when the first `erosion_noise` mesh bakes
         let mut rest_pose: Option<(Vec<Vec<V>>, V, V)> = None;
@@ -1468,14 +1477,25 @@ impl Materials {
                 }
             }
             let mut uv = vec![];
+            let mut load_uv = |acc: Option<usize>| -> R<Vec<[f64; 2]>> {
+                let count = mesh.verts.len();
+                bytes_used = bytes_used.saturating_add(count.saturating_mul(16));
+                if bytes_used.saturating_add(baked_bytes) > remaining {
+                    return fail("material UVs exceed working-memory budget");
+                }
+                match acc {
+                    Some(id) => m.uv(id, count),
+                    None => Ok(vec![[0.0, 0.0]; count]),
+                }
+            };
             let mut sets = vec![];
             let mut maps = [None; 5];
             let advanced = crate::film::hdr_options(j)
                 || j["lighting"].s().is_ok_and(|s| s != "legacy")
-                || j["exposure"] != J::Null
+                || crate::film::configured(&j["exposure"]).is_some()
                 || j["tonemap"] == J::Bool(true)
                 || matches!(j["quality"].s(), Ok("balanced" | "high"));
-            let finish = if rules.is_empty() {
+            let mut finish = if rules.is_empty() {
                 None
             } else {
                 let mesh_name = m.doc["nodes"]
@@ -1501,7 +1521,7 @@ impl Materials {
                     f.erosion_src.is_some() || f.back_texture.is_some() || f.custom_shader.is_some()
                 });
             if wants_uv0 && let Some(&(_, acc)) = mesh.uv.iter().find(|p| p.0 == 0) {
-                uv.push(m.uv(acc, mesh.verts.len())?);
+                uv.push(load_uv(Some(acc))?);
                 sets.push(0);
             }
             let wants_uv1 = finish.as_ref().is_some_and(|f| f.custom_shader.is_some());
@@ -1510,10 +1530,10 @@ impl Materials {
                 && let Some(&(_, acc)) = mesh.uv.iter().find(|p| p.0 == 1)
             {
                 if sets.is_empty() {
-                    uv.push(vec![[0.0, 0.0]; mesh.verts.len()]);
+                    uv.push(load_uv(None)?);
                     sets.push(0);
                 }
-                uv.push(m.uv(acc, mesh.verts.len())?);
+                uv.push(load_uv(Some(acc))?);
                 sets.push(1);
             }
             for (slot, info) in [
@@ -1544,9 +1564,6 @@ impl Materials {
                     wrap = [s["wrapS"].opt_u(10497)?, s["wrapT"].opt_u(10497)?]
                 }
                 if !sources.contains_key(&id) {
-                    if sources.len() >= 32 {
-                        return fail("start texture budget exceeds 32 images; use appearance=clay");
-                    }
                     let img = m.doc["images"]
                         .items()?
                         .get(id)
@@ -1577,7 +1594,7 @@ impl Materials {
                         .find(|p| p.0 == set)
                         .ok_or("texture missing TEXCOORD attribute")?
                         .1;
-                    uv.push(m.uv(acc, mesh.verts.len())?);
+                    uv.push(load_uv(Some(acc))?);
                     sets.push(set);
                     sets.len() - 1
                 };
@@ -1600,13 +1617,13 @@ impl Materials {
                     };
                     // while baking: the f32 field, its dilation copy and the RGBA8 result
                     let need = spec.res.saturating_mul(spec.res).saturating_mul(12);
-                    if baked_bytes.saturating_add(need) > remaining {
+                    if baked_bytes.saturating_add(need) > remaining - bytes_used {
                         return fail(&format!(
                             "material_overrides[].erosion_noise.res: {} needs {} MiB per mesh, {} MiB already baked, working memory {} MiB",
                             spec.res,
                             need >> 20,
                             baked_bytes >> 20,
-                            remaining >> 20
+                            (remaining - bytes_used) >> 20
                         ));
                     }
                     let (points, lo, hi) = match rest_pose.take() {
@@ -1652,12 +1669,16 @@ impl Materials {
                 register_extra(finish.as_ref().and_then(|f| f.back_texture.as_deref()))?;
             let mut custom_tex_images = [None; 4];
             let custom_shader_idx =
-                if let Some(cs) = finish.as_ref().and_then(|f| f.custom_shader.as_ref()) {
+                if let Some(cs) = finish.as_mut().and_then(|f| f.custom_shader.take()) {
+                    bytes_used = bytes_used.saturating_add(cs.source.capacity());
+                    if bytes_used.saturating_add(baked_bytes) > remaining {
+                        return fail("material shaders exceed working-memory budget");
+                    }
                     for (slot, tp) in cs.textures.iter().enumerate() {
                         custom_tex_images[slot] = register_extra(tp.as_deref())?;
                     }
                     let sidx = custom_shaders.len();
-                    custom_shaders.push(cs.clone());
+                    custom_shaders.push(cs);
                     Some(sidx)
                 } else {
                     None
@@ -1705,39 +1726,19 @@ impl Materials {
                 custom_tex_images,
             })
         }
-        let sources = sources.into_iter().collect::<Vec<_>>();
-        for (_, bytes) in &sources {
-            Texture::note_downsized(bytes, limit, &j["texture_max"]);
-        }
-        let mut cursor = 0;
-        while cursor < sources.len() {
-            let capacity = remaining.saturating_sub(bytes_used + baked_bytes) / (4 * limit * limit);
-            if capacity == 0 {
-                return Err(
-                    format!("decoded textures exceed {} MiB", (remaining >> 20).max(64)).into(),
-                );
-            }
-            let count = capacity
-                .min(crate::system::threads())
-                .min(sources.len() - cursor);
-            let shared = &*decoded;
-            crate::parallel::ordered(
-                count,
-                limit * limit * 4 + 12_000_000,
-                |i| {
-                    let (id, bytes) = sources[cursor + i];
-                    match shared.get(&id) {
-                        Some(t) => Ok(t.clone()),
-                        None => Texture::decode(bytes, limit).map(std::sync::Arc::new),
-                    }
-                },
-                |i, t| {
-                    bytes_used += t.rgba.len();
-                    images.insert(sources[cursor + i].0, t);
-                    Ok(())
-                },
-            )?;
-            cursor += count;
+        drop(rest_pose);
+        for (id, bytes) in sources {
+            crate::system::check_canceled()?;
+            let available = remaining.saturating_sub(bytes_used + baked_bytes);
+            let tex = if let Some(tex) = decoded.get(&id) {
+                crate::img_decode::check_working_bytes(tex.w, tex.h, tex.rgba.len(), available)?;
+                tex.clone()
+            } else {
+                std::sync::Arc::new(Texture::decode(bytes, limit, available, true)?)
+            };
+            bytes_used += tex.rgba.len();
+            images.insert(id, tex);
+            crate::tick()?;
         }
         decoded.extend(images.iter().map(|(&id, t)| (id, t.clone())));
         let mut extra_budget = remaining.saturating_sub(bytes_used + baked_bytes);
@@ -1747,12 +1748,8 @@ impl Materials {
                 .map(|(id, tex)| (id, std::sync::Arc::new(tex))),
         );
         for (path_str, eid) in extra_paths {
-            let tex = Texture::decode_png(
-                std::path::Path::new(&path_str),
-                limit,
-                &j["texture_max"],
-                &mut extra_budget,
-            )?;
+            let tex =
+                Texture::decode_png(std::path::Path::new(&path_str), limit, &mut extra_budget)?;
             images.insert(eid, std::sync::Arc::new(tex));
         }
         Ok(Self {
@@ -1773,13 +1770,15 @@ impl Materials {
     pub fn footprint(&self) -> usize {
         self.images.values().map(|i| i.rgba.len()).sum::<usize>()
             + self
+                .custom_shaders
+                .iter()
+                .map(|s| s.source.capacity())
+                .sum::<usize>()
+            + self
                 .paints
                 .iter()
                 .map(|p| p.uv.iter().map(|v| v.len() * 16).sum::<usize>())
                 .sum::<usize>()
-    }
-    pub fn texture_bytes(&self) -> usize {
-        self.images.values().map(|t| t.rgba.len()).sum()
     }
     pub fn count(&self) -> usize {
         self.images.len()
@@ -1837,6 +1836,9 @@ impl Materials {
         front_facing: bool,
     ) -> f64 {
         let p = &self.paints[id];
+        if let Some(coverage) = p.optical_coverage(mm) {
+            return coverage;
+        }
         let base_a = if !front_facing && let Some(back_id) = p.back_image {
             self.sample_uv0_xform(
                 p,
@@ -2265,7 +2267,8 @@ impl Materials {
                 unlit: mm.unlit.unwrap_or(p.unlit),
                 npr: NprStyle::default(),
             },
-            alpha.clamp(0.0, 1.0),
+            p.optical_coverage(mm)
+                .unwrap_or_else(|| alpha.clamp(0.0, 1.0)),
             eb,
         ))
     }
@@ -2309,6 +2312,80 @@ pub fn over(dst: &mut [u8], src: [u8; 3], alpha: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_decode_preserves_long_source_and_checks_real_working_bytes() {
+        let bytes = crate::img_decode::encode_test_jpeg_blocks(1125, 1, |_, _| [95, 25, 180]);
+        let decode = |cap| Texture::decode(&bytes, cap, 2 << 20, false).unwrap();
+        let native = decode(0);
+        assert_eq!((native.w, native.h, native.rgba.len()), (9000, 8, 288_000));
+        let capped = decode(512);
+        assert_eq!((capped.w, capped.h, capped.rgba.len()), (512, 1, 2048));
+        let error = Texture::decode(&bytes, 512, 256 << 10, false)
+            .err()
+            .expect("source JPEG does not fit before resizing")
+            .to_string();
+        assert!(
+            error.contains("9000x8 px") && error.contains("working-memory budget"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn material_images_share_byte_budget_past_32_sources() {
+        let n = 33;
+        let mut bin = crate::img_decode::encode_test_jpeg_blocks(1, 1, |_, _| [24, 48, 96]);
+        let mut doc = parse(
+            br#"{
+            "accessors":[{"bufferView":1,"componentType":5126,"count":1,"type":"VEC2"}]
+        }"#,
+        )
+        .unwrap();
+        doc["bufferViews"] = arr([
+            obj([("byteLength", num(bin.len()))]),
+            obj([("byteOffset", num(bin.len())), ("byteLength", num(8))]),
+        ]);
+        bin.extend([0; 8]);
+        doc["images"] = arr((0..n).map(|_| obj([("bufferView", num(0))])));
+        doc["textures"] = arr((0..n).map(|i| obj([("source", num(i))])));
+        doc["materials"] = arr((0..n).map(|i| {
+            let base = obj([("baseColorTexture", obj([("index", num(i))]))]);
+            obj([("pbrMetallicRoughness", base)])
+        }));
+        let m = Model {
+            doc,
+            bin,
+            deps: vec![],
+            names: vec![],
+            parent: vec![],
+            order: vec![],
+            rest: vec![],
+            meshes: (0..n)
+                .map(|i| crate::model::Mesh {
+                    node: 0,
+                    material: Some(i),
+                    uv: vec![(0, 0)],
+                    verts: vec![V::Y],
+                    double_sided: false,
+                    targets: vec![],
+                    defaults: vec![],
+                    normals: vec![],
+                    colors: vec![],
+                    shell_mask: vec![],
+                    triangles: vec![],
+                    weights: vec![],
+                    binds: vec![],
+                })
+                .collect(),
+        };
+        let mut decoded = BTreeMap::new();
+        let mut load = |bytes| Materials::load_for(&m, &J::Null, None, bytes, false, &mut decoded);
+        let materials = load(1 << 20).unwrap();
+        assert_eq!(materials.count(), n);
+        assert!(load(materials.footprint()).is_ok());
+        assert!(load(materials.footprint() - 1).is_err());
+    }
+
     #[test]
     fn translucent_over() {
         let mut d = [0, 100, 200];

@@ -10,7 +10,14 @@ const RATE: usize = 16000;
 const WINDOW: usize = RATE / 100;
 const HOP: f64 = WINDOW as f64 / RATE as f64;
 const MIN_GAP: usize = 12;
-const MAX_WORDS: usize = 8192;
+// A timing row is copied into prepared UI and its graph, with start/end marks.
+fn check_timings(count: usize) -> R<()> {
+    let row = size_of::<Word>() + 3 * 7 * size_of::<J>() + 2 * (64 + size_of::<J>());
+    if count > crate::system::mem_budget_bytes() / row {
+        return fail("speech timings exceed the working memory budget");
+    }
+    Ok(())
+}
 type Word = (String, f64, f64);
 type Span = [f64; 2];
 
@@ -36,20 +43,20 @@ fn aligned(text: &str) -> R<Vec<Word>> {
             words.push((c.text.trim().into(), c.t0, c.t1))
         }
     }
-    if !(1..=MAX_WORDS).contains(&words.len()) {
-        return fail("expected 1..8192 word rows");
+    check_timings(words.len())?;
+    if words.is_empty() {
+        return fail("expected at least one word row");
     }
     let mut previous = 0.;
     for (i, (w, start, end)) in words.iter().enumerate() {
         if w.is_empty()
-            || w.len() > 1024
             || *start < previous
             || *end <= *start
             || !end.is_finite()
             || !start.is_finite()
         {
             return fail(&format!(
-                "row {i}: need word (1..1024 bytes) and ordered 0 <= t0 < t1 in seconds"
+                "row {i}: need a nonempty word and ordered 0 <= t0 < t1 in seconds"
             ));
         }
         previous = *start;
@@ -65,10 +72,29 @@ struct Energy {
     pauses: Vec<Span>,
     spans: Vec<Span>,
 }
+pub(crate) fn jaw_envelope(file: &str) -> R<Vec<f64>> {
+    let data = Energy::decode(Path::new(file))?;
+    let peak = data.rms.iter().copied().fold(0., f64::max);
+    let mut y = 0.;
+    let mut out = Vec::with_capacity(data.rms.len());
+    for x in data.rms {
+        let opening = if x > data.threshold {
+            (x / peak).sqrt()
+        } else {
+            0.
+        };
+        y += (opening - y) * if opening > y { 0.65 } else { 0.32 };
+        out.push(y);
+    }
+    Ok(out)
+}
 impl Energy {
     fn measure(mut stream: impl Read) -> R<Self> {
         let mut bytes = [0; WINDOW * 4];
         let mut count = 0;
+        // Four energy channels, pause spans and copies in the prepared UI and graph.
+        let max_windows = crate::system::mem_budget_bytes()
+            / (4 * size_of::<f64>() + 2 * size_of::<Span>() + 3 * 4 * size_of::<J>());
         let mut rms = vec![];
         let mut bands: [Vec<f64>; 3] = Default::default();
         // Goertzel bins below 2 kHz. Parseval gives the remaining band including Nyquist.
@@ -92,8 +118,8 @@ impl Energy {
                 return fail("incomplete PCM sample");
             }
             count += n / 4;
-            if count > 600 * RATE {
-                return fail("audio exceeds 600 seconds");
+            if rms.len() >= max_windows {
+                return fail("audio analysis exceeds the working memory budget");
             }
             let (mut prev, mut prev2) = ([0.; LOW_BINS], [0.; LOW_BINS]);
             let mut power = 0.;
@@ -176,8 +202,6 @@ impl Energy {
             ])
             .arg(path)
             .args([
-                "-t",
-                "600.01",
                 "-vn",
                 "-ac",
                 "1",
@@ -267,9 +291,7 @@ fn estimate(text: &str, spans: &[Span]) -> R<(Vec<Word>, usize)> {
             '.', ',', '!', '?', ';', ':', '…', '。', '、', '！', '？', '，', '“', '”', '"',
         ]);
         if !w.is_empty() {
-            if words.len() >= MAX_WORDS || w.len() > 1024 {
-                return fail("expected <=8192 words of <=1024 bytes each");
-            }
+            check_timings(words.len() + 1)?;
             let chars: Vec<_> = w.chars().collect();
             words.push((w, layout::clusters(&chars, 0, chars.len()).len()));
         }
@@ -310,6 +332,7 @@ fn timing_file(j: &J, key: &str) -> R<Vec<Word>> {
 fn syllables(words: &[Word], aligned: Option<&[Word]>) -> R<J> {
     let mut rows = Vec::new();
     if let Some(entries) = aligned {
+        check_timings(words.len() + entries.len())?;
         for (k, (s, a, b)) in entries.iter().enumerate() {
             let i = words.partition_point(|w| w.1 <= *a);
             let word = if i > 0 && *b <= words[i - 1].2 {
@@ -343,9 +366,7 @@ fn syllables(words: &[Word], aligned: Option<&[Word]>) -> R<J> {
                         .collect()
                 })
                 .collect();
-            if rows.len() + parts.len() > MAX_WORDS {
-                return fail("ui.speech.syllables exceeds 8192 marks");
-            }
+            check_timings(words.len() + rows.len() + parts.len())?;
             let at = |k: usize| {
                 if k == parts.len() {
                     *b
@@ -429,6 +450,13 @@ pub(super) fn read(j: &J) -> R<(Vec<Word>, &'static str, J)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timings_can_exceed_old_word_and_cluster_limits() -> R<()> {
+        let (words, _) = estimate(&"x ".repeat(8193), &[[0., 100.]])?;
+        assert_eq!(words.len(), 8193);
+        assert_eq!(syllables(&words, None)?.items()?.len(), 8193);
+        Ok(())
+    }
     #[test]
     fn bands_and_cluster_timing_have_known_reference_values() -> R<()> {
         let mut pcm = vec![];

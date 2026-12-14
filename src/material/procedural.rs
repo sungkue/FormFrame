@@ -256,6 +256,7 @@ pub(crate) fn shader_defaults(name: &str) -> Option<J> {
 #[derive(Clone, Default)]
 pub(super) struct Finish {
     shader: Shader,
+    pub(super) optics: Option<super::optics::Optics>,
     pub(super) color: Option<[f64; 3]>,
     secondary_color: Option<[f64; 3]>,
     pub(super) rough: Option<f64>,
@@ -411,7 +412,8 @@ pub(crate) fn erosion_field(p_rest: V, cfg: &ErosionNoise) -> f64 {
     };
     (1. - cfg.dir_weight) * n + cfg.dir_weight * ramp
 }
-pub(super) struct Rule<'a> {
+#[derive(Clone)]
+pub(crate) struct Rule<'a> {
     pattern: String,
     fields: &'a J,
     preset_default: bool,
@@ -419,7 +421,7 @@ pub(super) struct Rule<'a> {
     pub(super) actor: Option<usize>,
 }
 impl<'a> Rule<'a> {
-    pub(super) fn parse(j: &'a J) -> R<Vec<Self>> {
+    pub(crate) fn parse(j: &'a J) -> R<Vec<Self>> {
         j["material_overrides"]
             .list()?
             .iter()
@@ -589,6 +591,9 @@ impl Finish {
         if j["shader"] != J::Null {
             self.shader = Shader::parse(j["shader"].s()?).ok_or("unknown material shader")?;
         }
+        if j["optics"] != J::Null {
+            self.optics = super::optics::Optics::parse(&j["optics"])?;
+        }
         for (key, slot) in [
             ("roughness", &mut self.rough),
             ("metallic", &mut self.metal),
@@ -674,14 +679,13 @@ impl Finish {
             if glsl_path.is_empty() {
                 return fail("custom_shader.glsl must not be empty");
             }
-            let raw = std::fs::read(glsl_path)
-                .map_err(|e| format!("custom_shader.glsl '{glsl_path}': {e}"))?;
-            if raw.len() > 256 * 1024 {
-                return fail(&format!(
-                    "custom_shader.glsl '{glsl_path}' exceeds 256 KiB limit"
-                ));
-            }
-            let src = std::str::from_utf8(&raw)
+            // Dense GLSL can have one token per byte, held in both the scanner
+            // and the current statement alongside the raw and stripped source.
+            let bytes_per_char = 2 + 2 * std::mem::size_of::<(&str, usize)>();
+            let limit = crate::system::mem_budget_bytes() / bytes_per_char;
+            let raw = crate::buffers::read_file(std::path::Path::new(glsl_path), limit as u64)
+                .map_err(|e| format!("custom_shader.glsl: {e}"))?;
+            let src = String::from_utf8(raw)
                 .map_err(|_| format!("custom_shader.glsl '{glsl_path}' is not valid UTF-8"))?;
             for banned in [
                 "#version",
@@ -731,7 +735,7 @@ impl Finish {
                 }
             }
             crate::shader_contract::check_user_glsl(
-                src,
+                &src,
                 &[crate::gpu::CUSTOM_FS_PRELUDE, crate::gpu::CUSTOM_FS_MAIN],
                 uniforms.iter().map(|(n, v)| (n.as_str(), v.glsl_type())),
                 "custom_shader.uniforms",
@@ -795,7 +799,7 @@ impl Finish {
             }
             self.custom_shader = Some(CustomShaderSpec {
                 source_path: glsl_path.to_owned(),
-                source: src.to_owned(),
+                source: src,
                 blend,
                 blend_given,
                 depth_write,

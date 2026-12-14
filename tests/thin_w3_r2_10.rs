@@ -1,4 +1,4 @@
-//! R2-10 edit and text: an edit or a chapter that uses no new field writes the baseline build's
+//! R2-10 edit and text: a legacy-encoded edit or an unchanged chapter writes the baseline build's
 //! bytes (same ffmpeg for both builds); colour, image and marks-table clips, transition aliases,
 //! `audio_sources` / `audio_meter`, and sound events from a marks table, checked against the
 //! arithmetic of the request (trim, offsets, overlaps), not against a run.
@@ -147,9 +147,24 @@ fn refused(dir: &Path, job: &str) -> String {
     parse_json(&text).get("error").as_str().to_owned()
 }
 
+fn edit_inputs(f: &Path, d: &Path) {
+    media(f, d);
+    fs::write(
+        d.join("ev.json"),
+        r#"{"fps":30,"events":[{"trigger_id":"clang","kind":"enter","frame":12},{"trigger_id":"clang","kind":"enter","time_s":1.2}]}"#,
+    )
+    .unwrap();
+}
+
+fn edit_job(out: &str, extra: &str) -> String {
+    format!(
+        r#"{{"op":"edit","clips":[{{"video":"a.mp4","trim":[0.1,1.4],"fade_in_s":0.2,"events":"ev.json"}},{{"video":"b.mp4","transition":{{"type":"fade","duration_s":0.4}},"fade_out_s":0.3}},{{"video":"a.mp4","transition":{{"type":"dissolve","duration_s":0.3}}}}],"audio_tracks":[{{"audio":"tone.wav","start_s":0.3,"volume":0.8,"loop":true,"fade_out_s":0.2}}],"event_audio":{{"sounds":{{"clang":{{"audio":"tone.wav","volume":0.5,"delay_s":0.05,"trim":[0,0.2]}}}}}},"width":64,"height":64,"fps":30,"codec":"mpeg4","output":"{out}"{extra}}}"#
+    )
+}
+
 /// Old request: trims, fades, events from a file, `fade` and `dissolve`, a looped audio track and
-/// event sounds. Same MP4 bytes as the baseline build; the new `audio_sources` reply lists the
-/// track and the two event sounds where the request puts them, and no replaced clip audio.
+/// event sounds. Legacy encoding keeps the baseline MP4 bytes; the new `audio_sources` reply lists
+/// the track and the two event sounds where the request puts them, and no replaced clip audio.
 #[test]
 fn an_edit_without_new_fields_writes_the_baseline_bytes() {
     let (Some(f), Some(exe)) = (ffmpeg(), baseline()) else {
@@ -157,22 +172,17 @@ fn an_edit_without_new_fields_writes_the_baseline_bytes() {
     };
     let tmp = TempDir::new("thin_w3_r2_10_old");
     let d = tmp.path();
-    media(&f, d);
-    fs::write(
-        d.join("ev.json"),
-        r#"{"fps":30,"events":[{"trigger_id":"clang","kind":"enter","frame":12},{"trigger_id":"clang","kind":"enter","time_s":1.2}]}"#,
-    )
-    .unwrap();
-    let job = |out: &str| {
-        format!(
-            r#"{{"op":"edit","clips":[{{"video":"a.mp4","trim":[0.1,1.4],"fade_in_s":0.2,"events":"ev.json"}},{{"video":"b.mp4","transition":{{"type":"fade","duration_s":0.4}},"fade_out_s":0.3}},{{"video":"a.mp4","transition":{{"type":"dissolve","duration_s":0.3}}}}],"audio_tracks":[{{"audio":"tone.wav","start_s":0.3,"volume":0.8,"loop":true,"fade_out_s":0.2}}],"event_audio":{{"sounds":{{"clang":{{"audio":"tone.wav","volume":0.5,"delay_s":0.05,"trim":[0,0.2]}}}}}},"width":64,"height":64,"fps":30,"codec":"mpeg4","output":"{out}"}}"#
-        )
-    };
-    let new = run_with(Path::new(common::bin()), &f, d, &job("new.mp4"));
-    run_with(&exe, &f, d, &job("old.mp4"));
+    edit_inputs(&f, d);
+    let new = run_with(
+        Path::new(common::bin()),
+        &f,
+        d,
+        &edit_job("new.mp4", r#","encoding_profile":"legacy""#),
+    );
+    run_with(&exe, &f, d, &edit_job("old.mp4", ""));
     assert!(
         fs::read(d.join("new.mp4")).unwrap() == fs::read(d.join("old.mp4")).unwrap(),
-        "the edit without new fields changed its bytes"
+        "the legacy edit changed its bytes"
     );
     let r = new.get("result");
     assert_eq!(r.get("marks"), &Val::Null);
@@ -203,6 +213,41 @@ fn an_edit_without_new_fields_writes_the_baseline_bytes() {
             "{from}: {got:?}"
         );
     }
+}
+
+#[test]
+fn edits_default_to_quality_encoding() {
+    let Some(f) = ffmpeg() else {
+        return;
+    };
+    let tmp = TempDir::new("thin_w3_r2_10_quality");
+    let d = tmp.path();
+    edit_inputs(&f, d);
+    let exe = Path::new(common::bin());
+    let default = run_with(exe, &f, d, &edit_job("default.mp4", ""));
+    let quality = run_with(
+        exe,
+        &f,
+        d,
+        &edit_job("quality.mp4", r#","encoding_profile":"quality""#),
+    );
+    let a = default.get("result");
+    let b = quality.get("result");
+    assert_eq!(a.get("encoder").as_str(), "mpeg4");
+    assert!(a.get("audio").get("stream").as_bool());
+    for field in [
+        "encoder",
+        "duration_s",
+        "audio",
+        "audio_sources",
+        "event_sounds",
+    ] {
+        assert_eq!(a.get(field), b.get(field), "{field}");
+    }
+    assert!(
+        fs::read(d.join("default.mp4")).unwrap() == fs::read(d.join("quality.mp4")).unwrap(),
+        "default and explicit quality edit bytes differ"
+    );
 }
 
 /// A triangle seen by an explicit camera with two chapters (Hangul, descenders, a subtitle, a

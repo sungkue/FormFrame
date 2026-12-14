@@ -795,6 +795,36 @@ fn diagnostic_passes_determinism_gpu_fallback_and_start() {
     let s_res = s_env.get("result");
     assert!(start_png.is_file());
     assert_eq!(s_res.get("passes").as_arr().len(), 1);
+    let calibration = fs::read(&start_cam).unwrap();
+    let single = start_req
+        .replace("start_zebra.png", "single.png")
+        .replace("start_cams.json", "single.json");
+    run_formframe(
+        &["submit", "--standalone", "--json", "-"],
+        Some(&single),
+        Some("1"),
+    );
+    assert_eq!(
+        fs::read(start_png).unwrap(),
+        fs::read(dir.join("single.png")).unwrap()
+    );
+    assert_eq!(calibration, fs::read(dir.join("single.json")).unwrap());
+    let conflict = start_req.replace("start_zebra.png", "uncommitted.png");
+    let rejected = common::run_cli(
+        &["submit", "--standalone", "--threads", "4", "--json", "-"],
+        Some(&conflict),
+        Some(&dir),
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("already exists"));
+    assert!(!dir.join("uncommitted.png").exists());
+    assert_eq!(calibration, fs::read(start_cam).unwrap());
+    assert!(!fs::read_dir(&dir).unwrap().any(|e| {
+        e.unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "part")
+    }));
 
     let _ = fs::remove_dir_all(&dir);
 }

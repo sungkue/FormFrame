@@ -8,14 +8,10 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
-
-const MAX_HISTORY: usize = 24;
-const MAX_BASE_CACHE: usize = 8;
 
 #[derive(Clone)]
 pub struct AnimBlob {
@@ -160,7 +156,7 @@ impl DeltaSnapshot {
             .iter()
             .map(|a| a.blob.len() + a.anim_json.footprint())
             .sum();
-        Ok(Self {
+        let snap = Self {
             checkpoint_id: format!("cp-{seq:04}"),
             seq,
             op: op.to_string(),
@@ -170,7 +166,36 @@ impl DeltaSnapshot {
             node_rest: m.rest.clone(),
             animations,
             snapshot_bytes: rest_bytes + anim_bytes,
-        })
+        };
+        if snap.retained_bytes() > crate::system::mem_budget_bytes() {
+            return fail("undo snapshot exceeds working memory budget");
+        }
+        Ok(snap)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.node_rest.capacity() * std::mem::size_of::<Tr>()
+            + self.source_model.as_os_str().len()
+            + self.target_output.as_os_str().len()
+            + self.checkpoint_id.capacity()
+            + self.op.capacity()
+            + self.parent_checkpoint.as_ref().map_or(0, String::capacity)
+            + self.animations.capacity() * std::mem::size_of::<AnimBlob>()
+            + self
+                .animations
+                .iter()
+                .map(|a| {
+                    a.blob.capacity()
+                        + a.anim_json.footprint()
+                        + a.accessors
+                            .iter()
+                            .map(|(_, meta, _, _)| {
+                                3 * std::mem::size_of::<usize>() + meta.footprint()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
     }
 
     fn to_meta_json(&self) -> J {
@@ -264,22 +289,50 @@ fn journal_path_for_dir(dir: &Path) -> PathBuf {
         .join(format!("{hash}.fftx"))
 }
 
-fn encode_journal(entries: &[&DeltaSnapshot]) -> Vec<u8> {
-    let mut out = Vec::new();
+fn encode_journal<'a>(
+    newest_first: impl Iterator<Item = &'a DeltaSnapshot>,
+) -> R<(Vec<u8>, usize)> {
+    let budget = crate::system::mem_budget_bytes();
+    let mut left = budget;
+    let mut encoded = 12;
+    let mut entries = Vec::new();
+    for snap in newest_first {
+        let Some(rest) = left.checked_sub(snap.retained_bytes()) else {
+            break;
+        };
+        let meta = snap.to_meta_json().dump().into_bytes();
+        let entry_size = 8
+            + meta.len()
+            + snap
+                .animations
+                .iter()
+                .map(|a| 4 + a.blob.len())
+                .sum::<usize>();
+        if entry_size > budget - encoded {
+            break;
+        }
+        encoded += entry_size;
+        entries.push((snap, meta));
+        left = rest;
+    }
+    let count = entries.len();
+    if count == 0 {
+        return fail("undo snapshot exceeds working memory budget");
+    }
+    let mut out = Vec::with_capacity(encoded);
     out.extend_from_slice(b"FFTX");
     out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in entries {
-        let meta = e.to_meta_json().dump().into_bytes();
-        out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(count)?.to_le_bytes());
+    for (e, meta) in entries.into_iter().rev() {
+        out.extend_from_slice(&u32::try_from(meta.len())?.to_le_bytes());
         out.extend_from_slice(&meta);
-        out.extend_from_slice(&(e.animations.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(e.animations.len())?.to_le_bytes());
         for a in &e.animations {
-            out.extend_from_slice(&(a.blob.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(a.blob.len())?.to_le_bytes());
             out.extend_from_slice(&a.blob);
         }
     }
-    out
+    Ok((out, count))
 }
 
 fn decode_journal(bytes: &[u8]) -> R<Vec<DeltaSnapshot>> {
@@ -300,7 +353,7 @@ fn decode_journal(bytes: &[u8]) -> R<Vec<DeltaSnapshot>> {
         *at += 4;
         Ok(v)
     };
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
     for _ in 0..count {
         let mlen = read_u32(&mut at)?;
         if at + mlen > bytes.len() {
@@ -309,7 +362,7 @@ fn decode_journal(bytes: &[u8]) -> R<Vec<DeltaSnapshot>> {
         let meta = parse(&bytes[at..at + mlen])?;
         at += mlen;
         let n_anim = read_u32(&mut at)?;
-        let mut blobs = Vec::with_capacity(n_anim);
+        let mut blobs = Vec::new();
         for _ in 0..n_anim {
             let blen = read_u32(&mut at)?;
             if at + blen > bytes.len() {
@@ -327,100 +380,68 @@ fn decode_journal(bytes: &[u8]) -> R<Vec<DeltaSnapshot>> {
 pub struct TxStore {
     next_seq: u64,
     entries: VecDeque<DeltaSnapshot>,
-    base_models: BTreeMap<PathBuf, Arc<Model>>,
-    base_order: VecDeque<PathBuf>,
+    // Only the active directory is resident. Other projects keep their own journals on disk.
+    directory: Option<PathBuf>,
 }
 
 impl TxStore {
-    pub fn latest_checkpoint_for(&mut self, source_model: &Path) -> Option<String> {
+    fn open(&mut self, dir: &Path) -> R<()> {
+        let dir = canonical_or_abs(dir);
+        if self.directory.as_ref() == Some(&dir) {
+            return Ok(());
+        }
+        let path = journal_path_for_dir(&dir);
+        self.entries = VecDeque::new();
+        self.directory = None;
+        if path.try_exists()? {
+            let bytes = crate::buffers::read_file(&path, crate::system::mem_budget_bytes() as u64)?;
+            let entries = decode_journal(&bytes)
+                .map_err(|e| format!("undo journal {}: {e}", path.display()))?;
+            if let Some(max_seq) = entries.iter().map(|e| e.seq).max() {
+                self.next_seq = self.next_seq.max(max_seq);
+            }
+            self.entries = entries.into();
+        }
+        self.directory = Some(dir);
+        Ok(())
+    }
+
+    pub fn latest_checkpoint_for(&mut self, source_model: &Path) -> R<Option<String>> {
         let canon = canonical_or_abs(source_model);
-        if let Some(found) = self.entries.iter().rev().find(|e| e.target_output == canon) {
-            return Some(found.checkpoint_id.clone());
-        }
-        if let Some(parent) = canon.parent() {
-            self.load_journal_for_dir(parent);
-            return self
-                .entries
-                .iter()
-                .rev()
-                .find(|e| e.target_output == canon)
-                .map(|e| e.checkpoint_id.clone());
-        }
-        None
+        self.open(canon.parent().ok_or("missing source directory")?)?;
+        Ok(self
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.target_output == canon)
+            .map(|e| e.checkpoint_id.clone()))
     }
 
-    pub fn next_seq_for(&mut self, dir: Option<&Path>) -> u64 {
-        if let Some(d) = dir {
-            self.load_journal_for_dir(d);
-        }
+    pub fn next_seq_for(&mut self, target: &Path) -> R<u64> {
+        self.open(
+            canonical_or_abs(target)
+                .parent()
+                .ok_or("missing output directory")?,
+        )?;
         self.next_seq += 1;
-        self.next_seq
+        Ok(self.next_seq)
     }
 
-    pub fn commit(&mut self, snap: DeltaSnapshot, base_model: Arc<Model>) -> String {
+    pub fn commit(&mut self, snap: DeltaSnapshot) -> R<String> {
+        let dir = snap
+            .target_output
+            .parent()
+            .ok_or("missing output directory")?;
+        self.open(dir)?;
+        // Keep as much of this directory's history as fits, independent of other projects.
+        let (bytes, count) =
+            encode_journal(std::iter::once(&snap).chain(self.entries.iter().rev()))?;
+        let skip = self.entries.len() + 1 - count;
+        crate::contract_types::atomic_write(&journal_path_for_dir(dir), &bytes)?;
         let cp = snap.checkpoint_id.clone();
-        self.next_seq = self.next_seq.max(snap.seq);
-        if !self.base_models.contains_key(&snap.source_model) {
-            self.base_models
-                .insert(snap.source_model.clone(), base_model);
-            self.base_order.push_back(snap.source_model.clone());
-            while self.base_order.len() > MAX_BASE_CACHE {
-                if let Some(old) = self.base_order.pop_front() {
-                    self.base_models.remove(&old);
-                }
-            }
-        }
-        let dir = snap.target_output.parent().map(Path::to_path_buf);
-        self.entries
-            .retain(|e| e.checkpoint_id != snap.checkpoint_id);
+        self.entries.drain(..skip);
         self.entries.push_back(snap);
-        while self.entries.len() > MAX_HISTORY {
-            self.entries.pop_front();
-        }
-        if let Some(d) = dir {
-            self.save_journal_for_dir(&d);
-        }
-        cp
-    }
-
-    fn load_journal_for_dir(&mut self, dir: &Path) {
-        let jpath = journal_path_for_dir(dir);
-        let Ok(bytes) = fs::read(&jpath) else {
-            return;
-        };
-        let Ok(loaded) = decode_journal(&bytes) else {
-            return;
-        };
-        let mut seen: BTreeSet<String> = self
-            .entries
-            .iter()
-            .map(|e| e.checkpoint_id.clone())
-            .collect();
-        for snap in loaded {
-            self.next_seq = self.next_seq.max(snap.seq);
-            if seen.insert(snap.checkpoint_id.clone()) {
-                self.entries.push_back(snap);
-            }
-        }
-        let mut vec: Vec<_> = self.entries.drain(..).collect();
-        vec.sort_by_key(|e| e.seq);
-        if vec.len() > MAX_HISTORY {
-            vec.drain(..vec.len() - MAX_HISTORY);
-        }
-        self.entries.extend(vec);
-    }
-
-    fn save_journal_for_dir(&self, dir: &Path) {
-        let canon_dir = canonical_or_abs(dir);
-        let dir_entries: Vec<&DeltaSnapshot> = self
-            .entries
-            .iter()
-            .filter(|e| e.target_output.parent().is_some_and(|p| p == canon_dir))
-            .collect();
-        let _ = crate::contract_types::atomic_write(
-            &journal_path_for_dir(dir),
-            &encode_journal(&dir_entries),
-        );
+        Ok(cp)
     }
 
     pub fn find_rollback_chain(
@@ -429,78 +450,49 @@ impl TxStore {
         steps: usize,
         checkpoint_id: Option<&str>,
     ) -> R<(DeltaSnapshot, Vec<String>, usize)> {
-        let canon = canonical_or_abs(model_path);
-        if let Some(parent) = canon.parent() {
-            self.load_journal_for_dir(parent);
-        }
-        if let Some(cp_id) = checkpoint_id {
-            let target_idx = self
+        let mut target = canonical_or_abs(model_path);
+        let mut expected: Option<String> = None;
+        let mut reverted_ops = Vec::new();
+        let mut child_seq = u64::MAX;
+        loop {
+            self.open(target.parent().ok_or("missing model directory")?)?;
+            let (index, cur) = self
                 .entries
                 .iter()
-                .rposition(|e| e.checkpoint_id == cp_id)
-                .ok_or_else(|| format!("undo: unknown checkpoint_id '{cp_id}'"))?;
-            let target = self.entries[target_idx].clone();
-            let mut reverted_ops = Vec::new();
-            let mut cur = self
-                .entries
-                .iter()
+                .enumerate()
                 .rev()
-                .find(|e| e.target_output == canon)
-                .cloned();
-            while let Some(node) = cur {
-                reverted_ops.push(node.op.clone());
-                if node.checkpoint_id == target.checkpoint_id {
-                    break;
+                .find(|(_, e)| {
+                    e.target_output == target
+                        && expected.as_ref().is_none_or(|id| *id == e.checkpoint_id)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "undo: no recorded transaction snapshot for '{}'",
+                        target.display()
+                    )
+                })?;
+            if cur.seq >= child_seq {
+                return fail("undo: invalid checkpoint chain");
+            }
+            reverted_ops.push(cur.op.clone());
+            if checkpoint_id.map_or(reverted_ops.len() == steps, |id| id == cur.checkpoint_id) {
+                return Ok((cur.clone(), reverted_ops, index));
+            }
+            let Some(parent) = &cur.parent_checkpoint else {
+                if let Some(id) = checkpoint_id {
+                    return fail(&format!(
+                        "undo: unknown checkpoint_id '{id}' for this model"
+                    ));
                 }
-                cur = node.parent_checkpoint.as_deref().and_then(|pid| {
-                    self.entries
-                        .iter()
-                        .rev()
-                        .find(|e| e.checkpoint_id == pid)
-                        .cloned()
-                });
-            }
-            if reverted_ops.is_empty() {
-                reverted_ops.push(target.op.clone());
-            }
-            let remaining = self.entries.iter().filter(|e| e.seq < target.seq).count();
-            return Ok((target, reverted_ops, remaining));
-        }
-
-        let start = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.target_output == canon || e.source_model == canon)
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "undo: no recorded transaction snapshot for '{}'",
-                    model_path.display()
-                )
-            })?;
-
-        let mut cur = start;
-        let mut reverted_ops = vec![cur.op.clone()];
-        for step in 1..steps {
-            let Some(pid) = cur.parent_checkpoint.as_deref() else {
                 return fail(&format!(
-                    "undo: requested {steps} steps but history only has {step} step(s)"
+                    "undo: requested {steps} steps but history only has {} step(s)",
+                    reverted_ops.len()
                 ));
             };
-            cur = self
-                .entries
-                .iter()
-                .rev()
-                .find(|e| e.checkpoint_id == pid)
-                .cloned()
-                .ok_or_else(|| {
-                    format!("undo: parent checkpoint '{pid}' was evicted from history")
-                })?;
-            reverted_ops.push(cur.op.clone());
+            child_seq = cur.seq;
+            target = cur.source_model.clone();
+            expected = Some(parent.clone());
         }
-        let remaining = self.entries.iter().filter(|e| e.seq < cur.seq).count();
-        Ok((cur, reverted_ops, remaining))
     }
 }
 
@@ -647,6 +639,7 @@ pub fn execute_undo(
 mod tests {
     use super::*;
     use crate::model::{Mesh, World, validate_pose_integrity};
+    use std::fs;
 
     fn dummy_model(nodes: usize) -> Model {
         Model {
@@ -697,6 +690,64 @@ mod tests {
             .to_string();
         assert!(err_c.contains("hierarchy cycle"), "err={err_c}");
         let _ = World::default();
+    }
+
+    #[test]
+    fn undo_follows_the_model_across_directories_and_past_24_edits() -> R<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "ff-tx-{:?}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+            std::process::id()
+        ));
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(&b)?;
+        let model = dummy_model(1);
+        let mut store = TxStore::default();
+        let mut source = a.join("in.glb");
+        let mut first = String::new();
+        for i in 1..=27 {
+            let target = if i == 27 {
+                b.join("final.glb")
+            } else {
+                a.join(format!("{i}.glb"))
+            };
+            let parent = store.latest_checkpoint_for(&source)?;
+            let seq = store.next_seq_for(&target)?;
+            let cp = store.commit(DeltaSnapshot::capture(
+                &model, &source, &target, "edit", parent, seq,
+            )?)?;
+            if i == 1 {
+                first = cp;
+            }
+            source = target;
+        }
+        let mut reopened = TxStore::default();
+        let (snap, ops, _) = reopened.find_rollback_chain(&source, 27, None)?;
+        assert_eq!(ops.len(), 27);
+        assert_eq!(snap.checkpoint_id, first);
+        assert!(
+            reopened
+                .find_rollback_chain(&a.join("1.glb"), 1, Some("cp-0002"))
+                .is_err()
+        );
+        let journal = journal_path_for_dir(&a);
+        fs::write(&journal, b"broken")?;
+        assert!(
+            TxStore::default()
+                .next_seq_for(&a.join("more.glb"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&journal)?, b"broken");
+        fs::remove_file(journal)?;
+        fs::remove_file(journal_path_for_dir(&b))?;
+        fs::remove_dir(a)?;
+        fs::remove_dir(b)?;
+        fs::remove_dir(tmp)?;
+        Ok(())
     }
 
     #[test]

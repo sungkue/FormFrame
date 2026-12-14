@@ -276,6 +276,7 @@ pub enum FinishOp {
 /// Discriminated union of all Stage-1 part shapes.
 #[derive(Clone, Debug)]
 pub enum ShapeSpec {
+    Relief(std::sync::Arc<RawMesh>),
     Socket,
     Box {
         size: [f64; 3],

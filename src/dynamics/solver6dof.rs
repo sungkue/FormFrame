@@ -257,6 +257,7 @@ const KIND_ONLY_FIELDS: &[(&str, &[&str])] = &[
     ("entry_angle_deg", &["reentry"]),
 ];
 
+#[derive(Debug)]
 struct BodyAxes {
     right: V,
     up: V,
@@ -323,6 +324,7 @@ impl BodyAxes {
     }
 }
 
+#[derive(Debug)]
 struct SolverConfig {
     duration_s: f64,
     dry_mass: f64,
@@ -1290,26 +1292,188 @@ fn substeps(cfg: &SolverConfig, st: &State6) -> usize {
     ((lin.max(rot) * DT).ceil().clamp(1.0, MAX) as usize).max(1)
 }
 
+// Save the state immediately before a fixed step, including the running QA
+// statistics. A displayed pose alone cannot reproduce later contact events.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    state: State6,
+    bmin: V,
+    bmax: V,
+    max_speed: f64,
+    peak_g: f64,
+    peak_heat_flux: f64,
+    was_grounded: bool,
+    liftoff_s: Option<f64>,
+    touchdown_s: Option<f64>,
+}
+
+const INTERVAL: usize = 60;
+
+#[derive(Eq, PartialEq, Hash)]
+struct SolveKey {
+    base: String,
+    commands: Vec<(u64, String)>,
+    duration: u64,
+}
+
+impl SolveKey {
+    fn new(cfg: &mut SolverConfig, kind: &str, t0: f64, fps: f64) -> Self {
+        // Compare resolved parameters: a preset can derive gravity or its
+        // initial orientation from duration and commands.
+        let keys = std::mem::take(&mut cfg.commands);
+        let duration = std::mem::replace(&mut cfg.duration_s, 0.);
+        let base = format!("{kind:?}:{t0:?}:{fps:?}:{cfg:?}");
+        cfg.duration_s = duration;
+        cfg.commands = keys;
+        Self {
+            base,
+            commands: cfg
+                .commands
+                .iter()
+                .map(|k| (k.t.to_bits(), format!("{k:?}")))
+                .collect(),
+            duration: duration.to_bits(),
+        }
+    }
+
+    fn prefix(&self, old: &Self, available: usize) -> usize {
+        if self.base != old.base {
+            return 0;
+        }
+        let mut until = f64::from_bits(self.duration).min(f64::from_bits(old.duration));
+        if self.commands != old.commands {
+            // Interpolation depends on the *next* key, including its timing.
+            let Some((t, _)) = self
+                .commands
+                .iter()
+                .zip(&old.commands)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .last()
+            else {
+                return 0;
+            };
+            until = until.min(f64::from_bits(*t));
+        }
+        // Strictly before any changed interpolation boundary or partial last step.
+        let mut n = available.min((until / DT / INTERVAL as f64) as usize);
+        while n > 0 && (n * INTERVAL) as f64 * DT >= until {
+            n -= 1;
+        }
+        n
+    }
+}
+
+struct Bake {
+    key: std::sync::Arc<SolveKey>,
+    trajectory: Trajectory6Dof,
+    checkpoints: Vec<Checkpoint>,
+}
+
+type Cache = crate::bake_cache::BakeCache<std::sync::Arc<SolveKey>, Bake>;
+
 pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> {
+    static CACHE: Cache = Cache::new();
     let t0 = j["t0"].opt_f(0.0)?;
     if !t0.is_finite() || t0 < 0.0 {
         return fail("6dof t0 must be a finite number >= 0");
     }
-    let cfg = build_config(j, fallback_duration_s)?;
+    let mut cfg = build_config(j, fallback_duration_s)?;
+    let kind = j["kind"].s().unwrap_or("free_6dof");
+    let limit = crate::system::cache_budget().shared;
+    if limit == 0 || cfg.duration_s / DT * size_of::<(f64, Tr)>() as f64 > limit as f64 {
+        return integrate(&cfg, kind, qa_fps, t0, None, &mut Vec::new(), false);
+    }
+    let key = std::sync::Arc::new(SolveKey::new(&mut cfg, kind, t0, qa_fps));
+    let (bake, hit) = CACHE.get_or_bake(
+        key.clone(),
+        limit,
+        || {
+            let old = CACHE.get_matching(|k, b| key.prefix(k, b.checkpoints.len()));
+            let resume = old
+                .as_deref()
+                .map(|b| (b, key.prefix(&b.key, b.checkpoints.len())));
+            let mut checkpoints = Vec::new();
+            let trajectory = integrate(&cfg, kind, qa_fps, t0, resume, &mut checkpoints, true)?;
+            Ok(Bake {
+                key,
+                trajectory,
+                checkpoints,
+            })
+        },
+        |k, b| {
+            size_of::<SolveKey>()
+                + k.base.capacity()
+                + k.commands.capacity() * size_of::<(u64, String)>()
+                + k.commands.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+                + b.checkpoints.capacity() * size_of::<Checkpoint>()
+                + b.trajectory.samples.capacity() * size_of::<(f64, Tr)>()
+                + b.trajectory.report.footprint()
+                + b.trajectory.bodies.capacity() * size_of::<BodyPass>()
+        },
+    )?;
+    crate::system::cache_event(if hit { "motion6_hit" } else { "motion6_miss" });
+    Ok(bake.trajectory.clone())
+}
+
+fn integrate(
+    cfg: &SolverConfig,
+    kind: &str,
+    qa_fps: f64,
+    t0: f64,
+    resume: Option<(&Bake, usize)>,
+    checkpoints: &mut Vec<Checkpoint>,
+    retain: bool,
+) -> R<Trajectory6Dof> {
     let steps = (cfg.duration_s / DT).ceil().max(1.0) as usize;
-    let mut state = cfg.initial;
     let mut samples = Vec::with_capacity(steps + 1);
-    let mut bmin = state.pos;
-    let mut bmax = state.pos;
-
-    let mut max_speed = state.vel.len();
-    let mut peak_g = 0.0_f64;
-    let mut peak_heat_flux = 0.0_f64;
-    let mut was_grounded = false;
-    let mut liftoff_s: Option<f64> = None;
-    let mut touchdown_s: Option<f64> = None;
-
-    for step in 0..=steps {
+    let initial = cfg.initial;
+    let cp = if let Some((old, n)) = resume {
+        crate::system::cache_event("motion6_resume");
+        samples.extend_from_slice(&old.trajectory.samples[..n * INTERVAL]);
+        checkpoints.extend_from_slice(&old.checkpoints[..n - 1]);
+        old.checkpoints[n - 1]
+    } else {
+        Checkpoint {
+            state: initial,
+            bmin: initial.pos,
+            bmax: initial.pos,
+            max_speed: initial.vel.len(),
+            peak_g: 0.,
+            peak_heat_flux: 0.,
+            was_grounded: false,
+            liftoff_s: None,
+            touchdown_s: None,
+        }
+    };
+    let Checkpoint {
+        mut state,
+        mut bmin,
+        mut bmax,
+        mut max_speed,
+        mut peak_g,
+        mut peak_heat_flux,
+        mut was_grounded,
+        mut liftoff_s,
+        mut touchdown_s,
+    } = cp;
+    for step in samples.len()..=steps {
+        if step % INTERVAL == 0 {
+            crate::system::check_canceled()?;
+            if retain && step != 0 {
+                checkpoints.push(Checkpoint {
+                    state,
+                    bmin,
+                    bmax,
+                    max_speed,
+                    peak_g,
+                    peak_heat_flux,
+                    was_grounded,
+                    liftoff_s,
+                    touchdown_s,
+                });
+            }
+        }
         let t = (step as f64 * DT).min(cfg.duration_s);
         samples.push((
             t,
@@ -1330,7 +1494,7 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
             bmax.2.max(state.pos.2),
         );
 
-        let (k1, grounded, hflux) = eval_derivs(&cfg, state, t);
+        let (k1, grounded, hflux) = eval_derivs(cfg, state, t);
         if grounded && !was_grounded && step > 2 && touchdown_s.is_none() {
             touchdown_s = Some(t);
         }
@@ -1349,21 +1513,21 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
         if h <= 1e-12 {
             break;
         }
-        let n = substeps(&cfg, &state);
+        let n = substeps(cfg, &state);
         let h = h / n as f64;
         for i in 0..n {
             let t = t + i as f64 * h;
             let k1 = if i == 0 {
                 k1
             } else {
-                eval_derivs(&cfg, state, t).0
+                eval_derivs(cfg, state, t).0
             };
             let s2 = State6::step_combine(state, k1, 0.5 * h);
-            let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * h);
+            let (k2, _, _) = eval_derivs(cfg, s2, t + 0.5 * h);
             let s3 = State6::step_combine(state, k2, 0.5 * h);
-            let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * h);
+            let (k3, _, _) = eval_derivs(cfg, s3, t + 0.5 * h);
             let s4 = State6::step_combine(state, k3, h);
-            let (k4, _, _) = eval_derivs(&cfg, s4, t + h);
+            let (k4, _, _) = eval_derivs(cfg, s4, t + h);
 
             state = State6 {
                 pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
@@ -1409,7 +1573,7 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
     let passes = body_passes(samples.iter().map(|(t, tr)| (*t, tr.t)), &bodies);
 
     let mut report = obj([
-        ("kind", st(j["kind"].s().unwrap_or("free_6dof"))),
+        ("kind", st(kind)),
         ("duration_s", J::Num(cfg.duration_s)),
         ("substeps", num(steps)),
         ("initial_speed_m_s", J::Num(cfg.initial.vel.len())),
@@ -1451,6 +1615,47 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_edit_restores_motion_and_qa_from_a_common_checkpoint() -> R<()> {
+        let mut spec = parse(br#"{"kind":"free_6dof","duration_s":3.12,"commands":[{"t":0},{"t":1.5},{"t":2.9,"force_world":[0,4,0]}]}"#)?;
+        let mut cfg = build_config(&spec, 1.)?;
+        let old_key = SolveKey::new(&mut cfg, "free_6dof", 0., 24.);
+        let mut checkpoints = Vec::new();
+        let trajectory = integrate(&cfg, "free_6dof", 24., 0., None, &mut checkpoints, true)?;
+        let old = Bake {
+            key: std::sync::Arc::new(old_key),
+            trajectory,
+            checkpoints,
+        };
+        spec["commands"] = parse(br#"[{"t":0},{"t":1.5},{"t":2.9,"force_world":[0,6,0]}]"#)?;
+        let mut cfg = build_config(&spec, 1.)?;
+        let key = SolveKey::new(&mut cfg, "free_6dof", 0., 24.);
+        let prefix = key.prefix(&old.key, old.checkpoints.len());
+        assert_eq!(prefix, 2);
+        let resumed = integrate(
+            &cfg,
+            "free_6dof",
+            24.,
+            0.,
+            Some((&old, prefix)),
+            &mut Vec::new(),
+            true,
+        )?;
+        let cold = integrate(&cfg, "free_6dof", 24., 0., None, &mut Vec::new(), false)?;
+        assert_eq!(resumed.report, cold.report);
+        assert_eq!(
+            format!("{:?}", resumed.samples),
+            format!("{:?}", cold.samples)
+        );
+        assert_ne!(resumed.report, old.trajectory.report);
+        cfg.initial.pos = V::Y;
+        assert_eq!(
+            SolveKey::new(&mut cfg, "free_6dof", 0., 24.).prefix(&key, 10),
+            0
+        );
+        Ok(())
+    }
 
     #[test]
     fn orbital_circular_conserves_radius_and_no_kinks() -> R<()> {

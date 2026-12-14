@@ -281,6 +281,7 @@
             "id": "clip",
             "model": "character.glb",
             "op": "retarget",
+            "clip": "take",
             "tracks": "@contacts"
           }
         ],
@@ -304,6 +305,7 @@
           },
           {
             "cameras": "@cam.cameras",
+            "clip": "capture",
             "from_video": true,
             "id": "clip",
             "model": "character.glb",
@@ -312,10 +314,16 @@
             "video": "multiview.mp4"
           },
           {
-            "bake_physics": true,
+            "bake_physics": {
+              "spring_chains": [
+                { "Bones": ["tail0", "tail1", "tail2"] }
+              ]
+            },
+            "clip": "baked",
             "id": "phys",
             "model": "@clip",
-            "op": "clip-edit"
+            "op": "clip-edit",
+            "source_clip": "capture"
           }
         ],
         "version": "v1"
@@ -1026,7 +1034,8 @@
             "op": "beat-detect"
           },
           {
-            "end_frame": 30,
+            "end_frame": "@beats.result.beats_frames.2",
+            "fps": 30,
             "id": "shot_a",
             "look_preset": "cine_anamorphic",
             "model": "character.glb",
@@ -1130,7 +1139,6 @@
       }
     ],
     "auto": true,
-    "end_frame": 150,
     "fps": 30,
     "height": 720,
     "op": "shot",

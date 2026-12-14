@@ -3,7 +3,7 @@ use common::{
     TempDir,
     glb::{PbrMat, SceneGlbBuilder},
     json::{Val, parse_json},
-    run_cli, run_cli_checked,
+    run_cli_checked,
 };
 use std::{fs, path::Path};
 
@@ -65,7 +65,7 @@ fn explicit_camera_drift_follows_fps_like_framing_qa() {
     );
 }
 
-/// The CPU path draws at most `cpu_max_instances` (default 256) per group and says so in `adjusted`.
+/// By default the CPU draws every instance. Only an explicit cap thins the group.
 #[test]
 fn cpu_instance_thinning_is_reported() {
     let tmp = TempDir::new("thin_s4_instances");
@@ -83,7 +83,7 @@ fn cpu_instance_thinning_is_reported() {
             ),
         )
     };
-    let thinned = render("default_cap", "");
+    let thinned = render("preview", r#""cpu_max_instances": 256,"#);
     let row = thinned
         .get("adjusted")
         .as_arr()
@@ -95,7 +95,12 @@ fn cpu_instance_thinning_is_reported() {
     assert_eq!(row.get("used").as_f64(), 256.0);
     assert_eq!(row.get("why").as_str(), "cpu_instance_cap");
 
-    let full = render("raised_cap", r#""cpu_max_instances": 300,"#);
+    let full = render("default", "");
+    render("explicit", r#""cpu_max_instances": 300,"#);
+    assert_eq!(
+        fs::read(dir.join("default.png")).unwrap(),
+        fs::read(dir.join("explicit.png")).unwrap()
+    );
     assert!(
         full.get("adjusted")
             .as_arr_or_empty()
@@ -164,22 +169,9 @@ fn memory_refusal_prints_estimate_and_limit() {
     let tmp = TempDir::new("thin_s4_memory");
     let dir = tmp.path();
     write_box(dir);
-    // 2896 x 2896 is just under the 8 MP frame limit; five passes put the frame buffers over 280 MB.
-    let out = run_cli(
-        &[
-            "submit",
-            "--standalone",
-            "--threads",
-            "1",
-            "--mem-mb",
-            "256",
-            "--json",
-            "-",
-        ],
-        Some(
-            r#"{"op": "shot", "model": "box.glb", "frame": 0, "width": 2896, "height": 2896,
+    let out = common::TestDaemon::with_limits(Some(1), Some(256)).submit(
+        r#"{"op": "shot", "model": "box.glb", "frame": 0, "width": 2896, "height": 2896,
                 "passes": ["rgb", "depth", "normal", "mask", "alpha"], "output": "big.png"}"#,
-        ),
         Some(dir),
     );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -193,5 +185,5 @@ fn memory_refusal_prints_estimate_and_limit() {
         .collect();
     assert_eq!(mbs.len(), 2, "{error}");
     assert!(mbs[0] > mbs[1], "estimate should exceed the limit: {error}");
-    assert!(mbs[1] >= 256.0, "limit: {error}");
+    assert_eq!(mbs[1], 256.0, "limit: {error}");
 }

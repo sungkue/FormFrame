@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 pub(super) fn retain(steps: &mut [J], done: &mut Done) {
     for step in steps {
-        if step["op"].s().ok() != Some("shot") {
+        if step["op"].s().ok() != Some("shot") || step["_mograph"] != J::Null {
             continue;
         }
         let Ok(id) = step["id"].s() else { continue };

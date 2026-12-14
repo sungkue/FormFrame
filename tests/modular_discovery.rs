@@ -73,6 +73,14 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         out_idx.len()
     );
     let idx = parse_json(&out_idx);
+    assert!(idx.get("shot").as_str().contains("physics"));
+    let (code, init) = run_cli(&["init"], None);
+    assert_eq!(code, 0);
+    assert!(init.contains("formframe tool index --json") && init.contains("formframe guide"));
+    let (code, guide) = run_cli(&["guide"], None);
+    assert_eq!(code, 0);
+    assert_eq!(guide, include_str!("../docs/GUIDE.md"));
+    assert_ne!(run_cli(&["init", "unexpected"], None).0, 0);
     let mut domains = BTreeMap::new();
     let mut listed_ops = BTreeSet::new();
     for domain in idx.get("domains").as_arr() {
@@ -200,7 +208,14 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     assert_eq!(c_sub, 0, "actors.cloth_sway failed: {out_sub}");
     let sub = parse_json(&out_sub);
     let sway = sub.get("fields").get("actors.cloth_sway");
-    assert!(sway.get("fields").as_obj().contains_key("material"));
+    let fields = sway.get("fields").as_obj();
+    assert!(fields.contains_key("material"));
+    assert!(fields.contains_key("gravity"));
+    assert!(fields.contains_key("SkirtWindDrag"));
+    assert!(!fields.contains_key("SkirtHz"));
+    assert!(!fields.contains_key("SleeveSag"));
+    assert!(!fields.contains_key("YawRateMax"));
+    assert!(out_sub.contains("NeDO"), "{out_sub}");
     assert!(
         sway.get("required")
             .as_arr()

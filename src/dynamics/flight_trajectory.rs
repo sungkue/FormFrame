@@ -816,6 +816,12 @@ fn rcs_weights(sp: &FlightTrajectorySpec, s: &S2, cmd: V) -> [f64; 6] {
     ]
 }
 
+struct AnimationBake {
+    track: InMemoryFlightTrack,
+    // Before the final step, which may span only a fraction of dt.
+    checkpoint: S2,
+}
+
 pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFlightTrack, String> {
     if !(spec.dt > 0. && spec.dt.is_finite() && spec.duration > 0. && spec.duration.is_finite()) {
         return Err("flight_6dof needs finite dt > 0 and duration > 0".into());
@@ -837,6 +843,57 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
         return Err("flight_6dof periapsis target body index out of range".into());
     }
     let n = (n as usize).max(1);
+    let limit = crate::system::cache_budget().shared;
+    // Only free animation can extend its duration without globally re-solving.
+    if limit == 0
+        || !matches!(spec.target, FlightTarget::None)
+        || (n + 1).saturating_mul(size_of::<FlightSample>()) > limit
+    {
+        return animate(spec, n, None).map(|b| b.track);
+    }
+    static CACHE: crate::bake_cache::BakeCache<(String, u64), AnimationBake> =
+        crate::bake_cache::BakeCache::new();
+    let key = (
+        format!(
+            "{:?}",
+            FlightTrajectorySpec {
+                duration: 0.,
+                ..spec.clone()
+            }
+        ),
+        spec.duration.to_bits(),
+    );
+    let (bake, hit) = CACHE
+        .get_or_bake(
+            key.clone(),
+            limit,
+            || {
+                let old = CACHE.get_matching(|k, old| {
+                    if k.0 == key.0 && old.track.spec.duration < spec.duration {
+                        old.track.samples.len().saturating_sub(2)
+                    } else {
+                        0
+                    }
+                });
+                animate(spec, n, old.as_deref()).map_err(Into::into)
+            },
+            |k, b| {
+                k.0.capacity()
+                    + b.track.samples.capacity() * size_of::<FlightSample>()
+                    + b.track.spec.bodies.capacity() * size_of::<Attractor>()
+                    + b.track.spec.burns.capacity() * size_of::<BurnWindow>()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    crate::system::cache_event(if hit { "flight_hit" } else { "flight_miss" });
+    Ok(bake.track.clone())
+}
+
+fn animate(
+    spec: &FlightTrajectorySpec,
+    n: usize,
+    old: Option<&AnimationBake>,
+) -> Result<AnimationBake, String> {
     let shoot = shoot(spec);
     let cmd = pitched(spec, basis(spec).0, shoot.pitch_rad);
     let ideal = spec.rcs_torque <= 0.;
@@ -851,12 +908,22 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
     };
     let mut samples = Vec::with_capacity(n + 1);
     let mut thr = 0.;
-    for i in 0..n {
+    if let Some(old) = old {
+        crate::system::cache_event("flight_resume");
+        samples.extend_from_slice(&old.track.samples[..old.track.samples.len() - 2]);
+        st = old.checkpoint;
+    }
+    let mut checkpoint = st;
+    for i in samples.len()..n {
+        if i % 128 == 0 {
+            crate::system::check_canceled().map_err(|e| e.to_string())?;
+        }
         let t = i as f64 * spec.dt;
         let h = spec.dt.min(spec.duration - t);
         if h <= 0. {
             break;
         }
+        checkpoint = st;
         let (f, md) = step_burn(spec, t, h, shoot.dv_scale, st.m);
         thr = if spec.thrust > 0. {
             (f / spec.thrust).min(1.)
@@ -888,10 +955,13 @@ pub fn solve_flight_trajectory(spec: &FlightTrajectorySpec) -> Result<InMemoryFl
         thrust: thr,
         rcs_thruster_weights: rcs_weights(spec, &st, cmd),
     });
-    Ok(InMemoryFlightTrack {
-        spec: spec.clone(),
-        samples,
-        shoot,
+    Ok(AnimationBake {
+        checkpoint,
+        track: InMemoryFlightTrack {
+            spec: spec.clone(),
+            samples,
+            shoot,
+        },
     })
 }
 
@@ -927,6 +997,29 @@ mod tests {
             target_tolerance_m: None,
             max_shoot_iters: 64,
         }
+    }
+
+    #[test]
+    fn animation_continuation_replays_only_the_partial_boundary() {
+        let mut spec = base();
+        spec.duration = 1.025;
+        spec.vel0 = V(1., 2., 3.);
+        spec.uniform_gravity = V(0., -2., 0.);
+        let old = animate(&spec, 103, None).unwrap();
+        spec.duration = 2.75;
+        let resumed = animate(&spec, 275, Some(&old)).unwrap();
+        let fresh = animate(&spec, 275, None).unwrap();
+        assert_eq!(
+            format!("{:?}", resumed.track.samples),
+            format!("{:?}", fresh.track.samples)
+        );
+        let first = solve_flight_trajectory(&spec).unwrap();
+        spec.vel0 = V::Y;
+        let changed = solve_flight_trajectory(&spec).unwrap();
+        assert_ne!(
+            first.samples.last().unwrap().pos.a(),
+            changed.samples.last().unwrap().pos.a()
+        );
     }
 
     fn lob() -> FlightTrajectorySpec {

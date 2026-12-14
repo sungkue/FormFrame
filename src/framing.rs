@@ -824,12 +824,19 @@ pub(crate) fn compute_views_for_spec(
 ) -> R<(Vec<FrameCameraSample>, V, f64, Option<f64>)> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
+    let mut actor_bounds = Vec::with_capacity(actors.len());
     for (m, tl) in actors {
+        let (mut alo, mut ahi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         let world = m.world(&m.rest);
         for mesh in &m.meshes {
             for p in mesh.skin(&world) {
-                tl.bounds(p, &mut lo, &mut hi);
+                tl.bounds(p, &mut alo, &mut ahi);
             }
+        }
+        actor_bounds.push((V::from(alo), V::from(ahi)));
+        for k in 0..3 {
+            lo[k] = lo[k].min(alo[k]);
+            hi[k] = hi[k].max(ahi[k]);
         }
     }
     let lo_v = V::from(lo);
@@ -896,8 +903,19 @@ pub(crate) fn compute_views_for_spec(
         place.pt(follow_bone.map_or(V::default(), |id| world[id].1))
     };
     let origin = if following { position(0) } else { V::default() };
+    let subject_at = |t| {
+        SubjectFrame::at(
+            j,
+            subj_idx,
+            sh_idx_opt,
+            t,
+            &actor_bounds,
+            (lo_v, hi_v),
+            |i| (&actors[i].0, &actors[i].1),
+        )
+    };
     let follow_reference = if *tracking != J::Null {
-        let sb = SubjectFrame::from_bounds(lo_v.lerp(hi_v, 0.5), (hi_v - lo_v).len() * 0.5);
+        let sb = subject_at(clock.at(0.))?;
         evaluate_camera(j, 0.0, fps, &sb, V::default(), w, h, None, &[])?.target
     } else {
         origin
@@ -929,35 +947,7 @@ pub(crate) fn compute_views_for_spec(
             continue;
         }
         let sim_t = clock.at(f as f64 / fps);
-        let (ws, ps) = actors[subj_idx].1.at(&actors[subj_idx].0, sim_t);
-        let sec = if let Some(s_idx) = sh_idx_opt {
-            let (w_sh, p_sh) = actors[s_idx].1.at(&actors[s_idx].0, sim_t);
-            let sb_sh = SubjectFrame::from_actor(
-                &actors[s_idx].0,
-                &actors[s_idx].1.body,
-                &w_sh,
-                p_sh,
-                lo_v,
-                hi_v,
-                None,
-            );
-            let r_s = V::Y.cross(sb_sh.forward).unit();
-            let sp = sb_sh.chest + r_s * (0.16 * (hi_v.1 - lo_v.1).max(0.25));
-            let sb_tgt = SubjectFrame::from_actor(
-                &actors[subj_idx].0,
-                &actors[subj_idx].1.body,
-                &ws,
-                ps,
-                lo_v,
-                hi_v,
-                None,
-            );
-            Some((sp, sb_tgt.head))
-        } else {
-            None
-        };
-        let (m, tl) = &actors[subj_idx];
-        let subj = SubjectFrame::from_actor(m, &tl.body, &ws, ps, lo_v, hi_v, sec);
+        let subj = subject_at(sim_t)?;
         let view = evaluate_camera(j, eval_f, fps, &subj, follow, w, h, None, &[])?;
 
         let step_cut = camera_keys

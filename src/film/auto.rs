@@ -32,6 +32,7 @@ pub(crate) struct AutoSwitch {
     pub camera: bool,
     pub stage: Option<StageKind>,
     pub exposure: Option<ExposureCfg>,
+    pub temporal: bool,
 }
 
 /// `camera` keys that modify whatever framing applies and so leave the framing to `auto`.
@@ -39,7 +40,8 @@ const CAMERA_MODIFIERS: [&str; 2] = ["move", "handheld_drift"];
 /// Job fields that place the camera themselves.
 const CAMERA_FIELDS: [&str; 4] = ["camera_keys", "follow_actor", "follow_bone", "coverage"];
 /// Job fields that choose the stage themselves (a look_preset brings its own rig).
-const STAGE_FIELDS: [&str; 12] = [
+const STAGE_FIELDS: [&str; 13] = [
+    "hdri",
     "background",
     "atmosphere",
     "floor",
@@ -58,7 +60,7 @@ impl AutoSwitch {
     /// `j["auto"]` of `j`, the shot job as the request wrote it (before its look_preset is merged: a preset's values
     /// are not the request's). Absent or `false`: all off. `true`: every component. An object names them: `camera`
     /// bool (true), `stage` "studio" | "exterior" | bool (true = "studio"), `exposure` bool |
-    /// {"band", "meter_frame"} (true). A component applies only where the job leaves it open:
+    /// {"band", "meter_frame"} (true), or "temporal" for adaptive gain over a GPU shot. A component applies only where the job leaves it open:
     /// - camera: none of `camera_keys`, `follow_actor`, `follow_bone`, `coverage`, `camera_mode: "first_person"`,
     ///   and `camera` holds no key but `move` and `handheld_drift`;
     /// - stage: none of `STAGE_FIELDS` written and no `alpha` pass;
@@ -67,6 +69,14 @@ impl AutoSwitch {
     /// A component the object names (not false) that is not open is listed as `adjusted("auto.<component>", given,
     /// false, "<component>_not_open")`. Job thread.
     pub(crate) fn parse(j: &J) -> R<Self> {
+        Self::resolve(j, true)
+    }
+
+    pub(crate) fn estimate_stage(j: &J) -> R<Option<StageKind>> {
+        Ok(Self::resolve(j, false)?.stage)
+    }
+
+    fn resolve(j: &J, report: bool) -> R<Self> {
         let auto = &j["auto"];
         let (camera, stage, exposure) = match auto {
             J::Null | J::Bool(false) => return Ok(Self::default()),
@@ -94,7 +104,9 @@ impl AutoSwitch {
                 }
             },
         };
+        let temporal = exposure.s().ok() == Some("temporal");
         let want_exposure = match exposure {
+            _ if temporal => None,
             J::Null => Some(ExposureCfg::DEFAULT),
             J::Obj(_) => {
                 let band = if exposure["band"] == J::Null {
@@ -132,7 +144,7 @@ impl AutoSwitch {
                 .iter()
                 .any(|k| k["exposure"] != J::Null);
         let open = |name: &str, given: &J, is_open: bool| {
-            if !is_open && *given != J::Null {
+            if report && !is_open && *given != J::Null {
                 crate::system::adjusted(
                     &format!("auto.{name}"),
                     given.clone(),
@@ -145,6 +157,7 @@ impl AutoSwitch {
         Ok(Self {
             camera: want_camera && open("camera", camera, camera_open),
             stage: want_stage.filter(|_| open("stage", stage, stage_open)),
+            temporal,
             exposure: want_exposure.filter(|_| open("exposure", exposure, exposure_open)),
         })
     }
@@ -264,6 +277,10 @@ mod tests {
         let d = AutoSwitch::parse(&job(
             r#"{"op":"shot","auto":{"camera":false,"stage":"exterior","exposure":{"band":[0.4,0.5],"meter_frame":3}}}"#,
         ))?;
+        let moving = AutoSwitch::parse(&job(
+            r#"{"op":"shot","auto":{"exposure":"temporal"},"exposure":1.03}"#,
+        ))?;
+        assert!(moving.temporal && moving.exposure.is_none());
         assert!(!d.camera);
         assert_eq!(d.stage, Some(StageKind::Exterior));
         assert_eq!(

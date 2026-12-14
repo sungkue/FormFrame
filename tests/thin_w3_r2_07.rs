@@ -1,6 +1,6 @@
 //! GPU VFX batching (wave 3, R2-07): an old GPU VFX request (every kind, textures, edges, soft depth, alpha
 //! blend) renders the baseline bytes through the synchronous readback (png, five passes) and the streamed one
-//! (mp4), its second run compiles no shader, and 2000-quad frames are not slower than the baseline's per-quad
+//! (legacy MP4), its second run compiles no shader, and 2000-quad frames are not slower than the baseline's per-quad
 //! draws.
 mod common;
 use common::{
@@ -20,7 +20,7 @@ use std::{
 /// Release build of the untouched baseline tree; `FORMFRAME_BASELINE_EXE` overrides.
 const BASELINE: &str = r"D:\utill\fixwork\target_thin_base\release\formframe.exe";
 
-/// The timing test must not share the GPU with the other test of this file.
+/// The timing test must not share the GPU with the other tests of this file.
 static GPU: Mutex<()> = Mutex::new(());
 
 const EMITTERS: &str = r#""vfx_particles":[
@@ -99,6 +99,19 @@ fn shot(fields: &str) -> String {
     )
 }
 
+fn vfx_video(extra: &str) -> String {
+    shot(&format!(
+        r#","start_frame":8,"end_frame":13,"width":256,"height":192,{EMITTERS},"output":"old.mp4"{extra}"#
+    ))
+}
+
+fn dust_video(out: &str, extra: &str) -> String {
+    shot(&format!(
+        r#","start_frame":0,"end_frame":29,"width":640,"height":360,"output":"{out}"{extra},
+        "vfx_particles":[{{"kind":"dust","pos":[0,0.2,0],"count":2000,"t0":0,"life_s":3,"speed":1.5,"size":[0.06,0.1]}}]"#
+    ))
+}
+
 fn renderer(reply: &Val) -> &str {
     reply.get("result").get("renderer").as_str()
 }
@@ -116,7 +129,7 @@ fn assert_same_outputs(base: &Val, base_dir: &Path, dir: &Path) {
     }
 }
 
-/// Old request unchanged: same bytes on both readback paths, and a warm shader cache compiles nothing.
+/// The legacy encoder keeps both readback paths byte-identical, and the warm cache compiles nothing.
 #[test]
 fn old_vfx_request_renders_the_baseline_bytes_and_hits_the_shader_cache() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -124,16 +137,17 @@ fn old_vfx_request_renders_the_baseline_bytes_and_hits_the_shader_cache() {
         r#","frame":12,"width":256,"height":192,{EMITTERS},
         "passes":["rgb","alpha","depth","normal","mask"],"output":"old.png""#
     ));
-    let video = shot(&format!(
-        r#","start_frame":8,"end_frame":13,"width":256,"height":192,{EMITTERS},"output":"old.mp4""#
-    ));
     let dir = assets("r2_07_old");
     let first = submit(common::bin(), dir.path(), &still);
     if renderer(&first) != "gpu" {
         eprintln!("skipped: no hardware GPU");
         return;
     }
-    submit(common::bin(), dir.path(), &video);
+    submit(
+        common::bin(),
+        dir.path(),
+        &vfx_video(r#","encoding_profile":"legacy""#),
+    );
     let warm_dir = assets("r2_07_old_warm");
     let warm = submit(common::bin(), warm_dir.path(), &still);
     assert_eq!(
@@ -150,7 +164,7 @@ fn old_vfx_request_renders_the_baseline_bytes_and_hits_the_shader_cache() {
     };
     let base_dir = assets("r2_07_old_base");
     let base_still = submit(&base_exe, base_dir.path(), &still);
-    let base_video = submit(&base_exe, base_dir.path(), &video);
+    let base_video = submit(&base_exe, base_dir.path(), &vfx_video(""));
     assert_same_outputs(&base_still, base_dir.path(), dir.path());
     assert_same_outputs(&base_video, base_dir.path(), dir.path());
     assert_same_outputs(&base_still, base_dir.path(), warm_dir.path());
@@ -167,12 +181,6 @@ fn two_thousand_quad_frames_are_not_slower_than_the_baseline() {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
         return;
     };
-    let job = |out: &str, extra: &str| {
-        shot(&format!(
-            r#","start_frame":0,"end_frame":29,"width":640,"height":360,"output":"{out}"{extra},
-            "vfx_particles":[{{"kind":"dust","pos":[0,0.2,0],"count":2000,"t0":0,"life_s":3,"speed":1.5,"size":[0.06,0.1]}}]"#
-        ))
-    };
     let dir = assets("r2_07_time");
     let base_dir = assets("r2_07_time_base");
     let particles = |reply: &Val| reply.get("result").get("cost").get("particles").clone();
@@ -185,13 +193,16 @@ fn two_thousand_quad_frames_are_not_slower_than_the_baseline() {
         let new = submit(
             common::bin(),
             dir.path(),
-            &job(&out, r#","frames_report":false"#),
+            &dust_video(
+                &out,
+                r#","frames_report":false,"encoding_profile":"legacy""#,
+            ),
         );
         if renderer(&new) != "gpu" {
             eprintln!("skipped: no hardware GPU");
             return;
         }
-        let base = submit(&base_exe, base_dir.path(), &job(&out, ""));
+        let base = submit(&base_exe, base_dir.path(), &dust_video(&out, ""));
         assert_eq!(
             particles(&base).get("work").as_f64(),
             60000.0,
@@ -208,4 +219,31 @@ fn two_thousand_quad_frames_are_not_slower_than_the_baseline() {
         new_s <= base_s * 1.1,
         "batched VFX took {new_s:.3} s against the baseline's {base_s:.3} s"
     );
+}
+
+#[test]
+fn gpu_videos_default_to_quality_encoding() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let implicit = assets("r2_07_default");
+    let explicit = assets("r2_07_quality");
+    let quality = r#","encoding_profile":"quality""#;
+    let dust = |extra: &str| dust_video("dust.mp4", &format!(r#","frames_report":false{extra}"#));
+    for (default_job, quality_job, frames) in [
+        (vfx_video(""), vfx_video(quality), 6.0),
+        (dust(""), dust(quality), 30.0),
+    ] {
+        let default = submit(common::bin(), implicit.path(), &default_job);
+        if renderer(&default) != "gpu" {
+            eprintln!("skipped: no hardware GPU");
+            return;
+        }
+        let quality = submit(common::bin(), explicit.path(), &quality_job);
+        assert_eq!(renderer(&quality), "gpu");
+        let a = default.get("result");
+        let b = quality.get("result");
+        assert_eq!(a.get("frames").as_f64(), frames);
+        assert_eq!(b.get("frames").as_f64(), frames);
+        assert_eq!(a.get("encoder").as_str(), b.get("encoder").as_str());
+        assert_same_outputs(&default, implicit.path(), explicit.path());
+    }
 }

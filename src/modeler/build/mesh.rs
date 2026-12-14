@@ -6,11 +6,20 @@ use super::super::types::{Dir, RawMesh, ShapeSpec};
 use super::orient_from_y;
 use crate::{R, V};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
+mod relief;
+pub(crate) use relief::extrude_layer;
 
 pub fn build_analytic_shape(shape: &ShapeSpec) -> R<RawMesh> {
     Ok(match shape {
         ShapeSpec::Socket => RawMesh::default(),
-        ShapeSpec::Box { size, bevel, segs } => box_mesh(*size, *bevel, *segs),
+        ShapeSpec::Relief(mesh) => (**mesh).clone(),
+        ShapeSpec::Box { size, bevel, segs } => {
+            if *bevel > 0.0 {
+                let width = segs.saturating_add(3);
+                super::check_grid(width, width.saturating_mul(6))?;
+            }
+            box_mesh(*size, *bevel, *segs)
+        }
         ShapeSpec::Sphere {
             r,
             scale,
@@ -52,7 +61,10 @@ pub fn build_analytic_shape(shape: &ShapeSpec) -> R<RawMesh> {
             r_end,
             segs,
             cap,
-        } => tube(path, *r_start, *r_end, *segs, *cap)?,
+        } => {
+            super::check_grid(segs.saturating_add(1), path.len().saturating_add(4))?;
+            tube(path, *r_start, *r_end, *segs, *cap)?
+        }
         ShapeSpec::Revolve {
             profile,
             axis,

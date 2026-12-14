@@ -17,6 +17,7 @@ use std::{
     f64::consts::{FRAC_1_SQRT_2, LN_10, PI, SQRT_2, TAU},
     io::Write,
     path::Path,
+    sync::Arc,
 };
 
 /// Control block, samples: parameters, envelopes and geometry are evaluated this often.
@@ -1224,6 +1225,7 @@ struct VoiceSpec {
 }
 
 struct Layer {
+    source_key: String,
     id: String,
     parts: Vec<Part>,
     chain: Vec<Fx>,
@@ -1333,6 +1335,17 @@ fn events<'s>(sc: &'s Scene, o: &J, at: &str, gate: f64, out: &mut Vec<Onset<'s>
     };
     let before = out.len();
     for e in &sc.events {
+        let gain = if let Ok(preset) = o["_impact"].s() {
+            let Some((material, impulse)) = &e.impact else {
+                continue;
+            };
+            if material != preset {
+                continue;
+            }
+            (impulse / o["_ref_ns"].f()?).min(1.).sqrt()
+        } else {
+            1.
+        };
         let k = e.kind.as_deref();
         if glob(pat.as_bytes(), e.name.as_bytes())
             && shot.is_none_or(|s| s == e.shot)
@@ -1342,7 +1355,7 @@ fn events<'s>(sc: &'s Scene, o: &J, at: &str, gate: f64, out: &mut Vec<Onset<'s>
                 t: e.t + delay,
                 src: e.name.clone(),
                 gate,
-                vel: 1.,
+                vel: gain,
                 note: None,
                 ev: Some(e),
             });
@@ -1552,8 +1565,10 @@ fn locate(
     }
 }
 
+type ReverbSends = Vec<(usize, f64)>;
+
 /// `layers[i]` after the preset merge; also returns its sends (reverb, level) and `modal` rows.
-fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f64)>, Vec<J>)> {
+fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, ReverbSends, Vec<J>)> {
     let at = format!("layers[{i}]");
     let id = c.ids[i];
     let ts = positive_or(&l["time_scale"], &format!("{at}.time_scale"), 1.)?;
@@ -1576,7 +1591,7 @@ fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f
     };
     let pitch_st = cx.field(l, &at, "pitch_st", Some(0.))?;
     cx.pitch_hi = 2f64.powf((pitch_st.range()[1] + vary[0] / 100.) / 12.);
-    let space = Space::parse(&l["space"], &format!("{at}.space"))?;
+    let space = Space::parse(&l["space"], &format!("{at}.space"), c.sr)?;
     let trig: Vec<&str> = TRIGGERS.into_iter().filter(|k| l[*k] != J::Null).collect();
     if trig.len() > 1 {
         return fail(&format!(
@@ -1798,6 +1813,11 @@ fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f
             &at,
             l["space"] != J::Null,
         );
+        if space.has_occluders() && matches!(place, Place::Off) {
+            return fail(&format!(
+                "{at}.space.occluders: provide distance_m or a source position and shot trajectory"
+            ));
+        }
         if let Some(v) = o.ev.and_then(|e| e.speed) {
             sig[Signal::Speed as usize] = Some(v);
         }
@@ -1899,7 +1919,22 @@ fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, Vec<(usize, f
             }
         }
     }
+    // Sends, ducking and level normalization are applied after synthesis.
+    let mut source = l.clone();
+    if let J::Obj(fields) = &mut source {
+        for name in ["sends", "duck", "level"] {
+            fields.remove(name);
+        }
+    }
+    let mut hash = crate::batch::sha256::Hash::new()?;
+    hash.add(&c.seed.to_le_bytes())?;
+    hash.add(&c.known.map_or(0, f64::to_bits).to_le_bytes())?;
+    if l["on"] != J::Null || l["follow"] != J::Null {
+        hash.add(c.scene.source_digest.as_bytes())?;
+    }
+    hash.add(source.dump().as_bytes())?;
     let lay = Layer {
+        source_key: hash.finish()?,
         id: id.into(),
         parts,
         chain,
@@ -1976,6 +2011,7 @@ struct MeterCfg {
 }
 
 struct Plan {
+    cache_limit: usize,
     sr: f64,
     sr_u: u32,
     /// frames
@@ -2059,6 +2095,46 @@ fn plan(j: &J) -> R<Plan> {
     }
     let mut merged = Vec::with_capacity(raws.len());
     for (i, raw) in raws.iter().enumerate() {
+        if raw["impact_ref_ns"] != J::Null {
+            let reference = positive(&raw["impact_ref_ns"], "impact_ref_ns")?;
+            if ["preset", "parts", "source", "at_s", "seq", "on"]
+                .iter()
+                .any(|k| raw[k] != J::Null)
+            {
+                return fail("impact_ref_ns replaces preset, source, parts and triggers");
+            }
+            let mut materials = std::collections::BTreeSet::new();
+            for (preset, _) in scene.events.iter().filter_map(|e| e.impact.as_ref()) {
+                if !matches!(
+                    preset.as_str(),
+                    "impact" | "impact_glass" | "impact_stone" | "impact_wood"
+                ) {
+                    return fail("unknown impact_preset");
+                }
+                materials.insert(preset);
+            }
+            if materials.is_empty() {
+                return fail("impact_ref_ns needs shots[].events with impact and impulse_ns");
+            }
+            for material in materials {
+                let mut l = raw.clone();
+                l["id"] = st(&format!("{}_{}", raw["id"].s()?, material));
+                let mut base = presets::preset(material)?;
+                if let J::Obj(b) = &mut base {
+                    for k in TRIGGERS {
+                        b.remove(k);
+                    }
+                }
+                crate::film::fill(&mut l, &base);
+                l["on"] = obj([
+                    ("match", st("*")),
+                    ("_impact", st(material)),
+                    ("_ref_ns", J::Num(reference)),
+                ]);
+                merged.push(l);
+            }
+            continue;
+        }
         let mut l = raw.clone();
         if raw["preset"] != J::Null {
             let a = format!("layers[{i}].preset");
@@ -2126,8 +2202,17 @@ fn plan(j: &J) -> R<Plan> {
             "duration_s: {d} s at {sr_u} Hz gives {n} frames; a WAV holds 1..{max_n}"
         ));
     }
-    for l in &mut layers {
+    for (i, l) in layers.iter_mut().enumerate() {
+        let requested = l.voices.len();
         l.voices.retain(|v| v.at < n);
+        if requested != l.voices.len() {
+            notes.add(
+                &format!("layers[{i}].voices"),
+                num(requested),
+                num(l.voices.len()),
+                "after_timeline_end",
+            );
+        }
     }
     let order = duck_order(&layers, &ids)?;
     let m = &j["meter"];
@@ -2160,7 +2245,7 @@ fn plan(j: &J) -> R<Plan> {
         )?,
         bands,
         max_rows: m["max_event_rows"]
-            .opt_u(64)
+            .opt_u(usize::MAX)
             .map_err(|e| format!("meter.max_event_rows: {e}"))?,
         per_layer: match &m["per_layer"] {
             J::Null => false,
@@ -2189,6 +2274,7 @@ fn plan(j: &J) -> R<Plan> {
         t => Some(fnum(t, "master.target_lufs")?),
     };
     Ok(Plan {
+        cache_limit: crate::system::cache_budget().shared,
         sr,
         sr_u: sr_u as u32,
         n,
@@ -2890,7 +2976,13 @@ impl<'p> Voice<'p> {
     }
 
     /// Adds the voice into `out` (direct) and `send` (reverb tap) from its current sample on.
-    fn run(&mut self, out: &mut [[f64; 2]], send: &mut [f64], sr: f64) {
+    fn run(
+        &mut self,
+        out: &mut [[f64; 2]],
+        send: &mut [f64],
+        sr: f64,
+        occlusion: &mut bind::OcclusionMeter,
+    ) {
         let ch = self.lay.ch;
         for (o, s) in out.iter_mut().zip(send.iter_mut()) {
             if self.pos.is_multiple_of(CTL) {
@@ -2898,6 +2990,7 @@ impl<'p> Voice<'p> {
                 if self.done {
                     return;
                 }
+                self.ear.measure(occlusion, self.spec.at + self.pos);
             }
             let mut x = [0.; 2];
             for p in &mut self.parts {
@@ -2945,7 +3038,10 @@ enum Pass {
 
 /// One layer during a render pass.
 struct Lr<'p> {
+    dry: Option<Arc<Dry>>,
+    synthesized: usize,
     live: Vec<Voice<'p>>,
+    occlusion: bind::OcclusionMeter,
     next: usize,
     out: Vec<[f64; 2]>,
     send: Vec<f64>,
@@ -2955,6 +3051,103 @@ struct Lr<'p> {
     first: Option<usize>,
     last: Option<usize>,
     peaks: Vec<f64>,
+}
+
+// Immutable pre-mix layer. Never cache detector, reverb or limiter state across edits.
+struct Dry {
+    out: Vec<[f64; 2]>,
+    send: Vec<f64>,
+    peaks: Vec<f64>,
+    occlusion: bind::OcclusionMeter,
+}
+
+impl<'p> Lr<'p> {
+    fn synthesize(&mut self, lay: &'p Layer, scene: &'p Scene, sr: f64, b: usize, len: usize) {
+        self.out[..len].fill([0.; 2]);
+        self.send[..len].fill(0.);
+        while self.next < lay.voices.len() && lay.voices[self.next].at < b + len {
+            self.live.push(Voice::new(
+                lay,
+                &lay.voices[self.next],
+                self.next,
+                scene,
+                sr,
+            ));
+            self.next += 1;
+        }
+        for v in &mut self.live {
+            let i0 = v.spec.at.saturating_sub(b);
+            v.run(
+                &mut self.out[i0..len],
+                &mut self.send[i0..len],
+                sr,
+                &mut self.occlusion,
+            );
+        }
+        let peaks = &mut self.peaks;
+        self.live.retain(|v| {
+            if v.done {
+                peaks[v.vi] = v.peak;
+            }
+            !v.done
+        });
+    }
+
+    fn prepare(&mut self, p: &'p Plan, lay: &'p Layer, start: usize, end: usize) -> R<()> {
+        static CACHE: crate::bake_cache::BakeCache<(String, u32, usize, usize, usize), Dry> =
+            crate::bake_cache::BakeCache::new();
+        self.dry = None;
+        let (dry, hit) = CACHE.get_or_bake(
+            (lay.source_key.clone(), p.sr_u, p.n, start, end),
+            p.cache_limit,
+            || {
+                let mut out = Vec::with_capacity(end - start);
+                let mut send = Vec::with_capacity(end - start);
+                // A hit skips the stateful oscillator and filters. On the next miss
+                // catch up from their last live position, never from a reset voice.
+                for b in (self.synthesized..end).step_by(BLOCK) {
+                    crate::tick()?;
+                    let len = BLOCK.min(end - b);
+                    self.synthesize(lay, &p.scene, p.sr, b, len);
+                    if b >= start {
+                        out.extend_from_slice(&self.out[..len]);
+                        send.extend_from_slice(&self.send[..len]);
+                    }
+                }
+                self.synthesized = end;
+                let mut peaks = vec![];
+                if end == p.n {
+                    for v in self.live.drain(..) {
+                        self.peaks[v.vi] = v.peak;
+                    }
+                    peaks = std::mem::take(&mut self.peaks);
+                }
+                Ok(Dry {
+                    out,
+                    send,
+                    peaks,
+                    occlusion: self.occlusion.clone(),
+                })
+            },
+            |k, d| {
+                k.0.capacity()
+                    + (2 * d.out.capacity() + d.send.capacity() + d.peaks.capacity())
+                        * size_of::<f64>()
+            },
+        )?;
+        crate::system::cache_event(if hit {
+            "sound_layer_hit"
+        } else {
+            "sound_layer_miss"
+        });
+        if end == p.n {
+            self.live.clear();
+            self.peaks.clone_from(&dry.peaks);
+            self.occlusion = dry.occlusion.clone();
+        }
+        self.dry = Some(dry);
+        Ok(())
+    }
 }
 
 /// Master output after the limiter: its latency skipped, metered, as 16-bit bytes.
@@ -2985,6 +3178,7 @@ impl Sink {
 }
 
 struct LayerRun {
+    occlusion: bind::OcclusionMeter,
     meter: MeterOut,
     first: Option<usize>,
     last: Option<usize>,
@@ -3038,7 +3232,10 @@ fn render(
         .layers
         .iter()
         .map(|l| Lr {
+            dry: None,
+            synthesized: 0,
             live: vec![],
+            occlusion: Default::default(),
             next: 0,
             out: vec![[0.; 2]; BLOCK],
             send: vec![0.; BLOCK],
@@ -3049,6 +3246,15 @@ fn render(
             peaks: vec![0.; l.voices.len()],
         })
         .collect();
+    // All layers share the available working space. Pin only the current
+    // block-aligned range, so a long layer can be reused across passes.
+    let frames =
+        p.cache_limit.min(crate::system::mem_budget_bytes()) / ls.len() / (3 * size_of::<f64>());
+    let chunk = if frames >= p.n {
+        p.n
+    } else {
+        frames / BLOCK * BLOCK
+    };
     let mut revs: Vec<dsp::Fdn> = if pass == Pass::Levels {
         vec![]
     } else {
@@ -3093,24 +3299,17 @@ fn render(
                 }
             }
             let l = &mut ls[li];
-            l.out[..len].fill([0.; 2]);
-            l.send[..len].fill(0.);
-            while l.next < lay.voices.len() && lay.voices[l.next].at < b + len {
-                l.live
-                    .push(Voice::new(lay, &lay.voices[l.next], l.next, &p.scene, sr));
-                l.next += 1;
-            }
-            for v in &mut l.live {
-                let i0 = v.spec.at.saturating_sub(b);
-                v.run(&mut l.out[i0..len], &mut l.send[i0..len], sr);
-            }
-            let peaks = &mut l.peaks;
-            l.live.retain(|v| {
-                if v.done {
-                    peaks[v.vi] = v.peak;
+            if chunk > 0 {
+                let offset = b % chunk;
+                if offset == 0 {
+                    l.prepare(p, lay, b, b.saturating_add(chunk).min(p.n))?;
                 }
-                !v.done
-            });
+                let dry = l.dry.as_ref().unwrap();
+                l.out[..len].copy_from_slice(&dry.out[offset..offset + len]);
+                l.send[..len].copy_from_slice(&dry.send[offset..offset + len]);
+            } else {
+                l.synthesize(lay, &p.scene, sr, b, len);
+            }
             for i in 0..len {
                 let mut k = gains[li];
                 if let Some(d) = &lay.duck {
@@ -3174,6 +3373,7 @@ fn render(
         layers: ls
             .into_iter()
             .map(|l| LayerRun {
+                occlusion: l.occlusion,
                 meter: l.meter.finish(),
                 first: l.first,
                 last: l.last,
@@ -3264,6 +3464,36 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
     let db = |x: f64| J::Num(round1(x));
     let odb = |x: Option<f64>| x.map_or(J::Null, db);
     res["layer_cols"] = arr(LAYER_COLS.map(st));
+    if p.layers.iter().any(|l| l.space.has_occluders()) {
+        res["occlusion"] = obj([
+            ("method", st("segment_open_aabb")),
+            ("block_samples", num(CTL)),
+            (
+                "cols",
+                arr([
+                    "layer",
+                    "tested_blocks",
+                    "blocked_blocks",
+                    "missing_blocks",
+                    "first_blocked_sample",
+                    "last_blocked_sample",
+                    "max_boxes",
+                    "max_loss_db",
+                    "min_lowpass_hz",
+                ]
+                .map(st)),
+            ),
+            (
+                "rows",
+                arr(p
+                    .layers
+                    .iter()
+                    .zip(&run.layers)
+                    .filter(|(l, _)| l.space.has_occluders())
+                    .map(|(l, r)| r.occlusion.row(&l.id))),
+            ),
+        ]);
+    }
     res["layers"] = arr(p
         .layers
         .iter()
@@ -3312,35 +3542,34 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
             }
         }
     }
-    let mut ev: Vec<(f64, J)> = vec![];
+    let mut ev = vec![];
     for (l, r) in p.layers.iter().zip(&run.layers) {
         for (v, &pk) in l.voices.iter().zip(&r.peaks).filter(|(v, _)| v.triggered) {
+            ev.push((&l.id, v, pk));
+        }
+    }
+    if !ev.is_empty() {
+        ev.sort_by(|a, b| a.1.t_on.total_cmp(&b.1.t_on));
+        let omitted = ev.len().saturating_sub(p.meter.max_rows);
+        res["event_cols"] = arr(EVENT_COLS.map(st));
+        res["events"] = arr(ev.into_iter().take(p.meter.max_rows).map(|(id, v, pk)| {
             let dist = match &v.place {
                 Place::Fixed(f) => J::Num(round1(f.dist)),
                 _ => J::Null,
             };
-            ev.push((
-                v.t_on,
-                arr([
-                    st(&l.id),
-                    J::Num(round2(v.t_on)),
-                    st(&v.src),
-                    J::Num(round2(v.vel)),
-                    dist,
-                    if pk > 0. {
-                        db(20. * pk.log10())
-                    } else {
-                        J::Null
-                    },
-                ]),
-            ));
-        }
-    }
-    if !ev.is_empty() {
-        ev.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let omitted = ev.len().saturating_sub(p.meter.max_rows);
-        res["event_cols"] = arr(EVENT_COLS.map(st));
-        res["events"] = arr(ev.into_iter().take(p.meter.max_rows).map(|e| e.1));
+            arr([
+                st(id),
+                J::Num(round2(v.t_on)),
+                st(&v.src),
+                J::Num(round2(v.vel)),
+                dist,
+                if pk > 0. {
+                    db(20. * pk.log10())
+                } else {
+                    J::Null
+                },
+            ])
+        }));
         if omitted > 0 {
             res["events_omitted"] = num(omitted);
         }
@@ -3366,6 +3595,139 @@ fn result(p: &Plan, run: Run, gains: &[f64], applied: Option<f64>) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_layers_match_streaming_and_recheck_event_files() -> R<()> {
+        let file =
+            std::env::temp_dir().join(format!("ff-sound-events-{}.json", std::process::id()));
+        let mut j = parse(
+            br#"{"dry_run":true,"duration_s":0.25,"sample_rate":16000,
+            "layers":[{"id":"lead","source":{"osc":"sine","hz":440},"on":{"match":"cue"}},
+                      {"id":"bed","source":{"osc":"sine","hz":120}}]}"#,
+        )?;
+        j["shots"] = arr([obj([("events", st(file.to_str().unwrap()))])]);
+        let write = |time| {
+            std::fs::write(
+                &file,
+                arr([obj([("event", st("cue")), ("t_s", J::Num(time))])]).dump(),
+            )
+        };
+        write(0.05)?;
+        let mut original = plan(&j)?;
+        write(0.15)?;
+        let changed = plan(&j)?;
+        std::fs::remove_file(file)?;
+        assert_ne!(original.layers[0].source_key, changed.layers[0].source_key);
+        assert_eq!(original.layers[1].source_key, changed.layers[1].source_key);
+        let mix = |p: &Plan| -> R<J> {
+            let gains = [1., 0.5];
+            Ok(result(
+                p,
+                render(p, &gains, 1., Pass::Final, None)?,
+                &gains,
+                None,
+            ))
+        };
+        original.cache_limit = 0;
+        let reference = mix(&original)?;
+        // One block per layer, including a short final block. The first pass
+        // bakes, the second reuses, then a different block size must still agree.
+        original.cache_limit = 2 * BLOCK * 3 * size_of::<f64>();
+        assert_eq!(reference, mix(&original)?);
+        assert_eq!(reference, mix(&original)?);
+        original.cache_limit = 1 << 20;
+        assert_eq!(reference, mix(&original)?);
+        assert_eq!(reference, mix(&original)?);
+        assert_ne!(reference, mix(&changed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn report_all_in_range_voices_unless_explicitly_limited() -> R<()> {
+        let mut layer =
+            parse(br#"{"id":"taps","source":{"osc":"sine","hz":500},"length_s":0.001}"#)?;
+        layer["at_s"] = arr((0..66).map(|i| J::Num(i as f64 / 100.)));
+        let mut j = obj([
+            ("dry_run", J::Bool(true)),
+            ("duration_s", J::Num(0.65)),
+            ("sample_rate", num(16000)),
+            ("layers", arr([layer])),
+        ]);
+        let p = plan(&j)?;
+        assert!(p.notes.0.iter().any(|n| n.3 == "after_timeline_end"));
+        let mix = |p: &Plan| -> R<J> {
+            Ok(result(
+                p,
+                render(p, &[1.], 1., Pass::Final, None)?,
+                &[1.],
+                None,
+            ))
+        };
+        assert_eq!(mix(&p)?["events"].items()?.len(), 65);
+        j["meter"] = obj([("max_event_rows", num(5))]);
+        assert_eq!(mix(&plan(&j)?)?["events_omitted"], num(60));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_occlusion_respects_segment_bounds_and_filters_the_rendered_signal() -> R<()> {
+        let sine = |boxes: &str| -> R<J> {
+            execute(&parse(
+                format!(
+                    r#"{{"op":"sound","dry_run":true,"duration_s":0.5,"sample_rate":48000,
+                "layers":[{{"id":"probe","gain_db":-20,"source":{{"osc":"sine","hz":5000}},
+                "space":{{"distance_m":4,"air_k":0,"rolloff":0,"delay":"none"{boxes}}}}}]}}"#
+                )
+                .as_bytes(),
+            )?)
+        };
+        let many = [r#"{"min":[-1,-1,1],"max":[1,1,2],"loss_db":0}"#; 65].join(",");
+        let dense = sine(&format!(r#","occluders":[{many}]"#))?;
+        assert_eq!(dense["occlusion"]["rows"].items()?[0].items()?[6], num(65));
+        let base = sine("")?;
+        assert_eq!(base["occlusion"], J::Null);
+        let clear = sine(
+            r#","occluders":[{"min":[0,-1,1],"max":[1,1,3]},{"min":[-1,-1,4],"max":[1,1,5]}]"#,
+        )?;
+        assert_eq!(base["total"], clear["total"]);
+        assert_eq!(clear["occlusion"]["rows"].items()?[0].items()?[2], num(0));
+        let muted =
+            sine(r#","occluders":[{"min":[-1,-1,1],"max":[1,1,2],"loss_db":12,"lowpass_hz":0}]"#)?;
+        let rms = |r: &J| r["total"]["rms_db"].f().unwrap();
+        assert!((rms(&base) - rms(&muted) - 12.).abs() < 0.2);
+        let filtered = sine(
+            r#","occluders":[{"min":[-1,-1,1],"max":[1,1,2],"loss_db":5},{"min":[-1,-1,2],"max":[1,1,3],"loss_db":7,"lowpass_hz":500}]"#,
+        )?;
+        assert!(rms(&filtered) < rms(&muted) - 18.);
+        let row = filtered["occlusion"]["rows"].items()?[0].items()?;
+        assert_eq!(row[1], num(750));
+        assert_eq!(row[1], row[2]);
+        assert_eq!(row[4], num(0));
+        assert_eq!(row[5], num(24000 - CTL));
+        assert_eq!(&row[6..], &[num(2), num(12), num(500)]);
+        assert!(sine(r#","occluders":[{"min":[1,0,0],"max":[0,1,1]}]"#).is_err());
+        assert!(
+            sine(r#","occluders":[{"min":[0,0,0],"max":[1,1,1],"lowpass_hz":25000}]"#).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn followed_source_crosses_world_box_only_during_part_of_the_shot() -> R<()> {
+        let j = parse(br#"{"op":"sound","dry_run":true,"duration_s":1,"sample_rate":16000,
+            "shots":[{"trajectory":{"fps":1,"frames":[
+                {"camera":{"pos":[10,0,0],"target":[10,0,1]},"actors":{"test":{"pos":[6,0,4]}}},
+                {"camera":{"pos":[10,0,0],"target":[10,0,1]},"actors":{"test":{"pos":[14,0,4]}}}]}}],
+            "layers":[{"id":"signal","follow":"test","source":{"osc":"sine","hz":440},
+                "space":{"occluders":[{"min":[9.5,-1,1.5],"max":[10.5,1,2.5]}]}}]}"#)?;
+        let report = execute(&j)?;
+        let row = report["occlusion"]["rows"].items()?[0].items()?;
+        assert_eq!(row[1], num(500));
+        assert!(row[2].u()? > 0 && row[2].u()? < row[1].u()?);
+        assert_eq!(row[3], num(0));
+        assert!(row[4].u()? > 0 && row[4].u()? < 8000 && row[5].u()? > 8000 && row[5].u()? < 15968);
+        Ok(())
+    }
 
     #[test]
     fn a_source_343_m_away_starts_one_second_late() -> R<()> {

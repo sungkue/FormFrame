@@ -1,5 +1,5 @@
 //! Emitter lights (`vfx_particles[i].light`): local lights that follow a burst, the alive particles or
-//! a bolt, baked per frame after `simulate` and capped against the static lights by `light_budget`.
+//! a bolt, baked per frame after `simulate`.
 use super::{Clock, Effects, Emitter, HDR, Kind, Particle};
 use crate::{R, color, fail, json::J, math::V};
 
@@ -156,10 +156,8 @@ pub(super) struct Burst {
 #[derive(Default)]
 pub(super) struct Lights {
     pub(super) bursts: Vec<Burst>,
-    /// Per simulated frame (index like `Effects::frames`): emitter and light, before the budget.
+    /// Per simulated frame (index like `Effects::frames`): emitter and light.
     frames: Vec<Vec<(usize, EmitterLight)>>,
-    /// Emitters `light_budget` removed, ascending.
-    dropped: Vec<usize>,
 }
 
 impl Effects {
@@ -261,44 +259,24 @@ impl Effects {
         self.lights.frames = frames;
     }
 
-    /// Drops whole emitters so that, with `static_lights` request lights, no frame passes the GPU's
-    /// local-light cap; each dropped emitter is one `adjusted` row. Runs on the job thread.
-    pub fn light_budget(&mut self, static_lights: usize) {
-        let room = crate::gpu::MAX_LOCAL_LIGHTS.saturating_sub(static_lights);
-        let lit: Vec<Vec<(usize, f64)>> = self
-            .lights
-            .frames
-            .iter()
-            .map(|f| f.iter().map(|(k, l)| (*k, l.intensity)).collect())
-            .collect();
-        self.lights.dropped = over_budget(&lit, room);
-        for &k in &self.lights.dropped {
-            let e = &self.emitters[k];
-            if let Some(spec) = e.light {
-                crate::system::adjusted(
-                    &format!("{}.light", e.path),
-                    J::Num(spec.intensity),
-                    J::Num(0.),
-                    "light_cap",
-                );
-            }
-        }
+    /// Number of lights and shadow-casting lights in this frame, before selecting a renderer.
+    pub(crate) fn light_counts(&self, i: usize) -> (usize, usize) {
+        self.lights.frames.get(i).map_or((0, 0), |f| {
+            (f.len(), f.iter().filter(|(_, l)| l.cast_shadows).count())
+        })
     }
 
-    /// Lights of frame index `i` (as in `draw`) the budget kept.
     pub fn lights_at(&self, i: usize) -> Vec<EmitterLight> {
         self.lights
             .frames
             .get(i)
             .into_iter()
             .flatten()
-            .filter(|(k, _)| !self.lights.dropped.contains(k))
             .map(|(_, l)| l.clone())
             .collect()
     }
 
-    /// Frame index and intensity of the emitter's strongest light (first frame on ties), before the
-    /// budget: the `light_peak` row value.
+    /// Frame index and intensity of the emitter's strongest light (first frame on ties).
     pub(super) fn light_peak(&self, emitter: usize) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
         for (i, f) in self.lights.frames.iter().enumerate() {
@@ -349,72 +327,9 @@ fn max_one(c: V) -> V {
     if m > 0. { c * (1. / m) } else { V(1., 1., 1.) }
 }
 
-/// Emitters to drop so that no frame holds more than `room` lights. While a frame is over, the
-/// emitter with the lowest peak intensity among those lit on an over-full frame goes (on equal
-/// peaks the later emitter). Ascending.
-fn over_budget(frames: &[Vec<(usize, f64)>], room: usize) -> Vec<usize> {
-    let mut peak = std::collections::BTreeMap::new();
-    for &(k, i) in frames.iter().flatten() {
-        let p: &mut f64 = peak.entry(k).or_insert(0.);
-        *p = p.max(i);
-    }
-    let mut dropped: Vec<usize> = Vec::new();
-    loop {
-        let mut weakest: Option<(f64, usize)> = None;
-        for f in frames {
-            let kept: Vec<usize> = f
-                .iter()
-                .map(|l| l.0)
-                .filter(|k| !dropped.contains(k))
-                .collect();
-            if kept.len() <= room {
-                continue;
-            }
-            for k in kept {
-                let c = (peak[&k], k);
-                if weakest.is_none_or(|w| c.0 < w.0 || (c.0 == w.0 && c.1 > w.1)) {
-                    weakest = Some(c);
-                }
-            }
-        }
-        match weakest {
-            Some((_, k)) => dropped.push(k),
-            None => break,
-        }
-    }
-    dropped.sort_unstable();
-    dropped
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn thirty_three_lights_drop_the_weakest_one() {
-        let frame: Vec<(usize, f64)> = (0..33).map(|k| (k, 1. + k as f64)).collect();
-        assert_eq!(over_budget(&[frame.clone()], 32), [0]);
-        assert_eq!(over_budget(&[frame.clone()], 31), [0, 1]);
-        assert!(over_budget(&[frame], 33).is_empty());
-    }
-
-    #[test]
-    fn only_emitters_on_full_frames_are_dropped() {
-        // emitter 3 is the weakest overall but never on an over-full frame
-        let frames = vec![vec![(0, 5.), (1, 1.), (2, 3.)], vec![(2, 3.), (3, 0.5)]];
-        assert_eq!(over_budget(&frames, 2), [1]);
-        assert_eq!(over_budget(&frames, 0), [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn several_lights_of_one_emitter_count_each() {
-        // two flash bursts of emitter 1 overlap on frame 0
-        let frames = vec![vec![(0, 4.), (1, 2.), (1, 1.)]];
-        assert_eq!(over_budget(&frames, 2), [1]);
-        assert_eq!(over_budget(&frames, 1), [1]);
-        // equal peaks: the later emitter goes first
-        assert_eq!(over_budget(&[vec![(0, 2.), (1, 2.)]], 1), [1]);
-    }
 
     #[test]
     fn colour_scales_to_max_channel_one() {

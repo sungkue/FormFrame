@@ -377,9 +377,9 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
         let mut piv = col;
         let mut best = a[col][col].abs();
-        for r in col + 1..3 {
-            if a[r][col].abs() > best {
-                best = a[r][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            if row[col].abs() > best {
+                best = row[col].abs();
                 piv = r;
             }
         }
@@ -807,13 +807,13 @@ fn edge_bevel_manifold(
         grid[0] = arc_u.clone();
         grid[k_long] = arc_v.clone();
 
-        for i in 1..k_long {
+        for (i, row) in grid.iter_mut().enumerate().take(k_long).skip(1) {
             let t = i as f64 / k_long as f64;
             for s in 0..=segments {
                 let p = sector_positions[arc_u[s]].lerp(sector_positions[arc_v[s]], t);
                 let id = sector_positions.len();
                 sector_positions.push(p);
-                grid[i][s] = id;
+                row[s] = id;
             }
         }
 
@@ -1448,17 +1448,16 @@ fn apply_conformal_edge_splits(
 }
 
 /// Pure-Rust narrow-band voxel SDF + morphological closing/smoothing fillet + Surface Nets isosurface + Taubin smoothing.
-/// The mesh is `None` when no isosurface came out (empty input or no sign change in the grid); the
-/// grid dims are `Some` when the grid was cropped to fit the working-memory budget.
+/// No sign change or empty input yields no mesh. Always preserve the padded domain.
 fn sdf_fillet_mesh(
     tm: &TriMesh,
     bevel_radius: f64,
     sdf_res: usize,
     taubin_iters: usize,
     grooves: &[GrooveSpec],
-) -> R<(Option<TriMesh>, Option<[f64; 3]>)> {
+) -> R<Option<TriMesh>> {
     if tm.tris.is_empty() {
-        return Ok((None, None));
+        return Ok(None);
     }
     let (lo, hi, diag) = bounds_of(&tm.pos);
     let span = hi - lo;
@@ -1467,24 +1466,18 @@ fn sdf_fillet_mesh(
     let pad = (bevel_radius * 2.0 + vox * 3.0).max(vox * 3.0);
     let org = lo - V(pad, pad, pad);
     let full = span + V(2.0 * pad, 2.0 * pad, 2.0 * pad);
-    let mut dims = [full.0, full.1, full.2].map(|e| ((e / vox).ceil() + 1.0).max(16.0));
-    let [gx, gy, gz] = dims;
-    // Peak working set: phi plus the three f64 copies each blur pass holds (cell_vid comes after they are freed).
-    let need = gx * gy * gz * 32.0;
-    let budget = crate::system::mem_budget_bytes() as f64;
-    let mut cropped = None;
-    if need > budget {
-        // sdf_resolution up to the old maximum 128 runs as before: each axis cropped to 148 cells (104 MB)
-        if sdf_res > 128 {
-            let mb = |b: f64| b / (1 << 20) as f64;
-            return fail(&format!(
-                "mesh-polish sdf_resolution {sdf_res}: a {gx:.0}x{gy:.0}x{gz:.0} voxel grid x 32 B = {:.0} MB, over the {:.0} MB working-memory budget; lower sdf_resolution or bevel_radius, or raise --mem-mb",
-                mb(need),
-                mb(budget)
-            ));
-        }
-        dims = dims.map(|g| g.min(148.0));
-        cropped = Some(dims);
+    let [nx, ny, nz] =
+        [full.0, full.1, full.2].map(|e| ((e / vox).ceil() + 1.0).max(16.0) as usize);
+    // Peak working set of the blur is phi and three f64 copies. Never crop one side of the mesh.
+    let budget = crate::system::mem_budget_bytes();
+    let cells = nx.checked_mul(ny).and_then(|n| n.checked_mul(nz));
+    if cells.is_none_or(|n| n > budget / 32) {
+        let mb = |b: f64| b / (1 << 20) as f64;
+        return fail(&format!(
+            "mesh-polish sdf_resolution {sdf_res}: a {nx}x{ny}x{nz} voxel grid x 32 B = {:.0} MB, over the {:.0} MB working-memory budget; lower sdf_resolution or bevel_radius, or raise --mem-mb",
+            mb(nx as f64 * ny as f64 * nz as f64 * 32.0),
+            mb(budget as f64)
+        ));
     }
     let raw_tris: Vec<[V; 3]> = tm
         .tris
@@ -1492,7 +1485,6 @@ fn sdf_fillet_mesh(
         .map(|&[a, b, c]| [tm.pos[a], tm.pos[b], tm.pos[c]])
         .collect();
     let surf = Surface::build(raw_tris);
-    let [nx, ny, nz] = dims.map(|g| g as usize);
     let stride_y = nx;
     let stride_z = nx * ny;
 
@@ -1564,7 +1556,21 @@ fn sdf_fillet_mesh(
     }
 
     let result = extract_surface_nets_f64(org, vox, [nx, ny, nz], &phi, taubin_iters);
-    Ok(((!result.tris.is_empty()).then_some(result), cropped))
+    Ok((!result.tris.is_empty()).then_some(result))
+}
+
+#[test]
+fn sdf_over_budget_never_crops_even_at_low_resolution() {
+    let mesh = TriMesh {
+        pos: vec![V(0., 0., 0.), V(1., 0., 0.), V(0., 1., 0.)],
+        tris: vec![[0, 1, 2]],
+    };
+    for resolution in [56, 128, 129] {
+        let err = sdf_fillet_mesh(&mesh, 1e6, resolution, 0, &[])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("working-memory budget"));
+    }
 }
 
 pub(crate) fn extract_surface_nets_f32(
@@ -2083,12 +2089,14 @@ pub(crate) fn build_weighted_normals_and_split_with_map(
     (out_pos, out_nrm, out_tris, orig_map)
 }
 
+type VertexWeights = [(u16, f32); 4];
+
 fn transfer_skin_weights(
     m: &Model,
     mesh: &Mesh,
     prim: &J,
     out_pos: &[V],
-) -> R<Option<Vec<[(u16, f32); 4]>>> {
+) -> R<Option<Vec<VertexWeights>>> {
     if mesh.binds.is_empty() {
         return Ok(None);
     }
@@ -2203,7 +2211,7 @@ fn write_primitive_geometry(
     verts: &[V],
     normals: &[V],
     tris: &[[usize; 3]],
-    skin_weights: Option<&[[(u16, f32); 4]]>,
+    skin_weights: Option<&[VertexWeights]>,
     dropped: &mut Dropped,
 ) -> R<()> {
     let pos_acc = crate::assemble::vector_accessor(doc, bin, verts, true)?;
@@ -2642,25 +2650,13 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                             );
                         }
                         sdf_parts += 1;
-                        let (filleted, cropped) = sdf_fillet_mesh(
+                        let filleted = sdf_fillet_mesh(
                             &welded,
                             local_radius,
                             sdf_res,
                             taubin_iters,
                             &local_grooves,
                         )?;
-                        if let Some(dims) = cropped {
-                            let from_rule = matched_rule.is_some_and(|r| r.bevel_radius.is_some());
-                            crate::system::adjusted(
-                                &source("bevel_radius", from_rule),
-                                matched_rule
-                                    .and_then(|r| r.bevel_radius)
-                                    .or(explicit_radius)
-                                    .map_or(J::Null, J::Num),
-                                nums(dims),
-                                "sdf_grid_cropped",
-                            );
-                        }
                         match filleted {
                             Some(filleted) => {
                                 used_algo = "sdf_fillet";
@@ -2772,7 +2768,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     }
 
     let mut remove_empty_animations = false;
-    if let J::Arr(animations) = &mut doc["animations"] {
+    if let Some(J::Arr(animations)) = doc.get_mut("animations") {
         for animation in animations.iter_mut() {
             if let J::Arr(channels) = &mut animation["channels"] {
                 let before = channels.len();

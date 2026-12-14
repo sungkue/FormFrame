@@ -34,6 +34,14 @@ impl IndexMut<&str> for J {
     }
 }
 impl J {
+    /// Unlike mutable indexing, looking up an optional field does not insert a null.
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut J> {
+        match self {
+            Self::Obj(fields) => fields.get_mut(key),
+            _ => None,
+        }
+    }
+
     /// What a value is, for "expected X, got Y" errors: kind plus a short preview of scalars.
     pub(crate) fn got(&self) -> String {
         match self {
@@ -235,6 +243,9 @@ pub fn obj<const N: usize>(a: [(&str, J); N]) -> J {
     J::Obj(a.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 pub fn parse(b: &[u8]) -> R<J> {
+    parse_with(b, |p| p.value(0))
+}
+pub(crate) fn parse_with(b: &[u8], read: impl FnOnce(&mut Parser<'_>) -> R<J>) -> R<J> {
     let src = std::str::from_utf8(b)
         .map_err(|e| {
             format!(
@@ -247,7 +258,7 @@ pub fn parse(b: &[u8]) -> R<J> {
         return fail("empty input: expected a JSON value");
     }
     let mut p = Parser(src);
-    let parsed = p.value(0).and_then(|j| {
+    let parsed = read(&mut p).and_then(|j| {
         p.0 = p.0.trim_start();
         if p.0.is_empty() {
             Ok(j)
@@ -262,7 +273,7 @@ pub fn parse(b: &[u8]) -> R<J> {
         format!("invalid JSON at line {line}, column {column}: {e}").into()
     })
 }
-struct Parser<'a>(&'a str);
+pub(crate) struct Parser<'a>(&'a str);
 impl Parser<'_> {
     fn take(&mut self, s: &str) -> bool {
         self.0 = self.0.trim_start();
@@ -323,45 +334,109 @@ impl Parser<'_> {
             })
         }
     }
-    fn value(&mut self, d: usize) -> R<J> {
+    pub(crate) fn fields(
+        &mut self,
+        d: usize,
+        mut read: impl FnMut(&mut Self, &str, &BTreeMap<String, J>) -> R<J>,
+    ) -> R<J> {
+        if d > 100 || !self.take("{") {
+            return self.value(d);
+        }
+        let mut m = BTreeMap::new();
+        if !self.take("}") {
+            loop {
+                let k = self.string()?;
+                if !self.take(":") {
+                    return fail("missing colon");
+                }
+                let v = read(self, &k, &m)?;
+                if m.insert(k, v).is_some() {
+                    return fail("duplicate JSON key");
+                }
+                if self.take("}") {
+                    break;
+                }
+                if !self.take(",") {
+                    return fail("missing comma");
+                }
+            }
+        }
+        Ok(J::Obj(m))
+    }
+    pub(crate) fn elements(
+        &mut self,
+        d: usize,
+        mut read: impl FnMut(&mut Self, usize) -> R<()>,
+    ) -> R<usize> {
+        if d > 100 {
+            return fail("JSON nesting limit");
+        }
+        if !self.take("[") {
+            return fail("expected array");
+        }
+        let mut n = 0;
+        if !self.take("]") {
+            loop {
+                read(self, n)?;
+                n += 1;
+                if self.take("]") {
+                    break;
+                }
+                if !self.take(",") {
+                    return fail("missing comma");
+                }
+            }
+        }
+        Ok(n)
+    }
+    pub(crate) fn skip(&mut self, d: usize) -> R<()> {
+        if d > 100 {
+            return fail("JSON nesting limit");
+        }
+        // Short decimal tokens emitted by dump are always finite. Anything
+        // outside this subset, including exponents, takes the regular parser.
+        let bytes = self.0.as_bytes();
+        let mut n = usize::from(bytes.first() == Some(&b'-'));
+        if bytes.get(n).is_some_and(u8::is_ascii_digit) {
+            while bytes.get(n).is_some_and(u8::is_ascii_digit) {
+                n += 1;
+            }
+            if bytes.get(n) == Some(&b'.') && bytes.get(n + 1).is_some_and(u8::is_ascii_digit) {
+                n += 1;
+                while bytes.get(n).is_some_and(u8::is_ascii_digit) {
+                    n += 1;
+                }
+            }
+            if n <= 64 && matches!(bytes.get(n), Some(b',' | b']' | b'}')) {
+                self.0 = &self.0[n..];
+                return Ok(());
+            }
+        }
+        match self.0.trim_start().as_bytes().first() {
+            Some(b'[') => self.elements(d, |p, _| p.skip(d + 1)).map(drop),
+            Some(b'{') => self
+                .fields(d, |p, _, _| {
+                    p.skip(d + 1)?;
+                    Ok(J::Null)
+                })
+                .map(drop),
+            _ => self.value(d).map(drop),
+        }
+    }
+    pub(crate) fn value(&mut self, d: usize) -> R<J> {
         if d > 100 {
             return fail("JSON nesting limit");
         }
         self.0 = self.0.trim_start();
-        if self.take("{") {
-            let mut m = BTreeMap::new();
-            if !self.take("}") {
-                loop {
-                    let k = self.string()?;
-                    if !self.take(":") {
-                        return fail("missing colon");
-                    }
-                    if m.insert(k, self.value(d + 1)?).is_some() {
-                        return fail("duplicate JSON key");
-                    }
-                    if self.take("}") {
-                        break;
-                    }
-                    if !self.take(",") {
-                        return fail("missing comma");
-                    }
-                }
-            }
-            return Ok(J::Obj(m));
+        if self.0.starts_with('{') {
+            return self.fields(d, |p, _, _| p.value(d + 1));
         }
-        if self.take("[") {
+        if self.0.starts_with('[') {
             let mut a = vec![];
-            if !self.take("]") {
-                loop {
-                    a.push(self.value(d + 1)?);
-                    if self.take("]") {
-                        break;
-                    }
-                    if !self.take(",") {
-                        return fail("missing comma");
-                    }
-                }
-            }
+            self.elements(d, |p, _| {
+                a.push(p.value(d + 1)?);
+                Ok(())
+            })?;
             return Ok(J::Arr(a));
         }
         if self.0.starts_with('"') {

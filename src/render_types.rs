@@ -337,18 +337,32 @@ pub(crate) fn lighting_fields(name: &str) -> R<J> {
     ]))
 }
 pub fn dimensions(w: usize, h: usize) -> R<()> {
-    if w * h > 8_388_608 {
+    if w == 0 || h == 0 || w.max(h) > i32::MAX as usize {
         return fail(&format!(
-            "image exceeds 8 megapixel working frame budget: got {w}x{h} = {} pixels, limit 8388608",
-            w * h
+            "invalid image dimensions {w}x{h}: expected positive signed 32-bit width and height"
         ));
     }
-    Ok(())
+    crate::validate::fits_memory(
+        "image dimensions",
+        &format!("{w}x{h} at 12 B/px"),
+        w as f64 * h as f64 * 12.,
+        "request a smaller frame",
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_dimensions_follow_memory_instead_of_an_area_cutoff() {
+        dimensions(4096, 2160).unwrap();
+        dimensions(9000, 128).unwrap();
+        assert!(dimensions(0, 128).is_err());
+        assert!(dimensions(usize::MAX, usize::MAX).is_err());
+        let error = dimensions(1_000_000, 1_000_000).unwrap_err().to_string();
+        assert!(error.contains("--mem-mb"), "{error}");
+    }
 
     #[test]
     fn fog_and_bloom_keys_interpolate_from_the_base_and_need_it_when_partial() {

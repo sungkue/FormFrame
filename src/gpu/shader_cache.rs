@@ -168,21 +168,19 @@ pub fn get_or_compile(gl: &Gl, vs: &str, fs: &str) -> Result<GLuint, String> {
     let dir = cache_dir();
     if use_disk {
         PRUNE_ONCE.call_once(|| prune(&dir, SystemTime::now()));
-        if let Some((fmt, data)) = read_entry(&dir, key) {
-            if let Some(p) = gl.load_program_binary(fmt as _, &data) {
-                DISK_HITS.fetch_add(1, Ordering::Relaxed);
-                gl.shader_cache().borrow_mut().insert(key, p);
-                return Ok(p);
-            }
+        if let Some((fmt, data)) = read_entry(&dir, key)
+            && let Some(p) = gl.load_program_binary(fmt, &data)
+        {
+            DISK_HITS.fetch_add(1, Ordering::Relaxed);
+            gl.shader_cache().borrow_mut().insert(key, p);
+            return Ok(p);
         }
     }
 
     MISSES.fetch_add(1, Ordering::Relaxed);
     let p = gl.compile_program_uncached(vs, fs)?;
-    if use_disk {
-        if let Some((fmt, data)) = gl.get_program_binary(p) {
-            let _ = write_entry(&dir, key, fmt as u32, &data);
-        }
+    if use_disk && let Some((fmt, data)) = gl.get_program_binary(p) {
+        let _ = write_entry(&dir, key, fmt, &data);
     }
     gl.shader_cache().borrow_mut().insert(key, p);
     Ok(p)
@@ -220,10 +218,8 @@ mod tests {
     fn uniform_value_change_keeps_key() {
         // uniform values are not part of the GLSL text, so identical sources -> identical key
         let fs = "uniform float u_gain; void main(){}";
-        assert_eq!(
-            cache_key("d", "v", fs),
-            cache_key("d", "v", &fs.to_string())
-        );
+        let copy = fs.to_owned();
+        assert_eq!(cache_key("d", "v", fs), cache_key("d", "v", &copy));
     }
 
     #[test]

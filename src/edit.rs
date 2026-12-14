@@ -116,9 +116,11 @@ enum SourceLen {
     File(String),
 }
 
+type Marks = Vec<(String, f64)>;
+
 /// An events source, inline or the path of a JSON file. A marks table (a shot's `result.marks`)
 /// becomes `{name, video_s}` rows and also comes back as its (name, video_s) rows.
-fn events_doc(source: &J, field: &str) -> R<(J, Option<Vec<(String, f64)>>)> {
+fn events_doc(source: &J, field: &str) -> R<(J, Option<Marks>)> {
     let doc = match source {
         J::Str(path) => crate::read_config(Path::new(path))?,
         _ => source.clone(),
@@ -268,7 +270,7 @@ struct Graph {
     sources: Vec<Source>,
     /// Rows of the clips' marks tables inside the clip trims, in output seconds, in edit order;
     /// None when no clip gave a marks table.
-    marks: Option<Vec<(String, f64)>>,
+    marks: Option<Marks>,
 }
 impl Graph {
     fn build(j: &J, media: &[J], w: usize, h: usize, fps: f64) -> R<Self> {
@@ -512,7 +514,7 @@ impl Graph {
             } else {
                 len.min(available)
             };
-            if !looping && t["trim"] != J::Null && len > available {
+            if !looping && len > available {
                 adjusted(
                     &format!("audio_tracks.{k}.trim"),
                     nums([start, start + len]),
@@ -618,27 +620,30 @@ impl Graph {
 pub fn execute(j: &J) -> R<J> {
     let clips = j["clips"].items()?;
     let tracks = j["audio_tracks"].list()?;
-    let threads = j["threads"].opt_u(1)?.to_string();
-    let mut cmd = Command::new(crate::media::ffmpeg());
-    cmd.args([
-        "-nostdin",
-        "-v",
-        "error",
-        "-filter_complex_threads",
-        &threads,
-    ]);
+    let requested_threads = j["threads"].opt_u(0)?;
     let pictures = clips
         .iter()
         .enumerate()
         .map(|(i, c)| Picture::parse(c, i))
         .collect::<R<Vec<_>>>()?;
+    // Multiple cuts and track placements can reference the same input.
+    // Verify the content once per edit, even on a shared probe cache hit.
+    let mut probes = std::collections::HashMap::<String, J>::new();
+    let mut input = |path: &str| -> R<J> {
+        if let Some(info) = probes.get(path) {
+            return Ok(info.clone());
+        }
+        let info = probe(Path::new(path))?;
+        probes.insert(path.to_owned(), info.clone());
+        Ok(info)
+    };
     // a colour clip's probe waits for the output size (J::Null until then)
     let mut media = vec![];
     for (i, p) in pictures.iter().enumerate() {
         media.push(match *p {
-            Picture::Video(p) => probe(Path::new(p))?,
+            Picture::Video(p) => input(p)?,
             Picture::Image(p, d) => {
-                let info = probe(Path::new(p))?;
+                let info = input(p)?;
                 let s = stream(&info, "video")
                     .ok_or_else(|| format!("clips[{i}].image: no picture in {p}"))?;
                 still(s["width"].u()?, s["height"].u()?, d)
@@ -647,7 +652,7 @@ pub fn execute(j: &J) -> R<J> {
         });
     }
     for t in tracks {
-        media.push(probe(Path::new(t["audio"].s()?))?);
+        media.push(input(t["audio"].s()?)?);
     }
     let first = match media[..clips.len()].iter().find(|m| **m != J::Null) {
         Some(m) => Some(stream(m, "video").ok_or("first clip lacks video")?),
@@ -689,23 +694,47 @@ pub fn execute(j: &J) -> R<J> {
     let graph = Graph::build(j, &media, w, h, fps)?;
     let mut file_s = vec![];
     for path in &graph.sound_files {
-        let info = probe(Path::new(path))?;
+        let info = input(path)?;
         if stream(&info, "audio").is_none() {
             return fail("event sound lacks audio stream");
         }
         // a file without a duration still plays; its audio_sources length is unknown (null)
         file_s.push(trim(&J::Null, &info, "audio", path).ok().map(|t| t.1));
     }
+    let profile = crate::media::EncodingProfile::from_job(j);
     let codec = crate::media::codec_for(
         j["codec"].s().unwrap_or("h264"),
         w,
         h,
         crate::system::default_renderer() != "cpu",
+        profile,
     )?;
     let path = j["output"].s()?;
     let mut audio_meter = J::Null;
     if j["dry_run"] != J::Bool(true) {
         let out = Output::new(Path::new(path))?;
+        // FFmpeg creates separate thread pools for each input, the filter
+        // graph and the encoder. Share the daemon's idle lanes across them.
+        let pools = pictures.len() + tracks.len() + graph.sound_files.len() + 2;
+        let permits = if j["threads"] == J::Null {
+            crate::parallel::take_extra_permits(crate::system::threads() - 1)
+        } else {
+            vec![]
+        };
+        let threads = if j["threads"] == J::Null {
+            ((permits.len() + 1) / pools).max(1)
+        } else {
+            requested_threads
+        }
+        .to_string();
+        let mut cmd = Command::new(crate::media::ffmpeg());
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-filter_complex_threads",
+            &threads,
+        ]);
         // colour clips are PPM stills next to the output, removed when dropped (after ffmpeg)
         let mut stills = vec![];
         let rate = fps.to_string();
@@ -744,7 +773,8 @@ pub fn execute(j: &J) -> R<J> {
             .arg(&script.tmp)
             .args(["-map", &format!("[{}]", graph.video)]);
         if let Some(label) = &graph.audio {
-            cmd.args(["-map", &format!("[{label}]"), "-c:a", "aac"]);
+            cmd.args(["-map", &format!("[{label}]")])
+                .args(profile.aac());
         } else {
             cmd.arg("-an");
         }
@@ -756,8 +786,9 @@ pub fn execute(j: &J) -> R<J> {
                 ])
                 .arg(&out.tmp),
         )?;
+        drop(permits);
         if !res.status.success() {
-            crate::media::invalidate_encoder_cache();
+            crate::media::invalidate_encoder_cache(profile);
             return fail(&format!(
                 "edit encoding failed: {}",
                 String::from_utf8_lossy(&res.stderr)
@@ -775,12 +806,7 @@ pub fn execute(j: &J) -> R<J> {
                     String::from_utf8_lossy(&res.stderr)
                 ));
             }
-            let samples: Vec<f32> = res
-                .stdout
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
-            audio_meter = crate::sound::meter::measure(&samples, 2, 48000);
+            audio_meter = crate::sound::meter::measure_pcm(&res.stdout, 2, 48000)?;
         }
     }
     let mut result = obj([

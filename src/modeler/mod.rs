@@ -19,7 +19,6 @@ use crate::{J, R, V, fail_hint};
 use build::{
     finish::finalize_part_mesh, mesh::build_analytic_shape, pattern::build_indexed_pattern, sdf,
 };
-use cache::CachedPart;
 use publish::RealizedPart;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -163,18 +162,18 @@ fn resolve_on_frame(
     Ok(f)
 }
 
-fn find_base_sdf<'a>(
+fn find_base_sdf(
     of: &str,
     spec: &Spec,
     plan: &LayoutPlan,
-    done: &'a BTreeMap<String, WaveState>,
+    done: &BTreeMap<String, WaveState>,
 ) -> R<(Arc<sdf::SdfField>, f64)> {
     if let Some(st) = done.get(of)
         && let Some((f, off)) = &st.sdf_field
     {
         return Ok((f.clone(), *off));
     }
-    // Reconstruct analytic SDF field even if the upstream `skin` / `shell` part came from static LRU cache!
+    // A cached mesh has no analytic field. Reconstruct the same filtered branch as on a miss.
     match &spec.parts.get(of).map(|p| &p.shape) {
         Some(ShapeSpec::Skin { radii, blend, .. }) => {
             let sk = plan.skeleton.as_ref().ok_or("skin requires skeleton")?;
@@ -182,12 +181,17 @@ fn find_base_sdf<'a>(
         }
         Some(ShapeSpec::Shell {
             of: parent_of,
+            from,
+            to,
             offset,
             thickness,
             ..
         }) => {
             let (base_f, prev) = find_base_sdf(parent_of, spec, plan, done)?;
-            Ok((base_f, prev + *offset + *thickness))
+            Ok((
+                Arc::new(base_f.filtered_for_shell(from, to)),
+                prev + *offset + *thickness,
+            ))
         }
         _ => fail_hint(
             format!("shell base part '{of}' is not a skin or shell part"),
@@ -212,7 +216,12 @@ fn realize_single_part(
                 unshifted_mesh: empty.clone(),
                 surface_index: OnceLock::new(),
                 final_mesh: empty,
-                geom_hash: 0,
+                geom_hash: cache::part_cache_key(
+                    &part.canonical_sig,
+                    &lp.frame,
+                    plan.world_shift,
+                    &[],
+                ),
                 from_cache: false,
                 sdf_field: None,
             },
@@ -220,11 +229,23 @@ fn realize_single_part(
     }
 
     let frame = resolve_on_frame(part, lp, spec, plan, done)?;
-    let upstream_hashes: Vec<u64> = lp
+    let mut upstream_hashes: Vec<u64> = lp
         .deps
         .iter()
         .filter_map(|d| done.get(d).map(|s| s.geom_hash))
         .collect();
+    // Skin and region geometry can change with pose even when the part frame stays put.
+    if matches!(
+        part.shape,
+        ShapeSpec::Skin { .. } | ShapeSpec::Shell { .. } | ShapeSpec::Pattern { .. }
+    ) && let Some(sk) = &plan.skeleton
+    {
+        for (name, j) in &sk.joints {
+            upstream_hashes.push(crate::gpu::resident_cache::fingerprint(name.as_bytes()));
+            upstream_hashes.extend(j.head.a().into_iter().chain(j.tail.a()).map(f64::to_bits));
+            upstream_hashes.push(j.radius_hint.to_bits());
+        }
+    }
     let key = cache::part_cache_key(
         &part.canonical_sig,
         &frame,
@@ -232,26 +253,40 @@ fn realize_single_part(
         &upstream_hashes,
     );
 
-    if let Some(hit) = cache::get(key) {
-        let unshifted = if plan.world_shift.len() > 0.0 {
-            Arc::new(unshift_mesh(&hit.mesh, plan.world_shift))
-        } else {
-            hit.mesh.clone()
-        };
-        return Ok((
-            name.to_owned(),
-            WaveState {
-                unshifted_mesh: unshifted,
-                surface_index: OnceLock::new(),
-                final_mesh: hit.mesh,
-                geom_hash: hit.geom_hash,
-                from_cache: true,
-                sdf_field: None,
-            },
-        ));
-    }
+    // Store original coordinates so downstream placements see exactly the same
+    // vertices on hits, without a lossy shift and inverse shift.
+    let mut sdf_field = None;
+    let (cached, from_cache) = cache::get_or_build(key, || {
+        build_unshifted(name, spec, plan, done, frame, &mut sdf_field)
+    })?;
+    let final_mesh = if plan.world_shift.len() > 0.0 {
+        Arc::new(shift_mesh(&cached.mesh, plan.world_shift))
+    } else {
+        cached.mesh.clone()
+    };
+    Ok((
+        name.to_owned(),
+        WaveState {
+            unshifted_mesh: cached.mesh.clone(),
+            surface_index: OnceLock::new(),
+            final_mesh,
+            geom_hash: cached.geom_hash,
+            from_cache,
+            sdf_field,
+        },
+    ))
+}
 
-    let mut sdf_info: Option<(Arc<sdf::SdfField>, f64)> = None;
+fn build_unshifted(
+    name: &str,
+    spec: &Spec,
+    plan: &LayoutPlan,
+    done: &BTreeMap<String, WaveState>,
+    frame: PartFrame,
+    sdf_info: &mut Option<(Arc<sdf::SdfField>, f64)>,
+) -> R<RawMesh> {
+    let part = &spec.parts[name];
+    let lp = &plan.parts[name];
     let unshifted_raw = match &part.shape {
         ShapeSpec::Socket => RawMesh::default(),
         ShapeSpec::Skin {
@@ -269,7 +304,7 @@ fn realize_single_part(
                 Some(mt) => sdf::simplify_raw_mesh(raw, mt),
                 None => raw,
             };
-            sdf_info = Some((Arc::new(field), 0.0));
+            *sdf_info = Some((Arc::new(field), 0.0));
             finalize_part_mesh(
                 raw,
                 &part.finish,
@@ -300,8 +335,9 @@ fn realize_single_part(
             let eff_voxel = match *max_tris {
                 Some(mt) if mt > 0 => {
                     let h_span = (y_to - y_from).abs().max(0.1);
-                    let est_v = (h_span / (mt as f64 / 120.0).sqrt()).clamp(*voxel, 0.022);
-                    est_v
+                    (h_span / (mt as f64 / 120.0).sqrt())
+                        .max(*voxel)
+                        .min((*thickness / 2.25).max(*voxel))
                 }
                 _ => *voxel,
             };
@@ -318,7 +354,7 @@ fn realize_single_part(
                 plan,
                 eff_voxel,
             )?;
-            sdf_info = Some((branch_f, new_outer));
+            *sdf_info = Some((branch_f, new_outer));
             finalize_part_mesh(
                 raw,
                 &part.finish,
@@ -377,32 +413,7 @@ fn realize_single_part(
         }
     };
 
-    let unshifted_arc = Arc::new(unshifted_raw);
-    let final_arc = if plan.world_shift.len() > 0.0 {
-        Arc::new(shift_mesh(&unshifted_arc, plan.world_shift))
-    } else {
-        unshifted_arc.clone()
-    };
-    let geom_hash = cache::mesh_geom_hash(&final_arc);
-    cache::insert(
-        key,
-        CachedPart {
-            mesh: final_arc.clone(),
-            geom_hash,
-        },
-    );
-
-    Ok((
-        name.to_owned(),
-        WaveState {
-            unshifted_mesh: unshifted_arc,
-            surface_index: OnceLock::new(),
-            final_mesh: final_arc,
-            geom_hash,
-            from_cache: false,
-            sdf_field: sdf_info,
-        },
-    ))
+    Ok(unshifted_raw)
 }
 
 fn preview_path_from_job(job: &J) -> Option<&str> {
@@ -664,7 +675,7 @@ fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &
         let _ = std::fs::remove_file(&raw_tmp);
         let _ = std::fs::remove_file(&baked_tmp);
         std::fs::copy(out_p, &raw_tmp)?;
-        let wear_size = job["wear_size"].opt_f(512.0)?.round().clamp(128.0, 2048.0);
+        let wear_size = job["wear_size"].opt_f(512.0)?.round().max(128.0);
         let ew_obj = if matches!(job["edge_wear"], J::Obj(_)) {
             job["edge_wear"].clone()
         } else {
@@ -684,7 +695,7 @@ fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &
             ),
             ("edge_wear", ew_obj),
         ]);
-        let bake_res = crate::bake::execute(&bake_job, &loader);
+        let bake_res = crate::bake::execute(&bake_job, loader);
         let _ = std::fs::remove_file(&raw_tmp);
         bake_res?;
         crate::system::publish_replace(&baked_tmp, out_p)?;
@@ -730,7 +741,7 @@ fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &
         if job["shot_camera"] != J::Null {
             shot_job["camera"] = job["shot_camera"].clone();
         }
-        let sres = crate::shot::execute(&shot_job, &loader);
+        let sres = crate::shot::execute(&shot_job, loader);
         if let Some(tmp) = target_shot {
             if sres.is_err() {
                 let _ = std::fs::remove_file(&tmp);
@@ -829,6 +840,51 @@ pub fn execute(job: &J) -> R<J> {
     }
     apply_optional_wear_and_shot(job, &sp.output, overwrite, &mut rep)?;
     Ok(rep)
+}
+
+/// Drops the per-part entries of a make-model result (script or spec path) that nothing flags,
+/// leaving `parts_omitted`. Parts named by alerts or diagnostics, and unrealized non-socket parts,
+/// stay under `parts`; every other field is untouched.
+pub(crate) fn summarize_parts(report: &mut J) {
+    let mut keep = std::collections::BTreeSet::new();
+    let mut names = |j: &J| match j {
+        J::Arr(a) => keep.extend(a.iter().filter_map(|n| n.s().ok().map(str::to_owned))),
+        J::Obj(o) => keep.extend(o.keys().cloned()),
+        _ => {}
+    };
+    for k in [
+        "open_edge_parts",
+        "non_manifold_parts",
+        "completely_buried",
+        "edge_checks_over_budget",
+    ] {
+        names(&report["alerts"][k]);
+    }
+    for k in ["completely_buried", "front_hidden"] {
+        names(&report["diagnostics"][k]);
+    }
+    if let J::Obj(facts) = &report["diagnostics"]["mesh_facts"] {
+        for (name, f) in facts {
+            let bad = |k: &str| matches!(f[k], J::Num(n) if n > 0.0);
+            if bad("open_edges") || bad("non_manifold_edges") {
+                keep.insert(name.clone());
+            }
+        }
+    }
+    let J::Obj(root) = report else { return };
+    let Some(J::Obj(parts)) = root.get_mut("parts") else {
+        return;
+    };
+    let before = parts.len();
+    parts
+        .retain(|name, p| keep.contains(name) || (p["tris"] == J::Num(0.0) && p["pos"] == J::Null));
+    let (left, omitted) = (parts.len(), before - parts.len());
+    if left == 0 {
+        root.remove("parts");
+    }
+    if omitted > 0 {
+        root.insert("parts_omitted".to_owned(), J::Num(omitted as f64));
+    }
 }
 
 /// Compact signatures for the .mm builtins. A heading groups aliases or related calls.
@@ -1052,12 +1108,19 @@ pub fn cli(args: &[String]) -> R<()> {
             let mut size: f64 = 768.0;
             let mut dry_run = false;
             let mut overwrite = false;
+            let mut summary: Option<String> = None;
             let mut flags = args[1..].iter();
             while let Some(flag) = flags.next() {
                 let mut value = || crate::cli::option_value(flag, flags.next());
                 match flag.as_str() {
                     "-o" | "--out" | "--output" => {
                         out = Some(value()?.clone());
+                    }
+                    "--summary" => {
+                        if summary.is_some() {
+                            return crate::fail("make-model eval: --summary given more than once");
+                        }
+                        summary = Some(value()?.clone());
                     }
                     "--surface" => {
                         surface = Some(std::path::Path::new(value()?));
@@ -1162,14 +1225,24 @@ pub fn cli(args: &[String]) -> R<()> {
             }
             if let Some(base) = surface {
                 let source = base.canonicalize()?;
-                for path in [&out, &preview, &shot, &ref_diff].into_iter().flatten() {
+                for path in [&out, &preview, &shot, &ref_diff, &summary]
+                    .into_iter()
+                    .flatten()
+                {
                     if std::fs::canonicalize(path).is_ok_and(|p| p == source) {
                         return crate::fail("make-model cannot overwrite the reference surface");
                     }
                 }
             }
             check_outputs(&job)?;
-            let rep = execute_script_job(&job, surface, images_only)?;
+            let report = summary
+                .filter(|_| !dry_run)
+                .map(|p| crate::Output::new(std::path::Path::new(&p)))
+                .transpose()?;
+            let mut rep = execute_script_job(&job, surface, images_only)?;
+            if let Some(file) = report {
+                crate::cli::summarize(&mut rep, file, "make-model")?;
+            }
             println!("{}", rep.dump());
             Ok(())
         }

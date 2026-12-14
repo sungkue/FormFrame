@@ -329,6 +329,23 @@ fn eval_prims_f32(
     d
 }
 
+pub(in crate::modeler) fn grid_dims(size: V, voxel: f64) -> Result<([usize; 3], usize), String> {
+    if !voxel.is_finite() || voxel <= 0. || size.a().iter().any(|s| !s.is_finite() || *s < 0.) {
+        return Err("SDF needs finite bounds and a positive voxel size".into());
+    }
+    let dims = size
+        .a()
+        .map(|s| ((s / voxel).ceil() as usize).saturating_add(1));
+    let count = dims.into_iter().fold(1usize, usize::saturating_mul);
+    // One f32 scalar and u32 cell index per site, plus the same space for surface scratch.
+    if count > crate::system::mem_budget_bytes() / 16 || count > u32::MAX as usize {
+        return Err(format!(
+            "SDF grid {dims:?} exceeds the working-memory or index budget. Increase voxel size or raise --mem-mb"
+        ));
+    }
+    Ok((dims, count))
+}
+
 fn eval_grid_and_extract<F, G>(
     bb: Aabb,
     voxel: f64,
@@ -348,23 +365,8 @@ where
         );
     }
     let size = bb.size();
-    let dims = [
-        (size.0 / voxel).ceil() as usize + 1,
-        (size.1 / voxel).ceil() as usize + 1,
-        (size.2 / voxel).ceil() as usize + 1,
-    ];
-    let [nx, ny, nz] = dims;
-    let Some(count) = nx
-        .checked_mul(ny)
-        .and_then(|n| n.checked_mul(nz))
-        .filter(|&n| n <= 64_000_000)
-    else {
-        return crate::fail_hint(
-            "SDF grid exceeds 64M voxels",
-            "Increase 'voxel' size (e.g. \"5mm\" or \"8mm\").",
-        );
-    };
-
+    let (dims, count) = grid_dims(size, voxel)?;
+    let [nx, ny, _] = dims;
     let far_pos = (voxel * 4.0) as f32;
     let mut phi = vec![far_pos; count];
     let prims = field.prims.as_slice();
@@ -732,6 +734,15 @@ pub fn build_shell(
 mod tests {
     use super::*;
     use crate::modeler::types::{BoneJoint, Dir, LayoutSkeleton};
+
+    #[test]
+    fn grid_covers_long_axes_and_checks_overflow_before_allocating() {
+        let (dims, count) = grid_dims(V(200., 4., 4.), 1.).unwrap();
+        assert_eq!(dims, [201, 5, 5]);
+        assert_eq!(count, 201 * 25);
+        assert!(grid_dims(V(1., 1., 1.), 1e-100).is_err());
+        assert!(grid_dims(V(1., 1., 1.), 0.).is_err());
+    }
 
     #[test]
     fn full_body_five_mm_timing_and_shell_with_slit() {

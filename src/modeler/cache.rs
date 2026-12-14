@@ -1,10 +1,9 @@
 use super::types::{ENGINE_VER, PartFrame, RawMesh};
-use crate::V;
 use crate::gpu::resident_cache::{
     fingerprint, fingerprint_f32s, fingerprint_u32s, fingerprint_u64s,
 };
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use crate::{R, V, bake_cache::BakeCache};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct CachedPart {
@@ -12,9 +11,7 @@ pub struct CachedPart {
     pub geom_hash: u64,
 }
 
-const CAPACITY: usize = 256;
-// The daemon keeps this static alive for its whole life; skin bodies run to tens of MB each.
-const BUDGET_BYTES: usize = 512 << 20;
+static STORE: BakeCache<u64, CachedPart> = BakeCache::new();
 
 /// Key = part JSON signature + resolved frame + pivot shift + realized upstream geometry + engine version.
 pub fn part_cache_key(
@@ -55,67 +52,41 @@ pub fn mesh_geom_hash(mesh: &RawMesh) -> u64 {
 }
 
 fn footprint(m: &RawMesh) -> usize {
-    (m.pos.len() + m.nrm.len()) * size_of::<V>() + m.uv.len() * 8 + m.tris.len() * 12
+    size_of::<RawMesh>()
+        + 2 * size_of::<usize>()
+        + (m.pos.capacity() + m.nrm.capacity()) * size_of::<V>()
+        + m.uv.capacity() * size_of::<[f32; 2]>()
+        + m.tris.capacity() * size_of::<[u32; 3]>()
 }
 
-/// Least recently used entry at the front; capacity is bounded at 256 parts.
-struct LruStore {
-    entries: VecDeque<(u64, CachedPart)>,
-    capacity: usize,
-    budget: usize,
+pub(crate) fn usage() -> crate::system::CacheUsage {
+    STORE.usage()
 }
 
-impl LruStore {
-    const fn new(capacity: usize, budget: usize) -> Self {
-        Self {
-            entries: VecDeque::new(),
-            capacity,
-            budget,
-        }
-    }
-    fn get(&mut self, key: u64) -> Option<CachedPart> {
-        let i = self.entries.iter().position(|(k, _)| *k == key)?;
-        let entry = self.entries.remove(i)?;
-        let val = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(val)
-    }
-    fn insert(&mut self, key: u64, val: CachedPart) {
-        let size = footprint(&val.mesh);
-        self.entries.retain(|(k, _)| *k != key);
-        if size > self.budget {
-            return;
-        }
-        let mut used: usize = self.entries.iter().map(|(_, v)| footprint(&v.mesh)).sum();
-        while self.entries.len() >= self.capacity || used + size > self.budget {
-            let Some((_, old)) = self.entries.pop_front() else {
-                break;
-            };
-            used -= footprint(&old.mesh);
-        }
-        self.entries.push_back((key, val));
-    }
-}
-
-static STORE: Mutex<LruStore> = Mutex::new(LruStore::new(CAPACITY, BUDGET_BYTES));
-
-fn store() -> std::sync::MutexGuard<'static, LruStore> {
-    STORE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-pub fn get(key: u64) -> Option<CachedPart> {
-    store().get(key)
-}
-
-pub fn insert(key: u64, val: CachedPart) {
-    store().insert(key, val)
+pub(super) fn get_or_build(
+    key: u64,
+    build: impl FnOnce() -> R<RawMesh>,
+) -> R<(Arc<CachedPart>, bool)> {
+    let (part, hit) = STORE.get_or_bake(
+        key,
+        crate::system::cache_budget().shared,
+        || {
+            let mesh = Arc::new(build()?);
+            Ok(CachedPart {
+                geom_hash: mesh_geom_hash(&mesh),
+                mesh,
+            })
+        },
+        |_, part| footprint(&part.mesh),
+    )?;
+    crate::system::cache_event(if hit { "part_hit" } else { "part_miss" });
+    Ok((part, hit))
 }
 
 pub fn clear_for_test() {
-    store().entries.clear()
+    STORE.clear()
 }
 
-// Tests use private stores: other modeler tests share the global one in the same process.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,46 +106,47 @@ mod tests {
     }
 
     #[test]
-    fn lru_hits_misses_and_evicts_least_recently_used() {
-        let mut s = LruStore::new(3, usize::MAX);
-        for k in 1..=3 {
-            s.insert(k, part(k as usize));
+    fn meshes_use_shared_space_beyond_the_former_part_count() -> R<()> {
+        let limit = crate::system::cache_budget().shared;
+        if limit < 1 << 20 {
+            return Ok(());
         }
-        assert!(s.get(9).is_none(), "unknown key misses");
-        assert_eq!(
-            s.get(1).unwrap().geom_hash,
-            part(1).geom_hash,
-            "hit returns the stored part"
-        );
-        s.insert(4, part(4)); // 1 was just used, so 2 is the oldest
-        assert!(s.get(2).is_none(), "least recently used entry evicted");
-        for k in [1, 3, 4] {
-            assert!(s.get(k).is_some(), "key {k} kept");
+        let parts = BakeCache::new();
+        for k in 0..257 {
+            parts.get_or_bake(k, limit, || Ok(part(k)), |_, v| footprint(&v.mesh))?;
         }
-        s.insert(3, part(30));
-        assert_eq!(
-            s.entries.len(),
-            3,
-            "re-insert replaces instead of duplicating"
-        );
-        assert_eq!(s.get(3).unwrap().geom_hash, part(30).geom_hash);
+        let (p, hit) = parts.get_or_bake(0, limit, || crate::fail("part rebuilt"), |_, _| 0)?;
+        assert!(hit);
+        assert_eq!(p.geom_hash, part(0).geom_hash);
+        assert_eq!(parts.usage().entries, 257);
+        assert!(parts.usage().bytes <= limit);
+        Ok(())
     }
 
     #[test]
-    fn lru_respects_byte_budget() {
-        let one = footprint(&part(0).mesh);
-        let mut s = LruStore::new(256, 2 * one);
-        for k in 1..=3 {
-            s.insert(k, part(k as usize));
+    fn skin_hit_requires_the_same_skeleton_pose() -> R<()> {
+        use super::super::{layout, realize_single_part, spec};
+        let mut job = crate::parse(
+            br#"{
+            "dry_run":true, "units":{"H":"1.72m"}, "skeleton":{"pose":"a_pose"},
+            "parts":{"body":{"skin":{"voxel":"3cm"}}}
+        }"#,
+        )?;
+        let realize = |j: &crate::J| {
+            let spec = spec::parse_spec(j)?;
+            let plan = layout::compute_layout(&spec)?;
+            realize_single_part("body", &spec, &plan, &Default::default())
+        };
+        let (_, first) = realize(&job)?;
+        let (_, again) = realize(&job)?;
+        assert_eq!(first.geom_hash, again.geom_hash);
+        if crate::system::cache_budget().shared >= 8 << 20 {
+            assert!(again.from_cache);
         }
-        assert!(s.get(1).is_none(), "oldest evicted once the budget is full");
-        assert!(s.get(2).is_some() && s.get(3).is_some());
-        let mut tiny = LruStore::new(256, one - 1);
-        tiny.insert(1, part(1));
-        assert!(
-            tiny.get(1).is_none(),
-            "a part larger than the whole budget is not kept"
-        );
+        job["skeleton"]["pose"] = crate::st("t_pose");
+        let (_, changed) = realize(&job)?;
+        assert_ne!(first.geom_hash, changed.geom_hash);
+        Ok(())
     }
 
     #[test]

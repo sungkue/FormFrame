@@ -18,7 +18,7 @@ use crate::{
 use std::{
     any::Any,
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -161,6 +161,11 @@ pub struct CustomOpSpec {
 /// 1. Registers an additional top-level operation (`op`) + its JSON schema into discovery & CLI.
 pub trait CustomOpHandler: Send + Sync {
     fn spec(&self) -> CustomOpSpec;
+
+    /// Optional quality and speed patches, each replacing only the returned job fields.
+    fn recommendations(&self, _job: &J) -> Option<(J, J)> {
+        None
+    }
     fn resolve(&self, _job: &mut J, _dir: &Path) -> R<()> {
         Ok(())
     }
@@ -176,9 +181,7 @@ pub trait CustomOpHandler: Send + Sync {
     }
 }
 
-/// 2. Expands a shot field into core scene fields (`terrain`, `instances`, `actors`, materials)
-/// before any frame is evaluated: procedural outdoor terrain, instanced ecosystems,
-/// procedural PBR looks and multi-actor crowd trajectories.
+/// 2. Expands a shot field into core scene fields (`terrain`, `instances`, `actors`, materials) before any frame is evaluated.
 pub trait SceneSynthesisHook: Send + Sync {
     fn name(&self) -> &str;
     fn shot_field(&self) -> &str;
@@ -495,8 +498,11 @@ pub trait CliHook: Send + Sync {
     fn handle_cli(&self, args: &[String]) -> Option<R<()>>;
 }
 
+pub(crate) type BatchGuard = fn(&J, Option<&J>) -> R<Vec<String>>;
+
 #[derive(Default)]
 pub struct ExtensionRegistry {
+    pub(crate) batch_guard: Option<BatchGuard>,
     ops: Vec<Arc<dyn CustomOpHandler>>,
     scenes: Vec<Arc<dyn SceneSynthesisHook>>,
     physics: Vec<Arc<dyn PhysicsStepHook>>,
@@ -504,12 +510,23 @@ pub struct ExtensionRegistry {
     gates: Vec<Arc<dyn GateScoreHook>>,
     clis: Vec<Arc<dyn CliHook>>,
     /// [`job_schema`] of this registry, built on first use.
-    schema: OnceLock<Arc<J>>,
+    schema: OnceLock<RegisteredSchema>,
+}
+
+struct RegisteredSchema {
+    job: Arc<J>,
+    results: BTreeMap<&'static str, bool>,
 }
 
 impl ExtensionRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// With no result, return extra input files for the step digest. With a cached
+    /// result, verify the current caller may reuse it, returning an error on denial.
+    pub fn register_batch_guard(&mut self, guard: BatchGuard) -> &mut Self {
+        self.batch_guard = Some(guard);
+        self
     }
     pub fn register_op<T: CustomOpHandler + 'static>(&mut self, h: T) -> &mut Self {
         self.ops.push(Arc::new(h));
@@ -604,22 +621,31 @@ pub fn with_test_registry<T>(reg: ExtensionRegistry, f: impl FnOnce() -> T) -> T
 /// all read this one schema: the core schema, plus [`merge_schema`] of the registry when there is one.
 pub fn job_schema() -> Arc<J> {
     match current() {
-        Some(reg) => reg
-            .schema
-            .get_or_init(|| Arc::new(merge_schema(&reg)))
-            .clone(),
+        Some(reg) => reg.schema.get_or_init(|| merge_schema(&reg)).job.clone(),
         None => crate::discovery::core_schema().clone(),
     }
+}
+
+// None for a built-in op, Some(false) for an override with no published result.
+pub(crate) fn extension_has_result(op: &str) -> Option<bool> {
+    let reg = current()?;
+    reg.schema
+        .get_or_init(|| merge_schema(&reg))
+        .results
+        .get(op)
+        .copied()
 }
 
 /// The core schema plus each extension op as `$defs/op_<op>` (and `result_<op>`, a `oneOf` entry)
 /// with its own `$defs` hoisted as `<op>.<name>` so they never meet a core def and the `dry_run` key
 /// the server plans for every op, then each extension shot field on the core ops whose
 /// [`HookFields`] take it (an existing core field keeps its schema).
-fn merge_schema(reg: &ExtensionRegistry) -> J {
+fn merge_schema(reg: &ExtensionRegistry) -> RegisteredSchema {
     let mut s = crate::discovery::schema().clone();
+    let mut results = BTreeMap::new();
     for spec in reg.op_specs() {
         let op = spec.op;
+        results.insert(op, spec.result_schema.is_some());
         let (mut def, mut result) = (spec.schema, spec.result_schema);
         let own = match &mut def {
             J::Obj(m) => {
@@ -670,7 +696,7 @@ fn merge_schema(reg: &ExtensionRegistry) -> J {
             HookFields::All => [&physics[..], &scene[..], &render[..]].concat(),
         };
         // an extension op of the same name replaced this def above
-        if reg.find_op(d.name).is_some() {
+        if results.contains_key(d.name) {
             continue;
         }
         if let J::Obj(props) = &mut s["$defs"][format!("op_{}", d.name).as_str()]["properties"] {
@@ -681,7 +707,10 @@ fn merge_schema(reg: &ExtensionRegistry) -> J {
             }
         }
     }
-    s
+    RegisteredSchema {
+        job: Arc::new(s),
+        results,
+    }
 }
 
 /// What extension shot field `f` takes: the object of the registered op named `f` or of the add-in
@@ -769,10 +798,13 @@ pub(crate) fn merge_fragment(result: &mut J, source: &str, fragment: J) -> R<()>
             (_, slot @ J::Null, v) => *slot = v,
             (_, J::Obj(dst), J::Obj(src)) => {
                 for (sk, sv) in src {
-                    if dst.contains_key(&sk) {
-                        clashes.push(format!("{k}.{sk}"));
-                    } else {
-                        dst.insert(sk, sv);
+                    match dst.entry(sk) {
+                        std::collections::btree_map::Entry::Occupied(entry) => {
+                            clashes.push(format!("{k}.{}", entry.key()));
+                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(sv);
+                        }
                     }
                 }
             }

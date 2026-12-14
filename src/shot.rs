@@ -12,6 +12,8 @@ use crate::{
 mod camera;
 pub(crate) mod camera_moves;
 mod coupled;
+pub(crate) mod direct;
+pub(crate) mod facts;
 mod frame_probe;
 mod frames;
 mod meter;
@@ -22,6 +24,7 @@ mod scene;
 mod screen_fx;
 mod sensors;
 mod simulate;
+mod skin;
 mod views;
 mod world;
 use camera::camera;
@@ -29,11 +32,13 @@ pub use camera::tracks_only;
 pub(crate) use camera::{SubjectFrame, evaluate_camera, shot_size_fields, track_vec};
 use output_plan::OutputPlan;
 use renderer::Renderer;
-pub(crate) use report::estimate as estimate_cost;
+pub(crate) use report::{estimate as estimate_cost, recommendations, summarize_shot};
 use scene::Scene;
 pub(crate) use sensors::{sheet_path, sig};
 use simulate::Vfx;
+use skin::Skin;
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -138,7 +143,45 @@ struct Actor {
     shell_meta: Option<crate::shell::ShellAssetMeta>,
     shell_states: Vec<crate::shell::ShellFrameState>,
     fp_hide_mesh: Vec<bool>,
-    fp_filtered_tris: Vec<Option<Vec<[usize; 3]>>>,
+    fp_filtered_tris: camera::FilteredTriangles,
+}
+impl Actor {
+    // The snapshot index is relative to the shot, even when the actor clock is held.
+    fn apply_snapshot(
+        &self,
+        i: usize,
+        world: &mut crate::model::World,
+        place: M,
+    ) -> Option<&crate::physics::State> {
+        let state = self.snapshots.get(i)?;
+        self.physics.pose(state, world, place);
+        Some(state)
+    }
+
+    // Only the actor's own meshes use the rig's visibility and cloth state.
+    fn drawn_mesh(
+        &self,
+        mid: usize,
+        key_frame: f64,
+        world: &crate::model::World,
+        place: M,
+        state: Option<&crate::physics::State>,
+        normal: impl Fn(V) -> V,
+    ) -> R<Option<(crate::material::FrameMatMod, Skin)>> {
+        if self.fp_hide_mesh.get(mid).copied() == Some(true) {
+            return Ok(None);
+        }
+        let mat_mod = self.mat_keys.evaluate(mid, key_frame);
+        if !mat_mod.visible {
+            return Ok(None);
+        }
+        let mut skin = Skin::placed(&self.model, mid, world, place, normal)?;
+        if let Some(state) = state {
+            self.physics
+                .cloth(state, mid, world, place, &mut skin.positions);
+        }
+        Ok(Some((mat_mod, skin)))
+    }
 }
 fn interp_vcol(mesh: &crate::model::Mesh, tri: [usize; 3], bar: V) -> [f32; 4] {
     if mesh.colors.len() != mesh.verts.len() {
@@ -410,12 +453,8 @@ impl Frame {
         let w_f = view.w as f64;
         let h_f = view.h as f64;
 
-        for tri_idx in indices.chunks_exact(3) {
-            let vtx = [
-                verts[tri_idx[0] as usize],
-                verts[tri_idx[1] as usize],
-                verts[tri_idx[2] as usize],
-            ];
+        for tri_idx in indices.as_chunks::<3>().0 {
+            let vtx = tri_idx.map(|i| verts[i as usize]);
             let corners =
                 vtx.map(|v| view.space(V(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))));
             let uvs = vtx.map(|v| V(f64::from(v[3]), f64::from(v[4]), 0.0));
@@ -521,8 +560,7 @@ impl Frame {
                         };
                         let alpha = crate::fluid2d::eval_wash_alpha(
                             gas_r,
-                            wp.0,
-                            wp.2,
+                            [wp.0, wp.2],
                             cfg.wash_steps,
                             cfg.opacity,
                             cfg.standing_clear,
@@ -1270,16 +1308,16 @@ impl Frame {
         start: usize,
         fps: f64,
         clock: &crate::vfx::Clock,
-    ) {
+    ) -> R<()> {
         if effects.ghost_trails.is_empty()
             || (self.hdr.is_empty() && !self.images.iter().any(|(n, _)| n == "rgb"))
         {
-            return;
+            return Ok(());
         }
         let w = view.w;
         let h = view.h;
         if w == 0 || h == 0 {
-            return;
+            return Ok(());
         }
         let mut ghost_z = vec![0.0_f32; w * h];
         let mut ghost_rim = vec![0u8; w * h];
@@ -1319,8 +1357,10 @@ impl Frame {
                             continue;
                         }
                     }
-                    let mut positions: Vec<V> =
-                        mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
+                    let Skin {
+                        mut positions,
+                        normals: norms,
+                    } = Skin::placed(&actor.model, mid, &world, place, |n| view.normal(n))?;
                     if gf >= start
                         && let Some(state) = actor.snapshots.get(gf - start)
                     {
@@ -1328,11 +1368,6 @@ impl Frame {
                             .physics
                             .cloth(state, mid, &world, place, &mut positions);
                     }
-                    let norms: Vec<V> = mesh
-                        .skin_normals(&world)
-                        .into_iter()
-                        .map(|n| view.normal(place.normal(n)))
-                        .collect();
                     let cam: Vec<V> = positions.iter().map(|&p| view.space(p)).collect();
                     let winding = place.winding() * mesh.winding(&world);
 
@@ -1499,6 +1534,7 @@ impl Frame {
                 }
             }
         }
+        Ok(())
     }
 
     fn apply_impact_frames(
@@ -2103,6 +2139,7 @@ impl Frame {
         radius: f64,
         film: &Film,
         shadow: Option<&Shadow>,
+        optical_scene: Option<&crate::material::OpticalScene>,
     ) {
         const STRIP_H: usize = 16;
         let w = view.w;
@@ -2111,24 +2148,6 @@ impl Frame {
             return;
         }
         let num_strips = h.div_ceil(STRIP_H);
-
-        struct ClippedTri {
-            geom_idx: usize,
-            tri_idx: usize,
-            proj: [V; 3],
-            bary_v: [V; 3],
-            face: V,
-            basis: Option<(V, V)>,
-            emitter: bool,
-            alpha_test: bool,
-            front: bool,
-            clipped_near: bool,
-            mask: [u8; 3],
-            xmin: usize,
-            xmax: usize,
-            ymin: usize,
-            ymax: usize,
-        }
 
         #[derive(Clone, Copy)]
         struct VisHit {
@@ -2157,10 +2176,11 @@ impl Frame {
             let paint = g.paint;
             let mid = g.mid;
             let camera: Vec<_> = verts.iter().map(|&p| view.space(p)).collect();
+            let refracting = paint.is_some_and(|m| m.optics(mid).is_some());
             let emitter =
                 film.occludes() && !self.hdr.is_empty() && paint.is_some_and(|m| m.emits(mid));
             let alpha_test = paint.is_some_and(|m| {
-                m.alpha_test(mid) || g.mat_mod.alpha_cutoff.is_some_and(|c| c > 0.0)
+                refracting || m.alpha_test(mid) || g.mat_mod.alpha_cutoff.is_some_and(|c| c > 0.0)
             });
             let id = (1 + g.offset + g.mesh.node).wrapping_mul(0x9e3779);
             let mask = [0, 8, 16].map(|s| (id >> s) as u8);
@@ -2208,7 +2228,9 @@ impl Frame {
                     let proj = clip.map(|v| view.project(v.p));
                     let [pa, pb, pc] = proj;
                     let area = edge(pb - pa, pc - pa);
-                    if area.abs() < 1e-10 || (!g.mesh.double_sided && area * g.winding >= 0.) {
+                    if area.abs() < 1e-10
+                        || (!refracting && !g.mesh.double_sided && area * g.winding >= 0.)
+                    {
                         continue;
                     }
                     let (xmin, xmax) = (
@@ -2477,6 +2499,10 @@ impl Frame {
                                 vcol[2] *= t[2];
                             }
                             if !m.opaque_eval(g.mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front)
+                                || (m.optics(g.mid).is_some()
+                                    && m.surface_alpha_eval(
+                                        g.mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front,
+                                    ) == 0.)
                             {
                                 continue;
                             }
@@ -2524,13 +2550,15 @@ impl Frame {
                 }
                 let rgb = if film.pbr {
                     let mut eb = 0.0;
+                    let mut coverage = 1.;
                     let mut surface = if let Some(m) = paint {
-                        let Some((s, _, edge_b)) =
+                        let Some((s, alpha, edge_b)) =
                             m.surface_eval(mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front)
                         else {
                             continue;
                         };
                         eb = edge_b;
+                        coverage = alpha;
                         s
                     } else {
                         let mut s = Surface::clay();
@@ -2579,18 +2607,50 @@ impl Frame {
                         m.finalize_surface(mid, &g.mat_mod, vcol, eb, &mut surface);
                     }
                     if let (Some(env), Some(hdr)) = (env_ref, sw.hdr.as_deref_mut()) {
-                        hdr[li] = surface.shade(
-                            p,
-                            wn,
-                            eye,
-                            key,
-                            shadow.map_or(1., |s| s.visibility(p, wn)),
-                            style,
-                            view.lights,
-                            local_ref,
-                            local_shadows_ref,
-                            env,
-                        );
+                        let shade = |surface: &Surface| {
+                            surface.shade(
+                                p,
+                                wn,
+                                eye,
+                                key,
+                                shadow.map_or(1., |s| s.visibility(p, wn)),
+                                style,
+                                view.lights,
+                                local_ref,
+                                local_shadows_ref,
+                                env,
+                            )
+                        };
+                        hdr[li] = if let Some(scene) = optical_scene
+                            && let Some(o) = paint.and_then(|m| m.optics(mid))
+                        {
+                            // Unit reflectance reuses the PBR light + environment calculation.
+                            // The optical interface applies its own Fresnel weighting per channel.
+                            let mut mirror = Surface::clay();
+                            mirror.base = [0.; 3];
+                            mirror.rough = surface.rough;
+                            mirror.dielectric = 1.;
+                            mirror.ao = surface.ao;
+                            mirror.glint_cap = surface.glint_cap;
+                            let color = scene.shade(
+                                o,
+                                crate::material::OpticalHit {
+                                    origin: sw.y0 * w + li,
+                                    entering: ct.front,
+                                    p,
+                                    n: wn,
+                                    surface: &surface,
+                                    reflected: shade(&mirror),
+                                    coverage,
+                                },
+                            );
+                            surface.base = [0.; 3];
+                            surface.metal = 0.;
+                            surface.dielectric = ((o.ior - 1.) / (o.ior + 1.)).powi(2);
+                            color
+                        } else {
+                            shade(&surface)
+                        };
                     }
                     let avg_base = (surface.base[0] + surface.base[1] + surface.base[2]) / 3.0;
                     let f0 = surface.dielectric + (avg_base - surface.dielectric) * surface.metal;
@@ -2853,6 +2913,24 @@ impl Frame {
         }
     }
 }
+struct ClippedTri {
+    geom_idx: usize,
+    tri_idx: usize,
+    proj: [V; 3],
+    bary_v: [V; 3],
+    face: V,
+    basis: Option<(V, V)>,
+    emitter: bool,
+    alpha_test: bool,
+    front: bool,
+    clipped_near: bool,
+    mask: [u8; 3],
+    xmin: usize,
+    xmax: usize,
+    ymin: usize,
+    ymax: usize,
+}
+
 struct Geometry<'a> {
     mesh: &'a crate::model::Mesh,
     filtered_tris: Option<&'a [[usize; 3]]>,
@@ -2926,7 +3004,10 @@ fn draw(
         let run_task = |task: ShadowTask<'_>| match task {
             ShadowTask::Dir(map) => {
                 for g in geometry {
-                    if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
+                    if g.paint
+                        .is_some_and(|p| p.is_blend(g.mid) || p.optics(g.mid).is_some())
+                        || g.mat_mod.opacity < 1.0
+                    {
                         continue;
                     }
                     map.caster(&g.positions, g.tris(), g.paint, g.mid);
@@ -2934,8 +3015,9 @@ fn draw(
             }
             ShadowTask::Local(face) => {
                 for g in geometry {
-                    if g.paint.is_some_and(|p| p.is_blend(g.mid) || p.emits(g.mid))
-                        || g.mat_mod.opacity < 1.0
+                    if g.paint.is_some_and(|p| {
+                        p.is_blend(g.mid) || p.emits(g.mid) || p.optics(g.mid).is_some()
+                    }) || g.mat_mod.opacity < 1.0
                     {
                         continue;
                     }
@@ -3004,10 +3086,15 @@ fn draw(
     }
 
     let mut opaque_indices = Vec::with_capacity(geometry.len());
+    let mut glass_indices = Vec::new();
     let mut blended = Vec::new();
     let mut blended_camera: Vec<Option<Vec<V>>> = vec![None; geometry.len()];
     for (index, g) in geometry.iter().enumerate() {
-        if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
+        if g.paint.is_some_and(|p| p.optics(g.mid).is_some()) {
+            if g.mat_mod.opacity > 0. {
+                glass_indices.push(index);
+            }
+        } else if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
             let depth_bias_m = g.paint.map_or(0.0, |p| p.depth_bias_m(g.mid));
             let cam_verts: Vec<V> = g
                 .positions
@@ -3036,7 +3123,26 @@ fn draw(
         radius,
         film,
         shadows.as_ref(),
+        None,
     );
+    if !glass_indices.is_empty() {
+        let scene = (!frame.hdr.is_empty()).then(|| crate::material::OpticalScene {
+            hdr: frame.hdr.clone(),
+            depth: frame.z.clone(),
+            view,
+        });
+        frame.draw_opaque_parallel(
+            geometry,
+            &glass_indices,
+            view,
+            style,
+            ground,
+            radius,
+            film,
+            shadows.as_ref(),
+            scene.as_ref(),
+        );
+    }
 
     blended.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     for (i, (_, index, k)) in blended.into_iter().enumerate() {
@@ -3163,8 +3269,7 @@ pub(crate) fn view_from_camera_spec(
     m: &Model,
     world: &crate::model::World,
     cam_spec: &J,
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     view_name: &str,
     lo: V,
     hi: V,
@@ -3315,9 +3420,14 @@ fn path(out: &Path, name: &str, i: usize) -> R<PathBuf> {
 }
 pub(crate) fn sidecars(j: &J) -> impl Iterator<Item = &str> {
     let sub = &j["ui"]["subtitles"];
-    [&j["probe_json"], &sub["srt_out"], &sub["vtt_out"]]
-        .into_iter()
-        .filter_map(|p| p.s().ok())
+    [
+        &j["probe_json"],
+        &j["facts_out"],
+        &sub["srt_out"],
+        &sub["vtt_out"],
+    ]
+    .into_iter()
+    .filter_map(|p| p.s().ok())
 }
 
 pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
@@ -3352,6 +3462,7 @@ pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
 struct Movie {
     child: Child,
     out: Option<Output>,
+    profile: crate::media::EncodingProfile,
 }
 impl Drop for Movie {
     fn drop(&mut self) {
@@ -3370,6 +3481,7 @@ impl Movie {
         audio_frames: Option<usize>,
         codec: &[&str],
     ) -> R<Self> {
+        let profile = crate::media::EncodingProfile::from_job(j);
         let out = Output::new(p)?;
         let mut cmd = Command::new(crate::media::ffmpeg());
         cmd.args([
@@ -3401,16 +3513,18 @@ impl Movie {
                 "1:a:0",
                 "-af",
                 "apad",
-                "-t",
-                &(frames as f64 / fps).to_string(),
-                "-c:a",
-                "aac",
             ]);
+            if profile == crate::media::EncodingProfile::Legacy {
+                cmd.arg("-shortest");
+            } else {
+                cmd.args(["-t", &(frames as f64 / fps).to_string()]);
+            }
+            cmd.args(profile.aac());
         } else {
             cmd.arg("-an");
         }
         cmd.args(["-filter_threads", "1", "-c:v"]).args(codec);
-        if codec[0] == "libx264" {
+        if profile == crate::media::EncodingProfile::Legacy && codec[0] == "libx264" {
             cmd.args(["-tune", "zerolatency"]);
         }
         let child = cmd
@@ -3421,6 +3535,7 @@ impl Movie {
         let movie = Self {
             child,
             out: Some(out),
+            profile,
         };
         crate::system::track_child(&movie.child, !matches!(codec[0], "libx264" | "mpeg4"))?;
         Ok(movie)
@@ -3430,26 +3545,22 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
     let s = j["size"].opt_u(512)?;
     let w = j["width"].opt_u(s)?;
     let h = j["height"].opt_u(s)?;
-    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
-        return fail(&format!(
-            "shot dimensions out of range: got {w}x{h}; width and height must be 1..=8192"
-        ));
-    }
     crate::render_types::dimensions(w, h)?;
     Ok((w, h))
 }
 type FlightTrack = Arc<crate::dynamics::flight_trajectory::InMemoryFlightTrack>;
-#[allow(clippy::type_complexity)]
+type ActorAnchors = (
+    Vec<Option<crate::ext::WorldTransformFn>>,
+    Vec<Option<FlightTrack>>,
+    Option<f64>,
+);
+
 pub(crate) fn prepare_ext_anchors(
     j: &J,
     specs: &[&J],
     labels: &[String],
     fps: f64,
-) -> R<(
-    Vec<Option<crate::ext::WorldTransformFn>>,
-    Vec<Option<FlightTrack>>,
-    Option<f64>,
-)> {
+) -> R<ActorAnchors> {
     initial_anchors(j, specs, labels, fps, true)
 }
 
@@ -3459,11 +3570,7 @@ fn initial_anchors(
     labels: &[String],
     fps: f64,
     binding: bool,
-) -> R<(
-    Vec<Option<crate::ext::WorldTransformFn>>,
-    Vec<Option<FlightTrack>>,
-    Option<f64>,
-)> {
+) -> R<ActorAnchors> {
     let mut anchored: Vec<Option<crate::ext::WorldTransformFn>> = vec![None; labels.len()];
     let mut flights: Vec<Option<FlightTrack>> = vec![None; labels.len()];
     let mut flight_ms = None;
@@ -3515,19 +3622,29 @@ fn initial_anchors(
     Ok((anchored, flights, flight_ms))
 }
 
-pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
-    let declared = crate::film::Declared::of(j);
-    // what the request wrote decides which `auto` parts are open, not what synthesis or a preset adds
-    let auto = crate::film::auto::AutoSwitch::parse(j)?;
-    let preset_filled = crate::film::auto::preset_filled(j)?;
-    // extension scene synthesis runs before anything reads terrain/instances/actors
-    let synthesized = crate::ext::synthesize_scene(j)?;
-    let j = synthesized.as_ref().unwrap_or(j);
-    let preset = j["look_preset"].clone();
-    let mut j = crate::film::apply_look_preset(j)?;
-    if let Some(stage) = auto.stage {
+fn prepare_look(j: &mut Cow<'_, J>, stage: Option<crate::film::auto::StageKind>) -> R<()> {
+    crate::film::fill_look_preset(j)?;
+    if let Some(stage) = stage {
         crate::film::fill(j.to_mut(), &stage.fields());
     }
+    direct::switches(j);
+    Ok(())
+}
+
+pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
+    let mut j = direct::camera(j)?;
+    let declared = crate::film::Declared::of(&j);
+    // what the request wrote decides which `auto` parts are open, not what synthesis or a preset adds
+    let auto = crate::film::auto::AutoSwitch::parse(&j)?;
+    let preset_filled = crate::film::auto::preset_filled(&j)?;
+    // extension scene synthesis runs before anything reads terrain/instances/actors
+    if let Some(scene) = crate::ext::synthesize_scene(&j)? {
+        j = Cow::Owned(scene);
+    }
+    let preset = j["look_preset"].clone();
+    let fog_distances = crate::film::AerialFogConfig::has_distances(&j["aerial_fog"]);
+    prepare_look(&mut j, auto.stage)?;
+    direct::physical_materials(&mut j)?;
     let j = j.as_ref();
     let expanded = crate::vfx_presets::expand(j, &|p: &Path| load(p))?;
     let (j, vfx_effects) = match &expanded {
@@ -3545,13 +3662,15 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut scene = Scene::load(j, state_in, &load, auto)?;
     let world = World::animate(j, &mut scene, state_in)?;
     let plan = OutputPlan::check(j, &mut scene, &world)?;
+    let vfx = Vfx::simulate(j, &mut scene, &world, &plan, &load)?;
+    let lighting = Lighting::parse(j)?;
     // a dry run (`trajectory_out` or `frames_report` preview) evaluates motion and camera: no GPU, encoder or frames
     let device = if j["dry_run"] == J::Bool(true) {
         None
     } else {
         Some((
-            Renderer::select(j, &scene, &plan)?,
-            plan.codec(j, scene.w, scene.h)?,
+            Renderer::select(j, &mut scene, &plan, &world, &lighting, &vfx)?,
+            plan.codec,
         ))
     };
     let ext = match &device {
@@ -3562,25 +3681,52 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .film
         .settle_background(declared, ext.background.as_deref())?;
     let rig = CameraRig::parse(j, &scene)?;
-    let vfx = Vfx::simulate(j, &mut scene, &world, &plan)?;
     let mut tracks = Tracks::open(j, &scene)?;
     let subject = Subject::rig(j, &mut scene)?;
-    let lighting = Lighting::parse(j)?;
-    let cameras = Views::shoot(
+    let mut cameras = Views::shoot(
         j,
         &scene,
         &world,
-        rig,
+        (rig, subject),
         &lighting,
-        &subject,
         &mut tracks,
         &vfx.effects.kicks,
     )?;
+    direct::thin_lens(
+        j,
+        &scene,
+        &mut cameras,
+        device.as_ref().is_some_and(|(r, _)| r.is_gpu()),
+    )?;
+    // Fit once across the shot, before either renderer starts. A passing
+    // foreground object must not change the haze on the background.
+    if !fog_distances && scene.film.aerial_fog.is_some() {
+        let focus = scene.film.dof().and_then(|(f, _)| f);
+        let (center, _) = scene::bounds_sphere(scene.lo, scene.hi);
+        let half = V::from(scene.hi) - center;
+        let mut depths = Vec::with_capacity(cameras.views.len());
+        let mut ends = Vec::with_capacity(cameras.views.len());
+        for v in &cameras.views {
+            depths.push(focus.unwrap_or(v.focus).max(v.near));
+            // Project the scene box onto the camera axis without the extra
+            // shadow/clip padding used by View::fit_depth.
+            let reach = V(v.back.0.abs(), v.back.1.abs(), v.back.2.abs()).dot(half);
+            ends.push(v.space(center).2 + reach.max(scene.env_far));
+        }
+        if let (Some(near), Some(far), Some(af)) = (
+            crate::timeline::median(depths),
+            crate::timeline::median(ends),
+            scene.film.aerial_fog.as_mut(),
+        ) {
+            af.fit(near, far);
+        }
+    }
     if scene.ui.is_some() {
         let all: Vec<usize> = (0..scene.actors.len()).collect();
         let boxes = sensors::screen_boxes(&scene, &world, &cameras.views, &all)?;
         if let Some(ui) = scene.ui.as_mut() {
             ui.place(world.start..=world.end, &boxes);
+            ui.check_samples()?;
         }
     }
     let ui_report = |m: &crate::ui::UiMeasure, dry: bool| {
@@ -3593,10 +3739,16 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .s()
         .ok()
         .map(|p| world.write_trajectory(p, &scene, &cameras.views))
-        .transpose()?;
+        .transpose()?
+        .flatten();
     let Some((mut renderer, codec)) = device else {
         let wants_report = matches!(j["frames_report"], J::Bool(true) | J::Obj(_));
-        if trajectory.is_none() && !wants_report && j["ui"]["report"] == J::Null {
+        if j["trajectory_out"] == J::Null
+            && !wants_report
+            && j["applied"] != J::Bool(true)
+            && j["ui"]["report"] == J::Null
+            && j["ui"]["measure"]["all"] != J::Bool(true)
+        {
             return fail("a shot dry run evaluates only with trajectory_out or frames_report");
         }
         let frames_report = if wants_report {
@@ -3611,13 +3763,17 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if let Some(file) = trajectory {
             preview["trajectory_out"] = st(&file.path.to_string_lossy());
             file.publish()?;
+        } else if j["trajectory_out"] != J::Null {
+            preview["trajectory_out"] = j["trajectory_out"].clone();
+            preview["trajectory_reused"] = J::Bool(true);
         }
         report::solve_reports(&scene, &world, &mut preview)?;
         if let Some(auto) = report::auto(&scene, &cameras) {
             preview["auto"] = auto;
         }
+        report::applied(j, &scene, &cameras, &mut preview, 1.);
         if let Some(u) = ui_report(&crate::ui::UiMeasure::default(), true) {
-            preview["ui"] = u;
+            preview["ui"] = facts::reply(j, u);
         }
         if let Some(t) = vfx_effects {
             preview["vfx_effects"] = t;
@@ -3631,6 +3787,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if let Some(file) = trajectory {
         track_files.result["trajectory_out"] = st(&file.path.to_string_lossy());
         track_files.sealed.push(file);
+    } else if j["trajectory_out"] != J::Null {
+        track_files.result["trajectory_out"] = j["trajectory_out"].clone();
+        track_files.result["trajectory_reused"] = J::Bool(true);
     }
     if let Some(ui) = &scene.ui {
         track_files.sealed.extend(ui.write_sidecars()?);
@@ -3663,6 +3822,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &world_files.result,
     )?;
     // clip-event rows; the server replaces them with its table when the request named marks
+    report::applied(j, &scene, &cameras, &mut result, rendered.exposure_gain);
     let pairs: Vec<(&Model, &crate::shot_beats::Timeline)> = scene
         .actors
         .iter()
@@ -3673,8 +3833,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if let Some(m) = marks {
         result["marks"] = m;
     }
-    if let Some(u) = ui_report(&rendered.ui.unwrap_or_default(), false) {
-        result["ui"] = u;
+    if let Some(u) = rendered.ui {
+        let key = if scene.ui.is_some() { "ui" } else { "facts" };
+        result[key] = facts::reply(j, u);
     }
     if let Some(t) = vfx_effects {
         result["vfx_effects"] = t;
@@ -3992,6 +4153,7 @@ fn build_gpu_shot_setup(
         .collect();
 
     let gpu_film = crate::gpu::GpuFilmConfig {
+        fog_exp2: film.fog_exp2,
         fog_height: film.fog_height(),
         fog_noise: film.fog_noise(),
         shadow: film.shadow,
@@ -4005,6 +4167,8 @@ fn build_gpu_shot_setup(
         tone: film.tone,
         tone_mode: film.tone_mode() as i32,
         transparent: film.transparent,
+        planar_reflection: film.planar_reflection,
+        hdri: film.hdri.clone(),
         ssr: film.ssr.map(|v| v as f32),
         ssgi: film.ssgi.map(|v| v as f32),
         npr: film.npr,
@@ -4157,46 +4321,46 @@ fn actor_samples_at(
     clock: &crate::vfx::Clock,
     per_mesh: usize,
 ) -> Vec<V> {
-    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(
-        Vec::new,
-        |(m, world, place, hidden)| {
-            let mut points = Vec::new();
-            for (mid, mesh) in m.meshes.iter().enumerate() {
-                if mesh.verts.is_empty() || hidden.get(mid).copied() == Some(true) {
-                    continue;
-                }
-                let stride = (mesh.verts.len() / per_mesh).max(1);
-                points.extend(
-                    mesh.skin_samples(&world, stride)
-                        .into_iter()
-                        .map(|p| place.pt(p)),
-                );
+    let (place, drawn) = actor_drawn_at(a, frame_idx, start, fps, clock);
+    drawn.map_or_else(Vec::new, |(m, world, hidden)| {
+        let mut points = Vec::new();
+        for (mid, mesh) in m.meshes.iter().enumerate() {
+            if mesh.verts.is_empty() || hidden.get(mid).copied() == Some(true) {
+                continue;
             }
-            points
-        },
-    )
+            let stride = (mesh.verts.len() / per_mesh).max(1);
+            points.extend(
+                mesh.skin_samples(&world, stride)
+                    .into_iter()
+                    .map(|p| place.pt(p)),
+            );
+        }
+        points
+    })
 }
 
-/// The model `a` draws on frame `frame_idx` with its world and placement: the mesh sequence's frame model, else
-/// its own posed (pose, physics), and the meshes hidden in first person (empty for a sequence). None when the
-/// sequence has no frame there.
+type DrawnModel<'a> = (&'a Model, crate::model::World, &'a [bool]);
+
+/// The root placement remains available even if a sequence has no mesh at this time.
 fn actor_drawn_at<'a>(
     a: &'a Actor,
     frame_idx: usize,
     start: usize,
     fps: f64,
     clock: &crate::vfx::Clock,
-) -> Option<(&'a Model, crate::model::World, M, &'a [bool])> {
-    let t = clock.at(frame_idx as f64 / fps);
+) -> (M, Option<DrawnModel<'a>>) {
     let (world, place) = actor_pose_at(a, frame_idx, start, fps, clock);
-    let eval_f = crate::keys::frame(t, fps);
-    match a.sequence {
-        Some(ref seq) => seq.resolve_index(eval_f, fps).map(|sf| {
-            let sm = &*seq.frames[sf].0;
-            (sm, sm.world(&sm.rest), place, &[][..])
-        }),
-        None => Some((&*a.model, world, place, a.fp_hide_mesh.as_slice())),
-    }
+    let drawn = match &a.sequence {
+        Some(seq) => {
+            let eval_f = crate::keys::frame(clock.at(frame_idx as f64 / fps), fps);
+            seq.resolve_index(eval_f, fps).map(|sf| {
+                let sm = &*seq.frames[sf].0;
+                (sm, sm.world(&sm.rest), &[][..])
+            })
+        }
+        None => Some((&*a.model, world, a.fp_hide_mesh.as_slice())),
+    };
+    (place, drawn)
 }
 
 /// `a`'s own model posed on frame `frame_idx` (timeline, then physics) and its placement.
@@ -4208,16 +4372,19 @@ fn actor_pose_at(
     clock: &crate::vfx::Clock,
 ) -> (crate::model::World, M) {
     let (mut world, place) = a.timeline.at(&a.model, clock.at(frame_idx as f64 / fps));
-    if frame_idx >= start
-        && let Some(state) = a.snapshots.get(frame_idx - start)
-    {
-        a.physics.pose(state, &mut world, place);
+    if frame_idx >= start {
+        a.apply_snapshot(frame_idx - start, &mut world, place);
     }
     (world, place)
 }
 
-/// `a`'s drawn geometry on frame `frame_idx` for `coverage::framing_numbers` (`actor_drawn_at`): about `per_mesh`
-/// samples per mesh, head samples (none for a mesh sequence, whose nodes are not the rig's), every triangle.
+struct FramingPose {
+    geometry: crate::coverage::Drawn,
+    place: M,
+    anchor: V,
+}
+
+/// Keep only the geometry and transforms needed by one measurement row.
 fn actor_framing_at(
     a: &Actor,
     frame_idx: usize,
@@ -4225,14 +4392,21 @@ fn actor_framing_at(
     fps: f64,
     clock: &crate::vfx::Clock,
     per_mesh: usize,
-) -> crate::coverage::Drawn {
-    actor_drawn_at(a, frame_idx, start, fps, clock).map_or_else(
-        Default::default,
-        |(m, w, place, hidden)| {
-            let body = a.sequence.is_none().then_some(&a.timeline.body);
-            crate::coverage::Drawn::of(m, &w, place, body, hidden, per_mesh)
-        },
-    )
+) -> FramingPose {
+    let (place, drawn) = actor_drawn_at(a, frame_idx, start, fps, clock);
+    let mut anchor = place.1;
+    let geometry = drawn.map_or_else(Default::default, |(m, w, hidden)| {
+        let body = a.sequence.is_none().then_some(&a.timeline.body);
+        if let Some(i) = body.and_then(|b| b.pelvis) {
+            anchor = place.pt(w[i].1);
+        }
+        crate::coverage::Drawn::of(m, &w, place, body, hidden, per_mesh)
+    });
+    FramingPose {
+        geometry,
+        place,
+        anchor,
+    }
 }
 
 /// Node offset of each actor's draws (prefix sums of the actors' node counts, in draw order), then the total:
@@ -4318,7 +4492,7 @@ fn prepare_gpu_frame(
         ambient: rig.ambient.a().map(|v| v as f32),
         exposure: rig.exposure as f32,
     };
-    let env_levels = if film.pbr {
+    let env_levels = if film.pbr && film.hdri.is_none() {
         Some(
             Environment::new(rig, film.environment_source())
                 .levels()
@@ -4330,6 +4504,7 @@ fn prepare_gpu_frame(
     let local_lights = local
         .iter()
         .map(|l| crate::gpu::GpuLocalLightConfig {
+            ies: l.ies,
             pos: (l.pos() - origin).a().map(|v| v as f32),
             color: l.color().a().map(|v| v as f32),
             intensity: l.intensity() as f32,
@@ -4341,6 +4516,7 @@ fn prepare_gpu_frame(
             cast_shadows: l.cast_shadows(),
             shadow_size: l.shadow_size(),
             scatter: l.scatter() as f32,
+            glow: l.glow.map(|v| v as f32),
         })
         .collect();
 
@@ -4351,7 +4527,8 @@ fn prepare_gpu_frame(
         rgb: vec![0; w * h * 3],
     });
     // The mesh and its material keys both follow the actor clock, including hitstops.
-    let key_frame = crate::keys::frame(clock.at(time), fps);
+    let sim_t = clock.at(time);
+    let key_frame = crate::keys::frame(sim_t, fps);
     let push_gpu_mesh =
         |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
          static_id: usize,
@@ -4425,7 +4602,7 @@ fn prepare_gpu_frame(
     let mut node_offset = 0usize;
     let mut ext_actors: Vec<(&str, M)> = Vec::with_capacity(actors.len());
     for ((actor_idx, a), label) in actors.iter().enumerate().zip(labels) {
-        let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
+        let (mut world, place) = a.timeline.at(&a.model, sim_t);
         ext_actors.push((label.as_str(), place));
         // Keys patch the paint this frame draws: the mesh_sequence frame's when the actor has one.
         let drawn = match &a.sequence {
@@ -4435,10 +4612,7 @@ fn prepare_gpu_frame(
             None => a.paint.as_ref(),
         };
         let frame_paint = world_fx.paint(actor_idx, f, key_frame, drawn);
-        let state = a.snapshots.get(i);
-        if let Some(state) = state {
-            a.physics.pose(state, &mut world, place);
-        }
+        let state = a.apply_snapshot(i, &mut world, place);
         if let Some(ref seq) = a.sequence {
             if let Some(sf) = seq.resolve_index(key_frame, fps) {
                 let (ref sm, ref sp) = seq.frames[sf];
@@ -4449,16 +4623,8 @@ fn prepare_gpu_frame(
                     if !mat_mod.visible {
                         continue;
                     }
-                    let positions: Vec<V> = mesh
-                        .skin(&sworld)
-                        .into_iter()
-                        .map(|p| place.pt(p))
-                        .collect();
-                    let normals: Vec<V> = mesh
-                        .skin_normals(&sworld)
-                        .into_iter()
-                        .map(|n| place.normal(n).unit())
-                        .collect();
+                    let Skin { positions, normals } =
+                        Skin::placed(sm, mid, &sworld, place, V::unit)?;
                     push_gpu_mesh(
                         &mut meshes,
                         static_map.sequences[actor_idx][sf][mid],
@@ -4486,23 +4652,11 @@ fn prepare_gpu_frame(
             }
         } else {
             for (mid, mesh) in a.model.meshes.iter().enumerate() {
-                if a.fp_hide_mesh.get(mid).copied() == Some(true) {
+                let Some((mat_mod, Skin { positions, normals })) =
+                    a.drawn_mesh(mid, key_frame, &world, place, state, V::unit)?
+                else {
                     continue;
-                }
-                let mat_mod = a.mat_keys.evaluate(mid, key_frame);
-                if !mat_mod.visible {
-                    continue;
-                }
-                let mut positions: Vec<V> =
-                    mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
-                if let Some(state) = state {
-                    a.physics.cloth(state, mid, &world, place, &mut positions);
-                }
-                let normals: Vec<V> = mesh
-                    .skin_normals(&world)
-                    .into_iter()
-                    .map(|n| place.normal(n).unit())
-                    .collect();
+                };
                 let effective_paint = frame_paint.as_ref().or(a.paint.as_ref());
                 let mesh_shell_state = if a.shell_meta.is_some() && !mesh.shell_mask.is_empty() {
                     a.shell_states
@@ -4583,16 +4737,8 @@ fn prepare_gpu_frame(
             ..Default::default()
         };
         for (mid, mesh) in pm.meshes.iter().enumerate() {
-            let positions: Vec<V> = mesh
-                .skin(&pworld)
-                .into_iter()
-                .map(|p| inst.transform.pt(p))
-                .collect();
-            let normals: Vec<V> = mesh
-                .skin_normals(&pworld)
-                .into_iter()
-                .map(|n| inst.transform.normal(n).unit())
-                .collect();
+            let Skin { positions, normals } =
+                Skin::placed(pm, mid, &pworld, inst.transform, V::unit)?;
             push_gpu_mesh(
                 &mut meshes,
                 static_map.particles[inst.model_idx][mid],
@@ -4645,8 +4791,10 @@ fn prepare_gpu_frame(
                         continue;
                     }
                 }
-                let mut positions: Vec<V> =
-                    mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
+                let Skin {
+                    mut positions,
+                    normals: norms,
+                } = Skin::placed(&actor.model, mid, &world, place, V::unit)?;
                 if gf >= start
                     && let Some(state) = actor.snapshots.get(gf - start)
                 {
@@ -4654,11 +4802,6 @@ fn prepare_gpu_frame(
                         .physics
                         .cloth(state, mid, &world, place, &mut positions);
                 }
-                let norms: Vec<V> = mesh
-                    .skin_normals(&world)
-                    .into_iter()
-                    .map(|n| place.normal(n).unit())
-                    .collect();
                 let pos_norms: Vec<[f32; 6]> = positions
                     .iter()
                     .zip(&norms)
@@ -4846,6 +4989,15 @@ fn prepare_gpu_frame(
 
     Ok((
         crate::gpu::GpuFrameInput {
+            screen_roots: if screen.is_empty() {
+                vec![]
+            } else {
+                ext_actors
+                    .iter()
+                    .take(64)
+                    .map(|(_, m)| m.1.a().map(|x| x as f32))
+                    .collect()
+            },
             frame: f,
             time: vfx_t as f32,
             combustion_tick: film.combustion.and_then(|c| c.tick(vfx_t)),
@@ -4867,7 +5019,7 @@ fn prepare_gpu_frame(
                 .map(|p| {
                     p.prepare_frame(&crate::ext::FrameSample {
                         frame: f,
-                        time_s: clock.at(time),
+                        time_s: sim_t,
                         eye: view.eye,
                         actors: &ext_actors,
                     })

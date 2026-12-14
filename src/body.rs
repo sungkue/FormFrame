@@ -928,7 +928,7 @@ impl Body {
             .src
             .iter()
             .filter(|(_, s)| **s != Src::Names)
-            .map(|(k, s)| (shown(self.plan, *k).to_string(), st(s.as_str())))
+            .map(|(k, s)| (shown(self.plan, k).to_string(), st(s.as_str())))
             .collect();
         if !src.is_empty() {
             out["src"] = J::Obj(src);

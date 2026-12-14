@@ -81,6 +81,8 @@ pub const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
 pub const GL_NEAREST: GLenum = 0x2600;
 pub const GL_LINEAR: GLenum = 0x2601;
 pub const GL_LINEAR_MIPMAP_LINEAR: GLenum = 0x2703;
+const GL_TEXTURE_MAX_ANISOTROPY: GLenum = 0x84FE;
+const GL_MAX_TEXTURE_MAX_ANISOTROPY: GLenum = 0x84FF;
 pub const GL_REPEAT: GLenum = 0x2901;
 pub const GL_CLAMP_TO_EDGE: GLenum = 0x812F;
 pub const GL_CLAMP_TO_BORDER: GLenum = 0x812D;
@@ -208,17 +210,29 @@ impl DepthMode {
     }
 }
 
-/// Whether the context can take reversed Z: `glClipControl` resolves and the context is GL 4.5+
-/// or lists `GL_ARB_clip_control` (a resolved pointer alone proves nothing on WGL).
-fn clip_control_supported(version: &str, has_ext: bool, has_fn: bool) -> bool {
+fn desktop_gl_at_least(version: &str, minimum: (u32, u32)) -> bool {
     let mut parts = version
         .split(|c: char| !c.is_ascii_digit())
         .map(|s| s.parse::<u32>().ok());
-    let core_45 = matches!((parts.next(), parts.next()), (Some(Some(major)), Some(Some(minor))) if (major, minor) >= (4, 5));
-    has_fn && (core_45 || has_ext)
+    matches!((parts.next(), parts.next()), (Some(Some(major)), Some(Some(minor))) if (major, minor) >= minimum)
+}
+
+/// A resolved pointer alone proves nothing on WGL.
+fn clip_control_supported(version: &str, has_ext: bool, has_fn: bool) -> bool {
+    has_fn && (desktop_gl_at_least(version, (4, 5)) || has_ext)
+}
+
+fn material_anisotropy(version: &str, has_ext: bool, limit: impl FnOnce() -> GLint) -> GLint {
+    if has_ext || desktop_gl_at_least(version, (4, 6)) {
+        limit().clamp(1, 8)
+    } else {
+        1
+    }
 }
 
 pub struct Gl {
+    has_memory_info: bool,
+    material_anisotropy: GLint,
     get_error: unsafe extern "system" fn() -> GLenum,
     get_integerv: unsafe extern "system" fn(GLenum, *mut GLint),
     get_string: unsafe extern "system" fn(GLenum) -> *const GLubyte,
@@ -491,27 +505,54 @@ impl Gl {
                 program_binary: opt_sym(&mut get_proc, "glProgramBinary"),
                 program_parameter_i: opt_sym(&mut get_proc, "glProgramParameteri"),
                 get_stringi: opt_sym(&mut get_proc, "glGetStringi"),
+                has_memory_info: false,
+                material_anisotropy: 1,
                 clip_control: opt_sym(&mut get_proc, "glClipControl"),
                 uniform_cache: RefCell::new(HashMap::new()),
                 dyn_uniform_cache: RefCell::new(HashMap::new()),
                 shader_cache: RefCell::new(super::shader_cache::ShaderCache::default()),
             }
         };
-        let has_ext = gl.get_stringi.is_some_and(|f| {
-            (0..gl.get_integer(GL_NUM_EXTENSIONS).max(0) as GLuint).any(|i| {
+        let mut has_ext = false;
+        let mut has_anisotropy = false;
+        if let Some(f) = gl.get_stringi {
+            for i in 0..gl.get_integer(GL_NUM_EXTENSIONS).max(0) as GLuint {
                 let p = unsafe { f(GL_EXTENSIONS, i) };
-                !p.is_null()
-                    && unsafe { CStr::from_ptr(p.cast()) }.to_bytes() == b"GL_ARB_clip_control"
-            })
+                if !p.is_null() {
+                    match unsafe { CStr::from_ptr(p.cast()) }.to_bytes() {
+                        b"GL_ARB_clip_control" => has_ext = true,
+                        b"GL_EXT_texture_filter_anisotropic"
+                        | b"GL_ARB_texture_filter_anisotropic" => {
+                            has_anisotropy = true;
+                        }
+                        b"GL_NVX_gpu_memory_info" => gl.has_memory_info = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let version = gl.get_string(GL_VERSION);
+        gl.material_anisotropy = material_anisotropy(&version, has_anisotropy, || {
+            gl.get_integer(GL_MAX_TEXTURE_MAX_ANISOTROPY)
         });
-        if !clip_control_supported(
-            &gl.get_string(GL_VERSION),
-            has_ext,
-            gl.clip_control.is_some(),
-        ) {
+        if !clip_control_supported(&version, has_ext, gl.clip_control.is_some()) {
             gl.clip_control = None;
         }
         Ok(gl)
+    }
+
+    /// GL_NVX_gpu_memory_info returns dedicated and currently free video memory in KiB.
+    pub fn video_memory(&self) -> Option<(usize, usize)> {
+        if !self.has_memory_info {
+            return None;
+        }
+        let dedicated = usize::try_from(self.get_integer(0x9047))
+            .ok()?
+            .checked_mul(1024)?;
+        let free = usize::try_from(self.get_integer(0x9049))
+            .ok()?
+            .checked_mul(1024)?;
+        (dedicated > 0).then_some((dedicated, free))
     }
 
     /// Scene depth convention of this context, decided once at load.
@@ -1151,6 +1192,22 @@ impl Gl {
     pub fn generate_mipmap(&self, target: GLenum) {
         unsafe { (self.generate_mipmap)(target) };
     }
+    /// Called on a newly uploaded material texture, never on screen or VFX images.
+    pub fn filter_material_texture(&self) {
+        self.generate_mipmap(GL_TEXTURE_2D);
+        self.tex_param_i(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MIN_FILTER,
+            GL_LINEAR_MIPMAP_LINEAR,
+        );
+        if self.material_anisotropy > 1 {
+            self.tex_param_f(
+                GL_TEXTURE_2D,
+                GL_TEXTURE_MAX_ANISOTROPY,
+                self.material_anisotropy as GLfloat,
+            );
+        }
+    }
 
     pub fn gen_framebuffer(&self) -> GLuint {
         let mut id = 0;
@@ -1227,6 +1284,14 @@ impl Gl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn material_anisotropy_requires_support_and_respects_the_limit() {
+        assert_eq!(material_anisotropy("4.5", false, || panic!()), 1);
+        assert_eq!(material_anisotropy("4.6.0 NVIDIA", false, || 16), 8);
+        assert_eq!(material_anisotropy("4.3", true, || 4), 4);
+        assert_eq!(material_anisotropy("4.3", true, || 0), 1);
+    }
 
     #[test]
     fn reversed_z_needs_the_function_and_gl45_or_the_extension() {

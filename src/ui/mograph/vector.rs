@@ -114,6 +114,32 @@ fn rect([x, y]: P, r: P, tol: f64) -> Vec<P> {
     p
 }
 
+fn check_radius(r: f64, limit: f64) -> R<()> {
+    if !(0.0..=limit + 1e-12).contains(&r) {
+        return fail(&format!(
+            "rect.radius={r}, expected 0..={limit} (min(w,h)/2 in height units)"
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_radii(items: &[J], path: &str) -> R<()> {
+    let mut errors = Vec::new();
+    for (i, layer) in items.iter().enumerate() {
+        for (suffix, spec) in [("", layer), (".mask", &layer["mask"])] {
+            let v = &spec["shape"]["rect"];
+            if let (J::Num(r), J::Num(w), J::Num(h)) = (&v["radius"], &v["w"], &v["h"])
+                && *w > 0.
+                && *h > 0.
+                && let Err(e) = check_radius(*r, w.min(*h) / 2.)
+            {
+                errors.push(format!("{path}.{i}{suffix}.shape.{e}"));
+            }
+        }
+    }
+    crate::validate::refuse(errors)
+}
+
 fn shape(j: &J) -> R<Paths> {
     if j.obj()?.len() != 1 {
         return fail("shape takes one of rect, ellipse, polygon, star, line");
@@ -136,9 +162,7 @@ fn shape(j: &J) -> R<Paths> {
             let y = positive(v["h"].f()?, "shape.h")? / 2.;
             if radius {
                 let r = v["radius"].opt_f(0.)?;
-                if !(0.0..=x.min(y) + 1e-12).contains(&r) {
-                    return fail("rect.radius must be within half of the smaller side");
-                }
+                check_radius(r, x.min(y))?;
                 p = rect([x, y], [r; 2], TOL);
             } else {
                 p.push([0., -y]);
@@ -299,12 +323,152 @@ fn extrema(points: impl Iterator<Item = P>) -> Option<[f64; 4]> {
     (b[0] <= b[2]).then_some(b)
 }
 
+fn geographic(p: &J) -> R<Paths> {
+    keys(
+        p,
+        &[
+            "geojson",
+            "projection",
+            "center_deg",
+            "world_h",
+            "rule",
+            "point_r",
+        ],
+        "path",
+    )?;
+    let mercator = choice(
+        &p["projection"],
+        &["mercator", "equirectangular"],
+        "path.projection",
+    )? == "mercator";
+    let [lon0, lat0] = if p["center_deg"] == J::Null {
+        [0., 0.]
+    } else {
+        p["center_deg"].numbers()?
+    };
+    let scale = positive(p["world_h"].opt_f(1.)?, "world_h")? / TAU;
+    let radius = positive(p["point_r"].opt_f(0.005)?, "point_r")?;
+    let y = |lat: f64| -> R<f64> {
+        if lat.abs() > 90. || (mercator && lat.abs() >= 90.) {
+            return fail("path latitude outside projection domain");
+        }
+        let a = lat.to_radians();
+        Ok(if mercator { a.tan().asinh() } else { a })
+    };
+    if lon0.abs() > 180. {
+        return fail("center longitude outside -180..180");
+    }
+    let y0 = y(lat0)?;
+    let mut paths = vec![];
+    let mut count = 0;
+    let mut draw = |row: &J, point: bool, ring: bool| -> R<()> {
+        let coords = if point {
+            std::slice::from_ref(row)
+        } else {
+            row.items()?
+        };
+        count += if point { 33 } else { coords.len() };
+        if count > LIMIT || coords.is_empty() {
+            return fail("empty GeoJSON contour or exceeded vertex budget");
+        }
+        let mut line = vec![];
+        let mut prev = lon0;
+        for pos in coords {
+            let v = pos.items()?;
+            if !(2..=3).contains(&v.len()) || v[0].f()?.abs() > 180. {
+                return fail("GeoJSON expects [longitude,latitude,altitude?] in degrees");
+            }
+            let lon = v[0].f()?;
+            let mut d = (lon - prev + 180.).rem_euclid(360.) - 180.;
+            if d == -180. && lon > prev {
+                d = 180.;
+            }
+            prev += d;
+            let xy = [
+                (prev - lon0).to_radians() * scale,
+                (y0 - y(v[1].f()?)?) * scale,
+            ];
+            if xy.iter().any(|x| x.abs() > MAX_COORD) {
+                return fail("projected coordinate exceeds path range");
+            }
+            if point {
+                for i in 0..32 {
+                    let (s, c) = (TAU * i as f64 / 32.).sin_cos();
+                    line.push(add(xy, [radius * c, radius * s]));
+                }
+                line.push(line[0]);
+            } else {
+                line.push(xy);
+            }
+        }
+        if ring {
+            if line.len() < 4 || distance(line[0], *line.last().unwrap()) > 1e-9 {
+                return fail("GeoJSON polygon needs closed non-winding rings");
+            }
+            *line.last_mut().unwrap() = line[0];
+        }
+        line.dedup();
+        paths.push(line);
+        Ok(())
+    };
+    let data = &p["geojson"];
+    let features = if data["type"].s()? == "FeatureCollection" {
+        data["features"].items()?
+    } else {
+        std::slice::from_ref(data)
+    };
+    for feature in features {
+        let g = if feature["type"].s()? == "Feature" {
+            &feature["geometry"]
+        } else {
+            feature
+        };
+        let c = &g["coordinates"];
+        match g["type"].s()? {
+            "Point" => draw(c, true, false)?,
+            "MultiPoint" => {
+                for v in c.items()? {
+                    draw(v, true, false)?;
+                }
+            }
+            "LineString" => draw(c, false, false)?,
+            "MultiLineString" => {
+                for v in c.items()? {
+                    draw(v, false, false)?;
+                }
+            }
+            "Polygon" => {
+                for v in c.items()? {
+                    draw(v, false, true)?;
+                }
+            }
+            "MultiPolygon" => {
+                for poly in c.items()? {
+                    for v in poly.items()? {
+                        draw(v, false, true)?;
+                    }
+                }
+            }
+            _ => {
+                return fail(
+                    "path.geojson supports Point, LineString, Polygon and their Multi forms",
+                );
+            }
+        }
+    }
+    if paths.is_empty() {
+        return fail("no GeoJSON contours");
+    }
+    Ok(paths)
+}
+
 impl Vector {
     pub(super) fn parse(j: &J) -> R<Self> {
         let p = &j["path"];
         let mut paths = match p {
             J::Null => shape(&j["shape"])?,
             J::Str(d) => path::parse(d, TOL)?,
+            _ if p["geojson"] != J::Null => geographic(p)?,
             _ => {
                 keys(p, &["d", "rule"], "path")?;
                 path::parse(p["d"].s()?, TOL)?
@@ -598,6 +762,25 @@ mod tests {
 
     fn build(src: &str) -> R<Vector> {
         Vector::parse(&parse(src.as_bytes())?)
+    }
+
+    #[test]
+    fn rounded_shapes_and_masks_report_limits_together() -> R<()> {
+        let ui = parse(
+            br#"{"layers":[
+                {"shape":{"rect":{"w":0.1,"h":0.011111,"radius":0.005556}}},
+                {"shape":{"rect":{"w":0.25,"h":0.1,"radius":0.05}},
+                 "mask":{"shape":{"rect":{"w":0.125,"h":0.4,"radius":0.063}}}}
+            ]}"#,
+        )?;
+        let error = super::super::Graph::parse(&ui, 960, 540, 24., [0.; 4], false, 8 << 20)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("2 errors"), "{error}");
+        assert!(error.contains("ui.layers.0.shape.rect.radius=0.005556, expected 0..=0.0055555"));
+        assert!(error.contains("ui.layers.1.mask.shape.rect.radius=0.063, expected 0..=0.0625"));
+        Ok(())
     }
 
     #[test]

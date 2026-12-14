@@ -181,13 +181,11 @@ fn ff_cached(key: &str) -> Option<String> {
 }
 fn ff_remember(key: &str, val: &str) {
     ff_tools();
-    let bytes = {
-        let mut guard = FF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(doc) = guard.as_mut() else { return };
-        doc[key] = st(val);
-        doc.dump()
-    };
-    let _ = crate::contract_types::atomic_write(&ff_cache_file(), bytes.as_bytes());
+    // Concurrent profile probes must publish their snapshots in lock order.
+    let mut guard = FF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(doc) = guard.as_mut() else { return };
+    doc[key] = st(val);
+    let _ = crate::contract_types::atomic_write(&ff_cache_file(), doc.dump().as_bytes());
 }
 /// The chosen ffmpeg's `-encoders` listing: the cached one (the PATH scan keeps it), else one run that
 /// is then cached; None when ffmpeg does not run.
@@ -203,14 +201,16 @@ fn ff_encoders() -> Option<String> {
 /// h264 encoder while the tool pick and the encoder listing stay. Call when an encode with the cached
 /// `h264` choice fails: the cached hardware encoder may be stale. This process keeps its pick
 /// (OnceLock), so an in-process retry must name `libx264` explicitly.
-pub(crate) fn invalidate_encoder_cache() {
-    if let Some(J::Obj(doc)) = FF_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        doc.remove("h264");
+pub(crate) fn invalidate_encoder_cache(profile: EncodingProfile) {
+    let key = profile.cache_key();
+    let mut guard = FF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(J::Obj(doc)) = guard.as_mut() {
+        doc.remove(key);
     }
     // the file can hold another process's newer doc: edit the one that is there
     let path = ff_cache_file();
     if let Some(J::Obj(mut doc)) = std::fs::read(&path).ok().and_then(|b| parse(&b).ok())
-        && doc.remove("h264").is_some()
+        && doc.remove(key).is_some()
     {
         let _ = crate::contract_types::atomic_write(&path, J::Obj(doc).dump().as_bytes());
     }
@@ -260,7 +260,7 @@ fn filter_complex_file_flag_from_version(version_out: &str) -> &'static str {
 /// `-filter_complex_script` on 5/6).
 pub(crate) fn ffmpeg_filter_complex_file_flag() -> &'static str {
     static FLAG: OnceLock<&'static str> = OnceLock::new();
-    *FLAG.get_or_init(|| {
+    FLAG.get_or_init(|| {
         match ff_cached("filter_flag").as_deref() {
             Some("-/filter_complex") => return "-/filter_complex",
             Some("-filter_complex_script") => return "-filter_complex_script",
@@ -278,31 +278,87 @@ pub(crate) fn ffmpeg_filter_complex_file_flag() -> &'static str {
         flag
     })
 }
-const LIBX264: &[&str] = &["libx264", "-crf", "20"];
-const MEDIA_FOUNDATION: &[&str] = &["h264_mf", "-rate_control", "quality", "-quality", "80"];
-const VIDEO_TOOLBOX: &[&str] = &["h264_videotoolbox", "-q:v", "65"];
-const MPEG4: &[&str] = &["mpeg4", "-q:v", "3"];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncodingProfile {
+    Quality,
+    Legacy,
+}
+
+impl EncodingProfile {
+    pub(crate) fn from_job(j: &J) -> Self {
+        if j["encoding_profile"].s().ok() == Some("legacy") {
+            Self::Legacy
+        } else {
+            Self::Quality
+        }
+    }
+
+    fn cache_key(self) -> &'static str {
+        match self {
+            Self::Quality => "h264_hq",
+            Self::Legacy => "h264_legacy",
+        }
+    }
+
+    pub(crate) fn aac(self) -> &'static [&'static str] {
+        match self {
+            Self::Quality => &["-c:a", "aac", "-b:a", "256k"],
+            Self::Legacy => &["-c:a", "aac"],
+        }
+    }
+
+    fn video(self, args: &'static [&'static str]) -> &'static [&'static str] {
+        if self == Self::Quality {
+            return args;
+        }
+        match args[0] {
+            "h264_nvenc" => &[
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                "19",
+                "-b:v",
+                "0",
+            ],
+            "h264_qsv" => &["h264_qsv", "-global_quality", "20"],
+            "h264_amf" => &["h264_amf", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"],
+            "h264_mf" => &["h264_mf", "-rate_control", "quality", "-quality", "80"],
+            "h264_videotoolbox" => &["h264_videotoolbox", "-q:v", "65"],
+            "libx264" => &["libx264", "-crf", "20"],
+            "mpeg4" => &["mpeg4", "-q:v", "3"],
+            _ => args,
+        }
+    }
+}
+
+const LIBX264: &[&str] = &["libx264", "-preset", "slow", "-crf", "14"];
+const NVENC: &[&str] = &[
+    "h264_nvenc",
+    "-preset",
+    "p7",
+    "-rc",
+    "vbr",
+    "-cq",
+    "14",
+    "-b:v",
+    "0",
+];
+const MEDIA_FOUNDATION: &[&str] = &["h264_mf", "-rate_control", "quality", "-quality", "95"];
+const VIDEO_TOOLBOX: &[&str] = &["h264_videotoolbox", "-q:v", "85"];
+const MPEG4: &[&str] = &["mpeg4", "-q:v", "2"];
 
 /// Candidate chain; the bool marks hardware encoders that need a real probe.
 const CHAIN: &[(&[&str], bool)] = &[
+    (NVENC, true),
+    (VIDEO_TOOLBOX, true),
+    (&["h264_qsv", "-global_quality", "14"] as &[&str], true),
     (
         &[
-            "h264_nvenc",
-            "-preset",
-            "p4",
-            "-rc",
-            "vbr",
-            "-cq",
-            "19",
-            "-b:v",
-            "0",
+            "h264_amf", "-rc", "cqp", "-qp_i", "14", "-qp_p", "14", "-qp_b", "14",
         ] as &[&str],
-        true,
-    ),
-    (VIDEO_TOOLBOX, true),
-    (&["h264_qsv", "-global_quality", "20"] as &[&str], true),
-    (
-        &["h264_amf", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"] as &[&str],
         true,
     ),
     (LIBX264, false),
@@ -312,7 +368,7 @@ const CHAIN: &[(&[&str], bool)] = &[
 /// Pure chooser: first candidate listed in `encoders_listing` whose `works` probe passes.
 fn pick_h264_encoder(
     encoders_listing: &str,
-    works: &mut dyn FnMut(&[&str]) -> bool,
+    works: &mut dyn FnMut(&'static [&'static str]) -> bool,
 ) -> &'static [&'static str] {
     for &(args, hw) in CHAIN {
         if lists_encoder(encoders_listing, args[0]) && (!hw || works(args)) {
@@ -376,27 +432,38 @@ fn probe_encoder(args: &[&str], any_timed_out: &mut bool) -> bool {
 /// Probed once per process (real tiny encode), then cached. Time spent here (the probe, or the
 /// wait for the daemon's warm-up thread probing) is `metrics.stages_ms.ffmpeg_probe`.
 pub(crate) fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
+    resolve_h264(EncodingProfile::Quality)
+}
+
+fn resolve_h264(profile: EncodingProfile) -> &'static [&'static str] {
     static CHOSEN: OnceLock<&'static [&'static str]> = OnceLock::new();
+    static LEGACY: OnceLock<&'static [&'static str]> = OnceLock::new();
+    let cache = match profile {
+        EncodingProfile::Quality => &CHOSEN,
+        EncodingProfile::Legacy => &LEGACY,
+    };
     let start = Instant::now();
-    let chosen = CHOSEN.get_or_init(|| {
+    let chosen = cache.get_or_init(|| {
         // cross-process cache: skips the `-encoders` listing and the ~0.5 s NVENC probe
-        if let Some(name) = ff_cached("h264")
+        if let Some(name) = ff_cached(profile.cache_key())
             && let Some(&(args, _)) = CHAIN.iter().find(|(a, _)| a[0] == name)
         {
-            return args;
+            return profile.video(args);
         }
         match ff_encoders() {
             Some(listing) => {
                 let mut timed_out = false;
-                let args = pick_h264_encoder(&listing, &mut |a| probe_encoder(a, &mut timed_out));
+                let args = pick_h264_encoder(&listing, &mut |a| {
+                    probe_encoder(profile.video(a), &mut timed_out)
+                });
                 let is_hw = CHAIN.iter().any(|&(a, hw)| hw && a[0] == args[0]);
                 if is_hw || !timed_out {
-                    ff_remember("h264", args[0]);
+                    ff_remember(profile.cache_key(), args[0]);
                 }
-                args
+                profile.video(args)
             }
             // ffmpeg problems surface later, at encode time.
-            None => LIBX264,
+            None => profile.video(LIBX264),
         }
     });
     crate::system::stage_ms("ffmpeg_probe", start);
@@ -421,16 +488,18 @@ pub(crate) fn codec_for(
     w: usize,
     h: usize,
     allow_hw: bool,
+    profile: EncodingProfile,
 ) -> R<&'static [&'static str]> {
     let args: &'static [&str] = match name {
-        "h264" if !allow_hw || w < 160 || h < 64 => return Ok(resolve_cpu_h264_encoder()),
-        "h264" => return Ok(resolve_optimal_h264_encoder()),
-        // Explicit NVENC uses a different quality setting from automatic selection.
-        "h264_nvenc" => &["h264_nvenc", "-preset", "p4", "-cq", "20"],
+        "h264" if !allow_hw || w < 160 || h < 64 => {
+            return Ok(profile.video(resolve_cpu_h264_encoder()));
+        }
+        "h264" => return Ok(resolve_h264(profile)),
+        "h264_nvenc" => NVENC,
         "h264_mf" => MEDIA_FOUNDATION,
         "h264_videotoolbox" => VIDEO_TOOLBOX,
         "libx264" => LIBX264,
-        _ => return Ok(MPEG4),
+        _ => return Ok(profile.video(MPEG4)),
     };
     let encoders = ff_encoders().ok_or("ffmpeg encoder query failed")?;
     if !lists_encoder(&encoders, name) {
@@ -438,11 +507,59 @@ pub(crate) fn codec_for(
             "requested encoder '{name}' is unavailable in ffmpeg"
         ));
     }
-    Ok(args)
+    // Forced NVENC historically used CQ 20, distinct from automatic NVENC.
+    if profile == EncodingProfile::Legacy && name == "h264_nvenc" {
+        return Ok(&["h264_nvenc", "-preset", "p4", "-cq", "20"]);
+    }
+    Ok(profile.video(args))
 }
 #[cfg(test)]
 mod encoder_tests {
     use super::*;
+    #[test]
+    fn encoding_profiles_keep_quality_defaults_and_separate_probes() {
+        let quality = EncodingProfile::from_job(&obj([]));
+        let legacy = EncodingProfile::from_job(&obj([("encoding_profile", st("legacy"))]));
+        assert_ne!(quality.cache_key(), legacy.cache_key());
+        assert_eq!(quality.aac(), &["-c:a", "aac", "-b:a", "256k"]);
+        assert_eq!(legacy.aac(), &["-c:a", "aac"]);
+        assert_eq!(quality.video(MPEG4), &["mpeg4", "-q:v", "2"]);
+        assert_eq!(legacy.video(MPEG4), &["mpeg4", "-q:v", "3"]);
+        assert_eq!(
+            quality.video(LIBX264),
+            &["libx264", "-preset", "slow", "-crf", "14"]
+        );
+        assert_eq!(legacy.video(LIBX264), &["libx264", "-crf", "20"]);
+        assert_eq!(
+            quality.video(NVENC),
+            &[
+                "h264_nvenc",
+                "-preset",
+                "p7",
+                "-rc",
+                "vbr",
+                "-cq",
+                "14",
+                "-b:v",
+                "0"
+            ]
+        );
+        assert_eq!(
+            legacy.video(NVENC),
+            &[
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                "19",
+                "-b:v",
+                "0"
+            ]
+        );
+    }
+
     #[test]
     fn pick_ffmpeg_prefers_nvenc_then_libx264_then_first() {
         let minimal = listing(&["h264_mf", "mpeg4"]);

@@ -82,52 +82,50 @@ fn springs_past_the_old_caps_bake_finite() {
 }
 
 #[test]
-fn a_yaw_rate_over_yaw_rate_max_is_counted_in_guards() {
-    let tmp = walker("k3_yaw");
-    // The hips turn 90 deg about Y over 24 frames (0.8 s): about 2 rad/s, peak about 3 rad/s.
-    let turn = r#","deltas":[{"bone":"hips","rot_deg":[0,90,0],"from_frame":6,"to_frame":90,"ease_in_f":24}]"#;
-    let cloth = |yaw: &str| {
-        format!(
-            r#"{{"cloth_sway":{{"material":"HeroMat","forearm_l":"hips","hand_l":"hand.R",
-            "forearm_r":"hips","hand_r":"hand.R"{yaw}}}}}"#
-        )
-    };
-    let steps = |b: &Val| b.get("guards").get("yaw_rate_capped_steps").as_f64();
-    let default = bake(tmp.path(), "default", turn, &cloth("")).unwrap();
-    assert_eq!(steps(&default), 0.0, "{default:?}");
-    let slow = bake(tmp.path(), "slow", turn, &cloth(r#","YawRateMax":1"#)).unwrap();
-    assert!(steps(&slow) > 0.0, "{slow:?}");
-    // past the old 100 rad/s cap: the 3 rad/s turn is never held
-    let fast = bake(tmp.path(), "fast", turn, &cloth(r#","YawRateMax":200"#)).unwrap();
-    assert_eq!(steps(&fast), 0.0, "{fast:?}");
+fn cloth_rejects_obsolete_spring_controls_before_starting_nedo() {
+    let tmp = walker("k3_cloth_legacy");
+    for key in ["SkirtHz", "SleeveSag", "TwistMax", "YawRateMax"] {
+        let physics = format!(r#"{{"cloth_sway":{{"material":"HeroMat","{key}":1}}}}"#);
+        let e = bake(tmp.path(), key, "", &physics).unwrap_err();
+        assert!(e.contains(key), "{e}");
+        assert!(!tmp.path().join(format!("{key}.glb")).exists());
+    }
 }
 
 #[test]
-fn cloth_past_f64_range_restarts_at_rest_and_is_counted() {
-    let tmp = walker("k3_cloth_hz");
-    let cloth = |extra: &str| {
-        format!(
-            r#"{{"cloth_sway":{{"material":"HeroMat","forearm_l":"hips","hand_l":"hand.R",
-            "forearm_r":"hips","hand_r":"hand.R"{extra}}}}}"#
-        )
-    };
-    let steps = |b: &Val| b.get("guards").get("cloth_nonfinite_steps").as_f64();
-    let calm = bake(tmp.path(), "calm", "", &cloth("")).unwrap();
-    assert_eq!(steps(&calm), 0.0, "{calm:?}");
-    // (2 pi Hz)^2 overflows f64 past about 1.9e153 Hz, so every driven step is non-finite
-    let wild = bake(
+fn nedo_validates_inputs_before_starting_the_solver() {
+    let tmp = walker("k3_cloth_inputs");
+    for (options, needle) in [
+        (r#""gravity":-1"#, "gravity"),
+        (r#""WindMode":"relative_air","SkirtDrag":0.04"#, "SkirtDrag"),
+        (r#""forearm_l":"missing_arm""#, "missing_arm"),
+    ] {
+        let physics = format!(r#"{{"cloth_sway":{{"material":"HeroMat",{options}}}}}"#);
+        let e = bake(tmp.path(), "invalid", "", &physics).unwrap_err();
+        assert!(e.contains(needle), "{e}");
+    }
+}
+
+#[test]
+#[ignore = "requires the NeDO runtime"]
+fn nedo_bakes_motion_to_explicit_secondary_bones() {
+    let tmp = walker("k3_nedo");
+    let baked = bake(
         tmp.path(),
-        "wild",
+        "garment",
         "",
-        &cloth(r#","SkirtHz":1e200,"SleeveHz":1e200,"TwistHz":1e200"#),
+        r#"{"cloth_sway":{"material":"HeroMat","gravity":9.81,"WindMode":"relative_air"},
+            "skirt_bones":["ankle.L"],"wind":[2,0,0]}"#,
     )
     .unwrap();
-    assert!(steps(&wild) > 0.0, "{wild:?}");
-    // a huge displacement cap is only a cap: it runs
-    bake(tmp.path(), "loose", "", &cloth(r#","SkirtMax":1e160"#)).unwrap();
-    // a belt hang whose square overflows f64 cannot give finite vertices: refused by name
-    let e = bake(tmp.path(), "huge", "", &cloth(r#","BeltAboveHips":1e160"#)).unwrap_err();
-    assert!(e.contains("BeltAboveHips) below 1e153 m"), "{e}");
+    assert_eq!(baked.get("cloth_backend").as_str(), "nedo");
+    assert_eq!(baked.get("cloth_bones").as_f64(), 1.0);
+    assert!(baked.get("posed_bone_frames").as_f64() > 0.0, "{baked:?}");
+    let guards = baked.get("guards").as_obj();
+    assert!(guards.contains_key("cloth_clamped_bone_frames"));
+    assert!(!guards.contains_key("yaw_rate_capped_steps"));
+    assert!(!guards.contains_key("cloth_nonfinite_steps"));
+    assert!(tmp.path().join("garment.glb").is_file());
 }
 
 /// Dry-run shot (fps 10, frames 0..=20) with `actors` (`@GLB` is a box); the trajectory file, or

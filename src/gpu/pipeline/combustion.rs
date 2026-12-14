@@ -19,6 +19,44 @@ pub(super) struct Volume {
     size: [usize; 2],
 }
 
+/// Keep one completed field on its owning GL context. The two levels contain
+/// all state read by burn.glsl. Lighting, view, draw steps and position are draw inputs.
+pub(super) struct Checkpoint {
+    pub config: Combustion,
+    pub volume: Volume,
+    pub stored: std::time::Instant,
+}
+impl Checkpoint {
+    pub fn bytes(&self) -> usize {
+        let [w, h] = self.volume.size;
+        // Two RGBA16F levels of flow and two fields with their full mip chains.
+        4 * (w * h * 4 + rgba8_mip_bytes(w, h))
+    }
+
+    pub fn reusable(&self, c: Combustion, target: usize) -> bool {
+        let prev = self.config;
+        let tick = self.volume.tick;
+        if tick == 0
+            || tick > target
+            || prev.resolution != c.resolution
+            || prev.wind.map(f32::to_bits) != c.wind.map(f32::to_bits)
+            || prev.smoke.to_bits() != c.smoke.to_bits()
+            || prev.turbulence.to_bits() != c.turbulence.to_bits()
+            || prev.fuel.to_bits() != c.fuel.to_bits()
+        {
+            return false;
+        }
+        // An edit after the checkpoint is safe only if every previous feed is identical.
+        prev.duration == c.duration
+            || (0..tick).all(|i| feed(prev, i).to_bits() == feed(c, i).to_bits())
+    }
+}
+
+fn feed(c: Combustion, tick: usize) -> f32 {
+    let time = tick as f32 / 60.;
+    c.fuel * ((c.duration - time) * 60.).clamp(0., 1.)
+}
+
 impl Volume {
     pub(super) fn new(gl: &Gl, n: usize, limit: usize) -> R<Self> {
         let cols = ((2 * n) as f64).sqrt().ceil() as usize;
@@ -117,11 +155,7 @@ impl Volume {
             gl.active_texture(1);
             gl.bind_texture(GL_TEXTURE_2D, src.flow);
             gl.u1f(p, "u_t", time);
-            gl.u1f(
-                p,
-                "u_feed",
-                c.fuel * ((c.duration - time) * 60.).clamp(0., 1.),
-            );
+            gl.u1f(p, "u_feed", feed(c, self.tick));
             gl.draw_arrays(GL_TRIANGLES, 0, 3);
             self.tick += 1;
         }
@@ -171,5 +205,37 @@ impl Volume {
             ((c.duration + 3. - self.tick as f32 / 60.) * 2.).clamp(0., 1.),
         );
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn combustion_restores_only_unchanged_physical_history() {
+        let c = Combustion::parse(&crate::parse(br#"{"pos":[0,0,0],"t1":2}"#).unwrap())
+            .unwrap()
+            .unwrap();
+        let checkpoint = Checkpoint {
+            config: c,
+            stored: std::time::Instant::now(),
+            volume: Volume {
+                tick: 30,
+                ..Default::default()
+            },
+        };
+        assert!(checkpoint.reusable(
+            Combustion {
+                light: 0.,
+                duration: 1.,
+                ..c
+            },
+            60
+        ));
+        assert!(checkpoint.reusable(c, 30));
+        assert!(!checkpoint.reusable(c, 29));
+        assert!(!checkpoint.reusable(Combustion { duration: 0.3, ..c }, 60));
+        assert!(!checkpoint.reusable(Combustion { wind: [1.; 3], ..c }, 60));
+        assert!(!checkpoint.reusable(Combustion { fuel: 0.8, ..c }, 60));
     }
 }
