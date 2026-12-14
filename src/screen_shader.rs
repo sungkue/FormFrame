@@ -7,7 +7,13 @@ use crate::{R, fail};
 use std::collections::BTreeMap;
 
 /// Declarations compiled before every pass file; `tool shader-prelude screen` prints it.
-pub(crate) const PRELUDE: &str = include_str!("gpu/screen/prelude.glsl");
+pub(crate) const PRELUDE: &str = concat!(
+    include_str!("gpu/screen/prelude.glsl"),
+    "\n",
+    include_str!("gpu/reconstruct.glsl"),
+    "\n// Bounded RGB reconstruction for warped screen coordinates (bottom-left origin).\n",
+    "vec3 ff_from_cubic(vec2 uv) { return ff_cubic_rgb(u_from, vec2(uv.x, 1.0-uv.y)); }\n",
+);
 /// Appended after the file: calls `transition` and keeps the alpha byte of `u_from` (readback bits).
 pub(crate) const MAIN: &str = include_str!("gpu/screen/main.glsl");
 /// Built-in passes, written in the same contract as user files.

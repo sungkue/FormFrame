@@ -10362,9 +10362,14 @@
           "description": "Red/blue fringe toward frame edges; 0 = off. Shift in px = value x 1.4 x r^3 (r = 1 at the edge midpoint).",
           "oneOf": [{"type":"boolean"}, {"type": "number", "minimum": 0, "maximum": 5}]
         },
+        "clarity": {
+          "title": "Preserve detail in RGB shots",
+          "description": "Quality preference enables this for supported PBR scenes. Suppresses inherited lens blur, fringe, grain and lifted blacks, with local contrast-limited sharpening based on final SSAA. Explicit fields win. False keeps the original look.",
+          "type": "boolean"
+        },
         "sharpen": {
           "title": "Sharpen, true = 0.5, false = 0",
-          "description": "Luma sharpening of the final display frame; 0 = off. Adds (luma - 4-neighbour mean) x 0.85 x value, capped at 28/255.",
+          "description": "Luma sharpening of the final display frame; 0 = off. Adds (luma - 4-neighbour mean) x 0.85 x value, limited to local luma extrema and 28/255.",
           "oneOf": [{"type":"boolean"}, {"type": "number", "minimum": 0, "maximum": 1}]
         },
         "tonemap": {
