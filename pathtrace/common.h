@@ -20,5 +20,5 @@ struct Params {
  float *guide; float guideCell; int pilot;
  float *lightCdf; unsigned nTriangles;
  int sampleStart,batch;
- float ior; int glassMaterial; float density; float3 albedo,lower,upper;
+ int hasSSS; float nearClip; float ior; int glassMaterial; float density; float3 albedo,lower,upper;
 };

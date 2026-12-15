@@ -1,6 +1,32 @@
 # FormFrame Path (experimental)
 
+AI agents should [check hardware and prepare the runtime](../docs/GUIDE.md#photoreal-setup-for-ai-agents) before running `formframe shot shot.json --photoreal on`. The same instructions are embedded in `formframe guide`. Use `--photoreal off` for normal rendering. Static GLB with camera motion requires the Windows RTX or experimental Apple Silicon Metal Path runtime. Uses env.hdr beside the job or automatic daylight / studio light, and writes to a fresh shot-photoreal directory by default.
+
 Static scene path integrator with Rust GLB ingestion, CUDA shading and OptiX traversal. Builds separately from the normal preview pipeline. This release targets Windows x64 and RTX 4070 (Ada). It needs a compatible NVIDIA driver, Python 3, numpy and opencv-python. It does not call Blender. The comparison harness separately uses bpy 4.5.3.
+
+## Apple Silicon preview
+
+For a release archive containing pathtrace/worker-metal, unpack the whole archive on Apple Silicon with macOS 14+ and Homebrew. Run setup once from the extracted folder. It installs FFmpeg, Open Image Denoise and Python via Homebrew, downloads Python wheels and AgX data, then checks the GPU. Keep the folder together.
+
+    bash pathtrace/setup-mac.sh
+    ./formframe shot shot.json --photoreal on
+
+For developers building from the source root on an arm64 Mac with macOS 14+, Metal ray tracing, Xcode Command Line Tools 15+ and Homebrew:
+
+    bash pathtrace/build-mac.sh
+    target/release/formframe shot shot.json --photoreal on
+
+The installer builds the worker and Rust CLI, installs Homebrew dependencies (including Rust if needed), creates a private Python environment, downloads hash-checked AgX data and runs GPU checks. Keep target/release/pathtrace next to formframe. No Blender installation is needed. OIDN denoising runs on CPU. The path integrator runs on Metal. Only use trusted worker directories and generated shaders.
+
+The worker builds a triangle acceleration structure once per scene. The shader is generated from device.cu and its headers to reuse the integrator, materials, Sobol sequence and light sampling. The generated source is specialized at runtime. Run the build again after modifying shared code. Metal has its own texture filtering, intersection and scheduling costs. Compare linear EXRs using check.py and inspect gpu.log and timelog.json before drawing performance conclusions. Results may differ across GPUs.
+
+This preview requires a physical Mac test before release. To repeat the GPU check run target/release/pathtrace/.venv/bin/python3 target/release/pathtrace/smoke.py. The separate --compile-only build option requires the Xcode Metal toolchain and does not exercise a GPU.
+
+## Photoreal scattering
+
+Outdoor detection estimates horizontal extent and height from the central 98% of sampled scene vertices in glTF metres. Wide sets (at least 12 m across and twice their height) receive height-varying air with directional scattering. This heuristic can misclassify large interiors or small courtyards. Supplied HDR lighting wins. Otherwise outdoor shots use a clear Rayleigh/Mie sky with a fixed sun and other shots use studio lights.
+
+Leaf and petal material names enable two-sided diffuse transmission. Skin and wax names enable an approximate bounded random walk for closed meshes (1 mm mean free path, blended with the surface response). This is not a measured skin profile. A path_materials entry with diffuse_transmission in [0,1] explicitly sets the thin-sheet fraction instead, including 0 for opaque. Rebuild ff-path, worker and PTX together. Test the fallback sky with python atmosphere.py.
 
 ## Movie output
 

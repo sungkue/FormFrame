@@ -88,6 +88,7 @@ static void loadScene(Input& in, Params& p, OptixDeviceContext ctx) {
         if(!(m.roughness>=0 && m.roughness<=1 && m.metallic>=0 && m.metallic<=1)) throw runtime_error("invalid material");
         float3 e=m.emission;
         if(!std::isfinite(e.x+e.y+e.z)||e.x<0||e.y<0||e.z<0) throw runtime_error("invalid emission");
+        if(m.normalMap<-1 && (-(m.normalMap+2)&255)==0)p.hasSSS=1;
         emits |= e.x+e.y+e.z>0;
     }
     if(emits){
@@ -109,7 +110,7 @@ static void loadScene(Input& in, Params& p, OptixDeviceContext ctx) {
     std::vector<Vertex>().swap(vertices);
     std::vector<uint4>().swap(tri);
     for(auto& m:mats)
-        for(int i:{m.baseMap,m.mrMap,m.normalMap})
+        for(int i:{m.baseMap,m.mrMap,m.normalMap < -1 ? -(m.normalMap+2)/256-1 : m.normalMap})
             if(i < -1 || (i>=0 && unsigned(i)>=nx)) throw runtime_error("invalid texture index");
     // Each color view decodes sRGB before bilinear filtering. Keep the raw
     // handle for packed scalar data even when an image serves both roles.
@@ -190,7 +191,8 @@ static OptixPipeline makePipeline(OptixDeviceContext ctx,Input& ptx,OptixShaderB
         fields.push_back({offsetof(Params,guide),sizeof(p.guide),&p.guide,"guide"});
         fields.push_back({offsetof(Params,pilot),sizeof(p.pilot),&p.pilot,"pilot"});
     }
-    if(p.density==0.f)fields.push_back({offsetof(Params,density),sizeof(p.density),&p.density,"density"});
+    fields.push_back({offsetof(Params,density),sizeof(p.density),&p.density,"density"});
+    fields.push_back({offsetof(Params,hasSSS),sizeof(p.hasSSS),&p.hasSSS,"subsurface"});
     if(p.glassMaterial<0)fields.push_back({offsetof(Params,glassMaterial),sizeof(p.glassMaterial),&p.glassMaterial,"glass"});
     if(!p.lightCdf)fields.push_back({offsetof(Params,lightCdf),sizeof(p.lightCdf),&p.lightCdf,"no emitters"});
     mod.boundValues=fields.empty()?nullptr:fields.data();
@@ -271,6 +273,11 @@ int main(int argc,char** argv) try {
         if(p.ior<=1 || p.density<0 || p.albedo.x<0 || p.albedo.x>1 || p.albedo.y<0 || p.albedo.y>1 ||
            p.albedo.z<0 || p.albedo.z>1 || p.lower.x>=p.upper.x || p.lower.y>=p.upper.y || p.lower.z>=p.upper.z)
             throw runtime_error("invalid glass IOR or medium parameters");
+    }
+    if(std::getenv("FORMFRAME_PT_HAZE")) p.density=-p.density;
+    if(const char* nearClip=std::getenv("FORMFRAME_PT_NEAR")){
+        p.nearClip=number<float>(nearClip);
+        if(p.nearClip<0)throw runtime_error("invalid near clip");
     }
     if(p.width<1 || p.height<1 || uint64_t(p.width)*p.height>(1u<<30) || p.spp<1 || p.depth<1)
         throw runtime_error("invalid render dimensions or samples");

@@ -34,7 +34,20 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binary
+        if: runner.os != 'macOS'
         run: cargo build --release --offline
+
+      - name: Build Apple Silicon CLI and Metal runtime
+        if: runner.os == 'macOS'
+        run: |
+          bash pathtrace/build-mac.sh --package
+          mkdir -p dist/bundle/pathtrace
+          cp target/release/pathtrace/{ff-path,worker-metal,path.metal,setup-mac.sh,*.py} dist/bundle/pathtrace/
+          cp pathtrace/README.md dist/bundle/pathtrace/
+          printf '%s\n' 'Apple Silicon, macOS 14+, Homebrew' 'First run: bash pathtrace/setup-mac.sh' './formframe shot shot.json --photoreal on' > dist/bundle/START.txt
+          test -x dist/bundle/pathtrace/worker-metal
+          test -x dist/bundle/pathtrace/ff-path
+          test -s dist/bundle/pathtrace/path.metal
 
       - name: Package release archive (Windows)
         if: runner.os == 'Windows'

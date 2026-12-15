@@ -10,6 +10,7 @@ import sys
 import numpy as np
 
 P, S, I, Z = C.c_void_p, C.c_char_p, C.c_int, C.c_size_t
+MAC = sys.platform == 'darwin'
 
 
 @contextlib.contextmanager
@@ -17,8 +18,10 @@ def filter_rgb(directory, mode, w, h):
     if mode == 'off':
         yield lambda rgb: rgb
         return
-    with os.add_dll_directory(str(directory)):
-        dll = C.CDLL(str(directory / 'OpenImageDenoise.dll'))
+    if MAC and mode == 'cuda':
+        raise ValueError('On macOS select --denoise cpu or off')
+    with contextlib.nullcontext() if MAC else os.add_dll_directory(str(directory)):
+        dll = C.CDLL(str(directory / ('libOpenImageDenoise.dylib' if MAC else 'OpenImageDenoise.dll')))
         def fn(name, ret, *args):
             f = getattr(dll, 'oidn' + name)
             f.argtypes, f.restype = args, ret
@@ -83,25 +86,30 @@ def movie(args, tmp):
     if runtime.is_dir():
         sys.path.insert(0, str(runtime))
     override = os.environ.get('FORMFRAME_FFMPEG')
+    still = getattr(args, 'still', False)
+    encoder = b'png' if still else b'libx264'
     candidates = [Path(override)] if override else [
-        Path(d)/'ffmpeg.exe' for d in os.get_exec_path() if Path(d).is_absolute()]
+        Path(d)/('ffmpeg' if MAC else 'ffmpeg.exe') for d in os.get_exec_path() if Path(d).is_absolute()]
     for ff in candidates:
         if not ff.is_absolute() or not ff.is_file():
             continue
         probe = subprocess.run([str(ff), '-hide_banner', '-encoders'],
                                capture_output=True, timeout=15)
-        if not probe.returncode and any(line.split()[1:2] == [b'libx264']
+        if not probe.returncode and any(line.split()[1:2] == [encoder]
                                         for line in probe.stdout.splitlines()):
             break
     else:
-        raise RuntimeError('Video requires FFmpeg with libx264 on PATH or an absolute FORMFRAME_FFMPEG path')
+        raise RuntimeError(f'Need FFmpeg with {encoder.decode()} on PATH or an absolute FORMFRAME_FFMPEG path')
     ff = str(ff)
     lib = Path(os.environ.get('FORMFRAME_OIDN_DIR', runtime / 'bpy')).resolve()
     if not lib.exists() and 'FORMFRAME_OIDN_DIR' not in os.environ:
         spec = importlib.util.find_spec('bpy')
         if spec and spec.origin:
             lib = Path(spec.origin).parent
-    config = Path(os.environ.get('FORMFRAME_OCIO_CONFIG', lib/'4.5/datafiles/colormanagement/config.ocio'))
+    color_root = runtime/'bpy' if MAC else lib
+    if MAC and 'FORMFRAME_OIDN_DIR' not in os.environ:
+        lib = Path(os.environ.get('HOMEBREW_PREFIX', '/opt/homebrew'))/'opt/open-image-denoise/lib'
+    config = Path(os.environ.get('FORMFRAME_OCIO_CONFIG', color_root/'4.5/datafiles/colormanagement/config.ocio'))
     if not config.is_file():
         raise RuntimeError('Missing AgX config. See pathtrace/README.md for video dependencies.')
     import PyOpenColorIO as ocio
@@ -110,10 +118,10 @@ def movie(args, tmp):
     gain = np.float32(2.0**args.ev)
     if not np.isfinite(gain) or gain <= 0:
         raise ValueError('Unrepresentable EV')
-    target = tmp / 'film.mp4'
+    target = tmp / ('film.png' if still else 'film.mp4')
     cmd = [ff, '-nostdin', '-loglevel','error','-f','rawvideo','-pix_fmt','rgb24',
            '-s',f'{args.width}x{args.height}','-r',str(args.fps),'-i','-',
-           '-c:v','libx264','-crf','16','-threads','5','-pix_fmt','yuv420p',str(target)]
+           *(['-frames:v','1','-update','1'] if still else ['-c:v','libx264','-crf','16','-threads','5','-pix_fmt','yuv420p']),str(target)]
     with filter_rgb(lib, args.denoise, args.width, args.height) as denoise:
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as enc:
             def emit(rgb):
@@ -125,4 +133,4 @@ def movie(args, tmp):
             yield emit
         if enc.returncode:
             raise RuntimeError(f'FFmpeg failed ({enc.returncode})')
-    target.replace(args.output / 'film.mp4')
+    target.replace(args.output / target.name)

@@ -27,6 +27,7 @@ D void primary(int x, int y, Rng &rng, float3 &origin, float3 &dir) {
 
   origin = cam.pos;
   dir = norm(add(fwd, add(mul(right, sx), mul(up, sy))));
+  if(params.nearClip>0)origin=add(origin,mul(dir,params.nearClip/dot(fwd,dir)));
 }
 
 // One axis of Waechter & Binder, Ray Tracing Gems ch. 6: ULP steps, or a fixed step near zero where ULPs get too small.

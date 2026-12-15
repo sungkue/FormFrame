@@ -49,18 +49,12 @@ D float3 bsdfToLocal(float3 n,float3 w){
 }
 
 // Returns BSDF * NdotL; pdf is the solid-angle density of sampleDir.
-D float3 evaluate(float3 n,float3 wo,float3 wi,float3 base,float metal,float rough,float &pdf){
+D float3 evaluate(float3 n,float3 wo,float3 wi,float3 base,float metal,float rough,float thin,float &pdf){
  pdf=0.f;
  float NV=dot(n,wo),NL=dot(n,wi);
+ bool back=NL<0.f&&thin>0.f;
+ if(back)NL=-NL;
  if(!(NV>0.f&&NL>0.f)) return make_float3(0.f,0.f,0.f); // negated form also rejects NaN
- float3 h=norm(add(wo,wi)),nxh=cross(n,h);
- float NH=dot(n,h),a=bsdfAlpha(rough),a2=a*a;
- float q=a2*NH*NH+dot(nxh,nxh); // |n x h|^2 instead of 1-NH^2 keeps precision at low roughness
- float ndf=a2/(PI*q*q);
- float sV=sqrtf(a2+(1.f-a2)*NV*NV),sL=sqrtf(a2+(1.f-a2)*NL*NL);
-
- float3 f0=bsdfF0(base,metal);
- float3 spec=mul(bsdfFresnel(f0,dot(wo,h)),ndf*.5f*NL/(NL*sV+NV*sL));
  float rowF=rough*E_RES;
  int row=min(E_RES-1,int(rowF));
  float f=rowF-row;
@@ -69,10 +63,6 @@ D float3 evaluate(float3 n,float3 wo,float3 wi,float3 base,float metal,float rou
  // A rough metal and a diffuse substrate under a dielectric coat are separate
  // materials. Interpolate the full responses, not the nonlinear MS coefficients.
  float gain=bsdfMS(.04f,avg.x);
- float3 metalGain=make_float3(bsdfMS(base.x,avg.x),bsdfMS(base.y,avg.x),bsdfMS(base.z,avg.x));
- float3 msGain=add(mul(metalGain,metal),mul(make_float3(gain,gain,gain),1.f-metal));
- if(avg.x<1.f)
-  spec=add(spec,mul(msGain,(1.f-v.x)*(1.f-l.x)/(1.f-avg.x)*NL/PI));
  // The substrate receives the energy left after single and multiple reflection.
  // Normalizing escape by its hemispherical mean closes the white furnace.
  float tv=1.f-v.y-gain*(1.f-v.x),tl=1.f-l.y-gain*(1.f-l.x);
@@ -80,17 +70,36 @@ D float3 evaluate(float3 n,float3 wo,float3 wi,float3 base,float metal,float rou
  float3 diff=mul(base,(1.f-metal)*tv*tl/ta*NL/PI);
 
  float p=bsdfSpecProb(NV,base,metal);
- pdf=p*ndf*.5f/(NV+sV)+(1.f-p)*NL/PI; // VNDF: G1(V)*ndf/(4 NV), simplified
+ // Split substrate energy between hemispheres. GGX stays on the incident side.
+ float share=back?thin:1.f-thin;
+ diff=mul(diff,share);
+ pdf=(1.f-p)*NL/PI*share;
+ if(back)return diff;
+ float3 h=norm(add(wo,wi)),nxh=cross(n,h);
+ float NH=dot(n,h),a=bsdfAlpha(rough),a2=a*a;
+ float q=a2*NH*NH+dot(nxh,nxh); // |n x h|^2 instead of 1-NH^2 keeps precision at low roughness
+ float ndf=a2/(PI*q*q);
+ float sV=sqrtf(a2+(1.f-a2)*NV*NV),sL=sqrtf(a2+(1.f-a2)*NL*NL);
+
+ float3 f0=bsdfF0(base,metal);
+ float3 spec=mul(bsdfFresnel(f0,dot(wo,h)),ndf*.5f*NL/(NL*sV+NV*sL));
+ float3 metalGain=make_float3(bsdfMS(base.x,avg.x),bsdfMS(base.y,avg.x),bsdfMS(base.z,avg.x));
+ float3 msGain=add(mul(metalGain,metal),mul(make_float3(gain,gain,gain),1.f-metal));
+ if(avg.x<1.f)
+  spec=add(spec,mul(msGain,(1.f-v.x)*(1.f-l.x)/(1.f-avg.x)*NL/PI));
+ pdf+=p*ndf*.5f/(NV+sV); // VNDF: G1(V)*ndf/(4 NV), simplified
  return add(spec,diff);
 }
 
-// May return a direction below the surface; evaluate then gives pdf 0 and the path must end.
-D float3 sampleDir(float3 n,float3 wo,float3 base,float metal,float rough,Rng &rng){
+// Reuse the mixture sample to select the diffuse hemisphere.
+D float3 sampleDir(float3 n,float3 wo,float3 base,float metal,float rough,float thin,Rng &rng){
  float pick=rnd(rng),u1=rnd(rng),u2=rnd(rng);
  float phi=2.f*PI*u1,c=cosf(phi),s=sinf(phi);
- if(pick>=bsdfSpecProb(dot(n,wo),base,metal)){
+ float p=bsdfSpecProb(dot(n,wo),base,metal);
+ if(pick>=p){
+  float side=pick-p<(1.f-p)*thin?-1.f:1.f;
   float r=sqrtf(u2);
-  return norm(bsdfToWorld(n,make_float3(r*c,r*s,sqrtf(1.f-u2))));
+  return norm(bsdfToWorld(n,make_float3(r*c,r*s,side*sqrtf(1.f-u2))));
  }
  // GGX VNDF by spherical caps (Dupuy & Benyoub 2023).
  float a=bsdfAlpha(rough);
@@ -98,5 +107,7 @@ D float3 sampleDir(float3 n,float3 wo,float3 base,float metal,float rough,Rng &r
  float z=(1.f-u2)*(1.f+vs.z)-vs.z,r=sqrtf(fmaxf(0.f,1.f-z*z));
  float3 m=add(make_float3(r*c,r*s,z),vs);
  float3 h=bsdfToWorld(n,norm(make_float3(a*m.x,a*m.y,m.z)));
- return norm(sub(mul(h,2.f*dot(wo,h)),wo));
+ float3 wi=norm(sub(mul(h,2.f*dot(wo,h)),wo));
+ // A rejected VNDF reflection must never be counted as diffuse transmission.
+ return dot(n,wi)>0.f?wi:make_float3(0.f,0.f,0.f);
 }

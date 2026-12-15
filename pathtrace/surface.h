@@ -1,6 +1,11 @@
 #pragma once
 
-struct Surface {float3 p,ng,n,base,emission; float metal,rough;};
+struct Surface {float3 p,ng,n,base,emission; float metal,rough,thin;};
+
+D bool validSide(const Surface &s,float3 wi){
+ float ng=dot(s.ng,wi),ns=dot(s.n,wi);
+ return (ng>0.f&&ns>0.f)||(s.thin>0.f&&ng<0.f&&ns<0.f);
+}
 
 D float3 surf_lerp(float3 a,float3 b,float3 c,float u,float v) {
  return add(mul(a,1.f-u-v),add(mul(b,u),mul(c,v)));
@@ -37,7 +42,15 @@ D Surface surface(unsigned id,float u,float v,float3 wo) {
  const float3 ns=dot(ni,ni)>1e-12f ? norm(ni) : s.ng;
  s.n=ns;
 
- if(m.normalMap>=0) {
+ // Photoreal export packs the thin-sheet fraction in negative normal map slots.
+ int normalMap=m.normalMap;
+ s.thin=0.f;
+ if(normalMap<-1){
+  int packed=-(normalMap+2);
+  normalMap=packed/256-1;
+  if(s.metal<1.f)s.thin=(packed&255)/255.f;
+ }
+ if(normalMap>=0) {
   const float du1=b.uv.x-a.uv.x, dv1=b.uv.y-a.uv.y;
   const float du2=c.uv.x-a.uv.x, dv2=c.uv.y-a.uv.y;
   const float det=du1*dv2-du2*dv1;
@@ -51,7 +64,7 @@ D Surface surface(unsigned id,float u,float v,float3 wo) {
     float3 bt=cross(ns,tg);
     // glTF: V runs down the image while green points up, so the bitangent is -dP/dv.
     if(dot(bt,dpdv)>0.f) bt=mul(bt,-1.f);
-    const float4 t=tex2D<float4>(params.textures[m.normalMap],tu,tv);
+    const float4 t=tex2D<float4>(params.textures[normalMap],tu,tv);
     const float x=(2.f*t.x-1.f)*m.normalScale, y=(2.f*t.y-1.f)*m.normalScale, z=2.f*t.z-1.f;
     const float3 np=add(add(mul(tg,x),mul(bt,y)),mul(ns,z));
     if(dot(np,np)>1e-12f) s.n=norm(np);

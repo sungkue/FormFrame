@@ -1,17 +1,20 @@
 """Run the experimental static FormFrame Path integrator. No Blender dependency."""
-import time
+import sys,time
+metal=sys.platform=="darwin"
 start=time.perf_counter()
 import contextlib,argparse,json,os,re,subprocess,tempfile
 from pathlib import Path
 import numpy as np
-from prepare import setup
+from prepare import setup,auto_keys,scene_bounds,outdoor_air
 from exr import write
 
 def run():
  a=argparse.ArgumentParser(description=__doc__)
  a.add_argument('job',type=Path)
- a.add_argument('environment',type=Path)
- a.add_argument('output',type=Path)
+ a.add_argument('--photoreal',action='store_true')
+ a.add_argument('--dry-run',action='store_true')
+ a.add_argument('environment',type=Path,nargs='?')
+ a.add_argument('output',type=Path,nargs='?')
  a.add_argument('--bin',type=Path,default=Path(__file__).resolve().parent)
  for name,value in dict(width=960,height=540,spp=128,depth=12,seed=42,first=0,count=1,step=1,glass=-1).items():
   a.add_argument('--'+name,type=int,default=value)
@@ -20,38 +23,93 @@ def run():
  a.add_argument('--guide-cell',type=float,help='opt-in world-space pilot grid width')
  a.add_argument('--sky-search',action='store_true',help='use exact binary search and save 64 MiB VRAM')
  a.add_argument('--video',action='store_true',help='also stream film.mp4 with AgX, OIDN and FFmpeg')
- a.add_argument('--denoise',choices=['cuda','cpu','off'],default='cuda',help='video only')
+ a.add_argument('--denoise',choices=['cuda','cpu','off'],default='cpu' if metal else 'cuda',help='video only')
  a.add_argument('--fps',type=float,default=24,help='playback rate of selected frames')
  a.add_argument('--ev',type=float,default=1.25,help='video exposure in stops')
  a.add_argument('--inspect',action='store_true')
  args=a.parse_args()
  exe=args.bin.resolve()
+ exporter=exe/('ff-path' if metal else 'ff-path.exe')
+ worker=[exe/'worker-metal',exe/'path.metal'] if metal else [exe/'worker.exe',exe/'device.ptx']
  if args.inspect:
-  return subprocess.call([exe/'ff-path.exe','--inspect',args.job])
- if min(args.width,args.height,args.spp,args.depth,args.count,args.step)<1 or args.first<0:
-  a.error('invalid size or frame range')
- if args.video and (args.width%2 or args.height%2 or not np.isfinite(args.fps) or args.fps<=0 or not np.isfinite(args.ev)):
-  a.error('video requires even dimensions, positive finite fps and finite EV')
- out=args.output
- out.mkdir(parents=True,exist_ok=False)
+  return subprocess.call([exporter,'--inspect',args.job])
  job=json.loads(args.job.read_bytes())
  keys=job.get('camera_keys')
- if not keys:
-  keys=[dict(job['camera'],frame=0)]
-  job['camera_keys']=keys
- if len(set(k['frame'] for k in keys))!=len(keys):a.error('duplicate camera key')
- for k in keys:
-  if set(k)-{'pos','target','frame','fov_deg','roll_deg'}:a.error('unsupported camera modifiers')
-  pos=np.array(k['pos'],float);target=np.array(k['target'],float)
-  if pos.shape!=(3,) or target.shape!=(3,) or not np.isfinite([pos,target]).all() or np.linalg.norm(pos-target)==0 or not 0<k.get('fov_deg',job.get('camera',{}).get('fov_deg',0))<180 or not np.isfinite(k.get('roll_deg',0)):a.error('invalid camera')
- with tempfile.TemporaryDirectory(dir=out) as tmp:
+ dest=None
+ if args.photoreal:
+  if args.environment or args.output:a.error('photoreal expects only a shot file')
+  if job.get('auto') is True:del job['auto']
+  near=job.get('camera',{}).pop('near_clip',0)
+  if not np.isfinite(near) or near<0:a.error('invalid camera near_clip')
+  base=args.job.parent
+  hdr=base/'env.hdr'
+  args.environment=hdr if hdr.exists() else None
+  args.video=True
+  size=job.pop('size',None)
+  args.width=job.pop('width',size or args.width)
+  args.height=job.pop('height',size or args.height)
+  args.fps=job.pop('fps',args.fps)
+  first=job.pop('start_frame',0)
+  last=job.pop('end_frame',keys[-1]['frame'] if keys else first)
+  if 'frame' in job:first=last=job.pop('frame')
+  if any(type(v)!=int or v<0 for v in (first,last,args.width,args.height)) or last<first or last>2147483647:
+   a.error('invalid dimensions or frame range')
+  args.first=first
+  args.count=last-first+1
+  if 'output' in job:
+   dest=base/job.pop('output')
+   if dest.exists():a.error(f'output exists: {dest}')
+   if dest.suffix.lower() not in ('.png','.mp4'):a.error('expected .png or .mp4')
+  args.still=dest.suffix.lower()=='.png' if dest else args.count==1
+  if args.count>1000000:a.error('too many frames for automatic camera interpolation')
+  if args.still and args.count!=1:a.error('PNG needs one frame')
+  stem=args.job.stem+'-photoreal'
+  args.output=base/stem
+  n=1
+  while args.output.exists():
+   n+=1
+   args.output=base/f'{stem}-{n}'
+  for actor in [job,*job.get('actors',[])]:
+   actor['model']=str((base/actor['model']).resolve())
+ elif not args.environment or not args.output or args.dry_run:
+  a.error('expected job environment output')
+ if min(args.width,args.height,args.spp,args.depth,args.count,args.step)<1 or args.first<0:
+  a.error('invalid size or frame range')
+ if args.video and ((not getattr(args,'still',False) and (args.width%2 or args.height%2)) or not np.isfinite(args.fps) or args.fps<=0 or (args.photoreal and not 1<=args.fps<=240) or not np.isfinite(args.ev)):
+  a.error('video requires even dimensions, fps 1..240 and finite EV')
+ out=args.output
+ if not args.dry_run:out.mkdir(parents=True,exist_ok=False)
+ with tempfile.TemporaryDirectory(dir=None if args.dry_run else out) as tmp:
   tmp=Path(tmp)
-  setup(args.environment,tmp/'sky',job,tmp/'cams',args.first,args.count,args.step)
-  subprocess.run([exe/'ff-path.exe',args.job,tmp/'scene'],check=True)
+  env=os.environ.copy()
+  for name in ('FORMFRAME_PT_HAZE','FORMFRAME_PT_PHOTO','FORMFRAME_PT_NEAR'):env.pop(name,None)
+  source=args.job
+  if args.photoreal:
+   env.update(FORMFRAME_PT_PHOTO='1',FORMFRAME_PT_NEAR=str(near))
+   source=tmp/'shot.json'
+   source.write_text(json.dumps(job),encoding='utf8')
+  subprocess.run([exporter,source,tmp/'scene'],check=True,env=env)
+  if args.photoreal:
+   bounds=scene_bounds(tmp/'scene')
+   keys=job['camera_keys']=auto_keys(dict(job,width=args.width,height=args.height),tmp/'scene',args.first,args.count,bounds)
+   args.medium=outdoor_air(bounds,keys)
+   if args.medium:env['FORMFRAME_PT_HAZE']='1'
+   args.lighting='HDR' if args.environment else 'daylight' if args.medium else 'studio'
+  if not keys:
+   keys=[dict(job['camera'],frame=0)]
+   job['camera_keys']=keys
+  if len(set(k['frame'] for k in keys))!=len(keys):a.error('duplicate camera key')
+  for k in keys:
+   if set(k)-{'pos','target','frame','fov_deg','roll_deg'}:a.error('unsupported camera modifiers')
+   pos=np.array(k['pos'],float);target=np.array(k['target'],float)
+   if pos.shape!=(3,) or target.shape!=(3,) or not np.isfinite([pos,target]).all() or np.linalg.norm(pos-target)==0 or not 0<k.get('fov_deg',job.get('camera',{}).get('fov_deg',0))<180 or not np.isfinite(k.get('roll_deg',0)):a.error('invalid camera')
+  if args.dry_run:
+   print(json.dumps(dict(photoreal=True,frames=args.count,settings=vars(args)),default=str))
+   return 0
+  setup(args.environment,tmp/'sky',job,tmp/'cams',args.first,args.count,args.step,outdoor=args.photoreal and bool(args.medium))
   prep=time.perf_counter()-start
   controls=[args.width,args.height,args.spp,args.depth,args.seed,args.glass,args.ior,*(args.medium or [0,1,1,1,-1,-1,-1,1,1,1])]
-  cmd=[exe/'worker.exe',exe/'device.ptx',tmp/'scene',tmp/'sky',tmp/'cams',tmp,*map(str,controls)]
-  env=os.environ.copy()
+  cmd=[*worker,tmp/'scene',tmp/'sky',tmp/'cams',tmp,*map(str,controls)]
   env.update(FORMFRAME_PT_FIRST=str(args.first),FORMFRAME_PT_STEP=str(args.step))
   env.pop('FORMFRAME_PT_GUIDE_CELL',None)
   if args.guide_cell is not None:env['FORMFRAME_PT_GUIDE_CELL']=str(args.guide_cell)
@@ -75,7 +133,7 @@ def run():
       if not np.isfinite(rgb).all() or np.any(rgb<0):raise ValueError(f'Invalid radiance in {done}')
       frame=args.first+done*args.step
       write(tmp/'frame.exr',args.width,args.height,rgb)
-      (tmp/'frame.exr').replace(out/f'{frame:04}.exr')
+      (tmp/'frame.exr').rename(out/f'{frame:04}.exr')
       raw.unlink()
       if emit:emit(rgb)
       done+=1
@@ -85,8 +143,17 @@ def run():
    if proc.returncode:raise subprocess.CalledProcessError(proc.returncode,cmd)
    if done!=args.count:raise RuntimeError('Missing frame events. Rebuild worker and PTX together.')
    gpu=time.perf_counter()-start-prep
- report=dict(engine='FormFrame Path',settings=vars(args),prepare_s=prep,worker_s=gpu,total_s=time.perf_counter()-start)
+ report=dict(engine='FormFrame Path',backend='Metal' if metal else 'OptiX',settings=vars(args),prepare_s=prep,worker_s=gpu,total_s=time.perf_counter()-start)
  (out/'timelog.json').write_text(json.dumps(report,default=str,indent=2))
- print(report)
+ if args.photoreal:
+  film=out/('film.png' if args.still else 'film.mp4')
+  if dest:
+   dest.parent.mkdir(parents=True,exist_ok=True)
+   film.rename(dest)
+  report['output']=str(dest or film)
+ print(json.dumps(report,default=str))
  return 0
-if __name__=='__main__':raise SystemExit(run())
+if __name__=='__main__':
+ try:raise SystemExit(run())
+ except subprocess.CalledProcessError as e:raise SystemExit(e.returncode)
+ except (ValueError,KeyError,TypeError,OSError,RuntimeError) as e:raise SystemExit(f'path: {e}')
