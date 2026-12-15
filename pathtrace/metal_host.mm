@@ -119,7 +119,7 @@ struct Renderer {
         // Optional arguments must still be bound. Avoid aliasing writable guide storage.
         for(int i=2;i<15;i++) if(!buffers[i]) buffers[i]=allocate(16);
     }
-    void dispatch(const Params& p) {
+    id<MTLCommandBuffer> dispatch(const Params& p) {
         @autoreleasepool {
             auto commands=[queue commandBuffer];
             auto enc=[commands computeCommandEncoder];
@@ -133,7 +133,7 @@ struct Renderer {
             [enc dispatchThreads:MTLSizeMake(p.width,p.height,1) threadsPerThreadgroup:MTLSizeMake(w,h,1)];
             [enc endEncoding];
             [commands commit];
-            waitForGPU(commands);
+            return commands;
         }
     }
 };
@@ -283,6 +283,8 @@ static int render(int argc,char** argv) {
     size_t size=size_t(p.width)*p.height*sizeof(float3);
 
     gpu.buffers[10]=gpu.allocate(size);
+    id<MTLBuffer> spare=nil;
+    if(cameras.size()>1) spare=gpu.allocate(size);
     if(const char* cell=std::getenv("FORMFRAME_PT_GUIDE_CELL")){
         p.guideCell=number<float>(cell);
         if(p.guideCell<=0)throw runtime_error("guide cell width must be positive");
@@ -311,7 +313,7 @@ static int render(int argc,char** argv) {
         for(size_t k=0;k<std::min(size_t(3),cameras.size());++k){
             p.camera=cameras[(cameras.size()-1)*k/2];
             p.seed=int(unsigned(seed)^0x85ebca77u^unsigned(k));
-            gpu.dispatch(p);
+            waitForGPU(gpu.dispatch(p));
         }
         p.pilot=0;
     }
@@ -322,25 +324,43 @@ static int render(int argc,char** argv) {
         auto frame=Clock::now();
         p.camera=cameras[i];
         p.seed=int(unsigned(seed)+startFrame+unsigned(i)*stride);
+        // One tracked queue preserves accumulation order. setBytes snapshots p.
+        // Submit the next batch before retiring the previous one (at most two live).
+        id<MTLCommandBuffer> previous=nil;
+        double gpuSeconds=0;
+        unsigned batches=0;
+        auto retire=[&] {
+            if(!previous) return;
+            waitForGPU(previous);
+            gpuSeconds+=previous.GPUEndTime-previous.GPUStartTime;
+        };
         for(p.sampleStart=0;p.sampleStart<p.spp;p.sampleStart+=p.batch){
             // Keep large frames responsive without changing sample count or order.
             p.batch=std::min(p.spp-p.sampleStart,std::clamp(4194304/(p.width*p.height),1,16));
-            gpu.dispatch(p);
+            auto current=gpu.dispatch(p);
+            retire();
+            previous=current;
+            ++batches;
         }
+        retire(); // Every batch must succeed before publishing a frame.
         if(writer.valid()){ writer.get(); printf("ready=%zu\n",i-1); fflush(stdout); }
-        // Snapshot the shared Metal buffer so the next frame can render during disk I/O.
-        std::vector<float3> cpu(size/sizeof(float3));
-        std::memcpy(cpu.data(),gpu.buffers[10].contents,size);
+        // The last writer is done. Keep this frame alive in the new writer
+        // and render directly into the other shared buffer.
+        id<MTLBuffer> pixels=gpu.buffers[10];
+        if(spare){
+            gpu.buffers[10]=spare;
+            spare=pixels;
+        }
         double trace=seconds(frame);
         char filename[32];
         snprintf(filename,sizeof(filename),"%04zu.raw",i);
-        writer=std::async(std::launch::async,[cpu=std::move(cpu),size,path=out/filename](){
+        writer=std::async(std::launch::async,[pixels,size,path=out/filename](){
             std::ofstream file(path,std::ios::binary);
-            file.write(reinterpret_cast<const char*>(cpu.data()),size);
+            file.write(static_cast<const char*>(pixels.contents),size);
             file.close();
             if(!file) throw runtime_error("failed to write raw frame");
         });
-        printf("frame=%zu render_readback_s=%.6f frame_s=%.6f\n",i,trace,seconds(frame));
+        printf("frame=%zu render_readback_s=%.6f frame_s=%.6f batches=%u gpu_s=%.6f\n",i,trace,seconds(frame),batches,gpuSeconds);
         fflush(stdout);
     }
     writer.get();
