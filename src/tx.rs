@@ -444,19 +444,32 @@ impl TxStore {
         Ok(cp)
     }
 
+    #[cfg(test)]
     pub fn find_rollback_chain(
         &mut self,
         model_path: &Path,
         steps: usize,
         checkpoint_id: Option<&str>,
     ) -> R<(DeltaSnapshot, Vec<String>, usize)> {
-        let mut target = canonical_or_abs(model_path);
+        let plan = self.plan_rollback_chain(model_path, steps, checkpoint_id)?;
+        Ok((plan.snap, plan.reverted_ops, plan.remaining))
+    }
+
+    fn plan_rollback_chain(
+        &mut self,
+        model_path: &Path,
+        steps: usize,
+        checkpoint_id: Option<&str>,
+    ) -> R<RollbackPlan> {
+        let model_canon = canonical_or_abs(model_path);
+        let mut target = model_canon.clone();
         let mut expected: Option<String> = None;
         let mut reverted_ops = Vec::new();
+        let mut reverted_for_model = Vec::new();
         let mut child_seq = u64::MAX;
         loop {
             self.open(target.parent().ok_or("missing model directory")?)?;
-            let (index, cur) = self
+            let (_, cur) = self
                 .entries
                 .iter()
                 .enumerate()
@@ -475,8 +488,18 @@ impl TxStore {
                 return fail("undo: invalid checkpoint chain");
             }
             reverted_ops.push(cur.op.clone());
+            if target == model_canon {
+                reverted_for_model.push(cur.checkpoint_id.clone());
+            }
             if checkpoint_id.map_or(reverted_ops.len() == steps, |id| id == cur.checkpoint_id) {
-                return Ok((cur.clone(), reverted_ops, index));
+                let snap = cur.clone();
+                let remaining = self.count_ancestors(&snap)?;
+                return Ok(RollbackPlan {
+                    snap,
+                    reverted_ops,
+                    reverted_for_model,
+                    remaining,
+                });
             }
             let Some(parent) = &cur.parent_checkpoint else {
                 if let Some(id) = checkpoint_id {
@@ -494,6 +517,106 @@ impl TxStore {
             expected = Some(parent.clone());
         }
     }
+
+    fn count_ancestors(&mut self, snap: &DeltaSnapshot) -> R<usize> {
+        let mut count = 0usize;
+        let mut child_seq = snap.seq;
+        let mut target = snap.source_model.clone();
+        let mut expected = snap.parent_checkpoint.clone();
+        while let Some(parent_id) = expected {
+            let Some(dir) = target.parent() else {
+                break;
+            };
+            self.open(dir)?;
+            let Some(prev) = self
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.target_output == target && e.checkpoint_id == parent_id)
+            else {
+                break;
+            };
+            if prev.seq >= child_seq {
+                break;
+            }
+            count += 1;
+            child_seq = prev.seq;
+            target = prev.source_model.clone();
+            expected = prev.parent_checkpoint.clone();
+        }
+        Ok(count)
+    }
+
+    fn commit_rollback(
+        &mut self,
+        model_path: &Path,
+        reverted_for_model: &[String],
+        snap: &DeltaSnapshot,
+    ) -> R<()> {
+        let model_canon = canonical_or_abs(model_path);
+        let continuation = if let Some(parent_id) = &snap.parent_checkpoint
+            && snap.source_model != model_canon
+        {
+            if let Some(src_dir) = snap.source_model.parent() {
+                self.open(src_dir)?;
+                self.entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.target_output == snap.source_model && e.checkpoint_id == *parent_id)
+                    .cloned()
+                    .map(|mut parent| {
+                        parent.target_output = model_canon.clone();
+                        parent
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let dir = model_canon
+            .parent()
+            .ok_or("missing model directory")?
+            .to_path_buf();
+        self.open(&dir)?;
+        self.entries.retain(|e| {
+            !(e.target_output == model_canon && reverted_for_model.contains(&e.checkpoint_id))
+        });
+        if let Some(cont) = continuation
+            && !self
+                .entries
+                .iter()
+                .any(|e| e.target_output == model_canon && e.checkpoint_id == cont.checkpoint_id)
+        {
+            let insert_at = self
+                .entries
+                .iter()
+                .position(|e| e.seq > cont.seq)
+                .unwrap_or(self.entries.len());
+            self.entries.insert(insert_at, cont);
+        }
+
+        let journal = journal_path_for_dir(&dir);
+        if self.entries.is_empty() {
+            if journal.try_exists()? {
+                std::fs::remove_file(&journal)?;
+            }
+        } else {
+            let (bytes, count) = encode_journal(self.entries.iter().rev())?;
+            let skip = self.entries.len() - count;
+            crate::contract_types::atomic_write(&journal, &bytes)?;
+            self.entries.drain(..skip);
+        }
+        Ok(())
+    }
+}
+
+struct RollbackPlan {
+    snap: DeltaSnapshot,
+    reverted_ops: Vec<String>,
+    reverted_for_model: Vec<String>,
+    remaining: usize,
 }
 
 pub fn execute_undo(
@@ -518,9 +641,14 @@ pub fn execute_undo(
     }
     let cp_arg = j["checkpoint_id"].s().ok();
 
-    let (snap, reverted_ops, remaining) = {
+    let RollbackPlan {
+        snap,
+        reverted_ops,
+        reverted_for_model,
+        remaining,
+    } = {
         let mut store = tx.lock().unwrap();
-        store.find_rollback_chain(model_path, steps, cp_arg)?
+        store.plan_rollback_chain(model_path, steps, cp_arg)?
     };
 
     let mut doc = current_model.doc.clone();
@@ -602,6 +730,8 @@ pub fn execute_undo(
     Model::load(&out.tmp)?;
     let invalidated = if replace_target {
         out.finish_replace()?;
+        let mut store = tx.lock().unwrap();
+        store.commit_rollback(model_path, &reverted_for_model, &snap)?;
         Some(canonical_or_abs(dst))
     } else {
         out.finish()?;
@@ -767,5 +897,114 @@ mod tests {
             "expected lightweight snapshot without 5000-vert mesh, got {} bytes",
             snap.snapshot_bytes
         );
+    }
+
+    fn write_minimal_glb(path: &Path) -> R<()> {
+        let doc = obj([
+            ("asset", obj([("version", st("2.0"))])),
+            ("buffers", arr([obj([("byteLength", num(0))])])),
+            ("scenes", arr([obj([("nodes", arr([num(0)]))])])),
+            ("scene", num(0)),
+            (
+                "nodes",
+                arr([obj([
+                    ("name", st("Root")),
+                    ("translation", nums([0.0, 0.0, 0.0])),
+                    ("rotation", nums([0.0, 0.0, 0.0, 1.0])),
+                    ("scale", nums([1.0, 1.0, 1.0])),
+                ])]),
+            ),
+        ]);
+        let out = crate::model::write_glb(doc, &[], &[], path)?;
+        out.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_undo_pops_checkpoints_across_chained_and_same_file_edits() -> R<()> {
+        let tmp =
+            std::env::temp_dir().join(format!("ff_tx_inplace_undo_pop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+
+        // Case 1: chained edits a.glb -> b.glb (cp-0001) -> c.glb (cp-0002), then two in-place undos on c.glb.
+        let a = tmp.join("a.glb");
+        let b = tmp.join("b.glb");
+        let c = tmp.join("c.glb");
+        write_minimal_glb(&a)?;
+        write_minimal_glb(&b)?;
+        write_minimal_glb(&c)?;
+
+        let mut ma = Model::load(&a)?;
+        ma.rest[0].t = V(1.0, 0.0, 0.0);
+        let mut mb = Model::load(&b)?;
+        mb.rest[0].t = V(2.0, 0.0, 0.0);
+
+        let tx = Mutex::new(TxStore::default());
+        {
+            let mut store = tx.lock().unwrap();
+            let p1 = store.latest_checkpoint_for(&a)?;
+            let s1 = store.next_seq_for(&b)?;
+            store.commit(DeltaSnapshot::capture(&ma, &a, &b, "clip-edit", p1, s1)?)?;
+            let p2 = store.latest_checkpoint_for(&b)?;
+            let s2 = store.next_seq_for(&c)?;
+            store.commit(DeltaSnapshot::capture(&mb, &b, &c, "clip-edit", p2, s2)?)?;
+        }
+
+        let u1_req = obj([
+            ("model", st(&c.to_string_lossy())),
+            ("in_place", J::Bool(true)),
+            ("steps", num(1)),
+        ]);
+        let (u1_res, _) = execute_undo(&u1_req, Arc::new(Model::load(&c)?), &tx)?;
+        assert_eq!(u1_res["checkpoint_id"].s()?, "cp-0002");
+        assert_eq!(u1_res["remaining_checkpoints"].u()?, 1);
+        assert!((Model::load(&c)?.rest[0].t.0 - 2.0).abs() < 1e-6);
+
+        let (u2_res, _) = execute_undo(&u1_req, Arc::new(Model::load(&c)?), &tx)?;
+        assert_eq!(u2_res["checkpoint_id"].s()?, "cp-0001");
+        assert_eq!(u2_res["remaining_checkpoints"].u()?, 0);
+        assert!((Model::load(&c)?.rest[0].t.0 - 1.0).abs() < 1e-6);
+
+        // Third undo on c.glb must fail cleanly, while b.glb keeps its cp-0001 checkpoint.
+        assert!(execute_undo(&u1_req, Arc::new(Model::load(&c)?), &tx).is_err());
+        let mut reopened = TxStore::default();
+        assert_eq!(reopened.latest_checkpoint_for(&c)?, None);
+        assert_eq!(
+            reopened.latest_checkpoint_for(&b)?.as_deref(),
+            Some("cp-0001")
+        );
+
+        // Case 2: same-file in-place edits d.glb -> d.glb -> d.glb, then step back twice and verify journal cleanup.
+        let same_dir = tmp.join("same");
+        fs::create_dir_all(&same_dir)?;
+        let d = same_dir.join("d.glb");
+        write_minimal_glb(&d)?;
+        let tx_same = Mutex::new(TxStore::default());
+        {
+            let mut store = tx_same.lock().unwrap();
+            let p1 = store.latest_checkpoint_for(&d)?;
+            let s1 = store.next_seq_for(&d)?;
+            store.commit(DeltaSnapshot::capture(&ma, &d, &d, "clip-edit", p1, s1)?)?;
+            let p2 = store.latest_checkpoint_for(&d)?;
+            let s2 = store.next_seq_for(&d)?;
+            store.commit(DeltaSnapshot::capture(&mb, &d, &d, "clip-edit", p2, s2)?)?;
+        }
+        let d_req = obj([
+            ("model", st(&d.to_string_lossy())),
+            ("in_place", J::Bool(true)),
+            ("steps", num(1)),
+        ]);
+        let (du1, _) = execute_undo(&d_req, Arc::new(Model::load(&d)?), &tx_same)?;
+        assert_eq!(du1["checkpoint_id"].s()?, "cp-0002");
+        assert_eq!(du1["remaining_checkpoints"].u()?, 1);
+
+        let (du2, _) = execute_undo(&d_req, Arc::new(Model::load(&d)?), &tx_same)?;
+        assert_eq!(du2["checkpoint_id"].s()?, "cp-0001");
+        assert_eq!(du2["remaining_checkpoints"].u()?, 0);
+        assert!(!journal_path_for_dir(&same_dir).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }

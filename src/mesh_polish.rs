@@ -888,21 +888,26 @@ fn edge_bevel_manifold(
                 get_or_create_arc(v, va, vb, PI * 0.5, &mut sector_positions, &mut corner_arcs);
             loop_vids.extend(&arc[..arc.len() - 1]);
         }
-        // Compute expected outward normal at vertex v (average of sector corner points from center or sum of incident normals)
+        // Compute expected outward normal at vertex v from area-weighted incident face normals
+        // (falls back to pv - c_loop only if incident normals cancel).
         let mut avg_n = V::default();
+        for &ti in &vert_tris[v] {
+            avg_n = avg_n + tri_n[ti] * tri_a[ti].max(1e-12);
+        }
         let pv = tm.pos[v];
         let mut loop_sum = V::default();
         for &id in &loop_vids {
             loop_sum = loop_sum + sector_positions[id];
         }
         let c_loop = loop_sum * (1.0 / loop_vids.len() as f64);
-        // Expected outward normal points from c_loop toward pv!
-        let n_out = if (pv - c_loop).len() > 1e-12 {
-            (pv - c_loop).unit()
+        let to_pv = pv - c_loop;
+        let n_out = if avg_n.len() > 1e-12 {
+            avg_n.unit()
+        } else if to_pv.len() > 1e-12 {
+            to_pv.unit()
         } else {
             V::Y
         };
-        let _ = &mut avg_n;
         // Place corner apex on spherical bevel cap (~70% toward c_loop from pv)
         let apex_pos = pv + (c_loop - pv) * 0.70;
         let apex_id = sector_positions.len();
@@ -927,8 +932,7 @@ fn edge_bevel_manifold(
             // One inner ring halfway along rounded dome toward apex for smooth catchlight transitions
             let mut inner_ring = Vec::with_capacity(n_ring);
             for &id in &loop_vids {
-                let p = sector_positions[id].lerp(apex_pos, 0.52)
-                    + n_out * ((pv - c_loop).len() * 0.14);
+                let p = sector_positions[id].lerp(apex_pos, 0.52) + to_pv * 0.14;
                 let nid = sector_positions.len();
                 sector_positions.push(p);
                 inner_ring.push(nid);
@@ -2897,5 +2901,139 @@ fn welded_fallback(mesh: &Mesh) -> TriMesh {
     TriMesh {
         pos: mesh.verts.clone(),
         tris: mesh.triangles.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notched_cube_trimesh() -> TriMesh {
+        // 2x2x2 cube [0,2]^3 with the [1,2]^3 octant removed, built via 6-neighborhood voxel faces
+        // so (1,1,1) is a closed manifold concave 3-edge inner corner with outward normals (+X,+Y,+Z).
+        let occ = |x: isize, y: isize, z: isize| -> bool {
+            (0..=1).contains(&x)
+                && (0..=1).contains(&y)
+                && (0..=1).contains(&z)
+                && !(x == 1 && y == 1 && z == 1)
+        };
+        let mut vid = BTreeMap::<[usize; 3], usize>::new();
+        let mut pos = Vec::<V>::new();
+        let mut vert = |x: isize, y: isize, z: isize| -> usize {
+            let key = [x as usize, y as usize, z as usize];
+            if let Some(&id) = vid.get(&key) {
+                return id;
+            }
+            let id = pos.len();
+            pos.push(V(x as f64, y as f64, z as f64));
+            vid.insert(key, id);
+            id
+        };
+        let mut tris = Vec::<[usize; 3]>::new();
+        let mut push_quad = |q: [[isize; 3]; 4]| {
+            let i0 = vert(q[0][0], q[0][1], q[0][2]);
+            let i1 = vert(q[1][0], q[1][1], q[1][2]);
+            let i2 = vert(q[2][0], q[2][1], q[2][2]);
+            let i3 = vert(q[3][0], q[3][1], q[3][2]);
+            tris.push([i0, i1, i2]);
+            tris.push([i0, i2, i3]);
+        };
+        for x in 0..=1 {
+            for y in 0..=1 {
+                for z in 0..=1 {
+                    if !occ(x, y, z) {
+                        continue;
+                    }
+                    if !occ(x + 1, y, z) {
+                        push_quad([
+                            [x + 1, y, z],
+                            [x + 1, y + 1, z],
+                            [x + 1, y + 1, z + 1],
+                            [x + 1, y, z + 1],
+                        ]);
+                    }
+                    if !occ(x - 1, y, z) {
+                        push_quad([[x, y, z], [x, y, z + 1], [x, y + 1, z + 1], [x, y + 1, z]]);
+                    }
+                    if !occ(x, y + 1, z) {
+                        push_quad([
+                            [x, y + 1, z],
+                            [x, y + 1, z + 1],
+                            [x + 1, y + 1, z + 1],
+                            [x + 1, y + 1, z],
+                        ]);
+                    }
+                    if !occ(x, y - 1, z) {
+                        push_quad([[x, y, z], [x + 1, y, z], [x + 1, y, z + 1], [x, y, z + 1]]);
+                    }
+                    if !occ(x, y, z + 1) {
+                        push_quad([
+                            [x, y, z + 1],
+                            [x + 1, y, z + 1],
+                            [x + 1, y + 1, z + 1],
+                            [x, y + 1, z + 1],
+                        ]);
+                    }
+                    if !occ(x, y, z - 1) {
+                        push_quad([[x, y, z], [x, y + 1, z], [x + 1, y + 1, z], [x + 1, y, z]]);
+                    }
+                }
+            }
+        }
+        TriMesh { pos, tris }
+    }
+
+    #[test]
+    fn edge_bevel_concave_corner_caps_keep_consistent_outward_winding() {
+        let tm = notched_cube_trimesh();
+        let diag = V(1.0, 1.0, 1.0).unit();
+        for segments in [1usize, 2usize] {
+            let (out, _) = edge_bevel_manifold(&tm, 45.0, 0.08, 0.25, segments, f64::INFINITY)
+                .expect("manifold notched cube should bevel cleanly");
+
+            let mut dir_counts = BTreeMap::<(usize, usize), usize>::new();
+            for &[a, b, c] in &out.tris {
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    *dir_counts.entry((u, v)).or_insert(0) += 1;
+                }
+            }
+            assert!(
+                !dir_counts.is_empty(),
+                "bevel output must not be empty for segments={segments}"
+            );
+            for (&(u, v), &cnt) in &dir_counts {
+                assert_eq!(
+                    cnt, 1,
+                    "segments={segments}: directed edge ({u}, {v}) count={cnt} (expected 1)"
+                );
+                assert_eq!(
+                    dir_counts.get(&(v, u)).copied().unwrap_or(0),
+                    1,
+                    "segments={segments}: opposite directed edge ({v}, {u}) missing"
+                );
+            }
+
+            let corner = V(1.0, 1.0, 1.0);
+            let corner_tris: Vec<[usize; 3]> = out
+                .tris
+                .iter()
+                .copied()
+                .filter(|&[a, b, c]| {
+                    let centroid = (out.pos[a] + out.pos[b] + out.pos[c]) * (1.0 / 3.0);
+                    (centroid - corner).len() < 0.20
+                })
+                .collect();
+            assert!(
+                !corner_tris.is_empty(),
+                "segments={segments}: expected corner-cap triangles near concave corner (1,1,1)"
+            );
+            for t in corner_tris {
+                let n = tri_normal(&out.pos, t);
+                assert!(
+                    n.dot(diag) > 0.0,
+                    "segments={segments}: concave corner tri {t:?} has inward normal {n:?}"
+                );
+            }
+        }
     }
 }

@@ -593,6 +593,7 @@ impl WorldFx {
         let mut out = vec![];
         for pattern in patterns {
             let mut entry = obj([("match", st(&pattern))]);
+            let mut any = false;
             let hit = self.names.iter().enumerate().find_map(|(ai, meshes)| {
                 meshes
                     .iter()
@@ -601,9 +602,18 @@ impl WorldFx {
             });
             if let Some((ai, mid, paint)) = hit {
                 let patch = self.patch(ai, mid, end, key_frame, paint);
-                entry["emissive"] = nums(patch.emission.unwrap_or(paint.base_emission(mid)));
-                entry["color"] = nums(patch.color.unwrap_or(paint.base_color(mid)));
-                entry["roughness"] = J::Num(patch.rough.unwrap_or(paint.base_rough(mid)));
+                if let Some(e) = patch.emission {
+                    entry["emissive"] = nums(e);
+                    any = true;
+                }
+                if let Some(c) = patch.color {
+                    entry["color"] = nums(c);
+                    any = true;
+                }
+                if let Some(r) = patch.rough {
+                    entry["roughness"] = J::Num(r);
+                    any = true;
+                }
             } else if let Some((a, b, u)) = self
                 .groups
                 .iter()
@@ -616,15 +626,20 @@ impl WorldFx {
                     |x: Option<[f64; 3]>, y: Option<[f64; 3]>| x.zip(y).map(|(x, y)| mix3(x, y, u));
                 if let Some(e) = keyed3(a.emissive, b.emissive) {
                     entry["emissive"] = nums(e);
+                    any = true;
                 }
                 if let Some(c) = keyed3(a.color, b.color) {
                     entry["color"] = nums(c);
+                    any = true;
                 }
                 if let Some((x, y)) = a.roughness.zip(b.roughness) {
                     entry["roughness"] = J::Num(x + (y - x) * u);
+                    any = true;
                 }
             }
-            out.push(entry);
+            if any {
+                out.push(entry);
+            }
         }
         arr(out)
     }
@@ -669,9 +684,11 @@ pub fn inherit_job(j: &J) -> R<Option<(J, J)>> {
         if keyed.contains(&pattern) {
             continue;
         }
-        let overridden = j["material_overrides"].list()?.iter().any(|o| {
-            o["match"].s().is_ok_and(|p| p.to_lowercase() == pattern) && o["emissive"] != J::Null
-        });
+        let field_overridden = |field: &str| -> R<bool> {
+            Ok(j["material_overrides"].list()?.iter().any(|o| {
+                o["match"].s().is_ok_and(|p| p.to_lowercase() == pattern) && o[field] != J::Null
+            }))
+        };
         let mut key = obj([("frame", num(0)), ("match", st(&pattern))]);
         let mut any = false;
         for (src, dst) in [
@@ -679,7 +696,7 @@ pub fn inherit_job(j: &J) -> R<Option<(J, J)>> {
             ("color", "color"),
             ("roughness", "roughness"),
         ] {
-            if m[src] != J::Null && !(overridden && src == "emissive") {
+            if m[src] != J::Null && !field_overridden(src)? {
                 key[dst] = m[src].clone();
                 any = true;
             }
@@ -1219,5 +1236,140 @@ mod tests {
         let (pos, yaw, ground, _) = inherit_actor(&state, "prop", 0).unwrap();
         assert!((yaw - 135.).abs() < 1e-9, "{yaw}");
         assert_eq!((pos.a(), ground), ([1., 0., 2.], 0.));
+    }
+
+    #[test]
+    fn material_state_omits_unkeyed_fields_for_wildcards() {
+        let mut model = crate::model::Model {
+            deps: vec![],
+            doc: obj([
+                ("asset", obj([("version", st("2.0"))])),
+                (
+                    "materials",
+                    arr([
+                        obj([
+                            ("name", st("cel_armor_chest")),
+                            (
+                                "pbrMetallicRoughness",
+                                obj([
+                                    ("baseColorFactor", nums([0.86, 0.88, 0.92, 1.0])),
+                                    ("roughnessFactor", J::Num(0.42)),
+                                ]),
+                            ),
+                        ]),
+                        obj([
+                            ("name", st("cel_armor_cape")),
+                            (
+                                "pbrMetallicRoughness",
+                                obj([
+                                    ("baseColorFactor", nums([0.15, 0.20, 0.70, 1.0])),
+                                    ("roughnessFactor", J::Num(0.85)),
+                                ]),
+                            ),
+                        ]),
+                    ]),
+                ),
+            ]),
+            bin: vec![],
+            names: vec!["root".into()],
+            parent: vec![None],
+            order: vec![0],
+            rest: vec![Tr::default()],
+            meshes: vec![
+                crate::model::Mesh {
+                    targets: vec![],
+                    defaults: vec![],
+                    material: Some(0),
+                    double_sided: false,
+                    uv: vec![],
+                    node: 0,
+                    verts: vec![],
+                    normals: vec![],
+                    colors: vec![],
+                    shell_mask: vec![],
+                    triangles: vec![],
+                    weights: vec![],
+                    binds: vec![],
+                },
+                crate::model::Mesh {
+                    targets: vec![],
+                    defaults: vec![],
+                    material: Some(1),
+                    double_sided: false,
+                    uv: vec![],
+                    node: 0,
+                    verts: vec![],
+                    normals: vec![],
+                    colors: vec![],
+                    shell_mask: vec![],
+                    triangles: vec![],
+                    weights: vec![],
+                    binds: vec![],
+                },
+            ],
+        };
+        let _ = &mut model;
+        let paints = Materials::load_budget(&model, &J::Null, 0).unwrap();
+        let shot = obj([(
+            "material_keys",
+            arr([obj([
+                ("frame", num(0)),
+                ("match", st("cel_armor*")),
+                ("emissive", nums([0.0, 0.0, 0.0])),
+            ])]),
+        )]);
+        let fx = WorldFx::parse(&shot, vec!["knight".into()], &[&model]).unwrap();
+        let mats = fx.material_state(0, 0.0, &[Some(&paints)]);
+        let items = mats.list().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["match"].s().unwrap(), "cel_armor*");
+        assert!(items[0]["emissive"] != J::Null);
+        assert_eq!(items[0]["color"], J::Null);
+        assert_eq!(items[0]["roughness"], J::Null);
+    }
+
+    #[test]
+    fn inherit_job_respects_color_and_roughness_material_overrides() {
+        let dir =
+            std::env::temp_dir().join(format!("ff_shot_world_inherit_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("cut1_state.json");
+        let state = obj([
+            ("formframe_state", num(1)),
+            ("lights", arr([])),
+            ("actors", arr([])),
+            ("triggers", arr([])),
+            (
+                "materials",
+                arr([obj([
+                    ("match", st("cel_armor*")),
+                    ("emissive", nums([2.0, 0.5, 0.1])),
+                    ("color", nums([0.86, 0.88, 0.92])),
+                    ("roughness", J::Num(0.42)),
+                ])]),
+            ),
+        ]);
+        std::fs::write(&state_path, state.dump()).unwrap();
+
+        let cut2 = obj([
+            ("initial_state", st(&state_path.to_string_lossy())),
+            (
+                "material_overrides",
+                arr([obj([
+                    ("match", st("cel_armor*")),
+                    ("color", nums([0.95, 0.1, 0.1])),
+                    ("roughness", J::Num(0.8)),
+                ])]),
+            ),
+        ]);
+        let (inherited, _) = inherit_job(&cut2).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let keys = inherited["material_keys"].list().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["match"].s().unwrap(), "cel_armor*");
+        assert!(keys[0]["emissive"] != J::Null);
+        assert_eq!(keys[0]["color"], J::Null);
+        assert_eq!(keys[0]["roughness"], J::Null);
     }
 }
