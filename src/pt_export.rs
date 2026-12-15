@@ -1,0 +1,350 @@
+//! Static, opaque, double-sided metallic/roughness interchange for the OptiX worker.
+//! Source values are glTF linear factors and unconverted RGBA8 maps, not preview lighting.
+use crate::{
+    R, fail,
+    json::{J, arr, num, obj, parse, st},
+    material::Materials,
+    math::V,
+    model::Model,
+};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+pub fn export(job: &Path, out: &Path) -> Result<(), String> {
+    write_scene(job, Some(out))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub fn inspect(job: &Path) -> R<J> {
+    write_scene(job, None)
+}
+
+fn overrides(j: &J) -> R<BTreeMap<&str, &J>> {
+    let mut rules = BTreeMap::new();
+    let Some(rows) = j.obj()?.get("path_materials") else {
+        return Ok(rules);
+    };
+    for row in rows.items()? {
+        let name = row["name"].s()?;
+        if name.trim().is_empty() || rules.insert(name, row).is_some() {
+            return fail("path_materials: empty or duplicate name");
+        }
+        if row.obj()?.len() == 1 {
+            return fail("path_materials: expected one or more factors");
+        }
+        for (k, v) in row.obj()? {
+            let valid = match k.as_str() {
+                "name" => true,
+                "base" => v.numbers::<3>()?.iter().all(|x| (0.0..=1.0).contains(x)),
+                "emission" => v
+                    .numbers::<3>()?
+                    .iter()
+                    .all(|x| (0.0..=f32::MAX as f64).contains(x)),
+                "roughness" | "metallic" => (0.0..=1.0).contains(&v.f()?),
+                _ => false,
+            };
+            if !valid {
+                return fail(&format!("path_materials: invalid {k} for {name}"));
+            }
+        }
+    }
+    Ok(rules)
+}
+
+fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R<()> {
+    for k in a.obj()?.keys() {
+        if !matches!(k.as_str(), "model" | "clip" | "offset" | "label")
+            && !(root
+                && matches!(
+                    k.as_str(),
+                    "op" | "actors" | "camera" | "camera_keys" | "path_materials"
+                ))
+        {
+            unsupported.push(format!("{prefix}{k}"));
+        }
+    }
+    if root && a["op"] != J::Null && a["op"].s()? != "shot" {
+        return fail("path: expected shot");
+    }
+    if a["clip"] != J::Null && a["clip"].s()? != "@rest" {
+        return fail("path: only @rest is supported");
+    }
+    Ok(())
+}
+
+fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
+    let budget = crate::system::mem_budget_bytes();
+    let j = parse(&crate::buffers::read_file(job, budget as u64)?)?;
+    let mut unsupported = Vec::new();
+    validate(&j, true, &mut unsupported, "")?;
+    for (i, a) in j["actors"].list()?.iter().enumerate() {
+        validate(a, false, &mut unsupported, &format!("actors[{i}]."))?;
+    }
+    if out.is_some() && !unsupported.is_empty() {
+        return fail(&format!(
+            "path: unsupported fields {}",
+            unsupported.join(", ")
+        ));
+    }
+    let rules = overrides(&j)?;
+    let mut names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut nv = 0usize;
+    let mut nf = 0usize;
+    let mut verts = Vec::new();
+    let mut faces = Vec::new();
+    let mut mats = Vec::new();
+    let mut images = Vec::new();
+    let mut nt = 0i32;
+    let options = obj([("quality", st("high"))]);
+    for a in std::iter::once(&j).chain(j["actors"].list()?) {
+        let path = job.parent().unwrap_or(Path::new(".")).join(a["model"].s()?);
+        let [x, y, z] = if a["offset"] == J::Null {
+            [0.; 3]
+        } else {
+            a["offset"].numbers()?
+        };
+        let offset = V(x, y, z);
+        let model = Model::load(&path)?;
+        if !model.doc["extensionsUsed"].list()?.is_empty() {
+            return fail(&format!(
+                "path: unsupported glTF extensions on {}",
+                path.display()
+            ));
+        }
+        let world = model.world(&model.rest);
+        let paints = Materials::load_budget(&model, &options, budget)?;
+        let mut ids = BTreeMap::new();
+        for (id, tex) in paints.image_entries() {
+            let (w, h, rgba) = tex.dims_rgba();
+            if out.is_some() {
+                images.extend(u32::try_from(w)?.to_le_bytes());
+                images.extend(u32::try_from(h)?.to_le_bytes());
+                images.extend_from_slice(rgba);
+            }
+            ids.insert(id, nt);
+            nt = nt.checked_add(1).ok_or("too many textures")?;
+        }
+        for (mid, m) in model.meshes.iter().enumerate() {
+            let mut p = paints.paint_desc(mid);
+            let mut name = "";
+            if let Some(id) = m.material {
+                let mat = &model.doc["materials"].items()?[id];
+                name = mat["name"].s().unwrap_or("");
+                if mat["alphaMode"] != J::Null && mat["alphaMode"].s()? != "OPAQUE"
+                    || p.maps[4].is_some()
+                    || p.unlit
+                {
+                    return fail(&format!(
+                        "path: unsupported alpha, emission map or unlit material {id} on {}",
+                        path.display()
+                    ));
+                }
+            }
+            let material = u32::try_from(mats.len() / 48)?;
+            names
+                .entry(name.into())
+                .or_default()
+                .push(material as usize);
+            if let Some(rule) = rules.get(name) {
+                if rule["base"] != J::Null {
+                    p.factor[..3].copy_from_slice(&rule["base"].numbers::<3>()?);
+                }
+                if rule["emission"] != J::Null {
+                    p.emission = rule["emission"].numbers()?;
+                }
+                p.metallic = rule["metallic"].opt_f(p.metallic)?;
+                p.rough = rule["roughness"].opt_f(p.rough)?;
+            }
+            let base = u32::try_from(nv)?;
+            nv += m.verts.len();
+            nf += m.triangles.len();
+            for f in [
+                p.factor[0],
+                p.factor[1],
+                p.factor[2],
+                p.metallic,
+                p.rough,
+                p.scale,
+            ] {
+                mats.extend((f as f32).to_le_bytes());
+            }
+            let mut uv_set = None;
+            for slot in [0, 2, 1] {
+                let index = if let Some(map) = p.maps[slot] {
+                    if map.wrap != [10497; 2] || uv_set.is_some_and(|set| set != map.uv) {
+                        return fail(&format!(
+                            "path: unsupported sampler or multiple UV sets on mesh {mid}"
+                        ));
+                    }
+                    uv_set = Some(map.uv);
+                    *ids.get(&map.image).ok_or("missing path texture")?
+                } else {
+                    -1i32
+                };
+                mats.extend(index.to_le_bytes());
+            }
+            for f in p.emission {
+                mats.extend((f as f32).to_le_bytes());
+            }
+            let uv = uv_set.and_then(|set| paints.uv_set(mid, set));
+            if uv_set.is_some() && uv.is_none_or(|v| v.len() != m.verts.len()) {
+                return fail("path: invalid UVs");
+            }
+            if out.is_none() {
+                continue;
+            }
+            for (idx, (pos, n)) in m
+                .skin(&world)
+                .into_iter()
+                .zip(m.skin_normals(&world))
+                .enumerate()
+            {
+                let color = m.colors.get(idx).copied().unwrap_or([1.; 4]);
+                for v in (pos + offset)
+                    .a()
+                    .into_iter()
+                    .chain(n.unit().a())
+                    .chain(uv.map_or([0.; 2], |u| u[idx]))
+                    .map(|v| v as f32)
+                    .chain(color[..3].iter().copied())
+                {
+                    if !v.is_finite() {
+                        return fail("path: invalid vertex");
+                    }
+                    verts.extend(v.to_le_bytes());
+                }
+            }
+            for tri in &m.triangles {
+                for &idx in tri {
+                    faces.extend(
+                        base.checked_add(u32::try_from(idx)?)
+                            .ok_or("path index overflow")?
+                            .to_le_bytes(),
+                    );
+                }
+                faces.extend(material.to_le_bytes());
+            }
+        }
+    }
+    if let Some(name) = rules.keys().find(|name| !names.contains_key(**name)) {
+        return fail(&format!("path_materials: unknown material {name}"));
+    }
+    if nf == 0 {
+        return fail("path: no triangles");
+    }
+    let counts = [
+        0x31544646,
+        u32::try_from(nv)?,
+        u32::try_from(nf)?,
+        u32::try_from(mats.len() / 48)?,
+        nt as u32,
+    ];
+    let Some(out) = out else {
+        return Ok(obj([
+            ("supported", J::Bool(unsupported.is_empty())),
+            ("unsupported_fields", arr(unsupported.iter().map(|s| st(s)))),
+            ("vertices", num(nv)),
+            ("triangles", num(nf)),
+            ("material_count", num(mats.len() / 48)),
+            ("textures", num(nt as usize)),
+            (
+                "materials",
+                arr(names.into_iter().map(|(name, indices)| {
+                    obj([
+                        ("name", st(&name)),
+                        ("indices", arr(indices.into_iter().map(num))),
+                    ])
+                })),
+            ),
+        ]));
+    };
+    let mut w = BufWriter::new(File::create_new(out)?);
+    for n in counts {
+        w.write_all(&n.to_le_bytes())?;
+    }
+    for bytes in [verts, faces, mats, images] {
+        w.write_all(&bytes)?;
+    }
+    w.flush()?;
+    Ok(J::Null)
+}
+
+#[test]
+fn reject_unsupported_path_animation() {
+    assert!(
+        validate(
+            &parse(br#"{"model":"s.glb","clip":"walk"}"#).unwrap(),
+            false,
+            &mut vec![],
+            ""
+        )
+        .is_err()
+    );
+    assert!(
+        validate(
+            &parse(br#"{"model":"s.glb","clip":"@rest","offset":[0,0,1]}"#).unwrap(),
+            false,
+            &mut vec![],
+            ""
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn path_overrides_validate_types_and_ranges() {
+    let valid=parse(br#"{"path_materials":[{"name":"Lamp","emission":[5,0,2],"base":[1,0,0],"metallic":0,"roughness":1}]}"#).unwrap();
+    assert_eq!(overrides(&valid).unwrap().len(), 1);
+    for bad in ["null", "0", "[1,2]", "[1,-1,2]", r#""red""#] {
+        let mut j = valid.clone();
+        j["path_materials"] = arr([obj([
+            ("name", st("Lamp")),
+            ("emission", parse(bad.as_bytes()).unwrap()),
+        ])]);
+        assert!(overrides(&j).is_err());
+    }
+}
+
+/// Explicit route only. A missing worker must not degrade an offline request to preview.
+pub(crate) fn command(args: &[String]) -> R<()> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        println!(
+            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|cpu|off]\nExperimental static GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX worker, Python, numpy, OpenCV. See pathtrace/README.md."
+        );
+        return Ok(());
+    }
+    if args[0] == "--inspect" {
+        if args.len() != 2 {
+            return fail("usage: formframe path --inspect job.json");
+        }
+        println!("{}", inspect(Path::new(&args[1]))?.dump());
+        return Ok(());
+    }
+    let env = std::env::var_os("FORMFRAME_PATH_DIR");
+    let dir = match env {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::current_exe()?
+            .parent()
+            .ok_or("no executable directory")?
+            .join("pathtrace"),
+    };
+    let script = dir.join("render.py");
+    if !script.is_file() {
+        return fail(
+            "path: missing worker package. Set FORMFRAME_PATH_DIR or install pathtrace next to formframe.",
+        );
+    }
+    let status = std::process::Command::new("python")
+        .arg(script)
+        .args(args)
+        .status()?;
+    if !status.success() {
+        return fail("path rendering failed; no preview substituted");
+    }
+    Ok(())
+}

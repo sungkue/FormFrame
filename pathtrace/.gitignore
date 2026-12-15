@@ -1,0 +1,7 @@
+__pycache__/
+*.obj
+*.lib
+*.exp
+*.exe
+*.ptx
+runtime/

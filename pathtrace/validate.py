@@ -1,0 +1,161 @@
+"""Validate a FormFrame .fft scene. Exit code: 0 valid (warnings allowed), 1 invalid."""
+import argparse
+import sys
+
+import numpy as np
+
+MAGIC = 0x31544646  # "FFT1"
+MAX_TEXTURE_DIM = 32768  # CUDA 2D array limit
+U4 = np.dtype("<u4")
+# Packed on-disk layouts; sizes must match the static_assert in common.h.
+VERTEX = np.dtype([("p", "<f4", 3), ("n", "<f4", 3), ("uv", "<f4", 2), ("color", "<f4", 3)])
+MAT = np.dtype([
+    ("base", "<f4", 3), ("metallic", "<f4"), ("roughness", "<f4"), ("normalScale", "<f4"),
+    ("baseMap", "<i4"), ("mrMap", "<i4"), ("normalMap", "<i4"), ("emission", "<f4", 3),
+])
+assert VERTEX.itemsize == 44 and MAT.itemsize == 48
+
+
+def flag(out, mask, message):
+    """Append message with the count and first row where mask (1D or 2D) is true."""
+    rows = mask.any(axis=1) if mask.ndim == 2 else mask
+    count = np.count_nonzero(rows)
+    if count:
+        out.append(f"{message}: {count} (first at {int(np.argmax(rows))})")
+
+
+def outside01(a):
+    return (a < 0) | (a > 1)
+
+
+def check_floats(label, rows, errors, stats):
+    for name in rows.dtype.names:
+        values = rows[name]
+        if values.dtype.kind == "f":
+            flag(errors, ~np.isfinite(values), f"{label}.{name} non-finite")
+        if len(values):
+            stats.append(f"{label}.{name}: min {values.min(axis=0)} max {values.max(axis=0)}")
+
+
+def validate(data):
+    """Check a uint8 array holding a whole .fft file; return (errors, warnings, stats)."""
+    errors, warnings, stats = [], [], []
+    offset = 0
+
+    def take(dtype, count, what):
+        nonlocal offset
+        size = dtype.itemsize * count
+        if size > len(data) - offset:
+            raise ValueError(f"truncated {what}: need {size} bytes at offset {offset}, "
+                             f"have {len(data) - offset}")
+        chunk = data[offset:offset + size].view(dtype)
+        offset += size
+        return chunk
+
+    try:
+        magic, nv, nt, nm, ntex = take(U4, 5, "header").tolist()
+        if magic != MAGIC:
+            raise ValueError(f"bad magic 0x{magic:08x}, expected 0x{MAGIC:08x}")
+        stats.append(f"vertices {nv}, triangles {nt}, materials {nm}, textures {ntex}")
+        vertices = take(VERTEX, nv, "vertices")
+        triangles = take(U4, nt * 4, "triangles").reshape(-1, 4)
+        materials = take(MAT, nm, "materials")
+    except ValueError as e:
+        return [str(e)], warnings, stats
+
+    for name, count in (("vertices", nv), ("triangles", nt), ("materials", nm)):
+        if not count:
+            errors.append(f"no {name}")
+
+    with np.errstate(all="ignore"):  # non-finite input is reported, not warned about
+        check_floats("vertex", vertices, errors, stats)
+        check_floats("material", materials, errors, stats)
+
+        flag(warnings, np.abs(np.linalg.norm(vertices["n"], axis=1) - 1) > 1e-2,
+             "vertex normals not unit length")
+        flag(warnings, outside01(vertices["uv"]), "UV outside [0,1] (needs wrap addressing)")
+        flag(warnings, vertices["color"] < 0, "negative vertex color")
+
+        bad_index = triangles[:, :3] >= nv
+        flag(errors, bad_index, f"triangle vertex index >= {nv}")
+        flag(errors, triangles[:, 3] >= nm, f"triangle material id >= {nm}")
+        corners = vertices["p"][triangles[~bad_index.any(axis=1), :3]].astype(np.float64)
+        area = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0],
+                                       corners[:, 2] - corners[:, 0]), axis=1) / 2
+        degenerate = np.count_nonzero(area == 0)
+        if degenerate:
+            warnings.append(f"zero-area triangles: {degenerate}")
+        stats.append(f"surface area {area.sum():.6g}")
+
+        flag(errors, outside01(materials["metallic"]), "metallic outside [0,1]")
+        flag(errors, outside01(materials["roughness"]), "roughness outside [0,1]")
+        flag(errors, materials["emission"] < 0, "negative emission")
+        flag(warnings, outside01(materials["base"]), "base color outside [0,1]")
+        for name in ("baseMap", "mrMap", "normalMap"):
+            ids = materials[name].astype(np.int64)  # ntex is u32 and may exceed i32
+            flag(errors, (ids < -1) | (ids >= ntex), f"{name} outside [-1,{ntex})")
+
+    try:
+        for i in range(ntex):
+            w, h = take(U4, 2, f"texture {i} size").tolist()
+            if not (0 < w <= MAX_TEXTURE_DIM and 0 < h <= MAX_TEXTURE_DIM):
+                errors.append(f"texture {i}: bad size {w}x{h}")
+            pixels = take(np.dtype("u1"), w * h * 4, f"texture {i} pixels").reshape(-1, 4)
+            if len(pixels):
+                stats.append(f"texture {i}: {w}x{h} mean rgba {pixels.mean(axis=0).round(1)}")
+        if offset != len(data):
+            errors.append(f"{len(data) - offset} trailing bytes after offset {offset}")
+    except ValueError as e:
+        errors.append(str(e))
+    return errors, warnings, stats
+
+
+def self_test():
+    def scene(index=2, material=0, base_map=0, x=0.0, tail=b""):
+        v = np.zeros(3, VERTEX)
+        v["p"] = np.eye(3)
+        v["p"][0, 1] = x
+        v["n"] = (0, 0, 1)
+        m = np.zeros(1, MAT)
+        m["baseMap"], m["mrMap"], m["normalMap"] = base_map, -1, -1
+        blob = (np.array([MAGIC, 3, 1, 1, 1], U4).tobytes() + v.tobytes()
+                + np.array([0, 1, index, material], U4).tobytes() + m.tobytes()
+                + np.array([1, 1], U4).tobytes() + b"\xff" * 4 + tail)
+        return np.frombuffer(blob, np.uint8)
+
+    good = scene()
+    assert validate(good)[:2] == ([], []), validate(good)
+    bad_magic = good.copy()
+    bad_magic[0] = 0
+    for bad in (scene(index=3), scene(material=1), scene(base_map=1), scene(base_map=-2),
+                scene(x=np.nan), scene(tail=b"\0"), good[:-1], good[:100], good[:3], bad_magic):
+        assert len(validate(bad)[0]) == 1, validate(bad)
+    print("self-test passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scene", nargs="?", default="scene.fft")
+    parser.add_argument("--self-test", action="store_true", help="run built-in checks and exit")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    try:
+        data = np.asarray(np.memmap(args.scene, np.uint8, "r"))
+    except (OSError, ValueError) as e:  # ValueError: empty file
+        print(f"ERROR: cannot read {args.scene}: {e}", file=sys.stderr)
+        return 1
+    errors, warnings, stats = validate(data)
+    for line in stats:
+        print(line)
+    for line in warnings:
+        print(f"WARNING: {line}")
+    for line in errors:
+        print(f"ERROR: {line}")
+    print(f"{'INVALID' if errors else 'OK'}: {len(errors)} errors, {len(warnings)} warnings")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

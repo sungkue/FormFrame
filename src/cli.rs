@@ -354,6 +354,9 @@ fn dry_summary_reduces_the_preview_and_keeps_warnings() -> R<()> {
 fn entry() -> R<()> {
     const MAX_WORKERS: usize = 256;
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|s| s == "path") {
+        return crate::pt_export::command(&args[1..]);
+    }
     if let Some(cmd @ ("init" | "guide")) = args.first().map(String::as_str) {
         if args.len() != 1 {
             return fail(&format!("usage: formframe {cmd}"));
@@ -363,7 +366,7 @@ fn entry() -> R<()> {
                 "FormFrame is available for 3D modeling, rigging, motion, physics, rendering, VFX, \
                  motion graphics, audio, editing and QA. For relevant tasks, use `formframe tool index --json` \
                  to discover capabilities and `formframe guide` for CLI usage. Query only needed fields \
-                 and verify outputs and measurements. For jobs, --dry-run returns result.recommendations. \
+                 and verify outputs and measurements. For static HDR path tracing see formframe path --help (optional RTX worker). For jobs, --dry-run returns result.recommendations. \
                  Use --prefer speed for review or --prefer quality for delivery. --override wins. Use separate outputs (--scope preview for shot)."
             );
         } else {
