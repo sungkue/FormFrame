@@ -557,6 +557,21 @@ fn fixture_selfcheck() {
         "negative control: translated RightForeArm not detected: {bad:?}"
     );
 
+    let broken = score(&cup, "Broken", "");
+    let deltas = broken
+        .get("suggested_patches")
+        .as_arr()
+        .iter()
+        .map(|p| p.get("patch").get("deltas").as_arr_or_empty())
+        .find(|d| d.len() > 1)
+        .expect("all bad bone lengths should be corrected together");
+    for frame in [10, 40, 50] {
+        assert!(deltas.iter().any(|d| {
+            d.get("from_frame").as_f64() == frame as f64
+                && d.get("to_frame").as_f64() == frame as f64
+        }));
+    }
+
     // Source clips: grips fail (hand is nowhere near the prop).
     let g = score(&cup, "Idle", &format!(r#","grip_checks":[{CUP_GRIP}]"#));
     assert_eq!(grip_status(&g, 0), "FAIL", "{g:?}");

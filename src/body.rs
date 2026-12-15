@@ -1223,6 +1223,17 @@ fn build(c: &Ctx, o: &Over) -> R<Body> {
         let list = pelvis
             .zip(chest)
             .map(|(p, ch)| c.between(p, ch))
+            .or_else(|| {
+                let p = pelvis?;
+                let last = c
+                    .named(SPINE, true)
+                    .into_iter()
+                    .filter(|&i| c.under(i, p))
+                    .max_by_key(|&i| c.up(i).count())?;
+                let mut path = c.between(p, last);
+                path.push(last);
+                Some(path)
+            })
             .unwrap_or_default();
         if !list.is_empty() {
             src.insert("spine", list_src(&list, &[SPINE, CHEST]));
@@ -1555,6 +1566,21 @@ mod tests {
     fn all(n: usize) -> Vec<usize> {
         (0..n).collect()
     }
+
+    #[test]
+    fn incomplete_trunk_keeps_named_spine_segments() {
+        let nodes = [
+            ("mixamorig:Hips", None, [0., 0.95, 0.]),
+            ("mixamorig:Spine", Some(0), [0., 1.20, 0.]),
+            ("mixamorig:Spine1", Some(1), [0., 1.45, 0.]),
+            ("cheek", Some(1), [0.1, 1.20, 0.]),
+        ];
+        let m = rig(&nodes, &all(nodes.len()), &[]);
+        let b = Body::resolve(&m, &J::Null, "rig_roles").unwrap();
+        assert_eq!(b.chest, None);
+        assert_eq!(b.spine, [1, 2]);
+    }
+
     fn close(a: V, b: V) -> bool {
         (a - b).len() < 1e-9
     }

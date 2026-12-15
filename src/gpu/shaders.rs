@@ -3413,6 +3413,7 @@ uniform sampler2D u_rt1;
 uniform sampler2D u_rt4;
 uniform vec2 u_size;
 uniform int u_ink;
+uniform int u_color_auto; // 1: stroke = owning surface colour * AUTO_OUTLINE_SHADE
 uniform vec3 u_color;
 uniform vec4 u_params0; // width_px, depth_thresh, normal_thresh, curv_str
 uniform vec4 u_params1; // dist_falloff, light_taper, dry_brush, ink_noise
@@ -3449,6 +3450,7 @@ void main() {{
     float step_v = clamp(eff_w, 0.5, 10.0);
     float max_e = 0.0;
     vec2 stroke_dir = vec2(0.0, 1.0);
+    ivec2 own = px; // pixel whose surface owns the strongest edge; curvature stays on the centre
 
     if (zc > 0.0 && u_params0.w > 0.0) {{
         ivec2 cdir[4] = ivec2[](ivec2(1,0), ivec2(-1,0), ivec2(0,1), ivec2(0,-1));
@@ -3503,6 +3505,7 @@ void main() {{
         if (e > max_e) {{
             max_e = e;
             stroke_dir = vec2(-dirs[i].y, dirs[i].x);
+            own = zn > zc ? sx : px; // inverse depth: larger is nearer
         }}
     }}
     if (max_e <= 1e-4) return;
@@ -3518,9 +3521,11 @@ void main() {{
     if (u_ink != 0 && zc > 0.0) {{
         alpha *= clamp(u_center_depth * zc * 1.2, 0.45, 1.0);
     }}
-    out_hdr.rgb = mix(col.rgb, u_color * min(edge_light * 16.0, 1.0), clamp(alpha, 0.0, 1.0));
+    vec3 line_col = u_color_auto != 0 ? texelFetch(u_hdr, own, 0).rgb * {shade:?} : u_color;
+    out_hdr.rgb = mix(col.rgb, line_col * min(edge_light * 16.0, 1.0), clamp(alpha, 0.0, 1.0));
 }}
-"#
+"#,
+        shade = crate::film::AUTO_OUTLINE_SHADE
     )
 }
 

@@ -3383,9 +3383,7 @@
               }
             },
             "required": [
-              "bone",
-              "from_frame",
-              "to_frame"
+              "bone"
             ],
             "additionalProperties": false
           }
@@ -8106,7 +8104,7 @@
           "type": "string"
         },
         "mode": {
-          "description": "extract only reports travel; in_place removes it; keep re-exports as is.",
+          "description": "extract reports travel. in_place removes it at the highest moving translation channel above the bone, or at the bone itself. keep re-exports the original motion.",
           "enum": [
             "extract",
             "in_place",
@@ -9025,6 +9023,7 @@
           "description": "Output GLB path (multi-part scene nodes with automatic non-overlapping UV atlas tiles)."
         },
         "photo_materials": {
+          "title": "PBR texture resolution mode",
           "type": "string", "enum": ["auto", "off", "compact", "full"],
           "description": "Embed shared, physically scaled PBR sets for explicit generator or mat(role=...) roles (e.g. mat(role='rock')). Auto respects photo_budget_mb. See result.photo_materials."
         },
@@ -9045,6 +9044,7 @@
             "additionalProperties": false,
             "properties": {
               "kind": {
+                "title": "Asset category",
                 "enum": [
                   "tree",
                   "house",
@@ -9053,6 +9053,7 @@
                 ]
               },
               "style": {
+                "title": "Variation within the category",
                 "enum": [
                   "broadleaf",
                   "pine",
@@ -9069,6 +9070,7 @@
                 ]
               },
               "seed": {
+                "title": "Random seed, defaults to the asset index",
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 4294967295
@@ -9083,6 +9085,7 @@
                 "maxItems": 3
               },
               "yaw_deg": {
+                "title": "Rotation around the vertical axis in degrees",
                 "type": "number"
               },
               "scale": {
@@ -10413,7 +10416,7 @@
                 "scale": {"type": "number", "minimum": 0.125, "maximum": 1, "default": 0.5, "description": "Resolution multiplier for each reflection axis."},
                 "antialias": {"type": "boolean", "default": false, "description": "Filter wet surfaces at output pixel scale to reduce motion sparkle."},
                 "stretch": {"type": "number", "minimum": 0, "maximum": 4, "default": 0, "description": "Vertical spread of reflected highlights on wet surfaces. Try 1 for wet streets, 0 for a mirror."},
-                "wet_film": {"type": "boolean", "default": false, "description": "Keep the reflection centred on the horizontal water plane independently of substrate colour and bumps. Roughness controls blur. Darken diffuse light on wet surfaces. Combine with antialias, stretch 1 and roughness_cutoff 0.8."},
+                "wet_film": {"title": "Reflect on a wet surface", "type": "boolean", "default": false, "description": "Keep the reflection centred on the horizontal water plane independently of substrate colour and bumps. Roughness controls blur. Darken diffuse light on wet surfaces. Combine with antialias, stretch 1 and roughness_cutoff 0.8."},
                 "roughness_cutoff": {"type": "number", "minimum": 0.01, "maximum": 1, "default": 0.65, "description": "Surfaces rougher than this no longer receive the planar reflection."},
                 "tolerance": {"type": "number", "minimum": 0.00001, "maximum": 1, "default": 0.01, "description": "Allowed distance from the plane, world metres."}
               }
@@ -22415,6 +22418,14 @@
                 "type": "object",
                 "description": "Focus pull from the cut's subject to another, minimum-jerk.",
                 "properties": {
+                  "space": {
+                    "enum": [
+                      "m",
+                      "dioptre"
+                    ],
+                    "default": "m",
+                    "description": "Interpolate focus in metres or reciprocal metres (dioptres)."
+                  },
                   "to": {
                     "type": "string",
                     "description": "Actor label or 'label:node' focused at the end."
@@ -28365,8 +28376,14 @@
               ]
             },
             "color": {
-              "description": "Ink color, sRGB 0..255 (display value; not 0..1). The ink is modulated by neighboring rendered surface brightness; emissive surfaces and fog can also make it visible.",
+              "title": "Stroke color in sRGB or auto from the nearer surface",
+              "description": "Use auto for the nearer surface color at 12% linear intensity, or supply an explicit ink color in sRGB 0..255 (display value; not 0..1). The ink is modulated by neighboring rendered surface brightness; emissive surfaces and fog can also make it visible.",
               "oneOf": [
+                {
+                  "enum": [
+                    "auto"
+                  ]
+                },
                 {
                   "type": "array",
                   "items": {
