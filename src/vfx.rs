@@ -748,6 +748,7 @@ struct Forces {
     drag: f64,
     /// Air velocity in m/s that drag pulls the particle velocity toward.
     wind: Option<V>,
+    field: Option<Arc<dyn crate::ext::ParticleWind>>,
     turbulence: Option<Turbulence>,
     buoyancy: Option<Buoyancy>,
     vortex: Option<Vortex>,
@@ -877,6 +878,7 @@ impl Motion {
         &mut self,
         b: &Birth,
         forces: &Forces,
+        clock: &Clock,
         target: usize,
         collision: Option<&Collision>,
         floor: Floor,
@@ -898,7 +900,12 @@ impl Motion {
                 if let Some(vortex) = forces.vortex {
                     accel = accel + vortex.accel(self.p, self.centre);
                 }
-                self.v = match forces.wind {
+                let wind = forces.wind.or_else(|| {
+                    let field = forces.field.as_ref()?;
+                    let t = clock.world_to_actor(b.time + self.tick as f64 * dt);
+                    Some(field.velocity(t, self.p))
+                });
+                self.v = match wind {
                     None => (self.v + accel * dt) * damping,
                     Some(wind) => wind + (self.v - wind + accel * dt) * damping,
                 };
@@ -1852,7 +1859,13 @@ pub(crate) fn check(j: &J) -> R<()> {
             return fail(&format!("{path}: give pos or attach, not both"));
         }
         let world_spawn = matches!(e["spawn"]["shape"].s(), Ok("bones" | "mesh"));
-        if link.is_none() && !has("pos") && !has("attach") && !has("trigger") && !world_spawn {
+        if link.is_none()
+            && !has("pos")
+            && !has("attach")
+            && !has("trigger")
+            && !world_spawn
+            && !matches!(e["physics_event"].s(), Ok(s) if s != "off")
+        {
             return fail(&format!(
                 "{path}: needs pos, attach, trigger or a bones or mesh spawn"
             ));
@@ -2291,6 +2304,7 @@ impl Effects {
                 });
             }
         }
+        let mut shared_wind = None;
         let mut parent = 0;
         for (path, e, link) in particle_entries(j)? {
             let name = e["kind"].s()?;
@@ -2757,21 +2771,48 @@ impl Effects {
             } else {
                 0.
             };
+            let mut wind = (e["wind"] != J::Null)
+                .then(|| e["wind"].numbers::<3>().map(V::from))
+                .transpose()?;
+            let mut field = None;
+            let drag = e["drag"].opt_f(if smoke {
+                1.4
+            } else if ink_puff {
+                2.2
+            } else {
+                0.6
+            })?;
+            // Zero drag decouples air entirely, without sampling gusts or subtracting large velocities.
+            if drag > 0.
+                && wind.is_none()
+                && j["physics_link"] != J::Bool(false)
+                && matches!(name, "dust" | "smoke" | "embers" | "sparks" | "rain")
+            {
+                if shared_wind.is_none() {
+                    let mut source = None;
+                    if let Some(reg) = crate::ext::current() {
+                        for hook in reg.physics_hooks() {
+                            if let Some(w) = hook.particle_wind(j)? {
+                                source = Some(w);
+                                break;
+                            }
+                        }
+                    }
+                    shared_wind = Some(source);
+                }
+                field = shared_wind.clone().flatten();
+                if field.is_none() && j["wind"] != J::Null {
+                    wind = Some(V::from(j["wind"].numbers::<3>()?));
+                }
+            }
             let forces = Forces {
                 gravity: match &e["gravity"] {
                     &J::Num(g) => V::Y * g,
                     _ => vector(&e["gravity"], V::Y * gravity_y)?,
                 },
-                drag: e["drag"].opt_f(if smoke {
-                    1.4
-                } else if ink_puff {
-                    2.2
-                } else {
-                    0.6
-                })?,
-                wind: (e["wind"] != J::Null)
-                    .then(|| e["wind"].numbers::<3>().map(V::from))
-                    .transpose()?,
+                drag,
+                wind,
+                field,
                 turbulence: (e["turbulence"] != J::Null)
                     .then(|| -> R<Turbulence> {
                         let t = &e["turbulence"];
@@ -3691,6 +3732,7 @@ impl Effects {
             hit = hit.or(m.advance(
                 b,
                 forces,
+                clock,
                 (age * 120.).floor() as usize,
                 collision.as_ref(),
                 floor,
@@ -3729,6 +3771,7 @@ impl Effects {
             hit = hit.or(m.advance(
                 b,
                 forces,
+                clock,
                 (b.life * 120.).floor() as usize,
                 collision.as_ref(),
                 floor,
@@ -5132,6 +5175,45 @@ mod tests {
         )?;
         fx.simulate(0, 30, 30., &clock)?;
         Ok(fx)
+    }
+    #[test]
+    fn particle_shared_wind_respects_overrides_and_bake_keys() -> R<()> {
+        #[derive(Debug)]
+        struct Gust(f64);
+        impl crate::ext::ParticleWind for Gust {
+            fn velocity(&self, t: f64, p: V) -> V {
+                V(self.0 * t * p.1, 0., 0.)
+            }
+        }
+        struct Provider;
+        impl crate::ext::PhysicsStepHook for Provider {
+            fn name(&self) -> &str {
+                "test"
+            }
+            fn particle_wind(&self, j: &J) -> R<Option<Arc<dyn crate::ext::ParticleWind>>> {
+                Ok(match j["gust"] {
+                    J::Num(v) => Some(Arc::new(Gust(v))),
+                    _ => None,
+                })
+            }
+        }
+        let mut reg = crate::ext::ExtensionRegistry::new();
+        reg.register_physics(Provider);
+        crate::ext::with_test_registry(reg, || {
+            let drift = |scene: &str, local: &str| -> R<f64> {
+                let fx = simulated(&format!(
+                    r#"{{{scene}"vfx_particles":[{{{local}"kind":"dust","count":1,"pos":[0,1,0],"speed":0,"life_s":2,"t0":0,"t1":0}}]}}"#
+                ))?;
+                Ok(emitter_particles(&fx, 0).last().unwrap().1[0])
+            };
+            assert!(drift(r#""wind":[2,0,0],"#, "")? > 0.);
+            assert!(drift(r#""gust":2,"#, "")? > 0.);
+            assert!(drift(r#""gust":-2,"#, "")? < 0.);
+            assert_eq!(drift(r#""gust":2,"#, r#""drag":0,"#)?, 0.);
+            assert_eq!(drift(r#""gust":2,"#, r#""wind":[0,0,0],"#)?, 0.);
+            assert_eq!(drift(r#""gust":2,"physics_link":false,"#, "")?, 0.);
+            Ok(())
+        })
     }
     #[test]
     fn single_ribbon_segment_crosses_smoke_without_restarting_its_uv() -> R<()> {

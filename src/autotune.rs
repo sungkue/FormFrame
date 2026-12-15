@@ -109,20 +109,17 @@ pub(crate) fn run(
         Some(list) => load_overrides(list, opts.scope.as_deref().unwrap_or("inline"))?,
         None => Vec::new(),
     };
-    let mut preferred;
-    let base = if let Some(name) = opts.prefer.as_deref() {
-        preferred = job.clone();
-        crate::recommend::apply(&mut preferred, name)?;
-        &preferred
-    } else {
-        job
-    };
-    let (patched, conflicts) = overlay(base, &fragments);
+    let (mut patched, mut conflicts) = overlay(job, &fragments);
     if patched["op"] != job["op"] {
         return fail("--override cannot change the operation");
     }
     if job["dry_run"] == J::Bool(true) && patched["dry_run"] != J::Bool(true) {
         return fail("--override cannot disable dry_run");
+    }
+    if let Some(name) = opts.prefer.as_deref() {
+        // Recommendations depend on overridden inputs; the second overlay keeps `--override` the winner.
+        crate::recommend::apply(&mut patched, name)?;
+        (patched, conflicts) = overlay(&patched, &fragments);
     }
     let dry = patched["dry_run"] == J::Bool(true);
     if dry && opts.pick_cell.is_some() {
@@ -738,6 +735,32 @@ mod tests {
             sent,
             vec![arr([st("clipped")]), arr([st("black"), st("clipped")])]
         );
+    }
+
+    #[test]
+    fn preferences_are_computed_from_the_overridden_job() {
+        let j = parse(br#"{"op":"shot","output":"o.png","direct":{"physics":{"contacts":false,"floor":false}},"vfx_combustion":{"pos":[0,0,0]}}"#).unwrap();
+        let sent = |prefer: &str, overrides: &str| {
+            let mut sent = J::Null;
+            let opts = GateOpts {
+                prefer: Some(prefer.into()),
+                overrides: Some(overrides.into()),
+                ..Default::default()
+            };
+            run(&j, None, &opts, &mut |j| {
+                sent = j.clone();
+                Ok(obj([("result", obj([]))]))
+            })
+            .unwrap();
+            sent
+        };
+        let quality = sent("quality", "vfx_combustion.resolution=128");
+        assert_eq!(quality["vfx_combustion"]["steps"], J::Num(384.0));
+        // enabling contacts must lift the coarse contact-free substeps
+        let speed = sent("speed", "direct.physics.contacts=true");
+        assert_eq!(speed["direct"]["physics"]["substeps"], J::Num(4.0));
+        let explicit = sent("speed", "direct.physics.substeps=3");
+        assert_eq!(explicit["direct"]["physics"]["substeps"], J::Num(3.0));
     }
 
     #[test]

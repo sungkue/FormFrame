@@ -228,6 +228,7 @@ impl Hdri {
 }
 
 pub struct Film {
+    pub cinematic: bool,
     pub ss: usize,
     pub shadow: usize,
     pub ao: bool,
@@ -257,6 +258,9 @@ pub struct Film {
     sharpen: Option<f64>,
     gradient: Option<[[u8; 3]; 2]>,
     sky: Option<Sky>,
+    sky_probes: std::sync::Mutex<
+        std::collections::VecDeque<(AtmosphereConfig, i64, crate::render_types::Environment)>,
+    >,
     sky_rgb_cache: std::sync::Mutex<Option<(usize, usize, Vec<u8>)>>,
     sky_hdr_cache: SkyHdrCache,
     background: Option<Image>,
@@ -297,6 +301,10 @@ impl BackgroundSource {
     /// a backdrop is display-referred and keeps its RGB.
     pub fn scene_referred(&self) -> bool {
         matches!(self, Self::Extension(_) | Self::Atmosphere | Self::Hdri)
+    }
+    /// The film applies exposure to this sky; an extension's radiance already carries it.
+    pub fn takes_exposure(&self) -> bool {
+        matches!(self, Self::Atmosphere | Self::Hdri)
     }
     pub fn label(&self) -> String {
         match self {
@@ -1222,6 +1230,7 @@ impl Film {
             );
         }
         let mut film = Self {
+            cinematic: j["render_profile"].s().ok() == Some("cinematic"),
             ss,
             shadow: if shadows { shadow_size } else { 0 },
             ao: flag(&j["ssao"], high)?,
@@ -1253,6 +1262,7 @@ impl Film {
             sharpen,
             gradient,
             sky,
+            sky_probes: Default::default(),
             sky_rgb_cache: std::sync::Mutex::new(None),
             sky_hdr_cache: std::sync::Mutex::new(None),
             background,
@@ -1625,6 +1635,56 @@ impl Film {
         }
         hdr
     }
+    pub(crate) fn reflections(
+        &self,
+        rig: crate::render_types::Lights,
+        time: f32,
+    ) -> crate::render_types::Environment {
+        use crate::render_types::Environment;
+        let Some(atmo) = self
+            .sky_atmosphere()
+            .filter(|_| !self.transparent && !self.vacuum && self.hdri.is_none())
+        else {
+            return Environment::new(rig, self.environment_source());
+        };
+        // Fixed world probe. Interpolate successive cloud positions spaced one angular texel apart.
+        let speed = atmo.clouds.map_or(0., |c| c.speed.abs());
+        let rate = speed * 18.0 / (1400.0 * std::f32::consts::TAU / 64.0);
+        let phase = time * rate;
+        let k = phase.floor() as i64;
+        let frac = phase - phase.floor();
+        let mut cache = self.sky_probes.lock().unwrap_or_else(|e| e.into_inner());
+        for i in [k, k.saturating_add(1)] {
+            if i != k && frac == 0. {
+                break;
+            }
+            if !cache.iter().any(|(a, n, _)| *a == atmo && *n == i) {
+                let t = if rate > 0. { i as f32 / rate } else { 0. };
+                let sky = Environment::sky(&atmo, t);
+                if cache.len() >= 4 {
+                    if let Some(j) = cache
+                        .iter()
+                        .position(|(a, n, _)| *a != atmo || (*n != k && *n != k.saturating_add(1)))
+                    {
+                        cache.remove(j);
+                    }
+                }
+                cache.push_back((atmo, i, sky));
+            }
+        }
+        let at = |i| {
+            &cache
+                .iter()
+                .find(|(a, n, _)| *a == atmo && *n == i)
+                .unwrap()
+                .2
+        };
+        if frac > 0. {
+            at(k).blend(at(k.saturating_add(1)), frac)
+        } else {
+            at(k).clone()
+        }
+    }
     pub fn environment_source(&self) -> EnvSource {
         if self.vacuum {
             return EnvSource::Vacuum;
@@ -1956,9 +2016,10 @@ impl Film {
             }
             if self.pbr && (view.exposure - 1.0).abs() > 1e-9 {
                 let exp = view.exposure as f32;
+                let sky = self.background_source.takes_exposure();
                 crate::parallel::rows(hdr, w, |y, row| {
                     for (x, pixel) in row.iter_mut().enumerate() {
-                        if z[y * w + x] > 0. {
+                        if sky || z[y * w + x] > 0. {
                             *pixel = pixel.map(|v| v * exp);
                         }
                     }
@@ -3204,6 +3265,39 @@ mod tests {
         assert_eq!(&off.rgb[w / 2 * 3..w / 2 * 3 + 3], &[0; 3]);
         assert_eq!(&off.rgb[(w / 2 + 1) * 3..(w / 2 + 2) * 3], &[32, 16, 4]);
         assert!(on.rgb[(w / 2 + 1) * 3] > 32);
+    }
+    #[test]
+    fn exposure_scales_physical_sky_once_and_spares_extensions_and_backdrops() {
+        let render = |source: BackgroundSource, radiance: f32, exposure: f64| {
+            let mut f = Film::new(&parse(br#"{"tonemap_mode":"agx"}"#).unwrap(), 1, 1).unwrap();
+            f.background_source = source;
+            let mut im = Image::new(1, 1);
+            f.post(
+                &mut im,
+                &mut vec![[radiance; 3]],
+                &[0.],
+                &[],
+                &[],
+                &[],
+                FilmView {
+                    exposure,
+                    ..view(0)
+                },
+            );
+            im.rgb
+        };
+        for sky in [BackgroundSource::Atmosphere, BackgroundSource::Hdri] {
+            let exposed = render(sky.clone(), 0.1, 2.);
+            assert_eq!(exposed, render(sky.clone(), 0.2, 1.));
+            assert_ne!(exposed, render(sky, 0.1, 1.));
+        }
+        for fixed in [
+            BackgroundSource::Extension("space".into()),
+            BackgroundSource::Backdrop("color"),
+            BackgroundSource::Default,
+        ] {
+            assert_eq!(render(fixed.clone(), 0.1, 2.), render(fixed, 0.1, 1.));
+        }
     }
     #[test]
     fn contact_preserves_emission_while_shading_reflected_light() {

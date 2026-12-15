@@ -25,7 +25,10 @@ pub fn build_analytic_shape(shape: &ShapeSpec) -> R<RawMesh> {
             scale,
             segs,
             rings,
-        } => scaled(sphere(*r, *segs, *rings), *scale),
+        } => {
+            super::check_grid(segs.saturating_add(1), rings.saturating_add(1))?;
+            scaled(sphere(*r, *segs, *rings), *scale)
+        }
         ShapeSpec::Cyl {
             r_bottom,
             r_top,
@@ -39,7 +42,11 @@ pub fn build_analytic_shape(shape: &ShapeSpec) -> R<RawMesh> {
             h,
             axis,
             segs,
-        } => oriented(frustum(*r_bottom, *r_top, *h, *segs)?, *axis),
+        } => {
+            // Two wall rings and two caps.
+            super::check_grid(segs.saturating_add(1), 4)?;
+            oriented(frustum(*r_bottom, *r_top, *h, *segs)?, *axis)
+        }
         ShapeSpec::Torus {
             r,
             tube,
@@ -47,14 +54,21 @@ pub fn build_analytic_shape(shape: &ShapeSpec) -> R<RawMesh> {
             arc_deg,
             segs,
             tube_segs,
-        } => oriented(torus(*r, *tube, *arc_deg, *segs, *tube_segs), *axis),
+        } => {
+            super::check_grid(tube_segs.saturating_add(1), segs.saturating_add(3))?;
+            oriented(torus(*r, *tube, *arc_deg, *segs, *tube_segs), *axis)
+        }
         ShapeSpec::Ring {
             r_outer,
             r_inner,
             h,
             axis,
             segs,
-        } => oriented(ring(*r_outer, *r_inner, *h, *segs), *axis),
+        } => {
+            // Four wall rings and two annuli of two rings each.
+            super::check_grid(segs.saturating_add(1), 8)?;
+            oriented(ring(*r_outer, *r_inner, *h, *segs), *axis)
+        }
         ShapeSpec::Tube {
             path,
             r_start,
@@ -71,22 +85,35 @@ pub fn build_analytic_shape(shape: &ShapeSpec) -> R<RawMesh> {
             segs,
             angle_deg,
             scale,
-        } => scaled(
-            oriented(revolve(profile, *segs, *angle_deg)?, *axis),
-            *scale,
-        ),
+        } => {
+            super::check_grid(segs.saturating_add(3), profile.len().saturating_add(2))?;
+            scaled(
+                oriented(revolve(profile, *segs, *angle_deg)?, *axis),
+                *scale,
+            )
+        }
         ShapeSpec::Loft {
             along,
             sections,
             closed_caps,
-        } => oriented(loft(sections, *closed_caps)?, *along),
+        } => {
+            let width = sections.iter().map(|s| s.1.len()).max().unwrap_or(0);
+            super::check_grid(width.saturating_add(1), sections.len().saturating_add(2))?;
+            oriented(loft(sections, *closed_caps)?, *along)
+        }
         ShapeSpec::Sweep {
             profile,
             path,
             scale_end,
             twist_deg,
             closed_caps,
-        } => sweep(profile, path, *scale_end, *twist_deg, *closed_caps)?,
+        } => {
+            super::check_grid(
+                profile.len().saturating_add(1),
+                path.len().saturating_add(2),
+            )?;
+            sweep(profile, path, *scale_end, *twist_deg, *closed_caps)?
+        }
         ShapeSpec::Extrude2d {
             polygon,
             from,
@@ -693,6 +720,12 @@ fn box_mesh(size: [f64; 3], bevel: f64, segs: usize) -> RawMesh {
         }
     }
     mb.done()
+}
+
+/// Opt-in microbevel radius for hard-surface boxes: real manufactured edges are never knife-sharp,
+/// so a small rounded edge catches a specular highlight. 2% of the shortest side, capped at 5 mm.
+pub(crate) fn micro_bevel(size: [f64; 3]) -> f64 {
+    (0.02 * size[0].min(size[1]).min(size[2])).min(0.005)
 }
 
 /// Face grid coordinates along one axis: rounded zones sampled at equal angles, flat zone between.
@@ -1315,6 +1348,90 @@ fn extrude2d(polygon: &[[f64; 2]], from: f64, to: f64) -> R<RawMesh> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    #[test]
+    fn micro_bevel_rounds_edges_and_zero_stays_sharp() {
+        assert!((micro_bevel([0.1, 0.2, 0.3]) - 0.002).abs() < 1e-12);
+        assert_eq!(micro_bevel([2.0, 3.0, 4.0]), 0.005);
+        let tilted = |m: &RawMesh| {
+            m.nrm
+                .iter()
+                .any(|n| [n.0, n.1, n.2].iter().filter(|c| c.abs() > 1e-6).count() > 1)
+        };
+        let size = [0.1, 0.2, 0.3];
+        assert!(tilted(&box_mesh(size, micro_bevel(size), 3)));
+        assert!(!tilted(&box_mesh(size, 0.0, 3)));
+    }
+    #[test]
+    fn oversized_tessellation_is_refused() {
+        // Each side is modest; only the side x side grid exceeds the budget.
+        let side = (crate::system::mem_budget_bytes() as f64 / 100.0).sqrt() as usize;
+        let shapes = [
+            ShapeSpec::Sphere {
+                r: 1.0,
+                scale: [1.0, 1.0, 1.0],
+                segs: side,
+                rings: side,
+            },
+            ShapeSpec::Cyl {
+                r_bottom: 1.0,
+                r_top: 1.0,
+                h: 1.0,
+                axis: Dir::Up,
+                segs: usize::MAX,
+            },
+            ShapeSpec::Cone {
+                r_bottom: 1.0,
+                r_top: 0.0,
+                h: 1.0,
+                axis: Dir::Up,
+                segs: usize::MAX,
+            },
+            ShapeSpec::Torus {
+                r: 1.0,
+                tube: 0.2,
+                axis: Dir::Up,
+                arc_deg: 360.0,
+                segs: side,
+                tube_segs: side,
+            },
+            ShapeSpec::Ring {
+                r_outer: 1.0,
+                r_inner: 0.5,
+                h: 1.0,
+                axis: Dir::Up,
+                segs: usize::MAX,
+            },
+            ShapeSpec::Revolve {
+                profile: vec![[0.5, 0.0], [1.0, 1.0]],
+                axis: Dir::Up,
+                segs: usize::MAX,
+                angle_deg: 360.0,
+                scale: [1.0, 1.0, 1.0],
+            },
+            // One dense section sets the width of every other one.
+            ShapeSpec::Loft {
+                along: Dir::Up,
+                sections: (0..side)
+                    .map(|i| (i as f64, vec![[0.0, 0.0]; if i == 0 { side } else { 1 }]))
+                    .collect(),
+                closed_caps: true,
+            },
+            ShapeSpec::Sweep {
+                profile: vec![[0.0, 0.0]; side],
+                path: vec![V::default(); side],
+                scale_end: 1.0,
+                twist_deg: 0.0,
+                closed_caps: true,
+            },
+        ];
+        for (i, shape) in shapes.iter().enumerate() {
+            let Err(e) = build_analytic_shape(shape) else {
+                panic!("shape {i} ignored the budget");
+            };
+            let e = e.to_string();
+            assert!(e.contains("mesh tessellation exceeds"), "shape {i}: {e}");
+        }
+    }
     #[test]
     fn analytic_shapes_are_closed_with_finite_uvs() {
         let poly: Vec<[f64; 2]> = (0..19)

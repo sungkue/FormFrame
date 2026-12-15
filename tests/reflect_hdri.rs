@@ -3,11 +3,89 @@
 mod common;
 use common::{
     TempDir, esc_path, extract_str,
-    glb::{PbrMat, SceneGlbBuilder},
-    png::decode_stored_png_rgb,
+    glb::{PbrMat, SceneGlbBuilder, build_glb, push_f32, push_pad4, push_u16},
+    png::{decode_stored_png_rgb, write_png_rgba},
     run_json,
 };
 use std::fs;
+
+/// Planar antialiasing softens the textures of a wet floor only; a floor too rough to
+/// reflect keeps its texture detail.
+#[test]
+fn planar_antialias_leaves_dry_rough_floor_textures_alone() {
+    let tmp = TempDir::new("planar_aa_dry");
+    let png = tmp.path().join("grain.png");
+    let rgba: Vec<u8> = (0..64u32 * 64)
+        .flat_map(|i| {
+            let v = (i.wrapping_mul(2_654_435_761) >> 24) as u8;
+            [v, v, v, 255]
+        })
+        .collect();
+    write_png_rgba(&png, 64, 64, &rgba);
+    let png = fs::read(&png).unwrap();
+
+    let mut bin = Vec::new();
+    let mut views = vec![
+        push_f32(
+            &mut bin,
+            &[-5., 0., 3., 5., 0., 3., 5., 0., -3., -5., 0., -3.],
+        ),
+        push_f32(&mut bin, &[0., 1., 0.].repeat(4)),
+        push_f32(&mut bin, &[0., 0., 10., 0., 10., 6., 0., 6.]),
+        push_u16(&mut bin, &[0, 1, 2, 0, 2, 3]),
+    ];
+    let png_at = push_pad4(&mut bin);
+    bin.extend_from_slice(&png);
+    views.push((png_at, png.len()));
+    push_pad4(&mut bin);
+    let views = views
+        .iter()
+        .map(|(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let render = |name: &str, rough: f64, extra: &str| {
+        let model = tmp.path().join(format!("floor_{rough}.glb"));
+        let doc = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],
+            "nodes":[{{"name":"Floor","mesh":0}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{views}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-5,0,-3],"max":[5,0,3]}},
+              {{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},
+              {{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},
+              {{"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}}],
+            "images":[{{"bufferView":4,"mimeType":"image/png"}}],"textures":[{{"source":0}}],
+            "materials":[{{"name":"Floor","pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"metallicFactor":0,"roughnessFactor":{rough}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}]}}"#,
+            bin.len()
+        );
+        fs::write(&model, build_glb(&doc, &bin)).unwrap();
+        let out = tmp.path().join(format!("{name}.png"));
+        let report = run_json(&format!(
+            r#"{{"op":"shot","model":"{}","renderer":"auto","frame":0,
+            "width":128,"height":128,"floor":false,"pbr":true,"tonemap":true,
+            "camera":{{"pos":[0,1.2,4],"target":[0,0,0],"fov_deg":52}},
+            {extra}"output":"{}"}}"#,
+            esc_path(&model),
+            esc_path(&out)
+        ));
+        (report, decode_stored_png_rgb(&out).2)
+    };
+    // planar_reflection fails without a GPU, so probe with a plain shot.
+    if extract_str(&render("probe", 0.9, "").0, "renderer") != Some("gpu") {
+        eprintln!("Skip planar antialias GPU test on CPU fallback");
+        return;
+    }
+    let off = r#""planar_reflection":{"y":0},"#;
+    let on = r#""planar_reflection":{"y":0,"antialias":true},"#;
+    assert!(
+        render("dry_off", 0.9, off).1 == render("dry_on", 0.9, on).1,
+        "dry floor texture was filtered"
+    );
+    assert!(
+        render("wet_off", 0.08, off).1 != render("wet_on", 0.08, on).1,
+        "wet floor lost its filtering"
+    );
+}
 
 #[test]
 fn mirror_and_hdri_affect_their_own_surfaces_and_do_not_leak_into_the_next_shot() {

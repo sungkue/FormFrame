@@ -148,6 +148,7 @@ pub static OPS: &[OpDef] = &[
             ..OpMeta::NONE
         },
         compact_flag: true,
+        check: Some(crate::modeler::check_shot_camera),
         ..row(
             "make-model",
             "modeling",
@@ -896,6 +897,15 @@ impl Base<'_> {
             for k in ["script_file", "ref_depth", "ref_normal"] {
                 if let Ok(s) = j[k].s() {
                     j[k] = self.input(&field(k), s)?
+                }
+            }
+            if let J::Obj(parts) = &mut j["surface_maps"] {
+                for (part, spec) in parts {
+                    for k in ["base_color", "normal", "metallic_roughness"] {
+                        if let Ok(s) = spec[k].s() {
+                            spec[k] = self.input(&field(&format!("surface_maps.{part}.{k}")), s)?;
+                        }
+                    }
                 }
             }
             for k in ["preview", "render", "shot", "ref_diff"] {

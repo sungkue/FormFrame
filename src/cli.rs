@@ -285,16 +285,24 @@ fn limit(
         .transpose()
 }
 /// Publish the exact report before reducing only the CLI view, never the job or daemon reply.
-pub(crate) fn summarize(response: &mut J, mut file: crate::Output, op: &str) -> R<()> {
+/// A dry run passes no file: its view is reduced and nothing is written.
+pub(crate) fn summarize(response: &mut J, file: Option<crate::Output>, op: &str) -> R<()> {
     use std::io::Write;
-    let path = file.path.clone();
-    file.file.write_all(response.dump().as_bytes())?;
-    file.finish()?;
-    let result = if response.obj()?.contains_key("result") {
+    let mut saved = None;
+    if let Some(mut file) = file {
+        saved = Some(file.path.clone());
+        file.file.write_all(response.dump().as_bytes())?;
+        file.finish()?;
+    }
+    let mut result = if response.obj()?.contains_key("result") {
         &mut response["result"]
     } else {
         &mut *response
     };
+    // A plan nests the op's data here; a finished make-model holds an image path instead.
+    if matches!(result["preview"], J::Obj(_)) {
+        result = &mut result["preview"];
+    }
     match op {
         "make-model" => crate::modeler::summarize_parts(result),
         "shot" => crate::shot::summarize_shot(result),
@@ -303,9 +311,43 @@ pub(crate) fn summarize(response: &mut J, mut file: crate::Output, op: &str) -> 
     if let J::Obj(root) = &mut *response
         && let Some(J::Obj(metrics)) = root.get_mut("metrics")
     {
-        metrics.retain(|key, _| key == "wall_s" || key == "process_lifetime_peak_bytes");
+        metrics.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "wall_s" | "process_lifetime_peak_bytes" | "warnings"
+            )
+        });
     }
-    response["full_report"] = st(&path.to_string_lossy());
+    if let Some(path) = saved {
+        response["full_report"] = st(&path.to_string_lossy());
+    }
+    Ok(())
+}
+
+#[test]
+fn dry_summary_reduces_the_preview_and_keeps_warnings() -> R<()> {
+    let rows = crate::arr((0..20).map(|k| crate::arr([num(k), num(4)])));
+    let table = obj([("cols", crate::arr([st("a"), st("b")])), ("rows", rows)]);
+    let report = obj([("f", crate::arr((0..20).map(num))), ("frame", table)]);
+    let warnings = crate::arr([st("atmosphere sky is not drawn")]);
+    let mut view = obj([
+        (
+            "result",
+            obj([
+                ("status", st("planned")),
+                ("preview", obj([("frames_report", report)])),
+            ]),
+        ),
+        (
+            "metrics",
+            obj([("warnings", warnings.clone()), ("cpu_s", num(1))]),
+        ),
+    ]);
+    summarize(&mut view, None, "shot")?;
+    let rows = &view["result"]["preview"]["frames_report"]["frame"]["rows"];
+    assert_eq!(rows["samples"], num(20));
+    assert_eq!(view["metrics"], obj([("warnings", warnings)]));
+    assert_eq!(view["full_report"], J::Null);
     Ok(())
 }
 
@@ -703,8 +745,11 @@ Examples:
                 return fail("--summary supports shot and make-model only");
             }
             let report = summary
-                .filter(|_| job["dry_run"] != J::Bool(true))
-                .map(|p| crate::Output::new(Path::new(&p)))
+                .map(|p| {
+                    (job["dry_run"] != J::Bool(true))
+                        .then(|| crate::Output::new(Path::new(&p)))
+                        .transpose()
+                })
                 .transpose()?;
             let response = autotune::run(&job, file, &gate, &mut |resolved| {
                 // Only a job file has a directory to explain. Check its paths after overrides.
@@ -890,6 +935,9 @@ fn tool_value(args: &[String]) -> R<J> {
                             if fields_empty || addin.is_some_and(|a| a.ops.contains(&name)) {
                                 paths.push(item["op"].clone());
                             }
+                        }
+                        for item in found["tools"].list()? {
+                            paths.push(st(&format!("tool {}", item["tool"].s()?)));
                         }
                         let partial = found["partial"] != J::Null;
                         found = crate::arr(paths);

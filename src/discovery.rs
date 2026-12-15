@@ -2103,7 +2103,16 @@ pub(crate) fn compact_route(term: &str, only_op: Option<&str>) -> Option<J> {
 pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     let norm = |t: &str| t.to_lowercase().replace(['_', '-', '.'], " ");
     let input = words.join(" ").to_lowercase();
-    let route = search_route(&input);
+    let s = crate::ext::job_schema();
+    let defs = &s["$defs"];
+    // An op without the routed field is searched for the caller's own word. A Korean word keeps
+    // its route: the schema is English, so only the routed words can match there.
+    let route = search_route(&input).filter(|path| {
+        only_op.is_none_or(|op| {
+            !input.is_ascii()
+                || field_at(&defs[format!("op_{op}").as_str()], defs, op, path).is_ok()
+        })
+    });
     let terms = input
         .split_whitespace()
         .map(|w| match w {
@@ -2142,8 +2151,6 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         let t = norm(t);
         query.iter().filter(|w| t.contains(w.as_str())).count()
     };
-    let s = crate::ext::job_schema();
-    let defs = &s["$defs"];
     let groups = domain_op_names();
     let mut ops: Vec<&str> = DOMAINS
         .iter()
@@ -2182,6 +2189,9 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             } else {
                 0
             }
+        } else if route.is_some() && norm(op).split_whitespace().any(|w| w == input) {
+            // `contact` routes to direct.physics but also names the contact-detect op
+            query.len()
         } else {
             hits(&format!("{op} {desc}"))
         };

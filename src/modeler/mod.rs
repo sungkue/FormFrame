@@ -1,16 +1,24 @@
+mod bark_uv;
+mod board;
 pub mod boolean;
+mod branch_join;
 pub mod build;
 pub mod cache;
 pub mod diagnostics;
+mod generators;
 pub mod grain;
+mod grain_uv;
 pub mod kits;
 pub mod layout;
+pub(crate) mod leaf_lod;
 pub mod materials;
 pub mod preview_render;
 pub mod publish;
 pub mod ref_guide;
+mod rock;
 pub mod script;
 pub mod spec;
+mod surfaces;
 pub mod types;
 pub mod units;
 
@@ -470,6 +478,19 @@ pub(crate) fn check_outputs(job: &J) -> R<()> {
             paths.insert(path_key(p)?, key);
         }
     }
+    if job["surface_maps"] != J::Null {
+        if job["script"] == J::Null && job["script_file"] == J::Null && job["generators"] == J::Null
+        {
+            return crate::fail("surface_maps requires a modeling script");
+        }
+        for spec in job["surface_maps"].obj()?.values() {
+            for key in ["base_color", "normal", "metallic_roughness"] {
+                if spec[key] != J::Null {
+                    paths.insert(path_key(std::path::Path::new(spec[key].s()?))?, key);
+                }
+            }
+        }
+    }
     for key in ["output", "preview", "render", "ref_diff", "shot"] {
         let Some(p) = path(key) else { continue };
         if p.file_name().is_none() || p.is_dir() {
@@ -523,17 +544,6 @@ fn script_anchor(scene: &script::ScriptScene, pivots: &BTreeMap<String, V>, raw:
 }
 
 fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: bool) -> R<J> {
-    let source = if let Ok(inline) = job["script"].s() {
-        inline.to_owned()
-    } else if let Ok(path) = job["script_file"].s() {
-        std::fs::read_to_string(path)
-            .map_err(|e| format!("make-model: failed to read script_file '{path}': {e}"))?
-    } else {
-        return fail_hint(
-            "make-model: expected 'script' or 'script_file'",
-            "Pass \"script_file\": \"work/model.mm\" or inline \"script\": \"...\".",
-        );
-    };
     let dry_run = job["dry_run"] == J::Bool(true);
     let overwrite = job["overwrite"] == J::Bool(true);
     let out_opt = job["output"].s().ok().filter(|s| !s.trim().is_empty());
@@ -545,7 +555,22 @@ fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: b
     }
 
     let mut pivots = BTreeMap::new();
-    let mut scene = script::eval_with_surface(&source, surface, &mut pivots)?;
+    let mut scene = if job["generators"] != J::Null {
+        generators::generate(job)?
+    } else {
+        let source = if let Ok(inline) = job["script"].s() {
+            inline.to_owned()
+        } else if let Ok(path) = job["script_file"].s() {
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("make-model: failed to read script_file '{path}': {e}"))?
+        } else {
+            return fail_hint(
+                "make-model: expected 'script' or 'script_file'",
+                "Pass \"script_file\": \"work/model.mm\" or inline \"script\": \"...\".",
+            );
+        };
+        script::eval_with_surface(&source, surface, &mut pivots)?
+    };
     let measuring = surface.is_some()
         && dry_run
         && !scene.landmarks.is_empty()
@@ -586,6 +611,18 @@ fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: b
         for pivot in pivots.values_mut() {
             *pivot = *pivot + pivot_shift;
         }
+    }
+
+    if job["generators"] == J::Null {
+        for p in &mut scene.parts {
+            if let Some(m) = scene.materials.get(&p.mat) {
+                surfaces::place(&mut p.mesh, m, 1., 0);
+            }
+        }
+    }
+    // Before any image or GLB is written, so a refused request can be sent again unchanged.
+    if !images_only && wear_strength(job)?.is_some() {
+        check_wear_uvs(&scene, job)?;
     }
 
     let write_images = !dry_run || images_only;
@@ -639,7 +676,7 @@ fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: b
     }
 
     let mut rep = publish::publish_script_with_pivots(
-        &scene, out_opt, dry_run, overwrite, prev_path, &pivots,
+        &scene, out_opt, dry_run, overwrite, prev_path, &pivots, job,
     )?;
     if let Some(rc) = ref_comparison {
         rep["ref_comparison"] = rc;
@@ -650,20 +687,90 @@ fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: b
     Ok(rep)
 }
 
-fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &mut J) -> R<()> {
-    let wear_strength = match &job["edge_wear"] {
+fn wear_strength(job: &J) -> R<Option<f64>> {
+    Ok(match &job["edge_wear"] {
         J::Num(w) if *w > 0.0 => Some(w.clamp(0.0, 1.0)),
         J::Obj(_) => Some(job["edge_wear"]["strength"].opt_f(0.6)?.clamp(0.0, 1.0)),
         _ => match &job["wear"] {
             J::Num(w) if *w > 0.0 => Some(w.clamp(0.0, 1.0)),
             _ => None,
         },
-    };
+    })
+}
+
+/// Edge wear bakes every part into one 0..1 atlas. Repeating textures, and physical-role UVs that
+/// the atlas would clamp, cannot share it.
+fn check_wear_uvs(scene: &script::ScriptScene, job: &J) -> R<()> {
+    const HINT: &str = "Remove edge_wear/wear, or remove surface_maps, generators and mat(role=...) from the worn model.";
+    if job["surface_maps"].obj().is_ok_and(|m| !m.is_empty()) {
+        return fail_hint(
+            "make-model: edge_wear cannot be combined with surface_maps",
+            HINT,
+        );
+    }
+    let parts = || scene.parts.iter().filter(|p| !p.mesh.is_empty());
+    let mut indices: BTreeMap<&str, usize> = BTreeMap::new();
+    for p in parts().filter(|p| scene.materials.contains_key(&p.mat)) {
+        let next = indices.len();
+        indices.entry(&p.mat).or_insert(next);
+    }
+    // write=false: only resolves which materials tile under photo_materials and its budget.
+    let (tiled, photo) =
+        surfaces::attach(&mut J::Null, &mut Vec::new(), scene, &indices, job, false)?;
+    let fallback = photo["fallback_roles"].list()?;
+    for p in parts() {
+        let Some(&idx) = indices.get(p.mat.as_str()) else {
+            continue;
+        };
+        let role = scene.materials[&p.mat].look.strip_prefix("formframe:");
+        let clamped = fallback.iter().any(|r| r.s().ok() == role)
+            && p.mesh
+                .uv
+                .iter()
+                .flatten()
+                .any(|x| !(-1e-3..=1.001).contains(x));
+        if tiled[idx] || clamped {
+            return fail_hint(
+                format!(
+                    "make-model: edge_wear cannot bake part '{}': material role '{}' uses repeating UVs",
+                    p.name,
+                    role.unwrap_or_default()
+                ),
+                HINT,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `shot_camera` meets the same schema and rules as a shot's own camera, before the model is built.
+pub(crate) fn check_shot_camera(job: &J) -> R<()> {
+    // a batch `@step` value is checked when the step runs
+    if job["shot_camera"] == J::Null || !crate::batch::dependencies(&job["shot_camera"]).is_empty()
+    {
+        return Ok(());
+    }
+    // Placeholder paths: the request check reads names, not files.
+    crate::validate::request(&crate::obj([
+        ("op", crate::st("shot")),
+        ("model", crate::st("model.glb")),
+        ("output", crate::st("shot.png")),
+        ("frame", J::Num(0.0)),
+        ("camera", job["shot_camera"].clone()),
+    ]))
+    .map_err(|e| {
+        e.to_string()
+            .replace("shot.camera", "make-model.shot_camera")
+            .into()
+    })
+}
+
+fn apply_optional_wear_and_shot(job: &J, out_path: &str, overwrite: bool, rep: &mut J) -> R<()> {
     let loader = |p: &std::path::Path| -> R<Arc<crate::model::Model>> {
         Ok(Arc::new(crate::model::Model::load(p)?))
     };
 
-    if let Some(strength) = wear_strength {
+    if let Some(strength) = wear_strength(job)? {
         let out_p = std::path::Path::new(out_path);
         let pid = std::process::id();
         let fname = out_p
@@ -761,7 +868,7 @@ pub fn execute(job: &J) -> R<J> {
     if job["dry_run"] != J::Bool(true) {
         check_outputs(job)?;
     }
-    if job["script"] != J::Null || job["script_file"] != J::Null {
+    if job["script"] != J::Null || job["script_file"] != J::Null || job["generators"] != J::Null {
         return execute_script_job(job, None, false);
     }
     let sp = spec::parse_spec(job)?;
@@ -842,9 +949,9 @@ pub fn execute(job: &J) -> R<J> {
     Ok(rep)
 }
 
-/// Drops the per-part entries of a make-model result (script or spec path) that nothing flags,
-/// leaving `parts_omitted`. Parts named by alerts or diagnostics, and unrealized non-socket parts,
-/// stay under `parts`; every other field is untouched.
+/// The open-edge alert already lists every affected part and count. Keep that
+/// information once, without duplicating each part's bbox and material. Retain
+/// detailed rows for other diagnostics and unrealized non-socket parts.
 pub(crate) fn summarize_parts(report: &mut J) {
     let mut keep = std::collections::BTreeSet::new();
     let mut names = |j: &J| match j {
@@ -853,7 +960,6 @@ pub(crate) fn summarize_parts(report: &mut J) {
         _ => {}
     };
     for k in [
-        "open_edge_parts",
         "non_manifold_parts",
         "completely_buried",
         "edge_checks_over_budget",
@@ -887,6 +993,17 @@ pub(crate) fn summarize_parts(report: &mut J) {
     }
 }
 
+#[test]
+fn summary_retains_open_edge_counts_without_repeating_bounds() {
+    let mut report = crate::json::parse(br#"{"parts":{"leaf":{"tris":12},"broken":{"tris":7}},"alerts":{"open_edge_parts":{"leaf":4},"non_manifold_parts":{"broken":1}}}"#).unwrap();
+    let alerts = report["alerts"].clone();
+    summarize_parts(&mut report);
+    assert_eq!(report["alerts"], alerts);
+    assert_eq!(report["parts_omitted"], J::Num(1.));
+    assert_eq!(report["parts"]["leaf"], J::Null);
+    assert_eq!(report["parts"]["broken"]["tris"], J::Num(7.));
+}
+
 /// Compact signatures for the .mm builtins. A heading groups aliases or related calls.
 fn script_spec() -> String {
     let materials = materials::VOCAB.map(|v| v.0).join(", ");
@@ -917,7 +1034,7 @@ rect2d(w,d,bevel=0), rect2d(w,w) for a square, diamond2d(w,d,fuller=0[,fuller_w]
 ## pleated2d | pleated_circ | poly2d
 pleated2d(r,folds=12,depth=.008[,segs,rz]), poly2d([(x,z),...])
 ## box
-box(w,h,d,bevel=0,segs=3) or box(size=(w,h,d))
+box(w,h,d,bevel=0,segs=3) or box(size=(w,h,d)); bevel="micro" = JSON micro_bevel
 ## sphere
 sphere(r,scale=(1,1,1),segs=24,rings=16)
 ## cyl | cone
@@ -1236,8 +1353,11 @@ pub fn cli(args: &[String]) -> R<()> {
             }
             check_outputs(&job)?;
             let report = summary
-                .filter(|_| !dry_run)
-                .map(|p| crate::Output::new(std::path::Path::new(&p)))
+                .map(|p| {
+                    (!dry_run)
+                        .then(|| crate::Output::new(std::path::Path::new(&p)))
+                        .transpose()
+                })
                 .transpose()?;
             let mut rep = execute_script_job(&job, surface, images_only)?;
             if let Some(file) = report {

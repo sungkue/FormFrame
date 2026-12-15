@@ -463,7 +463,14 @@ mod win {
     static QUERY: std::sync::OnceLock<Mutex<Option<Gpu>>> = std::sync::OnceLock::new();
     /// Opens the GPU memory counter on the calling thread (1-5 s on a loaded machine).
     pub fn warm_gpu_counter() {
-        QUERY.get_or_init(|| Mutex::new(Gpu::open()));
+        QUERY.get_or_init(|| {
+            let counter = Gpu::open();
+            // The first PDH collection can also block. Prime before publishing the query.
+            if let Some(gpu) = &counter {
+                let _ = gpu.read(&[]);
+            }
+            Mutex::new(counter)
+        });
     }
     /// `None` while the counter is still opening: a sample never waits for it.
     pub fn gpu_sample(children: &[(OwnedHandle, Option<String>)]) -> Option<usize> {

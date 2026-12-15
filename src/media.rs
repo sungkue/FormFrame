@@ -197,11 +197,24 @@ fn ff_encoders() -> Option<String> {
     ff_remember("encoders", &listing);
     Some(listing)
 }
-/// Drops only the `h264` choice from the cross-process ffmpeg cache, so the next process re-probes the
-/// h264 encoder while the tool pick and the encoder listing stay. Call when an encode with the cached
-/// `h264` choice fails: the cached hardware encoder may be stale. This process keeps its pick
-/// (OnceLock), so an in-process retry must name `libx264` explicitly.
+type EncoderChoice = Mutex<Option<&'static [&'static str]>>;
+
+fn encoder_choice(profile: EncodingProfile) -> &'static EncoderChoice {
+    static QUALITY: EncoderChoice = Mutex::new(None);
+    static LEGACY: EncoderChoice = Mutex::new(None);
+    match profile {
+        EncodingProfile::Quality => &QUALITY,
+        EncodingProfile::Legacy => &LEGACY,
+    }
+}
+
+/// Always take the profile lock before FF_CACHE, as in resolve_h264.
+/// Forget a failed choice for both daemon retries and subsequent invocations.
 pub(crate) fn invalidate_encoder_cache(profile: EncodingProfile) {
+    let mut chosen = encoder_choice(profile)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *chosen = None;
     let key = profile.cache_key();
     let mut guard = FF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(J::Obj(doc)) = guard.as_mut() {
@@ -429,21 +442,18 @@ fn probe_encoder(args: &[&str], any_timed_out: &mut bool) -> bool {
     }
 }
 
-/// Probed once per process (real tiny encode), then cached. Time spent here (the probe, or the
+/// Probed once per process unless invalidated (real tiny encode), then cached. Time spent here (the probe, or the
 /// wait for the daemon's warm-up thread probing) is `metrics.stages_ms.ffmpeg_probe`.
 pub(crate) fn resolve_optimal_h264_encoder() -> &'static [&'static str] {
     resolve_h264(EncodingProfile::Quality)
 }
 
 fn resolve_h264(profile: EncodingProfile) -> &'static [&'static str] {
-    static CHOSEN: OnceLock<&'static [&'static str]> = OnceLock::new();
-    static LEGACY: OnceLock<&'static [&'static str]> = OnceLock::new();
-    let cache = match profile {
-        EncodingProfile::Quality => &CHOSEN,
-        EncodingProfile::Legacy => &LEGACY,
-    };
     let start = Instant::now();
-    let chosen = cache.get_or_init(|| {
+    let mut cache = encoder_choice(profile)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let chosen = *cache.get_or_insert_with(|| {
         // cross-process cache: skips the `-encoders` listing and the ~0.5 s NVENC probe
         if let Some(name) = ff_cached(profile.cache_key())
             && let Some(&(args, _)) = CHAIN.iter().find(|(a, _)| a[0] == name)

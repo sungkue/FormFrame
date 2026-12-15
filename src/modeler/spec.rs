@@ -1001,14 +1001,11 @@ fn parse_shape_inner(
                     "Use positive widths/heights/depths.",
                 );
             }
-            let bevel = u.parse_nonneg_len(
-                if j["bevel"] == J::Null {
-                    &J::Num(0.0)
-                } else {
-                    &j["bevel"]
-                },
-                &format!("{ctx}.box.bevel"),
-            )?;
+            let bevel = match &j["bevel"] {
+                J::Null => 0.0,
+                J::Str(s) if s == "micro" => super::build::mesh::micro_bevel(size),
+                b => u.parse_nonneg_len(b, &format!("{ctx}.box.bevel"))?,
+            };
             let b_segs = if *segs_j == J::Null { 3 } else { segs };
             ShapeSpec::Box {
                 size,

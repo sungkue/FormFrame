@@ -4,7 +4,15 @@ use super::*;
 /// 2. Static HDR panoramas upload once per shot, studio mips only when lights change.
 pub(super) fn upload_env_mips(gl: &Gl, shot: &mut ActiveShot, input: &GpuFrameInput) {
     let hdri = shot.setup.film.hdri.as_ref();
-    if shot.last_lights.is_none() || (hdri.is_none() && shot.last_lights != Some(input.lights)) {
+    let mut key = input.lights;
+    key.exposure = 1.; // exposure is applied after lighting
+    let moving = shot
+        .setup
+        .film
+        .atmosphere
+        .and_then(|a| a.clouds)
+        .is_some_and(|c| c.speed != 0.);
+    if shot.last_lights.is_none() || (hdri.is_none() && (moving || shot.last_lights != Some(key))) {
         let levels = hdri.map(|h| &h.image.levels).or(input.env_levels.as_ref());
         if let Some(levels) = levels
             && !levels.is_empty()
@@ -41,7 +49,7 @@ pub(super) fn upload_env_mips(gl: &Gl, shot: &mut ActiveShot, input: &GpuFrameIn
         } else {
             shot.env_max_lod = 0.0;
         }
-        shot.last_lights = Some(input.lights);
+        shot.last_lights = Some(key);
     }
 }
 
@@ -170,7 +178,7 @@ pub(super) fn dir_shadow_pass(
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for (_, mf) in &casters.meshes {
-            for pn in &mf.pos_norms {
+            for pn in mf.pos_norms.iter() {
                 let p = V(pn[0] as f64, pn[1] as f64, pn[2] as f64);
                 for (i, a) in [right, up, key].iter().enumerate() {
                     let x = p.dot(*a);

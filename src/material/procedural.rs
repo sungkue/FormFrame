@@ -141,6 +141,10 @@ pub(crate) struct CustomShaderSpec {
 enum Shader {
     #[default]
     Standard,
+    /// Rain over the mesh's own PBR maps; `porosity` (0..1) is the share of water the substrate drinks.
+    RainFilm {
+        porosity: f64,
+    },
     Wood,
     Plaster,
     Fabric,
@@ -148,6 +152,8 @@ enum Shader {
     Mirror,
     Concrete,
     WetConcrete,
+    /// `WetConcrete` without the slab joints.
+    WetAsphalt,
     WeatheredWall,
     BrushedMetal,
     PaintedMetal,
@@ -155,6 +161,8 @@ enum Shader {
     WeatheredMetal,
     Terrain,
     Foliage,
+    /// Lit room behind glass (interior mapping): `secondary_color` light, `wear` curtain closure.
+    InteriorWindow,
 }
 impl Shader {
     fn parse(name: &str) -> Option<Self> {
@@ -167,6 +175,7 @@ impl Shader {
             "mirror" => Self::Mirror,
             "concrete" => Self::Concrete,
             "wet_concrete" => Self::WetConcrete,
+            "wet_asphalt" => Self::WetAsphalt,
             "weathered_wall" => Self::WeatheredWall,
             "brushed_metal" => Self::BrushedMetal,
             "painted_metal" => Self::PaintedMetal,
@@ -174,6 +183,7 @@ impl Shader {
             "weathered_metal" => Self::WeatheredMetal,
             "terrain" => Self::Terrain,
             "foliage" => Self::Foliage,
+            "interior_window" => Self::InteriorWindow,
             _ => return None,
         })
     }
@@ -181,14 +191,14 @@ impl Shader {
     /// the mesh's own glTF roughness / metallic.
     fn defaults(self) -> (Option<f64>, Option<f64>, f64, f64) {
         match self {
-            Self::Standard => (None, None, 0., 0.),
+            Self::Standard | Self::RainFilm { .. } => (None, None, 0., 0.),
             Self::Glass => (Some(0.06), Some(0.), 0., 0.),
             Self::Mirror => (Some(0.025), Some(1.), 0., 0.),
             Self::Wood => (Some(0.45), Some(0.), 0.18, 0.),
             Self::Plaster => (Some(0.88), Some(0.), 0.12, 0.),
             Self::Fabric => (Some(0.9), Some(0.), 0.28, 0.35),
             Self::Concrete => (Some(0.84), Some(0.), 0.22, 0.),
-            Self::WetConcrete => (Some(0.76), Some(0.), 0.18, 0.),
+            Self::WetConcrete | Self::WetAsphalt => (Some(0.76), Some(0.), 0.18, 0.),
             Self::WeatheredWall => (Some(0.82), Some(0.), 0.24, 0.),
             Self::BrushedMetal => (Some(0.28), Some(0.92), 0.08, 0.),
             Self::PaintedMetal => (Some(0.42), Some(0.38), 0.30, 0.02),
@@ -196,6 +206,7 @@ impl Shader {
             Self::WeatheredMetal => (Some(0.32), Some(0.55), 0.18, 0.),
             Self::Terrain => (Some(0.88), Some(0.0), 0.38, 0.),
             Self::Foliage => (Some(0.58), Some(0.0), 0.08, 0.15),
+            Self::InteriorWindow => (Some(0.05), Some(0.0), 0., 0.),
         }
     }
     /// Draws a pattern (reads bump, bump_scale and the shader's own fields); the others only set
@@ -222,6 +233,8 @@ impl Shader {
 const DEFAULT_BUMP_SCALE: f64 = 1.;
 const DEFAULT_WETNESS: f64 = 0.55;
 const DEFAULT_TERRAIN_ROCK: [f64; 3] = [0.34, 0.30, 0.25];
+/// `interior_window` room light when `secondary_color` is absent: warm tungsten, linear HDR.
+const DEFAULT_INTERIOR_LIGHT: [f64; 3] = [1.6, 1.0, 0.5];
 /// The values a built-in `material_overrides[].shader` uses for each field a request can override and
 /// the shader reads (null: the mesh's own glTF value), keyed by request field. `None` for an unknown
 /// name and for `terrain`.
@@ -248,7 +261,7 @@ pub(crate) fn shader_defaults(name: &str) -> Option<J> {
     ) {
         out["wear"] = J::Num(shader.default_wear());
     }
-    if matches!(shader, Shader::WetConcrete) {
+    if matches!(shader, Shader::WetConcrete | Shader::WetAsphalt) {
         out["wetness"] = J::Num(DEFAULT_WETNESS);
     }
     Some(out)
@@ -490,6 +503,54 @@ pub(crate) struct GpuFinishDesc {
     pub npr: NprOverride,
 }
 impl Finish {
+    pub(super) fn rain(look: &str, wetness: f64) -> Option<Self> {
+        if wetness <= 0. {
+            return None;
+        }
+        let porosity = match look {
+            "formframe:bark" => 0.95,
+            "formframe:timber" => 0.75,
+            "formframe:concrete" => 0.6,
+            "formframe:rock" => 0.35,
+            "formframe:tile" => 0.15,
+            "formframe:metal" => 0.,
+            _ => return None,
+        };
+        Some(Self {
+            shader: Shader::RainFilm { porosity },
+            wetness: Some(wetness),
+            ..Self::default()
+        })
+    }
+    pub(super) fn is_rain(&self) -> bool {
+        matches!(self.shader, Shader::RainFilm { .. })
+    }
+    pub(super) fn is_foliage(&self) -> bool {
+        matches!(self.shader, Shader::Foliage)
+    }
+    #[cfg(test)]
+    /// The same film with only `exposure` (0..=1) of the rain reaching it.
+    pub(super) fn sheltered(&self, exposure: f64) -> Self {
+        Self {
+            wetness: Some(self.wetness.unwrap_or(DEFAULT_WETNESS) * exposure),
+            ..self.clone()
+        }
+    }
+    pub(super) fn generated(look: &str) -> Option<Self> {
+        let shader = match look {
+            "formframe:foliage" => Shader::Foliage,
+            "formframe:glass" => Shader::Glass,
+            "formframe:weathered_wall" | "formframe:plaster" => Shader::WeatheredWall,
+            "formframe:interior_window" => Shader::InteriorWindow,
+            // timber/concrete/bark/tile/metal ship PBR textures; a procedural shader would replace them.
+            _ => return None,
+        };
+        Some(Self {
+            shader,
+            ..Self::default()
+        })
+    }
+
     pub(super) fn set_terrain(
         &mut self,
         ground: [f64; 3],
@@ -510,6 +571,7 @@ impl Finish {
     pub(super) fn gpu_desc(&self) -> GpuFinishDesc {
         let shader_id = match self.shader {
             Shader::Standard => 0,
+            Shader::RainFilm { .. } => 17,
             Shader::Wood => 1,
             Shader::Plaster => 2,
             Shader::Fabric => 3,
@@ -524,21 +586,29 @@ impl Finish {
             Shader::WeatheredMetal => 12,
             Shader::Terrain => 13,
             Shader::Foliage => 14,
+            Shader::WetAsphalt => 15,
+            Shader::InteriorWindow => 16,
         };
         let (rough, metal, bump, sheen) = self.shader.defaults();
         GpuFinishDesc {
             shader_id,
             color: self.color,
-            secondary_color: self
-                .secondary_color
-                .or_else(|| matches!(self.shader, Shader::Terrain).then_some(DEFAULT_TERRAIN_ROCK)),
+            secondary_color: self.secondary_color.or(match self.shader {
+                Shader::Terrain => Some(DEFAULT_TERRAIN_ROCK),
+                Shader::InteriorWindow => Some(DEFAULT_INTERIOR_LIGHT),
+                _ => None,
+            }),
             rough: self.rough.or(rough),
             metal: self.metal.or(metal),
             emission: self.emission,
             strength: self.strength.unwrap_or(bump),
             scale: self.scale.unwrap_or(DEFAULT_BUMP_SCALE),
             sheen: self.sheen.unwrap_or(sheen),
-            wear: self.wear.unwrap_or(self.shader.default_wear()),
+            // RainFilm has no wear; the slot carries its porosity to eval_proc.
+            wear: match self.shader {
+                Shader::RainFilm { porosity } => porosity,
+                _ => self.wear.unwrap_or(self.shader.default_wear()),
+            },
             wetness: self.wetness.unwrap_or(DEFAULT_WETNESS),
             dado_height: self.dado_height.unwrap_or(self.shader.default_dado()),
             glint_cap: self.glint_cap,
@@ -553,18 +623,20 @@ impl Finish {
     }
     #[allow(dead_code)]
     pub(super) fn matched(rules: &[Rule], names: [&str; 3]) -> R<Option<Self>> {
-        Self::matched_with_priority(rules, names, false, None)
+        Self::matched_with_priority(rules, names, false, None, None)
     }
+    /// Matching rules merge field-by-field over `generated` (the GLB look role's finish).
     pub(super) fn matched_with_priority(
         rules: &[Rule],
         names: [&str; 3],
         has_gltf_material: bool,
         override_material: Option<bool>,
+        generated: Option<Self>,
     ) -> R<Option<Self>> {
         if override_material == Some(false) && has_gltf_material {
             return Ok(None);
         }
-        let mut finish = None;
+        let mut finish = generated;
         let names = names.map(str::to_lowercase);
         for r in rules {
             if r.preset_default && has_gltf_material && override_material != Some(true) {
@@ -811,7 +883,26 @@ impl Finish {
         }
         Ok(())
     }
+    /// `apply_view` seen head-on.
+    #[cfg(test)]
     pub(super) fn apply(&self, surface: &mut Surface, p: V, n: &mut V) {
+        let eye = *n;
+        self.apply_view(surface, p, n, eye);
+    }
+    /// `eye`: unit direction from `p` toward the camera (only `interior_window` reads it).
+    #[cfg(test)]
+    pub(super) fn apply_view(&self, surface: &mut Surface, p: V, n: &mut V, eye: V) {
+        self.apply_weather(surface, p, n, eye, 1., 0.);
+    }
+    pub(super) fn apply_weather(
+        &self,
+        surface: &mut Surface,
+        p: V,
+        n: &mut V,
+        eye: V,
+        exposure: f64,
+        time: f64,
+    ) {
         self.npr.apply_to(&mut surface.npr);
         if let Some(c) = self.color {
             surface.base = c;
@@ -841,6 +932,63 @@ impl Finish {
         let base_metal = surface.metal;
         let wear = self.wear.unwrap_or(self.shader.default_wear());
         let wetness = self.wetness.unwrap_or(DEFAULT_WETNESS);
+        // Mirrors GLSL eval_proc sh == 17.
+        if let Shader::RainFilm { porosity } = self.shader {
+            let V(x, h, z) = world_p;
+            let cloud = noise(V(x * 2.3, h * 0.6, z * 2.3));
+            let streak = noise(V(x * 9., h * 1.5, z * 9.));
+            let water = (exposure
+                * wetness
+                * (0.28 + 0.72 * smoothstep(-0.35, 0.85, orig_n.1))
+                * (0.60 + 0.40 * cloud))
+                .clamp(0., 1.);
+            let soak = porosity * smoothstep(0., 0.6, water);
+            let edge = 0.05 + 0.65 * porosity;
+            let film = smoothstep(edge, edge + 0.5, water * (0.70 + 0.60 * streak))
+                * (0.35 + 0.65 * smoothstep(0.35, 0.70, streak));
+            let V(nx, ny, nz) = orig_n;
+            let mut flow = (1. - 0.85 * smoothstep(0.75, 1., porosity))
+                * exposure
+                * smoothstep(0., 0.3, wetness)
+                * smoothstep(0.2, 0.6, (1. - ny * ny).max(0.).sqrt())
+                * smoothstep(-0.5, -0.1, ny)
+                * smoothstep(0., 0.15, (nx.abs() - nz.abs()).abs());
+            let mut wick = 0.;
+            if flow > 0.001 {
+                let fx = nx.abs() > nz.abs();
+                let cell = if fx { z } else { x } / 0.09;
+                let lane = cell.floor();
+                let s = h - if fx { x * nx.signum() } else { z * nz.signum() };
+                let id = noise(V(lane, if fx { 1. } else { 0. }, 23.));
+                let bend = noise(V(s * 3., lane, if fx { 5. } else { 9. }));
+                let surge = smoothstep(
+                    0.42,
+                    0.72,
+                    noise(V(
+                        (s + time * (0.14 + 0.18 * id)) * 3.6,
+                        lane,
+                        if fx { 13. } else { 17. },
+                    )),
+                );
+                let lateral = (cell - lane - 0.5 - (bend - 0.5) * 0.48) * 0.09;
+                let r = lateral / (0.0015 + 0.0025 * surge);
+                wick = flow
+                    * smoothstep(0.18, 0.45, id)
+                    * surge
+                    * (1. - smoothstep(0., 0.006 + 0.015 * wetness, lateral.abs()));
+                flow *= smoothstep(0.3, 0.5, id) * (1. - r * r).max(0.) * (0.3 + 0.7 * surge);
+                *n = (orig_n + if fx { V(0., 0., 1.) } else { V(1., 0., 0.) } * (0.5 * r * flow))
+                    .unit();
+            }
+            let damp = base_rough * (1. - 0.15 * soak);
+            surface.base = base_color.map(|c| {
+                c * (1.
+                    - (0.40 * soak + porosity * (0.14 * flow + 0.32 * wick)) * (1. - base_metal))
+            });
+            surface.rough = damp
+                + (damp.min(0.16 + 0.46 * porosity - 0.1 * flow) - damp) * film.max(0.85 * flow);
+            return;
+        }
         let is_horiz = orig_n.1.abs() > 0.72;
         let [x, y, z] = n.a().map(f64::abs);
         let axis = if x > y && x > z {
@@ -850,7 +998,10 @@ impl Finish {
         };
         let t = (axis - *n * n.dot(axis)).unit();
         let b = n.cross(t);
-        let axes = if y >= x && y >= z {
+        let axes = if matches!(self.shader, Shader::InteriorWindow) && y < 0.999 {
+            let up = (V::Y - orig_n * orig_n.1).unit();
+            (up.cross(orig_n), up)
+        } else if y >= x && y >= z {
             (V(1., 0., 0.), V(0., 0., 1.))
         } else if x > z {
             (V(0., 0., 1.), V::Y)
@@ -896,20 +1047,37 @@ impl Finish {
                 };
                 let joint = joint_at(q);
                 let (grain, g_grain) = fbm_grad(V(up * 2.2, v * 45. + row * 13., q.1 * 2.));
-                let tone = (0.78 + grain * 0.42) * (0.58 + 0.42 * joint);
+                // Per-plank tone/sheen and grain-aligned open pores (mirrored in GLSL eval_proc).
+                let plank = noise(V(up.floor() * 1.618 + 0.37, row * 2.414 + 0.61, 0.5));
+                let pore_arg = V(up * 9., v * 60., q.1 * 9.);
+                let (pore, pore_raw_g) = if need_bump {
+                    noise_grad(pore_arg)
+                } else {
+                    (noise(pore_arg), V::default())
+                };
+                let pore_k = smoothstep(0.58, 0.86, pore);
+                let tone = (0.78 + grain * 0.42)
+                    * (0.58 + 0.42 * joint)
+                    * (0.90 + 0.20 * plank)
+                    * (1. - 0.12 * pore_k);
                 let dh_dq = if need_bump {
                     let dh_grain = axes.0 * (g_grain.0 * 2.2 / 1.3)
                         + axes.1 * (g_grain.1 * 45.)
                         + V::Y * (g_grain.2 * 2.);
+                    let pore_g = (axes.0 * (pore_raw_g.0 * 9. / 1.3)
+                        + axes.1 * (pore_raw_g.1 * 60.)
+                        + V::Y * (pore_raw_g.2 * 9.))
+                        * smoothstep_deriv(0.58, 0.86, pore);
                     let j_dt = (joint_at(q + t * eps) - joint) / eps;
                     let j_db = (joint_at(q + b * eps) - joint) / eps;
-                    dh_grain * 0.0025 + (t * j_dt + b * j_db) * 0.003
+                    dh_grain * 0.0025 - pore_g * 0.0005 + (t * j_dt + b * j_db) * 0.003
                 } else {
                     V::default()
                 };
                 Eval {
                     rgb: base_color.map(|c| c * tone),
-                    rough: (base_rough + (1. - tone) * 0.28).clamp(0.02, 1.),
+                    rough: (base_rough + (1. - tone) * 0.28 + (plank - 0.5) * 0.10 + 0.10 * pore_k)
+                        .clamp(0.02, 1.),
                     dh_dq,
                     metal: None,
                     emit: None,
@@ -951,7 +1119,9 @@ impl Finish {
                     emit: None,
                 }
             }
-            Shader::Concrete | Shader::WetConcrete => {
+            Shader::Concrete | Shader::WetConcrete | Shader::WetAsphalt => {
+                let wet = !matches!(self.shader, Shader::Concrete);
+                let joints = !matches!(self.shader, Shader::WetAsphalt);
                 let cw = q + warp(q * 0.75) * 0.38;
                 let blotch = fbm5(cw * 0.85 + V(1.3, 0.7, -2.1));
                 let (mottle, mottle_g) = if need_bump {
@@ -976,6 +1146,9 @@ impl Finish {
                 };
                 let crack = smoothstep(0.75, 0.94, crack_raw);
                 let seam_at = |qq: V| {
+                    if !joints {
+                        return 1.;
+                    }
                     let uu = qq.dot(axes.0);
                     let vv = qq.dot(axes.1);
                     let joint_u = ((uu / 1.8) - (uu / 1.8).round()).abs() * 1.8;
@@ -983,16 +1156,56 @@ impl Finish {
                     (joint_u.min(joint_v) / 0.006).clamp(0., 1.)
                 };
                 let seam = seam_at(q);
-                let mold_mask = smoothstep(0.42, 0.76, blotch);
+                // Asphalt (mirrored in GLSL eval_proc): fine stones in a dark binder, oxidised and resealed patches.
+                let asphalt = !joints;
+                // shortcut: fades the finest relief by bump scale only (no pixel footprint here); upgrade with ray differentials.
+                let micro = if asphalt {
+                    (2.0 / scale).clamp(0.35, 1.)
+                } else {
+                    1.
+                };
+                let (stones, stones_g) = if asphalt {
+                    let agg_arg = q * 44. + V(3.7, -0.4, 1.6);
+                    let (agg, agg_g) = if need_bump {
+                        noise_grad(agg_arg)
+                    } else {
+                        (noise(agg_arg), V::default())
+                    };
+                    let sf = agg * 0.7 + sand * 0.3;
+                    (
+                        smoothstep(0.56, 0.78, sf),
+                        (agg_g * (44. * 0.7) + sand_g * (28. * 0.3))
+                            * smoothstep_deriv(0.56, 0.78, sf),
+                    )
+                } else {
+                    (0., V::default())
+                };
+                let oxid = smoothstep(0.40, 0.80, blotch);
+                let reseal = if asphalt {
+                    smoothstep(0.64, 0.70, noise(q * 0.45 + V(-4.2, 0.8, 2.9)))
+                } else {
+                    0.
+                };
+                let mold_mask = if asphalt {
+                    0.
+                } else {
+                    smoothstep(0.42, 0.76, blotch)
+                };
                 let mold = 1. - wear * 0.44 * mold_mask;
                 let crack_dark = 1. - wear * 0.42 * crack;
-                let mut dry_tone =
+                let mut dry_tone = if asphalt {
+                    (0.74 + 0.12 * mottle + 0.05 * grit + 0.22 * stones)
+                        * (1. + wear * 0.16 * oxid)
+                        * (1. - 0.16 * reseal)
+                        * (1. - wear * 0.30 * crack)
+                } else {
                     (0.78 + 0.22 * blotch + 0.14 * mottle + 0.08 * sand + 0.04 * grit)
                         * mold
                         * crack_dark
-                        * (0.64 + 0.36 * seam);
+                        * (0.64 + 0.36 * seam)
+                };
                 let y_w = q.1 / scale;
-                if !matches!(self.shader, Shader::WetConcrete) {
+                if !wet {
                     if is_horiz {
                         let leak =
                             smoothstep(0.50, 0.78, fbm5(V(q.0 * 1.1 + 1.9, q.1, q.2 * 0.9 - 1.4)));
@@ -1011,53 +1224,85 @@ impl Finish {
                     base_color[1] * dry_tone * (1. - wear * 0.04 * mold_mask),
                     base_color[2] * dry_tone * (1. - wear * 0.12 * mold_mask),
                 ];
-                let mut rough_val =
-                    (base_rough + (0.60 - blotch) * 0.14 + 0.08 * crack).clamp(0.10, 0.98);
-                let base_h = 0.0018 * sand + 0.0007 * grit + 0.0014 * mottle - 0.0042 * crack
-                    + 0.0020 * seam;
+                let mut rough_val = if asphalt {
+                    base_rough + wear * 0.08 * oxid - 0.06 * reseal - 0.06 * micro * stones
+                        + 0.06 * crack
+                } else {
+                    base_rough + (0.60 - blotch) * 0.14 + 0.08 * crack
+                }
+                .clamp(0.10, 0.98);
+                let base_h = 0.0018 * sand + 0.0007 * micro * grit + 0.0014 * mottle
+                    - 0.0042 * crack
+                    + 0.0020 * seam
+                    + 0.0016 * micro * stones;
                 let mut dh_dq = if need_bump {
                     let seam_dt = (seam_at(q + t * eps) - seam) / eps;
                     let seam_db = (seam_at(q + b * eps) - seam) / eps;
                     let crack_g = crack_raw_g * (smoothstep_deriv(0.75, 0.94, crack_raw) * 1.75);
-                    sand_g * (0.0018 * 28.) + grit_g * (0.0007 * 64.) + mottle_g * (0.0014 * 3.4)
+                    sand_g * (0.0018 * 28.)
+                        + grit_g * (0.0007 * 64. * micro)
+                        + mottle_g * (0.0014 * 3.4)
                         - crack_g * 0.0042
                         + (t * seam_dt + b * seam_db) * 0.0020
+                        + stones_g * (0.0016 * micro)
                 } else {
                     V::default()
                 };
-                if matches!(self.shader, Shader::WetConcrete) {
+                if wet {
                     let pw_off = warp(q * 0.62) * 0.42;
                     let pw = q + pw_off;
                     let pf_arg = V(pw.0 * 0.50 + 2.4, pw.1 * 0.28, pw.2 * 0.58 - 1.3);
-                    let (puddle_field, pf_raw_g) = if need_bump {
+                    let (pf_raw, pf_raw_g) = if need_bump {
                         fbm5_grad(pf_arg)
                     } else {
                         (fbm5(pf_arg), V::default())
                     };
-                    let thresh = 0.61 - wetness * 0.35;
-                    let wet_core = smoothstep(thresh, thresh + 0.22, puddle_field);
+                    // Ragged shorelines plus a slow regional shift so puddle clusters differ.
+                    let edge_arg = q * 11. + V(0.7, -1.9, 3.3);
+                    let region_arg = q * 0.17 + V(5.1, -2.7, 1.9);
+                    let ((edge_n, edge_g), (region, region_g)) = if need_bump {
+                        (noise_grad(edge_arg), noise_grad(region_arg))
+                    } else {
+                        (
+                            (noise(edge_arg), V::default()),
+                            (noise(region_arg), V::default()),
+                        )
+                    };
+                    // Asphalt: pools gather in the mottle lows, sparser, only on flat ground.
+                    let sink = if asphalt { 0.14 } else { 0. };
+                    let puddle_field = pf_raw + (edge_n - 0.5) * 0.10 - (region - 0.5) * 0.16
+                        + (0.5 - mottle) * sink;
+                    let thresh = if asphalt {
+                        0.70 - wetness * 0.32
+                    } else {
+                        0.61 - wetness * 0.35
+                    };
+                    let pool_k = if asphalt && !is_horiz { 0. } else { 1. };
+                    let wet_core = pool_k * smoothstep(thresh, thresh + 0.22, puddle_field);
                     let damp_film = smoothstep(thresh - 0.22, thresh + 0.12, puddle_field);
                     let wet_rim = damp_film * (1. - wet_core);
-                    let gutter_grime = smoothstep(0.86, 1.24, world_p.0.abs());
-                    let track = 1. - wear * 0.18 * (1. - smoothstep(0.0, 0.85, world_p.0.abs()));
-                    let water_darken = (1.
-                        - 0.30 * wet_core
-                        - 0.16 * damp_film
-                        - 0.10 * wet_rim
-                        - 0.18 * gutter_grime)
-                        * track;
-                    rgb = [
-                        rgb[0] * water_darken,
-                        rgb[1] * water_darken * (1. - 0.04 * gutter_grime),
-                        rgb[2] * water_darken * (1. - 0.08 * gutter_grime),
-                    ];
-                    let damp_rough =
-                        (rough_val + (0.34 - rough_val) * damp_film + (0.5 - mottle) * 0.10)
-                            .clamp(0.18, 0.94);
-                    rough_val = damp_rough + (0.045 - damp_rough) * wet_core;
+                    // Wet asphalt darkens deeply but its shoulder stays diffuse (no glossy bands).
+                    let (dk_core, dk_film, film_rough, pool_rough) = if asphalt {
+                        (0.26, 0.34, 0.46, 0.05 + 0.05 * edge_n)
+                    } else {
+                        (0.30, 0.16, 0.34, 0.045)
+                    };
+                    let water_darken =
+                        1. - dk_core * wet_core - dk_film * damp_film - 0.10 * wet_rim;
+                    rgb = rgb.map(|c| c * water_darken);
+                    let damp_rough = (rough_val
+                        + (film_rough - rough_val) * damp_film
+                        + (0.5 - mottle) * 0.10
+                        + (sand - 0.5) * 0.12)
+                        .clamp(0.18, 0.94);
+                    rough_val = damp_rough + (pool_rough - damp_rough) * wet_core;
                     if need_bump {
-                        let pf_g = V(pf_raw_g.0 * 0.50, pf_raw_g.1 * 0.28, pf_raw_g.2 * 0.58);
-                        let wc_g = pf_g * smoothstep_deriv(thresh, thresh + 0.22, puddle_field);
+                        let pf_g = V(pf_raw_g.0 * 0.50, pf_raw_g.1 * 0.28, pf_raw_g.2 * 0.58)
+                            + edge_g * (11. * 0.10)
+                            - region_g * (0.17 * 0.16)
+                            - mottle_g * (3.4 * sink);
+                        let wc_g =
+                            pf_g * (pool_k * smoothstep_deriv(thresh, thresh + 0.22, puddle_field));
                         let df_g =
                             pf_g * smoothstep_deriv(thresh - 0.22, thresh + 0.12, puddle_field);
                         let wr_g = df_g * (1. - wet_core) - wc_g * damp_film;
@@ -1126,8 +1371,15 @@ impl Finish {
                 } else {
                     (noise(q * 36.), V::default())
                 };
-                let _ = (fine, grit_w);
-                let flake_signal = macro_peel + (fracture - 0.5) * 0.30 + (chip_teeth - 0.5) * 0.14;
+                // Plaster pores: sparse pits from the unused fine grit octave.
+                let pore = smoothstep(0.60, 0.82, grit_w);
+                // Patchy runoff gate so streaks don't tile the whole wall uniformly.
+                let rgate = smoothstep(0.35, 0.70, noise(V(u * 1.9 + 5.3, q.1 * 0.12, v * 0.2)));
+                // Fine term ragged-izes peel edges (less cartoon outline).
+                let flake_signal = macro_peel
+                    + (fracture - 0.5) * 0.30
+                    + (chip_teeth - 0.5) * 0.14
+                    + (fine - 0.5) * 0.06;
                 let dado_y = self.dado_height.unwrap_or(self.shader.default_dado());
                 let is_dado =
                     self.secondary_color.is_some() && y_w < dado_y + (macro_peel - 0.5) * 0.035;
@@ -1135,11 +1387,15 @@ impl Finish {
                     + (1. - smoothstep(0.0, 0.13, (y_w - dado_y).abs())) * 0.13
                     + smoothstep(2.35, 2.75, y_w) * 0.12;
                 let cut = (0.83 - wear * 0.13 - damp_zone).clamp(0.55, 0.90);
-                let peel = smoothstep(cut, cut + 0.022, flake_signal);
+                // Peeling fades in with wear: none at 0, full at 1 (spatially constant).
+                let peel_amt = smoothstep(0., 1., wear);
+                let peel_raw = smoothstep(cut, cut + 0.030, flake_signal);
                 let lip_lo = smoothstep(cut - 0.024, cut, flake_signal);
-                let lip = lip_lo * (1. - peel);
+                let peel = peel_raw * peel_amt;
+                let lip = lip_lo * (1. - peel_raw) * peel_amt;
                 let undercut = smoothstep(cut, cut + 0.032, flake_signal)
-                    * (1. - smoothstep(cut + 0.032, cut + 0.068, flake_signal));
+                    * (1. - smoothstep(cut + 0.032, cut + 0.068, flake_signal))
+                    * peel_amt;
                 let paint_rgb = if is_dado {
                     self.secondary_color.unwrap_or(base_color)
                 } else {
@@ -1152,6 +1408,7 @@ impl Finish {
                     - wear
                         * (0.20 * smoothstep(0.46, 0.84, streak_b)
                             + 0.14 * smoothstep(0.48, 0.86, streak_f))
+                        * (0.35 + 0.65 * rgate)
                         * (0.65 + 0.35 * (1. - smoothstep(0.0, 1.4, (y_w - 0.5).max(0.)))))
                     * rising_damp
                     * ceil_soot;
@@ -1167,15 +1424,19 @@ impl Finish {
                 for i in 0..3 {
                     let coated = paint_rgb[i]
                         * (0.86 + 0.16 * stain_field)
+                        * (0.96 + 0.08 * fine)
                         * (1. - stain_k * (1. - stain_tint[i]) * 0.75)
                         * drip
                         * crack_dark
-                        + 0.04 * lip * paint_rgb[i].max(0.15);
-                    let under = exposed_base[i]
+                        * (1. - 0.07 * pore)
+                        + 0.02 * lip * paint_rgb[i].max(0.15);
+                    // Paint residue in the exposed plaster softens the flat two-tone look.
+                    let under = (exposed_base[i] + (paint_rgb[i] * 0.75 - exposed_base[i]) * 0.35)
                         * mortar_grit
                         * crack_dark
                         * rising_damp
-                        * (1. - 0.34 * undercut);
+                        * (1. - 0.34 * undercut)
+                        * (1. - 0.10 * pore);
                     rgb[i] = (coated + (under - coated) * peel).clamp(0., 1.);
                     if self.color.is_some() {
                         rgb[i] = rgb[i] * 0.85 + base_color[i] * 0.15;
@@ -1186,9 +1447,15 @@ impl Finish {
                 } else {
                     base_rough
                 };
-                let rough_val =
-                    (coat_rough + (0.94 - coat_rough) * peel + 0.12 * (1. - drip) + 0.08 * crack)
-                        .clamp(0.05, 1.);
+                let rough_val = (coat_rough
+                    + (0.94 - coat_rough) * peel
+                    + 0.12 * (1. - drip)
+                    + 0.08 * crack
+                    + (fine - 0.5) * 0.10
+                    + (stain_field - 0.5) * 0.10
+                    + (macro_peel - 0.5) * 0.06
+                    + 0.05 * pore)
+                    .clamp(0.05, 1.);
                 let dh_dq = if need_bump {
                     let stain_g = V(
                         stain_raw_g.0 * 1.15,
@@ -1197,7 +1464,10 @@ impl Finish {
                     );
                     let mp_g = V(mp_raw_g.0 * 1.45, mp_raw_g.1 * 1.65, mp_raw_g.2 * 1.45);
                     let crack_g = crack_raw_g * (smoothstep_deriv(0.77, 0.95, crack_raw) * 2.2);
-                    let flake_g = mp_g + frac_raw_g * (0.30 * 3.6) + teeth_g * (0.14 * 36.);
+                    let flake_g = mp_g
+                        + frac_raw_g * (0.30 * 3.6)
+                        + teeth_g * (0.14 * 36.)
+                        + fine_g * (0.06 * 38.);
                     let mut damp_dy = 0.0;
                     if y_w > 0. {
                         damp_dy += -smoothstep_deriv(0.0, 0.42, y_w) * 0.16;
@@ -1215,13 +1485,19 @@ impl Finish {
                         V::default()
                     };
                     let d_peel_arg = flake_g - cut_g;
-                    let peel_g = d_peel_arg * smoothstep_deriv(cut, cut + 0.022, flake_signal);
+                    let peel_raw_g = d_peel_arg * smoothstep_deriv(cut, cut + 0.030, flake_signal);
                     let lip_lo_g = d_peel_arg * smoothstep_deriv(cut - 0.024, cut, flake_signal);
-                    let lip_g = lip_lo_g * (1. - peel) - peel_g * lip_lo;
+                    let peel_g = peel_raw_g * peel_amt;
+                    let lip_g = (lip_lo_g * (1. - peel_raw) - peel_raw_g * lip_lo) * peel_amt;
+                    let pore_g = grit_g * (92. * smoothstep_deriv(0.60, 0.82, grit_w));
+                    // Multi-scale relief: trowel undulation (mp), mid render (fracture), pores.
                     fine_g * (0.0011 * 38.) + grit_g * (0.0005 * 92.) - peel_g * 0.0024
                         + lip_g * 0.0018
                         - crack_g * 0.0022
                         + stain_g * 0.0007
+                        + mp_g * 0.0009
+                        + frac_raw_g * (0.0004 * 3.6)
+                        - pore_g * 0.0006
                 } else {
                     V::default()
                 };
@@ -1680,6 +1956,23 @@ impl Finish {
                     emit: None,
                 }
             }
+            Shader::InteriorWindow => {
+                let d = V(
+                    -eye.dot(axes.0),
+                    -eye.dot(axes.1),
+                    eye.dot(orig_n).abs().max(0.05),
+                );
+                let room = cell_hash(u.floor() as i64, v.floor() as i64, 7);
+                let k = interior_window_light(u - u.floor(), v - v.floor(), d, wear, room);
+                let light = self.secondary_color.unwrap_or(DEFAULT_INTERIOR_LIGHT);
+                Eval {
+                    rgb: base_color.map(|c| c * 0.08),
+                    rough: base_rough,
+                    dh_dq: V::default(),
+                    metal: Some(0.0),
+                    emit: Some(light.map(|c| c * k)),
+                }
+            }
             _ => unreachable!(),
         };
         let _ = world_p;
@@ -1699,6 +1992,60 @@ impl Finish {
             *n = (*n - (t * dt + b * db)).unit();
         }
     }
+}
+/// `interior_window` light gain at pane cell coords (fu, fv) in 0..1 (v up), looking along `d` =
+/// (along u, along v, into the room; d.2 > 0): a 1-cell-deep box room lit from the ceiling, with
+/// corner occlusion, a mid-room furniture silhouette, semi-sheer curtains closing from both sides by
+/// `curtain` (0..1) hung 0.08 behind the glass, and a recessed cell frame. `room` (0..1) varies
+/// brightness and furniture position per cell. Mirrors GLSL eval_proc sh == 16.
+fn interior_window_light(fu: f64, fv: f64, d: V, curtain: f64, room: f64) -> f64 {
+    let exit = |f: f64, d: f64| {
+        if d > 0. {
+            (1. - f) / d
+        } else if d < 0. {
+            -f / d
+        } else {
+            1e9
+        }
+    };
+    let (tx, ty, tz) = (exit(fu, d.0), exit(fv, d.1), 1. / d.2);
+    let t = tx.min(ty).min(tz);
+    let (hx, hy, hz) = (fu + d.0 * t, fv + d.1 * t, d.2 * t);
+    let wall = if t == tz {
+        0.55 * (0.55 + 0.45 * hy)
+    } else if t == tx {
+        0.4 * (0.6 + 0.4 * hy)
+    } else if d.1 > 0. {
+        0.7 + 0.6 * (1. - ((hx - 0.5) * (hx - 0.5) + (hz - 0.5) * (hz - 0.5)) * 4.).max(0.)
+    } else {
+        0.22
+    };
+    // Room-corner occlusion: the hit's second-nearest box face (window side z=0 is open, not a wall).
+    let (ex, ey, ez) = (hx.min(1. - hx), hy.min(1. - hy), 1. - hz);
+    let occ_e = ex + ey + ez - ex.min(ey).min(ez) - ex.max(ey).max(ez);
+    let mut lit =
+        wall * (0.55 + 0.45 * smoothstep(0., 0.35, occ_e)) * (1. - 0.45 * hz) * (0.7 + 0.5 * room);
+    // Dim furniture silhouette standing mid-room: a second parallax layer between glass and back wall.
+    let tp = 0.45 / d.2;
+    if tp < t {
+        let (px, py) = (fu + d.0 * tp, fv + d.1 * tp);
+        let m = (1. - smoothstep(0.30, 0.32, py))
+            * (1. - smoothstep(0.18, 0.20, (px - 0.2 - 0.6 * room).abs()));
+        lit += (0.06 + 0.3 * py - lit) * m;
+    }
+    let cx = (fu + d.0 * (0.08 / d.2)).clamp(0., 1.);
+    // 0.54: fully closed panels overlap past the soft 0.04 edge, leaving no centre gap
+    let half = 0.54 * curtain.clamp(0., 1.);
+    let mask =
+        (1. - smoothstep(half - 0.04, half, cx)).max(smoothstep(1. - half, 1. - half + 0.04, cx));
+    let fold = 0.8 + 0.2 * (cx * 31. + 2. * (cx * 7.).sin()).sin();
+    // Semi-sheer: the fabric glows with scattered backlight yet still transmits ~45% of the room.
+    lit = lit * (1. - 0.55 * mask) + 0.22 * fold * mask;
+    // Recessed frame: mullion edge at the glass plus its reveal 0.06 deep, which widens off-axis.
+    let inset = |x: f64, y: f64| x.min(1. - x).min(y).min(1. - y);
+    let reveal = inset(fu + d.0 * (0.06 / d.2), fv + d.1 * (0.06 / d.2));
+    let frame = 1. - smoothstep(0.02, 0.04, inset(fu, fv).min(reveal));
+    lit * (1. - 0.9 * frame)
 }
 fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
     let t = ((x - e0) / (e1 - e0)).clamp(0., 1.);
@@ -1846,6 +2193,37 @@ fn warp(p: V) -> V {
 mod tests {
     use super::*;
     #[test]
+    fn window_rays_reveal_different_parts_of_the_room() {
+        let j = parse(
+            br#"{"material_overrides":[{"match":"pane","shader":"interior_window","wear":0}]}"#,
+        )
+        .unwrap();
+        let rules = Rule::parse(&j).unwrap();
+        let pane = Finish::matched(&rules, ["pane", "", ""]).unwrap().unwrap();
+        let sample = |eye| {
+            let mut s = Surface::clay();
+            let mut n = V(0., 0., 1.);
+            pane.apply_view(&mut s, V(0.5, 0.5, 0.), &mut n, eye);
+            s.emission
+        };
+        let front = sample(V(0., 0., 1.));
+        assert!(front[0] > front[2]);
+        assert_ne!(front, sample(V(0., -1., 1.).unit()));
+    }
+
+    #[test]
+    fn window_room_has_occluded_corners_frame_and_sheer_curtain() {
+        let d = V(0., 0., 1.);
+        let mid = interior_window_light(0.5, 0.5, d, 0., 0.5);
+        assert!(interior_window_light(0.15, 0.5, d, 0., 0.5) < mid);
+        assert!(interior_window_light(0.01, 0.5, d, 0., 0.5) < mid * 0.2);
+        // a closed sheer curtain still lets the room's brightness through
+        assert!(
+            interior_window_light(0.5, 0.5, d, 1., 1.) > interior_window_light(0.5, 0.5, d, 1., 0.)
+        );
+    }
+
+    #[test]
     fn matching_and_uv_free_surface_finishes() {
         assert!(matches("?바닥*", "방바닥01"));
         let j=parse(br#"{"material_overrides":[{"match":"WALL","shader":"plaster","color":[0.6,0.7,0.8]},{"match":"curt?in*","shader":"fabric"},{"match":"floor","shader":"wood_plank"},{"match":"led","emissive":[0,8,2]},{"match":"*screen","shader":"glass"},{"match":"mirror","shader":"mirror"}]}"#).unwrap();
@@ -1882,6 +2260,110 @@ mod tests {
         let mirror = sample(["mirror", "", ""], V::default()).0;
         assert!(mirror.metal == 1. && mirror.rough < glass.rough);
         assert!(Finish::matched(&rules, ["wood", "", ""]).unwrap().is_none());
+    }
+
+    #[test]
+    fn generated_roles_merge_under_overrides() {
+        let wall = || Finish::generated("formframe:plaster");
+        assert!(matches!(wall().unwrap().shader, Shader::WeatheredWall));
+        assert!(matches!(
+            Finish::generated("formframe:foliage").unwrap().shader,
+            Shader::Foliage
+        ));
+        for textured in ["timber", "concrete", "bark", "tile", "metal"] {
+            assert!(Finish::generated(&format!("formframe:{textured}")).is_none());
+        }
+        let j = parse(br#"{"material_overrides":[{"match":"wall","roughness":0.3},{"match":"stucco","shader":"plaster"}]}"#).unwrap();
+        let rules = Rule::parse(&j).unwrap();
+        let run = |names, gltf, ov| {
+            Finish::matched_with_priority(&rules, names, gltf, ov, wall()).unwrap()
+        };
+        let partial = run(["wall", "", ""], true, None).unwrap();
+        assert!(matches!(partial.shader, Shader::WeatheredWall) && partial.rough == Some(0.3));
+        assert!(matches!(
+            run(["stucco", "", ""], true, None).unwrap().shader,
+            Shader::Plaster
+        ));
+        assert!(matches!(
+            run(["other", "", ""], true, None).unwrap().shader,
+            Shader::WeatheredWall
+        ));
+        assert!(run(["wall", "", ""], true, Some(false)).is_none());
+    }
+
+    #[test]
+    fn rain_soaks_porous_looks_and_films_smooth_ones() {
+        // mean (base, roughness) relative to the dry surface, above the splash zone
+        let wet = |f: &Finish, normal: V| {
+            let dry = Surface::clay();
+            let (mut base, mut rough) = (0., 0.);
+            for i in 0..400 {
+                let (mut s, mut n) = (Surface::clay(), normal);
+                let p = V(
+                    f64::from(i) * 0.137,
+                    1. + f64::from(i % 20) * 0.11,
+                    f64::from(i) * 0.093,
+                );
+                f.apply(&mut s, p, &mut n);
+                assert!(s.base[0] <= dry.base[0] && s.rough <= dry.rough && s.rough > 0.);
+                base += s.base[0] / dry.base[0] / 400.;
+                rough += s.rough / dry.rough / 400.;
+            }
+            (base, rough)
+        };
+        let rain = |look: &str| Finish::rain(look, 0.8).unwrap();
+        let (bark, tile) = (rain("formframe:bark"), rain("formframe:tile"));
+        let side = V(1., 0., 0.);
+        let (bark_side, tile_side) = (wet(&bark, side), wet(&tile, side));
+        // bark darkens but stays matte; tile keeps its colour and turns glossy
+        assert!(bark_side.0 < 0.85 && bark_side.1 > 0.8, "{bark_side:?}");
+        assert!(
+            tile_side.0 > 0.9 && tile_side.1 < bark_side.1,
+            "{tile_side:?}"
+        );
+        // water stands on upward faces
+        assert!(wet(&tile, V::Y).1 < tile_side.1);
+        // full shelter is dry, full exposure changes nothing
+        assert_eq!(
+            wet(&tile.sheltered(0.), V::Y),
+            wet(&Finish::default(), V::Y)
+        );
+        assert_eq!(wet(&tile.sheltered(1.), V::Y), wet(&tile, V::Y));
+        // the GPU reads the same porosity; a user's wear does not replace it
+        let merged = |fields: &str| {
+            let j =
+                parse(format!(r#"{{"material_overrides":[{{"match":"x",{fields}}}]}}"#).as_bytes())
+                    .unwrap();
+            let rules = Rule::parse(&j).unwrap();
+            Finish::matched_with_priority(
+                &rules,
+                ["x", "", ""],
+                true,
+                None,
+                Some(rain("formframe:bark")),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let d = merged(r#""wear":0.1,"wetness":0.2"#).gpu_desc();
+        assert_eq!(
+            (d.shader_id, d.wear, d.wetness),
+            (17, bark.gpu_desc().wear, 0.2)
+        );
+        // explicit overrides win: no water leaves the surface dry, another shader drops the porosity
+        assert_eq!(
+            wet(&merged(r#""wetness":0"#), V::Y),
+            wet(&Finish::default(), V::Y)
+        );
+        let concrete = merged(r#""shader":"concrete""#).gpu_desc();
+        assert_eq!(
+            (concrete.shader_id, concrete.wear),
+            (6, Shader::Concrete.default_wear())
+        );
+        assert!(
+            Finish::rain("formframe:bark", 0.).is_none()
+                && Finish::rain("formframe:foliage", 1.).is_none()
+        );
     }
 
     #[test]
@@ -1926,6 +2408,90 @@ mod tests {
         assert!(metal.metal > 0.9 && mn.dot(V(0., 0., 1.)) < 0.9999999);
         let (conc, cn) = eval("column", V(0.3, 0.7, 0.2));
         assert!(conc.rough > 0.6 && cn.dot(V(0., 0., 1.)) < 0.9999999);
+    }
+
+    #[test]
+    fn unworn_weathered_wall_has_no_exposed_plaster() {
+        let j = parse(br#"{"material_overrides":[{"match":"wall","shader":"weathered_wall","color":[0.7,0.7,0.7],"wear":0}]}"#).unwrap();
+        let rules = Rule::parse(&j).unwrap();
+        let wall = Finish::matched(&rules, ["wall", "", ""]).unwrap().unwrap();
+        for i in 0..400 {
+            let p = V((i % 20) as f64 * 0.137, (i / 20) as f64 * 0.14, 0.05);
+            let mut s = Surface::clay();
+            let mut n = V(0., 0., 1.);
+            wall.apply(&mut s, p, &mut n);
+            // Exposed plaster sits near 0.3; intact paint stays above ~0.55 of a 0.7 coat.
+            assert!(s.base[0] > 0.49, "peel at wear 0 at {i}: {:?}", s.base);
+        }
+    }
+
+    #[test]
+    fn wet_ground_ignores_world_x_and_asphalt_has_no_joints() {
+        let eval = |shader: &str, wear: f64, p: V| {
+            let j = parse(
+                format!(
+                    r#"{{"material_overrides":[{{"match":"g","shader":"{shader}","color":[0.5,0.5,0.5],"wear":{wear}}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let rules = Rule::parse(&j).unwrap();
+            let (mut s, mut n) = (Surface::clay(), V::Y);
+            Finish::matched(&rules, ["g", "", ""])
+                .unwrap()
+                .unwrap()
+                .apply(&mut s, p, &mut n);
+            (s, n)
+        };
+        // clean grey ground stays grey away from x = 0
+        let clean = eval("wet_concrete", 0., V(3., 0., 0.4)).0.base;
+        assert!((clean[0] - clean[2]).abs() < 1e-12);
+        // wear darkens a strip along x = 0 no more than one elsewhere (the joints cancel in the ratio)
+        let worn = |x: f64| {
+            (0..400)
+                .map(|i| {
+                    let p = V(x, 0., i as f64 * 1.37);
+                    eval("wet_concrete", 1., p).0.base[0] / eval("wet_concrete", 0., p).0.base[0]
+                })
+                .sum::<f64>()
+                / 400.
+        };
+        assert!((worn(0.) / worn(5.3) - 1.).abs() < 0.08);
+        // a joint line (x = 1.8) darkens concrete on average but not asphalt
+        let line = |shader: &str, x: f64| {
+            (0..200)
+                .map(|i| eval(shader, 0.5, V(x, 0., 0.37 + i as f64 * 0.731)).0.base[0])
+                .sum::<f64>()
+                / 200.
+        };
+        assert!(line("wet_concrete", 1.8) / line("wet_concrete", 1.83) < 0.8);
+        let a = line("wet_asphalt", 1.8) / line("wet_asphalt", 1.83);
+        assert!((a - 1.).abs() < 0.1, "{a}");
+        // asphalt: speckled aggregate, sparser pools than concrete, but some
+        let samples = |shader: &str| {
+            (0..600)
+                .map(|i| eval(shader, 0.5, V(i as f64 * 0.517, 0., i as f64 * 0.293)).0)
+                .collect::<Vec<_>>()
+        };
+        let pools = |s: &[Surface]| s.iter().filter(|s| s.rough < 0.15).count();
+        let (a, c) = (samples("wet_asphalt"), samples("wet_concrete"));
+        assert!(
+            pools(&a) > 0 && pools(&a) < pools(&c),
+            "{} {}",
+            pools(&a),
+            pools(&c)
+        );
+        // no standing water on asphalt walls (curb faces)
+        let j =
+            parse(br#"{"material_overrides":[{"match":"g","shader":"wet_asphalt","wetness":1}]}"#)
+                .unwrap();
+        let rules = Rule::parse(&j).unwrap();
+        let f = Finish::matched(&rules, ["g", "", ""]).unwrap().unwrap();
+        assert!((0..300).all(|i| {
+            let (mut s, mut n) = (Surface::clay(), V(1., 0., 0.));
+            f.apply(&mut s, V(0., i as f64 * 0.11, i as f64 * 0.37), &mut n);
+            s.rough > 0.12
+        }));
     }
 
     #[test]

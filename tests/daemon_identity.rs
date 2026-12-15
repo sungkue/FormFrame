@@ -5,7 +5,7 @@ mod common;
 use common::{TempDir, bin, json::parse_json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -191,6 +191,60 @@ fn concurrent_aliases_and_copies_share_one_daemon() {
     assert!(!first.starts_with("ready "), "second daemon started");
     assert!(!other.0.wait().unwrap().success());
     assert_eq!(submit(&exe_b, tmp, &[], PING), Ok(pid));
+}
+
+/// Default endpoints keep editions apart; the handshake still refuses one that gets through.
+#[test]
+fn a_foreign_identity_is_refused_and_the_daemon_keeps_serving() {
+    let temp = TempDir::new("ident_foreign");
+    // `cmd` gives every ordinary temp folder of this process one endpoint; this test needs its own.
+    let namespace = format!("{:016x}{:016x}", std::process::id(), 2);
+    let mut child = cmd(Path::new(bin()), temp.path())
+        .env("FORMFRAME_TEST_NAMESPACE", &namespace)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let _daemon = Daemon(child);
+    let ready = lines.next().unwrap().unwrap();
+    std::thread::spawn(move || lines.for_each(drop));
+    assert!(ready.starts_with("ready "), "{ready}");
+    let endpoint = ready.split(' ').nth(1).unwrap();
+
+    #[cfg(windows)]
+    let mut conn = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(endpoint)
+        .unwrap();
+    #[cfg(unix)]
+    let mut conn = std::os::unix::net::UnixStream::connect(endpoint).unwrap();
+    conn.write_all(&0u64.to_le_bytes()).unwrap();
+    conn.write_all(&(PING.len() as u32).to_le_bytes()).unwrap();
+    conn.write_all(PING.as_bytes()).unwrap();
+    let mut len = [0; 4];
+    conn.read_exact(&mut len).unwrap();
+    let mut reply = vec![0; u32::from_le_bytes(len) as usize];
+    conn.read_exact(&mut reply).unwrap();
+    let reply = String::from_utf8(reply).unwrap();
+    assert!(reply.contains("incompatible FormFrame daemon"), "{reply}");
+
+    let job = temp.path().join("ping.json");
+    fs::write(&job, PING).unwrap();
+    let out = cmd(Path::new(bin()), temp.path())
+        .env("FORMFRAME_TEST_NAMESPACE", &namespace)
+        .args(["submit", "--json"])
+        .arg(&job)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    let served = parse_json(&text);
+    assert_eq!(served.get("metrics").get("server_pid").as_f64() as u32, pid);
 }
 
 #[test]

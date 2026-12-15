@@ -33,6 +33,24 @@ struct MeshValue {
     mat: String,
     deform: Option<DeformTag>,
     parent_bone: Option<String>,
+    /// Per-vertex positions before move/rot/scale/merge, so physical roles project in object space.
+    local: Option<Vec<V>>,
+}
+
+// Rebuilding topology invalidates the local frame. Rigid transforms preserve it.
+fn live_local(m: &MeshValue) -> Option<&Vec<V>> {
+    m.local.as_ref().filter(|l| l.len() == m.mesh.pos.len())
+}
+
+fn anchor(m: &mut MeshValue) {
+    if live_local(m).is_none() {
+        m.local = Some(m.mesh.pos.clone());
+    }
+}
+
+fn project_local(m: &mut MeshValue) {
+    let local = m.local.take().filter(|p| p.len() == m.mesh.pos.len());
+    super::surfaces::project(&mut m.mesh, local);
 }
 
 #[derive(Clone)]
@@ -1417,13 +1435,31 @@ impl Env {
         }
     }
 
-    fn get_var(&self, scopes: &[BTreeMap<String, Value>], name: &str) -> Option<Value> {
+    fn get_var<'a>(
+        &'a self,
+        scopes: &'a [BTreeMap<String, Value>],
+        name: &str,
+    ) -> Option<&'a Value> {
         for s in scopes.iter().rev() {
             if let Some(v) = s.get(name) {
-                return Some(v.clone());
+                return Some(v);
             }
         }
-        self.globals.get(name).cloned()
+        self.globals.get(name)
+    }
+
+    /// Borrows a plain variable so index and attribute reads skip cloning the whole value.
+    fn var_ref<'a>(
+        &'a self,
+        scopes: &'a [BTreeMap<String, Value>],
+        expr: &Expr,
+    ) -> Option<&'a Value> {
+        match expr {
+            Expr::Var(name, _) if !matches!(name.as_str(), "pi" | "PI" | "tau" | "TAU") => {
+                self.get_var(scopes, name)
+            }
+            _ => None,
+        }
     }
 
     fn bind_target(
@@ -1465,12 +1501,33 @@ impl Env {
                         .map_err(|e| Self::tag_line(*ln, e))?;
                 }
                 Stmt::AugAssign(name, op, expr, ln) => {
-                    let cur = self
-                        .get_var(scopes, name)
-                        .ok_or_else(|| format!("line {ln}: unknown variable {name:?}"))?;
-                    let rhs = self
+                    // A list is not copied up front: the rhs may read it, then it grows in place.
+                    let cur = match self.get_var(scopes, name) {
+                        None => return Err(format!("line {ln}: unknown variable {name:?}")),
+                        Some(Value::List(_)) => None,
+                        Some(v) => Some(v.clone()),
+                    };
+                    let mut rhs = self
                         .eval_expr(expr, scopes)
                         .map_err(|e| Self::tag_line(*ln, e))?;
+                    let slot = match scopes.last_mut() {
+                        Some(local) => local.get_mut(name),
+                        None => self.globals.get_mut(name),
+                    };
+                    if op == "+"
+                        && let Value::List(items) = &mut rhs
+                        && let Some(Value::List(list)) = slot
+                    {
+                        list.append(items);
+                        continue;
+                    }
+                    let cur = match cur {
+                        Some(v) => v,
+                        None => self
+                            .get_var(scopes, name)
+                            .cloned()
+                            .ok_or_else(|| format!("line {ln}: unknown variable {name:?}"))?,
+                    };
                     let next = self
                         .eval_bin_op(op, cur, rhs)
                         .map_err(|e| Self::tag_line(*ln, e))?;
@@ -1548,16 +1605,19 @@ impl Env {
         match (op, &lhs, &rhs) {
             ("+", Value::Mesh(a), Value::Mesh(b)) => {
                 let mut m = a.clone();
+                m.local = None;
                 m.mesh = super::boolean::mesh_union(&a.mesh, &b.mesh);
                 Ok(Value::Mesh(m))
             }
             ("-", Value::Mesh(a), Value::Mesh(b)) => {
                 let mut m = a.clone();
+                m.local = None;
                 m.mesh = super::boolean::mesh_cut(&a.mesh, &b.mesh).map_err(|e| e.to_string())?;
                 Ok(Value::Mesh(m))
             }
             ("&", Value::Mesh(a), Value::Mesh(b)) => {
                 let mut m = a.clone();
+                m.local = None;
                 m.mesh =
                     super::boolean::mesh_intersect(&a.mesh, &b.mesh).map_err(|e| e.to_string())?;
                 Ok(Value::Mesh(m))
@@ -1612,6 +1672,7 @@ impl Env {
                 "tau" | "TAU" => Ok(Value::Num(TAU)),
                 _ => self
                     .get_var(scopes, name)
+                    .cloned()
                     .ok_or_else(|| format!("line {ln}: unknown variable {name:?}")),
             },
             Expr::Splat(_inner, ln) => Err(format!(
@@ -1751,8 +1812,17 @@ impl Env {
                     .map_err(|e| Self::tag_line(*ln, e))
             }
             Expr::Attr(base, attr, ln) => {
-                let v = self.eval_expr(base, scopes)?;
-                let m = mesh(&v).map_err(|e| Self::tag_line(*ln, e))?;
+                let owned = match self.var_ref(scopes, base) {
+                    Some(_) => None,
+                    None => Some(self.eval_expr(base, scopes)?),
+                };
+                let v = match &owned {
+                    Some(v) => Some(v),
+                    None => self.var_ref(scopes, base),
+                };
+                let Some(Value::Mesh(m)) = v else {
+                    return Err(format!("line {ln}: expected a mesh"));
+                };
                 let b = m
                     .mesh
                     .aabb()
@@ -1781,10 +1851,17 @@ impl Env {
                 })
             }
             Expr::Index(base, idx_expr, ln) => {
-                let b = self.eval_expr(base, scopes)?;
+                let owned = match self.var_ref(scopes, base) {
+                    Some(_) => None,
+                    None => Some(self.eval_expr(base, scopes)?),
+                };
                 let iv = self.eval_expr(idx_expr, scopes)?;
+                let b = match &owned {
+                    Some(v) => Some(v),
+                    None => self.var_ref(scopes, base),
+                };
                 match b {
-                    Value::List(a) => {
+                    Some(Value::List(a)) => {
                         let i = number(&iv).map_err(|e| Self::tag_line(*ln, e))?;
                         let idx = if i < 0.0 {
                             a.len() as i64 + i.round() as i64
@@ -1796,7 +1873,7 @@ impl Env {
                         }
                         Ok(a[idx as usize].clone())
                     }
-                    Value::Dict(d) => {
+                    Some(Value::Dict(d)) => {
                         let key = string(&iv).map_err(|e| Self::tag_line(*ln, e))?;
                         d.get(key)
                             .cloned()
@@ -1816,6 +1893,7 @@ impl Env {
         roughness_override: Option<f64>,
         double_sided: bool,
         grain: Option<(super::grain::GrainKind, f64)>,
+        role: Option<&str>,
     ) -> Result<String, String> {
         let alias = match requested {
             "iron" | "dark_iron" | "cast_iron" => "iron_dark",
@@ -1846,8 +1924,10 @@ impl Env {
         let metallic = metallic_override.unwrap_or(def_m).clamp(0.0, 1.0);
         let roughness = roughness_override.unwrap_or(def_r).clamp(0.04, 1.0);
 
+        let look = role.map_or_else(|| alias.to_owned(), |r| format!("formframe:{r}"));
         let same_mat = |m: &ResolvedMaterial| {
-            m.srgb_hex == hex
+            m.look == look
+                && m.srgb_hex == hex
                 && (m.metallic - metallic).abs() < 1e-6
                 && (m.roughness - roughness).abs() < 1e-6
                 && m.double_sided == double_sided
@@ -1873,7 +1953,7 @@ impl Env {
             key.clone(),
             ResolvedMaterial {
                 name: key.clone(),
-                look: alias.into(),
+                look,
                 srgb: rgb,
                 srgb_hex: hex,
                 linear_rgba: [
@@ -1962,11 +2042,56 @@ impl Env {
                 mat: "stone".into(),
                 deform: None,
                 parent_bone: None,
+                local: None,
             })
         };
 
         // 1. Analytic 3D shape primitives & builders
         match name {
+            "rock" => {
+                let seed = num(0, "seed", 0.)?;
+                if !(0.0..=u32::MAX as f64).contains(&seed) || seed.fract() != 0.0 {
+                    return Err("rock seed must be a nonnegative 32-bit integer".into());
+                }
+                let style = arg(1, "style")
+                    .map(string)
+                    .transpose()?
+                    .unwrap_or("fractured");
+                if !super::rock::STYLES.contains(&style) {
+                    return Err("rock style must be fractured, river or layered".into());
+                }
+                return Ok(wrap_mesh(super::rock::build(seed as u32, style)));
+            }
+            "grain_uv" | "bark_uv" => {
+                let mut m = mesh(a.first().ok_or("expected local mesh")?)?;
+                let seed = num(1, "seed", 0.)?;
+                if !(0.0..=u32::MAX as f64).contains(&seed) || seed.fract() != 0.0 {
+                    return Err("UV seed must be a nonnegative 32-bit integer".into());
+                }
+                let seeded = arg(1, "seed").is_some();
+                if name == "grain_uv" {
+                    if seeded {
+                        super::board::wear_edges(&mut m.mesh, seed as u32);
+                        super::board::soften(&mut m.mesh, seed as u32);
+                    }
+                    super::grain_uv::apply(&mut m.mesh);
+                    if seeded {
+                        super::grain_uv::warp(&mut m.mesh, seed as u32);
+                    }
+                } else {
+                    super::bark_uv::apply(&mut m.mesh).map_err(|e| e.to_string())?;
+                    if seeded {
+                        super::bark_uv::sculpt(&mut m.mesh, seed as u32)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                let h = (seed as u32).wrapping_mul(2654435761);
+                for uv in &mut m.mesh.uv {
+                    uv[0] += (h & 65535) as f32 / 32768.;
+                    uv[1] += (h >> 16) as f32 / 32768.;
+                }
+                return Ok(Value::Mesh(m));
+            }
             "box" => {
                 let size = if let Some(v) = k.get("size") {
                     let v = vec3(v)?;
@@ -1980,7 +2105,12 @@ impl Env {
                 };
                 let raw = build_analytic_shape(&ShapeSpec::Box {
                     size,
-                    bevel: num(3, "bevel", 0.0)?,
+                    bevel: match arg(3, "bevel") {
+                        Some(Value::Str(s)) if s == "micro" => {
+                            super::build::mesh::micro_bevel(size)
+                        }
+                        _ => num(3, "bevel", 0.0)?,
+                    },
                     segs: (num(4, "segs", 3.0)? as usize).max(1),
                 })
                 .map_err(|e| e.to_string())?;
@@ -2315,6 +2445,8 @@ impl Env {
                     parsed.push((y, poly));
                 }
                 max_n = max_n.max(3);
+                // Resampling below already allocates max_n points per section.
+                super::build::check_grid(max_n.saturating_add(1), parsed.len().saturating_add(2))?;
                 let mut sections: Vec<(f64, Vec<[f64; 2]>)> = Vec::with_capacity(parsed.len());
                 for (y, p) in parsed {
                     let ring = resample_closed_poly2d(&p, max_n);
@@ -2618,6 +2750,7 @@ impl Env {
                 } else {
                     V(num(1, "x", 0.0)?, num(2, "y", 0.0)?, num(3, "z", 0.0)?)
                 };
+                anchor(&mut m);
                 for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     *p = *p + v;
                 }
@@ -2648,6 +2781,7 @@ impl Env {
                     };
                     super::units::solve_rotation(None, Some(d), V(0.0, 0.0, 1.0))
                 };
+                anchor(&mut m);
                 for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     *p = q.rot(*p);
                 }
@@ -2659,6 +2793,7 @@ impl Env {
             "align_ymin" | "align_z0" | "align_ymax" | "on_top_of" | "below" | "center_xz" => {
                 let mut m = mesh(a.first().ok_or("alignment needs a mesh")?)?;
                 let b = m.mesh.aabb().ok_or("mesh has no bounds")?;
+                anchor(&mut m);
                 if name == "align_z0" {
                     let dz = num(1, "z", 0.0)? - b.min.2;
                     for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
@@ -2697,7 +2832,12 @@ impl Env {
             }
             "scale" | "mirror_x" | "mirror_z" | "flip_x" => {
                 let mut m = mesh(a.first().ok_or("scale/mirror needs a mesh")?)?;
-                let original = m.mesh.clone();
+                let original =
+                    if name.starts_with("mirror_") && arg(1, "keep").map(truth).unwrap_or(true) {
+                        Some(m.mesh.clone())
+                    } else {
+                        None
+                    };
                 let (x, y, z) = if name == "scale" {
                     if let Some(Value::List(_)) = a.get(1) {
                         let s = vec3(&a[1])?;
@@ -2714,6 +2854,13 @@ impl Env {
                 if x == 0.0 || y == 0.0 || z == 0.0 {
                     return Err("scale factors must be nonzero".into());
                 }
+                // Scale changes physical size, so locals scale too (exact unless scaled non-uniformly after a rotation).
+                let n = m.mesh.pos.len();
+                if let Some(lp) = m.local.as_mut().filter(|l| l.len() == n) {
+                    for p in lp {
+                        *p = V(p.0 * x, p.1 * y, p.2 * z);
+                    }
+                }
                 for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     p.0 *= x;
                     p.1 *= y;
@@ -2727,7 +2874,8 @@ impl Env {
                         t.swap(1, 2);
                     }
                 }
-                if name.starts_with("mirror_") && arg(1, "keep").map(truth).unwrap_or(true) {
+                if let Some(original) = original {
+                    m.local = None;
                     m.mesh = super::boolean::mesh_union(&original, &m.mesh);
                 }
                 Ok(Value::Mesh(m))
@@ -2739,6 +2887,7 @@ impl Env {
                 let arc_deg = num(3, "arc_deg", 360.0)?;
                 let start_deg = num(4, "start_deg", 0.0)?;
                 let full_circle = (arc_deg.abs() - 360.0).abs() < 1e-4;
+                m.local = None;
                 m.mesh = super::build::copies(&m.mesh, n, |i, positions, normals| {
                     let frac = if full_circle || n <= 1 {
                         i as f64 / n as f64
@@ -2765,6 +2914,7 @@ impl Env {
                 } else {
                     V(num(2, "dx", 0.0)?, num(3, "dy", 0.0)?, num(4, "dz", 0.0)?)
                 };
+                m.local = None;
                 m.mesh = super::build::copies(&m.mesh, n, |i, positions, _| {
                     let d = step * (i as f64);
                     for p in positions {
@@ -2791,6 +2941,7 @@ impl Env {
                     0.0
                 };
                 let count = nx.checked_mul(nz).ok_or("grid_array count overflow")?;
+                m.local = None;
                 m.mesh = super::build::copies(&m.mesh, count, |i, positions, _| {
                     let (ix, iz) = (i / nz, i % nz);
                     let d = V(ox + ix as f64 * dx, 0.0, oz + iz as f64 * dz);
@@ -2901,6 +3052,7 @@ impl Env {
             "add" | "cut" | "intersect" => {
                 let mut m = mesh(a.first().ok_or("boolean needs a mesh")?)?;
                 let b = mesh(a.get(1).ok_or("boolean needs a second mesh")?)?;
+                m.local = None;
                 m.mesh = match name {
                     "add" => super::boolean::mesh_union(&m.mesh, &b.mesh),
                     "cut" => {
@@ -2923,6 +3075,7 @@ impl Env {
                     .filter(|v| !matches!(v, Value::None))
                     .map(number)
                     .transpose()?;
+                m.local = None;
                 m.mesh = build_smooth_blend_mesh(&m.mesh, &b.mesh, r, voxel)?;
                 Ok(Value::Mesh(m))
             }
@@ -2992,6 +3145,7 @@ impl Env {
                     )?;
                 if align_n {
                     let q_rot = Q::arc(V::Y, face_n);
+                    anchor(&mut m);
                     for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                         *p = mc + q_rot.rot(*p - mc);
                     }
@@ -3055,6 +3209,7 @@ impl Env {
                     );
                 }
                 let shift = out_dir * (touch - sink);
+                anchor(&mut m);
                 for p in m.mesh.pos.iter_mut().chain(&mut m.pivot) {
                     *p = *p + shift;
                 }
@@ -3073,12 +3228,19 @@ impl Env {
                     return Ok(wrap_mesh(RawMesh::default()));
                 }
                 let first = mesh(&items[0])?;
-                let raws: Vec<RawMesh> = items
-                    .iter()
-                    .map(|v| mesh(v).map(|m| m.mesh))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let parts: Vec<MeshValue> =
+                    items.iter().map(mesh).collect::<Result<Vec<_>, _>>()?;
+                let local = parts.iter().any(|m| live_local(m).is_some()).then(|| {
+                    parts
+                        .iter()
+                        .flat_map(|m| live_local(m).unwrap_or(&m.mesh.pos))
+                        .copied()
+                        .collect()
+                });
+                let raws: Vec<RawMesh> = parts.into_iter().map(|m| m.mesh).collect();
                 let mut out = first;
                 out.mesh = merge_raw_meshes(&raws);
+                out.local = local;
                 Ok(Value::Mesh(out))
             }
             "slice" => {
@@ -3100,6 +3262,7 @@ impl Env {
                     use_bbox_center: false,
                     cap,
                 });
+                m.local = None;
                 m.mesh = finalize_part_mesh(
                     m.mesh,
                     &[op],
@@ -3134,6 +3297,7 @@ impl Env {
                     depth,
                     profile: prof,
                 });
+                m.local = None;
                 m.mesh = finalize_part_mesh(
                     m.mesh,
                     &[op],
@@ -3169,6 +3333,7 @@ impl Env {
                     depth,
                     profile: prof,
                 });
+                m.local = None;
                 m.mesh = finalize_part_mesh(
                     m.mesh,
                     &[op],
@@ -3184,6 +3349,7 @@ impl Env {
             "normals" | "smooth" => {
                 let mut m = mesh(a.first().ok_or("normals needs a mesh")?)?;
                 let crease = num(1, "crease_deg", if name == "smooth" { 179.5 } else { 52.0 })?;
+                m.local = None;
                 m.mesh = finalize_part_mesh(
                     m.mesh,
                     &[],
@@ -3227,7 +3393,20 @@ impl Env {
                         Some((gk, gs))
                     }
                 };
-                m.mat = self.register_material(requested, color_v, met_v, rgh_v, ds, grain_opt)?;
+                let role = k.get("role").map(string).transpose()?;
+                if let Some(r) = role {
+                    if r == "bark" {
+                        super::branch_join::blend(&mut m.mesh);
+                    }
+                    if !super::surfaces::valid(r) {
+                        return Err(format!("unknown material role {r}"));
+                    }
+                    if matches!(r, "concrete" | "plaster" | "tile" | "metal" | "rock") {
+                        project_local(&mut m);
+                    }
+                }
+                m.mat =
+                    self.register_material(requested, color_v, met_v, rgh_v, ds, grain_opt, role)?;
                 Ok(Value::Mesh(m))
             }
             "color" => {
@@ -3244,7 +3423,7 @@ impl Env {
                     .map(number)
                     .transpose()?;
                 let ds = arg(4, "double_sided").map(truth).unwrap_or(false);
-                m.mat = self.register_material("custom", Some(c), met_v, rgh_v, ds, None)?;
+                m.mat = self.register_material("custom", Some(c), met_v, rgh_v, ds, None, None)?;
                 Ok(Value::Mesh(m))
             }
             "tag" => {
@@ -3511,7 +3690,7 @@ pub(super) fn eval_with_surface(
         equalize_uv_density(&mut parts);
     }
     if parts.iter().any(|p| p.mat == "stone") && !env.materials.contains_key("stone") {
-        let _ = env.register_material("stone", None, None, None, false, None);
+        let _ = env.register_material("stone", None, None, None, false, None, None);
     }
 
     Ok(ScriptScene {
@@ -3547,6 +3726,40 @@ mod tests {
         ] {
             assert!(eval_script(&format!("row = {expr}")).is_err());
         }
+    }
+
+    #[test]
+    fn box_micro_bevel_matches_json_radius_and_default_stays_sharp() {
+        let r = super::super::build::mesh::micro_bevel([0.1, 0.2, 0.3]);
+        let micro = eval_script("b = box(.1,.2,.3,bevel=\"micro\")").unwrap();
+        let explicit = eval_script(&format!("b = box(.1,.2,.3,bevel={r})")).unwrap();
+        let sharp = eval_script("b = box(.1,.2,.3)").unwrap();
+        let (m, e) = (&micro.parts[0].mesh, &explicit.parts[0].mesh);
+        assert_eq!(m.tris, e.tris);
+        assert!(m.pos.iter().zip(&e.pos).all(|(p, q)| p.a() == q.a()));
+        assert_eq!(sharp.parts[0].mesh.tris.len(), 12);
+        assert!(m.tris.len() > 12);
+        assert!(eval_script("b = box(.1,.2,.3,bevel=\"soft\")").is_err());
+    }
+
+    #[test]
+    fn physical_roles_keep_object_space_uvs_through_moves_and_merges() {
+        let m = "mat(\"c\",color=\"#808080\",role=\"concrete\")";
+        let s = eval_script(&format!(
+            "a = box(1,1,1) | {m}\n\
+             b = box(1,1,1) | rot(0,90,0) | move(5,2,-3) | {m}\n\
+             c = merge(box(1,1,1) | rot(20,0,0), box(1,1,1) | move(0,4,0)) | {m}"
+        ))
+        .unwrap();
+        let get = |n: &str| &s.parts.iter().find(|p| p.name == n).unwrap().mesh;
+        let (a, b, c) = (get("a"), get("b"), get("c"));
+        assert_eq!(a.uv, b.uv);
+        assert_eq!(a.tris, b.tris);
+        assert_eq!([a.uv.clone(), a.uv.clone()].concat(), c.uv);
+        // World geometry still moved (rot_y keeps heights, so min y shifts by exactly the move).
+        let (ba, bb) = (a.aabb().unwrap(), b.aabb().unwrap());
+        assert!((bb.min.1 - ba.min.1 - 2.0).abs() < 1e-9);
+        assert!(bb.min.0 > 3.0);
     }
 
     #[test]
@@ -3590,6 +3803,43 @@ mod tests {
             "patch([[(0,0,0),(1,0,0)],[(2,0,0),(3,0,0)]])",
         ] {
             assert!(eval_script(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn borrowed_reads_and_in_place_append_keep_value_semantics() {
+        let scene = eval_script(
+            r#"
+def grow():
+    pts += [9]
+    pts += [8]
+    return pts
+
+pts = [1, 3]
+kept = pts
+pts += [pts[-1], len(pts)]
+grown = grow()
+dims = {"w": pts[3]}
+body = box(dims["w"], len(pts) + len(kept), grown[5])
+probe = box(body.width, body.height, body.depth)
+"#,
+        )
+        .unwrap();
+        for part in &scene.parts {
+            let size = part.mesh.aabb().unwrap().size();
+            assert!((size - V(2., 6., 8.)).a().iter().all(|d| d.abs() < 1e-9));
+        }
+        assert_eq!(scene.parts.len(), 2);
+
+        for (src, want) in [
+            ("pts = [1]\nx = pts[1]", "line 2: list index 1 out of range"),
+            ("n = 1\nx = n.ymax", "line 2: expected a mesh"),
+            ("x = nope[0]", "line 1: unknown variable"),
+            ("nope += [1]", "line 1: unknown variable"),
+            ("x = pi[0]", "line 1: indexing requires a list or dict"),
+        ] {
+            let err = eval_script(src).err().unwrap().to_string();
+            assert!(err.contains(want), "{src:?}: {err}");
         }
     }
 

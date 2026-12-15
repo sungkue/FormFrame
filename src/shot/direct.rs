@@ -250,6 +250,22 @@ pub(super) fn camera(j: &J) -> R<Cow<'_, J>> {
 
 // Fill before the look, so authored settings (including false and zero) always win.
 pub(super) fn clarity(job: &mut Cow<'_, J>) -> R<()> {
+    if job["render_profile"] != J::Null {
+        if job["render_profile"].s()? != "cinematic" {
+            return fail("render_profile must be cinematic");
+        }
+        // Keep the authored timeline, lighting and camera. A preset may still supply
+        // the look but must not silently re-enable 4x the geometry samples.
+        let j = job.to_mut();
+        crate::film::fill(
+            j,
+            &obj([
+                ("quality", st("high")),
+                ("ssaa", num(1)),
+                ("clarity", J::Bool(true)),
+            ]),
+        );
+    }
     if job["clarity"] == J::Null || !job["clarity"].flag()? {
         return Ok(());
     }

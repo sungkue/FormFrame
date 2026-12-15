@@ -2,10 +2,13 @@ use crate::{
     R,
     bake_cache::BakeCache,
     math::{M, V},
-    model::{Model, World},
+    model::{Mesh, Model, World},
     system,
 };
-use std::sync::{Arc, Weak};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 
 // A weak owner keeps its identity unique even after file reload, without
 // retaining the model's buffers. Only matrices read by this mesh enter the key.
@@ -33,6 +36,11 @@ pub(super) struct Skin {
 }
 
 impl Skin {
+    /// Small rigid meshes are cheaper to rebuild than to key: `get` returns a new skin each call.
+    fn cached(mesh: &Mesh) -> bool {
+        mesh.verts.len() >= 64 || !mesh.binds.is_empty() || !mesh.targets.is_empty()
+    }
+
     pub(super) fn get(model: &Arc<Model>, mid: usize, world: &World) -> R<Arc<Self>> {
         static CACHE: BakeCache<Key, Skin> = BakeCache::new();
         let mesh = &model.meshes[mid];
@@ -42,7 +50,7 @@ impl Skin {
                 normals: mesh.skin_normals(world),
             })
         };
-        if mesh.verts.len() < 64 && mesh.binds.is_empty() && mesh.targets.is_empty() {
+        if !Self::cached(mesh) {
             return build().map(Arc::new);
         }
         let mut pose = Vec::with_capacity(12 * (1 + mesh.binds.len()) + mesh.targets.len());
@@ -86,6 +94,151 @@ impl Skin {
                 .collect(),
         })
     }
+}
+
+/// GPU vertex rows: position relative to `origin` (subtracted in f64), then normal.
+pub(super) fn gpu_rows(
+    positions: impl Iterator<Item = V>,
+    normals: impl Iterator<Item = V>,
+    origin: V,
+) -> Arc<crate::gpu::VertexRows> {
+    crate::gpu::VertexRows::new(
+        positions
+            .zip(normals)
+            .map(|(p, n)| {
+                let p = p - origin;
+                [
+                    p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
+                ]
+            })
+            .collect(),
+    )
+}
+
+// The weak owner keeps the skin's address unique, so a rebuilt pose never matches an old one.
+struct LastRows {
+    skin: Weak<Skin>,
+    placement: [u64; 15],
+    /// Filled when the placement repeats: a moving mesh keeps only its key.
+    rows: Option<Arc<crate::gpu::VertexRows>>,
+}
+
+/// The last placed rows of each (actor, mesh) of one shot, for meshes that stand still.
+#[derive(Default)]
+pub(super) struct PlacedRows(Mutex<HashMap<(usize, usize), LastRows>>);
+
+impl PlacedRows {
+    /// `gpu_rows` of `skin` (`Skin::get` of `mesh`) under `place`, with unit normals.
+    pub(super) fn get(
+        &self,
+        slot: (usize, usize),
+        mesh: &Mesh,
+        skin: &Arc<Skin>,
+        place: M,
+        origin: V,
+    ) -> Arc<crate::gpu::VertexRows> {
+        let build = || {
+            gpu_rows(
+                skin.positions.iter().map(|&p| place.pt(p)),
+                skin.normals.iter().map(|&n| place.normal(n).unit()),
+                origin,
+            )
+        };
+        if !Skin::cached(mesh) {
+            return build();
+        }
+        let M([x, y, z], offset) = place;
+        let mut placement = [0; 15];
+        for (bits, v) in placement
+            .iter_mut()
+            .zip([x, y, z, offset, origin].into_iter().flat_map(V::a))
+        {
+            *bits = v.to_bits();
+        }
+        let last = |rows| LastRows {
+            skin: Arc::downgrade(skin),
+            placement,
+            rows,
+        };
+        let mut slots = self.0.lock().unwrap();
+        let seen = slots
+            .get(&slot)
+            .filter(|l| l.skin.as_ptr() == Arc::as_ptr(skin) && l.placement == placement)
+            .map(|l| l.rows.clone());
+        if seen.is_none() {
+            slots.insert(slot, last(None));
+        }
+        drop(slots);
+        if let Some(Some(rows)) = &seen {
+            return rows.clone();
+        }
+        let rows = build();
+        if seen.is_some() {
+            let kept = last(Some(rows.clone()));
+            self.0.lock().unwrap().insert(slot, kept);
+        }
+        rows
+    }
+}
+
+#[test]
+fn placed_rows_follow_pose_placement_and_origin() -> R<()> {
+    let mut m = crate::vfx_physics::builtin_model("sheet")?;
+    // a still morph target: the bare sheet is too small to cache
+    m.meshes[0]
+        .targets
+        .push((vec![V::default(); 4], vec![V::default(); 4]));
+    let model = Arc::new(m);
+    let mut world = model.world(&model.rest);
+    let mut place = world[0];
+    let mut origin = V::default();
+    let mut skin = Skin::get(&model, 0, &world)?;
+    let cache = PlacedRows::default();
+    let stored = || cache.0.lock().unwrap()[&(0, 0)].rows.is_some();
+    for step in 0..4 {
+        match step {
+            1 => place.1 = V(0., 3., 0.),
+            2 => origin = V(4096., 0., 0.),
+            3 => {
+                world[0].1 = V::Y;
+                skin = Skin::get(&model, 0, &world)?;
+            }
+            _ => {}
+        }
+        let placed = Skin::placed(&model, 0, &world, place, V::unit)?;
+        let want = gpu_rows(
+            placed.positions.iter().copied(),
+            placed.normals.iter().copied(),
+            origin,
+        );
+        let mut previous = None;
+        for kept in [false, true, true] {
+            let actual = cache.get((0, 0), &model.meshes[0], &skin, place, origin);
+            assert_eq!(&actual[..], &want[..], "step {step}");
+            if let Some(prev) = previous {
+                assert!(Arc::ptr_eq(&actual, &prev));
+            }
+            previous = kept.then_some(actual);
+            assert_eq!(stored(), kept, "step {step}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn placed_rows_skip_small_rigid_meshes() -> R<()> {
+    let model = Arc::new(crate::vfx_physics::builtin_model("sheet")?);
+    let mut world = model.world(&model.rest);
+    let place = world[0];
+    let cache = PlacedRows::default();
+    for y in [0., 0., 2.] {
+        world[0].1 = V(0., y, 0.);
+        let skin = Skin::get(&model, 0, &world)?;
+        let rows = cache.get((0, 0), &model.meshes[0], &skin, place, V::default());
+        assert!(rows.len() == 4 && rows.iter().all(|r| r[1] == y as f32));
+        assert!(cache.0.lock().unwrap().is_empty());
+    }
+    Ok(())
 }
 
 #[test]

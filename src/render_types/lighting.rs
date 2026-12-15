@@ -507,12 +507,50 @@ impl EnvSource {
     pub const STUDIO: Self = Self::Gradient([V(0.48, 0.63, 0.86), V(0.22, 0.17, 0.13)]);
 }
 
+mod prefilter;
+#[derive(Clone)]
 pub struct Environment {
     levels: Vec<(usize, usize, Vec<[f32; 3]>)>,
 }
 impl Environment {
     pub(crate) fn levels(&self) -> &[(usize, usize, Vec<[f32; 3]>)] {
         &self.levels
+    }
+    pub(crate) fn sky(atmo: &crate::film::AtmosphereConfig, time: f32) -> Self {
+        let (w, h) = (64, 32);
+        let mut image = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let lat = std::f64::consts::PI * (0.5 - (y as f64 + 0.5) / h as f64);
+            for x in 0..w {
+                let lon = std::f64::consts::TAU * ((x as f64 + 0.5) / w as f64 - 0.5);
+                let dir = V(lon.cos() * lat.cos(), lat.sin(), lon.sin() * lat.cos());
+                // Approximate ground bounce with diffuse earth reflectance; never mirror the sun disc.
+                let sky = crate::film::atmosphere::probe(atmo, V(dir.0, dir.1.abs(), dir.2), time);
+                let rgb = if dir.1 < 0. {
+                    V(sky.0 * 0.23, sky.1 * 0.20, sky.2 * 0.16)
+                } else {
+                    sky
+                };
+                image.push(rgb.a().map(|c| c.max(0.) as f32));
+            }
+        }
+        Self {
+            levels: prefilter::ggx(w, h, image),
+        }
+    }
+    pub(crate) fn blend(&self, b: &Self, t: f32) -> Self {
+        let mut a = self.clone();
+        if t > 0. {
+            for ((_, _, dst), (_, _, src)) in a.levels.iter_mut().zip(&b.levels) {
+                for (d, s) in dst.iter_mut().flatten().zip(src.iter().flatten()) {
+                    *d += (*s - *d) * t;
+                }
+            }
+        }
+        a
+    }
+    pub(crate) fn into_levels(self) -> Vec<(usize, usize, Vec<[f32; 3]>)> {
+        self.levels
     }
     pub fn new(rig: Lights, source: EnvSource) -> Self {
         let (mut w, mut h) = (64, 32);

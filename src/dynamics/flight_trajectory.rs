@@ -183,10 +183,18 @@ impl InMemoryFlightTrack {
         (row, warnings)
     }
 
-    /// O(log N) interpolated state at actor time `t` (clamped to the track; slerp for `rot`).
+    /// O(log N) interpolated state at actor time `t`. Hold the endpoint pose outside
+    /// the solve, but do not fire the main engine or RCS during that hold.
     pub fn sample(&self, t: f64) -> FlightSample {
-        let t = t - self.spec.t0;
         let s = &self.samples;
+        if t < self.spec.t0 || t >= self.spec.t0 + self.spec.duration {
+            return FlightSample {
+                thrust: 0.,
+                rcs_thruster_weights: [0.; 6],
+                ..s[if t < self.spec.t0 { 0 } else { s.len() - 1 }]
+            };
+        }
+        let t = t - self.spec.t0;
         let i = s.partition_point(|x| x.t <= t);
         if i == 0 {
             return s[0];
@@ -1322,6 +1330,26 @@ mod tests {
         assert_eq!(tolerance(r#", "tolerance_m": 0.25"#)?, 0.25);
         let e = lob(r#", "tolerance_m": 0"#).unwrap_err().to_string();
         assert!(e.contains("target.tolerance_m must be > 0, got 0"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn held_flight_poses_do_not_emit_exhaust() -> R<()> {
+        let s =
+            spec(r#"{"t0":1.5,"duration_s":2,"dry_mass_kg":1,"fuel_mass_kg":1,"thrust_n":10}"#)?;
+        let tr = solve_flight_trajectory(&s)?;
+        assert!(tr.sample(1.5).thrust > 0.99);
+        assert!(tr.sample(3.499).thrust > 0.99);
+        for (t, endpoint) in [
+            (1.499, 0),
+            (3.5, tr.samples.len() - 1),
+            (5., tr.samples.len() - 1),
+        ] {
+            let held = tr.sample(t);
+            assert_eq!(held.pos.a(), tr.samples[endpoint].pos.a());
+            assert_eq!(held.thrust, 0.);
+            assert_eq!(held.rcs_thruster_weights, [0.; 6]);
+        }
         Ok(())
     }
 

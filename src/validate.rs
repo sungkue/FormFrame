@@ -421,7 +421,21 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             )
         })
         .collect();
-    if j["op"].s()? == "make-model" && (j["script"] != J::Null || j["script_file"] != J::Null) {
+    if j["op"].s()? == "make-model"
+        && (j["script"] != J::Null || j["script_file"] != J::Null || j["generators"] != J::Null)
+    {
+        if let J::Obj(parts) = &j["surface_maps"] {
+            for (part, spec) in parts {
+                for key in ["base_color", "normal", "metallic_roughness"] {
+                    if let Ok(p) = spec[key].s() {
+                        paths.push((
+                            format!("surface_maps.{part}.{key}: missing input {p}"),
+                            p.to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
         for key in ["ref_depth", "ref_normal"] {
             if let Ok(p) = j[key].s() {
                 paths.push((format!("{key}: missing input {p}"), p.to_owned()));

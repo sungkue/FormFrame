@@ -212,6 +212,54 @@ fn gpu_instancing_scatter_on_terrain_and_wind_foliage() {
     );
 }
 
+/// `crown_shadow` is a fake shadow: a backlit opaque trunk must not gain leaf transmission from it.
+#[test]
+fn crown_shadow_only_darkens_an_opaque_trunk() {
+    let tmp = TempDir::new("crown_shadow_trunk");
+    let hero = build_marker_hero(tmp.path());
+    let trunk = tmp.path().join("trunk.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0.0, 1.0, 0.0],
+        [1.0, 2.0, 1.0],
+        &PbrMat::new("bark", [0.5, 0.5, 0.5], 0.0, 0.9),
+    );
+    fs::write(&trunk, b.build()).unwrap();
+    let hero_s = hero.to_string_lossy().replace('\\', "\\\\");
+    let trunk_s = trunk.to_string_lossy().replace('\\', "\\\\");
+    if !has_gpu(tmp.path(), &hero_s) {
+        eprintln!("Skipping crown shadow trunk test (no hardware OpenGL GPU active)");
+        return;
+    }
+    let render = |crown: bool| {
+        let p = tmp.path().join(format!("trunk_{crown}.png"));
+        run_json(&format!(
+            r#"{{"op":"shot","model":"{hero_s}","renderer":"gpu","render_profile":"cinematic","pbr":true,
+                "floor":false,"shadows":false,"frame":0,"width":96,"height":96,
+                "light_keys":[{{"frame":0,"key_dir":[0,0.3,-0.95],"key_intensity":8}}],
+                "instances":[{{"model":"{trunk_s}","crown_shadow":{crown},"cast_shadows":false,
+                    "transforms":[{{"pos":[6,0,0]}}]}}],
+                "camera":{{"pos":[6,1,5],"target":[6,1,0],"fov_deg":40}},"output":"{}"}}"#,
+            p.to_string_lossy().replace('\\', "\\\\")
+        ));
+        decode_png_rgb24(&p)
+    };
+    let off = render(false);
+    let on = render(true);
+    let brighter = on
+        .iter()
+        .zip(&off)
+        .map(|(&a, &b)| a.saturating_sub(b))
+        .max()
+        .unwrap();
+    assert!(
+        brighter <= 2,
+        "crown_shadow brightened the trunk by {brighter}"
+    );
+    let sum = |rgb: &[u8]| rgb.iter().map(|&c| u64::from(c)).sum::<u64>();
+    assert!(sum(&on) < sum(&off), "crown_shadow no longer darkens");
+}
+
 #[test]
 fn explicit_instance_transforms_and_cpu_fallback() {
     let tmp = TempDir::new("phase3_explicit");

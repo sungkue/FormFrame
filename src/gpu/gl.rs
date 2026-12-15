@@ -117,6 +117,8 @@ pub const GL_READ_ONLY: GLenum = 0x88B8;
 
 pub const GL_SAMPLES_PASSED: GLenum = 0x8914;
 pub const GL_QUERY_RESULT: GLenum = 0x8866;
+pub const GL_QUERY_RESULT_AVAILABLE: GLenum = 0x8867;
+pub const GL_TIME_ELAPSED: GLenum = 0x88BF;
 
 pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
@@ -698,6 +700,13 @@ impl Gl {
         let mut val = 0;
         unsafe { (self.get_query_object_uiv)(id, GL_QUERY_RESULT, &mut val) };
         val
+    }
+    /// `GL_QUERY_RESULT` of an ended query if the GPU already has it; never waits.
+    /// shortcut: 32-bit, so a `GL_TIME_ELAPSED` result tops out at 4.29 s; load glGetQueryObjectui64v if one pass can run longer.
+    pub fn query_result_if_ready(&self, id: GLuint) -> Option<GLuint> {
+        let mut ready = 0;
+        unsafe { (self.get_query_object_uiv)(id, GL_QUERY_RESULT_AVAILABLE, &mut ready) };
+        (ready != 0).then(|| self.query_result(id))
     }
 
     pub fn gen_buffer(&self) -> GLuint {

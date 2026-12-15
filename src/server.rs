@@ -217,7 +217,7 @@ fn identity() -> u64 {
             env!("FORMFRAME_SCHEMA_VERSION")
         )
         .as_bytes(),
-    ) ^ u64::from(crate::ext::current().is_some())
+    ) ^ crate::ext::current().map_or(0, |r| r.op_identity())
 }
 
 fn read_request(f: &mut impl Read) -> R<J> {

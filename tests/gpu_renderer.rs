@@ -1086,3 +1086,87 @@ fn gpu_receding_sphere_stays_visible_from_1e3_to_1e9_m() {
     run_json_no_autotune(&receding_sphere_job(tmp.path(), "gpu"));
     assert_receding_sphere_visible(tmp.path(), "gpu");
 }
+
+#[test]
+fn cinematic_transparent_silhouette_preserves_straight_rgb() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("cine_alpha");
+    let model = tmp.path().join("panel.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0., -0.05, 0.],
+        [4., 0.1, 4.],
+        &PbrMat::new("paper", [0.8; 3], 0., 1.),
+    );
+    fs::write(&model, b.build()).unwrap();
+    let render = |name: &str, extra: &str| {
+        let file = tmp.path().join(name);
+        let receipt = run_json_no_autotune(&format!(
+            r#"{{"op":"shot","model":"{}","renderer":"auto","frame":0,"width":320,"height":180,
+            "quality":"high","ssaa":1,"pbr":true,"clarity":false,"background":"transparent",
+            "ssao":false,"shadows":false,"floor":false,"camera":{{"pos":[0,2,3],"target":[0,0,0],"fov_deg":63}},
+            "output":"{}"{extra}}}"#,
+            esc_path(&model),
+            esc_path(&file)
+        ));
+        (receipt, file)
+    };
+    let (receipt, regular) = render("regular.png", "");
+    if extract_str(&receipt, "renderer") != Some("gpu") {
+        return;
+    }
+    let (receipt, cine) = render("cine.png", r#","render_profile":"cinematic""#);
+    assert_eq!(extract_str(&receipt, "renderer"), Some("gpu"));
+    let reference = decode_png_rgb24(&regular);
+    let actual = decode_png_rgb24(&cine);
+    assert!(reference.iter().any(|&v| v > 64));
+    assert_eq!(reference.len(), actual.len());
+    assert!(
+        reference
+            .iter()
+            .zip(actual)
+            .all(|(a, b)| a.abs_diff(b) <= 1)
+    );
+}
+
+#[test]
+fn cinematic_cloud_wind_preserves_initial_shape_and_moves_at_fixed_eye() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("cine_clouds");
+    let model = tmp.path().join("ground.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_box(
+        [0., -2., 0.],
+        [1.; 3],
+        &PbrMat::new("ground", [0.5; 3], 0., 1.),
+    );
+    fs::write(&model, b.build()).unwrap();
+    let render = |speed: i32, frame: usize| {
+        let file = tmp.path().join(format!("sky_{speed}_{frame}.png"));
+        let receipt = run_json_no_autotune(&format!(
+            r#"{{"op":"shot","model":"{}","renderer":"auto","frame":{frame},"fps":24,
+            "width":320,"height":180,"render_profile":"cinematic","quality":"high","ssaa":1,
+            "shadows":false,"floor":false,"camera":{{"pos":[0,2,0],"target":[0,7,-10],"fov_deg":55}},
+            "atmosphere":{{"sun_elevation_deg":6,"sun_azimuth_deg":173,
+            "clouds":{{"coverage":0.73,"erosion":0.56,"alto":0,"cirrus":0,"speed":{speed}}}}},
+            "output":"{}"}}"#,
+            esc_path(&model),
+            esc_path(&file)
+        ));
+        (
+            extract_str(&receipt, "renderer") == Some("gpu"),
+            decode_png_rgb24(&file),
+        )
+    };
+    let (gpu, base) = render(0, 0);
+    if !gpu {
+        return;
+    }
+    let (gpu, initial) = render(2, 0);
+    assert!(
+        gpu && base == initial,
+        "wind changed the initial cloud field"
+    );
+    let (gpu, later) = render(2, 96);
+    assert!(gpu && base.iter().zip(later).any(|(a, b)| a.abs_diff(b) > 8));
+}
