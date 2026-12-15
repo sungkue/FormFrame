@@ -461,6 +461,10 @@ fn path_key(p: &std::path::Path) -> R<std::path::PathBuf> {
 }
 
 pub(crate) fn check_outputs(job: &J) -> R<()> {
+    check_outputs_with_report(job, None)
+}
+
+fn check_outputs_with_report(job: &J, summary: Option<&str>) -> R<()> {
     let path = |k: &str| job[k].s().ok().map(std::path::Path::new);
     if path("preview").is_some() && path("render").is_some() {
         return crate::fail("make-model: render is an alias for preview; supply only one");
@@ -491,8 +495,12 @@ pub(crate) fn check_outputs(job: &J) -> R<()> {
             }
         }
     }
-    for key in ["output", "preview", "render", "ref_diff", "shot"] {
-        let Some(p) = path(key) else { continue };
+    for (key, p) in ["output", "preview", "render", "ref_diff", "shot"]
+        .into_iter()
+        .map(|key| (key, path(key)))
+        .chain([("summary", summary.map(std::path::Path::new))])
+    {
+        let Some(p) = p else { continue };
         if p.file_name().is_none() || p.is_dir() {
             return crate::fail(&format!(
                 "make-model.{key}: expected a file path: {}",
@@ -1351,17 +1359,24 @@ pub fn cli(args: &[String]) -> R<()> {
                     }
                 }
             }
-            check_outputs(&job)?;
+            check_outputs_with_report(&job, summary.as_deref().filter(|_| !dry_run))?;
             let report = summary
                 .map(|p| {
                     (!dry_run)
-                        .then(|| crate::Output::new(std::path::Path::new(&p)))
+                        .then(|| {
+                            let path = std::path::Path::new(&p);
+                            if overwrite {
+                                crate::Output::staged_replace(path, "part")
+                            } else {
+                                crate::Output::new(path)
+                            }
+                        })
                         .transpose()
                 })
                 .transpose()?;
             let mut rep = execute_script_job(&job, surface, images_only)?;
             if let Some(file) = report {
-                crate::cli::summarize(&mut rep, file, "make-model")?;
+                crate::cli::summarize(&mut rep, file, "make-model", overwrite)?;
             }
             println!("{}", rep.dump());
             Ok(())

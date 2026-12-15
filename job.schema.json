@@ -8127,7 +8127,7 @@
           "maxItems": 3
         },
         "clip": {
-          "description": "Name of the clip written to output (in_place, keep).",
+          "description": "Output name for in_place and keep. Defaults to the source name, or root_motion for a clip index or @rest.",
           "type": "string"
         },
         "output": {
@@ -8192,6 +8192,14 @@
         },
         "fps": {
           "type": "number"
+        },
+        "clip": {
+          "type": ["string", "null"],
+          "description": "Name of the exported clip, or null for extract."
+        },
+        "correction_node": {
+          "type": ["string", "null"],
+          "description": "Node adjusted by in_place, or null in other modes."
         },
         "world_displacement": {
           "type": "array"
@@ -26945,7 +26953,7 @@
           "type": "object",
           "properties": {
             "amplitude": {
-              "description": "Peak eye wobble, world m; the aim point moves 35% of it.",
+              "description": "Eye sway in metres. By default the aim point follows 35% of the shift.",
               "type": "number",
               "minimum": 0,
               "maximum": 2
@@ -26967,6 +26975,21 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 4294967295
+            },
+            "tremor": {
+              "title": "Fast shake as a fraction of slow sway",
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0,
+              "description": "Adds shake at 5.7 times the drift frequency. Use 0.1 for a handheld camera."
+            },
+            "look": {
+              "title": "Aim-point drift, fraction of eye-target distance",
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.1,
+              "description": "Independent aim drift relative to the eye-target distance, for example 0.0042. Zero fixes the aim point. Omit to follow 35% of eye movement."
             }
           },
           "additionalProperties": false
@@ -30194,7 +30217,7 @@
                   "pounce",
                   "act"
                 ],
-                "description": "walk/trot/run/gallop travel in that gait (run on a quadruped = gallop; trot and gallop need a quadruped); move picks the gait by Froude number (tuning move_walk_fr, move_gallop_fr); turn turns in place (turn_deg or face); stop brings the body to rest and squares the stance; hold keeps standing s seconds; lunge and pounce are actions toward to or by; act plays clip or keyposes over the planted stance."
+                "description": "walk/trot/run/gallop travel in that gait (run on a quadruped = gallop; trot and gallop need a quadruped); move picks the gait by Froude number (tuning move_walk_fr, move_gallop_fr); turn turns in place (turn_deg or face); stop brings the body to rest and squares the stance (a plan whose last move travels walks off: the feet keep stepping, a swing in the air at the end heads for its next footfall, a steps row past the end); hold keeps standing s seconds; lunge and pounce are actions toward to or by; act plays clip or keyposes over the planted stance."
               },
               "to": {
                 "type": "array",

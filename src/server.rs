@@ -878,7 +878,14 @@ impl Runtime {
             let scored = (|| -> R<()> {
                 let saved = self.cache.get(output)?;
                 let mut spec = obj([
-                    ("clip", job["clip"].clone()),
+                    (
+                        "clip",
+                        if job["clip"] == J::Null {
+                            result["clip"].clone()
+                        } else {
+                            job["clip"].clone()
+                        },
+                    ),
                     ("config", job["config"].clone()),
                     ("thresholds", job["thresholds"].clone()),
                     ("fps", result["fps"].clone()),

@@ -380,7 +380,7 @@ pub(super) fn perlin1d(x: f64, seed: u32) -> f64 {
     ((g0 + (g1 - g0) * u) * 1.9).clamp(-1.0, 1.0)
 }
 
-/// The auto camera's move when the job gives none: none for shots under 2 s (`fps` frames per second); a follow
+/// The auto camera's move when the job gives none: none for shots under 2 s (inclusive frames); a follow
 /// (1.2 Hz) when the subject's root travels more than half its height `subject_h` over the shot, else a 10 %
 /// push-in over the whole shot.
 pub(crate) fn default_move(
@@ -390,7 +390,7 @@ pub(crate) fn default_move(
     end: usize,
     fps: f64,
 ) -> Option<CameraMove> {
-    if ((end - start) as f64) < DEFAULT_MOVE_S * fps {
+    if ((end - start + 1) as f64) < DEFAULT_MOVE_S * fps {
         return None;
     }
     let (kind, amount) = if travel_m > FOLLOW_TRAVEL * subject_h {
@@ -594,6 +594,8 @@ mod tests {
     #[test]
     fn default_move_follows_travelling_subjects_and_skips_short_shots() {
         assert!(default_move(5., 1.8, 0, 30, 30.).is_none());
+        assert!(default_move(5., 1.8, 10, 68, 30.).is_none());
+        assert!(default_move(5., 1.8, 10, 69, 30.).is_some());
         assert_eq!(
             default_move(2., 1.8, 0, 90, 30.).unwrap().kind,
             MoveKind::Follow

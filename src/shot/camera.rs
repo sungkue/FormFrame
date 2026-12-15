@@ -689,19 +689,38 @@ pub(crate) fn evaluate_camera(
         let rot_deg = drift["rot_deg"].opt_f(0.45)?;
         let freq = drift["frequency_hz"].opt_f(0.42)?;
         let seed = drift["seed"].opt_u(13)? as u32;
-        let t_s = frame / fps.max(1.0);
-        let nx = perlin1d(t_s * freq, seed.wrapping_add(1));
-        let ny = perlin1d(t_s * freq * 0.87 + 3.1, seed.wrapping_add(2));
-        let nz = perlin1d(t_s * freq * 0.65 + 7.7, seed.wrapping_add(3));
-        let r_ang = perlin1d(t_s * freq * 0.73 + 11.3, seed.wrapping_add(4)) * rot_deg.to_radians();
+        let tremor = drift["tremor"].opt_f(0.)?;
+        let look = drift["look"].f().ok();
+        // a slow sway plus, at `tremor` of its size, a 5.7x faster shake
+        let n = |x: f64, k: u32| {
+            let sway = perlin1d(x, seed.wrapping_add(k));
+            if tremor == 0. {
+                sway
+            } else {
+                sway + tremor * perlin1d(x * 5.7, seed.wrapping_add(k + 8))
+            }
+        };
+        let x = frame / fps.max(1.0) * freq;
+        let nx = n(x, 1);
+        let ny = n(x * 0.87 + 3.1, 2);
+        let nz = n(x * 0.65 + 7.7, 3);
+        let r_ang = n(x * 0.73 + 11.3, 4) * rot_deg.to_radians();
 
         let b0 = (eye - target).unit();
         let r0 = up.cross(b0).unit();
         if r0.len() >= 0.99 {
             let u0 = b0.cross(r0);
             let delta = r0 * (nx * amp) + u0 * (ny * amp) + b0 * (nz * amp * 0.5);
+            // without `look` the aim point follows 35 % of the eye's shift; with it, it wanders on its own
+            target = target
+                + match look {
+                    None => delta * 0.35,
+                    Some(k) => {
+                        (r0 * n(x * 0.79 + 19.1, 5) + u0 * n(x * 0.91 + 23.7, 6))
+                            * (k * (eye - target).len())
+                    }
+                };
             eye = eye + delta;
-            target = target + delta * 0.35;
             let (s_r, c_r) = r_ang.sin_cos();
             up = (u0 * c_r + r0 * s_r).unit();
         }
@@ -1396,6 +1415,23 @@ mod tests {
     }
 
     #[test]
+    fn handheld_drift_bounds() -> R<()> {
+        let job = parse(br#"{"op":"shot","model":"actor.glb","output":"frame.png","frame":0,"camera":{"handheld_drift":{"tremor":1,"look":0.1}}}"#)?;
+        crate::validate::request(&job)?;
+        for (key, value) in [
+            ("tremor", -0.01),
+            ("tremor", 1.01),
+            ("look", -0.01),
+            ("look", 0.11),
+        ] {
+            let mut invalid = job.clone();
+            invalid["camera"]["handheld_drift"][key] = J::Num(value);
+            assert!(crate::validate::request(&invalid).is_err(), "{key}={value}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn handheld_drift_and_unity_track_export_parity() -> R<()> {
         let j = parse(
             br#"{
@@ -1416,6 +1452,23 @@ mod tests {
             (v0.eye - v1.eye).len() > 1e-4,
             "handheld_drift should smoothly move eye over time"
         );
+
+        let at =
+            |job: &J| evaluate_camera(job, 15., 30., &subject, V::default(), 320, 240, None, &[]);
+        let mut hand = j.clone();
+        hand["camera"]["handheld_drift"]["tremor"] = J::Num(0.);
+        let zero = at(&hand)?;
+        assert_eq!((zero.eye.a(), zero.target.a()), (v1.eye.a(), v1.target.a()));
+        hand["camera"]["handheld_drift"]["tremor"] = J::Num(0.1);
+        hand["camera"]["handheld_drift"]["look"] = J::Num(0.0042);
+        let (a, b) = (at(&hand)?, at(&hand)?);
+        assert_eq!((a.eye.a(), a.target.a()), (b.eye.a(), b.target.a()));
+        assert!((a.eye - v1.eye).len() > 1e-6);
+        hand["camera"]["handheld_drift"]["look"] = J::Num(0.);
+        let fixed = at(&hand)?;
+        hand["camera"]["handheld_drift"] = J::Bool(false);
+        assert_eq!(fixed.target.a(), at(&hand)?.target.a());
+        assert!((a.target - fixed.target).len() > 1e-6);
 
         let row = v1.track(15, 0.5, true);
         let q = Q::from(row["rot_quat"].numbers::<4>()?);

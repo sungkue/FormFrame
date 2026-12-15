@@ -54,3 +54,43 @@ fn summaries_keep_full_reports_and_do_not_change_assets() {
     assert!(!blocked.status.success() && !path.join("c.png").exists());
     assert_eq!(parse(&read("shot.json")).unwrap(), raw);
 }
+
+#[test]
+fn eval_summary_overwrite_respects_inputs_and_outputs() {
+    let dir = TempDir::new("eval_summary");
+    let path = dir.path();
+    let script = "base = box(1,1,1)
+";
+    fs::write(path.join("test.mm"), script).unwrap();
+    fs::write(path.join("old.json"), "old").unwrap();
+    let run = |summary: &str, flag: &str| {
+        run_cli(
+            &[
+                "make-model",
+                "eval",
+                "test.mm",
+                "-o",
+                "model.glb",
+                "--summary",
+                summary,
+                flag,
+            ],
+            None,
+            Some(path),
+        )
+    };
+    for name in ["test.mm", "./model.glb"] {
+        assert!(!run(name, "--overwrite").status.success());
+    }
+    assert!(!run("old.json", "--no-overwrite").status.success());
+    assert!(!path.join("model.glb").exists());
+    assert_eq!(fs::read_to_string(path.join("test.mm")).unwrap(), script);
+    assert_eq!(fs::read_to_string(path.join("old.json")).unwrap(), "old");
+    let out = run("old.json", "--overwrite");
+    assert!(out.status.success(), "{out:?}");
+    assert!(path.join("model.glb").exists());
+    assert_ne!(
+        parse(&fs::read(path.join("old.json")).unwrap()).unwrap()["parts"],
+        J::Null
+    );
+}

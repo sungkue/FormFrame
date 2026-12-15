@@ -250,8 +250,8 @@ fn name_parts(s: &str) -> Vec<String> {
 }
 
 /// How close `cand` is to `query`, lower is closer: (class, distance). Classes: 0 equal ignoring
-/// case and `._-`; 1 the same name parts up to order and [`SYNONYMS`]; 2 a substring; 3 edit
-/// distance capped at a third of the query length.
+/// case and `._-`; 1 the same name parts up to order and [`SYNONYMS`]; 2 a substring or
+/// a subset of name parts; 3 edit distance capped at a third of the query length.
 fn closeness(query: &str, cand: &str) -> Option<(usize, usize)> {
     let norm = |s: &str| -> String {
         s.chars()
@@ -263,10 +263,14 @@ fn closeness(query: &str, cand: &str) -> Option<(usize, usize)> {
     let q_len = q.chars().count();
     let shorter = q_len.min(c.chars().count());
     if c == q {
-        Some((0, 0))
-    } else if name_parts(query) == name_parts(cand) {
+        return Some((0, 0));
+    }
+    let (parts, candidate) = (name_parts(query), name_parts(cand));
+    if parts == candidate {
         Some((1, 0))
-    } else if shorter >= 3 && (c.contains(&q) || q.contains(&c)) {
+    } else if (shorter >= 3 && (c.contains(&q) || q.contains(&c)))
+        || (parts.len() >= 2 && parts.iter().all(|p| candidate.contains(p)))
+    {
         Some((2, 0))
     } else {
         let d = edit_distance(&q, &c);
@@ -289,7 +293,7 @@ pub fn suggest<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -
 /// it (up to 5 levels, through `$ref`, items and oneOf), ranked by [`closeness`] then depth: an
 /// exact or same-parts name deeper down beats a near name at the top (`radial_blur` on shot:
 /// `lens.radial_blur`); a flattened path counts as its last name (`bloom_threshold`:
-/// `bloom.threshold`). Below the top a substring does not count: `length` inside
+/// `bloom.threshold`). Below the top a substring or subset does not count: `length` inside
 /// `focal_length` names another thing.
 pub fn field_hints(query: &str, node: &J, defs: &J) -> Vec<String> {
     let mut found: Vec<(usize, usize, usize, String)> = vec![];
@@ -1504,7 +1508,7 @@ fn bounds(n: &J) -> String {
 
 /// Short type name with its numeric bounds: `number 0..1`, `int >0`, `array<number>[3]`,
 /// `array<string>[1..]`, `boolean|object`, `enum`, or an unresolved def name.
-fn kind(node: &J, defs: &J, depth: usize) -> String {
+fn kind(node: &J, defs: &J, depth: usize, overview: bool) -> String {
     let n = deref(node, defs);
     if depth > 3 {
         return "..".into();
@@ -1515,7 +1519,17 @@ fn kind(node: &J, defs: &J, depth: usize) -> String {
             .map_or("any", |r| r.trim_start_matches("#/$defs/"))
             .to_owned();
     }
-    let short = |t: &str| (if t == "integer" { "int" } else { t }).to_owned();
+    // Keep full JSON type names on focused queries and in the actual schema.
+    let short = |t: &str| {
+        match t {
+            "integer" => "int",
+            "boolean" if overview => "bool",
+            "object" if overview => "obj",
+            "string" if overview => "str",
+            _ => t,
+        }
+        .to_owned()
+    };
     if let Ok(ts) = n["type"].items() {
         let joined: Vec<String> = ts.iter().filter_map(|t| t.s().ok()).map(short).collect();
         return joined.join("|") + &bounds(n);
@@ -1530,7 +1544,16 @@ fn kind(node: &J, defs: &J, depth: usize) -> String {
                 (None, Some(b)) => format!("[..{b}]"),
                 (None, None) => String::new(),
             };
-            format!("array<{}>{len}", kind(&n["items"], defs, depth + 1))
+            let item = kind(&n["items"], defs, depth + 1, overview);
+            if overview && item == "obj" {
+                if len.is_empty() {
+                    "obj[]".to_owned()
+                } else {
+                    format!("obj{len}")
+                }
+            } else {
+                format!("array<{item}>{len}")
+            }
         }
         Ok(t) => short(t) + &bounds(n),
         Err(_) if n["enum"] != J::Null => "enum".into(),
@@ -1539,7 +1562,7 @@ fn kind(node: &J, defs: &J, depth: usize) -> String {
             let alts: Vec<String> = ["oneOf", "anyOf"]
                 .into_iter()
                 .flat_map(|k| n[k].list().unwrap_or(&[]))
-                .map(|v| kind(v, defs, depth + 1))
+                .map(|v| kind(v, defs, depth + 1, overview))
                 .collect();
             if alts.is_empty() {
                 "any".into()
@@ -1554,7 +1577,7 @@ fn kind(node: &J, defs: &J, depth: usize) -> String {
 /// `all_values`), default.
 fn brief(node: &J, defs: &J, all_values: bool) -> String {
     let n = deref(node, defs);
-    let mut s = kind(node, defs, 0);
+    let mut s = kind(node, defs, 0, !all_values);
     let count = props_of(n, defs, 0).len();
     if count > 0 {
         s.push_str(&format!(" ({count} fields)"));
@@ -1631,13 +1654,13 @@ fn expand(node: &J, defs: &J, asked: bool, compact: bool) -> J {
     let props = selectable(n, defs);
     if props.is_empty() {
         // The enum is already present as a structured list on the selected field.
-        let ty = st(&with_default(kind(node, defs, 0), node, defs));
+        let ty = st(&with_default(kind(node, defs, 0, false), node, defs));
         if out.is_empty() {
             return ty;
         }
         out.insert("type".to_owned(), ty);
     } else {
-        let mut ty = kind(n, defs, 0);
+        let mut ty = kind(n, defs, 0, false);
         if compact {
             ty = with_default(ty, node, defs);
             // Keep selected leaf descriptions intact. For groups, retain short rules and units.
@@ -1955,7 +1978,7 @@ pub(crate) fn controls(op: &str, fields: Option<&[String]>) -> R<J> {
         };
         let mut values = BTreeMap::new();
         for (k, n) in selectable(node, defs) {
-            let ty = kind(n, defs, 0);
+            let ty = kind(n, defs, 0, false);
             if ty.split('|').any(|s| s == "boolean") && crate::validate::accepts_switch(n, defs) {
                 values.insert(k.to_string(), st(&ty));
             }
@@ -3103,6 +3126,13 @@ mod tests {
             ["bloom.threshold", "light_keys.bloom_threshold"]
         );
         assert_eq!(hints("edit", "event_sfx"), ["event_audio"]);
+        let thresholds = &defs["op_mesh-qa"]["properties"]["thresholds"];
+        assert_eq!(
+            field_hints("sliver_ratio", thresholds, defs)
+                .first()
+                .unwrap(),
+            "sliver_face_ratio"
+        );
         assert!(
             hints("shot", "focal_length")
                 .iter()
