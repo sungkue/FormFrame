@@ -1,6 +1,7 @@
 //! Auto exposure (w3l 2.3, PLAN I10): one exposure gain per shot, from the median display luma of the subject's
 //! pixels on one frame, or continuous metering from GPU RGB readbacks.
 use crate::{film::Film, image::Image};
+use std::sync::Mutex;
 
 /// Rec.709 luma weights on the sRGB-encoded channels: the display luma the band is stated in.
 const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
@@ -77,6 +78,29 @@ fn grey(film: &Film, target: f64) -> f64 {
 pub(super) struct Temporal {
     linear: [f64; 256],
     blend: f64,
+    /// `film.cinematic`: seconds per frame, and the flash guard's `([key, highlight] light of the last pooled frame,
+    /// seconds skipped since)`.
+    cinematic: Option<(f64, Mutex<([f64; 2], f64)>)>,
+}
+
+/// Continuous gain range.
+const GAIN: [f64; 2] = [0.53, 2.];
+/// Cinematic: display luma codes under this are not pooled, so letterbox and pillarbox bars, fades and black
+/// backdrops cannot open the exposure.
+const BLACK: usize = 4;
+/// Cinematic: the lit pixels' 95th percentile is kept at or under this display code, for at most one stop of gain.
+const HIGHLIGHT: usize = 245;
+/// Cinematic: a frame whose key or highlight light is over `FLASH` times the last pooled frame's is skipped as a
+/// flash; light that stays `FLASH_HOLD_S` is a new scene and is pooled.
+const FLASH: f64 = 2.;
+const FLASH_HOLD_S: f64 = 0.25;
+/// Cinematic adaptation time constants (s) on stops: closing down is faster than opening up.
+const CLOSE_S: f64 = 0.5;
+const OPEN_S: f64 = 1.;
+
+/// Partial compensation for a scene-linear mean: gain 1 at 0.43, towards `GAIN`'s ends in darkness and in light.
+fn compensate(mean: f64) -> f64 {
+    (0.68 / (0.25 + mean)).clamp(GAIN[0], GAIN[1])
 }
 
 impl Temporal {
@@ -84,22 +108,87 @@ impl Temporal {
         Self {
             linear: std::array::from_fn(|v| grey(film, v as f64 / 255.).min(16.)),
             blend: 1. - (-1.7 / fps).exp(),
+            cinematic: film
+                .cinematic
+                .then(|| (1. / fps, Mutex::new(([f64::INFINITY; 2], 0.)))),
         }
     }
 
+    /// Cinematic metering on the same 8-bit readback. The histogram is of display luma codes, not HDR:
+    /// a code maps back to scene light through `linear`, and a clipped pixel only bounds its light from below.
+    /// The key is the log trimean (quartiles) of the lit pixels; the gain follows `compensate`, gives up to one stop
+    /// to keep the 95th percentile under `HIGHLIGHT`, and moves in stops with time constants in seconds.
+    fn update_cinematic(
+        &self,
+        rgb: &Image,
+        applied: f64,
+        current: f64,
+        dt: f64,
+        flash: &Mutex<([f64; 2], f64)>,
+    ) -> f64 {
+        let mut hist = [0u32; 256];
+        // every pixel: a sparse grid aliases with fine patterns that move
+        for &[r, g, b] in rgb.rgb.as_chunks::<3>().0 {
+            // `LUMA` in 16-bit fixed point
+            let y = 13933 * u32::from(r) + 46871 * u32::from(g) + 4732 * u32::from(b);
+            hist[((y + 32768) >> 16) as usize] += 1;
+        }
+        let lit: u32 = hist[BLACK..].iter().sum();
+        // under 1% lit (fade, black frame): nothing to meter, hold
+        if 100 * u64::from(lit) < u64::from(hist.iter().sum::<u32>().max(1)) {
+            return current;
+        }
+        // scene light, gain undone, under which `q` of the lit pixels fall
+        let level = |q: f64| {
+            let mut seen = 0;
+            let code = (BLACK..255)
+                .find(|&c| {
+                    seen += hist[c];
+                    f64::from(seen) >= q * f64::from(lit)
+                })
+                .unwrap_or(255);
+            self.linear[code] / applied
+        };
+        let key = (level(0.25) * level(0.5).powi(2) * level(0.75)).powf(0.25);
+        let high = level(0.95);
+        let mut flash = flash.lock().unwrap();
+        let ([last_key, last_high], skipped) = *flash;
+        if (key > FLASH * last_key || high > FLASH * last_high) && skipped < FLASH_HOLD_S {
+            flash.1 += dt;
+            return current;
+        }
+        *flash = ([key, high], 0.);
+        // a log average sits near 18% grey where the mean `compensate` is tuned on sits at 0.43
+        let wanted = compensate(key * (0.43 / 0.18));
+        let ceiling = self.linear[HIGHLIGHT] / high;
+        let target = wanted.min(ceiling.max(0.5 * wanted)).max(GAIN[0]);
+        let stops = (target / current).log2();
+        let tau = if stops < 0. { CLOSE_S } else { OPEN_S };
+        current * (stops * (1. - (-dt / tau).exp())).exp2()
+    }
+
     pub(super) fn update(&self, rgb: &Image, applied: f64, current: f64) -> f64 {
-        let mut sum = 0.;
-        let mut count = 0;
-        for row in rgb.rgb.chunks(rgb.w * 3).step_by(4) {
-            for pixel in row.chunks_exact(3).step_by(4) {
-                let light = |i: usize| self.linear[pixel[i] as usize];
-                sum += 0.24 * light(0) + 0.68 * light(1) + 0.08 * light(2);
-                count += 1;
+        if let Some((dt, flash)) = &self.cinematic {
+            return self.update_cinematic(rgb, applied, current, *dt, flash);
+        }
+        // [r, g, b] pixel counts per code, over every pixel for the same reason as in `update_cinematic`
+        let mut hist = [[0u32; 3]; 256];
+        let pixels = rgb.rgb.as_chunks::<3>().0;
+        for px in pixels {
+            for (i, &code) in px.iter().enumerate() {
+                hist[usize::from(code)][i] += 1;
             }
         }
-        let mean = sum / f64::from(count.max(1)) / applied;
-        let target = (0.68 / (0.25 + mean)).clamp(0.53, 2.);
-        current + self.blend * (target - current)
+        let sum: f64 = hist
+            .iter()
+            .zip(&self.linear)
+            .map(|(n, light)| {
+                let [r, g, b] = n.map(f64::from);
+                light * (0.24 * r + 0.68 * g + 0.08 * b)
+            })
+            .sum();
+        let mean = sum / pixels.len().max(1) as f64 / applied;
+        current + self.blend * (compensate(mean) - current)
     }
 }
 
@@ -140,6 +229,86 @@ mod tests {
         let meter = Temporal::new(&film, 24.);
         assert!((1.01..1.08).contains(&meter.update(&grey_image(0, 8), 1., 1.)));
         assert!((0.95..1.).contains(&meter.update(&grey_image(255, 8), 1., 1.)));
+    }
+
+    fn cinematic(fps: f64) -> Temporal {
+        let mut film = Film::new(&parse(br#"{"pbr":true,"tonemap":true}"#).unwrap(), 8, 1).unwrap();
+        film.cinematic = true;
+        Temporal::new(&film, fps)
+    }
+
+    /// One grey row in which each of `codes` covers the same number of pixels.
+    fn strip(codes: &[u8]) -> Image {
+        Image {
+            w: 4 * codes.len(),
+            h: 1,
+            rgb: codes.iter().flat_map(|&v| [v; 12]).collect(),
+        }
+    }
+
+    #[test]
+    fn temporal_metering_does_not_depend_on_the_phase_of_fine_bars() {
+        let film = Film::new(&parse(br#"{"pbr":true,"tonemap":true}"#).unwrap(), 8, 1).unwrap();
+        // a fresh meter per image: the flash guard remembers the last frame
+        let gains = |image: &Image| {
+            [cinematic(24.), Temporal::new(&film, 24.)].map(|meter| meter.update(image, 1., 1.))
+        };
+        // a quarter of the pixels is bright, wherever the bars are
+        let expected = gains(&strip(&[200, 40, 40, 40]));
+        assert_ne!(expected, gains(&strip(&[40; 4])));
+        for phase in 0..4 {
+            for vertical in [true, false] {
+                let rgb = (0..16 * 16)
+                    .flat_map(|i| {
+                        let across = if vertical { i % 16 } else { i / 16 };
+                        [if across % 4 == phase { 200 } else { 40 }; 3]
+                    })
+                    .collect();
+                let bars = Image { w: 16, h: 16, rgb };
+                for (gain, expected) in gains(&bars).into_iter().zip(expected) {
+                    assert!(
+                        (gain - expected).abs() < 1e-9,
+                        "vertical {vertical}, phase {phase}: {gain} {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cinematic_metering_ignores_black_bars_and_holds_on_black() {
+        let bare = cinematic(24.).update(&strip(&[40, 50, 60, 70]), 1., 1.);
+        let barred = cinematic(24.).update(&strip(&[0, 0, 40, 50, 60, 70, 0, 0]), 1., 1.);
+        assert!(bare > 1. && barred == bare, "{bare} {barred}");
+        assert_eq!(cinematic(24.).update(&grey_image(0, 8), 1., 1.), 1.);
+    }
+
+    #[test]
+    fn cinematic_metering_skips_a_flash_and_adapts_when_the_light_stays() {
+        let meter = cinematic(24.);
+        let gain = meter.update(&grey_image(60, 8), 1., 1.);
+        assert_eq!(meter.update(&grey_image(255, 8), gain, gain), gain);
+        let stayed = (0..12).fold(gain, |g, _| meter.update(&grey_image(255, 8), g, g));
+        assert!(stayed < gain, "{stayed} {gain}");
+    }
+
+    #[test]
+    fn cinematic_metering_gives_up_gain_for_clipped_highlights() {
+        let mut codes = [60u8; 20];
+        let plain = cinematic(24.).update(&strip(&codes), 1., 1.);
+        codes[18..].fill(255);
+        let lamps = cinematic(24.).update(&strip(&codes), 1., 1.);
+        assert!(plain > 1. && lamps < plain, "{lamps} {plain}");
+    }
+
+    #[test]
+    fn cinematic_adaptation_runs_on_seconds_not_frames() {
+        let run = |fps: f64, frames: usize| {
+            let meter = cinematic(fps);
+            (0..frames).fold(1., |gain, _| meter.update(&grey_image(60, 8), 1., gain))
+        };
+        let (slow, fast) = (run(24., 24), run(48., 48));
+        assert!(slow > 1. && (slow - fast).abs() < 1e-9, "{slow} {fast}");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::math::V;
 use crate::{R, fail};
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GpuOutlineConfig {
@@ -54,6 +54,7 @@ pub(crate) struct GpuGodRaysConfig {
 
 #[derive(Clone)]
 pub(crate) struct GpuFilmConfig {
+    pub cinematic: bool,
     pub shadow: usize,
     pub ao: bool,
     pub ao_strength: f32,
@@ -187,6 +188,7 @@ pub(crate) struct GpuInstanceGroupStatic {
 type GltfTexture = (usize, usize, usize, usize, Vec<u8>, Option<AssetKey>);
 
 pub(crate) struct GpuShotSetup {
+    pub gpu_profile: Option<Arc<OnceLock<crate::json::J>>>,
     pub w: usize,
     pub h: usize,
     pub ss: usize,
@@ -249,9 +251,36 @@ impl From<crate::material::FrameMatMod> for GpuFrameMatMod {
     }
 }
 
+/// Share immutable placed vertices and their content fingerprints across static frames.
+/// A re-posed mesh gets a new allocation and cannot inherit stale keys.
+pub(crate) struct VertexRows {
+    data: Vec<[f32; 6]>,
+    keys: OnceLock<[u64; 2]>,
+}
+
+impl VertexRows {
+    pub(crate) fn new(data: Vec<[f32; 6]>) -> Arc<Self> {
+        Arc::new(Self {
+            data,
+            keys: OnceLock::new(),
+        })
+    }
+
+    fn keys(&self) -> [u64; 2] {
+        *self.keys.get_or_init(|| rain::vertex_keys(&self.data))
+    }
+}
+
+impl std::ops::Deref for VertexRows {
+    type Target = [[f32; 6]];
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
 pub(crate) struct GpuMeshFrame {
     pub static_id: usize,
-    pub pos_norms: Vec<[f32; 6]>,
+    pub pos_norms: Arc<VertexRows>,
     pub winding: f64,
     pub blended_indices: Option<Vec<u32>>,
     pub sort_depth: f32,
@@ -392,14 +421,37 @@ pub(crate) struct GpuFrameOutput {
     pub raw_rgba: Option<(usize, usize, Vec<u8>, bool)>,
 }
 
+// Read a full group before writing its shorter RGB representation over it.
+// The destination never reaches the next unread group.
+fn compact_rgb(raw: &mut [u8]) {
+    let groups = raw.len() / 16;
+    for i in 0..groups {
+        let [a, b, c, _, d, e, f, _, g, h, j, _, k, l, m, _] = raw.as_chunks::<16>().0[i];
+        raw.as_chunks_mut::<12>().0[i] = [a, b, c, d, e, f, g, h, j, k, l, m];
+    }
+    for i in groups * 4..raw.len() / 4 {
+        raw.copy_within(4 * i..4 * i + 3, 3 * i);
+    }
+}
+
+#[test]
+fn compact_rgb_matches_scalar_for_tail_pixels() {
+    for n in 0..32 {
+        let mut data: Vec<u8> = (0..4 * n).map(|v| v as u8).collect();
+        let expected: Vec<_> = data
+            .chunks_exact(4)
+            .flat_map(|p| p[..3].iter().copied())
+            .collect();
+        compact_rgb(&mut data);
+        assert_eq!(&data[..3 * n], expected);
+    }
+}
+
 impl GpuFrameOutput {
     pub(crate) fn unpack(mut self, need_masks: bool) -> Self {
         if let Some((w, h, mut raw, measure)) = self.raw_rgba.take() {
             if !need_masks && !measure {
-                // Compact in place. Each RGB destination precedes the next RGBA source.
-                for i in 1..w * h {
-                    raw.copy_within(4 * i..4 * i + 3, 3 * i);
-                }
+                compact_rgb(&mut raw);
                 raw.truncate(3 * w * h);
                 self.images.push(("rgb".into(), Image { w, h, rgb: raw }));
                 return self;
@@ -422,7 +474,11 @@ enum WorkerCmd {
     // shared with the session, which begins the shot again after lending the GPU
     BeginShot(Arc<GpuShotSetup>, mpsc::Sender<R<()>>),
     RenderFrame(Box<GpuFrameInput>, mpsc::Sender<R<Option<GpuFrameOutput>>>),
-    EndShot(mpsc::Sender<R<Vec<GpuFrameOutput>>>),
+    /// Oldest streamed frame still in the PBO ring, if any.
+    CollectFrame(mpsc::Sender<Option<GpuFrameOutput>>),
+    /// `EndShot` of a shot that `BeginShot` resumes with the same setup.
+    PauseShot(mpsc::Sender<()>),
+    EndShot(mpsc::Sender<()>),
 }
 
 struct Programs {
@@ -1003,6 +1059,7 @@ struct UploadedMesh {
     resident: bool,
     vao: GLuint,
     ebo: GLuint,
+    leaf_lod: Option<(GLuint, usize, std::sync::Arc<[[u32; 3]]>)>,
     blend_ebo: GLuint,
     pos_vbo: GLuint,
     uv_vbo: GLuint,
@@ -1050,7 +1107,12 @@ enum VolSky {
 }
 
 struct ActiveShot {
+    stream_keys: BTreeMap<GLuint, [u64; 2]>,
+    // Only indirect radiance and inverse depth, never the camera image or reflections.
+    gi_cache: Option<[GLuint; 2]>,
+    gi_frame: std::cell::Cell<Option<usize>>,
     mirror: Option<geometry::MirrorTarget>,
+    rain: Option<rain::RainMap>,
     setup: Arc<GpuShotSetup>,
     meshes: Vec<UploadedMesh>,
     inst_groups: Vec<UploadedInstanceGroup>,
@@ -1062,6 +1124,7 @@ struct ActiveShot {
     env_tex: GLuint,
     vol_sky_fbo: GLuint,
     vol_sky_tex: GLuint,
+    sky_size: [i32; 2],
     vol_sky: VolSky,
     cloud_noise_tex: GLuint,
     last_lights: Option<GpuLightsConfig>,
@@ -1075,6 +1138,13 @@ struct ActiveShot {
     vol_post: Option<VolumetricTargets>,
     plume: Option<combustion::Volume>,
     screen: ScreenRes,
+}
+
+/// `ActiveShot::gi_cache` and `gi_frame` of a shot paused to lend the GPU.
+struct PausedGi {
+    setup: Weak<GpuShotSetup>,
+    pair: [GLuint; 2],
+    frame: Option<usize>,
 }
 
 /// GL state of `GpuShotSetup::screen_shaders`: one program and the `textures` per pass (0 = slot
@@ -1184,13 +1254,17 @@ mod geometry;
 mod lighting;
 mod overlay;
 mod post;
+mod rain;
 mod readback;
+mod timers;
 
 /// Directional shadow projection: axes (right, up, key), origin, xy scale, map size, depth span, texel.
 type DirShadow = (V, V, V, [f64; 3], [f64; 2], f32, f32, f32);
 
 /// Which input mesh index occupies each static mesh's stream VBOs (supports shared instances).
 struct StreamSlots {
+    keys: Vec<[u64; 2]>,
+    previous: BTreeMap<GLuint, [u64; 2]>,
     pos: Vec<usize>,
     blend: Vec<usize>,
 }
@@ -1200,6 +1274,13 @@ impl StreamSlots {
         let sid = mf.static_id;
         if self.pos[sid] != mf_idx {
             let um = &meshes[sid];
+            // The driver keeps stream contents until the next write. Key the actual
+            // VBO, not the actor, so a different pose cannot reuse stale vertices.
+            let key = self.keys[mf_idx];
+            if self.previous.insert(um.pos_vbo, key) == Some(key) {
+                self.pos[sid] = mf_idx;
+                return;
+            }
             gl.bind_buffer(GL_ARRAY_BUFFER, um.pos_vbo);
             gl.buffer_data_empty(GL_ARRAY_BUFFER, mf.pos_norms.len() * 24, GL_STREAM_DRAW);
             gl.buffer_sub_data_slice(GL_ARRAY_BUFFER, 0, &mf.pos_norms);
@@ -1359,11 +1440,14 @@ struct WorkerState {
     vfx_vbo: GLuint,
     /// Free `GL_SAMPLES_PASSED` queries (I12).
     queries: Vec<GLuint>,
+    /// `Some` only under `FORMFRAME_GPU_PROFILE=1`.
+    timers: Option<timers::PassTimers>,
     pbos: [GLuint; 3],
     pbo_bytes: usize,
     targets: Option<Targets>,
     cloud_noise_3d: Option<GLuint>,
     shot: Option<ActiveShot>,
+    paused_gi: Option<PausedGi>,
     combustion: Option<combustion::Checkpoint>,
     resident: ResidentGpuStore<Resident>,
     max_tex_size: usize,
@@ -1446,21 +1530,59 @@ impl WorkerState {
         Ok(())
     }
 
-    fn end_shot(&mut self) -> R<Vec<GpuFrameOutput>> {
-        let mut trailing = Vec::new();
+    /// Reads back the oldest pending stream frame, waiting for that frame only.
+    fn collect_next(&mut self) -> Option<GpuFrameOutput> {
+        let s = self.shot.as_mut()?;
+        let p = s.pending.pop_front()?;
+        let out = readback::collect(
+            &self.gl,
+            &self.pbos,
+            &mut self.queries,
+            (s.setup.w, s.setup.h),
+            p,
+        );
+        self.gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+        Some(out)
+    }
+
+    fn free_gi(gl: &Gl, pair: [GLuint; 2]) {
+        for t in pair {
+            gl.delete_texture(t);
+        }
+    }
+
+    /// Ends the shot but keeps its SSGI history for the `begin_shot` that resumes it.
+    fn pause_shot(&mut self) {
+        if let Some(s) = &mut self.shot
+            && let Some(pair) = s.gi_cache.take()
+            && let Some(old) = self.paused_gi.replace(PausedGi {
+                setup: Arc::downgrade(&s.setup),
+                pair,
+                frame: s.gi_frame.get(),
+            })
+        {
+            Self::free_gi(&self.gl, old.pair);
+        }
+        self.end_shot();
+    }
+
+    fn end_shot(&mut self) {
+        // a session that failed to resume left its history
+        if let Some(gi) = self.paused_gi.take_if(|gi| gi.setup.strong_count() == 0) {
+            Self::free_gi(&self.gl, gi.pair);
+        }
+        // only an abandoned shot still has frames here; collecting them repools their queries
+        while self.collect_next().is_some() {}
         if let Some(mut s) = self.shot.take() {
-            if !s.pending.is_empty() {
+            if let Some(mut t) = self.timers.take() {
+                t.stop(&self.gl);
+                // the last frames' timer results must be ready: poll never waits
                 self.gl.finish();
-                while let Some(p) = s.pending.pop_front() {
-                    trailing.push(readback::collect(
-                        &self.gl,
-                        &self.pbos,
-                        &mut self.queries,
-                        (s.setup.w, s.setup.h),
-                        p,
-                    ));
+                t.poll(&self.gl);
+                if let Some(profile) = &s.setup.gpu_profile {
+                    let _ = profile.set(t.summary());
                 }
-                self.gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+                t.destroy(&self.gl);
             }
             for m in s.meshes {
                 Self::delete_uploaded_mesh(&self.gl, m);
@@ -1487,6 +1609,12 @@ impl WorkerState {
             self.gl.delete_texture(s.env_tex);
             if let Some(mirror) = s.mirror {
                 mirror.destroy(&self.gl);
+            }
+            if let Some(rain) = s.rain {
+                rain.destroy(&self.gl);
+            }
+            if let Some(pair) = s.gi_cache {
+                Self::free_gi(&self.gl, pair);
             }
             if s.vol_sky_fbo != 0 {
                 self.gl.delete_framebuffer(s.vol_sky_fbo);
@@ -1537,7 +1665,6 @@ impl WorkerState {
             Self::release(&self.gl, r);
         }
         self.resident.publish();
-        Ok(trailing)
     }
 
     fn release(gl: &Gl, r: Resident) {
@@ -1590,6 +1717,9 @@ impl WorkerState {
     fn free_mesh(gl: &Gl, m: &UploadedMesh) {
         gl.delete_vao(m.vao);
         gl.delete_buffer(m.ebo);
+        if let Some((id, ..)) = &m.leaf_lod {
+            gl.delete_buffer(*id);
+        }
         gl.delete_buffer(m.blend_ebo);
         gl.delete_buffer(m.pos_vbo);
         gl.delete_buffer(m.uv_vbo);
@@ -1667,6 +1797,27 @@ impl WorkerState {
             }
         }
 
+        let leaf_lod = if inst_vbo == 0
+            && sm
+                .paint
+                .as_ref()
+                .and_then(|p| p.finish)
+                .is_some_and(|f| f.shader_id == 14)
+        {
+            crate::modeler::leaf_lod::build(&sm.uv0, &sm.indices).map(|(indices, probes)| {
+                let buffer = gl.gen_buffer();
+                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+                gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &indices, GL_STATIC_DRAW);
+                (
+                    buffer,
+                    indices.len(),
+                    std::sync::Arc::<[[u32; 3]]>::from(probes),
+                )
+            })
+        } else {
+            None
+        };
+        let extra_bytes = leaf_lod.as_ref().map_or(0, |x| x.1 * 4 + x.2.len() * 12);
         gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
         gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &sm.indices, GL_STATIC_DRAW);
 
@@ -1682,6 +1833,7 @@ impl WorkerState {
             resident: false,
             vao,
             ebo,
+            leaf_lod,
             blend_ebo,
             pos_vbo,
             uv_vbo,
@@ -1697,12 +1849,13 @@ impl WorkerState {
             gpu_bytes: n_verts * (24 + 16)
                 + if color_vbo != 0 { n_verts * 16 } else { 0 }
                 + if shell_vbo != 0 { n_verts * 32 } else { 0 }
-                + sm.indices.len() * 8,
+                + sm.indices.len() * 8
+                + extra_bytes,
         }
     }
 
     fn begin_shot(&mut self, setup: Arc<GpuShotSetup>) -> R<()> {
-        let _ = self.end_shot();
+        self.end_shot();
         if setup.film.shadow > self.max_tex_size {
             return fail(&format!(
                 "shadow_size: got {}, above this GPU's max texture size {} px per side",
@@ -1955,9 +2108,22 @@ impl WorkerState {
         }
 
         let use_vol_sky = setup.film.background_source == crate::film::BackgroundSource::Atmosphere;
+        // Moving and stationary clouds share the same angular resolution.
+        let sky_size = if setup.film.cinematic {
+            let h = setup.sh.clamp(512, 1280) as i32;
+            [(2 * setup.sw as i32).clamp(2 * h, 4096), h]
+        } else {
+            [1024, 512]
+        };
         let (vol_sky_fbo, vol_sky_tex) = if use_vol_sky {
             let t = Targets::new_tex_2d(
-                &self.gl, GL_RGBA32F, 1024, 512, GL_RGBA, GL_FLOAT, GL_LINEAR,
+                &self.gl,
+                GL_RGBA32F,
+                sky_size[0] as usize,
+                sky_size[1] as usize,
+                GL_RGBA,
+                GL_FLOAT,
+                GL_LINEAR,
             );
             self.gl.bind_texture(GL_TEXTURE_2D, t);
             self.gl
@@ -1993,8 +2159,33 @@ impl WorkerState {
             None
         };
         let vol_post = VolumetricTargets::create(&self.gl, setup.w, setup.h, scale)?;
+        self.timers = setup
+            .gpu_profile
+            .as_ref()
+            .map(|_| timers::PassTimers::default());
+        let resumed = self
+            .paused_gi
+            .take_if(|gi| gi.setup.as_ptr() == Arc::as_ptr(&setup));
+        let gi_frame = resumed.as_ref().and_then(|gi| gi.frame);
+        let gi_cache = resumed.map(|gi| gi.pair).or_else(|| {
+            (setup.stream_readback
+                && setup.film.cinematic
+                && setup.film.pbr
+                && setup.film.ssgi.is_some_and(|v| v > 0.0))
+            .then(|| {
+                std::array::from_fn(|_| {
+                    Targets::new_tex_2d(
+                        &self.gl, GL_RGBA16F, setup.w, setup.h, GL_RGBA, GL_FLOAT, GL_NEAREST,
+                    )
+                })
+            })
+        });
         self.shot = Some(ActiveShot {
+            stream_keys: BTreeMap::new(),
+            gi_cache,
+            gi_frame: std::cell::Cell::new(gi_frame),
             mirror: None,
+            rain: None,
             setup,
             meshes,
             inst_groups,
@@ -2006,6 +2197,7 @@ impl WorkerState {
             env_tex,
             vol_sky_fbo,
             vol_sky_tex,
+            sky_size,
             vol_sky: VolSky::Unbaked,
             cloud_noise_tex,
             last_lights: None,
@@ -2025,7 +2217,14 @@ impl WorkerState {
         let Some(mut shot) = self.shot.take() else {
             return fail("GPU worker has no active shot");
         };
+        if let Some(t) = &mut self.timers {
+            t.poll(&self.gl);
+        }
         let res = self.render_frame_inner(&mut shot, input);
+        // a pass that failed left its query running; end it so the next frame's does not nest
+        if let Some(t) = &mut self.timers {
+            t.stop(&self.gl);
+        }
         if res.is_err()
             && let Some(volume) = shot.plume.take()
         {
@@ -2060,11 +2259,18 @@ impl WorkerState {
         let gl = &self.gl;
         let progs = &mut self.progs;
         let targets = self.targets.as_ref().ok_or("missing GPU targets")?;
+        // opt-in timing: each call ends the previous group's query before starting its own
+        let mut pass = |name: &'static str| {
+            if let Some(t) = &mut self.timers {
+                t.start(gl, name);
+            }
+        };
 
         if shot.setup.has_rgb
             && let Some(c) = shot.setup.combustion
             && let Some(tick) = input.combustion_tick
         {
+            pass("sim");
             if shot.plume.is_none()
                 && let Some(field) = self.combustion.take()
             {
@@ -2087,8 +2293,11 @@ impl WorkerState {
                 .unwrap()
                 .advance(gl, self.empty_vao, c, tick);
         }
+        pass("shadow");
         geometry::apply_paint_overrides(shot, &input);
         let mut slots = StreamSlots {
+            keys: input.meshes.iter().map(|m| m.pos_norms.keys()).collect(),
+            previous: std::mem::take(&mut shot.stream_keys),
             pos: vec![usize::MAX; shot.meshes.len()],
             blend: vec![usize::MAX; shot.meshes.len()],
         };
@@ -2105,9 +2314,12 @@ impl WorkerState {
             &shadow_starts,
         )?;
         let ll = lighting::local_light_uniforms(&input, &ll_shadow_start);
+        rain::shelter_pass(gl, progs, shot, &input, &mut slots, self.max_tex_size)?;
+        pass("sky");
         let (use_vol_sky, sky_tonemapped) =
             geometry::bake_vol_sky(gl, progs, shot, &input, self.empty_vao)?;
 
+        pass("geometry");
         if shot.mirror.is_none()
             && let Some(m) = shot.setup.film.planar_reflection
             && m.strength > 0.0
@@ -2144,18 +2356,23 @@ impl WorkerState {
             .map(|()| geometry::blend_pass(&f, progs.mesh, &mut slots));
         gl.scene_clip(false);
         geometry?;
+        pass("overlay");
         overlay::fluid_pass(&f, progs)?;
         overlay::ghost_pass(&f, progs)?;
         // shortcut: a later pass failing leaks these queries; repool them if that gets common
         let frags = overlay::vfx_pass(&f, progs, &mut self.queries)?;
         let depth_src = overlay::depth_source(&f);
         overlay::ext_post_vfx(&f, &ext_view, &depth_src);
+        pass("resolve");
         let mut rts = post::resolve_pass(&f, progs);
+        pass("post");
         let hdr = post::post_pass(&f, progs, &rts, &depth_src)?;
         if input.combustion_tick.is_some() {
             // Alpha AOV reads coverage before grading repacks alpha as readability flags.
             rts[0] = hdr;
         }
+        pass("readback");
+        shot.stream_keys = slots.previous;
         readback::readback_pass(
             gl,
             targets,
@@ -2261,11 +2478,13 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 vfx_vao,
                 vfx_vbo,
                 queries: Vec::new(),
+                timers: None,
                 pbos,
                 pbo_bytes: 0,
                 targets: None,
                 cloud_noise_3d: None,
                 shot: None,
+                paused_gi: None,
                 combustion: None,
                 resident: ResidentGpuStore::default(),
                 max_tex_size: caps.max_tex_size,
@@ -2284,12 +2503,23 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                     WorkerCmd::RenderFrame(frame, reply) => {
                         let _ = reply.send(state.render_frame(*frame));
                     }
+                    WorkerCmd::CollectFrame(reply) => {
+                        let _ = reply.send(state.collect_next());
+                    }
+                    WorkerCmd::PauseShot(reply) => {
+                        state.pause_shot();
+                        let _ = reply.send(());
+                    }
                     WorkerCmd::EndShot(reply) => {
-                        let _ = reply.send(state.end_shot());
+                        state.end_shot();
+                        let _ = reply.send(());
                     }
                 }
             }
-            let _ = state.end_shot();
+            state.end_shot();
+            if let Some(gi) = state.paused_gi.take() {
+                WorkerState::free_gi(&state.gl, gi.pair);
+            }
             if let Some(field) = state.combustion.take() {
                 field.volume.destroy(&state.gl);
             }
@@ -2311,6 +2541,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             state.gl.delete_buffer(state.vfx_vbo);
             for &q in &state.queries {
                 state.gl.delete_query(q);
+            }
+            if let Some(t) = state.timers.take() {
+                t.destroy(&state.gl);
             }
             for p in state.pbos {
                 state.gl.delete_buffer(p);
@@ -2362,14 +2595,16 @@ pub(crate) fn probe() -> Result<GpuCaps, String> {
 
 /// One shot on the GPU worker while its request holds `lease`. A heavy shot lends the GPU to
 /// waiting light requests between frames: it collects its frames still on the GPU, ends the shot
-/// and begins it again from the same setup afterwards. A frame depends only on that setup and its
-/// own input (environment, sky bake, paint overrides and extension draws are rebuilt from them),
-/// so the frames come out as without the pause.
+/// and begins it again from the same setup afterwards. A frame depends only on that setup, its
+/// own input (environment, sky bake, paint overrides and extension draws are rebuilt from them)
+/// and the SSGI history, which the worker keeps over the pause, so the frames come out as without it.
 pub(crate) struct GpuSession<'l> {
     tx: mpsc::SyncSender<WorkerCmd>,
     setup: Arc<GpuShotSetup>,
     lease: &'l super::GpuLease,
     in_flight: VecDeque<mpsc::Receiver<R<Option<GpuFrameOutput>>>>,
+    /// Outputs read back but not returned yet; more than one only after the GPU was lent.
+    held: VecDeque<GpuFrameOutput>,
     /// Frames sent since `BeginShot`; the GPU is lent only after one, so the shot always advances.
     since_begin: usize,
     active: bool,
@@ -2383,6 +2618,7 @@ impl<'l> GpuSession<'l> {
             setup: Arc::new(setup),
             lease,
             in_flight: VecDeque::new(),
+            held: VecDeque::new(),
             since_begin: 0,
             active: false,
         };
@@ -2402,31 +2638,50 @@ impl<'l> GpuSession<'l> {
         Ok(())
     }
 
-    /// Outputs of every frame still on the GPU, then the shot ends and the GPU may be lent.
-    fn end(&mut self) -> R<Vec<GpuFrameOutput>> {
-        let mut out = Vec::new();
+    /// Next submitted frame not yet returned, in frame order; None once all are. Handing these out
+    /// one by one keeps the last frames from waiting for each other and for the shot teardown.
+    pub(crate) fn next_submitted(&mut self) -> R<Option<GpuFrameOutput>> {
+        if let Some(out) = self.held.pop_front() {
+            return Ok(Some(out));
+        }
         while let Some(rx) = self.in_flight.pop_front() {
-            out.extend(rx.recv().map_err(|_| "GPU frame response lost")??);
+            let out = rx.recv().map_err(|_| "GPU frame response lost")??;
+            if out.is_some() {
+                return Ok(out);
+            }
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(WorkerCmd::EndShot(reply_tx))
+            .send(WorkerCmd::CollectFrame(reply_tx))
             .map_err(|_| "GPU worker channel closed")?;
-        out.extend(reply_rx.recv().map_err(|_| "GPU finish response lost")??);
+        Ok(reply_rx.recv().map_err(|_| "GPU frame response lost")?)
+    }
+
+    /// `cmd`: `EndShot`, or `PauseShot` when the shot begins again.
+    fn end(&mut self, cmd: fn(mpsc::Sender<()>) -> WorkerCmd) -> R<Vec<GpuFrameOutput>> {
+        let mut out = Vec::new();
+        while let Some(frame) = self.next_submitted()? {
+            out.push(frame);
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(cmd(reply_tx))
+            .map_err(|_| "GPU worker channel closed")?;
+        reply_rx.recv().map_err(|_| "GPU finish response lost")?;
         self.active = false;
         self.lease.deactivate();
         Ok(out)
     }
 
-    /// Sends `frame`; returns the outputs that are ready, in frame order (none, one, or a few
-    /// after the GPU was lent).
+    /// Sends `frame`; returns the output due now, if any, in frame order. Lending the GPU does not
+    /// change which one: temporal exposure feeds each output back into the next frame's gain.
     pub(crate) fn submit_frame(&mut self, frame: GpuFrameInput) -> R<Vec<GpuFrameOutput>> {
         GpuLocalLightConfig::report_dropped(&frame.local_lights, self.setup.film.pbr);
-        let mut out = Vec::new();
         if self.since_begin > 0 && self.lease.wanted() {
-            out = self.end()?;
+            self.held = self.end(WorkerCmd::PauseShot)?.into();
             self.begin()?;
         }
+        let submitted = frame.frame;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(WorkerCmd::RenderFrame(Box::new(frame), reply_tx))
@@ -2436,13 +2691,61 @@ impl<'l> GpuSession<'l> {
         if self.in_flight.len() >= 2
             && let Some(prev_rx) = self.in_flight.pop_front()
         {
-            out.extend(prev_rx.recv().map_err(|_| "GPU frame response lost")??);
+            self.held
+                .extend(prev_rx.recv().map_err(|_| "GPU frame response lost")??);
         }
-        Ok(out)
+        // one reply in flight, plus the two frames the PBO ring keeps
+        let lag = if self.setup.stream_readback { 3 } else { 1 };
+        Ok(release(&mut self.held, submitted, lag)
+            .into_iter()
+            .collect())
     }
 
     pub(crate) fn finish(mut self) -> R<Vec<GpuFrameOutput>> {
-        self.end()
+        self.end(WorkerCmd::EndShot)
+    }
+}
+
+/// The oldest held output once it is `lag` frames behind the `submitted` one.
+fn release(
+    held: &mut VecDeque<GpuFrameOutput>,
+    submitted: usize,
+    lag: usize,
+) -> Option<GpuFrameOutput> {
+    if held.front()?.frame + lag > submitted {
+        return None;
+    }
+    held.pop_front()
+}
+
+#[test]
+fn lending_the_gpu_keeps_the_output_lag() {
+    let output = |frame| GpuFrameOutput {
+        frame,
+        images: vec![],
+        hero_mask: vec![],
+        vfx_cover: vec![],
+        z_nonzero: vec![],
+        is_impact_flash: false,
+        slots: vec![],
+        emitter_frags: vec![],
+        raw_rgba: None,
+    };
+    for lag in [1, 3] {
+        let mut held = VecDeque::new();
+        let mut begin = 0;
+        for n in 0usize..12 {
+            // lent before the ring filled, in steady state, and again while outputs are held
+            if [1, 5, 6].contains(&n) {
+                held.extend((begin.max(n.saturating_sub(lag))..n).map(output));
+                begin = n;
+            }
+            if n >= begin + lag {
+                held.push_back(output(n - lag));
+            }
+            let out = release(&mut held, n, lag).map(|o| o.frame);
+            assert_eq!(out, n.checked_sub(lag), "lag {lag}, frame {n}");
+        }
     }
 }
 

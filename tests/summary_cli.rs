@@ -32,6 +32,13 @@ fn summaries_keep_full_reports_and_do_not_change_assets() {
     assert_eq!(actual["bbox"], expected["bbox"]);
     assert_ne!(actual["parts_omitted"], J::Null);
     assert_eq!(actual["full_report"].s().unwrap(), "model.json");
+    let dry = [&model[..3], &["--dry-run", "--summary", "dry.json"]].concat();
+    let plan = run(&dry, None);
+    assert_eq!(plan["totals"], expected["totals"]);
+    assert_eq!(plan["alerts"], expected["alerts"]);
+    assert_eq!(plan["parts_omitted"], actual["parts_omitted"]);
+    assert_eq!(plan["full_report"], J::Null);
+    assert!(!path.join("dry.json").exists());
     let job = r#"{"op":"shot","auto":true,"model":"base.glb","frame":0,"width":128,"height":128,"output":"a.png"}"#;
     let shot = ["submit", "--standalone", "--renderer", "cpu", "--json", "-"];
     let full = run(&shot, Some(job));

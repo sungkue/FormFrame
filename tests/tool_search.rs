@@ -77,6 +77,36 @@ fn measurements_are_discoverable_separately_from_job_ops() {
     assert!(found.get("more").as_str().contains("--help --json"));
     let (_, scoped) = search(&["screening", "--op", "shot"]);
     assert_eq!(scoped.get("tools"), &Val::Null);
+    let (out, short) = search(&["edge_shimmer", "--compact"]);
+    let rows = short.get("edge_shimmer").as_arr();
+    assert_eq!(rows.len(), 1, "{out}");
+    assert_eq!(rows[0].as_str(), "tool screening", "{out}");
+}
+
+#[test]
+fn a_routed_word_still_finds_the_op_it_names() {
+    let names_op = |v: &Val| {
+        v.get("ops")
+            .as_arr()
+            .iter()
+            .any(|o| o.get("op").as_str() == "contact-detect")
+    };
+    let (out, v) = search(&["contact", "--op", "contact-detect"]);
+    assert!(names_op(&v), "{out}");
+    assert!(
+        v.get("fields")
+            .as_arr()
+            .iter()
+            .any(|f| f.get("path").as_str() == "height"),
+        "{out}"
+    );
+    let (out, v) = search(&["contact"]);
+    assert!(names_op(&v), "{out}");
+    assert_eq!(v.get("matched_path").as_str(), "direct.physics", "{out}");
+    let (out, v) = search(&["contact", "--op", "contact-detect", "--compact"]);
+    let rows = v.get("contact").as_arr();
+    assert!(!rows.is_empty(), "{out}");
+    assert!(rows[0].as_str().starts_with("contact-detect"), "{out}");
 }
 
 #[test]

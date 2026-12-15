@@ -1,10 +1,10 @@
 in vec2 v_uv;
 layout(location=0) out vec4 out_hdr;
 uniform sampler2D u_scene, u_depth, u_base;
-uniform vec3 u_source, u_view_eye, u_view_right, u_view_up, u_view_back;
+uniform vec3 u_source, u_fire, u_view_eye, u_view_right, u_view_up, u_view_back;
 uniform vec2 u_view_size;
 uniform float u_view_focal, u_view_near, u_width, u_light, u_fade;
-uniform int u_steps, u_view_ortho, u_tonemap_sky;
+uniform int u_steps, u_view_ortho, u_tonemap_sky, u_expose_sky;
 uniform float u_exposure;
 uniform vec3 u_lights_ambient, u_lights_color[3], u_lights_dir[3];
 uniform float u_lights_intensity[3];
@@ -52,7 +52,7 @@ void main() {
     if(u_light>0. && abs(g.w)>0.) {
         float rate=textureLod(u_field,vec2(.5),16.).w;
         rate*=u_atlas.x*u_atlas.y/(2.*pow(float(u_n),3.));
-        vec3 toFire=offset+vec3(0.,.2,0.)-(origin+dir*surface);
+        vec3 toFire=u_fire-(origin+dir*surface);
         float r=length(toFire);
         vec3 n=u_view_right*g.x+u_view_up*g.y+u_view_back*g.z;
         float incidence=max(0.,dot(n,toFire)/max(r,.001));
@@ -85,9 +85,9 @@ void main() {
         sum+=trans*alpha*mix(lit,fire*min(10.,h*h*4.9),glow);
         trans*=1.-alpha;
     }
-    // The final grade skips exposure and, for a display background, the tone curve at z=0.
+    // At z=0 the final grade exposes only the physical sky / HDRI and skips the tone curve for a display background.
     if(g.w==0.) {
-        sum*=u_exposure;
+        if(u_expose_sky==0) sum*=u_exposure;
         if(u_tonemap_sky==0) sum=tone_color(sum);
     }
     out_hdr=vec4(sum+trans*scene.rgb,1.-trans*(1.-scene.a));

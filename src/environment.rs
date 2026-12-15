@@ -640,7 +640,12 @@ pub fn parse_instance_groups(
             };
             items.push(InstanceItem {
                 mat: compose_trs(pos, rot_deg, scale),
-                tint_seed: [tint[0] as f32, tint[1] as f32, tint[2] as f32, 0.5],
+                tint_seed: [
+                    tint[0] as f32,
+                    tint[1] as f32,
+                    tint[2] as f32,
+                    SplitMix::new(pos[0].to_bits() ^ pos[2].to_bits().rotate_left(32)).f64() as f32,
+                ],
             });
         }
 

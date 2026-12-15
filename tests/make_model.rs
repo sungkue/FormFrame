@@ -1379,7 +1379,61 @@ fn accessor(doc: &common::json::Val, bin: &[u8], i: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
-/// `--wear` adds highlights on creases only: the faces keep the material colour, also where a
+/// Photo-role UVs repeat or leave 0..1, so one baked atlas would smear them: refused in a dry run
+/// and before the preview or GLB is written.
+#[test]
+fn edge_wear_refuses_repeating_photo_uvs_before_writing() {
+    let tmp = TempDir::new("mm_wear_photo");
+    let out = tmp.path().join("slab.glb");
+    let preview = tmp.path().join("slab.png");
+    let job = |extra: &str| {
+        format!(
+            r##"{{"op":"make-model","script":"slab = box(0.6, 3, 0.3) | mat(\"slab\", color=\"#808080\", role=\"rock\")","output":{},"preview":{}{extra}}}"##,
+            json_quote(&out.to_string_lossy()),
+            json_quote(&preview.to_string_lossy())
+        )
+    };
+    for extra in [
+        r#","edge_wear":0.6"#,
+        r#","wear":0.6,"dry_run":true"#,
+        // the role keeps its metric UVs without the photo maps
+        r#","edge_wear":0.6,"photo_materials":"off""#,
+    ] {
+        let e = submit_err(&job(extra));
+        assert!(
+            e.get("error").as_str().contains("edge_wear"),
+            "{extra}: {e:?}"
+        );
+        assert!(!out.exists() && !preview.exists(), "{extra} left files");
+    }
+    submit_ok(&job(r#","edge_wear":0,"dry_run":true"#));
+}
+
+#[test]
+fn shot_camera_is_checked_before_the_model_is_built() {
+    let tmp = TempDir::new("mm_shot_camera");
+    let out = tmp.path().join("cube.glb");
+    let job = |camera: &str, extra: &str| {
+        format!(
+            r#"{{"op":"make-model","script":"cube = box(1, 1, 1)","output":{},"shot":{},"shot_camera":{camera}{extra}}}"#,
+            json_quote(&out.to_string_lossy()),
+            json_quote(&tmp.path().join("cube.png").to_string_lossy())
+        )
+    };
+    let e = submit_err(&job(r#"{"fov":30}"#, ""));
+    let message = e.get("error").as_str();
+    assert!(
+        message.contains("make-model.shot_camera") && message.contains("'fov'"),
+        "{message}"
+    );
+    assert!(!out.exists(), "a refused camera left a GLB");
+    submit_ok(&job(
+        r#"{"pos":[2,2,4],"target":[0,0,0],"fov_deg":30}"#,
+        r#","dry_run":true"#,
+    ));
+}
+
+/// `--wear` adds highlights on creases only:the faces keep the material colour, also where a
 /// part's UVs overlap (a CSG union of a thin rod and a block), and a `capsule_chain` faces
 /// outward (an inside-out part bakes and renders black).
 #[test]

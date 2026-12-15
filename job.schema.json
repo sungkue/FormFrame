@@ -9024,10 +9024,113 @@
           "type": "string",
           "description": "Output GLB path (multi-part scene nodes with automatic non-overlapping UV atlas tiles)."
         },
+        "photo_materials": {
+          "type": "string", "enum": ["auto", "off", "compact", "full"],
+          "description": "Embed shared, physically scaled PBR sets for explicit generator or mat(role=...) roles (e.g. mat(role='rock')). Auto respects photo_budget_mb. See result.photo_materials."
+        },
+        "photo_budget_mb": {
+          "type": "integer", "minimum": 0,
+          "description": "Per-model decoded material map budget in MiB, including mipmaps. Auto reduces resolution before falling back."
+        },
+        "generators": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "description": "Native seeded assets in meters, ground origin, +Y up, +Z front. tree: broadleaf/pine/shrub, car: sedan/hatch/wagon, house: timber/stucco/modern, rock: fractured/river/layered. Seed defaults to index. Style defaults to seed modulo 3.",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "tree",
+                  "house",
+                  "car",
+                  "rock"
+                ]
+              },
+              "style": {
+                "enum": [
+                  "broadleaf",
+                  "pine",
+                  "shrub",
+                  "sedan",
+                  "hatch",
+                  "wagon",
+                  "timber",
+                  "stucco",
+                  "modern",
+                  "fractured",
+                  "river",
+                  "layered"
+                ]
+              },
+              "seed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295
+              },
+              "at": {
+                "type": "array",
+                "description": "Bottom contact point [x, y, z] in metres; the asset rests on it.",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "yaw_deg": {
+                "type": "number"
+              },
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Uniform size multiplier. rock: 1 is about one metre wide."
+              }
+            }
+          }
+        },
+        "surface_maps": {
+          "type": "object",
+          "description": "Per script part, embed PNG/JPEG PBR maps. Planar world coordinates, tile_m in metres. glTF factors multiply textures; roughness G and metal B.",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "tile_m",
+              "plane"
+            ],
+            "properties": {
+              "tile_m": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "plane": {
+                "enum": [
+                  "xy",
+                  "xz",
+                  "yz"
+                ]
+              },
+              "base_color": {
+                "type": "string"
+              },
+              "normal": {
+                "type": "string"
+              },
+              "metallic_roughness": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
         "script_file": {
           "title": "Path to a .mm procedural modeling script",
           "type": "string",
-          "description": "Path to a .mm procedural modeling script (recommended fast workflow: variables, functions, loops, loft/revolve/sweep/capsule/tube, CSG cut/intersect/add, project_rows, sRGB mat)."
+          "description": "Path to a .mm procedural modeling script (recommended fast workflow: variables, functions, loops, loft/revolve/sweep/capsule/tube, CSG cut/intersect/add, project_rows, sRGB mat, mat(role='rock'|'bark'|...)). bark_uv(mesh) strictly validates an open circular tube (e.g. tube(cap=False)) and errors otherwise; bark_uv(mesh, seed) also adds asymmetric fluting and branch collars after UV."
         },
         "script": {
           "type": "string",
@@ -10362,6 +10465,16 @@
           "description": "Red/blue fringe toward frame edges; 0 = off. Shift in px = value x 1.4 x r^3 (r = 1 at the edge midpoint).",
           "oneOf": [{"type":"boolean"}, {"type": "number", "minimum": 0, "maximum": 5}]
         },
+        "gpu_profile": {
+          "type":"boolean",
+          "description":"Measure GPU passes with asynchronous elapsed queries. Result gpu_profile reports samples, mean_ms, max_ms per group plus unread and skipped counts. Diagnostic only, GPU renderer."
+        },
+        "render_profile": {
+          "type": "string",
+          "enum": ["cinematic"],
+          "title": "Cinematic video rendering",
+          "description": "Opt-in. Defaults to high quality, clarity and 1x SSAA even with --prefer quality. Set fps separately for the video timebase and frame budget. No playback-rate guarantee. Use applied:true to inspect the resolved settings."
+        },
         "clarity": {
           "title": "Preserve detail in RGB shots",
           "description": "Quality preference enables this for supported PBR scenes. Suppresses inherited lens blur, fringe, grain and lifted blacks, with local contrast-limited sharpening based on final SSAA. Explicit fields win. False keeps the original look.",
@@ -11284,6 +11397,13 @@
             "$ref": "#/$defs/spot_light"
           }
         },
+        "low_latency_encode": {
+          "type": "boolean", "description": "Use low-latency H.264 NVENC without B-frames or lookahead. Other encoders keep their existing profile."
+        },
+        "surface_rain": {
+          "type":"number","minimum":0,"maximum":1,
+          "description":"Wetting of explicitly tagged exterior materials. Geometry orientation, surface irregularity and ground proximity vary water film."
+        },
         "material_overrides": {
           "description": "Per-mesh material rules matched by name. Set preset, procedural shader, colour, roughness or emission; forces the PBR path.",
           "type": "array",
@@ -12092,12 +12212,13 @@
             "depth"
           ]
         },
+        "physics_link": {"type":"boolean","description":"Connect shot effects to solved physical events. Omitted: inherit wind and infer untimed impact particles. true: also retime fixed bursts, impact_frames and frame shake, preserving burst length. false: disable automatic links. Use physics_event on individual effects to select CODE:target or off."},
         "vfx_particles": {
           "description": "Particle emitters spawning count particles over t0..t1. Kinds include sparks, smoke, rain, bolts, decals and meshes.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/vfx_particle",
-            "anyOf": [{"required": ["pos"]}, {"required": ["attach"]}, {"required": ["trigger"]}, {"required": ["spawn"]}]
+            "anyOf": [{"required": ["pos"]}, {"required": ["attach"]}, {"required": ["trigger"]}, {"required": ["spawn"]}, {"required": ["physics_event"]}]
           },
           "minItems": 0
         },
@@ -23267,7 +23388,7 @@
           ]
         },
         "shader": {
-          "description": "Procedural surface drawn on matched meshes. standard, glass, mirror set only roughness/metallic/sheen; the others add a colour and bump pattern.",
+          "description": "Procedural surface drawn on matched meshes. standard, glass, mirror set only roughness/metallic/sheen; the others add a colour and bump pattern. interior_window: lit room seen through glass with view-dependent depth; one room per 1/bump_scale m cell, secondary_color = interior light (linear HDR, default warm), wear = curtain closure 0..1, color = glass tint.",
           "enum": [
             "standard",
             "wood_plank",
@@ -23277,13 +23398,15 @@
             "mirror",
             "concrete",
             "wet_concrete",
+            "wet_asphalt",
             "weathered_wall",
             "brushed_metal",
             "painted_metal",
             "building_facade",
             "weathered_metal",
             "terrain",
-            "foliage"
+            "foliage",
+            "interior_window"
           ]
         },
         "color": {
@@ -23333,7 +23456,7 @@
           "maximum": 1
         },
         "wetness": {
-          "description": "wet_concrete puddle cover; higher = wetter. Omitted: 0.55.",
+          "description": "wet_concrete and wet_asphalt (no slab joints) puddle cover; higher = wetter. Omitted: 0.55.",
           "type": "number",
           "minimum": 0,
           "maximum": 1
@@ -23863,7 +23986,11 @@
         "smoke": {"type": "number", "description": "Soot production multiplier. Zero leaves only the flame.", "minimum": 0, "maximum": 8, "default": 1},
         "wind": {"type": "array", "description": "World velocity in metres per second, XYZ. Default still air.", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -100, "maximum": 100}},
         "turbulence": {"type": "number", "description": "Vortex forcing multiplier. Zero gives a smooth plume.", "minimum": 0, "maximum": 3, "default": 1},
-        "light": {"type": "number", "description": "Diffuse spill on opaque surfaces from the simulated reaction. Zero disables spill.", "minimum": 0, "maximum": 20, "default": 1}
+        "light": {"type": "number", "description": "Diffuse spill on opaque surfaces from the simulated reaction. Zero disables spill.", "minimum": 0, "maximum": 20, "default": 1},
+        "dir": {"type": "array", "description": "World jet direction, normalized. Default [0, 1, 0]. Zero length fails.", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+        "jet_speed": {"type": "number", "description": "Nozzle exit speed in metres per second along dir. Zero keeps the buoyant campfire. The solver caps it at 16 x width.", "minimum": 0, "maximum": 50, "default": 0},
+        "nozzle_uv": {"type": "array", "description": "Nozzle centre in box widths from the box minimum corner, XYZ. The box spans 0..1 in X and Z and 0..2 in Y, with pos at [0.5, 0, 0.5]. Default [0.5, 0.046, 0.5], or [0.5, 0.85, 0.5] when normalized dir.y is below -0.3.", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": 0.05, "maximum": 0.95}},
+        "ground_deflect": {"type": "number", "description": "Share of downward flow turned outward along the box floor. The floor is the plane at pos.y. Default 1 when normalized dir.y is below -0.3, else 0.", "minimum": 0, "maximum": 2}
       }
     },
     "vfx_fluid_2d": {
@@ -24961,6 +25088,7 @@
       ],
       "type": "object",
       "properties": {
+        "physics_event": {"type":"string","minLength":1,"description":"First solved event CODE or CODE:target. Follows actor time and uses the event focus when pos is absent. No event suppresses the burst. off keeps authored timing."},
         "mark": {
           "title": "Name for <mark> and <mark>:end time refs",
           "type": "string",
@@ -26246,6 +26374,7 @@
       ],
       "type": "object",
       "properties": {
+        "physics_event": {"type":"string","minLength":1,"description":"First solved event CODE or CODE:target. Follows actor time and uses the event focus when pos is absent. No event suppresses the burst. off keeps authored timing."},
         "mark": {
           "title": "Name for <mark> and <mark>:end time refs",
           "type": "string",

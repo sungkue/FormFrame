@@ -85,6 +85,10 @@ pub(super) fn applied(j: &J, scene: &Scene, cameras: &Views, result: &mut J, gai
         ("motion_blur", J::Bool(false)),
         ("physics", J::Bool(false)),
     ]);
+    if f.cinematic {
+        a["render_profile"] = st("cinematic");
+        a["frame_budget_ms"] = J::Num(1000. / scene.fps);
+    }
     if !dry {
         a["renderer"] = result["renderer"].clone();
     }
@@ -381,6 +385,12 @@ pub(super) fn report(
             result["sheet"] = st(path);
         }
     }
+    if let Some(profile) = &rendered.gpu_profile {
+        result["gpu_profile"] = profile.clone();
+    }
+    if let Some(pacing) = frame_pacing(&rendered.frame_done, fps) {
+        result["frame_pacing"] = pacing;
+    }
     if j["framing_qa"] == J::Bool(true) {
         let floor_y = if film.floor || j["floor_y"] != J::Null {
             Some(film.floor_y.unwrap_or(lo[1]))
@@ -483,6 +493,67 @@ pub(super) fn report(
     cost.extend(physics.map(|e| ("physics", e)));
     crate::cost::attach(&mut result, cost);
     Ok(result)
+}
+
+/// Nearest-rank percentile of ascending, non-empty `sorted`: always an observed value, never interpolated.
+fn percentile(sorted: &[f64], pct: usize) -> f64 {
+    sorted[(pct * sorted.len()).div_ceil(100).max(1) - 1]
+}
+
+#[test]
+fn percentile_is_nearest_rank() {
+    let v: Vec<f64> = (1..=100).map(f64::from).collect();
+    assert_eq!(
+        [50, 95, 99, 100].map(|p| percentile(&v, p)),
+        [50., 95., 99., 100.]
+    );
+    // few samples: the tail is the slowest observed frame
+    assert_eq!(
+        [50, 95, 99].map(|p| percentile(&[10., 20., 90.], p)),
+        [20., 90., 90.]
+    );
+    assert_eq!(percentile(&[7.], 50), 7.);
+}
+
+/// `result.frame_pacing`: wall-clock intervals between consecutive frame completions (`frames.rs`
+/// stamps each frame at handoff to the bounded encoder queue). Everything before the first finished frame (GPU
+/// session start, shader compiles, uploads) is outside every interval. None below two frames.
+fn frame_pacing(done: &[std::time::Instant], fps: f64) -> Option<J> {
+    let mut ms: Vec<f64> = done
+        .windows(2)
+        .map(|w| (w[1] - w[0]).as_secs_f64() * 1e3)
+        .collect();
+    if ms.is_empty() {
+        return None;
+    }
+    let worst = ms.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?.0 + 1;
+    ms.sort_by(f64::total_cmp);
+    let budget = 1e3 / fps;
+    let over = ms.iter().filter(|&&v| v > budget).count();
+    // Compare ordered RGB handoffs to a fixed-rate timeline starting at the first handoff.
+    let late = done
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(i, t)| (**t - done[0]).as_secs_f64() * 1e3 > *i as f64 * budget)
+        .count();
+    Some(obj([
+        ("clock", st("cpu_monotonic_frame_completion")),
+        ("stage", st("encoder_queue_input")),
+        ("late_since_first", num(late)),
+        ("worst_frame_offset", num(worst)),
+        ("count", num(ms.len())),
+        ("p50_ms", J::Num(percentile(&ms, 50))),
+        ("p95_ms", J::Num(percentile(&ms, 95))),
+        ("p99_ms", J::Num(percentile(&ms, 99))),
+        ("max_ms", J::Num(ms[ms.len() - 1])),
+        ("target_fps", J::Num(fps)),
+        ("budget_ms", J::Num(budget)),
+        (
+            "over_budget_fraction",
+            J::Num(over as f64 / ms.len() as f64),
+        ),
+    ]))
 }
 
 /// `result.auto`: values the shot derives instead of reading them from a field (a `camera.target` placed only to aim
@@ -810,12 +881,29 @@ pub(crate) fn recommendations(j: &J) -> R<J> {
     }
     // Frame-buffer estimate only. Assets and GPU capacity still need validation.
     film.ss = 2;
-    if crate::render_types::dimensions(w * 2, h * 2).is_ok()
+    if !film.cinematic
+        && crate::render_types::dimensions(w * 2, h * 2).is_ok()
         && film.working_bytes(w, h, &passes) <= budget
     {
         quality["ssaa"] = num(2);
     }
     Ok(obj([("quality", quality), ("speed", speed)]))
+}
+
+#[test]
+fn cinematic_sampling_respects_authored_values() -> R<()> {
+    let mut job = parse(br#"{"op":"shot","model":"a.glb","render_profile":"cinematic","fps":24}"#)?;
+    let film = estimate_film(&job, 128, 128)?;
+    assert!(film.cinematic && film.pbr && film.sharpen().is_some());
+    assert_eq!(film.ss, 1);
+    assert_eq!(recommendations(&job)?["quality"]["ssaa"], num(1));
+    job["ssaa"] = num(2);
+    job["clarity"] = J::Bool(false);
+    assert_eq!(recommendations(&job)?["quality"]["ssaa"], num(2));
+    assert_eq!(estimate_film(&job, 128, 128)?.sharpen(), None);
+    job["render_profile"] = st("unknown");
+    assert!(estimate_film(&job, 128, 128).is_err());
+    Ok(())
 }
 
 #[test]

@@ -170,6 +170,7 @@ struct Map {
 }
 #[derive(Clone)]
 struct Paint {
+    timber: bool,
     finish: Option<Finish>,
     /// glTF `alphaMode` is `BLEND`.
     alpha_blend: bool,
@@ -1010,11 +1011,30 @@ impl Surface {
                     1.
                 };
             let denom = 4. * (nv + nl - nv * nl).max(0.03);
+            let key_grazing = (1. - eye.dot(h).clamp(0., 1.)).powi(5);
+            // Karis' analytic split-sum GGX fit, same as the GPU's HDRI branch: Schlick alone
+            // makes rough dielectrics reflect the full environment at grazing angles.
+            let smoothness = 1. - self.rough;
+            let a = smoothness * (smoothness * smoothness).min((-9.28 * nv).exp2());
+            let bias = 1.04 * (a + 0.0425 - 0.0275 * self.rough);
+            let env_scale = 1.04 - 0.572 * self.rough - bias;
+            let env_bias = bias + 0.022 * self.rough - 0.04;
+            // Fades in from the GGX roughness floor. The optics pass shades a unit mirror
+            // (dielectric 1) and applies its own Fresnel, so that must stay at 1.
+            let split_sum = if self.dielectric < 1. {
+                let t = ((self.rough - 0.35) / (0.60 - 0.35)).clamp(0., 1.);
+                t * t * (3. - 2. * t) * (1. - self.metal)
+            } else {
+                0.
+            };
             let mut dir_spec = [0.0f64; 3];
             let mut ind_spec = [0.0f64; 3];
             let mut diff = [0.0f64; 3];
             for i in 0..3 {
-                let fres = f0[i] + (1. - f0[i]) * grazing;
+                let key_fres = f0[i] + (1. - f0[i]) * key_grazing;
+                let schlick = f0[i] + (1. - f0[i]) * grazing;
+                let env_fres =
+                    schlick + ((f0[i] * env_scale + env_bias).max(0.) - schlick) * split_sum;
                 let ambient_gain = lights.map_or(1., |l| {
                     l.ambient.a()[i] / crate::render_types::Lights::pbr_ambient(style)
                 });
@@ -1025,8 +1045,8 @@ impl Surface {
                     * (1. - self.metal)
                     * (ambient * ambient_gain + direct * 1.6 + fill[i])
                     + self.sheen * grazing * (ambient * ambient_gain + direct);
-                dir_spec[i] = fres * (direct * d / denom);
-                ind_spec[i] = fres * (env[i] * self.ao);
+                dir_spec[i] = key_fres * (direct * d / denom);
+                ind_spec[i] = env_fres * (env[i] * self.ao);
             }
             if self.glint_cap > 0.0 {
                 let hs = dir_spec[0].max(dir_spec[1]).max(dir_spec[2]);
@@ -1172,6 +1192,7 @@ pub(crate) struct GpuMapDesc {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct GpuPaintDesc {
+    pub timber: bool,
     pub factor: [f64; 4],
     pub legacy: [f64; 4],
     pub metallic: f64,
@@ -1225,6 +1246,7 @@ impl Materials {
         let mut finish = procedural::Finish::default();
         finish.set_terrain(ground, rock, strata, snow_line);
         let make_paint = || Paint {
+            timber: false,
             finish: Some(finish.clone()),
             alpha_blend: false,
             unlit: false,
@@ -1263,6 +1285,7 @@ impl Materials {
     pub(crate) fn paint_desc(&self, id: usize) -> GpuPaintDesc {
         let p = &self.paints[id];
         GpuPaintDesc {
+            timber: p.timber,
             factor: p.factor,
             legacy: p.legacy,
             metallic: p.metallic,
@@ -1397,10 +1420,31 @@ impl Materials {
     pub fn validate_overrides(j: &J) -> R<()> {
         Rule::parse(j).map(|_| ())
     }
-    pub fn procedural(&self, id: usize, p: V, surface: &mut Surface, n: &mut V) {
-        if let Some(finish) = &self.paints[id].finish {
-            finish.apply(surface, p, n);
-        }
+    /// `eye`: unit direction from `p` toward the camera. `exposure`: open-sky fraction at `p`, asked only
+    /// for rain films.
+    pub fn procedural(
+        &self,
+        id: usize,
+        p: V,
+        surface: &mut Surface,
+        n: &mut V,
+        eye: V,
+        time: f64,
+        exposure: impl FnOnce() -> f64,
+    ) {
+        let Some(finish) = &self.paints[id].finish else {
+            return;
+        };
+        let exposure = if finish.is_rain() { exposure() } else { 1. };
+        finish.apply_weather(surface, p, n, eye, exposure, time);
+    }
+    pub(crate) fn has_rain_film(&self, id: usize) -> bool {
+        self.paints[id].finish.as_ref().is_some_and(Finish::is_rain)
+    }
+    /// Leaves and cutout cards drip through instead of keeping the ground below dry.
+    pub(crate) fn lets_rain_through(&self, id: usize) -> bool {
+        let finish = self.paints[id].finish.as_ref();
+        self.alpha_test(id) || finish.is_some_and(Finish::is_foliage)
     }
     /// A model that is no shot actor (particle meshes): rules with `actor` skip it.
     pub fn load_budget(m: &Model, j: &J, remaining: usize) -> R<Self> {
@@ -1495,7 +1539,10 @@ impl Materials {
                 || crate::film::configured(&j["exposure"]).is_some()
                 || j["tonemap"] == J::Bool(true)
                 || matches!(j["quality"].s(), Ok("balanced" | "high"));
-            let mut finish = if rules.is_empty() {
+            let look = mat["extras"]["look"].s().unwrap_or("");
+            let generated = Finish::generated(look)
+                .or_else(|| Finish::rain(look, j["surface_rain"].f().unwrap_or(0.)));
+            let mut finish = if rules.is_empty() && generated.is_none() {
                 None
             } else {
                 let mesh_name = m.doc["nodes"]
@@ -1514,9 +1561,12 @@ impl Materials {
                     ],
                     has_gltf_material,
                     override_material,
+                    generated,
                 )?
             };
+            // Generated foliage uses blade UVs for veins and translucency even without image maps.
             let wants_uv0 = need_uv0
+                || finish.as_ref().is_some_and(Finish::is_foliage)
                 || finish.as_ref().is_some_and(|f| {
                     f.erosion_src.is_some() || f.back_texture.is_some() || f.custom_shader.is_some()
                 });
@@ -1699,6 +1749,7 @@ impl Materials {
             let alpha_bands = finish.as_ref().and_then(|f| f.alpha_bands);
             let depth_bias_m = finish.as_ref().and_then(|f| f.depth_bias_m).unwrap_or(0.0);
             paints.push(Paint {
+                timber: look == "formframe:timber",
                 finish,
                 alpha_blend: mat["alphaMode"].s().ok() == Some("BLEND"),
                 unlit,
@@ -2056,8 +2107,9 @@ impl Materials {
         let p = &self.paints[id];
         p.cut > 0. || p.erosion_image.is_some()
     }
-    pub fn opaque(&self, id: usize, tri: [usize; 3], v: f64, q: f64) -> bool {
-        self.opaque_eval(id, tri, v, q, &FrameMatMod::default(), [1.0; 4], true)
+    /// `alpha_test` with this frame's keyed cutoff.
+    pub fn alpha_test_eval(&self, id: usize, mm: &FrameMatMod) -> bool {
+        self.alpha_test(id) || mm.alpha_cutoff.is_some_and(|c| c > 0.0)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn opaque_eval(
@@ -2332,6 +2384,50 @@ mod tests {
     }
 
     #[test]
+    fn untextured_leaf_keeps_blade_uvs() {
+        let n = 1;
+        let doc = parse(
+            br#"{"nodes":[{}],"materials":[{"extras":{"look":"formframe:foliage"}}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":1,"type":"VEC2"}],
+            "bufferViews":[{"byteLength":8}]}"#,
+        )
+        .unwrap();
+        let bin = [0.5f32, 0.75]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let m = Model {
+            doc,
+            bin,
+            deps: vec![],
+            names: vec!["leaf".into()],
+            parent: vec![],
+            order: vec![],
+            rest: vec![],
+            meshes: (0..n)
+                .map(|i| crate::model::Mesh {
+                    node: 0,
+                    material: Some(i),
+                    uv: vec![(0, 0)],
+                    verts: vec![V::Y],
+                    double_sided: false,
+                    targets: vec![],
+                    defaults: vec![],
+                    normals: vec![],
+                    colors: vec![],
+                    shell_mask: vec![],
+                    triangles: vec![],
+                    weights: vec![],
+                    binds: vec![],
+                })
+                .collect(),
+        };
+        let mats =
+            Materials::load_for(&m, &J::Null, None, 1 << 20, false, &mut BTreeMap::new()).unwrap();
+        assert_eq!(mats.uv_set(0, 0).unwrap(), &[[0.5, 0.75]]);
+    }
+
+    #[test]
     fn material_images_share_byte_budget_past_32_sources() {
         let n = 33;
         let mut bin = crate::img_decode::encode_test_jpeg_blocks(1, 1, |_, _| [24, 48, 96]);
@@ -2386,6 +2482,97 @@ mod tests {
         assert!(load(materials.footprint() - 1).is_err());
     }
 
+    /// Specular share of a unit mirror's, for a black-diffuse surface on a Y-up plane.
+    fn reflectance(rough: f64, metal: f64, eye: V, key: V, key_intensity: f64) -> f64 {
+        let style = Style::legacy();
+        let mut rig = Lights::preset(style, 1., crate::math::Tr::default().mat(), true);
+        rig.intensity = [0.; 3];
+        if key_intensity > 0. {
+            rig.ambient = V::default();
+        }
+        let env = Environment::new(rig, crate::render_types::EnvSource::STUDIO);
+        rig.intensity[0] = key_intensity;
+        let shade = |dielectric, metal, base| {
+            let mut s = Surface::clay();
+            s.base = [base; 3];
+            s.rough = rough;
+            s.metal = metal;
+            s.dielectric = dielectric;
+            let p = V::default();
+            f64::from(s.shade(p, V::Y, eye, key, 1., style, Some(rig), &[], &[], &env)[0])
+        };
+        shade(0.04, metal, if metal > 0. { 0.9 } else { 0. }) / shade(1., 0., 0.)
+    }
+
+    #[test]
+    fn environment_fresnel_depends_on_roughness_only_for_dielectrics() {
+        let eye = V(1., 0.05, 0.).unit();
+        let schlick = |f0: f64| f0 + (1. - f0) * (1. - eye.1).powi(5);
+        let env = |rough, metal| reflectance(rough, metal, eye, V::Y, 0.);
+        assert!(env(0.9, 0.) < 0.1 && schlick(0.04) > 0.7);
+        assert!(env(0.3, 0.) > env(0.6, 0.) && env(0.6, 0.) > env(0.9, 0.));
+        assert!((env(0.08, 0.) - schlick(0.04)).abs() < 1e-5);
+        assert!((env(0.9, 1.) - schlick(0.9)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn key_fresnel_follows_the_half_vector() {
+        // Light straight back to the eye hits its microfacets head-on, even at a grazing view.
+        let eye = V(1., 0.05, 0.).unit();
+        assert!((reflectance(0.75, 0., eye, eye, 1.6) - 0.04).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cutout_shadows_follow_material_keys() {
+        // Left texel clear, right texel solid; the whole caster samples the left one at rest.
+        let mut mats = Materials::for_terrain(1, [1.; 3], [1.; 3], 0., 0.);
+        let tex = Texture {
+            w: 2,
+            h: 1,
+            rgba: vec![255, 255, 255, 0, 255, 255, 255, 255],
+        };
+        mats.images = std::sync::Arc::new(BTreeMap::from([(0, std::sync::Arc::new(tex))]));
+        mats.paints[0].uv = std::sync::Arc::new(vec![vec![[0.25, 0.5]; 3]]);
+        mats.paints[0].maps[0] = Some(Map {
+            image: 0,
+            wrap: [33071; 2],
+            uv: 0,
+        });
+        let verts = [V(-0.35, -0.35, 1.), V(0.35, -0.35, 1.), V(0., 0.35, 1.)];
+        let region: [V; 8] = std::array::from_fn(|i| {
+            V(
+                if i & 1 == 0 { -1. } else { 1. },
+                if i & 2 == 0 { -1. } else { 1. },
+                (i >> 2) as f64,
+            )
+        });
+        let z = V(0., 0., 1.);
+        let check = |mats: &Materials, mm: FrameMatMod, lit: f64| {
+            let paint = Some((mats, &mm));
+            let mut dir = crate::shadow::Shadow::new(128, z, region.into_iter(), region);
+            dir.caster(&verts, &[[0, 1, 2]], paint, 0);
+            assert_eq!(dir.visibility(V::default(), z), lit, "directional {mm:?}");
+            let mut spot =
+                crate::shadow::LocalShadow::new(V(0., 0., 2.5), -z, 8., Some([0.92, 0.7]), 128);
+            spot.caster(&verts, &[[0, 1, 2]], paint, 0);
+            assert_eq!(spot.visibility_point(V::default()), lit, "local {mm:?}");
+        };
+        let keyed = |alpha_cutoff, uv_offset, uv_scale| FrameMatMod {
+            alpha_cutoff,
+            uv_offset,
+            uv_scale,
+            ..Default::default()
+        };
+        // An opaque material is cut only by a keyed cutoff.
+        check(&mats, FrameMatMod::default(), 0.);
+        check(&mats, keyed(Some(0.5), [0.; 2], [1.; 2]), 1.);
+        mats.paints[0].cut = 0.5;
+        check(&mats, FrameMatMod::default(), 1.);
+        check(&mats, keyed(None, [0.5, 0.], [1.; 2]), 0.);
+        check(&mats, keyed(None, [0.; 2], [3., 1.]), 0.);
+        check(&mats, keyed(Some(0.), [0.; 2], [1.; 2]), 0.);
+    }
+
     #[test]
     fn translucent_over() {
         let mut d = [0, 100, 200];
@@ -2406,10 +2593,9 @@ mod tests {
             shader_defaults("building_facade").unwrap()["wear"],
             J::Num(0.15)
         );
-        assert_eq!(
-            shader_defaults("wet_concrete").unwrap()["wetness"],
-            J::Num(0.55)
-        );
+        for wet in ["wet_concrete", "wet_asphalt"] {
+            assert_eq!(shader_defaults(wet).unwrap()["wetness"], J::Num(0.55));
+        }
         assert!(shader_defaults("terrain").is_none() && shader_defaults("nope").is_none());
     }
     #[test]

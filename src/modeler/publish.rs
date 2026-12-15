@@ -312,7 +312,8 @@ pub fn publish_glb_and_report_opts(
         }
     }
     // Written last so a failure above never leaves a published file behind.
-    attach_grain_normal_textures(&mut doc, &mut bin, &spec.materials, &used_materials)?;
+    let grains: Vec<_> = mat_index.keys().map(|k| spec.materials[*k].grain).collect();
+    attach_grain_normal_textures(&mut doc, &mut bin, &grains)?;
     if overwrite {
         crate::model::write_glb_replace(doc, &bin, &[], Path::new(&spec.output))?
             .finish_replace()?;
@@ -322,17 +323,13 @@ pub fn publish_glb_and_report_opts(
     Ok(report)
 }
 
+/// `grains[i]` belongs to `doc["materials"][i]`.
 fn attach_grain_normal_textures(
     doc: &mut J,
     bin: &mut Vec<u8>,
-    materials: &BTreeMap<String, ResolvedMaterial>,
-    used_materials: &BTreeSet<&str>,
+    grains: &[Option<(super::grain::GrainKind, f64)>],
 ) -> R<()> {
-    let used_vec: Vec<(&String, &ResolvedMaterial)> = materials
-        .iter()
-        .filter(|(k, _)| used_materials.contains(k.as_str()))
-        .collect();
-    if !used_vec.iter().any(|(_, m)| m.grain.is_some()) {
+    if grains.iter().all(Option::is_none) {
         return Ok(());
     }
     let sampler = doc["samplers"].push(obj([
@@ -342,8 +339,11 @@ fn attach_grain_normal_textures(
         ("wrapT", num(10497)),
     ]))?;
     let mut tex_by_kind: BTreeMap<super::grain::GrainKind, usize> = BTreeMap::new();
-    for (mat_slot, (_, m)) in used_vec.into_iter().enumerate() {
-        let Some((gk, gscale)) = m.grain else {
+    for (mat_slot, &grain) in grains.iter().enumerate() {
+        if doc["materials"].items()?[mat_slot]["normalTexture"] != J::Null {
+            continue;
+        }
+        let Some((gk, gscale)) = grain else {
             continue;
         };
         let tex_idx = if let Some(&existing) = tex_by_kind.get(&gk) {
@@ -389,6 +389,7 @@ pub fn publish_script_scene(
         overwrite,
         preview_written,
         &BTreeMap::new(),
+        &J::Null,
     )
 }
 
@@ -399,11 +400,14 @@ pub(super) fn publish_script_with_pivots(
     overwrite: bool,
     preview_written: Option<&str>,
     pivots: &BTreeMap<String, V>,
+    job: &J,
 ) -> R<J> {
+    let maps = &job["surface_maps"];
+    // Mapped parts get their own material below, so they must not pull in photo or grain images.
     let used_materials: BTreeSet<&str> = scene
         .parts
         .iter()
-        .filter(|p| !p.mesh.is_empty())
+        .filter(|p| !p.mesh.is_empty() && maps[p.name.as_str()] == J::Null)
         .map(|p| p.mat.as_str())
         .collect();
     let mat_index: BTreeMap<&str, usize> = scene
@@ -442,11 +446,42 @@ pub(super) fn publish_script_with_pivots(
             .map(|(k, m)| material(k, m)));
     }
 
-    let uv_grid = (non_empty_parts.len() as f64).sqrt().ceil().max(1.0) as usize;
     let mut bin = Vec::new();
+    let (tiled, photo) = super::surfaces::attach(
+        &mut doc,
+        &mut bin,
+        scene,
+        &mat_index,
+        job,
+        !dry_run && output.is_some(),
+    )?;
+    if maps != &J::Null {
+        for (name, spec) in maps.obj()? {
+            if !non_empty_parts.iter().any(|p| p.name == *name) {
+                return fail(&format!("surface_maps: unknown part {name}"));
+            }
+            let tile = spec["tile_m"].f()?;
+            if !tile.is_finite() || tile <= 0. || !matches!(spec["plane"].s()?, "xy" | "xz" | "yz")
+            {
+                return fail("surface_maps: use positive tile_m and plane xy, xz or yz");
+            }
+            if spec["base_color"] == J::Null
+                && spec["normal"] == J::Null
+                && spec["metallic_roughness"] == J::Null
+            {
+                return fail("surface_maps: provide at least one texture");
+            }
+        }
+    }
+    let uv_grid = (non_empty_parts.len() as f64).sqrt().ceil().max(1.0) as usize;
     let mut parts_json = BTreeMap::new();
     let mut total: Option<Aabb> = None;
     let (mut tris, mut verts) = (0usize, 0usize);
+    let mut custom_textures = BTreeMap::new();
+    let mut grains: Vec<_> = mat_index
+        .keys()
+        .map(|k| scene.materials[*k].grain)
+        .collect();
     let mut realized_for_alerts = Vec::with_capacity(non_empty_parts.len());
 
     for (uv_slot, part) in non_empty_parts.iter().enumerate() {
@@ -466,14 +501,81 @@ pub(super) fn publish_script_with_pivots(
             } else {
                 &part.mesh
             };
-            node["mesh"] = write_mesh(
-                &mut doc,
-                &mut bin,
-                &part.name,
-                mesh,
-                mat_idx,
-                (uv_slot, uv_grid),
-            )?;
+            let spec = &maps[part.name.as_str()];
+            let mut mapped;
+            let (mesh, mat_idx, tile) = if *spec == J::Null {
+                let tile = if mat_idx.is_some_and(|i| tiled[i]) {
+                    (0, 1)
+                } else {
+                    (uv_slot, uv_grid)
+                };
+                (mesh, mat_idx, tile)
+            } else {
+                mapped = mesh.clone();
+                let size = spec["tile_m"].f()?;
+                let plane = spec["plane"].s()?;
+                mapped.uv = part
+                    .mesh
+                    .pos
+                    .iter()
+                    .map(|&V(x, y, z)| {
+                        let (u, v) = match plane {
+                            "xy" => (x, -y),
+                            "yz" => (z, -y),
+                            _ => (x, z),
+                        };
+                        [(u / size) as f32, (v / size) as f32]
+                    })
+                    .collect();
+                let Some(source) = scene.materials.get(&part.mat) else {
+                    return fail("surface_maps requires a material on the part");
+                };
+                let mut mat = material(&part.name, source);
+                for (key, slot) in [
+                    ("base_color", "baseColorTexture"),
+                    ("normal", "normalTexture"),
+                    ("metallic_roughness", "metallicRoughnessTexture"),
+                ] {
+                    if spec[key] == J::Null {
+                        continue;
+                    }
+                    let file = spec[key].s()?;
+                    let tex = if let Some(&idx) = custom_textures.get(file) {
+                        idx
+                    } else {
+                        let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+                        if crate::img_decode::decode_image_rgba_budget(&bytes, 256 << 20)?.is_none()
+                        {
+                            return fail(&format!("{file}: expected PNG or JPEG"));
+                        }
+                        let mime = if bytes.starts_with(&[255, 216]) {
+                            "image/jpeg"
+                        } else {
+                            "image/png"
+                        };
+                        let off = crate::buffers::append(&mut bin, &bytes)?;
+                        let view = doc["bufferViews"].push(obj([
+                            ("buffer", num(0)),
+                            ("byteOffset", num(off)),
+                            ("byteLength", num(bytes.len())),
+                        ]))?;
+                        let src = doc["images"]
+                            .push(obj([("bufferView", num(view)), ("mimeType", st(mime))]))?;
+                        let tex = doc["textures"].push(obj([("source", num(src))]))?;
+                        custom_textures.insert(file, tex);
+                        tex
+                    };
+                    let target = if key == "normal" {
+                        &mut mat
+                    } else {
+                        &mut mat["pbrMetallicRoughness"]
+                    };
+                    target[slot] = obj([("index", num(tex))]);
+                }
+                grains.push(source.grain);
+                (&mapped, Some(doc["materials"].push(mat)?), (0, 1))
+            };
+            node["mesh"] = write_mesh(&mut doc, &mut bin, &part.name, mesh, mat_idx, tile)?;
         }
         let mut tag = obj([("tag", st("script"))]);
         let mut entry = obj([
@@ -503,7 +605,7 @@ pub(super) fn publish_script_with_pivots(
     }
 
     if !dry_run && let Some(out_path) = output {
-        attach_grain_normal_textures(&mut doc, &mut bin, &scene.materials, &used_materials)?;
+        attach_grain_normal_textures(&mut doc, &mut bin, &grains)?;
         if overwrite {
             crate::model::write_glb_replace(doc, &bin, &[], Path::new(out_path))?
                 .finish_replace()?;
@@ -512,6 +614,11 @@ pub(super) fn publish_script_with_pivots(
         }
     }
 
+    // Counted from the job, not `doc`, so a dry run reports the same total.
+    let mapped_parts = non_empty_parts
+        .iter()
+        .filter(|p| maps[p.name.as_str()] != J::Null)
+        .count();
     let mut report = obj([
         (
             "coords",
@@ -528,11 +635,12 @@ pub(super) fn publish_script_with_pivots(
                 ("parts", num(non_empty_parts.len())),
                 ("tris", num(tris)),
                 ("verts", num(verts)),
-                ("materials", num(mat_index.len())),
+                ("materials", num(mat_index.len() + mapped_parts)),
             ]),
         ),
         ("parts", J::Obj(parts_json)),
     ]);
+    report["photo_materials"] = photo;
     if let Some(out_path) = output.filter(|_| !dry_run) {
         report["output"] = st(out_path);
     }
@@ -1242,6 +1350,120 @@ mod tests {
         for path in [&a, &b] {
             std::fs::remove_file(path).ok();
         }
+    }
+
+    #[test]
+    fn surface_maps_keep_grain_and_embed_no_unused_images() {
+        use super::super::grain::{GrainKind, build_grain_normal_png};
+        use super::super::script::{ScriptPart, ScriptScene};
+        let (png, path) = (tmp("maps_src"), tmp("maps"));
+        std::fs::write(&png, build_grain_normal_png(GrainKind::Wood).unwrap()).unwrap();
+        let mat = |look: &str, grain| {
+            let mut m = material_named(look, false);
+            m.look = look.into();
+            m.grain = grain;
+            (look.to_string(), m)
+        };
+        let part = |name: &str, mat: &str| ScriptPart {
+            name: name.into(),
+            mesh: box_mesh(V::default(), V(0.1, 0.1, 0.1)),
+            mat: mat.into(),
+            deform: None,
+            parent_bone: None,
+        };
+        let scene = ScriptScene {
+            parts: vec![
+                part("beam", "formframe:timber"),
+                part("cape", "cloth"),
+                part("cliff", "formframe:rock"),
+            ],
+            materials: BTreeMap::from([
+                mat("cloth", Some((GrainKind::Cloth, 0.7))),
+                mat("formframe:rock", Some((GrainKind::Hammered, 0.5))),
+                mat("formframe:timber", None),
+            ]),
+            pivot: None,
+            landmarks: BTreeMap::new(),
+        };
+        let file = st(&png.to_string_lossy());
+        let base = [
+            ("tile_m", num(1)),
+            ("plane", st("xy")),
+            ("base_color", file.clone()),
+        ];
+        let cape = obj(base.clone());
+        let mut cliff = obj(base);
+        cliff["normal"] = file;
+        let job = obj([
+            ("photo_budget_mb", num(16)),
+            ("surface_maps", obj([("cape", cape), ("cliff", cliff)])),
+        ]);
+        let out = path.to_string_lossy();
+        let publish = |dry_run| {
+            publish_script_with_pivots(
+                &scene,
+                Some(&*out),
+                dry_run,
+                false,
+                None,
+                &BTreeMap::new(),
+                &job,
+            )
+            .unwrap()
+        };
+        let dry = publish(true);
+        let rep = publish(false);
+        let m = Model::load(&path).unwrap();
+        for p in [&png, &path] {
+            std::fs::remove_file(p).ok();
+        }
+
+        assert_eq!(
+            rep["photo_materials"]["mode"],
+            st("full"),
+            "only timber is budgeted"
+        );
+        let mats = m.doc["materials"].items().unwrap();
+        assert_eq!(mats.len(), 3);
+        assert_eq!(rep["totals"]["materials"], num(3));
+        assert_eq!(dry["totals"], rep["totals"]);
+
+        let images = m.doc["images"].items().unwrap();
+        let textures = m.doc["textures"].items().unwrap();
+        let mat_of = |name: &str| {
+            let mesh = m.meshes.iter().find(|x| m.names[x.node] == name).unwrap();
+            &mats[mesh.material.unwrap()]
+        };
+        let grain = mat_of("cape")["normalTexture"].clone();
+        assert_eq!(grain["scale"], J::Num(0.7));
+        let src = textures[grain["index"].u().unwrap()]["source"].u().unwrap();
+        assert_eq!(images[src]["name"], st("grain_cloth"));
+        let cliff = mat_of("cliff");
+        assert_eq!(
+            cliff["normalTexture"], cliff["pbrMetallicRoughness"]["baseColorTexture"],
+            "an explicit normal map wins over grain"
+        );
+
+        let used: BTreeSet<usize> = ["beam", "cape", "cliff"]
+            .into_iter()
+            .flat_map(|name| {
+                let mat = mat_of(name);
+                let pbr = &mat["pbrMetallicRoughness"];
+                [
+                    &pbr["baseColorTexture"],
+                    &pbr["metallicRoughnessTexture"],
+                    &mat["normalTexture"],
+                    &mat["occlusionTexture"],
+                ]
+            })
+            .filter(|t| **t != J::Null)
+            .map(|t| textures[t["index"].u().unwrap()]["source"].u().unwrap())
+            .collect();
+        assert_eq!(
+            used.len(),
+            images.len(),
+            "every embedded image is referenced"
+        );
     }
 
     #[test]

@@ -667,6 +667,10 @@ impl Physics {
         self.count_bent(s, bent);
         (modified.len(), nonfinite)
     }
+    /// Whether `cloth` can move vertices of mesh `mid`.
+    pub fn cloth_moves(&self, mid: usize) -> bool {
+        (self.cloth.as_ref()).is_some_and(|c| c.ranges.get(mid).is_some_and(Option::is_some))
+    }
     pub fn cloth(&self, s: &State, mid: usize, _w: &World, _p: M, verts: &mut [V]) -> bool {
         let Some(c) = &self.cloth else { return false };
         s.cloth
@@ -1064,6 +1068,11 @@ mod tests {
         let mut verts = m.meshes[1].skin(&w);
         assert!(!physics.cloth(&state, 0, &w, p, &mut verts));
         assert!(physics.cloth(&state, 1, &w, p, &mut verts));
+        assert_eq!(
+            [0, 1, 2].map(|mid| physics.cloth_moves(mid)),
+            [false, true, false]
+        );
+        assert!(!Physics::new(&J::Null, &m)?.cloth_moves(1));
         assert_eq!(verts[0].1, 1.);
         assert_eq!(verts[4].1, 2.);
         assert!(physics.snapshot_bytes() >= size_of::<State>() + 4 * size_of::<V>());

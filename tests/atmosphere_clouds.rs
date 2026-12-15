@@ -468,6 +468,46 @@ fn moving_gpu_sky_matches_fresh_render_at_seam_and_pole() {
 }
 
 #[test]
+fn gpu_cloud_reflections_stop_with_the_world_clock() {
+    let tmp = TempDir::new("cloud_reflection_clock");
+    let model = tmp.path().join("chrome.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_sphere(
+        [0.0, 0.0, 0.0],
+        0.95,
+        24,
+        36,
+        &PbrMat::new("chrome", [0.9, 0.9, 0.9], 1.0, 0.05),
+    );
+    fs::write(&model, b.build()).unwrap();
+    let model_s = model.to_string_lossy().replace('\\', "\\\\");
+    if !has_gpu(tmp.path(), &model_s) {
+        eprintln!("GPU unavailable; cloud reflection clock requires hardware");
+        return;
+    }
+    // The sphere fills the view, so only its reflections can show the clouds.
+    let render = |name: &str, speed: u32, clock: &str| {
+        let out = tmp.path().join(format!("{name}_{speed}.png"));
+        run_json(&format!(
+            r#"{{"op":"shot","model":"{model_s}","renderer":"gpu","frame":96,"fps":24,"width":64,"height":64,"pbr":true,"shadows":false,"floor":false,"atmosphere":{{"sun_elevation_deg":35,"clouds":{{"coverage":0.6,"shadow_strength":0,"speed":{speed}}}}},"camera":{{"pos":[0,0.6,1.1],"target":[0,0,0],"fov_deg":40}}{clock},"output":"{}"}}"#,
+            out.to_string_lossy().replace('\\', "\\\\")
+        ));
+        decode_png_rgb24(&out)
+    };
+    let frozen = r#","time_scale_keys":[{"t":0,"scale":0,"curve":"hold"},{"t":10,"scale":1}]"#;
+    assert_ne!(
+        render("running", 0, ""),
+        render("running", 40, ""),
+        "the sphere must mirror moving clouds"
+    );
+    assert_eq!(
+        render("frozen", 0, frozen),
+        render("frozen", 40, frozen),
+        "mirrored clouds moved while the world clock was stopped"
+    );
+}
+
+#[test]
 fn overhead_sun_haze_matches_cpu_and_gpu() {
     let tmp = TempDir::new("overhead_sun_haze");
     let mut bin = Vec::new();

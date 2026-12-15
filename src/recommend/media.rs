@@ -26,7 +26,9 @@ pub(super) fn choices(op: &str, j: &J) -> Option<(J, J)> {
         }
         "edit" => {
             quality["encoding_profile"] = st("quality");
-            speed["encoding_profile"] = st("legacy");
+            // Edit inputs may contain audio even without audio_tracks. The legacy
+            // profile also changes AAC settings, so leave that choice to the caller.
+            // Hardware H.264 below can still speed up a software encode.
             if j["codec"].s().ok() == Some("libx264") {
                 speed["codec"] = st("h264");
             }
@@ -79,4 +81,11 @@ fn preserves_requested_dimensions_and_explicit_solver_grids() {
         J::Null
     );
     assert!(choices("sound", &obj([("sample_rate", num(44100))])).is_none());
+}
+
+#[test]
+fn edit_speed_does_not_downgrade_muxed_audio() {
+    let (_, speed) = choices("edit", &obj([("codec", st("libx264"))])).unwrap();
+    assert_eq!(speed["codec"], st("h264"));
+    assert_eq!(speed["encoding_profile"], J::Null);
 }

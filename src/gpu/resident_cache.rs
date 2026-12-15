@@ -130,16 +130,10 @@ impl<V> ResidentGpuStore<V> {
         self.evictions += out.len() as u64;
         out
     }
-    /// Inserts `v` (`bytes` of GPU memory); returns values displaced (same key, or same path with
-    /// a different size/mtime).
+    /// Inserts `v` (`bytes` of GPU memory); returns the value displaced under the same key.
+    /// Entries of an older file version wait for `evict`: the shot being set up may use them.
     pub fn insert(&mut self, key: AssetKey, v: V, bytes: usize, now: Instant) -> Vec<V> {
-        let stale = self
-            .entries
-            .keys()
-            .filter(|k| k.path == key.path && k.variant == key.variant)
-            .cloned()
-            .collect();
-        let out = self.remove_all(stale);
+        let out = self.remove_all(vec![key.clone()]);
         self.bytes += bytes;
         self.entries.insert(
             key,
@@ -327,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn modified_file_changes_key_and_displaces_old_entry() {
+    fn modified_file_keeps_old_entry_until_evict() {
         let mut s = ResidentGpuStore::<u32>::default();
         let now = Instant::now();
         let p = temp_file(b"abc");
@@ -336,7 +330,10 @@ mod tests {
         std::fs::write(&p, b"abcdefgh").unwrap();
         let k2 = AssetKey::from_file(&p, 3).unwrap();
         assert_ne!(k1, k2);
-        assert_eq!(s.insert(k2.clone(), 2, 1, now), vec![1]);
+        // both versions can belong to the shot being set up
+        assert!(s.insert(k2.clone(), 2, 1, now).is_empty());
+        assert_eq!(s.get(&k1, now), Some(&1));
+        assert_eq!(s.evict(now, Duration::ZERO), vec![1]);
         assert!(s.get(&k1, now).is_none());
         assert_eq!(s.get(&k2, now), Some(&2));
     }

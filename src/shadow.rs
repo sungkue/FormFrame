@@ -1,4 +1,7 @@
-use crate::{material::Materials, math::V};
+use crate::{
+    material::{FrameMatMod, Materials},
+    math::V,
+};
 
 pub struct Shadow {
     axis: [V; 3],
@@ -55,11 +58,11 @@ impl Shadow {
         &mut self,
         verts: &[V],
         tris: &[[usize; 3]],
-        paint: Option<&Materials>,
+        paint: Option<(&Materials, &FrameMatMod)>,
         mid: usize,
     ) {
         let pts: Vec<_> = verts.iter().map(|&p| self.project(p)).collect();
-        let mask = paint.filter(|m| m.alpha_test(mid));
+        let mask = paint.filter(|(m, mm)| m.alpha_test_eval(mid, mm));
         for &tri in tris {
             let [a, b, c] = tri.map(|i| pts[i]);
             let e = b - a;
@@ -92,14 +95,17 @@ impl Shadow {
                 let dx = start as f64 + 0.5 - a.0;
                 let z = a.2 + dx * dz_dx + dy * dz_dy;
                 let row = &mut self.depth[y * self.size + start..y * self.size + end];
-                if let Some(m) = mask {
+                if let Some((m, mm)) = mask {
                     for (i, depth) in row.iter_mut().enumerate() {
                         let x = dx + i as f64;
-                        if m.opaque(
+                        if m.opaque_eval(
                             mid,
                             tri,
                             (x * f.1 - dy * f.0) / det,
                             (e.0 * dy - e.1 * x) / det,
+                            mm,
+                            [1.0; 4],
+                            true,
                         ) {
                             *depth = depth.max((z + i as f64 * dz_dx) as f32);
                         }
@@ -144,6 +150,11 @@ impl Shadow {
             lit += i32::from(a.2 + plane + bias >= self.depth[sy * self.size + sx] as f64);
         }
         lit as f64 / taps.len() as f64
+    }
+    /// Open fraction toward the key, ignoring `n`'s own surface: for rain, with the key straight up.
+    pub fn exposure(&self, p: V, n: V) -> f64 {
+        // Past the widest tap (1.42 + half a texel diagonal), so a wall's own top is no roof.
+        self.visibility(p + n * (self.texel * 2.2), self.axis[2])
     }
 }
 
@@ -200,7 +211,7 @@ impl PerspectiveShadow {
         &mut self,
         verts: &[V],
         tris: &[[usize; 3]],
-        paint: Option<&Materials>,
+        paint: Option<(&Materials, &FrameMatMod)>,
         mid: usize,
     ) {
         if verts.is_empty() || tris.is_empty() {
@@ -225,7 +236,7 @@ impl PerspectiveShadow {
             return;
         }
         let locals: Vec<[f64; 3]> = verts.iter().map(|&p| self.to_local(p)).collect();
-        let mask = paint.filter(|m| m.alpha_test(mid));
+        let mask = paint.filter(|(m, mm)| m.alpha_test_eval(mid, mm));
         let near = self.near;
         let size_f = self.size as f64;
         for &tri in tris {
@@ -322,7 +333,7 @@ impl PerspectiveShadow {
                     let dx = start as f64 + 0.5 - a.0;
                     let inv0 = a.2 + dx * dinv_dx + dy * dinv_dy;
                     let row = &mut self.depth[y * self.size + start..y * self.size + end];
-                    if let Some(m) = mask {
+                    if let Some((m, mm)) = mask {
                         let u0 = a.3 + dx * du_dx + dy * du_dy;
                         let v0 = a.4 + dx * dv_dx + dy * dv_dy;
                         for (i, depth) in row.iter_mut().enumerate() {
@@ -332,7 +343,7 @@ impl PerspectiveShadow {
                                 let w = 1. / inv_z;
                                 let u = (u0 + fi * du_dx) * w;
                                 let v = (v0 + fi * dv_dx) * w;
-                                if m.opaque(mid, tri, u, v) {
+                                if m.opaque_eval(mid, tri, u, v, mm, [1.0; 4], true) {
                                     *depth = depth.max(inv_z as f32);
                                 }
                             }
@@ -479,7 +490,7 @@ impl LocalShadow {
         &mut self,
         verts: &[V],
         tris: &[[usize; 3]],
-        paint: Option<&Materials>,
+        paint: Option<(&Materials, &FrameMatMod)>,
         mid: usize,
     ) {
         for face in self.faces_mut() {
@@ -545,6 +556,29 @@ mod tests {
         assert_eq!(map.visibility(V::default(), normal), 0.);
         assert_eq!(map.visibility(V(0.15, 0., 0.), normal), 1.);
         assert_eq!(map.visibility(V(0., 0., 3.), normal), 1.);
+    }
+
+    #[test]
+    fn rain_exposure_is_blocked_by_a_roof_but_not_by_the_wall_itself() {
+        let region: [V; 8] = std::array::from_fn(|i| {
+            V(
+                if i & 1 == 0 { -4. } else { 4. },
+                if i & 2 == 0 { 0. } else { 4. },
+                if i & 4 == 0 { -4. } else { 4. },
+            )
+        });
+        let mut map = Shadow::new(256, V::Y, region.into_iter(), region);
+        let quad = [[0, 1, 2], [0, 2, 3]];
+        // Roof at y = 3 over x in -3..-1, and a 0.5 m thick wall top at y = 2 over x in 1..1.5.
+        for (x0, x1, y) in [(-3., -1., 3.), (1., 1.5, 2.)] {
+            let verts = [V(x0, y, -2.), V(x1, y, -2.), V(x1, y, 2.), V(x0, y, 2.)];
+            map.caster(&verts, &quad, None, 0);
+        }
+        assert_eq!(map.exposure(V(-2., 0., 0.), V::Y), 0.);
+        assert_eq!(map.exposure(V(-2., 3., 0.), V::Y), 1.);
+        assert_eq!(map.exposure(V(0., 0., 0.), V::Y), 1.);
+        assert_eq!(map.exposure(V(1.5, 1., 0.), V(1., 0., 0.)), 1.);
+        assert_eq!(map.exposure(V(-2., 3., 0.), -V::Y), 0.);
     }
 
     #[test]

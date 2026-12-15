@@ -576,6 +576,9 @@ vec3 shade_surface(
     float rough_a = r_clamp * r_clamp;
 
     vec3 local_rgb = vec3(0.0);
+#ifdef FF_PLANAR_RECEIVER
+    vec3 local_diff = vec3(0.0); // substrate share of local_rgb, for the wet film
+#endif
     for (int li = 0; li < u_num_local; li++) {
         vec3 lpos = u_ll_pos_range[li].xyz;
         float lrange = u_ll_pos_range[li].w;
@@ -664,6 +667,9 @@ vec3 shade_surface(
         float fh = eh * eh * eh * eh * eh;
         vec3 f_loc = f0 + (1.0 - f0) * fh;
         local_rgb += lvis * radiance * (nll * (surf_base * (1.0 - surf_metal) * (1.0 - f_loc) + surf_sheen * grazing) + nl_spec * f_loc * spec);
+#ifdef FF_PLANAR_RECEIVER
+        local_diff += lvis * radiance * (nll * surf_base * (1.0 - surf_metal) * (1.0 - f_loc));
+#endif
     }
 
     bool npr_active = npr_ramp_mode != 0 || npr_rim_str > 0.0 || npr_sss_wrap > 0.0;
@@ -676,27 +682,47 @@ vec3 shade_surface(
     if (!npr_active) {
         vec3 fres = f0 + (1.0 - f0) * grazing;
         vec3 direct = visibility * nl * (u_lights_intensity[0] / 1.6) * u_lights_color[0];
-        vec3 dir_spec = fres * (direct * d_ggx / (4.0 * max(nv + nl - nv * nl, 0.03)));
+        // The key reflects off the half-vector facet, so its Fresnel angle is V.H, not N.V.
+        float kh = 1.0 - clamp(dot(eye, h), 0.0, 1.0);
+        vec3 key_fres = f0 + (1.0 - f0) * (kh * kh * kh * kh * kh);
+        vec3 dir_spec = key_fres * (direct * d_ggx / (4.0 * max(nv + nl - nv * nl, 0.03)));
         vec3 env_fres = fres;
-        if (u_hdri_gain >= 0.0) {
+        float split_w = 1.0;
+        if (u_hdri_gain < 0.0) {
+            // Studio env: only rough dielectrics take the fit. It starts where the glass
+            // neutralisation in the mesh shader ends (0.35), since that assumes Schlick.
+            split_w = smoothstep(0.35, 0.6, surf_rough) * (1.0 - surf_metal);
+#ifdef FF_PLANAR_RECEIVER
+            split_w *= 1.0 - ff_planar_weight;
+#endif
+        }
+        if (split_w > 0.0) {
             // Karis' analytic split-sum GGX fit. Schlick alone makes even
             // rough dielectrics reflect the full panorama at grazing angles.
             float smoothness = 1.0 - surf_rough;
             float a = smoothness * min(smoothness * smoothness, exp2(-9.28 * nv));
             float bias = 1.04 * (a + 0.0425 - 0.0275 * surf_rough);
-            env_fres = max(vec3(0.0), f0 * (1.04 - 0.572 * surf_rough - bias)
+            vec3 split_fres = max(vec3(0.0), f0 * (1.04 - 0.572 * surf_rough - bias)
                 + (bias + 0.022 * surf_rough - 0.04));
+            env_fres = split_w < 1.0 ? mix(fres, split_fres, split_w) : split_fres;
         }
         vec3 ind_spec = env_fres * (env_col * surf_ao);
 #ifdef FF_PLANAR_RECEIVER
+        float film_refl = 0.0; // share the water film reflects; the substrate only receives the rest
         if (ff_planar_weight > 0.0 && u_planar_stretch > 0.0) {
             // Replace only the mirror's Fresnel term with a thin wet film's.
             // Use the horizontal plane normal so grain cannot flicker in the highlight.
+            // Water F0 with roughness-limited Schlick (Lagarde): a film over rough grit
+            // loses most of its grazing mirror, smooth pools keep the full rise.
             float g = 1.0 - clamp(eye.y, 0.0, 1.0);
-            float film_fres = 0.085 + 0.85 * g * g * g * g;
+            float g2 = g * g;
+            float film_fres = 0.02 + (max(1.0 - surf_rough, 0.02) - 0.02) * (g2 * g2 * g);
             float film = min(u_planar_stretch, 1.0) * (1.0 - surf_metal);
             ind_spec += (film_fres - env_fres) * film_radiance * (surf_ao * film);
+            film_refl = film_fres;
         }
+        // Below stretch 1 the mirror keeps part of the plain Fresnel term, which also blocks the substrate.
+        film_refl = mix(env_fres.g, film_refl, min(u_planar_stretch, 1.0)) * (1.0 - surf_metal) * ff_planar_weight;
 #endif
         if (glint_cap > 0.0) {
             float hs = max(dir_spec.r, max(dir_spec.g, dir_spec.b));
@@ -705,7 +731,8 @@ vec3 shade_surface(
             dir_spec *= knee * mix(0.30, 1.0, nv_s);
             ind_spec *= mix(0.45, 1.0, nv_s);
         }
-        vec3 lit = surf_base * (1.0 - surf_metal) * (ambient_light + direct * 1.6 + fill)
+        vec3 diffuse = surf_base * (1.0 - surf_metal) * (ambient_light + direct * 1.6 + fill);
+        vec3 lit = diffuse
             + dir_spec + ind_spec
             + surf_sheen * grazing * (ambient_light + direct)
             + local_rgb
@@ -713,7 +740,10 @@ vec3 shade_surface(
 #ifdef FF_PLANAR_RECEIVER
         if (u_wet_film != 0 && ff_planar_weight > 0.0) {
             float wet = (1.0 - smoothstep(0.1125 * u_planar.z, u_planar.z, surf_rough)) * (1.0 - surf_metal);
-            lit -= (lit - ind_spec) * (0.58 * wet * min(u_planar.y, 1.0));
+            // The film absorbs light scattered by the substrate, not specular, sheen or emission.
+            // Energy conservation: light the film reflects never reaches the substrate.
+            float transmit = (1.0 - 0.58 * wet * min(u_planar.y, 1.0)) * (1.0 - film_refl);
+            lit -= (diffuse + local_diff) * (1.0 - transmit);
         }
 #endif
         return lit;
@@ -830,13 +860,14 @@ void main() {{
             float el = asin(clamp(rd.y, -1.0, 1.0));
             float su = az / 6.28318530718 + 0.5;
             float sv = clamp((el - u_sky_min_el) / (1.57079632679 - u_sky_min_el), 0.0, 1.0);
-            vec2 texel = vec2(su * 1024.0, sv * 512.0) - 0.5;
+            ivec2 size = textureSize(u_vol_sky_tex, 0);
+            vec2 texel = vec2(su, sv) * vec2(size) - 0.5;
             ivec2 p = ivec2(floor(texel));
             vec2 f = fract(texel);
-            int x0 = (p.x + 1024) % 1024;
-            int x1 = (p.x + 1025) % 1024;
-            int y0 = clamp(p.y, 0, 511);
-            int y1 = clamp(p.y + 1, 0, 511);
+            int x0 = (p.x + size.x) % size.x;
+            int x1 = (x0 + 1) % size.x;
+            int y0 = clamp(p.y, 0, size.y - 1);
+            int y1 = clamp(p.y + 1, 0, size.y - 1);
             vec3 a = mix(texelFetch(u_vol_sky_tex, ivec2(x0, y0), 0).rgb, texelFetch(u_vol_sky_tex, ivec2(x1, y0), 0).rgb, f.x);
             vec3 b = mix(texelFetch(u_vol_sky_tex, ivec2(x0, y1), 0).rgb, texelFetch(u_vol_sky_tex, ivec2(x1, y1), 0).rgb, f.x);
             bg = vec4(mix(a, b, f.y), 0.0);
@@ -1028,7 +1059,7 @@ void main() {
         vec3 crown_c = (inst_m * vec4(u_crown_ext.xyz, 1.0)).xyz;
         float s_max = max(length(a_inst_c0.xyz), max(length(a_inst_c1.xyz), length(a_inst_c2.xyz)));
         float crown_r = max(u_crown_ext.w * s_max, 0.05);
-        v_crown_info = vec4(clamp((wp - crown_c) / crown_r, vec3(-1.0), vec3(1.0)), 1.0);
+        v_crown_info = vec4(clamp((wp - crown_c) / crown_r, vec3(-1.0), vec3(1.0)), 1.0 + a_inst_tint.a);
     } else {
         v_crown_info = vec4(0.0);
     }
@@ -1064,6 +1095,7 @@ void main() {
 "#;
 
 pub(crate) fn mesh_fs() -> String {
+    let rain_source = include_str!("pipeline/rain.glsl");
     format!(
         r#"#version 330 core
 #define FF_PLANAR_RECEIVER
@@ -1094,6 +1126,8 @@ layout(location = 5) out vec4 out_rt5;
 {GLSL_LIGHTING}
 
 uniform int u_flat_shading;
+uniform int u_cine_specular;
+uniform bool u_is_timber; // wood grain runs along the normal map's U axis
 uniform int u_is_emitter;
 uniform int u_is_blend;
 uniform float u_alpha_cut;
@@ -1129,7 +1163,8 @@ uniform sampler2D u_back_tex;
 uniform vec4 u_alpha_bands; // (b0, b1, b2, enabled > 0.5)
 
 // Procedural override uniforms
-uniform int u_proc_shader; // -1 = none, 0..=11 = procedural
+uniform int u_proc_shader; // -1 = none, 0..=16 = procedural
+uniform int u_crown_leaf; // 1 = leaf mesh of a crown_shadow instance group, 0 = everything else
 uniform vec4 u_proc_color; // rgb + has_color(w > 0.5)
 uniform vec4 u_proc_sec_color; // rgb + has_sec(w > 0.5)
 uniform vec4 u_proc_emit; // rgb + has_emit(w > 0.5)
@@ -1158,10 +1193,12 @@ vec3 srgb_dec(vec3 c) {{
     return vec3(srgb_dec1(c.r), srgb_dec1(c.g), srgb_dec1(c.b));
 }}
 
+uniform float u_rain_time;
+{rain_source}
 vec4 eval_proc(
     int sh, vec3 q_in, vec3 world_p, vec3 wn, vec3 base_color,
     float base_rough, float base_metal, float strength, float scale, float wear, float wetness,
-    float dado_height, bool has_sec, vec3 sec_color, out float out_rough, out float out_metal,
+    float dado_height, bool has_sec, vec3 sec_color, vec3 eye_dir, out float out_rough, out float out_metal,
     out int has_new_metal, out vec3 out_emit, out int has_new_emit, out vec3 out_wn
 ) {{
     out_rough = base_rough;
@@ -1170,6 +1207,55 @@ vec4 eval_proc(
     out_emit = vec3(0.0);
     has_new_emit = 0;
     out_wn = wn;
+    if (sh == 17) {{
+        float h = q_in.y;
+        float cloud = ff_noise(vec3(q_in.x*2.3,h*0.6,q_in.z*2.3));
+        float streak = ff_noise(vec3(q_in.x*9.0,h*1.5,q_in.z*9.0));
+        // wear carries the substrate porosity: pores drink the water first, only the excess stands as a film.
+        vec3 gn = v_world_norm*inversesqrt(max(dot(v_world_norm,v_world_norm),1e-12));
+        vec3 offset = gn * min(0.18, 1.5/max(min(u_rain_scale.x,u_rain_scale.y),0.001));
+        float expo = ff_exposure(v_world_pos + offset);
+        float water = clamp(expo*wetness*((0.28+0.72*smoothstep(-0.35,0.85,wn.y))*(0.60+0.40*cloud)),0.0,1.0);
+        float soak = wear*smoothstep(0.0,0.6,water);
+        float edge = 0.05+0.65*wear;
+        float film = smoothstep(edge,edge+0.5,water*(0.70+0.60*streak));
+        // Paths follow the interpolated normal: normal-map detail would shred them.
+        vec3 px = fwidth(world_p);
+        // The planar mirror needs its authored smooth film; everything else stays satin to matte.
+        bool receiver = u_planar_pass == 2 && gn.y > 0.98 && abs(v_world_pos.y-u_planar.x) <= u_planar.w;
+        float film_rough = receiver ? 0.12 : mix(0.16,0.62,wear);
+        if (!receiver) film *= mix(0.35,1.0,smoothstep(0.35,0.70,streak));
+        // shortcut: one projection axis, so rivulets fade where a face turns 45 degrees; blend both axes if the gap shows.
+        float flow = (1.0 - 0.85 * smoothstep(0.75,1.0,wear)) * expo*smoothstep(0.0,0.3,wetness)*smoothstep(0.2,0.6,sqrt(max(1.0-gn.y*gn.y,0.0)))
+            *smoothstep(-0.5,-0.1,gn.y)*smoothstep(0.0,0.15,abs(abs(gn.x)-abs(gn.z)));
+        float wick = 0.0;
+        if (flow > 0.001) {{
+            bool fx = abs(gn.x) > abs(gn.z);
+            float cell = (fx ? world_p.z : world_p.x)/0.09;
+            float lane = floor(cell);
+            // Falls downhill on slopes as well as walls.
+            float s = world_p.y-(fx ? world_p.x*sign(gn.x) : world_p.z*sign(gn.z));
+            float id = ff_hash_u(uint(int(lane)),fx ? 1u : 0u,23u);
+            // The path never moves; only the surges fed into it do, at one speed per path.
+            float bend = ff_noise(vec3(s*3.0,lane,fx ? 5.0 : 9.0));
+            float surge = smoothstep(0.42,0.72,ff_noise(vec3((s+u_rain_time*mix(0.14,0.32,id))*3.6,lane,fx ? 13.0 : 17.0)));
+            float w = mix(0.0015,0.004,surge);
+            // Widen to the pixel and dim by the same ratio, so distant rivulets fade instead of shimmering.
+            float we = max(w,0.75*(fx ? px.z : px.x));
+            float lateral = (cell-lane-0.5-(bend-0.5)*0.48)*0.09;
+            float r = lateral/we;
+            // Water wicks sideways into the pores. The stain is wider than the reflecting core.
+            float band = mix(0.006,0.021,wetness);
+            float footprint = max(band,we);
+            wick = flow*smoothstep(0.18,0.45,id)*surge*(band/footprint)
+                * (1.0-smoothstep(0.0,footprint,abs(lateral)));
+            flow *= smoothstep(0.3,0.5,id)*(w/we)*max(1.0-r*r,0.0)*mix(0.3,1.0,surge);
+            out_wn = normalize(wn+(fx ? vec3(0.0,0.0,1.0) : vec3(1.0,0.0,0.0))*(0.5*r*flow));
+        }}
+        float damp_rough = base_rough*(1.0-0.15*soak);
+        out_rough = mix(damp_rough,min(damp_rough,film_rough-0.1*flow),max(film,0.85*flow));
+        return vec4(base_color*(1.0-(0.40*soak+wear*(0.14*flow+0.32*wick))*(1.0-base_metal)),1.0);
+    }}
     if (sh <= 0 || sh == 4 || sh == 5) {{
         return vec4(base_color, 1.0);
     }}
@@ -1182,6 +1268,10 @@ vec4 eval_proc(
     vec3 b_ax = cross(wn, t_ax);
     vec3 ax0 = (an.y >= an.x && an.y >= an.z) ? vec3(1.0, 0.0, 0.0) : (an.x > an.z ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0));
     vec3 ax1 = (an.y >= an.x && an.y >= an.z) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    if (sh == 16 && an.y < 0.999) {{
+        ax1 = normalize(vec3(0,1,0) - orig_n * orig_n.y);
+        ax0 = cross(ax1, orig_n);
+    }}
     float u = dot(q, ax0);
     float v = dot(q, ax1);
     bool need_bump = strength > 0.0;
@@ -1195,11 +1285,16 @@ vec4 eval_proc(
         float up = u / 1.3 + 0.5 * mod(row, 2.0);
         float joint = clamp(min(abs(up - round(up)) * 1.3, abs(v / 0.18 - round(v / 0.18)) * 0.18) / 0.004, 0.0, 1.0);
         vec4 gg = ff_fbm_grad(vec3(up * 2.2, v * 45.0 + row * 13.0, q.y * 2.0));
-        float tone = (0.78 + gg.x * 0.42) * (0.58 + 0.42 * joint);
+        float plank = ff_noise(vec3(floor(up) * 1.618 + 0.37, row * 2.414 + 0.61, 0.5));
+        vec3 pore_arg = vec3(up * 9.0, v * 60.0, q.y * 9.0);
+        vec4 pg = need_bump ? ff_noise_grad(pore_arg) : vec4(ff_noise(pore_arg), 0.0, 0.0, 0.0);
+        float pore_k = smoothstep(0.58, 0.86, pg.x);
+        float tone = (0.78 + gg.x * 0.42) * (0.58 + 0.42 * joint) * (0.90 + 0.20 * plank) * (1.0 - 0.12 * pore_k);
         rgb = base_color * tone;
-        out_rough = clamp(base_rough + (1.0 - tone) * 0.28, 0.02, 1.0);
+        out_rough = clamp(base_rough + (1.0 - tone) * 0.28 + (plank - 0.5) * 0.10 + 0.10 * pore_k, 0.02, 1.0);
         if (need_bump) {{
-            vec3 dh_g = ax0 * (gg.y * 2.2 / 1.3) + ax1 * (gg.z * 45.0) + vec3(0.0, 1.0, 0.0) * (gg.w * 2.0);
+            vec3 dh_g = ax0 * (gg.y * 2.2 / 1.3) + ax1 * (gg.z * 45.0) + vec3(0.0, 1.0, 0.0) * (gg.w * 2.0)
+                - (ax0 * (pg.y * 9.0 / 1.3) + ax1 * (pg.z * 60.0) + vec3(0.0, pg.w * 9.0, 0.0)) * (smoothstep_deriv_ff(0.58, 0.86, pg.x) * 0.2);
             vec3 qt = q + t_ax * eps;
             float rt = floor(dot(qt, ax1) / 0.18);
             float upt = dot(qt, ax0) / 1.3 + 0.5 * mod(rt, 2.0);
@@ -1227,8 +1322,9 @@ vec4 eval_proc(
         if (need_bump) {{
             dh_dq = (ax0 * (k * cos(u * k) * (1.0 + wfv)) + ax1 * (k * cos(v * k) * (1.0 + wv))) * 0.0009;
         }}
-    }} else if (sh == 6 || sh == 7) {{
-        // Concrete / WetConcrete
+    }} else if (sh == 6 || sh == 7 || sh == 15) {{
+        // Concrete / WetConcrete / WetAsphalt (no slab joints)
+        bool joints = sh != 15;
         vec3 cw = q + ff_warp(q * 0.75) * 0.38;
         float blotch = ff_fbm5(cw * 0.85 + vec3(1.3, 0.7, -2.1));
         vec4 mg = need_bump ? ff_fbm_grad(q * 3.4 + vec3(-2.3, 1.1, 0.9)) : vec4(ff_fbm(q * 3.4 + vec3(-2.3, 1.1, 0.9)), 0.0, 0.0, 0.0);
@@ -1238,10 +1334,28 @@ vec4 eval_proc(
         float crack = smoothstep(0.75, 0.94, crg.x);
         float ju = abs(u / 1.8 - round(u / 1.8)) * 1.8;
         float jv = abs(v / 2.2 - round(v / 2.2)) * 2.2;
-        float seam = clamp(min(ju, jv) / 0.006, 0.0, 1.0);
-        float mold_mask = smoothstep(0.42, 0.76, blotch);
-        float dry_tone = (0.78 + 0.22 * blotch + 0.14 * mg.x + 0.08 * sg.x + 0.04 * grg.x)
-            * (1.0 - wear * 0.44 * mold_mask) * (1.0 - wear * 0.42 * crack) * (0.64 + 0.36 * seam);
+        float seam = joints ? clamp(min(ju, jv) / 0.006, 0.0, 1.0) : 1.0;
+        // Asphalt (mirrors CPU): fine stones in a dark binder, oxidised and resealed patches.
+        bool asphalt = !joints;
+        float micro = asphalt ? clamp(2.0 / scale, 0.35, 1.0) : 1.0;
+        float stones = 0.0;
+        vec3 stones_g = vec3(0.0);
+        float reseal = 0.0;
+        if (asphalt) {{
+            vec3 agg_arg = q * 44.0 + vec3(3.7, -0.4, 1.6);
+            vec4 ag = need_bump ? ff_noise_grad(agg_arg) : vec4(ff_noise(agg_arg), 0.0, 0.0, 0.0);
+            float sf = ag.x * 0.7 + sg.x * 0.3;
+            stones = smoothstep(0.56, 0.78, sf);
+            stones_g = (ag.yzw * (44.0 * 0.7) + sg.yzw * (28.0 * 0.3)) * smoothstep_deriv_ff(0.56, 0.78, sf);
+            reseal = smoothstep(0.64, 0.70, ff_noise(q * 0.45 + vec3(-4.2, 0.8, 2.9)));
+        }}
+        float oxid = smoothstep(0.40, 0.80, blotch);
+        float mold_mask = asphalt ? 0.0 : smoothstep(0.42, 0.76, blotch);
+        float dry_tone = asphalt
+            ? (0.74 + 0.12 * mg.x + 0.05 * grg.x + 0.22 * stones) * (1.0 + wear * 0.16 * oxid)
+                * (1.0 - 0.16 * reseal) * (1.0 - wear * 0.30 * crack)
+            : (0.78 + 0.22 * blotch + 0.14 * mg.x + 0.08 * sg.x + 0.04 * grg.x)
+                * (1.0 - wear * 0.44 * mold_mask) * (1.0 - wear * 0.42 * crack) * (0.64 + 0.36 * seam);
         float y_w = q.y / scale;
         if (sh == 6) {{
             if (is_horiz) {{
@@ -1260,38 +1374,50 @@ vec4 eval_proc(
             base_color.g * dry_tone * (1.0 - wear * 0.04 * mold_mask),
             base_color.b * dry_tone * (1.0 - wear * 0.12 * mold_mask)
         );
-        out_rough = clamp(base_rough + (0.60 - blotch) * 0.14 + 0.08 * crack, 0.10, 0.98);
-        float base_h = 0.0018 * sg.x + 0.0007 * grg.x + 0.0014 * mg.x - 0.0042 * crack + 0.0020 * seam;
+        out_rough = clamp(asphalt
+            ? base_rough + wear * 0.08 * oxid - 0.06 * reseal - 0.06 * micro * stones + 0.06 * crack
+            : base_rough + (0.60 - blotch) * 0.14 + 0.08 * crack, 0.10, 0.98);
+        float base_h = 0.0018 * sg.x + 0.0007 * micro * grg.x + 0.0014 * mg.x - 0.0042 * crack + 0.0020 * seam
+            + 0.0016 * micro * stones;
         if (need_bump) {{
             vec3 qt = q + t_ax * eps;
             float jut = abs(dot(qt, ax0) / 1.8 - round(dot(qt, ax0) / 1.8)) * 1.8;
             float jvt = abs(dot(qt, ax1) / 2.2 - round(dot(qt, ax1) / 2.2)) * 2.2;
-            float st = clamp(min(jut, jvt) / 0.006, 0.0, 1.0);
+            float st = joints ? clamp(min(jut, jvt) / 0.006, 0.0, 1.0) : 1.0;
             vec3 qb = q + b_ax * eps;
             float jub = abs(dot(qb, ax0) / 1.8 - round(dot(qb, ax0) / 1.8)) * 1.8;
             float jvb = abs(dot(qb, ax1) / 2.2 - round(dot(qb, ax1) / 2.2)) * 2.2;
-            float sb = clamp(min(jub, jvb) / 0.006, 0.0, 1.0);
+            float sb = joints ? clamp(min(jub, jvb) / 0.006, 0.0, 1.0) : 1.0;
             vec3 cg = crg.yzw * (smoothstep_deriv_ff(0.75, 0.94, crg.x) * 1.75);
-            dh_dq = sg.yzw * (0.0018 * 28.0) + grg.yzw * (0.0007 * 64.0) + mg.yzw * (0.0014 * 3.4)
-                - cg * 0.0042 + (t_ax * ((st - seam) / eps) + b_ax * ((sb - seam) / eps)) * 0.0020;
+            dh_dq = sg.yzw * (0.0018 * 28.0) + grg.yzw * (0.0007 * 64.0 * micro) + mg.yzw * (0.0014 * 3.4)
+                - cg * 0.0042 + (t_ax * ((st - seam) / eps) + b_ax * ((sb - seam) / eps)) * 0.0020
+                + stones_g * (0.0016 * micro);
         }}
-        if (sh == 7) {{
+        if (sh != 6) {{
             vec3 pw = q + ff_warp(q * 0.62) * 0.42;
             vec3 pf_arg = vec3(pw.x * 0.50 + 2.4, pw.y * 0.28, pw.z * 0.58 - 1.3);
             vec4 pfg = need_bump ? ff_fbm5_grad(pf_arg) : vec4(ff_fbm5(pf_arg), 0.0, 0.0, 0.0);
-            float th = 0.61 - wetness * 0.35;
-            float wet_core = smoothstep(th, th + 0.22, pfg.x);
+            vec3 edge_arg = q * 11.0 + vec3(0.7, -1.9, 3.3);
+            vec3 region_arg = q * 0.17 + vec3(5.1, -2.7, 1.9);
+            vec4 eg = need_bump ? ff_noise_grad(edge_arg) : vec4(ff_noise(edge_arg), 0.0, 0.0, 0.0);
+            vec4 rgn = need_bump ? ff_noise_grad(region_arg) : vec4(ff_noise(region_arg), 0.0, 0.0, 0.0);
+            // Asphalt: pools gather in the mottle lows, sparser, only on flat ground.
+            float sink = asphalt ? 0.14 : 0.0;
+            pfg.x += (eg.x - 0.5) * 0.10 - (rgn.x - 0.5) * 0.16 + (0.5 - mg.x) * sink;
+            float th = asphalt ? 0.70 - wetness * 0.32 : 0.61 - wetness * 0.35;
+            float pool_k = (asphalt && !is_horiz) ? 0.0 : 1.0;
+            float wet_core = pool_k * smoothstep(th, th + 0.22, pfg.x);
             float damp_film = smoothstep(th - 0.22, th + 0.12, pfg.x);
             float wet_rim = damp_film * (1.0 - wet_core);
-            float gutter = smoothstep(0.86, 1.24, abs(world_p.x));
-            float trk = 1.0 - wear * 0.18 * (1.0 - smoothstep(0.0, 0.85, abs(world_p.x)));
-            float wd = (1.0 - 0.30 * wet_core - 0.16 * damp_film - 0.10 * wet_rim - 0.18 * gutter) * trk;
-            rgb = vec3(rgb.r * wd, rgb.g * wd * (1.0 - 0.04 * gutter), rgb.b * wd * (1.0 - 0.08 * gutter));
-            float dr = clamp(out_rough + (0.34 - out_rough) * damp_film + (0.5 - mg.x) * 0.10, 0.18, 0.94);
-            out_rough = dr + (0.045 - dr) * wet_core;
+            // Wet asphalt darkens deeply but its shoulder stays diffuse (no glossy bands).
+            vec4 wk = asphalt ? vec4(0.26, 0.34, 0.46, 0.05 + 0.05 * eg.x) : vec4(0.30, 0.16, 0.34, 0.045);
+            rgb *= 1.0 - wk.x * wet_core - wk.y * damp_film - 0.10 * wet_rim;
+            float dr = clamp(out_rough + (wk.z - out_rough) * damp_film + (0.5 - mg.x) * 0.10 + (sg.x - 0.5) * 0.12, 0.18, 0.94);
+            out_rough = dr + (wk.w - dr) * wet_core;
             if (need_bump) {{
-                vec3 pfg_s = vec3(pfg.y * 0.50, pfg.z * 0.28, pfg.w * 0.58);
-                vec3 wcg = pfg_s * smoothstep_deriv_ff(th, th + 0.22, pfg.x);
+                vec3 pfg_s = vec3(pfg.y * 0.50, pfg.z * 0.28, pfg.w * 0.58) + eg.yzw * (11.0 * 0.10) - rgn.yzw * (0.17 * 0.16)
+                    - mg.yzw * (3.4 * sink);
+                vec3 wcg = pfg_s * (pool_k * smoothstep_deriv_ff(th, th + 0.22, pfg.x));
                 vec3 dfg = pfg_s * smoothstep_deriv_ff(th - 0.22, th + 0.12, pfg.x);
                 vec3 wrg = dfg * (1.0 - wet_core) - wcg * damp_film;
                 float a = 1.0 - 0.84 * wet_core;
@@ -1308,8 +1434,10 @@ vec4 eval_proc(
         vec4 stg = need_bump ? ff_fbm5_grad(st_arg) : vec4(ff_fbm5(st_arg), 0.0, 0.0, 0.0);
         float sb = ff_noise(vec3(u * 4.8 + sw.x * 1.2, q.y * 0.24, v * 0.25));
         float sf = ff_noise(vec3(u * 14.0 + sw.x * 1.8, q.y * 0.40, v * 0.4));
-        vec4 fng = need_bump ? ff_noise_grad(q * 38.0) : vec4(0.0);
-        vec4 grg = need_bump ? ff_noise_grad(q * 92.0) : vec4(0.0);
+        vec4 fng = need_bump ? ff_noise_grad(q * 38.0) : vec4(ff_noise(q * 38.0), 0.0, 0.0, 0.0);
+        vec4 grg = need_bump ? ff_noise_grad(q * 92.0) : vec4(ff_noise(q * 92.0), 0.0, 0.0, 0.0);
+        float pore = smoothstep(0.60, 0.82, grg.x);
+        float rgate = smoothstep(0.35, 0.70, ff_noise(vec3(u * 1.9 + 5.3, q.y * 0.12, v * 0.2)));
         vec4 crg = need_bump ? ff_ridged_fbm_grad(q * 2.2 + vec3(2.1, -0.7, 1.3)) : vec4(ff_ridged_fbm(q * 2.2 + vec3(2.1, -0.7, 1.3)), 0.0, 0.0, 0.0);
         float crack = smoothstep(0.77, 0.95, crg.x);
         vec3 pw = q + ff_warp(q * 0.95) * 0.28;
@@ -1317,50 +1445,60 @@ vec4 eval_proc(
         vec4 mpg = need_bump ? ff_fbm5_grad(mp_arg) : vec4(ff_fbm5(mp_arg), 0.0, 0.0, 0.0);
         vec4 frg = need_bump ? ff_ridged_fbm_grad(q * 3.6 + vec3(-1.2, 0.9, 2.1)) : vec4(ff_ridged_fbm(q * 3.6 + vec3(-1.2, 0.9, 2.1)), 0.0, 0.0, 0.0);
         vec4 ctg = need_bump ? ff_noise_grad(q * 36.0) : vec4(ff_noise(q * 36.0), 0.0, 0.0, 0.0);
-        float flake = mpg.x + (frg.x - 0.5) * 0.30 + (ctg.x - 0.5) * 0.14;
+        float flake = mpg.x + (frg.x - 0.5) * 0.30 + (ctg.x - 0.5) * 0.14 + (fng.x - 0.5) * 0.06;
         bool is_dado = has_sec && y_w < dado_height + (mpg.x - 0.5) * 0.035;
         float damp_z = (1.0 - smoothstep(0.0, 0.42, max(y_w, 0.0))) * 0.16
             + (1.0 - smoothstep(0.0, 0.13, abs(y_w - dado_height))) * 0.13
             + smoothstep(2.35, 2.75, y_w) * 0.12;
-        float cut = clamp(0.83 - wear * 0.13 - damp_z, 0.55, 0.90);
-        float peel = smoothstep(cut, cut + 0.022, flake);
+        // Damp only accelerates existing wear; broad stain noise breaks the damp bands horizontally.
+        float damp_v = 0.5 + stg.x;
+        float cut = clamp(1.20 - wear * (0.50 + damp_z * damp_v), 0.55, 1.20);
+        float peel = smoothstep(cut, cut + 0.030, flake);
         float lip_lo = smoothstep(cut - 0.024, cut, flake);
         float lip = lip_lo * (1.0 - peel);
         float undercut = smoothstep(cut, cut + 0.032, flake) * (1.0 - smoothstep(cut + 0.032, cut + 0.068, flake));
         vec3 paint_rgb = is_dado ? sec_color : base_color;
-        float r_damp = 1.0 - wear * 0.32 * (1.0 - smoothstep(0.0, 0.35, max(y_w, 0.0)));
-        float c_soot = 1.0 - wear * 0.24 * smoothstep(2.38, 2.76, y_w);
-        float stain_k = wear * smoothstep(0.46, 0.80, stg.x);
+        // Capillary rise stops at an uneven evaporation front with a faint salt tide line.
+        float damp_h = 0.20 + 0.22 * mpg.x + 0.06 * fng.x;
+        float r_damp = 1.0 - wear * (0.26 * (1.0 - smoothstep(damp_h * 0.55, damp_h, max(y_w, 0.0)))
+            + 0.05 * (1.0 - smoothstep(0.0, 0.05, abs(y_w - damp_h))));
+        float c_soot = 1.0 - wear * 0.22 * smoothstep(2.38, 2.76, y_w + (stg.x - 0.5) * 0.30);
+        // Blend broad, mid and fine scales so grime breaks up instead of forming large blotches.
+        float dirt_sig = stg.x * 0.58 + mpg.x * 0.27 + fng.x * 0.15;
+        float stain_k = wear * smoothstep(0.47, 0.72, dirt_sig) * (0.78 + 0.22 * grg.x) * 0.75;
         float drip = (1.0 - wear * (0.20 * smoothstep(0.46, 0.84, sb) + 0.14 * smoothstep(0.48, 0.86, sf))
-            * (0.65 + 0.35 * (1.0 - smoothstep(0.0, 1.4, max(y_w - 0.5, 0.0))))) * r_damp * c_soot;
+            * (0.35 + 0.65 * rgate) * (0.65 + 0.35 * (1.0 - smoothstep(0.0, 1.4, max(y_w - 0.5, 0.0))))) * r_damp * c_soot;
         float cr_dark = 1.0 - wear * 0.30 * crack;
         vec3 exposed = is_dado ? vec3(0.18, 0.19, 0.17) : vec3(0.24, 0.23, 0.20);
         float m_grit = 0.72 + 0.26 * ff_fbm(q * 8.5) + 0.14 * ff_noise(q * 52.0);
-        vec3 coated = paint_rgb * (0.86 + 0.16 * stg.x) * (1.0 - stain_k * (1.0 - vec3(0.82, 0.80, 0.64)) * 0.75) * drip * cr_dark
-            + 0.04 * lip * max(paint_rgb, vec3(0.15));
-        vec3 under = exposed * m_grit * cr_dark * r_damp * (1.0 - 0.34 * undercut);
+        vec3 coated = paint_rgb * (0.86 + 0.16 * stg.x) * (0.96 + 0.08 * fng.x) * (1.0 - stain_k * (1.0 - vec3(0.82, 0.80, 0.64)) * 0.75) * drip * cr_dark * (1.0 - 0.07 * pore)
+            + 0.02 * lip * max(paint_rgb, vec3(0.15));
+        vec3 under = mix(exposed, paint_rgb * 0.75, 0.35) * m_grit * cr_dark * r_damp * (1.0 - 0.34 * undercut) * (1.0 - 0.10 * pore);
         rgb = clamp(mix(coated, under, peel), 0.0, 1.0);
         if (u_proc_color.w > 0.5) rgb = mix(rgb, base_color, 0.15);
         float coat_r = is_dado ? clamp(base_rough * 0.66, 0.28, 0.88) : base_rough;
-        out_rough = clamp(coat_r + (0.94 - coat_r) * peel + 0.12 * (1.0 - drip) + 0.08 * crack, 0.05, 1.0);
+        out_rough = clamp(coat_r + (0.94 - coat_r) * peel + 0.12 * (1.0 - drip) + 0.08 * crack + (fng.x - 0.5) * 0.10
+            + (stg.x - 0.5) * 0.10 + (mpg.x - 0.5) * 0.06 + 0.05 * pore + 0.06 * stain_k, 0.05, 1.0);
         if (need_bump) {{
             vec3 stg_v = vec3(stg.y * 1.15, stg.z * 0.34, stg.w * 1.15);
             vec3 mpg_v = vec3(mpg.y * 1.45, mpg.z * 1.65, mpg.w * 1.45);
             vec3 cg = crg.yzw * (smoothstep_deriv_ff(0.77, 0.95, crg.x) * 2.2);
-            vec3 flk_g = mpg_v + frg.yzw * (0.30 * 3.6) + ctg.yzw * (0.14 * 36.0);
-            float cut_unc = 0.83 - wear * 0.13 - damp_z;
+            vec3 flk_g = mpg_v + frg.yzw * (0.30 * 3.6) + ctg.yzw * (0.14 * 36.0) + fng.yzw * (0.06 * 38.0);
+            float cut_unc = 1.20 - wear * (0.50 + damp_z * damp_v);
             vec3 cut_g = vec3(0.0);
-            if (cut_unc >= 0.55 && cut_unc <= 0.90) {{
+            if (cut_unc >= 0.55 && cut_unc <= 1.20) {{
                 float dy = (y_w > 0.0 ? -smoothstep_deriv_ff(0.0, 0.42, y_w) * 0.16 : 0.0)
                     + (abs(y_w - dado_height) > 1e-9 ? -smoothstep_deriv_ff(0.0, 0.13, abs(y_w - dado_height)) * 0.13 * sign(y_w - dado_height) : 0.0)
                     + smoothstep_deriv_ff(2.35, 2.75, y_w) * 0.12;
-                cut_g = vec3(0.0, -dy / scale, 0.0);
+                cut_g = -wear * (vec3(0.0, damp_v * dy / scale, 0.0) + damp_z * stg_v);
             }}
             vec3 dpa = flk_g - cut_g;
-            vec3 pg = dpa * smoothstep_deriv_ff(cut, cut + 0.022, flake);
+            vec3 pg = dpa * smoothstep_deriv_ff(cut, cut + 0.030, flake);
             vec3 llg = dpa * smoothstep_deriv_ff(cut - 0.024, cut, flake);
             vec3 lip_g = llg * (1.0 - peel) - pg * lip_lo;
-            dh_dq = fng.yzw * (0.0011 * 38.0) + grg.yzw * (0.0005 * 92.0) - pg * 0.0024 + lip_g * 0.0018 - cg * 0.0022 + stg_v * 0.0007;
+            vec3 pore_g = grg.yzw * (92.0 * smoothstep_deriv_ff(0.60, 0.82, grg.x));
+            dh_dq = fng.yzw * (0.0011 * 38.0) + grg.yzw * (0.0005 * 92.0) - pg * 0.0024 + lip_g * 0.0018 - cg * 0.0022 + stg_v * 0.0007
+                + mpg_v * 0.0009 + frg.yzw * (0.0004 * 3.6) - pore_g * 0.0006;
         }}
     }} else if (sh == 9) {{
         // BrushedMetal
@@ -1552,6 +1690,41 @@ vec4 eval_proc(
         if (need_bump) {{
             dh_dq = ff_fbm_grad(q * 7.5).yzw * 0.0012;
         }}
+    }} else if (sh == 16) {{
+        // Interior window: 1-cell-deep lit room behind glass along the view ray (interior_window_light)
+        vec3 d = vec3(-dot(eye_dir, ax0), -dot(eye_dir, ax1), max(abs(dot(eye_dir, orig_n)), 0.05));
+        vec2 f = vec2(u - floor(u), v - floor(v));
+        float tx = d.x > 0.0 ? (1.0 - f.x) / d.x : (d.x < 0.0 ? -f.x / d.x : 1e9);
+        float ty = d.y > 0.0 ? (1.0 - f.y) / d.y : (d.y < 0.0 ? -f.y / d.y : 1e9);
+        float tz = 1.0 / d.z;
+        float tt = min(min(tx, ty), tz);
+        vec3 h = vec3(f, 0.0) + d * tt;
+        float wall = 0.22;
+        if (tt == tz) wall = 0.55 * (0.55 + 0.45 * h.y);
+        else if (tt == tx) wall = 0.4 * (0.6 + 0.4 * h.y);
+        else if (d.y > 0.0) wall = 0.7 + 0.6 * max(1.0 - ((h.x - 0.5) * (h.x - 0.5) + (h.z - 0.5) * (h.z - 0.5)) * 4.0, 0.0);
+        float room = ff_cell_hash(int(floor(u)), int(floor(v)), 7);
+        vec3 ev = vec3(min(h.x, 1.0 - h.x), min(h.y, 1.0 - h.y), 1.0 - h.z);
+        float occ_e = ev.x + ev.y + ev.z - min(min(ev.x, ev.y), ev.z) - max(max(ev.x, ev.y), ev.z);
+        float lit = wall * (0.55 + 0.45 * smoothstep(0.0, 0.35, occ_e)) * (1.0 - 0.45 * h.z) * (0.7 + 0.5 * room);
+        float tp = 0.45 / d.z;
+        if (tp < tt) {{
+            vec2 pp = f + d.xy * tp;
+            float m = (1.0 - smoothstep(0.30, 0.32, pp.y)) * (1.0 - smoothstep(0.18, 0.20, abs(pp.x - 0.2 - 0.6 * room)));
+            lit = mix(lit, 0.06 + 0.3 * pp.y, m);
+        }}
+        float cx = clamp(f.x + d.x * (0.08 / d.z), 0.0, 1.0);
+        float half_c = 0.54 * clamp(wear, 0.0, 1.0);
+        float mask = max(1.0 - smoothstep(half_c - 0.04, half_c, cx), smoothstep(1.0 - half_c, 1.0 - half_c + 0.04, cx));
+        float fold = 0.8 + 0.2 * sin(cx * 31.0 + 2.0 * sin(cx * 7.0));
+        lit = lit * (1.0 - 0.55 * mask) + 0.22 * fold * mask;
+        vec2 rv = f + d.xy * (0.06 / d.z);
+        float inset = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(min(rv.x, 1.0 - rv.x), min(rv.y, 1.0 - rv.y)));
+        out_emit = sec_color * lit * (1.0 - 0.9 * (1.0 - smoothstep(0.02, 0.04, inset)));
+        has_new_emit = 1;
+        rgb = base_color * 0.08;
+        out_metal = 0.0;
+        has_new_metal = 1;
     }}
 
     if (need_bump) {{
@@ -1562,7 +1735,29 @@ vec4 eval_proc(
     return vec4(rgb, 1.0);
 }}
 
+// F2 - F1 over jittered cells: zero on the cell borders, which join in three-way forks like minor leaf veins.
+float ff_leaf_net(vec2 p) {{
+    vec2 cell = floor(p);
+    vec2 f = p - cell;
+    vec2 near = vec2(8.0);
+    for (int y = -1; y <= 1; y++) {{
+        for (int x = -1; x <= 1; x++) {{
+            float h = ff_hash_u(uint(int(cell.x) + x), uint(int(cell.y) + y), 71u);
+            vec2 r = vec2(float(x), float(y)) + 0.15 + 0.7 * vec2(h, fract(h * 4096.0)) - f;
+            float d2 = dot(r, r);
+            near = d2 < near.x ? vec2(d2, near.x) : vec2(near.x, min(near.y, d2));
+        }}
+    }}
+    return sqrt(near.y) - sqrt(near.x);
+}}
+
 void main() {{
+    // Screen-space variance of the interpolated normal for specular antialiasing.
+    // Taken before any discard or branch so the derivatives stay defined.
+    vec3 aa_n = v_world_norm * inversesqrt(max(dot(v_world_norm, v_world_norm), 1e-12));
+    vec3 aa_dx = dFdx(aa_n);
+    vec3 aa_dy = dFdy(aa_n);
+    float aa_nvar = dot(aa_dx, aa_dx) + dot(aa_dy, aa_dy);
     if (u_planar_pass == 1 && v_world_pos.y <= u_planar.x + u_planar.w) discard;
     vec3 wn = v_world_norm;
     if (u_flat_shading != 0) {{
@@ -1578,20 +1773,103 @@ void main() {{
     vec3 geometric = wn;
     bool ff_planar_surface = u_planar_pass == 2 && u_is_blend == 0 && geometric.y > 0.98
         && abs(v_world_pos.y - u_planar.x) <= u_planar.w;
-    bool filter_spec = ff_planar_surface && u_planar_aa > 0 && u_pbr != 0 && u_unlit == 0;
+    // A procedural finish can change roughness after texture sampling.
+    // Keep its native texture footprint and filter the reflection using final roughness.
+    bool filter_spec = ff_planar_surface && u_proc_shader <= 0 && u_planar_aa > 0 && u_planar.y > 0.0 && u_pbr != 0 && u_unlit == 0;
     // Expand texture derivatives to one output pixel before nonlinear shading.
     // Specular maps get a wider footprint near grazing angles.
     float footprint = float(max(u_planar_aa, 1));
     float spec_scale = footprint * mix(1.25, 2.25, 1.0 - abs(eye.y));
+    // Derivatives are taken here, before the alpha discards and per-pixel branches below.
+    vec2 buv = sel_uv(u_tex_uv[0]);
+    vec2 buv_dx = dFdx(buv);
+    vec2 buv_dy = dFdy(buv);
+    vec2 ruv = sel_uv(u_tex_uv[2]);
+    vec2 ruv_dx = dFdx(ruv);
+    vec2 ruv_dy = dFdy(ruv);
+    vec2 nuv = sel_uv(u_tex_uv[1]);
+    vec2 duv1 = dFdx(nuv);
+    vec2 duv2 = dFdy(nuv);
+    vec2 leaf_fw = fwidth(v_uv0);
+    vec2 leaf_uv_dx = dFdx(v_uv0);
+    vec2 leaf_uv_dy = dFdy(v_uv0);
+    vec3 leaf_p_dx = dFdx(v_world_pos);
+    vec3 leaf_p_dy = dFdy(v_world_pos);
+
+    // Timber close-up: sparse knots that bend the photo grain around them, and pores along U.
+    // Sizes are fractions of the photo tile; each feature fades out before it drops under ~2 pixels.
+    vec2 wood_off = vec2(0.0);
+    vec3 wood_tint = vec3(1.0);
+    float wood_rough = 0.0;
+    float wood_core = 0.0;
+    if (u_has_tex[0] != 0 && u_is_timber) {{
+        vec2 wood_fw = abs(duv1) + abs(duv2);
+        float knot_fade = 1.0 - smoothstep(0.0015, 0.004, max(wood_fw.x, wood_fw.y));
+        float pore_fade = 1.0 - smoothstep(0.25, 0.6, max(wood_fw.x * 90.0, wood_fw.y * 1200.0));
+        float end_fade = 1.0 - smoothstep(0.25, 0.6, max(wood_fw.x, wood_fw.y) * 1200.0);
+        if (knot_fade > 0.0) {{
+            vec2 cells = vec2(4.0, 6.0);
+            vec2 cell = floor(nuv * cells);
+            uint cx = uint(int(cell.x)), cy = uint(int(cell.y));
+            if (ff_hash_u(cx, cy, 41u) < 0.4) {{
+                // Centre jitter plus the 4-radius reach stays inside the cell, so no neighbour search.
+                vec2 jitter = vec2(ff_hash_u(cx, cy, 43u), ff_hash_u(cx, cy, 47u));
+                float id = ff_hash_u(cx, cy, 53u);
+                vec2 d = nuv - (cell + 0.25 + 0.5 * jitter) / cells;
+                vec2 q = d * vec2(0.7, 1.0) / mix(0.004, 0.009, id);
+                float rad = max(length(q) + 0.35 * (ff_noise(vec3(q * 1.7, id * 64.0)) - 0.5), 0.05);
+                wood_core = knot_fade * (1.0 - smoothstep(0.75, 1.0, rad));
+                float rim = knot_fade * smoothstep(0.7, 1.0, rad) * (1.0 - smoothstep(1.0, 1.35, rad));
+                // Grain lines part around the knot like flow around a cylinder.
+                wood_off.y = -d.y * knot_fade * min(rad * rad, 1.0 / (rad * rad)) * (1.0 - smoothstep(2.0, 4.0, rad));
+                // Growth bands come from noise over the warped radius, so their widths never repeat.
+                float band = end_fade * (ff_noise(vec3(rad * 5.0, id * 97.0, 3.0)) - 0.5);
+                wood_tint = mix(vec3(1.0), vec3(0.70, 0.62, 0.55) * (1.0 + 0.3 * band), wood_core)
+                    * (1.0 - 0.35 * rim);
+                wood_rough = 0.08 * rim - 0.05 * wood_core;
+            }}
+        }}
+        if (pore_fade > 0.0) {{
+            vec2 g = nuv + wood_off;
+            float pore = pore_fade * (1.0 - wood_core) * smoothstep(0.60, 0.85, ff_noise(vec3(g.x * 90.0, g.y * 1200.0, 7.0)));
+            // Cut across the fibers, the same vessels show as dots.
+            if (wood_core * end_fade > 0.0)
+                pore += end_fade * wood_core * smoothstep(0.60, 0.85, ff_noise(vec3(g * 1200.0, 19.0)));
+            wood_tint *= 1.0 - 0.25 * pore;
+            wood_rough += 0.12 * pore;
+        }}
+        buv += wood_off;
+        ruv += wood_off;
+        nuv += wood_off;
+    }}
+
+    // Roughness comes first: it decides how far the wide footprint applies.
+    vec4 mr = vec4(1.0);
+    vec4 mr_wide = vec4(1.0);
+    if (u_has_tex[2] != 0) {{
+        mr = texture(u_tex[2], ruv);
+        mr_wide = filter_spec ? textureGrad(u_tex[2], ruv, ruv_dx * spec_scale, ruv_dy * spec_scale) : mr;
+    }}
+    float film_rough = 1.0;
+    float spec_filter = 0.0; // 0 = native footprint, 1 = full wide footprint
+    if (filter_spec) {{
+        bool rough_override = u_proc_shader >= 0 && u_proc_params0.x >= 0.0;
+        film_rough = rough_override ? u_proc_params0.x : u_rough * mr.g;
+        // A wet neighbour in the wider footprint must not turn a dry texel into a receiver.
+        spec_filter = 1.0 - smoothstep(0.35 * u_planar.z, u_planar.z, film_rough);
+    }}
+    mr = mix(mr, mr_wide, spec_filter);
 
     vec4 base = u_base_factor;
     if (!gl_FrontFacing && u_has_back_tex != 0) {{
         vec4 s = texture(u_back_tex, sel_uv(0));
         base *= vec4(srgb_dec(s.rgb), s.a);
     }} else if (u_has_tex[0] != 0) {{
-        vec4 s = filter_spec ? textureGrad(u_tex[0], sel_uv(u_tex_uv[0]),
-            dFdx(sel_uv(u_tex_uv[0])) * footprint * 1.25, dFdy(sel_uv(u_tex_uv[0])) * footprint * 1.25)
-            : texture(u_tex[0], sel_uv(u_tex_uv[0]));
+        vec4 s = texture(u_tex[0], buv);
+        if (spec_filter > 0.0) {{
+            float k = mix(1.0, footprint * 1.25, spec_filter);
+            s = textureGrad(u_tex[0], buv, buv_dx * k, buv_dy * k);
+        }}
         base *= vec4(srgb_dec(s.rgb), s.a);
     }}
     float alpha = base.a * v_color.a * u_mat_opacity;
@@ -1628,49 +1906,45 @@ void main() {{
     float blend_a = clamp(alpha, 0.0, 1.0);
     if (u_is_blend != 0 && blend_a <= 0.0) discard;
 
-    float rough = u_rough;
-    float metal = u_metallic;
-    if (u_has_tex[2] != 0) {{
-        vec4 mr = filter_spec ? textureGrad(u_tex[2], sel_uv(u_tex_uv[2]),
-            dFdx(sel_uv(u_tex_uv[2])) * spec_scale, dFdy(sel_uv(u_tex_uv[2])) * spec_scale)
-            : texture(u_tex[2], sel_uv(u_tex_uv[2]));
-        rough *= mr.g;
-        metal *= mr.b;
-    }}
+    float rough = u_rough * mr.g;
+    if (u_is_timber) rough = clamp(rough + wood_rough, 0.0, 1.0);
+    float metal = u_metallic * mr.b;
     float ao = 1.0;
     if (u_has_tex[3] != 0) {{
-        ao = 1.0 + u_ao_tex_strength * (texture(u_tex[3], sel_uv(u_tex_uv[3])).r - 1.0);
+        ao = 1.0 + u_ao_tex_strength * (texture(u_tex[3], sel_uv(u_tex_uv[3]) + wood_off).r - 1.0);
     }}
     vec3 emit = u_emission;
     if (u_has_tex[4] != 0) {{
         vec3 es = srgb_dec(texture(u_tex[4], sel_uv(u_tex_uv[4])).rgb);
         emit *= es;
     }}
+    vec3 fiber_t = vec3(0.0);
     if (u_has_tex[1] != 0) {{
-        vec2 nuv = sel_uv(u_tex_uv[1]);
-        vec3 mapn = (filter_spec ? textureGrad(u_tex[1], nuv,
-            dFdx(nuv) * spec_scale, dFdy(nuv) * spec_scale)
-            : texture(u_tex[1], nuv)).xyz * 2.0 - 1.0;
+        vec3 mapn = texture(u_tex[1], nuv).xyz;
+        if (spec_filter > 0.0) {{
+            float k = mix(1.0, spec_scale, spec_filter);
+            mapn = textureGrad(u_tex[1], nuv, duv1 * k, duv2 * k).xyz;
+        }}
+        mapn = mapn * 2.0 - 1.0;
         mapn.xy *= u_norm_scale;
         // A thin pool hides the aggregate below it; retain relief on dry patches.
-        if (filter_spec) mapn.xy *= smoothstep(0.045, 0.32, rough);
+        mapn.xy *= mix(1.0, smoothstep(0.045, 0.32, film_rough), spec_filter);
         vec3 dp1 = dFdx(v_world_pos);
         vec3 dp2 = dFdy(v_world_pos);
-        vec2 duv1 = dFdx(nuv);
-        vec2 duv2 = dFdy(nuv);
         vec3 dp2p = cross(dp2, wn);
         vec3 dp1p = cross(wn, dp1);
         vec3 T = dp2p * duv1.x + dp1p * duv2.x;
         vec3 B = dp2p * duv1.y + dp1p * duv2.y;
         if (dot(T, T) + dot(B, B) > 1e-12) {{
             float invm = inversesqrt(max(dot(T, T), dot(B, B)));
+            fiber_t = T * invm;
             vec3 mapped = T * (invm * mapn.x) + B * (invm * mapn.y) + wn * mapn.z;
             float mapped_len2 = dot(mapped, mapped);
             if (mapped_len2 > 1e-12) wn = mapped * inversesqrt(mapped_len2);
         }}
     }}
 
-    vec3 surf_base = base.rgb;
+    vec3 surf_base = base.rgb * wood_tint;
     float diel = 0.04;
     float sheen = 0.0;
     if (u_proc_shader >= 0) {{
@@ -1689,7 +1963,7 @@ void main() {{
         vec3 proc_p = v_world_pos + u_render_origin;
         surf_base = eval_proc(
             u_proc_shader, proc_p, proc_p, wn, surf_base, rough, metal,
-            strength, scale, wear, wetness, dado, u_proc_sec_color.w > 0.5, u_proc_sec_color.rgb,
+            strength, scale, wear, wetness, dado, u_proc_sec_color.w > 0.5, u_proc_sec_color.rgb, eye,
             out_r, out_m, hm, out_em, he, out_wn
         ).rgb;
         rough = out_r;
@@ -1703,10 +1977,104 @@ void main() {{
         float len2 = dot(corrected, corrected);
         wn = len2 > 1e-12 ? corrected * inversesqrt(len2) : geometric;
     }}
+    // Normal maps and procedural bump vary faster than the interpolated normal.
+    // shortcut: draws that can discard keep the interpolated variance, because derivatives
+    // are undefined after a discard; sample the normal map before the discards to lift this.
+    if (u_cine_specular != 0 && u_flat_shading == 0 && (u_has_tex[1] != 0 || u_proc_shader >= 0)
+        && u_planar_pass != 1 && u_is_blend == 0 && u_has_erosion == 0 && u_alpha_cut <= 0.0) {{
+        // Undo the per-pixel flip toward the eye so silhouettes do not read as variance.
+        vec3 aa_wn = dot(geometric, v_world_norm) < 0.0 ? -wn : wn;
+        vec3 aa_wx = dFdx(aa_wn);
+        vec3 aa_wy = dFdy(aa_wn);
+        aa_nvar = max(aa_nvar, dot(aa_wx, aa_wx) + dot(aa_wy, aa_wy));
+    }}
     if (u_mat_color.w > 0.5) surf_base = u_mat_color.rgb;
     if (u_mat_emit.w > 0.5) emit = u_mat_emit.rgb;
     surf_base *= v_color.rgb;
     if (u_erosion_params.w > 0.5 && eb > 0.0) surf_base = mix(surf_base, u_edge_color, eb);
+    bool foliage = u_crown_leaf != 0 || u_proc_shader == 14;
+    if (u_crown_leaf != 0 && u_proc_shader != 14) {{
+        // Leaf clumps inside one crown: yellow-green to blue-green and +-10% value, scale-free (crown space).
+        vec3 phase = vec3(37.0, 17.0, 29.0) * (v_crown_info.w - 1.0);
+        float clump = ff_noise(v_crown_info.xyz * 2.6 + phase + vec3(3.1, -1.7, 5.3));
+        float hue = clump - 0.5;
+        surf_base *= vec3(1.0 + 0.24 * hue, 1.0 + 0.04 * hue, 1.0 - 0.30 * hue) * (0.9 + 0.2 * ff_noise(v_crown_info.xyz * 5.3 + phase - 2.9));
+    }}
+    // Leaf veins from the blade UV (u across, midrib at 0.5; v base to tip). Untextured foliage only;
+    // meshes without UV read (0,0) and keep leaf_s = 0.5, which leaves transmission unchanged.
+    float leaf_vein = 0.0;
+    float leaf_net = 0.0; // minor veins, close range only
+    float leaf_s = 0.5;
+    float leaf_mottle = 0.0; // -1 dense chlorophyll .. 1 thin, pale lamina
+    if (foliage && u_has_tex[0] == 0
+        && v_uv0 == clamp(v_uv0, 0.0, 1.0) && v_uv0 != vec2(0.0)) {{
+        leaf_s = abs(v_uv0.x - 0.5) * 2.0;
+        float ds = 2.0 * leaf_fw.x;
+        // Midrib tapers toward the tip; the smoothstep width is the pixel footprint, so it blurs out with distance.
+        float mid_w = mix(0.034, 0.006, v_uv0.y);
+        float mid = 1.0 - smoothstep(mid_w - ds, mid_w + ds, leaf_s);
+        // Pinnate secondaries sweep tipward away from the midrib, thin toward the margin,
+        // and fade out before their spacing drops under ~3 pixels.
+        // Curved secondary veins fan toward the tip. Break the evenly spaced chevron pattern.
+        float arc = leaf_s * (0.14 + 0.09 * leaf_s) * (1.0 - 0.52 * v_uv0.y);
+        float sp = (v_uv0.y - arc) * 7.0;
+        if (leaf_fw.y + ds < 0.06) {{
+            sp += 0.48 * (ff_noise(vec3(leaf_s * 2.0, sp, v_uv0.x < 0.5 ? 5.0 : 13.0)) - 0.5);
+        }}
+        float sfp = 8.0 * (leaf_fw.y + 0.55 * ds);
+        float shw = 0.035 * (1.0 - 0.6 * leaf_s);
+        float sec = (1.0 - smoothstep(shw - sfp, shw + sfp, abs(fract(sp + 0.5) - 0.5)))
+            * (1.0 - smoothstep(0.15, 0.35, sfp))
+            * smoothstep(mid_w, 2.0 * mid_w, leaf_s) * (1.0 - smoothstep(0.75, 1.0, leaf_s));
+        leaf_vein = max(mid, 0.55 * sec);
+        // Minor veins: a net hung between the secondaries, then areoles 3x finer.
+        // Each level fades out before its cells drop under ~2.5 pixels, so distant leaves never run it.
+        float net_fp = max(14.0 * leaf_fw.x, 21.0 * (leaf_fw.y + 0.32 * ds));
+        for (float k = 1.0; k < 4.0 && k * net_fp < 0.4; k *= 3.0) {{
+            float net_aa = 1.5 * k * net_fp + 0.02;
+            float net = 1.0 - smoothstep(0.08 - net_aa, 0.08 + net_aa, ff_leaf_net(k * vec2(14.0 * v_uv0.x, 3.0 * sp)));
+            leaf_net = max(leaf_net, net * (1.25 - 0.25 * k) * (1.0 - smoothstep(0.15, 0.4, k * net_fp)));
+        }}
+        leaf_net *= 1.0 - leaf_vein;
+        // Chlorophyll mottling in blade space. The normal decorrelates leaves that share UVs and, unlike
+        // position, does not move with wind. Skipped once its cells shrink under ~1.3 pixels.
+        const vec3 seed_k = vec3(3.1, 4.3, 2.7);
+        float mot_fp = max(max(26.0 * leaf_fw.x, 52.0 * leaf_fw.y), abs(dot(aa_dx, seed_k)) + abs(dot(aa_dy, seed_k)));
+        if (mot_fp < 0.75) {{
+            float seed = dot(aa_n, seed_k) + 17.0 * v_crown_info.w;
+            leaf_mottle = (2.0 * ff_noise(vec3(v_uv0 * vec2(26.0, 52.0), seed)) - 1.0)
+                * (1.0 - smoothstep(0.3, 0.75, mot_fp));
+        }}
+        // Less chlorophyll mostly raises red, then green. Zero mean, so the crown keeps its brightness.
+        surf_base *= 1.0 + leaf_mottle * vec3(0.16, 0.10, 0.05);
+        // Thin margin yellows unevenly, so it does not read as a drawn outline.
+        float margin = smoothstep(0.80 - ds, 1.0 + ds, leaf_s) * (0.5 + 0.5 * leaf_mottle);
+        surf_base *= mix(vec3(1.0), vec3(1.12, 1.02, 0.90), margin);
+        // The underside has no waxy palisade layer: paler, greyer and more matte.
+        float under = 1.0 - smoothstep(-0.15, 0.15, dot(aa_n, eye));
+        surf_base = mix(surf_base, vec3(1.1 * dot(surf_base, vec3(0.2126, 0.7152, 0.0722))), 0.3 * under);
+        // Veins break the smooth cuticle, so the gloss sits on the lamina between them.
+        rough = min(rough * (1.0 + 0.25 * under - 0.08 * leaf_mottle + 0.20 * leaf_vein + 0.15 * leaf_net), 1.0);
+        // Veins carry less chlorophyll: paler than the lamina, not more saturated.
+        surf_base *= 1.0 + vec3(0.16, 0.12, 0.14) * (leaf_vein + 0.5 * leaf_net);
+        // The lamina puckers down into each secondary: tilt the normal along the world gradient of sp.
+        // Scaling by N.V keeps it facing the eye; the fade matches the veins so it cannot shimmer.
+        vec2 sp_uv = vec2((v_uv0.x < 0.5 ? 2.0 : -2.0) * (0.14 + 0.18 * leaf_s) * (1.0 - 0.52 * v_uv0.y), 1.0);
+        vec3 sp_g = cross(leaf_p_dy, geometric) * dot(leaf_uv_dx, sp_uv)
+            + cross(geometric, leaf_p_dx) * dot(leaf_uv_dy, sp_uv);
+        sp_g *= sign(dot(leaf_p_dx, cross(leaf_p_dy, geometric)));
+        float sp_g2 = dot(sp_g, sp_g);
+        if (sp_g2 > 1e-20) {{
+            // Confined to the vein's flanks; a full-period wave shades the blade in even stripes.
+            float flank = (fract(sp + 0.5) - 0.5) / 0.12;
+            float tilt = 0.10 * flank * exp(-flank * flank) * (1.0 - smoothstep(0.08, 0.24, sfp))
+                * (1.0 - smoothstep(0.75, 1.0, leaf_s))
+                * max(dot(wn, eye), 0.0) * (dot(geometric, v_world_norm) < 0.0 ? -1.0 : 1.0);
+            wn = normalize(wn - sp_g * (inversesqrt(sp_g2) * tilt));
+        }}
+        // Blades crowd together at the petiole, so their bases see less sky than their tips.
+        ao *= mix(0.7, 1.0, smoothstep(0.0, 0.5, v_uv0.y));
+    }}
     vec3 final_vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), dot(wn, u_view_back));
     if (u_pbr == 0 && final_vn.z < 0.0) final_vn = -final_vn;
 
@@ -1722,6 +2090,7 @@ void main() {{
         ao *= mix(0.62, 1.0, crown_vis);
     }}
     vec3 rgb = vec3(0.0);
+    float spec_rough = rough;
     if (u_pbr != 0) {{
         if (u_unlit != 0) {{
             rgb = surf_base + emit;
@@ -1730,12 +2099,106 @@ void main() {{
                 ff_planar_weight = min(u_planar.y, 1.0)
                     * (1.0 - smoothstep((u_wet_film != 0 ? 0.1125 : 0.35) * u_planar.z, u_planar.z, rough));
             }}
+            // Flat facets have no normal variance; the planar mirror lobe keeps
+            // the authored roughness so wet reflections stay sharp.
+            if (u_cine_specular != 0 && u_flat_shading == 0 && ff_planar_weight <= 0.0) {{
+                // Fade in past the mirror cutoff so wet and dry patches meet without a seam.
+                if (ff_planar_surface) aa_nvar *= smoothstep(u_planar.z, u_planar.z + 0.15, rough);
+                // Tokuyoshi-Kaplanyan kernel: alpha^2 += min(2 * 0.25 * |dN|^2, 0.18), alpha = rough^2.
+                float a = rough * rough;
+                spec_rough = sqrt(sqrt(clamp(a * a + min(0.5 * aa_nvar, 0.18), 0.0, 1.0)));
+            }}
+            // sss_wrap alone would move leaves to the stylized branch, whose terminator glow ignores
+            // shadows. Cinematic leaves stay PBR and spend the wrap on the transmission below.
+            bool leaf_pbr = foliage && u_cine_specular != 0 && u_shading_toon == 0
+                && u_npr_ramp == 0 && u_npr_rim.x <= 0.0;
+            // Double-sided blades seen edge-on: lift N.V to >= ~0.29 so Schlick, the split-sum env
+            // term and sheen cannot flash white at grazing. Thin leaves have no real grazing horizon.
+            vec3 shade_n = foliage ? normalize(wn + eye * max(0.3 - dot(wn, eye), 0.0)) : wn;
             rgb = shade_surface(
-                v_world_pos, wn, eye, surf_base, rough, metal, ao, emit, diel, sheen,
+                v_world_pos, shade_n, eye, surf_base, spec_rough, metal, ao, emit, diel, sheen,
                 u_npr_ramp, u_npr_bands, u_npr_param1, u_npr_tint,
                 u_npr_rim.x, u_npr_rim.y, u_npr_rim_col, u_npr_rim.z,
-                u_npr_sss_wrap, u_npr_sss_col, vis, u_glint_cap
+                leaf_pbr ? 0.0 : u_npr_sss_wrap, u_npr_sss_col, vis, u_glint_cap
             );
+            // Timber: swap the isotropic key lobe for an equal-energy GGX lobe stretched across the grain.
+            fiber_t -= wn * dot(wn, fiber_t);
+            float fib_nl = dot(wn, u_lights_dir[0]);
+            if (u_is_timber && fib_nl > 0.0 && vis > 0.0 && dot(fiber_t, fiber_t) > 1e-6 && u_shading_toon == 0
+                && u_npr_ramp == 0 && u_npr_rim.x <= 0.0 && u_npr_sss_wrap <= 0.0) {{
+                vec3 fib_t = normalize(fiber_t);
+                vec3 fib_h = normalize(eye + u_lights_dir[0]);
+                float fib_nv = clamp(dot(wn, eye), 0.001, 1.0);
+                float fib_nh = max(dot(wn, fib_h), 0.0);
+                float fib_a = max(spec_rough, 0.08);
+                fib_a *= fib_a;
+                // at * ab stays alpha^2, so the lobe keeps its energy; ab never exceeds 1.
+                // A knot shows end grain, which has no fiber direction.
+                float fib_s = max(mix(0.75, 1.0, wood_core), fib_a);
+                float ht = dot(fib_h, fib_t) / (fib_a * fib_s);
+                float hb = dot(fib_h, cross(wn, fib_t)) * fib_s / fib_a;
+                float a2 = fib_a * fib_a;
+                float den_fib = ht * ht + hb * hb + fib_nh * fib_nh;
+                float den_iso = max(1.0 + fib_nh * fib_nh * (a2 - 1.0), 0.00001);
+                // Same key, shadow, Fresnel, visibility and glint terms as shade_surface.
+                vec3 fib_f0 = mix(vec3(diel), surf_base, metal);
+                vec3 fib_k = (fib_f0 + (1.0 - fib_f0) * pow(1.0 - clamp(dot(eye,fib_h),0.0,1.0), 5.0)) * u_lights_color[0]
+                    * (vis * fib_nl * (u_lights_intensity[0] / 1.6) / (4.0 * max(fib_nv + fib_nl - fib_nv * fib_nl, 0.03)));
+                vec3 spec_fib = fib_k / (a2 * den_fib * den_fib);
+                vec3 spec_iso = fib_k * (a2 / (den_iso * den_iso));
+                if (u_glint_cap > 0.0) {{
+                    float nv_k = mix(0.30, 1.0, smoothstep(0.04, 0.30, fib_nv));
+                    spec_fib *= nv_k / (1.0 + max(spec_fib.r, max(spec_fib.g, spec_fib.b)) / u_glint_cap);
+                    spec_iso *= nv_k / (1.0 + max(spec_iso.r, max(spec_iso.g, spec_iso.b)) / u_glint_cap);
+                }}
+                // A water film over the board hides the fibers.
+                rgb += (spec_fib - spec_iso) * (1.0 - ff_planar_weight);
+            }}
+            // Smooth near-vertical glass without an HDRI: swap the tinted studio env for its neutral
+            // luminance so the reflected sky reads grey. The volumetric sky cache is not used: its
+            // bake discards texels outside the camera frustum, so mirror directions would read stale data.
+            // Without any env map shade_surface reflects nothing, so glass (any orientation, e.g. car
+            // windscreens) reflects an ambient-scaled sky/ground gradient instead of reading flat black.
+            if (u_cine_specular != 0 && u_proc_shader == 4 && (u_has_env == 0 || u_hdri_gain < 0.0)
+                && ff_planar_weight <= 0.0 && u_npr_ramp == 0 && u_npr_rim.x <= 0.0 && u_npr_sss_wrap <= 0.0) {{
+                float glass_w = (u_has_env == 0 ? 1.0 : 1.0 - smoothstep(0.25, 0.5, abs(wn.y)))
+                    * (1.0 - smoothstep(0.15, 0.35, spec_rough)) * (1.0 - metal);
+                if (glass_w > 0.0) {{
+                    float g_nv = clamp(dot(wn, eye), 0.001, 1.0);
+                    vec3 g_r = wn * (2.0 * g_nv) - eye;
+                    float g1 = 1.0 - g_nv;
+                    // Same Schlick term and glint damping shade_surface applied to its env sample.
+                    float g_k = (diel + (1.0 - diel) * g1 * g1 * g1 * g1 * g1) * ao * glass_w
+                        * (u_glint_cap > 0.0 ? mix(0.45, 1.0, smoothstep(0.04, 0.30, g_nv)) : 1.0);
+                    if (u_has_env != 0) {{
+                        vec3 g_env = ff_env(g_r, spec_rough);
+                        rgb += (vec3(dot(g_env, vec3(0.2126, 0.7152, 0.0722))) - g_env) * g_k;
+                    }} else {{
+                        // Same ambient scale shade_surface uses; bright zenith, dim ground below the horizon.
+                        vec3 g_amb = u_lights_ambient / max(u_pbr_ambient_base, 1e-5);
+                        float g_up = smoothstep(-0.2, 0.35, g_r.y);
+                        rgb += g_amb * (mix(0.25, 1.0, g_up) * (1.0 + 0.5 * g_r.y * g_up)) * g_k;
+                    }}
+                }}
+            }}
+            // Thin-leaf transmission: key light through the back face (wn faces the eye),
+            // tinted deeper by chlorophyll and peaked forward. Foliage instances or proc foliage only.
+            // The wrap starts it before the terminator, filling the dark trough between both lobes.
+            float leaf_wrap = leaf_pbr ? u_npr_sss_wrap : 0.0;
+            float leaf_back = (leaf_wrap - dot(wn, u_lights_dir[0])) / (1.0 + leaf_wrap);
+            if (u_cine_specular != 0 && foliage && leaf_back > 0.0) {{
+                float fwd = max(-dot(eye, u_lights_dir[0]), 0.0);
+                float fwd2 = fwd * fwd;
+                float pk = max(surf_base.r, max(surf_base.g, surf_base.b));
+                // Half an extra pass through the pigment; squaring the albedo turned backlit blades neon.
+                vec3 leaf_t = surf_base * sqrt(surf_base / max(pk, 1e-3));
+                float sss_pk = max(u_npr_sss_col.r, max(u_npr_sss_col.g, u_npr_sss_col.b));
+                leaf_t *= mix(vec3(1.0), u_npr_sss_col / max(sss_pk, 1e-3), leaf_wrap);
+                // Lamina thins toward the margin; thick veins pass less light, pigment-free minor veins more.
+                float sc = leaf_back * (0.45 + 0.55 * fwd2 * fwd2)
+                    * (0.8 + 0.4 * leaf_s) * (1.0 - 0.35 * leaf_vein) * (1.0 + 0.12 * leaf_mottle + 0.15 * leaf_net);
+                rgb += leaf_t * (0.45 * sc * vis * (1.0 - metal) * u_lights_intensity[0]) * u_lights_color[0];
+            }}
         }}
     }} else {{
         vec3 irrad = u_lights_ambient;
@@ -1770,7 +2233,8 @@ void main() {{
 
     out_rt0 = vec4(rgb, 1.0);
     out_rt1 = vec4(final_vn, u_is_emitter != 0 ? -inv_z : inv_z);
-    out_rt2 = vec4(clamp(rough, 0.0, 1.0), clamp(f0_avg, 0.0, 1.0), u_hero_mask, ff_planar_weight);
+    // SSR must trace the same lobe that was shaded.
+    out_rt2 = vec4(clamp(spec_rough, 0.0, 1.0), clamp(f0_avg, 0.0, 1.0), u_hero_mask, ff_planar_weight);
     out_rt3 = vec4(clamp(surf_base, 0.0, 1.0), 0.0);
     out_rt4 = vec4(u_mask_rgb, u_mask_id);
     out_rt5 = vec4(u_is_emitter != 0 ? emit : vec3(0.0), 1.0);
@@ -2290,14 +2754,22 @@ uniform sampler2D u_rt3;
 uniform float u_strength;
 uniform float u_focal;
 uniform vec2 u_size;
+uniform int u_cine_gi;
+layout(location = 1) out vec4 out_gi;
+uniform sampler2D u_gi_last;
+uniform int u_gi_valid;
+uniform vec4 u_gi_x, u_gi_y, u_gi_z;
+uniform float u_gi_focal;
 
 void main() {
+    out_gi = vec4(0.0);
     ivec2 px = ivec2(gl_FragCoord.xy);
     vec4 c0 = texelFetch(u_hdr, px, 0);
     out_hdr = c0;
     float iz = abs(texelFetch(u_rt1, px, 0).w);
     if (iz <= 0.0 || u_strength <= 0.0) return;
 
+    bool cine = u_cine_gi != 0;
     float depth = 1.0 / iz;
     float ff_x = gl_FragCoord.x;
     float ff_y = u_size.y - gl_FragCoord.y;
@@ -2321,12 +2793,17 @@ void main() {
     float angs[12] = float[](0.0,1.5707963,3.1415926,4.7123889, 0.392699,1.963495,3.534291,5.105088, 0.785398,2.356194,3.92699,5.497787);
 
     vec3 sum = vec3(0.0);
+    vec3 rho_sum = vec3(0.0);
+    float w_sum = 0.0;
     int hits = 0;
+    int seen = 0;
     for (int t = 0; t < 12; t++) {
         float ang = rot + angs[t];
         vec2 off = vec2(radii[t] * cos(ang), -radii[t] * sin(ang));
-        ivec2 qx = ivec2(round(gl_FragCoord.xy + off));
+        // FragCoord is already the pixel centre: floor picks the texel the CPU's round(index + off) does.
+        ivec2 qx = ivec2(floor(gl_FragCoord.xy + off));
         if (qx.x < 0 || qx.y < 0 || qx.x >= int(u_size.x) || qx.y >= int(u_size.y)) continue;
+        seen++;
         float jz = abs(texelFetch(u_rt1, qx, 0).w);
         if (jz <= 0.0) continue;
         float dj = 1.0 / jz;
@@ -2334,22 +2811,86 @@ void main() {
         vec3 pj = vec3(((float(qx.x) + 0.5) - cen.x) * dj / u_focal, (cen.y - qff_y) * dj / u_focal, dj);
         vec3 diff = pj - p_cam;
         float d2 = dot(diff, diff);
-        if (d2 < 0.01 || d2 > 30.0) continue;
-        vec3 dir = diff / sqrt(d2);
+        if (cine ? d2 <= 0.0 : (d2 < 0.01 || d2 > 30.0)) continue;
+        float dl = sqrt(d2);
+        vec3 dir = diff / dl;
         float facing = max(dot(n_cam, dir), 0.0);
         if (facing <= 0.0) continue;
         vec3 njr = texelFetch(u_rt1, qx, 0).xyz;
         vec3 nj = vec3(njr.x, njr.y, -njr.z);
         float back = length(nj) > 0.5 ? 0.35 + 0.65 * max(dot(normalize(nj), -dir), 0.0) : 0.5;
         float w = facing * back / (1.0 + d2 * 0.35);
+        float lod = mips[t];
+        if (cine) {
+            // Solid-angle falloff: the ring's world footprint at the sample over squared distance, so no scene units.
+            float rj = radii[t] * dj / u_focal;
+            w = facing * back * min(rj * rj / d2, 1.0);
+            // Visibility: 1/z is linear along the screen segment, so a nearer surface at a tap blocks the bounce.
+            // An occluder more than one segment length in front is taken as not reaching the ray.
+            vec2 qd = vec2(qx) + 0.5 - gl_FragCoord.xy;
+            float vis = 1.0;
+            for (int k = 1; k <= 2; k++) {
+                ivec2 mx = ivec2(gl_FragCoord.xy + qd * (float(k) / 3.0));
+                float mz = abs(texelFetch(u_rt1, mx, 0).w);
+                if (mz <= 0.0) continue;
+                float s = dot(vec2(mx) + 0.5 - gl_FragCoord.xy, qd) / dot(qd, qd);
+                float rz = 1.0 / mix(iz, jz, s);
+                float gap = rz - 1.0 / mz;
+                float bias = rz / u_focal + 0.02 * dl;
+                vis = min(vis, 1.0 - smoothstep(bias, 3.0 * bias, gap) * (1.0 - smoothstep(0.5 * dl, dl, gap)));
+            }
+            if (vis <= 0.0) continue;
+            w *= vis;
+            // A planar mip footprint has zero second difference of 1/z; anything else straddles a silhouette, so sample finer.
+            ivec2 e = ivec2(1, (t & 1) == 0 ? 1 : -1) * int(lod) * 2;
+            ivec2 hi = ivec2(u_size) - 1;
+            float az = abs(texelFetch(u_rt1, clamp(qx + e, ivec2(0), hi), 0).w);
+            float bz = abs(texelFetch(u_rt1, clamp(qx - e, ivec2(0), hi), 0).w);
+            if (abs(az + bz - 2.0 * jz) > 0.01 * jz) lod = 1.0;
+        }
         vec2 tuv = (vec2(qx) + 0.5) / u_size;
-        sum += min(textureLod(u_hdr, tuv, mips[t]).rgb, vec3(2.2)) * w;
+        vec3 lt = textureLod(u_hdr, tuv, lod).rgb;
+        if (cine) {
+            // Scale, not per-channel min: a clipped saturated emitter keeps its hue so the bleed keeps its colour.
+            lt *= 2.2 / max(max(lt.r, max(lt.g, lt.b)), 2.2);
+            rho_sum += texelFetch(u_rt3, qx, 0).rgb * w;
+            w_sum += w;
+        } else {
+            lt = min(lt, vec3(2.2));
+        }
+        sum += lt * w;
         hits++;
     }
     if (hits > 0) {
         vec3 alb = texelFetch(u_rt3, px, 0).rgb;
-        float sc = u_strength * 0.42 / float(max(hits, 3));
-        out_hdr.rgb += min(sum * sc * alb, vec3(2.5));
+        // Cinematic divides by on-screen taps, not hits: coplanar taps flip in and out of hits and flicker the gain.
+        float sc = cine ? u_strength * 0.6 / float(max(seen, 4)) : u_strength * 0.42 / float(max(hits, 3));
+        vec3 gi = sum * sc * alb;
+        if (cine) {
+            // Secondary bounce: light reflected by this surface returns via the same visible neighbours,
+            // a geometric series 1/(1 - rho_r * rho_n * coverage). Per-tap w <= 1, so coverage is in [0,1].
+            vec3 rho_n = rho_sum / max(w_sum, 1e-6);
+            float cover = clamp(w_sum / float(max(seen, 4)), 0.0, 1.0);
+            gi /= max(vec3(1.0) - clamp(alb, 0.0, 1.0) * rho_n * cover, vec3(0.5));
+            gi *= 2.5 / max(max(gi.r, max(gi.g, gi.b)), 2.5);
+            if (u_gi_valid != 0) {
+                vec4 p = vec4(p_cam, 1.0);
+                float z = -dot(u_gi_z, p);
+                vec2 uv = cen + vec2(dot(u_gi_x,p), dot(u_gi_y,p)) * u_gi_focal / max(z, 1e-7);
+                if (z > 0.0 && all(greaterThanEqual(uv, vec2(0))) && all(lessThan(uv, u_size))) {
+                    vec4 last = texelFetch(u_gi_last, ivec2(uv), 0);
+                    // Reject disocclusion and bound changes when lights or actors move.
+                    float dz = abs(last.a * z - 1.0);
+                    vec3 tol = gi * 0.45 + vec3(0.002);
+                    float reuse = 0.65 * (1.0 - smoothstep(0.001, 0.008, dz));
+                    gi += clamp(last.rgb - gi, -tol, tol) * reuse;
+                }
+            }
+            out_gi = vec4(gi, min(iz, 65504.0));
+            out_hdr.rgb += gi;
+        } else {
+            out_hdr.rgb += min(gi, vec3(2.5));
+        }
     }
 }
 "#;
@@ -2724,12 +3265,16 @@ void main() {
         }
     }
 
-    if (u_contact != 0) {
+    // Faces turned from the key are already unlit; fading there keeps terminators free of dark lines.
+    float ndl_c = u_contact == 1 ? 1.0 : u_contact != 0 ? smoothstep(0.0, 0.25, dot(texelFetch(u_rt1, px, 0).xyz, u_view_key)) : 0.0;
+    if (ndl_c > 0.0) {
         float sc = u_ortho != 0 ? 1.0 : d;
         float cx = w_f * 0.5, cy = h_f * 0.5;
         float cpx = (gl_FragCoord.x - cx) * sc / u_focal;
         float cpy = (cy - ff_y) * sc / u_focal;
-        float step_c = clamp(8.0 * sc / u_focal, 0.025, 0.22) / 6.0;
+        // Ray length in screen pixels scales with resolution so small contacts reach their occluder at FHD.
+        float len_c = u_contact == 1 ? clamp(8.0 * sc / u_focal, 0.025, 0.22) : clamp(clamp(min(w_f, h_f) * 0.012, 6.0, 24.0) * sc / u_focal, 0.025, 0.3);
+        float step_c = len_c / 6.0;
         for (int i = 1; i <= 6; i++) {
             float tc = step_c * float(i);
             float rd = d - u_view_key.z * tc;
@@ -2743,8 +3288,10 @@ void main() {
             float siz = abs(texelFetch(u_rt1, ivec2(sx, sample_sy), 0).w);
             if (siz > 0.0) {
                 float gap = rd - 1.0 / siz;
-                if (gap > step_c * 0.35 && gap < step_c * 3.0) {
-                    vis *= 0.72;
+                // Thickness up to the ray length catches whole small occluders; gaps beyond it are
+                // separate depth layers (silhouettes), so no halo. Nearer hits are darker, far ones fade out.
+                if (gap > step_c * 0.35 && gap < (u_contact == 1 ? step_c * 3.0 : len_c)) {
+                    vis *= u_contact == 1 ? 0.72 : 1.0 - 0.42 * ndl_c * (1.0 - tc / (len_c * 1.15));
                     break;
                 }
             }
@@ -2794,8 +3341,9 @@ void main() {
             float hm = u_af_mods.z > 0.0 ? exp(-clamp((h_f - 1.0 - ff_y) / max(h_f, 1.0), 0.0, 1.0) * u_af_mods.z) : 1.0;
             float a = clamp(opt * hm, 0.0, 1.0);
             float lum = dot(res, vec3(0.2126, 0.7152, 0.0722));
-            res = mix(res, vec3(lum), clamp(desat * a, 0.0, 1.0));
-            res = mix(res, af_c, a);
+            res = mix(res, vec3(lum), clamp(desat * opt, 0.0, 1.0));
+            // film.rs post: emission keeps half its light through full haze
+            res = max(res - e, vec3(0.0)) * (1.0 - a) + e * (1.0 - 0.5 * a) + af_c * a;
         }
     }
     out_hdr.rgb = res;
@@ -3226,6 +3774,7 @@ uniform float u_exposure;
 uniform int u_tone;
 uniform int u_tone_mode;
 uniform int u_tonemap_sky;
+uniform int u_expose_sky;
 
 vec3 agx_tm_s(vec3 rgb) {
     mat3 inset = mat3(
@@ -3264,7 +3813,7 @@ vec3 tone_sky(vec3 rgb) {
 vec3 hi_sample(vec2 uv, float lod) {
     vec2 cuv = clamp(uv, 0.0, 1.0);
     vec3 raw = textureLod(u_hdr, cuv, lod).rgb;
-    if (u_pbr != 0 && abs(texture(u_rt1, cuv).w) > 0.0) {
+    if (u_pbr != 0 && (u_expose_sky != 0 || abs(texture(u_rt1, cuv).w) > 0.0)) {
         raw *= u_exposure;
     }
     vec3 c = min(raw, vec3(14.0));
@@ -3298,7 +3847,7 @@ void main() {
         vec3 g2 = hi_sample(vec2(0.5) - n * 1.25, 3.0) * vec3(1.15, 0.84, 0.66) * 0.7;
         add += (g1 + g2) * vig * u_ghosts;
     }
-    vec3 delta = (u_pbr != 0 && iz > 0.0)
+    vec3 delta = (u_pbr != 0 && (u_expose_sky != 0 || iz > 0.0))
         ? (u_exposure > 1e-8 ? add / u_exposure : vec3(0.0))
         : ((iz > 0.0 || u_tonemap_sky != 0) ? add : tone_sky(add));
     out_hdr = vec4(c0.rgb + delta, c0.a);
@@ -3314,12 +3863,13 @@ uniform sampler2D u_rt1;
 uniform float u_threshold;
 uniform float u_exposure;
 uniform int u_apply_exposure;
+uniform int u_expose_sky;
 
 void main() {
     vec3 c = texture(u_hdr, v_uv).rgb;
     if (u_apply_exposure != 0) {
         float iz = abs(texture(u_rt1, v_uv).w);
-        if (iz > 0.0) c *= u_exposure;
+        if (u_expose_sky != 0 || iz > 0.0) c *= u_exposure;
     }
     float peak = max(c.r, max(c.g, c.b));
     float gain = max(1.0 - u_threshold / max(peak, 1e-12), 0.0);
@@ -3368,6 +3918,7 @@ uniform float u_exposure;
 uniform int u_tone;
 uniform int u_tone_mode;
 uniform int u_tonemap_sky;
+uniform int u_expose_sky;
 uniform int u_has_balance;
 uniform vec3 u_lift;
 uniform vec3 u_gamma;
@@ -3402,7 +3953,7 @@ void main() {
     float z = abs(texture(u_rt1, uv).w);
     vec3 c = h.rgb;
 
-    if (u_pbr != 0 && z > 0.0) {
+    if (u_pbr != 0 && (u_expose_sky != 0 || z > 0.0)) {
         c *= u_exposure;
     }
     if (u_has_bloom != 0 || u_halation > 0.0) {
@@ -3490,6 +4041,7 @@ uniform sampler2D u_rt2; // b = hero_mask
 uniform vec2 u_size;
 uniform float u_ca;
 uniform float u_sharpen;
+uniform int u_cine_edges; // cinematic 1x: selective edge AA
 uniform float u_distortion;
 
 // Up to 4 active impacts: flash or shockwave
@@ -3533,17 +4085,67 @@ void main() {
         col.b = texture(u_tex, clamp(base_uv + shift, 0.0, 1.0)).b;
     }
 
-    if (u_sharpen > 0.0) {
-        float gain = u_sharpen * 0.85;
-        float lc = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        float l0 = dot(texture(u_tex, clamp(base_uv - vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        float l1 = dot(texture(u_tex, clamp(base_uv + vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        float l2 = dot(texture(u_tex, clamp(base_uv - vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        float l3 = dot(texture(u_tex, clamp(base_uv + vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        float delta = clamp((lc - 0.25 * (l0 + l1 + l2 + l3)) * gain, -28.0 / 255.0, 28.0 / 255.0);
+    if (u_sharpen > 0.0 || u_cine_edges != 0) {
+        const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+        vec3 t0 = texture(u_tex, clamp(base_uv - vec2(texel.x, 0.0), 0.0, 1.0)).rgb;
+        vec3 t1 = texture(u_tex, clamp(base_uv + vec2(texel.x, 0.0), 0.0, 1.0)).rgb;
+        vec3 t2 = texture(u_tex, clamp(base_uv - vec2(0.0, texel.y), 0.0, 1.0)).rgb;
+        vec3 t3 = texture(u_tex, clamp(base_uv + vec2(0.0, texel.y), 0.0, 1.0)).rgb;
+        float l0 = dot(t0, LUMA);
+        float l1 = dot(t1, LUMA);
+        float l2 = dot(t2, LUMA);
+        float l3 = dot(t3, LUMA);
         float lo = min(min(l0,l1), min(l2,l3));
         float hi = max(max(l0,l1), max(l2,l3));
-        col = clamp(col + clamp(delta, min(lo-lc,0.), max(hi-lc,0.)), 0.0, 1.0);
+        float aa = 0.0; // blend toward the neighbour across the edge, 0..0.5
+        if (u_cine_edges != 0) {
+            float lm = dot(col, LUMA);
+            float top = max(hi, lm);
+            float range = top - min(lo, lm);
+            if (range > max(0.05, top * 0.15)) {
+                // shortcut: edge axis from the 4 sharpen taps only, add corner taps if diagonals misclassify
+                bool horz = abs(l2 + l3 - 2.0 * lm) >= abs(l0 + l1 - 2.0 * lm);
+                float la = horz ? l2 : l0;
+                float lb = horz ? l3 : l1;
+                float ga = abs(la - lm);
+                float gb = abs(lb - lm);
+                bool neg = ga >= gb;
+                vec3 tn = horz ? (neg ? t2 : t3) : (neg ? t0 : t1);
+                vec2 along = horz ? vec2(texel.x, 0.0) : vec2(0.0, texel.y);
+                vec2 across = (horz ? vec2(0.0, texel.y) : vec2(texel.x, 0.0)) * (neg ? -1.0 : 1.0);
+                vec2 e = base_uv + across * 0.5; // bilinear tap on the pixel boundary = pair average
+                float mid = 0.5 * ((neg ? la : lb) + lm);
+                float gth = 0.25 * max(ga, gb);
+                float dn = 0.0, dp = 0.0, en = 0.0, ep = 0.0;
+                bool hit_n = false, hit_p = false;
+                // walk the edge both ways (1,2,3,4,6..16 px) to find where the stair step ends
+                for (int i = 0; i < 10 && !(hit_n && hit_p); i++) {
+                    float s = i < 4 ? float(i + 1) : float(2 * i - 2);
+                    if (!hit_n) {
+                        dn = s;
+                        en = dot(textureLod(u_tex, clamp(e - along * s, 0.0, 1.0), 0.0).rgb, LUMA) - mid;
+                        hit_n = abs(en) >= gth;
+                    }
+                    if (!hit_p) {
+                        dp = s;
+                        ep = dot(textureLod(u_tex, clamp(e + along * s, 0.0, 1.0), 0.0).rgb, LUMA) - mid;
+                        hit_p = abs(ep) >= gth;
+                    }
+                }
+                float span = ((dn < dp ? en : ep) < 0.0) != (lm - mid < 0.0) ? 0.5 - min(dn, dp) / (dn + dp) : 0.0;
+                float sub = smoothstep(0.0, 1.0, abs(0.25 * (l0 + l1 + l2 + l3) - lm) / range);
+                // centre is an extremum across the edge = 1px wire or speck: leave it alone
+                float ridge = (la - lm) * (lb - lm) > 0.0 ? smoothstep(0.3, 0.7, min(ga, gb) / max(ga, gb)) : 0.0;
+                aa = min(max(span, sub * sub * 0.6), 0.5) * (1.0 - ridge);
+                col = mix(col, tn, aa);
+            }
+        }
+        if (u_sharpen > 0.0) {
+            float gain = u_sharpen * 0.85 * (1.0 - 2.0 * aa); // don't re-harden a smoothed edge
+            float lc = dot(col, LUMA);
+            float delta = clamp((lc - 0.25 * (l0 + l1 + l2 + l3)) * gain, -28.0 / 255.0, 28.0 / 255.0);
+            col = clamp(col + clamp(delta, min(lo-lc,0.), max(hi-lc,0.)), 0.0, 1.0);
+        }
     }
 
     if (u_has_shock != 0) {
@@ -3597,6 +4199,16 @@ layout(location = 0) out vec4 out_sky;
 {GLSL_COMMON_NOISE}
 
 uniform sampler3D u_cloud_noise_3d;
+uniform vec2 u_sky_size;
+uniform int u_cloud_detail;
+uniform vec3 u_sky_right, u_sky_up, u_sky_back;
+uniform vec4 u_sky_frustum; // horizontal/vertical tangent, angular guard, mirrored view
+bool sky_visible(vec3 ray) {{
+    vec2 slope = u_sky_frustum.xy;
+    float z = -dot(ray, u_sky_back);
+    vec2 xy = abs(vec2(dot(ray, u_sky_right), dot(ray, u_sky_up)));
+    return all(lessThanEqual(xy, slope * z + u_sky_frustum.z * (1.0 + slope)));
+}}
 uniform vec3 u_sun_dir;
 uniform vec3 u_sun_color;
 uniform vec3 u_atmo_origin;
@@ -3607,7 +4219,7 @@ uniform vec4 u_cloud_p1; // storm, shadow_strength, seed, time_offset
 
 float hg_phase(float cos_t, float g) {{
     float g2 = g * g;
-    float d = max(1.0 + g2 - 2.0 * g * cos_t, 0.01);
+    float d = max((1.0-g)*(1.0-g) + 2.0*g*(1.0-cos_t), 1e-5);
     return (1.0 - g2) / (12.566370614 * d * sqrt(d));
 }}
 
@@ -3627,25 +4239,69 @@ float weather_cov(vec2 xz, float cov_param, float seed, float time_off) {{
     return clamp((merged - (0.68 - cov_param * 0.42)) / 0.28, 0.0, 1.0);
 }}
 
-float sample_cloud_density(vec3 p, float cov_param, float erosion, float seed, float time_off) {{
+float cloud_h_prof(float y) {{
+    float h_frac = clamp((y - 1200.0) / 1400.0, 0.0, 1.0);
+    return smoothstep(0.0, 0.14, h_frac) * (1.0 - smoothstep(0.35, 1.0, h_frac));
+}}
+
+// `cov` is weather_cov at p.xz; callers sharing an xz column pass it once.
+float cloud_density_cov(vec3 p, float cov, float erosion, float seed, float time_off) {{
     float h_frac = clamp((p.y - 1200.0) / 1400.0, 0.0, 1.0);
-    float h_prof = smoothstep(0.0, 0.14, h_frac) * smoothstep(1.0, 0.35, h_frac);
-    if (h_prof <= 0.001) return 0.0;
-    float cov = weather_cov(p.xz, cov_param, seed, time_off);
-    if (cov <= 0.001) return 0.0;
+    float h_prof = cloud_h_prof(p.y);
+    if (h_prof <= 0.001 || cov <= 0.001) return 0.0;
     vec3 uvw = (p + vec3(time_off * 18.0 + seed * 41.0, 0.0, seed * 29.0)) * vec3(1.0 / 3200.0, 1.0 / 1800.0, 1.0 / 3200.0);
-    vec4 n3 = texture(u_cloud_noise_3d, uvw);
+    // Height shear and vertical growth in the advected weather field.
+    if (u_cloud_detail != 0) {{
+        uvw += time_off * vec3((h_frac - 0.32) * 0.0015, -0.0006, h_frac * 0.0005);
+    }}
+    // Vary the shape of the large lobes without applying a second wind translation.
+    vec3 warped = uvw;
+    if (u_cloud_detail != 0) {{
+        warped += (textureLod(u_cloud_noise_3d, uvw * 1.83, 0.0).gba - 0.46) * 0.063;
+    }}
+    vec4 n3 = textureLod(u_cloud_noise_3d, warped, 0.0);
     float base_n = n3.r;
     float det_n = n3.g * 0.625 + n3.b * 0.25 + n3.a * 0.125;
-    float d = cov * h_prof * (0.45 + 0.65 * base_n) - erosion * (1.0 - det_n) * 0.48;
+    float shape = cov * h_prof * (0.25 + base_n) + (det_n - 0.50) * 0.92;
+    float dome = (base_n - 0.5) * 0.42 - (n3.g - 0.46) * 0.26;
+    // RGBA8 noise lies in [0,1], so `edge` below lies in [-0.6808, 0.7992]. If even the most
+    // favourable edge keeps `mass` negative the smoothstep is exactly 0: skip the three fetches.
+    if (u_cloud_detail != 0
+        && shape + dome - 0.27 - erosion * 0.47 + 0.84 * max(erosion * 0.80, erosion * -0.69) < 0.0) return 0.0;
+    // Shape separate billows within the broad weather field, then erode their edges.
+    vec3 flow = u_cloud_detail != 0 ? time_off * vec3(0.0007, -0.0012, 0.0009) : vec3(0.0);
+    vec4 fine = textureLod(u_cloud_noise_3d, uvw * 4.71 + flow, 0.0);
+    float detail = dot(fine.gba,vec3(0.51,0.32,0.17));
+    if (u_cloud_detail != 0) {{
+        // Distort smaller lobes by the larger flow. Preserve opaque cores at high coverage.
+        vec3 q = uvw * 13.1 + (fine.gba - 0.5) * 0.21 + flow * 2.3;
+        vec4 wisps = textureLod(u_cloud_noise_3d, q, 0.0);
+        float billow = dot(wisps.gba - 0.46, vec3(0.57,0.29,0.14));
+        // Break up the silhouette at a finer scale, with the same field in the light march.
+        vec3 curl = (wisps.gba - 0.46) * 0.18;
+        vec4 fine3 = textureLod(u_cloud_noise_3d, q * 2.73 + curl, 0.0);
+        float edge = (detail - 0.46) * 0.74 + billow * 0.52 + (fine3.g - 0.46) * 0.22;
+        // Coherent domes with a broad base and smaller turbulent edges.
+        float mass = shape + dome + erosion * edge * 0.84 - 0.27 - erosion * 0.47;
+        return smoothstep(0.0, 0.22, mass) * min(1.0, cov * h_prof * 3.0);
+    }}
+    float d = (shape - 0.24 - erosion * (1.0 - detail) * 0.83) * 4.0;
     return clamp(d, 0.0, 1.0);
 }}
 
+float sample_cloud_density(vec3 p, float cov_param, float erosion, float seed, float time_off) {{
+    if (cloud_h_prof(p.y) <= 0.001) return 0.0;
+    return cloud_density_cov(p, weather_cov(p.xz, cov_param, seed, time_off), erosion, seed, time_off);
+}}
+
 void main() {{
-    float az = (gl_FragCoord.x / 1024.0 - 0.5) * 6.28318530718;
-    float el = mix(u_sky_min_el, 1.57079632679, gl_FragCoord.y / 512.0);
+    float az = (gl_FragCoord.x / u_sky_size.x - 0.5) * 6.28318530718;
+    float el = mix(u_sky_min_el, 1.57079632679, gl_FragCoord.y / u_sky_size.y);
     float ce = cos(el);
     vec3 rd = normalize(vec3(sin(az) * ce, sin(el), cos(az) * ce));
+    // Row 0 always bakes: the backdrop clamps every ray below u_sky_min_el onto it.
+    if (gl_FragCoord.y >= 1.0 && u_sky_frustum.z > 0.0 && !sky_visible(rd)
+        && (u_sky_frustum.w == 0.0 || !sky_visible(rd * vec3(1,-1,1)))) discard;
     vec3 sd = normalize(u_sun_dir);
     vec3 sc = u_sun_color;
     float cloud_storm = u_cloud_p1.x;
@@ -3658,6 +4314,12 @@ void main() {{
     vec3 zenith_col = vec3(0.14 * (1.0 - storm * 0.45), 0.26 * (1.0 - storm * 0.42), 0.52 * (1.0 - storm * 0.30));
     vec3 sky = mix(haze_col * 0.85 * (0.35 * rayleigh + 0.65 * mie_density), zenith_col * rayleigh, zenith_t);
     float cos_t = clamp(dot(rd, sd), -1.0, 1.0);
+    // Low sun: short wavelengths scatter out of direct light, but fill cloud shadows.
+    float dusk = (1.0 - smoothstep(0.02, 0.36, sd.y)) * smoothstep(-0.18, 0.0, sd.y) * rayleigh;
+    float facing = pow(max(cos_t, 0.0), 2.0);
+    float band = exp(-abs(rd.y - sd.y) * 4.5);
+    sky *= mix(vec3(1.0), vec3(0.29,0.46,0.72), dusk * smoothstep(0.0, 0.68, rd.y));
+    sky += dusk * facing * band * sc * vec3(0.92,0.16,0.09);
     float mie = hg_phase(cos_t, 0.72) * 0.65 + hg_phase(cos_t, 0.96) * 0.35;
     sky += sc * mie * 0.75 * (1.0 - storm * 0.55) * mie_density;
     if (cos_t > 0.9992) {{
@@ -3686,11 +4348,34 @@ void main() {{
         // Second altocumulus deck (5.8 km)
         if (alto_p > 0.01 && (5800.0 - u_atmo_origin.y) * rd.y > 0.0) {{
             float ta = (5800.0 - u_atmo_origin.y) / rd.y;
-            vec2 ap = (u_atmo_origin.xz + rd.xz * ta) * 0.00024 + vec2(seed * 19.1 + t_off * 0.004, seed * 11.7);
-            float an = ff_fbm(vec3(ap.x, 0.8, ap.y));
-            float aa = smoothstep(0.58 - alto_p * 0.28, 0.82, an) * smoothstep(0.01, 0.16, abs(rd.y)) * 0.58;
+            vec2 ap = (u_atmo_origin.xz + rd.xz * ta) * 0.00064 + vec2(seed * 19.1 + t_off * 0.004, seed * 11.7);
+            float an = ff_fbm5(vec3(ap.x, 0.8, ap.y));
+            float relief = 0.0;
+            if (u_cloud_detail != 0) {{
+                // Wind-sheared high deck. Integrate multiple heights and compare sunward density.
+                vec3 base = vec3(ap.x*1.1, 0.0, ap.y*2.2);
+                float depth = 0.0;
+                float occlusion = 0.0;
+                for (int k = 0; k < 6; k++) {{
+                    float h = (float(k) + 0.5) / 6.0 - 0.5;
+                    vec3 q = base + rd * (h * 0.18 / max(abs(rd.y), 0.08));
+                    q.y += t_off * 0.001;
+                    vec3 warp = (textureLod(u_cloud_noise_3d, q * 0.39, 0.0).gba - 0.46) * 0.09;
+                    q += warp;
+                    vec3 turbulence = textureLod(u_cloud_noise_3d, q * 3.3, 0.0).gba - 0.46;
+                    q += turbulence * 0.12;
+                    float body = an - abs(h) * 0.22 + dot(turbulence,vec3(0.24,0.14,0.07));
+                    float d = smoothstep(0.48,0.72,body + (textureLod(u_cloud_noise_3d,q,0.0).r-0.5)*0.49);
+                    float shade = textureLod(u_cloud_noise_3d,q+sd*0.055,0.0).r;
+                    depth += d;
+                    occlusion += d * shade;
+                }}
+                an = mix(an,0.36 + depth * 0.068,0.75);
+                relief = clamp((0.54 - occlusion / max(depth,0.01))*1.3, -0.26, 0.26);
+            }}
+            float aa = smoothstep(0.57 - alto_p * 0.28, 0.78, an) * smoothstep(0.01, 0.16, abs(rd.y)) * 0.58;
             vec3 acol = mix(vec3(0.24, 0.28, 0.36) * (1.0 - cloud_storm * 0.4), sc * 0.95, 0.45 + 0.4 * hg_phase(cos_t, 0.65));
-            sky = mix(sky, acol, aa);
+            sky = mix(sky, acol * (1.0 + relief) * mix(vec3(1.0),vec3(1.8,0.92,0.65),dusk), aa);
         }}
 
         // Main raymarched volumetric cumulus (1.2 km .. 2.6 km)
@@ -3699,41 +4384,75 @@ void main() {{
             float a1 = (2600.0 - u_atmo_origin.y) / rd.y;
             float t0 = max(min(a0, a1), 0.0);
             float t1 = max(t0, min(max(a0, a1), 28000.0));
-            const int STEPS = 28;
+            int STEPS = u_cloud_detail != 0 ? 64 : 28;
             float dt = (t1 - t0) / float(STEPS);
             float ign = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y));
             vec3 acc = vec3(0.0);
             float trans = 1.0;
-            for (int i = 0; i < STEPS; i++) {{
+            // t1 == t0: the ray never enters the slab, every sample sits at the eye outside it.
+            for (int i = 0; i < STEPS && t1 > t0; i++) {{
                 if (trans < 0.02) break;
-                float t = t0 + (float(i) + ign) * dt;
+                float t = t0 + (float(i) + mix(0.5,ign,u_cloud_detail != 0 ? 0.055 : 0.24)) * dt;
                 vec3 p = u_atmo_origin + rd * t;
-                float d = sample_cloud_density(p, cov_p, ero_p, seed, t_off);
+                // Coverage depends on xz only; the openSky probe straight above p reuses it.
+                float cov_here = cloud_h_prof(p.y) > 0.001 ? weather_cov(p.xz, cov_p, seed, t_off) : 0.0;
+                float d = cloud_density_cov(p, cov_here, ero_p, seed, t_off);
                 if (d > 0.002) {{
                     float tau = 0.0;
                     for (int ls = 1; ls <= 4; ls++) {{
-                        float lt = float(ls) * 140.0;
-                        tau += sample_cloud_density(p + sd * lt, cov_p, ero_p, seed, t_off) * 140.0 * 0.0055;
+                        // Cubic spacing resolves close folds and reaches deeper into the cloud.
+                        float lt = u_cloud_detail != 0 ? float(ls*ls*ls)*25.0 : float(ls*ls)*65.0;
+                        float segment = u_cloud_detail != 0 ? float(3*ls*ls - 3*ls + 1)*25.0 : float(2*ls-1)*65.0;
+                        tau += sample_cloud_density(p + sd * lt, cov_p, ero_p, seed, t_off) * segment * 0.006;
                     }}
-                    float ms = 0.0, a = 1.0, b = 1.0, c = 1.0;
-                    for (int k = 0; k < 4; k++) {{
-                        float ph = mix(hg_phase(cos_t, 0.62 * c), hg_phase(cos_t, -0.22 * c), 0.42) + 0.025 * hg_phase(cos_t, 0.86 * c);
-                        ms += a * exp(-tau * b) * (0.55 + 0.45 * ph);
-                        a *= 0.52; b *= 0.38; c *= 0.55;
-                    }}
-                    ms /= 2.05;
-                    float powder = 1.0 - exp(-d * 4.5);
                     float h_in = clamp((p.y - 1200.0) / 1400.0, 0.0, 1.0);
                     vec3 amb = mix(vec3(0.30, 0.34, 0.42), vec3(0.84, 0.88, 0.95), h_in) * (1.0 - cloud_storm * 0.45);
-                    vec3 light = sc * (1.35 * ms * powder * (1.0 - cloud_storm * 0.42)) + amb * 0.45;
-                    float step_ext = exp(-d * dt * 0.0032);
+                    amb *= mix(vec3(1.0), vec3(0.38,0.43,0.76), dusk);
+                    vec3 light;
+                    if (u_cloud_detail != 0) {{
+                        // The optically thick underside sees mostly skylight. Sunlit folds retain warm highlights.
+                        float wrap = pow(max(cos_t, 0.0), 6.0);
+                        // Multi-order scattering from the same optical depth: each order is dimmer,
+                        // penetrates deeper and loses phase anisotropy, so shadows grade softly.
+                        float lobe = 0.62 + 0.95 * wrap;
+                        float iso = 0.80 + 0.30 * h_in;
+                        float ms = 0.0, oa = 1.0, ob = 1.32, oc = 1.0;
+                        for (int k = 0; k < 3; k++) {{
+                            ms += oa * exp(-tau * ob) * mix(iso, lobe, oc);
+                            oa *= 0.45; ob *= 0.36; oc *= 0.4;
+                        }}
+                        // Powder: thin sunlit edges lack in-scattered light when seen away from the sun.
+                        float powder = 1.0 - 0.25 * exp(-tau * 2.0) * (1.0 - wrap);
+                        float openSky = 1.0 - cloud_density_cov(p + vec3(0, 95, 0), cov_here, ero_p, seed, t_off);
+                        float openness = mix(0.17, 0.76, smoothstep(0.0, 0.85, h_in)) + openSky * 0.32;
+                        vec3 fill = amb * (0.22 + 0.8 * openness) + haze_col * (0.045 * (1.0 - h_in));
+                        vec3 beam = sc * mix(vec3(1.0),vec3(1.56,1.00,0.56),dusk);
+                        float scatter = ms * powder;
+                        light = fill + beam * scatter * (1.0 - cloud_storm * 0.48);
+                        // Aerial perspective along the actual eye-to-sample path, excluding the sun disk.
+                        float air = 1.0 - exp(-t * (0.000026 * rayleigh + 0.000035 * mie_density));
+                        light = mix(light, mix(zenith_col, haze_col, 1.0 - zenith_t), air);
+                    }} else {{
+                        float ms = 0.0, a = 1.0, b = 1.0, c = 1.0;
+                        for (int k = 0; k < 4; k++) {{
+                            float ph = mix(hg_phase(cos_t, 0.62 * c), hg_phase(cos_t, -0.22 * c), 0.42) + 0.025 * hg_phase(cos_t, 0.86 * c);
+                            ms += a * exp(-tau * b) * (0.55 + 0.45 * ph);
+                            a *= 0.52; b *= 0.38; c *= 0.55;
+                        }}
+                        ms /= 2.05;
+                        float powder = 0.48 + 0.52 * (1.0 - exp(-d * 4.5));
+                        vec3 direct = sc * mix(vec3(1.0), vec3(1.74,0.98,0.46), dusk);
+                        float rim = facing * exp(-tau * 1.8);
+                        light = direct * (1.8 * ms * powder + rim * dusk) * (1.0 - cloud_storm * 0.42) + amb * 0.36;
+                    }}
+                    float step_ext = exp(-d * dt * (u_cloud_detail != 0 ? 0.0065 : 0.005));
                     acc += trans * light * (1.0 - step_ext);
                     trans *= step_ext;
                 }}
             }}
             float hor_fade = smoothstep(0.006, 0.11, abs(rd.y));
             vec3 cloud_sky = mix(sky, acc + sky * trans, hor_fade);
-            sky = mix(sky, cloud_sky, 0.96);
+            sky = mix(sky, cloud_sky, u_cloud_detail != 0 ? 1.0 : 0.96);
         }}
     }}
 
@@ -4588,6 +5307,84 @@ mod tests {
             user_glsl_lines("ERROR: 56: unknown format", 53, 5),
             "ERROR: 56: unknown format (your file starts at expanded line 53)"
         );
+    }
+
+    #[test]
+    fn sky_bake_frustum_cut_keeps_the_row_below_horizon_rays_clamp_to() {
+        let fs = vol_sky_bake_fs();
+        assert_eq!(fs.matches("discard;").count(), 1);
+        let cut = fs
+            .split_once("discard;")
+            .unwrap()
+            .0
+            .rsplit_once("if (")
+            .unwrap()
+            .1;
+        assert!(
+            cut.starts_with("gl_FragCoord.y >= 1.0 && u_sky_frustum.z > 0.0 &&"),
+            "{cut}"
+        );
+    }
+
+    #[test]
+    fn timber_fiber_lobe_is_gated_and_stays_out_of_shared_lighting() {
+        let fs = mesh_fs();
+        assert_eq!(fs.matches("uniform bool u_is_timber;").count(), 1);
+        assert_eq!(fs.matches("if (u_is_timber && ").count(), 1);
+        assert!(!screen_lighting().contains("u_is_timber"));
+    }
+
+    #[test]
+    fn timber_knots_are_gated_and_move_every_photo_map_together() {
+        let fs = mesh_fs();
+        assert_eq!(
+            fs.matches("if (u_has_tex[0] != 0 && u_is_timber) {")
+                .count(),
+            1
+        );
+        for uv in [
+            "buv += wood_off;",
+            "ruv += wood_off;",
+            "nuv += wood_off;",
+            "sel_uv(u_tex_uv[3]) + wood_off",
+        ] {
+            assert_eq!(fs.matches(uv).count(), 1, "{uv}");
+        }
+        assert!(!screen_lighting().contains("wood_"));
+    }
+
+    #[test]
+    fn cinematic_leaves_spend_sss_wrap_on_transmission_not_the_stylized_branch() {
+        let fs = mesh_fs();
+        assert_eq!(fs.matches("leaf_pbr ? 0.0 : u_npr_sss_wrap,").count(), 1);
+        assert_eq!(fs.matches("leaf_pbr ? u_npr_sss_wrap : 0.0;").count(), 1);
+        assert!(!screen_lighting().contains("leaf_pbr"));
+    }
+
+    #[test]
+    fn leaf_mottle_is_footprint_gated_and_drives_transmission() {
+        let fs = mesh_fs();
+        let gate = fs.find("if (mot_fp < 0.75) {").unwrap();
+        assert!(gate < fs.find("leaf_mottle = (2.0 * ff_noise(").unwrap());
+        let transmission = fs
+            .split_once("float sc = leaf_back")
+            .unwrap()
+            .1
+            .split(';')
+            .next()
+            .unwrap();
+        assert!(transmission.contains("leaf_mottle") && transmission.contains("leaf_vein"));
+        assert!(!screen_lighting().contains("leaf_mottle"));
+    }
+
+    #[test]
+    fn leaf_minor_veins_run_only_inside_their_footprint_gate() {
+        let fs = mesh_fs();
+        let gated = fs.split_once("k * net_fp < 0.4; k *= 3.0) {").unwrap().1;
+        assert!(gated.split('}').next().unwrap().contains("ff_leaf_net("));
+        // Definition plus the one gated call.
+        assert_eq!(fs.matches("ff_leaf_net(").count(), 2);
+        assert!(!screen_lighting().contains("leaf_net"));
     }
 
     /// `build_custom_mesh_fs` of `source` with one `u_xtra` vec4 uniforms key.

@@ -56,6 +56,9 @@ struct FrameCtx<'a> {
     sensors: Option<Sensors>,
     /// `auto.exposure` gain on every frame's exposure (1 without a metered change).
     exposure_gain: f64,
+    gpu_profile: Option<Arc<OnceLock<J>>>,
+    /// Cinematic RGB video only: when each frame reached the encoder.
+    frame_done: Option<std::sync::Mutex<Vec<std::time::Instant>>>,
 }
 
 impl FrameCtx<'_> {
@@ -169,6 +172,9 @@ pub(super) struct Rendered {
     pub(super) ui: Option<J>,
     /// `(pass, name, frames drawn)` of every screen pass that drew.
     pub(super) screen_rows: Vec<(usize, String, usize)>,
+    pub(super) gpu_profile: Option<J>,
+    /// Monotonic time each frame reached the encoder (empty unless a cinematic RGB video).
+    pub(super) frame_done: Vec<std::time::Instant>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,6 +302,9 @@ pub(super) fn render(
         hero_offset,
         sensors,
         exposure_gain: 1.,
+        gpu_profile: (j["gpu_profile"] == J::Bool(true)).then(Default::default),
+        frame_done: (scene.film.cinematic && scene.names.iter().any(|n| n == "rgb"))
+            .then(Default::default),
     };
     let mut files = vec![];
     let mut readabilities = Vec::new();
@@ -352,6 +361,11 @@ pub(super) fn render(
         exposure,
         ui,
         screen_rows,
+        gpu_profile: ctx.gpu_profile.and_then(|p| p.get().cloned()),
+        frame_done: ctx
+            .frame_done
+            .and_then(|m| m.into_inner().ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -441,14 +455,7 @@ fn write_shot(
         None => None,
     };
     for m in movies.iter_mut() {
-        drop(m.child.stdin.take());
-        if !m.child.wait()?.success() {
-            // a stale cached hardware encoder must not fail every later run
-            crate::media::invalidate_encoder_cache(m.profile);
-            return fail(
-                "shot encoding failed; check codec and audio availability (encoder cache cleared, retry re-probes)",
-            );
-        }
+        m.finish()?;
     }
     for m in movies.iter_mut() {
         let o = m.out.take().unwrap();
@@ -733,7 +740,8 @@ fn render_gpu(
         ..
     } = *cameras;
     let count = end - start + 1;
-    let (setup, static_map) = gpu_setup(ctx, frames);
+    let (mut setup, static_map) = gpu_setup(ctx, frames);
+    setup.gpu_profile = ctx.gpu_profile.clone();
     let dynamic_meshes = dynamic_meshes(ctx);
     let mut session = crate::gpu::GpuSession::start(setup, lease)?;
     let frame_workspace = 1usize;
@@ -894,12 +902,14 @@ fn render_gpu(
             Ok(())
         },
     )?;
-    for trailing in session.finish()? {
+    while let Some(ready) = session.next_submitted()? {
         let (p2d, applied) = queued_pose2d
             .pop_front()
             .ok_or("GPU readback without input frame")?;
-        flush_gpu_output(trailing, p2d, applied, &mut gain)?;
+        flush_gpu_output(ready, p2d, applied, &mut gain)?;
     }
+    // every frame is delivered: this only tears the shot down
+    session.finish()?;
     let whys = ["gpu_one_flash_per_frame", "gpu_one_shockwave_per_frame"];
     for (all, why) in impacts_dropped.iter().zip(whys) {
         if !all.is_empty() {
@@ -1068,12 +1078,11 @@ fn deliver_frame(
         Frames::Sequence { .. } => pending.extend(seq_pngs(ctx, f, images, alpha)?),
         Frames::Video(_) => {
             for (i, (_, image)) in images.iter().take(passes).enumerate() {
-                movies[i]
-                    .child
-                    .stdin
-                    .as_mut()
-                    .ok_or("encoder closed")?
-                    .write_all(&image.rgb)?
+                movies[i].write(&image.rgb)?
+            }
+            // completion = read back (GPU included), painted and handed to the encoder, in frame order
+            if let Some(done) = &ctx.frame_done {
+                done.lock().unwrap().push(std::time::Instant::now());
             }
         }
         Frames::Stills(paths) => {
@@ -1308,6 +1317,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                             slot: 0,
                             winding: place.winding() * mesh.winding(&sworld),
                             is_env: false,
+                            cast_shadows: true,
                         });
                     }
                 }
@@ -1340,6 +1350,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                         slot: 0,
                         winding: place.winding() * mesh.winding(&world),
                         is_env: false,
+                        cast_shadows: true,
                     });
                 }
             }
@@ -1377,6 +1388,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                     slot: 0,
                     winding: inst.transform.winding() * mesh.winding(&pworld),
                     is_env: false,
+                    cast_shadows: true,
                 });
             }
         }
@@ -1399,6 +1411,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             slot: 0,
             winding: 1.0,
             is_env: true,
+            cast_shadows: true,
         });
         node_offset += 1;
     }
@@ -1615,6 +1628,7 @@ fn push_instances<'g>(
                     slot: 0,
                     winding: w_sign * mw,
                     is_env: true,
+                    cast_shadows: ig.cast_shadows,
                 });
             }
         }

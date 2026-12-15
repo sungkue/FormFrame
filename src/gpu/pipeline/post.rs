@@ -149,7 +149,52 @@ fn post_ssgi(
         gl.u1f(ssgi_prog, "u_strength", ssgi_str);
         gl.u1f(ssgi_prog, "u_focal", focal_res);
         gl.u2f(ssgi_prog, "u_size", [w as f32, h as f32]);
+        gl.u1i(ssgi_prog, "u_cine_gi", film.cinematic as i32);
+        gl.u1i(ssgi_prog, "u_gi_valid", 0);
+        if let Some(pair) = f.shot.gi_cache {
+            let dst = input.frame & 1;
+            gl.fbo_tex_2d(GL_COLOR_ATTACHMENT1, pair[dst]);
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1]);
+            gl.active_texture(3);
+            gl.bind_texture(GL_TEXTURE_2D, pair[1 - dst]);
+            gl.u1i(ssgi_prog, "u_gi_last", 3);
+            if let Some(prev) = input.prev_view
+                && !prev.ortho
+                && f.shot.gi_frame.get().and_then(|n| n.checked_add(1)) == Some(input.frame)
+            {
+                let cur = input.view;
+                let delta = cur.eye - prev.eye;
+                for (key, axis) in [
+                    ("u_gi_x", prev.right),
+                    ("u_gi_y", prev.up),
+                    ("u_gi_z", prev.back),
+                ] {
+                    gl.u4f(
+                        ssgi_prog,
+                        key,
+                        [
+                            axis.dot(cur.right),
+                            axis.dot(cur.up),
+                            -axis.dot(cur.back),
+                            axis.dot(delta),
+                        ]
+                        .map(|v| v as f32),
+                    );
+                }
+                gl.u1f(
+                    ssgi_prog,
+                    "u_gi_focal",
+                    (prev.focal / f.shot.setup.ss as f64) as f32,
+                );
+                gl.u1i(ssgi_prog, "u_gi_valid", 1);
+            }
+        }
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
+        if f.shot.gi_cache.is_some() {
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+            gl.fbo_tex_2d(GL_COLOR_ATTACHMENT1, 0);
+            f.shot.gi_frame.set(Some(input.frame));
+        }
         hdr.cur = dst_t;
     }
     Ok(())
@@ -413,7 +458,15 @@ fn post_ao_fog(
         gl.u2f(prog, "u_size", [w as f32, h as f32]);
         gl.u1i(prog, "u_ao", i32::from(film.ao));
         gl.u1f(prog, "u_ao_strength", film.ao_strength);
-        gl.u1i(prog, "u_contact", i32::from(film.contact));
+        gl.u1i(
+            prog,
+            "u_contact",
+            if film.contact {
+                1 + i32::from(film.cinematic)
+            } else {
+                0
+            },
+        );
         gl.u1f(prog, "u_focal", focal_res);
         gl.u1i(prog, "u_ortho", i32::from(input.view.ortho));
         gl.u3f(
@@ -767,6 +820,11 @@ fn post_streaks(
         gl.u1i(st_prog, "u_tone", i32::from(film.tone));
         gl.u1i(st_prog, "u_tone_mode", film.tone_mode);
         gl.u1i(st_prog, "u_tonemap_sky", i32::from(sky_tonemapped));
+        gl.u1i(
+            st_prog,
+            "u_expose_sky",
+            i32::from(film.background_source.takes_exposure()),
+        );
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
         gl.bind_texture(GL_TEXTURE_2D, hdr.cur);
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -813,6 +871,11 @@ fn post_bloom(f: &FrameCtx, progs: &Programs, rts: &[GLuint; 6], cur_hdr: GLuint
         gl.u1f(progs.bloom_extract, "u_threshold", threshold);
         gl.u1f(progs.bloom_extract, "u_exposure", input.lights.exposure);
         gl.u1i(progs.bloom_extract, "u_apply_exposure", i32::from(film.pbr));
+        gl.u1i(
+            progs.bloom_extract,
+            "u_expose_sky",
+            i32::from(film.background_source.takes_exposure()),
+        );
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
 
         gl.use_program(progs.bloom_blur);
@@ -903,7 +966,11 @@ fn post_tonemap_final(
         level_scale: bloom_level_scale,
     } = *bloom;
     let distortion = film.lens.map_or(0.0f32, |l| l.distortion);
-    let need_final_fx = film.ca.is_some_and(|v| v > 0.0)
+    // alpha is read from the scene target, which this blend never touches: on a transparent film it would
+    // mix the black background into the silhouette rgb while the delivered coverage stays the same
+    let cine_edges = film.cinematic && f.shot.setup.ss == 1 && !film.transparent;
+    let need_final_fx = cine_edges
+        || film.ca.is_some_and(|v| v > 0.0)
         || film.sharpen.is_some_and(|v| v > 0.0)
         || distortion.abs() > 1e-5
         || input.impact_flash.is_some()
@@ -958,8 +1025,18 @@ fn post_tonemap_final(
     gl.u1i(progs.tonemap_grade, "u_tone_mode", film.tone_mode);
     gl.u1i(
         progs.tonemap_grade,
+        "u_cine_shoulder",
+        i32::from(film.cinematic),
+    );
+    gl.u1i(
+        progs.tonemap_grade,
         "u_tonemap_sky",
         i32::from(sky_tonemapped),
+    );
+    gl.u1i(
+        progs.tonemap_grade,
+        "u_expose_sky",
+        i32::from(film.background_source.takes_exposure()),
     );
     if let Some([lift, gamma, gain]) = film.balance {
         gl.u1i(progs.tonemap_grade, "u_has_balance", 1);
@@ -1012,6 +1089,7 @@ fn post_tonemap_final(
         gl.u2f(final_prog, "u_size", [w as f32, h as f32]);
         gl.u1f(final_prog, "u_ca", film.ca.unwrap_or(0.0));
         gl.u1f(final_prog, "u_sharpen", film.sharpen.unwrap_or(0.0));
+        gl.u1i(final_prog, "u_cine_edges", i32::from(cine_edges));
         gl.u1f(final_prog, "u_distortion", distortion);
         if let Some(fl) = input.impact_flash {
             gl.u1i(final_prog, "u_has_flash", 1);

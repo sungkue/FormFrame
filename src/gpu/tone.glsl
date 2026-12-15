@@ -1,3 +1,4 @@
+uniform int u_cine_shoulder;
 vec3 agx_tm(vec3 rgb) {
     mat3 inset = mat3(
         0.84248, 0.04233, 0.04238,
@@ -29,5 +30,15 @@ vec3 tone_color(vec3 rgb) {
         return clamp(vec3(hable_tm(x.r), hable_tm(x.g), hable_tm(x.b)) / w, 0.0, 1.0);
     }
     vec3 v = clamp(rgb, vec3(0.0), vec3(1e15));
-    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0);
+    vec3 pc = clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0);
+    if (u_cine_shoulder == 0) return pc;
+    // Shoulder: per-channel ACES skews bright saturated hues (orange -> yellow) and hard-clips each
+    // channel. Map the max channel once and scale the ratios instead, then hand back to per-channel
+    // near the clip so extreme highlights still roll to white. Neutrals (r=g=b) map identically, and
+    // below the shoulder the result is plain ACES.
+    float m = max(v.r, max(v.g, v.b));
+    float tm = clamp((m * (2.51 * m + 0.03)) / (m * (2.43 * m + 0.59) + 0.14), 0.0, 1.0);
+    vec3 hp = v * (tm / max(m, 1e-6));
+    float w = smoothstep(0.5, 0.85, tm) * (1.0 - smoothstep(0.93, 1.0, tm));
+    return clamp(mix(pc, hp, 0.45 * w), 0.0, 1.0);
 }

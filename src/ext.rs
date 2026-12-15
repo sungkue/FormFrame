@@ -287,9 +287,19 @@ pub fn flight_anchor(
     Ok((Arc::new(move |t| anchor.transform_at(t)), track, ms))
 }
 
+/// World-space air velocity (m/s). Debug must include every parameter affecting
+/// the sample because the particle solver uses it in its bake cache key.
+pub trait ParticleWind: Send + Sync + std::fmt::Debug {
+    fn velocity(&self, actor_s: f64, pos: V) -> V;
+}
+
 /// 3. Registers physics substep / 2-Way FSI / floating-origin actor coupling hooks.
 pub trait PhysicsStepHook: Send + Sync {
     fn name(&self) -> &str;
+    /// A wind profile for airborne VFX without their own explicit wind.
+    fn particle_wind(&self, _job: &J) -> R<Option<Arc<dyn ParticleWind>>> {
+        Ok(None)
+    }
     /// Baked events in actor seconds, named CODE or CODE:target.
     fn event_marks(&self, _job: &J, _fps: f64) -> R<Vec<(String, f64)>> {
         Ok(Vec::new())
@@ -415,6 +425,9 @@ pub struct FrameSample<'a> {
 }
 
 pub trait PreparedRenderShot: Send + Sync {
+    /// Events from the actual motion bake, in actor frames. Avoid a second solve or a truncated report.
+    fn physics_events(&self, _emit: &mut dyn FnMut(&str, &str, usize, V)) {}
+
     fn stage(&self) -> RenderStage;
     fn create_gpu_state(
         &self,
@@ -511,6 +524,7 @@ pub struct ExtensionRegistry {
     clis: Vec<Arc<dyn CliHook>>,
     /// [`job_schema`] of this registry, built on first use.
     schema: OnceLock<RegisteredSchema>,
+    op_identity: OnceLock<u64>,
 }
 
 struct RegisteredSchema {
@@ -529,6 +543,7 @@ impl ExtensionRegistry {
         self
     }
     pub fn register_op<T: CustomOpHandler + 'static>(&mut self, h: T) -> &mut Self {
+        self.op_identity.take();
         self.ops.push(Arc::new(h));
         self
     }
@@ -558,6 +573,17 @@ impl ExtensionRegistry {
     }
     pub fn find_op(&self, name: &str) -> Option<&Arc<dyn CustomOpHandler>> {
         self.ops.iter().find(|h| h.spec().op == name)
+    }
+    /// Clients must not submit a newly discovered operation to an older daemon.
+    pub(crate) fn op_identity(&self) -> u64 {
+        use crate::contract_types::fnv1a64;
+        *self.op_identity.get_or_init(|| {
+            self.op_specs().fold(1, |id: u64, spec| {
+                id.rotate_left(1)
+                    ^ fnv1a64(spec.op.as_bytes())
+                    ^ fnv1a64(spec.schema.dump().as_bytes())
+            })
+        })
     }
     /// Discovery and validation must use the first registration, just like find_op.
     pub(crate) fn op_specs(&self) -> impl Iterator<Item = CustomOpSpec> + '_ {

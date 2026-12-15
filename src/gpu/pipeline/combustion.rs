@@ -43,6 +43,10 @@ impl Checkpoint {
             || prev.smoke.to_bits() != c.smoke.to_bits()
             || prev.turbulence.to_bits() != c.turbulence.to_bits()
             || prev.fuel.to_bits() != c.fuel.to_bits()
+            || prev.dir.map(f32::to_bits) != c.dir.map(f32::to_bits)
+            || prev.jet_speed.to_bits() != c.jet_speed.to_bits()
+            || prev.nozzle.map(f32::to_bits) != c.nozzle.map(f32::to_bits)
+            || prev.ground_deflect.to_bits() != c.ground_deflect.to_bits()
         {
             return false;
         }
@@ -55,6 +59,18 @@ impl Checkpoint {
 fn feed(c: Combustion, tick: usize) -> f32 {
     let time = tick as f32 / 60.;
     c.fuel * ((c.duration - time) * 60.).clamp(0., 1.)
+}
+
+/// Where the spill light sits: 0.154 widths past the nozzle, farther along a fast jet.
+fn fire_center(c: Combustion) -> [f32; 3] {
+    let reach = 0.154 + (0.03 * c.jet_speed).min(0.3);
+    let [x, y, z] = std::array::from_fn(|i| c.nozzle[i] + c.dir[i] * reach);
+    [x, y.max(0.05), z]
+}
+
+/// Cold flow clears the jet for a quarter second after the fuel ends.
+fn thrust(c: Combustion, tick: usize) -> f32 {
+    (1. - (tick as f32 / 60. - c.duration) * 4.).clamp(0., 1.)
 }
 
 impl Volume {
@@ -145,6 +161,11 @@ impl Volume {
         gl.u3f(p, "u_wind", c.wind);
         gl.u1f(p, "u_smoke", c.smoke);
         gl.u1f(p, "u_turbulence", c.turbulence);
+        gl.u3f(p, "u_dir", c.dir);
+        gl.u3f(p, "u_nozzle_uv", c.nozzle);
+        // shortcut: past 16 widths/s one step crosses a quarter of the box, substep to go faster.
+        gl.u1f(p, "u_jet_speed", c.jet_speed.min(16.));
+        gl.u1f(p, "u_ground_deflect", c.ground_deflect);
         while self.tick < target {
             let src = &self.levels[self.tick % 2];
             let dst = &self.levels[1 - self.tick % 2];
@@ -156,6 +177,7 @@ impl Volume {
             gl.bind_texture(GL_TEXTURE_2D, src.flow);
             gl.u1f(p, "u_t", time);
             gl.u1f(p, "u_feed", feed(c, self.tick));
+            gl.u1f(p, "u_thrust", thrust(c, self.tick));
             gl.draw_arrays(GL_TRIANGLES, 0, 3);
             self.tick += 1;
         }
@@ -172,6 +194,12 @@ impl Volume {
         gl.u1i(p, "u_tone", i32::from(f.shot.setup.film.tone));
         gl.u1i(p, "u_tone_mode", f.shot.setup.film.tone_mode);
         gl.u1i(p, "u_tonemap_sky", i32::from(f.sky_tonemapped));
+        let film = &f.shot.setup.film;
+        gl.u1i(
+            p,
+            "u_expose_sky",
+            i32::from(film.pbr && film.background_source.takes_exposure()),
+        );
         gl.active_texture(0);
         gl.bind_texture(GL_TEXTURE_2D, tex);
         if c.light > 0. {
@@ -196,6 +224,7 @@ impl Volume {
             "u_source",
             (c.origin - f.input.origin).a().map(|x| x as f32),
         );
+        gl.u3f(p, "u_fire", fire_center(c));
         gl.u1f(p, "u_light", c.light);
         gl.u1f(p, "u_width", c.width);
         gl.u1i(p, "u_steps", c.steps as i32);
@@ -237,5 +266,112 @@ mod tests {
         assert!(!checkpoint.reusable(Combustion { duration: 0.3, ..c }, 60));
         assert!(!checkpoint.reusable(Combustion { wind: [1.; 3], ..c }, 60));
         assert!(!checkpoint.reusable(Combustion { fuel: 0.8, ..c }, 60));
+        for jet in [
+            Combustion {
+                dir: [0., -1., 0.],
+                ..c
+            },
+            Combustion { jet_speed: 3., ..c },
+            Combustion {
+                nozzle: [0.5, 0.85, 0.5],
+                ..c
+            },
+            Combustion {
+                ground_deflect: 1.,
+                ..c
+            },
+        ] {
+            assert!(!checkpoint.reusable(jet, 60), "{jet:?}");
+        }
+    }
+
+    #[test]
+    fn combustion_spill_light_stays_put_for_a_campfire() {
+        let c = Combustion::parse(&crate::parse(br#"{"pos":[0,0,0]}"#).unwrap());
+        assert_eq!(fire_center(c.unwrap().unwrap()), [0.5, 0.2, 0.5]);
+    }
+
+    fn fire(extra: &str) -> Combustion {
+        let j = format!(r#"{{"pos":[0,0,0],"width":1,"resolution":32,"t1":5{extra}}}"#);
+        Combustion::parse(&crate::parse(j.as_bytes()).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Chemicals then flow of every voxel after `ticks`, as (position in box widths, RGBA).
+    fn simulate(
+        gl: &Gl,
+        v: &mut Volume,
+        c: Combustion,
+        ticks: usize,
+    ) -> [Vec<([f32; 3], [f32; 4])>; 2] {
+        let vao = gl.gen_vao();
+        v.advance(gl, vao, c, ticks);
+        let ([w, h], n) = (v.size, c.resolution);
+        gl.bind_framebuffer(v.levels[ticks % 2].fbo);
+        [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1].map(|attachment| {
+            let mut raw = vec![0; w * h * 16];
+            gl.read_buffer(attachment);
+            gl.read_pixels_slice(w, h, GL_RGBA, GL_FLOAT, &mut raw);
+            let rgba = |x: usize, y: usize| {
+                std::array::from_fn(|k| {
+                    let at = ((y * w + x) * 4 + k) * 4;
+                    f32::from_ne_bytes(raw[at..at + 4].try_into().unwrap())
+                })
+            };
+            let mut cells = vec![];
+            for z in 0..n {
+                for y in 0..2 * n {
+                    for x in 0..n {
+                        let pos = [x, y, z].map(|i| (i as f32 + 0.5) / n as f32);
+                        cells.push((pos, rgba(z % v.cols * n + x, z / v.cols * 2 * n + y)));
+                    }
+                }
+            }
+            cells
+        })
+    }
+
+    #[test]
+    fn combustion_jet_follows_dir_and_spreads_over_the_ground() {
+        let run = crate::gpu::with_scratch_gl(|gl, _| {
+            let heat = |extra: &str, inside: fn([f32; 3]) -> bool| {
+                let c = fire(extra);
+                let mut v = Volume::new(gl, c.resolution, 16384).unwrap();
+                let [chemicals, flow] = simulate(gl, &mut v, c, 60);
+                v.destroy(gl);
+                for (p, x) in chemicals.iter().chain(&flow) {
+                    assert!(x.iter().all(|x| x.is_finite()), "{extra} {p:?} {x:?}");
+                }
+                if c.jet_speed == 0. && c.dir[1] >= 0. {
+                    assert!(flow.iter().all(|(_, v)| v[1] >= 0.), "{extra}");
+                }
+                chemicals
+                    .iter()
+                    .filter(|(p, _)| inside(*p))
+                    .map(|(_, x)| x[1])
+                    .sum::<f32>()
+            };
+            let ring = |p: [f32; 3]| p[1] < 0.12 && (p[0] - 0.5).hypot(p[2] - 0.5) > 0.3;
+            let right = |p: [f32; 3]| p[0] > 0.75;
+            let left = |p: [f32; 3]| p[0] < 0.25;
+
+            let down = r#","dir":[0,-1,0],"jet_speed":6"#;
+            let spread = heat(down, ring);
+            let through = heat(&format!(r#"{down},"ground_deflect":0"#), ring);
+            assert!(spread > 20. && spread > 5. * through, "{spread} {through}");
+            let fast = heat(r#","dir":[0,-1,0],"jet_speed":50"#, ring);
+            assert!(fast > 20., "{fast}");
+
+            let side = r#","dir":[1,0,0],"jet_speed":6,"nozzle_uv":[0.3,0.5,0.5]"#;
+            let (ahead, behind) = (heat(side, right), heat(side, left));
+            assert!(ahead > 20. && ahead > 5. * behind, "{ahead} {behind}");
+
+            let above = heat("", |p| p[1] > 0.3);
+            assert!(above > 20., "{above}");
+        });
+        if let Err(e) = run {
+            eprintln!("skipped, no GL context: {e}");
+        }
     }
 }

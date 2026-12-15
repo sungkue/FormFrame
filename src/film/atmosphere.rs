@@ -498,16 +498,21 @@ fn cloud_density(p: [f32; 3], cl: CloudConfig, time: f32, tex: &[u8]) -> f32 {
     if cov <= 0.001 {
         return 0.0;
     }
-    let n = cloud_texture(
-        [
-            (p[0] + time * cl.speed * 18.0 + cl.seed * 41.0) / 3200.0,
-            p[1] / 1800.0,
-            (p[2] + cl.seed * 29.0) / 3200.0,
-        ],
-        tex,
-    );
+    // Keep density, light marching and extinction in step with the balanced GPU sky.
+    let uvw = [
+        (p[0] + time * cl.speed * 18.0 + cl.seed * 41.0) / 3200.0,
+        p[1] / 1800.0,
+        (p[2] + cl.seed * 29.0) / 3200.0,
+    ];
+    let n = cloud_texture(uvw, tex);
     let detail = n[1] * 0.625 + n[2] * 0.25 + n[3] * 0.125;
-    (cov * profile * (0.45 + 0.65 * n[0]) - cl.erosion * (1.0 - detail) * 0.48).clamp(0.0, 1.0)
+    let shape = cov * profile * (0.25 + n[0]) + (detail - 0.5) * 0.92;
+    if shape <= 0.24 {
+        return 0.0;
+    }
+    let fine = cloud_texture(uvw.map(|x| x * 4.71), tex);
+    let edge = fine[1] * 0.51 + fine[2] * 0.32 + fine[3] * 0.17;
+    ((shape - 0.24 - cl.erosion * (1.0 - edge) * 0.83) * 4.0).clamp(0.0, 1.0)
 }
 
 fn composite_clouds(
@@ -524,6 +529,9 @@ fn composite_clouds(
     }
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let storm = cl.storm;
+    let dusk = (1.0 - cloud_smooth(0.02, 0.36, sd[1]))
+        * cloud_smooth(-0.18, 0.0, sd[1])
+        * (-origin[1] / 8000.0).exp();
     if cl.cirrus > 0.01 && (9500.0 - origin[1]) * rd[1] > 0.0 {
         let t = (9500.0 - origin[1]) / rd[1];
         let x = (origin[0] + rd[0] * t) * 0.00011 + cl.seed * 7.3 + time * cl.speed * 0.002;
@@ -583,7 +591,7 @@ fn composite_clouds(
         if trans < 0.02 {
             break;
         }
-        let t = t0 + (i as f32 + ign) * dt;
+        let t = t0 + (i as f32 + mix(0.5, ign, 0.24)) * dt;
         let p = std::array::from_fn(|k| origin[k] + rd[k] * t);
         let d = cloud_density(p, cl, time, tex);
         if d <= 0.002 {
@@ -591,8 +599,8 @@ fn composite_clouds(
         }
         let mut tau = 0.0;
         for ls in 1..=4 {
-            let q = std::array::from_fn(|k| p[k] + sd[k] * ls as f32 * 140.0);
-            tau += cloud_density(q, cl, time, tex) * 140.0 * 0.0055;
+            let q = std::array::from_fn(|k| p[k] + sd[k] * (ls * ls) as f32 * 65.0);
+            tau += cloud_density(q, cl, time, tex) * (2 * ls - 1) as f32 * 65.0 * 0.006;
         }
         let (mut ms, mut a, mut b, mut c) = (0.0, 1.0, 1.0, 1.0);
         for _ in 0..4 {
@@ -604,12 +612,16 @@ fn composite_clouds(
             c *= 0.55;
         }
         ms /= 2.05;
-        let powder = 1.0 - (-d * 4.5).exp();
+        let powder = 0.48 + 0.52 * (1.0 - (-d * 4.5).exp());
         let h = ((p[1] - 1200.0) / 1400.0).clamp(0.0, 1.0);
-        let ext = (-d * dt * 0.0032).exp();
+        let ext = (-d * dt * 0.005).exp();
         for k in 0..3 {
             let amb = mix([0.30, 0.34, 0.42][k], [0.84, 0.88, 0.95][k], h) * (1.0 - storm * 0.45);
-            let light = sc[k] * (1.35 * ms * powder * (1.0 - storm * 0.42)) + amb * 0.45;
+            let amb = amb * mix(1., [0.38, 0.43, 0.76][k], dusk);
+            let direct = sc[k] * mix(1., [1.74, 0.98, 0.46][k], dusk);
+            let rim = cos_t.max(0.).powi(2) * (-tau * 1.8).exp();
+            let light =
+                direct * (1.8 * ms * powder + rim * dusk) * (1. - storm * 0.42) + amb * 0.36;
             acc[k] += trans * light * (1.0 - ext);
         }
         trans *= ext;
@@ -635,15 +647,9 @@ pub fn render_sky_hdr_cpu(
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let focal = cam.focal.max(1.0) as f32;
-    let sd = atmo.sun_dir;
     let altitude = atmo.observer_altitude(cam.eye.1);
     let sc = atmo.sun_color_at(altitude);
-    let rayleigh = (-altitude / 8000.0).exp();
-    let mie_density = (-altitude / 1200.0).exp();
     let origin = [cam.eye.0 as f32, altitude, cam.eye.2 as f32];
-    let storm = atmo.clouds.map_or(0.0, |c| {
-        c.storm * ((2600.0 - altitude) / 1400.0).clamp(0.0, 1.0)
-    });
     crate::parallel::rows(&mut out, w, |y, row| {
         let sy = cy - (y as f32 + 0.5);
         for (x, dst) in row.iter_mut().enumerate() {
@@ -656,57 +662,89 @@ pub fn render_sky_hdr_cpu(
                 - cam.back.2 as f32;
             let rl = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
             let rd = [rx / rl, ry / rl, rz / rl];
-            let elev = rd[1].clamp(0.0, 1.0);
-            let zenith_t = elev.powf(0.45);
-            let haze_col = directional_haze_color(rd, sd, sc);
-            let zenith_col = [
-                0.14 * (1.0 - storm * 0.45),
-                0.26 * (1.0 - storm * 0.42),
-                0.52 * (1.0 - storm * 0.30),
-            ];
-            let mut sky = std::array::from_fn(|k| {
-                haze_col[k] * 0.85 * (1.0 - zenith_t) * (0.35 * rayleigh + 0.65 * mie_density)
-                    + zenith_col[k] * zenith_t * rayleigh
-            });
-            let cos_t = (rd[0] * sd[0] + rd[1] * sd[1] + rd[2] * sd[2]).clamp(-1.0, 1.0);
-            let mie = hg_phase(cos_t, 0.72) * 0.65 + hg_phase(cos_t, 0.96) * 0.35;
-            for (k, c) in sky.iter_mut().enumerate() {
-                *c += sc[k] * mie * 0.75 * (1.0 - storm * 0.55) * mie_density;
-            }
-            if cos_t > 0.998 {
-                // The GPU samples its equirectangular sky texture bilinearly, including the sun.
-                let min_el = sky_min_el(altitude);
-                let az = rd[0].atan2(rd[2]);
-                let el = rd[1].clamp(-1.0, 1.0).asin();
-                let tx = (az / std::f32::consts::TAU + 0.5) * 1024.0 - 0.5;
-                let ty = ((el - min_el) / (std::f32::consts::FRAC_PI_2 - min_el)).clamp(0.0, 1.0)
-                    * 512.0
-                    - 0.5;
-                let (ix, iy) = (tx.floor(), ty.floor());
-                let (fx, fy) = (tx - ix, ty - iy);
-                let sample = |x: f32, y: f32| {
-                    let az = ((x.rem_euclid(1024.0) + 0.5) / 1024.0 - 0.5) * std::f32::consts::TAU;
-                    let el = min_el
-                        + (y.clamp(0.0, 511.0) + 0.5) / 512.0
-                            * (std::f32::consts::FRAC_PI_2 - min_el);
-                    let ce = el.cos();
-                    let ct = az.sin() * ce * sd[0] + el.sin() * sd[1] + az.cos() * ce * sd[2];
-                    ((ct - 0.9992) / 0.0007).clamp(0.0, 1.0)
-                };
-                let a = sample(ix, iy) * (1.0 - fx) + sample(ix + 1.0, iy) * fx;
-                let b = sample(ix, iy + 1.0) * (1.0 - fx) + sample(ix + 1.0, iy + 1.0) * fx;
-                let disc = a * (1.0 - fy) + b * fy;
-                for (k, c) in sky.iter_mut().enumerate() {
-                    *c += sc[k] * disc * 9.0 * (1.0 - storm * 0.8);
-                }
-            }
-            if let Some(cl) = atmo.clouds {
-                composite_clouds(&mut sky, (origin, rd), (sd, sc), haze_col, cos_t, cl, time);
-            }
-            *dst = clamp_lum(sky, 14.0);
+            *dst = sky_radiance(atmo, origin, sc, rd, time, true);
         }
     });
     out
+}
+
+/// Linear HDR sky along the unit ray `rd`; `sun_disc` adds the sharp disc on top of the Mie glow.
+fn sky_radiance(
+    atmo: &AtmosphereConfig,
+    origin: [f32; 3],
+    sc: [f32; 3],
+    rd: [f32; 3],
+    time: f32,
+    sun_disc: bool,
+) -> [f32; 3] {
+    let sd = atmo.sun_dir;
+    let altitude = origin[1];
+    let rayleigh = (-altitude / 8000.0).exp();
+    let mie_density = (-altitude / 1200.0).exp();
+    let storm = atmo.clouds.map_or(0.0, |c| {
+        c.storm * ((2600.0 - altitude) / 1400.0).clamp(0.0, 1.0)
+    });
+    let elev = rd[1].clamp(0.0, 1.0);
+    let zenith_t = elev.powf(0.45);
+    let haze_col = directional_haze_color(rd, sd, sc);
+    let zenith_col = [
+        0.14 * (1.0 - storm * 0.45),
+        0.26 * (1.0 - storm * 0.42),
+        0.52 * (1.0 - storm * 0.30),
+    ];
+    let mut sky = std::array::from_fn(|k| {
+        haze_col[k] * 0.85 * (1.0 - zenith_t) * (0.35 * rayleigh + 0.65 * mie_density)
+            + zenith_col[k] * zenith_t * rayleigh
+    });
+    let cos_t = (rd[0] * sd[0] + rd[1] * sd[1] + rd[2] * sd[2]).clamp(-1.0, 1.0);
+    let mie = hg_phase(cos_t, 0.72) * 0.65 + hg_phase(cos_t, 0.96) * 0.35;
+    for (k, c) in sky.iter_mut().enumerate() {
+        *c += sc[k] * mie * 0.75 * (1.0 - storm * 0.55) * mie_density;
+    }
+    if sun_disc && cos_t > 0.998 {
+        // The GPU samples its equirectangular sky texture bilinearly, including the sun.
+        let min_el = sky_min_el(altitude);
+        let az = rd[0].atan2(rd[2]);
+        let el = rd[1].clamp(-1.0, 1.0).asin();
+        let tx = (az / std::f32::consts::TAU + 0.5) * 1024.0 - 0.5;
+        let ty =
+            ((el - min_el) / (std::f32::consts::FRAC_PI_2 - min_el)).clamp(0.0, 1.0) * 512.0 - 0.5;
+        let (ix, iy) = (tx.floor(), ty.floor());
+        let (fx, fy) = (tx - ix, ty - iy);
+        let sample = |x: f32, y: f32| {
+            let az = ((x.rem_euclid(1024.0) + 0.5) / 1024.0 - 0.5) * std::f32::consts::TAU;
+            let el = min_el
+                + (y.clamp(0.0, 511.0) + 0.5) / 512.0 * (std::f32::consts::FRAC_PI_2 - min_el);
+            let ce = el.cos();
+            let ct = az.sin() * ce * sd[0] + el.sin() * sd[1] + az.cos() * ce * sd[2];
+            ((ct - 0.9992) / 0.0007).clamp(0.0, 1.0)
+        };
+        let a = sample(ix, iy) * (1.0 - fx) + sample(ix + 1.0, iy) * fx;
+        let b = sample(ix, iy + 1.0) * (1.0 - fx) + sample(ix + 1.0, iy + 1.0) * fx;
+        let disc = a * (1.0 - fy) + b * fy;
+        for (k, c) in sky.iter_mut().enumerate() {
+            *c += sc[k] * disc * 9.0 * (1.0 - storm * 0.8);
+        }
+    }
+    if let Some(cl) = atmo.clouds {
+        composite_clouds(&mut sky, (origin, rd), (sd, sc), haze_col, cos_t, cl, time);
+    }
+    clamp_lum(sky, 14.0)
+}
+
+/// Linear HDR sky seen from the world origin along `dir` at `time`, for environment lighting.
+/// The sharp sun disc is left out because the direct key light carries it; the sunset glow stays.
+///
+/// Lower horizon: directions with `dir.y < 0` return the horizon haze of their azimuth plus the Mie
+/// glow (and any clouds below an observer above them). No ground is modelled, so a caller wanting
+/// ground bounce must apply its own albedo there.
+pub(crate) fn probe(atmo: &AtmosphereConfig, dir: crate::V, time: f32) -> crate::V {
+    let altitude = atmo.observer_altitude(0.0);
+    let rd = dir.unit().a().map(|c| c as f32);
+    let sc = atmo.sun_color_at(altitude);
+    sky_radiance(atmo, [0.0, altitude, 0.0], sc, rd, time, false)
+        .map(f64::from)
+        .into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,5 +886,58 @@ mod tests {
             min_s = min_s.min(s);
         }
         assert!(min_s < 0.95, "dense clouds should cast some ground shadow");
+    }
+
+    #[test]
+    fn probe_matches_rendered_sky_without_the_sun_disc() {
+        use crate::V;
+        let mut atmo = AtmosphereConfig {
+            altitude_m: 0.0,
+            sun_elevation_deg: 5.0,
+            sun_azimuth_deg: 30.0,
+            sun_dir: sun_direction(5.0, 30.0),
+            sun_color: sun_transmittance(5.0),
+            sun_intensity: 2.4,
+            haze_density: 0.00036,
+            height_fog_density: 0.0005,
+            height_fog_falloff: 0.03,
+            height_fog_base_y: 0.0,
+            volumetric_scatter: 0.45,
+            clouds: Some(CloudConfig {
+                coverage: 0.9,
+                speed: 1.0,
+                ..Default::default()
+            }),
+        };
+        let render = |atmo: &AtmosphereConfig, dir: V| {
+            let back = -dir.unit();
+            let right = back.perp();
+            let cam = CameraBasis {
+                eye: V::default(),
+                right,
+                up: back.cross(right),
+                back,
+                focal: 1.0,
+                ortho: false,
+            };
+            V::from(render_sky_hdr_cpu(atmo, &cam, 1, 1, 3.0)[0].map(f64::from))
+        };
+        let away = V(0.5, 0.6, -0.7);
+        let diff = probe(&atmo, away, 3.0) - render(&atmo, away);
+        assert!(diff.len() < 1e-2, "cloudy sky differs by {diff:?}");
+
+        atmo.clouds = None;
+        let sun = V::from(atmo.sun_dir.map(f64::from));
+        let glow = probe(&atmo, sun, 3.0);
+        assert!(glow.0 > glow.2, "sunset glow must stay warm: {glow:?}");
+        assert!(
+            render(&atmo, sun).0 > glow.0 + 1.0,
+            "sun disc must be excluded"
+        );
+        let opposite = probe(&atmo, V(-sun.0, sun.1, -sun.2), 3.0);
+        assert!(glow.0 > opposite.0 && opposite.2 > opposite.0);
+
+        let down = probe(&atmo, V(0.0, -1.0, 0.0), 3.0);
+        assert!(down.a().iter().all(|c| c.is_finite() && *c > 0.0));
     }
 }
