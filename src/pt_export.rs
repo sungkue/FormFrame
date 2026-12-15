@@ -409,7 +409,7 @@ fn path_overrides_validate_types_and_ranges() {
 pub(crate) fn command(args: &[String]) -> R<()> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|cpu|off]\nExperimental static GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
+            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|metal|cpu|off]\nExperimental static GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
         );
         return Ok(());
     }

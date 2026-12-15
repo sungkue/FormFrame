@@ -7,6 +7,13 @@ def read(name):
     return Path(__file__).with_name(name).read_text(encoding='utf8')
 
 
+def srgb_table():
+    # RGBA8 base color is decoded before interpolation. Scalar maps stay linear.
+    values = [i / 255 for i in range(256)]
+    linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in values]
+    return 'constant float srgbToLinear[256] = {' + ','.join(f'{v:.12e}f' for v in linear) + '};'
+
+
 def generate():
     cu = read('device.cu')
     lib = cu[cu.index('static constexpr float PI'):cu.index('extern "C" __global__')]
@@ -83,7 +90,7 @@ def generate():
     shared = read('metal_shared.h').replace('#pragma once', '')
     if 'E_RES' not in shared:
         shared += '\nconstant int E_RES=' + re.search(r'E_RES=(\d+)', read('energy.h'))[1] + ';\n'
-    out = read('kernel.metal').replace('// SHARED', shared).replace('// INTEGRATOR', lib).replace('// RAYGEN', body)
+    out = read('kernel.metal').replace('// SHARED', shared + srgb_table()).replace('// INTEGRATOR', lib).replace('// RAYGEN', body)
     if re.search(r'optix|__device__|tex2D|params\.|cuda', out, re.I):
         raise ValueError('untranslated CUDA reference')
     if (out.count('bilinear(ctx,') != 3 or out.count('trace(ctx,') != 3 or

@@ -6,7 +6,7 @@ Static scene path integrator with Rust GLB ingestion, CUDA shading and OptiX tra
 
 ## Apple Silicon preview
 
-For a release archive containing pathtrace/worker-metal, unpack the whole archive on Apple Silicon with macOS 14+ and Homebrew. Run setup once from the extracted folder. It installs FFmpeg, Open Image Denoise and Python via Homebrew, downloads Python wheels and AgX data, then checks the GPU. Keep the folder together.
+For a release archive containing pathtrace/worker-metal, unpack the whole archive on Apple Silicon with macOS 14+ and Homebrew. Run setup once from the extracted folder. It installs FFmpeg and Python via Homebrew, downloads Python wheels, hash-checked Open Image Denoise (OIDN) and AgX data, then checks the GPU. Keep the folder together.
 
     bash pathtrace/setup-mac.sh
     ./formframe shot shot.json --photoreal on
@@ -16,7 +16,13 @@ For developers building from the source root on an arm64 Mac with macOS 14+, Met
     bash pathtrace/build-mac.sh
     target/release/formframe shot shot.json --photoreal on
 
-The installer builds the worker and Rust CLI, installs Homebrew dependencies (including Rust if needed), creates a private Python environment, downloads hash-checked AgX data and runs GPU checks. Keep target/release/pathtrace next to formframe. No Blender installation is needed. OIDN denoising runs on CPU. The path integrator runs on Metal. Only use trusted worker directories and generated shaders.
+The installer builds the worker and Rust CLI, installs Homebrew dependencies (including Rust if needed), creates a private Python environment, downloads hash-checked AgX data and runs GPU checks. Keep target/release/pathtrace next to formframe. No Blender installation is needed. OIDN denoising defaults to CPU so it can overlap Metal tracing. The path integrator runs on Metal. Only use trusted worker directories and generated shaders.
+
+For optional GPU denoising, run setup with FORMFRAME_PT_DENOISE=metal to test the Metal device. Use the same variable with automatic shots or pass --denoise metal with path --video. If unavailable, the requested device fails explicitly. Compare total time including encoding before choosing a default for your machine.
+
+    FORMFRAME_PT_DENOISE=metal ./formframe shot shot.json --photoreal on
+
+Two batches can be queued in order on a single Metal command queue. The worker checks every result before handing a shared buffer to the writer. Sequences alternate two buffers, while stills allocate one. Base-color textures use a 256-entry sRGB decoding table before bilinear interpolation. Small floating-point differences are possible. In gpu.log, batches is the number of submissions and gpu_s sums GPU durations per frame. render_readback_s includes host submission, synchronization and any wait for the previous writer.
 
 The worker builds a triangle acceleration structure once per scene. The shader is generated from device.cu and its headers to reuse the integrator, materials, Sobol sequence and light sampling. The generated source is specialized at runtime. Run the build again after modifying shared code. Metal has its own texture filtering, intersection and scheduling costs. Compare linear EXRs using check.py and inspect gpu.log and timelog.json before drawing performance conclusions. Results may differ across GPUs.
 

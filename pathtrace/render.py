@@ -23,11 +23,16 @@ def run():
  a.add_argument('--guide-cell',type=float,help='opt-in world-space pilot grid width')
  a.add_argument('--sky-search',action='store_true',help='use exact binary search and save 64 MiB VRAM')
  a.add_argument('--video',action='store_true',help='also stream film.mp4 with AgX, OIDN and FFmpeg')
- a.add_argument('--denoise',choices=['cuda','cpu','off'],default='cpu' if metal else 'cuda',help='video only')
+ modes=['metal' if metal else 'cuda','cpu','off']
+ a.add_argument('--denoise',choices=modes,help='PNG/MP4 only')
  a.add_argument('--fps',type=float,default=24,help='playback rate of selected frames')
  a.add_argument('--ev',type=float,default=1.25,help='video exposure in stops')
  a.add_argument('--inspect',action='store_true')
  args=a.parse_args()
+ if args.denoise is None:
+  args.denoise='cpu' if metal else 'cuda'
+  if args.photoreal:args.denoise=os.getenv('FORMFRAME_PT_DENOISE',args.denoise)
+  if args.denoise not in modes:a.error(f'FORMFRAME_PT_DENOISE must be one of {modes}')
  exe=args.bin.resolve()
  exporter=exe/('ff-path' if metal else 'ff-path.exe')
  worker=[exe/'worker-metal',exe/'path.metal'] if metal else [exe/'worker.exe',exe/'device.ptx']
