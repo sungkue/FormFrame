@@ -87,6 +87,16 @@ jobs:
       - name: Compile experimental Path Metal worker and shader
         run: bash pathtrace/build-mac.sh --compile-only
 
+      - name: Exercise Metal rendering when the runner exposes ray tracing
+        run: |
+          if [[ $(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()?.supportsRaytracing == true)') == true ]]; then
+            python3 -m venv "$RUNNER_TEMP/metal-test"
+            "$RUNNER_TEMP/metal-test/bin/python" -m pip install --only-binary=:all: numpy
+            "$RUNNER_TEMP/metal-test/bin/python" pathtrace/smoke.py target/release/pathtrace
+          else
+            echo "::notice::No ray tracing device exposed. Metal compilation only."
+          fi
+
       - name: Build release binary (Apple Silicon)
         run: cargo build --release --offline
 

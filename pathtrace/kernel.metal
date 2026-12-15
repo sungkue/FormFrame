@@ -45,9 +45,9 @@ inline uint trace(thread const Scene &ctx, float3 o, float3 d, bool shadow,
 }
 
 inline float4 texel(thread const Scene &ctx, TextureInfo t, uint x, uint y, bool srgb) {
-    float4 c = float4(ctx.texels[t.offset + y*t.width + x]) / 255.f;
-    if (srgb) c.rgb = select(c.rgb/12.92f, pow((c.rgb+.055f)/1.055f,float3(2.4f)), c.rgb>.04045f);
-    return c;
+    uchar4 c = ctx.texels[t.offset + y*t.width + x];
+    if (srgb) return float4(srgbToLinear[c.r],srgbToLinear[c.g],srgbToLinear[c.b],float(c.a)/255.f);
+    return float4(c) / 255.f;
 }
 
 inline float4 bilinear(thread const Scene &ctx, TextureInfo t, float u, float v, bool srgb) {

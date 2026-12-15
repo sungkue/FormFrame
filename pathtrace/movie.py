@@ -19,7 +19,7 @@ def filter_rgb(directory, mode, w, h):
         yield lambda rgb: rgb
         return
     if MAC and mode == 'cuda':
-        raise ValueError('On macOS select --denoise cpu or off')
+        raise ValueError('On macOS select --denoise metal, cpu or off')
     with contextlib.nullcontext() if MAC else os.add_dll_directory(str(directory)):
         dll = C.CDLL(str(directory / ('libOpenImageDenoise.dylib' if MAC else 'OpenImageDenoise.dll')))
         def fn(name, ret, *args):
@@ -33,7 +33,7 @@ def filter_rgb(directory, mode, w, h):
             err = fn('GetDeviceError', I, P, C.POINTER(S))(device, C.byref(text))
             if err:
                 raise RuntimeError(f'OIDN {err}: {(text.value or b"").decode(errors="replace")}')
-        kind = {'cuda': 3, 'cpu': 1}[mode]
+        kind = {'cuda': 3, 'cpu': 1, 'metal': 5}[mode]
         size = w*h*3*4
         try:
             device = fn('NewDevice', P, I)(kind)
@@ -108,7 +108,9 @@ def movie(args, tmp):
             lib = Path(spec.origin).parent
     color_root = runtime/'bpy' if MAC else lib
     if MAC and 'FORMFRAME_OIDN_DIR' not in os.environ:
-        lib = Path(os.environ.get('HOMEBREW_PREFIX', '/opt/homebrew'))/'opt/open-image-denoise/lib'
+        lib = runtime/'oidn-2.5.1.arm64.macos/lib'
+        if not lib.is_dir():
+            lib = Path(os.environ.get('HOMEBREW_PREFIX', '/opt/homebrew'))/'opt/open-image-denoise/lib'
     config = Path(os.environ.get('FORMFRAME_OCIO_CONFIG', color_root/'4.5/datafiles/colormanagement/config.ocio'))
     if not config.is_file():
         raise RuntimeError('Missing AgX config. See pathtrace/README.md for video dependencies.')

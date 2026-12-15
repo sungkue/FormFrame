@@ -9,19 +9,42 @@ import contextlib
 with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
 
  sp.run([sys.executable,here/'furnace.py'],check=True)
- def frame(extra=(),guide=False,search=False,emitter=False):
+ def frame(extra=(),guide=False,search=False,emitter=False,seed=42,count=1,spp=256):
   env=dict(os.environ)
-  env.pop('FORMFRAME_PT_GUIDE_CELL',None)
+  for key in ('FORMFRAME_PT_GUIDE_CELL','FORMFRAME_PT_FIRST','FORMFRAME_PT_STEP','FORMFRAME_PT_NEAR','FORMFRAME_PT_HAZE'):env.pop(key,None)
   env.pop('FORMFRAME_PT_SKY_SEARCH',None)
   if search:env['FORMFRAME_PT_SKY_SEARCH']='1'
   if guide:env['FORMFRAME_PT_GUIDE_CELL']='1.0'
-  proc=sp.run([*(bin_dir/f for f in worker),'scene.fft','sky.bin','cameras.bin','output','96','64','256','12','42',*map(str,extra)],stdout=sp.PIPE,text=True,env=env,check=True)
+  proc=sp.run([*(bin_dir/f for f in worker),'scene.fft','sky.bin','cameras.bin','output','96','64',str(spp),'12',str(seed),*map(str,extra)],stdout=sp.PIPE,text=True,env=env,check=True)
   assert ('sky_lookup=binary' if search else 'sky_lookup=inverse24') in proc.stdout
   assert ('emitters=active' if emitter else 'emitters=none') in proc.stdout
-  assert proc.stdout.splitlines().count('ready=0')==1
+  assert [line for line in proc.stdout.splitlines() if line.startswith('ready=')]==[f'ready={i}' for i in range(count)]
   rgb=np.fromfile('output/0000.raw','<f4').reshape(64,96,3)
   assert np.isfinite(rgb).all() and (rgb>=0).all()
   return rgb
+ # Render three frames through two slots, including a partial final batch.
+ cams=P('cameras.bin')
+ single=cams.read_bytes()
+ cams.write_bytes(struct.pack('<I',3)+single[4:]*3)
+ frame(count=3,spp=49)
+ sequence=[P(f'output/{i:04}.raw').read_bytes() for i in range(3)]
+ cams.write_bytes(single)
+ for i,raw in enumerate(sequence):
+  assert raw==frame(seed=42+i,spp=49).tobytes(),f'frame {i} changed during streaming'
+ # Compare both sRGB branches with the equivalent linear material.
+ scene=P('scene.fft')
+ original=scene.read_bytes()
+ data=bytearray(original)
+ struct.pack_into('<I',data,16,1)
+ struct.pack_into('<i',data,len(data)-24,0)
+ scene.write_bytes(data+struct.pack('<II4B',1,1,5,128,255,255))
+ mapped=frame(spp=49)
+ data=bytearray(original)
+ struct.pack_into('<3f',data,len(data)-48,5/255/12.92,((128/255+.055)/1.055)**2.4,1.)
+ scene.write_bytes(data)
+ reference=frame(spp=49)
+ assert np.abs(mapped-reference).mean()<.002,'sRGB texture decode mismatch'
+ scene.write_bytes(original)
  a=frame()
  b=frame(guide=True)
  assert np.array_equal(a,frame()),'non-reproducible replay'
