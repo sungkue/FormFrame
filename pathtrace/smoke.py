@@ -1,0 +1,52 @@
+"""GPU integration checks. Run after building the worker, no Blender needed."""
+import os,sys,tempfile,struct,json,subprocess as sp
+import numpy as np
+from pathlib import Path as P
+here=P(__file__).resolve().parent
+bin_dir=P(sys.argv[1]).resolve() if len(sys.argv)>1 else here
+import contextlib
+with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
+
+ sp.run([sys.executable,here/'furnace.py'],check=True)
+ def frame(extra=(),guide=False,search=False,emitter=False):
+  env=dict(os.environ)
+  env.pop('FORMFRAME_PT_GUIDE_CELL',None)
+  env.pop('FORMFRAME_PT_SKY_SEARCH',None)
+  if search:env['FORMFRAME_PT_SKY_SEARCH']='1'
+  if guide:env['FORMFRAME_PT_GUIDE_CELL']='1.0'
+  proc=sp.run([bin_dir/'worker.exe',bin_dir/'device.ptx','scene.fft','sky.bin','cameras.bin','output','96','64','256','12','42',*map(str,extra)],stdout=sp.PIPE,text=True,env=env,check=True)
+  assert ('sky_lookup=binary' if search else 'sky_lookup=inverse24') in proc.stdout
+  assert ('emitters=active' if emitter else 'emitters=none') in proc.stdout
+  assert proc.stdout.splitlines().count('ready=0')==1
+  rgb=np.fromfile('output/0000.raw','<f4').reshape(64,96,3)
+  assert np.isfinite(rgb).all() and (rgb>=0).all()
+  return rgb
+ a=frame()
+ b=frame(guide=True)
+ assert np.array_equal(a,frame()),'non-reproducible replay'
+ # Gross sanity checks only. Report physical residuals independently.
+ assert .4<a.mean()<.6 and np.array_equal(a,b)
+ g=frame([0,1.5,0,1,1,1,-1,-1,-1,1,1,1])
+ m=frame([-1,1.5,2,0,0,0,-5,-5,.2,5,5,.8])
+ assert 0<g.mean()<.5 and 0<m.mean()<a.mean()
+ data=bytearray(P('scene.fft').read_bytes())
+ data[-12:]=struct.pack('<3f',1.,2.,3.)
+ P('scene.fft').write_bytes(data)
+ em=frame(emitter=True)
+ assert np.array_equal(em,frame(search=True,emitter=True))
+ assert np.all(np.abs(em.mean((0,1))-a.mean((0,1))-[1,2,3])<.01)
+ # Zero-width bins, ties on the 24-bit grid and a bright single texel.
+ sky=P('sky.bin')
+ payload=bytearray(sky.read_bytes())
+ w,h=struct.unpack_from('<II',payload)
+ count=w*h
+ cdf=np.frombuffer(payload,dtype='<f4',offset=8+12*count)
+ cdf[:]=0
+ cdf[count//4:]=0.5
+ cdf[count//2:]=1
+ tex=np.frombuffer(payload,dtype='<f4',count=count*3,offset=8).reshape(count,3)
+ tex[:]=0
+ tex[count//4]=100
+ sky.write_bytes(payload)
+ assert np.array_equal(frame(emitter=True),frame(search=True,emitter=True))
+ print(json.dumps(dict(furnace_mean=float(a.mean()),furnace_error=float(a.mean()-.5),glass_boundary_mean=float(g.mean()),absorption_mean=float(m.mean()),emitting_mean=em.mean((0,1)).tolist(),replay_identical=True)))

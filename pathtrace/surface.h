@@ -1,0 +1,69 @@
+#pragma once
+
+struct Surface {float3 p,ng,n,base,emission; float metal,rough;};
+
+D float3 surf_lerp(float3 a,float3 b,float3 c,float u,float v) {
+ return add(mul(a,1.f-u-v),add(mul(b,u),mul(c,v)));
+}
+
+// wo points from the hit toward the viewer. Returned ng and n both face wo.
+D Surface surface(unsigned id,float u,float v,float3 wo) {
+ const uint4 tri=params.triangles[id]; // xyz = vertex indices, w = material
+ const Vertex &a=params.vertices[tri.x], &b=params.vertices[tri.y], &c=params.vertices[tri.z];
+ const Mat &m=params.materials[tri.w];
+ const float w=1.f-u-v;
+ const float tu=w*a.uv.x+u*b.uv.x+v*c.uv.x;
+ const float tv=w*a.uv.y+u*b.uv.y+v*c.uv.y;
+ const float3 e1=sub(b.p,a.p), e2=sub(c.p,a.p);
+
+ Surface s;
+ s.p=surf_lerp(a.p,b.p,c.p,u,v);
+ s.emission=m.emission;
+ s.metal=m.metallic;
+ s.rough=m.roughness;
+ s.base=mul(m.base,surf_lerp(a.color,b.color,c.color,u,v));
+ if(m.baseMap>=0) {
+  const float4 t=tex2D<float4>(params.textures[m.baseMap],tu,tv);
+  s.base=mul(s.base,make_float3(t.x,t.y,t.z));
+ }
+ if(m.mrMap>=0) {
+  const float4 t=tex2D<float4>(params.textures[m.mrMap],tu,tv);
+  s.rough*=t.y;
+  s.metal*=t.z;
+ }
+
+ s.ng=norm(cross(e1,e2));
+ const float3 ni=surf_lerp(a.n,b.n,c.n,u,v);
+ const float3 ns=dot(ni,ni)>1e-12f ? norm(ni) : s.ng;
+ s.n=ns;
+
+ if(m.normalMap>=0) {
+  const float du1=b.uv.x-a.uv.x, dv1=b.uv.y-a.uv.y;
+  const float du2=c.uv.x-a.uv.x, dv2=c.uv.y-a.uv.y;
+  const float det=du1*dv2-du2*dv1;
+  if(fabsf(det)>1e-20f) {
+   // Dividing by the signed det keeps dP/du and dP/dv correct on mirrored UVs.
+   const float3 dpdu=mul(sub(mul(e1,dv2),mul(e2,dv1)),1.f/det);
+   const float3 dpdv=mul(sub(mul(e2,du1),mul(e1,du2)),1.f/det);
+   const float3 tp=sub(dpdu,mul(ns,dot(ns,dpdu)));
+   if(dot(tp,tp)>1e-20f) {
+    const float3 tg=norm(tp);
+    float3 bt=cross(ns,tg);
+    // glTF: V runs down the image while green points up, so the bitangent is -dP/dv.
+    if(dot(bt,dpdv)>0.f) bt=mul(bt,-1.f);
+    const float4 t=tex2D<float4>(params.textures[m.normalMap],tu,tv);
+    const float x=(2.f*t.x-1.f)*m.normalScale, y=(2.f*t.y-1.f)*m.normalScale, z=2.f*t.z-1.f;
+    const float3 np=add(add(mul(tg,x),mul(bt,y)),mul(ns,z));
+    if(dot(np,np)>1e-12f) s.n=norm(np);
+   }
+  }
+ }
+
+ // Flip after perturbing, so back faces see the same relief inverted.
+ if(dot(s.ng,wo)<0.f) s.ng=mul(s.ng,-1.f);
+ if(dot(ns,s.ng)<0.f) s.n=mul(s.n,-1.f);
+ // Interpolated or mapped normals can still face away at grazing angles; lift them just above the horizon.
+ const float nv=dot(s.n,wo);
+ if(nv<1e-3f) s.n=norm(add(s.n,mul(wo,1e-3f-nv)));
+ return s;
+}

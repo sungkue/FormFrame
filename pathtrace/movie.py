@@ -1,0 +1,128 @@
+"""Optional MP4 sink for FormFrame Path. No Blender process or bpy import."""
+import contextlib
+import ctypes as C
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+
+P, S, I, Z = C.c_void_p, C.c_char_p, C.c_int, C.c_size_t
+
+
+@contextlib.contextmanager
+def filter_rgb(directory, mode, w, h):
+    if mode == 'off':
+        yield lambda rgb: rgb
+        return
+    with os.add_dll_directory(str(directory)):
+        dll = C.CDLL(str(directory / 'OpenImageDenoise.dll'))
+        def fn(name, ret, *args):
+            f = getattr(dll, 'oidn' + name)
+            f.argtypes, f.restype = args, ret
+            return f
+        device = filt = None
+        buffers = []
+        def check():
+            text = S()
+            err = fn('GetDeviceError', I, P, C.POINTER(S))(device, C.byref(text))
+            if err:
+                raise RuntimeError(f'OIDN {err}: {(text.value or b"").decode(errors="replace")}')
+        kind = {'cuda': 3, 'cpu': 1}[mode]
+        size = w*h*3*4
+        try:
+            device = fn('NewDevice', P, I)(kind)
+            check()
+            if not device:
+                raise RuntimeError(f'OIDN {mode} unavailable')
+            fn('CommitDevice', None, P)(device)
+            check()
+            if fn('GetDeviceInt', I, P, S)(device, b'type') != kind:
+                raise RuntimeError('Unexpected OIDN backend')
+            filt = fn('NewFilter', P, P, S)(device, b'RT')
+            check()
+            for name in (b'color', b'output'):
+                buffers.append(fn('NewBuffer', P, P, Z)(device, size))
+                check()
+                fn('SetFilterImage', None, P, S, P, I, Z, Z, Z, Z, Z)(
+                    filt, name, buffers[-1], 3, w, h, 0, 0, 0)
+            fn('SetFilterBool', None, P, S, C.c_bool)(filt, b'hdr', True)
+            fn('SetFilterInt', None, P, S, I)(filt, b'quality', 6)
+            fn('CommitFilter', None, P)(filt)
+            check()
+            dst = np.empty((h, w, 3), np.float32)
+            upload = fn('WriteBuffer', None, P, Z, Z, P)
+            execute = fn('ExecuteFilter', None, P)
+            read = fn('ReadBuffer', None, P, Z, Z, P)
+            def apply(rgb):
+                if rgb.shape != dst.shape or rgb.dtype != dst.dtype or not rgb.flags.c_contiguous:
+                    raise ValueError('Expected a contiguous H x W x 3 float32 frame')
+                upload(buffers[0], 0, size, rgb.ctypes.data)
+                execute(filt)
+                read(buffers[1], 0, size, dst.ctypes.data)
+                check()
+                if not np.isfinite(dst).all():
+                    raise ValueError('Non-finite denoised frame')
+                return dst
+            yield apply
+        finally:
+            if filt:
+                fn('ReleaseFilter', None, P)(filt)
+            for buf in buffers:
+                if buf:
+                    fn('ReleaseBuffer', None, P)(buf)
+            if device:
+                fn('ReleaseDevice', None, P)(device)
+
+
+@contextlib.contextmanager
+def movie(args, tmp):
+    runtime = Path(__file__).resolve().parent / 'runtime'
+    if runtime.is_dir():
+        sys.path.insert(0, str(runtime))
+    override = os.environ.get('FORMFRAME_FFMPEG')
+    candidates = [Path(override)] if override else [
+        Path(d)/'ffmpeg.exe' for d in os.get_exec_path() if Path(d).is_absolute()]
+    for ff in candidates:
+        if not ff.is_absolute() or not ff.is_file():
+            continue
+        probe = subprocess.run([str(ff), '-hide_banner', '-encoders'],
+                               capture_output=True, timeout=15)
+        if not probe.returncode and any(line.split()[1:2] == [b'libx264']
+                                        for line in probe.stdout.splitlines()):
+            break
+    else:
+        raise RuntimeError('Video requires FFmpeg with libx264 on PATH or an absolute FORMFRAME_FFMPEG path')
+    ff = str(ff)
+    lib = Path(os.environ.get('FORMFRAME_OIDN_DIR', runtime / 'bpy')).resolve()
+    if not lib.exists() and 'FORMFRAME_OIDN_DIR' not in os.environ:
+        spec = importlib.util.find_spec('bpy')
+        if spec and spec.origin:
+            lib = Path(spec.origin).parent
+    config = Path(os.environ.get('FORMFRAME_OCIO_CONFIG', lib/'4.5/datafiles/colormanagement/config.ocio'))
+    if not config.is_file():
+        raise RuntimeError('Missing AgX config. See pathtrace/README.md for video dependencies.')
+    import PyOpenColorIO as ocio
+    view = ocio.DisplayViewTransform(src='scene_linear', display='sRGB', view='AgX')
+    processor = ocio.Config.CreateFromFile(str(config)).getProcessor(view).getDefaultCPUProcessor()
+    gain = np.float32(2.0**args.ev)
+    if not np.isfinite(gain) or gain <= 0:
+        raise ValueError('Unrepresentable EV')
+    target = tmp / 'film.mp4'
+    cmd = [ff, '-nostdin', '-loglevel','error','-f','rawvideo','-pix_fmt','rgb24',
+           '-s',f'{args.width}x{args.height}','-r',str(args.fps),'-i','-',
+           '-c:v','libx264','-crf','16','-threads','5','-pix_fmt','yuv420p',str(target)]
+    with filter_rgb(lib, args.denoise, args.width, args.height) as denoise:
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as enc:
+            def emit(rgb):
+                x = np.ascontiguousarray(denoise(rgb)*gain)
+                processor.applyRGB(x)
+                if not np.isfinite(x).all():
+                    raise ValueError('Non-finite display frame')
+                enc.stdin.write(np.rint(np.clip(x,0.,1.)*255.).astype(np.uint8).tobytes())
+            yield emit
+        if enc.returncode:
+            raise RuntimeError(f'FFmpeg failed ({enc.returncode})')
+    target.replace(args.output / 'film.mp4')
