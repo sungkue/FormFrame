@@ -113,13 +113,17 @@ fn ok(dir: &Path, job: &str) -> Val {
 
 /// clip-edit with `locomotion` at 30 fps into `<clip>.glb`; returns `result.locomotion`.
 fn walk(dir: &Path, clip: &str, loco: &str) -> Val {
+    walk_result(dir, clip, loco).get("locomotion").clone()
+}
+
+fn walk_result(dir: &Path, clip: &str, loco: &str) -> Val {
     let r = ok(
         dir,
         &format!(
             r#"{{"op":"clip-edit","model":"human.glb","clip":"{clip}","output":"{clip}.glb","fps":30,"locomotion":{loco}}}"#
         ),
     );
-    r.get("result").get("locomotion").clone()
+    r.get("result").clone()
 }
 
 fn sample(
@@ -296,11 +300,6 @@ fn end_split_is_the_feet_distance_at_the_move_end_minus_the_rest_stance() {
     let tmp = TempDir::new("fix_e_split");
     let d = tmp.path();
     human(d);
-    let rest = &sample(d, "human.glb", "@rest", &LEGS, 0..1)[0];
-    let gap = |row: &Val| {
-        let (a, b) = (p3(row.get("foot.L")), p3(row.get("foot.R")));
-        (a[0] - b[0]).hypot(a[2] - b[2])
-    };
     for (clip, loco) in [
         ("arrive", r#"{"moves":[{"do":"walk","dist_m":2}]}"#),
         (
@@ -308,16 +307,32 @@ fn end_split_is_the_feet_distance_at_the_move_end_minus_the_rest_stance() {
             r#"{"moves":[{"do":"walk","dist_m":2},{"do":"stop"}]}"#,
         ),
     ] {
-        let m = walk(d, clip, loco).get("moves").clone();
+        let result = walk_result(d, clip, loco);
+        // A foot can roll about its toe. Compare the actual contact nodes, not the ankles.
+        let limbs = result.get("locomotion").get("body").get("limbs");
+        let ci = limbs
+            .get("cols")
+            .as_arr()
+            .iter()
+            .position(|c| c.as_str() == "contact")
+            .unwrap();
+        let feet: Vec<_> = limbs
+            .get("rows")
+            .as_arr()
+            .iter()
+            .map(|r| r.as_arr()[ci].as_str())
+            .collect();
+        assert_eq!(feet.len(), 2);
+        let rest = &sample(d, "human.glb", "@rest", &feet, 0..1)[0];
+        let gap = |row: &Val| {
+            let (a, b) = (p3(row.get(feet[0])), p3(row.get(feet[1])));
+            (a[0] - b[0]).hypot(a[2] - b[2])
+        };
+        let m = result.get("locomotion").get("moves").clone();
         let last = m.get("rows").as_arr().len() - 1;
-        let fe = (f(&m, last, "t1") * FPS).round() as usize;
-        let end = &sample(
-            d,
-            &format!("{clip}.glb"),
-            clip,
-            &["foot.L", "foot.R"],
-            [fe].into_iter(),
-        )[0];
+        // The rounded move time can miss the final sample.
+        let fe = result.get("frames").as_f64() as usize - 1;
+        let end = &sample(d, &format!("{clip}.glb"), clip, &feet, [fe].into_iter())[0];
         near2(
             f(&m, last, "end_split_m"),
             gap(end) - gap(rest),

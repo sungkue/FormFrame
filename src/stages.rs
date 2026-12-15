@@ -552,6 +552,18 @@ pub fn timing(j: &J) -> R<J> {
         ("game_duration_s", J::Num(hit + recovery)),
     ]))
 }
+pub(crate) fn root_output_clip(j: &J) -> R<&str> {
+    if j["clip"] != J::Null {
+        return j["clip"].s();
+    }
+    let source = j["source_clip"].s()?;
+    Ok(if source == "@rest" || source.starts_with('#') {
+        "root_motion"
+    } else {
+        source
+    })
+}
+
 pub fn root(m: &Model, j: &J) -> R<J> {
     let clip = m.clip(j["source_clip"].s()?)?;
     let fps = rate(&j["fps"], 30.)?;
@@ -592,10 +604,13 @@ pub fn root(m: &Model, j: &J) -> R<J> {
         }
         crate::tick()?
     }
+    let mut output_clip = J::Null;
     if mode != "extract" {
+        let name = root_output_clip(j)?;
+        output_clip = st(name);
         export(
             m,
-            j["clip"].s()?,
+            name,
             fps,
             &poses,
             false,
@@ -606,6 +621,15 @@ pub fn root(m: &Model, j: &J) -> R<J> {
     Ok(obj([
         ("frames", num(count)),
         ("fps", J::Num(fps)),
+        ("clip", output_clip),
+        (
+            "correction_node",
+            if mode == "in_place" {
+                st(&m.names[correction])
+            } else {
+                J::Null
+            },
+        ),
         ("world_displacement", arr(trajectory)),
     ]))
 }

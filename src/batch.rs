@@ -659,7 +659,14 @@ fn run_action(
                     ("id", st(&format!("score_{id}"))),
                     ("op", st("score")),
                     ("model", st(&model)),
-                    ("clip", s["clip"].clone()),
+                    (
+                        "clip",
+                        if s["op"].s()? == "root-motion" {
+                            st(crate::stages::root_output_clip(s)?)
+                        } else {
+                            s["clip"].clone()
+                        },
+                    ),
                 ]);
                 if action["config"] != J::Null {
                     score["config"] = action["config"].clone()

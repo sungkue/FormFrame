@@ -289,13 +289,22 @@ fn limit(
 }
 /// Publish the exact report before reducing only the CLI view, never the job or daemon reply.
 /// A dry run passes no file: its view is reduced and nothing is written.
-pub(crate) fn summarize(response: &mut J, file: Option<crate::Output>, op: &str) -> R<()> {
+pub(crate) fn summarize(
+    response: &mut J,
+    file: Option<crate::Output>,
+    op: &str,
+    overwrite: bool,
+) -> R<()> {
     use std::io::Write;
     let mut saved = None;
     if let Some(mut file) = file {
         saved = Some(file.path.clone());
         file.file.write_all(response.dump().as_bytes())?;
-        file.finish()?;
+        if overwrite {
+            file.finish_replace()?;
+        } else {
+            file.finish()?;
+        }
     }
     let mut result = if response.obj()?.contains_key("result") {
         &mut response["result"]
@@ -346,7 +355,7 @@ fn dry_summary_reduces_the_preview_and_keeps_warnings() -> R<()> {
             obj([("warnings", warnings.clone()), ("cpu_s", num(1))]),
         ),
     ]);
-    summarize(&mut view, None, "shot")?;
+    summarize(&mut view, None, "shot", false)?;
     let rows = &view["result"]["preview"]["frames_report"]["frame"]["rows"];
     assert_eq!(rows["samples"], num(20));
     assert_eq!(view["metrics"], obj([("warnings", warnings)]));
@@ -806,7 +815,7 @@ Examples:
             if let Some(report) = report
                 && response["error"] == J::Null
             {
-                summarize(&mut response, report, &op)?;
+                summarize(&mut response, report, &op, false)?;
             }
             server::print_response(&job, response)
         }

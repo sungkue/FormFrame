@@ -2013,15 +2013,22 @@ impl Ctx<'_> {
                 }
             })
             .collect();
-        // Open stances close at the last sample (the clip duration).
+        // Open stances close at the last sample (the clip duration). A plan that ends moving walks
+        // off: a limb in the air there keeps its next landing (td past the end, lo = td), so its
+        // swing heads for that footprint instead of the one it left.
         let t_out = (n_out - 1) as f64 * dt;
+        let landing = |s: &Step| {
+            let mine = || steps.iter().filter(|x| x.limb == s.limb);
+            !mine().any(|x| x.td <= t_out + 1e-9 && x.lo >= t_out - 1e-9)
+                && !mine().any(|x| x.td > t_out + 1e-9 && x.td < s.td)
+        };
         let out_steps = steps
             .iter()
-            .filter(|s| s.td <= t_out + 1e-9)
+            .filter(|s| s.td <= t_out + 1e-9 || landing(s))
             .map(|s| Step {
                 limb: s.limb,
                 td: s.td,
-                lo: s.lo.min(t_out),
+                lo: s.lo.min(t_out).max(s.td),
                 at: s.at,
             })
             .collect();

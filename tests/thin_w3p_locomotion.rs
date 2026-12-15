@@ -851,3 +851,25 @@ fn impossible_locomotion_requests_are_rejected_by_field() {
         "{e}"
     );
 }
+
+#[test]
+fn a_walk_off_keeps_the_steady_gait_height_through_the_last_frame() {
+    let tmp = TempDir::new("w5_loco_walk_off");
+    let d = tmp.path();
+    let model = human(d);
+    let spec = r#"{"moves":[{"do":"walk","to":[0,3.0],"face":0,"speed_mps":1.3}]}"#;
+    let clip = walk(d, &model, "off", spec);
+    let n = clip.get("result").get("frames").as_f64() as usize;
+    let frames = sample(d, "off.glb", "off", &["pelvis".into()], 0..n);
+    let low = |rows: &[Val]| {
+        rows.iter()
+            .map(|f| p3(f.get("pelvis"))[1])
+            .fold(f64::INFINITY, f64::min)
+    };
+    let steady = low(&frames[n / 2..3 * n / 4]);
+    let late = low(&frames[3 * n / 4..]);
+    assert!(
+        late >= steady - 0.02,
+        "lowest pelvis height {late} m, mid-walk {steady} m"
+    );
+}

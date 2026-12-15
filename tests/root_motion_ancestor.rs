@@ -52,8 +52,13 @@ fn ancestor_motion_is_removed_in_world_space() {
             .as_arr()[0]
             .as_f64();
         assert!((x - angle.cos() * scale).abs() < 0.001);
+        let (source, explicit, expected) = match standard {
+            "mixamo" => ("Walk", "", "Walk"),
+            "unity" => ("#0", "", "root_motion"),
+            _ => ("Walk", r#""clip":"Stationary","#, "Stationary"),
+        };
         let job = format!(
-            r#"{{"op":"root-motion","model":{},"source_clip":"Walk","clip":"Walk","bone":{},"mode":"in_place","fps":24,"output":{}}}"#,
+            r#"{{"op":"root-motion","model":{},"source_clip":"{source}",{explicit}"bone":{},"mode":"in_place","fps":24,"output":{}}}"#,
             common::json_quote(&model.to_string_lossy()),
             common::json_quote(hips),
             common::json_quote(&output.to_string_lossy()),
@@ -61,10 +66,13 @@ fn ancestor_motion_is_removed_in_world_space() {
         let response = common::run_json(&job);
         let parsed = parse_json(&response);
         let result = parsed.get("result");
+        assert_eq!(result.get("clip").as_str(), expected);
+        assert_eq!(result.get("correction_node").as_str(), carrier);
+        assert!(output.with_extension("metrics.json").is_file());
         assert_eq!(result.get("fps").as_f64(), 24.0);
         assert_eq!(result.get("frames").as_f64(), 25.0);
         let sample = format!(
-            r#"{{"op":"sample","model":{},"clip":"Walk","bones":[{},{}],"fps":24,"frames":[0,24]}}"#,
+            r#"{{"op":"sample","model":{},"clip":"{expected}","bones":[{},{}],"fps":24,"frames":[0,24]}}"#,
             common::json_quote(&output.to_string_lossy()),
             common::json_quote(carrier),
             common::json_quote(hips),
