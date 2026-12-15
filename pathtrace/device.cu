@@ -37,10 +37,16 @@ D float mis(float a,float b){
  if(b<=0.f)return 1.f;
  float r=b/a;return 1.f/(1.f+r*r);
 }
-// Distance travelled in the homogeneous box, clipped to the next hit.
+D bool inMedium(float3 p){
+ return p.x>=params.lower.x&&p.x<=params.upper.x&&p.y>=params.lower.y&&
+        p.y<=params.upper.y&&p.z>=params.lower.z&&p.z<=params.upper.z;
+}
+// Distance travelled in the medium box, clipped to the next hit.
 D float mediumLength(float3 o,float3 d,float end,float &start){
  start=0.f;
- if(params.density<=0.f)return 0.f;
+ if(params.density==0.f)return 0.f;
+ if(params.density<0.f&&end<1.e30f&&inMedium(o)&&inMedium(add(o,mul(d,end))))
+  return fmaxf(0.f,end);
  for(int i=0;i<3;++i){
   float v=(&d.x)[i],pos=(&o.x)[i];
   float a=(&params.lower.x)[i]-pos,b=(&params.upper.x)[i]-pos;
@@ -49,6 +55,13 @@ D float mediumLength(float3 o,float3 d,float end,float &start){
  }
  return fmaxf(0.f,end-start);
 }
+D HazeSegment hazeSegment(float3 o,float3 d,float start,float length){
+ float scale=3.f/fmaxf(params.upper.y-params.lower.y,1.e-20f);
+ float y=fmaf(start,d.y,o.y)-params.lower.y;
+ float a=1.f+fminf(3.f,fmaxf(0.f,y*scale));
+ float b=1.f+fminf(3.f,fmaxf(0.f,fmaf(length,d.y,y)*scale));
+ return {a,b,-params.density*length/(a*b)};
+}
 D float3 direct(float3 o,const Surface &s,float3 wo,bool scatter,Rng &rng){
  float3 L=make_float3(0,0,0);
  for(int li=0;li<(params.lightCdf?2:1);li++){
@@ -56,18 +69,41 @@ D float3 direct(float3 o,const Surface &s,float3 wo,bool scatter,Rng &rng){
   float3 wi,light;
   if(li)light=sampleEmitter(o,wi,dist,p,rng);
   else {wi=sampleSky(rng);light=sky(wi,p);}
-  if(!(p>0.f)||(!scatter&&(dot(wi,s.ng)<=0.f||dot(wi,s.n)<=0.f)))continue;
+  if(!(p>0.f)||(!scatter&&!validSide(s,wi)))continue;
+  float3 origin=!scatter&&dot(wi,s.ng)<0.f?offsetRay(s.p,mul(s.ng,-1.f)):o;
   unsigned u=0,v=0;
-  if(trace(o,wi,true,u,v,dist*(1.f-2.e-6f))!=~0u)continue;
+  if(trace(origin,wi,true,u,v,dist*(1.f-2.e-6f))!=~0u)continue;
   float q,start;
   float3 f;
-  if(scatter){q=med_phase();f=make_float3(q,q,q);}
-  else f=evaluate(s.n,wo,wi,s.base,s.metal,s.rough,q);
+  if(scatter){q=params.density<0.f?hazePhase(-dot(wo,wi)):med_phase();f=make_float3(q,q,q);}
+  else f=evaluate(s.n,wo,wi,s.base,s.metal,s.rough,s.thin,q);
   if(!scatter)q=Guide(o).pdf(wi,q);
-  float Tr=expf(-params.density*mediumLength(o,wi,dist,start));
+  float length=mediumLength(origin,wi,dist,start);
+  float tau=params.density<0.f?hazeSegment(origin,wi,start,length).tau:params.density*length;
+  float Tr=__expf(-tau);
   L=add(L,mul(mul(f,light),Tr*mis(p,q)/p));
  }
  return L;
+}
+// Closed wax/skin meshes, glTF metres. Sample an interior random walk
+// and shade at its exit; open shells and exhausted walks use the entry surface.
+D void subsurface(Surface &s,float3 &wo,unsigned material,Rng &rng){
+ float3 o=offsetRay(s.p,mul(s.ng,-1.f)),d=mul(s.ng,-1.f);
+ float3 weight=make_float3(1,1,1);
+ for(int i=0;i<params.depth;i++){
+  float step=-.001f*logf(1.f-rnd(rng));
+  unsigned u=0,v=0;
+  unsigned id=trace(o,d,false,u,v,step);
+  if(id!=~0u){
+   if(params.triangles[id].w!=material)return;
+   Surface exit=surface(id,__uint_as_float(u),__uint_as_float(v),d);
+   s=exit; s.base=mul(s.base,weight);wo=d;
+   return;
+  }
+  o=add(o,mul(d,step));
+  weight=mul(weight,add(make_float3(.90f,.90f,.90f),mul(s.base,.10f)));
+  d=med_phase_sample(rng);
+ }
 }
 D float3 path(float3 o,float3 d,Rng &rng){
  float3 L=make_float3(0,0,0),T=make_float3(1,1,1);
@@ -79,16 +115,20 @@ D float3 path(float3 o,float3 d,Rng &rng){
   float3 wo=mul(d,-1.f);
   Surface s={};
   if(id!=~0u)s=surface(id,__uint_as_float(u),__uint_as_float(v),wo);
-  if(params.density>0.f){
+  if(params.density>0.f||(params.density<0.f&&!inside)){
    float start;
    float length=mediumLength(o,d,id==~0u?1.e30f:dot(sub(s.p,o),d),start);
    if(length>0.f){
-    MedSample m=med_sample({params.density,params.albedo},length,rng);
+    MedSample m=params.density<0.f
+      ?hazeSegment(o,d,start,length).sample(length,params.albedo,rng)
+      :med_sample({params.density,params.albedo},length,rng);
     if(m.scattered){
      if(i==params.depth)break;
      T=mul(T,m.weight);o=add(o,mul(d,start+m.t));
      L=add(L,mul(T,direct(o,s,wo,true,rng)));
-     last=med_phase();d=med_phase_sample(rng);
+     if(params.density<0.f){
+      d=hazeDirection(d,rng);last=hazePhase(-dot(wo,d));
+     }else{last=med_phase();d=med_phase_sample(rng);}
      continue;
     }
    }
@@ -110,20 +150,26 @@ D float3 path(float3 o,float3 d,Rng &rng){
    o=offsetRay(s.p,transmitted?mul(s.ng,-1.f):s.ng);
    T=mul(T,factor);last=0.f;continue;
   }
+  if(params.hasSSS && s.metal<1.f){
+   unsigned material=params.triangles[id].w;
+   int slot=params.materials[material].normalMap;
+   if(slot<-1&&(-(slot+2)&255)==0&&rnd(rng)<.5f)subsurface(s,wo,material,rng);
+  }
   float3 prev=o;
   o=offsetRay(s.p,s.ng);
   float3 incident=direct(o,s,wo,false,rng);
   if(params.pilot&&last>0.f)learn(prev,d,add(incident,s.emission));
   L=add(L,mul(T,incident));
   Guide guide(o);
-  d=sampleDir(s.n,wo,s.base,s.metal,s.rough,rng);
+  d=sampleDir(s.n,wo,s.base,s.metal,s.rough,s.thin,rng);
   d=guide.sample(d,rng);
-  if(dot(s.ng,d)<=0.f||dot(s.n,d)<=0.f)break;
-  float3 f=evaluate(s.n,wo,d,s.base,s.metal,s.rough,last);
+  if(!validSide(s,d))break;
+  if(dot(d,s.ng)<0.f)o=offsetRay(s.p,mul(s.ng,-1.f));
+  float3 f=evaluate(s.n,wo,d,s.base,s.metal,s.rough,s.thin,last);
   last=guide.pdf(d,last);
   if(!(last>0.f))break;
   T=mul(T,mul(f,1.f/last));
-  if(i>=2){
+  if(i>=2 || (params.density<0.f && i==1)){
    float keep=fminf(.98f,fmaxf(T.x,fmaxf(T.y,T.z)));
    if(rnd(rng)>=keep)break;
    T=mul(T,1.f/keep);

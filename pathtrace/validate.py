@@ -93,6 +93,9 @@ def validate(data):
         flag(warnings, outside01(materials["base"]), "base color outside [0,1]")
         for name in ("baseMap", "mrMap", "normalMap"):
             ids = materials[name].astype(np.int64)  # ntex is u32 and may exceed i32
+            if name == "normalMap":
+                packed = ids < -1
+                ids[packed] = -(ids[packed]+2)//256-1
             flag(errors, (ids < -1) | (ids >= ntex), f"{name} outside [-1,{ntex})")
 
     try:

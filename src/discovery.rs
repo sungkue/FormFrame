@@ -2103,6 +2103,39 @@ pub(crate) fn compact_route(term: &str, only_op: Option<&str>) -> Option<J> {
 pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     let norm = |t: &str| t.to_lowercase().replace(['_', '-', '.'], " ");
     let input = words.join(" ").to_lowercase();
+    if only_op.is_none_or(|op| op == "shot")
+        && matches!(
+            norm(&input).trim(),
+            "실사화"
+                | "실사"
+                | "사진처럼"
+                | "photoreal"
+                | "photorealistic"
+                | "realistic"
+                | "photorealism"
+                | "pathtrace"
+                | "path tracing"
+                | "cycles"
+        )
+    {
+        let usage = "formframe shot shot.json --photoreal on";
+        let shot = obj([
+            ("op", st("shot")),
+            ("command", st(usage)),
+            (
+                "description",
+                st(&format!(
+                    "{usage} requires a Path runtime. AI agents: follow formframe guide to detect hardware, prepare the runtime and verify output. Static GLB only, with camera animation only. Use --photoreal off for normal rendering."
+                )),
+            ),
+        ]);
+        return Ok(obj([
+            ("query", arr(input.split_whitespace().map(st))),
+            ("ops", arr(std::iter::once(shot).take(limit))),
+            ("fields", arr([])),
+            ("total", num(1)),
+        ]));
+    }
     let s = crate::ext::job_schema();
     let defs = &s["$defs"];
     // An op without the routed field is searched for the caller's own word. A Korean word keeps
@@ -2882,6 +2915,27 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photoreal_search_points_to_the_shot_switch() {
+        for term in [
+            "사진처럼",
+            "실사화",
+            "Cycles",
+            "path tracing",
+            "photorealistic",
+        ] {
+            let result = search(&[term.into()], Some("shot"), 1).unwrap();
+            let hit = &result["ops"].items().unwrap()[0];
+            assert_eq!(hit["op"], st("shot"));
+            assert!(
+                hit["description"]
+                    .s()
+                    .unwrap()
+                    .starts_with("formframe shot shot.json --photoreal on")
+            );
+        }
+    }
 
     fn assert_no_dangling_refs(val: &J, defs: &BTreeMap<String, J>) {
         let mut refs = BTreeSet::new();

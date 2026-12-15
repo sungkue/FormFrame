@@ -1,5 +1,5 @@
 #pragma once
-// Homogeneous participating medium: grey extinction, RGB single-scattering albedo, isotropic phase.
+// Participating media. The homogeneous path uses isotropic scattering.
 // Include after common.h and the D / PI / rnd definitions. Does not read `params`.
 //
 // Path loop (ray direction unit length, medium fills the whole segment):
@@ -45,4 +45,35 @@ D float3 med_phase_sample(Rng &rng) {
     float phi = 2.f * PI * rnd(rng);
     float r = sqrtf(fmaxf(0.f, 1.f - z * z));
     return make_float3(r * cosf(phi), r * sinf(phi), z);
+}
+
+// Automatic haze: sigma = ground / (1 + 3h)^2 for normalized height h.
+// The denominator before squaring varies linearly along a ray, so the
+// integral is ground * length / (a*b) for endpoint factors a and b.
+struct HazeSegment {
+    float a, b, tau;
+
+    D MedSample sample(float length, float3 albedo, Rng &rng) const {
+        // P(event) = 1-exp(-tau) <= tau. Most clear-air segments skip the logarithm.
+        float xi = rnd(rng);
+        if (xi >= tau) return {length, make_float3(1,1,1), false};
+        float target = -log1pf(-xi);
+        if (target >= tau) return {length, make_float3(1,1,1), false};
+        // Invert the same optical depth used for shadows, even on horizontal rays.
+        float u = target / tau;
+        return {length * (u*a / (u*a + (1.f-u)*b)), albedo, true};
+    }
+};
+
+// Henyey-Greenstein. Positive cosine means continuing along the incoming ray.
+static constexpr float hazeG = .65f;
+D float hazePhase(float cosine) {
+    float x = 1.f + hazeG*hazeG - 2.f*hazeG*cosine;
+    return med_phase() * (1.f-hazeG*hazeG) * rsqrtf(x) / x;
+}
+D float3 hazeDirection(float3 incoming, Rng &rng) {
+    float k = (1.f-hazeG*hazeG) / (1.f-hazeG + 2.f*hazeG*rnd(rng));
+    float z = fminf(1.f, fmaxf(-1.f, (1.f+hazeG*hazeG-k*k)/(2.f*hazeG)));
+    float r = sqrtf(1.f-z*z), phi = 2.f*PI*rnd(rng);
+    return bsdfToWorld(incoming, make_float3(r*cosf(phi), r*sinf(phi), z));
 }

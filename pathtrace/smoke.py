@@ -4,6 +4,7 @@ import numpy as np
 from pathlib import Path as P
 here=P(__file__).resolve().parent
 bin_dir=P(sys.argv[1]).resolve() if len(sys.argv)>1 else here
+worker=['worker-metal','path.metal'] if sys.platform=='darwin' else ['worker.exe','device.ptx']
 import contextlib
 with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
 
@@ -14,7 +15,7 @@ with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
   env.pop('FORMFRAME_PT_SKY_SEARCH',None)
   if search:env['FORMFRAME_PT_SKY_SEARCH']='1'
   if guide:env['FORMFRAME_PT_GUIDE_CELL']='1.0'
-  proc=sp.run([bin_dir/'worker.exe',bin_dir/'device.ptx','scene.fft','sky.bin','cameras.bin','output','96','64','256','12','42',*map(str,extra)],stdout=sp.PIPE,text=True,env=env,check=True)
+  proc=sp.run([*(bin_dir/f for f in worker),'scene.fft','sky.bin','cameras.bin','output','96','64','256','12','42',*map(str,extra)],stdout=sp.PIPE,text=True,env=env,check=True)
   assert ('sky_lookup=binary' if search else 'sky_lookup=inverse24') in proc.stdout
   assert ('emitters=active' if emitter else 'emitters=none') in proc.stdout
   assert proc.stdout.splitlines().count('ready=0')==1

@@ -1,4 +1,4 @@
-//! Static, opaque, double-sided metallic/roughness interchange for the OptiX worker.
+//! Static, opaque, double-sided metallic/roughness interchange for the Path workers.
 //! Source values are glTF linear factors and unconverted RGBA8 maps, not preview lighting.
 use crate::{
     R, fail,
@@ -45,7 +45,7 @@ fn overrides(j: &J) -> R<BTreeMap<&str, &J>> {
                     .numbers::<3>()?
                     .iter()
                     .all(|x| (0.0..=f32::MAX as f64).contains(x)),
-                "roughness" | "metallic" => (0.0..=1.0).contains(&v.f()?),
+                "roughness" | "metallic" | "diffuse_transmission" => (0.0..=1.0).contains(&v.f()?),
                 _ => false,
             };
             if !valid {
@@ -54,6 +54,91 @@ fn overrides(j: &J) -> R<BTreeMap<&str, &J>> {
         }
     }
     Ok(rules)
+}
+
+// Preserve the 48-byte record. Below -1 the low byte of -(slot+2)
+// is 0 for a closed scattering volume or 1..255 for a thin sheet.
+fn normal_slot(index: i32, name: &str, photo: bool, explicit: Option<f64>) -> R<i32> {
+    let fraction = if let Some(value) = explicit {
+        let q = (value * 255.).round() as i64;
+        if q == 0 {
+            return Ok(index);
+        }
+        q
+    } else if photo {
+        let lower = name.to_ascii_lowercase();
+        let mut words = lower.split(|c: char| !c.is_alphabetic());
+        if words.clone().any(|w| {
+            matches!(
+                w,
+                "bark"
+                    | "branch"
+                    | "trunk"
+                    | "wood"
+                    | "stem"
+                    | "fruit"
+                    | "apple"
+                    | "orange"
+                    | "banana"
+                    | "grape"
+                    | "peach"
+                    | "peel"
+                    | "나무껍질"
+                    | "과일"
+                    | "껍질"
+            )
+        }) {
+            return Ok(index);
+        }
+        if words.clone().any(|w| {
+            matches!(
+                w,
+                "leaf" | "leaves" | "foliage" | "petal" | "petals" | "나뭇잎" | "잎" | "꽃잎"
+            )
+        }) {
+            89 // 35% diffuse transmission
+        } else if words.any(|w| {
+            matches!(
+                w,
+                "wax" | "beeswax" | "skin" | "왁스" | "밀랍" | "피부" | "살결" | "얼굴피부"
+            )
+        }) {
+            0
+        } else {
+            return Ok(index);
+        }
+    } else {
+        return Ok(index);
+    };
+    Ok(i32::try_from(-2 - (i64::from(index) + 1) * 256 - fraction)?)
+}
+
+#[test]
+fn scattering_materials() {
+    for index in [-1, 0, 22] {
+        for name in [
+            "bark_broadleaf_26",
+            "fruit_skin",
+            "apple_wax",
+            "나무껍질_피부",
+        ] {
+            assert_eq!(normal_slot(index, name, true, None).unwrap(), index);
+        }
+        let closed = -2 - (index + 1) * 256;
+        for name in ["Wax.001", "Body_Skin", "밀랍", "피부"] {
+            assert_eq!(normal_slot(index, name, true, None).unwrap(), closed);
+            assert_eq!(normal_slot(index, name, false, None).unwrap(), index);
+            assert_eq!(normal_slot(index, name, true, Some(0.)).unwrap(), index);
+            assert_eq!(
+                normal_slot(index, name, false, Some(0.35)).unwrap(),
+                closed - 89
+            );
+        }
+        assert_eq!(
+            normal_slot(index, "leaf_pine_sun_27", true, None).unwrap(),
+            closed - 89
+        );
+    }
 }
 
 fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R<()> {
@@ -92,6 +177,7 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
         ));
     }
     let rules = overrides(&j)?;
+    let photo = std::env::var("FORMFRAME_PT_PHOTO").as_deref() == Ok("1");
     let mut names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut nv = 0usize;
     let mut nf = 0usize;
@@ -150,7 +236,11 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
                 .entry(name.into())
                 .or_default()
                 .push(material as usize);
+            let mut thin = None;
             if let Some(rule) = rules.get(name) {
+                if rule["diffuse_transmission"] != J::Null {
+                    thin = Some(rule["diffuse_transmission"].f()?);
+                }
                 if rule["base"] != J::Null {
                     p.factor[..3].copy_from_slice(&rule["base"].numbers::<3>()?);
                 }
@@ -185,6 +275,11 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
                     *ids.get(&map.image).ok_or("missing path texture")?
                 } else {
                     -1i32
+                };
+                let index = if slot == 1 {
+                    normal_slot(index, name, photo, thin)?
+                } else {
+                    index
                 };
                 mats.extend(index.to_le_bytes());
             }
@@ -314,7 +409,7 @@ fn path_overrides_validate_types_and_ranges() {
 pub(crate) fn command(args: &[String]) -> R<()> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|cpu|off]\nExperimental static GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX worker, Python, numpy, OpenCV. See pathtrace/README.md."
+            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|cpu|off]\nExperimental static GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
         );
         return Ok(());
     }
@@ -339,7 +434,14 @@ pub(crate) fn command(args: &[String]) -> R<()> {
             "path: missing worker package. Set FORMFRAME_PATH_DIR or install pathtrace next to formframe.",
         );
     }
-    let status = std::process::Command::new("python")
+    #[cfg(target_os = "macos")]
+    let python = {
+        let venv = dir.join(".venv/bin/python3");
+        if venv.is_file() { venv } else { "python3".into() }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let python = "python";
+    let status = std::process::Command::new(python)
         .arg(script)
         .args(args)
         .status()?;
