@@ -1249,6 +1249,29 @@ impl Clip {
     pub(crate) fn has_keys(&self) -> bool {
         !self.channels.is_empty()
     }
+    // Root travel can be keyed on the armature above the requested bone.
+    pub(crate) fn translation_node(&self, m: &Model, bone: usize) -> usize {
+        std::iter::successors(m.parent[bone], |&node| m.parent[node])
+            .filter(|&node| {
+                self.channels.iter().any(|c| {
+                    if c.node != node || c.path != PathKind::Pos || c.times.len() < 2 {
+                        return false;
+                    }
+                    if c.mode == Mode::Cubic {
+                        // Tangents are separate from positions in cubic glTF channels.
+                        c.values
+                            .windows(6)
+                            .step_by(3)
+                            .any(|k| k[1] != k[4] || k[2] != [0.; 4] || k[3] != [0.; 4])
+                    } else {
+                        c.values.windows(2).any(|v| v[0] != v[1])
+                    }
+                })
+            })
+            .last()
+            .unwrap_or(bone)
+    }
+
     pub(crate) fn freeze(&mut self, t: f64) {
         // A still must never edit keyframes shared with another shot.
         self.poses = Weak::new();

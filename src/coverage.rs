@@ -200,6 +200,20 @@ struct Rack {
     /// Output s.
     at: f64,
     dur_s: f64,
+    /// `space: "dioptre"`: the pull eases 1 / distance instead of metres.
+    dioptre: bool,
+}
+
+impl Rack {
+    /// The focus `u` of the way from depth `on` to depth `to`.
+    fn pull(&self, on: f64, to: f64, u: f64) -> f64 {
+        if self.dioptre {
+            let (on, to) = (on.max(NEAR), to.max(NEAR));
+            1. / (1. / on + (1. / to - 1. / on) * u)
+        } else {
+            on + (to - on) * u
+        }
+    }
 }
 
 struct Cut {
@@ -325,6 +339,15 @@ impl Cut {
                 to: aim(&r["to"], labels, &format!("{path}.rack.to"))?,
                 at: r["at"].opt_f(at)?,
                 dur_s: r["dur_s"].opt_f(0.6)?,
+                dioptre: match r["space"].s().unwrap_or("m") {
+                    "m" => false,
+                    "dioptre" => true,
+                    other => {
+                        return fail(&format!(
+                            "{path}.rack.space must be 'm' or 'dioptre', got '{other}'"
+                        ));
+                    }
+                },
             }),
         };
         let (_, lens_mm, f_stop) = LENSES[shot.lens_row()];
@@ -493,7 +516,7 @@ impl Coverage {
                 let to = view
                     .space(self.locate(r.to.point(), cast, t, k, "rack.to")?)
                     .2;
-                on + (to - on) * min_jerk((f as f64 / self.fps - r.at) / r.dur_s)
+                r.pull(on, to, min_jerk((f as f64 / self.fps - r.at) / r.dur_s))
             }
         };
         view.focus = focus.max(NEAR);
@@ -1494,12 +1517,29 @@ mod tests {
         );
         assert!(matches!(c.cuts[4].focus(), Point::Pair));
         assert!(
-            matches!(&c.cuts[4].rack, Some(Rack { to: Aim::Node(0, n), at, dur_s }) if n == "head" && *at == 5.2 && *dur_s == 0.6)
+            matches!(&c.cuts[4].rack, Some(Rack { to: Aim::Node(0, n), at, dur_s, dioptre: false }) if n == "head" && *at == 5.2 && *dur_s == 0.6)
         );
         assert_eq!(
             shot_preset("single_closeup").unwrap()["vfov_deg"],
             J::Num(16.07)
         );
+    }
+
+    #[test]
+    fn rack_space_dioptre_pulls_evenly_in_one_over_distance() {
+        let j = job(
+            r#"{"pair":["A","B"],"cuts":[{"shot":"two","rack":{"to":"A"}},{"at":1,"shot":"two","rack":{"to":"B","space":"dioptre"}}]}"#,
+        );
+        let c = Coverage::parse(&j, &labels(), 24.).unwrap().unwrap();
+        let [m, d] = [0, 1].map(|k| c.cuts[k].rack.as_ref().unwrap());
+        assert!(!m.dioptre && d.dioptre);
+        for u in [0., 0.25, 0.5, 0.9, 1.] {
+            assert!(near(m.pull(2., 20., u), 2. + 18. * u, 1e-12));
+            assert!(near(1. / d.pull(2., 20., u), 0.5 + (0.05 - 0.5) * u, 1e-12));
+        }
+        let bad =
+            job(r#"{"pair":["A","B"],"cuts":[{"shot":"two","rack":{"to":"A","space":"ft"}}]}"#);
+        assert!(Coverage::parse(&bad, &labels(), 24.).is_err());
     }
 
     #[test]

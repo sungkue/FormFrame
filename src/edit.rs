@@ -264,6 +264,8 @@ struct Graph {
     event_sounds: Vec<J>,
     /// Output-timeline second where each clip starts (the xfade offset for clips with a transition).
     starts: Vec<f64>,
+    /// Input seek in whole seconds. All marks and events use the original trim.
+    seeks: Vec<f64>,
     /// Sources in the output audio: clips whose own audio stream is used, audio_tracks placed.
     clip_audio: usize,
     tracks: usize,
@@ -285,6 +287,7 @@ impl Graph {
             sound_files: vec![],
             event_sounds: vec![],
             starts: vec![],
+            seeks: vec![],
             clip_audio: if clip_audio {
                 media[..clips.len()]
                     .iter()
@@ -319,6 +322,20 @@ impl Graph {
             let (start, dur) = trim(c, &media[i], "video", &format!("clips[{i}]"))?;
             let fade = fades(c, dur, false)?;
             let raw = c["filter"].s().map(|f| format!("{f},")).unwrap_or_default();
+            // Seek to a keyframe before the cut. Whole seconds preserve MP4 tick
+            // boundaries. Keep preroll for decoding and leave retained AAC untouched.
+            let seek = if start >= 2.
+                && c["video"] != J::Null
+                && raw.is_empty()
+                && !(keep && stream(&media[i], "audio").is_some())
+                && media[i]["format"]["format_name"].s().ok() == Some("mov,mp4,m4a,3gp,3g2,mj2")
+            {
+                start.floor() - 1.
+            } else {
+                0.
+            };
+            g.seeks.push(seek);
+            let from = start - seek;
             // A clip filter can change the size, so only the unfiltered source is compared.
             if j["fit"] == J::Null
                 && raw.is_empty()
@@ -333,7 +350,7 @@ impl Graph {
                     "aspect_padded",
                 );
             }
-            g.filters.push(format!("[{i}:v:0]trim=start={start}:duration={dur},setpts=PTS-STARTPTS,{raw}{fit},setsar=1,fps={fps},format=yuv444p,settb=AVTB{fade}[v{i}]"));
+            g.filters.push(format!("[{i}:v:0]trim=start={from}:duration={dur},setpts=PTS-STARTPTS,{raw}{fit},setsar=1,fps={fps},format=yuv444p,settb=AVTB{fade}[v{i}]"));
             if keep {
                 let src = if stream(&media[i], "audio").is_some() {
                     format!(
@@ -738,10 +755,13 @@ pub fn execute(j: &J) -> R<J> {
         // colour clips are PPM stills next to the output, removed when dropped (after ffmpeg)
         let mut stills = vec![];
         let rate = fps.to_string();
-        for p in &pictures {
+        for (p, seek) in pictures.iter().zip(&graph.seeks) {
             cmd.args(["-threads", &threads]);
             let (file, d) = match *p {
                 Picture::Video(p) => {
+                    if *seek > 0. {
+                        cmd.args(["-noaccurate_seek", "-ss", &seek.to_string()]);
+                    }
                     cmd.args(["-i", p]);
                     continue;
                 }
@@ -887,6 +907,23 @@ pub fn execute(j: &J) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seek_only_trimmed_mp4_video_without_retained_audio() -> R<()> {
+        let job = parse(br#"{"clips":[{"video":"clip.mp4","trim":[7.25,8]}]}"#)?;
+        let mut media = parse(br#"{"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"},"streams":[{"codec_type":"video","duration":"10"},{"codec_type":"audio"}]}"#)?;
+        let build = |m: &J| Graph::build(&job, std::slice::from_ref(m), 64, 64, 30.);
+        let with_audio = build(&media)?;
+        assert_eq!(with_audio.seeks, [0.]);
+        assert!(with_audio.filters[0].contains("trim=start=7.25:duration=0.75"));
+        media["streams"] = arr([media["streams"].items()?[0].clone()]);
+        let video = build(&media)?;
+        assert_eq!(video.seeks, [6.]);
+        assert!(video.filters[0].contains("trim=start=1.25:duration=0.75"));
+        assert_eq!(video.total, with_audio.total);
+        media["format"] = J::Null;
+        assert_eq!(build(&media)?.seeks, [0.]);
+        Ok(())
+    }
     #[test]
     fn trim_and_transition_errors_name_clip_lengths_and_units() -> R<()> {
         let m = parse(br#"{"streams":[{"codec_type":"video","duration":"1"}]}"#)?;

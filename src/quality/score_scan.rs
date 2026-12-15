@@ -134,7 +134,7 @@ pub(super) struct PoseScan {
     pub(super) worlds: Vec<World>,
     pub(super) feet: Vec<FootTrack>,
     pub(super) limits: LimitScan,
-    pub(super) worst_length: (f64, usize, V),
+    pub(super) length_fixes: Vec<(usize, usize, V)>,
     pub(super) event_speed: Vec<f64>,
     pub(super) event_peak: Peak,
     pub(super) fidelity: FidelityRows,
@@ -156,7 +156,7 @@ pub(super) fn scan_poses(
             last_frame_by_node: obj([]),
             worst: (0., 0usize),
         },
-        worst_length: (0., 0usize, V::default()),
+        length_fixes: vec![],
         event_speed: vec![],
         event_peak: Peak::default(),
         fidelity: FidelityRows::default(),
@@ -197,7 +197,7 @@ pub(super) fn scan_poses(
             &w,
             &prev,
             &mut lastvel,
-            &mut scan.worst_length,
+            &mut scan.length_fixes,
             gate_acc,
             metrics,
         );
@@ -225,7 +225,7 @@ fn scan_joints(
     w: &World,
     prev: &World,
     lastvel: &mut [V],
-    worst_length: &mut (f64, usize, V),
+    length_fixes: &mut Vec<(usize, usize, V)>,
     gate_acc: &mut GateAccum,
     metrics: &mut Metrics,
 ) {
@@ -260,13 +260,13 @@ fn scan_joints(
                 if len > 1e-6 {
                     let d = w[i].1 - w[p].1;
                     let change = (d.len() / len - 1.).abs() * 100.;
-                    if change > worst_length.0 {
+                    if !s.gate_mode && change > s.warn.bone_length {
                         let dir = if d.len() > 1e-10 {
                             d.unit()
                         } else {
                             (rest[i].1 - rest[p].1).unit()
                         };
-                        *worst_length = (change, i, w[p].inv_dir(dir * len - d));
+                        length_fixes.push((f, i, w[p].inv_dir(dir * len - d)));
                     }
                     if s.gate_mode {
                         let pair_name = format!("{}->{}", m.names[p], m.names[i]);

@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock, Weak, mpsc};
 #[derive(Clone, Copy)]
 pub(crate) struct GpuOutlineConfig {
     pub ink: bool,
-    pub color: [f32; 3],
+    pub color: crate::film::OutlineColor,
     pub width_px: f32,
     pub depth_threshold: f32,
     pub normal_threshold: f32,

@@ -11,9 +11,16 @@ pub use atmosphere::AtmosphereConfig;
 pub use presets::apply_look_preset;
 pub(crate) use presets::{fill, fill_look_preset, look_presets};
 use sky::Sky;
+#[derive(Clone, Copy)]
+pub enum OutlineColor {
+    Fixed([f32; 3]),
+    Auto,
+}
+pub(crate) const AUTO_OUTLINE_SHADE: f32 = 0.12;
+
 pub struct OutlineConfig {
     pub ink: bool,
-    pub color: [f32; 3],
+    pub color: OutlineColor,
     pub width_px: f64,
     pub depth_threshold: f64,
     pub normal_threshold: f64,
@@ -914,7 +921,7 @@ impl Film {
             J::Null | J::Bool(false) => None,
             J::Bool(true) => Some(OutlineConfig {
                 ink: false,
-                color: [5, 5, 8].map(|v| linear[v as usize]),
+                color: OutlineColor::Fixed([5, 5, 8].map(|v| linear[v as usize])),
                 width_px: 1.5,
                 depth_threshold: 0.14,
                 normal_threshold: 0.45,
@@ -952,7 +959,10 @@ impl Film {
                 }
                 Some(OutlineConfig {
                     ink,
-                    color: lin_color(&o["color"], "outline.color", [6, 6, 8])?,
+                    color: match &o["color"] {
+                        J::Str(s) if s == "auto" => OutlineColor::Auto,
+                        c => OutlineColor::Fixed(lin_color(c, "outline.color", [6, 6, 8])?),
+                    },
                     width_px,
                     depth_threshold,
                     normal_threshold,
@@ -2832,6 +2842,8 @@ fn apply_outline(
             let step = eff_w.clamp(0.5, 10.0);
             let mut max_edge = 0.0_f64;
             let mut stroke_dir = (0.0_f64, 1.0_f64);
+            // Pixel whose surface owns the strongest edge; curvature edges stay on the centre.
+            let mut owner = i;
 
             if zc > 0.0 && has_n && ol.curvature_strength > 0.0 {
                 let mut curv = 0.0;
@@ -2901,6 +2913,8 @@ fn apply_outline(
                 if e > max_edge {
                     max_edge = e;
                     stroke_dir = (-dy, dx);
+                    // z is inverse depth: the larger value is the nearer surface.
+                    owner = if zn > zc { j } else { i };
                 }
             }
 
@@ -2921,8 +2935,12 @@ fn apply_outline(
                 alpha *= fade;
             }
             let a = alpha.clamp(0.0, 1.0) as f32;
+            let line = match ol.color {
+                OutlineColor::Fixed(c) => c,
+                OutlineColor::Auto => source[owner].map(|v| v * AUTO_OUTLINE_SHADE),
+            };
             for c in 0..3 {
-                pixel[c] = pixel[c] * (1.0 - a) + ol.color[c] * a * (light * 16.0).min(1.0);
+                pixel[c] = pixel[c] * (1.0 - a) + line[c] * a * (light * 16.0).min(1.0);
             }
         }
     });
@@ -3047,6 +3065,75 @@ fn bloom_core(
 mod tests {
     use super::*;
 
+    #[test]
+    fn outline_color_accepts_auto_and_rejects_other_strings() {
+        let film = |o: &str| {
+            Film::new(
+                &parse(format!(r#"{{"outline":{o}}}"#).as_bytes()).unwrap(),
+                8,
+                8,
+            )
+        };
+        assert!(matches!(
+            film(r#"{"color":"auto"}"#).unwrap().outline.unwrap().color,
+            OutlineColor::Auto
+        ));
+        assert!(film(r#"{"color":"bogus"}"#).is_err());
+    }
+    #[test]
+    fn auto_outline_takes_the_nearer_part_colour_and_fixed_keeps_its_colour() {
+        // Red part (mask 1) left, nearer (inverse depth 0.5); blue part (mask 2) right, farther.
+        let (w, h) = (8, 4);
+        let red = [1.0, 0.0, 0.0];
+        let blue = [0.0, 0.0, 1.0];
+        let left = |i: usize| i % w < w / 2;
+        let rgb: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| if left(i) { red } else { blue })
+            .collect();
+        let z: Vec<f32> = (0..w * h)
+            .map(|i| if left(i) { 0.5 } else { 0.25 })
+            .collect();
+        let mask: Vec<u16> = (0..w * h).map(|i| if left(i) { 1 } else { 2 }).collect();
+        let draw = |color: &str| {
+            let j = format!(
+                r#"{{"outline":{{"color":{color},"width_px":1.0,"distance_falloff":0.0,"opacity":1.0}}}}"#
+            );
+            let f = Film::new(&parse(j.as_bytes()).unwrap(), w, h).unwrap();
+            let mut hdr = rgb.clone();
+            apply_outline(
+                &mut hdr,
+                &z,
+                &[],
+                &mask,
+                w,
+                h,
+                &view(0),
+                f.outline.as_ref().unwrap(),
+            );
+            hdr
+        };
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        let row = w; // second row, away from the image border
+        let (red_edge, blue_edge) = (row + w / 2 - 1, row + w / 2);
+
+        let auto = draw(r#""auto""#);
+        let dark_red = red.map(|v| v * AUTO_OUTLINE_SHADE);
+        assert!(close(auto[red_edge], dark_red), "{:?}", auto[red_edge]);
+        assert!(close(auto[blue_edge], dark_red), "{:?}", auto[blue_edge]);
+        assert!(close(auto[row], red), "interior must stay unlined");
+
+        let fixed = draw("[0, 255, 0]");
+        assert!(
+            close(fixed[red_edge], [0.0, 1.0, 0.0]),
+            "{:?}",
+            fixed[red_edge]
+        );
+        assert!(
+            close(fixed[blue_edge], [0.0, 1.0, 0.0]),
+            "{:?}",
+            fixed[blue_edge]
+        );
+    }
     fn view(frame: usize) -> FilmView {
         FilmView {
             focus: 1.,

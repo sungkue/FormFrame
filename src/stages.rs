@@ -569,6 +569,11 @@ pub fn root(m: &Model, j: &J) -> R<J> {
     if !["in_place", "extract", "keep"].contains(&mode) {
         return fail("root mode must be in_place, extract or keep");
     }
+    let correction = if mode == "in_place" {
+        clip.translation_node(m, id)
+    } else {
+        id
+    };
     let axes = j["axes"].numbers::<3>().unwrap_or([1., 0., 1.]);
     let mut trajectory = vec![];
     let mut poses = vec![];
@@ -580,7 +585,8 @@ pub fn root(m: &Model, j: &J) -> R<J> {
         trajectory.push(nums(d.a()));
         if mode != "extract" {
             if mode == "in_place" {
-                pose[id].t = pose[id].t - m.parent[id].map_or(d, |p| w[p].inv_dir(d))
+                pose[correction].t =
+                    pose[correction].t - m.parent[correction].map_or(d, |p| w[p].inv_dir(d))
             }
             poses.push(pose)
         }

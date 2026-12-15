@@ -581,7 +581,12 @@ fn post_outline(
         gl.u1i(ol_prog, "u_rt4", 2);
         gl.u2f(ol_prog, "u_size", [w as f32, h as f32]);
         gl.u1i(ol_prog, "u_ink", i32::from(ol.ink));
-        gl.u3f(ol_prog, "u_color", ol.color);
+        let (color_auto, color) = match ol.color {
+            crate::film::OutlineColor::Fixed(c) => (0, c),
+            crate::film::OutlineColor::Auto => (1, [0.0; 3]),
+        };
+        gl.u1i(ol_prog, "u_color_auto", color_auto);
+        gl.u3f(ol_prog, "u_color", color);
         gl.u4f(
             ol_prog,
             "u_params0",

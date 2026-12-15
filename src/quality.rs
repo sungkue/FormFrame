@@ -652,7 +652,7 @@ fn score_impl(
         worlds,
         feet,
         limits,
-        worst_length,
+        length_fixes,
         event_speed,
         event_peak,
         fidelity,
@@ -691,7 +691,7 @@ fn score_impl(
         &metrics.peaks,
         &peak_bones,
         worst_limit,
-        worst_length,
+        length_fixes,
     )?;
     score_report::silhouette_patches(j, &detail, &mut patches)?;
 
@@ -1178,7 +1178,7 @@ fn rate_metrics(
     peaks: &BTreeMap<&str, Peak>,
     peak_bones: &BTreeMap<&str, (f64, usize)>,
     worst_limit: (f64, usize),
-    worst_length: (f64, usize, V),
+    length_fixes: Vec<(usize, usize, V)>,
 ) -> R<(&'static str, J, Vec<J>)> {
     let (cfg, thresholds, fps) = (&s.cfg, &s.thresholds, s.fps);
     // Only retarget writes clip qa metadata (clip-edit and silhouette-fit carry it on), so only such
@@ -1370,16 +1370,18 @@ fn rate_metrics(
                     obj([("floor_y", J::Num(s.floor))]),
                     format!("Apply the measured floor height during retarget at frame {frame}"),
                 )),
-                "bone_length_change_pct" => Some((
+                "bone_length_change_pct" if !length_fixes.is_empty() => Some((
                     "clip-edit",
                     "deltas",
-                    arr([obj([
-                        ("bone", st(&format!("#{}", worst_length.1))),
-                        ("from_frame", num(frame)),
-                        ("to_frame", num(frame)),
-                        ("trans", nums(worst_length.2.a())),
-                    ])]),
-                    format!("Restore rest length at peak frame {frame}"),
+                    arr(length_fixes.iter().map(|&(f, bone, trans)| {
+                        obj([
+                            ("bone", st(&format!("#{bone}"))),
+                            ("from_frame", num(f)),
+                            ("to_frame", num(f)),
+                            ("trans", nums(trans.a())),
+                        ])
+                    })),
+                    format!("Restore rest lengths on affected frames (peak at {frame})"),
                 )),
                 "duration_error_pct" | "hit_error_f" | "tell_hold_frames" if from_retarget => {
                     let end = s.game.unwrap_or(s.clip.duration).max(3. / fps);
