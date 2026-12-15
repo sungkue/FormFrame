@@ -437,7 +437,11 @@ pub(crate) fn command(args: &[String]) -> R<()> {
     #[cfg(target_os = "macos")]
     let python = {
         let venv = dir.join(".venv/bin/python3");
-        if venv.is_file() { venv } else { "python3".into() }
+        if venv.is_file() {
+            venv
+        } else {
+            "python3".into()
+        }
     };
     #[cfg(not(target_os = "macos"))]
     let python = "python";
