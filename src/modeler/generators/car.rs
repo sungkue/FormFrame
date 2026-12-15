@@ -229,7 +229,7 @@ impl Car {
         let hw = rng.range(0.85, 0.88);
         let zf = hl - rng.range(0.80, 0.86);
         let zr = zf - wb;
-        let tire_r = rng.range(0.300, 0.318);
+        let tire_r = rng.range(300.0 / 1000.0, 318.0 / 1000.0);
         let tire_w = rng.range(0.195, 0.215);
         let rim_r = rng.range(0.200, 0.222);
         let arch_r = tire_r + rng.range(0.045, 0.06);
