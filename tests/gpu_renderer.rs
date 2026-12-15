@@ -65,6 +65,13 @@ fn explicit_cpu_and_auto_default_renderer_modes() {
             .replace('\\', "\\\\")
     };
 
+    // A different suite can already own a shared server started with --renderer cpu.
+    let daemon = common::TestDaemon::start(None);
+    let run_json = |job: &str| {
+        let output = daemon.submit(job, None);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
     // Explicit cpu stays the deterministic 0-VRAM path.
     let cpu_out = run_json(&format!(
         r#"{{"op":"shot","model":"{model_s}","renderer":"cpu","frame":0,"width":160,"height":160,"output":"{}"}}"#,
@@ -104,25 +111,11 @@ fn explicit_cpu_and_auto_default_renderer_modes() {
     assert!(extract_str(&diag_out, "renderer_fallback").is_some());
 
     // --renderer cpu on the CLI overrides the auto default.
-    let mut child = Command::new(bin())
-        .args(["submit", "--standalone", "--renderer", "cpu", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            format!(
-                r#"{{"op":"shot","model":"{model_s}","frame":0,"width":96,"height":96,"passes":["rgb","zebra"],"output":"{}"}}"#,
-                out("cli_cpu.png")
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-    let cli = child.wait_with_output().unwrap();
+    let cli = daemon.submit_with(
+        &format!(
+            r#"{{"op":"shot","model":"{model_s}","frame":0,"width":96,"height":96,"passes":["rgb","zebra"],"output":"{}"}}"#,
+            out("cli_cpu.png")
+        ), None, &["--renderer", "cpu"]);
     assert!(cli.status.success());
     let cli_out = String::from_utf8_lossy(&cli.stdout);
     assert_eq!(extract_str(&cli_out, "renderer"), Some("cpu"));

@@ -203,7 +203,8 @@ fn lights_beside_heavy(
         eprintln!("Skipping {on} lanes (no {on} renderer active)");
         return;
     }
-    let frames = 360;
+    // On fast CPU runners 360 frames can end before the light requests have a measurable window.
+    let frames = if on == "cpu" { 720 } else { 360 };
     let alone = daemon.submit(&sequence(
         &model,
         &work.path().join("alone"),

@@ -143,20 +143,22 @@ fn old_vfx_request_renders_the_baseline_bytes_and_hits_the_shader_cache() {
         eprintln!("skipped: no hardware GPU");
         return;
     }
-    submit(
+    let video = submit(
         common::bin(),
         dir.path(),
         &vfx_video(r#","encoding_profile":"legacy""#),
     );
     let warm_dir = assets("r2_07_old_warm");
     let warm = submit(common::bin(), warm_dir.path(), &still);
+    // GPU cache counters accumulate for the lifetime of the server.
+    let before = video.get("metrics");
+    let after = warm.get("metrics");
+    assert_eq!(before.get("server_pid"), after.get("server_pid"));
+    let misses = |metrics: &Val| metrics.get("gpu_cache").get("shader_misses").as_f64();
     assert_eq!(
-        warm.get("metrics")
-            .get("gpu_cache")
-            .get("shader_misses")
-            .as_f64(),
-        0.0,
-        "{warm:?}"
+        misses(after),
+        misses(before),
+        "warm render compiled a shader"
     );
     let Some(base_exe) = baseline() else {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
