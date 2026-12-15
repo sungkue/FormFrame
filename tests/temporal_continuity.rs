@@ -1047,14 +1047,14 @@ fn proximity_triggers_events_lights_and_emission() {
             .as_arr()
             .iter()
             .find(|m| m.get("match").as_str() == "lamp_diff_3")
-            .unwrap()
-            .get("emissive")
-            .v3();
+            .map(|m| m.get("emissive").v3());
         (center_luma(&dir.join(format!("{name}.png"))), em)
     };
     let (off_l, off_e) = shot(5, "lamp_off");
     let (on_l, on_e) = shot(16, "lamp_on");
-    assert_eq!(off_e, [0., 0., 0.]);
+    // State records only material changes. An inactive trigger leaves the unlit lamp untouched.
+    assert_eq!(off_e, None);
+    let on_e = on_e.expect("active trigger must export the lamp emission");
     assert!(dist(on_e, [7.2, 12., 11.52]) < 1e-6, "{on_e:?}");
     assert!(
         on_l > off_l + 40.,

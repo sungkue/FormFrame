@@ -57,6 +57,14 @@ impl TestDaemon {
     }
 
     pub fn with_limits(threads: Option<usize>, mem_mb: Option<usize>) -> Self {
+        Self::configured(threads, mem_mb, &[])
+    }
+
+    pub fn configured(
+        threads: Option<usize>,
+        mem_mb: Option<usize>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,7 +75,9 @@ impl TestDaemon {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let mut cmd = Command::new(bin());
-        cmd.arg("serve");
+        cmd.arg("serve")
+            .env_remove("FORMFRAME_RENDERER")
+            .envs(env.iter().copied());
         if let Some(n) = threads {
             cmd.args(["--threads", &n.to_string()]);
         }
@@ -92,14 +102,16 @@ impl TestDaemon {
     }
 
     pub fn submit(&self, job: &str, cwd: Option<&Path>) -> Output {
+        self.submit_with(job, cwd, &[])
+    }
+
+    pub fn submit_with(&self, job: &str, cwd: Option<&Path>, extra: &[&str]) -> Output {
         let mut cmd = Command::new(bin());
-        cmd.env("FORMFRAME_TEST_NAMESPACE", "pipes");
-        let out = run_command(
-            cmd,
-            &["submit", "--standalone", "--pipe", &self.1, "--json", "-"],
-            Some(job),
-            cwd,
-        );
+        cmd.env("FORMFRAME_TEST_NAMESPACE", "pipes")
+            .env_remove("FORMFRAME_RENDERER");
+        let mut args = vec!["submit", "--standalone", "--pipe", &self.1, "--json", "-"];
+        args.extend_from_slice(extra);
+        let out = run_command(cmd, &args, Some(job), cwd);
         if out.status.success() {
             let reply = json::parse_json(std::str::from_utf8(&out.stdout).unwrap());
             assert_eq!(

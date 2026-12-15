@@ -15,17 +15,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// `job` through `exe` in `dir` with `env` set: (exit ok, parsed stdout).
-fn submit_env(exe: &str, dir: &Path, job: &str, env: &[(&str, &std::ffi::OsStr)]) -> (bool, Val) {
+/// `job` through `exe` in `dir`: (exit ok, parsed stdout).
+fn submit(exe: &str, dir: &Path, job: &str) -> (bool, Val) {
     let mut cmd = Command::new(exe);
     cmd.args(["submit", "--standalone", "--json", "-"])
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
     let mut child = cmd.spawn().unwrap();
     child
         .stdin
@@ -39,7 +36,7 @@ fn submit_env(exe: &str, dir: &Path, job: &str, env: &[(&str, &std::ffi::OsStr)]
 }
 
 fn run(dir: &Path, job: &str) -> Val {
-    let (ok, reply) = submit_env(common::bin(), dir, job, &[]);
+    let (ok, reply) = submit(common::bin(), dir, job);
     assert!(ok, "{reply:?}");
     reply
 }
@@ -100,7 +97,7 @@ fn fog_bloom_dof_shot_without_new_fields_matches_the_baseline() {
     }
     let base_dir = TempDir::new("r2_06_old_base");
     hero(base_dir.path());
-    let (ok, old) = submit_env(&base, base_dir.path(), &job, &[]);
+    let (ok, old) = submit(&base, base_dir.path(), &job);
     assert!(ok, "{old:?}");
     assert_eq!(
         fs::read(dir.path().join("old.png")).unwrap(),
@@ -166,7 +163,7 @@ fn fog_keys_without_a_fog_block_name_the_key() {
     let dir = TempDir::new("r2_06_fog_err");
     hero(dir.path());
     let job = still(r#","light_keys":[{"frame":0,"fog_density":1}]"#, "err.png");
-    let (ok, reply) = submit_env(common::bin(), dir.path(), &job, &[]);
+    let (ok, reply) = submit(common::bin(), dir.path(), &job);
     assert!(!ok);
     let err = reply.get("error").as_str();
     assert!(
@@ -196,10 +193,10 @@ fn ffmpeg_cache_hits_after_a_path_edit() {
     };
     let mp4 = |out: &str, path: &std::ffi::OsStr| {
         // an empty FORMFRAME_FFMPEG counts as unset: the PATH scan chooses
-        let (ok, reply) = submit_env(
-            common::bin(),
-            dir.path(),
-            &job(out),
+        // PATH and temp belong to the encoder's server. Start a fresh process per probe.
+        let daemon = common::TestDaemon::configured(
+            None,
+            None,
             &[
                 ("TMP", tmp.as_os_str()),
                 ("TEMP", tmp.as_os_str()),
@@ -208,7 +205,8 @@ fn ffmpeg_cache_hits_after_a_path_edit() {
                 ("PATH", path),
             ],
         );
-        assert!(ok, "{reply:?}");
+        let reply = daemon.submit(&job(out), Some(dir.path()));
+        assert!(reply.status.success(), "{reply:?}");
     };
     let path = std::env::var_os("PATH").unwrap_or_default();
     mp4("a.mp4", &path);
