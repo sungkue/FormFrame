@@ -132,10 +132,45 @@ def movie(args, tmp, cameras=None, rotation=None):
             previous = current = None
             copies = 0
 
-            def output(image, count):
-                pixels = np.rint(np.clip(image, 0., 1.)*255.).astype(np.uint8).tobytes()
+            def write(pixels, count):
                 for _ in range(count):
                     enc.stdin.write(pixels)
+
+            travel = None
+            library = args.bin.resolve() / 'travel.dll'
+            if (sys.platform == 'win32' and cameras is not None and rotation is None
+                    and np.any(cameras[:, :3] != cameras[0, :3]) and library.is_file()
+                    and os.getenv('FORMFRAME_PT_TRAVEL', '1') != '0'):
+                from temporal import travel_writer
+                try:
+                    travel = travel_writer(write, library)
+                except (OSError, AttributeError) as exc:
+                    print(f'Cannot load travel filter, keeping adjacent views only: {exc}', file=sys.stderr)
+            args.travel_filter = travel is not None
+
+            writing = None
+            def output(image, count, pose=None):
+                nonlocal writing
+                pixels = np.rint(np.clip(image, 0., 1.)*255.).astype(np.uint8)
+                if travel:
+                    if writing is not None:
+                        writing.result()
+                    writing = writer.submit(travel, pixels, pose, count)
+                else:
+                    write(pixels, count)
+
+            def process(frame, before, after, count):
+                output(stabilize(frame, before, after), count, frame)
+
+            pending = None
+            def submit(frame, before, after, count):
+                nonlocal pending
+                if not travel:
+                    process(frame, before, after, count)
+                    return
+                if pending is not None:
+                    pending.result()
+                pending = pool.submit(process, frame, before, after, count)
 
             def emit(rgb, index):
                 nonlocal previous, current, copies
@@ -159,7 +194,7 @@ def movie(args, tmp, cameras=None, rotation=None):
                 pose = cameras[index]
                 following = (np.clip(x, 0., 1., out=x), pose[:3], projection(pose, args.width, args.height), depth)
                 if current is not None:
-                    output(stabilize(current, previous, following), copies)
+                    submit(current, previous, following, copies)
                 previous, current, copies = current, following, 1
 
             if rotation:
@@ -194,11 +229,19 @@ def movie(args, tmp, cameras=None, rotation=None):
 
                 yield emit_rotation
             else:
-                yield emit
-            if current is not None:
-                if cameras is not None:
-                    current = stabilize(current, previous, None)
-                output(current, copies)
+                from concurrent.futures import ThreadPoolExecutor
+                # One outstanding job per stage bounds memory and preserves order.
+                with ThreadPoolExecutor(1) as writer, ThreadPoolExecutor(1) as pool:
+                    yield emit
+                    if current is not None:
+                        if cameras is None:
+                            output(current, copies)
+                        else:
+                            submit(current, previous, None, copies)
+                    if pending is not None:
+                        pending.result()
+                        writing.result()
+                        writer.submit(travel).result()
         if enc.returncode:
             raise RuntimeError(f'FFmpeg failed ({enc.returncode})')
     target.replace(args.output / target.name)
