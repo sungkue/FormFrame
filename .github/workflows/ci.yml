@@ -20,7 +20,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/travel"
           py="$RUNNER_TEMP/travel/bin/python"
           "$py" -m pip install --only-binary=:all: numpy opencv-python-headless==4.10.0.84
-          "$py" pathtrace/test_temporal.py --native --benchmark
+          xcrun clang++ -std=c++17 -O3 -dynamiclib -mmacosx-version-min=14.0 -DTRAVEL_SERIAL_TEST pathtrace/travel.cpp -o "$RUNNER_TEMP/serial.dylib"
+          "$py" pathtrace/test_temporal.py --native --benchmark --serial-reference "$RUNNER_TEMP/serial.dylib"
           xcrun swift -e 'import Metal; print("Metal ray tracing:", MTLCreateSystemDefaultDevice()?.supportsRaytracing == true)'
 
   lint:

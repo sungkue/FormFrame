@@ -113,15 +113,26 @@ if library.exists():
         rng = np.random.default_rng(210)
         inputs = [rng.integers(118, 139, (h, w, 3), dtype=np.uint8) for _ in range(24)]
         poses = [frame(None, x=i*.01, depth=depth) for i in range(len(inputs))]
-        times = []
-        for _ in range(3):
-            images.clear()
-            start = time.perf_counter()
-            for pixels, pose in zip(inputs, poses):
-                writer(pixels, pose, 1)
-            writer()
-            times.append(1000*(time.perf_counter()-start)/len(inputs))
-        assert len(images) == len(inputs)
+        writers = {'native': writer}
+        if '--serial-reference' in sys.argv:
+            reference = Path(sys.argv[sys.argv.index('--serial-reference')+1]).resolve()
+            writers['serial'] = travel_writer(lambda pixels, _: images.append(pixels), reference)
+        times = {name: [] for name in writers}
+        for trial in range(4):
+            expected = None
+            for name in list(writers)[::1 if trial % 2 == 0 else -1]:
+                emit = writers[name]
+                images.clear()
+                start = time.perf_counter()
+                for pixels, pose in zip(inputs, poses):
+                    emit(pixels, pose, 1)
+                emit()
+                times[name].append(1000*(time.perf_counter()-start)/len(inputs))
+                assert len(images) == len(inputs)
+                if expected is not None:
+                    assert all(np.array_equal(a, b) for a, b in zip(expected, images))
+                expected = images.copy()
         assert images[12].std() < inputs[12].std()
-        print(f'Native travel only: {np.median(times):.2f} ms/frame at {w}x{h}, '
-              f'noise std {inputs[12].std():.2f} -> {images[12].std():.2f}')
+        for name, samples in times.items():
+            print(f'Travel only {name}: {np.median(samples):.2f} ms/frame at {w}x{h}, '
+                  f'noise std {inputs[12].std():.2f} -> {images[12].std():.2f}')

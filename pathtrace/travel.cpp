@@ -3,7 +3,6 @@
 #include <cstdint>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
-#include <arm_neon.h>
 #define TRAVEL_EXPORT __attribute__((visibility("default")))
 #else
 #define TRAVEL_EXPORT __declspec(dllexport)
@@ -46,16 +45,8 @@ extern "C" TRAVEL_EXPORT void travel_v1(
                     float lo = std::min(std::min(p[0], p[1]), std::min(p[w], p[w+1]));
                     float hi = std::max(std::max(p[0], p[1]), std::max(p[w], p[w+1]));
                     if (lo <= 0 || hi-lo > .065f*z) break;
-#ifdef __APPLE__
-                    // Four exact reciprocals at once, without a second depth plane.
-                    auto taps = vcombine_f32(vld1_f32(p), vld1_f32(p+w));
-                    auto invZ = vdivq_f32(vdupq_n_f32(1.f), taps);
-                    float inv = interpolate(interpolate(invZ[0], invZ[1], fx),
-                                            interpolate(invZ[2], invZ[3], fx), fy);
-#else
                     float inv = interpolate(interpolate(1/p[0], 1/p[1], fx),
                                             interpolate(1/p[w], 1/p[w+1], fx), fy);
-#endif
                     if (!(std::abs(inv*z - 1) <= .006f)) break;
                     float value[3], delta = 0;
                     for (int k = 0; k < 3; ++k) {
@@ -73,7 +64,7 @@ extern "C" TRAVEL_EXPORT void travel_v1(
             for (int k = 0; k < 3; ++k) out[3*i+k] = uint8_t(sum[k]/weight + .5f);
         }
     };
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(TRAVEL_SERIAL_TEST)
     // Synchronous dispatch keeps the borrowed NumPy planes alive. Schedule
     // several rows together and let GCD balance performance/efficiency cores.
     dispatch_apply((h + 7) / 8, DISPATCH_APPLY_AUTO, ^(size_t block) {
@@ -81,7 +72,9 @@ extern "C" TRAVEL_EXPORT void travel_v1(
         for (int y = start; y < std::min(start + 8, h); ++y) row(y);
     });
 #else
+    #ifdef _OPENMP
     #pragma omp parallel for num_threads(8) schedule(static)
+    #endif
     for (int y = 0; y < h; ++y) row(y);
 #endif
 }
