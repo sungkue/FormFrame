@@ -101,7 +101,9 @@ jobs:
         run: cargo build --release --offline
 
       - name: Run all library unit tests (including CoreText Korean glyphs & SHA-256)
-        run: cargo test --offline --release --lib -- --test-threads=4
+        # The 5 mm SDF test measures wall time and runs its own workers.
+        # Keep unrelated tests off the macOS runner during that measurement.
+        run: cargo test --offline --release --lib -- --test-threads=1
 
       - name: Run cross-platform Rust integration tests
         run: |
