@@ -26,6 +26,143 @@ def outdoor_air(bounds,keys):
  extinction=-np.log(.02)/max(1000.,40*span)
  return [float(extinction),.91,.94,.98,*bottom.tolist(),*top.tolist()]
 
+def _visibility(xyz,faces):
+ # Test rays against blocks first. Only gather triangles in blocks intersecting
+ # the segment, so tiny foreground occluders survive even on dense scans.
+ block=128
+ boxes=[]
+ for i in range(0,len(faces),block*512):
+  tri=xyz[faces[i:i+block*512,:3],:3]
+  start=np.arange(0,len(tri),block)
+  boxes.append((np.minimum.reduceat(tri.min(1),start),np.maximum.reduceat(tri.max(1),start)))
+ lower,upper=map(np.concatenate,zip(*boxes))
+ def first(eye,target):
+  ray=target-eye
+  inv=1/np.where(ray==0,1.e-20,ray)
+  a,b=(lower-eye)*inv,(upper-eye)*inv
+  near=np.maximum(0,np.minimum(a,b).max(1))
+  far=np.minimum(1,np.maximum(a,b).min(1))
+  groups=np.flatnonzero(near<=far)
+  hit=1.
+  for i in range(0,len(groups),512):
+   ids=groups[i:i+512]
+   ids=ids[near[ids]<hit]
+   if not len(ids):continue
+   idx=(ids[:,None]*block+np.arange(block)).ravel()
+   v,u,w=xyz[faces[idx[idx<len(faces)],:3],:3].astype(float).transpose(1,0,2)
+   u-=v;w-=v
+   p=np.cross(ray,w)
+   q=np.cross(eye-v,u)
+   dot=lambda x,y:np.einsum('ij,ij->i',x,y)
+   with np.errstate(divide='ignore',invalid='ignore'):
+    det=dot(u,p)
+    s=dot(eye-v,p)/det
+    t=(q@ray)/det
+    d=dot(w,q)/det
+    ok=(s>=0)&(t>=0)&(s+t<=1)&(d>0)
+   hit=min(hit,d[ok].min(initial=1.))
+  return hit
+ return first
+
+
+def auto_camera(scene,bounds,width,height,night):
+ lo,hi=bounds
+ span=max(hi-lo)
+ if not span:return {}
+ with open(scene,'rb') as f:
+  _,nv,nf,nm,_=struct.unpack('<5I',f.read(20))
+ if not nf:return {}
+ xyz=np.memmap(scene,mode='r',dtype='<f4',offset=20,shape=(nv,11))
+ faces=np.memmap(scene,mode='r',dtype='<u4',offset=20+44*nv,shape=(nf,4))
+ mats=np.memmap(scene,mode='r',dtype='<f4',offset=20+44*nv+16*nf,shape=(nm,12))
+ # One vote per material region rather than per triangle: foliage and
+ # tessellated ground should not displace the subject.
+ # Each exported mesh is one contiguous run of faces sharing its material.
+ first=np.r_[0,np.flatnonzero(faces[1:,3]!=faces[:-1,3])+1]
+ ids=faces[first,3]
+ count=np.diff(np.r_[first,nf])
+ sample=faces[first+(count-1)//2,:3]
+ anchors=xyz[sample,:3].mean(1,dtype=float)
+ luminous=np.any(mats[ids,9:]>0,axis=1)
+ textured=mats[ids,6].view('<i4')>=0
+ weight=1+textured.astype(float)+luminous*(6 if night else 2)
+ # Find the strongest neighbourhood of surfaces in metre-scaled scenes.
+ radius=min(6.,span*.20)
+ cells=np.floor(anchors/radius).astype(np.int64)
+ cells,idx=np.unique(cells,axis=0,return_inverse=True)
+ scores=np.bincount(idx.ravel(),weight)
+ center=(cells[scores.argmax()]+.5)*radius
+ near=np.linalg.norm(anchors-center,axis=1)<1.6*radius
+ subject=anchors[near]
+ aim=np.median(subject,axis=0)
+ broad=span>=12
+ room=3<=span<12 and len(ids)>2 and min(hi-lo)>1.8
+ if broad:
+  # Include the base and crown of a tall subject even when its centre
+  # of detail is high up. Ignore distant terrain in both dimensions.
+  points=xyz[::max(1,nv//100000),:3]
+  vertical=points[np.linalg.norm((points-aim)[:,[0,2]],axis=1)<radius*.5,1]
+  bottom,top=subject[:,1].min(),subject[:,1].max()
+  if len(vertical):
+   bottom,top=np.percentile(vertical,[1,99])
+  aim[1]=(bottom+top)/2
+  radius=max(radius,1.18*(top-bottom))
+ if room:
+  aim=(lo+hi)*.5
+  radius=span*.44
+ if not (broad or room):
+  lo,hi=xyz[:,:3].min(0).astype(float),xyz[:,:3].max(0).astype(float)
+  aim=(lo+hi)*.5
+  radius=np.linalg.norm((hi-lo)*.5)
+ first_hit=_visibility(xyz,faces)
+ fov=40 if broad else 52 if room else 42
+ angle=np.arctan(np.tan(np.radians(fov/2))*min(1.,width/height))
+ distance=radius*(.62 if broad else .80 if room else 1.06)/np.sin(angle)
+ views=[]
+ for degrees in (30,-30,60,-60,120,-120,150,-150,0,180,90,-90):
+  a=np.radians(degrees)
+  direction=np.array([np.sin(a),.045 if broad or room else .26,np.cos(a)])
+  direction/=np.linalg.norm(direction)
+  side=np.array([np.cos(a),0.,-np.sin(a)])
+  for scale in (1.,.60,.32):
+   eye=aim+direction*(distance*scale)
+   # In an enclosed room a camera outside sees the shell. Try progressively
+   # closer positions until the interior is visible.
+   clearance=first_hit(eye,aim)
+   if clearance<.4 and scale>.32:continue
+   offsets=radius*scale*np.array([-.48,-.24,.24,.48])
+   depth=np.array([first_hit(eye,aim+off*side) for off in offsets])
+   score=clearance+np.minimum(depth,.95).mean()+.45*scale
+   if broad or room:
+    for pt in anchors[near & (luminous|textured)][:12]:
+     score+=.08*(first_hit(eye,pt)>.97)
+   if not broad:
+    # Favour detail-facing sides over unadorned backs of products.
+    for pt in anchors[:20]:
+     score+=.07*(first_hit(eye,pt)>.99)
+    score+=.04*direction[2]
+   views.append((score,eye,side,direction))
+   if clearance>=.65 and min(depth)>.42:break
+ # Check the projected image, including above and below the central ray.
+ # ponytail: sparse probes can miss thin obstructions; use a depth prepass
+ # for full-frame visibility if dense foreground detail requires it.
+ best=-np.inf
+ for score,eye,side,direction in sorted(views,key=lambda v:-v[0]):
+  if score<=best:break
+  if broad or room:
+   h=np.linalg.norm(aim-eye)*np.tan(np.radians(fov/2))
+   up=np.cross(direction,side)
+   for x in (0.,-.25,.25,-.50,.50,-.75,.75):
+    for y in (-.6,-.4,-.2,0.,.2,.4,.6):
+     hit=first_hit(eye,aim+h*(x*width/height*side+y*up))
+     score-=.30*max(0.,1.-hit/.55)
+    if score<=best:break
+  if score>best:
+   best=score
+   view=dict(pos=eye.tolist(),target=aim.tolist(),fov_deg=fov)
+ return view
+
+
 def auto_keys(job,scene,first,count,bounds=None):
  base=job.get('camera',{})
  keys=job.get('camera_keys',[])
@@ -56,8 +193,11 @@ def auto_keys(job,scene,first,count,bounds=None):
  values=np.column_stack([np.interp(samples,frames,col) for col in zip(*rows)])
  return [dict(frame=i,pos=v[:3],target=v[3:6],fov_deg=v[6],roll_deg=v[7]) for i,v in zip(samples,values.tolist())]
 
-def setup(img,sky,job,cams,first,count,step,outdoor=False):
- if outdoor and img is None:
+def setup(img,sky,job,cams,first,count,step,outdoor=False,night=False):
+ if night and img is None:
+  from atmosphere import night_sky
+  a=night_sky()
+ elif outdoor and img is None:
   from atmosphere import daylight
   a=daylight()
  elif img is None:

@@ -24,7 +24,7 @@ if [[ ${1:-} == --compile-only || ${1:-} == --package ]]; then
 fi
 if ! command -v cargo >/dev/null; then brew install rust; fi
 cargo build --offline --release --target-dir target --bin formframe --bin ff-path
-cp target/release/ff-path pathtrace/setup-mac.sh pathtrace/{render,prepare,atmosphere,exr,movie,temporal,test_temporal,setup_video,smoke,furnace}.py "$out/"
+cp target/release/ff-path pathtrace/setup-mac.sh pathtrace/{render,prepare,atmosphere,exr,movie,temporal,test_temporal,setup_video,smoke,furnace,workspace,publish}.py "$out/"
 if [[ ${1:-} == --package ]]; then
   target/release/formframe path --help
   file "$out/travel.dylib" "$out/worker-metal" "$out/ff-path" target/release/formframe | grep -c arm64 | grep -qx 4

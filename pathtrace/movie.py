@@ -80,6 +80,43 @@ def filter_rgb(directory, mode, w, h):
                 fn('ReleaseDevice', None, P)(device)
 
 
+def exposure_gain(args, rgb):
+    """Meter scene-linear RGB once. A fixed gain prevents pumping during a pan."""
+    if (getattr(args, 'photoreal', False) and getattr(args, 'auto_exposure', False)
+            and not hasattr(args, 'exposure_meter')):
+        h, w = rgb.shape[:2]
+        # Subsample in both directions to keep metering cheap for large frames.
+        samples = rgb[::max(1, h//512), ::max(1, w//512)]
+        y = np.maximum(samples @ [.2126, .7152, .0722], 0.)
+        middle, upper, bright = np.percentile(y, [50, 65, 98])
+        night = args.night or args.lighting == 'night'
+        # Preserve low-key scenes. Use upper midtones to de-emphasize black
+        # backgrounds, and the bright tail to protect broad skies, not tiny lamps.
+        target, white = (.065, 1.25) if night else (.20, 2.)
+        base = float(args.ev)
+        ev = base
+        if bright > 0:
+            desired = np.log2(target / max(upper, bright*.04))
+            # Allow bright points to roll off through AgX instead of crushing
+            # shadow detail when an emissive panel fills part of the view.
+            desired = max(desired - 1., min(desired, np.log2(white / bright)))
+            # A dark sky is intentional. Limit upward gain at night so a
+            # shadow-dominated view cannot turn blue hour into daylight.
+            ev = float(np.clip(desired, base - 6., base + (.65 if night else 4.)))
+        args.ev = ev
+        args.exposure_meter = dict(
+            median=float(middle), p65=float(upper), p98=float(bright),
+            correction_ev=ev-base, effective_ev=ev,
+            fraction_above_linear_16=float(np.mean(y * 2.**ev > 16.)),
+        )
+    if not -150 < args.ev < 128:
+        raise ValueError('Unrepresentable EV')
+    gain = np.float32(2.**args.ev)
+    if not np.isfinite(gain) or gain <= 0:
+        raise ValueError('Unrepresentable EV')
+    return gain
+
+
 @contextlib.contextmanager
 def movie(args, tmp, cameras=None, rotation=None):
     runtime = Path(__file__).resolve().parent / 'runtime'
@@ -117,9 +154,6 @@ def movie(args, tmp, cameras=None, rotation=None):
     import PyOpenColorIO as ocio
     view = ocio.DisplayViewTransform(src='scene_linear', display='sRGB', view='AgX')
     processor = ocio.Config.CreateFromFile(str(config)).getProcessor(view).getDefaultCPUProcessor()
-    gain = np.float32(2.0**args.ev)
-    if not np.isfinite(gain) or gain <= 0:
-        raise ValueError('Unrepresentable EV')
     target = tmp / ('film.png' if still else 'film.mp4')
     cmd = [ff, '-nostdin', '-loglevel','error','-f','rawvideo','-pix_fmt','rgb24',
            '-s',f'{args.width}x{args.height}','-r',str(args.fps),'-i','-',
@@ -172,7 +206,8 @@ def movie(args, tmp, cameras=None, rotation=None):
                 if rgb is None:
                     copies += 1
                     return
-                x = np.ascontiguousarray(denoise(rgb)*gain)
+                linear = denoise(rgb)
+                x = np.ascontiguousarray(linear * exposure_gain(args, linear))
                 processor.applyRGB(x)
                 if not np.isfinite(x).all():
                     raise ValueError('Non-finite display frame')
@@ -205,6 +240,8 @@ def movie(args, tmp, cameras=None, rotation=None):
                     if raw is None:
                         output(last_image, 1)
                         return
+                    transform = view_matrix @ np.linalg.inv(projection(cameras[index], args.width, args.height))
+                    frame = sample_view(raw, transform, args.width, args.height)
                     if filtered is None:
                         # Prefilter once in the 2x sensor plane, before AgX.
                         # A mild power curve keeps thin lights from blooming
@@ -212,17 +249,16 @@ def movie(args, tmp, cameras=None, rotation=None):
                         x = cv2.pow(np.maximum(denoise(raw), 0.), .7)
                         cv2.GaussianBlur(x, (5, 5), .7, dst=x)
                         cv2.pow(x, 1/.7, dst=x)
-                        x *= gain
+                        x *= exposure_gain(args, frame)
                         processor.applyRGB(x)
                         if not np.isfinite(x).all():
                             raise ValueError('Non-finite display frame')
                         filtered = np.clip(x, 0., 1., out=x)
-                    transform = view_matrix @ np.linalg.inv(projection(cameras[index], args.width, args.height))
                     image = cv2.warpPerspective(filtered, transform, (args.width, args.height),
                                                 flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
                     last_image = image
                     output(image, 1)
-                    return sample_view(raw, transform, args.width, args.height)
+                    return frame
 
                 yield emit_rotation
             else:
@@ -241,4 +277,5 @@ def movie(args, tmp, cameras=None, rotation=None):
                         writer.submit(travel).result()
         if enc.returncode:
             raise RuntimeError(f'FFmpeg failed ({enc.returncode})')
-    target.replace(args.output / target.name)
+    from publish import publish
+    publish(target, args.output / target.name)
