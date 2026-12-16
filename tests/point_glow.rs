@@ -88,10 +88,18 @@ fn planar_receiver_reflects_only_visible_glow() {
             esc_path(&image)
         );
         let (ok, out, err) = run_json_res(&job);
-        if !ok && format!("{out}{err}").contains("requires GPU") {
+        // Explicit GPU requests fail at device setup before the feature checks used by auto.
+        if gain == 0
+            && !ok
+            && extract_str(&out, "error")
+                .is_some_and(|e| e.starts_with("GPU renderer unavailable: "))
+        {
+            assert!(!image.exists());
+            eprintln!("No GPU for planar glow: {out}");
             return None;
         }
         assert!(ok, "{out} {err}");
+        assert_eq!(extract_str(&out, "renderer"), Some("gpu"));
         Some(decode_stored_png_rgb(&image).2)
     };
     let Some(off) = render(0, 0) else { return };
