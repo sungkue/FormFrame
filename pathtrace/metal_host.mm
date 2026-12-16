@@ -320,7 +320,16 @@ static int render(int argc,char** argv) {
     const char *first=std::getenv("FORMFRAME_PT_FIRST"), *step=std::getenv("FORMFRAME_PT_STEP");
     unsigned startFrame=first?number<unsigned>(first):0u, stride=step?number<unsigned>(step):1u;
     std::future<void> writer;
+    const bool hold=std::getenv("FORMFRAME_PT_HOLD")!=nullptr;
+    auto publish=[&](size_t i){
+        if(writer.valid()){ writer.get(); printf("ready=%zu\n",i); fflush(stdout); }
+    };
     for(size_t i=0;i<cameras.size();i++){
+        if(hold && i && std::memcmp(&cameras[i],&cameras[i-1],sizeof(Camera))==0){
+            publish(i-1);
+            printf("hold=%zu\n",i); fflush(stdout);
+            continue;
+        }
         auto frame=Clock::now();
         p.camera=cameras[i];
         p.seed=int(unsigned(seed)+startFrame+unsigned(i)*stride);
@@ -343,7 +352,7 @@ static int render(int argc,char** argv) {
             ++batches;
         }
         retire(); // Every batch must succeed before publishing a frame.
-        if(writer.valid()){ writer.get(); printf("ready=%zu\n",i-1); fflush(stdout); }
+        publish(i-1);
         // The last writer is done. Keep this frame alive in the new writer
         // and render directly into the other shared buffer.
         id<MTLBuffer> pixels=gpu.buffers[10];
@@ -363,8 +372,7 @@ static int render(int argc,char** argv) {
         printf("frame=%zu render_readback_s=%.6f frame_s=%.6f batches=%u gpu_s=%.6f\n",i,trace,seconds(frame),batches,gpuSeconds);
         fflush(stdout);
     }
-    writer.get();
-    printf("ready=%zu\n",cameras.size()-1); fflush(stdout);
+    publish(cameras.size()-1);
 
     printf("total_s=%.6f\n",seconds(start));
     return 0;

@@ -126,12 +126,18 @@ def movie(args, tmp):
            *(['-frames:v','1','-update','1'] if still else ['-c:v','libx264','-crf','16','-threads','5','-pix_fmt','yuv420p']),str(target)]
     with filter_rgb(lib, args.denoise, args.width, args.height) as denoise:
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as enc:
+            last = None
             def emit(rgb):
+                nonlocal last
+                if rgb is None:
+                    enc.stdin.write(last)
+                    return
                 x = np.ascontiguousarray(denoise(rgb)*gain)
                 processor.applyRGB(x)
                 if not np.isfinite(x).all():
                     raise ValueError('Non-finite display frame')
-                enc.stdin.write(np.rint(np.clip(x,0.,1.)*255.).astype(np.uint8).tobytes())
+                last = np.rint(np.clip(x,0.,1.)*255.).astype(np.uint8).tobytes()
+                enc.stdin.write(last)
             yield emit
         if enc.returncode:
             raise RuntimeError(f'FFmpeg failed ({enc.returncode})')
