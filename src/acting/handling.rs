@@ -4,6 +4,7 @@
 //! An anchor is a rigid world motion applied to the prop's own placement, sampled per frame at actor
 //! seconds f/fps and interpolated.
 
+mod family;
 use super::{CastRef, Item, Script, Verb};
 use crate::{
     R,
@@ -16,6 +17,7 @@ use crate::{
     model::World,
     motion_diff::{round2, round4},
 };
+use family::Family;
 use std::{collections::BTreeSet, f64::consts::PI, sync::Arc};
 
 const G: f64 = 9.80665;
@@ -536,8 +538,12 @@ struct Track {
     /// Rest bounds centre (centre of mass) and grasp point, model space.
     centre: V,
     grasp: V,
+    socket: bool,
     /// Rest bounds extents, model space.
     ext: V,
+    /// Rigid multi-primitive props only. Model-space centres and half extents.
+    parts: Vec<(V, V)>,
+    sphere: bool,
     segs: Vec<(f64, Seg)>,
 }
 
@@ -548,19 +554,34 @@ impl Track {
         let pts: Vec<Vec<V>> = m.meshes.iter().map(|mesh| mesh.skin(&rest)).collect();
         let (lo, hi) = crate::model::bounds(&pts).unwrap_or_default();
         let centre = lo.lerp(hi, 0.5);
-        let grasp = m
-            .names
-            .iter()
-            .position(|n| {
-                let n = n.to_lowercase();
-                n.contains("grip") || n.contains("socket")
-            })
-            .map_or(centre, |i| rest[i].1);
+        let socket = m.names.iter().position(|n| {
+            let n = n.to_lowercase();
+            n.contains("grip") || n.contains("socket")
+        });
+        let grasp = socket.map_or(centre, |i| rest[i].1);
         Track {
             prop,
             centre,
             grasp,
+            socket: socket.is_some(),
             ext: hi - lo,
+            parts: if pts.len() > 1 && m.meshes.iter().all(|mesh| mesh.binds.is_empty()) {
+                pts.iter()
+                    .filter_map(|v| crate::model::bounds(std::slice::from_ref(v)).ok())
+                    .map(|(a, b)| (a.lerp(b, 0.5), (b - a) * 0.5))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            sphere: {
+                let r = (hi.0 - lo.0) * 0.5;
+                r > 0.
+                    && pts.iter().map(Vec::len).sum::<usize>() >= 12
+                    && pts
+                        .iter()
+                        .flatten()
+                        .all(|&v| ((v - centre).len() - r).abs() < r * 0.01)
+            },
             segs: vec![(0., Seg::Own)],
         }
     }
@@ -602,16 +623,245 @@ impl Track {
         c.timeline.at_raw(c.model, t).1
     }
 
+    fn round(&self, axes: [V; 3]) -> bool {
+        self.sphere
+            && axes
+                .iter()
+                .all(|a| (a.len() - axes[0].len()).abs() < axes[0].len() * 0.001)
+    }
+
+    fn pad(
+        &self,
+        c: &CastRef,
+        hand: Hand,
+        w: &World,
+        place: M,
+        axes: [V; 3],
+        target_point: V,
+        hint: &str,
+    ) -> Option<(V, Option<Q>, Family)> {
+        let frame = rigid(place.mul(w[hand.bone]));
+        let articulated_palm = || -> Option<(V, Option<Q>, Family)> {
+            let fingers = &c.timeline.body.fingers;
+            let mut roots = Vec::new();
+            let mut thumb = None;
+            for (name, &i) in fingers {
+                if c.model.parent[i] != Some(hand.bone)
+                    || !fingers.values().any(|&j| c.model.parent[j] == Some(i))
+                {
+                    continue;
+                }
+                let p = place.pt(w[i].1);
+                if name.contains("thumb") {
+                    thumb = Some(p);
+                } else {
+                    roots.push(p);
+                }
+            }
+            let wrist = frame.t;
+            let first = *roots.first()?;
+            let centre = roots.iter().fold(V::default(), |s, &p| s + p) * (1. / roots.len() as f64);
+            let across = roots
+                .iter()
+                .map(|&p| p - first)
+                .max_by(|a, b| a.len().total_cmp(&b.len()))?;
+            let along = centre - wrist;
+            let mut normal = along.cross(across).unit();
+            let facing = normal.dot(thumb? - wrist);
+            if facing.abs() < 1e-6 {
+                return None;
+            }
+            normal = normal * facing.signum();
+            // Fit the local surface around the socket, excluding remote bulk.
+            let local = self
+                .parts
+                .iter()
+                .filter(|_| self.socket)
+                .filter(|&&(c, h)| {
+                    let delta = (self.grasp - c).a();
+                    (0..3).all(|k| delta[k].abs() <= h.a()[k] + 1e-8)
+                })
+                .min_by(|a, b| a.1.len().total_cmp(&b.1.len()));
+            let (centre, half) = local.copied().unwrap_or((self.centre, self.ext * 0.5));
+            let extent = V::from(std::array::from_fn(|k| axes[k].len() * half.a()[k] * 2.));
+            let longest = (0..3).max_by(|&i, &j| extent.a()[i].total_cmp(&extent.a()[j]))?;
+            let bar = axes[longest].unit();
+            let offset = M(axes, V::default()).dir(self.grasp - self.centre);
+            let kind = family::classify(
+                hint,
+                extent,
+                along.len(),
+                self.round(axes),
+                !self.parts.is_empty(),
+                bar,
+                offset,
+            );
+            let arm = c
+                .timeline
+                .body
+                .arms
+                .iter()
+                .flatten()
+                .find(|arm| arm.end == hand.bone)
+                .and_then(|arm| arm.chain());
+            let reach = arm.map_or(along, |ids| target_point - place.pt(w[ids[0]].1));
+            // For unreachable side loops, use the natural reach plane.
+            let oblique = kind == Family::SideHook
+                && (hint == "auto" || hint.is_empty())
+                && !super::contact::limits::reachable_tangent(reach, offset.cross(bar));
+            let kind = if oblique { Family::Handle } else { kind };
+            let desired = match kind {
+                Family::TwoHands => {
+                    let arms = &c.timeline.body.arms;
+                    let side = arms
+                        .iter()
+                        .position(|a| a.as_ref().is_some_and(|a| a.end == hand.bone))?;
+                    let shoulders = [
+                        arms[side].as_ref()?.chain()?[0],
+                        arms[1 - side].as_ref()?.chain()?[0],
+                    ];
+                    let across = place.dir(w[shoulders[1]].1 - w[shoulders[0]].1);
+                    super::contact::support::face(axes, across).map(|v| v.unit())
+                }
+                Family::Handle if oblique && bar.cross(reach.unit()).len() > 0.5 => {
+                    // Fit the knuckle line to a transverse bar without reversing the palm.
+                    let n = bar.cross(reach).unit();
+                    Some(if n.dot(normal) < 0. { -n } else { n })
+                }
+                Family::TopHook => Some(-V::Y),
+                Family::Support => Some(V::Y),
+                Family::SideHook if offset.len() > 1e-6 => Some(-offset.unit()),
+                _ => None,
+            };
+            let rotation = desired.map(|target| {
+                let swing = Q::arc(normal, target);
+                let mut delta = swing;
+                if matches!(kind, Family::TopHook | Family::SideHook | Family::Handle) {
+                    let mut forward = target.cross(bar).unit();
+                    let from = swing.rot(along.unit());
+                    if forward.len() > 0.5 {
+                        // Use the reach direction when the palm must turn over.
+                        // The shortest rotation alone is ambiguous at half a turn.
+                        let projection = reach.dot(forward);
+                        if (if projection.abs() > along.len() {
+                            projection
+                        } else {
+                            from.dot(forward)
+                        }) < 0.
+                        {
+                            forward = -forward;
+                        }
+                        let spin = from.cross(forward).dot(target).atan2(from.dot(forward));
+                        delta = crate::kinematics::axis(target, spin.to_degrees()) * swing;
+                    }
+                }
+                frame.q.inv() * delta * frame.q
+            });
+            let facing = desired.unwrap_or(normal);
+            let (centre, half) = if kind == Family::TwoHands {
+                (self.centre, self.ext * 0.5)
+            } else {
+                (centre, half)
+            };
+            let depth = if self.round(axes) {
+                extent.0 * 0.5
+            } else {
+                (0..3)
+                    .map(|k| {
+                        let proj = axes[k].dot(facing);
+                        proj.abs() * half.a()[k] + proj * (self.grasp - centre).a()[k]
+                    })
+                    .sum::<f64>()
+            };
+            // Seat a ball behind the knuckle line so the fingers follow its arc.
+            let reach = if kind == Family::Ball && self.round(axes) {
+                1. - 0.5 * (depth / along.len().max(1e-9)).min(0.5)
+            } else if oblique {
+                1. + (depth / along.len().max(1e-9)).clamp(0., 0.25)
+            } else if kind == Family::TopHook {
+                0.89
+            } else {
+                kind.along()
+            };
+            Some((
+                wrist
+                    + along * reach
+                    + normal
+                        * (depth
+                            + along.len()
+                                * match kind {
+                                    Family::Support => 0.39,
+                                    Family::TwoHands => 0.30,
+                                    Family::TopHook => 0.24,
+                                    _ => 0.21,
+                                }),
+                rotation,
+                kind,
+            ))
+        };
+        if c.timeline.post.contact.is_some() && !c.timeline.body.fingers.is_empty() {
+            articulated_palm()
+        } else {
+            None
+        }
+    }
+
     /// `who`'s `hand` takes the prop at `t`: its grasp point moves onto the palm and stays fixed
     /// to the hand.
-    fn grab(&mut self, cast: &[CastRef], who: usize, hand: Hand, t: f64) {
+    fn grab(&mut self, cast: &[CastRef], who: usize, hand: Hand, t: f64, contact: Option<&Item>) {
         let a = self.eval(cast, t);
-        let grasp = a.mat().pt(self.place(cast, t).pt(self.grasp));
+        let prop = self.place(cast, t);
+        let grasp = a.mat().pt(prop.pt(self.grasp));
         let c = &cast[who];
         let (w, place) = c.timeline.at(c.model, t);
         let frame = rigid(place.mul(w[hand.bone]));
+        let anchor = contact
+            .filter(|e| e.verb == Verb::Take)
+            .and_then(|e| {
+                let pick = c
+                    .timeline
+                    .post
+                    .contact
+                    .as_ref()?
+                    .pickups
+                    .iter()
+                    .find(|v| v.at == t && v.side == usize::from(side(e) == "R"))?;
+                Some(place.pt(w[hand.bone].pt(pick.pad)))
+            })
+            .or_else(|| {
+                self.pad(
+                    c,
+                    hand,
+                    &w,
+                    place,
+                    a.mat().mul(prop).0,
+                    grasp,
+                    contact
+                        .and_then(|e| e.spec["grasp"].s().ok())
+                        .unwrap_or("auto"),
+                )
+                .map(|plan| plan.0)
+            });
+        let delta = anchor.unwrap_or_else(|| palm(&w, place, hand)) - grasp;
+        // Same contact radius as a thrown prop. Initial holds have no approach to check.
+        if let Some(e) = contact.filter(|e| e.verb != Verb::Hold) {
+            let s = prop.decomp().s;
+            let size = (self.ext.0 * s.0)
+                .abs()
+                .max((self.ext.1 * s.1).abs())
+                .max((self.ext.2 * s.2).abs());
+            let radius = 0.5 * size + CONTACT_PER_H * height(c);
+            if delta.len() > radius {
+                crate::system::adjusted(
+                    &format!("script.{}.prop", e.k),
+                    st(cast[self.prop].label),
+                    obj([("miss_m", J::Num(round4(delta.len())))]),
+                    "target_not_reached",
+                );
+            }
+        }
         let snapped = Tr {
-            t: a.t + (palm(&w, place, hand) - grasp),
+            t: a.t + delta,
             q: a.q,
             ..Tr::default()
         };
@@ -647,40 +897,36 @@ impl Track {
             }
         };
         if let Some(t) = grab_at {
-            self.grab(cast, e.who, want, t);
+            self.grab(cast, e.who, want, t, None);
         }
         Ok(())
     }
 
-    /// `give`: at the item's main-phase end the receiver's hand (the bone of a "label:bone" `to`,
-    /// else its palm nearest the grasp point) carries the prop on from where it is.
+    /// Hand off at main-phase end, using the same palm anchor as take and hold.
     fn give(&mut self, e: &Item, cast: &[CastRef]) -> R<()> {
         self.ensure_held(e, cast)?;
         let Target::Actor(k, bone) = target(e, cast)? else {
             return fail(&format!("{}: give needs an actor", field(e, "to")));
         };
         let t = e.main_end;
-        let a = self.eval(cast, t);
         let c = &cast[k];
-        let (w, place) = c.timeline.at(c.model, t);
+        let (l, r) = (hand_of(c, "L"), hand_of(c, "R"));
         let hand = match bone {
-            Some(bone) => Hand { bone, fore: None },
+            Some(bone) => [l, r]
+                .into_iter()
+                .find(|h| h.bone == bone)
+                .unwrap_or(Hand { bone, fore: None }),
             None => {
-                let grasp = a.mat().pt(self.place(cast, t).pt(self.grasp));
+                let (w, place) = c.timeline.at(c.model, t);
+                let grasp = self
+                    .eval(cast, t)
+                    .mat()
+                    .pt(self.place(cast, t).pt(self.grasp));
                 let near = |h: Hand| (palm(&w, place, h) - grasp).len();
-                let (l, r) = (hand_of(c, "L"), hand_of(c, "R"));
                 if near(l) < near(r) { l } else { r }
             }
         };
-        let rel = compose(inv(rigid(place.mul(w[hand.bone]))), a);
-        self.push(
-            t,
-            Seg::Hand {
-                actor: k,
-                hand,
-                rel,
-            },
-        );
+        self.grab(cast, k, hand, t, Some(e));
         Ok(())
     }
 
@@ -790,22 +1036,28 @@ impl Track {
             Target::Actor(k, _) => {
                 let c = &cast[k];
                 let joints = skeleton(c);
-                let last = end.min((stop * fps).floor() as usize);
-                ((t_r * fps).floor() as usize + 1..=last).find_map(|f| {
-                    let t = f as f64 / fps;
-                    let x = path.sample(t).t;
-                    let (w, pl) = c.timeline.at(c.model, t);
-                    joints
-                        .iter()
-                        .map(|&(j, up)| {
-                            let a = pl.pt(w[j].1);
-                            let b = up.map_or(a, |u| pl.pt(w[u].1));
-                            (seg_dist(x, a, b), j)
-                        })
-                        .filter(|(d, _)| *d <= radius)
-                        .min_by(|p, q| p.0.total_cmp(&q.0))
-                        .map(|(_, j)| (t, k, j))
-                })
+                // A prop can cross the whole receiver between two output frames.
+                // Use the same integration samples as floor_hit, up to the shot end.
+                let last = stop.min(end as f64 / fps);
+                path.samples
+                    .iter()
+                    .skip(1)
+                    .take_while(|(dt, _)| path.t0 + dt <= last)
+                    .find_map(|(dt, pose)| {
+                        let t = path.t0 + dt;
+                        let x = pose.t;
+                        let (w, pl) = c.timeline.at(c.model, t);
+                        joints
+                            .iter()
+                            .map(|&(j, up)| {
+                                let a = pl.pt(w[j].1);
+                                let b = up.map_or(a, |u| pl.pt(w[u].1));
+                                (seg_dist(x, a, b), j)
+                            })
+                            .filter(|(d, _)| *d <= radius)
+                            .min_by(|p, q| p.0.total_cmp(&q.0))
+                            .map(|(_, j)| (t, k, j))
+                    })
             }
             Target::Point(_) => None,
         };
@@ -928,6 +1180,115 @@ impl Track {
         })
     }
 }
+/// Align the palm before baking the prop trajectory.
+pub(crate) fn pickups(script: &Script, cast: &[CastRef]) -> Vec<(usize, super::contact::Pickup)> {
+    let mut out = Vec::new();
+    for e in &script.items {
+        if e.verb != Verb::Take {
+            continue;
+        }
+        let Some(i) = e.prop else { continue };
+        let c = &cast[e.who];
+        if c.timeline.post.contact.is_none() {
+            continue;
+        }
+        let hand = hand_of(c, side(e));
+        let t = e.main_end;
+        let (w, place) = c.timeline.at(c.model, t);
+        let track = Track::new(i, &cast[i]);
+        let prop = track.place(cast, t);
+        let target = prop.pt(track.grasp);
+        let low = c
+            .timeline
+            .body
+            .legs
+            .iter()
+            .flatten()
+            .filter_map(|l| l.chain())
+            .any(|leg| target.1 < place.pt(w[leg[1]].1).1);
+        let Some((pad, orientation, kind)) = track
+            .pad(
+                c,
+                hand,
+                &w,
+                place,
+                prop.0,
+                prop.pt(track.grasp),
+                e.spec["grasp"].s().unwrap_or("auto"),
+            )
+            .or_else(|| low.then(|| (palm(&w, place, hand), None, Family::Wrap)))
+        else {
+            continue;
+        };
+        let timing = &e.spec["timing"];
+        let duration = timing["act_s"].f().unwrap_or(t - e.start);
+        let end = t
+            + timing["hold_s"].f().unwrap_or(f64::INFINITY)
+            + timing["settle_s"].f().unwrap_or(0.);
+        out.push((
+            e.who,
+            super::contact::Pickup {
+                side: usize::from(side(e) == "R"),
+                start: t - duration,
+                at: t,
+                end,
+                delta: prop.pt(track.grasp) - pad,
+                orientation,
+                low,
+                flat_card: kind == Family::Pinch,
+                target,
+                two: kind == Family::TwoHands,
+                overhead: kind == Family::TopHook,
+                late_curl: matches!(
+                    kind,
+                    Family::TopHook | Family::SideHook | Family::Precision | Family::Ball
+                ),
+                clearance: {
+                    let wrist = place.pt(w[hand.bone].1);
+                    let span = pad - wrist;
+                    let along = c
+                        .timeline
+                        .body
+                        .fingers
+                        .iter()
+                        .filter(|(name, ref_bone)| {
+                            !name.contains("thumb") && c.model.parent[**ref_bone] == Some(hand.bone)
+                        })
+                        .map(|(_, &i)| place.pt(w[i].1) - wrist)
+                        .fold(V::default(), |a, v| a + v)
+                        .unit();
+                    let normal = (span - along * span.dot(along)).unit();
+                    // Route the thumb around the exposed edge as the palm approaches.
+                    let across = normal.cross(along).unit();
+                    let thumb = c
+                        .timeline
+                        .body
+                        .fingers
+                        .iter()
+                        .find(|(name, i)| {
+                            name.contains("thumb") && c.model.parent[**i] == Some(hand.bone)
+                        })
+                        .map_or(0., |(_, &i)| (place.pt(w[i].1) - wrist).dot(across));
+                    if kind == Family::TopHook {
+                        V::Y * span.len() * 1.4
+                    } else if kind == Family::TwoHands {
+                        -orientation.map_or(normal, |r| {
+                            let q = place.mul(w[hand.bone]).decomp().q;
+                            q.rot(r.rot(q.inv().rot(normal)))
+                        }) * span.len()
+                            * 0.5
+                    } else if kind == Family::Support {
+                        -V::Y * span.len() * 1.4
+                    } else {
+                        (-normal * span.len() + across * thumb) * 1.35 - along * span.len() * 0.68
+                    }
+                },
+                pad: w[hand.bone].inv_dir(place.inv_dir(pad - place.1) - w[hand.bone].1),
+            },
+        ));
+    }
+    out
+}
 
 /// Anchors every prop named by a take / hold / give / throw item (cast index, anchor for
 /// `Timeline::anchor_to`) and returns the throws table (J::Null without throws). Call after the
@@ -940,7 +1301,11 @@ pub(crate) fn install_props(
     fps: f64,
     end: usize,
     floor_y: f64,
-) -> R<(Vec<(usize, WorldTransformFn)>, J)> {
+) -> R<(
+    Vec<(usize, WorldTransformFn)>,
+    J,
+    Vec<(usize, super::contact::Grip)>,
+)> {
     // (time, action, item): take grabs at .contact (main-phase end), hold at its start
     let mut events: Vec<(f64, Act, &Item)> = script
         .items
@@ -959,11 +1324,12 @@ pub(crate) fn install_props(
     props.sort_unstable();
     props.dedup();
     let (mut anchors, mut rows, mut floors) = (Vec::new(), Vec::new(), Vec::new());
+    let mut grips = Vec::new();
     for p in props {
         let mut track = Track::new(p, &cast[p]);
         for &(t, act, e) in events.iter().filter(|x| x.2.prop == Some(p)) {
             match act {
-                Act::Grab => track.grab(cast, e.who, hand_of(&cast[e.who], side(e)), t),
+                Act::Grab => track.grab(cast, e.who, hand_of(&cast[e.who], side(e)), t, Some(e)),
                 Act::Give => track.give(e, cast)?,
                 Act::Throw => {
                     let pred = script
@@ -977,6 +1343,67 @@ pub(crate) fn install_props(
                     }
                 }
             }
+        }
+        for (i, (start, seg)) in track.segs.iter().enumerate() {
+            let Seg::Hand { actor, hand, rel } = seg else {
+                continue;
+            };
+            let c = &cast[*actor];
+            let Some(solver) = c.timeline.post.contact.as_ref() else {
+                continue;
+            };
+            if c.timeline.body.fingers.is_empty() {
+                continue;
+            }
+            let Some(side) = c
+                .timeline
+                .body
+                .arms
+                .iter()
+                .position(|arm| arm.as_ref().is_some_and(|a| a.end == hand.bone))
+            else {
+                continue;
+            };
+            let prop = rel.mat().mul(track.place(cast, *start));
+            grips.push((
+                *actor,
+                solver.prepare(
+                    c,
+                    side,
+                    *start,
+                    track.segs.get(i + 1).map_or(f64::INFINITY, |s| s.0),
+                    super::contact::Shape {
+                        sphere: track.round(prop.0),
+                        com: prop.pt(track.centre),
+                        two: events.iter().any(|(t, _, e)| {
+                            t == start
+                                && e.prop == Some(p)
+                                && e.spec["grasp"].s().ok() == Some("two_hands")
+                        }),
+                        parts: track
+                            .parts
+                            .iter()
+                            .map(|&(centre, half)| {
+                                (
+                                    prop.pt(centre),
+                                    std::array::from_fn(|k| prop.0[k] * half.a()[k]),
+                                )
+                            })
+                            .collect(),
+                        centre: prop.pt(if track.parts.is_empty() {
+                            track.centre
+                        } else {
+                            track.grasp
+                        }),
+                        axes: std::array::from_fn(|k| prop.0[k] * (track.ext.a()[k] * 0.5)),
+                    },
+                    events
+                        .iter()
+                        .find(|(t, _, e)| t == start && e.prop == Some(p) && e.who == *actor)
+                        .and_then(|(_, _, e)| e.spec["free_fingers"].list().ok())
+                        .unwrap_or(&[]),
+                ),
+            ));
         }
         anchors.push((p, track.anchor(cast, fps, end)));
     }
@@ -1012,7 +1439,7 @@ pub(crate) fn install_props(
         ];
         obj([("cols", arr(cols.map(st))), ("rows", arr(rows))])
     };
-    Ok((anchors, throws))
+    Ok((anchors, throws, grips))
 }
 
 #[cfg(test)]

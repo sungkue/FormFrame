@@ -428,6 +428,10 @@ pub fn walk_spec(walks: &[Walk], place: M, idle_clip: Option<&str>) -> J {
         free_at += flat(goal - from).len() / w.speed_mps;
         from = goal;
     }
+    // A trailing walk continues through the clip boundary. An approach must land both feet.
+    if !walks.is_empty() {
+        moves.push(obj([("do", st("stop"))]));
+    }
     let mut j = obj([("report", st("compact")), ("moves", arr(moves))]);
     if let Some(clip) = idle_clip {
         j["idle"] = st(clip);
@@ -553,7 +557,8 @@ mod tests {
         assert_eq!(j["idle"], st("idle"));
         assert_eq!(j["report"], st("compact"));
         // hold 1 s, walk 2 m at 1 m/s (free at 3 s), hold 1 s to t0 4, walk
-        assert_eq!(moves.len(), 4);
+        assert_eq!(moves.len(), 5);
+        assert_eq!(moves[4]["do"], st("stop"));
         assert_eq!(moves[0]["do"], st("hold"));
         assert!(near(moves[0]["s"].f().unwrap(), 1., 1e-12));
         let to = moves[1]["to"].numbers::<2>().unwrap();

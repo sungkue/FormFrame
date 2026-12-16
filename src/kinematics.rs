@@ -3,12 +3,16 @@ pub(crate) fn turn(m: &Model, p: &mut [Tr], w: &crate::model::World, bone: usize
     let parent = m.parent[bone].map_or(Q::default(), |i| w[i].decomp().q);
     p[bone].q = (parent.inv() * delta * parent * p[bone].q).unit()
 }
-fn aim(m: &Model, p: &mut [Tr], bone: usize, child: usize, to: V) {
-    let w = m.world(p);
-    let parent = m.parent[bone].map_or(Tr::default().mat(), |i| w[i]);
-    let a = parent.inv_dir(w[child].1 - w[bone].1);
-    let b = parent.inv_dir(to);
-    p[bone].q = (Q::arc(a, b) * p[bone].q).unit();
+// Direct chains need only three updated transforms. Keep a full evaluation for helper joints.
+fn refresh(m: &Model, p: &[Tr], w: &mut World, [a, b, c]: [usize; 3]) {
+    if m.parent[b] != Some(a) || m.parent[c] != Some(b) {
+        *w = m.world(p);
+        return;
+    }
+    let root = p[a].mat();
+    w[a] = m.parent[a].map_or(root, |i| w[i].mul(root));
+    w[b] = w[a].mul(p[b].mat());
+    w[c] = w[b].mul(p[c].mat());
 }
 pub fn pole_local(j: &J) -> R<bool> {
     match &j["pole_space"] {
@@ -23,11 +27,50 @@ pub fn pole_local(j: &J) -> R<bool> {
 /// Two-bone solve (rotations only); returns the goal's [`reach_deficit`], how far the chain end
 /// stays off a goal it cannot reach.
 pub fn ik(m: &Model, p: &mut [Tr], ids: [usize; 3], goal: V, pole: V, prefer_pole: bool) -> f64 {
+    solve_chain(m, p, ids, goal, pole, prefer_pole, None)
+}
+
+/// Acting keeps the authored local wrist angle. A palm offset extends the second link
+/// to the grasp point. Explicit IK and foot locks keep their world orientation.
+pub(crate) fn arm_ik(
+    m: &Model,
+    p: &mut [Tr],
+    ids: [usize; 3],
+    goal: V,
+    pole: V,
+    prefer_pole: bool,
+) -> f64 {
+    solve_chain(m, p, ids, goal, pole, prefer_pole, Some(V::default()))
+}
+
+pub(crate) fn solve_chain(
+    m: &Model,
+    p: &mut [Tr],
+    ids: [usize; 3],
+    goal: V,
+    pole: V,
+    prefer_pole: bool,
+    tip: Option<V>,
+) -> f64 {
+    let mut world = m.world(p);
+    solve_prepared(m, p, ids, goal, (pole, prefer_pole), tip, &mut world)
+}
+
+// Only chain transforms are refreshed. Other nodes in this scratch pose
+// are stale until the next whole-body evaluation.
+pub(crate) fn solve_prepared(
+    m: &Model,
+    p: &mut [Tr],
+    ids: [usize; 3],
+    goal: V,
+    (pole, prefer_pole): (V, bool),
+    tip: Option<V>,
+    w: &mut World,
+) -> f64 {
     let [a, b, c] = ids;
-    let w = m.world(p);
-    let (x, y, z) = (w[a].1, w[b].1, w[c].1);
+    let (x, y, z) = (w[a].1, w[b].1, w[c].pt(tip.unwrap_or_default()));
     let deficit = reach_deficit(x, y, z, goal);
-    let keep = w[c].decomp().q;
+    let keep = tip.is_none().then(|| w[c].decomp().q);
     let (l, h) = ((y - x).len(), (z - y).len());
     if l.min(h) < 1e-9 {
         return deficit;
@@ -49,11 +92,17 @@ pub fn ik(m: &Model, p: &mut [Tr], ids: [usize; 3], goal: V, pole: V, prefer_pol
     }
     let along = (l * l + dist * dist - h * h) / (2. * dist);
     let elbow = x + d * along + bend.unit() * (l * l - along * along).max(0.).sqrt();
-    aim(m, p, a, b, elbow - x);
-    let w = m.world(p);
-    aim(m, p, b, c, x + d * dist - w[b].1);
-    let w = m.world(p);
-    turn(m, p, &w, c, keep * w[c].decomp().q.inv());
+    let base = m.parent[a].map_or(Tr::default().mat(), |i| w[i]);
+    p[a].q = (Q::arc(base.inv_dir(y - x), base.inv_dir(elbow - x)) * p[a].q).unit();
+    refresh(m, p, w, ids);
+    let parent = m.parent[b].map_or(Tr::default().mat(), |i| w[i]);
+    let from = parent.inv_dir(w[c].pt(tip.unwrap_or_default()) - w[b].1);
+    let to = parent.inv_dir(x + d * dist - w[b].1);
+    p[b].q = (Q::arc(from, to) * p[b].q).unit();
+    refresh(m, p, w, ids);
+    if let Some(keep) = keep {
+        turn(m, p, w, c, keep * w[c].decomp().q.inv());
+    }
     deficit
 }
 

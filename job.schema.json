@@ -568,6 +568,8 @@
                 "title": "Root XZ bounds clamp and soft wall guard",
                 "$ref": "#/$defs/bounds_clamp"
               },
+              "contact_role": {"type":"string","enum":["auto","ignore","obstacle"],"description":"Cinematic contact role. Ignore background or deliberately overlapping actors. Obstacle forces static bounds."},
+              "seat": {"type":"object","required":["on"],"additionalProperties":false,"description":"Sit at the named seat's top centre. Use point for the world seat surface of a chair with a backrest. Times are actor seconds.","properties":{"on":{"type":"string"},"point":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},"from_s":{"type":"number","minimum":0},"until_s":{"type":"number","minimum":0},"blend_s":{"type":"number","exclusiveMinimum":0}}},
               "stage": {
                 "title": "Place actor relative to another actor",
                 "$ref": "#/$defs/shot_stage"
@@ -11646,6 +11648,7 @@
             }
           ]
         },
+        "character_contacts": {"type":"boolean","description":"Character collision, reach and grip constraints. Automatic for script, staging, seat or locomotion. Set false to preserve authored intersections or true for ordinary clips."},
         "script": {
           "title": "Lines and actions the actors perform",
           "type": "array",
@@ -22101,6 +22104,15 @@
           "title": "Actor label of the object taken/given/thrown",
           "type": "string",
           "description": "Actor label of the object taken, given, thrown or held; required by take, give, throw and hold."
+        },
+        "grasp": {
+          "description": "Optional take/hold grasp family. By default infer from local prop geometry and hand size.",
+          "enum": ["auto", "wrap", "ball", "pinch", "hook", "support", "precision", "compound", "handle", "top_hook", "side_hook", "two_hands"]
+        },
+        "free_fingers": {
+          "description": "Leave named digits under animation control during take/hold. Other fingers use the automatic grasp.",
+          "type": "array",
+          "items": {"enum": ["thumb", "index", "middle", "ring", "little", "pinky"]}
         },
         "delivery": {
           "enum": [

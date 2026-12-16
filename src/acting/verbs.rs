@@ -640,10 +640,16 @@ pub struct Layer {
     body: Body,
     tu: Tuning,
     moves: Vec<Move>,
+    /// Same order as the script IK goals appended after explicit actor targets.
+    arm_poles: Vec<Track>,
     /// (mesh node, morph target, weight at 1, shape): the jaw morph of lines.
     morphs: Vec<(usize, usize, f64, Shape)>,
 }
 impl Layer {
+    pub(crate) fn arm_poles(&self) -> &[Track] {
+        &self.arm_poles
+    }
+
     pub fn apply(&self, m: &Model, pose: &mut [Tr], t: f64) {
         let mut turns: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
         let mut shifts: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
@@ -991,6 +997,7 @@ pub(crate) fn perform(
         body: body.clone(),
         tu,
         moves: Vec::new(),
+        arm_poles: Vec::new(),
         morphs: Vec::new(),
     };
     let mut gests = Vec::new();
@@ -1053,7 +1060,8 @@ pub(crate) fn perform(
             &mut layer, cast, who, k, it, r, ph, hold_s, cycles, e, amp, h,
         )?);
     }
-    let ik = arm_goals(&layer, cast, who, &gests, script, fps, end)?;
+    let (ik, poles) = arm_goals(&layer, cast, who, &gests, script, fps, end)?;
+    layer.arm_poles = poles;
     let layer = (!layer.moves.is_empty() || !layer.morphs.is_empty()).then_some(layer);
     Ok((layer, ik))
 }
@@ -1142,6 +1150,22 @@ fn speak(layer: &mut Layer, m: &Model, body: &Body, it: &Item, e: f64, amp: f64,
     }
 }
 
+// Scale authored angles first. Computed reach lean is already in degrees.
+fn gesture_peak(r: &VerbRow, g: f64, lean: impl FnOnce() -> Option<f64>) -> Vec<(Role, [f64; 3])> {
+    let mut peak: Vec<_> = r
+        .peak
+        .iter()
+        .map(|&(role, x)| (role, x.map(|v| v * g)))
+        .collect();
+    if r.hand == Hand::Reach
+        && g != 0.
+        && let Some(angle) = lean()
+    {
+        peak.push((Role::Chest, [angle, 0., 0.]));
+    }
+    peak
+}
+
 /// Pass 1 of one verb item: its channels into `layer`; returns the gesture for the arm pass when it has a hand.
 #[allow(clippy::too_many_arguments)]
 fn gesture(
@@ -1178,12 +1202,9 @@ fn gesture(
     let sides: Vec<usize> = if r.both_arms { vec![0, 1] } else { vec![side] };
     let (bear, dir) = bearing(c, aim.as_ref(), cast, it.start);
     let g = amp * (0.5 + e);
-    let mut peak: Vec<(Role, [f64; 3])> = r.peak.to_vec();
-    if r.hand == Hand::Reach
-        && let Some(lean) = reach_lean(c, aim.as_ref(), cast, side, it.start, layer.tu.reach_lean)
-    {
-        peak.push((Role::Chest, [lean / g, 0., 0.]));
-    }
+    let mut peak = gesture_peak(r, g, || {
+        reach_lean(c, aim.as_ref(), cast, side, it.start, layer.tu.reach_lean)
+    });
     if let J::Obj(over) = &it.spec["pose"] {
         for (key, v) in over {
             let role = match key.as_str() {
@@ -1201,7 +1222,7 @@ fn gesture(
                 .numbers::<3>()
                 .map_err(|e| format!("script[{}].pose.{key}: {e}", it.k))?;
             peak.retain(|(r0, _)| *r0 != role);
-            peak.push((role, x));
+            peak.push((role, x.map(|v| v * g)));
         }
     }
     let mut p = Pose::default();
@@ -1210,7 +1231,7 @@ fn gesture(
             body,
             &layer.tu,
             *role,
-            signed(x.map(|v| v * g), r.yaw, bear, side),
+            signed(*x, r.yaw, bear, side),
             &sides,
             &mut p,
         );
@@ -1325,12 +1346,11 @@ fn arm_goals(
     script: &Script,
     fps: f64,
     end: usize,
-) -> R<Vec<IkGoal>> {
+) -> R<(Vec<IkGoal>, Vec<Track>)> {
     let c = &cast[who];
     let body = &c.timeline.body;
-    let pole = layer.tu.ik_pole;
-    // (from frame, side, goal, item index)
-    let mut goals: Vec<(usize, IkGoal, usize)> = Vec::new();
+    // (side, goal, item index, pole track)
+    let mut goals: Vec<(usize, IkGoal, usize, Track)> = Vec::new();
     for g in gests {
         let span = match g.cycles {
             Some((period, n)) => g.ph.antic_s + period * n as f64,
@@ -1358,15 +1378,13 @@ fn arm_goals(
             }) else {
                 continue;
             };
-            let samples: Vec<(f64, V)> = (f0..=f1.min(end))
+            let (samples, poles): (Vec<_>, Vec<_>) = (f0..=f1.min(end))
                 .map(|f| {
                     let t = f as f64 / fps;
-                    (t, hand_target(g, c, layer, cast, chain, s, t))
+                    let (target, pole) = hand_target(g, c, layer, cast, chain, s, t);
+                    ((t, target), (t, pole))
                 })
-                .collect();
-            let (w, place) = posed(c, Some(layer), g.start);
-            let hf = body.heading(c.model, &w).map(|v| place.dir(v).unit());
-            let out = if s == 1 { hf[1] } else { -hf[1] };
+                .unzip();
             let ease_in = match g.cycles {
                 Some((period, _)) => period,
                 None => g.ph.antic_s.max(0.1),
@@ -1377,7 +1395,7 @@ fn arm_goals(
                 IkGoal {
                     ids: chain,
                     target: Track::Samples(samples),
-                    pole: Some(hf[2] * -pole[0] - hf[0] * pole[1] + out * pole[2]),
+                    pole: Some(poles[0].1),
                     weight: 1.,
                     from: g.start * fps,
                     to: (g.start + span) * fps,
@@ -1385,6 +1403,7 @@ fn arm_goals(
                     ease_out: ease_out * fps,
                 },
                 g.k,
+                Track::Samples(poles),
             ));
         }
     }
@@ -1419,10 +1438,24 @@ fn arm_goals(
         }
         last[s] = Some(i);
     }
-    Ok(goals.into_iter().map(|(_, g, _)| g).collect())
+    Ok(goals.into_iter().map(|(_, g, _, pole)| (g, pole)).unzip())
 }
 
-/// World target of the hand on arm `side` (chain [upper, lower, hand]) at timeline second `t`.
+fn arm_pole([down, back, outward]: [f64; 3], fr: V, out: V, up: V) -> V {
+    up * -down - fr * back + out * outward
+}
+
+/// The hand is already at chest-front after anticipation. Start the sweep there
+/// with zero velocity and preserve the authored overshoot at the end.
+fn wave_sweep(ph: timing::Phases, tau: f64, curve: f64) -> f64 {
+    if tau < ph.antic_s + ph.act_s {
+        (1. + ph.overshoot) * timing::min_jerk((tau - ph.antic_s) / ph.act_s)
+    } else {
+        curve
+    }
+}
+
+/// World target and elbow pole of the hand on arm `side` (chain [upper, lower, hand]) at timeline second `t`.
 fn hand_target(
     g: &Gest,
     c: &CastRef,
@@ -1431,7 +1464,7 @@ fn hand_target(
     chain: [usize; 3],
     side: usize,
     t: f64,
-) -> V {
+) -> (V, V) {
     let (body, tu) = (&c.timeline.body, &layer.tu);
     let (w, place) = posed(c, Some(layer), t);
     let p = |b: usize| place.pt(w[b].1);
@@ -1464,7 +1497,7 @@ fn hand_target(
         0.
     };
     let held = tau < g.ph.antic_s + g.ph.act_s + g.ph.settle_s + g.hold_s;
-    match g.hand {
+    let wrist = match g.hand {
         Hand::None => hand,
         Hand::Point => hand.lerp(sh + toward(sh) * (tu.point_l * len), curve),
         Hand::Shout => {
@@ -1501,7 +1534,7 @@ fn hand_target(
             if tau < g.ph.antic_s {
                 hand.lerp(front, antic_w)
             } else if held {
-                front.lerp(lateral, curve)
+                front.lerp(lateral, wave_sweep(g.ph, tau, curve))
             } else {
                 hand.lerp(lateral, curve)
             }
@@ -1528,12 +1561,40 @@ fn hand_target(
                 hand.lerp(path[3], curve)
             }
         }
-    }
+    };
+    (wrist, arm_pole(tu.ik_pole, fr, out, up))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach_lean_stays_finite_at_zero_and_tiny_gain() {
+        let r = row(Verb::Reach).unwrap();
+        assert!(gesture_peak(r, 0., || Some(15.)).is_empty());
+        for g in [1e-310, 0.5, 1.] {
+            assert_eq!(gesture_peak(r, g, || Some(15.))[0].1, [15., 0., 0.]);
+        }
+    }
+
+    #[test]
+    fn wave_sweep_starts_at_chest_front_and_keeps_overshoot() {
+        let ph = timing::phases(0.35, 0.6, 0.6, 0.5, 0.5, 1., true);
+        let sweep = |t| wave_sweep(ph, t, ph.curve(t, 1.));
+        assert_eq!(sweep(ph.antic_s), 0.);
+        assert!(sweep(ph.antic_s + 1e-6).abs() < 1e-9);
+        assert!((sweep(ph.antic_s + ph.act_s) - 1. - ph.overshoot).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arm_pole_turns_with_the_actor() {
+        let weights = [1., 0.5, 0.3];
+        let a = arm_pole(weights, V(0., 0., 1.), V(1., 0., 0.), V::Y);
+        let b = arm_pole(weights, -V(0., 0., 1.), -V(1., 0., 0.), V::Y);
+        assert!((a + b + V::Y * 2.).len() < 1e-9);
+        assert!((a - b).len() > 1.);
+    }
 
     #[test]
     fn every_verb_but_say_has_one_row_with_sane_numbers() {

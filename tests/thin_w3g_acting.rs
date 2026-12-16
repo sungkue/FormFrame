@@ -386,6 +386,50 @@ fn a_vacuum_throw_reaches_the_catcher_at_the_predicted_contact() {
     );
 }
 
+#[test]
+fn low_fps_throw_still_meets_the_receiver() {
+    let dir = scene("w3g_fast_contact");
+    block(dir.path(), "charm", [0.06; 3]);
+    let v = run_cli_checked(
+        dir.path(),
+        Some(1),
+        r#"{
+        "op":"shot","renderer":"cpu","fps":12,"end_frame":48,"passes":[],"trajectory_out":"catch.json",
+        "actors":[{"label":"A","model":"human.glb"},
+          {"label":"B","model":"human.glb","offset":[0,0,4],"rot_deg":[0,180,0]},
+          {"label":"charm","model":"charm.glb","offset":[0.4,1,0]}],
+        "script":[{"who":"A","do":"throw","prop":"charm","to":"B","aero":false,"at":0.5,"effort":1}]}"#,
+    );
+    let throws = rows(v.get("result").get("acting").get("throws"));
+    assert_eq!(throws[0]["with"].as_str(), "B");
+}
+
+#[test]
+fn dialogue_reports_intersecting_torsos_but_not_separated_actors() {
+    let dir = scene("w3g_torsos");
+    let line = r#","script":[{"who":"A","say":"Hello"}]"#;
+    let other = r#"{"label":"B","model":"human.glb"}"#;
+    let v = shot(
+        dir.path(),
+        "together",
+        &[A, other],
+        1.,
+        &format!(r#"{line},"character_contacts":false"#),
+    );
+    let hits = v.get("result").get("acting").get("torso_overlaps").as_arr();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].get("capsule_depth_m").as_f64() > 0.);
+    let v = shot(dir.path(), "resolved", &[A, other], 1., line);
+    let acting = v.get("result").get("acting");
+    assert!(acting.get("contacts").get("max_shift_m").as_f64() > 0.);
+    assert_eq!(acting.get("torso_overlaps"), &Val::Null);
+    let v = shot(dir.path(), "apart", &[A, B], 1., line);
+    assert_eq!(
+        v.get("result").get("acting").get("torso_overlaps"),
+        &Val::Null
+    );
+}
+
 /// `coverage` with `cuts`, `side` and the 180-degree check on: (reply, camera_out frames).
 fn covered(dir: &Path, out: &str, coverage: &str) -> (Val, Vec<Val>) {
     let v = shot(
@@ -556,4 +600,150 @@ fn impossible_requests_name_their_field() {
         r#","coverage":{"pair":["A","B"],"cuts":[{"shot":"single"}]}"#,
     );
     assert!(e.starts_with("coverage.cuts[0].on"), "{e}");
+}
+
+#[test]
+fn give_transfers_the_prop_to_the_receivers_palm() {
+    let dir = scene("w3g_give");
+    // Centre the mesh on its root so trajectory positions are grasp points.
+    let mut mesh = SceneGlbBuilder::new();
+    mesh.add_box([0.; 3], [0.06; 3], &PbrMat::new("charm", [0.6; 3], 0., 0.5));
+    fs::write(dir.path().join("charm.glb"), mesh.build()).unwrap();
+    let b = r#"{"label":"B","model":"human.glb","offset":[0,0,0.9],"rot_deg":[0,180,0]}"#;
+    let charm = r#"{"label":"charm","model":"charm.glb"}"#;
+    let marker = r#"{"label":"marker","model":"charm.glb"}"#;
+    shot(
+        dir.path(),
+        "give",
+        &[A, b, charm, marker],
+        4.,
+        r#","script":[
+            {"who":"B","do":"hold","prop":"marker","side":"L","at":0},
+            {"who":"A","do":"take","prop":"charm","side":"R","at":0,"dur_s":0.4},
+            {"who":"A","do":"give","prop":"charm","to":"B:hand.L","side":"R","at":0.8,"dur_s":0.4}
+        ]"#,
+    );
+    let traj = read(dir.path(), "give.traj.json");
+    let actors = traj.get("frames").as_arr().last().unwrap().get("actors");
+    let pos = |id: &str| actors.get(id).get("pos").as_arr();
+    let gap = pos("charm")
+        .iter()
+        .zip(pos("marker"))
+        .map(|(x, y)| (x.as_f64() - y.as_f64()).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    assert!(gap < 1e-5, "received prop is {gap} m from the held marker");
+}
+
+#[test]
+fn give_keeps_the_receiving_hand_for_the_next_throw() {
+    let dir = scene("w3g_give_throw");
+    block(dir.path(), "charm", [0.06, 0.06, 0.06]);
+    let charm = r#"{"label":"charm","model":"charm.glb"}"#;
+    let release = |name: &str, side: &str| {
+        let v = shot(
+            dir.path(),
+            name,
+            &[A, B, charm],
+            3.,
+            &format!(
+                r#","script":[
+                {{"who":"A","do":"give","prop":"charm","to":"B:hand.L","at":0}},
+                {{"who":"B","do":"throw","prop":"charm","to":[3,1,0],"at":1.5{side}}}
+            ]"#
+            ),
+        );
+        let throws = rows(v.get("result").get("acting").get("throws"));
+        throws[0]["release_pos_m"].clone()
+    };
+    let automatic = release("auto", "");
+    let explicit = release("left", r#","side":"L""#);
+    assert!(
+        xz_dist(&automatic, &explicit) < 1e-5,
+        "{automatic:?} vs {explicit:?}"
+    );
+}
+
+#[test]
+fn take_reports_the_gap_before_attachment_but_initial_hold_does_not() {
+    let dir = scene("w3g_take_gap");
+    block(dir.path(), "charm", [0.06; 3]);
+    let charm = r#"{"label":"charm","model":"charm.glb","offset":[0,1,5]}"#;
+    let v = shot(
+        dir.path(),
+        "gap",
+        &[A, charm],
+        4.,
+        r#","script":[{"who":"A","do":"take","prop":"charm","at":0}]"#,
+    );
+    let missed = |r: &&Val| {
+        r.get("why").as_str() == "target_not_reached" && r.get("field").as_str() == "script.0.prop"
+    };
+    let gap = v
+        .get("adjusted")
+        .as_arr_or_empty()
+        .iter()
+        .find(missed)
+        .expect("missing pre-grab distance");
+    assert!(gap.get("used").get("miss_m").as_f64() > 3.);
+    let held = shot(
+        dir.path(),
+        "held",
+        &[A, charm],
+        1.,
+        r#","script":[{"who":"A","do":"hold","prop":"charm","at":0}]"#,
+    );
+    assert!(
+        !held
+            .get("adjusted")
+            .as_arr_or_empty()
+            .iter()
+            .any(|r| missed(&r))
+    );
+}
+
+#[test]
+fn opposing_approaches_stop_before_exchanging_sides() {
+    let dir = scene("opposing");
+    let v = shot(
+        dir.path(),
+        "meeting",
+        &[A, B],
+        4.,
+        r#","script":[
+        {"who":"A","do":"approach","to":[0,0,3],"stop":0.1,"at":0},
+        {"who":"B","do":"approach","to":[0,0,-1],"stop":0.1,"at":0}]"#,
+    );
+    let changes = v
+        .get("adjusted")
+        .as_arr_or_empty()
+        .iter()
+        .filter(|a| a.get("why").as_str() == "contact_stop")
+        .count();
+    assert_eq!(changes, 2);
+    let result = v.get("result").get("acting");
+    assert_eq!(result.get("torso_overlaps"), &Val::Null);
+}
+
+#[test]
+fn low_take_lifts_a_floor_card_without_a_teleport() {
+    let dir = scene("w3g_floor_card");
+    block(dir.path(), "card", [0.09, 0.003, 0.055]);
+    let card = r#"{"label":"card","model":"card.glb","offset":[-0.24,0,0.43]}"#;
+    shot(
+        dir.path(),
+        "floor_card",
+        &[A, card],
+        3.,
+        r#","script":[{"who":"A","do":"take","prop":"card","at":0.15,"side":"R","timing":{"act_s":1.15,"hold_s":1.2}}]"#,
+    );
+    let t = read(dir.path(), "floor_card.traj.json");
+    let y: Vec<_> = t
+        .get("frames")
+        .as_arr()
+        .iter()
+        .map(|f| f.get("actors").get("card").get("pos").as_arr()[1].as_f64())
+        .collect();
+    assert!(y[24].abs() < 0.01 && y[62] > 0.45, "{y:?}");
+    assert!(y.windows(2).all(|v| (v[1] - v[0]).abs() < 0.15), "{y:?}");
 }

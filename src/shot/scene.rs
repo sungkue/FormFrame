@@ -279,6 +279,9 @@ impl<'j> Scene<'j> {
                 };
                 if let Some(s) = &script {
                     let mut walks = s.walks();
+                    if j["character_contacts"] != J::Bool(false) && !walks.is_empty() {
+                        crate::acting::approach::clip(&mut walks, &models, &places, &specs, s);
+                    }
                     walks.sort_by_key(|w| w.actor);
                     for mine in walks.chunk_by(|x, y| x.actor == y.actor) {
                         let ai = mine[0].actor;
