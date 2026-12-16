@@ -6,6 +6,9 @@ using namespace metal::raytracing;
 // SHARED
 
 // The host specializes these for each scene. Keep offline xcrun builds valid.
+#ifndef FF_FLAT
+#define FF_FLAT (ctx.p.ew==1 && ctx.p.eh==1)
+#endif
 #ifndef FF_GUIDE
 #define FF_GUIDE (ctx.p.guideCell > 0.f)
 #define FF_MEDIUM (ctx.p.density != 0.f)

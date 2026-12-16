@@ -31,7 +31,7 @@ struct Params {
     int glassMaterial;
     float density;
     PathVec albedo,lower,upper;
-    int hasLights,hasInverse;
+    int hasLights,hasInverse,writeDepth;
 };
 static_assert(sizeof(Vertex)==44 && sizeof(Mat)==48 && sizeof(Camera)==32, "FFT layout mismatch");
-static_assert(sizeof(TextureInfo)==12 && sizeof(Params)==144, "Metal parameter layout mismatch");
+static_assert(sizeof(TextureInfo)==12 && sizeof(Params)==148, "Metal parameter layout mismatch");

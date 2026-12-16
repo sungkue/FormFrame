@@ -67,6 +67,8 @@ def setup(img,sky,job,cams,first,count,step,outdoor=False):
    a+=np.exp(-((x-u)/w)**4-((y-v)/h)**4)[:,:,None]*bgr
  else:a=cv2.imread(str(img),-1)
  if a is None or a.ndim!=3 or a.shape[2]!=3 or a.dtype!=np.float32 or not np.isfinite(a).all() or a.min()<0:raise ValueError("positive linear HDR expected")
+ # Keep constant illumination as a single texel; no importance map needed.
+ if np.all(a==a[0,0]):a=a[:1,:1]
  h,w=a.shape[:2]
  a=a[:,:,::-1].copy()
  lum=a@np.array([.2126,.7152,.0722])

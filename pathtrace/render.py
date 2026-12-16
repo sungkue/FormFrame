@@ -22,7 +22,7 @@ def run():
  a.add_argument('--medium',nargs=10,type=float,metavar=('density','R','G','B','xmin','ymin','zmin','xmax','ymax','zmax'))
  a.add_argument('--guide-cell',type=float,help='opt-in world-space pilot grid width')
  a.add_argument('--sky-search',action='store_true',help='use exact binary search and save 64 MiB VRAM')
- a.add_argument('--independent-frames',action='store_true',help='resample identical consecutive cameras')
+ a.add_argument('--independent-frames',action='store_true',help='disable camera hold reuse and temporal filtering')
  a.add_argument('--video',action='store_true',help='also stream film.mp4 with AgX, OIDN and FFmpeg')
  modes=['metal' if metal else 'cuda','cpu','off']
  a.add_argument('--denoise',choices=modes,help='PNG/MP4 only')
@@ -124,10 +124,15 @@ def run():
   env.pop('FORMFRAME_PT_GUIDE_CELL',None)
   if args.guide_cell is not None:env['FORMFRAME_PT_GUIDE_CELL']=str(args.guide_cell)
   if args.sky_search:env['FORMFRAME_PT_SKY_SEARCH']='1'
+  env.pop('FORMFRAME_PT_DEPTH',None)
   sink=contextlib.nullcontext()
   if args.video:
    from movie import movie
-   sink=movie(args,tmp)
+   cameras=None
+   if not args.independent_frames and args.denoise!='off' and np.any(poses!=poses[0]):
+    cameras=poses.view('<f4').reshape(-1,8).astype(float)
+    if np.any(cameras[:,:3]!=cameras[0,:3]):env['FORMFRAME_PT_DEPTH']='1'
+   sink=movie(args,tmp,cameras)
   with sink as emit, open(out/'gpu.log','w') as log:
    done=0
    with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=env) as proc:
@@ -150,7 +155,7 @@ def run():
       frame=args.first+done*args.step
       write(tmp/'frame.exr',args.width,args.height,rgb)
       (tmp/'frame.exr').rename(out/f'{frame:04}.exr')
-      if emit:emit(None if held else rgb)
+      if emit:emit(None if held else rgb,done)
       done+=1
     except BaseException:
      proc.kill()

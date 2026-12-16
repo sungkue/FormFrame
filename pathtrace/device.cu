@@ -64,7 +64,13 @@ D HazeSegment hazeSegment(float3 o,float3 d,float start,float length){
 }
 D float3 direct(float3 o,const Surface &s,float3 wo,bool scatter,Rng &rng){
  float3 L=make_float3(0,0,0);
- for(int li=0;li<(params.lightCdf?2:1);li++){
+ // Constant sky uses continuation rays alone. Mirror both sampleSky
+ // branches so the emitter and BSDF keep their Sobol dimensions.
+ if(params.flatSky){
+  bool uniformSky=rnd(rng)<SKY_UNIFORM;
+  rng.dimension+=uniformSky?2:3;
+ }
+ for(int li=params.flatSky?1:0;li<(params.lightCdf?2:1);li++){
   float p,dist=1.e30f;
   float3 wi,light;
   if(li)light=sampleEmitter(o,wi,dist,p,rng);
@@ -134,6 +140,7 @@ D float3 path(float3 o,float3 d,Rng &rng){
    }
   }
   if(id==~0u){
+    if(params.flatSky)return add(L,mul(T,skyTexel(0,0)));
     float p;float3 light=sky(d,p);
     return add(L,mul(mul(T,light),last>0.f?mis(last,p):1.f));
   }
@@ -180,11 +187,32 @@ D float3 path(float3 o,float3 d,Rng &rng){
 extern "C" __global__ void __raygen__main(){
  uint3 k=optixGetLaunchIndex();
  unsigned i=k.y*params.width+k.x;
+ // One unjittered ray for reprojection. Append camera Z after packed RGB.
+ if(params.writeDepth&&!params.pilot&&!params.sampleStart){
+  float3 o,d;
+  float3 fwd=primary(k.x,k.y,.5f,.5f,o,d);
+  unsigned u=0,v=0;
+  unsigned id=trace(o,d,false,u,v);
+  float z=0.f;
+  if(id!=~0u){
+   uint4 t=params.triangles[id];
+   const Mat &mat=params.materials[t.w];
+   float3 hit=surf_lerp(params.vertices[t.x].p,params.vertices[t.y].p,params.vertices[t.z].p,__uint_as_float(u),__uint_as_float(v));
+   const Camera &cam=params.camera;
+   // First-hit motion is unreliable through glass and on polished metal.
+   if(int(t.w)!=params.glassMaterial && !(mat.metallic>.5f && mat.roughness<.3f))
+    z=dot(fwd,sub(hit,cam.pos));
+  }
+  reinterpret_cast<float*>(params.pixels+params.width*params.height)[i]=z;
+ }
  float3 total=params.sampleStart?params.pixels[i]:make_float3(0,0,0);
  unsigned base=hash32(i^hash32(params.seed));
  for(unsigned j=params.sampleStart;j<unsigned(params.sampleStart+params.batch);j++){
   Rng rng={base,j,0};
-  float3 o,d;primary(k.x,k.y,rng,o,d);
+  // Separate statements keep the RNG draw order defined.
+  float jx=rnd(rng);
+  float jy=rnd(rng);
+  float3 o,d;primary(k.x,k.y,jx,jy,o,d);
   total=add(total,path(o,d,rng));
  }
  params.pixels[i]=params.sampleStart+params.batch==params.spp?mul(total,1.f/params.spp):total;

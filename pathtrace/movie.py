@@ -81,7 +81,7 @@ def filter_rgb(directory, mode, w, h):
 
 
 @contextlib.contextmanager
-def movie(args, tmp):
+def movie(args, tmp, cameras=None):
     runtime = Path(__file__).resolve().parent / 'runtime'
     if runtime.is_dir():
         sys.path.insert(0, str(runtime))
@@ -126,19 +126,46 @@ def movie(args, tmp):
            *(['-frames:v','1','-update','1'] if still else ['-c:v','libx264','-crf','16','-threads','5','-pix_fmt','yuv420p']),str(target)]
     with filter_rgb(lib, args.denoise, args.width, args.height) as denoise:
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as enc:
-            last = None
-            def emit(rgb):
-                nonlocal last
+            if cameras is not None:
+                from temporal import projection, stabilize
+            previous = current = None
+            copies = 0
+
+            def output(image, count):
+                pixels = np.rint(np.clip(image, 0., 1.)*255.).astype(np.uint8).tobytes()
+                for _ in range(count):
+                    enc.stdin.write(pixels)
+
+            def emit(rgb, index):
+                nonlocal previous, current, copies
                 if rgb is None:
-                    enc.stdin.write(last)
+                    copies += 1
                     return
                 x = np.ascontiguousarray(denoise(rgb)*gain)
                 processor.applyRGB(x)
                 if not np.isfinite(x).all():
                     raise ValueError('Non-finite display frame')
-                last = np.rint(np.clip(x,0.,1.)*255.).astype(np.uint8).tobytes()
-                enc.stdin.write(last)
+                if cameras is None:
+                    if current is not None:
+                        output(current, copies)
+                    current, copies = x, 1
+                    return
+                depth = None
+                path = tmp / f'{index:04}.depth'
+                if path.exists():
+                    depth = np.fromfile(path, '<f4').reshape(args.height, args.width)
+                    path.unlink()
+                pose = cameras[index]
+                following = (np.clip(x, 0., 1., out=x), pose[:3], projection(pose, args.width, args.height), depth)
+                if current is not None:
+                    output(stabilize(current, previous, following), copies)
+                previous, current, copies = current, following, 1
+
             yield emit
+            if current is not None:
+                if cameras is not None:
+                    current = stabilize(current, previous, None)
+                output(current, copies)
         if enc.returncode:
             raise RuntimeError(f'FFmpeg failed ({enc.returncode})')
     target.replace(args.output / target.name)
