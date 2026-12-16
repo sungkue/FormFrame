@@ -294,6 +294,14 @@ impl Track {
     }
 }
 
+// Explicit actor goals keep their world-space pole. Script goals are appended last.
+fn ik_pole(fixed: Option<V>, tracks: &[Track], first: usize, i: usize, t: f64) -> Option<V> {
+    i.checked_sub(first)
+        .and_then(|k| tracks.get(k))
+        .map(|p| p.at(t))
+        .or(fixed)
+}
+
 pub struct IkGoal {
     pub ids: [usize; 3],
     pub target: Track,
@@ -351,6 +359,7 @@ impl LookGoal {
 
 #[derive(Default)]
 pub struct Post {
+    pub(crate) contact: Option<Box<crate::acting::contact::Track>>,
     pub fps: f64,
     pub iks: Vec<IkGoal>,
     pub look: Option<LookGoal>,
@@ -1154,15 +1163,24 @@ impl Timeline {
     pub fn at(&self, m: &Model, t: f64) -> (World, M) {
         let t = self.quantize(t);
         let (mut pose, mut morph, place) = self.local_pose(m, t);
-        let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
+        let mut place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
+        if let Some(c) = &self.post.contact {
+            place.1 = place.1 + c.offset(t);
+        }
         if !self.post.iks.is_empty() || self.post.look.is_some() || self.post.gaze.is_some() {
             self.apply_post(m, t, &mut pose, place);
+        }
+        if let Some(c) = &self.post.contact {
+            c.apply(m, &self.body, &mut pose, place, t);
         }
         if let Some(g) = &self.post.gaze {
             g.morph(t, &mut morph);
         }
         let mut world = m.world(&pose);
         world.morph = morph;
+        if let Some(contact) = &self.post.contact {
+            contact.compress(&mut world, t);
+        }
         if let Some(response) = &self.physics_pose {
             response(t, m, &mut world, place);
         }
@@ -1171,18 +1189,29 @@ impl Timeline {
     fn apply_post(&self, m: &Model, t: f64, pose: &mut [Tr], place: M) {
         let to_local = |p: V| place.inv_dir(p - place.1);
         let frame = t * self.post.fps;
-        for g in &self.post.iks {
+        let poles = self
+            .acting
+            .as_ref()
+            .map_or(&[][..], |layer| layer.arm_poles());
+        let first_arm = self.post.iks.len() - poles.len();
+        for (i, g) in self.post.iks.iter().enumerate() {
             let w = g.envelope(frame);
             if w <= 0. {
                 continue;
             }
             let goal = to_local(g.target.at(t));
-            let pole = g.pole.map_or(V(0., 0., 1.), |p| place.inv_dir(p));
+            let pole =
+                ik_pole(g.pole, poles, first_arm, i, t).map_or(V(0., 0., 1.), |p| place.inv_dir(p));
+            let solve = if i >= first_arm {
+                crate::kinematics::arm_ik
+            } else {
+                crate::kinematics::ik
+            };
             if w >= 1. - 1e-9 {
-                crate::kinematics::ik(m, pose, g.ids, goal, pole, g.pole.is_some());
+                solve(m, pose, g.ids, goal, pole, g.pole.is_some());
             } else {
                 let mut solved = pose.to_vec();
-                crate::kinematics::ik(m, &mut solved, g.ids, goal, pole, g.pole.is_some());
+                solve(m, &mut solved, g.ids, goal, pole, g.pole.is_some());
                 for &i in &g.ids {
                     pose[i].q = pose[i].q.slerp(solved[i].q, w).unit();
                 }
@@ -1218,6 +1247,20 @@ fn yaw(from: f64, to: f64, t: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_pole_stays_fixed_while_script_pole_turns() {
+        let tracks = [Track::Samples(vec![
+            (0., V(1., 0., 0.)),
+            (1., -V(1., 0., 0.)),
+        ])];
+        for t in [0., 1.] {
+            assert!((ik_pole(Some(V::Y), &tracks, 1, 0, t).unwrap() - V::Y).len() < 1e-9);
+        }
+        assert!(
+            (ik_pole(Some(V(1., 0., 0.)), &tracks, 1, 1, 1.).unwrap() + V(1., 0., 0.)).len() < 1e-9
+        );
+    }
+
     #[test]
     fn shortest_turn() {
         assert_eq!(yaw(170., -170., 0.5), 180.);

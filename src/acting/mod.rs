@@ -3,6 +3,8 @@
 //! actor's performance (verb layer, arm IK goals, gaze track) and `result.acting`. Times are
 //! actor-clock seconds (the `t` of `Timeline::at`); reply rows give output seconds.
 
+pub(crate) mod approach;
+pub(crate) mod contact;
 pub mod gaze;
 pub mod handling;
 pub mod speech;
@@ -882,6 +884,13 @@ fn time_one(
 ) -> R<Timed> {
     let (j, k, verb) = (e.j, e.k, e.verb);
     let f = format!("script[{k}]");
+    if (j["grasp"] != J::Null || j["free_fingers"] != J::Null)
+        && !matches!(verb, Verb::Take | Verb::Hold)
+    {
+        return fail(&format!(
+            "{f}: grasp and free_fingers apply to take and hold"
+        ));
+    }
     let mut spec = j.clone();
     let partner = pair.and_then(|[p, q]| {
         if p == a {
@@ -1000,8 +1009,24 @@ fn time_one(
         let side = stage.side(a, e, default)?;
         if let Some(s) = side {
             spec["side"] = st(side_name(s));
-            if let (Some(p), Verb::Take | Verb::Hold) = (e.prop, verb) {
-                holding.insert((a, p), s);
+            if let Some(p) = e.prop {
+                match verb {
+                    Verb::Take | Verb::Hold => {
+                        holding.insert((a, p), s);
+                    }
+                    Verb::Give | Verb::Throw => {
+                        holding.remove(&(a, p));
+                        if let (Verb::Give, Some(To::Bone(receiver, bone))) = (verb, to) {
+                            let body = stage.pose(receiver).body;
+                            for side in 0..2 {
+                                if body.role(&format!("hand.{}", side_name(side))) == Some(bone) {
+                                    holding.insert((receiver, p), side);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         side

@@ -55,6 +55,68 @@ fn cast<'a>(actors: &'a [super::Actor], labels: &'a [String]) -> Vec<crate::acti
         .collect()
 }
 
+/// Report the deepest torso overlap per pair without rewriting a staged
+/// embrace or other intentional contact. Hip spacing sets the capsule diameter.
+fn torso_overlaps(
+    cast: &[crate::acting::CastRef],
+    frames: std::ops::RangeInclusive<usize>,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+) -> Vec<J> {
+    let rigs: Vec<_> = cast
+        .iter()
+        .filter_map(|a| {
+            let b = &a.timeline.body;
+            Some((
+                a,
+                b.pelvis?,
+                b.chest.or_else(|| b.spine.last().copied())?,
+                b.legs[0].as_ref()?.upper?,
+                b.legs[1].as_ref()?.upper?,
+            ))
+        })
+        .collect();
+    if rigs.len() < 2 {
+        return Vec::new();
+    }
+    let mut peaks = std::collections::BTreeMap::new();
+    let mut poses = Vec::with_capacity(rigs.len());
+    for frame in frames {
+        let t = clock.at(frame as f64 / fps);
+        poses.clear();
+        for &(a, pelvis, chest, left, right) in &rigs {
+            let (w, place) = a.timeline.at(a.model, t);
+            let bone = |i: usize| place.pt(w[i].1);
+            poses.push((
+                bone(pelvis),
+                bone(chest),
+                (bone(left) - bone(right)).len() * 0.5,
+            ));
+        }
+        for (i, &(a, b, r)) in poses.iter().enumerate() {
+            for (j, &(c, d, s)) in poses[..i].iter().enumerate() {
+                let depth = r + s - crate::motion_diff::seg_seg_dist(a, b, c, d);
+                if depth > 0. {
+                    let peak = peaks.entry((j, i)).or_insert((frame, depth));
+                    if depth > peak.1 {
+                        *peak = (frame, depth);
+                    }
+                }
+            }
+        }
+    }
+    peaks
+        .into_iter()
+        .map(|((a, b), (frame, depth))| {
+            obj([
+                ("actors", arr([st(rigs[a].0.label), st(rigs[b].0.label)])),
+                ("frame", num(frame)),
+                ("capsule_depth_m", J::Num(crate::motion_diff::round4(depth))),
+            ])
+        })
+        .collect()
+}
+
 pub(super) struct World {
     pub(super) physics: super::coupled::Output,
     pub(super) clock: crate::vfx::Clock,
@@ -119,8 +181,37 @@ impl World {
             for (a, p) in actors.iter_mut().zip(perfs) {
                 a.timeline.set_performance(p);
             }
+        }
+        if j["character_contacts"] != J::Bool(false)
+            && (script.is_some()
+                || *stage_rows != J::Null
+                || specs
+                    .iter()
+                    .any(|s| s["seat"] != J::Null || s["locomotion"] != J::Null)
+                || j["character_contacts"] == J::Bool(true))
+        {
+            let (tracks, report) = crate::acting::contact::plan(
+                &cast(actors, labels),
+                specs,
+                script.as_ref(),
+                fps,
+                end,
+            )?;
+            for (a, track) in actors.iter_mut().zip(tracks) {
+                a.timeline.post.contact = track;
+            }
+            if report != J::Null {
+                acting["contacts"] = report;
+            }
+        }
+        if let Some(script) = script.as_mut() {
             let floor_y = film.floor_y.unwrap_or(lo[1]);
-            let (anchors, throws) = crate::acting::handling::install_props(
+            for (i, pickup) in crate::acting::handling::pickups(script, &cast(actors, labels)) {
+                if let Some(c) = &mut actors[i].timeline.post.contact {
+                    c.pickups.push(pickup);
+                }
+            }
+            let (anchors, throws, grips) = crate::acting::handling::install_props(
                 script,
                 &cast(actors.as_slice(), labels.as_slice()),
                 fps,
@@ -129,6 +220,11 @@ impl World {
             )?;
             for (i, anchor) in anchors {
                 actors[i].timeline.anchor_to(anchor);
+            }
+            for (i, grip) in grips {
+                if let Some(c) = &mut actors[i].timeline.post.contact {
+                    c.grips.push(grip);
+                }
             }
             crate::acting::measure(
                 script,
@@ -179,6 +275,14 @@ impl World {
         }
         let mut motion_reports =
             crate::shot_world::reports(&views_of(actors, specs, labels), start, end, fps, &clock);
+        if (script.is_some() || *stage_rows != J::Null)
+            && (j["trajectory_out"] != J::Null || j["framing_qa"] == J::Bool(true))
+        {
+            let overlaps = torso_overlaps(&cast(actors, labels), start..=end, fps, &clock);
+            if !overlaps.is_empty() {
+                acting["torso_overlaps"] = arr(overlaps);
+            }
+        }
         if acting != obj([]) {
             motion_reports["acting"] = acting;
         }
