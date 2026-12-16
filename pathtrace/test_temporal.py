@@ -61,7 +61,14 @@ print('Temporal alignment, visibility, shared rotation and fallback checks passe
 from pathlib import Path
 from temporal import travel_writer
 
-library = Path(__file__).with_name('travel.dll')
+import sys
+from temporal import travel_library
+root = Path(__file__).resolve().parent
+library = root / ('travel.dylib' if sys.platform == 'darwin' else 'travel.dll')
+if '--native' in sys.argv:
+    library = travel_library(root)
+    built = library.stat().st_mtime_ns
+    assert travel_library(root).stat().st_mtime_ns == built
 if library.exists():
     def render(values, depths=None, holds=None):
         result = []
@@ -96,3 +103,25 @@ if library.exists():
     writer()
     assert images[0][8, 30, 0] == images[1][8, 29, 0] == 115
     print('Travel window, holds, stops, missing depth and translation passed')
+
+
+    if '--benchmark' in sys.argv:
+        # Native filter only. A translating camera over a noisy front-facing plane.
+        import time
+        h, w = 540, 960
+        depth = np.full((h, w), 5., 'f')
+        rng = np.random.default_rng(210)
+        inputs = [rng.integers(118, 139, (h, w, 3), dtype=np.uint8) for _ in range(24)]
+        poses = [frame(None, x=i*.01, depth=depth) for i in range(len(inputs))]
+        times = []
+        for _ in range(3):
+            images.clear()
+            start = time.perf_counter()
+            for pixels, pose in zip(inputs, poses):
+                writer(pixels, pose, 1)
+            writer()
+            times.append(1000*(time.perf_counter()-start)/len(inputs))
+        assert len(images) == len(inputs)
+        assert images[12].std() < inputs[12].std()
+        print(f'Native travel only: {np.median(times):.2f} ms/frame at {w}x{h}, '
+              f'noise std {inputs[12].std():.2f} -> {images[12].std():.2f}')

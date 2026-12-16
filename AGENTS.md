@@ -5,8 +5,8 @@
 사용자는 장면과 원하는 결과만 알려주면 된다. OS, GPU, 설치 여부, 빌드 방법을 사용자에게 묻지 말고 직접 확인한다. 정적 GLB와 카메라 이동을 지원한다.
 
 1. 현재 OS·CPU 아키텍처·GPU, 실제 실행 파일 경로와 버전, FORMFRAME_PATH_DIR, 실행 파일 옆 pathtrace 폴더를 확인한다. git pull 후에도 기존 실행 파일은 그대로일 수 있다. 현재 소스와 맞는 설치본이 있으면 재사용한다.
-2. 준비가 필요하면 [내장 가이드](docs/GUIDE.md#photoreal-setup-for-ai-agents)에 따라 AI가 직접 설치·빌드·검증한다. Apple Silicon 맥의 배포본은 `bash pathtrace/setup-mac.sh`, 소스만 있으면 `bash pathtrace/build-mac.sh`를 사용한다. Windows RTX는 OptiX 런타임을 확인한다. 일반 cargo build만으로는 실사화 준비가 끝나지 않는다.
-3. 준비한 실행 파일로 `formframe shot shot.json --photoreal on --dry-run` 후 같은 명령에서 --dry-run만 빼고 렌더한다. 실제 PNG·MP4와 timelog.json의 backend를 확인한다. 실패하면 원인을 해결하고 재시도한다. 일반 렌더로 임의 전환하지 않는다. 권한이나 하드웨어 등 직접 해결할 수 없는 문제만 사용자에게 알린다.
+2. 준비가 필요하면 [내장 가이드](docs/GUIDE.md#photoreal-setup-for-ai-agents)에 따라 AI가 직접 설치·빌드·검증한다. Apple Silicon 맥의 배포본은 `bash pathtrace/setup-mac.sh`, 소스만 있으면 `bash pathtrace/build-mac.sh`를 사용한다. Windows RTX는 OptiX 워커와 PTX, travel.dll을 함께 빌드한다. 맥은 travel.dylib을 확인한다. 양쪽 모두 AI가 해당 런타임의 Python으로 test_temporal.py --native를 실행하고 누락되거나 오래된 파일은 직접 다시 빌드한다. 일반 cargo build만으로는 실사화 준비가 끝나지 않는다.
+3. 준비한 실행 파일로 `formframe shot shot.json --photoreal on --dry-run` 후 같은 명령에서 --dry-run만 빼고 렌더한다. 실제 PNG·MP4와 timelog.json의 backend를 확인한다. 카메라 위치가 이동하는 실사 영상은 별도 옵션 없이 settings.travel_filter가 true여야 한다. 정지·제자리 회전에는 이 추가 필터가 필요 없다. 실패하면 원인을 해결하고 재시도한다. 일반 렌더로 임의 전환하지 않는다. 권한이나 하드웨어 등 직접 해결할 수 없는 문제만 사용자에게 알린다.
 
 이 표에서 목표에 맞는 행만 조합한다. 이미 읽었다면 README·전체 스키마·기능 목록을 다시 읽지 않는다. 오른쪽은 시작용 템플릿이다.
 

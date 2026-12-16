@@ -137,15 +137,10 @@ def movie(args, tmp, cameras=None, rotation=None):
                     enc.stdin.write(pixels)
 
             travel = None
-            library = args.bin.resolve() / 'travel.dll'
-            if (sys.platform == 'win32' and cameras is not None and rotation is None
-                    and np.any(cameras[:, :3] != cameras[0, :3]) and library.is_file()
-                    and os.getenv('FORMFRAME_PT_TRAVEL', '1') != '0'):
-                from temporal import travel_writer
-                try:
-                    travel = travel_writer(write, library)
-                except (OSError, AttributeError) as exc:
-                    print(f'Cannot load travel filter, keeping adjacent views only: {exc}', file=sys.stderr)
+            if (sys.platform in ('win32', 'darwin') and cameras is not None and rotation is None
+                    and np.any(cameras[:, :3] != cameras[0, :3])):
+                from temporal import travel_library, travel_writer
+                travel = travel_writer(write, travel_library(args.bin.resolve()))
             args.travel_filter = travel is not None
 
             writing = None
@@ -191,6 +186,8 @@ def movie(args, tmp, cameras=None, rotation=None):
                 if path.exists():
                     depth = np.fromfile(path, '<f4').reshape(args.height, args.width)
                     path.unlink()
+                if travel and depth is None:
+                    raise RuntimeError('Missing translation depth. Rebuild the matching worker and shader.')
                 pose = cameras[index]
                 following = (np.clip(x, 0., 1., out=x), pose[:3], projection(pose, args.width, args.height), depth)
                 if current is not None:

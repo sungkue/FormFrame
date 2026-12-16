@@ -15,4 +15,6 @@ if not defined VSCMD_VER (
 set "FLAGS=--use-local-env -std=c++17 -O3"
 nvcc %FLAGS% -I"%OPTIX_INCLUDE%" -ptx -arch=compute_89 "%~1" -o "%~3" || exit /b 1
 nvcc %FLAGS% -I"%OPTIX_INCLUDE%" -arch=sm_89 -Xcompiler=/EHsc "%~2" -o "%~4" -lcuda || exit /b 1
-cl /nologo /O2 /EHsc /openmp /LD "%~dp0travel.cpp" /link /OUT:"%~dp4travel.dll" || exit /b 1
+pushd "%~dp4" || exit /b 1
+call "%~dp0build-travel.cmd" || (popd & exit /b 1)
+popd

@@ -125,6 +125,30 @@ def sample_view(image, transform, width, height):
     return cv2.resize(hi, (width, height), interpolation=cv2.INTER_AREA)
 
 
+def travel_library(directory):
+    """Build a missing or stale source-tree filter once. Archives ship it."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    mac = sys.platform == 'darwin'
+    library = directory / ('travel.dylib' if mac else 'travel.dll')
+    source = Path(__file__).resolve().with_name('travel.cpp')
+    if library.is_file() and (not source.is_file() or source.stat().st_mtime_ns <= library.stat().st_mtime_ns):
+        return library
+    if not source.is_file():
+        raise RuntimeError(f'Missing {library}. Install the complete matching Path runtime.')
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        cmd = (['xcrun', 'clang++', '-std=c++17', '-O3', '-fblocks', '-dynamiclib',
+                '-mmacosx-version-min=14.0', str(source), '-o', library.name] if mac else
+               [str(source.with_name('build-travel.cmd'))])
+        subprocess.run(cmd, cwd=tmp, check=True, stdout=sys.stderr)
+        os.replace(Path(tmp) / library.name, library)
+    return library
+
+
 def travel_writer(write, library):
     """Stream each distinct pose once. Hold repeats belong to the output only."""
     import ctypes as C

@@ -30,5 +30,6 @@ if mode not in ('cpu', 'metal', 'off'):
 with filter_rgb(Path('runtime/oidn-2.5.1.arm64.macos/lib').resolve(), mode, 64, 64) as apply:
     assert np.isfinite(apply(np.full((64, 64, 3), .5, np.float32))).all()
 PY
+"$py" test_temporal.py --native
 "$py" smoke.py
 echo 'Metal checks passed.'

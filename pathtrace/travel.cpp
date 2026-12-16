@@ -1,6 +1,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#define TRAVEL_EXPORT __attribute__((visibility("default")))
+#else
+#define TRAVEL_EXPORT __declspec(dllexport)
+#endif
 
 // Borrow immutable RGB8 and camera-space Z planes for this call only.
 struct View {
@@ -11,12 +17,11 @@ struct View {
 
 static float interpolate(float a, float b, float t) { return a + t * (b - a); }
 
-extern "C" __declspec(dllexport) void travel_v1(
+extern "C" TRAVEL_EXPORT void travel_v1(
     const View *views, int count, int center, int w, int h, uint8_t *out) {
     const View &current = views[center];
     // Keep GPU resources available for tracing and OIDN.
-    #pragma omp parallel for num_threads(8) schedule(static)
-    for (int y = 0; y < h; ++y) {
+    auto row = [&](int y) {
         for (int x = 0; x < w; ++x) {
             int i = y * w + x;
             const uint8_t *rgb = current.rgb + 3*i;
@@ -58,5 +63,16 @@ extern "C" __declspec(dllexport) void travel_v1(
             }
             for (int k = 0; k < 3; ++k) out[3*i+k] = uint8_t(sum[k]/weight + .5f);
         }
-    }
+    };
+#ifdef __APPLE__
+    // Synchronous dispatch keeps the borrowed NumPy planes alive. Schedule
+    // several rows together and let GCD balance performance/efficiency cores.
+    dispatch_apply((h + 7) / 8, DISPATCH_APPLY_AUTO, ^(size_t block) {
+        int start = int(block) * 8;
+        for (int y = start; y < std::min(start + 8, h); ++y) row(y);
+    });
+#else
+    #pragma omp parallel for num_threads(8) schedule(static)
+    for (int y = 0; y < h; ++y) row(y);
+#endif
 }

@@ -48,7 +48,9 @@ For a denoised movie of a static scene viewed from a fixed point, a bounded pan 
 
 Sharing requires at least 16 distinct poses, fixed FOV and camera position, no near clipping or pilot guide, and a projected footprint within the memory and sampling budget (up to 4,194,304 source pixels). The oversized view can use more peak memory. For other shots the worker traces the selected views independently, except for holds. The denoised movie aligns adjacent views after AgX, with depth checks for camera translation. Reflections, thin geometry and noisy highlights can still shimmer.
 
-For translating cameras the Windows OptiX build also produces travel.dll beside worker.exe. Deploy both with the updated scripts. The CPU pass aligns up to five distinct views on each side after adjacent-view stabilization, stopping at depth or colour discontinuities. It adds five views of lookahead and stores up to 11 RGB8 and depth pairs (about 609 MiB at 4K), in addition to processing buffers. Reflections and fine textures can soften. Set FORMFRAME_PT_TRAVEL=0 to keep only the existing adjacent-view pass. Check settings.travel_filter in timelog.json for the loaded pass. Missing depth bypasses it per frame. Older installations without the DLL and macOS keep the previous path. The pass does not change linear EXRs.
+Denoised movies with camera translation automatically use travel.dll on Windows or travel.dylib on Apple Silicon. The OptiX and Metal builds produce the matching library beside the worker. Source installs rebuild a missing or older library on first use. Mac archives ship it prebuilt. From the runtime directory run `python test_temporal.py --native` (Mac `.venv/bin/python3 test_temporal.py --native`) and verify settings.travel_filter in timelog.json. A missing depth stream requires a matching worker and shader rebuild.
+
+The CPU pass aligns up to five distinct views on each side after adjacent-view stabilization, stopping at depth or colour discontinuities. It adds five views of lookahead and stores up to 11 RGB8 and depth pairs (about 609 MiB at 4K), in addition to processing buffers. Reflections and fine textures can soften. Linear EXRs are unchanged.
 
 Use --independent-frames to request independent traces with the original frame seeds and disable temporal filtering. Use --denoise off for separate moving views without display filtering, or omit --video for linear EXRs alone. Update all Python files together. Rebuild the worker and shader as a pair for depth support and constant-environment acceleration. An older worker can only stabilize views sharing a camera origin. For a single-colour environment, continuation rays sample the sky directly, avoiding the extra sky shadow ray and 64 MiB inverse map. This can change individual EXR samples. Use python pathtrace/test_temporal.py for CPU reprojection checks and python pathtrace/smoke.py for GPU checks.
 
@@ -65,7 +67,7 @@ The default uses an exact 24-bit inverse CDF table per HDR environment (64 MiB a
 
 ## Run
 
-Place the pathtrace directory, with render.py, prepare.py, exr.py, ff-path.exe, worker.exe and device.ptx, beside formframe.exe or set FORMFRAME_PATH_DIR to that directory. Use a fresh output directory.
+Place the pathtrace directory, with render.py, prepare.py, exr.py, ff-path.exe, worker.exe, device.ptx and travel.dll, beside formframe.exe or set FORMFRAME_PATH_DIR to that directory. Use a fresh output directory.
 
     formframe path --inspect job.json
     formframe path job.json environment.hdr frames --width 960 --height 540 --count 1 --spp 128 --depth 12
