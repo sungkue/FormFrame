@@ -602,7 +602,10 @@ fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::
             if let Ok(root) = root.canonicalize()
                 && root.join("Cargo.toml").is_file()
                 && (root.join("bin").canonicalize().is_ok_and(|p| p == bin)
-                    || root.join("target").canonicalize().is_ok_and(|p| bin.starts_with(p)))
+                    || root
+                        .join("target")
+                        .canonicalize()
+                        .is_ok_and(|p| bin.starts_with(p)))
             {
                 dirs.push(core.join("pathtrace"));
                 break;
