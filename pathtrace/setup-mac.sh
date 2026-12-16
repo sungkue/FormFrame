@@ -9,7 +9,7 @@ command -v brew >/dev/null || { echo 'Install Homebrew first (https://brew.sh).'
 brew install ffmpeg python@3.12
 "$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
 py=.venv/bin/python3
-"$py" -m pip install --only-binary=:all: numpy opencv-python opencolorio
+"$py" -m pip install --only-binary=:all: numpy opencv-python==4.10.0.84 opencolorio
 "$py" setup_video.py --agx
 # Homebrew's CPU-only build lacks the optional Metal device.
 oidn=oidn-2.5.1.arm64.macos

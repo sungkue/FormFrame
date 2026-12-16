@@ -11,12 +11,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Test automatic Apple Silicon travel build and moving depth filter
         run: |
           test "$(uname -m)" = arm64
           python3 -m venv "$RUNNER_TEMP/travel"
           py="$RUNNER_TEMP/travel/bin/python"
-          "$py" -m pip install --only-binary=:all: numpy opencv-python-headless
+          "$py" -m pip install --only-binary=:all: numpy opencv-python-headless==4.10.0.84
           "$py" pathtrace/test_temporal.py --native --benchmark
           xcrun swift -e 'import Metal; print("Metal ray tracing:", MTLCreateSystemDefaultDevice()?.supportsRaytracing == true)'
 
