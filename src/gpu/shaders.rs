@@ -4635,11 +4635,20 @@ uniform float u_view_focal;
 uniform vec2 u_view_size;
 uniform int u_view_ortho;
 
+uniform int u_volume;
 out vec3 v_world_pos;
 out vec2 v_uv;
 out float v_cam_z;
 
 void main() {
+    if (u_volume != 0) {
+        vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+        gl_Position = vec4(2.0 * corner - 1.0, 0.0, 1.0);
+        v_world_pos = vec3(0.0);
+        v_cam_z = 1.0;
+        v_uv = corner;
+        return;
+    }
     v_world_pos = a_pos;
     v_uv = a_uv;
     vec3 d = a_pos - u_view_eye;
@@ -4701,7 +4710,86 @@ float fl_smoothstep(float e0, float e1, float x) {
     return t * t * (3.0 - 2.0 * t);
 }
 
+uniform int u_volume;
+uniform vec3 u_gas_min, u_gas_max, u_gas_dir, u_gas_ambient, u_gas_key;
+uniform vec2 u_window, u_column;
+uniform vec4 u_band_centres;
+
+// RG stores column mass and its first vertical moment. Interpolate both
+// before dividing to keep the plume centred along sparse boundaries.
+float column_density(vec3 p) {
+    vec4 bands = textureLod(u_gas_tex, p.xz / u_column.x, 0.0);
+    if (u_band_centres.w > 0.0) {
+        vec4 centres = u_band_centres;
+        // Resolve the closely spaced floor bands more finely. Normalize each
+        // Gaussian separately so sharpening the vertical profile adds no mass.
+        vec4 invWidth = vec4(2.05, 1.62, 1.08, 1.0) / u_column.y;
+        vec4 z = (p.y - centres) * invWidth;
+        vec4 profile = exp(-0.5*z*z);
+        vec2 mirror = (p.y + centres.xy) * invWidth.xy;
+        profile.xy += exp(-0.5*mirror*mirror);
+        return dot(bands, profile * invWidth)*0.39894228;
+    }
+    vec2 q = bands.rg;
+    float h = q.y / max(q.x, 1e-12);
+    float z = (p.y - h) / u_column.y;
+    // Fold the Gaussian below the floor back into the domain.
+    float reflected = (p.y + h) / u_column.y;
+    return q.x * (exp(-0.5*z*z) + exp(-0.5*reflected*reflected))
+         * (0.39894228 / u_column.y);
+}
+
+vec4 gas_volume() {
+    vec2 xy = (gl_FragCoord.xy - 0.5*u_view_size) / u_view_focal;
+    vec3 offset = xy.x*u_view_right + xy.y*u_view_up;
+    vec3 ro = u_view_eye - vec3(u_window.x, u_floor_y, u_window.y);
+    vec3 d = -u_view_back;
+    if (u_view_ortho != 0) ro += offset;
+    else d += offset;
+    float depth = abs(texelFetch(u_scene_rt1, ivec2(gl_FragCoord.xy), 0).w);
+    float stop = length(d) / max(depth, 1e-12);
+    d = normalize(d);
+    vec3 inv = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(d,vec3(0.0)))
+             / max(abs(d), vec3(1e-9));
+    vec3 a = (u_gas_min - ro)*inv, b = (u_gas_max - ro)*inv;
+    vec3 lo = min(a,b), hi = max(a,b);
+    float start = max(0.0, max(lo.x,max(lo.y,lo.z)));
+    float end = min(stop, min(hi.x,min(hi.y,hi.z)));
+    if (end <= start) discard;
+    float sigma = u_column.y;
+    float dt = max(0.55*sigma, (min(hi.x,min(hi.y,hi.z))-start)/40.0);
+    vec3 L = u_gas_dir / max(length(u_gas_dir),1e-6);
+    float phase = 0.84 / pow(max(0.36, 1.16 - 0.8*dot(d,L)),1.5);
+    float T = 1.0;
+    vec3 light = vec3(0.0);
+    for (int i=0; i<40; ++i) {
+        float t = start + float(i)*dt;
+        if (t >= end || T < 0.004) break;
+        float ds = min(dt,end-t);
+        vec3 p = ro + (t + 0.5*ds)*d;
+        float rho = column_density(p);
+        if (rho <= 0.0) continue;
+        float alpha = 1.0-exp(-rho*ds*u_opacity);
+        if (u_cover_pass == 0) {
+            // Short light ray follows actual advected density, without screen noise.
+            float shadow = column_density(p + sigma*L);
+            float optical = sigma*u_opacity*(0.5*rho + shadow);
+            float beam = exp(-optical);
+            // Short-range diffuse return follows the actual shadow field.
+            vec3 bounce = (1.0-beam)*0.15*u_gas_key;
+            light += T*alpha*(u_gas_ambient + bounce + u_gas_key*phase*beam);
+        }
+        T *= 1.0-alpha;
+    }
+    if (T >= 1.0) discard;
+    return vec4(u_ink_color*light, 1.0-T);
+}
+
 void main() {
+    if (u_volume != 0) {
+        out_rt0 = gas_volume();
+        return;
+    }
     if (v_cam_z < 0.001) discard;
     float iz = 1.0 / v_cam_z;
     ivec2 px = ivec2(gl_FragCoord.xy);

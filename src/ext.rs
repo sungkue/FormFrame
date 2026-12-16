@@ -425,6 +425,11 @@ pub struct FrameSample<'a> {
 }
 
 pub trait PreparedRenderShot: Send + Sync {
+    /// World-space air velocity (m/s) at the ink sheet, sampled on the actor clock.
+    fn fluid_air(&self, _actor_s: f64, _p: V) -> Option<V> {
+        None
+    }
+
     /// Events from the actual motion bake, in actor frames. Avoid a second solve or a truncated report.
     fn physics_events(&self, _emit: &mut dyn FnMut(&str, &str, usize, V)) {}
 

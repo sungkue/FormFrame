@@ -1,6 +1,6 @@
 # FormFrame
 
-[한국어](README.ko.md) · [Examples](examples/) · [Reference](docs/REFERENCE.md)
+[한국어](README.ko.md) · [Examples](examples/) · [Reference](docs/REFERENCE.md) · [2.5D fog](docs/FLUID_25D.md)
 
 Create 3D models, rig and animate characters, simulate physics, render shots with VFX and motion graphics, and edit video with sound. FormFrame is a headless Rust CLI for Windows x64, macOS and Linux.
 

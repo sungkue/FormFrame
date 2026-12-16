@@ -10524,7 +10524,7 @@
           "$ref": "#/$defs/film_background"
         },
         "fog": {
-          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/film_fog"}], "description": "true = grey, 0..20 m; false blocks preset"
+          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/film_fog"}], "description": "Distance fog (true = grey, 0..20 m, false blocks preset). For moving mist use vfx_fluid_2d with volumetric=true"
         },
         "outline": {
           "description": "Edge lines where depth or normal jumps; true = thin dark cel lines. Object mode ink gives wider, tapered, dry-brush strokes.",
@@ -12242,7 +12242,7 @@
         },
         "vfx_combustion": {"$ref":"#/$defs/vfx_combustion","description":"3D fire and smoke with depth clipping and spill (GPU, PBR, rgb pass, one volume)."},
         "vfx_fluid_2d": {
-          "description": "2D ink fluid simulated and drawn on the XZ floor sheet at floor_y.",
+          "description": "Moving ground fog and smoke (tool template ground_mist, volumetric=true) or 2D ink on the XZ plane at floor_y.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/vfx_fluid_2d"
@@ -24014,8 +24014,12 @@
     },
     "vfx_fluid_2d": {
       "type": "object",
-      "description": "2D ink fluid on the XZ floor sheet at floor_y. Stepped on the actor clock (time_scale_keys) from frame 0 even when start_frame is later, so a render from start_frame shows what a render from 0 shows at the same frame. Frame 0 takes one step of 1/max(fps, 30) s; later frames integrate the full actor interval in equal slices up to 1/15 s, each with substeps grid steps, unless max_frame_dt is set. vel_n, gas_n and rows have no upper bound: the job fails naming the MB needed and left when the grids exceed the --mem-mb working memory estimate.",
+      "description": "2D ink or height-aware 2.5D smoke and fog on the XZ floor sheet at floor_y. Stepped on the actor clock (time_scale_keys) from frame 0 even when start_frame is later, so a render from start_frame shows what a render from 0 shows at the same frame. Frame 0 takes one step of 1/max(fps, 30) s; later frames integrate the full actor interval in equal slices up to 1/15 s, each with substeps grid steps, unless max_frame_dt is set. vel_n, gas_n and rows have no upper bound: the job fails naming the MB needed and left when the grids exceed the --mem-mb working memory estimate.",
       "properties": {
+        "volumetric": {
+          "type": "boolean",
+          "description": "Height-aware 2.5D motion on the existing XZ grids. Auto-enabled when every linear color channel is at least 0.1 and neither wash_steps nor fibre_freq is set. Set true for dark smoke or false for pale ink. Uses OpenGL 4.3 compute for eligible GPU and auto shots with vel_n 16..256. Live external air callbacks, streaming, CPU-only shots and unavailable GPU compute use the CPU solver. GPU snapshots store occupied row spans without quantization. GPU rendering integrates continuous height profiles with depth clipping at all viewing angles. Adds 32 working bytes per velocity cell and per gas cell."
+        },
         "vel_n": {
           "description": "Velocity grid cells per side across size_m, default 64.",
           "type": "integer",
@@ -24092,7 +24096,7 @@
           "type": "number"
         },
         "damp": {
-          "description": "Flow velocity decay per second, exp(-damp t); higher = flow stops sooner.",
+          "description": "Flow relaxes at this rate per second (default 2.2) toward still air or, with terra_fsi.smoke or terra_fsi.wind, the local horizontal air velocity at floor_y + settle_y. Set physics_link=false for still air or damp=0 to disable drag.",
           "type": "number",
           "minimum": 0
         },
@@ -24125,7 +24129,7 @@
           "type": "number"
         },
         "color": {
-          "description": "Ink color, linear >=0 (1 = white; not 0..255).",
+          "description": "Fluid color, linear >=0 (1 = white; not 0..255). See volumetric for automatic mode selection.",
           "$ref": "#/$defs/film_linear_rgb"
         },
         "opacity": {
