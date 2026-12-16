@@ -62,6 +62,7 @@ def generate():
     src = re.sub(r'bins\[(.*?)\]', r'atomic_load_explicit(bins+\1,memory_order_relaxed)', src)
     change('params.guide&&!params.pilot', 'FF_GUIDE&&!params.pilot')
     change('params.pilot&&last', 'FF_GUIDE&&params.pilot&&last')
+    change('params.flatSky', 'FF_FLAT')
     change('params.hasSSS', 'FF_SSS')
     change('params.glassMaterial>=0', 'FF_GLASS')
     change('params.density==0.f', '!FF_MEDIUM')
@@ -69,6 +70,7 @@ def generate():
     change('params.density<0.f&&!inside))', 'params.density<0.f&&!inside)))')
     change('if(params.inverse)', 'if(params.hasInverse)')
     src = re.sub(r'params\.lightCdf(?!\[)', 'FF_LIGHTS', src)
+    change('reinterpret_cast<float*>', 'reinterpret_cast<device float*>')
     change('params.sampleStart?params.pixels[i]', 'params.sampleStart?float3(params.pixels[i])')
     src = re.sub(r'tex2D<float4>\(params.textures\[(.*?)\],tu,tv\)',
                  lambda m: 'bilinear(ctx,ctx.textures['+m[1]+'],tu,tv,' +
@@ -93,7 +95,7 @@ def generate():
     out = read('kernel.metal').replace('// SHARED', shared + srgb_table()).replace('// INTEGRATOR', lib).replace('// RAYGEN', body)
     if re.search(r'optix|__device__|tex2D|params\.|cuda', out, re.I):
         raise ValueError('untranslated CUDA reference')
-    if (out.count('bilinear(ctx,') != 3 or out.count('trace(ctx,') != 3 or
+    if (out.count('bilinear(ctx,') != 3 or out.count('trace(ctx,') != 4 or
             re.findall(r'\[\[buffer\((\d+)\)\]\]', out) != list(map(str, range(15)))):
         raise ValueError('unexpected Metal resource or trace layout')
     return out

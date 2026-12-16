@@ -9,11 +9,13 @@ import contextlib
 with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
 
  sp.run([sys.executable,here/'furnace.py'],check=True)
- def frame(extra=(),guide=False,search=False,emitter=False,seed=42,count=1,spp=256,holds=()):
+ def frame(extra=(),guide=False,search=False,emitter=False,seed=42,count=1,spp=256,holds=(),depth=False):
   env=dict(os.environ)
   for key in ('FORMFRAME_PT_GUIDE_CELL','FORMFRAME_PT_FIRST','FORMFRAME_PT_STEP','FORMFRAME_PT_NEAR','FORMFRAME_PT_HAZE'):env.pop(key,None)
   env.pop('FORMFRAME_PT_SKY_SEARCH',None)
   env.pop('FORMFRAME_PT_HOLD',None)
+  env.pop('FORMFRAME_PT_DEPTH',None)
+  if depth:env['FORMFRAME_PT_DEPTH']='1'
   if holds:env['FORMFRAME_PT_HOLD']='1'
   if search:env['FORMFRAME_PT_SKY_SEARCH']='1'
   if guide:env['FORMFRAME_PT_GUIDE_CELL']='1.0'
@@ -46,6 +48,10 @@ with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
   path=P(f'output/{i:04}.raw')
   assert not path.exists() if i%2 else path.read_bytes()==raw
  cams.write_bytes(single)
+ # A center ray sees the whole furnace plane. Misses or stale writers leave holes.
+ frame(count=1,spp=49,depth=True)
+ z=np.fromfile('output/0000.depth','<f4').reshape(64,96)
+ assert np.all((z>.8)&(z<1.2))
  # Compare both sRGB branches with the equivalent linear material.
  scene=P('scene.fft')
  original=scene.read_bytes()
@@ -61,6 +67,12 @@ with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
  assert np.abs(mapped-reference).mean()<.002,'sRGB texture decode mismatch'
  scene.write_bytes(original)
  a=frame()
+ sky=P('sky.bin')
+ original_sky=sky.read_bytes()
+ sky.write_bytes(struct.pack('<II4f',1,1,.5,.5,.5,1.))
+ flat=frame(search=True)
+ assert .4<flat.mean()<.6, 'constant sky must still contribute on continuation rays'
+ sky.write_bytes(original_sky)
  b=frame(guide=True)
  assert np.array_equal(a,frame()),'non-reproducible replay'
  # Gross sanity checks only. Report physical residuals independently.

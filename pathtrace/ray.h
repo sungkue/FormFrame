@@ -1,7 +1,7 @@
 #pragma once
 
 // Jittered pinhole ray. Pixel (0,0) is top left; fov is vertical, in degrees.
-D void primary(int x, int y, Rng &rng, float3 &origin, float3 &dir) {
+D float3 primary(int x, int y, float jx, float jy, float3 &origin, float3 &dir) {
   const Camera &cam = params.camera;
   float3 fwd = norm(sub(cam.target, cam.pos));
 
@@ -17,9 +17,6 @@ D void primary(int x, int y, Rng &rng, float3 &origin, float3 &dir) {
   float3 right = sub(mul(right0, c), mul(up0, s));
   float3 up = add(mul(up0, c), mul(right0, s));
 
-  // Separate statements keep the rng draw order defined.
-  float jx = rnd(rng);
-  float jy = rnd(rng);
   float halfH = tanf(cam.fov * (PI / 360.f));
   float halfW = halfH * float(params.width) / float(params.height);
   float sx = (2.f * (float(x) + jx) / float(params.width) - 1.f) * halfW;
@@ -28,6 +25,7 @@ D void primary(int x, int y, Rng &rng, float3 &origin, float3 &dir) {
   origin = cam.pos;
   dir = norm(add(fwd, add(mul(right, sx), mul(up, sy))));
   if(params.nearClip>0)origin=add(origin,mul(dir,params.nearClip/dot(fwd,dir)));
+  return fwd;
 }
 
 // One axis of Waechter & Binder, Ray Tracing Gems ch. 6: ULP steps, or a fixed step near zero where ULPs get too small.

@@ -109,7 +109,7 @@ struct Renderer {
         options.fastMathEnabled=NO;
         options.preprocessorMacros=@{@"FF_GUIDE":@(int(p.guideCell>0)), @"FF_SSS":@(p.hasSSS),
                                      @"FF_LIGHTS":@(p.hasLights), @"FF_GLASS":@(int(p.glassMaterial>=0)),
-                                     @"FF_MEDIUM":@(int(p.density!=0))};
+                                     @"FF_FLAT":@(int(p.ew==1 && p.eh==1)), @"FF_MEDIUM":@(int(p.density!=0))};
         auto library=[device newLibraryWithSource:source options:options error:&error];
         if(!library) throw runtime_error(error.localizedDescription.UTF8String ?: "Metal shader compilation failed");
         auto kernel=[library newFunctionWithName:@"renderPath"];
@@ -281,10 +281,12 @@ static int render(int argc,char** argv) {
     gpu.upload(8,skyMass);
     sky.end();
     size_t size=size_t(p.width)*p.height*sizeof(float3);
+    p.writeDepth=std::getenv("FORMFRAME_PT_DEPTH")!=nullptr;
+    size_t depthBytes=p.writeDepth?size_t(p.width)*p.height*sizeof(float):0;
 
-    gpu.buffers[10]=gpu.allocate(size);
+    gpu.buffers[10]=gpu.allocate(size+depthBytes);
     id<MTLBuffer> spare=nil;
-    if(cameras.size()>1) spare=gpu.allocate(size);
+    if(cameras.size()>1) spare=gpu.allocate(size+depthBytes);
     if(const char* cell=std::getenv("FORMFRAME_PT_GUIDE_CELL")){
         p.guideCell=number<float>(cell);
         if(p.guideCell<=0)throw runtime_error("guide cell width must be positive");
@@ -293,7 +295,7 @@ static int render(int argc,char** argv) {
     }
     // Inverse CDF matches the sampler's 24-bit uniform variates.
     constexpr int levels=1<<24;
-    if(!std::getenv("FORMFRAME_PT_SKY_SEARCH")){
+    if((p.ew!=1 || p.eh!=1) && !std::getenv("FORMFRAME_PT_SKY_SEARCH")){
         gpu.buffers[9]=[gpu.device newBufferWithLength:levels*sizeof(int) options:MTLResourceStorageModeShared];
         if(gpu.buffers[9]){
             int* inv=static_cast<int*>(gpu.buffers[9].contents);
@@ -363,11 +365,18 @@ static int render(int argc,char** argv) {
         double trace=seconds(frame);
         char filename[32];
         snprintf(filename,sizeof(filename),"%04zu.raw",i);
-        writer=std::async(std::launch::async,[pixels,size,path=out/filename](){
+        writer=std::async(std::launch::async,[pixels,size,depthBytes,path=out/filename](){
             std::ofstream file(path,std::ios::binary);
-            file.write(static_cast<const char*>(pixels.contents),size);
+            auto data=static_cast<const char*>(pixels.contents);
+            file.write(data,size);
             file.close();
             if(!file) throw runtime_error("failed to write raw frame");
+            if(depthBytes){
+                file.open(fs::path(path).replace_extension(".depth"),std::ios::binary);
+                file.write(data+size,depthBytes);
+                file.close();
+                if(!file) throw runtime_error("failed to write depth frame");
+            }
         });
         printf("frame=%zu render_readback_s=%.6f frame_s=%.6f batches=%u gpu_s=%.6f\n",i,trace,seconds(frame),batches,gpuSeconds);
         fflush(stdout);

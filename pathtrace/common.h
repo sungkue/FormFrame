@@ -21,4 +21,5 @@ struct Params {
  float *lightCdf; unsigned nTriangles;
  int sampleStart,batch;
  int hasSSS; float nearClip; float ior; int glassMaterial; float density; float3 albedo,lower,upper;
+ int writeDepth,flatSky;
 };

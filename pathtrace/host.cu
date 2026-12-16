@@ -195,6 +195,8 @@ static OptixPipeline makePipeline(OptixDeviceContext ctx,Input& ptx,OptixShaderB
     fields.push_back({offsetof(Params,hasSSS),sizeof(p.hasSSS),&p.hasSSS,"subsurface"});
     if(p.glassMaterial<0)fields.push_back({offsetof(Params,glassMaterial),sizeof(p.glassMaterial),&p.glassMaterial,"glass"});
     if(!p.lightCdf)fields.push_back({offsetof(Params,lightCdf),sizeof(p.lightCdf),&p.lightCdf,"no emitters"});
+    fields.push_back({offsetof(Params,flatSky),sizeof(p.flatSky),&p.flatSky,"constant sky"});
+    fields.push_back({offsetof(Params,writeDepth),sizeof(p.writeDepth),&p.writeDepth,"depth output"});
     mod.boundValues=fields.empty()?nullptr:fields.data();
     mod.numBoundValues=unsigned(fields.size());
     OptixPipelineCompileOptions cfg={};
@@ -307,7 +309,6 @@ int main(int argc,char** argv) try {
 
     auto loaded=Clock::now();
     loadScene(scene,p,ctx);
-    auto pipeline=makePipeline(ctx,ptx,sbt,p);
     p.ew=sky.integer(); p.eh=sky.integer();
     if(p.ew<1||p.eh<1||size_t(p.ew)*p.eh>INT_MAX) throw runtime_error("invalid sky dimensions");
     p.env=upload(sky.read<float3>(size_t(p.ew)*p.eh));
@@ -321,10 +322,14 @@ int main(int argc,char** argv) try {
     p.cdf=upload(skyMass);
     sky.end();
     size_t size=size_t(p.width)*p.height*sizeof(float3);
+    p.writeDepth=std::getenv("FORMFRAME_PT_DEPTH")!=nullptr;
+    size_t depthBytes=p.writeDepth?size_t(p.width)*p.height*sizeof(float):0;
+    p.flatSky=p.ew==1 && p.eh==1;
+    auto pipeline=makePipeline(ctx,ptx,sbt,p);
     auto params=allocate(sizeof(Params));
-    p.pixels=(float3*)allocate(size);
+    p.pixels=(float3*)allocate(size+depthBytes);
     float3 *cpu;
-    check(cudaMallocHost(&cpu,size));
+    check(cudaMallocHost(&cpu,size+depthBytes));
     if(const char* cell=std::getenv("FORMFRAME_PT_GUIDE_CELL")){
         p.guideCell=number<float>(cell);
         if(p.guideCell<=0)throw runtime_error("guide cell width must be positive");
@@ -335,7 +340,7 @@ int main(int argc,char** argv) try {
     // rnd() returns exactly one of 2^24 equally spaced floats. Ties advance
     // past every equal CDF entry, exactly as in the original upper-bound search.
     constexpr int levels=1<<24;
-    if(!std::getenv("FORMFRAME_PT_SKY_SEARCH")){
+    if(!p.flatSky && !std::getenv("FORMFRAME_PT_SKY_SEARCH")){
         std::vector<int> inv;
         try { inv.resize(levels); } catch(const std::bad_alloc&) {}
         if(!inv.empty()){
@@ -396,15 +401,22 @@ int main(int argc,char** argv) try {
         // The previous frame can write during tracing but must release the pinned
         // buffer before this frame takes it. Propagate any I/O error on get().
         publish(i-1);
-        check(cudaMemcpy(cpu,p.pixels,size,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(cpu,p.pixels,size+depthBytes,cudaMemcpyDeviceToHost));
         double trace=seconds(frame);
         char filename[32];
         snprintf(filename,sizeof(filename),"%04zu.raw",i);
-        writer=std::async(std::launch::async,[cpu,size,path=out/filename](){
+        writer=std::async(std::launch::async,[cpu,size,depthBytes,path=out/filename](){
             std::ofstream file(path,std::ios::binary);
-            file.write((char*)cpu,size);
+            auto data=reinterpret_cast<const char*>(cpu);
+            file.write(data,size);
             file.close();
             if(!file) throw runtime_error("failed to write raw frame");
+            if(depthBytes){
+                file.open(fs::path(path).replace_extension(".depth"),std::ios::binary);
+                file.write(data+size,depthBytes);
+                file.close();
+                if(!file) throw runtime_error("failed to write depth frame");
+            }
         });
         printf("frame=%zu render_readback_s=%.6f frame_s=%.6f\n",i,trace,seconds(frame));
         fflush(stdout);
