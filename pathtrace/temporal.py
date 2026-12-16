@@ -32,6 +32,17 @@ def reproject(current, other):
         return None
     if np.array_equal(pos, origin):
         # All rays share an origin. Rotation, zoom and roll need no depth.
+        # OpenCV 5 blends the transparent destination into cubic border
+        # samples. Explicitly exclude footprints that reach outside the view.
+        if cv2.getVersionMajor() >= 5:
+            inside = np.zeros((h, w), np.uint8)
+            inside[2:-2, 2:-2] = 1
+            valid = cv2.warpPerspective(inside, transform, (w, h),
+                                        flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+            warped = cv2.warpPerspective(source, transform, (w, h),
+                                         flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+            warped[valid == 0] = -2.
+            return warped
         return cv2.warpPerspective(source, transform, (w, h),
                                    flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                                    dst=np.full_like(source, -2.), borderMode=cv2.BORDER_TRANSPARENT)
