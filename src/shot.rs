@@ -458,6 +458,8 @@ impl Frame {
             return;
         };
         let cfg = &layer.config;
+        let expanded = snap.expand(cfg);
+        let snap = expanded.as_ref().unwrap_or(snap);
         let (verts, indices) =
             crate::fluid2d::build_sheet_mesh(snap, cfg.rows, cfg.settle_y as f32);
         if verts.is_empty() || indices.is_empty() {
@@ -556,7 +558,7 @@ impl Frame {
                                 tri[0].2 * ws[0] + tri[1].2 * ws[1] + tri[2].2 * ws[2],
                             )
                         };
-                        let [gas_r, _] = crate::fluid2d::sample_gas_bilinear(
+                        let [gas_r, gas_h] = crate::fluid2d::sample_gas_bilinear(
                             &snap.gas,
                             snap.gas_n,
                             [uv.0, uv.1],
@@ -578,15 +580,38 @@ impl Frame {
                         } else {
                             None
                         };
-                        let alpha = crate::fluid2d::eval_wash_alpha(
-                            gas_r,
-                            [wp.0, wp.2],
-                            cfg.wash_steps,
-                            cfg.opacity,
-                            cfg.standing_clear,
-                            scene_y,
-                            f64::from(snap.floor_y),
-                        );
+                        let (alpha, ink, ink_enc) = if cfg.volumetric {
+                            let step = 1.0 / snap.gas_n as f64;
+                            let grad = |u, v| {
+                                (crate::fluid2d::sample_gas_bilinear(&snap.gas, snap.gas_n, [u, v])
+                                    [0]
+                                    - gas_r)
+                                    / (step * f64::from(snap.size_m))
+                            };
+                            let slope = [grad(uv.0 + step, uv.1), grad(uv.0, uv.1 + step)];
+                            let color =
+                                mist::mist_light(gas_r, gas_h / gas_r, slope, [uv.0, uv.1], ink);
+                            let alpha = -(-gas_r * cfg.opacity).exp_m1();
+                            (
+                                alpha,
+                                color,
+                                color.map(|v| crate::material::encode(v) * 255.0),
+                            )
+                        } else {
+                            (
+                                crate::fluid2d::eval_wash_alpha(
+                                    gas_r,
+                                    [wp.0, wp.2],
+                                    cfg.wash_steps,
+                                    cfg.opacity,
+                                    cfg.standing_clear,
+                                    scene_y,
+                                    f64::from(snap.floor_y),
+                                ),
+                                ink,
+                                ink_enc,
+                            )
+                        };
                         if alpha <= 1e-6 {
                             continue;
                         }
@@ -5011,8 +5036,13 @@ fn prepare_gpu_frame(
     for layer in &fluid_system.layers {
         if let Some(Some(snap)) = layer.frames.get(i) {
             let cfg = &layer.config;
-            let (mut verts, indices) =
-                crate::fluid2d::build_sheet_mesh(snap, cfg.rows, cfg.settle_y as f32);
+            let expanded = snap.expand(cfg);
+            let snap = expanded.as_ref().unwrap_or(snap);
+            let (mut verts, indices) = if cfg.volumetric {
+                (Vec::new(), Vec::new())
+            } else {
+                crate::fluid2d::build_sheet_mesh(snap, cfg.rows, cfg.settle_y as f32)
+            };
             // shortcut: the sheet is built in f32 world, so it keeps f32 world precision; fine for floor-sized sheets
             let o = origin.a().map(|v| v as f32);
             for v in &mut verts {
@@ -5021,8 +5051,13 @@ fn prepare_gpu_frame(
                     *c -= ok;
                 }
             }
-            if !verts.is_empty() && !indices.is_empty() {
+            if cfg.volumetric || (!verts.is_empty() && !indices.is_empty()) {
                 fluids.push(crate::gpu::GpuFluidDraw {
+                    volumetric: cfg.volumetric,
+                    window_xz: [snap.window_xz[0] - o[0], snap.window_xz[1] - o[2]],
+                    size_m: snap.size_m,
+                    band_centres: crate::fluid2d::volume_centres(cfg),
+                    bands: snap.bands.clone(),
                     verts,
                     indices,
                     gas_n: snap.gas_n,
@@ -5555,3 +5590,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[path = "fluid2d/lighting.rs"]
+mod mist;

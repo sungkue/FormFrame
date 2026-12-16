@@ -55,7 +55,7 @@ pub(super) fn ext_pre_opaque(f: &FrameCtx, ext_view: &crate::ext::RenderViewUnif
     }
 }
 
-/// 7b. 2.5D Ground Fluid Sheet Pass (after opaque + blend geometry, before ghosts & VFX)
+/// 7b. 2.5D fluid sheets and gas volumes (after opaque + blend geometry, before ghosts & VFX)
 pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
     let gl = f.gl;
     let targets = f.targets;
@@ -79,30 +79,106 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
         gl.bind_vao(f.dyn_vao);
 
         for fl in &input.fluids {
-            if fl.verts.is_empty() || fl.indices.is_empty() || fl.gas_n == 0 {
+            if (!fl.volumetric && (fl.verts.is_empty() || fl.indices.is_empty()))
+                || fl.gas_n == 0
+                || fl.gas_rg.len() != fl.gas_n.saturating_mul(fl.gas_n)
+            {
                 continue;
             }
             gl.active_texture(2);
             gl.bind_texture(GL_TEXTURE_2D, f.shot.fluid_tex);
+            // A single linear texture for either the four vertical masses or
+            // the legacy density/height pair. No separate 3D optical grid.
+            let bands = fl
+                .bands
+                .as_ref()
+                .filter(|b| fl.volumetric && b.len() == fl.gas_rg.len());
+            let (format, channels, data) = if let Some(b) = bands {
+                (GL_RGBA32F, GL_RGBA, b.as_ptr().cast())
+            } else {
+                (GL_RG32F, GL_RG, fl.gas_rg.as_ptr().cast())
+            };
             unsafe {
                 gl.tex_image_2d(
                     GL_TEXTURE_2D,
                     0,
-                    GL_RG32F,
+                    format,
                     fl.gas_n,
                     fl.gas_n,
-                    GL_RG,
+                    channels,
                     GL_FLOAT,
-                    fl.gas_rg.as_ptr().cast(),
+                    data,
                 );
             }
 
-            gl.bind_buffer(GL_ARRAY_BUFFER, f.dyn_vbo);
-            gl.buffer_data_slice(GL_ARRAY_BUFFER, &fl.verts, GL_STREAM_DRAW);
-            gl.vertex_attrib_f32(0, 3, 20, 0);
-            gl.vertex_attrib_f32(1, 2, 20, 12);
-            gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, f.dyn_ebo);
-            gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &fl.indices, GL_STREAM_DRAW);
+            gl.u1i(fluid_prog, "u_volume", i32::from(fl.volumetric));
+            if fl.volumetric {
+                // Clip the ray to nonempty columns plus the linear filter footprint.
+                let cell = fl.size_m / fl.gas_n as f32;
+                let centres = fl.band_centres;
+                let sigma = if bands.is_some() {
+                    0.5 * (centres[2] - centres[1])
+                } else {
+                    cell.max(centres[0].abs() * 0.45)
+                };
+                let mut lo = [fl.gas_n; 2];
+                let mut hi = [0; 2];
+                let mut top = 0.0_f32;
+                for (z, row) in fl.gas_rg.chunks_exact(fl.gas_n).enumerate() {
+                    for (x, &[mass, moment]) in row.iter().enumerate() {
+                        if mass > 0.0 {
+                            lo = [lo[0].min(x), lo[1].min(z)];
+                            hi = [hi[0].max(x), hi[1].max(z)];
+                            top = top.max(moment / mass);
+                        }
+                    }
+                }
+                if lo[0] == fl.gas_n {
+                    continue;
+                }
+                let left = lo.map(|i| i.saturating_sub(1) as f32 * cell);
+                let right = hi.map(|i| (i + 2).min(fl.gas_n) as f32 * cell);
+                gl.u4f(
+                    fluid_prog,
+                    "u_band_centres",
+                    if bands.is_some() { centres } else { [0.; 4] },
+                );
+                if bands.is_some() {
+                    top = centres[0].max(centres[3]);
+                }
+                gl.u3f(fluid_prog, "u_gas_min", [left[0], 0., left[1]]);
+                gl.u3f(
+                    fluid_prog,
+                    "u_gas_max",
+                    [right[0], top + 3.0 * sigma, right[1]],
+                );
+                gl.u2f(fluid_prog, "u_window", fl.window_xz);
+                gl.u2f(fluid_prog, "u_column", [fl.size_m, sigma]);
+                let l = &input.lights;
+                gl.u3f(fluid_prog, "u_gas_dir", l.dir[0]);
+                gl.u3f(
+                    fluid_prog,
+                    "u_gas_key",
+                    l.color[0].map(|c| c * l.intensity[0]),
+                );
+                gl.u3f(fluid_prog, "u_gas_ambient", l.ambient);
+                gl.bind_vao(f.empty_vao);
+            } else {
+                gl.bind_vao(f.dyn_vao);
+                gl.bind_buffer(GL_ARRAY_BUFFER, f.dyn_vbo);
+                gl.buffer_data_slice(GL_ARRAY_BUFFER, &fl.verts, GL_STREAM_DRAW);
+                gl.vertex_attrib_f32(0, 3, 20, 0);
+                gl.vertex_attrib_f32(1, 2, 20, 12);
+                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, f.dyn_ebo);
+                gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &fl.indices, GL_STREAM_DRAW);
+            }
+            let draw = || {
+                if fl.volumetric {
+                    gl.draw_arrays(GL_TRIANGLES, 0, 3);
+                } else {
+                    gl.draw_elements_u32(GL_TRIANGLES, fl.indices.len() as i32);
+                }
+            };
 
             let ink_col = if f.shot.setup.film.pbr {
                 fl.ink_color
@@ -119,14 +195,14 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
             gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
             gl.blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
             gl.u1i(fluid_prog, "u_cover_pass", 0);
-            gl.draw_elements_u32(GL_TRIANGLES, fl.indices.len() as i32);
+            draw();
 
             if f.shot.setup.has_rgb {
                 gl.draw_buffers(&[GL_COLOR_ATTACHMENT3]);
                 gl.color_mask(false, false, false, true);
                 gl.blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
                 gl.u1i(fluid_prog, "u_cover_pass", 1);
-                gl.draw_elements_u32(GL_TRIANGLES, fl.indices.len() as i32);
+                draw();
                 gl.color_mask(true, true, true, true);
             }
         }

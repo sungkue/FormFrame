@@ -55,7 +55,7 @@ const DOMAINS: &[DomainSpec] = &[
     DomainSpec {
         id: "lookdev",
         title: "CPU/GPU Rendering, Cinematic Atmosphere, Terrain & VFX",
-        summary: "Deterministic CPU and OpenGL GPU rendering, cine_* look presets, Hable/AgX film lens chain, volumetric clouds, procedural terrain, GPU instancing, custom shaders, 6 AOV passes, VFX ribbons/particles, and motion trails.",
+        summary: "Deterministic CPU and OpenGL GPU rendering, cine_* look presets, Hable/AgX film lens chain, volumetric clouds, procedural terrain, GPU instancing, custom shaders, 6 AOV passes, VFX ribbons/particles, 2.5D ground mist and motion trails.",
         doc: "formframe tool template cinematic_shot --json",
         invariants: &[
             "look_preset names and the fields each sets: formframe tool preset look; job fields merge over the preset key by key inside objects, arrays and scalars replace, and false turns a preset block (fog, atmosphere, aerial_fog, god_rays, bloom) off.",
@@ -69,6 +69,7 @@ const DOMAINS: &[DomainSpec] = &[
             "vfx_action_shot",
             "vfx_slash",
             "vfx_water_wave",
+            "ground_mist",
             "vfx_explosion",
             "vfx_beam",
             "vfx_aura",
@@ -537,6 +538,7 @@ pub fn index() -> R<J> {
         ("silhouette_mocap", "Video to 3D"),
         ("cinematic_shot", "PBR + sky"),
         ("vfx_action_shot", "Trails + VFX"),
+        ("ground_mist", "2.5D fog + smoke"),
         ("beat_sync_cutscene", "Beat cut"),
         ("async_batch", "Async batch"),
     ]
@@ -2046,7 +2048,32 @@ fn search_route(input: &str) -> Option<&'static str> {
         "점성" | "점도" | "viscosity" => Some("direct.physics.viscosity"),
         "응집력" => Some("direct.physics.cohesion"),
         "밀도" | "질량" => Some("direct.physics.density"),
-        "유체" | "평면 유체" => Some("vfx_fluid_2d"),
+        "유체"
+        | "평면 유체"
+        | "2.5d"
+        | "2.5d 유체"
+        | "2.5d fluid"
+        | "2.5d fog"
+        | "2.5d smoke"
+        | "바닥 안개"
+        | "바닥안개"
+        | "낮은 안개"
+        | "지면 안개"
+        | "드라이아이스"
+        | "움직이는 안개"
+        | "바닥 연기"
+        | "연기"
+        | "안개 유체"
+        | "ground mist"
+        | "ground_mist"
+        | "ground fog"
+        | "low fog"
+        | "moving fog"
+        | "floor smoke"
+        | "dry ice"
+        | "地霧"
+        | "地面の霧"
+        | "低い霧" => Some("vfx_fluid_2d"),
         "초점" | "피사계심도" | "피사계 심도" | "심도" | "depth of field" => {
             Some("dof")
         }
@@ -2384,6 +2411,9 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             .any(|e| e["path"].s().ok() == Some(path))
     {
         out["matched_path"] = st(path);
+        if path == "vfx_fluid_2d" {
+            out["more"] = st("formframe tool template ground_mist --json");
+        }
         if path == "screen_shaders" {
             out["screen"] = st(
                 "ff_lit_at(worldPoint,albedo,rough,metal,normal), ff_lit(albedo,rough,metal,normal), ff_env(dir,rough), ff_glass(incident,normal,iorRGB,rough), ff_film(cosIncident,filmIOR,baseIOR,thicknessNm), ff_display(linearRGB), ff_round_box(p,halfSize,bevel), ff_capsule(p,a,b,r), ff_crystal(p,r,h,growth), ff_hologram(p,n,viewDir,pitch,speed), ff_tag(objectId,materialId,depthM) for facts_out, ff_particles(p,radius,blend) on first 64 actor roots. Define float ff_sdf(vec3 p) for ff_trace(uv,farM,albedo,rough,metal,bounces0to4). Reads shadows, no depth/ID/SSR writes.",
@@ -2938,6 +2968,25 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ground_mist_is_discoverable_without_knowing_the_field() {
+        for phrase in ["바닥 안개", "ground fog", "2.5D fluid", "地霧"] {
+            let result = search(&[phrase.into()], Some("shot"), 1).unwrap();
+            assert_eq!(result["matched_path"], st("vfx_fluid_2d"));
+            assert!(result["more"].s().unwrap().contains("ground_mist"));
+            assert_eq!(
+                compact_route(phrase, None).unwrap(),
+                arr([st("shot.vfx_fluid_2d")])
+            );
+        }
+        let shot = template(Some("ground_mist"), true).unwrap();
+        assert_eq!(
+            shot["vfx_fluid_2d"].items().unwrap()[0]["volumetric"],
+            J::Bool(true)
+        );
+        assert_eq!(compact_route("안개", None).unwrap(), arr([st("shot.fog")]));
+    }
 
     #[test]
     fn photoreal_search_points_to_the_shot_switch() {

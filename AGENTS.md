@@ -19,6 +19,7 @@
 | 영상 복원 | 다중 뷰 sync-check → triangulate, 단일 윤곽 calibrate-camera → silhouette-fit. reference 원본과 overlay 투영 비교 | multiview_mocap, silhouette_mocap |
 | 동작 | mirror-fix 좌우, retarget 다른 골격, align 영상 정렬, game-timing 시간, root-motion 이동, clip-edit 포즈·물리, undo 복구. sample 관절과 contact-detect 접지 확인 | gait_shot |
 | 화면 | start 구도, shot 재질·조명·카메라·연기·물리·VFX·UI, shell 털. sheet 포즈, motion-sheet 시간 변화, compare 클립 비교, trails 궤적 | cinematic_shot, physics_throw, space_flyby |
+| 바닥 안개·드라이아이스·움직이는 연기 | shot.vfx_fluid_2d에 volumetric=true. 물체가 안개를 가르면 colliders에 해당 actor와 radius를 넣는다. 원거리 연무는 fog. [상세](docs/FLUID_25D.md) | ground_mist |
 | 효과·자막 | shot 효과 전후 비교, shot.ui 글자·벡터·데이터 겹침 확인 | vfx_action_shot, vfx_slash, vfx_water_wave, vfx_explosion, vfx_beam, vfx_aura, vfx_slam, mograph, mograph_compare |
 | 편집 | framing-qa 화면 이탈, beat-detect 박자, sound 음향 → edit 컷·믹싱 | beat_sync_cutscene, dialogue_scene, end_cutscene |
 | 반복 | batch 단계 연결, score 평가, diff 변경 비교. 같은 데몬에서 job-list, job-status, job-wait, job-cancel | async_batch |

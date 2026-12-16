@@ -1,6 +1,6 @@
 # FormFrame
 
-[English](README.md) · [예제](examples/) · [기술 참조](docs/REFERENCE.ko.md)
+[English](README.md) · [예제](examples/) · [기술 참조](docs/REFERENCE.ko.md) · [2.5D 안개](docs/FLUID_25D.md)
 
 3D 모델링, 리깅, 애니메이션, 물리 시뮬레이션부터 렌더링, VFX, 모션그래픽, 음향과 영상 편집까지 지원하는 Rust CLI입니다. Windows x64, macOS, Linux에서 실행됩니다.
 

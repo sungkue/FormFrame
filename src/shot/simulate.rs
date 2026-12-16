@@ -90,10 +90,28 @@ impl Vfx {
                 });
                 Some((place.pt(blend(p)), normal, h, th))
             };
-        let fluid_cfgs = crate::fluid2d::FluidSystem::parse(j, &resolve_bone)?;
+        let mut fluid_cfgs = crate::fluid2d::FluidSystem::parse(j, &resolve_bone)?;
+        if !zero
+            && !scene.has_optics
+            && j["dry_run"] != J::Bool(true)
+            && j["renderer"]
+                .s()
+                .ok()
+                .unwrap_or_else(|| crate::system::default_renderer())
+                != "cpu"
+        {
+            for layer in &mut fluid_cfgs {
+                layer.compute_allowed = layer.volumetric;
+            }
+        }
         let fluid_system = if fluid_cfgs.is_empty() {
             crate::fluid2d::FluidSystem::empty()
         } else {
+            let terra = world.physics.passes.get("terra_fsi").filter(|_| {
+                j["physics_link"] != J::Bool(false)
+                    && (j["terra_fsi"]["smoke"] != J::Null || j["terra_fsi"]["wind"] != J::Null)
+            });
+            let sample_air = |t, p| terra.and_then(|pass| pass.fluid_air(t, p));
             crate::fluid2d::FluidSystem::simulate(
                 fluid_cfgs,
                 start,
@@ -102,6 +120,7 @@ impl Vfx {
                 clock,
                 &mut remaining,
                 sample_world,
+                terra.map(|_| &sample_air as _),
             )?
         };
         let mut effects = crate::vfx::Effects::new(
