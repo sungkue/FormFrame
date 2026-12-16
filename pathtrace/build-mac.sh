@@ -10,6 +10,8 @@ out=target/release/pathtrace
 mkdir -p "$out"
 xcrun clang++ -std=c++17 -O3 -fobjc-arc -mmacosx-version-min=14.0 \
   -framework Foundation -framework Metal pathtrace/metal_host.mm -o "$out/worker-metal"
+xcrun clang++ -std=c++17 -O3 -fblocks -dynamiclib -mmacosx-version-min=14.0 \
+  pathtrace/travel.cpp -o "$out/travel.dylib"
 python3 pathtrace/metal_shader.py > "$out/path.metal.tmp"
 mv "$out/path.metal.tmp" "$out/path.metal"
 if [[ ${1:-} == --compile-only || ${1:-} == --package ]]; then
@@ -22,10 +24,10 @@ if [[ ${1:-} == --compile-only || ${1:-} == --package ]]; then
 fi
 if ! command -v cargo >/dev/null; then brew install rust; fi
 cargo build --offline --release --target-dir target --bin formframe --bin ff-path
-cp target/release/ff-path pathtrace/setup-mac.sh pathtrace/{render,prepare,atmosphere,exr,movie,temporal,setup_video,smoke,furnace}.py "$out/"
+cp target/release/ff-path pathtrace/setup-mac.sh pathtrace/{render,prepare,atmosphere,exr,movie,temporal,test_temporal,setup_video,smoke,furnace}.py "$out/"
 if [[ ${1:-} == --package ]]; then
   target/release/formframe path --help
-  file "$out/worker-metal" "$out/ff-path" target/release/formframe | grep -c arm64 | grep -qx 3
+  file "$out/travel.dylib" "$out/worker-metal" "$out/ff-path" target/release/formframe | grep -c arm64 | grep -qx 4
   exit 0
 fi
 bash "$out/setup-mac.sh"

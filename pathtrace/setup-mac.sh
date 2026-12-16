@@ -9,7 +9,7 @@ command -v brew >/dev/null || { echo 'Install Homebrew first (https://brew.sh).'
 brew install ffmpeg python@3.12
 "$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
 py=.venv/bin/python3
-"$py" -m pip install --only-binary=:all: numpy opencv-python opencolorio
+"$py" -m pip install --only-binary=:all: numpy opencv-python==4.10.0.84 opencolorio
 "$py" setup_video.py --agx
 # Homebrew's CPU-only build lacks the optional Metal device.
 oidn=oidn-2.5.1.arm64.macos
@@ -30,5 +30,6 @@ if mode not in ('cpu', 'metal', 'off'):
 with filter_rgb(Path('runtime/oidn-2.5.1.arm64.macos/lib').resolve(), mode, 64, 64) as apply:
     assert np.isfinite(apply(np.full((64, 64, 3), .5, np.float32))).all()
 PY
+"$py" test_temporal.py --native
 "$py" smoke.py
 echo 'Metal checks passed.'
