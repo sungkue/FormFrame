@@ -1,4 +1,4 @@
-"""Three-frame display filter for static scenes. Never reproject a filtered image."""
+"""Static-scene display filters. Neither pass feeds its own output back into history."""
 import cv2
 import numpy as np
 
@@ -123,3 +123,61 @@ def sample_view(image, transform, width, height):
     hi = cv2.warpPerspective(image, transform, (2*width, 2*height),
                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
     return cv2.resize(hi, (width, height), interpolation=cv2.INTER_AREA)
+
+
+def travel_writer(write, library):
+    """Stream each distinct pose once. Hold repeats belong to the output only."""
+    import ctypes as C
+    from collections import deque
+
+    class View(C.Structure):
+        _fields_ = [('rgb', C.c_void_p), ('depth', C.c_void_p), ('matrix', C.c_float * 12)]
+
+    kernel = C.CDLL(str(library)).travel_v1
+    kernel.argtypes = [C.POINTER(View), C.c_int, C.c_int, C.c_int, C.c_int, C.c_void_p]
+    kernel.restype = None
+    window = deque()
+    center = 0
+
+    def emit():
+        nonlocal center
+        pixels, pos, matrix, _, copies = window[center]
+        h, w = pixels.shape[:2]
+        inverse = np.linalg.inv(matrix)
+        views = (View * len(window))()
+        for i, (rgb, origin, view, depth, _) in enumerate(window):
+            transform = view @ inverse
+            if transform[2] @ [(w-1)*.5, (h-1)*.5, 1.] <= 0:
+                continue  # zero matrix stops traversal on this side
+            views[i].rgb = rgb.ctypes.data
+            views[i].depth = depth.ctypes.data
+            views[i].matrix[:] = np.column_stack((transform, view @ (pos-origin))).ravel()
+        result = np.empty_like(pixels)
+        kernel(views, len(window), center, w, h, result.ctypes.data)
+        write(result, copies)
+        if center == 5:
+            window.popleft()
+        else:
+            center += 1
+
+    def push(pixels=None, pose=None, copies=0):
+        nonlocal center
+        if pose is None or pose[3] is None:
+            while center < len(window):
+                emit()
+            window.clear()
+            center = 0
+            if pixels is not None:
+                write(pixels, copies)
+            return
+        depth = pose[3]
+        if (pixels.dtype != np.uint8 or pixels.shape != (*depth.shape, 3)
+                or depth.ndim != 2 or depth.dtype != np.float32
+                or not pixels.flags.c_contiguous or not depth.flags.c_contiguous
+                or (window and pixels.shape != window[0][0].shape)):
+            raise ValueError('Expected matching contiguous RGB8 and float32 depth planes')
+        window.append((pixels, *pose[1:], copies))
+        if len(window) - center == 6:
+            emit()
+
+    return push

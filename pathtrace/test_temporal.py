@@ -56,3 +56,43 @@ for field, value in [(0, .001), (5, 1.), (6, 45.)]:
     altered[-1, field] = value
     assert rotation_view(altered, w, h) is None
 print('Temporal alignment, visibility, shared rotation and fallback checks passed')
+
+# Optional native pass. Run after build-optix.cmd, no GPU needed.
+from pathlib import Path
+from temporal import travel_writer
+
+library = Path(__file__).with_name('travel.dll')
+if library.exists():
+    def render(values, depths=None, holds=None):
+        result = []
+        writer = travel_writer(lambda image, n: result.extend([image]*n), library)
+        for i, value in enumerate(values):
+            pixels = np.full((h, w, 3), value, np.uint8)
+            writer(pixels, frame(color, depth=z if depths is None else depths[i]),
+                   1 if holds is None else holds[i])
+        writer()
+        return np.stack(result)
+
+    for length in (1, 6, 11, 12):
+        values = np.arange(length) * 8
+        result = render(values)
+        assert np.array_equal(result[:, 0, 0, 0], values)
+        assert len(result) == length
+    assert np.array_equal(render([100, 115], holds=[2, 1])[:, 0, 0, 0], [100, 100, 115])
+    assert render([100, 115])[0, 8, 8, 0] == 107
+    assert render([100, 130, 110])[0, 8, 8, 0] == 100
+    assert render([100, 100, 110], [z, z*.5, z])[0, 8, 8, 0] == 100
+    assert render([100, 110, 115], [z, None, z])[0, 8, 8, 0] == 100
+    assert render([100]*6+[115])[0, 8, 8, 0] == 100
+    assert render([115]+[100]*6)[-1, 8, 8, 0] == 100
+
+    # A one-pixel camera translation must line up the impulse exactly.
+    images = []
+    writer = travel_writer(lambda pixels, _: images.append(pixels), library)
+    for shift in (0, 1):
+        pixels = np.full((h, w, 3), 100, np.uint8)
+        pixels[:, 30-shift] = 115
+        writer(pixels, frame(color, x=2*shift/h, depth=z), 1)
+    writer()
+    assert images[0][8, 30, 0] == images[1][8, 29, 0] == 115
+    print('Travel window, holds, stops, missing depth and translation passed')
