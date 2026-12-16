@@ -2,6 +2,16 @@
 import numpy as np
 
 
+def night_sky():
+    """Moonless blue sky with a brighter horizon, linear BGR."""
+    h = 512
+    y = np.cos((np.arange(h // 2) + .5) * np.pi / h)
+    env = np.empty((h, 2*h, 3), np.float32)
+    env[:h // 2] = (.27 + 1.65 * np.exp(-5*y))[:, None, None] * [.11, .047, .015]
+    env[h // 2:] = [.002, .001, .0004]
+    return env
+
+
 def daylight():
     """Return a linear BGR lat-long map, Y up, sun from upper left at 38 degrees."""
     h = 512
@@ -47,6 +57,9 @@ def daylight():
 
 
 if __name__ == '__main__':
+    n = night_sky()
+    assert n.shape == (512, 1024, 3) and n.dtype == np.float32
+    assert 0 < n[0, 0, 2] < n[0, 0, 0] < n[255, 0, 0] < 1
     a = daylight()
     assert a.shape == (512, 1024, 3) and a.dtype == np.float32
     assert np.isfinite(a).all() and a.min() > 0

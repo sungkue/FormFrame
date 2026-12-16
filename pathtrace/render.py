@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from prepare import setup,auto_keys,scene_bounds,outdoor_air
 from exr import write
+from publish import publish
 
 def run():
  a=argparse.ArgumentParser(description=__doc__)
@@ -27,9 +28,10 @@ def run():
  modes=['metal' if metal else 'cuda','cpu','off']
  a.add_argument('--denoise',choices=modes,help='PNG/MP4 only')
  a.add_argument('--fps',type=float,default=24,help='playback rate of selected frames')
- a.add_argument('--ev',type=float,default=1.25,help='video exposure in stops')
+ a.add_argument('--ev',type=float,help='fixed exposure in stops (photoreal default: auto)')
  a.add_argument('--inspect',action='store_true')
  args=a.parse_args()
+ args.auto_exposure=False
  if args.denoise is None:
   args.denoise='cpu' if metal else 'cuda'
   if args.photoreal:args.denoise=os.getenv('FORMFRAME_PT_DENOISE',args.denoise)
@@ -44,6 +46,16 @@ def run():
  dest=None
  if args.photoreal:
   if args.environment or args.output:a.error('photoreal expects only a shot file')
+  lighting=job.pop('lighting','auto')
+  if lighting not in ('auto','night'):a.error('photoreal lighting expects auto or night')
+  args.night=lighting=='night'
+  if 'ev' in job:
+   ev=job.pop('ev')
+   if type(ev) not in (float,int) or not np.isfinite(ev):a.error('ev must be a finite number')
+   if args.ev is None:args.ev=ev
+  auto_ev=job.pop('auto_exposure',True)
+  if type(auto_ev) is not bool:a.error('auto_exposure must be true or false')
+  args.auto_exposure=auto_ev and args.ev is None
   if job.get('auto') is True:del job['auto']
   near=job.get('camera',{}).pop('near_clip',0)
   if not np.isfinite(near) or near<0:a.error('invalid camera near_clip')
@@ -79,28 +91,43 @@ def run():
    actor['model']=str((base/actor['model']).resolve())
  elif not args.environment or not args.output or args.dry_run:
   a.error('expected job environment output')
+ if args.ev is None:args.ev=1.25
  if min(args.width,args.height,args.spp,args.depth,args.count,args.step)<1 or args.first<0:
   a.error('invalid size or frame range')
  if args.video and ((not getattr(args,'still',False) and (args.width%2 or args.height%2)) or not np.isfinite(args.fps) or args.fps<=0 or (args.photoreal and not 1<=args.fps<=240) or not np.isfinite(args.ev)):
   a.error('video requires even dimensions, fps 1..240 and finite EV')
  out=args.output
  if not args.dry_run:out.mkdir(parents=True,exist_ok=False)
- with tempfile.TemporaryDirectory(dir=None if args.dry_run else out) as tmp:
+ scratch=out
+ if args.photoreal:
+  from workspace import scratch_dir, export_scene
+  scratch=args.scratch=scratch_dir()
+ with tempfile.TemporaryDirectory(dir=scratch) as tmp:
   tmp=Path(tmp)
   env=os.environ.copy()
-  for name in ('FORMFRAME_PT_HAZE','FORMFRAME_PT_PHOTO','FORMFRAME_PT_NEAR'):env.pop(name,None)
+  for name in ('FORMFRAME_PT_HAZE','FORMFRAME_PT_PHOTO','FORMFRAME_PT_NEAR','FORMFRAME_PT_NIGHT'):env.pop(name,None)
   source=args.job
   if args.photoreal:
    env.update(FORMFRAME_PT_PHOTO='1',FORMFRAME_PT_NEAR=str(near))
+   if lighting=='night':env['FORMFRAME_PT_NIGHT']='1'
    source=tmp/'shot.json'
    source.write_text(json.dumps(job),encoding='utf8')
-  subprocess.run([exporter,source,tmp/'scene'],check=True,env=env)
+   before=time.perf_counter()
+   args.scene_cache=export_scene(exporter,source,tmp/'scene',job,env)
+   args.export_s=time.perf_counter()-before
+  else:
+   subprocess.run([exporter,source,tmp/'scene'],check=True,env=env)
   if args.photoreal:
    bounds=scene_bounds(tmp/'scene')
+   frame_automatically=not keys and not job.get('camera')
+   if frame_automatically:
+    from prepare import auto_camera
+    job['camera']=auto_camera(tmp/'scene',bounds,args.width,args.height,args.night)
    keys=job['camera_keys']=auto_keys(dict(job,width=args.width,height=args.height),tmp/'scene',args.first,args.count,bounds)
+   if frame_automatically:args.auto_camera=keys[0]
    args.medium=outdoor_air(bounds,keys)
    if args.medium:env['FORMFRAME_PT_HAZE']='1'
-   args.lighting='HDR' if args.environment else 'daylight' if args.medium else 'studio'
+   args.lighting='HDR' if args.environment else 'night' if lighting=='night' else 'daylight' if args.medium else 'studio'
   if not keys:
    keys=[dict(job['camera'],frame=0)]
    job['camera_keys']=keys
@@ -112,7 +139,7 @@ def run():
   if args.dry_run:
    print(json.dumps(dict(photoreal=True,frames=args.count,settings=vars(args)),default=str))
    return 0
-  setup(args.environment,tmp/'sky',job,tmp/'cams',args.first,args.count,args.step,outdoor=args.photoreal and bool(args.medium))
+  setup(args.environment,tmp/'sky',job,tmp/'cams',args.first,args.count,args.step,outdoor=args.photoreal and bool(args.medium),night=args.photoreal and lighting=='night')
   # Match the exact eight float32 camera fields even with an older worker.
   poses=np.fromfile(tmp/'cams',dtype='V32',offset=4)
   env.pop('FORMFRAME_PT_HOLD',None)
@@ -146,7 +173,7 @@ def run():
    def save(rgb,index):
     frame=args.first+index*args.step
     write(tmp/'frame.exr',args.width,args.height,rgb)
-    (tmp/'frame.exr').rename(out/f'{frame:04}.exr')
+    publish(tmp/'frame.exr',out/f'{frame:04}.exr')
    done=0
    with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=env) as proc:
     try:
@@ -190,7 +217,7 @@ def run():
   film=out/('film.png' if args.still else 'film.mp4')
   if dest:
    dest.parent.mkdir(parents=True,exist_ok=True)
-   film.rename(dest)
+   publish(film,dest)
   report['output']=str(dest or film)
  print(json.dumps(report,default=str))
  return 0

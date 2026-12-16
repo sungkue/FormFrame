@@ -4,6 +4,45 @@ AI agents should [check hardware and prepare the runtime](../docs/GUIDE.md#photo
 
 Static scene path integrator with Rust GLB ingestion, CUDA shading and OptiX traversal. Builds separately from the normal preview pipeline. This release targets Windows x64 and RTX 4070 (Ada). It needs a compatible NVIDIA driver, Python 3, numpy and opencv-python. It does not call Blender. The comparison harness separately uses bpy 4.5.3.
 
+## One-shot workflow
+
+Save `{"model":"scene.glb"}` in shot.json. For night use
+`{"model":"scene.glb","lighting":"night"}`. Use metre units and +Y up.
+
+    formframe path --runtime
+    formframe shot shot.json --photoreal on --dry-run
+    formframe shot shot.json --photoreal on
+
+The first command reports the CLI and checks the package files. It does not test
+the GPU. An explicit FORMFRAME_PATH_DIR must be valid. Otherwise the CLI checks
+its adjacent package, then the build checkout for local Core and Pro binaries.
+The last command reports the image or movie path. Read settings in timelog.json.
+
+- **Framing.** Without camera instructions, the renderer scores views around
+  groups of detailed, textured or luminous surfaces. It tests lines of sight
+  against scene triangles and checks foreground coverage. See `auto_camera`.
+  Thin obstructions and the intended subject can still be missed. Specify
+  `camera` or `camera_keys` for exact composition.
+- **Lighting.** The default is daylight outdoors or studio lighting. An adjacent
+  env.hdr supplies the environment. At night, name emitting surfaces e.g.
+  `warm_light`, `fluor_light`, `streetlight`, `lit_window`, `signal_red`,
+  `backlight` or `LED`. Use separate housing materials. An explicit glTF
+  emissive factor including zero is respected.
+- **Materials.** Names such as `oak`, `wet_concrete`, `brushed_steel`,
+  `ceramic` and `rubber` fill missing PBR values. Textures, authored factors
+  and `path_materials` overrides take precedence. Names alone do not supply
+  texture detail or geometry.
+- **Exposure.** The first frame's linear luminance sets one exposure for the
+  shot. See `exposure_meter`. Set `"ev":1.25` for a fixed value, or
+  `"auto_exposure":false` for the original default. Linear EXRs stay ungraded.
+- **Storage.** Windows prefers a writable SSD with free space. Other systems
+  use the user cache. FORMFRAME_PT_SCRATCH selects a local directory.
+  Final files still go to the requested volume. Embedded GLBs reuse the
+  exported scene across dry runs, views and resolutions. Changes to inputs,
+  material rules, night mode or exporter invalidate it. External references
+  bypass caching. Set FORMFRAME_PT_CACHE_MB to change the default 4096 MiB
+  limit or 0 to disable reuse. Check `scratch`, `scene_cache` and `export_s`.
+
 ## Apple Silicon preview
 
 For a release archive containing pathtrace/worker-metal, unpack the whole archive on Apple Silicon with macOS 14+ and Homebrew. Run setup once from the extracted folder. It installs FFmpeg and Python via Homebrew, downloads Python wheels, hash-checked Open Image Denoise (OIDN) and AgX data, then checks the GPU. Keep the folder together.
@@ -67,7 +106,7 @@ The default uses an exact 24-bit inverse CDF table per HDR environment (64 MiB a
 
 ## Run
 
-Place the pathtrace directory, with render.py, prepare.py, exr.py, ff-path.exe, worker.exe, device.ptx and travel.dll, beside formframe.exe or set FORMFRAME_PATH_DIR to that directory. Use a fresh output directory.
+Keep the complete pathtrace package beside formframe.exe or set FORMFRAME_PATH_DIR to that directory. Include the Python modules (including workspace.py and publish.py), ff-path.exe, worker.exe, device.ptx, travel.dll and the runtime dependencies. Verify the selected paths with `formframe path --runtime`. Use a fresh output directory.
 
     formframe path --inspect job.json
     formframe path job.json environment.hdr frames --width 960 --height 540 --count 1 --spp 128 --depth 12
