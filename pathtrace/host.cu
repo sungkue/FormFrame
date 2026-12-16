@@ -374,7 +374,16 @@ int main(int argc,char** argv) try {
     const char *first=std::getenv("FORMFRAME_PT_FIRST"), *step=std::getenv("FORMFRAME_PT_STEP");
     unsigned startFrame=first?number<unsigned>(first):0u, stride=step?number<unsigned>(step):1u;
     std::future<void> writer;
+    const bool hold=std::getenv("FORMFRAME_PT_HOLD")!=nullptr;
+    auto publish=[&](size_t i){
+        if(writer.valid()){ writer.get(); printf("ready=%zu\n",i); fflush(stdout); }
+    };
     for(size_t i=0;i<cameras.size();i++){
+        if(hold && i && std::memcmp(&cameras[i],&cameras[i-1],sizeof(Camera))==0){
+            publish(i-1);
+            printf("hold=%zu\n",i); fflush(stdout);
+            continue;
+        }
         auto frame=Clock::now();
         p.camera=cameras[i];
         p.seed=int(unsigned(seed)+startFrame+unsigned(i)*stride);
@@ -386,7 +395,7 @@ int main(int argc,char** argv) try {
         }
         // The previous frame can write during tracing but must release the pinned
         // buffer before this frame takes it. Propagate any I/O error on get().
-        if(writer.valid()){ writer.get(); printf("ready=%zu\n",i-1); fflush(stdout); }
+        publish(i-1);
         check(cudaMemcpy(cpu,p.pixels,size,cudaMemcpyDeviceToHost));
         double trace=seconds(frame);
         char filename[32];
@@ -400,8 +409,7 @@ int main(int argc,char** argv) try {
         printf("frame=%zu render_readback_s=%.6f frame_s=%.6f\n",i,trace,seconds(frame));
         fflush(stdout);
     }
-    writer.get();
-    printf("ready=%zu\n",cameras.size()-1); fflush(stdout);
+    publish(cameras.size()-1);
     check(cudaFreeHost(cpu));
     check(optixPipelineDestroy(pipeline));
     check(optixDeviceContextDestroy(ctx));

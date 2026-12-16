@@ -9,16 +9,19 @@ import contextlib
 with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
 
  sp.run([sys.executable,here/'furnace.py'],check=True)
- def frame(extra=(),guide=False,search=False,emitter=False,seed=42,count=1,spp=256):
+ def frame(extra=(),guide=False,search=False,emitter=False,seed=42,count=1,spp=256,holds=()):
   env=dict(os.environ)
   for key in ('FORMFRAME_PT_GUIDE_CELL','FORMFRAME_PT_FIRST','FORMFRAME_PT_STEP','FORMFRAME_PT_NEAR','FORMFRAME_PT_HAZE'):env.pop(key,None)
   env.pop('FORMFRAME_PT_SKY_SEARCH',None)
+  env.pop('FORMFRAME_PT_HOLD',None)
+  if holds:env['FORMFRAME_PT_HOLD']='1'
   if search:env['FORMFRAME_PT_SKY_SEARCH']='1'
   if guide:env['FORMFRAME_PT_GUIDE_CELL']='1.0'
   proc=sp.run([*(bin_dir/f for f in worker),'scene.fft','sky.bin','cameras.bin','output','96','64',str(spp),'12',str(seed),*map(str,extra)],stdout=sp.PIPE,text=True,env=env,check=True)
   assert ('sky_lookup=binary' if search else 'sky_lookup=inverse24') in proc.stdout
   assert ('emitters=active' if emitter else 'emitters=none') in proc.stdout
-  assert [line for line in proc.stdout.splitlines() if line.startswith('ready=')]==[f'ready={i}' for i in range(count)]
+  events=[line for line in proc.stdout.splitlines() if line.startswith(('ready=','hold='))]
+  assert events==[f'hold={i}' if i in holds else f'ready={i}' for i in range(count)],events
   rgb=np.fromfile('output/0000.raw','<f4').reshape(64,96,3)
   assert np.isfinite(rgb).all() and (rgb>=0).all()
   return rgb
@@ -31,6 +34,18 @@ with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
  cams.write_bytes(single)
  for i,raw in enumerate(sequence):
   assert raw==frame(seed=42+i,spp=49).tobytes(),f'frame {i} changed during streaming'
+ # A hold must not shift later seeds, reuse a returning pose or leave a pending writer.
+ a0=single[4:]
+ b0=a0[:-4]+struct.pack('<f',.01)
+ cams.write_bytes(struct.pack('<I',6)+a0*2+b0*2+a0*2)
+ frame(count=6,spp=49)
+ reference=[P(f'output/{i:04}.raw').read_bytes() for i in range(6)]
+ for path in P('output').glob('*.raw'):path.unlink()
+ frame(count=6,spp=49,holds=(1,3,5))
+ for i,raw in enumerate(reference):
+  path=P(f'output/{i:04}.raw')
+  assert not path.exists() if i%2 else path.read_bytes()==raw
+ cams.write_bytes(single)
  # Compare both sRGB branches with the equivalent linear material.
  scene=P('scene.fft')
  original=scene.read_bytes()

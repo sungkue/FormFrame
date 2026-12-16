@@ -22,6 +22,7 @@ def run():
  a.add_argument('--medium',nargs=10,type=float,metavar=('density','R','G','B','xmin','ymin','zmin','xmax','ymax','zmax'))
  a.add_argument('--guide-cell',type=float,help='opt-in world-space pilot grid width')
  a.add_argument('--sky-search',action='store_true',help='use exact binary search and save 64 MiB VRAM')
+ a.add_argument('--independent-frames',action='store_true',help='resample identical consecutive cameras')
  a.add_argument('--video',action='store_true',help='also stream film.mp4 with AgX, OIDN and FFmpeg')
  modes=['metal' if metal else 'cuda','cpu','off']
  a.add_argument('--denoise',choices=modes,help='PNG/MP4 only')
@@ -112,6 +113,10 @@ def run():
    print(json.dumps(dict(photoreal=True,frames=args.count,settings=vars(args)),default=str))
    return 0
   setup(args.environment,tmp/'sky',job,tmp/'cams',args.first,args.count,args.step,outdoor=args.photoreal and bool(args.medium))
+  # Match the exact eight float32 camera fields even with an older worker.
+  poses=np.fromfile(tmp/'cams',dtype='V32',offset=4)
+  env.pop('FORMFRAME_PT_HOLD',None)
+  if not args.independent_frames:env['FORMFRAME_PT_HOLD']='1'
   prep=time.perf_counter()-start
   controls=[args.width,args.height,args.spp,args.depth,args.seed,args.glass,args.ior,*(args.medium or [0,1,1,1,-1,-1,-1,1,1,1])]
   cmd=[*worker,tmp/'scene',tmp/'sky',tmp/'cams',tmp,*map(str,controls)]
@@ -130,17 +135,22 @@ def run():
      for line in proc.stdout:
       log.write(line)
       log.flush()
-      match=re.fullmatch(r'ready=(\d+)',line.strip())
+      match=re.fullmatch(r'(ready|hold)=(\d+)',line.strip())
       if not match:continue
-      if int(match[1])!=done or done>=args.count:raise RuntimeError('out-of-order frame')
+      if int(match[2])!=done or done>=args.count:raise RuntimeError('out-of-order frame')
       raw=tmp/f'{done:04}.raw'
-      rgb=np.fromfile(raw,dtype='<f4').reshape(args.height,args.width,3)
-      if not np.isfinite(rgb).all() or np.any(rgb<0):raise ValueError(f'Invalid radiance in {done}')
+      held=not args.independent_frames and done>0 and poses[done]==poses[done-1]
+      if match[1]=='hold':
+       if not held:raise RuntimeError('Unexpected camera hold')
+      else:
+       if not held:
+        rgb=np.fromfile(raw,dtype='<f4').reshape(args.height,args.width,3)
+        if not np.isfinite(rgb).all() or np.any(rgb<0):raise ValueError(f'Invalid radiance in {done}')
+       raw.unlink()
       frame=args.first+done*args.step
       write(tmp/'frame.exr',args.width,args.height,rgb)
       (tmp/'frame.exr').rename(out/f'{frame:04}.exr')
-      raw.unlink()
-      if emit:emit(rgb)
+      if emit:emit(None if held else rgb)
       done+=1
     except BaseException:
      proc.kill()

@@ -42,6 +42,8 @@ The experimental Windows path renderer writes linear float EXRs to a new directo
 
 The movie defaults to --fps 24 --ev 1.25 --denoise cuda. Select cpu or off explicitly if needed. A different backend can change the displayed pixels. Width and height must be even for the MP4. --first and --step select source frames, and --fps plays the selected sequence at that rate. No frame interpolation. The raw EXRs are always preserved.
 
+Consecutive selected frames with identical float32 camera position, target, FOV and roll reuse the first EXR pixels and display result by default. There is no temporal blending. A changed camera, including a return after motion, uses its original frame seed. Use --independent-frames for separate noise samples. Update render.py and movie.py together. Older workers still trace every frame, so rebuild the OptiX or Metal worker to skip duplicate GPU work. Check gpu.log for hold= events. Lossy MP4 compression may introduce small differences.
+
 On a fresh Windows x64 machine, use Python 3.11, a compatible NVIDIA driver, and FFmpeg with libx264 on PATH. The EXR-only path needs numpy and opencv-python. For the tested video dependencies, run the following from the package directory in a dedicated Python environment. The bpy wheel supplies OIDN 2.3.3 and the AgX configuration only. No Blender application, bpy import or Cycles render is used.
 
     python -m pip install numpy opencv-python opencolorio==2.6.0 bpy==4.5.3
