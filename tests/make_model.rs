@@ -962,9 +962,12 @@ fn fifty_part_yi_sunsin_builds_under_one_second_in_release() {
         json_quote(&glb.to_string_lossy())
     );
 
-    // Measure via warm persistent daemon (true engine modeling time without OS process spawn overhead)
-    // AND standalone CLI!
-    let daemon = common::TestDaemon::start(None);
+    // This job builds a GLB only. Keep GPU and video encoder warm-up out of its timed CPU work.
+    let daemon = common::TestDaemon::configured(
+        None,
+        None,
+        &[("FORMFRAME_RENDERER", std::ffi::OsStr::new("cpu"))],
+    );
     let t0 = Instant::now();
     let out = daemon.submit(&job, None);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

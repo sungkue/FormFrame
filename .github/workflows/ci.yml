@@ -57,7 +57,8 @@ jobs:
 
       - name: Run unit and integration test suites
         shell: pwsh
-        run: cargo test --offline --release --no-fail-fast -- --test-threads=4
+        # The model build budgets measure wall time. Each test can still run parallel engine jobs.
+        run: cargo test --offline --release --no-fail-fast -- --test-threads=1
 
       - name: Verify self-contained examples (dry-run & quickstart)
         shell: pwsh
