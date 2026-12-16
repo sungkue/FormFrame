@@ -569,7 +569,7 @@
                 "$ref": "#/$defs/bounds_clamp"
               },
               "contact_role": {"type":"string","enum":["auto","ignore","obstacle"],"description":"Cinematic contact role. Ignore background or deliberately overlapping actors. Obstacle forces static bounds."},
-              "seat": {"type":"object","required":["on"],"additionalProperties":false,"description":"Sit at the named seat's top centre. Use point for the world seat surface of a chair with a backrest. Times are actor seconds.","properties":{"on":{"type":"string"},"point":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},"from_s":{"type":"number","minimum":0},"until_s":{"type":"number","minimum":0},"blend_s":{"type":"number","exclusiveMinimum":0}}},
+              "seat": {"type":"object","required":["on"],"additionalProperties":false,"description":"Sit at the named seat's top centre. Use point for the world seat surface of a chair with a backrest. Times are actor seconds.","properties":{"on":{"description":"Actor label of the seat.","type":"string"},"point":{"description":"Seat surface position in world coordinates.","type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},"from_s":{"description":"Actor time in seconds when sitting starts.","type":"number","minimum":0},"until_s":{"description":"Actor time in seconds when sitting ends.","type":"number","minimum":0},"blend_s":{"description":"Time in seconds to blend into and out of the seat.","type":"number","exclusiveMinimum":0}}},
               "stage": {
                 "title": "Place actor relative to another actor",
                 "$ref": "#/$defs/shot_stage"
@@ -12245,7 +12245,7 @@
         },
         "vfx_combustion": {"$ref":"#/$defs/vfx_combustion","description":"3D fire and smoke with depth clipping and spill (GPU, PBR, rgb pass, one volume)."},
         "vfx_fluid_2d": {
-          "description": "Moving ground fog and smoke (tool template ground_mist, volumetric=true) or 2D ink on the XZ plane at floor_y.",
+          "description": "Moving ground fog, smoke or 2D ink on the XZ plane at floor_y. For volumetric fog use the ground_mist template with volumetric=true.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/vfx_fluid_2d"
@@ -24108,7 +24108,7 @@
           "type": "number"
         },
         "damp": {
-          "description": "Flow relaxes at this rate per second (default 2.2) toward still air or, with terra_fsi.smoke or terra_fsi.wind, the local horizontal air velocity at floor_y + settle_y. Set physics_link=false for still air or damp=0 to disable drag.",
+          "description": "Flow relaxation rate per second (default 2.2). Flow tends toward still air or, with terra_fsi.smoke or terra_fsi.wind, the local horizontal air velocity at floor_y + settle_y. Set physics_link=false for still air or damp=0 to disable drag.",
           "type": "number",
           "minimum": 0
         },
