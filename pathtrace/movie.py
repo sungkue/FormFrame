@@ -81,7 +81,7 @@ def filter_rgb(directory, mode, w, h):
 
 
 @contextlib.contextmanager
-def movie(args, tmp, cameras=None):
+def movie(args, tmp, cameras=None, rotation=None):
     runtime = Path(__file__).resolve().parent / 'runtime'
     if runtime.is_dir():
         sys.path.insert(0, str(runtime))
@@ -124,7 +124,8 @@ def movie(args, tmp, cameras=None):
     cmd = [ff, '-nostdin', '-loglevel','error','-f','rawvideo','-pix_fmt','rgb24',
            '-s',f'{args.width}x{args.height}','-r',str(args.fps),'-i','-',
            *(['-frames:v','1','-update','1'] if still else ['-c:v','libx264','-crf','16','-threads','5','-pix_fmt','yuv420p']),str(target)]
-    with filter_rgb(lib, args.denoise, args.width, args.height) as denoise:
+    size = rotation[1:] if rotation else (args.width, args.height)
+    with filter_rgb(lib, args.denoise, *size) as denoise:
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as enc:
             if cameras is not None:
                 from temporal import projection, stabilize
@@ -161,7 +162,39 @@ def movie(args, tmp, cameras=None):
                     output(stabilize(current, previous, following), copies)
                 previous, current, copies = current, following, 1
 
-            yield emit
+            if rotation:
+                import cv2
+                from temporal import sample_view
+                view_matrix = projection(rotation[0].astype(float), *size)
+                filtered = last_image = None
+
+                def emit_rotation(raw, index):
+                    nonlocal filtered, last_image
+                    if raw is None:
+                        output(last_image, 1)
+                        return
+                    if filtered is None:
+                        # Prefilter once in the 2x sensor plane, before AgX.
+                        # A mild power curve keeps thin lights from blooming
+                        # as in linear RGB or dimming as in display RGB.
+                        x = cv2.pow(np.maximum(denoise(raw), 0.), .7)
+                        cv2.GaussianBlur(x, (5, 5), .7, dst=x)
+                        cv2.pow(x, 1/.7, dst=x)
+                        x *= gain
+                        processor.applyRGB(x)
+                        if not np.isfinite(x).all():
+                            raise ValueError('Non-finite display frame')
+                        filtered = np.clip(x, 0., 1., out=x)
+                    transform = view_matrix @ np.linalg.inv(projection(cameras[index], args.width, args.height))
+                    image = cv2.warpPerspective(filtered, transform, (args.width, args.height),
+                                                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+                    last_image = image
+                    output(image, 1)
+                    return sample_view(raw, transform, args.width, args.height)
+
+                yield emit_rotation
+            else:
+                yield emit
             if current is not None:
                 if cameras is not None:
                     current = stabilize(current, previous, None)

@@ -80,3 +80,46 @@ def stabilize(current, prev, following):
         valid = cv2.inRange(warped, (-limit,)*3, (limit,)*3)
         cv2.accumulate(warped, correction, mask=valid)
     return cv2.addWeighted(rgb, 1., correction, 1/3, 0.)
+
+def rotation_view(cameras, width, height):
+    """Fit one supersampled pinhole image to a bounded fixed-eye pan."""
+    if len(cameras) < 16 or np.any(cameras[:, :3] != cameras[0, :3]):
+        return None
+    # Use the original path for zooms, very large frames and short/held shots.
+    if not 1 <= cameras[0, 6] <= 120 or np.any(cameras[:, 6] != cameras[0, 6]):
+        return None
+    if width*height > 1048576 or max(width, height) >= 16384:
+        return None
+    views = np.unique(cameras, axis=0)
+    if len(views) < 16:
+        return None
+    center = cameras[len(cameras)//2].copy()
+    focal = height / np.tan(np.deg2rad(center[6])*.5)
+    # Project image boundaries, not pixel centers. A positive denominator
+    # at all four corners guarantees a finite mapping over the entire view.
+    basis = projection(center, 2*width, 2*height)
+    basis[:2] -= np.array([[width-.5], [height-.5]]) * basis[2]
+    corners = np.array([[0, width, width, 0], [0, 0, height, height], [1, 1, 1, 1]], float)
+    corners[:2] -= .5
+    extent = np.zeros(2)
+    for view in views:
+        rays = basis @ np.linalg.inv(projection(view, width, height)) @ corners
+        if rays[2].min() < .5 or rays[2].max() > 2:
+            return None
+        extent = np.maximum(extent, np.max(np.abs(rays[:2]/rays[2]), axis=1))
+    w, h = (int(np.ceil(v+3))*2 for v in extent)
+    # Limit worker and OIDN allocations and never trace more than half
+    # the independent pixel budget. Keep the ordinary path for wide sweeps.
+    if max(w, h) >= 32767 or w*h > min(4194304, len(views)*width*height//2):
+        return None
+    center[6] = np.degrees(2*np.arctan(h/(2*focal)))
+    center = center.astype('<f4')
+    return center, w, h
+
+
+def sample_view(image, transform, width, height):
+    # Each group of four subpixel samples integrates one linear EXR pixel.
+    transform = transform @ np.array([[.5, 0., -.25], [0., .5, -.25], [0., 0., 1.]])
+    hi = cv2.warpPerspective(image, transform, (2*width, 2*height),
+                             flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    return cv2.resize(hi, (width, height), interpolation=cv2.INTER_AREA)

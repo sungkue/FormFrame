@@ -22,7 +22,7 @@ def run():
  a.add_argument('--medium',nargs=10,type=float,metavar=('density','R','G','B','xmin','ymin','zmin','xmax','ymax','zmax'))
  a.add_argument('--guide-cell',type=float,help='opt-in world-space pilot grid width')
  a.add_argument('--sky-search',action='store_true',help='use exact binary search and save 64 MiB VRAM')
- a.add_argument('--independent-frames',action='store_true',help='disable camera hold reuse and temporal filtering')
+ a.add_argument('--independent-frames',action='store_true',help='disable shared views, camera hold reuse and temporal filtering')
  a.add_argument('--video',action='store_true',help='also stream film.mp4 with AgX, OIDN and FFmpeg')
  modes=['metal' if metal else 'cuda','cpu','off']
  a.add_argument('--denoise',choices=modes,help='PNG/MP4 only')
@@ -119,21 +119,34 @@ def run():
   if not args.independent_frames:env['FORMFRAME_PT_HOLD']='1'
   prep=time.perf_counter()-start
   controls=[args.width,args.height,args.spp,args.depth,args.seed,args.glass,args.ior,*(args.medium or [0,1,1,1,-1,-1,-1,1,1,1])]
-  cmd=[*worker,tmp/'scene',tmp/'sky',tmp/'cams',tmp,*map(str,controls)]
   env.update(FORMFRAME_PT_FIRST=str(args.first),FORMFRAME_PT_STEP=str(args.step))
   env.pop('FORMFRAME_PT_GUIDE_CELL',None)
   if args.guide_cell is not None:env['FORMFRAME_PT_GUIDE_CELL']=str(args.guide_cell)
   if args.sky_search:env['FORMFRAME_PT_SKY_SEARCH']='1'
   env.pop('FORMFRAME_PT_DEPTH',None)
   sink=contextlib.nullcontext()
+  rotation=None
+  width,height=args.width,args.height
   if args.video:
    from movie import movie
    cameras=None
    if not args.independent_frames and args.denoise!='off' and np.any(poses!=poses[0]):
     cameras=poses.view('<f4').reshape(-1,8).astype(float)
     if np.any(cameras[:,:3]!=cameras[0,:3]):env['FORMFRAME_PT_DEPTH']='1'
-   sink=movie(args,tmp,cameras)
+    elif args.guide_cell is None and not float(env.get('FORMFRAME_PT_NEAR',0)):
+     from temporal import rotation_view
+     rotation=rotation_view(cameras,width,height)
+     if rotation:
+      center,width,height=rotation
+      (tmp/'cams').write_bytes((1).to_bytes(4,'little')+center.tobytes())
+      controls[:2]=[width,height]
+   sink=movie(args,tmp,cameras,rotation)
+  cmd=[*worker,tmp/'scene',tmp/'sky',tmp/'cams',tmp,*map(str,controls)]
   with sink as emit, open(out/'gpu.log','w') as log:
+   def save(rgb,index):
+    frame=args.first+index*args.step
+    write(tmp/'frame.exr',args.width,args.height,rgb)
+    (tmp/'frame.exr').rename(out/f'{frame:04}.exr')
    done=0
    with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=env) as proc:
     try:
@@ -149,12 +162,19 @@ def run():
        if not held:raise RuntimeError('Unexpected camera hold')
       else:
        if not held:
-        rgb=np.fromfile(raw,dtype='<f4').reshape(args.height,args.width,3)
+        rgb=np.fromfile(raw,dtype='<f4').reshape(height,width,3)
         if not np.isfinite(rgb).all() or np.any(rgb<0):raise ValueError(f'Invalid radiance in {done}')
        raw.unlink()
-      frame=args.first+done*args.step
-      write(tmp/'frame.exr',args.width,args.height,rgb)
-      (tmp/'frame.exr').rename(out/f'{frame:04}.exr')
+      if rotation:
+       for j in range(args.count):
+        if j and poses[j]==poses[j-1]:
+         emit(None,j)
+        else:
+         frame_rgb=emit(rgb,j)
+        save(frame_rgb,j)
+       done=args.count
+       continue
+      save(rgb,done)
       if emit:emit(None if held else rgb,done)
       done+=1
     except BaseException:
@@ -164,6 +184,7 @@ def run():
    if done!=args.count:raise RuntimeError('Missing frame events. Rebuild worker and PTX together.')
    gpu=time.perf_counter()-start-prep
  report=dict(engine='FormFrame Path',backend='Metal' if metal else 'OptiX',settings=vars(args),prepare_s=prep,worker_s=gpu,total_s=time.perf_counter()-start)
+ if rotation:report['rotation_view']=[width,height]
  (out/'timelog.json').write_text(json.dumps(report,default=str,indent=2))
  if args.photoreal:
   film=out/('film.png' if args.still else 'film.mp4')
