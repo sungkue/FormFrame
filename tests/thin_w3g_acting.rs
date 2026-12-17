@@ -820,3 +820,218 @@ fn take_reports_diagnostic_when_obstacle_clearance_cannot_be_met() {
         .expect("expected obstacle_clearance_unmet diagnostic");
     assert_eq!(diag.get("used").get("obstacle").as_str(), "high_shelf");
 }
+
+#[test]
+fn single_actor_clip_reports_wrist_adjustments_and_preserve_hands_locks_pose() {
+    let dir = scene("w3g_preserve_hands");
+    let insp = run_cli_checked(
+        dir.path(),
+        None,
+        r#"{"op":"inspect","model":"human.glb","compact":true}"#,
+    );
+    let res = insp.get("result");
+    let r_hand_name = res
+        .get("key_bones")
+        .get("hand.R")
+        .get("name")
+        .as_str()
+        .to_owned();
+    let r_upper_name = res
+        .get("limb_axes")
+        .get("upper_arm.R")
+        .get("bone")
+        .as_str()
+        .to_owned();
+    // Create a clip whose right arm intentionally folds toward the torso so character_contacts reacts.
+    run_cli_checked(
+        dir.path(),
+        None,
+        &format!(
+            r#"{{"op":"clip-edit","model":"human.glb","keyposes":[{{"frame":0,"bone_rot_deg":{{}}}},{{"frame":12,"bone_rot_deg":{{"{r_upper_name}":[90,90,90],"{r_hand_name}":[120,110,0]}}}}],"clip":"BentArm","output":"bent.glb"}}"#
+        ),
+    );
+    let actor = r#"{"label":"A","model":"bent.glb","clip":"BentArm"}"#;
+    shot(
+        dir.path(),
+        "off",
+        &[actor],
+        0.5,
+        r#","character_contacts":false,"state_out":"off_state.json""#,
+    );
+    let on = shot(
+        dir.path(),
+        "on",
+        &[actor],
+        0.5,
+        r#","character_contacts":true,"state_out":"on_state.json""#,
+    );
+    let adj = on
+        .get("result")
+        .get("acting")
+        .get("contacts")
+        .get("wrist_adjustments")
+        .as_arr();
+    let right_adj = adj
+        .iter()
+        .find(|r| r.get("actor").as_str() == "A" && r.get("side").as_str() == "R")
+        .expect("expected right wrist adjustment report");
+    assert!(
+        right_adj.get("max_pos_m").as_f64() > 1e-3 || right_adj.get("max_rot_deg").as_f64() > 0.1,
+        "expected measurable wrist adjustment: {right_adj:?}"
+    );
+    assert!(
+        !right_adj.get("reasons").as_arr().is_empty(),
+        "expected adjustment reasons: {right_adj:?}"
+    );
+
+    let preserved = shot(
+        dir.path(),
+        "preserved",
+        &[actor],
+        0.5,
+        r#","character_contacts":true,"preserve_hands":["R"],"state_out":"preserved_state.json""#,
+    );
+    let p_adj = preserved
+        .get("result")
+        .get("acting")
+        .get("contacts")
+        .get("wrist_adjustments")
+        .as_arr();
+    assert!(
+        !p_adj
+            .iter()
+            .any(|r| r.get("actor").as_str() == "A" && r.get("side").as_str() == "R"),
+        "preserved right hand should report zero adjustment: {p_adj:?}"
+    );
+    let scope = preserved.get("result").get("contact_scope");
+    let p_rows = scope.get("preserved_hands").as_arr();
+    assert!(
+        p_rows.iter().any(|r| {
+            r.get("actor").as_str() == "A"
+                && r.get("reason").as_str() == "preserve_hands"
+                && r.get("sides").as_arr().iter().any(|s| s.as_str() == "R")
+        }),
+        "expected preserved_hands in contact_scope: {scope:?}"
+    );
+
+    let off_state = read(dir.path(), "off_state.json");
+    let pre_state = read(dir.path(), "preserved_state.json");
+    let off_bones = &off_state.get("actors").as_arr()[0].get("bones");
+    let pre_bones = &pre_state.get("actors").as_arr()[0].get("bones");
+    let p_off = off_bones.get(&r_hand_name).as_arr();
+    let p_pre = pre_bones.get(&r_hand_name).as_arr();
+    let diff: f64 = p_off
+        .iter()
+        .zip(p_pre)
+        .map(|(a, b)| (a.as_f64() - b.as_f64()).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        diff < 1e-6,
+        "preserved right hand moved by {diff} m vs character_contacts=false"
+    );
+}
+
+#[test]
+fn contact_scope_reports_disabled_and_ignored_actors_without_failing() {
+    let dir = scene("w3g_contact_scope");
+    // Multi-node set GLB with 3 meshes.
+    {
+        use common::glb::{build_glb, closed_box_data, push_f32, push_u16};
+        let mut bin = Vec::new();
+        let boxes = [
+            ("Sheet_Bottom", [-0.5, 0.50, -0.5], [0.5, 0.80, 0.5]),
+            ("Blanket_Top", [-0.5, 0.72, -0.5], [0.5, 0.86, 0.5]),
+            ("Pillow_Decor", [-0.2, 0.86, -0.2], [0.2, 0.96, 0.2]),
+        ];
+        let mut bvs = Vec::new();
+        let mut accs = Vec::new();
+        let mut meshes = Vec::new();
+        let mut nodes = Vec::new();
+        for (idx, &(name, lo, hi)) in boxes.iter().enumerate() {
+            let (p, n, i, bmin, bmax) = closed_box_data(lo, hi);
+            let pbv = push_f32(&mut bin, &p);
+            let nbv = push_f32(&mut bin, &n);
+            let ibv = push_u16(&mut bin, &i);
+            let base = bvs.len();
+            bvs.extend_from_slice(&[pbv, nbv, ibv]);
+            accs.push(format!(
+                r#"{{"bufferView":{base},"componentType":5126,"count":8,"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}}"#,
+                bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+            ));
+            accs.push(format!(
+                r#"{{"bufferView":{},"componentType":5126,"count":8,"type":"VEC3"}}"#,
+                base + 1
+            ));
+            accs.push(format!(
+                r#"{{"bufferView":{},"componentType":5123,"count":36,"type":"SCALAR"}}"#,
+                base + 2
+            ));
+            meshes.push(format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":{},"NORMAL":{}}},"indices":{}}}]}}"#,
+                base,
+                base + 1,
+                base + 2
+            ));
+            nodes.push(format!(r#"{{"name":"{name}","mesh":{idx}}}"#));
+        }
+        let bv_json: Vec<String> = bvs
+            .iter()
+            .map(|&(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
+            .collect();
+        let doc = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1,2]}}],"nodes":[{}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{}]}}"#,
+            nodes.join(","),
+            bin.len(),
+            bv_json.join(","),
+            accs.join(","),
+            meshes.join(",")
+        );
+        fs::write(dir.path().join("bedding_set.glb"), build_glb(&doc, &bin)).unwrap();
+    }
+
+    let set_actor = r#"{"label":"bedding","model":"bedding_set.glb","contact_role":"ignore"}"#;
+    let off = shot(
+        dir.path(),
+        "scope_off",
+        &[A, set_actor],
+        0.5,
+        r#","character_contacts":false"#,
+    );
+    let scope_off = off.get("result").get("contact_scope");
+    assert_eq!(scope_off.get("status").as_str(), "disabled");
+    assert_eq!(scope_off.get("character_contacts"), &Val::Bool(false));
+    assert!(scope_off.get("checked_pairs").as_arr().is_empty());
+    let unc_off = scope_off.get("unchecked").as_arr();
+    let bed_off = unc_off
+        .iter()
+        .find(|u| u.get("actor").as_str() == "bedding")
+        .expect("missing bedding in unchecked");
+    assert_eq!(bed_off.get("reason").as_str(), "character_contacts=false");
+    assert_eq!(bed_off.get("nodes").as_arr().len(), 3);
+
+    let on = shot(
+        dir.path(),
+        "scope_on",
+        &[A, set_actor],
+        0.5,
+        r#","character_contacts":true"#,
+    );
+    let scope_on = on.get("result").get("contact_scope");
+    assert_eq!(scope_on.get("status").as_str(), "partial");
+    assert_eq!(scope_on.get("character_contacts"), &Val::Bool(true));
+    let bed_on = scope_on
+        .get("unchecked")
+        .as_arr()
+        .iter()
+        .find(|u| u.get("actor").as_str() == "bedding")
+        .expect("missing ignored bedding");
+    assert_eq!(bed_on.get("reason").as_str(), "contact_role=ignore");
+    assert!(
+        bed_on
+            .get("nodes")
+            .as_arr()
+            .iter()
+            .any(|n| n.as_str() == "Blanket_Top")
+    );
+}

@@ -209,6 +209,7 @@ pub(super) fn protect(
     body: &Body,
     pose: &mut [Tr],
     locked: [bool; 2],
+    skip: [bool; 2],
     profile: &super::Profile,
 ) {
     // a quadruped's arms are its front legs
@@ -226,7 +227,10 @@ pub(super) fn protect(
     );
     // only bends an arm that is dead straight: elbows fold back and down
     let fold = -(front + up);
-    for (side, (limb, locked)) in body.arms.iter().zip(locked).enumerate() {
+    for (side, ((limb, locked), skip)) in body.arms.iter().zip(locked).zip(skip).enumerate() {
+        if skip {
+            continue;
+        }
         let Some(ids) = limb.as_ref().and_then(Limb::chain) else {
             continue;
         };
@@ -374,7 +378,7 @@ mod tests {
         let mut p = m.rest.clone();
         crate::kinematics::ik(&m, &mut p, [4, ELBOW, WRIST], V(0.2, 1.18, 0.3), V::Y, true);
         let old = m.world(&p);
-        super::super::elbow::finish(&m, &b, &mut p, &profile, [false; 2]);
+        super::super::elbow::finish(&m, &b, &mut p, &profile, [false; 2], [false; 2]);
         let w = m.world(&p);
         assert!(w[ELBOW].1.1 < old[ELBOW].1.1);
         assert!((w[WRIST].1 - w[ELBOW].1).dot(w[4].decomp().q.rot(profile.flex[0])) > 0.);
@@ -429,7 +433,14 @@ mod tests {
         ] {
             let (m, body) = rig(1., elbow, wrist);
             let mut pose = m.rest.clone();
-            protect(&m, &body, &mut pose, [locked; 2], &Default::default());
+            protect(
+                &m,
+                &body,
+                &mut pose,
+                [locked; 2],
+                [false; 2],
+                &Default::default(),
+            );
             for (a, b) in pose.iter().zip(&m.rest) {
                 assert_eq!((a.t.a(), a.q.a()), (b.t.a(), b.q.a()));
             }
@@ -446,7 +457,14 @@ mod tests {
                 let (m, body) = rig(k, elbow, wrist);
                 let mut pose = m.rest.clone();
                 assert!(inside(&m, &body, &pose, WRIST));
-                protect(&m, &body, &mut pose, [false; 2], &Default::default());
+                protect(
+                    &m,
+                    &body,
+                    &mut pose,
+                    [false; 2],
+                    [false; 2],
+                    &Default::default(),
+                );
                 assert!(!inside(&m, &body, &pose, WRIST), "scale {k}, {wrist:?}");
             }
         }
@@ -458,7 +476,14 @@ mod tests {
             let (m, body) = rig(k, [0.05, 1.2, 0.05], [0.2, 1.0, 0.2]);
             let mut pose = m.rest.clone();
             assert!(inside(&m, &body, &pose, ELBOW));
-            protect(&m, &body, &mut pose, [true; 2], &Default::default());
+            protect(
+                &m,
+                &body,
+                &mut pose,
+                [true; 2],
+                [false; 2],
+                &Default::default(),
+            );
             assert!(!inside(&m, &body, &pose, ELBOW));
             let (was, now) = (m.world(&m.rest)[WRIST], m.world(&pose)[WRIST]);
             assert!((now.1 - was.1).len() < 1e-6 * k, "{:?}", now.1);

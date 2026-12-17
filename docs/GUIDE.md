@@ -46,3 +46,32 @@ For shot and make-model jobs, prefer `--summary FILE`. It prints a short respons
 
 ## Read results
 Check exit status and `error`, then inspect `result`, warnings and `adjusted`. `metrics` reports resource use. A successful command can report failed QA. The short response is not the full result: check warnings in the saved file. Check actual outputs and measurements. Missing or null values are unknown. Apply proposed changes separately.
+
+## Continuous acting & multi-camera cuts
+To shoot one continuous performance from multiple angles without re-creating actors, props, or clips per cut, keep the whole scene in one `shot` and drive camera moves and hard cuts with `camera_keys` (template: `formframe tool template camera_cuts --json`):
+- Use `"curve": "ease_in_out"` (or `"linear"`) on a key to smoothly move to the next key, and `"curve": "step"` for an instant hard cut at the next key's `frame` while actor timelines continue uninterrupted (`A -> prop close-up -> A`):
+
+```json
+{"op":"shot","fps":24,"start_frame":0,"end_frame":120,"output":"cuts.mp4",
+ "actors":[{"label":"hero","model":"character.glb","clip":"Act"},{"label":"prop","model":"prop.glb","offset":[0.4,0.8,0.1]}],
+ "camera_keys":[
+   {"frame":0,"pos":[0,1.45,3.6],"target":[0,0.95,0],"fov_deg":40,"curve":"ease_in_out"},
+   {"frame":35,"pos":[0.5,1.45,3.2],"target":[0,0.95,0],"fov_deg":38,"curve":"step"},
+   {"frame":36,"pos":[0.9,1.0,0.9],"target":[0.4,0.8,0.1],"fov_deg":65,"curve":"step"},
+   {"frame":72,"pos":[0.5,1.45,3.2],"target":[0,0.95,0],"fov_deg":38}
+ ]}
+```
+
+- `coverage.cuts` automates 2-actor dialogue framing (`master`/`two`/`ots`/`single`/`insert`) around the A–B line of action and cannot be combined with manual `camera`/`camera_keys`.
+- `framing-qa` `cuts` only marks cut spans/boundaries for renderless framing and 180-deg checks; it does not cut or render cameras.
+- When chaining separate `shot` jobs with `state_out` -> `initial_state` and `actors[].inherit_state: true`, FormFrame transfers clock, actor root `pos`/`yaw_deg`, proximity triggers, and unkeyed lights/materials—not full skeletal joint poses or 6-DOF/cloth simulation states.
+
+## Contact scope, hand preservation & external set penetration QA
+- **Inspecting or locking wrist adjustments**: `character_contacts` (auto for `script`/`staging`/`seat`/`locomotion`, or explicit `true`) enforces joint limits, torso self-collision (`self_hit`), and elbow stabilization even on single-actor clips. Check `result.acting.contacts.wrist_adjustments` for `max_pos_m`, `max_rot_deg`, `peak_frame`, and exact `reasons` (`joint_limits`, `self_collision`, `elbow_stabilize`, `twist_distribute`, `pickup_ik`, `obstacle_clamp`, `body_shift`, `seat`, `balance_impulse`, `contact_reach`, `two_hand_support`). Set `"preserve_hands": true` or `["L"]`/`["R"]` (on `shot` or `actors[]`) to keep authored wrist/arm poses untouched while keeping body/other-limb contacts active.
+- **Contact coverage report (`result.contact_scope`)**: Whenever `character_contacts`, `contact_role`, `preserve_hands`, or `seat` is configured, `shot` reports `result.contact_scope` (also in `--dry-run` `preview`) listing `status` (`active` | `partial` | `disabled`), `checked_characters`, `checked_obstacles`, `checked_pairs`, and `unchecked` actors/nodes with reasons (`character_contacts=false`, `contact_role=ignore`, etc.). Unchecked actors are reported as skipped, not as failures.
+- **Check actor vs external set nodes without merging GLBs**: Use `op: "score"` with `mesh_penetration.external` to test an animated actor clip directly against selected static set/prop nodes (e.g. bedding or counter meshes) without merging files or altering the shot:
+
+```json
+{"op":"score","model":"hero.glb","clip":"Act","fps":24,
+ "mesh_penetration":{"external":[{"model":"room_set.glb","nodes":["Bed_Sheet","Bed_Blanket"],"offset":[0,0,0]}]}}
+```

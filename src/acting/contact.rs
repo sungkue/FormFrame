@@ -77,12 +77,59 @@ pub(crate) struct Track {
     pub pickups: Vec<Pickup>,
     pub grips: Vec<Grip>,
     pub obstacles: Vec<Obstacle>,
+    pub preserved_hands: [bool; 2],
     protected: [bool; 2],
     profile: Profile,
 }
 fn ease(f: f64) -> f64 {
     let u = f.clamp(0., 1.);
     u * u * (3. - 2. * u)
+}
+/// Interpolate the elbow bend plane around the shoulder-to-wrist ray without
+/// collapsing when `source` and `target` point in opposite directions.
+fn blend_elbow_pole(source: V, target: V, ray: V, u: f64) -> V {
+    let u = u.clamp(0., 1.);
+    if ray.len() < 1e-4 {
+        let mix = source * (1. - u) + target * u;
+        return if mix.len() > 1e-6 { mix } else { target };
+    }
+    let ray_u = ray.unit();
+    let s_lat = elbow::lateral(source, ray_u);
+    let t_lat = elbow::lateral(target, ray_u);
+    if s_lat.len() < 1e-5 {
+        return target;
+    }
+    if t_lat.len() < 1e-5 {
+        return source;
+    }
+    let (a, b) = (s_lat.unit(), t_lat.unit());
+    let deg = a.cross(b).dot(ray_u).atan2(a.dot(b)).to_degrees();
+    crate::kinematics::axis(ray_u, deg * u).rot(a)
+}
+fn parse_preserve_hands(spec: &J) -> R<[bool; 2]> {
+    match spec {
+        J::Null | J::Bool(false) => Ok([false, false]),
+        J::Bool(true) => Ok([true, true]),
+        J::Arr(items) => {
+            let mut out = [false, false];
+            for item in items {
+                match item.s()? {
+                    "L" => out[0] = true,
+                    "R" => out[1] = true,
+                    other => {
+                        return fail(&format!(
+                            "preserve_hands: expected \"L\" or \"R\", got \"{other}\""
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => fail(&format!(
+            "preserve_hands: expected boolean or [\"L\"|\"R\"], got {}",
+            other.got()
+        )),
+    }
 }
 impl Track {
     fn frame(&self, t: f64) -> Frame {
@@ -123,11 +170,44 @@ impl Track {
         let (lift, _) = environment::max_surface_lift(&[(pt, radius)], &self.obstacles, from_above);
         if lift > 0. { pt + V::Y * lift } else { pt }
     }
+    fn hand_obstacle_samples(
+        &self,
+        m: &Model,
+        b: &Body,
+        world: &crate::model::World,
+        place: M,
+        side: usize,
+        active_pick: Option<&Pickup>,
+    ) -> Vec<(V, f64)> {
+        let Some(chain) = b.arms[side].as_ref().and_then(|a| a.chain()) else {
+            return Vec::new();
+        };
+        let scale = place.0[1].len().max(1e-6);
+        let hand_r = (self.profile.hand[side] * scale).max(0.018);
+        let pad_r = active_pick.map_or(hand_r * 0.65, |pick| {
+            (pick.prop_half_y + 0.004).max(hand_r * 0.65)
+        });
+        let finger_r = (hand_r * 0.45).max(0.008);
+        let h = chain[2];
+        let prefix = if side == 0 { "left_" } else { "right_" };
+        let mut pts = Vec::with_capacity(2 + b.fingers.len());
+        pts.push((place.pt(world[h].1), hand_r));
+        if let Some(pick) = active_pick {
+            pts.push((place.pt(world[h].pt(pick.pad)), pad_r));
+        }
+        for (name, &bone) in &b.fingers {
+            if name.starts_with(prefix)
+                || std::iter::successors(Some(bone), |&k| m.parent[k]).any(|k| k == h)
+            {
+                pts.push((place.pt(world[bone].1), finger_r));
+            }
+        }
+        pts
+    }
     fn enforce_hand_obstacles(&self, m: &Model, b: &Body, p: &mut [Tr], place: M, t: f64) {
         if self.obstacles.is_empty() {
             return;
         }
-        let scale = place.0[1].len().max(1e-6);
         for side in 0..2 {
             let Some(chain) = b.arms[side].as_ref().and_then(|a| a.chain()) else {
                 continue;
@@ -147,32 +227,10 @@ impl Track {
                 continue;
             }
             let from_above = active_pick.is_some_and(|pick| pick.support_y.is_some());
-            let hand_r = (self.profile.hand[side] * scale).max(0.018);
-            let pad_r = active_pick.map_or(hand_r * 0.65, |pick| {
-                (pick.prop_half_y + 0.004).max(hand_r * 0.65)
-            });
-            let finger_r = (hand_r * 0.45).max(0.008);
             let h = chain[2];
-            let prefix = if side == 0 { "left_" } else { "right_" };
-            let finger_bones: Vec<usize> = b
-                .fingers
-                .iter()
-                .filter_map(|(name, &bone)| {
-                    (name.starts_with(prefix)
-                        || std::iter::successors(Some(bone), |&k| m.parent[k]).any(|k| k == h))
-                    .then_some(bone)
-                })
-                .collect();
             for _ in 0..2 {
                 let mut world = m.world(p);
-                let mut pts = Vec::with_capacity(2 + finger_bones.len());
-                pts.push((place.pt(world[h].1), hand_r));
-                if let Some(pick) = active_pick {
-                    pts.push((place.pt(world[h].pt(pick.pad)), pad_r));
-                }
-                for &fb in &finger_bones {
-                    pts.push((place.pt(world[fb].1), finger_r));
-                }
+                let pts = self.hand_obstacle_samples(m, b, &world, place, side, active_pick);
                 let (lift, _) = environment::max_surface_lift(&pts, &self.obstacles, from_above);
                 if lift <= 1e-5 {
                     break;
@@ -196,19 +254,83 @@ impl Track {
         }
     }
     pub(crate) fn apply(&self, m: &Model, b: &Body, p: &mut [Tr], place: M, t: f64) {
+        self.apply_inner(m, b, p, place, t, None);
+    }
+    fn diagnose_wrist_reasons(
+        &self,
+        m: &Model,
+        b: &Body,
+        base_pose: &[Tr],
+        base_place: M,
+        t: f64,
+        side: usize,
+        hand_bone: usize,
+    ) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        let mut shifted_place = base_place;
+        shifted_place.1 = shifted_place.1 + self.offset(t);
+        if (shifted_place.1 - base_place.1).len() > 1e-5 {
+            reasons.push("body_shift");
+        }
+        let mut p = base_pose.to_vec();
+        self.apply_inner(
+            m,
+            b,
+            &mut p,
+            shifted_place,
+            t,
+            Some((side, hand_bone, &mut reasons)),
+        );
+        reasons
+    }
+    fn apply_inner(
+        &self,
+        m: &Model,
+        b: &Body,
+        p: &mut [Tr],
+        place: M,
+        t: f64,
+        mut probe: Option<(usize, usize, &mut Vec<&'static str>)>,
+    ) {
+        let snap = |p: &[Tr], probe: &Option<(usize, usize, &mut Vec<&'static str>)>| {
+            probe.as_ref().map(|&(_, h, _)| {
+                let d = place.mul(m.world(p)[h]).decomp();
+                (d.t, d.q)
+            })
+        };
+        let record =
+            |before: Option<(V, Q)>,
+             p: &[Tr],
+             label: &'static str,
+             probe: &mut Option<(usize, usize, &mut Vec<&'static str>)>| {
+                if let (Some((t0, q0)), Some((_, h, reasons))) = (before, probe.as_mut()) {
+                    let d = place.mul(m.world(p)[*h]).decomp();
+                    let deg = 2. * q0.dot(d.q).abs().clamp(0., 1.).acos().to_degrees();
+                    if (d.t - t0).len() > 1e-5 || deg > 0.02 {
+                        reasons.push(label);
+                    }
+                }
+            };
         let f = self.frame(t);
         if let Some(s) = &self.seat {
             let w = ease(((t - s.start) / s.blend).min((s.end - t) / s.blend));
             if w > 0. {
-                seat::sit(m, b, p, place, s.point, w)
+                let before = snap(p, &probe);
+                seat::sit(m, b, p, place, s.point, w);
+                record(before, p, "seat", &mut probe);
             }
         }
         if f.impulse.len() > 0. {
-            response::react(m, b, p, place.inv_dir(f.impulse))
+            let before = snap(p, &probe);
+            response::react(m, b, p, place.inv_dir(f.impulse));
+            record(before, p, "balance_impulse", &mut probe);
         }
+        let before = snap(p, &probe);
         knee::apply(m, b, p);
         limits::apply(m, b, p, self.protected);
+        record(before, p, "joint_limits", &mut probe);
         let mut locked = self.protected;
+        let before = snap(p, &probe);
         for (s, goal) in f.goals.into_iter().enumerate() {
             let Some((target, w)) = goal else { continue };
             if w <= 0. || self.protected[s] {
@@ -276,7 +398,23 @@ impl Track {
             }
             locked[s] = true;
         }
-        self_hit::protect(m, b, p, locked, &self.profile);
+        record(before, p, "contact_reach", &mut probe);
+        let active_arm = |side: usize| {
+            self.pickups.iter().any(|pick| {
+                pick.side == side && {
+                    let dur = (pick.at - pick.start).max(f64::EPSILON);
+                    t >= pick.start && t <= pick.end + dur
+                }
+            }) || self
+                .grips
+                .iter()
+                .any(|g| g.side == side && t >= g.start - g.lead && t < g.end)
+        };
+        let skip_preserved = std::array::from_fn(|s| self.preserved_hands[s] && !active_arm(s));
+        let before = snap(p, &probe);
+        self_hit::protect(m, b, p, locked, skip_preserved, &self.profile);
+        record(before, p, "self_collision", &mut probe);
+        let before = snap(p, &probe);
         for pick in &self.pickups {
             let duration = (pick.at - pick.start).max(f64::EPSILON);
             let weight =
@@ -321,6 +459,23 @@ impl Track {
                     self.clamp_world_point(place.pt(want), pad_r, pick.support_y.is_some());
                 want = place.inv_dir(clamped - place.1);
             }
+            // Return the bend plane to the clip before the pickup IK switches off.
+            let fade = duration.min(0.32).max(f64::EPSILON);
+            let release = ease((pick.end + duration - t) / fade);
+            let mut source = w[chain[1]].1 - w[chain[0]].1;
+            let pole = elbow::pole(m, b, &w, pick.side);
+            let base_ray = (w[chain[2]].1 - w[chain[0]].1).unit();
+            if !self.preserved_hands[pick.side] && base_ray.len() >= 0.5 {
+                let old = elbow::lateral(source, base_ray);
+                let g0 = elbow::lateral(pole, base_ray);
+                if old.len() >= source.len() * 0.01 && g0.len() > 1e-4 {
+                    let cos = old.unit().dot(g0.unit());
+                    if cos < 0.5 {
+                        let ue = ((0.5 - cos) * 2.).clamp(0., 1.);
+                        source = old.unit().lerp(g0.unit(), ue * ue * (3. - 2. * ue));
+                    }
+                }
+            }
             if let Some(delta) = pick.orientation {
                 let h = chain[2];
                 let q = w[h].decomp().q;
@@ -350,7 +505,12 @@ impl Track {
                 }
                 let goal = at - contact.rot(q.inv().rot(w[h].dir(pick.pad)));
                 let forward = contact.rot(self.profile.palm[pick.side].along);
-                let guide = elbow::pole(m, b, &w, pick.side) - forward * weight * 2.;
+                let guide = blend_elbow_pole(
+                    source,
+                    pole - forward * weight * 2.,
+                    goal - w[chain[0]].1,
+                    release,
+                );
                 let mut solved = w;
                 crate::kinematics::solve_prepared(
                     m,
@@ -367,17 +527,12 @@ impl Track {
                 crate::kinematics::turn(m, p, &solved, h, contact * solved[h].decomp().q.inv());
                 continue;
             }
-            crate::kinematics::solve_chain(
-                m,
-                p,
-                chain,
-                want,
-                elbow::pole(m, b, &w, pick.side),
-                true,
-                Some(pick.pad),
-            );
+            let guide = blend_elbow_pole(source, pole, want - w[chain[0]].1, release);
+            crate::kinematics::solve_chain(m, p, chain, want, guide, true, Some(pick.pad));
             locked[pick.side] = true;
         }
+        record(before, p, "pickup_ik", &mut probe);
+        let before = snap(p, &probe);
         for g in &self.grips {
             let Some(&(centre, axes, entry)) = g.support.as_deref() else {
                 continue;
@@ -415,9 +570,13 @@ impl Track {
             );
             locked[other] = true;
         }
-        elbow::finish(m, b, p, &self.profile, locked);
+        record(before, p, "two_hand_support", &mut probe);
+        let before = snap(p, &probe);
+        elbow::finish(m, b, p, &self.profile, locked, skip_preserved);
+        record(before, p, "elbow_stabilize", &mut probe);
+        let before = snap(p, &probe);
         limits::distribute(m, b, p, self.protected);
-        self.enforce_hand_obstacles(m, b, p, place, t);
+        record(before, p, "twist_distribute", &mut probe);
         for g in &self.grips {
             if t < g.start - g.lead || t >= g.end {
                 continue;
@@ -442,6 +601,9 @@ impl Track {
                 p[bone].q = p[bone].q.slerp(target, weight);
             }
         }
+        let before = snap(p, &probe);
+        self.enforce_hand_obstacles(m, b, p, place, t);
+        record(before, p, "obstacle_clamp", &mut probe);
     }
 
     fn low_take(
@@ -859,9 +1021,11 @@ pub(crate) fn plan(
     cast: &[CastRef],
     specs: &[&J],
     script: Option<&Script>,
+    job_preserve: &J,
     fps: f64,
     end: usize,
 ) -> R<(Plans, J)> {
+    let global_preserve = parse_preserve_hands(job_preserve)?;
     let n = cast.len();
     let mut tracks: Plans = (0..n).map(|_| None).collect();
     let mut characters = Vec::new();
@@ -878,9 +1042,15 @@ pub(crate) fn plan(
             && b.legs.iter().any(Option::is_some)
         {
             let seat = &specs[i]["seat"];
+            let preserved_hands = if specs[i]["preserve_hands"] != J::Null {
+                parse_preserve_hands(&specs[i]["preserve_hands"])?
+            } else {
+                global_preserve
+            };
             let mut tr = Track {
                 profile: Profile::new(c.model, b),
                 fps,
+                preserved_hands,
                 ..Default::default()
             };
             if *seat != J::Null {
@@ -913,10 +1083,11 @@ pub(crate) fn plan(
                 });
             }
             for s in 0..2 {
-                tr.protected[s] = specs[i]["ik_targets"] != J::Null
-                    && b.arms[s]
-                        .as_ref()
-                        .is_some_and(|a| c.timeline.post.iks.iter().any(|g| g.ids[2] == a.end));
+                tr.protected[s] = tr.preserved_hands[s]
+                    || (specs[i]["ik_targets"] != J::Null
+                        && b.arms[s].as_ref().is_some_and(|a| {
+                            c.timeline.post.iks.iter().any(|g| g.ids[2] == a.end)
+                        }));
             }
             tracks[i] = Some(Box::new(tr));
             characters.push(i);
@@ -1205,10 +1376,8 @@ pub(crate) fn audit_hand_obstacles(
         for f in f0..=f1 {
             let t = f as f64 / fps;
             let (w, place) = c.timeline.at(c.model, t);
-            let h = chain[2];
-            let mut pts = Vec::with_capacity(10);
-            pts.push((place.pt(w[h].1), 0.));
-            pts.push((place.pt(w[h].pt(pick.pad)), 0.));
+            let mut pts =
+                track.hand_obstacle_samples(c.model, &c.timeline.body, &w, place, side, Some(pick));
             if t >= pick.at && !prop_pts.is_empty() {
                 let (_, p_place) = prop.timeline.at(prop.model, t);
                 for &corner in &prop_corners {
@@ -1224,6 +1393,7 @@ pub(crate) fn audit_hand_obstacles(
                 }
             }
         }
+        let _ = chain;
         global_max = global_max.max(item_max);
         if item_max > 0.002 {
             crate::system::adjusted(
@@ -1244,5 +1414,383 @@ pub(crate) fn audit_hand_obstacles(
     if checked && matches!(acting["contacts"], J::Obj(_)) {
         acting["contacts"]["max_hand_obstacle_penetration_m"] =
             J::Num(crate::motion_diff::round4(global_max));
+    }
+}
+
+/// Measure per-hand wrist displacement and rotation caused by `character_contacts` and identify
+/// the exact solver stage(s) responsible at the peak frame.
+pub(crate) fn audit_wrist_adjustments(
+    cast: &[CastRef],
+    explicit_contacts: bool,
+    fps: f64,
+    start: usize,
+    end: usize,
+    acting: &mut J,
+) {
+    let mut rows = Vec::new();
+    for c in cast {
+        let Some(track) = c.timeline.post.contact.as_ref() else {
+            continue;
+        };
+        for side in 0..2 {
+            let Some(chain) = c.timeline.body.arms[side].as_ref().and_then(|a| a.chain()) else {
+                continue;
+            };
+            let h = chain[2];
+            let mut max_pos = 0f64;
+            let mut max_rot = 0f64;
+            let mut peak_score = 0f64;
+            let mut peak_frame = start;
+            for f in start..=end {
+                let t = f as f64 / fps;
+                let (w0, p0) = c.timeline.at_without_contact(c.model, t);
+                let (w1, p1) = c.timeline.at(c.model, t);
+                let d0 = p0.mul(w0[h]).decomp();
+                let d1 = p1.mul(w1[h]).decomp();
+                let pos_diff = (d1.t - d0.t).len();
+                let rot_deg = 2. * d0.q.dot(d1.q).abs().clamp(0., 1.).acos().to_degrees();
+                max_pos = max_pos.max(pos_diff);
+                max_rot = max_rot.max(rot_deg);
+                let score = pos_diff + rot_deg.to_radians() * 0.1;
+                if score > peak_score {
+                    peak_score = score;
+                    peak_frame = f;
+                }
+            }
+            if max_pos > 1e-4 || max_rot > 0.05 {
+                let t_peak = peak_frame as f64 / fps;
+                let (base_pose, base_place, qt) = c.timeline.base_pose_at(c.model, t_peak);
+                let reasons = track.diagnose_wrist_reasons(
+                    c.model,
+                    &c.timeline.body,
+                    &base_pose,
+                    base_place,
+                    qt,
+                    side,
+                    h,
+                );
+                rows.push(obj([
+                    ("actor", st(c.label)),
+                    ("side", st(if side == 0 { "L" } else { "R" })),
+                    ("max_pos_m", J::Num(crate::motion_diff::round4(max_pos))),
+                    ("max_rot_deg", J::Num(crate::motion_diff::round2(max_rot))),
+                    ("peak_frame", num(peak_frame)),
+                    ("reasons", arr(reasons.into_iter().map(st))),
+                ]));
+            }
+        }
+    }
+    if acting["contacts"] == J::Null && (explicit_contacts || !rows.is_empty()) {
+        acting["contacts"] = obj([
+            ("body_projections", num(0)),
+            ("max_shift_m", J::Num(0.)),
+            ("linked_actor_frames", num(0)),
+            ("peak_response_mps", J::Num(0.)),
+        ]);
+    }
+    if (!rows.is_empty() || explicit_contacts) && matches!(acting["contacts"], J::Obj(_)) {
+        acting["contacts"]["wrist_adjustments"] = arr(rows);
+    }
+}
+
+fn mesh_node_names(m: &Model) -> Vec<J> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for k in 0..m.meshes.len() {
+        let name = crate::mesh_bvh::mesh_display_name(m, k);
+        if !name.is_empty() && seen.insert(name.clone()) {
+            out.push(st(&name));
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Summarize which actors, obstacles, pairs, and nodes `character_contacts` checked vs skipped.
+pub(crate) fn build_contact_scope(
+    j: &J,
+    cast: &[CastRef],
+    specs: &[&J],
+    script: Option<&Script>,
+    contacts_ran: bool,
+) -> Option<J> {
+    let relevant = j["character_contacts"] != J::Null
+        || contacts_ran
+        || specs.iter().any(|s| {
+            s["contact_role"] != J::Null || s["preserve_hands"] != J::Null || s["seat"] != J::Null
+        });
+    if !relevant {
+        return None;
+    }
+    let mut checked_characters: Vec<&str> = Vec::new();
+    let mut checked_obstacles: Vec<&str> = Vec::new();
+    let mut take_props: Vec<&str> = Vec::new();
+    let mut other_props: Vec<(usize, &str)> = Vec::new();
+    let mut unchecked = Vec::new();
+    let mut preserved_hands = Vec::new();
+    for (i, c) in cast.iter().enumerate() {
+        let nodes = mesh_node_names(c.model);
+        if !contacts_ran {
+            let mut row = obj([
+                ("actor", st(c.label)),
+                ("reason", st("character_contacts=false")),
+            ]);
+            if c.model.meshes.len() > 1 && !nodes.is_empty() {
+                row["nodes"] = arr(nodes);
+            }
+            unchecked.push(row);
+            continue;
+        }
+        let role = specs[i]["contact_role"].s().unwrap_or("auto");
+        if role == "ignore" {
+            let mut row = obj([
+                ("actor", st(c.label)),
+                ("reason", st("contact_role=ignore")),
+            ]);
+            if !nodes.is_empty() {
+                row["nodes"] = arr(nodes);
+            }
+            unchecked.push(row);
+            continue;
+        }
+        if let Some(s) = script
+            && s.items.iter().any(|e| e.prop == Some(i))
+        {
+            if s.items
+                .iter()
+                .any(|e| e.prop == Some(i) && e.verb == Verb::Take)
+            {
+                take_props.push(c.label);
+            } else {
+                other_props.push((i, c.label));
+            }
+            continue;
+        }
+        if let Some(track) = c.timeline.post.contact.as_ref() {
+            checked_characters.push(c.label);
+            let sides: Vec<J> = ["L", "R"]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(s, name)| track.protected[s].then(|| st(name)))
+                .collect();
+            if !sides.is_empty() {
+                let reason = if track.preserved_hands.iter().any(|&v| v) {
+                    "preserve_hands"
+                } else {
+                    "ik_targets"
+                };
+                preserved_hands.push(obj([
+                    ("actor", st(c.label)),
+                    ("sides", arr(sides)),
+                    ("reason", st(reason)),
+                ]));
+            }
+        } else if bounds(c).is_some() {
+            checked_obstacles.push(c.label);
+        } else {
+            unchecked.push(obj([("actor", st(c.label)), ("reason", st("no_geometry"))]));
+        }
+    }
+    if contacts_ran {
+        for &(i, label) in &other_props {
+            let nodes = mesh_node_names(cast[i].model);
+            let mut row = obj([
+                ("actor", st(label)),
+                ("reason", st("script_prop_not_obstacle")),
+            ]);
+            if !nodes.is_empty() {
+                row["nodes"] = arr(nodes);
+            }
+            unchecked.push(row);
+        }
+        if checked_obstacles.is_empty() {
+            for label in &take_props {
+                unchecked.push(obj([
+                    ("actor", st(label)),
+                    ("reason", st("script_prop_without_obstacles")),
+                ]));
+            }
+        }
+    }
+    let mut checked_pairs = Vec::new();
+    if contacts_ran {
+        for a in 0..checked_characters.len() {
+            for b in (a + 1)..checked_characters.len() {
+                checked_pairs.push(arr([st(checked_characters[a]), st(checked_characters[b])]));
+            }
+        }
+        for &ch in &checked_characters {
+            for &obs in &checked_obstacles {
+                checked_pairs.push(arr([st(ch), st(obs)]));
+            }
+        }
+        if !checked_obstacles.is_empty() {
+            for &pr in &take_props {
+                for &obs in &checked_obstacles {
+                    checked_pairs.push(arr([st(pr), st(obs)]));
+                }
+            }
+        }
+    }
+    let status = if !contacts_ran {
+        "disabled"
+    } else if !unchecked.is_empty() || !preserved_hands.is_empty() || checked_pairs.is_empty() {
+        "partial"
+    } else {
+        "active"
+    };
+    let mut out = obj([
+        ("character_contacts", J::Bool(contacts_ran)),
+        ("status", st(status)),
+        (
+            "checked_characters",
+            arr(checked_characters.into_iter().map(st)),
+        ),
+        (
+            "checked_obstacles",
+            arr(checked_obstacles.into_iter().map(st)),
+        ),
+        ("checked_pairs", arr(checked_pairs)),
+        ("unchecked", arr(unchecked)),
+    ]);
+    if !preserved_hands.is_empty() {
+        out["preserved_hands"] = arr(preserved_hands);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_elbow_pole_stays_unit_and_smooth_even_when_opposite() {
+        let ray = V(0., -0.5, 0.2);
+        let source = V(-1., 0., 0.);
+        let target = V(1., 0., 0.);
+        let mut prev = blend_elbow_pole(source, target, ray, 0.);
+        assert!((prev.len() - 1.).abs() < 1e-9);
+        for step in 1..=10 {
+            let u = step as f64 / 10.;
+            let cur = blend_elbow_pole(source, target, ray, u);
+            assert!((cur.len() - 1.).abs() < 1e-9, "u={u}: len={}", cur.len());
+            assert!(
+                (cur - prev).len() < 0.4,
+                "u={u}: discontinuous step {:?} -> {:?}",
+                prev,
+                cur
+            );
+            prev = cur;
+        }
+        let end = blend_elbow_pole(source, target, ray, 1.);
+        assert!((end - elbow::lateral(target, ray.unit()).unit()).len() < 1e-9);
+    }
+
+    #[test]
+    fn take_release_elbow_moves_smoothly_across_termination_boundary() {
+        use crate::body::{Body, Limb, Plan, Src};
+        let nodes: [(&str, Option<usize>, [f64; 3]); 7] = [
+            ("pelvis", None, [0., 1.0, 0.]),
+            ("chest", Some(0), [0., 1.4, 0.]),
+            ("thigh.L", Some(0), [0.1, 0.9, 0.]),
+            ("thigh.R", Some(0), [-0.1, 0.9, 0.]),
+            ("upper.R", Some(1), [-0.2, 1.4, 0.]),
+            ("fore.R", Some(4), [-0.25, 1.12, 0.05]),
+            ("hand.R", Some(5), [-0.25, 0.88, 0.08]),
+        ];
+        let at = |i: usize| V::from(nodes[i].2);
+        let m = Model {
+            deps: vec![],
+            doc: J::Null,
+            bin: vec![],
+            names: nodes.iter().map(|n| n.0.to_string()).collect(),
+            parent: nodes.iter().map(|n| n.1).collect(),
+            order: (0..nodes.len()).collect(),
+            rest: (0..nodes.len())
+                .map(|i| Tr {
+                    t: at(i) - nodes[i].1.map_or(V::default(), at),
+                    ..Default::default()
+                })
+                .collect(),
+            meshes: vec![],
+        };
+        let limb = |upper, lower, end| {
+            Some(Limb {
+                girdle: None,
+                upper: Some(upper),
+                lower,
+                end,
+                toe: None,
+                src: Src::Names,
+            })
+        };
+        let body = Body {
+            plan: Plan::Biped,
+            pelvis: Some(0),
+            chest: Some(1),
+            arms: [None, limb(4, Some(5), 6)],
+            legs: [limb(2, None, 2), limb(3, None, 3)],
+            frame: crate::body::Frame {
+                front: V(0., 0., 1.),
+                right: V(-1., 0., 0.),
+                up: V::Y,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut profile = Profile::new(&m, &body);
+        profile.palm[1] = profile::Palm {
+            along: V(0., -1., 0.),
+            inward: V(1., 0., 0.),
+            thickness: 0.015,
+            length: 0.08,
+            cross: 0.,
+        };
+        for hold_s in [0.18, 0.38] {
+            let pick = Pickup {
+                side: 1,
+                start: 1.0,
+                at: 2.06,
+                end: 2.06 + hold_s,
+                delta: V(0.15, 0.12, 0.25),
+                orientation: Some(crate::kinematics::axis(V(1., 0., 0.), -40.)),
+                overhead: false,
+                low: false,
+                flat_card: true,
+                late_curl: false,
+                target: V(-0.1, 1.0, 0.33),
+                two: false,
+                clearance: V(0., 0.08, 0.),
+                pad: V(0., -0.05, 0.),
+                support_y: Some(0.68),
+                prop_half_y: 0.0045,
+            };
+            let track = Track {
+                fps: 24.,
+                pickups: vec![pick],
+                profile: profile.clone(),
+                ..Default::default()
+            };
+            let release_end = 2.06 + hold_s + 1.06;
+            let f_start = ((release_end - 0.5) * 24.).floor() as usize;
+            let f_end = ((release_end + 0.3) * 24.).ceil() as usize;
+            let mut prev_elbow: Option<V> = None;
+            let mut max_step = 0f64;
+            for f in f_start..=f_end {
+                let mut pose = m.rest.clone();
+                track.apply(&m, &body, &mut pose, Tr::default().mat(), f as f64 / 24.);
+                let elbow = m.world(&pose)[5].1;
+                if let Some(prev) = prev_elbow {
+                    max_step = max_step.max((elbow - prev).len());
+                }
+                prev_elbow = Some(elbow);
+            }
+            assert!(
+                max_step < 0.04,
+                "hold_s={hold_s}: elbow jumped {max_step:.4} m in one frame across take release"
+            );
+        }
     }
 }

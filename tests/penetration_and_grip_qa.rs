@@ -927,3 +927,194 @@ fn scenario_d_grip_drift_surface_contact_vlm_crops_and_51f_perf() {
         );
     }
 }
+
+#[test]
+fn external_set_mesh_penetration_checks_selected_nodes_without_merging() {
+    let tmp = TempDir::new("ext_set_pen");
+    let actor_glb = tmp.path().join("actor.glb");
+    let set_glb = tmp.path().join("bedding_set.glb");
+
+    // Skinned actor hand descending into the bedding set on frames 4..=8.
+    {
+        let mut bin = Vec::new();
+        let (hp, hn, hi, h_min, h_max) = closed_box_data([-0.05, 0.90, -0.05], [0.05, 0.98, 0.05]);
+        let mut hj = Vec::new();
+        let mut hw = Vec::new();
+        for _ in 0..8 {
+            hj.extend_from_slice(&[0u16, 0, 0, 0]);
+            hw.extend_from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
+        }
+        let hp_bv = push_f32(&mut bin, &hp);
+        let hn_bv = push_f32(&mut bin, &hn);
+        let hi_bv = push_u16(&mut bin, &hi);
+        let hj_bv = push_u16(&mut bin, &hj);
+        let hw_bv = push_f32(&mut bin, &hw);
+        let ibm_bv = push_f32(&mut bin, &mat4_trans([0.0, -0.94, 0.0]));
+
+        let times: Vec<f32> = (0..=10).map(|f| f as f32 / 24.0).collect();
+        let mut hand_t = Vec::with_capacity(11 * 3);
+        for f in 0..=10 {
+            let y = if (4..=8).contains(&f) { 0.80 } else { 1.05 };
+            hand_t.extend_from_slice(&[0.0, y, 0.0]);
+        }
+        let t_bv = push_f32(&mut bin, &times);
+        let ht_bv = push_f32(&mut bin, &hand_t);
+        let bvs = [hp_bv, hn_bv, hi_bv, hj_bv, hw_bv, ibm_bv, t_bv, ht_bv];
+        let bv_json: Vec<String> = bvs
+            .iter()
+            .map(|&(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
+            .collect();
+        let doc = format!(
+            r#"{{
+  "asset":{{"version":"2.0"}},
+  "scene":0,
+  "scenes":[{{"nodes":[0,1]}}],
+  "nodes":[
+    {{"name":"mixamorig:RightHand","translation":[0,0.94,0]}},
+    {{"name":"RightHandMesh","mesh":0,"skin":0}}
+  ],
+  "skins":[{{"joints":[0],"inverseBindMatrices":5}}],
+  "buffers":[{{"byteLength":{}}}],
+  "bufferViews":[{}],
+  "accessors":[
+    {{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},
+    {{"bufferView":1,"componentType":5126,"count":8,"type":"VEC3"}},
+    {{"bufferView":2,"componentType":5123,"count":36,"type":"SCALAR"}},
+    {{"bufferView":3,"componentType":5123,"count":8,"type":"VEC4"}},
+    {{"bufferView":4,"componentType":5126,"count":8,"type":"VEC4"}},
+    {{"bufferView":5,"componentType":5126,"count":1,"type":"MAT4"}},
+    {{"bufferView":6,"componentType":5126,"count":11,"type":"SCALAR","min":[0],"max":[{}]}},
+    {{"bufferView":7,"componentType":5126,"count":11,"type":"VEC3"}}
+  ],
+  "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":3,"WEIGHTS_0":4}},"indices":2}}]}}],
+  "animations":[{{"name":"ReachBed","samplers":[{{"input":6,"output":7,"interpolation":"LINEAR"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}}]}}]
+}}"#,
+            bin.len(),
+            bv_json.join(","),
+            h_min[0],
+            h_min[1],
+            h_min[2],
+            h_max[0],
+            h_max[1],
+            h_max[2],
+            10.0f32 / 24.0
+        );
+        fs::write(&actor_glb, build_glb(&doc, &bin)).unwrap();
+    }
+
+    // Separate multi-node static bedding set GLB (never merged into actor_glb).
+    {
+        let mut bin = Vec::new();
+        let boxes = [
+            ("Sheet_Bottom", [-0.5, 0.50, -0.5], [0.5, 0.80, 0.5]),
+            ("Blanket_Top", [-0.5, 0.72, -0.5], [0.5, 0.86, 0.5]),
+            ("Pillow_Decor", [-0.5, 0.70, -0.5], [0.5, 1.20, 0.5]),
+        ];
+        let mut bvs = Vec::new();
+        let mut accs = Vec::new();
+        let mut meshes = Vec::new();
+        let mut nodes = Vec::new();
+        for (idx, &(_name, lo, hi)) in boxes.iter().enumerate() {
+            let (p, n, i, bmin, bmax) = closed_box_data(lo, hi);
+            let pbv = push_f32(&mut bin, &p);
+            let nbv = push_f32(&mut bin, &n);
+            let ibv = push_u16(&mut bin, &i);
+            let bv_base = bvs.len();
+            bvs.push(pbv);
+            bvs.push(nbv);
+            bvs.push(ibv);
+            accs.push(format!(
+                r#"{{"bufferView":{bv_base},"componentType":5126,"count":8,"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}}"#,
+                bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+            ));
+            accs.push(format!(
+                r#"{{"bufferView":{},"componentType":5126,"count":8,"type":"VEC3"}}"#,
+                bv_base + 1
+            ));
+            accs.push(format!(
+                r#"{{"bufferView":{},"componentType":5123,"count":36,"type":"SCALAR"}}"#,
+                bv_base + 2
+            ));
+            meshes.push(format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":{},"NORMAL":{}}},"indices":{}}}]}}"#,
+                bv_base,
+                bv_base + 1,
+                bv_base + 2
+            ));
+            nodes.push(format!(r#"{{"name":"{}","mesh":{idx}}}"#, boxes[idx].0));
+        }
+        let bv_json: Vec<String> = bvs
+            .iter()
+            .map(|&(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
+            .collect();
+        let doc = format!(
+            r#"{{
+  "asset":{{"version":"2.0"}},
+  "scene":0,
+  "scenes":[{{"nodes":[0,1,2]}}],
+  "nodes":[{}],
+  "buffers":[{{"byteLength":{}}}],
+  "bufferViews":[{}],
+  "accessors":[{}],
+  "meshes":[{}]
+}}"#,
+            nodes.join(","),
+            bin.len(),
+            bv_json.join(","),
+            accs.join(","),
+            meshes.join(",")
+        );
+        fs::write(&set_glb, build_glb(&doc, &bin)).unwrap();
+    }
+
+    let actor_before = fs::read(&actor_glb).unwrap();
+    let job = format!(
+        r#"{{"op":"score","model":"{}","clip":"ReachBed","fps":24,"mesh_penetration":{{"external":[{{"model":"{}","nodes":["Sheet_Bottom","Blanket_Top"]}}]}},{ONLY_PEN}}}"#,
+        esc_path(&actor_glb),
+        esc_path(&set_glb)
+    );
+    let out = run_json(&job);
+    let res = parse_result(&out);
+    let pens = res.get("mesh_penetrations").as_arr();
+    assert!(
+        pens.iter()
+            .any(|p| p.get("pair").as_str() == "RightHandMesh<->Blanket_Top"),
+        "expected Blanket_Top penetration: {out}"
+    );
+    assert!(
+        pens.iter()
+            .any(|p| p.get("pair").as_str() == "RightHandMesh<->Sheet_Bottom"),
+        "expected Sheet_Bottom penetration: {out}"
+    );
+    assert!(
+        !pens
+            .iter()
+            .any(|p| p.get("pair").as_str().contains("Pillow_Decor")),
+        "unrequested Pillow_Decor node should not be checked: {out}"
+    );
+    assert_eq!(fs::read(&actor_glb).unwrap(), actor_before);
+
+    // Unknown node name must error explicitly rather than silently skipping.
+    let bad_job = format!(
+        r#"{{"op":"score","model":"{}","clip":"ReachBed","fps":24,"mesh_penetration":{{"external":[{{"model":"{}","nodes":["Missing_Node"]}}]}},{ONLY_PEN}}}"#,
+        esc_path(&actor_glb),
+        esc_path(&set_glb)
+    );
+    let bad_out = Command::new(self::bin())
+        .args(["score", "--standalone", "--json", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(bad_job.as_bytes())?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let bad_s = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(
+        bad_s.contains("Missing_Node"),
+        "expected error naming missing node: {bad_s}"
+    );
+}
