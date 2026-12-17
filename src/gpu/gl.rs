@@ -269,6 +269,9 @@ pub struct Gl {
     bind_buffer: unsafe extern "system" fn(GLenum, GLuint),
     bind_buffer_base: Option<unsafe extern "system" fn(GLenum, GLuint, GLuint)>,
     dispatch_compute: Option<unsafe extern "system" fn(GLuint, GLuint, GLuint)>,
+    bind_image_texture:
+        Option<unsafe extern "system" fn(GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum)>,
+    get_integer_i_v: Option<unsafe extern "system" fn(GLenum, GLuint, *mut GLint)>,
     memory_barrier: Option<unsafe extern "system" fn(GLbitfield)>,
     buffer_data: unsafe extern "system" fn(GLenum, GLsizeiptr, *const c_void, GLenum),
     buffer_sub_data: unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, *const c_void),
@@ -445,6 +448,8 @@ impl Gl {
                 bind_buffer: sym(&mut get_proc, "glBindBuffer")?,
                 bind_buffer_base: opt_sym(&mut get_proc, "glBindBufferBase"),
                 dispatch_compute: opt_sym(&mut get_proc, "glDispatchCompute"),
+                bind_image_texture: opt_sym(&mut get_proc, "glBindImageTexture"),
+                get_integer_i_v: opt_sym(&mut get_proc, "glGetIntegeri_v"),
                 memory_barrier: opt_sym(&mut get_proc, "glMemoryBarrier"),
                 buffer_data: sym(&mut get_proc, "glBufferData")?,
                 buffer_sub_data: sym(&mut get_proc, "glBufferSubData")?,
@@ -846,6 +851,50 @@ impl Gl {
             Ok(())
         } else {
             Err(format!("OpenGL compute error 0x{err:04x}"))
+        }
+    }
+    /// Write all layers of a level-zero RGBA32F volume through image unit 0.
+    pub fn dispatch_volume(&self, groups: [GLuint; 3], texture: GLuint) -> Result<(), String> {
+        let (Some(bind), Some(get), Some(dispatch), Some(barrier)) = (
+            self.bind_image_texture,
+            self.get_integer_i_v,
+            self.dispatch_compute,
+            self.memory_barrier,
+        ) else {
+            return Err("OpenGL volume compute entry points unavailable".into());
+        };
+        if texture == 0 {
+            return Err("OpenGL volume texture is missing".into());
+        }
+        let check = || match self.get_error() {
+            GL_NO_ERROR => Ok(()),
+            err => Err(format!("OpenGL volume compute error 0x{err:04x}")),
+        };
+        unsafe {
+            // GL_IMAGE_BINDING_NAME, LEVEL, LAYERED, LAYER, ACCESS, FORMAT
+            let [name, level, layered, layer, access, format] =
+                [0x8F3A, 0x8F3B, 0x8F3C, 0x8F3D, 0x8F3E, 0x906E].map(|key| {
+                    let mut value = 0;
+                    get(key, 0, &mut value);
+                    value
+                });
+            check()?;
+            bind(0, texture, 0, GL_TRUE, 0, 0x88B9, GL_RGBA32F); // WRITE_ONLY
+            let bound = check();
+            if bound.is_ok() {
+                dispatch(groups[0], groups[1], groups[2]);
+                barrier(0x0008 | 0x0020); // TEXTURE_FETCH | SHADER_IMAGE_ACCESS
+            }
+            bind(
+                0,
+                name as GLuint,
+                level,
+                layered as GLboolean,
+                layer,
+                access as GLenum,
+                format as GLenum,
+            );
+            bound.and(check())
         }
     }
     fn link_shaders(&self, shaders: &[GLuint]) -> Result<GLuint, String> {
