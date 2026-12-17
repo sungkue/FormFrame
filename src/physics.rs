@@ -97,8 +97,11 @@ impl Spring {
     }
 }
 fn noise(t: f64, seed: u32) -> f64 {
-    let x = t.floor() as u32;
-    let f = t.fract();
+    // Warm-up runs before t=0. Wrap signed lattice indices and keep the
+    // interpolation fraction in [0, 1) on both sides of every cell boundary.
+    let cell = t.floor();
+    let x = cell as i64 as u32;
+    let f = t - cell;
     let value = |x: u32| {
         let mut v = x
             .wrapping_mul(1664525)
@@ -950,6 +953,18 @@ pub fn bake_clip(m: &Model, poses: &mut [Vec<Tr>], fps: f64, spec: &J) -> R<(J, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warmup_sway_is_bounded_and_continuous_at_negative_ticks() {
+        for i in -8..=0 {
+            let t = i as f64;
+            for u in [t - 1e-6, t + 1e-6] {
+                let v = noise(u, 0);
+                assert!(v.abs() <= 1.);
+                assert!((v - noise(t, 0)).abs() < 1e-9);
+            }
+        }
+    }
+
     #[test]
     fn secondary_checkpoints_follow_pose_and_air_edits_bit_exactly() -> R<()> {
         let m = Model {

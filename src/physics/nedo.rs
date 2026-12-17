@@ -61,7 +61,7 @@ fn seams(points: &[V], faces: &[[u32; 3]], masks: &mut [[f64; 3]]) -> Vec<bool> 
         .iter_mut()
         .enumerate()
         .map(|(i, mask)| {
-            let (lo, hi) = bounds[parent[i]];
+            let (lo, hi) = bounds[root(&mut parent, i)];
             let Some(k) = (0..4).find(|&k| hi[k] - lo[k] > 1e-8) else {
                 return true;
             };
@@ -269,20 +269,22 @@ impl Cloth {
             if let Some(range) = range {
                 for (i, &vertex) in range.clone().zip(used) {
                     let target = p.pt(self.skin[vertex]);
-                    let velocity = if initial {
-                        V::default()
-                    } else {
-                        (target - self.targets[i]) * (1. / DT)
-                    };
-                    let [skirt, l, r] = self.masks[i];
-                    let k = usize::from(l.max(r) > skirt);
-                    self.accelerations
-                        .push(wind * self.wind[k] - velocity * self.drag[k]);
+                    self.accelerations.push(target - self.targets[i]);
                     self.targets[i] = target;
                 }
             } else {
                 self.body.extend(used.iter().map(|&i| p.pt(self.skin[i])));
             }
+        }
+        let restart = initial || self.solver.reset_on_cut(&self.accelerations, &self.body);
+        for (delta, &[skirt, l, r]) in self.accelerations.iter_mut().zip(&self.masks) {
+            let k = usize::from(l.max(r) > skirt);
+            let velocity = if restart {
+                V::default()
+            } else {
+                *delta * (1. / DT)
+            };
+            *delta = wind * self.wind[k] - velocity * self.drag[k];
         }
         self.solver.step(
             &self.targets,
@@ -356,5 +358,69 @@ mod tests {
             [false, false, true, true, false, false]
         );
         assert!(masks[4][0] > 0.);
+    }
+}
+
+#[test]
+fn cloth_seams_ignore_panel_index_order() {
+    // Two separate three-row panels per variant, no rig weights: top edge must be the seam,
+    // and mask[0] must become the normalized top-edge fraction (0, 0.5, 1) per panel.
+    // Vertex index permutations and face order stress connected-component root lookup.
+    for v in 0..8usize {
+        let n = 2 + v;
+        let total = 6 * n;
+        let perm = |l: usize| match v % 4 {
+            0 => l,
+            1 => total - 1 - l,
+            2 => (l + total / 3) % total,
+            _ => {
+                if l % 2 == 0 {
+                    l / 2
+                } else {
+                    total - 1 - l / 2
+                }
+            }
+        };
+        let mut points = vec![V(0., 0., 0.); total];
+        let mut want = vec![(false, 0.0f64); total];
+        let mut faces = Vec::new();
+        for p in 0..2usize {
+            let h = if p == 0 { 1.0 } else { 1.0 + v as f64 };
+            for r in 0..3usize {
+                for j in 0..n {
+                    let l = perm(p * 3 * n + r * n + j);
+                    let y = 3.0 * p as f64 + h * (1.0 - 0.5 * r as f64);
+                    let x = j as f64 * 0.1 + 10.0 * p as f64;
+                    points[l] = V(x as _, y as _, p as _);
+                    want[l] = (r == 0, 0.5 * r as f64);
+                }
+            }
+            let id = |rr: usize, jj: usize| perm(p * 3 * n + rr * n + jj);
+            for r in 0..2usize {
+                for j in 0..n - 1 {
+                    let (a, b, c, d) = (id(r, j), id(r + 1, j), id(r, j + 1), id(r + 1, j + 1));
+                    faces.push([a as _, b as _, c as _]);
+                    faces.push([c as _, b as _, d as _]);
+                }
+            }
+        }
+        if v % 2 == 1 {
+            faces.reverse();
+        }
+        let mut masks = vec![[0.; 3]; total];
+        let got = seams(&points, &faces, &mut masks);
+        assert_eq!(got.len(), total, "variant {v}: seam count mismatch");
+        for i in 0..total {
+            assert_eq!(
+                got[i], want[i].0,
+                "variant {v} vertex {i}: seam flag (want top edge only)"
+            );
+            let m = masks[i][0] as f64;
+            assert!(
+                (m - want[i].1).abs() < 1e-4,
+                "variant {v} vertex {i}: mask[0]={m}, want top-edge fraction {}",
+                want[i].1
+            );
+        }
     }
 }

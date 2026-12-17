@@ -656,7 +656,8 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             // Spool up over 0..1.5s, accelerate to V_R = max(0.35 * duration), rotate & climb!
             let t_spool = (duration_s * 0.14).min(1.6);
             let accel_est = (max_thrust_n / mass - ground.mu_roll * 9.80665).max(3.0);
-            let t_rot = (vr / accel_est + t_spool * 0.5).clamp(t_spool + 0.5, duration_s * 0.65);
+            let latest = duration_s * 0.65;
+            let t_rot = (vr / accel_est + t_spool * 0.5).clamp((t_spool + 0.5).min(latest), latest);
             commands = vec![
                 CommandKey {
                     t: 0.0,
@@ -755,8 +756,14 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
             }
             let init_alpha = j["approach_alpha_deg"].opt_f(4.5)?;
             let flare_alpha = j["flare_alpha_deg"].opt_f(11.5)?;
-            let t_flare = (approach_t - flare_h / (speed0 * glide_rad.sin()).max(2.0))
-                .clamp(0.4, approach_t - 0.3);
+            // Compress the authored margins proportionally on very short shots.
+            let t_flare = if approach_t < 0.7 {
+                approach_t * (0.4 / 0.7)
+            } else {
+                (approach_t - flare_h / (speed0 * glide_rad.sin()).max(2.0))
+                    .clamp(0.4, (approach_t - 0.3).max(0.4))
+            };
+            let rollout = ((duration_s - approach_t) / 1.1).min(1.0);
             commands = vec![
                 CommandKey {
                     t: 0.0,
@@ -789,7 +796,7 @@ fn build_config(j: &J, fallback_duration_s: f64) -> R<SolverConfig> {
                     on_ground_align: false,
                 },
                 CommandKey {
-                    t: approach_t + 0.3,
+                    t: approach_t + 0.3 * rollout,
                     throttle: -0.25,
                     brake: 0.75,
                     force_local: V::default(),
@@ -1081,6 +1088,15 @@ fn attitude_target(
 }
 
 fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
+    eval_sample(cfg, st, t, None)
+}
+
+fn eval_sample(
+    cfg: &SolverConfig,
+    st: State6,
+    t: f64,
+    gravity: Option<&mut V>,
+) -> (Deriv6, bool, f64) {
     let cmd = eval_command(&cfg.commands, t);
     let m = st.mass.max(1e-3);
 
@@ -1090,6 +1106,11 @@ fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
         let r = st.pos - body.pos;
         let dist = r.len().max(body.radius * 0.5);
         f_world = f_world - r * (body.mu * m / (dist * dist * dist));
+    }
+
+    // Only the first RK stage reports the accelerometer reading.
+    if let Some(out) = gravity {
+        *out = f_world * (1.0 / m);
     }
 
     // 2. Engine thrust + omnidirectional local/world forces (reverser clamped smoothly near zero ground speed).
@@ -1494,7 +1515,8 @@ fn integrate(
             bmax.2.max(state.pos.2),
         );
 
-        let (k1, grounded, hflux) = eval_derivs(cfg, state, t);
+        let mut gravity = V::default();
+        let (k1, grounded, hflux) = eval_sample(cfg, state, t, Some(&mut gravity));
         if grounded && !was_grounded && step > 2 && touchdown_s.is_none() {
             touchdown_s = Some(t);
         }
@@ -1503,7 +1525,7 @@ fn integrate(
         }
         was_grounded = grounded;
         max_speed = max_speed.max(state.vel.len());
-        peak_g = peak_g.max((k1.dvel - cfg.uniform_gravity).len() / 9.80665);
+        peak_g = peak_g.max((k1.dvel - gravity).len() / 9.80665);
         peak_heat_flux = peak_heat_flux.max(hflux);
 
         if step == steps {
@@ -1561,11 +1583,14 @@ fn integrate(
     let n_frames = (cfg.duration_s * fps).round().max(1.0) as usize + 1;
     let frame_pts: Vec<V> = (0..n_frames)
         .map(|f| {
-            samples[(f as f64 / fps / DT)
-                .round()
-                .min(samples.len() as f64 - 1.0) as usize]
-                .1
-                .t
+            // Match the rendered track between ticks, including its short final tick.
+            let t = f as f64 / fps;
+            let i = ((t / DT) as usize).min(samples.len() - 1);
+            let (ta, a) = samples[i];
+            match samples.get(i + 1) {
+                Some(&(tb, b)) if tb > ta => a.t.lerp(b.t, ((t - ta) / (tb - ta)).clamp(0., 1.)),
+                _ => a.t,
+            }
         })
         .collect();
     let arc = analyze_trajectory(&frame_pts, fps, &BTreeSet::new());
@@ -1615,6 +1640,41 @@ fn integrate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_motion_has_uniform_arc_spacing_between_ticks() -> R<()> {
+        let spec = parse(br#"{"kind":"free_6dof","gravity":[0,0,0],"vel":[10,0,0]}"#)?;
+        for fps in [24., 25., 50., 240.] {
+            let traj = solve(&spec, fps, 1.)?;
+            let peak = traj.report["arc_qa"]["peak_spacing_m"].f()?;
+            assert!((peak - 10. / fps).abs() < 1e-8, "{fps}: {peak}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_runway_programs_keep_commands_in_time_order() -> R<()> {
+        for kind in ["glideslope_landing", "runway_takeoff"] {
+            let spec = parse(format!(r#"{{"kind":"{kind}"}}"#).as_bytes())?;
+            for duration in [0.1, 0.5, 1.6, 0.7 / 0.42, 2.0, 10.0] {
+                let cfg = build_config(&spec, duration)?;
+                assert!(cfg.commands.windows(2).all(|w| w[0].t <= w[1].t));
+                assert_eq!(cfg.commands.last().unwrap().t, duration);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peak_g_excludes_all_gravitational_acceleration() -> R<()> {
+        let j = parse(
+            br#"{"kind":"free_6dof","pos":[0,100,0],"gravity":[0,-1,0],
+            "gravity_bodies":[{"radius":10,"mu":98066.5}]}"#,
+        )?;
+        let traj = solve(&j, 24., 0.1)?;
+        assert!(traj.report["peak_g"].f()? < 1e-10);
+        Ok(())
+    }
 
     #[test]
     fn late_edit_restores_motion_and_qa_from_a_common_checkpoint() -> R<()> {

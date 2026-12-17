@@ -149,7 +149,10 @@ fn integrate(
                 ]);
             }
             for c in &s.cols {
-                args.extend([v4([c.x, c.z, c.r, c.rest_push]), v4([c.vx, c.vz, 0., 0.])]);
+                args.extend([
+                    v4([c.x, c.z, c.r, c.rest_push]),
+                    v4([c.vx, c.vz, c.travel[0], c.travel[1]]),
+                ]);
             }
             if args.len() > max / 16 || args.iter().flatten().any(|x| !x.is_finite()) {
                 return Err("forcing out of range".into());
@@ -167,7 +170,7 @@ fn integrate(
                 let prog = state.programs[3];
                 gl.use_program(prog);
                 gl.u1i(prog, "parity", parity);
-                gl.u1i(prog, "count", (iterations - k).min(3) as i32);
+                gl.u1i(prog, "count", (iterations - k) as i32);
                 state.run(3, n.div_ceil(10), [4, 4, 4, 4, 0, 1])?;
                 parity ^= 1;
             }
@@ -298,7 +301,7 @@ fn compute_bake_holds_frames_and_replays() {
         vorticity: 0.,
         ..Default::default()
     };
-    let make = |start| {
+    let make = |start, sweep: bool| {
         let mut key = FluidKey::new(&cfg, start, 4, [0.; 2]);
         for f in 0..5 {
             let mut steps = Vec::new();
@@ -325,15 +328,32 @@ fn compute_bake_holds_frames_and_replays() {
                     center: [if f >= 3 { 0.4 } else { 0. }, 0.],
                     dt: 1. / 48.,
                     vents,
-                    cols: Vec::new(),
+                    cols: if sweep && f == 1 {
+                        vec![ActiveCollider {
+                            x: 0.5,
+                            z: 0.,
+                            r: 0.14,
+                            travel: [1., 0.],
+                            vx: 0.,
+                            vz: 0.,
+                            rest_push: 0.,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             key.frames.push(steps);
         }
         bake(&cfg, Arc::new(key), 64 << 20).unwrap()
     };
-    let full = make(0);
-    let tail = make(2);
+    let full = make(0, false);
+    let tail = make(2, false);
+    let swept = make(0, true);
+    let mid = cfg.gas_n * cfg.gas_n / 2;
+    let density = |frame: &FluidFrameSnapshot| frame.expand(&cfg).unwrap().gas[mid][0];
+    assert!(density(full.frames[1].as_ref().unwrap()) > 0.);
+    assert_eq!(density(swept.frames[1].as_ref().unwrap()), 0.);
     let frame = |i: usize| full.frames[i].as_ref().unwrap();
     assert_eq!(frame(1).bands, frame(2).bands);
     for f in 2..5 {

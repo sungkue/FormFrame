@@ -122,9 +122,10 @@ void main(){
   v+=wind.y*dt*(eddy(x*2.2+now*vec2(.7,-.5))+.7*eddy(x*5.1-now*vec2(.9,1.1)+17.));
  v=limited(ventForce(v*exp(-wind.z*dt),x));
  vec2 body;
- v=solidAt(x,body)?body:entrain(v,x,h);
+ bool solid=solidAt(x,body);
+ v=solid?body:entrain(v,x,h);
  if(any(isnan(v))||any(isinf(v)))v=vec2(0);
- E[index2(i,N)]=vec4(v,state.zw);
+ E[index2(i,N)]=vec4(v,state.z,float(solid));
  // A band's own curl never moves its psi, so only the scaled carrier appears here.
  ivec2 s=previous(i);
  vec2 travel=carrier(s)*dt/h;

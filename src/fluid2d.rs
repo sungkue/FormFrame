@@ -237,7 +237,6 @@ struct GridStep {
 
 impl PartialEq for GridStep {
     fn eq(&self, other: &Self) -> bool {
-        let col = |c: &ActiveCollider| [c.x, c.z, c.r, c.vx, c.vz, c.rest_push].map(f64::to_bits);
         self.dt.to_bits() == other.dt.to_bits()
             && self.center.map(f64::to_bits) == other.center.map(f64::to_bits)
             && self
@@ -245,7 +244,11 @@ impl PartialEq for GridStep {
                 .iter()
                 .map(ActiveVent::cache_bits)
                 .eq(other.vents.iter().map(ActiveVent::cache_bits))
-            && self.cols.iter().map(col).eq(other.cols.iter().map(col))
+            && self
+                .cols
+                .iter()
+                .map(ActiveCollider::cache_bits)
+                .eq(other.cols.iter().map(ActiveCollider::cache_bits))
     }
 }
 
@@ -269,9 +272,7 @@ impl std::hash::Hash for FluidKey {
                 v.cache_bits().hash(h);
             }
             for c in &step.cols {
-                [c.x, c.z, c.r, c.vx, c.vz, c.rest_push]
-                    .map(f64::to_bits)
-                    .hash(h);
+                c.cache_bits().hash(h);
             }
         }
     }
@@ -500,8 +501,47 @@ fn push_weight(w: f64, steps: f64) -> f64 {
     }
 }
 
+// Preserve the original edge fade at the 60 Hz reference step used by vents.
+fn rim_retention(rim: f64, dt: f64) -> f64 {
+    if dt > 0. {
+        smoothstep(0., 0.03, rim).powf(60. * dt)
+    } else {
+        1.
+    }
+}
+
+impl ActiveCollider {
+    fn cache_bits(&self) -> [u64; 8] {
+        [
+            self.x,
+            self.z,
+            self.r,
+            self.vx,
+            self.vz,
+            self.rest_push,
+            self.travel[0],
+            self.travel[1],
+        ]
+        .map(f64::to_bits)
+    }
+
+    // Only gas exclusion sweeps the path. Pressure and slip use the current pose.
+    fn swept(&self, x: f64, z: f64) -> bool {
+        let [dx, dz] = self.travel;
+        let (mut u, mut v) = (x - self.x, z - self.z);
+        let len2 = dx * dx + dz * dz;
+        if len2 > 0. {
+            let t = (-(u * dx + v * dz) / len2).clamp(0., 1.);
+            u += t * dx;
+            v += t * dz;
+        }
+        u * u + v * v < self.r * self.r
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ActiveCollider {
+    travel: [f64; 2],
     x: f64,
     z: f64,
     r: f64,
@@ -848,45 +888,49 @@ impl FluidGrid {
     fn project_hat_to_vel(&mut self, jacobi: usize, cols: &[ActiveCollider]) {
         let n = self.vel_n;
         let h = self.size_m / n as f64;
-        let inv2h = 1.0 / (2.0 * h);
-
-        let win = self.window;
-        let size_m = self.size_m;
-        let vel_hat = &self.vel_hat;
-        let sample_s = |x: isize, y: isize| -> [f64; 2] {
-            let cx = x.clamp(0, n as isize - 1) as usize;
-            let cy = y.clamp(0, n as isize - 1) as usize;
-            let u = (cx as f64 + 0.5) / n as f64;
-            let v = (cy as f64 + 0.5) / n as f64;
-            let wx = win[0] + u * size_m;
-            let wz = win[1] + v * size_m;
-            if let Some(col) = Self::collider_at(cols, wx, wz) {
-                [col.vx, col.vz]
-            } else {
-                vel_hat[cy * n + cx]
-            }
-        };
-
-        // Pass 3: divergence
-        for y in 0..n {
-            for x in 0..n {
-                let l = sample_s(x as isize - 1, y as isize);
-                let r = sample_s(x as isize + 1, y as isize);
-                let d = sample_s(x as isize, y as isize - 1);
-                let u = sample_s(x as isize, y as isize + 1);
-                self.div[y * n + x] = (r[0] - l[0] + u[1] - d[1]) * inv2h;
+        let inv_h = h.recip();
+        let mut inside_col = std::mem::take(&mut self.solid);
+        inside_col.resize(n * n, false);
+        if cols.is_empty() {
+            inside_col.fill(false);
+        } else {
+            for y in 0..n {
+                for x in 0..n {
+                    let (wx, wz) = self.world_of(
+                        self.window,
+                        (x as f64 + 0.5) / n as f64,
+                        (y as f64 + 0.5) / n as f64,
+                    );
+                    let idx = y * n + x;
+                    let body = Self::collider_at(cols, wx, wz);
+                    inside_col[idx] = body.is_some();
+                    if let Some(c) = body {
+                        self.vel_hat[idx] = [c.vx, c.vz];
+                    }
+                }
             }
         }
 
-        // Precompute collider mask on vel grid so Jacobi + grad stay fast
-        let mut inside_col = std::mem::take(&mut self.solid);
-        inside_col.resize(n * n, false);
+        // Positive faces belong to this cell. A face touching a solid moves
+        // with it. Backward divergence times forward gradient gives exactly
+        // the five-point Laplacian used below, including short wavelengths.
         for y in 0..n {
-            let uv_y = (y as f64 + 0.5) / n as f64;
             for x in 0..n {
-                let uv_x = (x as f64 + 0.5) / n as f64;
-                let (wx, wz) = self.world_of(self.window, uv_x, uv_y);
-                inside_col[y * n + x] = Self::collider_at(cols, wx, wz).is_some();
+                let i = y * n + x;
+                if inside_col[i] {
+                    self.div[i] = 0.;
+                    continue;
+                }
+                if x + 1 < n && inside_col[i + 1] {
+                    self.vel_hat[i][0] = self.vel_hat[i + 1][0];
+                }
+                if y + 1 < n && inside_col[i + n] {
+                    self.vel_hat[i][1] = self.vel_hat[i + n][1];
+                }
+                let [u, v] = self.vel_hat[i];
+                let left = if x == 0 { u } else { self.vel_hat[i - 1][0] };
+                let down = if y == 0 { v } else { self.vel_hat[i - n][1] };
+                self.div[i] = (u - left + v - down) * inv_h;
             }
         }
 
@@ -919,48 +963,29 @@ impl FluidGrid {
                     let pd = sample_p(x as isize, y as isize - 1);
                     let pu = sample_p(x as isize, y as isize + 1);
                     let val = (pl + pr + pd + pu - self.div[idx] * h2) * 0.25;
+                    // One half-weight sweep annihilates the checkerboard mode
+                    // (ordinary Jacobi would only flip its sign each pass).
+                    let val = if iter == 0 { 0.5 * (here + val) } else { val };
                     dst[idx] = if val.is_finite() { val } else { 0.0 };
                 }
             }
         }
 
-        // Pass 5: Subtract pressure gradient and apply slip at colliders
+        // Pass 5: solid faces have zero pressure gradient. Open faces use
+        // zero exterior pressure, as in the fine and coarse pressure solves.
         for y in 0..n {
-            let uv_y = (y as f64 + 0.5) / n as f64;
             for x in 0..n {
-                let uv_x = (x as f64 + 0.5) / n as f64;
-                let (wx, wz) = self.world_of(self.window, uv_x, uv_y);
                 let idx = y * n + x;
-                let here = self.p[idx];
-                let sample_p = |nx: isize, ny: isize| -> f64 {
-                    if nx < 0 || ny < 0 || nx >= n as isize || ny >= n as isize {
-                        0.0
-                    } else {
-                        let ni = ny as usize * n + nx as usize;
-                        if inside_col[ni] { here } else { self.p[ni] }
-                    }
-                };
-                let pl = sample_p(x as isize - 1, y as isize);
-                let pr = sample_p(x as isize + 1, y as isize);
-                let pd = sample_p(x as isize, y as isize - 1);
-                let pu = sample_p(x as isize, y as isize + 1);
-                let mut vx = self.vel_hat[idx][0] - (pr - pl) * inv2h;
-                let mut vz = self.vel_hat[idx][1] - (pu - pd) * inv2h;
-                for &col in cols {
-                    let ox = wx - col.x;
-                    let oz = wz - col.z;
-                    let r = (ox * ox + oz * oz).sqrt();
-                    if r < col.r {
-                        vx = col.vx;
-                        vz = col.vz;
-                    } else if r < col.r + 1.5 * h && r > 1e-6 {
-                        let nx = ox / r;
-                        let nz = oz / r;
-                        let vn = (vx - col.vx) * nx + (vz - col.vz) * nz;
-                        vx -= nx * vn;
-                        vz -= nz * vn;
-                    }
+                if inside_col[idx] {
+                    self.vel[idx] = self.vel_hat[idx];
+                    continue;
                 }
+                let here = self.p[idx];
+                let pressure = |i: usize| if inside_col[i] { here } else { self.p[i] };
+                let pr = if x + 1 < n { pressure(idx + 1) } else { 0. };
+                let pu = if y + 1 < n { pressure(idx + n) } else { 0. };
+                let vx = self.vel_hat[idx][0] - (pr - here) * inv_h;
+                let vz = self.vel_hat[idx][1] - (pu - here) * inv_h;
                 self.vel[idx] = if vx.is_finite() && vz.is_finite() {
                     [vx, vz]
                 } else {
@@ -1103,11 +1128,13 @@ impl FluidGrid {
                     0.0
                 };
                 let mut left = (gr * thin_k - erode_term).max(0.0);
-                if Self::collider_at(cols, wx, wz).is_some() {
+                if cols.iter().any(|c| c.swept(wx, wz)) {
                     left = 0.0;
                 }
                 let rim = uv_x.min(1.0 - uv_x).min(uv_y).min(1.0 - uv_y);
-                left *= smoothstep(0.0, 0.03, rim);
+                if rim < 0.03 {
+                    left *= rim_retention(rim, dt);
+                }
                 let nh = (high + (cfg.settle_y - high) * sink_k).clamp(0.0, cfg.size_m);
                 self.gas[idx] = if left.is_finite() && nh.is_finite() {
                     [left, left * nh]
@@ -1732,8 +1759,9 @@ impl FluidSystem {
                             vx *= col.max_speed / sp;
                             vz *= col.max_speed / sp;
                         }
-                        prev_cols[ci] = Some(pos);
+                        let prev = prev_cols[ci].replace(pos).unwrap_or(pos);
                         active_cols.push(ActiveCollider {
+                            travel: [pos.0 - prev.0, pos.2 - prev.2],
                             x: pos.0,
                             z: pos.2,
                             r: col.radius,
@@ -2247,6 +2275,34 @@ mod tests {
     }
 
     #[test]
+    fn projection_removes_short_waves_and_checkerboards() {
+        for checker in [false, true] {
+            let mut grid = FluidGrid::new(64, 64, 64., [0.; 2]);
+            for y in 0..64 {
+                for x in 0..64 {
+                    grid.vel_hat[y * 64 + x] = if checker {
+                        [if (x + y) % 2 == 0 { 1. } else { -1. }; 2]
+                    } else {
+                        [[0., 1., 0., -1.][x % 4], 0.]
+                    };
+                }
+            }
+            grid.project_hat_to_vel(20, &[]);
+            // More than 20 cells from the open window the modes are exact
+            // eigenvectors. After damping, their residual factors are 0
+            // and (3/4) * (1/2)^19 respectively.
+            for y in 22..42 {
+                for x in 22..42 {
+                    let i = y * 64 + x;
+                    let v = &grid.vel;
+                    let div = v[i][0] - v[i - 1][0] + v[i][1] - v[i - 64][1];
+                    assert!(div.abs() < 2e-6, "checker={checker} div={div}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn projection_reduces_divergence() {
         let mut grid = FluidGrid::new(32, 64, 4.0, [0.0, 0.0]);
         for y in 0..32 {
@@ -2332,6 +2388,63 @@ mod tests {
     }
 
     #[test]
+    fn fast_disc_clears_between_samples_without_widening() {
+        for volumetric in [false, true] {
+            let cfg = Fluid2dConfig {
+                vel_n: 32,
+                gas_n: 64,
+                size_m: 4.0,
+                volumetric,
+                thin: 0.,
+                erode: 0.,
+                ..Default::default()
+            };
+            let mut grid = FluidGrid::new(32, 64, 4., [0.; 2]);
+            grid.gas.fill([0.8, 0.3]);
+            let mut body = ActiveCollider {
+                travel: [0.; 2],
+                x: 0.,
+                z: 0.,
+                r: 0.05,
+                vx: 12.,
+                vz: 0.,
+                rest_push: 0.,
+            };
+            grid.step(&cfg, 1. / 60., [0.; 2], &[], &[body], |_| None);
+            body.x = 0.2;
+            body.travel = [0.2, 0.];
+            grid.step(&cfg, 1. / 60., [0.; 2], &[], &[body], |_| None);
+            assert_eq!(grid.gas[32 * 64 + 33][0], 0.);
+            assert!(grid.gas[34 * 64 + 33][0] > 0.);
+        }
+    }
+
+    #[test]
+    fn solid_velocity_wins_over_a_neighbouring_slip_shell() {
+        let body = ActiveCollider {
+            travel: [0.; 2],
+            x: 0.0625,
+            z: 0.0625,
+            r: 0.25,
+            vx: 1.0,
+            vz: 0.5,
+            rest_push: 0.0,
+        };
+        let neighbour = ActiveCollider {
+            travel: [0.; 2],
+            x: body.x + 0.55,
+            vx: -1.0,
+            ..body
+        };
+        for cols in [[body, neighbour], [neighbour, body]] {
+            let mut grid = FluidGrid::new(32, 64, 4.0, [0.0; 2]);
+            grid.project_hat_to_vel(4, &cols);
+            // Cell 17 lies inside the body but also in the neighbour's slip shell.
+            assert_eq!(grid.vel[16 * 32 + 17], [body.vx, body.vz]);
+        }
+    }
+
+    #[test]
     fn collider_disc_excludes_gas_and_deflects_flow() {
         let cfg = Fluid2dConfig {
             vel_n: 32,
@@ -2344,6 +2457,7 @@ mod tests {
         let mut grid = FluidGrid::new(32, 64, 4.0, [0.0, 0.0]);
         grid.gas.fill([0.8, 0.3]);
         let cols = [ActiveCollider {
+            travel: [0.; 2],
             x: 0.0,
             z: 0.0,
             r: 0.5,
@@ -2520,6 +2634,13 @@ mod tests {
             grid.apply_forces_into_hat(&cfg, 1. / 60., &vents, &[], |_| None);
             assert!(grid.vel_hat.iter().all(|v| *v == [0., 0.]));
         }
+    }
+
+    #[test]
+    fn edge_fade_tracks_elapsed_time_not_grid_steps() {
+        let base = rim_retention(0.015, 1. / 60.);
+        assert!((base - 0.5).abs() < 1e-12);
+        assert!((rim_retention(0.015, 1. / 240.).powi(4) - base).abs() < 1e-12);
     }
 
     #[test]

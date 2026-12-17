@@ -1,7 +1,7 @@
 // 1-3 fused Jacobi iterations. Each 16x16 group loads one cell per thread and
 // writes the central 10x10 tile, so dispatch (N+9)/10 groups per axis.
 uniform int parity; // read half of P; the other half is written
-uniform int count;
+uniform int count; // sweeps remaining, including this dispatch
 const int AIR=0,SOLID=1,OUTSIDE=2;
 shared float tileP[2][256];
 shared float tileRhs[256];
@@ -39,6 +39,7 @@ void main(){
    float here=tileP[src][k];
    value=.25*(neighbour(src,k-1,here)+neighbour(src,k+1,here)
     +neighbour(src,k-16,here)+neighbour(src,k+16,here)-tileRhs[k]);
+   if(count==jacobi&&r==1)value=.5*(here+value);
    if(isnan(value)||isinf(value))value=0.;
    tileP[r&1][k]=value;
   }
