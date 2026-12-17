@@ -232,8 +232,10 @@ pub(super) fn protect(
         };
         let mut joints = ids.map(|i| w[i].1);
         let [shoulder, elbow, wrist] = joints;
-        let pad = if profile.hand[side] > 0. {
-            profile.hand[side]
+        // The hand envelope can include the full finger length on rigs without
+        // knuckles. Use the forearm radius up to the wrist and test digits below.
+        let pad = if profile.forearm[side] > 0. {
+            profile.forearm[side]
         } else {
             ARM_RATIO * (wrist - elbow).len()
         };

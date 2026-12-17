@@ -31,6 +31,7 @@ pub(super) struct Profile {
     pub torso: f64,
     pub depth: f64,
     pub hand: [f64; 2],
+    pub forearm: [f64; 2],
     pub parts: Vec<Part>,
 }
 
@@ -287,6 +288,7 @@ impl Profile {
             torso: radius,
             depth: radius,
             hand: [0.; 2],
+            forearm: [0.; 2],
         };
         for (k, part) in profile.parts.iter_mut().enumerate() {
             let r = envelope(&mut distances[k], part.r);
@@ -299,6 +301,8 @@ impl Profile {
             }
             if let Hand(s) = part.kind {
                 profile.hand[s] = part.r;
+            } else if let Fore(s) = part.kind {
+                profile.forearm[s] = part.r;
             }
         }
         profile
