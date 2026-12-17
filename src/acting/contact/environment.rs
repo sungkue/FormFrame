@@ -2,8 +2,77 @@
 
 use crate::math::V;
 
+/// Static world AABB of a scene obstacle (`contact_role != "ignore"`).
+#[derive(Clone, Debug)]
+pub(crate) struct Obstacle {
+    pub label: String,
+    pub lo: V,
+    pub hi: V,
+}
+
 /// Gap (m) still counted as touching; absorbs sweep rounding.
 const TOUCH: f64 = 1e-9;
+
+/// Vertical lift (m) needed to keep a sphere `(p, r)` above the top face of obstacle `lo..hi`.
+///
+/// When `from_above` is true (e.g. a hand approaching or withdrawing a prop resting on top of
+/// a counter), any penetration below `hi.1 + r` within the horizontal footprint is lifted back
+/// onto the top face, even if the unconstrained motion dipped below `lo.1`.
+pub(super) fn surface_lift(p: V, r: f64, lo: V, hi: V, from_above: bool) -> f64 {
+    if p.0 < lo.0 - r || p.0 > hi.0 + r || p.2 < lo.2 - r || p.2 > hi.2 + r {
+        return 0.;
+    }
+    let top = hi.1 + r;
+    if p.1 >= top - TOUCH {
+        return 0.;
+    }
+    if from_above || p.1 > lo.1 - r {
+        top - p.1
+    } else {
+        0.
+    }
+}
+
+/// Largest vertical lift across `points` against `obstacles`, with the winning obstacle index.
+pub(super) fn max_surface_lift(
+    points: &[(V, f64)],
+    obstacles: &[Obstacle],
+    from_above: bool,
+) -> (f64, Option<usize>) {
+    let mut best = 0.;
+    let mut hit = None;
+    for (idx, obs) in obstacles.iter().enumerate() {
+        for &(p, r) in points {
+            let lift = surface_lift(p, r, obs.lo, obs.hi, from_above);
+            if lift > best {
+                best = lift;
+                hit = Some(idx);
+            }
+        }
+    }
+    (best, hit)
+}
+
+/// Highest obstacle top face supporting `target` (e.g. a prop on a counter or tray).
+pub(crate) fn supporting_top(
+    target: V,
+    obstacles: &[Obstacle],
+    margin: f64,
+) -> Option<(f64, usize)> {
+    obstacles
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            target.0 >= o.lo.0 - margin
+                && target.0 <= o.hi.0 + margin
+                && target.2 >= o.lo.2 - margin
+                && target.2 <= o.hi.2 + margin
+                && o.hi.1 <= target.1 + 0.02
+                && target.1 - o.hi.1 <= 0.45
+        })
+        .max_by(|(_, a), (_, b)| a.hi.1.total_cmp(&b.hi.1))
+        .map(|(i, o)| (o.hi.1, i))
+}
 
 /// Horizontal world offset that moves an actor of radius `r` heading from `prev` to `p` out of the box `lo..hi`.
 ///
@@ -147,5 +216,36 @@ mod tests {
         assert_at(resolve((-0.9, 0.), (-0.9, 0.)), (-1.5, 0.));
         assert_at(resolve((-0.9, 0.), (0.6, 0.)), (-1.5, 0.));
         assert_at(resolve((-0.9, 0.), (3., 0.)), (-1.5, 0.));
+    }
+
+    #[test]
+    fn surface_lift_keeps_hand_above_counter_top() {
+        // Counter top centred at [0, 0.65, 0], size [3.21, 0.06, 0.463] -> y in [0.62, 0.68].
+        let obs = Obstacle {
+            label: "counter_top".into(),
+            lo: V(-1.605, 0.62, -0.2315),
+            hi: V(1.605, 0.68, 0.2315),
+        };
+        let card = V(0.16, 0.707, 0.107);
+        assert_eq!(
+            supporting_top(card, std::slice::from_ref(&obs), 0.05),
+            Some((0.68, 0))
+        );
+        // Above the counter with clearance -> 0 lift.
+        assert_eq!(
+            surface_lift(V(0.16, 0.72, 0.107), 0.02, obs.lo, obs.hi, true),
+            0.
+        );
+        // Dipping into the counter top -> lifted to hi.1 + r = 0.70.
+        let lift = surface_lift(V(0.16, 0.65, 0.107), 0.02, obs.lo, obs.hi, true);
+        assert!((lift - 0.05).abs() < 1e-9, "got {lift}");
+        // Dipping below the counter bottom when approaching from above -> still lifted above top.
+        let deep = surface_lift(V(0.16, 0.55, 0.107), 0.02, obs.lo, obs.hi, true);
+        assert!((deep - 0.15).abs() < 1e-9, "got {deep}");
+        // Outside footprint -> untouched.
+        assert_eq!(
+            surface_lift(V(0.16, 0.65, 0.6), 0.02, obs.lo, obs.hi, true),
+            0.
+        );
     }
 }

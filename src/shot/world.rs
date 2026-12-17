@@ -231,6 +231,14 @@ impl World {
                 &cast(actors.as_slice(), labels.as_slice()),
                 &mut acting,
             );
+            crate::acting::contact::audit_hand_obstacles(
+                &cast(actors.as_slice(), labels.as_slice()),
+                script,
+                fps,
+                start,
+                end,
+                &mut acting,
+            );
             if throws != J::Null {
                 acting["throws"] = throws;
             }

@@ -3,6 +3,7 @@ use super::{CastRef, Script, To, Verb, flat};
 use crate::{R, body::Body, fail, json::*, math::*, model::Model};
 mod elbow;
 mod environment;
+pub(crate) use environment::{Obstacle, supporting_top};
 mod knee;
 pub(super) mod limits;
 mod manifold;
@@ -33,6 +34,8 @@ pub(crate) struct Pickup {
     pub two: bool,
     pub clearance: V,
     pub pad: V,
+    pub support_y: Option<f64>,
+    pub prop_half_y: f64,
 }
 pub(crate) struct Grip {
     pub start: f64,
@@ -73,6 +76,7 @@ pub(crate) struct Track {
     seat: Option<Seat>,
     pub pickups: Vec<Pickup>,
     pub grips: Vec<Grip>,
+    pub obstacles: Vec<Obstacle>,
     protected: [bool; 2],
     profile: Profile,
 }
@@ -111,6 +115,85 @@ impl Track {
     }
     pub(crate) fn offset(&self, t: f64) -> V {
         self.frame(t).offset
+    }
+    pub(crate) fn palm_inward(&self, side: usize) -> V {
+        self.profile.palm[side].inward
+    }
+    fn clamp_world_point(&self, pt: V, radius: f64, from_above: bool) -> V {
+        let (lift, _) = environment::max_surface_lift(&[(pt, radius)], &self.obstacles, from_above);
+        if lift > 0. { pt + V::Y * lift } else { pt }
+    }
+    fn enforce_hand_obstacles(&self, m: &Model, b: &Body, p: &mut [Tr], place: M, t: f64) {
+        if self.obstacles.is_empty() {
+            return;
+        }
+        let scale = place.0[1].len().max(1e-6);
+        for side in 0..2 {
+            let Some(chain) = b.arms[side].as_ref().and_then(|a| a.chain()) else {
+                continue;
+            };
+            let active_pick = self.pickups.iter().find(|pick| {
+                if pick.side != side {
+                    return false;
+                }
+                let dur = (pick.at - pick.start).max(f64::EPSILON);
+                t >= pick.start && t <= pick.end + dur
+            });
+            let active_grip = self
+                .grips
+                .iter()
+                .any(|g| g.side == side && t >= g.start - g.lead && t < g.end);
+            if active_pick.is_none() && !active_grip {
+                continue;
+            }
+            let from_above = active_pick.is_some_and(|pick| pick.support_y.is_some());
+            let hand_r = (self.profile.hand[side] * scale).max(0.018);
+            let pad_r = active_pick.map_or(hand_r * 0.65, |pick| {
+                (pick.prop_half_y + 0.004).max(hand_r * 0.65)
+            });
+            let finger_r = (hand_r * 0.45).max(0.008);
+            let h = chain[2];
+            let prefix = if side == 0 { "left_" } else { "right_" };
+            let finger_bones: Vec<usize> = b
+                .fingers
+                .iter()
+                .filter_map(|(name, &bone)| {
+                    (name.starts_with(prefix)
+                        || std::iter::successors(Some(bone), |&k| m.parent[k]).any(|k| k == h))
+                    .then_some(bone)
+                })
+                .collect();
+            for _ in 0..2 {
+                let mut world = m.world(p);
+                let mut pts = Vec::with_capacity(2 + finger_bones.len());
+                pts.push((place.pt(world[h].1), hand_r));
+                if let Some(pick) = active_pick {
+                    pts.push((place.pt(world[h].pt(pick.pad)), pad_r));
+                }
+                for &fb in &finger_bones {
+                    pts.push((place.pt(world[fb].1), finger_r));
+                }
+                let (lift, _) = environment::max_surface_lift(&pts, &self.obstacles, from_above);
+                if lift <= 1e-5 {
+                    break;
+                }
+                let saved_q = world[h].decomp().q;
+                let goal = world[h].1 + place.inv_dir(V::Y * lift);
+                let pole = elbow::pole(m, b, &world, side);
+                crate::kinematics::solve_prepared(
+                    m,
+                    p,
+                    chain,
+                    goal,
+                    (pole, true),
+                    Some(V::default()),
+                    &mut world,
+                );
+                let forward = saved_q.rot(self.profile.palm[side].along);
+                let clamped_q = limits::wrist(saved_q, forward, world[h].1 - world[chain[1]].1);
+                crate::kinematics::turn(m, p, &world, h, clamped_q * world[h].decomp().q.inv());
+            }
+        }
     }
     pub(crate) fn apply(&self, m: &Model, b: &Body, p: &mut [Tr], place: M, t: f64) {
         let f = self.frame(t);
@@ -217,14 +300,33 @@ impl Track {
             let w = m.world(p);
             let u = ((t - pick.start) / duration).clamp(0., 1.);
             let arc = ease(u * 1.5) * ease((1. - u) * if pick.overhead { 4.5 } else { 4. });
-            let want = w[chain[2]].pt(pick.pad)
-                + place.inv_dir(pick.delta * weight + pick.clearance * arc);
+            let ret_arc = if pick.support_y.is_some() && t > pick.end {
+                let ur = ((t - pick.end) / duration).clamp(0., 1.);
+                ease(ur * 3.) * ease((1. - ur) * 2.)
+            } else {
+                0.
+            };
+            let ret_lift = if ret_arc > 0. {
+                V::Y * (pick.clearance.1.max(0.04) * ret_arc)
+            } else {
+                V::default()
+            };
+            let mut want = w[chain[2]].pt(pick.pad)
+                + place.inv_dir(pick.delta * weight + pick.clearance * arc + ret_lift);
+            if !self.obstacles.is_empty() {
+                let scale = place.0[1].len().max(1e-6);
+                let pad_r = (pick.prop_half_y + 0.004)
+                    .max((self.profile.hand[pick.side] * scale).max(0.018) * 0.65);
+                let clamped =
+                    self.clamp_world_point(place.pt(want), pad_r, pick.support_y.is_some());
+                want = place.inv_dir(clamped - place.1);
+            }
             if let Some(delta) = pick.orientation {
                 let h = chain[2];
                 let q = w[h].decomp().q;
                 let contact = q * Q::default().slerp(delta, ease(u * 1.5) * weight);
                 let end = place.inv_dir(pick.target - place.1);
-                let at = if t <= pick.at && pick.overhead {
+                let mut at = if t <= pick.at && pick.overhead {
                     // Raise outside the silhouette, traverse above the handle, then lower.
                     let from = w[h].pt(pick.pad);
                     let travel = from.lerp(end, ease((u - 0.35) * 2.2));
@@ -238,6 +340,14 @@ impl Track {
                 } else {
                     want
                 };
+                if !self.obstacles.is_empty() {
+                    let scale = place.0[1].len().max(1e-6);
+                    let pad_r = (pick.prop_half_y + 0.004)
+                        .max((self.profile.hand[pick.side] * scale).max(0.018) * 0.65);
+                    let clamped =
+                        self.clamp_world_point(place.pt(at), pad_r, pick.support_y.is_some());
+                    at = place.inv_dir(clamped - place.1);
+                }
                 let goal = at - contact.rot(q.inv().rot(w[h].dir(pick.pad)));
                 let forward = contact.rot(self.profile.palm[pick.side].along);
                 let guide = elbow::pole(m, b, &w, pick.side) - forward * weight * 2.;
@@ -266,6 +376,7 @@ impl Track {
                 true,
                 Some(pick.pad),
             );
+            locked[pick.side] = true;
         }
         for g in &self.grips {
             let Some(&(centre, axes, entry)) = g.support.as_deref() else {
@@ -306,6 +417,7 @@ impl Track {
         }
         elbow::finish(m, b, p, &self.profile, locked);
         limits::distribute(m, b, p, self.protected);
+        self.enforce_hand_obstacles(m, b, p, place, t);
         for g in &self.grips {
             if t < g.start - g.lead || t >= g.end {
                 continue;
@@ -815,6 +927,17 @@ pub(crate) fn plan(
     if characters.is_empty() {
         return Ok((tracks, J::Null));
     }
+    let track_obstacles: Vec<Obstacle> = obstacles
+        .iter()
+        .map(|&(j, lo, hi)| Obstacle {
+            label: cast[j].label.to_string(),
+            lo,
+            hi,
+        })
+        .collect();
+    for &i in &characters {
+        tracks[i].as_mut().unwrap().obstacles = track_obstacles.clone();
+    }
     if characters.len() == 1 && obstacles.is_empty() {
         return Ok((tracks, J::Null));
     }
@@ -997,4 +1120,129 @@ pub(crate) fn plan(
             ),
         ]),
     ))
+}
+
+/// Audit `take` approach and withdrawal against obstacle top faces after props and grips are baked.
+/// Records residual penetration in `acting["contacts"]` and emits an `adjusted` diagnostic when
+/// an obstacle clearance constraint cannot be satisfied (e.g. arm reach or joint-limit exhaustion).
+pub(crate) fn audit_hand_obstacles(
+    cast: &[CastRef],
+    script: &Script,
+    fps: f64,
+    start: usize,
+    end: usize,
+    acting: &mut J,
+) {
+    let mut global_max = 0f64;
+    let mut checked = false;
+    for e in &script.items {
+        if e.verb != Verb::Take {
+            continue;
+        }
+        let Some(prop_idx) = e.prop else { continue };
+        let c = &cast[e.who];
+        let Some(track) = c.timeline.post.contact.as_ref() else {
+            continue;
+        };
+        if track.obstacles.is_empty() {
+            continue;
+        }
+        let side = usize::from(e.spec["side"].s().ok() != Some("L"));
+        let Some(chain) = c.timeline.body.arms[side].as_ref().and_then(|a| a.chain()) else {
+            continue;
+        };
+        let Some(pick) = track
+            .pickups
+            .iter()
+            .find(|p| p.side == side && (p.at - e.main_end).abs() < 1e-6)
+        else {
+            continue;
+        };
+        let dur = (pick.at - pick.start).max(f64::EPSILON);
+        let t0 = pick.start.max(0.);
+        let t1 = (pick.end + dur).min(end as f64 / fps);
+        let f0 = ((t0 * fps).floor().max(0.) as usize).max(start);
+        let f1 = ((t1 * fps).ceil() as usize).min(end);
+        if f0 > f1 {
+            continue;
+        }
+        checked = true;
+        let prop = &cast[prop_idx];
+        let prop_rest = prop.model.world(&prop.model.rest);
+        let prop_pts: Vec<V> = prop
+            .model
+            .meshes
+            .iter()
+            .flat_map(|m| m.skin(&prop_rest))
+            .collect();
+        let (prop_lo, prop_hi) = if prop_pts.is_empty() {
+            (V::default(), V::default())
+        } else {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &prop_pts {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p.a()[k]);
+                    hi[k] = hi[k].max(p.a()[k]);
+                }
+            }
+            (V::from(lo), V::from(hi))
+        };
+        let prop_corners: [V; 8] = [
+            V(prop_lo.0, prop_lo.1, prop_lo.2),
+            V(prop_hi.0, prop_lo.1, prop_lo.2),
+            V(prop_lo.0, prop_hi.1, prop_lo.2),
+            V(prop_hi.0, prop_hi.1, prop_lo.2),
+            V(prop_lo.0, prop_lo.1, prop_hi.2),
+            V(prop_hi.0, prop_lo.1, prop_hi.2),
+            V(prop_lo.0, prop_hi.1, prop_hi.2),
+            V(prop_hi.0, prop_hi.1, prop_hi.2),
+        ];
+        let from_above = pick.support_y.is_some();
+        let mut item_max = 0f64;
+        let mut worst_frame = f0;
+        let mut worst_obs = 0usize;
+        for f in f0..=f1 {
+            let t = f as f64 / fps;
+            let (w, place) = c.timeline.at(c.model, t);
+            let h = chain[2];
+            let mut pts = Vec::with_capacity(10);
+            pts.push((place.pt(w[h].1), 0.));
+            pts.push((place.pt(w[h].pt(pick.pad)), 0.));
+            if t >= pick.at && !prop_pts.is_empty() {
+                let (_, p_place) = prop.timeline.at(prop.model, t);
+                for &corner in &prop_corners {
+                    pts.push((p_place.pt(corner), 0.));
+                }
+            }
+            let (pen, hit) = environment::max_surface_lift(&pts, &track.obstacles, from_above);
+            if pen > item_max {
+                item_max = pen;
+                worst_frame = f;
+                if let Some(idx) = hit {
+                    worst_obs = idx;
+                }
+            }
+        }
+        global_max = global_max.max(item_max);
+        if item_max > 0.002 {
+            crate::system::adjusted(
+                &format!("script.{}.prop", e.k),
+                st(prop.label),
+                obj([
+                    ("obstacle", st(&track.obstacles[worst_obs].label)),
+                    ("frame", num(worst_frame)),
+                    (
+                        "penetration_m",
+                        J::Num(crate::motion_diff::round4(item_max)),
+                    ),
+                ]),
+                "obstacle_clearance_unmet",
+            );
+        }
+    }
+    if checked && matches!(acting["contacts"], J::Obj(_)) {
+        acting["contacts"]["max_hand_obstacle_penetration_m"] =
+            J::Num(crate::motion_diff::round4(global_max));
+    }
 }

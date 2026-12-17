@@ -747,3 +747,76 @@ fn low_take_lifts_a_floor_card_without_a_teleport() {
     assert!(y[24].abs() < 0.01 && y[62] > 0.45, "{y:?}");
     assert!(y.windows(2).all(|v| (v[1] - v[0]).abs() < 0.15), "{y:?}");
 }
+
+#[test]
+fn take_over_counter_obstacle_keeps_hand_and_card_above_surface() {
+    let dir = scene("w3g_counter_card");
+    block(dir.path(), "counter_top", [3.21, 0.06, 0.463]);
+    block(dir.path(), "card", [0.157, 0.009, 0.089]);
+    let haru = r#"{"label":"haru","model":"human.glb","offset":[0.16,0,-0.42]}"#;
+    let guest =
+        r#"{"label":"guest","model":"human.glb","offset":[-0.5,0,0.65],"rot_deg":[0,180,0]}"#;
+    let counter = r#"{"label":"counter_top","model":"counter_top.glb","offset":[0,0.62,0],"contact_role":"obstacle"}"#;
+    let card = r#"{"label":"card","model":"card.glb","offset":[0.16,0.7025,0.107]}"#;
+    let v = shot(
+        dir.path(),
+        "counter_card_on",
+        &[haru, guest, counter, card],
+        3.5,
+        r#","character_contacts":true,"script":[{"who":"haru","do":"take","prop":"card","side":"R","at":0.5,"timing":{"act_s":1.06,"hold_s":0.18}}]"#,
+    );
+    let contacts = v.get("result").get("acting").get("contacts");
+    let pen = contacts.get("max_hand_obstacle_penetration_m").as_f64();
+    assert!(
+        pen <= 0.002,
+        "hand/card penetrated counter top by {pen} m: {contacts:?}"
+    );
+    let unmet = v
+        .get("adjusted")
+        .as_arr_or_empty()
+        .iter()
+        .any(|a| a.get("why").as_str() == "obstacle_clearance_unmet");
+    assert!(!unmet, "unexpected obstacle_clearance_unmet: {v:?}");
+
+    let traj = read(dir.path(), "counter_card_on.traj.json");
+    let counter_top_y = 0.68;
+    for (f, frame) in traj.get("frames").as_arr().iter().enumerate() {
+        let pos = frame.get("actors").get("card").get("pos").as_arr();
+        let (x, y, z) = (pos[0].as_f64(), pos[1].as_f64(), pos[2].as_f64());
+        if x.abs() <= 1.605 && z.abs() <= 0.2315 {
+            assert!(
+                y >= counter_top_y - 0.005,
+                "frame {f}: card centre dipped below counter top ({y} < {counter_top_y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn take_reports_diagnostic_when_obstacle_clearance_cannot_be_met() {
+    let dir = scene("w3g_counter_unmet");
+    block(dir.path(), "high_shelf", [3.21, 0.06, 0.463]);
+    block(dir.path(), "card", [0.157, 0.009, 0.089]);
+    let haru = r#"{"label":"haru","model":"human.glb","offset":[0.16,0,-0.32]}"#;
+    let shelf = r#"{"label":"high_shelf","model":"high_shelf.glb","offset":[0,2.04,0],"contact_role":"obstacle"}"#;
+    let card = r#"{"label":"card","model":"card.glb","offset":[0.16,2.12,0.107]}"#;
+    let v = shot(
+        dir.path(),
+        "counter_unmet",
+        &[haru, shelf, card],
+        3.,
+        r#","character_contacts":true,"script":[{"who":"haru","do":"take","prop":"card","side":"R","at":0.5,"timing":{"act_s":0.8,"hold_s":0.2}}]"#,
+    );
+    let contacts = v.get("result").get("acting").get("contacts");
+    assert!(
+        contacts.get("max_hand_obstacle_penetration_m").as_f64() > 0.002,
+        "expected unmet penetration > 2mm: {contacts:?}"
+    );
+    let diag = v
+        .get("adjusted")
+        .as_arr_or_empty()
+        .iter()
+        .find(|a| a.get("why").as_str() == "obstacle_clearance_unmet")
+        .expect("expected obstacle_clearance_unmet diagnostic");
+    assert_eq!(diag.get("used").get("obstacle").as_str(), "high_shelf");
+}

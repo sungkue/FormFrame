@@ -672,6 +672,19 @@ impl Track {
                 return None;
             }
             normal = normal * facing.signum();
+            if let Some(contact) = c.timeline.post.contact.as_ref()
+                && let Some(side) = c
+                    .timeline
+                    .body
+                    .arms
+                    .iter()
+                    .position(|a| a.as_ref().is_some_and(|a| a.end == hand.bone))
+            {
+                let inward = contact.palm_inward(side);
+                if inward.len() > 0.5 && normal.dot(frame.q.rot(inward)) < 0. {
+                    normal = -normal;
+                }
+            }
             // Fit the local surface around the socket, excluding remote bulk.
             let local = self
                 .parts
@@ -1189,15 +1202,26 @@ pub(crate) fn pickups(script: &Script, cast: &[CastRef]) -> Vec<(usize, super::c
         }
         let Some(i) = e.prop else { continue };
         let c = &cast[e.who];
-        if c.timeline.post.contact.is_none() {
+        let Some(contact) = c.timeline.post.contact.as_ref() else {
             continue;
-        }
+        };
         let hand = hand_of(c, side(e));
         let t = e.main_end;
         let (w, place) = c.timeline.at(c.model, t);
         let track = Track::new(i, &cast[i]);
         let prop = track.place(cast, t);
         let target = prop.pt(track.grasp);
+        let prop_half_y = 0.5
+            * ((prop.0[0].1 * track.ext.0).abs()
+                + (prop.0[1].1 * track.ext.1).abs()
+                + (prop.0[2].1 * track.ext.2).abs());
+        let prop_half_xz = 0.5
+            * ((prop.0[0].0.hypot(prop.0[0].2) * track.ext.0)
+                .max(prop.0[1].0.hypot(prop.0[1].2) * track.ext.1)
+                .max(prop.0[2].0.hypot(prop.0[2].2) * track.ext.2));
+        let support_y =
+            super::contact::supporting_top(target, &contact.obstacles, prop_half_xz.max(0.05))
+                .map(|(y, _)| y);
         let low = c
             .timeline
             .body
@@ -1216,7 +1240,9 @@ pub(crate) fn pickups(script: &Script, cast: &[CastRef]) -> Vec<(usize, super::c
                 prop.pt(track.grasp),
                 e.spec["grasp"].s().unwrap_or("auto"),
             )
-            .or_else(|| low.then(|| (palm(&w, place, hand), None, Family::Wrap)))
+            .or_else(|| {
+                (low || support_y.is_some()).then(|| (palm(&w, place, hand), None, Family::Wrap))
+            })
         else {
             continue;
         };
@@ -1269,7 +1295,7 @@ pub(crate) fn pickups(script: &Script, cast: &[CastRef]) -> Vec<(usize, super::c
                             name.contains("thumb") && c.model.parent[**i] == Some(hand.bone)
                         })
                         .map_or(0., |(_, &i)| (place.pt(w[i].1) - wrist).dot(across));
-                    if kind == Family::TopHook {
+                    let mut c_vec = if kind == Family::TopHook {
                         V::Y * span.len() * 1.4
                     } else if kind == Family::TwoHands {
                         -orientation.map_or(normal, |r| {
@@ -1281,9 +1307,19 @@ pub(crate) fn pickups(script: &Script, cast: &[CastRef]) -> Vec<(usize, super::c
                         -V::Y * span.len() * 1.4
                     } else {
                         (-normal * span.len() + across * thumb) * 1.35 - along * span.len() * 0.68
+                    };
+                    if support_y.is_some() {
+                        // Never sweep downward through a supporting surface (counter/table).
+                        let min_lift = span.len().max(0.06) * 0.55;
+                        if c_vec.1 < min_lift {
+                            c_vec.1 = c_vec.1.abs().max(min_lift);
+                        }
                     }
+                    c_vec
                 },
                 pad: w[hand.bone].inv_dir(place.inv_dir(pad - place.1) - w[hand.bone].1),
+                support_y,
+                prop_half_y,
             },
         ));
     }
