@@ -43,7 +43,7 @@ impl FluidGrid {
                 let u = (x as f64 + 0.5) / n as f64;
                 let i = y * n + x;
                 let (wx, wz) = self.world_of(self.window, u, v);
-                self.bands_tmp[i][0] = if Self::collider_at(cols, wx, wz).is_some() {
+                self.bands_tmp[i][0] = if cols.iter().any(|c| c.swept(wx, wz)) {
                     -1.0
                 } else {
                     self.vel2[((v * vn as f64) as usize) * vn + (u * vn as f64) as usize][0] as f32

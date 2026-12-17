@@ -106,6 +106,21 @@ impl Cloth {
         self.initialized = true;
         Ok(())
     }
+    // Match the 3 m per tick cut guard used by Physics::integrate. A cut
+    // starts from the new skin, with no velocity or swept body from the old shot.
+    pub(crate) fn reset_on_cut(&mut self, deltas: &[V], body: &[V]) -> bool {
+        let cut = deltas.iter().any(|d| d.len() > 3.)
+            || body
+                .iter()
+                .zip(&self.previous_body)
+                .any(|(&a, &b)| (a - b).len() > 3.);
+        if cut {
+            self.initialized = false;
+            self.velocities.fill(V::default());
+            self.previous_body.clear();
+        }
+        cut
+    }
     pub fn step(
         &mut self,
         targets: &[V],
@@ -348,4 +363,28 @@ fn solve(mesh: Arc<Vec<u8>>, data: Vec<u8>, expected: usize) -> R<Vec<u8>> {
         *slot = None;
     }
     run
+}
+
+#[test]
+fn cloth_cut_discards_velocity_and_swept_body() {
+    let zero = V::default();
+    let edge = V(3., 0., 0.);
+    let jump = V(4., 0., 0.);
+    let mut c = Cloth::new(
+        vec![zero, edge, V(0., 1., 0.)],
+        vec![[0, 1, 2]],
+        vec![true, false, false],
+        vec![],
+        None,
+    )
+    .unwrap();
+    for (delta, body) in [(jump, zero), (zero, jump)] {
+        c.set_state(&[zero; 3], &[edge; 3]).unwrap();
+        c.previous_body.push(zero);
+        assert!(!c.reset_on_cut(&[edge; 3], &[edge]));
+        assert!(c.initialized && c.velocities[0].len() == 3.);
+        assert!(c.reset_on_cut(&[delta; 3], &[body]));
+        assert!(!c.initialized && c.previous_body.is_empty());
+        assert!(c.velocities.iter().all(|v| v.len() == 0.));
+    }
 }

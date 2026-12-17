@@ -18,6 +18,7 @@ mod height_measurement {
 
     fn body(x: f64, vx: f64) -> ActiveCollider {
         ActiveCollider {
+            travel: [0.; 2],
             x,
             z: 0.,
             r: 0.38,
@@ -154,8 +155,9 @@ mod height_transport {
         let centre = 8 * 17 + 8;
         g.gas[centre - 1] = [1., 0.65];
         // Odd grids snap their origin down by half a velocity cell.
-        let (x,z) = g.world_of(g.window,0.5,0.5);
+        let (x, z) = g.world_of(g.window, 0.5, 0.5);
         let col = ActiveCollider {
+            travel: [0.; 2],
             x,
             z,
             r: 0.1,
@@ -208,7 +210,10 @@ mod height_transport {
 #[test]
 fn solid_body_spin_produces_curl_without_vertical_lift() {
     let mut g = FluidGrid::new(16, 32, 4., [0.; 2]);
-    let cfg = Fluid2dConfig { volumetric: true, ..Default::default() };
+    let cfg = Fluid2dConfig {
+        volumetric: true,
+        ..Default::default()
+    };
     g.air4.resize(256, [0.; 4]);
     g.air4_tmp.resize(256, [0.; 4]);
     for i in 0..256 {

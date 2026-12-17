@@ -8,12 +8,15 @@ impl From<[f64; 3]> for V {
 }
 impl V {
     pub const Y: V = V(0., 1., 0.);
+    #[inline]
     pub fn a(self) -> [f64; 3] {
         [self.0, self.1, self.2]
     }
+    #[inline]
     pub fn dot(self, b: V) -> f64 {
         self.0 * b.0 + self.1 * b.1 + self.2 * b.2
     }
+    #[inline]
     pub fn cross(self, b: V) -> V {
         V(
             self.1 * b.2 - self.2 * b.1,
@@ -21,12 +24,15 @@ impl V {
             self.0 * b.1 - self.1 * b.0,
         )
     }
+    #[inline]
     pub fn len(self) -> f64 {
         self.dot(self).sqrt()
     }
+    #[inline]
     pub fn unit(self) -> V {
         self * (1. / self.len().max(1e-15))
     }
+    #[inline]
     pub fn lerp(self, b: V, t: f64) -> V {
         self + (b - self) * t
     }
@@ -41,24 +47,28 @@ impl V {
 }
 impl Add for V {
     type Output = V;
+    #[inline]
     fn add(self, b: V) -> V {
         V(self.0 + b.0, self.1 + b.1, self.2 + b.2)
     }
 }
 impl Sub for V {
     type Output = V;
+    #[inline]
     fn sub(self, b: V) -> V {
         self + -b
     }
 }
 impl Neg for V {
     type Output = V;
+    #[inline]
     fn neg(self) -> V {
         self * (-1.)
     }
 }
 impl Mul<f64> for V {
     type Output = V;
+    #[inline]
     fn mul(self, k: f64) -> V {
         V(self.0 * k, self.1 * k, self.2 * k)
     }
@@ -74,6 +84,7 @@ impl Q {
     pub fn from(a: [f64; 4]) -> Q {
         Q(V(a[0], a[1], a[2]), a[3]).unit()
     }
+    #[inline]
     pub fn a(self) -> [f64; 4] {
         [self.0.0, self.0.1, self.0.2, self.1]
     }
@@ -86,9 +97,11 @@ impl Q {
         };
         axis(V(0., 0., 1.), r.2) * axis(V::Y, r.1) * axis(V(1., 0., 0.), r.0)
     }
+    #[inline]
     pub fn dot(self, b: Q) -> f64 {
         self.0.dot(b.0) + self.1 * b.1
     }
+    #[inline]
     pub fn unit(self) -> Q {
         let l = self.dot(self).sqrt();
         if l < 1e-15 {
@@ -96,19 +109,30 @@ impl Q {
         }
         Q(self.0 * (1. / l), self.1 / l)
     }
+    #[inline]
     pub fn inv(self) -> Q {
         Q(-self.0, self.1)
     }
+    #[inline]
     pub fn rot(self, v: V) -> V {
         let t = self.0.cross(v) * 2.;
         v + t * self.1 + self.0.cross(t)
     }
     pub fn arc(a: V, b: V) -> Q {
         let (a, b) = (a.unit(), b.unit());
-        if a.dot(b) < -0.9999999 {
-            Q(a.perp(), 0.)
+        let dot = a.dot(b);
+        if dot < -0.9999999 {
+            // 1 + dot loses precision near a half turn. Keep the measured tilt.
+            // a × b cancels catastrophically when b ≈ -a; a × (a + b) is the same vector without it.
+            let cross = a.cross(a + b);
+            let sin = cross.len();
+            if sin < 1e-15 {
+                return Q(a.perp(), 0.);
+            }
+            let half_sin = ((1. - dot) * 0.5).sqrt();
+            Q(cross * (half_sin / sin), sin / (2. * half_sin)).unit()
         } else {
-            Q(a.cross(b), 1. + a.dot(b)).unit()
+            Q(a.cross(b), 1. + dot).unit()
         }
     }
     pub fn slerp(self, mut b: Q, t: f64) -> Q {
@@ -128,6 +152,7 @@ impl Q {
 }
 impl Mul for Q {
     type Output = Q;
+    #[inline]
     fn mul(self, b: Q) -> Q {
         Q(
             self.0 * b.1 + b.0 * self.1 + self.0.cross(b.0),
@@ -179,6 +204,7 @@ impl M {
     pub fn pt(self, v: V) -> V {
         self.dir(v) + self.1
     }
+    #[inline]
     pub fn mul(self, b: M) -> M {
         M(b.0.map(|v| self.dir(v)), self.pt(b.1))
     }
@@ -243,5 +269,15 @@ mod tests {
         let (s40, c40) = 40f64.to_radians().sin_cos();
         let want = V(c40 * c30, s40 * c30, -s30);
         assert!(close(rot([20., 30., 40.], V(1., 0., 0.)), want));
+    }
+}
+
+#[test]
+fn arc_preserves_tilt_near_half_turn() {
+    for a in [V::Y, V(1., -2., 3.).unit()] {
+        for eps in [0., 1e-8, 1e-6, 1e-4, 0.001] {
+            let b = (-a + a.perp() * eps).unit();
+            assert!((Q::arc(a, b).rot(a) - b).len() < 1e-9);
+        }
     }
 }

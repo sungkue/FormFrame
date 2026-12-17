@@ -258,21 +258,102 @@ impl MassOptions {
     }
 }
 
-fn is_closed_triangle_mesh(triangles: &[[usize; 3]]) -> bool {
-    if triangles.is_empty() {
-        return false;
+// Validate winding locally and label disconnected shells during the same edge scan.
+fn closed_shells(triangles: &[[usize; 3]], n: usize) -> Option<Vec<usize>> {
+    if triangles.is_empty() || triangles.len() % 2 != 0 || n > 1 << 31 {
+        return None;
     }
-    let mut edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut edges = Vec::with_capacity(3 * triangles.len());
     for &[a, b, c] in triangles {
-        if a == b || b == c || a == c {
-            return false;
+        if a == b || b == c || a == c || a.max(b).max(c) >= n {
+            return None;
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            let key = if u < v { (u, v) } else { (v, u) };
-            *edges.entry(key).or_default() += 1;
+            // Pack both indices and the orientation into one sortable word.
+            edges.push((u.min(v) as u64) << 32 | (u.max(v) as u64) << 1 | (u < v) as u64);
         }
     }
-    !edges.is_empty() && edges.values().all(|&c| c == 2)
+    edges.sort_unstable();
+    let mut parent: Vec<_> = (0..n).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for pair in edges.chunks_exact(2) {
+        if pair[0] & 1 != 0 || pair[1] != pair[0] + 1 {
+            return None;
+        }
+        let a = root(&mut parent, (pair[0] >> 32) as usize);
+        let v = (pair[0] as u32 >> 1) as usize;
+        if parent[v] != a {
+            let b = root(&mut parent, v);
+            parent[b] = a;
+        }
+    }
+    let first = root(&mut parent, triangles[0][0]);
+    let mut single = true;
+    for i in 0..n {
+        parent[i] = root(&mut parent, i);
+        single &= parent[i] == first;
+    }
+    if single {
+        parent.clear();
+    }
+    Some(parent)
+}
+
+// A disconnected solid has independent winding. A cavity, however, must
+// keep its winding relative to the enclosing solid, even if both are reversed.
+fn shell_signs(verts: &[V], tris: &[[usize; 3]], labels: &[usize]) -> Vec<f64> {
+    use crate::mesh_bvh::FlatBvh;
+    let mut signs = vec![0.; labels.len()];
+    for &[a, b, c] in tris {
+        let id = labels[a];
+        let p = verts[id];
+        signs[id] += (verts[a] - p).dot((verts[b] - p).cross(verts[c] - p));
+    }
+    // Exclude disjoint shells by their x intervals before building any BVH.
+    let mut slots = vec![usize::MAX; labels.len()];
+    let mut spans = Vec::new();
+    for (&id, p) in labels.iter().zip(verts) {
+        if slots[id] == usize::MAX {
+            slots[id] = spans.len();
+            spans.push((p.0, p.0, id, signs[id]));
+        }
+        let span = &mut spans[slots[id]];
+        span.0 = span.0.min(p.0);
+        span.1 = span.1.max(p.0);
+    }
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    for (i, &(_, max, id, v)) in spans.iter().enumerate() {
+        let mut tree = None;
+        for &(min_b, max_b, j, w) in &spans[i + 1..] {
+            if min_b > max {
+                break;
+            }
+            if max_b > max || w == 0. || v.abs() <= signs[j].abs() {
+                continue;
+            }
+            let bvh = tree.get_or_insert_with(|| {
+                let faces: Vec<_> = tris
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(t, tri)| (labels[tri[0]] == id).then_some(t as u32))
+                    .collect();
+                FlatBvh::build_subset(verts, tris, &faces)
+            });
+            if bvh.contains_point(verts[j], verts, tris) {
+                signs[j] = v;
+            }
+        }
+    }
+    for (_, _, id, _) in spans {
+        signs[id] = signs[id].signum();
+    }
+    signs
 }
 
 #[derive(Default)]
@@ -375,36 +456,60 @@ pub fn estimate(m: &Model, rest: &World, opts: &MassOptions) -> MassModel {
 
         let is_rigid_prop = !skinned
             && (m.parent[mesh.node].is_some() || is_weapon_or_prop_name(&m.names[mesh.node]));
-        let closed = is_closed_triangle_mesh(&mesh.triangles);
         let mut closed_handled = false;
 
-        if closed {
+        if let Some(labels) = closed_shells(&mesh.triangles, verts.len()) {
+            let signs = if labels.is_empty() {
+                Vec::new()
+            } else {
+                shell_signs(&verts, &mesh.triangles, &labels)
+            };
+            let winding = |a: usize| {
+                if labels.is_empty() {
+                    1.
+                } else {
+                    signs[labels[a]]
+                }
+            };
             let mut centroid = V::default();
             for &p in &verts {
                 centroid = centroid + p;
             }
             centroid = centroid * (1.0 / verts.len().max(1) as f64);
 
+            // Integrate volume and first moment in the same local frame.
+            // Exterior tetrahedra must cancel before normalizing the winding.
+            let mut moment = V::default();
             let mut total_signed = 0.0;
             for &[a, b, c] in &mesh.triangles {
                 let va = verts[a] - centroid;
                 let vb = verts[b] - centroid;
                 let vc = verts[c] - centroid;
-                total_signed += va.dot(vb.cross(vc)) / 6.0;
+                let volume = winding(a) * va.dot(vb.cross(vc)) / 6.0;
+                total_signed += volume;
+                moment = moment + (va + vb + vc) * (volume * 0.25);
             }
             let sign = if total_signed >= 0.0 { 1.0 } else { -1.0 };
-            if total_signed.abs() > 1e-8 {
+            if total_signed.abs() > 1e-8 && total_signed.is_finite() {
+                let weighted = centroid * total_signed.abs() + moment * sign;
                 closed_handled = true;
                 if skinned {
                     let mut bone_vols: BTreeMap<usize, f64> = BTreeMap::new();
                     let mut bone_coms: BTreeMap<usize, V> = BTreeMap::new();
                     let mut bone_w_vol: BTreeMap<usize, f64> = BTreeMap::new();
                     for &[a, b, c] in &mesh.triangles {
-                        let va = verts[a] - centroid;
-                        let vb = verts[b] - centroid;
-                        let vc = verts[c] - centroid;
-                        let tet_v = sign * va.dot(vb.cross(vc)) / 6.0;
-                        let tet_c = (verts[a] + verts[b] + verts[c] + centroid) * 0.25;
+                        // Keep per-bone tetrahedra local to the shell. A common
+                        // origin between solids biases unsigned patch weights.
+                        let origin = if labels.is_empty() {
+                            centroid
+                        } else {
+                            verts[labels[a]]
+                        };
+                        let va = verts[a] - origin;
+                        let vb = verts[b] - origin;
+                        let vc = verts[c] - origin;
+                        let tet_v = sign * winding(a) * va.dot(vb.cross(vc)) / 6.0;
+                        let tet_c = (verts[a] + verts[b] + verts[c] + origin) * 0.25;
                         let mut tri_weights: BTreeMap<usize, f64> = BTreeMap::new();
                         let mut w_tot = 0.0;
                         for idx in [a, b, c] {
@@ -436,12 +541,18 @@ pub fn estimate(m: &Model, rest: &World, opts: &MassOptions) -> MassModel {
                             *e = *e + tet_c * abs_c;
                         }
                     }
+                    // A single bone owns a closed surface. Individual patches
+                    // of a multi-bone skin still need nonnegative local weights.
+                    let single = bone_vols.len() == 1;
                     for (bone, vol) in bone_vols {
                         let pos_vol = vol.abs().max(1e-7);
                         let entry = accums.entry(bone).or_default();
                         entry.volume += pos_vol;
                         let cw = bone_w_vol.get(&bone).copied().unwrap_or(0.0);
-                        if cw > 1e-12 {
+                        if single {
+                            entry.weighted_com = entry.weighted_com + weighted;
+                            entry.com_weight += total_signed.abs();
+                        } else if cw > 1e-12 {
                             entry.weighted_com = entry.weighted_com + bone_coms[&bone];
                             entry.com_weight += cw;
                         }
@@ -461,21 +572,10 @@ pub fn estimate(m: &Model, rest: &World, opts: &MassOptions) -> MassModel {
                         }
                     }
                 } else {
-                    let mut w_com = V::default();
-                    let mut abs_sum = 0.0;
-                    for &[a, b, c] in &mesh.triangles {
-                        let va = verts[a] - centroid;
-                        let vb = verts[b] - centroid;
-                        let vc = verts[c] - centroid;
-                        let tet_v = (sign * va.dot(vb.cross(vc)) / 6.0).abs();
-                        let tet_c = (verts[a] + verts[b] + verts[c] + centroid) * 0.25;
-                        w_com = w_com + tet_c * tet_v;
-                        abs_sum += tet_v;
-                    }
                     let entry = accums.entry(mesh.node).or_default();
                     entry.volume += total_signed.abs();
-                    entry.weighted_com = entry.weighted_com + w_com;
-                    entry.com_weight += abs_sum;
+                    entry.weighted_com = entry.weighted_com + weighted;
+                    entry.com_weight += total_signed.abs();
                     entry.is_prop |= is_rigid_prop;
                     for &p in &verts {
                         entry.pts.push((p, 1.0));
@@ -818,6 +918,60 @@ mod tests {
         assert!((b.volume_m3 - 1.0).abs() < 1e-6, "vol={}", b.volume_m3);
         assert_eq!(mm.fallback_mesh_count, 0);
         assert!((mm.total_mass_kg - 1000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn closed_shells_use_signed_first_moments_in_both_windings() {
+        for prop in [false, true] {
+            let mut m = cube_model(1., false, prop);
+            let mesh = &mut m.meshes[0];
+            for p in &mut mesh.verts {
+                *p = *p + V(0.5, 0.5, 0.5);
+            }
+            for i in 0..8 {
+                mesh.verts.push(mesh.verts[i] * 2. + V(3., 0., 0.));
+            }
+            for i in 0..12 {
+                mesh.triangles.push(mesh.triangles[i].map(|k| k + 8));
+            }
+            if !prop {
+                mesh.weights.extend_from_within(..);
+            }
+            let node = mesh.node;
+            let rest = m.world(&m.rest);
+            for turn in 0..4 {
+                let mm = estimate(&m, &rest, &MassOptions::default());
+                let b = &mm.bones[&node];
+                assert!((b.volume_m3 - 9.).abs() < 1e-9);
+                assert!((b.local_com - V(32.5, 8.5, 8.5) * (1. / 9.)).len() < 1e-9);
+                for tri in &mut m.meshes[0].triangles[if turn % 2 == 0 { 0 } else { 12 }..] {
+                    tri.swap(0, 1);
+                }
+            }
+            m.meshes[0].triangles[0].swap(0, 1);
+            assert_eq!(
+                estimate(&m, &rest, &MassOptions::default()).fallback_mesh_count,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn opposite_inner_shell_remains_a_cavity() {
+        let mut m = cube_model(2., false, false);
+        let mesh = &mut m.meshes[0];
+        for i in 0..8 {
+            mesh.verts.push(mesh.verts[i] * 0.5 + V(0.25, 0., 0.));
+        }
+        for i in 0..12 {
+            let [a, b, c] = mesh.triangles[i];
+            mesh.triangles.push([8 + b, 8 + a, 8 + c]);
+        }
+        mesh.weights.extend_from_within(..);
+        let mm = estimate(&m, &m.world(&m.rest), &MassOptions::default());
+        let b = &mm.bones[&0];
+        assert!((b.volume_m3 - 7.).abs() < 1e-9);
+        assert!((b.local_com.0 + 0.25 / 7.).abs() < 1e-9);
     }
 
     #[test]

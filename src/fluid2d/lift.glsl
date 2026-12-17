@@ -22,23 +22,15 @@ void main(){
 
  // Subtract the gradient of the velocity potential (no dt factor).
  float here=P[parity*N*N+id];
- vec2 grad=vec2(pressureAt(i+ex,here)-pressureAt(i-ex,here),
-                pressureAt(i+ez,here)-pressureAt(i-ez,here))*(.5/h);
- vec2 v=air.xy-grad;
-
- // Solid cells move with their collider; the adjacent shell loses only relative normal flow.
- vec2 local=(vec2(i)+.5)*h;
- for(int k=0;k<nc;k++){
-  int at=8+4*nv+2*k;
-  vec4 body=p[at];
-  vec2 bodyVel=p[at+1].xy,q=local+(win-body.xy);
-  float r=length(q);
-  if(r<body.z)v=bodyVel;
-  else if(r<body.z+1.5*h&&r>1e-6){
-   vec2 n=q/r;
-   v-=n*dot(v-bodyVel,n);
-  }
+ vec2 grad=(vec2(pressureAt(i+ex,here),pressureAt(i+ez,here))-here)/h;
+ vec2 v=air.xy;
+ if(cell.y<.5){
+  v-=grad;
+  vec4 r=A[index2(i+ex,N)],u=A[index2(i+ez,N)];
+  if(r.w>.5)v.x=r.x;
+  if(u.w>.5)v.y=u.y;
  }
+ vec2 local=(vec2(i)+.5)*h;
  if(broken(v.xyxy))v=vec2(0);
 
  // Damped Jacobi step of -lap(psi)=c*shear; the air above is at rest, so shear=-spin.

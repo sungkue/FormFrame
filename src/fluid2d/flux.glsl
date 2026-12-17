@@ -33,7 +33,9 @@ vec2 centre(ivec2 i){
 bool solidAt(vec2 q){
  for(int k=0;k<nc;k++){
   vec4 c=p[8+4*nv+2*k];
-  vec2 d=win+q-c.xy;
+  vec2 d=win+q-c.xy, travel=p[9+4*nv+2*k].zw;
+  float len2=dot(travel,travel);
+  if(len2>0.)d+=travel*clamp(-dot(d,travel)/len2,0.,1.);
   if(dot(d,d)<c.z*c.z)return true;
  }
  return false;
@@ -110,7 +112,8 @@ vec4 column(vec4 m,vec2 q){
  if(mass<=1e-6)return vec4(0);
  float fray=decay.y*(.2+1.6*noise(x*decay.z+now*.6))*dt;
  vec2 rim=min(q,sizeM-q)/sizeM;
- m*=max(0.,mass*exp(-decay.x*dt)-fray)/mass*smoothstep(0.,.03,min(rim.x,rim.y));
+ m*=max(0.,mass*exp(-decay.x*dt)-fray)/mass;
+ if(min(rim.x,rim.y)<.03 && dt>0.) m*=pow(smoothstep(0.,.03,min(rim.x,rim.y)),60.*dt);
  ivec4 j; vec4 w;
  locate(q,j,w);
  float lift=BILERP(B).z*dt*(1.35-min(centres.x,.45))/max(centres.w-centres.x,1e-4);
