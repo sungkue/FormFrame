@@ -131,6 +131,7 @@ jobs:
             --test open_core_extensions \
             --test mesh_simplify_qem \
             --test inertialize_additive \
+            --test thin_w3_fix_d \
             --test ribbon_trails_sub_emitters \
             --test production_assets_and_gate \
             --test atmosphere_clouds \
@@ -184,6 +185,7 @@ jobs:
             --test open_core_extensions \
             --test mesh_simplify_qem \
             --test inertialize_additive \
+            --test thin_w3_fix_d \
             --test ribbon_trails_sub_emitters \
             --test production_assets_and_gate \
             --test atmosphere_clouds \
