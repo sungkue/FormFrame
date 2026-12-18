@@ -2,7 +2,7 @@ mod common;
 use common::{
     TempDir, esc_path,
     glb::{Gltf, PbrMat, SceneGlbBuilder, build_glb, closed_box_data, mat4_trans, qz},
-    json::parse_result,
+    json::{Val, parse_result, result_slice},
     run_cli, run_json,
 };
 use std::fs;
@@ -193,6 +193,24 @@ fn score_frame_jumps_and_provenance_match_shot() {
         .as_str()
         .to_owned();
     assert_eq!(score_sha.len(), 64);
+    assert_eq!(
+        smooth_gate.get("provenance").get("model_sha256").as_str(),
+        score_sha
+    );
+
+    let plain_gate_raw = run_json(&format!(
+        r#"{{
+            "op":"score","model":"{mpath}","clip":"Smooth","fps":10,"output_mode":"gate",
+            "thresholds":{{"foot_slide_cm":null,"floor_penetration_cm":null,"fall":null,"floating":null,"com_drift":null,"popping":null}}
+        }}"#
+    ));
+    let plain_gate = parse_result(&plain_gate_raw);
+    assert_eq!(plain_gate.get("status").as_str(), "PASS");
+    assert_eq!(*plain_gate.get("provenance"), Val::Null);
+    assert!(
+        result_slice(&plain_gate_raw).len() <= 200,
+        "plain gate PASS exceeded 200 bytes: {plain_gate_raw}"
+    );
 
     let shot_png = tmp.path().join("shot.png");
     let shot_res = parse_result(&run_json(&format!(

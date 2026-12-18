@@ -787,7 +787,12 @@ fn score_impl(
                 report["omitted_count"] = num(report["omitted_count"].opt_u(0)? + omitted);
             }
         }
-        report["provenance"] = diag.provenance;
+        if j["jump_checks"] != J::Null
+            || diag.support_checks.is_some()
+            || diag.cloth_checks.is_some()
+        {
+            report["provenance"] = diag.provenance;
+        }
         if let Some(sc) = diag.support_checks {
             report["support_checks"] = arr(sc);
         }
