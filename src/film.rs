@@ -1866,8 +1866,9 @@ impl Film {
                                 visibility = visibility.clamp(0.14, 1.);
                             }
                         }
-                        if self.contact && contact_hit(z, w, h, x, y, d, &view) {
-                            visibility *= 0.72;
+                        if self.contact {
+                            let n_opt = normals.get(i).map(|n| V::from(n.map(|v| v as f64 / 127.)));
+                            visibility *= contact_factor(z, w, h, x, y, d, n_opt, &view);
                         }
                         let (fog_rgb, t) = fog.map_or(([0.; 3], 0.), |(c, ramp)| {
                             let ray = view
@@ -2213,6 +2214,13 @@ impl Film {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ContactLight {
+    Off,
+    Directional(V),
+    Local(V),
+}
+
 pub struct FilmView {
     pub focus: f64,
     /// `View::aperture`: this view's DOF aperture, 0 = the film's `dof.aperture`.
@@ -2226,6 +2234,7 @@ pub struct FilmView {
     pub focal: f64,
     pub ortho: bool,
     pub key: V,
+    pub contact_light: Option<ContactLight>,
     pub exposure: f64,
     pub frame: usize,
     pub time: f32,
@@ -2239,24 +2248,102 @@ fn srgb_table() -> &'static [f32; 256] {
     LUT.get_or_init(|| std::array::from_fn(|i| crate::material::decode(i as f64 / 255.) as f32))
 }
 
-fn contact_hit(
+fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn contact_factor(
     z: &[f32],
     w: usize,
     h: usize,
     x: usize,
     y: usize,
     depth: f64,
+    normal: Option<V>,
     view: &FilmView,
-) -> bool {
+) -> f64 {
+    let light = view
+        .contact_light
+        .unwrap_or(ContactLight::Directional(view.key));
+    if matches!(light, ContactLight::Off) {
+        return 1.;
+    }
     let scale = if view.ortho { 1. } else { depth };
     let cx = w as f64 * 0.5;
     let cy = h as f64 * 0.5;
-    let px = (x as f64 + 0.5 - cx) * scale / view.focal;
-    let py = (cy - y as f64 - 0.5) * scale / view.focal;
-    let step = (8. * scale / view.focal).clamp(0.025, 0.22) / 6.;
-    for i in 1..=6 {
-        let t = step * i as f64;
-        let ray_depth = depth - view.key.2 * t;
+    let px_w = scale / view.focal;
+    let p_v = V(
+        (x as f64 + 0.5 - cx) * px_w,
+        (cy - y as f64 - 0.5) * px_w,
+        -depth,
+    );
+    let (ray_dir, max_dist) = match light {
+        ContactLight::Off => return 1.,
+        ContactLight::Directional(d) => (d, 1e9),
+        ContactLight::Local(lpos) => {
+            let to_l = lpos - p_v;
+            let dist_l = to_l.len();
+            if dist_l <= 1e-4 {
+                return 1.;
+            }
+            (to_l * (1. / dist_l), dist_l)
+        }
+    };
+    let Some(n_raw) = normal else {
+        let step = (8. * px_w).clamp(0.025, 0.22).min(max_dist * 0.9) / 6.;
+        for i in 1..=6 {
+            let t = step * i as f64;
+            let q = p_v + ray_dir * t;
+            let ray_depth = -q.2;
+            if ray_depth <= 0.001 {
+                break;
+            }
+            let f = if view.ortho {
+                view.focal
+            } else {
+                view.focal / ray_depth
+            };
+            let sx = (cx + q.0 * f).floor() as isize;
+            let sy = (cy - q.1 * f).floor() as isize;
+            if sx < 0 || sy < 0 || sx >= w as isize || sy >= h as isize {
+                break;
+            }
+            if sx as usize == x && sy as usize == y {
+                continue;
+            }
+            let iz = z[sy as usize * w + sx as usize];
+            if iz > 0. {
+                let gap = ray_depth - 1. / iz as f64;
+                if gap > step * 0.35 && gap < step * 3. {
+                    return 0.72;
+                }
+            }
+        }
+        return 1.;
+    };
+    let n_v = if n_raw.len() > 1e-4 {
+        n_raw.unit()
+    } else {
+        V(0., 0., 1.)
+    };
+    let ndl = smoothstep(0.08, 0.32, n_v.dot(ray_dir));
+    if ndl <= 0. {
+        return 1.;
+    }
+    let len_c = (8. * px_w).clamp(0.025, 0.22).min(max_dist * 0.9);
+    if len_c <= 1e-4 {
+        return 1.;
+    }
+    let step = len_c / 8.;
+    let o_v = p_v + n_v * (step * 0.65).max(px_w * 1.5);
+    let slope_bias = px_w * (1. - n_v.2.abs()) / n_v.2.abs().max(0.25);
+    let min_gap = (step * 0.4).max(px_w * 1.2 + slope_bias * 0.75);
+    let max_gap = (step * 4.).max(len_c * 0.6);
+    for i in 1..=8 {
+        let tc = step * i as f64;
+        let q = o_v + ray_dir * tc;
+        let ray_depth = -q.2;
         if ray_depth <= 0.001 {
             break;
         }
@@ -2265,8 +2352,8 @@ fn contact_hit(
         } else {
             view.focal / ray_depth
         };
-        let sx = (cx + (px + view.key.0 * t) * f).floor() as isize;
-        let sy = (cy - (py + view.key.1 * t) * f).floor() as isize;
+        let sx = (cx + q.0 * f).floor() as isize;
+        let sy = (cy - q.1 * f).floor() as isize;
         if sx < 0 || sy < 0 || sx >= w as isize || sy >= h as isize {
             break;
         }
@@ -2276,12 +2363,25 @@ fn contact_hit(
         let iz = z[sy as usize * w + sx as usize];
         if iz > 0. {
             let gap = ray_depth - 1. / iz as f64;
-            if gap > step * 0.35 && gap < step * 3. {
-                return true;
+            if gap > min_gap && gap < max_gap {
+                return 1. - 0.28 * ndl * (1. - tc / (len_c * 1.15));
             }
         }
     }
-    false
+    1.
+}
+
+#[cfg(test)]
+fn contact_hit(
+    z: &[f32],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    depth: f64,
+    view: &FilmView,
+) -> bool {
+    contact_factor(z, w, h, x, y, depth, None, view) < 1.
 }
 
 fn hable_curve(x: f32) -> f32 {
@@ -3144,6 +3244,7 @@ mod tests {
             focal: 80.,
             ortho: false,
             key: V(1., 0., 0.),
+            contact_light: None,
             exposure: 1.,
             frame,
             time: 0.0,

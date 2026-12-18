@@ -452,6 +452,15 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             format!("direct.lips.audio: missing input {p}"),
             p.to_owned(),
         ));
+    } else if let Ok(items) = j["direct"]["lips"].list() {
+        for (i, item) in items.iter().enumerate() {
+            if let Ok(p) = item["audio"].s() {
+                paths.push((
+                    format!("direct.lips.{i}.audio: missing input {p}"),
+                    p.to_owned(),
+                ));
+            }
+        }
     }
     if let Ok(p) = j["direct"]["lut"].s() {
         paths.push((format!("direct.lut: missing input {p}"), p.to_owned()));

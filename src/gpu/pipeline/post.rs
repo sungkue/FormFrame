@@ -458,22 +458,45 @@ fn post_ao_fog(
         gl.u2f(prog, "u_size", [w as f32, h as f32]);
         gl.u1i(prog, "u_ao", i32::from(film.ao));
         gl.u1f(prog, "u_ao_strength", film.ao_strength);
-        gl.u1i(
-            prog,
-            "u_contact",
-            if film.contact {
-                1 + i32::from(film.cinematic)
+        let (contact_mode, contact_local, contact_vec) = if !film.contact {
+            (0, 0, [0.0f32; 3])
+        } else {
+            let dir_idx = (input.lights.intensity[0] > 1e-4).then_some(0).or_else(|| {
+                (1..3)
+                    .filter(|&i| input.lights.intensity[i] > 1e-4)
+                    .max_by(|&a, &b| {
+                        input.lights.intensity[a].total_cmp(&input.lights.intensity[b])
+                    })
+            });
+            if let Some(di) = dir_idx {
+                let ld = V::from(input.lights.dir[di].map(f64::from));
+                (
+                    1 + i32::from(film.cinematic),
+                    0,
+                    input.view.normal(ld).a().map(|v| v as f32),
+                )
+            } else if let Some(l) = input
+                .local_lights
+                .iter()
+                .filter(|l| l.intensity > 1e-4)
+                .max_by(|a, b| a.intensity.total_cmp(&b.intensity))
+            {
+                let rel_eye = input.view.eye - input.origin;
+                let to_light = V::from(l.pos.map(f64::from)) - rel_eye;
+                (
+                    1 + i32::from(film.cinematic),
+                    1,
+                    input.view.normal(to_light).a().map(|v| v as f32),
+                )
             } else {
-                0
-            },
-        );
+                (0, 0, [0.0f32; 3])
+            }
+        };
+        gl.u1i(prog, "u_contact", contact_mode);
+        gl.u1i(prog, "u_contact_local", contact_local);
         gl.u1f(prog, "u_focal", focal_res);
         gl.u1i(prog, "u_ortho", i32::from(input.view.ortho));
-        gl.u3f(
-            prog,
-            "u_view_key",
-            input.view.normal(input.view.key()).a().map(|v| v as f32),
-        );
+        gl.u3f(prog, "u_view_key", contact_vec);
         if let Some((fc, fa, fb, fd)) = film.fog {
             // a light key's fog values replace the film's ramp for this frame (film.rs post)
             let [fa, fb, fd] = input.fog_key.unwrap_or([fa, fb, fd]);

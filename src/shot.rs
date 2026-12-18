@@ -2145,6 +2145,27 @@ impl Frame {
         self.add_volumetric_scatter(view, film, w, h, ss);
         self.add_god_rays(view, film, w, h, ss);
         if let Some((_, rgb)) = self.images.iter_mut().find(|(n, _)| n == "rgb") {
+            let contact_light = if let Some(rig) = view.lights {
+                let dir_idx = (rig.intensity[0] > 1e-4).then_some(0).or_else(|| {
+                    (1..3)
+                        .filter(|&i| rig.intensity[i] > 1e-4)
+                        .max_by(|&a, &b| rig.intensity[a].total_cmp(&rig.intensity[b]))
+                });
+                if let Some(di) = dir_idx {
+                    crate::film::ContactLight::Directional(view.normal(rig.dir[di]))
+                } else if let Some(l) = self
+                    .local
+                    .iter()
+                    .filter(|l| l.intensity() > 1e-4)
+                    .max_by(|a, b| a.intensity().total_cmp(&b.intensity()))
+                {
+                    crate::film::ContactLight::Local(view.normal(l.pos() - view.eye))
+                } else {
+                    crate::film::ContactLight::Off
+                }
+            } else {
+                crate::film::ContactLight::Directional(view.normal(view.key()))
+            };
             film.post(
                 rgb,
                 &mut self.hdr,
@@ -2161,6 +2182,7 @@ impl Frame {
                     focal: view.focal / ss as f64,
                     ortho: view.ortho,
                     key: view.normal(view.key()),
+                    contact_light: Some(contact_light),
                     exposure: view.lights.map_or(film.exposure, |l| l.exposure),
                     frame,
                     time,

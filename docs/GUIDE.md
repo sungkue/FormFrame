@@ -69,6 +69,15 @@ To shoot one continuous performance from multiple angles without re-creating act
 ## Contact scope, hand preservation & external set penetration QA
 - **Inspecting or locking wrist adjustments**: `character_contacts` (auto for `script`/`staging`/`seat`/`locomotion`, or explicit `true`) enforces joint limits, torso self-collision (`self_hit`), and elbow stabilization even on single-actor clips. Check `result.acting.contacts.wrist_adjustments` for `max_pos_m`, `max_rot_deg`, `peak_frame`, and exact `reasons` (`joint_limits`, `self_collision`, `elbow_stabilize`, `twist_distribute`, `pickup_ik`, `obstacle_clamp`, `body_shift`, `seat`, `balance_impulse`, `contact_reach`, `two_hand_support`). Set `"preserve_hands": true` or `["L"]`/`["R"]` (on `shot` or `actors[]`) to keep authored wrist/arm poses untouched while keeping body/other-limb contacts active.
 - **Contact coverage report (`result.contact_scope`)**: Whenever `character_contacts`, `contact_role`, `preserve_hands`, or `seat` is configured, `shot` reports `result.contact_scope` (also in `--dry-run` `preview`) listing `status` (`active` | `partial` | `disabled`), `checked_characters`, `checked_obstacles`, `checked_pairs`, and `unchecked` actors/nodes with reasons (`character_contacts=false`, `contact_role=ignore`, etc.). Unchecked actors are reported as skipped, not as failures.
+- **Multi-actor lip sync (`direct.lips`)**: Pass a single object for one actor or an array of `{actor, node, open, audio, t0, gain, visemes}` objects to drive multiple speaking actors simultaneously from independent WAVs:
+
+```json
+{"direct":{"lips":[
+  {"actor":0,"node":"Mouth","open":1,"audio":"a.wav","t0":0.25,"gain":0.55},
+  {"actor":1,"node":"Mouth","open":1,"audio":"b.wav","t0":1.5,"gain":0.55}
+]}}
+```
+
 - **Check actor vs external set nodes without merging GLBs**: Use `op: "score"` with `mesh_penetration.external` to test an animated actor clip directly against selected static set/prop nodes (e.g. bedding or counter meshes) without merging files or altering the shot:
 
 ```json
