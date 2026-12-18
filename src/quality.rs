@@ -610,6 +610,7 @@ fn worse(a: &'static str, b: &str) -> &'static str {
     }
 }
 
+mod diagnostics;
 mod score_input;
 mod score_report;
 mod score_scan;
@@ -659,9 +660,11 @@ fn score_impl(
         silhouette,
     } = score_scan::scan_poses(m, &s, &mut gate_acc, &mut metrics)?;
     let geo = score_scan::scan_geometry(m, j, &s, &worlds, load, &mut gate_acc, &mut metrics)?;
+    let diag = diagnostics::evaluate(m, j, &s, &worlds, load)?;
 
     let worst_limit = limits.worst;
     let mut detail = score_report::contact_detail(&s, &feet, limits);
+    detail["frame_jumps"] = diag.frame_jumps;
     score_report::timing_detail(&s, &event_speed, &event_peak, &mut detail, &mut metrics)?;
     let score_scan::FidelityRows {
         sums,
@@ -718,6 +721,10 @@ fn score_impl(
     let rendered_crops =
         score_report::render_anomaly_crops(m, j, &s, &worlds, &mut gate_issues, load)?;
     gate_issues.retain_mut(|i| score_report::rate_issue(&results, &s.thresholds, i));
+    if diag.failed {
+        status = worse(status, "fail");
+    }
+    gate_issues.extend(diag.gate_issues);
     if reach_only {
         // Filter before sorting or truncation. Other clip metrics must not hide or escalate a contact.
         let metrics = [
@@ -780,6 +787,21 @@ fn score_impl(
                 report["omitted_count"] = num(report["omitted_count"].opt_u(0)? + omitted);
             }
         }
+        if j["jump_checks"] != J::Null
+            || diag.support_checks.is_some()
+            || diag.cloth_checks.is_some()
+        {
+            report["provenance"] = diag.provenance;
+        }
+        if let Some(sc) = diag.support_checks {
+            report["support_checks"] = arr(sc);
+        }
+        if !diag.support_handoffs.is_empty() {
+            report["support_handoffs"] = arr(diag.support_handoffs);
+        }
+        if let Some(cc) = diag.cloth_checks {
+            report["cloth_checks"] = arr(cc);
+        }
         return Ok(report);
     }
     let mut out = score_report::advisory_report(
@@ -818,6 +840,16 @@ fn score_impl(
     }
     if !rendered_crops.is_empty() {
         out["anomaly_crops"] = arr(rendered_crops);
+    }
+    out["provenance"] = diag.provenance;
+    if let Some(sc) = diag.support_checks {
+        out["support_checks"] = arr(sc);
+    }
+    if !diag.support_handoffs.is_empty() {
+        out["support_handoffs"] = arr(diag.support_handoffs);
+    }
+    if let Some(cc) = diag.cloth_checks {
+        out["cloth_checks"] = arr(cc);
     }
     Ok(out)
 }

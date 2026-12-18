@@ -971,6 +971,20 @@ impl Base<'_> {
                 }
             }
         }
+        if let Some(J::Arr(sup_checks)) = fields.get_mut("support_checks") {
+            for (i, item) in sup_checks.iter_mut().enumerate() {
+                if let Some(J::Obj(target)) = item.get_mut("target")
+                    && let Some(J::Obj(ext)) = target.get_mut("external")
+                    && let Some(s) = ext.get("model").and_then(|v| v.s().ok())
+                {
+                    let resolved = self.input(
+                        &field(&format!("support_checks.{i}.target.external.model")),
+                        s,
+                    )?;
+                    ext.insert("model".into(), resolved);
+                }
+            }
+        }
         if let Some(J::Arr(spots)) = fields.get_mut("spot_lights") {
             for (i, l) in spots.iter_mut().enumerate() {
                 if let Ok(s) = l["ies"].s() {

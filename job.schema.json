@@ -6415,6 +6415,233 @@
       ],
       "additionalProperties": false
     },
+    "support_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "part",
+        "target"
+      ],
+      "properties": {
+        "label": {
+          "description": "Row label in support_checks output; omitted uses part.",
+          "type": "string"
+        },
+        "part": {
+          "description": "Bone name or role (left_foot, right_foot, left_hand, right_hand, head).",
+          "type": "string"
+        },
+        "mode": {
+          "description": "contact checks gap <= tolerance_mm; clearance checks surface gap and overlap.",
+          "type": "string",
+          "enum": [
+            "contact",
+            "clearance"
+          ],
+          "default": "contact"
+        },
+        "frames": {
+          "description": "Inclusive [start, end] clip frames to evaluate.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "tolerance_mm": {
+          "description": "Contact gap limit or minimum clearance threshold in mm.",
+          "type": "number"
+        },
+        "required": {
+          "description": "true fails score if any checked frame fails contact or clearance.",
+          "type": "boolean",
+          "default": false
+        },
+        "max_gap_mm": {
+          "description": "Fail when contact gap or clearance penetration exceeds this value (mm).",
+          "type": "number",
+          "minimum": 0
+        },
+        "target": {
+          "description": "Surface target: one of box, point, or external.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "box": {
+              "description": "Axis-aligned box with min and max [x, y, z] corners.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "min",
+                "max"
+              ],
+              "properties": {
+                "min": {
+                  "description": "Box minimum [x, y, z] corner.",
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "max": {
+                  "description": "Box maximum [x, y, z] corner.",
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              }
+            },
+            "point": {
+              "description": "World point [x, y, z] target.",
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "external": {
+              "description": "External static GLB/glTF set or prop target.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "model"
+              ],
+              "properties": {
+                "model": {
+                  "description": "Static set or prop GLB/glTF path.",
+                  "type": "string"
+                },
+                "nodes": {
+                  "description": "Node names to include; omitted checks all meshes.",
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "offset": {
+                  "description": "World translation [x, y, z] in metres.",
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "rot_deg": {
+                  "description": "World Euler ZYX rotation [x, y, z] in degrees.",
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "scale": {
+                  "description": "World scale [x, y, z] multiplier.",
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "cloth_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "meshes"
+      ],
+      "properties": {
+        "label": {
+          "description": "Row label in cloth_checks output.",
+          "type": "string"
+        },
+        "meshes": {
+          "description": "Node/mesh name substrings selecting baked cloth or strap meshes.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "frames": {
+          "description": "Inclusive [start, end] clip frames to evaluate.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "baseline_frame": {
+          "description": "Reference frame for edge lengths and seam pairs.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "settle_end_frame": {
+          "description": "Frame index where initial settle RMS/max speed is measured.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "transition_frames": {
+          "description": "Pin/release frames where before/after vertex displacement is reported.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "seam_meshes": {
+          "description": "Two node substrings [a, b] checked for seam boundary gap in mm.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "seam_rest_max_mm": {
+          "description": "Max baseline vertex distance (mm) forming a seam pair; default 10.",
+          "type": "number",
+          "minimum": 0
+        },
+        "max_stretch_ratio": {
+          "description": "Fail if any triangle edge exceeds rest length times this ratio.",
+          "type": "number",
+          "minimum": 0
+        },
+        "max_step_mm": {
+          "description": "Fail if single-frame vertex displacement exceeds this limit (mm).",
+          "type": "number",
+          "minimum": 0
+        },
+        "max_seam_gap_mm": {
+          "description": "Fail if matched seam boundary separation exceeds this limit (mm).",
+          "type": "number",
+          "minimum": 0
+        },
+        "max_settle_speed_m_s": {
+          "description": "Fail if settle_end_frame max vertex speed exceeds this limit (m/s).",
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
     "op_score": {
       "description": "Measure animation physics, motion dynamics, and optional reference fit.",
       "type": "object",
@@ -6960,6 +7187,47 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/grip_check"
+          }
+        },
+        "jump_checks": {
+          "title": "Single-frame actor-space jump/rotation checks",
+          "description": "Fail when adjacent-frame joint step (cm) or rotation (deg) exceeds limits.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_pos_cm": {
+              "description": "Max single-frame joint step in cm; default 10.",
+              "type": "number",
+              "minimum": 0
+            },
+            "max_rot_deg": {
+              "description": "Max adjacent-frame local rotation change in deg; default 30.",
+              "type": "number",
+              "minimum": 0
+            },
+            "bones": {
+              "description": "Bone name substrings to check; omitted checks all skin joints.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "support_checks": {
+          "title": "Skinned-vertex contact, handoff & clearance checks",
+          "description": "Check skinned limb vertices vs box, point, or external set surfaces.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/support_check"
+          }
+        },
+        "cloth_checks": {
+          "title": "Baked cloth settle, stretch & seam gap checks",
+          "description": "Check baked cloth settle speed, edge stretch, transition jumps, and seam gaps.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cloth_check"
           }
         },
         "render_anomaly_crops": {

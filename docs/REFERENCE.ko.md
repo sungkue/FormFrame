@@ -439,3 +439,10 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 - **상업용 라이선스**: 비공개 SaaS/클라우드 서비스 운영이나 사내·상용 제품 내 폐쇄형 임베딩/재배포 등 AGPL-3.0 공개 의무 면제가 필요한 경우 [LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md)를 확인하거나 `skue1004@gmail.com`으로 문의하세요.
 - **이전 버전**: `v0.2.0` 태그까지의 커밋은 MIT로, 그 직후 잠시 GPL-3.0-or-later로 공개되었으며 각각 공개 당시의 라이선스를 유지합니다. 자세한 내용은 [Prior Versions](../LICENSE-COMMERCIAL.md#prior-versions)를 참고하세요.
 - 서드파티 외부 실행 바이너리 고지는 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)를 참고하세요. 외부 PR 기여 시에는 [CLA.md](../CLA.md) 동의가 필요합니다.
+
+
+## 좁은 공간 지지·천 연속성·프레임 급변 QA 및 provenance
+
+- **좁은 공간 도달·발 교대·머리 여유 검증 (`score.support_checks`, #55)**: 자세 전환마다 별도 무릎 힌트와 `ik_report`/`reach_report`로 도달 불가와 관절 한계를 구분하고, `op: "score"`의 `support_checks`로 스키닝 후 정점과 `box`/`point`/`external` 표면 간 거리(mm)를 측정한다. `contact` 모드는 `first_contact_frame`·`liftoff_frame` 및 `support_handoffs`(`overlap_frames`, `double_airborne_frames`)를 나란히 보고하며, `clearance` 모드는 경계 상자 중첩 후보(`aabb_only_false_positive_frames`)와 실제 표면 여유(`min_surface_gap_mm`)를 분리해 판별한다.
+- **구운 천/끈 연속성·봉제선 간격 검사 (`score.cloth_checks`, #56)**: 안정화 직후 잔류 속도(`settle_end_frame`), 고정·해제 전후 정점 변위(`transition_frames`), 삼각형 변 최대 늘어남 비율(`max_edge_stretch_ratio`), 분할 끈·패널 경계 간격(`seam_meshes`, `max_gap_mm`)을 검사한다. 분할 렌더에서는 이전 구간 끝 정점 상태(위치·속도)를 넘겨 재파지/재시뮬레이션한다.
+- **배우 공간 단프레임 급변·자기 관통 및 렌더 일치 (`score.jump_checks`, `provenance`, #57)**: `score`는 카메라 컷에 영향받지 않는 배우 로컬 공간 관절 단프레임 이동(cm)·회전(°) 피크(`detail.frame_jumps`)와 `provenance`(`model_sha256`, `clip`, `frame_range`)를 함께 반환한다. `batch`에서 `jump_checks` 게이트가 통과할 때만 `only_if_pass`로 `shot`을 실행하고 `shot` 결과의 `provenance` 해시와 대조한다.

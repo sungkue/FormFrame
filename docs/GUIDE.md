@@ -84,3 +84,21 @@ To shoot one continuous performance from multiple angles without re-creating act
 {"op":"score","model":"hero.glb","clip":"Act","fps":24,
  "mesh_penetration":{"external":[{"model":"room_set.glb","nodes":["Bed_Sheet","Bed_Blanket"],"offset":[0,0,0]}]}}
 ```
+
+
+## Narrow-space IK/support, baked cloth continuity & QA provenance
+- **Tight-space reach, foot handoff overlap & AABB vs surface clearance (`score.support_checks`)**: Use `reach_report` / `ik_report` on `shot` (and per-posture knee hints `knee_hint` on beats) to distinguish out-of-reach targets from joint limits, and run `op: "score"` with `support_checks` (without auto-correction) to measure skinned vertex distance in mm against a `box`, `point`, or `external` set node. `mode: "contact"` emits `first_contact_frame` / `liftoff_frame` and pairs feet into `support_handoffs` (`overlap_frames`, `double_airborne_frames`); `mode: "clearance"` separates AABB candidate overlaps (`max_aabb_overlap_mm`, `aabb_only_false_positive_frames`) from real skinned-vertex surface distance (`min_surface_gap_mm`).
+- **Baked cloth pin/release & split-render handoff (`score.cloth_checks`)**: For NeDO `cloth_sway` or external pre-baked cloth/strap GLBs, stabilize rest vertices first (`settle_end_frame`), match boundary vertices across segmented meshes with `seam_meshes` (`rest_gap_mm`, `max_gap_mm`), track local edge stretch (`max_edge_stretch_ratio`) and pin/release jumps (`transition_frames`), and export/pass end-state vertex positions when continuing across split shots so straps do not translate rigidly.
+- **Actor-space frame jumps & provenance gate (`score.jump_checks`, `provenance`)**: `score` always reports actor-space single-frame joint step/rotation peaks in `detail.frame_jumps` (unaffected by camera cuts) plus `provenance` (`model_sha256`, `clip`, `fps`, `frame_range`). Pass `jump_checks: {"max_pos_cm": 10, "max_rot_deg": 30}` inside `batch` before `shot` with `"only_if_pass": "score_step"` (and match `shot.result.provenance` against `score.result.provenance`) so corrupt or stale clips fail before rendering.
+
+```json
+{"op":"batch","steps":[
+  {"id":"qa","job":{"op":"score","model":"actor.glb","clip":"Act","fps":24,"output_mode":"gate",
+   "jump_checks":{"max_pos_cm":10,"max_rot_deg":30},
+   "support_checks":[
+     {"label":"foot_l","part":"left_foot","mode":"contact","tolerance_mm":5,"target":{"box":{"min":[-0.3,0.28,-0.2],"max":[0.0,0.30,0.2]}}},
+     {"label":"head_wall","part":"head","mode":"clearance","tolerance_mm":5,"target":{"external":{"model":"set.glb","nodes":["Partition"]}}}
+   ]}},
+  {"id":"render","only_if_pass":"qa","job":{"op":"shot","model":"actor.glb","clip":"Act","fps":24,"output":"out.mp4"}}
+]}
+```

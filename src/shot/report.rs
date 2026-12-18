@@ -492,6 +492,32 @@ pub(super) fn report(
     let physics = crate::physics::Physics::cost(actors.iter().map(|a| &a.physics));
     cost.extend(physics.map(|e| ("physics", e)));
     crate::cost::attach(&mut result, cost);
+    let mut hash_cache: std::collections::BTreeMap<std::path::PathBuf, Option<String>> =
+        std::collections::BTreeMap::new();
+    let prov_actors =
+        actors
+            .iter()
+            .zip(&scene.specs)
+            .zip(&scene.labels)
+            .map(|((a, spec), label)| {
+                let sha = a.source.as_ref().and_then(|src| {
+                    hash_cache
+                        .entry(src.clone())
+                        .or_insert_with(|| crate::batch::sha256::hash_file(src).ok())
+                        .clone()
+                });
+                obj([
+                    ("actor", st(label)),
+                    ("model", spec["model"].clone()),
+                    ("model_sha256", sha.map_or(J::Null, |h| st(&h))),
+                    ("clip", spec["clip"].clone()),
+                ])
+            });
+    result["provenance"] = obj([
+        ("fps", J::Num(fps)),
+        ("frame_range", arr([num(start), num(end)])),
+        ("actors", arr(prov_actors)),
+    ]);
     Ok(result)
 }
 
