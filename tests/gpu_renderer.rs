@@ -1201,12 +1201,15 @@ fn gpu_contact_shadows_point_lights_convex_sphere_has_no_staircase_bands() {
         )
     };
 
-    for renderer in ["cpu", "gpu"] {
+    for renderer in ["cpu", "auto"] {
         let (is_gpu, on) = render(renderer, true);
-        if renderer == "gpu" && !is_gpu {
+        if renderer == "auto" && !is_gpu {
             continue;
         }
-        let (_, off) = render(renderer, false);
+        let (off_gpu, off) = render(renderer, false);
+        if renderer == "auto" {
+            assert!(off_gpu);
+        }
         let mut max_diff = 0u8;
         let mut band_diffs = 0usize;
         // Exact reported lower-right sphere surface box (x 350..526, y 160..335) on 768x432
@@ -1248,7 +1251,7 @@ fn gpu_contact_shadows_point_lights_convex_sphere_has_no_staircase_bands() {
     let render_crease = |contact_shadows: bool| -> (bool, Vec<u8>) {
         let out = tmp.path().join(format!("crease_{contact_shadows}.png"));
         let receipt = run_json_no_autotune(&format!(
-            r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":256,"height":256,
+            r#"{{"op":"shot","model":"{}","renderer":"auto","frame":0,"width":256,"height":256,
             "quality":"high","pbr":true,"shadows":false,"default_lights":false,"floor":false,
             "point_lights":[{{"pos":[0.9,1.2,1.5],"intensity":3.0}}],
             "camera":{{"pos":[0.0,0.6,2.0],"target":[0,0.15,0],"fov_deg":42}},
@@ -1262,17 +1265,21 @@ fn gpu_contact_shadows_point_lights_convex_sphere_has_no_staircase_bands() {
         )
     };
     let (is_gpu, c_on) = render_crease(true);
-    if is_gpu {
-        let (_, c_off) = render_crease(false);
-        let max_crease = c_on
-            .iter()
-            .zip(c_off.iter())
-            .map(|(a, b)| b.saturating_sub(*a))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_crease >= 10,
-            "expected genuine sphere-floor contact shadow darkening under point light (max={max_crease})"
-        );
+    if !is_gpu {
+        eprintln!("Skipping hardware GPU contact_shadows crease check (no GPU active)");
+        return;
     }
+    let (off_gpu, c_off) = render_crease(false);
+    assert!(off_gpu);
+    let max_crease = c_on
+        .iter()
+        .zip(c_off.iter())
+        .map(|(a, b)| b.saturating_sub(*a))
+        .max()
+        .unwrap_or(0);
+    eprintln!("GPU contact_shadows crease darkening: max_crease={max_crease}");
+    assert!(
+        max_crease >= 10,
+        "expected genuine sphere-floor contact shadow darkening under point light (max={max_crease})"
+    );
 }

@@ -306,8 +306,11 @@ fn shell_exports_engine_ready_and_baked_submesh_glbs() {
     );
 }
 
+static GPU_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn shot_renders_dynamic_moving_shell_fur_from_engine_ready_glb() {
+    let _guard = GPU_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("shell_dynamic_shot");
     let src_glb = tmp.path().join("critter.glb");
     {
@@ -446,6 +449,7 @@ fn shot_renders_dynamic_moving_shell_fur_from_engine_ready_glb() {
 
 #[test]
 fn gpu_shell_mixed_mask_boundary_does_not_stretch_to_corner() {
+    let _guard = GPU_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("shell_mask_edge");
     let src_glb = tmp.path().join("sphere.glb");
     {
@@ -495,7 +499,7 @@ fn gpu_shell_mixed_mask_boundary_does_not_stretch_to_corner() {
                 "op":"shot",
                 "model":"{}",
                 "output":"{}",
-                "renderer":"gpu",
+                "renderer":"auto",
                 "frame":0,
                 "width":256,
                 "height":256,
@@ -521,6 +525,7 @@ fn gpu_shell_mixed_mask_boundary_does_not_stretch_to_corner() {
 
     let (is_gpu, on_rgb) = render_shot(&on_png, true);
     if !is_gpu {
+        eprintln!("Skipping GPU shell mixed-mask corner check (no GPU active)");
         return;
     }
     let (is_gpu_off, off_rgb) = render_shot(&off_png, false);
@@ -576,6 +581,7 @@ fn gpu_shell_mixed_mask_boundary_does_not_stretch_to_corner() {
 
 #[test]
 fn gpu_shell_fibers_illuminated_by_point_lights_only() {
+    let _guard = GPU_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("shell_point_lights");
     let src_glb = tmp.path().join("furball.glb");
     {
@@ -624,7 +630,7 @@ fn gpu_shell_fibers_illuminated_by_point_lights_only() {
                 "op":"shot",
                 "model":"{}",
                 "output":"{}",
-                "renderer":"gpu",
+                "renderer":"auto",
                 "frame":0,
                 "width":256,
                 "height":256,
@@ -655,9 +661,11 @@ fn gpu_shell_fibers_illuminated_by_point_lights_only() {
         r#""point_lights":[{"pos":[1.2,0.9,1.6],"intensity":2.8},{"pos":[-1.6,0.55,0.9],"intensity":1.9}],"#,
     );
     if !is_gpu {
+        eprintln!("Skipping GPU shell point-light check (no GPU active)");
         return;
     }
-    let (_, dark_rgb) = render(&dark_png, "");
+    let (dark_gpu, dark_rgb) = render(&dark_png, "");
+    assert!(dark_gpu);
 
     let center_mean_luma = |rgb: &[u8]| -> f64 {
         let mut sum = 0.0;
