@@ -532,6 +532,14 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             ));
         }
     }
+    for (i, item) in j["support_checks"].list().unwrap_or(&[]).iter().enumerate() {
+        if let Ok(p) = item["target"]["external"]["model"].s() {
+            paths.push((
+                format!("support_checks.{i}.target.external.model: missing input {p}"),
+                p.to_owned(),
+            ));
+        }
+    }
     for k in ["views", "views2d"] {
         if let J::Obj(views) = &j[k] {
             for value in views.values() {
