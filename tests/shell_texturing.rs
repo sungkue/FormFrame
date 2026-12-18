@@ -443,3 +443,242 @@ fn shot_renders_dynamic_moving_shell_fur_from_engine_ready_glb() {
         );
     }
 }
+
+#[test]
+fn gpu_shell_mixed_mask_boundary_does_not_stretch_to_corner() {
+    let tmp = TempDir::new("shell_mask_edge");
+    let src_glb = tmp.path().join("sphere.glb");
+    {
+        let mut b = SceneGlbBuilder::new();
+        b.add_sphere(
+            [0.0, 0.0, 0.0],
+            0.5,
+            24,
+            32,
+            &PbrMat::new("fur", [0.85, 0.25, 0.15], 0.0, 0.6),
+        );
+        fs::write(&src_glb, b.build()).unwrap();
+    }
+    let engine_glb = tmp.path().join("sphere_shell.glb");
+    let grid = tmp.path().join("sphere_grid.png");
+    let shell_job = format!(
+        r#"{{
+            "op":"shell",
+            "model":"{}",
+            "output":"{}",
+            "export":"{}",
+            "export_mode":"engine-ready",
+            "preset":"custom",
+            "layers":12,
+            "length":0.025,
+            "density":309,
+            "up_min":-1,
+            "base_color":[0.85,0.25,0.15],
+            "tip_color":[1.0,0.9,0.7],
+            "exclude_boxes":[{{"min":[-1.0,0.0,-1.0],"max":[1.0,1.0,1.0]}}]
+        }}"#,
+        src_glb.to_string_lossy().replace('\\', "\\\\"),
+        grid.to_string_lossy().replace('\\', "\\\\"),
+        engine_glb.to_string_lossy().replace('\\', "\\\\")
+    );
+    let (sc, sout, serr) = run_cli_stdin(
+        &["shell", "--standalone", "--cpu-pct", "100", "--json", "-"],
+        Some(&shell_job),
+    );
+    assert_eq!(sc, 0, "shell export failed: {sout}\n{serr}");
+
+    let on_png = tmp.path().join("on.png");
+    let off_png = tmp.path().join("off.png");
+    let render_shot = |out_path: &Path, enabled: bool| -> (bool, Vec<u8>) {
+        let payload = format!(
+            r#"{{
+                "op":"shot",
+                "model":"{}",
+                "output":"{}",
+                "renderer":"gpu",
+                "frame":0,
+                "width":256,
+                "height":256,
+                "default_lights":true,
+                "floor":false,
+                "background":[0,0,0],
+                "camera":{{"pos":[0,0,2.2],"target":[0,0,0],"fov_deg":42}},
+                "shell_dynamics":{{"enabled":{enabled}}}
+            }}"#,
+            engine_glb.to_string_lossy().replace('\\', "\\\\"),
+            out_path.to_string_lossy().replace('\\', "\\\\")
+        );
+        let (rc, rout, rerr) = run_cli_stdin(
+            &["submit", "--standalone", "--cpu-pct", "100", "--json", "-"],
+            Some(&payload),
+        );
+        assert_eq!(rc, 0, "shot failed: {rout}\n{rerr}");
+        (
+            rout.contains("\"renderer\":\"gpu\""),
+            common::png::decode_png_rgb24(out_path),
+        )
+    };
+
+    let (is_gpu, on_rgb) = render_shot(&on_png, true);
+    if !is_gpu {
+        return;
+    }
+    let (is_gpu_off, off_rgb) = render_shot(&off_png, false);
+    assert!(is_gpu_off);
+
+    // Top-right empty corner outside the sphere silhouette must stay black (no stretched triangles to gl_Position(2,2,2,1)).
+    let mut corner_max = 0u8;
+    for y in 0..40usize {
+        for x in 215..256usize {
+            let p = (y * 256 + x) * 3;
+            corner_max = corner_max
+                .max(on_rgb[p])
+                .max(on_rgb[p + 1])
+                .max(on_rgb[p + 2]);
+        }
+    }
+    assert!(
+        corner_max <= 6,
+        "masked shell triangles stretched into top-right corner (max={corner_max})"
+    );
+
+    // Upper masked hemisphere (above y=116) must stay free of shell strands.
+    let mut upper_diff = 0u64;
+    for y in 0..116usize {
+        for x in 0..256usize {
+            let p = (y * 256 + x) * 3;
+            for c in 0..3 {
+                upper_diff += u64::from(on_rgb[p + c].abs_diff(off_rgb[p + c]));
+            }
+        }
+    }
+    let upper_mae = upper_diff as f64 / (116.0 * 256.0 * 3.0);
+    assert!(
+        upper_mae < 0.8,
+        "expected masked upper hemisphere to remain shell-free (MAE={upper_mae:.3})"
+    );
+
+    // Lower unmasked hemisphere must visibly differ from the bare mesh.
+    let mut lower_diff = 0u64;
+    for y in 140..256usize {
+        for x in 0..256usize {
+            let p = (y * 256 + x) * 3;
+            for c in 0..3 {
+                lower_diff += u64::from(on_rgb[p + c].abs_diff(off_rgb[p + c]));
+            }
+        }
+    }
+    assert!(
+        lower_diff > 50_000,
+        "expected visible fur shells on lower half (diff={lower_diff})"
+    );
+}
+
+#[test]
+fn gpu_shell_fibers_illuminated_by_point_lights_only() {
+    let tmp = TempDir::new("shell_point_lights");
+    let src_glb = tmp.path().join("furball.glb");
+    {
+        let mut b = SceneGlbBuilder::new();
+        b.add_sphere(
+            [0.0, 0.0, 0.0],
+            0.55,
+            24,
+            32,
+            &PbrMat::new("fur", [0.85, 0.83, 0.78], 0.0, 0.6),
+        );
+        fs::write(&src_glb, b.build()).unwrap();
+    }
+    let engine_glb = tmp.path().join("furball_shell.glb");
+    let grid = tmp.path().join("furball_grid.png");
+    let shell_job = format!(
+        r#"{{
+            "op":"shell",
+            "model":"{}",
+            "output":"{}",
+            "export":"{}",
+            "export_mode":"engine-ready",
+            "preset":"custom",
+            "layers":12,
+            "length":0.018,
+            "density":280,
+            "up_min":-1,
+            "base_color":[0.72,0.70,0.65],
+            "tip_color":[1.0,0.98,0.92]
+        }}"#,
+        src_glb.to_string_lossy().replace('\\', "\\\\"),
+        grid.to_string_lossy().replace('\\', "\\\\"),
+        engine_glb.to_string_lossy().replace('\\', "\\\\")
+    );
+    let (sc, sout, serr) = run_cli_stdin(
+        &["shell", "--standalone", "--cpu-pct", "100", "--json", "-"],
+        Some(&shell_job),
+    );
+    assert_eq!(sc, 0, "shell export failed: {sout}\n{serr}");
+
+    let pt_png = tmp.path().join("pt_shells.png");
+    let dark_png = tmp.path().join("dark_shells.png");
+    let render = |out: &Path, lights_json: &str| -> (bool, Vec<u8>) {
+        let payload = format!(
+            r#"{{
+                "op":"shot",
+                "model":"{}",
+                "output":"{}",
+                "renderer":"gpu",
+                "frame":0,
+                "width":256,
+                "height":256,
+                "pbr":true,
+                "default_lights":false,
+                "floor":false,
+                "background":[0,0,0],
+                "camera":{{"pos":[0,0,2.2],"target":[0,0,0],"fov_deg":42}},
+                {lights_json}
+                "shell_dynamics":{{"enabled":true}}
+            }}"#,
+            engine_glb.to_string_lossy().replace('\\', "\\\\"),
+            out.to_string_lossy().replace('\\', "\\\\")
+        );
+        let (rc, rout, rerr) = run_cli_stdin(
+            &["submit", "--standalone", "--cpu-pct", "100", "--json", "-"],
+            Some(&payload),
+        );
+        assert_eq!(rc, 0, "shot failed: {rout}\n{rerr}");
+        (
+            rout.contains("\"renderer\":\"gpu\""),
+            common::png::decode_png_rgb24(out),
+        )
+    };
+
+    let (is_gpu, pt_rgb) = render(
+        &pt_png,
+        r#""point_lights":[{"pos":[1.2,0.9,1.6],"intensity":2.8},{"pos":[-1.6,0.55,0.9],"intensity":1.9}],"#,
+    );
+    if !is_gpu {
+        return;
+    }
+    let (_, dark_rgb) = render(&dark_png, "");
+
+    let center_mean_luma = |rgb: &[u8]| -> f64 {
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for y in 96..160usize {
+            for x in 96..160usize {
+                let p = (y * 256 + x) * 3;
+                sum += (0.2126 * f64::from(rgb[p])
+                    + 0.7152 * f64::from(rgb[p + 1])
+                    + 0.0722 * f64::from(rgb[p + 2]))
+                    / 255.0;
+                cnt += 1;
+            }
+        }
+        sum / cnt as f64
+    };
+
+    let lit_luma = center_mean_luma(&pt_rgb);
+    let unlit_luma = center_mean_luma(&dark_rgb);
+    assert!(
+        lit_luma > 0.20 && lit_luma > unlit_luma + 0.15,
+        "point_lights failed to illuminate GPU shell fibers (lit_luma={lit_luma:.3}, unlit={unlit_luma:.3})"
+    );
+}

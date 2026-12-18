@@ -1163,3 +1163,116 @@ fn cinematic_cloud_wind_preserves_initial_shape_and_moves_at_fixed_eye() {
     let (gpu, later) = render(2, 96);
     assert!(gpu && base.iter().zip(later).any(|(a, b)| a.abs_diff(b) > 8));
 }
+
+#[test]
+fn gpu_contact_shadows_point_lights_convex_sphere_has_no_staircase_bands() {
+    let _guard = GPU_BENCH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new("contact_shadows_sphere");
+    let model = tmp.path().join("plain.glb");
+    let mut b = SceneGlbBuilder::new();
+    b.add_sphere(
+        [0.0, 0.0, 0.0],
+        0.7,
+        48,
+        64,
+        &PbrMat::new("leather", [0.42, 0.30, 0.24], 0.0, 0.55),
+    );
+    b.add_box(
+        [0.0, 0.0, -0.84],
+        [5.0, 4.0, 0.04],
+        &PbrMat::new("steel", [0.55, 0.57, 0.60], 0.2, 0.45),
+    );
+    fs::write(&model, b.build()).unwrap();
+
+    let render = |renderer: &str, contact_shadows: bool| -> (bool, Vec<u8>) {
+        let out = tmp.path().join(format!("{renderer}_{contact_shadows}.png"));
+        let receipt = run_json_no_autotune(&format!(
+            r#"{{"op":"shot","model":"{}","renderer":"{renderer}","frame":0,"width":768,"height":432,
+            "quality":"high","pbr":true,"shadows":true,"default_lights":false,"floor":false,
+            "point_lights":[{{"pos":[0.85,0.45,1.5],"intensity":2.4,"color":[1,0.73,0.44]}},{{"pos":[-1.4,-0.2,0.4],"intensity":0.8,"color":[0.4,0.67,1.0]}}],
+            "camera":{{"pos":[0.35,0.15,2.3],"target":[0,0,0],"fov_deg":47}},
+            "contact_shadows":{contact_shadows},"output":"{}"}}"#,
+            esc_path(&model),
+            esc_path(&out)
+        ));
+        (
+            extract_str(&receipt, "renderer") == Some("gpu"),
+            decode_png_rgb24(&out),
+        )
+    };
+
+    for renderer in ["cpu", "gpu"] {
+        let (is_gpu, on) = render(renderer, true);
+        if renderer == "gpu" && !is_gpu {
+            continue;
+        }
+        let (_, off) = render(renderer, false);
+        let mut max_diff = 0u8;
+        let mut band_diffs = 0usize;
+        // Exact reported lower-right sphere surface box (x 350..526, y 160..335) on 768x432
+        for y in 160..335usize {
+            for x in 350..526usize {
+                let p = (y * 768 + x) * 3;
+                let d = (0..3)
+                    .map(|c| on[p + c].abs_diff(off[p + c]))
+                    .max()
+                    .unwrap_or(0);
+                max_diff = max_diff.max(d);
+                if d > 8 {
+                    band_diffs += 1;
+                }
+            }
+        }
+        assert!(
+            band_diffs == 0 && max_diff <= 8,
+            "{renderer}: convex sphere under point lights had staircase contact shadow bands (max_diff={max_diff}, pixels>8={band_diffs})"
+        );
+    }
+
+    // Genuine occluder near a surface must still produce a contact shadow under point lighting.
+    let crease_glb = tmp.path().join("crease.glb");
+    let mut cb = SceneGlbBuilder::new();
+    cb.add_box(
+        [0.0, -0.05, 0.0],
+        [4.0, 0.1, 4.0],
+        &PbrMat::new("floor", [0.6, 0.6, 0.6], 0.0, 0.8),
+    );
+    cb.add_sphere(
+        [0.0, 0.35, 0.0],
+        0.35,
+        32,
+        48,
+        &PbrMat::new("ball", [0.65, 0.65, 0.65], 0.0, 0.6),
+    );
+    fs::write(&crease_glb, cb.build()).unwrap();
+    let render_crease = |contact_shadows: bool| -> (bool, Vec<u8>) {
+        let out = tmp.path().join(format!("crease_{contact_shadows}.png"));
+        let receipt = run_json_no_autotune(&format!(
+            r#"{{"op":"shot","model":"{}","renderer":"gpu","frame":0,"width":256,"height":256,
+            "quality":"high","pbr":true,"shadows":false,"default_lights":false,"floor":false,
+            "point_lights":[{{"pos":[0.9,1.2,1.5],"intensity":3.0}}],
+            "camera":{{"pos":[0.0,0.6,2.0],"target":[0,0.15,0],"fov_deg":42}},
+            "contact_shadows":{contact_shadows},"output":"{}"}}"#,
+            esc_path(&crease_glb),
+            esc_path(&out)
+        ));
+        (
+            extract_str(&receipt, "renderer") == Some("gpu"),
+            decode_png_rgb24(&out),
+        )
+    };
+    let (is_gpu, c_on) = render_crease(true);
+    if is_gpu {
+        let (_, c_off) = render_crease(false);
+        let max_crease = c_on
+            .iter()
+            .zip(c_off.iter())
+            .map(|(a, b)| b.saturating_sub(*a))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_crease >= 10,
+            "expected genuine sphere-floor contact shadow darkening under point light (max={max_crease})"
+        );
+    }
+}

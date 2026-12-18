@@ -9910,83 +9910,19 @@
               "description": "Local RGB .cube file, red fastest, resolution 2..65. Trilinear display RGB lookup."
             },
             "lips": {
-              "type": "object",
               "title": "Audio amplitude and timed viseme morphs",
-              "properties": {
-                "actor": {
-                  "type": "integer",
-                  "title": "Actor index, default 0",
-                  "description": "Actor index. A top-level model is 0, followed by actors in order.",
-                  "minimum": 0
+              "description": "One lip-sync spec or an array of specs for multiple actors. Each entry drives one actor's mouth morphs from its own WAV and visemes.",
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/direct_lips_entry"
                 },
-                "node": {
-                  "type": "string",
-                  "title": "Mesh node name"
-                },
-                "open": {
-                  "type": "integer",
-                  "title": "Jaw-open morph target index",
-                  "minimum": 0
-                },
-                "audio": {
-                  "type": "string",
-                  "title": "Local mono or mixed speech audio"
-                },
-                "t0": {
-                  "type": "number",
-                  "title": "Audio offset in actor seconds",
-                  "minimum": 0
-                },
-                "gain": {
-                  "type": "number",
-                  "title": "Opening multiplier",
-                  "minimum": 0,
-                  "maximum": 10
-                },
-                "visemes": {
+                {
                   "type": "array",
-                  "title": "Timed viseme morphs, seconds relative to audio start",
+                  "minItems": 1,
                   "items": {
-                    "type": "object",
-                    "title": "Mouth pose",
-                    "properties": {
-                      "target": {
-                        "type": "integer",
-                        "title": "Mesh morph target index",
-                        "minimum": 0
-                      },
-                      "t0": {
-                        "type": "number",
-                        "title": "Start, s",
-                        "minimum": 0
-                      },
-                      "t1": {
-                        "type": "number",
-                        "title": "End, s",
-                        "exclusiveMinimum": 0
-                      },
-                      "weight": {
-                        "type": "number",
-                        "title": "Peak weight",
-                        "minimum": 0,
-                        "maximum": 1
-                      }
-                    },
-                    "additionalProperties": false,
-                    "required": [
-                      "target",
-                      "t0",
-                      "t1"
-                    ]
-                  },
-                  "maxItems": 65536
+                    "$ref": "#/$defs/direct_lips_entry"
+                  }
                 }
-              },
-              "additionalProperties": false,
-              "required": [
-                "node",
-                "audio",
-                "open"
               ]
             },
             "motion": {
@@ -27392,6 +27328,86 @@
         "bone"
       ],
       "additionalProperties": false
+    },
+    "direct_lips_entry": {
+      "type": "object",
+      "title": "Audio amplitude and timed viseme morphs for one actor",
+      "properties": {
+        "actor": {
+          "type": "integer",
+          "title": "Actor index, default 0",
+          "description": "Actor index. A top-level model is 0, followed by actors in order.",
+          "minimum": 0
+        },
+        "node": {
+          "type": "string",
+          "title": "Mesh node name"
+        },
+        "open": {
+          "type": "integer",
+          "title": "Jaw-open morph target index",
+          "minimum": 0
+        },
+        "audio": {
+          "type": "string",
+          "title": "Local mono or mixed speech audio"
+        },
+        "t0": {
+          "type": "number",
+          "title": "Audio offset in actor seconds",
+          "minimum": 0
+        },
+        "gain": {
+          "type": "number",
+          "title": "Opening multiplier",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "visemes": {
+          "type": "array",
+          "title": "Timed viseme morphs, seconds relative to audio start",
+          "items": {
+            "type": "object",
+            "title": "Mouth pose",
+            "properties": {
+              "target": {
+                "type": "integer",
+                "title": "Mesh morph target index",
+                "minimum": 0
+              },
+              "t0": {
+                "type": "number",
+                "title": "Start, s",
+                "minimum": 0
+              },
+              "t1": {
+                "type": "number",
+                "title": "End, s",
+                "exclusiveMinimum": 0
+              },
+              "weight": {
+                "type": "number",
+                "title": "Peak weight",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "target",
+              "t0",
+              "t1"
+            ]
+          },
+          "maxItems": 65536
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node",
+        "audio",
+        "open"
+      ]
     },
     "preserve_hands": {
       "title": "Lock authored hand/arm poses",

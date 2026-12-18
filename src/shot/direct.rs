@@ -483,33 +483,48 @@ fn offset(track: &[(f64, V)], u: f64) -> V {
 pub(super) fn animate(j: &J, scene: &mut Scene) -> R<(f64, Vec<J>)> {
     let dir = &j["direct"];
     let mut duration: f64 = 0.;
-    let l = &dir["lips"];
-    if *l != J::Null {
+    let lips_entries: Vec<(String, &J)> = match &dir["lips"] {
+        J::Null => Vec::new(),
+        J::Obj(_) => vec![("direct.lips".to_owned(), &dir["lips"])],
+        J::Arr(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (format!("direct.lips[{i}]"), item))
+            .collect(),
+        _ => return fail("direct.lips expected object or array"),
+    };
+    let mut lip_actors = Vec::with_capacity(lips_entries.len());
+    for (path, l) in lips_entries {
+        let actor_idx = l["actor"].opt_u(0)?;
+        if lip_actors.contains(&actor_idx) {
+            return fail(&format!("{path}: duplicate actor {actor_idx}"));
+        }
+        lip_actors.push(actor_idx);
         let actor = scene
             .actors
-            .get_mut(l["actor"].opt_u(0)?)
-            .ok_or("direct.lips.actor outside scene")?;
+            .get_mut(actor_idx)
+            .ok_or_else(|| format!("{path}.actor outside scene"))?;
         let node = actor.model.id(l["node"].s()?)?;
         let n = actor.model.morph_defaults(node)?.len();
         let open = l["open"].u()?;
         if open >= n {
-            return fail("direct.lips.open outside mesh morphs");
+            return fail(&format!("{path}.open outside mesh morphs"));
         }
         let mut poses = vec![];
         let mut prev = 0.;
         for k in l["visemes"].list()? {
             let (target, s, e) = (k["target"].u()?, k["t0"].f()?, k["t1"].f()?);
             if target >= n || s < prev || e <= s {
-                return fail(
-                    "direct.lips.visemes needs valid targets and increasing, non-overlapping intervals",
-                );
+                return fail(&format!(
+                    "{path}.visemes needs valid targets and increasing, non-overlapping intervals"
+                ));
             }
             poses.push((target, s, e, k["weight"].opt_f(1.)?));
             prev = e;
         }
         let rms = crate::ui::mograph::jaw_envelope(l["audio"].s()?)?;
         let start = l["t0"].opt_f(0.)?;
-        duration = start + rms.len() as f64 / 100.;
+        duration = duration.max(start + rms.len() as f64 / 100.);
         actor.timeline.lips = Some(Lips {
             node,
             open,

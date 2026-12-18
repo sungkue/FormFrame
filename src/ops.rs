@@ -929,9 +929,6 @@ impl Base<'_> {
                 j[k] = self.path(s)?
             }
         }
-        if let Ok(s) = j["direct"]["lips"]["audio"].s() {
-            j["direct"]["lips"]["audio"] = self.input(&field("direct.lips.audio"), s)?;
-        }
         if let Ok(s) = j["direct"]["lut"].s() {
             j["direct"]["lut"] = self.input(&field("direct.lut"), s)?;
         }
@@ -944,6 +941,26 @@ impl Base<'_> {
         let J::Obj(fields) = j else {
             return crate::fail("expected job object");
         };
+        if let Some(J::Obj(dir)) = fields.get_mut("direct")
+            && let Some(lips) = dir.get_mut("lips")
+        {
+            match lips {
+                J::Obj(_) => {
+                    if let Ok(s) = lips["audio"].s() {
+                        lips["audio"] = self.input(&field("direct.lips.audio"), s)?;
+                    }
+                }
+                J::Arr(items) => {
+                    for (i, item) in items.iter_mut().enumerate() {
+                        if let Ok(s) = item["audio"].s() {
+                            item["audio"] =
+                                self.input(&field(&format!("direct.lips.{i}.audio")), s)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(J::Obj(mp)) = fields.get_mut("mesh_penetration")
             && let Some(J::Arr(exts)) = mp.get_mut("external")
         {

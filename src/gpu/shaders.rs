@@ -3187,6 +3187,7 @@ uniform vec2 u_size;
 uniform int u_ao;
 uniform float u_ao_strength;
 uniform int u_contact;
+uniform int u_contact_local;
 uniform float u_focal;
 uniform int u_ortho;
 uniform vec3 u_view_key;
@@ -3265,34 +3266,58 @@ void main() {
         }
     }
 
-    // Faces turned from the key are already unlit; fading there keeps terminators free of dark lines.
-    float ndl_c = u_contact == 1 ? 1.0 : u_contact != 0 ? smoothstep(0.0, 0.25, dot(texelFetch(u_rt1, px, 0).xyz, u_view_key)) : 0.0;
-    if (ndl_c > 0.0) {
+    // Faces turned from the light are unlit; normal-biased origin + slope bias keep convex shapes band-free.
+    if (u_contact != 0) {
+        vec3 n_raw = texelFetch(u_rt1, px, 0).xyz;
+        vec3 n_v = length(n_raw) > 1e-4 ? normalize(n_raw) : vec3(0.0, 0.0, 1.0);
         float sc = u_ortho != 0 ? 1.0 : d;
         float cx = w_f * 0.5, cy = h_f * 0.5;
         float cpx = (gl_FragCoord.x - cx) * sc / u_focal;
         float cpy = (cy - ff_y) * sc / u_focal;
-        // Ray length in screen pixels scales with resolution so small contacts reach their occluder at FHD.
-        float len_c = u_contact == 1 ? clamp(8.0 * sc / u_focal, 0.025, 0.22) : clamp(clamp(min(w_f, h_f) * 0.012, 6.0, 24.0) * sc / u_focal, 0.025, 0.3);
-        float step_c = len_c / 6.0;
-        for (int i = 1; i <= 6; i++) {
-            float tc = step_c * float(i);
-            float rd = d - u_view_key.z * tc;
-            if (rd <= 0.001) break;
-            float f = u_ortho != 0 ? u_focal : (u_focal / rd);
-            int sx = int(floor(cx + (cpx + u_view_key.x * tc) * f));
-            int sy = int(floor(cy - (cpy + u_view_key.y * tc) * f));
-            if (sx < 0 || sy < 0 || sx >= int(w_f) || sy >= int(h_f)) break;
-            int sample_sy = int(h_f) - 1 - sy;
-            if (sx == px.x && sample_sy == px.y) continue;
-            float siz = abs(texelFetch(u_rt1, ivec2(sx, sample_sy), 0).w);
-            if (siz > 0.0) {
-                float gap = rd - 1.0 / siz;
-                // Thickness up to the ray length catches whole small occluders; gaps beyond it are
-                // separate depth layers (silhouettes), so no halo. Nearer hits are darker, far ones fade out.
-                if (gap > step_c * 0.35 && gap < (u_contact == 1 ? step_c * 3.0 : len_c)) {
-                    vis *= u_contact == 1 ? 0.72 : 1.0 - 0.42 * ndl_c * (1.0 - tc / (len_c * 1.15));
-                    break;
+        vec3 p_v = vec3(cpx, cpy, -d);
+        vec3 ray_dir = u_view_key;
+        float max_dist = 1e9;
+        if (u_contact_local != 0) {
+            vec3 to_l = u_view_key - p_v;
+            max_dist = length(to_l);
+            ray_dir = max_dist > 1e-4 ? to_l / max_dist : vec3(0.0, 0.0, 1.0);
+        }
+        float ndl_c = smoothstep(0.08, 0.32, dot(n_v, ray_dir));
+        if (ndl_c > 0.0) {
+            float px_w = sc / u_focal;
+            // Ray length in screen pixels scales with resolution so small contacts reach their occluder at FHD.
+            float len_c = u_contact == 1
+                ? clamp(8.0 * px_w, 0.025, 0.22)
+                : clamp(clamp(min(w_f, h_f) * 0.012, 6.0, 24.0) * px_w, 0.025, 0.3);
+            len_c = min(len_c, max_dist * 0.9);
+            if (len_c > 1e-4) {
+                float step_c = len_c / 8.0;
+                vec3 o_v = p_v + n_v * max(step_c * 0.65, px_w * 1.5);
+                float slope_bias = px_w * (1.0 - abs(n_v.z)) / max(abs(n_v.z), 0.25);
+                float min_gap = max(step_c * 0.4, px_w * 1.2 + slope_bias * 0.75);
+                float max_gap = u_contact == 1 ? max(step_c * 4.0, len_c * 0.6) : len_c;
+                float strength = u_contact == 1 ? 0.28 : 0.42;
+                for (int i = 1; i <= 8; i++) {
+                    float tc = step_c * float(i);
+                    vec3 q_v = o_v + ray_dir * tc;
+                    float rd = -q_v.z;
+                    if (rd <= 0.001) break;
+                    float f = u_ortho != 0 ? u_focal : (u_focal / rd);
+                    int sx = int(floor(cx + q_v.x * f));
+                    int sy = int(floor(cy - q_v.y * f));
+                    if (sx < 0 || sy < 0 || sx >= int(w_f) || sy >= int(h_f)) break;
+                    int sample_sy = int(h_f) - 1 - sy;
+                    if (sx == px.x && sample_sy == px.y) continue;
+                    float siz = abs(texelFetch(u_rt1, ivec2(sx, sample_sy), 0).w);
+                    if (siz > 0.0) {
+                        float gap = rd - 1.0 / siz;
+                        // Thickness up to the ray length catches whole small occluders; gaps beyond it are
+                        // separate depth layers (silhouettes), so no halo. Nearer hits are darker, far ones fade out.
+                        if (gap > min_gap && gap < max_gap) {
+                            vis *= 1.0 - strength * ndl_c * (1.0 - tc / (len_c * 1.15));
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -5147,18 +5172,7 @@ out float v_cam_z;
 
 void main() {
     float mask = clamp(a_shell_mask.x, 0.0, 1.0);
-    if (mask <= 0.005) {
-        v_world_pos = a_pos;
-        v_world_norm = vec3(0.0, 1.0, 0.0);
-        v_view_norm = vec3(0.0, 0.0, 1.0);
-        v_rest_pos = a_rest_pos;
-        v_uv0 = a_uv0;
-        v_h = 0.0;
-        v_mask = 0.0;
-        v_cam_z = -1.0;
-        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-        return;
-    }
+    float active_mask = mask <= 0.005 ? 0.0 : mask;
 
     float h = float(gl_InstanceID + 1) / float(max(u_layers, 1));
     vec3 N = normalize(length(a_norm) > 1e-6 ? a_norm : vec3(0.0, 1.0, 0.0));
@@ -5173,7 +5187,7 @@ void main() {
     T = normalize(T);
     vec3 B = normalize(cross(N, T));
 
-    float eff_len = u_length * mask;
+    float eff_len = u_length * active_mask;
     vec3 flow_w = rot_m * u_flow;
     vec3 flow_t = flow_w - N * dot(flow_w, N);
 
@@ -5210,7 +5224,7 @@ void main() {
     v_rest_pos = a_rest_pos;
     v_uv0 = a_uv0;
     v_h = h;
-    v_mask = mask;
+    v_mask = active_mask;
 
     vec3 d = wp - u_view_eye;
     float cx = dot(d, u_view_right);
@@ -5234,6 +5248,7 @@ void main() {
 
 pub(crate) fn shell_scene_fs() -> String {
     r#"#version 330 core
+#define MAX_LOCAL_LIGHTS __MAX_LOCAL_LIGHTS__
 in vec3 v_world_pos;
 in vec3 v_world_norm;
 in vec3 v_view_norm;
@@ -5270,6 +5285,14 @@ uniform vec3 u_lights_dir[3];
 uniform vec3 u_lights_color[3];
 uniform float u_lights_intensity[3];
 uniform vec3 u_lights_ambient;
+uniform int u_num_local;
+uniform vec4 u_ll_pos_range[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_color_int[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_dir_inner[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_axis_len[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_shadow_outer[MAX_LOCAL_LIGHTS];
+uniform int u_ies_count;
+uniform vec4 u_ies[4 * MAX_LOCAL_LIGHTS];
 uniform vec3 u_mask_rgb;
 uniform float u_mask_id;
 uniform float u_hero_mask;
@@ -5346,6 +5369,54 @@ void main() {
         float w_ndl = clamp((dot(wn, u_lights_dir[i]) + 0.55) / 1.55, 0.0, 1.0);
         irrad += u_lights_color[i] * (w_ndl * u_lights_intensity[i] * 0.72);
     }
+    for (int li = 0; li < u_num_local; li++) {
+        vec3 lpos = u_ll_pos_range[li].xyz;
+        float lrange = u_ll_pos_range[li].w;
+        vec3 lcol = u_ll_color_int[li].xyz;
+        float lint = u_ll_color_int[li].w;
+        vec3 ldir = u_ll_dir_inner[li].xyz;
+        float inner_c = u_ll_dir_inner[li].w;
+        vec3 laxis = u_ll_axis_len[li].xyz;
+        float llen = u_ll_axis_len[li].w;
+        float outer_c = u_ll_shadow_outer[li].x;
+        if (lint <= 0.0) continue;
+
+        vec3 delta;
+        if (llen <= 0.0) {
+            delta = lpos - v_world_pos;
+        } else {
+            vec3 half_seg = laxis * (0.5 * llen);
+            vec3 la = lpos - half_seg;
+            vec3 lb = lpos + half_seg;
+            vec3 ab = lb - la;
+            float ab2 = max(dot(ab, ab), 1e-8);
+            float td = clamp(dot(v_world_pos - la, ab) / ab2, 0.0, 1.0);
+            delta = (la + ab * td) - v_world_pos;
+        }
+        float d2 = dot(delta, delta);
+        float t = d2 / max(lrange * lrange, 1e-8);
+        if (t >= 1.0 || d2 < 1e-16) continue;
+        vec3 l_diff = delta / sqrt(d2);
+        float att = 1.0 - t * t;
+        att = (att * att) / max(d2, 1e-4);
+        if (outer_c > -1.5) {
+            float cs = dot(ldir, -l_diff);
+            if (cs < outer_c) continue;
+            if (cs < inner_c) {
+                float u = (cs - outer_c) / max(inner_c - outer_c, 1e-6);
+                att *= u * u * (3.0 - 2.0 * u);
+            }
+        }
+        vec3 radiance = lcol * (lint * att);
+        if (li < u_ies_count && u_ies[li * 4].x >= 0.0) {
+            float x = degrees(acos(clamp(dot(ldir, -l_diff), 0.0, 1.0))) / 6.0;
+            int a = min(int(x), 14);
+            int b = a + 1;
+            radiance *= mix(u_ies[li * 4 + a / 4][a % 4], u_ies[li * 4 + b / 4][b % 4], x - float(a));
+        }
+        float w_ndl = clamp((dot(wn, l_diff) + 0.55) / 1.55, 0.0, 1.0);
+        irrad += radiance * w_ndl;
+    }
     float rim = pow(1.0 - max(dot(wn, view_dir), 0.0), 2.5) * v_h * 0.28;
     vec3 lit = surf_base * ao * irrad * u_exposure + surf_base * (rim * u_exposure);
     vec3 rgb = u_pbr != 0 ? max(lit, vec3(0.0)) : pow(clamp(lit, 0.0, 1.0), vec3(1.0 / 2.2));
@@ -5362,7 +5433,7 @@ void main() {
     out_rt5 = vec4(0.0, 0.0, 0.0, 1.0);
 }
 "#
-    .to_string()
+    .replace("__MAX_LOCAL_LIGHTS__", &MAX_LOCAL_LIGHTS.to_string())
 }
 
 #[cfg(test)]
