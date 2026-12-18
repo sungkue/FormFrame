@@ -524,6 +524,14 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             paths.push((format!("beats.model: missing input {p}"), p.to_owned()));
         }
     }
+    for ext in j["mesh_penetration"]["external"].list().unwrap_or(&[]) {
+        if let Ok(p) = ext["model"].s() {
+            paths.push((
+                format!("mesh_penetration.external.model: missing input {p}"),
+                p.to_owned(),
+            ));
+        }
+    }
     for k in ["views", "views2d"] {
         if let J::Obj(views) = &j[k] {
             for value in views.values() {

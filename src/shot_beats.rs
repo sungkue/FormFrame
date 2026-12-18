@@ -1161,16 +1161,31 @@ impl Timeline {
         (world, place)
     }
     pub fn at(&self, m: &Model, t: f64) -> (World, M) {
+        self.eval_at(m, t, true)
+    }
+    pub fn at_without_contact(&self, m: &Model, t: f64) -> (World, M) {
+        self.eval_at(m, t, false)
+    }
+    pub(crate) fn base_pose_at(&self, m: &Model, t: f64) -> (Vec<Tr>, M, f64) {
+        let t = self.quantize(t);
+        let (mut pose, _, place) = self.local_pose(m, t);
+        let place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
+        if !self.post.iks.is_empty() || self.post.look.is_some() || self.post.gaze.is_some() {
+            self.apply_post(m, t, &mut pose, place);
+        }
+        (pose, place, t)
+    }
+    fn eval_at(&self, m: &Model, t: f64, with_contact: bool) -> (World, M) {
         let t = self.quantize(t);
         let (mut pose, mut morph, place) = self.local_pose(m, t);
         let mut place = self.apply_bounds_clamp(m, &pose, self.anchored(t, place));
-        if let Some(c) = &self.post.contact {
+        if with_contact && let Some(c) = &self.post.contact {
             place.1 = place.1 + c.offset(t);
         }
         if !self.post.iks.is_empty() || self.post.look.is_some() || self.post.gaze.is_some() {
             self.apply_post(m, t, &mut pose, place);
         }
-        if let Some(c) = &self.post.contact {
+        if with_contact && let Some(c) = &self.post.contact {
             c.apply(m, &self.body, &mut pose, place, t);
         }
         if let Some(g) = &self.post.gaze {
@@ -1178,7 +1193,7 @@ impl Timeline {
         }
         let mut world = m.world(&pose);
         world.morph = morph;
-        if let Some(contact) = &self.post.contact {
+        if with_contact && let Some(contact) = &self.post.contact {
             contact.compress(&mut world, t);
         }
         if let Some(response) = &self.physics_pose {

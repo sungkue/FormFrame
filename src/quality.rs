@@ -658,7 +658,7 @@ fn score_impl(
         fidelity,
         silhouette,
     } = score_scan::scan_poses(m, &s, &mut gate_acc, &mut metrics)?;
-    let geo = score_scan::scan_geometry(m, j, &s, &worlds, &mut gate_acc, &mut metrics)?;
+    let geo = score_scan::scan_geometry(m, j, &s, &worlds, load, &mut gate_acc, &mut metrics)?;
 
     let worst_limit = limits.worst;
     let mut detail = score_report::contact_detail(&s, &feet, limits);

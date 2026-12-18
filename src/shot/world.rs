@@ -182,18 +182,19 @@ impl World {
                 a.timeline.set_performance(p);
             }
         }
-        if j["character_contacts"] != J::Bool(false)
+        let contacts_ran = j["character_contacts"] != J::Bool(false)
             && (script.is_some()
                 || *stage_rows != J::Null
                 || specs
                     .iter()
                     .any(|s| s["seat"] != J::Null || s["locomotion"] != J::Null)
-                || j["character_contacts"] == J::Bool(true))
-        {
+                || j["character_contacts"] == J::Bool(true));
+        if contacts_ran {
             let (tracks, report) = crate::acting::contact::plan(
                 &cast(actors, labels),
                 specs,
                 script.as_ref(),
+                &j["preserve_hands"],
                 fps,
                 end,
             )?;
@@ -229,6 +230,14 @@ impl World {
             crate::acting::measure(
                 script,
                 &cast(actors.as_slice(), labels.as_slice()),
+                &mut acting,
+            );
+            crate::acting::contact::audit_hand_obstacles(
+                &cast(actors.as_slice(), labels.as_slice()),
+                script,
+                fps,
+                start,
+                end,
                 &mut acting,
             );
             if throws != J::Null {
@@ -275,6 +284,25 @@ impl World {
         }
         let mut motion_reports =
             crate::shot_world::reports(&views_of(actors, specs, labels), start, end, fps, &clock);
+        if contacts_ran {
+            crate::acting::contact::audit_wrist_adjustments(
+                &cast(actors.as_slice(), labels.as_slice()),
+                j["character_contacts"] == J::Bool(true),
+                fps,
+                start,
+                end,
+                &mut acting,
+            );
+        }
+        if let Some(scope) = crate::acting::contact::build_contact_scope(
+            j,
+            &cast(actors.as_slice(), labels.as_slice()),
+            specs,
+            script.as_ref(),
+            contacts_ran,
+        ) {
+            motion_reports["contact_scope"] = scope;
+        }
         if (script.is_some() || *stage_rows != J::Null)
             && (j["trajectory_out"] != J::Null || j["framing_qa"] == J::Bool(true))
         {

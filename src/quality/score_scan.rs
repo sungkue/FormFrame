@@ -390,15 +390,150 @@ pub(super) struct GeometryScan {
     pub(super) grip_specs: Vec<crate::grip_qa::GripSpec>,
 }
 
+/// Append static meshes from `mesh_penetration.external` into an augmented model/world copy.
+fn with_external_meshes(
+    m: &Model,
+    j: &J,
+    worlds: &[World],
+    load: &dyn Fn(&std::path::Path) -> R<std::sync::Arc<Model>>,
+) -> R<Option<(Model, Vec<World>)>> {
+    let entries = match j["mesh_penetration"]["external"].list() {
+        Ok(list) if !list.is_empty() => list,
+        _ => return Ok(None),
+    };
+    let mut aug = Model {
+        deps: Vec::new(),
+        doc: J::Null,
+        bin: Vec::new(),
+        names: m.names.clone(),
+        parent: m.parent.clone(),
+        order: m.order.clone(),
+        rest: m.rest.clone(),
+        meshes: m
+            .meshes
+            .iter()
+            .map(|mesh| Mesh {
+                targets: mesh.targets.clone(),
+                defaults: mesh.defaults.clone(),
+                material: mesh.material,
+                double_sided: mesh.double_sided,
+                uv: mesh.uv.clone(),
+                node: mesh.node,
+                verts: mesh.verts.clone(),
+                normals: mesh.normals.clone(),
+                colors: mesh.colors.clone(),
+                shell_mask: mesh.shell_mask.clone(),
+                triangles: mesh.triangles.clone(),
+                weights: mesh.weights.clone(),
+                binds: mesh.binds.clone(),
+            })
+            .collect(),
+    };
+    let mut added_nodes = 0usize;
+    for entry in entries {
+        let model_path = entry["model"].s()?;
+        let ext = load(std::path::Path::new(model_path))?;
+        let place = crate::assemble::transform(entry)?.mat();
+        let ext_rest = ext.world(&ext.rest);
+        let req: Vec<String> = match entry["nodes"].list() {
+            Ok(list) => list
+                .iter()
+                .map(|v| v.s().map(str::to_owned))
+                .collect::<R<_>>()?,
+            Err(_) => Vec::new(),
+        };
+        let mut matched = vec![false; req.len()];
+        for (mi, smesh) in ext.meshes.iter().enumerate() {
+            let dname = crate::mesh_bvh::mesh_display_name(&ext, mi);
+            if !req.is_empty() {
+                let mut any = false;
+                for (ri, want) in req.iter().enumerate() {
+                    let hit = dname == *want
+                        || std::iter::successors(Some(smesh.node), |&k| ext.parent[k])
+                            .any(|k| ext.names.get(k).map(String::as_str) == Some(want.as_str()));
+                    if hit {
+                        matched[ri] = true;
+                        any = true;
+                    }
+                }
+                if !any {
+                    continue;
+                }
+            }
+            let node_idx = aug.names.len();
+            let label = if dname.is_empty() {
+                format!("external_{added_nodes}")
+            } else {
+                dname
+            };
+            aug.names.push(label);
+            aug.parent.push(None);
+            aug.order.push(node_idx);
+            aug.rest.push(Tr::default());
+            let verts: Vec<V> = smesh
+                .skin(&ext_rest)
+                .into_iter()
+                .map(|v| place.pt(v))
+                .collect();
+            aug.meshes.push(Mesh {
+                targets: Vec::new(),
+                defaults: Vec::new(),
+                material: None,
+                double_sided: smesh.double_sided,
+                uv: Vec::new(),
+                node: node_idx,
+                verts,
+                normals: Vec::new(),
+                colors: Vec::new(),
+                shell_mask: Vec::new(),
+                triangles: smesh.triangles.clone(),
+                weights: Vec::new(),
+                binds: Vec::new(),
+            });
+            added_nodes += 1;
+        }
+        for (want, hit) in req.iter().zip(matched) {
+            if !hit {
+                return crate::fail(&format!(
+                    "mesh_penetration.external node '{want}' not found in {model_path}"
+                ));
+            }
+        }
+    }
+    if added_nodes == 0 {
+        return Ok(None);
+    }
+    let aug_worlds: Vec<World> = worlds
+        .iter()
+        .map(|w| {
+            let mut nodes = Vec::with_capacity(w.nodes.len() + added_nodes);
+            nodes.extend_from_slice(&w.nodes);
+            nodes.resize(w.nodes.len() + added_nodes, Tr::default().mat());
+            World {
+                nodes,
+                morph: w.morph.clone(),
+            }
+        })
+        .collect();
+    Ok(Some((aug, aug_worlds)))
+}
+
 /// Single-pass skinned-mesh geometry + BVH penetration + hand-prop grip evaluation
 pub(super) fn scan_geometry(
     m: &Model,
     j: &J,
     s: &Setup,
     worlds: &[World],
+    load: &dyn Fn(&std::path::Path) -> R<std::sync::Arc<Model>>,
     gate_acc: &mut GateAccum,
     metrics: &mut Metrics,
 ) -> R<GeometryScan> {
+    let actor_mesh_count = m.meshes.len();
+    let ext_aug = with_external_meshes(m, j, worlds, load)?;
+    let (m, worlds): (&Model, &[World]) = match &ext_aug {
+        Some((am, aw)) => (am, aw),
+        None => (m, worlds),
+    };
     let grip_set =
         crate::grip_qa::GripConstraintSet::parse(m, j, &s.rig, worlds, s.unit_scale_to_cm)?;
     let col_cfg = MeshCollisionConfig::from_job(j, s.unit_scale_to_cm);
@@ -423,6 +558,7 @@ pub(super) fn scan_geometry(
     };
     let frame_geo = FrameGeometry {
         m,
+        actor_mesh_count,
         worlds,
         s,
         col_asset: &col_asset,
@@ -541,6 +677,9 @@ pub(super) fn scan_geometry(
 /// bind pose keep the rest matrix exactly.
 fn bind_pose(m: &Model, rest: &World) -> World {
     let mut w = rest.clone();
+    if w.nodes.len() < m.rest.len() {
+        w.nodes.resize(m.rest.len(), Tr::default().mat());
+    }
     let close = |a: M, b: M| {
         let near = |u: V, v: V| (u - v).len() <= 1e-3 * (1. + v.len());
         (0..3).all(|k| near(a.0[k], b.0[k])) && near(a.1, b.1)
@@ -590,12 +729,19 @@ struct GeoBuffers {
 }
 
 impl GeoBuffers {
-    fn new(m: &Model, col_asset: &Option<MeshCollisionAsset>) -> Self {
+    fn new(m: &Model, actor_mesh_count: usize, col_asset: &Option<MeshCollisionAsset>) -> Self {
         Self {
             verts: m
                 .meshes
                 .iter()
-                .map(|mesh| Vec::with_capacity(mesh.verts.len()))
+                .enumerate()
+                .map(|(k, mesh)| {
+                    if k >= actor_mesh_count {
+                        mesh.verts.clone()
+                    } else {
+                        Vec::with_capacity(mesh.verts.len())
+                    }
+                })
                 .collect(),
             bvh: col_asset.as_ref().map_or_else(Vec::new, |ca| {
                 ca.meshes.iter().map(|ma| ma.rest_bvh.clone()).collect()
@@ -614,6 +760,7 @@ impl GeoBuffers {
 
 struct FrameGeometry<'a> {
     m: &'a Model,
+    actor_mesh_count: usize,
     worlds: &'a [World],
     s: &'a Setup,
     col_asset: &'a Option<MeshCollisionAsset>,
@@ -625,14 +772,14 @@ impl FrameGeometry<'_> {
     fn eval(&self, f: usize, bufs: &mut GeoBuffers) -> FrameGeoOut {
         let (m, worlds, s, col_cfg, grip_set) =
             (self.m, self.worlds, self.s, self.col_cfg, self.grip_set);
-        for (k, mesh) in m.meshes.iter().enumerate() {
+        for (k, mesh) in m.meshes.iter().enumerate().take(self.actor_mesh_count) {
             mesh.skin_into(&worlds[f], &mut bufs.verts[k]);
         }
         let (floor_pen_cm, floor_worst, apparel_max_cm, apparel_worst) =
             measure_geometry_from_verts(
                 m,
                 &worlds[f],
-                &bufs.verts,
+                &bufs.verts[..self.actor_mesh_count],
                 &s.collisions,
                 &s.surfaces,
                 s.unit_scale_to_cm,
@@ -642,7 +789,7 @@ impl FrameGeometry<'_> {
             );
         let mut pen_hits = Vec::new();
         if let Some(asset) = self.col_asset {
-            for (k, mesh) in m.meshes.iter().enumerate() {
+            for (k, mesh) in m.meshes.iter().enumerate().take(self.actor_mesh_count) {
                 if !bufs.bvh[k].is_empty() {
                     bufs.bvh[k].refit(&bufs.verts[k], &mesh.triangles);
                 }
@@ -727,7 +874,7 @@ impl FrameGeometry<'_> {
         let (m, n) = (self.m, self.s.n);
         let total_verts: usize = m.meshes.iter().map(|mesh| mesh.verts.len()).sum();
         if n <= 4 || (total_verts < 48 && self.col_asset.is_none()) {
-            let mut bufs = GeoBuffers::new(m, self.col_asset);
+            let mut bufs = GeoBuffers::new(m, self.actor_mesh_count, self.col_asset);
             return (0..n).map(|f| self.eval(f, &mut bufs)).collect();
         }
         let desired = crate::system::threads().min(n).max(1);
@@ -742,7 +889,7 @@ impl FrameGeometry<'_> {
                 let ctx = crate::system::worker_context();
                 handles.push(scope.spawn(move || {
                     ctx.run(|| {
-                        let mut bufs = GeoBuffers::new(m, self.col_asset);
+                        let mut bufs = GeoBuffers::new(m, self.actor_mesh_count, self.col_asset);
                         let mut local = Vec::new();
                         loop {
                             if wi > 0 && crate::parallel::should_yield_worker(wi - 1) {
@@ -773,7 +920,12 @@ impl FrameGeometry<'_> {
             .into_iter()
             .enumerate()
             .map(|(f, item)| {
-                item.unwrap_or_else(|| self.eval(f, &mut GeoBuffers::new(m, self.col_asset)))
+                item.unwrap_or_else(|| {
+                    self.eval(
+                        f,
+                        &mut GeoBuffers::new(m, self.actor_mesh_count, self.col_asset),
+                    )
+                })
             })
             .collect()
     }

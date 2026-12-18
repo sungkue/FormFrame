@@ -14,6 +14,8 @@
 - GPU PBR에서 `"hdri":{"path":"dusk.hdr","rotation_deg":112.3,"intensity":0.155,"background_intensity":1}`은 Radiance RGBE 파노라마로 환경광과 반사, 배경을 만든다. `-Y +X` 방향, 최대 8192×4096, 일반 또는 스캔라인 RLE 파일을 사용한다. atmosphere와 함께 쓸 수 없다. 기존 배경을 유지하려면 hdri 안에 `"background":false`를 지정한다. 배경 앞에 별도 하늘 메시가 있으면 HDRI 배경이 가려진다.
 - `"fog":{"mode":"exp2","color":[129,130,153],"density":0.017}`은 가까운 물체를 선명하게 유지하면서 멀어질수록 안개를 짙게 만든다. density는 1/m 단위다. 안개가 시작되는 거리와 최대 계산 거리를 제한하려면 start와 end를 미터로 지정한다. mode를 생략하면 기존 ramp 방식이므로 start와 end가 둘 다 필요하다.
 - GPU에서 `"point_lights":[{"pos":[0,3,-4],"color":[1,0.59,0.24],"intensity":6,"glow":{"radius":1.35,"intensity":0.51}}]`은 가로등 위치에 빛 번짐을 더한다. radius는 미터 단위다. glow.intensity는 주변을 비추는 광량과 독립적이며 불투명한 물체 뒤에서는 광채가 가려진다. 광원마다 별도로 지정하고, 화면의 밝은 부분 전체를 번지게 하려면 bloom을 사용한다.
+- 한 장면의 배우·소품 타임라인을 유지한 채 카메라만 전환하려면 `camera_keys`에 `"curve": "step"`(하드 컷)과 `"ease_in_out"`(이동)을 함께 쓴다(`formframe tool template camera_cuts --json`). `coverage.cuts`는 두 배우 시선축 전용이며, `framing-qa`의 `cuts`는 구도 검사 경계만 표시한다. 별도 `shot`을 이을 때 `state_out`/`initial_state`/`actors[].inherit_state`는 루트 위치·방향, 클립 시각, 트리거, 미지정 조명·재질만 넘기며 전신 관절 포즈나 6-DOF/천 물리 상태는 복원하지 않는다.
+- `character_contacts`가 켜진 클립에서 손목이 움직인 원인은 `result.acting.contacts.wrist_adjustments`에서 확인하고, 원래 손 자세를 유지하려면 `"preserve_hands": true` 또는 `["R"]`을 지정한다. `character_contacts=false` 또는 `contact_role="ignore"`로 검사에서 빠진 배우·노드는 `result.contact_scope`에 사유와 함께 표시된다. 별도 세트 GLB의 특정 노드와 배우 관통을 GLB 병합 없이 점검하려면 `score`의 `mesh_penetration.external`에 `model`과 `nodes`를 지정한다.
 
 ## CLI
 

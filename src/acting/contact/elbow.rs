@@ -40,12 +40,22 @@ pub(super) fn pole(m: &Model, b: &Body, w: &World, side: usize) -> V {
 /// Stabilize the bend plane after contact IK. Rotate the upper arm around
 /// its own axis to carry its flexion axis with it, counter-rotating the
 /// lower arm so the world hand transform is unchanged.
-pub(super) fn finish(m: &Model, b: &Body, p: &mut [Tr], profile: &Profile, locks: [bool; 2]) {
+pub(super) fn finish(
+    m: &Model,
+    b: &Body,
+    p: &mut [Tr],
+    profile: &Profile,
+    locks: [bool; 2],
+    skip: [bool; 2],
+) {
     if b.plan != Plan::Biped {
         return;
     }
     let mut w = m.world(p);
     for side in 0..2 {
+        if skip[side] {
+            continue;
+        }
         let Some(ids) = b.arms[side].as_ref().and_then(|l| l.chain()) else {
             continue;
         };

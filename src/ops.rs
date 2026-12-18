@@ -944,6 +944,16 @@ impl Base<'_> {
         let J::Obj(fields) = j else {
             return crate::fail("expected job object");
         };
+        if let Some(J::Obj(mp)) = fields.get_mut("mesh_penetration")
+            && let Some(J::Arr(exts)) = mp.get_mut("external")
+        {
+            for (i, ext) in exts.iter_mut().enumerate() {
+                if let Ok(s) = ext["model"].s() {
+                    ext["model"] =
+                        self.input(&field(&format!("mesh_penetration.external.{i}.model")), s)?;
+                }
+            }
+        }
         if let Some(J::Arr(spots)) = fields.get_mut("spot_lights") {
             for (i, l) in spots.iter_mut().enumerate() {
                 if let Ok(s) = l["ies"].s() {

@@ -504,7 +504,7 @@
               "inherit_state": {
                 "title": "Resume by label or index",
                 "type": "boolean",
-                "description": "Start where initial_state left this actor (matched by label, else index)."
+                "description": "Start where initial_state left this actor (matched by label, else index). Restores root pos/yaw and clip clock; skeletal joint poses, physics/6-DOF/cloth solvers are not restored—keep actors in one shot with camera_keys for seamless mid-action cuts."
               },
               "locomotion": {
                 "$ref": "#/$defs/locomotion"
@@ -523,6 +523,7 @@
                 "type": "string"
               },
               "clip": {
+                "title": "Base animation clip",
                 "description": "Base clip on the actor clock; absent = rest pose. Beats take over from their t0.",
                 "type": "string"
               },
@@ -569,6 +570,7 @@
                 "$ref": "#/$defs/bounds_clamp"
               },
               "contact_role": {"type":"string","enum":["auto","ignore","obstacle"],"description":"Cinematic contact role. Ignore background or deliberately overlapping actors. Obstacle forces static bounds."},
+              "preserve_hands": {"$ref": "#/$defs/preserve_hands"},
               "seat": {"type":"object","required":["on"],"additionalProperties":false,"description":"Sit at the named seat's top centre. Use point for the world seat surface of a chair with a backrest. Times are actor seconds.","properties":{"on":{"description":"Actor label of the seat.","type":"string"},"point":{"description":"Seat surface position in world coordinates.","type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}},"from_s":{"description":"Actor time in seconds when sitting starts.","type":"number","minimum":0},"until_s":{"description":"Actor time in seconds when sitting ends.","type":"number","minimum":0},"blend_s":{"description":"Time in seconds to blend into and out of the seat.","type":"number","exclusiveMinimum":0}}},
               "stage": {
                 "title": "Place actor relative to another actor",
@@ -682,6 +684,7 @@
                 }
               },
               "spring_chains": {
+                "title": "Spring-driven bone chains",
                 "description": "Bone chains swung by 120 Hz springs from anchor motion and wind.",
                 "type": "array",
                 "items": {
@@ -6930,6 +6933,22 @@
                     ]
                   },
                   "description": "Single-mesh anatomical part pairs allowed to touch/interpenetrate, e.g. [[\"LeftHand\",\"Head\"]] (face buried in hands); same item forms as exclude_pairs."
+                },
+                "external": {
+                  "description": "External static GLB/glTF set or prop models checked against this actor. Checked without merging GLB files.",
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["model"],
+                    "properties": {
+                      "model": {"type": "string", "description": "Static set or prop GLB/glTF path."},
+                      "nodes": {"type": "array", "items": {"type": "string"}, "description": "Node or mesh names to include; omitted checks all meshes in the file."},
+                      "offset": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "World translation [x, y, z] in metres."},
+                      "rot_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "World Euler ZYX rotation [x, y, z] in degrees."},
+                      "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "World scale [x, y, z] multiplier."}
+                    }
+                  }
                 }
               },
               "additionalProperties": false
@@ -10313,12 +10332,12 @@
         "state_out": {
           "title": "JSON world snapshot written at end_frame",
           "type": "string",
-          "description": "JSON world snapshot at end_frame, as rendered: actors (pos, rot_xyzw quaternion, rot_deg [x,y,z] with q = Rz(z)*Ry(y)*Rx(x) like actors[].rot_deg, scale, bones incl. physics, root, clip, clip_time_s), lights, materials, triggers. With passes: [] it is written without rendering."
+          "description": "JSON world snapshot at end_frame, as rendered: actors (pos, rot_xyzw, rot_deg, scale, bones, root, clip, clip_time_s), lights, materials, triggers. Note: initial_state/inherit_state resume root, clock, triggers, and lights/materials only (not full skeletal joint poses or 6-DOF/cloth solvers); for continuous cuts over one performance, use one shot with camera_keys."
         },
         "initial_state": {
           "title": "Continue from a previous state_out file",
           "type": "string",
-          "description": "A previous state_out file: inherits unspecified light intensity/color, unkeyed material emission and trigger states; actors with inherit_state continue from it."
+          "description": "A previous state_out file: inherits unspecified light intensity/color, unkeyed material emission and trigger states; actors with inherit_state restore root pos/yaw and clip clock (not joint poses or physics/6-DOF/cloth state)."
         },
         "ik_targets": {
           "description": "Two-bone IK goals for actor 0's limbs. The end bone reaches a world point or another actor's bone over a frame range.",
@@ -11648,7 +11667,8 @@
             }
           ]
         },
-        "character_contacts": {"type":"boolean","description":"Character collision, reach and grip constraints. Automatic for script, staging, seat or locomotion. Set false to preserve authored intersections or true for ordinary clips."},
+        "character_contacts": {"type":"boolean","description":"Character contact, reach, grip, limit and self-hit solver. Automatic for script, staging, seat or locomotion; set false to disable all or preserve_hands to lock authored hands."},
+        "preserve_hands": {"$ref": "#/$defs/preserve_hands"},
         "script": {
           "title": "Lines and actions the actors perform",
           "type": "array",
@@ -12032,6 +12052,7 @@
         },
         "coverage": {
           "title": "Camera cuts around the line between two actors",
+          "description": "Two-actor line-of-action camera cutting (master/two/ots/single/insert). Incompatible with manual camera/camera_keys; for single-actor or prop close-up cuts use camera_keys with curve \"step\".",
           "$ref": "#/$defs/shot_coverage"
         },
         "probe_json": {
@@ -12815,6 +12836,7 @@
       "type": "object",
       "properties": {
         "trajectory_reused": {"type":"boolean","description":"True when an existing trajectory was verified byte for byte and left untouched."},
+        "contact_scope": {"type":"object","description":"Active character_contacts state, checked actor/obstacle pairs, preserved hands, and unchecked actors/nodes with exclusion reasons."},
         "applied": {"type":"object","description":"Resolved camera, effects, solver facts and method limits on request."},
         "facts": { "$ref": "#/$defs/result_ui" },
         "physics_guards": { "type": "array", "description": "Per actor, only nonzero guard counts." },
@@ -27200,7 +27222,7 @@
     },
     "camera_keys_list": {
       "type": "array",
-      "description": "Camera keys in increasing frame order. A key changes only the fields it names; an omitted field keeps the previous key's value, and the first key starts from camera. shot_size first resets target, eye and fov to its framing. pos places the eye at a world point; yaw_deg/pitch_deg/distance place it around target, an omitted one keeping the previous key's value (measured from its eye); a key with neither keeps the previous eye placement. pos, target, yaw_deg, pitch_deg, distance, fov_deg, up, roll_deg, ortho_scale, screen_offset and near_clip interpolate to the next key with this key's curve; projection switches at the key. curve and orbit describe the span starting at their key and are not carried forward. orbit_arc, dolly_zoom and handheld_drift run on their own frames over the keys.",
+      "description": "Camera keys in increasing frame order for cuts or moves in one shot. Multi-camera cuts keep the same actors and props without re-creating them. A key changes only the fields it names; set curve \"step\" for an instant hard cut to the next key, or \"linear\"/\"ease_in_out\" to move the camera smoothly. shot_size first resets target, eye and fov to its framing. pos places the eye at a world point; yaw_deg/pitch_deg/distance place it around target. curve and orbit describe the span starting at their key. orbit_arc, dolly_zoom and handheld_drift run over the keys.",
       "minItems": 1,
       "items": {
         "x-span": [
@@ -27370,6 +27392,14 @@
         "bone"
       ],
       "additionalProperties": false
+    },
+    "preserve_hands": {
+      "title": "Lock authored hand/arm poses",
+      "description": "Keep authored arm and wrist poses untouched on true, [\"L\"], or [\"R\"]. character_contacts still resolves body, seat, and non-preserved limbs.",
+      "oneOf": [
+        {"type": "boolean"},
+        {"type": "array", "items": {"enum": ["L", "R"]}, "uniqueItems": true, "maxItems": 2}
+      ]
     },
     "op_framing-qa": {
       "description": "Measure shot framing without rendering: subject or landmarks cut by frame edges, near clipping, 180-degree line.",

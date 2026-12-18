@@ -86,8 +86,10 @@ const DOMAINS: &[DomainSpec] = &[
         invariants: &[
             "framing-qa is a zero-render op that reports out-of-frame weapon tips, near-plane clipping, and 180-deg line-of-action flips.",
             "shot camera_out writes the per-frame camera track; track_space unity mirrors Z.",
+            "Continuous multi-camera acting: keep actors and props in one shot and switch angles with camera_keys (curve \"step\" = instant hard cut, smooth curve = move; tool template camera_cuts --json) or two-actor coverage.cuts (incompatible with camera_keys). framing-qa cuts only mark QA boundaries without changing cameras. Across separate shots, state_out/initial_state/actors[].inherit_state transfer clock, root pos/yaw, triggers, and lights/materials—not full skeletal poses or 6-DOF/cloth solvers.",
         ],
         workflows: &[
+            "camera_cuts",
             "beat_sync_cutscene",
             "dialogue_scene",
             "end_cutscene",
@@ -572,7 +574,7 @@ pub fn index() -> R<J> {
         ),
         (
             "shot",
-            st("camera, lights, materials, physics, particles, VFX, UI, text, vector, audio"),
+            st("camera, lights, materials, physics, VFX, UI, audio"),
         ),
         ("domains", arr(domains)),
         ("routes", J::Obj(routes)),
@@ -2117,7 +2119,15 @@ fn search_route(input: &str) -> Option<&'static str> {
         "논리게이트" => Some("ui.layers.gate"),
         "조립" | "분해" | "explode" | "assembly" | "reassemble" => Some("direct.motion"),
         "초점 이동" | "rack focus" => Some("dof.focus_keys"),
-        "시네마" | "카메라 이동" => Some("camera.move"),
+        "카메라 이동" => Some("camera.move"),
+        "시네마" | "cinema" | "multi-camera" | "multi camera" | "camera cut" | "camera cuts"
+        | "continuity" | "연속 촬영" | "연속촬영" | "카메라 전환" | "컷 전환" | "멀티 카메라" => {
+            Some("camera_keys")
+        }
+        "손 고정" | "손목 고정" | "손 보존" | "preserve hands" => Some("preserve_hands"),
+        "세트 관통" | "관통 검사" | "메시 관통" | "set penetration" | "external penetration" => {
+            Some("mesh_penetration")
+        }
         "반사" | "빛 반사" => Some("ssr"),
         "금속" | "유리" | "재질" => Some("material_overrides"),
         "음악 반응" | "오디오 반응" => Some("ui.layers.audio_react"),
@@ -2133,6 +2143,7 @@ pub(crate) fn compact_route(term: &str, only_op: Option<&str>) -> Option<J> {
         "배선" | "우회배선" | "압출" | "글자압출" => ("make-model", "parts"),
         _ => match search_route(&input)? {
             p if p.starts_with("layers.") => ("sound", p),
+            p if p == "mesh_penetration" || p.starts_with("mesh_penetration.") => ("score", p),
             p => ("shot", p),
         },
     };
@@ -2219,6 +2230,11 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             "반사" => "reflection",
             "노출" => "exposure",
             "모션블러" => "motion blur",
+            "연속" => "continuous",
+            "촬영" => "camera",
+            "관통" => "penetration",
+            "세트" => "external",
+            "손목" => "wrist",
             _ => w,
         })
         .collect::<Vec<_>>()

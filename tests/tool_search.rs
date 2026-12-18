@@ -202,3 +202,51 @@ fn a_default_inside_parentheses_or_before_a_formula_shows_only_the_value() {
     assert!(!out.contains("(default none: v ="), "{out}");
     let _ = v;
 }
+
+#[test]
+fn camera_cuts_template_and_continuity_search_discover_multi_camera_workflow() {
+    let (code, tpl_out) = run_cli(&["tool", "template", "camera_cuts", "--json"]);
+    assert_eq!(code, 0, "camera_cuts template failed: {tpl_out}");
+    let tpl = parse_json(&tpl_out);
+    assert_eq!(tpl.get("op").as_str(), "shot");
+    let keys = tpl.get("camera_keys").as_arr();
+    assert!(keys.len() >= 3);
+    assert!(keys.iter().any(|k| k.get("curve").as_str() == "step"));
+
+    for query in [
+        &["multi-camera"][..],
+        &["camera", "cut"][..],
+        &["continuity"][..],
+        &["연속", "촬영"][..],
+        &["카메라", "전환"][..],
+    ] {
+        let (out, res) = search(query);
+        assert!(
+            res.get("fields")
+                .as_arr()
+                .iter()
+                .any(|f| f.get("path").as_str() == "camera_keys"),
+            "query {query:?} did not surface camera_keys: {out}"
+        );
+    }
+
+    let (out_pen, res_pen) = search(&["관통", "검사"]);
+    assert!(
+        res_pen
+            .get("fields")
+            .as_arr()
+            .iter()
+            .any(|f| f.get("path").as_str().contains("mesh_penetration")),
+        "penetration search missing mesh_penetration: {out_pen}"
+    );
+
+    let (out_hand, res_hand) = search(&["preserve_hands"]);
+    assert!(
+        res_hand
+            .get("fields")
+            .as_arr()
+            .iter()
+            .any(|f| f.get("path").as_str().contains("preserve_hands")),
+        "preserve_hands missing: {out_hand}"
+    );
+}

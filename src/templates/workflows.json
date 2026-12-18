@@ -1504,5 +1504,91 @@
     ],
     "op": "batch",
     "root_dir": "results/end_cutscene"
+  },
+  "camera_cuts": {
+    "actors": [
+      {
+        "clip": "Walk",
+        "label": "hero",
+        "model": "character.glb"
+      },
+      {
+        "label": "bag",
+        "model": "bag.glb",
+        "offset": [
+          0.4,
+          0.8,
+          0.1
+        ]
+      }
+    ],
+    "camera_keys": [
+      {
+        "curve": "ease_in_out",
+        "fov_deg": 40,
+        "frame": 0,
+        "pos": [
+          0,
+          1.45,
+          3.6
+        ],
+        "target": [
+          0,
+          0.95,
+          0
+        ]
+      },
+      {
+        "curve": "step",
+        "fov_deg": 38,
+        "frame": 35,
+        "pos": [
+          0.5,
+          1.45,
+          3.2
+        ],
+        "target": [
+          0,
+          0.95,
+          0
+        ]
+      },
+      {
+        "curve": "step",
+        "fov_deg": 65,
+        "frame": 36,
+        "pos": [
+          0.9,
+          1.0,
+          0.9
+        ],
+        "target": [
+          0.4,
+          0.8,
+          0.1
+        ]
+      },
+      {
+        "fov_deg": 38,
+        "frame": 72,
+        "pos": [
+          0.5,
+          1.45,
+          3.2
+        ],
+        "target": [
+          0,
+          0.95,
+          0
+        ]
+      }
+    ],
+    "end_frame": 120,
+    "fps": 24,
+    "height": 720,
+    "op": "shot",
+    "output": "camera_cuts.mp4",
+    "start_frame": 0,
+    "width": 1280
   }
 }
