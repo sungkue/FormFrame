@@ -1,10 +1,9 @@
-//! Static, opaque, double-sided metallic/roughness interchange for the Path workers.
+//! Static or clip-evaluated (`time_s`), opaque, double-sided metallic/roughness interchange for the Path workers.
 //! Source values are glTF linear factors and unconverted RGBA8 maps, not preview lighting.
 use crate::{
     R, fail,
     json::{J, arr, num, obj, parse, st},
     material::Materials,
-    math::V,
     model::Model,
 };
 use std::{
@@ -15,13 +14,20 @@ use std::{
 };
 
 pub fn export(job: &Path, out: &Path) -> Result<(), String> {
-    write_scene(job, Some(out))
+    export_at(job, out, 0.0)
+}
+
+pub fn export_at(job: &Path, out: &Path, time_s: f64) -> Result<(), String> {
+    if !time_s.is_finite() || time_s < 0. {
+        return Err("path: time must be a finite non-negative number".into());
+    }
+    write_scene(job, Some(out), time_s)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
 pub fn inspect(job: &Path) -> R<J> {
-    write_scene(job, None)
+    write_scene(job, None, 0.0)
 }
 
 fn overrides(j: &J) -> R<BTreeMap<&str, &J>> {
@@ -317,12 +323,14 @@ fn photo_defaults(
 
 fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R<()> {
     for k in a.obj()?.keys() {
-        if !matches!(k.as_str(), "model" | "clip" | "offset" | "label")
-            && !(root
-                && matches!(
-                    k.as_str(),
-                    "op" | "actors" | "camera" | "camera_keys" | "path_materials"
-                ))
+        if !matches!(
+            k.as_str(),
+            "model" | "clip" | "offset" | "rot_deg" | "scale" | "label"
+        ) && !(root
+            && matches!(
+                k.as_str(),
+                "op" | "actors" | "camera" | "camera_keys" | "path_materials"
+            ))
         {
             unsupported.push(format!("{prefix}{k}"));
         }
@@ -330,13 +338,13 @@ fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R
     if root && a["op"] != J::Null && a["op"].s()? != "shot" {
         return fail("path: expected shot");
     }
-    if a["clip"] != J::Null && a["clip"].s()? != "@rest" {
-        return fail("path: only @rest is supported");
+    if a["clip"] != J::Null && a["clip"].s()?.trim().is_empty() {
+        return fail(&format!("path: empty {prefix}clip"));
     }
     Ok(())
 }
 
-fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
+fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
     let budget = crate::system::mem_budget_bytes();
     let j = parse(&crate::buffers::read_file(job, budget as u64)?)?;
     let mut unsupported = Vec::new();
@@ -354,6 +362,7 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
     let photo = std::env::var("FORMFRAME_PT_PHOTO").as_deref() == Ok("1");
     let night = std::env::var("FORMFRAME_PT_NIGHT").as_deref() == Ok("1");
     let mut names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut animated_actors = Vec::new();
     let mut nv = 0usize;
     let mut nf = 0usize;
     let mut verts = Vec::new();
@@ -362,14 +371,15 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
     let mut images = Vec::new();
     let mut nt = 0i32;
     let options = obj([("quality", st("high"))]);
-    for a in std::iter::once(&j).chain(j["actors"].list()?) {
-        let path = job.parent().unwrap_or(Path::new(".")).join(a["model"].s()?);
-        let [x, y, z] = if a["offset"] == J::Null {
-            [0.; 3]
+    for (actor_idx, a) in std::iter::once(&j).chain(j["actors"].list()?).enumerate() {
+        let actor_tag = if actor_idx == 0 {
+            "root".to_string()
         } else {
-            a["offset"].numbers()?
+            format!("actors[{}]", actor_idx - 1)
         };
-        let offset = V(x, y, z);
+        let path = job.parent().unwrap_or(Path::new(".")).join(a["model"].s()?);
+        let place = crate::assemble::transform(a)?.mat();
+        let flip_winding = place.winding() < 0.;
         let model = Model::load(&path)?;
         if !model.doc["extensionsUsed"].list()?.is_empty() {
             return fail(&format!(
@@ -377,7 +387,25 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
                 path.display()
             ));
         }
-        let world = model.world(&model.rest);
+        let clip_name = if a["clip"] == J::Null {
+            "@rest"
+        } else {
+            a["clip"].s()?
+        };
+        let world = if clip_name == "@rest" {
+            model.world(&model.rest)
+        } else {
+            let clip = model
+                .clip(clip_name)
+                .map_err(|e| format!("path: {actor_tag} ({}): {e}", path.display()))?;
+            animated_actors.push(obj([
+                ("actor", st(&actor_tag)),
+                ("model", st(a["model"].s()?)),
+                ("clip", st(clip_name)),
+                ("duration_s", J::Num(clip.duration)),
+            ]));
+            clip.world(&model, time_s)
+        };
         let paints = Materials::load_budget(&model, &options, budget)?;
         let mut ids = BTreeMap::new();
         for (id, tex) in paints.image_entries() {
@@ -478,10 +506,11 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
                 .enumerate()
             {
                 let color = m.colors.get(idx).copied().unwrap_or([1.; 4]);
-                for v in (pos + offset)
+                for v in place
+                    .pt(pos)
                     .a()
                     .into_iter()
-                    .chain(n.unit().a())
+                    .chain(place.normal(n).a())
                     .chain(uv.map_or([0.; 2], |u| u[idx]))
                     .map(|v| v as f32)
                     .chain(color[..3].iter().copied())
@@ -493,7 +522,12 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
                 }
             }
             for tri in &m.triangles {
-                for &idx in tri {
+                let ordered = if flip_winding {
+                    [tri[0], tri[2], tri[1]]
+                } else {
+                    *tri
+                };
+                for idx in ordered {
                     faces.extend(
                         base.checked_add(u32::try_from(idx)?)
                             .ok_or("path index overflow")?
@@ -518,9 +552,11 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
         nt as u32,
     ];
     let Some(out) = out else {
-        return Ok(obj([
+        let mut summary = obj([
             ("supported", J::Bool(unsupported.is_empty())),
             ("unsupported_fields", arr(unsupported.iter().map(|s| st(s)))),
+            ("animated", J::Bool(!animated_actors.is_empty())),
+            ("animated_actors", arr(animated_actors)),
             ("vertices", num(nv)),
             ("triangles", num(nf)),
             ("material_count", num(mats.len() / 48)),
@@ -534,7 +570,11 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
                     ])
                 })),
             ),
-        ]));
+        ]);
+        if !unsupported.is_empty() {
+            summary["fallback"] = st("formframe shot JOB.json --photoreal off");
+        }
+        return Ok(summary);
     };
     let mut w = BufWriter::new(File::create_new(out)?);
     for n in counts {
@@ -548,25 +588,195 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
 }
 
 #[test]
-fn reject_unsupported_path_animation() {
+fn validate_accepts_clips_and_transforms() {
+    let mut unsupported = vec![];
     assert!(
         validate(
-            &parse(br#"{"model":"s.glb","clip":"walk"}"#).unwrap(),
+            &parse(br#"{"model":"s.glb","clip":"walk","rot_deg":[0,90,0],"scale":[1,2,1]}"#)
+                .unwrap(),
             false,
-            &mut vec![],
+            &mut unsupported,
             ""
+        )
+        .is_ok()
+    );
+    assert!(unsupported.is_empty());
+    assert!(
+        validate(
+            &parse(br#"{"model":"s.glb","clip":"@rest","offset":[0,0,1]}"#).unwrap(),
+            false,
+            &mut unsupported,
+            ""
+        )
+        .is_ok()
+    );
+    assert!(
+        validate(
+            &parse(br#"{"model":"s.glb","clip":"   "}"#).unwrap(),
+            false,
+            &mut unsupported,
+            "actors[0]."
         )
         .is_err()
     );
     assert!(
         validate(
-            &parse(br#"{"model":"s.glb","clip":"@rest","offset":[0,0,1]}"#).unwrap(),
+            &parse(br#"{"model":"s.glb","foo":1}"#).unwrap(),
             false,
-            &mut vec![],
-            ""
+            &mut unsupported,
+            "actors[0]."
         )
         .is_ok()
     );
+    assert_eq!(unsupported, vec!["actors[0].foo"]);
+}
+
+#[test]
+fn animated_clip_exports_distinct_vertices_over_time() {
+    let mut bin = Vec::new();
+    // Mesh positions (3 verts): (0,0,0), (1,0,0), (0,0,1)
+    for f in [0.0f32, 0., 0., 1., 0., 0., 0., 0., 1.] {
+        bin.extend(f.to_le_bytes());
+    }
+    // Morph target delta (+Y 1.0 on all 3 verts)
+    for f in [0.0f32, 1., 0., 0., 1., 0., 0., 1., 0.] {
+        bin.extend(f.to_le_bytes());
+    }
+    // Keyframe times: [0.0, 1.0]
+    for f in [0.0f32, 1.0] {
+        bin.extend(f.to_le_bytes());
+    }
+    // Node translation outputs: [0,0,0], [2,0,0]
+    for f in [0.0f32, 0., 0., 2., 0., 0.] {
+        bin.extend(f.to_le_bytes());
+    }
+    // Morph weight outputs: [0.0, 1.0]
+    for f in [0.0f32, 1.0] {
+        bin.extend(f.to_le_bytes());
+    }
+
+    let tmp = std::env::temp_dir().join(format!("ff_pt_anim_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("anim.bin"), &bin).unwrap();
+
+    let gltf = format!(
+        r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0]}}],
+  "nodes": [{{"mesh": 0, "translation": [0, 0, 0]}}],
+  "buffers": [{{"uri": "anim.bin", "byteLength": {}}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+    {{"buffer": 0, "byteOffset": 36, "byteLength": 36}},
+    {{"buffer": 0, "byteOffset": 72, "byteLength": 8}},
+    {{"buffer": 0, "byteOffset": 80, "byteLength": 24}},
+    {{"buffer": 0, "byteOffset": 104, "byteLength": 8}}
+  ],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,0,1]}},
+    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,1,0], "max": [0,1,0]}},
+    {{"bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]}},
+    {{"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3"}},
+    {{"bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR"}}
+  ],
+  "meshes": [{{
+    "primitives": [{{
+      "attributes": {{"POSITION": 0}},
+      "targets": [{{"POSITION": 1}}]
+    }}],
+    "weights": [0.0]
+  }}],
+  "animations": [{{
+    "name": "Block",
+    "samplers": [
+      {{"input": 2, "interpolation": "LINEAR", "output": 3}},
+      {{"input": 2, "interpolation": "LINEAR", "output": 4}}
+    ],
+    "channels": [
+      {{"sampler": 0, "target": {{"node": 0, "path": "translation"}}}},
+      {{"sampler": 1, "target": {{"node": 0, "path": "weights"}}}}
+    ]
+  }}]
+}}"#,
+        bin.len()
+    );
+    std::fs::write(tmp.join("panel.gltf"), gltf).unwrap();
+
+    let move_job = tmp.join("move.json");
+    std::fs::write(&move_job, r#"{"model":"panel.gltf","clip":"Block"}"#).unwrap();
+    let inspected = inspect(&move_job).unwrap();
+    assert_eq!(inspected["supported"], J::Bool(true));
+    assert_eq!(inspected["animated"], J::Bool(true));
+    assert_eq!(
+        inspected["animated_actors"].items().unwrap()[0]["clip"],
+        st("Block")
+    );
+
+    let read_v0_and_tri = |fft: &Path| {
+        let bytes = std::fs::read(fft).unwrap();
+        let x = f32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let y = f32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let z = f32::from_le_bytes(bytes[28..32].try_into().unwrap());
+        let face_off = 20 + 3 * 44;
+        let i0 = u32::from_le_bytes(bytes[face_off..face_off + 4].try_into().unwrap());
+        let i1 = u32::from_le_bytes(bytes[face_off + 4..face_off + 8].try_into().unwrap());
+        let i2 = u32::from_le_bytes(bytes[face_off + 8..face_off + 12].try_into().unwrap());
+        ([x, y, z], [i0, i1, i2])
+    };
+
+    let t0 = tmp.join("t0.fft");
+    let t05 = tmp.join("t05.fft");
+    export_at(&move_job, &t0, 0.0).unwrap();
+    export_at(&move_job, &t05, 0.5).unwrap();
+    let (v0, _) = read_v0_and_tri(&t0);
+    let (v05, _) = read_v0_and_tri(&t05);
+    assert!((v0[0] - 0.0).abs() < 1e-5 && (v0[1] - 0.0).abs() < 1e-5);
+    assert!((v05[0] - 1.0).abs() < 1e-5 && (v05[1] - 0.5).abs() < 1e-5);
+
+    let rest_job = tmp.join("rest.json");
+    std::fs::write(&rest_job, r#"{"model":"panel.gltf","clip":"@rest"}"#).unwrap();
+    let rest_fft = tmp.join("rest.fft");
+    export_at(&rest_job, &rest_fft, 0.5).unwrap();
+    let (vrest, _) = read_v0_and_tri(&rest_fft);
+    assert!((vrest[0] - 0.0).abs() < 1e-5 && (vrest[1] - 0.0).abs() < 1e-5);
+
+    let xf_job = tmp.join("xf.json");
+    std::fs::write(
+        &xf_job,
+        r#"{"model":"panel.gltf","clip":"@rest","rot_deg":[0,90,0],"scale":[-1,1,1],"offset":[5,0,0]}"#,
+    )
+    .unwrap();
+    let xf_fft = tmp.join("xf.fft");
+    export_at(&xf_job, &xf_fft, 0.0).unwrap();
+    let bytes = std::fs::read(&xf_fft).unwrap();
+    // Second vertex (1,0,0) scaled (-1,1,1)->(-1,0,0), Ry(90)->(0,0,1), +offset(5,0,0)->(5,0,1)
+    let v1x = f32::from_le_bytes(bytes[20 + 44..20 + 48].try_into().unwrap());
+    let v1z = f32::from_le_bytes(bytes[20 + 52..20 + 56].try_into().unwrap());
+    assert!((v1x - 5.0).abs() < 1e-5 && (v1z - 1.0).abs() < 1e-5);
+    let (_, tri) = read_v0_and_tri(&xf_fft);
+    assert_eq!(tri, [0, 2, 1]);
+
+    let bad_clip = tmp.join("bad_clip.json");
+    std::fs::write(&bad_clip, r#"{"model":"panel.gltf","clip":"Nope"}"#).unwrap();
+    let err = inspect(&bad_clip).unwrap_err().to_string();
+    assert!(
+        err.contains("root") && err.contains("missing clip"),
+        "{err}"
+    );
+
+    let unsup_job = tmp.join("unsup.json");
+    std::fs::write(&unsup_job, r#"{"model":"panel.gltf","lights":[]}"#).unwrap();
+    let unsup_ins = inspect(&unsup_job).unwrap();
+    assert_eq!(unsup_ins["supported"], J::Bool(false));
+    assert_eq!(unsup_ins["unsupported_fields"], arr([st("lights")]));
+    assert_eq!(
+        unsup_ins["fallback"],
+        st("formframe shot JOB.json --photoreal off")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -660,7 +870,7 @@ pub(crate) fn command(args: &[String]) -> R<()> {
             "formframe path --runtime (check runtime files) | formframe shot JOB.json --photoreal on"
         );
         println!(
-            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|metal|cpu|off]\nExperimental static GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
+            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|metal|cpu|off]\nExperimental GLB (static or clip-animated) + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
         );
         return Ok(());
     }

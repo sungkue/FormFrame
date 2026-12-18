@@ -2186,7 +2186,7 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             (
                 "description",
                 st(&format!(
-                    "{usage} requires a Path runtime. AI agents: follow formframe guide to detect hardware, prepare the runtime and verify output. Static GLB only, with camera animation only. Use --photoreal off for normal rendering."
+                    "{usage} requires a Path runtime. AI agents: follow formframe guide to detect hardware, prepare the runtime and verify output. Supports static or clip-animated GLB (node TRS, skinning, morphs) and camera animation. Use --photoreal off for normal rendering."
                 )),
             ),
         ]);

@@ -1,4 +1,4 @@
-"""Run the experimental static FormFrame Path integrator. No Blender dependency."""
+"""Run the experimental FormFrame Path integrator (static or GLB clip animation). No Blender dependency."""
 import sys,time
 metal=sys.platform=="darwin"
 start=time.perf_counter()
@@ -92,6 +92,10 @@ def run():
  elif not args.environment or not args.output or args.dry_run:
   a.error('expected job environment output')
  if args.ev is None:args.ev=1.25
+ args.animated=any(actor.get('clip') not in (None,'@rest') for actor in [job,*(job.get('actors') or [])])
+ if args.animated:
+  args.independent_frames=True
+  if not np.isfinite(args.fps) or args.fps<=0:a.error('animated clips require positive finite fps')
  if min(args.width,args.height,args.spp,args.depth,args.count,args.step)<1 or args.first<0:
   a.error('invalid size or frame range')
  if args.video and ((not getattr(args,'still',False) and (args.width%2 or args.height%2)) or not np.isfinite(args.fps) or args.fps<=0 or (args.photoreal and not 1<=args.fps<=240) or not np.isfinite(args.ev)):
@@ -113,10 +117,16 @@ def run():
    source=tmp/'shot.json'
    source.write_text(json.dumps(job),encoding='utf8')
    before=time.perf_counter()
-   args.scene_cache=export_scene(exporter,source,tmp/'scene',job,env)
+   if args.animated:
+    subprocess.run([exporter,source,tmp/'scene','--time',repr(args.first/args.fps)],check=True,env=env)
+    args.scene_cache='bypass'
+   else:
+    args.scene_cache=export_scene(exporter,source,tmp/'scene',job,env)
    args.export_s=time.perf_counter()-before
   else:
-   subprocess.run([exporter,source,tmp/'scene'],check=True,env=env)
+   cmd_export=[exporter,source,tmp/'scene']
+   if args.animated:cmd_export.extend(['--time',repr(args.first/args.fps)])
+   subprocess.run(cmd_export,check=True,env=env)
   if args.photoreal:
    bounds=scene_bounds(tmp/'scene')
    frame_automatically=not keys and not job.get('camera')
@@ -129,7 +139,7 @@ def run():
    if args.medium:env['FORMFRAME_PT_HAZE']='1'
    args.lighting='HDR' if args.environment else 'night' if lighting=='night' else 'daylight' if args.medium else 'studio'
   if not keys:
-   keys=[dict(job['camera'],frame=0)]
+   keys=[dict(job['camera'],frame=i) for i in range(args.first,args.first+args.count*args.step,args.step)]
    job['camera_keys']=keys
   if len(set(k['frame'] for k in keys))!=len(keys):a.error('duplicate camera key')
   for k in keys:
@@ -175,39 +185,70 @@ def run():
     write(tmp/'frame.exr',args.width,args.height,rgb)
     publish(tmp/'frame.exr',out/f'{frame:04}.exr')
    done=0
-   with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=env) as proc:
-    try:
-     for line in proc.stdout:
-      log.write(line)
-      log.flush()
-      match=re.fullmatch(r'(ready|hold)=(\d+)',line.strip())
-      if not match:continue
-      if int(match[2])!=done or done>=args.count:raise RuntimeError('out-of-order frame')
-      raw=tmp/f'{done:04}.raw'
-      held=not args.independent_frames and done>0 and poses[done]==poses[done-1]
-      if match[1]=='hold':
-       if not held:raise RuntimeError('Unexpected camera hold')
-      else:
-       if not held:
+   if args.animated:
+    for idx in range(args.count):
+     frame=args.first+idx*args.step
+     if idx>0:
+      (tmp/'scene').unlink(missing_ok=True)
+      subprocess.run([exporter,source,tmp/'scene','--time',repr(frame/args.fps)],check=True,env=env)
+     (tmp/'cams').write_bytes((1).to_bytes(4,'little')+poses[idx].tobytes())
+     frame_env=dict(env,FORMFRAME_PT_FIRST=str(frame),FORMFRAME_PT_STEP='1')
+     raw=tmp/'0000.raw'
+     got=False
+     with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=frame_env) as proc:
+      try:
+       for line in proc.stdout:
+        log.write(line)
+        log.flush()
+        match=re.fullmatch(r'(ready|hold)=(\d+)',line.strip())
+        if not match:continue
+        if match[1]!='ready' or int(match[2])!=0 or got:raise RuntimeError('out-of-order frame')
         rgb=np.fromfile(raw,dtype='<f4').reshape(height,width,3)
-        if not np.isfinite(rgb).all() or np.any(rgb<0):raise ValueError(f'Invalid radiance in {done}')
-       raw.unlink()
-      if rotation:
-       for j in range(args.count):
-        if j and poses[j]==poses[j-1]:
-         emit(None,j)
-        else:
-         frame_rgb=emit(rgb,j)
-        save(frame_rgb,j)
-       done=args.count
-       continue
-      save(rgb,done)
-      if emit:emit(None if held else rgb,done)
-      done+=1
-    except BaseException:
-     proc.kill()
-     raise
-   if proc.returncode:raise subprocess.CalledProcessError(proc.returncode,cmd)
+        if not np.isfinite(rgb).all() or np.any(rgb<0):raise ValueError(f'Invalid radiance in {frame}')
+        raw.unlink()
+        got=True
+      except BaseException:
+       proc.kill()
+       raise
+     if proc.returncode:raise subprocess.CalledProcessError(proc.returncode,cmd)
+     if not got:raise RuntimeError('Missing frame events. Rebuild worker and PTX together.')
+     save(rgb,idx)
+     if emit:emit(rgb,idx)
+     done=idx+1
+   else:
+    with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=env) as proc:
+     try:
+      for line in proc.stdout:
+       log.write(line)
+       log.flush()
+       match=re.fullmatch(r'(ready|hold)=(\d+)',line.strip())
+       if not match:continue
+       if int(match[2])!=done or done>=args.count:raise RuntimeError('out-of-order frame')
+       raw=tmp/f'{done:04}.raw'
+       held=not args.independent_frames and done>0 and poses[done]==poses[done-1]
+       if match[1]=='hold':
+        if not held:raise RuntimeError('Unexpected camera hold')
+       else:
+        if not held:
+         rgb=np.fromfile(raw,dtype='<f4').reshape(height,width,3)
+         if not np.isfinite(rgb).all() or np.any(rgb<0):raise ValueError(f'Invalid radiance in {done}')
+        raw.unlink()
+       if rotation:
+        for j in range(args.count):
+         if j and poses[j]==poses[j-1]:
+          emit(None,j)
+         else:
+          frame_rgb=emit(rgb,j)
+         save(frame_rgb,j)
+        done=args.count
+        continue
+       save(rgb,done)
+       if emit:emit(None if held else rgb,done)
+       done+=1
+     except BaseException:
+      proc.kill()
+      raise
+    if proc.returncode:raise subprocess.CalledProcessError(proc.returncode,cmd)
    if done!=args.count:raise RuntimeError('Missing frame events. Rebuild worker and PTX together.')
    gpu=time.perf_counter()-start-prep
  report=dict(engine='FormFrame Path',backend='Metal' if metal else 'OptiX',settings=vars(args),prepare_s=prep,worker_s=gpu,total_s=time.perf_counter()-start)
